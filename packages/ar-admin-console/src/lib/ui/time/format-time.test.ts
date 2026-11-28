@@ -34,6 +34,21 @@ describe('formatTime', () => {
 		expect(formatTime('2024-03', { locale: 'en', zone: 'local' })?.text).toBe('03/2024');
 	});
 
+	it('uses a compact unambiguous zone label in Arabic across midnight', () => {
+		const local = formatTime('2026-11-28T16:05:00Z', {
+			locale: 'ar',
+			zone: 'local',
+			localTimeZone: 'Asia/Tokyo'
+		});
+		const utc = formatTime('2026-11-28T16:05:00Z', { locale: 'ar', zone: 'utc' });
+		expect(local?.zone).toBe('GMT+9');
+		expect(local?.text).toBe('29/11/2026، 01:05 GMT+9');
+		expect(local?.text).toContain('29');
+		expect(utc?.text).toBe('28/11/2026، 16:05 UTC');
+		expect(utc?.text).toContain('28');
+		expect(local?.iso).toBe(utc?.iso);
+	});
+
 	it('keeps a machine-readable ISO value', () => {
 		expect(formatTime(instant, { locale: 'ja', zone: 'local' })?.iso).toBe(
 			'2026-09-26T05:05:30.000Z'

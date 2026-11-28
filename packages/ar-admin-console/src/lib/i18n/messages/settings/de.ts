@@ -307,7 +307,7 @@ export const deSettings: Record<keyof typeof jaSettings, string> = {
 	'set.section.samlProviderDefaults': 'Standards für neue Anbieter',
 	'set.section.samlProviderDefaults.desc':
 		'Was ein SAML-Anbieter erhält, wenn er hinzugefügt oder seine Metadaten importiert werden und nichts anderes vorgibt. Bestehende Anbieter ändern sich nicht.',
-	'set.section.samlProviderDefaults.advanced': 'Bindings',
+	'set.section.samlProviderDefaults.advanced': 'Bindungen',
 	'set.k.federation.saml_nameid_format': 'NameID-Format',
 	'set.k.federation.saml_nameid_format.desc':
 		'Das NameID-Format, das ein Anbieter erhält, wenn seine Metadaten keines nennen. Ein Anbieterprofil mit eigenem Format (etwa strict) behält es. Persistent gibt jedem Dienst eine eigene Kennung und schützt so die Privatsphäre.',
@@ -319,16 +319,16 @@ export const deSettings: Record<keyof typeof jaSettings, string> = {
 	'set.k.federation.saml_sso_binding.desc':
 		'Das Binding, über das ein neuer externer Identitätsanbieter angemeldet wird, wenn seine Metadaten beide anbieten oder keines nennen. HTTP-Redirect sendet eine signierte Anfrage, HTTP-POST eine unsignierte.',
 	'set.k.federation.saml_sso_binding.HTTP-POST': 'HTTP-POST',
-	'set.k.federation.saml_sso_binding.HTTP-Redirect': 'HTTP-Redirect',
+	'set.k.federation.saml_sso_binding.HTTP-Redirect': 'HTTP-Weiterleitung',
 	'set.k.federation.saml_slo_binding': 'Binding der Abmeldung',
 	'set.k.federation.saml_slo_binding.desc':
 		'Das Standard-Binding für Abmeldeanfragen, verwendet, wenn die Metadaten beide anbieten oder keines nennen. Ein Anbieterprofil mit eigenem Binding (das Profil legacy) behält es.',
 	'set.k.federation.saml_slo_binding.HTTP-POST': 'HTTP-POST',
-	'set.k.federation.saml_slo_binding.HTTP-Redirect': 'HTTP-Redirect',
+	'set.k.federation.saml_slo_binding.HTTP-Redirect': 'HTTP-Weiterleitung',
 	'set.section.samlInstitution': 'Einrichtung',
 	'set.section.samlInstitution.desc':
 		'Die Einrichtung, für die dieser Mandant steht: die Domains, unter denen seine Kennungen ausgestellt werden, und ihr Name. Nur die Plattform kann sie ändern; Administratoren des Mandanten können sie lesen. Solange nichts gesetzt ist, ändern sich SAML-Assertions und Metadaten nicht.',
-	'set.k.institution.scopes': 'Scopes',
+	'set.k.institution.scopes': 'Bereiche',
 	'set.k.institution.scopes.desc':
 		'Domainnamen, durch Kommas getrennt; der erste ist der Standard (zum Beispiel example.ac.jp,med.example.ac.jp). Kleingeschrieben, ohne Platzhalter, höchstens 20. Sobald gesetzt, enthalten SAML-Assertions eduPersonScopedAffiliation und eduPersonPrincipalName nur unter diesen Domains: Ein Wert unter einer anderen Domain wird weggelassen und im Auditlog festgehalten, ein Wert ohne Domain erhält den Standard. Die Metadaten führen sie auf (shibmd:Scope), und einem Dienstanbieter kann der Standard als schacHomeOrganization mitgegeben werden. Ändern Sie sie nicht, solange Dienstanbieter sich auf die alten verlassen: Sie behalten die Metadaten bis zu einen Tag. OIDC ist nicht betroffen.',
 	'set.k.institution.display_names': 'Namen',

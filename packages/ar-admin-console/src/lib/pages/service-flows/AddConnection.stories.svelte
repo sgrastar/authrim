@@ -59,6 +59,11 @@
 	</Page>
 {/snippet}
 
+<!-- Interactive locale preview without English-only play assertions. -->
+<Story name="Localization preview" args={{ oncancel: fn() }}>
+	{#snippet template(args)}{@render frame(args)}{/snippet}
+</Story>
+
 <!-- The way back to the list is above the heading, as on a connection's detail. -->
 <Story
 	name="Back to the service flows"

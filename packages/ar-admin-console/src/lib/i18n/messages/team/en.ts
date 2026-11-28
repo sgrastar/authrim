@@ -95,15 +95,15 @@ export const enTeam: Record<keyof typeof jaTeam, string> = {
 	'tm.new.access': 'What they get',
 	'tm.new.role': 'Role',
 	'tm.new.roleHint':
-		'A role above your own can be chosen but is refused when sent. Super administrators (ar_super_admin) are invited for every tenant only.',
+		'You can select a role above your own, but the server will reject the assignment. Super administrators (ar_super_admin) must be invited with a scope covering all tenants.',
 	'tm.new.scope': 'Where the role applies',
 	'tm.new.scope.tenant': 'This tenant',
 	'tm.new.scope.tenantBody': 'They hold the role only in the tenant selected now.',
 	'tm.new.scope.global': 'Every tenant',
 	'tm.new.scope.globalBody':
-		'They hold the role in every tenant. Only administrators who belong to the deployment’s default tenant can be given it.',
+		'This role applies across all tenants. It can only be assigned to administrators who belong to this installation’s default tenant.',
 	'tm.new.globalElsewhere':
-		'A role for every tenant can be given only while the deployment’s default tenant is selected. Here, the invitation is for this tenant.',
+		'You can assign a role across all tenants only while the installation’s default tenant is selected. An invitation sent here applies only to this tenant.',
 	'tm.new.roleEnds': 'Role ends',
 	'tm.new.roleEndsHint': 'Left empty, the role does not end.',
 	'tm.new.groups': 'Groups to join',
@@ -148,9 +148,9 @@ export const enTeam: Record<keyof typeof jaTeam, string> = {
 	'tm.error.invitationExists': 'This address already has an invitation waiting.',
 	'tm.error.adminExists': 'An administrator already uses this address.',
 	'tm.error.invalidScope':
-		'This role cannot be given with this scope. A role for every tenant needs the authority of an administrator for every tenant.',
+		'This role cannot be assigned with this scope. Assigning a role across all tenants requires an administrator with authority across all tenants.',
 	'tm.error.crossTenant':
-		'A role for every tenant can only be given to administrators who belong to the deployment’s default tenant. Select the default tenant, then invite.',
+		'A role across all tenants can only be assigned to administrators who belong to the installation’s default tenant. Select that tenant before inviting the administrator.',
 	'tm.error.roleNotFound': 'The role chosen no longer exists. Reload and choose again.',
 	'tm.error.groupNotFound': 'A group chosen no longer exists. Reload and choose again.',
 	'tm.error.invalidIpRanges': 'An allowed address is not valid.',
@@ -178,13 +178,13 @@ export const enTeam: Record<keyof typeof jaTeam, string> = {
 	'tm.d.edit': 'Edit',
 	'tm.d.edit.title': 'Edit profile',
 	'tm.d.edit.emailHint':
-		'Changing the address asks you to confirm your identity. Both the old and the new address are told.',
+		'Changing the email address requires identity verification. Notifications are sent to both the old and new addresses.',
 	'tm.d.edit.save': 'Save',
 	'tm.toast.saved': 'The profile is saved',
 
 	'tm.d.roles': 'Roles',
 	'tm.d.roles.desc':
-		'The roles this administrator holds. A role from a group is removed in that group.',
+		'Roles assigned to this administrator. Remove a role inherited from a group on that group’s page.',
 	'tm.d.roles.col.role': 'Role',
 	'tm.d.roles.col.source': 'From',
 	'tm.d.roles.col.scope': 'Scope',
@@ -283,7 +283,7 @@ export const enTeam: Record<keyof typeof jaTeam, string> = {
 	'tg.members.empty': 'No members',
 	'tg.members.add': 'Add members',
 	'tg.members.add.title': 'Add members',
-	'tg.members.add.desc': 'The administrators added hold this group’s roles at once.',
+	'tg.members.add.desc': 'Added administrators receive this group’s roles immediately.',
 	'tg.members.add.pick': 'Administrators',
 	'tg.members.add.placeholder': 'Search by email address',
 	'tg.members.add.submit': 'Add',
@@ -381,14 +381,14 @@ export const enTeam: Record<keyof typeof jaTeam, string> = {
 	'tr.d.holders': 'Held by',
 	'tr.d.holders.count': '{count} administrators hold this role now (through groups included).',
 	'tr.d.holders.desc':
-		'The list shows the ones given it directly. Those holding it through a group are on each group’s page.',
+		'This list shows direct role assignments. Assignments through groups appear on each group’s page.',
 	'tr.d.holders.col.admin': 'Administrator',
 	'tr.d.holders.col.scope': 'Scope',
 	'tr.d.holders.col.ends': 'Ends',
 	'tr.d.holders.empty': 'Nobody is given it directly',
 	'tr.d.delete.title': 'Delete this role',
 	'tr.d.delete.desc':
-		'Removes this tenant’s role. It cannot be deleted while anyone holds it. This cannot be undone.',
+		'Deletes this tenant’s role. Remove all assignments before deleting it. Deletion cannot be undone.',
 	'tr.d.delete.action': 'Delete role',
 	'tr.d.delete.confirmTitle': 'Delete {name}?',
 	'tr.d.delete.confirmBody': 'The role’s definition is removed. This cannot be undone.',

@@ -310,12 +310,12 @@ export const arSettings: Record<keyof typeof jaSettings, string> = {
 	'set.k.federation.saml_sso_binding.desc':
 		'الارتباط الذي يُسجَّل به الدخول عبر مزود هوية خارجي جديد عندما تعرض بياناته الوصفية الاثنين أو لا تذكر أيًا منهما. يرسل HTTP-Redirect طلبًا موقّعًا، بينما يرسل HTTP-POST طلبًا غير موقّع.',
 	'set.k.federation.saml_sso_binding.HTTP-POST': 'HTTP-POST',
-	'set.k.federation.saml_sso_binding.HTTP-Redirect': 'HTTP-Redirect',
+	'set.k.federation.saml_sso_binding.HTTP-Redirect': 'إعادة توجيه HTTP',
 	'set.k.federation.saml_slo_binding': 'ارتباط تسجيل الخروج',
 	'set.k.federation.saml_slo_binding.desc':
 		'الارتباط الافتراضي لطلبات تسجيل الخروج، ويُستخدم عندما تعرض البيانات الوصفية الاثنين أو لا تذكر أيًا منهما. المزود ذو الملف الشخصي الذي يحدد ارتباطه (الملف legacy) يحتفظ به.',
 	'set.k.federation.saml_slo_binding.HTTP-POST': 'HTTP-POST',
-	'set.k.federation.saml_slo_binding.HTTP-Redirect': 'HTTP-Redirect',
+	'set.k.federation.saml_slo_binding.HTTP-Redirect': 'إعادة توجيه HTTP',
 	'set.section.samlInstitution': 'المؤسسة',
 	'set.section.samlInstitution.desc':
 		'المؤسسة التي يمثلها هذا المستأجر: النطاقات التي تُصدر المعرّفات تحتها، واسمها. المنصة وحدها تستطيع تغييرها، ويمكن لمسؤولي المستأجر قراءتها فقط. ما لم تُضبط، لا يتغير شيء في تأكيدات SAML ولا في بياناتها الوصفية.',

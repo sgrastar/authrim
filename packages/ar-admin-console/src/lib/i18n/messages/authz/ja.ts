@@ -9,7 +9,7 @@ export const jaAuthz = {
 	'az.error.generic': '操作を完了できませんでした。しばらくしてからもう一度お試しください。',
 	'az.error.cancelled': '追加認証が取り消されたため、変更していません。',
 	'az.error.beyondCeiling':
-		'この操作をする権限がありません。あなたが付与できるロールの段階（付与段階）を超えるロールが関わっている可能性があります。',
+		'この操作をする権限がありません。あなたが付与できる段階を超えるロールが含まれている可能性があります。',
 	'az.error.notFound': '対象が見つかりません。ほかの管理者が削除した可能性があります。',
 	'az.error.conflict': '今の状態では変更できません。',
 	'az.error.invalid': '入力した値を受け付けられませんでした。',
@@ -23,15 +23,14 @@ export const jaAuthz = {
 		'「種類:ID」または「ID」の形で入力してください（空白とコロン 2 つ以上は使えません）。',
 	'az.picker.placeholder': 'メールアドレスまたはユーザー ID',
 	'az.picker.typedId': 'このユーザー ID を使う',
-	'az.grant.desc':
-		'ロールと、それが効く範囲を選びます。選べるのは付与段階 {ceiling} までのロールです。',
+	'az.grant.desc': 'ロールと適用範囲を選びます。選べるのは付与段階{ceiling}までのロールです。',
 	'az.grant.submit': 'ロールを付与',
 	'az.grant.role': 'ロール',
 	'az.grant.roleRequired': 'ロールを選んでください。',
 	'az.grant.roleHidden': '付与段階 {ceiling} を超えるロールは表示していません。',
-	'az.grant.scope': '効く範囲',
+	'az.grant.scope': '適用範囲',
 	'az.grant.scopeHint':
-		'「どこでも」が通常です。グループの資源や 1 つの資源に絞ると、その資源を確認するときだけ効きます。',
+		'通常は「どこでも」を選びます。グループの資源や1つの資源に限定すると、その資源へのアクセスを確認するときだけ適用されます。',
 	'az.grant.scopeGroup': '資源の属するグループ',
 	'az.grant.scopeResource': '資源',
 	'az.grant.scopeResourceHint':
@@ -40,7 +39,7 @@ export const jaAuthz = {
 	// ---------------------------------------------------------------------------------------
 	// ユーザー → グループ
 	'grp.page.desc':
-		'このテナントのユーザーのグループです。グループにロールを付けると、グループに入っている人（下のグループの人も）がそのロールを持ちます。',
+		'このテナントのユーザーが所属するグループです。グループに付与したロールは、そのグループと子孫グループのメンバーにも適用されます。',
 	'grp.create': 'グループを作成',
 	'grp.list.title': 'グループ',
 	'grp.list.col.group': 'グループ',
@@ -87,7 +86,7 @@ export const jaAuthz = {
 		'英小文字・数字・_ - で、先頭を英小文字にしてください（64 文字まで）。',
 	'grp.new.description': '説明',
 	'grp.new.parent': '親グループ',
-	'grp.new.parentHint': '親グループのロールは、このグループのメンバーにも効きます。',
+	'grp.new.parentHint': '親グループのロールは、このグループのメンバーにも適用されます。',
 	'grp.new.noParent': 'なし（最上位）',
 	'grp.toast.created': '{name} を作成しました',
 	'grp.toast.saved': 'グループを保存しました',
@@ -103,18 +102,18 @@ export const jaAuthz = {
 	'grp.d.notFound': 'このグループは見つかりません',
 	'grp.d.loadFailed': 'グループを読み込めませんでした。',
 	'grp.d.managedNote':
-		'動的グループです。名前・状態・削除は「動的ルール」タブで変えます。メンバーはルールから決まり、手動で追加することもできます。',
+		'動的グループです。名前や状態の変更、削除は「動的ルール」タブで行います。メンバーはルールで決まり、手動で追加することもできます。',
 	'grp.d.sourcedNote':
 		'SCIM またはプロビジョニング規則から作られたグループです。メンバーは元の仕組みで変わります。手動のメンバーも追加できます。',
 	'grp.d.delete.title': 'グループを削除',
 	'grp.d.delete.desc':
-		'メンバーと、このグループに付けたロールも消えます。子グループがあるとき、ほかのグループのロールの範囲がこのグループのときは削除できません。',
+		'グループへの所属と、このグループに付与したロールの割り当ても削除します。子グループがある場合や、ほかのグループへのロールの適用範囲に指定されている場合は削除できません。',
 	'grp.d.delete.descManaged':
 		'動的ルールごと削除します。ほかのグループの親になっているとき、ロールの範囲になっているときは削除できません。',
 	'grp.d.delete.action': '削除',
 	'grp.d.delete.confirmTitle': '{name} を削除しますか？',
 	'grp.d.delete.confirmBody':
-		'{count} 人のメンバーとこのグループのロールが外れます。元に戻せません。',
+		'{count}人のメンバーの所属と、このグループへのロールの割り当てが解除されます。元に戻せません。',
 	'grp.edit.title': 'グループを編集',
 	'grp.edit.save': '保存',
 	'grp.edit.movesRoles':
@@ -126,11 +125,11 @@ export const jaAuthz = {
 
 	'grp.members': 'メンバー',
 	'grp.members.desc':
-		'出どころごとに 1 行です（同じ人が手動と SCIM の両方で入っていれば 2 行）。「有効」の行だけがロールを与えます。',
+		'所属の登録元ごとに1行表示します。同じユーザーが手動とSCIMの両方で登録されていれば2行になります。有効な所属だけがグループのロールを付与します。',
 	'grp.members.col.user': 'ユーザー',
-	'grp.members.col.source': '出どころ',
+	'grp.members.col.source': '登録元',
 	'grp.members.col.effective': '今の状態',
-	'grp.members.col.ends': '終わり',
+	'grp.members.col.ends': '有効期限',
 	'grp.members.col.actions': '{name} の操作',
 	'grp.members.open': '{name} を開く',
 	'grp.members.effective': '有効',
@@ -155,15 +154,15 @@ export const jaAuthz = {
 	'grp.members.remove': 'グループから外す',
 	'grp.members.remove.title': '{name} をグループから外しますか？',
 	'grp.members.remove.body':
-		'手動の所属を終わらせます。SCIM や動的ルールなど、ほかの出どころの所属は残ります。',
+		'手動で登録した所属を解除します。SCIMや動的ルールなど、ほかの登録元による所属は残ります。',
 	'grp.toast.memberRemoved': '{name} をグループから外しました',
 
 	'grp.roles': 'ロール',
 	'grp.roles.desc':
-		'このグループと下のグループのメンバー全員が持つロールです。あなたが付与・解除できるのは付与段階 {ceiling} までです。',
+		'このグループと子孫グループのメンバーに適用されるロールです。あなたが付与・解除できるのは付与段階{ceiling}までです。',
 	'grp.roles.col.role': 'ロール',
-	'grp.roles.col.scope': '効く範囲',
-	'grp.roles.col.ends': '終わり',
+	'grp.roles.col.scope': '適用範囲',
+	'grp.roles.col.ends': '有効期限',
 	'grp.roles.col.actions': '{name} の操作',
 	'grp.roles.empty': 'このグループにはロールが付いていません',
 	'grp.roles.add': 'ロールを付与',
@@ -177,17 +176,17 @@ export const jaAuthz = {
 	'grp.toast.roleGranted': 'ロールを付与しました',
 	'grp.toast.roleRevoked': '{role} を外しました',
 
-	'grp.tree.parents': '上のグループ',
+	'grp.tree.parents': '上位グループ',
 	'grp.tree.parentsDesc':
 		'近い順です。上のグループのロールは、このグループのメンバーにも効きます。',
 	'grp.tree.topLevel': '最上位のグループです。',
-	'grp.tree.children': '下のグループ',
+	'grp.tree.children': '下位グループ',
 	'grp.tree.childrenDesc': 'このグループのロールは、下のグループのメンバーにも効きます。',
-	'grp.tree.noChildren': '下のグループはありません',
+	'grp.tree.noChildren': '下位グループはありません',
 
 	'grp.rule.title': '動的ルール',
 	'grp.rule.desc':
-		'ユーザーの属性から、誰がこのグループに入るかを決めます。保存すると、前のルールで入っていた人の所属はすぐに止まり、評価し直されます。',
+		'ユーザーの属性から、このグループに所属するメンバーを決めます。保存すると、以前のルールによる所属は直ちに無効になり、再評価されます。',
 	'grp.rule.enabled': 'ルールを使う',
 	'grp.rule.enabledDesc':
 		'オフにすると、ルールによるメンバーはいなくなり、グループは停止中になります。',
@@ -298,8 +297,8 @@ export const jaAuthz = {
 		'このロールを本人に直接与えられているユーザーです。グループを通して持っている人は、各グループの「ロール」に表示されます。',
 	'eur.d.holders.count': '{count} 件の直接付与があります。',
 	'eur.d.holders.col.user': 'ユーザー',
-	'eur.d.holders.col.scope': '効く範囲',
-	'eur.d.holders.col.ends': '終わり',
+	'eur.d.holders.col.scope': '適用範囲',
+	'eur.d.holders.col.ends': '有効期限',
 	'eur.d.holders.empty': '直接付与されているユーザーはいません',
 	'eur.d.holders.loadFailed': '付与を読み込めませんでした。',
 	'eur.d.groups': 'グループへの付与',
@@ -307,8 +306,8 @@ export const jaAuthz = {
 		'このロールを付与されているグループです。そのグループと配下のグループのメンバー全員が持ちます。',
 	'eur.d.groups.count': 'グループへの付与は {count} 件です。',
 	'eur.d.groups.col.group': 'グループ',
-	'eur.d.groups.col.scope': '有効な範囲',
-	'eur.d.groups.col.ends': '終了',
+	'eur.d.groups.col.scope': '適用範囲',
+	'eur.d.groups.col.ends': '有効期限',
 	'eur.d.groups.empty': 'グループには付与されていません',
 	'eur.d.groups.deleted': '削除されたグループ',
 	'eur.d.groups.loadFailed': 'グループへの付与を読み込めませんでした。',
@@ -375,7 +374,7 @@ export const jaAuthz = {
 	'az.user.groups': '所属グループ',
 	'az.user.groups.col.group': 'グループ',
 	'az.user.groups.empty': 'どのグループにも入っていません',
-	'az.user.groups.ancestors': '上のグループ（ロールが効きます）：',
+	'az.user.groups.ancestors': 'ロールの継承元となる上位グループ',
 	'az.user.effective': '実効ロール',
 	'az.user.effective.empty': '持っているロールはありません',
 	'az.user.roles.col.via': '経路',
@@ -405,11 +404,10 @@ export const jaAuthz = {
 	'set.section.checkApiPlatform.desc':
 		'Check API を使えるようにするかどうかです。テナントが決まる前に判定するため、プラットフォーム全体で設定します。',
 	'set.section.dynamicGroups': '動的グループ',
-	'set.section.dynamicGroups.desc':
-		'動的ルールで決まった所属が、確認し直されないまま有効でいられる長さです。',
+	'set.section.dynamicGroups.desc': '動的ルールで決まった所属が、再確認されるまで有効な期間です。',
 	'set.section.rbacClaims': 'トークンに入れるロールの情報',
 	'set.section.rbacClaims.desc':
-		'ID トークンとアクセストークンに入れるクレームです。すべて外すと入れません。',
+		'IDトークンとアクセストークンに含めるクレームです。何も選択しなければ、これらのクレームは含まれません。',
 	'set.k.feature.enable_abac': '属性の規則（ABAC）',
 	'set.k.feature.enable_abac.desc':
 		'ロール・資源ごとの権限・関係のあとに、テナントの属性の規則でも判定します。',
@@ -425,7 +423,7 @@ export const jaAuthz = {
 	'set.k.feature.enable_check_api.desc': '/api/check を全テナントで受け付けます。',
 	'set.k.groups.dynamic_freshness_seconds': '動的な所属の有効期間（秒）',
 	'set.k.groups.dynamic_freshness_seconds.desc':
-		'この長さが半分を切ると確認し直して延ばします。確認で結果が古い、または失敗したときは、所属はすぐに止まります。短いほど早く止まりますが、定期処理が増えます。',
+		'残りの有効期間が半分未満になると、所属を再確認して延長します。結果が古い場合や確認に失敗した場合は、所属を直ちに無効にします。有効期間を短くすると早く失効しますが、定期処理が増えます。',
 	'set.k.tokens.rbac_id_token_claims': 'ID トークン',
 	'set.k.tokens.rbac_id_token_claims.desc': 'ID トークンに入れるロールの情報です。',
 	'set.k.tokens.rbac_access_token_claims': 'アクセストークン',
@@ -440,7 +438,7 @@ export const jaAuthz = {
 	// 設定 → 認可 → Check API キー
 	'az.keys.title': 'Check API キー',
 	'az.keys.desc':
-		'サービスのバックエンドが、このテナントの任意のユーザーについて Check API に聞くためのキーです。ここで作成でき（秘密は作成時に 1 回だけ表示されます）、不要になったら無効にできます。',
+		'サービスのバックエンドが、このテナントのユーザーの権限をCheck APIで確認するためのキーです。シークレットは作成時に1回だけ表示されます。不要になったキーは失効できます。',
 	'az.keys.col.key': 'キー',
 	'az.keys.col.operations': '使える操作',
 	'az.keys.col.state': '状態',
@@ -458,7 +456,7 @@ export const jaAuthz = {
 	'az.keys.new.open': 'キーを作成',
 	'az.keys.new.title': 'Check API キーを作成',
 	'az.keys.new.desc':
-		'キーはテナント {tenant} のものになります。秘密は作成後に 1 回だけ表示されます。',
+		'テナント{tenant}に属するキーを作成します。シークレットは作成後に1回だけ表示されます。',
 	'az.keys.new.submit': '作成する',
 	'az.keys.new.name': '名前',
 	'az.keys.new.client': 'クライアント ID',
@@ -470,7 +468,7 @@ export const jaAuthz = {
 	'az.keys.new.endsPast': 'キーの期限は未来の日時にしてください。',
 	'az.keys.op.subscribe': '変更の購読（subscribe）',
 	'az.keys.op.subscribe.desc': '権限の判定結果の変更を受け取ります。',
-	'az.keys.secret.copied': 'コピーしました。秘密はこのページにはもう残っていません。',
+	'az.keys.secret.copied': 'コピーしました。シークレットはこのページに保持されていません。',
 	'az.keys.listDenied': 'ここでキーを作成できますが、既存のキーの一覧は見られません。',
 	'az.keys.new.nameRequired': '名前を入力してください。',
 	'az.keys.new.clientRequired': 'クライアント ID を入力してください。',
@@ -481,11 +479,11 @@ export const jaAuthz = {
 	'az.keys.op.check.desc': '1 人のユーザーが 1 つの操作をできるかを聞きます。',
 	'az.keys.op.batch': 'まとめて確認（batch）',
 	'az.keys.op.batch.desc': '複数の権限を 1 回のリクエストで聞きます。',
-	'az.keys.secret.title': '{name} を作成しました。今すぐ秘密をコピーしてください。',
+	'az.keys.secret.title': '{name}を作成しました。今すぐシークレットをコピーしてください。',
 	'az.keys.secret.warning':
-		'この秘密が表示されるのは今回だけです。このパネルを閉じると二度と表示されません。なくした場合は、キーを無効にして作り直してください。',
-	'az.keys.secret.label': 'API キー（秘密）',
-	'az.keys.secret.done': '保存しました',
+		'シークレットは今回だけ表示されます。このパネルを閉じると再表示できません。紛失した場合は、キーを失効させて作り直してください。',
+	'az.keys.secret.label': 'APIキーのシークレット',
+	'az.keys.secret.done': 'キーを保存しました',
 	'az.picker.groupTypedId': 'このグループ ID を使う',
 	'az.picker.groupSearchRefused':
 		'グループを検索する権限がないため、入力した ID をそのまま使います',
@@ -556,7 +554,7 @@ export const jaAuthz = {
 	'pol.edit.enabledDesc': 'このポリシーを評価します。オフにすると、残したまま無視されます。',
 	'pol.edit.scope': '対象',
 	'pol.edit.scopeHint':
-		'空のままにすると、すべての資源タイプ、またはすべての操作が対象になります。',
+		'資源タイプの一覧を空にすると、すべての資源タイプが対象になります。操作の一覧を空にすると、すべての操作が対象になります。',
 	'pol.edit.resourceTypes': '資源タイプ',
 	'pol.edit.addResourceType': '資源タイプを追加',
 	'pol.edit.actions': '操作',
@@ -564,9 +562,9 @@ export const jaAuthz = {
 	'pol.edit.conditions': '条件',
 	'pol.edit.conditionsHint': 'すべてを満たしたときに、このポリシーが適用されます。',
 	'pol.error.dynamicNegative':
-		'ここでは動的グループを使えません。動的グループは、許可ポリシーの肯定条件にだけ使えます。「所属しない」条件や拒否ポリシーは非所属に頼りますが、動的グループの所属は結果整合でしか最新にならず、すでに抜けた人が通ってしまうおそれがあるためです。',
+		'ここでは動的グループを使えません。動的グループは、許可ポリシーの肯定条件にだけ使えます。「所属しない」条件や拒否ポリシーでは、所属していないことの確認が必要です。動的グループの所属には反映の遅れがあり、すでに抜けたユーザーが許可されるおそれがあります。',
 	'pol.edit.dynamicHint':
-		'動的グループ（と、下に動的グループを持つグループ）は、許可ポリシーの肯定条件にだけ使えます。「どのグループにも所属しない」や拒否ポリシーは非所属に頼りますが、動的グループでは結果整合でしか成り立たないため拒否されます。テナントに動的グループがある間は、拒否ポリシーの「同じグループ」も拒否されます。',
+		'動的グループや、その上位グループは、許可ポリシーの肯定条件にだけ使えます。「どのグループにも所属しない」や拒否ポリシーでは、所属していないことの確認が必要です。動的グループの所属には反映の遅れがあるため、これらの組み合わせは使えません。テナントに動的グループがある間は、拒否ポリシーの「同じグループ」も使えません。',
 	'pol.edit.noConditions': '条件なし：対象とする資源と操作には常に適用されます。',
 	'pol.edit.addCondition': '条件を追加',
 	'pol.edit.addConditionPlaceholder': '条件を追加…',
@@ -579,7 +577,7 @@ export const jaAuthz = {
 	'pol.delete.desc': 'ポリシーはただちに適用されなくなります。元に戻せません。',
 	'pol.delete.action': 'ポリシーを削除',
 	'pol.delete.confirmTitle': '「{name}」を削除しますか？',
-	'pol.delete.confirmBody': '判定ではこのポリシーをすぐに使わなくなります。',
+	'pol.delete.confirmBody': 'アクセス確認では、このポリシーを直ちに使わなくなります。',
 	'pol.cond.asJson': 'JSON で編集',
 	'pol.cond.asFields': '項目で編集',
 	'pol.cond.remove': '削除',
@@ -600,9 +598,9 @@ export const jaAuthz = {
 	'pol.sim.subjectRequired': 'ユーザーを選んでください。',
 	'pol.sim.subjectGroups': 'ユーザーのグループ',
 	'pol.sim.subjectGroupsHint':
-		'アカウントから解決：サーバーがユーザーの所属を読み取ります。このグループを使う：ここに挙げたグループだけを所属として扱い、「このグループに所属していたら」を試せます。',
+		'「アカウントから所属を取得する」では、サーバーがユーザーの所属を読み取ります。「指定したグループを使う」では、指定したグループだけに所属しているものとして試せます。',
 	'pol.sim.groupsMode': 'ユーザーのグループ',
-	'pol.sim.groupsResolve': 'アカウントから解決する',
+	'pol.sim.groupsResolve': 'アカウントから所属を取得する',
 	'pol.sim.groupsGiven': '指定したグループを使う',
 	'pol.sim.groupsGivenHint': '空のままにすると、どのグループにも所属しないユーザーとして試します。',
 	'pol.sim.attributes': 'ユーザーの検証済み属性（任意）',
@@ -684,14 +682,14 @@ export const jaAuthz = {
 	'rb.tuple.kind.object': 'オブジェクト',
 	'rb.tuple.empty': 'Tuple はまだありません。',
 	'rb.tuple.emptyBody': '追加して、どのオブジェクトに誰がどの関係を持つかを記録します。',
-	'rb.tuple.noMatch': '該当する tuple がありません。',
+	'rb.tuple.noMatch': '条件に合うTupleはありません。',
 	'rb.tuple.loadFailed': 'Tuple を読み込めませんでした。',
 	'rb.tuple.actions': '{name} の操作',
 	'rb.tuple.rowLabel': '{subject} · {relation}',
 	'rb.tuple.remove': 'Tuple を削除',
-	'rb.tuple.remove.title': 'この tuple を削除しますか？',
+	'rb.tuple.remove.title': 'このTupleを削除しますか？',
 	'rb.tuple.remove.body':
-		'この tuple による、{subject} の {object} に対する「{relation}」がなくなります。他の経路で付与されていない限り、このアクセスは失われます。',
+		'このTupleによる{subject}の{object}に対する「{relation}」の付与を解除します。ほかの経路で付与されていなければ、このアクセスは失われます。',
 	'rb.tuple.toast.added': 'Tuple を追加しました。',
 	'rb.tuple.toast.removed': 'Tuple を削除しました。',
 	'rb.tuple.new.title': 'Tuple を追加',

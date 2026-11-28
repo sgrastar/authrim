@@ -51,7 +51,7 @@ export const arAuthMethods: { [K in keyof typeof jaAuthMethods]: string } = {
 	'am.methods.did': 'DID',
 	'am.methods.didHint':
 		'اسمح للحسابات المرتبطة بمعرّف DID ‏(did:web أو did:key) بتسجيل الدخول من خلال توقيع تحدٍّ. تتوفر هذه الطريقة فقط للمستأجرين الذين يفعّلونها.',
-	'am.methods.directoryPassword': 'Directory Password',
+	'am.methods.directoryPassword': 'كلمة مرور الدليل',
 	'am.methods.directoryPasswordHint': 'تحقق من كلمات مرور دليل المؤسسة عبر Authrim Wordwarden.',
 	'am.methods.notConfigured': 'غير مُعدّ',
 	'am.methods.directoryDisabled': 'معطّل',

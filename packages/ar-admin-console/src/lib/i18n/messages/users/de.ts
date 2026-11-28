@@ -72,7 +72,7 @@ export const deUsers: Record<keyof typeof jaUsers, string> = {
 		'Die Änderungen konnten nicht gespeichert werden. Bitte versuchen Sie es erneut.',
 	'usr.d.methods': 'Anmeldemethoden',
 	'usr.d.methods.empty': 'Es sind keine Anmeldemethoden registriert.',
-	'usr.d.passkeys': 'Passkeys',
+	'usr.d.passkeys': 'Passschlüssel',
 	'usr.d.passkey.unnamed': 'Passkey ohne Namen',
 	'usr.d.totp': 'Authenticator-Apps',
 	'usr.d.totp.unnamed': 'Authenticator-App',
