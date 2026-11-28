@@ -5,10 +5,10 @@ export const enAuthz: Record<keyof typeof jaAuthz, string> = {
 	'az.error.generic': 'That could not be done. Try again in a moment.',
 	'az.error.cancelled': 'The extra verification was cancelled: nothing was changed.',
 	'az.error.beyondCeiling':
-		'You may not do this. A role above the grant tier you may give is probably involved.',
+		'You do not have permission to do this. The operation may involve a role above your grant tier.',
 	'az.error.notFound': 'It was not found. Another administrator may have deleted it.',
-	'az.error.conflict': 'It cannot be changed as it is now.',
-	'az.error.invalid': 'The values entered were refused.',
+	'az.error.conflict': 'This change is not allowed in the current state.',
+	'az.error.invalid': 'The server rejected the entered values.',
 	'az.error.capability': 'The platform has turned this capability off.',
 	'az.scope.global': 'Everywhere',
 	'az.scope.tenant': 'This tenant',
@@ -18,16 +18,15 @@ export const enAuthz: Record<keyof typeof jaAuthz, string> = {
 	'az.scope.resourceInvalid': 'Enter “type:id” or “id” (no spaces, at most one colon).',
 	'az.picker.placeholder': 'Email address or user ID',
 	'az.picker.typedId': 'Use this user ID',
-	'az.grant.desc':
-		'Choose the role and where it holds. Roles up to grant tier {ceiling} can be chosen.',
+	'az.grant.desc': 'Choose a role and its scope. You can assign roles up to grant tier {ceiling}.',
 	'az.grant.submit': 'Give role',
 	'az.grant.role': 'Role',
 	'az.grant.roleRequired': 'Choose a role.',
 	'az.grant.roleHidden': 'Roles above grant tier {ceiling} are not listed.',
-	'az.grant.scope': 'Where it holds',
+	'az.grant.scope': 'Scope',
 	'az.grant.scopeHint':
-		'Usually everywhere. Narrowed to a group’s resources or one resource, it holds only when that resource is checked.',
-	'az.grant.scopeGroup': 'The resources’ group',
+		'The role normally applies everywhere. If you restrict it to a group’s resources or a single resource, it applies only to access checks for those resources.',
+	'az.grant.scopeGroup': 'Resource group',
 	'az.grant.scopeResource': 'Resource',
 	'az.grant.scopeResourceHint': 'Its type and ID, like “documents:42”, or the ID alone.',
 
@@ -44,7 +43,7 @@ export const enAuthz: Record<keyof typeof jaAuthz, string> = {
 	'grp.list.empty': 'No groups yet',
 	'grp.list.emptyBody': 'Create one with “Create group”.',
 	'grp.list.noMatch': 'No group matches',
-	'grp.list.noAccess': 'You may not see the groups.',
+	'grp.list.noAccess': 'You do not have permission to view groups.',
 	'grp.list.loadFailed': 'The groups could not be loaded.',
 	'grp.filter.search': 'Search by key or name',
 	'grp.filter.allKinds': 'Every kind',
@@ -98,12 +97,12 @@ export const enAuthz: Record<keyof typeof jaAuthz, string> = {
 	'grp.d.notFound': 'This group was not found',
 	'grp.d.loadFailed': 'The group could not be loaded.',
 	'grp.d.managedNote':
-		'A dynamic group: its name, state and deletion are on the Dynamic rule tab. Its rule decides its members; people can be added by hand too.',
+		'Manage this dynamic group’s name, status and deletion on the Dynamic rule tab. Its rule determines membership; you can also add members manually.',
 	'grp.d.sourcedNote':
 		'Made from SCIM or a provisioning rule: its members change at that source. Manual members can be added too.',
 	'grp.d.delete.title': 'Delete group',
 	'grp.d.delete.desc':
-		'Its memberships and the roles given to it go too. A group with child groups, or that another group’s role is scoped to, cannot be deleted.',
+		'Deleting the group also removes its memberships and role assignments. You cannot delete a group with child groups or a group used as the scope of another group’s role assignment.',
 	'grp.d.delete.descManaged':
 		'Deletes it with its rule. A group that is another’s parent or a role’s scope cannot be deleted.',
 	'grp.d.delete.action': 'Delete',
@@ -120,7 +119,7 @@ export const enAuthz: Record<keyof typeof jaAuthz, string> = {
 
 	'grp.members': 'Members',
 	'grp.members.desc':
-		'One row per source (someone in it by hand and through SCIM has two). Only active rows give the group’s roles.',
+		'One row per membership source. A user added manually and through SCIM has two rows. Only active memberships grant the group’s roles.',
 	'grp.members.col.user': 'User',
 	'grp.members.col.source': 'Source',
 	'grp.members.col.effective': 'Now',
@@ -156,7 +155,7 @@ export const enAuthz: Record<keyof typeof jaAuthz, string> = {
 	'grp.roles.desc':
 		'Roles everyone in this group and in the groups below it holds. You may give and take away roles up to grant tier {ceiling}.',
 	'grp.roles.col.role': 'Role',
-	'grp.roles.col.scope': 'Where it holds',
+	'grp.roles.col.scope': 'Scope',
 	'grp.roles.col.ends': 'Ends',
 	'grp.roles.col.actions': 'Actions for {name}',
 	'grp.roles.empty': 'No roles are given to this group',
@@ -170,12 +169,12 @@ export const enAuthz: Record<keyof typeof jaAuthz, string> = {
 	'grp.toast.roleGranted': 'Role given',
 	'grp.toast.roleRevoked': '{role} removed',
 
-	'grp.tree.parents': 'Groups above',
+	'grp.tree.parents': 'Parent groups',
 	'grp.tree.parentsDesc': 'Nearest first. Their roles hold for this group’s members too.',
 	'grp.tree.topLevel': 'A top-level group.',
-	'grp.tree.children': 'Groups below',
+	'grp.tree.children': 'Child groups',
 	'grp.tree.childrenDesc': 'This group’s roles hold for their members too.',
-	'grp.tree.noChildren': 'No groups below',
+	'grp.tree.noChildren': 'No child groups',
 
 	'grp.rule.title': 'Dynamic rule',
 	'grp.rule.desc':
@@ -238,7 +237,7 @@ export const enAuthz: Record<keyof typeof jaAuthz, string> = {
 	'eur.list.open': 'Open {name}',
 	'eur.list.empty': 'No roles yet',
 	'eur.list.emptyBody': 'Create one with “Create role”.',
-	'eur.list.noAccess': 'You may not see the roles.',
+	'eur.list.noAccess': 'You do not have permission to view roles.',
 	'eur.list.loadFailed': 'The roles could not be loaded.',
 	'eur.kind.system': 'Preset',
 	'eur.tier.short': 'Tier {tier}',
@@ -280,21 +279,21 @@ export const enAuthz: Record<keyof typeof jaAuthz, string> = {
 	'eur.d.systemNote': 'A preset role: it cannot be changed or deleted.',
 	'eur.d.aboveCeiling':
 		'This role is above grant tier {ceiling}, the highest you may handle: it is shown only.',
-	'eur.d.holders': 'Users given it directly',
+	'eur.d.holders': 'Users with direct assignments',
 	'eur.d.holders.desc':
-		'Users given this role themselves. Those holding it through a group are on each group’s Roles tab.',
+		'Users assigned this role directly. For assignments through a group, open that group’s Roles tab.',
 	'eur.d.holders.count': '{count} direct grants.',
 	'eur.d.holders.col.user': 'User',
-	'eur.d.holders.col.scope': 'Where it holds',
+	'eur.d.holders.col.scope': 'Scope',
 	'eur.d.holders.col.ends': 'Ends',
 	'eur.d.holders.empty': 'Nobody is given it directly',
 	'eur.d.holders.loadFailed': 'The grants could not be loaded.',
-	'eur.d.groups': 'Groups given it',
+	'eur.d.groups': 'Groups assigned this role',
 	'eur.d.groups.desc':
 		'Groups this role is granted to: every member of such a group, and of the groups below it, holds it.',
 	'eur.d.groups.count': '{count} group grants.',
 	'eur.d.groups.col.group': 'Group',
-	'eur.d.groups.col.scope': 'Where it holds',
+	'eur.d.groups.col.scope': 'Scope',
 	'eur.d.groups.col.ends': 'Ends',
 	'eur.d.groups.empty': 'No group is given it',
 	'eur.d.groups.deleted': 'A deleted group',
@@ -315,7 +314,7 @@ export const enAuthz: Record<keyof typeof jaAuthz, string> = {
 	// Access → Access check
 	'acc.page.desc':
 		'Whether a user may do something, answered as the Check API answers a service’s backend, with why (the roles, groups or relationships that allowed it). Nothing is written.',
-	'acc.noAccess': 'You may not run the access check.',
+	'acc.noAccess': 'You do not have permission to run access checks.',
 	'acc.form.title': 'What to check',
 	'acc.form.subject': 'User',
 	'acc.form.subjectRequired': 'Choose a user.',
@@ -390,7 +389,8 @@ export const enAuthz: Record<keyof typeof jaAuthz, string> = {
 	'set.section.dynamicGroups.desc':
 		'How long a membership a dynamic rule gave keeps granting without being checked again.',
 	'set.section.rbacClaims': 'Role information in tokens',
-	'set.section.rbacClaims.desc': 'The claims ID and access tokens carry. None ticked: none.',
+	'set.section.rbacClaims.desc':
+		'Claims to include in ID tokens and access tokens. Leave all options unchecked to include none of these claims.',
 	'set.k.feature.enable_abac': 'Attribute rules (ABAC)',
 	'set.k.feature.enable_abac.desc':
 		'After roles, per-resource permissions and relationships, also decide by the tenant’s attribute rules.',
@@ -406,7 +406,7 @@ export const enAuthz: Record<keyof typeof jaAuthz, string> = {
 	'set.k.feature.enable_check_api.desc': '/api/check answers, for every tenant.',
 	'set.k.groups.dynamic_freshness_seconds': 'Dynamic membership lifetime (seconds)',
 	'set.k.groups.dynamic_freshness_seconds.desc':
-		'Checked again and renewed once less than half is left; a check that finds the result out of date or failing stops the membership at once. Shorter stops sooner, at the cost of more scheduled work.',
+		'Memberships are checked and renewed when less than half their validity period remains. A check that finds a stale or failed result ends the membership immediately. A shorter period stops access sooner but requires more scheduled work.',
 	'set.k.tokens.rbac_id_token_claims': 'ID token',
 	'set.k.tokens.rbac_id_token_claims.desc': 'The role information ID tokens carry.',
 	'set.k.tokens.rbac_access_token_claims': 'Access token',
@@ -421,7 +421,7 @@ export const enAuthz: Record<keyof typeof jaAuthz, string> = {
 	// Settings → Authorization → Check API keys
 	'az.keys.title': 'Check API keys',
 	'az.keys.desc':
-		'Keys a service’s backend uses to ask the Check API about any of this tenant’s users. Create one here (its secret is shown once) and revoke it when it is no longer needed.',
+		'A service’s backend uses these keys to query the Check API for this tenant’s users. Create a key here and revoke it when it is no longer needed. Its secret is shown only once.',
 	'az.keys.col.key': 'Key',
 	'az.keys.col.operations': 'Operations',
 	'az.keys.col.state': 'State',
@@ -434,12 +434,12 @@ export const enAuthz: Record<keyof typeof jaAuthz, string> = {
 	'az.keys.revoke': 'Revoke',
 	'az.keys.revoke.title': 'Revoke {name}?',
 	'az.keys.revoke.body':
-		'Backends using this key can no longer call the Check API, at once. This cannot be undone.',
+		'Backends using this key immediately lose access to the Check API. This cannot be undone.',
 	'az.keys.toast.revoked': '{name} revoked',
 	'az.keys.new.open': 'Create key',
 	'az.keys.new.title': 'Create a Check API key',
 	'az.keys.new.desc':
-		'The key belongs to tenant {tenant}. Its secret is shown once, after it is created.',
+		'The key belongs to tenant {tenant}. Its secret is shown only once, after creation.',
 	'az.keys.new.submit': 'Create key',
 	'az.keys.new.name': 'Name',
 	'az.keys.new.client': 'Client ID',
@@ -466,7 +466,7 @@ export const enAuthz: Record<keyof typeof jaAuthz, string> = {
 	'az.keys.secret.warning':
 		'This secret is shown only once. It will not be shown again after you close this panel; if it is lost, revoke the key and create a new one.',
 	'az.keys.secret.label': 'API key (secret)',
-	'az.keys.secret.done': 'I have saved it',
+	'az.keys.secret.done': 'I have saved the key',
 	'az.picker.groupTypedId': 'Use this group ID',
 	'az.picker.groupSearchRefused': 'Group search was refused; the ID is used as typed',
 	'az.picker.searchRefused': 'You may not search users: used as a user ID',
@@ -494,7 +494,7 @@ export const enAuthz: Record<keyof typeof jaAuthz, string> = {
 		'Rules are additive: a deny never takes back a permission a role already gives. To require group membership and an attribute together, do not also give that permission to the group through a role.',
 	'pol.create': 'Create policy',
 	'pol.all': 'All',
-	'pol.list.noAccess': 'You may not see policies.',
+	'pol.list.noAccess': 'You do not have permission to view policies.',
 	'pol.list.title': 'Policies',
 	'pol.list.loadFailed': 'The policies could not be loaded.',
 	'pol.list.noMatch': 'No policy matches.',
@@ -523,7 +523,7 @@ export const enAuthz: Record<keyof typeof jaAuthz, string> = {
 	'pol.edit.notFound': 'The policy was not found. Another administrator may have deleted it.',
 	'pol.edit.loadFailed': 'The policy could not be loaded.',
 	'pol.edit.readOnly':
-		'You may see this policy but not change it (changing needs the roles’ write permission).',
+		'You can view this policy but cannot edit it. Editing requires permission to write roles.',
 	'pol.edit.profile': 'Policy',
 	'pol.edit.name': 'Name',
 	'pol.edit.nameRequired': 'Enter a name.',
@@ -531,7 +531,7 @@ export const enAuthz: Record<keyof typeof jaAuthz, string> = {
 	'pol.edit.description': 'Description',
 	'pol.edit.effect': 'Effect',
 	'pol.edit.effectInfo':
-		'A rule that allows grants; a rule that denies refuses. Rules are additive: a deny does not override a permission a role already grants.',
+		'An allow rule grants access; a deny rule rejects it. Rules are additive: a deny does not override a permission already granted by a role.',
 	'pol.edit.priority': 'Priority',
 	'pol.edit.priorityInfo': 'Rules are evaluated from the highest priority down. A whole number.',
 	'pol.edit.priorityInvalid': 'Enter a whole number.',
@@ -546,9 +546,9 @@ export const enAuthz: Record<keyof typeof jaAuthz, string> = {
 	'pol.edit.conditions': 'Conditions',
 	'pol.edit.conditionsHint': 'All of them must hold for the policy to apply.',
 	'pol.error.dynamicNegative':
-		'A dynamic group cannot be used here. Dynamic groups can only be used in the positive conditions of allow policies: a policy that says “not in”, or a deny policy, relies on non-membership, and a dynamic group’s membership is only eventually up to date, so a former member could still pass.',
+		'Dynamic groups can only be used in positive conditions of allow policies. Conditions such as “not in” and deny policies rely on non-membership. Dynamic group memberships are updated asynchronously, so a former member could still be allowed access.',
 	'pol.edit.dynamicHint':
-		'Dynamic groups (and groups with dynamic groups below them) can only be used in the positive conditions of an allow policy. “Not in any group” and deny policies rely on non-membership, which is only eventually consistent for a dynamic group, so they are refused. “Same group” is refused in a deny policy while the tenant has dynamic groups.',
+		'Dynamic groups, including groups with dynamic child groups, can only be used in positive conditions of allow policies. “Not in any group” and deny policies rely on non-membership, which may be out of date for a dynamic group, so these combinations are rejected. “Same group” is also rejected in a deny policy while this tenant has dynamic groups.',
 	'pol.edit.noConditions': 'No conditions: the policy always applies to what it covers.',
 	'pol.edit.addCondition': 'Add a condition',
 	'pol.edit.addConditionPlaceholder': 'Add a condition…',
@@ -561,7 +561,7 @@ export const enAuthz: Record<keyof typeof jaAuthz, string> = {
 	'pol.delete.desc': 'The policy stops applying at once. This cannot be undone.',
 	'pol.delete.action': 'Delete policy',
 	'pol.delete.confirmTitle': 'Delete “{name}”?',
-	'pol.delete.confirmBody': 'Checks stop using this policy right away.',
+	'pol.delete.confirmBody': 'Access checks stop using this policy immediately.',
 	'pol.cond.asJson': 'Edit as JSON',
 	'pol.cond.asFields': 'Edit as fields',
 	'pol.cond.remove': 'Remove',
@@ -577,7 +577,7 @@ export const enAuthz: Record<keyof typeof jaAuthz, string> = {
 		'This JSON cannot be shown as fields: it is not a condition of this type, or holds a value the fields cannot draw.',
 	'pol.sim.title': 'Try the policies',
 	'pol.sim.desc':
-		'Whether the policies would allow a user to do something to a resource, and which policy decided. Nothing is saved. A user’s groups are found by the server unless some are given.',
+		'Check whether the policies would allow a user to act on a resource and see which policy decides the result. Nothing is saved. The server reads the user’s groups unless you provide groups for the simulation.',
 	'pol.sim.subject': 'User',
 	'pol.sim.subjectRequired': 'Pick a user.',
 	'pol.sim.subjectGroups': 'User’s groups',
@@ -628,7 +628,7 @@ export const enAuthz: Record<keyof typeof jaAuthz, string> = {
 	// Relationships (Access → Relationships)
 	'rb.page.desc':
 		'Who has which relation on which object, and how a relation is computed from others.',
-	'rb.noAccess': 'You may not see relationships.',
+	'rb.noAccess': 'You do not have permission to view relationships.',
 	'rb.readOnly': 'You can see relationships but not change them.',
 	'rb.scope.note':
 		'Lists show the tuples and definitions as stored: the members of a group are listed as the group (list operations omit users who are only reachable as members of a group). A check follows the paths the definitions declare, and nothing else: a relation with no definition counts only the tuples written for it. Relationships only count while “Relationships” is on in Settings → Authorization.',
@@ -648,7 +648,7 @@ export const enAuthz: Record<keyof typeof jaAuthz, string> = {
 	'rb.tuple.omitted':
 		'The API left out some subjects that are only reachable as members of a group.',
 	'rb.tuple.computedOmitted':
-		'The API left out access that is only reached through computed relations. Use a check to see it.',
+		'The API omitted access granted only through computed relations. Use an access check to see that access.',
 	'rb.tuple.add': 'Add tuple',
 	'rb.tuple.col.subject': 'Subject',
 	'rb.tuple.col.relation': 'Relation',
@@ -685,10 +685,10 @@ export const enAuthz: Record<keyof typeof jaAuthz, string> = {
 	'rb.tuple.sourceType': 'Child object type',
 	'rb.tuple.sourceId': 'Child object ID',
 	'rb.tuple.objectHint':
-		'Only for a path the child object’s definition declares with “follow a relation to another object”: the child points at its parent (such as a document whose parent is a folder). Set the child here and the parent below.',
+		'Use this for a path declared with “follow a relation to another object”. The child points to its parent, such as a document in a folder. Select the child object here and its parent below.',
 	'rb.tuple.relation': 'Relation',
 	'rb.tuple.edgeRelationHint':
-		'The relation the child’s definition follows to its parent (such as parent).',
+		'The relation followed from the child object to its parent, such as parent.',
 	'rb.tuple.toType': 'Object type',
 	'rb.tuple.toId': 'Object ID',
 	'rb.tuple.ends': 'Ends (optional)',

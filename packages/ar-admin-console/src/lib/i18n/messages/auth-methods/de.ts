@@ -53,7 +53,7 @@ export const deAuthMethods: { [K in keyof typeof jaAuthMethods]: string } = {
 	'am.methods.did': 'DID',
 	'am.methods.didHint':
 		'Konten mit einer verknüpften DID (did:web oder did:key) können sich durch Signieren einer Challenge anmelden. Nur Mandanten, die diese Einstellung aktivieren, können sie verwenden.',
-	'am.methods.directoryPassword': 'Directory Password',
+	'am.methods.directoryPassword': 'Verzeichnispasswort',
 	'am.methods.directoryPasswordHint':
 		'Passwörter eines Organisationsverzeichnisses über Authrim Wordwarden prüfen.',
 	'am.methods.notConfigured': 'Nicht konfiguriert',

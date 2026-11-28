@@ -60,7 +60,7 @@
 	<!-- A date alone carries no zone, but next to another zone's date it must say which is which. -->
 	{@const label = (item: { text: string; zone: string }) =>
 		style === 'date' && secondary ? `${item.text} ${item.zone}` : item.text}
-	<span class="datetime" class:datetime--stacked={stacked} title={full || undefined}>
+	<span class="datetime" dir="ltr" class:datetime--stacked={stacked} title={full || undefined}>
 		<time datetime={primary.iso}>{label(primary)}</time>
 		{#if secondary}<span class="datetime__other">{label(secondary)}</span>{/if}
 	</span>
@@ -75,6 +75,7 @@
 		align-items: baseline;
 		gap: 0 8px;
 		font-family: var(--font-mono);
+		font-size: var(--fs-caption);
 		font-variant-numeric: tabular-nums;
 		/* Digits and zone labels keep their order in right-to-left pages. */
 		unicode-bidi: isolate;

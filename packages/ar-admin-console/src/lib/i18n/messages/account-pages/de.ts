@@ -71,7 +71,7 @@ export const deAccountPages: Record<keyof typeof jaAccountPages, string> = {
 
 	'ap.builder.hint':
 		'Ziehen Sie einen Screen von links auf die Seite (Hinzufügen setzt ihn ans Ende). Mit zwei Spalten in einer Zeile werden die Screens darin halb breit. Verschieben Sie per Ziehen. Wählen Sie einen Platz, um rechts festzulegen, wann er angezeigt wird.',
-	'ap.screens.title': 'Screens',
+	'ap.screens.title': 'Bildschirme',
 	'ap.screens.none': 'Es gibt keine Screens zum Hinzufügen.',
 	'ap.screens.all': 'Alle Screens sind platziert.',
 	'ap.screens.add': 'Hinzufügen',
@@ -83,7 +83,7 @@ export const deAccountPages: Record<keyof typeof jaAccountPages, string> = {
 
 	'ap.inspector.title': 'Platzeinstellungen',
 	'ap.inspector.none': 'Wählen Sie einen Platz, um ihn hier einzustellen.',
-	'ap.inspector.screen': 'Screen',
+	'ap.inspector.screen': 'Bildschirm',
 	'ap.inspector.editScreen': 'Screen bearbeiten',
 	'ap.inspector.enabled': 'Auf dieser Seite anzeigen',
 	'ap.inspector.condition': 'Angezeigt, wenn',

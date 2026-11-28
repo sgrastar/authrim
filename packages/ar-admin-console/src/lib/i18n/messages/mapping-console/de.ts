@@ -10,7 +10,7 @@ export const deMappingConsole: Record<keyof typeof jaMappingConsole, string> = {
 	'mc.nav.back': 'Zurück',
 	'mc.nav.editSet': 'Set bearbeiten',
 	'mc.nav.tenants': 'Mandanten',
-	'mc.nav.sets': 'Mappings',
+	'mc.nav.sets': 'Zuordnungen',
 	'mc.nav.mapping': 'Regeln auswählen',
 	'mc.nav.test': 'Gesendete Informationen testen',
 	'mc.nav.history': 'Änderungsverlauf',

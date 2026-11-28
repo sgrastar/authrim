@@ -22,14 +22,14 @@ export const deCompliance: Record<keyof typeof jaCompliance, string> = {
 	'cmp.overall': 'Gesamt',
 	'cmp.overall.desc':
 		'Der schlechteste Status der Prüfungen. Jede Prüfung ist ein Fakt, den Authrim aus dem liest, was es durchsetzt.',
-	'cmp.frameworks': 'Frameworks',
+	'cmp.frameworks': 'Rahmenwerke',
 	'cmp.frameworks.desc':
 		'Jedes Framework zählt die Prüfungen, die seine Kontrollen stützen. Authrim deckt nur diese Kontrollen ab; ein Framework braucht auch die organisatorischen.',
 	'cmp.frameworkCounts': '{compliant} konform · {warning} zu prüfen · {nonCompliant} nicht konform',
 	'cmp.checks': 'Prüfungen',
 	'cmp.col.check': 'Prüfung',
 	'cmp.col.facts': 'Fakten',
-	'cmp.col.frameworks': 'Frameworks',
+	'cmp.col.frameworks': 'Rahmenwerke',
 	'cmp.check.data_retention_enforced': 'Daten werden gemäß Aufbewahrung gelöscht',
 	'cmp.check.audit_logging': 'Audit-Protokollierung',
 	'cmp.check.admin_mfa': 'Admins haben MFA',

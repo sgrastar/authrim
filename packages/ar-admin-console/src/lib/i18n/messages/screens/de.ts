@@ -124,7 +124,7 @@ export const deScreens: Record<keyof typeof jaScreens, string> = {
 	'sc.part.account_device_list_widget.desc': 'Registrierte Geräte und das aktuell genutzte.',
 	'sc.part.account_session_widget': 'Sitzungen',
 	'sc.part.account_session_widget.desc': 'Angemeldete Sitzungen, jeweils mit Abmeldung.',
-	'sc.part.account_passkey_widget': 'Passkeys',
+	'sc.part.account_passkey_widget': 'Passschlüssel',
 	'sc.part.account_passkey_widget.desc':
 		'Passkey-Liste, Registrierung und Entfernung mit erneuter Authentifizierung.',
 	'sc.part.account_totp_widget': 'Authenticator-App',

@@ -170,9 +170,9 @@ export const deAccountFlows: Record<keyof typeof jaAccountFlows, string> = {
 		'Die SAML-Dienste (SPs) konnten nicht geladen werden. Versuchen Sie es gleich noch einmal.',
 	'af.saml.none':
 		'Dieser Mandant hat noch keinen aktiven SAML-Dienst (SP). Registrieren Sie einen auf der SAML-Seite und wählen Sie ihn dann hier.',
-	'af.field.reg.appScope': 'Scope',
+	'af.field.reg.appScope': 'Umfang',
 	'af.hint.reg.appScope': 'Durch Leerzeichen getrennte OIDC-Scopes; openid ist erforderlich.',
-	'af.field.reg.appReturnTo': 'Final Return To',
+	'af.field.reg.appReturnTo': 'Endgültige Rückkehr zu',
 	'af.hint.reg.appReturnTo':
 		'Ein Pfad oder eine vertrauenswürdige HTTPS-URL nach dem Callback der Service-App (optional).',
 	'af.part.reg-extra-screen': 'Bildschirm {n}',
@@ -223,7 +223,7 @@ export const deAccountFlows: Record<keyof typeof jaAccountFlows, string> = {
 	'af.group.syncTiming': 'Wann synchronisiert wird',
 	'af.group.csvFormat': 'Dateiformat',
 	'af.part.sync-about': 'Name und das andere System',
-	'af.part.sync-mapping': 'Mapping',
+	'af.part.sync-mapping': 'Kartierung',
 	'af.part.sync-role': 'Rollenzuweisung',
 	'af.part.sin-match': 'Wie Benutzer abgeglichen werden',
 	'af.part.sin-update': 'Aktualisierungen und Entfernungen',
@@ -250,7 +250,7 @@ export const deAccountFlows: Record<keyof typeof jaAccountFlows, string> = {
 	'af.lead.csv-match':
 		'Legen Sie fest, wie eine Zeile mit einem vorhandenen Benutzer abgeglichen wird und wie sie ihn aktualisiert.',
 	'af.field.partner': 'Name des anderen Systems',
-	'af.field.mappingSet': 'Mapping',
+	'af.field.mappingSet': 'Kartierung',
 	'af.field.role': 'Rolle',
 	'af.field.matchKey': 'Feld zum Auffinden des Benutzers',
 	'af.field.sin.onMissing': 'Wenn kein Benutzer passt',
@@ -335,7 +335,7 @@ export const deAccountFlows: Record<keyof typeof jaAccountFlows, string> = {
 	'af.field.sout.groups': 'Zu sendende Gruppen',
 	'af.syncGroup.engineering': 'Entwicklung',
 	'af.syncGroup.sales': 'Vertrieb',
-	'af.syncGroup.support': 'Support',
+	'af.syncGroup.support': 'Unterstützung',
 
 	'af.method.passkey': 'Passkey',
 	'af.method.password': 'Passwort',

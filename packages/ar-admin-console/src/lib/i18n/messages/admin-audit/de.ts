@@ -33,7 +33,7 @@ export const deAdminAudit: Record<keyof typeof jaAdminAudit, string> = {
 	'aud.actor.agent': 'Agent',
 	'aud.actor.unrecorded': 'Art nicht erfasst',
 	'aud.actor.unknown': 'Unbekannt',
-	'aud.stepUp.badge': 'Step-up',
+	'aud.stepUp.badge': 'Steigern Sie',
 	'aud.stepUp.summary': '{level}: {operation}',
 	'aud.action.admin.step_up.receipt_issued': 'Zusätzliche Prüfung (Step-up) abgeschlossen',
 	'aud.level.L1': 'L1 (Passkey)',
@@ -63,8 +63,8 @@ export const deAdminAudit: Record<keyof typeof jaAdminAudit, string> = {
 	'aud.detail.changesFailed':
 		'Die Änderungen konnten nicht geladen werden. Bitte versuchen Sie es erneut.',
 	'aud.detail.changesNone': 'Dieser Eintrag enthält keine Änderung.',
-	'aud.severity.debug': 'Debug',
-	'aud.severity.info': 'Information',
+	'aud.severity.debug': 'Debuggen',
+	'aud.severity.info': 'Informationen',
 	'aud.severity.warn': 'Warnung',
 	'aud.severity.error': 'Fehler',
 	'aud.severity.critical': 'Kritisch'

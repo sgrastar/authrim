@@ -155,7 +155,7 @@ export const deLaunchers: { [K in keyof typeof jaLaunchers]: string } = {
 
 	'ln.preview.caption': '{n} von 8 Spalten breit',
 	'ln.preview.unnamed': 'Ohne Namen',
-	'ln.preview.legacy': 'Legacy',
+	'ln.preview.legacy': 'Vermächtnis',
 	'ln.preview.favorite': 'Kann zu den Favoriten hinzugefügt werden',
 	'ln.preview.newTab': 'Öffnet in einem neuen Tab',
 	'ln.preview.sameTab': 'Öffnet im selben Tab',

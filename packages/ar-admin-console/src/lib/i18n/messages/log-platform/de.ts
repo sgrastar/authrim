@@ -77,7 +77,7 @@ export const deLogPlatform: Record<keyof typeof jaLogPlatform, string> = {
 	'lplat.archive.budget.detail': 'Datendateien {files} / {max}',
 	'lplat.archive.records': 'Datensätze',
 	'lplat.archive.files': 'Datendateien',
-	'lplat.archive.snapshots': 'Snapshots',
+	'lplat.archive.snapshots': 'Schnappschüsse',
 	'lplat.archive.lastCommit': 'Letzter Commit',
 	'lplat.archive.lastCompaction': 'Letzte Verdichtung',
 	'lplat.archive.never': 'Noch keine',
