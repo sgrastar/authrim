@@ -261,16 +261,24 @@ it('redeems a Social code with only the requested openid scope', async () => {
 });
 
 describe('redemption checks of a Direct Auth code', () => {
-  it('refuses a scope beyond the client’s allowed scopes', async () => {
-    await useArtifact(bound);
-    useCodeStore(
-      env,
-      createAuthCodeData({ redirectUri: DIRECT_AUTH_REDIRECT_URI, scope: 'openid admin' })
-    );
-    const result = await postToken(env, finishBody(), { DPoP: 'dpop-proof' });
-    expectOAuthError(result, 400, 'invalid_scope', 'Authorization grant scope is not allowed');
-    expect(mocks.createAccessToken).not.toHaveBeenCalled();
-  });
+  it.each(['allowed_scopes', 'requestable_scopes'] as const)(
+    'refuses a scope beyond the client’s %s through the Direct Auth finish grant',
+    async (scopeField) => {
+      mocks.getClientCached.mockResolvedValue(
+        createPublicClient({ allowed_scopes: ['openid', 'admin'], [scopeField]: ['openid'] })
+      );
+      const consumeArtifact = await useArtifact(bound);
+      const store = useCodeStore(
+        env,
+        createAuthCodeData({ redirectUri: DIRECT_AUTH_REDIRECT_URI, scope: 'openid admin' })
+      );
+      const result = await postToken(env, finishBody(), { DPoP: 'dpop-proof' });
+      expectOAuthError(result, 400, 'invalid_scope', 'Authorization grant scope is not allowed');
+      expect(consumeArtifact).toHaveBeenCalledOnce();
+      expect(store.consumeCodeRpc).toHaveBeenCalledOnce();
+      expect(mocks.createAccessToken).not.toHaveBeenCalled();
+    }
+  );
 
   it('refuses an authentication below the AAL a scope requires', async () => {
     useTenantSettings(env, {
