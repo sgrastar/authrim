@@ -7,4 +7,7 @@ describe('ar-auth CORS request headers', () => {
       'x-authrim-relay'
     );
   });
+  it('lets browser SDKs name the screen their Human Verification proof belongs to', () => {
+    expect(AUTH_CORS_ALLOW_HEADERS).toContain('X-Authrim-Human-Verification-Action');
+  });
 });

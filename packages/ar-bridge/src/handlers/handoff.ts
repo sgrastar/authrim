@@ -1,3 +1,5 @@
+import { directAuthFlowAllowsMethod } from '@authrim/ar-lib-core/services/direct-auth-flow-policy';
+import { generateAuthCode } from '../utils/direct-auth-code';
 /**
  * Handoff Token Verification Handler
  * POST /handoff/verify
@@ -50,6 +52,14 @@ type HandoffRequestBody = {
   handoff_token: string;
   state: string;
   client_id: string;
+  response_mode?: 'direct_auth';
+  code_challenge?: string;
+  code_challenge_method?: 'S256';
+};
+type HandoffArtifactResult = {
+  direct_auth_artifact: string;
+  expires_in: number;
+  provider_id: string;
 };
 type HandoffSessionResult = {
   rpAccessToken: string;
@@ -165,7 +175,7 @@ async function createHandoffSession(
   c: Context<{ Bindings: Env }>,
   body: HandoffRequestBody,
   options: { dpopJkt?: string }
-): Promise<HandoffSessionResult | Response> {
+): Promise<HandoffSessionResult | HandoffArtifactResult | Response> {
   const log = getLogger(c).module('HANDOFF');
   const clientIp = c.req.header('cf-connecting-ip') || 'unknown';
   const { handoff_token, state, client_id } = body;
@@ -306,6 +316,11 @@ async function createHandoffSession(
       external_provider_usage_key?: unknown;
       /** `signup` where that sign-in created the account; otherwise it signed in to one. */
       external_provider_usage?: unknown;
+      provider_id?: string;
+      provider_slug?: string;
+      scope?: string;
+      attempt_interaction_id?: string;
+      authorization_challenge_id?: string;
     };
   };
 
@@ -336,6 +351,14 @@ async function createHandoffSession(
     });
     return createErrorResponse(c, AR_ERROR_CODES.AUTH_INVALID_CODE);
   }
+
+  if (body.response_mode === 'direct_auth' && handoffData.metadata.aud !== 'handoff')
+    return handoffOAuthError(
+      c,
+      'invalid_request',
+      'This handoff only supports cookie finalization',
+      400
+    );
 
   if (
     handoffData.metadata.aud === 'saml_sp_cookie_handoff' &&
@@ -444,6 +467,12 @@ async function createHandoffSession(
 
   // Use explicit type annotation after null check
   const asSession: Session = asSessionResult;
+  if (
+    asSession.userId !== handoffData.userId ||
+    !Number.isFinite(asSession.expiresAt) ||
+    asSession.expiresAt <= Date.now()
+  )
+    return createErrorResponse(c, AR_ERROR_CODES.AUTH_SESSION_EXPIRED);
 
   // 7. Read the verified artifact user from the account that owns its Core and PII.
   // Client definitions above remain in tenant metadata.
@@ -476,13 +505,102 @@ async function createHandoffSession(
     return createErrorResponse(c, AR_ERROR_CODES.USER_INVALID_CREDENTIALS);
   }
 
+  if (body.response_mode === 'direct_auth') {
+    if (
+      !options.dpopJkt ||
+      body.code_challenge_method !== 'S256' ||
+      !body.code_challenge ||
+      !/^[A-Za-z0-9_-]{43}$/.test(body.code_challenge)
+    )
+      return handoffOAuthError(c, 'invalid_request', 'S256 PKCE is required', 400);
+    const providerId = handoffData.metadata.provider_id ?? asSession.data?.external_provider_id;
+    if (typeof providerId !== 'string' || !providerId)
+      return handoffOAuthError(c, 'invalid_request', 'Missing handoff provider binding', 400);
+    const artifact = await generateAuthCode(
+      c.env,
+      tenantId,
+      handoffData.userId,
+      body.code_challenge,
+      {
+        method: 'external_idp',
+        ...(handoffData.metadata.scope !== undefined ? { scope: handoffData.metadata.scope } : {}),
+        client_id,
+        channel: 'browser',
+        provider_id: providerId,
+        provider_slug: handoffData.metadata.provider_slug,
+        ...(handoffData.metadata.attempt_interaction_id
+          ? { attempt_interaction_id: handoffData.metadata.attempt_interaction_id }
+          : {}),
+        ...(handoffData.metadata.authorization_challenge_id
+          ? { authorization_challenge_id: handoffData.metadata.authorization_challenge_id }
+          : {}),
+        ...(handoffData.metadata.external_provider_usage === 'signup' ? { usage: 'signup' } : {}),
+        ...(asSession.data?.upstream_acr ? { upstream_acr: asSession.data.upstream_acr } : {}),
+        ...(asSession.data?.reauth_proven_at
+          ? {
+              reauth_proven_at: asSession.data.reauth_proven_at,
+              reauth_proven_amr: asSession.data.reauth_proven_amr,
+            }
+          : {}),
+        created_at: Date.now(),
+      },
+      {
+        dpopJkt: options.dpopJkt,
+        sessionData: asSession.data,
+        authTime:
+          typeof asSession.createdAt === 'number' && Number.isFinite(asSession.createdAt)
+            ? Math.floor(asSession.createdAt / 1000)
+            : undefined,
+      }
+    );
+    return { direct_auth_artifact: artifact, expires_in: 60, provider_id: providerId };
+  }
+  // SAML handoffs retain their protocol-specific browser-session gate. External IdP handoffs
+  // obey the same current service policy as Direct Auth managed sessions.
+  if (handoffData.metadata.aud === 'handoff') {
+    try {
+      const metadata = {
+        method: 'external_idp',
+        provider_id: handoffData.metadata.provider_id ?? asSession.data?.external_provider_id,
+        provider_slug: handoffData.metadata.provider_slug,
+        attempt_interaction_id: handoffData.metadata.attempt_interaction_id,
+        authorization_challenge_id: handoffData.metadata.authorization_challenge_id,
+        ...(handoffData.metadata.external_provider_usage === 'signup' ? { usage: 'signup' } : {}),
+      };
+      if (
+        !(await directAuthFlowAllowsMethod(
+          c.env,
+          authCtx.coreAdapter,
+          tenantId,
+          client_id,
+          metadata,
+          { managedSession: true }
+        ))
+      )
+        return handoffOAuthError(
+          c,
+          'access_denied',
+          'The service Flow does not allow this authentication method',
+          403
+        );
+    } catch {
+      return handoffOAuthError(
+        c,
+        'temporarily_unavailable',
+        'Authentication Flow settings are unavailable',
+        503
+      );
+    }
+  }
   // 8. Issue a new RP-specific Access Token (Session)
   // ⚠️ Important: Do not return the AS SessionID directly (XSS mitigation)
   const { stub: rpSessionStore, sessionId: rpAccessToken } = await getSessionStoreForNewSession(
     c.env,
     tenantId
   );
-  const rpTokenTTL = 60 * 60; // 1 hour (short-lived)
+  const rpTokenTTL = Math.min(60 * 60, Math.floor((asSession.expiresAt - Date.now()) / 1000));
+
+  if (rpTokenTTL <= 0) return createErrorResponse(c, AR_ERROR_CODES.AUTH_SESSION_EXPIRED);
 
   await rpSessionStore.createSessionRpc(
     rpAccessToken,
@@ -507,6 +625,15 @@ async function createHandoffSession(
             reauth_proven_amr: asSession.data.reauth_proven_amr,
             reauth_proven_at: asSession.data.reauth_proven_at,
           }
+        : {}),
+      ...(typeof asSession.data?.runtime_interaction_id === 'string'
+        ? { runtime_interaction_id: asSession.data.runtime_interaction_id }
+        : {}),
+      ...(asSession.data?.session_profile_id
+        ? { session_profile_id: asSession.data.session_profile_id }
+        : {}),
+      ...(asSession.data?.session_extension
+        ? { session_extension: asSession.data.session_extension }
         : {}),
       client_id,
       audience: 'rp', // Mark explicitly as an RP token
@@ -551,6 +678,15 @@ export async function handleHandoffVerify(c: Context<{ Bindings: Env }>): Promis
       });
     }
 
+    if (body.response_mode !== undefined && body.response_mode !== 'direct_auth')
+      return handoffOAuthError(c, 'invalid_request', 'Unsupported response mode', 400);
+    if (
+      body.response_mode === 'direct_auth' &&
+      (body.code_challenge_method !== 'S256' ||
+        !body.code_challenge ||
+        !/^[A-Za-z0-9_-]{43}$/.test(body.code_challenge))
+    )
+      return handoffOAuthError(c, 'invalid_request', 'S256 PKCE is required', 400);
     const include = parseHandoffInclude(c);
     if (include instanceof Response) {
       return include;
@@ -623,6 +759,10 @@ export async function handleHandoffVerify(c: Context<{ Bindings: Env }>): Promis
       return handoffSession;
     }
 
+    if ('direct_auth_artifact' in handoffSession) {
+      c.header('Cache-Control', 'no-store');
+      return c.json(handoffSession);
+    }
     // 9. Return the response
     c.header('Cache-Control', 'no-store');
     c.header('Pragma', 'no-cache');
@@ -665,11 +805,13 @@ export async function handleHandoffFinalize(c: Context<{ Bindings: Env }>): Prom
       });
     }
 
-    const handoffSession = await createHandoffSession(c, body, {});
+    const handoffSession = await createHandoffSession(c, { handoff_token, state, client_id }, {});
     if (handoffSession instanceof Response) {
       return handoffSession;
     }
 
+    if ('direct_auth_artifact' in handoffSession)
+      return handoffOAuthError(c, 'invalid_request', 'Invalid finalize response', 400);
     const isSecure = new URL(c.req.url).protocol === 'https:';
     setCookie(c, 'authrim_session', handoffSession.rpAccessToken, {
       path: '/',

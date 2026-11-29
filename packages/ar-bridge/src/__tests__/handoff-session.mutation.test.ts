@@ -1,3 +1,7 @@
+import * as flowPolicy from '@authrim/ar-lib-core/services/direct-auth-flow-policy';
+vi.mock('@authrim/ar-lib-core/services/direct-auth-flow-policy', () => ({
+  directAuthFlowAllowsMethod: vi.fn().mockResolvedValue(true),
+}));
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Hono } from 'hono';
 import type { Env } from '@authrim/ar-lib-core';
@@ -138,11 +142,16 @@ beforeEach(() => {
   vi.useFakeTimers();
   vi.setSystemTime(NOW);
   vi.clearAllMocks();
+  vi.mocked(flowPolicy.directAuthFlowAllowsMethod).mockResolvedValue(true);
   m.moduleNames.length = 0;
   m.tenant.mockReset().mockReturnValue('tenant-1');
   m.consume.mockReset().mockResolvedValue(artifact());
   m.challengeStore.mockReset().mockResolvedValue({ consumeChallengeRpc: m.consume });
-  m.getSession.mockReset().mockResolvedValue({ data: { amr: ['pwd'], acr: 'acr-x' } });
+  m.getSession.mockReset().mockResolvedValue({
+    userId: 'user-1',
+    expiresAt: NOW + 3_600_000,
+    data: { amr: ['pwd'], acr: 'acr-x' },
+  });
   m.createSession.mockReset().mockResolvedValue(undefined);
   m.sessionStoreFor.mockReset().mockReturnValue({ stub: { getSessionRpc: m.getSession } });
   m.newSessionStore
@@ -232,7 +241,7 @@ describe('the session behind the artifact', () => {
 
 describe('the RP session', () => {
   it('creates a cookie session with the defaults of an external sign-in', async () => {
-    m.getSession.mockResolvedValue({ data: {} });
+    m.getSession.mockResolvedValue({ userId: 'user-1', expiresAt: NOW + 3_600_000, data: {} });
     await call('finalize');
     expect(m.newSessionStore).toHaveBeenCalledWith(expect.anything(), 'tenant-1');
     expect(m.createSession.mock.calls).toEqual([
@@ -257,6 +266,8 @@ describe('the RP session', () => {
 
   it('carries the AS session assurance over, and binds a DPoP session to its key', async () => {
     m.getSession.mockResolvedValue({
+      userId: 'user-1',
+      expiresAt: NOW + 3_600_000,
       data: {
         amr: ['pwd', 'otp'],
         acr: 'acr-high',
@@ -286,6 +297,8 @@ describe('the RP session', () => {
 
   it('keeps an empty unverified_amr, and drops malformed assurance evidence', async () => {
     m.getSession.mockResolvedValue({
+      userId: 'user-1',
+      expiresAt: NOW + 3_600_000,
       data: {
         unverified_amr: [],
         upstream_acr: 5,
@@ -300,7 +313,11 @@ describe('the RP session', () => {
       expect(data).not.toHaveProperty(key);
     }
     m.createSession.mockClear();
-    m.getSession.mockResolvedValue({ data: { reauth_proven_amr: ['pwd'], reauth_proven_at: '1' } });
+    m.getSession.mockResolvedValue({
+      userId: 'user-1',
+      expiresAt: NOW + 3_600_000,
+      data: { reauth_proven_amr: ['pwd'], reauth_proven_at: '1' },
+    });
     await call('finalize');
     expect(argRec(m.createSession, 0, 3)).not.toHaveProperty('reauth_proven_amr');
     expect(argRec(m.createSession, 0, 3)).not.toHaveProperty('unverified_amr');
@@ -381,7 +398,7 @@ describe('POST /handoff/verify', () => {
   });
 
   it('gives a session without data the defaults of an external sign-in', async () => {
-    m.getSession.mockResolvedValue({});
+    m.getSession.mockResolvedValue({ userId: 'user-1', expiresAt: NOW + 3_600_000 });
     await call('verify');
     expect(argRec(m.createSession, 0, 3)).toMatchObject({
       amr: ['external_idp'],

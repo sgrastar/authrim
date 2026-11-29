@@ -22,6 +22,11 @@ const flowProfiles = vi.hoisted(() => ({
     snapshot: { session_extension: { enabled: true, max_lifetime_ms: 30 * 86400 * 1000 } },
   })),
 }));
+// Profile resolution has its own service/SQL contract tests; this suite isolates session creation.
+vi.mock('@authrim/ar-lib-core/services/direct-auth-flow-policy', () => ({
+  directAuthFlowAllowsMethod: vi.fn(async () => true),
+}));
+
 vi.mock('../flow-session-profile', () => ({
   interactionAllowsSignInMethod: flowProfiles.allows,
   sessionTtlForInteraction: flowProfiles.ttl,

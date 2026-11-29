@@ -130,6 +130,7 @@ export async function runProvisioning(mocks: FixtureMocks, options: FixtureOptio
   const env = {
     RP_TOKEN_ENCRYPTION_KEY: ENCRYPTION_KEY,
     ISSUER_URL: 'https://auth.example.com',
+    AUTH_RUNTIME_PORTS: { authorizationCodes: { store: async () => undefined } },
     EXTERNAL_IDP_ACCOUNT_PROVISIONER: { getExternalIdpAccountProvisioningStatus: getStatus },
     ...options.env,
   } as unknown as Env;

@@ -32,7 +32,7 @@ import path from 'node:path';
 import { Hono } from 'hono';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { recordFlowStatementConsents } from '../login-runtime-flow';
-import type { DatabaseAdapter, Env } from '@authrim/ar-lib-core';
+import { csrfProtectionMiddleware, type DatabaseAdapter, type Env } from '@authrim/ar-lib-core';
 import { freshInstallMigrationFiles } from './helpers/real-sql';
 import { ChallengeStore } from '../../../ar-lib-core/dist/durable-objects/ChallengeStore';
 import { renderPortableMigrationSql } from '../../../ar-lib-core/dist/migrations/sql-portability';
@@ -69,6 +69,14 @@ const world = vi.hoisted(() => ({
   failNextTransaction: false,
   /** Writing an audit event fails. */
   failAudit: false,
+  realHumanVerification: false,
+  humanProofs: [] as string[],
+  noExistingUser: false,
+  socialEnabled: false,
+  createdUser: undefined as
+    | undefined
+    | { id: string; email: string; email_verified: number; created_at: string },
+  registrationInputs: [] as Array<Record<string, unknown>>,
   /** Runs after each read or write of the core database; a test can hold a request there. */
   afterStatement: undefined as undefined | ((sql: string) => Promise<void>),
 }));
@@ -89,27 +97,58 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
   };
   const authContext = () => ({
     coreAdapter: world.db,
-    repositories: { userCore: { findById: async () => ({ id: user.id, is_active: true }) } },
+    repositories: {
+      userCore: { findById: async (id: string) => ({ id, is_active: true }) },
+      client: {
+        findByClientId: async (id: string) => ({
+          client_id: id,
+          enabled: true,
+          redirect_uris: JSON.stringify([ORIGIN + '/auth/callback/popup']),
+        }),
+      },
+    },
   });
   return {
     ...actual,
     CanonicalRuntimeUserStore: class {
       async findById(userId: string) {
-        return userId === user.id ? user : null;
+        return userId === world.createdUser?.id
+          ? { ...user, ...world.createdUser }
+          : userId === user.id && !world.noExistingUser
+            ? user
+            : null;
       }
       async findByEmail(email: string) {
-        return email === user.email ? user : null;
+        return email === world.createdUser?.email
+          ? { ...user, ...world.createdUser }
+          : email === user.email && !world.noExistingUser
+            ? user
+            : null;
       }
       async findForOtpLogin(userId: string, trustedEmail: string) {
-        return userId === user.id ? { ...user, email: trustedEmail.toLowerCase() } : null;
+        return userId === world.createdUser?.id
+          ? { ...user, ...world.createdUser, email: trustedEmail.toLowerCase() }
+          : userId === user.id && !world.noExistingUser
+            ? { ...user, email: trustedEmail.toLowerCase() }
+            : null;
       }
       async findAccountAuthenticationState(userId: string) {
         return { userId, accountType: 'user', lifecycle: 'active', sourceVersionMs: 1_000 };
       }
+      async syncUser(input: { userId: string; email: string }) {
+        world.createdUser = {
+          id: input.userId,
+          email: input.email,
+          email_verified: 0,
+          created_at: new Date().toISOString(),
+        };
+      }
       async markEmailVerified() {
+        if (world.createdUser) world.createdUser.email_verified = 1;
         return true;
       }
       async markEmailVerifiedAndTouchLastLogin() {
+        if (world.createdUser) world.createdUser.email_verified = 1;
         return true;
       }
       async touchLastLogin() {
@@ -175,16 +214,28 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
   };
 });
 
-vi.mock('../registration-field-utils', () => ({
+vi.mock('../registration-field-utils', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../registration-field-utils')>()),
   buildCanonicalProfileRuntimeUserFields: () => ({ piiFields: {}, sensitiveValues: {} }),
-  validateRegistrationFieldSubmissionFromEnv: vi.fn(async () => ({ ok: true, values: {} })),
+  validateRegistrationFieldSubmissionFromEnv: vi.fn(
+    async (_env: unknown, _tenant: string, input: Record<string, unknown>) => {
+      world.registrationInputs.push(input);
+      return { ok: true, values: input };
+    }
+  ),
   persistRegistrationFieldValuesFromEnv: vi.fn(async () => undefined),
 }));
 
-vi.mock('../human-verification', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('../human-verification')>()),
-  verifyHumanVerificationForAction: vi.fn(async () => null),
-}));
+vi.mock('../human-verification', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../human-verification')>();
+  return {
+    ...actual,
+    verifyHumanVerificationForAction: vi.fn(
+      async (...args: Parameters<typeof actual.verifyHumanVerificationForAction>) =>
+        world.realHumanVerification ? actual.verifyHumanVerificationForAction(...args) : null
+    ),
+  };
+});
 
 // ---------------------------------------------------------------------------------------------
 // Stores
@@ -227,6 +278,9 @@ function createSessionStore() {
     },
     async getSessionRpc(sessionId: string) {
       return world.sessions.get(sessionId) ?? null;
+    },
+    async invalidateSessionRpc(sessionId: string) {
+      world.sessions.delete(sessionId);
     },
   };
 }
@@ -306,15 +360,43 @@ function createEnv(): Env {
     FLOW_RUNTIME_HMAC_SECRET: 'flow-runtime-secret',
     INVESTIGATION_SUBJECT_HMAC_KEYRING: INVESTIGATION_KEYRING,
     AUTHRIM_CONFIG: { get: async () => null },
+    AUTHRIM_ENVIRONMENT_NAME: 'test',
+    PLUGIN_RUNNER: {
+      runHumanVerification: async (input: { responseToken: string }) => {
+        world.humanProofs.push(input.responseToken);
+        return {
+          decision: input.responseToken.startsWith('proof-') ? 'allow' : 'deny',
+          reasonCode: 'test-provider',
+        };
+      },
+    },
     SETTINGS: {
       get: async (key: string) =>
         key === `settings:tenant:${TENANT}:authentication-methods`
           ? JSON.stringify({
+              ...(world.socialEnabled
+                ? {
+                    'authentication-methods.external_provider_usage': [
+                      { id: 'facebook', loginEnabled: true, signupEnabled: true },
+                    ],
+                  }
+                : {}),
               'authentication-methods.email_otp.login_enabled': true,
               'authentication-methods.email_otp.signup_enabled': true,
               'authentication-methods.email_otp.reauth_enabled': true,
+              ...(world.realHumanVerification
+                ? {
+                    'authentication-methods.human_verification.provider':
+                      'human-verification-cloudflare-turnstile',
+                    'authentication-methods.human_verification.login_enabled': true,
+                    'authentication-methods.human_verification.signup_enabled': true,
+                  }
+                : {}),
             })
-          : null,
+          : world.realHumanVerification &&
+              key === `plugins:enabled:human-verification-cloudflare-turnstile:tenant:${TENANT}`
+            ? 'true'
+            : null,
       put: async () => undefined,
       delete: async () => undefined,
     },
@@ -337,23 +419,61 @@ async function s256(verifier: string): Promise<string> {
 class Browser {
   cookies = new Map<string, string>();
   readonly env = createEnv();
-  private readonly app = new Hono<{ Bindings: Env }>();
+  private readonly app = new Hono<{ Bindings: Env; Variables: { tenantId: string } }>();
   /** Calls made, in order, as "METHOD /path -> status". */
   readonly calls: string[] = [];
   private readonly background: Array<Promise<unknown>> = [];
 
   constructor(
     handlers: typeof import('../login-runtime-flow'),
-    direct: typeof import('../direct-auth')
+    direct: typeof import('../direct-auth'),
+    withCsrf = false
   ) {
+    if (withCsrf) {
+      this.app.use('*', async (c, next) => {
+        c.set('tenantId', TENANT);
+        await next();
+      });
+      this.app.use('/api/v1/login/interactions/*', csrfProtectionMiddleware());
+      this.app.use('/api/v1/auth/direct/*', csrfProtectionMiddleware());
+      this.app.use('/handoff/*', csrfProtectionMiddleware());
+    }
     this.app.post('/api/v1/login/interactions/start', handlers.loginRuntimeInteractionStartHandler);
     this.app.post(
       '/api/v1/login/interactions/:interaction_id/submit',
       handlers.loginRuntimeInteractionSubmitHandler
     );
+    this.app.post(
+      '/api/v1/login/interactions/:interaction_id/back',
+      handlers.loginRuntimeInteractionBackHandler
+    );
+    this.app.post(
+      '/api/v1/login/interactions/:interaction_id/cancel',
+      handlers.loginRuntimeInteractionCancelHandler
+    );
     this.app.post('/api/v1/auth/direct/email-code/send', direct.directEmailCodeSendHandler);
     this.app.post('/api/v1/auth/direct/email-code/verify', direct.directEmailCodeVerifyHandler);
     this.app.post('/api/v1/auth/direct/session', direct.directSessionCreateHandler);
+    this.app.get('/api/v1/auth/direct/session', direct.directSessionHandler);
+    this.app.post('/api/v1/auth/direct/logout', direct.directLogoutHandler);
+    this.app.post('/handoff/finalize', async (c) => {
+      const modulePath = path.resolve(__dirname, '../../../ar-bridge/src/handlers/handoff.ts');
+      const { handleHandoffFinalize } = (await import(modulePath)) as {
+        handleHandoffFinalize: (context: typeof c) => Promise<Response>;
+      };
+      return handleHandoffFinalize(c);
+    });
+  }
+
+  async request(request: Request): Promise<Response> {
+    const response = await this.app.fetch(request, this.env, {
+      waitUntil: (promise: Promise<unknown>) => void this.background.push(promise),
+      passThroughOnException: () => undefined,
+      props: {},
+    });
+    await Promise.allSettled(this.background.splice(0));
+    this.calls.push(`${request.method} ${new URL(request.url).pathname} -> ${response.status}`);
+    return response;
   }
 
   async post(
@@ -866,6 +986,12 @@ describe('sign-in sequences through the real handlers', () => {
     world.sessionStore = createSessionStore();
     world.sessions.clear();
     world.mail.length = 0;
+    world.realHumanVerification = false;
+    world.humanProofs.length = 0;
+    world.noExistingUser = false;
+    world.socialEnabled = false;
+    world.createdUser = undefined;
+    world.registrationInputs.length = 0;
     world.afterStatement = undefined;
     runtimeHandlers.clearLoginRuntimeFlowVersionCacheForTests();
   });
@@ -886,6 +1012,57 @@ describe('sign-in sequences through the real handlers', () => {
     return !challenge || challenge.consumed === true;
   };
   const failures = (browser: Browser) => browser.calls.filter((call) => /-> [45]\d\d$/.test(call));
+
+  it.each([
+    'same',
+    'missing_session',
+    'other_user',
+    'new_session',
+    'bad_signature',
+    'expired',
+    'legacy',
+  ])('recovers a committed completion only for its signed live session: %s', async (scenario) => {
+    const browser = browserWith();
+    const challengeId = await storeAuthorizationChallenge({ kind: 'login', clientId: CLIENT_ID });
+    const result = await signInByEmailCode(browser, { challengeId });
+    expect(result.final?.json.completed).toBe(true);
+    const db = world.db as DatabaseAdapter;
+    const before = await db.query('SELECT id FROM flow_audit_events');
+    const sessionId = browser.sessionCookie;
+    if (scenario === 'missing_session') browser.cookies.delete('authrim_session');
+    if (scenario === 'other_user' || scenario === 'new_session') {
+      const other = existingSession(0);
+      const stored = world.sessions.get(other);
+      if (stored && scenario === 'other_user') stored.userId = 'another-person';
+      browser.cookies.set('authrim_session', other);
+      expect(other).not.toBe(sessionId);
+    }
+    if (scenario === 'expired')
+      await db.execute('UPDATE flow_interactions SET expires_at = ? WHERE id = ?', [
+        Math.floor(Date.now() / 1000) - 1,
+        result.interactionId,
+      ]);
+    if (scenario === 'legacy')
+      await db.execute('UPDATE flow_interactions SET context_json = ? WHERE id = ?', [
+        '{}',
+        result.interactionId,
+      ]);
+    const resumed = await browser.post('/api/v1/login/interactions/start', {
+      resume_interaction_id: result.interactionId,
+      contract_hash: result.start.json.contract_hash,
+      signature: scenario === 'bad_signature' ? 'invalid' : result.start.json.signature,
+    });
+    if (scenario === 'same') {
+      expect(resumed.status).toBe(200);
+      expect(resumed.json).toMatchObject({
+        resumed: true,
+        interaction: { state: 'completed', current_step_id: null },
+        output: result.final?.json.output,
+      });
+    } else expect(resumed.status).toBeGreaterThanOrEqual(400);
+    expect(await challengeIsUsedUp(challengeId)).toBe(true);
+    expect(await db.query('SELECT id FROM flow_audit_events')).toEqual(before);
+  });
 
   describe.each([
     ['the default Flow (the selection leads to the completion)', undefined, undefined, undefined],
@@ -2652,5 +2829,856 @@ describe('sign-in sequences through the real handlers', () => {
       expect(renewed.continuation).toBeDefined();
       expect(await challengeIsUsedUp(challengeId)).toBe(true);
     });
+  });
+  // Uses the published-runtime tables and real handlers above, and the built Core/Web SDK in
+  // Chromium. Only storage/delivery infrastructure is fake; no SDK or Flow handler is mocked.
+  describe.runIf(
+    (process as unknown as { env: Record<string, string | undefined> }).env.AUTHRIM_SDK_BROWSER ===
+      '1'
+  )('current SDK browser integration', () => {
+    it.each(['generated', 'manual'])(
+      'runs %s forms through code, reload, consent, validation and back',
+      async (mode) => {
+        const { chromium } = await import('@playwright/test');
+        world.realHumanVerification = true;
+        await installLoginConsentStatement();
+        const db = world.db as DatabaseAdapter;
+        const fields = [
+          {
+            field: 'department',
+            label: 'Department',
+            required: true,
+            block_type: 'select',
+            store_to_profile: false,
+            answer_targets: ['flow_event'],
+            options: [{ value: 'engineering', label: 'Engineering' }],
+          },
+          {
+            field: 'confirmed',
+            label: 'Confirm',
+            required: true,
+            block_type: 'checkbox',
+            store_to_profile: false,
+            answer_targets: ['flow_event'],
+          },
+        ];
+        for (const [key, screenFields] of [
+          [
+            'sdk-terms',
+            [{ field: 'consent', label: 'Terms', required: false, block_type: 'consent_widget' }],
+          ],
+          ['sdk-profile', fields],
+        ] as const) {
+          await db.execute(
+            `INSERT INTO screens (id, tenant_id, screen_key, display_name, screen_kind, fields_json, is_active, is_system, created_at, updated_at)
+          VALUES (?, ?, ?, ?, 'custom', ?, 1, 0, 0, 0)`,
+            [key, TENANT, key, key, JSON.stringify(screenFields)]
+          );
+        }
+        await installFlow(CLIENT_ID, {
+          id: 'sdk-published-flow',
+          kind: 'login',
+          steps: [
+            { ...AUTH_STEP, config: { screen_ref: 'login', on_cancel: 'error' } },
+            {
+              id: 'code:step',
+              source_node_id: 'code',
+              component: 'screen',
+              render: true,
+              config: { screen_ref: 'code_input' },
+            },
+            {
+              id: 'terms:step',
+              source_node_id: 'terms',
+              component: 'screen',
+              render: true,
+              config: { screen_ref: 'sdk-terms', ...TERMS_REQUIRED },
+            },
+            {
+              id: 'profile:step',
+              source_node_id: 'profile',
+              component: 'screen',
+              render: true,
+              config: { screen_ref: 'sdk-profile' },
+            },
+            OIDC_COMPLETION,
+          ],
+          edges: [
+            ['auth', 'mail_otp', 'code'],
+            ['code', 'submitted', 'terms'],
+            ['terms', 'submitted', 'profile'],
+            ['profile', 'submitted', 'complete'],
+          ],
+        });
+        const backend = new Browser(runtimeHandlers, directHandlers, true);
+        const proxyPath = path.resolve(
+          __dirname,
+          '../../../../../js-web/examples/service-flow/server.js'
+        );
+        const { proxyRequest } = (await import(proxyPath)) as {
+          proxyRequest: (
+            request: Request,
+            config: {
+              issuer: string;
+              clientId: string;
+              appOrigin: string;
+              fetch: (url: URL, init: RequestInit) => Promise<Response>;
+            }
+          ) => Promise<Response>;
+        };
+        // The application BFF binds the client/channel; it forwards the signed runtime and the
+        // managed cookie server-side. It never returns OAuth tokens to the cookie-profile SDK.
+        const browser = await chromium.launch({ headless: true });
+        try {
+          const page = await browser.newPage();
+          let loseFlowResponse = true;
+          let loseCompletionResponse = true;
+          let loseExchangeResponse = mode === 'generated';
+          let failExchangeRequest = mode === 'manual';
+          let holdExchangeResponse = false;
+          let releaseExchange: () => void = () => {
+            throw new Error('No held exchange');
+          };
+          let exchangeReached = () => {};
+          const exchangeHeld = new Promise<void>((resolve) => {
+            exchangeReached = resolve;
+          });
+
+          await page.route(`${ORIGIN}/**`, async (route) => {
+            const request = route.request();
+            const pathname = new URL(request.url()).pathname;
+            if (request.method() === 'GET' && !pathname.startsWith('/authrim/')) {
+              if (pathname === '/sdk.js')
+                return route.fulfill({
+                  contentType: 'text/javascript',
+                  body: readFileSync(
+                    path.resolve(__dirname, '../../../../../js-web/dist/authrim-web.umd.global.js'),
+                    'utf8'
+                  ),
+                });
+              if (pathname === '/forms.js')
+                return route.fulfill({
+                  contentType: 'text/javascript',
+                  body: readFileSync(
+                    path.resolve(__dirname, '../../../../../js-web/examples/service-flow/forms.js'),
+                    'utf8'
+                  ),
+                });
+              return route.fulfill({
+                contentType: 'text/html',
+                body: '<!doctype html><form novalidate></form><script src="/sdk.js"></script>',
+              });
+            }
+            if (pathname === '/authrim/session/exchange' && failExchangeRequest) {
+              failExchangeRequest = false;
+              return route.fulfill({
+                status: 503,
+                contentType: 'application/json',
+                body: '{"error":"temporarily_unavailable"}',
+              });
+            }
+            const incoming = new Request(request.url(), {
+              method: request.method(),
+              headers: request.headers(),
+              body: request.postData(),
+            });
+            const send = (url: URL, init: RequestInit) => backend.request(new Request(url, init));
+            const response = pathname.startsWith('/authrim/')
+              ? await proxyRequest(incoming, {
+                  issuer: 'https://issuer.example.com',
+                  clientId: CLIENT_ID,
+                  appOrigin: ORIGIN,
+                  fetch: send,
+                })
+              : await backend.request(incoming);
+            const headers = Object.fromEntries(response.headers);
+            const cookies = response.headers.getSetCookie();
+            if (cookies.length) headers['set-cookie'] = cookies.join('\n');
+            if (
+              loseFlowResponse &&
+              pathname.endsWith('/submit') &&
+              (request.postDataJSON() as { step_id?: string }).step_id === 'auth:step' &&
+              response.ok
+            ) {
+              loseFlowResponse = false;
+              return route.fulfill({
+                status: 503,
+                headers,
+                body: '{"error":"temporarily_unavailable"}',
+              });
+            }
+            if (holdExchangeResponse && pathname === '/authrim/session/exchange') {
+              holdExchangeResponse = false;
+              await new Promise<void>((resolve) => {
+                releaseExchange = resolve;
+                exchangeReached();
+              });
+            }
+            if (
+              loseCompletionResponse &&
+              pathname.endsWith('/submit') &&
+              response.ok &&
+              (await response.clone().json<{ completed?: boolean }>()).completed === true
+            ) {
+              loseCompletionResponse = false;
+              return route.fulfill({
+                status: 503,
+                headers,
+                body: '{"error":"temporarily_unavailable"}',
+              });
+            }
+            if (pathname === '/authrim/session/exchange' && loseExchangeResponse) {
+              loseExchangeResponse = false;
+              // The browser received the HttpOnly cookie, but the application did not receive
+              // the JSON success. Retrying must recover that exact attempt via GET session.
+              return route.fulfill({
+                status: 503,
+                headers,
+                body: '{"error":"temporarily_unavailable"}',
+              });
+            }
+            await route.fulfill({ status: response.status, headers, body: await response.text() });
+          });
+          const initialize = async () => {
+            await page.goto(ORIGIN);
+            await page.evaluate(`(async () => {
+            window.auth = await AuthrimWeb.createAuthrim({ issuer: '${ORIGIN}', clientId: '${CLIENT_ID}', profile: 'cookie', serverSession: { flowEndpoint: '/authrim/runtime' } });
+            window.forms = await import('/forms.js');
+            window.current = (await auth.flow.get()).data;
+          })()`);
+          };
+          const submit = () =>
+            page.evaluate(`(async () => {
+          const result = await auth.flow.submit({ selectedHandle: 'submitted', visitId: current.interaction.current_visit_id,
+            input: forms.readForm(document.querySelector('form'), current.step) });
+          if (result.data) current = result.data;
+          else forms.showError(document.querySelector('form'), result.error);
+          return result;
+        })()`);
+          const render = async () => {
+            if (mode === 'generated')
+              return page.evaluate(
+                "forms.renderForm(document.querySelector('form'), current.step)"
+              );
+            return page.evaluate(`document.querySelector('form').innerHTML = current.step.source_node_id === 'terms'
+            ? '<label>Terms<input type="checkbox" name="consent:statement_terms"></label>'
+            : '<label>Department<select name="department"><option value=""></option><option value="engineering">Engineering</option></select></label><label>Confirm<input type="checkbox" name="confirmed"></label>'`);
+          };
+          await initialize();
+          expect(
+            await page.evaluate(
+              '(async () => { current = (await auth.flow.start()).data; return current.contract.flow_id; })()'
+            )
+          ).toBe('sdk-published-flow');
+          expect(
+            await page.evaluate(
+              `(async () => { const result = await auth.emailCode.send('${EMAIL}', { humanVerificationResponse: 'proof-send' }); return result.error; })()`
+            )
+          ).toBeNull();
+          let code = world.mail.at(-1)?.text.match(/\b(\d{6})\b/)?.[1];
+          expect(code).toBeDefined();
+          expect(
+            await page.evaluate(
+              "(async () => { const r = await auth.flow.submit({ selectedHandle: 'mail_otp' }); current = r.data; return r.error ?? current.step.source_node_id; })()"
+            )
+          ).toMatchObject({ status: 503 }); // Server advanced, but the response was lost.
+          await initialize(); // Recreate the SDK with the tab's transaction storage, not its JS heap.
+          expect(await page.evaluate('current.step.source_node_id')).toBe('code');
+          const beforeNoProof = world.mail.length;
+          expect(
+            await page.evaluate(
+              `(async () => { const r = await auth.emailCode.send('${EMAIL}'); return r.error; })()`
+            )
+          ).toBeNull();
+          expect(world.mail).toHaveLength(beforeNoProof); // Required proof omitted: never delivered.
+          expect(
+            await page.evaluate(
+              `(async () => { const r = await auth.emailCode.send('${EMAIL}', { humanVerificationResponse: 'proof-resend' }); return r.error; })()`
+            )
+          ).toBeNull();
+          expect(world.mail).toHaveLength(beforeNoProof + 1);
+          code = world.mail.at(-1)?.text.match(/\b(\d{6})\b/)?.[1];
+          // A refused back must leave this still-current code attempt usable.
+          expect(await page.evaluate("auth.flow.back('unavailable')")).toMatchObject({
+            error: { error: 'back_not_allowed' },
+          });
+          expect(
+            await page.evaluate(`(async () => {
+          const r = await auth.emailCode.verify('${EMAIL}', '${code === '000000' ? '111111' : '000000'}');
+          return { status: r.error?.status, isNetworkError: r.error?.error === 'network_error' };
+        })()`)
+          ).toMatchObject({ status: 400, isNetworkError: false });
+          expect(
+            await page.evaluate(
+              `(async () => { const r = await auth.emailCode.verify('${EMAIL}', '${code}'); return !!r.error; })()`
+            )
+          ).toBe(true);
+          expect(await page.evaluate('auth.emailCode.getPendingVerification().phase')).toBe(
+            'exchange'
+          );
+          const sessionsBeforeRetry = world.sessions.size;
+          if (mode === 'generated')
+            await page.addInitScript(`{
+            const NativeDate = Date;
+            window.Date = class extends NativeDate {
+              constructor(...args) { if (args.length) super(...args); else super(NativeDate.now() + 61000); }
+              static now() { return NativeDate.now() + 61000; }
+            };
+          }`);
+          await initialize();
+          expect(
+            await page.evaluate('auth.emailCode.hasPendingVerification("user@example.com")')
+          ).toBe(true);
+          expect(
+            await page.evaluate(
+              `(async () => { const r = await auth.emailCode.verify('${EMAIL}', ''); return r.error ?? r.data.user.id; })()`
+            )
+          ).toBe('user_existing');
+          expect(world.sessions.size).toBe(sessionsBeforeRetry + (mode === 'manual' ? 1 : 0));
+          expect(
+            await page.evaluate(
+              `(async () => { const r = await auth.session.get(); return { createdAtType: typeof r.data.session.createdAt, expiresAtType: typeof r.data.session.expiresAt, id: r.data.session.id }; })()`
+            )
+          ).toEqual({ createdAtType: 'string', expiresAtType: 'string', id: undefined });
+          expect(
+            (await page.context().cookies()).find((cookie) => cookie.name === 'authrim_session')
+          ).toMatchObject({ httpOnly: true });
+          expect(
+            await page.evaluate(
+              "(async () => { const r = await auth.flow.submit({ selectedHandle: 'submitted' }); current = r.data; return r.error ?? current.step.source_node_id; })()"
+            )
+          ).toBe('terms');
+          await initialize();
+          await render();
+          expect(await submit()).toMatchObject({
+            error: { error: 'consent_required', action: 'retry_step', status: 400 },
+          });
+          const interactionBefore = await page.evaluate('current.interaction.id');
+          const now = Math.floor(Date.now() / 1000);
+          await db.execute(
+            "UPDATE consent_statement_versions SET is_current = 0 WHERE id = 'version_terms_1'"
+          );
+          await db.execute(
+            `INSERT INTO consent_statement_versions (id, tenant_id, statement_id, version, effective_at, is_current, status, created_at, updated_at)
+          VALUES ('version_terms_2', ?, 'statement_terms', '20260901', ?, 1, 'active', ?, ?)`,
+            [TENANT, now, now, now]
+          );
+          await page.locator('[name="consent:statement_terms"]').check();
+          expect(await submit()).toMatchObject({
+            error: { error: 'consent_changed', status: 400 },
+          });
+          await initialize();
+          expect(await page.evaluate('current.interaction.id')).toBe(interactionBefore);
+          expect(await page.evaluate('current.step.content.consent_policy.items[0].version')).toBe(
+            '20260901'
+          );
+          await render();
+          await page.locator('[name="consent:statement_terms"]').check();
+          expect(await submit()).toMatchObject({
+            data: { step: { source_node_id: 'profile' } },
+            error: null,
+          });
+          await initialize();
+          await render();
+          expect(await submit()).toMatchObject({
+            error: {
+              error: 'invalid_screen_answers',
+              field: 'department',
+              problem: 'required',
+              status: 400,
+            },
+          });
+          expect(await page.locator('[name="department"]').getAttribute('aria-invalid')).toBe(
+            'true'
+          );
+          await page.locator('[name="department"]').selectOption('engineering');
+          expect(await submit()).toMatchObject({
+            error: { field: 'confirmed', problem: 'required' },
+          });
+          expect(
+            await page.evaluate(
+              "auth.flow.submit({ selectedHandle: 'submitted', input: { fields: { hidden: 'injected' } } })"
+            )
+          ).toMatchObject({ error: { field: 'hidden', problem: 'unknown_field' } });
+          const oldVisit = String(await page.evaluate('current.interaction.current_visit_id'));
+          expect(
+            await page.evaluate(
+              "(async () => { const r = await auth.flow.back('sdk-terms'); current = r.data; return r.error ?? current.step.source_node_id; })()"
+            )
+          ).toBe('terms');
+          expect(
+            await page.evaluate(
+              `auth.flow.submit({ selectedHandle: 'submitted', visitId: '${oldVisit}' })`
+            )
+          ).toMatchObject({ error: { error: 'invalid_state' } });
+          await render();
+          await page.locator('[name="consent:statement_terms"]').check();
+          expect(await submit()).toMatchObject({ error: null });
+          await render();
+          await page.locator('[name="department"]').selectOption('engineering');
+          await page.locator('[name="confirmed"]').check();
+          expect(await submit()).toMatchObject({ error: { status: 503 } });
+          await initialize();
+          expect(await page.evaluate('current')).toMatchObject({
+            completed: true,
+            step: null,
+            output: { action: 'continue_protocol' },
+          });
+          await initialize();
+          expect(await page.evaluate('current')).toBeNull();
+          expect(await db.query('SELECT user_id, statement_id FROM user_consent_records')).toEqual([
+            { user_id: 'user_existing', statement_id: 'statement_terms' },
+          ]);
+          // A new authorization request can be cancelled on the code screen without consuming
+          // or reviving the outstanding PKCE attempt after reload.
+          const challengeId = await storeAuthorizationChallenge({
+            kind: 'login',
+            freshAfter: Date.now() + 50,
+          });
+          expect(
+            await page.evaluate(`(async () => {
+            const r = await auth.flow.start({ authorizationChallengeId: '${challengeId}' }); current = r.data;
+            return r.error ?? current.interaction.cancel_available;
+          })()`)
+          ).toBe(true);
+          expect(
+            await page.evaluate(
+              `(async () => { const r = await auth.emailCode.send('${EMAIL}', { humanVerificationResponse: 'proof-cancel' }); return r.error; })()`
+            )
+          ).toBeNull();
+          expect(
+            await page.evaluate(
+              "(async () => { const r = await auth.flow.submit({ selectedHandle: 'mail_otp' }); current = r.data; return r.error; })()"
+            )
+          ).toBeNull();
+          await initialize();
+          expect(await page.evaluate('!!auth.emailCode.getPendingVerification()')).toBe(true);
+          expect(
+            await page.evaluate(
+              '(async () => { const r = await auth.flow.cancel(); return r.error ?? r.data.redirect_url; })()'
+            )
+          ).toContain('error=access_denied');
+          expect(await page.evaluate('auth.emailCode.getPendingVerification()')).toBeNull();
+          expect(await challengeIsUsedUp(challengeId)).toBe(true);
+          await initialize();
+          expect(await page.evaluate('current')).toBeNull();
+          if (mode === 'generated') {
+            expect(await page.evaluate('auth.signOut()')).toMatchObject({ error: null });
+            await page.evaluate(`(async () => {
+              await auth.flow.start();
+              await auth.emailCode.send('${EMAIL}', {humanVerificationResponse:'proof-logout-race'});
+              await auth.flow.submit({selectedHandle:'mail_otp'});
+              window.authEvents = [];
+              auth.on('auth:login', () => authEvents.push('login'));
+              auth.on('auth:logout', () => authEvents.push('logout'));
+            })()`);
+            const raceCode = world.mail.at(-1)?.text.match(/\b(\d{6})\b/)?.[1];
+            expect(raceCode).toBeDefined();
+            holdExchangeResponse = true;
+            const verification = page.evaluate(`auth.emailCode.verify('${EMAIL}', '${raceCode}')`);
+            await exchangeHeld;
+            const logoutCalls = backend.calls.filter((call) => call.includes('/logout')).length;
+            const logout = page.evaluate(
+              '(async () => { window.logoutStarted = true; return auth.signOut(); })()'
+            );
+            await page.waitForFunction('window.logoutStarted === true');
+            expect(backend.calls.filter((call) => call.includes('/logout'))).toHaveLength(
+              logoutCalls
+            );
+            releaseExchange(); // The real HttpOnly cookie arrives before the logout request.
+            expect(await verification).toMatchObject({ error: { error: 'invalid_state' } });
+            expect(await logout).toMatchObject({ error: null });
+            expect(await page.evaluate('authEvents')).toEqual(['logout']);
+            expect(await page.evaluate('auth.session.get()')).toMatchObject({
+              data: null,
+              error: null,
+            });
+            expect(await page.evaluate('auth.emailCode.getPendingVerification()')).toBeNull();
+          }
+          expect(backend.calls.some((call) => call.includes('/api/flow/'))).toBe(false);
+          expect(backend.calls.some((call) => call.includes('/token'))).toBe(false);
+        } finally {
+          await browser.close();
+        }
+      },
+      60_000
+    );
+    it('registers through the SDK with required screen fields and mandatory Human Verification', async () => {
+      world.realHumanVerification = true;
+      world.noExistingUser = true;
+      const db = world.db as DatabaseAdapter;
+      await db.execute(
+        `INSERT INTO screens (id, tenant_id, screen_key, display_name, screen_kind, fields_json, is_active, is_system, created_at, updated_at)
+        VALUES ('sdk-register', ?, 'sdk-register', 'Registration', 'registration', ?, 1, 0, 0, 0)`,
+        [
+          TENANT,
+          JSON.stringify([
+            {
+              field: 'department',
+              label: 'Department',
+              required: true,
+              block_type: 'identity_field',
+            },
+            {
+              field: 'auth.email',
+              label: 'Email',
+              required: false,
+              block_type: 'auth_widget',
+              auth_method: 'mail_otp',
+            },
+            {
+              field: 'bot',
+              label: 'Verification',
+              required: false,
+              block_type: 'security_verification',
+            },
+          ]),
+        ]
+      );
+      await installFlow(CLIENT_ID, {
+        id: 'sdk-register-flow',
+        kind: 'registration',
+        steps: [
+          {
+            ...AUTH_STEP,
+            component: 'registration_method_selector',
+            config: { screen_ref: 'sdk-register' },
+          },
+          {
+            id: 'code:step',
+            source_node_id: 'code',
+            component: 'screen',
+            render: true,
+            config: { screen_ref: 'code_input' },
+          },
+          OIDC_COMPLETION,
+        ],
+        edges: [
+          ['auth', 'mail_otp', 'code'],
+          ['code', 'submitted', 'complete'],
+        ],
+      });
+      const backend = new Browser(runtimeHandlers, directHandlers, true);
+      const proxyPath = path.resolve(
+        __dirname,
+        '../../../../../js-web/examples/service-flow/server.js'
+      );
+      const { proxyRequest } = (await import(proxyPath)) as {
+        proxyRequest: (
+          request: Request,
+          options: {
+            issuer: string;
+            clientId: string;
+            appOrigin: string;
+            fetch: (url: URL, init: RequestInit) => Promise<Response>;
+          }
+        ) => Promise<Response>;
+      };
+      const { chromium } = await import('@playwright/test');
+      const browser = await chromium.launch({ headless: true });
+      try {
+        const page = await browser.newPage();
+        await page.route(`${ORIGIN}/**`, async (route) => {
+          const req = route.request(),
+            pathname = new URL(req.url()).pathname;
+          if (req.method() === 'GET' && !pathname.startsWith('/authrim/')) {
+            if (pathname === '/sdk.js')
+              return route.fulfill({
+                contentType: 'text/javascript',
+                body: readFileSync(
+                  path.resolve(__dirname, '../../../../../js-web/dist/authrim-web.umd.global.js'),
+                  'utf8'
+                ),
+              });
+            if (pathname === '/forms.js')
+              return route.fulfill({
+                contentType: 'text/javascript',
+                body: readFileSync(
+                  path.resolve(__dirname, '../../../../../js-web/examples/service-flow/forms.js'),
+                  'utf8'
+                ),
+              });
+            return route.fulfill({
+              contentType: 'text/html',
+              body: '<!doctype html><form></form><script src="/sdk.js"></script>',
+            });
+          }
+          const request = new Request(req.url(), {
+            method: req.method(),
+            headers: req.headers(),
+            body: req.postData(),
+          });
+          const response = pathname.startsWith('/authrim/')
+            ? await proxyRequest(request, {
+                issuer: 'https://issuer.example.com',
+                clientId: CLIENT_ID,
+                appOrigin: ORIGIN,
+                fetch: (url, init) => backend.request(new Request(url, init)),
+              })
+            : await backend.request(request);
+          const headers = Object.fromEntries(response.headers);
+          if (response.headers.getSetCookie().length)
+            headers['set-cookie'] = response.headers.getSetCookie().join('\n');
+          await route.fulfill({ status: response.status, headers, body: await response.text() });
+        });
+        await page.goto(ORIGIN);
+        expect(
+          await page.evaluate(`(async () => {
+          window.auth = await AuthrimWeb.createAuthrim({ issuer: '${ORIGIN}', clientId: '${CLIENT_ID}', profile: 'cookie', serverSession: { flowEndpoint: '/authrim/runtime' } });
+          window.forms = await import('/forms.js');
+          window.current = (await auth.flow.start({ kind: 'registration' })).data;
+          const r = await auth.emailCode.send('${EMAIL}', { type: 'signup', humanVerificationResponse: 'proof-missing-fields' });
+          return r.error;
+        })()`)
+        ).toBeNull();
+        expect(world.mail).toHaveLength(0);
+        expect(world.createdUser).toBeUndefined();
+        await page.evaluate(`forms.renderForm(document.querySelector('form'), current.step, {
+          humanVerification: (_container, setResponse) => setResponse('proof-register'),
+        })`);
+        await page.locator('[name="department"]').fill('engineering');
+        expect(
+          await page.evaluate(`(async () => {
+          const options = forms.readAuthenticationForm(document.querySelector('form'), current.step);
+          const r = await auth.emailCode.send('${EMAIL}', { type: 'signup', ...options });
+          return r.error;
+        })()`)
+        ).toBeNull();
+        expect(world.mail).toHaveLength(1);
+        expect(world.registrationInputs.at(-1)).toMatchObject({ department: 'engineering' });
+        expect(world.createdUser).toBeDefined();
+        const code = world.mail.at(-1)?.text.match(/\b(\d{6})\b/)?.[1];
+        expect(
+          await page.evaluate(
+            "(async () => { const r = await auth.flow.submit({ selectedHandle: 'mail_otp' }); current = r.data; return r.error; })()"
+          )
+        ).toBeNull();
+        expect(
+          await page.evaluate(
+            `(async () => { const r = await auth.emailCode.verify('${EMAIL}', '${code}'); return r.error ?? r.data.user.id; })()`
+          )
+        ).toBe(world.createdUser?.id);
+        expect(
+          await page.evaluate(
+            "(async () => { const r = await auth.flow.submit({ selectedHandle: 'submitted' }); return r.error ?? r.data.completed; })()"
+          )
+        ).toBe(true);
+        expect(world.humanProofs).toContain('proof-register');
+      } finally {
+        await browser.close();
+      }
+    }, 60_000);
+    it('completes an external SSO popup through the real cookie handoff and Flow handlers', async () => {
+      world.socialEnabled = true;
+      await installFlow(CLIENT_ID, {
+        id: 'sdk-social-flow',
+        kind: 'login',
+        steps: [{ ...AUTH_STEP, config: { output_handles: ['facebook'] } }, OIDC_COMPLETION],
+        edges: [['auth', 'facebook', 'complete']],
+      });
+      const backend = new Browser(runtimeHandlers, directHandlers, true);
+      const { proxyRequest } = (await import(
+        path.resolve(__dirname, '../../../../../js-web/examples/service-flow/server.js')
+      )) as {
+        proxyRequest: (
+          request: Request,
+          config: {
+            issuer: string;
+            clientId: string;
+            appOrigin: string;
+            fetch: (url: URL, init: RequestInit) => Promise<Response>;
+          }
+        ) => Promise<Response>;
+      };
+      const { chromium } = await import('@playwright/test');
+      const browser = await chromium.launch({ headless: true });
+      try {
+        const context = await browser.newContext();
+        const page = await context.newPage();
+        let handoffs = 0;
+        await context.route(`${ORIGIN}/**`, async (route) => {
+          const request = route.request();
+          const url = new URL(request.url());
+          if (url.pathname === '/sdk.js')
+            return route.fulfill({
+              contentType: 'text/javascript',
+              body: readFileSync(
+                path.resolve(__dirname, '../../../../../js-web/dist/authrim-web.umd.global.js'),
+                'utf8'
+              ),
+            });
+          if (url.pathname === '/auth/external/facebook/start') {
+            const state = url.searchParams.get('state');
+            const interaction = url.searchParams.get('runtime_interaction_id');
+            expect(state).toBeTruthy();
+            expect(interaction).toBeTruthy();
+            const sessionId = existingSession(0);
+            const session = world.sessions.get(sessionId);
+            if (session)
+              session.data = {
+                amr: ['external_idp'],
+                runtime_interaction_id: interaction,
+                external_provider_id: 'facebook',
+              };
+            const token = crypto.randomUUID();
+            const store = world.challenges as {
+              storeChallengeRpc: (value: Record<string, unknown>) => Promise<void>;
+            };
+            await store.storeChallengeRpc({
+              id: `handoff:${token}`,
+              tenantId: TENANT,
+              type: 'handoff',
+              userId: 'user_existing',
+              challenge: sessionId,
+              ttl: 30,
+              metadata: { client_id: CLIENT_ID, state, aud: 'handoff', created_at: Date.now() },
+            });
+            const target = new URL(String(url.searchParams.get('redirect_uri')));
+            target.searchParams.set('handoff_token', token);
+            target.searchParams.set('state', String(state));
+            return route.fulfill({
+              contentType: 'text/html',
+              body: `<script>location.replace(${JSON.stringify(target.href)})</script>`,
+            });
+          }
+          if (url.pathname === '/auth/callback/popup')
+            return route.fulfill({
+              contentType: 'text/html',
+              body: `<script>
+            const p=new URLSearchParams(location.search);
+            opener.postMessage({type:'authrim:social:callback',handoff_token:p.get('handoff_token'),state:p.get('state')},location.origin);
+          </script>`,
+            });
+          if (url.pathname.startsWith('/authrim/')) {
+            if (url.pathname === '/authrim/session/exchange') {
+              handoffs++;
+              const payload = request.postDataJSON() as Record<string, unknown>;
+              expect(typeof payload.handoff_token).toBe('string');
+              expect(typeof payload.state).toBe('string');
+            }
+            const incoming = new Request(request.url(), {
+              method: request.method(),
+              headers: request.headers(),
+              body: request.postData(),
+            });
+            const response = await proxyRequest(incoming, {
+              issuer: 'https://issuer.example.com',
+              clientId: CLIENT_ID,
+              appOrigin: ORIGIN,
+              fetch: (target, init) => backend.request(new Request(target, init)),
+            });
+            const headers = Object.fromEntries(response.headers);
+            const cookies = response.headers.getSetCookie();
+            if (cookies.length) headers['set-cookie'] = cookies.join('\n');
+            return route.fulfill({ status: response.status, headers, body: await response.text() });
+          }
+          return route.fulfill({
+            contentType: 'text/html',
+            body: '<script src="/sdk.js"></script>',
+          });
+        });
+        await page.goto(ORIGIN);
+        const result = await page.evaluate(`(async()=>{
+          window.auth=await AuthrimWeb.createAuthrim({issuer:'${ORIGIN}',clientId:'${CLIENT_ID}',profile:'cookie',serverSession:{flowEndpoint:'/authrim/runtime'}});
+          return auth.social.loginWithPopup('facebook');
+        })()`);
+        expect(result).toMatchObject({ error: null, data: { user: { id: 'user_existing' } } });
+        expect(handoffs).toBe(1);
+        expect(await page.evaluate('auth.flow.submit({selectedHandle:"facebook"})')).toMatchObject({
+          error: null,
+          data: { completed: true },
+        });
+        expect(backend.calls.some((call) => call.includes('/handoff/finalize -> 200'))).toBe(true);
+        expect(backend.calls.some((call) => call.includes('/token'))).toBe(false);
+        expect(await page.evaluate('auth.signOut()')).toMatchObject({ error: null });
+        expect(await page.evaluate('auth.session.get()')).toMatchObject({
+          data: null,
+          error: null,
+        });
+      } finally {
+        await browser.close();
+      }
+    }, 60000);
+    // Complements the real-handler cases above with actual Web Locks and distinct tab stores.
+    it('rejects a delayed OAuth callback after another tab logs out shared localStorage', async () => {
+      const { chromium } = await import('@playwright/test');
+      const browser = await chromium.launch({ headless: true });
+      try {
+        const context = await browser.newContext();
+        let release!: () => void, entered!: () => void;
+        const held = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        const reached = new Promise<void>((resolve) => {
+          entered = resolve;
+        });
+        await context.route(`${ORIGIN}/**`, async (route) => {
+          const pathname = new URL(route.request().url()).pathname;
+          if (pathname === '/sdk.js')
+            return route.fulfill({
+              contentType: 'text/javascript',
+              body: readFileSync(
+                path.resolve(__dirname, '../../../../../js-web/dist/authrim-web.umd.global.js'),
+                'utf8'
+              ),
+            });
+          if (pathname === '/.well-known/openid-configuration')
+            return route.fulfill({
+              json: {
+                issuer: ORIGIN,
+                authorization_endpoint: `${ORIGIN}/authorize`,
+                token_endpoint: `${ORIGIN}/token`,
+                response_types_supported: ['code'],
+                subject_types_supported: ['public'],
+                id_token_signing_alg_values_supported: ['ES256'],
+                code_challenge_methods_supported: ['S256'],
+                dpop_signing_alg_values_supported: ['ES256'],
+              },
+            });
+          if (pathname === '/token') {
+            expect(route.request().headers().dpop).toBeTruthy();
+            entered();
+            await held;
+            return route.fulfill({
+              json: { access_token: 'delayed-access', token_type: 'DPoP', expires_in: 3600 },
+            });
+          }
+          if (pathname.endsWith('/logout')) return route.fulfill({ json: { success: true } });
+          return route.fulfill({
+            contentType: 'text/html',
+            body: '<script src="/sdk.js"></script>',
+          });
+        });
+        const first = await context.newPage(),
+          second = await context.newPage();
+        await Promise.all([first.goto(ORIGIN), second.goto(ORIGIN)]);
+        const initialize = `(async()=>{
+          window.auth = await AuthrimWeb.createAuthrim({issuer:'${ORIGIN}',clientId:'${CLIENT_ID}',scopes:['profile'],redirectUri:'${ORIGIN}/callback',storage:{storage:'localStorage'}});
+          window.events=[];auth.on('auth:login',()=>events.push('login'));
+        })()`;
+        await Promise.all([first.evaluate(initialize), second.evaluate(initialize)]);
+        await first.evaluate(`(async()=>{
+          const {url}=await auth.oauth.buildAuthorizationUrl();
+          window.pending=auth.handleCallback('${ORIGIN}/callback?code=held&state='+new URL(url).searchParams.get('state'));
+        })()`);
+        await reached;
+        expect(await second.evaluate('auth.signOut()')).toMatchObject({ error: null });
+        release();
+        expect(await first.evaluate('pending')).toMatchObject({
+          error: { error: 'invalid_state' },
+        });
+        expect(await first.evaluate('events')).toEqual([]);
+        expect(await first.evaluate('auth.authorization.get()')).toMatchObject({
+          data: null,
+          error: null,
+        });
+        expect(await second.evaluate('auth.authorization.get()')).toMatchObject({
+          data: null,
+          error: null,
+        });
+      } finally {
+        await browser.close();
+      }
+    }, 60_000);
   });
 });

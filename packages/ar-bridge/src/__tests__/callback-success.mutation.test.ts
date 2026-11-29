@@ -1,3 +1,4 @@
+import { getAuthStateCookieName, withClientState } from '../utils/state';
 /**
  * External callback: a completed sign-in (authorization code, or SSO session and handoff).
  */
@@ -224,6 +225,52 @@ describe('a completed sign-in', () => {
     );
   });
 
+  it.each([true, false])(
+    'returns the RP state after a browser-bound callback (SSO=%s)',
+    async (enableSso) => {
+      const upstream = withClientState(STATE, 'rp-state');
+      M.consumeAuthState.mockResolvedValue(authState({ state: upstream, enableSso }));
+      const response = await callback({
+        query: `code=upstream-code&state=${upstream}`,
+        headers: {
+          Cookie: `${await (await import('../utils/state')).getAuthStateCookieName(upstream)}=${upstream}`,
+        },
+      });
+      expect(response.status).toBe(302);
+      expect(locationOf(response).searchParams.get('state')).toBe('rp-state');
+      if (enableSso) expect(locationOf(response).searchParams.has('handoff_token')).toBe(true);
+      else expect(locationOf(response).searchParams.has('code')).toBe(true);
+    }
+  );
+
+  it('returns a provider refusal to the bound RP callback with its original state', async () => {
+    const upstream = withClientState(STATE, 'rp-refusal-state');
+    M.consumeAuthState.mockResolvedValue(authState({ state: upstream }));
+    const response = await callback({
+      query: `error=access_denied&state=${upstream}`,
+      headers: { Cookie: `${await getAuthStateCookieName(upstream)}=${upstream}` },
+    });
+    const target = locationOf(response);
+    expect(target.origin + target.pathname).toBe('https://login.example.com/callback');
+    expect(target.searchParams.get('state')).toBe('rp-refusal-state');
+    expect(target.searchParams.has('error')).toBe(true);
+    expect(M.exchangeCode).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])(
+    'carries Authrim scopes from the bound request into issuance (SSO=%s)',
+    async (enableSso) => {
+      const upstream = withClientState(STATE, 'rp-state', 'openid api:read');
+      M.consumeAuthState.mockResolvedValue(authState({ state: upstream, enableSso }));
+      const response = await callback({
+        query: `code=upstream-code&state=${upstream}`,
+        headers: { Cookie: `${await getAuthStateCookieName(upstream)}=${upstream}` },
+      });
+      expect(response.status).toBe(302);
+      expect(rec(argRec(M.store.storeChallengeRpc).metadata).scope).toBe('openid api:read');
+    }
+  );
+
   describe('without SSO: an authorization code', () => {
     it('stores a one-use code bound to the client challenge and redirects with it', async () => {
       M.handleIdentity.mockResolvedValue(ready({ isNewUser: true, stitchedFromExisting: false }));
@@ -249,6 +296,7 @@ describe('a completed sign-in', () => {
           provider_id: 'provider-a',
           provider_slug: 'corp',
           client_id: 'client-a',
+          channel: 'browser',
           is_new_user: true,
           stitched_from_existing: false,
           usage: 'signup',
@@ -382,6 +430,8 @@ describe('a completed sign-in', () => {
         metadata: {
           client_id: 'client-a',
           state: STATE,
+          provider_id: 'provider-a',
+          provider_slug: 'corp',
           aud: 'handoff',
           created_at: T0,
           external_provider_usage_key: { providerId: 'provider-a', ids: ['provider-a', 'corp'] },

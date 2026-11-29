@@ -89,7 +89,10 @@ paths:
         (its failures too). A sign-in checks the provider's sign-in switch, a sign-up
         (purpose=signup, or a lite transaction made for sign-up) its sign-up switch; the callback
         then lets it sign in to an existing account only while sign-in is on, and create one only
-        while sign-up is on.
+        while sign-up is on. The optional scope selects Authrim/RP token scopes, independently
+        of the upstream provider's administrator-configured scopes. It is bound to the stored
+        browser request and preserved through either code or SSO handoff issuance. The token
+        endpoint enforces the client's scope ceiling; a callback cannot replace the saved scope.
       parameters:
         - name: provider
           in: path
@@ -102,6 +105,12 @@ paths:
           description: Required for sign-in; not required for a validated account-link intent.
           schema:
             type: string
+        - name: scope
+          in: query
+          description: Space-delimited Authrim token scopes; ignored for lite and account-link starts. This does not change upstream provider scopes.
+          schema:
+            type: string
+            maxLength: 2048
         - name: code_challenge
           in: query
           description: The client's PKCE challenge, required for sign-in.
@@ -204,7 +213,10 @@ paths:
         (its failures too). A sign-in checks the provider's sign-in switch, a sign-up
         (purpose=signup, or a lite transaction made for sign-up) its sign-up switch; the callback
         then lets it sign in to an existing account only while sign-in is on, and create one only
-        while sign-up is on.
+        while sign-up is on. The optional scope selects Authrim/RP token scopes, independently
+        of the upstream provider's administrator-configured scopes. It is bound to the stored
+        browser request and preserved through either code or SSO handoff issuance. The token
+        endpoint enforces the client's scope ceiling; a callback cannot replace the saved scope.
       parameters:
         - name: provider
           in: path
@@ -217,6 +229,12 @@ paths:
           description: Required for sign-in; not required for a validated account-link intent.
           schema:
             type: string
+        - name: scope
+          in: query
+          description: Space-delimited Authrim token scopes; ignored for lite and account-link starts. This does not change upstream provider scopes.
+          schema:
+            type: string
+            maxLength: 2048
         - name: code_challenge
           in: query
           description: The client's PKCE challenge, required for sign-in.
@@ -493,10 +511,193 @@ paths:
               schema:
                 type: string
                 format: uri
+  /handoff/finalize:
+    post:
+      operationId: finalizeExternalHandoff
+      summary: Finalize a handoff into an HttpOnly session cookie
+      description: >-
+        Redeems the one-time handoff for its client and saved state. Origin, or Referer when
+        Origin is absent, must match a registered client redirect origin. Returns a managed
+        HttpOnly session cookie and no OAuth token material. External IdP handoffs enforce the
+        current assigned service Flow and recorded interaction before creating an RP session;
+        a refused method or missing profile returns 403, and unreadable policy returns 503.
+        SAML cookie handoffs retain their protocol-specific validation. An app proxy must pin
+        client_id to its server-owned value. response_mode cannot select token issuance here.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [handoff_token, state, client_id]
+              properties:
+                handoff_token:
+                  type: string
+                state:
+                  type: string
+                client_id:
+                  type: string
+      responses:
+        '200':
+          description: Managed session established; redirect_url is data for application navigation.
+          headers:
+            Set-Cookie:
+              schema:
+                type: string
+              description: HttpOnly managed session cookie; never copy its credential into JSON.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [ok, expires_in, redirect_url]
+                properties:
+                  ok:
+                    type: boolean
+                    const: true
+                  expires_in:
+                    type: integer
+                    minimum: 1
+                  redirect_url:
+                    type: string
+        '400':
+          description: Missing fields, invalid state, expired or replayed handoff.
+        '401':
+          description: Unknown or disabled client, or unavailable source session.
+        '403':
+          description: Origin or current service authentication policy refused the request.
+        '429':
+          description: Too many handoff attempts.
+        '500':
+          description: Internal error.
+        '503':
+          description: Provider or Flow policy could not be read; no RP session created.
+  /auth/external/handoff/finalize:
+    post:
+      operationId: finalizeExternalHandoffAuthAlias
+      summary: Finalize a handoff into an HttpOnly session cookie
+      description: >-
+        Redeems the one-time handoff for its client and saved state. Origin, or Referer when
+        Origin is absent, must match a registered client redirect origin. Returns a managed
+        HttpOnly session cookie and no OAuth token material. External IdP handoffs enforce the
+        current assigned service Flow and recorded interaction before creating an RP session;
+        a refused method or missing profile returns 403, and unreadable policy returns 503.
+        SAML cookie handoffs retain their protocol-specific validation. An app proxy must pin
+        client_id to its server-owned value. response_mode cannot select token issuance here.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [handoff_token, state, client_id]
+              properties:
+                handoff_token:
+                  type: string
+                state:
+                  type: string
+                client_id:
+                  type: string
+      responses:
+        '200':
+          description: Managed session established; redirect_url is data for application navigation.
+          headers:
+            Set-Cookie:
+              schema:
+                type: string
+              description: HttpOnly managed session cookie; never copy its credential into JSON.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [ok, expires_in, redirect_url]
+                properties:
+                  ok:
+                    type: boolean
+                    const: true
+                  expires_in:
+                    type: integer
+                    minimum: 1
+                  redirect_url:
+                    type: string
+        '400':
+          description: Missing fields, invalid state, expired or replayed handoff.
+        '401':
+          description: Unknown or disabled client, or unavailable source session.
+        '403':
+          description: Origin or current service authentication policy refused the request.
+        '429':
+          description: Too many handoff attempts.
+        '500':
+          description: Internal error.
+        '503':
+          description: Provider or Flow policy could not be read; no RP session created.
+  /api/external/handoff/finalize:
+    post:
+      operationId: finalizeExternalHandoffApiAlias
+      summary: Finalize a handoff into an HttpOnly session cookie
+      description: >-
+        Redeems the one-time handoff for its client and saved state. Origin, or Referer when
+        Origin is absent, must match a registered client redirect origin. Returns a managed
+        HttpOnly session cookie and no OAuth token material. External IdP handoffs enforce the
+        current assigned service Flow and recorded interaction before creating an RP session;
+        a refused method or missing profile returns 403, and unreadable policy returns 503.
+        SAML cookie handoffs retain their protocol-specific validation. An app proxy must pin
+        client_id to its server-owned value. response_mode cannot select token issuance here.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [handoff_token, state, client_id]
+              properties:
+                handoff_token:
+                  type: string
+                state:
+                  type: string
+                client_id:
+                  type: string
+      responses:
+        '200':
+          description: Managed session established; redirect_url is data for application navigation.
+          headers:
+            Set-Cookie:
+              schema:
+                type: string
+              description: HttpOnly managed session cookie; never copy its credential into JSON.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [ok, expires_in, redirect_url]
+                properties:
+                  ok:
+                    type: boolean
+                    const: true
+                  expires_in:
+                    type: integer
+                    minimum: 1
+                  redirect_url:
+                    type: string
+        '400':
+          description: Missing fields, invalid state, expired or replayed handoff.
+        '401':
+          description: Unknown or disabled client, or unavailable source session.
+        '403':
+          description: Origin or current service authentication policy refused the request.
+        '429':
+          description: Too many handoff attempts.
+        '500':
+          description: Internal error.
+        '503':
+          description: Provider or Flow policy could not be read; no RP session created.
   /handoff/verify:
     post:
       operationId: verifyExternalHandoff
-      summary: Exchange a handoff token for a DPoP-bound access token
+      summary: Redeem an external handoff with proof of possession
       description: >-
         Redeems the one-time handoff artifact an external IdP login produced, for the client and
         state it was bound to, and returns an access token bound to the DPoP proof's key. With
@@ -506,6 +707,15 @@ paths:
         temporarily_unavailable. Neither refusal spends the artifact. The request must come from
         an origin of the client's registered redirect URIs, given by Origin or, without it,
         Referer; a request with neither, or from another origin, is refused with 403.
+        For canonical SDK OAuth tokens, send response_mode=direct_auth with S256 PKCE.
+        This returns only direct_auth_artifact, expires_in (60 seconds), and provider_id.
+        Redeem the artifact at /token with the direct-auth-finish grant, matching provider_id,
+        client_id, browser channel, code_verifier and DPoP proof. This mode never creates
+        an opaque RP session and does not accept a SAML cookie handoff. Legacy requests
+        without response_mode retain the DPoP-bound opaque RP session response. Opaque session issuance
+        also checks the current assigned service Flow and the handoff's recorded interaction.
+        A refused method or missing profile returns 403 access_denied; unreadable Flow policy
+        returns 503 temporarily_unavailable. Neither refusal creates an RP session.
       parameters:
         - name: DPoP
           in: header
@@ -530,7 +740,7 @@ paths:
               $ref: '#/components/schemas/HandoffVerifyRequest'
       responses:
         '200':
-          description: A DPoP-bound access token (and, when included, the session and user).
+          description: A DPoP-bound opaque session token, or a canonical one-use Direct Auth artifact in direct_auth mode.
           content:
             application/json:
               schema:
@@ -579,7 +789,7 @@ paths:
   /auth/external/handoff/verify:
     post:
       operationId: verifyExternalHandoffAuthPath
-      summary: Exchange a handoff token for a DPoP-bound access token (alternative path)
+      summary: Redeem an external handoff with proof of possession (alternative path)
       description: >-
         Redeems the one-time handoff artifact an external IdP login produced, for the client and
         state it was bound to, and returns an access token bound to the DPoP proof's key. With
@@ -589,6 +799,15 @@ paths:
         temporarily_unavailable. Neither refusal spends the artifact. The request must come from
         an origin of the client's registered redirect URIs, given by Origin or, without it,
         Referer; a request with neither, or from another origin, is refused with 403.
+        For canonical SDK OAuth tokens, send response_mode=direct_auth with S256 PKCE.
+        This returns only direct_auth_artifact, expires_in (60 seconds), and provider_id.
+        Redeem the artifact at /token with the direct-auth-finish grant, matching provider_id,
+        client_id, browser channel, code_verifier and DPoP proof. This mode never creates
+        an opaque RP session and does not accept a SAML cookie handoff. Legacy requests
+        without response_mode retain the DPoP-bound opaque RP session response. Opaque session issuance
+        also checks the current assigned service Flow and the handoff's recorded interaction.
+        A refused method or missing profile returns 403 access_denied; unreadable Flow policy
+        returns 503 temporarily_unavailable. Neither refusal creates an RP session.
       parameters:
         - name: DPoP
           in: header
@@ -613,7 +832,7 @@ paths:
               $ref: '#/components/schemas/HandoffVerifyRequest'
       responses:
         '200':
-          description: A DPoP-bound access token (and, when included, the session and user).
+          description: A DPoP-bound opaque session token, or a canonical one-use Direct Auth artifact in direct_auth mode.
           content:
             application/json:
               schema:
@@ -662,7 +881,7 @@ paths:
   /api/external/handoff/verify:
     post:
       operationId: verifyExternalHandoffApiPath
-      summary: Exchange a handoff token for a DPoP-bound access token (alternative path)
+      summary: Redeem an external handoff with proof of possession (alternative path)
       description: >-
         Redeems the one-time handoff artifact an external IdP login produced, for the client and
         state it was bound to, and returns an access token bound to the DPoP proof's key. With
@@ -672,6 +891,15 @@ paths:
         temporarily_unavailable. Neither refusal spends the artifact. The request must come from
         an origin of the client's registered redirect URIs, given by Origin or, without it,
         Referer; a request with neither, or from another origin, is refused with 403.
+        For canonical SDK OAuth tokens, send response_mode=direct_auth with S256 PKCE.
+        This returns only direct_auth_artifact, expires_in (60 seconds), and provider_id.
+        Redeem the artifact at /token with the direct-auth-finish grant, matching provider_id,
+        client_id, browser channel, code_verifier and DPoP proof. This mode never creates
+        an opaque RP session and does not accept a SAML cookie handoff. Legacy requests
+        without response_mode retain the DPoP-bound opaque RP session response. Opaque session issuance
+        also checks the current assigned service Flow and the handoff's recorded interaction.
+        A refused method or missing profile returns 403 access_denied; unreadable Flow policy
+        returns 503 temporarily_unavailable. Neither refusal creates an RP session.
       parameters:
         - name: DPoP
           in: header
@@ -696,7 +924,7 @@ paths:
               $ref: '#/components/schemas/HandoffVerifyRequest'
       responses:
         '200':
-          description: A DPoP-bound access token (and, when included, the session and user).
+          description: A DPoP-bound opaque session token, or a canonical one-use Direct Auth artifact in direct_auth mode.
           content:
             application/json:
               schema:
@@ -1093,6 +1321,18 @@ components:
           type: string
         client_id:
           type: string
+        response_mode:
+          type: string
+          enum: [direct_auth]
+          description: Return a one-use canonical Direct Auth artifact instead of an opaque RP session token.
+        code_challenge:
+          type: string
+          pattern: '^[A-Za-z0-9_-]{43}$'
+          description: Required with response_mode=direct_auth; S256 challenge for the subsequent token redemption.
+        code_challenge_method:
+          type: string
+          enum: [S256]
+          description: Required with response_mode=direct_auth.
     OAuthError:
       type: object
       required:

@@ -913,6 +913,8 @@ app.get('/api/v1/consent-statements/:slug', publicConsentStatementHandler);
 
 // Flow Engine API
 // Track C: Flow-based authentication with UIContract
+// Legacy Flow API: scheduled for removal. Admin Console and current SDKs use
+// /api/v1/login/interactions/* above, backed by published flow_versions/flow_assignments.
 app.route('/api/flow', flowApi);
 
 // Initial Admin Setup routes

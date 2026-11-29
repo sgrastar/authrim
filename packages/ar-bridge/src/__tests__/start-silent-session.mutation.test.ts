@@ -1,3 +1,4 @@
+import { withClientState } from '../utils/state';
 /**
  * External start: a silent sign-in (prompt=none) answers from the browser's own session cookie.
  */
@@ -96,7 +97,9 @@ describe('with a session', () => {
     });
     expect(callArg(mocks.consumeAuthState, 0, 1)).toBe('default');
     // The internal state is what was stored, whatever the client called its own.
-    expect(callArg(mocks.consumeAuthState, 0, 2)).toBe(FIXED_STATE);
+    expect(callArg(mocks.consumeAuthState, 0, 2)).toBe(
+      withClientState(FIXED_STATE, 'client-state')
+    );
     expect(mocks.storeChallengeRpc).not.toHaveBeenCalled();
   });
 

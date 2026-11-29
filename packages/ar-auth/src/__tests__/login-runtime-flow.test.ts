@@ -6085,7 +6085,10 @@ describe('LoginUI runtime Flow handlers', () => {
 
         expect(response.status).toBe(200);
         expect(mocks.publishEvent).not.toHaveBeenCalled();
-        expect(contextWrites()).toEqual([]);
+        expect(contextWrites()).toHaveLength(1);
+        expect(contextWrites()[0]).toHaveProperty('completed_result.output.action');
+        expect(contextWrites()[0]).not.toHaveProperty('screen_answers');
+        expect(JSON.stringify(contextWrites())).not.toContain('Ada');
       });
 
       const registered = () =>

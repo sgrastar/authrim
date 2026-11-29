@@ -20,6 +20,49 @@ const log = createLogger().module('EXTERNAL-IDP');
 
 const STATE_TTL_SECONDS = 600; // 10 minutes
 
+/** Keep the RP's state in the opaque upstream state, which is stored and cookie-bound as a whole.
+ * The random upstream prefix remains server-generated; no new database column is needed. */
+function encodeStatePart(value: string): string {
+  return btoa(String.fromCharCode(...new TextEncoder().encode(value)))
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+    .replace(/=+$/, '');
+}
+function decodeStatePart(value: string): string | undefined {
+  if (!/^[A-Za-z0-9_-]*$/.test(value)) return undefined;
+  try {
+    return new TextDecoder('utf-8', { fatal: true, ignoreBOM: false }).decode(
+      Uint8Array.from(atob(value.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0))
+    );
+  } catch {
+    return undefined;
+  }
+}
+export function validRequestScope(scope: string): boolean {
+  return (
+    scope.length <= 2048 && /^[\x21\x23-\x5B\x5D-\x7E]+(?: [\x21\x23-\x5B\x5D-\x7E]+)*$/.test(scope)
+  );
+}
+/** Scope travels with the stored, cookie-bound upstream state, never an unbound callback input. */
+export function withClientState(randomState: string, clientState?: string, scope?: string): string {
+  if (clientState && clientState.length > 512) throw new Error('Client state is too long');
+  if (scope !== undefined && !validRequestScope(scope)) throw new Error('Invalid RP scope');
+  if (!clientState && scope === undefined) return randomState;
+  return `${randomState}.${encodeStatePart(clientState ?? '')}${scope !== undefined ? `.${encodeStatePart(scope)}` : ''}`;
+}
+export function clientStateOf(state: string): string | undefined {
+  const parts = state.split('.');
+  if (parts.length !== 2 && parts.length !== 3) return undefined;
+  const value = decodeStatePart(parts[1]);
+  return value && value.length <= 512 ? value : undefined;
+}
+export function requestScopeOf(state: string): string | undefined {
+  const parts = state.split('.');
+  if (parts.length !== 3) return undefined;
+  const scope = decodeStatePart(parts[2]);
+  return scope !== undefined && validRequestScope(scope) ? scope : undefined;
+}
+
 export async function getAuthStateCookieName(state: string): Promise<string> {
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(state));
   const suffix = Array.from(new Uint8Array(digest), (byte) =>

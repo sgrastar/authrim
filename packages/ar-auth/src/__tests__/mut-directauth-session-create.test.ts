@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import * as flowPolicy from '@authrim/ar-lib-core/services/direct-auth-flow-policy';
 
 /**
  * directSessionCreateHandler: the artifact's bindings (client, channel, provider, PKCE), the user
@@ -23,6 +24,11 @@ const flowProfiles = vi.hoisted(() => {
     forProfile: vi.fn(async () => ({ ...ttl, ttl: { ...ttl.ttl, seconds: 7200 } })),
   };
 });
+
+// Profile resolution has its own service/SQL contract tests; this suite isolates session creation.
+vi.mock('@authrim/ar-lib-core/services/direct-auth-flow-policy', () => ({
+  directAuthFlowAllowsMethod: vi.fn(async () => true),
+}));
 
 vi.mock('../flow-session-profile', () => ({
   interactionAllowsSignInMethod: flowProfiles.allows,
@@ -120,6 +126,31 @@ function sessionData(): Record<string, unknown> {
 }
 
 describe('Direct Auth session create (mutation hardening)', () => {
+  it('enforces the assigned service method profile before creating a managed session', async () => {
+    await artifact({ method: 'email_code' });
+    const policy = vi.spyOn(flowPolicy, 'directAuthFlowAllowsMethod').mockResolvedValueOnce(false);
+    try {
+      const { response } = await finish();
+      expect(response.status).toBe(403);
+      expect(sessionStore.createSessionRpc).not.toHaveBeenCalled();
+    } finally {
+      policy.mockRestore();
+    }
+  });
+
+  it('does not create a managed session when assigned Flow settings are unavailable', async () => {
+    await artifact({ method: 'passkey' });
+    const policy = vi
+      .spyOn(flowPolicy, 'directAuthFlowAllowsMethod')
+      .mockRejectedValueOnce(new Error('unavailable'));
+    try {
+      const { response } = await finish();
+      expect(response.status).toBe(503);
+      expect(sessionStore.createSessionRpc).not.toHaveBeenCalled();
+    } finally {
+      policy.mockRestore();
+    }
+  });
   beforeEach(() => {
     vi.clearAllMocks();
     runtimeUserFound.value = true;

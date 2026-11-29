@@ -1,3 +1,4 @@
+import { clientStateOf, requestScopeOf, withClientState } from '../utils/state';
 /**
  * External start: redirect validation, invitation, re-authentication and the stored state.
  */
@@ -28,6 +29,27 @@ const nothingStarted = () => {
   expect(mocks.storeAuthState).not.toHaveBeenCalled();
   expect(mocks.fromProvider).not.toHaveBeenCalled();
 };
+
+it('binds Authrim scopes to the RP state sent upstream', async () => {
+  const response = await start(
+    `${SIGN_IN}&state=rp-state&scope=openid%20api%3Aread`,
+    makeEnv(makeKv())
+  );
+  expect(response.status).toBe(302);
+  expect(clientStateOf(String(stateArg().state))).toBe('rp-state');
+  expect(requestScopeOf(String(stateArg().state))).toBe('openid api:read');
+});
+it.each(['', 'openid\nemail', 'openid "email', 'a'.repeat(2049)])(
+  'refuses a malformed Authrim scope before starting a provider: %s',
+  async (scope) => {
+    const response = await start(
+      `${SIGN_IN}&scope=${encodeURIComponent(scope)}`,
+      makeEnv(makeKv())
+    );
+    expect(response.status).toBe(400);
+    nothingStarted();
+  }
+);
 
 describe('client and redirect_uri validation', () => {
   const env = () => makeEnv(makeKv());
@@ -336,7 +358,7 @@ describe('the state that is stored and the redirect that is returned', () => {
       tenantId: 'default',
       clientId: 'client-a',
       providerId: 'provider-a',
-      state: FIXED_STATE,
+      state: withClientState(FIXED_STATE, 'client-state'),
       nonce: FIXED_NONCE,
       codeVerifier: 'ext-verifier',
       codeChallenge: 'abc',
@@ -352,7 +374,9 @@ describe('the state that is stored and the redirect that is returned', () => {
 
     const { getAuthStateCookieName } = await import('../utils/state');
     const cookie = must(response.headers.get('Set-Cookie'));
-    expect(cookie).toContain(`${await getAuthStateCookieName(FIXED_STATE)}=${FIXED_STATE}`);
+    expect(cookie).toContain(
+      `${await getAuthStateCookieName(withClientState(FIXED_STATE, 'client-state'))}=${withClientState(FIXED_STATE, 'client-state')}`
+    );
     expect(cookie).toContain('Path=/auth/external/');
     expect(cookie).toContain('HttpOnly');
     expect(cookie).toContain('Secure');

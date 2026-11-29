@@ -1,4 +1,5 @@
 import { samlDrAll } from '@authrim/ar-lib-core/services/tenant-portability/saml-dr-writer';
+import { directAuthFlowAllowsMethod } from '@authrim/ar-lib-core/services/direct-auth-flow-policy';
 import type { Context } from 'hono';
 import type {
   DatabaseAdapter,
@@ -2247,6 +2248,33 @@ async function handleDirectAuthFinishGrant(
     return oauthError(c, 'invalid_grant', 'Direct Auth artifact PKCE verification failed', 400);
   }
 
+  try {
+    const tenantId = getTenantIdFromContext(c);
+    if (
+      !(await directAuthFlowAllowsMethod(
+        c.env,
+        createAuthContextFromHono(c, tenantId).coreAdapter,
+        tenantId,
+        client_id,
+        metadata
+      ))
+    ) {
+      return oauthError(
+        c,
+        'access_denied',
+        'The service Flow does not allow this authentication method',
+        403
+      );
+    }
+  } catch {
+    return oauthError(
+      c,
+      'temporarily_unavailable',
+      'Authentication Flow settings are unavailable',
+      503
+    );
+  }
+
   return await handleAuthorizationCodeGrant(
     c,
     {
@@ -2276,6 +2304,15 @@ async function handleAuthorizationCodeGrant(
   const code = formData.code;
   const redirect_uri = formData.redirect_uri;
   const code_verifier = formData.code_verifier;
+  // Direct Auth's artifact/provider/Flow checks must precede code consumption. The internal
+  // finish call supplies the assurance settings it read before spending that artifact.
+  if (redirect_uri === DIRECT_AUTH_GRANT_REDIRECT_URI && !readAssuranceSettings)
+    return oauthError(
+      c,
+      'invalid_grant',
+      'Direct Auth codes require the direct-auth-finish grant',
+      400
+    );
 
   // Extract client credentials from either form data or Authorization header
   // Supports client_secret_post, client_secret_basic, client_secret_jwt, and private_key_jwt

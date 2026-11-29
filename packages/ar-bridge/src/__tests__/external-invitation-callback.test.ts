@@ -139,6 +139,7 @@ function signInState(overrides: Partial<ExternalIdpAuthState> = {}): ExternalIdp
 
 const env = {
   ISSUER_URL: 'https://auth.example.com',
+  AUTH_RUNTIME_PORTS: { authorizationCodes: { store: async () => undefined } },
   RP_TOKEN_ENCRYPTION_KEY: 'unused',
   SETTINGS: {
     get: vi.fn(async (key: string) =>
