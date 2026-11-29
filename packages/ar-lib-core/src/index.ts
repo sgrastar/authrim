@@ -491,6 +491,7 @@ export * from './services/session-profile';
 export * from './services/flow-profile-refs';
 export * from './services/saml-login-cancel';
 export * from './services/sign-in-flow-binding';
+export * from './services/direct-auth-flow-policy';
 export * from './services/platform-profiles';
 export * from './services/default-profile-layer';
 export * from './services/platform-profile-references';

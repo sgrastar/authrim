@@ -17,6 +17,7 @@ import {
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { createAuthCodeData, createPublicClient } from './helpers/fixtures';
 import type { MockEnv } from './helpers/mocks';
+import * as flowPolicy from '@authrim/ar-lib-core/services/direct-auth-flow-policy';
 
 let env: MockEnv;
 const client = createPublicClient({ allowed_scopes: ['openid', 'profile'] });
@@ -56,6 +57,73 @@ async function useArtifact(
 }
 
 const bound = { client_id: client.client_id, channel: 'browser' };
+
+it('does not let the authorization_code grant bypass Direct Auth artifact policy', async () => {
+  const store = useCodeStore(env, createAuthCodeData({ redirectUri: DIRECT_AUTH_REDIRECT_URI }));
+  const result = await postToken(
+    env,
+    {
+      grant_type: 'authorization_code',
+      code: 'artifact-1',
+      client_id: client.client_id,
+      code_verifier: VERIFIER,
+      redirect_uri: DIRECT_AUTH_REDIRECT_URI,
+    },
+    { DPoP: 'dpop-proof' }
+  );
+  expectOAuthError(
+    result,
+    400,
+    'invalid_grant',
+    'Direct Auth codes require the direct-auth-finish grant'
+  );
+  expect(store.consumeCodeRpc).not.toHaveBeenCalled();
+  expect(mocks.createAccessToken).not.toHaveBeenCalled();
+});
+
+describe('service Flow enforcement', () => {
+  it('refuses token issuance when the artifact method is not permitted', async () => {
+    await useArtifact({ ...bound, method: 'email_code', runtime_interaction_id: 'int-a' });
+    const policy = vi.spyOn(flowPolicy, 'directAuthFlowAllowsMethod').mockResolvedValueOnce(false);
+    try {
+      const result = await postToken(env, finishBody(), { DPoP: 'dpop-proof' });
+      expectOAuthError(
+        result,
+        403,
+        'access_denied',
+        'The service Flow does not allow this authentication method'
+      );
+      expect(policy).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.anything(),
+        expect.any(String),
+        client.client_id,
+        expect.objectContaining({ method: 'email_code', runtime_interaction_id: 'int-a' })
+      );
+      expect(mocks.createAccessToken).not.toHaveBeenCalled();
+    } finally {
+      policy.mockRestore();
+    }
+  });
+  it('does not issue tokens when Flow settings cannot be read', async () => {
+    await useArtifact({ ...bound, method: 'passkey' });
+    const policy = vi
+      .spyOn(flowPolicy, 'directAuthFlowAllowsMethod')
+      .mockRejectedValueOnce(new Error('unavailable'));
+    try {
+      const result = await postToken(env, finishBody(), { DPoP: 'dpop-proof' });
+      expectOAuthError(
+        result,
+        503,
+        'temporarily_unavailable',
+        'Authentication Flow settings are unavailable'
+      );
+      expect(mocks.createAccessToken).not.toHaveBeenCalled();
+    } finally {
+      policy.mockRestore();
+    }
+  });
+});
 
 describe('required parameters', () => {
   it.each(['direct_auth_artifact', 'client_id', 'code_verifier', 'channel'])(
@@ -181,17 +249,36 @@ describe('PKCE of the artifact (verifyPKCE)', () => {
   });
 });
 
-describe('redemption checks of a Direct Auth code', () => {
-  it('refuses a scope beyond the client’s allowed scopes', async () => {
-    await useArtifact(bound);
-    useCodeStore(
-      env,
-      createAuthCodeData({ redirectUri: DIRECT_AUTH_REDIRECT_URI, scope: 'openid admin' })
-    );
-    const result = await postToken(env, finishBody(), { DPoP: 'dpop-proof' });
-    expectOAuthError(result, 400, 'invalid_scope', 'Authorization grant scope is not allowed');
-    expect(mocks.createAccessToken).not.toHaveBeenCalled();
+it('redeems a Social code with only the requested openid scope', async () => {
+  mocks.getClientCached.mockResolvedValue(createPublicClient({ allowed_scopes: ['openid'] }));
+  await useArtifact({ ...bound, method: 'external_idp', provider_id: 'google', scope: 'openid' });
+  useCodeStore(env, createAuthCodeData({ redirectUri: DIRECT_AUTH_REDIRECT_URI, scope: 'openid' }));
+  const result = await postToken(env, finishBody({ provider_id: 'google', scope: 'openid' }), {
+    DPoP: 'dpop-proof',
   });
+  expect(result.response.status).toBe(200);
+  expect(result.body.scope).toBe('openid');
+});
+
+describe('redemption checks of a Direct Auth code', () => {
+  it.each(['allowed_scopes', 'requestable_scopes'] as const)(
+    'refuses a scope beyond the client’s %s through the Direct Auth finish grant',
+    async (scopeField) => {
+      mocks.getClientCached.mockResolvedValue(
+        createPublicClient({ allowed_scopes: ['openid', 'admin'], [scopeField]: ['openid'] })
+      );
+      const consumeArtifact = await useArtifact(bound);
+      const store = useCodeStore(
+        env,
+        createAuthCodeData({ redirectUri: DIRECT_AUTH_REDIRECT_URI, scope: 'openid admin' })
+      );
+      const result = await postToken(env, finishBody(), { DPoP: 'dpop-proof' });
+      expectOAuthError(result, 400, 'invalid_scope', 'Authorization grant scope is not allowed');
+      expect(consumeArtifact).toHaveBeenCalledOnce();
+      expect(store.consumeCodeRpc).toHaveBeenCalledOnce();
+      expect(mocks.createAccessToken).not.toHaveBeenCalled();
+    }
+  );
 
   it('refuses an authentication below the AAL a scope requires', async () => {
     useTenantSettings(env, {

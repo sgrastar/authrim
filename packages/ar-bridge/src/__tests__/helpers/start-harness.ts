@@ -56,6 +56,7 @@ export function makeEnv(kv: KvHarness, extra: Record<string, unknown> = {}): Env
   return {
     ISSUER_URL: 'https://auth.example.com',
     SETTINGS: kv,
+    AUTH_RUNTIME_PORTS: { authorizationCodes: { store: async () => undefined } },
     ...extra,
   } as unknown as Env;
 }

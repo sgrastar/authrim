@@ -42,7 +42,11 @@ function profileStepConfig(runtime: unknown): Record<string, unknown> {
     (candidate) =>
       isRecord(candidate) &&
       typeof candidate.component === 'string' &&
-      PROFILE_STEP_COMPONENTS.has(candidate.component)
+      (PROFILE_STEP_COMPONENTS.has(candidate.component) ||
+        (candidate.component === 'screen' &&
+          isRecord(candidate.config) &&
+          (typeof candidate.config.authentication_profile_ref === 'string' ||
+            typeof candidate.config.session_profile_ref === 'string')))
   ) as Record<string, unknown> | undefined;
   return step && isRecord(step.config) ? step.config : {};
 }

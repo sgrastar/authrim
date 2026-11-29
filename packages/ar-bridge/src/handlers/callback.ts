@@ -1,3 +1,5 @@
+import { generateAuthCode } from '../utils/direct-auth-code';
+import { clientStateOf, requestScopeOf } from '../utils/state';
 import { mapOIDCInboundUserInfo } from '../services/inbound-mapping';
 /**
  * External IdP Callback Handler
@@ -309,31 +311,6 @@ async function getProvisioningChallengeStore(
  * Generate authorization code for Direct Auth token exchange
  * TTL: 60 seconds, single-use
  */
-async function generateAuthCode(
-  env: Env,
-  tenantId: string,
-  userId: string,
-  codeChallenge: string,
-  metadata?: Record<string, unknown>
-): Promise<string> {
-  const authCode = crypto.randomUUID();
-  const challengeStore = await getChallengeStoreByChallengeId(env, authCode, tenantId);
-
-  await challengeStore.storeChallengeRpc({
-    id: `direct_auth:${authCode}`,
-    tenantId,
-    type: 'direct_auth_code',
-    userId,
-    challenge: codeChallenge, // Store code_challenge for verification
-    ttl: 60, // 60 seconds
-    metadata: {
-      ...metadata,
-      created_at: Date.now(),
-    },
-  });
-
-  return authCode;
-}
 
 /** Leeway between Authrim's clock and a provider's (OIDC Core's usual skew allowance). */
 const REAUTH_CLOCK_SKEW_SECONDS = 60;
@@ -540,7 +517,18 @@ async function completeExternalAuthentication(
       ttl: 30,
       metadata: {
         client_id: clientId,
-        state: authState.state,
+        ...(requestScopeOf(authState.state) !== undefined
+          ? { scope: requestScopeOf(authState.state) }
+          : {}),
+        state: clientStateOf(authState.state) ?? authState.state,
+        provider_id: provider.id,
+        provider_slug: provider.slug ?? provider.id,
+        ...(authState.attemptInteractionId
+          ? { attempt_interaction_id: authState.attemptInteractionId }
+          : {}),
+        ...(authState.flowChallengeId
+          ? { authorization_challenge_id: authState.flowChallengeId }
+          : {}),
         aud: 'handoff',
         created_at: Date.now(),
         // A sign-in's artifact names its provider, so that redeeming it checks the tenant's
@@ -558,7 +546,7 @@ async function completeExternalAuthentication(
     });
     const redirectUrl = new URL(authState.redirectUri);
     redirectUrl.searchParams.set('handoff_token', handoffToken);
-    redirectUrl.searchParams.set('state', authState.state);
+    redirectUrl.searchParams.set('state', clientStateOf(authState.state) ?? authState.state);
     return c.newResponse(null, 302, {
       Location: redirectUrl.toString(),
       'Referrer-Policy': 'no-referrer',
@@ -568,6 +556,9 @@ async function completeExternalAuthentication(
 
   const authCode = await generateAuthCode(c.env, tenantId, result.userId, codeChallenge, {
     method: 'external_idp',
+    ...(requestScopeOf(authState.state) !== undefined
+      ? { scope: requestScopeOf(authState.state) }
+      : {}),
     provider: provider.id,
     provider_id: provider.id,
     provider_slug: provider.slug ?? provider.id,
@@ -588,6 +579,8 @@ async function completeExternalAuthentication(
   });
   const redirectUrl = new URL(authState.redirectUri);
   redirectUrl.searchParams.set('code', authCode);
+  const clientState = clientStateOf(authState.state);
+  if (clientState) redirectUrl.searchParams.set('state', clientState);
   return c.newResponse(null, 302, {
     Location: redirectUrl.toString(),
     'Referrer-Policy': 'no-referrer',
@@ -805,6 +798,7 @@ export async function handleExternalProvisioningStatus(
     );
     const provisioner = c.env.EXTERNAL_IDP_ACCOUNT_PROVISIONER;
     if (!provisioner) throw new Error('external_idp_account_provisioner_unavailable');
+    rememberSdkReturn(c, loaded.continuation.authState);
     const expected = loaded.continuation.result;
     const status = await provisioner.getExternalIdpAccountProvisioningStatus({
       schemaVersion: 1,
@@ -1182,6 +1176,7 @@ export async function handleExternalCallback(c: Context<{ Bindings: Env }>): Pro
       });
       return redirectWithError(c, 'invalid_state', 'State validation failed or expired');
     }
+    rememberSdkReturn(c, authState);
     if (authState.attemptInteractionId) {
       attempt = authState;
     }
@@ -2227,6 +2222,11 @@ async function redirectToLinkResult(
  * transaction and grant).
  */
 const LITE_ERROR_RETURNS = new WeakMap<Context, string>();
+const SDK_ERROR_RETURNS = new WeakMap<Context, { uri: string; state: string }>();
+function rememberSdkReturn(c: Context, authState: ExternalIdpAuthState): void {
+  const state = clientStateOf(authState.state);
+  if (state) SDK_ERROR_RETURNS.set(c, { uri: authState.redirectUri, state });
+}
 
 async function redirectWithError(
   c: Context<{ Bindings: Env }>,
@@ -2237,6 +2237,18 @@ async function redirectWithError(
   if (liteReturn) {
     const url = new URL(liteReturn);
     url.searchParams.set('error', error);
+    return c.newResponse(null, 302, {
+      Location: url.toString(),
+      'Referrer-Policy': 'no-referrer',
+      'Cache-Control': 'no-store',
+    });
+  }
+  const sdkReturn = SDK_ERROR_RETURNS.get(c);
+  if (sdkReturn) {
+    const url = new URL(sdkReturn.uri);
+    url.searchParams.set('error', error);
+    url.searchParams.set('state', sdkReturn.state);
+    if (description) url.searchParams.set('error_description', description);
     return c.newResponse(null, 302, {
       Location: url.toString(),
       'Referrer-Policy': 'no-referrer',

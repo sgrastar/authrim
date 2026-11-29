@@ -328,6 +328,7 @@ for (const topology of ['same_store', 'shared_pool', 'tenant_exclusive'] as cons
             client_id: CLIENT,
             state: 'fixture-state',
             aud: 'handoff',
+            provider_id: 'provider-owned',
             created_at: Date.now(),
             external_provider_usage_key: { providerId: 'provider-owned', ids: ['provider-owned'] },
           }),
@@ -353,6 +354,47 @@ for (const topology of ['same_store', 'shared_pool', 'tenant_exclusive'] as cons
         },
         env
       );
+
+    it('refuses a Cookie when the assigned published Flow names a missing method profile', async () => {
+      const id = 'handoff-policy-flow';
+      const runtime = JSON.stringify({
+        flow_kind: 'login',
+        ui: {
+          steps: [
+            {
+              id: 'auth',
+              component: 'authentication_method_selector',
+              config: { authentication_profile_ref: 'deleted-handoff-profile' },
+            },
+          ],
+        },
+      });
+      await stores.metadata.execute(
+        `INSERT INTO flows (id,tenant_id,profile_id,name,graph_definition,created_at,updated_at,kind,status,published_version_id)
+        VALUES (?,?,'human-basic','Policy test','{}',1,1,'login','published',?)`,
+        [id, TENANT, `${id}-v1`]
+      );
+      await stores.metadata.execute(
+        `INSERT INTO flow_versions (id,tenant_id,flow_id,version_number,schema_version,runtime_snapshot_json,
+        editor_snapshot_json,validation_result_json,published_at,created_at) VALUES (?,?,?,1,'authrim.login_ui.contract.v1',?,'{}','{}',1,1)`,
+        [`${id}-v1`, TENANT, id, runtime]
+      );
+      await stores.metadata.execute(
+        `INSERT INTO flow_assignments (id,tenant_id,target_type,target_id,flow_kind,flow_id,enabled,created_at,updated_at)
+        VALUES (?,?,'oidc_client',?,'login',?,1,1,1)`,
+        [id, TENANT, CLIENT, id]
+      );
+      try {
+        const response = await request('/finalize');
+        expect(response.status).toBe(403);
+        expect(response.headers.get('set-cookie')).toBeNull();
+        expect(world.created).toEqual([]);
+      } finally {
+        await stores.metadata.execute('DELETE FROM flow_assignments WHERE id=?', [id]);
+        await stores.metadata.execute('DELETE FROM flow_versions WHERE id=?', [`${id}-v1`]);
+        await stores.metadata.execute('DELETE FROM flows WHERE id=?', [id]);
+      }
+    });
 
     it('reads the client from metadata and the user from its owner, issuing a distinct DPoP RP session', async () => {
       const response = await request();

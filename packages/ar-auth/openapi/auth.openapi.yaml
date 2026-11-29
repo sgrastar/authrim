@@ -1392,13 +1392,30 @@ paths:
                   description: LoginUI return mode associated with the protocol request.
                 resume_interaction_id:
                   type: string
+                resume_authentication:
+                  type: object
+                  description: >-
+                    Optional original credential visit when resuming the signed interaction.
+                    Forward continuation is confirmed only from recorded visits in this tenant
+                    and interaction; a back visit or skipped ancestor cannot confirm it.
+                  required: [step_id, visit_id, method]
+                  properties:
+                    step_id: { type: string }
+                    visit_id: { type: string }
+                    method: { type: string }
                 contract_hash:
                   type: string
                 signature:
                   type: string
       responses:
         '200':
-          description: Runtime interaction state and signed contract.
+          description: >-
+            Runtime interaction state and signed contract. A signed resume can also return a
+            completed interaction and its saved output, until the interaction expires, when the
+            request has the same live managed session that completed it. Recovery does not repeat
+            consent recording or protocol issuance, or extend the protocol result's lifetime.
+            A missing, replaced or expired session, or a
+            completed interaction without a recoverable result, cannot retrieve that output.
           content:
             application/json:
               schema:
@@ -1414,9 +1431,35 @@ paths:
                 properties:
                   schema_version:
                     type: string
+                  output:
+                    type: object
+                    description: Saved completion output; present only for a recovered completed interaction.
+                    required: [action]
+                    properties:
+                      action: { type: string }
+                      redirect_url: { type: string }
+                      protocol_continuation:
+                        type: object
+                        additionalProperties: true
+                  authentication_continuation:
+                    type: object
+                    description: Present only when server-recorded forward ancestry confirms the requested credential visit.
+                    required: [step_id, visit_id, method, current_step_id, current_visit_id]
+                    properties:
+                      step_id: { type: string }
+                      visit_id: { type: string }
+                      method: { type: string }
+                      current_step_id: { type: string }
+                      current_visit_id: { type: string }
                   interaction:
                     type: object
                     additionalProperties: true
+                    properties:
+                      current_visit_id:
+                        type: [string, 'null']
+                        description: >-
+                          The current step visit, also returned after submit and back. Send this
+                          as visit_id to reject a form from an earlier visit after navigation.
                   assignment:
                     type: object
                     additionalProperties: true
@@ -1606,7 +1649,7 @@ paths:
                   type: string
                   description: >-
                     The visit of the step the request was made on (`interaction.current_visit_id`
-                    of the start or resume answer). A request made on an earlier visit of the same
+                    of the start, resume, submit or back answer). A request made on an earlier visit of the same
                     step (before going back and on) is refused with 409 `step_conflict`, checked
                     before anything is recorded.
                 input:
@@ -1667,6 +1710,12 @@ paths:
                   interaction:
                     type: object
                     additionalProperties: true
+                    properties:
+                      current_visit_id:
+                        type: [string, 'null']
+                        description: >-
+                          The current step visit, also returned after submit and back. Send this
+                          as visit_id to reject a form from an earlier visit after navigation.
                   step:
                     type:
                       - object
@@ -1812,7 +1861,7 @@ paths:
                   type: string
                   description: >-
                     The visit of the step the request was made on (`interaction.current_visit_id`
-                    of the start or resume answer). A request made on an earlier visit of the same
+                    of the start, resume, submit or back answer). A request made on an earlier visit of the same
                     step (before going back and on) is refused with 409 `step_conflict`, checked
                     before anything is recorded.
       responses:
@@ -1835,6 +1884,12 @@ paths:
                   interaction:
                     type: object
                     additionalProperties: true
+                    properties:
+                      current_visit_id:
+                        type: [string, 'null']
+                        description: >-
+                          The current step visit, also returned after submit and back. Send this
+                          as visit_id to reject a form from an earlier visit after navigation.
                   step:
                     type: object
                     additionalProperties: true
@@ -2286,7 +2341,11 @@ paths:
       summary: Read the current Direct Auth managed browser session.
       description:
         Returns the current managed browser session and user profile when a valid Direct Auth
-        session cookie or bearer session id is present.
+        session cookie or bearer session id is present. Session dates use epoch milliseconds.
+        For sessions created from a Direct Auth artifact with a transaction identifier, public
+        data includes direct_auth_transaction_id, client_id, and runtime_interaction_id when bound
+        to a Flow. A BFF may use these non-secret identifiers to correlate a lost exchange response;
+        an unrelated existing session must not be treated as that exchange's result.
       responses:
         '200':
           $ref: '#/components/responses/DirectSessionStatus'
@@ -2305,6 +2364,10 @@ paths:
         Consumes a short-lived Direct Auth artifact, verifies its client/channel/provider/PKCE
         bindings, creates an HttpOnly managed browser session, and returns session and user
         metadata.
+        OIDC-app artifacts must also satisfy the service's assigned sign-in authentication-method
+        profile, including when no interaction is supplied. The recorded interaction and protocol
+        challenge retain their existing Flow checks. Disallowed methods return access_denied (403);
+        Flow assignment storage failures return temporarily_unavailable (503).
         Credential authentication requires a completed guest upgrade. Uncommitted or deleting
         guest accounts cannot receive a regular authentication artifact or session. Unavailable
         lifecycle state returns temporarily_unavailable (503).
@@ -6831,6 +6894,14 @@ components:
             data:
               type: object
               additionalProperties: true
+              properties:
+                direct_auth_transaction_id:
+                  type: string
+                  description: Non-secret identifier of the verified Direct Auth attempt.
+                client_id:
+                  type: string
+                runtime_interaction_id:
+                  type: string
         user:
           type: object
           required:

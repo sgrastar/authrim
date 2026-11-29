@@ -1,3 +1,7 @@
+import * as flowPolicy from '@authrim/ar-lib-core/services/direct-auth-flow-policy';
+vi.mock('@authrim/ar-lib-core/services/direct-auth-flow-policy', () => ({
+  directAuthFlowAllowsMethod: vi.fn().mockResolvedValue(true),
+}));
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Hono } from 'hono';
 import type { Env } from '@authrim/ar-lib-core';
@@ -138,11 +142,16 @@ beforeEach(() => {
   vi.useFakeTimers();
   vi.setSystemTime(NOW);
   vi.clearAllMocks();
+  vi.mocked(flowPolicy.directAuthFlowAllowsMethod).mockResolvedValue(true);
   m.moduleNames.length = 0;
   m.tenant.mockReset().mockReturnValue('tenant-1');
   m.consume.mockReset().mockResolvedValue(artifact());
   m.challengeStore.mockReset().mockResolvedValue({ consumeChallengeRpc: m.consume });
-  m.getSession.mockReset().mockResolvedValue({ data: { amr: ['pwd'], acr: 'acr-x' } });
+  m.getSession.mockReset().mockResolvedValue({
+    userId: 'user-1',
+    expiresAt: NOW + 3_600_000,
+    data: { amr: ['pwd'], acr: 'acr-x' },
+  });
   m.createSession.mockReset().mockResolvedValue(undefined);
   m.sessionStoreFor.mockReset().mockReturnValue({ stub: { getSessionRpc: m.getSession } });
   m.newSessionStore

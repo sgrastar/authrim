@@ -1,3 +1,4 @@
+import { runtimeAuthenticationContinuation } from './login-runtime-auth-continuation';
 import { emitLogIcebergRow } from '@authrim/ar-lib-core/services/log-iceberg-emitter';
 import { readSamlDrFlowRuntimeEnabled } from '@authrim/ar-lib-core/services/tenant-portability/saml-dr-runtime-settings';
 import type { Context } from 'hono';
@@ -141,6 +142,7 @@ interface StartRequest {
   saml_sp_entity_id?: string;
   return_to?: string;
   resume_interaction_id?: string;
+  resume_authentication?: unknown;
   contract_hash?: string;
   signature?: string;
 }
@@ -1916,9 +1918,20 @@ async function hydrateRuntimeContract(
       const nextConfig: FlowRuntimeJsonObject = { ...(config as FlowRuntimeJsonObject) };
       const nextContent: FlowRuntimeJsonObject = { ...(content as FlowRuntimeJsonObject) };
 
+      const screenRef = readString(config.screen_ref, 200);
+      if (screenRef) {
+        nextConfig.screen = await resolveRuntimeScreenContent(
+          db,
+          tenantId,
+          screenRef,
+          step.component,
+          requestContext
+        );
+      }
       if (
         step.component === 'authentication_method_selector' ||
-        step.component === 'registration_method_selector'
+        step.component === 'registration_method_selector' ||
+        (step.component === 'screen' && hasSignInMethodPart(nextConfig.screen))
       ) {
         const handles = await resolveRuntimeAuthenticationHandles(
           c,
@@ -1942,18 +1955,6 @@ async function hydrateRuntimeContract(
           id: readString(config.authentication_profile_ref, 200) ?? 'default',
           output_handles: handles,
         };
-      }
-
-      const screenRef = readString(config.screen_ref, 200);
-      if (screenRef) {
-        const screen = await resolveRuntimeScreenContent(
-          db,
-          tenantId,
-          screenRef,
-          step.component,
-          requestContext
-        );
-        nextConfig.screen = screen;
       }
 
       const consentStatements = readFlowConsentStatements(config);
@@ -4871,7 +4872,8 @@ async function resumeInteraction(
   interactionId: string,
   submittedContractHash: string | null,
   submittedSignature: string | null,
-  requestedLocale: string | null
+  requestedLocale: string | null,
+  resumeAuthentication?: unknown
 ) {
   for (let attempt = 0; ; attempt += 1) {
     const resumed = await resumeInteractionOnce(
@@ -4881,7 +4883,8 @@ async function resumeInteraction(
       interactionId,
       submittedContractHash,
       submittedSignature,
-      requestedLocale
+      requestedLocale,
+      resumeAuthentication
     );
     if (resumed !== 'busy') return resumed;
     const delay = RESUME_RETRY_DELAYS_MS[attempt];
@@ -4904,7 +4907,8 @@ async function resumeInteractionOnce(
   interactionId: string,
   submittedContractHash: string | null,
   submittedSignature: string | null,
-  requestedLocale: string | null
+  requestedLocale: string | null,
+  resumeAuthentication?: unknown
 ): Promise<Response | 'busy'> {
   const now = nowSeconds();
   const interaction = await db.queryOne<
@@ -4914,7 +4918,7 @@ async function resumeInteractionOnce(
             current_step_id, context_json, contract_hash, signature, expires_at,
             submit_claim_expires_at
      FROM flow_interactions
-     WHERE tenant_id = ? AND id = ? AND state IN ('created', 'active') AND expires_at > ?`,
+     WHERE tenant_id = ? AND id = ? AND state IN ('created', 'active', 'completed') AND expires_at > ?`,
     [tenantId, interactionId, now]
   );
   if (!interaction) {
@@ -4956,6 +4960,39 @@ async function resumeInteractionOnce(
       interactionId
     );
   }
+  let recoveredOutput: Record<string, unknown> | null = null;
+  if (interaction.state === 'completed') {
+    const stored = parseJsonObject(interaction.context_json).completed_result;
+    const result =
+      stored && typeof stored === 'object' && !Array.isArray(stored)
+        ? (stored as Record<string, unknown>)
+        : {};
+    const output = result.output;
+    const session = await getCurrentSession(c, tenantId);
+    // A signed pointer alone must never disclose a protocol continuation. Require the same
+    // live session that completed this interaction, not another session of the same person.
+    if (
+      !session ||
+      session.userId !== interaction.user_id ||
+      typeof result.session_hash !== 'string' ||
+      !constantTimeStringEqual(
+        result.session_hash,
+        await sha256Base64Url(`${tenantId}:${interaction.id}:${session.id}`)
+      ) ||
+      !output ||
+      typeof output !== 'object' ||
+      Array.isArray(output) ||
+      typeof (output as Record<string, unknown>).action !== 'string'
+    ) {
+      return jsonError(
+        c,
+        404,
+        'interaction_not_found',
+        'Flow interaction was not found or expired'
+      );
+    }
+    recoveredOutput = output as Record<string, unknown>;
+  }
   // A submit is saving the step: it is read again once the submit is done.
   if (interaction.submit_claim_expires_at !== null && interaction.submit_claim_expires_at > now) {
     return 'busy';
@@ -4976,7 +5013,7 @@ async function resumeInteractionOnce(
   // An authorization request that is gone is found out when the interaction is picked up again, not
   // when the user has signed in to no purpose. (One that was continued and left its confirmation is
   // not gone: its result can still be had.)
-  if (storedRequestContext.authorization_challenge_id) {
+  if (storedRequestContext.authorization_challenge_id && interaction.state !== 'completed') {
     let freshness: Awaited<ReturnType<typeof readAuthorizationChallengeFreshness>>;
     try {
       freshness = await readAuthorizationChallengeFreshness(
@@ -5033,6 +5070,29 @@ async function resumeInteractionOnce(
     expiresAt: interaction.expires_at,
     secret,
   });
+  if (recoveredOutput) {
+    return c.json({
+      schema_version: FLOW_RUNTIME_CONTRACT_SCHEMA_VERSION,
+      interaction: {
+        id: interaction.id,
+        state: 'completed',
+        flow_id: interaction.flow_id,
+        flow_version_id: interaction.flow_version_id,
+        current_node_id: null,
+        current_step_id: null,
+        current_visit_id: null,
+        expires_at: interaction.expires_at,
+        cancel_available: false,
+      },
+      contract,
+      contract_hash: contractHash,
+      signature,
+      expires_in: Math.max(0, interaction.expires_at - now),
+      resumed: true,
+      output: recoveredOutput,
+      back_screens: [],
+    });
+  }
   // Only over what was read, and not while a submit holds the step (it may be saving a context
   // read before this one).
   let written: ExecuteResult;
@@ -5089,6 +5149,33 @@ async function resumeInteractionOnce(
     }
   );
 
+  const authenticationContinuation = resumeAuthentication
+    ? await runtimeAuthenticationContinuation({
+        db,
+        tenantId,
+        interactionId: interaction.id,
+        currentStepId: interaction.current_step_id,
+        currentVisitId: currentVisit?.id ?? null,
+        contract,
+        requested: resumeAuthentication,
+      })
+    : undefined;
+
+  if (authenticationContinuation) {
+    // A submit or back that raced the ancestry read makes this frame stale. Retry instead of
+    // confirming a credential against a visit that is no longer current.
+    const stillCurrent = await db.queryOne<{ id: string }>(
+      `SELECT s.id FROM flow_interaction_steps s JOIN flow_interactions i
+          ON i.tenant_id = s.tenant_id AND i.id = s.interaction_id
+        WHERE s.tenant_id = ? AND s.interaction_id = ? AND s.id = ?
+          AND s.step_id = i.current_step_id AND s.state IN ('pending', 'waiting_input', 'processing')
+          AND i.state IN ('created', 'active')
+          AND (i.submit_claim_expires_at IS NULL OR i.submit_claim_expires_at <= ?)`,
+      [tenantId, interaction.id, authenticationContinuation.current_visit_id, now]
+    );
+    if (!stillCurrent) return 'busy';
+  }
+
   return c.json({
     schema_version: FLOW_RUNTIME_CONTRACT_SCHEMA_VERSION,
     interaction: {
@@ -5102,6 +5189,9 @@ async function resumeInteractionOnce(
       expires_at: interaction.expires_at,
       cancel_available: cancelAvailableOf(runtime, interaction.state, requestContext),
     },
+    ...(authenticationContinuation
+      ? { authentication_continuation: authenticationContinuation }
+      : {}),
     contract,
     contract_hash: contractHash,
     signature,
@@ -5141,7 +5231,8 @@ export async function loginRuntimeInteractionStartHandler(c: AuthContext) {
         resumeInteractionId,
         readString(body.contract_hash, 256),
         readString(body.signature, 512),
-        readOptionalString(body.requested_locale ?? body.locale, 64)
+        readOptionalString(body.requested_locale ?? body.locale, 64),
+        body.resume_authentication
       )
     );
     writeRuntimeStartTiming(c, timing, { result: 'resume' });
@@ -6291,6 +6382,7 @@ export async function loginRuntimeInteractionBackHandler(c: AuthContext) {
       returned_to_step_id: target.stepId,
       returned_at_ms: Date.now(),
     });
+    const targetVisitId = generateId();
     let saved: ExecuteResult[];
     try {
       saved = await writeAtomically(db, (write) => {
@@ -6338,7 +6430,7 @@ export async function loginRuntimeInteractionBackHandler(c: AuthContext) {
           ) SELECT ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?
              WHERE ${heldByThisClaim}`,
           [
-            generateId(),
+            targetVisitId,
             tenantId,
             interactionId,
             targetStep.source_node_id,
@@ -6384,6 +6476,7 @@ export async function loginRuntimeInteractionBackHandler(c: AuthContext) {
         flow_version_id: interaction.flow_version_id,
         current_node_id: targetStep.source_node_id,
         current_step_id: targetStep.id,
+        current_visit_id: targetVisitId,
         expires_at: interaction.expires_at,
         cancel_available: cancelAvailableOf(runtime, interaction.state, flow.requestContext),
       },
@@ -7268,8 +7361,30 @@ async function submitClaimedRuntimeStep(input: {
   const keptContext = offProfileAnswers?.hasFlowContextPart
     ? withRuntimeScreenAnswers(storedContext, current.step.id, offProfileAnswers.flowContext)
     : storedContext;
-  const nextContextJson =
-    offProfileAnswers?.hasFlowContextPart || (completed && 'screen_answers' in storedContext)
+  const completedOutput = completed
+    ? buildCompletedRuntimeOutput({
+        interaction,
+        requestContext,
+        currentStep: outputStep,
+        effectiveSelectedHandle,
+        redirectUrl: completedProtocolRedirect.redirectUrl,
+      })
+    : null;
+  const completedContext =
+    completed && challengeSession
+      ? {
+          ...withoutRuntimeScreenAnswers(keptContext),
+          completed_result: {
+            output: completedOutput,
+            session_hash: await sha256Base64Url(
+              `${tenantId}:${interaction.id}:${challengeSession.id}`
+            ),
+          },
+        }
+      : null;
+  const nextContextJson = completedContext
+    ? JSON.stringify(completedContext)
+    : offProfileAnswers?.hasFlowContextPart || (completed && 'screen_answers' in storedContext)
       ? JSON.stringify(completed ? withoutRuntimeScreenAnswers(keptContext) : keptContext)
       : null;
 
@@ -7280,6 +7395,7 @@ async function submitClaimedRuntimeStep(input: {
          SELECT 1 FROM flow_interactions
           WHERE tenant_id = ? AND id = ? AND submit_claim_id = ? AND submit_claim_expires_at IS NULL)`;
   if (runtimeSubmitClaimLapsed(claim)) return stepConflictError(c, interactionId);
+  const nextVisitId = nextStep ? generateId() : null;
   let saved: ExecuteResult[];
   try {
     saved = await writeAtomically(db, (write) => {
@@ -7315,6 +7431,9 @@ async function submitClaimedRuntimeStep(input: {
         [
           effectiveSelectedHandle,
           JSON.stringify({
+            ...(typeof parseJsonObject(stepState.state_json).previous_visit_id === 'string'
+              ? { previous_visit_id: parseJsonObject(stepState.state_json).previous_visit_id }
+              : {}),
             selected_handle: effectiveSelectedHandle,
             submitted_handle: selectedHandle,
             completed_at: now,
@@ -7337,15 +7456,16 @@ async function submitClaimedRuntimeStep(input: {
           `INSERT INTO flow_interaction_steps (
           id, tenant_id, interaction_id, node_id, step_id, state, selected_handle, state_json,
           created_at, updated_at
-        ) SELECT ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?
+        ) SELECT ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?
            WHERE ${heldByThisSubmit}`,
           [
-            generateId(),
+            nextVisitId,
             tenantId,
             interactionId,
             nextStep.source_node_id,
             nextStep.id,
             getStepStateForRuntimeStep(nextStep),
+            JSON.stringify({ previous_visit_id: stepState.id }),
             now,
             now,
             tenantId,
@@ -7449,20 +7569,13 @@ async function submitClaimedRuntimeStep(input: {
       flow_version_id: interaction.flow_version_id,
       current_node_id: nextStep?.source_node_id ?? null,
       current_step_id: nextStep?.id ?? null,
+      current_visit_id: nextVisitId,
       expires_at: interaction.expires_at,
       cancel_available: cancelAvailableOf(runtime, nextState, requestContext),
     },
     step: runtimeStepResponse(nextStep),
     completed,
-    output: completed
-      ? buildCompletedRuntimeOutput({
-          interaction,
-          requestContext,
-          currentStep: outputStep,
-          effectiveSelectedHandle,
-          redirectUrl: completedProtocolRedirect.redirectUrl,
-        })
-      : null,
+    output: completedOutput,
     back_screens: backScreens,
   });
 }

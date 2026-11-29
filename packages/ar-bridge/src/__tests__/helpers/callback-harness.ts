@@ -64,6 +64,7 @@ export const ENV = {
   ISSUER_URL: 'https://auth.example.com',
   RP_TOKEN_ENCRYPTION_KEY: 'unused',
   SETTINGS: { get: async () => null },
+  AUTH_RUNTIME_PORTS: { authorizationCodes: { store: async () => undefined } },
 } as unknown as Env;
 
 export interface CallbackOptions {

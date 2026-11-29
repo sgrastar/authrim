@@ -24,6 +24,7 @@ import {
 } from './authentication-method-settings';
 import { Context } from 'hono';
 import { setCookie, getCookie, deleteCookie } from 'hono/cookie';
+import { directAuthFlowAllowsMethod } from '@authrim/ar-lib-core/services/direct-auth-flow-policy';
 import type { Env, Session } from '@authrim/ar-lib-core';
 import {
   newAccountRegistrationPendingMark,
@@ -4651,6 +4652,31 @@ export async function directSessionCreateHandler(c: Context<{ Bindings: Env }>) 
 
     const tenantId = getTenantIdFromContext(c);
     const accountScoped = usesRoutedAccountStorage(c);
+    // OIDC-app Direct Auth cannot evade the service's assigned methods by omitting a Flow.
+    // SAML browser-session-only artifacts are governed by their SP's existing challenge gate.
+    if (metadata.browser_session_only !== true) {
+      try {
+        if (
+          !(await directAuthFlowAllowsMethod(
+            c.env,
+            createAuthContextFromHono(c, tenantId).coreAdapter,
+            tenantId,
+            client_id,
+            metadata,
+            { managedSession: true }
+          ))
+        )
+          return createErrorResponse(c, AR_ERROR_CODES.POLICY_INSUFFICIENT_PERMISSIONS);
+      } catch {
+        return c.json(
+          {
+            error: 'temporarily_unavailable',
+            error_description: 'Authentication Flow settings are unavailable.',
+          },
+          503
+        );
+      }
+    }
     if (accountScoped) {
       await resolveAccountDataContextFromHono(c, artifactData.userId);
     }
@@ -4817,6 +4843,11 @@ export async function directSessionCreateHandler(c: Context<{ Bindings: Env }>) 
         authTime,
         client_id,
         direct_auth_channel: channel,
+        // Non-secret correlation: a BFF can recover a lost exchange response only for the exact
+        // verified attempt, never an earlier login cookie for the same person or Flow.
+        ...(typeof metadata.transaction_id === 'string'
+          ? { direct_auth_transaction_id: metadata.transaction_id }
+          : {}),
         // The interaction the sign-in ran in (the one its start checked, else the artifact's).
         ...(runtimeInteractionId ? { runtime_interaction_id: runtimeInteractionId } : {}),
         // What the session keeps of its profile: extending it later follows the same rules.

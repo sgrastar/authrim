@@ -56,6 +56,10 @@ vi.mock('@authrim/ar-lib-core', () => ({
 }));
 
 import {
+  requestScopeOf,
+  validRequestScope,
+  withClientState,
+  clientStateOf,
   storeAuthState,
   consumeAuthState,
   cleanupExpiredStates,
@@ -74,6 +78,28 @@ describe('Auth State Management', () => {
     // Reset mock implementations to defaults
     mockExecute.mockResolvedValue({ rowsAffected: 1 });
     mockQueryOne.mockResolvedValue(null);
+  });
+
+  it('round trips RP state without replacing the random, cookie-bound upstream state', () => {
+    const rp = 'state 日本語 +/?=';
+    const state = withClientState('random-upstream', rp);
+    expect(state.startsWith('random-upstream.')).toBe(true);
+    expect(clientStateOf(state)).toBe(rp);
+    expect(withClientState('legacy')).toBe('legacy');
+    for (const malformed of ['legacy', 'a.***', 'a.b.c', 'a._w'])
+      expect(clientStateOf(malformed)).toBeUndefined();
+    expect(() => withClientState('random', 'a'.repeat(513))).toThrow();
+  });
+
+  it('keeps the Authrim scope distinct from RP state and supports earlier state formats', () => {
+    const state = withClientState('upstream', 'rp-state', 'openid api:read offline_access');
+    expect(clientStateOf(state)).toBe('rp-state');
+    expect(requestScopeOf(state)).toBe('openid api:read offline_access');
+    expect(requestScopeOf(withClientState('upstream', 'rp-state'))).toBeUndefined();
+    expect(clientStateOf(withClientState('upstream', undefined, 'openid'))).toBeUndefined();
+    expect(requestScopeOf(withClientState('upstream', undefined, 'openid'))).toBe('openid');
+    for (const invalid of ['', 'openid\nemail', 'openid "email', 'a'.repeat(2049)])
+      expect(validRequestScope(invalid)).toBe(false);
   });
 
   describe('browser binding', () => {

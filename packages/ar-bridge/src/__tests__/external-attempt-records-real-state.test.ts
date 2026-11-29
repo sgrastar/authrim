@@ -262,6 +262,7 @@ async function fixture(
     RP_TOKEN_ENCRYPTION_KEY: KEY,
     PII_ENCRYPTION_KEY: KEY,
     ISSUER_URL: 'https://auth.example.com',
+    AUTH_RUNTIME_PORTS: { authorizationCodes: { store: async () => undefined } },
     SETTINGS: { get: async () => null },
     ...(options.keyring === null
       ? {}

@@ -2464,7 +2464,7 @@ describe('Security-Critical Tests', () => {
         expect(consumeCodeRpc).not.toHaveBeenCalled();
       });
 
-      it('does not redeem a Direct Auth code with scopes outside the client registration', async () => {
+      it('rejects ordinary authorization-code redemption of Direct Auth codes before scope checks', async () => {
         const client = createConfidentialClient({
           require_pkce: false,
           requestable_scopes: ['openid'],
@@ -2472,9 +2472,8 @@ describe('Security-Critical Tests', () => {
         const redirectUri = 'https://authrim.local/direct-auth/callback';
         const authCodeData = createAuthCodeData({ redirectUri, scope: 'openid admin:all' });
         mocks.mockGetClientCached.mockResolvedValue(client);
-        mockEnv.AUTH_CODE_STORE.get = vi.fn().mockReturnValue({
-          consumeCodeRpc: vi.fn().mockResolvedValue(authCodeData),
-        });
+        const consumeCodeRpc = vi.fn().mockResolvedValue(authCodeData);
+        mockEnv.AUTH_CODE_STORE.get = vi.fn().mockReturnValue({ consumeCodeRpc });
 
         const response = await tokenHandler(
           createMockContext({
@@ -2491,7 +2490,11 @@ describe('Security-Critical Tests', () => {
         );
 
         expect(response.status).toBe(400);
-        expect(await parseJsonResponse(response)).toMatchObject({ error: 'invalid_scope' });
+        expect(await parseJsonResponse(response)).toMatchObject({
+          error: 'invalid_grant',
+          error_description: 'Direct Auth codes require the direct-auth-finish grant',
+        });
+        expect(consumeCodeRpc).not.toHaveBeenCalled();
         expect(mocks.mockCreateAccessToken).not.toHaveBeenCalled();
       });
 

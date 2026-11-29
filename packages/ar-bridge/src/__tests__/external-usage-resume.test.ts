@@ -147,6 +147,7 @@ async function resume(options: {
     {
       RP_TOKEN_ENCRYPTION_KEY: ENCRYPTION_KEY,
       ISSUER_URL: 'https://auth.example.com',
+      AUTH_RUNTIME_PORTS: { authorizationCodes: { store: async () => undefined } },
       SETTINGS: {
         get: vi.fn(async (key: string) => {
           if (key !== SETTINGS_KEY || options.usage === undefined) return null;

@@ -1,3 +1,5 @@
+import { generateAuthCode } from '../utils/direct-auth-code';
+import { validRequestScope, withClientState } from '../utils/state';
 /**
  * External IdP Start Handler
  * GET /auth/external/:provider/start - Initiate external IdP login
@@ -201,6 +203,9 @@ export async function handleExternalStart(c: Context<{ Bindings: Env }>): Promis
     const codeChallenge = lite ? (await generatePKCE()).codeChallenge : query('code_challenge');
     const codeChallengeMethod = lite ? 'S256' : query('code_challenge_method');
     const stateParam = query('state');
+    const rpScope = lite || linkStart ? undefined : query('scope');
+    if (rpScope !== undefined && !validRequestScope(rpScope))
+      return c.json({ error: 'invalid_scope', error_description: 'Invalid Authrim scope' }, 400);
 
     // Linking from the account page: only a one-use intent, issued to this browser's own
     // re-authenticated session, starts it. It replaces the sign-in checks (human verification,
@@ -480,7 +485,9 @@ export async function handleExternalStart(c: Context<{ Bindings: Env }>): Promis
     }
 
     // 4. Generate state, nonce, and flowId
-    const state = generateState();
+    if (stateParam && stateParam.length > 512)
+      return c.json({ error: 'invalid_request', error_description: 'State is too long' }, 400);
+    const state = withClientState(generateState(), stateParam, rpScope);
     const nonce = generateNonce();
     const flowId = lite ? liteExternalFlowId() : crypto.randomUUID();
     diagnosticFlowId = flowId;
@@ -883,6 +890,13 @@ export async function handleExternalStart(c: Context<{ Bindings: Env }>): Promis
             client_id: clientId,
             state: returnedState,
             aud: 'handoff',
+            ...(rpScope !== undefined ? { scope: rpScope } : {}),
+            provider_id: provider.id,
+            provider_slug: provider.slug,
+            ...(attemptInteractionId ? { attempt_interaction_id: attemptInteractionId } : {}),
+            ...(authorizationChallengeId
+              ? { authorization_challenge_id: authorizationChallengeId }
+              : {}),
             created_at: Date.now(),
           },
         });
@@ -908,6 +922,7 @@ export async function handleExternalStart(c: Context<{ Bindings: Env }>): Promis
           codeChallenge as string,
           {
             method: 'silent_auth',
+            ...(rpScope !== undefined ? { scope: rpScope } : {}),
             provider: provider.id,
             provider_id: provider.id,
             provider_slug: provider.slug ?? provider.id,
@@ -1460,28 +1475,3 @@ async function validateRedirectUri(
  * Generate authorization code for Direct Auth token exchange
  * TTL: 60 seconds, single-use
  */
-async function generateAuthCode(
-  env: Env,
-  tenantId: string,
-  userId: string,
-  codeChallenge: string,
-  metadata?: Record<string, unknown>
-): Promise<string> {
-  const authCode = crypto.randomUUID();
-  const challengeStore = await getChallengeStoreByChallengeId(env, authCode, tenantId);
-
-  await challengeStore.storeChallengeRpc({
-    id: `direct_auth:${authCode}`,
-    tenantId,
-    type: 'direct_auth_code',
-    userId,
-    challenge: codeChallenge, // Store code_challenge for verification
-    ttl: 60, // 60 seconds
-    metadata: {
-      ...metadata,
-      created_at: Date.now(),
-    },
-  });
-
-  return authCode;
-}

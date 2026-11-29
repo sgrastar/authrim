@@ -69,6 +69,7 @@ function recordedModule(name: string) {
 
 vi.mock('@authrim/ar-lib-core', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@authrim/ar-lib-core')>()),
+  resolveEffectiveSettings: vi.fn().mockResolvedValue({}),
   getChallengeStoreByChallengeId: M.getStore,
   getSessionStoreForNewSession: M.getSessionStore,
   registerExternalProviderSession: M.registerProviderSession,

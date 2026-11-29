@@ -365,3 +365,23 @@ describe('a session answering a SAML request the IdP sent the person to sign in 
     ).toBe(true);
   });
 });
+
+it('reads a named method/session profile on a screen authentication step', async () => {
+  const { flowProfileRefsOfRuntime } = await import('../flow-profile-refs');
+  expect(
+    flowProfileRefsOfRuntime({
+      ui: {
+        steps: [
+          {
+            component: 'screen',
+            config: {
+              screen_ref: 'custom-sign-in',
+              authentication_profile_ref: 'passkey-only',
+              session_profile_ref: 'short-session',
+            },
+          },
+        ],
+      },
+    })
+  ).toEqual({ methodProfileRef: 'passkey-only', sessionProfileRef: 'short-session' });
+});
