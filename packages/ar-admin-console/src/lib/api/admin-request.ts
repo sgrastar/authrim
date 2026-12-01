@@ -8,6 +8,7 @@
  */
 import { isReleasePause } from './api-error';
 import { releasePause } from './release-pause.svelte';
+import { noteUnavailableAnswer } from './request-notices';
 import { tenantScope } from '#lib/auth/tenant-scope.svelte.js';
 
 export const API_BASE_URL = import.meta.env.PUBLIC_API_BASE_URL || '';
@@ -135,18 +136,30 @@ export async function adminFetch(
 		}
 	}
 
-	await noteReleasePause(response, rest.method);
+	const code = await errorCodeOf(response);
+	noteReleasePause(response, code, rest.method);
+	noteUnavailableAnswer(response, code);
 	return response;
 }
 
+/**
+ * The API's `error` code of a 409 or 503 answer (the statuses whose code can mean a release
+ * pause); '' otherwise or when the body is not JSON. A 429 is not read: its notice needs only the
+ * status and `Retry-After`, so it is not held up by the body.
+ */
+async function errorCodeOf(response: Response): Promise<string> {
+	if (response.status !== 409 && response.status !== 503) return '';
+	const body = (await response
+		.clone()
+		.json()
+		.catch(() => null)) as { error?: unknown } | null;
+	return typeof body?.error === 'string' ? body.error : '';
+}
+
 /** Keeps `releasePause` in step with what the Admin API just answered. */
-async function noteReleasePause(response: Response, method?: string): Promise<void> {
+function noteReleasePause(response: Response, code: string, method?: string): void {
 	if (response.status === 409 || response.status === 503) {
-		const body = (await response
-			.clone()
-			.json()
-			.catch(() => null)) as { error?: unknown } | null;
-		if (isReleasePause(response.status, body?.error)) releasePause.report();
+		if (isReleasePause(response.status, code)) releasePause.report();
 	} else if (response.ok && shouldAttachIdempotencyKey(method)) {
 		releasePause.clear();
 	}

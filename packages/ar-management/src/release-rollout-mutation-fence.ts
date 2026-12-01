@@ -274,12 +274,40 @@ async function isMappingHistoryRestorePreview(
   }
 }
 
+/**
+ * How long a write waits for Control to answer the rollout-state question. Control is reached
+ * over a service binding and the call has no timeout of its own; while it does not answer,
+ * every POST/PUT/DELETE under /api/admin would wait with it (reads pass). The wait is bounded so a
+ * slow Control turns the write into a 503 with Retry-After, which the console can retry.
+ */
+export const RELEASE_ROLLOUT_STATUS_TIMEOUT_MS = 5_000;
+
+class ReleaseRolloutStatusTimeoutError extends Error {
+  constructor(timeoutMs: number) {
+    super(`Release rollout status was not answered within ${timeoutMs} ms`);
+    this.name = 'ReleaseRolloutStatusTimeoutError';
+  }
+}
+
+async function readRolloutStatusWithin<T>(read: () => Promise<T>, timeoutMs: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const expiry = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new ReleaseRolloutStatusTimeoutError(timeoutMs)), timeoutMs);
+  });
+  try {
+    return await Promise.race([read(), expiry]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export function releaseRolloutMutationFenceMiddleware(
-  options: { findClient?: FenceClientLookup } = {}
+  options: { findClient?: FenceClientLookup; statusTimeoutMs?: number } = {}
 ): MiddlewareHandler<{
   Bindings: Env;
 }> {
   const findClient = options.findClient ?? lookUpClient;
+  const statusTimeoutMs = options.statusTimeoutMs ?? RELEASE_ROLLOUT_STATUS_TIMEOUT_MS;
   return async (c, next) => {
     if (
       SAFE_METHODS.has(c.req.method) ||
@@ -309,7 +337,14 @@ export function releaseRolloutMutationFenceMiddleware(
 
     let status;
     try {
-      status = await control.getReleaseMigrationRolloutStatus();
+      // Called as a method on the binding: an RPC stub's method must not be taken off the stub.
+      const rolloutControl = control as Required<
+        Pick<NonNullable<Env['CONTROL']>, 'getReleaseMigrationRolloutStatus'>
+      >;
+      status = await readRolloutStatusWithin(
+        () => rolloutControl.getReleaseMigrationRolloutStatus(),
+        statusTimeoutMs
+      );
     } catch {
       c.header('Cache-Control', 'no-store');
       c.header('Retry-After', '5');

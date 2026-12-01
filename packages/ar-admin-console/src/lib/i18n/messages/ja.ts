@@ -288,6 +288,11 @@ export const ja = {
 	'common.unsaved': '保存していない変更があります',
 	'common.saving': '保存中…',
 	'common.saveFailed': '保存できませんでした。もう一度お試しください。',
+	'common.rateLimited': 'リクエストが多すぎます。少し待ってから、もう一度お試しください。',
+	'common.rateLimitedRetryIn':
+		'リクエストが多すぎます。{seconds} 秒ほど待ってから、もう一度お試しください。',
+	'common.serviceUnavailable':
+		'サーバーが一時的に応答できません。少し待ってから、もう一度お試しください。',
 	'common.releasePaused':
 		'環境を更新しています。更新が終わるまで変更は保存できません。少し待ってから、もう一度お試しください。',
 	'common.moreInfo': '詳しい説明',
