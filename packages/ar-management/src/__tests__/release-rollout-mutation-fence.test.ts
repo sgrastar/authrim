@@ -1,6 +1,11 @@
 import { describe, expect, it, vi } from 'vitest';
 import { Hono } from 'hono';
-import { ADMIN_PERMISSIONS, type AdminAuthContext, type Env } from '@authrim/ar-lib-core';
+import {
+  ADMIN_PERMISSIONS,
+  type AdminAuthContext,
+  type ControlReleaseRolloutStatus,
+  type Env,
+} from '@authrim/ar-lib-core';
 import {
   releaseRolloutMutationFenceMiddleware,
   type FenceClientLookup,
@@ -546,6 +551,73 @@ describe('release rollout mutation fence', () => {
     await expect(response.json()).resolves.toMatchObject({
       error: 'CONTROL_PLANE_RELEASE_ROLLOUT_UNAVAILABLE',
     });
+  });
+
+  it('fails closed, after the bounded wait, when Control does not answer', async () => {
+    vi.useFakeTimers();
+    try {
+      let settled = false;
+      const getReleaseMigrationRolloutStatus = vi.fn(
+        () =>
+          new Promise<never>(() => {
+            /* Control never answers. */
+          })
+      );
+      const router = new Hono<{ Bindings: Env }>();
+      router.use('/api/admin/*', releaseRolloutMutationFenceMiddleware({ statusTimeoutMs: 1_000 }));
+      router.put('/api/admin/settings', (c) => c.json({ ok: true }));
+      const env = {
+        CONTROL: { getReleaseMigrationRolloutStatus } as unknown as Env['CONTROL'],
+      } as Env;
+
+      const pending = Promise.resolve(
+        router.request('/api/admin/settings', { method: 'PUT' }, env)
+      ).then((r) => {
+        settled = true;
+        return r;
+      });
+      await vi.advanceTimersByTimeAsync(999);
+      expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      const response = await pending;
+      expect(response.status).toBe(503);
+      expect(response.headers.get('Retry-After')).toBe('5');
+      await expect(response.json()).resolves.toMatchObject({
+        error: 'CONTROL_PLANE_RELEASE_ROLLOUT_UNAVAILABLE',
+      });
+      expect(getReleaseMigrationRolloutStatus).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('lets a prompt Control answer through and clears its timer', async () => {
+    vi.useFakeTimers();
+    try {
+      const getReleaseMigrationRolloutStatus = vi.fn(
+        async (): Promise<ControlReleaseRolloutStatus> => ({
+          operationId: 'release-1',
+          sourceVersion: '1.0.0',
+          targetVersion: '1.1.0',
+          phase: 'completed',
+          completedTargets: 10,
+          totalTargets: 10,
+          adminMutationMode: 'available',
+          lastErrorCode: null,
+          updatedAt: 1_800_000_000,
+          blockedTargetCount: 0,
+          blockedTargets: [],
+        })
+      );
+      const { router, env } = app({
+        getReleaseMigrationRolloutStatus,
+      } as unknown as Env['CONTROL']);
+      const response = await router.request('/api/admin/settings', { method: 'PUT' }, env);
+      expect(response.status).toBe(200);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('fails closed when the deployed Control binding does not expose rollout status', async () => {

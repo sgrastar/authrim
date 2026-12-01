@@ -1328,6 +1328,7 @@ app.use('*', async (c, next) => {
       'X-RateLimit-Limit',
       'X-RateLimit-Remaining',
       'X-RateLimit-Reset',
+      'Retry-After',
       'ETag',
       'Location',
     ],

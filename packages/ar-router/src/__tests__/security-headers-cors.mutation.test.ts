@@ -323,13 +323,13 @@ describe('CORS', () => {
     expect(res.headers.get('access-control-allow-credentials')).toBeNull();
   });
 
-  it('exposes rate limit, ETag and Location headers', async () => {
+  it('exposes rate limit, Retry-After, ETag and Location headers', async () => {
     const res = await app.fetch(
       new Request('https://example.com/api/health', { headers: { Origin: 'https://rp.example' } }),
       env
     );
     expect(res.headers.get('access-control-expose-headers')).toBe(
-      'X-RateLimit-Limit,X-RateLimit-Remaining,X-RateLimit-Reset,ETag,Location'
+      'X-RateLimit-Limit,X-RateLimit-Remaining,X-RateLimit-Reset,Retry-After,ETag,Location'
     );
   });
 

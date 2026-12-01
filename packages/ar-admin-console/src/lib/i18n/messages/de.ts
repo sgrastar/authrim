@@ -289,6 +289,11 @@ export const de = {
 	'common.saving': 'Wird gespeichert…',
 	'common.saveFailed':
 		'Die Änderungen konnten nicht gespeichert werden. Bitte versuchen Sie es erneut.',
+	'common.rateLimited': 'Zu viele Anfragen. Warten Sie einen Moment und versuchen Sie es erneut.',
+	'common.rateLimitedRetryIn':
+		'Zu viele Anfragen. Warten Sie etwa {seconds} Sekunden und versuchen Sie es erneut.',
+	'common.serviceUnavailable':
+		'Der Server kann im Moment nicht antworten. Warten Sie einen Moment und versuchen Sie es erneut.',
 	'common.releasePaused':
 		'Diese Umgebung wird gerade aktualisiert. Bis die Aktualisierung abgeschlossen ist, können keine Änderungen gespeichert werden. Warten Sie einen Moment und versuchen Sie es erneut.',
 	'common.moreInfo': 'Weitere Informationen',

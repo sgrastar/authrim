@@ -286,6 +286,10 @@ export const en = {
 	'common.unsaved': 'You have unsaved changes',
 	'common.saving': 'Saving…',
 	'common.saveFailed': 'The changes could not be saved. Please try again.',
+	'common.rateLimited': 'Too many requests. Wait a moment, then try again.',
+	'common.rateLimitedRetryIn': 'Too many requests. Wait about {seconds} seconds, then try again.',
+	'common.serviceUnavailable':
+		'The server cannot answer for the moment. Wait a moment, then try again.',
 	'common.releasePaused':
 		'This environment is being updated. Changes cannot be saved until the update is finished. Wait a moment, then try again.',
 	'common.moreInfo': 'More information',

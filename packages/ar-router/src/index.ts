@@ -1367,6 +1367,7 @@ app.use('*', async (c: Context<{ Bindings: Env }>, next: Next) => {
       'X-RateLimit-Limit',
       'X-RateLimit-Remaining',
       'X-RateLimit-Reset',
+      'Retry-After',
       'ETag',
       'Location',
     ],
