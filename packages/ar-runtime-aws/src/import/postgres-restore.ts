@@ -978,7 +978,20 @@ export async function verifyPostgresFamilyStagingRows(
         if (observed.has(key)) invalid();
         observed.set(key, returnedRow(row, spec, extended));
       }
-      if (rowsDigest(observed) !== tableReceipt.targetSha256) invalid();
+      if (rowsDigest(observed) !== tableReceipt.targetSha256) {
+        // Migration 023 adds a nullable opt-in. A receipt written before it still covers
+        // the original columns, but cannot authorize newly configured related origins.
+        if (
+          spec.table !== 'oauth_clients' ||
+          selected.rows.some((row) => row.webauthn_related_origins !== null)
+        )
+          invalid();
+        const column = spec.columns.indexOf('webauthn_related_origins');
+        const legacy = new Map(
+          [...observed].map(([key, values]) => [key, values.filter((_, index) => index !== column)])
+        );
+        if (rowsDigest(legacy) !== tableReceipt.targetSha256) invalid();
+      }
       if (version === 2 && spec.datasetId === 'core.relationships') {
         // A version 2 receipt does not cover from_relation: on a database with the column
         // (migration 020), a group row must still be the inert legacy shape (NULL). A `member`
