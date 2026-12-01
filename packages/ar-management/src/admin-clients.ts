@@ -1,3 +1,4 @@
+import { readWebAuthnRelatedOrigins } from '@authrim/ar-lib-core/utils/webauthn-related-origins';
 import {
   clientEnableBlockers,
   requiresClientConfigurationValidation,
@@ -412,7 +413,7 @@ async function redirectUriPolicyResponse(
     : null;
 }
 
-function validateRedirectUriList(
+export function validateRedirectUriList(
   value: unknown,
   field: string,
   required: boolean
@@ -968,6 +969,7 @@ export async function adminClientCreateHandler(c: Context<{ Bindings: Env }>) {
       // allowed_redirect_origins is retained for custom redirect URI compatibility.
       // web_origin_registry is the source of truth for browser handoff/CORS/iframe metadata.
       allowed_redirect_origins?: string[];
+      webauthn_related_origins?: string[];
       web_origin_registry?: WebOriginRegistryWritePayload | null;
       require_pkce?: boolean;
       minimum_ial?: string | null;
@@ -1616,6 +1618,7 @@ export async function adminClientCreateHandler(c: Context<{ Bindings: Env }>) {
       default_audience: body.default_audience ?? null,
       default_resource: defaultResourceValidation.value,
       allowed_redirect_origins: validatedAllowedOrigins,
+      webauthn_related_origins: envelope.data.webauthn_related_origins,
       require_pkce: requirePkceValidation.value ?? false,
       minimum_ial: minimumIalValidation.value ?? null,
     };
@@ -1729,6 +1732,7 @@ export async function adminClientCreateHandler(c: Context<{ Bindings: Env }>) {
       claims_parameter_policy:
         parseClaimsParameterPolicyField(client.claims_parameter_policy) ?? undefined,
       identity_mapping: parseIdentityMappingSelectorField(client.identity_mapping),
+      webauthn_related_origins: readWebAuthnRelatedOrigins(client.webauthn_related_origins),
       information_release_consent: readInformationReleaseConsentSetting(
         client.information_release_consent
       ),
@@ -1858,6 +1862,7 @@ export async function adminClientCreateHandler(c: Context<{ Bindings: Env }>) {
           allow_claims_without_scope: client.allow_claims_without_scope,
           claims_parameter_policy: parseClaimsParameterPolicyField(client.claims_parameter_policy),
           identity_mapping: parseIdentityMappingSelectorField(client.identity_mapping),
+          webauthn_related_origins: readWebAuthnRelatedOrigins(client.webauthn_related_origins),
           information_release_consent: readInformationReleaseConsentSetting(
             client.information_release_consent
           ),
@@ -1952,6 +1957,7 @@ export async function adminClientsListHandler(c: Context<{ Bindings: Env }>) {
           : [],
         claims_parameter_policy: parseClaimsParameterPolicyField(client.claims_parameter_policy),
         identity_mapping: parseIdentityMappingSelectorField(client.identity_mapping),
+        webauthn_related_origins: readWebAuthnRelatedOrigins(client.webauthn_related_origins),
         information_release_consent: readInformationReleaseConsentSetting(
           client.information_release_consent
         ),
@@ -2039,6 +2045,7 @@ export async function adminClientGetHandler(c: Context<{ Bindings: Env }>) {
         : [],
       claims_parameter_policy: parseClaimsParameterPolicyField(client.claims_parameter_policy),
       identity_mapping: parseIdentityMappingSelectorField(client.identity_mapping),
+      webauthn_related_origins: readWebAuthnRelatedOrigins(client.webauthn_related_origins),
       information_release_consent: readInformationReleaseConsentSetting(
         client.information_release_consent
       ),
@@ -2895,6 +2902,7 @@ async function executeAdminClientUpdate(
     }
 
     const hasClientUpdates = [
+      envelope.data.webauthn_related_origins,
       client_name,
       description,
       redirect_uris,
@@ -3003,6 +3011,7 @@ async function executeAdminClientUpdate(
       asc_transformed_claims_enabled: ascTransformedClaimsEnabledValidation.value ?? undefined,
       asc_allowed_transformed_claims: ascAllowedTransformedClaimsValidation.value,
       allowed_redirect_origins: validatedAllowedOrigins,
+      webauthn_related_origins: envelope.data.webauthn_related_origins,
       require_pkce: requirePkceValidation.value,
       minimum_ial: minimumIalValidation.value,
       initiate_login_uri,
@@ -3374,6 +3383,9 @@ async function executeAdminClientUpdate(
             updatedClient.claims_parameter_policy
           ),
           identity_mapping: parseIdentityMappingSelectorField(updatedClient.identity_mapping),
+          webauthn_related_origins: readWebAuthnRelatedOrigins(
+            updatedClient?.webauthn_related_origins
+          ),
           information_release_consent: readInformationReleaseConsentSetting(
             updatedClient.information_release_consent
           ),

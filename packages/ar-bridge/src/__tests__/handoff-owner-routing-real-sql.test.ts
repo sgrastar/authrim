@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 /**
  * Real clients, canonical Core/PII, context helpers and SQL single-consumption artifact.
  * Lookup, DPoP proof validation, rate limiting and SessionStore are explicit fixture doubles.
@@ -315,6 +316,36 @@ for (const topology of ['same_store', 'shared_pool', 'tenant_exclusive'] as cons
         "UPDATE identity_accounts SET lifecycle_state='active',directory_publication_state='active' WHERE tenant_id=? AND legacy_user_id=?",
         [TENANT, USER]
       );
+      await stores.metadata.execute(
+        "DELETE FROM flow_assignments WHERE target_type='oidc_client' AND target_id=?",
+        [CLIENT]
+      );
+      await stores.metadata.execute(
+        `INSERT INTO flow_assignments (id,tenant_id,target_type,target_id,flow_kind,flow_id,enabled,created_at,updated_at)
+         SELECT 'handoff-fixture-assignment',tenant_id,'oidc_client',?,'login',flow_id,1,1,1 FROM flow_assignments
+         WHERE tenant_id=? AND target_type='tenant' AND flow_kind='login'`,
+        [CLIENT, TENANT]
+      );
+      await stores.metadata.execute(
+        "DELETE FROM flow_interactions WHERE id='handoff-fixture-interaction'"
+      );
+      await stores.metadata.execute(
+        `INSERT INTO flow_interactions (id,tenant_id,flow_id,flow_version_id,client_id,state,user_id,context_json,contract_hash,signature,expires_at,created_at,updated_at)
+         SELECT 'handoff-fixture-interaction',tenant_id,flow_id,(SELECT published_version_id FROM flows WHERE id=flow_id),?,'completed',?,?, 'fixture','fixture',?,1,1
+         FROM flow_assignments WHERE id='handoff-fixture-assignment'`,
+        [
+          CLIENT,
+          USER,
+          JSON.stringify({
+            completed_result: {
+              session_hash: createHash('sha256')
+                .update(`${TENANT}:handoff-fixture-interaction:${AS_SESSION}`)
+                .digest('base64url'),
+            },
+          }),
+          Math.floor(Date.now() / 1000) + 600,
+        ]
+      );
       await stores.metadata.execute('DELETE FROM fixture_handoff');
       await stores.metadata.execute(
         'INSERT INTO fixture_handoff(id,tenant_id,type,challenge,user_id,metadata_json) VALUES(?,?,?,?,?,?)',
@@ -326,6 +357,7 @@ for (const topology of ['same_store', 'shared_pool', 'tenant_exclusive'] as cons
           USER,
           JSON.stringify({
             client_id: CLIENT,
+            attempt_interaction_id: 'handoff-fixture-interaction',
             state: 'fixture-state',
             aud: 'handoff',
             provider_id: 'provider-owned',
@@ -355,7 +387,28 @@ for (const topology of ['same_store', 'shared_pool', 'tenant_exclusive'] as cons
         env
       );
 
+    it.each(['another-user', 'another-session'])(
+      'does not borrow the completed Flow of %s for a handoff',
+      async (other) => {
+        if (other === 'another-user')
+          await stores.metadata.execute(
+            "UPDATE flow_interactions SET user_id='another-user' WHERE id='handoff-fixture-interaction'"
+          );
+        else
+          await stores.metadata.execute(
+            "UPDATE flow_interactions SET context_json='{}' WHERE id='handoff-fixture-interaction'"
+          );
+        const response = await request('/finalize');
+        expect(response.status).toBe(403);
+        expect(response.headers.get('set-cookie')).toBeNull();
+        expect(world.created).toHaveLength(0);
+      }
+    );
+
     it('refuses a Cookie when the assigned published Flow names a missing method profile', async () => {
+      await stores.metadata.execute(
+        "DELETE FROM flow_assignments WHERE id='handoff-fixture-assignment'"
+      );
       const id = 'handoff-policy-flow';
       const runtime = JSON.stringify({
         flow_kind: 'login',

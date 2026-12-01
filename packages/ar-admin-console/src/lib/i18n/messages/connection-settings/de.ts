@@ -1,6 +1,26 @@
 import type { jaConnectionSettings } from './ja';
 
 export const deConnectionSettings: Record<keyof typeof jaConnectionSettings, string> = {
+	'cs.serviceFlow.sectionTitle': 'Registrierung und Anmeldung mit Direct Auth',
+	'cs.serviceFlow.registrationTitle': 'Registrierung',
+	'cs.serviceFlow.registrationHelp':
+		'Konfigurieren Sie die Registrierung mit Direct Auth auf diesem RP. Die Login UI verwendet ihren ausdrücklich zugewiesenen Registrierungsablauf.',
+	'cs.serviceFlow.registrationMissing':
+		'Die Registrierung ist nicht eingerichtet. Speichern Sie den Registrierungsablauf dieses RP, um sie zu aktivieren.',
+	'cs.serviceFlow.title': 'Anmeldung',
+	'cs.serviceFlow.help':
+		'Konfigurieren Sie Bildschirm, Methoden, Einwilligung und Sitzung für Direct Auth auf diesem RP. Die Login UI verwendet ihren ausdrücklich zugewiesenen Anmeldeablauf.',
+	'cs.serviceFlow.screen': 'Anmeldebildschirm',
+	'cs.serviceFlow.missing':
+		'Die Anmeldung mit Direct Auth ist nicht konfiguriert. Speichern Sie dafür den Ablauf dieses RP.',
+	'cs.serviceFlow.unsupported':
+		'Dieses Formular kann die Definition nicht bearbeiten. Speichern ist zum Schutz bestehender Bildschirme und Zweige gesperrt.',
+	'cs.serviceFlow.saveFailed':
+		'Der Serviceablauf konnte nicht gespeichert werden. Laden Sie die gespeicherte Definition neu.',
+	'cs.serviceFlow.invalid': 'Prüfen Sie die Einstellungen.',
+	'cs.serviceFlow.noAccess': 'Sie haben keine Leseberechtigung für diesen Serviceablauf.',
+	'cs.serviceFlow.addConsent': 'Einwilligungsschritt hinzufügen',
+
 	'cs.live.jitPolicy': 'Erstes Anmeldekonto, Erstellung und E-Mail-Verknüpfung',
 	'cs.live.versionMissing':
 		'Die API hat keine gespeicherte Version bereitgestellt. Vor dem Bearbeiten neu laden.',

@@ -26,7 +26,8 @@ const {
   assertReleaseSafety: vi.fn(),
 }));
 
-vi.mock('../identity-mapping-runtime-resolver', () => ({
+vi.mock('../identity-mapping-runtime-resolver', async (original) => ({
+  ...(await original<typeof import('../identity-mapping-runtime-resolver')>()),
   resolveRuntimeIdentityMappingBinding: vi.fn(),
   assertRuntimeIdentityMappingReleaseSafety: assertReleaseSafety,
 }));
@@ -217,6 +218,18 @@ describe('applyOIDCIdentityMapping fail-closed behavior', () => {
   });
 
   it('exposes neutral display and picture aliases only to the mapping runtime', async () => {
+    resolveBinding.mockResolvedValue({
+      ...binding,
+      edges: ['display_name', 'picture_url'].map((path) => ({
+        id: path,
+        sourceRef: { side: 'source', namespace: 'authrim.canonical', path },
+        targetRef: {
+          side: 'destination',
+          namespace: 'oidc.claim',
+          path: path === 'display_name' ? 'name' : 'picture',
+        },
+      })),
+    });
     await applyOIDCIdentityMapping({
       subjectType: 'public',
       adapter,
@@ -515,11 +528,7 @@ describe('applyOIDCIdentityMapping source attributes', () => {
       })
     );
     // Only what the mapping reads is taken: nothing else of the user's is a source.
-    expect(sources.map((source) => source.sourceRef.path).sort()).toEqual([
-      'nonce',
-      'preferred_username',
-      'sub',
-    ]);
+    expect(sources.map((source) => source.sourceRef.path).sort()).toEqual(['preferred_username']);
   });
 
   it('derives the same mapping input whether or not the claims carry the attribute', async () => {
@@ -812,6 +821,16 @@ describe('deriveOIDCSubject', () => {
   });
 
   it("maps from the user's claims it is given, as issuance does", async () => {
+    resolveBinding.mockResolvedValue({
+      ...binding,
+      edges: [
+        {
+          id: 'username',
+          sourceRef: { side: 'source', namespace: 'authrim.canonical', path: 'preferred_username' },
+          targetRef: { side: 'destination', namespace: 'oidc.claim', path: 'sub' },
+        },
+      ],
+    });
     executeMapping.mockReturnValue({ status: 'success', values: [] });
     await deriveOIDCSubject({
       subjectType: 'public',

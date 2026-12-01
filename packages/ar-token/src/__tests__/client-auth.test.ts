@@ -1,3 +1,4 @@
+import { directFlowFixtureRow } from './helpers/direct-flow-fixture';
 /**
  * Client Authentication Tests
  *
@@ -960,6 +961,35 @@ describe('Client Authentication Tests', () => {
       }
     );
 
+    it('exchanges a pinned authorization resource without a client default and preserves the code on retargeting', async () => {
+      const resource = 'https://issuer.example.com';
+      const client = createConfidentialClient({
+        token_endpoint_auth_method: 'client_secret_post',
+        default_resource: undefined,
+      });
+      const code = 'explicit-authorization-resource';
+      const { state, store } = attachActualAuthorizationCodeStore(mockEnv);
+      mocks.mockGetClientCached.mockResolvedValue(client);
+      setSystemSettings({ fapi: { enabled: false } });
+      mocks.mockVerifyClientSecretHash.mockResolvedValue(true);
+      await storeCode(store, client.client_id, code, undefined, resource);
+
+      const wrong = await exchangeCode({
+        clientId: client.client_id,
+        code,
+        resource: 'https://other.example.com',
+      });
+      expect(wrong.response.status).toBe(400);
+      expect(wrong.body.error).toBe('invalid_target');
+      expect(state.read<{ used: boolean }>(`code:${code}`)?.used).toBe(false);
+      expect(mocks.mockCreateAccessToken).not.toHaveBeenCalled();
+
+      const correct = await exchangeCode({ clientId: client.client_id, code, resource });
+      expect(correct.response.status).toBe(200);
+      expect(correct.body.access_token).toBe('mock-access-token');
+      expect(mocks.mockCreateAccessToken.mock.calls[0][0]).toMatchObject({ aud: resource });
+    });
+
     securityRegressionIt(
       '[security regression] prevents an authorization code from being retargeted to another resource',
       async () => {
@@ -987,7 +1017,9 @@ describe('Client Authentication Tests', () => {
           error_description: 'Requested resource does not match the authorization grant',
         });
         expect(state.read<{ used: boolean }>(`code:${code}`)?.used).toBe(false);
-        expect(consumeCodeRpc).not.toHaveBeenCalled();
+        expect(consumeCodeRpc).toHaveBeenCalledWith(
+          expect.objectContaining({ expectedResource: 'svc://different-api' })
+        );
 
         const originalTarget = await exchangeCode({ clientId: client.client_id, code });
         expect(originalTarget.response.status).toBe(200);
@@ -2653,6 +2685,16 @@ describe('Client Authentication Tests', () => {
   // ==========================================================================
 
   describe('Direct Auth custom grant', () => {
+    beforeEach(() => {
+      const prepare = mockEnv.TDB_TEST_CORE.prepare.getMockImplementation();
+      if (!prepare) throw new Error('The core DB fixture must provide prepared statements');
+      mockEnv.TDB_TEST_CORE.prepare.mockImplementation((sql: string) => {
+        const statement = prepare(sql);
+        const row = directFlowFixtureRow(sql);
+        if (row) statement.first.mockResolvedValue(row);
+        return statement;
+      });
+    });
     it('records exactly one mapping failure for a redeemed Direct Auth artifact', async () => {
       const store = failureStore();
       const client = createPublicClient({ identity_mapping: { fieldMappingSetId: 'set-gone' } });
@@ -2663,7 +2705,14 @@ describe('Client Authentication Tests', () => {
         consumeChallengeRpc: vi.fn().mockResolvedValue({
           challenge: await createPkceChallenge(verifier),
           userId: data.userId,
-          metadata: { client_id: client.client_id, channel: 'browser', transaction_id: 'txn-b6' },
+          metadata: {
+            runtime_interaction_id: 'direct-flow',
+            flow_final_artifact: true,
+            flow_session_id: 'flow-session',
+            client_id: client.client_id,
+            channel: 'browser',
+            transaction_id: 'txn-b6',
+          },
         }),
       });
       mocks.mockExtractDPoPProof.mockReturnValue('dpop-proof');
@@ -2705,7 +2754,14 @@ describe('Client Authentication Tests', () => {
           consumeChallengeRpc: vi.fn().mockResolvedValue({
             challenge: await createPkceChallenge(codeVerifier),
             userId: authCodeData.userId,
-            metadata: { client_id: client.client_id, channel: 'browser', transaction_id: 'txn-1' },
+            metadata: {
+              runtime_interaction_id: 'direct-flow',
+              flow_final_artifact: true,
+              flow_session_id: 'flow-session',
+              client_id: client.client_id,
+              channel: 'browser',
+              transaction_id: 'txn-1',
+            },
           }),
         });
         mocks.mockExtractDPoPProof.mockReturnValue('dpop-proof');
@@ -2766,6 +2822,9 @@ describe('Client Authentication Tests', () => {
           challenge: await createPkceChallenge(codeVerifier),
           userId: authCodeData.userId,
           metadata: {
+            runtime_interaction_id: 'direct-flow',
+            flow_final_artifact: true,
+            flow_session_id: 'flow-session',
             client_id: client.client_id,
             channel: 'browser',
             transaction_id: 'txn-saml',
@@ -2812,6 +2871,9 @@ describe('Client Authentication Tests', () => {
         challenge: codeChallenge,
         userId: authCodeData.userId,
         metadata: {
+          runtime_interaction_id: 'direct-flow',
+          flow_final_artifact: true,
+          flow_session_id: 'flow-session',
           client_id: client.client_id,
           channel: 'browser',
           transaction_id: 'txn-001',
@@ -2893,7 +2955,13 @@ describe('Client Authentication Tests', () => {
       const consumeArtifactRpcMock = vi.fn().mockResolvedValue({
         challenge: await createPkceChallenge(codeVerifier),
         userId: authCodeData.userId,
-        metadata: { client_id: client.client_id, channel: 'browser' },
+        metadata: {
+          runtime_interaction_id: 'direct-flow',
+          flow_final_artifact: true,
+          flow_session_id: 'flow-session',
+          client_id: client.client_id,
+          channel: 'browser',
+        },
       });
       mocks.mockGetClientCached.mockResolvedValue(client);
       mocks.mockGetChallengeStoreByChallengeId.mockResolvedValue({
@@ -2950,7 +3018,13 @@ describe('Client Authentication Tests', () => {
           consumeChallengeRpc: vi.fn().mockResolvedValue({
             challenge: await createPkceChallenge(codeVerifier),
             userId: authCodeData.userId,
-            metadata: { client_id: client.client_id, channel: 'browser' },
+            metadata: {
+              runtime_interaction_id: 'direct-flow',
+              flow_final_artifact: true,
+              flow_session_id: 'flow-session',
+              client_id: client.client_id,
+              channel: 'browser',
+            },
           }),
         });
         mocks.mockExtractDPoPProof.mockReturnValue('dpop-proof');
@@ -2995,6 +3069,9 @@ describe('Client Authentication Tests', () => {
         challenge: codeChallenge,
         userId: authCodeData.userId,
         metadata: {
+          runtime_interaction_id: 'direct-flow',
+          flow_final_artifact: true,
+          flow_session_id: 'flow-session',
           client_id: client.client_id,
           channel: 'browser',
           transaction_id: 'txn-001',
@@ -3047,6 +3124,9 @@ describe('Client Authentication Tests', () => {
         challenge: codeChallenge,
         userId: 'user-001',
         metadata: {
+          runtime_interaction_id: 'direct-flow',
+          flow_final_artifact: true,
+          flow_session_id: 'flow-session',
           client_id: client.client_id,
           channel: 'native',
           transaction_id: 'txn-001',
@@ -3129,6 +3209,9 @@ describe('Client Authentication Tests', () => {
         challenge: codeChallenge,
         userId: 'user-001',
         metadata: {
+          runtime_interaction_id: 'direct-flow',
+          flow_final_artifact: true,
+          flow_session_id: 'flow-session',
           client_id: 'other-client',
           channel: 'browser',
           transaction_id: 'txn-001',
@@ -3167,6 +3250,9 @@ describe('Client Authentication Tests', () => {
         challenge: codeChallenge,
         userId: 'user-001',
         metadata: {
+          runtime_interaction_id: 'direct-flow',
+          flow_final_artifact: true,
+          flow_session_id: 'flow-session',
           client_id: client.client_id,
           channel: 'browser',
           provider_slug: 'google',
@@ -3206,6 +3292,9 @@ describe('Client Authentication Tests', () => {
         challenge: codeChallenge,
         userId: 'user-001',
         metadata: {
+          runtime_interaction_id: 'direct-flow',
+          flow_final_artifact: true,
+          flow_session_id: 'flow-session',
           client_id: client.client_id,
           channel: 'browser',
           transaction_id: 'txn-001',

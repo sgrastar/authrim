@@ -22,10 +22,16 @@
 	interface Props {
 		protocol: DestinationProtocol;
 		rows: ProfileRow[];
+		attributeNames?: ReadonlySet<string> | null;
 		invalid?: boolean;
 		disabled?: boolean;
 	}
-	let { protocol, rows = $bindable(), invalid = $bindable(false) }: Props = $props();
+	let {
+		protocol,
+		rows = $bindable(),
+		attributeNames = null,
+		invalid = $bindable(false)
+	}: Props = $props();
 
 	let advanced = $state(false);
 	const options = (values: readonly string[]) => values.map((value) => ({ value, label: value }));
@@ -38,6 +44,10 @@
 			mono: true,
 			required: true,
 			unique: true,
+			warning: (value) =>
+				attributeNames && value.trim() && !attributeNames.has(value.trim())
+					? t('sf.dp.attributeMissing', { name: value.trim() })
+					: undefined,
 			width: '26%'
 		},
 		{ key: 'label', label: t('sf.dp.col.label'), kind: 'text', width: '16%' },

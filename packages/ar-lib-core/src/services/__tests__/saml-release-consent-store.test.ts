@@ -23,11 +23,14 @@ type SqlValue = string | number | null;
 
 function createDatabase() {
   const db = new DatabaseSync(':memory:');
-  for (const file of ['001_0_5_0_core_baseline.sql', '011_saml_sp_release_consent.sql']) {
+  for (const file of [
+    '001_0_5_0_core_baseline.sql',
+    '011_saml_sp_release_consent.sql',
+    '022_canonical_consent_history.sql',
+  ]) {
     db.exec(renderPortableMigrationSql(readFileSync(new URL(file, MIGRATIONS), 'utf8'), 'sqlite'));
   }
-  // The history's owner (consent_history.user_id → users_core) lives elsewhere in this schema.
-  db.exec('PRAGMA foreign_keys = OFF');
+  db.exec('PRAGMA foreign_keys = ON');
   const values = (params: unknown[] = []) => params as SqlValue[];
   const adapter = {
     async query(sql: string, params?: unknown[]) {

@@ -222,6 +222,11 @@ function createTestApp(
     return c.json({ success: true, adminAuth });
   });
 
+  app.post('/api/admin/logout', (c) => {
+    const adminAuth = (c as unknown as { get(key: string): unknown }).get('adminAuth');
+    return c.json({ success: true, adminAuth });
+  });
+
   app.post('/api/admin/me/reauth/passkey/verify', (c) => {
     const adminAuth = (c as unknown as { get(key: string): unknown }).get('adminAuth');
     return c.json({ success: true, adminAuth });
@@ -2295,7 +2300,10 @@ describe('adminAuthMiddleware', () => {
       expect(data.error).toBe('invalid_request');
     });
 
-    it('should allow session status without a resolved tenant in multi-tenant mode', async () => {
+    it.each([
+      ['GET', '/api/admin/me/session'],
+      ['POST', '/api/admin/logout'],
+    ])('allows %s %s without a resolved tenant in multi-tenant mode', async (method, path) => {
       const userId = 'admin-user-session-status';
       const db = createMockDB({
         session: createValidSession(userId),
@@ -2310,7 +2318,8 @@ describe('adminAuthMiddleware', () => {
       });
       const app = createTestApp(env);
 
-      const request = new Request('https://unknown.example.com/api/admin/me/session', {
+      const request = new Request(`https://unknown.example.com${path}`, {
+        method,
         headers: {
           Host: 'unknown.example.com',
           Cookie: `authrim_admin_session=${VALID_SESSION_ID}`,

@@ -1,3 +1,4 @@
+import { webauthnRelatedOriginsHandler } from './webauthn-related-origins';
 import { runSamlDrCoveredFetch } from '@authrim/ar-lib-core/services/tenant-portability/saml-dr-writer';
 import { Hono } from 'hono';
 import { cors } from 'hono/cors';
@@ -105,6 +106,7 @@ app.get('/.well-known/jwks.json', jwksHandler);
 
 // W3C A Well-Known URL for Passkey Endpoints (404 while passkey sign-in or the account page is off)
 app.get('/.well-known/passkey-endpoints', passkeyEndpointsHandler);
+app.get('/.well-known/webauthn', webauthnRelatedOriginsHandler);
 
 // 404 handler
 app.notFound((c) => {
@@ -128,6 +130,7 @@ export const SAML_DR_WRITER_SURFACES = ['fetch'] as const;
 /** Read-only RPC: no tenant data is written, so no SAML DR admission is taken. */
 export const SAML_DR_READ_ONLY_SURFACES = [
   'rpc:TenantHostEntrypoint.resolveTenantForHost',
+  'rpc:TenantHostEntrypoint.isRegisteredClientOrigin',
 ] as const;
 export default app;
 export { RuntimeSmokeEntrypoint } from '@authrim/ar-lib-core';

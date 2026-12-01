@@ -313,6 +313,20 @@ describe('seedTenant', () => {
     return { tenantAdapter, env: fullEnv as Record<string, any> };
   }
 
+  it('does not create implicit login or registration flows for an explicit none selection', async () => {
+    await seed(
+      {},
+      operation({
+        serviceFlows: {
+          selection: { mode: 'none' },
+          snapshot: { flows: [], resources: {}, profiles: [] },
+        },
+      })
+    );
+    expect(fakes.loginFlow).not.toHaveBeenCalled();
+    expect(fakes.registrationFlow).not.toHaveBeenCalled();
+  });
+
   it('writes the tenant row, claim schemas and the default contract', async () => {
     const { tenantAdapter, env } = await seed();
     const insert = tenantAdapter.calls[0];
@@ -477,7 +491,7 @@ describe('seedTenant', () => {
   it('seeds screens, flows, consent statements, keys and the Login UI client in the tenant database', async () => {
     const { tenantAdapter, env } = await seed();
     expect(fakes.screens).toHaveBeenCalledWith(tenantAdapter, 'second');
-    expect(fakes.loginFlow).toHaveBeenCalledWith(tenantAdapter, 'second', T0);
+    expect(fakes.loginFlow).not.toHaveBeenCalled();
     expect(fakes.registrationFlow).toHaveBeenCalledWith(tenantAdapter, 'second', T0);
     expect(fakes.consent).toHaveBeenCalledWith(tenantAdapter, 'second');
     expect(fakes.loginUiClient).toHaveBeenCalledWith(env, tenantAdapter, 'second');

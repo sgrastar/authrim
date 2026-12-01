@@ -24,7 +24,11 @@ let errors: string[];
 const LIST = `GET ${new URL(API).host}/api/admin/users`;
 const deleteKey = (id: string) => `DELETE ${new URL(API).host}/api/admin/users/${id}`;
 const deletes = () => upstream.calls.filter((call) => call.method === 'DELETE');
-const lists = () => upstream.calls.filter((call) => call.method === 'GET');
+const lists = () =>
+  upstream.calls.filter(
+    (call) =>
+      call.method === 'GET' && new URL(call.url).pathname !== '/api/admin/tenant-flow-presets'
+  );
 const user = (id: string, createdAt?: number | null) => ({
   id,
   tenant_id: 'default',

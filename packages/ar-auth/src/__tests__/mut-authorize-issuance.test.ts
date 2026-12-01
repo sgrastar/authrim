@@ -1,3 +1,5 @@
+import { AuthorizationCodeStore } from '@authrim/ar-lib-core/durable-objects/AuthorizationCodeStore';
+import { createAuthorizationRequestContinuation } from '../authorization-continuation';
 import { describe, it, expect, beforeAll, beforeEach, vi } from 'vitest';
 import { decodeProtectedHeader, exportPKCS8, generateKeyPair, jwtVerify } from 'jose';
 import type { Hono } from 'hono';
@@ -10,6 +12,7 @@ import {
   SESSION_ID,
   seedSession,
   redirectedError,
+  challengeMap,
 } from './helpers/mut-authorize-env';
 
 const mockGetClient = vi.hoisted(() =>
@@ -123,6 +126,54 @@ function storedCode(): Record<string, unknown> {
   return storeCodeRpc().mock.calls[0][0] as Record<string, unknown>;
 }
 
+class InMemoryAuthorizationCodeState implements Partial<DurableObjectState> {
+  private readonly data = new Map<string, unknown>();
+  readonly storage: DurableObjectStorage;
+
+  constructor() {
+    this.storage = {
+      get: <T>(key: string): Promise<T | undefined> =>
+        Promise.resolve(this.data.get(key) as T | undefined),
+      put: (keyOrEntries: string | Record<string, unknown>, value?: unknown): Promise<void> => {
+        if (typeof keyOrEntries === 'string') {
+          this.data.set(keyOrEntries, value);
+        } else {
+          for (const [key, entry] of Object.entries(keyOrEntries)) {
+            this.data.set(key, entry);
+          }
+        }
+        return Promise.resolve();
+      },
+      delete: (keyOrKeys: string | string[]): Promise<boolean | number> => {
+        if (typeof keyOrKeys === 'string') {
+          return Promise.resolve(this.data.delete(keyOrKeys));
+        }
+        let deleted = 0;
+        for (const key of keyOrKeys) {
+          if (this.data.delete(key)) deleted++;
+        }
+        return Promise.resolve(deleted);
+      },
+      list: <T>(options?: { prefix?: string; limit?: number }): Promise<Map<string, T>> => {
+        const entries = [...this.data.entries()].filter(
+          ([key]) => !options?.prefix || key.startsWith(options.prefix)
+        );
+        const limitedEntries =
+          options?.limit === undefined ? entries : entries.slice(0, options.limit);
+        return Promise.resolve(new Map(limitedEntries) as Map<string, T>);
+      },
+    } as unknown as DurableObjectStorage;
+  }
+
+  blockConcurrencyWhile<T>(callback: () => Promise<T>): Promise<T> {
+    return callback();
+  }
+
+  read<T>(key: string): T | undefined {
+    return this.data.get(key) as T | undefined;
+  }
+}
+
 describe('authorize: the authorization code issued for a signed-in user', () => {
   it('stores the request with the code and returns it with state, iss and session_state', async () => {
     await signedIn();
@@ -178,6 +229,95 @@ describe('authorize: the authorization code issued for a signed-in user', () => 
     await authorize({});
     expect(storedCode().resource).toBeUndefined();
   });
+
+  it('binds an explicit resource even when the RP has no default target', async () => {
+    await signedIn();
+    useClient({ default_resource: undefined, default_audience: undefined });
+    const response = await authorize({ resource: 'https://issuer.example.com' });
+    expect(new URL(response.headers.get('Location')!).searchParams.has('code')).toBe(true);
+    expect(storedCode().resource).toBe('https://issuer.example.com');
+  });
+
+  it('uses the requested resource rather than a different client default', async () => {
+    await signedIn();
+    useClient({ default_resource: 'https://api.example.com' });
+    await authorize({ resource: 'https://issuer.example.com' });
+    expect(storedCode().resource).toBe('https://issuer.example.com');
+  });
+
+  it.each([
+    { resource: 'relative/path' },
+    { resource: 'https://api.example.com#fragment' },
+    { resource: 'https://api.example.com', audience: 'another-api' },
+  ])('refuses invalid authorization targets before issuing a code: %j', async (target) => {
+    await signedIn();
+    const response = await authorize(target);
+    expect(new URL(response.headers.get('Location')!).searchParams.get('error')).toBe(
+      'invalid_target'
+    );
+    expect(storeCodeRpc()).not.toHaveBeenCalled();
+  });
+
+  it.each(['login', 'consent'] as const)(
+    'pins the resource through the trusted %s continuation into the real code store',
+    async (kind) => {
+      await signedIn();
+      useClient({ default_resource: 'https://changed-default.example.com' });
+      const resource = 'https://issuer.example.com';
+      const memory = new InMemoryAuthorizationCodeState();
+      const store = new AuthorizationCodeStore(memory as unknown as DurableObjectState, env);
+      env.AUTH_CODE_STORE = {
+        idFromName: () => 'code-store',
+        get: () => ({ storeCodeRpc: store.storeCodeRpc.bind(store) }),
+      } as unknown as Env['AUTH_CODE_STORE'];
+      challengeMap(env).set('continue-target', {
+        id: 'continue-target',
+        tenantId: 'default',
+        type: 'reauth',
+        userId: 'test-user',
+        challenge: 'continue-target',
+        metadata: {
+          purpose: kind === 'login' ? 'authorize_confirmation' : 'authorize_consent_confirmation',
+          browserBinding: 'target-browser',
+          sessionId: SESSION_ID,
+          consent_generation: 0,
+          release_approval: ['*'],
+          authorization_request: createAuthorizationRequestContinuation({
+            response_type: 'code',
+            client_id: 'test-client',
+            redirect_uri: 'https://example.com/callback',
+            scope: 'openid',
+            resource,
+            state: 'saved-state',
+          }),
+        },
+      });
+      const parameter =
+        kind === 'login' ? '_confirmation_challenge' : '_consent_confirmation_challenge';
+      const cookie =
+        kind === 'login' ? 'authrim_authorize_confirmation' : 'authrim_consent_confirmation';
+      const response = await authorize(
+        { [parameter]: 'continue-target', resource: 'https://tampered.example.com' },
+        { Cookie: `${cookie}=target-browser; authrim_session=${encodeURIComponent(SESSION_ID)}` }
+      );
+      const location = new URL(response.headers.get('Location')!);
+      const code = location.searchParams.get('code');
+      expect(code, location.href).toBeTruthy();
+      const consume = {
+        code: code!,
+        tenantId: 'default',
+        clientId: 'test-client',
+        expectedRedirectUri: 'https://example.com/callback',
+      };
+      await expect(
+        store.consumeCodeRpc({ ...consume, expectedResource: 'https://tampered.example.com' })
+      ).rejects.toThrow('Resource mismatch');
+      expect(memory.read<{ used: boolean }>(`code:${code}`)?.used).toBe(false);
+      await expect(
+        store.consumeCodeRpc({ ...consume, expectedResource: resource })
+      ).resolves.toMatchObject({ resource, userId: 'test-user' });
+    }
+  );
 
   it('uses the configured code lifetime and per-user code limit', async () => {
     await signedIn();

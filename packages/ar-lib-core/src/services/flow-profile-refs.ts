@@ -116,6 +116,10 @@ export async function loadInteractionFlowProfileRefs(
       signIn: SignInOptions;
       /** The interaction is live (created or active, not expired). */
       live: boolean;
+      /** Finished and still within the interaction's validity period. */
+      completed: boolean;
+      userId: string | null;
+      completedSessionHash: string | null;
       /** The authorization request (challenge) the interaction was started for, if any. */
       authorizationChallengeId: string | null;
       /** The SAML request (stored AuthnRequest id) the interaction was started for, if any. */
@@ -123,12 +127,15 @@ export async function loadInteractionFlowProfileRefs(
       /** The app the interaction was started for: an OIDC client, or a SAML SP (entity id). */
       clientId: string | null;
       samlSpId: string | null;
+      /** The explicitly selected Flow owner, separate from the RP being authorized. */
+      targetType: 'tenant' | 'oidc_client' | 'saml_sp';
     })
   | null
 > {
   const row = await db.queryOne<{
     runtime_snapshot_json: string | null;
     kind: string | null;
+    user_id: string | null;
     state: string | null;
     expires_at: number | null;
     context_json: string | null;
@@ -136,7 +143,7 @@ export async function loadInteractionFlowProfileRefs(
     saml_sp_id: string | null;
   }>(
     `SELECT v.runtime_snapshot_json AS runtime_snapshot_json, f.kind AS kind,
-            i.state AS state, i.expires_at AS expires_at, i.context_json AS context_json,
+            i.state AS state, i.user_id AS user_id, i.expires_at AS expires_at, i.context_json AS context_json,
             i.client_id AS client_id, i.saml_sp_id AS saml_sp_id
        FROM flow_interactions i
        JOIN flow_versions v ON v.id = i.flow_version_id AND v.tenant_id = i.tenant_id
@@ -157,6 +164,9 @@ export async function loadInteractionFlowProfileRefs(
         : { unregistered: 'generic', onCancel: 'stay' },
     live:
       (row.state === 'created' || row.state === 'active') && Number(row.expires_at) > nowSeconds,
+    completed: row.state === 'completed' && Number(row.expires_at) > nowSeconds,
+    userId: row.user_id ?? null,
+    completedSessionHash: completedSessionHash(row.context_json),
     authorizationChallengeId: interactionContextString(
       row.context_json,
       'authorization_challenge_id'
@@ -164,7 +174,31 @@ export async function loadInteractionFlowProfileRefs(
     samlRequestId: interactionContextString(row.context_json, 'saml_request_id'),
     clientId: row.client_id ?? null,
     samlSpId: row.saml_sp_id ?? null,
+    targetType: interactionTargetType(row.context_json, row.client_id, row.saml_sp_id),
   };
+}
+
+function interactionTargetType(
+  contextJson: string | null,
+  clientId: string | null,
+  samlSpId: string | null
+): 'tenant' | 'oidc_client' | 'saml_sp' {
+  const context: unknown = JSON.parse(contextJson ?? '{}');
+  const type = isRecord(context) ? context.target_type : undefined;
+  if (type === 'tenant' || type === 'oidc_client' || type === 'saml_sp') return type;
+  // Older interactions recorded only their app. This recovers that recorded owner; it never
+  // selects an alternative Flow or creates an assignment.
+  return samlSpId ? 'saml_sp' : clientId ? 'oidc_client' : 'tenant';
+}
+
+function completedSessionHash(contextJson: string | null): string | null {
+  try {
+    const parsed: unknown = JSON.parse(contextJson ?? '{}');
+    const result = isRecord(parsed) ? parsed.completed_result : null;
+    return isRecord(result) && typeof result.session_hash === 'string' ? result.session_hash : null;
+  } catch {
+    return null;
+  }
 }
 
 /** A request an interaction's stored request context names (`key`), else null. */
@@ -183,14 +217,15 @@ function interactionContextString(
 }
 
 /**
- * The profiles of the sign-in Flow an app signs people in with: the one assigned to the app (an
- * OIDC client or a SAML service provider), else the tenant's. Null when neither has one published
- * (then the tenant's settings hold).
+ * The profiles of the published definition assigned for the requested service-flow kind.
+ * An OIDC RP without that assignment returns null; no other kind or tenant definition is used.
+ * SAML and standalone tenant flows retain their existing tenant lookup.
  */
-export async function loadAssignedLoginFlowProfileRefs(
+export async function loadAssignedServiceFlowProfileRefs(
   db: DatabaseAdapter,
   tenantId: string,
-  target: { clientId?: string | null; samlSpId?: string | null }
+  target: { clientId?: string | null; samlSpId?: string | null },
+  flowKind: 'login' | 'registration'
 ): Promise<FlowProfileRefs | null> {
   const specific = target.clientId
     ? { type: 'oidc_client', id: target.clientId }
@@ -200,9 +235,9 @@ export async function loadAssignedLoginFlowProfileRefs(
   const select = `SELECT v.runtime_snapshot_json AS runtime_snapshot_json
        FROM flow_assignments a
        JOIN flows f ON f.id = a.flow_id AND f.tenant_id = a.tenant_id
-       JOIN flow_versions v ON v.id = f.published_version_id AND v.tenant_id = f.tenant_id
-      WHERE a.tenant_id = ? AND a.flow_kind = 'login' AND a.enabled = TRUE
-        AND f.status = 'published' AND f.deleted_at IS NULL`;
+       JOIN flow_versions v ON v.id = f.published_version_id AND v.tenant_id = f.tenant_id AND v.flow_id = f.id
+      WHERE a.tenant_id = ? AND a.flow_kind = ${flowKind === 'registration' ? "'registration'" : "'login'"} AND a.enabled = TRUE
+        AND f.kind = a.flow_kind AND f.status = 'published' AND f.is_active = TRUE AND f.deleted_at IS NULL`;
   let row: { runtime_snapshot_json: string | null } | null = null;
   if (specific) {
     row = await db.queryOne<{ runtime_snapshot_json: string | null }>(
@@ -210,12 +245,22 @@ export async function loadAssignedLoginFlowProfileRefs(
       [tenantId, specific.type, specific.id]
     );
   }
+  if (target.clientId && !row) return null;
   row ??= await db.queryOne<{ runtime_snapshot_json: string | null }>(
     `${select} AND a.target_type = 'tenant' AND a.target_id IS NULL`,
     [tenantId]
   );
   const runtime = row ? readPublishedRuntime(row.runtime_snapshot_json) : null;
-  return runtime ? flowProfileRefsOfRuntime(runtime) : null;
+  return runtime && runtime.flow_kind === flowKind ? flowProfileRefsOfRuntime(runtime) : null;
+}
+
+/** The existing sign-in callers select login explicitly. */
+export async function loadAssignedLoginFlowProfileRefs(
+  db: DatabaseAdapter,
+  tenantId: string,
+  target: { clientId?: string | null; samlSpId?: string | null }
+): Promise<FlowProfileRefs | null> {
+  return loadAssignedServiceFlowProfileRefs(db, tenantId, target, 'login');
 }
 
 /**
@@ -232,7 +277,7 @@ export async function loadTenantLoginFlowCompletion(
     `SELECT v.runtime_snapshot_json AS runtime_snapshot_json
        FROM flow_assignments a
        JOIN flows f ON f.id = a.flow_id AND f.tenant_id = a.tenant_id
-       JOIN flow_versions v ON v.id = f.published_version_id AND v.tenant_id = f.tenant_id
+       JOIN flow_versions v ON v.id = f.published_version_id AND v.tenant_id = f.tenant_id AND v.flow_id = f.id
       WHERE a.tenant_id = ? AND a.flow_kind = 'login' AND a.enabled = TRUE
         AND f.status = 'published' AND f.deleted_at IS NULL
         AND a.target_type = 'tenant' AND a.target_id IS NULL`,

@@ -2,7 +2,12 @@
 	import { untrack } from 'svelte';
 	import type { TenantsAccess } from '#lib/access/access.js';
 	import { ApiError } from '#lib/api/api-error.js';
-	import type { Tenant, TenantIsolationPolicy, TenantsClient } from '#lib/api/tenants.js';
+	import type {
+		Tenant,
+		TenantIsolationPolicy,
+		TenantsClient,
+		TenantServiceFlows
+	} from '#lib/api/tenants.js';
 	import { i18n, t } from '#lib/i18n/i18n.svelte.js';
 	import Callout from '#lib/ui/patterns/Callout.svelte';
 	import Card from '#lib/ui/patterns/Card.svelte';
@@ -21,6 +26,7 @@
 	import DateTime from '#lib/ui/time/DateTime.svelte';
 	import { toast } from '#lib/ui/toast/toast.svelte.js';
 	import TenantFields from './TenantFields.svelte';
+	import TenantFlowPicker from './TenantFlowPicker.svelte';
 	import { tenantErrorDetail, tenantErrorKey } from './tenant-errors';
 	import { lifecycleTone, newTenantProblems, takenIdentifiers } from './tenant-model';
 
@@ -98,6 +104,8 @@
 	]);
 
 	// ---- create
+	let serviceFlows = $state<TenantServiceFlows>({ mode: 'none' });
+	let flowsValid = $state(true);
 	let creating = $state(false);
 	let busy = $state(false);
 	let name = $state('');
@@ -118,6 +126,8 @@
 		advancedOpen = false;
 		error = nameError = idError = codeError = '';
 		formKey += 1;
+		serviceFlows = { mode: 'none' };
+		flowsValid = true;
 		creating = true;
 	}
 
@@ -130,10 +140,21 @@
 			codeError = t(problems.code === 'taken' ? 'tn.f.code.taken' : `tn.f.id.${problems.code}`);
 			advancedOpen = true;
 		}
+		if (!flowsValid) {
+			error = t('tn.flows.required');
+			return;
+		}
 		if (nameError || idError || codeError) return;
 		busy = true;
 		try {
-			const tenant = await client.create({ id, name, code, description, isolationPolicy });
+			const tenant = await client.create({
+				id,
+				name,
+				code,
+				description,
+				isolationPolicy,
+				serviceFlows
+			});
 			creating = false;
 			toast.success(t('tn.toast.created', { name: tenant.name }));
 			onchanged?.();
@@ -246,6 +267,7 @@
 			{idError}
 			{codeError}
 		/>
+		<TenantFlowPicker {client} {tenants} bind:value={serviceFlows} bind:valid={flowsValid} />
 	{/key}
 </FormDialog>
 

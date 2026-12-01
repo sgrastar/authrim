@@ -129,6 +129,12 @@ beforeEach(async () => {
       'utf8'
     )
   );
+  db.exec(
+    readFileSync(
+      resolve(__dirname, '../../../../migrations/core/d1/023_client_webauthn_related_origins.sql'),
+      'utf8'
+    )
+  );
   insertTenant(db, 'tenant-a');
   insertTenant(db, 'tenant-b');
   const adapter = sqliteAdapter(db);

@@ -811,6 +811,12 @@ Cross-domain SSO does not rely on third-party cookies. The primary flow is:
 Public name: `web_origin_registry`  
 Internal implementation name may be `rp_origin_registry`.
 
+Browser protocol APIs automatically accept the exact HTTP(S) origins of `redirect_uris` on
+enabled clients in the request tenant. Scheme, hostname and port must match; disabling a client
+or removing its callback removes that permission. An active registry entry with `cors.allowed: false`
+overrides the callback-derived permission for that client. This automatic rule covers CORS and
+browser protocol CSRF validation, and does not grant access to Admin or account APIs.
+
 Fields:
 
 | Field                 | Required | Default            | Notes                                                    |
@@ -2060,3 +2066,15 @@ Implementations and integrations SHOULD verify:
 - Support Ops Admin Jobs config/progress output does not expose selector JSON or exact target counts.
 - PII/custom/audit storage boundaries are not collapsed into auth core by accident.
 - Public configuration uses `application_group` and `web_origin_registry` naming.
+
+### RPサービスフローの実行定義
+
+RP上のDirect Authは、RP画面に保存したログイン・新規登録のサービスフローをそれぞれ実行する。管理APIの `GET/PUT /api/admin/clients/:id/service-flow` が保存・公開を一括で扱う。Direct Auth用の定義が未設定なら、テナントやLoginUIのフローを代用しない。
+
+RPからLoginUIに遷移する認可要求と、LoginUIへの直接アクセスは、テナントに明示的に割り当てたLoginUI用のログイン・新規登録フローを使う。LoginUI内のログイン・新規登録の切り替えでも同じ割り当てを使い、未設定の種類への切り替えリンクは表示しない。LoginUIのフローが未設定の場合、RPのDirect Auth用フローへのフォールバックやフローの自動生成は行わない。SSOでもLoginUIの設定不足は回避しない。
+
+認証フローの所有者と認可先のRPは別に保持する。LoginUIのinteractionでも、サーバーが検証した元の認可要求のclient ID、redirect URI、state、nonce、PKCE、scopeとclaimsを引き継ぎ、登録・ログイン後にその認可要求を再開する。RPごとの認証要件、アプリへの同意と属性マッピングは維持する。RPのDirect Auth資格情報でLoginUIのフローを使用したり、LoginUIの資格情報でRP用のフローを使用したりすることはできない。
+
+各interactionは開始時の版に固定し、新しい認証には更新した版を適用する。初期プリセットもLoginUI用の明示的な割り当てとして扱う。
+
+テナントの新規作成時にStandard sign-inを自動生成・公開・割当しない。既存データは自動削除しないが、RPの代替定義には使用しない。

@@ -30,7 +30,7 @@ describe('flow runtime API', () => {
 		vi.clearAllMocks();
 	});
 
-	it('starts a LoginUI runtime interaction with the selected target', async () => {
+	it('starts the tenant LoginUI runtime while retaining the authorization challenge', async () => {
 		const { flowRuntimeAPI } = await loadApi();
 		authrimFetchMock.mockResolvedValueOnce(
 			jsonResponse({
@@ -46,9 +46,8 @@ describe('flow runtime API', () => {
 
 		const result = await flowRuntimeAPI.start({
 			flow_kind: 'login',
-			target_type: 'oidc_client',
-			target_id: 'client_1',
-			client_id: 'client_1',
+			target_type: 'tenant',
+			target_id: null,
 			authorization_challenge_id: 'login_challenge_1'
 		});
 
@@ -60,13 +59,34 @@ describe('flow runtime API', () => {
 				method: 'POST',
 				body: JSON.stringify({
 					flow_kind: 'login',
-					target_type: 'oidc_client',
-					target_id: 'client_1',
-					client_id: 'client_1',
+					target_type: 'tenant',
+					target_id: null,
 					authorization_challenge_id: 'login_challenge_1'
 				})
 			})
 		);
+	});
+
+	it('refuses a signed RP Direct Auth interaction on a LoginUI resume', async () => {
+		const { flowRuntimeAPI } = await loadApi();
+		authrimFetchMock.mockResolvedValueOnce(
+			jsonResponse({
+				interaction: { id: 'rp-interaction' },
+				contract: {
+					ui: { steps: [] },
+					protocol_context: { request: { target_type: 'oidc_client' } }
+				},
+				contract_hash: 'hash',
+				signature: 'sig'
+			})
+		);
+		const result = await flowRuntimeAPI.start({
+			resume_interaction_id: 'rp-interaction',
+			contract_hash: 'hash',
+			signature: 'sig'
+		});
+		expect(result.data).toBeUndefined();
+		expect(result.error?.error).toBe('flow_target_mismatch');
 	});
 
 	it('goes back to a screen through the interaction resource, with the screens it can go back to', async () => {

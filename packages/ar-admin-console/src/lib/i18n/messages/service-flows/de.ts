@@ -2,6 +2,18 @@
 import type { jaServiceFlows } from './ja';
 
 export const deServiceFlows: Record<keyof typeof jaServiceFlows, string> = {
+	'sf.rp.relatedOrigins': 'Related Origin Requests aktivieren',
+	'sf.rp.relatedOriginsHint':
+		'Die RP-ID des Autorisierungsservers verwenden. Bereits nur für diesen RP registrierte Passkeys müssen erneut registriert werden. Standardmäßig deaktiviert.',
+	'sf.rp.relatedDomains': 'Verwandte Domains',
+	'sf.rp.relatedDomainsHint':
+		'Die Ursprünge der Callback-URLs sind vorausgefüllt. Domains oder HTTPS-Ursprünge ohne Pfad eingeben.',
+	'sf.rp.addRelatedDomain': 'Domain hinzufügen',
+	'sf.rp.relatedOriginInvalid': 'Eine HTTPS-Domain ohne Pfad oder Platzhalter eingeben.',
+	'af.live.readOnly': 'Dieser Flow ist durch die Plattform schreibgeschützt.',
+	'af.live.lock': 'Schreibschutz aktivieren',
+	'af.live.unlock': 'Änderungen erlauben',
+	'af.live.protectionFailed': 'Der Schreibschutz konnte nicht gespeichert werden.',
 	'sf.rp.missing.grant_types': 'Erlaubte Grants',
 	'sf.rp.enableRequires': 'Zum Aktivieren erforderliche Einstellungen',
 	'sf.rp.disabledNote':
@@ -657,6 +669,7 @@ export const deServiceFlows: Record<keyof typeof jaServiceFlows, string> = {
 	'sf.dp.template.use': 'Vorlage verwenden',
 	'sf.dp.template.used': '„{name}“ ist geladen. Änderungen in der Tabelle unten.',
 	'sf.dp.nameId.format': 'NameID-Format',
+	'sf.dp.nameId.classification': 'NameID-Klassifizierung',
 	'sf.dp.nameId.source': 'NameID-Wert',
 	'sf.dp.nameId.hint': 'SAML-Attribute werden hier in dieser Ausgabequelle festgelegt.',
 	'sf.dp.nameIdFormat.persistent': 'Dauerhaft (persistent)',
@@ -673,6 +686,8 @@ export const deServiceFlows: Record<keyof typeof jaServiceFlows, string> = {
 	'sf.dp.table.oidc': 'OIDC-Claims',
 	'sf.dp.col.attribute': 'Attribut',
 	'sf.dp.col.claim': 'Claim',
+	'sf.dp.attributeMissing':
+		'„{name}“ ist nicht im Attributschema enthalten. Lege den Wert in der Zuordnung fest.',
 	'sf.dp.col.label': 'Bezeichnung',
 	'sf.dp.col.type': 'Typ',
 	'sf.dp.col.allowed': 'Erlaubte Werte',

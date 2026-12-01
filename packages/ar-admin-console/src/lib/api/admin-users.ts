@@ -13,6 +13,7 @@
  * The `verified`, `pii_status` and `lifecycle_state` filters exist in the handler but are refused
  * on sharded storage, so this client never sends them.
  */
+import type { FieldType, ValidationRules } from './schema-setting';
 import { API_BASE_URL, adminFetch } from './admin-request';
 import { withStepUp, stepUpHeaders } from './admin-step-up';
 import { ApiError, errorFromResponse } from './api-error';
@@ -111,14 +112,39 @@ export interface AdminUserDetail {
 	restricted: boolean;
 }
 
-/** What the admin may change about a user's profile. `''` clears a value. */
+export type ProfileAttributeValue =
+	| string
+	| number
+	| boolean
+	| null
+	| Array<string | number | boolean>;
+export interface UserProfileField {
+	field_key: string;
+	display_label: string;
+	field_type: FieldType;
+	cardinality: 'single' | 'multi';
+	is_required: boolean;
+	is_pii: boolean;
+	read_only: boolean;
+	validation_rules: ValidationRules | null;
+	description: string | null;
+	value: ProfileAttributeValue;
+}
+export interface AdminUserProfile {
+	fields: UserProfileField[];
+}
+
+/** Changed schema attributes only. Null or an empty optional value clears an attribute. */
 export interface AdminUserProfileChange {
-	name?: string;
-	given_name?: string;
-	family_name?: string;
-	preferred_username?: string;
-	phone_number?: string;
-	/** Sent as `false` with a changed number: the API keeps the old flag when it is omitted. */
+	[key: string]: ProfileAttributeValue | undefined;
+	email?: string;
+	display_name?: string | null;
+	name?: string | null;
+	given_name?: string | null;
+	family_name?: string | null;
+	preferred_username?: string | null;
+	phone_number?: string | null;
+	/** The server resets verification when the phone number changes. */
 	phone_number_verified?: boolean;
 }
 
@@ -218,7 +244,12 @@ export interface AdminUsersClient {
 	create(input: AdminUserCreateInput, signal?: AbortSignal): Promise<AdminUserCreateResult>;
 	/** 404 when there is no such user (or it was deleted meanwhile). */
 	get(userId: string, signal?: AbortSignal): Promise<AdminUserDetail>;
-	update(userId: string, change: AdminUserProfileChange): Promise<AdminUser>;
+	profile(userId: string, signal?: AbortSignal): Promise<AdminUserProfile>;
+	update(
+		userId: string,
+		change: AdminUserProfileChange,
+		idempotencyKey?: string
+	): Promise<AdminUser>;
 	/** `LifecycleConflictError` when the account's state changed meanwhile. */
 	suspend(userId: string, input: AdminUserSuspendInput): Promise<void>;
 	lock(userId: string, input: AdminUserLockInput): Promise<void>;
@@ -521,9 +552,15 @@ export const httpAdminUsers: AdminUsersClient = {
 		if (!response.ok) throw await failure(response);
 		return userDetailFrom(record(await response.json()));
 	},
-	async update(userId, change) {
+	async profile(userId, signal) {
+		const response = await adminFetch(`${userUrl(userId)}/profile`, { signal });
+		if (!response.ok) throw await failure(response);
+		return (await response.json()) as AdminUserProfile;
+	},
+	async update(userId, change, idempotencyKey) {
 		const response = await adminFetch(userUrl(userId), {
 			method: 'PUT',
+			...(idempotencyKey ? { headers: { 'Idempotency-Key': idempotencyKey } } : {}),
 			includeJsonContentType: true,
 			body: JSON.stringify(change)
 		});

@@ -1,3 +1,4 @@
+import { adminTenantFlowPresetsHandler } from './tenant-service-flow-presets';
 import {
   getConnectionInboundMapping,
   putConnectionInboundMapping,
@@ -393,6 +394,7 @@ import {
   adminStatsHandler,
   adminUsersListHandler,
   adminUserGetHandler,
+  adminUserProfileHandler,
   adminUserCreateHandler,
   adminUserCreationOperationHandler,
   adminUserUpdateHandler,
@@ -555,6 +557,7 @@ import {
   adminFlowsListHandler,
   adminFlowGetHandler,
   adminFlowCreateHandler,
+  adminFlowProtectionHandler,
   adminFlowUpdateHandler,
   adminFlowDeleteHandler,
   adminFlowCopyHandler,
@@ -567,6 +570,8 @@ import {
   adminFlowImportHandler,
   adminFlowAssignmentsListHandler,
   adminFlowAssignmentUpsertHandler,
+  adminRpServiceFlowGetHandler,
+  adminRpServiceFlowPutHandler,
   adminFlowAssignmentDeleteHandler,
 } from './admin-flows';
 import {
@@ -1642,6 +1647,7 @@ app.get('/api/admin/assets/login-ui/presets', adminLoginUiPresetsListHandler);
 app.get('/api/admin/users', adminUsersListHandler);
 app.get('/api/admin/users/operations/:operationId', adminUserCreationOperationHandler);
 app.get('/api/admin/users/:id', adminUserGetHandler);
+app.get('/api/admin/users/:id/profile', adminUserProfileHandler);
 app.get(
   '/api/admin/investigations/subjects/:handle/status',
   adminInvestigationSubjectStatusHandler
@@ -1704,6 +1710,9 @@ app.use(
 app.post('/api/admin/clients/:id/regenerate-secret', adminClientRegenerateSecretHandler);
 app.get('/api/admin/clients/:id/usage', adminClientUsageHandler);
 // Note: Routes with additional path segments (e.g., /usage, /regenerate-secret) must be before :id routes
+app.use('/api/admin/clients/:id/service-flow', requireTenantAdminForChanges());
+app.get('/api/admin/clients/:id/service-flow', adminRpServiceFlowGetHandler);
+app.put('/api/admin/clients/:id/service-flow', adminRpServiceFlowPutHandler);
 app.get('/api/admin/clients/:id', adminClientGetHandler);
 app.put('/api/admin/clients/:id', adminClientUpdateHandler);
 app.delete('/api/admin/clients/:id', adminClientDeleteHandler);
@@ -1848,6 +1857,7 @@ app.use('/api/admin/tenants/:tenantId', requireSupportedTenantParam('tenantId'))
 app.use('/api/admin/tenants/:tenantId/*', requireSupportedTenantParam('tenantId'));
 app.get('/api/admin/tenants', adminTenantsListHandler);
 app.post('/api/admin/tenants', adminTenantCreateHandler);
+app.get('/api/admin/tenant-flow-presets', adminTenantFlowPresetsHandler);
 app.get('/api/admin/tenants/:id/provisioning', adminTenantProvisioningStatusHandler);
 app.get(
   '/api/admin/tenants/:id/placement-migrations/latest',
@@ -2685,6 +2695,7 @@ app.post('/api/admin/flows/:id/copy', adminFlowCopyHandler);
 app.post('/api/admin/flows/:id/validate', adminFlowValidateHandler);
 app.post('/api/admin/flows/:id/compile', adminFlowCompileHandler);
 app.post('/api/admin/flows/:id/publish', adminFlowPublishHandler);
+app.patch('/api/admin/flows/:id/protection', adminFlowProtectionHandler);
 app.get('/api/admin/flows/:id/versions', adminFlowVersionsHandler);
 app.get('/api/admin/flows/:id/export', adminFlowExportHandler);
 app.get('/api/admin/flow-assignments', adminFlowAssignmentsListHandler);

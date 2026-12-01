@@ -32,6 +32,8 @@ import {
   redactSecretPathSegments,
   redactingAccessLogPrinter,
   publicLoginUiAssetResourcePolicy,
+  isRpBrowserEndpoint,
+  isWebOrigin,
 } from '@authrim/ar-lib-core';
 
 // Module-level logger for router (no Hono context available in error handler)
@@ -800,6 +802,33 @@ function getConfiguredUrlHostname(value: string | undefined): string | null {
 
 interface TenantHostBinding {
   resolveTenantForHost(host: string): Promise<{ tenantId: string | null }>;
+  isRegisteredClientOrigin?: (tenantId: string, origin: string) => Promise<boolean>;
+}
+
+const rpOriginChecks = new WeakMap<Request, Map<string, Promise<boolean>>>();
+async function registeredRpOrigin(c: Context<{ Bindings: Env }>, origin: string): Promise<boolean> {
+  const binding = c.env.TENANT_HOST;
+  if (
+    !isRpBrowserEndpoint(c.req.path) ||
+    !isWebOrigin(origin) ||
+    !binding?.isRegisteredClientOrigin
+  )
+    return false;
+  let checks = rpOriginChecks.get(c.req.raw);
+  if (!checks) {
+    checks = new Map();
+    rpOriginChecks.set(c.req.raw, checks);
+  }
+  let answer = checks.get(origin);
+  if (!answer) {
+    answer = (async () => {
+      const tenantId = await getRequestTenantId(c);
+      if (!tenantId) return false;
+      return (await binding.isRegisteredClientOrigin?.(tenantId, origin)) === true;
+    })().catch(() => false);
+    checks.set(origin, answer);
+  }
+  return answer;
 }
 
 /** Custom domain -> tenant answers from TENANT_HOST, per isolate. */
@@ -1166,7 +1195,7 @@ app.use('/api/assets/*', publicLoginUiAssetResourcePolicy());
 // Skip for /authorize endpoint to allow form_post response mode with nonce-based CSP
 // Skip for /session/check to allow iframe embedding (OIDC Session Management)
 // Skip for /logout to allow frontchannel logout iframes (OIDC Front-Channel Logout 1.0)
-app.use('*', async (c, next) => {
+app.use('*', async (c: Context<{ Bindings: Env }>, next: Next) => {
   // Skip secure headers for /authorize (handled by op-auth worker with nonce-based CSP)
   // Skip for /session/check endpoint (OIDC Session Management iframe needs custom headers)
   // Skip for /logout endpoint (OIDC Front-Channel Logout needs to embed iframes)
@@ -1254,7 +1283,7 @@ app.use('*', async (c, next) => {
  * - If not set, uses '*' with credentials disabled (safe default for public APIs)
  * - Supports wildcards (e.g., https://*.example.com)
  */
-app.use('*', async (c, next) => {
+app.use('*', async (c: Context<{ Bindings: Env }>, next: Next) => {
   // MCP Streamable HTTP owns its stricter Origin/CORS contract in ar-agent-access.
   if (c.req.path === '/mcp') return next();
   let allowedOriginsStr: string | null = null;
@@ -1295,10 +1324,15 @@ app.use('*', async (c, next) => {
 
   // Determine if credentials should be allowed
   // Only allow credentials when specific origins are configured
-  const allowCredentials = !!allowedOrigins && allowedOrigins.length > 0;
+  const origin = c.req.header('Origin') ?? '';
+  const registered =
+    !(allowedOrigins && isAllowedOrigin(origin, allowedOrigins)) &&
+    (await registeredRpOrigin(c, origin));
+  const allowCredentials = registered || (!!allowedOrigins && allowedOrigins.length > 0);
 
   // Origin validation function (supports wildcards)
   const validateOrigin = (origin: string): string | undefined | null => {
+    if (registered) return origin;
     if (!allowedOrigins || allowedOrigins.length === 0) {
       // No whitelist configured: allow all origins but without credentials
       return origin;
@@ -1325,6 +1359,7 @@ app.use('*', async (c, next) => {
       'X-Authrim-Human-Verification-Action',
       // The Flow interaction a sign-in attempt belongs to (its failures are recorded with it).
       'X-Authrim-Interaction-Id',
+      'X-Authrim-Flow-Authorization',
       'Idempotency-Key',
       'Authrim-Step-Up-Receipt',
     ],
@@ -1342,7 +1377,17 @@ app.use('*', async (c, next) => {
   // Backend Workers may return their own credentialed CORS header. When this
   // router has no explicit origin allowlist, strip it after downstream handling
   // so reflecting a public Origin can never become credentialed CORS.
-  if (!allowCredentials) {
+  if (registered || (allowedOrigins && allowedOrigins.length > 0)) {
+    const origin = c.req.header('Origin');
+    const accepted = origin && validateOrigin(origin);
+    if (accepted) {
+      c.res.headers.set('Access-Control-Allow-Origin', accepted);
+      c.res.headers.set('Access-Control-Allow-Credentials', 'true');
+    } else {
+      c.res.headers.delete('Access-Control-Allow-Origin');
+      c.res.headers.delete('Access-Control-Allow-Credentials');
+    }
+  } else if (!allowCredentials) {
     c.res.headers.delete('Access-Control-Allow-Credentials');
   }
   return result;
@@ -1394,6 +1439,8 @@ function isExternalProviderProtocolPost(method: string, pathname: string): boole
 app.use(
   '*',
   csrfProtectionMiddleware({
+    isAdditionalAllowedOrigin: (c, origin) =>
+      registeredRpOrigin(c as unknown as Context<{ Bindings: Env }>, origin),
     excludePaths: [
       '/authorize', // OAuth authorization endpoint (form_post from login UI or RP redirects)
       '/token', // OAuth token endpoint (client_secret auth)

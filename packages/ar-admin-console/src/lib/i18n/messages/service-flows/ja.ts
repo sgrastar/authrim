@@ -4,6 +4,18 @@
  * their usual abbreviations (RP, SP, OP, IdP). Spread into `../ja.ts`.
  */
 export const jaServiceFlows = {
+	'sf.rp.relatedOrigins': 'Related Origin Requestsの対象にする',
+	'sf.rp.relatedOriginsHint':
+		'認可サーバーと共通のRP IDを使います。既存のRP専用パスキーは再登録が必要です。デフォルトはオフです。',
+	'sf.rp.relatedDomains': '関連ドメイン',
+	'sf.rp.relatedDomainsHint':
+		'コールバックURLのオリジンが初期値です。ドメインまたはHTTPSオリジンを指定してください。パスは含めません。',
+	'sf.rp.addRelatedDomain': 'ドメインを追加',
+	'sf.rp.relatedOriginInvalid': 'パスやワイルドカードを含まないHTTPSドメインを指定してください。',
+	'af.live.readOnly': 'このフローはプラットフォームにより変更不可に設定されています。',
+	'af.live.lock': '変更不可にする',
+	'af.live.unlock': '変更不可を解除',
+	'af.live.protectionFailed': '変更不可の設定を保存できませんでした。',
 	'sf.rp.missing.grant_types': '許可するgrant',
 	'sf.rp.enableRequires': '有効化に必要な設定',
 	'sf.rp.disabledNote':
@@ -648,6 +660,7 @@ export const jaServiceFlows = {
 	'sf.dp.template.use': 'テンプレートを使用',
 	'sf.dp.template.used': '「{name}」を読み込みました。下の表で変更できます。',
 	'sf.dp.nameId.format': 'NameID 形式',
+	'sf.dp.nameId.classification': 'NameIDの分類',
 	'sf.dp.nameId.source': 'NameID の値',
 	'sf.dp.nameId.hint': 'SAML 属性は、この出力ソースで定義します。',
 	'sf.dp.nameIdFormat.persistent': 'Persistent',
@@ -664,6 +677,8 @@ export const jaServiceFlows = {
 	'sf.dp.table.oidc': 'OIDC クレーム',
 	'sf.dp.col.attribute': '属性名',
 	'sf.dp.col.claim': 'クレーム名',
+	'sf.dp.attributeMissing':
+		'「{name}」は属性スキーマにありません。必要な値はマッピングで設定してください。',
 	'sf.dp.col.label': 'ラベル',
 	'sf.dp.col.type': '型',
 	'sf.dp.col.allowed': '許可値',

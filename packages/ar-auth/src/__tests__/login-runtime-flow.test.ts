@@ -4635,10 +4635,10 @@ describe('LoginUI runtime Flow handlers', () => {
     );
     const data = await readJson(response);
 
-    expect(response.status).toBe(409);
-    expect(data.error).toBe('invalid_flow_branch');
-    expect(data.error_code).toBe('AR_FLOW_INVALID_SELECTED_HANDLE');
-    expect(data.category).toBe('security_error');
+    expect(response.status).toBe(400);
+    expect(data.error).toBe('authentication_method_unavailable');
+    expect(data.error_code).toBe('AR_FLOW_AUTH_METHOD_UNAVAILABLE');
+    expect(data.category).toBe('recoverable');
     expect(mocks.coreAdapter.batch).not.toHaveBeenCalled();
   });
 
@@ -7114,14 +7114,14 @@ describe('the re-authentication challenge of a SAML request', () => {
       expect(mocks.coreAdapter.batch).not.toHaveBeenCalled();
     });
 
-    it('is not accepted for a Flow that is for no client or SP', async () => {
+    it('cannot be used as an OIDC Login UI tenant challenge', async () => {
       const { response, data } = await startWith(
         { flow_kind: 'login', authorization_challenge_id: 'saml_challenge_1' },
         samlChallenge()
       );
 
-      expect(response.status).toBe(400);
-      expect(data.error).toBe('invalid_authorization_challenge');
+      expect(response.status).toBe(403);
+      expect(data.error).toBe('authorization_challenge_mismatch');
     });
 
     it('is refused once it is gone', async () => {

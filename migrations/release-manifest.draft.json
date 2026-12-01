@@ -95,6 +95,14 @@
             {
               "path": "021_check_resource_registry.sql",
               "checksum": "67f7c5177ff12f49f9744f303570ee52fb3a2ecbc95a0b8827918c7d05f5bb0e"
+            },
+            {
+              "path": "022_canonical_consent_history.sql",
+              "checksum": "78d41f0ece1a3efdf452d5c7d935c4883c8c5195b9c72080812353c4a3aa0688"
+            },
+            {
+              "path": "023_client_webauthn_related_origins.sql",
+              "checksum": "72728135a4c8333c29c7e492800bb113c1478f5b4edd9638756cf2fc834957d8"
             }
           ]
         },
@@ -238,6 +246,10 @@
             {
               "path": "030_groups_permissions.sql",
               "checksum": "23c2732e9d06c424a41f5b895a0a38105dc852278c00a8a68fd87552b138fcdb"
+            },
+            {
+              "path": "031_tenant_service_flow_presets.sql",
+              "checksum": "6d2b9eb81b4f35a664936725c6f2f0997345c0d9d20d06ae4a3b1078ea428c01"
             }
           ]
         },
@@ -350,6 +362,14 @@
             {
               "path": "021_check_resource_registry.sql",
               "checksum": "95858bdad9bc35262915fa68f5b850e756b85e375065a1d089a16b14aeb362a8"
+            },
+            {
+              "path": "022_canonical_consent_history.sql",
+              "checksum": "2fff6dac779dcb6c93e7a4e2af865c738071ba046ba7b7ee27a66382e5a817d1"
+            },
+            {
+              "path": "023_client_webauthn_related_origins.sql",
+              "checksum": "72728135a4c8333c29c7e492800bb113c1478f5b4edd9638756cf2fc834957d8"
             }
           ]
         },
@@ -470,6 +490,14 @@
         {
           "path": "021_check_resource_registry.sql",
           "checksum": "67f7c5177ff12f49f9744f303570ee52fb3a2ecbc95a0b8827918c7d05f5bb0e"
+        },
+        {
+          "path": "022_canonical_consent_history.sql",
+          "checksum": "78d41f0ece1a3efdf452d5c7d935c4883c8c5195b9c72080812353c4a3aa0688"
+        },
+        {
+          "path": "023_client_webauthn_related_origins.sql",
+          "checksum": "72728135a4c8333c29c7e492800bb113c1478f5b4edd9638756cf2fc834957d8"
         }
       ]
     },
@@ -621,6 +649,10 @@
         {
           "path": "030_groups_permissions.sql",
           "checksum": "23c2732e9d06c424a41f5b895a0a38105dc852278c00a8a68fd87552b138fcdb"
+        },
+        {
+          "path": "031_tenant_service_flow_presets.sql",
+          "checksum": "6d2b9eb81b4f35a664936725c6f2f0997345c0d9d20d06ae4a3b1078ea428c01"
         }
       ]
     },
@@ -751,6 +783,14 @@
         {
           "path": "021_check_resource_registry.sql",
           "checksum": "95858bdad9bc35262915fa68f5b850e756b85e375065a1d089a16b14aeb362a8"
+        },
+        {
+          "path": "022_canonical_consent_history.sql",
+          "checksum": "2fff6dac779dcb6c93e7a4e2af865c738071ba046ba7b7ee27a66382e5a817d1"
+        },
+        {
+          "path": "023_client_webauthn_related_origins.sql",
+          "checksum": "72728135a4c8333c29c7e492800bb113c1478f5b4edd9638756cf2fc834957d8"
         }
       ]
     },

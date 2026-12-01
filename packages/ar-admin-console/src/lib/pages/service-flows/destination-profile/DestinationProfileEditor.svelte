@@ -15,6 +15,7 @@
 	import Select from '#lib/ui/primitives/Select.svelte';
 	import TextField from '#lib/ui/primitives/TextField.svelte';
 	import {
+		CLASSIFICATIONS,
 		NAME_ID_FORMATS,
 		NAME_ID_SOURCES,
 		emptyProfileForm,
@@ -41,6 +42,8 @@
 		client: DestinationProfilesClient;
 		/** The tenant's existing profiles of this kind (the ones that can be copied). */
 		profiles: readonly MappingDestinationProfile[];
+		/** Authrim attribute keys; null/absent means the schema has not been read. */
+		attributeNames?: ReadonlySet<string> | null;
 		/** Set: this profile is changed; absent: a new one is made. */
 		profile?: MappingDestinationProfile;
 		/** Names of what sends into the profile now (mapping sets), asked about before a change. */
@@ -59,6 +62,7 @@
 		tenantId,
 		client,
 		profiles,
+		attributeNames = null,
 		profile,
 		usedBy = [],
 		usageUnknown = false,
@@ -344,9 +348,19 @@
 				options={sourceOptions}
 				bind:value={form.nameIdSource}
 			/>
+			<Select
+				label={t('sf.dp.nameId.classification')}
+				options={CLASSIFICATIONS.map((value) => ({ value, label: value }))}
+				value={typeof form.nameIdExtra.classification === 'string'
+					? form.nameIdExtra.classification
+					: 'internal'}
+				onchange={(value) => {
+					form.nameIdExtra = { ...form.nameIdExtra, classification: value };
+				}}
+			/>
 		</div>
 	{/if}
-	<ProfileTable {protocol} bind:rows={form.rows} bind:invalid={invalidRows} />
+	<ProfileTable {protocol} {attributeNames} bind:rows={form.rows} bind:invalid={invalidRows} />
 
 	{#if problems.length > 0 && (form.rows.length > 0 || form.displayName.trim())}
 		<Callout tone="info">

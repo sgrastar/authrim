@@ -752,8 +752,6 @@ paths:
       tags:
         - Admin Session
       summary: End the current Admin UI session.
-      parameters:
-        - $ref: '#/components/parameters/TenantIdHeader'
       responses:
         '200':
           $ref: '#/components/responses/AdminLogout'
@@ -763,7 +761,8 @@ paths:
           $ref: '#/components/responses/Error'
       description: >-
         End the Admin UI session after Origin or Referer validation and clear the admin session
-        cookie.
+        cookie. Revokes the current session in the administrator's home tenant. No tenant header
+        is required; selecting a different tenant does not change which session is revoked.
       security:
         - adminBearer: []
         - adminSessionCookie: []
@@ -1141,6 +1140,11 @@ paths:
       parameters:
         - $ref: '#/components/parameters/TenantIdHeader'
         - $ref: '#/components/parameters/Id'
+        - name: Idempotency-Key
+          in: header
+          required: false
+          description: Required when adding or changing email. Reuse the key when retrying the same email change.
+          schema: { type: string, minLength: 8, maxLength: 128 }
       requestBody:
         $ref: '#/components/requestBodies/AdminUserUpdate'
       responses:
@@ -1148,12 +1152,26 @@ paths:
           $ref: '#/components/responses/AdminUser'
         '400':
           $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
       description: >-
         Replace User in the Users area. The request body is JSON unless the detailed schema for this
         operation states otherwise. Requires `admin:users:write`. Fields that are not sent keep
         their value; a body with no field to change is refused with 400 `invalid_request`, and an
-        unknown user answers 404. Email addresses are not changed here (identifier changes have
-        their own flow).
+        unknown user answers 404. The tenant attribute schema validates canonical profile fields
+        and custom attributes, including typed multi-valued attributes. display_name and picture_url
+        are aliases of name and picture. Omitted attributes keep their values; null or an empty
+        optional value clears an attribute. Changing or adding email requires Idempotency-Key,
+        reserves the address in Lookup and leaves it unverified. Replacing an existing email also
+        revokes existing sessions and refresh tokens through the durable identifier replacement
+        operation. A pending operation answers 503 with Retry-After and can be retried. Address
+        conflicts answer 409. An operation blocked for forward repair answers 409
+        identifier_replacement_forward_repair and requires the existing administrator recovery
+        action. Deleted personal data cannot be edited (403).
       security:
         - adminBearer: []
         - adminSessionCookie: []
@@ -1179,6 +1197,43 @@ paths:
       security:
         - adminBearer: []
         - adminSessionCookie: []
+  '/api/admin/users/{id}/profile':
+    get:
+      tags: [Users]
+      summary: Get the attribute schema and values for editing an end user.
+      description: >-
+        Requires both admin:users:read and admin:users:write. Does not require settings access.
+        Returns every active, operational tenant attribute definition in display order, with its
+        typed current value from canonical profile storage or custom PII/non-PII storage. The
+        response contains field_key, display_label, field_type, cardinality, is_required, is_pii,
+        read_only, validation_rules, description and value. Verification flags and account metadata
+        are read-only. Deleted personal data is not returned. The response is not cacheable and
+        personal data disclosures are audited. Save changed fields with PUT /api/admin/users/{id}.
+      parameters:
+        - $ref: '#/components/parameters/TenantIdHeader'
+        - $ref: '#/components/parameters/Id'
+      security:
+        - adminBearer: []
+        - adminSessionCookie: []
+      responses:
+        '200':
+          description: The complete editable attribute schema with current values.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [fields]
+                properties:
+                  fields:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/AdminUserProfileField'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '500':
+          $ref: '#/components/responses/Error'
   '/api/admin/users/{id}/support-context':
     get:
       tags: [Users]
@@ -3486,6 +3541,62 @@ paths:
       security:
         - adminBearer: []
         - adminSessionCookie: []
+  /api/admin/tenant-flow-presets:
+    get:
+      tags: [Tenants]
+      summary: List published service flows available for tenant creation.
+      description: >-
+        Requires the same global provisioning authority as tenant creation. Lists active,
+        published service-flow definitions from the selected source tenant, including RP definitions.
+        The retired authentication-flow engine is not a preset source. The selected published
+        version must be supplied when creating a tenant; changed or unavailable versions are refused.
+      parameters:
+        - in: query
+          name: source_tenant_id
+          schema: { type: string, maxLength: 63 }
+          description: Source tenant; defaults to the request tenant.
+      security:
+        - adminBearer: []
+        - adminSessionCookie: []
+      responses:
+        '200':
+          description: Published flow choices, including their current tenant assignment and protection.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [source_tenant_id, flows]
+                properties:
+                  source_tenant_id:
+                    { type: string, description: Resolved source tenant of the published presets. }
+                  flows:
+                    type: array
+                    items:
+                      type: object
+                      required:
+                        [id, display_name, kind, published_version_id, is_builtin, is_default]
+                      properties:
+                        id: { type: string }
+                        display_name: { type: string }
+                        kind: { type: string }
+                        client_id:
+                          {
+                            type: [string, 'null'],
+                            description: Source RP registration,
+                            when this is an RP definition.,
+                          }
+                        client_name: { type: [string, 'null'] }
+                        token_endpoint_auth_method: { type: [string, 'null'] }
+                        published_version_id: { type: string }
+                        is_builtin:
+                          {
+                            type: integer,
+                            enum: [0, 1],
+                            description: Platform protection; inherited by copies.,
+                          }
+                        is_default: { type: integer, enum: [0, 1] }
+        '403':
+          description: Caller lacks global tenant provisioning authority.
   /api/admin/tenants:
     get:
       tags:
@@ -3522,7 +3633,7 @@ paths:
       description: >-
         Create a tenant as a platform-level administrator. The server assigns lifecycle state,
         default status, and timestamps; callers provide only the tenant identifier and display
-        metadata. This endpoint does not use X-Tenant-Id because the target tenant is being created.
+        metadata and optional service-flow selection. This endpoint does not use X-Tenant-Id because the target tenant is being created.
         Machine callers need `admin:*` or `admin:tenants:provision` on a global tenant scope (a
         scope alone is not sufficient, and a token limited to some tenants is refused); the
         permission opens only this route, the provisioning status, retry and cleanup routes, and
@@ -18050,6 +18161,47 @@ paths:
       security:
         - adminBearer: []
         - adminSessionCookie: []
+  '/api/admin/flows/{id}/protection':
+    patch:
+      tags: [Flows]
+      summary: Set platform protection on a service flow.
+      description: >-
+        Only a global platform administrator with settings write authority may lock or unlock
+        a definition. Uses the existing is_builtin protection flag. Protected flows refuse
+        draft edits, publication and deletion, including for platform administrators until unlocked.
+        Tenant assignment changes remain allowed. Referenced resources retain their own edit permissions. Copies made during tenant creation inherit protection.
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      security:
+        - adminBearer: []
+        - adminSessionCookie: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [read_only]
+              properties:
+                read_only: { type: boolean }
+      responses:
+        '200':
+          description: Protection saved.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  read_only: { type: boolean }
+        '400':
+          $ref: '#/components/responses/Error'
+        '409':
+          description: The flow was changed or removed before protection could be saved.
+        '403':
+          description: Caller lacks global platform authority.
+        '404':
+          description: Service flow not found in this tenant.
   '/api/admin/flows/{id}/publish':
     post:
       tags:
@@ -18131,6 +18283,129 @@ paths:
       security:
         - adminBearer: []
         - adminSessionCookie: []
+  /api/admin/clients/{id}/service-flow:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: kind
+        in: query
+        description: Independently assigned RP service-flow kind. No other kind or tenant default is substituted.
+        schema: { type: string, enum: [login, registration], default: login }
+    get:
+      tags: [Flows]
+      operationId: getRpServiceFlow
+      summary: Read the RP Direct Auth service-flow definition used for login or registration.
+      description: Returns only this RP's published definition. An unconfigured RP returns null; no tenant or generated default is substituted.
+      security:
+        - adminBearer: []
+        - adminSessionCookie: []
+      responses:
+        '200':
+          description: The RP definition, or null when unconfigured.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [service_flow]
+                properties:
+                  service_flow:
+                    nullable: true
+                    type: object
+                    required: [editor, version_id, active]
+                    properties:
+                      kind:
+                        type: string
+                        enum: [login, registration]
+                      flow_id:
+                        type: string
+                      read_only:
+                        type: boolean
+                        description: Platform-protected definition. RP registration settings remain individually editable.
+                      can_manage_protection:
+                        type: boolean
+                      editor:
+                        allOf:
+                          - $ref: '#/components/schemas/AdminFlowEditorState'
+                        nullable: true
+                      version_id:
+                        type: string
+                        nullable: true
+                      active:
+                        type: boolean
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '500':
+          $ref: '#/components/responses/Error'
+    put:
+      tags: [Flows]
+      operationId: putRpServiceFlow
+      summary: Save and activate this RP service-flow definition.
+      description: Validates and atomically publishes the supplied Direct Auth editor definition for this RP. Existing screens and branches are supplied in the same definition. The expected version is null only for an unconfigured RP. A stale version returns 409; rejected writes leave the previous definition active. Login and registration have separate definitions and version preconditions. Saving one does not modify the other or a tenant Login UI flow. RP Direct Auth requires the explicit RP assignment for the requested kind and never substitutes a tenant flow. Hosted authorization and standalone Login UI use the tenant's explicitly assigned Login UI login or registration flow instead; missing Login UI assignments never use an RP definition.
+      security:
+        - adminBearer: []
+        - adminSessionCookie: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [editor, expected_version_id]
+              properties:
+                editor:
+                  $ref: '#/components/schemas/AdminFlowEditorState'
+                expected_version_id:
+                  type: string
+                  nullable: true
+      responses:
+        '200':
+          description: The saved service_flow containing editor, version_id and active=true.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [service_flow]
+                properties:
+                  service_flow:
+                    type: object
+                    required: [editor, version_id, active]
+                    properties:
+                      kind:
+                        type: string
+                        enum: [login, registration]
+                      flow_id:
+                        type: string
+                      read_only:
+                        type: boolean
+                      can_manage_protection:
+                        type: boolean
+                      editor:
+                        $ref: '#/components/schemas/AdminFlowEditorState'
+                      version_id:
+                        type: string
+                      active:
+                        type: boolean
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+        '500':
+          $ref: '#/components/responses/Error'
   /api/admin/flow-assignments:
     get:
       tags:
@@ -18170,7 +18445,10 @@ paths:
       description: >-
         Assigns a published Flow to a tenant default, OIDC client, or SAML SP for the selected Flow
         kind. A target can have at most one Flow assignment per Flow kind; saving a new assignment
-        replaces any previous assignment for the same target and kind.
+        atomically replaces any previous assignment for the same target and kind. If the database write
+        fails, the previous assignment is retained. An enabled OIDC client login assignment takes
+        effect for new interactions. An OIDC client without its own published login definition is
+        unconfigured; removing it does not restore tenant inheritance. Existing interactions keep their original Flow version.
       responses:
         '200':
           $ref: '#/components/responses/AdminFlowAssignmentMutation'
@@ -34133,6 +34411,7 @@ paths:
       description: >-
         The signed-in Admin's own admin credentials (active, suspended or revoked; never pending)
         in the home tenant, newest first, at most 50. Requires the Admin's own home-tenant session.
+        The selected tenant and X-Tenant-Id do not change the credential storage tenant.
         holderKeyThumbprint is the RFC 7638 SHA-256 thumbprint of the stored holder key and is
         absent for older credentials without one. secondFactor is true when that holder key is one
         of the Admin's active Keyring second factors (several credentials can share one key when
@@ -34263,6 +34542,187 @@ paths:
       security:
         - adminBearer: []
         - adminSessionCookie: []
+  /api/admin/me/wallet-credentials/haip-offer:
+    post:
+      tags: [Admin Wallet Credentials]
+      operationId: createAdminHaipCredentialOffer
+      summary: Create a HAIP wallet credential offer for the signed-in administrator.
+      description: >-
+        Requires the administrator's own non-derived home-tenant human session, with MFA verified
+        and authentication within the preceding five minutes. A selected tenant or X-Tenant-Id
+        does not change the issuance tenant. The administrator must be active, unlocked and have
+        an effective role in the home tenant. At least one enabled wallet allowlist entry must
+        have a key-attestation root. No request body or Idempotency-Key is required.
+        Returns a by-value haip-vci:// credential offer using the authorization-code grant at the
+        home tenant's HTTPS issuer. This offer carries no pre-authorized code or transaction code;
+        eligibility is checked again during issuance.
+      security:
+        - adminSessionCookie: []
+      responses:
+        '201':
+          description: HAIP credential offer created.
+          headers:
+            Cache-Control:
+              schema: { type: string, const: no-store }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [credentialOffer, credentialOfferObject]
+                properties:
+                  credentialOffer:
+                    type: string
+                    description: haip-vci:// URI containing the URL-encoded credentialOfferObject as credential_offer.
+                  credentialOfferObject:
+                    type: object
+                    required: [credential_issuer, credential_configuration_ids, grants]
+                    properties:
+                      credential_issuer: { type: string, format: uri }
+                      credential_configuration_ids:
+                        type: array
+                        items: { type: string }
+                        example: [AuthrimAdminCredential]
+                      grants:
+                        type: object
+                        required: [authorization_code]
+                        properties:
+                          authorization_code:
+                            type: object
+                            required: [authorization_server]
+                            properties:
+                              authorization_server: { type: string, format: uri }
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          description: >-
+            Session or eligibility requirements were not met. The JSON error is one of
+            wallet_credential_fresh_auth_required, wallet_credential_session_required,
+            wallet_credential_home_session_required or wallet_credential_not_eligible.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [error]
+                properties:
+                  error: { type: string }
+        '409':
+          description: No enabled HAIP wallet with key-attestation roots is configured.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [error]
+                properties:
+                  error: { type: string, const: wallet_credential_haip_not_configured }
+        '429':
+          $ref: '#/components/responses/Error'
+        '500':
+          $ref: '#/components/responses/Error'
+        '503':
+          description: The wallet configuration or HTTPS issuer is unavailable; error is wallet_credential_unavailable.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [error]
+                properties:
+                  error: { type: string, const: wallet_credential_unavailable }
+  /api/admin/wallet-attestation-allowlist:
+    get:
+      tags: [Settings - Security]
+      operationId: getWalletAttestationAllowlist
+      summary: Read the tenant's wallet-attestation allowlist.
+      description: >-
+        Requires admin:settings:read. Returns the current revision and certificate hashes and
+        labels; certificate contents are omitted. A tenant without a saved list returns revision
+        0, updated_at 0 and an empty entries array. An unreadable list returns 500.
+      security:
+        - adminBearer: []
+        - adminSessionCookie: []
+      responses:
+        '200':
+          description: The wallet allowlist's public configuration view.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WalletAttestationAllowlistView'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '500':
+          $ref: '#/components/responses/Error'
+    put:
+      tags: [Settings - Security]
+      operationId: replaceWalletAttestationAllowlist
+      summary: Replace the tenant's wallet-attestation allowlist.
+      description: >-
+        Requires admin:settings:write and an administrator identity. The entries use camelCase
+        fields and include each root's base64 DER certificate; the response uses snake_case fields
+        and omits certificates. Every certificate must be a valid CA trust anchor matching its
+        lowercase SHA-256 hex digest. Enabled entries require at least one attestation root.
+        Wallet client IDs must be unique within the list and must not belong to a registered
+        OAuth client in this tenant. An empty entries array removes every entry.
+        expected_revision must match the current revision; stale writes return 409. The
+        wallet_allowlist.update operation always requires a signed-in human administrator and L2
+        step-up, even if platform-wide enforcement is disabled; machine exemptions do not apply.
+        Verification is bound to the submitted entries and current revision (see AdminStepUpRequired).
+        After completing step-up, repeat the same request with authrim-step-up-receipt. Successful
+        writes advance the revision and return the saved view.
+      security:
+        - adminSessionCookie: []
+      parameters:
+        - name: authrim-step-up-receipt
+          in: header
+          required: false
+          description: One-time receipt for this exact wallet_allowlist.update operation.
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [expected_revision, entries]
+              properties:
+                expected_revision:
+                  type: integer
+                  minimum: 0
+                  maximum: 9007199254740991
+                entries:
+                  type: array
+                  maxItems: 16
+                  items:
+                    $ref: '#/components/schemas/WalletAttestationAllowlistWriteEntry'
+      responses:
+        '200':
+          description: The saved wallet allowlist's public configuration view.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WalletAttestationAllowlistView'
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          description: >-
+            Not permitted, or admin step-up required. Step-up errors and their fields follow
+            AdminStepUpRequired; complete the indicated verification before retrying.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: The revision changed or an OAuth client already uses a submitted clientId.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          $ref: '#/components/responses/Error'
+        '500':
+          $ref: '#/components/responses/Error'
   /api/admin/me/wallet-credentials/offers:
     post:
       tags:
@@ -34274,7 +34734,9 @@ paths:
         fresh human session (MFA verified, authenticated within 5 minutes); otherwise 403
         wallet_credential_fresh_auth_required. The session must be the Admin's own home-tenant
         session, not a tenant-switched one. The Admin must be eligible (active, unlocked, with a
-        role assignment effective in the home tenant), otherwise 403 wallet_credential_not_eligible.
+        role assignment effective in the home tenant). The selected tenant and X-Tenant-Id do not
+        change the issuance or idempotency storage tenant. If the Admin is not eligible, the API
+        returns 403 wallet_credential_not_eligible.
         The response is never cached; a replay of the same Idempotency-Key returns it without the
         offer URI and transaction code.
       x-authrim-route-coverage: inferred-from-source
@@ -55028,6 +55490,96 @@ components:
                 type: boolean
                 const: false
   schemas:
+    WalletAttestationRootSummary:
+      type: object
+      required: [sha256]
+      properties:
+        sha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+        label: { type: string, maxLength: 100 }
+    WalletAttestationRootInput:
+      type: object
+      required: [certificate, sha256]
+      properties:
+        certificate:
+          type: string
+          description: Base64-encoded DER CA certificate, without PEM delimiters.
+        sha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+        label:
+          type: string
+          description: Human-readable label, truncated to 100 characters on save.
+    WalletAttestationAllowlistWriteEntry:
+      type: object
+      required: [clientId, label, enabled, attestationRoots, keyAttestationRoots, redirectUris]
+      properties:
+        clientId: { type: string, pattern: '^[A-Za-z0-9_-]{1,256}$' }
+        label:
+          type: string
+          description: Human-readable label, truncated to 100 characters on save.
+        enabled: { type: boolean }
+        attestationRoots:
+          type: array
+          maxItems: 8
+          description: Must be nonempty when enabled is true.
+          items:
+            $ref: '#/components/schemas/WalletAttestationRootInput'
+        attestationLeafSha256:
+          type: array
+          maxItems: 16
+          uniqueItems: true
+          description: Optional leaf-certificate pins; omitted or empty means trust roots only.
+          items: { type: string, pattern: '^[0-9a-f]{64}$' }
+        keyAttestationRoots:
+          type: array
+          maxItems: 8
+          items:
+            $ref: '#/components/schemas/WalletAttestationRootInput'
+        redirectUris:
+          type: array
+          minItems: 1
+          maxItems: 8
+          description: HTTPS redirect URIs without a fragment.
+          items: { type: string, format: uri, maxLength: 2048 }
+    WalletAttestationAllowlistView:
+      type: object
+      required: [revision, updated_at, entries]
+      properties:
+        revision: { type: integer, minimum: 0 }
+        updated_at:
+          type: integer
+          description: Last update time in epoch milliseconds, or 0 before the first save.
+        entries:
+          type: array
+          maxItems: 16
+          items:
+            type: object
+            required:
+              [
+                client_id,
+                label,
+                enabled,
+                redirect_uris,
+                attestation_roots,
+                attestation_leaf_sha256,
+                key_attestation_roots,
+              ]
+            properties:
+              client_id: { type: string }
+              label: { type: string, maxLength: 100 }
+              enabled: { type: boolean }
+              redirect_uris:
+                type: array
+                items: { type: string, format: uri }
+              attestation_roots:
+                type: array
+                items:
+                  $ref: '#/components/schemas/WalletAttestationRootSummary'
+              attestation_leaf_sha256:
+                type: array
+                items: { type: string, pattern: '^[0-9a-f]{64}$' }
+              key_attestation_roots:
+                type: array
+                items:
+                  $ref: '#/components/schemas/WalletAttestationRootSummary'
     AdminGroup:
       type: object
       required:
@@ -57230,6 +57782,21 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/OriginString'
+        webauthn_related_origins:
+          type: [array, 'null']
+          maxItems: 100
+          items:
+            type: string
+            maxLength: 2048
+          description: >-
+            Explicit WebAuthn Related Origin Requests opt-in. Disabled by default; null or an
+            empty array disables it, and absence on update preserves the saved setting. Accepts
+            HTTPS origins or bare domains (normalized to HTTPS), without paths, credentials,
+            queries, fragments or wildcards. HTTP is accepted only for localhost development.
+            Enabled clients contribute these exact origins to /.well-known/webauthn and use the
+            authorization server hostname as the Direct Auth WebAuthn RP ID. Disabled clients
+            contribute no origins. Changes to an enabled client require the normal L2 trust
+            settings step-up. This field is managed here, not by dynamic client registration.
         web_origin_registry:
           type:
             - object
@@ -58209,6 +58776,36 @@ components:
         revokedCount: 3
         storeRevokedCount: 2
         revokedAfterMs: 1770000000000
+    AdminUserProfileField:
+      type: object
+      required:
+        [
+          field_key,
+          display_label,
+          field_type,
+          cardinality,
+          is_required,
+          is_pii,
+          read_only,
+          validation_rules,
+          description,
+          value,
+        ]
+      properties:
+        field_key: { type: string }
+        display_label: { type: string }
+        field_type: { type: string, enum: [string, number, boolean, date, enum] }
+        cardinality: { type: string, enum: [single, multi] }
+        is_required: { type: boolean }
+        is_pii: { type: boolean }
+        read_only: { type: boolean }
+        validation_rules: { type: [object, 'null'], additionalProperties: true }
+        description: { type: [string, 'null'] }
+        value:
+          oneOf:
+            - type: [string, number, boolean, 'null']
+            - type: array
+              items: { type: [string, number, boolean] }
     AdminUserUpdate:
       type: object
       description: Registration state is read-only. A guest remains a guest when its public end_user classification is saved; registration changes require the account upgrade flow.
@@ -58218,24 +58815,33 @@ components:
           - type: number
           - type: boolean
           - type: 'null'
+          - type: array
+            items: { type: [string, number, boolean] }
       properties:
+        email:
+          type: string
+          format: email
+        display_name:
+          type: [string, 'null']
+        picture_url:
+          type: [string, 'null']
         name:
-          type: string
+          type: [string, 'null']
         given_name:
-          type: string
+          type: [string, 'null']
         family_name:
-          type: string
+          type: [string, 'null']
         nickname:
-          type: string
+          type: [string, 'null']
         preferred_username:
-          type: string
+          type: [string, 'null']
         picture:
-          type: string
+          type: [string, 'null']
           format: uri
         email_verified:
           type: boolean
         phone_number:
-          type: string
+          type: [string, 'null']
         phone_number_verified:
           type: boolean
         user_type:
@@ -60666,11 +61272,69 @@ components:
           description: >-
             Physical tenant data placement. Shared pool databases may host multiple tenants;
             tenant-exclusive databases accept only this tenant. Both modes expand automatically.
+        service_flows:
+          $ref: '#/components/schemas/TenantServiceFlows'
       example:
         id: acme
         name: Acme Corp
         description: Production tenant for Acme Corp.
         isolation_policy: tenant_exclusive
+    TenantServiceFlows:
+      description: >-
+        Explicit service-flow provisioning. Omitted means none. Copying pins configuration
+        snapshots before provisioning starts and installs tenant-local published definitions,
+        screens, referenced attribute schemas, consent text/translations and tenant-owned named
+        method/session profiles. Each copied RP receives a fresh client ID, its own registration
+        and rebound/recompiled attribute mapping. Its redirect URIs must be configured individually;
+        source callbacks, credentials, keys and trust grants are not copied. Every copied RP
+        starts disabled and follows the existing individual configuration, readiness and
+        activation/L2 checks before it can be used. Flow protection does not freeze RP registration settings. Platform profile references remain platform references. Secrets,
+        accounts and sessions are never copied. Nonportable dependencies are refused before
+        provisioning. One default per target (tenant or RP) and selected kind is required; other selected flows are copied
+        without an assignment. Copies inherit source protection; read_only additionally protects all copies.
+        Retry reuses the accepted snapshot and does not duplicate resources. RP assignments bind the newly issued client IDs.
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [mode]
+          properties:
+            mode: { type: string, const: none }
+        - type: object
+          additionalProperties: false
+          required: [mode, source_tenant_id, flows]
+          properties:
+            mode: { type: string, const: copy }
+            source_tenant_id: { type: string, minLength: 1, maxLength: 63 }
+            read_only: { type: boolean, default: false }
+            clients:
+              type: array
+              maxItems: 20
+              default: []
+              description: One per source RP referenced by selected flows. Omit callbacks to create a disabled RP for later setup.
+              items:
+                type: object
+                additionalProperties: false
+                required: [source_client_id, name, redirect_uris]
+                properties:
+                  source_client_id: { type: string, minLength: 1, maxLength: 200 }
+                  name: { type: string, minLength: 1, maxLength: 200 }
+                  redirect_uris:
+                    type: array
+                    maxItems: 20
+                    items: { type: string, maxLength: 2048 }
+
+            flows:
+              type: array
+              minItems: 1
+              maxItems: 20
+              items:
+                type: object
+                additionalProperties: false
+                required: [flow_id, version_id, default]
+                properties:
+                  flow_id: { type: string, minLength: 1, maxLength: 200 }
+                  version_id: { type: string, minLength: 1, maxLength: 200 }
+                  default: { type: boolean }
     TenantUpdate:
       type: object
       additionalProperties: false

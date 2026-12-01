@@ -11,6 +11,19 @@ import { SCREEN_INPUT_BLOCK_TYPES } from '@authrim/ar-lib-core/types/screens';
 /** How many non-rendered steps a page submits on its own before it stops and waits. */
 export const MAX_RUNTIME_AUTO_ADVANCE_STEPS = 10;
 
+/** Only a published, explicitly assigned Login UI Flow may be offered by a switch link. */
+export function loginUiFlowAvailable(
+	flow: { contract: { ui: { steps: FlowRuntimeStep[] } } } | null,
+	kind: 'login' | 'registration'
+): boolean {
+	return (
+		flow?.contract.ui.steps.some((step) => {
+			const available = step.content?.login_ui_flows;
+			return isRecord(available) && available[kind] === true;
+		}) ?? false
+	);
+}
+
 /** Whether an account action step asks the person for something, so it must be drawn. */
 export function hasInteractiveAccountActionUi(step: FlowRuntimeStep): boolean {
 	return (

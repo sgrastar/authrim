@@ -13,6 +13,7 @@ import {
   revokeUpstreamTokensBeforeErasure,
 } from './pii-only-upstream-token-revocation';
 import {
+  SchemaLoader,
   CanonicalIdentityRepository,
   CanonicalRuntimeUserProjectionRepository,
   CanonicalRuntimeUserWriter,
@@ -65,6 +66,14 @@ import {
   toMilliseconds,
 } from './admin-shared';
 import { getAdminAuth } from './admin-tenant-access';
+import {
+  readAdminUserProfile,
+  normalizeProfileInput,
+  canonicalProfileValues,
+  profileStorageKey,
+  PROFILE_STRING_FIELDS,
+} from './admin-user-profile';
+import { changeAdminUserEmail } from './admin-user-email';
 import {
   AccountCreationOperationRepository,
   hashAccountCreationRequest,
@@ -348,6 +357,8 @@ async function formatCanonicalAdminUser(
     given_name: projection.given_name,
     family_name: projection.family_name,
     nickname: projection.nickname,
+    middle_name: projection.middle_name,
+    profile: projection.profile,
     preferred_username: projection.preferred_username,
     picture: projection.picture,
     phone_number: projection.phone_number,
@@ -1238,6 +1249,61 @@ export async function adminUserGetHandler(c: Context<{ Bindings: Env }>) {
   }
 }
 
+/** Schema and current values for a user editor; guarded by admin:users:write. */
+export async function adminUserProfileHandler(c: Context<{ Bindings: Env }>) {
+  c.header('Cache-Control', 'no-store');
+  try {
+    const tenantId = getTenantIdFromContext(c);
+    const userId = c.req.param('id')!;
+    const sources = await resolveCustomClaimRuntimeSourcesFromEnv(c.env, tenantId, {
+      accountId: userId,
+    });
+    if (!sources.nonPiiDb || !sources.piiDb) throw new Error('admin_user_profile_sources_required');
+    const core = ensureDatabaseAdapter(sources.nonPiiDb, 'admin-profile-core');
+    const pii = ensureDatabaseAdapter(sources.piiDb, 'admin-profile-pii');
+    const projection = await new CanonicalRuntimeUserProjectionRepository(
+      core,
+      tenantId,
+      new CanonicalSensitiveValueResolver(pii)
+    ).findByLegacyUserId(userId, { includeInactive: true });
+    if (!projection)
+      return c.json({ error: 'not_found', error_description: 'User was not found' }, 404);
+    if (projection.status === 'deleted') {
+      return c.json(
+        { error: 'access_denied', error_description: 'Personal data has been deleted' },
+        403
+      );
+    }
+    const user = await formatCanonicalAdminUser(core, projection);
+    const profile = await readAdminUserProfile({
+      schemaDb: sources.schemaDb,
+      core,
+      pii,
+      tenantId,
+      userId,
+      user,
+    });
+    const accessLog = createAdminPiiAccessLog(c, tenantId, 'admin.users.profile');
+    noteAdminPiiRead(
+      accessLog,
+      requestPiiStore(c, pii),
+      userId,
+      Object.fromEntries(profile.fields.map((field) => [field.field_key, field.value])),
+      profile.fields.filter((field) => field.is_pii).map((field) => field.field_key)
+    );
+    scheduleAdminPiiAccessLog(c, accessLog, tenantId);
+    return c.json(profile);
+  } catch (error) {
+    const notFound = accountRouteNotFoundResponse(c, error);
+    if (notFound) return notFound;
+    logSanitizedError('Admin user profile read failed', error);
+    return c.json(
+      { error: 'server_error', error_description: 'Failed to retrieve the profile schema' },
+      500
+    );
+  }
+}
+
 /**
  * Reset user TOTP credentials.
  * POST /admin/users/:id/totp/reset
@@ -1728,20 +1794,51 @@ export async function adminUserUpdateHandler(c: Context<{ Bindings: Env }>) {
     if (!customClaimSources.nonPiiDb || !customClaimSources.piiDb) {
       throw new Error('admin_user_custom_claim_sources_required');
     }
-    const body = await c.req.json<{
-      email?: string;
-      name?: string;
-      given_name?: string;
-      family_name?: string;
-      nickname?: string;
-      preferred_username?: string;
-      email_verified?: boolean;
-      phone_number?: string;
-      phone_number_verified?: boolean;
-      picture?: string;
-      user_type?: string;
-      [key: string]: string | boolean | number | null | undefined;
-    }>();
+    const input = await c.req.json<unknown>();
+    if (!input || typeof input !== 'object' || Array.isArray(input)) {
+      return c.json(
+        { error: 'invalid_request', error_description: 'A profile object is required' },
+        400
+      );
+    }
+    const body = normalizeProfileInput(input as Record<string, unknown>);
+    for (const value of Object.values(body)) {
+      if (
+        value !== null &&
+        typeof value === 'object' &&
+        (!Array.isArray(value) || value.some((item) => item !== null && typeof item === 'object'))
+      ) {
+        return c.json(
+          {
+            error: 'invalid_request',
+            error_description: 'Profile attributes must be scalar values or flat arrays',
+          },
+          400
+        );
+      }
+    }
+    for (const key of PROFILE_STRING_FIELDS) {
+      if (body[key] !== undefined && body[key] !== null && typeof body[key] !== 'string') {
+        return c.json(
+          { error: 'invalid_request', error_description: `${key} must be a string` },
+          400
+        );
+      }
+    }
+    for (const key of ['email_verified', 'phone_number_verified']) {
+      if (body[key] !== undefined && typeof body[key] !== 'boolean') {
+        return c.json(
+          { error: 'invalid_request', error_description: `${key} must be a boolean` },
+          400
+        );
+      }
+    }
+    if (body.email !== undefined) {
+      const email = normalizeAdminEmailInput(body.email);
+      if (!email.ok)
+        return c.json({ error: 'invalid_request', error_description: email.error }, 400);
+      body.email = email.value.toLowerCase();
+    }
     if (body.registration_state !== undefined) {
       return c.json(
         {
@@ -1751,7 +1848,10 @@ export async function adminUserUpdateHandler(c: Context<{ Bindings: Env }>) {
         400
       );
     }
-    const customFieldInput = extractCustomClaimInput(body, ADMIN_USER_UPDATE_RESERVED_FIELDS);
+    const customFieldInput = extractCustomClaimInput(
+      body,
+      new Set([...ADMIN_USER_UPDATE_RESERVED_FIELDS, ...PROFILE_STRING_FIELDS])
+    );
     const changedFields = Object.keys(body)
       .filter((key) => body[key] !== undefined)
       .sort();
@@ -1765,7 +1865,7 @@ export async function adminUserUpdateHandler(c: Context<{ Bindings: Env }>) {
     if (!projectionRepository) {
       return createErrorResponse(c, AR_ERROR_CODES.INTERNAL_ERROR);
     }
-    const existingProjection = await projectionRepository.findByLegacyUserId(userId, {
+    let existingProjection = await projectionRepository.findByLegacyUserId(userId, {
       includeInactive: true,
     });
 
@@ -1794,22 +1894,49 @@ export async function adminUserUpdateHandler(c: Context<{ Bindings: Env }>) {
       );
     }
 
-    const customFieldValidation = await validateCustomClaimWrite({
+    if (existingProjection.status === 'deleted') {
+      return c.json(
+        { error: 'access_denied', error_description: 'Personal data has been deleted' },
+        403
+      );
+    }
+    const savedUser = await formatCanonicalAdminUser(accountCore, existingProjection);
+    const profileSchemas = await new SchemaLoader(
+      customClaimSources.schemaDb,
+      null
+    ).loadActiveSchemas(tenantId);
+    for (const [key, value] of Object.entries(customFieldInput)) {
+      const schema = profileSchemas.find((candidate) => candidate.field_key === key);
+      if (schema && Array.isArray(value) && schema.cardinality !== 'multi') {
+        return c.json(
+          {
+            error: 'invalid_request',
+            error_description: `${schema.display_label || key} is single-valued`,
+          },
+          400
+        );
+      }
+    }
+    const submittedProfile = {
+      ...customFieldInput,
+      ...canonicalProfileValues(profileSchemas, savedUser, body),
+    };
+    const profileValidation = await validateCustomClaimWrite({
       db: customClaimSources.nonPiiDb,
       dbPii: customClaimSources.piiDb,
       schemaDb: customClaimSources.schemaDb,
       tenantId,
       userId,
-      submitted: customFieldInput,
+      submitted: submittedProfile,
       requireCompleteRecord: true,
     });
 
-    if (!customFieldValidation.ok) {
+    if (!profileValidation.ok) {
       return c.json(
         {
           error: 'invalid_request',
-          error_description: customFieldValidation.error,
-          missing_required_fields: customFieldValidation.missingRequiredFields?.map((field) => ({
+          error_description: profileValidation.error,
+          missing_required_fields: profileValidation.missingRequiredFields?.map((field) => ({
             field_key: field.fieldKey,
             label: field.label,
             field_type: field.fieldType,
@@ -1819,6 +1946,20 @@ export async function adminUserUpdateHandler(c: Context<{ Bindings: Env }>) {
       );
     }
 
+    // The schema-managed attribute values are a profile projection consumed by required-field
+    // checks and neutral claim mappings. Keep them aligned with the canonical profile.
+    const customFieldValidation = profileValidation;
+    const hasSubmittedCustomChanges = Object.keys(customFieldInput).some((key) =>
+      profileValidation.schemas.some((schema) => schema.field_key === key)
+    );
+    const additionalProfile = Object.fromEntries(
+      PROFILE_STRING_FIELDS.filter(
+        (key) =>
+          !(key in ADMIN_RUNTIME_PII_FIELDS) &&
+          body[key] !== undefined &&
+          profileSchemas.some((schema) => profileStorageKey(schema.field_key) === key)
+      ).map((key) => [key, body[key] === null ? '' : (body[key] as string)])
+    );
     const hasCustomFieldChanges =
       Object.keys(customFieldValidation.nonPiiValues).length > 0 ||
       Object.keys(customFieldValidation.piiValues).length > 0 ||
@@ -1826,6 +1967,8 @@ export async function adminUserUpdateHandler(c: Context<{ Bindings: Env }>) {
       customFieldValidation.piiKeysToDelete.length > 0;
 
     if (
+      body.email === undefined &&
+      Object.keys(additionalProfile).length === 0 &&
       body.email_verified === undefined &&
       body.phone_number_verified === undefined &&
       body.user_type === undefined &&
@@ -1836,7 +1979,7 @@ export async function adminUserUpdateHandler(c: Context<{ Bindings: Env }>) {
       body.preferred_username === undefined &&
       body.phone_number === undefined &&
       body.picture === undefined &&
-      !hasCustomFieldChanges
+      !hasSubmittedCustomChanges
     ) {
       return c.json(
         {
@@ -1847,6 +1990,41 @@ export async function adminUserUpdateHandler(c: Context<{ Bindings: Env }>) {
       );
     }
 
+    if (typeof body.email === 'string') {
+      const adminAuth = getAdminAuth(c);
+      const actorId = adminAuth?.actorId ?? adminAuth?.userId;
+      if (!actorId)
+        return c.json(
+          { error: 'access_denied', error_description: 'Administrator context is required' },
+          403
+        );
+      const changed = await changeAdminUserEmail(c, {
+        tenantId,
+        userId,
+        actorId,
+        pii: accountPii,
+        oldEmail: existingProjection.email,
+        newEmail: body.email,
+      });
+      if (changed) {
+        body.email_verified = false;
+        existingProjection = await projectionRepository.findByLegacyUserId(userId, {
+          includeInactive: true,
+        });
+        if (!existingProjection) throw new Error('admin_profile_write_not_found');
+      }
+    }
+    if (body.phone_number !== undefined && body.phone_number !== existingProjection.phone_number) {
+      body.phone_number_verified = false;
+    }
+    for (const key of ['email_verified', 'phone_number_verified']) {
+      if (typeof body[key] !== 'boolean') continue;
+      const value = body[key] ? 'true' : 'false';
+      if (key in customFieldValidation.nonPiiValues)
+        customFieldValidation.nonPiiValues[key] = value;
+      if (key in customFieldValidation.piiValues) customFieldValidation.piiValues[key] = value;
+    }
+    const currentProjection = existingProjection;
     await withGroupInputWrite(accountCore, tenantId, userId, 'admin:user-update', async () => {
       if (hasCustomFieldChanges) {
         await persistCustomClaimWrite({
@@ -1874,27 +2052,59 @@ export async function adminUserUpdateHandler(c: Context<{ Bindings: Env }>) {
         tenantId,
         userId,
         {
-          email_verified: body.email_verified ?? Boolean(existingProjection.email_verified),
+          email_verified:
+            typeof body.email_verified === 'boolean'
+              ? body.email_verified
+              : Boolean(currentProjection.email_verified),
           phone_number_verified:
-            body.phone_number_verified ?? Boolean(existingProjection.phone_number_verified),
+            typeof body.phone_number_verified === 'boolean'
+              ? body.phone_number_verified
+              : Boolean(currentProjection.phone_number_verified),
           user_type:
             typeof body.user_type === 'string'
               ? body.user_type
-              : userTypeFromAccountType(existingProjection.account_type),
-          is_active: Boolean(existingProjection.active),
+              : userTypeFromAccountType(currentProjection.account_type),
+          is_active: Boolean(currentProjection.active),
         },
         {
-          email: existingProjection.email ?? '',
-          phone_number: body.phone_number ?? existingProjection.phone_number,
-          name: body.name ?? existingProjection.name,
-          given_name: body.given_name ?? existingProjection.given_name,
-          family_name: body.family_name ?? existingProjection.family_name,
-          nickname: body.nickname ?? existingProjection.nickname,
-          preferred_username: body.preferred_username ?? existingProjection.preferred_username,
-          picture: body.picture ?? existingProjection.picture,
+          email: typeof body.email === 'string' ? body.email : (currentProjection.email ?? ''),
+          phone_number:
+            body.phone_number === undefined
+              ? currentProjection.phone_number
+              : (body.phone_number as string | null),
+          name: body.name === undefined ? currentProjection.name : (body.name as string | null),
+          given_name:
+            body.given_name === undefined
+              ? currentProjection.given_name
+              : (body.given_name as string | null),
+          family_name:
+            body.family_name === undefined
+              ? currentProjection.family_name
+              : (body.family_name as string | null),
+          nickname:
+            body.nickname === undefined
+              ? currentProjection.nickname
+              : (body.nickname as string | null),
+          preferred_username:
+            body.preferred_username === undefined
+              ? currentProjection.preferred_username
+              : (body.preferred_username as string | null),
+          picture:
+            body.picture === undefined
+              ? currentProjection.picture
+              : (body.picture as string | null),
         },
         accountPii
       );
+      if (Object.keys(additionalProfile).length > 0) {
+        const saved = await createCanonicalRuntimeUserWriter(
+          c,
+          accountCore,
+          tenantId,
+          accountPii
+        ).updateProfileFields({ userId, tenantId, values: additionalProfile });
+        if (!saved) throw new Error('admin_profile_write_not_found');
+      }
     });
 
     await invalidateUserCache(c.env, tenantId, userId);
@@ -1932,6 +2142,55 @@ export async function adminUserUpdateHandler(c: Context<{ Bindings: Env }>) {
       user: updatedUser,
     });
   } catch (error) {
+    const code = error instanceof Error ? error.message : '';
+    if (code === 'profile_alias_conflict' || code === 'admin_email_idempotency_required') {
+      return c.json(
+        {
+          error: 'invalid_request',
+          error_description:
+            code === 'profile_alias_conflict'
+              ? 'Conflicting profile aliases'
+              : 'A valid Idempotency-Key is required to change email',
+        },
+        400
+      );
+    }
+    if (
+      code === 'admin_email_change_conflict' ||
+      code === 'directory_identifier_reservation_conflict' ||
+      code === 'identifier_replacement_reservation_conflict' ||
+      code === 'identifier_replacement_operation_active' ||
+      code === 'identifier_replacement_idempotency_conflict' ||
+      code === 'account_identifier_addition_outbox_conflict'
+    ) {
+      return c.json(
+        {
+          error: 'conflict',
+          error_description: 'Email address is already in use or a change is in progress',
+        },
+        409
+      );
+    }
+    if (code === 'admin_email_change_recovery_required') {
+      return c.json(
+        {
+          error: 'identifier_replacement_forward_repair',
+          error_description:
+            'The email change requires administrator recovery before it can continue',
+        },
+        409
+      );
+    }
+    if (code === 'admin_email_change_pending') {
+      c.header('Retry-After', '5');
+      return c.json(
+        {
+          error: 'temporarily_unavailable',
+          error_description: 'The email change is being completed; retry shortly',
+        },
+        503
+      );
+    }
     const notFoundResponse = accountRouteNotFoundResponse(c, error);
     if (notFoundResponse) return notFoundResponse;
     logSanitizedError('Admin user update error', error);

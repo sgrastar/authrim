@@ -11,6 +11,7 @@ import {
 
 const mocks = vi.hoisted(() => ({
   getChallengeStore: vi.fn(),
+  flowRefs: vi.fn(),
   schedule: vi.fn(),
   liteMode: vi.fn(),
   getProvider: vi.fn(),
@@ -29,6 +30,8 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => ({
   getChallengeStoreByChallengeId: mocks.getChallengeStore,
   scheduleSignInAttemptFailureRecord: mocks.schedule,
   readLiteModeAuthoritative: mocks.liteMode,
+  resolveAuthCorePersistenceAdapterFromEnv: async () => ({}),
+  loadInteractionFlowProfileRefs: mocks.flowRefs,
   resolveAccountDataContextByIdentifier: mocks.resolveAccount,
   publishEvent: mocks.publishEvent,
   createAccountAuthContextFromHono: () => ({ coreAdapter: mocks.coreAdapter }),
@@ -75,6 +78,9 @@ beforeEach(() => {
   mocks.moduleNames.length = 0;
   mocks.resolveAccount.mockReset().mockResolvedValue({ accountId: 'account:user-a' });
   mocks.publishEvent.mockReset().mockResolvedValue(undefined);
+  mocks.flowRefs
+    .mockReset()
+    .mockResolvedValue({ live: true, clientId: 'rp', flowKind: 'registration' });
   mocks.liteMode.mockReset().mockResolvedValue('off');
   mocks.getProvider.mockReset().mockResolvedValue(PROVIDER);
   mocks.usageGate.mockReset().mockResolvedValue(undefined);
@@ -292,6 +298,14 @@ describe('failures after the account is ready', () => {
     });
     expect(loginError(response).searchParams.get('code')).toBeTruthy();
     expect(mocks.liteMode).not.toHaveBeenCalled();
+  });
+
+  it('does not finish a new RP account through its login Flow', async () => {
+    mocks.flowRefs.mockResolvedValue({ live: true, clientId: 'rp', flowKind: 'login' });
+    const { response, consume } = await resume(attempt);
+    expect(loginError(response).searchParams.get('error')).toBe('callback_failed');
+    expect(mocks.completeJit).not.toHaveBeenCalled();
+    expect(consume).not.toHaveBeenCalled();
   });
 
   it('refuses when the lite mode cannot be read', async () => {

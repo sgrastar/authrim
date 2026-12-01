@@ -232,6 +232,73 @@ describe('CORS', () => {
       headers: { Origin: origin, 'Access-Control-Request-Method': 'POST' },
     });
 
+  it('allows an RP origin on preflight and preserves it over a downstream wildcard', async () => {
+    const check = vi.fn(async () => true);
+    const configured = {
+      ...env,
+      DEFAULT_TENANT_ID: 'tenant-a',
+      ALLOWED_ORIGINS: 'https://admin.example',
+      TENANT_HOST: { resolveTenantForHost: vi.fn(), isRegisteredClientOrigin: check },
+      OP_TOKEN: {
+        fetch: vi.fn(
+          async () => new Response('ok', { headers: { 'Access-Control-Allow-Origin': '*' } })
+        ),
+      },
+    };
+    const headers = {
+      Host: 'example.com',
+      Origin: 'https://app.example',
+      'Access-Control-Request-Method': 'POST',
+    };
+    const pre = await app.fetch(
+      new Request('https://example.com/token', { method: 'OPTIONS', headers }),
+      configured
+    );
+    expect(pre.headers.get('Access-Control-Allow-Origin')).toBe('https://app.example');
+    const response = await app.fetch(
+      new Request('https://example.com/token', { method: 'POST', headers }),
+      configured
+    );
+    expect(response.headers.get('Access-Control-Allow-Origin')).toBe('https://app.example');
+    expect(check).toHaveBeenCalledWith('tenant-a', 'https://app.example');
+    check.mockClear();
+    const admin = await app.fetch(
+      new Request('https://example.com/api/admin/clients', { method: 'OPTIONS', headers }),
+      configured
+    );
+    expect(admin.headers.get('Access-Control-Allow-Origin')).toBeNull();
+    expect(check).not.toHaveBeenCalled();
+  });
+
+  it('uses the same registered origin for login-runtime CSRF and fails closed on lookup failure', async () => {
+    const check = vi.fn(async () => true);
+    const auth = vi.fn(async () => new Response('ok'));
+    const configured = {
+      ...env,
+      ALLOWED_ORIGINS: 'https://admin.example',
+      TENANT_HOST: { resolveTenantForHost: vi.fn(), isRegisteredClientOrigin: check },
+      OP_AUTH: { fetch: auth },
+    };
+    const request = () =>
+      new Request('https://example.com/api/v1/login/interactions/start', {
+        method: 'POST',
+        headers: {
+          Host: 'example.com',
+          Origin: 'https://app.example',
+          'Content-Type': 'application/json',
+        },
+        body: '{}',
+      });
+    const allowed = await app.fetch(request(), configured);
+    expect(allowed.status).toBe(200);
+    expect(check).toHaveBeenCalledTimes(1);
+    check.mockRejectedValueOnce(new Error('unavailable'));
+    const denied = await app.fetch(request(), configured);
+    expect(denied.status).toBe(403);
+    expect(denied.headers.get('Access-Control-Allow-Origin')).toBeNull();
+    expect(auth).toHaveBeenCalledTimes(1);
+  });
+
   it('advertises the exact method, header and max-age contract on preflight', async () => {
     const res = await app.fetch(preflight('https://rp.example'), env);
     expect(res.headers.get('access-control-allow-methods')).toBe(
@@ -247,6 +314,7 @@ describe('CORS', () => {
       'X-Diagnostic-Session-Id',
       'X-Authrim-Human-Verification-Action',
       'X-Authrim-Interaction-Id',
+      'X-Authrim-Flow-Authorization',
       'Idempotency-Key',
       'Authrim-Step-Up-Receipt',
     ]);

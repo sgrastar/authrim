@@ -112,6 +112,12 @@ export function classifyTenantRequestPath(path?: string | null): TenantRequestCl
     return 'platform_admin';
   }
 
+  // Source ownership is selected by source_tenant_id and checked by the global provisioning
+  // authority. Like tenant inventory, this catalog is available before a destination exists.
+  if (/^\/api\/admin\/tenant-flow-presets\/?$/.test(normalizedPath)) {
+    return 'tenant_inventory_admin';
+  }
+
   if (TENANT_INVENTORY_PATH.test(normalizedPath)) {
     return 'tenant_inventory_admin';
   }

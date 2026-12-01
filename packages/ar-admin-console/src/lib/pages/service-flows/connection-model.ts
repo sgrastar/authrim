@@ -1,3 +1,4 @@
+import { normalizeWebAuthnRelatedOrigins } from '@authrim/ar-lib-core/utils/webauthn-related-origins';
 import {
 	emptyFederationForm,
 	federationSetupProblems,
@@ -73,6 +74,8 @@ export interface ImportForm {
 }
 
 export interface RpForm {
+	relatedOriginsEnabled?: boolean;
+	relatedOrigins?: string[];
 	skipped?: boolean;
 	keySource?: 'uri' | 'inline';
 	jwksUri?: string;
@@ -214,6 +217,8 @@ export function emptyAnswers(live = false): Answers {
 			name: '',
 			appType: 'web',
 			redirectUris: [],
+			relatedOriginsEnabled: false,
+			relatedOrigins: [],
 			authMethod: 'client_secret_basic',
 			pkce: true,
 			scopes: ['openid', 'profile'],
@@ -568,6 +573,40 @@ function opReady(a: Answers): boolean {
 	return !httpsUrlProblem(f.issuer) && f.discovered && credentials;
 }
 
+/** Callback paths do not become origins. Native custom-scheme callbacks have no web origin. */
+export function callbackOrigins(values: string[]): string[] {
+	return [
+		...new Set(
+			values.flatMap((value) => {
+				try {
+					const url = new URL(value);
+					return ['https:', 'http:'].includes(url.protocol)
+						? normalizeWebAuthnRelatedOrigins([url.origin])
+						: [];
+				} catch {
+					return [];
+				}
+			})
+		)
+	];
+}
+export function relatedOriginProblem(value: string): string | undefined {
+	try {
+		normalizeWebAuthnRelatedOrigins([value]);
+		return undefined;
+	} catch {
+		return t('sf.rp.relatedOriginInvalid');
+	}
+}
+export function rpRelatedOriginsReady(form: RpForm): boolean {
+	if (!form.relatedOriginsEnabled) return true;
+	try {
+		return normalizeWebAuthnRelatedOrigins(form.relatedOrigins).length > 0;
+	} catch {
+		return false;
+	}
+}
+
 /** Whether the person may leave this step of the wizard. */
 export function canProceed(stepId: string, a: Answers): boolean {
 	switch (stepId) {
@@ -653,7 +692,9 @@ export function partState(stepId: string, a: Answers): PartState {
 		case 'rp-app':
 			return a.rp.name.trim() !== '' ? 'done' : 'required';
 		case 'rp-redirect':
-			return a.rp.redirectUris.length > 0 && a.rp.redirectUris.every((u) => !redirectUriProblem(u))
+			return rpRelatedOriginsReady(a.rp) &&
+				a.rp.redirectUris.length > 0 &&
+				a.rp.redirectUris.every((u) => !redirectUriProblem(u))
 				? 'done'
 				: 'required';
 		case 'rp-info':

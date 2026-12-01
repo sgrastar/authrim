@@ -23,6 +23,7 @@ export interface ClientsClient {
 
 /** Only allowlisted public connection settings are projected; secrets and unknown extensions never enter a draft. */
 export interface ClientDetail extends ClientOption {
+	relatedOrigins?: string[];
 	enableBlockers: string[];
 	applicationType: string | null;
 	authMethod: string | null;
@@ -33,6 +34,7 @@ export interface ClientDetail extends ClientOption {
 	advanced?: Record<string, unknown>;
 }
 export interface ClientBasicUpdate {
+	webauthn_related_origins?: string[];
 	enabled?: boolean;
 	client_name?: string;
 	redirect_uris?: string[];
@@ -51,6 +53,7 @@ export interface ClientSettingsClient {
 
 /** Creation is separate so list-only consumers and fakes need not implement writes. */
 export interface CreateClientInput {
+	webauthn_related_origins?: string[];
 	enabled?: boolean;
 	client_name: string;
 	application_type: 'web' | 'spa' | 'native';
@@ -113,6 +116,9 @@ function clientDetail(value: unknown): ClientDetail {
 		enabled: row.enabled !== false && row.enabled !== 0,
 		enableBlockers: Array.isArray(row.enable_blockers)
 			? row.enable_blockers.filter((v): v is string => typeof v === 'string')
+			: [],
+		relatedOrigins: Array.isArray(row.webauthn_related_origins)
+			? row.webauthn_related_origins.filter((v): v is string => typeof v === 'string')
 			: [],
 		updatedAt: typeof row.updated_at === 'number' ? row.updated_at : undefined,
 		jwksUri: typeof row.jwks_uri === 'string' ? row.jwks_uri : null,
@@ -185,6 +191,7 @@ export const httpClients: ClientsClient &
 				enabled: input.enabled,
 				client_name: input.client_name,
 				redirect_uris: input.redirect_uris,
+				webauthn_related_origins: input.webauthn_related_origins,
 				token_endpoint_auth_method: input.token_endpoint_auth_method,
 				require_pkce: input.require_pkce,
 				expected_updated_at: input.expected_updated_at,

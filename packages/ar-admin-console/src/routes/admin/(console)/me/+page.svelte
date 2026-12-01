@@ -329,7 +329,7 @@
 		{/snippet}
 	</KeyringCredentials>
 
-	<div data-guide="second-factors">
+	<div id="second-factors" data-guide="second-factors">
 		<SecurityKeys client={httpSecondFactors} />
 	</div>
 

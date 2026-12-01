@@ -40,6 +40,7 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
         await next();
       },
     getTenantIdFromContext: (c: { get: (key: string) => unknown }) => c.get('tenantId'),
+    resolveTenantMetadataContext: vi.fn(async (_env: unknown, tenantId: string) => ({ tenantId })),
     getRateLimitProfileAsync: vi.fn(async () => ({})),
     rateLimitMiddleware: () => pass,
     requiredIdempotencyMiddleware: () => pass,

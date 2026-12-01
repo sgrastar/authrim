@@ -83,12 +83,17 @@
 		await expect(title).toHaveValue('GakuNin application standard');
 		await userEvent.clear(title);
 		await userEvent.type(title, 'Research service');
+		await userEvent.selectOptions(
+			canvas.getByRole('combobox', { name: t('sf.dp.nameId.classification') }),
+			'pii'
+		);
 		await userEvent.click(canvas.getByRole('button', { name: t('sf.dp.save') }));
 		await waitFor(() => expect(fromTemplate.onsaved).toHaveBeenCalled());
 		const saved = fromTemplate.fake.saved[0];
 		await expect(saved).toMatchObject({ destinationType: 'saml', displayName: 'Research service' });
 		await expect(saved.id).toBeUndefined();
 		await expect(saved.profileKey).toMatch(/^research_service_/);
+		await expect(saved.schema.nameId).toMatchObject({ classification: 'pii' });
 		await expect((saved.schema.attributes as unknown[]).length).toBe(
 			(gakunin.schema.attributes as unknown[]).length
 		);
@@ -180,13 +185,20 @@
 
 <Story
 	name="OIDC: claims with where they are released"
-	args={{ ...oidc.args, protocol: 'oidc' }}
+	args={{ ...oidc.args, protocol: 'oidc', attributeNames: new Set(['sub', 'email', 'given_name']) }}
 	play={async ({ canvasElement }) => {
 		const canvas = within(canvasElement);
 		await userEvent.click(canvas.getByRole('button', { name: /General settings/ }));
 		await userEvent.click(canvas.getByRole('button', { name: /Standard OIDC claims/ }));
 		await userEvent.click(canvas.getByRole('button', { name: t('sf.dp.template.use') }));
 		await canvas.findByDisplayValue('given_name');
+		const name = canvas.getByDisplayValue('middle_name');
+		const warning = canvas.getByTitle(t('sf.dp.attributeMissing', { name: 'middle_name' }));
+		await expect(warning).toBeVisible();
+		await expect(name.nextElementSibling).toBe(warning);
+		await expect(
+			canvas.queryByTitle(t('sf.dp.attributeMissing', { name: 'given_name' }))
+		).toBeNull();
 		await expect(canvas.getAllByRole('checkbox', { name: /ID token/ }).length).toBeGreaterThan(0);
 		await userEvent.click(canvas.getByRole('button', { name: t('sf.dp.save') }));
 		await waitFor(() => expect(oidc.onsaved).toHaveBeenCalled());

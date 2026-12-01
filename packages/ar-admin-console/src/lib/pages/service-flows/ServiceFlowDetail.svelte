@@ -57,6 +57,7 @@
 	import UnsavedChangesDialog from './UnsavedChangesDialog.svelte';
 	import type { ConnectionMappingResources } from './connection-mapping.svelte.js';
 	import LeaveGuard from './LeaveGuard.svelte';
+	import RpServiceFlowEditor from './RpServiceFlowEditor.svelte';
 	import LiveConnectionSettings from './LiveConnectionSettings.svelte';
 	import type { ConnectionSettingsResources } from './connection-basic-settings';
 	import DetailList from '#lib/ui/patterns/DetailList.svelte';
@@ -97,6 +98,15 @@
 	}: Props = $props();
 	let mappingDirty = $state(false);
 	let mappingPending = $state(false);
+	let loginDirty = $state(false),
+		loginPending = $state(false),
+		loginConfigured = $state(false);
+	let registrationDirty = $state(false),
+		registrationPending = $state(false),
+		registrationConfigured = $state(false);
+	const serviceDirty = $derived(loginDirty || registrationDirty);
+	const servicePending = $derived(loginPending || registrationPending);
+	const serviceConfigured = $derived(loginConfigured || registrationConfigured);
 	let settingsDirty = $state(false);
 	let settingsPending = $state(false);
 	let liveName = $state('');
@@ -104,6 +114,7 @@
 	let mappingBound = $state('');
 	let outputChosen = $state(false);
 	let mappingPanel = $state<HTMLElement>();
+	let servicePanel = $state<HTMLElement>();
 
 	// What is on screen is a draft of the connection; `answers` (the saved one) changes only with
 	// Save. "Activate" is not a setting but an action, so it takes effect at once (see below).
@@ -116,8 +127,8 @@
 	let leaving = $state(false);
 	/** Going back in place asks first when there are unsaved changes. */
 	function goBack() {
-		if (settingsPending || mappingPending) return;
-		if (draft.dirty || mappingDirty || settingsDirty) {
+		if (settingsPending || mappingPending || servicePending) return;
+		if (draft.dirty || mappingDirty || settingsDirty || serviceDirty) {
 			asking = true;
 		} else onback?.();
 	}
@@ -130,7 +141,18 @@
 	const kind = $derived(draft.value.kind as ConnectionKind);
 	const allGroups = $derived(
 		mappingResources
-			? FLOW_GROUPS[kind].filter((group) => canReadMapping && group.id === 'mapping')
+			? [
+					...(settingsResources?.kind === 'rp' && settingsResources.serviceFlow
+						? [
+								{
+									id: 'authentication',
+									label: 'cs.serviceFlow.sectionTitle' as MessageKey,
+									parts: ['service-login']
+								}
+							]
+						: []),
+					...FLOW_GROUPS[kind].filter((group) => canReadMapping && group.id === 'mapping')
+				]
 			: FLOW_GROUPS[kind]
 	);
 	const groups = $derived(mappingResources ? allGroups : visibleGroups(draft.value));
@@ -152,6 +174,7 @@
 
 	/** The setting shown on the right; empty is the overview. */
 	let current = $state('');
+	const serviceSelected = $derived(current === 'service-login');
 	const mappingSelected = $derived(current.startsWith('mapping-'));
 	/** The node open on a live connection: the output source, or the mapping, never both. */
 	const mappingSection = $derived(current === 'mapping-schemas' ? 'output' : 'mapping');
@@ -161,7 +184,9 @@
 	async function select(id: string) {
 		current = id;
 		await tick();
-		revealPanel(mappingResources ? (mappingPanel ?? null) : panel);
+		revealPanel(
+			serviceSelected ? (servicePanel ?? null) : mappingResources ? (mappingPanel ?? null) : panel
+		);
 	}
 
 	const STATUS: Record<PartState, MessageKey> = {
@@ -305,7 +330,12 @@
 <LeaveGuard
 	dirty={!leaving &&
 		!!settingsResources &&
-		(settingsDirty || mappingDirty || settingsPending || mappingPending)}
+		(settingsDirty ||
+			mappingDirty ||
+			settingsPending ||
+			mappingPending ||
+			serviceDirty ||
+			servicePending)}
 />
 <SaveScope {draft} onsave={save}>
 	<PageHeader
@@ -356,20 +386,34 @@
 					>
 						{#snippet step(id, { exiting })}
 							{@const group = allGroups.find((candidate) => candidate.id === id)!}
-							{@const state = mappingResources
-								? outputChosen && !!mappingBound
-									? 'done'
-									: 'todo'
-								: groupState(group, draft.value)}
+							{@const state =
+								id === 'authentication'
+									? serviceConfigured
+										? 'done'
+										: 'todo'
+									: mappingResources
+										? outputChosen && !!mappingBound
+											? 'done'
+											: 'todo'
+										: groupState(group, draft.value)}
 							<FlowStepGroup
 								name={groupLabel(group)}
 								{state}
 								items={group.parts.map((part) => ({
 									id: part,
-									label: labelOf(part),
-									status: statusOf(part).text,
-									required: statusOf(part).state === 'required',
-									state: statusOf(part).state
+									label:
+										part === 'service-login' ? t('cs.serviceFlow.sectionTitle') : labelOf(part),
+									status:
+										part === 'service-login'
+											? t(serviceConfigured ? 'sf.status.done' : 'sf.status.todo')
+											: statusOf(part).text,
+									required: part === 'service-login' ? false : statusOf(part).state === 'required',
+									state:
+										part === 'service-login'
+											? serviceConfigured
+												? 'done'
+												: 'todo'
+											: statusOf(part).state
 								}))}
 								{current}
 								onselect={select}
@@ -399,14 +443,14 @@
 
 		<div class="detail__side">
 			{#if mappingResources}
-				<div class="detail__general" hidden={mappingSelected}>
+				<div class="detail__general" hidden={mappingSelected || serviceSelected}>
 					{#if settingsResources}
 						<LiveConnectionSettings
 							resources={settingsResources}
 							guardNavigation={false}
 							{canEdit}
-							{mappingDirty}
-							{mappingPending}
+							mappingDirty={mappingDirty || serviceDirty}
+							mappingPending={mappingPending || servicePending}
 							bind:dirty={settingsDirty}
 							bind:pending={settingsPending}
 							bind:name={liveName}
@@ -428,6 +472,32 @@
 						</Card>
 					{/if}
 				</div>
+
+				{#if settingsResources?.kind === 'rp' && settingsResources.serviceFlow}
+					<div class="detail__general" hidden={!serviceSelected} bind:this={servicePanel}>
+						<RpServiceFlowEditor
+							clientId={settingsResources.detail.id}
+							client={settingsResources.serviceFlow.client}
+							canRead={settingsResources.serviceFlow.canRead}
+							canEdit={canEdit && settingsResources.serviceFlow.canEdit}
+							disabled={mappingPending || settingsPending}
+							bind:dirty={loginDirty}
+							bind:pending={loginPending}
+							bind:configured={loginConfigured}
+						/>
+						<RpServiceFlowEditor
+							kind="registration"
+							clientId={settingsResources.detail.id}
+							client={settingsResources.serviceFlow.client}
+							canRead={settingsResources.serviceFlow.canRead}
+							canEdit={canEdit && settingsResources.serviceFlow.canEdit}
+							disabled={mappingPending || settingsPending}
+							bind:dirty={registrationDirty}
+							bind:pending={registrationPending}
+							bind:configured={registrationConfigured}
+						/>
+					</div>
+				{/if}
 				{#if canReadMapping}<div
 						class="detail__general"
 						hidden={!mappingSelected}
@@ -442,10 +512,10 @@
 						<ConnectionMapping
 							section={mappingSection}
 							resources={liveMappingResources}
-							connectionDirty={settingsDirty}
+							connectionDirty={settingsDirty || serviceDirty}
 							guardNavigation={!settingsResources}
 							readonly={!canEditMapping}
-							disabled={settingsPending}
+							disabled={settingsPending || servicePending}
 							bind:pending={mappingPending}
 							bind:dirty={mappingDirty}
 							bind:bound={mappingBound}

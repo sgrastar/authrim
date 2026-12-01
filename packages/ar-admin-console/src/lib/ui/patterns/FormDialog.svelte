@@ -15,6 +15,7 @@
 		description?: string;
 		submitLabel: string;
 		busy?: boolean;
+		submitDisabled?: boolean;
 		/** Why the last submit failed. Shown inside the dialog, which stays open for a retry. */
 		error?: string;
 		/** `wide`: for a list to choose from, whose rows carry a name, a key and marks side by side. */
@@ -30,6 +31,7 @@
 		description,
 		submitLabel,
 		busy = false,
+		submitDisabled = false,
 		error,
 		size = 'default',
 		onsubmit,
@@ -63,7 +65,7 @@
 	<form
 		onsubmit={(event) => {
 			event.preventDefault();
-			if (!busy) onsubmit();
+			if (!busy && !submitDisabled) onsubmit();
 		}}
 	>
 		<h2 id="{uid}-title">{title}</h2>
@@ -74,7 +76,9 @@
 		</div>
 		<div class="dialog__actions">
 			<Button variant="ghost" onclick={oncancel}>{t('common.cancel')}</Button>
-			<Button variant="primary" type="submit" loading={busy}>{submitLabel}</Button>
+			<Button variant="primary" type="submit" loading={busy} disabled={submitDisabled}
+				>{submitLabel}</Button
+			>
 		</div>
 	</form>
 </dialog>

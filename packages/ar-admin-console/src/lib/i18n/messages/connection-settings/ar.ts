@@ -2,6 +2,25 @@
 import type { jaConnectionSettings } from './ja';
 
 export const arConnectionSettings: Record<keyof typeof jaConnectionSettings, string> = {
+	'cs.serviceFlow.sectionTitle': 'التسجيل وتسجيل الدخول عبر Direct Auth',
+	'cs.serviceFlow.registrationTitle': 'التسجيل',
+	'cs.serviceFlow.registrationHelp':
+		'اضبط مسار التسجيل عبر Direct Auth في هذا التطبيق. تستخدم واجهة تسجيل الدخول مسار التسجيل المعيّن لها صراحةً.',
+	'cs.serviceFlow.registrationMissing':
+		'لم يتم إعداد التسجيل. احفظ مسار التسجيل لهذا التطبيق لتفعيله.',
+	'cs.serviceFlow.title': 'تسجيل الدخول',
+	'cs.serviceFlow.help':
+		'اضبط الشاشة وطرق المصادقة والموافقة والجلسة عبر Direct Auth في هذا التطبيق. تستخدم واجهة تسجيل الدخول المسار المعيّن لها صراحةً.',
+	'cs.serviceFlow.screen': 'شاشة تسجيل الدخول',
+	'cs.serviceFlow.missing':
+		'تسجيل الدخول عبر Direct Auth غير مهيأ. احفظ مسار هذا التطبيق لاستخدامه.',
+	'cs.serviceFlow.unsupported':
+		'لا يمكن لهذا النموذج تعديل التعريف. الحفظ متوقف لحماية الشاشات والفروع الموجودة.',
+	'cs.serviceFlow.saveFailed': 'تعذر حفظ التدفق. أعد التحميل للتحقق من التعريف المحفوظ.',
+	'cs.serviceFlow.invalid': 'تحقق من الإعدادات.',
+	'cs.serviceFlow.noAccess': 'ليس لديك إذن لقراءة تدفق هذا التطبيق.',
+	'cs.serviceFlow.addConsent': 'إضافة خطوة موافقة',
+
 	'cs.live.jitPolicy': 'أولًا، إنشاء حساب تسجيل الدخول وربط البريد الإلكتروني',
 	'cs.live.versionMissing':
 		'لم توفر واجهة برمجة التطبيقات (API) نسخة محفوظة. إعادة التحميل قبل التحرير.',

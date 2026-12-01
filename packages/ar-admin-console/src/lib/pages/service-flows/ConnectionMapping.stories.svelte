@@ -53,6 +53,23 @@
 </script>
 
 <Story
+	name="Bottom-left save and cancel"
+	play={async ({ canvasElement }) => {
+		await openMapping(canvasElement);
+		const canvas = within(canvasElement);
+		await userEvent.click(await canvas.findByRole('button', { name: t('cm.createFrom') }));
+		await userEvent.click(canvas.getByRole('button', { name: t('common.cancel') }));
+		await waitFor(() =>
+			expect(canvas.getByRole('combobox', { name: /Mapping$/ })).toHaveValue('set-portal')
+		);
+		await userEvent.click(canvas.getByRole('button', { name: t('cm.createFrom') }));
+		await userEvent.click(canvas.getByRole('button', { name: t('common.save') }));
+		await canvas.findByText(t('cm.saved'));
+		await expect(canvas.getByRole('combobox', { name: /Mapping$/ })).toHaveValue('set-created');
+	}}
+/>
+
+<Story
 	name="OIDC RP shared set"
 	play={async ({ canvasElement }) => {
 		await openMapping(canvasElement);

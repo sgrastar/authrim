@@ -673,6 +673,7 @@ describe('where the request tenant is judged, and what else a request names', ()
       ['PATCH', '/api/admin/platform/settings/security'],
       ['GET', '/api/admin/platform/plugins'],
       ['POST', '/api/admin/tenants'],
+      ['GET', '/api/admin/tenant-flow-presets'],
       ['GET', '/api/admin/tenants/acme/provisioning'],
       ['DELETE', '/api/admin/tenants/acme'],
     ] as const) {

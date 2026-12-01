@@ -385,6 +385,16 @@ describe('tenant provisioning cleanup', () => {
     expect(fakes.cloneCleanup).toHaveBeenCalledWith(expect.anything(), 'second');
   });
 
+  it('cleans copied RP settings and contracts when canceling a create operation', async () => {
+    const op = operation({
+      status: 'canceled',
+      serviceFlows: { snapshot: { rps: { clients: [{ clientId: 'new-rp' }] } } },
+    });
+    setup(op);
+    expect((await call(adminTenantProvisioningCleanupHandler, context())).status).toBe(200);
+    expect(fakes.cloneCleanup).toHaveBeenCalledWith(expect.anything(), 'second');
+  });
+
   it('removes the tenant database draft and its Login UI client, then releases a reserved route', async () => {
     const op = operation({ status: 'canceled', defaultRouteAllocation: {} });
     const { tenantAdapter } = setup(op, { route: route('reserved') });

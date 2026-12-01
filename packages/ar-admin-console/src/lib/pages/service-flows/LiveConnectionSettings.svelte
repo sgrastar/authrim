@@ -1,5 +1,6 @@
 <script lang="ts">
 	import LeaveGuard from './LeaveGuard.svelte';
+	import CopyButton from '#lib/ui/primitives/CopyButton.svelte';
 	import ConnectionMetadataImport from './ConnectionMetadataImport.svelte';
 	import { untrack } from 'svelte';
 	import CertificateSummary from './CertificateSummary.svelte';
@@ -31,7 +32,12 @@
 	import SpSteps from './SpSteps.svelte';
 	import SamlActivation from './SamlActivation.svelte';
 	import ClientActivation from './ClientActivation.svelte';
-	import { entityIdProblem, httpsUrlProblem, redirectUriProblem } from './connection-model';
+	import {
+		entityIdProblem,
+		httpsUrlProblem,
+		redirectUriProblem,
+		rpRelatedOriginsReady
+	} from './connection-model';
 	import {
 		basicSettingsAnswers,
 		clientBasicUpdate,
@@ -105,7 +111,8 @@
 	const valid = $derived(
 		draft.value.rp.name.trim() !== '' &&
 			(resources.kind === 'rp'
-				? draft.value.rp.redirectUris.every((uri) => !redirectUriProblem(uri)) &&
+				? rpRelatedOriginsReady(draft.value.rp) &&
+					draft.value.rp.redirectUris.every((uri) => !redirectUriProblem(uri)) &&
 					(draft.value.rp.authMethod !== 'private_key_jwt' ||
 						!publicKeyProblem(draft.value.rp, true))
 				: (!draft.value.sp.entityId && !draft.value.sp.acsUrl && !sp?.enabled) ||
@@ -214,6 +221,15 @@
 >
 	{#snippet children(controls)}
 		<Card title={t('af.general')}>
+			{#if resources.kind === 'rp' && client}
+				{@const clientId = client.id}
+				<DetailList>
+					<DetailItem label={t('sf.row.clientId')}>
+						<code>{clientId}</code>
+						{#snippet end()}<CopyButton text={clientId} label={t('sf.row.clientId')} />{/snippet}
+					</DetailItem>
+				</DetailList>
+			{/if}
 			{#if failure}<Callout tone="warning" live
 					>{failure}{#if conflict}<Button onclick={requestReload}>{t('sf.live.reload')}</Button
 						>{/if}</Callout

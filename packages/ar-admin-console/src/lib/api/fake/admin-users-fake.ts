@@ -315,6 +315,32 @@ export function createFakeAdminUsers(options: FakeAdminUsersOptions = {}): Admin
 				restricted
 			};
 		},
+		async profile(userId: string) {
+			await pause();
+			const user = find(userId);
+			const labels: Record<string, string> = {
+				email: 'Email address',
+				name: 'Name',
+				given_name: 'Given name',
+				family_name: 'Family name',
+				preferred_username: 'Username',
+				phone_number: 'Phone number'
+			};
+			return {
+				fields: Object.entries(labels).map(([key, label]) => ({
+					field_key: key,
+					display_label: label,
+					field_type: 'string' as const,
+					cardinality: 'single' as const,
+					is_required: false,
+					is_pii: true,
+					read_only: false,
+					validation_rules: null,
+					description: null,
+					value: (user as unknown as Record<string, string | null>)[key] ?? null
+				}))
+			};
+		},
 		async update(userId: string, change: AdminUserProfileChange) {
 			await pause();
 			if (options.failUpdate) {
@@ -329,12 +355,16 @@ export function createFakeAdminUsers(options: FakeAdminUsersOptions = {}): Admin
 			) {
 				throw new ApiError(404, 'not_found', 'The requested resource was not found');
 			}
-			const keys = Object.keys(change) as Array<keyof AdminUserProfileChange>;
+			const keys = Object.keys(change);
 			if (keys.length === 0) throw new ApiError(400, 'invalid_request', 'No fields to update');
+			const mutable = row as unknown as Record<string, unknown>;
 			for (const key of keys) {
-				if (key === 'phone_number_verified') row.phone_number_verified = change[key] === true;
-				else row[key] = change[key]?.trim() ? change[key]!.trim() : null;
+				const value = change[key];
+				const target = key === 'display_name' ? 'name' : key === 'picture_url' ? 'picture' : key;
+				mutable[target] = typeof value === 'string' ? value.trim() || null : (value ?? null);
 			}
+			if (change.email !== undefined) row.email_verified = false;
+
 			row.updated_at = clock();
 			record(row, 'user.updated');
 			return structuredClone(row);

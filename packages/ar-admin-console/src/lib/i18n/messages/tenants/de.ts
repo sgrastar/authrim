@@ -1,6 +1,23 @@
 import type { jaTenants } from './ja';
 
 export const deTenants: Record<keyof typeof jaTenants, string> = {
+	'tn.flows.rpName': 'Name des neuen RP',
+	'tn.flows.redirectUris': 'Neue Redirect-URIs (eine pro Zeile)',
+	'tn.flows.rpHint':
+		'Eine neue Client-ID wird vergeben. Quell-URIs, Schlüssel und Zugangsdaten werden nicht kopiert. Jeder RP wird deaktiviert erstellt. Prüfen Sie seine Einstellungen und aktivieren Sie ihn wie gewohnt.',
+	'tn.flows.lockCopies':
+		'Kopierte Flows schreibschützen (nur Plattformadministratoren können sie entsperren)',
+	'tn.flows.title': 'Service-Flows',
+	'tn.flows.none': 'Nicht erstellen',
+	'tn.flows.copy': 'Vorhandene Service-Flows kopieren',
+	'tn.flows.source': 'Quellmandant',
+	'tn.flows.hint':
+		'Veröffentlichte Flows auswählen. Pro Typ wird ein Standard zugewiesen. Verknüpfte Seiten und Einwilligungsdokumente werden ebenfalls kopiert.',
+	'tn.flows.failed': 'Service-Flows konnten nicht geladen werden.',
+	'tn.flows.empty': 'Keine veröffentlichten Service-Flows zum Kopieren verfügbar.',
+	'tn.flows.default': 'Standard für {kind}',
+	'tn.flows.readOnly': '(Schreibgeschützt)',
+	'tn.flows.required': '1–20 Flows und einen Standard pro Typ auswählen.',
 	'tn.create': 'Mandant anlegen',
 	'tn.advanced': 'Erweiterte Einstellungen',
 	'tn.default': 'Standard',

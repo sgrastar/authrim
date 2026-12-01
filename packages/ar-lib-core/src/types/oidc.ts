@@ -566,6 +566,8 @@ export interface ClientMetadata extends ClientRegistrationResponse {
    * Note: This is an Authrim extension, not OIDC standard.
    */
   allowed_redirect_origins?: string[];
+  /** Explicit Related Origin Requests opt-in; absent/empty is disabled. Admin-managed only. */
+  webauthn_related_origins?: string[];
 
   /** Client-specific login UI base URL (overrides global UI_URL) */
   login_ui_url?: string | null;

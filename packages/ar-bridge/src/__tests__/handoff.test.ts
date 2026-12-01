@@ -11,14 +11,24 @@ const mocks = vi.hoisted(() => ({
   getSessionRpc: vi.fn(),
   createSessionRpc: vi.fn(),
   findClientByClientId: vi.fn(),
-  findUserById: vi.fn(),
-  findUserPIIById: vi.fn(),
+  findUserById: vi.fn<
+    (id: string) => Promise<{
+      id: string;
+      is_active?: boolean | number;
+      email_verified?: boolean | number;
+    } | null>
+  >(),
+  findUserPIIById:
+    vi.fn<
+      (id: string) => Promise<{ id?: string; email?: string | null; name?: string | null } | null>
+    >(),
   extractDPoPProof: vi.fn(),
   validateDPoPProof: vi.fn(),
   resolveEffectiveSettings: vi.fn(),
 }));
 
 vi.mock('@authrim/ar-lib-core', async () => ({
+  isManagedLoginUiClient: vi.fn(async () => false),
   resolveEffectiveSettings: mocks.resolveEffectiveSettings,
   readExternalProviderUsagePolicy: (
     await vi.importActual<typeof import('@authrim/ar-lib-core')>('@authrim/ar-lib-core')
@@ -193,6 +203,7 @@ describe('handleHandoffVerify', () => {
       },
     });
     mocks.getSessionRpc.mockResolvedValue({
+      id: 'as-session',
       userId: 'user-123',
       expiresAt: Date.now() + 3600000,
       data: {
@@ -234,7 +245,14 @@ describe('handleHandoffVerify', () => {
         'tenant-123',
         'client-123',
         expect.objectContaining({ method: 'external_idp', provider_id: 'provider-123' }),
-        { managedSession: true }
+        {
+          managedSession: false,
+          requireCompleted: true,
+          completedSession: {
+            id: expect.any(String) as unknown,
+            userId: expect.any(String) as unknown,
+          },
+        }
       );
     }
   );
@@ -360,6 +378,11 @@ describe('handleHandoffVerify', () => {
           authorization_challenge_id: 'current-challenge',
           scope: 'openid',
           created_at: expect.any(Number) as unknown,
+          code_data: expect.objectContaining({
+            clientId: 'client-123',
+            userId: 'user-123',
+            dpopJkt: 'jkt-123',
+          }) as unknown,
         },
       })
     );

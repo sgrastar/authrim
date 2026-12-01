@@ -531,6 +531,115 @@ beforeEach(() => {
 // ---------------------------------------------------------------------------------------------
 
 describe('creating a set with its content', () => {
+  it('previews, persists and reads the console graph with an empty Subject selector and a space between names', async () => {
+    // Exercise the real console codec at runtime without adding its browser/Svelte source tree
+    // to the management Worker's TypeScript build.
+    const patterns = resolve(REPO_ROOT, 'packages/ar-admin-console/src/lib/ui/patterns');
+    const { compileMappingSet, decompileMappingSet } = (await import(
+      `${patterns}/mapping-codec.ts`
+    )) as {
+      compileMappingSet: (
+        base: { catalogVersionId: string; rules: never[] },
+        mappings: unknown[],
+        context: unknown
+      ) => unknown;
+      decompileMappingSet: (content: unknown, context: unknown) => { editable: boolean };
+    };
+    const { newStep } = (await import(`${patterns}/mapping-model.ts`)) as {
+      newStep: (transform: string, id: string) => unknown;
+    };
+    const t = await setup();
+    const createdCatalog = await t.repository.createCatalog(TENANT, {
+      catalogKey: 'console-names',
+      displayName: 'Names',
+      versionLabel: 'v1',
+      entries: ['given_name', 'family_name'].map((path) => ({
+        id: `field.canonical.${path}`,
+        namespace: 'authrim.canonical',
+        path,
+        targetType: 'canonical',
+        valueType: 'string',
+        cardinality: 'single',
+        classification: 'pii',
+      })),
+    });
+    const profile = await t.repository.createDestinationProfile(TENANT, {
+      destinationType: 'oidc',
+      profileKey: 'console-names',
+      displayName: 'Names',
+      ownerScopeType: 'tenant',
+      schema: {
+        destinationType: 'oidc',
+        claims: [
+          {
+            claimName: 'sub',
+            valueType: 'string',
+            required: true,
+            classification: 'internal',
+            surfaces: ['id_token', 'userinfo'],
+          },
+          {
+            claimName: 'name',
+            valueType: 'string',
+            classification: 'pii',
+            surfaces: ['id_token', 'userinfo'],
+            requiredScopes: ['profile'],
+          },
+        ],
+      },
+    });
+    await t.repository.reviewDestinationProfileVersion(TENANT, profile.id, profile.version.id);
+    await t.repository.activateDestinationProfileVersion(TENANT, profile.id, profile.version.id);
+    const context = {
+      protocol: 'oidc',
+      profileId: profile.id,
+      sources: ['given_name', 'family_name'].map((key) => ({
+        key,
+        type: 'string',
+        ref: { side: 'source', namespace: 'authrim.canonical', path: key },
+      })),
+      targets: ['sub', 'name'].map((key) => ({
+        key,
+        type: 'string',
+        ref: { side: 'destination', namespace: 'oidc.claim', path: key, profileId: profile.id },
+      })),
+    };
+    const content = compileMappingSet(
+      { catalogVersionId: createdCatalog.activeVersion.id, rules: [] },
+      [
+        {
+          id: 'subject',
+          target: 'sub',
+          sources: [''],
+          steps: [newStep('persistent_identifier', 'identifier')],
+        },
+        {
+          id: 'full-name',
+          target: 'name',
+          sources: ['given_name', 'family_name'],
+          steps: [newStep('concat', 'concat')],
+        },
+      ],
+      context
+    );
+    const body = t.body({ content });
+    const preview = await t.request(t.tenantAdmin, 'POST', `${SETS}?preview=true`, body);
+    expect(preview.status).toBe(200);
+    expect(preview.json).toMatchObject({ valid: true });
+    const created = await t.request(t.tenantAdmin, 'POST', SETS, body);
+    expect(created.status, JSON.stringify(created.json)).toBe(201);
+    const read = await t.request(t.tenantAdmin, 'GET', `${SETS}/${created.json.id}`);
+    expect(read.status).toBe(200);
+    expect(read.json.content).toMatchObject({
+      rules: [
+        { transforms: [{ operation: 'persistent_identifier', inputs: [] }] },
+        { transforms: [{ operation: 'concat', parameters: { delimiter: ' ' } }] },
+      ],
+    });
+    const stored = read.json.content as { rules: { edges?: unknown[] }[] };
+    expect(stored.rules[0].edges ?? []).toEqual([]);
+    expect(decompileMappingSet(stored, context)).toMatchObject({ editable: true });
+  });
   it('saves, publishes, compiles and activates in one call, with the OIDC scope', async () => {
     const t = await setup();
 

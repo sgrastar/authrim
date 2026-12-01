@@ -5,7 +5,8 @@ import type { DatabaseAdapter } from '../../db/adapter';
 // engine runs for real, so a validation rule really fails a mapping that lacks its source.
 const { resolveBinding } = vi.hoisted(() => ({ resolveBinding: vi.fn() }));
 
-vi.mock('../identity-mapping-runtime-resolver', () => ({
+vi.mock('../identity-mapping-runtime-resolver', async (original) => ({
+  ...(await original<typeof import('../identity-mapping-runtime-resolver')>()),
   resolveRuntimeIdentityMappingBinding: vi.fn(),
   assertRuntimeIdentityMappingReleaseSafety: vi.fn(),
 }));

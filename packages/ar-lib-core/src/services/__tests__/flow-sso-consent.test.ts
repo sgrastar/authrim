@@ -34,6 +34,18 @@ function adapter(versions: { specific?: string; tenant?: string }) {
 const target = { type: 'oidc_client', id: 'client-1' } as const;
 
 describe('ssoConsentStatementsForTarget', () => {
+  it('uses Login UI tenant statements for hosted authorization independently of the RP definition', async () => {
+    const db = adapter({ specific: flow(['rp-direct-only']), tenant: flow(['login-ui-terms']) });
+    expect(
+      await ssoConsentStatementsForTarget(db, 'default', {
+        type: 'tenant',
+        id: null,
+        clientId: 'client-1',
+      })
+    ).toEqual([{ statement_id: 'login-ui-terms', required: true }]);
+    expect(db.queryOne).toHaveBeenCalledOnce();
+  });
+
   it("uses the app's own sign-in Flow over the tenant's", async () => {
     const db = adapter({ specific: flow(['own']), tenant: flow(['tenant']) });
     expect(await ssoConsentStatementsForTarget(db, 'default', target)).toEqual([
@@ -41,12 +53,10 @@ describe('ssoConsentStatementsForTarget', () => {
     ]);
   });
 
-  it("falls back to the tenant's Flow when the app has none", async () => {
+  it('never substitutes the tenant Flow for an unconfigured RP', async () => {
     const db = adapter({ tenant: flow(['tenant-a', 'tenant-b']) });
-    expect(await ssoConsentStatementsForTarget(db, 'default', target)).toEqual([
-      { statement_id: 'tenant-a', required: true },
-      { statement_id: 'tenant-b', required: true },
-    ]);
+    expect(await ssoConsentStatementsForTarget(db, 'default', target)).toEqual([]);
+    expect(db.queryOne).toHaveBeenCalledOnce();
   });
 
   it('requires nothing with no assigned Flow or an unreadable one', async () => {

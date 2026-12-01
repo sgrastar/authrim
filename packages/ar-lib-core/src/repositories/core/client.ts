@@ -179,6 +179,7 @@ export interface OAuthClient {
    * Note: This is an Authrim extension, not OIDC standard.
    */
   allowed_redirect_origins: string | null;
+  webauthn_related_origins?: string | null;
 
   // RFC 7591: Dynamic Client Registration
   software_id: string | null;
@@ -283,6 +284,7 @@ export interface CreateClientInput {
   // Public/Admin APIs should translate web_origin_registry membership to this internal origin list.
   // Custom Redirect URIs (Authrim Extension)
   allowed_redirect_origins?: string[] | null;
+  webauthn_related_origins?: string[] | null;
   // RFC 7591: Dynamic Client Registration
   software_id?: string | null;
   software_version?: string | null;
@@ -375,6 +377,7 @@ export interface UpdateClientInput {
   // Public/Admin APIs should translate web_origin_registry membership to this internal origin list.
   // Custom Redirect URIs (Authrim Extension)
   allowed_redirect_origins?: string[] | null;
+  webauthn_related_origins?: string[] | null;
   // RFC 7591: Dynamic Client Registration
   software_id?: string | null;
   software_version?: string | null;
@@ -550,6 +553,9 @@ export function clientRowForCreate(
     // PKCE (RFC 7636)
     require_pkce: input.require_pkce ?? false,
     minimum_ial: input.minimum_ial ?? null,
+    webauthn_related_origins: input.webauthn_related_origins?.length
+      ? JSON.stringify(input.webauthn_related_origins)
+      : null,
     // OIDC Dynamic Client Registration
     initiate_login_uri: input.initiate_login_uri ?? null,
     login_ui_url: input.login_ui_url ?? null,
@@ -611,10 +617,10 @@ export class ClientRepository {
         frontchannel_logout_uri, frontchannel_logout_session_required,
         allowed_redirect_origins,
         software_id, software_version, requestable_scopes,
-        require_pkce, minimum_ial,
+        require_pkce, minimum_ial, webauthn_related_origins,
         initiate_login_uri, login_ui_url,
         created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         client.enabled ? 1 : 0,
         client.client_id,
@@ -698,6 +704,7 @@ export class ClientRepository {
         client.requestable_scopes,
         client.require_pkce ? 1 : 0,
         client.minimum_ial ?? null,
+        client.webauthn_related_origins ?? null,
         client.initiate_login_uri,
         client.login_ui_url,
         client.created_at,
@@ -1080,6 +1087,14 @@ export class ClientRepository {
     if (input.require_pkce !== undefined) {
       updates.push('require_pkce = ?');
       params.push(input.require_pkce ? 1 : 0);
+    }
+    if (input.webauthn_related_origins !== undefined) {
+      updates.push('webauthn_related_origins = ?');
+      params.push(
+        input.webauthn_related_origins?.length
+          ? JSON.stringify(input.webauthn_related_origins)
+          : null
+      );
     }
     if (input.minimum_ial !== undefined) {
       updates.push('minimum_ial = ?');

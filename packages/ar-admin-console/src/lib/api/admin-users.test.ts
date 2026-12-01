@@ -329,6 +329,22 @@ describe('the bodies of a state change', () => {
 });
 
 describe('the HTTP client for one user', () => {
+	it('reads the editing schema from the selected user endpoint', async () => {
+		const profile = { fields: [{ field_key: 'quota', field_type: 'number', value: 0 }] };
+		const fetchMock = stubFetch(json(profile));
+		expect(await httpAdminUsers.profile('a/b')).toEqual(profile);
+		expect(fetchMock.mock.calls[0][0]).toContain('/api/admin/users/a%2Fb/profile');
+	});
+
+	it('preserves a caller email change idempotency key and typed custom values', async () => {
+		const fetchMock = stubFetch(json({ user: { id: 'u1' } }));
+		const change = { email: 'new@example.test', enabled: false, quota: 0, tags: ['a,b', 'c'] };
+		await httpAdminUsers.update('u1', change, 'stable-email-edit-key');
+		const [, init] = fetchMock.mock.calls[0];
+		expect(new Headers(init.headers).get('Idempotency-Key')).toBe('stable-email-edit-key');
+		expect(JSON.parse(init.body)).toEqual(change);
+	});
+
 	it('reads a user by its encoded id', async () => {
 		const fetchMock = stubFetch(json({ user: { id: 'a/b' }, passkeys: [], totp_credentials: [] }));
 		const detail = await httpAdminUsers.get('a/b');

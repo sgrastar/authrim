@@ -183,7 +183,7 @@ describe('configuration', () => {
     });
     expect(loadConfig(bare)).toMatchObject({
       ok: true,
-      config: { maxActiveTenants: 75, maxStartsPerIpPerDay: 3, tenantTtlHours: 24 },
+      config: { maxActiveTenants: 75, maxStartsPerIpPerDay: 3, tenantTtlHours: 72 },
     });
   });
 
@@ -250,6 +250,16 @@ describe('configuration', () => {
     expect(high).toMatchObject({ ok: true, config: { maxStartsPerIpPerDay: 1000 } });
   });
 
+  it.each([25, 72])(
+    'accepts a %s-hour tenant lifetime without the old 24-hour cap',
+    async (hours) => {
+      expect(loadConfig(await makeEnv(testDb, { TENANT_TTL_HOURS: String(hours) }))).toMatchObject({
+        ok: true,
+        config: { tenantTtlHours: hours },
+      });
+    }
+  );
+
   it('clamps numeric limits into their ranges', async () => {
     const result = loadConfig(
       await makeEnv(testDb, {
@@ -260,7 +270,7 @@ describe('configuration', () => {
     );
     expect(result).toMatchObject({
       ok: true,
-      config: { maxActiveTenants: 500, maxStartsPerIpPerDay: 1, tenantTtlHours: 24 },
+      config: { maxActiveTenants: 500, maxStartsPerIpPerDay: 1, tenantTtlHours: 72 },
     });
     const low = loadConfig(
       await makeEnv(testDb, { MAX_ACTIVE_TENANTS: '-5', TENANT_TTL_HOURS: '0' })

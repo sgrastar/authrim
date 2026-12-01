@@ -112,7 +112,13 @@ describe('token worker app wiring', () => {
       'strict'
     );
     expect(mocks.rateLimitOptions).toEqual([
-      { maxRequests: 7, windowSeconds: 30, endpoints: [path], requireAtomic: true },
+      {
+        maxRequests: 7,
+        windowSeconds: 30,
+        endpoints: [path],
+        requireAtomic: true,
+        ...(path === '/token' ? { endpointClass: 'oauth_token' } : {}),
+      },
     ]);
   });
 

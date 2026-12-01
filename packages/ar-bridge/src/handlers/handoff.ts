@@ -18,6 +18,7 @@ import { setCookie } from 'hono/cookie';
 import type { Env } from '@authrim/ar-lib-core';
 import type { Session } from '@authrim/ar-lib-core';
 import {
+  isManagedLoginUiClient,
   getChallengeStoreByChallengeId,
   getSessionStoreBySessionId,
   getSessionStoreForNewSession,
@@ -559,6 +560,7 @@ async function createHandoffSession(
   // obey the same current service policy as Direct Auth managed sessions.
   if (handoffData.metadata.aud === 'handoff') {
     try {
+      const managedLoginUi = await isManagedLoginUiClient(authCtx.coreAdapter, tenantId, client_id);
       const metadata = {
         method: 'external_idp',
         provider_id: handoffData.metadata.provider_id ?? asSession.data?.external_provider_id,
@@ -574,7 +576,13 @@ async function createHandoffSession(
           tenantId,
           client_id,
           metadata,
-          { managedSession: true }
+          {
+            managedSession: managedLoginUi,
+            requireCompleted: !managedLoginUi,
+            ...(!managedLoginUi
+              ? { completedSession: { id: asSession.id, userId: asSession.userId } }
+              : {}),
+          }
         ))
       )
         return handoffOAuthError(

@@ -50,16 +50,31 @@
 			// filter (a Storybook preview, an animated container), which re-anchors it. Where the
 			// bar actually lands with the current `left` reveals that origin; subtract it.
 			const origin = bar ? bar.getBoundingClientRect().left - place.left : 0;
-			place = { left: target.left - origin, width: target.width };
+			const left = target.left - origin;
+			if (place.left !== left || place.width !== target.width)
+				place = { left, width: target.width };
+			barHeight = bar?.getBoundingClientRect().height ?? 0;
 		};
 		// Reads `place` to find the origin; untracked, or writing it would re-run this effect.
 		untrack(measure);
-		const observer = new ResizeObserver(measure);
+		// Measuring changes the bar's size and the space reserved below the page. Defer those
+		// writes to the next frame so they cannot re-enter the ResizeObserver delivery loop.
+		let frame: number | undefined;
+		const schedule = () => {
+			if (frame !== undefined) return;
+			frame = requestAnimationFrame(() => {
+				frame = undefined;
+				measure();
+			});
+		};
+		const observer = new ResizeObserver(schedule);
 		observer.observe(slot);
-		window.addEventListener('resize', measure);
+		if (bar) observer.observe(bar);
+		window.addEventListener('resize', schedule);
 		return () => {
 			observer.disconnect();
-			window.removeEventListener('resize', measure);
+			window.removeEventListener('resize', schedule);
+			if (frame !== undefined) cancelAnimationFrame(frame);
 		};
 	});
 </script>
@@ -81,7 +96,6 @@
 		bind:this={bar}
 		style:left="{place.left}px"
 		style:width="{place.width}px"
-		bind:offsetHeight={barHeight}
 	>
 		<div class="save-bar__card">
 			<p class="save-bar__msg" class:is-invalid={invalid} role="status">

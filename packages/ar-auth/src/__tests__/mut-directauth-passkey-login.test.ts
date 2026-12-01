@@ -1,4 +1,7 @@
-import { beforeAll, beforeEach, describe, expect, it } from 'vitest';
+// These credential primitive tests run after service-flow admission. The real gate is exercised
+// end to end by sign-in-sequence.test.ts, including denied and unbound requests.
+vi.mock('../direct-auth-service-flow', () => ({ requireDirectServiceFlow: async () => null }));
+import { vi, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import {
   attemptRecording,
   createContext,

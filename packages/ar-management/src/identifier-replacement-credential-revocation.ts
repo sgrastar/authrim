@@ -1,6 +1,7 @@
 import type { DatabaseAdapter, Env } from '@authrim/ar-lib-core';
 import {
   getSessionRevocationStore,
+  invalidateUserCache,
   getSessionStoreBySessionId,
   isShardedSessionId,
   revokeUserRefreshTokenFamilies,
@@ -20,6 +21,8 @@ export async function revokeIdentifierReplacementCredentials(input: {
     userId: input.accountId,
     reason: 'identifier_replaced',
   });
+
+  await invalidateUserCache(input.env, input.tenantId, input.accountId);
 
   const sessions = (
     await getSessionRevocationStore(

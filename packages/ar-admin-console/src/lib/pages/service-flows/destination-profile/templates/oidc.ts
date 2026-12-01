@@ -19,6 +19,7 @@ export const oidcDestinationTemplates: DestinationTemplate[] = [
 			claims: [
 				{
 					claimName: 'sub',
+					examples: ['248289761001'],
 					label: 'Subject',
 					valueType: 'string',
 					required: true,
@@ -28,6 +29,7 @@ export const oidcDestinationTemplates: DestinationTemplate[] = [
 				},
 				{
 					claimName: 'name',
+					examples: ['John Doe'],
 					label: 'Full name',
 					valueType: 'string',
 					classification: 'pii',
@@ -36,6 +38,7 @@ export const oidcDestinationTemplates: DestinationTemplate[] = [
 				},
 				{
 					claimName: 'given_name',
+					examples: ['John'],
 					label: 'Given name',
 					valueType: 'string',
 					classification: 'pii',
@@ -44,6 +47,7 @@ export const oidcDestinationTemplates: DestinationTemplate[] = [
 				},
 				{
 					claimName: 'family_name',
+					examples: ['Doe'],
 					label: 'Family name',
 					valueType: 'string',
 					classification: 'pii',
@@ -52,6 +56,7 @@ export const oidcDestinationTemplates: DestinationTemplate[] = [
 				},
 				{
 					claimName: 'middle_name',
+					examples: ['Quincy'],
 					label: 'Middle name',
 					valueType: 'string',
 					classification: 'pii',
@@ -60,6 +65,7 @@ export const oidcDestinationTemplates: DestinationTemplate[] = [
 				},
 				{
 					claimName: 'nickname',
+					examples: ['Johnny'],
 					label: 'Nickname',
 					valueType: 'string',
 					classification: 'pii',
@@ -68,6 +74,7 @@ export const oidcDestinationTemplates: DestinationTemplate[] = [
 				},
 				{
 					claimName: 'preferred_username',
+					examples: ['jdoe'],
 					label: 'Preferred username',
 					valueType: 'string',
 					classification: 'pii',
@@ -76,6 +83,7 @@ export const oidcDestinationTemplates: DestinationTemplate[] = [
 				},
 				{
 					claimName: 'profile',
+					examples: ['https://example.com/users/jdoe'],
 					label: 'Profile URL',
 					valueType: 'string',
 					classification: 'pii',
@@ -84,6 +92,7 @@ export const oidcDestinationTemplates: DestinationTemplate[] = [
 				},
 				{
 					claimName: 'picture',
+					examples: ['https://example.com/users/jdoe/photo.jpg'],
 					label: 'Picture URL',
 					valueType: 'string',
 					classification: 'pii',
@@ -92,6 +101,7 @@ export const oidcDestinationTemplates: DestinationTemplate[] = [
 				},
 				{
 					claimName: 'website',
+					examples: ['https://example.com'],
 					label: 'Website URL',
 					valueType: 'string',
 					classification: 'pii',
@@ -100,6 +110,7 @@ export const oidcDestinationTemplates: DestinationTemplate[] = [
 				},
 				{
 					claimName: 'gender',
+					examples: ['male'],
 					label: 'Gender',
 					valueType: 'string',
 					classification: 'pii',
@@ -108,6 +119,7 @@ export const oidcDestinationTemplates: DestinationTemplate[] = [
 				},
 				{
 					claimName: 'birthdate',
+					examples: ['1970-01-01'],
 					label: 'Birthdate',
 					valueType: 'date',
 					classification: 'pii',
@@ -116,6 +128,7 @@ export const oidcDestinationTemplates: DestinationTemplate[] = [
 				},
 				{
 					claimName: 'zoneinfo',
+					examples: ['America/New_York'],
 					label: 'Time zone',
 					valueType: 'string',
 					classification: 'pii',
@@ -124,6 +137,7 @@ export const oidcDestinationTemplates: DestinationTemplate[] = [
 				},
 				{
 					claimName: 'locale',
+					examples: ['en-US'],
 					label: 'Locale',
 					valueType: 'string',
 					classification: 'pii',
@@ -132,6 +146,7 @@ export const oidcDestinationTemplates: DestinationTemplate[] = [
 				},
 				{
 					claimName: 'updated_at',
+					examples: ['1772323200'],
 					label: 'Profile updated at',
 					valueType: 'number',
 					classification: 'internal',
@@ -140,6 +155,7 @@ export const oidcDestinationTemplates: DestinationTemplate[] = [
 				},
 				{
 					claimName: 'email',
+					examples: ['john@example.com'],
 					label: 'Email',
 					valueType: 'email',
 					classification: 'pii',
@@ -148,6 +164,7 @@ export const oidcDestinationTemplates: DestinationTemplate[] = [
 				},
 				{
 					claimName: 'email_verified',
+					examples: ['true'],
 					label: 'Email verified',
 					valueType: 'boolean',
 					classification: 'internal',
@@ -156,6 +173,7 @@ export const oidcDestinationTemplates: DestinationTemplate[] = [
 				},
 				{
 					claimName: 'phone_number',
+					examples: ['+1-202-555-0100'],
 					label: 'Phone number',
 					valueType: 'phone',
 					classification: 'pii',
@@ -164,6 +182,7 @@ export const oidcDestinationTemplates: DestinationTemplate[] = [
 				},
 				{
 					claimName: 'phone_number_verified',
+					examples: ['true'],
 					label: 'Phone number verified',
 					valueType: 'boolean',
 					classification: 'internal',
@@ -172,6 +191,9 @@ export const oidcDestinationTemplates: DestinationTemplate[] = [
 				},
 				{
 					claimName: 'address',
+					examples: [
+						'{"street_address":"123 Main Street","locality":"Springfield","region":"IL","postal_code":"62701","country":"US"}'
+					],
 					label: 'Address',
 					valueType: 'json',
 					classification: 'pii',

@@ -284,7 +284,72 @@ export async function callMachineApi(
   );
 }
 
-export async function createTenant(config: Config, deps: Deps, tenantId: string): Promise<void> {
+export async function createTenant(
+  config: Config,
+  deps: Deps,
+  tenantId: string,
+  resume = false
+): Promise<void> {
+  // Resume the accepted snapshot: re-reading updated presets would change the request hash.
+  if (resume) {
+    const operation = await callMachineApi(
+      config,
+      deps,
+      `/api/admin/tenants/${encodeURIComponent(tenantId)}/provisioning`,
+      { method: 'GET' }
+    );
+    if (operation.status === 200) {
+      const op = operation.body as {
+        tenant_id?: unknown;
+        operation_kind?: unknown;
+        status?: unknown;
+      };
+      if (
+        !op ||
+        op.tenant_id !== tenantId ||
+        op.operation_kind !== 'create' ||
+        typeof op.status !== 'string' ||
+        !PROVISIONING_STATUSES.includes(op.status)
+      ) {
+        throw new AdminApiError('invalid_response', 200);
+      }
+      return;
+    }
+    if (!isNotFound(operation.status, operation.body)) {
+      throw new AdminApiError('upstream', operation.status, shortCode(operation.body));
+    }
+  }
+  const catalog = await callMachineApi(config, deps, '/api/admin/tenant-flow-presets', {
+    method: 'GET',
+  });
+  if (catalog.status !== 200)
+    throw new AdminApiError('upstream', catalog.status, shortCode(catalog.body));
+  const presets = catalog.body as {
+    source_tenant_id?: unknown;
+    flows?: Array<{
+      id?: unknown;
+      published_version_id?: unknown;
+      kind?: unknown;
+      client_id?: unknown;
+      is_default?: unknown;
+    }>;
+  };
+  if (!presets || typeof presets.source_tenant_id !== 'string' || !Array.isArray(presets.flows)) {
+    throw new AdminApiError('invalid_response', 200);
+  }
+  const flows = ['login', 'registration'].map((kind) => {
+    const defaults = presets.flows!.filter(
+      (flow) => flow.client_id === null && flow.kind === kind && flow.is_default === 1
+    );
+    if (
+      defaults.length !== 1 ||
+      typeof defaults[0].id !== 'string' ||
+      typeof defaults[0].published_version_id !== 'string'
+    ) {
+      throw new AdminApiError('config', 200, 'missing_tenant_flow_default');
+    }
+    return { flow_id: defaults[0].id, version_id: defaults[0].published_version_id, default: true };
+  });
   const { status, body } = await callMachineApi(
     config,
     deps,
@@ -297,6 +362,13 @@ export async function createTenant(config: Config, deps: Deps, tenantId: string)
         name: tenantDisplayName(tenantId),
         isolation_policy: 'shared_pool',
         description: TENANT_DESCRIPTION,
+        service_flows: {
+          mode: 'copy',
+          source_tenant_id: presets.source_tenant_id,
+          read_only: false,
+          clients: [],
+          flows,
+        },
       },
     },
     REQUIRED_SCOPES,

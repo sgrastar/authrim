@@ -166,6 +166,7 @@ export async function loadMappingBindingBySetId(
       fieldMappingVersionId: input.versionId,
       partnerEntityId: input.clientId,
       clientId: input.clientId,
+      resolveCanonicalCatalog: true,
       // A set the platform owns names its catalog entries by either ID (the control plane accepts
       // both); the tenant's own sets, and every other protocol, are read as they are stored.
       normalizeCatalogEntryIds:

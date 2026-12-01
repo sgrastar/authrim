@@ -199,6 +199,13 @@ function readString(value: unknown): string | null {
 /** The start or resume answer, as the driver keeps and draws it; null when it is malformed. */
 export function readFlowStartAnswer(json: unknown): LiteFlowView | null {
 	if (!isRecord(json) || !isRecord(json.interaction) || !isRecord(json.contract)) return null;
+	const context = json.contract.protocol_context;
+	if (
+		isRecord(context) &&
+		isRecord(context.request) &&
+		context.request.target_type === 'oidc_client'
+	)
+		return null;
 	const interactionId = readString(json.interaction.id);
 	const contractHash = readString(json.contract_hash);
 	const signature = readString(json.signature);
@@ -249,9 +256,6 @@ function failure(answer: { status: number; json: unknown }): LiteFlowFailure {
 
 /** The target of a new Flow, as the SPA builds it (`getRuntimeTarget`). */
 function runtimeTarget(target: LiteLoginTarget): Record<string, unknown> {
-	if (target.clientId) {
-		return { target_type: 'oidc_client', target_id: target.clientId, client_id: target.clientId };
-	}
 	if (target.samlSpEntityId) {
 		return {
 			target_type: 'saml_sp',

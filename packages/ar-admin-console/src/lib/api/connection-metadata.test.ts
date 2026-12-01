@@ -60,6 +60,8 @@ describe('single connection metadata HTTP client', () => {
 			config: {}
 		};
 		const fetcher = vi.fn(async (_url: string, init: RequestInit = {}) => {
+			if (_url.endsWith('/api/admin/me/step-up/requirements'))
+				return Response.json({ second_factor_registered: true });
 			if (init.method === 'PUT')
 				return Response.json(
 					{
@@ -97,7 +99,7 @@ describe('single connection metadata HTTP client', () => {
 				level: 'L2',
 				factors: ['passkey', 'second_factor']
 			});
-			expect(fetcher).toHaveBeenCalledTimes(3);
+			expect(fetcher).toHaveBeenCalledTimes(4);
 		} finally {
 			unregister();
 		}

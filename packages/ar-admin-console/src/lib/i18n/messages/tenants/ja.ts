@@ -2,6 +2,22 @@
  * プラットフォーム → テナント → テナント一覧（`pages/tenants`）の文言。
  */
 export const jaTenants = {
+	'tn.flows.rpName': 'コピー先のRP名',
+	'tn.flows.redirectUris': 'コピー先のredirect URI（1行に1件）',
+	'tn.flows.rpHint':
+		'client IDは新規発行し、元のURI・鍵・認証情報はコピーしません。RPは無効で作成します。個別の接続設定を確認し、既存の手順で有効化してください。',
+	'tn.flows.lockCopies': 'コピーしたフローを変更不可にする（解除はプラットフォーム管理者のみ）',
+	'tn.flows.title': 'サービスフロー',
+	'tn.flows.none': '作成しない',
+	'tn.flows.copy': '既存のサービスフローをコピーして作成',
+	'tn.flows.source': 'コピー元テナント',
+	'tn.flows.hint':
+		'公開済みのフローを複数選択できます。種類ごとに既定の1つを割り当てます。画面や同意文書などの参照先もコピーします。',
+	'tn.flows.failed': 'サービスフローを読み込めませんでした。',
+	'tn.flows.empty': 'コピーできる公開済みフローがありません。',
+	'tn.flows.default': '{kind} の既定フロー',
+	'tn.flows.readOnly': '（変更不可）',
+	'tn.flows.required': 'フローを1〜20件選び、種類ごとに既定フローを指定してください。',
 	'tn.create': 'テナントを作成',
 	'tn.advanced': '詳細設定',
 	'tn.default': '既定',

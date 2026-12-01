@@ -170,5 +170,16 @@ export const deUsers: Record<keyof typeof jaUsers, string> = {
 		'Der Benutzer kann nicht gelöscht werden, solange eine Aufbewahrungspflicht besteht.',
 	'usr.error.forbidden': 'Sie haben keine Berechtigung für diese Aktion.',
 	'usr.error.notFound': 'Der Benutzer wurde nicht gefunden.',
-	'usr.error.generic': 'Die Aktion konnte nicht ausgeführt werden. Bitte versuchen Sie es erneut.'
+	'usr.error.generic': 'Die Aktion konnte nicht ausgeführt werden. Bitte versuchen Sie es erneut.',
+	'usr.d.edit.schemaFailed':
+		'Das Attributschema konnte nicht geladen werden. Bitte erneut versuchen.',
+	'usr.d.edit.invalidValue': 'Geben Sie einen Wert ein, der den Schemaregeln entspricht.',
+	'usr.d.edit.required': 'Dieses Feld ist erforderlich.',
+	'usr.d.edit.true': 'Ja',
+	'usr.d.edit.false': 'Nein',
+	'usr.d.edit.addValue': 'Wert hinzufügen',
+	'usr.d.edit.removeValue': 'Wert {index} von {name} entfernen',
+	'usr.d.edit.noFields': 'Es ist kein bearbeitbares Attributschema eingerichtet.',
+	'usr.d.edit.emailNotice':
+		'Eine geänderte E-Mail-Adresse ist zunächst unbestätigt. Beim Ersetzen einer bestehenden Adresse werden auch die Anmeldesitzungen beendet.'
 };

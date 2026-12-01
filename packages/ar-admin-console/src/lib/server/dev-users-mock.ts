@@ -79,17 +79,17 @@ export async function answerUserMock(
 				}
 			};
 		}
+		if (segments.length === 2 && sub === 'profile' && method === 'GET') {
+			return { status: 200, body: await users.profile(id) };
+		}
 		if (segments.length === 1 && method === 'PUT') {
-			const change: Record<string, string> = {};
-			for (const key of [
-				'name',
-				'given_name',
-				'family_name',
-				'preferred_username',
-				'phone_number'
-			]) {
-				if (typeof body[key] === 'string') change[key] = body[key] as string;
-			}
+			const profile = await users.profile(id);
+			const editable = new Set(
+				profile.fields.filter((field) => !field.read_only).map((field) => field.field_key)
+			);
+			const change = Object.fromEntries(
+				Object.entries(body).filter(([key]) => editable.has(key))
+			) as Parameters<AdminUsersClient['update']>[1];
 			return { status: 200, body: { user: await users.update(id, change) } };
 		}
 		if (segments.length === 1 && method === 'DELETE') {

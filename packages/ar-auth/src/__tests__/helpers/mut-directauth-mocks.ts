@@ -23,6 +23,7 @@ const mocks = vi.hoisted(() => {
     getSessionRpc: vi.fn(),
   };
   const coreAdapter = {
+    query: vi.fn(async () => []),
     execute: vi.fn(),
     queryOne: vi.fn(),
   };

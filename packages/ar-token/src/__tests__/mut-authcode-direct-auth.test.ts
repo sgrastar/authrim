@@ -16,7 +16,7 @@ import {
 } from './helpers/mut-authcode-harness';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { createAuthCodeData, createPublicClient } from './helpers/fixtures';
-import type { MockEnv } from './helpers/mocks';
+import { createMockD1, type MockEnv } from './helpers/mocks';
 import * as flowPolicy from '@authrim/ar-lib-core/services/direct-auth-flow-policy';
 
 let env: MockEnv;
@@ -50,13 +50,17 @@ async function useArtifact(
   const consumeChallengeRpc = vi.fn().mockResolvedValue({
     challenge: await pkceChallenge(challengeFor),
     userId: 'user-001',
-    metadata,
+    metadata: { flow_final_artifact: true, flow_session_id: 'flow-session', ...metadata },
   });
   mocks.getChallengeStoreByChallengeId.mockResolvedValue({ consumeChallengeRpc });
   return consumeChallengeRpc;
 }
 
-const bound = { client_id: client.client_id, channel: 'browser' };
+const bound = {
+  client_id: client.client_id,
+  channel: 'browser',
+  runtime_interaction_id: 'direct-flow',
+};
 
 it('does not let the authorization_code grant bypass Direct Auth artifact policy', async () => {
   const store = useCodeStore(env, createAuthCodeData({ redirectUri: DIRECT_AUTH_REDIRECT_URI }));
@@ -82,6 +86,24 @@ it('does not let the authorization_code grant bypass Direct Auth artifact policy
 });
 
 describe('service Flow enforcement', () => {
+  it('refuses token issuance for an RP without its own service definition', async () => {
+    env.TDB_TEST_CORE = createMockD1();
+    await useArtifact({ ...bound, method: 'email_code' });
+    const result = await postToken(env, finishBody(), { DPoP: 'dpop-proof' });
+    expectOAuthError(
+      result,
+      403,
+      'access_denied',
+      'The service Flow does not allow this authentication method'
+    );
+    expect(mocks.createAccessToken).not.toHaveBeenCalled();
+  });
+  it('refuses an unconsumed native proof even after another credential completed the Flow', async () => {
+    await useArtifact({ ...bound, flow_final_artifact: false });
+    const result = await postToken(env, finishBody(), { DPoP: 'dpop-proof' });
+    expect(result.response.status).toBe(403);
+    expect(mocks.createAccessToken).not.toHaveBeenCalled();
+  });
   it('refuses token issuance when the artifact method is not permitted', async () => {
     await useArtifact({ ...bound, method: 'email_code', runtime_interaction_id: 'int-a' });
     const policy = vi.spyOn(flowPolicy, 'directAuthFlowAllowsMethod').mockResolvedValueOnce(false);
@@ -98,7 +120,8 @@ describe('service Flow enforcement', () => {
         expect.anything(),
         expect.any(String),
         client.client_id,
-        expect.objectContaining({ method: 'email_code', runtime_interaction_id: 'int-a' })
+        expect.objectContaining({ method: 'email_code', runtime_interaction_id: 'int-a' }),
+        { requireCompleted: true, completedSession: { id: 'flow-session', userId: 'user-001' } }
       );
       expect(mocks.createAccessToken).not.toHaveBeenCalled();
     } finally {

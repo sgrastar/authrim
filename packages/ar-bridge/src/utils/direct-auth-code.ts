@@ -71,7 +71,7 @@ export async function generateAuthCode(
     type: 'direct_auth_code',
     challenge: codeChallenge,
     ttl: 60,
-    metadata: { ...metadata, channel: 'browser', created_at: Date.now() },
+    metadata: { ...metadata, code_data: request, channel: 'browser', created_at: Date.now() },
   });
   return code;
 }

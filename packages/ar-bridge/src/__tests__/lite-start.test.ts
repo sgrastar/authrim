@@ -5,11 +5,18 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Env } from '@authrim/ar-lib-core';
 
-const reads = vi.hoisted(() => ({ cached: vi.fn(), current: vi.fn() }));
+const reads = vi.hoisted(() => ({
+  cached: vi.fn(),
+  current: vi.fn(),
+  core: vi.fn(),
+  refs: vi.fn(),
+}));
 vi.mock('@authrim/ar-lib-core', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@authrim/ar-lib-core')>()),
   readLiteModeState: reads.cached,
   readLiteModeAuthoritative: reads.current,
+  resolveAuthCorePersistenceAdapterFromEnv: reads.core,
+  loadInteractionFlowProfileRefs: reads.refs,
 }));
 
 import {
@@ -21,11 +28,30 @@ import {
 const env = {} as Env;
 
 beforeEach(() => {
+  reads.core.mockReset().mockResolvedValue({});
+  reads.refs.mockReset();
   reads.cached.mockReset();
   reads.current.mockReset();
 });
 
 describe('externalSignInMayCreateAccount', () => {
+  it.each([
+    ['login', true, false],
+    ['registration', true, true],
+    ['registration', false, false],
+  ])(
+    'gates %s account creation with live=%s for both RP-bound and standalone Login UI',
+    async (flowKind, live, allowed) => {
+      for (const clientId of ['rp', null]) {
+        reads.refs.mockResolvedValue({ clientId, flowKind, live });
+        expect(
+          await externalSignInMayCreateAccount(env, 't', liteExternalFlowId(), 'interaction')
+        ).toBe(allowed);
+      }
+      expect(reads.current).not.toHaveBeenCalled();
+    }
+  );
+
   it('lets a sign-in begun at a lite start create one without reading the mode', async () => {
     await expect(externalSignInMayCreateAccount(env, 't', liteExternalFlowId())).resolves.toBe(
       true

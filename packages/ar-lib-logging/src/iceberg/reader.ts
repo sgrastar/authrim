@@ -344,7 +344,12 @@ async function readPage(
     position: cursor?.position ?? { manifest: 0, entry: 0, row: 0 },
     filter: providerFilter,
     dataManifestsAddedFrom: options.dataManifestsAddedFrom,
+    // Live Pipeline manifests can advertise logical bounds that omit rows present in their
+    // Parquet file (including long event IDs). They cannot prove that a scoped row is absent.
+    // Keep provider partition/commit pruning, read budgets, and the exact row predicates below.
+    // Our scheduled writer owns its metrics, so that profile retains logical-bound pruning.
     mayMatch: (entry) =>
+      profile.mode === 'pipeline' ||
       manifestMayMatch(entry, options, Boolean(options.visitRow), profile.fieldIds),
   });
   if (!selected.data)

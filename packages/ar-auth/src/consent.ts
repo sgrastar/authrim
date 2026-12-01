@@ -186,11 +186,16 @@ async function createConsentConfirmationChallenge(
   /** The user's consent withdrawal generation for the client when the consent was approved. */
   consentGeneration: number,
   /** The claim names the information release was approved for (information-release-consent.ts). */
-  releaseApproval: string[]
+  releaseApproval: string[],
+  sourceChallengeId?: string
 ): Promise<{ id: string; browserBinding: string }> {
   const confirmationId = crypto.randomUUID();
   const browserBinding = generateSecureRandomString(32);
-  const confirmationStore = await getChallengeStoreByChallengeId(c.env, confirmationId, tenantId);
+  const confirmationStore = (await getChallengeStoreByChallengeId(
+    c.env,
+    confirmationId,
+    tenantId
+  )) as AuthChallengeStoreRpc;
   await confirmationStore.storeChallengeRpc({
     id: confirmationId,
     tenantId,
@@ -200,6 +205,7 @@ async function createConsentConfirmationChallenge(
     ttl: 60,
     metadata: {
       purpose: 'authorize_consent_confirmation',
+      ...(sourceChallengeId ? { source_challenge_id: sourceChallengeId } : {}),
       sessionId,
       browserBinding,
       authorization_request: authorizationRequest,
@@ -249,11 +255,11 @@ export async function consentGetHandler(c: Context<{ Bindings: Env }>) {
 
     // Retrieve consent challenge from ChallengeStore (RPC)
     // Use challengeId-based sharding
-    const challengeStore = await getChallengeStoreByChallengeId(
+    const challengeStore = (await getChallengeStoreByChallengeId(
       c.env,
       challenge_id,
       getTenantIdFromContext(c)
-    );
+    )) as AuthChallengeStoreRpc;
 
     const challengeData = await challengeStore.getChallengeRpc(challenge_id);
 
@@ -704,6 +710,9 @@ export async function consentPostHandler(c: Context<{ Bindings: Env }>) {
   // The lite Login UI's server sends a form post itself (its relay page): it asks for the data.
   if (c.req.header('X-Authrim-Relay') === 'structured') answerFormPostAsData(c);
   const log = getLogger(c).module('CONSENT');
+  // Only an approval consumed by this request may be restored after a storage failure.
+  // Keep its original deadline and session binding; never restore a completed approval.
+  let retryableApproval: (SessionBoundConsentChallenge & { id: string }) | undefined;
 
   try {
     const contentType = c.req.header('Content-Type') || '';
@@ -753,11 +762,11 @@ export async function consentPostHandler(c: Context<{ Bindings: Env }>) {
     // Verify the current browser session before consuming the bearer challenge. The challenge is
     // routing state, not proof that the stored user approved this operation.
     // Use challengeId-based sharding - must match the shard used during challenge creation
-    const challengeStore = await getChallengeStoreByChallengeId(
+    const challengeStore = (await getChallengeStoreByChallengeId(
       c.env,
       challenge_id,
       getTenantIdFromContext(c)
-    );
+    )) as AuthChallengeStoreRpc;
 
     const pendingChallenge = (await challengeStore.getChallengeRpc(
       challenge_id
@@ -855,12 +864,12 @@ export async function consentPostHandler(c: Context<{ Bindings: Env }>) {
     };
 
     try {
-      consumedChallengeData = (await challengeStore.consumeChallengeRpc({
+      consumedChallengeData = await challengeStore.consumeChallengeRpc({
         id: challenge_id,
         tenantId: getTenantIdFromContext(c),
         type: 'consent',
         challenge: challenge_id,
-      })) as { userId: string; metadata?: ConsentChallengeMetadata };
+      });
     } catch {
       return c.json(
         {
@@ -873,6 +882,7 @@ export async function consentPostHandler(c: Context<{ Bindings: Env }>) {
 
     const metadata = consumedChallengeData.metadata || {};
     const userId = consumedChallengeData.userId;
+    if (approved) retryableApproval = { ...pendingChallenge, id: challenge_id };
 
     // If denied, return the error redirect for the Login UI to follow
     // User cancellation uses cancel_uri (Authrim Extension) if available
@@ -1284,7 +1294,10 @@ export async function consentPostHandler(c: Context<{ Bindings: Env }>) {
       authorizationRequest,
       authorizationMetadata.confirmed_reauth,
       consentGeneration,
-      releaseAnswer.approval
+      releaseAnswer.approval,
+      typeof authorizationMetadata.source_challenge_id === 'string'
+        ? authorizationMetadata.source_challenge_id
+        : undefined
     );
     const redirectUrl = buildAuthorizeContinuationUrl(
       authorizationMetadata,
@@ -1302,8 +1315,37 @@ export async function consentPostHandler(c: Context<{ Bindings: Env }>) {
         c.env
       )}; Secure; Max-Age=120`
     );
+    retryableApproval = undefined;
     return response;
   } catch (error) {
+    if (retryableApproval && Number.isSafeInteger(retryableApproval.expiresAt)) {
+      const remaining = Number(retryableApproval.expiresAt) - Date.now();
+      if (remaining > 0) {
+        try {
+          const store = (await getChallengeStoreByChallengeId(
+            c.env,
+            retryableApproval.id,
+            getTenantIdFromContext(c)
+          )) as AuthChallengeStoreRpc;
+          await store.storeChallengeRpc({
+            id: retryableApproval.id,
+            tenantId: getTenantIdFromContext(c),
+            type: 'consent',
+            userId: retryableApproval.userId,
+            challenge: retryableApproval.id,
+            ttl: Math.ceil(remaining / 1000),
+            notAfterMs: retryableApproval.expiresAt,
+            metadata: { ...retryableApproval.metadata },
+          });
+        } catch (restoreError) {
+          log.error(
+            'Failed to restore consent after storage failure',
+            { action: 'restore_consent' },
+            restoreError as Error
+          );
+        }
+      }
+    }
     // The screen's items are rebuilt on submit; unreadable account records are a temporary outage,
     // not a failed submission, and nothing was recorded.
     if (error instanceof StatementConsentAccountReadError) {

@@ -196,6 +196,74 @@ describe('withStepUp asks before a step-up', () => {
 		}
 	});
 
+	it.each(['refusal', 'named operation'])(
+		'checks registration before any L2 passkey (%s)',
+		async (path) => {
+			const { asked, prompt } = answering(true);
+			const requirements = { ...requirementsOf('L2'), second_factor_registered: false };
+			const flow = { ...steps(), requirements: vi.fn().mockResolvedValue(requirements), prompt };
+			const operation = vi.fn().mockRejectedValue(l2(['passkey', 'second_factor']));
+			await expect(
+				withStepUp(
+					operation,
+					flow,
+					path === 'named operation' ? { operation: 'webhook.destination.update' } : {}
+				)
+			).rejects.toBeInstanceOf(StepUpCancelledError);
+			expect(asked).toEqual([
+				{ level: 'L2', factors: ['passkey', 'second_factor'], blocked: 'second_factor_missing' }
+			]);
+			expect(flow.reauthenticate).not.toHaveBeenCalled();
+			expect(flow.verifySecondFactor).not.toHaveBeenCalled();
+			expect(flow.issueReceipt).not.toHaveBeenCalled();
+			expect(operation).toHaveBeenCalledTimes(path === 'named operation' ? 0 : 1);
+		}
+	);
+
+	it('releases a blocked L2 operation while its registration guidance remains open', async () => {
+		let close: ((answer: boolean) => void) | undefined;
+		const prompt = vi.fn(
+			() =>
+				new Promise<boolean>((resolve) => {
+					close = resolve;
+				})
+		);
+		const flow = {
+			...steps(),
+			requirements: vi
+				.fn()
+				.mockResolvedValue({ ...requirementsOf('L2'), second_factor_registered: false }),
+			prompt
+		};
+		const operation = vi.fn().mockRejectedValue(l2(['second_factor']));
+		await expect(withStepUp(operation, flow)).rejects.toMatchObject({
+			blocked: 'second_factor_missing'
+		});
+		expect(prompt).toHaveBeenCalledWith(
+			expect.objectContaining({ blocked: 'second_factor_missing' })
+		);
+		expect(flow.verifySecondFactor).not.toHaveBeenCalled();
+		expect(flow.issueReceipt).not.toHaveBeenCalled();
+		expect(operation).toHaveBeenCalledOnce();
+		close?.(true);
+		expect(operation).toHaveBeenCalledOnce();
+	});
+
+	it('does not start L2 verification when registration cannot be checked', async () => {
+		const { asked, prompt } = answering(true);
+		const flow = {
+			...steps(),
+			requirements: vi.fn().mockRejectedValue(new Error('offline')),
+			prompt
+		};
+		const operation = vi.fn().mockRejectedValue(l2(['passkey', 'second_factor']));
+		await expect(withStepUp(operation, flow)).rejects.toBeInstanceOf(StepUpCancelledError);
+		expect(asked[0]?.blocked).toBe('second_factor_unavailable');
+		expect(flow.reauthenticate).not.toHaveBeenCalled();
+		expect(flow.issueReceipt).not.toHaveBeenCalled();
+		expect(operation).toHaveBeenCalledOnce();
+	});
+
 	it('names L1 and the passkey on a fresh-auth refusal, and runs nothing when declined', async () => {
 		const { asked, prompt } = answering(false);
 		const flow = { ...steps(), prompt };
@@ -285,7 +353,7 @@ describe('withStepUp asks before a step-up', () => {
 		}
 	});
 
-	it('falls back to the refusal when the requirements could not be loaded', async () => {
+	it('stops before L2 when the registration check remains unavailable after the refusal', async () => {
 		const { asked, prompt } = answering(true);
 		const flow = {
 			...steps(),
@@ -298,8 +366,11 @@ describe('withStepUp asks before a step-up', () => {
 			.mockResolvedValueOnce('done');
 		await expect(
 			withStepUp(operation, flow, { operation: 'webhook.destination.update' })
-		).resolves.toBe('done');
-		expect(asked).toEqual([{ level: 'L2', factors: ['passkey'] }]);
+		).rejects.toBeInstanceOf(StepUpCancelledError);
+		expect(asked).toEqual([
+			{ level: 'L2', factors: ['passkey'], blocked: 'second_factor_unavailable' }
+		]);
+		expect(flow.reauthenticate).not.toHaveBeenCalled();
 	});
 
 	it('asks again when the checks made beforehand went stale before the operation', async () => {

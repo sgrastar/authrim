@@ -1,3 +1,4 @@
+import { normalizeWebAuthnRelatedOrigins } from '@authrim/ar-lib-core/utils/webauthn-related-origins';
 import { metadataInput } from './metadata-draft';
 import { publicKeyInput } from './public-client-keys';
 import type { ClientCreationClient, CreateClientInput } from '#lib/api/clients.js';
@@ -22,6 +23,7 @@ import {
 	entityIdProblem,
 	httpsUrlProblem,
 	redirectUriProblem,
+	rpRelatedOriginsReady,
 	type Answers,
 	type OpForm,
 	type IdpForm,
@@ -61,6 +63,7 @@ export interface LiveConnectionCreation {
 }
 
 export function rpRedirectsReady(form: RpForm): boolean {
+	if (!rpRelatedOriginsReady(form)) return false;
 	if (form.skipped) return true;
 	return (
 		new Set(form.redirectUris.map((uri) => uri.trim())).size === form.redirectUris.length &&
@@ -88,6 +91,9 @@ export function rpCreateInput(form: RpForm): CreateClientInput {
 	}
 	return {
 		enabled: false,
+		...(form.relatedOriginsEnabled
+			? { webauthn_related_origins: normalizeWebAuthnRelatedOrigins(form.relatedOrigins) }
+			: {}),
 		client_name: form.name.trim(),
 		// The Admin API accepts SPA separately from native redirect and browser policies.
 		application_type: form.appType,

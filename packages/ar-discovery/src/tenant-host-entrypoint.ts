@@ -9,7 +9,14 @@
  * lookup fails, so the Router never caches an outage as "no tenant".
  */
 import { WorkerEntrypoint } from 'cloudflare:workers';
-import { resolveVanityHostTenantId, type Env } from '@authrim/ar-lib-core';
+import {
+  resolveVanityHostTenantId,
+  resolveAuthCorePersistenceAdapterFromEnv,
+  isRegisteredClientOrigin,
+  isValidTenantIdentifier,
+  isWebOrigin,
+  type Env,
+} from '@authrim/ar-lib-core';
 
 export interface TenantHostRpcProps {
   caller: string;
@@ -31,7 +38,7 @@ const HOST_PATTERN =
   /^(?=[^:]{1,253}(?::|$))[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*(?::\d{1,5})?$/iu;
 
 export class TenantHostEntrypoint extends WorkerEntrypoint<Env, TenantHostRpcProps> {
-  async resolveTenantForHost(host: string): Promise<TenantHostResolution> {
+  #authorize() {
     const props = this.ctx.props;
     if (
       props?.caller !== 'ar-router' ||
@@ -41,6 +48,24 @@ export class TenantHostEntrypoint extends WorkerEntrypoint<Env, TenantHostRpcPro
     ) {
       throw new Error('tenant_host_rpc_caller_unauthorized');
     }
+  }
+  async isRegisteredClientOrigin(tenantId: string, origin: string): Promise<boolean> {
+    this.#authorize();
+    if (
+      typeof tenantId !== 'string' ||
+      !isValidTenantIdentifier(tenantId) ||
+      typeof origin !== 'string' ||
+      !isWebOrigin(origin)
+    )
+      return false;
+    const adapter = await resolveAuthCorePersistenceAdapterFromEnv(this.env, 'client-origin', {
+      tenantId,
+      sideEffects: 'none',
+    });
+    return isRegisteredClientOrigin(adapter, tenantId, origin);
+  }
+  async resolveTenantForHost(host: string): Promise<TenantHostResolution> {
+    this.#authorize();
     if (typeof host !== 'string' || host.length > 260 || !HOST_PATTERN.test(host)) {
       return { tenantId: null };
     }

@@ -233,12 +233,31 @@ async function postInteractionAction<T>(
 }
 
 export const flowRuntimeAPI = {
-	start(input: FlowRuntimeStartRequest & { saml_login_nonce?: string }) {
-		return withFlowRuntimeResult(() =>
+	async start(
+		input: FlowRuntimeStartRequest & { saml_login_nonce?: string }
+	): Promise<FlowRuntimeApiResult<FlowRuntimeStartResponse>> {
+		const result = await withFlowRuntimeResult(() =>
 			createFlowRuntimeClient().start(input, {
 				headers: Object.fromEntries(buildDiagnosticHeaders().entries())
 			})
 		);
+		// An old or manually supplied RP Direct Auth interaction must not become a Login UI Flow
+		// merely because its signed resume pointer was opened on this page.
+		const request = result.data?.contract?.protocol_context?.request;
+		if (
+			request &&
+			typeof request === 'object' &&
+			'target_type' in request &&
+			request.target_type === 'oidc_client'
+		) {
+			return {
+				error: {
+					error: 'flow_target_mismatch',
+					error_description: 'Restart authentication through the configured Login UI Flow.'
+				}
+			};
+		}
+		return result;
 	},
 
 	submit(interactionId: string, input: FlowRuntimeSubmitRequest) {

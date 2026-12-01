@@ -49,6 +49,7 @@
 	} from '#lib/api/flow-runtime.js';
 	import {
 		MAX_RUNTIME_AUTO_ADVANCE_STEPS,
+		loginUiFlowAvailable,
 		runtimeAutoSubmitHandle,
 		shouldRenderRuntimeStep,
 		runtimeStepWaitsForSignIn,
@@ -842,13 +843,6 @@
 	}
 
 	function getRuntimeTarget() {
-		if (clientInfo?.client_id) {
-			return {
-				target_type: 'oidc_client' as const,
-				target_id: clientInfo.client_id,
-				client_id: clientInfo.client_id
-			};
-		}
 		if (samlSpEntityId) {
 			return {
 				target_type: 'saml_sp' as const,
@@ -2478,7 +2472,10 @@
 				runtimeVisible: Boolean(activeTurnstileTarget)
 			}}
 			{showTurnstileFor}
-			signupHref={loginUIPageStore.authSwitchLinkEnabled ? signupHref : null}
+			signupHref={loginUIPageStore.authSwitchLinkEnabled &&
+			loginUiFlowAvailable(runtimeFlow, 'registration')
+				? signupHref
+				: null}
 			cancel={{ available: runtimeCancelAvailable, loading: cancelLoading }}
 			onCancel={handleRuntimeCancel}
 			bind:email

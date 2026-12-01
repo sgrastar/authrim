@@ -32,6 +32,7 @@ import {
   nodeVersionSatisfiesEngine,
   reconcileWorkerCronTriggers,
   resolveExistingWorkerComponents,
+  resolveWorkerDeploymentScope,
   resolveMissingUiWorkerBindingTargets,
   updateLockWithDeployments,
   type DeployOptions,
@@ -3478,6 +3479,31 @@ describe('reconcileWorkerCronTriggers', () => {
     ).rejects.toThrow('worker_cron_reconciliation_failed:ar-management');
     expect(readWorkerCronTriggers).toHaveBeenCalledTimes(5);
     expect(vi.mocked(execa)).toHaveBeenCalledOnce();
+  });
+});
+
+describe('resolveWorkerDeploymentScope', () => {
+  it.each(['pipeline', 'scheduled'])(
+    'checks existing Control for %s archive dependencies',
+    (mode) => {
+      const rootDir = createTempRoot();
+      createWorkerPackage(rootDir, 'ar-lib-core', '1.0.0');
+      writeFileSync(
+        join(rootDir, 'packages/ar-lib-core/wrangler.toml'),
+        `[env.test.vars]\nAUTHRIM_LOG_ARCHIVE_MODE = "${mode}"\n`
+      );
+      const scope = resolveWorkerDeploymentScope({ rootDir, env: 'test' }, ['ar-discovery']);
+      expect(scope).toEqual(expect.arrayContaining(['ar-discovery', 'ar-lib-core', 'ar-control']));
+      expect(scope).toHaveLength(3);
+    }
+  );
+
+  it('retains the static dependency scope without generated archive configuration', () => {
+    const scope = resolveWorkerDeploymentScope({ rootDir: createTempRoot(), env: 'test' }, [
+      'ar-discovery',
+    ]);
+    expect(scope).toEqual(expect.arrayContaining(['ar-discovery', 'ar-lib-core']));
+    expect(scope).toHaveLength(2);
   });
 });
 

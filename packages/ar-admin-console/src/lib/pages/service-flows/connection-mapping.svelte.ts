@@ -1,3 +1,4 @@
+import { SvelteSet } from 'svelte/reactivity';
 import type {
 	IdentityMappingClient,
 	MappingSetSummary,
@@ -79,6 +80,8 @@ export class ConnectionMappingState {
 	readonlyReason = $state(false);
 	impact = $state<{ count: number; incomplete: boolean; connections: string[] } | null>(null);
 	stage = $state('');
+	/** A preparation/preview failure changed nothing; retain its reason alongside the draft. */
+	saveError = $state<{ kind: 'prepare' | 'preview'; description: string } | null>(null);
 	newKey = $state('');
 	/** The output source picked before any mapping exists: a new mapping starts with it. */
 	chosenProfileId = $state('');
@@ -220,6 +223,7 @@ export class ConnectionMappingState {
 	}
 
 	async select(id: string) {
+		this.saveError = null;
 		this.chosenProfileId = '';
 		this.copied = false;
 		this.checkGeneration++;
@@ -288,6 +292,20 @@ export class ConnectionMappingState {
 		const chosen =
 			usable.find((catalog) => catalog.catalogKey === DEFAULT_CATALOG_KEY) ?? usable[0];
 		return chosen?.versionId ?? '';
+	}
+
+	/** Attribute keys of this mapping's schema; null when no schema was available to check. */
+	get sourceAttributeNames(): ReadonlySet<string> | null {
+		const versionId = this.form.value.catalogVersionId || this.defaultCatalogVersionId();
+		if (!versionId) return null;
+		const catalog = this.catalogs.find((item) => item.versionId === versionId);
+		return catalog
+			? new SvelteSet(
+					catalog.entries
+						.filter((entry) => entry.namespace.startsWith('authrim.'))
+						.map((entry) => entry.path)
+				)
+			: null;
 	}
 
 	create() {
@@ -383,7 +401,9 @@ export class ConnectionMappingState {
 			await this.bind(this.detail);
 			return;
 		}
+		this.saveError = null;
 		this.phase = 'saving';
+		let prepared = false;
 		try {
 			const content = compileMappingSet(
 				copyValue(this.base),
@@ -405,12 +425,16 @@ export class ConnectionMappingState {
 				setId: this.selected,
 				version: this.detail?.etag ?? this.detail?.content_version ?? ''
 			};
+			prepared = true;
 			const preview = await this.resources.client.previewSave(
 				this.resources.tenantId,
 				this.pending.request,
 				this.selected ? { setId: this.selected, version: this.pending.version } : undefined
 			);
 			if (!preview.valid) {
+				this.saveError = { kind: 'preview', description: preview.error_description ?? '' };
+				// Preview does not write a version. A corrected draft starts a fresh attempt.
+				this.pending = null;
 				this.stage = preview.stage_failed ?? 'validate';
 				this.phase = 'stage_failed';
 				return;
@@ -425,7 +449,12 @@ export class ConnectionMappingState {
 			}
 			await this.write();
 		} catch (error) {
-			// Only the preview throws here, and it changes nothing: the form stays as it is.
+			// Preparation and preview change nothing: preserve the form and a safe failure reason.
+			if (!prepared && error instanceof Error) {
+				this.saveError = { kind: 'prepare', description: error.message };
+			} else if (error instanceof ApiError && error.status >= 400 && error.status < 500) {
+				this.saveError = { kind: 'preview', description: error.message };
+			}
 			this.phase =
 				error instanceof ReleasePausedError
 					? 'paused'

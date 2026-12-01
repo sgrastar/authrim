@@ -43,7 +43,19 @@ const json = (body: unknown, status = 200) =>
 	new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
 
 describe('the lite Flow driver on a page view', () => {
-	it('starts a sign-in Flow for the client of the authorization request, with the public origin', async () => {
+	it('refuses an RP Direct Auth contract instead of rendering it as Login UI', () => {
+		expect(
+			readFlowStartAnswer({
+				...startAnswer(step({ id: 'rp-step' })),
+				contract: {
+					ui: { steps: [] },
+					protocol_context: { request: { target_type: 'oidc_client' } }
+				}
+			})
+		).toBeNull();
+	});
+
+	it('starts the Login UI tenant Flow while preserving the RP authorization challenge and public origin', async () => {
 		const current = step({ id: 's1' });
 		const { backend, calls } = pageLoadBackend(() => json(startAnswer(current)));
 		const started = await startLiteLoginFlow(
@@ -67,9 +79,8 @@ describe('the lite Flow driver on a page view', () => {
 			flow_kind: 'login',
 			locale: 'ja',
 			authorization_challenge_id: 'ch-1',
-			target_type: 'oidc_client',
-			target_id: 'client-1',
-			client_id: 'client-1'
+			target_type: 'tenant',
+			target_id: null
 		});
 	});
 

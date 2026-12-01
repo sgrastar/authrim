@@ -49,6 +49,11 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
   });
   return {
     ...actual,
+    getClient: vi.fn(async (_env, _tenant, id: string) => ({
+      client_id: id,
+      application_type: 'web',
+    })),
+    isManagedLoginUiClient: vi.fn(async () => false),
     assertGuestCredentialAuthenticationAllowed: lifecycleGate,
     CanonicalRuntimeUserStore: class {
       async findById(userId: string) {
@@ -102,7 +107,13 @@ async function artifact(metadata: Record<string, unknown>, challenge?: string) {
   challengeStore.consumeChallengeRpc.mockResolvedValue({
     challenge: challenge ?? (await s256(VERIFIER)),
     userId: 'user_123',
-    metadata: { client_id: 'login-ui', channel: 'browser', method: 'passkey', ...metadata },
+    metadata: {
+      flow_final_artifact: true,
+      client_id: 'login-ui',
+      channel: 'browser',
+      method: 'passkey',
+      ...metadata,
+    },
   });
 }
 

@@ -344,11 +344,11 @@ describe('client authentication before the code is spent', () => {
 });
 
 describe('the requested resource', () => {
-  it('refuses a resource other than the grant’s before spending the code', async () => {
+  it('passes the target to the store, which rejects a mismatch before spending the code', async () => {
     const client = postClient();
     const data = createAuthCodeData();
     mocks.getClientCached.mockResolvedValue(client);
-    const store = useCodeStore(env, data);
+    const store = useCodeStore(env, new Error('invalid_grant: Resource mismatch'));
     const result = await postToken(env, codeRequest(client, data, { resource: 'svc://other-api' }));
     expectOAuthError(
       result,
@@ -356,7 +356,9 @@ describe('the requested resource', () => {
       'invalid_target',
       'Requested resource does not match the authorization grant'
     );
-    expect(store.consumeCodeRpc).not.toHaveBeenCalled();
+    expect(store.consumeCodeRpc).toHaveBeenCalledWith(
+      expect.objectContaining({ expectedResource: 'svc://other-api' })
+    );
   });
 
   it('refuses a resource and audience that disagree', async () => {
@@ -390,6 +392,22 @@ describe('the requested resource', () => {
       'No target resource is configured for this access token'
     );
     expect(store.consumeCodeRpc).not.toHaveBeenCalled();
+  });
+
+  it('accepts an explicitly authorized target when the client has no default resource', async () => {
+    const client = postClient({ default_resource: undefined });
+    const data = createAuthCodeData();
+    mocks.getClientCached.mockResolvedValue(client);
+    const store = useCodeStore(env, data);
+    const result = await postToken(
+      env,
+      codeRequest(client, data, { resource: 'https://issuer.example.com' })
+    );
+    expect(result.response.status).toBe(200);
+    expect(accessTokenClaims().aud).toBe('https://issuer.example.com');
+    expect(store.consumeCodeRpc).toHaveBeenCalledWith(
+      expect.objectContaining({ expectedResource: 'https://issuer.example.com' })
+    );
   });
 
   it('accepts the grant’s own resource repeated and binds the code to it', async () => {

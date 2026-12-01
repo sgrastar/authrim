@@ -8,7 +8,7 @@ import {
   createAuthContextFromHono,
   getLogger,
   loadInteractionFlowProfileRefs,
-  loadTenantRegistrationPolicy,
+  loadAssignedServiceFlowProfileRefs,
   resolveEffectiveSettings,
   type Env,
 } from '@authrim/ar-lib-core';
@@ -17,35 +17,51 @@ type AuthContext = Context<{ Bindings: Env }>;
 
 const INTERACTION_ID = /^[A-Za-z0-9_.:-]{1,128}$/u;
 
-/** Whether the interaction is a live one of a sign-in Flow that guides unregistered addresses. */
-export async function interactionGuidesUnregistered(
+/** A login never creates an account; its setting chooses an explicit guide or a private reply. */
+export async function unregisteredSignInBehavior(
   c: AuthContext,
   tenantId: string,
-  interactionId: string | undefined
-): Promise<boolean> {
-  if (!interactionId || !INTERACTION_ID.test(interactionId)) return false;
+  interactionId: string | undefined,
+  hasInvitation = false
+): Promise<'guide' | 'generic' | null> {
+  if (!interactionId || !INTERACTION_ID.test(interactionId)) return null;
   const refs = await loadInteractionFlowProfileRefs(
     createAuthContextFromHono(c, tenantId).coreAdapter,
     tenantId,
     interactionId
   );
-  return Boolean(
-    refs && refs.live && refs.flowKind === 'login' && refs.signIn.unregistered === 'guide'
-  );
+  if (!refs?.live || refs.flowKind !== 'login') return null;
+  if (!hasInvitation && refs.signIn.unregistered === 'guide') return 'guide';
+  // A Login UI login is not implicit registration either. Account creation belongs to the
+  // explicitly selected registration Flow, regardless of whether an RP request is present.
+  return 'generic';
 }
 
 /**
  * Whether the person can be pointed at a sign-up: the tenant has a published, enabled
- * tenant-level registration Flow, and shows the link between sign-in and sign-up
+ * registration Flow assigned to the same authentication surface, and shows the link between sign-in and sign-up
  * (`login-ui.auth_switch_link_enabled`). Any failure to tell is false.
  */
-export async function signUpAvailableForGuide(c: AuthContext, tenantId: string): Promise<boolean> {
+export async function signUpAvailableForGuide(
+  c: AuthContext,
+  tenantId: string,
+  interactionId: string | undefined
+): Promise<boolean> {
   try {
-    const policy = await loadTenantRegistrationPolicy(
-      createAuthContextFromHono(c, tenantId).coreAdapter,
-      tenantId
+    if (!interactionId) return false;
+    const db = createAuthContextFromHono(c, tenantId).coreAdapter;
+    const current = await loadInteractionFlowProfileRefs(db, tenantId, interactionId);
+    if (!current?.live || current.flowKind !== 'login') return false;
+    const registration = await loadAssignedServiceFlowProfileRefs(
+      db,
+      tenantId,
+      {
+        clientId: current.targetType === 'oidc_client' ? current.clientId : null,
+        samlSpId: current.targetType === 'saml_sp' ? current.samlSpId : null,
+      },
+      'registration'
     );
-    if (!policy) return false;
+    if (!registration) return false;
     const settings = await resolveEffectiveSettings(c.env, 'login-ui', { tenantId });
     return settings['login-ui.auth_switch_link_enabled'] === true;
   } catch (error) {

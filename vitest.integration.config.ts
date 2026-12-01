@@ -9,6 +9,8 @@ export default defineConfig({
     environment: 'node',
     setupFiles: ['./test/setup.ts'],
     include: [
+      'test/integration/admin-relogin-real-sql.test.ts',
+      'test/integration/oidc-consent-mapping-real-sql.test.ts',
       'test/integration/fapi-2-0.test.ts',
       'test/integration/login-ui-approval-routes-contract.test.ts',
       'test/integration/async-approval-account-session.test.ts',

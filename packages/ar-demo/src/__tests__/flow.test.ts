@@ -157,12 +157,18 @@ describe('a claim that never completes', () => {
 
     tick(1);
     upstream.on(K.create, () => json({}, 202));
-    upstream.on(K.provisioning, () => json({ status: 'running' }));
+    upstream.on(K.provisioning, (call) =>
+      json({
+        status: 'running',
+        tenant_id: new URL(call.url).pathname.split('/')[4],
+        operation_kind: 'create',
+      })
+    );
     expect(await (await poll()).json()).toEqual({ state: 'provisioning', stage: 'provisioning' });
     const calls = creates();
-    expect(calls).toHaveLength(2);
-    expect(JSON.parse(calls[1].body) as { id: string }).toMatchObject({ id: tenantId });
-    expect(calls[1].headers['idempotency-key']).toBe(tenantId);
+    expect(calls).toHaveLength(1);
+    expect(JSON.parse(calls[0].body) as { id: string }).toMatchObject({ id: tenantId });
+    expect(calls[0].headers['idempotency-key']).toBe(tenantId);
     expect(rowNow()).toMatchObject({ create_attempts: 2, state: 'provisioning' });
     expect(rowNow().create_accepted_at).not.toBeNull();
     expect(logs.some((l) => l.includes('create_reclaimed'))).toBe(true);
@@ -180,13 +186,16 @@ describe('a claim that never completes', () => {
     expect(creates()).toHaveLength(1);
     tick(CREATE_LEASE_SECONDS);
     upstream.on(K.create, () => json({}, 202));
-    upstream.on(K.provisioning, () => json({ status: 'running' }));
+    upstream.on(K.provisioning, () =>
+      json({ status: 'running', tenant_id: tenantId, operation_kind: 'create' })
+    );
     await poll();
-    expect(creates()).toHaveLength(2);
+    expect(creates()).toHaveLength(1);
     expect(rowNow().create_accepted_at).not.toBeNull();
   });
 
   it('is bounded: after the attempts are used and the last lease ran out, the row fails', async () => {
+    upstream.on(K.provisioning, () => json({ error_code: 'AR060004' }, 404));
     upstream.on(K.create, () => {
       throw new Error('network down');
     });

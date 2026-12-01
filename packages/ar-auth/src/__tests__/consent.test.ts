@@ -1254,6 +1254,7 @@ describe('Consent Handlers', () => {
           state: 'test-state',
           prompt: 'login',
           confirmed_reauth: confirmedReauth,
+          source_challenge_id: 'registration-authentication-request',
         },
       });
       const c = createMockContext({
@@ -1275,6 +1276,7 @@ describe('Consent Handlers', () => {
         metadata: {
           purpose: 'authorize_consent_confirmation',
           confirmed_reauth: confirmedReauth,
+          source_challenge_id: 'registration-authentication-request',
           // The consent withdrawal generation the approval was given under (none withdrawn).
           consent_generation: 0,
         },

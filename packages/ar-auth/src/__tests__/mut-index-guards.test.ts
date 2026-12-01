@@ -148,9 +148,12 @@ beforeEach(() => {
 
 describe('auth worker CSRF and admin gating', () => {
   it('builds the API CSRF guard with the connector heartbeat excluded', () => {
-    expect(coreCalls.csrfOptions).toContainEqual({
-      excludePaths: ['/api/auth/directory-connectors/heartbeat'],
-    });
+    expect(coreCalls.csrfOptions).toContainEqual(
+      expect.objectContaining({
+        excludePaths: ['/api/auth/directory-connectors/heartbeat'],
+        isAdditionalAllowedOrigin: expect.any(Function) as unknown,
+      })
+    );
   });
 
   it.each([

@@ -50,7 +50,29 @@ export interface TenantList {
 	singleTenantMode: boolean;
 }
 
+export interface TenantFlowPreset {
+	clientId?: string | null;
+	clientName?: string | null;
+	authMethod?: string | null;
+	id: string;
+	displayName: string;
+	kind: string;
+	versionId: string;
+	readOnly: boolean;
+	isDefault: boolean;
+}
+export type TenantServiceFlows =
+	| { mode: 'none' }
+	| {
+			mode: 'copy';
+			source_tenant_id: string;
+			read_only?: boolean;
+			clients?: Array<{ source_client_id: string; name: string; redirect_uris: string[] }>;
+			flows: Array<{ flow_id: string; version_id: string; default: boolean }>;
+	  };
+
 export interface TenantInput {
+	serviceFlows?: TenantServiceFlows;
 	id: string;
 	name: string;
 	code?: string;
@@ -83,6 +105,7 @@ export interface TenantProvisioningStatus {
 }
 
 export interface TenantsClient {
+	flowPresets?(sourceTenantId: string, signal?: AbortSignal): Promise<TenantFlowPreset[]>;
 	list(signal?: AbortSignal): Promise<TenantList>;
 	get(tenantId: string, signal?: AbortSignal): Promise<Tenant>;
 	/** An id already used answers 409. */
@@ -162,6 +185,7 @@ export function tenantBody(input: TenantInput): Row {
 		name: input.name.trim(),
 		...(code ? { tenant_code: code } : {}),
 		...(description ? { description } : {}),
+		...(input.serviceFlows ? { service_flows: input.serviceFlows } : {}),
 		isolation_policy: input.isolationPolicy
 	};
 }
@@ -195,6 +219,28 @@ export function httpTenants(): TenantsClient {
 		},
 		async get(tenantId, signal) {
 			return tenantFromRow(await readJson(await get(tenantUrl(tenantId), signal)));
+		},
+		async flowPresets(sourceTenantId, signal) {
+			const data = await readJson(
+				await get(
+					`${API_BASE_URL}/api/admin/tenant-flow-presets?source_tenant_id=${encodeURIComponent(sourceTenantId)}`,
+					signal
+				)
+			);
+			return (Array.isArray(data.flows) ? data.flows : []).map((value) => {
+				const row = record(value);
+				return {
+					id: text(row.id),
+					clientId: textOrNull(row.client_id),
+					clientName: textOrNull(row.client_name),
+					authMethod: textOrNull(row.token_endpoint_auth_method),
+					displayName: text(row.display_name),
+					kind: text(row.kind),
+					versionId: text(row.published_version_id),
+					readOnly: row.is_builtin === 1,
+					isDefault: row.is_default === 1
+				};
+			});
 		},
 		async create(input) {
 			return tenantFromRow(await readJson(await send(base, 'POST', tenantBody(input))));

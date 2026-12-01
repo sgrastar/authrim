@@ -68,7 +68,29 @@ export function createMockDB() {
         boundParams = params;
         return statement;
       }),
-      first: vi.fn().mockResolvedValue(null),
+      // Hosted authorization fixtures explicitly configure Login UI's tenant Flow.
+      first: vi.fn(async () =>
+        sql.includes('FROM flow_assignments') &&
+        sql.includes('runtime_snapshot_json') &&
+        sql.includes("a.target_type = 'tenant'")
+          ? {
+              runtime_snapshot_json: JSON.stringify({
+                flow_kind: 'login',
+                ui: {
+                  steps: [
+                    {
+                      component: 'authentication_method_selector',
+                      config: {
+                        authentication_profile_ref: 'default',
+                        session_profile_ref: 'default',
+                      },
+                    },
+                  ],
+                },
+              }),
+            }
+          : null
+      ),
       all: vi.fn(async () => {
         if (sql.includes('FROM client_trust_policies')) {
           const [tenantId, targetType, targetId] = boundParams.map(String);

@@ -16,6 +16,7 @@ const m = vi.hoisted(() => ({
   assurance: vi.fn<(input: AssuranceInput) => Promise<Record<string, unknown>>>(),
   settings: vi.fn(),
   coreAdapter: { name: 'core' },
+  accountAdapter: { name: 'account' },
 }));
 
 vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
@@ -24,6 +25,7 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
     ...actual,
     createPIIContextFromHono: () => ({ coreAdapter: m.coreAdapter, defaultPiiAdapter: {} }),
     createAuthContextFromHono: () => ({ coreAdapter: {} }),
+    createAccountAuthContextFromHono: () => ({ coreAdapter: m.accountAdapter }),
     CanonicalRuntimeUserProjectionRepository: class {
       findByLegacyUserId() {
         return Promise.resolve(null);

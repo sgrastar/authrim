@@ -60,7 +60,13 @@ async function post(path: string, body: unknown, e = env(), headers: Record<stri
   };
 }
 
-const user = { id: 'admin-1', email: 'admin@example.com', name: 'Admin', email_verified: 1 };
+const user = {
+  id: 'admin-1',
+  tenant_id: 'tenant-home',
+  email: 'admin@example.com',
+  name: 'Admin',
+  email_verified: 1,
+};
 const passkeyResponse = { id: 'cred', response: { transports: ['usb', 'smoke-signal', 'hybrid'] } };
 
 beforeEach(() => {
@@ -501,6 +507,44 @@ describe('admin passkey login', () => {
     });
     expect(kv.values.has('admin_auth:challenge:ch-2')).toBe(false);
   });
+
+  it('uses the stored home tenant for sessions, TTL and audit on the shared Admin host', async () => {
+    const result = await verify({}, env({ DEFAULT_TENANT_ID: 'default' }), {
+      'x-tenant-id': 'unrelated-tenant',
+    });
+    expect(result.status).toBe(200);
+    expect(fx.sessions.tenantIds).toEqual(['tenant-home']);
+    expect(fx.sessions.createSession).toHaveBeenCalledWith(
+      expect.objectContaining({ tenant_id: 'tenant-home', admin_user_id: user.id })
+    );
+    const { resolveSessionTtl } = await import('../session-ttl');
+    expect(resolveSessionTtl).toHaveBeenCalledWith(
+      expect.anything(),
+      'tenant-home',
+      'admin_passkey'
+    );
+    expect(fx.audit).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ tenantId: 'tenant-home', action: 'admin.login' })
+    );
+  });
+
+  it.each([false, true])(
+    'attributes failed verification to the home tenant (throws: %s)',
+    async (throws) => {
+      if (throws)
+        fx.webauthn.verifyAuthenticationResponse.mockRejectedValueOnce(
+          new Error('Invalid assertion')
+        );
+      else fx.webauthn.verifyAuthenticationResponse.mockResolvedValueOnce({ verified: false });
+      expect((await verify({}, env({ DEFAULT_TENANT_ID: 'default' }))).status).toBe(401);
+      expect(fx.audit).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({ tenantId: 'tenant-home', action: 'admin.login_failed' })
+      );
+      expect(fx.sessions.createSession).not.toHaveBeenCalled();
+    }
+  );
 
   it('prefers the Cloudflare IP, omits absent headers and hides late failures', async () => {
     fx.users.findById.mockResolvedValue({ ...user, name: '' });

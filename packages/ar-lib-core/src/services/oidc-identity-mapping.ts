@@ -17,6 +17,7 @@ import {
 } from './mapped-identifiers';
 import { DEFAULT_IDENTIFIER_SALT_REF, readImportedIdentifierSalt } from './identifier-salt-refs';
 import type { DatabaseAdapter } from '../db/adapter';
+import { ensureDatabaseAdapter } from '../db/adapter-source';
 import type { Env } from '../types/env';
 import type { OIDCIdentityMappingFieldMappingSelector } from '../types/oidc';
 import type { IdentityMappingFailureContext } from './identity-mapping-failures';
@@ -49,6 +50,9 @@ import {
 } from './identity-mapping-set-binding';
 import {
   assertRuntimeIdentityMappingReleaseSafety,
+  isVirtualCanonicalCatalogVersion,
+  loadCustomClaimSchemaCatalogEntries,
+  mergeCanonicalCatalogEntries,
   type RuntimeIdentityMappingBinding,
 } from './identity-mapping-runtime-resolver';
 
@@ -350,6 +354,55 @@ export async function applyOIDCIdentityMapping(
     ownedByPlatform ? PLATFORM_MAPPING_TENANT_ID : input.tenantId,
     binding.destinationProfileId
   );
+  // The app's namespace applies only where the app chose the set.
+  const destinationNamespace =
+    (selection.kind === 'bound' ? selection.selector?.destinationNamespace : undefined) ??
+    binding.destinationNamespace ??
+    'oidc.claim';
+
+  // The console's canonical catalog is derived from tenant schema, not stored in DB_ADMIN.
+  // Its Destination Profile is also the authority for output fields, including generated sub.
+  if (!ownedByPlatform && isVirtualCanonicalCatalogVersion(binding.catalog.identity?.id ?? '')) {
+    const sources = await resolveCustomClaimRuntimeSourcesFromEnv(input.env as Env, input.tenantId);
+    binding.catalog = {
+      ...binding.catalog,
+      entries: mergeCanonicalCatalogEntries(
+        binding.catalog.entries,
+        await loadCustomClaimSchemaCatalogEntries(
+          ensureDatabaseAdapter(sources.schemaDb, 'oidc-canonical-catalog'),
+          input.tenantId
+        )
+      ),
+    };
+  }
+  if (destinationDescriptor?.destinationType === 'oidc') {
+    const known = new Set(
+      binding.catalog.entries.flatMap((entry) => [
+        `${entry.namespace}:${entry.path}`,
+        ...(entry.aliases ?? []),
+      ])
+    );
+    binding.catalog = {
+      ...binding.catalog,
+      entries: [
+        ...binding.catalog.entries,
+        ...destinationDescriptor.fields
+          .filter((field) => !known.has(`${destinationNamespace}:${field.key}`))
+          .map((field) => ({
+            id: `destination.oidc.${destinationDescriptor.profileId}.${field.key}`,
+            namespace: destinationNamespace,
+            path: field.key,
+            valueType: field.valueType ?? 'string',
+            cardinality: field.valueMultiplicity ?? 'single',
+            classification:
+              field.classification as RuntimeIdentityMappingBinding['catalog']['entries'][number]['classification'],
+            targetType: 'destination-only' as const,
+          })),
+      ],
+    };
+  }
+  // Keep hydration when the graph is rebuilt after asynchronous identifier preparation.
+  if (resolution.binding) resolution.binding.catalog = binding.catalog;
   if (destinationDescriptor?.destinationType === 'oidc') {
     if (ownedByPlatform) {
       // One mapping serves every tenant, so a source whose classification cannot be told is
@@ -362,11 +415,6 @@ export async function applyOIDCIdentityMapping(
     }
   }
 
-  // The namespace the app's own selector names applies only where the app chose the set.
-  const destinationNamespace =
-    (selection.kind === 'bound' ? selection.selector?.destinationNamespace : undefined) ??
-    binding.destinationNamespace ??
-    'oidc.claim';
   const sourceClaims = await loadMappedCustomClaimSources(input, binding);
   const placeholder = input.fixture ? fixturePersistentIdentifier() : null;
   const sourceValues = toOIDCSourceValues(sourceClaims, binding);
@@ -906,14 +954,8 @@ function toOIDCSourceValues(
   claims: Record<string, unknown>,
   binding: RuntimeIdentityMappingBinding
 ): SourceValueEnvelope[] {
-  const values: SourceValueEnvelope[] = Object.entries(claims).map(([path, value]) => ({
-    value,
-    sourceRef: { side: 'source', namespace: 'oidc.claim', path },
-    metadata: { oidcClaimName: path },
-  }));
-  const seen = new Set(
-    values.map((value) => `${value.sourceRef.namespace}:${value.sourceRef.path}`)
-  );
+  const values: SourceValueEnvelope[] = [];
+  const seen = new Set<string>();
   for (const ref of mappingSourceRefs(binding)) {
     if (!Object.prototype.hasOwnProperty.call(claims, ref.path)) continue;
     const key = `${ref.namespace}:${ref.path}`;

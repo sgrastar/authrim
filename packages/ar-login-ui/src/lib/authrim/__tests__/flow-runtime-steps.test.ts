@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { FlowRuntimeStep } from '#lib/api/flow-runtime.js';
 import {
 	hasInteractiveAccountActionUi,
+	loginUiFlowAvailable,
 	runtimeAutoSubmitHandle,
 	runtimeCodeSuccessHandle,
 	runtimeContinuationString,
@@ -12,6 +13,28 @@ import {
 
 const step = (overrides: Partial<FlowRuntimeStep>): FlowRuntimeStep =>
 	({ id: 'step', component: 'screen', ...overrides }) as FlowRuntimeStep;
+
+describe('Login UI switch links', () => {
+	it('offers only explicitly available flows, including on a restored runtime', () => {
+		const flow = {
+			contract: {
+				ui: {
+					steps: [
+						step({
+							content: { login_ui_flows: { login: true, registration: false } }
+						})
+					]
+				}
+			}
+		};
+		expect(loginUiFlowAvailable(flow, 'login')).toBe(true);
+		expect(loginUiFlowAvailable(flow, 'registration')).toBe(false);
+		expect(loginUiFlowAvailable(null, 'registration')).toBe(false);
+		expect(loginUiFlowAvailable({ contract: { ui: { steps: [step({})] } } }, 'registration')).toBe(
+			false
+		);
+	});
+});
 
 describe('runtimeAutoSubmitHandle', () => {
 	it('submits a completion step as completed', () => {

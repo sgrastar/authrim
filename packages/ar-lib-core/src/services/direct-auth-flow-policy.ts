@@ -1,7 +1,8 @@
+import { timingSafeEqual } from '../utils/crypto';
 import type { DatabaseAdapter } from '../db/adapter';
 import type { Env } from '../types/env';
 import {
-  loadAssignedLoginFlowProfileRefs,
+  loadAssignedServiceFlowProfileRefs,
   loadInteractionFlowProfileRefs,
 } from './flow-profile-refs';
 import {
@@ -18,9 +19,13 @@ export async function directAuthFlowAllowsMethod(
   tenantId: string,
   clientId: string,
   metadata: Record<string, unknown>,
-  options: { managedSession?: boolean } = {}
+  options: {
+    managedSession?: boolean;
+    requireCompleted?: boolean;
+    completedSession?: { id: string; userId: string };
+  } = {}
 ): Promise<boolean> {
-  const usage =
+  let usage: 'signup' | 'login' =
     metadata.method === 'passkey_signup' || metadata.usage === 'signup' ? 'signup' : 'login';
   const rawMethod = metadata.method;
   let handle = typeof rawMethod === 'string' ? rawMethod : '';
@@ -49,41 +54,67 @@ export async function directAuthFlowAllowsMethod(
     const profile = await readAuthenticationProfile(env, tenantId, ref);
     return handles.every((candidate) => profileAllowsHandle(profile, candidate, usage));
   };
-  // Omitting the interaction must not bypass the app's assigned sign-in profile. Intersect it
-  // with a named interaction, so another, wider interaction cannot broaden this app's methods.
-  if (usage === 'login') {
-    const assigned = await loadAssignedLoginFlowProfileRefs(db, tenantId, { clientId });
-    if (assigned && !(await allows(assigned.methodProfileRef))) return false;
-  }
   const interactionId =
     signInAttemptInteractionFromMetadata(metadata) ??
     (typeof metadata.runtime_interaction_id === 'string' ? metadata.runtime_interaction_id : null);
-  if (!interactionId) return true;
+  // Credentials must belong to an explicitly started service Flow.
+  if (!interactionId) return false;
   const interaction = await loadInteractionFlowProfileRefs(db, tenantId, interactionId);
+  if (interaction?.flowKind === 'registration') usage = 'signup';
+  const flowKind = usage === 'signup' ? 'registration' : 'login';
   if (
-    !interaction?.live ||
+    !interaction ||
+    !(options.requireCompleted ? interaction?.completed : interaction?.live) ||
+    interaction.flowKind !== flowKind ||
     (!options.managedSession &&
-      (interaction.clientId !== clientId ||
+      (interaction.targetType !== 'oidc_client' ||
+        interaction.clientId !== clientId ||
         interaction.samlSpId ||
         interaction.flowKind !== (usage === 'signup' ? 'registration' : 'login'))) ||
     !['login', 'registration'].includes(interaction.flowKind)
   )
     return false;
+  if (options.completedSession) {
+    const session = options.completedSession;
+    if (
+      !interaction.completed ||
+      !session.id ||
+      interaction.userId !== session.userId ||
+      !interaction.completedSessionHash
+    )
+      return false;
+    const digest = await crypto.subtle.digest(
+      'SHA-256',
+      new TextEncoder().encode(`${tenantId}:${interactionId}:${session.id}`)
+    );
+    const hash = btoa(String.fromCharCode(...new Uint8Array(digest)))
+      .replace(/\+/g, '-')
+      .replace(/\//g, '_')
+      .replace(/=+$/g, '');
+    if (!timingSafeEqual(hash, interaction.completedSessionHash)) return false;
+  }
   const challengeId =
     typeof metadata.authorization_challenge_id === 'string'
       ? metadata.authorization_challenge_id
       : null;
   if (interaction.authorizationChallengeId !== challengeId) return false;
-  // A managed Login UI client can run another RP's OIDC/SAML or registration Flow. Its
-  // interaction was bound to the artifact at start. Keep both the credential client's assigned
-  // restriction above and the service's current assignment; never mistake the Login UI client
-  // ID for the service ID or let a wider interaction broaden either policy.
-  if (options.managedSession && usage === 'login') {
-    const assigned = await loadAssignedLoginFlowProfileRefs(db, tenantId, {
-      clientId: interaction.clientId,
-      samlSpId: interaction.samlSpId,
-    });
-    if (assigned && !(await allows(assigned.methodProfileRef))) return false;
+  // RP credentials use only the RP definition. Login UI credentials use its explicitly assigned
+  // tenant Flow, even when the interaction continues an authorization request for another RP.
+  if (!options.managedSession) {
+    const assigned = await loadAssignedServiceFlowProfileRefs(db, tenantId, { clientId }, flowKind);
+    if (!assigned || !(await allows(assigned.methodProfileRef))) return false;
+  }
+  if (options.managedSession) {
+    if (interaction.targetType === 'oidc_client') return false;
+    const service = await loadAssignedServiceFlowProfileRefs(
+      db,
+      tenantId,
+      {
+        samlSpId: interaction.targetType === 'saml_sp' ? interaction.samlSpId : null,
+      },
+      flowKind
+    );
+    if (!service || !(await allows(service.methodProfileRef))) return false;
   }
   return allows(interaction.methodProfileRef);
 }

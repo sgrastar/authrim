@@ -328,6 +328,22 @@ export class CanonicalRuntimeUserWriter {
       },
       profile.id
     );
+    // Email is a contact point, not a profile attribute. A newly supplied address must
+    // remain unverified until the caller has verified ownership of that address.
+    if (input.values.email !== undefined) {
+      await this.upsertContactRefs(
+        {
+          userId: input.userId,
+          tenantId: input.tenantId,
+          active: account.lifecycle_state === 'active',
+          piiFields: { email: true },
+          sensitiveValues: { email: input.values.email },
+          emailVerified: false,
+        },
+        account.primary_subject_id,
+        account.id
+      );
+    }
     return true;
   }
 

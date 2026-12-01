@@ -703,7 +703,11 @@ function createMockDB(options: {
   const binding = {
     prepare: vi.fn((sql: string) => {
       currentSql = sql;
-      if (sql.includes('FROM guest_account_lifecycle')) return guestLifecycleStatement;
+      if (
+        sql.includes('FROM guest_account_lifecycle') ||
+        sql.includes('JOIN identity_identifier_replacement_history history')
+      )
+        return guestLifecycleStatement;
       return mockStatement;
     }),
     batch: vi
@@ -4742,7 +4746,10 @@ describe('Admin API Handlers', () => {
           last_login_at: null,
         });
       });
-      (mockDB as any)._mockStatement.all
+      mockDB._mockStatement.all
+        .mockResolvedValueOnce({
+          results: [createCustomClaimSchemaRow({ is_required: 0 })],
+        })
         .mockResolvedValueOnce({
           results: [createCustomClaimSchemaRow({ is_required: 0 })],
         })
@@ -4889,7 +4896,10 @@ describe('Admin API Handlers', () => {
       const mockDB = createMockDB({
         runResult: { success: true },
       });
-      (mockDB as any)._mockStatement.all
+      mockDB._mockStatement.all
+        .mockResolvedValueOnce({
+          results: [createCustomClaimSchemaRow({ is_required: 0 })],
+        })
         .mockResolvedValueOnce({
           results: [createCustomClaimSchemaRow({ is_required: 0 })],
         })
