@@ -62,6 +62,53 @@ describe('HTTP IdentityMappingClient', () => {
 		expect(headers.get('If-Match')).toBe('"v1"');
 		expect(headers.get('Idempotency-Key')).toBe(options.idempotencyKey);
 	});
+	it('drops the weak marker an edge cache adds to the ETag, on reads and on saves', async () => {
+		const fetcher = vi
+			.fn()
+			.mockResolvedValueOnce(json({ ...saved, content_version: 'v1' }, 200, 'W/"v1"'))
+			.mockResolvedValueOnce(json(saved, 200, 'W/"v2"'))
+			.mockResolvedValueOnce(json({ valid: true }));
+		vi.stubGlobal('fetch', fetcher);
+		const api = httpIdentityMapping();
+		const read = await api.setContent('tenant-A', 'set');
+		expect(read.etag).toBe('"v1"');
+		const result = await api.saveSet('tenant-A', 'set', request, {
+			...options,
+			version: read.etag ?? read.content_version
+		});
+		expect(result).toMatchObject({ kind: 'success', value: { etag: '"v2"' } });
+		expect(new Headers(fetcher.mock.calls[1][1].headers).get('If-Match')).toBe('"v1"');
+		// A weak tag handed straight to a mutation is sent as its strong token too.
+		await api.previewSave('tenant-A', request, { setId: 'set', version: 'W/"v2"' });
+		expect(new Headers(fetcher.mock.calls[2][1].headers).get('If-Match')).toBe('"v2"');
+	});
+	it('refuses a wildcard, a malformed weak tag and line breaks before anything is sent', async () => {
+		const fetcher = vi.fn();
+		vi.stubGlobal('fetch', fetcher);
+		const api = httpIdentityMapping();
+		for (const version of [
+			'*',
+			'"*"',
+			'W/"*"',
+			'W/v1',
+			'W/W/"v1"',
+			'W/"v1,v2"',
+			'v1\r\n',
+			'\n"v1"',
+			' '
+		]) {
+			await expect(
+				api.saveSet('tenant-A', 'set', request, { ...options, version })
+			).rejects.toThrow('A current ETag or content_version is required');
+			// previewSave builds its headers before it returns, so it throws rather than rejects.
+			await expect(
+				Promise.resolve().then(() =>
+					api.previewSave('tenant-A', request, { setId: 'set', version })
+				)
+			).rejects.toThrow('A current ETag or content_version is required');
+		}
+		expect(fetcher).not.toHaveBeenCalled();
+	});
 	it('uses facade create/delete and preview=true routes, with version tokens on update previews', async () => {
 		const fetcher = vi
 			.fn()

@@ -611,17 +611,33 @@ const mappingBase = `${API_BASE_URL}/api/admin/identity-mapping`;
 const setPath = (id: string) => `${mappingBase}/sets/${encodeURIComponent(id)}`;
 const isObject = (value: unknown): value is Record<string, unknown> =>
 	value !== null && typeof value === 'object' && !Array.isArray(value);
+/** A weak validator whose token is one quoted value: `W/"..."`. */
+const WEAK_QUOTED = /^W\/"[^"]+"$/;
+/**
+ * The ETag of a facade response as a strong validator. Cloudflare turns the facade's strong ETag
+ * into a weak one (`W/"..."`) when it compresses the response on the way, and the facade compares
+ * the token alone, so a well-formed weak marker is dropped here rather than refused at save time.
+ * Anything else is kept as it is, for `versionHeader` to refuse.
+ */
+function strongEtag(header: string | null): string | null {
+	const value = header?.trim() ?? '';
+	if (!value) return null;
+	return WEAK_QUOTED.test(value) ? value.slice(2) : value;
+}
 function versionHeader(version: string): string {
+	if (typeof version !== 'string' || /[\r\n,]/.test(version))
+		throw new Error('A current ETag or content_version is required');
+	const trimmed = version.trim();
+	const token = WEAK_QUOTED.test(trimmed) ? trimmed.slice(2) : trimmed;
 	if (
-		typeof version !== 'string' ||
-		!version.trim() ||
-		version === '*' ||
-		version.startsWith('W/') ||
-		/[\r\n,]/.test(version) ||
-		(version.includes('"') && !/^"[^"]+"$/.test(version))
+		!token ||
+		token === '*' ||
+		token === '"*"' ||
+		token.startsWith('W/') ||
+		(token.includes('"') && !/^"[^"]+"$/.test(token))
 	)
 		throw new Error('A current ETag or content_version is required');
-	return version.startsWith('"') ? version : `"${version}"`;
+	return token.startsWith('"') ? token : `"${token}"`;
 }
 function mutationKey(key: string): string {
 	if (key.length < 8 || key.length > 128 || !key.trim())
@@ -678,7 +694,7 @@ async function mutateMapping<T>(
 				kind: 'success',
 				value:
 					isObject(value) && 'content_version' in value
-						? { ...value, etag: response.headers.get('ETag') }
+						? { ...value, etag: strongEtag(response.headers.get('ETag')) }
 						: value
 			};
 		} catch {
@@ -768,7 +784,7 @@ export function httpIdentityMapping(): IdentityMappingClient {
 		async setContent(tenantId, setId) {
 			const response = await adminFetch(setPath(setId), { tenantId });
 			const detail = await readMappingJson<Omit<MappingSetDetail, 'etag'>>(response);
-			return { ...detail, etag: response.headers.get('ETag') };
+			return { ...detail, etag: strongEtag(response.headers.get('ETag')) };
 		},
 		createSet: (tenantId, request, key) =>
 			mutateMapping(tenantId, `${mappingBase}/sets`, 'POST', request, key),
