@@ -72,6 +72,17 @@ function roundTrip(value: Mapping, ctx = context()) {
 	expect(compileMappingSet(saved, read.mappings, ctx)).toEqual(saved);
 	return saved;
 }
+
+it('compiles an identifier added to an empty editor row without treating its placeholder as a field', () => {
+	const ctx = context();
+	ctx.targets[0].key = 'sub';
+	ctx.targets[0].ref.path = 'sub';
+	const value = { ...mapping([step('persistent_identifier')], ['']), target: 'sub' };
+	const rule = compileMapping(value, ctx);
+	expect(rule.edges).toEqual([]);
+	expect(rule.transforms?.[0]).toMatchObject({ operation: 'persistent_identifier', inputs: [] });
+	expect(decompileMappingSet(content(rule), ctx)).toMatchObject({ editable: true });
+});
 function graph(rule: MappingSetRule, ctx: MappingCodecContext): MappingRuleGraph {
 	const transforms = (rule.transforms ?? []).map((item, index) => {
 		const operation = stepOperation(item.operation);

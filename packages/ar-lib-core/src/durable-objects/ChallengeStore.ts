@@ -56,6 +56,8 @@ export type ChallengeType =
   | 'anon_login' // Anonymous device-based login (§17)
   // Direct Auth API types
   | 'direct_auth_code' // Authorization code for Direct Auth token exchange
+  | 'flow_email_verification'
+  | 'flow_authentication' // Opaque proof scoped to one service Flow, never an RP access token
   | 'direct_passkey_login' // Direct Auth passkey login challenge
   | 'direct_passkey_signup' // Direct Auth passkey signup challenge
   | 'direct_passkey_signup_map' // Challenge ID to userId mapping for signup

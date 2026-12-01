@@ -5,9 +5,9 @@
  *
  * The policy is read from the interaction a sign-up names (the `X-Authrim-Interaction-Id`
  * header, or the interaction an email code send carries in its body). A sign-up that names none
- * (an app with its own form) is held to the tenant's own registration Flow, so leaving the Flow
- * out does not skip its policy. One whose interaction runs no registration Flow, or a tenant with
- * no such Flow, keeps the tenant's behaviour as it was (`LEGACY_REGISTRATION_POLICY`).
+ * (for standalone/legacy operations) is held to the tenant's registration policy. RP native
+ * authentication separately requires a live assigned service-flow interaction; a bound RP login
+ * does not inherit the tenant's registration policy.
  */
 import type { Context } from 'hono';
 import {
@@ -48,7 +48,7 @@ export interface SignUpPolicy {
    * Where it came from: the registration interaction the request names, the tenant's own
    * registration Flow (a request that names none), or neither.
    */
-  source: 'interaction' | 'tenant' | 'none';
+  source: 'interaction' | 'tenant' | 'none' | 'rp_login';
   /** The authentication method profile the Flow signs people up with (`default`: the tenant's). */
   profileRef: string;
   /** The session profile the new account's session is made with (`default`: the tenant's). */
@@ -74,6 +74,7 @@ export async function profileAllowsSignUp(
   signUp: SignUpPolicy,
   handle: 'passkey' | 'mail_otp' | 'totp'
 ): Promise<boolean> {
+  if (signUp.source === 'rp_login') return false;
   if (signUp.source === 'none' || signUp.profileRef === 'default') return true;
   const profile = await readAuthenticationProfile(c.env, tenantId, signUp.profileRef);
   return profileAllowsHandle(profile, handle, 'signup');
@@ -108,8 +109,13 @@ export async function signUpPolicyFor(
       sessionProfileRef: read.sessionProfileRef,
     };
   }
-  // No registration interaction (none named, or one of a sign-in Flow, or one no longer live):
-  // the tenant's own registration Flow, so naming another interaction does not skip it.
+  if (named && INTERACTION_ID.test(named)) {
+    const current = await loadInteractionFlowProfileRefs(db, tenantId, named);
+    // A login is governed by its login definition. It must not acquire another Flow's
+    // registration policy merely because the credential method also supports signing up.
+    if (current?.live && current.flowKind === 'login') return { ...NO_POLICY, source: 'rp_login' };
+  }
+  // No RP registration interaction: standalone/legacy tenant operations retain their own policy.
   const tenantFlow = await loadTenantRegistrationPolicy(db, tenantId);
   if (tenantFlow) {
     return {

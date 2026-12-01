@@ -20,6 +20,12 @@ export function openCoreDatabase(): SQLiteDatabase {
       .replaceAll('__AUTHRIM_NOW_EPOCH_MILLISECONDS__', '(unixepoch() * 1000)')
       .replaceAll('__AUTHRIM_NOW_EPOCH_SECONDS__', 'unixepoch()')
   );
+  db.exec(
+    readFileSync(
+      resolve(REPO_ROOT, 'migrations/core/d1/023_client_webauthn_related_origins.sql'),
+      'utf8'
+    )
+  );
   // The baseline seeds the default tenant; the tests name their own.
   db.exec('DELETE FROM tenants');
   return db;

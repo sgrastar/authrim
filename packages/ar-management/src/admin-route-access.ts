@@ -777,6 +777,12 @@ export const ADMIN_ROUTE_ACCESS_RULES: AdminRouteAccessRule[] = [
       description: 'end user e-mail sent on an administrator request',
     }),
   ]),
+  rule({
+    pattern: '/api/admin/users/:id/profile',
+    methods: ['GET'],
+    permissions: [ADMIN_PERMISSIONS.USERS_READ, ADMIN_PERMISSIONS.USERS_WRITE],
+    description: 'end user profile editing schema',
+  }),
   ...byMethod(
     '/api/admin/users/*',
     ADMIN_PERMISSIONS.USERS_READ,
@@ -1285,6 +1291,12 @@ export const ADMIN_ROUTE_ACCESS_RULES: AdminRouteAccessRule[] = [
     'tenant audit settings'
   ),
   ...TENANT_PROVISIONING_RULES,
+  rule({
+    pattern: '/api/admin/tenant-flow-presets',
+    methods: ['GET'],
+    permissions: [ADMIN_PERMISSIONS.TENANT_PROVISION],
+    description: 'select published service flows for tenant provisioning',
+  }),
   ...byMethod(
     '/api/admin/tenants',
     ADMIN_PERMISSIONS.SETTINGS_READ,
@@ -1649,6 +1661,19 @@ export const ADMIN_ROUTE_ACCESS_RULES: AdminRouteAccessRule[] = [
     'screens',
     TENANT_ADMIN_ROLES
   ),
+  rule({
+    pattern: '/api/admin/clients/:id/service-flow',
+    methods: ['GET'],
+    permissions: [ADMIN_PERMISSIONS.CLIENTS_READ, ADMIN_PERMISSIONS.SETTINGS_READ],
+    description: 'Read RP service-flow definition',
+  }),
+  rule({
+    pattern: '/api/admin/clients/:id/service-flow',
+    methods: ['PUT'],
+    permissions: [ADMIN_PERMISSIONS.CLIENTS_WRITE, ADMIN_PERMISSIONS.SETTINGS_WRITE],
+    roles: TENANT_ADMIN_ROLES,
+    description: 'Save RP service-flow definition',
+  }),
   ...byMethod(
     '/api/admin/flow-assignments',
     ADMIN_PERMISSIONS.SETTINGS_READ,

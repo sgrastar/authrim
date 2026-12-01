@@ -43,6 +43,11 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
   lifecycleGate.mockImplementation(actual.assertGuestCredentialAuthenticationAllowed);
   return {
     ...actual,
+    getClient: vi.fn(async (_env, _tenant, id: string) => ({
+      client_id: id,
+      application_type: 'web',
+    })),
+    isManagedLoginUiClient: vi.fn(async () => false),
     assertGuestCredentialAuthenticationAllowed: lifecycleGate,
     CanonicalRuntimeUserStore: class {
       async findById(userId: string) {
@@ -193,7 +198,12 @@ describe('managed Direct Auth browser session finish', () => {
       challengeStore.consumeChallengeRpc.mockResolvedValue({
         challenge: await s256Challenge(verifier),
         userId: 'user_123',
-        metadata: { client_id: 'login-ui', channel: 'browser', method: 'passkey' },
+        metadata: {
+          flow_final_artifact: true,
+          client_id: 'login-ui',
+          channel: 'browser',
+          method: 'passkey',
+        },
       });
       lifecycleRow.mockResolvedValue({ phase });
       const { directSessionCreateHandler } = await import('../direct-auth');
@@ -225,7 +235,13 @@ describe('managed Direct Auth browser session finish', () => {
       challengeStore.consumeChallengeRpc.mockResolvedValue({
         challenge: await s256Challenge(codeVerifier),
         userId: 'user_123',
-        metadata: { client_id: 'login-ui', channel: 'browser', method, upstream_acr: upstreamAcr },
+        metadata: {
+          flow_final_artifact: true,
+          client_id: 'login-ui',
+          channel: 'browser',
+          method,
+          upstream_acr: upstreamAcr,
+        },
       });
       const { directSessionCreateHandler } = await import('../direct-auth');
       const response = await directSessionCreateHandler(
@@ -256,7 +272,13 @@ describe('managed Direct Auth browser session finish', () => {
         challenge: await s256Challenge(codeVerifier),
         userId: 'user_123',
         createdAt: 1_800_000_000_000,
-        metadata: { client_id: 'login-ui', channel: 'browser', method: 'passkey', ...extra },
+        metadata: {
+          flow_final_artifact: true,
+          client_id: 'login-ui',
+          channel: 'browser',
+          method: 'passkey',
+          ...extra,
+        },
       });
       const { directSessionCreateHandler } = await import('../direct-auth');
       await directSessionCreateHandler(
@@ -284,7 +306,13 @@ describe('managed Direct Auth browser session finish', () => {
       challenge: await s256Challenge(codeVerifier),
       userId: 'user_123',
       createdAt: 1_800_000_000_000,
-      metadata: { client_id: 'login-ui', channel: 'browser', method: 'external_idp', ...extra },
+      metadata: {
+        flow_final_artifact: true,
+        client_id: 'login-ui',
+        channel: 'browser',
+        method: 'external_idp',
+        ...extra,
+      },
     });
     const { directSessionCreateHandler } = await import('../direct-auth');
     await directSessionCreateHandler(
@@ -308,6 +336,7 @@ describe('managed Direct Auth browser session finish', () => {
       challenge: codeChallenge,
       userId: 'user_123',
       metadata: {
+        flow_final_artifact: true,
         client_id: 'login-ui',
         channel: 'browser',
         method: 'passkey',
@@ -355,6 +384,7 @@ describe('managed Direct Auth browser session finish', () => {
       challenge: codeChallenge,
       userId: 'user_123',
       metadata: {
+        flow_final_artifact: true,
         client_id: 'login-ui',
         channel: 'browser',
         method: 'passkey',
@@ -384,6 +414,7 @@ describe('managed Direct Auth browser session finish', () => {
       interactionId: 'interaction_1',
       challengeId: null,
       assignedFallback: true,
+      allowCompleted: true,
     };
     expect(flowProfiles.allows).toHaveBeenCalledWith(
       expect.anything(),
@@ -419,6 +450,7 @@ describe('managed Direct Auth browser session finish', () => {
       challenge: codeChallenge,
       userId: 'user_123',
       metadata: {
+        flow_final_artifact: true,
         client_id: 'login-ui',
         channel: 'browser',
         method: 'email_code',
@@ -442,6 +474,7 @@ describe('managed Direct Auth browser session finish', () => {
       interactionId: 'interaction_checked',
       challengeId: null,
       assignedFallback: true,
+      allowCompleted: true,
     });
     expect(sessionStore.createSessionRpc).toHaveBeenCalledWith(
       'sess_managed_browser',
@@ -459,6 +492,7 @@ describe('managed Direct Auth browser session finish', () => {
       challenge: codeChallenge,
       userId: 'user_123',
       metadata: {
+        flow_final_artifact: true,
         client_id: 'login-ui',
         channel: 'browser',
         method: 'email_code',
@@ -489,6 +523,7 @@ describe('managed Direct Auth browser session finish', () => {
       userId: 'user_123',
       // An external sign-in that names no provider.
       metadata: {
+        flow_final_artifact: true,
         client_id: 'login-ui',
         channel: 'browser',
         method: 'external_idp',
@@ -510,7 +545,12 @@ describe('managed Direct Auth browser session finish', () => {
     expect(flowProfiles.allows).toHaveBeenCalledWith(
       expect.anything(),
       'tenant_test',
-      { interactionId: 'interaction_1', challengeId: null, assignedFallback: true },
+      {
+        interactionId: 'interaction_1',
+        challengeId: null,
+        assignedFallback: true,
+        allowCompleted: true,
+      },
       null,
       'login'
     );
@@ -524,7 +564,12 @@ describe('managed Direct Auth browser session finish', () => {
     challengeStore.consumeChallengeRpc.mockResolvedValue({
       challenge: codeChallenge,
       userId: 'user_123',
-      metadata: { client_id: 'login-ui', channel: 'browser', method: 'passkey' },
+      metadata: {
+        flow_final_artifact: true,
+        client_id: 'login-ui',
+        channel: 'browser',
+        method: 'passkey',
+      },
     });
     flowProfiles.ttl.mockRejectedValueOnce(new Error('session_profile_unavailable'));
     const { directSessionCreateHandler } = await import('../direct-auth');
@@ -549,6 +594,7 @@ describe('managed Direct Auth browser session finish', () => {
       challenge: codeChallenge,
       userId: 'user_123',
       metadata: {
+        flow_final_artifact: true,
         client_id: 'login-ui',
         channel: 'browser',
         method: 'email_code',
@@ -579,6 +625,7 @@ describe('managed Direct Auth browser session finish', () => {
         interactionId: 'interaction_of_other_request',
         challengeId: 'challenge_named',
         assignedFallback: true,
+        allowCompleted: true,
       },
       'email_code',
       'login'
@@ -596,6 +643,7 @@ describe('managed Direct Auth browser session finish', () => {
       challenge: codeChallenge,
       userId: 'user_123',
       metadata: {
+        flow_final_artifact: true,
         client_id: 'login-ui',
         channel: 'browser',
         method: 'passkey_signup',
@@ -617,7 +665,12 @@ describe('managed Direct Auth browser session finish', () => {
     expect(flowProfiles.allows).toHaveBeenCalledWith(
       expect.anything(),
       'tenant_test',
-      { interactionId: null, challengeId: 'challenge_artifact', assignedFallback: false },
+      {
+        interactionId: null,
+        challengeId: 'challenge_artifact',
+        assignedFallback: false,
+        allowCompleted: true,
+      },
       'passkey',
       'signup'
     );
@@ -630,6 +683,7 @@ describe('managed Direct Auth browser session finish', () => {
       challenge: codeChallenge,
       userId: 'user_123',
       metadata: {
+        flow_final_artifact: true,
         client_id: 'login-ui',
         channel: 'browser',
         method: 'passkey_signup',
@@ -664,6 +718,7 @@ describe('managed Direct Auth browser session finish', () => {
       challenge: codeChallenge,
       userId: 'user_123',
       metadata: {
+        flow_final_artifact: true,
         client_id: 'login-ui',
         channel: 'browser',
         method: 'passkey_signup',
@@ -701,6 +756,7 @@ describe('managed Direct Auth browser session finish', () => {
       challenge: codeChallenge,
       userId: 'user_123',
       metadata: {
+        flow_final_artifact: true,
         client_id: 'login-ui',
         channel: 'browser',
         method: 'passkey',
@@ -744,6 +800,7 @@ describe('managed Direct Auth browser session finish', () => {
         challenge: codeChallenge,
         userId: 'user_123',
         metadata: {
+          flow_final_artifact: true,
           client_id: 'login-ui',
           channel: 'browser',
           method: 'email_code',
@@ -752,6 +809,7 @@ describe('managed Direct Auth browser session finish', () => {
       .mockResolvedValueOnce({
         userId: 'anonymous',
         metadata: {
+          flow_final_artifact: true,
           response_type: 'code',
           client_id: 'rp_web',
           redirect_uri: 'https://rp.example.com/callback',
@@ -825,6 +883,7 @@ describe('managed Direct Auth browser session finish', () => {
         challenge: await s256Challenge(codeVerifier),
         userId: 'user_123',
         metadata: {
+          flow_final_artifact: true,
           client_id: 'login-ui',
           channel: 'browser',
           method: 'passkey',
@@ -836,6 +895,7 @@ describe('managed Direct Auth browser session finish', () => {
       .mockResolvedValueOnce({
         userId: 'user_123',
         metadata: {
+          flow_final_artifact: true,
           response_type: 'code',
           client_id: 'rp_web',
           redirect_uri: 'https://rp.example.com/callback',
@@ -885,6 +945,7 @@ describe('managed Direct Auth browser session finish', () => {
           challenge: await s256Challenge(codeVerifier),
           userId: 'user_123',
           metadata: {
+            flow_final_artifact: true,
             client_id: 'login-ui',
             channel: 'browser',
             method,
@@ -896,6 +957,7 @@ describe('managed Direct Auth browser session finish', () => {
         .mockResolvedValueOnce({
           userId: 'user_123',
           metadata: {
+            flow_final_artifact: true,
             response_type: 'code',
             client_id: 'rp_web',
             redirect_uri: 'https://rp.example.com/callback',
@@ -947,6 +1009,7 @@ describe('managed Direct Auth browser session finish', () => {
           challenge: await s256Challenge(codeVerifier),
           userId: 'user_123',
           metadata: {
+            flow_final_artifact: true,
             client_id: 'login-ui',
             channel: 'browser',
             method: 'passkey',
@@ -958,6 +1021,7 @@ describe('managed Direct Auth browser session finish', () => {
         .mockResolvedValueOnce({
           userId: 'user_123',
           metadata: {
+            flow_final_artifact: true,
             response_type: 'code',
             client_id: 'rp_web',
             redirect_uri: 'https://rp.example.com/callback',
@@ -1003,6 +1067,7 @@ describe('managed Direct Auth browser session finish', () => {
         challenge: codeChallenge,
         userId: 'user_123',
         metadata: {
+          flow_final_artifact: true,
           client_id: 'login-ui',
           channel: 'browser',
           method: 'passkey',
@@ -1012,6 +1077,7 @@ describe('managed Direct Auth browser session finish', () => {
       .mockResolvedValueOnce({
         userId: 'anonymous',
         metadata: {
+          flow_final_artifact: true,
           response_type: 'code',
           client_id: 'rp_web',
           redirect_uri: 'https://rp.example.com/callback',
@@ -1060,6 +1126,7 @@ describe('managed Direct Auth browser session finish', () => {
       challenge: codeChallenge,
       userId: 'user_123',
       metadata: {
+        flow_final_artifact: true,
         client_id: 'login-ui',
         channel: 'browser',
         method: 'passkey',
@@ -1095,6 +1162,7 @@ describe('managed Direct Auth browser session finish', () => {
       challenge: await s256Challenge(verifier),
       userId: 'user_123',
       metadata: {
+        flow_final_artifact: true,
         client_id: 'login-ui',
         channel: 'browser',
         method: 'passkey',
@@ -1164,6 +1232,7 @@ describe('managed Direct Auth browser session finish', () => {
         type: 'reauth',
         userId: 'user_123',
         metadata: {
+          flow_final_artifact: true,
           protocol: 'saml',
           saml_request_id: '_request-1',
           saml_sp_entity_id: 'https://sp.example.test/entity',

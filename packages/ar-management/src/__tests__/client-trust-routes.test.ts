@@ -95,6 +95,46 @@ const request = (path: string, method: string, body?: object) =>
   );
 
 describe('client trust route decisions', () => {
+  it('keeps existing RPs off and saves/clears normalized related origins', async () => {
+    expect((await repository.findByClientId('app'))?.webauthn_related_origins).toBeNull();
+    let response = await request('/clients/app', 'PUT', {
+      webauthn_related_origins: ['RP.example.com', 'https://rp.example.com/'],
+    });
+    expect(response.status, await response.clone().text()).toBe(200);
+    expect(JSON.parse((await repository.findByClientId('app'))!.webauthn_related_origins!)).toEqual(
+      ['https://rp.example.com']
+    );
+    expect(seams.gate).not.toHaveBeenCalled();
+    response = await request('/clients/app', 'PUT', { webauthn_related_origins: [] });
+    expect(response.status).toBe(200);
+    expect((await repository.findByClientId('app'))?.webauthn_related_origins).toBeNull();
+  });
+  it('requires L2 to change related origins on an enabled RP and never writes a refused change', async () => {
+    await repository.update('app', { enabled: true });
+    seams.gate.mockResolvedValue(Response.json({ error: 'step_up_required' }, { status: 403 }));
+    const response = await request('/clients/app', 'PUT', {
+      webauthn_related_origins: ['https://rp.example.com'],
+    });
+    expect(response.status).toBe(403);
+    expect(seams.gate).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ operation: 'client.trust.activate' })
+    );
+    expect((await repository.findByClientId('app'))?.webauthn_related_origins).toBeNull();
+  });
+  it.each([
+    true,
+    {},
+    ['http://example.com'],
+    ['https://*.example.com'],
+    ['https://app.example.com/path'],
+  ])('rejects invalid related origins %j before changing client state', async (value) => {
+    const before = await repository.findByClientId('app');
+    expect((await request('/clients/app', 'PUT', { webauthn_related_origins: value })).status).toBe(
+      400
+    );
+    expect(await repository.findByClientId('app')).toEqual(before);
+  });
   it('refuses CIBA activation without confidential authentication', async () => {
     await repository.update('app', {
       grant_types: ['urn:openid:params:grant-type:ciba'],

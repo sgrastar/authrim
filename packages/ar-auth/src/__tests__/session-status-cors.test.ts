@@ -7,6 +7,22 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
   return {
     ...actual,
     getTenantSettingsDocument: vi.fn(async () => null),
+    resolveAuthCorePersistenceAdapterFromEnv: vi.fn(async () => ({
+      query: async () => [
+        {
+          redirect_uris: '["https://rp.example/callback"]',
+          registry_origin: null,
+          cors_allowed: null,
+        },
+      ],
+      queryOne: vi.fn(),
+      execute: vi.fn(),
+      transaction: vi.fn(),
+      batch: vi.fn(),
+      isHealthy: vi.fn(),
+      getType: vi.fn(),
+      close: vi.fn(),
+    })),
     getSessionStoreBySessionId: vi.fn(() => ({
       stub: {
         getSessionRpc: async () => ({
@@ -65,6 +81,20 @@ describe('session status CORS with post-login destination requested', () => {
     expect(response.status).toBe(200);
     expect(await response.json()).toMatchObject({ active: true, post_login_redirect: '/' });
     expect(response.headers.get('Access-Control-Allow-Origin')).toBeNull();
+  });
+
+  it('allows a registered callback origin without a duplicate environment allowlist entry', async () => {
+    const response = await fetchStatus({
+      headers: { Origin: 'https://rp.example', Cookie: 'authrim_session=g1:apac:1:session_active' },
+    });
+    expect(response.status).toBe(200);
+    expect(response.headers.get('Access-Control-Allow-Origin')).toBe('https://rp.example');
+    const preflight = await fetchStatus({
+      method: 'OPTIONS',
+      headers: { Origin: 'https://rp.example', 'Access-Control-Request-Method': 'GET' },
+    });
+    expect(preflight.status).toBe(204);
+    expect(preflight.headers.get('Access-Control-Allow-Origin')).toBe('https://rp.example');
   });
 
   it('answers preflight through the same route policy', async () => {

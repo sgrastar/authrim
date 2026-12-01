@@ -259,7 +259,7 @@ async function createFor(
   // portal's own name and description.
   if (row.create_started_at !== null) logEvent('create_reclaimed', { tenantId: row.id });
   try {
-    await createTenant(config, deps, row.id);
+    await createTenant(config, deps, row.id, row.create_started_at !== null);
   } catch (error) {
     if (outcomeUnknown(error)) {
       logError('upstream_failure', { tenantId: row.id, op: 'create_tenant', ...describe(error) });

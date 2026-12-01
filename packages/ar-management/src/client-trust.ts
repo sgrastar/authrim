@@ -37,6 +37,7 @@ const JSON_FIELDS = new Set([
   'allowed_scopes',
   'requestable_scopes',
   'allowed_redirect_origins',
+  'webauthn_related_origins',
   'allowed_channels',
   'device_secret_revoke_trust_groups',
   'device_secret_introspection_trust_groups',

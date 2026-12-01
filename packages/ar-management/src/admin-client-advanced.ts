@@ -1,3 +1,4 @@
+import { normalizeWebAuthnRelatedOrigins } from '@authrim/ar-lib-core/utils/webauthn-related-origins';
 import { z } from 'zod';
 import { importJWK } from 'jose';
 import {
@@ -56,6 +57,21 @@ export const adminClientAdvancedSchema = z.object({
 /** Existing Admin fields that the repository consumes directly, bounded at the HTTP boundary. */
 export const adminClientUpdateEnvelopeSchema = adminClientAdvancedSchema
   .extend({
+    webauthn_related_origins: z
+      .unknown()
+      .transform((value, ctx) => {
+        if (value === undefined) return undefined;
+        try {
+          return normalizeWebAuthnRelatedOrigins(value ?? []);
+        } catch (error) {
+          ctx.addIssue({
+            code: 'custom',
+            message: error instanceof Error ? error.message : 'Invalid related origins',
+          });
+          return z.NEVER;
+        }
+      })
+      .optional(),
     client_name: z.string().max(256).optional(),
     response_types: z.array(z.string().max(128)).max(20).optional(),
     scope: z.string().max(8192).nullable().optional(),

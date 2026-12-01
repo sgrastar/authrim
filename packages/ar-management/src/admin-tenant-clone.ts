@@ -194,6 +194,8 @@ export const OAUTH_CLIENT_CLONE_COLUMNS = [
 export const OAUTH_CLIENT_NON_CLONE_COLUMNS: ReadonlySet<string> = new Set([
   // Destination trust is activated separately; ordinary clones are drafts.
   'enabled',
+  // Related domains must be explicitly opted in again for the destination RP.
+  'webauthn_related_origins',
   'agent_access_registration_mode',
   'agent_access_expires_at',
   'agent_access_last_used_at',

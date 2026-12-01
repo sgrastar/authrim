@@ -60,6 +60,8 @@ describe('buildProxyHeaders', () => {
 					'X-Session-Id': 'session-123',
 					'X-Request-Id': 'req-browser-1',
 					'X-Tenant-Id': 'first',
+					'If-Match': '"mapping-version-1"',
+					'If-None-Match': '"catalog-version-1"',
 					Authorization: 'Bearer browser-token',
 					'X-Forwarded-Host': 'attacker.example',
 					Cookie: 'theme=dark; authrim_admin_session=session-123; analytics_id=abc'
@@ -75,6 +77,8 @@ describe('buildProxyHeaders', () => {
 		);
 
 		expect(headers.get('X-Tenant-Id')).toBe('first');
+		expect(headers.get('If-Match')).toBe('"mapping-version-1"');
+		expect(headers.get('If-None-Match')).toBe('"catalog-version-1"');
 		expect(headers.get('X-Session-Id')).toBeNull();
 		expect(headers.get('Authorization')).toBeNull();
 		expect(headers.get('Origin')).toBe('https://api.authrim.example');

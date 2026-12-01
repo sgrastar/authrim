@@ -59,6 +59,8 @@ export type StepUpPromptLevel = 'L1' | 'L2';
 export interface StepUpPromptRequest {
 	level: StepUpPromptLevel;
 	factors: StepUpFactor[];
+	/** A prerequisite failed: show registration guidance instead of starting verification. */
+	blocked?: 'second_factor_missing' | 'second_factor_unavailable';
 }
 
 /** Asks the admin whether to go on; resolves false when they decline. */
@@ -82,7 +84,7 @@ export function setStepUpPrompt(prompt: StepUpPrompt): () => void {
  * WebAuthn ceremony is (`NotAllowedError`), so that the pages report it as they report one.
  */
 export class StepUpCancelledError extends Error {
-	constructor() {
+	constructor(readonly blocked?: StepUpPromptRequest['blocked']) {
 		super('The step-up was cancelled');
 		this.name = 'NotAllowedError';
 	}
@@ -217,7 +219,21 @@ export async function withStepUp<T>(
 	options: StepUpOptions = {}
 ): Promise<T> {
 	const prompt = steps.prompt === undefined ? activePrompt : steps.prompt;
-	const ask = async (request: StepUpPromptRequest) => {
+	const ask = async (request: StepUpPromptRequest, knownRequirements?: StepUpRequirements) => {
+		if (request.level === 'L2' && steps.requirements) {
+			// The selected tenant's API checks active registration and its allowed factor kinds.
+			// Check before asking for even the first passkey, so an impossible L2 stops here.
+			const requirements = knownRequirements ?? (await steps.requirements().catch(() => null));
+			const registered = requirements?.second_factor_registered;
+			if (registered !== true) {
+				const blocked =
+					registered === false ? 'second_factor_missing' : 'second_factor_unavailable';
+				// Registration guidance is not an authentication ceremony. Release the operation's
+				// pending state immediately while leaving the guidance available to the admin.
+				void prompt?.({ ...request, blocked }).catch(() => undefined);
+				throw new StepUpCancelledError(blocked);
+			}
+		}
 		if (!prompt || request.factors.length === 0) return;
 		if (!(await prompt(request))) throw new StepUpCancelledError();
 	};
@@ -244,7 +260,7 @@ export async function withStepUp<T>(
 		const level = requirements?.operations[options.operation]?.level;
 		if (requirements && (level === 'L1' || level === 'L2')) {
 			const factors = stepUpFactorsNeeded(requirements, options.operation);
-			await ask({ level, factors });
+			await ask({ level, factors }, requirements);
 			await check(factors);
 		}
 	}

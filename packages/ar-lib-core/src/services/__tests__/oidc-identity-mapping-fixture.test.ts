@@ -17,7 +17,8 @@ const { resolveBinding, executeMapping, filterClaims, loadDescriptor, loadFeatur
     loadFeatureConfig: vi.fn(async () => ({ enabled: true })),
   }));
 
-vi.mock('../identity-mapping-runtime-resolver', () => ({
+vi.mock('../identity-mapping-runtime-resolver', async (original) => ({
+  ...(await original<typeof import('../identity-mapping-runtime-resolver')>()),
   resolveRuntimeIdentityMappingBinding: vi.fn(),
   assertRuntimeIdentityMappingReleaseSafety: vi.fn(),
 }));

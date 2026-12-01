@@ -225,6 +225,7 @@ app.use('/token', async (c, next) => {
   return rateLimitMiddleware({
     ...profile,
     endpoints: ['/token'],
+    endpointClass: 'oauth_token',
     // Fail closed rather than count in eventually consistent KV.
     requireAtomic: true,
   })(c, next);

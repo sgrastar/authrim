@@ -43,6 +43,7 @@
 	} from '#lib/api/flow-runtime.js';
 	import {
 		MAX_RUNTIME_AUTO_ADVANCE_STEPS,
+		loginUiFlowAvailable,
 		runtimeAutoSubmitHandle,
 		shouldRenderRuntimeStep,
 		runtimeStepWaitsForSignIn
@@ -690,18 +691,11 @@
 				email = data.login_hint;
 			}
 		} catch {
-			// Non-fatal. The runtime falls back to the tenant registration Flow.
+			// Runtime start validates the challenge itself; it never borrows an RP definition.
 		}
 	}
 
 	function getRuntimeTarget() {
-		if (clientInfo?.client_id) {
-			return {
-				target_type: 'oidc_client' as const,
-				target_id: clientInfo.client_id,
-				client_id: clientInfo.client_id
-			};
-		}
 		return {
 			target_type: 'tenant' as const,
 			target_id: null
@@ -2051,7 +2045,10 @@
 				runtimeVisible: Boolean(activeTurnstileTarget)
 			}}
 			{showTurnstileFor}
-			loginHref={loginUIPageStore.authSwitchLinkEnabled ? loginHref : null}
+			loginHref={loginUIPageStore.authSwitchLinkEnabled &&
+			loginUiFlowAvailable(runtimeFlow, 'login')
+				? loginHref
+				: null}
 			bind:name
 			bind:email
 			bind:customFieldValues

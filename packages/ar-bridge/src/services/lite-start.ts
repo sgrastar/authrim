@@ -16,6 +16,8 @@ import type { Context } from 'hono';
 import { getCookie } from 'hono/cookie';
 import {
   consumeLiteStartGrant,
+  loadInteractionFlowProfileRefs,
+  resolveAuthCorePersistenceAdapterFromEnv,
   LITE_BROWSER_BINDING_COOKIE,
   readLiteModeAuthoritative,
   type Env,
@@ -107,10 +109,18 @@ export function isLiteExternalFlow(flowId: string | null | undefined): boolean {
 export async function externalSignInMayCreateAccount(
   env: Env,
   tenantId: string,
-  flowId: string | null | undefined
+  flowId: string | null | undefined,
+  interactionId?: string
 ): Promise<boolean> {
-  if (isLiteExternalFlow(flowId)) return true;
   try {
+    if (interactionId) {
+      const core = await resolveAuthCorePersistenceAdapterFromEnv(env, 'bridge-rp-registration', {
+        tenantId,
+      });
+      const refs = await loadInteractionFlowProfileRefs(core, tenantId, interactionId);
+      if (!refs?.live || refs.flowKind !== 'registration') return false;
+    }
+    if (isLiteExternalFlow(flowId)) return true;
     return (await readLiteModeAuthoritative(env, tenantId)) === 'off';
   } catch {
     return false;

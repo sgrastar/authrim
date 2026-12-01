@@ -1,8 +1,8 @@
 import { readRenderedMigrationSql } from '../../../../test/helpers/migration-source.mjs';
 
 import { resolve } from 'node:path';
-// @ts-expect-error node:sqlite is available in the required runtime but this package omits Node types.
-import { DatabaseSync, type StatementSync } from 'node:sqlite';
+import { DatabaseSync, type SQLiteDatabase } from './test-sqlite';
+type StatementSync = ReturnType<SQLiteDatabase['prepare']>;
 import { fileURLToPath } from 'node:url';
 import { createD1Adapter, type DatabaseAdapter, type LookupBlindIndex } from '@authrim/ar-lib-core';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -11,6 +11,7 @@ import {
   isPermanentIdentifierReplacementFailure,
 } from '../identifier-replacement-coordinator';
 import { IdentifierReplacementOperationRepository } from '../identifier-replacement-operation';
+import { openCoreStore } from './helpers/core-schema-sqlite';
 
 type SqlValue = string | number | null | Uint8Array;
 const REPO_ROOT = fileURLToPath(new URL('../../../../', import.meta.url));
@@ -63,7 +64,7 @@ class PreparedStatement {
   }
 }
 
-function d1(database: DatabaseSync): D1Database {
+function d1(database: SQLiteDatabase): D1Database {
   const session = {
     prepare: (sql: string) => new PreparedStatement(database.prepare(sql)),
     async batch<T>(statements: BoundStatement[]) {
@@ -99,9 +100,9 @@ function index(
 }
 
 describe('IdentifierReplacementCoordinator', () => {
-  let pii: DatabaseSync;
-  let oldLookup: DatabaseSync;
-  let newLookup: DatabaseSync;
+  let pii: SQLiteDatabase;
+  let oldLookup: SQLiteDatabase;
+  let newLookup: SQLiteDatabase;
   let repository: IdentifierReplacementOperationRepository;
   const revokeCredentials = vi.fn(async () => {});
 
@@ -569,5 +570,68 @@ describe('IdentifierReplacementCoordinator', () => {
     expect(
       pii.prepare(`SELECT value_json FROM identity_sensitive_values WHERE id = 'email-1'`).get()
     ).toEqual({ value_json: JSON.stringify('old@example.test') });
+  });
+  it('clears verification before an administrator switches PII, survives a retry and isolates tenants', async () => {
+    const core = openCoreStore();
+    try {
+      core.db
+        .exec(`INSERT INTO identity_subjects (id,tenant_id,subject_type,lifecycle_state,created_at,updated_at) VALUES ('subject-a','tenant-a','person','active',1,1);
+        INSERT INTO identity_accounts (id, tenant_id, legacy_user_id, primary_subject_id,
+        account_type, registration_state, lifecycle_state, directory_publication_state, created_at, updated_at)
+        VALUES ('account:account-a', 'tenant-a', 'account-a', 'subject-a', 'user', 'registered', 'active', 'active', 1, 1);
+        INSERT INTO contact_points (id, tenant_id, subject_id, account_id, contact_type, purpose,
+          normalized_hash, value_storage_ref, is_primary, verification_state, lifecycle_state, created_at, updated_at)
+        VALUES ('contact-a','tenant-a','subject-a','account:account-a','email','primary',NULL,'ref',1,'verified','active',1,1),
+          ('contact-other','tenant-other','subject-a','account:account-a','email','primary',NULL,'ref',1,'verified','active',1,1),
+          ('contact-secondary','tenant-a','subject-a','account:account-a','email','secondary',NULL,'ref',0,'verified','active',1,1);`);
+      pii.exec(
+        `UPDATE identity_identifier_replacement_operations SET authority = 'admin', initiating_session_ref = NULL WHERE operation_id = 'replacement-1'`
+      );
+      const adapter = createD1Adapter(d1(pii), 'pii');
+      const batch = adapter.batch.bind(adapter);
+      let fail = true;
+      vi.spyOn(adapter, 'batch').mockImplementation(async (statements) => {
+        if (fail && statements.some((s) => s.sql.includes('SET value_json = ?'))) {
+          fail = false;
+          expect(
+            core.db
+              .prepare(`SELECT verification_state FROM contact_points WHERE id = 'contact-a'`)
+              .get()
+          ).toEqual({ verification_state: 'unverified' });
+          throw new Error('temporary_pii_failure');
+        }
+        return batch(statements);
+      });
+      const instance = new IdentifierReplacementCoordinator({
+        pii: adapter,
+        webhookCoreForAccount: async () => core.adapter,
+        lookupForBucket: async (bucket) => d1(bucket < 12 ? oldLookup : newLookup),
+        revokeCredentials,
+        now: () => NOW,
+      });
+      const input = { operationId: 'replacement-1', tenantId: 'tenant-a', accountId: 'account-a' };
+      await expect(instance.resume(input)).rejects.toThrow('temporary_pii_failure');
+      expect(
+        pii.prepare(`SELECT value_json FROM identity_sensitive_values WHERE id = 'email-1'`).get()
+      ).toEqual({ value_json: JSON.stringify('old@example.test') });
+      await expect(instance.resume(input)).resolves.toEqual({ state: 'completed' });
+      expect(
+        core.db
+          .prepare(`SELECT verification_state FROM contact_points WHERE id = 'contact-other'`)
+          .get()
+      ).toEqual({ verification_state: 'verified' });
+      expect(
+        core.db
+          .prepare(`SELECT verification_state FROM contact_points WHERE id = 'contact-secondary'`)
+          .get()
+      ).toEqual({ verification_state: 'verified' });
+      expect(revokeCredentials).toHaveBeenCalledWith({
+        tenantId: 'tenant-a',
+        accountId: 'account-a',
+        initiatingSessionRef: null,
+      });
+    } finally {
+      core.db.close();
+    }
   });
 });

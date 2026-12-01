@@ -8,6 +8,7 @@ type Translate = (key: MessageKey, params?: Record<string, string | number>) => 
  * second-factor verification (security key, Keyring or authenticator app). Continue?", each check named once, in the order they are made.
  */
 export function stepUpPromptBody(request: StepUpPromptRequest, translate: Translate): string {
+	if (request.blocked) return translate(`stepUp.${request.blocked}.body`);
 	const factors = (['passkey', 'second_factor'] as const)
 		.filter((factor) => request.factors.includes(factor))
 		.map((factor) => translate(`stepUp.factor.${factor}`))

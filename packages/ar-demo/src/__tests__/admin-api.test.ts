@@ -55,6 +55,49 @@ async function rejection(promise: Promise<unknown>): Promise<AdminApiError> {
   throw new Error('expected a rejection');
 }
 
+describe('explicit demo flow presets', () => {
+  const catalog = `GET ${new URL(API).host}/api/admin/tenant-flow-presets`;
+  it('copies the assigned tenant login and registration versions explicitly', async () => {
+    await createTenant(config, upstream.deps, 'demo-aaaaaaaaaa');
+    const request = JSON.parse(
+      upstream.calls.find((call) => call.url === `${API}/api/admin/tenants`)!.body
+    );
+    expect(request.service_flows).toEqual({
+      mode: 'copy',
+      source_tenant_id: 'default',
+      read_only: false,
+      clients: [],
+      flows: [
+        { flow_id: 'preset-login', version_id: 'version-login', default: true },
+        { flow_id: 'preset-registration', version_id: 'version-registration', default: true },
+      ],
+    });
+  });
+  it('refuses missing defaults instead of generating an implicit flow', async () => {
+    upstream.on(catalog, () => json({ source_tenant_id: 'default', flows: [] }));
+    expect((await rejection(createTenant(config, upstream.deps, 'demo-aaaaaaaaaa'))).kind).toBe(
+      'config'
+    );
+    expect(upstream.count(K.create)).toBe(0);
+  });
+  it('resumes an accepted create without reading changed source versions', async () => {
+    upstream.on(catalog, () => {
+      throw new Error('source changed');
+    });
+    await createTenant(config, upstream.deps, 'demo-aaaaaaaaaa', true);
+    expect(upstream.count(K.create)).toBe(0);
+    expect(upstream.count(catalog)).toBe(0);
+  });
+  it('rejects an unrelated operation on resume', async () => {
+    upstream.on(K.provisioning, () =>
+      json({ tenant_id: 'demo-other', operation_kind: 'clone', status: 'succeeded' })
+    );
+    expect(
+      (await rejection(createTenant(config, upstream.deps, 'demo-aaaaaaaaaa', true))).kind
+    ).toBe('invalid_response');
+  });
+});
+
 describe('token minting', () => {
   it('posts a private_key_jwt client-credentials request for the Admin API audience', async () => {
     await createTenant(config, upstream.deps, 'demo-abcde23456');

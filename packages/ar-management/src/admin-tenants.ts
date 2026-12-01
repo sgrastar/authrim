@@ -12,6 +12,13 @@
  * @packageDocumentation
  */
 
+import {
+  TenantServiceFlowsSchema,
+  installTenantFlows,
+  snapshotTenantFlowSelection,
+  type TenantFlowSnapshot,
+  type TenantServiceFlows,
+} from './tenant-service-flow-presets';
 import { samlDrAll } from '@authrim/ar-lib-core/services/tenant-portability/saml-dr-writer';
 import type { Context } from 'hono';
 import type { Env } from '@authrim/ar-lib-core';
@@ -68,6 +75,8 @@ import {
   activateTenantAliasDirectory,
   disableTenantAliasDirectory,
   prepareTenantAliasDirectory,
+  ensureActiveTenantDiscoveryAliasDirectory,
+  resolveTenantDiscoveryAliasDirectoryInput,
 } from './tenant-alias-directory';
 import {
   TenantProvisioningOperationRepository,
@@ -295,6 +304,7 @@ export interface TenantControlPlaneProvisioningInput {
   operationKind?: 'create' | 'clone';
   sourceTenantId?: string | null;
   preparationPayload?: Record<string, unknown> | null;
+  serviceFlows?: TenantServiceFlows;
 }
 
 // =============================================================================
@@ -405,6 +415,7 @@ const CreateTenantSchema = z.object({
     .optional(),
   description: z.string().max(500).optional(),
   isolation_policy: z.enum(['shared_pool', 'tenant_exclusive']).default('tenant_exclusive'),
+  service_flows: TenantServiceFlowsSchema.default({ mode: 'none' }),
 });
 
 const UpdateTenantSchema = z
@@ -1009,16 +1020,32 @@ function tenantProvisioningDependencies(
         JSON.stringify(buildDefaultTenantContract(operation.tenantId))
       );
       await seedTenantDefaultSettings(env, operation.tenantId);
-      // Its built-in screens, its sign-in and its sign-up, so people can sign in and sign up as
-      // soon as it exists (loaded here only: the screen and Flow modules are large).
-      const [{ ensureDefaultScreensIn }, { seedDefaultLoginFlow, seedDefaultRegistrationFlow }] =
-        await Promise.all([import('./admin-screens'), import('./admin-flows')]);
+      await initTenantKeyManager(env.KEY_MANAGER, operation.tenantId);
+      // Seed screens, then install only the explicitly selected published service-flow snapshots.
+      const [{ ensureDefaultScreensIn }, { seedDefaultRegistrationFlow }] = await Promise.all([
+        import('./admin-screens'),
+        import('./admin-flows'),
+      ]);
       await ensureDefaultScreensIn(tenantAdapter, operation.tenantId);
-      await seedDefaultLoginFlow(tenantAdapter, operation.tenantId, now);
-      await seedDefaultRegistrationFlow(tenantAdapter, operation.tenantId, now);
+      const selection = operation.serviceFlows?.selection;
+      if (selection) {
+        const snapshot = operation.serviceFlows?.snapshot as TenantFlowSnapshot | undefined;
+        if (!snapshot) throw new Error('tenant_provisioning_service_flow_snapshot_missing');
+        await installTenantFlows(
+          tenantAdapter,
+          adminAdapter,
+          operation.tenantId,
+          snapshot,
+          operation.createdBy,
+          now,
+          env
+        );
+      } else {
+        // Resume operations accepted before explicit service-flow selection was introduced.
+        await seedDefaultRegistrationFlow(tenantAdapter, operation.tenantId, now);
+      }
       // Its terms of service and privacy policy, published, for its flows to ask.
       await seedDefaultConsentStatements(tenantAdapter, operation.tenantId);
-      await initTenantKeyManager(env.KEY_MANAGER, operation.tenantId);
       // The client the Login UI signs people in with, so the tenant's own sign-in page works.
       await ensureTenantLoginUiClient(env, tenantAdapter, operation.tenantId);
     },
@@ -1072,6 +1099,15 @@ function tenantProvisioningDependencies(
         tenantId: operation.tenantId,
         now,
       });
+      const copied = operation.serviceFlows?.snapshot as TenantFlowSnapshot | undefined;
+      for (const client of copied?.rps?.clients ?? []) {
+        const alias = await resolveTenantDiscoveryAliasDirectoryInput(env, {
+          tenantId: operation.tenantId,
+          aliasKind: 'client_id',
+          aliasValue: client.clientId,
+        });
+        await ensureActiveTenantDiscoveryAliasDirectory(env, alias);
+      }
       await syncTenantExistsCache(env.AUTHRIM_CONFIG, operation.tenantId, 'active');
       if (operation.operationKind === 'clone') {
         await recordAdminOperationAuditFromEnv(env, {
@@ -1213,6 +1249,7 @@ export async function beginTenantProvisioning(
       operationKind: input.operationKind ?? 'create',
       sourceTenantId: input.sourceTenantId ?? null,
       preparationPayload: input.preparationPayload ?? null,
+      ...(input.serviceFlows?.mode === 'copy' ? { serviceFlows: input.serviceFlows } : {}),
       residencyPolicyId: c.env.DEFAULT_RESIDENCY_PROFILE_ID ?? 'builtin:residency:default',
       residencyPartition: 'default',
       isolationPolicy: input.isolationPolicy,
@@ -1294,6 +1331,22 @@ export async function beginTenantProvisioning(
     });
   }
 
+  let serviceFlows: Record<string, unknown> | null = null;
+  if (input.serviceFlows) {
+    const selection = TenantServiceFlowsSchema.parse(input.serviceFlows);
+    try {
+      serviceFlows = { selection, snapshot: await snapshotTenantFlowSelection(c.env, selection) };
+    } catch (error) {
+      return c.json(
+        {
+          error: 'invalid_request',
+          error_description:
+            error instanceof Error ? error.message : 'Service flows could not be copied',
+        },
+        400
+      );
+    }
+  }
   let operation: TenantProvisioningOperationView;
   try {
     operation = await repository.create({
@@ -1306,6 +1359,7 @@ export async function beginTenantProvisioning(
       operationKind,
       sourceTenantId: input.sourceTenantId ?? null,
       preparationPayload: input.preparationPayload ?? null,
+      serviceFlows,
       residencyPolicyId: c.env.DEFAULT_RESIDENCY_PROFILE_ID ?? 'builtin:residency:default',
       residencyPartition: 'default',
       isolationPolicy: input.isolationPolicy,
@@ -1556,6 +1610,7 @@ export async function adminTenantCreateHandler(c: Context<{ Bindings: Env }>) {
       name,
       description: description ?? null,
       isolationPolicy: isolation_policy,
+      serviceFlows: parseResult.data.service_flows,
     });
     if (started instanceof Response) return started;
     await recordAdminOperationAudit(c, {
@@ -2430,7 +2485,10 @@ export async function adminTenantProvisioningCleanupHandler(c: Context<{ Binding
         }
       }
       await cleanupTenantProvisioningArtifacts(c, adminAdapter, id, true);
-      if (controlOperation.operationKind === 'clone') {
+      if (
+        controlOperation.operationKind === 'clone' ||
+        (controlOperation.serviceFlows?.snapshot as TenantFlowSnapshot | undefined)?.rps
+      ) {
         await cleanupTenantCloneKvArtifacts(c.env, id);
       }
       if (route) {

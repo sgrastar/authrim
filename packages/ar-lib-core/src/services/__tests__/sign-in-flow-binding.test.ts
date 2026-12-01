@@ -146,8 +146,8 @@ describe('a sign-in held to the authorization request it answers', () => {
     ).rejects.toSatisfy(isInteractionChallengeMismatchError);
   });
 
-  it('takes the app’s own sign-in Flow when it names no interaction', async () => {
-    const core = db({}, { 'app-a': { methodRef: 'strict', sessionRef: 'short' } });
+  it('takes the Login UI tenant sign-in Flow for a hosted request without an interaction', async () => {
+    const core = db({}, { tenant: { methodRef: 'strict', sessionRef: 'short' } });
     const resolved = await resolveSignInFlowProfileRefs(env, core, 'tenant-a', {
       challengeId: 'ch-a',
     });
@@ -155,11 +155,11 @@ describe('a sign-in held to the authorization request it answers', () => {
       refs: { methodProfileRef: 'strict', sessionProfileRef: 'short' },
       interactionId: null,
     });
-    expect(core.assignmentLookups[0]).toEqual(['tenant-a', 'oidc_client', 'app-a']);
+    expect(core.assignmentLookups[0]).toEqual(['tenant-a']);
   });
 
-  it('takes the app’s Flow for an interaction gone or no longer live', async () => {
-    const assigned = { 'app-a': { methodRef: 'strict', sessionRef: 'short' } };
+  it('takes the Login UI profiles for a hosted request when its interaction is no longer live', async () => {
+    const assigned = { tenant: { methodRef: 'strict', sessionRef: 'short' } };
     for (const interactions of [{}, { 'int-a': { challengeId: 'ch-a', live: false } }]) {
       const resolved = await resolveSignInFlowProfileRefs(
         env,
@@ -172,7 +172,7 @@ describe('a sign-in held to the authorization request it answers', () => {
     }
   });
 
-  it('falls back to the tenant’s sign-in Flow, then the Default profiles', async () => {
+  it('uses the tenant assignment and does not substitute an RP definition when it is missing', async () => {
     const tenantFlow = await resolveSignInFlowProfileRefs(
       env,
       db({}, { tenant: { methodRef: 'tenant-methods', sessionRef: 'tenant-session' } }),
@@ -183,9 +183,19 @@ describe('a sign-in held to the authorization request it answers', () => {
       methodProfileRef: 'tenant-methods',
       sessionProfileRef: 'tenant-session',
     });
-    const none = await resolveSignInFlowProfileRefs(env, db({}), 'tenant-a', {
-      challengeId: 'ch-a',
-    });
+    const none = await resolveSignInFlowProfileRefs(
+      env,
+      db(
+        {},
+        {
+          'app-a': { methodRef: 'rp-only', sessionRef: 'rp-only' },
+        }
+      ),
+      'tenant-a',
+      {
+        challengeId: 'ch-a',
+      }
+    );
     expect(none.refs).toEqual({ methodProfileRef: 'default', sessionProfileRef: 'default' });
   });
 

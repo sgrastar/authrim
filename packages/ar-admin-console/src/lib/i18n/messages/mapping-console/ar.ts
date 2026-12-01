@@ -1,6 +1,28 @@
 import type { jaMappingConsole } from './ja';
 
 export const arMappingConsole: Record<keyof typeof jaMappingConsole, string> = {
+	'ms.create': 'إنشاء تعيين',
+	'ms.col.name': 'الاسم',
+	'ms.col.owner': 'المالك',
+	'ms.col.state': 'الحالة',
+	'ms.col.created': 'تاريخ الإنشاء',
+	'ms.col.updated': 'آخر تحديث',
+	'ms.tenant': 'المستأجر',
+	'ms.enabled': 'مفعّل',
+	'ms.disabled': 'معطّل',
+	'ms.empty': 'لا توجد تعيينات بعد',
+	'ms.open': 'فتح {name}',
+	'ms.settings': 'الإعدادات العامة',
+	'ms.description': 'الوصف',
+	'ms.protocol': 'البروتوكول',
+	'ms.saved': 'تم حفظ التعيين. اختره في تدفق خدمة لاستخدامه.',
+	'ms.saveRefused': 'تعذر حفظ التعيين. {reason}',
+	'ms.prepareFailed': 'تعذر تحضير التعيين للحفظ. {reason}',
+	'ms.validationFailed': 'فشل التحقق من التعيين. راجع القيم وصححها ثم احفظ مجددًا.',
+	'ms.classificationMismatch':
+		'لا يمكن أن يكون تصنيف «{field}» ({to}) أقل من تصنيف مصدره ({from}). راجع تصنيف الحقل في مصدر الإخراج.',
+	'ms.readonly': 'للقراءة فقط. تحتاج إلى صلاحية تعديل هذا التعيين.',
+	'ms.savedReadFailed': 'تم حفظ التعيين، لكن تعذّر تحميل أحدث تفاصيله. حاول التحميل مجددًا.',
 	'mc.page.appTitle': 'معلومات المستخدم المرسلة إلى هذا التطبيق',
 	'mc.page.setTitle': 'تعديل قواعد ربط معلومات المستخدم',
 	'mc.page.setsDesc':

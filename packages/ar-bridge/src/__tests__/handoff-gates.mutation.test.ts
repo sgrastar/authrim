@@ -34,6 +34,7 @@ const m = vi.hoisted(() => ({
 }));
 
 vi.mock('@authrim/ar-lib-core', async () => ({
+  isManagedLoginUiClient: vi.fn(async () => false),
   resolveEffectiveSettings: m.settings,
   readExternalProviderUsagePolicy: m.usagePolicy,
   falRequiresSignedPushedRequest: (

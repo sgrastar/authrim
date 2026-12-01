@@ -132,7 +132,12 @@ export function compileMapping(mapping: Mapping, context: MappingCodecContext): 
 	const target = targetField(mapping.target, context);
 	const problems = mappingProblems(mapping, context.sources, context.targets);
 	if (problems.length) fail(`Invalid editor mapping: ${problems[0].kind}`);
-	const clean: Mapping = { ...structuredClone(mapping), steps: mapping.steps.map(editorParams) };
+	const clean: Mapping = {
+		...structuredClone(mapping),
+		// Empty source selectors are editor placeholders, including rows that generate their value.
+		sources: mapping.sources.filter(Boolean),
+		steps: mapping.steps.map(editorParams)
+	};
 	const edges: NonNullable<MappingSetRule['edges']> = [];
 	const addSource = (key: string): MappingValueReference => {
 		const source = field(key, context.sources);

@@ -153,5 +153,15 @@ export const arUsers: Record<keyof typeof jaUsers, string> = {
 	'usr.error.legalHold': 'لا يمكن حذف المستخدم أثناء وجود حجز قانوني.',
 	'usr.error.forbidden': 'ليست لديك صلاحية لتنفيذ هذا الإجراء.',
 	'usr.error.notFound': 'لم يتم العثور على المستخدم.',
-	'usr.error.generic': 'تعذّر إكمال الإجراء. يُرجى المحاولة مرة أخرى.'
+	'usr.error.generic': 'تعذّر إكمال الإجراء. يُرجى المحاولة مرة أخرى.',
+	'usr.d.edit.schemaFailed': 'تعذّر تحميل مخطط السمات. يُرجى المحاولة مجددًا.',
+	'usr.d.edit.invalidValue': 'أدخل قيمة تستوفي قيود المخطط.',
+	'usr.d.edit.required': 'هذا الحقل مطلوب.',
+	'usr.d.edit.true': 'نعم',
+	'usr.d.edit.false': 'لا',
+	'usr.d.edit.addValue': 'إضافة قيمة',
+	'usr.d.edit.removeValue': 'إزالة القيمة {index} من {name}',
+	'usr.d.edit.noFields': 'لم يتم إعداد مخطط سمات قابل للتحرير.',
+	'usr.d.edit.emailNotice':
+		'يصبح البريد الإلكتروني الجديد غير موثّق، وتُنهى جلسات تسجيل الدخول عند استبدال عنوان موجود.'
 };

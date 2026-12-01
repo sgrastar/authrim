@@ -86,17 +86,22 @@
 		/>{/snippet}
 </Story>
 
-<!-- Only Authrim's own clients exist (a tenant just set up): the page holds the two presets and nothing else. -->
+<!-- System clients do not add account flows; only the explicitly assigned fixture flow is listed. -->
 <Story
-	name="A new tenant: presets only"
+	name="Only explicitly assigned account flows can be opened"
 	play={async ({ canvasElement }) => {
 		const canvas = within(canvasElement);
 		const flows = await canvas.findByRole('table', { name: t('sf.mock.connections') });
 		await within(flows).findByRole('button', {
-			name: t('sf.mock.open', { name: 'Standard sign-up' })
+			name: t('sf.mock.open', { name: 'Authentication-only Login' })
 		});
-		// The header row, sign-up and sign-in: nothing of the tenant's.
+		// The unconfigured registration slot remains visible, without an implicit saved flow.
 		await expect(within(flows).getAllByRole('row')).toHaveLength(3);
+		await expect(
+			within(flows).queryByRole('button', {
+				name: t('sf.mock.open', { name: 'Standard sign-up' })
+			})
+		).toBeNull();
 		await expect(canvas.getAllByRole('table')).toHaveLength(1);
 	}}
 >

@@ -269,6 +269,7 @@
 								tenantId={resources.tenantId}
 								client={resources.profiles}
 								profiles={shared.allProfiles}
+								attributeNames={shared.sourceAttributeNames}
 								profile={profileEditor === 'edit' ? editingProfile : undefined}
 								usedBy={profileUsedBy}
 								usageUnknown={profileUsageUnknown}
@@ -456,6 +457,18 @@
 						/>
 					</div>
 				</BusyScope>
+				{#if !readonly && !disabled && !profileBusy}
+					<div class="mapping-actions">
+						<Button
+							onclick={save}
+							loading={shared.phase === 'saving'}
+							disabled={blocked || shared.locked || !shared.dirty}>{t('common.save')}</Button
+						>
+						<Button variant="secondary" onclick={discard} disabled={shared.locked || !shared.dirty}
+							>{t('common.cancel')}</Button
+						>
+					</div>
+				{/if}
 			{/if}
 			{#if SAMPLE_USER_FEATURES && resources && explain}<Disclosure title={t('mc.ex.form')}
 					>{#snippet meta()}{#if explainError}<Badge tone="warning">{t('map.sample.failed')}</Badge
@@ -515,6 +528,12 @@
 {/if}
 
 <style>
+	.mapping-actions {
+		display: flex;
+		flex-wrap: wrap;
+		gap: var(--space-related);
+	}
+
 	.stack {
 		display: grid;
 		gap: var(--space-section);

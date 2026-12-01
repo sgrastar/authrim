@@ -299,6 +299,10 @@ describe('tenant create', () => {
       operationKind: 'create',
       sourceTenantId: null,
       preparationPayload: null,
+      serviceFlows: {
+        selection: { mode: 'none' },
+        snapshot: { flows: [], resources: {}, profiles: [] },
+      },
       residencyPolicyId: 'builtin:residency:default',
       residencyPartition: 'default',
       isolationPolicy: 'tenant_exclusive',

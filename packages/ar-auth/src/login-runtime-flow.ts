@@ -1,4 +1,5 @@
 import { runtimeAuthenticationContinuation } from './login-runtime-auth-continuation';
+import { FLOW_SESSION_CONTEXT } from './flow-authentication-context';
 import { emitLogIcebergRow } from '@authrim/ar-lib-core/services/log-iceberg-emitter';
 import { readSamlDrFlowRuntimeEnabled } from '@authrim/ar-lib-core/services/tenant-portability/saml-dr-runtime-settings';
 import type { Context } from 'hono';
@@ -169,7 +170,12 @@ interface EmailVerificationChallengeRequest {
   signature?: string;
 }
 
-interface FlowAssignmentRow {
+interface LoginUiFlowAvailability {
+  login_ui_login_available?: boolean | number;
+  login_ui_registration_available?: boolean | number;
+}
+
+interface FlowAssignmentRow extends LoginUiFlowAvailability {
   flow_id: string;
   target_type: FlowAssignmentTargetType;
   target_id: string | null;
@@ -186,7 +192,7 @@ interface FlowVersionRow {
   published_at: number;
 }
 
-interface FlowInteractionRow {
+interface FlowInteractionRow extends LoginUiFlowAvailability {
   id: string;
   flow_id: string;
   flow_version_id: string;
@@ -1119,6 +1125,25 @@ function resolveTarget(body: StartRequest): ResolvedTarget | null {
   return { targetType: 'tenant', targetId: null, clientId, samlSpId };
 }
 
+/** Read switch-link availability with the assignment/interaction, without extra round trips. */
+function loginUiAvailabilitySql(tenantColumn: string, samlSpColumn = 'NULL'): string {
+  return (['login', 'registration'] as const)
+    .map(
+      (kind) => `EXISTS (
+    SELECT 1 FROM flow_assignments available
+    JOIN flows available_flow ON available_flow.id=available.flow_id AND available_flow.tenant_id=available.tenant_id
+    JOIN flow_versions available_version ON available_version.id=available_flow.published_version_id
+      AND available_version.flow_id=available_flow.id AND available_version.tenant_id=available_flow.tenant_id
+    WHERE available.tenant_id=${tenantColumn} AND available.flow_kind='${kind}'
+      AND available.enabled=TRUE AND available_flow.kind=available.flow_kind
+      AND available_flow.is_active=TRUE AND available_flow.status='published' AND available_flow.deleted_at IS NULL
+      AND ((available.target_type='tenant' AND available.target_id IS NULL)
+        OR (available.target_type='saml_sp' AND available.target_id=${samlSpColumn}))
+  ) AS login_ui_${kind}_available`
+    )
+    .join(', ');
+}
+
 async function resolveAssignment(
   db: DatabaseAdapter,
   tenantId: string,
@@ -1127,7 +1152,8 @@ async function resolveAssignment(
 ): Promise<FlowAssignmentRow | null> {
   if (target.targetType !== 'tenant' && target.targetId) {
     const specific = await db.queryOne<FlowAssignmentRow>(
-      `SELECT a.flow_id, a.target_type, a.target_id, a.flow_kind, f.published_version_id
+      `SELECT a.flow_id, a.target_type, a.target_id, a.flow_kind, f.published_version_id,
+              ${loginUiAvailabilitySql('a.tenant_id', target.targetType === 'saml_sp' ? 'a.target_id' : 'NULL')}
        FROM flow_assignments a
        JOIN flows f ON f.id = a.flow_id AND f.tenant_id = a.tenant_id
        WHERE a.tenant_id = ?
@@ -1135,15 +1161,20 @@ async function resolveAssignment(
          AND a.target_id = ?
          AND a.flow_kind = ?
          AND a.enabled = TRUE
-         AND f.status = 'published'
+         AND f.kind = a.flow_kind
+       AND f.is_active = TRUE
+       AND f.status = 'published'
          AND f.deleted_at IS NULL`,
       [tenantId, target.targetType, target.targetId, flowKind]
     );
     if (specific) return specific;
+    // RP login and registration both require an explicit assignment for the requested kind.
+    if (target.targetType === 'oidc_client') return null;
   }
 
   return db.queryOne<FlowAssignmentRow>(
-    `SELECT a.flow_id, a.target_type, a.target_id, a.flow_kind, f.published_version_id
+    `SELECT a.flow_id, a.target_type, a.target_id, a.flow_kind, f.published_version_id,
+            ${loginUiAvailabilitySql('a.tenant_id', target.samlSpId ? '?' : 'NULL')}
      FROM flow_assignments a
      JOIN flows f ON f.id = a.flow_id AND f.tenant_id = a.tenant_id
      WHERE a.tenant_id = ?
@@ -1151,9 +1182,11 @@ async function resolveAssignment(
        AND a.target_id IS NULL
        AND a.flow_kind = ?
        AND a.enabled = TRUE
+       AND f.kind = a.flow_kind
+       AND f.is_active = TRUE
        AND f.status = 'published'
        AND f.deleted_at IS NULL`,
-    [tenantId, flowKind]
+    [...(target.samlSpId ? [target.samlSpId, target.samlSpId] : []), tenantId, flowKind]
   );
 }
 
@@ -1230,6 +1263,30 @@ function normalizeRuntime(
     flow_kind: assignment.flow_kind,
     flow_id: assignment.flow_id,
     flow_version_id: version.id,
+    ui: {
+      ...runtime.ui,
+      steps: runtime.ui.steps.map((step) =>
+        (assignment.flow_kind !== 'login' && assignment.flow_kind !== 'registration') ||
+        assignment.target_type === 'oidc_client' ||
+        (assignment.login_ui_login_available === undefined &&
+          assignment.login_ui_registration_available === undefined)
+          ? step
+          : {
+              ...step,
+              content: {
+                ...step.content,
+                login_ui_flows: {
+                  login:
+                    assignment.login_ui_login_available === true ||
+                    assignment.login_ui_login_available === 1,
+                  registration:
+                    assignment.login_ui_registration_available === true ||
+                    assignment.login_ui_registration_available === 1,
+                },
+              },
+            }
+      ),
+    },
     protocol_context: requestContext
       ? {
           protocol: requestContext.protocol,
@@ -1278,6 +1335,8 @@ function getPreparedRuntimeContractCacheKey(
     assignment.flow_kind,
     assignment.target_type,
     assignment.target_id,
+    assignment.login_ui_login_available,
+    assignment.login_ui_registration_available,
     requestContext.protocol,
     requestContext.target_type,
     requestContext.target_id,
@@ -1998,13 +2057,20 @@ function createRequestContext(
     | 'saml_request_id'
     | 'saml_sp_entity_id'
     | 'return_to'
-  >
+  >,
+  flowKind: FlowKind
 ): FlowRequestContext {
   const requestedScope = parseStringList(body.requested_scope ?? body.scope);
   const locale = readOptionalString(body.requested_locale ?? body.locale, 64);
   const samlSpEntityId = readOptionalString(body.saml_sp_entity_id, 512) ?? target.samlSpId;
   return {
-    protocol: target.samlSpId ? 'saml' : target.clientId ? 'oidc' : 'direct',
+    // Login UI's standalone entry uses the OIDC authentication surface too; absence of an RP
+    // authorization request must not send its published protocol branch down the SAML path.
+    protocol: target.samlSpId
+      ? 'saml'
+      : target.clientId || flowKind === 'login' || flowKind === 'registration'
+        ? 'oidc'
+        : 'direct',
     target_type: target.targetType,
     target_id: target.targetId,
     client_id: target.clientId,
@@ -2029,7 +2095,11 @@ async function validateRuntimeAuthorizationChallengeBinding(
 
   // A SAML SP target takes the challenge of a SAML request; any other target must be an OIDC client.
   const samlTarget = requestContext.protocol === 'saml';
-  if (!samlTarget && (requestContext.protocol !== 'oidc' || !target.clientId)) {
+  if (
+    !samlTarget &&
+    target.targetType !== 'tenant' &&
+    (requestContext.protocol !== 'oidc' || !target.clientId)
+  ) {
     return jsonError(
       c,
       400,
@@ -2102,6 +2172,13 @@ async function validateRuntimeAuthorizationChallengeBinding(
   }
 
   const challengeClientId = readOptionalString(challenge.metadata?.client_id, 200);
+  if (target.targetType === 'tenant' && challengeClientId) {
+    // Login UI's tenant assignment owns authentication. The server-issued challenge, never a
+    // caller-supplied client ID, still binds the interaction to the RP being authorized.
+    target.clientId = challengeClientId;
+    requestContext.client_id = challengeClientId;
+    requestContext.protocol = 'oidc';
+  }
   if (!challengeClientId || challengeClientId !== target.clientId) {
     return jsonError(
       c,
@@ -3404,6 +3481,8 @@ function getSessionIdFromRequest(c: AuthContext): string | null {
 }
 
 async function getCurrentSession(c: AuthContext, tenantId: string): Promise<Session | null> {
+  const scoped = c.get?.(FLOW_SESSION_CONTEXT);
+  if (scoped) return scoped;
   const sessionId = getSessionIdFromRequest(c);
   if (!sessionId || !isShardedSessionId(sessionId)) return null;
   const { stub: sessionStore } = getSessionStoreBySessionId(c.env, sessionId, tenantId);
@@ -3426,7 +3505,11 @@ export async function getRecentVerifiedEmailSessionUserId(
   const amr = Array.isArray(rawAmr)
     ? rawAmr.filter((value): value is string => typeof value === 'string')
     : [];
-  if (!amr.includes('email_code') && !amr.includes('email_verification_protocol')) {
+  const scopedEmail =
+    session.data?.flow_authentication === interactionId &&
+    typeof session.data?.flow_email_verified_at === 'number' &&
+    session.data.flow_email_verified_at >= notBefore;
+  if (!scopedEmail && !amr.includes('email_code') && !amr.includes('email_verification_protocol')) {
     return null;
   }
   if (session.data?.runtime_interaction_id !== interactionId) {
@@ -4916,7 +4999,8 @@ async function resumeInteractionOnce(
   >(
     `SELECT id, flow_id, flow_version_id, user_id, client_id, saml_sp_id, state, current_node_id,
             current_step_id, context_json, contract_hash, signature, expires_at,
-            submit_claim_expires_at
+            submit_claim_expires_at,
+            ${loginUiAvailabilitySql('flow_interactions.tenant_id', 'flow_interactions.saml_sp_id')}
      FROM flow_interactions
      WHERE tenant_id = ? AND id = ? AND state IN ('created', 'active', 'completed') AND expires_at > ?`,
     [tenantId, interactionId, now]
@@ -5047,13 +5131,11 @@ async function resumeInteractionOnce(
   const assignment: FlowAssignmentRow = {
     flow_id: interaction.flow_id,
     flow_kind: runtime.flow_kind,
-    target_type: interaction.saml_sp_id
-      ? 'saml_sp'
-      : interaction.client_id
-        ? 'oidc_client'
-        : 'tenant',
-    target_id: interaction.saml_sp_id ?? interaction.client_id,
+    target_type: requestContext.target_type,
+    target_id: requestContext.target_id,
     published_version_id: interaction.flow_version_id,
+    login_ui_login_available: interaction.login_ui_login_available,
+    login_ui_registration_available: interaction.login_ui_registration_available,
   };
   const { contract, contractHash } = await prepareRuntimeContract({
     c,
@@ -5258,7 +5340,7 @@ export async function loginRuntimeInteractionStartHandler(c: AuthContext) {
     );
   }
   const requestContext = timeRuntimeStartValue(timing, 'request_context', () =>
-    createRequestContext(target, body)
+    createRequestContext(target, body, flowKind)
   );
   // Only the hash of the login nonce is kept (in the interaction's context, never sent back).
   if (body.saml_login_nonce !== undefined && body.saml_login_nonce !== null) {
@@ -5662,6 +5744,52 @@ function generateEmailVerificationNonce(): string {
     .replace(/=+$/g, '');
 }
 
+/** An email ownership proof is only accepted on the signed, active verification step. */
+export async function readRuntimeEmailVerificationStep(
+  c: AuthContext,
+  body: Record<string, unknown>
+) {
+  const tenantId = getTenantIdFromContext(c);
+  const interactionId = c.req.param('interaction_id');
+  if (!(await isLoginRuntimeFlowEnabled(c.env, tenantId)) || !interactionId) return null;
+  const db = createAuthContextFromHono(c, tenantId).coreAdapter;
+  const interaction = await db.queryOne<FlowInteractionRow>(
+    `SELECT id,flow_id,flow_version_id,user_id,client_id,saml_sp_id,state,current_node_id,
+      current_step_id,context_json,contract_hash,signature,expires_at
+     FROM flow_interactions WHERE tenant_id=? AND id=?`,
+    [tenantId, interactionId]
+  );
+  const secret = getRuntimeHmacSecret(c.env);
+  if (
+    !interaction ||
+    !secret ||
+    interaction.state !== 'active' ||
+    interaction.expires_at <= nowSeconds() ||
+    body.step_id !== interaction.current_step_id ||
+    !(await verifyContractSignature({
+      interactionId,
+      contractHash: interaction.contract_hash,
+      expiresAt: interaction.expires_at,
+      storedSignature: interaction.signature,
+      submittedContractHash: readString(body.contract_hash, 256),
+      submittedSignature: readString(body.signature, 512),
+      secret,
+    }))
+  )
+    return null;
+  const version = await getFlowVersion(
+    db,
+    tenantId,
+    interaction.flow_id,
+    interaction.flow_version_id
+  );
+  const runtime = version ? parseRuntimeSnapshot(version.runtime_snapshot_json) : null;
+  const current = runtime ? findCurrentStep(runtime, interaction) : null;
+  if (runtime?.flow_kind !== 'registration' || current?.step.component !== 'email_verification')
+    return null;
+  return interaction;
+}
+
 export async function loginRuntimeEmailVerificationChallengeHandler(c: AuthContext) {
   const tenantId = getTenantIdFromContext(c);
   if (!(await isLoginRuntimeFlowEnabled(c.env, tenantId))) {
@@ -5803,12 +5931,8 @@ export async function loginRuntimeEmailVerificationChallengeHandler(c: AuthConte
             {
               flow_id: interaction.flow_id,
               flow_kind: runtimeSnapshot.flow_kind,
-              target_type: interaction.saml_sp_id
-                ? 'saml_sp'
-                : interaction.client_id
-                  ? 'oidc_client'
-                  : 'tenant',
-              target_id: interaction.saml_sp_id ?? interaction.client_id,
+              target_type: requestContext.target_type,
+              target_id: requestContext.target_id,
               published_version_id: interaction.flow_version_id,
             },
             version,
@@ -6263,12 +6387,8 @@ async function hydratedInteractionRuntime(
       {
         flow_id: interaction.flow_id,
         flow_kind: runtimeSnapshot.flow_kind,
-        target_type: interaction.saml_sp_id
-          ? 'saml_sp'
-          : interaction.client_id
-            ? 'oidc_client'
-            : 'tenant',
-        target_id: interaction.saml_sp_id ?? interaction.client_id,
+        target_type: requestContext.target_type,
+        target_id: requestContext.target_id,
         published_version_id: interaction.flow_version_id,
       },
       version,
@@ -6778,12 +6898,8 @@ async function submitClaimedRuntimeStep(input: {
             {
               flow_id: interaction.flow_id,
               flow_kind: runtimeSnapshot.flow_kind,
-              target_type: interaction.saml_sp_id
-                ? 'saml_sp'
-                : interaction.client_id
-                  ? 'oidc_client'
-                  : 'tenant',
-              target_id: interaction.saml_sp_id ?? interaction.client_id,
+              target_type: requestContext.target_type,
+              target_id: requestContext.target_id,
               published_version_id: interaction.flow_version_id,
             },
             version,
@@ -6818,6 +6934,23 @@ async function submitClaimedRuntimeStep(input: {
       'contact_administrator',
       interactionId
     );
+  }
+
+  // Enforce the offered methods on submission as well as in the rendered contract.
+  if (selectedHandle && SIGN_IN_SELECTOR_COMPONENTS.has(current.step.component)) {
+    const offered = parseJsonRecord(current.step.config).output_handles;
+    if (!Array.isArray(offered) || !offered.includes(selectedHandle)) {
+      return runtimeError(
+        c,
+        400,
+        'authentication_method_unavailable',
+        'The selected authentication method is not available in this service flow',
+        'AR_FLOW_AUTH_METHOD_UNAVAILABLE',
+        'recoverable',
+        'retry_step',
+        interactionId
+      );
+    }
   }
 
   const sessionForChallenge = await resolveSessionForChallenge(

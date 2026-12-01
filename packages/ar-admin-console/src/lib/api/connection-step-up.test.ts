@@ -8,6 +8,7 @@ const testTenant = vi.hoisted(() => ({ tenantId: 'connection-test' }));
 vi.mock('#lib/auth/tenant-scope.svelte.js', () => ({ tenantScope: testTenant }));
 
 import { startAuthentication } from '@simplewebauthn/browser';
+import { httpClients } from './clients';
 import { setStepUpPrompt, StepUpCancelledError } from './admin-step-up';
 import {
 	httpSamlProviders,
@@ -90,6 +91,21 @@ interface Mutation {
 	run: () => Promise<unknown>;
 }
 const mutations: Mutation[] = [
+	{
+		name: 'RP enable',
+		path: '/api/admin/clients/client',
+		method: 'PUT',
+		success: {
+			client: {
+				client_id: 'client',
+				client_name: 'RP',
+				enabled: true,
+				redirect_uris: ['https://example.com/callback'],
+				updated_at: 2
+			}
+		},
+		run: () => httpClients.setEnabled('client', true, 1)
+	},
 	{
 		name: 'SAML SP create',
 		path: '/api/admin/saml-providers',
@@ -187,13 +203,15 @@ const mutations: Mutation[] = [
 ];
 
 /** Uses the actual HTTP adapters and existing factor/receipt implementation, mocking only fetch and WebAuthn. */
-function stubTrustStepUp(mutation: Mutation) {
+function stubTrustStepUp(mutation: Mutation, registered = true) {
 	const writes: RequestInit[] = [];
 	const paths: string[] = [];
 	vi.stubGlobal(
 		'fetch',
 		vi.fn(async (url: string, init: RequestInit = {}) => {
 			paths.push(url);
+			if (url === '/api/admin/me/step-up/requirements')
+				return json({ second_factor_registered: registered });
 			if (url === mutation.path && init.method === mutation.method) {
 				writes.push(init);
 				return new Headers(init.headers).get('authrim-step-up-receipt') === 'trust-receipt'
@@ -228,6 +246,24 @@ function stubTrustStepUp(mutation: Mutation) {
 }
 
 describe('connection writes meet the existing federation trust step-up', () => {
+	it('stops RP activation before the passkey when no accepted second factor is registered', async () => {
+		const mutation = mutations.find((item) => item.name === 'RP enable')!;
+		const { paths, writes } = stubTrustStepUp(mutation, false);
+		const prompt = vi.fn(async () => true);
+		const unregister = setStepUpPrompt(prompt);
+		try {
+			await expect(mutation.run()).rejects.toBeInstanceOf(StepUpCancelledError);
+		} finally {
+			unregister();
+		}
+		expect(prompt).toHaveBeenCalledWith(
+			expect.objectContaining({ blocked: 'second_factor_missing' })
+		);
+		expect(startAuthentication).not.toHaveBeenCalled();
+		expect(writes).toHaveLength(1);
+		expect(paths).toEqual([mutation.path, '/api/admin/me/step-up/requirements']);
+	});
+
 	it.each(mutations)(
 		'$name retries the identical HTTP payload after both factors and receipt',
 		async (mutation) => {
@@ -246,6 +282,7 @@ describe('connection writes meet the existing federation trust step-up', () => {
 			expect(paths).toEqual([
 				...(mutation.name === 'SAML mapping save' ? [mutation.path] : []),
 				mutation.path,
+				'/api/admin/me/step-up/requirements',
 				'/api/admin/me/reauth/passkey/options',
 				'/api/admin/me/reauth/passkey/verify',
 				'/api/admin/me/second-factors',
@@ -401,7 +438,7 @@ describe('connection writes meet the existing federation trust step-up', () => {
 		expect(JSON.stringify(answers)).toBe(before);
 		expect(answers.op.clientSecret).toBe(oidc.client_secret);
 		expect(writes).toHaveLength(1);
-		expect(paths).toEqual([mutation.path]);
+		expect(paths).toEqual([mutation.path, '/api/admin/me/step-up/requirements']);
 		expect(startAuthentication).not.toHaveBeenCalled();
 	});
 });

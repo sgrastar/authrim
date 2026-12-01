@@ -77,6 +77,12 @@ describe('profileAllowsSignUp', () => {
     ...overrides,
   });
 
+  it('does not register through an RP login interaction', async () => {
+    expect(
+      await profileAllowsSignUp(context(), 'tenant-1', flow({ source: 'rp_login' }), 'passkey')
+    ).toBe(false);
+    expect(mocks.readProfile).not.toHaveBeenCalled();
+  });
   it('allows without a read for no Flow or the default profile', async () => {
     expect(await profileAllowsSignUp(context(), 'tenant-1', NO_POLICY, 'passkey')).toBe(true);
     expect(

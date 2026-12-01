@@ -107,6 +107,7 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
 });
 
 import {
+  addAccountEmail,
   completeAccountIdentifierReplacementHandler,
   getAccountIdentifierReplacementHandler,
   startAccountIdentifierReplacementHandler,
@@ -183,6 +184,36 @@ describe('account identifier replacement handlers', () => {
     });
   });
 
+  it('adds an administrator-provided email as unverified', async () => {
+    mocks.coreQueryOne.mockImplementation(async (sql: string) =>
+      sql.includes('FROM contact_points')
+        ? {
+            account_id: 'account:account-a',
+            subject_id: 'subject:account-a',
+            verification_state: 'unverified',
+            lifecycle_state: 'active',
+          }
+        : { id: 'account:account-a', primary_subject_id: 'subject:account-a' }
+    );
+    mocks.queryOne.mockResolvedValueOnce({ value_json: JSON.stringify('new@example.com') });
+    await addAccountEmail(context() as never, {
+      tenantId: 'tenant-a',
+      accountId: 'account-a',
+      challengeId: 'identifier-replacement-admin-addition',
+      email: 'new@example.com',
+      idempotencyKeySha256: 'a'.repeat(64),
+      verified: false,
+    });
+    expect(mocks.coreExecute).toHaveBeenCalledWith(
+      expect.stringContaining('INSERT INTO contact_points'),
+      expect.arrayContaining(['unverified'])
+    );
+    expect(mocks.execute).toHaveBeenCalledWith(
+      expect.stringContaining('INSERT INTO identity_sensitive_values'),
+      expect.arrayContaining([JSON.stringify('new@example.com')])
+    );
+  });
+
   it('starts an initial email addition when the account has no email', async () => {
     mocks.findById.mockResolvedValueOnce({ email: null });
 
@@ -256,8 +287,10 @@ describe('account identifier replacement handlers', () => {
       expect.anything()
     );
     expect(mocks.coreExecute).toHaveBeenCalledWith(
-      expect.stringMatching(/INSERT INTO contact_points[\s\S]*verification_state = 'verified'/u),
-      expect.arrayContaining(['canonical-sensitive://tenant-a/account-a/email'])
+      expect.stringMatching(
+        /INSERT INTO contact_points[\s\S]*verification_state = excluded.verification_state/u
+      ),
+      expect.arrayContaining(['canonical-sensitive://tenant-a/account-a/email', 'verified'])
     );
     expect(mocks.execute).toHaveBeenCalledWith(
       expect.stringContaining('INSERT INTO identity_sensitive_values'),

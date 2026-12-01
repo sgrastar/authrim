@@ -111,6 +111,17 @@ export function fakeTenants(options: FakeTenantsOptions = {}): TenantsClient {
 	};
 
 	return {
+		async flowPresets() {
+			await fail('flowPresets');
+			return ['login', 'registration'].map((kind) => ({
+				id: `preset-${kind}`,
+				displayName: kind === 'login' ? 'Sign in' : 'Sign up',
+				kind,
+				versionId: `version-${kind}`,
+				readOnly: false,
+				isDefault: true
+			}));
+		},
 		async list() {
 			await fail('list');
 			return {

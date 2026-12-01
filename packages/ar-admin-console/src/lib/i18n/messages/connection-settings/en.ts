@@ -1,6 +1,26 @@
 import type { jaConnectionSettings } from './ja';
 
 export const enConnectionSettings: Record<keyof typeof jaConnectionSettings, string> = {
+	'cs.serviceFlow.sectionTitle': 'Direct Auth sign-up and sign-in',
+	'cs.serviceFlow.registrationTitle': 'Sign-up',
+	'cs.serviceFlow.registrationHelp':
+		'Configure sign-up through Direct Auth on this RP. Hosted sign-up uses the registration flow explicitly assigned to Login UI.',
+	'cs.serviceFlow.registrationMissing':
+		'Sign-up is not configured. Save this RP registration flow to enable sign-up.',
+	'cs.serviceFlow.title': 'Sign-in',
+	'cs.serviceFlow.help':
+		'Configure screens, methods, consent and sessions for Direct Auth on this RP. Hosted sign-in uses the flow explicitly assigned to Login UI.',
+	'cs.serviceFlow.screen': 'Sign-in screen',
+	'cs.serviceFlow.missing':
+		'Direct Auth sign-in is not configured. Save this RP flow to use Direct Auth.',
+	'cs.serviceFlow.unsupported':
+		'This form cannot edit this definition. Saving is blocked to preserve its screens and branches.',
+	'cs.serviceFlow.saveFailed':
+		'Could not save the service flow. Reload to check the saved definition.',
+	'cs.serviceFlow.invalid': 'Check the service-flow settings.',
+	'cs.serviceFlow.noAccess': 'You do not have permission to read this service flow.',
+	'cs.serviceFlow.addConsent': 'Add consent step',
+
 	'cs.live.jitPolicy': 'First sign-in account creation and email linking',
 	'cs.live.versionMissing': 'The API did not provide a saved version. Reload before editing.',
 	'cs.live.runtime': 'Token lifetime and security policy',

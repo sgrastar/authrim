@@ -301,6 +301,11 @@ describe('a completed sign-in', () => {
           stitched_from_existing: false,
           usage: 'signup',
           created_at: T0,
+          code_data: expect.objectContaining({
+            clientId: 'client-a',
+            userId: 'user-1',
+            codeChallenge: 'code-challenge-a',
+          }) as unknown,
         },
       });
       expect(M.createSession).not.toHaveBeenCalled();

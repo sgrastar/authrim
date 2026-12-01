@@ -34,13 +34,26 @@
 		asker.settle(go);
 		onanswer?.(go);
 	}
+	function confirm() {
+		if (request?.blocked === 'second_factor_missing') {
+			// Keep the original page and its draft while the admin registers their own factor.
+			window.open('/admin/me#second-factors', '_blank', 'noopener,noreferrer');
+		}
+		settle(!request?.blocked);
+	}
 </script>
 
 <ConfirmDialog
 	open={request !== null}
-	title={t('stepUp.title')}
+	title={t(request?.blocked ? `stepUp.${request.blocked}.title` : 'stepUp.title')}
 	body={request ? stepUpPromptBody(request, t) : ''}
-	confirmLabel={t('stepUp.confirm')}
-	onconfirm={() => settle(true)}
+	confirmLabel={t(
+		request?.blocked === 'second_factor_missing'
+			? 'stepUp.register'
+			: request?.blocked
+				? 'common.close'
+				: 'stepUp.confirm'
+	)}
+	onconfirm={confirm}
 	oncancel={() => settle(false)}
 />

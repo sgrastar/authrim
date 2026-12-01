@@ -151,6 +151,38 @@ describe('candidate selection', () => {
     expect(await taken({ expires_at: now })).toBe(true);
   });
 
+  it.each([undefined, '72'])('keeps a newly created demo for 72 hours with TTL %s', async (ttl) => {
+    env = await makeEnv(testDb, { TENANT_TTL_HOURS: ttl });
+    const { ticket, status } = await startAndCreate(env, upstream);
+    expect(ticket).toBeTruthy();
+    expect(await status?.json()).toMatchObject({ state: 'ready' });
+    const stored = allRows(testDb)[0];
+    const id = String(stored.id);
+    const createdAt = Number(stored.created_at);
+    const expiresAt = Number(stored.expires_at);
+    expect(expiresAt - createdAt).toBe(72 * 3600);
+    model.tenants.set(id, 'active');
+    for (const now of [createdAt + 24 * 3600, expiresAt - 1]) {
+      upstream.clock.now = now * 1000;
+      expect(await run()).toMatchObject({ claimed: 0, errors: 0 });
+      expect(stateOf(id)).toBe('handed_off');
+      expect(deletesFor(id)).toHaveLength(0);
+    }
+    upstream.clock.now = expiresAt * 1000;
+    expect(await run()).toMatchObject({ claimed: 1, deleting: 1, errors: 0 });
+    expect(deletesFor(id)).toHaveLength(1);
+  });
+
+  it('keeps an existing demo on its stored 24-hour deadline after the default changes', async () => {
+    env = await makeEnv(testDb, { TENANT_TTL_HOURS: undefined });
+    const now = nowSeconds();
+    const id = seed({ created_at: now - 24 * 3600, expires_at: now });
+    model.tenants.set(id, 'active');
+    expect(await run()).toMatchObject({ claimed: 1, deleting: 1, errors: 0 });
+    expect(row(id)?.expires_at).toBe(now);
+    expect(deletesFor(id)).toHaveLength(1);
+  });
+
   it('takes a failed row 300 seconds after it failed, not one second before', async () => {
     const now = nowSeconds();
     expect(await taken({ state: 'failed', updated_at: now - 299 })).toBe(false);

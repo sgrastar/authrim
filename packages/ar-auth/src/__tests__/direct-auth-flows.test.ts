@@ -1,5 +1,21 @@
+// These credential primitive tests run after service-flow admission. The real gate is exercised
+// end to end by sign-in-sequence.test.ts, including denied and unbound requests.
+vi.mock('../direct-auth-service-flow', () => ({ requireDirectServiceFlow: async () => null }));
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { Buffer } from 'node:buffer';
 import { invitationHolderForEmail } from '@authrim/ar-lib-core/services/invitation-auth-core';
+
+type CoreUserFixture = {
+  id: string;
+  is_active?: boolean | number;
+  user_type?: string;
+  email_verified?: boolean;
+  phone_number_verified?: boolean;
+  created_at?: number;
+  updated_at?: number;
+  last_login_at?: number | null;
+};
+type PiiUserFixture = { id: string; email?: string | null; name?: string | null };
 
 const mocks = vi.hoisted(() => {
   const authCodeStore = {
@@ -18,11 +34,12 @@ const mocks = vi.hoisted(() => {
     getSessionRpc: vi.fn(),
   };
   const coreAdapter = {
+    query: vi.fn(async () => []),
     execute: vi.fn(),
     queryOne: vi.fn(),
   };
   const userCore = {
-    findById: vi.fn(),
+    findById: vi.fn<(id: string) => Promise<CoreUserFixture | null>>(),
     createUser: vi.fn(),
     updatePIIStatus: vi.fn(),
     updateLastLogin: vi.fn(),
@@ -35,11 +52,14 @@ const mocks = vi.hoisted(() => {
     create: vi.fn(),
   };
   const emailNotifier = {
-    send: vi.fn(),
+    send: vi.fn<
+      (_payload: unknown) => Promise<{ success: boolean; messageId?: string; error?: string }>
+    >(),
   };
   const userPII = {
-    findById: vi.fn(),
-    findByTenantAndEmail: vi.fn(),
+    findById: vi.fn<(id: string) => Promise<PiiUserFixture | null>>(),
+    findByTenantAndEmail:
+      vi.fn<(tenant: string, email: string) => Promise<PiiUserFixture | null>>(),
     createPII: vi.fn(),
   };
 
@@ -52,7 +72,7 @@ const mocks = vi.hoisted(() => {
     userCore,
     passkey,
     emailNotifier,
-    getNotifier: vi.fn(),
+    getNotifier: vi.fn<(_channel: string) => typeof emailNotifier | null>(),
     userPII,
     getClient: vi.fn(),
     getWebOriginRegistry: vi.fn(),
@@ -325,21 +345,27 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
     ensureDatabaseAdapter: mocks.ensureDatabaseAdapter,
     resolveAccountDataContextFromHono: mocks.resolveAccountDataContextFromHono,
     ensureAccountAuthenticationState: vi.fn(async (_env, _tenant, _user, loader) => loader()),
-    advancePasskeyAuthenticationState: vi.fn(async (_env, input, loader) => {
-      const account = await loader();
-      if (!account || account.lifecycle !== 'active') {
-        throw new Error('account_authentication_not_allowed');
+    advancePasskeyAuthenticationState: vi.fn(
+      async (
+        _env: Parameters<typeof actual.advancePasskeyAuthenticationState>[0],
+        input: Parameters<typeof actual.advancePasskeyAuthenticationState>[1],
+        loader: Parameters<typeof actual.advancePasskeyAuthenticationState>[2]
+      ) => {
+        const account = await loader();
+        if (!account || account.lifecycle !== 'active') {
+          throw new Error('account_authentication_not_allowed');
+        }
+        return mocks.advancePasskeyCounterRpc(
+          input.tenantId,
+          input.userId,
+          `account:${input.userId}`,
+          input.credentialId,
+          input.storedCounter,
+          input.observedCounter,
+          input.observedAtMs
+        );
       }
-      return mocks.advancePasskeyCounterRpc(
-        input.tenantId,
-        input.userId,
-        `account:${input.userId}`,
-        input.credentialId,
-        input.storedCounter,
-        input.observedCounter,
-        input.observedAtMs
-      );
-    }),
+    ),
     getSessionRevocationStore: vi.fn(() => ({
       advancePasskeyCounterRpc: mocks.advancePasskeyCounterRpc,
     })),
@@ -371,16 +397,21 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
         getNotifier: mocks.getNotifier,
       },
     })),
-    produceNotificationDelivery: vi.fn(async (_env, input) => {
-      const notifier = mocks.getNotifier('email');
-      if (!notifier) throw new Error('notification_delivery_provider_order_unavailable');
-      const result = await notifier.send(input.payload);
-      return {
-        reference: { intentId: input.intentId },
-        bindingRef: 'TDB_SHARED_CORE',
-        delivery: result.success ? 'delivered' : 'permanent_failure',
-      };
-    }),
+    produceNotificationDelivery: vi.fn(
+      async (
+        _env: Parameters<typeof actual.produceNotificationDelivery>[0],
+        input: Parameters<typeof actual.produceNotificationDelivery>[1]
+      ) => {
+        const notifier = mocks.getNotifier('email');
+        if (!notifier) throw new Error('notification_delivery_provider_order_unavailable');
+        const result = await notifier.send(input.payload);
+        return {
+          reference: { intentId: input.intentId },
+          bindingRef: 'TDB_SHARED_CORE',
+          delivery: result.success ? 'delivered' : 'permanent_failure',
+        };
+      }
+    ),
     publishEvent: mocks.publishEvent,
     getLogger: vi.fn(() => ({
       module: () => ({
@@ -853,7 +884,10 @@ describe('Direct Auth primary passkey and email-code flows', () => {
     expect(mocks.challengeStore.storeChallengeRpc).toHaveBeenCalledWith(
       expect.objectContaining({
         type: 'direct_passkey_login',
-        metadata: expect.objectContaining({ usage: 'reauth', reauth_user_id: 'user_existing' }),
+        metadata: expect.objectContaining({
+          usage: 'reauth',
+          reauth_user_id: 'user_existing',
+        }) as unknown,
       })
     );
   });
@@ -961,7 +995,7 @@ describe('Direct Auth primary passkey and email-code flows', () => {
                 usage: 'reauth',
                 reauth_user_id: 'user_existing',
                 authorization_challenge_id: 'saml_challenge_1',
-              }),
+              }) as unknown,
             })
           );
         } else {
@@ -1002,11 +1036,11 @@ describe('Direct Auth primary passkey and email-code flows', () => {
 
     expect(response.status).toBe(200);
     expect(body).toMatchObject({
-      challenge_id: expect.any(String),
+      challenge_id: expect.any(String) as unknown,
       options: expect.objectContaining({
         challenge: 'passkey-login-challenge',
         rpId: 'app.example.com',
-      }),
+      }) as unknown,
     });
     expect(mocks.generateAuthenticationOptions).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -1028,7 +1062,7 @@ describe('Direct Auth primary passkey and email-code flows', () => {
           origin: 'https://app.example.com',
           rpID: 'app.example.com',
           usage: 'login',
-        }),
+        }) as unknown,
       })
     );
   }, 10_000);
@@ -1295,7 +1329,7 @@ describe('Direct Auth primary passkey and email-code flows', () => {
 
     expect(response.status).toBe(200);
     expect(body).toMatchObject({
-      direct_auth_artifact: expect.any(String),
+      direct_auth_artifact: expect.any(String) as unknown,
       expires_in: 60,
     });
     expect(mocks.advancePasskeyCounterRpc).toHaveBeenCalledWith(
@@ -1327,8 +1361,8 @@ describe('Direct Auth primary passkey and email-code flows', () => {
           passkey_id: 'passkey_1',
           transaction_id: 'transaction_1',
           // When the assertion was verified, for the session redeemed from it.
-          proven_at: expect.any(Number),
-        }),
+          proven_at: expect.any(Number) as unknown,
+        }) as unknown,
       })
     );
   });
@@ -1708,7 +1742,7 @@ describe('Direct Auth primary passkey and email-code flows', () => {
     const body = await response.json();
 
     expect(response.status).toBe(200);
-    expect(body).toMatchObject({ direct_auth_artifact: expect.any(String) });
+    expect(body).toMatchObject({ direct_auth_artifact: expect.any(String) as unknown });
     expect(JSON.stringify(body)).not.toContain('private-row');
     expect(mocks.authCodeStore.storeCodeRpc).toHaveBeenCalled();
   });
@@ -1773,7 +1807,7 @@ describe('Direct Auth primary passkey and email-code flows', () => {
     });
     expect(mocks.challengeStore.storeChallengeRpc).toHaveBeenLastCalledWith(
       expect.objectContaining({
-        metadata: expect.objectContaining({ attempt_interaction_id: 'int-1' }),
+        metadata: expect.objectContaining({ attempt_interaction_id: 'int-1' }) as unknown,
       })
     );
 
@@ -1876,7 +1910,7 @@ describe('Direct Auth primary passkey and email-code flows', () => {
         metadata: expect.objectContaining({
           origin: 'https://login.test.authrim.com',
           rpID: 'login.test.authrim.com',
-        }),
+        }) as unknown,
       })
     );
   });
@@ -2004,10 +2038,10 @@ describe('Direct Auth primary passkey and email-code flows', () => {
 
     expect(response.status).toBe(200);
     expect(body).toMatchObject({
-      challenge_id: expect.any(String),
+      challenge_id: expect.any(String) as unknown,
       options: expect.objectContaining({
         challenge: 'passkey-signup-challenge',
-      }),
+      }) as unknown,
     });
     expect(mocks.userCore.createUser).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -2034,12 +2068,12 @@ describe('Direct Auth primary passkey and email-code flows', () => {
           code_challenge: 'signup-pkce-challenge',
           origin: 'https://app.example.com',
           custom_fields: { affiliation: 'Faculty' },
-        }),
+        }) as unknown,
       })
     );
     expect(mocks.challengeStore.storeChallengeRpc).toHaveBeenCalledWith(
       expect.objectContaining({
-        id: expect.stringMatching(/^direct_passkey_signup_map:/),
+        id: expect.stringMatching(/^direct_passkey_signup_map:/) as unknown,
         type: 'direct_passkey_signup_map',
         userId: 'user_new',
       })
@@ -2106,9 +2140,11 @@ describe('Direct Auth primary passkey and email-code flows', () => {
         flow: 'passkey',
         email: null,
         runtimeUser: expect.objectContaining({
-          piiFields: expect.not.objectContaining({ email: true }),
-          sensitiveValues: expect.not.objectContaining({ email: expect.anything() }),
-        }),
+          piiFields: expect.not.objectContaining({ email: true }) as unknown,
+          sensitiveValues: expect.not.objectContaining({
+            email: expect.anything() as unknown,
+          }) as unknown,
+        }) as unknown,
       })
     );
     const provisioningCallOrder =
@@ -2122,7 +2158,9 @@ describe('Direct Auth primary passkey and email-code flows', () => {
         userName: 'user_new',
         userDisplayName: 'user_new',
         // User verification is always required.
-        authenticatorSelection: expect.objectContaining({ userVerification: 'required' }),
+        authenticatorSelection: expect.objectContaining({
+          userVerification: 'required',
+        }) as unknown,
       })
     );
   });
@@ -2429,7 +2467,7 @@ describe('Direct Auth primary passkey and email-code flows', () => {
         metadata: expect.objectContaining({
           origin: 'https://login.test.authrim.com',
           rpID: 'login.test.authrim.com',
-        }),
+        }) as unknown,
       })
     );
   });
@@ -2483,7 +2521,7 @@ describe('Direct Auth primary passkey and email-code flows', () => {
       expect.objectContaining({ requireUserVerification: true })
     );
     expect(body).toMatchObject({
-      direct_auth_artifact: expect.any(String),
+      direct_auth_artifact: expect.any(String) as unknown,
       expires_in: 60,
       is_new_user: true,
     });
@@ -2689,7 +2727,7 @@ describe('Direct Auth primary passkey and email-code flows', () => {
         invitationId: 'invite_1',
         tenantId: 'tenant_test',
         holder: await invitationHolderForEmail('new@example.com'),
-        now: expect.any(Number),
+        now: expect.any(Number) as unknown,
       });
       expect(mocks.reserveInvitationUse.mock.invocationCallOrder[0]).toBeLessThan(
         mocks.userCore.createUser.mock.invocationCallOrder[0]
@@ -2698,7 +2736,7 @@ describe('Direct Auth primary passkey and email-code flows', () => {
         expect.objectContaining({
           id: 'direct_passkey_signup:user_new',
           userId: 'user_new',
-          metadata: expect.objectContaining(reserved),
+          metadata: expect.objectContaining(reserved) as unknown,
         })
       );
       // Bound to the account once it exists, so it can only be applied to that account.
@@ -2898,7 +2936,7 @@ describe('Direct Auth primary passkey and email-code flows', () => {
         invitationId: 'invite_1',
         tenantId: 'tenant_test',
         userId: 'user_new',
-        now: expect.any(Number),
+        now: expect.any(Number) as unknown,
       });
       expect(mocks.applyInvitationAssignments).toHaveBeenCalledTimes(1);
       // The role is defined where the invitation is; assigned in the account's database.
@@ -3027,6 +3065,63 @@ describe('Direct Auth primary passkey and email-code flows', () => {
     });
   });
 
+  it.each([null, 1, {}, ''])(
+    'rejects malformed optional RP IDs during passkey addition: %j',
+    async (client_id) => {
+      const { directPasskeyRegisterStartHandler } = await import('../direct-auth');
+      const response = await directPasskeyRegisterStartHandler(
+        createContext(
+          { client_id },
+          {
+            ...webHeaders(),
+            authorization: 'Bearer 0_session_existing',
+          }
+        ) as never
+      );
+      expect(response.status).toBe(400);
+      expect(mocks.generateRegistrationOptions).not.toHaveBeenCalled();
+    }
+  );
+
+  it.each([true, false])(
+    'uses the shared RP ID for authenticated passkey addition only at an opted-in origin: %s',
+    async (allowed) => {
+      mocks.getClient.mockResolvedValue({
+        client_id: 'web-client',
+        application_type: 'web',
+        allowed_redirect_origins: ['https://app.example.com'],
+        webauthn_related_origins: [
+          allowed ? 'https://app.example.com' : 'https://other.example.com',
+        ],
+      });
+      const { directPasskeyRegisterStartHandler } = await import('../direct-auth');
+      const response = await directPasskeyRegisterStartHandler(
+        createContext(
+          { client_id: 'web-client' },
+          {
+            ...webHeaders(),
+            authorization: 'Bearer 0_session_existing',
+          }
+        ) as never
+      );
+      expect(response.status).toBe(allowed ? 200 : 403);
+      if (allowed) {
+        expect(mocks.generateRegistrationOptions).toHaveBeenCalledWith(
+          expect.objectContaining({ rpID: 'issuer.example.com' })
+        );
+        expect(mocks.challengeStore.storeChallengeRpc).toHaveBeenCalledWith(
+          expect.objectContaining({
+            metadata: expect.objectContaining({
+              client_id: 'web-client',
+              related_origin: true,
+              rpID: 'issuer.example.com',
+            }) as unknown,
+          })
+        );
+      } else expect(mocks.generateRegistrationOptions).not.toHaveBeenCalled();
+    }
+  );
+
   it('starts authenticated passkey registration with existing credentials excluded', async () => {
     mocks.passkey.findByUserId.mockResolvedValue([
       {
@@ -3052,10 +3147,10 @@ describe('Direct Auth primary passkey and email-code flows', () => {
 
     expect(response.status).toBe(200);
     expect(body).toMatchObject({
-      challenge_id: expect.any(String),
+      challenge_id: expect.any(String) as unknown,
       options: expect.objectContaining({
         challenge: 'passkey-signup-challenge',
-      }),
+      }) as unknown,
     });
     expect(mocks.generateRegistrationOptions).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -3072,7 +3167,7 @@ describe('Direct Auth primary passkey and email-code flows', () => {
           authenticatorAttachment: 'platform',
           // User verification is always required.
           userVerification: 'required',
-        }),
+        }) as unknown,
       })
     );
     expect(mocks.challengeStore.storeChallengeRpc).toHaveBeenCalledWith(
@@ -3085,7 +3180,7 @@ describe('Direct Auth primary passkey and email-code flows', () => {
           display_name: 'Work laptop',
           origin: 'https://app.example.com',
           rpID: 'app.example.com',
-        }),
+        }) as unknown,
       })
     );
   });
@@ -3116,7 +3211,7 @@ describe('Direct Auth primary passkey and email-code flows', () => {
           authenticatorSelection: expect.objectContaining({
             userVerification: 'required',
             residentKey: 'preferred',
-          }),
+          }) as unknown,
         })
       );
     }
@@ -3140,7 +3235,7 @@ describe('Direct Auth primary passkey and email-code flows', () => {
           authenticatorSelection: expect.objectContaining({
             userVerification: 'required',
             residentKey: 'preferred',
-          }),
+          }) as unknown,
         })
       );
     }
@@ -3174,7 +3269,7 @@ describe('Direct Auth primary passkey and email-code flows', () => {
         metadata: expect.objectContaining({
           origin: 'https://login.test.authrim.com',
           rpID: 'login.test.authrim.com',
-        }),
+        }) as unknown,
       })
     );
   });
@@ -3216,7 +3311,7 @@ describe('Direct Auth primary passkey and email-code flows', () => {
       expect.objectContaining({ requireUserVerification: true })
     );
     expect(body).toMatchObject({
-      credential_id: expect.any(String),
+      credential_id: expect.any(String) as unknown,
       public_key: Buffer.from([6, 5, 4, 3]).toString('base64'),
       authenticator_type: 'platform',
       transports: ['internal'],
@@ -3541,7 +3636,7 @@ describe('Direct Auth primary passkey and email-code flows', () => {
       expect.objectContaining({
         type: 'direct_email_code',
         ttl: body.expires_in,
-        notAfterMs: expect.any(Number),
+        notAfterMs: expect.any(Number) as unknown,
       })
     );
   });
@@ -3619,6 +3714,7 @@ describe('Direct Auth primary passkey and email-code flows', () => {
           return options.registrationFlow
             ? {
                 runtime_snapshot_json: JSON.stringify({
+                  flow_kind: 'registration',
                   ui: {
                     steps: [{ id: 'reg', component: 'registration_method_selector', config: {} }],
                   },
@@ -3703,11 +3799,11 @@ describe('Direct Auth primary passkey and email-code flows', () => {
       ).toMatchObject({ sign_up_available: false });
     });
 
-    it('keeps the generic behaviour for the default option and for other interactions', async () => {
+    it('keeps private RP login replies without registering an unknown address', async () => {
       serve({ signInConfig: { unregistered_signin: 'generic' } });
       const generic = await send('new@example.com');
       expect(generic.status).toBe(200);
-      expect(mocks.userCore.createUser).toHaveBeenCalled();
+      expect(mocks.userCore.createUser).not.toHaveBeenCalled();
 
       vi.clearAllMocks();
       serve({ signInConfig: { unregistered_signin: 'guide' }, state: 'completed' });
@@ -3870,7 +3966,7 @@ describe('Direct Auth primary passkey and email-code flows', () => {
 
     expect(response.status).toBe(200);
     expect(body).toMatchObject({
-      attempt_id: expect.any(String),
+      attempt_id: expect.any(String) as unknown,
       expires_in: 300,
       masked_email: 'n***w@example.com',
     });
@@ -3900,7 +3996,7 @@ describe('Direct Auth primary passkey and email-code flows', () => {
           channel: 'browser',
           code_challenge: 'email-pkce-challenge',
           email_hash: 'hashed-email',
-        }),
+        }) as unknown,
       })
     );
   });
@@ -3947,7 +4043,10 @@ describe('Direct Auth primary passkey and email-code flows', () => {
     expect(response.status).toBe(200);
     expect(storedEmailCodes()).toHaveLength(1);
     expect(storedEmailCodes()[0][0]).toMatchObject({
-      metadata: expect.objectContaining({ usage: 'reauth', reauth_user_id: 'user_existing' }),
+      metadata: expect.objectContaining({
+        usage: 'reauth',
+        reauth_user_id: 'user_existing',
+      }) as unknown,
     });
   });
 
@@ -4079,12 +4178,12 @@ describe('Direct Auth primary passkey and email-code flows', () => {
     expect(deliveryFailureResponse.status).toBe(200);
     expect(absentAccountResponse.status).toBe(200);
     expect(deliveryFailureBody).toMatchObject({
-      attempt_id: expect.any(String),
+      attempt_id: expect.any(String) as unknown,
       expires_in: 300,
       masked_email: 's***e@example.com',
     });
     expect(absentAccountBody).toMatchObject({
-      attempt_id: expect.any(String),
+      attempt_id: expect.any(String) as unknown,
       expires_in: 300,
       masked_email: 's***e@example.com',
     });
@@ -4181,8 +4280,8 @@ describe('Direct Auth primary passkey and email-code flows', () => {
         email: 'new@example.com',
         runtimeUser: expect.objectContaining({
           sourceRef: 'auth:email_code',
-          sensitiveValues: expect.objectContaining({ email: 'new@example.com' }),
-        }),
+          sensitiveValues: expect.objectContaining({ email: 'new@example.com' }) as unknown,
+        }) as unknown,
       })
     );
     // No code yet: only the record that resumes this send, as the sign-up it is.
@@ -4229,7 +4328,7 @@ describe('Direct Auth primary passkey and email-code flows', () => {
     expect(mocks.challengeStore.storeChallengeRpc).toHaveBeenCalledWith(
       expect.objectContaining({
         type: 'direct_email_code',
-        metadata: expect.objectContaining({ usage: 'signup' }),
+        metadata: expect.objectContaining({ usage: 'signup' }) as unknown,
       })
     );
   });
@@ -4504,7 +4603,7 @@ describe('Direct Auth primary passkey and email-code flows', () => {
 
     expect(response.status).toBe(200);
     expect(body).toMatchObject({
-      direct_auth_artifact: expect.any(String),
+      direct_auth_artifact: expect.any(String) as unknown,
       expires_in: 60,
       is_new_user: false,
     });
@@ -4535,8 +4634,8 @@ describe('Direct Auth primary passkey and email-code flows', () => {
           method: 'email_verification_protocol',
           runtime_interaction_id: 'interaction_1',
           // When the email was proven, for the session redeemed from it.
-          proven_at: expect.any(Number),
-        }),
+          proven_at: expect.any(Number) as unknown,
+        }) as unknown,
       })
     );
     expect(mocks.generateEmailCode).not.toHaveBeenCalled();
@@ -4549,7 +4648,7 @@ describe('Direct Auth primary passkey and email-code flows', () => {
         data: expect.objectContaining({
           userId: 'user_existing',
           method: 'email_verification_protocol',
-        }),
+        }) as unknown,
       })
     );
   });
@@ -4699,7 +4798,7 @@ describe('Direct Auth primary passkey and email-code flows', () => {
 
     expect(response.status).toBe(200);
     expect(body).toMatchObject({
-      attempt_id: expect.any(String),
+      attempt_id: expect.any(String) as unknown,
       expires_in: 300,
     });
     expect(mocks.verifyEmailVerificationProtocol).toHaveBeenCalledTimes(1);
@@ -4707,7 +4806,7 @@ describe('Direct Auth primary passkey and email-code flows', () => {
     expect(mocks.challengeStore.storeChallengeRpc).toHaveBeenCalledWith(
       expect.objectContaining({
         type: 'direct_email_code',
-        metadata: expect.objectContaining({ runtime_interaction_id: 'interaction_1' }),
+        metadata: expect.objectContaining({ runtime_interaction_id: 'interaction_1' }) as unknown,
       })
     );
     expect(mocks.emailNotifier.send).toHaveBeenCalledTimes(1);
@@ -4778,6 +4877,8 @@ describe('Direct Auth primary passkey and email-code flows', () => {
     // The send's registration policy is read first: the interaction runs no registration Flow,
     // and the tenant has none of its own.
     mocks.coreAdapter.queryOne.mockResolvedValueOnce(null);
+    mocks.coreAdapter.queryOne.mockResolvedValueOnce(null);
+    // The interaction profile lookup also finds no RP login.
     mocks.coreAdapter.queryOne.mockResolvedValueOnce(null);
     mocks.coreAdapter.queryOne.mockResolvedValueOnce({
       state: 'active',
@@ -4891,7 +4992,7 @@ describe('Direct Auth primary passkey and email-code flows', () => {
 
     expect(response.status).toBe(200);
     expect(body).toMatchObject({
-      attempt_id: expect.any(String),
+      attempt_id: expect.any(String) as unknown,
       expires_in: 300,
       masked_email: 'n***w@example.com',
     });
@@ -4959,7 +5060,7 @@ describe('Direct Auth primary passkey and email-code flows', () => {
 
     expect(response.status).toBe(200);
     expect(body).toMatchObject({
-      attempt_id: expect.any(String),
+      attempt_id: expect.any(String) as unknown,
       expires_in: 300,
       masked_email: 'e***g@example.com',
     });
@@ -4993,7 +5094,7 @@ describe('Direct Auth primary passkey and email-code flows', () => {
 
     expect(response.status).toBe(200);
     expect(body).toMatchObject({
-      attempt_id: expect.any(String),
+      attempt_id: expect.any(String) as unknown,
       expires_in: 300,
       masked_email: 'n***w@example.com',
     });
@@ -5040,7 +5141,7 @@ describe('Direct Auth primary passkey and email-code flows', () => {
 
     expect(response.status).toBe(200);
     expect(body).toMatchObject({
-      attempt_id: expect.any(String),
+      attempt_id: expect.any(String) as unknown,
       expires_in: 300,
       masked_email: 'n***w@example.com',
     });
@@ -5174,7 +5275,7 @@ describe('Direct Auth primary passkey and email-code flows', () => {
 
     expect(response.status).toBe(200);
     expect(body).toMatchObject({
-      attempt_id: expect.any(String),
+      attempt_id: expect.any(String) as unknown,
       expires_in: 300,
       masked_email: 'n***w@example.com',
     });
@@ -5246,7 +5347,7 @@ describe('Direct Auth primary passkey and email-code flows', () => {
 
     expect(response.status).toBe(200);
     expect(body).toMatchObject({
-      attempt_id: expect.any(String),
+      attempt_id: expect.any(String) as unknown,
       expires_in: 300,
       masked_email: 'n***w@example.com',
     });
@@ -5283,7 +5384,7 @@ describe('Direct Auth primary passkey and email-code flows', () => {
 
     expect(response.status).toBe(200);
     expect(body).toMatchObject({
-      attempt_id: expect.any(String),
+      attempt_id: expect.any(String) as unknown,
       expires_in: 300,
       masked_email: 'n***w@example.com',
     });
@@ -5313,7 +5414,7 @@ describe('Direct Auth primary passkey and email-code flows', () => {
 
     expect(response.status).toBe(200);
     expect(body).toMatchObject({
-      attempt_id: expect.any(String),
+      attempt_id: expect.any(String) as unknown,
       expires_in: 300,
       masked_email: 'n***w@example.com',
     });
@@ -5343,7 +5444,7 @@ describe('Direct Auth primary passkey and email-code flows', () => {
 
     expect(response.status).toBe(200);
     expect(body).toMatchObject({
-      attempt_id: expect.any(String),
+      attempt_id: expect.any(String) as unknown,
       expires_in: 300,
       masked_email: 'n***w@example.com',
     });
@@ -5805,7 +5906,7 @@ describe('Direct Auth primary passkey and email-code flows', () => {
           type: 'reauth',
           redirectUrl: expect.stringMatching(
             /^\/saml\/idp\/sso\?saml_request_id=_request-1&saml_sp_entity_id=.*&return_to=saml_sso$/
-          ),
+          ) as unknown,
         });
         // Used up by nothing here (the SSO endpoint uses up the stored request), and no
         // /authorize continuation exists for it to be replayed at.
@@ -5870,7 +5971,7 @@ describe('Direct Auth primary passkey and email-code flows', () => {
           type: 'login',
           redirectUrl: expect.stringMatching(
             /^https:\/\/op\.example\.com\/authorize\?_confirmation_challenge=/
-          ),
+          ) as unknown,
         });
         expect(mocks.challengeStore.storeChallengeRpc).toHaveBeenCalledWith(
           expect.objectContaining({
@@ -5881,8 +5982,8 @@ describe('Direct Auth primary passkey and email-code flows', () => {
                 prompt: 'create',
                 client_id: 'web-client',
                 state: 'create-state',
-              }),
-            }),
+              }) as unknown,
+            }) as unknown,
           })
         );
       });
@@ -6461,7 +6562,7 @@ describe('Direct Auth primary passkey and email-code flows', () => {
 
     expect(response.status).toBe(200);
     expect(body).toMatchObject({
-      direct_auth_artifact: expect.any(String),
+      direct_auth_artifact: expect.any(String) as unknown,
       expires_in: 60,
       is_new_user: false,
     });
@@ -6595,7 +6696,7 @@ describe('Direct Auth primary passkey and email-code flows', () => {
         invitationId: 'invite_1',
         tenantId: 'tenant_test',
         holder: await invitationHolderForEmail('new@example.com'),
-        now: expect.any(Number),
+        now: expect.any(Number) as unknown,
       });
       expect(mocks.reserveInvitationUse.mock.invocationCallOrder[0]).toBeLessThan(
         mocks.userCore.createUser.mock.invocationCallOrder[0]
@@ -6621,7 +6722,7 @@ describe('Direct Auth primary passkey and email-code flows', () => {
       const body = (await response.json()) as Record<string, unknown>;
 
       expect(response.status).toBe(200);
-      expect(body).toMatchObject({ attempt_id: expect.any(String), expires_in: 300 });
+      expect(body).toMatchObject({ attempt_id: expect.any(String) as unknown, expires_in: 300 });
       expect(mocks.findInvitationReservation).toHaveBeenCalledWith(mocks.coreAdapter, {
         invitationId: 'invite_1',
         tenantId: 'tenant_test',
@@ -6738,7 +6839,7 @@ describe('Direct Auth primary passkey and email-code flows', () => {
 
       // The same answer an existing address gets, so the invitation reveals no account.
       expect(response.status).toBe(200);
-      expect(body).toMatchObject({ attempt_id: expect.any(String), expires_in: 300 });
+      expect(body).toMatchObject({ attempt_id: expect.any(String) as unknown, expires_in: 300 });
       expect(mocks.userCore.createUser).not.toHaveBeenCalled();
       expect(storedCodeMetadata()).toEqual({});
       expect(mocks.emailNotifier.send).not.toHaveBeenCalled();
@@ -6785,7 +6886,7 @@ describe('Direct Auth primary passkey and email-code flows', () => {
         invitationId: 'invite_1',
         tenantId: 'tenant_test',
         userId: 'user_existing',
-        now: expect.any(Number),
+        now: expect.any(Number) as unknown,
       });
       expect(mocks.applyInvitationAssignments).toHaveBeenCalledWith(
         { metadata: mocks.coreAdapter, account: mocks.coreAdapter },

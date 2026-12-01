@@ -65,7 +65,7 @@ export const VALID_USER_LIFECYCLE_STATES = new Set([
 ]);
 
 export function extractCustomClaimInput(
-  body: Record<string, string | boolean | number | null | undefined>,
+  body: Record<string, unknown>,
   reservedFields: Set<string>
 ): Record<string, unknown> {
   const customFields: Record<string, unknown> = {};

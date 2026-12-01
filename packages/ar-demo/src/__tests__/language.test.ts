@@ -273,7 +273,7 @@ describe('every language renders every page', () => {
 
   it('marks Japanese phrase boundaries with zero width spaces, not inside words or numbers', () => {
     const ja = COPY.ja;
-    const strings: string[] = [...ja.notices(24), ...Object.values(ja.errors)];
+    const strings: string[] = [...ja.notices(72), ...Object.values(ja.errors)];
     for (const value of Object.values(ja)) if (typeof value === 'string') strings.push(value);
     for (const text of strings) {
       if (plain(text).length > 12 && !/ /.test(text)) {
@@ -285,8 +285,8 @@ describe('every language renders every page', () => {
       // never at the very start or end, never doubled
       expect(text, text).not.toMatch(/^\u200b|\u200b$|\u200b\u200b/);
     }
-    // the lifetime keeps its unit: "約24時間後に" stays in one piece
-    expect(ja.notices(24)[2]).toContain('約24時間で');
+    // the lifetime keeps its unit: "約72時間後に" stays in one piece
+    expect(ja.notices(72)[2]).toContain('約72時間で');
     // other languages carry no marks
     for (const lang of LANGS.filter((code) => code !== 'ja')) {
       expect(JSON.stringify(COPY[lang].notices(2))).not.toContain('\u200b');
@@ -364,11 +364,11 @@ describe('every language renders every page', () => {
   it.each([...LANGS])(
     'start page in %s: six notices, two columns, the admin console link, the lifetime, switcher, Turnstile',
     async (lang) => {
-      const config = await configFor(7);
+      const config = await configFor(72);
       const html = startPage(lang, config);
       const copy = COPY[lang];
-      for (const notice of copy.notices(7)) expect(html).toContain(notice);
-      expect(copy.notices(7)[2]).toContain('7');
+      for (const notice of copy.notices(72)) expect(html).toContain(notice);
+      expect(copy.notices(72)[2]).toContain('72');
       expect(html).toContain(`<html lang="${copy.htmlLang}" dir="${copy.dir}">`);
       // the check follows the visitor's system; the page's own day or night is the script's
       // the check is drawn by the script, unseen unless it has to ask

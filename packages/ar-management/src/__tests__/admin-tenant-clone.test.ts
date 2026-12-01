@@ -300,6 +300,7 @@ describe('admin tenant clone', () => {
           ].map((match) => match[1].toLowerCase())
         )
     );
+    expect(OAUTH_CLIENT_NON_CLONE_COLUMNS.has('webauthn_related_origins')).toBe(true);
     expect(new Set([...OAUTH_CLIENT_CLONE_COLUMNS, ...OAUTH_CLIENT_NON_CLONE_COLUMNS])).toEqual(
       new Set([...schemaColumns, ...addedColumns].filter((column) => !droppedColumns.has(column)))
     );

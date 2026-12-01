@@ -48,6 +48,7 @@ import {
   buildSignedJar,
   seedAccountStateForTenant,
   seedClient,
+  seedLoginUiFlow,
   seedConsent,
   seedForeignTenantSession,
   seedJarmRequirement,
@@ -990,6 +991,7 @@ describe('authorize-matrix protocol suite (Matrix B)', () => {
     const ledger = new CallLedger();
     kit = await createSecurityMatrixEnv(ledger);
     seedRegionShardConfig(kit, MATRIX_TENANT);
+    seedLoginUiFlow(kit, MATRIX_TENANT);
     (kit.env as unknown as Record<string, unknown>).UI_URL = TEST_UI_URL;
     app = createMatrixAuthorizeApp(kit, { tenantId: MATRIX_TENANT });
     const keys = await getFixedSigningKeySet();
@@ -1544,6 +1546,7 @@ async function createFreshKitApp(): Promise<{
 }> {
   const freshKit = await createSecurityMatrixEnv(new CallLedger());
   seedRegionShardConfig(freshKit, MATRIX_TENANT);
+  seedLoginUiFlow(freshKit, MATRIX_TENANT);
   (freshKit.env as unknown as Record<string, unknown>).UI_URL = TEST_UI_URL;
   return { kit: freshKit, app: createMatrixAuthorizeApp(freshKit, { tenantId: MATRIX_TENANT }) };
 }

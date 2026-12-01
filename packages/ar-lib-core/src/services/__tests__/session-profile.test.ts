@@ -140,6 +140,7 @@ describe('a session profile', () => {
 
 const runtimeWith = (component: string, config: Record<string, unknown>) =>
   JSON.stringify({
+    flow_kind: component === 'registration_method_selector' ? 'registration' : 'login',
     ui: {
       steps: [
         { id: 's', component: 'session_check' },
@@ -200,6 +201,10 @@ describe('the profiles a Flow names', () => {
       completion: { behavior: 'service_site', service_site_path: '/portal' },
       signIn: { unregistered: 'generic', onCancel: 'stay' },
       live: true,
+      completed: false,
+      completedSessionHash: null,
+      targetType: 'tenant',
+      userId: null,
       authorizationChallengeId: null,
       samlRequestId: null,
       clientId: null,
@@ -221,7 +226,7 @@ describe('the profiles a Flow names', () => {
     ).rejects.toThrow();
   });
 
-  it('prefers the sign-in Flow assigned to the app, then the tenant’s', async () => {
+  it('uses the RP assignment without inheriting the tenant login Flow', async () => {
     const calls: unknown[][] = [];
     const db = (appHas: boolean) =>
       ({
@@ -249,8 +254,10 @@ describe('the profiles a Flow names', () => {
     ).toBe('app');
     expect(calls[0]).toEqual(['tenant-a', 'oidc_client', 'c-1']);
     expect(
-      (await loadAssignedLoginFlowProfileRefs(db(false), 'tenant-a', { clientId: 'c-1' }))
-        ?.sessionProfileRef
+      await loadAssignedLoginFlowProfileRefs(db(false), 'tenant-a', { clientId: 'c-1' })
+    ).toBeNull();
+    expect(
+      (await loadAssignedLoginFlowProfileRefs(db(false), 'tenant-a', {}))?.sessionProfileRef
     ).toBe('tenant-wide');
   });
 });

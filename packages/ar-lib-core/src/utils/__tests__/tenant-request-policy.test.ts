@@ -5,6 +5,17 @@ import {
 } from '../tenant-request-policy';
 
 describe('tenant request path classification', () => {
+  it('keeps the provisioning preset catalog independent of a destination tenant header', () => {
+    expect(classifyTenantRequestPath('/api/admin/tenant-flow-presets')).toBe(
+      'tenant_inventory_admin'
+    );
+    expect(classifyTenantRequestPath('/api/admin/tenant-flow-presets/')).toBe(
+      'tenant_inventory_admin'
+    );
+    expect(classifyTenantRequestPath('/api/admin/tenant-flow-presets/other')).toBe(
+      'tenant_scoped_admin'
+    );
+  });
   it.each([
     '/api/admin/auth/passkey/options',
     '/api/admin/auth/passkey/verify',

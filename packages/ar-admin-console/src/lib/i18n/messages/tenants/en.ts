@@ -1,6 +1,23 @@
 import type { jaTenants } from './ja';
 
 export const enTenants: Record<keyof typeof jaTenants, string> = {
+	'tn.flows.rpName': 'New RP name',
+	'tn.flows.redirectUris': 'New redirect URIs (one per line)',
+	'tn.flows.rpHint':
+		'A new client ID is issued. Source URIs, keys and credentials are not copied. Each RP starts disabled; review its individual connection settings and use the existing activation process.',
+	'tn.flows.lockCopies':
+		'Make copied flows read-only (only platform administrators can unlock them)',
+	'tn.flows.title': 'Service flows',
+	'tn.flows.none': 'Do not create',
+	'tn.flows.copy': 'Copy existing service flows',
+	'tn.flows.source': 'Source tenant',
+	'tn.flows.hint':
+		'Select published flows. One default per kind is assigned; referenced screens and consent documents are copied too.',
+	'tn.flows.failed': 'Service flows could not be loaded.',
+	'tn.flows.empty': 'No published service flows are available to copy.',
+	'tn.flows.default': 'Default for {kind}',
+	'tn.flows.readOnly': '(Read-only)',
+	'tn.flows.required': 'Select 1–20 flows and one default per kind.',
 	'tn.create': 'Create tenant',
 	'tn.advanced': 'Advanced settings',
 	'tn.default': 'Default',

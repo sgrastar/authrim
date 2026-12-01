@@ -1764,6 +1764,22 @@ function effectiveWorkerDependencies(
   return graph;
 }
 
+/** Include generated binding dependencies when verifying the existing deployment inventory. */
+export function resolveWorkerDeploymentScope(
+  options: Pick<DeployOptions, 'rootDir' | 'env'>,
+  selected: readonly WorkerComponent[]
+): WorkerComponent[] {
+  const dependencies = effectiveWorkerDependencies(options);
+  const scope = new Set<WorkerComponent>();
+  const visit = (component: WorkerComponent): void => {
+    if (scope.has(component)) return;
+    scope.add(component);
+    for (const dependency of dependencies[component]) visit(dependency);
+  };
+  for (const component of selected) visit(component);
+  return CORE_WORKER_COMPONENTS.filter((component) => scope.has(component));
+}
+
 function getSecretsForWorker(
   component: WorkerComponent,
   secrets: Readonly<Record<string, string>> | undefined,

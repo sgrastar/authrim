@@ -96,7 +96,7 @@ async function startWith(
 ) {
   clearLoginRuntimeFlowVersionCacheForTests();
   const { runtime, editor } = conditionFlow(conditions, { withSessionCheck: options.signedIn });
-  if (body.client_id || body.saml_sp_id) mocks.coreAdapter.queryOne.mockResolvedValueOnce(null);
+  if (body.saml_sp_id) mocks.coreAdapter.queryOne.mockResolvedValueOnce(null);
   mockStart(runtime, editor);
   if (options.signedIn) {
     mocks.sessionStore.getSessionRpc.mockResolvedValueOnce({

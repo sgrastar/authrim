@@ -800,6 +800,9 @@ function isPlatformAdminSessionPath(path: string): boolean {
   return (
     path === '/api/admin/me/session' ||
     path === '/api/admin/me/session/' ||
+    // Logout revokes the current session in its home tenant, regardless of tenant selection.
+    path === '/api/admin/logout' ||
+    path === '/api/admin/logout/' ||
     // Re-authentication records on the session row, and step-up requirements, receipts and
     // second-factor enrollment challenges are kept, under the session's own tenant.
     /^\/api\/admin\/me\/reauth\/(?:passkey|second-factor)\/(?:options|verify)\/?$/u.test(path) ||

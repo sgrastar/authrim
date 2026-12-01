@@ -75,8 +75,8 @@ async function startAt(
   app: Record<string, unknown> = forApp.oidc
 ) {
   clearLoginRuntimeFlowVersionCacheForTests();
-  if ('client_id' in app || 'saml_sp_id' in app) {
-    // No assignment of the app's own: the tenant default runs.
+  if ('saml_sp_id' in app) {
+    // SAML's existing tenant assignment is outside the RP service-definition contract.
     mocks.coreAdapter.queryOne.mockResolvedValueOnce(null);
   }
   mockStart(runtime, editor);
@@ -100,7 +100,7 @@ describe('the completion a step goes on to', () => {
   it.each([
     ['oidc', 'oidc-c:step'],
     ['saml', 'saml-c:step'],
-    ['direct', 'saml-c:step'],
+    ['direct', 'oidc-c:step'],
   ] as const)('is the one of the request protocol for %s (else the first)', async (app, at) => {
     expect((await startAt(runtime, editor, forApp[app])).at).toBe(at);
   });

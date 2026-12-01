@@ -13,8 +13,8 @@
  */
 
 import { Hono } from 'hono';
-import type { Context } from 'hono';
-import type { Env, AdminAuthContext } from '@authrim/ar-lib-core';
+import type { Context, Next } from 'hono';
+import type { Env, AdminAuthContext, AnyTenantMetadataContext } from '@authrim/ar-lib-core';
 import {
   adminAuthMiddleware,
   createAuthContextFromHono,
@@ -30,6 +30,7 @@ import {
   ADMIN_CREDENTIAL_CONFIGURATION_ID,
   buildHaipCredentialOffer,
   loadWalletAllowlist,
+  resolveTenantMetadataContext,
 } from '@authrim/ar-lib-core';
 import { writeAdminAuditLog } from '../../admin-shared';
 import { isFreshAdminHuman } from '../../agent-fresh-auth';
@@ -42,7 +43,14 @@ import {
   revokeAdminCredential,
 } from './admin-wallet-credential-store';
 
-type WalletContext = Context<{ Bindings: Env; Variables: { adminAuth?: AdminAuthContext } }>;
+type Home = { tenantId: string; adminUserId: string };
+type WalletVariables = {
+  adminAuth?: AdminAuthContext;
+  walletCredentialHome?: Home;
+  tenantId?: string;
+  tenantMetadataContext?: AnyTenantMetadataContext;
+};
+type WalletContext = Context<{ Bindings: Env; Variables: WalletVariables }>;
 
 interface SessionRow {
   tenant_id: string;
@@ -54,7 +62,7 @@ const OFFER_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/;
 
 export const myWalletCredentialsRouter = new Hono<{
   Bindings: Env;
-  Variables: { adminAuth?: AdminAuthContext };
+  Variables: WalletVariables;
 }>();
 
 myWalletCredentialsRouter.use('*', adminAuthMiddleware({}));
@@ -106,6 +114,8 @@ function refuse(c: WalletContext, error: string, status: 403 | 404 | 409 | 503) 
 async function resolveHome(
   c: WalletContext
 ): Promise<{ tenantId: string; adminUserId: string } | Response> {
+  const resolved = c.get('walletCredentialHome');
+  if (resolved) return resolved;
   const auth = c.get('adminAuth');
   if (
     !auth ||
@@ -138,6 +148,18 @@ async function resolveHome(
   return { tenantId, adminUserId: auth.userId };
 }
 
+/** Own-admin routes do not inherit a selected tenant's data context. Resolve the verified home
+ * before both credential storage and idempotency, which use that tenant's core database. */
+async function homeTenantData(c: WalletContext, next: Next) {
+  const home = await resolveHome(c);
+  if (home instanceof Response) return home;
+  const metadata = await resolveTenantMetadataContext(c.env, home.tenantId);
+  c.set('walletCredentialHome', home);
+  c.set('tenantId', home.tenantId);
+  c.set('tenantMetadataContext', metadata);
+  return next();
+}
+
 myWalletCredentialsRouter.post(
   '/offers',
   async (c, next) => {
@@ -157,6 +179,7 @@ myWalletCredentialsRouter.post(
     return next();
   },
   // Only the identifiers are replayed; the offer URI and the transaction code never are.
+  homeTenantData,
   requiredIdempotencyMiddleware({
     ttlSeconds: 900,
     failClosedOnStorageError: true,
@@ -308,7 +331,7 @@ myWalletCredentialsRouter.get('/offers/:offerId', async (c) => {
   return c.json(status);
 });
 
-myWalletCredentialsRouter.get('/', async (c) => {
+myWalletCredentialsRouter.get('/', homeTenantData, async (c) => {
   const home = await resolveHome(c);
   if (home instanceof Response) return home;
   const adapter = createAuthContextFromHono(
@@ -346,6 +369,7 @@ myWalletCredentialsRouter.post(
     }
     return next();
   },
+  homeTenantData,
   requiredIdempotencyMiddleware({
     ttlSeconds: 900,
     failClosedOnStorageError: true,
@@ -355,7 +379,7 @@ myWalletCredentialsRouter.post(
     const home = await resolveHome(c);
     if (home instanceof Response) return home;
     const credentialId = c.req.param('credentialId');
-    if (!CREDENTIAL_ID_PATTERN.test(credentialId)) {
+    if (typeof credentialId !== 'string' || !CREDENTIAL_ID_PATTERN.test(credentialId)) {
       return refuse(c, 'not_found', 404);
     }
 

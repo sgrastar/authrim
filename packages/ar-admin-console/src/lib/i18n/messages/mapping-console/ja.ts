@@ -4,6 +4,30 @@
  * are fixed and used the same on every page. Spread into `../ja.ts`.
  */
 export const jaMappingConsole = {
+	'ms.create': '新規作成',
+	'ms.col.name': '名前',
+	'ms.col.owner': '管理元',
+	'ms.col.state': '状態',
+	'ms.col.created': '作成日時',
+	'ms.col.updated': '更新日時',
+	'ms.tenant': 'テナント',
+	'ms.enabled': '有効',
+	'ms.disabled': '無効',
+	'ms.empty': 'マッピングはまだありません',
+	'ms.open': '「{name}」を開く',
+	'ms.settings': '一般設定',
+	'ms.description': '説明',
+	'ms.protocol': 'プロトコル',
+	'ms.saved': 'マッピングを保存しました。サービスフローで選択して使用できます。',
+	'ms.saveRefused': 'マッピングを保存できませんでした。{reason}',
+	'ms.prepareFailed': '保存するマッピングを準備できませんでした。{reason}',
+	'ms.validationFailed':
+		'マッピングの検証に失敗しました。入力内容を確認し、修正して保存してください。',
+	'ms.classificationMismatch':
+		'「{field}」は、送信元の分類（{from}）より低い分類（{to}）にできません。出力ソースでこの項目の分類を確認してください。',
+	'ms.readonly': '閲覧のみです。変更するには、このマッピングの編集権限が必要です。',
+	'ms.savedReadFailed':
+		'保存は完了しましたが、最新情報を取得できませんでした。再取得してください。',
 	'mc.page.appTitle': 'アプリに渡す利用者情報',
 	'mc.page.setTitle': '利用者情報の変換ルールを編集',
 	'mc.page.setsDesc':

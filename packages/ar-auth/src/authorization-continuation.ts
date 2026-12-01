@@ -5,6 +5,8 @@ const AUTHORIZATION_REQUEST_STRING_FIELDS = [
   'scope',
   'state',
   'nonce',
+  'resource',
+  'audience',
   'code_challenge',
   'code_challenge_method',
   'claims',

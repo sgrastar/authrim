@@ -5,6 +5,7 @@
 	import UpstreamConnectionPage from '#lib/pages/service-flows/UpstreamConnectionPage.svelte';
 	import { page } from '$app/state';
 	import { goto } from '$app/navigation';
+	import { httpRpServiceFlow } from '#lib/api/rp-service-flow.js';
 	import { httpClients } from '#lib/api/clients.js';
 	import { httpSamlProviders, httpSamlMetadata } from '#lib/api/saml-providers.js';
 	import { httpIdentityMapping } from '#lib/api/identity-mapping.js';
@@ -28,6 +29,43 @@
 	import FederationConnectionPage from '#lib/pages/service-flows/federation/FederationConnectionPage.svelte';
 	import { loadFederationMappingSets } from '#lib/pages/service-flows/federation-mapping-sets.js';
 
+	import { provideFlowResources } from '#lib/pages/service-flows/flow-resources-context.js';
+	import { httpAuthenticationMethodProfiles } from '#lib/api/authentication-method-profiles.js';
+	import { httpSessionProfiles } from '#lib/api/session-profiles.js';
+	import { httpScreens } from '#lib/api/screens.js';
+	import { httpConsentStatements } from '#lib/api/consent-statements.js';
+	import { httpSettings } from '#lib/api/settings.js';
+	import { httpSchemaSetting } from '#lib/api/schema-setting.js';
+	import { loadSchemas } from '#lib/pages/customization/screens/schema-choices.svelte.js';
+	import { readAppliedThemeValues } from '#lib/api/login-ui-themes.js';
+	provideFlowResources({
+		methodProfiles: httpAuthenticationMethodProfiles,
+		sessionProfiles: httpSessionProfiles,
+		screens: httpScreens,
+		clients: httpClients,
+		samlProviders: httpSamlProviders,
+		consentStatements: httpConsentStatements,
+		canCreateProfile: () => hasPermission(adminAccess.current, 'admin:settings:write'),
+		canCreateStatement: () => hasPermission(adminAccess.current, 'admin:settings:write'),
+		loadTheme: (signal) => readAppliedThemeValues(tenantScope.tenantId, signal),
+		userAttributes: (signal) => {
+			const id = tenantScope.tenantId;
+			if (!id) throw new Error('tenant_unknown');
+			return loadSchemas(httpSchemaSetting, id, signal);
+		},
+		failedSignInLimit: async (signal) => {
+			const id = tenantScope.tenantId;
+			if (!id) throw new Error('tenant_unknown');
+			const { values } = await httpSettings.get(
+				{ level: 'tenant', tenantId: id },
+				'rate-limit',
+				signal
+			);
+			const limit = values['rate_limit.auth_max_failed_attempts'];
+			if (typeof limit !== 'number') throw new Error('rate_limit_unreadable');
+			return limit;
+		}
+	});
 	provideIdentifierMaterials(identifierMaterialsClient);
 	let answers = $state<Answers | null>(null);
 	let resources = $state<ConnectionMappingResources | null>(null);
@@ -56,7 +94,16 @@
 				throw new Error('Unavailable');
 			const loaded: ConnectionSettingsResources =
 				kind === 'rp'
-					? { kind, detail: await httpClients.get(id), client: httpClients }
+					? {
+							kind,
+							detail: await httpClients.get(id),
+							client: httpClients,
+							serviceFlow: {
+								client: httpRpServiceFlow,
+								canRead: hasPermission(adminAccess.current, 'admin:settings:read'),
+								canEdit: hasPermission(adminAccess.current, 'admin:settings:write')
+							}
+						}
 					: {
 							kind,
 							detail: await httpSamlProviders.getServiceProvider(id),

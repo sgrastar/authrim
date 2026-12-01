@@ -505,6 +505,45 @@ describe.each(['shared_pool', 'tenant_exclusive'] as const)(
       await seedAccount(databases);
     });
 
+    it('verifies an address on the existing passkey account using the real Core and PII stores', async () => {
+      const users = new CanonicalRuntimeUserStore({
+        tenantId: TENANT,
+        coreAdapter: databases.accountCore,
+        piiAdapter: databases.accountPii,
+      });
+      const id = 'passkey-account-without-email';
+      await users.syncUser({ userId: id, active: true });
+      // Lookup publication is the fixture boundary. A scoped credential already requires this
+      // account to be active; only acknowledge publication before testing the email mutation.
+      await databases.accountCore.execute(
+        "UPDATE identity_accounts SET directory_publication_state='active' WHERE legacy_user_id=?",
+        [id]
+      );
+      expect(
+        await users.findById(id),
+        'New account must be visible before verification'
+      ).not.toBeNull();
+      expect(await users.updateProfileFields(id, { email: NEW_EMAIL })).toBe(true);
+      expect(await users.findById(id)).toMatchObject({ id, email: NEW_EMAIL, email_verified: 0 });
+      expect(await users.markEmailVerified(id)).toBe(true);
+      expect(await users.findById(id)).toMatchObject({ id, email: NEW_EMAIL, email_verified: 1 });
+      expect(await users.findByEmail(NEW_EMAIL)).toMatchObject({ id });
+      expect(
+        count(
+          databases.accountCore.raw,
+          'SELECT COUNT(*) AS n FROM identity_accounts WHERE legacy_user_id=?',
+          id
+        )
+      ).toBe(1);
+      expect(
+        count(
+          databases.metadata.raw,
+          'SELECT COUNT(*) AS n FROM identity_accounts WHERE legacy_user_id=?',
+          id
+        )
+      ).toBe(0);
+    });
+
     it('does not create a passkey account for an unverified email address', async () => {
       // A row in the metadata database for the same user id must never be read as the account's.
       databases.metadata.raw

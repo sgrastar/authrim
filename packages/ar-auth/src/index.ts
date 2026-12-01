@@ -1,6 +1,15 @@
+import {
+  loginRuntimeEmailSendHandler,
+  loginRuntimeEmailVerifyHandler,
+} from './flow-email-verification';
 import { adminWalletLoginApp } from './admin-wallet-login';
 import { adminSignInMethodsApp } from './admin-sign-in-methods';
 import { AUTH_CORS_ALLOW_HEADERS } from './cors-headers';
+import {
+  flowAuthenticationMiddleware,
+  loginRuntimeAuthenticateHandler,
+  FLOW_SESSION_CONTEXT,
+} from './flow-authentication';
 import { runSamlDrCoveredFetch } from '@authrim/ar-lib-core/services/tenant-portability/saml-dr-writer';
 import { Hono, type Context, type Next } from 'hono';
 import { cors } from 'hono/cors';
@@ -30,6 +39,12 @@ import {
   getTenantIdFromContext,
   getTenantSettingsDocument,
   adminAuthMiddleware,
+  isRegisteredClientOrigin,
+  isRpBrowserEndpoint,
+  isWebOrigin,
+  getTenantMetadataContextFromHono,
+  resolveAuthCorePersistenceAdapterFromEnv,
+  ensureDatabaseAdapter,
 } from '@authrim/ar-lib-core';
 import { getRequestIssuer } from './issuer';
 
@@ -389,9 +404,36 @@ for (const path of AUTH_REQUEST_DIAGNOSTIC_PATHS) {
   app.use(path, authRequestDiagnosticCheckpoint('auth_secure_headers'));
 }
 
+const rpOriginChecks = new WeakMap<Request, Map<string, Promise<boolean>>>();
+async function registeredRpOrigin(c: Context<{ Bindings: Env }>, origin: string): Promise<boolean> {
+  if (!isRpBrowserEndpoint(c.req.path) || !isWebOrigin(origin)) return false;
+  let checks = rpOriginChecks.get(c.req.raw);
+  if (!checks) {
+    checks = new Map();
+    rpOriginChecks.set(c.req.raw, checks);
+  }
+  let answer = checks.get(origin);
+  if (!answer) {
+    answer = (async () => {
+      const tenantId = getTenantIdFromContext(c);
+      const existing = getTenantMetadataContextFromHono(c);
+      const adapter =
+        existing?.tenantId === tenantId
+          ? ensureDatabaseAdapter(existing.coreDb, 'client-origin')
+          : await resolveAuthCorePersistenceAdapterFromEnv(c.env, 'client-origin', {
+              tenantId,
+              sideEffects: 'none',
+            });
+      return isRegisteredClientOrigin(adapter, tenantId, origin);
+    })().catch(() => false);
+    checks.set(origin, answer);
+  }
+  return answer;
+}
+
 // CORS configuration with origin validation
 // Priority: env (ALLOWED_ORIGINS) > KV (tenant.allowed_origins) > ISSUER_URL
-app.use('*', async (c, next) => {
+app.use('*', async (c: Context<{ Bindings: Env }>, next: Next) => {
   // Try to get allowed origins from KV (Settings Manager format)
   let allowedOriginsValue: string | undefined;
 
@@ -408,10 +450,12 @@ app.use('*', async (c, next) => {
     allowedOriginsValue = tenantSettings['tenant.allowed_origins'];
   }
 
-  // Environment allowlist is an operator-enforced ceiling; KV can only configure origins
-  // when no env allowlist is set.
+  // Explicit origins remain available alongside live registered RP callback origins.
   const allowedOriginsEnv = c.env.ALLOWED_ORIGINS || allowedOriginsValue || c.env.ISSUER_URL;
   const allowedOrigins = parseAllowedOrigins(allowedOriginsEnv);
+  const origin = c.req.header('Origin') ?? '';
+  const registered =
+    !isAllowedOrigin(origin, allowedOrigins) && (await registeredRpOrigin(c, origin));
 
   const corsMiddleware = cors({
     origin: (origin) => {
@@ -421,7 +465,7 @@ app.use('*', async (c, next) => {
       }
 
       // Validate against allowlist
-      if (isAllowedOrigin(origin, allowedOrigins)) {
+      if (registered || isAllowedOrigin(origin, allowedOrigins)) {
         return origin;
       }
 
@@ -441,6 +485,8 @@ for (const path of AUTH_REQUEST_DIAGNOSTIC_PATHS) {
   app.use(path, authRequestDiagnosticCheckpoint('auth_cors'));
 }
 
+// Each protocol stage has its own fixed tenant/IP bucket. Sharing the unclassified bucket
+// lets authorization and native-auth traffic exhaust the stricter token/email budget.
 // Rate limiting for sensitive endpoints
 // Configurable via KV (rate_limit_{profile}_max_requests, rate_limit_{profile}_window_seconds)
 // or RATE_LIMIT_PROFILE env var for profile selection
@@ -451,6 +497,7 @@ app.use('/authorize', async (c, next) => {
   return rateLimitMiddleware({
     ...profile,
     endpoints: ['/authorize'],
+    endpointClass: 'oauth_authorize',
     // Fail closed rather than count in eventually consistent KV.
     requireAtomic: true,
   })(c, next);
@@ -462,6 +509,7 @@ app.use('/par', async (c, next) => {
   return rateLimitMiddleware({
     ...profile,
     endpoints: ['/par'],
+    endpointClass: 'oauth_par',
     // Fail closed rather than count in eventually consistent KV.
     requireAtomic: true,
   })(c, next);
@@ -641,13 +689,25 @@ app.use('/api/auth/directory-connectors/heartbeat/*', async (c, next) => {
 app.use(
   '/api/auth/*',
   csrfProtectionMiddleware({
+    isAdditionalAllowedOrigin: registeredRpOrigin,
     excludePaths: ['/api/auth/directory-connectors/heartbeat'],
   })
 );
 app.use('/api/auth/email-codes/verify', authRequestDiagnosticCheckpoint('auth_csrf'));
-app.use('/api/sessions/*', csrfProtectionMiddleware());
-app.use('/api/v1/auth/direct/*', csrfProtectionMiddleware());
-app.use('/api/v1/login/interactions/*', csrfProtectionMiddleware());
+app.use(
+  '/api/sessions/*',
+  csrfProtectionMiddleware({ isAdditionalAllowedOrigin: registeredRpOrigin })
+);
+app.use(
+  '/api/v1/auth/direct/*',
+  csrfProtectionMiddleware({ isAdditionalAllowedOrigin: registeredRpOrigin })
+);
+app.use('/api/v1/login/interactions/*', flowAuthenticationMiddleware);
+app.use('/api/v1/login/interactions/*', async (c, next) =>
+  c.get(FLOW_SESSION_CONTEXT)
+    ? next()
+    : csrfProtectionMiddleware({ isAdditionalAllowedOrigin: registeredRpOrigin })(c, next)
+);
 app.use('/api/v1/login/interactions/start', authRequestDiagnosticCheckpoint('auth_csrf'));
 // A lite tenant's Flow interactions and their email verification challenges are written before
 // any human verification: counted atomically.
@@ -819,6 +879,7 @@ app.use('/api/v1/auth/direct/email-code/send', async (c, next) => {
   return rateLimitMiddleware({
     ...profile,
     endpoints: ['/api/v1/auth/direct/email-code/send'],
+    endpointClass: 'direct_email_code_send',
   })(c, next);
 });
 
@@ -832,6 +893,7 @@ app.use('/api/v1/auth/direct/*', async (c, next) => {
   return rateLimitMiddleware({
     ...profile,
     endpoints: ['/api/v1/auth/direct'],
+    endpointClass: 'direct_auth',
   })(c, next);
 });
 
@@ -864,6 +926,18 @@ app.post(
   loginRuntimeEmailVerificationChallengeHandler
 );
 app.post('/api/v1/login/interactions/:interaction_id/submit', loginRuntimeInteractionSubmitHandler);
+app.post(
+  '/api/v1/login/interactions/:interaction_id/authenticate',
+  loginRuntimeAuthenticateHandler
+);
+app.post(
+  '/api/v1/login/interactions/:interaction_id/email-verification/send',
+  loginRuntimeEmailSendHandler
+);
+app.post(
+  '/api/v1/login/interactions/:interaction_id/email-verification/verify',
+  loginRuntimeEmailVerifyHandler
+);
 app.post('/api/v1/login/interactions/:interaction_id/back', loginRuntimeInteractionBackHandler);
 app.post('/api/v1/login/interactions/:interaction_id/cancel', loginRuntimeInteractionCancelHandler);
 

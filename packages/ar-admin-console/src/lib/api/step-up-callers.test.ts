@@ -25,6 +25,8 @@ function stubStepUp(protectedPath: string, success: unknown) {
 	vi.stubGlobal(
 		'fetch',
 		vi.fn(async (url: string, init: RequestInit = {}) => {
+			if (url.endsWith('/api/admin/me/step-up/requirements'))
+				return ok({ second_factor_registered: true });
 			if (url.endsWith(protectedPath)) {
 				protectedCalls.push(init);
 				const receipt = new Headers(init.headers).get('authrim-step-up-receipt');

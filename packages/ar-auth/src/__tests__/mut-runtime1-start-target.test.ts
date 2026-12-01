@@ -117,7 +117,7 @@ describe('the app a start is for', () => {
     expect(assignmentReads()).toEqual([['tenant_test', 'login']]);
     expect(insertedInteraction().params.slice(4, 6)).toEqual([null, null]);
     expect(insertedInteraction().context).toMatchObject({
-      protocol: 'direct',
+      protocol: 'oidc',
       target_type: 'tenant',
       target_id: null,
     });
@@ -162,17 +162,22 @@ describe('the app a start is for', () => {
     ],
     ['an SP id', { saml_sp_id: 'sp_1' }, ['saml_sp', 'sp_1'], [null, 'sp_1'], 'saml'],
   ])(
-    'reads the app assignment first for %s, then the tenant default',
+    'requires an explicit RP login definition for %s',
     async (_label, target, [targetType, targetId], recorded, protocol) => {
       mocks.coreAdapter.queryOne
         .mockResolvedValueOnce(null)
         .mockResolvedValueOnce(assignmentRow())
         .mockResolvedValueOnce(versionRow());
       const { response } = await start({ flow_kind: 'login', ...target });
+      if (targetType === 'oidc_client') {
+        expect(response.status).toBe(409);
+        expect(assignmentReads()).toEqual([['tenant_test', targetType, targetId, 'login']]);
+        return;
+      }
       expect(response.status).toBe(200);
       expect(assignmentReads()).toEqual([
         ['tenant_test', targetType, targetId, 'login'],
-        ['tenant_test', 'login'],
+        [targetId, targetId, 'tenant_test', 'login'],
       ]);
       const { params, context } = insertedInteraction();
       expect(params.slice(4, 6)).toEqual(recorded);

@@ -1,3 +1,4 @@
+import { directFlowFixtureRow } from './direct-flow-fixture';
 /**
  * Shared mock setup for the mut-authcode-* tests of the authorization code and Direct Auth finish
  * grants in src/token.ts.
@@ -339,7 +340,17 @@ export function resetHarness(): MockEnv {
   mocks.ensureForDeviceSecret.mockReset().mockResolvedValue(null);
   mocks.recordDeviceSecretRouteHint.mockReset().mockResolvedValue(undefined);
   mocks.publishEvent.mockReset().mockResolvedValue(undefined);
-  return createMockEnv();
+  const env = createMockEnv();
+  const prepare = env.TDB_TEST_CORE.prepare.getMockImplementation();
+  if (!prepare) throw new Error('The core DB fixture must provide prepared statements');
+  // This fixture is an explicitly configured RP, including when the real auth-context adapter is used.
+  env.TDB_TEST_CORE.prepare.mockImplementation((sql: string) => {
+    const statement = prepare(sql);
+    const row = directFlowFixtureRow(sql);
+    if (row) statement.first.mockResolvedValue(row);
+    return statement;
+  });
+  return env;
 }
 
 /** Tenant settings by category (settings:tenant:default:<category>), read from KV. */

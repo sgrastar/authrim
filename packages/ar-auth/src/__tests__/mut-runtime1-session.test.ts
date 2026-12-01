@@ -182,7 +182,6 @@ describe('the session a session check continues with', () => {
   ) {
     if (options.challengeId) {
       mocks.challengeStore.getChallengeRpc.mockResolvedValueOnce(challenge());
-      mocks.coreAdapter.queryOne.mockResolvedValueOnce(null);
     }
     clearLoginRuntimeFlowVersionCacheForTests();
     mocks.idQueue.splice(0, mocks.idQueue.length, 'interaction_1', 'step_1', 'audit_1', 'audit_2');

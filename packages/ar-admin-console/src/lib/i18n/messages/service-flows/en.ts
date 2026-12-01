@@ -1,6 +1,18 @@
 import type { jaServiceFlows } from './ja';
 
 export const enServiceFlows: Record<keyof typeof jaServiceFlows, string> = {
+	'sf.rp.relatedOrigins': 'Enable Related Origin Requests',
+	'sf.rp.relatedOriginsHint':
+		'Use the authorization server’s RP ID. Existing passkeys registered only for this RP need to be registered again. Off by default.',
+	'sf.rp.relatedDomains': 'Related domains',
+	'sf.rp.relatedDomainsHint':
+		'Defaults to the callback URL origins. Enter domains or HTTPS origins without paths.',
+	'sf.rp.addRelatedDomain': 'Add domain',
+	'sf.rp.relatedOriginInvalid': 'Enter an HTTPS domain without a path or wildcard.',
+	'af.live.readOnly': 'This flow is read-only, as set by the platform.',
+	'af.live.lock': 'Make read-only',
+	'af.live.unlock': 'Allow changes',
+	'af.live.protectionFailed': 'The protection setting could not be saved.',
 	'sf.rp.missing.grant_types': 'Allowed grants',
 	'sf.rp.enableRequires': 'Settings required to enable',
 	'sf.rp.disabledNote':
@@ -633,6 +645,7 @@ export const enServiceFlows: Record<keyof typeof jaServiceFlows, string> = {
 	'sf.dp.template.use': 'Use this template',
 	'sf.dp.template.used': '“{name}” is loaded. Change it in the table below.',
 	'sf.dp.nameId.format': 'NameID format',
+	'sf.dp.nameId.classification': 'NameID classification',
 	'sf.dp.nameId.source': 'NameID value',
 	'sf.dp.nameId.hint': 'SAML attributes are defined here, in this output source.',
 	'sf.dp.nameIdFormat.persistent': 'Persistent',
@@ -649,6 +662,8 @@ export const enServiceFlows: Record<keyof typeof jaServiceFlows, string> = {
 	'sf.dp.table.oidc': 'OIDC claims',
 	'sf.dp.col.attribute': 'Attribute',
 	'sf.dp.col.claim': 'Claim',
+	'sf.dp.attributeMissing':
+		'“{name}” is not in the attribute schema. Configure its value in the mapping.',
 	'sf.dp.col.label': 'Label',
 	'sf.dp.col.type': 'Type',
 	'sf.dp.col.allowed': 'Allowed values',

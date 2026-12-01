@@ -2,7 +2,7 @@
 	import { goto } from '$app/navigation';
 	import { onMount } from 'svelte';
 	import { startAuthentication, WebAuthnAbortService } from '@simplewebauthn/browser';
-	import { adminAuthAPI, authErrorKey } from '#lib/api/admin-auth.js';
+	import { adminAuthAPI, AuthError, authErrorKey } from '#lib/api/admin-auth.js';
 	import {
 		resolveAdminAgentLoginHandoffId,
 		resolveAdminLoginReturnTo
@@ -82,6 +82,13 @@
 				adminAuthAPI.verifyLogin(challengeId, credential),
 				ADMIN_API_TIMEOUT_MS
 			);
+			// Confirm the cookie-backed session before leaving this page, so a rejected
+			// session shows an error here instead of silently bouncing back from the console.
+			const session = await withAdminLoginTimeout(
+				adminAuthAPI.checkSession(),
+				ADMIN_API_TIMEOUT_MS
+			);
+			if (!session?.active) throw new AuthError('invalid_token', 'Admin session unavailable');
 			rememberPasskeyUserOfAssertion(credential);
 			await resumeAfterLogin();
 		} catch (error) {

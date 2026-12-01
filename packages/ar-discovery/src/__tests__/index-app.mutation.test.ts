@@ -110,6 +110,9 @@ describe('discovery app', () => {
 
   it('declares its SAML disaster-recovery surfaces', () => {
     expect(SAML_DR_WRITER_SURFACES).toEqual(['fetch']);
-    expect(SAML_DR_READ_ONLY_SURFACES).toEqual(['rpc:TenantHostEntrypoint.resolveTenantForHost']);
+    expect(SAML_DR_READ_ONLY_SURFACES).toEqual([
+      'rpc:TenantHostEntrypoint.resolveTenantForHost',
+      'rpc:TenantHostEntrypoint.isRegisteredClientOrigin',
+    ]);
   });
 });

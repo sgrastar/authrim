@@ -169,8 +169,12 @@
 	});
 
 	const flowStates = $state<Record<AccountFlowId, AccountFlowState>>({
-		registration: aboutState('registration', 'Standard sign-up', 'default-ui'),
-		login: aboutState('login', 'Standard sign-in', 'default-ui')
+		registration: aboutState(
+			'registration',
+			resources.flows ? '' : 'Standard sign-up',
+			'default-ui'
+		),
+		login: aboutState('login', resources.flows ? '' : 'Standard sign-in', 'default-ui')
 	});
 	type ServiceFlowRow =
 		| {
@@ -228,6 +232,8 @@
 		/** The tenant's Flow; null when it has none yet (saving makes one). */
 		id: string | null;
 		editable: boolean;
+		readOnly?: boolean;
+		canManageProtection?: boolean;
 		/** The graph as read: a sign-in is saved back into it, keeping what the console does not set. */
 		editor: unknown;
 	}
@@ -274,6 +280,8 @@
 			loaded: true,
 			id: record.id,
 			editable: state !== null,
+			readOnly: record.readOnly === true,
+			canManageProtection: record.canManageProtection === true,
 			editor: record.editor
 		};
 		dates[flow] = {
@@ -300,6 +308,7 @@
 	async function saveFlow(flow: AccountFlowId, state: AccountFlowState) {
 		if (!flows) return;
 		if (!saved[flow].loaded) throw new Error(t('af.live.loadFailed'));
+		if (saved[flow].readOnly) throw new Error(t('af.live.readOnly'));
 		if (!saved[flow].editable) throw new Error(t('af.live.notConsole'));
 		// A rule of who a step is shown to, not finished, would show the step to everyone.
 		if (hasIncompleteConditions(flow, state)) throw new Error(t('af.live.whenIncomplete'));
@@ -344,6 +353,23 @@
 		adding = false;
 		dirty = false;
 	}
+	let protecting = $state(false);
+	let flowDirty = $state(false);
+	let protectionError = $state('');
+	async function toggleProtection(flow: AccountFlowId) {
+		const record = saved[flow];
+		if (!record.id || !flows?.setProtection || !record.canManageProtection) return;
+		protecting = true;
+		protectionError = '';
+		try {
+			await flows.setProtection(record.id, !record.readOnly);
+			saved[flow] = { ...record, readOnly: !record.readOnly };
+		} catch {
+			protectionError = t('af.live.protectionFailed');
+		} finally {
+			protecting = false;
+		}
+	}
 </script>
 
 <LeaveGuard {dirty} />
@@ -351,10 +377,19 @@
 <Page withFlow={opened !== null}>
 	{#if opened}
 		{@const current = opened}
+		{#if saved[current].readOnly}<Callout tone="info">{t('af.live.readOnly')}</Callout>{/if}
+		{#if saved[current].canManageProtection && flows?.setProtection}
+			<Button size="sm" disabled={protecting || flowDirty} onclick={() => toggleProtection(current)}
+				>{t(saved[current].readOnly ? 'af.live.unlock' : 'af.live.lock')}</Button
+			>
+		{/if}
+		{#if protectionError}<Callout tone="warning">{protectionError}</Callout>{/if}
 		{#if !saved[current].editable}
 			<Callout tone="warning">{t('af.live.notConsole')}</Callout>
 		{/if}
 		<AccountFlowDetail
+			readOnly={saved[current].readOnly ?? false}
+			onDirty={(dirty) => (flowDirty = dirty)}
 			flow={opened}
 			bind:form={flowStates[opened]}
 			onback={() => (opened = null)}

@@ -4,6 +4,17 @@ info:
   version: 0.5.1
   summary: Browser and API authentication endpoints.
   description: >
+    Authorization, pushed authorization, Direct Auth ceremonies, email-code sending, and token
+    exchange have separate tenant/IP rate-limit budgets. Their configured limits are unchanged;
+    exhausting one stage does not spend another stage's budget. A 429 response includes Retry-After
+    and retry_after in seconds. Per-address email-send and authentication-attempt limits still apply.
+
+    RP Direct Auth executes the published service-flow definition saved on that RP. Hosted
+    authorization and standalone Login UI use the explicitly assigned tenant Login UI flow for
+    the requested kind. Neither entry substitutes the other entry's definition. Missing
+    assignments return flow_assignment_missing (409) at runtime start; hosted authorization
+    rejects missing Login UI assignments even when an SSO session exists.
+
     Initial OpenAPI contract for endpoints owned by `@authrim/ar-auth`. This document intentionally
     contains route contracts only; do not add secrets, private test credentials, or vulnerability
     notes.
@@ -13,6 +24,13 @@ info:
     has Content-Type text/plain;charset=UTF-8, Cache-Control no-store, Retry-After 5, and the body
     "Service temporarily unavailable" (no response body for HEAD). Clients may retry after the
     indicated delay; a failed response does not establish whether an earlier write completed.
+
+    Browser protocol CORS also accepts the exact HTTP(S) origins of callback URLs registered
+    to enabled clients in the request tenant. An active web origin registry entry with
+    cors.allowed=false overrides that client's callback-derived permission. This does not
+    grant CORS access to Admin or account APIs. Passkey login and registration additionally
+    accept the callback origin of the same enabled RP for WebAuthn, without requiring a duplicate
+    tenant-wide Origin allowlist entry. A callback on another RP does not grant that permission.
 
     Browser CORS allows configured origins with credentials and the request headers
     Content-Type, Authorization, X-Session-Id, and X-Authrim-Interaction-Id. An unapproved
@@ -75,6 +93,11 @@ paths:
         - OAuth
       summary: Start or continue an OAuth/OIDC authorization request.
       description: >-
+        The optional resource (absolute URI without a fragment) or audience selects the single
+        access-token target. Identical resource values are normalized; distinct targets, conflicting
+        resource/audience values and configured resource restrictions return invalid_target.
+        The selected target, or the client default when omitted, is pinned through login and consent
+        continuations into the authorization code. Token exchange cannot retarget that grant.
         Rejects response types that are disabled by the tenant OIDC policy. Internal consent
         continuations are accepted only from the originating live session and browser binding.
         With tenant assurance enabled, a default FAL of FAL3 (with fal3_requires_par) accepts only
@@ -97,20 +120,16 @@ paths:
         have expired), else invalid_request; it never stands in for a session. When the signed-in
         End-User is not the one it names (its sub, or the sub the app's identity mapping issues),
         the request ends with login_required, whether prompt=none or not.
-        prompt=create (Initiating User Registration) is acted on only while the tenant has
-        oauth.prompt_create_enabled on and a sign-up method is available: passkey, email code or
-        authenticator app switched on for sign-up, or an external identity provider (social
-        login) that the sign-up page offers and that can create the account (the provider is
-        enabled, the tenant has not turned off its sign-up use, its own JIT provisioning is on,
-        and the tenant's external_idp.jit_provisioning_enabled is on and
-        external_idp.jit_allowed_provider_ids allows it; a provider that can only link an
-        existing account does not count). Changing those provider settings changes whether the
-        value is acted on. When the settings cannot be read, the value is ignored. The browser
-        then goes to the tenant's sign-up page
-        (tenant.ui_register_path) with the same challenge_id as the sign-in page gets, whether or
-        not it holds a session: only an authentication made after the request completes it, and
-        the request then continues as after any sign-in. Otherwise the value is ignored, as any
-        prompt value is that this server does not act on. prompt=create with none is
+        prompt=create (Initiating User Registration), when oauth.prompt_create_enabled is on,
+        requires Login UI's explicitly assigned tenant registration Flow and opens its sign-up entry.
+        Login authorization requires Login UI's tenant login Flow, independently of the RP's
+        Direct Auth definitions. Neither kind substitutes another kind or an RP definition.
+        Missing definitions return invalid_request before an
+        authentication challenge is created. Method availability is evaluated by the selected
+        Flow and its authentication profile; tenant-default method or provider settings never
+        silently change registration into login. A registration creates a fresh challenge even
+        with an existing browser session. When prompt_create_enabled is off, create is an
+        unrecognized prompt value and is ignored. prompt=create with none is
         invalid_request, as none with any other value. The prompt values are the space-separated,
         case-sensitive whole tokens of the parameter: a value that only contains a known one
         (nonetheless, loginnow) is ignored. An app with its own sign-in UI (login_ui_url) is sent
@@ -128,6 +147,17 @@ paths:
             type: string
         - name: scope
           in: query
+          schema:
+            type: string
+        - name: resource
+          in: query
+          description: Absolute target URI without a fragment. Only one distinct target per grant.
+          schema:
+            type: string
+            format: uri
+        - name: audience
+          in: query
+          description: Target audience. Must equal resource when both are supplied.
           schema:
             type: string
         - name: state
@@ -186,7 +216,9 @@ paths:
         '503':
           $ref: '#/components/responses/Error'
       description: >-
-        Stores OAuth/OIDC authorization parameters and returns a request_uri per RFC 9126. With
+        Stores OAuth/OIDC authorization parameters, including resource/audience target binding,
+        and returns a request_uri per RFC 9126. Only one target per grant is supported; malformed,
+        conflicting or disallowed targets return invalid_target. With
         tenant assurance enabled and a default FAL of FAL3 (with fal3_requires_par), a request
         without a request object the client signed is refused with invalid_request. Assurance
         settings that cannot be read return 503 temporarily_unavailable.
@@ -973,7 +1005,11 @@ paths:
       tags:
         - Consent
       summary: Return consent screen data for the Login UI (JSON consent API).
-      description: Managed browser challenges require the authenticated session bound at authorization time.
+      description: >-
+        Managed browser challenges require the authenticated session bound at authorization time.
+        Information-release values follow the same active RP mapping as ID tokens and UserInfo.
+        Flow statement requirements and the RP information-release consent policy are evaluated
+        independently; a flow without statement consent nodes can still require RP information approval.
       responses:
         '200':
           $ref: '#/components/responses/ConsentGet'
@@ -1290,6 +1326,170 @@ paths:
           schema:
             type: string
           description: Challenge id returned by the authorization flow.
+  /api/v1/login/interactions/{interaction_id}/authenticate:
+    post:
+      tags: [Login Runtime]
+      operationId: postLoginRuntimeAuthenticate
+      summary: Verify a credential within the RP service Flow without issuing an RP session or tokens.
+      description: >-
+        Uses the current explicitly assigned RP Flow. No implicit Flow is generated or selected.
+        Authentication returns a short-lived credential bound to one tenant, RP, user and interaction.
+        Subsequent Runtime requests send X-Authrim-Flow-Authorization and, when bound, DPoP with ath.
+        The credential is not an access token or a browser session. Only completed Flow responses
+        return the one-time final direct_auth_artifact for /token or the managed session exchange.
+        Email ownership verification does not create or switch accounts, or increase authentication assurance.
+      security: []
+      parameters:
+        - name: interaction_id
+          in: path
+          required: true
+          schema: { type: string }
+        - $ref: '#/components/parameters/FlowAuthorization'
+        - name: DPoP
+          in: header
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                [client_id, direct_auth_artifact, code_verifier, channel, contract_hash, signature]
+              properties:
+                client_id: { type: string }
+                direct_auth_artifact: { type: string }
+                code_verifier: { type: string }
+                channel: { type: string, enum: [browser] }
+                contract_hash: { type: string }
+                signature: { type: string }
+                provider_id: { type: string }
+      responses:
+        '200':
+          description: Successful Flow operation. Cache-Control is no-store.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FlowAuthentication'
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+        '429':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+  /api/v1/login/interactions/{interaction_id}/email-verification/send:
+    post:
+      tags: [Login Runtime]
+      operationId: postLoginRuntimeEmailSend
+      summary: Send an ownership code for the authenticated registration Flow account.
+      description: >-
+        Uses the current explicitly assigned RP Flow. No implicit Flow is generated or selected.
+        Authentication returns a short-lived credential bound to one tenant, RP, user and interaction.
+        Subsequent Runtime requests send X-Authrim-Flow-Authorization and, when bound, DPoP with ath.
+        The credential is not an access token or a browser session. Only completed Flow responses
+        return the one-time final direct_auth_artifact for /token or the managed session exchange.
+        Email ownership verification does not create or switch accounts, or increase authentication assurance.
+      security: []
+      parameters:
+        - name: interaction_id
+          in: path
+          required: true
+          schema: { type: string }
+        - $ref: '#/components/parameters/FlowAuthorization'
+        - name: DPoP
+          in: header
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, step_id, contract_hash, signature]
+              properties:
+                email: { type: string }
+                step_id: { type: string }
+                contract_hash: { type: string }
+                signature: { type: string }
+      responses:
+        '200':
+          description: Successful Flow operation. Cache-Control is no-store.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FlowEmailCode'
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+        '429':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+  /api/v1/login/interactions/{interaction_id}/email-verification/verify:
+    post:
+      tags: [Login Runtime]
+      operationId: postLoginRuntimeEmailVerify
+      summary: Verify the ownership code for the same authenticated registration Flow account.
+      description: >-
+        Uses the current explicitly assigned RP Flow. No implicit Flow is generated or selected.
+        Authentication returns a short-lived credential bound to one tenant, RP, user and interaction.
+        Subsequent Runtime requests send X-Authrim-Flow-Authorization and, when bound, DPoP with ath.
+        The credential is not an access token or a browser session. Only completed Flow responses
+        return the one-time final direct_auth_artifact for /token or the managed session exchange.
+        Email ownership verification does not create or switch accounts, or increase authentication assurance.
+      security: []
+      parameters:
+        - name: interaction_id
+          in: path
+          required: true
+          schema: { type: string }
+        - $ref: '#/components/parameters/FlowAuthorization'
+        - name: DPoP
+          in: header
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [attempt_id, code, step_id, contract_hash, signature]
+              properties:
+                attempt_id: { type: string }
+                code: { type: string }
+                step_id: { type: string }
+                contract_hash: { type: string }
+                signature: { type: string }
+      responses:
+        '200':
+          description: Successful Flow operation. Cache-Control is no-store.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FlowEmailVerified'
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+        '429':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
   /api/v1/login/interactions/start:
     options:
       operationId: optionsLoginInteractionStart
@@ -1306,6 +1506,8 @@ paths:
         '503':
           $ref: '#/components/responses/Error'
     post:
+      parameters:
+        - $ref: '#/components/parameters/FlowAuthorization'
       tags:
         - Login Runtime
       operationId: postApiV1LoginInteractionsStart
@@ -1314,6 +1516,14 @@ paths:
         Creates a LoginUI runtime Flow interaction for login, registration, approve, or account flows,
         or resumes an existing interaction when a signed resume request is supplied. The endpoint is
         feature-flagged and returns a signed runtime contract without AdminUI editor state.
+        RP Direct Auth selects target_type=oidc_client with the RP client_id. Hosted Login UI
+        selects target_type=tenant without a client_id, with or without an
+        authorization_challenge_id. For a hosted OIDC request, the server validates the challenge
+        and records its original RP client, scope and claims while selecting only the tenant's
+        assigned Login UI Flow. The RP authorization parameters, including PKCE, state and nonce,
+        are preserved for continuation. A missing assignment returns 409 flow_assignment_missing;
+        no flow is created or borrowed from another target. Hydrated steps carry
+        content.login_ui_flows with boolean login and registration availability for switch links.
         A resume made while a submit of the interaction's step is being saved waits briefly for it
         and then answers where that submit left the interaction; if the submit keeps the step
         longer, the resume is answered 409 `step_conflict` (`AR_FLOW_STEP_CONFLICT`, `recoverable`)
@@ -1371,7 +1581,9 @@ paths:
                   type: string
                   description: >
                     OIDC authorization login challenge to continue when the Flow completes without
-                    a direct authentication endpoint returning the continuation URL.
+                    a direct authentication endpoint returning the continuation URL. With a tenant
+                    target, its validated client binds the authorization destination; it does not
+                    select the RP's Direct Auth Flow.
                 saml_request_id:
                   type: string
                   description: SAML IdP request identifier to continue after the Flow completes.
@@ -1429,6 +1641,8 @@ paths:
                   - expires_in
                   - resumed
                 properties:
+                  authentication:
+                    $ref: '#/components/schemas/FlowCompletedAuthentication'
                   schema_version:
                     type: string
                   output:
@@ -1612,6 +1826,7 @@ paths:
         widget, a code input, a guest sign-in) is a sign-in, not a form: its `submitted` reads no
         answers.
       parameters:
+        - $ref: '#/components/parameters/FlowAuthorization'
         - name: interaction_id
           in: path
           required: true
@@ -1705,6 +1920,8 @@ paths:
                   - completed
                   - output
                 properties:
+                  authentication:
+                    $ref: '#/components/schemas/FlowCompletedAuthentication'
                   schema_version:
                     type: string
                   interaction:
@@ -1748,7 +1965,14 @@ paths:
                       a link part whose `link_action` is `back` goes to the first, and is shown
                       but cannot be used while the list is empty.
         '400':
-          $ref: '#/components/responses/Error'
+          description: >-
+            Invalid submission. `authentication_method_unavailable` (`error_code`
+            `AR_FLOW_AUTH_METHOD_UNAVAILABLE`, `category` `recoverable`, `action` `retry_step`)
+            rejects an authentication method absent from the current step's `output_handles`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '401':
           $ref: '#/components/responses/Error'
         '403':
@@ -1828,6 +2052,7 @@ paths:
         The screens passed since are shown again as the person submits their way forward. Refused
         otherwise with 409 `back_not_allowed` (`AR_FLOW_BACK_NOT_ALLOWED`), changing nothing.
       parameters:
+        - $ref: '#/components/parameters/FlowAuthorization'
         - name: interaction_id
           in: path
           required: true
@@ -1879,6 +2104,8 @@ paths:
                   - output
                   - back_screens
                 properties:
+                  authentication:
+                    $ref: '#/components/schemas/FlowCompletedAuthentication'
                   schema_version:
                     type: string
                   interaction:
@@ -1952,6 +2179,7 @@ paths:
         SAML: `{ "redirect_url": "/saml/idp/login-cancel?interaction_id=...&token=..." }`, a path
         (relative to the origin the browser is on) that answers the service provider once.
       parameters:
+        - $ref: '#/components/parameters/FlowAuthorization'
         - name: interaction_id
           in: path
           required: true
@@ -2022,6 +2250,7 @@ paths:
       operationId: postApiV1AuthDirectEmailCodeSend
       summary: Send a Direct Auth email code.
       description: >-
+        Requires runtime_interaction_id from the configured login or registration Flow; the RP never inherits a tenant definition.
         Creates an email-code challenge for Direct Auth after validating the client, channel,
         origin, and requested email identifier. For an eligible explicit email-verification Flow,
         a valid Email Verification Protocol presentation completes verification without sending a
@@ -2033,14 +2262,19 @@ paths:
         lifecycle state returns temporarily_unavailable (503).
         For a new address, the custom_fields are checked against the screen of the Flow
         interaction named in the body (runtime_interaction_id; the X-Authrim-Interaction-Id header
-        is not read here), as described for the SignUpInteractionId header; a sign-up that does
-        not fit it, or that names no interaction where the tenant accepts sign-ups only through a
-        Flow (authentication-methods.signup.flow_required), sends nothing and gets the usual
-        accepted response.
+        is not read here), as described for the SignUpInteractionId header. A sign-up whose
+        custom fields do not fit that screen sends nothing and gets the usual accepted response.
+        A missing interaction returns 409 flow_interaction_required. A stale, mismatched, or
+        disallowed service-flow interaction returns 403 service_flow_not_allowed before an account
+        or email-code challenge is created; no other RP or tenant definition is substituted.
+        A send for an unknown address bound to a login Flow never creates an account or
+        sends a code. The default option returns the private accepted response; new accounts
+        must be registered through the same entry's explicit registration Flow: the RP's
+        definition for Direct Auth, or the tenant Login UI definition for hosted authentication.
         A send bound to a live interaction of a sign-in Flow that guides unregistered addresses
         (`unregistered_signin: guide`), for an address with no account, creates no account and sends
-        no code: 404 `account_not_found` with `sign_up_available` (true only when the tenant has a
-        published, enabled tenant-level sign-up Flow and `login-ui.auth_switch_link_enabled` is on;
+        no code: 404 `account_not_found` with `sign_up_available` (true only when the same RP (or standalone tenant) has a
+        published, enabled registration Flow and `login-ui.auth_switch_link_enabled` is on;
         false when that cannot be read). The send limit, the client checks, the LOGIN human
         verification (whatever screen the caller declares) and the email code switch for sign-in
         have all passed first. Under such a Flow an address without an account is never signed up
@@ -2049,6 +2283,8 @@ paths:
         account made and no code sent. Invitations, re-authentication and sign-up Flows are not guided, and the
         default (`generic`) behaves as above.
       responses:
+        '409':
+          $ref: '#/components/responses/Error'
         '200':
           $ref: '#/components/responses/DirectEmailCodeSend'
         '202':
@@ -2218,8 +2454,15 @@ paths:
       summary: Start Direct Auth passkey login.
       description:
         Creates WebAuthn authentication options for a Direct Auth passkey login request after
-        validating client, channel, origin, and login hints.
+        validating client, channel, origin, and login hints. With an explicit RP related-origin
+        opt-in, rpId is the authorization server hostname; otherwise it is the request origin
+        hostname. Use the returned WebAuthn options unchanged. Related-origin challenges are
+        refused with 403 if the RP is disabled or its origin opt-in is removed before finish.
+      parameters:
+        - $ref: '#/components/parameters/DirectFlowInteractionId'
       responses:
+        '409':
+          $ref: '#/components/responses/Error'
         '200':
           $ref: '#/components/responses/DirectPasskeyStart'
         '400':
@@ -2258,7 +2501,10 @@ paths:
       summary: Start authenticated-user Direct Auth passkey registration.
       description:
         Creates WebAuthn registration options for adding a passkey to the current Direct Auth
-        session user.
+        session user. When client_id names a client with a related-origin opt-in, the request
+        origin must be explicitly allowed and the returned rp.id is the authorization server
+        hostname. Otherwise the existing origin-based RP ID applies. Removing the opt-in or
+        disabling the RP before finish refuses the related-origin challenge with 403.
       responses:
         '200':
           $ref: '#/components/responses/DirectPasskeyStart'
@@ -2303,10 +2549,15 @@ paths:
         Creates WebAuthn registration options for Direct Auth signup after validating client,
         channel, and origin. An email may be attached only when an email-restricted invitation's
         mailbox proof has been verified; otherwise provide no email. Unverified email signup is
-        refused with 403 before a passkey credential is created.
+        refused with 403 before a passkey credential is created. With an explicit RP related-origin
+        opt-in, the returned rp.id is the authorization server hostname; otherwise it is the
+        request origin hostname. Use the returned options unchanged. Removing the opt-in or
+        disabling the RP before finish refuses the related-origin challenge with 403.
       parameters:
-        - $ref: '#/components/parameters/SignUpInteractionId'
+        - $ref: '#/components/parameters/DirectFlowInteractionId'
       responses:
+        '409':
+          $ref: '#/components/responses/Error'
         '200':
           $ref: '#/components/responses/DirectPasskeyStart'
         '202':
@@ -2366,7 +2617,11 @@ paths:
         metadata.
         OIDC-app artifacts must also satisfy the service's assigned sign-in authentication-method
         profile, including when no interaction is supplied. The recorded interaction and protocol
-        challenge retain their existing Flow checks. Disallowed methods return access_denied (403);
+        challenge retain their existing Flow checks. Ordinary RPs must use the final artifact
+        of their completed Flow, bound to the same user and internal session that completed it.
+        A native credential proof cannot be exchanged directly. Setup-owned Login UI credentials
+        can establish the internal session needed to run their configured Flow.
+        Disallowed methods return access_denied (403);
         Flow assignment storage failures return temporarily_unavailable (503).
         Credential authentication requires a completed guest upgrade. Uncommitted or deleting
         guest accounts cannot receive a regular authentication artifact or session. Unavailable
@@ -2789,7 +3044,9 @@ paths:
       summary: Verify Admin passkey login.
       description:
         Verifies an Admin UI passkey authentication response, updates the passkey counter, and
-        returns the authenticated admin identity.
+        returns the authenticated admin identity. Sets an HttpOnly authrim_admin_session cookie
+        scoped to the authenticated administrator’s home tenant, including when signing in
+        through a shared Admin host. Request tenant selection does not change the session tenant.
       responses:
         '200':
           $ref: '#/components/responses/AdminPasskeyVerify'
@@ -3153,6 +3410,19 @@ components:
       in: cookie
       name: authrim_admin_session
   parameters:
+    FlowAuthorization:
+      name: X-Authrim-Flow-Authorization
+      in: header
+      required: false
+      description: Opaque temporary credential for this exact RP interaction. DPoP-bound credentials require a matching proof and ath.
+      schema: { type: string }
+
+    DirectFlowInteractionId:
+      name: X-Authrim-Interaction-Id
+      in: header
+      required: true
+      description: Live interaction started for the selected service Flow. RP Direct Auth requires its RP assignment; managed Login UI credentials require the tenant Login UI assignment. Signup uses that entry's registration assignment. No implicit Flow or cross-entry fallback is allowed. A missing interaction returns 409 before credential or account creation.
+      schema: { type: string, minLength: 1, maxLength: 128 }
     SignUpInteractionId:
       name: X-Authrim-Interaction-Id
       in: header
@@ -4048,7 +4318,12 @@ components:
               allowCredentials: []
               userVerification: required
     DirectAuthArtifact:
-      description: Successful JSON response.
+      description: >-
+        Short-lived credential proof for the bound Flow. RP callers pass it to the Runtime
+        authenticate endpoint with PKCE, continue required steps, then exchange the final
+        artifact returned at completion. The setup-owned Login UI client can establish its
+        internal browser session directly; this is not an RP session or OAuth token.
+
       content:
         application/json:
           schema:
@@ -4305,6 +4580,31 @@ components:
           schema:
             $ref: '#/components/schemas/FlowStateResponse'
   schemas:
+    FlowAuthentication:
+      type: object
+      required: [flow_authorization, expires_in]
+      properties:
+        flow_authorization: { type: string, pattern: '^flow_auth:' }
+        expires_in: { type: integer, minimum: 1 }
+    FlowCompletedAuthentication:
+      type: object
+      description: Returned only to the authenticated Flow credential after required steps complete. Lifetime is not extended by reload.
+      required: [direct_auth_artifact, expires_in]
+      properties:
+        direct_auth_artifact: { type: string }
+        expires_in: { type: integer, minimum: 1 }
+    FlowEmailCode:
+      type: object
+      required: [attempt_id, expires_in]
+      properties:
+        attempt_id: { type: string }
+        expires_in: { type: integer, minimum: 1 }
+    FlowEmailVerified:
+      type: object
+      required: [verified]
+      properties:
+        verified: { type: boolean, const: true }
+
     PublicConsentStatementVersion:
       type: object
       additionalProperties: false
@@ -4431,6 +4731,13 @@ components:
         scope:
           type: string
           example: openid profile email
+        resource:
+          type: string
+          format: uri
+          description: Single target resource without a fragment, pinned into the authorization grant.
+        audience:
+          type: string
+          description: Target audience. Must equal resource when both are supplied.
         state:
           type: string
           example: state_123
@@ -6011,6 +6318,7 @@ components:
         - code_challenge
         - code_challenge_method
         - channel
+        - runtime_interaction_id
     DirectEmailCodeSendResponse:
       oneOf:
         - type: object
@@ -6154,7 +6462,8 @@ components:
       properties:
         client_id:
           type: string
-          example: client_123
+          minLength: 1
+          description: Optional RP client ID. Required to select that RP's related-origin opt-in for an additional passkey. Empty or non-string values return 400.
         display_name:
           type: string
           example: MacBook Pro

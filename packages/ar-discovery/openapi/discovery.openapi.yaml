@@ -44,6 +44,49 @@ paths:
       responses:
         '200':
           $ref: '#/components/responses/ProbeHealth'
+  /.well-known/webauthn:
+    get:
+      tags:
+        - Discovery
+      operationId: getWebauthnRelatedOrigins
+      summary: Return explicitly configured WebAuthn related origins.
+      description: >-
+        Publishes the sorted, deduplicated union of origins explicitly opted in by enabled
+        RP clients in this tenant. New and existing clients default to off. The hostname
+        serving this document is the shared WebAuthn RP ID. Responses use Cache-Control:
+        no-store. This document does not grant OAuth access or share login sessions.
+      responses:
+        '200':
+          description: Explicitly trusted related origins.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [origins]
+                properties:
+                  origins:
+                    type: array
+                    items:
+                      type: string
+                      format: uri
+        '404':
+          description: No enabled RP has opted in.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    const: not_found
+        '503':
+          description: Related origins could not be loaded safely.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    const: temporarily_unavailable
   /.well-known/openid-configuration:
     get:
       tags:

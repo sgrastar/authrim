@@ -3,6 +3,26 @@
  * certificate list part. Dummy copy for the mock. Spread into `../ja.ts`.
  */
 export const jaConnectionSettings = {
+	'cs.serviceFlow.sectionTitle': 'Direct Authの新規登録・ログイン',
+	'cs.serviceFlow.registrationTitle': '新規登録',
+	'cs.serviceFlow.registrationHelp':
+		'RP上のDirect Authで使う新規登録フローを設定します。LoginUI経由では、LoginUIに割り当てた新規登録フローを使用します。',
+	'cs.serviceFlow.registrationMissing':
+		'新規登録は未設定です。利用する場合は、このRPの新規登録フローを保存してください。',
+	'cs.serviceFlow.title': 'サインイン',
+	'cs.serviceFlow.help':
+		'RP上のDirect Authで使う画面・認証方法・同意・セッションを設定します。LoginUI経由では、LoginUIに割り当てたログインフローを使用します。',
+	'cs.serviceFlow.screen': 'ログイン画面',
+	'cs.serviceFlow.missing':
+		'Direct Authのサインイン処理は未設定です。利用する場合は、このRPのフローを保存してください。',
+	'cs.serviceFlow.unsupported':
+		'この定義はこのフォームでは編集できません。既存の画面や分岐を保護するため保存を停止しています。',
+	'cs.serviceFlow.saveFailed':
+		'サービスフローを保存できませんでした。再読み込みして保存済みの定義を確認してください。',
+	'cs.serviceFlow.invalid': '設定を確認してください。',
+	'cs.serviceFlow.noAccess': 'サービスフローを参照する権限がありません。',
+	'cs.serviceFlow.addConsent': '同意ステップを追加',
+
 	'cs.live.jitPolicy': '初回ログイン時のアカウント作成・メール照合',
 	'cs.live.versionMissing':
 		'APIから保存済みのバージョンが返されていません。再読み込みしてから編集してください。',

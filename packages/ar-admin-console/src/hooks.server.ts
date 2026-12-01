@@ -634,6 +634,8 @@ export function buildProxyHeaders(
 		'x-tenant-id',
 		'x-diagnostic-session-id',
 		'idempotency-key',
+		'if-match',
+		'if-none-match',
 		'authrim-step-up-receipt'
 	];
 

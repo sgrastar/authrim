@@ -37,6 +37,17 @@ function respond(url: string, body: string): Response {
     const scope = new URLSearchParams(body).get('scope') ?? '';
     return Response.json({ access_token: 't1', token_type: 'Bearer', expires_in: 900, scope });
   }
+  if (path === '/api/admin/tenant-flow-presets')
+    return Response.json({
+      source_tenant_id: 'default',
+      flows: ['login', 'registration'].map((kind) => ({
+        id: `preset-${kind}`,
+        published_version_id: `version-${kind}`,
+        kind,
+        client_id: null,
+        is_default: 1,
+      })),
+    });
   return Response.json({ id: 'x' }, { status: 202 });
 }
 
@@ -71,6 +82,7 @@ describe('AUTHRIM_API service binding', () => {
     expect(globalCalls).toHaveLength(0);
     expect(bindingCalls.map((c) => `${c.method} ${c.url}`)).toEqual([
       `POST ${API}/token`,
+      `GET ${API}/api/admin/tenant-flow-presets`,
       `POST ${API}/api/admin/tenants`,
     ]);
     expect(bindingCalls[0].redirect).toBe('manual');
@@ -81,15 +93,15 @@ describe('AUTHRIM_API service binding', () => {
     await createTenant(config, createDeps({ ...env, AUTHRIM_API: binding }), 'demo-aaaaaaaaaa');
     resetAdminTokenCache();
     await createTenant(config, createDeps(env), 'demo-aaaaaaaaaa');
-    expect(bindingCalls).toHaveLength(2);
-    expect(globalCalls).toHaveLength(2);
-    for (let i = 0; i < 2; i += 1) {
+    expect(bindingCalls).toHaveLength(3);
+    expect(globalCalls).toHaveLength(3);
+    for (let i = 0; i < 3; i += 1) {
       const a = bindingCalls[i];
       const b = globalCalls[i];
       expect(a.url).toBe(b.url);
       expect(a.method).toBe(b.method);
       expect(a.redirect).toBe(b.redirect);
-      if (i === 1) {
+      if (i !== 0) {
         expect(a.body).toBe(b.body);
         expect(a.headers['content-type']).toBe(b.headers['content-type']);
       } else {
@@ -108,7 +120,11 @@ describe('AUTHRIM_API service binding', () => {
     const config = configOf(env);
     await createTenant(config, createDeps(env), 'demo-aaaaaaaaaa');
     expect(bindingCalls).toHaveLength(0);
-    expect(globalCalls.map((c) => c.url)).toEqual([`${API}/token`, `${API}/api/admin/tenants`]);
+    expect(globalCalls.map((c) => c.url)).toEqual([
+      `${API}/token`,
+      `${API}/api/admin/tenant-flow-presets`,
+      `${API}/api/admin/tenants`,
+    ]);
   });
 
   it('never sends Turnstile through the binding', async () => {

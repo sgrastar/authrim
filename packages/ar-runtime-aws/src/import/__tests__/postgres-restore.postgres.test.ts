@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { readFile, readdir } from 'node:fs/promises';
 import { Client, Pool } from 'pg';
 import { freshInstallMigrationFiles } from '../../migrations/fresh-install-files';
@@ -77,6 +77,17 @@ function row(datasetId: string, values: Record<string, Tagged>): PortableSqliteR
 
 const t = (value: string): Tagged => ['text', value];
 const i = (value: number | string): Tagged => ['integer', String(value)];
+
+function stableJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(stableJson).join(',')}]`;
+  if (!value || typeof value !== 'object') return JSON.stringify(value);
+  const object = value as Record<string, unknown>;
+  return `{${Object.keys(object)
+    .sort()
+    .map((key) => `${JSON.stringify(key)}:${stableJson(object[key])}`)
+    .join(',')}}`;
+}
+const sha256 = (value: string) => createHash('sha256').update(value).digest('hex');
 
 function backup(
   family: 'core' | 'pii',
@@ -399,6 +410,67 @@ run(
           skipDatasetIds: ['core.identity_accounts', 'core.passkeys'],
         })
       ).rejects.toThrow('aws_postgres_restore_invalid');
+    });
+  }
+);
+
+run.each([false, true])(
+  'restores Related Origin Requests configuration with legacy=%s',
+  async (legacy) => {
+    await withFamilyDatabase('core', async (connectionString, client) => {
+      const oauthClient = { ...loginUiRow() };
+      const origins = '["https://rp.example.test"]';
+      if (legacy) delete oauthClient.webauthn_related_origins;
+      else oauthClient.webauthn_related_origins = ['text', origins];
+      const targetId = randomUUID();
+      const receipt = await restoreVerifiedPostgresFamily({
+        backup: backup('core', {
+          'core.tenants': [tenantRow()],
+          'core.oauth_clients': [oauthClient],
+        }),
+        family: 'core',
+        tenantId: 'tenant-a',
+        targetId,
+        connectionString,
+      });
+      const restored = await client.query<{ webauthn_related_origins: string | null }>(
+        "SELECT webauthn_related_origins FROM oauth_clients WHERE client_id='login-ui'"
+      );
+      expect(restored.rows[0].webauthn_related_origins).toBe(legacy ? null : origins);
+      expect(await verifyPostgresFamilyStagingRows({ connectionString, targetId })).toEqual(
+        receipt
+      );
+      if (legacy) {
+        // Recreate the receipt stored before migration 023, then apply that migration's NULL.
+        const text = JSON.stringify([
+          JSON.stringify(['tenant-a', 'login-ui']),
+          Object.values(oauthClient).map((cell) => cell[1]),
+        ]);
+        const targetSha256 = sha256(`${new TextEncoder().encode(text).byteLength}:${text}`);
+        const { digestSha256: _digest, ...body } = receipt;
+        body.tables = body.tables.map((table) =>
+          table.datasetId === 'core.oauth_clients' ? { ...table, targetSha256 } : table
+        );
+        const historical = { ...body, digestSha256: sha256(stableJson(body)) };
+        await client.query(
+          'UPDATE authrim_aws_import_staging SET receipt_json=$1 WHERE target_id=$2',
+          [JSON.stringify(historical), targetId]
+        );
+        expect(await verifyPostgresFamilyStagingRows({ connectionString, targetId })).toEqual(
+          historical
+        );
+        // An old receipt cannot conceal a newly enabled related origin or any other edit.
+        await client.query('UPDATE oauth_clients SET webauthn_related_origins=$1', [origins]);
+        await expect(
+          verifyPostgresFamilyStagingRows({ connectionString, targetId })
+        ).rejects.toThrow('aws_postgres_restore_invalid');
+        await client.query(
+          "UPDATE oauth_clients SET webauthn_related_origins=NULL, client_name='changed'"
+        );
+        await expect(
+          verifyPostgresFamilyStagingRows({ connectionString, targetId })
+        ).rejects.toThrow('aws_postgres_restore_invalid');
+      }
     });
   }
 );

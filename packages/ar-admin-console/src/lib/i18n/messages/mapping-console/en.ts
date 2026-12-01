@@ -1,6 +1,30 @@
 import type { jaMappingConsole } from './ja';
 
 export const enMappingConsole: Record<keyof typeof jaMappingConsole, string> = {
+	'ms.create': 'Create mapping',
+	'ms.col.name': 'Name',
+	'ms.col.owner': 'Owner',
+	'ms.col.state': 'Status',
+	'ms.col.created': 'Created',
+	'ms.col.updated': 'Updated',
+	'ms.tenant': 'Tenant',
+	'ms.enabled': 'Enabled',
+	'ms.disabled': 'Disabled',
+	'ms.empty': 'No mappings yet',
+	'ms.open': 'Open {name}',
+	'ms.settings': 'General settings',
+	'ms.description': 'Description',
+	'ms.protocol': 'Protocol',
+	'ms.saved': 'Mapping saved. Select it in a service flow to use it.',
+	'ms.saveRefused': 'The mapping could not be saved. {reason}',
+	'ms.prepareFailed': 'The mapping could not be prepared for saving. {reason}',
+	'ms.validationFailed':
+		'Mapping validation failed. Check the values, correct them and save again.',
+	'ms.classificationMismatch':
+		'“{field}” cannot use a lower classification ({to}) than its source ({from}). Check this field’s classification in the output source.',
+	'ms.readonly': 'Read only. You need permission to edit this mapping.',
+	'ms.savedReadFailed':
+		'The mapping was saved, but its latest details could not be loaded. Try loading again.',
 	'mc.page.appTitle': 'User information sent to this app',
 	'mc.page.setTitle': 'Edit user information mapping rules',
 	'mc.page.setsDesc':

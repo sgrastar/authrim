@@ -2248,6 +2248,14 @@ async function handleDirectAuthFinishGrant(
     return oauthError(c, 'invalid_grant', 'Direct Auth artifact PKCE verification failed', 400);
   }
 
+  if (metadata.flow_final_artifact !== true)
+    return oauthError(
+      c,
+      'access_denied',
+      'Complete the service Flow before exchanging its final credential',
+      403
+    );
+
   try {
     const tenantId = getTenantIdFromContext(c);
     if (
@@ -2256,7 +2264,14 @@ async function handleDirectAuthFinishGrant(
         createAuthContextFromHono(c, tenantId).coreAdapter,
         tenantId,
         client_id,
-        metadata
+        metadata,
+        {
+          requireCompleted: true,
+          completedSession: {
+            id: typeof metadata.flow_session_id === 'string' ? metadata.flow_session_id : '',
+            userId: artifactData.userId,
+          },
+        }
       ))
     ) {
       return oauthError(
@@ -2608,10 +2623,9 @@ async function handleAuthorizationCodeGrant(
     authorizationCodeMTLSThumbprint = certificateBinding.thumbprint;
   }
 
-  // Authorization-code grants are created for the client's configured default target. A token
-  // request may repeat that target, but it must not retarget the user's grant to another resource.
-  // A wallet's grant is for the credential issuer, this tenant's issuer; it has no configured
-  // default target to inherit, and may not name another.
+  // A hosted authorization grant pins its target in the code, not the client's mutable defaults.
+  // The code store checks that target atomically before consuming it. Direct Auth is validated
+  // separately against its completed Flow and the client's permitted token targets.
   const walletClient = isWalletClient(clientMetadata);
   const walletResource = walletClient ? getRequestIssuer(c) : undefined;
   if (
@@ -2634,14 +2648,9 @@ async function handleAuthorizationCodeGrant(
   if (!audienceResolution.ok) {
     return oauthError(c, 'invalid_target', audienceResolution.description, 400);
   }
-  const authorizationGrantResource =
-    walletResource ?? getClientDefaultResource(clientMetadata).value;
+  const authorizationGrantResource = audienceResolution.targets[0];
   const requestedGrantResources = [...new Set(audienceResolution.targets)];
-  if (
-    !authorizationGrantResource ||
-    requestedGrantResources.length !== 1 ||
-    requestedGrantResources[0] !== authorizationGrantResource
-  ) {
+  if (!authorizationGrantResource || requestedGrantResources.length !== 1) {
     return oauthError(
       c,
       'invalid_target',
@@ -2872,6 +2881,15 @@ async function handleAuthorizationCodeGrant(
         c,
         'invalid_grant',
         'The provided authorization grant is invalid, expired, or revoked',
+        400
+      );
+    }
+
+    if (errorMessage.includes('Resource mismatch')) {
+      return oauthError(
+        c,
+        'invalid_target',
+        'Requested resource does not match the authorization grant',
         400
       );
     }

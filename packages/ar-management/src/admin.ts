@@ -156,6 +156,7 @@ export {
   adminStatsHandler,
   adminUsersListHandler,
   adminUserGetHandler,
+  adminUserProfileHandler,
   adminUserCreateHandler,
   adminUserCreationOperationHandler,
   adminUserUpdateHandler,

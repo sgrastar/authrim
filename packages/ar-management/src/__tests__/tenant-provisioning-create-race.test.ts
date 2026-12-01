@@ -16,8 +16,11 @@ interface Hooks {
   admin: unknown;
   platform: unknown;
   beforeTenantInsert: null | (() => Promise<void>);
+  source: DatabaseAdapter | null;
 }
-const hooks = vi.hoisted((): Hooks => ({ admin: null, platform: null, beforeTenantInsert: null }));
+const hooks = vi.hoisted(
+  (): Hooks => ({ admin: null, platform: null, beforeTenantInsert: null, source: null })
+);
 
 function sqliteAdapter(getDb: () => SQLiteDatabase, beforeInsert = false): DatabaseAdapter {
   const adapter = {
@@ -81,12 +84,16 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
     ...actual,
     createD1Adapter: () => platform,
     requireAdminDatabaseAdapter: () => admin,
+    requireDedicatedAdminDatabaseAdapter: () => admin,
+    resolveTenantDatabaseSourceFromRegistry: async () => ({ source: hooks.source }),
+    ensureDatabaseAdapter: (source: DatabaseAdapter) => source,
     runTenantBackupCoveredEffect: async () => undefined,
     createAuditLogFromContext: async () => undefined,
   };
 });
 
 import { adminTenantCreateHandler } from '../admin-tenants';
+import { openCoreStore } from './helpers/core-schema-sqlite';
 
 // Admin operations are recorded through the forwarding shim (see the helper).
 vi.mock('../admin-operation-audit', () => import('./helpers/legacy-admin-audit-shim'));
@@ -99,6 +106,12 @@ function openDatabases() {
     readFileSync(resolve(REPO_ROOT, 'migrations/admin/d1/001_0_4_0_admin_baseline.sql'), 'utf8')
       .replaceAll('__AUTHRIM_NOW_EPOCH_MILLISECONDS__', '(unixepoch() * 1000)')
       .replaceAll('__AUTHRIM_NOW_EPOCH_SECONDS__', 'unixepoch()')
+  );
+  admin.exec(
+    readFileSync(
+      resolve(REPO_ROOT, 'migrations/admin/d1/031_tenant_service_flow_presets.sql'),
+      'utf8'
+    )
   );
   const platform = new DatabaseSync(':memory:');
   platform.exec(`
@@ -121,7 +134,7 @@ const AUTH: AdminAuthContext = {
   tenantScope: ['*'],
 };
 
-async function create(name = 'Second Tenant') {
+async function create(name = 'Second Tenant', serviceFlows?: Record<string, unknown>) {
   const app = new Hono<{ Bindings: Env; Variables: { adminAuth?: AdminAuthContext } }>();
   app.use('*', async (c, next) => {
     c.set('adminAuth', AUTH);
@@ -134,7 +147,12 @@ async function create(name = 'Second Tenant') {
     {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id: 'second', name, isolation_policy: 'shared_pool' }),
+      body: JSON.stringify({
+        id: 'second',
+        name,
+        isolation_policy: 'shared_pool',
+        ...(serviceFlows ? { service_flows: serviceFlows } : {}),
+      }),
     },
     { BASE_DOMAIN: 'op.example.com', AUTHRIM_ENVIRONMENT_NAME: 'test' },
     { waitUntil: () => undefined, passThroughOnException: () => undefined, props: {} }
@@ -161,6 +179,73 @@ describe('tenant create path and the tenant row', () => {
     expect(result.status).toBe(202);
     expect(tenant(platform)).toEqual({ lifecycle_state: 'provisioning', is_default: 0 });
     expect(operations(admin)).toBe(1);
+    expect(
+      JSON.parse(
+        String(
+          (
+            admin
+              .prepare('SELECT service_flows_json FROM tenant_provisioning_operations')
+              .get() as { service_flows_json: string }
+          ).service_flows_json
+        )
+      )
+    ).toEqual({
+      selection: { mode: 'none' },
+      snapshot: { flows: [], resources: {}, profiles: [] },
+    });
+  });
+
+  it('pins selected published presets atomically and replays after the source changes', async () => {
+    const { admin } = openDatabases();
+    const source = openCoreStore('source');
+    hooks.source = source.adapter;
+    try {
+      const rows = await source.adapter.query<{ id: string; published_version_id: string }>(
+        "SELECT id,published_version_id FROM flows WHERE tenant_id='default' AND id IN ('flow-default-login-no-consent','flow-default-registration-no-consent') ORDER BY kind"
+      );
+      const selected = {
+        mode: 'copy',
+        source_tenant_id: 'default',
+        read_only: true,
+        flows: rows.map((row) => ({
+          flow_id: row.id,
+          version_id: row.published_version_id,
+          default: true,
+        })),
+      };
+      expect((await create('Second Tenant', selected)).status).toBe(202);
+      const stored = String(
+        (
+          admin.prepare('SELECT service_flows_json FROM tenant_provisioning_operations').get() as {
+            service_flows_json: string;
+          }
+        ).service_flows_json
+      );
+      const pinned = JSON.parse(stored) as {
+        snapshot: { flows: Array<{ row: { is_builtin: number } }> };
+      };
+      expect(pinned.snapshot.flows).toHaveLength(2);
+      expect(
+        pinned.snapshot.flows.every(
+          (entry: { row: { is_builtin: number } }) => entry.row.is_builtin === 1
+        )
+      ).toBe(true);
+      await source.adapter.execute("UPDATE flows SET status='disabled' WHERE tenant_id='default'");
+      expect((await create('Second Tenant', selected)).status).toBe(202);
+      expect(
+        String(
+          (
+            admin
+              .prepare('SELECT service_flows_json FROM tenant_provisioning_operations')
+              .get() as { service_flows_json: string }
+          ).service_flows_json
+        )
+      ).toBe(stored);
+      expect(operations(admin)).toBe(1);
+    } finally {
+      source.db.close();
+      hooks.source = null;
+    }
   });
 
   it('a plain idempotent retry returns the existing operation and creates nothing new', async () => {

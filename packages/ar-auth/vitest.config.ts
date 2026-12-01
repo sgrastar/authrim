@@ -21,6 +21,7 @@ export default defineConfig({
   },
   resolve: {
     alias: {
+      '#lib': resolve(__dirname, '../ar-login-ui/src/lib'),
       // Mock cloudflare:workers for Node.js test environment
       'cloudflare:workers': resolve(__dirname, '../../test/mocks/cloudflare-workers.ts'),
     },

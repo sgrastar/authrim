@@ -5,7 +5,8 @@ import { computeIdentifier } from '../identifier-algorithms';
 
 // The database boundary only: the mapping engine and the identifier preparation run for real.
 const { resolveBinding } = vi.hoisted(() => ({ resolveBinding: vi.fn() }));
-vi.mock('../identity-mapping-runtime-resolver', () => ({
+vi.mock('../identity-mapping-runtime-resolver', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../identity-mapping-runtime-resolver')>()),
   resolveRuntimeIdentityMappingBinding: vi.fn(),
   assertRuntimeIdentityMappingReleaseSafety: vi.fn(),
 }));

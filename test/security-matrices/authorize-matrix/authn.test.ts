@@ -41,6 +41,7 @@ import {
   REQUEST_TENANT,
   VALID_CHALLENGE,
   seedClient,
+  seedLoginUiFlow,
   seedConsentDimension,
   seedSessionDimension,
   seedSsoSettings,
@@ -636,6 +637,7 @@ async function createFreshKitApp(): Promise<{
 }> {
   const freshKit = await createSecurityMatrixEnv(new CallLedger());
   seedRegionShardConfig(freshKit);
+  seedLoginUiFlow(freshKit);
   (freshKit.env as unknown as Record<string, unknown>).UI_URL = TEST_UI_URL;
   return { kit: freshKit, app: createMatrixAuthorizeApp(freshKit) };
 }
@@ -649,6 +651,7 @@ describe('authorize-matrix authn protocol suite', () => {
     const ledger = new CallLedger();
     kit = await createSecurityMatrixEnv(ledger);
     seedRegionShardConfig(kit);
+    seedLoginUiFlow(kit);
     (kit.env as unknown as Record<string, unknown>).UI_URL = TEST_UI_URL;
     app = createMatrixAuthorizeApp(kit);
   });

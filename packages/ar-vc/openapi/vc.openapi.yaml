@@ -89,6 +89,118 @@ paths:
           $ref: '#/components/responses/Error'
         '500':
           $ref: '#/components/responses/Error'
+  /vp/pd/{id}:
+    get:
+      tags: [OpenID4VP]
+      operationId: getVPPresentationDefinition
+      summary: Return a pending request's Presentation Exchange definition.
+      description: >-
+        Public wallet-facing target of presentation_definition_uri. Returns the stored definition
+        itself, without an envelope, only while this tenant's request is pending and unexpired.
+        Unknown, completed or expired requests, requests on an unconfigured shard and requests
+        without a presentation definition (including DCQL-only requests) return 404.
+        Storage failures return 500 so the wallet may retry.
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      responses:
+        '200':
+          description: The requested Presentation Exchange definition.
+          headers:
+            Cache-Control:
+              schema: { type: string, const: no-store }
+            Pragma:
+              schema: { type: string, const: no-cache }
+          content:
+            application/json:
+              schema:
+                type: object
+                description: The Presentation Exchange definition stored with the request.
+                additionalProperties: true
+        '404':
+          $ref: '#/components/responses/Error'
+        '429':
+          $ref: '#/components/responses/Error'
+        '500':
+          $ref: '#/components/responses/Error'
+  /vp/login/request/{id}:
+    get:
+      tags: [OpenID4VP]
+      operationId: getHaipLoginRequestObject
+      summary: Return the signed request object for a HAIP wallet login.
+      description: >-
+        Public wallet-facing request_uri target. Returns an ES256-signed JWT with an x5c
+        certificate chain and an x509_hash client identifier. The request asks for an SD-JWT VC
+        using DCQL, response_type vp_token and response_mode direct_post.jwt, and supplies the
+        public key for encrypting the response. It is served only while the request is pending
+        and unexpired in this tenant; otherwise 404 invalid_request_uri. Infrastructure failures
+        return 503 temporarily_unavailable. Responses are not cached.
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      responses:
+        '200':
+          description: The signed authorization request JWT.
+          headers:
+            Cache-Control:
+              schema: { type: string, const: no-store }
+          content:
+            application/oauth-authz-req+jwt:
+              schema: { type: string }
+        '404':
+          $ref: '#/components/responses/OAuthError'
+        '429':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/OAuthError'
+  /vp/login/response:
+    post:
+      tags: [OpenID4VP]
+      operationId: acceptHaipLoginWalletResponse
+      summary: Receive an encrypted HAIP wallet login response.
+      description: >-
+        Public wallet-facing direct_post.jwt endpoint. The response form field carries the
+        encrypted authorization response (compact JWE). Its protected-header kid identifies the
+        pending request. The complete URL-encoded request body must not exceed 80 KiB (81,920
+        bytes); other content types, invalid UTF-8, missing response and oversized bodies are
+        rejected with 400 invalid_request. Each accepted presentation is processed once. A refused
+        presentation returns 400 access_denied without disclosing the failed check; unknown or
+        replayed responses return 400 invalid_request. Infrastructure failures return 503
+        temporarily_unavailable and permit a retry. Responses are not cached.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              required: [response]
+              properties:
+                response:
+                  type: string
+                  minLength: 1
+                  description: Compact JWE containing the wallet's authorization response.
+      responses:
+        '200':
+          description: Verified; same-device responses contain redirect_uri, cross-device responses contain an empty JSON object.
+          headers:
+            Cache-Control:
+              schema: { type: string, const: no-store }
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  redirect_uri:
+                    type: string
+                    format: uri
+                    description: The address the same-device wallet opens next.
+        '400':
+          $ref: '#/components/responses/OAuthError'
+        '429':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/OAuthError'
   /vp/admin/request/{id}:
     get:
       tags:

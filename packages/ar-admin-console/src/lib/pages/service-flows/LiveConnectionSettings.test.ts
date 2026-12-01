@@ -14,6 +14,12 @@ vi.mock('$app/navigation', () => ({ beforeNavigate: vi.fn(), goto: vi.fn() }));
 vi.mock('#lib/auth/tenant-scope.svelte.js', () => ({ tenantScope: { tenantId: '' } }));
 // jsdom has no Web Animations API; use the disclosure's reduced-motion path.
 beforeEach(() => {
+	HTMLDialogElement.prototype.showModal = function () {
+		this.setAttribute('open', '');
+	};
+	HTMLDialogElement.prototype.close = function () {
+		this.removeAttribute('open');
+	};
 	vi.stubGlobal(
 		'ResizeObserver',
 		class {
@@ -41,7 +47,7 @@ afterEach(() => {
 	vi.unstubAllGlobals();
 });
 
-function fixture(redirectUris: string[], overrides: Partial<ClientDetail> = {}) {
+function fixture(redirectUris: string[], overrides: Partial<ClientDetail> = {}, canEdit = true) {
 	let detail: ClientDetail = {
 		id: 'portal',
 		name: 'Portal',
@@ -62,7 +68,14 @@ function fixture(redirectUris: string[], overrides: Partial<ClientDetail> = {}) 
 		...overrides
 	};
 	const updateBasics = vi.fn(async (_id: string, input: ClientBasicUpdate) => {
-		detail = { ...detail, name: input.client_name ?? detail.name, updatedAt: 1001 };
+		detail = {
+			...detail,
+			name: input.client_name ?? detail.name,
+			updatedAt: 1001,
+			...(input.webauthn_related_origins !== undefined
+				? { relatedOrigins: input.webauthn_related_origins }
+				: {})
+		};
 		return detail;
 	});
 	const view = render(LiveConnectionSettings, {
@@ -71,13 +84,57 @@ function fixture(redirectUris: string[], overrides: Partial<ClientDetail> = {}) 
 			detail,
 			client: { get: vi.fn(async () => detail), updateBasics, setEnabled: vi.fn() }
 		},
-		canEdit: true,
+		canEdit,
 		guardNavigation: false
 	});
 	return { ...view, updateBasics };
 }
 
 describe('live connection completeness', () => {
+	it('saves an existing RP opt-in and cancels an opt-out without changing the saved domains', async () => {
+		const view = fixture(['https://portal.example/callback']);
+		const checkbox = () =>
+			view.getByRole('checkbox', { name: new RegExp(t('sf.rp.relatedOrigins')) });
+		expect(checkbox()).not.toBeChecked();
+		await fireEvent.click(checkbox());
+		expect(view.getByDisplayValue('https://portal.example')).toBeVisible();
+		await fireEvent.click(view.getByRole('button', { name: t('common.save') }));
+		await view.findByText(t('sf.live.saved'));
+		expect(view.updateBasics).toHaveBeenCalledWith('portal', {
+			webauthn_related_origins: ['https://portal.example'],
+			expected_updated_at: 1000
+		});
+		expect(checkbox()).toBeChecked();
+		await fireEvent.click(checkbox());
+		await fireEvent.click(view.getByRole('button', { name: t('common.discard') }));
+		expect(checkbox()).toBeChecked();
+		expect(view.getByDisplayValue('https://portal.example')).toBeVisible();
+		expect(view.updateBasics).toHaveBeenCalledTimes(1);
+		await fireEvent.click(checkbox());
+		await fireEvent.click(view.getByRole('button', { name: t('common.save') }));
+		await waitFor(() =>
+			expect(view.updateBasics).toHaveBeenLastCalledWith('portal', {
+				webauthn_related_origins: [],
+				expected_updated_at: 1001
+			})
+		);
+		await waitFor(() => expect(checkbox()).not.toBeChecked());
+	}, 15_000);
+
+	it.each([true, false])(
+		'displays and copies the public client ID (canEdit=%s)',
+		async (canEdit) => {
+			const writeText = vi.fn(async () => undefined);
+			Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
+			const view = fixture(['https://example.com/callback'], {}, canEdit);
+			expect(view.getByText('portal', { selector: 'code' })).toBeVisible();
+			const copy = view.getByTitle(t('sf.row.clientId'));
+			expect(copy).toBeEnabled();
+			await fireEvent.click(copy);
+			expect(writeText).toHaveBeenCalledWith('portal');
+			expect(view.updateBasics).not.toHaveBeenCalled();
+		}
+	);
 	it('saves the name of an enabled CIBA client without callbacks', async () => {
 		const view = fixture([]);
 		await fireEvent.input(view.getByRole('textbox', { name: t('sf.row.name') }), {

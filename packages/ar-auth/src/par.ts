@@ -1,3 +1,4 @@
+import { resolveAuthorizationTarget } from './authorization-target';
 /**
  * PAR (Pushed Authorization Request) Endpoint Handler
  * RFC 9126 - OAuth 2.0 Pushed Authorization Requests
@@ -76,6 +77,8 @@ const SIGNED_AUTHORIZATION_PARAMETERS: ReadonlyArray<[string, (value: unknown) =
   ['scope', supplied],
   ['state', supplied],
   ['nonce', supplied],
+  ['resource', suppliedIfDefined],
+  ['audience', suppliedIfDefined],
   ['code_challenge', supplied],
   ['code_challenge_method', supplied],
   ['response_mode', supplied],
@@ -122,6 +125,8 @@ interface PARRequestParams {
   scope?: string;
   state?: string | undefined;
   nonce?: string | undefined;
+  resource?: unknown;
+  audience?: unknown;
   code_challenge?: string | undefined;
   code_challenge_method?: string | undefined;
   response_mode?: string | undefined;
@@ -196,6 +201,8 @@ function validatePARParams(formData: Record<string, unknown>, clientId: string):
     scope: typeof scope === 'string' ? scope : undefined,
     state: typeof formData.state === 'string' ? formData.state : undefined,
     nonce: typeof formData.nonce === 'string' ? formData.nonce : undefined,
+    resource: formData.resource,
+    audience: formData.audience,
     code_challenge:
       typeof formData.code_challenge === 'string' ? formData.code_challenge : undefined,
     code_challenge_method:
@@ -310,7 +317,7 @@ export async function parHandler(c: Context<{ Bindings: Env }>): Promise<Respons
       );
     }
 
-    const formData = await c.req.parseBody();
+    const formData = await c.req.parseBody({ all: true });
 
     // RFC 9126: request_uri is an authorization endpoint parameter produced by PAR; it is not
     // accepted as input to the pushed authorization request endpoint. Reject it explicitly
@@ -952,6 +959,10 @@ export async function parHandler(c: Context<{ Bindings: Env }>): Promise<Respons
           if (requestObjectClaims.scope) params.scope = requestObjectClaims.scope as string;
           if (requestObjectClaims.state) params.state = requestObjectClaims.state as string;
           if (requestObjectClaims.nonce) params.nonce = requestObjectClaims.nonce as string;
+          if (requestObjectClaims.resource !== undefined)
+            params.resource = requestObjectClaims.resource;
+          if (requestObjectClaims.audience !== undefined)
+            params.audience = requestObjectClaims.audience;
           if (requestObjectClaims.code_challenge)
             params.code_challenge = requestObjectClaims.code_challenge as string;
           if (requestObjectClaims.code_challenge_method)
@@ -1283,6 +1294,10 @@ export async function parHandler(c: Context<{ Bindings: Env }>): Promise<Respons
       );
     }
 
+    const target = resolveAuthorizationTarget(clientMetadata, params.resource, params.audience);
+    if (!target.ok)
+      return c.json({ error: 'invalid_target', error_description: target.description }, 400);
+
     const requestData = {
       tenant_id: getTenantIdFromContext(c),
       client_id: params.client_id,
@@ -1291,6 +1306,8 @@ export async function parHandler(c: Context<{ Bindings: Env }>): Promise<Respons
       scope: params.scope,
       state: params.state,
       nonce: params.nonce,
+      resource: params.resource === undefined ? undefined : target.resource,
+      audience: params.resource === undefined ? target.resource : undefined,
       code_challenge: params.code_challenge,
       code_challenge_method: params.code_challenge_method,
       response_mode: params.response_mode,

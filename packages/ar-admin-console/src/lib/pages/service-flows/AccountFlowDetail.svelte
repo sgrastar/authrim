@@ -73,6 +73,8 @@
 		onsave?: (state: AccountFlowState) => Promise<void>;
 		/** The sign-in cannot hold consent (no completion to put it before): its setting is shown disabled. */
 		consentUnavailable?: boolean;
+		readOnly?: boolean;
+		onDirty?: (dirty: boolean) => void;
 	}
 
 	let {
@@ -81,12 +83,15 @@
 		onback,
 		focusTitle = false,
 		onsave,
+		readOnly = false,
+		onDirty,
 		consentUnavailable = false
 	}: Props = $props();
 
 	// What is on screen is a draft of the flow; `form` (the saved flow) changes only with Save.
 	const draft = new Draft<AccountFlowState>(untrack(() => form));
 	async function save() {
+		if (readOnly) throw new Error(t('af.live.readOnly'));
 		const saved = copyValue(draft.value);
 		await onsave?.(saved);
 		form = saved;
@@ -148,6 +153,7 @@
 
 	/** A step added with the "+" opens on its first setting. */
 	function add(id: string) {
+		if (readOnly) return;
 		draft.value.added = [...draft.value.added, id];
 		void select(groupDef(flow, id)?.parts[0] ?? '');
 	}
@@ -162,6 +168,7 @@
 		editingTitle = false;
 	});
 	function finishTitle(value: string) {
+		if (readOnly) return;
 		// The default name is not kept as a title of its own: it follows the language.
 		if (value === partLabel(current)) delete draft.value.values[titleKey(current)];
 		else draft.value.values[titleKey(current)] = value;
@@ -173,6 +180,7 @@
 	}
 
 	function remove(id: string) {
+		if (readOnly) return;
 		const group = groupDef(flow, id);
 		draft.value.added = draft.value.added.filter((other) => other !== id);
 		// A step of a repeatable group takes its settings with it (another one starts unset).
@@ -226,7 +234,7 @@
 	<BackLink onclick={goBack}>{t('sf.detail.back')}</BackLink>
 {/snippet}
 
-<SaveScope {draft} onsave={save}>
+<SaveScope {draft} onsave={save} bar={!readOnly} onstate={(state) => onDirty?.(state.dirty)}>
 	<PageHeader
 		title={name}
 		description={t(def.summary)}
@@ -251,7 +259,7 @@
 				<FlowEdge length={24} tip={false} />
 				<FlowScope label={t('af.scope')}>
 					<FlowSequence
-						order={stepOrder(flow, draft.value)}
+						order={readOnly ? groups.map((group) => group.id) : stepOrder(flow, draft.value)}
 						visible={groups.map((group) => group.id)}
 						lead={36}
 						trail={6}
@@ -289,7 +297,7 @@
 								}))}
 								{current}
 								onselect={select}
-								onremove={group.optional ? () => remove(group.id) : undefined}
+								onremove={!readOnly && group.optional ? () => remove(group.id) : undefined}
 								{exiting}
 							/>
 						{/snippet}
@@ -305,7 +313,7 @@
 			</FlowCanvas>
 		</div>
 
-		<div class="detail__side">
+		<fieldset disabled={readOnly} class="detail__side">
 			{#if current === ''}
 				<!-- The flow's own settings are not part of the overview: a frame of their own above it. -->
 				<div bind:this={about}>
@@ -334,8 +342,8 @@
 				>
 					<PanelHeader
 						title={current ? partTitle(current, draft.value) : overview}
-						titleAction={renamable && !editingTitle ? titleAction : undefined}
-						titleEditor={renamable && editingTitle ? titleEditor : undefined}
+						titleAction={!readOnly && renamable && !editingTitle ? titleAction : undefined}
+						titleEditor={!readOnly && renamable && editingTitle ? titleEditor : undefined}
 					>
 						{#snippet back()}
 							{#if current}<BackLink onclick={() => (current = '')}>{home}</BackLink>{/if}
@@ -382,7 +390,7 @@
 				<!-- Running it is not a step of the flow: a frame of its own below the overview. -->
 				<RunNowCard kind={def.run} {ready} />
 			{/if}
-		</div>
+		</fieldset>
 	</div>
 </SaveScope>
 
@@ -416,6 +424,9 @@
 		flex-direction: column;
 		gap: var(--space-columns);
 		min-width: 0;
+		border: 0;
+		padding: 0;
+		margin: 0;
 	}
 
 	.detail__general {

@@ -241,6 +241,16 @@ describe('SAML Mapping Set facade and release explanation', () => {
       t.copy('mail', 'nickname'),
       t.copy('subject', 'email', 'saml.nameid'),
     ]);
+    const preview = await t.call('POST', `${SETS}?preview=true`, t.body(draft));
+    expect(preview.status).toBe(200);
+    expect(preview.json).toMatchObject({
+      preview: true,
+      valid: false,
+      stage_failed: 'validate',
+      error: 'invalid_request',
+    });
+    expect(preview.json.error_description).toContain('cannot lower classification from pii');
+    expect(await t.adapter.query('SELECT id FROM field_mapping_sets')).toEqual([]);
     const refused = await t.call('POST', SETS, t.body(draft));
     expect(refused.status, JSON.stringify(refused.json)).toBe(400);
     expect(refused.json.error_description).toContain('cannot lower classification');
@@ -249,6 +259,10 @@ describe('SAML Mapping Set facade and release explanation', () => {
         "UPDATE destination_profile_versions SET schema_json = json_set(schema_json, '$.nameId.classification', 'pii') WHERE profile_id = ?"
       )
       .run('saml-profile');
+    const correctedPreview = await t.call('POST', `${SETS}?preview=true`, t.body(draft));
+    expect(correctedPreview.status).toBe(200);
+    expect(correctedPreview.json).toMatchObject({ preview: true, valid: true });
+    expect(await t.adapter.query('SELECT id FROM field_mapping_sets')).toEqual([]);
     const created = await t.create(draft);
     const sp = t.bind(created.id, 'native-nameid');
     sp.identityMapping = {

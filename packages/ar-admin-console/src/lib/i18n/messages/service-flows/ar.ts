@@ -2,6 +2,18 @@
 import type { jaServiceFlows } from './ja';
 
 export const arServiceFlows: Record<keyof typeof jaServiceFlows, string> = {
+	'sf.rp.relatedOrigins': 'تفعيل Related Origin Requests',
+	'sf.rp.relatedOriginsHint':
+		'استخدام معرّف RP لخادم التفويض. يجب إعادة تسجيل مفاتيح المرور المسجّلة سابقًا لهذا التطبيق فقط. معطّل افتراضيًا.',
+	'sf.rp.relatedDomains': 'النطاقات المرتبطة',
+	'sf.rp.relatedDomainsHint':
+		'تُملأ أصول عناوين الاستدعاء افتراضيًا. أدخل نطاقات أو أصول HTTPS دون مسارات.',
+	'sf.rp.addRelatedDomain': 'إضافة نطاق',
+	'sf.rp.relatedOriginInvalid': 'أدخل نطاق HTTPS دون مسار أو أحرف بدل.',
+	'af.live.readOnly': 'هذا التدفق للقراءة فقط وفق إعداد المنصة.',
+	'af.live.lock': 'تفعيل القراءة فقط',
+	'af.live.unlock': 'السماح بالتعديل',
+	'af.live.protectionFailed': 'تعذر حفظ إعداد الحماية.',
 	'sf.rp.missing.grant_types': 'أنواع المنح المسموح بها',
 	'sf.rp.enableRequires': 'الإعدادات المطلوبة للتفعيل',
 	'sf.rp.disabledNote':
@@ -615,6 +627,7 @@ export const arServiceFlows: Record<keyof typeof jaServiceFlows, string> = {
 	'sf.dp.template.use': 'استخدام القالب',
 	'sf.dp.template.used': 'تم تحميل «{name}». عدّله في الجدول أدناه.',
 	'sf.dp.nameId.format': 'تنسيق NameID',
+	'sf.dp.nameId.classification': 'تصنيف NameID',
 	'sf.dp.nameId.source': 'قيمة NameID',
 	'sf.dp.nameId.hint': 'تُعرَّف سمات SAML هنا في مصدر الإخراج هذا.',
 	'sf.dp.nameIdFormat.persistent': 'مستمر',
@@ -631,6 +644,7 @@ export const arServiceFlows: Record<keyof typeof jaServiceFlows, string> = {
 	'sf.dp.table.oidc': 'مطالبات OIDC',
 	'sf.dp.col.attribute': 'السمة',
 	'sf.dp.col.claim': 'المطالبة',
+	'sf.dp.attributeMissing': '«{name}» غير موجود في مخطط السمات. حدّد قيمته في التعيين.',
 	'sf.dp.col.label': 'التسمية',
 	'sf.dp.col.type': 'النوع',
 	'sf.dp.col.allowed': 'القيم المسموحة',

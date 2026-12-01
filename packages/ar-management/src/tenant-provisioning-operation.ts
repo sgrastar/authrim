@@ -35,6 +35,7 @@ interface OperationRow {
   operation_kind: TenantProvisioningKind;
   source_tenant_id: string | null;
   preparation_payload_json: string | null;
+  service_flows_json?: string | null;
   preparation_result_json: string | null;
   residency_policy_id: string;
   residency_partition: string;
@@ -82,6 +83,7 @@ export interface TenantProvisioningOperationView {
   operationKind: TenantProvisioningKind;
   sourceTenantId: string | null;
   preparationPayload: Record<string, unknown> | null;
+  serviceFlows?: Record<string, unknown> | null;
   preparationResult: Record<string, unknown> | null;
   residencyPolicyId: string;
   residencyPartition: string;
@@ -147,6 +149,10 @@ function operation(row: OperationRow, steps: StepRow[]): TenantProvisioningOpera
     tenantDescription: row.tenant_description,
     operationKind: row.operation_kind ?? 'create',
     sourceTenantId: row.source_tenant_id ?? null,
+    serviceFlows: parseObject(
+      row.service_flows_json ?? null,
+      'tenant_provisioning_service_flows_invalid'
+    ),
     preparationPayload: parseObject(
       row.preparation_payload_json ?? null,
       'tenant_provisioning_preparation_payload_invalid'
@@ -251,6 +257,7 @@ export class TenantProvisioningOperationRepository {
     operationKind?: TenantProvisioningKind;
     sourceTenantId?: string | null;
     preparationPayload?: Record<string, unknown> | null;
+    serviceFlows?: Record<string, unknown> | null;
     residencyPolicyId: string;
     residencyPartition: string;
     isolationPolicy: ControlTenantIsolationPolicy;
@@ -266,8 +273,8 @@ export class TenantProvisioningOperationRepository {
            tenant_description, operation_kind, source_tenant_id, preparation_payload_json,
            residency_policy_id, residency_partition, isolation_policy, request_hash,
            idempotency_key, status, current_step, retry_budget_started_at,
-           created_by, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', 'request_accepted', ?, ?, ?, ?)`,
+           created_by, created_at, updated_at${input.serviceFlows ? ', service_flows_json' : ''}
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', 'request_accepted', ?, ?, ?, ?${input.serviceFlows ? ', ?' : ''})`,
         [
           input.operationId,
           input.environmentId,
@@ -287,6 +294,7 @@ export class TenantProvisioningOperationRepository {
           input.createdBy,
           input.now,
           input.now,
+          ...(input.serviceFlows ? [JSON.stringify(input.serviceFlows)] : []),
         ]
       );
       for (const [displayOrder, stepKey] of TENANT_PROVISIONING_STEPS.entries()) {

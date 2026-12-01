@@ -10,8 +10,8 @@
  *
  * - an interaction it names must have been started for that same challenge
  *   (`InteractionChallengeMismatchError` otherwise);
- * - with no usable interaction, the sign-in Flow assigned to the request's app holds (else the
- *   tenant's, as `loadAssignedLoginFlowProfileRefs` reads it), not the Default profiles.
+ * - with no usable interaction, hosted OIDC uses Login UI's assigned tenant profiles. RP Direct
+ *   Auth separately requires its RP interaction; SAML retains its existing tenant lookup.
  *
  * A sign-in that answers no request keeps what it did before: the live interaction's profiles,
  * else the Default ones.
@@ -56,6 +56,8 @@ export function isInteractionChallengeMismatchError(
 }
 
 export interface SignInFlowBinding {
+  /** Only credential finalization may reuse the profiles of its completed Flow. */
+  allowCompleted?: boolean;
   /** The Flow interaction the sign-in names. */
   interactionId?: string | null;
   /** The authorization challenge the sign-in answers, when it answers one. */
@@ -151,7 +153,7 @@ export async function resolveSignInFlowProfileRefs(
     if (read && challengeId && read.authorizationChallengeId !== challengeId) {
       throw new InteractionChallengeMismatchError();
     }
-    if (read?.live) {
+    if (read?.live || (binding.allowCompleted && read?.completed)) {
       return {
         refs: {
           methodProfileRef: read.methodProfileRef,
@@ -165,7 +167,12 @@ export async function resolveSignInFlowProfileRefs(
     const target = await readChallengeFlowTarget(env, tenantId, challengeId);
     // A re-authentication is held to the tenant's re-authentication methods, not a sign-in Flow.
     if (target && target.kind === 'login') {
-      const assigned = await loadAssignedLoginFlowProfileRefs(db, tenantId, target);
+      // OIDC authorization is hosted by Login UI; RP definitions belong to Direct Auth.
+      const assigned = await loadAssignedLoginFlowProfileRefs(
+        db,
+        tenantId,
+        target.clientId ? {} : target
+      );
       if (assigned) return { refs: assigned, interactionId: null };
     }
   }

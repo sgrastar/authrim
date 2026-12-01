@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { t, type MessageKey } from '#lib/i18n/i18n.svelte.js';
+	import Checkbox from '#lib/ui/primitives/Checkbox.svelte';
 	import Callout from '#lib/ui/patterns/Callout.svelte';
 	import CheckboxRow from '#lib/ui/patterns/CheckboxRow.svelte';
 	import ListField from '#lib/ui/patterns/ListField.svelte';
@@ -13,6 +14,8 @@
 		defaultsForAppType,
 		TENANT_ISSUER,
 		redirectUriProblem,
+		callbackOrigins,
+		relatedOriginProblem,
 		type AppType,
 		type RpForm
 	} from './connection-model';
@@ -119,6 +122,27 @@
 		validate={redirectUriProblem}
 		bind:values={form.redirectUris}
 	/>
+	<Checkbox
+		bind:checked={form.relatedOriginsEnabled}
+		description={t('sf.rp.relatedOriginsHint')}
+		onchange={(event) => {
+			if (event.currentTarget.checked && !form.relatedOrigins?.length)
+				form.relatedOrigins = callbackOrigins(form.redirectUris);
+		}}>{t('sf.rp.relatedOrigins')}</Checkbox
+	>
+	{#if form.relatedOriginsEnabled}
+		<ListField
+			label={t('sf.rp.relatedDomains')}
+			hint={t('sf.rp.relatedDomainsHint')}
+			placeholder="https://app.example.com"
+			addLabel={t('sf.rp.addRelatedDomain')}
+			required
+			mono
+			max={100}
+			validate={relatedOriginProblem}
+			bind:values={form.relatedOrigins}
+		/>
+	{/if}
 {:else if step === 'rp-signin'}
 	{#if editing && !secretAuth && storedAuthMethod !== 'private_key_jwt'}
 		<Callout tone="info"

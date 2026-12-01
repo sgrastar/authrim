@@ -116,7 +116,7 @@ export async function computeReleaseCandidates(
     if (claimsRequestRestrictsSub(input.claimsRequest, target)) {
       try {
         subjectValue = await deriveOIDCSubject({
-          adapter: createAuthContextFromHono(c, tenantId).coreAdapter,
+          adapter: createAccountAuthContextFromHono(c, tenantId).coreAdapter,
           env: c.env,
           tenantId,
           clientId,
@@ -176,7 +176,7 @@ export async function computeReleaseCandidates(
     try {
       mapped = (
         await applyOIDCIdentityMapping({
-          adapter: createAuthContextFromHono(c, tenantId).coreAdapter,
+          adapter: createAccountAuthContextFromHono(c, tenantId).coreAdapter,
           env: c.env,
           tenantId,
           clientId,

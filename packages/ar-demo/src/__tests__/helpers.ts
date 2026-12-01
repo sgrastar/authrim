@@ -65,6 +65,11 @@ export function createTestDb(): TestDb {
     },
     prepare(sql: string): DemoStatement {
       let params: unknown[] = [];
+      // D1 binds numbered placeholders positionally; node:sqlite treats them as named parameters.
+      const bindings = (): unknown[] =>
+        /\?\d+/.test(sql)
+          ? [Object.fromEntries(params.map((value, index) => [`?${index + 1}`, value]))]
+          : params;
       const statement: DemoStatement = {
         bind(...values) {
           params = values;
@@ -74,25 +79,25 @@ export function createTestDb(): TestDb {
           statements.push(sql);
           await Promise.resolve();
           await beforeStatement.current?.(sql);
-          const result = sqlite.prepare(sql).run(...params);
+          const result = sqlite.prepare(sql).run(...bindings());
           return { meta: { changes: Number(result.changes) } };
         },
         async all<T>() {
           statements.push(sql);
           await Promise.resolve();
           await beforeStatement.current?.(sql);
-          return { results: sqlite.prepare(sql).all(...params) as T[] };
+          return { results: sqlite.prepare(sql).all(...bindings()) as T[] };
         },
         async first<T>() {
           statements.push(sql);
           await Promise.resolve();
           await beforeStatement.current?.(sql);
-          return (sqlite.prepare(sql).get(...params) as T | undefined) ?? null;
+          return (sqlite.prepare(sql).get(...bindings()) as T | undefined) ?? null;
         },
       };
       sqlOf.set(statement, sql);
       direct.set(statement, () => ({
-        meta: { changes: Number(sqlite.prepare(sql).run(...params).changes) },
+        meta: { changes: Number(sqlite.prepare(sql).run(...bindings()).changes) },
       }));
       return statement;
     },
@@ -186,9 +191,25 @@ export function createUpstream(): Upstream {
       scope: new URLSearchParams(call.body).get('scope') ?? SCOPES,
     })
   );
+  handlers.set(`GET ${new URL(API).host}/api/admin/tenant-flow-presets`, () =>
+    json({
+      source_tenant_id: 'default',
+      flows: ['login', 'registration'].map((kind) => ({
+        id: `preset-${kind}`,
+        published_version_id: `version-${kind}`,
+        kind,
+        client_id: null,
+        is_default: 1,
+      })),
+    })
+  );
   handlers.set(`POST ${new URL(API).host}/api/admin/tenants`, () => json({ id: 'x' }, 202));
-  handlers.set(`GET ${new URL(API).host}/api/admin/tenants/*/provisioning`, () =>
-    json({ status: 'succeeded' })
+  handlers.set(`GET ${new URL(API).host}/api/admin/tenants/*/provisioning`, (call) =>
+    json({
+      status: 'succeeded',
+      tenant_id: new URL(call.url).pathname.split('/')[4],
+      operation_kind: 'create',
+    })
   );
   handlers.set(`POST ${new URL(API).host}/api/admin/admin-invitations`, (call) => {
     const body = JSON.parse(call.body) as { email: string };

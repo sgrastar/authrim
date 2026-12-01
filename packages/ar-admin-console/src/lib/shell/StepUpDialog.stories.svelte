@@ -41,3 +41,23 @@
 		<StepUpDialog request={{ level: 'L2', factors: ['passkey', 'second_factor'] }} />
 	{/snippet}
 </Story>
+
+<Story
+	name="Register a second factor first"
+	play={async ({ canvasElement }) => {
+		const dialog = within(canvasElement.ownerDocument.body).getByRole('dialog');
+		await waitFor(() => expect(dialog).toBeVisible());
+		await expect(dialog).toHaveTextContent(t('stepUp.second_factor_missing.body'));
+		await expect(within(dialog).queryByRole('button', { name: t('stepUp.confirm') })).toBeNull();
+	}}
+>
+	{#snippet template()}
+		<StepUpDialog
+			request={{
+				level: 'L2',
+				factors: ['passkey', 'second_factor'],
+				blocked: 'second_factor_missing'
+			}}
+		/>
+	{/snippet}
+</Story>

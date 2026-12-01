@@ -700,6 +700,10 @@ adminSetupApiApp.post('/api/admin/auth/passkey/verify', async (c) => {
       return c.json({ error: 'auth_failed', error_description: 'Admin user not found' }, 401);
     }
 
+    // The shared Admin host does not identify the account's tenant. Keep the same home
+    // tenant as invitation enrollment so the session can resolve this user and their roles.
+    const tenantId = adminUser.tenant_id;
+
     // Convert stored public key
     const publicKey = Uint8Array.from(Buffer.from(passkey.public_key, 'base64'));
 
@@ -723,7 +727,7 @@ adminSetupApiApp.post('/api/admin/auth/passkey/verify', async (c) => {
       logger.error('Admin passkey verification failed', { action: 'admin_verify' }, error as Error);
       await c.env.AUTHRIM_CONFIG.delete(`admin_auth:challenge:${challengeId}`);
       scheduleAdminAuthenticationAudit(c, {
-        tenantId: getDefaultTenantId(c.env),
+        tenantId,
         action: 'admin.login_failed',
         method: 'passkey',
         adminUserId: adminUser.id,
@@ -738,7 +742,7 @@ adminSetupApiApp.post('/api/admin/auth/passkey/verify', async (c) => {
     if (!verification.verified) {
       await c.env.AUTHRIM_CONFIG.delete(`admin_auth:challenge:${challengeId}`);
       scheduleAdminAuthenticationAudit(c, {
-        tenantId: getDefaultTenantId(c.env),
+        tenantId,
         action: 'admin.login_failed',
         method: 'passkey',
         adminUserId: adminUser.id,
@@ -754,7 +758,6 @@ adminSetupApiApp.post('/api/admin/auth/passkey/verify', async (c) => {
     // Admin sessions use D1 (not SessionStore DO) for simpler management
     const sessionId = generateId();
     const now = Date.now();
-    const tenantId = getDefaultTenantId(c.env);
     const sessionTtl = await resolveSessionTtl(c.env, tenantId, 'admin_passkey');
     const expiresAt = now + sessionTtl.milliseconds;
     const adminSessionRepo = new AdminSessionRepository(adminAdapter, tenantId);

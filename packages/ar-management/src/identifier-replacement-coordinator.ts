@@ -16,6 +16,7 @@ interface OperationRow {
     | 'blocked_forward_repair'
     | 'canceled';
   initiating_session_ref: string | null;
+  authority: string;
 }
 
 interface HistoryRow {
@@ -230,7 +231,7 @@ export class IdentifierReplacementCoordinator {
     accountId: string;
   }): Promise<OperationRow> {
     const row = await this.dependencies.pii.queryOne<OperationRow>(
-      `SELECT operation_id, tenant_id, account_id, identifier_kind, state, initiating_session_ref
+      `SELECT operation_id, tenant_id, account_id, identifier_kind, state, initiating_session_ref, authority
          FROM identity_identifier_replacement_operations
         WHERE operation_id = ? AND tenant_id = ? AND account_id = ?`,
       [input.operationId, input.tenantId, input.accountId],
@@ -485,6 +486,22 @@ export class IdentifierReplacementCoordinator {
   ): Promise<void> {
     const now = this.now();
     const valueKey = authoritativeValueKey(operation);
+    // An administrator changes the identifier, not proof of ownership of the new address.
+    // Clear verification before the new PII value can become visible, also on background retry.
+    if (operation.authority === 'admin' && valueKey === 'email') {
+      const core = await this.dependencies.webhookCoreForAccount?.(
+        operation.tenant_id,
+        operation.account_id
+      );
+      if (!core) throw new Error('admin_email_verification_store_required');
+      await core.execute(
+        `UPDATE contact_points SET verification_state = 'unverified', updated_at = ?
+          WHERE tenant_id = ? AND account_id IN (
+            SELECT id FROM identity_accounts WHERE tenant_id = ? AND legacy_user_id = ?
+          ) AND contact_type = 'email' AND is_primary = 1`,
+        [Date.now(), operation.tenant_id, operation.tenant_id, operation.account_id]
+      );
+    }
     const results = await this.dependencies.pii.batch([
       {
         sql: `UPDATE identity_identifier_replacement_operations

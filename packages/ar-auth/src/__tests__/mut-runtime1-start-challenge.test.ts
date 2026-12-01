@@ -63,19 +63,23 @@ beforeEach(() => {
 });
 
 describe('which authorization challenges a start accepts', () => {
-  it('refuses a challenge for a start that is not for an OIDC client or a SAML SP', async () => {
+  it('binds the RP from the validated challenge while selecting the Login UI tenant target', async () => {
+    mocks.challengeStore.getChallengeRpc.mockResolvedValueOnce(challenge());
+    mockStart();
     const { status, data } = await start({
       flow_kind: 'login',
       authorization_challenge_id: 'login_challenge_1',
     });
-    expect(status).toBe(400);
-    expect(data).toMatchObject({
-      error: 'invalid_authorization_challenge',
-      error_description:
-        'Authorization challenge can only be used with an OIDC client or SAML SP Flow target',
-      error_code: 'AR_FLOW_AUTH_CHALLENGE_INVALID',
+    expect(status).toBe(200);
+    expect(insertedInteraction().context).toMatchObject({
+      protocol: 'oidc',
+      target_type: 'tenant',
+      target_id: null,
+      client_id: 'client_1',
+      authorization_challenge_id: 'login_challenge_1',
     });
-    expect(mocks.getChallengeStoreByChallengeId).not.toHaveBeenCalled();
+    expect(insertedInteraction().params[4]).toBe('client_1');
+    expect(data.assignment).toBeDefined();
   });
 
   it.each([

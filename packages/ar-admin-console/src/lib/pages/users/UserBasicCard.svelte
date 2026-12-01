@@ -1,6 +1,5 @@
 <script lang="ts">
-	import { untrack } from 'svelte';
-	import type { AdminUser, AdminUsersClient } from '#lib/api/admin-users.js';
+	import type { AdminUser, AdminUsersClient, AdminUserProfile } from '#lib/api/admin-users.js';
 	import { ApiError } from '#lib/api/api-error.js';
 	import { t } from '#lib/i18n/i18n.svelte.js';
 	import Card from '#lib/ui/patterns/Card.svelte';
@@ -9,22 +8,13 @@
 	import FormDialog from '#lib/ui/patterns/FormDialog.svelte';
 	import Button from '#lib/ui/primitives/Button.svelte';
 	import CopyButton from '#lib/ui/primitives/CopyButton.svelte';
-	import TextField from '#lib/ui/primitives/TextField.svelte';
+	import LoadingState from '#lib/ui/patterns/LoadingState.svelte';
+	import UserProfileField from './UserProfileField.svelte';
+	import { profileDraft, profileSubmission, type ProfileDraft } from './profile-editor';
 	import DateTime from '#lib/ui/time/DateTime.svelte';
 	import { toast } from '#lib/ui/toast/toast.svelte.js';
-	import {
-		actionErrorKey,
-		phoneProblem,
-		profileChange,
-		profileFormOf,
-		type ProfileForm
-	} from './user-model';
+	import { actionErrorKey } from './user-model';
 
-	/**
-	 * The user's profile as facts, and the form that edits the five fields an admin may change
-	 * (name, given and family name, username, phone number). The address is not editable here:
-	 * changing an identifier is a flow of its own.
-	 */
 	interface Props {
 		client: AdminUsersClient;
 		user: AdminUser;
@@ -38,39 +28,78 @@
 
 	let editing = $state(false);
 	let busy = $state(false);
-	let form = $state<ProfileForm>(untrack(() => profileFormOf(user)));
-	let phoneError = $state('');
+	let profile = $state<AdminUserProfile | null>(null);
+	let form = $state<ProfileDraft>({});
+	let errors = $state<Record<string, string>>({});
 	let formError = $state('');
+	let loading = $state(false);
+	let request: AbortController | undefined;
+	let emailIntent = '';
+	let emailRequestKey = '';
 
-	function open(): void {
-		form = profileFormOf(user);
-		phoneError = '';
-		formError = '';
+	function cancel(): void {
+		request?.abort();
+		editing = false;
+	}
+	$effect(() => {
+		if (!canEdit && editing) cancel();
+	});
+
+	async function open(): Promise<void> {
+		if (!canEdit) return;
+		request?.abort();
+		const controller = new AbortController();
+		request = controller;
 		editing = true;
+		loading = true;
+		profile = null;
+		formError = '';
+		errors = {};
+		emailIntent = '';
+		emailRequestKey = '';
+		try {
+			const result = await client.profile(user.id, controller.signal);
+			if (controller.signal.aborted) return;
+			profile = result;
+			form = profileDraft(result);
+		} catch {
+			if (!controller.signal.aborted) formError = t('usr.d.edit.schemaFailed');
+		} finally {
+			if (!controller.signal.aborted) loading = false;
+		}
 	}
 
 	async function save(): Promise<void> {
-		const problem = phoneProblem(form.phone_number);
-		phoneError = problem ? t(problem) : '';
+		if (!canEdit || !profile || loading || busy) return;
+		const result = profileSubmission(profile, form);
+		errors = Object.fromEntries(
+			Object.entries(result.errors).map(([key, message]) => [key, t(message)])
+		);
 		formError = '';
-		if (problem) return;
-		const change = profileChange(user, form);
-		if (Object.keys(change).length === 0) {
-			editing = false;
+		if (Object.keys(errors).length) return;
+		if (Object.keys(result.change).length === 0) {
+			cancel();
 			return;
 		}
 		busy = true;
 		try {
-			await client.update(user.id, change);
+			if (typeof result.change.email === 'string') {
+				if (emailIntent !== result.change.email) {
+					emailIntent = result.change.email;
+					emailRequestKey = crypto.randomUUID();
+				}
+				await client.update(user.id, result.change, emailRequestKey);
+			} else {
+				await client.update(user.id, result.change);
+			}
 			editing = false;
 			toast.success(t('usr.toast.saved'));
 			await onsaved();
 		} catch (error) {
-			formError = t(
-				error instanceof ApiError && error.status === 400
-					? 'usr.d.edit.error'
-					: actionErrorKey(error)
-			);
+			formError =
+				error instanceof ApiError && [400, 409, 503].includes(error.status)
+					? error.message
+					: t(actionErrorKey(error));
 		} finally {
 			busy = false;
 		}
@@ -152,29 +181,45 @@
 	title={t('usr.d.edit.title')}
 	submitLabel={t('usr.d.edit.save')}
 	{busy}
+	submitDisabled={loading || !profile || profile.fields.every((field) => field.read_only)}
 	error={formError}
 	onsubmit={save}
-	oncancel={() => (editing = false)}
+	oncancel={cancel}
 >
-	<TextField label={t('usr.d.name')} maxlength={200} bind:value={form.name} />
-	<TextField label={t('usr.d.givenName')} maxlength={100} bind:value={form.given_name} />
-	<TextField label={t('usr.d.familyName')} maxlength={100} bind:value={form.family_name} />
-	<TextField
-		label={t('usr.d.preferredUsername')}
-		maxlength={100}
-		dir="ltr"
-		bind:value={form.preferred_username}
-	/>
-	<TextField
-		label={t('usr.d.phone')}
-		type="tel"
-		maxlength={32}
-		error={phoneError}
-		bind:value={form.phone_number}
-	/>
+	{#if loading}
+		<LoadingState label={t('common.loading')} />
+	{:else if profile}
+		<div class="profile-fields">
+			{#each profile.fields as field (field.field_key)}
+				<UserProfileField
+					{field}
+					bind:value={form[field.field_key]}
+					error={errors[field.field_key] ?? ''}
+				/>
+			{/each}
+			{#if profile.fields.length === 0}<p>{t('usr.d.edit.noFields')}</p>{/if}
+			{#if profile.fields.some((field) => field.field_key === 'email')}
+				<p>{t('usr.d.edit.emailNotice')}</p>
+			{/if}
+		</div>
+	{:else}
+		<Button onclick={open}>{t('common.retry')}</Button>
+	{/if}
 </FormDialog>
 
 <style>
+	.profile-fields {
+		display: grid;
+		gap: var(--space-field);
+		max-height: 60vh;
+		overflow-y: auto;
+		padding: 4px;
+	}
+	.profile-fields p {
+		margin: 0;
+		font-size: var(--fs-caption);
+		color: var(--text-secondary);
+	}
 	.muted {
 		color: var(--text-muted);
 	}

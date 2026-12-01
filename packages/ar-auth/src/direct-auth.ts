@@ -1,3 +1,8 @@
+import { relatedWebAuthnRpId } from '@authrim/ar-lib-core/utils/webauthn-related-origins';
+import {
+  requireDirectServiceFlow,
+  isManagedLoginUiReauthentication,
+} from './direct-auth-service-flow';
 import { samlDrAll } from '@authrim/ar-lib-core/services/tenant-portability/saml-dr-writer';
 /**
  * Direct Authentication API Handlers
@@ -32,6 +37,7 @@ import {
   SIGN_IN_ATTEMPT_INTERACTION_METADATA_KEY,
   signInAttemptInteractionFromMetadata,
   isInteractionChallengeMismatchError,
+  isRegisteredClientOrigin,
 } from '@authrim/ar-lib-core';
 import { settleRegistrationPending } from './registration-pending';
 import {
@@ -53,7 +59,7 @@ import {
 } from './sign-in-attempt-recording';
 import {
   accountNotFoundResponse,
-  interactionGuidesUnregistered,
+  unregisteredSignInBehavior,
   signUpAvailableForGuide,
 } from './unregistered-signin-guide';
 import { getRefreshTokenRotatorStubByJti } from '@authrim/ar-lib-core/services/refresh-token-family-store';
@@ -113,6 +119,8 @@ import {
   SIGN_IN_ATTEMPT_INTERACTION_HEADER,
   resolvePostLoginRedirectUrl,
   CanonicalRuntimeUserStore,
+  isManagedLoginUiClient,
+  validateDPoPProof,
   ensureDatabaseAdapter,
   getTenantMetadataContextFromHono,
   markOtpLoginEmailVerified,
@@ -455,11 +463,12 @@ function isSameOriginBrowserRequest(
  * This keeps same-origin passkey flows working on tenant subdomains even when
  * tenant.allowed_origins has not been populated with the tenant host yet.
  */
-function isAllowedPasskeyRequestOrigin(
+async function isAllowedPasskeyRequestOrigin(
   c: Context<{ Bindings: Env }>,
   originHeader: string | undefined,
-  allowedOrigins: string[]
-): boolean {
+  allowedOrigins: string[],
+  clientId?: string
+): Promise<boolean> {
   if (!originHeader) {
     return false;
   }
@@ -469,7 +478,15 @@ function isAllowedPasskeyRequestOrigin(
     return true;
   }
 
-  return isSameOriginBrowserRequest(c, originHeader);
+  if (isSameOriginBrowserRequest(c, originHeader)) return true;
+  if (!clientId) return false;
+  const tenantId = getTenantIdFromContext(c);
+  return isRegisteredClientOrigin(
+    createAuthContextFromHono(c, tenantId).coreAdapter,
+    tenantId,
+    normalizedOrigin,
+    clientId
+  );
 }
 
 function normalizeOriginHeaderValue(originHeader: string | undefined | null): string | undefined {
@@ -1463,7 +1480,11 @@ export async function validateDirectAuthClient(
   clientId: string,
   channel: DirectAuthChannel,
   origin?: string | null
-): Promise<{ valid: boolean; errorResponse?: Response }> {
+): Promise<{
+  valid: boolean;
+  errorResponse?: Response;
+  client?: NonNullable<Awaited<ReturnType<typeof getClient>>>;
+}> {
   const tenantId = getTenantIdFromContext(c);
   const authCtx = createAuthContextFromHono(c, tenantId);
 
@@ -1492,13 +1513,17 @@ export async function validateDirectAuthClient(
       clientId,
       authCtx.coreAdapter
     ).catch(() => ({ origins: [] }));
+    const relatedOrigin =
+      client.webauthn_related_origins?.includes(origin) === true &&
+      !registry.origins.some((entry) => entry.origin === origin && !entry.handoff_allowed);
     const allowedOrigins =
       registry.origins.length > 0
         ? registry.origins.filter((entry) => entry.handoff_allowed).map((entry) => entry.origin)
         : (client.allowed_redirect_origins ?? []);
     if (
-      allowedOrigins.length > 0 &&
+      (registry.origins.length > 0 || allowedOrigins.length > 0) &&
       !isAllowedOrigin(origin, allowedOrigins) &&
+      !relatedOrigin &&
       !(channel === 'browser' && isSameOriginBrowserRequest(c, origin))
     ) {
       return {
@@ -1508,7 +1533,31 @@ export async function validateDirectAuthClient(
     }
   }
 
-  return { valid: true };
+  return { valid: true, client };
+}
+
+function directPasskeyRpId(
+  c: Context<{ Bindings: Env }>,
+  origin: string,
+  client?: NonNullable<Awaited<ReturnType<typeof getClient>>>
+): string | null {
+  try {
+    if (!client?.webauthn_related_origins?.length) return new URL(origin).hostname;
+    return relatedWebAuthnRpId(getRequestIssuer(c), origin, client.webauthn_related_origins);
+  } catch {
+    return null;
+  }
+}
+
+async function relatedPasskeyChallengeAllowed(
+  c: Context<{ Bindings: Env }>,
+  metadata: { related_origin?: boolean; origin?: string; rpID?: string; client_id?: string }
+): Promise<boolean> {
+  if (!metadata.related_origin) return true;
+  const origin = getDirectAuthWebAuthnOrigin(c, c.req.header('origin'));
+  if (!origin || origin !== metadata.origin || !metadata.client_id) return false;
+  const current = await validateDirectAuthClient(c, metadata.client_id, 'browser', origin);
+  return current.valid && directPasskeyRpId(c, origin, current.client) === metadata.rpID;
 }
 
 // ===== Platform Detection =====
@@ -1593,7 +1642,7 @@ async function validateSession(
   );
   const session = (await sessionStore.getSessionRpc(sessionId)) as Session | null;
 
-  if (!session) {
+  if (!session || session.data?.flow_authentication) {
     return null;
   }
 
@@ -1678,6 +1727,7 @@ async function generateAuthCode(
   const browserSessionOnly = challengeIdOfArtifact
     ? await isBrowserSessionOnlyChallenge(env, tenantId, challengeIdOfArtifact)
     : false;
+  let codeData: StoreCodeRequest | undefined;
   if (!browserSessionOnly) {
     const codeRequest: StoreCodeRequest = {
       code: authCode,
@@ -1709,6 +1759,7 @@ async function generateAuthCode(
           }
         : {}),
     };
+    codeData = codeRequest;
     if (env.AUTH_RUNTIME_PORTS) {
       const codeStore = env.AUTH_RUNTIME_PORTS.authorizationCodes;
       if (!codeStore) throw new Error('auth_runtime_authorization_code_store_unavailable');
@@ -1732,6 +1783,7 @@ async function generateAuthCode(
     ttl: expiresIn,
     metadata: {
       ...metadata,
+      ...(codeData ? { code_data: codeData } : {}),
       created_at: Date.now(),
       // Set here, from the challenge as stored, never from the request: /token refuses the
       // artifact, which only the browser session finish redeems.
@@ -1799,6 +1851,14 @@ export async function directPasskeyLoginStartHandler(c: Context<{ Bindings: Env 
       authorization_challenge_id
     );
     if (interactionRefusal) return interactionRefusal;
+    const flowRefusal = await requireDirectServiceFlow(
+      c,
+      tenantId,
+      client_id,
+      'passkey',
+      authorization_challenge_id
+    );
+    if (flowRefusal) return flowRefusal;
     const methodDisabledError = await rejectIfAuthenticationMethodDisabled(
       c,
       tenantId,
@@ -1834,12 +1894,15 @@ export async function directPasskeyLoginStartHandler(c: Context<{ Bindings: Env 
 
     const allowedOrigins = await getAllowedOriginsFromKV(c.env, tenantId);
 
-    if (!webAuthnOrigin || !isAllowedPasskeyRequestOrigin(c, webAuthnOrigin, allowedOrigins)) {
+    if (
+      !webAuthnOrigin ||
+      !(await isAllowedPasskeyRequestOrigin(c, webAuthnOrigin, allowedOrigins, client_id))
+    ) {
       return createErrorResponse(c, AR_ERROR_CODES.POLICY_INSUFFICIENT_PERMISSIONS);
     }
 
-    const originUrl = new URL(webAuthnOrigin);
-    const rpID = originUrl.hostname;
+    const rpID = directPasskeyRpId(c, webAuthnOrigin, clientValidation.client);
+    if (!rpID) return createErrorResponse(c, AR_ERROR_CODES.POLICY_INSUFFICIENT_PERMISSIONS);
 
     // Generate authentication options
     const options = await generateAuthenticationOptions({
@@ -1872,6 +1935,7 @@ export async function directPasskeyLoginStartHandler(c: Context<{ Bindings: Env 
         transaction_id: challengeId,
         origin: webAuthnOrigin,
         rpID,
+        related_origin: rpID !== new URL(webAuthnOrigin).hostname,
         authorization_challenge_id,
         // The switch checked here is checked again before the session is created.
         usage: turnstileAction,
@@ -1949,6 +2013,7 @@ export async function directPasskeyLoginFinishHandler(c: Context<{ Bindings: Env
         email?: string;
         origin: string;
         rpID: string;
+        related_origin?: boolean;
         authorization_challenge_id?: string;
         usage?: AuthenticationMethodUsage;
         reauth_user_id?: string;
@@ -1998,6 +2063,8 @@ export async function directPasskeyLoginFinishHandler(c: Context<{ Bindings: Env
     const tenantId = getTenantIdFromContext(c);
     const origin = challengeData.metadata?.origin || '';
     const rpID = challengeData.metadata?.rpID || '';
+    if (!(await relatedPasskeyChallengeAllowed(c, challengeData.metadata ?? {})))
+      return createErrorResponse(c, AR_ERROR_CODES.POLICY_INSUFFICIENT_PERMISSIONS);
     let accountRoute;
     try {
       accountRoute = await resolveTenantD1PasskeyAccountRoute(c, {
@@ -2349,6 +2416,14 @@ export async function directPasskeySignupStartHandler(c: Context<{ Bindings: Env
       authorization_challenge_id
     );
     if (signupInteractionRefusal) return signupInteractionRefusal;
+    const flowRefusal = await requireDirectServiceFlow(
+      c,
+      tenantId,
+      client_id,
+      'passkey_signup',
+      authorization_challenge_id
+    );
+    if (flowRefusal) return flowRefusal;
     const methodDisabledError = await rejectIfAuthenticationMethodDisabled(
       c,
       tenantId,
@@ -2373,12 +2448,15 @@ export async function directPasskeySignupStartHandler(c: Context<{ Bindings: Env
 
     const allowedOrigins = await getAllowedOriginsFromKV(c.env, getTenantIdFromContext(c));
 
-    if (!webAuthnOrigin || !isAllowedPasskeyRequestOrigin(c, webAuthnOrigin, allowedOrigins)) {
+    if (
+      !webAuthnOrigin ||
+      !(await isAllowedPasskeyRequestOrigin(c, webAuthnOrigin, allowedOrigins, client_id))
+    ) {
       return createErrorResponse(c, AR_ERROR_CODES.POLICY_INSUFFICIENT_PERMISSIONS);
     }
 
-    const originUrl = new URL(webAuthnOrigin);
-    const rpID = originUrl.hostname;
+    const rpID = directPasskeyRpId(c, webAuthnOrigin, clientValidation.client);
+    if (!rpID) return createErrorResponse(c, AR_ERROR_CODES.POLICY_INSUFFICIENT_PERMISSIONS);
 
     // Check if user exists or create new
     let user: { id: string; email: string | null; name: string | null } | null = null;
@@ -2703,6 +2781,7 @@ export async function directPasskeySignupStartHandler(c: Context<{ Bindings: Env
         scope,
         origin: webAuthnOrigin,
         rpID,
+        related_origin: rpID !== new URL(webAuthnOrigin).hostname,
         challenge_id: challengeId,
         authorization_challenge_id,
         ...(Object.keys(customFieldValidation.values).length > 0
@@ -2858,6 +2937,7 @@ export async function directPasskeySignupFinishHandler(c: Context<{ Bindings: En
         scope?: string;
         origin: string;
         rpID: string;
+        related_origin?: boolean;
         custom_fields?: Record<string, unknown>;
         authorization_challenge_id?: string;
         invite_id?: string;
@@ -2893,6 +2973,8 @@ export async function directPasskeySignupFinishHandler(c: Context<{ Bindings: En
 
     const origin = challengeData.metadata?.origin || '';
     const rpID = challengeData.metadata?.rpID || '';
+    if (!(await relatedPasskeyChallengeAllowed(c, challengeData.metadata ?? {})))
+      return createErrorResponse(c, AR_ERROR_CODES.POLICY_INSUFFICIENT_PERMISSIONS);
 
     // Verify registration response
     let verification: VerifiedRegistrationResponse;
@@ -3683,6 +3765,15 @@ export async function directEmailCodeSendHandler(c: Context<{ Bindings: Env }>) 
       );
       if (interactionRefusal) return interactionRefusal;
     }
+    const flowRefusal = await requireDirectServiceFlow(
+      c,
+      tenantId,
+      client_id,
+      'email_code',
+      authorization_challenge_id,
+      boundRuntimeInteractionId ?? ''
+    );
+    if (flowRefusal) return flowRefusal;
     const reauthUserId =
       challengeType === 'reauth'
         ? await readAuthorizationChallengeReauthUser(c.env, tenantId, authorization_challenge_id)
@@ -3774,9 +3865,14 @@ export async function directEmailCodeSendHandler(c: Context<{ Bindings: Env }>) 
       signupResendKey
         ? await readDirectEmailSignupResend(c.env, tenantId, signupResendKey, user.id)
         : null;
-    const emailCodeUsage: HumanVerificationAction =
-      resumedSend?.usage ??
-      (!user || signupResend ? 'signup' : challengeType === 'reauth' ? 'reauth' : 'login');
+    const unregisteredBehavior =
+      !user && challengeType !== 'reauth'
+        ? await unregisteredSignInBehavior(c, tenantId, boundRuntimeInteractionId, !!invite_token)
+        : null;
+    const emailCodeUsage: HumanVerificationAction = unregisteredBehavior
+      ? 'login'
+      : (resumedSend?.usage ??
+        (!user || signupResend ? 'signup' : challengeType === 'reauth' ? 'reauth' : 'login'));
     // An address with an account, sent for within a registration Flow: what it gets is the
     // Flow's. `login`: the sign-in code it gets today. `reject`: refused, saying so. `mail`: the
     // usual answer and no code; its owner is told by email instead.
@@ -3808,12 +3904,8 @@ export async function directEmailCodeSendHandler(c: Context<{ Bindings: Env }>) 
     // an address is never signed up from here. Only a sign-in (not a re-authentication or an
     // invitation's sign-up) bound to such an interaction. What it is held to is the LOGIN human
     // verification, whatever screen the caller says its token came from.
-    const guiding =
-      !user &&
-      challengeType !== 'reauth' &&
-      !invite_token &&
-      (await interactionGuidesUnregistered(c, tenantId, boundRuntimeInteractionId));
-    const turnstileAlsoRequiredFor: HumanVerificationAction[] = guiding
+    const guiding = unregisteredBehavior === 'guide';
+    const turnstileAlsoRequiredFor: HumanVerificationAction[] = unregisteredBehavior
       ? turnstileAction === 'login'
         ? []
         : ['login']
@@ -3895,8 +3987,15 @@ export async function directEmailCodeSendHandler(c: Context<{ Bindings: Env }>) 
         method: 'email_code',
         reasonCode: 'credential_not_found',
       });
-      return accountNotFoundResponse(c, await signUpAvailableForGuide(c, tenantId));
+      return accountNotFoundResponse(
+        c,
+        await signUpAvailableForGuide(c, tenantId, boundRuntimeInteractionId)
+      );
     }
+    if (unregisteredBehavior === 'generic') {
+      return acceptedEmailCodeSendResponse(c, normalizedEmail, emailCodeTtl);
+    }
+
     if (signUpRefused && !suppressEmailCodeSend) {
       suppressEmailCodeSend = true;
       log.info('Suppressing email-code send because the registration policy refuses it', {
@@ -4510,7 +4609,15 @@ export async function directEmailCodeVerifyHandler(c: Context<{ Bindings: Env }>
  * HttpOnly browser session. This is the built-in LoginUI/BFF-style path:
  * no OAuth/OIDC token material is returned to browser JavaScript.
  */
-export async function directSessionCreateHandler(c: Context<{ Bindings: Env }>) {
+export function directSessionCreateHandler(c: Context<{ Bindings: Env }>) {
+  return createDirectManagedSession(c);
+}
+
+/** Internal proof step: its session identifier never leaves the Flow authentication handler. */
+export async function createDirectManagedSession(
+  c: Context<{ Bindings: Env }>,
+  flowAuthentication?: { interactionId: string }
+) {
   const log = getLogger(c).module('DIRECT-AUTH');
 
   try {
@@ -4569,6 +4676,14 @@ export async function directSessionCreateHandler(c: Context<{ Bindings: Env }>) 
       );
     }
 
+    const clientValidation = await validateDirectAuthClient(
+      c,
+      client_id,
+      channel,
+      c.req.raw.headers.get('Origin')
+    );
+    if (!clientValidation.valid) return clientValidation.errorResponse!;
+
     const challengeStore = await getChallengeStoreByChallengeId(
       c.env,
       direct_auth_artifact,
@@ -4602,6 +4717,30 @@ export async function directSessionCreateHandler(c: Context<{ Bindings: Env }>) 
     }
 
     const metadata = artifactData.metadata || {};
+    const boundCode = metadata.code_data as StoreCodeRequest | undefined;
+    if (!flowAuthentication && metadata.flow_final_artifact === true && boundCode?.dpopJkt) {
+      const proof = c.req.header('DPoP');
+      const validated = proof
+        ? await validateDPoPProof(
+            proof,
+            c.req.method,
+            c.req.url,
+            undefined,
+            c.env,
+            client_id,
+            getTenantIdFromContext(c)
+          )
+        : null;
+      if (!validated?.valid || validated.jkt !== boundCode.dpopJkt)
+        return c.json(
+          {
+            error: 'invalid_dpop_proof',
+            error_description: 'The final credential requires its bound DPoP key.',
+          },
+          401
+        );
+    }
+
     if (metadata.client_id !== client_id) {
       return c.json(
         {
@@ -4653,18 +4792,40 @@ export async function directSessionCreateHandler(c: Context<{ Bindings: Env }>) 
     const tenantId = getTenantIdFromContext(c);
     const accountScoped = usesRoutedAccountStorage(c);
     // OIDC-app Direct Auth cannot evade the service's assigned methods by omitting a Flow.
+    let managedLoginUi = false;
     // SAML browser-session-only artifacts are governed by their SP's existing challenge gate.
     if (metadata.browser_session_only !== true) {
       try {
-        if (
-          !(await directAuthFlowAllowsMethod(
-            c.env,
-            createAuthContextFromHono(c, tenantId).coreAdapter,
+        const db = createAuthContextFromHono(c, tenantId).coreAdapter;
+        managedLoginUi =
+          !flowAuthentication && (await isManagedLoginUiClient(db, tenantId, client_id));
+        if (!flowAuthentication && !managedLoginUi && metadata.flow_final_artifact !== true)
+          return createErrorResponse(c, AR_ERROR_CODES.POLICY_INSUFFICIENT_PERMISSIONS);
+        const managedReauthentication =
+          managedLoginUi &&
+          (await isManagedLoginUiReauthentication(
+            c,
             tenantId,
             client_id,
-            metadata,
-            { managedSession: true }
-          ))
+            typeof metadata.authorization_challenge_id === 'string'
+              ? metadata.authorization_challenge_id
+              : undefined
+          ));
+        if (
+          !managedReauthentication &&
+          !(await directAuthFlowAllowsMethod(c.env, db, tenantId, client_id, metadata, {
+            managedSession: managedLoginUi,
+            requireCompleted: !managedLoginUi && !flowAuthentication,
+            ...(!managedLoginUi && !flowAuthentication
+              ? {
+                  completedSession: {
+                    id:
+                      typeof metadata.flow_session_id === 'string' ? metadata.flow_session_id : '',
+                    userId: artifactData.userId,
+                  },
+                }
+              : {}),
+          }))
         )
           return createErrorResponse(c, AR_ERROR_CODES.POLICY_INSUFFICIENT_PERMISSIONS);
       } catch {
@@ -4716,6 +4877,7 @@ export async function directSessionCreateHandler(c: Context<{ Bindings: Env }>) 
         ? metadata.authorization_challenge_id
         : null;
     const flowSource = {
+      allowCompleted: !flowAuthentication && !managedLoginUi,
       interactionId: runtimeInteractionId,
       challengeId:
         metadata.browser_session_only === true
@@ -4804,11 +4966,12 @@ export async function directSessionCreateHandler(c: Context<{ Bindings: Env }>) 
         400
       );
     }
-    const effectiveAuthorizationChallengeId = defer_authorization_continuation
-      ? undefined
-      : browserSessionOnly
-        ? artifactAuthorizationChallengeId
-        : authorization_challenge_id || artifactAuthorizationChallengeId;
+    const effectiveAuthorizationChallengeId =
+      flowAuthentication || defer_authorization_continuation
+        ? undefined
+        : browserSessionOnly
+          ? artifactAuthorizationChallengeId
+          : authorization_challenge_id || artifactAuthorizationChallengeId;
 
     let authorizationContinuation: AuthorizationChallengeContinuation | undefined;
     if (effectiveAuthorizationChallengeId) {
@@ -4843,6 +5006,7 @@ export async function directSessionCreateHandler(c: Context<{ Bindings: Env }>) 
         authTime,
         client_id,
         direct_auth_channel: channel,
+        ...(flowAuthentication ? { flow_authentication: flowAuthentication.interactionId } : {}),
         // Non-secret correlation: a BFF can recover a lost exchange response only for the exact
         // verified attempt, never an earlier login cookie for the same person or Flow.
         ...(typeof metadata.transaction_id === 'string'
@@ -4867,6 +5031,15 @@ export async function directSessionCreateHandler(c: Context<{ Bindings: Env }>) 
       },
       tenantId
     );
+
+    if (flowAuthentication) {
+      c.header('Cache-Control', 'no-store');
+      return c.json({
+        session_id: sessionId,
+        user_id: artifactData.userId,
+        expires_in: sessionTtl.seconds,
+      });
+    }
 
     const isSecure = new URL(c.req.url).protocol === 'https:';
     setCookie(c, 'authrim_session', sessionId, {
@@ -4977,6 +5150,15 @@ export async function directPasskeyRegisterStartHandler(c: Context<{ Bindings: E
       user_verification?: 'required' | 'preferred' | 'discouraged';
     }>();
 
+    if (
+      body.client_id !== undefined &&
+      (typeof body.client_id !== 'string' || !body.client_id.trim())
+    ) {
+      return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_INVALID_VALUE, {
+        variables: { field: 'client_id' },
+      });
+    }
+
     const { display_name, authenticator_type = 'any', resident_key = 'required' } = body;
 
     // Validate Origin header
@@ -4984,12 +5166,28 @@ export async function directPasskeyRegisterStartHandler(c: Context<{ Bindings: E
     const webAuthnOrigin = getDirectAuthWebAuthnOrigin(c, originHeader);
     const allowedOrigins = await getAllowedOriginsFromKV(c.env, getTenantIdFromContext(c));
 
-    if (!webAuthnOrigin || !isAllowedPasskeyRequestOrigin(c, webAuthnOrigin, allowedOrigins)) {
+    if (
+      !webAuthnOrigin ||
+      !(await isAllowedPasskeyRequestOrigin(c, webAuthnOrigin, allowedOrigins, body.client_id))
+    ) {
       return createErrorResponse(c, AR_ERROR_CODES.POLICY_INSUFFICIENT_PERMISSIONS);
     }
 
-    const originUrl = new URL(webAuthnOrigin);
-    const rpID = originUrl.hostname;
+    const registrationClient = body.client_id
+      ? await getClient(
+          c.env,
+          getTenantIdFromContext(c),
+          body.client_id,
+          createAuthContextFromHono(c, getTenantIdFromContext(c)).coreAdapter
+        )
+      : undefined;
+    const clientValidation =
+      registrationClient?.webauthn_related_origins?.length && body.client_id
+        ? await validateDirectAuthClient(c, body.client_id, 'browser', webAuthnOrigin)
+        : { valid: true, client: registrationClient ?? undefined, errorResponse: undefined };
+    if (!clientValidation.valid) return clientValidation.errorResponse!;
+    const rpID = directPasskeyRpId(c, webAuthnOrigin, clientValidation.client);
+    if (!rpID) return createErrorResponse(c, AR_ERROR_CODES.POLICY_INSUFFICIENT_PERMISSIONS);
 
     // Get user info: from the account's own databases where accounts are routed.
     const tenantId = getTenantIdFromContext(c);
@@ -5075,6 +5273,8 @@ export async function directPasskeyRegisterStartHandler(c: Context<{ Bindings: E
       metadata: {
         origin: webAuthnOrigin,
         rpID,
+        client_id: body.client_id,
+        related_origin: rpID !== new URL(webAuthnOrigin).hostname,
         challenge_id: challengeId,
         session_id: sessionId,
         display_name,
@@ -5176,6 +5376,8 @@ export async function directPasskeyRegisterFinishHandler(c: Context<{ Bindings: 
       metadata?: {
         origin: string;
         rpID: string;
+        related_origin?: boolean;
+        client_id?: string;
         session_id: string;
         display_name?: string;
         authenticator_type?: 'platform' | 'cross-platform' | 'any';
@@ -5205,6 +5407,8 @@ export async function directPasskeyRegisterFinishHandler(c: Context<{ Bindings: 
 
     const origin = challengeData.metadata?.origin || '';
     const rpID = challengeData.metadata?.rpID || '';
+    if (!(await relatedPasskeyChallengeAllowed(c, challengeData.metadata ?? {})))
+      return createErrorResponse(c, AR_ERROR_CODES.POLICY_INSUFFICIENT_PERMISSIONS);
 
     // Verify registration response
     let verification: VerifiedRegistrationResponse;

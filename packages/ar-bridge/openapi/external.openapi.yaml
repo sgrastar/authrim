@@ -4,6 +4,12 @@ info:
   version: 0.5.1
   description: >
     Browser continuation endpoints owned by the external identity bridge.
+    An external sign-in bound to an RP login service Flow signs in existing accounts only.
+    Account creation and provisioning completion require a live RP registration interaction;
+    no tenant registration Flow is substituted for an RP login or expired interaction.
+    Ordinary RP cookie handoffs require the same user and AS session that completed the
+    assigned service Flow. Credential-only handoffs are continued through Runtime authentication
+    and receive a final exchange artifact after completion.
 
     When coordinated SAML DR export is enabled, every operation can additionally return HTTP 503
     while source updates are paused or update admission is unavailable. This availability response

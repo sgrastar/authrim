@@ -61,6 +61,7 @@ type TestEnv = Partial<Env>;
 function buildApp(env: TestEnv, requireTenant = true) {
   const app = new Hono<{ Bindings: Env }>();
   app.use('*', requestContextMiddleware({ requireTenant }));
+  app.get('/api/admin/tenant-flow-presets', (c) => c.json({ tenantId: getTenantIdFromContext(c) }));
   app.get('/test', (c) => {
     const tenantId = getTenantIdFromContext(c);
     return c.json({ tenantId });
@@ -944,6 +945,7 @@ describe('requestContextMiddleware – tenant existence check', () => {
       ['POST', '/api/admin/me/passkeys/complete'],
       ['DELETE', '/api/admin/me/passkeys/credential-id'],
       ['GET', '/api/admin/tenants/provisioning-tenant/provisioning'],
+      ['GET', '/api/admin/tenant-flow-presets'],
       ['POST', '/api/admin/tenants/provisioning-tenant/provisioning/retry'],
       ['POST', '/api/admin/tenants/provisioning-tenant/provisioning/cleanup'],
     ])('allows %s %s before the tenant runtime snapshot exists', async (method, path) => {

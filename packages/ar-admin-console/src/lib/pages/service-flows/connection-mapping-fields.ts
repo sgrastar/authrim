@@ -159,6 +159,14 @@ export function codecContext(
 						: entry.path,
 				label: entry.path,
 				type: valueType(entry.valueType, entry.cardinality === 'multi'),
+				...(Array.isArray(entry.examples) && entry.examples.length
+					? {
+							example:
+								entry.cardinality === 'multi' && !Array.isArray(entry.examples[0])
+									? [entry.examples[0]]
+									: entry.examples[0]
+						}
+					: {}),
 				ref: stored ? ref(stored) : { side: 'source', namespace: entry.namespace, path: entry.path }
 			};
 		});

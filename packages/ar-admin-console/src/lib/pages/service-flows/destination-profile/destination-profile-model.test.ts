@@ -209,6 +209,18 @@ describe('the template texts', () => {
 });
 
 describe('sample values', () => {
+	it('every standard OIDC claim has an English example that survives schema editing', () => {
+		for (const template of templatesFor('oidc')) {
+			const claims = template.schema.claims as Array<Record<string, unknown>>;
+			for (const claim of claims) expect(claim.examples, String(claim.claimName)).toBeTruthy();
+			const again = schemaFromForm(formFromSchema('oidc', '', template.schema));
+			expect(
+				(again.claims as Array<Record<string, unknown>>).map((claim) => claim.examples)
+			).toEqual(claims.map((claim) => claim.examples));
+			expect(claims.find((claim) => claim.claimName === 'given_name')?.examples).toEqual(['John']);
+			expect(claims.find((claim) => claim.claimName === 'family_name')?.examples).toEqual(['Doe']);
+		}
+	});
 	const attributes = (schema: Record<string, unknown>) =>
 		schema.attributes as Array<Record<string, unknown>>;
 

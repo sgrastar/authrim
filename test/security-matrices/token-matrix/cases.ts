@@ -658,8 +658,8 @@ export function decideTokenB(row: Row): TokenBDecision {
     cnfBound: false,
   };
 
-  // Order follows token.ts: redirect format (1668-1675), DPoP proof validation
-  // (1763-1785), audience resolution (1851-1872), consume (1929-2077).
+  // Reject malformed requests/proofs and disallowed targets before consulting the code.
+  // An allowed target must still match the grant inside the atomic consume RPC.
   if (redirect === 'omitted') {
     return { ...base, outcome: { kind: 'invalid_request' } };
   }
@@ -674,8 +674,12 @@ export function decideTokenB(row: Row): TokenBDecision {
     // to use_dpop_nonce (dpop.ts:361-375, token.ts:863-875).
     return { ...base, outcome: { kind: 'use_dpop_nonce' } };
   }
-  if (resource === 'changed' || resource === 'conflict' || resource === 'disallowed') {
+  if (resource === 'conflict' || resource === 'disallowed') {
     return { ...base, outcome: { kind: 'invalid_target' } };
+  }
+  if (resource === 'changed') {
+    // The RPC is consulted, but the grant mismatch leaves the durable used flag untouched.
+    return { ...base, codeConsumed: true, outcome: { kind: 'invalid_target' } };
   }
   if (!bindingValid) {
     // PKCE mismatch/format failure, redirect mismatch, DPoP key mismatch/proof-required

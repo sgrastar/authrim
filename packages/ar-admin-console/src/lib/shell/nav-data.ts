@@ -116,7 +116,9 @@ export const TENANT_AREAS: readonly NavArea[] = [
 			{
 				id: 'mapping-sets',
 				label: 'nav.data.mappingSets',
-				platform: 'template'
+				platform: 'template',
+				details: true,
+				requires: { permission: 'admin:settings:read' }
 			},
 			{
 				id: 'access-check',

@@ -6,6 +6,8 @@ import { errorFromResponse } from './api-error';
  * (`/api/admin/flow-assignments`), as far as the service-flow pages need them.
  */
 export interface FlowRecord {
+	readOnly?: boolean;
+	canManageProtection?: boolean;
 	id: string;
 	displayName: string;
 	kind: string;
@@ -18,6 +20,7 @@ export interface FlowRecord {
 }
 
 export interface FlowsClient {
+	setProtection?(id: string, readOnly: boolean): Promise<void>;
 	/** The Flow of this kind the tenant runs (its tenant assignment), or null when there is none. */
 	tenantFlow(kind: string, signal?: AbortSignal): Promise<FlowRecord | null>;
 	create(input: { kind: string; displayName: string; editor: unknown }): Promise<FlowRecord>;
@@ -37,6 +40,8 @@ export function flowFromRow(value: unknown): FlowRecord {
 	const row = object(value);
 	const status = row.status === 'published' || row.status === 'disabled' ? row.status : 'draft';
 	return {
+		readOnly: row.read_only === true || row.is_builtin === true,
+		canManageProtection: row.can_manage_protection === true,
 		id: typeof row.id === 'string' ? row.id : '',
 		displayName: typeof row.display_name === 'string' ? row.display_name : '',
 		kind: typeof row.kind === 'string' ? row.kind : '',
@@ -64,6 +69,14 @@ const FLOWS = `${API_BASE_URL}/api/admin/flows`;
 const ASSIGNMENTS = `${API_BASE_URL}/api/admin/flow-assignments`;
 
 export const httpFlows: FlowsClient = {
+	async setProtection(id, readOnly) {
+		await body(
+			await adminFetch(
+				`${FLOWS}/${encodeURIComponent(id)}/protection`,
+				json('PATCH', { read_only: readOnly })
+			)
+		);
+	},
 	async tenantFlow(kind, signal) {
 		const listed = await body(await adminFetch(`${ASSIGNMENTS}?target_type=tenant`, { signal }));
 		const assignment = (Array.isArray(listed.assignments) ? listed.assignments : [])

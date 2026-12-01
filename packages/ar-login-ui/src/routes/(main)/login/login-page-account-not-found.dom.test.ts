@@ -123,6 +123,37 @@ beforeEach(() => {
 });
 
 describe('the login page, an address with no account (real DOM)', () => {
+	it.each([false, true])(
+		'offers the registration switch only when Login UI has a published registration Flow (%s)',
+		async (available) => {
+			mocks.flowStart.mockResolvedValue({
+				data: {
+					...flow,
+					contract: {
+						...flow.contract,
+						ui: {
+							steps: flow.contract.ui.steps.map((step) => ({
+								...step,
+								content: { login_ui_flows: { login: true, registration: available } }
+							}))
+						}
+					}
+				}
+			});
+			const { container } = render(Harness, {
+				props: { data: { authenticationMethods: methods } }
+			});
+			await waitFor(() => expect(mocks.flowStart).toHaveBeenCalled());
+			await waitFor(() =>
+				expect(Boolean(container.querySelector('a[href="/signup"]'))).toBe(available)
+			);
+			expect(mocks.flowStart.mock.calls[0][0]).toMatchObject({
+				flow_kind: 'login',
+				target_type: 'tenant'
+			});
+		}
+	);
+
 	it('says so, keeps the address, offers Sign up, and asks for a fresh verification for the next send', async () => {
 		const user = userEvent.setup();
 		const { container, findByRole, findByText, getByRole } = render(Harness, {

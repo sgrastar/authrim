@@ -1,3 +1,5 @@
+import { normalizeWebAuthnRelatedOrigins } from '@authrim/ar-lib-core/utils/webauthn-related-origins';
+import type { RpServiceFlowClient } from '#lib/api/rp-service-flow.js';
 import { readAdvanced, RP_FIELDS, SP_FIELDS } from './advanced-settings';
 import { publicKeyInput } from './public-client-keys';
 import type { ClientDetail, ClientSettingsClient, ClientBasicUpdate } from '#lib/api/clients.js';
@@ -7,10 +9,15 @@ import type {
 	SamlMetadataClient,
 	SamlActivationClient
 } from '#lib/api/saml-providers.js';
-import { emptyAnswers, type Answers } from './connection-model';
+import { emptyAnswers, rpRelatedOriginsReady, type Answers } from './connection-model';
 
 export type ConnectionSettingsResources =
-	| { kind: 'rp'; detail: ClientDetail; client: ClientSettingsClient }
+	| {
+			kind: 'rp';
+			detail: ClientDetail;
+			client: ClientSettingsClient;
+			serviceFlow?: { client: RpServiceFlowClient; canRead: boolean; canEdit: boolean };
+	  }
 	| {
 			kind: 'sp';
 			detail: SamlServiceProvider;
@@ -30,6 +37,8 @@ export function basicSettingsAnswers(
 	if (resources.kind === 'rp') {
 		answers.active = resources.detail.enabled;
 		answers.rp.redirectUris = [...resources.detail.redirectUris];
+		answers.rp.relatedOrigins = [...(resources.detail.relatedOrigins ?? [])];
+		answers.rp.relatedOriginsEnabled = answers.rp.relatedOrigins.length > 0;
 		answers.rp.authMethod = resources.detail.authMethod ?? '';
 		answers.rp.appType =
 			resources.detail.applicationType === 'spa'
@@ -66,6 +75,12 @@ export function basicSettingsAnswers(
 export function clientBasicUpdate(source: ClientDetail, answers: Answers): ClientBasicUpdate {
 	const value = answers.rp;
 	const update: ClientBasicUpdate = {};
+	if (!rpRelatedOriginsReady(value)) throw new Error('Invalid related origins');
+	const relatedOrigins = value.relatedOriginsEnabled
+		? normalizeWebAuthnRelatedOrigins(value.relatedOrigins)
+		: [];
+	if (JSON.stringify(relatedOrigins) !== JSON.stringify(source.relatedOrigins ?? []))
+		update.webauthn_related_origins = relatedOrigins;
 	if (value.name.trim() !== source.name) update.client_name = value.name.trim();
 	if (JSON.stringify(value.redirectUris) !== JSON.stringify(source.redirectUris))
 		update.redirect_uris = [...value.redirectUris];

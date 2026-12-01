@@ -350,6 +350,15 @@ function sourceRow(rowJson: string, spec: PostgresRestoreTableContract, tenantId
   // Backups from before grant tiers use the same default as an in-place upgrade.
   if (spec.table === 'roles' && row && typeof row === 'object' && !('grant_tier' in row))
     row = { ...row, grant_tier: ['integer', '1'] };
+  // A pre-ROR backup keeps Related Origin Requests disabled, as migration 023 does.
+  if (
+    spec.table === 'oauth_clients' &&
+    row &&
+    typeof row === 'object' &&
+    !Array.isArray(row) &&
+    !('webauthn_related_origins' in row)
+  )
+    row = { ...row, webauthn_related_origins: ['null', null] };
   if (
     !row ||
     Array.isArray(row) ||
@@ -969,7 +978,20 @@ export async function verifyPostgresFamilyStagingRows(
         if (observed.has(key)) invalid();
         observed.set(key, returnedRow(row, spec, extended));
       }
-      if (rowsDigest(observed) !== tableReceipt.targetSha256) invalid();
+      if (rowsDigest(observed) !== tableReceipt.targetSha256) {
+        // Migration 023 adds a nullable opt-in. A receipt written before it still covers
+        // the original columns, but cannot authorize newly configured related origins.
+        if (
+          spec.table !== 'oauth_clients' ||
+          selected.rows.some((row) => row.webauthn_related_origins !== null)
+        )
+          invalid();
+        const column = spec.columns.indexOf('webauthn_related_origins');
+        const legacy = new Map(
+          [...observed].map(([key, values]) => [key, values.filter((_, index) => index !== column)])
+        );
+        if (rowsDigest(legacy) !== tableReceipt.targetSha256) invalid();
+      }
       if (version === 2 && spec.datasetId === 'core.relationships') {
         // A version 2 receipt does not cover from_relation: on a database with the column
         // (migration 020), a group row must still be the inert legacy shape (NULL). A `member`

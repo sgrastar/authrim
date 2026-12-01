@@ -166,11 +166,6 @@ export const PHASE8_SQLITE_FOREIGN_KEY_RULES = [
     to: 'core.identity_accounts',
   },
   {
-    from: 'core.consent_history',
-    columns: ['user_id'],
-    to: 'core.users_core',
-  },
-  {
     from: 'core.contact_points',
     columns: ['account_id'],
     to: 'core.identity_accounts',

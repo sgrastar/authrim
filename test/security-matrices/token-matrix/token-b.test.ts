@@ -88,6 +88,7 @@ function seedClientRow(kit: SecurityMatrixEnvKit, clientId: string): void {
         scope: 'openid offline_access',
         token_endpoint_auth_method: 'none',
         default_resource: RESOURCE,
+        allowed_token_exchange_resources: JSON.stringify([RESOURCE, OTHER_RESOURCE]),
         require_pkce: 0,
         tenant_id: 'default',
         created_at: 1700000000,
@@ -413,11 +414,12 @@ function expectedObservation(
   if (String(d.replayState) === 'used') {
     obs.codeUsed = true;
   } else if (decision.codeConsumed) {
-    // A binding validation failure inside consumeCodeRpc (PKCE/redirect/DPoP) never
-    // transitions the code; every other reached consume succeeds and marks it used
+    // A binding failure, including a changed grant resource, never marks the code used;
+    // every successful consume marks it used
     // (including the raced-registration rows, which consume before the rejection).
     const bindingFailure =
-      kind === 'invalid_grant' && !decision.replayReached && !tbBindingValid(entry.dimensions);
+      (kind === 'invalid_grant' && !decision.replayReached && !tbBindingValid(entry.dimensions)) ||
+      (kind === 'invalid_target' && d.resource === 'changed');
     obs.codeUsed = bindingFailure ? false : true;
   } else {
     obs.codeUsed = false;

@@ -153,5 +153,15 @@ export const jaUsers = {
 	'usr.error.legalHold': '法的保全の対象のため、削除できません。',
 	'usr.error.forbidden': 'この操作を行う権限がありません。',
 	'usr.error.notFound': 'ユーザーが見つかりませんでした。',
-	'usr.error.generic': '操作できませんでした。もう一度お試しください。'
+	'usr.error.generic': '操作できませんでした。もう一度お試しください。',
+	'usr.d.edit.schemaFailed': '属性スキーマを取得できませんでした。もう一度お試しください。',
+	'usr.d.edit.invalidValue': 'スキーマの制約に合う値を入力してください。',
+	'usr.d.edit.required': 'この項目は必須です。',
+	'usr.d.edit.true': 'はい',
+	'usr.d.edit.false': 'いいえ',
+	'usr.d.edit.addValue': '値を追加',
+	'usr.d.edit.removeValue': '{name}の{index}番目の値を削除',
+	'usr.d.edit.noFields': '編集可能な属性スキーマがありません。',
+	'usr.d.edit.emailNotice':
+		'メールアドレスを変更すると、新しいアドレスは未確認になります。既存のアドレスを置き換える場合は、ログインセッションも終了します。'
 } as const;

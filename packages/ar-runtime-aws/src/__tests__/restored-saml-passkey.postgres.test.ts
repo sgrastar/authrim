@@ -308,9 +308,12 @@ async function seedMetadata(core: Client, tenantId: string, origin: string): Pro
   await core.query(
     `INSERT INTO oauth_clients
        (tenant_id, client_id, client_name, redirect_uris, grant_types, response_types,
-        application_type, allowed_channels, created_at, updated_at)
+        application_type, allowed_channels, description, is_trusted,
+        token_endpoint_auth_method, browser_public_client_mode, created_at, updated_at)
      VALUES ($1,'login-ui','Login UI','[]','["authorization_code"]','["code"]',
-             'web','["browser"]',$2,$2)`,
+             'web','["browser"]',
+             'System-managed public OAuth client used by the built-in Authrim Login UI.',
+             1,'none','cookie_fallback',$2,$2)`,
     [tenantId, createdAt]
   );
   await core.query(

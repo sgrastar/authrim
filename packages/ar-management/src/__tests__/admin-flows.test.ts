@@ -52,6 +52,7 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
 
 import { buildLoginFlowEditor } from '@authrim/ar-lib-core';
 import {
+  adminRpServiceFlowGetHandler,
   adminFlowAssignmentDeleteHandler,
   adminFlowAssignmentUpsertHandler,
   adminFlowCreateHandler,
@@ -59,6 +60,7 @@ import {
   adminFlowExportHandler,
   adminFlowImportHandler,
   adminFlowPublishHandler,
+  adminFlowProtectionHandler,
   adminFlowUpdateHandler,
   adminFlowValidateHandler,
   seedDefaultRegistrationFlow,
@@ -122,7 +124,7 @@ function createContext(options: {
     req: {
       json: vi.fn(async () => options.body ?? {}),
       param: vi.fn((name: string) => options.params?.[name]),
-      query: vi.fn(() => options.query ?? {}),
+      query: vi.fn((name?: string) => (name ? options.query?.[name] : (options.query ?? {}))),
     },
     get: vi.fn((name: string) => (name === 'adminAuth' ? { userId: 'admin-1' } : undefined)),
     json,
@@ -437,6 +439,55 @@ describe('admin Flow management handlers', () => {
     mocks.generateId.mockReset();
     mocks.generateId.mockReturnValue('generated-id');
     installDbMock();
+  });
+
+  it('refuses edit, delete and publish for a platform-protected flow', async () => {
+    seedFlow({ is_builtin: 1 });
+    for (const handler of [
+      adminFlowUpdateHandler,
+      adminFlowDeleteHandler,
+      adminFlowPublishHandler,
+    ]) {
+      const response = await handler(
+        createContext({ params: { id: 'flow-1' }, body: { display_name: 'Changed' } })
+      );
+      expect(response.status).toBe(403);
+    }
+    expect(versions).toHaveLength(0);
+    expect(flows[0].display_name).toBe('Login Flow');
+    expect(mocks.db.execute).not.toHaveBeenCalled();
+  });
+
+  it('does not let a tenant administrator clear platform protection', async () => {
+    seedFlow({ is_builtin: 1 });
+    const response = await adminFlowProtectionHandler(
+      createContext({ params: { id: 'flow-1' }, body: { read_only: false } })
+    );
+    expect(response.status).toBe(403);
+    expect(mocks.db.execute).not.toHaveBeenCalled();
+  });
+
+  it('lets only a global platform administrator change the protection flag', async () => {
+    seedFlow();
+    const context = createContext({ params: { id: 'flow-1' }, body: { read_only: true } });
+    (context as { get: ReturnType<typeof vi.fn> }).get.mockImplementation((key: string) =>
+      key === 'adminAuth'
+        ? {
+            userId: 'platform-admin',
+            roles: ['ar_super_admin'],
+            globalRoles: ['ar_super_admin'],
+            permissions: ['*'],
+            globalPermissions: ['*'],
+            tenantScope: ['*'],
+          }
+        : undefined
+    );
+    const response = await adminFlowProtectionHandler(context);
+    expect(response.status).toBe(200);
+    expect(mocks.db.execute).toHaveBeenCalledWith(
+      expect.stringContaining('SET is_builtin = ?'),
+      expect.arrayContaining([1, 'platform-admin', 'tenant-1', 'flow-1'])
+    );
   });
 
   it('does not allow draft create to set published status directly', async () => {
@@ -1582,4 +1633,33 @@ describe('admin Flow management handlers', () => {
       error_description: 'Flow is assigned and cannot be deleted',
     });
   });
+});
+
+describe('RP definition database booleans', () => {
+  it.each([
+    [true, true],
+    [1, 1],
+    [false, true],
+    [0, 1],
+    [true, false],
+    [1, 0],
+  ])(
+    'reads assignment enabled=%s and flow active=%s without a dialect-dependent result',
+    async (enabled, active) => {
+      mocks.db.queryOne.mockResolvedValueOnce({ client_id: 'rp' }).mockResolvedValueOnce({
+        id: 'owned',
+        published_version_id: 'v1',
+        editor_snapshot_json: JSON.stringify(validEditor),
+        enabled,
+        status: 'published',
+        is_active: active,
+      });
+      const response = await adminRpServiceFlowGetHandler(createContext({ params: { id: 'rp' } }));
+      expect(await response.json()).toMatchObject({
+        service_flow: {
+          active: (enabled === true || enabled === 1) && (active === true || active === 1),
+        },
+      });
+    }
+  );
 });

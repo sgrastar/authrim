@@ -11,5 +11,6 @@ export const AUTH_CORS_ALLOW_HEADERS: readonly string[] = [
   'Authorization',
   'X-Session-Id',
   'X-Authrim-Interaction-Id',
+  'X-Authrim-Flow-Authorization',
   'X-Authrim-Human-Verification-Action',
 ];

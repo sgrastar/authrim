@@ -29,6 +29,7 @@ export function openCoreStore(tenantId = 'tenant-a'): {
     '019_dynamic_publication_unknown_groups.sql',
     '020_relationship_userset_relation.sql',
     '021_check_resource_registry.sql',
+    '023_client_webauthn_related_origins.sql',
   ]) {
     db.exec(
       renderPortableMigrationSql(readFileSync(new URL(file, CORE_MIGRATIONS), 'utf8'), 'sqlite')
@@ -38,6 +39,10 @@ export function openCoreStore(tenantId = 'tenant-a'): {
     `INSERT INTO tenants (id, tenant_code, tenant_key, name, created_at, updated_at)
      VALUES (?, ?, ?, ?, 1, 1)`
   ).run(tenantId, `code-${tenantId}`, `key-${tenantId}`, `Tenant ${tenantId}`);
+  return { db, adapter: sqliteAdapterFor(db) };
+}
+
+export function sqliteAdapterFor(db: SQLiteDatabase): DatabaseAdapter {
   const values = (params: unknown[] = []) =>
     params.map((value) => (value === undefined ? null : value) as SQLInputValue);
   const run = (statement: PreparedStatement) => ({
@@ -65,5 +70,5 @@ export function openCoreStore(tenantId = 'tenant-a'): {
     getType: () => 'sqlite',
     close: async () => undefined,
   } as unknown as DatabaseAdapter;
-  return { db, adapter };
+  return adapter;
 }

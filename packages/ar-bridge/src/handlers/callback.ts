@@ -906,7 +906,12 @@ export async function handleExternalProvisioningResume(
     // Finishing the account is still its creation: a tenant in lite mode lets only a sign-in begun
     // at a lite start do it (one provisioned before the switch is not finished here).
     if (
-      !(await externalSignInMayCreateAccount(c.env, tenantId, loaded.continuation.authState.flowId))
+      !(await externalSignInMayCreateAccount(
+        c.env,
+        tenantId,
+        loaded.continuation.authState.flowId,
+        loaded.continuation.authState.attemptInteractionId
+      ))
     ) {
       throw new ExternalIdPError(
         ExternalIdPErrorCode.JIT_PROVISIONING_DISABLED,
@@ -1871,7 +1876,8 @@ export async function handleExternalCallback(c: Context<{ Bindings: Env }>): Pro
     const accountCreationAllowed = await externalSignInMayCreateAccount(
       c.env,
       authState.tenantId,
-      authState.flowId
+      authState.flowId,
+      authState.attemptInteractionId
     );
     // The sign-up policy an account made here is held to (the registration Flow the start named,
     // else the tenant's own), read only where an account would be made. A link (an account already

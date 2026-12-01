@@ -1,3 +1,4 @@
+import { readWebAuthnRelatedOrigins } from './webauthn-related-origins';
 /**
  * KV Storage Utilities
  *
@@ -1000,6 +1001,7 @@ export async function getClient(
     claims_parameter_policy: string | null;
     identity_mapping: string | null;
     information_release_consent: string | null;
+    webauthn_related_origins?: string | null;
     asc_enabled: number | null;
     asc_protected_request_required: number | null;
     asc_sao_enabled: number | null;
@@ -1149,6 +1151,7 @@ export async function getClient(
     claims_parameter_policy: result.claims_parameter_policy
       ? JSON.parse(result.claims_parameter_policy)
       : undefined,
+    webauthn_related_origins: readWebAuthnRelatedOrigins(result.webauthn_related_origins),
     identity_mapping: result.identity_mapping ? JSON.parse(result.identity_mapping) : undefined,
     information_release_consent: result.information_release_consent
       ? readInformationReleaseConsentSetting(result.information_release_consent)

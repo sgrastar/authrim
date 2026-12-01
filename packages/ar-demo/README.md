@@ -26,7 +26,9 @@ below.
    the creation can take 16 s or more, the others answer at once) and gives up after 360 s, which
    covers a lost creation attempt (120 s lease) plus the 90 s call.
 4. `GET /status` looks the row up by the SHA-256 of the ticket and drives the whole creation:
-   - **Create.** The core answers `POST /api/admin/tenants` (202) only after it has finished the
+   - **Create.** The portal explicitly copies the source tenant's assigned published login and
+     registration service flows, including referenced resources. Both defaults must exist;
+     no implicit standard flow is generated. The core answers `POST /api/admin/tenants` (202) only after it has finished the
      deferred work of that request (about 16 s), so the call is made here, while the visitor is on
      the waiting page. A queued row is claimed by ONE guarded `UPDATE` (`claimCreate`); only the
      request that wins it calls `createTenant` (90 s timeout, idempotent by tenant id through
@@ -36,10 +38,9 @@ below.
      leaves the row alone.
    - **Dead claim.** If the claimant dies (tab closed, Worker cancelled) or its call timed out, the
      row has `create_started_at` set but no `create_accepted_at`. After a 120 s lease (longer than
-     the 90 s call timeout) the next `/status` re-claims it and repeats the SAME call with the same
-     tenant id and idempotency key. Repeating is safe because the core creates a tenant at most once
-     per `Idempotency-Key`: a second call after a first one that did succeed returns that outcome
-     instead of making another tenant. At most 2 attempts are made; when the second lease has run
+     the 90 s call timeout) the next `/status` re-claims it and checks the existing create operation for this tenant.
+     An accepted operation resumes its original snapshot without re-reading changed source versions.
+     If no operation exists, the portal repeats creation with the same tenant id and idempotency key. At most 2 attempts are made; when the second lease has run
      out without an acceptance the row is marked `failed` (`create_exhausted`).
    - **Provision.** Once accepted, the Admin API is asked about the provisioning at most once per
      2 seconds and row. When it has succeeded, exactly one request claims the hand-off
@@ -96,8 +97,14 @@ their tenant.
 | `TURNSTILE_SITE_KEY`        | Public Turnstile key.                                                                                                                    |                  |
 | `MAX_ACTIVE_TENANTS`        | Rows not `deleted`.                                                                                                                      | 75, range 1..500 |
 | `MAX_STARTS_PER_IP_PER_DAY` | Rows per address hash in 24 hours.                                                                                                       | 3, range 1..1000 |
-| `TENANT_TTL_HOURS`          | `expires_at` of a row; also shown on the start page.                                                                                     | 24, range 1..24  |
+| `TENANT_TTL_HOURS`          | `expires_at` of a row; also shown on the start page.                                                                                     | 72, range 1..72  |
 | `ENVIRONMENT`               | `development` allows loopback http origins and a missing client address.                                                                 |                  |
+
+The default demo lifetime is 72 hours (3 days) from the start request. The start page's deletion
+notice in every supported language uses this same setting. Cleanup uses each row's stored
+`expires_at`; changing the setting applies to newly created environments and does not rewrite
+existing expiry timestamps. The ticket's 30-minute hand-off window and the per-IP 24-hour limit
+are independent of the demo lifetime.
 
 Values of `MAX_ACTIVE_TENANTS`, `MAX_STARTS_PER_IP_PER_DAY` and `TENANT_TTL_HOURS` outside their
 range are not rejected: they are clamped to the nearest limit (for example, 5000 starts per address

@@ -70,11 +70,13 @@
 			)
 				missing = error.body.missing.filter((v): v is string => typeof v === 'string');
 			message = t(
-				error instanceof StepUpCancelledError
-					? 'settings.stepUpCancelled'
-					: conflict
-						? 'sf.live.conflict'
-						: 'sf.live.activationFailed'
+				error instanceof StepUpCancelledError && error.blocked
+					? `stepUp.${error.blocked}.body`
+					: error instanceof StepUpCancelledError
+						? 'settings.stepUpCancelled'
+						: conflict
+							? 'sf.live.conflict'
+							: 'sf.live.activationFailed'
 			);
 		} finally {
 			pending = false;

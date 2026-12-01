@@ -1,6 +1,31 @@
 import type { jaMappingConsole } from './ja';
 
 export const deMappingConsole: Record<keyof typeof jaMappingConsole, string> = {
+	'ms.create': 'Mapping erstellen',
+	'ms.col.name': 'Name',
+	'ms.col.owner': 'Verwaltet von',
+	'ms.col.state': 'Status',
+	'ms.col.created': 'Erstellt',
+	'ms.col.updated': 'Aktualisiert',
+	'ms.tenant': 'Mandant',
+	'ms.enabled': 'Aktiviert',
+	'ms.disabled': 'Deaktiviert',
+	'ms.empty': 'Noch keine Mappings',
+	'ms.open': '{name} öffnen',
+	'ms.settings': 'Allgemeine Einstellungen',
+	'ms.description': 'Beschreibung',
+	'ms.protocol': 'Protokoll',
+	'ms.saved': 'Mapping gespeichert. Wählen Sie es in einem Serviceablauf aus.',
+	'ms.saveRefused': 'Das Mapping konnte nicht gespeichert werden. {reason}',
+	'ms.prepareFailed': 'Das Mapping konnte nicht zum Speichern vorbereitet werden. {reason}',
+	'ms.validationFailed':
+		'Die Mapping-Validierung ist fehlgeschlagen. Prüfen und korrigieren Sie die Werte und speichern Sie erneut.',
+	'ms.classificationMismatch':
+		'„{field}“ darf keine niedrigere Klassifizierung ({to}) als seine Quelle ({from}) haben. Prüfen Sie die Klassifizierung dieses Felds in der Ausgabequelle.',
+	'ms.readonly':
+		'Nur Lesen. Zum Ändern benötigen Sie die Bearbeitungsberechtigung für dieses Mapping.',
+	'ms.savedReadFailed':
+		'Das Mapping wurde gespeichert, aber die aktuellen Details konnten nicht geladen werden. Laden Sie sie erneut.',
 	'mc.page.appTitle': 'An diese App gesendete Benutzerinformationen',
 	'mc.page.setTitle': 'Zuordnungsregeln für Benutzerinformationen bearbeiten',
 	'mc.page.setsDesc':

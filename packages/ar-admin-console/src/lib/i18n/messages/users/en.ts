@@ -154,5 +154,15 @@ export const enUsers: Record<keyof typeof jaUsers, string> = {
 	'usr.error.legalHold': 'The user cannot be deleted while a legal hold applies.',
 	'usr.error.forbidden': 'You do not have permission to do this.',
 	'usr.error.notFound': 'The user could not be found.',
-	'usr.error.generic': 'The action could not be completed. Please try again.'
+	'usr.error.generic': 'The action could not be completed. Please try again.',
+	'usr.d.edit.schemaFailed': 'Could not load the attribute schema. Please try again.',
+	'usr.d.edit.invalidValue': 'Enter a value that meets the schema constraints.',
+	'usr.d.edit.required': 'This field is required.',
+	'usr.d.edit.true': 'Yes',
+	'usr.d.edit.false': 'No',
+	'usr.d.edit.addValue': 'Add a value',
+	'usr.d.edit.removeValue': 'Remove value {index} of {name}',
+	'usr.d.edit.noFields': 'No editable attribute schema is configured.',
+	'usr.d.edit.emailNotice':
+		'A changed email address starts unverified. Replacing an existing address also ends its sign-in sessions.'
 };
