@@ -39,6 +39,8 @@ import {
   findRenamedOutputAttributes,
   sliceOutputGraph,
   PLATFORM_MAPPING_TENANT_ID,
+  type DestinationFieldReleasePolicies,
+  type DestinationProfileConsentDescriptor,
   type DestinationProfileConsentField,
 } from '@authrim/ar-lib-core';
 import {
@@ -237,6 +239,22 @@ function bindingGraphs(binding: unknown): unknown[][] {
   return graphs;
 }
 
+/**
+ * The release policy of an SP the federation resolves at sign-in (`aggregateImport.runtimeResolved`).
+ * Such an SP names only its mapping set (buildFederationRuntimeConfig): nobody set a policy for
+ * it, and with none the runtime adds no destination entry, so every mapped attribute would be
+ * dropped. Its policy is its Destination Profile's own: each field required or optional as the
+ * profile says, the default the console gives an SP it binds itself. A stored provider, even one
+ * made from the federation, keeps the policy the Admin API checked for it.
+ */
+export function federationReleasePolicy(
+  fields: readonly Pick<DestinationProfileConsentField, 'key' | 'required'>[]
+): DestinationFieldReleasePolicies {
+  return Object.fromEntries(
+    fields.map((field) => [field.key, field.required ? 'required' : 'optional'])
+  );
+}
+
 export async function resolveSAMLRuntimeIdentityMapping(
   env: Env,
   tenantId: string,
@@ -363,7 +381,20 @@ async function compileSAMLRuntimeIdentityMappingFromAdapters(input: {
     ]);
   }
 
-  const policyKeys = Object.keys(configured?.destinationFieldPolicies ?? {});
+  const destinationProfileId = binding.destinationProfileId;
+  let descriptor: DestinationProfileConsentDescriptor | null | undefined;
+  const loadDescriptor = async () =>
+    (descriptor ??= await loadDestinationProfileConsentDescriptor(
+      adapter,
+      ownerTenantId,
+      destinationProfileId
+    ));
+  let fieldPolicies = configured?.destinationFieldPolicies;
+  if (!fieldPolicies && spConfig.aggregateImport?.runtimeResolved) {
+    const profile = await loadDescriptor();
+    if (profile) fieldPolicies = federationReleasePolicy(profile.fields);
+  }
+  const policyKeys = Object.keys(fieldPolicies ?? {});
   let catalog = binding.catalog;
   if (isVirtualCanonicalCatalogVersion(catalog.identity?.id ?? '')) {
     // The tenant's own fields: where the control plane compiled the snapshot's catalog from.
@@ -377,11 +408,7 @@ async function compileSAMLRuntimeIdentityMappingFromAdapters(input: {
     };
   }
   if (policyKeys.length > 0) {
-    const descriptor = await loadDestinationProfileConsentDescriptor(
-      adapter,
-      ownerTenantId,
-      binding.destinationProfileId
-    );
+    await loadDescriptor();
     const nameIdFields = nameIdGraph.graphRules?.map((rule) => rule.targetRef.path) ?? [];
     const nameIdProfile =
       nameIdFields.length > 0
@@ -430,7 +457,7 @@ async function compileSAMLRuntimeIdentityMappingFromAdapters(input: {
     fieldMappingSet: binding.fieldMappingSet,
     destinationNamespace,
     attributeDescriptors: configured?.attributeDescriptors,
-    destinationFieldPolicies: configured?.destinationFieldPolicies,
+    destinationFieldPolicies: fieldPolicies,
     fieldMappingSetId: binding.fieldMappingSetId,
     fieldMappingVersionId: binding.fieldMappingVersionId,
     sourceProfileId: configured?.sourceProfileId ?? binding.sourceProfileId,

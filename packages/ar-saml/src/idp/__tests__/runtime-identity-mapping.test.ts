@@ -62,7 +62,12 @@ import {
   RELEASE_APPROVE_REQUIRED,
 } from '@authrim/ar-lib-core';
 import { NAMEID_FORMATS } from '../../common/constants';
-import { applySAMLReleaseApproval, type SAMLAttributeRelease } from '../release-items';
+import {
+  applySAMLReleaseApproval,
+  samlAttributeItemKey,
+  samlNameIdItemKey,
+  type SAMLAttributeRelease,
+} from '../release-items';
 import {
   buildSAMLAttributesForSPWithDiagnostics,
   resolveSAMLIdentityMappingFieldMappingBinding,
@@ -577,6 +582,93 @@ describe('the identity mapping of an SP in a deployed tenant', () => {
     const mapping = await resolve(spConfig as never);
     expect(queryOne).not.toHaveBeenCalled();
     expect(mapping?.catalog?.entries).toEqual(seededCanonicalEntries());
+  });
+
+  describe('an SP the federation resolves at sign-in (a mapping set, no release policy)', () => {
+    const federationSpConfig = () => {
+      const spConfig = productionSpConfig(
+        {},
+        {
+          aggregateImport: {
+            aggregateEntityId: PRODUCTION_SP_ENTITY_ID,
+            federationTrustProfileId: 'federation_trust_source_00000000',
+            verification: { status: 'verified', policy: 'strict' },
+            runtimeResolved: true,
+          },
+        }
+      ) as { identityMapping: Record<string, unknown> };
+      delete spConfig.identityMapping.destinationFieldPolicies;
+      return spConfig;
+    };
+
+    it('takes the profile’s own fields as its policy (a SAML profile requires none: all optional)', async () => {
+      const mapping = await resolve(federationSpConfig() as never);
+      expect(mapping?.destinationFieldPolicies).toEqual({
+        [OID_MAIL]: 'optional',
+        [OID_SURNAME]: 'optional',
+        [OID_EDU_PERSON_ASSURANCE]: 'optional',
+        [OID_ENTITLEMENT]: 'optional',
+      });
+      expect(
+        destinationEntries(mapping)
+          .map((entry) => entry.path)
+          .sort()
+      ).toEqual([OID_MAIL, OID_SURNAME, OID_EDU_PERSON_ASSURANCE, OID_ENTITLEMENT].sort());
+    });
+
+    it('offers mail as an optional item, which an SP without a policy would drop: required-only approval sends nothing, choosing it sends it', async () => {
+      const released = await release(federationSpConfig() as never);
+      expect(released.map((attribute) => attribute.name)).toContain(OID_MAIL);
+      expect(lastRelease?.required).toEqual(new Set());
+      const offered: SAMLAttributeRelease = {
+        attributes: released as SAMLAttributeRelease['attributes'],
+        required: new Set<string>(),
+        labels: lastRelease?.labels ?? new Map<string, string>(),
+        deferred: new Set<string>(),
+        withheldScopedValues: [],
+        optionalMissingAttributes: [],
+      };
+      const requiredOnly = applySAMLReleaseApproval(
+        offered,
+        [RELEASE_APPROVE_REQUIRED],
+        EMAIL_FORMAT
+      );
+      expect(requiredOnly).toEqual({ ok: true, attributes: [] });
+      const chosen = applySAMLReleaseApproval(
+        offered,
+        [samlNameIdItemKey(EMAIL_FORMAT), samlAttributeItemKey({ name: OID_MAIL })],
+        EMAIL_FORMAT
+      );
+      expect(chosen.ok && chosen.attributes.map((attribute) => attribute.name)).toEqual([OID_MAIL]);
+    });
+
+    it('gives nothing to a stored provider made from the federation (no mark), as before', async () => {
+      const spConfig = federationSpConfig() as unknown as {
+        aggregateImport: Record<string, unknown>;
+      };
+      delete spConfig.aggregateImport.runtimeResolved;
+      const mapping = await resolve(spConfig as never);
+      expect(mapping?.destinationFieldPolicies).toBeUndefined();
+      expect(mapping?.catalog?.entries).toEqual(seededCanonicalEntries());
+    });
+
+    it('keeps a policy the SP carries, so a materialized SP is not changed', async () => {
+      const spConfig = productionSpConfig(
+        { [OID_MAIL]: 'hidden' },
+        {
+          aggregateImport: { aggregateEntityId: PRODUCTION_SP_ENTITY_ID },
+        }
+      );
+      const mapping = await resolve(spConfig as never);
+      expect(mapping?.destinationFieldPolicies).toEqual({ [OID_MAIL]: 'hidden' });
+    });
+
+    it('still adds nothing when the profile cannot be read', async () => {
+      mocks.admin = { ...productionAdminAdapter(), queryOne: async () => null };
+      const mapping = await resolve(federationSpConfig() as never);
+      expect(mapping?.destinationFieldPolicies).toBeUndefined();
+      expect(destinationEntries(mapping)).toEqual([]);
+    });
   });
 
   it('adds nothing when the destination profile cannot be read, leaving the release to fail as before', async () => {

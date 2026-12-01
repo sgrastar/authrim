@@ -4026,6 +4026,40 @@ describe('SAML trust changes need a step-up', () => {
     expect(saved).toMatchObject({ trustApproval: { state: 'approved' } });
   });
 
+  it('drops the sign-in-time federation mark from a config it stores', async () => {
+    const adapter = mocks.adapter;
+    if (!adapter) throw new Error('Missing adapter');
+    adapter.queryOne.mockResolvedValue(
+      providerRow({
+        enabled: 0,
+        config_json: JSON.stringify({ ...spConfig, trustApproval: { state: 'draft' } }),
+      })
+    );
+    const aggregateImport = {
+      aggregateEntityId: spConfig.entityId,
+      federationTrustProfileId: 'federation_trust_source_1',
+      verification: { status: 'verified', policy: 'strict' },
+      importedAt: 1,
+    };
+    for (const mark of [true, false, null]) {
+      adapter.execute.mockClear();
+      const response = await handleUpdateProvider(
+        context({
+          body: {
+            expectedUpdatedAt: updatedAt,
+            config: { aggregateImport: { ...aggregateImport, runtimeResolved: mark } },
+          },
+        })
+      );
+      expect(response.status).toBe(200);
+      const params: unknown = adapter.execute.mock.calls[0]?.[1];
+      if (!Array.isArray(params)) throw new Error('Missing saved provider');
+      const saved = JSON.parse(String(params[1])) as { aggregateImport?: Record<string, unknown> };
+      expect(saved.aggregateImport).toEqual(aggregateImport);
+      expect(saved.aggregateImport).not.toHaveProperty('runtimeResolved');
+    }
+  });
+
   it('requires L1 before disabling and allows a rename with unchanged config at L0', async () => {
     const adapter = mocks.adapter;
     if (!adapter) throw new Error('Missing adapter');
