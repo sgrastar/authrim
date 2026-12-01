@@ -621,7 +621,7 @@ describe('the identity mapping of an SP in a deployed tenant', () => {
       expect(released.map((attribute) => attribute.name)).toContain(OID_MAIL);
       expect(lastRelease?.required).toEqual(new Set());
       const offered: SAMLAttributeRelease = {
-        attributes: released as SAMLAttributeRelease['attributes'],
+        attributes: released,
         required: new Set<string>(),
         labels: lastRelease?.labels ?? new Map<string, string>(),
         deferred: new Set<string>(),
@@ -659,7 +659,7 @@ describe('the identity mapping of an SP in a deployed tenant', () => {
           aggregateImport: { aggregateEntityId: PRODUCTION_SP_ENTITY_ID },
         }
       );
-      const mapping = await resolve(spConfig as never);
+      const mapping = await resolve(spConfig);
       expect(mapping?.destinationFieldPolicies).toEqual({ [OID_MAIL]: 'hidden' });
     });
 
