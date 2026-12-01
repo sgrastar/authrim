@@ -14,7 +14,7 @@ overrides:
   'postcss': '>=8.5.18'
   'browserslist': '>=4.28.7'
   'ip-address': '>=10.7.4'
-  'ws': '>=8.21.0'
+  'ws': '>=8.23.0'
   'uuid': '>=11.1.1'
   'lodash': '>=4.18.0'
   'lodash-es': '>=4.18.0'
@@ -78,6 +78,12 @@ auditConfig:
     # evaluates glob patterns from its own configuration. Review by 2026-12-01 or when those
     # consumers accept minimatch 11.
     - GHSA-g3hv-75wg-m249
+    # minimatch >=7.4.0 <=11.0.7 (minimatch.escape() output matches more than the literal,
+    # GHSA-c859-jr93-m5j4): same situation as above. The fixed line is 11.0.8+, the only reach is
+    # dev tooling (@stryker-mutator/core > minimatch 10, and the 3.x line under eslint), nothing
+    # in production (`pnpm why minimatch --prod` is empty), and that tooling never escapes
+    # untrusted input. Review together with GHSA-g3hv-75wg-m249.
+    - GHSA-c859-jr93-m5j4
     # Temporary risk acceptance, not a vulnerability fix. All published picomatch
     # releases through 4.0.7 are affected; no fixed release is published.
     # agents is a production-classified dependency. The observed path is build
