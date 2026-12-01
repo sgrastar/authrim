@@ -510,6 +510,12 @@ function writableSAMLProviderConfig<T extends NonNullable<SAMLProviderUpdateRequ
   delete writable.metadataHash;
   delete writable.metadataCriticalFields;
   delete writable.metadataRefreshStatus;
+  // A sign-in-time mark (resolveFederationRuntimeConfig), never a stored one: a stored provider
+  // that carried it would be given the federation's release policy in place of its own.
+  if (writable.aggregateImport && 'runtimeResolved' in writable.aggregateImport) {
+    const { runtimeResolved: _mark, ...aggregateImport } = writable.aggregateImport;
+    writable.aggregateImport = aggregateImport;
+  }
   return writable;
 }
 
@@ -6226,7 +6232,11 @@ async function resolveFederationRuntimeConfig(
     return null;
   }
   try {
-    return await buildFederationRuntimeConfig(highest[0], entityId, role);
+    const config = await buildFederationRuntimeConfig(highest[0], entityId, role);
+    // Resolved for this sign-in only: the mark is what tells it from a stored provider.
+    return config?.aggregateImport
+      ? { ...config, aggregateImport: { ...config.aggregateImport, runtimeResolved: true } }
+      : config;
   } catch (error) {
     createLogger()
       .module('SAML')

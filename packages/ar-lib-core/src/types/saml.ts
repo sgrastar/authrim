@@ -424,6 +424,12 @@ export interface SAMLMetadataAggregateImportSnapshot {
   federationTrustProfileId?: string;
   verification: SAMLMetadataVerificationSummary;
   importedAt: number;
+  /**
+   * Set only on a configuration the federation resolves at sign-in, never on a stored provider
+   * (a materialized one is built the same way but saved without it). The SAML runtime gives such
+   * an SP the release policy of its Destination Profile, since nobody could set one for it.
+   */
+  runtimeResolved?: true;
 }
 
 export interface SAMLErrorResponseOverride {
