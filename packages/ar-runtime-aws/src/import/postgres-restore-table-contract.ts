@@ -85,6 +85,7 @@ export const POSTGRES_RESTORE_TABLE_CONTRACTS: readonly PostgresRestoreTableCont
       'userinfo_signed_response_alg',
       'post_logout_redirect_uris',
       'allowed_redirect_origins',
+      'webauthn_related_origins',
       'backchannel_logout_uri',
       'backchannel_logout_session_required',
       'frontchannel_logout_uri',

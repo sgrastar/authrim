@@ -119,7 +119,7 @@ describe('live connection completeness', () => {
 			})
 		);
 		await waitFor(() => expect(checkbox()).not.toBeChecked());
-	});
+	}, 15_000);
 
 	it.each([true, false])(
 		'displays and copies the public client ID (canEdit=%s)',

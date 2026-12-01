@@ -403,6 +403,36 @@ run(
   }
 );
 
+run.each([false, true])(
+  'restores Related Origin Requests configuration with legacy=%s',
+  async (legacy) => {
+    await withFamilyDatabase('core', async (connectionString, client) => {
+      const oauthClient = { ...loginUiRow() };
+      const origins = '["https://rp.example.test"]';
+      if (legacy) delete oauthClient.webauthn_related_origins;
+      else oauthClient.webauthn_related_origins = ['text', origins];
+      const targetId = randomUUID();
+      const receipt = await restoreVerifiedPostgresFamily({
+        backup: backup('core', {
+          'core.tenants': [tenantRow()],
+          'core.oauth_clients': [oauthClient],
+        }),
+        family: 'core',
+        tenantId: 'tenant-a',
+        targetId,
+        connectionString,
+      });
+      const restored = await client.query<{ webauthn_related_origins: string | null }>(
+        "SELECT webauthn_related_origins FROM oauth_clients WHERE client_id='login-ui'"
+      );
+      expect(restored.rows[0].webauthn_related_origins).toBe(legacy ? null : origins);
+      expect(await verifyPostgresFamilyStagingRows({ connectionString, targetId })).toEqual(
+        receipt
+      );
+    });
+  }
+);
+
 run('rolls back all Core rows and journal on cross-tenant source data', async () => {
   await withFamilyDatabase('core', async (connectionString, client) => {
     const source = backup('core', {

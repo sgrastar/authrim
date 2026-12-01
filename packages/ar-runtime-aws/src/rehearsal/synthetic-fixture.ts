@@ -356,8 +356,11 @@ export async function seedSource(
   );
   await core.query(
     `INSERT INTO oauth_clients
-      (tenant_id,client_id,client_name,redirect_uris,grant_types,response_types,application_type,allowed_channels,created_at,updated_at)
-     VALUES ($1,$2,'Login UI','[]','["authorization_code"]','["code"]','web','["browser"]',$3,$3)`,
+      (tenant_id,client_id,client_name,redirect_uris,grant_types,response_types,application_type,allowed_channels,
+       description,is_trusted,token_endpoint_auth_method,browser_public_client_mode,created_at,updated_at)
+     VALUES ($1,$2,'Login UI','[]','["authorization_code"]','["code"]','web','["browser"]',
+       'System-managed public OAuth client used by the built-in Authrim Login UI.',
+       1,'none','cookie_fallback',$3,$3)`,
     [TENANT, profile.externalLogin?.clientId ?? 'login-ui', NOW]
   );
   await core.query(

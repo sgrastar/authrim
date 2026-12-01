@@ -66,6 +66,15 @@ export function metadataHttpFixture(kind: SamlProviderKind = 'saml_sp') {
 		const path = String(url);
 		const body: unknown = init.body ? JSON.parse(String(init.body)) : {};
 		if (!object(body)) throw new Error('Expected object request');
+		if (path.endsWith('/me/step-up/requirements'))
+			return Response.json({
+				tenant_id: 'demo',
+				enforced: true,
+				evidence_window_seconds: 300,
+				evidence: { passkey_fresh_until: null, second_factor_fresh_until: null },
+				second_factor_registered: true,
+				operations: {}
+			});
 		if (
 			kind === 'saml_idp' &&
 			path.endsWith('/identity-mapping/inbound/idp/portal') &&

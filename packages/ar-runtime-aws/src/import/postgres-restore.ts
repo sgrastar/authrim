@@ -350,6 +350,15 @@ function sourceRow(rowJson: string, spec: PostgresRestoreTableContract, tenantId
   // Backups from before grant tiers use the same default as an in-place upgrade.
   if (spec.table === 'roles' && row && typeof row === 'object' && !('grant_tier' in row))
     row = { ...row, grant_tier: ['integer', '1'] };
+  // A pre-ROR backup keeps Related Origin Requests disabled, as migration 023 does.
+  if (
+    spec.table === 'oauth_clients' &&
+    row &&
+    typeof row === 'object' &&
+    !Array.isArray(row) &&
+    !('webauthn_related_origins' in row)
+  )
+    row = { ...row, webauthn_related_origins: ['null', null] };
   if (
     !row ||
     Array.isArray(row) ||

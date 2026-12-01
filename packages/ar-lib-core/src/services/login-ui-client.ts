@@ -9,7 +9,7 @@ export async function isManagedLoginUiClient(
   const clients = await db.query<{ client_id: string }>(
     `SELECT client_id FROM oauth_clients
       WHERE tenant_id = ? AND client_name = ? AND description = ?
-        AND is_trusted = TRUE AND token_endpoint_auth_method = 'none'
+        AND is_trusted = 1 AND token_endpoint_auth_method = 'none'
         AND browser_public_client_mode = 'cookie_fallback'
       LIMIT 2`,
     [

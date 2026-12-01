@@ -712,7 +712,8 @@
 		await userEvent.click(await canvas.findByRole('button', { name: t('cm.saveBind') }));
 		// The choice lands in the federation's form, which is saved with the page.
 		await canvas.findByText(t('cm.saved'));
-		await userEvent.click(canvas.getByRole('button', { name: t('common.save') }));
+		const pageSaveBar = canvas.getByRole('region', { name: t('common.unsaved') });
+		await userEvent.click(within(pageSaveBar).getByRole('button', { name: t('common.save') }));
 		await waitFor(() => expect(mappingPage.client.calls.updated).toHaveLength(1));
 		await expect(mappingPage.client.calls.updated[0].input).toMatchObject({
 			payload: { runtimeResolution: { roles: ['saml_sp'], spFieldMappingSetId: 'set-shared' } }
