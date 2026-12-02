@@ -13,9 +13,13 @@ type ReadBusy = () => boolean;
 
 const IDLE: ReadBusy = () => false;
 
-/** Makes everything rendered below busy while `read()` is true. Call during component init. */
-export function provideBusy(read: ReadBusy): void {
-	const outer = getContext<ReadBusy | undefined>(BUSY);
+/**
+ * Makes everything rendered below busy while `read()` is true. Call during component init.
+ * `isolate` makes this scope decide alone, ignoring the scopes around it: for the one control
+ * that must stay usable inside an area shown read-only (a tick on a mapping only looked at).
+ */
+export function provideBusy(read: ReadBusy, options: { isolate?: boolean } = {}): void {
+	const outer = options.isolate ? undefined : getContext<ReadBusy | undefined>(BUSY);
 	setContext<ReadBusy>(BUSY, outer ? () => read() || outer() : read);
 }
 

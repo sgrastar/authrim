@@ -598,6 +598,8 @@ export const jaServiceFlows = {
 	'sf.fed.role.idpDesc': 'Authrim の利用者が、フェデレーションの機関でサインインできます。',
 	'sf.fed.mappingSet.sp': 'マッピング（SP ロール）',
 	'sf.fed.mappingSet.idp': 'マッピング（IdP ロール）',
+	'sf.fed.required.hint':
+		'必須にチェックした属性は、このフェデレーションの全サービスに必ず提供されます（同意画面で外せません）。値を持たない人はそのサービスにサインインできなくなります。',
 	'sf.fed.mappingSet.failed': 'マッピングを読み込めませんでした。',
 	'sf.fed.idpSelection.label': '機関の選び方',
 	'sf.fed.idpSelection.authrim': 'Authrim の検索画面',

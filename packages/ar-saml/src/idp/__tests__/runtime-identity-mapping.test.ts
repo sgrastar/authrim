@@ -644,6 +644,33 @@ describe('the identity mapping of an SP in a deployed tenant', () => {
       expect(chosen.ok && chosen.attributes.map((attribute) => attribute.name)).toEqual([OID_MAIL]);
     });
 
+    it('releases the attributes the federation requires as required, and ignores names the profile lacks', async () => {
+      const spConfig = federationSpConfig();
+      spConfig.identityMapping.federationRequiredAttributes = [OID_MAIL, 'urn:oid:not-in-profile'];
+      const mapping = await resolve(spConfig as never);
+      expect(mapping?.destinationFieldPolicies).toEqual({
+        [OID_MAIL]: 'required',
+        [OID_SURNAME]: 'optional',
+        [OID_EDU_PERSON_ASSURANCE]: 'optional',
+        [OID_ENTITLEMENT]: 'optional',
+      });
+      const released = await release(spConfig as never);
+      expect(released.map((attribute) => attribute.name)).toContain(OID_MAIL);
+      expect(lastRelease?.required.has(OID_MAIL)).toBe(true);
+      expect(lastRelease?.required.has(OID_SURNAME)).toBe(false);
+    });
+
+    it('ignores federation-required names on a stored provider (no mark)', async () => {
+      const spConfig = federationSpConfig() as unknown as {
+        aggregateImport: Record<string, unknown>;
+        identityMapping: Record<string, unknown>;
+      };
+      delete spConfig.aggregateImport.runtimeResolved;
+      spConfig.identityMapping.federationRequiredAttributes = [OID_MAIL];
+      const mapping = await resolve(spConfig as never);
+      expect(mapping?.destinationFieldPolicies).toBeUndefined();
+    });
+
     it('gives nothing to a stored provider made from the federation (no mark), as before', async () => {
       const spConfig = federationSpConfig() as unknown as {
         aggregateImport: Record<string, unknown>;

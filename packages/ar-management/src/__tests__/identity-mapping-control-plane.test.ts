@@ -6093,6 +6093,93 @@ describe('federation trust source exceptions, IdP selection and inventory reads'
     );
   });
 
+  it('validates the federation-wide required attributes (spRelease)', async () => {
+    const repository = new IdentityMappingControlPlaneRepository(createAdapter({}), () => 1000);
+    const attempt = (protocolPayload: Record<string, unknown>) =>
+      repository.createFederationTrustSource('tenant_a', { ...baseInput, protocolPayload });
+
+    await expect(attempt({ ...basePayload, spRelease: [] })).rejects.toMatchObject({
+      status: 400,
+    });
+    await expect(
+      attempt({ ...basePayload, spRelease: { requiredAttributes: 'urn:oid:1' } })
+    ).rejects.toMatchObject({ status: 400 });
+    await expect(
+      attempt({ ...basePayload, spRelease: { requiredAttributes: ['urn:oid:1', 7] } })
+    ).rejects.toMatchObject({ status: 400 });
+    await expect(
+      attempt({ ...basePayload, spRelease: { requiredAttributes: ['urn:oid:1', ' urn:oid:1 '] } })
+    ).rejects.toMatchObject({ status: 400 });
+    await expect(
+      attempt({ ...basePayload, spRelease: { requiredAttributes: ['urn:oid:1', '  '] } })
+    ).rejects.toMatchObject({ status: 400 });
+    await expect(
+      attempt({ ...basePayload, spRelease: { requiredAttributes: ['x'.repeat(257)] } })
+    ).rejects.toMatchObject({ status: 400 });
+    await expect(
+      attempt({
+        ...basePayload,
+        spRelease: { requiredAttributes: Array.from({ length: 65 }, (_, i) => `urn:oid:${i}`) },
+      })
+    ).rejects.toMatchObject({ status: 400 });
+    await expect(
+      attempt({ ...basePayload, spRelease: { requiredAttributes: ['urn:oid:1', 'urn:oid:2'] } })
+    ).resolves.toBeDefined();
+  });
+
+  it('stores spRelease trimmed, with its other keys, outside the trust context', async () => {
+    const adapter = createAdapter({});
+    const repository = new IdentityMappingControlPlaneRepository(adapter, () => 1000);
+    const plain = await repository.createFederationTrustSource('tenant_a', {
+      ...baseInput,
+      protocolPayload: basePayload,
+    });
+    const withRelease = await repository.createFederationTrustSource('tenant_a', {
+      ...baseInput,
+      protocolPayload: {
+        ...basePayload,
+        spRelease: { requiredAttributes: [' urn:oid:2 ', 'urn:oid:1'], note: 'kept' },
+      },
+    });
+    // Same trust context: which attributes every SP must receive is not a trust anchor.
+    expect(withRelease.snapshotHash).toBe(plain.snapshotHash);
+    const inserted = adapter.executes.filter((item) =>
+      item.sql.includes('INSERT INTO federation_trust_sources')
+    );
+    const stored = JSON.parse(inserted[1]?.params[6] as string) as Record<string, unknown>;
+    expect(stored.spRelease).toEqual({
+      requiredAttributes: ['urn:oid:2', 'urn:oid:1'],
+      note: 'kept',
+    });
+    expect(stored.runtimeResolution).not.toHaveProperty('spRequiredAttributes');
+
+    // An empty list beside other keys stays (so the stored value can be written back as is).
+    const keptEmpty = await repository.createFederationTrustSource('tenant_a', {
+      ...baseInput,
+      protocolPayload: { ...basePayload, spRelease: { requiredAttributes: [], note: 'kept' } },
+    });
+    expect(keptEmpty.snapshotHash).toBe(plain.snapshotHash);
+    const storedKept = JSON.parse(
+      adapter.executes.filter((item) =>
+        item.sql.includes('INSERT INTO federation_trust_sources')
+      )[2]?.params[6] as string
+    ) as Record<string, unknown>;
+    expect(storedKept.spRelease).toEqual({ requiredAttributes: [], note: 'kept' });
+
+    // An empty list alone removes the object.
+    const emptied = await repository.createFederationTrustSource('tenant_a', {
+      ...baseInput,
+      protocolPayload: { ...basePayload, spRelease: { requiredAttributes: [] } },
+    });
+    expect(emptied.snapshotHash).toBe(plain.snapshotHash);
+    const storedEmpty = JSON.parse(
+      adapter.executes.filter((item) =>
+        item.sql.includes('INSERT INTO federation_trust_sources')
+      )[3]?.params[6] as string
+    ) as Record<string, unknown>;
+    expect(storedEmpty).not.toHaveProperty('spRelease');
+  });
+
   it('stores exceptions trimmed and de-duplicated, outside the trust context', async () => {
     const adapter = createAdapter({});
     const repository = new IdentityMappingControlPlaneRepository(adapter, () => 1000);

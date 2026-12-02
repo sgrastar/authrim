@@ -314,9 +314,19 @@ function normalizeSAMLIdPJitLinkingPolicyConfig(
   if (options.requireIdentityMapping !== false && !config.identityMapping?.fieldMappingSetId) {
     return { field: 'identityMapping.fieldMappingSetId' };
   }
+  // A sign-in-time value of a federation-resolved SP: never stored, on an IdP least of all.
+  const identityMapping =
+    config.identityMapping &&
+    typeof config.identityMapping === 'object' &&
+    !Array.isArray(config.identityMapping)
+      ? (({ federationRequiredAttributes: _federationRequired, ...kept }) => kept)(
+          config.identityMapping
+        )
+      : config.identityMapping;
 
   return {
     ...config,
+    ...(identityMapping !== undefined ? { identityMapping } : {}),
     jitEmailLinkingPolicy: policy,
     allowSyntheticEmailFallback: config.allowSyntheticEmailFallback === true,
     metadataRefreshPolicy: normalizeSAMLMetadataRefreshPolicy(
@@ -394,8 +404,12 @@ function normalizeSAMLSPConfigFields(
   }
   const normalizedIdentityMapping = config.identityMapping
     ? (() => {
-        const { destinationProfileId: _legacyDestinationProfileId, ...identityMapping } =
-          config.identityMapping;
+        // federationRequiredAttributes is a sign-in-time value of a federation-resolved SP.
+        const {
+          destinationProfileId: _legacyDestinationProfileId,
+          federationRequiredAttributes: _federationRequired,
+          ...identityMapping
+        } = config.identityMapping;
         return {
           ...identityMapping,
           ...(destinationFieldPolicies ? { destinationFieldPolicies } : {}),
@@ -516,6 +530,17 @@ function writableSAMLProviderConfig<T extends NonNullable<SAMLProviderUpdateRequ
   if (writable.aggregateImport && 'runtimeResolved' in writable.aggregateImport) {
     const { runtimeResolved: _mark, ...aggregateImport } = writable.aggregateImport;
     writable.aggregateImport = aggregateImport;
+  }
+  const identityMapping = (writable as { identityMapping?: unknown }).identityMapping;
+  if (
+    identityMapping &&
+    typeof identityMapping === 'object' &&
+    !Array.isArray(identityMapping) &&
+    'federationRequiredAttributes' in identityMapping
+  ) {
+    const { federationRequiredAttributes: _federationRequired, ...rest } =
+      identityMapping as Record<string, unknown>;
+    (writable as { identityMapping?: Record<string, unknown> }).identityMapping = rest;
   }
   return writable;
 }
@@ -6318,10 +6343,20 @@ async function buildFederationRuntimeConfig(
         : {}),
     };
   } else {
+    const requiredAttributes = candidate.policy.spRequiredAttributes;
     let spConfig: SAMLSPConfig = {
       ...(config as SAMLSPConfig),
       ...(candidate.policy.spFieldMappingSetId
-        ? { identityMapping: { fieldMappingSetId: candidate.policy.spFieldMappingSetId } }
+        ? {
+            identityMapping: {
+              fieldMappingSetId: candidate.policy.spFieldMappingSetId,
+              // Sign-in time only: a stored provider drops it (writableSAMLProviderConfig,
+              // normalizeSAMLSPConfigFields).
+              ...(requiredAttributes?.length
+                ? { federationRequiredAttributes: requiredAttributes }
+                : {}),
+            },
+          }
         : {}),
     };
     if (candidate.attributePresetId) {

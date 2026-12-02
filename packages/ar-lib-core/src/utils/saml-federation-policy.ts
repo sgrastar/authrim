@@ -77,6 +77,32 @@ export function parseFederationExceptions(
   return { excludedEntityIds: [...seen] };
 }
 
+export const SAML_FEDERATION_MAX_SP_REQUIRED_ATTRIBUTES = 64;
+export const SAML_FEDERATION_MAX_SP_REQUIRED_ATTRIBUTE_LENGTH = 256;
+
+/**
+ * The federation-wide required SP attributes of a payload (`spRelease.requiredAttributes`),
+ * normalised like the exception list: trimmed, de-duplicated, capped; unreadable entries dropped.
+ */
+export function parseFederationSpRelease(
+  payload: Record<string, unknown> | string | null | undefined
+): { requiredAttributes: string[] } {
+  const record = typeof payload === 'string' ? parsePayload(payload) : (payload ?? null);
+  const spRelease = record?.spRelease;
+  if (!isRecord(spRelease) || !Array.isArray(spRelease.requiredAttributes)) {
+    return { requiredAttributes: [] };
+  }
+  const seen = new Set<string>();
+  for (const item of spRelease.requiredAttributes) {
+    if (typeof item !== 'string') continue;
+    const name = item.trim();
+    if (!name || name.length > SAML_FEDERATION_MAX_SP_REQUIRED_ATTRIBUTE_LENGTH) continue;
+    seen.add(name);
+    if (seen.size >= SAML_FEDERATION_MAX_SP_REQUIRED_ATTRIBUTES) break;
+  }
+  return { requiredAttributes: [...seen] };
+}
+
 export function isFederationEntityExcluded(
   policy: Pick<SAMLFederationRuntimeResolutionPolicy, 'excludedEntityIds'>,
   entityId: string
@@ -178,6 +204,7 @@ export function parseFederationRuntimeResolutionPolicy(
     return null;
   }
   const { excludedEntityIds } = parseFederationExceptions(payload);
+  const { requiredAttributes: spRequiredAttributes } = parseFederationSpRelease(payload);
   return {
     mode,
     roles,
@@ -202,6 +229,7 @@ export function parseFederationRuntimeResolutionPolicy(
       : {}),
     ...(entityCategoryPolicy ? { entityCategoryPolicy } : {}),
     ...(excludedEntityIds.length > 0 ? { excludedEntityIds } : {}),
+    ...(spRequiredAttributes.length > 0 ? { spRequiredAttributes } : {}),
   };
 }
 

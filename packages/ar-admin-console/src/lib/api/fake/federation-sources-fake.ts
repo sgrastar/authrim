@@ -117,6 +117,7 @@ function source(
 		priority: null,
 		polling: { mode: 'automatic', intervalSeconds: 6 * 60 * 60 },
 		excludedEntityIds: excluded,
+		spRequiredAttributes: [],
 		registrationAuthorities: [],
 		idpSelection: { mode: 'authrim_search', discoveryServiceUrl: '' },
 		payload: {},
@@ -149,6 +150,7 @@ export const MOCK_FEDERATION_SOURCES: readonly FederationSource[] = [
 	source('test-federation', 'Test federation', {
 		roles: ['saml_idp', 'saml_sp'],
 		idpMappingSetId: 'map-tenant-default',
+		spRequiredAttributes: ['urn:oid:0.9.2342.19200300.100.1.3'],
 		excludedEntityIds: [
 			'https://sp.excluded-1.example/shibboleth',
 			'https://sp.excluded-2.example/shibboleth',
@@ -353,6 +355,7 @@ export function createFakeFederationSources(
 				polling: { mode: 'automatic', intervalSeconds: 6 * 60 * 60 },
 				registrationAuthorities: [],
 				excludedEntityIds: [],
+				spRequiredAttributes: [],
 				idpSelection: { mode: 'authrim_search', discoveryServiceUrl: '' },
 				payload: clone(payload),
 				status: null,
@@ -370,6 +373,7 @@ export function createFakeFederationSources(
 			const payload = input.payload;
 			const resolution = (payload.runtimeResolution ?? {}) as Record<string, unknown>;
 			const exceptions = (payload.exceptions ?? {}) as { excludedEntityIds?: string[] };
+			const spRelease = (payload.spRelease ?? {}) as { requiredAttributes?: string[] };
 			const selection = (payload.idpSelection ?? {}) as {
 				mode?: 'authrim_search' | 'external_ds';
 				discoveryServiceUrl?: string;
@@ -392,6 +396,9 @@ export function createFakeFederationSources(
 					? (resolution.registrationAuthorities as string[])
 					: [],
 				excludedEntityIds: exceptions.excludedEntityIds ?? [],
+				spRequiredAttributes: Array.isArray(spRelease.requiredAttributes)
+					? [...new Set(spRelease.requiredAttributes)]
+					: [],
 				idpSelection: {
 					mode: selection.mode ?? 'authrim_search',
 					discoveryServiceUrl: selection.discoveryServiceUrl ?? ''
