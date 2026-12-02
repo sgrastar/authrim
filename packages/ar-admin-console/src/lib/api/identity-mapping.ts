@@ -566,6 +566,8 @@ import { ApiError, errorFromResponse, isReleasePause } from './api-error';
 export interface IdentityMappingClient {
 	restoreLevel(tenantId: string, entryId: string, expectedVersion: string): Promise<void>;
 	sets(tenantId: string): Promise<{ sets: MappingSetSummary[] }>;
+	/** existing: GET /api/admin/identity-mapping/usage?set_id= — what names the set now. */
+	usage(tenantId: string, setId: string): Promise<MappingSetUsage>;
 	setContent(tenantId: string, setId: string): Promise<MappingSetDetail>;
 	createSet(
 		tenantId: string,
@@ -781,6 +783,8 @@ export function httpIdentityMapping(): IdentityMappingClient {
 	return {
 		restoreLevel: restoreIdentityMappingLevel,
 		sets: (tenantId) => get(tenantId, `${mappingBase}/sets`),
+		usage: (tenantId, setId) =>
+			get(tenantId, `${mappingBase}/usage?set_id=${encodeURIComponent(setId)}`),
 		async setContent(tenantId, setId) {
 			const response = await adminFetch(setPath(setId), { tenantId });
 			const detail = await readMappingJson<Omit<MappingSetDetail, 'etag'>>(response);

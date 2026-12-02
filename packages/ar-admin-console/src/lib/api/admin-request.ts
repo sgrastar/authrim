@@ -20,7 +20,7 @@ function shouldAttachIdempotencyKey(method?: string): boolean {
 	return !IDEMPOTENT_METHODS.has((method ?? 'GET').toUpperCase());
 }
 
-function createIdempotencyKey(): string {
+export function createIdempotencyKey(): string {
 	if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
 		return crypto.randomUUID();
 	}
