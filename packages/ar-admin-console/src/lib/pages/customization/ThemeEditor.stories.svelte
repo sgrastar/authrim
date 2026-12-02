@@ -119,7 +119,9 @@
 				'screen_default_registration',
 				'screen_default_login',
 				'screen_login_copy',
-				'screen_profile_copy'
+				'screen_profile_copy',
+				// The information-release consent is always offered last: it has no saved screen.
+				'system:release'
 			])
 		);
 		await expect(picker).toHaveValue('screen_signup');
@@ -152,7 +154,8 @@
 			expect([...(picker as HTMLSelectElement).options].map((option) => option.value)).toEqual([
 				'template_registration',
 				'screen_login',
-				'screen_profile'
+				'screen_profile',
+				'system:release'
 			])
 		);
 	}}

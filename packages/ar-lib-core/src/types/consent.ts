@@ -632,7 +632,7 @@ export interface ConsentInformationReleaseItem {
   deferred?: boolean;
   /** Required by the app: approving the request releases it. Optional ones can be left out. */
   required: boolean;
-  /** Whether the user approved it last time (optional items start from this). */
+  /** Whether the user approved it last time (for the account page; the screen starts every optional item checked). */
   previously_approved?: boolean;
   /** The value released, when the app's setting shows values. */
   value?: unknown;

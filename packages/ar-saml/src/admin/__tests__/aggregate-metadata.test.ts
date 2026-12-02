@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  entityDisplayNameFromMetadata,
   AGGREGATE_METADATA_FETCH_LIMIT_BYTES,
   extractEntityDescriptorXml,
   extractEntityDescriptorXmls,
@@ -771,5 +772,81 @@ describe('SAML aggregate metadata', () => {
     await expect(fingerprintCertificateSha256('not a certificate')).rejects.toThrow(
       'Invalid trust certificate PEM'
     );
+  });
+});
+
+describe('the name an entity gives its role', () => {
+  const uiInfo = (name: string) =>
+    `<md:Extensions><mdui:UIInfo><mdui:DisplayName xml:lang="en">${name}</mdui:DisplayName></mdui:UIInfo></md:Extensions>`;
+  const entity = (spExtensions: string, idpExtensions = '', organization = '') =>
+    `<md:EntityDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata" xmlns:mdui="urn:oasis:names:tc:SAML:metadata:ui" entityID="https://sp.example.edu/shibboleth">
+      ${
+        idpExtensions
+          ? `<md:IDPSSODescriptor protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol">${idpExtensions}<md:SingleSignOnService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect" Location="https://idp.example.edu/sso"/></md:IDPSSODescriptor>`
+          : ''
+      }
+      <md:SPSSODescriptor protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol">
+        ${spExtensions}
+        <md:AssertionConsumerService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST" Location="https://sp.example.edu/Shibboleth.sso/SAML2/POST" index="1"/>
+      </md:SPSSODescriptor>
+      ${organization}
+    </md:EntityDescriptor>`;
+
+  it('is the mdui DisplayName under the role’s own descriptor, not the other role’s', () => {
+    const both = entity(uiInfo('Library portal'), uiInfo('Campus IdP'));
+    expect(entityDisplayNameFromMetadata(both, 'saml_sp')).toBe('Library portal');
+    expect(entityDisplayNameFromMetadata(both, 'saml_idp')).toBe('Campus IdP');
+  });
+
+  it('falls back to the organisation’s name, collapsed and cut to what the screens show', () => {
+    const organization =
+      '<md:Organization><md:OrganizationName xml:lang="en">Example  University\n  Library</md:OrganizationName></md:Organization>';
+    expect(entityDisplayNameFromMetadata(entity('', '', organization), 'saml_sp')).toBe(
+      'Example University Library'
+    );
+    expect(entityDisplayNameFromMetadata(entity(uiInfo('x'.repeat(250))), 'saml_sp')).toHaveLength(
+      200
+    );
+    // A cut never leaves half of a surrogate pair behind.
+    expect(entityDisplayNameFromMetadata(entity(uiInfo('x'.repeat(199) + '𠮷𠮷')), 'saml_sp')).toBe(
+      'x'.repeat(199)
+    );
+  });
+
+  it('skips a blank name and takes the next source, or the next language', () => {
+    const blankThenOrganization = entity(
+      uiInfo('   '),
+      '',
+      '<md:Organization><md:OrganizationDisplayName xml:lang="en">Example University</md:OrganizationDisplayName></md:Organization>'
+    );
+    expect(entityDisplayNameFromMetadata(blankThenOrganization, 'saml_sp')).toBe(
+      'Example University'
+    );
+    const blankEnglish = entity(
+      '<md:Extensions><mdui:UIInfo><mdui:DisplayName xml:lang="en"> </mdui:DisplayName><mdui:DisplayName xml:lang="ja">図書館ポータル</mdui:DisplayName></mdui:UIInfo></md:Extensions>'
+    );
+    expect(entityDisplayNameFromMetadata(blankEnglish, 'saml_sp')).toBe('図書館ポータル');
+    // A regional or upper-case tag still counts as its language.
+    const regional = entity(
+      '<md:Extensions><mdui:UIInfo><mdui:DisplayName xml:lang="ja">図書館ポータル</mdui:DisplayName><mdui:DisplayName xml:lang="en-US">Library portal</mdui:DisplayName></mdui:UIInfo></md:Extensions>'
+    );
+    expect(entityDisplayNameFromMetadata(regional, 'saml_sp')).toBe('Library portal');
+  });
+
+  it('takes no look-alike from another extension and no organisation nested in a role', () => {
+    const otherExtension =
+      '<md:Extensions><x:Thing xmlns:x="urn:example:x"><x:DisplayName>Not the name</x:DisplayName></x:Thing></md:Extensions>';
+    expect(entityDisplayNameFromMetadata(entity(otherExtension), 'saml_sp')).toBeUndefined();
+    const idpWithOrganization =
+      uiInfo('Campus IdP') +
+      '<md:Organization><md:OrganizationName xml:lang="en">IdP org</md:OrganizationName></md:Organization>';
+    expect(
+      entityDisplayNameFromMetadata(entity('', idpWithOrganization), 'saml_sp')
+    ).toBeUndefined();
+  });
+
+  it('is undefined when the metadata names nothing, and for text that is no entity', () => {
+    expect(entityDisplayNameFromMetadata(entity(''), 'saml_sp')).toBeUndefined();
+    expect(entityDisplayNameFromMetadata('<not-xml', 'saml_sp')).toBeUndefined();
   });
 });

@@ -266,6 +266,7 @@ describe('readLiteConsent', () => {
 		expect(view).toMatchObject({
 			challengeId: 'cc-1',
 			clientName: 'Example App',
+			entityId: null,
 			clientUri: null,
 			policyUri: 'https://rp/p',
 			scopes: ['openid', 'email']
@@ -350,22 +351,22 @@ const RELEASE = {
 const WITH_RELEASE = { ...CONSENT, information_release: RELEASE };
 
 describe('the information release of the lite consent', () => {
-	it('is read as plain text, optional items starting checked only when approved before', () => {
+	it('is read as plain text, optional items starting checked', () => {
 		const read = readLiteConsent(WITH_RELEASE)!;
 		expect(read.release?.presentationKey).toBe('pk-1');
 		expect(read.release?.items).toEqual([
-			{ name: 'email', required: true, defaultChecked: false, valueText: 'person@example.com' },
+			{ name: 'email', required: true, defaultChecked: true, valueText: 'person@example.com' },
 			{
 				name: 'phone_number',
 				required: false,
 				defaultChecked: true,
 				valueText: '+81 90 0000 0000'
 			},
-			{ name: 'birthdate', required: false, defaultChecked: false, valueText: '1815-12-10' },
+			{ name: 'birthdate', required: false, defaultChecked: true, valueText: '1815-12-10' },
 			{
 				name: 'address',
 				required: false,
-				defaultChecked: false,
+				defaultChecked: true,
 				valueText: 'locality: Tokyo; country: JP'
 			}
 		]);
@@ -462,6 +463,30 @@ describe('the information release of the lite consent', () => {
 		expect(consentPosts()[0].body).toMatchObject({
 			release_selected: ['birthdate'],
 			release_presentation_key: 'pk-1'
+		});
+	});
+
+	it('gives the form back the optional items as the person set them when the post must be sent again', async () => {
+		routes['/auth/consent'] = (_body, init) => {
+			if (init.method !== 'POST') return json(WITH_RELEASE);
+			throw new Error('ar-auth is down');
+		};
+		await view();
+		// Phone number and address unticked, date of birth left ticked.
+		await expect(
+			post('allow', { 'item:tos': 'granted', 'release:birthdate': 'granted' }).answer
+		).resolves.toMatchObject({ status: 503, data: { error: 'retry', released: ['birthdate'] } });
+	});
+
+	it('gives the form back an empty selection when every optional item was unticked', async () => {
+		routes['/auth/consent'] = (_body, init) => {
+			if (init.method !== 'POST') return json(WITH_RELEASE);
+			throw new Error('ar-auth is down');
+		};
+		await view();
+		await expect(post('allow', { 'item:tos': 'granted' }).answer).resolves.toMatchObject({
+			status: 503,
+			data: { error: 'retry', released: [] }
 		});
 	});
 
@@ -849,7 +874,7 @@ describe('the lite consent of a SAML service provider', () => {
 				kind: 'nameid',
 				label: 'urn:x',
 				required: true,
-				defaultChecked: false,
+				defaultChecked: true,
 				valueText: null
 			},
 			{
@@ -857,7 +882,7 @@ describe('the lite consent of a SAML service provider', () => {
 				kind: 'attribute',
 				label: 'Email',
 				required: false,
-				defaultChecked: false,
+				defaultChecked: true,
 				valueText: 'a@b.edu'
 			}
 		]);
