@@ -33,6 +33,14 @@ export interface NavItem {
 	 * shown as the item, in its place in the navigation. Other paths under the item are unknown.
 	 */
 	details?: boolean;
+	/**
+	 * The captioned group the item belongs to: a small caption is drawn above the first visible
+	 * item of each run of items sharing the key. Items without it follow the previous group's
+	 * items without a caption (use `spaced` to set one apart).
+	 */
+	group?: MessageKey;
+	/** A little room above the item, to set it apart from the group above (no caption). */
+	spaced?: boolean;
 }
 
 export interface NavArea {
