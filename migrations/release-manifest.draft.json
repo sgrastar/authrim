@@ -103,6 +103,10 @@
             {
               "path": "023_client_webauthn_related_origins.sql",
               "checksum": "72728135a4c8333c29c7e492800bb113c1478f5b4edd9638756cf2fc834957d8"
+            },
+            {
+              "path": "024_saml_sp_release_consent_labels.sql",
+              "checksum": "9d16377d816ef620bdbaced1ec8ce5a6b5d2f550c2c627d04704862ab2feb7cd"
             }
           ]
         },
@@ -370,6 +374,10 @@
             {
               "path": "023_client_webauthn_related_origins.sql",
               "checksum": "72728135a4c8333c29c7e492800bb113c1478f5b4edd9638756cf2fc834957d8"
+            },
+            {
+              "path": "024_saml_sp_release_consent_labels.sql",
+              "checksum": "9d16377d816ef620bdbaced1ec8ce5a6b5d2f550c2c627d04704862ab2feb7cd"
             }
           ]
         },
@@ -498,6 +506,10 @@
         {
           "path": "023_client_webauthn_related_origins.sql",
           "checksum": "72728135a4c8333c29c7e492800bb113c1478f5b4edd9638756cf2fc834957d8"
+        },
+        {
+          "path": "024_saml_sp_release_consent_labels.sql",
+          "checksum": "9d16377d816ef620bdbaced1ec8ce5a6b5d2f550c2c627d04704862ab2feb7cd"
         }
       ]
     },
@@ -791,6 +803,10 @@
         {
           "path": "023_client_webauthn_related_origins.sql",
           "checksum": "72728135a4c8333c29c7e492800bb113c1478f5b4edd9638756cf2fc834957d8"
+        },
+        {
+          "path": "024_saml_sp_release_consent_labels.sql",
+          "checksum": "9d16377d816ef620bdbaced1ec8ce5a6b5d2f550c2c627d04704862ab2feb7cd"
         }
       ]
     },

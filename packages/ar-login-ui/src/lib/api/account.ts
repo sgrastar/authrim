@@ -219,6 +219,8 @@ export type AccountSamlSpConsent = {
 		decidedAt: number;
 		/** The person refused the SP on the consent screen. */
 		refused?: boolean;
+		/** What the items were called on the consent screen (item key → label), when recorded. */
+		labels?: Record<string, string>;
 	};
 };
 

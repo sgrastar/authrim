@@ -330,6 +330,7 @@ export async function samlConsentPost(
           mode: release.ask,
           basis: 'user',
           refused: !answer.approved,
+          labels: Object.fromEntries(release.items.map((item) => [item.key, item.label])),
         },
         operationId,
         now,

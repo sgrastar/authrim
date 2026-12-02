@@ -189,6 +189,36 @@ describe('releaseItemLabel', () => {
 		expect(recordedReleaseItemLabel(en, '[not json')).toBe('[not json');
 	});
 
+	it('names a recorded SAML attribute by the label the consent screen showed, when kept', () => {
+		const en = i18nObject('en');
+		const oid = '["attribute","urn:oid:1.3.6.1.4.1.5923.1.1.1.6",null]';
+		const labels = { [oid]: 'eduPersonPrincipalName', '["attribute","mail",null]': '   ' };
+		expect(recordedReleaseItemLabel(en, oid, labels)).toBe('eduPersonPrincipalName');
+		// A blank or missing label falls back to the attribute name.
+		expect(recordedReleaseItemLabel(en, '["attribute","mail",null]', labels)).toBe('mail');
+		expect(recordedReleaseItemLabel(en, oid, null)).toBe('urn:oid:1.3.6.1.4.1.5923.1.1.1.6');
+		// The NameID is named by what it is, whatever label was kept.
+		const nameId = '["nameid","urn:oasis:names:tc:SAML:2.0:nameid-format:persistent"]';
+		expect(recordedReleaseItemLabel(en, nameId, { [nameId]: 'urn:oasis:...:persistent' })).toBe(
+			en.consent_release_saml_nameid()
+		);
+		expect(
+			accountReleaseRows(en, {
+				basis: 'user',
+				approved: [oid, nameId],
+				declined: ['["attribute","mail",null]'],
+				decidedAt: 1,
+				labels: { ...labels, [oid]: 'Principal name', bogus: 3 }
+			})
+		).toEqual([
+			{
+				label: en.account_consentInformationRelease(),
+				value: `Principal name, ${en.consent_release_saml_nameid()}`
+			},
+			{ label: en.account_consentInformationDeclined(), value: 'mail' }
+		]);
+	});
+
 	it('shows a refused SAML SP as refused on the account page', () => {
 		const en = i18nObject('en');
 		expect(

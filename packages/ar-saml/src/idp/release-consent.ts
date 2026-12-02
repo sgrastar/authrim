@@ -349,6 +349,7 @@ async function takeAnsweredChallenge(
           mode: metadata.release.ask,
           basis: 'user',
           refused: true,
+          labels: Object.fromEntries(metadata.release.items.map((item) => [item.key, item.label])),
         },
         operationId: input.operationId,
         now: decision.decided_at,

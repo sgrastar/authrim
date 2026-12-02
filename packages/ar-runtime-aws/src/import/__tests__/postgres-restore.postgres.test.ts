@@ -68,7 +68,9 @@ async function withFamilyDatabase<T>(
 
 type Tagged = readonly ['text' | 'integer' | 'null', string | null];
 function row(datasetId: string, values: Record<string, Tagged>): PortableSqliteRow {
-  const spec = POSTGRES_RESTORE_TABLE_CONTRACTS.find((entry) => entry.datasetId === datasetId);
+  const spec = [...POSTGRES_RESTORE_TABLE_CONTRACTS, ...POSTGRES_RESTORE_EXTENSION_CONTRACTS].find(
+    (entry) => entry.datasetId === datasetId
+  );
   if (!spec) throw new Error(`unknown test table ${datasetId}`);
   return Object.fromEntries(
     spec.columns.map((column) => [column, values[column] ?? ['null', null]])
@@ -474,6 +476,85 @@ run.each([false, true])(
     });
   }
 );
+
+run.each([false, true])('restores SAML release consent labels with legacy=%s', async (legacy) => {
+  await withFamilyDatabase('core', async (connectionString, client) => {
+    const labels = '{"[\\"attribute\\",\\"mail\\",null]":"Email address"}';
+    const consent = {
+      ...row('core.saml_sp_release_consents', {
+        tenant_id: t('tenant-a'),
+        user_id: t('user-1'),
+        sp_entity_id: t('https://sp.example.test/metadata'),
+        presented_json: t('["[\\"attribute\\",\\"mail\\",null]"]'),
+        approved_json: t('["[\\"attribute\\",\\"mail\\",null]"]'),
+        declined_json: t('[]'),
+        mode: t('once'),
+        basis: t('user'),
+        refused: i(0),
+        decision_revision: i(1),
+        consent_generation: i(0),
+        decided_at: i(now),
+        created_at: i(now),
+        updated_at: i(now),
+        ...(legacy ? {} : { labels_json: t(labels) }),
+      }),
+    };
+    // A backup from before migration 024 has no labels_json cell at all.
+    if (legacy) delete consent.labels_json;
+    const targetId = randomUUID();
+    const receipt = await restoreVerifiedPostgresFamily({
+      // An extension dataset: listed in the manifest beside the base tables.
+      backup: backup(
+        'core',
+        { 'core.tenants': [tenantRow()] },
+        { 'core.saml_sp_release_consents': [consent] }
+      ),
+      family: 'core',
+      tenantId: 'tenant-a',
+      targetId,
+      connectionString,
+    });
+    expect(
+      receipt.tables.find((table) => table.datasetId === 'core.saml_sp_release_consents')
+    ).toMatchObject({ rowCount: 1 });
+    const restored = await client.query<{ labels_json: string | null }>(
+      "SELECT labels_json FROM saml_sp_release_consents WHERE user_id='user-1'"
+    );
+    expect(restored.rows[0].labels_json).toBe(legacy ? null : labels);
+    expect(await verifyPostgresFamilyStagingRows({ connectionString, targetId })).toEqual(receipt);
+    if (legacy) {
+      // Recreate the receipt stored before migration 024, then apply that migration's NULL.
+      const text = JSON.stringify([
+        JSON.stringify(['tenant-a', 'user-1', 'https://sp.example.test/metadata']),
+        Object.values(consent).map((cell) => cell[1]),
+      ]);
+      const targetSha256 = sha256(`${new TextEncoder().encode(text).byteLength}:${text}`);
+      const { digestSha256: _digest, ...body } = receipt;
+      body.tables = body.tables.map((table) =>
+        table.datasetId === 'core.saml_sp_release_consents' ? { ...table, targetSha256 } : table
+      );
+      const historical = { ...body, digestSha256: sha256(stableJson(body)) };
+      await client.query(
+        'UPDATE authrim_aws_import_staging SET receipt_json=$1 WHERE target_id=$2',
+        [JSON.stringify(historical), targetId]
+      );
+      expect(await verifyPostgresFamilyStagingRows({ connectionString, targetId })).toEqual(
+        historical
+      );
+      // An old receipt cannot conceal labels set later, or any other edit.
+      await client.query('UPDATE saml_sp_release_consents SET labels_json=$1', [labels]);
+      await expect(verifyPostgresFamilyStagingRows({ connectionString, targetId })).rejects.toThrow(
+        'aws_postgres_restore_invalid'
+      );
+      await client.query(
+        'UPDATE saml_sp_release_consents SET labels_json=NULL, declined_json=\'["x"]\''
+      );
+      await expect(verifyPostgresFamilyStagingRows({ connectionString, targetId })).rejects.toThrow(
+        'aws_postgres_restore_invalid'
+      );
+    }
+  });
+});
 
 run('rolls back all Core rows and journal on cross-tenant source data', async () => {
   await withFamilyDatabase('core', async (connectionString, client) => {

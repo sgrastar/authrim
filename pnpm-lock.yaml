@@ -692,9 +692,6 @@ importers:
 
   packages/ar-lib-plugin:
     dependencies:
-      '@authrim/ar-lib-core':
-        specifier: workspace:*
-        version: link:../ar-lib-core
       hono:
         specifier: 4.13.18
         version: 4.13.18
@@ -702,6 +699,9 @@ importers:
         specifier: ^4.6.7
         version: 4.6.7
     devDependencies:
+      '@authrim/ar-lib-core':
+        specifier: workspace:*
+        version: link:../ar-lib-core
       '@cloudflare/workers-types':
         specifier: ^5.20260903.1
         version: 5.20260903.1
