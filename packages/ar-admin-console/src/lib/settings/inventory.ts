@@ -112,9 +112,9 @@ export const DRAFT_PAGES: readonly DraftPage[] = [
 	{ id: 'integrations/plugins', scope: 'tenant' },
 	{ id: 'settings/general', scope: 'tenant' },
 	{ id: 'settings/domains', scope: 'tenant' },
-	{ id: 'settings/signing-keys', scope: 'tenant' },
+	{ id: 'authentication/signing-keys', scope: 'tenant' },
 	{ id: 'settings/compliance', scope: 'tenant' },
-	{ id: 'settings/runtime', scope: 'tenant' },
+	{ id: 'monitoring/runtime', scope: 'tenant' },
 	{
 		id: 'settings/team',
 		scope: 'tenant',
@@ -840,7 +840,7 @@ place('settings/compliance', 'Audit and data residency', {
 	]
 });
 place(
-	'settings/runtime',
+	'monitoring/runtime',
 	'Conformance testing',
 	{ advanced: ['feature.conformance_enabled'] },
 	{

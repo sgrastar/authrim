@@ -165,7 +165,6 @@ export const ar = {
 	'nav.group.look': 'المظهر',
 	'nav.group.docs': 'نقاط الدخول والمستندات',
 	'nav.group.basics': 'الأساسيات',
-	'nav.group.secLaw': 'الأمان والامتثال',
 	'nav.group.admins': 'المسؤولون',
 	'nav.access.roleRules': 'قواعد الإسناد',
 	'nav.apps.machine': 'وصول الأنظمة',

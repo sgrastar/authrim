@@ -167,7 +167,6 @@ export const ja = {
 	'nav.group.look': '見た目',
 	'nav.group.docs': '導線と文書',
 	'nav.group.basics': '基本',
-	'nav.group.secLaw': 'セキュリティと法令',
 	'nav.group.admins': '管理者',
 	'nav.access.roleRules': '割り当てルール',
 	'nav.apps.machine': 'マシン間アクセス',

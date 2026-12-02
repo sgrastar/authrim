@@ -101,6 +101,7 @@ describe('shell model', () => {
 			'item:access:role-rules',
 			'item:access:relationships',
 			'item:access:policies',
+			'item:access:authorization',
 			'# nav.access.group.attributes',
 			'item:access:schema-setting',
 			'item:access:profiles',
@@ -128,7 +129,7 @@ describe('shell model', () => {
 		const settings = subNavRows(resolveNavPath('/admin/settings/general')!, t)
 			.filter((row) => row.type === 'caption')
 			.map((row) => row.label);
-		expect(settings).toEqual(['nav.group.basics', 'nav.group.secLaw', 'nav.group.admins']);
+		expect(settings).toEqual(['nav.group.basics', 'nav.group.admins']);
 	});
 
 	it('gives the drawer one section per header category', () => {

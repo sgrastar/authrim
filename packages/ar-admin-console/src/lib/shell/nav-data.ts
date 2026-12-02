@@ -116,6 +116,17 @@ export const TENANT_AREAS: readonly NavArea[] = [
 				details: true
 			},
 			{
+				id: 'authorization',
+				label: 'nav.set.authorization',
+				group: 'nav.access.group.grants',
+				platform: 'tenant',
+				// The settings of these categories, or the Check API keys (their read or write permission).
+				requires: {
+					settings: ['feature-flags', 'check', 'groups', 'tokens'],
+					anyPermission: ['admin:security:read', 'admin:security:write']
+				}
+			},
+			{
 				id: 'schema-setting',
 				label: 'nav.data.schema',
 				group: 'nav.access.group.attributes',
@@ -222,6 +233,12 @@ export const TENANT_AREAS: readonly NavArea[] = [
 				requires: { settings: ['oauth', 'tokens', 'security', 'federation', 'assurance'] }
 			},
 			{
+				id: 'signing-keys',
+				label: 'nav.set.signingKeys',
+				group: 'nav.group.sessionToken',
+				platform: 'tenant'
+			},
+			{
 				id: 'protection',
 				label: 'nav.auth.protection',
 				spaced: true,
@@ -313,6 +330,10 @@ export const TENANT_AREAS: readonly NavArea[] = [
 				id: 'deliveries',
 				label: 'nav.mon.deliveries',
 				requires: { permission: 'admin:email_deliveries:read' }
+			},
+			{
+				id: 'runtime',
+				label: 'nav.set.runtime'
 			}
 		]
 	},
@@ -356,31 +377,9 @@ export const TENANT_AREAS: readonly NavArea[] = [
 				platform: 'tenant'
 			},
 			{
-				id: 'runtime',
-				label: 'nav.set.runtime',
-				group: 'nav.group.basics'
-			},
-			{
-				id: 'signing-keys',
-				label: 'nav.set.signingKeys',
-				group: 'nav.group.secLaw',
-				platform: 'tenant'
-			},
-			{
 				id: 'compliance',
 				label: 'nav.set.compliance',
-				group: 'nav.group.secLaw'
-			},
-			{
-				id: 'authorization',
-				label: 'nav.set.authorization',
-				group: 'nav.group.secLaw',
-				platform: 'tenant',
-				// The settings of these categories, or the Check API keys (their read or write permission).
-				requires: {
-					settings: ['feature-flags', 'check', 'groups', 'tokens'],
-					anyPermission: ['admin:security:read', 'admin:security:write']
-				}
+				group: 'nav.group.basics'
 			},
 			{
 				id: 'team',

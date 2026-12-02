@@ -165,7 +165,6 @@ export const en = {
 	'nav.group.look': 'Appearance',
 	'nav.group.docs': 'Entry points and documents',
 	'nav.group.basics': 'Basics',
-	'nav.group.secLaw': 'Security and compliance',
 	'nav.group.admins': 'Administrators',
 	'nav.access.roleRules': 'Assignment rules',
 	'nav.apps.machine': 'Machine access',

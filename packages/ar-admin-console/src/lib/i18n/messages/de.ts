@@ -165,7 +165,6 @@ export const de = {
 	'nav.group.look': 'Darstellung',
 	'nav.group.docs': 'Einstiegspunkte und Dokumente',
 	'nav.group.basics': 'Grundlagen',
-	'nav.group.secLaw': 'Sicherheit und Compliance',
 	'nav.group.admins': 'Administratoren',
 	'nav.access.roleRules': 'Zuweisungsregeln',
 	'nav.apps.machine': 'Maschinenzugriff',

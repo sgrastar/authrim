@@ -25,7 +25,7 @@
 	/** A page with the settings the notices are about (they have no built page yet). */
 	const PAGE: SettingsPageDef = {
 		id: 'notices',
-		nav: 'settings/signing-keys',
+		nav: 'authentication/signing-keys',
 		title: 'set.k.oauth.id_token_signing_alg',
 		description: 'set.k.oauth.id_token_signing_alg.desc',
 		sections: [
