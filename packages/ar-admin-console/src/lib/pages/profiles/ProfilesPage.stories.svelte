@@ -102,9 +102,8 @@
 		const canvas = within(canvasElement);
 		await canvas.findByText('Staff file');
 		await userEvent.click(
-			canvas.getByRole('button', { name: t('pf.actionsFor', { name: 'Staff file' }) })
+			canvas.getByRole('button', { name: t('pf.open', { name: 'Staff file' }) })
 		);
-		await userEvent.click(await canvas.findByRole('menuitem', { name: t('pf.edit') }));
 		const title = await canvas.findByRole('textbox', { name: new RegExp(`^${t('sf.sp.name')}`) });
 		await userEvent.clear(title);
 		await userEvent.type(title, 'Staff file (2026)');
@@ -120,10 +119,11 @@
 	play={async ({ canvasElement }) => {
 		const canvas = within(canvasElement);
 		await canvas.findByText('Portal attributes');
+		// A profile is deleted from its own page: open the row, then the button in the page head.
 		await userEvent.click(
-			canvas.getByRole('button', { name: t('pf.actionsFor', { name: 'Portal attributes' }) })
+			canvas.getByRole('button', { name: t('pf.open', { name: 'Portal attributes' }) })
 		);
-		await userEvent.click(await canvas.findByRole('menuitem', { name: t('pf.delete') }));
+		await userEvent.click(await canvas.findByRole('button', { name: t('pf.delete') }));
 		const dialog = await within(document.body).findByRole('dialog');
 		await userEvent.click(within(dialog).getByRole('button', { name: t('pf.delete') }));
 		await waitFor(() => expect(removed.destinations.removed).toEqual(['saml-1']));
@@ -131,9 +131,9 @@
 		await waitFor(() => expect(canvas.queryByText('Portal attributes')).toBeNull());
 		// An input source is offered for deletion too.
 		await userEvent.click(
-			canvas.getByRole('button', { name: t('pf.actionsFor', { name: 'Staff file' }) })
+			canvas.getByRole('button', { name: t('pf.open', { name: 'Staff file' }) })
 		);
-		await userEvent.click(await canvas.findByRole('menuitem', { name: t('pf.delete') }));
+		await userEvent.click(await canvas.findByRole('button', { name: t('pf.delete') }));
 		const second = await within(document.body).findByRole('dialog');
 		await userEvent.click(within(second).getByRole('button', { name: t('pf.delete') }));
 		await waitFor(() => expect(removed.sources.removed).toEqual(['csv-1']));
@@ -148,14 +148,13 @@
 		const canvas = within(canvasElement);
 		await canvas.findByText('Staff file');
 		await userEvent.click(
-			canvas.getByRole('button', { name: t('pf.actionsFor', { name: 'Staff file' }) })
+			canvas.getByRole('button', { name: t('pf.open', { name: 'Staff file' }) })
 		);
-		await userEvent.click(await canvas.findByRole('menuitem', { name: t('pf.delete') }));
+		await userEvent.click(await canvas.findByRole('button', { name: t('pf.delete') }));
 		const dialog = await within(document.body).findByRole('dialog');
 		await userEvent.click(within(dialog).getByRole('button', { name: t('pf.delete') }));
 		await within(dialog).findByText('This input source is still used by a mapping set.');
 		await expect(inUse.sources.removed).toEqual([]);
-		await expect(canvas.getByText('Staff file')).toBeTruthy();
 	}}
 />
 
@@ -166,6 +165,9 @@
 		const canvas = within(canvasElement);
 		await canvas.findByText('Portal attributes');
 		await expect(canvas.queryByRole('button', { name: t('pf.create.saml') })).toBeNull();
-		await expect(canvas.queryByRole('button', { name: /^Actions for/ })).toBeNull();
+		// Rows do not open: there is nothing a reader could do in the editor.
+		await expect(
+			canvas.queryByRole('button', { name: t('pf.open', { name: 'Portal attributes' }) })
+		).toBeNull();
 	}}
 />

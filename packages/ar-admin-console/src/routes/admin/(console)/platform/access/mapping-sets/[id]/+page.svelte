@@ -42,6 +42,10 @@
 			() => (leaving = false)
 		);
 	}
+	function deleted() {
+		leaving = true;
+		void goto(BASE, { replaceState: true }).finally(() => (leaving = false));
+	}
 </script>
 
 <svelte:head><title>{t('nav.data.mappingSets')} — {t('app.brand')}</title></svelte:head>
@@ -57,6 +61,7 @@
 			{canWrite}
 			listHref={BASE}
 			oncreated={created}
+			ondeleted={deleted}
 			bind:dirty
 		/>
 	{/key}

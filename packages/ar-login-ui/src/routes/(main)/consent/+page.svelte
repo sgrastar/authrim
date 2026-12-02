@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { page } from '$app/state';
+	import { replaceState } from '$app/navigation';
 	import AuthPageShell from '#lib/components/AuthPageShell.svelte';
 	import ConsentView, { type ConsentScreenData } from '#lib/views/ConsentView.svelte';
 	import { useLoginUIStores } from '#lib/stores/login-ui-context.js';
@@ -8,7 +9,7 @@
 	import { API_BASE_URL, consentAPI, type ConsentSubmission } from '#lib/api/client.js';
 	import { loginUiDisplayError, messageForCaughtError } from '#lib/errors/display-error.js';
 	import { isValidRedirectUrl } from '#lib/utils/url-validation.js';
-	import { releaseSelectedNames } from '#lib/consent-release.js';
+	import { keepOfferedChoices, releaseSelectedNames } from '#lib/consent-release.js';
 
 	const { brandingStore } = useLoginUIStores();
 
@@ -28,7 +29,9 @@
 	// The optional information items the user changed; an unset one starts from its default.
 	let releaseChoices = $state<Record<string, boolean>>({});
 
-	const challengeId = $derived(page.url.searchParams.get('challenge_id'));
+	// The challenge this page is about: the URL's at first; a replacement the API hands out after
+	// a document change takes over (page.url does not follow replaceState in this SvelteKit).
+	let challengeId = $state<string | null>(page.url.searchParams.get('challenge_id'));
 
 	// ---------------------------------------------------------------------------
 	// Lifecycle
@@ -55,21 +58,22 @@
 			}
 
 			consentData = data as ConsentScreenData;
-			// A reloaded screen starts from its own defaults (what is shown may have changed).
-			releaseChoices = {};
-			if (consentData) {
-				// Initialize consent item decisions
-				if (consentData.consent_items) {
-					const decisions: Record<string, 'granted' | 'denied'> = {};
-					for (const item of consentData.consent_items) {
-						decisions[item.statement_id] =
-							item.checkbox_mode === 'none' || item.checkbox_default_checked === true
-								? 'granted'
-								: 'denied';
-					}
-					consentItemDecisions = decisions;
-				}
+			// A reloaded screen (the documents changed) keeps what the person had already decided
+			// about the items still offered; anything new starts from its default.
+			releaseChoices = keepOfferedChoices(
+				releaseChoices,
+				consentData?.information_release?.items ?? []
+			);
+			// The decisions start over from what this answer shows: none left over from an earlier
+			// challenge of this page (a replacement may carry different items, or none).
+			const decisions: Record<string, 'granted' | 'denied'> = {};
+			for (const item of consentData?.consent_items ?? []) {
+				decisions[item.statement_id] =
+					item.checkbox_mode === 'none' || item.checkbox_default_checked === true
+						? 'granted'
+						: 'denied';
 			}
+			consentItemDecisions = decisions;
 			loading = false;
 		} catch (err) {
 			error = messageForCaughtError(err, $LL.error_unknown());
@@ -114,9 +118,20 @@
 			if (apiError?.error === 'document_changed') {
 				const replacement = apiError.error_details?.consent_challenge_id;
 				if (typeof replacement === 'string' && replacement) {
+					// The replacement challenge is read in place (the URL follows), so what the person
+					// had decided about the items still offered is kept, as on a refresh.
 					const updated = new URL(window.location.href);
 					updated.searchParams.set('challenge_id', replacement);
-					window.location.replace(updated.toString());
+					challengeId = replacement;
+					try {
+						await replaceState(updated, page.state);
+					} catch {
+						// The URL could not be changed in place: the page is loaded at the new one.
+						window.location.replace(updated.toString());
+						return;
+					}
+					error = '';
+					await loadConsentData();
 				} else if (apiError.error_details?.refresh_consent === true) {
 					error = '';
 					await loadConsentData();

@@ -385,11 +385,18 @@ async function decide(event: RequestEvent, approve: boolean) {
 	}
 	const shown = readLiteConsentShown(txn.data, challengeId, nonce);
 	if (!shown) return fail(409, { error: 'expired' as const });
+	// The optional items the person left ticked, read now so that every answer that draws the
+	// form again (retry, busy, failed) gives them back instead of the defaults.
+	const released = shown.release
+		? shown.release.items
+				.filter(([name, required]) => !required && fields.get(`release:${name}`) === 'granted')
+				.map(([name]) => name)
+		: undefined;
 	// One decision per form (its nonce); ar-auth spends the challenge on the first decision.
 	const operationId = `consent:${nonce}`;
 	const begun = await txns.beginOperation(txn.id, operationId).catch(() => null);
-	if (!begun?.ok) return fail(409, { error: 'retry' as const });
-	if (begun.status !== 'started') return fail(409, { error: 'retry' as const });
+	if (!begun?.ok) return fail(409, { error: 'retry' as const, released });
+	if (begun.status !== 'started') return fail(409, { error: 'retry' as const, released });
 	// A later attempt (the first one's lease ran out) does not send again: the first may have been
 	// decided by ar-auth (which spends the challenge), with its outcome lost on the way.
 	if (begun.attempt > 1) return fail(410, { error: 'expired' as const });
@@ -400,7 +407,7 @@ async function decide(event: RequestEvent, approve: boolean) {
 			await txns
 				.completeOperation(txn.id, operationId, begun.attempt, { outcome: 'blocked' })
 				.catch(() => null);
-			return fail(400, { error: 'blocked' as const });
+			return fail(400, { error: 'blocked' as const, released });
 		}
 		body = allow.body;
 	}
@@ -411,7 +418,7 @@ async function decide(event: RequestEvent, approve: boolean) {
 		await txns
 			.completeOperation(txn.id, operationId, begun.attempt, { outcome: 'busy' })
 			.catch(() => null);
-		return fail(409, { error: 'retry' as const });
+		return fail(409, { error: 'retry' as const, released });
 	}
 	const outcome = await submitLiteConsent(backend, body, txn.bound.publicOrigin);
 	const finishes = outcome.kind === 'redirect' || outcome.kind === 'form_post';
@@ -451,7 +458,7 @@ async function decide(event: RequestEvent, approve: boolean) {
 		redirect(303, `/consent?challenge_id=${encodeURIComponent(next)}`);
 	}
 	if (outcome.kind === 'expired') return fail(410, { error: 'expired' as const });
-	if (outcome.kind === 'failed') return fail(503, { error: 'retry' as const });
+	if (outcome.kind === 'failed') return fail(503, { error: 'retry' as const, released });
 	// The consent's own cookies (the confirmation /authorize checks) go to the browser.
 	forwardSetCookies(event, cookies);
 	return relayOutcome(event, outcome);

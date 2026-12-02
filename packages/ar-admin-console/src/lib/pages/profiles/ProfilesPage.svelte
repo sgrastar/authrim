@@ -21,7 +21,6 @@
 	import DataTable from '#lib/ui/patterns/DataTable.svelte';
 	import LoadingState from '#lib/ui/patterns/LoadingState.svelte';
 	import PageHeader from '#lib/ui/patterns/PageHeader.svelte';
-	import ActionMenu, { type MenuAction } from '#lib/ui/primitives/ActionMenu.svelte';
 	import Badge from '#lib/ui/primitives/Badge.svelte';
 	import Button from '#lib/ui/primitives/Button.svelte';
 	import Page from '#lib/ui/templates/Page.svelte';
@@ -30,8 +29,9 @@
 	/**
 	 * The tenant's output sources (what Authrim sends to an app or service: SAML attributes, OIDC
 	 * claims) and input sources (what comes in: SCIM attributes, CSV columns): listed together,
-	 * made and changed with the same editor a service flow opens in place, and deleted. A save
-	 * switches the profile on; there are no versions or releases here.
+	 * opened from their row into the same editor a service flow opens in place, and deleted from
+	 * that editor's page head. A save switches the profile on; there are no versions or releases
+	 * here.
 	 */
 	interface Props {
 		tenantId: string;
@@ -66,14 +66,21 @@
 	let deleteFailure = $state('');
 	let deletingBusy = $state(false);
 
+	/** Only the latest reading of the list lands: an older one answering late must not undo a change. */
+	let reading = 0;
 	async function load() {
+		const mine = ++reading;
 		try {
-			[outputs, inputs] = await Promise.all([
+			const [nextOutputs, nextInputs] = await Promise.all([
 				destinations.listAll(tenantId),
 				sources.list(tenantId)
 			]);
+			if (mine !== reading) return;
+			outputs = nextOutputs;
+			inputs = nextInputs;
 			phase = 'ready';
 		} catch {
+			if (mine !== reading) return;
 			phase = 'failed';
 		}
 	}
@@ -110,9 +117,14 @@
 	const columns = $derived([
 		{ key: 'name', label: t('pf.col.name') },
 		{ key: 'kind', label: t('pf.col.kind'), width: '240px' },
-		{ key: 'state', label: t('pf.col.state'), width: '140px' },
-		{ key: 'actions', label: t('pf.col.actions'), width: '72px', hideLabel: true }
+		{ key: 'state', label: t('pf.col.state'), width: '140px' }
 	]);
+	/** The row of the profile open in the editor, if it is a stored one. */
+	const editing = $derived.by(() => {
+		const open = editor;
+		if (!open?.profile) return null;
+		return rows.find((row) => row.id === `${open.side}:${open.profile?.id}`) ?? null;
+	});
 
 	function openEditor(row: Row) {
 		notice = '';
@@ -121,21 +133,11 @@
 			editor = { side: 'out', kind: row.kind as DestinationKind, profile: row.destination };
 		else if (row.source) editor = { side: 'in', kind: row.kind as SourceKind, profile: row.source };
 	}
-	function actionsOf(row: Row): MenuAction[] {
-		if (!canWrite) return [];
-		return [
-			{ label: t('pf.edit'), onselect: () => openEditor(row) },
-			// The server refuses (409) while a mapping set still reads from the profile; the dialog
-			// then shows its reason instead of closing.
-			{
-				label: t('pf.delete'),
-				danger: true,
-				onselect: () => {
-					deleteFailure = '';
-					deleting = row;
-				}
-			}
-		];
+	// The server refuses (409) while a mapping set still reads from the profile; the dialog then
+	// shows its reason instead of closing.
+	function askDelete(row: Row) {
+		deleteFailure = '';
+		deleting = row;
 	}
 	async function saved(_result: DestinationProfileSaved | SourceProfileSaved) {
 		editor = null;
@@ -152,7 +154,12 @@
 			if (row.side === 'out' && row.destination)
 				await destinations.remove(tenantId, row.destination.id);
 			else if (row.source) await sources.remove(tenantId, row.source.id);
+			// Gone from the list at once: the row must not be opened again while the list reloads.
+			if (row.side === 'out') outputs = outputs.filter((item) => item.id !== row.destination?.id);
+			else inputs = inputs.filter((item) => item.id !== row.source?.id);
 			deleting = null;
+			editor = null;
+			editorState = { dirty: false, saving: false };
 			notice = t('pf.deleted');
 			await load();
 		} catch (error) {
@@ -176,7 +183,15 @@
 <Page>
 	<PageHeader title={t('pf.title')} description={t('pf.description')}>
 		{#snippet actions()}
-			{#if canWrite && !editor}
+			{#if canWrite && editing}
+				<Button
+					variant="danger"
+					size="sm"
+					icon="trash"
+					disabled={editorState.saving}
+					onclick={() => askDelete(editing)}>{t('pf.delete')}</Button
+				>
+			{:else if canWrite && !editor}
 				<Button variant="secondary" size="sm" onclick={() => start('out', 'saml')}
 					>{t('pf.create.saml')}</Button
 				>
@@ -234,7 +249,15 @@
 		</Callout>
 	{:else}
 		<Card flush>
-			<DataTable {columns} {rows} rowKey={(row) => row.id} caption={t('pf.title')} minWidth="0">
+			<DataTable
+				{columns}
+				{rows}
+				rowKey={(row) => row.id}
+				caption={t('pf.title')}
+				minWidth="0"
+				onrowopen={canWrite ? openEditor : undefined}
+				rowOpenLabel={(row) => t('pf.open', { name: row.name })}
+			>
 				{#snippet cell(row, column)}
 					{#if column.key === 'name'}
 						<strong>{row.name}</strong>
@@ -244,11 +267,6 @@
 						<Badge tone={row.active ? 'success' : 'warning'} dot
 							>{t(row.active ? 'pf.state.active' : 'pf.state.draft')}</Badge
 						>
-					{:else if column.key === 'actions'}
-						{@const actions = actionsOf(row)}
-						{#if actions.length > 0}
-							<ActionMenu size="sm" label={t('pf.actionsFor', { name: row.name })} {actions} />
-						{/if}
 					{/if}
 				{/snippet}
 				{#snippet empty()}{t('pf.empty')}{/snippet}

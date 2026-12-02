@@ -841,6 +841,79 @@ function toArrayBuffer(value: Uint8Array): ArrayBuffer {
   return value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength) as ArrayBuffer;
 }
 
+/** The longest name a sign-in screen shows for a provider (the lite consent page's bound). */
+const PROVIDER_DISPLAY_NAME_MAX = 200;
+
+/** The first `max` UTF-16 code units, one fewer when the cut would split a surrogate pair. */
+function cutToCodeUnits(text: string, max: number): string {
+  if (text.length <= max) return text;
+  const last = text.charCodeAt(max - 1);
+  return text.slice(0, last >= 0xd800 && last <= 0xdbff ? max - 1 : max);
+}
+const MDUI_NAMESPACE = 'urn:oasis:names:tc:SAML:metadata:ui';
+
+/**
+ * The text of the element in the preferred language (en, then ja, then the first given), with
+ * its whitespace collapsed; a blank element is not a candidate, so the next source is tried.
+ */
+function pickLocalizedText(elements: readonly Element[]): string | null {
+  const named = elements
+    .map((element) => ({
+      // The primary language subtag, case-insensitively: "en-US" and "EN" are English.
+      lang: (element.getAttribute('xml:lang') ?? '').toLowerCase().split('-')[0],
+      text: (getTextContent(element) ?? '').replace(/\s+/gu, ' ').trim(),
+    }))
+    .filter((candidate) => candidate.text.length > 0);
+  const preferred =
+    named.find((candidate) => candidate.lang === 'en') ||
+    named.find((candidate) => candidate.lang === 'ja') ||
+    named[0];
+  return preferred ? preferred.text : null;
+}
+
+/**
+ * The name an entity gives its role in its metadata: the mdui DisplayName under that role's own
+ * descriptor (an entity that is both IdP and SP names each on its own), else the organisation's
+ * display name or name. Whitespace is collapsed and the name is cut to what the screens show.
+ * Undefined when it gives none or the XML is not an EntityDescriptor.
+ */
+export function entityDisplayNameFromMetadata(
+  entityXml: string,
+  role: 'saml_idp' | 'saml_sp'
+): string | undefined {
+  try {
+    // Walked by exact namespace and parentage: EntityDescriptor > {role}SSODescriptor >
+    // md:Extensions > mdui:UIInfo > mdui:DisplayName, else EntityDescriptor > md:Organization.
+    // A look-alike element in another extension, or the other role's organisation, is not taken.
+    // The XML helpers answer `any`; these two keep the walk typed.
+    const childOf = (parent: Element, namespace: string, name: string): Element | null =>
+      findDirectChildElement(parent, namespace, name) as Element | null;
+    const childrenOf = (parent: Element, namespace: string, name: string): Element[] =>
+      findDirectChildElements(parent, namespace, name) as Element[];
+    const entity = parseEntityDescriptor(entityXml);
+    const descriptor = childOf(
+      entity,
+      SAML_NAMESPACES.MD,
+      role === 'saml_sp' ? 'SPSSODescriptor' : 'IDPSSODescriptor'
+    );
+    const extensions = descriptor ? childOf(descriptor, SAML_NAMESPACES.MD, 'Extensions') : null;
+    const uiInfo = extensions ? childOf(extensions, MDUI_NAMESPACE, 'UIInfo') : null;
+    const organization = childOf(entity, SAML_NAMESPACES.MD, 'Organization');
+    const raw =
+      (uiInfo && pickLocalizedText(childrenOf(uiInfo, MDUI_NAMESPACE, 'DisplayName'))) ||
+      (organization &&
+        pickLocalizedText(
+          childrenOf(organization, SAML_NAMESPACES.MD, 'OrganizationDisplayName')
+        )) ||
+      (organization &&
+        pickLocalizedText(childrenOf(organization, SAML_NAMESPACES.MD, 'OrganizationName'))) ||
+      '';
+    return cutToCodeUnits(raw, PROVIDER_DISPLAY_NAME_MAX) || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function buildParsedAggregateMetadata(
   xml: string,
   scan: ScannedAggregateMetadata

@@ -82,6 +82,11 @@ p {
 	font-family: ui-monospace, monospace;
 	overflow-wrap: anywhere;
 }
+/* A heading carries the app's or the SP's name, which may be one long word. */
+h1,
+legend {
+	overflow-wrap: anywhere;
+}
 a {
 	color: var(--accent);
 }

@@ -21,7 +21,7 @@
 			docs: {
 				description: {
 					component:
-						'What an application is asking to access. Parts appear by tenant and client settings: trusted badge, delegated access warning, roles, consent items (required items block Allow until given), and the information shared with the app (required rows cannot be unticked; optional ones are checkboxes that start checked only when approved before; values appear only when the app shows them). The route (`src/routes/(main)/consent`) owns the requests.'
+						'What an application is asking to access. Parts appear by tenant and client settings: trusted badge, delegated access warning, roles, consent items (required items block Allow until given), and the information shared with the app (one line per item: required rows are ticked and locked, optional ones start ticked and can be unticked; values appear only when the app shows them). The route (`src/routes/(main)/consent`) owns the requests.'
 				}
 			}
 		}
@@ -133,14 +133,20 @@
 	args={{ consentData: { ...consentBase, information_release: informationRelease } }}
 	play={async ({ canvasElement }) => {
 		const canvas = within(canvasElement);
-		// Language-independent: the optional items in the order given (phone, birthdate, ...).
-		const [phone, birthdate] = canvas.getAllByRole('checkbox');
+		// Language-independent: the required items come first, ticked and locked; then the optional
+		// ones in the order given (phone, birthdate, ...), ticked and free to untick.
+		const boxes = canvas.getAllByRole('checkbox') as HTMLInputElement[];
+		const required = boxes.filter((box) => box.disabled);
+		const [phone, birthdate] = boxes.filter((box) => !box.disabled);
+		await expect(required).toHaveLength(2);
+		for (const box of required) await expect(box).toBeChecked();
 		await expect(phone).toBeChecked();
-		await expect(birthdate).not.toBeChecked();
+		await expect(birthdate).toBeChecked();
 		await userEvent.click(phone);
-		await userEvent.click(birthdate);
 		await expect(phone).not.toBeChecked();
 		await expect(birthdate).toBeChecked();
+		await userEvent.click(phone);
+		await expect(phone).toBeChecked();
 	}}
 >
 	{#snippet template(args)}{@render page(args)}{/snippet}

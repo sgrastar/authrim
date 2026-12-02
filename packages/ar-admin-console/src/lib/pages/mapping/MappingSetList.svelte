@@ -40,10 +40,15 @@
 	onMount(() => void load());
 	const columns = $derived([
 		{ key: 'name', label: t('ms.col.name') },
-		{ key: 'owner', label: t('ms.col.owner'), width: '16%' },
-		{ key: 'state', label: t('ms.col.state'), width: '14%' },
-		{ key: 'created', label: t('ms.col.created'), width: '15%' },
-		{ key: 'updated', label: t('ms.col.updated'), width: '15%' }
+		// A date and time stay on one line (a second zone, when shown, goes under it), so the date
+		// columns are as wide as the longest form (en, "12/02/2026, 05:45 GMT+5:45": 26 monospace
+		// characters plus the cell's padding); the name takes the rest and wraps, so a long name
+		// never makes the table scroll sideways. Below the table's own floor (these columns plus
+		// 10rem for the name) the table scrolls instead of wrapping the name letter by letter.
+		{ key: 'owner', label: t('ms.col.owner'), width: '7rem' },
+		{ key: 'state', label: t('ms.col.state'), width: '6rem' },
+		{ key: 'created', label: t('ms.col.created'), width: '14rem' },
+		{ key: 'updated', label: t('ms.col.updated'), width: '14rem' }
 	]);
 </script>
 
@@ -64,6 +69,7 @@
 				{columns}
 				{rows}
 				rowKey={(row) => row.id}
+				minWidth="51rem"
 				onrowopen={(row) => onopen(row.id)}
 				rowOpenLabel={(row) => t('ms.open', { name: row.display_name ?? row.field_mapping_key })}
 			>

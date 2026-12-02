@@ -18,7 +18,7 @@ export const jaMappingConsole = {
 	'ms.settings': '一般設定',
 	'ms.description': '説明',
 	'ms.protocol': 'プロトコル',
-	'ms.saved': 'マッピングを保存しました。サービスフローで選択して使用できます。',
+	'ms.saved': 'マッピングを保存しました。',
 	'ms.saveRefused': 'マッピングを保存できませんでした。{reason}',
 	'ms.prepareFailed': '保存するマッピングを準備できませんでした。{reason}',
 	'ms.validationFailed':
@@ -26,6 +26,18 @@ export const jaMappingConsole = {
 	'ms.classificationMismatch':
 		'「{field}」は、送信元の分類（{from}）より低い分類（{to}）にできません。出力ソースでこの項目の分類を確認してください。',
 	'ms.readonly': '閲覧のみです。変更するには、このマッピングの編集権限が必要です。',
+	'ms.delete': '削除',
+	'ms.deleteTitle': 'マッピングを削除しますか？',
+	'ms.deleteBody': '「{name}」を削除します。この操作は取り消せません。',
+	'ms.deleteInUse':
+		'このマッピングを参照している設定が {count} 件あるため削除できません。先にそちらの参照を外してください。',
+	'ms.deleteUsageUnknown':
+		'このマッピングがどこで使われているかを確認しきれませんでした。少し待ってから、もう一度お試しください。',
+	'ms.deleteConflict':
+		'このマッピングは別の場所で変更されています。読み込み直してから、もう一度削除してください。',
+	'ms.deleteUnknown': '削除の結果を受け取れませんでした。同じ操作としてもう一度お試しください。',
+	'ms.deleteFailed': '削除できませんでした。もう一度お試しください。',
+	'ms.deleted': 'マッピングを削除しました。',
 	'ms.savedReadFailed':
 		'保存は完了しましたが、最新情報を取得できませんでした。再取得してください。',
 	'mc.page.appTitle': 'アプリに渡す利用者情報',

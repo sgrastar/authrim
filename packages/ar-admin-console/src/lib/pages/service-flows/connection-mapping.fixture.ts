@@ -147,6 +147,9 @@ export function connectionMappingFixture(
 		]
 	]);
 	let bound = scenario === 'unbound' ? '' : 'set-portal';
+	/** How many things name each set: the connection bound to it, plus what a test adds. */
+	const usedBy = new Map<string, number>();
+	const referencesOf = (setId: string) => (usedBy.get(setId) ?? 0) + (bound === setId ? 1 : 0);
 	let failedOnce = false;
 	const unused = async (): Promise<never> => {
 		throw new Error('Not used by the connection screen');
@@ -203,6 +206,19 @@ export function connectionMappingFixture(
 	const client: IdentityMappingClient = {
 		restoreLevel: async () => undefined,
 		sets: async () => ({ sets: copyValue([...sets.values()]) }),
+		usage: async (_tenant, setId) => ({
+			setId,
+			owner: 'tenant',
+			usage: {
+				count: referencesOf(setId),
+				countIsLowerBound: false,
+				items: [],
+				itemsTruncated: false,
+				scanComplete: true,
+				unscanned: { count: 0, items: [] }
+			},
+			blocksChange: referencesOf(setId) > 0
+		}),
 		setContent: async (_tenant, id) => {
 			const set = sets.get(id);
 			if (!set) throw new Error('Missing set');
@@ -283,7 +299,19 @@ export function connectionMappingFixture(
 				error: { code: 'nameid_suppressed' }
 			}
 		}),
-		deleteSet: unused,
+		deleteSet: async (_tenant, setId) => {
+			events.push('delete');
+			if (referencesOf(setId) > 0) {
+				// As the API: a set something still names is not deleted.
+				return {
+					kind: 'conflict',
+					status: 409,
+					body: { reason: 'referenced', references: { count: referencesOf(setId) } }
+				};
+			}
+			if (!sets.delete(setId)) throw new Error('Missing set');
+			return { kind: 'success', value: { id: setId, owner: 'tenant', deleted: true } };
+		},
 		previewSetChange: async () => ({
 			setId: initial.id,
 			owner: 'tenant',

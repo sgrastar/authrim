@@ -13,6 +13,18 @@
 	const formError = $derived(
 		form && 'error' in form && typeof form.error === 'string' ? form.error : null
 	);
+	/**
+	 * After a post that must be sent again: the optional items as the person had set them. When
+	 * the answer could not say (it failed before reading the form), nothing is ticked: the person
+	 * ticks again what they want, rather than the defaults undoing what they had unticked.
+	 */
+	const released = $derived(
+		!formError
+			? null
+			: form && 'released' in form && Array.isArray(form.released)
+				? new Set(form.released.filter((name): name is string => typeof name === 'string'))
+				: new Set<string>()
+	);
 </script>
 
 {#if data.page === 'relay'}
@@ -30,6 +42,7 @@
 	<LiteShell title={data.title} brandName={data.brandName} logo={data.logo}>
 		<h1>{data.title}</h1>
 		<p>{data.text.subtitle}</p>
+		{#if consent.entityId}<p class="muted code">{consent.entityId}</p>{/if}
 		{#if consent.clientTrusted}<p class="muted">{data.text.trusted}</p>{/if}
 		{#if consent.clientUri}<p><a href={consent.clientUri}>{consent.clientUri}</a></p>{/if}
 		{#if formError === 'blocked'}
@@ -105,11 +118,14 @@
 					<legend>{data.text.releaseTitle}</legend>
 					<p class="muted">{data.text.releaseHint}</p>
 					{#each consent.release.required as item (item.name)}
-						<p data-required="true">
-							<strong>{item.label}</strong>
-							<span class="muted">({data.text.requiredBadge})</span>
-							{#if item.valueText}<br /><span class="muted">{item.valueText}</span>{/if}
-						</p>
+						<label class="check" data-required="true">
+							<input type="checkbox" checked disabled />
+							<span>
+								<strong>{item.label}</strong>
+								<span class="muted">({data.text.requiredBadge})</span>
+								{#if item.valueText}<span class="muted">{item.valueText}</span>{/if}
+							</span>
+						</label>
 					{/each}
 					{#each consent.release.optional as item (item.name)}
 						<label class="check">
@@ -117,12 +133,12 @@
 								type="checkbox"
 								name={`release:${item.name}`}
 								value="granted"
-								checked={item.defaultChecked}
+								checked={released ? released.has(item.name) : item.defaultChecked}
 							/>
 							<span>
 								{item.label}
 								<span class="muted">({data.text.optionalBadge})</span>
-								{#if item.valueText}<br /><span class="muted">{item.valueText}</span>{/if}
+								{#if item.valueText}<span class="muted">{item.valueText}</span>{/if}
 							</span>
 						</label>
 					{/each}

@@ -82,7 +82,7 @@ export interface LiteReleaseItem {
 	label?: string;
 	kind?: 'attribute' | 'nameid';
 	required: boolean;
-	/** An optional item starts checked only when it was approved last time. */
+	/** The box starts checked: every optional item is proposed (a required one is locked). */
 	defaultChecked: boolean;
 	/** The value as plain text; only when the app's setting shows values. */
 	valueText: string | null;
@@ -104,6 +104,8 @@ export interface LiteRelease {
 export interface LiteConsentView {
 	challengeId: string;
 	clientName: string;
+	/** A SAML SP's entityID when it is shown by a name of its own: what proves which SP it is. */
+	entityId: string | null;
 	clientTrusted: boolean;
 	clientUri: string | null;
 	policyUri: string | null;
@@ -142,7 +144,8 @@ function readRelease(raw: unknown): LiteRelease | null | undefined {
 			name,
 			...(kind && label ? { kind, label } : {}),
 			required: entry.required === true,
-			defaultChecked: entry.previously_approved === true,
+			// Proposed to the person: every optional item starts checked (consent-release.ts).
+			defaultChecked: true,
 			valueText: showValues ? formatReleaseValue(entry.value) : null
 		});
 	}
@@ -238,9 +241,11 @@ export function readLiteConsent(json: unknown): LiteConsentView | null {
 	// Every checkbox is one field of the decision form (the reader takes 32).
 	const releaseOptional = release ? release.items.filter((item) => !item.required).length : 0;
 	if (items.length + releaseOptional > MAX_CHECKBOXES) return null;
+	const clientId = text(json.client.client_id, 2048);
 	return {
 		challengeId,
 		clientName,
+		entityId: json.protocol === 'saml' && clientId && clientId !== clientName ? clientId : null,
 		clientTrusted: json.client.is_trusted === true,
 		clientUri: liteConsentLink(json.client.client_uri),
 		policyUri: liteConsentLink(json.client.policy_uri),

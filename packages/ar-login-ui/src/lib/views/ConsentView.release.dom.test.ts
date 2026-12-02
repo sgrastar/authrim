@@ -3,7 +3,7 @@ import { render, within } from '@testing-library/svelte';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { setLocale } from '$i18n/i18n-svelte';
-import { consentBase, informationRelease } from './consent-fixtures';
+import { consentBase, informationRelease, samlConsent } from './consent-fixtures';
 import ConsentView from './ConsentView.svelte';
 
 function mount(release = informationRelease, locale: 'en' | 'ja' = 'en') {
@@ -25,26 +25,31 @@ describe('the information release section of the consent view (real DOM)', () =>
 		expect(within(section).getByText('employee_number')).toBeTruthy();
 	});
 
-	it('shows required items as rows that cannot be unticked, marked Required', () => {
-		const { container } = mount();
+	it('shows required items ticked and locked, marked Required', async () => {
+		const { container, getByRole } = mount();
 		const row = container.querySelector('[data-release-item="email"]') as HTMLElement;
 		expect(row.dataset.required).toBe('true');
-		expect(row.querySelector('input')).toBeNull();
+		const box = getByRole('checkbox', { name: 'Email address' }) as HTMLInputElement;
+		expect(box.checked).toBe(true);
+		expect(box.disabled).toBe(true);
+		await userEvent.click(box);
+		expect(box.checked).toBe(true);
 		expect(within(row).getByText('Required')).toBeTruthy();
 	});
 
-	it('shows optional items as labelled checkboxes, checked only when approved before', async () => {
+	it('shows optional items as labelled checkboxes that start checked and can be unticked', async () => {
 		const { getByRole } = mount();
 		const phone = getByRole('checkbox', { name: 'Phone number' }) as HTMLInputElement;
 		const birthdate = getByRole('checkbox', { name: 'Date of birth' }) as HTMLInputElement;
 		const unset = getByRole('checkbox', { name: 'employee_number' }) as HTMLInputElement;
 		expect(phone.checked).toBe(true);
-		expect(birthdate.checked).toBe(false);
-		expect(unset.checked).toBe(false);
-		await userEvent.click(phone);
-		await userEvent.click(birthdate);
-		expect(phone.checked).toBe(false);
 		expect(birthdate.checked).toBe(true);
+		expect(unset.checked).toBe(true);
+		expect(phone.disabled).toBe(false);
+		await userEvent.click(phone);
+		expect(phone.checked).toBe(false);
+		await userEvent.click(phone);
+		expect(phone.checked).toBe(true);
 	});
 
 	it('shows values only when the app shows them, as plain text', () => {
@@ -80,6 +85,17 @@ describe('the information release section of the consent view (real DOM)', () =>
 		const links = [...getByTestId('release-purpose').querySelectorAll('a')];
 		expect(links.map((link) => link.getAttribute('href'))).toEqual(['https://example.com/notice']);
 		expect(links[0].getAttribute('rel')).toBe('noopener noreferrer');
+	});
+
+	it('shows a SAML SP’s entityID under its name, and nothing of the kind for an OIDC client', () => {
+		setLocale('en');
+		const saml = render(ConsentView, { props: { consentData: samlConsent } });
+		expect(saml.getByTestId('consent-entity-id').textContent?.trim()).toBe(
+			'https://sp.example.edu/shibboleth'
+		);
+		saml.unmount();
+		const oidc = render(ConsentView, { props: { consentData: consentBase } });
+		expect(oidc.queryByTestId('consent-entity-id')).toBeNull();
 	});
 
 	it('draws nothing when there is no information release, as before', () => {
