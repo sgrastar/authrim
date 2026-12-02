@@ -43,6 +43,59 @@ export interface LogIcebergReadScope {
   toMs?: number;
   now?: number;
 }
+/**
+ * Only datasets whose event_at is stamped by the server when it writes the row can be pruned:
+ * the row filter in reader.ts also drops rows whose provider ingest time precedes the bound, so
+ * a dataset carrying a sender-supplied (possibly future) event_at, e.g. SDK diagnostics, must
+ * always be read in full.
+ */
+export const LOG_ICEBERG_PRUNABLE_DATASETS: ReadonlySet<string> = new Set([
+  'core.audit_log',
+  'core.event_log',
+  'admin.admin_audit_log',
+  'runtime.system_events',
+]);
+/**
+ * Pipeline files are pruned with the provider ingest-day partition and the snapshot commit time
+ * (never column statistics, which Pipeline does not keep trustworthy). A row with
+ * event_at >= fromMs was ingested at about event_at (buffering only delays ingest, and the commit
+ * follows the ingest), so ingest and commit are >= fromMs minus the clock skew between the Worker
+ * that stamps event_at and the provider that stamps ingest time. The margin covers that skew; the
+ * default equals the readiness probe's PROBE_PROVIDER_INGEST_SKEW_MS. Only a lower bound is used,
+ * so late commits and delayed ingest can never hide a row. Backfilled rows whose event_at is newer
+ * than their ingest time are not produced by any writer. Override: env
+ * AUTHRIM_LOG_ARCHIVE_READ_WINDOW_MARGIN_MS (60000..604800000, or 'off' to disable pruning).
+ */
+export const LOG_ICEBERG_READ_WINDOW_MARGIN_MS = 10 * 60 * 1000;
+export function resolveLogIcebergReadWindowMargin(value: string | undefined): number | null {
+  if (value === undefined || value === '') return LOG_ICEBERG_READ_WINDOW_MARGIN_MS;
+  if (value === 'off') return null;
+  const parsed = /^[1-9][0-9]*$/.test(value) ? Number(value) : NaN;
+  // An unusable override falls back to the safe default rather than widening or removing the bound.
+  return Number.isSafeInteger(parsed) && parsed >= 60_000 && parsed <= 7 * 86_400_000
+    ? parsed
+    : LOG_ICEBERG_READ_WINDOW_MARGIN_MS;
+}
+/** Options that skip Pipeline files committed before the window; empty when pruning is unsafe. */
+export function logIcebergWindowPruning(
+  mode: LogIcebergConfig['mode'],
+  fromMs: number | undefined,
+  marginMs: number | null,
+  eventId?: string,
+  dataset?: string
+): { providerIngestedAtFrom?: number; dataManifestsAddedFrom?: number } {
+  if (
+    mode !== 'pipeline' ||
+    eventId ||
+    fromMs === undefined ||
+    marginMs === null ||
+    !dataset ||
+    !LOG_ICEBERG_PRUNABLE_DATASETS.has(dataset)
+  )
+    return {};
+  const bound = fromMs - marginMs;
+  return bound > 0 ? { providerIngestedAtFrom: bound, dataManifestsAddedFrom: bound } : {};
+}
 interface ReadWatermark {
   table_uuid: string;
   minimum_sequence_number: number;
@@ -203,6 +256,13 @@ export function createLogIcebergReadPort(
           ? undefined
           : input.toMs + 1,
       ...(eventId ? { eventIds: [eventId] } : {}),
+      ...logIcebergWindowPruning(
+        config.mode,
+        input.fromMs,
+        resolveLogIcebergReadWindowMargin(env.AUTHRIM_LOG_ARCHIVE_READ_WINDOW_MARGIN_MS),
+        eventId,
+        input.sourceDataset
+      ),
       ...(watermark
         ? {
             watermark: {

@@ -83,6 +83,70 @@ describe('new Pipeline physical profile', () => {
     expect(bounded.ids).toEqual(['later']);
     expect(bounded.paths.filter((path) => earlier.includes(path))).toEqual([]);
   });
+  it('prunes files outside the window yet keeps edge and skewed rows (same result as an unpruned read)', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const f = fixture(true);
+    const DAY = 86_400_000;
+    const margin = 10 * 60 * 1000;
+    const from = 1793000000000 + 10 * DAY;
+    const bound = from - margin;
+    const write = async (id: string, at: number, ingested: number, commit: number) => {
+      vi.setSystemTime(commit);
+      await f.writer.appendBatch({
+        batchId: id,
+        fence: 'fence-1',
+        records: [record({ event_id: id, event_at: at, ingested_at: ingested })],
+      });
+    };
+    // Long before the window, other ingest day.
+    await write('old', from - 5 * DAY, from - 5 * DAY, from - 5 * DAY);
+    // Just before the window on the same day: not in the window, may be skipped or read.
+    await write('before', from - 2 * margin, from - 2 * margin, from - 2 * margin);
+    // In window, ingested a few minutes BEFORE event_at (clock skew), committed before from.
+    await write('skewed', from + 1000, from - margin + 1000, from - margin + 2000);
+    // Exactly at the window edge, ingested and committed later than the edge.
+    await write('edge', from, from + 5000, from + 6000);
+    await write('late', from + 3 * 3600_000, from + 3 * 3600_000, from + 3 * 3600_000 + 9000);
+    const scan = async (extra: object) => {
+      const read = vi.spyOn(f.store, 'read');
+      const found = await readSnapshotRecords({
+        table: await f.catalog.loadTable(),
+        store: f.store,
+        tenantKey: 'tenant-test',
+        sourceDatasets: ['core.event_log'],
+        nowMs: from + DAY,
+        eventAtFrom: from,
+        ...extra,
+      });
+      const count = read.mock.calls.length;
+      const paths = read.mock.calls.map(([path]) => String(path));
+      read.mockRestore();
+      return { ids: found.records.map((row) => row.event_id).sort(), count, paths };
+    };
+    const full = await scan({});
+    const pruned = await scan({ providerIngestedAtFrom: bound, dataManifestsAddedFrom: bound });
+    expect(full.ids).toEqual(['edge', 'late', 'skewed']);
+    expect(pruned.ids).toEqual(full.ids);
+    expect(pruned.count).toBeLessThan(full.count);
+    // A window much longer than the table history prunes nothing and still works.
+    const wide = await readSnapshotRecords({
+      table: await f.catalog.loadTable(),
+      store: f.store,
+      tenantKey: 'tenant-test',
+      sourceDatasets: ['core.event_log'],
+      nowMs: from + DAY,
+      eventAtFrom: from - 30 * DAY,
+      providerIngestedAtFrom: from - 30 * DAY - margin,
+      dataManifestsAddedFrom: from - 30 * DAY - margin,
+    });
+    expect(wide.records.map((row) => row.event_id).sort()).toEqual([
+      'before',
+      'edge',
+      'late',
+      'old',
+      'skewed',
+    ]);
+  });
   it('refuses to resume a public page cursor under the manifest commit bound', async () => {
     const f = fixture(true);
     await f.writer.appendBatch({ batchId: 'one', fence: 'fence-1', records: [record()] });

@@ -7,6 +7,8 @@ import {
 /** Non-secret settings for the two new storage modes. */
 export interface LogIcebergSettingsEnv {
   AUTHRIM_LOG_ARCHIVE_LOCAL_STAGING_ONLY?: string;
+  /** Pipeline read window margin in ms (60000..604800000) or 'off'; see log-iceberg-read.ts. */
+  AUTHRIM_LOG_ARCHIVE_READ_WINDOW_MARGIN_MS?: string;
   ISSUER_URL?: string;
   AUTHRIM_LOG_ARCHIVE_MODE?: string;
   AUTHRIM_LOG_ARCHIVE_STORAGE_GENERATION?: string;
