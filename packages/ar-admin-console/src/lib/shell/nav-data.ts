@@ -24,6 +24,7 @@ export const TENANT_AREAS: readonly NavArea[] = [
 			{
 				id: 'all',
 				label: 'nav.users.all',
+				group: 'nav.group.people',
 				platform: 'lookup',
 				details: true,
 				requires: { permission: 'admin:users:read' }
@@ -31,11 +32,13 @@ export const TENANT_AREAS: readonly NavArea[] = [
 			{
 				id: 'agents',
 				label: 'nav.users.agents',
+				group: 'nav.group.people',
 				platform: 'lookup'
 			},
 			{
 				id: 'groups',
 				label: 'nav.users.groups',
+				group: 'nav.group.people',
 				platform: 'tenant',
 				requires: { permission: 'admin:groups:read' },
 				// …/groups/<id>: a group's page (members, roles, nesting, dynamic rule).
@@ -44,21 +47,25 @@ export const TENANT_AREAS: readonly NavArea[] = [
 			{
 				id: 'lifecycle',
 				label: 'nav.users.lifecycle',
+				group: 'nav.group.lifecycle',
+				platform: 'tenant'
+			},
+			{
+				id: 'invitations',
+				label: 'nav.users.invitations',
+				group: 'nav.group.lifecycle',
 				platform: 'tenant'
 			},
 			{
 				id: 'sessions',
 				label: 'nav.users.sessions',
+				group: 'nav.group.handling',
 				platform: 'lookup'
-			},
-			{
-				id: 'invitations',
-				label: 'nav.users.invitations',
-				platform: 'tenant'
 			},
 			{
 				id: 'support',
 				label: 'nav.users.support',
+				group: 'nav.group.handling',
 				platform: 'lookup'
 			}
 		]
@@ -161,39 +168,23 @@ export const TENANT_AREAS: readonly NavArea[] = [
 			{
 				id: 'methods',
 				label: 'nav.auth.methods',
+				group: 'nav.group.signin',
 				details: true
 			},
 			{
-				id: 'session-profiles',
-				label: 'nav.auth.sessionProfiles',
-				// In platform scope: the platform's session profiles and its Default.
-				details: true,
-				// The profiles API answers to the session settings' access (SSO is held with them).
-				requires: { settings: ['session'] }
-			},
-			{
-				id: 'logout',
-				label: 'nav.auth.logout',
-				platform: 'tenant',
-				requires: { settings: ['session'] }
-			},
-			{
-				id: 'tokens',
-				label: 'nav.auth.tokens',
-				platform: 'tenant',
-				requires: { settings: ['oauth', 'tokens', 'security', 'federation', 'assurance'] }
-			},
-			{
 				id: 'social',
-				label: 'nav.auth.social'
+				label: 'nav.auth.social',
+				group: 'nav.group.signin'
 			},
 			{
 				id: 'token-refresh',
-				label: 'nav.auth.tokenRefresh'
+				label: 'nav.auth.tokenRefresh',
+				group: 'nav.group.signin'
 			},
 			{
 				id: 'enterprise',
 				label: 'nav.auth.enterprise',
+				group: 'nav.group.signin',
 				platform: 'tenant',
 				// The SAML settings (those categories), or the tenant's own SAML identity below them
 				// (its read permission): either opens the page.
@@ -204,11 +195,36 @@ export const TENANT_AREAS: readonly NavArea[] = [
 			},
 			{
 				id: 'directory',
-				label: 'nav.auth.directory'
+				label: 'nav.auth.directory',
+				group: 'nav.group.signin'
+			},
+			{
+				id: 'session-profiles',
+				label: 'nav.auth.sessionProfiles',
+				group: 'nav.group.sessionToken',
+				// In platform scope: the platform's session profiles and its Default.
+				details: true,
+				// The profiles API answers to the session settings' access (SSO is held with them).
+				requires: { settings: ['session'] }
+			},
+			{
+				id: 'logout',
+				label: 'nav.auth.logout',
+				group: 'nav.group.sessionToken',
+				platform: 'tenant',
+				requires: { settings: ['session'] }
+			},
+			{
+				id: 'tokens',
+				label: 'nav.auth.tokens',
+				group: 'nav.group.sessionToken',
+				platform: 'tenant',
+				requires: { settings: ['oauth', 'tokens', 'security', 'federation', 'assurance'] }
 			},
 			{
 				id: 'protection',
 				label: 'nav.auth.protection',
+				spaced: true,
 				platform: 'tenant',
 				requires: { settings: ['rate-limit'] }
 			}
@@ -223,40 +239,47 @@ export const TENANT_AREAS: readonly NavArea[] = [
 			{
 				id: 'branding',
 				label: 'nav.custom.branding',
+				group: 'nav.group.look',
 				// The theme editor: …/branding/new and …/branding/<theme id>.
 				details: true
 			},
 			{
 				id: 'login-ui',
-				label: 'nav.custom.loginUi'
+				label: 'nav.custom.loginUi',
+				group: 'nav.group.look'
 			},
 			{
 				id: 'screens',
 				label: 'nav.custom.screens',
+				group: 'nav.group.look',
 				// The screen builder: …/screens/new and …/screens/<screen id>.
 				details: true
 			},
 			{
 				id: 'account-page',
 				label: 'nav.custom.accountPage',
+				group: 'nav.group.look',
 				// The account page editor: …/account-page/<page id>.
 				details: true
 			},
 			{
 				id: 'launchers',
 				label: 'nav.custom.launchers',
+				group: 'nav.group.docs',
 				// The launcher editor: …/launchers/new and …/launchers/<launcher id>.
 				details: true
 			},
 			{
 				id: 'statements',
 				label: 'nav.custom.statements',
+				group: 'nav.group.docs',
 				// The statement page: …/statements/new and …/statements/<statement id>.
 				details: true
 			},
 			{
 				id: 'emails',
-				label: 'nav.custom.emails'
+				label: 'nav.custom.emails',
+				spaced: true
 			}
 		]
 	},
@@ -318,33 +341,40 @@ export const TENANT_AREAS: readonly NavArea[] = [
 			{
 				id: 'general',
 				label: 'nav.set.general',
+				group: 'nav.group.basics',
 				platform: 'tenant'
 			},
 			{
 				id: 'tenant-config',
-				label: 'nav.set.tenantConfig'
-			},
-			{
-				id: 'signing-keys',
-				label: 'nav.set.signingKeys',
-				platform: 'tenant'
-			},
-			{
-				id: 'runtime',
-				label: 'nav.set.runtime'
+				label: 'nav.set.tenantConfig',
+				group: 'nav.group.basics'
 			},
 			{
 				id: 'domains',
 				label: 'nav.set.domains',
+				group: 'nav.group.basics',
+				platform: 'tenant'
+			},
+			{
+				id: 'runtime',
+				label: 'nav.set.runtime',
+				group: 'nav.group.basics'
+			},
+			{
+				id: 'signing-keys',
+				label: 'nav.set.signingKeys',
+				group: 'nav.group.secLaw',
 				platform: 'tenant'
 			},
 			{
 				id: 'compliance',
-				label: 'nav.set.compliance'
+				label: 'nav.set.compliance',
+				group: 'nav.group.secLaw'
 			},
 			{
 				id: 'authorization',
 				label: 'nav.set.authorization',
+				group: 'nav.group.secLaw',
 				platform: 'tenant',
 				// The settings of these categories, or the Check API keys (their read or write permission).
 				requires: {
@@ -355,6 +385,7 @@ export const TENANT_AREAS: readonly NavArea[] = [
 			{
 				id: 'team',
 				label: 'nav.set.team',
+				group: 'nav.group.admins',
 				platform: 'tenant',
 				// The administrators (their read permission) or how they sign in (those settings).
 				requires: {
@@ -367,6 +398,7 @@ export const TENANT_AREAS: readonly NavArea[] = [
 			{
 				id: 'team-groups',
 				label: 'nav.set.teamGroups',
+				group: 'nav.group.admins',
 				platform: 'tenant',
 				requires: { permission: 'admin:admin_users:read' },
 				// …/team-groups/<id>: a group's page.
@@ -375,6 +407,7 @@ export const TENANT_AREAS: readonly NavArea[] = [
 			{
 				id: 'team-roles',
 				label: 'nav.set.teamRoles',
+				group: 'nav.group.admins',
 				platform: 'tenant',
 				requires: { permission: 'admin:admin_roles:read' },
 				// …/team-roles/<id> and …/team-roles/new: a role's page.
@@ -383,6 +416,7 @@ export const TENANT_AREAS: readonly NavArea[] = [
 			{
 				id: 'team-ip-allowlist',
 				label: 'nav.set.teamIpAllowlist',
+				group: 'nav.group.admins',
 				platform: 'tenant',
 				// Which addresses the tenant's administrators may sign in from (not end users).
 				requires: { permission: 'admin:ip_allowlist:read' }

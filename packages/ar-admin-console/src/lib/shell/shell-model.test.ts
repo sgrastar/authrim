@@ -111,6 +111,26 @@ describe('shell model', () => {
 		expect(last?.type === 'item' && last.spaced).toBe(true);
 	});
 
+	it('captions every multi-item group and sets a lone last item apart', () => {
+		for (const [path, lone] of [
+			['/admin/authentication/methods', 'protection'],
+			['/admin/customization/branding', 'emails']
+		] as const) {
+			const rows = subNavRows(resolveNavPath(path)!, t).filter((row) => row.type !== 'scope');
+			const item = rows.find((row) => row.type === 'item' && row.key.endsWith(`:${lone}`));
+			expect(item?.type === 'item' && item.spaced).toBe(true);
+			expect(rows.at(-1)).toBe(item);
+		}
+		const users = subNavRows(resolveNavPath('/admin/users/all')!, t)
+			.filter((row) => row.type === 'caption')
+			.map((row) => row.label);
+		expect(users).toEqual(['nav.group.people', 'nav.group.lifecycle', 'nav.group.handling']);
+		const settings = subNavRows(resolveNavPath('/admin/settings/general')!, t)
+			.filter((row) => row.type === 'caption')
+			.map((row) => row.label);
+		expect(settings).toEqual(['nav.group.basics', 'nav.group.secLaw', 'nav.group.admins']);
+	});
+
 	it('gives the drawer one section per header category', () => {
 		const location = resolveNavPath('/admin/access/roles')!;
 		const sections = drawerSections(location, t);
