@@ -167,6 +167,13 @@
 		return formatReleaseValue(item.value);
 	}
 
+	/** A click on the row's empty space (not on the box or the label, which the browser toggles itself) flips an optional item. */
+	function toggleReleaseRow(event: MouseEvent, item: ReleaseItem): void {
+		const target = event.target as HTMLElement | null;
+		if (target?.closest('input, label')) return;
+		releaseChoices[item.name] = !(releaseChoices[item.name] ?? releaseDefaultChecked(item));
+	}
+
 	function getActingAsDisplayName(actingAs: ConsentActingAsInfo): string {
 		return actingAs.name || actingAs.email;
 	}
@@ -462,7 +469,13 @@
 						{/each}
 						{#each optionalRelease as item, index (item.name)}
 							{@const checkId = `release-optional-${index}`}
-							<li class="release-row" data-release-item={item.name} data-required="false">
+							<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
+							<li
+								class="release-row release-row--clickable"
+								data-release-item={item.name}
+								data-required="false"
+								onclick={(event) => toggleReleaseRow(event, item)}
+							>
 								<input
 									id={checkId}
 									type="checkbox"
@@ -692,6 +705,10 @@
 		padding: 6px 10px;
 		border-radius: var(--radius-sm, 8px);
 		background: var(--bg-subtle);
+	}
+
+	.release-row--clickable {
+		cursor: pointer;
 	}
 
 	.release-row__check {
