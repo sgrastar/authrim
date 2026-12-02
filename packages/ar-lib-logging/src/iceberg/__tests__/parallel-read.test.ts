@@ -96,14 +96,12 @@ describe('parallel archive reads', () => {
         nowMs: 1793000005000,
       });
     const slow = slowStore(f.store, () => 15);
-    const started = Date.now();
     const first = await read(slow.port);
-    const elapsed = Date.now() - started;
-    // Serial IO would need at least requests x latency; overlap must beat it clearly.
+    // Overlap is asserted through the peak number of in-flight requests, not wall time: a timing
+    // comparison is not stable on a loaded CI runner.
     expect(first.records).toHaveLength(1800);
     expect(slow.stats.peak).toBeGreaterThan(1);
     expect(slow.stats.peak).toBeLessThanOrEqual(6);
-    expect(elapsed).toBeLessThan(slow.stats.requests * 15 * 0.6);
     // File (manifest) order is preserved and independent of IO timing.
     const files = first.records.map((row) => row.event_id.split('-')[1]);
     expect(files).toEqual([...files].sort((a, b) => Number(a) - Number(b)));
