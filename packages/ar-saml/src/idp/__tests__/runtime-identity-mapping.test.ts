@@ -69,8 +69,10 @@ import {
   type SAMLAttributeRelease,
 } from '../release-items';
 import {
+  buildIdentityMappingSourceValues,
   buildSAMLAttributesForSPWithDiagnostics,
   resolveSAMLIdentityMappingFieldMappingBinding,
+  type SAMLAttributeSubject,
 } from '../attributes';
 import { withSAMLAssuranceAttributes } from '../identity-assurance';
 import {
@@ -1093,6 +1095,261 @@ describe('the identity mapping of an SP in a deployed tenant', () => {
       expect(await read('sub', user)).toEqual([['user-a']]);
       expect(await read('user_id', user)).toEqual([['user-a']]);
     });
+
+    it('read a tenant-defined field from the prepared tenant fields, never from the custom claims', async () => {
+      const read = async (
+        path: string,
+        entryId: string,
+        user: SAMLAttributeSubject,
+        namespace = 'authrim.canonical',
+        byAlias = false,
+        aliased = byAlias
+      ) => {
+        const identityMapping = withExplicitMappingGraphs(
+          {
+            role: 'idp' as const,
+            tenantId: 'tenant-a',
+            localEntityId: 'https://idp.example.test',
+            partnerEntityId: PRODUCTION_SP_ENTITY_ID,
+            catalog: {
+              identity: { id: 'c', version: '1', contentHash: 'h', compatibilityRange: '*' },
+              entries: [
+                {
+                  id: entryId,
+                  namespace: 'authrim.canonical',
+                  path,
+                  ...(aliased ? { aliases: [{ namespace, path }] } : {}),
+                  valueType: 'string',
+                  cardinality: 'single' as const,
+                  classification: 'internal' as const,
+                  targetType: 'canonical' as const,
+                },
+                {
+                  id: 'dest.x',
+                  namespace: 'saml.attribute',
+                  path: 'x',
+                  valueType: 'string',
+                  cardinality: 'single' as const,
+                  classification: 'internal' as const,
+                  targetType: 'destination-only' as const,
+                },
+              ],
+            },
+            edges: [
+              {
+                id: 'e',
+                sourceRef: {
+                  side: 'source' as const,
+                  namespace,
+                  path,
+                  ...(byAlias ? {} : { catalogEntryId: entryId }),
+                },
+                targetRef: { side: 'destination' as const, namespace: 'saml.attribute', path: 'x' },
+              },
+            ],
+          },
+          true
+        );
+        return buildSAMLAttributesForSPWithDiagnostics(user, {
+          attributeMapping: {},
+          ...identityMapping,
+          entityId: PRODUCTION_SP_ENTITY_ID,
+          identityMapping,
+        }).attributes.map((attribute) => attribute.values);
+      };
+      const user: SAMLAttributeSubject = {
+        id: 'user-a',
+        email: 'a@b.c',
+        customClaims: { affiliation: 'shadow', unit: 'shadow' },
+        customFields: { department: 'shadow' },
+        tenantFields: {
+          affiliation: 'student',
+          department: 'library',
+          email: 'shadow@example.test',
+          locale: 'ja',
+          uid: 'u-1',
+          created_at: '2020-01-01',
+        },
+      };
+      // The tenant's fields (entries made from its schemas), from the prepared values.
+      expect(await read('affiliation', 'field.canonical.affiliation', user)).toEqual([['student']]);
+      expect(await read('department', 'field.canonical.department', user)).toEqual([['library']]);
+      // By the alias the catalog gives the field too, when the reference names the entry, and
+      // when it names only the alias (the runtime's entries carry `oidc:<key>`).
+      expect(
+        await read('affiliation', 'field.canonical.affiliation', user, 'oidc', false, true)
+      ).toEqual([['student']]);
+      // The runtime's entries carry no alias: the `oidc:<key>` form is known as the field's.
+      expect(await read('affiliation', 'field.canonical.affiliation', user, 'oidc')).toEqual([
+        ['student'],
+      ]);
+      expect(await read('affiliation', 'field.canonical.affiliation', user, 'oidc', true)).toEqual([
+        ['student'],
+      ]);
+      // A reference into the custom fields that carries the field's id names another place: it
+      // reads nothing by the field's key.
+      expect(
+        await read('affiliation', 'field.canonical.affiliation', user, 'authrim.custom_fields')
+      ).toEqual([]);
+      // The subject's own key wins over a tenant field of the same name.
+      expect(await read('email', 'field.canonical.email', user)).toEqual([['a@b.c']]);
+      // A standard canonical field the subject lacks is not filled from a tenant field, though
+      // the seeded catalog gives it an entry of the same id form.
+      expect(await read('locale', 'field.canonical.locale', user)).toEqual([]);
+      // A tenant's own `uid` field is one; the system's uid (`authrim.system:uid`) reads the id.
+      expect(await read('uid', 'field.canonical.uid', user)).toEqual([['u-1']]);
+      expect(await read('uid', 'field.canonical.uid', user, 'authrim.system')).toEqual([
+        ['user-a'],
+      ]);
+      // A system reference that carries the field's id names another place: it reads nothing,
+      // whatever alias a saved catalog gives the entry.
+      expect(
+        await read('affiliation', 'field.canonical.affiliation', user, 'authrim.system')
+      ).toEqual([]);
+      expect(
+        await read(
+          'affiliation',
+          'field.canonical.affiliation',
+          user,
+          'authrim.system',
+          false,
+          true
+        )
+      ).toEqual([]);
+      // A tenant's own `created_at` is one (the seed has no such canonical entry); the system's
+      // is `authrim.profile:created_at` (`system.identity.created_at`), which reads another place.
+      expect(await read('created_at', 'field.canonical.created_at', user)).toEqual([
+        ['2020-01-01'],
+      ]);
+      expect(
+        await read('created_at', 'system.identity.created_at', user, 'authrim.profile')
+      ).toEqual([]);
+      // One id named both for the tenant field and for a system read is a conflict, in either
+      // order: the values are matched by id.
+      const sameId = (namespace: string) => ({
+        side: 'source' as const,
+        namespace,
+        path: 'affiliation',
+        catalogEntryId: 'field.canonical.affiliation',
+      });
+      const tenantCatalog = {
+        identity: { id: 'c', version: '1', contentHash: 'h', compatibilityRange: '*' },
+        entries: [
+          {
+            id: 'field.canonical.affiliation',
+            namespace: 'authrim.canonical',
+            path: 'affiliation',
+            valueType: 'string',
+            cardinality: 'single' as const,
+            classification: 'internal' as const,
+            targetType: 'canonical' as const,
+          },
+        ],
+      };
+      const target = (path: string) => ({
+        side: 'destination' as const,
+        namespace: 'saml.attribute',
+        path,
+      });
+      for (const order of [
+        ['authrim.canonical', 'authrim.system'],
+        ['authrim.system', 'authrim.canonical'],
+      ]) {
+        expect(() =>
+          buildIdentityMappingSourceValues(
+            user,
+            order.map((namespace, index) => ({
+              id: `e${index}`,
+              sourceRef: sameId(namespace),
+              targetRef: target(`x${index}`),
+            })),
+            tenantCatalog
+          )
+        ).toThrow();
+      }
+      // So is one place (`oidc:affiliation`) named with the tenant field's id and without any
+      // id: a reference without an id is matched to the value by place, in either order.
+      const samePlace = (withId: boolean) => ({
+        side: 'source' as const,
+        namespace: 'oidc',
+        path: 'affiliation',
+        ...(withId ? { catalogEntryId: 'field.canonical.affiliation' } : {}),
+      });
+      const twoEntries = {
+        ...tenantCatalog,
+        entries: [
+          ...tenantCatalog.entries,
+          {
+            id: 'oidc.affiliation',
+            namespace: 'oidc',
+            path: 'affiliation',
+            valueType: 'string',
+            cardinality: 'single' as const,
+            classification: 'internal' as const,
+            targetType: 'canonical' as const,
+          },
+        ],
+      };
+      for (const order of [
+        [true, false],
+        [false, true],
+      ]) {
+        expect(() =>
+          buildIdentityMappingSourceValues(
+            user,
+            order.map((withId, index) => ({
+              id: `p${index}`,
+              sourceRef: samePlace(withId),
+              targetRef: target(`y${index}`),
+            })),
+            twoEntries
+          )
+        ).toThrow();
+      }
+      // Without the tenant's fields (no owner, the platform's mapping, an SP-carried one), or
+      // with none for this field, every reference reads the subject as before: the same edges
+      // are no conflict, and both read nothing.
+      const { tenantFields: _unused, ...withoutFields } = user;
+      for (const subject of [
+        withoutFields,
+        { ...withoutFields, tenantFields: { department: 'x' } },
+      ]) {
+        expect(
+          buildIdentityMappingSourceValues(
+            subject,
+            [true, false].map((withId, index) => ({
+              id: `p${index}`,
+              sourceRef: samePlace(withId),
+              targetRef: target(`y${index}`),
+            })),
+            twoEntries
+          ).map((envelope) => envelope.value)
+        ).toEqual([undefined, undefined]);
+      }
+      // The custom claims and custom fields are never read by a canonical key.
+      expect(await read('unit', 'field.canonical.unit', user)).toEqual([]);
+      // The prepared values are no place of their own: a path into them reads nothing.
+      expect(
+        buildIdentityMappingSourceValues(
+          user,
+          [
+            {
+              id: 'direct',
+              sourceRef: {
+                side: 'source' as const,
+                namespace: 'authrim.profile',
+                path: 'tenantFields.affiliation',
+              },
+              targetRef: { side: 'destination' as const, namespace: 'saml.attribute', path: 'x' },
+            },
+          ],
+          {
+            identity: { id: 'c', version: '1', contentHash: 'h', compatibilityRange: '*' },
+            entries: [],
+          }
+        ).map((envelope) => envelope.value)
+      ).toEqual([undefined]);
+    });
   });
 
   describe('what a mapping may release, and from what', () => {
@@ -1435,6 +1692,30 @@ describe('the identity mapping of an SP in a deployed tenant', () => {
     );
     const spConfig = productionSpConfig(undefined, { identityMapping: own });
     expect(await resolve(spConfig)).toBe(own);
+    expect(mocks.resolveBinding).not.toHaveBeenCalled();
+  });
+
+  it('drops the owner an SP-carried mapping names: only the compiler records one', async () => {
+    const graph = { catalog: { identity: { id: 'c' }, entries: [] }, edges: [] };
+    const own = withExplicitMappingGraphs(
+      {
+        ...graph,
+        ownerTenantId: 'tenant-a',
+        defaultBinding: { ...graph, ownerTenantId: 'tenant-a' },
+        bindings: [
+          { ...graph, partnerEntityId: 'https://sp.example.test', ownerTenantId: 'tenant-a' },
+        ],
+        nameId: { edges: [], transforms: [], ownerTenantId: 'tenant-a' } as never,
+      },
+      true
+    );
+    const resolved = await resolve(productionSpConfig(undefined, { identityMapping: own }));
+    expect(resolved).not.toHaveProperty('ownerTenantId');
+    expect(resolved?.defaultBinding).not.toHaveProperty('ownerTenantId');
+    expect(resolved?.bindings?.[0]).not.toHaveProperty('ownerTenantId');
+    expect(resolved?.nameId).not.toHaveProperty('ownerTenantId');
+    expect(resolved?.nameId).toEqual({ edges: [], transforms: [] });
+    expect(resolved?.bindings?.[0]?.partnerEntityId).toBe('https://sp.example.test');
     expect(mocks.resolveBinding).not.toHaveBeenCalled();
   });
 
