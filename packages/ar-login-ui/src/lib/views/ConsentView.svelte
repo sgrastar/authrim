@@ -725,6 +725,7 @@
 		font-size: 0.75rem;
 		color: var(--text-secondary);
 		overflow-wrap: anywhere;
+		text-align: right;
 	}
 
 	/* A statement's description is HTML (runtime-consent-html.ts): its links are the document's. */
