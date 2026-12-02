@@ -7,12 +7,18 @@ const state = vi.hoisted(() => ({
   exceptionsFail: false,
   institutionSettings: new Map<string, unknown>(),
   settingsReads: 0,
+  /** Attempts to read the tenant's own fields for the subject (the first step of such a read). */
+  fieldReads: 0,
 }));
 vi.mock('@authrim/ar-lib-core', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@authrim/ar-lib-core')>()),
   resolveEffectiveSettings: async () => {
     state.settingsReads += 1;
     return Object.fromEntries(state.institutionSettings);
+  },
+  loadFeatureConfig: async () => {
+    state.fieldReads += 1;
+    return { enabled: false, introspectionEnabled: false, maxClaimsPerTarget: 50 };
   },
   // The Admin database: only the exceptions are read here.
   requireAdminDatabaseAdapter: () => ({
@@ -86,6 +92,63 @@ describe('a persistent NameID the mapping makes', () => {
     state.exceptionsFail = false;
     state.institutionSettings.clear();
     state.settingsReads = 0;
+    state.fieldReads = 0;
+  });
+
+  it('reads a tenant field copied into the NameID only for an owner the compiler recorded', async () => {
+    const sourceRef = { side: 'source', namespace: 'authrim.canonical', path: 'affiliation' };
+    const graph = {
+      edges: [{ id: 'copy-affiliation', sourceRef, targetRef: nameid }],
+      transforms: [],
+      validationRules: [],
+    };
+    const catalog = {
+      identity: { id: 'c', version: '1', contentHash: 'c', compatibilityRange: '*' },
+      entries: [
+        {
+          id: 'field.canonical.affiliation',
+          namespace: sourceRef.namespace,
+          path: sourceRef.path,
+          valueType: 'string',
+          cardinality: 'single',
+          classification: 'internal',
+          targetType: 'canonical',
+        },
+        {
+          id: 'destination.nameid',
+          namespace: nameid.namespace,
+          path: nameid.path,
+          valueType: 'string',
+          cardinality: 'single',
+          classification: 'internal',
+          targetType: 'destination-only',
+        },
+      ],
+    };
+    // An owner named anywhere under the saved `nameId` (itself, a default binding, a binding) is
+    // not the compiler's: the copy takes the graph alone, so no field is read.
+    state.mapping = mapping([], {
+      catalog,
+      tenantId: 'tenant-a',
+      nameId: {
+        ...withExplicitMappingGraphs(graph),
+        ownerTenantId: 'tenant-a',
+        defaultBinding: { catalog, ...graph, ownerTenantId: 'tenant-a' },
+        bindings: [{ catalog, ...graph, partnerEntityId: SP, ownerTenantId: 'tenant-a' }],
+      },
+    });
+    await (await resolve())?.().catch(() => undefined);
+    expect(state.fieldReads).toBe(0);
+
+    // The owner the compiler records on the mapping itself: the field is read.
+    state.mapping = mapping([], {
+      catalog,
+      tenantId: 'tenant-a',
+      ownerTenantId: 'tenant-a',
+      nameId: withExplicitMappingGraphs(graph),
+    });
+    await (await resolve())?.().catch(() => undefined);
+    expect(state.fieldReads).toBe(1);
   });
 
   it('enriches a plain NameID copy from institution settings only after approval', async () => {

@@ -687,7 +687,10 @@ async function loadMappedCustomClaimSources(
         : input.sourceAttributes) ?? {}
     );
     for (const key of missingKeys()) {
-      if (attributes[key] != null) claims = { ...claims, [key]: attributes[key] };
+      // Own keys only: a field called `constructor` must not read Object's.
+      if (Object.hasOwn(attributes, key) && attributes[key] != null) {
+        claims = { ...claims, [key]: attributes[key] };
+      }
     }
   }
 

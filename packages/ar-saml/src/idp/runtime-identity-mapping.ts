@@ -274,7 +274,7 @@ export async function resolveSAMLRuntimeIdentityMapping(
     );
   }
   if (configured?.catalog || configured?.defaultBinding || configured?.bindings?.length) {
-    return configured;
+    return withoutMappingOwner(configured);
   }
 
   const adapter = requireAdminDatabaseAdapter(env, 'saml-identity-mapping');
@@ -287,6 +287,40 @@ export async function resolveSAMLRuntimeIdentityMapping(
     spConfig,
   });
   return compiled.runtime;
+}
+
+/**
+ * An inline mapping (saved with the SP's config) without any owner it names: only the runtime
+ * compiler records `ownerTenantId`, from the Mapping Set's activation, and a release that reads
+ * the tenant's own fields trusts no other record of it.
+ */
+function withoutMappingOwner(
+  config: SAMLIdentityMappingReleaseConfig
+): SAMLIdentityMappingReleaseConfig {
+  const namesOwner = (binding: object) =>
+    (binding as { ownerTenantId?: string }).ownerTenantId !== undefined;
+  const nameId = config.nameId;
+  if (
+    !namesOwner(config) &&
+    !(config.defaultBinding && namesOwner(config.defaultBinding)) &&
+    !config.bindings?.some(namesOwner) &&
+    !(nameId && namesOwner(nameId))
+  ) {
+    return config;
+  }
+  const { ownerTenantId: _inline, defaultBinding, bindings, nameId: _nameId, ...rest } = config;
+  return {
+    ...rest,
+    ...(defaultBinding ? { defaultBinding: withoutBindingOwner(defaultBinding) } : {}),
+    ...(bindings ? { bindings: bindings.map(withoutBindingOwner) } : {}),
+    // The NameID graph is spread over the binding when the NameID is made (release-items).
+    ...(nameId ? { nameId: withoutBindingOwner(nameId) } : {}),
+  };
+}
+
+function withoutBindingOwner<T extends object>(binding: T): Omit<T, 'ownerTenantId'> {
+  const { ownerTenantId: _inline, ...rest } = binding as T & { ownerTenantId?: string };
+  return rest;
 }
 
 /** Where a mapping writes the persistent NameID it makes. */
@@ -447,6 +481,7 @@ async function compileSAMLRuntimeIdentityMappingFromAdapters(input: {
     id: binding.id,
     role: 'idp',
     tenantId,
+    ownerTenantId,
     localEntityId: idpEntityId,
     partnerEntityId: spConfig.entityId,
     catalog,

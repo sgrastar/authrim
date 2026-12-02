@@ -399,7 +399,7 @@ async function prepareSAMLMappedIdentifiers(input: {
     {
       catalog: binding.catalog,
       edges: binding.edges,
-      sourceValues: buildIdentityMappingSourceValues(input.subject, binding.edges),
+      sourceValues: buildIdentityMappingSourceValues(input.subject, binding.edges, binding.catalog),
       runtimeContext: {
         identifiers: prepared.identifiers,
         suppressedIdentifiers: prepared.suppressed,
@@ -458,7 +458,15 @@ export async function resolveSAMLMappedNameID(input: {
         tenantId: input.tenantId,
         userId: input.userInfo.id,
         requestScope: input,
-        identityMapping: { ...identityMapping, ...graph },
+        // The NameID's graph over the mapping, and only the graph: nothing else saved under
+        // `nameId` (an owner, a binding) may reach the binding the subject is prepared for.
+        identityMapping: {
+          ...identityMapping,
+          edges: graph.edges,
+          graphRules: graph.graphRules,
+          transforms: graph.transforms,
+          validationRules: graph.validationRules,
+        },
         mappingContext: {
           role: 'idp',
           tenantId: input.tenantId,
@@ -485,7 +493,7 @@ export async function resolveSAMLMappedNameID(input: {
         catalog: identityMapping.catalog?.identity ? identityMapping.catalog : EMPTY_CATALOG,
         // Source safety above uses canonical subject reads, as attribute release does.
         sourceCatalogValidation: 'receiver',
-        sourceValues: buildIdentityMappingSourceValues(subject, graph.edges),
+        sourceValues: buildIdentityMappingSourceValues(subject, graph.edges, catalog),
         graphRules: graph.graphRules,
         edges: graph.edges,
         transforms: [],
