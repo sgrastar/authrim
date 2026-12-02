@@ -581,6 +581,8 @@ export const enServiceFlows: Record<keyof typeof jaServiceFlows, string> = {
 	'sf.fed.role.idpDesc': 'Authrim’s people can sign in through the federation’s institutions.',
 	'sf.fed.mappingSet.sp': 'Mapping (SP role)',
 	'sf.fed.mappingSet.idp': 'Mapping (IdP role)',
+	'sf.fed.required.hint':
+		'Attributes ticked as required are always released to every service of this federation (they cannot be unticked on the consent screen). People without a value cannot sign in to those services.',
 	'sf.fed.mappingSet.failed': 'The mappings could not be loaded.',
 	'sf.fed.idpSelection.label': 'How people pick their institution',
 	'sf.fed.idpSelection.authrim': 'Authrim’s search page',

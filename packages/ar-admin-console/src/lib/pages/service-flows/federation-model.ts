@@ -40,6 +40,8 @@ export interface FederationForm {
 	discoveryServiceUrl: string;
 	/** Entities set aside (the connection's page edits them; the wizard starts with none). */
 	excludedEntityIds: string[];
+	/** Attributes every service provider of the federation must receive (locked on the consent screen). */
+	spRequiredAttributes: string[];
 	/** Only entities registered by one of these authorities take part; empty: any (one per line). */
 	registrationAuthorities: string;
 }
@@ -68,6 +70,7 @@ export function emptyFederationForm(direction: Direction | '' = ''): FederationF
 		idpSelectionMode: 'authrim_search',
 		discoveryServiceUrl: '',
 		excludedEntityIds: [],
+		spRequiredAttributes: [],
 		registrationAuthorities: ''
 	};
 }
@@ -87,6 +90,7 @@ export function federationFormOf(source: FederationSource): FederationForm {
 		idpSelectionMode: source.idpSelection.mode,
 		discoveryServiceUrl: source.idpSelection.discoveryServiceUrl,
 		excludedEntityIds: [...source.excludedEntityIds],
+		spRequiredAttributes: [...source.spRequiredAttributes],
 		registrationAuthorities: source.registrationAuthorities.join('\n')
 	};
 }
@@ -273,6 +277,17 @@ export function federationPayload(
 			...record(base.exceptions),
 			excludedEntityIds: [...new Set(form.excludedEntityIds)]
 		},
+		// Written only while the SP role is on; otherwise whatever is stored stays as it was.
+		...(form.spRole
+			? {
+					spRelease: {
+						...record(base.spRelease),
+						requiredAttributes: [...new Set(form.spRequiredAttributes)]
+					}
+				}
+			: base.spRelease !== undefined
+				? { spRelease: base.spRelease }
+				: {}),
 		idpSelection:
 			form.idpRole && form.idpSelectionMode === 'external_ds'
 				? {

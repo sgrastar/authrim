@@ -543,6 +543,15 @@
 							bind:outputChosen
 							bind:sendable={sendableAttributes}
 							requested={outputSelected ? null : requestedCounts}
+							required={outputSelected || !form?.spRole
+								? null
+								: {
+										value: form.spRequiredAttributes,
+										onchange: (next) => {
+											if (form) form.spRequiredAttributes = next;
+										},
+										hint: t('sf.fed.required.hint')
+									}}
 						/>
 					{/key}
 					{#if outputSelected}

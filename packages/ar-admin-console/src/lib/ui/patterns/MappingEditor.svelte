@@ -4,6 +4,7 @@
 	import { t } from '#lib/i18n/i18n.svelte.js';
 	import type { MessageKey } from '#lib/i18n/messages/ja.js';
 	import { useBusy } from '../busy/busy';
+	import BusyScope from '../busy/BusyScope.svelte';
 	import Icon from '../icons/Icon.svelte';
 	import Button from '../primitives/Button.svelte';
 	import ActionMenu from '../primitives/ActionMenu.svelte';
@@ -77,6 +78,18 @@
 		field?: string;
 		/** A line of its own under an attribute's name once its row is open (counts, a hint). */
 		targetNote?: (key: string) => string | undefined;
+		/**
+		 * A "required" checkbox on each eligible row, in a column of its own that is visible without
+		 * opening the row (the federation's attributes every service must receive).
+		 */
+		requiredControl?: {
+			has: (key: string) => boolean;
+			set: (key: string, on: boolean) => void;
+			eligible: (target: MappingField) => boolean;
+			disabled?: boolean;
+			columnLabel: string;
+			label: (target: MappingField) => string;
+		} | null;
 	}
 
 	let {
@@ -90,7 +103,8 @@
 		targetLabel = direction === 'outbound' ? t('map.out.target') : t('map.in.target'),
 		invalid = $bindable(false),
 		field,
-		targetNote
+		targetNote,
+		requiredControl = null
 	}: Props = $props();
 
 	const uid = $props.id();
@@ -605,7 +619,7 @@
 	</span>
 {/snippet}
 
-<section class="mapping" aria-labelledby="{uid}-label">
+<section class="mapping" class:has-required={!!requiredControl} aria-labelledby="{uid}-label">
 	<p class="mapping__label" id="{uid}-label">{label}</p>
 
 	<div class="mapping__bar">
@@ -634,7 +648,8 @@
 			<div class="mapping__head" aria-hidden="true">
 				<span>{sourceLabel}</span><span class="mapping__head-flow">{t('map.transform')}</span><span
 					>{targetLabel}</span
-				>
+				>{#if requiredControl}<span class="mapping__head-req">{requiredControl.columnLabel}</span
+					>{/if}
 			</div>
 
 			<ul class="mapping__list">
@@ -710,6 +725,23 @@
 								<span class="mrow__chev" aria-hidden="true"><Icon name="caret" /></span>
 							</span>
 						</button>
+						{#if requiredControl && requiredControl.eligible(target)}
+							<!-- Beside the line's button, not inside it: ticking must not open the row. -->
+							<span class="mrow__req">
+								<!-- Its own busy scope: a mapping that is only looked at still takes this tick. -->
+								<BusyScope busy={!!requiredControl.disabled} isolate>
+									<Checkbox
+										hideLabel
+										size="sm"
+										changeMark="box"
+										checked={requiredControl.has(target.key)}
+										onchange={(event) =>
+											requiredControl.set(target.key, event.currentTarget.checked)}
+										>{requiredControl.label(target)}</Checkbox
+									>
+								</BusyScope>
+							</span>
+						{/if}
 						{#if isOpen}
 							<!-- While open, the source is chosen in place: over the line's source cell. -->
 							<div
@@ -1126,6 +1158,26 @@
 		display: grid;
 		gap: 8px;
 		min-width: 0;
+	}
+
+	/* A column for the "required" boxes: the lines' buttons stop before it. */
+	.mapping.has-required {
+		--map-cols: minmax(8rem, 1fr) minmax(11rem, 1.3fr) minmax(8rem, 1.15fr) 2.5rem 4rem;
+	}
+	.mapping.has-required .mrow__summary {
+		grid-column: 1 / 5;
+	}
+	.mapping__head-req {
+		grid-column: 5;
+		text-align: center;
+	}
+	.mrow__req {
+		display: flex;
+		grid-column: 5;
+		grid-row: 1;
+		align-items: center;
+		justify-content: center;
+		min-height: var(--control-h-dense);
 	}
 
 	.mapping__label {

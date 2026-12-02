@@ -777,6 +777,8 @@ export const de = {
 	'map.p.pathHint': 'z. B. address.city, groups[0]',
 	'map.s.whitespace': 'Leerzeichen vereinheitlichen',
 	'map.s.unicode': 'Zeichen vereinheitlichen',
+	'map.required.col': 'Pflicht',
+	'map.required.label': '{name} als Pflicht markieren',
 	'map.x.requiredUnset': 'Pflichtfeld, aber noch nichts zugeordnet.',
 	'map.c.generate': 'Wert erzeugen',
 	'map.t.constant_text': 'Fester Text',

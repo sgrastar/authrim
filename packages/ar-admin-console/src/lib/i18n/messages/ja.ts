@@ -765,6 +765,8 @@ export const ja = {
 	'map.p.pathHint': '例: address.city、groups[0]',
 	'map.s.whitespace': '空白をそろえる',
 	'map.s.unicode': '文字の形をそろえる',
+	'map.required.col': '必須',
+	'map.required.label': '{name} を必須にする',
 	'map.x.requiredUnset': '必須の属性ですが、まだ割り当てていません。',
 	'map.c.generate': '値の生成',
 	'map.t.constant_text': '決まった文字',

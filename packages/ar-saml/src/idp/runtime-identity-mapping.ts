@@ -244,14 +244,21 @@ function bindingGraphs(binding: unknown): unknown[][] {
  * Such an SP names only its mapping set (buildFederationRuntimeConfig): nobody set a policy for
  * it, and with none the runtime adds no destination entry, so every mapped attribute would be
  * dropped. Its policy is its Destination Profile's own: each field required or optional as the
- * profile says, the default the console gives an SP it binds itself. A stored provider, even one
- * made from the federation, keeps the policy the Admin API checked for it.
+ * profile says, the default the console gives an SP it binds itself. The federation may also name
+ * attributes it requires of every SP (`requiredNames`, from its spRelease): those are required
+ * even when the profile reads them optional; names the profile lacks are ignored. A stored
+ * provider, even one made from the federation, keeps the policy the Admin API checked for it.
  */
 export function federationReleasePolicy(
-  fields: readonly Pick<DestinationProfileConsentField, 'key' | 'required'>[]
+  fields: readonly Pick<DestinationProfileConsentField, 'key' | 'required'>[],
+  requiredNames?: readonly string[]
 ): DestinationFieldReleasePolicies {
+  const federationRequired = new Set(requiredNames ?? []);
   return Object.fromEntries(
-    fields.map((field) => [field.key, field.required ? 'required' : 'optional'])
+    fields.map((field) => [
+      field.key,
+      field.required || federationRequired.has(field.key) ? 'required' : 'optional',
+    ])
   );
 }
 
@@ -426,7 +433,11 @@ async function compileSAMLRuntimeIdentityMappingFromAdapters(input: {
   let fieldPolicies = configured?.destinationFieldPolicies;
   if (!fieldPolicies && spConfig.aggregateImport?.runtimeResolved) {
     const profile = await loadDescriptor();
-    if (profile) fieldPolicies = federationReleasePolicy(profile.fields);
+    if (profile)
+      fieldPolicies = federationReleasePolicy(
+        profile.fields,
+        configured?.federationRequiredAttributes
+      );
   }
   const policyKeys = Object.keys(fieldPolicies ?? {});
   let catalog = binding.catalog;

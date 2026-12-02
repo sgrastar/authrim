@@ -605,6 +605,8 @@ export const deServiceFlows: Record<keyof typeof jaServiceFlows, string> = {
 		'Die Personen in Authrim können sich über die Einrichtungen der Föderation anmelden.',
 	'sf.fed.mappingSet.sp': 'Mapping (SP-Rolle)',
 	'sf.fed.mappingSet.idp': 'Mapping (IdP-Rolle)',
+	'sf.fed.required.hint':
+		'Als Pflicht markierte Attribute werden an alle Dienste dieser Föderation immer übermittelt (auf dem Zustimmungsbildschirm lassen sie sich nicht abwählen). Personen ohne Wert können sich bei diesen Diensten nicht anmelden.',
 	'sf.fed.mappingSet.failed': 'Die Mappings konnten nicht geladen werden.',
 	'sf.fed.idpSelection.label': 'Wie Personen ihre Einrichtung wählen',
 	'sf.fed.idpSelection.authrim': 'Suchseite von Authrim',

@@ -759,6 +759,8 @@ export const en = {
 	'map.p.pathHint': 'e.g. address.city, groups[0]',
 	'map.s.whitespace': 'Normalise spaces',
 	'map.s.unicode': 'Normalise characters',
+	'map.required.col': 'Required',
+	'map.required.label': 'Make {name} required',
 	'map.x.requiredUnset': 'Required, but nothing is assigned yet.',
 	'map.c.generate': 'Generate a value',
 	'map.t.constant_text': 'Fixed text',

@@ -24,6 +24,7 @@ describe('whether the form changed', () => {
 		const edited = { ...form(), name: 'Other' };
 		expect(formChanged(edited, original)).toBe(true);
 		expect(formChanged({ ...form(), excludedEntityIds: [] }, original)).toBe(true);
+		expect(formChanged({ ...form(), spRequiredAttributes: ['urn:a'] }, original)).toBe(true);
 	});
 });
 
