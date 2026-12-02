@@ -1599,6 +1599,10 @@ type RootTranslation = {
 	 */
 	consent_release_purpose: string;
 	/**
+	 * (​g​e​n​e​r​a​t​e​d​ ​a​f​t​e​r​ ​y​o​u​ ​a​l​l​o​w​)
+	 */
+	consent_release_deferred: string;
+	/**
 	 * A​c​c​o​u​n​t​ ​i​d​e​n​t​i​f​i​e​r
 	 */
 	consent_claim_sub: string;
@@ -3722,6 +3726,10 @@ export type TranslationFunctions = {
 	 * Purpose
 	 */
 	consent_release_purpose: () => LocalizedString;
+	/**
+	 * (generated after you allow)
+	 */
+	consent_release_deferred: () => LocalizedString;
 	/**
 	 * Account identifier
 	 */

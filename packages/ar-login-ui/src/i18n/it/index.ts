@@ -423,6 +423,7 @@ const it = createTranslation({
 	consent_release_hint:
 		'Le voci contrassegnate come obbligatorie vengono sempre condivise se consenti. Deseleziona le voci facoltative che non vuoi condividere.',
 	consent_release_purpose: 'Finalità',
+	consent_release_deferred: '(generato dopo il consenso)',
 	consent_claim_sub: 'Identificativo dell’account',
 	consent_claim_name: 'Nome completo',
 	consent_claim_given_name: 'Nome',

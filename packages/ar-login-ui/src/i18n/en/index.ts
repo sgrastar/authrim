@@ -431,6 +431,7 @@ const en = {
 	consent_release_hint:
 		'Items marked Required are always shared if you allow. Untick any optional item you do not want to share.',
 	consent_release_purpose: 'Purpose',
+	consent_release_deferred: '(generated after you allow)',
 	consent_claim_sub: 'Account identifier',
 	consent_claim_name: 'Full name',
 	consent_claim_given_name: 'First name',

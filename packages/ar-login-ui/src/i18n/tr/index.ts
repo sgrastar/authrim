@@ -422,6 +422,7 @@ const translation = {
 	consent_release_hint:
 		'Zorunlu olarak işaretlenen öğeler, izin verirseniz her zaman paylaşılır. Paylaşmak istemediğiniz isteğe bağlı öğelerin işaretini kaldırın.',
 	consent_release_purpose: 'Amaç',
+	consent_release_deferred: '(onaydan sonra oluşturulur)',
 	consent_claim_sub: 'Hesap tanımlayıcısı',
 	consent_claim_name: 'Ad soyad',
 	consent_claim_given_name: 'Ad',
