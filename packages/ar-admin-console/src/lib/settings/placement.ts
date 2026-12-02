@@ -157,7 +157,7 @@ export const LOGOUT: SettingsPageDef = {
 /** Settings → Signing keys: how the tenant signs ID tokens, and whether apps may choose. */
 export const SIGNING_KEYS: SettingsPageDef = {
 	id: 'signing-keys',
-	nav: 'settings/signing-keys',
+	nav: 'authentication/signing-keys',
 	title: 'set.page.signingKeys',
 	description: 'set.page.signingKeys.desc',
 	sections: [
@@ -470,7 +470,7 @@ export const GENERAL: SettingsPageDef = {
  */
 export const AUTHORIZATION: SettingsPageDef = {
 	id: 'authorization',
-	nav: 'settings/authorization',
+	nav: 'access/authorization',
 	title: 'set.page.authorization',
 	description: 'set.page.authorization.desc',
 	sections: [
