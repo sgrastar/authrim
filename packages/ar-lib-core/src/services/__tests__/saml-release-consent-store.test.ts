@@ -233,7 +233,10 @@ describe('SAML SP information release decisions', () => {
     const { adapter, db } = createDatabase();
     const ENTITLEMENT = '["attribute","eduPersonEntitlement",null]';
     const BLANK = '["attribute","blank",null]';
-    const many = Array.from({ length: 101 }, (_, n) => [`["attribute","a${n}",null]`, `A${n}`]);
+    const many: Array<[string, string]> = Array.from({ length: 101 }, (_, n) => [
+      `["attribute","a${n}",null]`,
+      `A${n}`,
+    ]);
     const storedLabels = () =>
       JSON.parse(
         (
