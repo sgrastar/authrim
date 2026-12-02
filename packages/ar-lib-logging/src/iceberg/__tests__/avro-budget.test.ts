@@ -17,6 +17,8 @@ async function avro(
 
 async function concurrentDecode(data: Uint8Array, count: number) {
   const read = vi.fn(async (_path: string, maximum: number) => {
+    // Real object-store latency: queued IO observes failures of earlier decodes.
+    await new Promise((resolve) => setTimeout(resolve, 2));
     if (data.byteLength > maximum) throw new IcebergBudgetError('Fixture read bound');
     return Uint8Array.from(data);
   });
@@ -45,7 +47,7 @@ async function concurrentDecode(data: Uint8Array, count: number) {
     );
   }
   // Rejected manifests never reach fetchAvroRecords' upstream decoder; future
-  // queued IO also stops once the request's shared metadata allowance is spent.
+  // queued IO (beyond the bounded concurrency) also stops once the request's shared metadata allowance is spent.
   expect(read.mock.calls.length).toBeLessThan(count);
   return fulfilled;
 }

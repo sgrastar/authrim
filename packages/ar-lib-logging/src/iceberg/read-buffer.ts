@@ -14,7 +14,8 @@ export const AVRO_READ_LIMITS = Object.freeze({
 export type ArchiveParquetFilter = Parameters<typeof canSkipRowGroup>[0]['filter'];
 
 /** A request-local range cache and allocation guard. IO is serialized before
- * checking/reserving shared budgets, including upstream Promise.all callers. */
+ * reserved synchronously before IO starts, so upstream Promise.all callers can
+ * overlap requests without ever over-reserving a shared budget. */
 export function safeReadResolver(options: {
   store: IcebergObjectStore;
   maxFiles: number;
@@ -22,9 +23,10 @@ export function safeReadResolver(options: {
   maxFileBytes: number;
   maxRows: number;
   deadline: number;
+  /** Maximum overlapping object-store requests (default 6). */
+  concurrency?: number;
   filters: Map<string, ArchiveParquetFilter>;
 }) {
-  let tail = Promise.resolve();
   let bytes = 0;
   let requests = 0;
   let files = 0;
@@ -41,41 +43,71 @@ export function safeReadResolver(options: {
     if (Date.now() >= options.deadline)
       throw new IcebergBudgetError('Archive read deadline exceeded');
   };
+  // Budgets are admitted and reserved synchronously (no await between the
+  // check and the update), so concurrent callers can never each reuse the
+  // same remaining allowance. Only the object-store IO itself overlaps, up to
+  // `concurrency` requests at a time.
+  const concurrency = Math.max(1, options.concurrency ?? 6);
+  let active = 0;
+  const waiting: (() => void)[] = [];
+  const admit = (): void => {
+    check();
+    if (++requests > 256) throw new IcebergBudgetError('Archive read request budget exceeded');
+  };
+  const run = async <T>(fn: () => Promise<T>): Promise<T> => {
+    if (active < concurrency) active++;
+    else await new Promise<void>((resolve) => waiting.push(resolve));
+    try {
+      check();
+      return await fn();
+    } finally {
+      const next = waiting.shift();
+      if (next) next();
+      else active--;
+    }
+  };
   const serial = async <T>(fn: () => Promise<T>): Promise<T> => {
-    const previous = tail;
+    admit();
+    return run(fn);
+  };
+  // A transfer of unknown length reserves up to 1 MiB (or everything left), so
+  // those run one at a time and refund before the next reserves; exact-length
+  // ranges reserve exactly their size and overlap freely.
+  let unknownTail: Promise<void> = Promise.resolve();
+  const transfer = async (fn: (limit: number) => Promise<Uint8Array>, length?: number) => {
+    if (length !== undefined) return reserveAndRead(fn, length);
+    const previous = unknownTail;
     let release: () => void = () => undefined;
-    tail = new Promise<void>((resolve) => {
+    unknownTail = new Promise<void>((resolve) => {
       release = resolve;
     });
     await previous;
     try {
-      check();
-      if (++requests > 256) throw new IcebergBudgetError('Archive read request budget exceeded');
-      return await fn();
+      return await reserveAndRead(fn, undefined);
     } finally {
       release();
     }
   };
-  const transfer = (fn: (limit: number) => Promise<Uint8Array>, length?: number) =>
-    serial(async () => {
-      const remaining = options.maxBytes - bytes;
-      const reservation = length ?? Math.min(1024 * 1024, remaining);
-      if (
-        !Number.isSafeInteger(reservation) ||
-        reservation < 1 ||
-        reservation > remaining ||
-        reservation > options.maxFileBytes
-      )
-        throw new IcebergBudgetError('Archive byte reservation exceeded');
-      bytes += reservation;
-      // Failed reads retain their reservation, bounding retries.
-      const data = await fn(reservation);
-      if (data.byteLength > reservation || (length !== undefined && data.byteLength !== length))
-        throw new IcebergBudgetError('Archive range exceeded reservation');
-      bytes -= reservation - data.byteLength;
-      check();
-      return data;
-    });
+  const reserveAndRead = async (fn: (limit: number) => Promise<Uint8Array>, length?: number) => {
+    admit();
+    const remaining = options.maxBytes - bytes;
+    const reservation = length ?? Math.min(1024 * 1024, remaining);
+    if (
+      !Number.isSafeInteger(reservation) ||
+      reservation < 1 ||
+      reservation > remaining ||
+      reservation > options.maxFileBytes
+    )
+      throw new IcebergBudgetError('Archive byte reservation exceeded');
+    bytes += reservation;
+    // Failed reads retain their reservation, bounding retries.
+    const data = await run(() => fn(reservation));
+    if (data.byteLength > reservation || (length !== undefined && data.byteLength !== length))
+      throw new IcebergBudgetError('Archive range exceeded reservation');
+    bytes -= reservation - data.byteLength;
+    check();
+    return data;
+  };
   let retained = 0;
   const reserveMetadata = (amount: number): void => {
     if (
@@ -195,15 +227,32 @@ export function safeReadResolver(options: {
       },
     };
   };
+  const avroObjects = new Map<string, Promise<Uint8Array>>();
   const parquetFiles = new Map<string, ReturnType<typeof openParquet>>();
   return {
     check,
     reserveMetadata,
+    /** Metadata allocation currently reserved (for planning passes that discard what they read). */
+    metadataReserved: () => metadataDecodedBytes,
+    /** Gives back a temporary reservation whose descriptors were discarded. */
+    releaseMetadata: (amount: number): void => {
+      if (Number.isSafeInteger(amount) && amount > 0)
+        metadataDecodedBytes = Math.max(0, metadataDecodedBytes - amount);
+    },
     async *avroBatches(path: string) {
-      countFile();
-      const sizeReader = options.store.size?.bind(options.store);
-      const length = sizeReader ? await serial(() => sizeReader(path)) : undefined;
-      const data = await transfer((limit) => options.store.read(path, limit), length);
+      // Manifests are immutable and each page of a scan re-walks them: fetch
+      // (and charge file/request/byte budgets for) each object once per read.
+      let pending = avroObjects.get(path);
+      if (!pending) {
+        countFile();
+        const sizeReader = options.store.size?.bind(options.store);
+        pending = (async () => {
+          const length = sizeReader ? await serial(() => sizeReader(path)) : undefined;
+          return transfer((limit) => options.store.read(path, limit), length);
+        })();
+        avroObjects.set(path, pending);
+      }
+      const data = await pending;
       for await (const batch of avroRecordBatches(data, check)) {
         const metrics = safeAvro(batch);
         reserveMetadata(metrics.estimatedDecodedBytes);
