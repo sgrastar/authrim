@@ -71,11 +71,13 @@ export const TENANT_AREAS: readonly NavArea[] = [
 		children: [
 			{
 				id: 'apis',
-				label: 'nav.apps.apis'
+				label: 'nav.access.protectedResources',
+				group: 'nav.access.group.protected'
 			},
 			{
 				id: 'roles',
 				label: 'nav.access.roles',
+				group: 'nav.access.group.grants',
 				platform: 'tenant',
 				requires: { permission: 'admin:roles:read' },
 				// …/roles/<id> and …/roles/new: a role's page.
@@ -83,11 +85,13 @@ export const TENANT_AREAS: readonly NavArea[] = [
 			},
 			{
 				id: 'role-rules',
-				label: 'nav.access.roleRules'
+				label: 'nav.access.roleRules',
+				group: 'nav.access.group.grants'
 			},
 			{
 				id: 'relationships',
 				label: 'nav.access.relationships',
+				group: 'nav.access.group.grants',
 				platform: 'tenant',
 				// As the API: reading `admin:roles:read`, changing `admin:roles:write`.
 				requires: { permission: 'admin:roles:read' },
@@ -97,6 +101,7 @@ export const TENANT_AREAS: readonly NavArea[] = [
 			{
 				id: 'policies',
 				label: 'nav.access.policies',
+				group: 'nav.access.group.grants',
 				platform: 'tenant',
 				// As the API: reading `admin:roles:read`, changing `admin:roles:write`.
 				requires: { permission: 'admin:roles:read' },
@@ -106,16 +111,19 @@ export const TENANT_AREAS: readonly NavArea[] = [
 			{
 				id: 'schema-setting',
 				label: 'nav.data.schema',
+				group: 'nav.access.group.attributes',
 				platform: 'template'
 			},
 			{
 				id: 'profiles',
 				label: 'nav.data.profiles',
+				group: 'nav.access.group.attributes',
 				platform: 'template'
 			},
 			{
 				id: 'mapping-sets',
 				label: 'nav.data.mappingSets',
+				group: 'nav.access.group.attributes',
 				platform: 'template',
 				details: true,
 				requires: { permission: 'admin:settings:read' }
@@ -123,6 +131,7 @@ export const TENANT_AREAS: readonly NavArea[] = [
 			{
 				id: 'access-check',
 				label: 'nav.access.accessCheck',
+				spaced: true,
 				platform: 'tenant',
 				// As the page (authzAccess().check) and the API: either read permission opens it.
 				requires: { anyPermission: ['admin:roles:read', 'admin:groups:read'] }

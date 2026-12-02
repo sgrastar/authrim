@@ -74,7 +74,16 @@ export function subNavRows(location: NavLocation, t: Translate, access?: AdminAc
 		if (items.length === 0) continue;
 		if (merged)
 			rows.push({ type: 'group', key: `group:${area.id}`, label: t(area.label), icon: area.icon });
+		let caption: string | undefined;
 		for (const item of items) {
+			if (item.group && item.group !== caption) {
+				rows.push({
+					type: 'caption',
+					key: `caption:${area.id}:${item.group}`,
+					label: t(item.group)
+				});
+			}
+			caption = item.group;
 			const treatment = kind === 'platform' ? (item.platform ?? 'inherit') : 'inherit';
 			rows.push({
 				type: 'item',
@@ -84,7 +93,8 @@ export function subNavRows(location: NavLocation, t: Translate, access?: AdminAc
 				active: location.area.id === area.id && location.item?.id === item.id,
 				tag: treatment === 'inherit' ? undefined : t(TAG_KEY[treatment]),
 				tagTone: treatment === 'inherit' ? undefined : treatment,
-				badge: item.badge
+				badge: item.badge,
+				spaced: item.spaced
 			});
 		}
 	}
