@@ -65,7 +65,7 @@
 						{#if expanded === section.id}
 							<div class="items">
 								{#each section.rows as row (row.key)}
-									{#if row.type === 'group'}
+									{#if row.type === 'group' || row.type === 'caption'}
 										<p class="group">{row.label}</p>
 									{:else if row.type === 'item'}
 										<a

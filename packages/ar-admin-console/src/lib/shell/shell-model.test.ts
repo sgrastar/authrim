@@ -86,6 +86,31 @@ describe('shell model', () => {
 		]);
 	});
 
+	it('groups the access control items under captions', () => {
+		const location = resolveNavPath('/admin/access/roles')!;
+		const rows = subNavRows(location, t).filter((row) => row.type !== 'scope');
+		expect(
+			rows.map((row) =>
+				row.type === 'caption' ? `# ${row.label}` : row.type === 'item' ? row.key : ''
+			)
+		).toEqual([
+			'# nav.access.group.protected',
+			'item:access:apis',
+			'# nav.access.group.grants',
+			'item:access:roles',
+			'item:access:role-rules',
+			'item:access:relationships',
+			'item:access:policies',
+			'# nav.access.group.attributes',
+			'item:access:schema-setting',
+			'item:access:profiles',
+			'item:access:mapping-sets',
+			'item:access:access-check'
+		]);
+		const last = rows.at(-1);
+		expect(last?.type === 'item' && last.spaced).toBe(true);
+	});
+
 	it('gives the drawer one section per header category', () => {
 		const location = resolveNavPath('/admin/access/roles')!;
 		const sections = drawerSections(location, t);
