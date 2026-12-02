@@ -319,7 +319,9 @@ describe('zod pins: runtime profile audit body (PUT /runtime-profiles/audit/:id)
     expect(await putAudit(body)).toEqual(REJECTED);
   });
 
-  it('accepts: http sink variants that pass superRefine/refine', async () => {
+  // Nine sequential PUTs through the real handler: on a loaded CI runner they exceed the 5 s
+  // default, so this one case gets more time (it times out, it does not fail).
+  it('accepts: http sink variants that pass superRefine/refine', { timeout: 30_000 }, async () => {
     const accepted = async (sink: Record<string, unknown>) =>
       (await putAudit({ ...valid, sinks: [sink] })).status;
     expect(await accepted({ type: 'http', urlRef: 'U' })).toBe(201);
