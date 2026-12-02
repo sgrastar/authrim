@@ -159,7 +159,13 @@ describe('the SAML consent screen', () => {
     });
     expect(mocks.record.mock.calls[0][1]).toMatchObject({
       consentGeneration: 0,
-      decision: { approved: [NAMEID, MAIL], declined: [AFFILIATION], refused: false },
+      decision: {
+        approved: [NAMEID, MAIL],
+        declined: [AFFILIATION],
+        refused: false,
+        // What the screen called each item, kept for the account page.
+        labels: { [NAMEID]: 'persistent', [MAIL]: 'Email', [AFFILIATION]: 'Affiliation' },
+      },
     });
     expect(mocks.decide.mock.calls.at(-1)?.[0]).toMatchObject({
       id: 'challenge-1',

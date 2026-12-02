@@ -41,6 +41,52 @@ export interface SamlSpReleaseDecision {
   mode: InformationReleaseAsk;
   basis: ReleaseApprovalBasis;
   refused: boolean;
+  /**
+   * What each presented item was called on the consent screen (item key → label), kept so the
+   * account page names what was decided rather than showing attribute OIDs. Absent: not kept.
+   */
+  labels?: Readonly<Record<string, string>>;
+}
+
+/** The most labels a record keeps, and the longest; the rest are dropped (the key still shows). */
+const MAX_LABELS = 100;
+const MAX_LABEL_LENGTH = 200;
+
+/** The labels to store: those of the presented items, as a sorted JSON object; null when none. */
+function labelsJson(decision: SamlSpReleaseDecision): string | null {
+  if (!decision.labels) return null;
+  const presented = new Set(decision.presented);
+  const entries = Object.entries(decision.labels)
+    .filter(
+      ([key, label]) =>
+        presented.has(key) &&
+        typeof label === 'string' &&
+        label.trim().length > 0 &&
+        label.length <= MAX_LABEL_LENGTH
+    )
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .slice(0, MAX_LABELS);
+  return entries.length > 0 ? JSON.stringify(Object.fromEntries(entries)) : null;
+}
+
+/** The stored labels (key → label); null when there are none or they cannot be read. */
+function readLabels(value: string | null | undefined): Record<string, string> | null {
+  if (typeof value !== 'string' || value.length === 0) return null;
+  try {
+    const parsed: unknown = JSON.parse(value);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    const entries = Object.entries(parsed as Record<string, unknown>)
+      .filter(
+        (entry): entry is [string, string] =>
+          typeof entry[1] === 'string' &&
+          entry[1].trim().length > 0 &&
+          entry[1].length <= MAX_LABEL_LENGTH
+      )
+      .slice(0, MAX_LABELS);
+    return entries.length > 0 ? Object.fromEntries(entries) : null;
+  } catch {
+    return null;
+  }
 }
 
 /** Thrown when a withdrawal (or another decision) moved on before this one could be recorded. */
@@ -179,15 +225,16 @@ export async function recordSamlSpReleaseDecision(
     decision.mode,
     decision.basis,
     decision.refused ? 1 : 0,
+    labelsJson(decision),
   ];
   const statements: PreparedStatement[] = [
     {
       sql: `INSERT INTO saml_sp_release_consents (
               tenant_id, user_id, sp_entity_id, presented_json, approved_json, declined_json,
-              mode, basis, refused, decision_revision, consent_generation, operation_id,
-              decided_at, created_at, updated_at
+              mode, basis, refused, labels_json, decision_revision, consent_generation,
+              operation_id, decided_at, created_at, updated_at
             )
-            SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?
+            SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?
              WHERE ${CURRENT_GENERATION}
             ON CONFLICT (tenant_id, user_id, sp_entity_id) DO UPDATE SET
               presented_json = excluded.presented_json,
@@ -196,6 +243,7 @@ export async function recordSamlSpReleaseDecision(
               mode = excluded.mode,
               basis = excluded.basis,
               refused = excluded.refused,
+              labels_json = excluded.labels_json,
               decision_revision = saml_sp_release_consents.decision_revision + 1,
               consent_generation = excluded.consent_generation,
               operation_id = excluded.operation_id,
@@ -328,6 +376,7 @@ export interface SamlSpReleaseConsentListRow {
   sp_entity_id: string;
   approved_json: string;
   declined_json: string;
+  labels_json: string | null;
   basis: string;
   refused: number | string | boolean;
   decided_at: number | string;
@@ -341,8 +390,8 @@ export async function listSamlSpReleaseConsents(
   return account.query<SamlSpReleaseConsentListRow>(
     // Only decisions under the current withdrawal generation: a write that raced a withdrawal
     // may leave an older one behind, which answers nothing and is not shown.
-    `SELECT c.sp_entity_id, c.approved_json, c.declined_json, c.basis, c.refused, c.decided_at,
-            c.created_at
+    `SELECT c.sp_entity_id, c.approved_json, c.declined_json, c.labels_json, c.basis, c.refused,
+            c.decided_at, c.created_at
        FROM saml_sp_release_consents c
       WHERE c.tenant_id = ? AND c.user_id = ?
         AND c.consent_generation = COALESCE((
@@ -370,6 +419,8 @@ export interface SamlSpReleaseConsentWithProvider {
     approved: string[];
     declined: string[];
     refused: boolean;
+    /** What the items were called on the consent screen (item key → label), when kept. */
+    labels?: Record<string, string>;
   } | null;
 }
 
@@ -412,6 +463,7 @@ export async function listSamlSpReleaseConsentsWithProviders(input: {
   return rows.map((row) => {
     const approved = readNames(row.approved_json);
     const declined = readNames(row.declined_json);
+    const labels = readLabels(row.labels_json);
     const basis = BASIS_VALUES.includes(row.basis as ReleaseApprovalBasis)
       ? (row.basis as ReleaseApprovalBasis)
       : null;
@@ -427,6 +479,7 @@ export async function listSamlSpReleaseConsentsWithProviders(input: {
               approved,
               declined,
               refused: row.refused === true || Number(row.refused) === 1,
+              ...(labels ? { labels } : {}),
             }
           : null,
     };

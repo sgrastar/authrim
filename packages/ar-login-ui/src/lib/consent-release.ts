@@ -60,8 +60,14 @@ export function releaseItemLabel(
 /**
  * What a recorded release item is called on the account page: a SAML SP's items are recorded by
  * key (`["attribute", name, format]` or `["nameid", format]`), an OIDC service's by claim name.
+ * An attribute is called what the consent screen called it when the record kept that (`labels`);
+ * an older record shows the attribute's name.
  */
-export function recordedReleaseItemLabel(LL: TranslationFunctions, name: string): string {
+export function recordedReleaseItemLabel(
+	LL: TranslationFunctions,
+	name: string,
+	labels?: Readonly<Record<string, string>> | null
+): string {
 	if (name.startsWith('[')) {
 		try {
 			const key: unknown = JSON.parse(name);
@@ -69,7 +75,8 @@ export function recordedReleaseItemLabel(LL: TranslationFunctions, name: string)
 				return releaseItemLabel(LL, { name, kind: 'nameid', label: key[1] });
 			}
 			if (Array.isArray(key) && key[0] === 'attribute' && typeof key[1] === 'string') {
-				return key[1];
+				const label = labels?.[name];
+				return typeof label === 'string' && label.trim().length > 0 ? label : key[1];
 			}
 		} catch {
 			// Not a key: shown as it is.
@@ -165,6 +172,20 @@ function releaseNames(value: unknown): string[] {
 		.slice(0, MAX_ACCOUNT_RELEASE_NAMES);
 }
 
+const MAX_ACCOUNT_LABEL_LENGTH = 200;
+
+/** The recorded labels (item key → label) as the API's value; null when there are none. */
+function releaseLabels(value: unknown): Record<string, string> | null {
+	if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+	const entries = Object.entries(value as Record<string, unknown>).filter(
+		(entry): entry is [string, string] =>
+			typeof entry[1] === 'string' &&
+			entry[1].trim().length > 0 &&
+			entry[1].length <= MAX_ACCOUNT_LABEL_LENGTH
+	);
+	return entries.length > 0 ? Object.fromEntries(entries) : null;
+}
+
 /**
  * What the account page shows about the information a service is given, as label/value rows:
  * the items the user approved and declined, or how it was decided for them (a trusted service,
@@ -190,8 +211,9 @@ export function accountReleaseRows(
 			if (record.refused === true) {
 				return [{ label, value: LL.account_consentInformationRefused() }];
 			}
+			const labels = releaseLabels(record.labels);
 			const list = (names: string[]) =>
-				names.map((name) => recordedReleaseItemLabel(LL, name)).join(', ');
+				names.map((name) => recordedReleaseItemLabel(LL, name, labels)).join(', ');
 			const approved = releaseNames(record.approved);
 			const declined = releaseNames(record.declined);
 			const rows = [{ label, value: list(approved) || LL.account_consentInformationNone() }];

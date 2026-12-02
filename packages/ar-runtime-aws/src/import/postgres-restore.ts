@@ -340,6 +340,18 @@ function stableJson(value: unknown): string {
     .join(',')}}`;
 }
 
+/**
+ * Nullable columns a migration added to a table that older backups and receipts predate: a
+ * source row without the column gets NULL, and an older receipt is checked without it while
+ * every restored row still has NULL there. One per table.
+ */
+const NULLABLE_COLUMNS_ADDED_LATER: ReadonlyArray<{ table: string; column: string }> = [
+  // Migration 023: Related Origin Requests opt-in.
+  { table: 'oauth_clients', column: 'webauthn_related_origins' },
+  // Migration 024: the labels a SAML SP's release items had on the consent screen.
+  { table: 'saml_sp_release_consents', column: 'labels_json' },
+];
+
 function sourceRow(rowJson: string, spec: PostgresRestoreTableContract, tenantId: string) {
   let row: PortableSqliteRow;
   try {
@@ -350,15 +362,17 @@ function sourceRow(rowJson: string, spec: PostgresRestoreTableContract, tenantId
   // Backups from before grant tiers use the same default as an in-place upgrade.
   if (spec.table === 'roles' && row && typeof row === 'object' && !('grant_tier' in row))
     row = { ...row, grant_tier: ['integer', '1'] };
-  // A pre-ROR backup keeps Related Origin Requests disabled, as migration 023 does.
-  if (
-    spec.table === 'oauth_clients' &&
-    row &&
-    typeof row === 'object' &&
-    !Array.isArray(row) &&
-    !('webauthn_related_origins' in row)
-  )
-    row = { ...row, webauthn_related_origins: ['null', null] };
+  // A backup from before a nullable column was added gets the NULL its migration gives.
+  for (const added of NULLABLE_COLUMNS_ADDED_LATER) {
+    if (
+      spec.table === added.table &&
+      row &&
+      typeof row === 'object' &&
+      !Array.isArray(row) &&
+      !(added.column in row)
+    )
+      row = { ...row, [added.column]: ['null', null] };
+  }
   if (
     !row ||
     Array.isArray(row) ||
@@ -979,14 +993,11 @@ export async function verifyPostgresFamilyStagingRows(
         observed.set(key, returnedRow(row, spec, extended));
       }
       if (rowsDigest(observed) !== tableReceipt.targetSha256) {
-        // Migration 023 adds a nullable opt-in. A receipt written before it still covers
-        // the original columns, but cannot authorize newly configured related origins.
-        if (
-          spec.table !== 'oauth_clients' ||
-          selected.rows.some((row) => row.webauthn_related_origins !== null)
-        )
-          invalid();
-        const column = spec.columns.indexOf('webauthn_related_origins');
+        // A nullable column added by a later migration (023, 024). A receipt written before it
+        // still covers the original columns, but cannot authorize a value set in the new one.
+        const added = NULLABLE_COLUMNS_ADDED_LATER.find((entry) => entry.table === spec.table);
+        if (!added || selected.rows.some((row) => row[added.column] !== null)) invalid();
+        const column = spec.columns.indexOf(added.column);
         const legacy = new Map(
           [...observed].map(([key, values]) => [key, values.filter((_, index) => index !== column)])
         );

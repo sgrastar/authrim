@@ -349,6 +349,11 @@ export interface AccountInformationRelease {
   superseded?: boolean;
   /** A SAML SP the person refused on the consent screen (nothing is released to it). */
   refused?: boolean;
+  /**
+   * For a SAML SP: what the items were called on the consent screen (item key → label), so the
+   * page names them rather than showing attribute OIDs. Absent on records made before it was kept.
+   */
+  labels?: Record<string, string>;
 }
 
 // =============================================================================
