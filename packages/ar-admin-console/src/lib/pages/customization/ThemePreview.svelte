@@ -1536,7 +1536,7 @@
 	.outline__release-badge {
 		padding: 1px 6px;
 		border-radius: 4px;
-		font-size: 0.7em;
+		font-size: var(--preview-fs-small);
 		background: color-mix(in srgb, var(--ol-accent) 15%, transparent);
 		color: var(--ol-accent);
 	}
@@ -1550,7 +1550,7 @@
 		flex: 1 1 8rem;
 		min-width: 0;
 		color: var(--ol-subtle);
-		font-size: 0.85em;
+		font-size: var(--preview-fs-small);
 		overflow-wrap: anywhere;
 	}
 
