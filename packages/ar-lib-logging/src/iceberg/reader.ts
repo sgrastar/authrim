@@ -35,6 +35,8 @@ export interface SnapshotReadOptions {
   dataManifestsAddedFrom?: number;
   eventAtTo?: number;
   watermark?: IcebergReadWatermark;
+  /** Overlapping data-file reads and object-store requests (default 4, 1..8). */
+  concurrency?: number;
   limits?: Partial<{
     maxRows: number;
     maxFiles: number;
@@ -48,6 +50,15 @@ export interface SnapshotReadResult {
   snapshotId: string | null;
   sequenceNumber: number;
   records: LogArchiveRecord[];
+}
+export const ARCHIVE_READ_CONCURRENCY_DEFAULT = 4;
+export const ARCHIVE_READ_CONCURRENCY_MAX = 8;
+/** Resolves a caller-supplied concurrency: non-integers fall back to the
+ * default, integers are clamped to 1..8 (1 reads exactly like the serial reader). */
+export function normalizeArchiveReadConcurrency(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isInteger(value))
+    return ARCHIVE_READ_CONCURRENCY_DEFAULT;
+  return Math.min(ARCHIVE_READ_CONCURRENCY_MAX, Math.max(1, value));
 }
 /** Ceilings of one snapshot read; callers may lower them, never raise them. */
 export const LOG_ARCHIVE_READ_LIMITS = {
@@ -249,6 +260,7 @@ function newResolver(options: SnapshotReadOptions, limits: typeof READ_LIMITS) {
     store: options.store,
     ...limits,
     deadline: Date.now() + limits.deadlineMs,
+    concurrency: normalizeArchiveReadConcurrency(options.concurrency),
     filters: new Map(),
   });
 }
@@ -287,8 +299,12 @@ async function readPage(
     ) => void;
     planRows?: boolean;
     includeDeletedRows?: boolean;
+    /** Internal: start at this manifest position instead of an authenticated cursor. */
+    startPosition?: ManifestScanPosition;
+    /** Internal: only locate the next candidate data file; read none of it. */
+    locateOnly?: boolean;
   }
-): Promise<SnapshotPageResult> {
+): Promise<SnapshotPageResult & { located?: ManifestScanPosition }> {
   const limits = validateRead(options);
   // The commit-time bound depends on snapshot history, which can expire between public pages
   // without changing the cursor digest. Only the one-shot scan, which keeps one metadata object
@@ -337,11 +353,12 @@ async function readPage(
           },
         }
       : undefined;
+  const reservedBefore = resolver.metadataReserved();
   const selected = await findSnapshotFile({
     metadata,
     snapshotId: id,
     resolver,
-    position: cursor?.position ?? { manifest: 0, entry: 0, row: 0 },
+    position: cursor?.position ?? options.startPosition ?? { manifest: 0, entry: 0, row: 0 },
     filter: providerFilter,
     dataManifestsAddedFrom: options.dataManifestsAddedFrom,
     // Live Pipeline manifests can advertise logical bounds that omit rows present in their
@@ -352,6 +369,28 @@ async function readPage(
       profile.mode === 'pipeline' ||
       manifestMayMatch(entry, options, Boolean(options.visitRow), profile.fieldIds),
   });
+  if (options.locateOnly) {
+    // Planning discards the descriptors it saw; the real read charges again.
+    resolver.releaseMetadata(resolver.metadataReserved() - reservedBefore);
+    return {
+      ...base,
+      records: [],
+      complete: !selected.data && !selected.continuation,
+      located: selected.data?.position,
+      ...(selected.continuation
+        ? {
+            nextCursor: {
+              version: 1,
+              tableUuid: base.tableUuid,
+              snapshotId: id,
+              physicalFingerprint,
+              scopeDigest: digest,
+              position: selected.continuation,
+            },
+          }
+        : {}),
+    };
+  }
   if (!selected.data)
     return selected.continuation
       ? {
@@ -562,6 +601,117 @@ export function readSnapshotPage(options: SnapshotPageOptions): Promise<Snapshot
   return readPage(options);
 }
 
+/** Complete read that locates every candidate data file first, reads up to
+ * `concurrency` of them at once (budgets are reserved synchronously in
+ * the shared resolver), and merges rows in manifest order. The first failure
+ * stops new work and rejects; budget exhaustion is never a partial result. */
+async function scanFilesConcurrently(
+  options: SnapshotReadOptions,
+  limits: typeof READ_LIMITS,
+  resolver: ReturnType<typeof safeReadResolver>
+): Promise<SnapshotReadResult> {
+  const pageSize = Math.min(128, limits.maxRows);
+  const files: ManifestScanPosition[] = [];
+  let start: ManifestScanPosition = { manifest: 0, entry: 0, row: 0 };
+  let identity: Omit<SnapshotReadResult, 'records'> | undefined;
+  for (let call = 0; ; call++) {
+    if (call >= 128) throw new IcebergBudgetError('Archive complete scan requires a cursor');
+    const located = await readPage({
+      ...options,
+      pageSize,
+      startPosition: start,
+      locateOnly: true,
+      resolver,
+    });
+    identity = {
+      tableUuid: located.tableUuid,
+      snapshotId: located.snapshotId,
+      sequenceNumber: located.sequenceNumber,
+    };
+    if (located.located) {
+      files.push(located.located);
+      if (files.length > limits.maxFiles)
+        throw new IcebergBudgetError('Archive file read budget exceeded');
+      start = { manifest: located.located.manifest, entry: located.located.entry + 1, row: 0 };
+    } else if (located.nextCursor) start = located.nextCursor.position;
+    else break;
+  }
+  if (!identity) throw new Error('Archive read identity unavailable');
+  const perFile: LogArchiveRecord[][] = files.map(() => []);
+  // One shared logical-ID ledger charges the row budgets synchronously as each
+  // page arrives, exactly as the serial reader's Map does (duplicates are free).
+  const ledger = new Map<string, LogArchiveRecord>();
+  let retained = 0;
+  const admitRows = (rows: readonly LogArchiveRecord[]) => {
+    for (const row of rows) {
+      const key = JSON.stringify([row.tenant_key, row.source_dataset, row.event_id]);
+      const old = ledger.get(key);
+      if (old && !sameLogicalContent(old, row))
+        throw new IcebergBatchCollisionError('Archive event identity collision');
+      if (old) continue;
+      retained += LOG_ARCHIVE_FIELDS.reduce(
+        (n, field) =>
+          n + (typeof row[field.name] === 'string' ? (row[field.name] as string).length * 2 : 16),
+        128
+      );
+      if (ledger.size >= limits.maxRows || retained > 8 * 1024 * 1024)
+        throw new IcebergBudgetError('Archive materialized row budget exceeded');
+      ledger.set(key, row);
+    }
+  };
+  let next = 0;
+  let failed = false;
+  // The serial reader's 128-page ceiling is per read, not per file.
+  let pagesStarted = 0;
+  const worker = async () => {
+    while (!failed && next < files.length) {
+      const index = next++;
+      const home = files[index];
+      let cursor: SnapshotScanCursor | undefined;
+      let startPosition: ManifestScanPosition | undefined = home;
+      try {
+        for (;;) {
+          if (failed) return;
+          if (++pagesStarted > 128)
+            throw new IcebergBudgetError('Archive complete scan requires a cursor');
+          const result = await readPage({
+            ...options,
+            pageSize,
+            cursor,
+            startPosition,
+            resolver,
+          });
+          startPosition = undefined;
+          admitRows(result.records);
+          perFile[index].push(...result.records);
+          const moved =
+            result.complete ||
+            !result.nextCursor ||
+            result.nextCursor.position.manifest !== home.manifest ||
+            result.nextCursor.position.entry !== home.entry;
+          if (moved) break;
+          cursor = result.nextCursor;
+        }
+      } catch (error) {
+        failed = true;
+        throw error;
+      }
+    }
+  };
+  await Promise.all(
+    Array.from(
+      { length: Math.min(normalizeArchiveReadConcurrency(options.concurrency), files.length) },
+      () => worker()
+    )
+  );
+  const records = new Map<string, LogArchiveRecord>();
+  for (const row of perFile.flat()) {
+    const key = JSON.stringify([row.tenant_key, row.source_dataset, row.event_id]);
+    if (!records.has(key)) records.set(key, row);
+  }
+  return { ...identity, records: [...records.values()] };
+}
+
 /** Complete, bounded one-shot read. Budget exhaustion never becomes a partial
  * result. Large scans use the separate fixed-snapshot page API. */
 async function scanSnapshotRecords(
@@ -581,6 +731,10 @@ async function scanSnapshotRecords(
   const records = new Map<string, LogArchiveRecord>();
   let cursor: SnapshotScanCursor | undefined;
   let retained = 0;
+  // Row visitors (TTL/proof planners) observe rows in file order, so only
+  // plain reads fan out across files.
+  if (!options.visitRow && !options.planRows && !options.includeDeletedRows)
+    return scanFilesConcurrently(options, limits, resolver);
   for (let page = 0; page < 128; page++) {
     const result = await readPage({
       ...options,

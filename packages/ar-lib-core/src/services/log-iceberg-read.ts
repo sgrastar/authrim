@@ -1,4 +1,5 @@
 import {
+  normalizeArchiveReadConcurrency,
   readSnapshotRecords,
   type IcebergCatalogPort,
   type IcebergObjectStore,
@@ -6,6 +7,10 @@ import {
   type IcebergLoadedTable,
 } from '@authrim/ar-lib-logging/iceberg';
 import { ensureDatabaseAdapter } from '../db';
+import {
+  resolvePlatformSettingsWithSources,
+  type EffectiveSettingsEnv,
+} from './effective-settings';
 import type { DatabaseAdapter } from '../db/adapter';
 import {
   assertLogIcebergActivated,
@@ -82,6 +87,8 @@ interface ReadPorts {
   store: (table: Awaited<ReturnType<IcebergCatalogPort['loadTable']>>) => IcebergObjectStore;
   tenantKey: (tenantId: string) => Promise<string>;
   admin: DatabaseAdapter;
+  /** Overlapping archive file reads; the reader applies its own default when absent. */
+  readConcurrency?: number;
 }
 
 function validateScope(input: LogIcebergReadScope): number {
@@ -185,6 +192,7 @@ export function createLogIcebergReadPort(
     assertLogIcebergWatermarkLineage(table, watermark);
     const cold = await readSnapshotRecords({
       table,
+      ...(ports.readConcurrency === undefined ? {} : { concurrency: ports.readConcurrency }),
       store: ports.store(table),
       tenantKey,
       sourceDatasets: [input.sourceDataset],
@@ -288,7 +296,20 @@ export function createLogIcebergReadPort(
   };
 }
 
-function productionPort(env: LogIcebergCatalogEnv) {
+type LogIcebergReadEnv = LogIcebergCatalogEnv &
+  EffectiveSettingsEnv & { AUTHRIM_LOG_ARCHIVE_READ_CONCURRENCY?: string };
+
+/** KV override, else the environment variable, else the default; a failed read keeps the default. */
+async function archiveReadConcurrency(env: LogIcebergReadEnv): Promise<number> {
+  try {
+    const { values } = await resolvePlatformSettingsWithSources(env, 'log-storage', {});
+    return normalizeArchiveReadConcurrency(values['log-storage.archive_read_concurrency']);
+  } catch {
+    return normalizeArchiveReadConcurrency(undefined);
+  }
+}
+
+async function productionPort(env: LogIcebergReadEnv) {
   const config = resolveLogIcebergConfig(env);
   assertLogIcebergActivated(config);
   if (!env.DB_ADMIN) throw new Error('log_iceberg_admin_database_unavailable');
@@ -298,19 +319,20 @@ function productionPort(env: LogIcebergCatalogEnv) {
     store: (table) => createLogIcebergObjectStore(env, table),
     tenantKey: (tenantId) => writer.resolveTenantKey(tenantId),
     admin: ensureDatabaseAdapter(env.DB_ADMIN, 'log-iceberg-read'),
+    readConcurrency: await archiveReadConcurrency(env),
   });
 }
 
 /** Caller authorizes the dataset/tenant before invoking this server-only API. */
-export function readLogIcebergDataset(
-  env: LogIcebergCatalogEnv,
+export async function readLogIcebergDataset(
+  env: LogIcebergReadEnv,
   input: LogIcebergReadScope
 ): Promise<LogIcebergDatasetReadResult> {
-  return productionPort(env).readDataset(input);
+  return (await productionPort(env)).readDataset(input);
 }
-export function loadLogIcebergProtectedDetail(
-  env: LogIcebergCatalogEnv,
+export async function loadLogIcebergProtectedDetail(
+  env: LogIcebergReadEnv,
   input: LogIcebergReadScope & { eventId: string }
 ): Promise<Record<string, unknown> | null> {
-  return productionPort(env).loadProtectedDetail(input);
+  return (await productionPort(env)).loadProtectedDetail(input);
 }

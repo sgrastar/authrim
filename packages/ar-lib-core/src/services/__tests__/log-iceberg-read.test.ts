@@ -1,7 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import {
+  normalizeArchiveReadConcurrency,
+  type IcebergObjectStore,
+} from '@authrim/ar-lib-logging/iceberg';
 import { createLogIcebergReadPort } from '../log-iceberg-read';
 import { exportLogIcebergBatch } from '../log-iceberg-export';
 import { icebergFixture } from './log-iceberg-test-fixture';
+import { resolvePlatformSettingsWithSources } from '../effective-settings';
 
 describe('authorized new-format staging/Iceberg reader (real SQL/Parquet)', () => {
   let f: Awaited<ReturnType<typeof icebergFixture>>;
@@ -43,6 +48,62 @@ describe('authorized new-format staging/Iceberg reader (real SQL/Parquet)', () =
     expect(after.rows).toEqual(before.rows);
     expect(after.hasArchive).toBe(true);
     expect(f.db.prepare('SELECT COUNT(*) AS n FROM audit_log').get()?.n).toBe(0);
+  });
+  it('passes the configured read concurrency to the archive reader and keeps the rows identical', async () => {
+    await f.staging.put('tenant-a', await f.record());
+    await exportLogIcebergBatch(f.config, f.ports);
+    const peaks: number[] = [];
+    const counting = (readConcurrency?: number) => {
+      let active = 0;
+      let peak = 0;
+      peaks.push(0);
+      const index = peaks.length - 1;
+      return port({
+        ...(readConcurrency === undefined ? {} : { readConcurrency }),
+        store: (table) => {
+          const inner: IcebergObjectStore = f.ports.store(table);
+          const track = async <T>(fn: () => Promise<T>): Promise<T> => {
+            peak = Math.max(peak, ++active);
+            peaks[index] = peak;
+            try {
+              return await fn();
+            } finally {
+              active--;
+            }
+          };
+          const unsupported = () => Promise.reject(new Error('unsupported'));
+          return {
+            ...inner,
+            read: (path, max) => track(() => inner.read(path, max)),
+            ...(inner.size
+              ? { size: (path: string) => track(() => inner.size?.(path) ?? unsupported()) }
+              : {}),
+            ...(inner.readRange
+              ? {
+                  readRange: (path: string, start: number, len: number) =>
+                    track(() => inner.readRange?.(path, start, len) ?? unsupported()),
+                }
+              : {}),
+          };
+        },
+      });
+    };
+    const serial = await counting(1).readDataset(scope());
+    const dflt = await counting().readDataset(scope());
+    expect(dflt.rows).toEqual(serial.rows);
+    expect(peaks[0]).toBe(1);
+  });
+  it('resolves the read concurrency as KV, then env, then 4; the reader clamps what it gets', async () => {
+    const read = async (env: Record<string, unknown>) =>
+      (await resolvePlatformSettingsWithSources(env, 'log-storage', {})).values[
+        'log-storage.archive_read_concurrency'
+      ];
+    expect(await read({})).toBe(4);
+    expect(await read({ AUTHRIM_LOG_ARCHIVE_READ_CONCURRENCY: '6' })).toBe(6);
+    expect(
+      normalizeArchiveReadConcurrency(await read({ AUTHRIM_LOG_ARCHIVE_READ_CONCURRENCY: '99' }))
+    ).toBe(8);
+    expect(await read({ AUTHRIM_LOG_ARCHIVE_READ_CONCURRENCY: 'abc' })).toBe(4);
   });
   it('does not re-stage an already archived logical event with another encryption nonce', async () => {
     const original = await f.record();

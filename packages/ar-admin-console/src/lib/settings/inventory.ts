@@ -774,7 +774,8 @@ place('monitoring/log-settings', 'Permission check logs', {
 	search: ['audit.check_api_mode']
 });
 place('monitoring/log-settings', 'Log storage', {
-	primary: ['log-storage.d1_retention_days']
+	primary: ['log-storage.d1_retention_days'],
+	advanced: ['log-storage.archive_read_concurrency']
 });
 place('monitoring/log-settings', 'Console notices', {
 	advanced: ['admin-notices.retention_days']

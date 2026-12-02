@@ -525,6 +525,7 @@ const REVIEWED_FIELDS: readonly [string, TenantSettingValueType, TenantSettingHa
       'value',
       `
     log-storage.d1_retention_days
+    log-storage.archive_read_concurrency
   `,
     ],
     [
