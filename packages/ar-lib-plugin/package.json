@@ -51,6 +51,7 @@
     "@authrim/ar-lib-core": "workspace:*"
   },
   "devDependencies": {
+    "@authrim/ar-lib-core": "workspace:*",
     "@cloudflare/workers-types": "^5.20260903.1",
     "@types/node": "^20.19.25",
     "typescript": "^6.0.3",
