@@ -310,12 +310,26 @@ async function extractTarball(
     );
     let entryCount = 0;
 
-    await pipeline(
-      nodeReadable,
-      compressedLimit,
-      createGunzip(),
-      extractedLimit,
-      extract({
+    // tar 8 takes the archive as an async iterable and stops reading once the archive's end
+    // marker has passed. Whatever follows (the gzip trailer, more data, a dropped connection,
+    // a size limit) must still be checked, so the chain is read to its end after extraction
+    // and its own completion is awaited. The iterator is driven by hand because returning
+    // from a `for await` early would destroy the stream.
+    const chain = pipeline(nodeReadable, compressedLimit, createGunzip(), extractedLimit);
+    // Awaited below; this keeps an early failure from counting as unhandled meanwhile.
+    chain.catch(() => {});
+    const chunks = extractedLimit[Symbol.asyncIterator]();
+    async function* archiveChunks(): AsyncGenerator<Uint8Array> {
+      for (;;) {
+        const next = await chunks.next();
+        if (next.done) return;
+        yield next.value as Uint8Array;
+      }
+    }
+
+    try {
+      await extract({
+        input: archiveChunks(),
         cwd: tempDir,
         strict: true,
         preservePaths: false,
@@ -328,8 +342,16 @@ async function extractTarball(
           }
           return true;
         },
-      })
-    );
+      });
+      while (!(await chunks.next()).done) {
+        // drain what follows the archive, within the same size limits
+      }
+      await chain;
+    } catch (error) {
+      nodeReadable.destroy();
+      extractedLimit.destroy();
+      throw error;
+    }
 
     // Find the extracted directory (GitHub archives have a single root directory)
     const entries = await readdir(tempDir);
