@@ -22,6 +22,7 @@ export const PREVIEW_SCREENS = [
 	{ value: 'signUp', label: 'th.screen.signUp' },
 	{ value: 'code', label: 'th.screen.code' },
 	{ value: 'consent', label: 'th.screen.consent' },
+	{ value: 'release', label: 'th.screen.release' },
 	{ value: 'error', label: 'th.screen.error' }
 ] as const satisfies readonly { value: string; label: MessageKey }[];
 

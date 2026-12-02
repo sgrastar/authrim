@@ -15,7 +15,7 @@ export const deMappingConsole: Record<keyof typeof jaMappingConsole, string> = {
 	'ms.settings': 'Allgemeine Einstellungen',
 	'ms.description': 'Beschreibung',
 	'ms.protocol': 'Protokoll',
-	'ms.saved': 'Mapping gespeichert. Wählen Sie es in einem Serviceablauf aus.',
+	'ms.saved': 'Mapping gespeichert.',
 	'ms.saveRefused': 'Das Mapping konnte nicht gespeichert werden. {reason}',
 	'ms.prepareFailed': 'Das Mapping konnte nicht zum Speichern vorbereitet werden. {reason}',
 	'ms.validationFailed':
@@ -24,6 +24,19 @@ export const deMappingConsole: Record<keyof typeof jaMappingConsole, string> = {
 		'„{field}“ darf keine niedrigere Klassifizierung ({to}) als seine Quelle ({from}) haben. Prüfen Sie die Klassifizierung dieses Felds in der Ausgabequelle.',
 	'ms.readonly':
 		'Nur Lesen. Zum Ändern benötigen Sie die Bearbeitungsberechtigung für dieses Mapping.',
+	'ms.delete': 'Löschen',
+	'ms.deleteTitle': 'Dieses Mapping löschen?',
+	'ms.deleteBody': '„{name}“ wird gelöscht. Dies lässt sich nicht rückgängig machen.',
+	'ms.deleteInUse':
+		'Dieses Mapping kann nicht gelöscht werden: {count} Einstellungen verweisen noch darauf. Entfernen Sie diese Verweise zuerst.',
+	'ms.deleteUsageUnknown':
+		'Wo dieses Mapping verwendet wird, konnte nicht überall geprüft werden. Warten Sie einen Moment und versuchen Sie es erneut.',
+	'ms.deleteConflict':
+		'Dieses Mapping wurde an anderer Stelle geändert. Laden Sie es neu und löschen Sie es dann erneut.',
+	'ms.deleteUnknown':
+		'Die Antwort auf das Löschen ging verloren. Versuchen Sie es erneut; es wird als derselbe Vorgang wiederholt.',
+	'ms.deleteFailed': 'Das Mapping konnte nicht gelöscht werden. Bitte versuchen Sie es erneut.',
+	'ms.deleted': 'Mapping gelöscht.',
 	'ms.savedReadFailed':
 		'Das Mapping wurde gespeichert, aber die aktuellen Details konnten nicht geladen werden. Laden Sie sie erneut.',
 	'mc.page.appTitle': 'An diese App gesendete Benutzerinformationen',

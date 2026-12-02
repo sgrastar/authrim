@@ -189,13 +189,20 @@
 				/>
 			{/if}
 
-			<h2 class="auth-section-title" style="text-align: center;">
+			<h2 class="auth-section-title consent-heading" style="text-align: center;">
 				{$LL.consent_title({ clientName: consentData.client.client_name })}
 			</h2>
 
 			<p class="auth-section-subtitle" style="text-align: center;">
 				{$LL.consent_subtitle()}
 			</p>
+
+			<!-- A SAML SP is named by its metadata; its entityID (a URL) is what proves which one. -->
+			{#if consentData.protocol === 'saml' && consentData.client.client_id !== consentData.client.client_name}
+				<p class="consent-entity-id" data-testid="consent-entity-id">
+					{consentData.client.client_id}
+				</p>
+			{/if}
 
 			{#if consentData.client.is_trusted}
 				<div class="mt-2">
@@ -415,7 +422,7 @@
 				>
 					<h3
 						id="release-title"
-						class="text-sm font-medium mb-1"
+						class="text-sm font-medium mb-1 consent-heading"
 						style="color: var(--text-primary);"
 					>
 						{$LL.consent_release_title({ clientName: consentData.client.client_name })}
@@ -423,79 +430,54 @@
 					<p class="text-xs mb-3" style="color: var(--text-secondary);">
 						{$LL.consent_release_hint()}
 					</p>
-					{#each requiredRelease as item (item.name)}
-						<div
-							class="flex items-start gap-3 p-3 rounded-lg mb-2"
-							style="background: var(--bg-subtle);"
-							data-release-item={item.name}
-							data-required="true"
-						>
-							<div class="flex-1 min-w-0">
-								<div class="flex items-center gap-2 flex-wrap">
-									<span class="text-sm font-medium" style="color: var(--text-primary);">
-										{releaseItemLabel($LL, item)}
-									</span>
-									<span
-										class="px-1.5 py-0.5 rounded text-xs"
-										style="background: var(--danger-light, #fef2f2); color: var(--danger-fg, var(--danger));"
-									>
-										{$LL.consent_item_required_badge()}
-									</span>
-								</div>
+					<!-- One line per item: the box, the label, the badge, then the value. A required item
+					     is ticked and cannot be unticked: approving releases it. -->
+					<ul class="release-list">
+						{#each requiredRelease as item, index (item.name)}
+							{@const checkId = `release-required-${index}`}
+							<li class="release-row" data-release-item={item.name} data-required="true">
+								<input
+									id={checkId}
+									type="checkbox"
+									class="release-row__check"
+									checked
+									disabled
+									aria-describedby={releaseValue(item) ? `${checkId}-value` : undefined}
+								/>
+								<label for={checkId} class="release-row__label">{releaseItemLabel($LL, item)}</label
+								>
+								<span class="release-row__badge release-row__badge--required">
+									{$LL.consent_item_required_badge()}
+								</span>
 								{#if releaseValue(item)}
-									<p class="text-xs mt-1 break-words" style="color: var(--text-secondary);">
-										{releaseValue(item)}
-									</p>
+									<span id="{checkId}-value" class="release-row__value">{releaseValue(item)}</span>
 								{/if}
-							</div>
-						</div>
-					{/each}
-					{#each optionalRelease as item, index (item.name)}
-						{@const checkId = `release-optional-${index}`}
-						<div
-							class="flex items-start gap-3 p-3 rounded-lg mb-2"
-							style="background: var(--bg-subtle);"
-							data-release-item={item.name}
-							data-required="false"
-						>
-							<input
-								id={checkId}
-								type="checkbox"
-								class="mt-1 flex-shrink-0"
-								checked={releaseChoices[item.name] ?? releaseDefaultChecked(item)}
-								aria-describedby={releaseValue(item) ? `${checkId}-value` : undefined}
-								onchange={(event) => {
-									releaseChoices[item.name] = event.currentTarget.checked;
-								}}
-							/>
-							<div class="flex-1 min-w-0">
-								<div class="flex items-center gap-2 flex-wrap">
-									<label
-										for={checkId}
-										class="text-sm font-medium"
-										style="color: var(--text-primary);"
-									>
-										{releaseItemLabel($LL, item)}
-									</label>
-									<span
-										class="px-1.5 py-0.5 rounded text-xs"
-										style="background: var(--primary-light, #eff6ff); color: var(--primary);"
-									>
-										{$LL.consent_item_optional_badge()}
-									</span>
-								</div>
+							</li>
+						{/each}
+						{#each optionalRelease as item, index (item.name)}
+							{@const checkId = `release-optional-${index}`}
+							<li class="release-row" data-release-item={item.name} data-required="false">
+								<input
+									id={checkId}
+									type="checkbox"
+									class="release-row__check"
+									checked={releaseChoices[item.name] ?? releaseDefaultChecked(item)}
+									aria-describedby={releaseValue(item) ? `${checkId}-value` : undefined}
+									onchange={(event) => {
+										releaseChoices[item.name] = event.currentTarget.checked;
+									}}
+								/>
+								<label for={checkId} class="release-row__label">{releaseItemLabel($LL, item)}</label
+								>
+								<span class="release-row__badge release-row__badge--optional">
+									{$LL.consent_item_optional_badge()}
+								</span>
 								{#if releaseValue(item)}
-									<p
-										id="{checkId}-value"
-										class="text-xs mt-1 break-words"
-										style="color: var(--text-secondary);"
-									>
-										{releaseValue(item)}
-									</p>
+									<span id="{checkId}-value" class="release-row__value">{releaseValue(item)}</span>
 								{/if}
-							</div>
-						</div>
-					{/each}
+							</li>
+						{/each}
+					</ul>
 					{#if release.purpose}
 						<div class="mt-3" data-testid="release-purpose">
 							<p class="text-xs" style="color: var(--text-secondary);">
@@ -668,6 +650,83 @@
 {/if}
 
 <style>
+	/* A heading that carries the app's name: an entityID (a long URL) must break, not be cut. */
+	.consent-heading {
+		overflow-wrap: anywhere;
+	}
+
+	/* The SP's entityID under the title: small, muted, breaks anywhere (a long URL). */
+	.consent-entity-id {
+		margin: 4px 0 0;
+		font-family: var(--font-mono, ui-monospace, monospace);
+		font-size: 0.75rem;
+		color: var(--text-muted);
+		overflow-wrap: anywhere;
+	}
+
+	/* The information release: one compact line per item, the value after the badge. On a narrow
+	   screen the value wraps under the label. */
+	.release-list {
+		margin: 0;
+		padding: 0;
+		list-style: none;
+		display: grid;
+		gap: 4px;
+	}
+
+	.release-row {
+		display: flex;
+		align-items: center;
+		flex-wrap: wrap;
+		gap: 4px 8px;
+		padding: 6px 10px;
+		border-radius: var(--radius-sm, 8px);
+		background: var(--bg-subtle);
+	}
+
+	.release-row__check {
+		flex-shrink: 0;
+		margin: 0;
+		accent-color: var(--primary);
+	}
+
+	.release-row__check:disabled {
+		cursor: not-allowed;
+	}
+
+	.release-row__label {
+		min-width: 0;
+		font-size: 0.875rem;
+		font-weight: 500;
+		color: var(--login-text-color, var(--text-primary));
+		overflow-wrap: anywhere;
+	}
+
+	.release-row__badge {
+		padding: 1px 6px;
+		border-radius: 4px;
+		font-size: 0.75rem;
+		line-height: 1.4;
+	}
+
+	.release-row__badge--required {
+		background: var(--danger-light, #fef2f2);
+		color: var(--danger-fg, var(--danger));
+	}
+
+	.release-row__badge--optional {
+		background: var(--primary-light, #eff6ff);
+		color: var(--primary);
+	}
+
+	.release-row__value {
+		flex: 1 1 10rem;
+		min-width: 0;
+		font-size: 0.75rem;
+		color: var(--text-secondary);
+		overflow-wrap: anywhere;
+	}
+
 	/* A statement's description is HTML (runtime-consent-html.ts): its links are the document's. */
 	:global(.consent-item-description) {
 		color: var(--text-secondary);

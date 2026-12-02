@@ -108,6 +108,7 @@ import {
 import {
   AGGREGATE_METADATA_FETCH_LIMIT_BYTES,
   SINGLE_METADATA_FETCH_LIMIT_BYTES,
+  entityDisplayNameFromMetadata,
   extractEntityDescriptorXml,
   extractEntityDescriptorXmls,
   getLogoUrl,
@@ -6276,8 +6277,15 @@ async function buildFederationRuntimeConfig(
   const analysis = analyzeSAMLMetadata(candidate.row.metadata_xml);
   if (analysis.criticalFields.entityId !== entityId) return null;
   let config = buildConfigFromMetadata(role, candidate.row.metadata_xml);
+  // An SP's own name: what the consent screen calls it instead of its entityID (a stored SP has a
+  // name of its own; a federation's entity has only this). An IdP's record name is not here.
+  const displayName =
+    role === 'saml_sp'
+      ? entityDisplayNameFromMetadata(candidate.row.metadata_xml, role)
+      : undefined;
   config = {
     ...config,
+    ...(displayName ? { displayName } : {}),
     metadataXml: candidate.row.metadata_xml,
     ...(candidate.row.source_url ? { metadataUrl: candidate.row.source_url } : {}),
     metadataHash: analysis.hash,

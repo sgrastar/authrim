@@ -15,7 +15,7 @@ export const enMappingConsole: Record<keyof typeof jaMappingConsole, string> = {
 	'ms.settings': 'General settings',
 	'ms.description': 'Description',
 	'ms.protocol': 'Protocol',
-	'ms.saved': 'Mapping saved. Select it in a service flow to use it.',
+	'ms.saved': 'Mapping saved.',
 	'ms.saveRefused': 'The mapping could not be saved. {reason}',
 	'ms.prepareFailed': 'The mapping could not be prepared for saving. {reason}',
 	'ms.validationFailed':
@@ -23,6 +23,18 @@ export const enMappingConsole: Record<keyof typeof jaMappingConsole, string> = {
 	'ms.classificationMismatch':
 		'“{field}” cannot use a lower classification ({to}) than its source ({from}). Check this field’s classification in the output source.',
 	'ms.readonly': 'Read only. You need permission to edit this mapping.',
+	'ms.delete': 'Delete',
+	'ms.deleteTitle': 'Delete this mapping?',
+	'ms.deleteBody': '“{name}” will be deleted. This cannot be undone.',
+	'ms.deleteInUse':
+		'This mapping cannot be deleted: {count} settings still refer to it. Remove those references first.',
+	'ms.deleteUsageUnknown':
+		'Where this mapping is used could not be checked everywhere. Wait a moment, then try again.',
+	'ms.deleteConflict': 'This mapping was changed elsewhere. Reload it, then delete it again.',
+	'ms.deleteUnknown':
+		'The answer to the delete was lost. Try again; it is retried as the same operation.',
+	'ms.deleteFailed': 'The mapping could not be deleted. Please try again.',
+	'ms.deleted': 'Mapping deleted.',
 	'ms.savedReadFailed':
 		'The mapping was saved, but its latest details could not be loaded. Try loading again.',
 	'mc.page.appTitle': 'User information sent to this app',

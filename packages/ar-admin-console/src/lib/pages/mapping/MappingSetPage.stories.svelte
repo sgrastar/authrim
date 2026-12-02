@@ -4,6 +4,18 @@
 	import { connectionMappingFixture } from '#lib/pages/service-flows/connection-mapping.fixture.js';
 	import { t } from '#lib/i18n/i18n.svelte.js';
 	import MappingSetPage from './MappingSetPage.svelte';
+	import { toast } from '#lib/ui/toast/toast.svelte.js';
+	import Toaster from '#lib/ui/toast/Toaster.svelte';
+
+	// The toast as the admin sees it: the Toaster is mounted in these stories, as in the app's
+	// root layout, so the notice has to be on screen in a status region.
+	const savedToast = () =>
+		waitFor(() => {
+			// The message itself, visible, inside a status region of the toaster.
+			const message = within(document.body).getByText(t('ms.saved'));
+			expect(message.closest('[role="status"]')).not.toBeNull();
+			expect(message).toBeVisible();
+		});
 	const { Story } = defineMeta({
 		title: 'Pages/Mapping/Edit',
 		component: MappingSetPage,
@@ -35,6 +47,7 @@
 <Story
 	name="Correct refused preview"
 	play={async ({ canvasElement }) => {
+		toast.dismissAll();
 		const canvas = within(canvasElement);
 		const name = await canvas.findByRole('textbox', { name: new RegExp(`^${t('ms.col.name')}`) });
 		await userEvent.clear(name);
@@ -50,7 +63,7 @@
 		await userEvent.clear(name);
 		await userEvent.type(name, 'Corrected mapping');
 		await userEvent.click(canvas.getByRole('button', { name: t('common.save') }));
-		await canvas.findByText(t('ms.saved'));
+		await savedToast();
 	}}
 >
 	{#snippet template()}<MappingSetPage
@@ -60,11 +73,12 @@
 			canWrite
 			listHref="/admin/access/mapping-sets"
 			{oncreated}
-		/>{/snippet}
+		/><Toaster />{/snippet}
 </Story>
 <Story
 	name="Discard using save bar"
 	play={async ({ canvasElement }) => {
+		toast.dismissAll();
 		const canvas = within(canvasElement);
 		const name = await canvas.findByRole('textbox', { name: new RegExp(`^${t('ms.col.name')}`) });
 		await userEvent.clear(name);
@@ -91,12 +105,13 @@
 <Story
 	name="Save existing"
 	play={async ({ canvasElement }) => {
+		toast.dismissAll();
 		const canvas = within(canvasElement);
 		const name = await canvas.findByRole('textbox', { name: new RegExp(`^${t('ms.col.name')}`) });
 		await userEvent.clear(name);
 		await userEvent.type(name, 'Staff mapping');
 		await userEvent.click(canvas.getByRole('button', { name: t('common.save') }));
-		await canvas.findByText(t('ms.saved'));
+		await savedToast();
 		await expect(name).toHaveValue('Staff mapping');
 	}}
 >
@@ -107,11 +122,12 @@
 			canWrite
 			listHref="/admin/access/mapping-sets"
 			{oncreated}
-		/>{/snippet}
+		/><Toaster />{/snippet}
 </Story>
 <Story
 	name="Create mapping"
 	play={async ({ canvasElement }) => {
+		toast.dismissAll();
 		const canvas = within(canvasElement);
 		await canvas.findByRole('textbox', { name: new RegExp(`^${t('ms.col.name')}`) });
 		const profile = canvas.getByRole('combobox', {
@@ -142,6 +158,7 @@
 <Story
 	name="Read only"
 	play={async ({ canvasElement }) => {
+		toast.dismissAll();
 		const canvas = within(canvasElement);
 		await canvas.findByText(t('ms.readonly'));
 		await expect(canvas.queryByRole('button', { name: t('common.save') })).toBeNull();

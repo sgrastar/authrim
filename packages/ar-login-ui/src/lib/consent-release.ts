@@ -121,9 +121,26 @@ export function formatReleaseValue(value: unknown): string | null {
 	return text.length > MAX_VALUE_TEXT ? `${text.slice(0, MAX_VALUE_TEXT)}…` : text;
 }
 
-/** An optional item starts checked only when the user approved it last time (privacy by default). */
-export function releaseDefaultChecked(item: { previously_approved?: boolean }): boolean {
-	return item.previously_approved === true;
+/**
+ * An optional item starts checked: the screen proposes everything the app asked for, and the
+ * user unticks what they do not want to share. (`previously_approved` is still carried by the
+ * item for the account page; it no longer decides the start state.)
+ */
+export function releaseDefaultChecked(_item: { previously_approved?: boolean }): boolean {
+	return true;
+}
+
+/**
+ * The choices to keep when the same screen is drawn again (the documents changed): what the user
+ * decided about the items still offered. A dropped item's choice goes; a new item starts from
+ * its default.
+ */
+export function keepOfferedChoices(
+	choices: Readonly<Record<string, boolean>>,
+	offered: ReadonlyArray<{ name: string }>
+): Record<string, boolean> {
+	const names = new Set(offered.map((item) => item.name));
+	return Object.fromEntries(Object.entries(choices).filter(([name]) => names.has(name)));
 }
 
 /**

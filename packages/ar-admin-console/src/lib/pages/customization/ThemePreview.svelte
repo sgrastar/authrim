@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { apiAssetUrl } from '#lib/api/assets.js';
-	import { t, tIn } from '#lib/i18n/i18n.svelte.js';
+	import { t, tIn, type MessageKey } from '#lib/i18n/i18n.svelte.js';
 	import { localeDir } from '#lib/i18n/locales.js';
 	import { loginUIImageFilterCss } from '@authrim/ar-lib-core/utils/login-ui-image-filters';
 	import { contrastRatio, normalizeHex, splitAlpha } from '#lib/ui/primitives/color.js';
@@ -17,6 +17,12 @@
 	import { paletteColours, paletteOf } from './theme-palettes';
 	import { parseFooter } from './footer-links';
 	import { PREVIEW_SCREENS, type PreviewScreen } from './theme-sections';
+	/** The rows of the information-release preview: an identifier (required), then two optional. */
+	const RELEASE_ROWS = [
+		{ key: 'th.preview.releaseIdentifier', required: true, value: '' },
+		{ key: 'th.preview.releaseEmail', required: false, value: 'ada@example.edu' },
+		{ key: 'th.preview.releaseName', required: false, value: 'Ada Lovelace' }
+	] as const satisfies readonly { key: MessageKey; required: boolean; value: string }[];
 	/** The Split screen's built-in brand scrim, matching the Login UI. */
 	const BRAND_SCRIM = '#090d1e';
 
@@ -82,19 +88,36 @@
 	const scale = $derived(frameWidth ? Math.min(1, frameWidth / virtual.w) : 1);
 
 	const screenOption = $derived(
-		PREVIEW_SCREENS.find((option) => option.value === screen) ?? PREVIEW_SCREENS[0]
+		PREVIEW_SCREENS.find((option) => option.value === shownScreen) ?? PREVIEW_SCREENS[0]
 	);
+	/**
+	 * The picker's fixed entry for the information-release consent: that screen is drawn from the
+	 * Login UI itself and has no saved screen, so it is offered beside the saved ones.
+	 */
+	const RELEASE_OPTION = 'system:release';
 	let selectedId = $state('');
-	const actual = $derived(
-		preview ?? previews?.find((item) => item.id === selectedId) ?? previews?.[0] ?? null
+	// Chosen, or the only thing there is to show once the saved screens are read and there are none.
+	const releaseChosen = $derived(
+		previews !== undefined &&
+			(selectedId === RELEASE_OPTION ||
+				(selectedId === '' && previews.length === 0 && !screensLoading))
 	);
+	const actual = $derived(
+		preview ??
+			(releaseChosen
+				? null
+				: (previews?.find((item) => item.id === selectedId) ?? previews?.[0])) ??
+			null
+	);
+	/** The mock screen drawn when there is no saved screen to draw. */
+	const shownScreen = $derived<PreviewScreen>(releaseChosen ? 'release' : screen);
 	const localized = $derived(actual ? localizedScreenPreview(actual, draft.language) : null);
 	const screenLabel = $derived(localized?.label ?? t(screenOption.label));
 	const texts = $derived(draft.texts[draft.language]);
 	// What an empty item falls back to is read in the language being edited, not the console's.
 	// The heading is the screen's default wording, read in the language being edited.
 	const title = $derived(
-		tIn(draft.language, screen === 'signIn' ? 'th.preview.welcome' : screenOption.label)
+		tIn(draft.language, shownScreen === 'signIn' ? 'th.preview.welcome' : screenOption.label)
 	);
 	const split = $derived(draft.template === 'split' && width === 'desktop');
 	// "Brand side only" (Split): the page's picture shows on the brand side alone and the form side
@@ -143,9 +166,9 @@
 	const switchLink = $derived(
 		!draft.authSwitchLink
 			? null
-			: screen === 'signIn'
+			: shownScreen === 'signIn'
 				? tIn(draft.language, 'th.preview.toSignUp')
-				: screen === 'signUp'
+				: shownScreen === 'signUp'
 					? tIn(draft.language, 'th.preview.toSignIn')
 					: null
 	);
@@ -310,18 +333,19 @@
 		<div class="theme-preview__controls">
 			{#if !preview}
 				{#if previews !== undefined}
-					{#if previews.length > 0}
-						<Select
-							label={t('th.preview.screen')}
-							hideLabel
-							options={previews.map((item) => ({
+					<Select
+						label={t('th.preview.screen')}
+						hideLabel
+						options={[
+							...previews.map((item) => ({
 								value: item.id,
 								label: localizedScreenPreview(item, draft.language).label
-							}))}
-							value={actual?.id ?? ''}
-							onchange={(value) => (selectedId = value)}
-						/>
-					{/if}
+							})),
+							{ value: RELEASE_OPTION, label: t('th.screen.release') }
+						]}
+						value={releaseChosen ? RELEASE_OPTION : (actual?.id ?? '')}
+						onchange={(value) => (selectedId = value)}
+					/>
 				{:else}
 					<Select
 						label={t('th.preview.screen')}
@@ -396,6 +420,7 @@
 				style:--ol-title={own.titleColor || defaults.title}
 				style:--ol-text={own.textColor || defaults.text}
 				style:--ol-copy={own.copyColor || defaults.copy}
+				style:--ol-subtle={defaults.copy}
 				style:--ol-title-own={own.titleColor || undefined}
 				style:--ol-copy-own={own.copyColor || undefined}
 				style:--ol-header-bg={own.headerBackground || undefined}
@@ -482,7 +507,10 @@
 					{/if}
 					<div class="outline__main">
 						<div class="outline__body">
-							<div class="outline__col" class:outline__col--wide={actual?.canvas === 'wide'}>
+							<div
+								class="outline__col"
+								class:outline__col--wide={actual?.canvas === 'wide' || shownScreen === 'release'}
+							>
 								<div class="outline__card">
 									<!-- The login area's own picture, under what the box holds (not drawn in Minimal). -->
 									{#if cardUrl && draft.template !== 'minimal'}
@@ -506,13 +534,13 @@
 											wide={actual.canvas === 'wide'}
 											hiddenKinds={draft.authSwitchLink ? undefined : HIDDEN_WITHOUT_SWITCH}
 										/>
-									{:else if previews !== undefined}
+									{:else if previews !== undefined && !releaseChosen}
 										<p class="outline__lead">
 											{screensLoading ? t('common.loading') : t('sc.list.empty')}
 										</p>
 									{:else}
 										<h3>{title}</h3>
-										{#if screen === 'signIn'}
+										{#if shownScreen === 'signIn'}
 											<!-- This tenant has no password: passkey and email, and an external IdP (mock). -->
 											<p class="outline__lead">{tIn(draft.language, 'th.preview.leadSignIn')}</p>
 											<span class="outline__button">
@@ -531,28 +559,67 @@
 												>{tIn(draft.language, 'th.preview.idp')}</span
 											>
 										{:else}
-											{#if screen === 'signUp'}
+											{#if shownScreen === 'signUp'}
 												<div class="outline__group">
 													<span class="outline__label"
 														>{tIn(draft.language, 'th.preview.email')}</span
 													>
 													<span class="outline__field"></span>
 												</div>
-											{:else if screen === 'code'}
+											{:else if shownScreen === 'code'}
 												<p class="outline__lead">{tIn(draft.language, 'th.preview.leadCode')}</p>
 												<div class="outline__group">
 													<span class="outline__label">{tIn(draft.language, 'th.screen.code')}</span
 													>
 													<span class="outline__field"></span>
 												</div>
-											{:else if screen === 'consent'}
+											{:else if shownScreen === 'consent'}
 												<p class="outline__lead">{tIn(draft.language, 'th.preview.leadConsent')}</p>
+											{:else if shownScreen === 'release'}
+												<!-- The information-release consent (a SAML SP's attributes, an app's claims):
+												     required items ticked and locked, optional ones ticked. -->
+												<p class="outline__lead">{tIn(draft.language, 'th.preview.leadRelease')}</p>
+												<ul class="outline__release">
+													{#each RELEASE_ROWS as row (row.key)}
+														<li class="outline__release-row">
+															<span
+																class="outline__release-check"
+																class:outline__release-check--locked={row.required}
+																aria-hidden="true"
+															></span>
+															<span class="outline__release-label"
+																>{tIn(draft.language, row.key)}</span
+															>
+															<span
+																class="outline__release-badge"
+																class:outline__release-badge--required={row.required}
+																>{tIn(
+																	draft.language,
+																	row.required ? 'th.preview.required' : 'th.preview.optional'
+																)}</span
+															>
+															<span class="outline__release-value">{row.value}</span>
+														</li>
+													{/each}
+												</ul>
 											{:else}
 												<p class="outline__lead">{tIn(draft.language, 'th.preview.leadError')}</p>
 											{/if}
-											<span class="outline__button"
-												>{tIn(draft.language, 'th.preview.continue')}</span
-											>
+											{#if shownScreen === 'release'}
+												<!-- As on the real screen: deny (secondary) beside allow (primary). -->
+												<div class="outline__pair">
+													<span class="outline__button outline__button--plain"
+														>{tIn(draft.language, 'th.preview.deny')}</span
+													>
+													<span class="outline__button"
+														>{tIn(draft.language, 'th.preview.allow')}</span
+													>
+												</div>
+											{:else}
+												<span class="outline__button"
+													>{tIn(draft.language, 'th.preview.continue')}</span
+												>
+											{/if}
 										{/if}
 										{#if switchLink}<p class="outline__switch">{switchLink}</p>{/if}
 									{/if}
@@ -1399,6 +1466,92 @@
 	.outline__group {
 		display: grid;
 		gap: 6px;
+	}
+
+	/* The information-release list: one compact line per item, as on the real screen. */
+	.outline__release {
+		margin: 0;
+		padding: 0;
+		list-style: none;
+		display: grid;
+		gap: 4px;
+		text-align: start;
+	}
+
+	/* The rows sit on the screen's subtle surface and show their values in the secondary text
+	   colour: both come from the palette on the real screen, never from the custom body colour. */
+	.outline__release-row {
+		display: flex;
+		align-items: center;
+		flex-wrap: wrap;
+		gap: 4px 8px;
+		padding: 6px 10px;
+		border-radius: var(--ol-field-radius, var(--ol-control-radius, var(--radius-sm)));
+		background: color-mix(in srgb, var(--ol-subtle) 12%, transparent);
+		font-size: var(--preview-fs-label);
+	}
+
+	/* On a glass or clear card the real rows are a translucent white, not a dark tint. */
+	.outline:is([data-shadow='glass'], [data-shadow='clear']) .outline__release-row {
+		background: color-mix(in srgb, white 35%, transparent);
+	}
+
+	.outline__pair {
+		display: flex;
+		gap: 8px;
+	}
+
+	.outline__pair > .outline__button {
+		flex: 1;
+	}
+
+	.outline__release-check {
+		width: 14px;
+		height: 14px;
+		flex-shrink: 0;
+		border-radius: 3px;
+		background: var(--ol-accent);
+		position: relative;
+	}
+
+	.outline__release-check::after {
+		content: '';
+		position: absolute;
+		inset: 3px 4px 5px 4px;
+		border: solid var(--ol-accent-text, var(--text-inverse));
+		border-width: 0 2px 2px 0;
+		transform: rotate(45deg);
+	}
+
+	.outline__release-check--locked {
+		opacity: 0.55;
+	}
+
+	/* The real row's label is body text (--text-primary), not a heading: the text colour here. */
+	.outline__release-label {
+		color: var(--ol-text);
+		font-weight: var(--fw-medium);
+	}
+
+	.outline__release-badge {
+		padding: 1px 6px;
+		border-radius: 4px;
+		font-size: var(--preview-fs-small);
+		background: color-mix(in srgb, var(--ol-accent) 15%, transparent);
+		color: var(--ol-accent);
+	}
+
+	.outline__release-badge--required {
+		background: color-mix(in srgb, var(--danger) 15%, transparent);
+		color: var(--danger);
+	}
+
+	.outline__release-value {
+		flex: 1 1 8rem;
+		min-width: 0;
+		color: var(--ol-subtle);
+		font-size: var(--preview-fs-small);
+		overflow-wrap: anywhere;
 	}
 
 	.outline__label {

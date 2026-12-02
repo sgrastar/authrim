@@ -4,6 +4,7 @@ import { loadAllLocales } from '$i18n/i18n-util.sync';
 import {
 	accountReleaseRows,
 	formatReleaseValue,
+	keepOfferedChoices,
 	recordedReleaseItemLabel,
 	releaseClaimLabel,
 	releaseDefaultChecked,
@@ -64,16 +65,49 @@ describe('optional items', () => {
 		]
 	};
 
-	it('start checked only when approved last time', () => {
+	it('keep what the user decided across a redraw, for the items still offered', () => {
+		const choices = { email: false, phone_number: true, birthdate: false };
+		// phone_number dropped, address new: email's and birthdate's choices stay, nothing else.
+		const kept = keepOfferedChoices(choices, [
+			{ name: 'sub' },
+			{ name: 'email' },
+			{ name: 'birthdate' },
+			{ name: 'address' }
+		]);
+		expect(kept).toEqual({ email: false, birthdate: false });
+		// What is sent afterwards: the kept "no" is honoured, the new item starts checked.
+		expect(
+			releaseSelectedNames(
+				{
+					items: [
+						{ name: 'sub', required: true },
+						{ name: 'email', required: false },
+						{ name: 'birthdate', required: false },
+						{ name: 'address', required: false }
+					]
+				},
+				kept
+			)
+		).toEqual(['address']);
+	});
+
+	it('start checked, whatever was approved last time', () => {
 		expect(releaseDefaultChecked({ previously_approved: true })).toBe(true);
-		expect(releaseDefaultChecked({ previously_approved: false })).toBe(false);
-		expect(releaseDefaultChecked({})).toBe(false);
+		expect(releaseDefaultChecked({ previously_approved: false })).toBe(true);
+		expect(releaseDefaultChecked({})).toBe(true);
 	});
 
 	it('send the optional names still checked, never the required ones', () => {
-		expect(releaseSelectedNames(release, {})).toEqual(['email']);
-		expect(releaseSelectedNames(release, { email: false, birthdate: true })).toEqual(['birthdate']);
-		expect(releaseSelectedNames(release, { sub: false })).toEqual(['email']);
+		expect(releaseSelectedNames(release, {})).toEqual(['email', 'phone_number', 'birthdate']);
+		expect(releaseSelectedNames(release, { email: false, birthdate: true })).toEqual([
+			'phone_number',
+			'birthdate'
+		]);
+		expect(releaseSelectedNames(release, { sub: false })).toEqual([
+			'email',
+			'phone_number',
+			'birthdate'
+		]);
 	});
 });
 
