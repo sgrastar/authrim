@@ -221,6 +221,8 @@
 		gap: 9px;
 		margin-bottom: 1px;
 		padding: 7px 8px;
+		/* Items sit one em in from their group caption. */
+		padding-inline-start: calc(8px + 1em);
 		border-radius: var(--radius-control);
 		color: var(--text-secondary);
 		font-size: var(--fs-body);

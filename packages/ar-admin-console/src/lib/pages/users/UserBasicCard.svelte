@@ -1,19 +1,14 @@
 <script lang="ts">
-	import type { AdminUser, AdminUsersClient, AdminUserProfile } from '#lib/api/admin-users.js';
-	import { ApiError } from '#lib/api/api-error.js';
+	import type { AdminUser, AdminUsersClient } from '#lib/api/admin-users.js';
 	import { t } from '#lib/i18n/i18n.svelte.js';
 	import Card from '#lib/ui/patterns/Card.svelte';
 	import DetailItem from '#lib/ui/patterns/DetailItem.svelte';
 	import DetailList from '#lib/ui/patterns/DetailList.svelte';
-	import FormDialog from '#lib/ui/patterns/FormDialog.svelte';
 	import Button from '#lib/ui/primitives/Button.svelte';
 	import CopyButton from '#lib/ui/primitives/CopyButton.svelte';
-	import LoadingState from '#lib/ui/patterns/LoadingState.svelte';
-	import UserProfileField from './UserProfileField.svelte';
-	import { profileDraft, profileSubmission, type ProfileDraft } from './profile-editor';
 	import DateTime from '#lib/ui/time/DateTime.svelte';
-	import { toast } from '#lib/ui/toast/toast.svelte.js';
-	import { actionErrorKey } from './user-model';
+	import ProfileEditDialog from './ProfileEditDialog.svelte';
+	import { isBasicField } from './user-model';
 
 	interface Props {
 		client: AdminUsersClient;
@@ -27,83 +22,9 @@
 	let { client, user, canEdit, onsaved }: Props = $props();
 
 	let editing = $state(false);
-	let busy = $state(false);
-	let profile = $state<AdminUserProfile | null>(null);
-	let form = $state<ProfileDraft>({});
-	let errors = $state<Record<string, string>>({});
-	let formError = $state('');
-	let loading = $state(false);
-	let request: AbortController | undefined;
-	let emailIntent = '';
-	let emailRequestKey = '';
-
-	function cancel(): void {
-		request?.abort();
-		editing = false;
-	}
 	$effect(() => {
-		if (!canEdit && editing) cancel();
+		if (!canEdit && editing) editing = false;
 	});
-
-	async function open(): Promise<void> {
-		if (!canEdit) return;
-		request?.abort();
-		const controller = new AbortController();
-		request = controller;
-		editing = true;
-		loading = true;
-		profile = null;
-		formError = '';
-		errors = {};
-		emailIntent = '';
-		emailRequestKey = '';
-		try {
-			const result = await client.profile(user.id, controller.signal);
-			if (controller.signal.aborted) return;
-			profile = result;
-			form = profileDraft(result);
-		} catch {
-			if (!controller.signal.aborted) formError = t('usr.d.edit.schemaFailed');
-		} finally {
-			if (!controller.signal.aborted) loading = false;
-		}
-	}
-
-	async function save(): Promise<void> {
-		if (!canEdit || !profile || loading || busy) return;
-		const result = profileSubmission(profile, form);
-		errors = Object.fromEntries(
-			Object.entries(result.errors).map(([key, message]) => [key, t(message)])
-		);
-		formError = '';
-		if (Object.keys(errors).length) return;
-		if (Object.keys(result.change).length === 0) {
-			cancel();
-			return;
-		}
-		busy = true;
-		try {
-			if (typeof result.change.email === 'string') {
-				if (emailIntent !== result.change.email) {
-					emailIntent = result.change.email;
-					emailRequestKey = crypto.randomUUID();
-				}
-				await client.update(user.id, result.change, emailRequestKey);
-			} else {
-				await client.update(user.id, result.change);
-			}
-			editing = false;
-			toast.success(t('usr.toast.saved'));
-			await onsaved();
-		} catch (error) {
-			formError =
-				error instanceof ApiError && [400, 409, 503].includes(error.status)
-					? error.message
-					: t(actionErrorKey(error));
-		} finally {
-			busy = false;
-		}
-	}
 
 	const until = $derived(
 		user.lifecycle_state === 'suspended'
@@ -117,7 +38,7 @@
 <Card title={t('usr.d.basic')}>
 	{#snippet actions()}
 		{#if canEdit}
-			<Button size="sm" icon="pencil" onclick={open}>{t('usr.d.edit')}</Button>
+			<Button size="sm" icon="pencil" onclick={() => (editing = true)}>{t('usr.d.edit')}</Button>
 		{/if}
 	{/snippet}
 	<DetailList ruled>
@@ -133,6 +54,7 @@
 		</DetailItem>
 		<DetailItem label={t('usr.d.id')}>
 			<code>{user.id}</code>
+			<span class="muted"> · {t('usr.d.id.note')}</span>
 			{#snippet end()}
 				<CopyButton text={user.id} variant="icon" label={t('usr.d.copyId')} />
 			{/snippet}
@@ -176,50 +98,17 @@
 	</DetailList>
 </Card>
 
-<FormDialog
+<ProfileEditDialog
+	{client}
+	userId={user.id}
 	open={editing}
 	title={t('usr.d.edit.title')}
-	submitLabel={t('usr.d.edit.save')}
-	{busy}
-	submitDisabled={loading || !profile || profile.fields.every((field) => field.read_only)}
-	error={formError}
-	onsubmit={save}
-	oncancel={cancel}
->
-	{#if loading}
-		<LoadingState label={t('common.loading')} />
-	{:else if profile}
-		<div class="profile-fields">
-			{#each profile.fields as field (field.field_key)}
-				<UserProfileField
-					{field}
-					bind:value={form[field.field_key]}
-					error={errors[field.field_key] ?? ''}
-				/>
-			{/each}
-			{#if profile.fields.length === 0}<p>{t('usr.d.edit.noFields')}</p>{/if}
-			{#if profile.fields.some((field) => field.field_key === 'email')}
-				<p>{t('usr.d.edit.emailNotice')}</p>
-			{/if}
-		</div>
-	{:else}
-		<Button onclick={open}>{t('common.retry')}</Button>
-	{/if}
-</FormDialog>
+	include={isBasicField}
+	onclose={() => (editing = false)}
+	{onsaved}
+/>
 
 <style>
-	.profile-fields {
-		display: grid;
-		gap: var(--space-field);
-		max-height: 60vh;
-		overflow-y: auto;
-		padding: 4px;
-	}
-	.profile-fields p {
-		margin: 0;
-		font-size: var(--fs-caption);
-		color: var(--text-secondary);
-	}
 	.muted {
 		color: var(--text-muted);
 	}

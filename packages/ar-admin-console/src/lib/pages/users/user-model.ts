@@ -184,3 +184,10 @@ export function deviceText(userAgent: string | null): string | null {
 	if (browser || system) return [browser, system].filter(Boolean).join(' · ');
 	return userAgent.length > RAW_LIMIT ? `${userAgent.slice(0, RAW_LIMIT)}…` : userAgent;
 }
+
+/** Fields the basic card edits; every other schema attribute goes to the attribute table. */
+const BASIC_FIELD_KEYS: ReadonlySet<string> = new Set(['email', 'display_name', ...PROFILE_FIELDS]);
+
+export function isBasicField(field: { field_key: string }): boolean {
+	return BASIC_FIELD_KEYS.has(field.field_key);
+}

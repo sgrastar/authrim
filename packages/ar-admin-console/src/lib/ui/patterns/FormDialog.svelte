@@ -19,7 +19,7 @@
 		/** Why the last submit failed. Shown inside the dialog, which stays open for a retry. */
 		error?: string;
 		/** `wide`: for a list to choose from, whose rows carry a name, a key and marks side by side. */
-		size?: 'default' | 'wide';
+		size?: 'default' | 'wide' | 'xwide';
 		onsubmit: () => void;
 		oncancel: () => void;
 		children: Snippet;
@@ -56,6 +56,7 @@
 	bind:this={dialog}
 	class="dialog"
 	class:dialog--wide={size === 'wide'}
+	class:dialog--xwide={size === 'xwide'}
 	aria-labelledby="{uid}-title"
 	oncancel={(event) => {
 		event.preventDefault();
@@ -96,6 +97,10 @@
 
 	.dialog--wide {
 		width: min(720px, calc(100vw - 32px));
+	}
+
+	.dialog--xwide {
+		width: min(880px, calc(100vw - 32px));
 	}
 
 	.dialog[open] {

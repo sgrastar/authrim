@@ -7,6 +7,7 @@
 	import { ENTERPRISE_SAML } from '#lib/settings/placement.js';
 	import SettingsPage from '#lib/settings/SettingsPage.svelte';
 	import PageHeader from '#lib/ui/patterns/PageHeader.svelte';
+	import Tabs from '#lib/ui/patterns/Tabs.svelte';
 	import LeaveConfirm from '#lib/ui/save/LeaveConfirm.svelte';
 	import { leaveDecision } from '#lib/ui/save/leave-guard.js';
 	import Page from '#lib/ui/templates/Page.svelte';
@@ -61,30 +62,48 @@
 			leaving = false;
 		}
 	}
+	let tab = $state('general');
 </script>
 
 <Page>
 	<PageHeader title={t('set.page.enterprise')} description={t('set.page.enterprise.desc')} />
-	<SettingsPage
-		page={ENTERPRISE_SAML}
-		{client}
-		target={{ level: 'tenant', tenantId }}
-		{access}
-		framed={false}
-		guardNavigation={false}
-		onstate={(state) => {
-			if (!leaving) settingsDirty = state.dirty;
-		}}
-	/>
-	{#key tenantId}
-		<SamlLocal
-			client={saml}
+	<!-- Both panes stay mounted (only hidden), so unsaved edits survive a tab switch. -->
+	<Tabs
+		label={t('set.page.enterprise')}
+		value={tab}
+		onchange={(id) => (tab = id)}
+		items={[
+			{ id: 'general', label: t('set.saml.tab.general') },
+			{ id: 'tenant', label: t('set.saml.tab.tenant') }
+		]}
+	>
+		<!-- The panes below stay mounted, so the panel itself is empty (Tabs remounts it on each switch). -->
+		{#snippet panel()}{/snippet}
+	</Tabs>
+	<div hidden={tab !== 'general'}>
+		<SettingsPage
+			page={ENTERPRISE_SAML}
+			{client}
+			target={{ level: 'tenant', tenantId }}
 			{access}
+			framed={false}
+			guardNavigation={false}
 			onstate={(state) => {
-				if (!leaving) localDirty = state.dirty;
+				if (!leaving) settingsDirty = state.dirty;
 			}}
 		/>
-	{/key}
+	</div>
+	<div hidden={tab !== 'tenant'}>
+		{#key tenantId}
+			<SamlLocal
+				client={saml}
+				{access}
+				onstate={(state) => {
+					if (!leaving) localDirty = state.dirty;
+				}}
+			/>
+		{/key}
+	</div>
 </Page>
 
 <LeaveConfirm open={leaveTo !== null} onleave={leave} onstay={() => (leaveTo = null)} />

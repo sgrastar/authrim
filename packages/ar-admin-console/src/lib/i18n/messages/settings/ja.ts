@@ -282,6 +282,8 @@ export const jaSettings = {
 	'set.k.assurance.scim_max_ial.desc':
 		'外部システムが SCIM でユーザーについて申告できる本人確認レベルの上限です。1 が IAL1（本人確認なし）、2 が IAL2、3 が IAL3 です。これを超える申告のリクエストは拒否され、何も変更されません。初期値は 1 で、上げるまで SCIM は IAL2 / IAL3 を申告できません。下げても、すでに記録されたレベルは取り消されません。管理者が記録するレベル、組織が作るアカウントに付くレベル、CSV 取り込みは、この上限の対象外です。',
 	'set.page.enterprise': 'SAML',
+	'set.saml.tab.general': 'SAML 全般',
+	'set.saml.tab.tenant': 'このテナントの SAML',
 	'set.page.enterprise.desc':
 		'このテナントが SAML に応じるかどうかと、SAML の有効期間、新しい SAML プロバイダーの既定を決めます。プロバイダー（IdP・SP）の登録は、当面は従来の管理画面の SAML ページで行います。',
 	'set.section.samlService': 'SAML の利用',

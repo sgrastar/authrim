@@ -21,6 +21,8 @@
 	import { toast } from '#lib/ui/toast/toast.svelte.js';
 	import UserAuthzCard from '../authz/UserAuthzCard.svelte';
 	import UserActivityCard from './UserActivityCard.svelte';
+	import Tabs, { type TabItem } from '#lib/ui/patterns/Tabs.svelte';
+	import UserAttributesCard from './UserAttributesCard.svelte';
 	import UserBasicCard from './UserBasicCard.svelte';
 	import UserLifecycleDialog from './UserLifecycleDialog.svelte';
 	import UserSessionsCard from './UserSessionsCard.svelte';
@@ -36,7 +38,7 @@
 	/**
 	 * Users → All users → one user: who they are (editable profile), how they sign in, their
 	 * active sessions, their latest activity, and what an admin may do with the account (suspend,
-	 * lock, reactivate, delete). One page, no tabs: each section loads on its own, so one failing
+	 * lock, reactivate, delete). Four tabs (profile and attributes; sign-in methods and sessions; groups and roles; activity): each section loads on its own, so one failing
 	 * never blanks the page, and a section or action the admin cannot use is left out.
 	 */
 	interface Props {
@@ -71,6 +73,21 @@
 	let lifecycle = $state<LifecycleKind | null>(null);
 	let deleting = $state(false);
 	let busy = $state(false);
+
+	let tab = $state('profile');
+	const tabs = $derived.by((): TabItem[] => {
+		const list: TabItem[] = [{ id: 'profile', label: t('usr.d.tab.profile') }];
+		if (!detail?.restricted || can.sessions)
+			list.push({ id: 'signin', label: t('usr.d.tab.signin') });
+		if (authz && !detail?.restricted) list.push({ id: 'authz', label: t('usr.d.tab.authz') });
+		list.push({ id: 'activity', label: t('usr.d.tab.activity') });
+		return list;
+	});
+
+	// A tab can go away (a locked user hides some): fall back to the first.
+	$effect(() => {
+		if (!tabs.some((item) => item.id === tab)) tab = tabs[0]!.id;
+	});
 
 	let generation = 0;
 	async function load(quiet = false): Promise<void> {
@@ -208,36 +225,49 @@
 		{#if detail.restricted}
 			<Callout>{t('usr.d.restricted')}</Callout>
 		{/if}
-		<UserBasicCard
-			{client}
-			{user}
-			canEdit={can.edit && !deleted && !detail.restricted}
-			onsaved={reload}
-		/>
-		{#if !detail.restricted}
-			<UserSignInMethods passkeys={detail.passkeys} totp={detail.totp} />
-		{/if}
-		{#if can.sessions}
-			<UserSessionsCard
-				{client}
-				{userId}
-				label={userLabel(user)}
-				canRevoke={can.revokeSessions}
-				{refresh}
-			/>
-		{/if}
-		{#if authz && !detail.restricted}
-			<UserAuthzCard
-				groups={authz.groups}
-				roles={authz.roles}
-				{userId}
-				access={authzCan}
-				groupHref={authz.groupHref}
-				{refresh}
-				{zone}
-			/>
-		{/if}
-		<UserActivityCard {client} {userId} {onopenaudit} {refresh} />
+		{@const d = detail}
+		<Tabs label={t('usr.d.tabs')} items={tabs} bind:value={tab}>
+			{#snippet panel(id)}
+				{#if id === 'profile'}
+					<UserBasicCard
+						{client}
+						{user}
+						canEdit={can.edit && !deleted && !d.restricted}
+						onsaved={reload}
+					/>
+					{#if !d.restricted && !deleted && can.edit}
+						<UserAttributesCard {client} {userId} canEdit={can.edit} {refresh} onsaved={reload} />
+					{/if}
+				{:else if id === 'signin'}
+					{#if !d.restricted}
+						<UserSignInMethods passkeys={d.passkeys} totp={d.totp} />
+					{/if}
+					{#if can.sessions}
+						<UserSessionsCard
+							{client}
+							{userId}
+							label={userLabel(user)}
+							canRevoke={can.revokeSessions}
+							{refresh}
+						/>
+					{/if}
+				{:else if id === 'authz'}
+					{#if authz && !d.restricted}
+						<UserAuthzCard
+							groups={authz.groups}
+							roles={authz.roles}
+							{userId}
+							access={authzCan}
+							groupHref={authz.groupHref}
+							{refresh}
+							{zone}
+						/>
+					{/if}
+				{:else}
+					<UserActivityCard {client} {userId} {onopenaudit} {refresh} />
+				{/if}
+			{/snippet}
+		</Tabs>
 	{/if}
 </Page>
 

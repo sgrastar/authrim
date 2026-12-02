@@ -411,7 +411,8 @@ key). The same thing is called the same everywhere.
   included, to match the IDs, codes and logs around them.
 - Sizes use `formatBytes`. Dates and times use `DateTime` / `format-time.ts`: 24-hour clock,
   numeric year-month-day, the zone shown, and the viewer's choice of local time or UTC
-  (personal settings). Never format a date by hand.
+  (personal settings). When both zones are shown, the second sits on its own line, on every
+  page (`DateTime` stacks by default). Never format a date by hand.
 - Digits that are compared or change in place use equal widths (`tabular-nums`): table
   columns of numbers (align `end`), counters, pagination, timers. Numbers in a sentence do not.
 - Count with the noun the language needs ("3 件", "3 items") through the message, never by

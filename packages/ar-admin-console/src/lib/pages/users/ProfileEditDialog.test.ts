@@ -4,6 +4,8 @@ import { createFakeAdminUsers } from '#lib/api/fake/admin-users-fake.js';
 import type { AdminUserProfile, UserProfileField } from '#lib/api/admin-users.js';
 import { ApiError } from '#lib/api/api-error.js';
 import { t } from '#lib/i18n/i18n.svelte.js';
+import Harness from './ProfileEditHarness.test.svelte';
+import UserAttributesCard from './UserAttributesCard.svelte';
 import UserBasicCard from './UserBasicCard.svelte';
 
 function field(key: string, overrides: Partial<UserProfileField> = {}): UserProfileField {
@@ -57,8 +59,7 @@ describe('editing an end user using its tenant schema', () => {
 			return user;
 		});
 		const saved = vi.fn();
-		const view = render(UserBasicCard, { client, user, canEdit: true, onsaved: saved });
-		expect(client.profile).not.toHaveBeenCalled();
+		const view = render(Harness, { client, userId: user.id, onsaved: saved });
 		await fireEvent.click(view.getByRole('button', { name: t('usr.d.edit') }));
 		await fireEvent.input(await view.findByLabelText('email'), {
 			target: { value: 'new@example.test' }
@@ -99,7 +100,7 @@ describe('editing an end user using its tenant schema', () => {
 		client.update = vi
 			.fn()
 			.mockRejectedValue(new ApiError(409, 'conflict', 'Email address is already in use'));
-		const view = render(UserBasicCard, { client, user, canEdit: true, onsaved: vi.fn() });
+		const view = render(Harness, { client, userId: user.id, onsaved: vi.fn() });
 		await fireEvent.click(view.getByRole('button', { name: t('usr.d.edit') }));
 		await view.findByText(t('usr.d.edit.schemaFailed'));
 		expect(view.getByRole('button', { name: t('usr.d.edit.save') })).toBeDisabled();
@@ -114,5 +115,47 @@ describe('editing an end user using its tenant schema', () => {
 		await fireEvent.click(view.getByRole('button', { name: t('usr.d.edit.save') }));
 		await waitFor(() => expect(client.update).toHaveBeenCalledTimes(2));
 		expect(vi.mocked(client.update).mock.calls[1][2]).toBe(key);
+	});
+});
+
+describe('the basic card and the attribute table edit disjoint fields', () => {
+	it('shows only non-basic attributes, two to a row, and edits only those', async () => {
+		const client = createFakeAdminUsers({ delay: 0 });
+		const user = (await client.list({})).users.find((u) => u.pii_status === 'active')!;
+		client.profile = vi.fn(async () => ({
+			fields: [
+				field('email', { value: user.email }),
+				field('name', { value: 'N' }),
+				field('quota', { field_type: 'number', value: 7 }),
+				field('enabled', { field_type: 'boolean', value: true })
+			]
+		}));
+		client.update = vi.fn(async () => user);
+		const saved = vi.fn();
+		const view = render(UserAttributesCard, {
+			client,
+			userId: user.id,
+			canEdit: true,
+			onsaved: saved
+		});
+		await view.findByText('quota');
+		expect(view.queryByText('email')).toBeNull();
+		expect(view.getByText('7')).toBeTruthy();
+		expect(view.getByText(t('usr.d.edit.true'))).toBeTruthy();
+		await fireEvent.click(view.getByRole('button', { name: t('usr.d.attrs.edit') }));
+		await fireEvent.input(await view.findByLabelText('quota'), { target: { value: '9' } });
+		expect(view.queryByLabelText('email')).toBeNull();
+		await fireEvent.click(view.getByRole('button', { name: t('usr.d.edit.save') }));
+		await waitFor(() => expect(saved).toHaveBeenCalledOnce());
+		expect(client.update).toHaveBeenCalledWith(user.id, { quota: 9 });
+	});
+
+	it('shows the inquiry ID with a copy button in the basic card', async () => {
+		const client = createFakeAdminUsers({ delay: 0 });
+		const user = (await client.list({})).users.find((u) => u.pii_status === 'active')!;
+		const view = render(UserBasicCard, { client, user, canEdit: false, onsaved: vi.fn() });
+		expect(view.getByText(t('usr.d.id'))).toBeTruthy();
+		expect(view.getByText(user.id)).toBeTruthy();
+		expect(view.getByRole('button', { name: t('usr.d.copyId') })).toBeTruthy();
 	});
 });
