@@ -408,6 +408,7 @@ const th = createTranslation({
 	consent_release_hint:
 		'รายการที่ทำเครื่องหมายว่าจำเป็นจะถูกแชร์เสมอเมื่อคุณอนุญาต ยกเลิกการเลือกรายการที่ไม่บังคับซึ่งคุณไม่ต้องการแชร์',
 	consent_release_purpose: 'วัตถุประสงค์',
+	consent_release_deferred: '(สร้างหลังจากอนุญาต)',
 	consent_claim_sub: 'ตัวระบุบัญชี',
 	consent_claim_name: 'ชื่อ-นามสกุล',
 	consent_claim_given_name: 'ชื่อ',

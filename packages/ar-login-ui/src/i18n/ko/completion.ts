@@ -81,6 +81,7 @@ const completion = {
 	consent_release_hint:
 		'필수로 표시된 항목은 허용하면 항상 공유됩니다. 공유하고 싶지 않은 선택 항목은 체크를 해제하세요.',
 	consent_release_purpose: '목적',
+	consent_release_deferred: '(동의 후 생성)',
 	consent_claim_sub: '계정 식별자',
 	consent_claim_name: '이름(전체)',
 	consent_claim_given_name: '이름',

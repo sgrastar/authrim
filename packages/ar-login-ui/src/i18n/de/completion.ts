@@ -86,6 +86,7 @@ const completion = {
 	consent_release_hint:
 		'Als „Erforderlich“ gekennzeichnete Angaben werden bei Zustimmung immer weitergegeben. Deaktivieren Sie optionale Angaben, die Sie nicht weitergeben möchten.',
 	consent_release_purpose: 'Zweck',
+	consent_release_deferred: '(wird nach der Zustimmung erzeugt)',
 	consent_claim_sub: 'Kontokennung',
 	consent_claim_name: 'Vollständiger Name',
 	consent_claim_given_name: 'Vorname',

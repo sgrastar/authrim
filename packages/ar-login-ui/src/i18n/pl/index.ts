@@ -423,6 +423,7 @@ const translation = {
 	consent_release_hint:
 		'Elementy oznaczone jako wymagane są zawsze udostępniane, jeśli wyrazisz zgodę. Odznacz elementy opcjonalne, których nie chcesz udostępniać.',
 	consent_release_purpose: 'Cel',
+	consent_release_deferred: '(wygenerowane po zgodzie)',
 	consent_claim_sub: 'Identyfikator konta',
 	consent_claim_name: 'Imię i nazwisko',
 	consent_claim_given_name: 'Imię',

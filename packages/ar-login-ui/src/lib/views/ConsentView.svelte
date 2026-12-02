@@ -162,7 +162,16 @@
 	const optionalRelease = $derived(release?.items.filter((item) => !item.required) ?? []);
 
 	function releaseValue(item: ReleaseItem): string | null {
-		return release?.show_values ? formatReleaseValue(item.value) : null;
+		if (!release?.show_values) return null;
+		if (item.deferred) return $LL.consent_release_deferred();
+		return formatReleaseValue(item.value);
+	}
+
+	/** A click on the row's empty space (not on the box or the label, which the browser toggles itself) flips an optional item. */
+	function toggleReleaseRow(event: MouseEvent, item: ReleaseItem): void {
+		const target = event.target as HTMLElement | null;
+		if (target?.closest('input, label')) return;
+		releaseChoices[item.name] = !(releaseChoices[item.name] ?? releaseDefaultChecked(item));
 	}
 
 	function getActingAsDisplayName(actingAs: ConsentActingAsInfo): string {
@@ -450,13 +459,23 @@
 									{$LL.consent_item_required_badge()}
 								</span>
 								{#if releaseValue(item)}
-									<span id="{checkId}-value" class="release-row__value">{releaseValue(item)}</span>
+									<span
+										id="{checkId}-value"
+										class="release-row__value"
+										class:release-row__value--deferred={item.deferred}>{releaseValue(item)}</span
+									>
 								{/if}
 							</li>
 						{/each}
 						{#each optionalRelease as item, index (item.name)}
 							{@const checkId = `release-optional-${index}`}
-							<li class="release-row" data-release-item={item.name} data-required="false">
+							<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
+							<li
+								class="release-row release-row--clickable"
+								data-release-item={item.name}
+								data-required="false"
+								onclick={(event) => toggleReleaseRow(event, item)}
+							>
 								<input
 									id={checkId}
 									type="checkbox"
@@ -473,7 +492,11 @@
 									{$LL.consent_item_optional_badge()}
 								</span>
 								{#if releaseValue(item)}
-									<span id="{checkId}-value" class="release-row__value">{releaseValue(item)}</span>
+									<span
+										id="{checkId}-value"
+										class="release-row__value"
+										class:release-row__value--deferred={item.deferred}>{releaseValue(item)}</span
+									>
 								{/if}
 							</li>
 						{/each}
@@ -684,6 +707,10 @@
 		background: var(--bg-subtle);
 	}
 
+	.release-row--clickable {
+		cursor: pointer;
+	}
+
 	.release-row__check {
 		flex-shrink: 0;
 		margin: 0;
@@ -726,6 +753,10 @@
 		color: var(--text-secondary);
 		overflow-wrap: anywhere;
 		text-align: right;
+	}
+
+	.release-row__value--deferred {
+		font-style: italic;
 	}
 
 	/* A statement's description is HTML (runtime-consent-html.ts): its links are the document's. */

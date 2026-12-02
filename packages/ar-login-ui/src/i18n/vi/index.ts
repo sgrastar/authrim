@@ -425,6 +425,7 @@ const vi = createTranslation({
 	consent_release_hint:
 		'Các mục đánh dấu là bắt buộc luôn được chia sẻ nếu bạn cho phép. Bỏ chọn những mục tùy chọn mà bạn không muốn chia sẻ.',
 	consent_release_purpose: 'Mục đích',
+	consent_release_deferred: '(được tạo sau khi bạn cho phép)',
 	consent_claim_sub: 'Mã định danh tài khoản',
 	consent_claim_name: 'Họ và tên',
 	consent_claim_given_name: 'Tên',
