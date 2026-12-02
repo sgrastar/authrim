@@ -25,10 +25,12 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
 
 import {
   getFederationSourceForLogin,
+  getSPConfig,
   hasExternalDiscoverySource,
   resolveFederationIdPForLogin,
   searchFederationIdPs,
 } from '../providers';
+import { syntheticLegacyPublisherSPMetadata } from '../../common/__fixtures__/metadata';
 import { handleFederationIdPSearch } from '../../sp/federation-search';
 
 function createAdapter() {
@@ -294,6 +296,38 @@ describe('resolveFederationIdPForLogin', () => {
       runtimeRow({ metadata_xml: idpMetadata().replace(IDP_ENTITY, 'urn:other:idp') }),
     ]);
     expect(await resolve()).toBeNull();
+  });
+});
+
+describe('getSPConfig for a federation-resolved SP', () => {
+  const SP_ENTITY = 'https://legacy-publisher.example.test/saml/sp';
+  const row = (spRelease?: Record<string, unknown>) =>
+    runtimeRow({
+      protocol_payload_json: payload({
+        runtimeResolution: { mode: 'automatic', roles: ['saml_sp'], spFieldMappingSetId: 'set-sp' },
+        ...(spRelease ? { spRelease } : {}),
+      }),
+      metadata_xml: syntheticLegacyPublisherSPMetadata,
+    });
+
+  it('carries the attributes the federation requires, at sign-in only', async () => {
+    mocks.core!.query.mockResolvedValue([]);
+    mocks.admin!.query.mockResolvedValue([
+      row({ requiredAttributes: ['urn:oid:1.3.6.1.4.1.5923.1.1.1.6'] }),
+    ]);
+    const config = await getSPConfig({} as never, 'tenant-a', SP_ENTITY);
+    expect(config?.identityMapping).toEqual({
+      fieldMappingSetId: 'set-sp',
+      federationRequiredAttributes: ['urn:oid:1.3.6.1.4.1.5923.1.1.1.6'],
+    });
+    expect(config?.aggregateImport).toMatchObject({ runtimeResolved: true });
+  });
+
+  it('names no required attributes when the federation sets none', async () => {
+    mocks.core!.query.mockResolvedValue([]);
+    mocks.admin!.query.mockResolvedValue([row()]);
+    const config = await getSPConfig({} as never, 'tenant-a', SP_ENTITY);
+    expect(config?.identityMapping).toEqual({ fieldMappingSetId: 'set-sp' });
   });
 });
 

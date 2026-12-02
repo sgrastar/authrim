@@ -171,6 +171,8 @@ export interface SAMLIdentityMappingFieldMappingBinding {
 export interface SAMLIdentityMappingReleaseConfig extends Partial<SAMLIdentityMappingFieldMappingBinding> {
   defaultBinding?: SAMLIdentityMappingFieldMappingBinding;
   bindings?: SAMLIdentityMappingFieldMappingBinding[];
+  /** Sign-in time, federation-resolved SP only: attributes the federation requires of every SP. */
+  federationRequiredAttributes?: string[];
   /** The part of the mapping that makes the persistent NameID (output into `saml.nameid`). */
   nameId?: {
     graphRules?: MappingRuleGraph[];

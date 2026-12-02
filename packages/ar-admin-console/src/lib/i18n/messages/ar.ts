@@ -745,6 +745,8 @@ export const ar = {
 	'map.p.pathHint': 'مثل address.city، groups[0]',
 	'map.s.whitespace': 'توحيد المسافات',
 	'map.s.unicode': 'توحيد الأحرف',
+	'map.required.col': 'مطلوب',
+	'map.required.label': 'جعل {name} مطلوبًا',
 	'map.x.requiredUnset': 'مطلوب، لكن لم يُعيَّن شيء بعد.',
 	'map.c.generate': 'إنشاء قيمة',
 	'map.t.constant_text': 'نص ثابت',

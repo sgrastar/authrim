@@ -1,4 +1,5 @@
 <script lang="ts">
+	import type { ComponentProps } from 'svelte';
 	import type { SetChangePreview, TestUser } from '#lib/api/identity-mapping.js';
 	import { i18n, t } from '#lib/i18n/i18n.svelte.js';
 	import { formatNumber } from '#lib/ui/format.js';
@@ -43,6 +44,8 @@
 		invalid?: boolean;
 		/** A line under an attribute's name in the open row of the mapping (see MappingEditor). */
 		targetNote?: (key: string) => string | undefined;
+		/** A "required" checkbox on each eligible attribute (see MappingEditor). */
+		requiredControl?: ComponentProps<typeof MappingEditor>['requiredControl'];
 		oncheck: () => void;
 		/**
 		 * The title is the mapping's name and can be changed in place (a mapping being made). Its
@@ -76,6 +79,7 @@
 		checkable = true,
 		invalid = $bindable(false),
 		targetNote,
+		requiredControl = null,
 		oncheck,
 		rename
 	}: Props = $props();
@@ -133,6 +137,7 @@
 		bind:mappings
 		bind:invalid
 		{targetNote}
+		{requiredControl}
 	/>
 </Card>
 

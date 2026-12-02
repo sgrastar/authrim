@@ -22,6 +22,7 @@ export function snapshotForm(form: FederationForm): string {
 		...form,
 		// The order of the list is not a setting, and neither is the order certificates were added in.
 		excludedEntityIds: [...new Set(form.excludedEntityIds)].sort(),
+		spRequiredAttributes: [...new Set(form.spRequiredAttributes)].sort(),
 		certificates: form.certificates.map((certificate) => certificate.fingerprintSha256).sort()
 	});
 }

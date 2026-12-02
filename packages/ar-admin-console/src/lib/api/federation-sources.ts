@@ -89,6 +89,8 @@ export interface FederationSource {
 	registrationAuthorities: string[];
 	/** Entities set aside; everything else in the document takes part. */
 	excludedEntityIds: string[];
+	/** Attributes every service provider of the federation must receive (`spRelease.requiredAttributes`). */
+	spRequiredAttributes: string[];
 	idpSelection: { mode: FederationIdpSelectionMode; discoveryServiceUrl: string };
 	/** The payload as stored: what the console does not set is written back untouched. */
 	payload: Record<string, unknown>;
@@ -351,6 +353,13 @@ function readSource(value: unknown, status?: unknown): FederationSource {
 		},
 		registrationAuthorities: strings(resolution.registrationAuthorities),
 		excludedEntityIds: strings(object(payload.exceptions).excludedEntityIds),
+		spRequiredAttributes: [
+			...new Set(
+				strings(object(payload.spRelease).requiredAttributes)
+					.map((name) => name.trim())
+					.filter(Boolean)
+			)
+		],
 		idpSelection: {
 			mode: selection.mode === 'external_ds' ? 'external_ds' : 'authrim_search',
 			discoveryServiceUrl: str(selection.discoveryServiceUrl)

@@ -565,6 +565,8 @@ export const arServiceFlows: Record<keyof typeof jaServiceFlows, string> = {
 	'sf.fed.role.idpDesc': 'يمكن لمستخدمي Authrim تسجيل الدخول عبر مؤسسات الاتحاد.',
 	'sf.fed.mappingSet.sp': 'التعيين (دور SP)',
 	'sf.fed.mappingSet.idp': 'التعيين (دور IdP)',
+	'sf.fed.required.hint':
+		'السمات المحددة كمطلوبة تُرسل دائمًا إلى جميع خدمات هذا الاتحاد (لا يمكن إلغاء تحديدها في شاشة الموافقة). لا يمكن للأشخاص الذين ليست لديهم قيمة تسجيل الدخول إلى هذه الخدمات.',
 	'sf.fed.mappingSet.failed': 'تعذّر تحميل التعيينات.',
 	'sf.fed.idpSelection.label': 'كيف يختار الأشخاص مؤسستهم',
 	'sf.fed.idpSelection.authrim': 'صفحة البحث في Authrim',

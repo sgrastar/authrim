@@ -10,12 +10,16 @@
 	 */
 	interface Props {
 		busy: boolean;
+		/** Decide alone: the scopes around this one do not apply inside it (see provideBusy). */
+		isolate?: boolean;
 		children: Snippet;
 	}
 
-	let { busy, children }: Props = $props();
+	let { busy, isolate = false, children }: Props = $props();
 
-	provideBusy(() => busy);
+	// Read once on purpose: a scope's place in the nesting is fixed when it is set up.
+	// svelte-ignore state_referenced_locally
+	provideBusy(() => busy, { isolate });
 </script>
 
 {@render children()}
