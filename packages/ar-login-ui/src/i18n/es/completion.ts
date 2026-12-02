@@ -86,6 +86,7 @@ const completion = {
 	consent_release_hint:
 		'Los elementos marcados como obligatorios siempre se comparten si lo permites. Desmarca los elementos opcionales que no quieras compartir.',
 	consent_release_purpose: 'Finalidad',
+	consent_release_deferred: '(se genera después de permitir)',
 	consent_claim_sub: 'Identificador de la cuenta',
 	consent_claim_name: 'Nombre completo',
 	consent_claim_given_name: 'Nombre',

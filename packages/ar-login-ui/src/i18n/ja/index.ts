@@ -437,6 +437,7 @@ const ja = {
 	consent_release_hint:
 		'「必須」の項目は、許可すると必ず提供されます。任意の項目は、提供したくないものはチェックを外してください。',
 	consent_release_purpose: '利用目的',
+	consent_release_deferred: '（同意後に生成）',
 	consent_claim_sub: 'アカウント識別子',
 	consent_claim_name: '氏名',
 	consent_claim_given_name: '名',

@@ -422,6 +422,7 @@ const translation = {
 	consent_release_hint:
 		'Vipengee vilivyowekwa alama ya Lazima hushirikiwa kila wakati ukiruhusu. Ondoa tiki kwenye vipengee vya hiari usivyotaka kushiriki.',
 	consent_release_purpose: 'Madhumuni',
+	consent_release_deferred: '(itaundwa baada ya kuruhusu)',
 	consent_claim_sub: 'Kitambulisho cha akaunti',
 	consent_claim_name: 'Jina kamili',
 	consent_claim_given_name: 'Jina la kwanza',

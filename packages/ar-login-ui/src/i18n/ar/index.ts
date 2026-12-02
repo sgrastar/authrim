@@ -403,6 +403,7 @@ const ar = createTranslation({
 	consent_release_hint:
 		'العناصر المميزة بأنها مطلوبة تتم مشاركتها دائمًا إذا سمحت. ألغِ تحديد أي عنصر اختياري لا ترغب في مشاركته.',
 	consent_release_purpose: 'الغرض',
+	consent_release_deferred: '(يُنشأ بعد الموافقة)',
 	consent_claim_sub: 'معرّف الحساب',
 	consent_claim_name: 'الاسم الكامل',
 	consent_claim_given_name: 'الاسم الأول',
