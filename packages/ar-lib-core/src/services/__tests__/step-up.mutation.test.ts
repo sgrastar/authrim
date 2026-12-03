@@ -1,4 +1,5 @@
 /* eslint-disable @typescript-eslint/no-explicit-any, @typescript-eslint/no-unsafe-return, @typescript-eslint/no-unsafe-call, @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-unsafe-argument, @typescript-eslint/no-non-null-assertion */
+import { createHash } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Env } from '../../types/env';
 
@@ -523,8 +524,9 @@ describe('startStepUpAction', () => {
     const first = await begin({ methods: ['email_otp'] });
     expect(kv.put).toHaveBeenCalledTimes(1);
     const [key, value, options] = kv.put.mock.calls[0] as unknown as [string, string, any];
-    const raw = [TENANT, 'actor-1', 'subject-1', first.operationHash, ''].join(':');
-    expect(key).toBe(`step_up:pending:${TENANT}:${Buffer.from(raw).toString('base64url')}`);
+    const raw = JSON.stringify([TENANT, 'actor-1', 'subject-1', first.operationHash, '']);
+    const digest = createHash('sha256').update(raw).digest('base64url');
+    expect(key).toBe(`step_up:pending:${TENANT}:${digest}`);
     expect(value).toBe(first.id);
     expect(options).toEqual({ expirationTtl: 300 });
 
@@ -534,7 +536,7 @@ describe('startStepUpAction', () => {
     expect(store().stored.filter((s) => s.type === 'step_up_action')).toHaveLength(1);
   });
 
-  it('floors the KV ttl at one minute and truncates a long key', async () => {
+  it('floors the KV ttl at one minute and keeps the key a fixed length', async () => {
     h.settings = { step_up_action_ttl_seconds: 5 };
     await begin({ methods: ['email_otp'] });
     expect((kv.put.mock.calls[0] as any)[2]).toEqual({ expirationTtl: 60 });
@@ -547,6 +549,7 @@ describe('startStepUpAction', () => {
     await start(req.step_up_token, { tenantId: 't/1' });
     const key = (kv.put.mock.calls[1] as any)[0] as string;
     expect(key.startsWith('step_up:pending:t_1:')).toBe(true);
+    expect(key.split(':')[3]).toHaveLength(43);
     const longTenant = await issue({ tenantId: 'T'.repeat(200) });
     await start(longTenant.step_up_token, { tenantId: 'T'.repeat(200) });
     const longKey = (kv.put.mock.calls[2] as any)[0] as string;
@@ -556,6 +559,35 @@ describe('startStepUpAction', () => {
   it('includes the idempotency key in the pending pointer', async () => {
     const a = await issue({ idempotencyKey: 'one' });
     const b = await issue({ idempotencyKey: 'two' });
+    const first = await start(a.step_up_token);
+    const second = await start(b.step_up_token);
+    expect(second.action_id).not.toBe(first.action_id);
+  });
+
+  it('never shares a pending pointer between bindings that differ only late in the tuple', async () => {
+    // Long ids used to push operationHash/idempotencyKey past a truncated prefix of the key.
+    const actor = 'a'.repeat(120);
+    const subject = 's'.repeat(120);
+    const keys = new Set<string>();
+    const ids = new Set<string>();
+    for (const over of [
+      { operationHash: 'op-1' },
+      { operationHash: 'op-2' },
+      { operationHash: 'op-1', idempotencyKey: 'k1' },
+      { operationHash: 'op-1', idempotencyKey: 'k2' },
+    ]) {
+      const req = await issue({ actorId: actor, subjectId: subject, ...over });
+      const res = await start(req.step_up_token);
+      ids.add(res.action_id);
+    }
+    for (const call of kv.put.mock.calls) keys.add((call as any)[0] as string);
+    expect(ids.size).toBe(4);
+    expect(keys.size).toBe(4);
+  });
+
+  it('keeps fields distinct even when a value contains the old delimiter', async () => {
+    const a = await issue({ actorId: 'x:y', subjectId: 'z', operationHash: 'op-d' });
+    const b = await issue({ actorId: 'x', subjectId: 'y:z', operationHash: 'op-d' });
     const first = await start(a.step_up_token);
     const second = await start(b.step_up_token);
     expect(second.action_id).not.toBe(first.action_id);
