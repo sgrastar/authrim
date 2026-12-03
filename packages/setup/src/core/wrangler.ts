@@ -28,6 +28,7 @@ import {
   type KVNamespace,
 } from './naming.js';
 import { getSecretNamesForWorker } from './secrets.js';
+import { logArchiveColdRuntimeVars, type LogArchiveColdLock } from './log-archive-cold.js';
 import { classifyUiApiSite, type UiApiSiteClassification } from './site-classifier.js';
 import {
   getControlGeneratedDatabaseDataRoleFromBinding,
@@ -43,6 +44,7 @@ import { MANAGED_WORKER_DEPLOY_BUILD_COMMAND } from './managed-worker-deploy.js'
 
 export interface ResourceIds {
   logArchive?: LogArchiveLock;
+  logArchiveCold?: LogArchiveColdLock;
   d1: Record<string, { id: string; name: string }>;
   kv: Record<string, { id: string; name: string }>;
   queues?: Record<string, { id: string; name: string }>;
@@ -55,6 +57,7 @@ export interface ResourceIds {
 export function buildResourceIdsFromLock(lock: AuthrimLock, config?: AuthrimConfig): ResourceIds {
   return {
     ...(lock.logArchive ? { logArchive: lock.logArchive } : {}),
+    ...(lock.logArchiveCold ? { logArchiveCold: lock.logArchiveCold } : {}),
     d1: Object.fromEntries(
       Object.entries(lock.d1 || {}).map(([key, value]) => [key, { id: value.id, name: value.name }])
     ),
@@ -821,6 +824,12 @@ export function generateWranglerConfig(
   ) {
     const locked = resourceIds.logArchive;
     Object.assign(wranglerConfig.vars, logArchiveRuntimeVars(archive, locked));
+    // Only the management worker runs the cold writer/compactor, so only it learns the cold place.
+    if (resourceIds.logArchiveCold && component === 'ar-management')
+      Object.assign(
+        wranglerConfig.vars,
+        logArchiveColdRuntimeVars(archive, resourceIds.logArchiveCold, locked.accountId)
+      );
     if (archive.mode === 'pipeline' && component === 'ar-management') {
       if (!locked.stream?.id) throw new Error('log_archive_stream_binding_missing');
       wranglerConfig.pipelines = [{ binding: 'LOG_ARCHIVE_STREAM', stream: locked.stream.id }];
@@ -1115,6 +1124,17 @@ export function generateWranglerConfig(
     wranglerConfig.r2_buckets = [
       ...(wranglerConfig.r2_buckets ?? []),
       { binding: 'LOG_ARCHIVE', bucket_name: archive.bucketName },
+    ];
+  }
+  // The cold writer/compactor reads and writes manifests and Parquet through this binding. Only a
+  // proven cold lock (bucket matches the R2 ownership record) is allowed to produce it.
+  if (archive && component === 'ar-management' && resourceIds.logArchiveCold) {
+    const cold = resourceIds.logArchiveCold;
+    if (resourceIds.r2?.LOG_ARCHIVE_COLD?.name !== cold.bucketName)
+      throw new Error('log_archive_cold_bucket_binding_mismatch');
+    wranglerConfig.r2_buckets = [
+      ...(wranglerConfig.r2_buckets ?? []),
+      { binding: 'LOG_ARCHIVE_COLD', bucket_name: cold.bucketName },
     ];
   }
 
@@ -3032,6 +3052,13 @@ export function parseGeneratedLogArchiveVars(
   if (result.AUTHRIM_LOG_ARCHIVE_LOCAL_STAGING_ONLY !== undefined)
     throw new Error('local_log_archive_cannot_be_deployed');
   return result;
+}
+
+/** True when the generated config carries the cold archive place (so the cold secret is needed). */
+export function parseGeneratedLogArchiveCold(content: string, environment: string): boolean {
+  return (
+    parseGeneratedLogArchiveVars(content, environment).AUTHRIM_LOG_ARCHIVE_COLD_BUCKET !== undefined
+  );
 }
 
 export function parseGeneratedLogArchiveMode(

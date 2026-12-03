@@ -1,3 +1,4 @@
+import { assertLogArchiveColdLockMatches, logArchiveColdRuntimeVars } from './log-archive-cold.js';
 import {
   assertLogArchiveImplemented,
   assertLogArchiveLockMatches,
@@ -46,6 +47,7 @@ import {
   generateUiWorkersWranglerConfig,
   parseWranglerMigrationTags,
   parseWranglerToml,
+  parseGeneratedLogArchiveCold,
   parseGeneratedLogArchiveMode,
   parseGeneratedLogArchiveVars,
 } from './wrangler.js';
@@ -306,6 +308,8 @@ export interface DeployOptions {
   workerDeploymentDependencies?: Record<WorkerComponent, readonly WorkerComponent[]>;
   /** Internal per-worker secret validation context. */
   logArchiveComponents?: readonly WorkerComponent[];
+  /** Internal: producers whose generated config carries the cold archive place. */
+  logArchiveColdComponents?: readonly WorkerComponent[];
   env: string;
   rootDir: string;
   configFile?: string;
@@ -590,7 +594,7 @@ export const REQUIRED_WORKER_SECRET_KINDS: Readonly<
 export function requiredWorkerSecretNames(
   component: WorkerComponent,
   lookupHmacSlots: readonly LookupHmacSlot[] | undefined,
-  options: { logArchive?: boolean; replicationWriter?: boolean } = {}
+  options: { logArchive?: boolean; logArchiveCold?: boolean; replicationWriter?: boolean } = {}
 ): { all: SecretName[]; anyOf: SecretName[][] } {
   const all: SecretName[] = [];
   if (options.replicationWriter) all.push('AUTHRIM_REPLICATION_WRITER_SECRET');
@@ -606,7 +610,8 @@ export function requiredWorkerSecretNames(
       }
     }
   }
-  if (options.logArchive) all.push(...getLogArchiveSecretNamesForWorker(component));
+  if (options.logArchive)
+    all.push(...getLogArchiveSecretNamesForWorker(component, { cold: options.logArchiveCold }));
   return { all: [...new Set(all)], anyOf };
 }
 
@@ -694,6 +699,7 @@ export async function findMissingRequiredWorkerSecrets(
     | 'existingComponents'
     | 'lookupHmacSlots'
     | 'logArchiveComponents'
+    | 'logArchiveColdComponents'
     | 'replicationWriter'
   >,
   components: readonly WorkerComponent[],
@@ -705,6 +711,7 @@ export async function findMissingRequiredWorkerSecrets(
   for (const component of components) {
     const required = requiredWorkerSecretNames(component, options.lookupHmacSlots, {
       logArchive: options.logArchiveComponents?.includes(component),
+      logArchiveCold: options.logArchiveColdComponents?.includes(component),
       replicationWriter: options.replicationWriter,
     });
     if (required.anyOf.length > 0 && existing.has(component)) {
@@ -743,6 +750,7 @@ export function assertDistributedSecretValues(
     components.flatMap((component) =>
       getSecretNamesForWorker(component, {
         logArchive: Boolean(generatedWorkerLogArchiveMode(component, options)),
+        logArchiveCold: generatedWorkerLogArchiveCold(component, options),
         replicationWriter: options.replicationWriter,
       })
     )
@@ -837,6 +845,18 @@ async function assertLogArchiveDeploymentState(
     throw new Error('log_archive_bucket_ownership_incomplete');
   if (locked.schemaDigest !== LOG_ARCHIVE_SCHEMA_DIGEST)
     throw new Error('log_archive_schema_digest_mismatch');
+  const coldLock = lock?.logArchiveCold;
+  if (coldLock) {
+    // The cold place needs the same proof as the hot one: lock, R2 ownership and generated vars.
+    assertLogArchiveColdLockMatches(archive!, coldLock, config.cloudflare.accountId);
+    const coldBucket = lock?.r2?.LOG_ARCHIVE_COLD;
+    if (
+      !coldBucket ||
+      coldBucket.name !== coldLock.bucketName ||
+      !hasExactR2BucketOwnership(coldBucket)
+    )
+      throw new Error('log_archive_cold_bucket_ownership_incomplete');
+  }
   const expected = logArchiveRuntimeVars(archive!, locked);
   for (const component of producers) {
     const content = await readFile(
@@ -846,6 +866,26 @@ async function assertLogArchiveDeploymentState(
     const vars = parseGeneratedLogArchiveVars(content, options.env);
     if (Object.entries(expected).some(([name, value]) => vars[name] !== value))
       throw new Error('log_archive_generated_identity_mismatch');
+    // Both directions: a generated cold place with no cold lock is stale and must not get a
+    // secret (the secret list follows the generated config), and a lock must reach its worker.
+    if (!coldLock && vars.AUTHRIM_LOG_ARCHIVE_COLD_BUCKET !== undefined)
+      throw new Error('log_archive_cold_generated_without_lock');
+    // A stored binding is access to a bucket: only the management worker of a proven cold lock
+    // may hold one, and only to the locked bucket.
+    const storedColdBinding = parseWranglerToml(content, options.env).r2.LOG_ARCHIVE_COLD;
+    if (
+      storedColdBinding !== undefined &&
+      !(coldLock && component === 'ar-management' && storedColdBinding === coldLock.bucketName)
+    )
+      throw new Error('log_archive_cold_binding_mismatch');
+    if (component === 'ar-management' && coldLock) {
+      const coldExpected = logArchiveColdRuntimeVars(archive!, coldLock, locked.accountId);
+      if (Object.entries(coldExpected).some(([name, value]) => vars[name] !== value))
+        throw new Error('log_archive_cold_generated_identity_mismatch');
+      // The binding is what the Worker really uses: it must name the locked cold bucket.
+      if (storedColdBinding !== coldLock.bucketName)
+        throw new Error('log_archive_cold_binding_mismatch');
+    }
   }
 }
 
@@ -868,7 +908,13 @@ export async function assertRequiredWorkerSecrets(
   )
     throw new Error('log_archive_verified_worker_inventory_required');
   const missing = await findMissingRequiredWorkerSecrets(
-    { ...options, logArchiveComponents },
+    {
+      ...options,
+      logArchiveComponents,
+      logArchiveColdComponents: components.filter((component) =>
+        generatedWorkerLogArchiveCold(component, options)
+      ),
+    },
     components,
     list
   );
@@ -1728,7 +1774,24 @@ function getVarArgs(component: WorkerComponent, options: DeployOptions): string[
   if (!vars) {
     return [];
   }
+  // The cold place was verified against the lock; a CLI override would replace it afterwards.
+  if (Object.keys(vars).some((name) => name.startsWith('AUTHRIM_LOG_ARCHIVE_COLD_')))
+    throw new Error('log_archive_cold_identity_var_override_refused');
   return Object.entries(vars).flatMap(([name, value]) => ['--var', `${name}:${value}`]);
+}
+
+function generatedWorkerLogArchiveCold(
+  component: WorkerComponent,
+  options: Partial<Pick<DeployOptions, 'rootDir' | 'env' | 'configFile'>>
+): boolean {
+  if (!options.rootDir || !options.env) return false;
+  const path = resolve(
+    options.rootDir,
+    'packages',
+    component,
+    options.configFile ?? 'wrangler.toml'
+  );
+  return existsSync(path) && parseGeneratedLogArchiveCold(readFileSync(path, 'utf8'), options.env);
 }
 
 function generatedWorkerLogArchiveMode(
@@ -1791,6 +1854,7 @@ function getSecretsForWorker(
   return Object.fromEntries(
     getSecretNamesForWorker(component, {
       logArchive: Boolean(generatedWorkerLogArchiveMode(component, options)),
+      logArchiveCold: generatedWorkerLogArchiveCold(component, options),
       replicationWriter: options.replicationWriter,
     })
       // A blank value is never sent: it would replace a working secret with nothing.
@@ -4647,6 +4711,7 @@ export async function loadDeploySecretsFromKeys(
     targetWorkers.flatMap((worker) =>
       getSecretNamesForWorker(worker, {
         logArchive: Boolean(context && generatedWorkerLogArchiveMode(worker, context)),
+        logArchiveCold: Boolean(context && generatedWorkerLogArchiveCold(worker, context)),
         replicationWriter: options.replicationWriter,
       })
     )

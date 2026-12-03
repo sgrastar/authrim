@@ -1338,6 +1338,12 @@
             "required": false
           },
           {
+            "capability": "logging.archive.cold.objects",
+            "kind": "r2_bucket",
+            "name": "LOG_ARCHIVE_COLD",
+            "required": false
+          },
+          {
             "capability": "logging.archive.ingest",
             "kind": "pipelines",
             "name": "LOG_ARCHIVE_STREAM",
@@ -1458,6 +1464,11 @@
           {
             "capability": "logging.archive.catalog.write",
             "name": "LOG_ARCHIVE_CATALOG_WRITE_TOKEN",
+            "required": false
+          },
+          {
+            "capability": "logging.archive.cold.catalog.write",
+            "name": "LOG_ARCHIVE_COLD_CATALOG_WRITE_TOKEN",
             "required": false
           }
         ],

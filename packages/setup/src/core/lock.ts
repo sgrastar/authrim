@@ -1,4 +1,5 @@
 import { LogArchiveLockSchema } from './log-archive-config.js';
+import { LogArchiveColdLockSchema } from './log-archive-cold.js';
 /**
  * Authrim Lock File Module
  *
@@ -296,6 +297,7 @@ export const AuthrimLockSchema = z.object({
   queues: z.record(z.string(), ResourceEntrySchema).optional(),
   r2: z.record(z.string(), R2ResourceEntrySchema).optional(),
   logArchive: LogArchiveLockSchema.optional(),
+  logArchiveCold: LogArchiveColdLockSchema.optional(),
   /** Exact provider identities for retired Pages projects retained only for safe cleanup. */
   pages: z.record(z.string(), PagesResourceEntrySchema).optional(),
   dns: z.partialRecord(DnsOwnershipRoleSchema, DnsOwnershipEntrySchema).optional(),
@@ -469,6 +471,10 @@ export function reconcileLockAfterResourceDeletion(
       lock.logArchive && deleted.r2.includes(lock.logArchive.bucketName)
         ? undefined
         : lock.logArchive,
+    logArchiveCold:
+      lock.logArchiveCold && deleted.r2.includes(lock.logArchiveCold.bucketName)
+        ? undefined
+        : lock.logArchiveCold,
     pages: omitResourceNames(lock.pages, deleted.pages ?? []),
     dns:
       deletedDnsNames.size > 0
@@ -554,6 +560,7 @@ export function createLockFile(env: string, resources: ProvisionedResources): Au
   }
 
   if (resources.logArchive) lock.logArchive = resources.logArchive;
+  if (resources.logArchiveCold) lock.logArchiveCold = resources.logArchiveCold;
   return lock;
 }
 
@@ -591,6 +598,7 @@ export function mergeProvisionedResourcesIntoLock(
     queues: provisioned.queues,
     r2: provisioned.r2,
     logArchive: provisioned.logArchive,
+    logArchiveCold: provisioned.logArchiveCold,
   });
 }
 
@@ -1969,9 +1977,11 @@ export function lockToResourceIds(lock: AuthrimLock): {
   queues?: Record<string, { id: string; name: string }>;
   r2?: Record<string, { name: string }>;
   logArchive?: AuthrimLock['logArchive'];
+  logArchiveCold?: AuthrimLock['logArchiveCold'];
 } {
   return {
     ...(lock.logArchive ? { logArchive: lock.logArchive } : {}),
+    ...(lock.logArchiveCold ? { logArchiveCold: lock.logArchiveCold } : {}),
     d1: lock.d1,
     kv: Object.fromEntries(
       Object.entries(lock.kv).map(([key, value]) => [key, { id: value.id, name: value.name }])
@@ -1997,6 +2007,7 @@ export function mergeLockFiles(existing: AuthrimLock, newData: Partial<AuthrimLo
     queues: { ...existing.queues, ...newData.queues },
     r2: { ...existing.r2, ...newData.r2 },
     logArchive: newData.logArchive ?? existing.logArchive,
+    logArchiveCold: newData.logArchiveCold ?? existing.logArchiveCold,
     pages: { ...existing.pages, ...newData.pages },
     workers: { ...existing.workers, ...newData.workers },
     updatedAt: new Date().toISOString(),
