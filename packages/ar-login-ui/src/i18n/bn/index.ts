@@ -428,6 +428,8 @@ const translation = {
 		'আবশ্যক হিসেবে চিহ্নিত আইটেমগুলো আপনি অনুমতি দিলে সবসময় শেয়ার করা হয়। যে ঐচ্ছিক আইটেম শেয়ার করতে চান না তার টিক তুলে দিন।',
 	consent_release_purpose: 'উদ্দেশ্য',
 	consent_release_deferred: '(অনুমতির পরে তৈরি হবে)',
+	consent_release_carried_hint:
+		'{count}টি আইটেম আপনার আগের উত্তর বজায় রাখবে। এখানে শুধু এখন উত্তর প্রয়োজন এমন আইটেমগুলো দেখানো হচ্ছে।',
 	consent_claim_sub: 'অ্যাকাউন্ট শনাক্তকারী',
 	consent_claim_name: 'পুরো নাম',
 	consent_claim_given_name: 'নামের প্রথম অংশ',

@@ -79,6 +79,7 @@ const completion = {
 	consent_release_hint: '標示為必填的項目在您允許後一律會被分享。請取消勾選您不想分享的選填項目。',
 	consent_release_purpose: '用途',
 	consent_release_deferred: '（同意後產生）',
+	consent_release_carried_hint: '{count} 個項目將保留您先前的回答。此處僅顯示現在需要回答的項目。',
 	consent_claim_sub: '帳戶識別碼',
 	consent_claim_name: '全名',
 	consent_claim_given_name: '名字',

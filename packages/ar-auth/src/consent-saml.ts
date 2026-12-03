@@ -30,6 +30,7 @@ import {
   type ExtendedConsentScreenData,
   type SamlReleaseConsentChallengeMetadata,
   type SamlReleaseConsentDecision,
+  type SamlReleaseItem,
 } from '@authrim/ar-lib-core';
 import {
   changedConsentDocument,
@@ -47,6 +48,15 @@ function invalidChallenge(c: Context<{ Bindings: Env }>): Response {
     { error: 'invalid_request', error_description: 'Invalid or expired challenge' },
     400
   );
+}
+
+/** The items the screen asks for: all of them but those answered before and carried over. */
+function askedReleaseItems(
+  release: NonNullable<SamlReleaseConsentChallengeMetadata['release']>
+): SamlReleaseItem[] {
+  if (!release.carried) return release.items;
+  const carried = new Set([...release.carried.approved, ...release.carried.declined]);
+  return release.items.filter((item) => !carried.has(item.key));
 }
 
 function languageOf(c: Context<{ Bindings: Env }>, metadata: SamlReleaseConsentChallengeMetadata) {
@@ -114,7 +124,8 @@ export async function samlConsentGet(
       'en'
     );
     informationRelease = {
-      items: release.items.map((item) => ({
+      // Items answered before and carried over are not asked again.
+      items: askedReleaseItems(release).map((item) => ({
         name: item.key,
         label: item.label,
         kind: item.kind,
@@ -128,6 +139,14 @@ export async function samlConsentGet(
       show_values: release.show_values,
       presentation_key: release.presentation_key,
       ...(purpose ? { purpose } : {}),
+      ...(release.carried
+        ? {
+            carried_over: {
+              approved: release.carried.approved.length,
+              declined: release.carried.declined.length,
+            },
+          }
+        : {}),
     };
   }
 
@@ -256,13 +275,21 @@ export async function samlConsentPost(
         );
       }
       if (release) {
+        // The items asked are decided by the answer; the carried ones keep their earlier answer.
         const selected = new Set(answer.releaseSelected ?? []);
-        approvedItems = release.items
-          .filter((item) => item.required || selected.has(item.key))
-          .map((item) => item.key);
-        declinedItems = release.items
-          .filter((item) => !item.required && !selected.has(item.key))
-          .map((item) => item.key);
+        const asked = askedReleaseItems(release);
+        approvedItems = [
+          ...(release.carried?.approved ?? []),
+          ...asked
+            .filter((item) => item.required || selected.has(item.key))
+            .map((item) => item.key),
+        ];
+        declinedItems = [
+          ...(release.carried?.declined ?? []),
+          ...asked
+            .filter((item) => !item.required && !selected.has(item.key))
+            .map((item) => item.key),
+        ];
       }
     }
 
@@ -335,6 +362,9 @@ export async function samlConsentPost(
         operationId,
         now,
         history: historyOf,
+        // Carried answers are written only while the record they come from is still the current
+        // one (a refusal in another tab meanwhile wins, and the person starts again).
+        ...(release.carried ? { expectedRevision: release.carried.revision } : {}),
       });
       await decide(
         {
@@ -352,6 +382,18 @@ export async function samlConsentPost(
       return consentRecordsUnavailable(c, error);
     }
     if (isSamlSpReleaseConsentChanged(error)) {
+      // The claim stays on the challenge, marked as not kept: the SAML request is refused when it
+      // resumes, and a later press on this screen changes nothing (the person starts again).
+      await decide(
+        {
+          approved: false,
+          approved_items: [],
+          declined_items: [],
+          superseded: true,
+          decided_at: now,
+        },
+        true
+      ).catch(() => undefined);
       return c.json(
         {
           error: 'consent_withdrawn',

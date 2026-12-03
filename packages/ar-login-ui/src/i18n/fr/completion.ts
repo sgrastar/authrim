@@ -87,6 +87,8 @@ const completion = {
 		'Les éléments marqués comme obligatoires sont toujours partagés si vous autorisez. Décochez les éléments facultatifs que vous ne souhaitez pas partager.',
 	consent_release_purpose: 'Finalité',
 	consent_release_deferred: '(généré après votre accord)',
+	consent_release_carried_hint:
+		'{count} éléments conservent votre réponse précédente. Seuls les éléments qui nécessitent une réponse maintenant sont affichés ici.',
 	consent_claim_sub: 'Identifiant du compte',
 	consent_claim_name: 'Nom complet',
 	consent_claim_given_name: 'Prénom',

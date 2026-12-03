@@ -4,6 +4,7 @@ import {
   accountInformationRelease,
   applyReleaseApproval,
   automaticReleaseApproval,
+  carriedReleaseAnswers,
   mergeReleaseCandidates,
   parseInformationReleaseConsentSetting,
   readInformationReleaseConsentSetting,
@@ -132,6 +133,39 @@ describe('reusing the earlier decision', () => {
     ).toBeNull();
     expect(reusableReleaseApproval(once, record({ basis: 'trust' }), candidates)).toBeNull();
     expect(reusableReleaseApproval(once, null, candidates)).toBeNull();
+  });
+
+  it('carries the answers that still hold, so only the rest is asked', () => {
+    // An item added since: the earlier answers on the others are carried.
+    expect(
+      carriedReleaseAnswers(once, record(), [
+        ...candidates,
+        { name: 'phone_number', required: false },
+      ])
+    ).toEqual({ approved: ['name'], declined: ['email'] });
+    // One that became required is asked again (a declined optional item is not carried as such).
+    expect(
+      carriedReleaseAnswers(once, record(), [
+        { name: 'email', required: true },
+        { name: 'name', required: true },
+      ])
+    ).toEqual({ approved: ['name'], declined: [] });
+    // Items that are no longer asked are left out.
+    expect(
+      carriedReleaseAnswers(once, record({ approved: ['name', 'gone'] }), [
+        { name: 'name', required: true },
+        { name: 'new', required: false },
+      ])
+    ).toEqual({ approved: ['name'], declined: [] });
+  });
+
+  it('carries nothing when asked every time, from a decision by trust, or when none was answered', () => {
+    expect(carriedReleaseAnswers({ ...once, ask: 'every_time' }, record(), candidates)).toBeNull();
+    expect(carriedReleaseAnswers(once, record({ basis: 'trust' }), candidates)).toBeNull();
+    expect(carriedReleaseAnswers(once, null, candidates)).toBeNull();
+    expect(
+      carriedReleaseAnswers(once, record(), [{ name: 'phone_number', required: false }])
+    ).toBeNull();
   });
 
   it('gives a grant without the screen the person’s approval unless asked every time', () => {

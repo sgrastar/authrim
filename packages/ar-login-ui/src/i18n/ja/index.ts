@@ -438,6 +438,8 @@ const ja = {
 		'「必須」の項目は、許可すると必ず提供されます。任意の項目は、提供したくないものはチェックを外してください。',
 	consent_release_purpose: '利用目的',
 	consent_release_deferred: '（同意後に生成）',
+	consent_release_carried_hint:
+		'以前の回答を引き継ぐ項目は {count} 件です。ここには、あらためて回答が必要な項目だけを表示しています。',
 	consent_claim_sub: 'アカウント識別子',
 	consent_claim_name: '氏名',
 	consent_claim_given_name: '名',

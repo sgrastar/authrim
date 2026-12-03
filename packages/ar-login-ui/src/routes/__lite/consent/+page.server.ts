@@ -178,6 +178,9 @@ export const load: PageServerLoad = async (event) => {
 			withdrawalImpact: LL.consent_item_withdrawal_impact(),
 			releaseTitle: view.release ? LL.consent_release_title({ clientName: view.clientName }) : '',
 			releaseHint: LL.consent_release_hint(),
+			releaseCarriedHint: view.release?.carriedOver
+				? LL.consent_release_carried_hint({ count: view.release.carriedOver })
+				: '',
 			releasePurpose: LL.consent_release_purpose(),
 			requiredBadge: LL.consent_item_required_badge(),
 			optionalBadge: LL.consent_item_optional_badge(),

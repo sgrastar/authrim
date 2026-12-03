@@ -351,6 +351,15 @@ const RELEASE = {
 const WITH_RELEASE = { ...CONSENT, information_release: RELEASE };
 
 describe('the information release of the lite consent', () => {
+	it('counts the earlier answers carried over, and refuses a count it cannot read', () => {
+		expect(readLiteConsent(WITH_RELEASE)?.release?.carriedOver).toBe(0);
+		const withCarried = (carried_over: unknown) =>
+			readLiteConsent({ ...CONSENT, information_release: { ...RELEASE, carried_over } });
+		expect(withCarried({ approved: 3, declined: 1 })?.release?.carriedOver).toBe(4);
+		expect(withCarried({ approved: -1, declined: 0 })).toBeNull();
+		expect(withCarried('many')).toBeNull();
+	});
+
 	it('is read as plain text, optional items starting checked', () => {
 		const read = readLiteConsent(WITH_RELEASE)!;
 		expect(read.release?.presentationKey).toBe('pk-1');
