@@ -2,11 +2,15 @@ import type { DatabaseAdapter, Env, QueryOptions } from '@authrim/ar-lib-core';
 import type { Context } from 'hono';
 import {
   readLogIcebergDataset,
+  readLogIcebergNewestFirstPage,
   loadLogIcebergProtectedDetail,
+  LogIcebergOrderMismatchError,
+  LogIcebergSnapshotExpiredError,
   type LogIcebergDatasetReadResult,
 } from '@authrim/ar-lib-core/services/log-iceberg-read';
 import type { LogIcebergSqlRow } from '@authrim/ar-lib-core/services/log-iceberg-row-codec';
 import {
+  LogQueryCursorExpiredError,
   LogQueryIncompleteError,
   LogQueryInvalidRequestError,
   type LogReadWindow,
@@ -175,7 +179,7 @@ export function cursorText(value: unknown): string {
 export function decodeCursor(
   value: string | undefined,
   scope: string
-): { at: number; id: string } | undefined {
+): { at: number; id: string; snapshotId?: string } | undefined {
   if (!value) return;
   try {
     if (value.length > 4096 || !/^[A-Za-z0-9_-]+$/.test(value)) throw new Error();
@@ -190,7 +194,7 @@ export function decodeCursor(
       !decoded ||
       typeof decoded !== 'object' ||
       !('v' in decoded) ||
-      decoded.v !== 1 ||
+      (decoded.v !== 1 && decoded.v !== 2) ||
       !('scope' in decoded) ||
       decoded.scope !== scope ||
       !('at' in decoded) ||
@@ -203,6 +207,16 @@ export function decodeCursor(
       decoded.id.length > 256
     )
       throw new Error();
+    // v2 also pins the archive snapshot of the first page; v1 only carries a position.
+    if ('snapshotId' in decoded && decoded.snapshotId !== undefined) {
+      if (
+        decoded.v !== 2 ||
+        typeof decoded.snapshotId !== 'string' ||
+        !/^\d{1,20}$/.test(decoded.snapshotId)
+      )
+        throw new Error();
+      return { at: decoded.at, id: decoded.id, snapshotId: decoded.snapshotId };
+    }
     return { at: decoded.at, id: decoded.id };
   } catch {
     throw new LogQueryInvalidRequestError('Invalid log cursor for this query.');
@@ -305,9 +319,10 @@ export function createLogReadAdapter(input: {
   }
   const snapshots = new Map<string, Promise<LogIcebergDatasetReadResult>>();
   let failed = false;
-  function queryScope(sql: string, params: unknown[]) {
+  function queryScope(sql: string, params: unknown[], narrowByCursor = true) {
     const scope = { ...input.window };
-    if (cursor) scope.toMs = Math.min(scope.toMs ?? Number.MAX_SAFE_INTEGER, cursor.at);
+    if (cursor && narrowByCursor)
+      scope.toMs = Math.min(scope.toMs ?? Number.MAX_SAFE_INTEGER, cursor.at);
     let eventId: string | undefined;
     const source = selectSource(sql, table);
     if (
@@ -348,110 +363,187 @@ export function createLogReadAdapter(input: {
       const scope = queryScope(sql, params);
       if (scope.fromMs !== undefined && scope.toMs !== undefined && scope.fromMs > scope.toMs)
         throw new LogQueryInvalidRequestError('Invalid log time range.');
-      const key = JSON.stringify(scope);
-      let loading = snapshots.get(key);
-      if (!loading) {
-        // Only one prepared source view is retained; the SQL executor is also serialized below.
-        snapshots.clear();
-        loading = readLogIcebergDataset(input.env, {
-          tenantId: input.tenantId,
-          sourceDataset: input.dataset,
-          ...scope,
-          now,
-        });
-        snapshots.set(key, loading);
-      }
-      const result = await loading;
-      if (
-        !Array.isArray(result.rows) ||
-        typeof result.hasArchive !== 'boolean' ||
-        !['eventual', 'snapshot', 'local_hot_only'].includes(result.consistency) ||
-        !Number.isSafeInteger(result.pendingDeliveries) ||
-        result.pendingDeliveries < 0
-      )
-        fail('core_result_shape');
-      archived ||= result.hasArchive;
-      coverage = {
-        consistency: result.consistency,
-        pending_deliveries:
-          input.includePendingDeliveries === false ? null : result.pendingDeliveries,
-        complete: result.consistency === 'snapshot',
-      };
-      const names = new Set(input.columns ?? COLUMNS[input.dataset]?.split(' ') ?? []);
-      const excludeRow = input.excludeRow;
-      const prepared = result.rows.flatMap((original) => {
-        if (original.tenant_id !== input.tenantId || typeof original.id !== 'string')
-          fail('row_tenant_or_id');
-        const row: LogIcebergSqlRow = { ...original };
-        if (
-          input.dataset === 'admin.admin_audit_log' &&
-          (row.before_json != null || row.after_json != null)
-        )
-          fail('row_protected_plaintext');
-        if (input.dataset === 'core.operational_logs' && row.reason_detail_encrypted != null)
-          fail('row_protected_plaintext');
-        if (input.dataset === 'core.event_log') {
-          const json: unknown = row.details_json ? JSON.parse(String(row.details_json)) : null;
-          const details =
-            json && typeof json === 'object' && !Array.isArray(json)
-              ? (json as Record<string, unknown>)
-              : {};
-          for (const [column, camel] of [
-            ['ip_address', 'ipAddress'],
-            ['user_agent', 'userAgent'],
-          ]) {
-            const value = row[column] ?? details[camel] ?? details[column];
-            row[column] = typeof value === 'string' ? value : null;
-          }
+      const loadWindow = () => {
+        const key = JSON.stringify(scope);
+        let loading = snapshots.get(key);
+        if (!loading) {
+          // Only one prepared source view is retained; the SQL executor is also serialized below.
+          snapshots.clear();
+          loading = readLogIcebergDataset(input.env, {
+            tenantId: input.tenantId,
+            sourceDataset: input.dataset,
+            ...scope,
+            now,
+          });
+          snapshots.set(key, loading);
         }
-        // Every row passes the checks above first; only then may the view leave it out.
-        if (excludeRow?.(original)) return [];
-        for (const name of Object.keys(row)) names.add(name);
-        return [row];
-      });
-      if (!names.size) fail('no_columns');
-      const columns = [...names];
-      for (const row of prepared) for (const name of columns) row[name] ??= null;
+        return loading;
+      };
       const source = selectSource(sql, table);
       const page = input.page;
       const dataPage =
         !!page &&
         !!source &&
         tokens(sql).some((t) => t.depth === 0 && t.word.toUpperCase() === 'LIMIT');
-      if (dataPage && source && page) {
-        const qualified = `${source.alias}.${timestamp.column}`;
-        const id = `${source.alias}.id`;
-        sql =
-          sql.slice(0, source.end) +
-          (cursor
-            ? `${source.hasWhere ? ' AND' : ' WHERE'} (${qualified} < ? OR (${qualified} = ? AND ${id} < ?))`
-            : '') +
-          ` ORDER BY ${qualified} DESC, ${id} DESC LIMIT ?`;
-        params = [
-          ...params.slice(0, source.beforeBinds + source.sourceBinds),
-          ...(cursor ? [cursor.at / factor, cursor.at / factor, cursor.id] : []),
-          page.limit + 1,
-        ];
-      }
-      const values = params.map((value) => {
+      /** Prepares the rows read so far and runs the view's SQL over them. */
+      const execute = async (result: LogIcebergDatasetReadResult) => {
+        let statement = sql;
+        let bound = params;
         if (
-          value === null ||
-          typeof value === 'string' ||
-          typeof value === 'boolean' ||
-          typeof value === 'number'
+          !Array.isArray(result.rows) ||
+          typeof result.hasArchive !== 'boolean' ||
+          !['eventual', 'snapshot', 'local_hot_only'].includes(result.consistency) ||
+          !Number.isSafeInteger(result.pendingDeliveries) ||
+          result.pendingDeliveries < 0
         )
-          return value;
-        return fail('param_type');
-      });
-      const rows = await executeLogQuery({
-        sql,
-        params: values,
-        tables: { [table]: { columns, rows: prepared } },
-        now,
-        ...(options?.timeoutMs
-          ? { limits: { milliseconds: Math.min(5000, options.timeoutMs) } }
-          : {}),
-      });
+          fail('core_result_shape');
+        archived ||= result.hasArchive;
+        coverage = {
+          consistency: result.consistency,
+          pending_deliveries:
+            input.includePendingDeliveries === false ? null : result.pendingDeliveries,
+          complete: result.consistency === 'snapshot',
+        };
+        const names = new Set(input.columns ?? COLUMNS[input.dataset]?.split(' ') ?? []);
+        const excludeRow = input.excludeRow;
+        const prepared = result.rows.flatMap((original) => {
+          if (original.tenant_id !== input.tenantId || typeof original.id !== 'string')
+            fail('row_tenant_or_id');
+          const row: LogIcebergSqlRow = { ...original };
+          if (
+            input.dataset === 'admin.admin_audit_log' &&
+            (row.before_json != null || row.after_json != null)
+          )
+            fail('row_protected_plaintext');
+          if (input.dataset === 'core.operational_logs' && row.reason_detail_encrypted != null)
+            fail('row_protected_plaintext');
+          if (input.dataset === 'core.event_log') {
+            const json: unknown = row.details_json ? JSON.parse(String(row.details_json)) : null;
+            const details =
+              json && typeof json === 'object' && !Array.isArray(json)
+                ? (json as Record<string, unknown>)
+                : {};
+            for (const [column, camel] of [
+              ['ip_address', 'ipAddress'],
+              ['user_agent', 'userAgent'],
+            ]) {
+              const value = row[column] ?? details[camel] ?? details[column];
+              row[column] = typeof value === 'string' ? value : null;
+            }
+          }
+          // Every row passes the checks above first; only then may the view leave it out.
+          if (excludeRow?.(original)) return [];
+          for (const name of Object.keys(row)) names.add(name);
+          return [row];
+        });
+        if (!names.size) fail('no_columns');
+        const columns = [...names];
+        for (const row of prepared) for (const name of columns) row[name] ??= null;
+        if (dataPage && source && page) {
+          const qualified = `${source.alias}.${timestamp.column}`;
+          const id = `${source.alias}.id`;
+          statement =
+            statement.slice(0, source.end) +
+            (cursor
+              ? `${source.hasWhere ? ' AND' : ' WHERE'} (${qualified} < ? OR (${qualified} = ? AND ${id} < ?))`
+              : '') +
+            ` ORDER BY ${qualified} DESC, ${id} DESC LIMIT ?`;
+          bound = [
+            ...bound.slice(0, source.beforeBinds + source.sourceBinds),
+            ...(cursor ? [cursor.at / factor, cursor.at / factor, cursor.id] : []),
+            page.limit + 1,
+          ];
+        }
+        const values = bound.map((value) => {
+          if (
+            value === null ||
+            typeof value === 'string' ||
+            typeof value === 'boolean' ||
+            typeof value === 'number'
+          )
+            return value;
+          return fail('param_type');
+        });
+        return await executeLogQuery({
+          sql: statement,
+          params: values,
+          tables: { [table]: { columns, rows: prepared } },
+          now,
+          ...(options?.timeoutMs
+            ? { limits: { milliseconds: Math.min(5000, options.timeoutMs) } }
+            : {}),
+        });
+      };
+      let rows: Awaited<ReturnType<typeof executeLogQuery>> | undefined;
+      let pinned: string | undefined;
+      // A listing page asks the archive for only as many newest rows as it needs, and asks for
+      // more while the view's own filters leave too few. Anything else reads the whole window.
+      let exhausted = false;
+      // A v1 cursor came from the window path (its position may not be an archive event_at), so
+      // that listing continues by window; first pages and v2 cursors read newest first.
+      if (
+        dataPage &&
+        page &&
+        scope.eventId === undefined &&
+        (!cursor || cursor.snapshotId !== undefined)
+      ) {
+        const nfScope = queryScope(sql, params, false);
+        const gathered: LogIcebergSqlRow[] = [];
+        let after = cursor ? { at: cursor.at, id: cursor.id } : undefined;
+        let snapshotId = cursor?.snapshotId;
+        let size = page.limit + 1;
+        try {
+          for (let round = 0; ; round++) {
+            const chunk = await readLogIcebergNewestFirstPage(input.env, {
+              tenantId: input.tenantId,
+              sourceDataset: input.dataset,
+              ...nfScope,
+              now,
+              limit: size,
+              ...(after ? { after } : {}),
+              ...(snapshotId === undefined ? {} : { snapshotId }),
+              timestamp,
+            });
+            if (!chunk) break;
+            gathered.push(...chunk.rows);
+            snapshotId = chunk.snapshotId ?? undefined;
+            const result = {
+              rows: gathered,
+              // Whether the archive held rows is recorded only if this attempt is adopted.
+              hasArchive: false,
+              consistency: chunk.consistency,
+              pendingDeliveries: chunk.pendingDeliveries,
+            };
+            if (!Array.isArray(result.rows)) fail('core_result_shape');
+            const found = await execute(result);
+            if (found.length > page.limit || !chunk.hasMore || !chunk.last) {
+              rows = found;
+              pinned = snapshotId;
+              archived ||= gathered.length > 0;
+              break;
+            }
+            if (round >= 11) {
+              exhausted = true;
+              break;
+            }
+            after = chunk.last;
+            size = Math.min(1000, size * 2);
+          }
+        } catch (error) {
+          if (error instanceof LogIcebergSnapshotExpiredError)
+            throw new LogQueryCursorExpiredError();
+          // The view and the archive order rows by different instants here: read the window.
+          if (!(error instanceof LogIcebergOrderMismatchError)) throw error;
+          rows = undefined;
+        }
+      }
+      // A pinned snapshot can only be read newest first; never switch to another snapshot.
+      if (!rows && dataPage && cursor?.snapshotId !== undefined) {
+        if (exhausted) return fail('newest_first_filter_rounds');
+        throw new LogQueryCursorExpiredError();
+      }
+      if (!rows) rows = await execute(await loadWindow());
+      if (!coverage) return fail('coverage_missing');
       input.onCoverage?.(coverage);
       if (dataPage && page) {
         const selected = rows.slice(0, page.limit);
@@ -463,7 +555,11 @@ export function createLogReadAdapter(input: {
             fail('cursor_row_shape');
           const at = Number(last[timestamp.column]) * factor;
           if (!Number.isSafeInteger(at) || at < 0) fail('cursor_timestamp');
-          next = cursorText({ v: 1, scope: page.scope, at, id: last.id });
+          next = cursorText(
+            pinned === undefined
+              ? { v: 1, scope: page.scope, at, id: last.id }
+              : { v: 2, scope: page.scope, at, id: last.id, snapshotId: pinned }
+          );
         }
         pagination = { mode: 'cursor', limit: page.limit, has_more: more, next_cursor: next };
         return selected as T[];
@@ -471,7 +567,11 @@ export function createLogReadAdapter(input: {
       return rows as T[];
     } catch (error) {
       failed = true;
-      if (error instanceof LogQueryInvalidRequestError) throw error;
+      if (
+        error instanceof LogQueryInvalidRequestError ||
+        error instanceof LogQueryCursorExpiredError
+      )
+        throw error;
       if (coverage) input.onCoverage?.({ ...coverage, complete: false });
       // The client only learns "incomplete"; the reason travels to the response mapper, which
       // logs it so an operator can tell a Catalog, watermark, key or budget failure apart.

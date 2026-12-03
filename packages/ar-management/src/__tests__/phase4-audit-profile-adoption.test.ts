@@ -8,6 +8,9 @@ vi.mock('@authrim/ar-lib-core', async (original) => ({
 
 const readLogs = vi.hoisted(() => vi.fn());
 vi.mock('@authrim/ar-lib-core/services/log-iceberg-read', () => ({
+  readLogIcebergNewestFirstPage: async () => null,
+  LogIcebergSnapshotExpiredError: class extends Error {},
+  LogIcebergOrderMismatchError: class extends Error {},
   readLogIcebergDataset: readLogs,
   loadLogIcebergProtectedDetail: vi.fn(async () => null),
 }));

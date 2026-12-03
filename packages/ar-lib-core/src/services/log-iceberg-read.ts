@@ -1,5 +1,6 @@
 import {
   normalizeArchiveReadConcurrency,
+  readSnapshotNewestFirst,
   readSnapshotRecords,
   type IcebergCatalogPort,
   type IcebergObjectStore,
@@ -96,6 +97,42 @@ export function logIcebergWindowPruning(
   const bound = fromMs - marginMs;
   return bound > 0 ? { providerIngestedAtFrom: bound, dataManifestsAddedFrom: bound } : {};
 }
+export class LogIcebergSnapshotExpiredError extends Error {
+  constructor() {
+    super('log_iceberg_snapshot_expired');
+    this.name = 'LogIcebergSnapshotExpiredError';
+  }
+}
+/** The row's own timestamp column and the archive's event_at disagree: newest-first is unsafe. */
+export class LogIcebergOrderMismatchError extends Error {
+  constructor() {
+    super('log_iceberg_order_mismatch');
+    this.name = 'LogIcebergOrderMismatchError';
+  }
+}
+export interface LogIcebergNewestFirstInput extends Omit<LogIcebergReadScope, 'eventId'> {
+  /** Settled rows wanted from the archive (before this layer's filters). */
+  limit: number;
+  /** Position of the last raw record of the previous chunk: only strictly older rows follow. */
+  after?: { at: number; id: string };
+  /** Pins the snapshot of an earlier page of the same listing. */
+  snapshotId?: string;
+  /** The view column that orders the rows, which must equal the archive's event_at. */
+  timestamp: { column: string; unit: 'seconds' | 'milliseconds' };
+}
+export interface LogIcebergNewestFirstResult {
+  rows: LogIcebergSqlRow[];
+  /** More archive rows follow `last`. */
+  hasMore: boolean;
+  /** Last raw record read (also when the filters dropped it); the next chunk's `after`. */
+  last?: { at: number; id: string };
+  /** Null while the table has no snapshot yet (an empty archive), so there is nothing to pin. */
+  snapshotId: string | null;
+  consistency: LogIcebergDatasetReadResult['consistency'];
+  pendingDeliveries: number;
+  filesRead: number;
+  filesTotal: number;
+}
 interface ReadWatermark {
   table_uuid: string;
   minimum_sequence_number: number;
@@ -106,13 +143,16 @@ interface ReadWatermark {
  * advances this anchor to a proven current descendant BEFORE expiring ancestry. */
 export function assertLogIcebergWatermarkLineage(
   table: IcebergLoadedTable,
-  watermark: ReadWatermark | null
+  watermark: ReadWatermark | null,
+  /** The snapshot actually read (a pinned page); the current snapshot when absent. */
+  startSnapshotId?: string
 ): void {
   if (!watermark) return;
-  let id = table.metadata['current-snapshot-id'];
+  let id: string | number | bigint | undefined | null =
+    startSnapshotId ?? table.metadata['current-snapshot-id'];
   const seen = new Set<string>();
   while (id !== undefined && id !== null) {
-    const key = String(id);
+    const key: string = String(id);
     if (seen.has(key)) break;
     seen.add(key);
     const snapshot = table.metadata.snapshots?.find(
@@ -197,6 +237,23 @@ export function createLogIcebergReadPort(
   config: LogIcebergConfig,
   ports: ReadPorts
 ) {
+  async function loadArchiveTable() {
+    if (!ports.catalog) throw new Error('log_iceberg_catalog_unavailable');
+    const watermark = await ports.admin.queryOne<ReadWatermark>(
+      'SELECT table_uuid,minimum_sequence_number,snapshot_id FROM log_iceberg_read_watermarks WHERE id=?',
+      [config.tableUuid],
+      { consistencyClass: 'primary_required' }
+    );
+    if (
+      watermark &&
+      (watermark.table_uuid !== config.tableUuid || !/^\d+$/.test(watermark.snapshot_id))
+    )
+      throw new Error('log_iceberg_read_watermark_invalid');
+    const table = await ports.catalog.loadTable();
+    await validateLogIcebergTable(config, table);
+    assertLogIcebergWatermarkLineage(table, watermark);
+    return { table, watermark };
+  }
   async function records(input: LogIcebergReadScope, eventId?: string) {
     const now = validateScope(input);
     const tenantKey = await ports.tenantKey(input.tenantId);
@@ -229,20 +286,7 @@ export function createLogIcebergReadPort(
         hasArchive: false,
       };
     }
-    if (!ports.catalog) throw new Error('log_iceberg_catalog_unavailable');
-    const watermark = await ports.admin.queryOne<ReadWatermark>(
-      'SELECT table_uuid,minimum_sequence_number,snapshot_id FROM log_iceberg_read_watermarks WHERE id=?',
-      [config.tableUuid],
-      { consistencyClass: 'primary_required' }
-    );
-    if (
-      watermark &&
-      (watermark.table_uuid !== config.tableUuid || !/^\d+$/.test(watermark.snapshot_id))
-    )
-      throw new Error('log_iceberg_read_watermark_invalid');
-    const table = await ports.catalog.loadTable();
-    await validateLogIcebergTable(config, table);
-    assertLogIcebergWatermarkLineage(table, watermark);
+    const { table, watermark } = await loadArchiveTable();
     const cold = await readSnapshotRecords({
       table,
       ...(ports.readConcurrency === undefined ? {} : { concurrency: ports.readConcurrency }),
@@ -282,53 +326,164 @@ export function createLogIcebergReadPort(
     );
     return { all, now, tenantKey, hasArchive: cold.records.length > 0 };
   }
+  async function decodeRows(
+    input: LogIcebergReadScope,
+    tenantKey: string,
+    records: readonly LogArchiveRecord[],
+    resolveKeys: ReturnType<typeof createLogIcebergKeyResolver>,
+    check?: (row: LogIcebergSqlRow, record: LogArchiveRecord) => void
+  ): Promise<LogIcebergSqlRow[]> {
+    const rows: LogIcebergSqlRow[] = [];
+    let bytes = 0;
+    for (const record of records) {
+      const body = await decryptLogIcebergRecord(
+        record,
+        { tenantKey, sourceDataset: input.sourceDataset },
+        async (version) => resolveKeys(version)
+      );
+      const row = decodeLogIcebergRow(body, input.tenantId, record.event_id);
+      check?.(row, record);
+      bytes += new TextEncoder().encode(JSON.stringify(row)).byteLength;
+      if (bytes > 4 * 1024 * 1024) throw new Error('log_iceberg_read_budget_exceeded');
+      rows.push(row);
+    }
+    return rows;
+  }
+  async function deliveryStatus(input: LogIcebergReadScope): Promise<number> {
+    const pending =
+      config.mode === 'pipeline'
+        ? await ports.admin.queryOne<{ count: number }>(
+            "SELECT COUNT(*) AS count FROM log_iceberg_outbox WHERE tenant_id=? AND storage_generation=? AND state IN('pending','queued')",
+            [input.tenantId, config.generation],
+            { consistencyClass: 'primary_required' }
+          )
+        : null;
+    const rawCount: unknown = pending?.count;
+    if (
+      config.mode === 'pipeline' &&
+      (pending === null ||
+        !(
+          typeof rawCount === 'number' ||
+          (typeof rawCount === 'string' && /^(0|[1-9][0-9]*)$/.test(rawCount))
+        ))
+    )
+      throw new Error('log_iceberg_delivery_status_invalid');
+    const pendingDeliveries = config.mode === 'scheduled' ? 0 : Number(rawCount);
+    if (!Number.isSafeInteger(pendingDeliveries) || pendingDeliveries < 0)
+      throw new Error('log_iceberg_delivery_status_invalid');
+    return pendingDeliveries;
+  }
+  const consistency = (): LogIcebergDatasetReadResult['consistency'] =>
+    config.localStagingOnly
+      ? 'local_hot_only'
+      : config.mode === 'pipeline'
+        ? 'eventual'
+        : 'snapshot';
   return {
     async readDataset(input: LogIcebergReadScope): Promise<LogIcebergDatasetReadResult> {
+      // Key configuration is validated before the archive is touched, as it always was.
       const resolveKeys = createLogIcebergKeyResolver(env);
       const result = await records(input, input.eventId);
-      const rows: LogIcebergSqlRow[] = [];
-      let bytes = 0;
-      for (const record of result.all) {
-        const body = await decryptLogIcebergRecord(
-          record,
-          { tenantKey: result.tenantKey, sourceDataset: input.sourceDataset },
-          async (version) => resolveKeys(version)
-        );
-        const row = decodeLogIcebergRow(body, input.tenantId, record.event_id);
-        bytes += new TextEncoder().encode(JSON.stringify(row)).byteLength;
-        if (bytes > 4 * 1024 * 1024) throw new Error('log_iceberg_read_budget_exceeded');
-        rows.push(row);
-      }
-      const pending =
-        config.mode === 'pipeline'
-          ? await ports.admin.queryOne<{ count: number }>(
-              "SELECT COUNT(*) AS count FROM log_iceberg_outbox WHERE tenant_id=? AND storage_generation=? AND state IN('pending','queued')",
-              [input.tenantId, config.generation],
-              { consistencyClass: 'primary_required' }
-            )
-          : null;
-      const rawCount: unknown = pending?.count;
-      if (
-        config.mode === 'pipeline' &&
-        (pending === null ||
-          !(
-            typeof rawCount === 'number' ||
-            (typeof rawCount === 'string' && /^(0|[1-9][0-9]*)$/.test(rawCount))
-          ))
-      )
-        throw new Error('log_iceberg_delivery_status_invalid');
-      const pendingDeliveries = config.mode === 'scheduled' ? 0 : Number(rawCount);
-      if (!Number.isSafeInteger(pendingDeliveries) || pendingDeliveries < 0)
-        throw new Error('log_iceberg_delivery_status_invalid');
+      const rows = await decodeRows(input, result.tenantKey, result.all, resolveKeys);
       return {
         rows,
         hasArchive: result.hasArchive,
-        consistency: config.localStagingOnly
-          ? 'local_hot_only'
-          : config.mode === 'pipeline'
-            ? 'eventual'
-            : 'snapshot',
-        pendingDeliveries,
+        consistency: consistency(),
+        pendingDeliveries: await deliveryStatus(input),
+      };
+    },
+    /**
+     * One newest-first page of a Pipeline archive, or null when this deployment or dataset cannot
+     * be read that way (the caller then reads the whole window). Rows come newest first, each
+     * proven newer than every unread file; `hasMore` is exact for the archive stream before this
+     * layer's expiry, erasure and publication filters, so `next` is the last raw record read.
+     */
+    async readNewestFirstPage(
+      input: LogIcebergNewestFirstInput
+    ): Promise<LogIcebergNewestFirstResult | null> {
+      const margin = resolveLogIcebergReadWindowMargin(
+        env.AUTHRIM_LOG_ARCHIVE_READ_WINDOW_MARGIN_MS
+      );
+      if (
+        env.AUTHRIM_LOG_ARCHIVE_NEWEST_FIRST === 'off' ||
+        config.mode !== 'pipeline' ||
+        config.localStagingOnly ||
+        !ports.catalog ||
+        margin === null ||
+        !LOG_ICEBERG_PRUNABLE_DATASETS.has(input.sourceDataset)
+      )
+        return null;
+      const now = validateScope(input);
+      if (!Number.isSafeInteger(input.limit) || input.limit < 1 || input.limit > 1000)
+        throw new Error('log_iceberg_read_scope_invalid');
+      const factor = input.timestamp.unit === 'seconds' ? 1000 : 1;
+      const resolveKeys = createLogIcebergKeyResolver(env);
+      const tenantKey = await ports.tenantKey(input.tenantId);
+      const { table, watermark } = await loadArchiveTable();
+      if (
+        input.snapshotId !== undefined &&
+        !table.metadata.snapshots?.some((item) => String(item['snapshot-id']) === input.snapshotId)
+      )
+        throw new LogIcebergSnapshotExpiredError();
+      // The watermark proof must hold for the snapshot actually read, not only the current one.
+      if (input.snapshotId !== undefined) {
+        try {
+          assertLogIcebergWatermarkLineage(table, watermark, input.snapshotId);
+        } catch {
+          // Maintenance moved the watermark past this snapshot: the cursor is no longer usable.
+          throw new LogIcebergSnapshotExpiredError();
+        }
+      }
+      const page = await readSnapshotNewestFirst({
+        table,
+        store: ports.store(table),
+        tenantKey,
+        sourceDataset: input.sourceDataset,
+        nowMs: now,
+        limit: input.limit,
+        skewMs: margin,
+        eventAtFrom: input.fromMs,
+        eventAtTo:
+          input.toMs === undefined || input.toMs === Number.MAX_SAFE_INTEGER
+            ? undefined
+            : input.toMs + 1,
+        ...(input.after ? { after: input.after } : {}),
+        ...(input.snapshotId === undefined ? {} : { snapshotId: input.snapshotId }),
+        ...(ports.readConcurrency === undefined ? {} : { concurrency: ports.readConcurrency }),
+        ...(watermark
+          ? {
+              watermark: {
+                tableUuid: watermark.table_uuid,
+                minimumSequenceNumber: watermark.minimum_sequence_number,
+              },
+            }
+          : {}),
+      });
+      const eligible = await filterPublishedCoreLogRecords(
+        ports.admin,
+        input.tenantId,
+        await filterUnErasedLogIcebergRecords(ports.admin, input.tenantId, page.records)
+      );
+      const kept = mergeRecords(eligible, now);
+      // Paging order is the archive's event_at; the view's SQL orders by its own timestamp column.
+      // They must be the same instant for every row, or the page would be mis-ordered: refuse.
+      const rows = await decodeRows(input, tenantKey, kept, resolveKeys, (row, record) => {
+        if (
+          row.id !== record.event_id ||
+          Number(row[input.timestamp.column]) * factor !== record.event_at
+        )
+          throw new LogIcebergOrderMismatchError();
+      });
+      const last = page.records[page.records.length - 1];
+      return {
+        rows,
+        hasMore: page.hasMore,
+        ...(last ? { last: { at: last.event_at, id: last.event_id } } : {}),
+        snapshotId: page.snapshotId,
+        consistency: consistency(),
+        pendingDeliveries: await deliveryStatus(input),
+        filesRead: page.filesRead,
+        filesTotal: page.filesTotal,
       };
     },
     /** Endpoint must verify its additional before/after/reason permission first. */
@@ -395,4 +550,11 @@ export async function loadLogIcebergProtectedDetail(
   input: LogIcebergReadScope & { eventId: string }
 ): Promise<Record<string, unknown> | null> {
   return (await productionPort(env)).loadProtectedDetail(input);
+}
+/** Null when this deployment or dataset cannot be read newest first (read the window instead). */
+export async function readLogIcebergNewestFirstPage(
+  env: LogIcebergReadEnv,
+  input: LogIcebergNewestFirstInput
+): Promise<LogIcebergNewestFirstResult | null> {
+  return (await productionPort(env)).readNewestFirstPage(input);
 }

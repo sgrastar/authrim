@@ -17,6 +17,7 @@ const readNewLogs = vi.hoisted(() => vi.fn());
 vi.mock('@authrim/ar-lib-core/services/log-iceberg-read', async (original) => ({
   ...(await original<typeof import('@authrim/ar-lib-core/services/log-iceberg-read')>()),
   readLogIcebergDataset: readNewLogs,
+  readLogIcebergNewestFirstPage: async () => null,
 }));
 const piiLogFailure = vi.hoisted(() => ({ next: false }));
 const piiLogRows = vi.hoisted(() => [] as Array<import('@authrim/ar-lib-core').PIIAuditLog>);
