@@ -386,7 +386,7 @@ describe('adminAuditRouter detail permission', () => {
       );
 
     expect((await list('start_date=2026-11-01&end_date=2026-11-07')).status).toBe(200);
-    expect(mockAuditRepo.searchAuditLogs.mock.calls[0][0]).toMatchObject({
+    expect(mockAuditRepo.searchAuditLogs.mock.calls.at(-1)?.[0]).toMatchObject({
       from_timestamp: Date.parse('2026-11-01'),
       to_timestamp: Date.parse('2026-11-08') - 1,
     });
@@ -395,9 +395,53 @@ describe('adminAuditRouter detail permission', () => {
       (await list('start_date=2026-11-07T09%3A00%3A00.000Z&end_date=2026-11-07T10%3A30%3A00.000Z'))
         .status
     ).toBe(200);
-    expect(mockAuditRepo.searchAuditLogs.mock.calls[1][0]).toMatchObject({
+    expect(mockAuditRepo.searchAuditLogs.mock.calls.at(-1)?.[0]).toMatchObject({
       from_timestamp: Date.parse('2026-11-07T09:00:00.000Z'),
       to_timestamp: Date.parse('2026-11-07T10:30:00.000Z'),
     });
+  });
+
+  it('skips the count first and asks again with a total only for a view that is not cursor-paged', async () => {
+    mockAuditRepo.searchAuditLogs.mockResolvedValue({
+      items: [],
+      total: 0,
+      page: 1,
+      limit: 50,
+      totalPages: 0,
+    });
+    const response = await createApp().request(
+      '/api/admin/admin-audit-log',
+      { method: 'GET', headers: { 'X-Admin-Permissions': 'admin:admin_audit:read' } },
+      mockEnv
+    );
+    expect(response.status).toBe(200);
+    // The mocked adapter is not an archive view, so no cursor page exists and a total is needed.
+    expect(
+      (mockAuditRepo.searchAuditLogs.mock.calls as unknown[][]).map(
+        (call) => (call[1] as { includeTotal?: boolean } | undefined)?.includeTotal
+      )
+    ).toEqual([false, undefined]);
+  });
+
+  it('skips the count for the per-admin listing too', async () => {
+    mockAuditRepo.searchAuditLogs.mockResolvedValue({
+      items: [],
+      total: 0,
+      page: 1,
+      limit: 50,
+      totalPages: 0,
+    });
+    mockAuditRepo.searchAuditLogs.mockClear();
+    const response = await createApp().request(
+      '/api/admin/admin-audit-log/user/admin-1',
+      { method: 'GET', headers: { 'X-Admin-Permissions': 'admin:admin_audit:read' } },
+      mockEnv
+    );
+    expect(response.status).toBe(200);
+    expect(
+      (mockAuditRepo.searchAuditLogs.mock.calls as unknown[][]).map(
+        (call) => (call[1] as { includeTotal?: boolean } | undefined)?.includeTotal
+      )
+    ).toEqual([false, undefined]);
   });
 });

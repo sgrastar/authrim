@@ -67,6 +67,21 @@ function getAdminLogRead(c: AdminContext, page?: LogPageRequest) {
     ...(c.req.param('id') ? logDetailWindow(c) : {}),
   });
 }
+/**
+ * An archive listing is paged by cursor and shows no total, and counting it would read the whole
+ * window, so the count is skipped; a view that is not cursor-paged still gets one.
+ */
+async function searchAuditLogsPaged(
+  auditRepo: AdminAuditLogRepository,
+  logRead: ReturnType<typeof getAdminLogRead>,
+  filters: Parameters<AdminAuditLogRepository['searchAuditLogs']>[0],
+  page: number,
+  limit: number
+) {
+  const logs = await auditRepo.searchAuditLogs(filters, { page, limit, includeTotal: false });
+  return logRead.pagination() ? logs : auditRepo.searchAuditLogs(filters, { page, limit });
+}
+
 function getAdminAdapter(c: AdminContext) {
   return getAdminLogRead(c).adapter;
 }
@@ -205,23 +220,18 @@ export async function listAdminAuditLogs(c: AdminContext) {
       }
     }
 
-    const logs = await auditRepo.searchAuditLogs(
-      {
-        tenant_id: tenantId,
-        admin_user_id: adminUserId,
-        action,
-        resource_type: resourceType,
-        resource_id: resourceId,
-        result,
-        severity,
-        from_timestamp: startTimestamp,
-        to_timestamp: endTimestamp,
-      },
-      {
-        page,
-        limit,
-      }
-    );
+    const auditFilters = {
+      tenant_id: tenantId,
+      admin_user_id: adminUserId,
+      action,
+      resource_type: resourceType,
+      resource_id: resourceId,
+      result,
+      severity,
+      from_timestamp: startTimestamp,
+      to_timestamp: endTimestamp,
+    };
+    const logs = await searchAuditLogsPaged(auditRepo, logRead, auditFilters, page, limit);
 
     // Enrich with admin user info if available
     const metadataAdapter = requireDedicatedAdminDatabaseAdapter(c.env, 'admin-audit-metadata');
@@ -517,15 +527,12 @@ adminAuditRouter.get('/user/:userId', async (c) => {
     const page = parseInt(c.req.query('page') || '1', 10);
     const limit = Math.min(parseInt(c.req.query('limit') || '50', 10), 100);
 
-    const logs = await auditRepo.searchAuditLogs(
-      {
-        tenant_id: tenantId,
-        admin_user_id: userId,
-      },
-      {
-        page,
-        limit,
-      }
+    const logs = await searchAuditLogsPaged(
+      auditRepo,
+      logRead,
+      { tenant_id: tenantId, admin_user_id: userId },
+      page,
+      limit
     );
 
     const archivePage = logRead.pagination();
