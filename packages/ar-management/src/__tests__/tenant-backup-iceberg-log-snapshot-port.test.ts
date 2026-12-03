@@ -289,9 +289,12 @@ describe('T0 Iceberg log snapshot source participant', () => {
     await append(records);
     await append([records[0]]);
     const sourceReads = vi.spyOn(f.store, 'read');
+    const parquetReads = () => sourceReads.mock.calls.filter(([path]) => path.endsWith('.parquet'));
     const port = make(),
       id = await capture(port),
       original = f.adapter.batch.bind(f.adapter);
+    // Capturing T0 never reads data-file bodies.
+    expect(parquetReads()).toHaveLength(0);
     let lost = false;
     f.adapter.batch = async (statements) => {
       const result = await original(statements);
@@ -303,8 +306,12 @@ describe('T0 Iceberg log snapshot source participant', () => {
     };
     await expect(materialize(port)).rejects.toThrow('lost seen');
     await materialize(port);
+    // Materialization fetches each small data file whole in one bounded request
+    // whose limit is exactly the manifest's file size; nothing is read unbounded.
+    expect(parquetReads().length).toBeGreaterThan(0);
+    for (const [path, maximum] of parquetReads())
+      expect(maximum).toBe(f.store.objects.get(path)?.bytes.length);
     const rows = await read(port, id);
-    expect(sourceReads.mock.calls.some(([path]) => path.endsWith('.parquet'))).toBe(false);
     expect(rows).toHaveLength(20);
     expect(new Set(rows.map((r) => String(r.row.id))).size).toBe(20);
     expect(lost).toBe(true);

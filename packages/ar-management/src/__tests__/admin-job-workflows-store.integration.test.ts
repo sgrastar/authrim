@@ -60,6 +60,7 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
 vi.mock('@authrim/ar-lib-core/services/log-iceberg-read', async (original) => ({
   ...(await original<typeof import('@authrim/ar-lib-core/services/log-iceberg-read')>()),
   readLogIcebergDataset: (_env: Env, input: LogIcebergReadScope) => auditReader.readDataset(input),
+  readLogIcebergNewestFirstPage: async () => null,
 }));
 
 vi.mock('../admin-tenant-access', async (importOriginal) => ({

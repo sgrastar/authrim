@@ -172,8 +172,12 @@ export function decodeFlatPage(options: {
   const body = new Bytes(decoded);
   if (header.dictionary_page_header) {
     const count = header.dictionary_page_header.num_values;
+    // The dictionary itself is transient per window and bounded by the page
+    // (validated and charged to the decoded budget by the caller). Only its
+    // slots are charged here; an entry's text is charged when a selected row
+    // reads it below, so a file's other rows never count as retained values.
     options.reserve(count * 32);
-    const input = plain(body, options.column.type, options.reserve);
+    const input = plain(body, options.column.type, () => undefined);
     const dictionary: FlatValue[] = [];
     for (let i = 0; i < count; i++) dictionary.push(input.read());
     return { rows: 0, dictionary };
@@ -210,7 +214,10 @@ export function decodeFlatPage(options: {
         const index = indices.next();
         if (index >= (options.dictionary?.length ?? 0))
           throw new Error('Flat dictionary index outside dictionary');
-        return options.dictionary?.[index] ?? null;
+        const value = options.dictionary?.[index] ?? null;
+        // Retained text: two bytes per UTF-16 unit, the JS string's own size.
+        if (typeof value === 'string') options.reserve(value.length * 2);
+        return value;
       },
     };
   } else throw new Error('Unsupported flat archive encoding');

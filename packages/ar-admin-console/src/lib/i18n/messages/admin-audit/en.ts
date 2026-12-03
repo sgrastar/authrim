@@ -28,6 +28,8 @@ export const enAdminAudit: Record<keyof typeof jaAdminAudit, string> = {
 	'aud.incomplete.title': 'Not every entry could be read',
 	'aud.incomplete.body': 'Choose a shorter period and try again.',
 	'aud.moreFailed': 'The next entries could not be loaded. Please try again.',
+	'aud.moreExpired': 'This list has expired and cannot continue. Reload it from the top.',
+	'aud.reload': 'Reload',
 	'aud.actor.machine': 'Machine',
 	'aud.actor.agent': 'Agent',
 	'aud.actor.unrecorded': 'Kind not recorded',

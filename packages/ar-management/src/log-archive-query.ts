@@ -19,10 +19,19 @@ export class LogQueryIncompleteError extends Error {
 }
 
 export class LogQueryInvalidRequestError extends Error {}
+/** The snapshot a page cursor points at no longer exists: start the list again. */
+export class LogQueryCursorExpiredError extends Error {
+  constructor() {
+    super('This page cursor has expired. Reload the list to start again.');
+    this.name = 'LogQueryCursorExpiredError';
+  }
+}
 
 export function logQueryErrorResponse(c: Context, error: unknown): Response | undefined {
   if (error instanceof LogQueryInvalidRequestError)
     return c.json({ error: 'invalid_request', error_description: error.message }, 400);
+  if (error instanceof LogQueryCursorExpiredError)
+    return c.json({ error: 'cursor_expired', error_description: error.message }, 410);
   if (!(error instanceof LogQueryIncompleteError)) return;
   // Codes only (no SQL, parameters or row data): the Worker log is the one place the cause is kept.
   getLogger(c as Context<{ Bindings: Env }>)

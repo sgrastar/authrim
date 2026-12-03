@@ -41,6 +41,24 @@ describe('the lite account page composition', () => {
 		expect(read(undefined)).toBeNull();
 	});
 
+	it('reads a launcher slot’s switches: the heading shown, search and favourites hidden, unless set', () => {
+		const read = (extra: Record<string, unknown>) =>
+			readLiteAccountPage({
+				account_page: {
+					definition: { screens: [{ id: 'a', screen_key: 'k', ...extra }] },
+					screens: []
+				}
+			})?.placements[0];
+		expect(read({})).toMatchObject({
+			launcherHeading: true,
+			launcherSearch: false,
+			launcherFavorites: false
+		});
+		expect(
+			read({ launcher_heading: false, launcher_search: true, launcher_favorites: 'yes' })
+		).toMatchObject({ launcherHeading: false, launcherSearch: true, launcherFavorites: false });
+	});
+
 	it('reads the placements in their order, with defaults for what they leave out', () => {
 		const page = readLiteAccountPage({
 			account_page: {
@@ -64,7 +82,10 @@ describe('the lite account page composition', () => {
 				enabled: true,
 				condition: 'always',
 				showForGuests: true,
-				launcherIds: null
+				launcherIds: null,
+				launcherHeading: true,
+				launcherSearch: false,
+				launcherFavorites: false
 			},
 			{
 				id: 'a',
@@ -73,7 +94,10 @@ describe('the lite account page composition', () => {
 				enabled: false,
 				condition: 'always',
 				showForGuests: false,
-				launcherIds: null
+				launcherIds: null,
+				launcherHeading: true,
+				launcherSearch: false,
+				launcherFavorites: false
 			}
 		]);
 		expect(readLiteAccountPage({})).toBeNull();
@@ -86,7 +110,10 @@ describe('the lite account page composition', () => {
 			width: 'full' as const,
 			enabled: true,
 			condition: 'passkey_enabled' as const,
-			showForGuests: false
+			showForGuests: false,
+			launcherHeading: true,
+			launcherSearch: false,
+			launcherFavorites: false
 		};
 		expect(liteAccountPlacementVisible(placement, conditions())).toBe(true);
 		expect(liteAccountPlacementVisible(placement, conditions({ passkeyEnabled: false }))).toBe(

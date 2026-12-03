@@ -29,7 +29,7 @@
 {/snippet}
 
 <section class="account-widget" data-widget={widget}>
-	<h2>
+	<h2 class:sr-only={widget === 'account_launcher_widget' && !data.launcherHeading}>
 		{title}
 		{#if widget === 'account_launcher_widget' && data.widgets.launcher && data.widgets.launcher.total > 0}
 			<span class="tag">{data.widgets.launcher.total}</span>
@@ -143,16 +143,6 @@
 		{:else if failed('passkeys')}
 			<p role="alert">{data.text.actionFailed}</p>
 		{/if}
-		{#if !data.widgets.passkeyCreate}
-			<form method="post" action={actionOf(data.search, 'passkey_add')}>
-				{@render hidden()}
-				<label>
-					{data.text.passkeyName}
-					<input name="device_name" maxlength="100" />
-				</label>
-				<button type="submit">{data.text.addPasskey}</button>
-			</form>
-		{/if}
 		{#if data.widgets.passkeys === null}
 			<p role="alert">{data.text.loadFailed}</p>
 		{:else if data.widgets.passkeys.length === 0}
@@ -171,6 +161,16 @@
 					</li>
 				{/each}
 			</ul>
+		{/if}
+		{#if !data.widgets.passkeyCreate}
+			<form method="post" action={actionOf(data.search, 'passkey_add')}>
+				{@render hidden()}
+				<label>
+					{data.text.passkeyName}
+					<input name="device_name" maxlength="100" />
+				</label>
+				<button type="submit">{data.text.addPasskey}</button>
+			</form>
 		{/if}
 	{:else if widget === 'account_totp_widget'}
 		{@const totp = data.widgets.totp}
@@ -341,46 +341,51 @@
 		{/if}
 	{:else if widget === 'account_launcher_widget'}
 		{@const launcher = data.widgets.launcher}
-		<p class="muted">{data.text.launcherDescription}</p>
 		{#if failed('launcher')}<p role="alert">{data.text.launcherFavoriteFailed}</p>{/if}
 		{#if launcher === null}
 			<p role="alert">{data.text.loadFailed}</p>
 		{:else if launcher.total === 0}
 			<p>{data.text.launcherEmpty}</p>
 		{:else}
-			<!-- The SPA's filters, as a form the page is drawn again with (no script). -->
-			<form method="get" action={data.launcherAction}>
-				{#each data.launcherKeep as [name, value] (name)}
-					<input type="hidden" {name} {value} />
-				{/each}
-				<label>
-					{data.text.launcherSearch}
-					<input type="search" name="launcher_q" value={launcher.filters.q} maxlength="200" />
-				</label>
-				{#if launcher.categories.length > 0}
-					<label>
-						{data.text.launcherAllCategories}
-						<select name="launcher_category">
-							<option value="">{data.text.launcherAllCategories}</option>
-							{#each launcher.categories as category (category)}
-								<option value={category} selected={category === launcher.filters.category}
-									>{category}</option
-								>
-							{/each}
-						</select>
-					</label>
-				{/if}
-				<label>
-					<input
-						type="checkbox"
-						name="launcher_favorites"
-						value="1"
-						checked={launcher.filters.favorites}
-					/>
-					{data.text.launcherFavorites}
-				</label>
-				<button type="submit">{data.text.launcherSearch}</button>
-			</form>
+			{#if launcher.search || launcher.favorites}
+				<!-- The SPA's filters, as a form the page is drawn again with (no script). -->
+				<form method="get" action={data.launcherAction}>
+					{#each data.launcherKeep as [name, value] (name)}
+						<input type="hidden" {name} {value} />
+					{/each}
+					{#if launcher.search}
+						<label>
+							{data.text.launcherSearch}
+							<input type="search" name="launcher_q" value={launcher.filters.q} maxlength="200" />
+						</label>
+					{/if}
+					{#if launcher.categories.length > 0}
+						<label>
+							{data.text.launcherAllCategories}
+							<select name="launcher_category">
+								<option value="">{data.text.launcherAllCategories}</option>
+								{#each launcher.categories as category (category)}
+									<option value={category} selected={category === launcher.filters.category}
+										>{category}</option
+									>
+								{/each}
+							</select>
+						</label>
+					{/if}
+					{#if launcher.favorites}
+						<label>
+							<input
+								type="checkbox"
+								name="launcher_favorites"
+								value="1"
+								checked={launcher.filters.favorites}
+							/>
+							{data.text.launcherFavorites}
+						</label>
+					{/if}
+					<button type="submit">{data.text.launcherSearch}</button>
+				</form>
+			{/if}
 			{#if launcher.launchers.length === 0}
 				<p>{data.text.launcherNoMatches}</p>
 			{:else}

@@ -194,7 +194,6 @@ const vi = createTranslation({
 	account_operationTotpBackupCodesRegenerated: 'Đã tạo lại mã dự phòng',
 	account_operationTotpReauthenticated: 'Đã xác thực lại bằng ứng dụng xác thực',
 	account_launcherTitle: 'Ứng dụng của tôi',
-	account_launcherDescription: 'Tìm kiếm và mở các ứng dụng dành cho bạn.',
 	account_launcherLoadFailed: 'Không thể tải ứng dụng.',
 	account_launcherEmpty: 'Không có ứng dụng nào.',
 	account_launcherSearch: 'Tìm kiếm ứng dụng',
@@ -426,6 +425,8 @@ const vi = createTranslation({
 		'Các mục đánh dấu là bắt buộc luôn được chia sẻ nếu bạn cho phép. Bỏ chọn những mục tùy chọn mà bạn không muốn chia sẻ.',
 	consent_release_purpose: 'Mục đích',
 	consent_release_deferred: '(được tạo sau khi bạn cho phép)',
+	consent_release_carried_hint:
+		'{count} mục giữ nguyên câu trả lời trước đó của bạn. Ở đây chỉ hiển thị các mục cần trả lời lúc này.',
 	consent_claim_sub: 'Mã định danh tài khoản',
 	consent_claim_name: 'Họ và tên',
 	consent_claim_given_name: 'Tên',

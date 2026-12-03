@@ -99,16 +99,39 @@ export function safeParquetHeader(bytes: Uint8Array): {
   return { header, headerBytes: reader.offset };
 }
 
-export function safeParquetFooter(footer: Uint8Array): ReturnType<typeof parquetMetadata> {
+/** Validates a footer's Thrift structure without decoding it and returns the
+ * number of elements it holds (for the retained-metadata charge). */
+export function measureParquetFooter(footer: Uint8Array): number {
   if (footer.byteLength < 8) throw new Error('Invalid Parquet footer');
   const view = new DataView(footer.buffer, footer.byteOffset, footer.byteLength);
   const length = view.getUint32(footer.byteLength - 8, true);
   if (length > 256 * 1024 || length > footer.byteLength - 8)
     throw new IcebergBudgetError('Parquet footer budget exceeded');
   const cursor = new Cursor(footer.subarray(footer.byteLength - 8 - length, footer.byteLength - 8));
-  checkThrift(cursor);
+  const budget = { elements: 20_000 };
+  checkThrift(cursor, 0, budget);
   if (cursor.offset !== cursor.bytes.byteLength) throw new Error('Parquet footer trailing bytes');
+  return 20_000 - budget.elements;
+}
+
+/** Decodes a footer that measureParquetFooter has already validated. */
+export function decodeParquetFooter(footer: Uint8Array): ReturnType<typeof parquetMetadata> {
   return parquetMetadata(footer, { geoparquet: false });
+}
+
+export function safeParquetFooter(footer: Uint8Array): ReturnType<typeof parquetMetadata> {
+  measureParquetFooter(footer);
+  return decodeParquetFooter(footer);
+}
+
+/** Retained-allocation charge of a decoded footer: every Thrift element becomes
+ * at most one JS value, property slot or array entry (64 bytes, as Avro nodes
+ * are charged), and string or binary content at most doubles as UTF-16. With
+ * the 256 KiB footer and 20,000 element ceilings a file charges under 2 MiB;
+ * provider-written footers (about 10 KB, 20 columns) charge about 150 KB, a
+ * few times their measured decoded heap (3.4-4.1x the Thrift bytes). */
+export function parquetFooterRetainedBytes(footerBytes: number, elements: number): number {
+  return footerBytes * 2 + elements * 64;
 }
 
 /** Called on selected compressed column chunks before any decompressor runs. */

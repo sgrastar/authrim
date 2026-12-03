@@ -1,0 +1,409 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { safeReadResolver } from '../read-buffer.js';
+import {
+  collectNewestFirstFiles,
+  fileUpperBound,
+  NewestFirstPlan,
+  NewestFirstRows,
+  type NewestFirstFile,
+} from '../newest-first.js';
+import {
+  readSnapshotNewestFirst,
+  readSnapshotPage,
+  readSnapshotRecords,
+  type SnapshotScanCursor,
+} from '../reader.js';
+import type { LogArchiveRecord } from '../schema.js';
+import { ScheduledIcebergWriter } from '../writer.js';
+import { IcebergBudgetError } from '../types.js';
+import {
+  LOCATION,
+  pipelineMetadata,
+  MemoryCatalog,
+  MemoryJournal,
+  MemoryStore,
+  record,
+} from './fixtures.js';
+
+const DAY = 86_400_000;
+const SKEW = 600_000;
+const file = (over: Partial<NewestFirstFile>): NewestFirstFile => ({
+  manifest: 0,
+  entry: 0,
+  path: 'f',
+  recordCount: 1,
+  partitionDay: null,
+  committedAtMs: null,
+  upperBoundMs: 0,
+  ...over,
+});
+const row = (id: string, at: number) => record({ event_id: id, event_at: at });
+
+describe('fileUpperBound', () => {
+  it('takes the smaller of ingest-day end and commit time, plus skew', () => {
+    expect(fileUpperBound({ partitionDay: 10, committedAtMs: 10 * DAY + 5 }, SKEW)).toBe(
+      10 * DAY + 5 + SKEW
+    );
+    expect(fileUpperBound({ partitionDay: 10, committedAtMs: 20 * DAY }, SKEW)).toBe(
+      11 * DAY + SKEW
+    );
+  });
+  it('uses whichever bound is known and is unbounded with none', () => {
+    expect(fileUpperBound({ partitionDay: 3, committedAtMs: null }, 0)).toBe(4 * DAY);
+    expect(fileUpperBound({ partitionDay: null, committedAtMs: 7 }, 0)).toBe(7);
+    expect(fileUpperBound({ partitionDay: null, committedAtMs: null }, 0)).toBe(Infinity);
+  });
+  it('rejects an invalid skew', () => {
+    expect(() => fileUpperBound({ partitionDay: 1, committedAtMs: 1 }, -1)).toThrow();
+  });
+});
+
+describe('NewestFirstPlan', () => {
+  const files = [30, 20, 10].map((u, i) => file({ entry: i, upperBoundMs: u }));
+  it('rejects unordered input', () => {
+    expect(() => new NewestFirstPlan([files[2], files[0]])).toThrow('not ordered');
+  });
+  it('keeps a file unread (frontier) until it is marked read, even out of order', () => {
+    const plan = new NewestFirstPlan(files);
+    expect(plan.frontier).toBe(30);
+    const taken = plan.take(2);
+    expect(taken.map((t) => t.index)).toEqual([0, 1]);
+    plan.markRead(1);
+    expect(plan.frontier).toBe(30);
+    plan.markRead(0);
+    expect(plan.frontier).toBe(10);
+    plan.take(5);
+    plan.markRead(2);
+    expect(plan.frontier).toBe(-Infinity);
+    expect(plan.exhausted).toBe(true);
+  });
+  it('refuses to mark a file that was never handed out or twice', () => {
+    const plan = new NewestFirstPlan(files);
+    expect(() => plan.markRead(0)).toThrow();
+    plan.take(1);
+    plan.markRead(0);
+    expect(() => plan.markRead(0)).toThrow();
+  });
+});
+
+describe('NewestFirstRows', () => {
+  it('shows only rows above the frontier and needs more while a page is not settled', () => {
+    const rows = new NewestFirstRows();
+    rows.add([row('a', 100), row('b', 90), row('c', 50)]);
+    expect(rows.page(2, 60)).toEqual({ state: 'need_more' });
+    expect(rows.page(1, 60)).toMatchObject({ state: 'ready', hasMore: true });
+  });
+  it('treats a tie with the frontier as unsettled', () => {
+    const rows = new NewestFirstRows();
+    rows.add([row('a', 100), row('b', 80)]);
+    expect(rows.page(1, 80)).toEqual({ state: 'need_more' });
+    expect(rows.page(1, 79)).toMatchObject({ state: 'ready', hasMore: true });
+  });
+  it('is exact once nothing is unread, with hasMore only when rows remain', () => {
+    const rows = new NewestFirstRows();
+    rows.add([row('a', 3), row('b', 2)]);
+    expect(rows.page(2, -Infinity)).toMatchObject({ hasMore: false });
+    expect(rows.page(1, -Infinity)).toMatchObject({ hasMore: true });
+  });
+  it('orders ties by event id descending and de-duplicates redelivered events', () => {
+    const rows = new NewestFirstRows();
+    rows.add([row('a', 5), row('b', 5)]);
+    rows.add([row('b', 5)]);
+    const page = rows.page(5, -Infinity);
+    expect(page.state === 'ready' && page.rows.map((r) => r.event_id)).toEqual(['b', 'a']);
+  });
+  it('refuses rows of a second dataset instead of mis-ordering them', () => {
+    const rows = new NewestFirstRows();
+    rows.add([row('a', 5)]);
+    expect(() => rows.add([{ ...row('a', 5), source_dataset: 'core.audit_log' }])).toThrow(
+      'more than one dataset'
+    );
+  });
+  it('throws on the same event with different content', () => {
+    const rows = new NewestFirstRows();
+    rows.add([row('a', 5)]);
+    expect(() => rows.add([{ ...row('a', 5), action: 'other' }])).toThrow('collision');
+  });
+  it('skips rows at or after the previous page position and bounds retained rows', () => {
+    const rows = new NewestFirstRows({ at: 5, id: 'b' }, 3);
+    rows.add([row('c', 9), row('b', 5), row('a', 5), row('z', 1), row('y', 0)]);
+    const page = rows.page(5, -Infinity);
+    expect(page.state === 'ready' && page.rows.map((r) => r.event_id)).toEqual(['a', 'z', 'y']);
+    expect(() => rows.add([row('x', -1)])).toThrow(IcebergBudgetError);
+  });
+});
+
+/** A file is read once its pages stop pointing at its own manifest entry. */
+async function readWholeFile(
+  scope: Omit<Parameters<typeof readSnapshotPage>[0], 'snapshotId' | 'startPosition' | 'cursor'>,
+  snapshotId: string,
+  file: NewestFirstFile
+) {
+  const out: LogArchiveRecord[] = [];
+  let cursor: SnapshotScanCursor | undefined;
+  let startPosition: { manifest: number; entry: number; row: number } | undefined = {
+    manifest: file.manifest,
+    entry: file.entry,
+    row: 0,
+  };
+  for (;;) {
+    const page = await readSnapshotPage({ ...scope, snapshotId, cursor, startPosition });
+    startPosition = undefined;
+    out.push(...page.records);
+    const next = page.nextCursor?.position;
+    if (page.complete || !next || next.manifest !== file.manifest || next.entry !== file.entry)
+      return out;
+    cursor = page.nextCursor;
+  }
+}
+
+describe('collectNewestFirstFiles on a Pipeline table', () => {
+  afterEach(() => vi.useRealTimers());
+  async function build() {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const catalog = new MemoryCatalog();
+    catalog.metadata = pipelineMetadata(true);
+    const store = new MemoryStore();
+    const writer = new ScheduledIcebergWriter({
+      catalog,
+      store,
+      journal: new MemoryJournal(),
+      storageGeneration: 'new-generation',
+      tableLocation: LOCATION,
+    });
+    const base = 1_793_000_000_000;
+    // Rows of each batch: [id, event_at, ingested_at, commit]. 'late' arrives after newer rows.
+    const batches: [string, number, number, number][] = [
+      ['old', base - 5 * DAY, base - 5 * DAY, base - 5 * DAY],
+      ['mid', base, base, base + 1000],
+      ['late', base + 100, base + 5000, base + 6000],
+      ['new', base + 2000, base + 3000, base + 8000],
+    ];
+    for (const [id, at, ingested, commit] of batches) {
+      vi.setSystemTime(commit);
+      await writer.appendBatch({
+        batchId: id,
+        fence: 'fence-1',
+        records: [record({ event_id: id, event_at: at, ingested_at: ingested })],
+      });
+    }
+    const table = await catalog.loadTable();
+    const resolver = () =>
+      safeReadResolver({
+        store,
+        maxFiles: 128,
+        maxBytes: 32 << 20,
+        maxFileBytes: 8 << 20,
+        maxRows: 10_000,
+        deadline: Date.now() + 60_000,
+        filters: new Map(),
+      });
+    return { table, store, resolver, base };
+  }
+  const snapshotOf = (t: { metadata: { 'current-snapshot-id'?: unknown } }) =>
+    String(t.metadata['current-snapshot-id']);
+
+  it('lists data files newest ceiling first and prunes files that end before the window', async () => {
+    const { table, resolver, base } = await build();
+    const all = await collectNewestFirstFiles({
+      metadata: table.metadata,
+      snapshotId: snapshotOf(table),
+      resolver: resolver(),
+      skewMs: SKEW,
+      maxFiles: 100,
+    });
+    expect(all).toHaveLength(4);
+    expect(all.map((f) => f.upperBoundMs)).toEqual(
+      [...all.map((f) => f.upperBoundMs)].sort((a, b) => b - a)
+    );
+    expect(all[0].committedAtMs).toBe(base + 8000);
+    const windowed = await collectNewestFirstFiles({
+      metadata: table.metadata,
+      snapshotId: snapshotOf(table),
+      resolver: resolver(),
+      skewMs: SKEW,
+      eventAtFrom: base - DAY,
+      maxFiles: 100,
+    });
+    expect(windowed).toHaveLength(3);
+  });
+
+  it('refuses instead of truncating when too many files remain', async () => {
+    const { table, resolver } = await build();
+    await expect(
+      collectNewestFirstFiles({
+        metadata: table.metadata,
+        snapshotId: snapshotOf(table),
+        resolver: resolver(),
+        skewMs: SKEW,
+        maxFiles: 2,
+      })
+    ).rejects.toThrow('file budget');
+  });
+
+  it('newest-first paging over the located files equals the full scan, reading fewer files', async () => {
+    const { table, store, resolver } = await build();
+    const scope = {
+      table,
+      store,
+      tenantKey: 'tenant-test',
+      sourceDatasets: ['core.event_log'],
+      nowMs: 1_793_000_100_000,
+    };
+    const full = await readSnapshotRecords(scope);
+    const expected = [...full.records]
+      .sort((a, b) => b.event_at - a.event_at || (a.event_id < b.event_id ? 1 : -1))
+      .map((r) => r.event_id);
+    for (const limit of [1, 2, 3, 10]) {
+      const plan = new NewestFirstPlan(
+        await collectNewestFirstFiles({
+          metadata: table.metadata,
+          snapshotId: snapshotOf(table),
+          resolver: resolver(),
+          skewMs: SKEW,
+          maxFiles: 100,
+        })
+      );
+      const rows = new NewestFirstRows();
+      let opened = 0;
+      for (;;) {
+        const page = rows.page(limit, plan.frontier);
+        if (page.state === 'ready') {
+          expect(page.rows.map((r) => r.event_id)).toEqual(expected.slice(0, limit));
+          expect(page.hasMore).toBe(expected.length > limit);
+          break;
+        }
+        const [next] = plan.take(1);
+        if (!next) throw new Error('planner exhausted without a page');
+        rows.add(await readWholeFile(scope, snapshotOf(table), next.file));
+        plan.markRead(next.index);
+        opened++;
+      }
+      if (limit === 1) expect(opened).toBeLessThan(4);
+    }
+  });
+  it('readSnapshotNewestFirst pages through the snapshot like the full scan and stops early', async () => {
+    const { table, store } = await build();
+    const scope = {
+      table,
+      store,
+      tenantKey: 'tenant-test',
+      sourceDataset: 'core.event_log',
+      nowMs: 1_793_000_100_000,
+      skewMs: SKEW,
+      concurrency: 1,
+    };
+    const full = await readSnapshotRecords({ ...scope, sourceDatasets: ['core.event_log'] });
+    const expected = [...full.records]
+      .sort((a, b) => b.event_at - a.event_at || (a.event_id < b.event_id ? 1 : -1))
+      .map((r) => r.event_id);
+    for (const limit of [1, 2, 3, 10]) {
+      const seen: string[] = [];
+      let after: { at: number; id: string } | undefined;
+      let snapshotId: string | undefined;
+      for (let guard = 0; guard < 10; guard++) {
+        const page = await readSnapshotNewestFirst({ ...scope, limit, after, snapshotId });
+        snapshotId = page.snapshotId ?? undefined;
+        seen.push(...page.records.map((r) => r.event_id));
+        if (limit === 1 && !after) expect(page.filesRead).toBeLessThan(page.filesTotal);
+        if (!page.hasMore) break;
+        const last = page.records[page.records.length - 1];
+        after = { at: last.event_at, id: last.event_id };
+      }
+      expect(seen).toEqual(expected);
+    }
+  });
+  it('readSnapshotNewestFirst refuses to run out of file budget with a short page', async () => {
+    const { table, store } = await build();
+    await expect(
+      readSnapshotNewestFirst({
+        table,
+        store,
+        tenantKey: 'tenant-test',
+        sourceDataset: 'core.event_log',
+        nowMs: 1_793_000_100_000,
+        skewMs: SKEW,
+        limit: 10,
+        limits: { maxFiles: 2 },
+      })
+    ).rejects.toBeInstanceOf(IcebergBudgetError);
+  });
+  it('readSnapshotNewestFirst skips filtered-out files without re-reading later ones, and bounds rows across files', async () => {
+    const { table, store, base } = await build();
+    const scope = {
+      table,
+      store,
+      tenantKey: 'tenant-test',
+      sourceDataset: 'core.event_log',
+      nowMs: 1_793_000_100_000,
+      skewMs: SKEW,
+      limit: 10,
+    };
+    const filtered = await readSnapshotNewestFirst({
+      ...scope,
+      dataManifestsAddedFrom: base + 4000,
+    });
+    expect(filtered.records.map((r) => r.event_id)).toEqual(['new', 'late']);
+    await expect(readSnapshotNewestFirst({ ...scope, limits: { maxRows: 2 } })).rejects.toThrow(
+      'row budget'
+    );
+  });
+  it('reads every page of a file before treating it as read (newest row on a later page)', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const catalog = new MemoryCatalog();
+    catalog.metadata = pipelineMetadata(true);
+    const store = new MemoryStore();
+    const writer = new ScheduledIcebergWriter({
+      catalog,
+      store,
+      journal: new MemoryJournal(),
+      storageGeneration: 'new-generation',
+      tableLocation: LOCATION,
+    });
+    const base = 1_793_000_000_000;
+    vi.setSystemTime(base + 10_000);
+    await writer.appendBatch({
+      batchId: 'big',
+      fence: 'fence-1',
+      records: Array.from({ length: 130 }, (_, i) =>
+        record({
+          event_id: `r-${String(i).padStart(3, '0')}`,
+          event_at: base + i,
+          ingested_at: base,
+        })
+      ),
+    });
+    const table = await catalog.loadTable();
+    const scope = {
+      table,
+      store,
+      tenantKey: 'tenant-test',
+      sourceDatasets: ['core.event_log'],
+      nowMs: base + 100_000,
+    };
+    const [only] = await collectNewestFirstFiles({
+      metadata: table.metadata,
+      snapshotId: String(table.metadata['current-snapshot-id']),
+      resolver: safeReadResolver({
+        store,
+        maxFiles: 128,
+        maxBytes: 32 << 20,
+        maxFileBytes: 8 << 20,
+        maxRows: 10_000,
+        deadline: Date.now() + 60_000,
+        filters: new Map(),
+      }),
+      skewMs: SKEW,
+      maxFiles: 10,
+    });
+    const first = await readSnapshotPage({
+      ...scope,
+      snapshotId: String(table.metadata['current-snapshot-id']),
+      startPosition: { manifest: only.manifest, entry: only.entry, row: 0 },
+    });
+    // The first page alone is not the whole file, so it must not be treated as read.
+    expect(first.records.length).toBeLessThan(130);
+    const all = await readWholeFile(scope, String(table.metadata['current-snapshot-id']), only);
+    expect(all).toHaveLength(130);
+  });
+});

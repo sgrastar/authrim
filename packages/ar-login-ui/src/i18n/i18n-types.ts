@@ -756,10 +756,6 @@ type RootTranslation = {
 	 */
 	account_launcherTitle: string;
 	/**
-	 * S​e​a​r​c​h​ ​a​n​d​ ​o​p​e​n​ ​t​h​e​ ​a​p​p​l​i​c​a​t​i​o​n​s​ ​a​v​a​i​l​a​b​l​e​ ​t​o​ ​y​o​u​.
-	 */
-	account_launcherDescription: string;
-	/**
 	 * A​p​p​l​i​c​a​t​i​o​n​s​ ​c​o​u​l​d​ ​n​o​t​ ​b​e​ ​l​o​a​d​e​d​.
 	 */
 	account_launcherLoadFailed: string;
@@ -1602,6 +1598,11 @@ type RootTranslation = {
 	 * (​g​e​n​e​r​a​t​e​d​ ​a​f​t​e​r​ ​y​o​u​ ​a​l​l​o​w​)
 	 */
 	consent_release_deferred: string;
+	/**
+	 * {​c​o​u​n​t​}​ ​i​t​e​m​(​s​)​ ​k​e​e​p​ ​y​o​u​r​ ​e​a​r​l​i​e​r​ ​a​n​s​w​e​r​.​ ​O​n​l​y​ ​t​h​e​ ​i​t​e​m​s​ ​t​h​a​t​ ​n​e​e​d​ ​a​n​ ​a​n​s​w​e​r​ ​n​o​w​ ​a​r​e​ ​s​h​o​w​n​ ​h​e​r​e​.
+	 * @param {number} count
+	 */
+	consent_release_carried_hint: RequiredParams<'count'>;
 	/**
 	 * A​c​c​o​u​n​t​ ​i​d​e​n​t​i​f​i​e​r
 	 */
@@ -2900,10 +2901,6 @@ export type TranslationFunctions = {
 	 */
 	account_launcherTitle: () => LocalizedString;
 	/**
-	 * Search and open the applications available to you.
-	 */
-	account_launcherDescription: () => LocalizedString;
-	/**
 	 * Applications could not be loaded.
 	 */
 	account_launcherLoadFailed: () => LocalizedString;
@@ -3730,6 +3727,10 @@ export type TranslationFunctions = {
 	 * (generated after you allow)
 	 */
 	consent_release_deferred: () => LocalizedString;
+	/**
+	 * {count} item(s) keep your earlier answer. Only the items that need an answer now are shown here.
+	 */
+	consent_release_carried_hint: (arg: { count: number }) => LocalizedString;
 	/**
 	 * Account identifier
 	 */

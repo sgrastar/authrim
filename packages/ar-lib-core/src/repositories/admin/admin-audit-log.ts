@@ -210,12 +210,14 @@ export class AdminAuditLogRepository extends BaseRepository<AdminAuditLogEntity>
    * Search audit logs with filters
    *
    * @param filters - Filter options
-   * @param options - Pagination options
+   * @param options - Pagination options. `includeTotal: false` skips the COUNT query and returns
+   *   total/totalPages 0 with hasNext false, for callers that page by cursor and never show a
+   *   total (counting an archive read means reading its whole window).
    * @returns Paginated audit log entries
    */
   async searchAuditLogs(
     filters: AdminAuditLogFilterOptions,
-    options?: PaginationOptions
+    options?: PaginationOptions & { includeTotal?: boolean }
   ): Promise<PaginationResult<AdminAuditLogEntry>> {
     const conditions: string[] = [];
     const params: unknown[] = [];
@@ -273,9 +275,13 @@ export class AdminAuditLogRepository extends BaseRepository<AdminAuditLogEntity>
     const offset = (page - 1) * limit;
 
     // Count query
-    const countSql = `SELECT COUNT(*) as count FROM admin_audit_log ${whereClause}`;
-    const countResult = await this.adapter.queryOne<{ count: number }>(countSql, params);
-    const total = countResult?.count ?? 0;
+    const includeTotal = options?.includeTotal !== false;
+    let total = 0;
+    if (includeTotal) {
+      const countSql = `SELECT COUNT(*) as count FROM admin_audit_log ${whereClause}`;
+      const countResult = await this.adapter.queryOne<{ count: number }>(countSql, params);
+      total = countResult?.count ?? 0;
+    }
 
     // Data query (always order by created_at DESC for audit logs)
     const qualifiedWhereClause = whereClause

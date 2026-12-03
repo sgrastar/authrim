@@ -63,6 +63,66 @@ export function releaseItemLabel(
  * An attribute is called what the consent screen called it when the record kept that (`labels`);
  * an older record shows the attribute's name.
  */
+/**
+ * The friendly names of attributes commonly sent by their OID (standard LDAP, eduPerson, SCHAC,
+ * and the Japanese and Korean academic federations' own), for a record that kept no label.
+ */
+const WELL_KNOWN_ATTRIBUTE_NAMES: Readonly<Record<string, string>> = {
+	'urn:oid:0.9.2342.19200300.100.1.1': 'uid',
+	'urn:oid:0.9.2342.19200300.100.1.3': 'mail',
+	'urn:oid:2.5.4.3': 'cn',
+	'urn:oid:2.5.4.4': 'sn',
+	'urn:oid:2.5.4.10': 'o',
+	'urn:oid:2.5.4.11': 'ou',
+	'urn:oid:2.5.4.12': 'title',
+	'urn:oid:2.5.4.20': 'telephoneNumber',
+	'urn:oid:2.5.4.42': 'givenName',
+	'urn:oid:2.16.840.1.113730.3.1.39': 'preferredLanguage',
+	'urn:oid:2.16.840.1.113730.3.1.241': 'displayName',
+	'urn:oid:1.3.6.1.4.1.5923.1.1.1.1': 'eduPersonAffiliation',
+	'urn:oid:1.3.6.1.4.1.5923.1.1.1.2': 'eduPersonNickname',
+	'urn:oid:1.3.6.1.4.1.5923.1.1.1.3': 'eduPersonOrgDN',
+	'urn:oid:1.3.6.1.4.1.5923.1.1.1.4': 'eduPersonOrgUnitDN',
+	'urn:oid:1.3.6.1.4.1.5923.1.1.1.5': 'eduPersonPrimaryAffiliation',
+	'urn:oid:1.3.6.1.4.1.5923.1.1.1.6': 'eduPersonPrincipalName',
+	'urn:oid:1.3.6.1.4.1.5923.1.1.1.7': 'eduPersonEntitlement',
+	'urn:oid:1.3.6.1.4.1.5923.1.1.1.8': 'eduPersonPrimaryOrgUnitDN',
+	'urn:oid:1.3.6.1.4.1.5923.1.1.1.9': 'eduPersonScopedAffiliation',
+	'urn:oid:1.3.6.1.4.1.5923.1.1.1.10': 'eduPersonTargetedID',
+	'urn:oid:1.3.6.1.4.1.5923.1.1.1.11': 'eduPersonAssurance',
+	'urn:oid:1.3.6.1.4.1.5923.1.1.1.12': 'eduPersonPrincipalNamePrior',
+	'urn:oid:1.3.6.1.4.1.5923.1.1.1.13': 'eduPersonUniqueId',
+	'urn:oid:1.3.6.1.4.1.5923.1.1.1.16': 'eduPersonOrcid',
+	'urn:oid:1.3.6.1.4.1.5923.1.5.1.1': 'isMemberOf',
+	'urn:oid:1.3.6.1.4.1.25178.1.2.9': 'schacHomeOrganization',
+	'urn:oid:1.3.6.1.4.1.25178.1.2.10': 'schacHomeOrganizationType',
+	'urn:oid:1.3.6.1.4.1.25178.1.2.14': 'schacPersonalUniqueCode',
+	'urn:oid:1.3.6.1.4.1.25178.1.2.15': 'schacPersonalUniqueID',
+	'urn:oid:1.3.6.1.4.1.32264.1.1.1': 'jaSn',
+	'urn:oid:1.3.6.1.4.1.32264.1.1.2': 'jaGivenName',
+	'urn:oid:1.3.6.1.4.1.32264.1.1.3': 'jaDisplayName',
+	'urn:oid:1.3.6.1.4.1.32264.1.1.4': 'jaOrganizationName',
+	'urn:oid:1.3.6.1.4.1.32264.1.1.5': 'jaOrganizationalUnitName',
+	'urn:oid:1.3.6.1.4.1.32264.1.1.6': 'gakuninScopedPersonalUniqueCode',
+	'urn:oid:1.3.6.1.4.1.14305.1.10.1.1.16': 'koResearcherNumber',
+	'urn:oid:1.3.6.1.4.1.14305.1.10.1.1.39': 'koHomePostalAddress',
+	'urn:oid:1.3.6.1.4.1.14305.1.10.1.4.3': 'koCommonName',
+	'urn:oid:1.3.6.1.4.1.14305.1.10.1.4.4': 'koSurname',
+	'urn:oid:1.3.6.1.4.1.14305.1.10.1.4.10': 'koOrganizationName',
+	'urn:oid:1.3.6.1.4.1.14305.1.10.1.4.11': 'koOrganizationUnitName',
+	'urn:oid:1.3.6.1.4.1.14305.1.10.1.4.12': 'koOrganizationCode',
+	'urn:oid:1.3.6.1.4.1.14305.1.10.1.4.16': 'koPostalAddress',
+	'urn:oid:1.3.6.1.4.1.14305.1.10.1.4.22': 'koGivenName',
+	'urn:oid:2.16.756.1.2.5.1.1.1': 'swissEduPersonUniqueID',
+	'urn:oid:2.16.756.1.2.5.1.1.4': 'swissEduPersonHomeOrganization',
+	'urn:oid:2.16.756.1.2.5.1.1.5': 'swissEduPersonHomeOrganizationType'
+};
+
+/** An attribute's friendly name when its name is a well-known OID; else the name itself. */
+export function wellKnownAttributeName(name: string): string {
+	return Object.hasOwn(WELL_KNOWN_ATTRIBUTE_NAMES, name) ? WELL_KNOWN_ATTRIBUTE_NAMES[name] : name;
+}
+
 export function recordedReleaseItemLabel(
 	LL: TranslationFunctions,
 	name: string,
@@ -76,7 +136,9 @@ export function recordedReleaseItemLabel(
 			}
 			if (Array.isArray(key) && key[0] === 'attribute' && typeof key[1] === 'string') {
 				const label = labels?.[name];
-				return typeof label === 'string' && label.trim().length > 0 ? label : key[1];
+				return typeof label === 'string' && label.trim().length > 0
+					? label
+					: wellKnownAttributeName(key[1]);
 			}
 		} catch {
 			// Not a key: shown as it is.

@@ -571,6 +571,107 @@ function buildSolids(boxes) {
   return g;
 }
 
+/**
+ * The city beyond the city: plain blocks out to the horizon, no windows, no street furniture.
+ * They are raised by the ring of light that crosses the sheet when the lights come on, and they
+ * leave the avenue the flight takes clear.
+ */
+const FAR_FROM = 106;
+const FAR_TO = 440;
+function planFar(small) {
+  const rand = rng(20261204);
+  const step = small ? 15 : 10.5;
+  const out = [];
+  for (let r = FAR_FROM; r < FAR_TO; r += step) {
+    const around = Math.floor((Math.PI * 2 * r) / step);
+    for (let i = 0; i < around; i++) {
+      const a = ((i + rand() * 0.8) / around) * Math.PI * 2;
+      const rr = r + (rand() - 0.5) * step * 0.5;
+      const x = Math.cos(a) * rr;
+      const z = Math.sin(a) * rr;
+      if (Math.abs(x) < 16) continue;
+      // Districts: some stretches stand tall, some are left low and some are empty.
+      const mood = 0.5 + 0.5 * Math.sin(a * 3 + rr * 0.021) * Math.sin(a * 2 - rr * 0.013);
+      // Thin out towards the horizon and, more gently, towards the model's edge.
+      const t = (rr - FAR_FROM) / (FAR_TO - FAR_FROM);
+      const edge = Math.min(1, (rr - FAR_FROM) / 40);
+      if (rand() > (0.24 + 0.5 * mood) * (0.55 + 0.45 * edge) * (1 - 0.35 * t)) continue;
+      const w = 3.5 + rand() * 4.5;
+      const d = 3.5 + rand() * 4.5;
+      // Nothing stands in the river, nor on the avenue the flight takes.
+      if (Math.abs(x - RIVER_X) < BLOCK / 2 + w / 2 + 1.5 || Math.abs(x) < 10 + w / 2) continue;
+      // Mostly low; now and then a mid-rise, so the skyline is not a flat line.
+      const rise = rand() < 0.07 + 0.06 * mood ? 6 + rand() * 12 : 0;
+      const h = (3.5 + rand() * 6 + mood * mood * rand() * 6 + rise) * (0.55 + 0.45 * edge);
+      out.push({ x, z, w, d, h, r: rr });
+    }
+  }
+  return out;
+}
+
+function buildFar(blocks) {
+  const pos = [];
+  const nor = [];
+  const rad = [];
+  const mid = [];
+  const water = [];
+  let cx = 0;
+  let cz = 0;
+  let wet = 0;
+  const quad = (a, b, c, d, n, r) => {
+    for (const p of [a, b, c, a, c, d]) {
+      pos.push(p[0], p[1], p[2]);
+      nor.push(n[0], n[1], n[2]);
+      rad.push(r);
+      mid.push(cx, cz);
+      water.push(wet);
+    }
+  };
+  // The river goes on past the model: the same width, in pieces, so the light can run along it.
+  wet = 1;
+  const riverEnd = EDGE + PITCH * 2.5;
+  for (const side of [-1, 1]) {
+    for (let z = riverEnd; z < FAR_TO + 40; z += 20) {
+      const za = side * (z - 0.5);
+      const zb = side * (z + 20.5);
+      const z0 = Math.min(za, zb);
+      const z1 = Math.max(za, zb);
+      cx = RIVER_X;
+      cz = (z0 + z1) / 2;
+      quad(
+        [RIVER_X - BLOCK / 2, 0.05, z0],
+        [RIVER_X - BLOCK / 2, 0.05, z1],
+        [RIVER_X + BLOCK / 2, 0.05, z1],
+        [RIVER_X + BLOCK / 2, 0.05, z0],
+        [0, 1, 0],
+        Math.abs(cz)
+      );
+    }
+  }
+  wet = 0;
+  for (const b of blocks) {
+    cx = b.x;
+    cz = b.z;
+    const x0 = b.x - b.w / 2;
+    const x1 = b.x + b.w / 2;
+    const z0 = b.z - b.d / 2;
+    const z1 = b.z + b.d / 2;
+    const y1 = b.h;
+    quad([x0, y1, z0], [x0, y1, z1], [x1, y1, z1], [x1, y1, z0], [0, 1, 0], b.r);
+    quad([x0, 0, z1], [x1, 0, z1], [x1, y1, z1], [x0, y1, z1], [0, 0, 1], b.r);
+    quad([x1, 0, z0], [x0, 0, z0], [x0, y1, z0], [x1, y1, z0], [0, 0, -1], b.r);
+    quad([x1, 0, z1], [x1, 0, z0], [x1, y1, z0], [x1, y1, z1], [1, 0, 0], b.r);
+    quad([x0, 0, z0], [x0, 0, z1], [x0, y1, z1], [x0, y1, z0], [-1, 0, 0], b.r);
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  g.setAttribute('normal', new THREE.Float32BufferAttribute(nor, 3));
+  g.setAttribute('aRadius', new THREE.Float32BufferAttribute(rad, 1));
+  g.setAttribute('aMid', new THREE.Float32BufferAttribute(mid, 2));
+  g.setAttribute('aWater', new THREE.Float32BufferAttribute(water, 1));
+  return g;
+}
+
 function buildLines(plan, detail) {
   const pos = [];
   const along = [];
@@ -733,7 +834,9 @@ function buildLines(plan, detail) {
     seg([v, 0, -ext], [v, 0, ext], ap, 2);
     seg([-ext, 0, v], [ext, 0, v], ap, 2);
   }
-  for (const r of [34, 68, 104]) ring(0, 0, r, 0.01, 120, 0.05 + r / 400, 0.55, 3);
+  // The outermost ring is only a hint now: the city goes on past it.
+  for (const r of [34, 68]) ring(0, 0, r, 0.01, 120, 0.05 + r / 400, 0.55, 3);
+  ring(0, 0, 104, 0.01, 120, 0.02, 0.2, 3);
   for (let v = -ext; v <= ext; v += PITCH) {
     seg([v, 0.01, -1.4], [v, 0.01, 1.4], clamp01(Math.abs(v) / ext) * 0.7, 3);
     seg([-1.4, 0.01, v], [1.4, 0.01, v], clamp01(Math.abs(v) / ext) * 0.7, 3);
@@ -1414,6 +1517,127 @@ export function createCity(canvas, options = {}) {
   );
   add(new THREE.Mesh(groundGeo, groundMat));
 
+  // The city beyond: its own, much longer fog, so the far blocks fade into the haze instead of
+  // vanishing at the edge of the model. Each block grows as the ring of light reaches it.
+  const farReach = { uReveal: { value: -1 } };
+  const farMat = new THREE.ShaderMaterial({
+    uniforms: {
+      uFogColor: fog.uFogColor,
+      ...lit,
+      ...day,
+      ...wave,
+      ...cloud,
+      ...time,
+      ...farReach,
+      uRoof: { value: COLORS.roof },
+      uWallLit: { value: COLORS.wallLit },
+      uWallDark: { value: COLORS.wallDark },
+      uEdge: { value: COLORS.lineHot },
+      uWarm: { value: COLORS.lamp },
+      uSun: { value: SUN },
+      uGlass: { value: COLORS.glass },
+      uLamp: { value: COLORS.lamp },
+      uLampHot: { value: COLORS.lampHot },
+      uWater: { value: COLORS.water },
+    },
+    vertexShader: `
+      attribute float aRadius;
+      attribute float aWater;
+      attribute vec2 aMid;
+      uniform float uReveal;
+      varying vec3 vWorld;
+      varying vec3 vNormal;
+      varying float vShown;
+      varying float vY;
+      varying float vWater;
+      varying vec2 vMid;
+      void main() {
+        float grow = smoothstep(0.0, 1.0, clamp((uReveal - aRadius) / 70.0, 0.0, 1.0));
+        // Blocks near the eye sink, so none stands between the camera and the city.
+        float clear = smoothstep(170.0, 340.0, distance(cameraPosition.xz, aMid));
+        vec3 p = position;
+        p.y *= mix(grow * clear, 1.0, aWater);
+        // The river lies on the ground: it does not sink near the eye, it only appears with the light.
+        vShown = mix(grow * clear, grow, aWater);
+        vWater = aWater;
+        vMid = aMid;
+        vY = position.y;
+        vWorld = p;
+        vNormal = normal;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(p, 1.0);
+      }
+    `,
+    fragmentShader: `
+      uniform vec3 uFogColor;
+      uniform vec3 uRoof;
+      uniform vec3 uWallLit;
+      uniform vec3 uWallDark;
+      uniform vec3 uEdge;
+      uniform vec3 uWarm;
+      uniform vec3 uSun;
+      uniform vec3 uGlass;
+      uniform vec3 uLamp;
+      uniform vec3 uLampHot;
+      uniform vec3 uWater;
+      uniform float uTime;
+      uniform float uLights;
+      uniform float uDay;
+      uniform float uWave;
+      ${CLOUD_GLSL}
+      varying vec3 vWorld;
+      varying vec3 vNormal;
+      varying float vShown;
+      varying float vY;
+      varying float vWater;
+      varying vec2 vMid;
+      void main() {
+        // A block that has not risen, or has sunk, leaves nothing behind on the ground.
+        if (vShown < 0.02) discard;
+        vec3 n = normalize(vNormal);
+        float up = step(0.5, n.y);
+        float key = max(dot(n, uSun), 0.0);
+        vec3 color = mix(mix(uWallDark, uWallLit, key), uRoof, up);
+        color *= mix(mix(0.55, 0.84, uDay), 1.0, smoothstep(0.0, 9.0, vWorld.y));
+        // The same windows as the city's own: floors of 1.75, a bay about 2.3 wide, the same panes,
+        // the same lamps, and whole floors that go dark together.
+        float along = abs(n.x) > 0.5 ? vWorld.z : vWorld.x;
+        vec2 wc = vec2(along / 2.3, vY / 1.75);
+        vec2 wi = floor(wc);
+        vec2 wf = fract(wc);
+        float pane = (1.0 - up) * step(0.23, wf.x) * step(wf.x, 0.77) * step(0.36, wf.y) * step(wf.y, 0.78);
+        float wall = dot(floor(vMid), vec2(0.173, 0.291)) + (abs(n.x) > 0.5 ? n.x * 3.7 : n.z * 5.3);
+        float hFloor = fract(sin(dot(vec2(wi.y, wall), vec2(12.9898, 78.233))) * 43758.5453);
+        float hCell = fract(sin(dot(wi, vec2(39.346, 11.135)) + wall * 2.17) * 24634.6345);
+        float hLamp = fract(hCell * 7.31 + 0.37);
+        float dark = step(hFloor, 0.26) + step(hCell, 0.48) > 0.5 ? 1.0 : 0.0;
+        // As dim as the model's own outer streets at the seam, and dimmer from there.
+        float far = mix(0.32, 0.1, smoothstep(106.0, 360.0, length(vWorld.xz)));
+        float on = smoothstep(0.0, 0.07, uLights * 1.32 - (0.92 + hLamp * 0.3)) * (1.0 - dark) * far;
+        vec3 glow = mix(uLamp, uLampHot, fract(hLamp * 5.3)) * (0.38 + 0.72 * fract(hLamp * 3.17));
+        float soft = smoothstep(0.23, 0.33, wf.x) * (1.0 - smoothstep(0.67, 0.77, wf.x)) * smoothstep(0.36, 0.46, wf.y) * (1.0 - smoothstep(0.68, 0.78, wf.y));
+        vec3 paneColor = mix(uGlass, glow, on * mix(0.55, 1.0, soft) * mix(1.0, 0.5, uDay));
+        color = mix(color, paneColor, pane);
+        if (vWater > 0.5) {
+          // The same water as the model's river, its banks lit by the lamps, dimmer with distance.
+          float ripple = sin(vWorld.z * 0.5 + sin(vWorld.x * 0.8 + uTime * 0.35) * 1.3 + uTime * 0.6);
+          float bank = smoothstep(2.0, 6.6, abs(vWorld.x - (${RIVER_X.toFixed(2)})));
+          color = uWater * (1.0 + mix(0.07, 0.025, uDay) * ripple);
+          color += uWarm * uLights * 0.16 * (1.0 - uDay) * bank * (0.45 + 0.55 * smoothstep(0.2, 1.0, ripple)) * far * 3.0;
+          color += vec3(0.07) * uDay * smoothstep(0.7, 1.0, ripple);
+        }
+        color *= cloudShade(vWorld, uDay);
+        float ring = uWave < 0.0 ? 0.0 : exp(-pow((length(vWorld.xz) - uWave) / 7.0, 2.0));
+        color = mix(color + uEdge * ring * 0.24, mix(color, uEdge, ring * 0.12), uDay);
+        float haze = (0.7 + 0.22 * smoothstep(106.0, 400.0, length(vWorld.xz))) * mix(1.0, 0.6, vWater);
+        gl_FragColor = vec4(mix(color, uFogColor, haze), 1.0);
+      }
+    `,
+    polygonOffset: true,
+    polygonOffsetFactor: 1.2,
+    polygonOffsetUnits: 1.2,
+  });
+  add(new THREE.Mesh(buildFar(planFar(small)), farMat));
+
   // Shadows: one flat layer, each pixel darkened once however many shadows cross it (stencil).
   const shadowMat = new THREE.ShaderMaterial({
     uniforms: { ...fog, ...rise, ...lit, ...day, uDir: { value: SHADOW } },
@@ -1893,6 +2117,7 @@ export function createCity(canvas, options = {}) {
   // The ring that crosses the city once when the last light is on (-1: not running).
   let waveAt = -1;
   let waved = false;
+  let farAt = -1;
   // The way out: a slow turn down onto the avenue, then along it, faster and faster, into the light.
   // The way out is flown: a turn onto the avenue's line, a glide down to it, and on along it without stopping.
   const APPROACH = 8.6;
@@ -1947,12 +2172,20 @@ export function createCity(canvas, options = {}) {
       waved = true;
       waveAt = 0;
     }
-    if (now.lights < 0.2) waved = false;
+    if (now.lights < 0.2) {
+      waved = false;
+      waveAt = -1;
+      farAt = -1;
+    }
+    if (reduced && now.lights > 0.96) farAt = FAR_TO + 80;
     if (waveAt >= 0) {
       waveAt += dt * 64;
-      if (waveAt > 200) waveAt = -1;
+      farAt = waveAt;
+      if (waveAt > FAR_TO + 80) waveAt = -1;
     }
     wave.uWave.value = waveAt;
+    // The far blocks stay up once the light has passed them.
+    farReach.uReveal.value = farAt;
     cloud.uCloudTime.value = reduced ? 0 : clock;
     if (!drag) {
       angle += spin * dt;

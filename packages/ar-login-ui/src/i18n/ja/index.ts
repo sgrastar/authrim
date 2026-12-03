@@ -195,7 +195,6 @@ const ja = {
 	account_operationTotpBackupCodesRegenerated: 'バックアップコードを再生成',
 	account_operationTotpReauthenticated: '認証アプリで再認証',
 	account_launcherTitle: 'マイアプリ',
-	account_launcherDescription: '利用できるアプリを検索して開きます。',
 	account_launcherLoadFailed: 'アプリを読み込めませんでした。',
 	account_launcherEmpty: '利用できるアプリはありません。',
 	account_launcherSearch: 'アプリを検索',
@@ -438,6 +437,8 @@ const ja = {
 		'「必須」の項目は、許可すると必ず提供されます。任意の項目は、提供したくないものはチェックを外してください。',
 	consent_release_purpose: '利用目的',
 	consent_release_deferred: '（同意後に生成）',
+	consent_release_carried_hint:
+		'以前の回答を引き継ぐ項目は {count} 件です。ここには、あらためて回答が必要な項目だけを表示しています。',
 	consent_claim_sub: 'アカウント識別子',
 	consent_claim_name: '氏名',
 	consent_claim_given_name: '名',

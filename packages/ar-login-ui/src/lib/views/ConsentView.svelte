@@ -439,6 +439,18 @@
 					<p class="text-xs mb-3" style="color: var(--text-secondary);">
 						{$LL.consent_release_hint()}
 					</p>
+					{#if release.carried_over}
+						<!-- Only the items not answered before are listed: the earlier answers stand. -->
+						<p
+							class="text-xs mb-3"
+							style="color: var(--text-secondary);"
+							data-testid="release-carried-over"
+						>
+							{$LL.consent_release_carried_hint({
+								count: release.carried_over.approved + release.carried_over.declined
+							})}
+						</p>
+					{/if}
 					<!-- One line per item: the box, the label, the badge, then the value. A required item
 					     is ticked and cannot be unticked: approving releases it. -->
 					<ul class="release-list">

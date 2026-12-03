@@ -1404,12 +1404,14 @@ export async function adminAuditLogListHandler(c: Context<{ Bindings: Env }>) {
 
     const whereClause = `WHERE ${conditions.join(' AND ')}`;
 
-    // Get total count
-    const countQuery = `SELECT COUNT(*) as total FROM ${tableName} ${whereClause}`;
-    const countResult = await context.adapter.queryOne<{ total: number }>(countQuery, params);
-
-    const total = countResult?.total || 0;
-    const totalPages = Math.ceil(total / limit);
+    // An archive listing is paged by cursor and shows no total, and counting it would read the
+    // whole window, so the count waits until a response without a cursor needs it.
+    const countTotal = async () => {
+      const countQuery = `SELECT COUNT(*) as total FROM ${tableName} ${whereClause}`;
+      const countResult = await context.adapter.queryOne<{ total: number }>(countQuery, params);
+      return countResult?.total || 0;
+    };
+    const total = context.archiveRead ? 0 : await countTotal();
 
     // Get audit log entries
     let entries: Array<Record<string, unknown>> = [];
@@ -1556,13 +1558,14 @@ export async function adminAuditLogListHandler(c: Context<{ Bindings: Env }>) {
         pagination: archivePage,
         coverage: context.archiveRead?.coverage(),
       });
+    const shownTotal = context.archiveRead ? await countTotal() : total;
     return c.json({
       entries,
       pagination: {
         page,
         limit,
-        total,
-        totalPages,
+        total: shownTotal,
+        totalPages: Math.ceil(shownTotal / limit),
       },
     });
   } catch (error) {

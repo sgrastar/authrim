@@ -68,6 +68,17 @@ export interface SamlReleaseConsentChallengeMetadata {
     presentation_key: string;
     /** The withdrawal generation the decision is made under. */
     consent_generation: number;
+    /**
+     * Item keys the person answered before and are not asked again: the screen shows the other
+     * items only, and the decision is written with these carried over (see
+     * `carriedReleaseAnswers`). Absent: every item is asked.
+     */
+    carried?: {
+      approved: string[];
+      declined: string[];
+      /** The revision of the record the answers come from: the decision is written only under it. */
+      revision: number;
+    };
   };
 }
 
@@ -79,6 +90,11 @@ export interface SamlReleaseConsentDecision {
   declined_items: string[];
   /** The revision of the record the answer was written as (none when no release was asked). */
   decision_revision?: number;
+  /**
+   * The answer could not be kept (the record it carried answers from changed meanwhile): the
+   * request is refused and nothing is written for it; the person starts again.
+   */
+  superseded?: true;
   decided_at: number;
 }
 
@@ -117,6 +133,38 @@ function readItems(value: unknown): SamlReleaseItem[] | null {
   return items;
 }
 
+/**
+ * The carried answers, each a list of distinct item keys, approved and declined apart. Null when
+ * malformed; undefined when absent.
+ */
+function readCarried(
+  value: unknown,
+  items: readonly SamlReleaseItem[]
+): { approved: string[]; declined: string[]; revision: number } | null | undefined {
+  if (value === undefined) return undefined;
+  if (!isRecord(value) || !Number.isSafeInteger(value.revision) || (value.revision as number) < 1) {
+    return null;
+  }
+  const byKey = new Map(items.map((item) => [item.key, item]));
+  const seen = new Set<string>();
+  const readKeys = (list: unknown, declined: boolean): string[] | null => {
+    if (!Array.isArray(list) || list.length > items.length) return null;
+    const keys: string[] = [];
+    for (const key of list as unknown[]) {
+      if (typeof key !== 'string') return null;
+      const item = byKey.get(key);
+      if (!item || seen.has(key) || (declined && item.required)) return null;
+      seen.add(key);
+      keys.push(key);
+    }
+    return keys;
+  };
+  const approved = readKeys(value.approved, false);
+  const declined = readKeys(value.declined, true);
+  if (!approved || !declined) return null;
+  return { approved, declined, revision: value.revision as number };
+}
+
 /** Read a SAML consent challenge's metadata strictly (null when it is not one, or malformed). */
 export function readSamlReleaseConsentChallenge(
   metadata: unknown
@@ -153,6 +201,8 @@ export function readSamlReleaseConsentChallenge(
     ) {
       return null;
     }
+    const carried = readCarried(source.carried, items);
+    if (carried === null) return null;
     release = {
       items,
       show_values: source.show_values,
@@ -160,6 +210,7 @@ export function readSamlReleaseConsentChallenge(
       purpose_statement_id: source.purpose_statement_id,
       presentation_key: source.presentation_key,
       consent_generation: source.consent_generation as number,
+      ...(carried ? { carried } : {}),
     };
   }
   return {
@@ -195,6 +246,7 @@ export function readSamlReleaseConsentDecision(value: unknown): SamlReleaseConse
     ...(value.decision_revision !== undefined
       ? { decision_revision: value.decision_revision as number }
       : {}),
+    ...(value.superseded === true ? { superseded: true } : {}),
     decided_at: value.decided_at as number,
   };
 }

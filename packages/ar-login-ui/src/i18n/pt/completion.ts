@@ -86,6 +86,8 @@ const completion = {
 		'Os itens marcados como obrigatórios são sempre compartilhados se você permitir. Desmarque os itens opcionais que você não quer compartilhar.',
 	consent_release_purpose: 'Finalidade',
 	consent_release_deferred: '(gerado após a sua permissão)',
+	consent_release_carried_hint:
+		'{count} itens mantêm a sua resposta anterior. Aqui são mostrados apenas os itens que precisam de resposta agora.',
 	consent_claim_sub: 'Identificador da conta',
 	consent_claim_name: 'Nome completo',
 	consent_claim_given_name: 'Nome',

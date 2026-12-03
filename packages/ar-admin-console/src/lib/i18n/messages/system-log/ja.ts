@@ -22,6 +22,9 @@ export const jaSystemLog = {
 	'slog.empty': 'この期間のシステムの記録はありません',
 	'slog.more': 'さらに読み込む',
 	'slog.moreFailed': '続きを読み込めませんでした。もう一度お試しください。',
+	'slog.moreExpired':
+		'この一覧は有効期限が切れたため、続きを読み込めません。最初から読み込み直してください。',
+	'slog.reload': '読み込み直す',
 	'slog.row.open': '{name} の記録を開く',
 	'slog.noAccess': 'システムログを見る権限がありません',
 	'slog.loadFailed': 'システムログを読み込めませんでした',

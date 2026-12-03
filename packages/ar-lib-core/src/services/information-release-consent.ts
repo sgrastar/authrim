@@ -361,6 +361,39 @@ export function reusableReleaseApproval(
   return candidates.filter((item) => approved.has(item.name)).map((item) => item.name);
 }
 
+/** Earlier answers that still hold, so the screen asks only for the rest. */
+export interface CarriedReleaseAnswers {
+  /** Today's candidates the person approved before. */
+  approved: string[];
+  /** Today's optional candidates the person declined before (a required one is asked again). */
+  declined: string[];
+}
+
+/**
+ * The person's earlier answers that still hold for today's candidates, when the earlier decision
+ * as a whole no longer answers them (an item was added, or became required): the screen then asks
+ * only for what is unanswered, and the new decision is written with these carried over. Nothing
+ * is carried for a service asking every time, from a decision not made by the person, or when no
+ * candidate was answered before. The caller does not carry from a refusal.
+ */
+export function carriedReleaseAnswers(
+  setting: InformationReleaseConsentSetting,
+  record: ReleaseConsentRecord | null,
+  candidates: readonly ReleaseCandidate[]
+): CarriedReleaseAnswers | null {
+  if (!record || setting.ask === 'every_time' || record.basis !== 'user') return null;
+  const approved = new Set(record.approved);
+  const declined = new Set(record.declined);
+  const carried: CarriedReleaseAnswers = { approved: [], declined: [] };
+  for (const candidate of candidates) {
+    if (approved.has(candidate.name)) carried.approved.push(candidate.name);
+    else if (!candidate.required && declined.has(candidate.name)) {
+      carried.declined.push(candidate.name);
+    }
+  }
+  return carried.approved.length + carried.declined.length > 0 ? carried : null;
+}
+
 /** The approval a grant carries, read from its claim or stored state (null when it has none). */
 export function readReleaseApproval(value: unknown): string[] | null {
   if (!Array.isArray(value)) return null;

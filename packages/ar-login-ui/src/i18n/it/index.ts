@@ -194,7 +194,6 @@ const it = createTranslation({
 	account_operationTotpBackupCodesRegenerated: 'Codici di recupero rigenerati',
 	account_operationTotpReauthenticated: 'Riautenticazione tramite app di autenticazione',
 	account_launcherTitle: 'Le mie applicazioni',
-	account_launcherDescription: 'Cerca e apri le applicazioni disponibili.',
 	account_launcherLoadFailed: 'Impossibile caricare le applicazioni.',
 	account_launcherEmpty: 'Non ci sono applicazioni disponibili.',
 	account_launcherSearch: 'Cerca applicazioni',
@@ -424,6 +423,8 @@ const it = createTranslation({
 		'Le voci contrassegnate come obbligatorie vengono sempre condivise se consenti. Deseleziona le voci facoltative che non vuoi condividere.',
 	consent_release_purpose: 'Finalità',
 	consent_release_deferred: '(generato dopo il consenso)',
+	consent_release_carried_hint:
+		'{count} elementi mantengono la risposta precedente. Qui sono mostrati solo gli elementi che richiedono una risposta ora.',
 	consent_claim_sub: 'Identificativo dell’account',
 	consent_claim_name: 'Nome completo',
 	consent_claim_given_name: 'Nome',
