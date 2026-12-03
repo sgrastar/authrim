@@ -21,6 +21,8 @@ export const enUserAudit: Record<keyof typeof jaUserAudit, string> = {
 	'uaud.empty': 'No events in this period',
 	'uaud.more': 'Load more',
 	'uaud.moreFailed': 'Could not load more. Try again.',
+	'uaud.moreExpired': 'This list has expired and cannot continue. Reload it from the top.',
+	'uaud.reload': 'Reload',
 	'uaud.row.open': 'Open the event {name}',
 	'uaud.user.open': 'Open user {id}',
 	'uaud.noAccess': 'You do not have access to the audit logs',

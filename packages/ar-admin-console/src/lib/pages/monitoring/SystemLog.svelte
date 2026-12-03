@@ -81,6 +81,8 @@
 	let phase = $state<'loading' | 'ready' | 'forbidden' | 'failed' | 'incomplete'>('loading');
 	let loadingMore = $state(false);
 	let moreFailed = $state(false);
+	/** The pinned snapshot is gone (410 `cursor_expired`): the list must start again. */
+	let moreExpired = $state(false);
 	let selectedId = $state<string | null>(null);
 	const selected = $derived(rows.find((row) => row.id === selectedId) ?? null);
 	const filtered = $derived(range.preset !== '7d' || !!source || !!severity || !!eventType);
@@ -120,6 +122,7 @@
 		}
 		loadingMore = false;
 		moreFailed = false;
+		moreExpired = false;
 		if (isReversed(range) || !eventTypeValid) {
 			// The field says the period is the wrong way round, or the event name is not one the
 			// API would accept; nothing is listed for it, and nothing of the previous list (its
@@ -159,6 +162,7 @@
 		const mine = generation;
 		loadingMore = true;
 		moreFailed = false;
+		moreExpired = false;
 		try {
 			const page = await client.list(query(next));
 			if (mine !== generation) return;
@@ -167,8 +171,11 @@
 			next = page.next;
 			mayLag = mayLag || page.mayLag;
 			hotOnly = hotOnly || page.hotOnly;
-		} catch {
-			if (mine === generation) moreFailed = true;
+		} catch (error) {
+			if (mine === generation) {
+				if (error instanceof ApiError && error.code === 'cursor_expired') moreExpired = true;
+				else moreFailed = true;
+			}
 		} finally {
 			if (mine === generation) loadingMore = false;
 		}
@@ -320,12 +327,15 @@
 						<EmptyState icon="file" title={t('slog.empty')} />
 					{/snippet}
 				</DataTable>
-				{#if next || moreFailed}
+				{#if next || moreFailed || moreExpired}
 					<div class="more">
-						{#if moreFailed}
+						{#if moreExpired}
+							<Callout tone="warning" live>{t('slog.moreExpired')}</Callout>
+							<Button size="sm" onclick={load}>{t('slog.reload')}</Button>
+						{:else if moreFailed}
 							<Callout tone="danger" live>{t('slog.moreFailed')}</Callout>
 						{/if}
-						{#if next}
+						{#if next && !moreExpired}
 							<Button size="sm" loading={loadingMore} onclick={loadMore}>{t('slog.more')}</Button>
 						{/if}
 					</div>

@@ -29,6 +29,9 @@ export const deAdminAudit: Record<keyof typeof jaAdminAudit, string> = {
 	'aud.incomplete.body': 'Wählen Sie einen kürzeren Zeitraum. Bitte versuchen Sie es erneut.',
 	'aud.moreFailed':
 		'Die nächsten Einträge konnten nicht geladen werden. Bitte versuchen Sie es erneut.',
+	'aud.moreExpired':
+		'Diese Liste ist abgelaufen und kann nicht fortgesetzt werden. Laden Sie sie von Anfang an neu.',
+	'aud.reload': 'Neu laden',
 	'aud.actor.machine': 'Maschine',
 	'aud.actor.agent': 'Agent',
 	'aud.actor.unrecorded': 'Art nicht erfasst',

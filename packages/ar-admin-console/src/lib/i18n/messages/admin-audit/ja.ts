@@ -27,6 +27,9 @@ export const jaAdminAudit = {
 	'aud.incomplete.title': '記録をすべて読み込めませんでした',
 	'aud.incomplete.body': '期間を短くして、もう一度お試しください。',
 	'aud.moreFailed': '続きを読み込めませんでした。もう一度お試しください。',
+	'aud.moreExpired':
+		'この一覧は有効期限が切れたため、続きを読み込めません。最初から読み込み直してください。',
+	'aud.reload': '読み込み直す',
 	'aud.actor.machine': 'マシン',
 	'aud.actor.agent': 'エージェント',
 	'aud.actor.unrecorded': '種別不明',

@@ -20,6 +20,9 @@ export const jaUserAudit = {
 	'uaud.empty': 'この期間のイベントはありません',
 	'uaud.more': 'さらに読み込む',
 	'uaud.moreFailed': '続きを読み込めませんでした。もう一度お試しください。',
+	'uaud.moreExpired':
+		'この一覧は有効期限が切れたため、続きを読み込めません。最初から読み込み直してください。',
+	'uaud.reload': '読み込み直す',
 	'uaud.row.open': '{name} のイベントを開く',
 	'uaud.user.open': 'ユーザー {id} を開く',
 	'uaud.noAccess': '監査ログを見る権限がありません',

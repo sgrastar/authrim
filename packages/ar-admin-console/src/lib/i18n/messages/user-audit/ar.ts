@@ -22,6 +22,8 @@ export const arUserAudit: Record<keyof typeof jaUserAudit, string> = {
 	'uaud.empty': 'لا توجد أحداث في هذه الفترة',
 	'uaud.more': 'تحميل المزيد',
 	'uaud.moreFailed': 'تعذّر تحميل المزيد. حاول مرة أخرى.',
+	'uaud.moreExpired': 'انتهت صلاحية هذه القائمة ولا يمكن متابعتها. أعد تحميلها من البداية.',
+	'uaud.reload': 'إعادة التحميل',
 	'uaud.row.open': 'فتح الحدث {name}',
 	'uaud.user.open': 'فتح المستخدم {id}',
 	'uaud.noAccess': 'ليست لديك صلاحية عرض سجلات التدقيق',

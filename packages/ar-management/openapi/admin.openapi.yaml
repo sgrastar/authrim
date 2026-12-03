@@ -2594,6 +2594,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/AuditEventListResponse'
+        '410':
+          $ref: '#/components/responses/LogCursorExpired'
         '503':
           $ref: '#/components/responses/LogQueryIncomplete'
         '400':
@@ -8258,6 +8260,8 @@ paths:
           $ref: '#/components/responses/Error'
         '404':
           $ref: '#/components/responses/Error'
+        '410':
+          $ref: '#/components/responses/LogCursorExpired'
         '503':
           $ref: '#/components/responses/LogQueryIncomplete'
       description:
@@ -19390,6 +19394,8 @@ paths:
           $ref: '#/components/responses/Error'
         '500':
           $ref: '#/components/responses/Error'
+        '410':
+          $ref: '#/components/responses/LogCursorExpired'
         '503':
           $ref: '#/components/responses/LogQueryIncomplete'
       security:
@@ -29689,6 +29695,8 @@ paths:
           $ref: '#/components/responses/Error'
         '500':
           $ref: '#/components/responses/Error'
+        '410':
+          $ref: '#/components/responses/LogCursorExpired'
         '503':
           $ref: '#/components/responses/LogQueryIncomplete'
         '400':
@@ -29916,6 +29924,8 @@ paths:
           $ref: '#/components/responses/Error'
         '500':
           $ref: '#/components/responses/Error'
+        '410':
+          $ref: '#/components/responses/LogCursorExpired'
         '503':
           $ref: '#/components/responses/LogQueryIncomplete'
         '400':
@@ -55467,6 +55477,25 @@ components:
             result_summary: {}
             created_at: 1770000000000
             updated_at: 1770000000000
+    LogCursorExpired:
+      description:
+        The cursor's pinned archive snapshot is no longer readable. The server never silently
+        continues on a different snapshot, because rows could be skipped or repeated. Request
+        the list again without a cursor.
+      content:
+        application/json:
+          schema:
+            type: object
+            additionalProperties: false
+            required:
+              - error
+              - error_description
+            properties:
+              error:
+                type: string
+                const: cursor_expired
+              error_description:
+                type: string
     LogQueryIncomplete:
       description:
         The retained log query is incomplete. No partial entries or statistics are returned as
@@ -86832,7 +86861,11 @@ components:
           maxLength: 4096
       description:
         Cursor pagination over retained log rows. Totals and page numbers are not returned.
-        Reuse the cursor with the same tenant, endpoint, and filters.
+        Reuse the cursor with the same tenant, endpoint, and filters. The cursor is opaque. On
+        endpoints that read newest-first archived history, it is pinned to the archive snapshot
+        the first page was read from, so later pages stay consistent. A pinned snapshot can
+        expire; the next request then returns 410 `cursor_expired` and the list must be
+        requested again from the first page.
 x-tagGroups:
   - name: Admin Core
     tags:
