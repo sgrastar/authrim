@@ -11,6 +11,8 @@ export interface LogIcebergSettingsEnv {
   AUTHRIM_LOG_ARCHIVE_READ_WINDOW_MARGIN_MS?: string;
   /** 'off' reads every listing page by its whole window instead of newest first. */
   AUTHRIM_LOG_ARCHIVE_NEWEST_FIRST?: string;
+  /** 'off' ignores equality filters pushed to the archive reader (every row is decoded). */
+  AUTHRIM_LOG_ARCHIVE_ROW_FILTERS?: string;
   ISSUER_URL?: string;
   AUTHRIM_LOG_ARCHIVE_MODE?: string;
   AUTHRIM_LOG_ARCHIVE_STORAGE_GENERATION?: string;
