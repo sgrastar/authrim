@@ -2,7 +2,14 @@ import { avroMetadata } from 'icebird/src/avro/avro.metadata.js';
 import { avroRead } from 'icebird/src/avro/avro.read.js';
 import { avroRecordBatches } from './avro-batches.js';
 import { canSkipRowGroup } from 'hyparquet/src/filter.js';
-import { safeAvro, safeParquetFooter, safeParquetPages, safeParquetIndex } from './read-safety.js';
+import {
+  decodeParquetFooter,
+  measureParquetFooter,
+  parquetFooterRetainedBytes,
+  safeAvro,
+  safeParquetPages,
+  safeParquetIndex,
+} from './read-safety.js';
 import { IcebergBudgetError, type IcebergObjectStore } from './types.js';
 export const AVRO_READ_LIMITS = Object.freeze({
   maxRows: 10_000,
@@ -154,6 +161,8 @@ export function safeReadResolver(options: {
     length <= WHOLE_OBJECT_READ_BYTES &&
     length <= options.maxFileBytes &&
     length <= options.maxBytes - bytes;
+  /** Metadata allocation each open Parquet file holds (footer and indexes). */
+  const parquetCharges = new Map<string, number>();
   const openParquet = async (path: string, expectedSize?: number) => {
     const ranged =
       typeof options.store.size === 'function' && typeof options.store.readRange === 'function';
@@ -215,8 +224,18 @@ export function safeReadResolver(options: {
       throw new IcebergBudgetError('Parquet footer budget exceeded');
     const footerStart = size - 8 - metadataLength;
     const footer = await range(footerStart, size);
-    reserveMetadata(footer.byteLength * 32);
-    const metadata = safeParquetFooter(footer);
+    // The decoded footer and indexes stay retained while the file is open; the
+    // file's total is given back by closeParquet. The footer is validated and
+    // measured first, charged next, and decoded only once the charge fits (an
+    // open that fails after the charge is rolled back by the caller).
+    const reserveFileMetadata = (amount: number): void => {
+      reserveMetadata(amount);
+      parquetCharges.set(path, (parquetCharges.get(path) ?? 0) + amount);
+    };
+    reserveFileMetadata(
+      parquetFooterRetainedBytes(footer.byteLength, measureParquetFooter(footer))
+    );
+    const metadata = decodeParquetFooter(footer);
     const chargedIndexes = new Set<string>();
     const validatedPages = new WeakMap<ArrayBufferLike, Set<string>>();
     return {
@@ -239,7 +258,7 @@ export function safeReadResolver(options: {
         const nodes = safeParquetIndex(data);
         const key = `${start}:${length}`;
         if (!chargedIndexes.has(key)) {
-          reserveMetadata(data.byteLength * 32 + nodes * 32);
+          reserveFileMetadata(data.byteLength * 32 + nodes * 32);
           chargedIndexes.add(key);
         }
         return data;
@@ -330,12 +349,29 @@ export function safeReadResolver(options: {
         countFile();
         file = openParquet(path, advertised);
         parquetFiles.set(path, file);
+        // A failed open is not cached and holds no metadata allocation.
+        void file.then(undefined, () => {
+          if (parquetFiles.get(path) === file) parquetFiles.delete(path);
+          const amount = parquetCharges.get(path) ?? 0;
+          parquetCharges.delete(path);
+          metadataDecodedBytes = Math.max(0, metadataDecodedBytes - amount);
+        });
       }
       const opened = await file;
       // A cached file is checked against every caller's advertised size too.
       if (advertised !== undefined && opened.byteLength !== advertised)
         throw new Error('Archive object length differs from manifest');
       return opened;
+    },
+    /** Forgets an opened file once its rows are read and gives back the
+     * metadata allocation its footer and indexes held. A later open reads and
+     * charges it again. Iceberg lists a data file once per snapshot, so no
+     * other page of the same read still holds the file. */
+    closeParquet(path: string): void {
+      if (!parquetFiles.delete(path)) return;
+      const amount = parquetCharges.get(path) ?? 0;
+      parquetCharges.delete(path);
+      metadataDecodedBytes = Math.max(0, metadataDecodedBytes - amount);
     },
     /** icebird passes the manifest's `file_size_in_bytes` as `byteLength`. */
     async reader(path: string, byteLength?: unknown) {

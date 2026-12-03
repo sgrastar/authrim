@@ -29,6 +29,9 @@ export async function findSnapshotFile(options: {
   data?: { entry: ArchiveManifestEntry; position: ManifestScanPosition };
   deletes: ArchiveManifestEntry[];
   continuation?: ManifestScanPosition;
+  /** Metadata allocation charged for the descriptors returned here; the caller
+   * gives it back (`releaseMetadata`) once it has finished with them. */
+  reserved: number;
 }> {
   const snapshot = options.metadata.snapshots?.find(
     (item) => String(item['snapshot-id']) === options.snapshotId
@@ -53,6 +56,7 @@ export async function findSnapshotFile(options: {
   const deletes: ArchiveManifestEntry[] = [];
   let examined = 0;
   let continuation: ManifestScanPosition | undefined;
+  let reserved = 0;
   for await (const listBatch of options.resolver.avroBatches(snapshot['manifest-list'])) {
     for (const raw of listBatch.records) {
       options.resolver.check();
@@ -133,9 +137,12 @@ export async function findSnapshotFile(options: {
         }
         // A retained descriptor can reference any value of its batch. Charge
         // the entire batch rather than an average record-size estimate.
-        if (retained) options.resolver.reserveMetadata(batch.metrics.estimatedDecodedBytes);
+        if (retained) {
+          options.resolver.reserveMetadata(batch.metrics.estimatedDecodedBytes);
+          reserved += batch.metrics.estimatedDecodedBytes;
+        }
       }
     }
   }
-  return { data: result, deletes, continuation };
+  return { data: result, deletes, continuation, reserved };
 }

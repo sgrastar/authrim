@@ -353,7 +353,6 @@ async function readPage(
           },
         }
       : undefined;
-  const reservedBefore = resolver.metadataReserved();
   const selected = await findSnapshotFile({
     metadata,
     snapshotId: id,
@@ -369,9 +368,13 @@ async function readPage(
       profile.mode === 'pipeline' ||
       manifestMayMatch(entry, options, Boolean(options.visitRow), profile.fieldIds),
   });
+  // The descriptors findSnapshotFile retained live only inside this page:
+  // their allocation goes back once the page is built (a concurrent page's
+  // reservations are untouched, as only this page's own amount is released).
+  const releaseDescriptors = () => resolver.releaseMetadata(selected.reserved);
   if (options.locateOnly) {
     // Planning discards the descriptors it saw; the real read charges again.
-    resolver.releaseMetadata(resolver.metadataReserved() - reservedBefore);
+    releaseDescriptors();
     return {
       ...base,
       records: [],
@@ -391,7 +394,8 @@ async function readPage(
         : {}),
     };
   }
-  if (!selected.data)
+  if (!selected.data) {
+    releaseDescriptors();
     return selected.continuation
       ? {
           ...base,
@@ -407,6 +411,7 @@ async function readPage(
           },
         }
       : { ...base, records: [], complete: true };
+  }
   const { entry, position } = selected.data;
   const count = Number(entry.data_file.record_count);
   if (!Number.isSafeInteger(count) || count < 0 || position.row > count)
@@ -581,6 +586,10 @@ async function readPage(
     nextRow >= count
       ? { manifest: position.manifest, entry: position.entry + 1, row: 0 }
       : { ...position, row: nextRow };
+  releaseDescriptors();
+  // A finished file's footer and indexes are not needed by later pages, which
+  // move on to other files; keep only files a continuation returns to.
+  if (nextRow >= count) resolver.closeParquet(entry.data_file.file_path);
   return {
     ...base,
     records: [...records.values()],
