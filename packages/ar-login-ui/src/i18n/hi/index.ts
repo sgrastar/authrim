@@ -419,6 +419,8 @@ const translation = {
 		'आवश्यक के रूप में चिह्नित आइटम अनुमति देने पर हमेशा साझा किए जाते हैं। जो वैकल्पिक आइटम साझा नहीं करना चाहते, उनका चयन हटा दें।',
 	consent_release_purpose: 'उद्देश्य',
 	consent_release_deferred: '(अनुमति के बाद बनाया जाएगा)',
+	consent_release_carried_hint:
+		'{count} आइटम आपके पिछले उत्तर के अनुसार ही रहेंगे। यहाँ केवल वे आइटम दिखाए गए हैं जिनका उत्तर अभी देना है।',
 	consent_claim_sub: 'खाता पहचानकर्ता',
 	consent_claim_name: 'पूरा नाम',
 	consent_claim_given_name: 'पहला नाम',

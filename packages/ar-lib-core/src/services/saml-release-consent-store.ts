@@ -215,9 +215,15 @@ export async function recordSamlSpReleaseDecision(
     operationId: string;
     now: number;
     history?: { userAgent?: string | null; ipAddressHash?: string | null };
+    /**
+     * The revision of the record this decision carries answers from: written only while that is
+     * still the current one (a decision made meanwhile, in another tab, wins).
+     */
+    expectedRevision?: number;
   }
 ): Promise<{ revision: number }> {
   const { decision } = input;
+  const revisionGuard = input.expectedRevision !== undefined;
   const values = [
     sortedJson(decision.presented),
     sortedJson(decision.approved),
@@ -227,9 +233,32 @@ export async function recordSamlSpReleaseDecision(
     decision.refused ? 1 : 0,
     labelsJson(decision),
   ];
-  const statements: PreparedStatement[] = [
-    {
-      sql: `INSERT INTO saml_sp_release_consents (
+  // A decision carrying earlier answers replaces the record they came from, and only that one: an
+  // update of the row at that revision under the same generation (no row, or another revision or
+  // generation by now, changes nothing and the check below throws). It never inserts, so a
+  // withdrawal that removed the row meanwhile cannot be undone by it.
+  const guardedUpdate: PreparedStatement = {
+    sql: `UPDATE saml_sp_release_consents SET
+            presented_json = ?, approved_json = ?, declined_json = ?, mode = ?, basis = ?,
+            refused = ?, labels_json = ?, decision_revision = decision_revision + 1,
+            operation_id = ?, decided_at = ?, updated_at = ?
+          WHERE tenant_id = ? AND user_id = ? AND sp_entity_id = ?
+            AND decision_revision = ? AND consent_generation = ?
+            AND ${CURRENT_GENERATION}`,
+    params: [
+      ...values,
+      input.operationId,
+      input.now,
+      input.now,
+      ...keyParams(input),
+      input.expectedRevision ?? 0,
+      input.consentGeneration,
+      ...keyParams(input),
+      input.consentGeneration,
+    ],
+  };
+  const upsert: PreparedStatement = {
+    sql: `INSERT INTO saml_sp_release_consents (
               tenant_id, user_id, sp_entity_id, presented_json, approved_json, declined_json,
               mode, basis, refused, labels_json, decision_revision, consent_generation,
               operation_id, decided_at, created_at, updated_at
@@ -249,18 +278,20 @@ export async function recordSamlSpReleaseDecision(
               operation_id = excluded.operation_id,
               decided_at = excluded.decided_at,
               updated_at = excluded.updated_at`,
-      params: [
-        ...keyParams(input),
-        ...values,
-        input.consentGeneration,
-        input.operationId,
-        input.now,
-        input.now,
-        input.now,
-        ...keyParams(input),
-        input.consentGeneration,
-      ],
-    },
+    params: [
+      ...keyParams(input),
+      ...values,
+      input.consentGeneration,
+      input.operationId,
+      input.now,
+      input.now,
+      input.now,
+      ...keyParams(input),
+      input.consentGeneration,
+    ],
+  };
+  const statements: PreparedStatement[] = [
+    revisionGuard ? guardedUpdate : upsert,
     {
       sql: `INSERT INTO consent_history (
               id, tenant_id, user_id, client_id, action, scopes_before, scopes_after,

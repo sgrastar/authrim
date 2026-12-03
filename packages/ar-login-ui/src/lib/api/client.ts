@@ -2390,6 +2390,11 @@ export interface ConsentInformationRelease {
 	show_values: boolean;
 	/** Echoed back on approval: the answer is taken only for what was shown. */
 	presentation_key: string;
+	/**
+	 * Present when `items` are only the ones not answered before: how many earlier answers are
+	 * carried into this decision.
+	 */
+	carried_over?: { approved: number; declined: number };
 	/** Why the app is given the information (shown, not agreed to). */
 	purpose?: {
 		statement_id: string;

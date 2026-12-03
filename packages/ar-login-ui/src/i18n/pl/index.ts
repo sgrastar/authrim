@@ -424,6 +424,8 @@ const translation = {
 		'Elementy oznaczone jako wymagane są zawsze udostępniane, jeśli wyrazisz zgodę. Odznacz elementy opcjonalne, których nie chcesz udostępniać.',
 	consent_release_purpose: 'Cel',
 	consent_release_deferred: '(wygenerowane po zgodzie)',
+	consent_release_carried_hint:
+		'{count} pozycji zachowuje wcześniejszą odpowiedź. Tutaj pokazane są tylko pozycje, które wymagają odpowiedzi teraz.',
 	consent_claim_sub: 'Identyfikator konta',
 	consent_claim_name: 'Imię i nazwisko',
 	consent_claim_given_name: 'Imię',

@@ -1603,6 +1603,11 @@ type RootTranslation = {
 	 */
 	consent_release_deferred: string;
 	/**
+	 * {​c​o​u​n​t​}​ ​i​t​e​m​(​s​)​ ​k​e​e​p​ ​y​o​u​r​ ​e​a​r​l​i​e​r​ ​a​n​s​w​e​r​.​ ​O​n​l​y​ ​t​h​e​ ​i​t​e​m​s​ ​t​h​a​t​ ​n​e​e​d​ ​a​n​ ​a​n​s​w​e​r​ ​n​o​w​ ​a​r​e​ ​s​h​o​w​n​ ​h​e​r​e​.
+	 * @param {number} count
+	 */
+	consent_release_carried_hint: RequiredParams<'count'>;
+	/**
 	 * A​c​c​o​u​n​t​ ​i​d​e​n​t​i​f​i​e​r
 	 */
 	consent_claim_sub: string;
@@ -3730,6 +3735,10 @@ export type TranslationFunctions = {
 	 * (generated after you allow)
 	 */
 	consent_release_deferred: () => LocalizedString;
+	/**
+	 * {count} item(s) keep your earlier answer. Only the items that need an answer now are shown here.
+	 */
+	consent_release_carried_hint: (arg: { count: number }) => LocalizedString;
 	/**
 	 * Account identifier
 	 */

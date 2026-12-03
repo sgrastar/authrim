@@ -393,6 +393,8 @@ const translation = {
 	consent_release_hint: 'እንደ አስፈላጊ የተመለከቱ ንጥሎች ከፈቀዱ ሁልጊዜ ይጋራሉ። መጋራት የማይፈልጓቸውን አማራጭ ንጥሎች ምልክት ያንሱ።',
 	consent_release_purpose: 'ዓላማ',
 	consent_release_deferred: '(ከፈቀዱ በኋላ ይፈጠራል)',
+	consent_release_carried_hint:
+		'{count} ንጥሎች የቀድሞ መልስዎን ይጠብቃሉ። እዚህ አሁን መልስ የሚያስፈልጋቸው ንጥሎች ብቻ ይታያሉ።',
 	consent_claim_sub: 'የመለያ መለያ',
 	consent_claim_name: 'ሙሉ ስም',
 	consent_claim_given_name: 'የመጀመሪያ ስም',

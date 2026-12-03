@@ -432,6 +432,8 @@ const en = {
 		'Items marked Required are always shared if you allow. Untick any optional item you do not want to share.',
 	consent_release_purpose: 'Purpose',
 	consent_release_deferred: '(generated after you allow)',
+	consent_release_carried_hint:
+		'{count:number} item(s) keep your earlier answer. Only the items that need an answer now are shown here.',
 	consent_claim_sub: 'Account identifier',
 	consent_claim_name: 'Full name',
 	consent_claim_given_name: 'First name',

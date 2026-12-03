@@ -108,6 +108,41 @@ describe('SAML SP information release decisions', () => {
     });
   });
 
+  it('writes a decision carrying earlier answers only under the revision they came from', async () => {
+    const { adapter } = createDatabase();
+    const write = (operationId: string, expectedRevision: number) =>
+      recordSamlSpReleaseDecision(adapter, {
+        ...KEY,
+        consentGeneration: 0,
+        decision: approval(),
+        operationId,
+        now: 1000,
+        expectedRevision,
+      });
+    // No record yet: nothing to carry from.
+    await expect(write('op-0', 1)).rejects.toThrow('saml_sp_release_consent_changed');
+    await recordSamlSpReleaseDecision(adapter, {
+      ...KEY,
+      consentGeneration: 0,
+      decision: approval({ approved: [NAMEID], declined: [MAIL, AFFILIATION] }),
+      operationId: 'op-1',
+      now: 1000,
+    });
+    // The person refused in another tab meanwhile (revision 2): the carried answers are stale.
+    await recordSamlSpReleaseDecision(adapter, {
+      ...KEY,
+      consentGeneration: 0,
+      decision: approval({ refused: true, approved: [], declined: [NAMEID, MAIL, AFFILIATION] }),
+      operationId: 'op-2',
+      now: 2000,
+    });
+    await expect(write('op-3', 1)).rejects.toThrow('saml_sp_release_consent_changed');
+    await expect(
+      findSamlSpReleaseConsent(adapter, { ...KEY, consentGeneration: 0 })
+    ).resolves.toMatchObject({ revision: 2, refused: true });
+    await expect(write('op-4', 2)).resolves.toEqual({ revision: 3 });
+  });
+
   it('keeps each decision in the history, with its items and the SAML protocol', async () => {
     const { adapter, db } = createDatabase();
     await recordSamlSpReleaseDecision(adapter, {
