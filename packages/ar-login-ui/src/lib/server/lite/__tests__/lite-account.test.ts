@@ -1595,7 +1595,8 @@ describe('the lite account page', () => {
 			routes['/api/account/capabilities'] = () =>
 				json({
 					account_page: {
-						definition: { screens: [{ id: 'apps', screen_key: 'k' }] },
+						// The slot's favourites switched on (off by default): the filter test needs them.
+						definition: { screens: [{ id: 'apps', screen_key: 'k', launcher_favorites: true }] },
 						screens: [
 							{
 								screen_key: 'k',

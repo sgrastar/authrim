@@ -1,6 +1,6 @@
 <script lang="ts">
 	/**
-	 * Registered passkeys by authenticator provider (name, light/dark icon, registration date) and
+	 * Registered passkeys by authenticator provider (name, light/dark icon, registration date), then
 	 * a form to register another. The technical device label and credential ID are not shown.
 	 */
 	import { Button, Input } from '#lib/components/index.js';
@@ -62,26 +62,6 @@
 	{#if loading}
 		<AccountSectionSkeleton variant="form-list" rows={1} showAction showIcon />
 	{:else}
-		<form class="add-form" onsubmit={addPasskey}>
-			<Input
-				label={$LL.account_passkeyName()}
-				bind:value={newPasskeyName}
-				disabled={!passkeySupported || actionLoading === 'passkey:add'}
-				maxlength={100}
-			/>
-			<Button
-				variant="primary"
-				type="submit"
-				loading={actionLoading === 'passkey:add'}
-				disabled={!passkeySupported}
-			>
-				{$LL.account_addPasskey()}
-			</Button>
-		</form>
-		{#if !passkeySupported}
-			<p class="muted">{$LL.account_passkeyUnsupported()}</p>
-		{/if}
-
 		{#if passkeys.length === 0}
 			<p class="muted">{$LL.account_empty()}</p>
 		{:else}
@@ -122,6 +102,26 @@
 					</li>
 				{/each}
 			</ul>
+		{/if}
+
+		<form class="add-form" onsubmit={addPasskey}>
+			<Input
+				label={$LL.account_passkeyName()}
+				bind:value={newPasskeyName}
+				disabled={!passkeySupported || actionLoading === 'passkey:add'}
+				maxlength={100}
+			/>
+			<Button
+				variant="primary"
+				type="submit"
+				loading={actionLoading === 'passkey:add'}
+				disabled={!passkeySupported}
+			>
+				{$LL.account_addPasskey()}
+			</Button>
+		</form>
+		{#if !passkeySupported}
+			<p class="muted">{$LL.account_passkeyUnsupported()}</p>
 		{/if}
 	{/if}
 </AccountWidgetPanel>

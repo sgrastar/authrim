@@ -132,6 +132,12 @@ export const jaAccountPages = {
 	'ap.launchers.off': '無効',
 	'ap.launchers.gone': '見つかりません',
 	'ap.launchers.loadFailed': 'ランチャーを読み込めませんでした。',
+	'ap.launchers.heading': '見出しを表示する',
+	'ap.launchers.headingNote': 'タイルの上に、名前とアプリの数を表示します。',
+	'ap.launchers.search': '検索',
+	'ap.launchers.searchNote': 'タイルの上に、検索欄とカテゴリの絞り込みを表示します。',
+	'ap.launchers.favorites': 'お気に入り',
+	'ap.launchers.favoritesNote': '各タイルに星を付け、お気に入りだけに絞り込めるようにします。',
 	'ap.sample.noLaunchers': '表示するランチャーがありません。',
 
 	'ap.text.title': 'ページの見出しと説明',

@@ -82,6 +82,20 @@ describe('the launchers of a launcher slot', () => {
     const many = Array.from({ length: 150 }, (_, index) => `l${index}`);
     expect(read({ launcher_ids: many }).launcher_ids).toHaveLength(100);
   });
+
+  it('keeps the heading, search and favourites switches only when they are booleans', () => {
+    const switches = read({
+      launcher_heading: false,
+      launcher_search: true,
+      launcher_favorites: 'yes',
+    });
+    expect(switches.launcher_heading).toBe(false);
+    expect(switches.launcher_search).toBe(true);
+    expect('launcher_favorites' in switches).toBe(false);
+    const none = read({});
+    expect('launcher_heading' in none).toBe(false);
+    expect('launcher_search' in none).toBe(false);
+  });
 });
 
 describe('passkeyPlacementId', () => {

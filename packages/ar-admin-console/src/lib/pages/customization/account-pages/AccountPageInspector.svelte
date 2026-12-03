@@ -68,6 +68,17 @@
 		];
 	});
 
+	/** A switch at its default is left out of the page, as it was before it was touched. */
+	function setSwitch(
+		key: 'launcher_heading' | 'launcher_search' | 'launcher_favorites',
+		value: boolean,
+		defaultValue: boolean
+	) {
+		if (!settings) return;
+		if (value === defaultValue) delete settings[key];
+		else settings[key] = value;
+	}
+
 	function chooseMode(value: string) {
 		if (!settings) return;
 		if (value === 'all') delete settings.launcher_ids;
@@ -119,6 +130,33 @@
 						]}
 						value={mode}
 						onchange={chooseMode}
+						{disabled}
+					/>
+					<ToggleRow
+						label={t('ap.launchers.heading')}
+						description={t('ap.launchers.headingNote')}
+						bind:checked={
+							() => settings?.launcher_heading ?? true,
+							(value) => setSwitch('launcher_heading', value, true)
+						}
+						{disabled}
+					/>
+					<ToggleRow
+						label={t('ap.launchers.search')}
+						description={t('ap.launchers.searchNote')}
+						bind:checked={
+							() => settings?.launcher_search ?? false,
+							(value) => setSwitch('launcher_search', value, false)
+						}
+						{disabled}
+					/>
+					<ToggleRow
+						label={t('ap.launchers.favorites')}
+						description={t('ap.launchers.favoritesNote')}
+						bind:checked={
+							() => settings?.launcher_favorites ?? false,
+							(value) => setSwitch('launcher_favorites', value, false)
+						}
 						{disabled}
 					/>
 					{#if mode === 'all'}

@@ -196,7 +196,6 @@ const translation = {
 	account_operationTotpBackupCodesRegenerated: 'Nambari za chelezo zimezalishwa upya',
 	account_operationTotpReauthenticated: 'Imethibitishwa tena kwa programu ya uthibitishaji',
 	account_launcherTitle: 'Programu zangu',
-	account_launcherDescription: 'Tafuta na ufungue programu zinazopatikana kwako.',
 	account_launcherLoadFailed: 'Programu hazikuweza kupakiwa.',
 	account_launcherEmpty: 'Hakuna programu zinazopatikana.',
 	account_launcherSearch: 'Tafuta programu',

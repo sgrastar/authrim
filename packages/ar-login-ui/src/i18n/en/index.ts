@@ -195,7 +195,6 @@ const en = {
 	account_operationTotpBackupCodesRegenerated: 'Backup codes regenerated',
 	account_operationTotpReauthenticated: 'Re-authenticated by authenticator',
 	account_launcherTitle: 'My applications',
-	account_launcherDescription: 'Search and open the applications available to you.',
 	account_launcherLoadFailed: 'Applications could not be loaded.',
 	account_launcherEmpty: 'No applications are available.',
 	account_launcherSearch: 'Search applications',

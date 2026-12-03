@@ -62,19 +62,18 @@ describe('Pipeline manifest metrics do not establish absence', () => {
     });
     const table = await catalog.loadTable();
     const fieldId = inspectLogArchiveTable(table.metadata, 'pipeline').fieldIds[field];
-    let rewritten = 0;
-    for (const [path, saved] of store.objects) {
-      if (!path.endsWith('-m0.avro')) continue;
+    // Rewrites one Avro OCF with mutated records, keeping its non-Avro metadata.
+    const rewriteAvro = async (
+      bytes: Uint8Array,
+      mutate: (records: Record<string, unknown>[]) => void
+    ): Promise<Uint8Array> => {
       const reader = {
-        view: new DataView(saved.bytes.buffer, saved.bytes.byteOffset, saved.bytes.byteLength),
+        view: new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength),
         offset: 0,
       };
       const { metadata, syncMarker } = avroMetadata(reader);
-      const entries = avroRead({ reader, metadata, syncMarker }) as ArchiveManifestEntry[];
-      for (const entry of entries) {
-        entry.data_file.lower_bounds = [{ key: fieldId, value: new TextEncoder().encode(bound) }];
-        entry.data_file.upper_bounds = [{ key: fieldId, value: new TextEncoder().encode(bound) }];
-      }
+      const records = avroRead({ reader, metadata, syncMarker }) as Record<string, unknown>[];
+      mutate(records);
       const output = new ByteWriter();
       const extra = Object.fromEntries(
         Object.entries(metadata)
@@ -84,11 +83,35 @@ describe('Pipeline manifest metrics do not establish absence', () => {
       await avroWrite({
         writer: output,
         schema: metadata['avro.schema'] as Parameters<typeof avroWrite>[0]['schema'],
-        records: entries,
+        records,
         metadata: extra,
       });
-      store.objects.set(path, { ...saved, bytes: Uint8Array.from(output.getBytes()) });
-      rewritten++;
+      return Uint8Array.from(output.getBytes());
+    };
+    const rewrittenLength = new Map<string, number>();
+    for (const [path, saved] of store.objects) {
+      if (!path.endsWith('-m0.avro')) continue;
+      const bytes = await rewriteAvro(saved.bytes, (records) => {
+        for (const entry of records as ArchiveManifestEntry[]) {
+          entry.data_file.lower_bounds = [{ key: fieldId, value: new TextEncoder().encode(bound) }];
+          entry.data_file.upper_bounds = [{ key: fieldId, value: new TextEncoder().encode(bound) }];
+        }
+      });
+      store.objects.set(path, { ...saved, bytes });
+      rewrittenLength.set(path, bytes.byteLength);
+    }
+    const rewritten = rewrittenLength.size;
+    // Manifest lists advertise each manifest's length; the reader verifies it, so a fixture
+    // that rewrites manifests in place must keep the lists consistent as a real commit would.
+    for (const [path, saved] of store.objects) {
+      if (!path.endsWith('.avro') || path.endsWith('-m0.avro')) continue;
+      const bytes = await rewriteAvro(saved.bytes, (records) => {
+        for (const manifest of records) {
+          const length = rewrittenLength.get(String(manifest.manifest_path));
+          if (length !== undefined) manifest.manifest_length = BigInt(length);
+        }
+      });
+      store.objects.set(path, { ...saved, bytes });
     }
     expect(rewritten).toBe(3);
     const options = {

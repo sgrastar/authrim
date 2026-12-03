@@ -40,6 +40,13 @@ export interface Placement {
 	 * launcher the user may see; present, only those (an empty list shows none).
 	 */
 	launcher_ids?: string[];
+	/**
+	 * For a screen with the launcher widget: whether the slot shows its heading (absent: shown), the
+	 * search and category filter (absent: hidden) and the favourites (absent: hidden).
+	 */
+	launcher_heading?: boolean;
+	launcher_search?: boolean;
+	launcher_favorites?: boolean;
 }
 
 /** A launcher the tenant can put in a launcher slot (its own, or one the platform shares). */
