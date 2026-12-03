@@ -404,10 +404,10 @@ describe('ColdCompactor', () => {
       return read(path, max);
     };
     const put = f.store.putImmutable.bind(f.store);
-    f.store.putImmutable = (async (...args: Parameters<typeof put>) => {
+    f.store.putImmutable = async (...args: Parameters<typeof put>) => {
       touched.push(String(args[0]));
       return put(...args);
-    }) as typeof put;
+    };
     const result = await f.compactor.rewriteManifests(due.baseSnapshotId!);
     f.store.read = read;
     f.store.putImmutable = put;
@@ -648,7 +648,7 @@ describe('ColdCompactor', () => {
     (tight as unknown as { limits: { maxRows: number } }).limits = {
       ...(small as unknown as { limits: object }).limits,
       maxRows: rows - 1,
-    } as never;
+    };
     await expect(tight.compactSet(plan.sets[0], plan.baseSnapshotId)).rejects.toThrow('row budget');
   });
 
