@@ -1649,6 +1649,61 @@ describe('Settings API v2', () => {
         expect(savedDocument.pages[0]?.draft.screens[0]?.show_for_guests).toBe(false);
       });
 
+      it('rejects a launcher switch that is not a boolean', async () => {
+        const mockKV = createMockKV();
+        const { app, mockEnv } = createTestApp({ kv: mockKV });
+        const getRes = await app.request(
+          '/api/admin/tenants/tenant_123/settings/login-ui',
+          { method: 'GET' },
+          mockEnv
+        );
+        const current = await getRes.json<SettingsGetResult>();
+        const now = new Date().toISOString();
+        const document = {
+          schema_version: 'authrim.account_pages.v1',
+          default_page_id: 'default-page',
+          pages: [
+            {
+              id: 'default-page',
+              name: 'Default',
+              base_preset_id: 'authrim-default',
+              base_preset_version: 3,
+              draft: {
+                schema_version: 'authrim.account_page.v1',
+                screens: [
+                  {
+                    id: 'apps',
+                    screen_key: 'account_launchers',
+                    width: 'full',
+                    enabled: true,
+                    condition: 'always',
+                    show_for_guests: true,
+                    launcher_search: 'yes',
+                  },
+                ],
+              },
+              published_version: 0,
+              published_at: '',
+              created_at: now,
+              updated_at: now,
+            },
+          ],
+        };
+        const res = await app.request(
+          '/api/admin/tenants/tenant_123/settings/login-ui',
+          {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              ifMatch: current.version,
+              set: { 'login-ui.account_pages': JSON.stringify(document) },
+            }),
+          },
+          mockEnv
+        );
+        expect(res.status).toBe(400);
+      });
+
       it('accepts a published account page whose screen carries the guest registration widget', async () => {
         const mockKV = createMockKV();
         const { app, mockEnv } = createTestApp({ kv: mockKV });

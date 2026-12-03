@@ -329,13 +329,19 @@ export async function liteAccountPage(event: RequestEvent) {
 			placement.blocks.flatMap((block) => (block.kind === 'widget' ? [block.widget] : []))
 		)
 	);
-	// The launcher slot's choice: the launchers the placement of the launcher widget shows.
-	const launcherSlotIds =
-		shown.find((placement) =>
-			page.screens
-				.find((screen) => screen.screenKey === placement.screenKey)
-				?.fields.some((field) => field.blockType === 'account_launcher_widget')
-		)?.launcherIds ?? null;
+	// The launcher slot: the launchers the placement of the launcher widget shows, and whether its
+	// heading, search and favourites are drawn.
+	const launcherSlot = shown.find((placement) =>
+		page.screens
+			.find((screen) => screen.screenKey === placement.screenKey)
+			?.fields.some((field) => field.blockType === 'account_launcher_widget')
+	);
+	const launcherSlotIds = launcherSlot?.launcherIds ?? null;
+	const launcherSlotSwitches = {
+		heading: launcherSlot?.launcherHeading ?? true,
+		search: launcherSlot?.launcherSearch ?? false,
+		favorites: launcherSlot?.launcherFavorites ?? false
+	};
 	const cursor = event.url.searchParams.get('activity_cursor');
 	// An authenticator being added, as the transaction keeps it before its list is read.
 	const enrollSeen = drawn.has('account_totp_widget') ? readLiteAccountTotpEnroll(txn.data) : null;
@@ -514,7 +520,13 @@ export async function liteAccountPage(event: RequestEvent) {
 				? { registration: guestAttempt.options, operation: guestAttempt.operationId }
 				: null,
 		launcher: launcherList?.ok
-			? liteAccountLaunchers(launcherList.json, event.url, locale, launcherSlotIds)
+			? liteAccountLaunchers(
+					launcherList.json,
+					event.url,
+					locale,
+					launcherSlotIds,
+					launcherSlotSwitches
+				)
 			: null,
 		// An authenticator may be added (the tenant offers them: the SPA's widget's condition).
 		totpAddEnabled: conditions.totpManagementEnabled,
@@ -548,6 +560,8 @@ export async function liteAccountPage(event: RequestEvent) {
 		search: pageQuery(event),
 		// The launcher's filters: a form the page is drawn again with, keeping the rest of its query.
 		launcherAction: event.url.pathname,
+		// The slot's heading switch, apart from the list (which may have failed to load).
+		launcherHeading: launcherSlotSwitches.heading,
 		launcherKeep: [...new URLSearchParams(pageQuery(event)).entries()].filter(
 			([key]) => key !== 'launcher_q' && key !== 'launcher_category' && key !== 'launcher_favorites'
 		),
@@ -637,7 +651,6 @@ export async function liteAccountPage(event: RequestEvent) {
 			socialLastMethod: LL.account_socialErrorLastMethod(),
 			socialInProgress: LL.account_socialErrorInProgress(),
 			socialFailed: LL.account_socialErrorFailed(),
-			launcherDescription: LL.account_launcherDescription(),
 			launcherEmpty: LL.account_launcherEmpty(),
 			launcherSearch: LL.account_launcherSearch(),
 			launcherAllCategories: LL.account_launcherAllCategories(),

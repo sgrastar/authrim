@@ -190,7 +190,6 @@ const ko = createTranslation({
 	account_operationTotpBackupCodesRegenerated: '백업 코드 다시 생성됨',
 	account_operationTotpReauthenticated: '인증 앱으로 다시 인증함',
 	account_launcherTitle: '내 애플리케이션',
-	account_launcherDescription: '사용 가능한 애플리케이션을 검색하고 엽니다.',
 	account_launcherLoadFailed: '애플리케이션을 불러올 수 없습니다.',
 	account_launcherEmpty: '사용 가능한 애플리케이션이 없습니다.',
 	account_launcherSearch: '애플리케이션 검색',

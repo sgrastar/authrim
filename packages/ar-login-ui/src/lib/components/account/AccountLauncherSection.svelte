@@ -10,12 +10,18 @@
 	let {
 		title = '',
 		headingLevel = 2,
-		launcherIds
+		launcherIds,
+		showTitle = true,
+		showSearch = false,
+		showFavorites = false
 	}: {
 		title?: string;
 		headingLevel?: AccountWidgetHeadingLevel;
 		/** The launchers this slot shows, by id; absent: every launcher the account may open. */
 		launcherIds?: readonly string[];
+		showTitle?: boolean;
+		showSearch?: boolean;
+		showFavorites?: boolean;
 	} = $props();
 
 	let launchers = $state<AccountLauncher[]>([]);
@@ -65,6 +71,9 @@
 	{favoriteLoading}
 	{title}
 	{headingLevel}
+	{showTitle}
+	{showSearch}
+	{showFavorites}
 	onRetry={loadLaunchers}
 	onToggleFavorite={toggleFavorite}
 />

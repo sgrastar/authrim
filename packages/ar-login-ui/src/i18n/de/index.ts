@@ -202,7 +202,6 @@ const de = createTranslation({
 	account_operationTotpBackupCodesRegenerated: 'Wiederherstellungscodes neu erstellt',
 	account_operationTotpReauthenticated: 'Mit Authentifizierungs-App erneut authentifiziert',
 	account_launcherTitle: 'Meine Anwendungen',
-	account_launcherDescription: 'Suchen und öffnen Sie die für Sie verfügbaren Anwendungen.',
 	account_launcherLoadFailed: 'Anwendungen konnten nicht geladen werden.',
 	account_launcherEmpty: 'Keine Anwendungen verfügbar.',
 	account_launcherSearch: 'Anwendungen suchen',

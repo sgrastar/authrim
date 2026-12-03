@@ -195,7 +195,6 @@ const ru = createTranslation({
 	account_operationTotpBackupCodesRegenerated: 'Резервные коды созданы заново',
 	account_operationTotpReauthenticated: 'Повторная аутентификация через приложение-аутентификатор',
 	account_launcherTitle: 'Мои приложения',
-	account_launcherDescription: 'Находите и открывайте доступные вам приложения.',
 	account_launcherLoadFailed: 'Не удалось загрузить приложения.',
 	account_launcherEmpty: 'Нет доступных приложений.',
 	account_launcherSearch: 'Поиск приложений',

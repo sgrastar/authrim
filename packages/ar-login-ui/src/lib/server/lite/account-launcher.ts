@@ -33,6 +33,16 @@ export interface LiteAccountLauncherView {
 		initial: string;
 	}>;
 	filters: { q: string; category: string; favorites: boolean };
+	/** The slot's switches: whether the heading, the search form and the favourites are drawn. */
+	heading: boolean;
+	search: boolean;
+	favorites: boolean;
+}
+
+export interface LiteAccountLauncherSwitches {
+	heading: boolean;
+	search: boolean;
+	favorites: boolean;
 }
 
 /** ar-management's launch link of the application, only as such (a path of this origin). */
@@ -66,7 +76,9 @@ export function liteAccountLaunchers(
 	url: URL,
 	locale: string,
 	/** The launchers the page's launcher slot shows, by id; null: every one the account may open. */
-	allowedIds: readonly string[] | null = null
+	allowedIds: readonly string[] | null = null,
+	/** The slot's switches (the slot's defaults when absent); a switched-off search or favourites ignores the query's filter. */
+	switches: LiteAccountLauncherSwitches = { heading: true, search: false, favorites: false }
 ): LiteAccountLauncherView {
 	const rows = Array.isArray(json.launchers) ? json.launchers : [];
 	const every = rows.flatMap((raw) => {
@@ -84,7 +96,7 @@ export function liteAccountLaunchers(
 				href,
 				newTab: row.open_in_new_tab === true,
 				favorite: row.favorite === true,
-				allowFavorite: row.allow_favorite === true,
+				allowFavorite: switches.favorites && row.allow_favorite === true,
 				initial: [...name.trim()][0]?.toLocaleUpperCase() ?? '?'
 			}
 		];
@@ -100,20 +112,23 @@ export function liteAccountLaunchers(
 	const categories = [
 		...new Set(all.map((launcher) => launcher.category).filter((value) => value !== null))
 	].sort(compare) as string[];
-	const q = (url.searchParams.get('launcher_q') ?? '').slice(0, 200);
-	const asked = url.searchParams.get('launcher_category') ?? '';
+	const q = switches.search ? (url.searchParams.get('launcher_q') ?? '').slice(0, 200) : '';
+	const asked = switches.search ? (url.searchParams.get('launcher_category') ?? '') : '';
 	const category = categories.includes(asked) ? asked : '';
-	const favorites = url.searchParams.get('launcher_favorites') === '1';
+	const favorites = switches.favorites && url.searchParams.get('launcher_favorites') === '1';
 	return {
 		total: all.length,
-		categories,
+		categories: switches.search ? categories : [],
 		launchers: all.filter(
 			(launcher) =>
 				(!favorites || launcher.favorite) &&
 				(!category || launcher.category === category) &&
 				matches(launcher, q, locale)
 		),
-		filters: { q, category, favorites }
+		filters: { q, category, favorites },
+		heading: switches.heading,
+		search: switches.search,
+		favorites: switches.favorites
 	};
 }
 
