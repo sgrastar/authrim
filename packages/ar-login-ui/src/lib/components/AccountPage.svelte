@@ -115,12 +115,28 @@
 	} | null>(null);
 	let operations = $state<AccountOperation[]>([]);
 	let operationsCursor = $state<string | undefined>();
-	let operationsError = $state('');
+	/**
+	 * A load error as kept: the API error (its sentence is made where it is shown, in the locale of
+	 * that moment, so switching the language translates it) or a sentence already made.
+	 */
+	type ErrorMessage = string | { api: APIError; fallback: 'load' | 'action' };
+	function messageText(message: ErrorMessage | undefined): string {
+		if (!message) return '';
+		if (typeof message === 'string') return message;
+		return localizeApiError(
+			message.api,
+			message.fallback === 'load' ? $LL.account_loadFailed() : $LL.account_actionFailed()
+		);
+	}
+	const loadError = (api: APIError): ErrorMessage => ({ api, fallback: 'load' });
+
+	let operationsErrorRaw = $state<ErrorMessage>('');
+	const operationsError = $derived(messageText(operationsErrorRaw));
 	function receiveOperations(
 		result: Awaited<ReturnType<typeof accountAPI.getOperations>>,
 		append = false
 	) {
-		operationsError = result.error ? localizeApiError(result.error, $LL.account_loadFailed()) : '';
+		operationsErrorRaw = result.error ? loadError(result.error) : '';
 		if (!result.data) return;
 		operations = append
 			? [
@@ -151,9 +167,11 @@
 		embeddedAuthenticationMethods?.methods ?? null
 	);
 	let accountCapabilities = $state<AccountCapabilities | null>(embeddedCapabilities);
-	let accountError = $state('');
+	let accountErrorRaw = $state<ErrorMessage>('');
+	const accountError = $derived(messageText(accountErrorRaw));
 	let profileError = $state('');
-	let consentError = $state('');
+	let consentErrorRaw = $state<ErrorMessage>('');
+	const consentError = $derived(messageText(consentErrorRaw));
 	let consentNotice = $state<{ kind: 'success' | 'error'; message: string } | null>(null);
 	let consentAction = $state('');
 	let profileSaved = $state(false);
@@ -165,7 +183,7 @@
 	let emailChangeIdempotencyKey = $state('');
 	let emailChangePollGeneration = 0;
 	let consentLoadGeneration = 0;
-	let securityErrors = $state<Partial<Record<SecurityArea, string>>>({});
+	let securityErrors = $state<Partial<Record<SecurityArea, ErrorMessage>>>({});
 	let reauthNeeded = $state(false);
 	let securityRefreshingAreas = $state<SecurityArea[]>([]);
 	const securityRefreshCounts = new SvelteMap<SecurityArea, number>();
@@ -266,7 +284,7 @@
 		}
 	}
 
-	function setSecurityError(area: SecurityArea, message: string) {
+	function setSecurityError(area: SecurityArea, message: ErrorMessage) {
 		if (message) {
 			securityErrors = { ...securityErrors, [area]: message };
 			return;
@@ -281,7 +299,7 @@
 	}
 
 	function securityErrorFor(areas: SecurityArea[]): string {
-		return areas.map((area) => securityErrors[area]).find(Boolean) ?? '';
+		return messageText(areas.map((area) => securityErrors[area]).find(Boolean));
 	}
 
 	function localizedPasskeyRegistrationError(error: unknown): string {
@@ -589,9 +607,9 @@
 	}
 
 	async function loadAccountPage(): Promise<'ok' | 'unauthorized' | 'error'> {
-		accountError = '';
+		accountErrorRaw = '';
 		securityErrors = {};
-		consentError = '';
+		consentErrorRaw = '';
 		reauthNeeded = false;
 		profileLoading = true;
 		devicesLoading = true;
@@ -664,7 +682,7 @@
 			.then((result) => {
 				if (initialConsentGeneration !== consentLoadGeneration) return;
 				consents = result.data?.consents ?? [];
-				consentError = result.error ? localizeApiError(result.error, $LL.account_loadFailed()) : '';
+				consentErrorRaw = result.error ? loadError(result.error) : '';
 			})
 			.finally(() => {
 				if (initialConsentGeneration === consentLoadGeneration) {
@@ -692,7 +710,7 @@
 				return 'unauthorized';
 			}
 			profileLoading = false;
-			accountError = localizeApiError(profileResult.error, $LL.account_loadFailed());
+			accountErrorRaw = loadError(profileResult.error);
 			return 'error';
 		}
 		profileLoading = false;
@@ -708,7 +726,7 @@
 	}
 
 	function recordSecurityLoadError(area: SecurityArea, error: APIError | null | undefined) {
-		setSecurityError(area, error ? localizeApiError(error, $LL.account_loadFailed()) : '');
+		setSecurityError(area, error ? loadError(error) : '');
 	}
 
 	async function refreshLocalizedAccountData(locale: string) {
@@ -718,9 +736,9 @@
 		if (generation !== consentLoadGeneration) return;
 		if (result.data) {
 			consents = result.data.consents;
-			consentError = '';
+			consentErrorRaw = '';
 		} else if (result.error) {
-			consentError = localizeApiError(result.error, $LL.account_loadFailed());
+			consentErrorRaw = loadError(result.error);
 		}
 		consentsLoading = false;
 	}
@@ -755,7 +773,7 @@
 			if (generation === consentLoadGeneration) {
 				if (refreshed.data) {
 					consents = refreshed.data.consents;
-					consentError = '';
+					consentErrorRaw = '';
 				}
 				consentsLoading = false;
 			}
@@ -1395,7 +1413,7 @@
 	async function handleLogout(destination = '/') {
 		if (logoutLoading) return;
 		logoutLoading = true;
-		accountError = '';
+		accountErrorRaw = '';
 		try {
 			const current = await accountAPI.getProfile();
 			if (current.error || !current.data?.session) throw new Error('account_session_unavailable');
@@ -1408,7 +1426,7 @@
 			if (loggedOut) window.location.href = destination;
 			else logoutLoading = false;
 		} catch {
-			accountError = $LL.account_actionFailed();
+			accountErrorRaw = $LL.account_actionFailed();
 			logoutLoading = false;
 		}
 	}
