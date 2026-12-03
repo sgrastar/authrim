@@ -77,7 +77,10 @@ export async function findSnapshotFile(options: {
         continue;
       }
       let entryIndex = -1;
-      for await (const batch of options.resolver.avroBatches(manifest.manifest_path)) {
+      for await (const batch of options.resolver.avroBatches(
+        manifest.manifest_path,
+        manifest.manifest_length
+      )) {
         let retained = false;
         for (const value of batch.records) {
           entryIndex++;
