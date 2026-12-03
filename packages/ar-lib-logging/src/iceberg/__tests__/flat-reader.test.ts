@@ -39,7 +39,8 @@ describe('selected flat Parquet values', () => {
       },
     });
     expect(found.values).toEqual(['constant']);
-    expect(retained).toBe(32);
+    // One slot plus the kept dictionary value's text (8 UTF-16 units).
+    expect(retained).toBe(32 + 'constant'.length * 2);
   });
 
   it('reads a tiny window from a large mixed-tenant rowgroup with exact field IDs', async () => {
