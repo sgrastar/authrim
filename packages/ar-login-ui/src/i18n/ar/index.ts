@@ -190,7 +190,6 @@ const ar = createTranslation({
 	account_operationTotpBackupCodesRegenerated: 'تم إنشاء رموز احتياطية جديدة',
 	account_operationTotpReauthenticated: 'تمت إعادة المصادقة باستخدام تطبيق المصادقة',
 	account_launcherTitle: 'تطبيقاتي',
-	account_launcherDescription: 'ابحث عن التطبيقات المتاحة لك وافتحها.',
 	account_launcherLoadFailed: 'تعذر تحميل التطبيقات.',
 	account_launcherEmpty: 'لا توجد تطبيقات متاحة.',
 	account_launcherSearch: 'البحث في التطبيقات',

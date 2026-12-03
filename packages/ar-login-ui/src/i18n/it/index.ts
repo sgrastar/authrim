@@ -194,7 +194,6 @@ const it = createTranslation({
 	account_operationTotpBackupCodesRegenerated: 'Codici di recupero rigenerati',
 	account_operationTotpReauthenticated: 'Riautenticazione tramite app di autenticazione',
 	account_launcherTitle: 'Le mie applicazioni',
-	account_launcherDescription: 'Cerca e apri le applicazioni disponibili.',
 	account_launcherLoadFailed: 'Impossibile caricare le applicazioni.',
 	account_launcherEmpty: 'Non ci sono applicazioni disponibili.',
 	account_launcherSearch: 'Cerca applicazioni',

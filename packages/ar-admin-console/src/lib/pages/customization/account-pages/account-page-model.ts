@@ -47,6 +47,23 @@ export function presetDefinition(): PageDefinition {
 	return clone(DEFAULT_ACCOUNT_PAGE_DEFINITION) as PageDefinition;
 }
 
+/** The launcher slot's switches (heading, search, favourites), only the ones set to a boolean. */
+export function launcherSwitchesOf(
+	value: Record<string, unknown>
+): Pick<Placement, 'launcher_heading' | 'launcher_search' | 'launcher_favorites'> {
+	return {
+		...(typeof value.launcher_heading === 'boolean'
+			? { launcher_heading: value.launcher_heading }
+			: {}),
+		...(typeof value.launcher_search === 'boolean'
+			? { launcher_search: value.launcher_search }
+			: {}),
+		...(typeof value.launcher_favorites === 'boolean'
+			? { launcher_favorites: value.launcher_favorites }
+			: {})
+	};
+}
+
 /** The launchers of a slot as the API keeps them: safe ids, once each, at most 100; undefined when not a list. */
 export function launcherIdsOf(value: unknown): string[] | undefined {
 	if (!Array.isArray(value)) return undefined;
@@ -92,7 +109,8 @@ export function normalizeDefinition(value: unknown): PageDefinition {
 				: 'always',
 			...(launcherIdsOf(item.launcher_ids)
 				? { launcher_ids: launcherIdsOf(item.launcher_ids) }
-				: {})
+				: {}),
+			...launcherSwitchesOf(item)
 		});
 	}
 	const title = typeof record.title === 'string' ? record.title.trim().slice(0, 120) : '';
@@ -233,6 +251,10 @@ export interface PlaceSettings {
 	show_for_guests: boolean;
 	/** A launcher slot's launchers (absent: all of them). */
 	launcher_ids?: string[];
+	/** A launcher slot's heading (absent: shown), search and favourites (absent: hidden). */
+	launcher_heading?: boolean;
+	launcher_search?: boolean;
+	launcher_favorites?: boolean;
 }
 
 export const defaultPlaceSettings = (): PlaceSettings => ({
@@ -275,7 +297,8 @@ export function placementsToLayout(
 				enabled: placement.enabled,
 				condition: placement.condition,
 				show_for_guests: placement.show_for_guests,
-				...(placement.launcher_ids ? { launcher_ids: [...placement.launcher_ids] } : {})
+				...(placement.launcher_ids ? { launcher_ids: [...placement.launcher_ids] } : {}),
+				...launcherSwitchesOf(placement as unknown as Record<string, unknown>)
 			};
 			const screen = screens.find((item) => item.screen_key === placement.screen_key);
 			return [
@@ -366,7 +389,8 @@ export function layoutToPlacements(
 					enabled: own.enabled,
 					condition: own.condition,
 					show_for_guests: own.show_for_guests,
-					...(own.launcher_ids ? { launcher_ids: [...own.launcher_ids] } : {})
+					...(own.launcher_ids ? { launcher_ids: [...own.launcher_ids] } : {}),
+					...launcherSwitchesOf(own as unknown as Record<string, unknown>)
 				});
 			}
 		}

@@ -196,7 +196,6 @@ const translation = {
 	account_operationTotpReauthenticated:
 		'প্রমাণীকরণ অ্যাপ্লিকেশন দিয়ে পুনরায় প্রমাণীকরণ করা হয়েছে',
 	account_launcherTitle: 'আমার অ্যাপ্লিকেশন',
-	account_launcherDescription: 'আপনার জন্য উপলভ্য অ্যাপ্লিকেশন খুঁজুন এবং খুলুন।',
 	account_launcherLoadFailed: 'অ্যাপ্লিকেশন লোড করা যায়নি।',
 	account_launcherEmpty: 'কোনো অ্যাপ্লিকেশন উপলভ্য নেই।',
 	account_launcherSearch: 'অ্যাপ্লিকেশন খুঁজুন',

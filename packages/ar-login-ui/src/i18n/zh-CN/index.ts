@@ -181,7 +181,6 @@ const zhCN = createTranslation({
 	account_operationTotpBackupCodesRegenerated: '已重新生成备用代码',
 	account_operationTotpReauthenticated: '已使用身份验证器应用重新验证',
 	account_launcherTitle: '我的应用',
-	account_launcherDescription: '搜索并打开您可用的应用。',
 	account_launcherLoadFailed: '无法加载应用。',
 	account_launcherEmpty: '没有可用的应用。',
 	account_launcherSearch: '搜索应用',

@@ -20,7 +20,6 @@ const persistentSurfaceKeys = [
 	'login_createAccount',
 	'register_alreadyHaveAccount',
 	'account_launcherTitle',
-	'account_launcherDescription',
 	'account_launcherLoadFailed',
 	'account_launcherEmpty',
 	'account_launcherSearch',

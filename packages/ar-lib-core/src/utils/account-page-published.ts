@@ -137,6 +137,15 @@ function normalizePlacement(
     ...(normalizeLauncherIds(record.launcher_ids)
       ? { launcher_ids: normalizeLauncherIds(record.launcher_ids) }
       : {}),
+    ...(typeof record.launcher_heading === 'boolean'
+      ? { launcher_heading: record.launcher_heading }
+      : {}),
+    ...(typeof record.launcher_search === 'boolean'
+      ? { launcher_search: record.launcher_search }
+      : {}),
+    ...(typeof record.launcher_favorites === 'boolean'
+      ? { launcher_favorites: record.launcher_favorites }
+      : {}),
   };
 }
 

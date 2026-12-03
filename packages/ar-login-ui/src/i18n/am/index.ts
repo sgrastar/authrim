@@ -183,7 +183,6 @@ const translation = {
 	account_operationTotpBackupCodesRegenerated: 'የመጠባበቂያ ኮዶች እንደገና ተፈጥረዋል',
 	account_operationTotpReauthenticated: 'በማረጋገጫ መተግበሪያ ዳግም ተረጋግጧል',
 	account_launcherTitle: 'የእኔ መተግበሪያዎች',
-	account_launcherDescription: 'ለእርስዎ የሚገኙ መተግበሪያዎችን ይፈልጉ እና ይክፈቱ።',
 	account_launcherLoadFailed: 'መተግበሪያዎችን መጫን አልተቻለም።',
 	account_launcherEmpty: 'ምንም መተግበሪያዎች አይገኙም።',
 	account_launcherSearch: 'መተግበሪያዎችን ፈልግ',

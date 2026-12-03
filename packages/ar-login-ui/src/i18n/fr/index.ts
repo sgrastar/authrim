@@ -199,7 +199,6 @@ const fr = createTranslation({
 	account_operationTotpBackupCodesRegenerated: 'Codes de secours régénérés',
 	account_operationTotpReauthenticated: 'Réauthentifié par application d’authentification',
 	account_launcherTitle: 'Mes applications',
-	account_launcherDescription: 'Recherchez et ouvrez les applications auxquelles vous avez accès.',
 	account_launcherLoadFailed: 'Impossible de charger les applications.',
 	account_launcherEmpty: 'Aucune application disponible.',
 	account_launcherSearch: 'Rechercher des applications',

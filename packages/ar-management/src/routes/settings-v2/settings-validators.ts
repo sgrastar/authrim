@@ -282,6 +282,15 @@ export function validateLoginUIPatch(body: SettingsPatchRequest): {
             ) {
               throw new Error('Account page show_for_guests must be boolean');
             }
+            for (const key of [
+              'launcher_heading',
+              'launcher_search',
+              'launcher_favorites',
+            ] as const) {
+              if (placement[key] !== undefined && typeof placement[key] !== 'boolean') {
+                throw new Error(`Account page ${key} must be boolean`);
+              }
+            }
             if (placement.launcher_ids !== undefined) {
               const ids = placement.launcher_ids;
               if (

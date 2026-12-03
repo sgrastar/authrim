@@ -193,7 +193,6 @@ const translation = {
 	account_operationTotpBackupCodesRegenerated: 'Yedek kodlar yeniden oluşturuldu',
 	account_operationTotpReauthenticated: 'Doğrulama uygulaması ile yeniden doğrulandı',
 	account_launcherTitle: 'Uygulamalarım',
-	account_launcherDescription: 'Kullanabileceğiniz uygulamaları arayın ve açın.',
 	account_launcherLoadFailed: 'Uygulamalar yüklenemedi.',
 	account_launcherEmpty: 'Kullanılabilir uygulama yok.',
 	account_launcherSearch: 'Uygulamalarda ara',

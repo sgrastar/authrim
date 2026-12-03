@@ -131,6 +131,12 @@ export const enAccountPages: Record<keyof typeof jaAccountPages, string> = {
 	'ap.launchers.off': 'off',
 	'ap.launchers.gone': 'not found',
 	'ap.launchers.loadFailed': 'Could not load the launchers.',
+	'ap.launchers.heading': 'Show the heading',
+	'ap.launchers.headingNote': 'The slot shows its title and the number of apps above the tiles.',
+	'ap.launchers.search': 'Search',
+	'ap.launchers.searchNote': 'A search box and a category filter above the tiles.',
+	'ap.launchers.favorites': 'Favourites',
+	'ap.launchers.favoritesNote': 'A star on each tile and a filter for the starred apps.',
 	'ap.sample.noLaunchers': 'There are no launchers to show.',
 
 	'ap.text.title': 'Page heading and description',
