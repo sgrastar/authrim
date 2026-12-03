@@ -195,7 +195,6 @@ const ja = {
 	account_operationTotpBackupCodesRegenerated: 'バックアップコードを再生成',
 	account_operationTotpReauthenticated: '認証アプリで再認証',
 	account_launcherTitle: 'マイアプリ',
-	account_launcherDescription: '利用できるアプリを検索して開きます。',
 	account_launcherLoadFailed: 'アプリを読み込めませんでした。',
 	account_launcherEmpty: '利用できるアプリはありません。',
 	account_launcherSearch: 'アプリを検索',

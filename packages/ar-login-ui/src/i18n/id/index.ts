@@ -194,7 +194,6 @@ const id = createTranslation({
 	account_operationTotpBackupCodesRegenerated: 'Kode cadangan dibuat ulang',
 	account_operationTotpReauthenticated: 'Diautentikasi ulang dengan aplikasi autentikator',
 	account_launcherTitle: 'Aplikasi saya',
-	account_launcherDescription: 'Cari dan buka aplikasi yang tersedia untuk Anda.',
 	account_launcherLoadFailed: 'Aplikasi tidak dapat dimuat.',
 	account_launcherEmpty: 'Tidak ada aplikasi yang tersedia.',
 	account_launcherSearch: 'Cari aplikasi',
