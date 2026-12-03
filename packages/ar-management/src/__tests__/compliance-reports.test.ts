@@ -7,6 +7,9 @@ import { DatabaseSync } from './test-sqlite';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('@authrim/ar-lib-core/services/log-iceberg-read', () => ({
+  readLogIcebergNewestFirstPage: async () => null,
+  LogIcebergSnapshotExpiredError: class extends Error {},
+  LogIcebergOrderMismatchError: class extends Error {},
   readLogIcebergDataset: (...args: Parameters<typeof fixtureLogIcebergReader>) =>
     mocks.logRead(...args),
   loadLogIcebergProtectedDetail: vi.fn(async () => null),

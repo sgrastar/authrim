@@ -32,6 +32,9 @@ import { emitLogIcebergRow } from '@authrim/ar-lib-core/services/log-iceberg-emi
  */
 
 vi.mock('@authrim/ar-lib-core/services/log-iceberg-read', () => ({
+  readLogIcebergNewestFirstPage: async () => null,
+  LogIcebergSnapshotExpiredError: class extends Error {},
+  LogIcebergOrderMismatchError: class extends Error {},
   readLogIcebergDataset: async (
     env: Env & { testLogRows: (dataset: string) => Promise<LogIcebergSqlRow[]> },
     input: LogIcebergReadScope
