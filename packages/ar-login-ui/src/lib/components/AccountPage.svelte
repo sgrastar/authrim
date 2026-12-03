@@ -1585,6 +1585,9 @@
 							<AccountLauncherSection
 								title={accountWidgetTitle(field)}
 								launcherIds={placement.launcher_ids}
+								showTitle={placement.launcher_heading !== false}
+								showSearch={placement.launcher_search === true}
+								showFavorites={placement.launcher_favorites === true}
 							/>
 						{/if}
 					{/snippet}

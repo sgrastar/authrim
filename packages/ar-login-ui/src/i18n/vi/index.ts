@@ -194,7 +194,6 @@ const vi = createTranslation({
 	account_operationTotpBackupCodesRegenerated: 'Đã tạo lại mã dự phòng',
 	account_operationTotpReauthenticated: 'Đã xác thực lại bằng ứng dụng xác thực',
 	account_launcherTitle: 'Ứng dụng của tôi',
-	account_launcherDescription: 'Tìm kiếm và mở các ứng dụng dành cho bạn.',
 	account_launcherLoadFailed: 'Không thể tải ứng dụng.',
 	account_launcherEmpty: 'Không có ứng dụng nào.',
 	account_launcherSearch: 'Tìm kiếm ứng dụng',

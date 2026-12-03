@@ -190,7 +190,6 @@ const th = createTranslation({
 	account_operationTotpBackupCodesRegenerated: 'สร้างรหัสสำรองใหม่แล้ว',
 	account_operationTotpReauthenticated: 'ยืนยันตัวตนอีกครั้งด้วยแอปยืนยันตัวตนแล้ว',
 	account_launcherTitle: 'แอปพลิเคชันของฉัน',
-	account_launcherDescription: 'ค้นหาและเปิดแอปพลิเคชันที่พร้อมให้คุณใช้งาน',
 	account_launcherLoadFailed: 'ไม่สามารถโหลดแอปพลิเคชันได้',
 	account_launcherEmpty: 'ไม่มีแอปพลิเคชันที่พร้อมใช้งาน',
 	account_launcherSearch: 'ค้นหาแอปพลิเคชัน',

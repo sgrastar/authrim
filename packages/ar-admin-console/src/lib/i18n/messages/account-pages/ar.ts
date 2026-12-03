@@ -130,6 +130,12 @@ export const arAccountPages: Record<keyof typeof jaAccountPages, string> = {
 	'ap.launchers.off': 'متوقف',
 	'ap.launchers.gone': 'غير موجود',
 	'ap.launchers.loadFailed': 'تعذّر تحميل المشغّلات.',
+	'ap.launchers.heading': 'إظهار العنوان',
+	'ap.launchers.headingNote': 'تعرض المنطقة عنوانها وعدد التطبيقات فوق البلاطات.',
+	'ap.launchers.search': 'البحث',
+	'ap.launchers.searchNote': 'حقل بحث وتصفية حسب الفئة فوق البلاطات.',
+	'ap.launchers.favorites': 'المفضّلة',
+	'ap.launchers.favoritesNote': 'نجمة على كل بلاطة وتصفية للتطبيقات المميّزة بنجمة.',
 	'ap.sample.noLaunchers': 'لا توجد مشغّلات لعرضها.',
 
 	'ap.text.title': 'عنوان الصفحة ووصفها',

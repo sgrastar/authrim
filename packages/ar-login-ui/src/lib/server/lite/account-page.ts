@@ -49,6 +49,10 @@ export interface LiteAccountPlacement {
 	showForGuests: boolean;
 	/** A launcher slot's launchers by id; null: every launcher. */
 	launcherIds?: string[] | null;
+	/** A launcher slot's heading (default shown), search and favourites (default hidden). */
+	launcherHeading: boolean;
+	launcherSearch: boolean;
+	launcherFavorites: boolean;
 }
 
 export interface LiteAccountField {
@@ -116,7 +120,10 @@ export function readLiteAccountPage(json: unknown): LiteAccountPageView | null {
 						(value): value is string =>
 							typeof value === 'string' && /^[A-Za-z0-9_-]{1,96}$/u.test(value)
 					)
-				: null
+				: null,
+			launcherHeading: item.launcher_heading !== false,
+			launcherSearch: item.launcher_search === true,
+			launcherFavorites: item.launcher_favorites === true
 		});
 	}
 	const screens: LiteAccountScreen[] = [];

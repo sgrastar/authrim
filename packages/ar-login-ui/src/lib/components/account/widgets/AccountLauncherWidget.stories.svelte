@@ -18,6 +18,9 @@
 			favoriteError: '',
 			favoriteLoading: [],
 			headingLevel: 2,
+			// The page's slot switches these on; off by default.
+			showSearch: true,
+			showFavorites: true,
 			onRetry: fn(),
 			onToggleFavorite: fn()
 		},
@@ -25,7 +28,7 @@
 			docs: {
 				description: {
 					component:
-						'The applications the account can open, as tiles sized by the admin (grid width 1–8). Search, the category filter and "favourites only" filter the tiles in place; marking a favourite and loading the list are the caller\'s.'
+						"The applications the account can open, as tiles sized by the admin (grid width 1–8). The page's launcher slot switches the heading, the search (with the category filter) and the favourites on or off; the filters work in place, while marking a favourite and loading the list are the caller's."
 				}
 			}
 		}

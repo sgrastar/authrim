@@ -30,8 +30,10 @@ const json = {
 };
 
 describe('the lite launcher', () => {
+	const ON = { heading: true, search: true, favorites: true };
+
 	it('lists the applications by their own launch link, with their categories', () => {
-		const view = liteAccountLaunchers(json, new URL('https://id.example/account'), 'en');
+		const view = liteAccountLaunchers(json, new URL('https://id.example/account'), 'en', null, ON);
 		expect(view.launchers.map((item) => item.id)).toEqual(['a', 'b', 'c']);
 		expect(view.total).toBe(3);
 		expect(view.categories).toEqual(['Home', 'Work']);
@@ -47,7 +49,9 @@ describe('the lite launcher', () => {
 			liteAccountLaunchers(
 				json,
 				new URL(`https://id.example/account?${query}`),
-				'en'
+				'en',
+				null,
+				ON
 			).launchers.map((item) => item.id);
 		expect(filter('launcher_q=TEAM')).toEqual(['b']);
 		expect(filter('launcher_category=Work')).toEqual(['a', 'b']);
@@ -59,7 +63,7 @@ describe('the lite launcher', () => {
 
 	it('shows only the launchers the slot was given, and counts and filters among them', () => {
 		const url = new URL('https://id.example/account');
-		const slot = liteAccountLaunchers(json, url, 'en', ['b', 'c', 'gone']);
+		const slot = liteAccountLaunchers(json, url, 'en', ['b', 'c', 'gone'], ON);
 		expect(slot.launchers.map((item) => item.id)).toEqual(['b', 'c']);
 		expect(slot.total).toBe(2);
 		expect(slot.categories).toEqual(['Home', 'Work']);
@@ -70,6 +74,38 @@ describe('the lite launcher', () => {
 		expect(liteAccountLaunchers(json, url, 'en', ['d']).launchers).toEqual([]);
 		// The page's filters apply within the choice.
 		const favourites = new URL('https://id.example/account?launcher_favorites=1');
-		expect(liteAccountLaunchers(json, favourites, 'en', ['b', 'c']).launchers).toEqual([]);
+		expect(liteAccountLaunchers(json, favourites, 'en', ['b', 'c'], ON).launchers).toEqual([]);
+	});
+
+	it('shows no search, no categories and no favourite by default', () => {
+		const url = new URL('https://id.example/account?launcher_favorites=1&launcher_q=TEAM');
+		const view = liteAccountLaunchers(json, url, 'en');
+		expect(view.launchers.map((item) => item.id)).toEqual(['a', 'b', 'c']);
+		expect(view.categories).toEqual([]);
+		expect(view).toMatchObject({ heading: true, search: false, favorites: false });
+	});
+
+	it('ignores the query’s filters and offers no favourite when the slot switched them off', () => {
+		const url = new URL(
+			'https://id.example/account?launcher_q=TEAM&launcher_category=Work&launcher_favorites=1'
+		);
+		const off = liteAccountLaunchers(json, url, 'en', null, {
+			heading: false,
+			search: false,
+			favorites: false
+		});
+		expect(off.launchers.map((item) => item.id)).toEqual(['a', 'b', 'c']);
+		expect(off.categories).toEqual([]);
+		expect(off.filters).toEqual({ q: '', category: '', favorites: false });
+		expect(off.launchers.every((item) => !item.allowFavorite)).toBe(true);
+		expect(off).toMatchObject({ heading: false, search: false, favorites: false });
+		// Search alone: the favourites filter is still ignored.
+		const searchOnly = liteAccountLaunchers(json, url, 'en', null, {
+			heading: true,
+			search: true,
+			favorites: false
+		});
+		expect(searchOnly.launchers.map((item) => item.id)).toEqual(['b']);
+		expect(searchOnly.filters.favorites).toBe(false);
 	});
 });

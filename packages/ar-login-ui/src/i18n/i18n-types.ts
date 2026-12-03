@@ -756,10 +756,6 @@ type RootTranslation = {
 	 */
 	account_launcherTitle: string;
 	/**
-	 * S​e​a​r​c​h​ ​a​n​d​ ​o​p​e​n​ ​t​h​e​ ​a​p​p​l​i​c​a​t​i​o​n​s​ ​a​v​a​i​l​a​b​l​e​ ​t​o​ ​y​o​u​.
-	 */
-	account_launcherDescription: string;
-	/**
 	 * A​p​p​l​i​c​a​t​i​o​n​s​ ​c​o​u​l​d​ ​n​o​t​ ​b​e​ ​l​o​a​d​e​d​.
 	 */
 	account_launcherLoadFailed: string;
@@ -2904,10 +2900,6 @@ export type TranslationFunctions = {
 	 * My applications
 	 */
 	account_launcherTitle: () => LocalizedString;
-	/**
-	 * Search and open the applications available to you.
-	 */
-	account_launcherDescription: () => LocalizedString;
 	/**
 	 * Applications could not be loaded.
 	 */

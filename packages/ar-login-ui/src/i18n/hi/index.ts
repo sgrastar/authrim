@@ -193,7 +193,6 @@ const translation = {
 	account_operationTotpBackupCodesRegenerated: 'बैकअप कोड पुनर्जनित किए गए',
 	account_operationTotpReauthenticated: 'प्रमाणीकरण ऐप से पुनः प्रमाणीकरण किया गया',
 	account_launcherTitle: 'मेरे ऐप्स',
-	account_launcherDescription: 'आपके लिए उपलब्ध ऐप्स खोजें और खोलें।',
 	account_launcherLoadFailed: 'ऐप्स लोड नहीं किए जा सके।',
 	account_launcherEmpty: 'कोई ऐप उपलब्ध नहीं है।',
 	account_launcherSearch: 'ऐप्स खोजें',

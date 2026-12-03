@@ -195,7 +195,6 @@ const translation = {
 	account_operationTotpBackupCodesRegenerated: 'Wygenerowano ponownie kody zapasowe',
 	account_operationTotpReauthenticated: 'Ponownie uwierzytelniono aplikacją uwierzytelniającą',
 	account_launcherTitle: 'Moje aplikacje',
-	account_launcherDescription: 'Wyszukuj i otwieraj dostępne aplikacje.',
 	account_launcherLoadFailed: 'Nie udało się wczytać aplikacji.',
 	account_launcherEmpty: 'Brak dostępnych aplikacji.',
 	account_launcherSearch: 'Szukaj aplikacji',
