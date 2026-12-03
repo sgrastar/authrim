@@ -130,6 +130,10 @@ async function liveRows(f: Awaited<ReturnType<typeof seeded>>): Promise<string[]
   return out;
 }
 
+// These tests build real Parquet files; coverage instrumentation on shared CI runners
+// pushes several of them past the default 5 s.
+vi.setConfig({ testTimeout: 30_000 });
+
 describe('ColdCompactor', () => {
   it('merges the small files of one partition without losing or duplicating a row', async () => {
     const f = await seeded(5);
@@ -515,7 +519,7 @@ describe('ColdCompactor', () => {
     ).toBe('committed');
     const after = await list();
     expect(after.map((x) => x.recordCount).sort((a, b) => a - b)).toEqual([8100, 10_000]);
-  }, 30_000);
+  });
 
   it('stops when the merge exceeds its wall-clock budget and commits nothing', async () => {
     const f = await seeded(4);
