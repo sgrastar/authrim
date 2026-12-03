@@ -7,7 +7,12 @@ import {
   NewestFirstRows,
   type NewestFirstFile,
 } from '../newest-first.js';
-import { readSnapshotPage, readSnapshotRecords, type SnapshotScanCursor } from '../reader.js';
+import {
+  readSnapshotNewestFirst,
+  readSnapshotPage,
+  readSnapshotRecords,
+  type SnapshotScanCursor,
+} from '../reader.js';
 import type { LogArchiveRecord } from '../schema.js';
 import { ScheduledIcebergWriter } from '../writer.js';
 import { IcebergBudgetError } from '../types.js';
@@ -276,6 +281,72 @@ describe('collectNewestFirstFiles on a Pipeline table', () => {
       }
       if (limit === 1) expect(opened).toBeLessThan(4);
     }
+  });
+  it('readSnapshotNewestFirst pages through the snapshot like the full scan and stops early', async () => {
+    const { table, store } = await build();
+    const scope = {
+      table,
+      store,
+      tenantKey: 'tenant-test',
+      sourceDataset: 'core.event_log',
+      nowMs: 1_793_000_100_000,
+      skewMs: SKEW,
+      concurrency: 1,
+    };
+    const full = await readSnapshotRecords({ ...scope, sourceDatasets: ['core.event_log'] });
+    const expected = [...full.records]
+      .sort((a, b) => b.event_at - a.event_at || (a.event_id < b.event_id ? 1 : -1))
+      .map((r) => r.event_id);
+    for (const limit of [1, 2, 3, 10]) {
+      const seen: string[] = [];
+      let after: { at: number; id: string } | undefined;
+      let snapshotId: string | undefined;
+      for (let guard = 0; guard < 10; guard++) {
+        const page = await readSnapshotNewestFirst({ ...scope, limit, after, snapshotId });
+        snapshotId = page.snapshotId ?? undefined;
+        seen.push(...page.records.map((r) => r.event_id));
+        if (limit === 1 && !after) expect(page.filesRead).toBeLessThan(page.filesTotal);
+        if (!page.hasMore) break;
+        const last = page.records[page.records.length - 1];
+        after = { at: last.event_at, id: last.event_id };
+      }
+      expect(seen).toEqual(expected);
+    }
+  });
+  it('readSnapshotNewestFirst refuses to run out of file budget with a short page', async () => {
+    const { table, store } = await build();
+    await expect(
+      readSnapshotNewestFirst({
+        table,
+        store,
+        tenantKey: 'tenant-test',
+        sourceDataset: 'core.event_log',
+        nowMs: 1_793_000_100_000,
+        skewMs: SKEW,
+        limit: 10,
+        limits: { maxFiles: 2 },
+      })
+    ).rejects.toBeInstanceOf(IcebergBudgetError);
+  });
+  it('readSnapshotNewestFirst skips filtered-out files without re-reading later ones, and bounds rows across files', async () => {
+    const { table, store, base } = await build();
+    const scope = {
+      table,
+      store,
+      tenantKey: 'tenant-test',
+      sourceDataset: 'core.event_log',
+      nowMs: 1_793_000_100_000,
+      skewMs: SKEW,
+      limit: 10,
+    };
+    const filtered = await readSnapshotNewestFirst({
+      ...scope,
+      dataManifestsAddedFrom: base + 4000,
+    });
+    expect(filtered.records.map((r) => r.event_id)).toEqual(['new', 'late']);
+    await expect(readSnapshotNewestFirst({ ...scope, limits: { maxRows: 2 } })).rejects.toThrow(
+      'row budget'
+    );
   });
   it('reads every page of a file before treating it as read (newest row on a later page)', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });

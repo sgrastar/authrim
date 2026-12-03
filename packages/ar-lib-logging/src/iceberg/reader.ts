@@ -1,4 +1,11 @@
 import { findSnapshotFile, type ManifestScanPosition } from './manifest-scan.js';
+import {
+  collectNewestFirstFiles,
+  NewestFirstPlan,
+  NewestFirstRows,
+  type NewestFirstFile,
+  type NewestFirstPosition,
+} from './newest-first.js';
 import { splitManifestEntries } from 'icebird/src/manifest.js';
 import { fetchDeleteMaps } from 'icebird/src/fetch.js';
 import { applicablePositionDeletes, deleteFileAppliesToDataEntry } from 'icebird/src/delete.js';
@@ -303,6 +310,8 @@ async function readPage(
     startPosition?: ManifestScanPosition;
     /** Internal: only locate the next candidate data file; read none of it. */
     locateOnly?: boolean;
+    /** Internal: read nothing unless the located data file is exactly this entry. */
+    onlyEntry?: { manifest: number; entry: number };
   }
 ): Promise<SnapshotPageResult & { located?: ManifestScanPosition }> {
   const limits = validateRead(options);
@@ -391,6 +400,13 @@ async function readPage(
         : {}),
     };
   }
+  if (
+    options.onlyEntry &&
+    (!selected.data ||
+      selected.data.position.manifest !== options.onlyEntry.manifest ||
+      selected.data.position.entry !== options.onlyEntry.entry)
+  )
+    return { ...base, records: [], complete: true };
   if (!selected.data)
     return selected.continuation
       ? {
@@ -771,6 +787,153 @@ async function scanSnapshotRecords(
 }
 export function readSnapshotRecords(options: SnapshotReadOptions): Promise<SnapshotReadResult> {
   return scanSnapshotRecords(options);
+}
+
+export interface NewestFirstReadOptions extends Omit<
+  SnapshotReadOptions,
+  'eventIds' | 'subjectIds' | 'sourceDatasets'
+> {
+  /** Exactly one dataset: order and `after` use `event_at` and event id only. */
+  sourceDataset: string;
+  /** Rows to return; one more settled row is needed to prove `hasMore`. */
+  limit: number;
+  /** Last row of the previous page: only strictly older rows are returned. */
+  after?: NewestFirstPosition;
+  /** Clock difference allowed between the `event_at` stamp and the provider ingest time. */
+  skewMs: number;
+}
+export interface NewestFirstReadResult {
+  tableUuid: string;
+  snapshotId: string | null;
+  sequenceNumber: number;
+  /** At most `limit` rows, newest first, each proven newer than every unread file. */
+  records: LogArchiveRecord[];
+  hasMore: boolean;
+  /** Candidate data files after window pruning, and how many of them were opened. */
+  filesTotal: number;
+  filesRead: number;
+}
+
+/** Reads every page of one data file (a file is read only when its pages leave its own entry). */
+async function readWholeDataFile(
+  options: SnapshotPageOptions & { resolver: ReturnType<typeof safeReadResolver> },
+  file: NewestFirstFile,
+  pageSize: number,
+  budget: { pages: number; maxRows: number; seen: Set<string>; failed: boolean }
+): Promise<LogArchiveRecord[]> {
+  const out: LogArchiveRecord[] = [];
+  let cursor: SnapshotScanCursor | undefined;
+  let startPosition: ManifestScanPosition | undefined = {
+    manifest: file.manifest,
+    entry: file.entry,
+    row: 0,
+  };
+  try {
+    for (;;) {
+      // A failure elsewhere in the batch stops every file from starting another page.
+      if (budget.failed) throw new Error('Archive newest-first read aborted');
+      if (++budget.pages > 128)
+        throw new IcebergBudgetError('Archive complete scan requires a cursor');
+      const result = await readPage({
+        ...options,
+        pageSize,
+        cursor,
+        startPosition,
+        onlyEntry: { manifest: file.manifest, entry: file.entry },
+      });
+      startPosition = undefined;
+      // Charged as each page arrives (synchronously), so parallel files share one row budget.
+      for (const row of result.records) {
+        budget.seen.add(JSON.stringify([row.tenant_key, row.source_dataset, row.event_id]));
+        if (budget.seen.size > budget.maxRows)
+          throw new IcebergBudgetError('Archive materialized row budget exceeded');
+      }
+      out.push(...result.records);
+      const next = result.nextCursor?.position;
+      if (result.complete || !next || next.manifest !== file.manifest || next.entry !== file.entry)
+        return out;
+      cursor = result.nextCursor;
+    }
+  } catch (error) {
+    budget.failed = true;
+    throw error;
+  }
+}
+
+/**
+ * Newest-first page of one fixed snapshot of a Pipeline table, reading only as many data files
+ * as needed: files are opened in descending order of their `event_at` ceiling and reading stops
+ * once `limit + 1` rows are newer than every unread file. Budget exhaustion before that point
+ * throws (never a short page); `snapshotId` pins the snapshot for follow-up pages.
+ */
+export async function readSnapshotNewestFirst(
+  options: NewestFirstReadOptions
+): Promise<NewestFirstReadResult> {
+  const { sourceDataset, limit, after, skewMs, ...rest } = options;
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 1000)
+    throw new Error('Invalid newest-first limit');
+  const scope: SnapshotReadOptions = {
+    ...rest,
+    sourceDatasets: [sourceDataset],
+    // `after.at + 1` must stay a safe integer; at the very top the rows' own position check decides.
+    ...(after && after.at < Number.MAX_SAFE_INTEGER
+      ? { eventAtTo: Math.min(rest.eventAtTo ?? Number.MAX_SAFE_INTEGER, after.at + 1) }
+      : {}),
+  };
+  const limits = validateRead(scope);
+  const metadata = scope.table.metadata;
+  if (inspectLogArchiveTable(metadata).mode !== 'pipeline')
+    throw new Error('Newest-first reads require a Pipeline table');
+  const { id, sequence } = snapshotIdentity(scope);
+  const base = { tableUuid: metadata['table-uuid'], snapshotId: id, sequenceNumber: sequence };
+  if (id === null) return { ...base, records: [], hasMore: false, filesTotal: 0, filesRead: 0 };
+  const resolver = newResolver(scope, limits);
+  const plan = new NewestFirstPlan(
+    await collectNewestFirstFiles({
+      metadata,
+      snapshotId: id,
+      resolver,
+      skewMs,
+      eventAtFrom: scope.eventAtFrom,
+      maxFiles: limits.maxFiles,
+    })
+  );
+  const rows = new NewestFirstRows(after, limits.maxRows);
+  const pageOptions = { ...scope, snapshotId: id, resolver };
+  const pageSize = Math.min(128, limits.maxRows);
+  const budget = {
+    pages: 0,
+    maxRows: limits.maxRows,
+    seen: new Set<string>(),
+    failed: false,
+  };
+  let filesRead = 0;
+  const finish = (page: ReturnType<NewestFirstRows['page']>) =>
+    page.state === 'ready'
+      ? {
+          ...base,
+          records: page.rows,
+          hasMore: page.hasMore,
+          filesTotal: plan.files.length,
+          filesRead,
+        }
+      : undefined;
+  for (;;) {
+    const ready = finish(rows.page(limit, plan.frontier));
+    if (ready) return ready;
+    const batch = plan.take(normalizeArchiveReadConcurrency(scope.concurrency));
+    if (!batch.length) throw new Error('Newest-first planner exhausted without a page');
+    const results = await Promise.all(
+      batch.map(({ file }) => readWholeDataFile(pageOptions, file, pageSize, budget))
+    );
+    // Rows enter and files complete only after the whole batch read, so a failure above never
+    // leaves a half-read file marked as read.
+    batch.forEach(({ index }, i) => {
+      rows.add(results[i]);
+      plan.markRead(index);
+      filesRead++;
+    });
+  }
 }
 
 /** Source-delete proof is private and includes expired rows, including expiry
