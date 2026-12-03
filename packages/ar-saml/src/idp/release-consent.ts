@@ -6,7 +6,9 @@
  * Asked: the consent documents the SP's sign-in Flow requires at single sign-on that the person
  * has not agreed to, and the information release (saml-release-consent.ts in ar-lib-core) unless
  * the SP is trusted, its setting does not ask (its required items go), or the person's last
- * decision still answers today's items. The answer comes back on the consent challenge: the
+ * decision still answers today's items. When it answers some of them (an item was added since),
+ * only the rest is asked and the earlier answers are carried into the new decision. The answer
+ * comes back on the consent challenge: the
  * request resumes, the decision is checked against the request, the person, the session, today's
  * items and the current record, and the challenge is used up once.
  */
@@ -14,6 +16,7 @@ import type { Context } from 'hono';
 import type {
   DatabaseAdapter,
   Env,
+  InformationReleaseAsk,
   NameIDFormat,
   SAMLSPConfig,
   SamlReleaseConsentChallengeMetadata,
@@ -22,6 +25,8 @@ import type {
 import {
   automaticReleaseApproval,
   buildIssuerUrl,
+  carriedReleaseAnswers,
+  type CarriedReleaseAnswers,
   checkUserConsentSatisfaction,
   findSamlSpReleaseConsent,
   findSamlSpReleaseConsentGeneration,
@@ -218,6 +223,7 @@ export async function resolveSAMLReleaseConsent(
       documents,
       items,
       presentationKey,
+      ask: setting.ask,
     });
     if (answered) return answered;
   }
@@ -229,10 +235,21 @@ export async function resolveSAMLReleaseConsent(
       : null
     : automaticReleaseApproval(setting, trusted);
   let approval = automatic?.approval ?? null;
+  // Earlier answers that still hold when the decision as a whole no longer does (an item was
+  // added, or became required): the screen asks only for the rest.
+  let carried: (CarriedReleaseAnswers & { revision: number }) | null = null;
   if (!approval && !env.SAML_RUNTIME_PORTS) {
     const record = await findSamlSpReleaseConsent(account, { ...key, consentGeneration });
-    approval =
-      record && !record.refused ? reusableReleaseApproval(setting, record, candidates) : null;
+    if (record && !record.refused) {
+      approval = reusableReleaseApproval(setting, record, candidates);
+      if (!approval) {
+        const answers = carriedReleaseAnswers(setting, record, candidates);
+        // Nothing left to ask (items were only removed, asked when they change): all are asked.
+        if (answers && answers.approved.length + answers.declined.length < items.length) {
+          carried = { ...answers, revision: record.revision };
+        }
+      }
+    }
   }
   if (approval && documents.length === 0) {
     return { kind: 'issue', approval, consentGeneration };
@@ -261,6 +278,7 @@ export async function resolveSAMLReleaseConsent(
             purpose_statement_id: setting.purpose_statement_id,
             presentation_key: presentationKey,
             consent_generation: consentGeneration,
+            ...(carried ? { carried } : {}),
           },
         }),
   };
@@ -296,6 +314,8 @@ async function takeAnsweredChallenge(
     documents: string[];
     items: SamlReleaseItem[];
     presentationKey: string;
+    /** The SP's setting now: answers carried from before are not taken once it asks every time. */
+    ask: InformationReleaseAsk;
   }
 ): Promise<SAMLReleaseConsentOutcome | null> {
   const id = input.pendingChallengeId as string;
@@ -332,9 +352,12 @@ async function takeAnsweredChallenge(
   // A refusal ends this request, whatever changed since.
   if (!decision.approved) {
     await consume();
+    // The screen's answer was not kept (the record it carried answers from changed meanwhile):
+    // the request is refused and the current record stands.
+    if (decision.superseded) return { kind: 'refused' };
     // The screen claimed the refusal but could not keep it (its write failed): it is kept now, so
     // an earlier approval no longer answers the next request. Best effort: the request is refused
-    // either way.
+    // either way. Carried answers are kept only under the record they came from.
     if (metadata.release && decision.decision_revision === undefined) {
       const items = metadata.release.items.map((item) => item.key);
       await recordSamlSpReleaseDecision(now.account, {
@@ -349,9 +372,13 @@ async function takeAnsweredChallenge(
           mode: metadata.release.ask,
           basis: 'user',
           refused: true,
+          labels: Object.fromEntries(metadata.release.items.map((item) => [item.key, item.label])),
         },
         operationId: input.operationId,
         now: decision.decided_at,
+        ...(metadata.release.carried
+          ? { expectedRevision: metadata.release.carried.revision }
+          : {}),
       }).catch(() => undefined);
     }
     return { kind: 'refused' };
@@ -360,6 +387,14 @@ async function takeAnsweredChallenge(
   if (now.documents.length > 0) return null;
   let approval: string[] | null = null;
   if (metadata.release) {
+    // A claim with carried answers that was not written (a conflict found meanwhile, or a
+    // double-submitted resume read it before the screen replaced it with `superseded`) must not
+    // fall through to the record another tab wrote: that record may hold answers this screen
+    // changed. The request is refused and nothing is written.
+    if (metadata.release.carried && decision.decision_revision === undefined) {
+      await consume();
+      return { kind: 'refused' };
+    }
     const record = await findSamlSpReleaseConsent(now.account, {
       tenantId: input.tenantId,
       userId: input.session.userId,
@@ -372,6 +407,7 @@ async function takeAnsweredChallenge(
       metadata.release.consent_generation !== now.consentGeneration ||
       metadata.release.presentation_key !== now.presentationKey ||
       !sameItems(metadata.release.items, now.items) ||
+      (metadata.release.carried && now.ask === 'every_time') ||
       !record ||
       record.refused ||
       decision.decision_revision === undefined ||

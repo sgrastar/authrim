@@ -112,9 +112,9 @@ export const DRAFT_PAGES: readonly DraftPage[] = [
 	{ id: 'integrations/plugins', scope: 'tenant' },
 	{ id: 'settings/general', scope: 'tenant' },
 	{ id: 'settings/domains', scope: 'tenant' },
-	{ id: 'settings/signing-keys', scope: 'tenant' },
+	{ id: 'authentication/signing-keys', scope: 'tenant' },
 	{ id: 'settings/compliance', scope: 'tenant' },
-	{ id: 'settings/runtime', scope: 'tenant' },
+	{ id: 'monitoring/runtime', scope: 'tenant' },
 	{
 		id: 'settings/team',
 		scope: 'tenant',
@@ -774,7 +774,8 @@ place('monitoring/log-settings', 'Permission check logs', {
 	search: ['audit.check_api_mode']
 });
 place('monitoring/log-settings', 'Log storage', {
-	primary: ['log-storage.d1_retention_days']
+	primary: ['log-storage.d1_retention_days'],
+	advanced: ['log-storage.archive_read_concurrency']
 });
 place('monitoring/log-settings', 'Console notices', {
 	advanced: ['admin-notices.retention_days']
@@ -840,7 +841,7 @@ place('settings/compliance', 'Audit and data residency', {
 	]
 });
 place(
-	'settings/runtime',
+	'monitoring/runtime',
 	'Conformance testing',
 	{ advanced: ['feature.conformance_enabled'] },
 	{

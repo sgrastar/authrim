@@ -183,7 +183,6 @@ const translation = {
 	account_operationTotpBackupCodesRegenerated: 'የመጠባበቂያ ኮዶች እንደገና ተፈጥረዋል',
 	account_operationTotpReauthenticated: 'በማረጋገጫ መተግበሪያ ዳግም ተረጋግጧል',
 	account_launcherTitle: 'የእኔ መተግበሪያዎች',
-	account_launcherDescription: 'ለእርስዎ የሚገኙ መተግበሪያዎችን ይፈልጉ እና ይክፈቱ።',
 	account_launcherLoadFailed: 'መተግበሪያዎችን መጫን አልተቻለም።',
 	account_launcherEmpty: 'ምንም መተግበሪያዎች አይገኙም።',
 	account_launcherSearch: 'መተግበሪያዎችን ፈልግ',
@@ -392,6 +391,9 @@ const translation = {
 	consent_release_saml_nameid_email: 'የኢሜይል አድራሻዎ (ለዚህ አገልግሎት መለያዎ)',
 	consent_release_hint: 'እንደ አስፈላጊ የተመለከቱ ንጥሎች ከፈቀዱ ሁልጊዜ ይጋራሉ። መጋራት የማይፈልጓቸውን አማራጭ ንጥሎች ምልክት ያንሱ።',
 	consent_release_purpose: 'ዓላማ',
+	consent_release_deferred: '(ከፈቀዱ በኋላ ይፈጠራል)',
+	consent_release_carried_hint:
+		'{count} ንጥሎች የቀድሞ መልስዎን ይጠብቃሉ። እዚህ አሁን መልስ የሚያስፈልጋቸው ንጥሎች ብቻ ይታያሉ።',
 	consent_claim_sub: 'የመለያ መለያ',
 	consent_claim_name: 'ሙሉ ስም',
 	consent_claim_given_name: 'የመጀመሪያ ስም',

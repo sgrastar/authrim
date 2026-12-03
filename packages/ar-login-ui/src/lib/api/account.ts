@@ -219,6 +219,8 @@ export type AccountSamlSpConsent = {
 		decidedAt: number;
 		/** The person refused the SP on the consent screen. */
 		refused?: boolean;
+		/** What the items were called on the consent screen (item key → label), when recorded. */
+		labels?: Record<string, string>;
 	};
 };
 
@@ -296,6 +298,10 @@ export type AccountPageDefinition = {
 		show_for_guests: boolean;
 		/** A launcher slot's launchers by id; absent: every launcher. */
 		launcher_ids?: string[];
+		/** A launcher slot's heading (absent: shown), search and favourites (absent: hidden). */
+		launcher_heading?: boolean;
+		launcher_search?: boolean;
+		launcher_favorites?: boolean;
 	}>;
 };
 

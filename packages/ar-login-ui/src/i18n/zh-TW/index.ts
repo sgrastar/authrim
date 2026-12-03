@@ -182,7 +182,6 @@ const zhTW = createTranslation({
 	account_operationTotpBackupCodesRegenerated: '已重新產生備用代碼',
 	account_operationTotpReauthenticated: '已使用驗證器應用程式重新驗證',
 	account_launcherTitle: '我的應用程式',
-	account_launcherDescription: '搜尋並開啟您可用的應用程式。',
 	account_launcherLoadFailed: '無法載入應用程式。',
 	account_launcherEmpty: '沒有可用的應用程式。',
 	account_launcherSearch: '搜尋應用程式',

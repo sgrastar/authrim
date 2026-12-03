@@ -60,8 +60,74 @@ export function releaseItemLabel(
 /**
  * What a recorded release item is called on the account page: a SAML SP's items are recorded by
  * key (`["attribute", name, format]` or `["nameid", format]`), an OIDC service's by claim name.
+ * An attribute is called what the consent screen called it when the record kept that (`labels`);
+ * an older record shows the attribute's name.
  */
-export function recordedReleaseItemLabel(LL: TranslationFunctions, name: string): string {
+/**
+ * The friendly names of attributes commonly sent by their OID (standard LDAP, eduPerson, SCHAC,
+ * and the Japanese and Korean academic federations' own), for a record that kept no label.
+ */
+const WELL_KNOWN_ATTRIBUTE_NAMES: Readonly<Record<string, string>> = {
+	'urn:oid:0.9.2342.19200300.100.1.1': 'uid',
+	'urn:oid:0.9.2342.19200300.100.1.3': 'mail',
+	'urn:oid:2.5.4.3': 'cn',
+	'urn:oid:2.5.4.4': 'sn',
+	'urn:oid:2.5.4.10': 'o',
+	'urn:oid:2.5.4.11': 'ou',
+	'urn:oid:2.5.4.12': 'title',
+	'urn:oid:2.5.4.20': 'telephoneNumber',
+	'urn:oid:2.5.4.42': 'givenName',
+	'urn:oid:2.16.840.1.113730.3.1.39': 'preferredLanguage',
+	'urn:oid:2.16.840.1.113730.3.1.241': 'displayName',
+	'urn:oid:1.3.6.1.4.1.5923.1.1.1.1': 'eduPersonAffiliation',
+	'urn:oid:1.3.6.1.4.1.5923.1.1.1.2': 'eduPersonNickname',
+	'urn:oid:1.3.6.1.4.1.5923.1.1.1.3': 'eduPersonOrgDN',
+	'urn:oid:1.3.6.1.4.1.5923.1.1.1.4': 'eduPersonOrgUnitDN',
+	'urn:oid:1.3.6.1.4.1.5923.1.1.1.5': 'eduPersonPrimaryAffiliation',
+	'urn:oid:1.3.6.1.4.1.5923.1.1.1.6': 'eduPersonPrincipalName',
+	'urn:oid:1.3.6.1.4.1.5923.1.1.1.7': 'eduPersonEntitlement',
+	'urn:oid:1.3.6.1.4.1.5923.1.1.1.8': 'eduPersonPrimaryOrgUnitDN',
+	'urn:oid:1.3.6.1.4.1.5923.1.1.1.9': 'eduPersonScopedAffiliation',
+	'urn:oid:1.3.6.1.4.1.5923.1.1.1.10': 'eduPersonTargetedID',
+	'urn:oid:1.3.6.1.4.1.5923.1.1.1.11': 'eduPersonAssurance',
+	'urn:oid:1.3.6.1.4.1.5923.1.1.1.12': 'eduPersonPrincipalNamePrior',
+	'urn:oid:1.3.6.1.4.1.5923.1.1.1.13': 'eduPersonUniqueId',
+	'urn:oid:1.3.6.1.4.1.5923.1.1.1.16': 'eduPersonOrcid',
+	'urn:oid:1.3.6.1.4.1.5923.1.5.1.1': 'isMemberOf',
+	'urn:oid:1.3.6.1.4.1.25178.1.2.9': 'schacHomeOrganization',
+	'urn:oid:1.3.6.1.4.1.25178.1.2.10': 'schacHomeOrganizationType',
+	'urn:oid:1.3.6.1.4.1.25178.1.2.14': 'schacPersonalUniqueCode',
+	'urn:oid:1.3.6.1.4.1.25178.1.2.15': 'schacPersonalUniqueID',
+	'urn:oid:1.3.6.1.4.1.32264.1.1.1': 'jaSn',
+	'urn:oid:1.3.6.1.4.1.32264.1.1.2': 'jaGivenName',
+	'urn:oid:1.3.6.1.4.1.32264.1.1.3': 'jaDisplayName',
+	'urn:oid:1.3.6.1.4.1.32264.1.1.4': 'jaOrganizationName',
+	'urn:oid:1.3.6.1.4.1.32264.1.1.5': 'jaOrganizationalUnitName',
+	'urn:oid:1.3.6.1.4.1.32264.1.1.6': 'gakuninScopedPersonalUniqueCode',
+	'urn:oid:1.3.6.1.4.1.14305.1.10.1.1.16': 'koResearcherNumber',
+	'urn:oid:1.3.6.1.4.1.14305.1.10.1.1.39': 'koHomePostalAddress',
+	'urn:oid:1.3.6.1.4.1.14305.1.10.1.4.3': 'koCommonName',
+	'urn:oid:1.3.6.1.4.1.14305.1.10.1.4.4': 'koSurname',
+	'urn:oid:1.3.6.1.4.1.14305.1.10.1.4.10': 'koOrganizationName',
+	'urn:oid:1.3.6.1.4.1.14305.1.10.1.4.11': 'koOrganizationUnitName',
+	'urn:oid:1.3.6.1.4.1.14305.1.10.1.4.12': 'koOrganizationCode',
+	'urn:oid:1.3.6.1.4.1.14305.1.10.1.4.16': 'koPostalAddress',
+	'urn:oid:1.3.6.1.4.1.14305.1.10.1.4.22': 'koGivenName',
+	'urn:oid:2.16.756.1.2.5.1.1.1': 'swissEduPersonUniqueID',
+	'urn:oid:2.16.756.1.2.5.1.1.4': 'swissEduPersonHomeOrganization',
+	'urn:oid:2.16.756.1.2.5.1.1.5': 'swissEduPersonHomeOrganizationType'
+};
+
+/** An attribute's friendly name when its name is a well-known OID; else the name itself. */
+export function wellKnownAttributeName(name: string): string {
+	return Object.hasOwn(WELL_KNOWN_ATTRIBUTE_NAMES, name) ? WELL_KNOWN_ATTRIBUTE_NAMES[name] : name;
+}
+
+export function recordedReleaseItemLabel(
+	LL: TranslationFunctions,
+	name: string,
+	labels?: Readonly<Record<string, string>> | null
+): string {
 	if (name.startsWith('[')) {
 		try {
 			const key: unknown = JSON.parse(name);
@@ -69,7 +135,10 @@ export function recordedReleaseItemLabel(LL: TranslationFunctions, name: string)
 				return releaseItemLabel(LL, { name, kind: 'nameid', label: key[1] });
 			}
 			if (Array.isArray(key) && key[0] === 'attribute' && typeof key[1] === 'string') {
-				return key[1];
+				const label = labels?.[name];
+				return typeof label === 'string' && label.trim().length > 0
+					? label
+					: wellKnownAttributeName(key[1]);
 			}
 		} catch {
 			// Not a key: shown as it is.
@@ -165,6 +234,20 @@ function releaseNames(value: unknown): string[] {
 		.slice(0, MAX_ACCOUNT_RELEASE_NAMES);
 }
 
+const MAX_ACCOUNT_LABEL_LENGTH = 200;
+
+/** The recorded labels (item key → label) as the API's value; null when there are none. */
+function releaseLabels(value: unknown): Record<string, string> | null {
+	if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+	const entries = Object.entries(value as Record<string, unknown>).filter(
+		(entry): entry is [string, string] =>
+			typeof entry[1] === 'string' &&
+			entry[1].trim().length > 0 &&
+			entry[1].length <= MAX_ACCOUNT_LABEL_LENGTH
+	);
+	return entries.length > 0 ? Object.fromEntries(entries) : null;
+}
+
 /**
  * What the account page shows about the information a service is given, as label/value rows:
  * the items the user approved and declined, or how it was decided for them (a trusted service,
@@ -190,8 +273,9 @@ export function accountReleaseRows(
 			if (record.refused === true) {
 				return [{ label, value: LL.account_consentInformationRefused() }];
 			}
+			const labels = releaseLabels(record.labels);
 			const list = (names: string[]) =>
-				names.map((name) => recordedReleaseItemLabel(LL, name)).join(', ');
+				names.map((name) => recordedReleaseItemLabel(LL, name, labels)).join(', ');
 			const approved = releaseNames(record.approved);
 			const declined = releaseNames(record.declined);
 			const rows = [{ label, value: list(approved) || LL.account_consentInformationNone() }];

@@ -244,14 +244,21 @@ function bindingGraphs(binding: unknown): unknown[][] {
  * Such an SP names only its mapping set (buildFederationRuntimeConfig): nobody set a policy for
  * it, and with none the runtime adds no destination entry, so every mapped attribute would be
  * dropped. Its policy is its Destination Profile's own: each field required or optional as the
- * profile says, the default the console gives an SP it binds itself. A stored provider, even one
- * made from the federation, keeps the policy the Admin API checked for it.
+ * profile says, the default the console gives an SP it binds itself. The federation may also name
+ * attributes it requires of every SP (`requiredNames`, from its spRelease): those are required
+ * even when the profile reads them optional; names the profile lacks are ignored. A stored
+ * provider, even one made from the federation, keeps the policy the Admin API checked for it.
  */
 export function federationReleasePolicy(
-  fields: readonly Pick<DestinationProfileConsentField, 'key' | 'required'>[]
+  fields: readonly Pick<DestinationProfileConsentField, 'key' | 'required'>[],
+  requiredNames?: readonly string[]
 ): DestinationFieldReleasePolicies {
+  const federationRequired = new Set(requiredNames ?? []);
   return Object.fromEntries(
-    fields.map((field) => [field.key, field.required ? 'required' : 'optional'])
+    fields.map((field) => [
+      field.key,
+      field.required || federationRequired.has(field.key) ? 'required' : 'optional',
+    ])
   );
 }
 
@@ -274,7 +281,7 @@ export async function resolveSAMLRuntimeIdentityMapping(
     );
   }
   if (configured?.catalog || configured?.defaultBinding || configured?.bindings?.length) {
-    return configured;
+    return withoutMappingOwner(configured);
   }
 
   const adapter = requireAdminDatabaseAdapter(env, 'saml-identity-mapping');
@@ -287,6 +294,40 @@ export async function resolveSAMLRuntimeIdentityMapping(
     spConfig,
   });
   return compiled.runtime;
+}
+
+/**
+ * An inline mapping (saved with the SP's config) without any owner it names: only the runtime
+ * compiler records `ownerTenantId`, from the Mapping Set's activation, and a release that reads
+ * the tenant's own fields trusts no other record of it.
+ */
+function withoutMappingOwner(
+  config: SAMLIdentityMappingReleaseConfig
+): SAMLIdentityMappingReleaseConfig {
+  const namesOwner = (binding: object) =>
+    (binding as { ownerTenantId?: string }).ownerTenantId !== undefined;
+  const nameId = config.nameId;
+  if (
+    !namesOwner(config) &&
+    !(config.defaultBinding && namesOwner(config.defaultBinding)) &&
+    !config.bindings?.some(namesOwner) &&
+    !(nameId && namesOwner(nameId))
+  ) {
+    return config;
+  }
+  const { ownerTenantId: _inline, defaultBinding, bindings, nameId: _nameId, ...rest } = config;
+  return {
+    ...rest,
+    ...(defaultBinding ? { defaultBinding: withoutBindingOwner(defaultBinding) } : {}),
+    ...(bindings ? { bindings: bindings.map(withoutBindingOwner) } : {}),
+    // The NameID graph is spread over the binding when the NameID is made (release-items).
+    ...(nameId ? { nameId: withoutBindingOwner(nameId) } : {}),
+  };
+}
+
+function withoutBindingOwner<T extends object>(binding: T): Omit<T, 'ownerTenantId'> {
+  const { ownerTenantId: _inline, ...rest } = binding as T & { ownerTenantId?: string };
+  return rest;
 }
 
 /** Where a mapping writes the persistent NameID it makes. */
@@ -392,7 +433,11 @@ async function compileSAMLRuntimeIdentityMappingFromAdapters(input: {
   let fieldPolicies = configured?.destinationFieldPolicies;
   if (!fieldPolicies && spConfig.aggregateImport?.runtimeResolved) {
     const profile = await loadDescriptor();
-    if (profile) fieldPolicies = federationReleasePolicy(profile.fields);
+    if (profile)
+      fieldPolicies = federationReleasePolicy(
+        profile.fields,
+        configured?.federationRequiredAttributes
+      );
   }
   const policyKeys = Object.keys(fieldPolicies ?? {});
   let catalog = binding.catalog;
@@ -447,6 +492,7 @@ async function compileSAMLRuntimeIdentityMappingFromAdapters(input: {
     id: binding.id,
     role: 'idp',
     tenantId,
+    ownerTenantId,
     localEntityId: idpEntityId,
     partnerEntityId: spConfig.entityId,
     catalog,

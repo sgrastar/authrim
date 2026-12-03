@@ -25,6 +25,7 @@
 	import { requestedNote, type RequestedCounts } from './requested-attributes-model.js';
 	import { SAMPLE_USER_FEATURES } from './sample-user.js';
 	import DestinationProfileEditor from './destination-profile/DestinationProfileEditor.svelte';
+	import type { MappingField } from '#lib/ui/patterns/mapping-model.js';
 	import type { DestinationProfileSaved } from '#lib/api/destination-profiles.js';
 	import { servingVersion, type MappingDestinationProfile } from '#lib/api/mapping-set.js';
 
@@ -55,6 +56,15 @@
 		 * under an attribute of the mapping how many of them require it (see `requestedNote`).
 		 */
 		requested?: RequestedCounts | null;
+		/**
+		 * A federation only: the attributes every service of it must receive, ticked on the mapping's
+		 * rows. Null: no such column.
+		 */
+		required?: {
+			value: readonly string[];
+			onchange: (next: string[]) => void;
+			hint?: string;
+		} | null;
 		/** Show the test-user explanation (not for a federation, which has no one service to test against). */
 		explain?: boolean;
 		/**
@@ -72,6 +82,7 @@
 		outputChosen = $bindable(false),
 		sendable = $bindable(null),
 		requested = null,
+		required = null,
 		readonly = false,
 		disabled = false,
 		pending = $bindable(false),
@@ -197,6 +208,33 @@
 	const canCopy = $derived(!!shared?.detail && !shared.readonlyReason);
 	/** An output source is being made or changed: the mapping waits until that is done or left. */
 	const profileBusy = $derived(profileEditor !== null);
+	/** The targets with the federation's required attributes marked (NameID is always required). */
+	const mappingTargets = $derived.by(() => {
+		const targets = shared?.context?.targets ?? [];
+		if (!required || section === 'output') return targets;
+		return targets.map((target) =>
+			target.ref?.namespace === 'saml.attribute'
+				? { ...target, required: required.value.includes(target.key) }
+				: target
+		);
+	});
+	const requiredControl = $derived(
+		required && section !== 'output'
+			? {
+					has: (key: string) => required.value.includes(key),
+					set: (key: string, on: boolean) => {
+						const rest = required.value.filter((name) => name !== key);
+						required.onchange(on ? [...rest, key] : rest);
+					},
+					eligible: (target: MappingField) => target.ref?.namespace === 'saml.attribute',
+					// Not `!shared.newKey`: a mapping only looked at still takes this tick (BusyScope isolate).
+					disabled: readonly || disabled || !!shared?.locked || profileBusy,
+					columnLabel: t('map.required.col'),
+					label: (target: MappingField) =>
+						t('map.required.label', { name: target.label || target.key })
+				}
+			: null
+	);
 	/** What cannot be saved yet, in words ('' when nothing stops it). */
 	const blockedReason = $derived.by(() => {
 		if (!shared) return '';
@@ -425,6 +463,7 @@
 				<!-- A mapping that exists is only looked at (and chosen); one being made can be edited. -->
 				<BusyScope busy={disabled || readonly || shared.locked || profileBusy || !shared.newKey}>
 					<div class="stack">
+						{#if required?.hint}<Callout tone="info">{required.hint}</Callout>{/if}
 						<MappingSetPanel
 							title={shared.form.value.name}
 							rename={shared.newKey
@@ -442,7 +481,8 @@
 								? t('mc.ch.usedBy', { count: shared.detail.references.count })
 								: undefined}
 							sources={shared.context.sources}
-							targets={shared.context.targets}
+							targets={mappingTargets}
+							{requiredControl}
 							bind:mappings={shared.form.value.mappings}
 							bind:invalid
 							targetNote={requested ? (key) => requestedNote(requested, key) : undefined}

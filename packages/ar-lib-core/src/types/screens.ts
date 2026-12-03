@@ -315,6 +315,14 @@ export interface AccountPageScreenPlacement {
    * shows every launcher the user may see; present, only those (an empty list shows none).
    */
   launcher_ids?: string[];
+  /**
+   * For a screen with the launcher widget: whether the slot shows its heading (absent: shown),
+   * the search and category filter (absent: not shown) and the favourites (the stars on the tiles
+   * and the favourites filter; absent: not shown).
+   */
+  launcher_heading?: boolean;
+  launcher_search?: boolean;
+  launcher_favorites?: boolean;
 }
 
 export interface AccountPageLocalization {

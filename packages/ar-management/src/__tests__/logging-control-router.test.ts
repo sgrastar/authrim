@@ -34,6 +34,9 @@ const mockAdapter = vi.hoisted(() => {
 });
 
 vi.mock('@authrim/ar-lib-core/services/log-iceberg-read', () => ({
+  readLogIcebergNewestFirstPage: async () => null,
+  LogIcebergSnapshotExpiredError: class extends Error {},
+  LogIcebergOrderMismatchError: class extends Error {},
   readLogIcebergDataset: vi.fn(async () => ({
     rows: [],
     hasArchive: false,

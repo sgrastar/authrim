@@ -418,6 +418,9 @@ export async function listAccountConsentsHandler(c: Context<{ Bindings: Env }>):
             declined: row.release.basis === 'user' ? row.release.declined : [],
             decidedAt: row.decidedAt,
             ...(row.release.refused ? { refused: true } : {}),
+            ...(row.release.basis === 'user' && row.release.labels
+              ? { labels: row.release.labels }
+              : {}),
           }
         : undefined,
   }));

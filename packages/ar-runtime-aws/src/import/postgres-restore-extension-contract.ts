@@ -880,6 +880,7 @@ export const POSTGRES_RESTORE_EXTENSION_CONTRACTS: readonly PostgresRestoreTable
       'decided_at',
       'created_at',
       'updated_at',
+      'labels_json',
     ],
     sqliteIntegerColumns: [
       'refused',

@@ -27,6 +27,7 @@ function createDatabase() {
     '001_0_5_0_core_baseline.sql',
     '011_saml_sp_release_consent.sql',
     '022_canonical_consent_history.sql',
+    '024_saml_sp_release_consent_labels.sql',
   ]) {
     db.exec(renderPortableMigrationSql(readFileSync(new URL(file, MIGRATIONS), 'utf8'), 'sqlite'));
   }
@@ -105,6 +106,41 @@ describe('SAML SP information release decisions', () => {
       refused: false,
       decidedAt: 2000,
     });
+  });
+
+  it('writes a decision carrying earlier answers only under the revision they came from', async () => {
+    const { adapter } = createDatabase();
+    const write = (operationId: string, expectedRevision: number) =>
+      recordSamlSpReleaseDecision(adapter, {
+        ...KEY,
+        consentGeneration: 0,
+        decision: approval(),
+        operationId,
+        now: 1000,
+        expectedRevision,
+      });
+    // No record yet: nothing to carry from.
+    await expect(write('op-0', 1)).rejects.toThrow('saml_sp_release_consent_changed');
+    await recordSamlSpReleaseDecision(adapter, {
+      ...KEY,
+      consentGeneration: 0,
+      decision: approval({ approved: [NAMEID], declined: [MAIL, AFFILIATION] }),
+      operationId: 'op-1',
+      now: 1000,
+    });
+    // The person refused in another tab meanwhile (revision 2): the carried answers are stale.
+    await recordSamlSpReleaseDecision(adapter, {
+      ...KEY,
+      consentGeneration: 0,
+      decision: approval({ refused: true, approved: [], declined: [NAMEID, MAIL, AFFILIATION] }),
+      operationId: 'op-2',
+      now: 2000,
+    });
+    await expect(write('op-3', 1)).rejects.toThrow('saml_sp_release_consent_changed');
+    await expect(
+      findSamlSpReleaseConsent(adapter, { ...KEY, consentGeneration: 0 })
+    ).resolves.toMatchObject({ revision: 2, refused: true });
+    await expect(write('op-4', 2)).resolves.toEqual({ revision: 3 });
   });
 
   it('keeps each decision in the history, with its items and the SAML protocol', async () => {
@@ -225,5 +261,123 @@ describe('SAML SP information release decisions', () => {
       currentBasis: null,
       release: { basis: 'user', refused: false },
     });
+    expect(listed[0].release).not.toHaveProperty('labels');
+  });
+
+  it('keeps the labels the consent screen showed for the presented items, and lists them', async () => {
+    const { adapter, db } = createDatabase();
+    const ENTITLEMENT = '["attribute","eduPersonEntitlement",null]';
+    const BLANK = '["attribute","blank",null]';
+    const many: Array<[string, string]> = Array.from({ length: 101 }, (_, n) => [
+      `["attribute","a${n}",null]`,
+      `A${n}`,
+    ]);
+    const storedLabels = () =>
+      JSON.parse(
+        (
+          db.prepare('SELECT labels_json FROM saml_sp_release_consents').get() as {
+            labels_json: string;
+          }
+        ).labels_json
+      ) as Record<string, string>;
+    // Not kept: a label of an item that was not presented, one over the length cap, a blank one.
+    await recordSamlSpReleaseDecision(adapter, {
+      ...KEY,
+      consentGeneration: 0,
+      decision: approval({
+        presented: [NAMEID, MAIL, AFFILIATION, ENTITLEMENT, BLANK],
+        labels: {
+          [MAIL]: 'Email address',
+          [AFFILIATION]: 'Affiliation',
+          [NAMEID]: 'urn:oasis:names:tc:SAML:2.0:nameid-format:persistent',
+          '["attribute","notPresented",null]': 'Dropped',
+          [ENTITLEMENT]: 'x'.repeat(201),
+          [BLANK]: '   ',
+        },
+      }),
+      operationId: 'op-1',
+      now: 1000,
+    });
+    expect(storedLabels()).toEqual({
+      [MAIL]: 'Email address',
+      [AFFILIATION]: 'Affiliation',
+      [NAMEID]: 'urn:oasis:names:tc:SAML:2.0:nameid-format:persistent',
+    });
+
+    // Capped at 100 entries: the first ones in key order.
+    await recordSamlSpReleaseDecision(adapter, {
+      ...KEY,
+      consentGeneration: 0,
+      decision: approval({
+        presented: many.map(([key]) => key),
+        labels: Object.fromEntries(many),
+      }),
+      operationId: 'op-1a',
+      now: 1200,
+    });
+    const capped = storedLabels();
+    expect(Object.keys(capped)).toHaveLength(100);
+    expect(capped['["attribute","a0",null]']).toBe('A0');
+    expect(capped).not.toHaveProperty('["attribute","a99",null]');
+
+    // Within the caps, every presented item's label is kept and listed.
+    await recordSamlSpReleaseDecision(adapter, {
+      ...KEY,
+      consentGeneration: 0,
+      decision: approval({
+        presented: [NAMEID, MAIL, AFFILIATION, ENTITLEMENT],
+        labels: {
+          [MAIL]: 'Email address',
+          [AFFILIATION]: 'Affiliation',
+          [NAMEID]: 'urn:oasis:names:tc:SAML:2.0:nameid-format:persistent',
+          [ENTITLEMENT]: 'y'.repeat(200),
+        },
+      }),
+      operationId: 'op-1b',
+      now: 1500,
+    });
+    expect(storedLabels()).toEqual({
+      [MAIL]: 'Email address',
+      [AFFILIATION]: 'Affiliation',
+      [NAMEID]: 'urn:oasis:names:tc:SAML:2.0:nameid-format:persistent',
+      [ENTITLEMENT]: 'y'.repeat(200),
+    });
+    const listed = await listSamlSpReleaseConsentsWithProviders({
+      accountCore: adapter,
+      tenantMetadata: adapter,
+      tenantId: KEY.tenantId,
+      userId: KEY.userId,
+    });
+    expect(listed[0].release?.labels).toEqual({
+      [MAIL]: 'Email address',
+      [AFFILIATION]: 'Affiliation',
+      [NAMEID]: 'urn:oasis:names:tc:SAML:2.0:nameid-format:persistent',
+      [ENTITLEMENT]: 'y'.repeat(200),
+    });
+
+    // A new decision without labels replaces them; unreadable stored labels are left out.
+    await recordSamlSpReleaseDecision(adapter, {
+      ...KEY,
+      consentGeneration: 0,
+      decision: approval(),
+      operationId: 'op-2',
+      now: 2000,
+    });
+    expect(
+      (
+        db.prepare('SELECT labels_json FROM saml_sp_release_consents').get() as {
+          labels_json: string | null;
+        }
+      ).labels_json
+    ).toBeNull();
+    db.prepare("UPDATE saml_sp_release_consents SET labels_json = '[1,2]'").run();
+    const relisted = await listSamlSpReleaseConsentsWithProviders({
+      accountCore: adapter,
+      tenantMetadata: adapter,
+      tenantId: KEY.tenantId,
+      userId: KEY.userId,
+    });
+    expect(relisted[0].release).toMatchObject({ basis: 'user', approved: [MAIL, NAMEID] });
+    expect(relisted[0].release).not.toHaveProperty('labels');
   });
 });

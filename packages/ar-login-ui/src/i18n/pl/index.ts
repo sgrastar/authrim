@@ -195,7 +195,6 @@ const translation = {
 	account_operationTotpBackupCodesRegenerated: 'Wygenerowano ponownie kody zapasowe',
 	account_operationTotpReauthenticated: 'Ponownie uwierzytelniono aplikacją uwierzytelniającą',
 	account_launcherTitle: 'Moje aplikacje',
-	account_launcherDescription: 'Wyszukuj i otwieraj dostępne aplikacje.',
 	account_launcherLoadFailed: 'Nie udało się wczytać aplikacji.',
 	account_launcherEmpty: 'Brak dostępnych aplikacji.',
 	account_launcherSearch: 'Szukaj aplikacji',
@@ -423,6 +422,9 @@ const translation = {
 	consent_release_hint:
 		'Elementy oznaczone jako wymagane są zawsze udostępniane, jeśli wyrazisz zgodę. Odznacz elementy opcjonalne, których nie chcesz udostępniać.',
 	consent_release_purpose: 'Cel',
+	consent_release_deferred: '(wygenerowane po zgodzie)',
+	consent_release_carried_hint:
+		'{count} pozycji zachowuje wcześniejszą odpowiedź. Tutaj pokazane są tylko pozycje, które wymagają odpowiedzi teraz.',
 	consent_claim_sub: 'Identyfikator konta',
 	consent_claim_name: 'Imię i nazwisko',
 	consent_claim_given_name: 'Imię',

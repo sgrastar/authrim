@@ -132,6 +132,7 @@
 
 <FormDialog
 	{open}
+	size="xwide"
 	title={t('ss.create.title')}
 	submitLabel={t('ss.create.submit')}
 	{busy}

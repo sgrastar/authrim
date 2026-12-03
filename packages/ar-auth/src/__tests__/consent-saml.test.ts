@@ -138,6 +138,55 @@ describe('the SAML consent screen', () => {
     expect(body.information_release.presentation_key).toBe('key-1');
   });
 
+  it('asks only for the items not carried over, and writes the carried answers with the new ones', async () => {
+    // The person answered the NameID and the email before; the affiliation was added since.
+    const carried = { approved: [NAMEID], declined: [MAIL], revision: 4 };
+    const meta = metadata();
+    meta.release = {
+      ...(meta.release as NonNullable<typeof meta.release>),
+      items: [
+        { key: NAMEID, kind: 'nameid', label: 'persistent', required: true, deferred: true },
+        {
+          key: MAIL,
+          kind: 'attribute',
+          label: 'Email',
+          required: false,
+          values: ['u@example.edu'],
+        },
+        { key: AFFILIATION, kind: 'attribute', label: 'Affiliation', required: false },
+      ],
+      carried,
+    };
+    const shown = await samlConsentGet(context(), 'challenge-1', challenge(meta));
+    const body: {
+      information_release: { items: Array<{ name: string }>; carried_over: unknown };
+    } = await shown.json();
+    expect(body.information_release.items.map((item) => item.name)).toEqual([AFFILIATION]);
+    // The screen is told the list is only what is new, and how many answers stand.
+    expect(body.information_release.carried_over).toEqual({ approved: 1, declined: 1 });
+
+    const response = await samlConsentPost(context(), 'challenge-1', challenge(meta), {
+      approved: true,
+      releaseSelected: [AFFILIATION],
+      releasePresentationKey: 'key-1',
+    });
+    expect(response.status).toBe(200);
+    expect(mocks.record.mock.calls[0][1]).toMatchObject({
+      // Written only while the record the answers came from is still the current one.
+      expectedRevision: 4,
+      decision: {
+        presented: [NAMEID, MAIL, AFFILIATION],
+        approved: [NAMEID, AFFILIATION],
+        declined: [MAIL],
+        refused: false,
+        labels: { [NAMEID]: 'persistent', [MAIL]: 'Email', [AFFILIATION]: 'Affiliation' },
+      },
+    });
+    expect(mocks.decide.mock.calls.at(-1)?.[0]).toMatchObject({
+      decision: { approved_items: [NAMEID, AFFILIATION], declined_items: [MAIL] },
+    });
+  });
+
   it('refuses a challenge that is not a well-formed SAML one', async () => {
     const response = await samlConsentGet(
       context(),
@@ -159,7 +208,13 @@ describe('the SAML consent screen', () => {
     });
     expect(mocks.record.mock.calls[0][1]).toMatchObject({
       consentGeneration: 0,
-      decision: { approved: [NAMEID, MAIL], declined: [AFFILIATION], refused: false },
+      decision: {
+        approved: [NAMEID, MAIL],
+        declined: [AFFILIATION],
+        refused: false,
+        // What the screen called each item, kept for the account page.
+        labels: { [NAMEID]: 'persistent', [MAIL]: 'Email', [AFFILIATION]: 'Affiliation' },
+      },
     });
     expect(mocks.decide.mock.calls.at(-1)?.[0]).toMatchObject({
       id: 'challenge-1',
@@ -229,8 +284,13 @@ describe('the SAML consent screen', () => {
       releasePresentationKey: 'key-1',
     });
     expect(response.status).toBe(409);
-    // Claimed, never completed: the SAML request takes no approval from it.
-    expect(mocks.decide).toHaveBeenCalledTimes(1);
+    // Claimed, then marked as not kept: the SAML request is refused when it resumes, and nothing
+    // pressed on this screen afterwards changes that.
+    expect(mocks.decide).toHaveBeenCalledTimes(2);
+    expect(mocks.decide.mock.calls[1][0]).toMatchObject({
+      replaceOwn: true,
+      decision: { approved: false, superseded: true },
+    });
   });
 
   it('sends the person back without writing again when the challenge is already decided', async () => {

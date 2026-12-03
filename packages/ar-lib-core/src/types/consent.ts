@@ -349,6 +349,11 @@ export interface AccountInformationRelease {
   superseded?: boolean;
   /** A SAML SP the person refused on the consent screen (nothing is released to it). */
   refused?: boolean;
+  /**
+   * For a SAML SP: what the items were called on the consent screen (item key → label), so the
+   * page names them rather than showing attribute OIDs. Absent on records made before it was kept.
+   */
+  labels?: Record<string, string>;
 }
 
 // =============================================================================
@@ -644,6 +649,11 @@ export interface ConsentInformationReleaseScreen {
   show_values: boolean;
   /** Sent back with the answer: it is taken only for what was shown. */
   presentation_key: string;
+  /**
+   * Present when `items` are only the ones not answered before: how many earlier answers are
+   * carried into this decision (approved items keep being released, declined ones withheld).
+   */
+  carried_over?: { approved: number; declined: number };
   /** Why the app is given the information (shown only, not agreed to). */
   purpose?: {
     statement_id: string;

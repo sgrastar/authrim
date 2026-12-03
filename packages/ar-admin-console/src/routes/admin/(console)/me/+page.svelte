@@ -37,7 +37,7 @@
 	import TextField from '#lib/ui/primitives/TextField.svelte';
 	import Toggle from '#lib/ui/primitives/Toggle.svelte';
 	import Page from '#lib/ui/templates/Page.svelte';
-	import { isThemeLook } from '#lib/ui/theme/theme-config.js';
+	import ThemeLookPicker from '#lib/ui/theme/ThemeLookPicker.svelte';
 	import { theme } from '#lib/ui/theme/theme.svelte.js';
 	import DateTime from '#lib/ui/time/DateTime.svelte';
 	import HighlightSettings from '#lib/ui/highlight/HighlightSettings.svelte';
@@ -202,17 +202,7 @@
 			/>
 		</SettingRow>
 		<SettingRow title={t('theme.look')} description={t('me.lookDesc')}>
-			<SegmentedControl
-				label={t('theme.look')}
-				size="sm"
-				value={theme.look}
-				options={[
-					{ value: 'standard', label: t('theme.look.standard') },
-					{ value: 'swiss-grid', label: t('theme.look.swissGrid') },
-					{ value: 'frosted', label: t('theme.look.frosted') }
-				]}
-				onchange={(value) => isThemeLook(value) && theme.setLook(value)}
-			/>
+			<ThemeLookPicker />
 		</SettingRow>
 		<SettingRow title={t('app.language')} description={t('me.languageDesc')}>
 			<Select
@@ -249,6 +239,9 @@
 				checked={timePreference.showSecondary}
 				onchange={(checked) => timePreference.setShowSecondary(checked)}
 			/>
+		</SettingRow>
+		<SettingRow title={t('time.example')}>
+			<DateTime value="2026-09-26T05:05:00Z" stacked />
 		</SettingRow>
 		<HighlightSettings />
 		{#snippet footer()}{t('me.storedLocally')}{/snippet}

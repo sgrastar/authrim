@@ -4060,6 +4060,36 @@ describe('SAML trust changes need a step-up', () => {
     }
   });
 
+  it('drops the federation-required attributes (a sign-in-time value) from a config it stores', async () => {
+    const adapter = mocks.adapter;
+    if (!adapter) throw new Error('Missing adapter');
+    adapter.queryOne.mockResolvedValue(
+      providerRow({
+        enabled: 0,
+        config_json: JSON.stringify({ ...spConfig, trustApproval: { state: 'draft' } }),
+      })
+    );
+    const response = await handleUpdateProvider(
+      context({
+        body: {
+          expectedUpdatedAt: updatedAt,
+          config: {
+            identityMapping: {
+              ...spConfig.identityMapping,
+              federationRequiredAttributes: ['urn:oid:1.3.6.1.4.1.5923.1.1.1.6'],
+            },
+          },
+        },
+      })
+    );
+    expect(response.status).toBe(200);
+    const params: unknown = adapter.execute.mock.calls[0]?.[1];
+    if (!Array.isArray(params)) throw new Error('Missing saved provider');
+    const saved = JSON.parse(String(params[1])) as { identityMapping?: Record<string, unknown> };
+    expect(saved.identityMapping).not.toHaveProperty('federationRequiredAttributes');
+    expect(saved.identityMapping).toMatchObject(spConfig.identityMapping);
+  });
+
   it('requires L1 before disabling and allows a rename with unchanged config at L0', async () => {
     const adapter = mocks.adapter;
     if (!adapter) throw new Error('Missing adapter');

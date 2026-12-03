@@ -87,6 +87,9 @@ const completion = {
 	consent_release_hint:
 		'Пункты, отмеченные как обязательные, всегда передаются, если вы разрешаете доступ. Снимите отметку с необязательных пунктов, которые не хотите передавать.',
 	consent_release_purpose: 'Цель',
+	consent_release_deferred: '(создаётся после согласия)',
+	consent_release_carried_hint:
+		'{count} элементов сохраняют ваш прежний ответ. Здесь показаны только элементы, на которые нужно ответить сейчас.',
 	consent_claim_sub: 'Идентификатор учётной записи',
 	consent_claim_name: 'Полное имя',
 	consent_claim_given_name: 'Имя',

@@ -167,7 +167,7 @@ export const API_GROUPS: readonly ApiGroup[] = [
 		id: 'check-api-keys',
 		name: 'Check API keys',
 		kind: 'records',
-		page: 'settings/authorization',
+		page: 'access/authorization',
 		paths: [`${A}/check-api-keys`],
 		note: 'Created, listed and revoked on Settings → Authorization.'
 	},
@@ -190,7 +190,7 @@ export const API_GROUPS: readonly ApiGroup[] = [
 		id: 'user-attributes',
 		name: 'User attributes (verified)',
 		kind: 'records',
-		page: 'settings/authorization',
+		page: 'access/authorization',
 		paths: [`${A}/attributes`],
 		note: 'No console page manages these records yet: only the switch (feature.enable_verified_attributes) is on Settings → Authorization.'
 	},
@@ -681,14 +681,14 @@ export const API_GROUPS: readonly ApiGroup[] = [
 		id: 'signing-keys',
 		name: 'Signing key rotation',
 		kind: 'actions',
-		page: 'settings/signing-keys',
+		page: 'authentication/signing-keys',
 		paths: [`${A}/signing-keys`]
 	},
 	{
 		id: 'runtime-profiles',
 		name: 'Runtime profiles and cache mode',
 		kind: 'settings',
-		page: 'settings/runtime',
+		page: 'monitoring/runtime',
 		paths: [
 			`${A}/runtime-profiles`,
 			`${A}/tenants/{id}/runtime-profiles`,
@@ -700,7 +700,7 @@ export const API_GROUPS: readonly ApiGroup[] = [
 		id: 'sharding',
 		name: 'Sharding',
 		kind: 'settings',
-		page: 'settings/runtime',
+		page: 'monitoring/runtime',
 		paths: [
 			`${A}/settings/challenge-shards`,
 			`${A}/settings/code-shards`,

@@ -193,7 +193,6 @@ const translation = {
 	account_operationTotpBackupCodesRegenerated: 'Yedek kodlar yeniden oluşturuldu',
 	account_operationTotpReauthenticated: 'Doğrulama uygulaması ile yeniden doğrulandı',
 	account_launcherTitle: 'Uygulamalarım',
-	account_launcherDescription: 'Kullanabileceğiniz uygulamaları arayın ve açın.',
 	account_launcherLoadFailed: 'Uygulamalar yüklenemedi.',
 	account_launcherEmpty: 'Kullanılabilir uygulama yok.',
 	account_launcherSearch: 'Uygulamalarda ara',
@@ -422,6 +421,9 @@ const translation = {
 	consent_release_hint:
 		'Zorunlu olarak işaretlenen öğeler, izin verirseniz her zaman paylaşılır. Paylaşmak istemediğiniz isteğe bağlı öğelerin işaretini kaldırın.',
 	consent_release_purpose: 'Amaç',
+	consent_release_deferred: '(onaydan sonra oluşturulur)',
+	consent_release_carried_hint:
+		'{count} öğe önceki yanıtınızla kalır. Burada yalnızca şimdi yanıt gerektiren öğeler gösterilir.',
 	consent_claim_sub: 'Hesap tanımlayıcısı',
 	consent_claim_name: 'Ad soyad',
 	consent_claim_given_name: 'Ad',

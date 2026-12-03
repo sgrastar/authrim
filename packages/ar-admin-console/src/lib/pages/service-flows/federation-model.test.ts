@@ -332,6 +332,21 @@ describe('what is kept and refused when saving', () => {
 		expect(payload.idpSelection).toEqual({ mode: 'authrim_search', extra: 1 });
 	});
 
+	it('writes the required attributes beside the runtime policy and keeps spRelease siblings', () => {
+		const form = { ...valid(), spRequiredAttributes: ['urn:a', 'urn:a', 'urn:b'] };
+		const payload = federationPayload(form, {
+			spRelease: { requiredAttributes: ['old'], note: 'kept' }
+		});
+		expect(payload.spRelease).toEqual({ requiredAttributes: ['urn:a', 'urn:b'], note: 'kept' });
+	});
+
+	it('leaves a stored spRelease untouched while the SP role is off', () => {
+		const form = { ...valid(), spRole: false, idpRole: true, spRequiredAttributes: ['urn:x'] };
+		const stored = { requiredAttributes: ['old'] };
+		expect(federationPayload(form, { spRelease: stored }).spRelease).toEqual(stored);
+		expect(federationPayload(form, {})).not.toHaveProperty('spRelease');
+	});
+
 	it('refuses an address with credentials or no host as a discovery service', () => {
 		const idp = valid({
 			spRole: false,

@@ -200,6 +200,71 @@ describe('CustomClaimSchemaResolver', () => {
     expect(mockPiiDb.query).not.toHaveBeenCalled();
   });
 
+  it('lets the caller judge each referenced field by the schema row the values are read with', async () => {
+    const schemas = [
+      makeSchema({ field_key: 'department' }),
+      makeSchema({ field_key: 'tax_id', is_pii: 1 }),
+    ];
+    mockKV.get.mockResolvedValue(
+      JSON.stringify({ schemas, fetched_at: Date.now(), schema_version_max: 1 })
+    );
+    mockDb.query.mockResolvedValue([{ field_name: 'department', field_value: 'engineering' }]);
+    const judged: string[] = [];
+
+    const result = await createResolver().resolveFieldValues(
+      'default',
+      'user-1',
+      ['department', 'tax_id', 'unknown'],
+      {
+        accept: (schema) => {
+          judged.push(schema.field_key);
+          return schema.is_pii !== 1;
+        },
+      }
+    );
+
+    // Only the referenced fields are judged, and only the accepted one is read.
+    expect(judged).toEqual(['department', 'tax_id']);
+    expect(result.claims).toEqual({ department: 'engineering' });
+    expect(result.schemas_matched).toBe(1);
+    expect(result.pii_accessed).toBe(false);
+    expect(mockPiiDb.query).not.toHaveBeenCalled();
+  });
+
+  it('reads the values in slices of the fetcher cap, from one read of the schemas', async () => {
+    const schemas = Array.from({ length: 201 }, (_, index) =>
+      makeSchema({ id: `s${index}`, field_key: `f${index}` })
+    );
+    mockKV.get.mockResolvedValue(
+      JSON.stringify({ schemas, fetched_at: Date.now(), schema_version_max: 1 })
+    );
+    // The store answers for the keys each query binds, and those only.
+    mockDb.query.mockImplementation(async (_sql: string, params: unknown[]) =>
+      (params as string[]).slice(2).map((key) => ({ field_name: key, field_value: `v-${key}` }))
+    );
+    const keys = schemas.map((schema) => schema.field_key);
+
+    const result = await createResolver().resolveFieldValues('default', 'user-1', keys, {
+      everyField: true,
+    });
+
+    // The schemas once; every field asked of the store (the fetcher pages its queries by bound
+    // parameters), so none is dropped by the fetcher's cap; every slice's values kept.
+    expect(mockKV.get).toHaveBeenCalledTimes(1);
+    const asked = new Set(
+      mockDb.query.mock.calls.flatMap((call) => ((call as unknown[])[1] as string[]).slice(2))
+    );
+    expect(asked.size).toBe(201);
+    expect(Object.keys(result.claims)).toHaveLength(201);
+    expect(result.claims.f0).toBe('v-f0');
+    expect(result.claims.f200).toBe('v-f200');
+
+    // Without the option, one fetch as before: the field past the cap is dropped.
+    mockDb.query.mockClear();
+    const capped = await createResolver().resolveFieldValues('default', 'user-1', keys);
+    expect(Object.keys(capped.claims)).toHaveLength(200);
+  });
+
   it('filters by userinfo target', async () => {
     const schemas = [
       makeSchema({ id: '1', field_key: 'dept', include_in_userinfo: 1 }),

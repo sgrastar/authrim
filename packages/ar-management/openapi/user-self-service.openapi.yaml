@@ -2592,6 +2592,13 @@ components:
               type: integer
             refused:
               type: boolean
+            labels:
+              type: object
+              description:
+                What each item was called on the consent screen, by item key. Returned for a
+                decision the person made (basis `user`) that recorded them; absent otherwise.
+              additionalProperties:
+                type: string
     AccountConsentsResponse:
       type: object
       required:

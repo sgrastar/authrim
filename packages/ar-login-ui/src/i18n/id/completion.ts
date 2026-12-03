@@ -83,6 +83,9 @@ const completion = {
 	consent_release_hint:
 		'Item yang ditandai wajib selalu dibagikan jika Anda mengizinkan. Hapus centang pada item opsional yang tidak ingin Anda bagikan.',
 	consent_release_purpose: 'Tujuan',
+	consent_release_deferred: '(dibuat setelah Anda mengizinkan)',
+	consent_release_carried_hint:
+		'{count} item mempertahankan jawaban Anda sebelumnya. Di sini hanya ditampilkan item yang perlu dijawab sekarang.',
 	consent_claim_sub: 'Pengenal akun',
 	consent_claim_name: 'Nama lengkap',
 	consent_claim_given_name: 'Nama depan',

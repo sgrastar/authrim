@@ -43,6 +43,7 @@ describe('the federation sources client', () => {
 				metadataUrl: 'https://m.example/a.xml',
 				runtimeResolution: { mode: 'automatic', roles: ['saml_sp'], spFieldMappingSetId: 's1' },
 				exceptions: { excludedEntityIds: ['x'] },
+				spRelease: { requiredAttributes: [' urn:a ', 'urn:a', '', 7, 'urn:b'] },
 				idpSelection: { mode: 'external_ds', discoveryServiceUrl: 'https://ds.example/' }
 			},
 			createdAt: 1,
@@ -70,6 +71,7 @@ describe('the federation sources client', () => {
 				roles: ['saml_sp'],
 				spMappingSetId: 's1',
 				excludedEntityIds: ['x'],
+				spRequiredAttributes: ['urn:a', 'urn:b'],
 				idpSelection: { mode: 'external_ds', discoveryServiceUrl: 'https://ds.example/' },
 				status: { sourceState: 'expired', entityCount: 9 }
 			});

@@ -190,7 +190,6 @@ const th = createTranslation({
 	account_operationTotpBackupCodesRegenerated: 'สร้างรหัสสำรองใหม่แล้ว',
 	account_operationTotpReauthenticated: 'ยืนยันตัวตนอีกครั้งด้วยแอปยืนยันตัวตนแล้ว',
 	account_launcherTitle: 'แอปพลิเคชันของฉัน',
-	account_launcherDescription: 'ค้นหาและเปิดแอปพลิเคชันที่พร้อมให้คุณใช้งาน',
 	account_launcherLoadFailed: 'ไม่สามารถโหลดแอปพลิเคชันได้',
 	account_launcherEmpty: 'ไม่มีแอปพลิเคชันที่พร้อมใช้งาน',
 	account_launcherSearch: 'ค้นหาแอปพลิเคชัน',
@@ -408,6 +407,9 @@ const th = createTranslation({
 	consent_release_hint:
 		'รายการที่ทำเครื่องหมายว่าจำเป็นจะถูกแชร์เสมอเมื่อคุณอนุญาต ยกเลิกการเลือกรายการที่ไม่บังคับซึ่งคุณไม่ต้องการแชร์',
 	consent_release_purpose: 'วัตถุประสงค์',
+	consent_release_deferred: '(สร้างหลังจากอนุญาต)',
+	consent_release_carried_hint:
+		'รายการ {count} รายการจะคงคำตอบเดิมของคุณ ที่นี่แสดงเฉพาะรายการที่ต้องตอบในตอนนี้เท่านั้น',
 	consent_claim_sub: 'ตัวระบุบัญชี',
 	consent_claim_name: 'ชื่อ-นามสกุล',
 	consent_claim_given_name: 'ชื่อ',

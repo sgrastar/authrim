@@ -190,7 +190,6 @@ const ar = createTranslation({
 	account_operationTotpBackupCodesRegenerated: 'تم إنشاء رموز احتياطية جديدة',
 	account_operationTotpReauthenticated: 'تمت إعادة المصادقة باستخدام تطبيق المصادقة',
 	account_launcherTitle: 'تطبيقاتي',
-	account_launcherDescription: 'ابحث عن التطبيقات المتاحة لك وافتحها.',
 	account_launcherLoadFailed: 'تعذر تحميل التطبيقات.',
 	account_launcherEmpty: 'لا توجد تطبيقات متاحة.',
 	account_launcherSearch: 'البحث في التطبيقات',
@@ -403,6 +402,9 @@ const ar = createTranslation({
 	consent_release_hint:
 		'العناصر المميزة بأنها مطلوبة تتم مشاركتها دائمًا إذا سمحت. ألغِ تحديد أي عنصر اختياري لا ترغب في مشاركته.',
 	consent_release_purpose: 'الغرض',
+	consent_release_deferred: '(يُنشأ بعد الموافقة)',
+	consent_release_carried_hint:
+		'تحتفظ {count} من العناصر بإجابتك السابقة. تُعرض هنا العناصر التي تحتاج إلى إجابة الآن فقط.',
 	consent_claim_sub: 'معرّف الحساب',
 	consent_claim_name: 'الاسم الكامل',
 	consent_claim_given_name: 'الاسم الأول',

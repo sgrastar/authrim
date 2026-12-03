@@ -390,6 +390,24 @@ describe('the launcher slot', () => {
 		expect(launcherIdsOf(Array.from({ length: 150 }, (_, i) => `l${i}`))).toHaveLength(100);
 	});
 
+	it('keeps the heading, search and favourites switches through the layout and back', () => {
+		const definition = normalizeDefinition({
+			screens: [
+				{
+					id: 'apps',
+					screen_key: 'account_launchers',
+					launcher_heading: false,
+					launcher_search: true,
+					launcher_favorites: 'yes'
+				}
+			]
+		});
+		expect(definition.screens[0]).toMatchObject({ launcher_heading: false, launcher_search: true });
+		expect('launcher_favorites' in definition.screens[0]).toBe(false);
+		const { rows, settings } = placementsToLayout(definition.screens, ALL);
+		expect(layoutToPlacements(rows, settings)).toEqual(definition.screens);
+	});
+
 	it('is a screen holding the launcher widget; a page can place one', () => {
 		const launchers = screen('account_launchers', {
 			fields: [{ block_type: 'account_launcher_widget' }] as never

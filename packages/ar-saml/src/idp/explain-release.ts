@@ -85,6 +85,8 @@ export async function explainSAMLReleaseFixture(
       attributes,
       customClaims: attributes,
       customFields: attributes,
+      // A test user's attributes stand for its tenant fields too (a fixture reads no store).
+      tenantFields: attributes,
       ...(typeof attributes.email === 'string' ? { email: attributes.email } : {}),
     };
     const base = {

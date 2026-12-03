@@ -196,7 +196,6 @@ const pt = createTranslation({
 	account_operationTotpBackupCodesRegenerated: 'Códigos de recuperação gerados novamente',
 	account_operationTotpReauthenticated: 'Reautenticado com aplicativo autenticador',
 	account_launcherTitle: 'Meus aplicativos',
-	account_launcherDescription: 'Pesquise e abra os aplicativos disponíveis para você.',
 	account_launcherLoadFailed: 'Não foi possível carregar os aplicativos.',
 	account_launcherEmpty: 'Nenhum aplicativo disponível.',
 	account_launcherSearch: 'Pesquisar aplicativos',

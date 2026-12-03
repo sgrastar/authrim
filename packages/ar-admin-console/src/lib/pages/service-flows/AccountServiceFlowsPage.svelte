@@ -242,6 +242,8 @@
 		login: { loaded: !flows, id: null, editable: true, editor: null }
 	});
 	let phase = $state<'loading' | 'ready' | 'failed'>(flows ? 'loading' : 'ready');
+	// One spinner for the whole page: the flows and the connections are read side by side.
+	const loading = $derived(phase === 'loading' || connectionsLoading);
 	/** The preset flows are rows only once they were read; connections stand on their own. */
 	const visibleRows = $derived(
 		phase === 'ready' ? rows : rows.filter((row) => row.row === 'connection')
@@ -417,7 +419,7 @@
 				<Button icon="plus" onclick={() => (adding = true)}>{t('sf.wizard.title')}</Button>
 			{/snippet}
 		</PageHeader>
-		{#if phase === 'loading'}
+		{#if loading}
 			<LoadingState label={t('common.loading')} />
 		{:else}
 			{#if phase === 'failed'}
@@ -463,15 +465,11 @@
 				</Card>
 			{/if}
 		{/if}
-		{#if showConnections}
-			{#if connectionsLoading}
-				<LoadingState label={t('common.loading')} />
-			{:else if connectionsFailed}
-				<Callout tone="warning"
-					>{t('mc.loadFailed')}
-					<Button onclick={loadConnections}>{t('common.retry')}</Button></Callout
-				>
-			{/if}
+		{#if showConnections && !loading && connectionsFailed}
+			<Callout tone="warning"
+				>{t('mc.loadFailed')}
+				<Button onclick={loadConnections}>{t('common.retry')}</Button></Callout
+			>
 		{/if}
 	{/if}
 </Page>

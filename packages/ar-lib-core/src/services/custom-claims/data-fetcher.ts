@@ -24,7 +24,8 @@ import {
 const log = createLogger().module('CUSTOM-CLAIMS-DATA-FETCHER');
 
 /** Maximum field keys fetched per kind (each query is chunked within D1's 100 parameters) */
-const MAX_FIELDS_PER_QUERY = 200;
+/** The most fields read of one store in one query; a fetch of more drops the rest. */
+export const MAX_FIELDS_PER_QUERY = 200;
 
 export class UserCustomDataFetcher {
   private coreAdapter: DatabaseAdapter;

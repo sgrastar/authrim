@@ -9,6 +9,7 @@ import {
 } from '@authrim/ar-lib-field-mapping/runtime';
 import type {
   FieldCatalogBundle,
+  FieldCatalogEntry,
   FieldRef,
   FieldMappingSet,
   MappingRuleEdge,
@@ -24,6 +25,7 @@ import type {
   SAMLComputedAttribute,
 } from '@authrim/ar-lib-core';
 import {
+  BUILTIN_PROFILE_CLAIM_KEYS,
   findConflictingSourceIds,
   mappingSourceSubjectPath,
   normalizeSubjectReadPath,
@@ -52,6 +54,13 @@ export interface SAMLAttributeSubject {
   attributes?: Record<string, unknown>;
   customClaims?: Record<string, unknown>;
   customFields?: Record<string, unknown>;
+  /**
+   * The fields the tenant defines that a mapping reads (`authrim.canonical`, path = the field
+   * key), by key, read from the stores their schemas name and cast to their types. Set only by
+   * withSAMLTenantFieldAttributes for a mapping the tenant owns, never from user data and never
+   * for the platform's mapping.
+   */
+  tenantFields?: Record<string, unknown>;
   /**
    * The keys of the person's effective groups (direct memberships and their ancestors, active
    * only), from the canonical memberships. A rule releases it as `memberOf`; strings only, as the
@@ -134,7 +143,14 @@ export interface SAMLIdentityMappingFieldMappingBinding {
   graphRules?: MappingRuleGraph[];
   id?: string;
   role?: SAMLIdentityMappingRole;
+  /** The tenant the binding applies to (the calling tenant at runtime). */
   tenantId?: string;
+  /**
+   * The tenant that owns the Mapping Set (the activation's), when the runtime compiled it: the
+   * platform's is PLATFORM_MAPPING_TENANT_ID. Not the calling tenant: a shared mapping is saved
+   * without the calling tenant's own fields.
+   */
+  ownerTenantId?: string;
   localEntityId?: string;
   partnerEntityId?: string;
   catalog: FieldCatalogBundle;
@@ -155,6 +171,8 @@ export interface SAMLIdentityMappingFieldMappingBinding {
 export interface SAMLIdentityMappingReleaseConfig extends Partial<SAMLIdentityMappingFieldMappingBinding> {
   defaultBinding?: SAMLIdentityMappingFieldMappingBinding;
   bindings?: SAMLIdentityMappingFieldMappingBinding[];
+  /** Sign-in time, federation-resolved SP only: attributes the federation requires of every SP. */
+  federationRequiredAttributes?: string[];
   /** The part of the mapping that makes the persistent NameID (output into `saml.nameid`). */
   nameId?: {
     graphRules?: MappingRuleGraph[];
@@ -295,7 +313,7 @@ function buildSAMLAttributesFromIdentityMapping(
 ): SAMLAttributeReleaseResult {
   const binding = withMappingGraph(resolveSAMLIdentityMappingFieldMappingBinding(config, context));
   const destinationNamespace = binding.destinationNamespace ?? 'saml.attribute';
-  const sourceValues = buildIdentityMappingSourceValues(subject, binding.edges);
+  const sourceValues = buildIdentityMappingSourceValues(subject, binding.edges, binding.catalog);
   const preparedSteps = (context.runtimeContext ?? binding.runtimeContext)?.mappingPreparedSteps;
   const result = executeRuntimeMapping({
     catalog: binding.catalog,
@@ -456,22 +474,9 @@ function findSAMLSystemSourceNeeds<Name extends string>(
     (Object.keys(subjectKeys) as Name[]).map((name) => [name, false])
   ) as Record<Name, boolean>;
   if (!config || !hasSAMLIdentityMappingRuntimeConfig(config)) return needs;
-  let binding: SAMLIdentityMappingFieldMappingBinding;
-  try {
-    binding = withMappingGraph(resolveSAMLIdentityMappingFieldMappingBinding(config, context));
-  } catch {
-    return needs;
-  }
-  const sourceEdges = binding.graphRules
-    ? binding.graphRules.flatMap((rule) => {
-        const dependencies = analyzeMappingDependencies({ ...rule, edgeCount: rule.edges.length });
-        return [...dependencies.edgeIndexes].map((index) => ({
-          ...rule.edges[index],
-          targetRef: rule.targetRef,
-        }));
-      })
-    : binding.edges;
-  for (const edge of sourceEdges) {
+  const binding = resolvedMappingBinding(config, context);
+  if (!binding) return needs;
+  for (const edge of mappingSourceEdges(binding)) {
     const sourcePath = mappingSourceSubjectPath(edge.sourceRef);
     const key = (Object.keys(subjectKeys) as Name[]).find(
       (name) => subjectKeys[name] === sourcePath
@@ -483,6 +488,72 @@ function findSAMLSystemSourceNeeds<Name extends string>(
     if (!hidden) needs[key] = true;
   }
   return needs;
+}
+
+/** The binding the context selects, with its graph; nothing when none matches or it is unusable. */
+function resolvedMappingBinding(
+  config: SAMLIdentityMappingReleaseConfig,
+  context: SAMLIdentityMappingRuntimeContext
+): SAMLIdentityMappingFieldMappingBinding | null {
+  try {
+    return withMappingGraph(resolveSAMLIdentityMappingFieldMappingBinding(config, context));
+  } catch {
+    return null;
+  }
+}
+
+/** The edges whose sources a mapping reads, each with the destination it ends in. */
+function mappingSourceEdges(binding: SAMLIdentityMappingFieldMappingBinding): MappingRuleEdge[] {
+  return binding.graphRules
+    ? binding.graphRules.flatMap((rule) => {
+        const dependencies = analyzeMappingDependencies({ ...rule, edgeCount: rule.edges.length });
+        return [...dependencies.edgeIndexes].map((index) => ({
+          ...rule.edges[index],
+          targetRef: rule.targetRef,
+        }));
+      })
+    : binding.edges;
+}
+
+export interface SAMLTenantFieldSourceNeeds {
+  /** The tenant that owns the mapping (the activation's), when the runtime recorded it. */
+  ownerTenantId: string | undefined;
+  /**
+   * The tenant-defined fields the mapping reads into a destination that is shown (an attribute
+   * the policies hide reads nothing; a NameID is never hidden), each with the classification the
+   * mapping's catalog gives it.
+   */
+  fields: Array<{ key: string; classification: string }>;
+}
+
+/**
+ * Which fields the tenant defines a mapping reads (tenantDefinedCanonicalSource), so the release
+ * can prepare their values; nothing when the config has no usable binding.
+ */
+export function findSAMLTenantFieldSourceNeeds(
+  config: SAMLIdentityMappingReleaseConfig | undefined,
+  context: SAMLIdentityMappingRuntimeContext
+): SAMLTenantFieldSourceNeeds | null {
+  if (!config || !hasSAMLIdentityMappingRuntimeConfig(config)) return null;
+  const binding = resolvedMappingBinding(config, context);
+  if (!binding) return null;
+  const attributeNamespace = binding.destinationNamespace ?? 'saml.attribute';
+  const fields = new Map<string, string>();
+  for (const edge of mappingSourceEdges(binding)) {
+    const entry = tenantDefinedCanonicalSource(binding.catalog, edge.sourceRef);
+    if (!entry || fields.has(entry.path)) continue;
+    if (edge.targetRef.namespace === attributeNamespace) {
+      const attributeName = findMappedAttributeDescriptor(edge.targetRef, binding)?.name;
+      if (binding.destinationFieldPolicies?.[attributeName ?? edge.targetRef.path] === 'hidden') {
+        continue;
+      }
+    }
+    fields.set(entry.path, entry.classification);
+  }
+  return {
+    ownerTenantId: binding.ownerTenantId,
+    fields: [...fields].map(([key, classification]) => ({ key, classification })),
+  };
 }
 
 function isCompleteSAMLIdentityMappingBinding(
@@ -540,11 +611,19 @@ function bindingSpecificity(binding: SAMLIdentityMappingFieldMappingBinding): nu
 
 export function buildIdentityMappingSourceValues(
   subject: SAMLAttributeSubject,
-  edges: MappingRuleEdge[]
+  edges: MappingRuleEdge[],
+  /** The mapping's catalog: without it no source reads the tenant's fields. */
+  catalog?: FieldCatalogBundle
 ): SourceValueEnvelope[] {
   // A value is matched to an edge by the catalog entry id the edge names, so one id may not stand
-  // for different reads: the value read for one would be released as the other's.
-  if (findConflictingSourceIds(edges.map((edge) => edge.sourceRef)).length > 0) {
+  // for different reads: the value read for one would be released as the other's. Nor may a read
+  // of the tenant's value share a source with another read; a reference that reads no such value
+  // here (none prepared, or none for its field) reads the subject as before, whatever its form.
+  const sourceRefs = edges.map((edge) => edge.sourceRef);
+  if (
+    findConflictingSourceIds(sourceRefs).length > 0 ||
+    (catalog && findConflictingTenantFieldReads(subject, catalog, sourceRefs).length > 0)
+  ) {
     throw new SAMLIdentityMappingRuntimeError([
       {
         category: 'policy',
@@ -564,7 +643,7 @@ export function buildIdentityMappingSourceValues(
     }
     seen.add(key);
     values.push({
-      value: readMappingSourceValue(subject, edge.sourceRef),
+      value: readMappingSourceValue(subject, edge.sourceRef, catalog),
       sourceRef: edge.sourceRef,
       metadata: {
         sourceType: edge.sourceRef.namespace,
@@ -869,8 +948,182 @@ function dedupeMissingAttributes(
   return deduped;
 }
 
-function readMappingSourceValue(subject: SAMLAttributeSubject, fieldRef: FieldRef): unknown {
-  return readSubjectValue(subject, mappingSourceSubjectPath(fieldRef));
+function readMappingSourceValue(
+  subject: SAMLAttributeSubject,
+  fieldRef: FieldRef,
+  catalog: FieldCatalogBundle | undefined
+): unknown {
+  const value = readSubjectValue(subject, mappingSourceSubjectPath(fieldRef));
+  if (value !== undefined || !catalog || !tenantDefinedCanonicalSource(catalog, fieldRef)) {
+    return value;
+  }
+  // A field the tenant defines has no place of its own on the subject; the release prepared its
+  // value (withSAMLTenantFieldAttributes) under its key.
+  const fields = subject.tenantFields;
+  return fields && Object.hasOwn(fields, fieldRef.path) ? fields[fieldRef.path] : undefined;
+}
+
+/** The id of the catalog entry made from a tenant's field schema (identity-mapping-runtime-resolver). */
+const TENANT_FIELD_CATALOG_ENTRY_PREFIX = 'field.canonical.';
+
+/**
+ * The canonical paths no tenant field may stand in for when the subject lacks the value: the
+ * subject's own keys (its id and the values the release steps set on it), the keys the custom
+ * claims API reserves (the built-in profile fields and the standard profile claims), and the
+ * paths of the seeded canonical catalog's entries. The seeded entries share the tenant fields' id
+ * form (`field.canonical.<path>`), so at release time a reference to one cannot be told from a
+ * reference to a tenant field of the same name: a mapping compiled against the standard
+ * `lifecycle_state` must not start releasing a field the tenant defines later under that name.
+ * Any other key a tenant's schema names is the tenant's own field, `uid` and `created_at`
+ * included: the system's value of such a name (`system.identity.created_at`) reads another place
+ * and is told apart by its namespace and id, not by its name.
+ */
+const STANDARD_CANONICAL_PATHS: ReadonlySet<string> = new Set([
+  // The built-in profile fields every tenant has (the API reserves their keys).
+  ...BUILTIN_PROFILE_CLAIM_KEYS,
+  // The subject itself, the aliases of its id, and what the release steps set.
+  'id',
+  'user_id',
+  'sub',
+  'account_id',
+  'claims',
+  'attributes',
+  'customClaims',
+  'customFields',
+  'tenantFields',
+  'memberOf',
+  'assurance_ial',
+  'edu_person_assurance',
+  'schac_home_organization',
+  'organization_name',
+  // The standard profile claims the custom claims API reserves.
+  'name',
+  'given_name',
+  'family_name',
+  'middle_name',
+  'nickname',
+  'preferred_username',
+  'email',
+  'email_verified',
+  'phone_number',
+  'phone_number_verified',
+  'address',
+  'address_formatted',
+  'address_street_address',
+  'address_locality',
+  'address_region',
+  'address_postal_code',
+  'address_country',
+  'profile',
+  'picture',
+  'website',
+  'gender',
+  'birthdate',
+  'zoneinfo',
+  'locale',
+  'updated_at',
+  // The seeded canonical catalog's other entries (setup), of the tenant fields' id form.
+  'group_membership',
+  'entitlements',
+  'subject_id',
+  'linked_identity',
+  'lifecycle_state',
+]);
+
+/**
+ * The catalog entry of a field the tenant defines that a source reads, if it is one: an entry made
+ * from the tenant's field schema, read by the field's own key. The entry is the one the reference
+ * names (by its id, else by its namespace and path or an alias of the entry's such as
+ * `oidc:<key>`), and the reference must name the field's own place (`authrim.canonical:<key>`, or
+ * the `oidc:<key>` alias the control plane's catalog gives it) and read the same place as the
+ * entry: a reference into the custom fields, or a system reference (`authrim.system:*`), that
+ * happens to carry the field's id names another place, whatever aliases a saved catalog holds. A
+ * system source (`system.identity.*`) or a standard field is never one, whatever its name.
+ */
+export function tenantDefinedCanonicalSource(
+  catalog: FieldCatalogBundle,
+  ref: Pick<FieldRef, 'namespace' | 'path' | 'catalogEntryId'>
+): FieldCatalogEntry | undefined {
+  if (!ref.path || ref.path.includes('.') || STANDARD_CANONICAL_PATHS.has(ref.path)) {
+    return undefined;
+  }
+  const entry = findCatalogEntry(catalog, ref);
+  if (
+    !entry ||
+    entry.namespace !== 'authrim.canonical' ||
+    entry.path !== ref.path ||
+    entry.id !== `${TENANT_FIELD_CATALOG_ENTRY_PREFIX}${ref.path}` ||
+    !namesTenantFieldPlace(entry, ref) ||
+    mappingSourceSubjectPath(ref) !== mappingSourceSubjectPath(entry)
+  ) {
+    return undefined;
+  }
+  return entry;
+}
+
+/**
+ * Whether a reference names a tenant field's own place: the entry's namespace and path, or the
+ * `oidc:<key>` alias the control plane gives the field (the runtime's entries do not carry it, so
+ * it is known by its form). No other alias a saved catalog holds counts: one of a system name
+ * would let a system reference read the tenant's field.
+ */
+function namesTenantFieldPlace(
+  entry: FieldCatalogEntry,
+  ref: Pick<FieldRef, 'namespace' | 'path'>
+): boolean {
+  return entry.path === ref.path && (ref.namespace === entry.namespace || ref.namespace === 'oidc');
+}
+
+/**
+ * The sources that both a read of the tenant's value and another read are matched to: an edge's
+ * value is found by catalog entry id where both name one, else by place (side, namespace and
+ * path), so the tenant's value read for one reference would be released as the other's (or the
+ * other's nothing as the tenant field's). A reference reads the tenant's value when the subject
+ * has none at its place and the prepared fields hold one for it: a reference of the same form
+ * whose field has no value reads nothing either way, and is no conflict. Returns the ids and
+ * places (`side:namespace:path`) in conflict.
+ */
+function findConflictingTenantFieldReads(
+  subject: SAMLAttributeSubject,
+  catalog: FieldCatalogBundle,
+  refs: readonly FieldRef[]
+): string[] {
+  const byId = new Map<string, boolean>();
+  const byPlace = new Map<string, { reads: Set<boolean>; withoutId: boolean }>();
+  const conflicting = new Set<string>();
+  for (const ref of refs) {
+    const reads = readsTenantFieldValue(subject, catalog, ref);
+    if (ref.catalogEntryId) {
+      const existing = byId.get(ref.catalogEntryId);
+      if (existing === undefined) byId.set(ref.catalogEntryId, reads);
+      else if (existing !== reads) conflicting.add(ref.catalogEntryId);
+    }
+    const placeKey = `${ref.side}:${ref.namespace}:${ref.path}`;
+    const place = byPlace.get(placeKey) ?? { reads: new Set<boolean>(), withoutId: false };
+    place.reads.add(reads);
+    place.withoutId ||= !ref.catalogEntryId;
+    byPlace.set(placeKey, place);
+  }
+  for (const [placeKey, place] of byPlace) {
+    // A reference without an id is matched by place, to any value of the place.
+    if (place.withoutId && place.reads.size > 1) conflicting.add(placeKey);
+  }
+  return [...conflicting];
+}
+
+/** Whether a source reads the tenant's value: the subject has none, and the prepared fields one. */
+function readsTenantFieldValue(
+  subject: SAMLAttributeSubject,
+  catalog: FieldCatalogBundle,
+  ref: FieldRef
+): boolean {
+  const fields = subject.tenantFields;
+  return (
+    fields !== undefined &&
+    Object.hasOwn(fields, ref.path) &&
+    readSubjectValue(subject, mappingSourceSubjectPath(ref)) === undefined &&
+    tenantDefinedCanonicalSource(catalog, ref) !== undefined
+  );
 }
 
 function fieldRefKey(fieldRef: FieldRef): string {
@@ -886,6 +1139,9 @@ function fieldRefKey(fieldRef: FieldRef): string {
  */
 function readSubjectValue(subject: SAMLAttributeSubject, sourceClaim: string): unknown {
   const path = normalizeSubjectReadPath(sourceClaim).split('.');
+  // The prepared tenant fields are read only through the tenant-defined source that names them
+  // (readMappingSourceValue), under that source's classification: never as a place of their own.
+  if (path[0] === 'tenantFields') return undefined;
 
   if (path.length === 1) {
     return Object.hasOwn(subject, path[0])

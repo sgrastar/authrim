@@ -196,7 +196,6 @@ const translation = {
 	account_operationTotpBackupCodesRegenerated: 'Nambari za chelezo zimezalishwa upya',
 	account_operationTotpReauthenticated: 'Imethibitishwa tena kwa programu ya uthibitishaji',
 	account_launcherTitle: 'Programu zangu',
-	account_launcherDescription: 'Tafuta na ufungue programu zinazopatikana kwako.',
 	account_launcherLoadFailed: 'Programu hazikuweza kupakiwa.',
 	account_launcherEmpty: 'Hakuna programu zinazopatikana.',
 	account_launcherSearch: 'Tafuta programu',
@@ -422,6 +421,9 @@ const translation = {
 	consent_release_hint:
 		'Vipengee vilivyowekwa alama ya Lazima hushirikiwa kila wakati ukiruhusu. Ondoa tiki kwenye vipengee vya hiari usivyotaka kushiriki.',
 	consent_release_purpose: 'Madhumuni',
+	consent_release_deferred: '(itaundwa baada ya kuruhusu)',
+	consent_release_carried_hint:
+		'Vipengee {count} vinaendelea na jibu lako la awali. Hapa vinaonyeshwa vipengee vinavyohitaji jibu sasa pekee.',
 	consent_claim_sub: 'Kitambulisho cha akaunti',
 	consent_claim_name: 'Jina kamili',
 	consent_claim_given_name: 'Jina la kwanza',

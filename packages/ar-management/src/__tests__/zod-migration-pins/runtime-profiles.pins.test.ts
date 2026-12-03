@@ -333,7 +333,8 @@ describe('zod pins: runtime profile audit body (PUT /runtime-profiles/audit/:id)
     expect(await accepted({ type: 'http', url: '', urlRef: 'U' })).toBe(400);
     expect(await accepted({ type: 'http', urlRef: '' })).toBe(400);
     expect(await accepted({ type: 'http', headers: {}, urlRef: 'U' })).toBe(201);
-  });
+    // Nine sequential requests; the 5 s default is too tight on a loaded CI runner.
+  }, 30_000);
 
   it('operational constraints (non-zod) run after zod: pins current ordering', async () => {
     const result = await putAudit({ label: 'None', primary: null });

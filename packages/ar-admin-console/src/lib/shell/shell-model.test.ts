@@ -86,6 +86,52 @@ describe('shell model', () => {
 		]);
 	});
 
+	it('groups the access control items under captions', () => {
+		const location = resolveNavPath('/admin/access/roles')!;
+		const rows = subNavRows(location, t).filter((row) => row.type !== 'scope');
+		expect(
+			rows.map((row) =>
+				row.type === 'caption' ? `# ${row.label}` : row.type === 'item' ? row.key : ''
+			)
+		).toEqual([
+			'# nav.access.group.protected',
+			'item:access:apis',
+			'# nav.access.group.grants',
+			'item:access:roles',
+			'item:access:role-rules',
+			'item:access:relationships',
+			'item:access:policies',
+			'item:access:authorization',
+			'# nav.access.group.attributes',
+			'item:access:schema-setting',
+			'item:access:profiles',
+			'item:access:mapping-sets',
+			'item:access:access-check'
+		]);
+		const last = rows.at(-1);
+		expect(last?.type === 'item' && last.spaced).toBe(true);
+	});
+
+	it('captions every multi-item group and sets a lone last item apart', () => {
+		for (const [path, lone] of [
+			['/admin/authentication/methods', 'protection'],
+			['/admin/customization/branding', 'emails']
+		] as const) {
+			const rows = subNavRows(resolveNavPath(path)!, t).filter((row) => row.type !== 'scope');
+			const item = rows.find((row) => row.type === 'item' && row.key.endsWith(`:${lone}`));
+			expect(item?.type === 'item' && item.spaced).toBe(true);
+			expect(rows.at(-1)).toBe(item);
+		}
+		const users = subNavRows(resolveNavPath('/admin/users/all')!, t)
+			.filter((row) => row.type === 'caption')
+			.map((row) => row.label);
+		expect(users).toEqual(['nav.group.people', 'nav.group.lifecycle', 'nav.group.handling']);
+		const settings = subNavRows(resolveNavPath('/admin/settings/general')!, t)
+			.filter((row) => row.type === 'caption')
+			.map((row) => row.label);
+		expect(settings).toEqual(['nav.group.basics', 'nav.group.admins']);
+	});
+
 	it('gives the drawer one section per header category', () => {
 		const location = resolveNavPath('/admin/access/roles')!;
 		const sections = drawerSections(location, t);

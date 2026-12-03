@@ -7,6 +7,7 @@ import {
   parseFederationExceptions,
   parseFederationIdPSelection,
   parseFederationRuntimeResolutionPolicy,
+  parseFederationSpRelease,
 } from '../saml-federation-policy';
 import type { SAMLFederationRuntimeResolutionPolicy } from '../../types/saml';
 
@@ -79,6 +80,50 @@ describe('parseFederationExceptions', () => {
     expect(result.excludedEntityIds).toHaveLength(500);
     expect(result.excludedEntityIds[0]).toBe('e0');
     expect(result.excludedEntityIds[499]).toBe('e499');
+  });
+});
+
+describe('parseFederationSpRelease', () => {
+  it('returns empty for missing or malformed inputs', () => {
+    expect(parseFederationSpRelease(null)).toEqual({ requiredAttributes: [] });
+    expect(parseFederationSpRelease('not json')).toEqual({ requiredAttributes: [] });
+    expect(parseFederationSpRelease({ spRelease: 'x' })).toEqual({ requiredAttributes: [] });
+    expect(parseFederationSpRelease({ spRelease: { requiredAttributes: 'a' } })).toEqual({
+      requiredAttributes: [],
+    });
+  });
+
+  it('trims, de-duplicates and ignores non-strings, empties and over-long names', () => {
+    const spRelease = {
+      requiredAttributes: [' urn:a ', 'urn:a', 5, null, '', '   ', 'urn:b', 'x'.repeat(257)],
+    };
+    expect(parseFederationSpRelease({ spRelease })).toEqual({
+      requiredAttributes: ['urn:a', 'urn:b'],
+    });
+    expect(parseFederationSpRelease(JSON.stringify({ spRelease }))).toEqual({
+      requiredAttributes: ['urn:a', 'urn:b'],
+    });
+    const longest = 'y'.repeat(256);
+    expect(
+      parseFederationSpRelease({ spRelease: { requiredAttributes: [longest] } }).requiredAttributes
+    ).toEqual([longest]);
+  });
+
+  it('caps the list at 64 entries', () => {
+    const requiredAttributes = Array.from({ length: 100 }, (_, i) => `urn:attr:${i}`);
+    expect(
+      parseFederationSpRelease({ spRelease: { requiredAttributes } }).requiredAttributes
+    ).toHaveLength(64);
+  });
+
+  it('is carried by the runtime policy as spRequiredAttributes', () => {
+    const withRelease = parseFederationRuntimeResolutionPolicy(
+      payload(basePolicy, { spRelease: { requiredAttributes: [' urn:a '] } }),
+      NOW
+    );
+    expect(withRelease?.spRequiredAttributes).toEqual(['urn:a']);
+    const without = parseFederationRuntimeResolutionPolicy(payload(basePolicy), NOW);
+    expect(without).not.toHaveProperty('spRequiredAttributes');
   });
 });
 

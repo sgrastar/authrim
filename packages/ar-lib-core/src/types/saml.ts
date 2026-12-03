@@ -402,6 +402,12 @@ export interface SAMLFederationRuntimeResolutionPolicy {
    * not stored under `runtimeResolution` (see SAMLFederationExceptions).
    */
   excludedEntityIds?: string[];
+  /**
+   * Federation-wide required SAML attributes for the SP role, merged in from
+   * `protocolPayload.spRelease.requiredAttributes` (a sibling of `runtimeResolution`, outside the
+   * trust-context hash).
+   */
+  spRequiredAttributes?: string[];
 }
 
 export interface SAMLMetadataVerificationSummary {
@@ -764,6 +770,11 @@ export interface SAMLIdentityMappingFieldMappingSelector {
   attributeDescriptors?: Record<string, SAMLIdentityMappingAttributeDescriptor>;
   /** Per-SP release policy keyed by the destination SAML attribute name. */
   destinationFieldPolicies?: Record<string, SAMLDestinationFieldReleaseMode>;
+  /**
+   * Set at sign-in for a federation-resolved SP from the federation's `spRelease`; never stored on
+   * a provider. Destination attribute names released as required.
+   */
+  federationRequiredAttributes?: string[];
 }
 
 export interface SAMLAssertionConsumerService {

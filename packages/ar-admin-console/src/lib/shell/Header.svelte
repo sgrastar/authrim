@@ -1,9 +1,7 @@
 <script lang="ts">
 	import { t } from '#lib/i18n/i18n.svelte.js';
-	import Icon from '#lib/ui/icons/Icon.svelte';
 	import IconButton from '#lib/ui/primitives/IconButton.svelte';
 	import AccountMenu from './AccountMenu.svelte';
-	import DisplayMenu from './DisplayMenu.svelte';
 	import NotificationArea from './NotificationArea.svelte';
 	import type { ShellNotification } from './notifications';
 	import ScopeSwitcher, { type ScopeOption } from './ScopeSwitcher.svelte';
@@ -41,7 +39,6 @@
 		<IconButton icon="list" label={t('app.menu')} data-guide="nav-menu" onclick={onmenu} />
 	</span>
 	<a class="brand" href="/admin">
-		<span class="brand__mark"><Icon name="sparkle" /></span>
 		<span class="brand__name">{t('app.brand')}</span>
 		<span class="brand__sub">{t('app.adminLabel')}</span>
 	</a>
@@ -49,7 +46,6 @@
 	<ScopeSwitcher options={scopes} currentId={currentScopeId} onselect={onscope} />
 	<span class="topbar__spacer"></span>
 	<NotificationArea items={notifications} {ondismiss} />
-	<DisplayMenu />
 	<AccountMenu {...account} {onsignout} />
 </header>
 
@@ -91,17 +87,6 @@
 		font-weight: var(--fw-semibold);
 		letter-spacing: -0.01em;
 		white-space: nowrap;
-	}
-
-	.brand__mark {
-		display: grid;
-		place-items: center;
-		width: 26px;
-		height: 26px;
-		border-radius: min(7px, var(--radius-control));
-		background: var(--primary);
-		color: var(--text-inverse);
-		--icon-size: var(--icon-md);
 	}
 
 	.brand__name {

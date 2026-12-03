@@ -91,6 +91,8 @@ export interface LiteReleaseItem {
 export interface LiteRelease {
 	items: LiteReleaseItem[];
 	presentationKey: string;
+	/** Earlier answers carried into this decision (the items are only the ones not answered before). */
+	carriedOver: number;
 	purpose: {
 		title: string;
 		description: string | null;
@@ -173,7 +175,17 @@ function readRelease(raw: unknown): LiteRelease | null | undefined {
 			inlineContent
 		};
 	}
-	return items.length > 0 || purpose ? { items, presentationKey, purpose } : null;
+	let carriedOver = 0;
+	if (raw.carried_over !== undefined) {
+		const counts = isRecord(raw.carried_over) ? raw.carried_over : null;
+		const count = (value: unknown) =>
+			typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null;
+		const approved = counts ? count(counts.approved) : null;
+		const declined = counts ? count(counts.declined) : null;
+		if (approved === null || declined === null) return undefined;
+		carriedOver = approved + declined;
+	}
+	return items.length > 0 || purpose ? { items, presentationKey, carriedOver, purpose } : null;
 }
 
 /** The consent answer, checked; null when it is not one the page can draw. */

@@ -78,6 +78,8 @@ const completion = {
 	consent_release_saml_nameid_email: '你的电子邮件地址（作为你在此服务中的标识符）',
 	consent_release_hint: '标记为必填的项目在您允许后始终会被共享。请取消勾选您不想共享的可选项目。',
 	consent_release_purpose: '用途',
+	consent_release_deferred: '（同意后生成）',
+	consent_release_carried_hint: '{count} 个项目将保留您之前的回答。此处仅显示现在需要回答的项目。',
 	consent_claim_sub: '账户标识符',
 	consent_claim_name: '全名',
 	consent_claim_given_name: '名',

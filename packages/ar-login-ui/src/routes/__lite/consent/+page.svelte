@@ -117,6 +117,9 @@
 				<fieldset data-testid="information-release">
 					<legend>{data.text.releaseTitle}</legend>
 					<p class="muted">{data.text.releaseHint}</p>
+					{#if data.text.releaseCarriedHint}
+						<p class="muted" data-testid="release-carried-over">{data.text.releaseCarriedHint}</p>
+					{/if}
 					{#each consent.release.required as item (item.name)}
 						<label class="check" data-required="true">
 							<input type="checkbox" checked disabled />

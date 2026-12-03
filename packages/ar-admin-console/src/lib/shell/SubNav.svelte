@@ -6,6 +6,8 @@
 		| { type: 'scope'; key: string; label: string; icon: IconName }
 		/** An area heading inside a merged category, with the area's icon. */
 		| { type: 'group'; key: string; label: string; icon: IconName }
+		/** A group caption inside an area: quiet text, no icon. */
+		| { type: 'caption'; key: string; label: string }
 		| {
 				type: 'item';
 				key: string;
@@ -18,6 +20,8 @@
 				badge?: string;
 				/** The page is not built yet: a "under construction" mark at the end of the label. */
 				wip?: boolean;
+				/** A little room above, to set the item apart from the group above. */
+				spaced?: boolean;
 		  };
 </script>
 
@@ -83,9 +87,12 @@
 		<p class="subnav__scope" style:--fi={index}><Icon name={entry.icon} />{entry.label}</p>
 	{:else if entry.type === 'group'}
 		<p class="subnav__group" style:--fi={index}><Icon name={entry.icon} />{entry.label}</p>
+	{:else if entry.type === 'caption'}
+		<p class="subnav__caption" style:--fi={index}>{entry.label}</p>
 	{:else if interactive}
 		<a
 			class="subnav__item"
+			class:is-spaced={entry.spaced}
 			class:is-active={entry.active}
 			class:is-dim={entry.tagTone === 'tenant'}
 			href={entry.href}
@@ -100,7 +107,12 @@
 				>{/if}
 		</a>
 	{:else}
-		<span class="subnav__item" class:is-active={entry.active} style:--fi={index}>
+		<span
+			class="subnav__item"
+			class:is-spaced={entry.spaced}
+			class:is-active={entry.active}
+			style:--fi={index}
+		>
 			<span class="subnav__label">{entry.label}</span>
 		</span>
 	{/if}
@@ -192,12 +204,25 @@
 		flex: none;
 	}
 
+	.subnav__caption {
+		margin: 12px 0 2px;
+		padding: 0 8px;
+		color: var(--text-muted);
+		font-size: var(--fs-caption);
+	}
+
+	.subnav__item.is-spaced {
+		margin-top: 14px;
+	}
+
 	.subnav__item {
 		display: flex;
 		align-items: center;
 		gap: 9px;
 		margin-bottom: 1px;
 		padding: 7px 8px;
+		/* Items sit one em in from their group caption. */
+		padding-inline-start: calc(8px + 1em);
 		border-radius: var(--radius-control);
 		color: var(--text-secondary);
 		font-size: var(--fs-body);

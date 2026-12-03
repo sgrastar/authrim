@@ -133,6 +133,14 @@ export const deAccountPages: Record<keyof typeof jaAccountPages, string> = {
 	'ap.launchers.off': 'aus',
 	'ap.launchers.gone': 'nicht gefunden',
 	'ap.launchers.loadFailed': 'Die Launcher konnten nicht geladen werden.',
+	'ap.launchers.heading': 'Überschrift anzeigen',
+	'ap.launchers.headingNote':
+		'Der Bereich zeigt seinen Titel und die Zahl der Apps über den Kacheln.',
+	'ap.launchers.search': 'Suche',
+	'ap.launchers.searchNote': 'Ein Suchfeld und ein Kategoriefilter über den Kacheln.',
+	'ap.launchers.favorites': 'Favoriten',
+	'ap.launchers.favoritesNote':
+		'Ein Stern auf jeder Kachel und ein Filter für die markierten Apps.',
 	'ap.sample.noLaunchers': 'Es gibt keine Launcher zum Anzeigen.',
 
 	'ap.text.title': 'Seitenüberschrift und Beschreibung',

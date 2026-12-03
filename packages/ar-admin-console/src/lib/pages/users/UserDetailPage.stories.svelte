@@ -99,6 +99,10 @@
 	const nameOf = (id: string) => sampleUsers().find((user) => user.id === id)!.name!;
 	const menu = (canvas: ReturnType<typeof within>, id: string) =>
 		canvas.findByRole('button', { name: t('usr.d.actions', { name: nameOf(id) }) });
+	const openTab = (
+		canvas: ReturnType<typeof within>,
+		id: 'profile' | 'signin' | 'authz' | 'activity'
+	) => userEvent.click(canvas.getByRole('tab', { name: t(`usr.d.tab.${id}`) }));
 	const body = (element: HTMLElement) => within(element.ownerDocument.body);
 
 	async function choose(
@@ -132,6 +136,7 @@
 	name="Groups and effective roles"
 	play={async ({ canvasElement }) => {
 		const canvas = within(canvasElement);
+		await openTab(canvas, 'authz');
 		await canvas.findByText(t('az.user.title'));
 		await canvas.findByRole('link', { name: 'Backend' });
 		// Engineering's role reaches the user through Backend.
@@ -154,6 +159,7 @@
 	name="Roles reaching a user through two sibling groups"
 	play={async ({ canvasElement }) => {
 		const canvas = within(canvasElement);
+		await openTab(canvas, 'authz');
 		await canvas.findByText(t('az.user.via.through', { group: 'Backend' }));
 		await expect(canvas.getByText(t('az.user.via.through', { group: 'Frontend' }))).toBeVisible();
 	}}
@@ -334,8 +340,10 @@
 	name="No sign-in methods or sessions"
 	play={async ({ canvasElement }) => {
 		const canvas = within(canvasElement);
+		await openTab(canvas, 'signin');
 		await canvas.findByText(t('usr.d.methods.empty'));
 		await canvas.findByText(t('usr.d.sessions.empty'));
+		await openTab(canvas, 'activity');
 		await canvas.findByText(t('usr.d.activity.empty'));
 		expect(canvas.queryByRole('button', { name: t('usr.d.signOut') })).toBeNull();
 	}}
@@ -355,10 +363,11 @@
 	name="Sessions failed to load"
 	play={async ({ canvasElement }) => {
 		const canvas = within(canvasElement);
+		await openTab(canvas, 'signin');
 		await canvas.findByText(t('usr.d.section.failed'));
 		// The rest of the page is fine.
-		await canvas.findByText(t('usr.d.basic'));
 		await canvas.findByText(t('usr.d.methods'));
+		await openTab(canvas, 'activity');
 		await canvas.findByRole('heading', { name: t('usr.d.activity') });
 	}}
 >
@@ -517,11 +526,11 @@
 	name="Recent activity: too many events"
 	play={async ({ canvasElement }) => {
 		const canvas = within(canvasElement);
+		await openTab(canvas, 'activity');
 		await canvas.findByText(t('usr.d.activity.tooMany'));
 		// Asking again cannot help; the audit log can narrow the period.
 		expect(canvas.queryByRole('button', { name: t('common.retry') })).toBeNull();
 		await canvas.findByRole('button', { name: t('usr.d.activity.all') });
-		await canvas.findByText(t('usr.d.methods'));
 	}}
 >
 	{#snippet template()}
@@ -549,6 +558,7 @@
 		await userEvent.click(within(dialog).getByRole('button', { name: t('usr.action.lock') }));
 		await canvas.findByText(t('usr.status.locked'));
 		// The lock is in the user's recent activity, marked as an administrator's action.
+		await openTab(canvas, 'activity');
 		await canvas.findByText(t('uaud.byAdmin'));
 		await waitForSettledToasts();
 	}}
@@ -597,6 +607,7 @@
 	play={async ({ canvasElement }) => {
 		const canvas = within(canvasElement);
 		toast.dismissAll();
+		await openTab(canvas, 'signin');
 		await userEvent.click(await canvas.findByRole('button', { name: t('usr.d.signOut') }));
 		const dialog = await body(canvasElement).findByRole('dialog');
 		await userEvent.click(within(dialog).getByRole('button', { name: t('usr.d.signOut') }));
@@ -622,6 +633,7 @@
 	play={async ({ canvasElement }) => {
 		const canvas = within(canvasElement);
 		toast.dismissAll();
+		await openTab(canvas, 'signin');
 		await userEvent.click(await canvas.findByRole('button', { name: t('usr.d.signOut') }));
 		const dialog = await body(canvasElement).findByRole('dialog');
 		await userEvent.click(within(dialog).getByRole('button', { name: t('usr.d.signOut') }));
@@ -648,6 +660,7 @@
 	play={async ({ canvasElement }) => {
 		const canvas = within(canvasElement);
 		toast.dismissAll();
+		await openTab(canvas, 'signin');
 		await userEvent.click(await canvas.findByRole('button', { name: t('usr.d.signOut') }));
 		const dialog = await body(canvasElement).findByRole('dialog');
 		await userEvent.click(within(dialog).getByRole('button', { name: t('usr.d.signOut') }));

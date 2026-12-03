@@ -196,7 +196,6 @@ const translation = {
 	account_operationTotpReauthenticated:
 		'প্রমাণীকরণ অ্যাপ্লিকেশন দিয়ে পুনরায় প্রমাণীকরণ করা হয়েছে',
 	account_launcherTitle: 'আমার অ্যাপ্লিকেশন',
-	account_launcherDescription: 'আপনার জন্য উপলভ্য অ্যাপ্লিকেশন খুঁজুন এবং খুলুন।',
 	account_launcherLoadFailed: 'অ্যাপ্লিকেশন লোড করা যায়নি।',
 	account_launcherEmpty: 'কোনো অ্যাপ্লিকেশন উপলভ্য নেই।',
 	account_launcherSearch: 'অ্যাপ্লিকেশন খুঁজুন',
@@ -427,6 +426,9 @@ const translation = {
 	consent_release_hint:
 		'আবশ্যক হিসেবে চিহ্নিত আইটেমগুলো আপনি অনুমতি দিলে সবসময় শেয়ার করা হয়। যে ঐচ্ছিক আইটেম শেয়ার করতে চান না তার টিক তুলে দিন।',
 	consent_release_purpose: 'উদ্দেশ্য',
+	consent_release_deferred: '(অনুমতির পরে তৈরি হবে)',
+	consent_release_carried_hint:
+		'{count}টি আইটেম আপনার আগের উত্তর বজায় রাখবে। এখানে শুধু এখন উত্তর প্রয়োজন এমন আইটেমগুলো দেখানো হচ্ছে।',
 	consent_claim_sub: 'অ্যাকাউন্ট শনাক্তকারী',
 	consent_claim_name: 'পুরো নাম',
 	consent_claim_given_name: 'নামের প্রথম অংশ',

@@ -15,7 +15,7 @@ import { createLogger } from '../../utils/logger';
 import { resolveEffectiveSettings, type EffectiveSettingsEnv } from '../effective-settings';
 import { SchemaLoader } from './schema-loader';
 import { ClaimScopeEvaluator } from './scope-evaluator';
-import { UserCustomDataFetcher } from './data-fetcher';
+import { MAX_FIELDS_PER_QUERY, UserCustomDataFetcher } from './data-fetcher';
 import { ClaimValueCaster } from './value-caster';
 import { ClaimNameResolver } from './name-resolver';
 
@@ -55,6 +55,20 @@ export interface CustomClaimSchema {
   created_by: string | null;
   created_at: number;
   updated_at: number;
+}
+
+/**
+ * The schema rows in slices the fetcher reads whole: at most MAX_FIELDS_PER_QUERY of each store
+ * (the personal-data store and the other) in one slice.
+ */
+function fetchSlices(schemas: CustomClaimSchema[]): CustomClaimSchema[][] {
+  const slices: CustomClaimSchema[][] = [];
+  for (const store of [schemas.filter((s) => !s.is_pii), schemas.filter((s) => s.is_pii)]) {
+    for (let start = 0; start < store.length; start += MAX_FIELDS_PER_QUERY) {
+      slices.push(store.slice(start, start + MAX_FIELDS_PER_QUERY));
+    }
+  }
+  return slices;
 }
 
 export interface ResolvedCustomClaims {
@@ -191,7 +205,21 @@ export class CustomClaimSchemaResolver {
   async resolveFieldValues(
     tenantId: string,
     userId: string,
-    fieldKeys: string[]
+    fieldKeys: string[],
+    options: {
+      /**
+       * Judges each requested field by the schema row the values are then read with (its store
+       * and type), so a caller that limits what it releases by the field's classification
+       * decides on the same row, not on a copy read apart.
+       */
+      accept?: (schema: CustomClaimSchema) => boolean;
+      /**
+       * Reads every matched field, in slices the fetcher reads whole (MAX_FIELDS_PER_QUERY of a
+       * store each), from one read of the schemas. Without it one fetch, which drops the fields
+       * past the cap, as before.
+       */
+      everyField?: boolean;
+    } = {}
   ): Promise<ResolvedCustomClaims> {
     const empty: ResolvedCustomClaims = {
       claims: {},
@@ -203,7 +231,9 @@ export class CustomClaimSchemaResolver {
     try {
       const requested = new Set(fieldKeys);
       const allSchemas = await this.schemaLoader.loadActiveSchemas(tenantId);
-      const matched = allSchemas.filter((schema) => requested.has(schema.field_key));
+      const matched = allSchemas.filter(
+        (schema) => requested.has(schema.field_key) && (options.accept?.(schema) ?? true)
+      );
       const result = {
         ...empty,
         schemas_evaluated: allSchemas.length,
@@ -212,7 +242,15 @@ export class CustomClaimSchemaResolver {
       if (matched.length === 0) return result;
 
       result.pii_accessed = matched.some((schema) => schema.is_pii === 1);
-      const userData = await this.dataFetcher.fetch(tenantId, userId, matched);
+      // The schema rows are read once; with `everyField` the values in slices the fetcher reads
+      // whole, so a field past its cap is not dropped and no slice sees another state of the
+      // schemas.
+      const userData = new Map<string, string>();
+      for (const slice of options.everyField ? fetchSlices(matched) : [matched]) {
+        for (const [key, value] of await this.dataFetcher.fetch(tenantId, userId, slice)) {
+          userData.set(key, value);
+        }
+      }
       for (const schema of matched) {
         const cast = this.valueCaster.cast(
           userData.get(schema.field_key),

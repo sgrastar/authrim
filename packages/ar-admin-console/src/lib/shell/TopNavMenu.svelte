@@ -53,7 +53,8 @@
 		// `rows` can go missing for a moment while the menu is being closed or switched.
 		for (const row of rows ?? []) {
 			if (row.type === 'scope') continue;
-			if (row.type === 'group') list.push({ key: row.key, heading: row.label, items: [] });
+			if (row.type === 'group' || row.type === 'caption')
+				list.push({ key: row.key, heading: row.label, items: [] });
 			else {
 				if (list.length === 0) list.push({ key: 'items', items: [] });
 				list[list.length - 1].items.push(row);

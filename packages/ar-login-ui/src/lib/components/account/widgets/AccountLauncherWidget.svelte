@@ -1,8 +1,9 @@
 <script lang="ts">
 	/**
-	 * The applications the account can open, as a grid of tiles with search, a category filter and
-	 * favourites. The filters are the widget's own state; loading the list and saving a favourite
-	 * belong to the caller.
+	 * The applications the account can open, as a grid of tiles. The page's launcher slot says
+	 * whether the heading, the search (with the category filter) and the favourites (the stars and
+	 * their filter) are shown. The filters are the widget's own state; loading the list and saving
+	 * a favourite belong to the caller.
 	 */
 	import { LL, getLocale } from '$i18n/i18n-svelte';
 	import type { AccountLauncher } from '#lib/api/account.js';
@@ -19,6 +20,9 @@
 		favoriteLoading = [],
 		title = '',
 		headingLevel = 2,
+		showTitle = true,
+		showSearch = false,
+		showFavorites = false,
 		onRetry,
 		onToggleFavorite
 	}: {
@@ -33,6 +37,12 @@
 		favoriteLoading?: string[];
 		title?: string;
 		headingLevel?: AccountWidgetHeadingLevel;
+		/** The heading and the count; hidden, the heading still names the region for assistive technology. */
+		showTitle?: boolean;
+		/** The search box and the category filter. */
+		showSearch?: boolean;
+		/** The stars on the tiles and the favourites filter. */
+		showFavorites?: boolean;
 		onRetry: () => void;
 		onToggleFavorite: (launcher: AccountLauncher) => void;
 	} = $props();
@@ -49,20 +59,25 @@
 	);
 	const filteredLaunchers = $derived(
 		launchers.filter((launcher) => {
-			if (favoritesOnly && !launcher.favorite) return false;
+			if (showFavorites && favoritesOnly && !launcher.favorite) return false;
+			if (!showSearch) return true;
 			if (category && launcher.category !== category) return false;
 			return launcherMatchesSearch(launcher, query, getLocale());
 		})
 	);
 </script>
 
-<AccountWidgetPanel title={title || $LL.account_launcherTitle()} {headingLevel} busy={loading}>
-	{#snippet headingAside()}
-		{#if !loading && launchers.length > 0}<span class="count">{launchers.length}</span>{/if}
-	{/snippet}
+{#snippet count()}
+	{#if !loading && launchers.length > 0}<span class="count">{launchers.length}</span>{/if}
+{/snippet}
 
-	<p class="description">{$LL.account_launcherDescription()}</p>
-
+<AccountWidgetPanel
+	title={title || $LL.account_launcherTitle()}
+	{headingLevel}
+	hideTitle={!showTitle}
+	busy={loading}
+	headingAside={showTitle ? count : undefined}
+>
 	{#if loading}
 		<div class="launcher-grid" role="status">
 			<span class="sr-only">{$LL.common_loading()}</span>
@@ -73,39 +88,53 @@
 	{:else if error}
 		<div class="state-message">
 			<p role="alert">{error}</p>
-			<button type="button" onclick={() => onRetry()}>{$LL.account_refresh()}</button>
+			<button
+				type="button"
+				class="retry"
+				aria-label={$LL.account_refresh()}
+				title={$LL.account_refresh()}
+				onclick={() => onRetry()}
+			>
+				<span class="i-ph-arrow-clockwise" aria-hidden="true"></span>
+			</button>
 		</div>
 	{:else if launchers.length === 0}
 		<p class="state-message">{$LL.account_launcherEmpty()}</p>
 	{:else}
 		{#if favoriteError}<p class="favorite-error" role="alert">{favoriteError}</p>{/if}
-		<div class="launcher-filters">
-			<div class="search-field">
-				<span class="i-ph-magnifying-glass" aria-hidden="true"></span>
-				<label class="sr-only" for={`${uid}-search`}>{$LL.account_launcherSearch()}</label>
-				<input
-					id={`${uid}-search`}
-					bind:value={query}
-					type="search"
-					placeholder={$LL.account_launcherSearch()}
-				/>
-			</div>
-			{#if categories.length > 0}
-				<div class="category-field">
-					<label class="sr-only" for={`${uid}-category`}>
-						{$LL.account_launcherAllCategories()}
+		{#if showSearch || showFavorites}
+			<div class="launcher-filters">
+				{#if showSearch}
+					<div class="search-field">
+						<span class="i-ph-magnifying-glass" aria-hidden="true"></span>
+						<label class="sr-only" for={`${uid}-search`}>{$LL.account_launcherSearch()}</label>
+						<input
+							id={`${uid}-search`}
+							bind:value={query}
+							type="search"
+							placeholder={$LL.account_launcherSearch()}
+						/>
+					</div>
+					{#if categories.length > 0}
+						<div class="category-field">
+							<label class="sr-only" for={`${uid}-category`}>
+								{$LL.account_launcherAllCategories()}
+							</label>
+							<select id={`${uid}-category`} bind:value={category}>
+								<option value="">{$LL.account_launcherAllCategories()}</option>
+								{#each categories as item (item)}<option value={item}>{item}</option>{/each}
+							</select>
+						</div>
+					{/if}
+				{/if}
+				{#if showFavorites}
+					<label class="favorite-filter">
+						<input bind:checked={favoritesOnly} type="checkbox" />
+						<span>{$LL.account_launcherFavorites()}</span>
 					</label>
-					<select id={`${uid}-category`} bind:value={category}>
-						<option value="">{$LL.account_launcherAllCategories()}</option>
-						{#each categories as item (item)}<option value={item}>{item}</option>{/each}
-					</select>
-				</div>
-			{/if}
-			<label class="favorite-filter">
-				<input bind:checked={favoritesOnly} type="checkbox" />
-				<span>{$LL.account_launcherFavorites()}</span>
-			</label>
-		</div>
+				{/if}
+			</div>
+		{/if}
 
 		{#if filteredLaunchers.length === 0}
 			<p class="state-message">{$LL.account_launcherNoMatches()}</p>
@@ -172,7 +201,7 @@
 								></span>
 							</span>
 						</a>
-						{#if launcher.allow_favorite}
+						{#if showFavorites && launcher.allow_favorite}
 							<button
 								type="button"
 								class="favorite-button"
@@ -197,11 +226,6 @@
 </AccountWidgetPanel>
 
 <style>
-	.description {
-		margin: 0;
-		color: var(--text-muted);
-		font-size: 0.8125rem;
-	}
 	.count {
 		min-width: 28px;
 		padding: 3px 8px;
@@ -458,9 +482,13 @@
 		margin: 0 0 10px;
 	}
 	.state-message button {
+		display: inline-grid;
+		place-items: center;
+		width: 36px;
+		height: 36px;
 		border: 1px solid var(--border);
 		border-radius: 7px;
-		padding: 7px 12px;
+		padding: 0;
 		background: var(--bg-card);
 		color: var(--text-primary);
 		font: inherit;

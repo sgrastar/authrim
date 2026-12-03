@@ -205,6 +205,7 @@ describe('the lite account page markup', () => {
 					search: '?lang=en',
 					launcherAction: '/account',
 					launcherKeep: [['lang', 'en']],
+					launcherHeading: true,
 					guest: false,
 					stepUp: null,
 					placements: [
@@ -224,6 +225,9 @@ describe('the lite account page markup', () => {
 							total: 2,
 							categories: ['Work'],
 							filters: { q: 'ma', category: 'Work', favorites: false },
+							heading: true,
+							search: true,
+							favorites: true,
 							launchers: [
 								{
 									id: 'mail',

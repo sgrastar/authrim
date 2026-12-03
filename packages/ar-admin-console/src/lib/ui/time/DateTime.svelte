@@ -5,14 +5,14 @@
 
 	/**
 	 * A timestamp in the admin's chosen zone (UTC or local), always with the zone named. When the
-	 * admin also asked for the other zone, it follows in a quieter tone. Calendar dates are shown
+	 * admin also asked for the other zone, it follows on a second line in a quieter tone. Calendar dates are shown
 	 * as written. The full value in both zones is in the tooltip.
 	 */
 	interface Props {
 		value: TimeInput;
 		style?: TimeStyle;
 		seconds?: boolean;
-		/** Put the secondary zone on its own line (tables) instead of inline. */
+		/** The secondary zone sits on its own line (default, everywhere); `false` puts it inline. */
 		stacked?: boolean;
 		/** Override the admin's preference (e.g. a field that must always read in UTC). */
 		zone?: TimeZoneMode;
@@ -23,7 +23,7 @@
 		value,
 		style = 'datetime',
 		seconds = false,
-		stacked = false,
+		stacked = true,
 		zone: zoneOverride,
 		showSecondary: secondaryOverride
 	}: Props = $props();

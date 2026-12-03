@@ -92,6 +92,9 @@ import type {
 import {
   evaluateFederationRuntimePolicy,
   parseFederationExceptions,
+  parseFederationSpRelease,
+  SAML_FEDERATION_MAX_SP_REQUIRED_ATTRIBUTES,
+  SAML_FEDERATION_MAX_SP_REQUIRED_ATTRIBUTE_LENGTH,
   parseFederationIdPSelection,
   parseFederationRuntimeResolutionPolicy,
 } from '@authrim/ar-lib-core/utils/saml-federation-policy';
@@ -1646,6 +1649,7 @@ function validateSAMLFederationProtocolPayload(payload: Record<string, unknown>)
     exactPatternUrls
   );
   validateSAMLFederationExceptionsPayload(payload.exceptions);
+  validateSAMLFederationSpReleasePayload(payload.spRelease);
   validateSAMLFederationIdPSelectionPayload(payload.idpSelection);
 }
 
@@ -1686,6 +1690,41 @@ function validateSAMLFederationExceptionsPayload(input: unknown): void {
   }
 }
 
+/**
+ * `protocolPayload.spRelease`: attributes required of every SP this source resolves (SP side).
+ * A sibling of `runtimeResolution` like `exceptions`, so editing it never changes the trust-context
+ * hash (see buildSAMLFederationTrustContext, which leaves it out).
+ */
+function validateSAMLFederationSpReleasePayload(input: unknown): void {
+  if (input === undefined) return;
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    throw badRequest('protocolPayload.spRelease must be an object');
+  }
+  const names = (input as Record<string, unknown>).requiredAttributes;
+  if (!Array.isArray(names)) {
+    throw badRequest('protocolPayload.spRelease.requiredAttributes must be an array');
+  }
+  if (names.length > SAML_FEDERATION_MAX_SP_REQUIRED_ATTRIBUTES) {
+    throw badRequest(
+      `protocolPayload.spRelease.requiredAttributes holds more than ${SAML_FEDERATION_MAX_SP_REQUIRED_ATTRIBUTES} entries`
+    );
+  }
+  const seen = new Set<string>();
+  for (const item of names) {
+    if (typeof item !== 'string') {
+      throw badRequest('protocolPayload.spRelease.requiredAttributes must contain strings');
+    }
+    const name = item.trim();
+    if (!name || name.length > SAML_FEDERATION_MAX_SP_REQUIRED_ATTRIBUTE_LENGTH) {
+      throw badRequest('protocolPayload.spRelease.requiredAttributes contains an invalid name');
+    }
+    if (seen.has(name)) {
+      throw badRequest('protocolPayload.spRelease.requiredAttributes must be unique');
+    }
+    seen.add(name);
+  }
+}
+
 /** `protocolPayload.idpSelection`: how a user picks one of this source's IdPs (SP side). */
 function validateSAMLFederationIdPSelectionPayload(input: unknown): void {
   if (input === undefined) return;
@@ -1720,6 +1759,20 @@ function normalizeSAMLFederationProtocolPayload(
     const { excludedEntityIds } = parseFederationExceptions(payload);
     if (excludedEntityIds.length > 0) normalized.exceptions = { excludedEntityIds };
     else delete normalized.exceptions;
+  }
+  if (payload.spRelease !== undefined) {
+    // Only requiredAttributes is normalised; the object's other keys are kept as written.
+    const { requiredAttributes } = parseFederationSpRelease(payload);
+    const { requiredAttributes: _raw, ...rest } = isRecord(payload.spRelease)
+      ? payload.spRelease
+      : {};
+    // An empty list stays beside other keys (what is stored must pass validation again).
+    const spRelease =
+      requiredAttributes.length > 0 || Object.keys(rest).length > 0
+        ? { ...rest, requiredAttributes }
+        : null;
+    if (spRelease) normalized.spRelease = spRelease;
+    else delete normalized.spRelease;
   }
   if (payload.idpSelection !== undefined) {
     const selection = parseFederationIdPSelection(payload);
@@ -1808,6 +1861,7 @@ function buildSAMLFederationTrustContext(
   // Enforcement and UI knobs, not trust anchors: changing them must not retire the verified
   // runtime directory (see validateSAMLFederationExceptionsPayload).
   delete trustPayload.exceptions;
+  delete trustPayload.spRelease;
   delete trustPayload.idpSelection;
   const trustCertificates = Array.isArray(certificates)
     ? certificates
