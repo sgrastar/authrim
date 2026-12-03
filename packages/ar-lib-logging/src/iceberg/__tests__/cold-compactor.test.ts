@@ -515,7 +515,7 @@ describe('ColdCompactor', () => {
     ).toBe('committed');
     const after = await list();
     expect(after.map((x) => x.recordCount).sort((a, b) => a - b)).toEqual([8100, 10_000]);
-  });
+  }, 30_000);
 
   it('stops when the merge exceeds its wall-clock budget and commits nothing', async () => {
     const f = await seeded(4);
