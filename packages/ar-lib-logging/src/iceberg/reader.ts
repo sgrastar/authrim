@@ -432,7 +432,10 @@ async function readPage(
           ]),
     ],
   };
-  const file = await resolver.openParquet(entry.data_file.file_path);
+  const file = await resolver.openParquet(
+    entry.data_file.file_path,
+    entry.data_file.file_size_in_bytes
+  );
   if (Number(file.metadata.num_rows) !== count)
     throw new Error('Archive file row count differs from manifest');
   const probes = (options.eventIds ?? options.subjectIds ?? [options.tenantKey]).map((value) =>
@@ -841,8 +844,9 @@ export interface SnapshotRowDeletePage extends Omit<SnapshotPageResult, 'records
   deletes: SnapshotRowDelete[];
 }
 
-/** Internal position planner. Ciphertext is never read unless an actual
- * equality-delete predicate requires that column. Logical expiry is a filter
+/** Internal position planner. The ciphertext column is never decoded unless
+ * an actual equality-delete predicate requires it (a small file fetched whole
+ * does carry that column's bytes in the resolver's request-local cache). Logical expiry is a filter
  * for TTL plans and never hides an erased subject's expired physical rows. */
 export async function planSnapshotRowDeletePage(
   options: SnapshotPageOptions,

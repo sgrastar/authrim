@@ -13,6 +13,22 @@ export const AVRO_READ_LIMITS = Object.freeze({
 
 export type ArchiveParquetFilter = Parameters<typeof canSkipRowGroup>[0]['filter'];
 
+/** Data files up to this size are fetched in one request and every footer or
+ * column range is served from that buffer. Pipeline commits and hourly
+ * compaction output are far below it; larger files keep per-range reads. */
+export const WHOLE_OBJECT_READ_BYTES = 1024 * 1024;
+
+/** A length advertised by Iceberg metadata (`file_size_in_bytes`,
+ * `manifest_length`). Anything but a safe positive integer is ignored so the
+ * reader falls back to a HEAD; the value is only ever a reservation, and the
+ * object's actual length is still checked against it. */
+export function advertisedLength(value: unknown): number | undefined {
+  const length = typeof value === 'bigint' ? Number(value) : value;
+  if (typeof length !== 'number' || !Number.isSafeInteger(length) || length < 1) return undefined;
+  if (typeof value === 'bigint' && BigInt(length) !== value) return undefined;
+  return length;
+}
+
 /** A request-local range cache and allocation guard. IO is serialized before
  * reserved synchronously before IO starts, so upstream Promise.all callers can
  * overlap requests without ever over-reserving a shared budget. */
@@ -125,17 +141,44 @@ export function safeReadResolver(options: {
     if (++files > options.maxFiles)
       throw new IcebergBudgetError('Archive file read budget exceeded');
   };
-  const openParquet = async (path: string) => {
+  /** Fetches a whole object whose length is already known. `transfer` reserves
+   * exactly that length and rejects a shorter object; a longer one is refused
+   * by the store's read limit. Either way a tampered length never pays twice. */
+  const readWhole = (path: string, length: number) =>
+    transfer((limit) => options.store.read(path, limit), length);
+  /** True when an object of this length is read in one request. Larger
+   * objects, objects over the per-file cap, and objects that no longer fit the
+   * remaining byte budget keep per-range reads (a footer alone may still fit
+   * and rule the file out). Checked synchronously right before reserving. */
+  const wholeRead = (length: number) =>
+    length <= WHOLE_OBJECT_READ_BYTES &&
+    length <= options.maxFileBytes &&
+    length <= options.maxBytes - bytes;
+  const openParquet = async (path: string, expectedSize?: number) => {
     const ranged =
       typeof options.store.size === 'function' && typeof options.store.readRange === 'function';
-    const whole = ranged ? undefined : await transfer((limit) => options.store.read(path, limit));
-    const sizeValue =
-      whole?.byteLength ??
-      (await serial(() =>
+    let whole: Uint8Array | undefined;
+    let sizeValue: number;
+    if (!ranged) {
+      whole = await transfer((limit) => options.store.read(path, limit), expectedSize);
+      sizeValue = whole.byteLength;
+    } else if (expectedSize !== undefined && wholeRead(expectedSize)) {
+      // One request for a small file: the manifest's size is the reservation.
+      whole = await readWhole(path, expectedSize);
+      sizeValue = expectedSize;
+    } else {
+      sizeValue = await serial(() =>
         options.store.size
           ? options.store.size(path)
           : Promise.reject(new Error('Archive size port missing'))
-      ));
+      );
+      if (expectedSize !== undefined && sizeValue !== expectedSize)
+        throw new Error('Archive object length differs from manifest');
+      if (typeof sizeValue !== 'number' || !Number.isSafeInteger(sizeValue) || sizeValue < 12)
+        throw new Error('Invalid Parquet object size');
+      // The HEAD showed a small file after all: one read instead of per-range reads.
+      if (wholeRead(sizeValue)) whole = await readWhole(path, sizeValue);
+    }
     if (typeof sizeValue !== 'number' || !Number.isSafeInteger(sizeValue) || sizeValue < 12)
       throw new Error('Invalid Parquet object size');
     const size = sizeValue;
@@ -239,20 +282,28 @@ export function safeReadResolver(options: {
       if (Number.isSafeInteger(amount) && amount > 0)
         metadataDecodedBytes = Math.max(0, metadataDecodedBytes - amount);
     },
-    async *avroBatches(path: string) {
+    /** `expectedLength` is the manifest list's `manifest_length` (or another
+     * advertised length): with it a manifest costs one request, without it a
+     * HEAD precedes the read. */
+    async *avroBatches(path: string, expectedLength?: unknown) {
       // Manifests are immutable and each page of a scan re-walks them: fetch
       // (and charge file/request/byte budgets for) each object once per read.
+      const advertised = advertisedLength(expectedLength);
       let pending = avroObjects.get(path);
       if (!pending) {
         countFile();
         const sizeReader = options.store.size?.bind(options.store);
         pending = (async () => {
-          const length = sizeReader ? await serial(() => sizeReader(path)) : undefined;
+          const length =
+            advertised ?? (sizeReader ? await serial(() => sizeReader(path)) : undefined);
           return transfer((limit) => options.store.read(path, limit), length);
         })();
         avroObjects.set(path, pending);
       }
       const data = await pending;
+      // A cached object is checked against every caller's advertised length too.
+      if (advertised !== undefined && data.byteLength !== advertised)
+        throw new Error('Archive object length differs from manifest');
       for await (const batch of avroRecordBatches(data, check)) {
         const metrics = safeAvro(batch);
         reserveMetadata(metrics.estimatedDecodedBytes);
@@ -269,19 +320,29 @@ export function safeReadResolver(options: {
         }
       }
     },
-    async openParquet(path: string) {
+    /** `expectedSize` is the manifest entry's `file_size_in_bytes`: a small
+     * file is then fetched in one request, a large one still has its HEAD
+     * compared against it. */
+    async openParquet(path: string, expectedSize?: unknown) {
+      const advertised = advertisedLength(expectedSize);
       let file = parquetFiles.get(path);
       if (!file) {
         countFile();
-        file = openParquet(path);
+        file = openParquet(path, advertised);
         parquetFiles.set(path, file);
       }
-      return file;
+      const opened = await file;
+      // A cached file is checked against every caller's advertised size too.
+      if (advertised !== undefined && opened.byteLength !== advertised)
+        throw new Error('Archive object length differs from manifest');
+      return opened;
     },
-    async reader(path: string) {
+    /** icebird passes the manifest's `file_size_in_bytes` as `byteLength`. */
+    async reader(path: string, byteLength?: unknown) {
       countFile();
+      const advertised = advertisedLength(byteLength);
       if (!path.endsWith('.parquet')) {
-        let data = await transfer((limit) => options.store.read(path, limit));
+        let data = await transfer((limit) => options.store.read(path, limit), advertised);
         try {
           safeAvro(data);
         } catch (error) {
@@ -340,7 +401,7 @@ export function safeReadResolver(options: {
           slice: (start: number, end?: number) => Uint8Array.from(data.subarray(start, end)).buffer,
         };
       }
-      const opened = await openParquet(path);
+      const opened = await openParquet(path, advertised);
       const { byteLength: size, footerStart, metadata, readRange: range } = opened;
       const filter = options.filters.get(path);
       for (const group of metadata.row_groups) {
