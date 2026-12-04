@@ -721,10 +721,63 @@ function booleanFromBirthdate(
   return { exists: true, value: age >= minimumAge };
 }
 
+// ITU-T E.164 calling codes are prefix-free: the first digit(s) fix the code length.
+// Two-digit codes by leading digit; any other code under that leading digit has three digits.
+const TWO_DIGIT_CALLING_CODES = new Set([
+  '20',
+  '27',
+  '30',
+  '31',
+  '32',
+  '33',
+  '34',
+  '36',
+  '39',
+  '40',
+  '41',
+  '43',
+  '44',
+  '45',
+  '46',
+  '47',
+  '48',
+  '49',
+  '51',
+  '52',
+  '53',
+  '54',
+  '55',
+  '56',
+  '57',
+  '58',
+  '60',
+  '61',
+  '62',
+  '63',
+  '64',
+  '65',
+  '66',
+  '81',
+  '82',
+  '84',
+  '86',
+  '90',
+  '91',
+  '92',
+  '93',
+  '94',
+  '95',
+  '98',
+]);
+
 function extractPhoneCountryCode(value: string): string {
-  const normalized = value.trim();
-  const match = /^\+(\d{1,3})/.exec(normalized);
-  return match ? `+${match[1]}` : '';
+  const match = /^\+([1-9]\d{0,2})/.exec(value.trim());
+  if (!match) return '';
+  const digits = match[1];
+  if (digits[0] === '1' || digits[0] === '7') return `+${digits[0]}`;
+  if (digits.length < 2) return '';
+  if (TWO_DIGIT_CALLING_CODES.has(digits.slice(0, 2))) return `+${digits.slice(0, 2)}`;
+  return digits.length === 3 ? `+${digits}` : '';
 }
 
 function applySAORules(claims: Record<string, unknown>, rules: SAORule[]): ClaimsEvaluationResult {

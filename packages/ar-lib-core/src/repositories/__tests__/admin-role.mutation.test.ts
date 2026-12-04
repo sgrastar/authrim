@@ -34,10 +34,6 @@ function addAdmin(db: DatabaseSync, id: string, extra: { active?: number; name?:
   ).run(id, TENANT, `${id}@example.test`, extra.name ?? null, extra.active ?? 1, NOW, NOW);
 }
 
-// findById hands back the raw row, so is_system can come back as 0/1 on those paths.
-const norm = <T extends { is_system: unknown }>(role: T | null) =>
-  role && { ...role, is_system: Boolean(role.is_system) };
-
 describe('AdminRoleRepository (real admin schema)', () => {
   let db: DatabaseSync;
   let roles: AdminRoleRepository;
@@ -75,10 +71,16 @@ describe('AdminRoleRepository (real admin schema)', () => {
       created_at: NOW,
       updated_at: NOW,
     });
-    expect(norm(await roles.getRole(role.id))).toEqual(role);
+    expect(await roles.getRole(role.id)).toEqual(role);
     expect(db.prepare('SELECT is_system FROM admin_roles WHERE id = ?').get(role.id)).toEqual({
       is_system: 0,
     });
+  });
+
+  it('reports is_system as a boolean for seeded system roles and updated roles', async () => {
+    expect((await roles.getRole('role_ar_viewer'))?.is_system).toBe(true);
+    const role = await create('plain');
+    expect((await roles.updateRole(role.id, { description: 'd' }))?.is_system).toBe(false);
   });
 
   it('keeps supplied optional fields and never creates a system role', async () => {
@@ -113,15 +115,13 @@ describe('AdminRoleRepository (real admin schema)', () => {
   it('updates only the supplied fields and stamps updated_at', async () => {
     const role = await create('upd', { display_name: 'A', description: 'B' });
     vi.setSystemTime(NOW + 5000);
-    const updated = norm(
-      await roles.updateRole(role.id, {
-        display_name: 'A2',
-        description: null,
-        permissions: ['z:write'],
-        hierarchy_level: 9,
-        inherits_from: 'role_ar_viewer',
-      })
-    );
+    const updated = await roles.updateRole(role.id, {
+      display_name: 'A2',
+      description: null,
+      permissions: ['z:write'],
+      hierarchy_level: 9,
+      inherits_from: 'role_ar_viewer',
+    });
     expect(updated).toEqual({
       ...role,
       display_name: 'A2',
@@ -144,7 +144,7 @@ describe('AdminRoleRepository (real admin schema)', () => {
   it('returns the role untouched when there is nothing to update', async () => {
     const role = await create('noop');
     vi.setSystemTime(NOW + 9000);
-    expect(norm(await roles.updateRole(role.id, {}))).toEqual(role);
+    expect(await roles.updateRole(role.id, {})).toEqual(role);
   });
 
   it('refuses to update a system role', async () => {

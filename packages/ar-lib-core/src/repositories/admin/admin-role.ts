@@ -351,7 +351,8 @@ export class AdminRoleRepository extends BaseRepository<AdminRoleEntity> {
       permissions,
       hierarchy_level: entity.hierarchy_level,
       role_type: entity.role_type,
-      is_system: entity.is_system,
+      // findById returns the raw row, where SQLite hands back 0/1 instead of a boolean.
+      is_system: Boolean(entity.is_system),
       inherits_from: entity.inherits_from,
       created_at: entity.created_at,
       updated_at: entity.updated_at,
