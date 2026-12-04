@@ -22,6 +22,9 @@ export const deUserAudit: Record<keyof typeof jaUserAudit, string> = {
 	'uaud.empty': 'Keine Ereignisse in diesem Zeitraum',
 	'uaud.more': 'Mehr laden',
 	'uaud.moreFailed': 'Weitere Einträge konnten nicht geladen werden. Versuchen Sie es erneut.',
+	'uaud.moreExpired':
+		'Diese Liste ist abgelaufen und kann nicht fortgesetzt werden. Laden Sie sie von Anfang an neu.',
+	'uaud.reload': 'Neu laden',
 	'uaud.row.open': 'Ereignis {name} öffnen',
 	'uaud.user.open': 'Benutzer {id} öffnen',
 	'uaud.noAccess': 'Sie haben keinen Zugriff auf die Audit-Logs',

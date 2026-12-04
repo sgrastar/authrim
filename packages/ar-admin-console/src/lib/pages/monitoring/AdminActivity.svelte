@@ -72,6 +72,8 @@
 	let phase = $state<'loading' | 'ready' | 'forbidden' | 'failed' | 'incomplete'>('loading');
 	let loadingMore = $state(false);
 	let moreFailed = $state(false);
+	/** The pinned snapshot is gone (410 `cursor_expired`): the list must start again. */
+	let moreExpired = $state(false);
 	let selectedId = $state<string | null>(null);
 	const selected = $derived(rows.find((row) => row.id === selectedId) ?? null);
 
@@ -111,12 +113,14 @@
 			mayLag = false;
 			loadingMore = false;
 			moreFailed = false;
+			moreExpired = false;
 			selectedId = null;
 			phase = 'ready';
 			return;
 		}
 		phase = 'loading';
 		moreFailed = false;
+		moreExpired = false;
 		loadingMore = false;
 		bounds = resolveRange(range, now());
 		try {
@@ -144,6 +148,7 @@
 		const mine = generation;
 		loadingMore = true;
 		moreFailed = false;
+		moreExpired = false;
 		try {
 			const page = await client.list(query(next));
 			if (mine !== generation) return;
@@ -151,8 +156,11 @@
 			rows = [...rows, ...page.items.filter((row) => !seen.has(row.id))];
 			next = page.next;
 			mayLag = mayLag || page.mayLag;
-		} catch {
-			if (mine === generation) moreFailed = true;
+		} catch (error) {
+			if (mine === generation) {
+				if (error instanceof ApiError && error.code === 'cursor_expired') moreExpired = true;
+				else moreFailed = true;
+			}
 		} finally {
 			if (mine === generation) loadingMore = false;
 		}
@@ -314,12 +322,15 @@
 						<EmptyState icon="file" title={t('aud.empty')} />
 					{/snippet}
 				</DataTable>
-				{#if next || moreFailed}
+				{#if next || moreFailed || moreExpired}
 					<div class="more">
-						{#if moreFailed}
+						{#if moreExpired}
+							<Callout tone="warning" live>{t('aud.moreExpired')}</Callout>
+							<Button size="sm" onclick={load}>{t('aud.reload')}</Button>
+						{:else if moreFailed}
 							<Callout tone="danger" live>{t('aud.moreFailed')}</Callout>
 						{/if}
-						{#if next}
+						{#if next && !moreExpired}
 							<Button size="sm" loading={loadingMore} onclick={loadMore}>{t('aud.more')}</Button>
 						{/if}
 					</div>

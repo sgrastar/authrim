@@ -10,11 +10,22 @@ import { splitManifestEntries } from 'icebird/src/manifest.js';
 import { fetchDeleteMaps } from 'icebird/src/fetch.js';
 import { applicablePositionDeletes, deleteFileAppliesToDataEntry } from 'icebird/src/delete.js';
 import { equalityMatch } from 'icebird/src/utils.js';
-import { readFlatFileWindow, type FlatColumnCursor } from './flat-reader.js';
+import {
+  FlatTransientBudgetError,
+  readFlatFileWindow,
+  type FlatColumnCursor,
+} from './flat-reader.js';
 import { safeReadResolver, type ArchiveParquetFilter } from './read-buffer.js';
 import { inspectLogArchiveTable, logArchivePhysicalFingerprint } from './physical-schema.js';
 import { assertLogArchiveTable } from './catalog.js';
-import { assertLogArchiveRecord, LOG_ARCHIVE_FIELDS, type LogArchiveRecord } from './schema.js';
+import {
+  assertLogArchiveRecord,
+  LOG_ARCHIVE_EQUALS_FIELDS,
+  LOG_ARCHIVE_FIELDS,
+  type LogArchiveEquals,
+  type LogArchiveEqualsField,
+  type LogArchiveRecord,
+} from './schema.js';
 import {
   IcebergBatchCollisionError,
   IcebergBudgetError,
@@ -35,6 +46,12 @@ export interface SnapshotReadOptions {
   nowMs: number;
   eventIds?: readonly string[];
   subjectIds?: readonly string[];
+  /**
+   * Equality filters on plaintext columns (a row must match every listed column). They only
+   * reduce what is read and decrypted: callers keep applying the same filters afterwards, so
+   * results are identical with or without them. Files are never skipped from column statistics.
+   */
+  equals?: LogArchiveEquals;
   eventAtFrom?: number;
   providerIngestedAtFrom?: number;
   providerIngestedAtTo?: number;
@@ -203,6 +220,9 @@ export interface SnapshotPageResult extends SnapshotReadResult {
   nextCursor?: SnapshotScanCursor;
 }
 
+/** Longest equality value; the archive stores `action` and the other plaintext columns up to this. */
+const EQUALS_VALUE_MAX = 512;
+
 function validateRead(options: SnapshotReadOptions) {
   assertLogArchiveTable(options.table.metadata);
   if (
@@ -226,7 +246,20 @@ function validateRead(options: SnapshotReadOptions) {
     (options.subjectIds !== undefined &&
       (options.subjectIds.length < 1 ||
         options.subjectIds.length > 100 ||
-        options.subjectIds.some((id) => !id || id.length > 256)))
+        options.subjectIds.some((id) => !id || id.length > 256))) ||
+    (options.equals !== undefined &&
+      (Object.keys(options.equals).some(
+        (key) => !(LOG_ARCHIVE_EQUALS_FIELDS as readonly string[]).includes(key)
+      ) ||
+        Object.values(options.equals).some(
+          (values) =>
+            !values ||
+            values.length < 1 ||
+            values.length > 100 ||
+            values.some(
+              (value) => typeof value !== 'string' || !value || value.length > EQUALS_VALUE_MAX
+            )
+        )))
   )
     throw new Error('Invalid archive read scope');
   const limits = { ...READ_LIMITS, ...options.limits };
@@ -290,6 +323,9 @@ async function scopeDigest(
     includeDeleted,
     // Appended only when set so cursors issued without the bound keep their digest.
     ...(options.dataManifestsAddedFrom === undefined ? [] : [options.dataManifestsAddedFrom]),
+    ...(options.equals && Object.keys(options.equals).length
+      ? [LOG_ARCHIVE_EQUALS_FIELDS.map((key) => [key, [...(options.equals?.[key] ?? [])].sort()])]
+      : []),
   ]);
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value));
   return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, '0')).join('');
@@ -461,10 +497,22 @@ async function readPage(
   );
   if (Number(file.metadata.num_rows) !== count)
     throw new Error('Archive file row count differs from manifest');
-  const probes = (options.eventIds ?? options.subjectIds ?? [options.tenantKey]).map((value) =>
-    new TextEncoder().encode(value)
-  );
+  // The column scanned first stays the ids or the tenant (which keeps other tenants' rows out of
+  // every later step). Equality filters are then checked on the rows it matched, before any
+  // ciphertext is read.
   const wanted = options.eventIds ?? options.subjectIds ?? [options.tenantKey];
+  const probes = wanted.map((value) => new TextEncoder().encode(value));
+  const secondaryEquals = LOG_ARCHIVE_EQUALS_FIELDS.filter((field) => options.equals?.[field]);
+  const rowEqualsMatch = (
+    row: Record<string, unknown>,
+    fields: readonly LogArchiveEqualsField[] = LOG_ARCHIVE_EQUALS_FIELDS
+  ) =>
+    fields.every((field) => {
+      const values = options.equals?.[field];
+      if (!values) return true;
+      const value = row[field];
+      return typeof value === 'string' && values.includes(value);
+    });
   const selectedRows = await readFlatFileWindow({
     file,
     profile,
@@ -537,6 +585,27 @@ async function readPage(
   }
   const records = new Map<string, LogArchiveRecord>();
   for (const group of groups) {
+    if (secondaryEquals.length) {
+      // Read only the filter columns (small, plaintext) first: a run with no passing row is
+      // dropped without reading its ciphertext. A run with any passing row is read as a whole,
+      // exactly like an unfiltered read, so the filter can never make a read cost more or fail.
+      // A probe that outgrows its own cap is skipped rather than failing the read.
+      let anyPass = true;
+      try {
+        const probe = await readFlatFileWindow({
+          file,
+          profile,
+          rowStart: group.start,
+          rowEnd: group.end,
+          projection: secondaryEquals,
+          transient: true,
+        });
+        anyPass = probe.rows.some((candidate) => rowEqualsMatch(candidate.values, secondaryEquals));
+      } catch (error) {
+        if (!(error instanceof FlatTransientBudgetError)) throw error;
+      }
+      if (!anyPass) continue;
+    }
     const window = await readFlatFileWindow({
       file,
       profile,
@@ -572,6 +641,7 @@ async function readPage(
         !options.sourceDatasets.includes(row.source_dataset) ||
         (options.eventIds && !options.eventIds.includes(row.event_id)) ||
         (options.subjectIds && !options.subjectIds.includes(row.subject_id ?? '')) ||
+        !rowEqualsMatch(row as unknown as Record<string, unknown>) ||
         (options.eventAtFrom !== undefined && row.event_at < options.eventAtFrom) ||
         (options.eventAtTo !== undefined && row.event_at >= options.eventAtTo)
       )

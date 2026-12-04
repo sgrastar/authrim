@@ -24,6 +24,8 @@ export const arSystemLog: Record<keyof typeof jaSystemLog, string> = {
 	'slog.empty': 'لا أحداث نظام في هذه الفترة',
 	'slog.more': 'تحميل المزيد',
 	'slog.moreFailed': 'تعذّر تحميل المزيد. حاول مرة أخرى.',
+	'slog.moreExpired': 'انتهت صلاحية هذه القائمة ولا يمكن متابعتها. أعد تحميلها من البداية.',
+	'slog.reload': 'إعادة التحميل',
 	'slog.row.open': 'فتح الحدث {name}',
 	'slog.noAccess': 'ليست لديك صلاحية الوصول إلى سجلات النظام',
 	'slog.loadFailed': 'تعذّر تحميل سجلات النظام',

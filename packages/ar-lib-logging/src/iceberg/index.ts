@@ -13,3 +13,9 @@ export * from './position-delete.js';
 export * from './gc-proof.js';
 export * from './gc-fence.js';
 export * from './rewrite-budget.js';
+
+export * from './tenant-bucket.js';
+export * from './cold-schema.js';
+export * from './cold-writer.js';
+export * from './cold-planner.js';
+export * from './cold-compactor.js';

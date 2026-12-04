@@ -7,7 +7,7 @@ import {
   type FlatProbe,
   type FlatValue,
 } from './flat-page.js';
-import { LOG_ARCHIVE_FIELDS } from './schema.js';
+import { LOG_ARCHIVE_FIELDS, type LogArchiveEqualsField } from './schema.js';
 import type { LogArchivePhysicalProfile } from './physical-schema.js';
 import type { ArchiveParquetFilter, SafeParquetFile } from './read-buffer.js';
 import { IcebergBudgetError } from './types.js';
@@ -26,6 +26,9 @@ export interface FlatFileWindow {
 
 /** Native page-index planner, followed by selected-value decoding. Unlike the
  * upstream full-page row reader this never expands a huge constant RLE page. */
+/** A probe window outgrew its own cap; the caller reads without the probe instead of failing. */
+export class FlatTransientBudgetError extends IcebergBudgetError {}
+
 export async function readFlatFileWindow(options: {
   file: SafeParquetFile;
   profile: LogArchivePhysicalProfile;
@@ -34,8 +37,10 @@ export async function readFlatFileWindow(options: {
   filter?: ArchiveParquetFilter;
   columns?: readonly FlatColumnCursor[];
   projection?: readonly string[];
+  /** Rows are discarded by the caller: bounded by the window, not charged as retained values. */
+  transient?: boolean;
   select?: {
-    field: 'event_id' | 'tenant_key' | 'subject_id';
+    field: 'event_id' | 'tenant_key' | LogArchiveEqualsField;
     matches: (value: FlatProbe) => boolean;
     maxMatches: number;
   };
@@ -129,6 +134,14 @@ export async function readFlatFileWindow(options: {
     useOffsetIndex: true,
     utf8: false,
   });
+  let transientValues = 0;
+  const reserve = (amount: number) => {
+    if (!options.transient) return file.reserveValues(amount);
+    // A probe window is bounded by its row window; the cap only guards a malformed plan.
+    transientValues += amount;
+    if (transientValues > 4 * 1024 * 1024)
+      throw new FlatTransientBudgetError('Flat transient window exceeds budget');
+  };
   const rows = new Map<number, Record<string, unknown>>();
   const nextColumns: FlatColumnCursor[] = [];
   let nextRow = options.rowEnd;
@@ -166,7 +179,7 @@ export async function readFlatFileWindow(options: {
       for (let row = group.selectStart; row < group.selectEnd; row++) {
         const position = group.groupStart + row;
         if (!rows.has(position)) {
-          file.reserveValues(64);
+          reserve(64);
           rows.set(position, {});
         }
       }
@@ -232,7 +245,7 @@ export async function readFlatFileWindow(options: {
             check: file.check,
           });
           for (const position of output.positions) {
-            file.reserveValues(64);
+            reserve(64);
             rows.set(group.groupStart + firstRow + position, {});
           }
           if (rows.size >= options.select.maxMatches) {
@@ -248,7 +261,7 @@ export async function readFlatFileWindow(options: {
           rowStart: start,
           rowEnd: end,
           dictionary,
-          reserve: (amount) => file.reserveValues(amount),
+          reserve,
         });
         if (output.dictionary) dictionary = output.dictionary;
         if (output.values)

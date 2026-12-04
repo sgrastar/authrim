@@ -637,6 +637,8 @@ paths:
           $ref: '#/components/responses/Error'
         '500':
           $ref: '#/components/responses/Error'
+        '410':
+          $ref: '#/components/responses/LogCursorExpired'
         '503':
           $ref: '#/components/responses/LogQueryIncomplete'
       parameters:
@@ -1620,6 +1622,25 @@ components:
               - consents
             format: json
   responses:
+    LogCursorExpired:
+      description:
+        The cursor's pinned archive snapshot is no longer readable. The server never silently
+        continues on a different snapshot, because rows could be skipped or repeated. Request
+        the list again without a cursor.
+      content:
+        application/json:
+          schema:
+            type: object
+            additionalProperties: false
+            required:
+              - error
+              - error_description
+            properties:
+              error:
+                type: string
+                const: cursor_expired
+              error_description:
+                type: string
     LogQueryIncomplete:
       description:
         The retained log query is incomplete. No partial entries or statistics are returned as
