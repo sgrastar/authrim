@@ -7,6 +7,7 @@ import {
   LogIcebergOrderMismatchError,
   LogIcebergSnapshotExpiredError,
   type LogIcebergDatasetReadResult,
+  type LogIcebergEquals,
 } from '@authrim/ar-lib-core/services/log-iceberg-read';
 import type { LogIcebergSqlRow } from '@authrim/ar-lib-core/services/log-iceberg-row-codec';
 import {
@@ -166,6 +167,23 @@ export interface LogPageRequest {
   scope: string;
   page?: number;
 }
+/**
+ * Keeps only the filters the archive reader accepts (1..100 values of 1..512 characters). A
+ * filter it would reject is left to the query's own SQL, which returns the same rows, so an
+ * odd search value can never turn into a failed read.
+ */
+export function archiveEquals(
+  filters: Partial<Record<keyof LogIcebergEquals, readonly string[] | undefined>>
+): LogIcebergEquals | undefined {
+  const entries = Object.entries(filters).filter(
+    (entry): entry is [string, readonly string[]] =>
+      !!entry[1] &&
+      entry[1].length >= 1 &&
+      entry[1].length <= 100 &&
+      entry[1].every((value) => value.length >= 1 && value.length <= 512)
+  );
+  return entries.length ? Object.fromEntries(entries) : undefined;
+}
 export function cursorText(value: unknown): string {
   return btoa(
     Array.from(new TextEncoder().encode(JSON.stringify(value)), (b) => String.fromCharCode(b)).join(
@@ -270,6 +288,13 @@ export function createLogReadAdapter(input: {
   timestamp?: { column: string; unit: 'seconds' | 'milliseconds' };
   window?: LogReadWindow;
   page?: LogPageRequest;
+  /**
+   * Equality filters on plaintext archive columns (`subject_id`, `client_id`, `resource_id`,
+   * `action`, `result`, `severity`). They only reduce what the archive read decodes and decrypts.
+   * The caller promises that every query through this adapter applies the same filters in its
+   * SQL, which stays in place, so results are identical with or without them.
+   */
+  equals?: LogIcebergEquals;
   onCoverage?: (coverage: LogReadCoverage) => void;
   /** Self-service subjects may see their view's latency, never the tenant's delivery volume. */
   includePendingDeliveries?: boolean;
@@ -287,6 +312,7 @@ export function createLogReadAdapter(input: {
   input = {
     ...input,
     window: { ...input.window },
+    equals: input.equals ? { ...input.equals } : undefined,
     page: input.page ? { ...input.page } : undefined,
     columns: input.columns ? [...input.columns] : undefined,
     timestamp: input.timestamp ? { ...input.timestamp } : undefined,
@@ -351,7 +377,7 @@ export function createLogReadAdapter(input: {
           scope.toMs = Math.min(scope.toMs ?? Number.MAX_SAFE_INTEGER, ms);
       }
     }
-    return { ...scope, eventId };
+    return { ...scope, eventId, ...(input.equals ? { equals: input.equals } : {}) };
   }
   async function runQuery<T>(
     sql: string,

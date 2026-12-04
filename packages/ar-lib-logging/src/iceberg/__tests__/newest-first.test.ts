@@ -159,7 +159,7 @@ async function readWholeFile(
 
 describe('collectNewestFirstFiles on a Pipeline table', () => {
   afterEach(() => vi.useRealTimers());
-  async function build() {
+  async function build(extra: (id: string) => Record<string, string | null> = () => ({})) {
     vi.useFakeTimers({ toFake: ['Date'] });
     const catalog = new MemoryCatalog();
     catalog.metadata = pipelineMetadata(true);
@@ -184,7 +184,7 @@ describe('collectNewestFirstFiles on a Pipeline table', () => {
       await writer.appendBatch({
         batchId: id,
         fence: 'fence-1',
-        records: [record({ event_id: id, event_at: at, ingested_at: ingested })],
+        records: [record({ event_id: id, event_at: at, ingested_at: ingested, ...extra(id) })],
       });
     }
     const table = await catalog.loadTable();
@@ -311,6 +311,51 @@ describe('collectNewestFirstFiles on a Pipeline table', () => {
         after = { at: last.event_at, id: last.event_id };
       }
       expect(seen).toEqual(expected);
+    }
+  });
+  it('readSnapshotNewestFirst with equality filters returns the filtered rows in the same order', async () => {
+    const { table, store } = await build((id) => ({
+      subject_id: ['old', 'late'].includes(id) ? 'a' : 'b',
+      action: id === 'late' ? 'revoke' : 'signin',
+    }));
+    const scope = {
+      table,
+      store,
+      tenantKey: 'tenant-test',
+      sourceDataset: 'core.event_log',
+      nowMs: 1_793_000_100_000,
+      skewMs: SKEW,
+      concurrency: 1,
+    };
+    const collect = async (equals: Record<string, string[]> | undefined, limit: number) => {
+      const seen: string[] = [];
+      let after: { at: number; id: string } | undefined;
+      let snapshotId: string | undefined;
+      for (let guard = 0; guard < 10; guard++) {
+        const page = await readSnapshotNewestFirst({
+          ...scope,
+          ...(equals ? { equals } : {}),
+          limit,
+          after,
+          snapshotId,
+        });
+        snapshotId = page.snapshotId ?? undefined;
+        seen.push(...page.records.map((r) => r.event_id));
+        if (!page.hasMore) break;
+        const last = page.records[page.records.length - 1];
+        after = { at: last.event_at, id: last.event_id };
+      }
+      return seen;
+    };
+    for (const limit of [1, 2, 10]) {
+      expect(await collect({ subject_id: ['a'] }, limit)).toEqual(['late', 'old']);
+      expect(await collect({ subject_id: ['b'], action: ['signin'] }, limit)).toEqual([
+        'new',
+        'mid',
+      ]);
+      expect(await collect({ subject_id: ['a'], action: ['signin'] }, limit)).toEqual(['old']);
+      expect(await collect({ action: ['none'] }, limit)).toEqual([]);
+      expect(await collect(undefined, limit)).toEqual(['new', 'late', 'mid', 'old']);
     }
   });
   it('readSnapshotNewestFirst refuses to run out of file budget with a short page', async () => {

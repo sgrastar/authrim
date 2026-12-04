@@ -24,6 +24,23 @@ export const LOG_ARCHIVE_FIELDS = [
   { id: 20, name: 'payload_hmac', type: 'string', required: true },
 ] as const;
 
+/**
+ * Plaintext columns a reader may filter by equality before it touches (or decrypts) the
+ * ciphertext. Listed in the order the reader prefers to scan first. Never includes
+ * `detail_ciphertext`; identifiers that only exist inside the encrypted detail cannot be pushed down.
+ */
+export const LOG_ARCHIVE_EQUALS_FIELDS = [
+  'subject_id',
+  'client_id',
+  'resource_id',
+  'action',
+  'result',
+  'severity',
+] as const;
+export type LogArchiveEqualsField = (typeof LOG_ARCHIVE_EQUALS_FIELDS)[number];
+/** Per column, the accepted values (a row passes when its value is one of them). */
+export type LogArchiveEquals = Partial<Record<LogArchiveEqualsField, readonly string[]>>;
+
 export const LOG_ARCHIVE_ICEBERG_SCHEMA = {
   type: 'struct' as const,
   'schema-id': 0,

@@ -1,6 +1,12 @@
 import { parseIcebergJson, stringifyIcebergJson } from 'icebird/src/json.js';
 import { LOG_ARCHIVE_ICEBERG_SCHEMA } from './schema.js';
 import {
+  LOG_ARCHIVE_COLD_ICEBERG_SCHEMA,
+  LOG_ARCHIVE_COLD_PARTITION_SPEC,
+  LOG_ARCHIVE_COLD_WRITE_ORDER,
+  inspectLogArchiveColdTable,
+} from './cold-schema.js';
+import {
   IcebergCatalogConflictError,
   IcebergCommitUnknownError,
   type IcebergCatalogPort,
@@ -65,6 +71,8 @@ export interface IcebergRestCatalogOptions {
   namespace: readonly string[];
   table: string;
   token: string;
+  /** Which physical shape this catalog handle accepts; the hot/scheduled shape by default. */
+  tableKind?: 'archive' | 'cold';
   fetch?: typeof fetch;
   timeoutMs?: number;
   maxResponseBytes?: number;
@@ -174,8 +182,14 @@ export class IcebergRestCatalog implements IcebergCatalogPort {
   private loaded(value: unknown): IcebergLoadedTable {
     if (!isRecord(value) || typeof value['metadata-location'] !== 'string')
       throw new Error('Invalid catalog table response');
-    assertLogArchiveTable(value.metadata);
-    const table = { metadata: value.metadata, metadataLocation: value['metadata-location'] };
+    let metadata: IcebergTableMetadata;
+    if (this.options.tableKind === 'cold') {
+      metadata = inspectLogArchiveColdTable(value.metadata);
+    } else {
+      assertLogArchiveTable(value.metadata);
+      metadata = value.metadata;
+    }
+    const table = { metadata, metadataLocation: value['metadata-location'] };
     if (this.options.bucketName) assertLogArchiveTableLocations(table, this.options.bucketName);
     return table;
   }
@@ -185,6 +199,34 @@ export class IcebergRestCatalog implements IcebergCatalogPort {
   async prepareScheduledTable(
     storageGeneration: string,
     schemaDigest: string
+  ): Promise<IcebergLoadedTable> {
+    // Refuse before any request: creating the hot shape through a cold handle would persist a
+    // table the handle itself then rejects.
+    if (this.options.tableKind === 'cold') throw new Error('Catalog handle is a cold handle');
+    return this.prepareOwnedTable(storageGeneration, schemaDigest, {
+      schema: LOG_ARCHIVE_ICEBERG_SCHEMA,
+      partitionSpec: { 'spec-id': 0, fields: [] },
+      writeOrder: { 'order-id': 0, fields: [] },
+    });
+  }
+
+  /** Setup-only: the cold table (identity(tenant_bucket) x day(event_at), written sorted). */
+  async prepareColdTable(
+    storageGeneration: string,
+    schemaDigest: string
+  ): Promise<IcebergLoadedTable> {
+    if (this.options.tableKind !== 'cold') throw new Error('Catalog handle is not a cold handle');
+    return this.prepareOwnedTable(storageGeneration, schemaDigest, {
+      schema: LOG_ARCHIVE_COLD_ICEBERG_SCHEMA,
+      partitionSpec: LOG_ARCHIVE_COLD_PARTITION_SPEC,
+      writeOrder: LOG_ARCHIVE_COLD_WRITE_ORDER,
+    });
+  }
+
+  private async prepareOwnedTable(
+    storageGeneration: string,
+    schemaDigest: string,
+    shape: { schema: object; partitionSpec: object; writeOrder: object }
   ): Promise<IcebergLoadedTable> {
     if (!/^[A-Za-z0-9_-]{1,128}$/.test(storageGeneration) || !/^[a-f0-9]{64}$/.test(schemaDigest)) {
       throw new Error('Invalid archive table ownership');
@@ -218,9 +260,9 @@ export class IcebergRestCatalog implements IcebergCatalogPort {
         this.loaded(
           await this.json(tablesPath, {
             name: this.options.table,
-            schema: LOG_ARCHIVE_ICEBERG_SCHEMA,
-            'partition-spec': { 'spec-id': 0, fields: [] },
-            'write-order': { 'order-id': 0, fields: [] },
+            schema: shape.schema,
+            'partition-spec': shape.partitionSpec,
+            'write-order': shape.writeOrder,
             properties: {
               'format-version': '2',
               'write.format.default': 'parquet',
@@ -270,4 +312,14 @@ export async function prepareScheduledTable(
 ): Promise<IcebergLoadedTable> {
   const catalog = new IcebergRestCatalog(options);
   return catalog.prepareScheduledTable(options.storageGeneration, options.schemaDigest);
+}
+
+export async function prepareColdTable(
+  options: Omit<IcebergRestCatalogOptions, 'tableKind'> & {
+    storageGeneration: string;
+    schemaDigest: string;
+  }
+): Promise<IcebergLoadedTable> {
+  const catalog = new IcebergRestCatalog({ ...options, tableKind: 'cold' });
+  return catalog.prepareColdTable(options.storageGeneration, options.schemaDigest);
 }

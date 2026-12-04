@@ -441,6 +441,17 @@ export interface Env extends LogIcebergSettingsEnv {
   LOG_ARCHIVE_STREAM?: import('cloudflare:pipelines').Pipeline;
   LOG_ARCHIVE_CATALOG_READ_TOKEN?: string;
   LOG_ARCHIVE_CATALOG_WRITE_TOKEN?: string;
+  /** Separate cold archive (ar-management only); see log-archive-cold-compaction.ts. */
+  LOG_ARCHIVE_COLD?: R2Bucket;
+  LOG_ARCHIVE_COLD_CATALOG_WRITE_TOKEN?: string;
+  AUTHRIM_LOG_ARCHIVE_COLD_ACCOUNT_ID?: string;
+  AUTHRIM_LOG_ARCHIVE_COLD_BUCKET?: string;
+  AUTHRIM_LOG_ARCHIVE_COLD_CATALOG_URI?: string;
+  AUTHRIM_LOG_ARCHIVE_COLD_WAREHOUSE?: string;
+  AUTHRIM_LOG_ARCHIVE_COLD_NAMESPACE?: string;
+  AUTHRIM_LOG_ARCHIVE_COLD_TABLE?: string;
+  AUTHRIM_LOG_ARCHIVE_COLD_TABLE_UUID?: string;
+  AUTHRIM_LOG_ARCHIVE_COLD_PHYSICAL_FINGERPRINT?: string;
   LOG_ARCHIVE_CONTENT_HMAC_KEY?: string;
   /** Private log-only master history; never expose in config or API responses. */
   LOG_ARCHIVE_ROOT_KEYRING?: string;

@@ -28,6 +28,8 @@ export const arAdminAudit: Record<keyof typeof jaAdminAudit, string> = {
 	'aud.incomplete.title': 'تعذّرت قراءة كل السجلات',
 	'aud.incomplete.body': 'اختر فترة أقصر. يُرجى المحاولة مرة أخرى.',
 	'aud.moreFailed': 'تعذّر تحميل السجلات التالية. يُرجى المحاولة مرة أخرى.',
+	'aud.moreExpired': 'انتهت صلاحية هذه القائمة ولا يمكن متابعتها. أعد تحميلها من البداية.',
+	'aud.reload': 'إعادة التحميل',
 	'aud.actor.machine': 'آلة',
 	'aud.actor.agent': 'وكيل',
 	'aud.actor.unrecorded': 'النوع غير مسجل',

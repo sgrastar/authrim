@@ -25,6 +25,9 @@ export const deSystemLog: Record<keyof typeof jaSystemLog, string> = {
 	'slog.empty': 'Keine Systemereignisse in diesem Zeitraum',
 	'slog.more': 'Mehr laden',
 	'slog.moreFailed': 'Weitere Einträge konnten nicht geladen werden. Bitte erneut versuchen.',
+	'slog.moreExpired':
+		'Diese Liste ist abgelaufen und kann nicht fortgesetzt werden. Laden Sie sie von Anfang an neu.',
+	'slog.reload': 'Neu laden',
 	'slog.row.open': 'Ereignis {name} öffnen',
 	'slog.noAccess': 'Sie haben keinen Zugriff auf die Systemprotokolle',
 	'slog.loadFailed': 'Die Systemprotokolle konnten nicht geladen werden',

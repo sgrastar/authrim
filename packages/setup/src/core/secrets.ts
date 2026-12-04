@@ -13,6 +13,7 @@ export const SECRET_NAMES = [
   'LOG_ARCHIVE_ROOT_KEYRING',
   'LOG_ARCHIVE_CATALOG_READ_TOKEN',
   'LOG_ARCHIVE_CATALOG_WRITE_TOKEN',
+  'LOG_ARCHIVE_COLD_CATALOG_WRITE_TOKEN',
   'FLOW_RUNTIME_HMAC_SECRET',
   'VC_TRANSACTION_CODE_HMAC_SECRET',
   'VC_EVIDENCE_HMAC_SECRET',
@@ -67,6 +68,7 @@ export const SECRET_KEY_FILES: Partial<Record<SecretName, string>> = {
   LOG_ARCHIVE_ROOT_KEYRING: 'log_archive_root_keyring.json',
   LOG_ARCHIVE_CATALOG_READ_TOKEN: 'log_archive_catalog_read_token.txt',
   LOG_ARCHIVE_CATALOG_WRITE_TOKEN: 'log_archive_catalog_write_token.txt',
+  LOG_ARCHIVE_COLD_CATALOG_WRITE_TOKEN: 'log_archive_cold_catalog_write_token.txt',
   FLOW_RUNTIME_HMAC_SECRET: 'flow_runtime_hmac_secret.txt',
   VC_TRANSACTION_CODE_HMAC_SECRET: 'vc_transaction_code_hmac_secret.txt',
   VC_EVIDENCE_HMAC_SECRET: 'vc_evidence_hmac_secret.txt',
@@ -258,6 +260,7 @@ export const OPTIONAL_DEPLOY_SECRET_NAMES: readonly SecretName[] = [
   'LOG_ARCHIVE_ROOT_KEYRING',
   'LOG_ARCHIVE_CATALOG_READ_TOKEN',
   'LOG_ARCHIVE_CATALOG_WRITE_TOKEN',
+  'LOG_ARCHIVE_COLD_CATALOG_WRITE_TOKEN',
   'CLOUDFLARE_KV_API_TOKEN',
   'CLOUDFLARE_R2_API_TOKEN',
   'RESEND_API_KEY',
@@ -322,7 +325,8 @@ export function getSecretTargetWorkers(
 }
 
 export function getLogArchiveSecretNamesForWorker(
-  component: WorkerComponent
+  component: WorkerComponent,
+  options: { cold?: boolean } = {}
 ): readonly SecretName[] {
   if (!LOG_ARCHIVE_PRODUCER_COMPONENTS.includes(component)) return [];
   return [
@@ -332,17 +336,23 @@ export function getLogArchiveSecretNamesForWorker(
     ...(component === 'ar-management'
       ? (['LOG_ARCHIVE_CATALOG_READ_TOKEN', 'LOG_ARCHIVE_CATALOG_WRITE_TOKEN'] as const)
       : []),
+    // Only the worker that runs the cold writer/compactor holds the cold bucket's write token.
+    ...(options.cold && component === 'ar-management'
+      ? (['LOG_ARCHIVE_COLD_CATALOG_WRITE_TOKEN'] as const)
+      : []),
   ];
 }
 
 export function getSecretNamesForWorker(
   component: WorkerComponent,
-  options: { logArchive?: boolean; replicationWriter?: boolean } = {}
+  options: { logArchive?: boolean; logArchiveCold?: boolean; replicationWriter?: boolean } = {}
 ): readonly SecretName[] {
   return [
     ...new Set<SecretName>([
       ...(SECRET_UPLOAD_PLAN[component] ?? []),
-      ...(options.logArchive ? getLogArchiveSecretNamesForWorker(component) : []),
+      ...(options.logArchive
+        ? getLogArchiveSecretNamesForWorker(component, { cold: options.logArchiveCold })
+        : []),
       ...(options.replicationWriter ? (['AUTHRIM_REPLICATION_WRITER_SECRET'] as const) : []),
     ]),
   ];

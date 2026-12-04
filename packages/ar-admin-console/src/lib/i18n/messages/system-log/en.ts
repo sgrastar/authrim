@@ -25,6 +25,8 @@ export const enSystemLog: Record<keyof typeof jaSystemLog, string> = {
 	'slog.empty': 'No system events in this period',
 	'slog.more': 'Load more',
 	'slog.moreFailed': 'Could not load more. Try again.',
+	'slog.moreExpired': 'This list has expired and cannot continue. Reload it from the top.',
+	'slog.reload': 'Reload',
 	'slog.row.open': 'Open the event {name}',
 	'slog.noAccess': 'You do not have access to the system logs',
 	'slog.loadFailed': 'Could not load the system logs',

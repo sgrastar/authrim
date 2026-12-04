@@ -90,6 +90,8 @@
 	let phase = $state<'loading' | 'ready' | 'forbidden' | 'failed' | 'incomplete'>('loading');
 	let loadingMore = $state(false);
 	let moreFailed = $state(false);
+	/** The pinned snapshot is gone (410 `cursor_expired`): the list must start again. */
+	let moreExpired = $state(false);
 	let selectedId = $state<string | null>(null);
 	const selected = $derived(rows.find((row) => row.id === selectedId) ?? null);
 
@@ -128,6 +130,7 @@
 		}
 		loadingMore = false;
 		moreFailed = false;
+		moreExpired = false;
 		if (isReversed(range)) {
 			// The field says the period is the wrong way round; nothing is listed for it, and
 			// nothing of the previous list (its next page) may be asked for with these filters.
@@ -166,6 +169,7 @@
 		const mine = generation;
 		loadingMore = true;
 		moreFailed = false;
+		moreExpired = false;
 		try {
 			const page = await client.list(query(next));
 			if (mine !== generation) return;
@@ -174,8 +178,11 @@
 			next = page.next;
 			mayLag = mayLag || page.mayLag;
 			hotOnly = hotOnly || page.hotOnly;
-		} catch {
-			if (mine === generation) moreFailed = true;
+		} catch (error) {
+			if (mine === generation) {
+				if (error instanceof ApiError && error.code === 'cursor_expired') moreExpired = true;
+				else moreFailed = true;
+			}
 		} finally {
 			if (mine === generation) loadingMore = false;
 		}
@@ -313,12 +320,15 @@
 						<EmptyState icon="file" title={t('uaud.empty')} />
 					{/snippet}
 				</DataTable>
-				{#if next || moreFailed}
+				{#if next || moreFailed || moreExpired}
 					<div class="more">
-						{#if moreFailed}
+						{#if moreExpired}
+							<Callout tone="warning" live>{t('uaud.moreExpired')}</Callout>
+							<Button size="sm" onclick={load}>{t('uaud.reload')}</Button>
+						{:else if moreFailed}
 							<Callout tone="danger" live>{t('uaud.moreFailed')}</Callout>
 						{/if}
-						{#if next}
+						{#if next && !moreExpired}
 							<Button size="sm" loading={loadingMore} onclick={loadMore}>{t('uaud.more')}</Button>
 						{/if}
 					</div>
