@@ -1,3 +1,4 @@
+import { logArchiveColdRuntimeVars } from './log-archive-cold.js';
 import {
   assertLogArchiveImplemented,
   assertLogArchiveLockMatches,
@@ -1069,6 +1070,29 @@ async function validateDeployWranglers(
       )) {
         if (actual[name] !== value)
           pushDetail(check, 'fail', `${component}: ${name} does not match the owned archive`);
+      }
+      if (component === 'ar-management' && lock.logArchiveCold) {
+        try {
+          for (const [name, value] of Object.entries(
+            logArchiveColdRuntimeVars(
+              config.logging.archive,
+              lock.logArchiveCold,
+              lock.logArchive.accountId
+            )
+          ))
+            if (actual[name] !== value)
+              pushDetail(
+                check,
+                'fail',
+                `${component}: ${name} does not match the owned cold archive`
+              );
+        } catch {
+          pushDetail(
+            check,
+            'fail',
+            `${component}: the recorded cold archive does not match the config`
+          );
+        }
       }
       if (
         (component === 'ar-lib-core' || component === 'ar-management') &&

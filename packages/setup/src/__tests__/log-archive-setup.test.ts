@@ -36,6 +36,10 @@ import {
 } from '../core/provisioning-intent.js';
 import type { ProvisioningResourceCheckpoint } from '../core/provisioning-intent.js';
 import { getSecretNamesForWorker } from '../core/secrets.js';
+import {
+  LOG_ARCHIVE_COLD_MAINTENANCE_POLICY_DIGEST,
+  deriveLogArchiveColdPlace,
+} from '../core/log-archive-cold.js';
 import { LOG_ARCHIVE_ICEBERG_SCHEMA } from '@authrim/ar-lib-logging/iceberg/schema';
 import type { IcebergLoadedTable } from '@authrim/ar-lib-logging/iceberg';
 import { deployWorker, deployWorkerGradually } from '../core/deploy.js';
@@ -1556,6 +1560,67 @@ describe('log archive setup contract', () => {
       }
     );
     await expect(provisionLogArchive(f.options)).rejects.toThrow('compaction_not_enabled');
+  });
+
+  it('gives only ar-management the cold bucket binding and place, and only for a matching R2 record', async () => {
+    implemented.push('scheduled');
+    const f = fixture('scheduled');
+    const locked = await provisionLogArchive(f.options);
+    const config = createDefaultConfig('demo');
+    config.logging = { archive: f.archive };
+    config.cloudflare.accountId = accountId;
+    config.components.adminUi = false;
+    const place = deriveLogArchiveColdPlace(f.archive);
+    const cold = {
+      ...place,
+      storageGeneration: f.archive.storageGeneration,
+      accountId,
+      catalogUri: `https://catalog.cloudflarestorage.com/${accountId}/${place.bucketName}`,
+      warehouse: `${accountId}_${place.bucketName}`,
+      catalog: { id: 'c', name: `${accountId}_${place.bucketName}` },
+      maintenance: {
+        policyDigest: LOG_ARCHIVE_COLD_MAINTENANCE_POLICY_DIGEST,
+        snapshotExpiration: { state: 'enabled', maxSnapshotAge: '2d', minSnapshotsToKeep: 5 },
+        providerCompaction: 'disabled',
+        credential: {
+          tokenId: 'f'.repeat(32),
+          source: 'catalog_write_token',
+          status: 'present',
+          registeredAt: '2026-12-03T00:00:00.000Z',
+        },
+      },
+      activation: {
+        basis: 'new_owned_empty_table',
+        tableUuid: 'cc2d8f7a-861e-4b6e-9df1-48faea8ae806',
+        schemaId: 0,
+        specId: 0,
+        physicalFingerprint: 'e'.repeat(64),
+        metadataLocation: 's3://x/y',
+        checkedAt: '2026-12-03T00:00:00.000Z',
+      },
+    } as never;
+    const ids = {
+      d1: { DB_ADMIN: { id: 'admin-id', name: 'demo-authrim-admin-db' } },
+      kv: {},
+      logArchive: locked,
+      logArchiveCold: cold,
+      r2: { LOG_ARCHIVE_COLD: { name: place.bucketName } },
+    };
+    const management = generateWranglerConfig('ar-management', config, ids);
+    expect(management.r2_buckets).toContainEqual({
+      binding: 'LOG_ARCHIVE_COLD',
+      bucket_name: place.bucketName,
+    });
+    expect(management.vars.AUTHRIM_LOG_ARCHIVE_COLD_BUCKET).toBe(place.bucketName);
+    const policy = generateWranglerConfig('ar-policy', config, ids);
+    expect(policy.vars.AUTHRIM_LOG_ARCHIVE_COLD_BUCKET).toBeUndefined();
+    expect(policy.r2_buckets?.some((b) => b.binding === 'LOG_ARCHIVE_COLD')).not.toBe(true);
+    expect(() =>
+      generateWranglerConfig('ar-management', config, {
+        ...ids,
+        r2: { LOG_ARCHIVE_COLD: { name: 'someone-elses-bucket' } },
+      })
+    ).toThrow('log_archive_cold_bucket_binding_mismatch');
   });
 
   it('binds internal staging to lib-core without distributing Admin DB to policy', async () => {

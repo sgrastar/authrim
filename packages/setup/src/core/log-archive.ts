@@ -414,9 +414,14 @@ export class LogArchiveApi {
     readToken: string,
     writeToken: string,
     sinkToken?: string,
-    options: { inspectPolicies?: boolean } = {}
+    options: {
+      inspectPolicies?: boolean;
+      /** Write credentials Setup did not issue (e.g. the cold archive's): always policy-inspected. */
+      extraWriteTokens?: readonly string[];
+    } = {}
   ): Promise<void> {
-    const inspectPolicies = options.inspectPolicies !== false;
+    const extra = options.extraWriteTokens ?? [];
+    const inspectPolicies = options.inspectPolicies !== false || extra.length > 0;
     const groups = inspectPolicies
       ? await this.request<Array<{ id: string; name: string }>>(
           'tokens/permission_groups?scope=com.cloudflare.api.account'
@@ -428,6 +433,7 @@ export class LogArchiveApi {
       ['read', readToken],
       ['write', writeToken],
       ...(sinkToken ? [['write', sinkToken] as const] : []),
+      ...extra.map((token) => ['write', token] as const),
     ] as const) {
       const verified = await this.request<{ id: string; status: string }>(
         'tokens/verify',
@@ -440,7 +446,8 @@ export class LogArchiveApi {
       if (tokenIds.has(verified.id))
         throw new Error('log_archive_distinct_catalog_token_ids_required');
       tokenIds.add(verified.id);
-      if (!inspectPolicies) continue;
+      // Tokens Setup issued itself were inspected at issuance; only the extra ones always are.
+      if (options.inspectPolicies === false && !extra.includes(token)) continue;
       const record = await this.request<{
         policies: Array<{
           effect: string;
@@ -885,7 +892,7 @@ function catalogTimestamp(value: unknown): number {
  * 40402, and a bucket that never had one as 404 code 40401.
  */
 async function readCatalogState(
-  options: LogArchiveProvisionOptions,
+  options: CatalogEnsureOptions,
   path: string
 ): Promise<
   | { state: 'present'; catalog: RemoteResource }
@@ -916,7 +923,7 @@ async function readCatalogState(
  * limit is refused. An empty catalog holds no table to lose and is accepted.
  */
 async function assertCatalogPredatesBucket(
-  options: LogArchiveProvisionOptions,
+  options: CatalogEnsureOptions,
   path: string,
   bucketCreatedAt: number
 ): Promise<void> {
@@ -1021,7 +1028,7 @@ async function assertCatalogPredatesBucket(
  * leaves a formerly inactive catalog active.
  */
 async function removeStaleCatalog(
-  options: LogArchiveProvisionOptions,
+  options: CatalogEnsureOptions,
   path: string,
   catalog: RemoteResource | undefined
 ): Promise<void> {
@@ -1071,15 +1078,22 @@ async function removeStaleCatalog(
     throw new Error('log_archive_stale_catalog_deletion_unconfirmed');
 }
 
-export async function provisionLogArchive(
-  options: LogArchiveProvisionOptions
-): Promise<LogArchiveLock> {
-  await preflightLogArchive(options);
-  await options.assertBucketOwned();
-  const plan = planLogArchive(options.environment, options.archive);
-  const identity = plan.resources.find((resource) => resource.kind === 'catalog')!;
+/** What the catalog ownership helpers need; a full provision option set satisfies it. */
+export type CatalogEnsureOptions = Pick<
+  LogArchiveProvisionOptions,
+  'api' | 'checkpoints' | 'checkpoint' | 'bucketCreationDate' | 'onProgress'
+> & { archive: { bucketName: string } };
+
+/**
+ * Enables the bucket's Data Catalog, or proves an existing one is the recorded one, removing a
+ * catalog left by an earlier bucket of the same name. Used for the hot archive and the cold one.
+ */
+export async function ensureOwnedCatalog(
+  options: CatalogEnsureOptions,
+  identity: ProvisioningResourceIdentity
+): Promise<{ catalog: RemoteResource; warehouse: string; catalogUri: string }> {
   const path = `basin-catalog/${encodeURIComponent(options.archive.bucketName)}`;
-  const prior = options.checkpoints['catalog:LOG_ARCHIVE_CATALOG'];
+  const prior = options.checkpoints[`${identity.kind}:${identity.binding}`];
   const read = await readCatalogState(options, path);
   let catalog = read.state === 'present' ? read.catalog : undefined;
   let inactive = read.state === 'inactive';
@@ -1119,6 +1133,17 @@ export async function provisionLogArchive(
   if (catalog.name !== warehouse) throw new Error('log_archive_catalog_warehouse_mismatch');
   await options.checkpoint({ ...identity, id: catalog.id, state: 'created' });
   const catalogUri = `https://catalog.cloudflarestorage.com/${options.api.accountId}/${options.archive.bucketName}`;
+  return { catalog, warehouse, catalogUri };
+}
+
+export async function provisionLogArchive(
+  options: LogArchiveProvisionOptions
+): Promise<LogArchiveLock> {
+  await preflightLogArchive(options);
+  await options.assertBucketOwned();
+  const plan = planLogArchive(options.environment, options.archive);
+  const identity = plan.resources.find((resource) => resource.kind === 'catalog')!;
+  const { catalog, warehouse, catalogUri } = await ensureOwnedCatalog(options, identity);
   const base: Omit<LogArchiveLock, 'maintenance' | 'activation'> = {
     mode: options.archive.mode,
     storageGeneration: options.archive.storageGeneration,
