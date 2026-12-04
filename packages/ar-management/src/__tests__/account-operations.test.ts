@@ -25,6 +25,8 @@ const {
   };
 });
 
+const seen = vi.hoisted((): { equals: unknown } => ({ equals: undefined }));
+
 // Handler SQL/ACL unit tests inject their query port. The real storage boundary is exercised in log-iceberg-read-adapter.test.ts.
 vi.mock('../log-read-adapter', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../log-read-adapter')>();
@@ -33,7 +35,9 @@ vi.mock('../log-read-adapter', async (importOriginal) => {
     createLogReadAdapter: (input: {
       adapter: unknown;
       page?: { cursor?: string; scope: string };
+      equals?: unknown;
     }) => {
+      seen.equals = input.equals;
       actual.decodeCursor(input.page?.cursor, input.page?.scope ?? '');
       return {
         adapter: input.adapter,
@@ -145,6 +149,8 @@ describe('Account Page operation history API', () => {
       ['default', 'user-001'],
       { consistencyClass: 'primary_required' }
     );
+    // The archive reader is told the same subject, so it can drop other people's rows early.
+    expect(seen.equals).toEqual({ subject_id: ['anon-user-001'] });
     expect(body.operations).toEqual([
       {
         id: 'audit-1',
@@ -189,6 +195,8 @@ describe('Account Page operation history API', () => {
       expect.stringContaining('anonymized_user_id = ?'),
       ['default', null, 50]
     );
+    // No pseudonym: nothing is pushed down and the SQL (subject = NULL) alone yields no rows.
+    expect(seen.equals).toBeUndefined();
     expect(await response.json()).toMatchObject({ operations: [] });
     expect(mockPiiAdapter.queryOne).toHaveBeenCalledTimes(1);
   });
