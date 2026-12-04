@@ -526,7 +526,7 @@ describe('Settings API v2', () => {
         expect(body.values['login-entry.override_enabled']).toBe(false);
         expect(body.values['login-entry.mode']).toBe('discovery_optional');
         expect(body.values['login-entry.discovery_methods']).toBe(
-          '["email_exact","tenant_code","tenant_slug","wayf"]'
+          '["email_exact","tenant_code","tenant_slug"]'
         );
         expect(body.values['login-entry.email_resolution_policy']).toBe('exact_email_only');
         expect(body.values['login-entry.selection_policy']).toBe('select_if_multiple');
@@ -2915,7 +2915,7 @@ describe('Settings API v2', () => {
         expect(body.category).toBe('login-entry');
         expect(body.scope).toEqual({ type: 'platform' });
         expect(body.values['login-entry.discovery_methods']).toBe(
-          '["email_exact","tenant_code","tenant_slug","wayf"]'
+          '["email_exact","tenant_code","tenant_slug"]'
         );
         expect(body.values['login-entry.require_common_discovery_before_login']).toBe(true);
         expect(body.values['login-entry.skip_discovery_if_only_one_tenant']).toBe(true);
