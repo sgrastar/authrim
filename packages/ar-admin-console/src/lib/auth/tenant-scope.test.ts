@@ -94,6 +94,175 @@ describe('the tenants a platform administrator can switch between', () => {
 		expect(tenantScope.tenantId).toBe('b');
 	});
 
+	it('keeps the list and the selection when a refresh fails', async () => {
+		listIs([
+			{ id: 'a', lifecycle_state: 'active' },
+			{ id: 'b', lifecycle_state: 'active' }
+		]);
+		await tenantScope.load('a', true);
+		tenantScope.select('b');
+		vi.mocked(adminFetch).mockRejectedValueOnce(new Error('offline'));
+		await tenantScope.reload();
+		expect(tenantScope.tenants.map((t) => t.id)).toEqual(['a', 'b']);
+		expect(tenantScope.tenantId).toBe('b');
+		expect(window.sessionStorage.getItem('authrim-console-tenant')).toBe('b');
+		vi.mocked(adminFetch).mockResolvedValueOnce({ ok: false } as Response);
+		await tenantScope.reload();
+		expect(tenantScope.tenantId).toBe('b');
+	});
+
+	it('drops the choices when the session may no longer read the list', async () => {
+		listIs([
+			{ id: 'a', lifecycle_state: 'active' },
+			{ id: 'b', lifecycle_state: 'active' }
+		]);
+		await tenantScope.load('a', true);
+		tenantScope.select('b');
+		vi.mocked(adminFetch).mockResolvedValueOnce({ ok: false, status: 403 } as Response);
+		await tenantScope.reload();
+		expect(tenantScope.tenants.map((t) => t.id)).toEqual(['a']);
+		expect(tenantScope.tenantId).toBe('a');
+	});
+
+	it('lets a later read win over an earlier one that answers late', async () => {
+		listIs([
+			{ id: 'a', lifecycle_state: 'active' },
+			{ id: 'b', lifecycle_state: 'active' }
+		]);
+		await tenantScope.load('a', true);
+		let answerFirst!: (value: Response) => void;
+		vi.mocked(adminFetch).mockImplementationOnce(
+			() => new Promise<Response>((resolve) => (answerFirst = resolve))
+		);
+		const first = tenantScope.reload();
+		listIs([{ id: 'a', lifecycle_state: 'active' }]);
+		await tenantScope.reload();
+		answerFirst({
+			ok: true,
+			json: async () => ({
+				tenants: [
+					{ id: 'a', lifecycle_state: 'active' },
+					{ id: 'b', lifecycle_state: 'active' }
+				]
+			})
+		} as Response);
+		await first;
+		expect(tenantScope.tenants.map((t) => t.id)).toEqual(['a']);
+	});
+
+	it('applies an earlier read that answers late when the later one failed', async () => {
+		listIs([
+			{ id: 'a', lifecycle_state: 'active' },
+			{ id: 'b', lifecycle_state: 'active' }
+		]);
+		await tenantScope.load('a', true);
+		tenantScope.select('b');
+		let answerFirst!: (value: Response) => void;
+		vi.mocked(adminFetch).mockImplementationOnce(
+			() => new Promise<Response>((resolve) => (answerFirst = resolve))
+		);
+		const first = tenantScope.reload();
+		vi.mocked(adminFetch).mockRejectedValueOnce(new Error('offline'));
+		await tenantScope.reload();
+		expect(tenantScope.tenantId).toBe('b');
+		answerFirst({
+			ok: true,
+			json: async () => ({ tenants: [{ id: 'a', lifecycle_state: 'active' }] })
+		} as Response);
+		await first;
+		expect(tenantScope.tenants.map((t) => t.id)).toEqual(['a']);
+		expect(tenantScope.tenantId).toBe('a');
+	});
+
+	it('drops a tenant whose deletion was accepted before the list is read again', async () => {
+		listIs([
+			{ id: 'a', lifecycle_state: 'active' },
+			{ id: 'b', lifecycle_state: 'active' }
+		]);
+		await tenantScope.load('a', true);
+		tenantScope.select('b');
+		tenantScope.deleting('b');
+		expect(tenantScope.workableTenants.map((t) => t.id)).toEqual(['a']);
+		expect(tenantScope.tenantId).toBe('a');
+		// The refresh that follows fails: the tenant stays out of the choices.
+		vi.mocked(adminFetch).mockRejectedValueOnce(new Error('offline'));
+		await tenantScope.reload();
+		expect(tenantScope.workableTenants.map((t) => t.id)).toEqual(['a']);
+	});
+
+	it('does not let a read that started before an accepted deletion list the tenant again', async () => {
+		listIs([
+			{ id: 'a', lifecycle_state: 'active' },
+			{ id: 'b', lifecycle_state: 'active' }
+		]);
+		await tenantScope.load('a', true);
+		let answer!: (value: Response) => void;
+		vi.mocked(adminFetch).mockImplementationOnce(
+			() => new Promise<Response>((resolve) => (answer = resolve))
+		);
+		const earlier = tenantScope.reload();
+		tenantScope.deleting('b');
+		answer({
+			ok: true,
+			json: async () => ({
+				tenants: [
+					{ id: 'a', lifecycle_state: 'active' },
+					{ id: 'b', lifecycle_state: 'active' }
+				]
+			})
+		} as Response);
+		await earlier;
+		expect(tenantScope.workableTenants.map((t) => t.id)).toEqual(['a']);
+	});
+
+	it('invalidates a pending read for a deleted tenant it did not list yet', async () => {
+		listIs([{ id: 'a', lifecycle_state: 'active' }]);
+		await tenantScope.load('a', true);
+		let answer!: (value: Response) => void;
+		vi.mocked(adminFetch).mockImplementationOnce(
+			() => new Promise<Response>((resolve) => (answer = resolve))
+		);
+		const earlier = tenantScope.reload();
+		tenantScope.deleting('new');
+		answer({
+			ok: true,
+			json: async () => ({
+				tenants: [
+					{ id: 'a', lifecycle_state: 'active' },
+					{ id: 'new', lifecycle_state: 'active' }
+				]
+			})
+		} as Response);
+		await earlier;
+		expect(tenantScope.workableTenants.map((t) => t.id)).toEqual(['a']);
+	});
+
+	it('treats a body without the list as a failed read, not as an empty list', async () => {
+		listIs([
+			{ id: 'a', lifecycle_state: 'active' },
+			{ id: 'b', lifecycle_state: 'active' }
+		]);
+		await tenantScope.load('a', true);
+		tenantScope.select('b');
+		vi.mocked(adminFetch).mockResolvedValueOnce({ ok: true, json: async () => ({}) } as Response);
+		await tenantScope.reload();
+		expect(tenantScope.tenants.map((t) => t.id)).toEqual(['a', 'b']);
+		expect(tenantScope.tenantId).toBe('b');
+	});
+
+	it('drops a tenant that a refresh no longer lists, moving the selection off it', async () => {
+		listIs([
+			{ id: 'a', lifecycle_state: 'active' },
+			{ id: 'b', lifecycle_state: 'active' }
+		]);
+		await tenantScope.load('a', true);
+		tenantScope.select('b');
+		listIs([{ id: 'a', lifecycle_state: 'active' }]);
+		await tenantScope.reload();
+		expect(tenantScope.tenants.map((t) => t.id)).toEqual(['a']);
+		expect(tenantScope.tenantId).toBe('a');
+	});
+
 	it('offers only tenants that can be worked on as the reach of a grant', async () => {
 		listIs([
 			{ id: 'a', lifecycle_state: 'deleting' },

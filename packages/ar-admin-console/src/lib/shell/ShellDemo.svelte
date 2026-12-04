@@ -1,4 +1,6 @@
 <script lang="ts">
+	import { tenantsAccess } from '#lib/access/access.js';
+	import { adminAccess } from '#lib/access/admin-access.svelte.js';
 	import AppShell from './AppShell.svelte';
 	import EnvironmentBanner from './EnvironmentBanner.svelte';
 	import { resolveNavPath } from './nav';
@@ -18,6 +20,8 @@
 		singleScope?: boolean;
 		/** Enough tenants to exercise the switcher's scrolling list. */
 		manyScopes?: boolean;
+		/** A tenant administrator of several tenants: no platform entry, so no tenant list link. */
+		noPlatform?: boolean;
 		/** The platform's environment notice, in the shell's banner slot (none by default). */
 		environmentBanner?: { text: string; textLocalizations?: Record<string, string> };
 		/** The addresses whose page is built; the rest are marked as under construction. */
@@ -29,6 +33,7 @@
 		notifications = [],
 		singleScope = false,
 		manyScopes = false,
+		noPlatform = false,
 		environmentBanner,
 		built
 	}: Props = $props();
@@ -66,22 +71,28 @@
 			kind: 'tenant' as const,
 			name: `Demo tenant ${String(index + 1).padStart(2, '0')}`,
 			mark: 'D',
-			// The first two are on their way out: listed with their state, but not to be chosen.
+			// The first is on its way out: listed with its state, but not to be chosen. (A deleted
+			// tenant is not listed at all; the console route leaves it out.)
 			status:
 				index === 0
 					? { label: 'Deleting', tone: 'danger' as const }
-					: index === 1
-						? { label: 'Deleted', tone: 'danger' as const }
-						: { label: 'Active', tone: 'success' as const },
-			disabled: index < 2
+					: { label: 'Active', tone: 'success' as const },
+			disabled: index === 0
 		}))
 	];
 	const scopes = $derived(
-		singleScope
+		(singleScope
 			? allScopes.filter((s) => s.id === 'acme')
 			: manyScopes
 				? manyTenantScopes
 				: allScopes
+		).filter((s) => !noPlatform || s.kind !== 'platform')
+	);
+	// As the console route decides it: the admin must be able to read the tenant list.
+	const tenantListHref = $derived(
+		scopes.some((s) => s.kind === 'platform') && tenantsAccess(adminAccess.current).read
+			? '/admin/platform/tenants/list'
+			: undefined
 	);
 	let tenant = $state('acme');
 
@@ -108,6 +119,7 @@
 	<AppShell
 		{location}
 		{scopes}
+		{tenantListHref}
 		currentScopeId={location.kind === 'platform' ? 'platform' : tenant}
 		onscope={(option) => {
 			if (option.kind === 'platform') current = '/admin/platform';

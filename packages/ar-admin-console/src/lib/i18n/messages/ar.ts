@@ -235,6 +235,7 @@ export const ar = {
 	'scope.meta.tenant': 'مستأجر',
 	'scope.meta.platform': 'كل المستأجرين',
 	'scope.hint.platform': 'التغييرات تصل إلى مسؤولي كل المستأجرين والبنية التحتية.',
+	'scope.tenantList': 'قائمة المستأجرين',
 	'scope.badge.platform': 'المنصة',
 	'nav.platArea.overview': 'نظرة عامة',
 	'nav.platArea.tenants': 'المستأجرون',

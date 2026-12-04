@@ -236,6 +236,7 @@ export const de = {
 	'scope.meta.platform': 'Alle Mandanten',
 	'scope.hint.platform':
 		'Änderungen betreffen die Administratoren und die Infrastruktur aller Mandanten.',
+	'scope.tenantList': 'Mandantenliste',
 	'scope.badge.platform': 'Plattform',
 	'nav.platArea.overview': 'Übersicht',
 	'nav.platArea.tenants': 'Mandanten',
