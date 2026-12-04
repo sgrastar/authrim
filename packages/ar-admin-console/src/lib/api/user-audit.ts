@@ -26,7 +26,7 @@ export interface UserAuditEntry {
 	clientId?: string | null;
 	sessionId?: string | null;
 	requestId?: string | null;
-	result?: AuditResult | null;
+	result?: UserAuditResult | null;
 	severity?: AuditSeverity | null;
 	errorCode?: string | null;
 	errorMessage?: string | null;
@@ -35,11 +35,20 @@ export interface UserAuditEntry {
 	createdAt: string;
 }
 
+/** The outcome of an end-user event (`partial`: some of what it did went through). */
+export type UserAuditResult = AuditResult | 'partial';
+
 export interface UserAuditQuery {
 	/** Exact user id. */
 	userId?: string;
 	/** Exact event type (no wildcard). */
 	action?: string;
+	/** Only events with this outcome. */
+	result?: UserAuditResult;
+	/** Only events of this severity. */
+	severity?: AuditSeverity;
+	/** Exact application (client id). */
+	clientId?: string;
 	/** The period; always bounded. */
 	from: Date;
 	to: Date;
@@ -93,6 +102,9 @@ export function userAuditParams(query: UserAuditQuery): URLSearchParams {
 	if (query.cursor) params.set('cursor', query.cursor);
 	if (query.userId) params.set('user_id', query.userId);
 	if (query.action) params.set('action', query.action);
+	if (query.result) params.set('result', query.result);
+	if (query.severity) params.set('severity', query.severity);
+	if (query.clientId) params.set('client_id', query.clientId);
 	params.set('start_date', instant(query.from, 'down'));
 	params.set('end_date', instant(query.to, 'up'));
 	return params;

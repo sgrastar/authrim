@@ -8,6 +8,8 @@ export const arAdminAudit: Record<keyof typeof jaAdminAudit, string> = {
 	'aud.filter.action.all': 'كل العمليات',
 	'aud.filter.result': 'النتيجة',
 	'aud.filter.result.all': 'كل النتائج',
+	'aud.filter.severity': 'الخطورة',
+	'aud.filter.severity.all': 'كل مستويات الخطورة',
 	'aud.filter.actor': 'معرّف المسؤول',
 	'aud.result.success': 'نجحت',
 	'aud.result.failure': 'فشلت',

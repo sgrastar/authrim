@@ -3,8 +3,7 @@
  * them (`uaud.ev.<event>`), otherwise by its code; and the common events, grouped, for the event
  * filter.
  */
-import type { AuditResult } from '#lib/api/admin-audit.js';
-import type { UserAuditEntry } from '#lib/api/user-audit.js';
+import type { UserAuditEntry, UserAuditResult } from '#lib/api/user-audit.js';
 import type { MessageKey } from '#lib/i18n/messages/ja.js';
 
 type Translate = (key: MessageKey, params?: Record<string, string | number>) => string;
@@ -114,19 +113,23 @@ export function eventOptions(
 	];
 }
 
-export const RESULT_LABEL: Record<AuditResult, MessageKey> = {
+export const RESULT_LABEL: Record<UserAuditResult, MessageKey> = {
 	success: 'uaud.result.success',
-	failure: 'uaud.result.failure'
+	failure: 'uaud.result.failure',
+	partial: 'uaud.result.partial'
 };
 
-export const RESULT_TONE: Record<AuditResult, 'success' | 'warning'> = {
+export const RESULT_TONE: Record<UserAuditResult, 'success' | 'warning'> = {
 	success: 'success',
-	failure: 'warning'
+	failure: 'warning',
+	partial: 'warning'
 };
 
 /** The result to show, or null when the event has none (or one the console does not know). */
-export function resultOf(entry: Pick<UserAuditEntry, 'result'>): AuditResult | null {
-	return entry.result === 'success' || entry.result === 'failure' ? entry.result : null;
+export function resultOf(entry: Pick<UserAuditEntry, 'result'>): UserAuditResult | null {
+	return entry.result === 'success' || entry.result === 'failure' || entry.result === 'partial'
+		? entry.result
+		: null;
 }
 
 export const SEVERITY_LABEL: Record<string, MessageKey> = {

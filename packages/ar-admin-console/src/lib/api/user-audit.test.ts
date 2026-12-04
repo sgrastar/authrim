@@ -22,11 +22,22 @@ describe('user audit client', () => {
 	afterEach(() => vi.mocked(adminFetch).mockReset());
 
 	it('always sends a bounded period at second precision, and never a page', () => {
-		const params = userAuditParams({ from, to, userId: 'usr_1', action: 'auth.login.failed' });
+		const params = userAuditParams({
+			from,
+			to,
+			userId: 'usr_1',
+			action: 'auth.login.failed',
+			result: 'failure',
+			severity: 'warn',
+			clientId: 'app_portal'
+		});
 		expect(Object.fromEntries(params)).toEqual({
 			limit: '50',
 			user_id: 'usr_1',
 			action: 'auth.login.failed',
+			result: 'failure',
+			severity: 'warn',
+			client_id: 'app_portal',
 			start_date: '2026-11-07T09:00:00Z',
 			end_date: '2026-11-08T09:00:01Z'
 		});
@@ -34,6 +45,9 @@ describe('user audit client', () => {
 		expect(next.get('cursor')).toBe('c1');
 		expect(next.has('page')).toBe(false);
 		expect(next.has('user_id')).toBe(false);
+		expect(next.has('result')).toBe(false);
+		expect(next.has('severity')).toBe(false);
+		expect(next.has('client_id')).toBe(false);
 	});
 
 	it('reads the cursor page, the lag and the hot-only coverage', () => {
