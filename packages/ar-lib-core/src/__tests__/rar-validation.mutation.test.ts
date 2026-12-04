@@ -61,6 +61,19 @@ describe('top-level structure', () => {
     expect(validateAuthorizationDetails(entries, { maxSize: size }).valid).toBe(true);
   });
 
+  it('counts UTF-8 bytes against maxSize, for strings and parsed values alike', () => {
+    const entries = [{ type: 'custom', note: 'あ'.repeat(10) }];
+    const json = JSON.stringify(entries);
+    const bytes = new TextEncoder().encode(json).byteLength;
+    expect(bytes).toBeGreaterThan(json.length);
+    for (const input of [json, entries]) {
+      expect(validateAuthorizationDetails(input, { maxSize: bytes }).valid).toBe(true);
+      expect(validateAuthorizationDetails(input, { maxSize: bytes - 1 }).errors[0]?.code).toBe(
+        'size_exceeded'
+      );
+    }
+  });
+
   it('rejects a parsed value that cannot be serialised', () => {
     const circular: Record<string, unknown> = { type: 'custom' };
     circular.self = circular;

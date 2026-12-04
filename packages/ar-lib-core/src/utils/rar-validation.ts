@@ -65,6 +65,13 @@ export const DEFAULT_RAR_VALIDATION_OPTIONS: Required<RARValidationOptions> = {
 // Main Validation Function
 // =============================================================================
 
+const textEncoder = new TextEncoder();
+
+/** maxSize is a byte limit: count UTF-8 bytes, not UTF-16 code units. */
+function byteLength(value: string): number {
+  return textEncoder.encode(value).byteLength;
+}
+
 /**
  * Validate authorization_details parameter
  *
@@ -89,7 +96,7 @@ export function validateAuthorizationDetails(
   let parsed: unknown;
   if (typeof input === 'string') {
     // Check size before parsing
-    if (input.length > opts.maxSize) {
+    if (byteLength(input) > opts.maxSize) {
       return {
         valid: false,
         errors: [
@@ -136,7 +143,7 @@ export function validateAuthorizationDetails(
         ],
       };
     }
-    if (serialized.length > opts.maxSize) {
+    if (byteLength(serialized) > opts.maxSize) {
       return {
         valid: false,
         errors: [
