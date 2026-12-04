@@ -36,6 +36,75 @@ export const enSettings: Record<keyof typeof jaSettings, string> = {
 		'Send the tenant’s finder page to the common one',
 	'set.k.login-entry.redirect_tenant_discover_to_common_entry.desc':
 		'On: the tenant finder opened on a tenant’s own address moves to the common sign-in address. Has no effect when the entry is “Tenant address only”.',
+	'set.section.tenantFinding': 'Finding the tenant',
+	'set.section.tenantFinding.desc':
+		'How a visitor on the common entry finds their tenant, and what happens with one or several candidates. It applies to every tenant, and only platform administrators can change it.',
+	'set.section.tenantFinding.advanced':
+		'The shared sign-in address, skipping the search with one tenant, how e-mail is matched',
+	'set.section.discoveryScreen': 'The tenant-finding page',
+	'set.section.discoveryScreen.desc':
+		'What the common entry’s tenant-finding page says and looks like. Blank fields take the sign-in page’s values or the built-in wording.',
+	'set.section.discoveryScreen.advanced': 'The line above the heading, the browser tab title',
+	'set.k.login-entry.discovery_methods': 'Ways of finding the tenant',
+	'set.k.login-entry.discovery_methods.desc':
+		'What the tenant-finding page offers. At least one is needed.',
+	'set.k.login-entry.selection_policy': 'When candidates are found',
+	'set.k.login-entry.selection_policy.desc':
+		'Once an e-mail address or the like yields tenant candidates, whether to go on at once or let the visitor choose.',
+	'set.k.login-entry.selection_policy.auto_if_single': 'Go on when there is one',
+	'set.k.login-entry.selection_policy.always_select': 'Always let them choose',
+	'set.k.login-entry.selection_policy.select_if_multiple': 'Let them choose only among several',
+	'set.k.login-entry.selection_policy.manual_only': 'Never decide automatically (typed or picked)',
+	'set.k.login-entry.allow_manual_tenant_entry': 'Let visitors type the tenant',
+	'set.k.login-entry.allow_manual_tenant_entry.desc':
+		'On, a visitor whose tenant was not found automatically can type it and go on.',
+	'set.k.login-entry.remember_last_tenant': 'Remember the last tenant',
+	'set.k.login-entry.remember_last_tenant.desc':
+		'On, the tenant last resolved in a browser is remembered and offered first next time.',
+	'set.k.login-entry.redirect_default_login_to_discovery':
+		'Send the shared sign-in address to tenant finding',
+	'set.k.login-entry.redirect_default_login_to_discovery.desc':
+		'On, a visitor who opens the common entry’s /login is sent to the tenant-finding page. Off, the shared /login is shown as it is.',
+	'set.k.login-entry.skip_discovery_if_only_one_tenant': 'Skip the search with one tenant',
+	'set.k.login-entry.skip_discovery_if_only_one_tenant.desc':
+		'On, with exactly one active tenant the shared tenant-finding page is skipped and that tenant’s sign-in page opens.',
+	'set.k.login-entry.email_resolution_policy': 'How e-mail is matched',
+	'set.k.login-entry.email_resolution_policy.desc':
+		'How a tenant is found from an e-mail address. Applies only while the e-mail way is on.',
+	'set.k.login-entry.email_resolution_policy.exact_email_only': 'The exact e-mail address only',
+	'set.k.login-entry.email_resolution_policy.disabled': 'Not used',
+	'set.k.login-entry.override_enabled': 'Tenant override on',
+	'set.k.login-entry.override_enabled.desc':
+		'Set on a tenant, its own address uses the tenant’s values instead of the common entry’s behaviour. It means nothing at the platform.',
+	'set.k.tenant-discovery-ui.override_enabled': 'Tenant screen override on',
+	'set.k.tenant-discovery-ui.override_enabled.desc':
+		'Set on a tenant, the tenant-finding page shown for it uses the tenant’s own wording and look. It means nothing at the platform.',
+	'set.k.tenant-discovery-ui.inherit_from_login_ui': 'Take the look of the sign-in page',
+	'set.k.tenant-discovery-ui.inherit_from_login_ui.desc':
+		'On, the tenant-finding page opened on a tenant’s own address fills blank fields from that tenant’s sign-in page (theme, brand name, logo). The common entry has no sign-in page settings, so blank fields there get the built-in look.',
+	'set.k.tenant-discovery-ui.theme': 'Theme',
+	'set.k.tenant-discovery-ui.theme.desc':
+		'The colours of the tenant-finding page. Blank: inherited or the default.',
+	'set.k.tenant-discovery-ui.theme.': 'Inherit / default',
+	'set.k.tenant-discovery-ui.theme.light': 'Light',
+	'set.k.tenant-discovery-ui.theme.dark': 'Dark',
+	'set.k.tenant-discovery-ui.theme.auto': 'Follow the device',
+	'set.k.tenant-discovery-ui.brand_name': 'Brand name',
+	'set.k.tenant-discovery-ui.brand_name.desc': 'The service or brand name shown on the page.',
+	'set.k.tenant-discovery-ui.logo_url': 'Logo URL',
+	'set.k.tenant-discovery-ui.logo_url.desc':
+		'The address of the logo image shown on the page (https).',
+	'set.k.tenant-discovery-ui.page_title': 'Browser tab title',
+	'set.k.tenant-discovery-ui.page_title.desc': 'The title shown in the browser tab and history.',
+	'set.k.tenant-discovery-ui.kicker_text': 'Line above the heading',
+	'set.k.tenant-discovery-ui.kicker_text.desc': 'A short line in small type above the heading.',
+	'set.k.tenant-discovery-ui.title_text': 'Heading',
+	'set.k.tenant-discovery-ui.title_text.desc': 'The main heading of the tenant-finding page.',
+	'set.k.tenant-discovery-ui.subtitle_text': 'Supporting text',
+	'set.k.tenant-discovery-ui.subtitle_text.desc': 'The explanation under the heading.',
+	'settings.notice.discoveryManualOnly.title': 'No way to type or pick a tenant',
+	'settings.notice.discoveryManualOnly.body':
+		'“Never decide automatically” does not choose a tenant from the e-mail address. Turn on the tenant code, the tenant slug or the list, or no one can reach their tenant.',
 	'set.section.adminSignIn': 'Admin sign-in',
 	'set.section.adminSignIn.desc':
 		'How long this tenant’s administrators stay signed in, and the checks asked before an operation.',

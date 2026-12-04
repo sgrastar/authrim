@@ -366,6 +366,7 @@
 			key={setting.key}
 			{meta}
 			bind:entry={draft!.value[field]}
+			peek={(other) => draft!.value[fieldOf(other)]?.v}
 			fallback={fallbackOf(setting.key, loaded, part.id)}
 			level={partTarget(part).level}
 			decimal={setting.decimal}

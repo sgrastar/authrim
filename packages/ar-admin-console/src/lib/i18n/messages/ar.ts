@@ -27,6 +27,7 @@ import { arIpAllowlist } from './ip-allowlist/ar';
 import { arAccountPages } from './account-pages/ar';
 import { arMachineAccess } from './machine-access/ar';
 import { arTenants } from './tenants/ar';
+import { arTenantDiscovery } from './tenant-discovery/ar';
 import { arAuthMethods } from './auth-methods/ar';
 import { arSessionProfiles } from './session-profiles/ar';
 import { arProfileLayer } from './profile-layer/ar';
@@ -77,6 +78,7 @@ export const ar = {
 	...arAccountPages,
 	...arMachineAccess,
 	...arTenants,
+	...arTenantDiscovery,
 	...arAuthMethods,
 	...arSessionProfiles,
 	...arProfileLayer,

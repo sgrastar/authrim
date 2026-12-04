@@ -517,6 +517,56 @@ export const AUTHORIZATION: SettingsPageDef = {
 	]
 };
 
+/**
+ * Platform → Tenants → Tenant discovery: how a visitor on the common entry finds their tenant
+ * (which ways are offered, what happens with one or several matches), and what the shared
+ * tenant-finding page says and looks like. Platform settings; the page itself adds how a request
+ * is mapped to a tenant and a way to try a hostname. `login-entry.mode` and its two companions
+ * stay on Settings → General (platform part), where tenant hosts are the subject; the override
+ * switches mean nothing at the platform and are hidden.
+ */
+export const TENANT_DISCOVERY: SettingsPageDef = {
+	id: 'tenant-discovery',
+	nav: 'plat-tenants/discovery',
+	title: 'nav.auth.discovery',
+	description: 'td.page.desc',
+	sections: [
+		{
+			id: 'tenant-finding',
+			title: 'set.section.tenantFinding',
+			description: 'set.section.tenantFinding.desc',
+			advanced: 'set.section.tenantFinding.advanced',
+			level: 'platform',
+			settings: [
+				{ key: 'login-entry.discovery_methods', depth: 'primary' },
+				{ key: 'login-entry.selection_policy', depth: 'primary' },
+				{ key: 'login-entry.remember_last_tenant', depth: 'primary' },
+				{ key: 'login-entry.skip_discovery_if_only_one_tenant', depth: 'advanced' },
+				{ key: 'login-entry.email_resolution_policy', depth: 'advanced' },
+				{ key: 'login-entry.override_enabled', depth: 'hidden' }
+			]
+		},
+		{
+			id: 'discovery-screen',
+			title: 'set.section.discoveryScreen',
+			description: 'set.section.discoveryScreen.desc',
+			advanced: 'set.section.discoveryScreen.advanced',
+			level: 'platform',
+			settings: [
+				{ key: 'tenant-discovery-ui.inherit_from_login_ui', depth: 'primary' },
+				{ key: 'tenant-discovery-ui.brand_name', depth: 'primary' },
+				{ key: 'tenant-discovery-ui.logo_url', depth: 'primary' },
+				{ key: 'tenant-discovery-ui.theme', depth: 'primary' },
+				{ key: 'tenant-discovery-ui.title_text', depth: 'primary' },
+				{ key: 'tenant-discovery-ui.subtitle_text', depth: 'primary' },
+				{ key: 'tenant-discovery-ui.kicker_text', depth: 'advanced' },
+				{ key: 'tenant-discovery-ui.page_title', depth: 'advanced' },
+				{ key: 'tenant-discovery-ui.override_enabled', depth: 'hidden' }
+			]
+		}
+	]
+};
+
 export const SETTINGS_PAGES: readonly SettingsPageDef[] = [
 	LOGOUT,
 	PROTECTION,
@@ -525,5 +575,6 @@ export const SETTINGS_PAGES: readonly SettingsPageDef[] = [
 	TOKENS,
 	TEAM,
 	GENERAL,
-	AUTHORIZATION
+	AUTHORIZATION,
+	TENANT_DISCOVERY
 ];

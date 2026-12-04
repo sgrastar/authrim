@@ -36,6 +36,80 @@ export const deSettings: Record<keyof typeof jaSettings, string> = {
 		'Mandantensuche auf die gemeinsame Seite umleiten',
 	'set.k.login-entry.redirect_tenant_discover_to_common_entry.desc':
 		'An: Die auf der Adresse eines Mandanten geöffnete Mandantensuche wechselt zur gemeinsamen Anmeldeadresse. Ohne Wirkung bei „Nur Mandantenadresse“.',
+	'set.section.tenantFinding': 'Den Mandanten finden',
+	'set.section.tenantFinding.desc':
+		'Wie jemand am gemeinsamen Einstieg seinen Mandanten findet, und was bei einem oder mehreren Kandidaten geschieht. Gilt für alle Mandanten; nur Plattform-Administratoren können es ändern.',
+	'set.section.tenantFinding.advanced':
+		'Die gemeinsame Anmeldeadresse, Überspringen der Suche bei einem Mandanten, Abgleich der E-Mail',
+	'set.section.discoveryScreen': 'Die Mandantensuch-Seite',
+	'set.section.discoveryScreen.desc':
+		'Was die Mandantensuch-Seite des gemeinsamen Einstiegs sagt und wie sie aussieht. Leere Felder übernehmen die Werte der Anmeldeseite oder den eingebauten Text.',
+	'set.section.discoveryScreen.advanced':
+		'Die Zeile über der Überschrift, der Titel des Browser-Tabs',
+	'set.k.login-entry.discovery_methods': 'Wege, den Mandanten zu finden',
+	'set.k.login-entry.discovery_methods.desc':
+		'Was die Mandantensuch-Seite anbietet. Mindestens einer ist nötig.',
+	'set.k.login-entry.selection_policy': 'Wenn Kandidaten gefunden werden',
+	'set.k.login-entry.selection_policy.desc':
+		'Ob nach dem Finden von Kandidaten (etwa über die E-Mail-Adresse) sofort weitergegangen wird oder die Person wählt.',
+	'set.k.login-entry.selection_policy.auto_if_single': 'Weiter, wenn es einen gibt',
+	'set.k.login-entry.selection_policy.always_select': 'Immer wählen lassen',
+	'set.k.login-entry.selection_policy.select_if_multiple': 'Nur bei mehreren wählen lassen',
+	'set.k.login-entry.selection_policy.manual_only':
+		'Nie automatisch entscheiden (eingeben oder wählen)',
+	'set.k.login-entry.allow_manual_tenant_entry': 'Mandanten eingeben lassen',
+	'set.k.login-entry.allow_manual_tenant_entry.desc':
+		'Eingeschaltet kann jemand, dessen Mandant nicht automatisch gefunden wurde, ihn eingeben und weitergehen.',
+	'set.k.login-entry.remember_last_tenant': 'Letzten Mandanten merken',
+	'set.k.login-entry.remember_last_tenant.desc':
+		'Eingeschaltet wird der zuletzt in einem Browser ermittelte Mandant gemerkt und beim nächsten Mal zuerst angeboten.',
+	'set.k.login-entry.redirect_default_login_to_discovery':
+		'Gemeinsame Anmeldeadresse zur Mandantensuche schicken',
+	'set.k.login-entry.redirect_default_login_to_discovery.desc':
+		'Eingeschaltet wird, wer /login des gemeinsamen Einstiegs öffnet, zur Mandantensuche geschickt. Ausgeschaltet wird das gemeinsame /login so angezeigt.',
+	'set.k.login-entry.skip_discovery_if_only_one_tenant': 'Suche bei einem Mandanten überspringen',
+	'set.k.login-entry.skip_discovery_if_only_one_tenant.desc':
+		'Eingeschaltet wird bei genau einem aktiven Mandanten die gemeinsame Mandantensuche übersprungen und dessen Anmeldeseite geöffnet.',
+	'set.k.login-entry.email_resolution_policy': 'Abgleich der E-Mail',
+	'set.k.login-entry.email_resolution_policy.desc':
+		'Wie ein Mandant aus einer E-Mail-Adresse gefunden wird. Gilt nur, solange der E-Mail-Weg eingeschaltet ist.',
+	'set.k.login-entry.email_resolution_policy.exact_email_only': 'Nur die genaue E-Mail-Adresse',
+	'set.k.login-entry.email_resolution_policy.disabled': 'Nicht verwendet',
+	'set.k.login-entry.override_enabled': 'Mandanten-Überschreibung ein',
+	'set.k.login-entry.override_enabled.desc':
+		'Bei einem Mandanten gesetzt nutzt seine eigene Adresse die Werte des Mandanten statt des Verhaltens des gemeinsamen Einstiegs. Auf der Plattform ohne Bedeutung.',
+	'set.k.tenant-discovery-ui.override_enabled': 'Überschreibung der Mandantenseite ein',
+	'set.k.tenant-discovery-ui.override_enabled.desc':
+		'Bei einem Mandanten gesetzt nutzt die für ihn gezeigte Mandantensuch-Seite seinen eigenen Text und sein Aussehen. Auf der Plattform ohne Bedeutung.',
+	'set.k.tenant-discovery-ui.inherit_from_login_ui': 'Aussehen der Anmeldeseite übernehmen',
+	'set.k.tenant-discovery-ui.inherit_from_login_ui.desc':
+		'Eingeschaltet füllt die an der eigenen Adresse eines Mandanten geöffnete Mandantensuche leere Felder aus dessen Anmeldeseite (Thema, Markenname, Logo). Der gemeinsame Eingang hat keine Anmeldeseiten-Einstellungen; leere Felder erhalten dort das eingebaute Aussehen.',
+	'set.k.tenant-discovery-ui.theme': 'Thema',
+	'set.k.tenant-discovery-ui.theme.desc':
+		'Die Farben der Mandantensuch-Seite. Leer: übernommen oder Standard.',
+	'set.k.tenant-discovery-ui.theme.': 'Übernehmen / Standard',
+	'set.k.tenant-discovery-ui.theme.light': 'Hell',
+	'set.k.tenant-discovery-ui.theme.dark': 'Dunkel',
+	'set.k.tenant-discovery-ui.theme.auto': 'Dem Gerät folgen',
+	'set.k.tenant-discovery-ui.brand_name': 'Markenname',
+	'set.k.tenant-discovery-ui.brand_name.desc':
+		'Der auf der Seite gezeigte Dienst- oder Markenname.',
+	'set.k.tenant-discovery-ui.logo_url': 'Logo-URL',
+	'set.k.tenant-discovery-ui.logo_url.desc':
+		'Die Adresse des auf der Seite gezeigten Logos (https).',
+	'set.k.tenant-discovery-ui.page_title': 'Titel des Browser-Tabs',
+	'set.k.tenant-discovery-ui.page_title.desc': 'Der Titel im Browser-Tab und im Verlauf.',
+	'set.k.tenant-discovery-ui.kicker_text': 'Zeile über der Überschrift',
+	'set.k.tenant-discovery-ui.kicker_text.desc':
+		'Eine kurze Zeile in kleiner Schrift über der Überschrift.',
+	'set.k.tenant-discovery-ui.title_text': 'Überschrift',
+	'set.k.tenant-discovery-ui.title_text.desc': 'Die Hauptüberschrift der Mandantensuch-Seite.',
+	'set.k.tenant-discovery-ui.subtitle_text': 'Erläuterung',
+	'set.k.tenant-discovery-ui.subtitle_text.desc': 'Die Erklärung unter der Überschrift.',
+	'settings.notice.discoveryManualOnly.title':
+		'Kein Weg, einen Mandanten einzugeben oder zu wählen',
+	'settings.notice.discoveryManualOnly.body':
+		'„Nie automatisch entscheiden“ wählt keinen Mandanten aus der E-Mail-Adresse. Schalten Sie Mandantencode, Mandanten-Slug oder die Liste ein, sonst erreicht niemand seinen Mandanten.',
 	'set.section.adminSignIn': 'Anmeldung der Administratoren',
 	'set.section.adminSignIn.desc':
 		'Wie lange die Administratoren dieses Mandanten angemeldet bleiben und welche Prüfungen vor einem Vorgang verlangt werden.',

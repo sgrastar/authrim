@@ -6,6 +6,7 @@ import type { SettingMeta } from '@authrim/ar-lib-core/utils/settings-manager';
 import { i18n, t } from '#lib/i18n/i18n.svelte.js';
 import { formatNumber } from '#lib/ui/format.js';
 import { settingText } from './setting-text';
+import { parseDiscoveryMethods } from '#lib/pages/tenant-discovery/resolution-preview.js';
 
 const UNITS = [
 	{ unit: 'day', ms: 86_400_000 },
@@ -50,6 +51,13 @@ export function formatSetting(key: string, meta: SettingMeta, value: unknown): s
 		return value
 			.map((method) => (method === 'vc' ? t('set.method.vc') : t('set.method.passkey')))
 			.join(', ');
+	}
+	// The ways of finding a tenant are a JSON list in a string: read as their names.
+	if (key === 'login-entry.discovery_methods' && typeof value === 'string') {
+		const methods = parseDiscoveryMethods(value);
+		return methods.length === 0
+			? t('settings.value.empty')
+			: methods.map((method) => t(`td.method.${method}`)).join(', ');
 	}
 	// An empty map (no operation raised, say) reads as nothing set, not as `{}`.
 	if (meta.type === 'json' && isEmptyObject(value)) return t('settings.value.empty');
