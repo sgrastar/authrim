@@ -25,7 +25,18 @@ import {
   type FileSummary,
   type FileSummaryStore,
 } from './file-summary.js';
-import { safeReadResolver, type ArchiveParquetFilter } from './read-buffer.js';
+import {
+  DICTIONARY_REQUEST_MAX_BYTES,
+  DICTIONARY_REQUEST_MAX_FILES,
+  DICTIONARY_TOTAL_MS,
+  dictionaryExcludesFile,
+  type DictionaryBudget,
+} from './dictionary-skip.js';
+import {
+  safeReadResolver,
+  WHOLE_OBJECT_READ_BYTES,
+  type ArchiveParquetFilter,
+} from './read-buffer.js';
 import { inspectLogArchiveTable, logArchivePhysicalFingerprint } from './physical-schema.js';
 import { assertLogArchiveTable } from './catalog.js';
 import {
@@ -900,6 +911,16 @@ export interface NewestFirstReadOptions extends Omit<
    * file whose rows are all newer than `after`; results never depend on it.
    */
   fileSummaries?: FileSummaryStore;
+  /**
+   * Skip a file whose dictionary pages prove it holds no row matching `equals`. Off by default;
+   * a file the check cannot prove, or one it runs out of allowance on, is simply read.
+   */
+  dictionarySkip?: boolean;
+  /**
+   * Files at or below this size are not checked: they are fetched whole anyway, so a check would
+   * only fetch them twice. Defaults to just above the whole-object read threshold.
+   */
+  dictionaryMinFileBytes?: number;
 }
 export interface NewestFirstReadResult {
   tableUuid: string;
@@ -911,8 +932,12 @@ export interface NewestFirstReadResult {
   /** Candidate data files after window pruning, and how many of them were opened. */
   filesTotal: number;
   filesRead: number;
-  /** Files a cached summary proved hold nothing older than `after` (not counted in `filesRead`). */
+  /** Files proven to add nothing (a cached summary or a dictionary), not counted in `filesRead`. */
   filesSkipped: number;
+  /** Of those, the files the dictionary check excluded. */
+  filesDictionarySkipped: number;
+  /** Dictionary checks that could not be completed (budget, timeout, odd page) and read normally. */
+  dictionaryFallbacks: number;
 }
 
 /** Reads every page of one data file (a file is read only when its pages leave its own entry). */
@@ -970,7 +995,16 @@ async function readWholeDataFile(
 export async function readSnapshotNewestFirst(
   options: NewestFirstReadOptions
 ): Promise<NewestFirstReadResult> {
-  const { sourceDataset, limit, after, skewMs, fileSummaries, ...rest } = options;
+  const {
+    sourceDataset,
+    limit,
+    after,
+    skewMs,
+    fileSummaries,
+    dictionarySkip,
+    dictionaryMinFileBytes,
+    ...rest
+  } = options;
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > 1000)
     throw new Error('Invalid newest-first limit');
   const scope: SnapshotReadOptions = {
@@ -988,7 +1022,16 @@ export async function readSnapshotNewestFirst(
   const { id, sequence } = snapshotIdentity(scope);
   const base = { tableUuid: metadata['table-uuid'], snapshotId: id, sequenceNumber: sequence };
   if (id === null)
-    return { ...base, records: [], hasMore: false, filesTotal: 0, filesRead: 0, filesSkipped: 0 };
+    return {
+      ...base,
+      records: [],
+      hasMore: false,
+      filesTotal: 0,
+      filesRead: 0,
+      filesSkipped: 0,
+      filesDictionarySkipped: 0,
+      dictionaryFallbacks: 0,
+    };
   const resolver = newResolver(scope, limits);
   const plan = new NewestFirstPlan(
     await collectNewestFirstFiles({
@@ -1011,6 +1054,8 @@ export async function readSnapshotNewestFirst(
   };
   let filesRead = 0;
   let filesSkipped = 0;
+  let filesDictionarySkipped = 0;
+  let dictionaryFallbacks = 0;
   // Summaries are built on their own resolver: an optimisation that runs out of budget must not
   // spend the budget the real read needs.
   let summaryResolver: ReturnType<typeof newResolver> | undefined;
@@ -1019,41 +1064,102 @@ export async function readSnapshotNewestFirst(
   // Waiting on the cache or building a summary also runs the real read's clock, so all of that
   // work shares one small allowance per request; the first timeout (or running dry) switches the
   // optimisation off for the rest of the request.
-  let cacheMsLeft = FILE_SUMMARY_TOTAL_MS;
+  // Dictionary checks have a lane of their own so a slow one never switches the summaries off.
+  const summaryLane = { left: FILE_SUMMARY_TOTAL_MS };
+  const dictionaryLane = { left: DICTIONARY_TOTAL_MS };
   let extended = 0;
-  const cacheStep = async <T>(work: () => Promise<T>): Promise<T | undefined> => {
-    if (cacheMsLeft <= 0) return undefined;
+  const cacheStep = async <T>(
+    work: () => Promise<T>,
+    lane = summaryLane
+  ): Promise<T | undefined> => {
+    if (lane.left <= 0) return undefined;
     const started = Date.now();
-    const result = await withinMs(cacheMsLeft, work());
+    const result = await withinMs(lane.left, work());
     const spent = Date.now() - started;
-    // The read's own clock does not run while it waits on the optional cache.
-    // Parallel waits overlap in real time, so the total extension never exceeds the allowance.
-    const grant = Math.min(spent, FILE_SUMMARY_TOTAL_MS - extended);
+    // The read's own clock does not run while it waits on the optional work.
+    // Parallel waits overlap in real time, so the total extension never exceeds the allowances.
+    const grant = Math.min(spent, FILE_SUMMARY_TOTAL_MS + DICTIONARY_TOTAL_MS - extended);
     extended += grant;
     resolver.extendDeadline(grant);
-    cacheMsLeft -= spent;
-    if (result === undefined) cacheMsLeft = 0;
+    lane.left -= spent;
+    if (result === undefined) lane.left = 0;
     return result;
   };
-  const canSkip = async (file: NewestFirstFile): Promise<boolean> => {
-    if (!after || !fileSummaries) return false;
+  // Dictionary checks get their own resolver and byte allowance for the same reason.
+  let dictionaryResolver: ReturnType<typeof newResolver> | undefined;
+  const dictionaryBudget: DictionaryBudget = {
+    bytesLeft: DICTIONARY_REQUEST_MAX_BYTES,
+    filesLeft: DICTIONARY_REQUEST_MAX_FILES,
+  };
+  const dictionaryMin = dictionaryMinFileBytes ?? WHOLE_OBJECT_READ_BYTES;
+  // An empty filter (`{}`) has nothing to prove: no file is opened for it.
+  const equalsFilter = LOG_ARCHIVE_EQUALS_FIELDS.some((field) => scope.equals?.[field]?.length)
+    ? scope.equals
+    : undefined;
+  const dictionaryExcludes = async (file: NewestFirstFile): Promise<boolean> => {
+    if (
+      !dictionarySkip ||
+      !equalsFilter ||
+      // Without range reads a check would fetch the whole file, and so would the real read.
+      typeof scope.store.size !== 'function' ||
+      typeof scope.store.readRange !== 'function' ||
+      file.fileSize <= dictionaryMin ||
+      dictionaryLane.left <= 0 ||
+      dictionaryBudget.bytesLeft <= 0 ||
+      dictionaryBudget.filesLeft <= 0
+    )
+      return false;
+    dictionaryBudget.filesLeft--;
+    const excluded = await cacheStep(async (): Promise<boolean | null> => {
+      try {
+        dictionaryResolver ??= newResolver(scope, limits);
+        const parquet = await dictionaryResolver.openParquet(file.path, file.fileSize);
+        if (Number(parquet.metadata.num_rows) !== file.recordCount) return false;
+        return await dictionaryExcludesFile({
+          file: parquet,
+          profile: summaryProfile,
+          equals: equalsFilter,
+          budget: dictionaryBudget,
+        });
+      } catch {
+        // Any trouble means "not proven": the file is read normally (counted once, below).
+        return null;
+      }
+    }, dictionaryLane);
+    // No answer, a failure or a late answer: the file is read normally.
+    if (excluded === undefined || excluded === null) dictionaryFallbacks++;
+    return excluded === true;
+  };
+  const cachedSummary = async (file: NewestFirstFile): Promise<FileSummary | undefined> => {
+    if (!after || !fileSummaries) return undefined;
     const key = fileSummaryKey(file, scope.tenantKey, sourceDataset);
     const stored = await cacheStep(() => fileSummaries.get([key]));
-    let summary = validFileSummary(stored?.get(key), file.recordCount);
-    if (!summary) {
-      summary = await cacheStep(async () => {
-        summaryResolver ??= newResolver(scope, limits);
-        return summarizeDataFile({
-          resolver: summaryResolver,
-          profile: summaryProfile,
-          file,
-          tenantKey: scope.tenantKey,
-          sourceDataset,
-        });
+    return validFileSummary(stored?.get(key), file.recordCount);
+  };
+  const builtSummary = async (file: NewestFirstFile): Promise<FileSummary | undefined> => {
+    const summary = await cacheStep(async () => {
+      summaryResolver ??= newResolver(scope, limits);
+      return summarizeDataFile({
+        resolver: summaryResolver,
+        profile: summaryProfile,
+        file,
+        tenantKey: scope.tenantKey,
+        sourceDataset,
       });
-      if (summary) fresh.set(key, summary);
+    });
+    if (summary) fresh.set(fileSummaryKey(file, scope.tenantKey, sourceDataset), summary);
+    return summary;
+  };
+  // A cached summary decides first (no file access); then the dictionary; a summary is built last.
+  const canSkip = async (file: NewestFirstFile): Promise<boolean> => {
+    let summary = await cachedSummary(file);
+    if (summary && after && summaryExcludes(summary, after.at)) return true;
+    if (await dictionaryExcludes(file)) {
+      filesDictionarySkipped++;
+      return true;
     }
-    return summary ? summaryExcludes(summary, after.at) : false;
+    if (!summary && after && fileSummaries) summary = await builtSummary(file);
+    return summary && after ? summaryExcludes(summary, after.at) : false;
   };
   const finish = (page: ReturnType<NewestFirstRows['page']>) =>
     page.state === 'ready'
@@ -1064,6 +1170,8 @@ export async function readSnapshotNewestFirst(
           filesTotal: plan.files.length,
           filesRead,
           filesSkipped,
+          filesDictionarySkipped,
+          dictionaryFallbacks,
         }
       : undefined;
   for (;;) {
