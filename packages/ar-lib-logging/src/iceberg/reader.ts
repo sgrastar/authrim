@@ -15,6 +15,16 @@ import {
   readFlatFileWindow,
   type FlatColumnCursor,
 } from './flat-reader.js';
+import {
+  FILE_SUMMARY_TOTAL_MS,
+  fileSummaryKey,
+  summarizeDataFile,
+  summaryExcludes,
+  validFileSummary,
+  withinMs,
+  type FileSummary,
+  type FileSummaryStore,
+} from './file-summary.js';
 import { safeReadResolver, type ArchiveParquetFilter } from './read-buffer.js';
 import { inspectLogArchiveTable, logArchivePhysicalFingerprint } from './physical-schema.js';
 import { assertLogArchiveTable } from './catalog.js';
@@ -885,6 +895,11 @@ export interface NewestFirstReadOptions extends Omit<
   after?: NewestFirstPosition;
   /** Clock difference allowed between the `event_at` stamp and the provider ingest time. */
   skewMs: number;
+  /**
+   * Optional cache of per-file summaries. Used only on pages that continue a cursor, to skip a
+   * file whose rows are all newer than `after`; results never depend on it.
+   */
+  fileSummaries?: FileSummaryStore;
 }
 export interface NewestFirstReadResult {
   tableUuid: string;
@@ -896,6 +911,8 @@ export interface NewestFirstReadResult {
   /** Candidate data files after window pruning, and how many of them were opened. */
   filesTotal: number;
   filesRead: number;
+  /** Files a cached summary proved hold nothing older than `after` (not counted in `filesRead`). */
+  filesSkipped: number;
 }
 
 /** Reads every page of one data file (a file is read only when its pages leave its own entry). */
@@ -953,7 +970,7 @@ async function readWholeDataFile(
 export async function readSnapshotNewestFirst(
   options: NewestFirstReadOptions
 ): Promise<NewestFirstReadResult> {
-  const { sourceDataset, limit, after, skewMs, ...rest } = options;
+  const { sourceDataset, limit, after, skewMs, fileSummaries, ...rest } = options;
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > 1000)
     throw new Error('Invalid newest-first limit');
   const scope: SnapshotReadOptions = {
@@ -970,7 +987,8 @@ export async function readSnapshotNewestFirst(
     throw new Error('Newest-first reads require a Pipeline table');
   const { id, sequence } = snapshotIdentity(scope);
   const base = { tableUuid: metadata['table-uuid'], snapshotId: id, sequenceNumber: sequence };
-  if (id === null) return { ...base, records: [], hasMore: false, filesTotal: 0, filesRead: 0 };
+  if (id === null)
+    return { ...base, records: [], hasMore: false, filesTotal: 0, filesRead: 0, filesSkipped: 0 };
   const resolver = newResolver(scope, limits);
   const plan = new NewestFirstPlan(
     await collectNewestFirstFiles({
@@ -992,6 +1010,51 @@ export async function readSnapshotNewestFirst(
     failed: false,
   };
   let filesRead = 0;
+  let filesSkipped = 0;
+  // Summaries are built on their own resolver: an optimisation that runs out of budget must not
+  // spend the budget the real read needs.
+  let summaryResolver: ReturnType<typeof newResolver> | undefined;
+  const summaryProfile = inspectLogArchiveTable(metadata);
+  const fresh = new Map<string, FileSummary>();
+  // Waiting on the cache or building a summary also runs the real read's clock, so all of that
+  // work shares one small allowance per request; the first timeout (or running dry) switches the
+  // optimisation off for the rest of the request.
+  let cacheMsLeft = FILE_SUMMARY_TOTAL_MS;
+  let extended = 0;
+  const cacheStep = async <T>(work: () => Promise<T>): Promise<T | undefined> => {
+    if (cacheMsLeft <= 0) return undefined;
+    const started = Date.now();
+    const result = await withinMs(cacheMsLeft, work());
+    const spent = Date.now() - started;
+    // The read's own clock does not run while it waits on the optional cache.
+    // Parallel waits overlap in real time, so the total extension never exceeds the allowance.
+    const grant = Math.min(spent, FILE_SUMMARY_TOTAL_MS - extended);
+    extended += grant;
+    resolver.extendDeadline(grant);
+    cacheMsLeft -= spent;
+    if (result === undefined) cacheMsLeft = 0;
+    return result;
+  };
+  const canSkip = async (file: NewestFirstFile): Promise<boolean> => {
+    if (!after || !fileSummaries) return false;
+    const key = fileSummaryKey(file, scope.tenantKey, sourceDataset);
+    const stored = await cacheStep(() => fileSummaries.get([key]));
+    let summary = validFileSummary(stored?.get(key), file.recordCount);
+    if (!summary) {
+      summary = await cacheStep(async () => {
+        summaryResolver ??= newResolver(scope, limits);
+        return summarizeDataFile({
+          resolver: summaryResolver,
+          profile: summaryProfile,
+          file,
+          tenantKey: scope.tenantKey,
+          sourceDataset,
+        });
+      });
+      if (summary) fresh.set(key, summary);
+    }
+    return summary ? summaryExcludes(summary, after.at) : false;
+  };
   const finish = (page: ReturnType<NewestFirstRows['page']>) =>
     page.state === 'ready'
       ? {
@@ -1000,6 +1063,7 @@ export async function readSnapshotNewestFirst(
           hasMore: page.hasMore,
           filesTotal: plan.files.length,
           filesRead,
+          filesSkipped,
         }
       : undefined;
   for (;;) {
@@ -1008,14 +1072,28 @@ export async function readSnapshotNewestFirst(
     const batch = plan.take(normalizeArchiveReadConcurrency(scope.concurrency));
     if (!batch.length) throw new Error('Newest-first planner exhausted without a page');
     const results = await Promise.all(
-      batch.map(({ file }) => readWholeDataFile(pageOptions, file, pageSize, budget))
+      batch.map(async ({ file }) =>
+        (await canSkip(file)) ? null : readWholeDataFile(pageOptions, file, pageSize, budget)
+      )
     );
+    if (fresh.size && fileSummaries) {
+      await cacheStep(async () => {
+        await fileSummaries.put(new Map(fresh));
+        return true;
+      });
+      fresh.clear();
+    }
     // Rows enter and files complete only after the whole batch read, so a failure above never
     // leaves a half-read file marked as read.
     batch.forEach(({ index }, i) => {
-      rows.add(results[i]);
+      const read = results[i];
+      if (read) {
+        rows.add(read);
+        filesRead++;
+      } else {
+        filesSkipped++;
+      }
       plan.markRead(index);
-      filesRead++;
     });
   }
 }

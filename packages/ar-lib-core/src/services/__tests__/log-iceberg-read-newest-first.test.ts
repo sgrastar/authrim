@@ -49,7 +49,7 @@ import {
 } from '../log-iceberg-read';
 
 const pipeline = { mode: 'pipeline', localStagingOnly: false, tableUuid: 'u', generation: 'g' };
-function port(config: object = pipeline, env: Record<string, string> = {}) {
+function port(config: object = pipeline, env: Record<string, string> = {}, extra: object = {}) {
   return createLogIcebergReadPort(
     {
       LOG_ARCHIVE_ROOT_KEYRING: JSON.stringify({
@@ -68,6 +68,7 @@ function port(config: object = pipeline, env: Record<string, string> = {}) {
       } as never,
       store: () => ({}) as never,
       tenantKey: async () => 'key-a',
+      ...extra,
       admin: {
         queryOne: async (sql: string) => (sql.includes('watermarks') ? null : { count: 2 }),
       } as never,
@@ -135,6 +136,21 @@ describe('readNewestFirstPage', () => {
       equals,
     });
     expect(nf.mock.calls.at(-1)?.[0]).not.toHaveProperty('equals');
+  });
+
+  it('hands the file summary cache to the reader unless it is switched off', async () => {
+    nf.mockResolvedValue(page([rec('a', 100)]));
+    const fileSummaries = { get: async () => new Map(), put: async () => {} };
+    await port(pipeline, {}, { fileSummaries }).readNewestFirstPage(input);
+    expect(nf.mock.calls.at(-1)?.[0]).toMatchObject({ fileSummaries });
+    await port().readNewestFirstPage(input);
+    expect(nf.mock.calls.at(-1)?.[0]).not.toHaveProperty('fileSummaries');
+    await port(
+      pipeline,
+      { AUTHRIM_LOG_ARCHIVE_FILE_SUMMARIES: 'off' },
+      { fileSummaries }
+    ).readNewestFirstPage(input);
+    expect(nf.mock.calls.at(-1)?.[0]).not.toHaveProperty('fileSummaries');
   });
 
   it('compares a seconds column with event_at in milliseconds', async () => {

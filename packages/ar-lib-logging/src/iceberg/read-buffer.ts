@@ -50,6 +50,7 @@ export function safeReadResolver(options: {
   concurrency?: number;
   filters: Map<string, ArchiveParquetFilter>;
 }) {
+  let deadline = options.deadline;
   let bytes = 0;
   let requests = 0;
   let files = 0;
@@ -63,8 +64,7 @@ export function safeReadResolver(options: {
   const maximumDecoded = Math.min(8 * 1024 * 1024, options.maxBytes);
   const check = () => {
     if (metadataFailure) throw metadataFailure;
-    if (Date.now() >= options.deadline)
-      throw new IcebergBudgetError('Archive read deadline exceeded');
+    if (Date.now() >= deadline) throw new IcebergBudgetError('Archive read deadline exceeded');
   };
   // Budgets are admitted and reserved synchronously (no await between the
   // check and the update), so concurrent callers can never each reuse the
@@ -293,6 +293,10 @@ export function safeReadResolver(options: {
   const parquetFiles = new Map<string, ReturnType<typeof openParquet>>();
   return {
     check,
+    /** Pushes the deadline back by time the read spent on optional work that is not part of it. */
+    extendDeadline: (ms: number): void => {
+      if (Number.isFinite(ms) && ms > 0) deadline += ms;
+    },
     reserveMetadata,
     /** Metadata allocation currently reserved (for planning passes that discard what they read). */
     metadataReserved: () => metadataDecodedBytes,
