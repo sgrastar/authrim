@@ -3,7 +3,11 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { downloadTarball } from '../core/source';
+import {
+  SOURCE_DOWNLOAD_IDLE_TIMEOUT_MS,
+  SOURCE_DOWNLOAD_TOTAL_TIMEOUT_MS,
+  downloadTarball,
+} from '../core/source';
 
 /** A real .tar.gz shaped like a GitHub archive: one root directory holding the files. */
 function archive(root: string, files: Record<string, string>): Buffer {
@@ -83,5 +87,86 @@ describe('downloadTarball extraction (tar)', () => {
       downloadTarball({ targetDir: target, repository: 'o/r', gitRef: 'main' })
     ).rejects.toThrow('Failed to download tarball');
     expect(existsSync(target)).toBe(false);
+  });
+  describe('body timeouts', () => {
+    beforeEach(() => {
+      // Only the timers: the extraction itself still needs real file I/O and immediates.
+      vi.useFakeTimers({
+        toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'],
+      });
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    /** Sends `first`, then `drip` one byte at a time every `dripMs`, and never ends. */
+    const slowBody = (first: Uint8Array, drip: Uint8Array = new Uint8Array(), dripMs = 0) => {
+      let timer: ReturnType<typeof setInterval> | undefined;
+      let sent = 0;
+      return new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(first);
+          if (drip.length > 0) {
+            timer = setInterval(() => {
+              if (sent < drip.length) controller.enqueue(drip.subarray(sent, ++sent));
+            }, dripMs);
+          }
+        },
+        cancel() {
+          clearInterval(timer);
+        },
+      });
+    };
+
+    const run = (body: ReadableStream<Uint8Array>) => {
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (url: string) =>
+          String(url).includes('/archive/')
+            ? new Response(body, { status: 200 })
+            : new Response('{}', { status: 404 })
+        )
+      );
+      const target = join(dir, 'source');
+      let settled = false;
+      const result = downloadTarball({ targetDir: target, repository: 'o/r', gitRef: 'main' });
+      result.then(
+        () => (settled = true),
+        () => (settled = true)
+      );
+      return { target, result, isSettled: () => settled };
+    };
+
+    /** Move the fake clock forward in steps, letting real I/O and immediates run in between. */
+    async function advanceUntilSettled(isSettled: () => boolean, maxMs: number) {
+      for (let elapsed = 0; elapsed < maxMs && !isSettled(); elapsed += 1000) {
+        await vi.advanceTimersByTimeAsync(1000);
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+    }
+
+    const archiveBytes = () => new Uint8Array(archive('authrim-main', { 'a.txt': 'hello' }));
+
+    it('aborts a download that stops sending data', async () => {
+      const bytes = archiveBytes();
+      // everything but the gzip trailer: the stream never completes
+      const { target, result, isSettled } = run(slowBody(bytes.subarray(0, bytes.length - 8)));
+      const assertion = expect(result).rejects.toThrow(/stalled/);
+      await advanceUntilSettled(isSettled, SOURCE_DOWNLOAD_IDLE_TIMEOUT_MS * 2);
+      await assertion;
+      expect(existsSync(target)).toBe(false);
+    });
+
+    it('aborts a download that keeps dripping past the total limit', async () => {
+      const bytes = archiveBytes();
+      // a valid archive, one byte every half idle period: it never goes idle, but never ends in time
+      const dripMs = SOURCE_DOWNLOAD_IDLE_TIMEOUT_MS / 2;
+      expect(bytes.length * dripMs).toBeGreaterThan(SOURCE_DOWNLOAD_TOTAL_TIMEOUT_MS);
+      const { target, result, isSettled } = run(slowBody(new Uint8Array(), bytes, dripMs));
+      const assertion = expect(result).rejects.toThrow(/maximum duration/);
+      await advanceUntilSettled(isSettled, SOURCE_DOWNLOAD_TOTAL_TIMEOUT_MS * 2);
+      await assertion;
+      expect(existsSync(target)).toBe(false);
+    });
   });
 });

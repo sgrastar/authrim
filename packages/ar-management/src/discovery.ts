@@ -408,22 +408,26 @@ async function readSettingsRecord(
   }
 }
 
-function normalizeDiscoveryMethods(raw: string | undefined): DiscoveryMethod[] {
-  if (!raw) return ['email_exact', 'tenant_code', 'tenant_slug'];
-
-  try {
-    const parsed = JSON.parse(raw) as unknown;
-    if (!Array.isArray(parsed)) {
-      return ['email_exact', 'tenant_code', 'tenant_slug'];
+/**
+ * The methods a stored `login-entry.discovery_methods` names; the catalog's default when it is
+ * unset or not a JSON list (the same list the Settings API shows as the inherited value).
+ */
+export function normalizeDiscoveryMethods(raw: string | undefined): DiscoveryMethod[] {
+  const list = (value: string): DiscoveryMethod[] | null => {
+    try {
+      const parsed = JSON.parse(value) as unknown;
+      if (!Array.isArray(parsed)) return null;
+      return parsed.filter(
+        (entry): entry is DiscoveryMethod =>
+          typeof entry === 'string' && DISCOVERY_METHODS.includes(entry)
+      );
+    } catch {
+      return null;
     }
-
-    return parsed.filter(
-      (value): value is DiscoveryMethod =>
-        typeof value === 'string' && DISCOVERY_METHODS.includes(value)
-    );
-  } catch {
-    return ['email_exact', 'tenant_code', 'tenant_slug'];
-  }
+  };
+  return (
+    (raw ? list(raw) : null) ?? list(LOGIN_ENTRY_DEFAULTS['login-entry.discovery_methods']) ?? []
+  );
 }
 
 /**
