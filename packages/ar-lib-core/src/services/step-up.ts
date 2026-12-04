@@ -678,24 +678,26 @@ export async function createStepUpOperationHash(operation: unknown): Promise<str
   return sha256Base64Url(JSON.stringify(operation));
 }
 
-function pendingActionKey(binding: StepUpOperationBinding): string {
-  const raw = [
-    binding.tenantId,
-    binding.actorId,
-    binding.subjectId,
-    binding.operationHash,
-    binding.idempotencyKey ?? '',
-  ].join(':');
-  return `step_up:pending:${sanitizeIdPart(binding.tenantId)}:${arrayBufferToBase64Url(
-    new TextEncoder().encode(raw)
-  ).slice(0, 160)}`;
+// The key must be injective in the whole binding: hashing the JSON-encoded tuple keeps every
+// field significant (no truncation, no delimiter ambiguity) at a fixed length.
+async function pendingActionKey(binding: StepUpOperationBinding): Promise<string> {
+  const digest = await sha256Base64Url(
+    JSON.stringify([
+      binding.tenantId,
+      binding.actorId,
+      binding.subjectId,
+      binding.operationHash,
+      binding.idempotencyKey ?? '',
+    ])
+  );
+  return `step_up:pending:${sanitizeIdPart(binding.tenantId)}:${digest}`;
 }
 
 async function getPendingActionId(
   env: Pick<Env, 'AUTHRIM_CONFIG'>,
   binding: StepUpOperationBinding
 ): Promise<string | null> {
-  return (await env.AUTHRIM_CONFIG?.get(pendingActionKey(binding)).catch(() => null)) ?? null;
+  return (await env.AUTHRIM_CONFIG?.get(await pendingActionKey(binding)).catch(() => null)) ?? null;
 }
 
 async function setPendingActionId(
@@ -704,7 +706,7 @@ async function setPendingActionId(
   actionId: string,
   ttlSeconds: number
 ): Promise<void> {
-  await env.AUTHRIM_CONFIG?.put(pendingActionKey(binding), actionId, {
+  await env.AUTHRIM_CONFIG?.put(await pendingActionKey(binding), actionId, {
     // The action itself carries the expiry the reader checks; KV only needs a TTL it accepts.
     expirationTtl: kvTtlSeconds(ttlSeconds),
   }).catch(() => {});
@@ -714,7 +716,7 @@ async function clearPendingActionId(
   env: Pick<Env, 'AUTHRIM_CONFIG'>,
   binding: StepUpOperationBinding
 ): Promise<void> {
-  await env.AUTHRIM_CONFIG?.delete(pendingActionKey(binding)).catch(() => {});
+  await env.AUTHRIM_CONFIG?.delete(await pendingActionKey(binding)).catch(() => {});
 }
 
 async function storeAction(
