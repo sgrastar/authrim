@@ -679,7 +679,7 @@ describe('evaluateClaimsForTarget', () => {
       });
     });
 
-    it('parses the phone country code (1 to 3 digits after +)', () => {
+    it('parses the phone country code by E.164 prefix, not by greedy digit count', () => {
       const code = (phone: string) =>
         (
           run(['::phone_country_code'], {
@@ -687,8 +687,15 @@ describe('evaluateClaimsForTarget', () => {
           }) as { claims: Record<string, unknown> }
         ).claims['::phone_country_code'];
       expect(code('+81 90 1234')).toBe('+81');
-      expect(code('  +123 4')).toBe('+123');
+      expect(code('  +353 1 234')).toBe('+353');
+      expect(code('+14155550100')).toBe('+1');
+      expect(code('+442071234567')).toBe('+44');
+      expect(code('+971 4 123')).toBe('+971');
+      expect(code('+420 2 123')).toBe('+420');
+      expect(code('+79001234567')).toBe('+7');
       expect(code('+7')).toBe('+7');
+      expect(code('+35')).toBe('');
+      expect(code('+0 12')).toBe('');
       expect(code('0811')).toBe('');
       expect(code('+')).toBe('');
       expect(code('x+81')).toBe('');
