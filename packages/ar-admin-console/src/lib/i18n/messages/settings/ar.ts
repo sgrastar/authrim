@@ -36,6 +36,74 @@ export const arSettings: Record<keyof typeof jaSettings, string> = {
 		'انقل صفحة البحث إلى العنوان المشترك',
 	'set.k.login-entry.redirect_tenant_discover_to_common_entry.desc':
 		'عند التفعيل: تنتقل صفحة البحث المفتوحة على عنوان المستأجر إلى عنوان تسجيل الدخول المشترك. لا أثر له عندما يكون المدخل «عنوان المستأجر فقط».',
+	'set.section.tenantFinding': 'إيجاد المستأجر',
+	'set.section.tenantFinding.desc':
+		'كيف يجد الزائر عند المدخل المشترك مستأجره، وما يحدث عند مرشّح واحد أو عدة مرشّحين. ينطبق على كل المستأجرين، ولا يستطيع تغييره إلا مسؤولو المنصة.',
+	'set.section.tenantFinding.advanced':
+		'عنوان تسجيل الدخول المشترك، تخطّي البحث عند مستأجر واحد، كيفية مطابقة البريد',
+	'set.section.discoveryScreen': 'صفحة البحث عن المستأجر',
+	'set.section.discoveryScreen.desc':
+		'ما تقوله صفحة البحث عن المستأجر عند المدخل المشترك وكيف تبدو. الحقول الفارغة تأخذ قيم صفحة تسجيل الدخول أو النص المضمَّن.',
+	'set.section.discoveryScreen.advanced': 'السطر فوق العنوان، وعنوان لسان المتصفح',
+	'set.k.login-entry.discovery_methods': 'طرق إيجاد المستأجر',
+	'set.k.login-entry.discovery_methods.desc':
+		'ما تعرضه صفحة البحث عن المستأجر. يلزم طريقة واحدة على الأقل.',
+	'set.k.login-entry.selection_policy': 'عند إيجاد مرشّحين',
+	'set.k.login-entry.selection_policy.desc':
+		'متى أعطى عنوان البريد الإلكتروني أو نحوه مرشّحين، هل يُتابَع فورًا أم يُترك الاختيار للزائر.',
+	'set.k.login-entry.selection_policy.auto_if_single': 'المتابعة عند وجود واحد',
+	'set.k.login-entry.selection_policy.always_select': 'ترك الاختيار دائمًا',
+	'set.k.login-entry.selection_policy.select_if_multiple': 'ترك الاختيار عند التعدد فقط',
+	'set.k.login-entry.selection_policy.manual_only': 'عدم التقرير تلقائيًا أبدًا (كتابة أو اختيار)',
+	'set.k.login-entry.allow_manual_tenant_entry': 'السماح للزوار بكتابة المستأجر',
+	'set.k.login-entry.allow_manual_tenant_entry.desc':
+		'عند التفعيل يستطيع الزائر الذي لم يُوجد مستأجره تلقائيًا كتابته والمتابعة.',
+	'set.k.login-entry.remember_last_tenant': 'تذكّر آخر مستأجر',
+	'set.k.login-entry.remember_last_tenant.desc':
+		'عند التفعيل يُتذكَّر آخر مستأجر حُدِّد في المتصفح ويُعرض أولًا في المرة التالية.',
+	'set.k.login-entry.redirect_default_login_to_discovery':
+		'إرسال عنوان تسجيل الدخول المشترك إلى البحث عن المستأجر',
+	'set.k.login-entry.redirect_default_login_to_discovery.desc':
+		'عند التفعيل يُرسَل من يفتح /login في المدخل المشترك إلى صفحة البحث عن المستأجر. عند الإيقاف يُعرض /login المشترك كما هو.',
+	'set.k.login-entry.skip_discovery_if_only_one_tenant': 'تخطّي البحث عند مستأجر واحد',
+	'set.k.login-entry.skip_discovery_if_only_one_tenant.desc':
+		'عند التفعيل، وبوجود مستأجر نشط واحد بالضبط، تُتخطّى صفحة البحث المشتركة وتُفتح صفحة تسجيل دخول ذلك المستأجر.',
+	'set.k.login-entry.email_resolution_policy': 'كيفية مطابقة البريد',
+	'set.k.login-entry.email_resolution_policy.desc':
+		'كيف يُوجد المستأجر من عنوان البريد الإلكتروني. ينطبق فقط ما دامت طريقة البريد مفعَّلة.',
+	'set.k.login-entry.email_resolution_policy.exact_email_only':
+		'عنوان البريد الإلكتروني المطابق تمامًا فقط',
+	'set.k.login-entry.email_resolution_policy.disabled': 'غير مستخدم',
+	'set.k.login-entry.override_enabled': 'تجاوز المستأجر مفعَّل',
+	'set.k.login-entry.override_enabled.desc':
+		'عند ضبطه على مستأجر يستخدم عنوانه الخاص قيم المستأجر بدل سلوك المدخل المشترك. لا معنى له على المنصة.',
+	'set.k.tenant-discovery-ui.override_enabled': 'تجاوز صفحة المستأجر مفعَّل',
+	'set.k.tenant-discovery-ui.override_enabled.desc':
+		'عند ضبطه على مستأجر تستخدم صفحة البحث المعروضة له نصّه ومظهره. لا معنى له على المنصة.',
+	'set.k.tenant-discovery-ui.inherit_from_login_ui': 'أخذ مظهر صفحة تسجيل الدخول',
+	'set.k.tenant-discovery-ui.inherit_from_login_ui.desc':
+		'عند التفعيل تملأ صفحة إيجاد المستأجر المفتوحة على عنوان المستأجر الخاص الحقول الفارغة من صفحة تسجيل دخول ذلك المستأجر (السمة، اسم العلامة، الشعار). ليس للمدخل المشترك إعدادات صفحة تسجيل دخول، فتحصل الحقول الفارغة هناك على المظهر المضمَّن.',
+	'set.k.tenant-discovery-ui.theme': 'السمة',
+	'set.k.tenant-discovery-ui.theme.desc': 'ألوان صفحة البحث عن المستأجر. فارغ: موروث أو الافتراضي.',
+	'set.k.tenant-discovery-ui.theme.': 'موروث / افتراضي',
+	'set.k.tenant-discovery-ui.theme.light': 'فاتح',
+	'set.k.tenant-discovery-ui.theme.dark': 'داكن',
+	'set.k.tenant-discovery-ui.theme.auto': 'اتباع الجهاز',
+	'set.k.tenant-discovery-ui.brand_name': 'اسم العلامة',
+	'set.k.tenant-discovery-ui.brand_name.desc': 'اسم الخدمة أو العلامة المعروض على الصفحة.',
+	'set.k.tenant-discovery-ui.logo_url': 'عنوان URL للشعار',
+	'set.k.tenant-discovery-ui.logo_url.desc': 'عنوان صورة الشعار المعروضة على الصفحة (https).',
+	'set.k.tenant-discovery-ui.page_title': 'عنوان لسان المتصفح',
+	'set.k.tenant-discovery-ui.page_title.desc': 'العنوان المعروض في لسان المتصفح وسجلّه.',
+	'set.k.tenant-discovery-ui.kicker_text': 'السطر فوق العنوان',
+	'set.k.tenant-discovery-ui.kicker_text.desc': 'سطر قصير بخط صغير فوق العنوان.',
+	'set.k.tenant-discovery-ui.title_text': 'العنوان',
+	'set.k.tenant-discovery-ui.title_text.desc': 'العنوان الرئيسي لصفحة البحث عن المستأجر.',
+	'set.k.tenant-discovery-ui.subtitle_text': 'النص المساعد',
+	'set.k.tenant-discovery-ui.subtitle_text.desc': 'الشرح الوارد تحت العنوان.',
+	'settings.notice.discoveryManualOnly.title': 'لا طريقة لكتابة مستأجر أو اختياره',
+	'settings.notice.discoveryManualOnly.body':
+		'«عدم التقرير تلقائيًا أبدًا» لا يختار مستأجرًا من عنوان البريد الإلكتروني. فعّل رمز المستأجر أو اسمه المختصر أو القائمة، وإلا لم يصل أحد إلى مستأجره.',
 	'set.section.adminSignIn': 'تسجيل دخول المسؤولين',
 	'set.section.adminSignIn.desc':
 		'المدة التي يبقى فيها مسؤولو هذا المستأجر مسجّلين، والتحققات المطلوبة قبل أي عملية.',
