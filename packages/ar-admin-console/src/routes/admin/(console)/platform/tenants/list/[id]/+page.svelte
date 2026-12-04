@@ -30,7 +30,10 @@
 			{access}
 			listHref={BASE}
 			onopen={(next) => void goto(`${BASE}/${encodeURIComponent(next)}`)}
-			ondeleted={() => void goto(BASE)}
+			ondeleted={(deleted) => {
+				tenantScope.deleting(deleted);
+				void goto(BASE);
+			}}
 			onchanged={() => void tenantScope.reload()}
 		/>
 	{/key}
