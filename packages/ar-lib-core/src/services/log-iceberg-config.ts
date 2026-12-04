@@ -15,6 +15,8 @@ export interface LogIcebergSettingsEnv {
   AUTHRIM_LOG_ARCHIVE_ROW_FILTERS?: string;
   /** 'off' stops caching per-file summaries for newest-first cursor pages. */
   AUTHRIM_LOG_ARCHIVE_FILE_SUMMARIES?: string;
+  /** 'off' stops skipping files whose dictionary pages prove no row matches an equality filter. */
+  AUTHRIM_LOG_ARCHIVE_DICTIONARY_SKIP?: string;
   ISSUER_URL?: string;
   AUTHRIM_LOG_ARCHIVE_MODE?: string;
   AUTHRIM_LOG_ARCHIVE_STORAGE_GENERATION?: string;
