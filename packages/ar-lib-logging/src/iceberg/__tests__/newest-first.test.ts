@@ -1,4 +1,30 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { DictionaryBudgetExhausted, dictionaryExcludesFile } from '../dictionary-skip.js';
+import { inspectLogArchiveTable } from '../physical-schema.js';
+
+const dictionaryFault = vi.hoisted(() => ({
+  fail: false,
+  hang: false,
+  lateFail: false,
+  calls: 0,
+}));
+vi.mock('../dictionary-skip.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../dictionary-skip.js')>();
+  return {
+    ...actual,
+    dictionaryExcludesFile: (options: Parameters<typeof actual.dictionaryExcludesFile>[0]) => {
+      dictionaryFault.calls++;
+      if (dictionaryFault.hang) return new Promise<boolean>(() => undefined);
+      if (dictionaryFault.lateFail)
+        return new Promise<boolean>((_, reject) =>
+          setTimeout(() => reject(new Error('late failure')), 2100)
+        );
+      return dictionaryFault.fail
+        ? Promise.reject(new Error('dictionary read failed'))
+        : actual.dictionaryExcludesFile(options);
+    },
+  };
+});
 import { safeReadResolver } from '../read-buffer.js';
 import {
   collectNewestFirstFiles,
@@ -166,7 +192,10 @@ async function readWholeFile(
 
 describe('collectNewestFirstFiles on a Pipeline table', () => {
   afterEach(() => vi.useRealTimers());
-  async function build(extra: (id: string) => Record<string, string | null> = () => ({})) {
+  async function build(
+    extra: (id: string) => Record<string, string | null> = () => ({}),
+    rowsPerBatch = 1
+  ) {
     vi.useFakeTimers({ toFake: ['Date'] });
     const catalog = new MemoryCatalog();
     catalog.metadata = pipelineMetadata(true);
@@ -191,7 +220,14 @@ describe('collectNewestFirstFiles on a Pipeline table', () => {
       await writer.appendBatch({
         batchId: id,
         fence: 'fence-1',
-        records: [record({ event_id: id, event_at: at, ingested_at: ingested, ...extra(id) })],
+        records: Array.from({ length: rowsPerBatch }, (_, k) =>
+          record({
+            event_id: k === 0 ? id : `${id}.${k}`,
+            event_at: at,
+            ingested_at: ingested,
+            ...extra(id),
+          })
+        ),
       });
     }
     const table = await catalog.loadTable();
@@ -567,6 +603,304 @@ describe('collectNewestFirstFiles on a Pipeline table', () => {
       expect(await collect(undefined, limit)).toEqual(['new', 'late', 'mid', 'old']);
     }
   });
+  describe('dictionary skip', () => {
+    const rowsOf = (id: string) => ({
+      subject_id: ['old', 'late'].includes(id) ? 'a' : 'b',
+      action: id === 'late' ? 'revoke' : 'signin',
+    });
+    const scopeOf = (f: Awaited<ReturnType<typeof build>>) => ({
+      table: f.table,
+      // The production store reads ranges; the in-memory one needs the same two methods.
+      store: {
+        read: f.store.read.bind(f.store),
+        putImmutable: f.store.putImmutable.bind(f.store),
+        size: async (path: string) => f.store.objects.get(path)?.bytes.byteLength ?? 0,
+        readRange: async (path: string, offset: number, length: number) => {
+          const bytes = f.store.objects.get(path)?.bytes;
+          if (!bytes) throw new Error('missing');
+          return bytes.slice(offset, offset + length);
+        },
+      },
+      tenantKey: 'tenant-test',
+      sourceDataset: 'core.event_log',
+      nowMs: 1_793_000_100_000,
+      skewMs: SKEW,
+      concurrency: 1,
+    });
+    async function pages(
+      f: Awaited<ReturnType<typeof build>>,
+      equals: Record<string, string[]>,
+      dictionarySkip: boolean,
+      limit = 100
+    ) {
+      const seen: string[] = [];
+      const total = { skipped: 0, dictionarySkipped: 0, fallbacks: 0, read: 0 };
+      let after: { at: number; id: string } | undefined;
+      let snapshotId: string | undefined;
+      for (let guard = 0; guard < 60; guard++) {
+        const page = await readSnapshotNewestFirst({
+          ...scopeOf(f),
+          equals,
+          ...(dictionarySkip ? { dictionarySkip, dictionaryMinFileBytes: 0 } : {}),
+          limit,
+          after,
+          snapshotId,
+        });
+        snapshotId = page.snapshotId ?? undefined;
+        seen.push(...page.records.map((r) => r.event_id));
+        total.skipped += page.filesSkipped;
+        total.dictionarySkipped += page.filesDictionarySkipped;
+        total.fallbacks += page.dictionaryFallbacks;
+        total.read += page.filesRead;
+        if (!page.hasMore) break;
+        const last = page.records[page.records.length - 1];
+        after = { at: last.event_at, id: last.event_id };
+      }
+      return { seen, ...total };
+    }
+    it('skips files whose dictionaries lack the value and returns the same rows', async () => {
+      const f = await build(rowsOf, 12);
+      for (const equals of [
+        { action: ['revoke'] },
+        { subject_id: ['a'] },
+        { subject_id: ['b'], action: ['signin'] },
+        { subject_id: ['a'], action: ['signin'] },
+        { action: ['revoke', 'signin'] },
+      ])
+        for (const limit of [1, 5, 100]) {
+          const off = await pages(f, equals, false, limit);
+          const on = await pages(f, equals, true, limit);
+          expect(on.seen).toEqual(off.seen);
+          expect(off.dictionarySkipped).toBe(0);
+        }
+      const revoke = await pages(f, { action: ['revoke'] }, true);
+      expect(revoke.seen.every((id) => id.startsWith('late'))).toBe(true);
+      expect(revoke.seen).toHaveLength(12);
+      // The three files holding only 'signin' are never read.
+      expect(revoke.dictionarySkipped).toBe(3);
+      expect(revoke.read).toBe(1);
+    });
+    it('never loses a row whose value is in a dictionary', async () => {
+      const f = await build(rowsOf, 12);
+      const on = await pages(f, { subject_id: ['a'] }, true);
+      expect(on.seen.filter((id) => !/^(late|old)/.test(id))).toEqual([]);
+      expect(on.seen).toHaveLength(24);
+      expect(on.dictionarySkipped).toBe(2);
+    });
+    it('skips every file when no dictionary holds the value', async () => {
+      const f = await build(rowsOf, 12);
+      const on = await pages(f, { action: ['none'] }, true);
+      expect(on.seen).toEqual([]);
+      expect(on.dictionarySkipped).toBe(4);
+      expect(on.read).toBe(0);
+    });
+    it('reads files that carry no dictionary page exactly as before', async () => {
+      // One-row files are written PLAIN: there is nothing to prove, so nothing is skipped.
+      const f = await build(rowsOf);
+      const off = await pages(f, { action: ['revoke'] }, false);
+      const on = await pages(f, { action: ['revoke'] }, true);
+      expect(on.seen).toEqual(off.seen);
+      expect(on.seen).toEqual(['late']);
+      expect(on.dictionarySkipped).toBe(0);
+      expect(on.fallbacks).toBe(0);
+    });
+    it('leaves files at or below the whole-object threshold alone by default', async () => {
+      const f = await build(rowsOf, 12);
+      const page = await readSnapshotNewestFirst({
+        ...scopeOf(f),
+        equals: { action: ['none'] },
+        dictionarySkip: true,
+        limit: 100,
+      });
+      expect(page.filesDictionarySkipped).toBe(0);
+      expect(page.filesRead).toBe(4);
+      expect(page.records).toEqual([]);
+    });
+    it('reads on when the dictionary answer is late, and counts it as a fallback', async () => {
+      const f = await build(rowsOf, 12);
+      dictionaryFault.hang = true;
+      vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+      try {
+        const run = pages(f, { action: ['revoke'] }, true);
+        await vi.advanceTimersByTimeAsync(5000);
+        const on = await run;
+        expect(on.seen).toHaveLength(12);
+        expect(on.dictionarySkipped).toBe(0);
+        expect(on.fallbacks).toBeGreaterThan(0);
+      } finally {
+        dictionaryFault.hang = false;
+        vi.useRealTimers();
+      }
+    });
+    it('counts a late failure once and decides a cached summary before any dictionary I/O', async () => {
+      const f = await build(rowsOf, 12);
+      dictionaryFault.lateFail = true;
+      vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+      try {
+        const run = pages(f, { action: ['revoke'] }, true);
+        await vi.advanceTimersByTimeAsync(6000);
+        const on = await run;
+        expect(on.seen).toHaveLength(12);
+        expect(on.fallbacks).toBe(1);
+      } finally {
+        dictionaryFault.lateFail = false;
+        vi.useRealTimers();
+      }
+      const calls = dictionaryFault.calls;
+      const farFuture = f.base + 10 * DAY;
+      const summaries: FileSummaryStore = {
+        get: async (keys) => new Map(keys.map((key) => [key, { minEventAt: farFuture, rows: 1 }])),
+        put: async () => undefined,
+      };
+      const page = await readSnapshotNewestFirst({
+        ...scopeOf(f),
+        equals: { action: ['none'] },
+        dictionarySkip: true,
+        dictionaryMinFileBytes: 0,
+        fileSummaries: summaries,
+        after: { at: f.base, id: 'z' },
+        limit: 10,
+      });
+      expect(page.filesSkipped).toBe(4);
+      expect(page.filesDictionarySkipped).toBe(0);
+      expect(dictionaryFault.calls).toBe(calls);
+    });
+    it('does not check files when the store has no range reads', async () => {
+      const f = await build(rowsOf, 12);
+      const plain = {
+        read: f.store.read.bind(f.store),
+        putImmutable: f.store.putImmutable.bind(f.store),
+      };
+      const calls = dictionaryFault.calls;
+      const page = await readSnapshotNewestFirst({
+        ...scopeOf(f),
+        store: plain,
+        equals: { action: ['revoke'] },
+        dictionarySkip: true,
+        dictionaryMinFileBytes: 0,
+        limit: 100,
+      });
+      expect(page.records).toHaveLength(12);
+      expect(page.filesDictionarySkipped).toBe(0);
+      expect(dictionaryFault.calls).toBe(calls);
+    });
+    it('proves nothing from statistics that do not show a dictionary-coded data page', async () => {
+      const f = await build(rowsOf, 12);
+      const path = [...f.store.objects.keys()].find((key) => key.endsWith('.parquet')) as string;
+      const file = await f
+        .resolver()
+        .openParquet(path, f.store.objects.get(path)?.bytes.byteLength);
+      const profile = inspectLogArchiveTable(f.table.metadata);
+      const withStats = (
+        change: (stats: { page_type: string; encoding: string }[]) => unknown
+      ) => ({
+        ...file,
+        metadata: {
+          ...file.metadata,
+          row_groups: file.metadata.row_groups.map((group) => ({
+            ...group,
+            columns: group.columns.map((column) => ({
+              ...column,
+              meta_data: column.meta_data && {
+                ...column.meta_data,
+                encoding_stats: change(column.meta_data.encoding_stats ?? []),
+              },
+            })),
+          })),
+        },
+      });
+      const prove = (candidate: typeof file) =>
+        dictionaryExcludesFile({
+          file: candidate,
+          profile,
+          equals: { action: ['none'] },
+          budget: { bytesLeft: 1 << 20, filesLeft: 4 },
+        });
+      await expect(prove(file)).resolves.toBe(true);
+      // Only the dictionary page listed: a PLAIN data page could hold any value.
+      await expect(
+        prove(
+          withStats((stats) =>
+            stats.filter((item) => item.page_type === 'DICTIONARY_PAGE')
+          ) as never
+        )
+      ).resolves.toBe(false);
+      // A PLAIN data page next to the dictionary-coded ones.
+      await expect(
+        prove(
+          withStats((stats) => [
+            ...stats,
+            { page_type: 'DATA_PAGE_V2', encoding: 'PLAIN', count: 1 },
+          ]) as never
+        )
+      ).resolves.toBe(false);
+      await expect(prove(withStats(() => undefined) as never)).resolves.toBe(false);
+    });
+    it('opens no file for an empty equality filter', async () => {
+      const f = await build(rowsOf, 12);
+      const calls = dictionaryFault.calls;
+      const page = await readSnapshotNewestFirst({
+        ...scopeOf(f),
+        equals: {},
+        dictionarySkip: true,
+        dictionaryMinFileBytes: 0,
+        limit: 100,
+      });
+      expect(page.records).toHaveLength(48);
+      expect(page.filesDictionarySkipped).toBe(0);
+      expect(page.dictionaryFallbacks).toBe(0);
+      expect(dictionaryFault.calls).toBe(calls);
+    });
+    it('does nothing without an equality filter or without the option', async () => {
+      const f = await build(rowsOf, 12);
+      const page = await readSnapshotNewestFirst({
+        ...scopeOf(f),
+        dictionarySkip: true,
+        limit: 10,
+      });
+      expect(page.filesDictionarySkipped).toBe(0);
+      expect(page.records).toHaveLength(10);
+      const off = await pages(f, { action: ['none'] }, false);
+      expect(off.dictionarySkipped).toBe(0);
+    });
+    it('falls back to a normal read when a dictionary check fails', async () => {
+      const f = await build(rowsOf, 12);
+      dictionaryFault.fail = true;
+      try {
+        const on = await pages(f, { action: ['revoke'] }, true);
+        expect(on.seen).toHaveLength(12);
+        expect(on.dictionarySkipped).toBe(0);
+        expect(on.fallbacks).toBeGreaterThan(0);
+      } finally {
+        dictionaryFault.fail = false;
+      }
+    });
+    it('stops spending once the dictionary allowance is gone', async () => {
+      const f = await build(rowsOf, 12);
+      const path = [...f.store.objects.keys()].find((key) => key.endsWith('.parquet')) as string;
+      const resolver = f.resolver();
+      const file = await resolver.openParquet(path, f.store.objects.get(path)?.bytes.byteLength);
+      const profile = inspectLogArchiveTable(f.table.metadata);
+      // Enough for the proof when it is needed, never for a second dictionary.
+      await expect(
+        dictionaryExcludesFile({
+          file,
+          profile,
+          equals: { action: ['none'] },
+          budget: { bytesLeft: 0, filesLeft: 4 },
+        })
+      ).rejects.toBeInstanceOf(DictionaryBudgetExhausted);
+      const budget = { bytesLeft: 1 << 20, filesLeft: 4 };
+      await expect(
+        dictionaryExcludesFile({ file, profile, equals: { action: ['none'] }, budget })
+      ).resolves.toBe(true);
+      expect(budget.bytesLeft).toBeLessThan(1 << 20);
+      await expect(
+        dictionaryExcludesFile({ file, profile, equals: { action: [rowsOf('x').action] }, budget })
+      ).resolves.toBe(false);
+    });
+  });
+
   it('readSnapshotNewestFirst refuses to run out of file budget with a short page', async () => {
     const { table, store } = await build();
     await expect(
