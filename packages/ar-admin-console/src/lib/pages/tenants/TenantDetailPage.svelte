@@ -57,7 +57,8 @@
 		/** Opens another tenant (the copy just made). */
 		onopen: (tenantId: string) => void;
 		/** After the tenant was deleted. */
-		ondeleted: () => void;
+		/** After the API accepted the deletion of the tenant with this ID. */
+		ondeleted: (id: string) => void;
 		/** After a tenant was copied or deleted (the console's tenant switcher reloads its list). */
 		onchanged?: () => void;
 	}
@@ -189,11 +190,13 @@
 	// ---- delete
 	async function remove() {
 		if (!tenant) return;
+		const { id, name } = tenant;
 		try {
-			await client.remove(tenant.id);
-			toast.success(t('tn.toast.deleted', { name: tenant.name }));
+			await client.remove(id);
+			toast.success(t('tn.toast.deleted', { name }));
+			// The deletion first, so the read that follows is the one after it.
+			ondeleted(id);
 			onchanged?.();
-			ondeleted();
 		} catch (failure) {
 			toast.error([t(tenantErrorKey(failure)), tenantErrorDetail(failure)].join(' ').trim());
 		}

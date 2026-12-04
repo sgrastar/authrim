@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { Hono } from 'hono';
 import type { Env } from '@authrim/ar-lib-core';
-import { TenantDatabaseResolverError } from '@authrim/ar-lib-core';
+import { LOGIN_ENTRY_DEFAULTS, TenantDatabaseResolverError } from '@authrim/ar-lib-core';
 
 const mocked = vi.hoisted(() => {
   const state = {
@@ -191,6 +191,7 @@ import {
   postDiscoveryGrantHandler,
   postDiscoveryGrantVerifyHandler,
   postDiscoveryHandler,
+  normalizeDiscoveryMethods,
 } from '../discovery';
 
 function createMockKV(data: Record<string, string> = {}): KVNamespace {
@@ -1682,5 +1683,25 @@ describe('discovery API', () => {
     expect((await verify('https://login.acme.example.com/login?lang%3Dja&x=1')).status).toBe(400);
     // Any other change of the address is still refused.
     expect((await verify('https://login.acme.example.com/login?x=1')).status).toBe(400);
+  });
+});
+
+describe('the default discovery methods', () => {
+  it('are the catalog default, so the inherited value the Settings API shows is what runs', () => {
+    const catalog = JSON.parse(LOGIN_ENTRY_DEFAULTS['login-entry.discovery_methods']) as string[];
+    expect(normalizeDiscoveryMethods(undefined)).toEqual(catalog);
+    expect(normalizeDiscoveryMethods('')).toEqual(catalog);
+    expect(normalizeDiscoveryMethods('not json')).toEqual(catalog);
+    expect(normalizeDiscoveryMethods('{"a":1}')).toEqual(catalog);
+    // The chooser is not on by default.
+    expect(catalog).not.toContain('wayf');
+  });
+
+  it('keep what a stored list names, dropping names that are not methods', () => {
+    expect(normalizeDiscoveryMethods('["wayf","bogus","email_exact"]')).toEqual([
+      'wayf',
+      'email_exact',
+    ]);
+    expect(normalizeDiscoveryMethods('[]')).toEqual([]);
   });
 });

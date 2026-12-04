@@ -2,9 +2,11 @@
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import { i18n } from '#lib/i18n/i18n.svelte.js';
+	import { tenantsAccess } from '#lib/access/access.js';
 	import { adminAccess } from '#lib/access/admin-access.svelte.js';
 	import { persona } from '#lib/access/personas.js';
 	import AppShell from '#lib/shell/AppShell.svelte';
+	import { TENANT_LIST_PATH } from '#lib/shell/scope-options.js';
 	import { isStandalonePath, resolveNavPath } from '#lib/shell/nav.js';
 	import PlaceholderPage from '#lib/shell/PlaceholderPage.svelte';
 	import StepUpDialog from '#lib/shell/StepUpDialog.svelte';
@@ -123,6 +125,7 @@
 		{location}
 		path={page.url.pathname}
 		scopes={mockScopes}
+		tenantListHref={tenantsAccess(adminAccess.current).read ? TENANT_LIST_PATH : undefined}
 		{currentScopeId}
 		onscope={selectScope}
 		account={mockAccount}
