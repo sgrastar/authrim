@@ -13,6 +13,8 @@ export interface LogIcebergSettingsEnv {
   AUTHRIM_LOG_ARCHIVE_NEWEST_FIRST?: string;
   /** 'off' ignores equality filters pushed to the archive reader (every row is decoded). */
   AUTHRIM_LOG_ARCHIVE_ROW_FILTERS?: string;
+  /** 'off' stops caching per-file summaries for newest-first cursor pages. */
+  AUTHRIM_LOG_ARCHIVE_FILE_SUMMARIES?: string;
   ISSUER_URL?: string;
   AUTHRIM_LOG_ARCHIVE_MODE?: string;
   AUTHRIM_LOG_ARCHIVE_STORAGE_GENERATION?: string;
