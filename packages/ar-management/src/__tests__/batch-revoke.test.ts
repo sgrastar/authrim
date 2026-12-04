@@ -433,4 +433,25 @@ describe('Batch Revocation Handler', () => {
     expect(json.results?.[0].status).toBe('failed');
     expect(json.summary).toMatchObject({ total: 1, revoked: 0, invalid: 0, failed: 1 });
   });
+
+  it('treats a payload that parses to JSON null as an invalid token, not a failure', async () => {
+    const { parseToken } = await import('@authrim/ar-lib-core');
+    (parseToken as Mock).mockReturnValueOnce(null);
+    const res = await app.request(
+      '/revoke/batch',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Basic ' + btoa('test-client-id:test-secret'),
+        },
+        body: JSON.stringify({ tokens: [{ token: 'eyJhbGciOiJSUzI1NiJ9.bnVsbA.x' }] }),
+      },
+      mockEnv
+    );
+    expect(res.status).toBe(200);
+    const json = await res.json<BatchRevokeResponse>();
+    expect(json.results?.[0].status).toBe('invalid');
+    expect(json.summary).toMatchObject({ invalid: 1, failed: 0 });
+  });
 });

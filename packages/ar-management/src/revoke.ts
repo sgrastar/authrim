@@ -707,6 +707,10 @@ export async function batchRevokeHandler(c: Context<{ Bindings: Env }>) {
         } catch {
           return { token_hint: tokenHint, status: 'invalid' };
         }
+        // A payload that parses to something other than an object (e.g. JSON null) is not a token
+        if (typeof tokenPayload !== 'object' || tokenPayload === null) {
+          return { token_hint: tokenHint, status: 'invalid' };
+        }
         const jti = tokenPayload.jti as string;
         const tokenClientId = tokenPayload.client_id as string;
         const version = typeof tokenPayload.rtv === 'number' ? tokenPayload.rtv : 1;
@@ -775,7 +779,8 @@ export async function batchRevokeHandler(c: Context<{ Bindings: Env }>) {
             false
           );
           if (!batchAccount.ok && batchAccount.reason === 'unavailable') {
-            return { token_hint: tokenHint, status: 'invalid' };
+            // Same condition the single /revoke answers with 503: retryable, not an invalid token
+            return { token_hint: tokenHint, status: 'failed' };
           }
           const userId = batchAccount.ok
             ? batchAccount.userId
@@ -839,6 +844,7 @@ export async function batchRevokeHandler(c: Context<{ Bindings: Env }>) {
       total: body.tokens.length,
       revoked: revokedCount,
       invalid: invalidCount,
+      failed: failedCount,
     } satisfies BatchRevokeEventData,
   }).catch((err: unknown) => {
     log.error(

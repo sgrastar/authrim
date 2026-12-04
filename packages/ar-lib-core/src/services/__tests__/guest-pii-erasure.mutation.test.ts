@@ -177,10 +177,9 @@ describe('Postgres physical profile', () => {
 
   it('accepts every bookkeeping table that may coexist with the profile', async () => {
     for (const extra of ALLOWED_EXTRA_TABLES) {
-      const present = [...PG_TABLES, extra];
       await expect(
         pgTables((c) => {
-          c.tables = present;
+          c.tables.push(extra);
         }),
         extra
       ).resolves.toEqual(PG_TABLES);
@@ -322,11 +321,16 @@ describe('integer and id validation', () => {
     const f = await fixture();
     const adapter = {
       ...f.adapter,
-      queryOne: async () => ({ revision }),
+      queryOne: async (sql: string, ...rest: unknown[]) =>
+        sql.includes('guest_pii_mutation_epoch')
+          ? { revision }
+          : (f.adapter as any).queryOne(sql, ...rest),
     } as unknown as DatabaseAdapter;
-    const port = createGuestPiiErasurePort(adapter, f.receipt.piiPin);
-    await expect(port.tables()).resolves.toBeDefined();
-    expect(expected).toBe(Number(revision));
+    const page = await listGuestPiiDeletionMarkers(adapter, {
+      tenantId: f.receipt.tenantId,
+      authorize: async () => undefined,
+    });
+    expect(page.epochRevision).toBe(expected);
   });
 
   it.each(['01', '1a', ' 1', '1.5', '-1', '', 'x1', '1 ', -1, 1.5, Number.NaN, null, undefined])(
