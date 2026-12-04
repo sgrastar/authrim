@@ -22,6 +22,7 @@ export interface NewestFirstFile {
   manifest: number;
   entry: number;
   path: string;
+  fileSize: number;
   recordCount: number;
   /** Ingest day (days since epoch) from the DAY partition; null when the spec has none. */
   partitionDay: number | null;
@@ -135,6 +136,7 @@ export async function collectNewestFirstFiles(
             manifest: manifestIndex,
             entry: entryIndex,
             path: data.file_path,
+            fileSize: Number(data.file_size_in_bytes),
             recordCount: count,
             partitionDay: dayName === null ? null : partitionDayOf(data.partition?.[dayName]),
             committedAtMs: owner == null ? null : (committedAt.get(String(owner)) ?? null),

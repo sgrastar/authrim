@@ -5,6 +5,7 @@ export * from './catalog.js';
 export * from './object-store.js';
 export * from './writer.js';
 export * from './reader.js';
+export type { FileSummary, FileSummaryStore } from './file-summary.js';
 export * from './lifecycle.js';
 
 export * from './physical-schema.js';
