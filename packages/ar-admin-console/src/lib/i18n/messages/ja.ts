@@ -26,6 +26,7 @@ import { jaIpAllowlist } from './ip-allowlist/ja';
 import { jaAccountPages } from './account-pages/ja';
 import { jaMachineAccess } from './machine-access/ja';
 import { jaTenants } from './tenants/ja';
+import { jaTenantDiscovery } from './tenant-discovery/ja';
 import { jaAuthMethods } from './auth-methods/ja';
 import { jaSessionProfiles } from './session-profiles/ja';
 import { jaProfileLayer } from './profile-layer/ja';
@@ -79,6 +80,7 @@ export const ja = {
 	...jaAccountPages,
 	...jaMachineAccess,
 	...jaTenants,
+	...jaTenantDiscovery,
 	...jaAuthMethods,
 	...jaSessionProfiles,
 	...jaProfileLayer,

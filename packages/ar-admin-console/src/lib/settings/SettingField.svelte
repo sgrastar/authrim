@@ -15,6 +15,7 @@
 	import ClaimListField from './ClaimListField.svelte';
 	import { RBAC_CLAIMS } from './claim-list';
 	import SignInMethodsField from './SignInMethodsField.svelte';
+	import DiscoveryMethodsField from './DiscoveryMethodsField.svelte';
 	import JsonSettingField from './JsonSettingField.svelte';
 	import { formatSetting } from './setting-format';
 	import { settingText } from './setting-text';
@@ -46,11 +47,22 @@
 		level: 'platform' | 'tenant' | 'client';
 		/** Why the API refused the value last saved. */
 		error?: string;
+		/** The value on screen of another setting of the page (a field that checks several). */
+		peek?: (key: string) => unknown;
 		/** Allow decimals in a number. */
 		decimal?: boolean;
 	}
 
-	let { key, meta, entry = $bindable(), fallback, level, error, decimal = false }: Props = $props();
+	let {
+		key,
+		meta,
+		entry = $bindable(),
+		fallback,
+		level,
+		error,
+		decimal = false,
+		peek
+	}: Props = $props();
 
 	const field = $derived(fieldOf(key));
 	const text = $derived(settingText(key));
@@ -178,6 +190,15 @@
 						{changed}
 						disabled={inherited}
 						value={entry.v}
+						onvalue={(next) => (entry.v = next)}
+					/>
+				{:else if key === 'login-entry.discovery_methods'}
+					<DiscoveryMethodsField
+						{changed}
+						disabled={inherited}
+						value={entry.v}
+						emailResolutionPolicy={peek?.('login-entry.email_resolution_policy')}
+						selectionPolicy={peek?.('login-entry.selection_policy')}
 						onvalue={(next) => (entry.v = next)}
 					/>
 				{:else if key === 'security.admin_sign_in_methods'}
