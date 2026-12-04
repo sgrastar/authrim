@@ -53,6 +53,8 @@ export interface PreviewContext {
 	 */
 	nakedDomainTenantId: string | null;
 	tenants: readonly PreviewTenant[];
+	/** The tenant list was read; false when that read failed (then none is known). */
+	tenantsKnown: boolean;
 	domains: readonly PreviewDomain[];
 	/** The custom domains were read; false when that read failed (then none is known). */
 	domainsKnown: boolean;

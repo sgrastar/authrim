@@ -35,7 +35,17 @@
 	play={async ({ canvasElement }) => {
 		const canvas = within(canvasElement);
 		await canvas.findByText(t('td.order.title'));
+		// Each step shows what the environment has for it: the base domain, the tenants'
+		// addresses and the active custom domains, with where it is set.
 		await canvas.findByText(BASE);
+		await canvas.findByText(`acme.${BASE}`);
+		await canvas.findByText('login.acme.example');
+		await expect(canvas.getByText(t('td.order.where.deploymentOrSetting'))).toBeInTheDocument();
+		await expect(canvas.getByText(t('td.order.where.deployment'))).toBeInTheDocument();
+		await expect(canvas.getByRole('link', { name: t('td.order.where.domains') })).toHaveAttribute(
+			'href',
+			'/admin/platform/tenants/list'
+		);
 		await waitFor(() =>
 			expect(canvas.getByText(t('set.section.tenantFinding'))).toBeInTheDocument()
 		);

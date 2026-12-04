@@ -58,6 +58,7 @@
 		adminHosts: [],
 		nakedDomainTenantId: null,
 		tenants: [],
+		tenantsKnown: false,
 		domains: [],
 		domainsKnown: false
 	};
@@ -85,6 +86,7 @@
 		if (tenantList.status === 'fulfilled') {
 			singleTenant = tenantList.value.singleTenantMode;
 			next.singleTenant = singleTenant;
+			next.tenantsKnown = true;
 			next.tenants = tenantList.value.tenants.map((tenant) => ({
 				id: tenant.id,
 				name: tenant.name,
@@ -153,8 +155,13 @@
 					? base
 					: `${primary}.${base}`
 				: null;
+			// isReservedUiHost exempts the primary issuer from the login-host check, and the bare
+			// base domain (naked issuer) from both checks; an admin host on the primary tenant's
+			// subdomain stays reserved.
 			next.uiHosts = next.uiHosts.filter((host) => host !== primaryIssuer);
-			next.adminHosts = next.adminHosts.filter((host) => host !== primaryIssuer);
+			if (primaryIssuer === base) {
+				next.adminHosts = next.adminHosts.filter((host) => host !== base);
+			}
 		}
 		await readBehaviour();
 		context = next;

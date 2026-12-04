@@ -28,6 +28,7 @@ const context: PreviewContext = {
 		{ hostname: 'login.acme.example', tenantId: 'acme', isActive: true, status: 'active' },
 		{ hostname: 'id.acme.example', tenantId: 'acme', isActive: true, status: 'pending' }
 	],
+	tenantsKnown: true,
 	domainsKnown: true
 };
 

@@ -21,16 +21,23 @@ export const deTenantDiscovery: Record<keyof typeof jaTenantDiscovery, string> =
 		'Jeder andere Hostname wird mit den für Mandanten registrierten eigenen Domains verglichen. Nur eine aktive zählt; eine noch in Prüfung oder fehlgeschlagene löst nicht auf, auch wenn sie passt.',
 	'td.order.where': 'Eingestellt unter',
 	'td.order.where.tenants': 'Mandantenliste',
-	'td.order.where.domains': 'Mandantenliste (Seite des jeweiligen Mandanten)',
-	'td.order.where.general': 'Einstellungen → Allgemein (Aufruf der Adresse eines Mandanten)',
 	'td.order.then':
 		'Steht der Mandant fest, öffnet sich seine Anmeldeseite. Wer am gemeinsamen Einstieg ist, findet seinen Mandanten so, wie es unten unter „Den Mandanten finden“ steht.',
+	'td.order.now': 'Jetzt',
+	'td.order.where.deployment': 'Bei der Bereitstellung festgelegt (aus der Konsole nicht änderbar)',
+	'td.order.where.deploymentOrSetting':
+		'Bei der Bereitstellung festgelegt (UI_URL / ADMIN_UI_URL; nicht über die Konsole änderbar). Angezeigt wird die Anmelde-URL, die die Mandanteninfo nennt; die Plattformeinstellung tenant.ui_base_url ersetzt sie, falls gesetzt (nur Admin-API; sie ändert die genannte URL, nicht den von der Regel reservierten Host)',
+	'td.order.where.domains':
+		'Seite des Mandanten → Eigene Domains (aus der Mandantenliste geöffnet)',
+	'td.order.naked.tenant':
+		'→ bezeichnet den primären Mandanten {tenant} (NAKED_DOMAIN_AS_ISSUER ein)',
+	'td.order.naked.unknown': 'ob sie den primären Mandanten bezeichnet, ist unbekannt',
+	'td.order.adminHosts': 'Host der Admin-Konsole',
+	'td.order.noTenants': 'Kein aktiver Mandant',
+	'td.order.more': 'und {n} weitere',
+	'td.order.then.where':
+		'Einstellungen → Allgemein (was geschieht, sobald der Mandant bekannt ist)',
 
-	'td.env.title': 'Diese Umgebung',
-	'td.env.baseDomain': 'Basisdomain',
-	'td.env.uiHosts': 'Gemeinsame Anmelde-Hosts',
-	'td.env.tenants': 'Mandanten',
-	'td.env.domains': 'Aktive eigene Domains',
 	'td.env.unknown': 'Unbekannt',
 	'td.env.none': 'Keine',
 	'td.env.single.title': 'Diese Bereitstellung hat einen Mandanten',
