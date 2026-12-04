@@ -424,10 +424,10 @@ export const TEAM: SettingsPageDef = {
 
 /**
  * Settings → General, platform part: the environment banner (a notice band at the top of the Login
- * UI and this console, and an optional noindex for the Login UI), and how the sign-in screens are
- * entered (whether a tenant's own address first asks the visitor to find the tenant). Set for the whole deployment, so
+ * UI and this console, and an optional noindex for the Login UI). Set for the whole deployment, so
  * the section is read and saved at the platform and shown only to platform admins; the page's own
- * content (what the tenant is called, its addresses) is not a setting and is built apart.
+ * content (what the tenant is called, its addresses) is not a setting and is built apart. How the
+ * sign-in screens are entered lives on Platform → Tenants → Tenant discovery (`TENANT_DISCOVERY`).
  */
 export const GENERAL: SettingsPageDef = {
 	id: 'general',
@@ -445,17 +445,6 @@ export const GENERAL: SettingsPageDef = {
 				{ key: 'environment_banner.text', depth: 'primary' },
 				{ key: 'environment_banner.text_localizations', depth: 'primary' },
 				{ key: 'environment_banner.noindex', depth: 'primary' }
-			]
-		},
-		{
-			id: 'login-entry-platform',
-			title: 'set.section.loginEntryPlatform',
-			description: 'set.section.loginEntryPlatform.desc',
-			level: 'platform',
-			settings: [
-				{ key: 'login-entry.mode', depth: 'primary' },
-				{ key: 'login-entry.require_common_discovery_before_login', depth: 'advanced' },
-				{ key: 'login-entry.redirect_tenant_discover_to_common_entry', depth: 'advanced' }
 			]
 		}
 	]
@@ -518,12 +507,13 @@ export const AUTHORIZATION: SettingsPageDef = {
 };
 
 /**
- * Platform → Tenants → Tenant discovery: how a visitor on the common entry finds their tenant
- * (which ways are offered, what happens with one or several matches), and what the shared
- * tenant-finding page says and looks like. Platform settings; the page itself adds how a request
- * is mapped to a tenant and a way to try a hostname. `login-entry.mode` and its two companions
- * stay on Settings → General (platform part), where tenant hosts are the subject; the override
- * switches mean nothing at the platform and are hidden.
+ * Platform → Tenants → Tenant discovery: how the sign-in screens are entered (`login-entry.mode`
+ * and its two companions: whether a tenant's own address first asks the visitor to find the
+ * tenant), how a visitor on the common entry finds their tenant (which ways are offered, what
+ * happens with one or several matches), and what the shared tenant-finding page says and looks
+ * like. Platform settings; the page itself adds how a request is mapped to a tenant and a way to
+ * try a hostname, so the entry section follows that order card. The tenant-side override switches
+ * mean nothing at the platform and are hidden.
  */
 export const TENANT_DISCOVERY: SettingsPageDef = {
 	id: 'tenant-discovery',
@@ -531,6 +521,17 @@ export const TENANT_DISCOVERY: SettingsPageDef = {
 	title: 'nav.auth.discovery',
 	description: 'td.page.desc',
 	sections: [
+		{
+			id: 'login-entry-platform',
+			title: 'set.section.loginEntryPlatform',
+			description: 'set.section.loginEntryPlatform.desc',
+			level: 'platform',
+			settings: [
+				{ key: 'login-entry.mode', depth: 'primary' },
+				{ key: 'login-entry.require_common_discovery_before_login', depth: 'advanced' },
+				{ key: 'login-entry.redirect_tenant_discover_to_common_entry', depth: 'advanced' }
+			]
+		},
 		{
 			id: 'tenant-finding',
 			title: 'set.section.tenantFinding',

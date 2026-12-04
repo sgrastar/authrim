@@ -30,7 +30,6 @@ export const arTenantDiscovery: Record<keyof typeof jaTenantDiscovery, string> =
 	'td.order.sub.defaultPrimary': 'النطاق الافتراضي، المستأجر الافتراضي',
 	'td.order.noTenants': 'لا مستأجر نشط',
 	'td.order.more': 'و{n} أخرى',
-	'td.order.then.where': 'الإعدادات ← عام (ما يحدث بعد معرفة المستأجر)',
 
 	'td.env.unknown': 'غير معروف',
 	'td.env.none': 'لا شيء',

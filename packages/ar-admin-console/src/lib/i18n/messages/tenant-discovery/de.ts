@@ -32,8 +32,6 @@ export const deTenantDiscovery: Record<keyof typeof jaTenantDiscovery, string> =
 	'td.order.sub.defaultPrimary': 'Standarddomain, Standardmandant',
 	'td.order.noTenants': 'Kein aktiver Mandant',
 	'td.order.more': 'und {n} weitere',
-	'td.order.then.where':
-		'Einstellungen → Allgemein (was geschieht, sobald der Mandant bekannt ist)',
 
 	'td.env.unknown': 'Unbekannt',
 	'td.env.none': 'Keine',

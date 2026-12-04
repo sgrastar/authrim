@@ -388,9 +388,12 @@ describe('where settings live', () => {
 		expect(team?.requires?.settings).toContain('machine-access');
 	});
 
-	it('places the login entry mode and its two switches once, in a platform section of Settings → General', () => {
-		const page = SETTINGS_PAGES.find((candidate) => candidate.id === 'general');
+	it('places the login entry mode and its two switches once, first on the tenant discovery page, not on Settings → General', () => {
+		const general = SETTINGS_PAGES.find((candidate) => candidate.id === 'general');
+		expect(general?.sections.map((s) => s.id)).toEqual(['environment-banner']);
+		const page = SETTINGS_PAGES.find((candidate) => candidate.id === 'tenant-discovery');
 		const section = page?.sections.find((candidate) => candidate.id === 'login-entry-platform');
+		expect(page?.sections[0]?.id).toBe('login-entry-platform');
 		expect(section?.level).toBe('platform');
 		for (const [key, envKey, depth] of [
 			['login-entry.mode', 'LOGIN_ENTRY_MODE', 'primary'],

@@ -31,7 +31,6 @@ export const enTenantDiscovery: Record<keyof typeof jaTenantDiscovery, string> =
 	'td.order.sub.defaultPrimary': 'default domain, default tenant',
 	'td.order.noTenants': 'No active tenant',
 	'td.order.more': 'and {n} more',
-	'td.order.then.where': 'Settings → General (what happens once the tenant is known)',
 
 	'td.env.unknown': 'Unknown',
 	'td.env.none': 'None',

@@ -7,6 +7,7 @@
 	import { createFakeTenantInfo } from '#lib/api/fake/tenant-info-fake.js';
 	import { fakeTenants } from '#lib/api/fake/tenants-fake.js';
 	import { t } from '#lib/i18n/i18n.svelte.js';
+	import { settingText } from '#lib/settings/setting-text.js';
 	import TenantDiscoveryPage from './TenantDiscoveryPage.svelte';
 
 	const { Story } = defineMeta({
@@ -50,9 +51,20 @@
 			'href',
 			'/admin/platform/tenants/list'
 		);
+		// The order card no longer links out: the entry settings (how the sign-in screens are
+		// entered) sit on this page, right after it and before the tenant-finding settings.
+		await expect(
+			canvasElement.querySelector('a[href="/admin/settings/general"]')
+		).not.toBeInTheDocument();
 		await waitFor(() =>
 			expect(canvas.getByText(t('set.section.tenantFinding'))).toBeInTheDocument()
 		);
+		const entry = canvas.getByText(t('set.section.loginEntryPlatform'));
+		const finding = canvas.getByText(t('set.section.tenantFinding'));
+		await expect(
+			entry.compareDocumentPosition(finding) & Node.DOCUMENT_POSITION_FOLLOWING
+		).toBeTruthy();
+		await canvas.findAllByText(t(settingText('login-entry.mode').label));
 	}}
 >
 	{#snippet template()}

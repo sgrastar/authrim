@@ -23,7 +23,6 @@
 
 	/** How many tenant addresses or custom domains are listed before "and n more". */
 	const SHOWN = 5;
-	const SETTINGS_GENERAL = '/admin/settings/general';
 	const TENANT_LIST = '/admin/platform/tenants/list';
 
 	const STEPS: readonly {
@@ -216,10 +215,7 @@
 			{/if}
 		{/each}
 	</ol>
-	<p class="order__then">
-		{t('td.order.then')}
-		<Link href={SETTINGS_GENERAL}>{t('td.order.then.where')}</Link>
-	</p>
+	<p class="order__then">{t('td.order.then')}</p>
 </Card>
 
 <style>

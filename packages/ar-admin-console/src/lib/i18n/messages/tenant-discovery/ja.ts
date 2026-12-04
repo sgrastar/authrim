@@ -32,7 +32,6 @@ export const jaTenantDiscovery = {
 	'td.order.sub.defaultPrimary': 'デフォルトドメイン・既定テナント',
 	'td.order.noTenants': '稼働中のテナントがありません',
 	'td.order.more': '他 {n} 件',
-	'td.order.then.where': '設定 → 一般（テナントが決まった後の振る舞い）',
 
 	'td.env.unknown': '不明',
 	'td.env.none': 'なし',
