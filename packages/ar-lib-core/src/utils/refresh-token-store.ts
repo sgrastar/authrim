@@ -159,9 +159,8 @@ export async function deleteRefreshToken(
   const id = env.REFRESH_TOKEN_ROTATOR.idFromName(instanceName);
   const stub = env.REFRESH_TOKEN_ROTATOR.get(id);
 
-  try {
-    await stub.revokeByJtiRpc(jti, 'Token revocation requested');
-  } catch {
-    log.debug('Token revocation completed (may already be revoked)');
-  }
+  // An already-revoked or unknown jti is not an error (revokeByJti resolves to false), so any
+  // exception here is a real failure (DO/transport/storage) and must reach the caller: swallowing
+  // it would report success while the token stays valid.
+  await stub.revokeByJtiRpc(jti, 'Token revocation requested');
 }

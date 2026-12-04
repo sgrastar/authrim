@@ -312,13 +312,17 @@ describe('deleteRefreshToken', () => {
     expect(h.logs.debug).toEqual([]);
   });
 
-  it('swallows a revoke failure and notes it at debug level', async () => {
+  it('treats an already-revoked jti (RPC resolves false) as success', async () => {
+    const { env } = makeEnv({ revokeByJtiRpc: async () => false });
+    await expect(deleteRefreshToken(env, 'rt_a', 'c1', 't')).resolves.toBeUndefined();
+  });
+
+  it('propagates a revoke failure instead of reporting success', async () => {
     const { env } = makeEnv({
       revokeByJtiRpc: async () => {
-        throw new Error('already revoked');
+        throw new Error('DO unavailable');
       },
     });
-    await expect(deleteRefreshToken(env, 'rt_a', 'c1', 't')).resolves.toBeUndefined();
-    expect(h.logs.debug).toEqual([['Token revocation completed (may already be revoked)']]);
+    await expect(deleteRefreshToken(env, 'rt_a', 'c1', 't')).rejects.toThrow('DO unavailable');
   });
 });
