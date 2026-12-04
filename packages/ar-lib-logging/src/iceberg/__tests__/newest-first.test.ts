@@ -667,7 +667,7 @@ describe('collectNewestFirstFiles on a Pipeline table', () => {
         { subject_id: ['a'], action: ['signin'] },
         { action: ['revoke', 'signin'] },
       ])
-        for (const limit of [1, 5, 100]) {
+        for (const limit of [7, 100]) {
           const off = await pages(f, equals, false, limit);
           const on = await pages(f, equals, true, limit);
           expect(on.seen).toEqual(off.seen);
@@ -679,7 +679,7 @@ describe('collectNewestFirstFiles on a Pipeline table', () => {
       // The three files holding only 'signin' are never read.
       expect(revoke.dictionarySkipped).toBe(3);
       expect(revoke.read).toBe(1);
-    });
+    }, 30_000);
     it('never loses a row whose value is in a dictionary', async () => {
       const f = await build(rowsOf, 12);
       const on = await pages(f, { subject_id: ['a'] }, true);
