@@ -10,6 +10,8 @@
 		scopes: readonly ScopeOption[];
 		currentScopeId: string;
 		onscope: (option: ScopeOption) => void;
+		/** The tenant list's address, for administrators who may see the whole platform. */
+		tenantListHref?: string;
 		account: { name: string; email?: string; initials: string };
 		onsignout: () => void;
 		onmenu: () => void;
@@ -26,6 +28,7 @@
 		scopes,
 		currentScopeId,
 		onscope,
+		tenantListHref,
 		account,
 		onsignout,
 		onmenu,
@@ -43,7 +46,7 @@
 		<span class="brand__sub">{t('app.adminLabel')}</span>
 	</a>
 	<span class="topbar__divider" aria-hidden="true"></span>
-	<ScopeSwitcher options={scopes} currentId={currentScopeId} onselect={onscope} />
+	<ScopeSwitcher options={scopes} currentId={currentScopeId} onselect={onscope} {tenantListHref} />
 	<span class="topbar__spacer"></span>
 	<NotificationArea items={notifications} {ondismiss} />
 	<AccountMenu {...account} {onsignout} />

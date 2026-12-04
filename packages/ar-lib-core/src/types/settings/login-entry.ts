@@ -64,7 +64,9 @@ export const LOGIN_ENTRY_SETTINGS_META: Record<keyof LoginEntrySettings, Setting
   'login-entry.discovery_methods': {
     key: 'login-entry.discovery_methods',
     type: 'string',
-    default: '["email_exact","tenant_code","tenant_slug","wayf"]',
+    // The runtime's default (discovery.ts normalizeDiscoveryMethods reads it): the chooser (wayf)
+    // is opt-in, so the common entry lists no tenant names unless an administrator turns it on.
+    default: '["email_exact","tenant_code","tenant_slug"]',
     label: 'Discovery Methods',
     description:
       'JSON array of enabled discovery methods. Example: ["email_exact","tenant_code","tenant_slug","wayf"]',
@@ -235,7 +237,7 @@ export const LOGIN_ENTRY_CATEGORY_META: CategoryMeta = {
 export const LOGIN_ENTRY_DEFAULTS: LoginEntrySettings = {
   'login-entry.override_enabled': false,
   'login-entry.mode': 'discovery_optional',
-  'login-entry.discovery_methods': '["email_exact","tenant_code","tenant_slug","wayf"]',
+  'login-entry.discovery_methods': '["email_exact","tenant_code","tenant_slug"]',
   'login-entry.email_resolution_policy': 'exact_email_only',
   'login-entry.selection_policy': 'select_if_multiple',
   'login-entry.allow_manual_tenant_entry': true,

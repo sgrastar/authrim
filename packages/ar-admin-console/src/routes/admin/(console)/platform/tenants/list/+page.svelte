@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { untrack } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { tenantsAccess } from '#lib/access/access.js';
 	import { adminAccess } from '#lib/access/admin-access.svelte.js';
@@ -11,6 +12,13 @@
 	const BASE = '/admin/platform/tenants/list';
 	const access = $derived(tenantsAccess(adminAccess.current));
 	const client = httpTenants();
+
+	// Tenants change behind an open console (a deletion finishes, another admin removes one):
+	// opening the list, which shows the current state, reads the switcher's list again too. A
+	// failed refresh keeps what is known; one the session may no longer make drops the choices.
+	$effect(() => {
+		untrack(() => void tenantScope.reload());
+	});
 </script>
 
 <svelte:head><title>{t('nav.pt.list')} — {t('app.brand')}</title></svelte:head>
