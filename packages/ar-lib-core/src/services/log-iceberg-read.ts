@@ -9,6 +9,7 @@ import {
   type LogArchiveRecord,
   type IcebergLoadedTable,
 } from '@authrim/ar-lib-logging/iceberg';
+import type { LogArchiveQueryPort } from './log-archive-query-port';
 import { createLogIcebergFileSummaryStore } from './log-iceberg-file-summaries';
 import { ensureDatabaseAdapter } from '../db';
 import {
@@ -254,7 +255,7 @@ export function createLogIcebergReadPort(
   env: LogIcebergCatalogEnv,
   config: LogIcebergConfig,
   ports: ReadPorts
-) {
+): LogArchiveQueryPort {
   async function loadArchiveTable() {
     if (!ports.catalog) throw new Error('log_iceberg_catalog_unavailable');
     const watermark = await ports.admin.queryOne<ReadWatermark>(
@@ -537,6 +538,9 @@ export function createLogIcebergReadPort(
   };
 }
 
+/** The default `LogArchiveQueryPort`: reads the hot Iceberg table with the existing reader. */
+export const createCurrentIcebergReader = createLogIcebergReadPort;
+
 type LogIcebergReadEnv = LogIcebergCatalogEnv &
   EffectiveSettingsEnv & { AUTHRIM_LOG_ARCHIVE_READ_CONCURRENCY?: string };
 
@@ -550,7 +554,8 @@ async function archiveReadConcurrency(env: LogIcebergReadEnv): Promise<number> {
   }
 }
 
-async function productionPort(env: LogIcebergReadEnv) {
+/** The one place that chooses the archive engine; only the current Iceberg reader exists. */
+async function productionPort(env: LogIcebergReadEnv): Promise<LogArchiveQueryPort> {
   const config = resolveLogIcebergConfig(env);
   assertLogIcebergActivated(config);
   if (!env.DB_ADMIN) throw new Error('log_iceberg_admin_database_unavailable');
