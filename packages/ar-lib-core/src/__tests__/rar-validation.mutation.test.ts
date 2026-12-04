@@ -74,13 +74,28 @@ describe('top-level structure', () => {
     }
   });
 
+  it('returns the entries themselves as sanitized when nothing is sanitized', () => {
+    const entries = [{ type: 'custom', note: 'kept as is' }];
+    const result = validateAuthorizationDetails(entries);
+    expect(result.valid).toBe(true);
+    expect(result.sanitized).toEqual(entries);
+  });
+
   it('rejects a parsed value that cannot be serialised', () => {
     const circular: Record<string, unknown> = { type: 'custom' };
     circular.self = circular;
     const result = validateAuthorizationDetails([circular]);
     expect(result.valid).toBe(false);
-    expect(result.errors[0]?.code).toBe('invalid_json');
-    expect(validateAuthorizationDetails(undefined).errors[0]?.code).toBe('invalid_json');
+    const expected = [
+      {
+        index: -1,
+        code: 'invalid_json',
+        message: 'authorization_details is not valid JSON',
+      },
+    ];
+    expect(result.errors).toEqual(expected);
+    expect(validateAuthorizationDetails(undefined).errors).toEqual(expected);
+    expect(validateAuthorizationDetails(10n).errors).toEqual(expected);
   });
 
   it('rejects a string larger than maxSize but accepts one exactly at maxSize', () => {
