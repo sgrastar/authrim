@@ -2,12 +2,14 @@ import {
   normalizeArchiveReadConcurrency,
   readSnapshotNewestFirst,
   readSnapshotRecords,
+  type FileSummaryStore,
   type IcebergCatalogPort,
   type IcebergObjectStore,
   type LogArchiveEquals,
   type LogArchiveRecord,
   type IcebergLoadedTable,
 } from '@authrim/ar-lib-logging/iceberg';
+import { createLogIcebergFileSummaryStore } from './log-iceberg-file-summaries';
 import { ensureDatabaseAdapter } from '../db';
 import {
   resolvePlatformSettingsWithSources,
@@ -196,6 +198,8 @@ interface ReadPorts {
   admin: DatabaseAdapter;
   /** Overlapping archive file reads; the reader applies its own default when absent. */
   readConcurrency?: number;
+  /** Best-effort per-file summary cache for cursor pages; absent when no KV is bound. */
+  fileSummaries?: FileSummaryStore;
 }
 
 function validateScope(input: LogIcebergReadScope): number {
@@ -464,6 +468,9 @@ export function createLogIcebergReadPort(
             : input.toMs + 1,
         ...(rowFilters(env, input) ? { equals: input.equals } : {}),
         ...(input.after ? { after: input.after } : {}),
+        ...(ports.fileSummaries && env.AUTHRIM_LOG_ARCHIVE_FILE_SUMMARIES !== 'off'
+          ? { fileSummaries: ports.fileSummaries }
+          : {}),
         ...(input.snapshotId === undefined ? {} : { snapshotId: input.snapshotId }),
         ...(ports.readConcurrency === undefined ? {} : { concurrency: ports.readConcurrency }),
         ...(watermark
@@ -551,6 +558,14 @@ async function productionPort(env: LogIcebergReadEnv) {
     tenantKey: (tenantId) => writer.resolveTenantKey(tenantId),
     admin: ensureDatabaseAdapter(env.DB_ADMIN, 'log-iceberg-read'),
     readConcurrency: await archiveReadConcurrency(env),
+    ...(env.AUTHRIM_CONFIG && env.LOG_ARCHIVE_CONTENT_HMAC_KEY
+      ? {
+          fileSummaries: createLogIcebergFileSummaryStore(
+            env.AUTHRIM_CONFIG,
+            env.LOG_ARCHIVE_CONTENT_HMAC_KEY
+          ),
+        }
+      : {}),
   });
 }
 
