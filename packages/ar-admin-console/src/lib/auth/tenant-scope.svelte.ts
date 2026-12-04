@@ -40,6 +40,39 @@ let tenants = $state<TenantRef[]>([]);
 /** What the last `load` was given, so `reload` can read the list again. */
 let lastLoad: { homeTenantId: string | null; canListAll: boolean } | null = null;
 
+/**
+ * The platform's tenant list; `forbidden` when the session may no longer read it (401, 403),
+ * null when the read failed for the moment (offline, a 5xx).
+ */
+async function fetchList(): Promise<TenantRef[] | 'forbidden' | null> {
+	try {
+		const response = await adminFetch(`${API_BASE_URL}/api/admin/tenants`, {
+			skipTenantHeader: true
+		});
+		if (response.status === 401 || response.status === 403) return 'forbidden';
+		if (!response.ok) return null;
+		const data = (await response.json()) as {
+			tenants?: Array<{ id: string; name?: string; lifecycle_state?: string }>;
+		};
+		// A body without the list (truncated, another shape) is a failed read, not an empty list.
+		if (!Array.isArray(data.tenants)) return null;
+		return data.tenants.map((t) => ({
+			id: t.id,
+			name: t.name || t.id,
+			lifecycleState: t.lifecycle_state
+		}));
+	} catch {
+		return null;
+	}
+}
+
+/** Reads overlap (a page opens while a deletion reloads): only the latest one may apply. */
+// Reads of the list are numbered as they start. A response is applied unless a later read has
+// already been applied: a late answer never undoes a newer one, yet an older conclusive answer
+// still lands when the reads that overtook it have failed or are still on their way.
+let readSequence = 0;
+let appliedSequence = 0;
+
 export const tenantScope = {
 	get tenantId(): string | null {
 		return tenantId;
@@ -63,26 +96,16 @@ export const tenantScope = {
 	 */
 	async load(homeTenantId: string | null, canListAll: boolean): Promise<void> {
 		lastLoad = { homeTenantId, canListAll };
-		let list: TenantRef[] = [];
-		if (canListAll) {
-			try {
-				const response = await adminFetch(`${API_BASE_URL}/api/admin/tenants`, {
-					skipTenantHeader: true
-				});
-				if (response.ok) {
-					const data = (await response.json()) as {
-						tenants?: Array<{ id: string; name?: string; lifecycle_state?: string }>;
-					};
-					list = (data.tenants ?? []).map((t) => ({
-						id: t.id,
-						name: t.name || t.id,
-						lifecycleState: t.lifecycle_state
-					}));
-				}
-			} catch {
-				list = [];
-			}
-		}
+		const sequence = ++readSequence;
+		const read = canListAll ? await fetchList() : [];
+		if (sequence < appliedSequence) return;
+		appliedSequence = sequence;
+		this.apply(read === 'forbidden' || read === null ? [] : read, homeTenantId);
+	},
+
+	/** Keeps `list` as the tenants, and a selection that is still among them. */
+	apply(read: TenantRef[], homeTenantId: string | null): void {
+		let list = read;
 		if (list.length === 0 && homeTenantId) list = [{ id: homeTenantId, name: homeTenantId }];
 		// Nothing left to choose: the session's own tenant is still what the calls act on, so the
 		// switcher must be able to show it.
@@ -101,11 +124,35 @@ export const tenantScope = {
 	},
 
 	/**
+	 * The API accepted the deletion of a tenant: it is no longer a choice, and a selection on it
+	 * moves, before the list is read again (a read that fails would otherwise keep it).
+	 */
+	deleting(id: string): void {
+		if (!lastLoad) return;
+		// A read that started before the deletion was accepted may still list the tenant as
+		// workable (even one not listed here yet): its answer is not applied.
+		appliedSequence = ++readSequence;
+		if (!tenants.some((t) => t.id === id && isWorkable(t))) return;
+		this.apply(
+			tenants.map((t) => (t.id === id ? { ...t, lifecycleState: 'deleting' } : t)),
+			lastLoad.homeTenantId
+		);
+	},
+
+	/**
 	 * Reads the list again (a tenant was created, copied or deleted). The selection is kept while
 	 * the tenant is still listed.
 	 */
 	async reload(): Promise<void> {
-		if (lastLoad) await this.load(lastLoad.homeTenantId, lastLoad.canListAll);
+		if (!lastLoad?.canListAll) return;
+		const sequence = ++readSequence;
+		const read = await fetchList();
+		// A refresh that fails for the moment leaves what is known: replacing the list with the
+		// home tenant alone would silently move the selection there. One the session may no
+		// longer make drops the choices, as the first load would.
+		if (read === null || sequence < appliedSequence) return;
+		appliedSequence = sequence;
+		this.apply(read === 'forbidden' ? [] : read, lastLoad.homeTenantId);
 	},
 
 	select(id: string): void {

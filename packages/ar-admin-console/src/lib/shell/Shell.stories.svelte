@@ -14,6 +14,7 @@
 	import type { ShellNotification } from './notifications';
 	import PlaceholderPage from './PlaceholderPage.svelte';
 	import { expect, userEvent, waitFor, within } from 'storybook/test';
+	import { t } from '#lib/i18n/i18n.svelte.js';
 	import ShellDemo from './ShellDemo.svelte';
 
 	const many: ShellNotification[] = [
@@ -115,10 +116,50 @@
 		const deleting = within(list).getByRole('button', { name: /Demo tenant 01/ });
 		await expect(deleting).toBeDisabled();
 		await expect(within(deleting).getByText('Deleting')).toBeInTheDocument();
-		await expect(within(list).getByRole('button', { name: /Demo tenant 02/ })).toBeDisabled();
+		await expect(within(list).getByRole('button', { name: /Demo tenant 02/ })).toBeEnabled();
 		await expect(
 			canvas.queryByText(/Changes stay inside this tenant|このテナントの中だけ/)
 		).toBeNull();
+	}}
+/>
+
+<!-- A platform administrator's menu: the platform, then the way to the tenant list, then the
+     tenants, each group set apart by a rule. -->
+<Story
+	name="Scope menu with tenant list link"
+	args={{ path: '/admin/users/all' }}
+	globals={{ admin: 'platform' }}
+	play={async ({ canvasElement }) => {
+		const canvas = within(canvasElement);
+		await userEvent.click(canvas.getByRole('button', { name: /Acme Corporation/ }));
+		const list = canvasElement.querySelector<HTMLUListElement>('.options');
+		if (!list) throw new Error('Scope options list is missing');
+		const rows = Array.from(list.children).map((row) =>
+			row.classList.contains('sep') ? 'sep' : (row.textContent ?? '').trim()
+		);
+		await expect(rows[0]).toMatch(/プラットフォーム全体/);
+		await expect(rows[1]).toBe('sep');
+		await expect(rows[2]).toBe(t('scope.tenantList'));
+		await expect(rows[3]).toBe('sep');
+		await expect(rows[4]).toMatch(/Acme Corporation/);
+		const link = within(list).getByRole('link', { name: t('scope.tenantList') });
+		await expect(link).toHaveAttribute('href', '/admin/platform/tenants/list');
+	}}
+/>
+
+<!-- Without the platform-wide permission the menu is unchanged: tenants only, no list link. -->
+<Story
+	name="Scope menu without platform permission"
+	args={{ path: '/admin/users/all', noPlatform: true }}
+	globals={{ admin: 'tenant' }}
+	play={async ({ canvasElement }) => {
+		const canvas = within(canvasElement);
+		await userEvent.click(canvas.getByRole('button', { name: /Acme Corporation/ }));
+		const list = canvasElement.querySelector<HTMLUListElement>('.options');
+		if (!list) throw new Error('Scope options list is missing');
+		await expect(within(list).queryByRole('link')).toBeNull();
+		await expect(within(list).queryByText(/プラットフォーム全体/)).toBeNull();
+		await expect(list.querySelector('.sep')).toBeNull();
 	}}
 />
 

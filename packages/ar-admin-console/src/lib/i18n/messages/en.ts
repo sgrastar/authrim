@@ -235,6 +235,7 @@ export const en = {
 	'scope.meta.tenant': 'Tenant',
 	'scope.meta.platform': 'All tenants',
 	'scope.hint.platform': 'Changes reach every tenant’s admins and infrastructure.',
+	'scope.tenantList': 'Tenant list',
 	'scope.badge.platform': 'Platform',
 	'nav.platArea.overview': 'Overview',
 	'nav.platArea.tenants': 'Tenants',
