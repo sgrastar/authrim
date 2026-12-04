@@ -46,6 +46,30 @@ describe('defaults', () => {
 });
 
 describe('top-level structure', () => {
+  it('applies maxSize to an already-parsed array as well', () => {
+    const entries = [{ type: 'custom', note: 'x'.repeat(50) }];
+    const size = JSON.stringify(entries).length;
+    const over = validateAuthorizationDetails(entries, { maxSize: size - 1 });
+    expect(over.valid).toBe(false);
+    expect(over.errors).toEqual([
+      {
+        index: -1,
+        code: 'size_exceeded',
+        message: `authorization_details exceeds maximum size of ${size - 1} bytes`,
+      },
+    ]);
+    expect(validateAuthorizationDetails(entries, { maxSize: size }).valid).toBe(true);
+  });
+
+  it('rejects a parsed value that cannot be serialised', () => {
+    const circular: Record<string, unknown> = { type: 'custom' };
+    circular.self = circular;
+    const result = validateAuthorizationDetails([circular]);
+    expect(result.valid).toBe(false);
+    expect(result.errors[0]?.code).toBe('invalid_json');
+    expect(validateAuthorizationDetails(undefined).errors[0]?.code).toBe('invalid_json');
+  });
+
   it('rejects a string larger than maxSize but accepts one exactly at maxSize', () => {
     const over = validateAuthorizationDetails('x'.repeat(11), { maxSize: 10 });
     expect(over).toEqual({

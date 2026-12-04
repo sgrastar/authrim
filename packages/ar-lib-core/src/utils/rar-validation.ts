@@ -117,6 +117,37 @@ export function validateAuthorizationDetails(
       };
     }
   } else {
+    // An already-parsed value gets the same size cap as the raw string.
+    let serialized: string | undefined;
+    try {
+      serialized = JSON.stringify(input);
+    } catch {
+      serialized = undefined;
+    }
+    if (serialized === undefined) {
+      return {
+        valid: false,
+        errors: [
+          {
+            index: -1,
+            code: 'invalid_json',
+            message: 'authorization_details is not valid JSON',
+          },
+        ],
+      };
+    }
+    if (serialized.length > opts.maxSize) {
+      return {
+        valid: false,
+        errors: [
+          {
+            index: -1,
+            code: 'size_exceeded',
+            message: `authorization_details exceeds maximum size of ${opts.maxSize} bytes`,
+          },
+        ],
+      };
+    }
     parsed = input;
   }
 
