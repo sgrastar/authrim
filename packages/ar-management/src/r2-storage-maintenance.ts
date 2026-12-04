@@ -12,6 +12,7 @@ import {
   sqlPlaceholders,
 } from '@authrim/ar-lib-core';
 import { cleanupOrphanedUserImportUploads } from './user-import-jobs';
+import { coldArchiveTouched, runColdArchiveCompaction } from './log-archive-cold-compaction';
 
 export const R2_STORAGE_MAINTENANCE_CRON = '0 */6 * * *';
 const SCHEDULE_STATE_PREFIX = 'jobs:scheduled-task-state:v1:';
@@ -23,6 +24,8 @@ const PUBLIC_ASSET_ORPHAN_GRACE_MS = 24 * 60 * 60 * 1000;
 const AUDIT_TRANSIENT_ORPHAN_GRACE_MS = 30 * 24 * 60 * 60 * 1000;
 const OBJECT_SCAN_BATCH_SIZE = 500;
 const SCHEDULED_TASK_LEASE_MS = 30 * 60 * 1000;
+/** A write is not started with less lease than this left (it is a margin, not a completion guarantee). */
+const SCHEDULED_TASK_LEASE_MARGIN_MS = 2 * 60 * 1000;
 
 type ScheduleStatus = 'never_run' | 'running' | 'succeeded' | 'failed' | 'disabled';
 
@@ -93,6 +96,7 @@ const TASKS = [
   { id: 'r2_audit_transient_orphan_cleanup', name: 'Audit transient orphan cleanup' },
   { id: 'r2_bucket_metrics_scan', name: 'R2 bucket metrics scan' },
   { id: 'logging_storage_maintenance', name: 'Logging storage maintenance' },
+  { id: 'log_archive_cold_compaction', name: 'Cold log archive compaction' },
   { id: 'object_artifact_cleanup', name: 'Object artifact cleanup' },
   { id: 'audit_retention', name: 'Log retention and delivery' },
   { id: 'check_api_audit_retention', name: 'Check API audit retention' },
@@ -274,6 +278,13 @@ function taskAvailability(env: Env, id: TaskId): { enabled: boolean; reason: str
       ? { enabled: true, reason: null }
       : { enabled: false, reason: 'AUDIT_ARCHIVE is not configured' };
   }
+  if (id === 'log_archive_cold_compaction') {
+    // Optional: a deployment without a cold archive simply has nothing to compact.
+    if (!coldArchiveTouched(env)) {
+      return { enabled: false, reason: 'No cold log archive is configured' };
+    }
+    return { enabled: true, reason: null };
+  }
   if (id === 'object_artifact_cleanup') {
     return env.EXPORT_ARTIFACTS && env.IMPORT_ARTIFACTS && env.SENSITIVE_DETAILS
       ? { enabled: true, reason: null }
@@ -326,6 +337,28 @@ async function acquireTaskLease(
   return (result.rowsAffected ?? 0) > 0;
 }
 
+/** Throws unless this run still holds its lease; used as a write fence by long operations. */
+async function assertTaskLease(env: Env, id: TaskId, token: string): Promise<void> {
+  if (!env.DB_ADMIN) throw new Error('scheduled_task_lease_lost');
+  const adapter = ensureDatabaseAdapter(env.DB_ADMIN, `scheduled-task-lease-check:${id}`);
+  const rows = await adapter.query<{ lease_token: string; lease_until: number }>(
+    'SELECT lease_token, lease_until FROM scheduled_task_leases WHERE task_id = ?',
+    [id]
+  );
+  const row = rows[0];
+  if (
+    !row ||
+    row.lease_token !== token ||
+    row.lease_until <= Date.now() + SCHEDULED_TASK_LEASE_MARGIN_MS
+  )
+    throw new Error('scheduled_task_lease_lost');
+}
+
+export interface MaintenanceTaskContext {
+  /** Rejects once the task's lease has expired or been taken by another run. */
+  assertLease: () => Promise<void>;
+}
+
 async function releaseTaskLease(env: Env, id: TaskId, token: string): Promise<void> {
   if (!env.DB_ADMIN) return;
   const adapter = ensureDatabaseAdapter(env.DB_ADMIN, `scheduled-task-lease-release:${id}`);
@@ -339,7 +372,7 @@ async function releaseTaskLease(env: Env, id: TaskId, token: string): Promise<vo
 export async function runTrackedMaintenanceTask(
   env: Env,
   id: TaskId,
-  operation: () => Promise<Record<string, unknown>>,
+  operation: (context: MaintenanceTaskContext) => Promise<Record<string, unknown>>,
   log: MaintenanceLogger
 ): Promise<void> {
   const availability = taskAvailability(env, id);
@@ -381,7 +414,7 @@ export async function runTrackedMaintenanceTask(
   }
   await recordTaskStart(env, id, startedAt, log);
   try {
-    const result = await operation();
+    const result = await operation({ assertLease: () => assertTaskLease(env, id, leaseToken) });
     await writeTaskState(
       env,
       {
@@ -828,6 +861,15 @@ export async function processR2StorageMaintenance(env: Env, log: MaintenanceLogg
     log
   );
   await runTrackedMaintenanceTask(env, 'r2_bucket_metrics_scan', () => scanR2Metrics(env), log);
+  // Environments without a cold archive (the common case) skip the task entirely; a partial
+  // configuration still runs so that it surfaces as a failure rather than as "disabled".
+  if (coldArchiveTouched(env))
+    await runTrackedMaintenanceTask(
+      env,
+      'log_archive_cold_compaction',
+      ({ assertLease }) => runColdArchiveCompaction(env, { assertLease }),
+      log
+    );
 }
 
 export async function deleteTenantPublicAssets(env: Env, tenantId: string): Promise<number> {
