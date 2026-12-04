@@ -28,9 +28,14 @@
 		options: readonly ScopeOption[];
 		currentId: string;
 		onselect: (option: ScopeOption) => void;
+		/**
+		 * Where the full tenant list is managed. Given only to administrators who may see the whole
+		 * platform: the menu then lists it between the platform entry and the tenants.
+		 */
+		tenantListHref?: string;
 	}
 
-	let { options, currentId, onselect }: Props = $props();
+	let { options, currentId, onselect, tenantListHref }: Props = $props();
 
 	const current = $derived(options.find((o) => o.id === currentId) ?? options[0]);
 	const single = $derived(options.length < 2);
@@ -65,6 +70,17 @@
 					{#each options as option, index (option.id)}
 						{#if index > 0 && options[index - 1].kind !== option.kind}
 							<li class="sep" aria-hidden="true"></li>
+							{#if tenantListHref && options[index - 1].kind === 'platform'}
+								<!-- The tenant list sits between the platform and its tenants; the popover
+								     closes itself when the link is followed. -->
+								<li>
+									<a class="list-link" href={tenantListHref}>
+										<span>{t('scope.tenantList')}</span>
+										<span class="list-link__chevron"><Icon name="caretRight" /></span>
+									</a>
+								</li>
+								<li class="sep" aria-hidden="true"></li>
+							{/if}
 						{/if}
 						<li>
 							<button
@@ -194,6 +210,30 @@
 		height: 1px;
 		margin: 5px 8px;
 		background: var(--border-subtle);
+	}
+
+	/* Right-aligned, as a pointer onward rather than one of the choices. */
+	.list-link {
+		display: flex;
+		align-items: center;
+		justify-content: flex-end;
+		gap: 2px;
+		padding: 7px 8px;
+		border-radius: var(--radius-control);
+		color: var(--text-secondary);
+		font-size: var(--fs-caption);
+		font-weight: var(--fw-semibold);
+		text-decoration: none;
+	}
+
+	.list-link:hover {
+		background: var(--bg-hover);
+		color: var(--text-primary);
+	}
+
+	.list-link__chevron {
+		display: inline-flex;
+		--icon-size: var(--icon-sm);
 	}
 
 	.option {

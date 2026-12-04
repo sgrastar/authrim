@@ -237,6 +237,7 @@ export const ja = {
 	'scope.meta.tenant': 'テナント',
 	'scope.meta.platform': '全テナント',
 	'scope.hint.platform': '全テナントの管理者と基盤に変更が及びます。',
+	'scope.tenantList': 'テナント一覧',
 	'scope.badge.platform': 'プラットフォーム',
 	'nav.platArea.overview': '概要',
 	'nav.platArea.tenants': 'テナント',
