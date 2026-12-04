@@ -467,6 +467,9 @@ export function createLogIcebergReadPort(
             ? undefined
             : input.toMs + 1,
         ...(rowFilters(env, input) ? { equals: input.equals } : {}),
+        ...(rowFilters(env, input) && env.AUTHRIM_LOG_ARCHIVE_DICTIONARY_SKIP !== 'off'
+          ? { dictionarySkip: true }
+          : {}),
         ...(input.after ? { after: input.after } : {}),
         ...(ports.fileSummaries && env.AUTHRIM_LOG_ARCHIVE_FILE_SUMMARIES !== 'off'
           ? { fileSummaries: ports.fileSummaries }
