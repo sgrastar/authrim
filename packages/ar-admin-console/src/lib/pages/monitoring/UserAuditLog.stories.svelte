@@ -210,6 +210,68 @@
 </Story>
 
 <Story
+	name="Filter by result"
+	play={async ({ canvasElement }) => {
+		const canvas = within(canvasElement);
+		await canvas.findByText('auth.login.succeeded');
+		await userEvent.selectOptions(
+			canvas.getByRole('combobox', { name: t('uaud.filter.result') }),
+			'failure'
+		);
+		await waitFor(() => expect(canvas.queryByText('auth.login.succeeded')).toBeNull());
+		await canvas.findAllByText('auth.password.failed');
+	}}
+>
+	{#snippet template()}
+		<UserAuditLog client={createFakeUserAudit({ delay: 0 })} {now} />
+	{/snippet}
+</Story>
+
+<Story
+	name="Filter by severity"
+	play={async ({ canvasElement }) => {
+		const canvas = within(canvasElement);
+		await canvas.findAllByText('auth.login.succeeded');
+		await userEvent.selectOptions(
+			canvas.getByRole('combobox', { name: t('uaud.filter.severity') }),
+			'error'
+		);
+		await waitFor(() => expect(canvas.queryByText('auth.login.succeeded')).toBeNull());
+		await canvas.findAllByText('security.rate_limit.exceeded');
+	}}
+>
+	{#snippet template()}
+		<UserAuditLog
+			client={createFakeUserAudit({ delay: 0 })}
+			{now}
+			initialRange={{ preset: '7d' }}
+		/>
+	{/snippet}
+</Story>
+
+<Story
+	name="Filter by app"
+	play={async ({ canvasElement }) => {
+		const canvas = within(canvasElement);
+		await canvas.findAllByText('auth.login.succeeded');
+		await userEvent.type(
+			canvas.getByRole('searchbox', { name: t('uaud.filter.client') }),
+			'app_billing{enter}'
+		);
+		await waitFor(() => expect(canvas.queryByText('security.rate_limit.exceeded')).toBeNull());
+		await canvas.findAllByText('auth.login.succeeded');
+	}}
+>
+	{#snippet template()}
+		<UserAuditLog
+			client={createFakeUserAudit({ delay: 0 })}
+			{now}
+			initialRange={{ preset: '7d' }}
+		/>
+	{/snippet}
+</Story>
+
+<Story
 	name="Opened from a user"
 	play={async ({ canvasElement }) => {
 		const canvas = within(canvasElement);

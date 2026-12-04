@@ -198,7 +198,7 @@ export interface FakeCoverage {
 
 /**
  * What `GET /api/admin/audit-logs` answers for these query parameters, as a status and a body.
- * Newest first; an exact `user_id` and `action`; the period; a cursor that holds the query it
+ * Newest first; an exact `user_id`, `action`, `result`, `severity` and `client_id`; the period; a cursor that holds the query it
  * came from; `page` other than 1 is refused.
  */
 export function answerUserAuditList(
@@ -223,6 +223,9 @@ export function answerUserAuditList(
 	const size = options.pageSize ? Math.min(limit, options.pageSize) : limit;
 	const userId = params.get('user_id');
 	const action = params.get('action');
+	const result = params.get('result');
+	const severity = params.get('severity');
+	const clientId = params.get('client_id');
 	const start = params.get('start_date');
 	const end = params.get('end_date');
 	const startMs = start ? Date.parse(start) : null;
@@ -236,13 +239,16 @@ export function answerUserAuditList(
 			return (
 				(!userId || row.userId === userId) &&
 				(!action || row.action === action) &&
+				(!result || row.result === result) &&
+				(!severity || row.severity === severity) &&
+				(!clientId || row.clientId === clientId) &&
 				(startMs === null || at >= startMs) &&
 				(endMs === null || at <= endMs) &&
 				(!options.hotOnly || at >= oldest)
 			);
 		});
 
-	const scope = JSON.stringify([userId, action, start, end]);
+	const scope = JSON.stringify([userId, action, result, severity, clientId, start, end]);
 	let from = 0;
 	const cursor = params.get('cursor');
 	if (cursor) {

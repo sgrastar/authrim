@@ -9,6 +9,7 @@ interface NfOptions {
   snapshotId?: string;
   sourceDataset: string;
   equals?: Record<string, string[]>;
+  dictionarySkip?: boolean;
 }
 const nf = vi.hoisted(() => vi.fn<(options: NfOptions) => Promise<unknown>>());
 vi.mock('@authrim/ar-lib-logging/iceberg', async (importOriginal) => ({
@@ -136,6 +137,26 @@ describe('readNewestFirstPage', () => {
       equals,
     });
     expect(nf.mock.calls.at(-1)?.[0]).not.toHaveProperty('equals');
+  });
+
+  it('asks the reader to skip files by dictionary only with a filter and while not switched off', async () => {
+    nf.mockResolvedValue(page([rec('a', 100)]));
+    const equals = { action: ['signin'] };
+    await port().readNewestFirstPage({ ...input, equals });
+    expect(nf.mock.calls.at(-1)?.[0]).toMatchObject({ dictionarySkip: true });
+    await port().readNewestFirstPage(input);
+    expect(nf.mock.calls.at(-1)?.[0]).not.toHaveProperty('dictionarySkip');
+    await port(pipeline, { AUTHRIM_LOG_ARCHIVE_DICTIONARY_SKIP: 'off' }).readNewestFirstPage({
+      ...input,
+      equals,
+    });
+    expect(nf.mock.calls.at(-1)?.[0]).toMatchObject({ equals });
+    expect(nf.mock.calls.at(-1)?.[0]).not.toHaveProperty('dictionarySkip');
+    await port(pipeline, { AUTHRIM_LOG_ARCHIVE_ROW_FILTERS: 'off' }).readNewestFirstPage({
+      ...input,
+      equals,
+    });
+    expect(nf.mock.calls.at(-1)?.[0]).not.toHaveProperty('dictionarySkip');
   });
 
   it('hands the file summary cache to the reader unless it is switched off', async () => {

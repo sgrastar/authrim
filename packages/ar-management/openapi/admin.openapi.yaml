@@ -2562,6 +2562,27 @@ paths:
           description: Only events about this resource id.
           schema:
             type: string
+        - name: result
+          in: query
+          required: false
+          description: Only events with this outcome. Any other value is refused with 400.
+          schema:
+            type: string
+            enum: [success, failure, partial]
+        - name: severity
+          in: query
+          required: false
+          description: Only events of this severity. Any other value is refused with 400.
+          schema:
+            type: string
+            enum: [debug, info, warn, error, critical]
+        - name: client_id
+          in: query
+          required: false
+          description: Only events of this application (client id), matched exactly.
+          schema:
+            type: string
+            maxLength: 256
         - name: start_date
           in: query
           required: false
@@ -2607,7 +2628,7 @@ paths:
         log_query_incomplete instead of partial statistics or an empty success.
 
 
-        Requires `admin:audit:read`. There is no actor, severity, result or free-text filter.
+        Requires `admin:audit:read`. There is no actor or free-text filter.
 
 
         This is the end-user audit log. Admin configuration changes (screens, flows, clients,
@@ -2618,7 +2639,7 @@ paths:
 
 
         Cost: the whole requested period is read and decrypted, and the filters (`user_id`,
-        `action`, `resource_*`) are applied afterwards, within a budget of 10,000 records and 4
+        `action`, `result`, `severity`, `client_id`, `resource_*`) are applied afterwards, within a budget of 10,000 records and 4
         MiB. A request over the budget, or a reader failure, returns 503 `log_query_incomplete`
         with `complete: false`; narrow the period. Without `start_date` and `end_date` the whole
         tenant history is read, so always send a bounded period.

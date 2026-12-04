@@ -21,7 +21,7 @@ describe('fake user audit log', () => {
 		expect(USER_AUDIT_NOW - oldest).toBeGreaterThan(6 * 86_400_000);
 	});
 
-	it('honours the user, event and period filters', async () => {
+	it('honours the user, event, result, severity, app and period filters', async () => {
 		const client = createFakeUserAudit({ pageSize: 100 });
 		const user = SAMPLE_USER_IDS[0];
 		const mine = await client.list({ from: day(7), to, userId: user });
@@ -30,6 +30,18 @@ describe('fake user audit log', () => {
 
 		const failures = await client.list({ from: day(7), to, action: 'auth.password.failed' });
 		expect(failures.entries.every((e) => e.action === 'auth.password.failed')).toBe(true);
+
+		const failed = await client.list({ from: day(7), to, result: 'failure' });
+		expect(failed.entries.length).toBeGreaterThan(0);
+		expect(failed.entries.every((e) => e.result === 'failure')).toBe(true);
+
+		const warned = await client.list({ from: day(7), to, severity: 'warn' });
+		expect(warned.entries.length).toBeGreaterThan(0);
+		expect(warned.entries.every((e) => e.severity === 'warn')).toBe(true);
+
+		const app = await client.list({ from: day(7), to, clientId: 'app_billing' });
+		expect(app.entries.length).toBeGreaterThan(0);
+		expect(app.entries.every((e) => e.clientId === 'app_billing')).toBe(true);
 
 		const lastDay = await client.list({ from: day(1), to });
 		const week = await client.list({ from: day(7), to });

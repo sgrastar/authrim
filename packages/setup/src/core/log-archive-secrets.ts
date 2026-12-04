@@ -8,6 +8,8 @@ import { readPrivateFileSecurely, writePrivateFileAtomically } from './atomic-fi
 import { loadLockFileAuto } from './lock.js';
 import { loadProvisioningIntent } from './provisioning-intent.js';
 import { getEnvironmentPaths } from './paths.js';
+import { deriveLogArchiveColdPlace } from './log-archive-cold.js';
+import type { LogArchiveConfig } from './log-archive-config.js';
 import { ensureLogArchiveRootKeyring } from './log-archive-root-keyring.js';
 
 export interface LogArchiveCatalogSecrets {
@@ -41,6 +43,7 @@ export interface LogArchiveStagedEvidence extends LogArchiveStageBinding {
 const FILES = {
   readToken: 'log_archive_catalog_read_token.txt',
   writeToken: 'log_archive_catalog_write_token.txt',
+  coldWriteToken: 'log_archive_cold_catalog_write_token.txt',
 } as const;
 
 function pendingPath(baseDir: string, environment: string): string {
@@ -419,4 +422,48 @@ export async function markStagedLogArchiveBootstrapRevoked(
     }),
     0o600
   );
+}
+
+/** The cold bucket's write token: the explicit environment override, else the published key file. */
+export async function loadLogArchiveColdWriteToken(keysDir: string): Promise<string> {
+  const fromEnvironment = process.env.LOG_ARCHIVE_COLD_CATALOG_WRITE_TOKEN?.trim();
+  if (fromEnvironment) return assertColdTokenShape(fromEnvironment);
+  const token = (
+    await readPrivateFileSecurely(join(keysDir, FILES.coldWriteToken), {
+      maxBytes: 16 * 1024,
+      invalidError: 'log_archive_secret_file_invalid',
+      permissionsError: 'log_archive_secret_file_permissions_invalid',
+    })
+  )?.trim();
+  if (!token) throw new Error('log_archive_cold_write_token_missing');
+  return assertColdTokenShape(token);
+}
+
+/**
+ * provisionResources options for the cold archive: empty unless the config opts in, so a hot-only
+ * environment never reads a cold token. The bucket name is derived, never taken from input.
+ */
+export async function logArchiveColdProvisionOptions(
+  logging: { archive: LogArchiveConfig; cold?: { enabled: true } } | undefined,
+  keysDir: string
+): Promise<{ logArchiveColdBucketName?: string; logArchiveColdWriteToken?: string }> {
+  if (!logging?.cold?.enabled) return {};
+  return {
+    logArchiveColdBucketName: deriveLogArchiveColdPlace(logging.archive).bucketName,
+    logArchiveColdWriteToken: await loadLogArchiveColdWriteToken(keysDir),
+  };
+}
+
+/** A header value: no whitespace or control characters, so a bad value can never reach an error text. */
+export function assertColdTokenShape(token: string): string {
+  if (!/^[\x21-\x7e]{1,4096}$/u.test(token))
+    throw new Error('log_archive_cold_write_token_invalid');
+  return token;
+}
+
+/** The derived cold bucket name when the config opts in, else undefined (no token is read). */
+export function logArchiveColdBucketNameOf(
+  logging: { archive: LogArchiveConfig; cold?: { enabled: true } } | undefined
+): string | undefined {
+  return logging?.cold?.enabled ? deriveLogArchiveColdPlace(logging.archive).bucketName : undefined;
 }

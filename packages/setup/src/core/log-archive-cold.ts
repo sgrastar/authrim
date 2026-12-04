@@ -421,3 +421,44 @@ export async function provisionLogArchiveCold(
     activation,
   };
 }
+
+/** Opted-in environments are complete only with a cold lock that matches the config's derived place. */
+export function hasCompleteLogArchiveColdState(input: {
+  logging: { archive: LogArchiveConfig; cold?: { enabled: true } } | undefined;
+  lock: { logArchiveCold?: unknown; accountId?: string };
+  checkpoints?: Readonly<Record<string, ProvisioningResourceCheckpoint>>;
+}): boolean {
+  if (!input.logging?.cold?.enabled) return input.lock.logArchiveCold === undefined;
+  try {
+    assertLogArchiveColdLockMatches(
+      input.logging.archive,
+      input.lock.logArchiveCold,
+      input.lock.accountId
+    );
+    if (!input.checkpoints) return true;
+    const locked = input.lock.logArchiveCold as LogArchiveColdLock;
+    const checkpoint = input.checkpoints[`catalog:${LOG_ARCHIVE_COLD_CATALOG_BINDING}`];
+    return (
+      checkpoint?.state === 'created' &&
+      checkpoint.name === locked.bucketName &&
+      checkpoint.id === locked.catalog.id
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** Hot plan plus the cold resources when the config opts in; no token is read. */
+export function withLogArchiveColdPlan<T extends { resources: ProvisioningResourceIdentity[] }>(
+  plan: T,
+  logging: { archive: LogArchiveConfig; cold?: { enabled: true } }
+): T {
+  if (!logging.cold?.enabled) return plan;
+  return {
+    ...plan,
+    resources: [
+      ...plan.resources,
+      ...planLogArchiveCold(deriveLogArchiveColdPlace(logging.archive)).resources,
+    ],
+  };
+}

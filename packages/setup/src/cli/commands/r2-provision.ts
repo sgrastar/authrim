@@ -1,3 +1,4 @@
+import { logArchiveColdBucketNameOf } from '../../core/log-archive-secrets.js';
 import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import chalk from 'chalk';
@@ -92,6 +93,7 @@ export async function r2ProvisionCommand(options: R2ProvisionOptions): Promise<v
   }
   const requiredBuckets = getRequiredR2Buckets(env, {
     logArchiveBucketName: config.logging?.archive.bucketName,
+    logArchiveColdBucketName: logArchiveColdBucketNameOf(config.logging),
   });
   const missingBuckets = requiredBuckets.filter((bucket) => !lock.r2?.[bucket.binding]?.name);
   const legacyBuckets = requiredBuckets.filter((bucket) => {
@@ -317,6 +319,7 @@ export async function r2ProvisionCommand(options: R2ProvisionOptions): Promise<v
     }
     const provisionedBuckets = await provisionR2Buckets(env, {
       logArchiveBucketName: config.logging?.archive.bucketName,
+      logArchiveColdBucketName: logArchiveColdBucketNameOf(config.logging),
       existing: resourceBaseLock.r2,
       onProgress: (message) => console.log(chalk.gray(message)),
     });

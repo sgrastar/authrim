@@ -39,7 +39,8 @@ describe('user audit labels', () => {
 		expect(resultOf({ result: 'failure' })).toBe('failure');
 		expect(resultOf({ result: null })).toBeNull();
 		expect(resultOf({})).toBeNull();
-		expect(resultOf({ result: 'partial' as never })).toBeNull();
+		expect(resultOf({ result: 'partial' })).toBe('partial');
+		expect(resultOf({ result: 'unknown' as never })).toBeNull();
 	});
 
 	it('shows metadata only when there is some', () => {
