@@ -6,7 +6,8 @@
 		AdminAuditClient,
 		AdminAuditEntry,
 		AuditPosition,
-		AuditResult
+		AuditResult,
+		AuditSeverity
 	} from '#lib/api/admin-audit.js';
 	import { ApiError } from '#lib/api/api-error.js';
 	import { hasMessage, t } from '#lib/i18n/i18n.svelte.js';
@@ -29,12 +30,14 @@
 	import {
 		RESULT_LABEL,
 		RESULT_TONE,
+		SEVERITY_LABEL,
 		actionLabelKey,
 		actorKindKey,
 		actorName,
 		isStepUp,
 		stepUpFacts
 	} from './audit-labels';
+	import { SEVERITIES } from './system-log-labels';
 
 	/**
 	 * Monitoring → Admin activity: what administrators did in the selected tenant, newest first,
@@ -62,6 +65,7 @@
 	let range = $state<DateRange>(initialRange);
 	let action = $state('');
 	let result = $state<'' | AuditResult>('');
+	let severity = $state<'' | AuditSeverity>('');
 	let actor = $state('');
 
 	let actions = $state<string[]>([]);
@@ -77,7 +81,7 @@
 	let selectedId = $state<string | null>(null);
 	const selected = $derived(rows.find((row) => row.id === selectedId) ?? null);
 
-	const filtered = $derived(range.preset !== '7d' || !!action || !!result || !!actor);
+	const filtered = $derived(range.preset !== '7d' || !!action || !!result || !!severity || !!actor);
 
 	/**
 	 * The period of the list being shown, fixed when it is read from the top: the next pages must
@@ -91,6 +95,7 @@
 			actor: actor.trim() || undefined,
 			action: action || undefined,
 			result: result || undefined,
+			severity: severity || undefined,
 			from,
 			to,
 			at
@@ -168,7 +173,7 @@
 
 	// The filters (and who is looking) decide the list: read it again from the top when they change.
 	$effect(() => {
-		void [JSON.stringify(range), action, result, actor, canRead];
+		void [JSON.stringify(range), action, result, severity, actor, canRead];
 		untrack(load);
 	});
 
@@ -190,10 +195,16 @@
 		})
 	]);
 
+	const severityChoices = $derived([
+		{ value: '', label: t('aud.filter.severity.all') },
+		...SEVERITIES.map((level) => ({ value: level, label: t(SEVERITY_LABEL[level]) }))
+	]);
+
 	function clear(): void {
 		range = { preset: '7d' };
 		action = '';
 		result = '';
+		severity = '';
 		actor = '';
 	}
 </script>
@@ -233,6 +244,13 @@
 					{ value: 'failure', label: t('aud.result.failure') }
 				]}
 				bind:value={() => result, (value) => (result = value as '' | AuditResult)}
+			/>
+			<Select
+				label={t('aud.filter.severity')}
+				hideLabel
+				size="sm"
+				options={severityChoices}
+				bind:value={() => severity, (value) => (severity = value as '' | AuditSeverity)}
 			/>
 		</FilterBar>
 

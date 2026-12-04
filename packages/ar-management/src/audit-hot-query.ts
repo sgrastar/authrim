@@ -58,7 +58,7 @@ export async function getAuditHotQuerySupport(
   tenantId: string,
   readOptions?: Pick<
     Parameters<typeof createLogReadAdapter>[0],
-    'window' | 'page' | 'onCoverage' | 'excludeRow'
+    'window' | 'page' | 'onCoverage' | 'excludeRow' | 'equals'
   > & {
     storedCursorTime?: number;
   }

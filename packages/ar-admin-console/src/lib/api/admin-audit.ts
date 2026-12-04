@@ -52,6 +52,7 @@ export interface AdminAuditQuery {
 	actor?: string;
 	action?: string;
 	result?: AuditResult;
+	severity?: AuditSeverity;
 	from?: Date;
 	to?: Date;
 	/** Where to start; the first page when omitted. */
@@ -87,6 +88,7 @@ export function auditListParams(query: AdminAuditQuery): URLSearchParams {
 	if (query.actor) params.set('admin_user_id', query.actor);
 	if (query.action) params.set('action', query.action);
 	if (query.result) params.set('result', query.result);
+	if (query.severity) params.set('severity', query.severity);
 	// Instants, not days: the API reads a bare date as the whole day.
 	if (query.from) params.set('start_date', query.from.toISOString());
 	if (query.to) params.set('end_date', query.to.toISOString());

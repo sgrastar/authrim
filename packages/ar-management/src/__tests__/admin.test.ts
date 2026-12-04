@@ -36,6 +36,7 @@ vi.mock('../../../ar-lib-core/dist/repositories/pii/audit-log', async (original)
   },
 }));
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import type { Context } from 'hono';
 import type { DatabaseAdapter, Env, GuestLifecycleRow } from '@authrim/ar-lib-core';
 import { createAuditLogFromContext, NotificationQuotaExceededError } from '@authrim/ar-lib-core';
 import { logProducerFixture } from '../../../../test/helpers/log-iceberg-producer-fixture.mjs';
@@ -1954,6 +1955,95 @@ describe('Admin API Handlers', () => {
         c.env,
         expect.objectContaining({ tenantId: 'default', sourceDataset: 'core.event_log' })
       );
+    });
+    // createMockContext is untyped; the handler is called with a typed context.
+    const typedContext = (options: Parameters<typeof createMockContext>[0] = {}) =>
+      createMockContext(options) as unknown as Context<{ Bindings: Env }>;
+
+    it('passes result, severity, client_id and action to the archive read and to the SQL', async () => {
+      const base = {
+        tenant_id: 'default',
+        anonymized_user_id: null,
+        event_type: 'auth.login.failed',
+        event_category: 'auth',
+        result: 'failure',
+        severity: 'warn',
+        client_id: 'client-1',
+        created_at: Date.now(),
+        details_json: '{}',
+      };
+      logReadRows.push(
+        { ...base, id: 'match' },
+        { ...base, id: 'other-result', result: 'success' },
+        { ...base, id: 'other-severity', severity: 'info' },
+        { ...base, id: 'other-client', client_id: 'client-2' },
+        { ...base, id: 'other-action', event_type: 'auth.login.succeeded' }
+      );
+      const c = typedContext({
+        query: {
+          result: 'failure',
+          severity: 'warn',
+          client_id: 'client-1',
+          action: 'auth.login.failed',
+        },
+      });
+
+      const response = await adminAuditLogListHandler(c);
+
+      expect(response.status).toBe(200);
+      expect(readNewLogs).toHaveBeenCalledWith(
+        c.env,
+        expect.objectContaining({
+          equals: {
+            action: ['auth.login.failed'],
+            result: ['failure'],
+            severity: ['warn'],
+            client_id: ['client-1'],
+          },
+        })
+      );
+      await expect(response.json()).resolves.toMatchObject({
+        entries: [expect.objectContaining({ id: 'match' })],
+      });
+    });
+
+    it('accepts the partial result and a 256-character client_id', async () => {
+      const c = typedContext({ query: { result: 'partial', client_id: 'a'.repeat(256) } });
+
+      const response = await adminAuditLogListHandler(c);
+
+      expect(response.status).toBe(200);
+      expect(readNewLogs).toHaveBeenCalledWith(
+        c.env,
+        expect.objectContaining({
+          equals: { result: ['partial'], client_id: ['a'.repeat(256)] },
+        })
+      );
+    });
+
+    it('still refuses page 2 when the user has no anonymization mapping', async () => {
+      const piiDb = createSqlAwareMockDB(() => null);
+      const c = typedContext({
+        query: { user_id: 'user-without-map', page: '2' },
+        dbPII: piiDb,
+      });
+
+      const response = await adminAuditLogListHandler(c);
+
+      expect(response.status).toBe(400);
+    });
+
+    it.each([
+      ['result', 'maybe'],
+      ['severity', 'warning'],
+      ['client_id', 'bad id with spaces'],
+    ])('refuses an invalid %s filter with 400', async (name, value) => {
+      const c = typedContext({ query: { [name]: value } });
+
+      const response = await adminAuditLogListHandler(c);
+
+      expect(response.status).toBe(400);
+      await expect(response.json()).resolves.toMatchObject({ error: 'invalid_request' });
     });
   });
 
