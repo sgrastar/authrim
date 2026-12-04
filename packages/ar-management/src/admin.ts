@@ -1,4 +1,9 @@
-import { logCoverageHeaders, logDetailWindow, logPageRequest } from './log-read-adapter';
+import {
+  archiveEquals,
+  logCoverageHeaders,
+  logDetailWindow,
+  logPageRequest,
+} from './log-read-adapter';
 import { logQueryErrorResponse } from './log-archive-query';
 /**
  * Admin API Endpoints
@@ -1315,6 +1320,10 @@ export async function adminUserAnonymizeHandler(c: Context<{ Bindings: Env }>) {
  * GET /api/admin/audit-log
  * List audit log entries with filtering and pagination
  */
+const AUDIT_LOG_RESULTS = ['success', 'failure', 'partial'];
+const AUDIT_LOG_SEVERITIES = ['debug', 'info', 'warn', 'error', 'critical'];
+const AUDIT_LOG_CLIENT_ID_PATTERN = /^[A-Za-z0-9._~:/@+=-]{1,256}$/;
+
 export async function adminAuditLogListHandler(c: Context<{ Bindings: Env }>) {
   try {
     const tenantId = getTenantIdFromContext(c);
@@ -1323,20 +1332,71 @@ export async function adminAuditLogListHandler(c: Context<{ Bindings: Env }>) {
     const page = parseInt(c.req.query('page') || '1', 10);
     const limit = Math.min(parseInt(c.req.query('limit') || '20', 10), 100);
     const offset = (page - 1) * limit;
-    const hotQuery = await getAuditHotQuerySupport(c.env, tenantId, {
-      onCoverage: logCoverageHeaders(c),
-      page: logPageRequest(c, tenantId, limit),
-      // Admin configuration changes that older releases wrote here belong to the admin audit log.
-      excludeRow: isAdminOperationCoreEventRow,
-    });
-
     // Filters
     const userId = c.req.query('user_id');
     const action = c.req.query('action');
     const resourceType = c.req.query('resource_type');
     const resourceId = c.req.query('resource_id');
+    const resultFilter = c.req.query('result');
+    const severityFilter = c.req.query('severity');
+    const clientIdFilter = c.req.query('client_id');
     const startDate = c.req.query('start_date'); // ISO 8601 format
     const endDate = c.req.query('end_date'); // ISO 8601 format
+
+    if (resultFilter && !AUDIT_LOG_RESULTS.includes(resultFilter)) {
+      return c.json(
+        {
+          error: 'invalid_request',
+          error_description: 'result must be success, failure or partial',
+        },
+        400
+      );
+    }
+    if (severityFilter && !AUDIT_LOG_SEVERITIES.includes(severityFilter)) {
+      return c.json(
+        {
+          error: 'invalid_request',
+          error_description: 'severity must be one of debug, info, warn, error, critical',
+        },
+        400
+      );
+    }
+    if (clientIdFilter && !AUDIT_LOG_CLIENT_ID_PATTERN.test(clientIdFilter)) {
+      return c.json(
+        { error: 'invalid_request', error_description: 'client_id is not a valid client id' },
+        400
+      );
+    }
+
+    // The log is unified (event_log): a user is matched by their anonymized id, which is also the
+    // archive's plaintext `subject_id`, so the lookup comes before the read is built.
+    let anonymizedUserId: string | null = null;
+    if (userId) {
+      anonymizedUserId = await resolveAuditUserAnonymizedId(c, tenantId, userId);
+      if (!anonymizedUserId) {
+        // Still validates the page and cursor (building the read refuses a bad one) before the
+        // empty answer, as a list with a known user does.
+        await getAuditHotQuerySupport(c.env, tenantId, {
+          page: logPageRequest(c, tenantId, limit),
+        });
+        return c.json(emptyAuditLogListResponse(page, limit));
+      }
+    }
+
+    const hotQuery = await getAuditHotQuerySupport(c.env, tenantId, {
+      onCoverage: logCoverageHeaders(c),
+      page: logPageRequest(c, tenantId, limit),
+      // Admin configuration changes that older releases wrote here belong to the admin audit log.
+      excludeRow: isAdminOperationCoreEventRow,
+      // Each of these is also a SQL condition below; the archive read only decodes fewer rows.
+      equals: archiveEquals({
+        subject_id: anonymizedUserId ? [anonymizedUserId] : undefined,
+        action: action ? [action] : undefined,
+        result: resultFilter ? [resultFilter] : undefined,
+        severity: severityFilter ? [severityFilter] : undefined,
+        client_id: clientIdFilter ? [clientIdFilter] : undefined,
+      }),
+    });
 
     if (!hotQuery.supported || !hotQuery.context) {
       return createAuditHotQueryUnsupportedResponse(c, hotQuery);
@@ -1354,18 +1414,29 @@ export async function adminAuditLogListHandler(c: Context<{ Bindings: Env }>) {
         conditions.push('user_id = ?');
         params.push(userId);
       } else {
-        const anonymizedUserId = await resolveAuditUserAnonymizedId(c, tenantId, userId);
-        if (!anonymizedUserId) {
-          return c.json(emptyAuditLogListResponse(page, limit));
-        }
         conditions.push('anonymized_user_id = ?');
-        params.push(anonymizedUserId);
+        params.push(anonymizedUserId as string);
       }
     }
 
     if (action) {
       conditions.push(`${actionColumn} = ?`);
       params.push(action);
+    }
+
+    if (context.mode === 'unified') {
+      if (resultFilter) {
+        conditions.push('result = ?');
+        params.push(resultFilter);
+      }
+      if (clientIdFilter) {
+        conditions.push('client_id = ?');
+        params.push(clientIdFilter);
+      }
+    }
+    if (severityFilter) {
+      conditions.push('severity = ?');
+      params.push(severityFilter);
     }
 
     const resourceFilter = buildAuditResourceFilter(context, resourceType, resourceId);

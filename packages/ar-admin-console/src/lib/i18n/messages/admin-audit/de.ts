@@ -8,6 +8,8 @@ export const deAdminAudit: Record<keyof typeof jaAdminAudit, string> = {
 	'aud.filter.action.all': 'Alle Vorgänge',
 	'aud.filter.result': 'Ergebnis',
 	'aud.filter.result.all': 'Alle Ergebnisse',
+	'aud.filter.severity': 'Schweregrad',
+	'aud.filter.severity.all': 'Alle Schweregrade',
 	'aud.filter.actor': 'Administrator-ID',
 	'aud.result.success': 'Erfolgreich',
 	'aud.result.failure': 'Fehlgeschlagen',

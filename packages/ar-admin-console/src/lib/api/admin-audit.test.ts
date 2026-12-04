@@ -7,6 +7,7 @@ describe('admin audit client', () => {
 			actor: 'adm_1',
 			action: 'admin.role.grant',
 			result: 'failure',
+			severity: 'warn',
 			from: new Date('2026-11-07T09:00:00Z'),
 			to: new Date('2026-11-07T10:30:00Z')
 		});
@@ -16,6 +17,7 @@ describe('admin audit client', () => {
 			admin_user_id: 'adm_1',
 			action: 'admin.role.grant',
 			result: 'failure',
+			severity: 'warn',
 			start_date: '2026-11-07T09:00:00.000Z',
 			end_date: '2026-11-07T10:30:00.000Z'
 		});

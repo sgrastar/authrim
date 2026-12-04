@@ -2,11 +2,13 @@
 	import { untrack } from 'svelte';
 	import { hasPermission, type AdminAccess } from '#lib/access/access.js';
 	import { adminAccess } from '#lib/access/admin-access.svelte.js';
+	import type { AuditSeverity } from '#lib/api/admin-audit.js';
 	import { ApiError } from '#lib/api/api-error.js';
 	import {
 		isIncompleteError,
 		type UserAuditClient,
-		type UserAuditEntry
+		type UserAuditEntry,
+		type UserAuditResult
 	} from '#lib/api/user-audit.js';
 	import { hasMessage, t } from '#lib/i18n/i18n.svelte.js';
 	import Callout from '#lib/ui/patterns/Callout.svelte';
@@ -38,13 +40,15 @@
 		eventLabelKey,
 		eventOptions,
 		isAdminAction,
-		resultOf
+		resultOf,
+		SEVERITY_LABEL
 	} from './user-audit-labels';
+	import { SEVERITIES } from './system-log-labels';
 
 	/**
 	 * Monitoring → Audit logs: what end users did and what happened to their accounts in the
 	 * selected tenant (sign-ins, sessions, tokens, consents, account changes), newest first,
-	 * narrowed by period, event and user, with one event in full above the list.
+	 * narrowed by period, event, result, severity, app and user, with one event in full above the list.
 	 *
 	 * The API reads the whole period before it filters, so the period is always bounded (the last
 	 * 24 hours at first) and a period that is too large says so instead of showing a partial list.
@@ -80,6 +84,9 @@
 	// svelte-ignore state_referenced_locally
 	let range = $state<DateRange>(initialRange);
 	let event = $state('');
+	let resultFilter = $state<'' | UserAuditResult>('');
+	let severity = $state<'' | AuditSeverity>('');
+	let clientId = $state('');
 	// svelte-ignore state_referenced_locally
 	let userId = $state(initialUserId.trim());
 
@@ -95,7 +102,9 @@
 	let selectedId = $state<string | null>(null);
 	const selected = $derived(rows.find((row) => row.id === selectedId) ?? null);
 
-	const filtered = $derived(range.preset !== '24h' || !!event || !!userId);
+	const filtered = $derived(
+		range.preset !== '24h' || !!event || !!userId || !!resultFilter || !!severity || !!clientId
+	);
 
 	/**
 	 * The period of the list being shown, fixed when it is read from the top: the next pages must
@@ -117,6 +126,9 @@
 			...bounds,
 			userId: userId || undefined,
 			action: event || undefined,
+			result: resultFilter || undefined,
+			severity: severity || undefined,
+			clientId: clientId || undefined,
 			cursor
 		};
 	}
@@ -190,16 +202,24 @@
 
 	// The filters (and who is looking) decide the list: read it again from the top when they change.
 	$effect(() => {
-		void [JSON.stringify(range), event, userId, canRead];
+		void [JSON.stringify(range), event, userId, resultFilter, severity, clientId, canRead];
 		untrack(load);
 	});
 
 	const eventChoices = $derived(eventOptions(t, hasMessage, event));
 
+	const severityChoices = $derived([
+		{ value: '', label: t('uaud.filter.severity.all') },
+		...SEVERITIES.map((level) => ({ value: level, label: t(SEVERITY_LABEL[level]) }))
+	]);
+
 	function clear(): void {
 		range = { preset: '24h' };
 		event = '';
 		userId = '';
+		resultFilter = '';
+		severity = '';
+		clientId = '';
 	}
 </script>
 
@@ -231,6 +251,33 @@
 				size="sm"
 				options={eventChoices}
 				bind:value={event}
+			/>
+			<Select
+				label={t('uaud.filter.result')}
+				hideLabel
+				size="sm"
+				options={[
+					{ value: '', label: t('uaud.filter.result.all') },
+					{ value: 'success', label: t('uaud.result.success') },
+					{ value: 'failure', label: t('uaud.result.failure') },
+					{ value: 'partial', label: t('uaud.result.partial') }
+				]}
+				bind:value={() => resultFilter, (value) => (resultFilter = value as '' | UserAuditResult)}
+			/>
+			<Select
+				label={t('uaud.filter.severity')}
+				hideLabel
+				size="sm"
+				options={severityChoices}
+				bind:value={() => severity, (value) => (severity = value as '' | AuditSeverity)}
+			/>
+			<SearchField
+				label={t('uaud.filter.client')}
+				placeholder={t('uaud.filter.client')}
+				size="sm"
+				delay={300}
+				value={clientId}
+				onsearch={(value) => (clientId = value.trim())}
 			/>
 		</FilterBar>
 

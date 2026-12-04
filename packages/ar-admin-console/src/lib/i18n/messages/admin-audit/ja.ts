@@ -6,6 +6,8 @@ export const jaAdminAudit = {
 	'aud.filter.action.all': 'すべての操作',
 	'aud.filter.result': '結果',
 	'aud.filter.result.all': 'すべての結果',
+	'aud.filter.severity': '重大度',
+	'aud.filter.severity.all': 'すべての重大度',
 	'aud.filter.actor': '管理者 ID',
 	'aud.result.success': '成功',
 	'aud.result.failure': '失敗',
