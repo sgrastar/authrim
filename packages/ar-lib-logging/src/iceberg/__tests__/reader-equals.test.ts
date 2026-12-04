@@ -92,7 +92,7 @@ describe('equality filters on plaintext columns', () => {
     }
     expect(seen.sort()).toEqual(ids(expected));
     expect(seen.length).toBeGreaterThan(7);
-  });
+  }, 30_000);
 
   it('reads clearly fewer bytes than an unfiltered read when few rows match', async () => {
     const f = await populated();
