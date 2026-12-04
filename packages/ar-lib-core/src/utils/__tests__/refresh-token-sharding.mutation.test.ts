@@ -584,6 +584,28 @@ describe('saveRefreshTokenShardConfig', () => {
     expect(kv.get).toHaveBeenCalledTimes(2);
   });
 
+  it('does not let a read that began before a clear re-cache when no epoch existed yet', async () => {
+    let release: (() => void) | undefined;
+    const kv = makeKv({ [buildShardConfigKvKey(null, 't')]: cfg({ currentGeneration: 2 }) });
+    const original = kv.get.getMockImplementation()!;
+    kv.get.mockImplementationOnce(async (key: string) => {
+      const before = await original(key);
+      await new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      return before;
+    });
+    const env = { AUTHRIM_CONFIG: kv } as unknown as Env;
+    const stale = getRefreshTokenShardConfig(env, 'c', 't');
+    await Promise.resolve();
+    // save + clear while the first read is pending: the epoch map restarts from empty
+    await saveRefreshTokenShardConfig(env, 'c', cfg({ currentGeneration: 9 }), 't');
+    clearShardConfigCache();
+    release?.();
+    expect((await stale).currentGeneration).toBe(2);
+    expect((await getRefreshTokenShardConfig(env, 'c', 't')).currentGeneration).toBe(9);
+  });
+
   it('keeps an in-flight read from re-populating the cache after a save', async () => {
     let release: (() => void) | undefined;
     const kv = makeKv({ [buildShardConfigKvKey(null, 't')]: cfg({ currentGeneration: 2 }) });

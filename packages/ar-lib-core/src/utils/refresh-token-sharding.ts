@@ -391,6 +391,9 @@ export function getRefreshTokenRotatorId(
  */
 const shardConfigCache = new Map<string, { config: RefreshTokenShardConfig; expiresAt: number }>();
 const shardConfigEpochs = new Map<string, number>();
+// Bumped on every clearShardConfigCache(); never reset, so a read that started before a clear can
+// never match (the per-key epochs are cleared along with the cache and restart from 0).
+let shardConfigClearCount = 0;
 
 function validateRefreshTokenShardConfig(value: unknown): RefreshTokenShardConfig {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
@@ -470,6 +473,7 @@ export async function getRefreshTokenShardConfig(
   }
 
   const loadEpoch = shardConfigEpochs.get(cacheKey) ?? 0;
+  const loadClearCount = shardConfigClearCount;
   // Keep only a numeric epoch in isolate scope. Sharing an in-flight Promise across
   // Cloudflare request contexts can make the consumer request impossible to complete.
   shardConfigEpochs.set(cacheKey, loadEpoch);
@@ -495,7 +499,10 @@ export async function getRefreshTokenShardConfig(
     };
   }
 
-  if ((shardConfigEpochs.get(cacheKey) ?? 0) === loadEpoch) {
+  if (
+    shardConfigClearCount === loadClearCount &&
+    (shardConfigEpochs.get(cacheKey) ?? 0) === loadEpoch
+  ) {
     shardConfigCache.set(cacheKey, {
       config,
       expiresAt: Date.now() + SHARD_CONFIG_CACHE_TTL_MS,
@@ -556,6 +563,7 @@ export async function saveRefreshTokenShardConfig(
 export function clearShardConfigCache(): void {
   shardConfigCache.clear();
   shardConfigEpochs.clear();
+  shardConfigClearCount += 1;
 }
 
 // =============================================================================
