@@ -54,8 +54,10 @@ const jtis = (rows: Array<{ jti: string }>) => rows.map((r) => r.jti).sort();
 beforeEach(() => {
   const made = sqliteAdapter('core');
   db = made.db;
-  db.exec('PRAGMA foreign_keys = OFF');
   adapter = made.adapter;
+  for (const id of ['u1', 'u2', 'x']) {
+    db.prepare('INSERT INTO users_core (id, created_at, updated_at) VALUES (?, 0, 0)').run(id);
+  }
 });
 
 const rec = (over: Record<string, unknown> = {}) => ({
@@ -103,6 +105,16 @@ describe('recordRefreshTokenFamilyIndex', () => {
 });
 
 describe('adapter plumbing', () => {
+  it('keeps the foreign key to the user, so an index row cannot outlive or precede its user', async () => {
+    await expect(
+      recordRefreshTokenFamilyIndex(adapter, rec({ jti: 'orphan', userId: 'no-such-user' }))
+    ).rejects.toThrow();
+    expect(all()).toEqual([]);
+    seed([{ jti: 'gone', user_id: 'u2' }]);
+    db.prepare('DELETE FROM users_core WHERE id = ?').run('u2');
+    expect(all()).toEqual([]);
+  });
+
   it('looks up the existing row by jti', async () => {
     const queryOne = vi.spyOn(adapter, 'queryOne');
     await recordRefreshTokenFamilyIndex(adapter, rec({ jti: 'lookup-me' }));

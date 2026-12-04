@@ -205,8 +205,6 @@ describe('shard index', () => {
         sha(`${user}:${client}`) % count
       );
     }
-    // the separator matters: a:b + c differs from a + b:c only through the hash input
-    expect(sha('a:b:c')).toBe(sha('a:b:c'));
   });
 
   it('covers the high bit of the hash (unsigned)', async () => {
@@ -591,17 +589,21 @@ describe('saveRefreshTokenShardConfig', () => {
     const kv = makeKv({ [buildShardConfigKvKey(null, 't')]: cfg({ currentGeneration: 2 }) });
     const original = kv.get.getMockImplementation()!;
     kv.get.mockImplementationOnce(async (key: string) => {
+      // the value as it was when the read began: the save below must not leak into it
+      const before = await original(key);
       await new Promise<void>((resolve) => {
         release = resolve;
       });
-      return original(key);
+      return before;
     });
     const env = { AUTHRIM_CONFIG: kv } as unknown as Env;
     const stale = getRefreshTokenShardConfig(env, 'c', 't');
     await Promise.resolve();
     await saveRefreshTokenShardConfig(env, 'c', cfg({ currentGeneration: 9 }), 't');
     release?.();
-    await stale;
+    // the read that began before the save sees the old state...
+    expect((await stale).currentGeneration).toBe(2);
+    // ...but must not be what the next reader gets
     expect((await getRefreshTokenShardConfig(env, 'c', 't')).currentGeneration).toBe(9);
   });
 });

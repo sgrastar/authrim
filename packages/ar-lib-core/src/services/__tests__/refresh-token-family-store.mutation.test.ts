@@ -53,8 +53,10 @@ beforeEach(() => {
   clearShardConfigCache();
   const made = sqliteAdapter('core');
   db = made.db;
-  db.exec('PRAGMA foreign_keys = OFF');
   adapter = made.adapter;
+  for (const id of ['u1', 'u2']) {
+    db.prepare('INSERT INTO users_core (id, created_at, updated_at) VALUES (?, 0, 0)').run(id);
+  }
 });
 
 function seed(
