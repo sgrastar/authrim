@@ -4,6 +4,7 @@ import {
   readSnapshotRecords,
   type IcebergCatalogPort,
   type IcebergObjectStore,
+  type LogArchiveEquals,
   type LogArchiveRecord,
   type IcebergLoadedTable,
 } from '@authrim/ar-lib-logging/iceberg';
@@ -43,6 +44,19 @@ export interface LogIcebergReadScope {
   fromMs?: number;
   toMs?: number;
   now?: number;
+  /**
+   * Equality filters on plaintext archive columns. They only reduce what is read and decrypted;
+   * the caller's SQL must apply the same filters, so results are identical either way.
+   */
+  equals?: LogIcebergEquals;
+}
+export type LogIcebergEquals = LogArchiveEquals;
+/** Row filters apply unless the operator turned them off (AUTHRIM_LOG_ARCHIVE_ROW_FILTERS=off). */
+function rowFilters(
+  env: { AUTHRIM_LOG_ARCHIVE_ROW_FILTERS?: string },
+  input: { equals?: LogIcebergEquals }
+): boolean {
+  return !!input.equals && env.AUTHRIM_LOG_ARCHIVE_ROW_FILTERS !== 'off';
 }
 /**
  * Only datasets whose event_at is stamped by the server when it writes the row can be pruned:
@@ -300,6 +314,7 @@ export function createLogIcebergReadPort(
           ? undefined
           : input.toMs + 1,
       ...(eventId ? { eventIds: [eventId] } : {}),
+      ...(rowFilters(env, input) ? { equals: input.equals } : {}),
       ...logIcebergWindowPruning(
         config.mode,
         input.fromMs,
@@ -447,6 +462,7 @@ export function createLogIcebergReadPort(
           input.toMs === undefined || input.toMs === Number.MAX_SAFE_INTEGER
             ? undefined
             : input.toMs + 1,
+        ...(rowFilters(env, input) ? { equals: input.equals } : {}),
         ...(input.after ? { after: input.after } : {}),
         ...(input.snapshotId === undefined ? {} : { snapshotId: input.snapshotId }),
         ...(ports.readConcurrency === undefined ? {} : { concurrency: ports.readConcurrency }),

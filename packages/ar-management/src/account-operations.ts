@@ -1,4 +1,9 @@
-import { createLogReadAdapter, logCoverageHeaders, logPageRequest } from './log-read-adapter';
+import {
+  archiveEquals,
+  createLogReadAdapter,
+  logCoverageHeaders,
+  logPageRequest,
+} from './log-read-adapter';
 import { logQueryErrorResponse } from './log-archive-query';
 import type { Context } from 'hono';
 import type { Env } from '@authrim/ar-lib-core';
@@ -57,15 +62,6 @@ export async function listAccountOperationsHandler(
   const limit = normalizeLimit(c.req.query('limit'));
   try {
     const page = logPageRequest(c, tenantId, limit);
-    const logRead = createLogReadAdapter({
-      env: c.env,
-      tenantId,
-      adapter: authCtx.coreAdapter,
-      dataset: 'core.event_log',
-      includePendingDeliveries: false,
-      onCoverage: logCoverageHeaders(c),
-      page: { ...page, scope: JSON.stringify([page.scope, accountSession.userId]) },
-    });
     // Session validation has already established the account's routed PII context.
     // Read its current pseudonym only; never create or restore an erased mapping.
     const pii = createPIIContextFromHono(c, tenantId).defaultPiiAdapter;
@@ -74,6 +70,19 @@ export async function listAccountOperationsHandler(
       [tenantId, accountSession.userId],
       { consistencyClass: 'primary_required' }
     );
+    const logRead = createLogReadAdapter({
+      env: c.env,
+      tenantId,
+      adapter: authCtx.coreAdapter,
+      dataset: 'core.event_log',
+      includePendingDeliveries: false,
+      onCoverage: logCoverageHeaders(c),
+      page: { ...page, scope: JSON.stringify([page.scope, accountSession.userId]) },
+      // The archive row's subject is written from the same entry as `anonymized_user_id`, so the
+      // reader can drop other people's rows before decrypting them. The SQL below still applies
+      // the same filter.
+      equals: archiveEquals({ subject_id: subject ? [subject.anonymized_user_id] : undefined }),
+    });
     const rows = await logRead.adapter.query<AccountOperationRow>(
       `SELECT id, event_type AS action, details_json, created_at
        FROM event_log

@@ -8,6 +8,7 @@ interface NfOptions {
   after?: { at: number; id: string };
   snapshotId?: string;
   sourceDataset: string;
+  equals?: Record<string, string[]>;
 }
 const nf = vi.hoisted(() => vi.fn<(options: NfOptions) => Promise<unknown>>());
 vi.mock('@authrim/ar-lib-logging/iceberg', async (importOriginal) => ({
@@ -120,6 +121,20 @@ describe('readNewestFirstPage', () => {
       snapshotId: '7',
       skewMs: 600_000,
     });
+  });
+
+  it('passes equality filters to the archive reader unless they are switched off', async () => {
+    nf.mockResolvedValue(page([rec('a', 100)]));
+    const equals = { subject_id: ['u1'], action: ['signin'] };
+    await port().readNewestFirstPage({ ...input, equals });
+    expect(nf.mock.calls.at(-1)?.[0]).toMatchObject({ equals });
+    await port().readNewestFirstPage(input);
+    expect(nf.mock.calls.at(-1)?.[0]).not.toHaveProperty('equals');
+    await port(pipeline, { AUTHRIM_LOG_ARCHIVE_ROW_FILTERS: 'off' }).readNewestFirstPage({
+      ...input,
+      equals,
+    });
+    expect(nf.mock.calls.at(-1)?.[0]).not.toHaveProperty('equals');
   });
 
   it('compares a seconds column with event_at in milliseconds', async () => {

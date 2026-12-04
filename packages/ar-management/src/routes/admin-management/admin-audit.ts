@@ -5,6 +5,7 @@ import {
   logPageRequest,
   logCoverageHeaders,
   type LogPageRequest,
+  archiveEquals,
 } from '../../log-read-adapter';
 /**
  * Admin Audit Log API
@@ -18,6 +19,7 @@ import {
 import { Hono } from 'hono';
 import type { Context } from 'hono';
 import type { Env, AdminAuthContext, AdminAuditLogEntry } from '@authrim/ar-lib-core';
+import type { LogIcebergEquals } from '@authrim/ar-lib-core/services/log-iceberg-read';
 import {
   AdminAuditLogRepository,
   createErrorResponse,
@@ -56,7 +58,7 @@ const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
 /**
  * Helper to get DB_ADMIN adapter
  */
-function getAdminLogRead(c: AdminContext, page?: LogPageRequest) {
+function getAdminLogRead(c: AdminContext, page?: LogPageRequest, equals?: LogIcebergEquals) {
   return createLogReadAdapter({
     env: c.env,
     tenantId: getTenantIdFromContext(c),
@@ -64,6 +66,7 @@ function getAdminLogRead(c: AdminContext, page?: LogPageRequest) {
     dataset: 'admin.admin_audit_log',
     onCoverage: logCoverageHeaders(c),
     page,
+    ...(equals && Object.keys(equals).length ? { equals } : {}),
     ...(c.req.param('id') ? logDetailWindow(c) : {}),
   });
 }
@@ -172,13 +175,26 @@ function buildAuditActorView(
  */
 export async function listAdminAuditLogs(c: AdminContext) {
   try {
+    // The archive columns these filters name are written from the same entry as the row, so the
+    // reader can drop non-matching rows before decrypting them. The SQL filters still apply.
+    const queryEquals = (name: string) => {
+      const value = c.req.query(name);
+      return value ? [value] : undefined;
+    };
     const logRead = getAdminLogRead(
       c,
       logPageRequest(
         c,
         getTenantIdFromContext(c),
         Math.min(Number(c.req.query('limit') || 50), 100)
-      )
+      ),
+      archiveEquals({
+        subject_id: queryEquals('admin_user_id'),
+        action: queryEquals('action'),
+        resource_id: queryEquals('resource_id'),
+        result: queryEquals('result'),
+        severity: queryEquals('severity'),
+      })
     );
     const adapter = logRead.adapter;
     const auditRepo = new AdminAuditLogRepository(adapter);
@@ -517,7 +533,8 @@ adminAuditRouter.get('/user/:userId', async (c) => {
         c,
         getTenantIdFromContext(c),
         Math.min(Number(c.req.query('limit') || 50), 100)
-      )
+      ),
+      archiveEquals({ subject_id: [c.req.param('userId')] })
     );
     const adapter = logRead.adapter;
     const auditRepo = new AdminAuditLogRepository(adapter);

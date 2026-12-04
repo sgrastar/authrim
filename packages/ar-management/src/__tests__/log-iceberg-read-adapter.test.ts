@@ -22,6 +22,7 @@ vi.mock('@authrim/ar-lib-core/services/log-iceberg-read', () => ({
 import {
   createLogReadAdapter,
   cursorText,
+  archiveEquals,
   logCoverageHeaders,
   logDetailWindow,
   readLogProtectedDetail,
@@ -449,6 +450,54 @@ describe('newest-first listing pages', () => {
       has_more: true,
       next_cursor: cursorText({ v: 2, scope: 'scope', at: 3000, id: 'c', snapshotId: '7' }),
     });
+  });
+
+  it('hands the equality filters to the archive read, in both the newest-first and window paths', async () => {
+    mocks.newest.mockResolvedValue(chunk(rows.slice(0, 2)));
+    const equals = { subject_id: ['u1'], action: ['signin'] };
+    const view = createLogReadAdapter({
+      env,
+      tenantId: 't',
+      dataset: 'core.event_log',
+      page: { limit: 1, scope: 'scope' },
+      equals,
+    });
+    await view.adapter.query(sql, ['t', 1, 0]);
+    expect(mocks.newest.mock.calls[0][1]).toMatchObject({ equals });
+    // A v1 cursor reads by window; the window read carries the same filters.
+    const v1 = createLogReadAdapter({
+      env,
+      tenantId: 't',
+      dataset: 'core.event_log',
+      page: {
+        limit: 1,
+        scope: 'scope',
+        cursor: cursorText({ v: 1, scope: 'scope', at: 3000, id: 'c' }),
+      },
+      equals,
+    });
+    await v1.adapter.query(sql, ['t', 1, 0]);
+    expect(mocks.read.mock.calls.at(-1)?.[1]).toMatchObject({ equals });
+  });
+
+  it('sends no filter key when none is given', async () => {
+    mocks.newest.mockResolvedValue(chunk(rows.slice(0, 2)));
+    await make().adapter.query(sql, ['t', 1, 0]);
+    expect(mocks.newest.mock.calls[0][1]).not.toHaveProperty('equals');
+  });
+
+  it('builds filters from the values that are present only', () => {
+    expect(archiveEquals({ subject_id: ['u'], action: undefined, result: [] })).toEqual({
+      subject_id: ['u'],
+    });
+    expect(archiveEquals({ action: undefined })).toBeUndefined();
+    // Values the reader would refuse stay with the SQL filter.
+    expect(archiveEquals({ action: ['x'.repeat(513)], subject_id: ['u'], result: [''] })).toEqual({
+      subject_id: ['u'],
+    });
+    expect(
+      archiveEquals({ action: Array.from({ length: 101 }, (_, i) => `a${i}`) })
+    ).toBeUndefined();
   });
 
   it('continues from the cursor position and the pinned snapshot; v1 cursors continue by window', async () => {
