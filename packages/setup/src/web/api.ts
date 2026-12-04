@@ -24,6 +24,8 @@ import {
 } from '../core/log-archive.js';
 import {
   publishLogArchiveSecrets,
+  logArchiveColdProvisionOptions,
+  logArchiveColdBucketNameOf,
   loadIssuedLogArchiveAccountId,
   stageLogArchiveSecrets,
   assertLogArchiveManualEntryAllowed,
@@ -32,6 +34,10 @@ import {
   loadStagedLogArchiveSecrets,
   requireStagedLogArchiveEvidence,
 } from '../core/log-archive-secrets.js';
+import {
+  hasCompleteLogArchiveColdState,
+  withLogArchiveColdPlan,
+} from '../core/log-archive-cold.js';
 /**
  * API Routes for Authrim Setup Web UI
  *
@@ -877,9 +883,15 @@ export function buildWebProvisioningResourceSpec(config: AuthrimConfig): Provisi
         r2: getRequiredR2Buckets(environment, {
           includeFeatureBuckets: config.features.r2?.enabled === true,
           logArchiveBucketName: config.logging?.archive.bucketName,
+          logArchiveColdBucketName: logArchiveColdBucketNameOf(config.logging),
         }),
         ...(config.logging?.archive
-          ? { logArchive: planLogArchive(environment, config.logging.archive) }
+          ? {
+              logArchive: withLogArchiveColdPlan(
+                planLogArchive(environment, config.logging.archive),
+                config.logging
+              ),
+            }
           : {}),
         workers: Array.from(getEnabledComponents(config.components)).map((component) => ({
           binding: component,
@@ -904,6 +916,7 @@ async function assertLockedCloudflareResourcesForWebMutation(input: {
       ...getRequiredR2Buckets(input.environment, {
         includeFeatureBuckets: input.config.features.r2?.enabled === true,
         logArchiveBucketName: input.config.logging?.archive.bucketName,
+        logArchiveColdBucketName: logArchiveColdBucketNameOf(input.config.logging),
       }).map((bucket) => bucket.name),
     ]),
   ];
@@ -1021,6 +1034,11 @@ async function hasCompleteProvisioningArtifacts(input: {
       archive: input.config.logging?.archive,
       resource: input.lock.logArchive,
       checkpoints: input.intent?.resources,
+    }) ||
+    !hasCompleteLogArchiveColdState({
+      logging: input.config.logging,
+      lock: input.lock,
+      checkpoints: input.intent?.resources,
     })
   )
     return false;
@@ -1056,6 +1074,7 @@ async function hasCompleteProvisioningArtifacts(input: {
     ...getRequiredR2Buckets(input.environment, {
       includeFeatureBuckets: input.config.features.r2?.enabled === true,
       logArchiveBucketName: input.config.logging?.archive.bucketName,
+      logArchiveColdBucketName: logArchiveColdBucketNameOf(input.config.logging),
     }).map((resource) => ({
       kind: 'r2' as const,
       ...resource,
@@ -2692,7 +2711,7 @@ export function createApiRoutes(): Hono {
         assertLogArchiveImplemented(archive);
         const committed = AuthrimConfigSchema.parse({
           ...source,
-          logging: { archive },
+          logging: { ...source.logging, archive },
           features: {
             ...source.features,
             r2: { enabled: true },
@@ -4373,6 +4392,7 @@ export function createApiRoutes(): Hono {
                 ),
               }
             : {}),
+          ...(await logArchiveColdProvisionOptions(config.logging, provisioningKeysDir)),
           provisioningIntentResources: provisioningAttempt.intent.resources,
           onProgress: addProgress,
           databaseConfig: config.database,
@@ -8400,6 +8420,7 @@ export function createApiRoutes(): Hono {
       });
       const status = buildR2BucketProvisioningStatus(env, lock?.r2, cloudflareBuckets, {
         logArchiveBucketName: lock?.logArchive?.bucketName,
+        logArchiveColdBucketName: lock?.logArchiveCold?.bucketName,
       });
       const legacyOwnershipBuckets = status.buckets.filter(
         (bucket) => bucket.recorded && !bucket.exactOwnership
