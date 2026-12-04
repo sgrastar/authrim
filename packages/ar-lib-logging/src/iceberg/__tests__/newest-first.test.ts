@@ -17,6 +17,12 @@ import type { LogArchiveRecord } from '../schema.js';
 import { ScheduledIcebergWriter } from '../writer.js';
 import { IcebergBudgetError } from '../types.js';
 import {
+  fileSummaryKey,
+  withinMs,
+  type FileSummary,
+  type FileSummaryStore,
+} from '../file-summary.js';
+import {
   LOCATION,
   pipelineMetadata,
   MemoryCatalog,
@@ -31,6 +37,7 @@ const file = (over: Partial<NewestFirstFile>): NewestFirstFile => ({
   manifest: 0,
   entry: 0,
   path: 'f',
+  fileSize: 1,
   recordCount: 1,
   partitionDay: null,
   committedAtMs: null,
@@ -313,6 +320,208 @@ describe('collectNewestFirstFiles on a Pipeline table', () => {
       expect(seen).toEqual(expected);
     }
   });
+  describe('file summaries', () => {
+    const memoryStore = (seed?: (key: string) => FileSummary | undefined) => {
+      const map = new Map<string, FileSummary>();
+      const calls = { get: 0, put: 0 };
+      const store: FileSummaryStore = {
+        async get(keys) {
+          calls.get++;
+          const out = new Map<string, FileSummary>();
+          for (const key of keys) {
+            const value = map.get(key) ?? seed?.(key);
+            if (value) out.set(key, value);
+          }
+          return out;
+        },
+        async put(entries) {
+          calls.put++;
+          for (const [key, value] of entries) map.set(key, value);
+        },
+      };
+      return { store, map, calls };
+    };
+    async function pageAll(
+      f: Awaited<ReturnType<typeof build>>,
+      summaries: FileSummaryStore | undefined,
+      limit = 1
+    ) {
+      const scope = {
+        table: f.table,
+        store: f.store,
+        tenantKey: 'tenant-test',
+        sourceDataset: 'core.event_log',
+        nowMs: 1_793_000_100_000,
+        skewMs: SKEW,
+        concurrency: 1,
+        ...(summaries ? { fileSummaries: summaries } : {}),
+      };
+      const seen: string[] = [];
+      let skipped = 0;
+      let after: { at: number; id: string } | undefined;
+      let snapshotId: string | undefined;
+      for (let guard = 0; guard < 10; guard++) {
+        const page = await readSnapshotNewestFirst({ ...scope, limit, after, snapshotId });
+        snapshotId = page.snapshotId ?? undefined;
+        skipped += page.filesSkipped;
+        seen.push(...page.records.map((r) => r.event_id));
+        if (!page.hasMore) break;
+        const last = page.records[page.records.length - 1];
+        after = { at: last.event_at, id: last.event_id };
+      }
+      return { seen, skipped };
+    }
+
+    it('returns the same rows with, without and with a poisoned-empty cache; skips files newer than the cursor', async () => {
+      const f = await build();
+      const plain = await pageAll(f, undefined);
+      const cache = memoryStore();
+      const cached = await pageAll(f, cache.store);
+      expect(cached.seen).toEqual(plain.seen);
+      expect(cached.skipped).toBeGreaterThan(0);
+      expect(cache.map.size).toBeGreaterThan(0);
+      // A second walk is served from the cache and must not write again.
+      const putsBefore = cache.calls.put;
+      const again = await pageAll(f, cache.store);
+      expect(again.seen).toEqual(plain.seen);
+      expect(cache.calls.put).toBe(putsBefore);
+    });
+
+    it('does not use a summary on the first page (no cursor)', async () => {
+      const f = await build();
+      const cache = memoryStore();
+      await readSnapshotNewestFirst({
+        table: f.table,
+        store: f.store,
+        tenantKey: 'tenant-test',
+        sourceDataset: 'core.event_log',
+        nowMs: 1_793_000_100_000,
+        skewMs: SKEW,
+        limit: 1,
+        fileSummaries: cache.store,
+      });
+      expect(cache.calls.get).toBe(0);
+      expect(cache.calls.put).toBe(0);
+    });
+
+    it('never skips on a summary that does not prove it (min <= after, ties, lower than real)', async () => {
+      const f = await build();
+      const plain = await pageAll(f, undefined);
+      // Every file claims its rows start at 0: nothing may be skipped, rows are unchanged.
+      const low = memoryStore(() => ({ minEventAt: 0, rows: 1 }));
+      const lowRun = await pageAll(f, low.store);
+      expect(lowRun.seen).toEqual(plain.seen);
+      expect(lowRun.skipped).toBe(0);
+    });
+
+    it('ignores malformed or failing stores and still returns every row', async () => {
+      const f = await build();
+      const plain = await pageAll(f, undefined);
+      const garbage = memoryStore(() => ({ minEventAt: 'x', rows: -1 }) as unknown as FileSummary);
+      expect((await pageAll(f, garbage.store)).seen).toEqual(plain.seen);
+      const broken: FileSummaryStore = {
+        async get() {
+          throw new Error('kv down');
+        },
+        async put() {
+          throw new Error('kv down');
+        },
+      };
+      expect((await pageAll(f, broken)).seen).toEqual(plain.seen);
+    });
+
+    it('spends at most one small allowance on a cache that hangs, however many files it meets', async () => {
+      const f = await build();
+      vi.useRealTimers(); // the clock must run for the allowance and the read deadline
+      const plain = await pageAll(f, undefined);
+      const hang = () => new Promise<never>(() => {});
+      const calls = { get: 0 };
+      const hanging: FileSummaryStore = {
+        get: () => {
+          calls.get++;
+          return hang();
+        },
+        put: hang,
+      };
+      const started = Date.now();
+      const run = await pageAll(f, hanging, 1);
+      expect(run.seen).toEqual(plain.seen);
+      // One lookup timed out, then the optimisation stayed off for that page.
+      expect(Date.now() - started).toBeLessThan(3000 * 4 + 2000);
+      expect(calls.get).toBeLessThanOrEqual(4);
+    }, 20_000);
+
+    it('does not charge the time spent waiting on the cache to the read deadline', async () => {
+      const f = await build();
+      vi.useRealTimers();
+      const hanging: FileSummaryStore = {
+        get: () => new Promise<never>(() => {}),
+        put: () => new Promise<never>(() => {}),
+      };
+      const scope = {
+        table: f.table,
+        store: f.store,
+        tenantKey: 'tenant-test',
+        sourceDataset: 'core.event_log',
+        nowMs: 1_793_000_100_000,
+        skewMs: SKEW,
+        concurrency: 1,
+        limits: { deadlineMs: 1500 },
+        fileSummaries: hanging,
+      };
+      const first = await readSnapshotNewestFirst({ ...scope, fileSummaries: undefined, limit: 1 });
+      const last = first.records[0];
+      const page = await readSnapshotNewestFirst({
+        ...scope,
+        limit: 1,
+        after: { at: last.event_at, id: last.event_id },
+        snapshotId: first.snapshotId ?? undefined,
+      });
+      expect(page.records).toHaveLength(1);
+    }, 20_000);
+
+    it('lets a resolver deadline be pushed back, ignoring invalid amounts', async () => {
+      const f = await build();
+      vi.useRealTimers();
+      const { safeReadResolver: make } = await import('../read-buffer.js');
+      const resolver = make({
+        store: f.store,
+        maxFiles: 1,
+        maxBytes: 1 << 20,
+        maxFileBytes: 1 << 20,
+        maxRows: 10,
+        deadline: Date.now() + 100,
+        filters: new Map(),
+      });
+      resolver.extendDeadline(3000);
+      resolver.extendDeadline(-5);
+      resolver.extendDeadline(Number.NaN);
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      expect(() => resolver.check()).not.toThrow();
+    });
+
+    it('does not wait on a cache that hangs and treats its failures as absent', async () => {
+      await expect(withinMs(20, new Promise(() => {}))).resolves.toBeUndefined();
+      await expect(withinMs(20, Promise.reject(new Error('x')))).resolves.toBeUndefined();
+      await expect(withinMs(20, Promise.resolve(7))).resolves.toBe(7);
+    });
+
+    it('keys a summary by the immutable file identity, tenant and dataset (not the snapshot)', () => {
+      const k = (path: string, size = 1, count = 1, tenant = 't', dataset = 'd') =>
+        fileSummaryKey({ path, fileSize: size, recordCount: count }, tenant, dataset);
+      expect(
+        new Set([
+          k('a'),
+          k('b'),
+          k('a', 2),
+          k('a', 1, 2),
+          k('a', 1, 1, 'u'),
+          k('a', 1, 1, 't', 'e'),
+        ]).size
+      ).toBe(6);
+    });
+  });
+
   it('readSnapshotNewestFirst with equality filters returns the filtered rows in the same order', async () => {
     const { table, store } = await build((id) => ({
       subject_id: ['old', 'late'].includes(id) ? 'a' : 'b',
