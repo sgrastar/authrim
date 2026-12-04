@@ -87,7 +87,11 @@ export const LogArchiveConfigSchema = z.discriminatedUnion('mode', [
     .strict(),
 ]);
 
-export const LoggingConfigSchema = z.object({ archive: LogArchiveConfigSchema }).strict();
+/** Opt-in second archive (cold), derived from the hot archive's identity; absent means hot only. */
+export const LogArchiveColdOptInSchema = z.object({ enabled: z.literal(true) }).strict();
+export const LoggingConfigSchema = z
+  .object({ archive: LogArchiveConfigSchema, cold: LogArchiveColdOptInSchema.optional() })
+  .strict();
 export type LogArchiveConfig = z.infer<typeof LogArchiveConfigSchema>;
 export type LogArchiveMode = LogArchiveConfig['mode'];
 

@@ -20,10 +20,16 @@ import {
 import { planLogArchive, hasCompleteLogArchiveState } from '../../core/log-archive.js';
 import {
   publishLogArchiveSecrets,
+  logArchiveColdProvisionOptions,
+  logArchiveColdBucketNameOf,
   loadIssuedLogArchiveAccountId,
   stageLogArchiveSecrets,
   assertLogArchiveManualEntryAllowed,
 } from '../../core/log-archive-secrets.js';
+import {
+  hasCompleteLogArchiveColdState,
+  withLogArchiveColdPlan,
+} from '../../core/log-archive-cold.js';
 /**
  * Init Command - Setup wizard for Authrim
  *
@@ -288,9 +294,15 @@ export function buildProvisioningResourceSpec(config: AuthrimConfig): Provisioni
         r2: getRequiredR2Buckets(environment, {
           includeFeatureBuckets: config.features.r2?.enabled === true,
           logArchiveBucketName: config.logging?.archive.bucketName,
+          logArchiveColdBucketName: logArchiveColdBucketNameOf(config.logging),
         }),
         ...(config.logging?.archive
-          ? { logArchive: planLogArchive(environment, config.logging.archive) }
+          ? {
+              logArchive: withLogArchiveColdPlan(
+                planLogArchive(environment, config.logging.archive),
+                config.logging
+              ),
+            }
           : {}),
         workers: Array.from(getEnabledComponents(config.components)).map((component) => ({
           binding: component,
@@ -330,6 +342,11 @@ async function hasCompleteProvisioningArtifacts(input: {
       archive: input.config.logging?.archive,
       resource: input.lock.logArchive,
       checkpoints: input.intent?.resources,
+    }) ||
+    !hasCompleteLogArchiveColdState({
+      logging: input.config.logging,
+      lock: input.lock,
+      checkpoints: input.intent?.resources,
     })
   )
     return false;
@@ -365,6 +382,7 @@ async function hasCompleteProvisioningArtifacts(input: {
     ...getRequiredR2Buckets(input.environment, {
       includeFeatureBuckets: input.config.features.r2?.enabled === true,
       logArchiveBucketName: input.config.logging?.archive.bucketName,
+      logArchiveColdBucketName: logArchiveColdBucketNameOf(input.config.logging),
     }).map((resource) => ({
       kind: 'r2' as const,
       ...resource,
@@ -3134,6 +3152,7 @@ async function executeSetup(
               ),
             }
           : {}),
+        ...(await logArchiveColdProvisionOptions(config.logging, externalKeysDir)),
         provisioningIntentResources: provisioningAttempt.intent.resources,
         databaseConfig: config.database,
         onProgress: (msg) => console.log(`  ${msg}`),
