@@ -40,8 +40,12 @@
 		await canvas.findByText(BASE);
 		await canvas.findByText(`acme.${BASE}`);
 		await canvas.findByText('login.acme.example');
-		await expect(canvas.getByText(t('td.order.where.deploymentOrSetting'))).toBeInTheDocument();
-		await expect(canvas.getByText(t('td.order.where.deployment'))).toBeInTheDocument();
+		// The two deployment-time rules carry "(fixed)" instead of a settings link; each tenant
+		// address says it is the default domain, the primary tenant's says so too.
+		await expect(canvas.getAllByText(`(${t('td.order.fixed')})`).length).toBeGreaterThanOrEqual(2);
+		await expect(canvas.getAllByText(`(${t('td.order.sub.default')})`).length).toBeGreaterThan(0);
+		await expect(canvas.getByText(`(${t('td.order.sub.defaultPrimary')})`)).toBeInTheDocument();
+		await expect(canvas.getAllByText(`${t('td.order.where')}:`)).toHaveLength(2);
 		await expect(canvas.getByRole('link', { name: t('td.order.where.domains') })).toHaveAttribute(
 			'href',
 			'/admin/platform/tenants/list'

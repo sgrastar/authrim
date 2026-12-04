@@ -7,32 +7,29 @@ export const jaTenantDiscovery = {
 		'リクエストがどのテナントのものかをどう判定するか、そして判定できないときに共通の入口で人にどうテナントを探させるかです。',
 
 	'td.order.title': '判定の順序',
-	'td.order.desc':
-		'ホスト名を上から順に調べ、最初に当たった規則で決まります。あとの規則は見ません。',
+	'td.order.desc': 'ホスト名を上から順に調べ、最初に当たった規則で決まります。',
 	'td.order.step.ui_host.title': '共通のログイン画面のホスト',
 	'td.order.step.ui_host.body':
-		'共通のログイン画面やテナント探しの画面のアドレスは、どのテナントも指しません。開いた人は共通の入口にいます。',
+		'共通のログイン画面のアドレスはどのテナントも指さず、開いた人は共通の入口にいます（デプロイ時に決まります）。',
 	'td.order.step.naked_domain.title': '基本ドメインそのもの',
 	'td.order.step.naked_domain.body':
-		'基本ドメインだけのアドレスが代表テナントを指すかどうかは、デプロイ時の設定（NAKED_DOMAIN_AS_ISSUER）で決まります。既定では「見つからない」になります。',
+		'基本ドメインだけのアドレスが代表テナントを指すかどうかは、デプロイ時の設定（NAKED_DOMAIN_AS_ISSUER）で決まります。',
 	'td.order.step.subdomain.title': 'テナント自身のアドレス（基本ドメインの下）',
 	'td.order.step.subdomain.body':
-		'基本ドメインの直下のラベルがテナント ID です（例: acme.{base} → acme）。2 段以上のラベルは拒否されます。基本ドメインの下のアドレスではカスタムドメインを見ません。',
+		'基本ドメインの直下のラベルがテナント ID です（acme.{base} → acme）。2 段以上は拒否されます。',
 	'td.order.step.custom_domain.title': 'カスタムドメイン',
 	'td.order.step.custom_domain.body':
-		'それ以外のホスト名は、テナントに登録したカスタムドメインと照合します。「有効」になっているものだけが使われ、検証待ちや失敗のものは一致しても使われません。',
+		'それ以外のホスト名は、テナントに登録した「有効」なカスタムドメインと照合します。',
 	'td.order.where': '設定場所',
 	'td.order.where.tenants': 'テナント一覧',
 	'td.order.then':
-		'テナントが決まると、そのテナントのログイン画面が開きます。共通の入口に来た人は、下の「テナントの探し方」の設定に従ってテナントを探します。',
+		'テナントが決まるとそのログイン画面が開き、共通の入口に来た人は下の設定に従ってテナントを探します。',
 	'td.order.now': '現在',
-	'td.order.where.deployment': 'デプロイ時に決まります（コンソールからは変更できません）',
-	'td.order.where.deploymentOrSetting':
-		'デプロイ時に決まります（UI_URL / ADMIN_UI_URL。コンソールからは変更できません）。ここに表示するのはテナント情報が案内するログイン URL で、プラットフォーム設定 tenant.ui_base_url があればそちらになります（Admin API のみ。この設定は案内先を変えるだけで、判定に使うホストは変わりません）',
 	'td.order.where.domains': '各テナントの詳細 → カスタムドメイン（テナント一覧から開きます）',
-	'td.order.naked.tenant': '→ 代表テナント {tenant} を指します（NAKED_DOMAIN_AS_ISSUER が有効）',
-	'td.order.naked.unknown': '代表テナントを指すかどうかは不明です',
-	'td.order.adminHosts': '管理コンソールのホスト',
+	'td.order.naked.tenant': '代表テナント: {tenant}',
+	'td.order.fixed': '変更不可',
+	'td.order.sub.default': 'デフォルトドメイン',
+	'td.order.sub.defaultPrimary': 'デフォルトドメイン・既定テナント',
 	'td.order.noTenants': '稼働中のテナントがありません',
 	'td.order.more': '他 {n} 件',
 	'td.order.then.where': '設定 → 一般（テナントが決まった後の振る舞い）',

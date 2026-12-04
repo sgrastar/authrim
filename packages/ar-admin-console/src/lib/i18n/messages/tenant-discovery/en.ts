@@ -6,31 +6,29 @@ export const enTenantDiscovery: Record<keyof typeof jaTenantDiscovery, string> =
 
 	'td.order.title': 'Order of resolution',
 	'td.order.desc':
-		'The hostname is checked against these rules from the top; the first that applies decides, and the rest are not consulted.',
+		'The hostname is checked against these rules from the top; the first that applies decides.',
 	'td.order.step.ui_host.title': 'The shared sign-in hosts',
 	'td.order.step.ui_host.body':
-		'The addresses of the shared sign-in and tenant-finding pages name no tenant: the visitor is on the common entry.',
+		'The shared sign-in addresses name no tenant: the visitor is on the common entry (fixed at deployment).',
 	'td.order.step.naked_domain.title': 'The base domain itself',
 	'td.order.step.naked_domain.body':
-		'Whether the bare base domain names the primary tenant is a deployment setting (NAKED_DOMAIN_AS_ISSUER). By default it is “not found”.',
+		'Whether the bare base domain names the primary tenant is a deployment setting (NAKED_DOMAIN_AS_ISSUER).',
 	'td.order.step.subdomain.title': 'A tenant’s own address (under the base domain)',
 	'td.order.step.subdomain.body':
-		'The label right under the base domain is the tenant ID (acme.{base} → acme). Two or more labels are refused. Custom domains are not consulted for an address under the base domain.',
+		'The label right under the base domain is the tenant ID (acme.{base} → acme); two or more labels are refused.',
 	'td.order.step.custom_domain.title': 'Custom domains',
 	'td.order.step.custom_domain.body':
-		'Any other hostname is matched against the custom domains registered to tenants. Only an active one counts; one still being verified, or failed, does not resolve even if it matches.',
+		'Any other hostname is matched against the active custom domains registered to tenants.',
 	'td.order.where': 'Set in',
 	'td.order.where.tenants': 'Tenant list',
 	'td.order.then':
-		'Once a tenant is known, its sign-in page opens. A visitor on the common entry finds their tenant as “Finding the tenant” below says.',
+		'Once a tenant is known its sign-in page opens; a visitor on the common entry finds their tenant as the settings below say.',
 	'td.order.now': 'Now',
-	'td.order.where.deployment': 'Set at deployment (not changeable from the console)',
-	'td.order.where.deploymentOrSetting':
-		'Set at deployment (UI_URL / ADMIN_UI_URL; not changeable from the console). Shown here is the login URL tenant info advertises, which the platform setting tenant.ui_base_url replaces if set (Admin API only; that setting changes the advertised URL, not the host the rule reserves)',
 	'td.order.where.domains': 'Each tenant’s page → Custom domains (opened from the tenant list)',
-	'td.order.naked.tenant': '→ names the primary tenant {tenant} (NAKED_DOMAIN_AS_ISSUER on)',
-	'td.order.naked.unknown': 'whether it names the primary tenant is unknown',
-	'td.order.adminHosts': 'Admin console host',
+	'td.order.naked.tenant': 'Primary tenant: {tenant}',
+	'td.order.fixed': 'fixed',
+	'td.order.sub.default': 'default domain',
+	'td.order.sub.defaultPrimary': 'default domain, default tenant',
 	'td.order.noTenants': 'No active tenant',
 	'td.order.more': 'and {n} more',
 	'td.order.then.where': 'Settings → General (what happens once the tenant is known)',

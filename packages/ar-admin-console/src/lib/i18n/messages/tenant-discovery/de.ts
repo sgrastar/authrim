@@ -6,33 +6,30 @@ export const deTenantDiscovery: Record<keyof typeof jaTenantDiscovery, string> =
 
 	'td.order.title': 'Reihenfolge der Zuordnung',
 	'td.order.desc':
-		'Der Hostname wird von oben nach unten gegen diese Regeln geprüft; die erste zutreffende entscheidet, die übrigen werden nicht mehr angesehen.',
+		'Der Hostname wird von oben gegen diese Regeln geprüft; die erste passende entscheidet.',
 	'td.order.step.ui_host.title': 'Die gemeinsamen Anmelde-Hosts',
 	'td.order.step.ui_host.body':
-		'Die Adressen der gemeinsamen Anmelde- und Mandantensuch-Seiten nennen keinen Mandanten: Die Person ist am gemeinsamen Einstieg.',
+		'Die gemeinsamen Anmeldeadressen nennen keinen Mandanten: Der Besucher ist am gemeinsamen Eingang (bei der Bereitstellung festgelegt).',
 	'td.order.step.naked_domain.title': 'Die Basisdomain selbst',
 	'td.order.step.naked_domain.body':
-		'Ob die bloße Basisdomain den Hauptmandanten bezeichnet, ist eine Einstellung der Bereitstellung (NAKED_DOMAIN_AS_ISSUER). Standardmäßig ist sie „nicht gefunden“.',
+		'Ob die nackte Basisdomain den primären Mandanten nennt, ist eine Bereitstellungseinstellung (NAKED_DOMAIN_AS_ISSUER).',
 	'td.order.step.subdomain.title': 'Die eigene Adresse eines Mandanten (unter der Basisdomain)',
 	'td.order.step.subdomain.body':
-		'Das Label direkt unter der Basisdomain ist die Mandanten-ID (acme.{base} → acme). Zwei oder mehr Labels werden abgewiesen. Für eine Adresse unter der Basisdomain werden keine eigenen Domains geprüft.',
+		'Das Label direkt unter der Basisdomain ist die Mandanten-ID (acme.{base} → acme); zwei oder mehr Labels werden abgelehnt.',
 	'td.order.step.custom_domain.title': 'Eigene Domains',
 	'td.order.step.custom_domain.body':
-		'Jeder andere Hostname wird mit den für Mandanten registrierten eigenen Domains verglichen. Nur eine aktive zählt; eine noch in Prüfung oder fehlgeschlagene löst nicht auf, auch wenn sie passt.',
+		'Jeder andere Hostname wird mit den aktiven benutzerdefinierten Domains der Mandanten verglichen.',
 	'td.order.where': 'Eingestellt unter',
 	'td.order.where.tenants': 'Mandantenliste',
 	'td.order.then':
-		'Steht der Mandant fest, öffnet sich seine Anmeldeseite. Wer am gemeinsamen Einstieg ist, findet seinen Mandanten so, wie es unten unter „Den Mandanten finden“ steht.',
+		'Ist der Mandant bekannt, öffnet sich seine Anmeldeseite; am gemeinsamen Eingang findet der Besucher ihn gemäß den Einstellungen unten.',
 	'td.order.now': 'Jetzt',
-	'td.order.where.deployment': 'Bei der Bereitstellung festgelegt (aus der Konsole nicht änderbar)',
-	'td.order.where.deploymentOrSetting':
-		'Bei der Bereitstellung festgelegt (UI_URL / ADMIN_UI_URL; nicht über die Konsole änderbar). Angezeigt wird die Anmelde-URL, die die Mandanteninfo nennt; die Plattformeinstellung tenant.ui_base_url ersetzt sie, falls gesetzt (nur Admin-API; sie ändert die genannte URL, nicht den von der Regel reservierten Host)',
 	'td.order.where.domains':
 		'Seite des Mandanten → Eigene Domains (aus der Mandantenliste geöffnet)',
-	'td.order.naked.tenant':
-		'→ bezeichnet den primären Mandanten {tenant} (NAKED_DOMAIN_AS_ISSUER ein)',
-	'td.order.naked.unknown': 'ob sie den primären Mandanten bezeichnet, ist unbekannt',
-	'td.order.adminHosts': 'Host der Admin-Konsole',
+	'td.order.naked.tenant': 'Primärer Mandant: {tenant}',
+	'td.order.fixed': 'fest',
+	'td.order.sub.default': 'Standarddomain',
+	'td.order.sub.defaultPrimary': 'Standarddomain, Standardmandant',
 	'td.order.noTenants': 'Kein aktiver Mandant',
 	'td.order.more': 'und {n} weitere',
 	'td.order.then.where':

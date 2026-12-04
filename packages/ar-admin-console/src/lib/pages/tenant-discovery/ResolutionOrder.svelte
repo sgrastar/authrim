@@ -29,15 +29,13 @@
 	const STEPS: readonly {
 		id: StepId;
 		/**
-		 * Where the rule's names are set: a page, the deployment alone, or the deployment with a
-		 * note that the host shown is the login URL tenant info advertises, which a platform
-		 * setting the console does not offer yet (`tenant.ui_base_url`) may replace while the host
-		 * the middleware reserves stays `UI_URL`.
+		 * The page where the rule's names are set; null for the two rules fixed at deployment,
+		 * whose values carry "(fixed)" instead.
 		 */
-		where: { href: string; label: MessageKey } | 'deployment' | 'deployment_or_setting';
+		where: { href: string; label: MessageKey } | null;
 	}[] = [
-		{ id: 'ui_host', where: 'deployment_or_setting' },
-		{ id: 'naked_domain', where: 'deployment' },
+		{ id: 'ui_host', where: null },
+		{ id: 'naked_domain', where: null },
 		{ id: 'subdomain', where: { href: TENANT_LIST, label: 'td.order.where.tenants' } },
 		// Custom domains are managed on each tenant's own page, reached from the list.
 		{ id: 'custom_domain', where: { href: TENANT_LIST, label: 'td.order.where.domains' } }
@@ -55,8 +53,11 @@
 	 */
 	const subdomainHosts = $derived(
 		activeTenants
-			.map((tenant) => `${tenant.id}.${context.baseDomain}`)
-			.filter((host) => !reservedHosts.has(host))
+			.map((tenant) => ({
+				host: `${tenant.id}.${context.baseDomain}`,
+				isDefault: !!tenant.isDefault
+			}))
+			.filter(({ host }) => !reservedHosts.has(host))
 	);
 	/**
 	 * The custom domains the lookup resolves, one entry per hostname (tenants sharing a store can
@@ -128,12 +129,11 @@
 							{:else if context.uiHosts.length === 0 && adminOnlyHosts.length === 0}
 								<span class="order__muted">{t('td.env.unknown')}</span>
 							{:else}
-								{#each context.uiHosts as host (host)}<code class="order__code">{host}</code>{/each}
-								{#if adminOnlyHosts.length > 0}
-									<span class="order__muted">{t('td.order.adminHosts')}:</span>
-									{#each adminOnlyHosts as host (host)}<code class="order__code">{host}</code
-										>{/each}
-								{/if}
+								<!-- The shared sign-in hosts, then the admin hosts; all fixed at deployment. -->
+								{#each [...context.uiHosts, ...adminOnlyHosts] as host (host)}<code
+										class="order__code">{host}</code
+									>{/each}
+								<span class="order__muted">({t('td.order.fixed')})</span>
 							{/if}
 						{:else if step.id === 'naked_domain'}
 							{#if singleTenant}
@@ -142,10 +142,11 @@
 								<span class="order__muted">{t('td.env.unknown')}</span>
 							{:else}
 								<code class="order__code">{context.baseDomain}</code>
+								<span class="order__muted">({t('td.order.fixed')})</span>
 								{#if nakedTenant}
-									{t('td.order.naked.tenant', { tenant: nakedTenant })}
-								{:else}
-									<span class="order__muted">{t('td.order.naked.unknown')}</span>
+									<span class="order__muted"
+										>{t('td.order.naked.tenant', { tenant: nakedTenant })}</span
+									>
 								{/if}
 							{/if}
 						{:else if step.id === 'subdomain'}
@@ -163,8 +164,14 @@
 								<span class="order__muted">{t('td.env.none')}</span>
 							{:else}
 								<!-- The host this rule matches: the ID label under the base domain. -->
-								{#each subdomainHosts.slice(0, SHOWN) as host (host)}
-									<code class="order__code">{host}</code>
+								{#each subdomainHosts.slice(0, SHOWN) as entry (entry.host)}
+									<span class="order__host">
+										<code class="order__code">{entry.host}</code><span class="order__muted"
+											>({t(
+												entry.isDefault ? 'td.order.sub.defaultPrimary' : 'td.order.sub.default'
+											)})</span
+										>
+									</span>
 								{/each}
 								{#if more(subdomainHosts.length) > 0}
 									<span class="order__muted">
@@ -196,16 +203,12 @@
 						{/if}
 					</p>
 
-					<p class="order__where">
-						<span class="order__whereLabel">{t('td.order.where')}:</span>
-						{#if step.where === 'deployment'}
-							<span class="order__muted">{t('td.order.where.deployment')}</span>
-						{:else if step.where === 'deployment_or_setting'}
-							<span class="order__muted">{t('td.order.where.deploymentOrSetting')}</span>
-						{:else}
+					{#if step.where}
+						<p class="order__where">
+							<span class="order__whereLabel">{t('td.order.where')}:</span>
 							<Link href={step.where.href}>{t(step.where.label)}</Link>
-						{/if}
-					</p>
+						</p>
+					{/if}
 				</div>
 			</li>
 			{#if index < STEPS.length - 1}
@@ -283,6 +286,12 @@
 	.order__whereLabel {
 		margin-inline-end: 4px;
 		color: var(--text-muted);
+	}
+
+	.order__host {
+		display: inline-flex;
+		align-items: baseline;
+		gap: var(--space-tight, 0.25em);
 	}
 
 	.order__code {
