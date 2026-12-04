@@ -6,6 +6,7 @@ import {
 } from '@authrim/ar-lib-core/types/settings/catalog';
 import { describe, expect, it } from 'vitest';
 import { hasMessage } from '#lib/i18n/i18n.svelte.js';
+import { navHref } from '#lib/shell/nav.js';
 import { PLATFORM_AREAS, TENANT_AREAS } from '#lib/shell/nav-data.js';
 import type { NavItem } from '#lib/shell/nav-types.js';
 import { API_GROUPS, API_PAGES, groupOf } from './api-inventory';
@@ -387,9 +388,12 @@ describe('where settings live', () => {
 		expect(team?.requires?.settings).toContain('machine-access');
 	});
 
-	it('places the login entry mode and its two switches once, in a platform section of Settings → General', () => {
-		const page = SETTINGS_PAGES.find((candidate) => candidate.id === 'general');
+	it('places the login entry mode and its two switches once, first on the tenant discovery page, not on Settings → General', () => {
+		const general = SETTINGS_PAGES.find((candidate) => candidate.id === 'general');
+		expect(general?.sections.map((s) => s.id)).toEqual(['environment-banner']);
+		const page = SETTINGS_PAGES.find((candidate) => candidate.id === 'tenant-discovery');
 		const section = page?.sections.find((candidate) => candidate.id === 'login-entry-platform');
+		expect(page?.sections[0]?.id).toBe('login-entry-platform');
 		expect(section?.level).toBe('platform');
 		for (const [key, envKey, depth] of [
 			['login-entry.mode', 'LOGIN_ENTRY_MODE', 'primary'],
@@ -507,7 +511,11 @@ describe('where settings live', () => {
 		// would be placed, and so out of the draft, yet nowhere an admin can change them.
 		const routes = join(import.meta.dirname, '../../routes/admin/(console)');
 		for (const page of SETTINGS_PAGES) {
-			expect(existsSync(join(routes, page.nav, '+page.svelte')), page.nav).toBe(true);
+			const [area, item] = page.nav.split('/');
+			// Platform areas drop their `plat-` prefix and live under /admin/platform (nav.ts).
+			const kind = PLATFORM_AREAS.some((a) => a.id === area) ? 'platform' : 'tenant';
+			const route = navHref(kind, area, item).replace(/^\/admin\//, '');
+			expect(existsSync(join(routes, route, '+page.svelte')), page.nav).toBe(true);
 		}
 	});
 

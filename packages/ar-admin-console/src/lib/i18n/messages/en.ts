@@ -27,6 +27,7 @@ import { enIpAllowlist } from './ip-allowlist/en';
 import { enAccountPages } from './account-pages/en';
 import { enMachineAccess } from './machine-access/en';
 import { enTenants } from './tenants/en';
+import { enTenantDiscovery } from './tenant-discovery/en';
 import { enAuthMethods } from './auth-methods/en';
 import { enSessionProfiles } from './session-profiles/en';
 import { enProfileLayer } from './profile-layer/en';
@@ -77,6 +78,7 @@ export const en = {
 	...enAccountPages,
 	...enMachineAccess,
 	...enTenants,
+	...enTenantDiscovery,
 	...enAuthMethods,
 	...enSessionProfiles,
 	...enProfileLayer,
@@ -235,6 +237,7 @@ export const en = {
 	'scope.meta.tenant': 'Tenant',
 	'scope.meta.platform': 'All tenants',
 	'scope.hint.platform': 'Changes reach every tenant’s admins and infrastructure.',
+	'scope.tenantList': 'Tenant list',
 	'scope.badge.platform': 'Platform',
 	'nav.platArea.overview': 'Overview',
 	'nav.platArea.tenants': 'Tenants',

@@ -27,6 +27,7 @@ import { deIpAllowlist } from './ip-allowlist/de';
 import { deAccountPages } from './account-pages/de';
 import { deMachineAccess } from './machine-access/de';
 import { deTenants } from './tenants/de';
+import { deTenantDiscovery } from './tenant-discovery/de';
 import { deAuthMethods } from './auth-methods/de';
 import { deSessionProfiles } from './session-profiles/de';
 import { deProfileLayer } from './profile-layer/de';
@@ -77,6 +78,7 @@ export const de = {
 	...deAccountPages,
 	...deMachineAccess,
 	...deTenants,
+	...deTenantDiscovery,
 	...deAuthMethods,
 	...deSessionProfiles,
 	...deProfileLayer,
@@ -236,6 +238,7 @@ export const de = {
 	'scope.meta.platform': 'Alle Mandanten',
 	'scope.hint.platform':
 		'Änderungen betreffen die Administratoren und die Infrastruktur aller Mandanten.',
+	'scope.tenantList': 'Mandantenliste',
 	'scope.badge.platform': 'Plattform',
 	'nav.platArea.overview': 'Übersicht',
 	'nav.platArea.tenants': 'Mandanten',

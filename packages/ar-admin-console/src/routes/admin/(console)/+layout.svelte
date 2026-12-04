@@ -1,6 +1,8 @@
 <script lang="ts">
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
+	import { tenantsAccess } from '#lib/access/access.js';
+	import { adminAccess } from '#lib/access/admin-access.svelte.js';
 	import { adminSession } from '#lib/auth/session.svelte.js';
 	import { isWorkable, tenantScope } from '#lib/auth/tenant-scope.svelte.js';
 	import { identifierMaterialsClient } from '#lib/api/identifier-materials.js';
@@ -12,6 +14,7 @@
 	import StepUpDialog from '#lib/shell/StepUpDialog.svelte';
 	import { noticeInbox } from '#lib/shell/notice-inbox.js';
 	import { isStandalonePath, resolveNavPath } from '#lib/shell/nav.js';
+	import { listedScopeTenants, TENANT_LIST_PATH } from '#lib/shell/scope-options.js';
 	import { highlightPreference } from '#lib/ui/highlight/highlight-preference.svelte.js';
 	import { timePreference } from '#lib/ui/time/time-preference.svelte.js';
 	import type { ScopeOption } from '#lib/shell/ScopeSwitcher.svelte';
@@ -88,7 +91,7 @@
 		...(adminSession.isPlatformAdmin
 			? [{ id: 'platform', kind: 'platform' as const, name: t('scope.platform.name'), mark: '◆' }]
 			: []),
-		...tenantScope.tenants.map((tenant) => ({
+		...listedScopeTenants(tenantScope.tenants).map((tenant) => ({
 			id: tenant.id,
 			kind: 'tenant' as const,
 			name: tenant.name,
@@ -139,6 +142,7 @@
 		{scopes}
 		{currentScopeId}
 		onscope={selectScope}
+		tenantListHref={tenantsAccess(adminAccess.current).read ? TENANT_LIST_PATH : undefined}
 		account={{
 			name: adminSession.displayName,
 			email: adminSession.current?.email,

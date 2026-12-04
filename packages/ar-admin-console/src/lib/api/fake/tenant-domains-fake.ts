@@ -108,6 +108,13 @@ export function fakeTenantDomains(options: FakeTenantDomainsOptions = {}): Tenan
 				cloudflareConfigured: cloudflare
 			};
 		},
+		async listAll() {
+			await fail('listAll');
+			return {
+				domains: domains.map((domain) => ({ ...domain })),
+				cloudflareConfigured: cloudflare
+			};
+		},
 		async add(tenantId, hostname, makePrimary) {
 			await fail('add');
 			if (makePrimary) lite(tenantId);

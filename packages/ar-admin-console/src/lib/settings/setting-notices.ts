@@ -7,6 +7,10 @@
  */
 import type { SettingsPageDef } from './placement';
 import { fieldOf, type Values } from './settings-model';
+import {
+	behaviourProblems,
+	parseDiscoveryMethods
+} from '#lib/pages/tenant-discovery/resolution-preview.js';
 
 export type SettingNoticeId =
 	| 'idTokenAlgorithm'
@@ -14,7 +18,8 @@ export type SettingNoticeId =
 	| 'exchangeCeilings'
 	| 'samlDisabled'
 	| 'samlPostBinding'
-	| 'codeHandoff';
+	| 'codeHandoff'
+	| 'discoveryManualOnly';
 
 export interface SettingNotice {
 	id: SettingNoticeId;
@@ -81,6 +86,23 @@ const NOTICE_RULES: readonly NoticeRule[] = [
 		tone: 'warning',
 		keys: ['admin_invitations.code_handoff_enabled'],
 		applies: (value) => value('admin_invitations.code_handoff_enabled') === true
+	},
+	{
+		// "Manual only" never picks a tenant from the e-mail address: the visitor types a tenant
+		// code or slug, or picks from the chooser. With only the e-mail way on, no one gets in.
+		id: 'discoveryManualOnly',
+		tone: 'warning',
+		keys: [
+			'login-entry.selection_policy',
+			'login-entry.discovery_methods',
+			'login-entry.email_resolution_policy'
+		],
+		applies: (value) =>
+			behaviourProblems({
+				methods: parseDiscoveryMethods(value('login-entry.discovery_methods')),
+				selectionPolicy: value('login-entry.selection_policy') as 'manual_only',
+				emailResolutionPolicy: value('login-entry.email_resolution_policy') as 'disabled'
+			}).includes('manual_needs_id')
 	}
 ];
 

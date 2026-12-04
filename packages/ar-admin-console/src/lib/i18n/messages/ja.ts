@@ -26,6 +26,7 @@ import { jaIpAllowlist } from './ip-allowlist/ja';
 import { jaAccountPages } from './account-pages/ja';
 import { jaMachineAccess } from './machine-access/ja';
 import { jaTenants } from './tenants/ja';
+import { jaTenantDiscovery } from './tenant-discovery/ja';
 import { jaAuthMethods } from './auth-methods/ja';
 import { jaSessionProfiles } from './session-profiles/ja';
 import { jaProfileLayer } from './profile-layer/ja';
@@ -79,6 +80,7 @@ export const ja = {
 	...jaAccountPages,
 	...jaMachineAccess,
 	...jaTenants,
+	...jaTenantDiscovery,
 	...jaAuthMethods,
 	...jaSessionProfiles,
 	...jaProfileLayer,
@@ -237,6 +239,7 @@ export const ja = {
 	'scope.meta.tenant': 'テナント',
 	'scope.meta.platform': '全テナント',
 	'scope.hint.platform': '全テナントの管理者と基盤に変更が及びます。',
+	'scope.tenantList': 'テナント一覧',
 	'scope.badge.platform': 'プラットフォーム',
 	'nav.platArea.overview': '概要',
 	'nav.platArea.tenants': 'テナント',

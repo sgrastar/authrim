@@ -14,7 +14,8 @@
 	 * Settings → General: what the tenant is called and the addresses it gives out, read from the
 	 * tenant info API. Nothing of the tenant is set here (the logo is a setting of Customization →
 	 * Branding). Given `settings`, platform admins also get the platform's environment banner
-	 * settings below (`GENERAL`); other admins see none of it.
+	 * settings below (`GENERAL`); other admins see none of it. How the sign-in screens are entered
+	 * is set on Platform → Tenants → Tenant discovery.
 	 */
 	interface Props {
 		info: TenantInfoClient;

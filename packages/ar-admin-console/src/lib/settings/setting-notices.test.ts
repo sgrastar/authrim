@@ -100,4 +100,48 @@ describe('notices about the consequences of a choice', () => {
 			sectionNotices(handoff, values({ 'admin_invitations.code_handoff_enabled': false }))
 		).toEqual([]);
 	});
+
+	describe('finding the tenant by hand', () => {
+		const finding = section('login-entry.selection_policy', 'login-entry.discovery_methods');
+
+		it('warns when "manual only" has no way to type or pick a tenant', () => {
+			expect(
+				sectionNotices(
+					finding,
+					values({
+						'login-entry.selection_policy': 'manual_only',
+						'login-entry.discovery_methods': '["email_exact"]'
+					})
+				)
+			).toEqual([{ id: 'discoveryManualOnly', tone: 'warning' }]);
+		});
+
+		it('warns too when e-mail matching is off, since the e-mail way then counts for nothing', () => {
+			expect(
+				sectionNotices(
+					finding,
+					values({
+						'login-entry.selection_policy': 'manual_only',
+						'login-entry.discovery_methods': '["email_exact"]',
+						'login-entry.email_resolution_policy': 'disabled'
+					})
+				)
+			).toEqual([{ id: 'discoveryManualOnly', tone: 'warning' }]);
+		});
+
+		it('says nothing with a tenant code, a slug or the chooser on, or another policy', () => {
+			for (const set of [
+				{
+					'login-entry.selection_policy': 'manual_only',
+					'login-entry.discovery_methods': '["wayf"]'
+				},
+				{
+					'login-entry.selection_policy': 'select_if_multiple',
+					'login-entry.discovery_methods': '["email_exact"]'
+				}
+			]) {
+				expect(sectionNotices(finding, values(set))).toEqual([]);
+			}
+		});
+	});
 });
