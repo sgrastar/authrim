@@ -868,32 +868,25 @@ place('authentication/logout', 'Logout channels and webhook', {
 // ---------------------------------------------------------------------------------------------
 // Platform
 
-place('plat-tenants/discovery', 'Finding the tenant', {
-	// `login-entry.mode`, `…require_common_discovery_before_login` and
-	// `…redirect_tenant_discover_to_common_entry` are built: Settings → General (platform part).
-	primary: ['login-entry.discovery_methods', 'login-entry.selection_policy'],
-	advanced: [
-		'login-entry.override_enabled',
-		'login-entry.email_resolution_policy',
-		'login-entry.allow_manual_tenant_entry',
-		'login-entry.remember_last_tenant',
-		'login-entry.redirect_default_login_to_discovery',
-		'login-entry.skip_discovery_if_only_one_tenant'
-	]
-});
-place('plat-tenants/discovery', 'Discovery screen', {
-	primary: ['tenant-discovery-ui.inherit_from_login_ui'],
-	advanced: [
-		'tenant-discovery-ui.override_enabled',
-		'tenant-discovery-ui.theme',
-		'tenant-discovery-ui.brand_name',
-		'tenant-discovery-ui.logo_url',
-		'tenant-discovery-ui.page_title',
-		'tenant-discovery-ui.kicker_text',
-		'tenant-discovery-ui.title_text',
-		'tenant-discovery-ui.subtitle_text'
-	]
-});
+// `plat-tenants/discovery` is built: `TENANT_DISCOVERY` in placement.ts (`login-entry.mode` and
+// its two companions stay on Settings → General, platform part). Two switches the login UI does
+// not read yet stay out of the page until it does (see NOT_APPLIED in effect.ts).
+place(
+	'plat-tenants/discovery',
+	'Finding the tenant',
+	{
+		advanced: [
+			'login-entry.allow_manual_tenant_entry',
+			'login-entry.redirect_default_login_to_discovery'
+		]
+	},
+	{
+		'login-entry.allow_manual_tenant_entry':
+			'The tenant-finding page offers typing a code or slug by the discovery methods alone; this switch is stored but not read. Offered once the login UI reads it.',
+		'login-entry.redirect_default_login_to_discovery':
+			"The common entry's /login always sends a fresh visit on to tenant finding; this switch is stored but not read. Offered once the login UI reads it."
+	}
+);
 place('plat-tenants/capabilities', 'What tenants may use', {
 	primary: [
 		'tenant_capabilities.webhooks',

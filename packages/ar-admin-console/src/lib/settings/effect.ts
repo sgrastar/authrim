@@ -40,6 +40,10 @@ function reason(why: NotApplied, keys: readonly string[]): [string, NotApplied][
 export const NOT_APPLIED: ReadonlyMap<string, NotApplied> = new Map([
 	// to-build (4)
 	...reason('to-build', [
+		// The common entry's sign-in page always sends a fresh visit on to tenant finding, and the
+		// tenant-finding page offers typing a code or slug by the methods alone; neither reads these.
+		'login-entry.redirect_default_login_to_discovery',
+		'login-entry.allow_manual_tenant_entry',
 		// Push delivery of tokens does not exist yet (nothing calls sendPushModeTokens).
 		'ciba.push_notification_timeout_ms',
 		'dr-backup.storage_destination_id',

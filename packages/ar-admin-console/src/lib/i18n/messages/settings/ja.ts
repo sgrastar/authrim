@@ -38,6 +38,74 @@ export const jaSettings = {
 		'テナント探しの画面を共通のものにする',
 	'set.k.login-entry.redirect_tenant_discover_to_common_entry.desc':
 		'オンにすると、テナント自身のアドレスで開いたテナント探しの画面を、共通のログインアドレスへ移します。入口が「テナントのアドレスだけ」のときは働きません。',
+	'set.section.tenantFinding': 'テナントの探し方',
+	'set.section.tenantFinding.desc':
+		'共通の入口に来た人がテナントを探す方法と、候補が 1 つ・複数のときの振る舞いです。全テナントに適用され、変更できるのはプラットフォーム管理者だけです。',
+	'set.section.tenantFinding.advanced':
+		'共通のログインアドレスの扱い、テナントが 1 つのときの省略、メールでの判定方式',
+	'set.section.discoveryScreen': 'テナント探しの画面',
+	'set.section.discoveryScreen.desc':
+		'共通の入口のテナント探しの画面の見た目と文言です。空欄の項目はログイン画面の値か既定の文言を使います。',
+	'set.section.discoveryScreen.advanced': '見出しの上の短い文、ブラウザのタブに出る題名',
+	'set.k.login-entry.discovery_methods': 'テナントの探し方',
+	'set.k.login-entry.discovery_methods.desc':
+		'テナント探しの画面で人が使える方法です。少なくとも 1 つは必要です。',
+	'set.k.login-entry.selection_policy': '候補が見つかったときの振る舞い',
+	'set.k.login-entry.selection_policy.desc':
+		'メールアドレスなどからテナントの候補が見つかったあと、そのまま進めるか、人に選ばせるかです。',
+	'set.k.login-entry.selection_policy.auto_if_single': '1 つならそのまま進む',
+	'set.k.login-entry.selection_policy.always_select': '必ず選ばせる',
+	'set.k.login-entry.selection_policy.select_if_multiple': '複数のときだけ選ばせる',
+	'set.k.login-entry.selection_policy.manual_only': '自動では決めない（人が入力・選択）',
+	'set.k.login-entry.allow_manual_tenant_entry': 'テナントを手で入力できるようにする',
+	'set.k.login-entry.allow_manual_tenant_entry.desc':
+		'オンにすると、自動でテナントが見つからなかったときに、人がテナントを入力して進めます。',
+	'set.k.login-entry.remember_last_tenant': '前回のテナントを覚える',
+	'set.k.login-entry.remember_last_tenant.desc':
+		'オンにすると、そのブラウザで最後に判定したテナントを覚えておき、次回はそこから始めます。',
+	'set.k.login-entry.redirect_default_login_to_discovery':
+		'共通のログインアドレスはテナント探しへ送る',
+	'set.k.login-entry.redirect_default_login_to_discovery.desc':
+		'オンにすると、共通の入口の /login を開いた人をテナント探しの画面へ送ります。オフにすると、共通の /login はそのまま表示されます。',
+	'set.k.login-entry.skip_discovery_if_only_one_tenant': 'テナントが 1 つなら探しを飛ばす',
+	'set.k.login-entry.skip_discovery_if_only_one_tenant.desc':
+		'オンにすると、有効なテナントがちょうど 1 つのとき、共通のテナント探しの画面を飛ばして、そのテナントのログイン画面へ進めます。',
+	'set.k.login-entry.email_resolution_policy': 'メールでの判定方式',
+	'set.k.login-entry.email_resolution_policy.desc':
+		'メールアドレスからテナントを見つける方法です。「メールアドレスの完全一致」が探し方としてオンのときだけ働きます。',
+	'set.k.login-entry.email_resolution_policy.exact_email_only': 'メールアドレスの完全一致だけ',
+	'set.k.login-entry.email_resolution_policy.disabled': '使わない',
+	'set.k.login-entry.override_enabled': 'テナントごとの上書きを有効にする',
+	'set.k.login-entry.override_enabled.desc':
+		'テナントに設定したとき、そのテナントのアドレスでは共通の入口の振る舞いではなく、テナント自身の値を使います。プラットフォームでは意味を持ちません。',
+	'set.k.tenant-discovery-ui.override_enabled': 'テナントごとの画面の上書きを有効にする',
+	'set.k.tenant-discovery-ui.override_enabled.desc':
+		'テナントに設定したとき、そのテナントで表示するテナント探しの画面に、テナント自身の文言と見た目を使います。プラットフォームでは意味を持ちません。',
+	'set.k.tenant-discovery-ui.inherit_from_login_ui': 'ログイン画面の見た目を引き継ぐ',
+	'set.k.tenant-discovery-ui.inherit_from_login_ui.desc':
+		'オンにすると、テナント自身のアドレスで開いたテナント探しの画面は、空欄の項目にそのテナントのログイン画面のテーマ・ブランド名・ロゴを使います。共通の入口にはログイン画面の設定がないため、空欄は既定の見た目になります。',
+	'set.k.tenant-discovery-ui.theme': 'テーマ',
+	'set.k.tenant-discovery-ui.theme.desc':
+		'テナント探しの画面の配色です。空欄なら引き継ぎか既定です。',
+	'set.k.tenant-discovery-ui.theme.': '引き継ぐ／既定',
+	'set.k.tenant-discovery-ui.theme.light': 'ライト',
+	'set.k.tenant-discovery-ui.theme.dark': 'ダーク',
+	'set.k.tenant-discovery-ui.theme.auto': '端末の設定に合わせる',
+	'set.k.tenant-discovery-ui.brand_name': 'ブランド名',
+	'set.k.tenant-discovery-ui.brand_name.desc': '画面に表示するサービスやブランドの名前です。',
+	'set.k.tenant-discovery-ui.logo_url': 'ロゴの URL',
+	'set.k.tenant-discovery-ui.logo_url.desc': '画面に表示するロゴ画像のアドレスです（https）。',
+	'set.k.tenant-discovery-ui.page_title': 'ブラウザのタブの題名',
+	'set.k.tenant-discovery-ui.page_title.desc': 'ブラウザのタブや履歴に出る題名です。',
+	'set.k.tenant-discovery-ui.kicker_text': '見出しの上の短い文',
+	'set.k.tenant-discovery-ui.kicker_text.desc': '見出しの上に小さく出る一言です。',
+	'set.k.tenant-discovery-ui.title_text': '見出し',
+	'set.k.tenant-discovery-ui.title_text.desc': 'テナント探しの画面の大きな見出しです。',
+	'set.k.tenant-discovery-ui.subtitle_text': '説明文',
+	'set.k.tenant-discovery-ui.subtitle_text.desc': '見出しの下に出る説明です。',
+	'settings.notice.discoveryManualOnly.title': 'テナントを入力・選択する手段がありません',
+	'settings.notice.discoveryManualOnly.body':
+		'「自動では決めない」はメールアドレスからテナントを選びません。テナントコード、テナントスラッグ、一覧から選ぶのどれかをオンにしないと、誰もテナントに入れません。',
 	'set.section.adminSignIn': '管理者のログイン',
 	'set.section.adminSignIn.desc':
 		'このテナントの管理者が、ログインしたままでいられる時間と、操作の前に求める確認です。',
