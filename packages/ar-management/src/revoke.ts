@@ -507,7 +507,10 @@ interface BatchRevokeRequest {
 
 interface BatchRevokeResultItem {
   token_hint: string;
-  status: 'revoked' | 'invalid';
+  // 'invalid': the token cannot be revoked by this request (malformed, not the caller's, bad
+  // signature). 'failed': an operational error (storage/DO/transport); the token may still be
+  // valid and the request can be retried.
+  status: 'revoked' | 'invalid' | 'failed';
 }
 
 interface BatchRevokeResponse {
@@ -516,6 +519,7 @@ interface BatchRevokeResponse {
     total: number;
     revoked: number;
     invalid: number;
+    failed: number;
   };
 }
 
@@ -696,8 +700,13 @@ export async function batchRevokeHandler(c: Context<{ Bindings: Env }>) {
           return { token_hint: tokenHint, status: 'revoked' };
         }
 
-        // Parse token to extract claims
-        const tokenPayload = parseToken(item.token);
+        // Parse token to extract claims (a token that does not parse is invalid, not a failure)
+        let tokenPayload: ReturnType<typeof parseToken>;
+        try {
+          tokenPayload = parseToken(item.token);
+        } catch {
+          return { token_hint: tokenHint, status: 'invalid' };
+        }
         const jti = tokenPayload.jti as string;
         const tokenClientId = tokenPayload.client_id as string;
         const version = typeof tokenPayload.rtv === 'number' ? tokenPayload.rtv : 1;
@@ -787,8 +796,12 @@ export async function batchRevokeHandler(c: Context<{ Bindings: Env }>) {
         return { token_hint: tokenHint, status: 'revoked' };
       } catch (error) {
         const log = getLogger(c).module('REVOKE');
-        log.warn('Failed to process token in batch revocation', { action: 'batch_revoke' });
-        return { token_hint: tokenHint, status: 'invalid' };
+        log.error(
+          'Failed to process token in batch revocation',
+          { action: 'batch_revoke' },
+          error as Error
+        );
+        return { token_hint: tokenHint, status: 'failed' };
       }
     })
   );
@@ -798,12 +811,13 @@ export async function batchRevokeHandler(c: Context<{ Bindings: Env }>) {
     if (result.status === 'fulfilled') {
       return result.value;
     }
-    // Promise.allSettled rejected - treat as invalid
-    return { token_hint: '***', status: 'invalid' as const };
+    // Promise.allSettled rejected - the outcome is unknown, so report a retryable failure
+    return { token_hint: '***', status: 'failed' as const };
   });
 
   const revokedCount = aggregatedResults.filter((r) => r.status === 'revoked').length;
   const invalidCount = aggregatedResults.filter((r) => r.status === 'invalid').length;
+  const failedCount = aggregatedResults.filter((r) => r.status === 'failed').length;
 
   const response: BatchRevokeResponse = {
     results: aggregatedResults,
@@ -811,6 +825,7 @@ export async function batchRevokeHandler(c: Context<{ Bindings: Env }>) {
       total: body.tokens.length,
       revoked: revokedCount,
       invalid: invalidCount,
+      failed: failedCount,
     },
   };
 
@@ -840,7 +855,10 @@ export async function batchRevokeHandler(c: Context<{ Bindings: Env }>) {
     total: body.tokens.length,
     revoked: revokedCount,
     invalid: invalidCount,
+    failed: failedCount,
   });
 
-  return c.json(response, 200);
+  // Revocation is idempotent, so a batch with failed items is answered 503: the client retries it
+  // instead of treating tokens that may still be valid as done.
+  return c.json(response, failedCount > 0 ? 503 : 200);
 }

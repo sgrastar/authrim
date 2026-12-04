@@ -11,10 +11,11 @@ interface BatchRevokeResponse {
     total: number;
     revoked: number;
     invalid: number;
+    failed: number;
   };
   results?: Array<{
     token_hint: string;
-    status: 'revoked' | 'invalid';
+    status: 'revoked' | 'invalid' | 'failed';
   }>;
 }
 
@@ -392,5 +393,44 @@ describe('Batch Revocation Handler', () => {
     // Verify both deleteRefreshToken and revokeToken (cascade) were called
     expect(deleteRefreshToken).toHaveBeenCalled();
     expect(revokeToken).toHaveBeenCalled(); // Cascade revocation
+  });
+
+  it('reports an operational revoke failure as failed with 503, not as invalid', async () => {
+    const { deleteRefreshToken, getRefreshToken, parseToken } =
+      await import('@authrim/ar-lib-core');
+    (parseToken as Mock).mockReturnValue({
+      jti: 'refresh-jti',
+      client_id: 'test-client-id',
+      sub: 'test-user-id',
+      aud: 'test-audience',
+      rtv: 1,
+    });
+    (getRefreshToken as Mock).mockResolvedValue({ familyId: 'test-family' });
+    (deleteRefreshToken as Mock).mockRejectedValueOnce(new Error('DO unavailable'));
+
+    const res = await app.request(
+      '/revoke/batch',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Basic ' + btoa('test-client-id:test-secret'),
+        },
+        body: JSON.stringify({
+          tokens: [
+            {
+              token: 'eyJhbGciOiJSUzI1NiJ9.refresh-token',
+              token_type_hint: 'refresh_token' as const,
+            },
+          ],
+        }),
+      },
+      mockEnv
+    );
+
+    expect(res.status).toBe(503);
+    const json = await res.json<BatchRevokeResponse>();
+    expect(json.results?.[0].status).toBe('failed');
+    expect(json.summary).toMatchObject({ total: 1, revoked: 0, invalid: 0, failed: 1 });
   });
 });
