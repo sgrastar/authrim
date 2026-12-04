@@ -117,7 +117,7 @@
 			id: page.nav,
 			title: pageTitle(page.nav),
 			status: 'built',
-			scope: 'tenant',
+			scope: page.nav.startsWith('plat-') ? 'platform' : 'tenant',
 			rows: page.sections.flatMap((section) =>
 				section.settings.map((s) => row(s.key, t(section.title), s.depth))
 			)

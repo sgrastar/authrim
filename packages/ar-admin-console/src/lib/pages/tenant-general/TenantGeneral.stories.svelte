@@ -161,9 +161,12 @@
 		await canvas.findAllByText(t(settingText('environment_banner.text').label));
 		await canvas.findAllByText(t(settingText('environment_banner.text_localizations').label));
 		await canvas.findAllByText(t(settingText('environment_banner.noindex').label));
-		// …and the login entry: whether a tenant's own address first asks to find the tenant.
-		await canvas.findByText(t('set.section.loginEntryPlatform'));
-		await canvas.findAllByText(t(settingText('login-entry.mode').label));
+		// The login entry (whether a tenant's own address first asks to find the tenant) is not
+		// here: it is set on Platform → Tenants → Tenant discovery.
+		await expect(canvas.queryByText(t('set.section.loginEntryPlatform'))).not.toBeInTheDocument();
+		await expect(
+			canvas.queryByText(t(settingText('login-entry.mode').label))
+		).not.toBeInTheDocument();
 	}}
 >
 	{#snippet template()}

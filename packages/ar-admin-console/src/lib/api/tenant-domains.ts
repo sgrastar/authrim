@@ -59,6 +59,8 @@ export interface TenantDomainAdded {
 
 export interface TenantDomainsClient {
 	list(tenantId: string, signal?: AbortSignal): Promise<TenantDomainList>;
+	/** Every tenant's domains (platform administrators), for the tenant discovery page. */
+	listAll(signal?: AbortSignal): Promise<TenantDomainList>;
 	/** A hostname already active anywhere answers 400; the tenant must be active (404). */
 	add(tenantId: string, hostname: string, makePrimary: boolean): Promise<TenantDomainAdded>;
 	/** Only an active domain can become primary. */
@@ -202,6 +204,16 @@ export function httpTenantDomains(): TenantDomainsClient {
 					.filter(
 						(domain): domain is TenantDomain => domain !== null && domain.tenantId === tenantId
 					),
+				cloudflareConfigured: body.cloudflare_configured === true
+			};
+		},
+		async listAll(signal) {
+			const body = await readJson(await adminFetch(base, { signal, skipTenantHeader: true }));
+			const rows = Array.isArray(body.domains) ? body.domains : [];
+			return {
+				domains: rows
+					.map(tenantDomainFromRow)
+					.filter((domain): domain is TenantDomain => domain !== null),
 				cloudflareConfigured: body.cloudflare_configured === true
 			};
 		},
