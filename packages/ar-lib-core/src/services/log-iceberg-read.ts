@@ -536,6 +536,17 @@ export function createLogIcebergReadPort(
             snapshotId: R2_SQL_POSITION_MARKER,
             filesRead: 0,
             filesTotal: 0,
+            // No files are opened, so no file-level work to report (SQL queries are not counted).
+            filesSkipped: 0,
+            filesDictionarySkipped: 0,
+            dictionaryFallbacks: 0,
+            meter: {
+              requests: 0,
+              bytes: 0,
+              summaryCacheHits: 0,
+              summaryLaneMs: 0,
+              dictionaryLaneMs: 0,
+            },
           }
         : await readSnapshotNewestFirst({
             table,
