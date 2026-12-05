@@ -33,6 +33,7 @@ import {
   ADMIN_PERMISSIONS,
   requireDedicatedAdminDatabaseAdapter,
   chunkForBoundParameters,
+  getLogger,
 } from '@authrim/ar-lib-core';
 import {
   auditAdminSensitiveRead,
@@ -335,6 +336,10 @@ export async function listAdminAuditLogs(c: AdminContext, reportReadCost = false
   } catch (error) {
     const incomplete = logQueryErrorResponse(c, error);
     if (incomplete) return incomplete;
+    // The response only says AR900001, so keep the cause where an operator can find it (no row data).
+    getLogger(c as unknown as Context<{ Bindings: Env }>)
+      .module('ADMIN-AUDIT-LOG')
+      .error('List failed', {}, error instanceof Error ? error : new Error(String(error)));
     return createErrorResponse(c, AR_ERROR_CODES.INTERNAL_ERROR);
   }
 }
