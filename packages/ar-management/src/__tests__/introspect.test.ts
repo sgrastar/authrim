@@ -8,6 +8,7 @@
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import type { Env } from '@authrim/ar-lib-core';
+import type { Context } from 'hono';
 
 // Hoist mock functions to ensure they're available when vi.mock runs
 const {
@@ -1669,6 +1670,32 @@ describe('Token Introspection Endpoint', () => {
       expect(response.status).toBe(500);
       const body = (await response.json()) as { error: string; error_description?: string };
       expect(body.error).toBe('server_error');
+    });
+
+    it('should return 503, not 500, when the signing keys cannot be read', async () => {
+      const c = createMockContext({
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: {
+          token: 'valid.jwt.token',
+          client_id: 'client-123',
+          client_secret: 'client-secret',
+        },
+      }) as Context<{ Bindings: Env }>;
+      vi.mocked(validateClientId).mockReturnValue({ valid: true });
+      vi.mocked(parseToken).mockReturnValue(sampleTokenPayload);
+      mockGetKeyByKid.mockRejectedValueOnce(new Error('keys down'));
+      mockClientRepository.findByClientId.mockResolvedValue({
+        client_id: 'client-123',
+        client_secret_hash: 'hash_client-secret',
+      });
+
+      const response = await introspectHandler(c);
+
+      expect(response.status).toBe(503);
+      expect(await response.json()).toEqual({
+        error: 'server_error',
+        error_description: 'Signing keys are unavailable',
+      });
     });
 
     it('should return 500 when key import fails', async () => {

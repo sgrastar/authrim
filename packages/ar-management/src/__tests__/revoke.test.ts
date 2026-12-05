@@ -294,6 +294,40 @@ describe('Token Revocation Endpoint', () => {
     });
   });
 
+  describe('Signing key availability', () => {
+    it('answers 503 and revokes nothing when the signing keys cannot be read', async () => {
+      const c = createMockContext({
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: {
+          token: 'valid.jwt.token',
+          client_id: 'client-123',
+          client_secret: 'client-secret',
+        },
+      }) as Context<{ Bindings: Env }>;
+      vi.mocked(validateClientId).mockReturnValue({ valid: true });
+      vi.mocked(parseToken).mockReturnValue({
+        jti: 'token-jti-123',
+        client_id: 'client-123',
+        sub: 'user-123',
+        rtv: 1,
+      });
+      mockGetKeyByKid.mockRejectedValueOnce(new Error('keys down'));
+      mockClientRepository.findByClientId.mockResolvedValue({
+        client_id: 'client-123',
+        client_secret_hash: 'hash_client-secret',
+      });
+      vi.mocked(deleteRefreshToken).mockClear();
+      vi.mocked(revokeToken).mockClear();
+
+      const res = await revokeHandler(c);
+
+      expect(res.status).toBe(503);
+      expect(await res.json()).toEqual({ error: 'temporarily_unavailable' });
+      expect(deleteRefreshToken).not.toHaveBeenCalled();
+      expect(revokeToken).not.toHaveBeenCalled();
+    });
+  });
+
   describe('Token Parameter Validation', () => {
     it('should return 400 when token parameter is missing', async () => {
       const c = createMockContext({
@@ -896,6 +930,38 @@ describe('Token Revocation Endpoint', () => {
       // Since it's a refresh token, should delete it
       expect(deleteRefreshToken).toHaveBeenCalled();
       expect(c.body).toHaveBeenCalledWith(null, 200);
+    });
+
+    it('answers 503 and revokes nothing when the refresh token family cannot be read without a hint', async () => {
+      const c = createMockContext({
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: {
+          token: 'unknown.token.type',
+          client_id: 'client-123',
+          client_secret: 'client-secret',
+        },
+      }) as Context<{ Bindings: Env }>;
+      vi.mocked(validateClientId).mockReturnValue({ valid: true });
+      vi.mocked(parseToken).mockReturnValue({
+        jti: 'token-jti-123',
+        client_id: 'client-123',
+        sub: 'user-123',
+        rtv: 1,
+      });
+      vi.mocked(getRefreshToken).mockRejectedValue(new Error('rotator down'));
+      mockClientRepository.findByClientId.mockResolvedValue({
+        client_id: 'client-123',
+        client_secret_hash: 'hash_client-secret',
+      });
+      vi.mocked(deleteRefreshToken).mockClear();
+      vi.mocked(revokeToken).mockClear();
+
+      const res = await revokeHandler(c);
+
+      expect(res.status).toBe(503);
+      expect(await res.json()).toEqual({ error: 'temporarily_unavailable' });
+      expect(deleteRefreshToken).not.toHaveBeenCalled();
+      expect(revokeToken).not.toHaveBeenCalled();
     });
 
     it('finds the refresh token family by the account its sealed reference opens when no hint is given', async () => {

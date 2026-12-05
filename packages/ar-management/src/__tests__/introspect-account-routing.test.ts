@@ -1046,6 +1046,23 @@ describe('pairwise subject reference', () => {
     expect(JSON.stringify(body)).not.toContain('user-1');
   });
 
+  it('answers 503, not inactive, when the family of a refresh token cannot be read', async () => {
+    mocks.getRefreshToken.mockRejectedValue(new Error('rotator down'));
+    const { status, body } = await introspectToken(
+      refreshTokenPayload({
+        sub: 'pairwise-abc',
+        authrim_subject_ref: await sealedFor('client-a'),
+      }),
+      { token_type_hint: 'refresh_token' },
+      { OBJECT_ENCRYPTION_ROOT_KEY: ROOT_KEY }
+    );
+    expect(status).toBe(503);
+    expect(body).toEqual({
+      error: 'server_error',
+      error_description: 'Account state is unavailable',
+    });
+  });
+
   it('answers inactive for a refresh token whose reference does not open, without reading the family', async () => {
     const { body } = await introspectToken(
       refreshTokenPayload({

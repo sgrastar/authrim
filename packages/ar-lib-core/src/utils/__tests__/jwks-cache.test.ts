@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, vi, type Mock } from 'vitest';
 import {
   getJwksWithCache,
   getKeyByKid,
@@ -6,6 +6,7 @@ import {
   invalidateAllJwksCaches,
   invalidateJwksCache,
   getJwksCacheStatus,
+  JwksUnavailableError,
 } from '../jwks-cache';
 import type { Env } from '../../types/env';
 import type { JWK } from 'jose';
@@ -78,6 +79,11 @@ function createMockEnv(
     KEY_MANAGER: mockKeyManager as unknown as DurableObjectNamespace,
     PUBLIC_JWK_JSON: envJwk ? JSON.stringify(envJwk) : undefined,
   } as Env;
+}
+
+function rpcOf(env: Env) {
+  const ns = env.KEY_MANAGER as unknown as { get: () => { getAllPublicKeysRpc: Mock } };
+  return ns.get().getAllPublicKeysRpc;
 }
 
 describe('JWKS Cache', () => {
@@ -254,6 +260,120 @@ describe('JWKS Cache', () => {
       const key = await getKeyByKid(env, TEST_TENANT, 'non-existent');
 
       expect(key).toBeUndefined();
+    });
+
+    it('throws instead of reporting a missing key when the KeyManager cannot be read', async () => {
+      const env = createMockEnv({ doThrows: true });
+
+      await expect(getKeyByKid(env, TEST_TENANT, 'key-1')).rejects.toBeInstanceOf(
+        JwksUnavailableError
+      );
+      await expect(getKeyByKid(env, TEST_TENANT, undefined)).rejects.toBeInstanceOf(
+        JwksUnavailableError
+      );
+    });
+
+    it('throws for a kid the env fallback does not hold while the KeyManager is down', async () => {
+      const env = createMockEnv({ doThrows: true, envJwk: mockJwk1 });
+
+      await expect(getKeyByKid(env, TEST_TENANT, 'key-2')).rejects.toBeInstanceOf(
+        JwksUnavailableError
+      );
+    });
+
+    it('still serves a key the env fallback holds while the KeyManager is down', async () => {
+      const env = createMockEnv({ doThrows: true, envJwk: mockJwk1 });
+
+      expect((await getKeyByKid(env, TEST_TENANT, 'key-1'))?.kid).toBe('key-1');
+    });
+
+    it('reuses a degraded result briefly, then retries the KeyManager and sees its recovery', async () => {
+      vi.useFakeTimers();
+      try {
+        const env = createMockEnv({ doThrows: true, envJwk: mockJwk1 });
+        const rpc = rpcOf(env);
+
+        await expect(getKeyByKid(env, TEST_TENANT, 'key-2')).rejects.toBeInstanceOf(
+          JwksUnavailableError
+        );
+        await expect(getKeyByKid(env, TEST_TENANT, 'key-2')).rejects.toBeInstanceOf(
+          JwksUnavailableError
+        );
+        expect(rpc).toHaveBeenCalledTimes(1);
+
+        rpc.mockResolvedValue([mockJwk1, mockJwk2]);
+        vi.advanceTimersByTime(10_001);
+        expect((await getKeyByKid(env, TEST_TENANT, 'key-2'))?.kid).toBe('key-2');
+        expect(rpc).toHaveBeenCalledTimes(2);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('reuses a degraded empty result briefly as unavailable', async () => {
+      const env = createMockEnv({ doThrows: true });
+      const rpc = rpcOf(env);
+
+      expect(await getJwksWithCache(env, TEST_TENANT)).toMatchObject({ unavailable: true });
+      expect(await getJwksWithCache(env, TEST_TENANT)).toMatchObject({ unavailable: true });
+      expect(rpc).toHaveBeenCalledTimes(1);
+    });
+
+    describe('a kid the cached keys lack (rotation)', () => {
+      it('asks the KeyManager and finds a key issued after the memory cache was filled', async () => {
+        const env = createMockEnv({ doKeys: [mockJwk1] });
+        await getJwksWithCache(env, TEST_TENANT);
+        rpcOf(env).mockResolvedValue([mockJwk1, mockJwk2]);
+
+        expect((await getKeyByKid(env, TEST_TENANT, 'key-2'))?.kid).toBe('key-2');
+        // The refreshed keys are cached, so the next lookup needs no KeyManager read
+        expect((await getKeyByKid(env, TEST_TENANT, 'key-2'))?.kid).toBe('key-2');
+        expect(rpcOf(env)).toHaveBeenCalledTimes(2);
+      });
+
+      it('asks the KeyManager and finds a key missing from a stale KV cache', async () => {
+        const env = createMockEnv({ kvKeys: [mockJwk1], doKeys: [mockJwk1, mockJwk2] });
+
+        expect((await getJwksWithCache(env, TEST_TENANT)).source).toBe('kv');
+        expect((await getKeyByKid(env, TEST_TENANT, 'key-2'))?.kid).toBe('key-2');
+      });
+
+      it('throws, not undefined, when the KeyManager cannot be read for that kid', async () => {
+        const env = createMockEnv({ doKeys: [mockJwk1] });
+        await getJwksWithCache(env, TEST_TENANT);
+        rpcOf(env).mockRejectedValue(new Error('DO error'));
+
+        await expect(getKeyByKid(env, TEST_TENANT, 'key-2')).rejects.toBeInstanceOf(
+          JwksUnavailableError
+        );
+      });
+
+      it('does not ask the KeyManager again for a kid it just confirmed absent', async () => {
+        vi.useFakeTimers();
+        try {
+          const env = createMockEnv({ doKeys: [mockJwk1] });
+          const rpc = rpcOf(env);
+          await getJwksWithCache(env, TEST_TENANT);
+          expect(rpc).toHaveBeenCalledTimes(1);
+
+          expect(await getKeyByKid(env, TEST_TENANT, 'nope')).toBeUndefined();
+          expect(await getKeyByKid(env, TEST_TENANT, 'nope')).toBeUndefined();
+          expect(rpc).toHaveBeenCalledTimes(2);
+
+          vi.advanceTimersByTime(30_001);
+          expect(await getKeyByKid(env, TEST_TENANT, 'nope')).toBeUndefined();
+          expect(rpc).toHaveBeenCalledTimes(3);
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+    });
+
+    it('does not flag a healthy lookup as unavailable', async () => {
+      const env = createMockEnv({ doKeys: [mockJwk1] });
+
+      expect(await getJwksWithCache(env, TEST_TENANT)).not.toHaveProperty('unavailable');
+      expect(await getKeyByKid(env, TEST_TENANT, 'missing')).toBeUndefined();
     });
 
     it('should return first key if no kid specified', async () => {
