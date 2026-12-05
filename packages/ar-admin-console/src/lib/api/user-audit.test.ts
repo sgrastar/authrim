@@ -26,21 +26,18 @@ describe('user audit client', () => {
 			from,
 			to,
 			userId: 'usr_1',
-			action: 'auth.login.failed',
-			result: 'failure',
-			severity: 'warn',
+			action: ['auth.login.failed', 'auth.password.failed'],
+			result: ['failure', 'partial'],
+			severity: ['warn'],
 			clientId: 'app_portal'
 		});
-		expect(Object.fromEntries(params)).toEqual({
-			limit: '50',
-			user_id: 'usr_1',
-			action: 'auth.login.failed',
-			result: 'failure',
-			severity: 'warn',
-			client_id: 'app_portal',
-			start_date: '2026-11-07T09:00:00Z',
-			end_date: '2026-11-08T09:00:01Z'
-		});
+		expect(params.getAll('action')).toEqual(['auth.login.failed', 'auth.password.failed']);
+		expect(params.getAll('result')).toEqual(['failure', 'partial']);
+		expect(params.getAll('severity')).toEqual(['warn']);
+		expect(params.get('user_id')).toBe('usr_1');
+		expect(params.get('client_id')).toBe('app_portal');
+		expect(params.get('start_date')).toBe('2026-11-07T09:00:00Z');
+		expect(params.get('end_date')).toBe('2026-11-08T09:00:01Z');
 		const next = userAuditParams({ from, to, cursor: 'c1' });
 		expect(next.get('cursor')).toBe('c1');
 		expect(next.has('page')).toBe(false);

@@ -28,14 +28,22 @@ describe('fake user audit log', () => {
 		expect(mine.entries.length).toBeGreaterThan(0);
 		expect(mine.entries.every((e) => e.userId === user)).toBe(true);
 
-		const failures = await client.list({ from: day(7), to, action: 'auth.password.failed' });
+		const failures = await client.list({ from: day(7), to, action: ['auth.password.failed'] });
 		expect(failures.entries.every((e) => e.action === 'auth.password.failed')).toBe(true);
 
-		const failed = await client.list({ from: day(7), to, result: 'failure' });
+		const failed = await client.list({ from: day(7), to, result: ['failure'] });
 		expect(failed.entries.length).toBeGreaterThan(0);
 		expect(failed.entries.every((e) => e.result === 'failure')).toBe(true);
 
-		const warned = await client.list({ from: day(7), to, severity: 'warn' });
+		const warned = await client.list({ from: day(7), to, severity: ['warn'] });
+		const either = await client.list({
+			from: day(7),
+			to,
+			action: ['auth.password.failed', 'auth.login.failed']
+		});
+		expect(new Set(either.entries.map((e) => e.action))).toEqual(
+			new Set(['auth.password.failed', 'auth.login.failed'])
+		);
 		expect(warned.entries.length).toBeGreaterThan(0);
 		expect(warned.entries.every((e) => e.severity === 'warn')).toBe(true);
 

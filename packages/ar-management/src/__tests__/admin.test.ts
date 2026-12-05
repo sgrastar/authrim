@@ -940,6 +940,8 @@ function createMockContext(options: {
       url: `https://op.example.com/api/admin/audit-logs?${new URLSearchParams(options.query ?? {}).toString()}`,
       path: '/api/admin/audit-logs',
       query: (name: string) => options.query?.[name],
+      queries: (name: string) =>
+        options.query?.[name] === undefined ? undefined : [options.query[name]],
       param: (name: string) => options.params?.[name],
       json: options.jsonError
         ? vi.fn().mockRejectedValue(options.jsonError)
@@ -2005,6 +2007,38 @@ describe('Admin API Handlers', () => {
       await expect(response.json()).resolves.toMatchObject({
         entries: [expect.objectContaining({ id: 'match' })],
       });
+    });
+
+    it('takes several values per filter and refuses a bad one among them', async () => {
+      const c = typedContext({
+        query: {
+          result: 'failure,partial',
+          severity: 'warn,error',
+          action: 'auth.login.failed,auth.login.succeeded',
+        },
+      });
+
+      const response = await adminAuditLogListHandler(c);
+
+      expect(response.status).toBe(200);
+      expect(readNewLogs).toHaveBeenCalledWith(
+        c.env,
+        expect.objectContaining({
+          equals: {
+            action: ['auth.login.failed', 'auth.login.succeeded'],
+            result: ['failure', 'partial'],
+            severity: ['warn', 'error'],
+          },
+        })
+      );
+      const bad = await adminAuditLogListHandler(
+        typedContext({ query: { severity: 'warn,loud' } })
+      );
+      expect(bad.status).toBe(400);
+      const wide = await adminAuditLogListHandler(
+        typedContext({ query: { action: Array.from({ length: 21 }, (_, i) => `a${i}`).join(',') } })
+      );
+      expect(wide.status).toBe(400);
     });
 
     it('accepts the partial result and a 256-character client_id', async () => {

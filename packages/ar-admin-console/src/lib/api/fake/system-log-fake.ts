@@ -6,6 +6,7 @@
  * connector heartbeats that failed, SAML metadata refreshes.
  */
 import { ApiError } from '../api-error';
+import { readValues } from '../list-filter';
 import {
 	SYSTEM_LOG_PAGE_SIZE,
 	SystemLogIncompleteError,
@@ -149,6 +150,9 @@ export function sampleSystemLogEntries(): SystemLogEntry[] {
 	return entries.sort((a, b) => b.created_at - a.created_at || (a.id < b.id ? 1 : -1));
 }
 
+/** The filters that take several values, as the API does. */
+const MULTI = new Set(['source', 'severity', 'result']);
+
 /**
  * What `GET /api/admin/system-logs` answers for these query parameters, as a status and a body.
  * Newest first; exact `source`, `event_type`, `severity`, `result`, `target_id`; the period; a
@@ -161,8 +165,11 @@ export function answerSystemLogList(
 ): { status: number; body: Record<string, unknown> } {
 	// The API refuses a filter value that is not a name, a code or an ID (400).
 	for (const name of ['source', 'event_type', 'severity', 'result', 'target_id']) {
-		const value = params.get(name);
-		if (value !== null && value !== '' && !/^[A-Za-z0-9._:/-]{1,200}$/u.test(value)) {
+		const values = MULTI.has(name)
+			? readValues(params, name)
+			: [params.get(name) ?? ''].filter(Boolean);
+		const bad = values.some((value) => !/^[A-Za-z0-9._:/-]{1,200}$/u.test(value));
+		if (bad) {
 			return {
 				status: 400,
 				body: { error: 'AR060003', error_description: `Invalid ${name} filter.` }
@@ -175,7 +182,14 @@ export function answerSystemLogList(
 	);
 	const size = options.pageSize ? Math.min(limit, options.pageSize) : limit;
 	const filters = ['source', 'event_type', 'severity', 'result', 'target_id'] as const;
-	const wanted = Object.fromEntries(filters.map((name) => [name, params.get(name)]));
+	const wanted = Object.fromEntries(
+		filters.map((name) => [
+			name,
+			MULTI.has(name)
+				? readValues(params, name)
+				: [params.get(name)].filter((v): v is string => !!v)
+		])
+	);
 	const start = params.get('start_date');
 	const end = params.get('end_date');
 	const startMs = start ? Date.parse(start) : null;
@@ -186,13 +200,16 @@ export function answerSystemLogList(
 		.sort((a, b) => b.created_at - a.created_at || (a.id < b.id ? 1 : -1))
 		.filter(
 			(row) =>
-				filters.every((name) => !wanted[name] || row[name] === wanted[name]) &&
+				filters.every(
+					(name) =>
+						!wanted[name].length || (row[name] != null && wanted[name].includes(String(row[name])))
+				) &&
 				(startMs === null || row.created_at >= startMs) &&
 				(endMs === null || row.created_at <= endMs) &&
 				(!options.hotOnly || row.created_at >= oldest)
 		);
 
-	const scope = JSON.stringify([...filters.map((name) => wanted[name]), start, end]);
+	const scope = JSON.stringify([...filters.map((name) => [...wanted[name]].sort()), start, end]);
 	let from = 0;
 	const cursor = params.get('cursor');
 	if (cursor) {

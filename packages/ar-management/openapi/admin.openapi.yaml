@@ -2547,9 +2547,14 @@ paths:
           required: false
           description:
             Only events of this type, matched exactly (`auth.login.failed`). There is no wildcard
-            or prefix match.
+            or prefix match. May be repeated (`action=a&action=b`) or comma-separated (`action=a,b`); an event matching any of the values is listed. At most 20 values.
+          style: form
+          explode: true
           schema:
-            type: string
+            type: array
+            maxItems: 20
+            items:
+              type: string
         - name: resource_type
           in: query
           required: false
@@ -2565,17 +2570,27 @@ paths:
         - name: result
           in: query
           required: false
-          description: Only events with this outcome. Any other value is refused with 400.
+          description: Only events with this outcome. Any other value is refused with 400. May be repeated (`result=a&result=b`) or comma-separated (`result=a,b`); an event matching any of the values is listed. At most 20 values.
+          style: form
+          explode: true
           schema:
-            type: string
-            enum: [success, failure, partial]
+            type: array
+            maxItems: 20
+            items:
+              type: string
+              enum: [success, failure, partial]
         - name: severity
           in: query
           required: false
-          description: Only events of this severity. Any other value is refused with 400.
+          description: Only events of this severity. Any other value is refused with 400. May be repeated (`severity=a&severity=b`) or comma-separated (`severity=a,b`); an event matching any of the values is listed. At most 20 values.
+          style: form
+          explode: true
           schema:
-            type: string
-            enum: [debug, info, warn, error, critical]
+            type: array
+            maxItems: 20
+            items:
+              type: string
+              enum: [debug, info, warn, error, critical]
         - name: client_id
           in: query
           required: false
@@ -19347,9 +19362,14 @@ paths:
       parameters:
         - name: source
           in: query
-          description: Where it happened (`authrim/<surface>`).
+          description: Where it happened (`authrim/<surface>`). May be repeated (`source=a&source=b`) or comma-separated (`source=a,b`); an event matching any of the values is listed. At most 20 values.
+          style: form
+          explode: true
           schema:
-            type: string
+            type: array
+            maxItems: 20
+            items:
+              type: string
         - name: event_type
           in: query
           description: The event name (`webhook.outbox.dropped`).
@@ -19357,14 +19377,26 @@ paths:
             type: string
         - name: severity
           in: query
+          description: May be repeated (`severity=a&severity=b`) or comma-separated (`severity=a,b`); an event matching any of the values is listed. At most 20 values.
+          style: form
+          explode: true
           schema:
-            type: string
-            enum: [debug, info, warn, error, critical]
+            type: array
+            maxItems: 20
+            items:
+              type: string
+              enum: [debug, info, warn, error, critical]
         - name: result
           in: query
+          description: May be repeated (`result=a&result=b`) or comma-separated (`result=a,b`); an event matching any of the values is listed. At most 20 values.
+          style: form
+          explode: true
           schema:
-            type: string
-            enum: [success, failure, partial]
+            type: array
+            maxItems: 20
+            items:
+              type: string
+              enum: [success, failure, partial]
         - name: target_type
           in: query
           schema:
@@ -29752,9 +29784,14 @@ paths:
         - name: action
           in: query
           required: false
+          style: form
+          explode: true
           schema:
-            type: string
-          description: Filter by action.
+            type: array
+            maxItems: 20
+            items:
+              type: string
+          description: Filter by action. May be repeated (`action=a&action=b`) or comma-separated (`action=a,b`); an event matching any of the values is listed. At most 20 values.
         - name: resource_type
           in: query
           required: false
@@ -29764,24 +29801,35 @@ paths:
         - name: result
           in: query
           required: false
+          style: form
+          explode: true
           schema:
-            type: string
-            enum:
-              - success
-              - failure
-          description: Filter by result.
+            type: array
+            maxItems: 20
+            items:
+              type: string
+              enum:
+                - success
+                - failure
+                - error
+          description: Filter by result. May be repeated (`result=a&result=b`) or comma-separated (`result=a,b`); an event matching any of the values is listed. At most 20 values.
         - name: severity
           in: query
           required: false
+          style: form
+          explode: true
           schema:
-            type: string
-            enum:
-              - debug
-              - info
-              - warn
-              - error
-              - critical
-          description: Filter by severity.
+            type: array
+            maxItems: 20
+            items:
+              type: string
+              enum:
+                - debug
+                - info
+                - warn
+                - error
+                - critical
+          description: Filter by severity. May be repeated (`severity=a&severity=b`) or comma-separated (`severity=a,b`); an event matching any of the values is listed. At most 20 values.
         - name: start_date
           in: query
           required: false
@@ -59135,6 +59183,7 @@ components:
           enum:
             - success
             - failure
+            - error
         severity:
           type: string
           enum:

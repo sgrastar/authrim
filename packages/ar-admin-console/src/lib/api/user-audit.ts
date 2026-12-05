@@ -11,6 +11,7 @@
 import { API_BASE_URL, adminFetch } from './admin-request';
 import { ApiError, errorFromResponse } from './api-error';
 import type { AuditResult, AuditSeverity } from './admin-audit';
+import { appendValues } from './list-filter';
 
 /** One event, as the Admin API returns it (camelCase). Fields the API has no value for are absent or null. */
 export interface UserAuditEntry {
@@ -41,12 +42,12 @@ export type UserAuditResult = AuditResult | 'partial';
 export interface UserAuditQuery {
 	/** Exact user id. */
 	userId?: string;
-	/** Exact event type (no wildcard). */
-	action?: string;
-	/** Only events with this outcome. */
-	result?: UserAuditResult;
-	/** Only events of this severity. */
-	severity?: AuditSeverity;
+	/** Exact event types (no wildcard); an event of any of them matches. */
+	action?: readonly string[];
+	/** Only events with one of these outcomes. */
+	result?: readonly UserAuditResult[];
+	/** Only events of one of these severities. */
+	severity?: readonly AuditSeverity[];
 	/** Exact application (client id). */
 	clientId?: string;
 	/** The period; always bounded. */
@@ -101,9 +102,9 @@ export function userAuditParams(query: UserAuditQuery): URLSearchParams {
 	params.set('limit', String(query.limit ?? USER_AUDIT_PAGE_SIZE));
 	if (query.cursor) params.set('cursor', query.cursor);
 	if (query.userId) params.set('user_id', query.userId);
-	if (query.action) params.set('action', query.action);
-	if (query.result) params.set('result', query.result);
-	if (query.severity) params.set('severity', query.severity);
+	appendValues(params, 'action', query.action);
+	appendValues(params, 'result', query.result);
+	appendValues(params, 'severity', query.severity);
 	if (query.clientId) params.set('client_id', query.clientId);
 	params.set('start_date', instant(query.from, 'down'));
 	params.set('end_date', instant(query.to, 'up'));
