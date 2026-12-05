@@ -238,6 +238,7 @@
 			active={filtered}
 			onclear={clear}
 			onsubmit={runSearch}
+			stacked
 			{dirty}
 			searching={phase === 'loading'}
 		>

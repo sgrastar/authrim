@@ -36,6 +36,8 @@
 		dirty?: boolean;
 		/** A search is running. */
 		searching?: boolean;
+		/** One filter per row (for bars of wide, growing controls); default wraps them inline. */
+		stacked?: boolean;
 	}
 
 	let {
@@ -47,7 +49,8 @@
 		onclear,
 		onsubmit,
 		dirty = false,
-		searching = false
+		searching = false,
+		stacked = false
 	}: Props = $props();
 </script>
 
@@ -68,7 +71,9 @@
 	}}
 >
 	{#if search}<div class="filter-bar__search">{@render search()}</div>{/if}
-	{#if children}<div class="filter-bar__filters">{@render children()}</div>{/if}
+	{#if children}<div class="filter-bar__filters" class:filter-bar__filters--stacked={stacked}>
+			{@render children()}
+		</div>{/if}
 	<div class="filter-bar__end">
 		{#if onsubmit}
 			{#if dirty}
@@ -102,13 +107,19 @@
 		max-width: 360px;
 	}
 
-	/* One control per row, so adding chips never reflows the others. */
 	.filter-bar__filters {
 		display: flex;
+		flex-wrap: wrap;
+		align-items: flex-end;
+		gap: var(--space-related);
+	}
+
+	/* One control per row, so adding chips never reflows the others. */
+	.filter-bar__filters--stacked {
 		flex-direction: column;
+		flex-wrap: nowrap;
 		align-items: flex-start;
 		flex: 1 1 100%;
-		gap: var(--space-related);
 	}
 
 	.filter-bar__end {
