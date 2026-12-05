@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { icebergFixture } from './log-iceberg-test-fixture';
 import { logIcebergDigest } from '../log-iceberg-store';
 import {
@@ -208,6 +208,27 @@ describe('physical removal phases', () => {
       expect(state.refIndex).toBe(0);
     });
 
+    const expectedRootPaths = async (
+      operationId: string,
+      snapshotId: string,
+      tuples: Array<{ spec: number; values: unknown[] }>
+    ) => {
+      const location = f.catalog.metadata.location;
+      const paths: string[] = [];
+      for (const [i, tuple] of tuples.entries()) {
+        const suffix = (await logIcebergDigest(JSON.stringify([tuple.spec, tuple.values]))).slice(
+          0,
+          24
+        );
+        paths.push(
+          `${location}/data/authrim-${operationId}-${suffix}-deletes.parquet`,
+          `${location}/metadata/authrim-${operationId}-delete-m${i}.avro`
+        );
+      }
+      paths.push(`${location}/metadata/snap-${snapshotId}-1-authrim-${operationId}-delete.avro`);
+      return paths.sort();
+    };
+
     it('reserves the root paths of every retired delete intent for later removal', async () => {
       const retired = intent(
         {},
@@ -216,7 +237,6 @@ describe('physical removal phases', () => {
       const { state } = await step('discover', {}, { retiredDeleteIntents: [retired] });
       expect(state.phase).toBe('owned');
       const rows = ledger();
-      expect(rows).toHaveLength(3);
       expect(rows.every((r) => r.origin === 'root_uncommitted' && r.state === 'found')).toBe(true);
       expect(rows.every((r) => r.operation_id === 'a'.repeat(64))).toBe(true);
       expect(
@@ -225,26 +245,26 @@ describe('physical removal phases', () => {
             r.owner_identity === `position-delete:${'a'.repeat(64)}:${f.config.physicalFingerprint}`
         )
       ).toBe(true);
-      const paths = rows.map((r) => r.path);
-      expect(
-        paths.filter((p) => p.includes('/data/') && p.endsWith('-deletes.parquet'))
-      ).toHaveLength(1);
-      expect(paths.filter((p) => p.endsWith('-delete-m0.avro'))).toHaveLength(1);
-      expect(paths).toContain(`${base()}/metadata/snap-77-1-authrim-${'a'.repeat(64)}-delete.avro`);
+      expect(rows.map((r) => r.path)).toEqual(
+        await expectedRootPaths('a'.repeat(64), '77', [{ spec: 0, values: [] }])
+      );
     });
 
-    it('reserves one data and manifest path per distinct partition tuple', async () => {
-      const part = (day: number) => ({
+    it('reserves one data and manifest path per distinct partition tuple, keyed by spec and value', async () => {
+      const part = (spec: number, day: number) => ({
         filePath: 'x',
-        partitionSpecId: 1,
+        partitionSpecId: spec,
         partition: { day },
       });
-      const retired = intent({}, { deletes: [part(1), part(1), part(2)] });
+      const retired = intent({}, { deletes: [part(1, 1), part(1, 1), part(1, 2), part(2, 1)] });
       await step('discover', {}, { retiredDeleteIntents: [retired] });
-      const paths = ledger().map((r) => r.path);
-      expect(paths.filter((p) => p.endsWith('-deletes.parquet'))).toHaveLength(2);
-      expect(paths.filter((p) => /-delete-m[01]\.avro$/.test(p))).toHaveLength(2);
-      expect(paths.some((p) => p.endsWith('-delete-m1.avro'))).toBe(true);
+      expect(ledger().map((r) => r.path)).toEqual(
+        await expectedRootPaths('a'.repeat(64), '77', [
+          { spec: 1, values: [1] },
+          { spec: 1, values: [2] },
+          { spec: 2, values: [1] },
+        ])
+      );
     });
 
     it('refuses retired intents that belong to another table or physical layout', async () => {
@@ -525,8 +545,16 @@ describe('physical removal phases', () => {
     });
 
     it('keeps the cursor when the finished digest list is empty', async () => {
-      const out = await step('pins', { artifactDigests: [], artifactAfter: 'a'.repeat(64) });
+      const out = await step('pins', {
+        artifactDigests: [],
+        artifactAfter: 'a'.repeat(64),
+        refIndex: 4,
+      });
       expect(out.state.artifactAfter).toBe('a'.repeat(64));
+      expect(out.state.phase).toBe('pins');
+      expect(out.state).not.toHaveProperty('artifactDigests');
+      expect(out.state.refIndex).toBe(0);
+      expect(out.result.complete).toBe(false);
     });
 
     it('retires only intents with no unremoved artifact left', async () => {
@@ -592,15 +620,29 @@ describe('physical removal phases', () => {
       expect(out.state.fenceOperationId).toMatch(/^[a-f0-9]{64}$/);
     });
 
-    it('treats a ref as expired only strictly after its maximum age', async () => {
+    it('treats a ref as expired from the instant its maximum age elapses', async () => {
       await artifact('edge.parquet');
-      const now = Date.now();
-      setSnapshots([{ id: 1, timestamp: now - 60_000 }], { edge: { id: 1, maxAge: 60_000 } });
-      const empty = await sigOf([]);
-      // timestamp + maxAge is already in the past by the time the step runs
-      const out = await step('pins', { refSignature: empty, refIndex: 0 });
-      expect(out.state.refSignature).toBe(empty);
-      expect(out.state.phase).toBe('logical');
+      const now = 1_900_000_000_000;
+      vi.useFakeTimers({ toFake: ['Date'] });
+      try {
+        vi.setSystemTime(now);
+        const live = await sigOf([['edge', '1']]);
+        const gone = await sigOf([]);
+        const run = async (maxAge: number) => {
+          setSnapshots([{ id: 1, timestamp: now - 60_000 }], { edge: { id: 1, maxAge } });
+          const out = await step('pins', { refSignature: live, refIndex: 1 });
+          return out.state.refSignature;
+        };
+        // still one millisecond left
+        expect(await run(60_001)).toBe(live);
+        // expires exactly now, and long ago
+        setSnapshots([{ id: 1, timestamp: now - 60_000 }], { edge: { id: 1, maxAge: 60_000 } });
+        expect((await step('pins', { refSignature: gone })).state.refSignature).toBe(gone);
+        setSnapshots([{ id: 1, timestamp: now - 60_000 }], { edge: { id: 1, maxAge: 59_999 } });
+        expect((await step('pins', { refSignature: gone })).state.refSignature).toBe(gone);
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it('fails on a ref whose snapshot is gone', async () => {
@@ -631,6 +673,29 @@ describe('physical removal phases', () => {
       expect(out.state.pathIndex).toBe(0);
       expect(out.state).not.toHaveProperty('refCursor');
       expect(out.state.phase).toBe('logical');
+    });
+
+    it('restarts the reference scan at the first ref when the live refs changed', async () => {
+      await artifact('restart.parquet');
+      setSnapshots([{ id: 1 }], { tag: { id: 1 } });
+      let reads = 0;
+      gc.store = () =>
+        ({
+          read: async () => {
+            reads++;
+            throw new Error('scan_started');
+          },
+        }) as never;
+      // The stale index points past the only live ref; without the reset the scan would be skipped.
+      await expect(
+        step('pins', { refSignature: 'f'.repeat(64), refIndex: 7, pathIndex: 3 })
+      ).rejects.toThrow();
+      expect(reads).toBeGreaterThan(0);
+      reads = 0;
+      const sig = await sigOf([['tag', '1']]);
+      const skipped = await step('pins', { refSignature: sig, refIndex: 1 });
+      expect(skipped.state.phase).toBe('logical');
+      expect(reads).toBe(0);
     });
 
     it('moves to the next ref once every artifact has been checked against the current one', async () => {
