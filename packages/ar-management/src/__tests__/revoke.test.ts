@@ -898,6 +898,37 @@ describe('Token Revocation Endpoint', () => {
       expect(c.body).toHaveBeenCalledWith(null, 200);
     });
 
+    it('answers 503 and revokes nothing when the refresh token family cannot be read without a hint', async () => {
+      const c = createMockContext({
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: {
+          token: 'unknown.token.type',
+          client_id: 'client-123',
+          client_secret: 'client-secret',
+        },
+      });
+      vi.mocked(validateClientId).mockReturnValue({ valid: true });
+      vi.mocked(parseToken).mockReturnValue({
+        jti: 'token-jti-123',
+        client_id: 'client-123',
+        sub: 'user-123',
+        rtv: 1,
+      });
+      vi.mocked(getRefreshToken).mockRejectedValue(new Error('rotator down'));
+      mockClientRepository.findByClientId.mockResolvedValue({
+        client_id: 'client-123',
+        client_secret_hash: 'hash_client-secret',
+      });
+      vi.mocked(deleteRefreshToken).mockClear();
+      vi.mocked(revokeToken).mockClear();
+
+      await revokeHandler(c);
+
+      expect(c.json).toHaveBeenCalledWith({ error: 'temporarily_unavailable' }, 503);
+      expect(deleteRefreshToken).not.toHaveBeenCalled();
+      expect(revokeToken).not.toHaveBeenCalled();
+    });
+
     it('finds the refresh token family by the account its sealed reference opens when no hint is given', async () => {
       const rootKey = 'ab'.repeat(32);
       const { sealSubjectReference } = await import('@authrim/ar-lib-core');

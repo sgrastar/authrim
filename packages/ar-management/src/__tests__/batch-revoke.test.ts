@@ -351,6 +351,41 @@ describe('Batch Revocation Handler', () => {
     expect(deleteRefreshToken).toHaveBeenCalled();
   });
 
+  it('reports a no-hint token as failed with 503 when its refresh family cannot be read', async () => {
+    const { deleteRefreshToken, revokeToken, getRefreshToken, parseToken } =
+      await import('@authrim/ar-lib-core');
+    (parseToken as Mock).mockReturnValue({
+      jti: 'refresh-jti',
+      client_id: 'test-client-id',
+      sub: 'test-user-id',
+      aud: 'test-audience',
+      rtv: 1,
+    });
+    (getRefreshToken as Mock).mockRejectedValue(new Error('rotator down'));
+    (deleteRefreshToken as Mock).mockClear();
+    (revokeToken as Mock).mockClear();
+
+    const res = await app.request(
+      '/revoke/batch',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Basic ' + btoa('test-client-id:test-secret'),
+        },
+        body: JSON.stringify({ tokens: [{ token: 'eyJhbGciOiJSUzI1NiJ9.refresh-token' }] }),
+      },
+      mockEnv
+    );
+
+    expect(res.status).toBe(503);
+    const json = await res.json<BatchRevokeResponse>();
+    expect(json.summary).toMatchObject({ revoked: 0, failed: 1 });
+    expect(deleteRefreshToken).not.toHaveBeenCalled();
+    expect(revokeToken).not.toHaveBeenCalled();
+    (getRefreshToken as Mock).mockResolvedValue(null);
+  });
+
   it('should handle refresh token with cascade revocation', async () => {
     const { deleteRefreshToken, revokeToken, getRefreshToken, parseToken } =
       await import('@authrim/ar-lib-core');

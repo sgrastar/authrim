@@ -69,6 +69,8 @@ export async function storeRefreshToken(
  * Retrieve refresh token metadata through RefreshTokenRotator DO.
  *
  * Note: current model validates by userId/version/clientId/jti, not by a flat KV key.
+ *
+ * Resolves to null when the token is not valid for this family; rejects when the store cannot be read.
  */
 export async function getRefreshToken(
   env: Env,
@@ -128,8 +130,11 @@ export async function getRefreshToken(
       familyId: `${userId}:${clientId}`,
     };
   } catch (error) {
+    // A read failure (DO/transport/storage) is not "no such token": callers must tell an invalid
+    // token (null) from an unavailable store, or they would treat a live token as unknown (revoke
+    // only its access-token form, reject a valid grant as invalid, report it inactive).
     log.error('Failed to get refresh token', {}, error as Error);
-    return null;
+    throw error;
   }
 }
 

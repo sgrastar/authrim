@@ -4597,14 +4597,20 @@ async function handleRefreshTokenGrant(
   const version = typeof refreshTokenPayload.rtv === 'number' ? refreshTokenPayload.rtv : 1;
 
   // Retrieve refresh token metadata from RefreshTokenRotator DO (V2) only after verification.
-  const refreshTokenData = await getRefreshToken(
-    c.env,
-    userId,
-    version,
-    client_id,
-    jti,
-    getTenantIdFromContext(c)
-  );
+  let refreshTokenData: Awaited<ReturnType<typeof getRefreshToken>>;
+  try {
+    refreshTokenData = await getRefreshToken(
+      c.env,
+      userId,
+      version,
+      client_id,
+      jti,
+      getTenantIdFromContext(c)
+    );
+  } catch {
+    // The family could not be read: retryable, not proof the token is invalid
+    return oauthError(c, 'temporarily_unavailable', 'Refresh token store is unavailable', 503);
+  }
   if (!refreshTokenData) {
     return oauthError(c, 'invalid_grant', 'Refresh token is invalid or expired', 400);
   }

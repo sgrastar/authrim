@@ -438,9 +438,22 @@ export async function revokeHandler(c: Context<{ Bindings: Env }>) {
   } else {
     // No hint provided, try both types
     // First, check if it's a refresh token (V2 API)
-    const refreshTokenData = userId
-      ? await getRefreshToken(c.env, userId, version, tokenClientId, jti, tenantId)
-      : null;
+    let refreshTokenData: Awaited<ReturnType<typeof getRefreshToken>> = null;
+    if (userId) {
+      try {
+        refreshTokenData = await getRefreshToken(
+          c.env,
+          userId,
+          version,
+          tokenClientId,
+          jti,
+          tenantId
+        );
+      } catch {
+        // Revoking only the access-token form would leave a live refresh token: retryable 503
+        return c.json({ error: 'temporarily_unavailable' }, 503);
+      }
+    }
     if (refreshTokenData) {
       // It's a refresh token
       await deleteRefreshToken(c.env, jti, tokenClientId, tenantId);
