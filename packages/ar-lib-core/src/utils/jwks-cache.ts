@@ -36,6 +36,8 @@ export interface JWKSCacheConfig {
   kvCacheKey?: string;
   /** Use environment variable fallback for PUBLIC_JWK_JSON (default: true) */
   useEnvFallback?: boolean;
+  /** Skip the memory and KV caches and read the KeyManager (the caches are still refreshed). */
+  bypassCache?: boolean;
 }
 
 /**
@@ -51,6 +53,8 @@ export interface JWKSCacheResult {
    * and a key missing from them may only be missing because the authoritative source failed.
    */
   unavailable?: boolean;
+  /** True when the keys were served from the memory or KV cache without reading the KeyManager. */
+  cached?: boolean;
 }
 
 /** The signing keys could not be read, so a key's absence does not mean the key does not exist. */
@@ -65,6 +69,12 @@ export class JwksUnavailableError extends Error {
 const DEFAULT_IN_MEMORY_TTL_MS = 5 * 60 * 1000; // 5 minutes
 const DEFAULT_KV_TTL_SECONDS = 60; // 1 minute (shorter to allow key rotation)
 const DEFAULT_KV_CACHE_KEY = 'cache:jwks';
+// How long a result served while the KeyManager is unreadable is reused before it is retried
+const DEGRADED_TTL_MS = 10 * 1000;
+// A kid the KeyManager was just confirmed not to hold is not re-checked for this long
+const KID_REFRESH_COOLDOWN_MS = 30 * 1000;
+const KID_REFRESH_MAX_ENTRIES = 1000;
+const kidRefreshedAt = new Map<string, number>();
 
 // Module-level per-tenant cache (per Worker isolate)
 // Map key is tenantId, value is the cached JWKS entry
@@ -73,6 +83,8 @@ type JwksCacheEntry = {
   expiry: number;
   source: 'memory' | 'kv' | 'do' | 'env';
   version: string;
+  /** Set from a fallback after a KeyManager failure; reused only for DEGRADED_TTL_MS. */
+  degraded?: boolean;
 };
 
 const jwksCacheMap = new Map<string, JwksCacheEntry>();
@@ -109,6 +121,7 @@ export async function getJwksWithCache(
     inMemoryTtlMs = DEFAULT_IN_MEMORY_TTL_MS,
     kvTtlSeconds = DEFAULT_KV_TTL_SECONDS,
     useEnvFallback = true,
+    bypassCache = false,
   } = config;
   // Effective KV key: use explicit override, or default per-tenant key
   const kvCacheKey = config.kvCacheKey ?? `${DEFAULT_KV_CACHE_KEY}:${tenantId}`;
@@ -118,15 +131,20 @@ export async function getJwksWithCache(
 
   // 1. Check in-memory cache (fastest path)
   const cached = jwksCacheMap.get(tenantId);
-  if (cached && cached.expiry > now && cached.version === currentVersion) {
-    return { keys: cached.keys, source: cached.source };
+  if (!bypassCache && cached && cached.expiry > now && cached.version === currentVersion) {
+    return {
+      keys: cached.keys,
+      source: cached.source,
+      cached: true,
+      ...(cached.degraded && { unavailable: true }),
+    };
   }
   if (cached && cached.version !== currentVersion) {
     jwksCacheMap.delete(tenantId);
   }
 
   // 2. Check KV cache (shared across Worker instances)
-  if (env.AUTHRIM_CONFIG) {
+  if (env.AUTHRIM_CONFIG && !bypassCache) {
     try {
       const kvCached = await env.AUTHRIM_CONFIG.get<JWK[] | CachedJwksRecord>(kvCacheKey, {
         type: 'json',
@@ -142,7 +160,7 @@ export async function getJwksWithCache(
           source: 'kv',
           version: currentVersion,
         });
-        return { keys: kvKeys, source: 'kv' };
+        return { keys: kvKeys, source: 'kv', cached: true };
       }
     } catch {
       // KV read failed, continue to next source
@@ -194,8 +212,15 @@ export async function getJwksWithCache(
       const jwk = JSON.parse(env.PUBLIC_JWK_JSON) as JWK;
       const keys = [jwk];
       if (keyManagerFailed) {
-        // Not cached: the next call must try the KeyManager again rather than serve this one key
-        // (and miss every other kid) for the whole TTL after the KeyManager recovers
+        // Reused only briefly: long enough not to send every request to a failing KeyManager, short
+        // enough that a recovery is seen (and the other kids it holds are found) within seconds
+        jwksCacheMap.set(tenantId, {
+          keys,
+          expiry: now + DEGRADED_TTL_MS,
+          source: 'env',
+          version: currentVersion,
+          degraded: true,
+        });
         return { keys, source: 'env', unavailable: true };
       }
       // Cache env fallback with shorter TTL since it's less reliable
@@ -212,7 +237,17 @@ export async function getJwksWithCache(
   }
 
   // No keys available
-  return { keys: [], source: 'do', ...(keyManagerFailed && { unavailable: true }) };
+  if (keyManagerFailed) {
+    jwksCacheMap.set(tenantId, {
+      keys: [],
+      expiry: now + DEGRADED_TTL_MS,
+      source: 'do',
+      version: currentVersion,
+      degraded: true,
+    });
+    return { keys: [], source: 'do', unavailable: true };
+  }
+  return { keys: [], source: 'do' };
 }
 
 /**
@@ -231,10 +266,26 @@ export async function getKeyByKid(
   kid: string | undefined,
   config: JWKSCacheConfig = {}
 ): Promise<JWK | undefined> {
-  const { keys, unavailable } = await getJwksWithCache(env, tenantId, config);
+  let result = await getJwksWithCache(env, tenantId, config);
+  let found = kid ? result.keys.find((k) => k.kid === kid) : result.keys[0];
 
-  const found = kid ? keys.find((k) => k.kid === kid) : keys[0];
-  if (!found && unavailable) {
+  // A kid the cached keys lack may be one issued after the cache was filled (a rotation): the
+  // KeyManager is the authority, so ask it before calling the key absent. Bounded per kid so
+  // unknown kids cannot send every request to the KeyManager.
+  if (!found && kid && result.cached && !result.unavailable) {
+    const cooldownKey = `${tenantId}\u0000${kid}`;
+    const last = kidRefreshedAt.get(cooldownKey);
+    if (last === undefined || Date.now() - last >= KID_REFRESH_COOLDOWN_MS) {
+      result = await getJwksWithCache(env, tenantId, { ...config, bypassCache: true });
+      found = result.keys.find((k) => k.kid === kid);
+      if (!found && !result.unavailable) {
+        if (kidRefreshedAt.size >= KID_REFRESH_MAX_ENTRIES) kidRefreshedAt.clear();
+        kidRefreshedAt.set(cooldownKey, Date.now());
+      }
+    }
+  }
+
+  if (!found && result.unavailable) {
     throw new JwksUnavailableError();
   }
   return found;
@@ -314,6 +365,9 @@ function requireTenantId(tenantId: string, context: string): string {
  */
 export function invalidateJwksCache(tenantId: string): void {
   jwksCacheMap.delete(requireTenantId(tenantId, 'invalidateJwksCache'));
+  for (const key of kidRefreshedAt.keys()) {
+    if (key.startsWith(`${tenantId}\u0000`)) kidRefreshedAt.delete(key);
+  }
 }
 
 /**
@@ -322,6 +376,7 @@ export function invalidateJwksCache(tenantId: string): void {
  * Use only for explicit platform/system-wide key maintenance.
  */
 export function invalidateAllJwksCaches(): void {
+  kidRefreshedAt.clear();
   jwksCacheMap.clear();
 }
 
