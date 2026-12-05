@@ -4,6 +4,7 @@ import {
   logDetailWindow,
   logPageRequest,
   logCoverageHeaders,
+  logReadCostHeaders,
   type LogPageRequest,
   archiveEquals,
   blankFilter,
@@ -63,13 +64,20 @@ const AUDIT_SEVERITIES = new Set(['debug', 'info', 'warn', 'error', 'critical'])
 /**
  * Helper to get DB_ADMIN adapter
  */
-function getAdminLogRead(c: AdminContext, page?: LogPageRequest, equals?: LogIcebergEquals) {
+function getAdminLogRead(
+  c: AdminContext,
+  page?: LogPageRequest,
+  equals?: LogIcebergEquals,
+  /** Only the activity list reports what its read cost (as response headers). */
+  reportReadCost = false
+) {
   return createLogReadAdapter({
     env: c.env,
     tenantId: getTenantIdFromContext(c),
     adapter: requireDedicatedAdminDatabaseAdapter(c.env, 'admin-management'),
     dataset: 'admin.admin_audit_log',
     onCoverage: logCoverageHeaders(c),
+    ...(reportReadCost ? { onReadCost: logReadCostHeaders(c) } : {}),
     page,
     ...(equals && Object.keys(equals).length ? { equals } : {}),
     ...(c.req.param('id') ? logDetailWindow(c) : {}),
@@ -178,7 +186,7 @@ function buildAuditActorView(
  * GET /api/admin/admin-audit-log
  * List Admin audit log entries with pagination and filtering
  */
-export async function listAdminAuditLogs(c: AdminContext) {
+export async function listAdminAuditLogs(c: AdminContext, reportReadCost = false) {
   try {
     // The archive columns these filters name are written from the same entry as the row, so the
     // reader can drop non-matching rows before decrypting them. The SQL filters still apply.
@@ -218,7 +226,8 @@ export async function listAdminAuditLogs(c: AdminContext) {
         resource_id: queryEquals('resource_id'),
         result: resultValues,
         severity: severityValues,
-      })
+      }),
+      reportReadCost
     );
     const adapter = logRead.adapter;
     const auditRepo = new AdminAuditLogRepository(adapter);
@@ -314,7 +323,7 @@ export async function listAdminAuditLogs(c: AdminContext) {
   }
 }
 
-adminAuditRouter.get('/', listAdminAuditLogs);
+adminAuditRouter.get('/', (c) => listAdminAuditLogs(c, true));
 
 /**
  * GET /api/admin/admin-audit-log/:id

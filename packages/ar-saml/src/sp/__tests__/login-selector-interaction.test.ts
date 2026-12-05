@@ -121,7 +121,7 @@ describe('SAML selector preserves only a revalidated Flow association', () => {
     ]);
     archive = await logProducerFixture('scheduled', { tenantId: TENANT, separateAdmin: true });
     env = {
-      ...archive.env,
+      ...(archive.env as Record<string, unknown>),
       TEST_CORE: adapter,
       ISSUER_URL: ISSUER,
       SETTINGS: { get: async () => null },

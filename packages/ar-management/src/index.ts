@@ -110,6 +110,7 @@ import {
   refreshTenantRuntimeRegistrySnapshots,
 } from './tenant-runtime-registry-snapshot-jobs';
 import { getAdminAuth, isTenantScopedAdminPath } from './admin-tenant-access';
+import { LOG_READ_COST_HEADERS } from './log-read-adapter';
 import { tenantAdminOpenDataContext } from './admin-tenant-open-context';
 import { authenticateAgentDownscopeBearer } from './agent-downscope-auth';
 import {
@@ -1325,6 +1326,7 @@ app.use('*', async (c, next) => {
       'X-Authrim-Log-Consistency',
       'X-Authrim-Log-Pending-Deliveries',
       'X-Authrim-Log-Complete',
+      ...LOG_READ_COST_HEADERS,
       'X-RateLimit-Limit',
       'X-RateLimit-Remaining',
       'X-RateLimit-Reset',

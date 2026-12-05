@@ -23,7 +23,9 @@ import {
   createLogReadAdapter,
   cursorText,
   archiveEquals,
+  LOG_READ_COST_HEADERS,
   logCoverageHeaders,
+  logReadCostHeaders,
   logDetailWindow,
   readLogProtectedDetail,
 } from '../log-read-adapter';
@@ -420,7 +422,15 @@ describe('newest-first listing pages', () => {
     'SELECT id,created_at FROM event_log WHERE tenant_id=? ORDER BY created_at DESC LIMIT ? OFFSET ?';
   const chunk = (
     rowsIn: typeof rows,
-    over: Partial<{ hasMore: boolean; snapshotId: string | null }> = {}
+    over: Partial<{
+      hasMore: boolean;
+      snapshotId: string | null;
+      filesRead: number;
+      filesTotal: number;
+      filesSkipped: number;
+      filesDictionarySkipped: number;
+      dictionaryFallbacks: number;
+    }> = {}
   ) => ({
     rows: rowsIn,
     hasMore: false,
@@ -430,6 +440,10 @@ describe('newest-first listing pages', () => {
     pendingDeliveries: 0,
     filesRead: 1,
     filesTotal: 3,
+    filesSkipped: 1,
+    filesDictionarySkipped: 1,
+    dictionaryFallbacks: 0,
+    meter: { requests: 4, bytes: 1000, summaryCacheHits: 2, summaryLaneMs: 5, dictionaryLaneMs: 7 },
     ...over,
   });
   const make = (cursor?: string) =>
@@ -536,6 +550,116 @@ describe('newest-first listing pages', () => {
       snapshotId: '7',
       limit: 4,
     });
+  });
+
+  it('sums the archive read cost over its rounds and sets numeric response headers', async () => {
+    mocks.newest
+      .mockResolvedValueOnce(
+        chunk([rows[0]], {
+          hasMore: true,
+          filesRead: 1,
+          filesSkipped: 2,
+          filesDictionarySkipped: 3,
+          dictionaryFallbacks: 4,
+          filesTotal: 10,
+        })
+      )
+      .mockResolvedValueOnce(
+        chunk([rows[1], rows[2]], {
+          filesRead: 20,
+          filesSkipped: 30,
+          filesDictionarySkipped: 40,
+          dictionaryFallbacks: 50,
+          filesTotal: 100,
+        })
+      );
+    const headers = new Map<string, string>();
+    const view = createLogReadAdapter({
+      env,
+      tenantId: 't',
+      dataset: 'core.event_log',
+      page: { limit: 1, scope: 'scope' },
+      onReadCost: logReadCostHeaders({
+        header: (name: string, value: string) => headers.set(name, value),
+      } as never),
+    });
+    const filtered =
+      "SELECT id,created_at FROM event_log WHERE tenant_id=? AND id<>'c' ORDER BY created_at DESC LIMIT ? OFFSET ?";
+    await view.adapter.query(filtered, ['t', 1, 0]);
+    expect([...headers.keys()].sort()).toEqual([...LOG_READ_COST_HEADERS].sort());
+    expect(Object.fromEntries(headers)).toMatchObject({
+      'X-Authrim-Log-Read-Rounds': '2',
+      'X-Authrim-Log-Read-Requests': '8',
+      'X-Authrim-Log-Read-Bytes': '2000',
+      'X-Authrim-Log-Read-Files-Total': '110',
+      'X-Authrim-Log-Read-Files-Read': '21',
+      'X-Authrim-Log-Read-Files-Skipped': '32',
+      'X-Authrim-Log-Read-Files-Dictionary-Skipped': '43',
+      'X-Authrim-Log-Read-Dictionary-Fallbacks': '54',
+      'X-Authrim-Log-Read-Summary-Cache-Hits': '4',
+      'X-Authrim-Log-Read-Summary-Lane-Ms': '10',
+      'X-Authrim-Log-Read-Dictionary-Lane-Ms': '14',
+    });
+    for (const [name, value] of headers)
+      if (name.startsWith('X-Authrim-Log-Read-')) expect(value).toMatch(/^\d+$/);
+  });
+
+  it('sets no read-cost headers for a window read', async () => {
+    const headers = new Map<string, string>();
+    mocks.read.mockResolvedValue({
+      rows: rows.slice(0, 2),
+      hasArchive: true,
+      consistency: 'eventual',
+      pendingDeliveries: 0,
+    });
+    const v1 = createLogReadAdapter({
+      env,
+      tenantId: 't',
+      dataset: 'core.event_log',
+      page: {
+        limit: 1,
+        scope: 'scope',
+        cursor: cursorText({ v: 1, scope: 'scope', at: 3000, id: 'c' }),
+      },
+      onReadCost: logReadCostHeaders({
+        header: (name: string, value: string) => headers.set(name, value),
+      } as never),
+    });
+    expect(await v1.adapter.query(sql, ['t', 1, 0])).toHaveLength(1);
+    expect([...headers.keys()]).toEqual([]);
+  });
+
+  it('keeps the read cost out of the coverage and reports it only for a finished page', async () => {
+    mocks.newest.mockResolvedValue(chunk(rows.slice(0, 2)));
+    const view = createLogReadAdapter({
+      env,
+      tenantId: 't',
+      dataset: 'core.event_log',
+      page: { limit: 1, scope: 'scope' },
+    });
+    await view.adapter.query(sql, ['t', 1, 0]);
+    expect(Object.keys(view.coverage() ?? {}).sort()).toEqual([
+      'complete',
+      'consistency',
+      'pending_deliveries',
+    ]);
+    // A later round that fails reports no cost: the earlier round alone would understate it.
+    mocks.newest
+      .mockReset()
+      .mockResolvedValueOnce(chunk([rows[0]], { hasMore: true }))
+      .mockRejectedValueOnce(new Error('budget'));
+    const costs: unknown[] = [];
+    const failing = createLogReadAdapter({
+      env,
+      tenantId: 't',
+      dataset: 'core.event_log',
+      page: { limit: 1, scope: 'scope' },
+      onReadCost: (meter) => costs.push(meter),
+    });
+    const filtered =
+      "SELECT id,created_at FROM event_log WHERE tenant_id=? AND id<>'c' ORDER BY created_at DESC LIMIT ? OFFSET ?";
+    await expect(failing.adapter.query(filtered, ['t', 1, 0])).rejects.toBeTruthy();
+    expect(costs).toEqual([]);
   });
 
   it('maps an expired snapshot to a 410 and never falls back to another snapshot', async () => {

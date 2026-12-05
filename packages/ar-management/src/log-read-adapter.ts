@@ -344,17 +344,84 @@ export function logDetailWindow(c: Context): { window: LogReadWindow } {
     throw new LogQueryInvalidRequestError('event_at must be a Unix timestamp in milliseconds.');
   return { window: { fromMs: ms, toMs: ms } };
 }
+/** What a newest-first listing cost the archive; every field is a plain count or duration. */
+export interface LogReadMeter {
+  /** Archive reads this response needed (more than one when the view's filters dropped rows). */
+  rounds: number;
+  requests: number;
+  bytes: number;
+  filesTotal: number;
+  filesRead: number;
+  filesSkipped: number;
+  filesDictionarySkipped: number;
+  dictionaryFallbacks: number;
+  summaryCacheHits: number;
+  summaryLaneMs: number;
+  dictionaryLaneMs: number;
+}
 export interface LogReadCoverage {
   consistency: 'eventual' | 'snapshot' | 'local_hot_only';
   pending_deliveries: number | null;
   complete: boolean;
 }
+/** Coverage headers: X-Authrim-Log-Consistency, -Pending-Deliveries and -Complete. */
 export function logCoverageHeaders(c: Context): (coverage: LogReadCoverage) => void {
   return (coverage) => {
     c.header('X-Authrim-Log-Consistency', coverage.consistency);
     if (coverage.pending_deliveries !== null)
       c.header('X-Authrim-Log-Pending-Deliveries', String(coverage.pending_deliveries));
     c.header('X-Authrim-Log-Complete', String(coverage.complete));
+  };
+}
+
+/** The header names set by {@link logReadCostHeaders}, in one place for CORS and tests. */
+export const LOG_READ_COST_HEADERS = [
+  'X-Authrim-Log-Read-Rounds',
+  'X-Authrim-Log-Read-Requests',
+  'X-Authrim-Log-Read-Bytes',
+  'X-Authrim-Log-Read-Files-Total',
+  'X-Authrim-Log-Read-Files-Read',
+  'X-Authrim-Log-Read-Files-Skipped',
+  'X-Authrim-Log-Read-Files-Dictionary-Skipped',
+  'X-Authrim-Log-Read-Dictionary-Fallbacks',
+  'X-Authrim-Log-Read-Summary-Cache-Hits',
+  'X-Authrim-Log-Read-Summary-Lane-Ms',
+  'X-Authrim-Log-Read-Dictionary-Lane-Ms',
+] as const;
+
+/**
+ * Response headers for the three admin log lists (audit, admin activity, system logs) that tell
+ * what a newest-first page cost the archive, summed over the archive reads the page needed. Each
+ * value is a non-negative integer; no name or key is ever included. Set only once the page is
+ * complete, so a failed read carries none; a window read has none to report.
+ *   Rounds            archive reads this page needed (more than one when view filters drop rows)
+ *   Requests          object-store requests the read budget admitted, taken at the end of each
+ *                     archive read and summed (a slow optional check may admit more afterwards)
+ *   Bytes             bytes those requests reserved, counted the same way
+ *   Files-Total / -Read / -Skipped / -Dictionary-Skipped   candidate data files and what became of them
+ *   Dictionary-Fallbacks   dictionary checks that failed or timed out without an answer
+ *   Summary-Cache-Hits     cached file summaries used
+ *   Summary-Lane-Ms / Dictionary-Lane-Ms   allowance those optimisations used (parallel waits
+ *                          add up; a lane that timed out counts its whole allowance)
+ */
+export function logReadCostHeaders(c: Context): (meter: LogReadMeter) => void {
+  return (meter) => {
+    const values = [
+      meter.rounds,
+      meter.requests,
+      meter.bytes,
+      meter.filesTotal,
+      meter.filesRead,
+      meter.filesSkipped,
+      meter.filesDictionarySkipped,
+      meter.dictionaryFallbacks,
+      meter.summaryCacheHits,
+      meter.summaryLaneMs,
+      meter.dictionaryLaneMs,
+    ];
+    LOG_READ_COST_HEADERS.forEach((name, i) =>
+      c.header(name, String(Math.max(0, Math.round(values[i]))))
+    );
   };
 }
 
@@ -377,6 +444,8 @@ export function createLogReadAdapter(input: {
    */
   equals?: LogIcebergEquals;
   onCoverage?: (coverage: LogReadCoverage) => void;
+  /** Receives what a newest-first page cost, once the page is complete (never on failure). */
+  onReadCost?: (meter: LogReadMeter) => void;
   /** Self-service subjects may see their view's latency, never the tenant's delivery volume. */
   includePendingDeliveries?: boolean;
   /**
@@ -582,6 +651,8 @@ export function createLogReadAdapter(input: {
         });
       };
       let rows: Awaited<ReturnType<typeof executeLogQuery>> | undefined;
+      // Set only when a newest-first read produced this page; a window read has no such cost.
+      let meter: LogReadMeter | undefined;
       let pinned: string | undefined;
       // A listing page asks the archive for only as many newest rows as it needs, and asks for
       // more while the view's own filters leave too few. Anything else reads the whole window.
@@ -599,6 +670,19 @@ export function createLogReadAdapter(input: {
         let after = cursor ? { at: cursor.at, id: cursor.id } : undefined;
         let snapshotId = cursor?.snapshotId;
         let size = page.limit + 1;
+        const total: LogReadMeter = {
+          rounds: 0,
+          requests: 0,
+          bytes: 0,
+          filesTotal: 0,
+          filesRead: 0,
+          filesSkipped: 0,
+          filesDictionarySkipped: 0,
+          dictionaryFallbacks: 0,
+          summaryCacheHits: 0,
+          summaryLaneMs: 0,
+          dictionaryLaneMs: 0,
+        };
         try {
           for (let round = 0; ; round++) {
             const chunk = await readLogIcebergNewestFirstPage(input.env, {
@@ -613,6 +697,17 @@ export function createLogReadAdapter(input: {
             });
             if (!chunk) break;
             gathered.push(...chunk.rows);
+            total.rounds++;
+            total.requests += chunk.meter.requests;
+            total.bytes += chunk.meter.bytes;
+            total.filesTotal += chunk.filesTotal;
+            total.filesRead += chunk.filesRead;
+            total.filesSkipped += chunk.filesSkipped;
+            total.filesDictionarySkipped += chunk.filesDictionarySkipped;
+            total.dictionaryFallbacks += chunk.dictionaryFallbacks;
+            total.summaryCacheHits += chunk.meter.summaryCacheHits;
+            total.summaryLaneMs += chunk.meter.summaryLaneMs;
+            total.dictionaryLaneMs += chunk.meter.dictionaryLaneMs;
             snapshotId = chunk.snapshotId ?? undefined;
             const result = {
               rows: gathered,
@@ -625,6 +720,7 @@ export function createLogReadAdapter(input: {
             const found = await execute(result);
             if (found.length > page.limit || !chunk.hasMore || !chunk.last) {
               rows = found;
+              meter = { ...total };
               pinned = snapshotId;
               archived ||= gathered.length > 0;
               break;
@@ -669,6 +765,7 @@ export function createLogReadAdapter(input: {
           );
         }
         pagination = { mode: 'cursor', limit: page.limit, has_more: more, next_cursor: next };
+        if (meter) input.onReadCost?.(meter);
         return selected as T[];
       }
       return rows as T[];
