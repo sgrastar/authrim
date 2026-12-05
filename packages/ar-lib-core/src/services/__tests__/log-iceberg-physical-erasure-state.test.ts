@@ -186,11 +186,15 @@ describe('physical erasure receipt parsing', () => {
       await expect(step(text)).rejects.toThrow('log_iceberg_gc_state_invalid');
   });
 
-  it('bounds the receipt size', async () => {
-    const filler = 'x'.repeat(128 * 1024);
-    await expect(step(JSON.stringify({ ...base(), batchAfter: filler }))).rejects.toThrow(
-      'log_iceberg_gc_state_invalid'
-    );
+  it('bounds the receipt size independently of the field limits', async () => {
+    // Only an unknown field carries the padding, so no per-field check can reject it.
+    const pad = (target: number) => {
+      const empty = JSON.stringify({ ...base(), pad: '' }).length;
+      return JSON.stringify({ ...base(), pad: 'x'.repeat(target - empty) });
+    };
+    expect(pad(128 * 1024)).toHaveLength(128 * 1024);
+    await expect(step(pad(128 * 1024))).resolves.toBeTruthy();
+    await expect(step(pad(128 * 1024 + 1))).rejects.toThrow('log_iceberg_gc_state_invalid');
   });
 
   it('validates the snapshot list', async () => {

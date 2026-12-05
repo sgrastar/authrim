@@ -1,5 +1,4 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import type { SnapshotDeleteIntent } from '@authrim/ar-lib-logging/iceberg';
 import { icebergFixture } from './log-iceberg-test-fixture';
 import { logIcebergDigest } from '../log-iceberg-store';
 import {
@@ -188,6 +187,12 @@ describe('physical removal step entry validation', () => {
 
   it('runs the caller fence before touching the catalog', async () => {
     let fenced = 0;
+    let loaded = 0;
+    const loadTable = gc.catalog.loadTable.bind(gc.catalog);
+    gc.catalog.loadTable = async () => {
+      loaded++;
+      return loadTable();
+    };
     await expect(
       runLogIcebergPhysicalErasureStep(
         f.config,
@@ -209,6 +214,7 @@ describe('physical removal step entry validation', () => {
       )
     ).rejects.toThrow('fence_lost');
     expect(fenced).toBe(1);
+    expect(loaded).toBe(0);
   });
 
   it('does nothing but report the pause while the tenant is being backed up', async () => {
