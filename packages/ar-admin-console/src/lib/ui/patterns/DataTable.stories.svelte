@@ -1,5 +1,5 @@
 <script module lang="ts">
-	import { defineMeta } from '@storybook/addon-svelte-csf';
+	import { defineMeta } from '@storybook/sveltekit';
 	import { named, subcomponents } from '../stories/subcomponents';
 	import NotApplicable from './NotApplicable.svelte';
 	import Badge from '../primitives/Badge.svelte';

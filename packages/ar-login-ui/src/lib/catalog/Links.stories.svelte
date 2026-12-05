@@ -1,5 +1,5 @@
 <script module lang="ts">
-	import { defineMeta } from '@storybook/addon-svelte-csf';
+	import { defineMeta } from '@storybook/sveltekit';
 	import AuthSwitchLink from '#lib/components/AuthSwitchLink.svelte';
 	import ConfiguredFooter from '#lib/components/ConfiguredFooter.svelte';
 	import Catalog from '#lib/storybook/Catalog.svelte';

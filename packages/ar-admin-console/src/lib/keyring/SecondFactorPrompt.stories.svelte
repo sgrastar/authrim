@@ -1,5 +1,5 @@
 <script module lang="ts">
-	import { defineMeta } from '@storybook/addon-svelte-csf';
+	import { defineMeta } from '@storybook/sveltekit';
 	import { expect, userEvent, within } from 'storybook/test';
 	import { ApiError } from '#lib/api/api-error.js';
 	import { createFakeKeyringFactor } from '#lib/api/fake/keyring-factor-fake.js';

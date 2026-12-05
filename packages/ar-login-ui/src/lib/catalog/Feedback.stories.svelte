@@ -1,5 +1,5 @@
 <script module lang="ts">
-	import { defineMeta } from '@storybook/addon-svelte-csf';
+	import { defineMeta } from '@storybook/sveltekit';
 	import Alert from '#lib/components/Alert.svelte';
 	import Skeleton from '#lib/components/Skeleton.svelte';
 	import Spinner from '#lib/components/Spinner.svelte';

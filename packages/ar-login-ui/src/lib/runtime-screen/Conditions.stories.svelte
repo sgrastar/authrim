@@ -1,5 +1,5 @@
 <script module lang="ts">
-	import { defineMeta } from '@storybook/addon-svelte-csf';
+	import { defineMeta } from '@storybook/sveltekit';
 	import { expect, fn, within } from 'storybook/test';
 	import LoginUIFrame from '#lib/storybook/LoginUIFrame.svelte';
 	import { blocks, defaultLoginScreen, screenOf } from '#lib/storybook/fixtures.js';

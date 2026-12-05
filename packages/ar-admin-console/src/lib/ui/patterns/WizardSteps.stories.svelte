@@ -1,5 +1,5 @@
 <script module lang="ts">
-	import { defineMeta } from '@storybook/addon-svelte-csf';
+	import { defineMeta } from '@storybook/sveltekit';
 	import { expect, userEvent, fn, within } from 'storybook/test';
 	import WizardSteps from './WizardSteps.svelte';
 

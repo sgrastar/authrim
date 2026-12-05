@@ -2,7 +2,7 @@
 	import Toaster from '#lib/ui/toast/Toaster.svelte';
 	import { toast } from '#lib/ui/toast/toast.svelte.js';
 	import { waitForSettledToasts } from '#lib/ui/stories/toast-settled.js';
-	import { defineMeta } from '@storybook/addon-svelte-csf';
+	import { defineMeta } from '@storybook/sveltekit';
 	import { expect, userEvent, waitFor, within } from 'storybook/test';
 	import { ADMIN_ROLES } from '@authrim/ar-lib-core/constants/admin-roles';
 	import type { AdminAccess } from '#lib/access/access.js';

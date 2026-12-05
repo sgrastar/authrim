@@ -1,5 +1,5 @@
 <script module lang="ts">
-	import { defineMeta } from '@storybook/addon-svelte-csf';
+	import { defineMeta } from '@storybook/sveltekit';
 	import { expect, fn, userEvent, within } from 'storybook/test';
 	import LoginUIFrame from '#lib/storybook/LoginUIFrame.svelte';
 	import Button from './Button.svelte';
