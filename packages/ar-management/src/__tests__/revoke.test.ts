@@ -906,7 +906,7 @@ describe('Token Revocation Endpoint', () => {
           client_id: 'client-123',
           client_secret: 'client-secret',
         },
-      });
+      }) as Context<{ Bindings: Env }>;
       vi.mocked(validateClientId).mockReturnValue({ valid: true });
       vi.mocked(parseToken).mockReturnValue({
         jti: 'token-jti-123',
@@ -922,9 +922,10 @@ describe('Token Revocation Endpoint', () => {
       vi.mocked(deleteRefreshToken).mockClear();
       vi.mocked(revokeToken).mockClear();
 
-      await revokeHandler(c);
+      const res = await revokeHandler(c);
 
-      expect(c.json).toHaveBeenCalledWith({ error: 'temporarily_unavailable' }, 503);
+      expect(res.status).toBe(503);
+      expect(await res.json()).toEqual({ error: 'temporarily_unavailable' });
       expect(deleteRefreshToken).not.toHaveBeenCalled();
       expect(revokeToken).not.toHaveBeenCalled();
     });
