@@ -46,6 +46,19 @@ export interface JWKSCacheResult {
   keys: JWK[];
   /** Source of the keys for debugging/monitoring */
   source: 'memory' | 'kv' | 'do' | 'env';
+  /**
+   * True when the KeyManager could not be read, so `keys` come from a fallback (or are empty)
+   * and a key missing from them may only be missing because the authoritative source failed.
+   */
+  unavailable?: boolean;
+}
+
+/** The signing keys could not be read, so a key's absence does not mean the key does not exist. */
+export class JwksUnavailableError extends Error {
+  constructor(message = 'Signing keys are unavailable') {
+    super(message);
+    this.name = 'JwksUnavailableError';
+  }
 }
 
 // Default configuration values
@@ -137,6 +150,7 @@ export async function getJwksWithCache(
   }
 
   // 3. Fetch from KeyManager DO — per-tenant (${tenantId}-v3)
+  let keyManagerFailed = false;
   if (env.KEY_MANAGER) {
     try {
       const keyManagerId = env.KEY_MANAGER.idFromName(`${tenantId}-v3`);
@@ -169,6 +183,7 @@ export async function getJwksWithCache(
       }
     } catch (error) {
       log.error('Failed to get JWKS from KeyManager', { tenantId }, error as Error);
+      keyManagerFailed = true;
       // Continue to fallback
     }
   }
@@ -178,6 +193,11 @@ export async function getJwksWithCache(
     try {
       const jwk = JSON.parse(env.PUBLIC_JWK_JSON) as JWK;
       const keys = [jwk];
+      if (keyManagerFailed) {
+        // Not cached: the next call must try the KeyManager again rather than serve this one key
+        // (and miss every other kid) for the whole TTL after the KeyManager recovers
+        return { keys, source: 'env', unavailable: true };
+      }
       // Cache env fallback with shorter TTL since it's less reliable
       jwksCacheMap.set(tenantId, {
         keys,
@@ -192,7 +212,7 @@ export async function getJwksWithCache(
   }
 
   // No keys available
-  return { keys: [], source: 'do' };
+  return { keys: [], source: 'do', ...(keyManagerFailed && { unavailable: true }) };
 }
 
 /**
@@ -202,7 +222,8 @@ export async function getJwksWithCache(
  * @param tenantId - Tenant ID for isolation
  * @param kid - Key ID to search for (optional - returns first key if not specified)
  * @param config - Optional cache configuration
- * @returns JWK if found, undefined otherwise
+ * @returns JWK if found, undefined if the keys were read and none matches
+ * @throws JwksUnavailableError when no key matches and the KeyManager could not be read
  */
 export async function getKeyByKid(
   env: Env,
@@ -210,14 +231,13 @@ export async function getKeyByKid(
   kid: string | undefined,
   config: JWKSCacheConfig = {}
 ): Promise<JWK | undefined> {
-  const { keys } = await getJwksWithCache(env, tenantId, config);
+  const { keys, unavailable } = await getJwksWithCache(env, tenantId, config);
 
-  if (kid) {
-    return keys.find((k) => k.kid === kid);
+  const found = kid ? keys.find((k) => k.kid === kid) : keys[0];
+  if (!found && unavailable) {
+    throw new JwksUnavailableError();
   }
-
-  // Return first key if no kid specified
-  return keys[0];
+  return found;
 }
 
 /**

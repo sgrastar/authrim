@@ -6,6 +6,7 @@ import {
   invalidateAllJwksCaches,
   invalidateJwksCache,
   getJwksCacheStatus,
+  JwksUnavailableError,
 } from '../jwks-cache';
 import type { Env } from '../../types/env';
 import type { JWK } from 'jose';
@@ -254,6 +255,47 @@ describe('JWKS Cache', () => {
       const key = await getKeyByKid(env, TEST_TENANT, 'non-existent');
 
       expect(key).toBeUndefined();
+    });
+
+    it('throws instead of reporting a missing key when the KeyManager cannot be read', async () => {
+      const env = createMockEnv({ doThrows: true });
+
+      await expect(getKeyByKid(env, TEST_TENANT, 'key-1')).rejects.toBeInstanceOf(
+        JwksUnavailableError
+      );
+      await expect(getKeyByKid(env, TEST_TENANT, undefined)).rejects.toBeInstanceOf(
+        JwksUnavailableError
+      );
+    });
+
+    it('throws for a kid the env fallback does not hold while the KeyManager is down', async () => {
+      const env = createMockEnv({ doThrows: true, envJwk: mockJwk1 });
+
+      await expect(getKeyByKid(env, TEST_TENANT, 'key-2')).rejects.toBeInstanceOf(
+        JwksUnavailableError
+      );
+    });
+
+    it('still serves a key the env fallback holds while the KeyManager is down', async () => {
+      const env = createMockEnv({ doThrows: true, envJwk: mockJwk1 });
+
+      expect((await getKeyByKid(env, TEST_TENANT, 'key-1'))?.kid).toBe('key-1');
+    });
+
+    it('does not cache the env fallback after a KeyManager failure, so a recovery is seen', async () => {
+      const failing = createMockEnv({ doThrows: true, envJwk: mockJwk1 });
+      const degraded = await getJwksWithCache(failing, TEST_TENANT);
+      expect(degraded).toMatchObject({ source: 'env', unavailable: true });
+
+      const recovered = createMockEnv({ doKeys: [mockJwk1, mockJwk2], envJwk: mockJwk1 });
+      expect((await getKeyByKid(recovered, TEST_TENANT, 'key-2'))?.kid).toBe('key-2');
+    });
+
+    it('does not flag a healthy lookup as unavailable', async () => {
+      const env = createMockEnv({ doKeys: [mockJwk1] });
+
+      expect(await getJwksWithCache(env, TEST_TENANT)).not.toHaveProperty('unavailable');
+      expect(await getKeyByKid(env, TEST_TENANT, 'missing')).toBeUndefined();
     });
 
     it('should return first key if no kid specified', async () => {
