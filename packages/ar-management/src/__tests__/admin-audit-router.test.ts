@@ -401,6 +401,31 @@ describe('adminAuditRouter detail permission', () => {
     });
   });
 
+  it('takes several values for action, result and severity, and refuses a bad one', async () => {
+    mockAuditRepo.searchAuditLogs.mockResolvedValue({
+      items: [],
+      total: 0,
+      page: 1,
+      limit: 50,
+      totalPages: 0,
+    });
+    const list = (query: string) =>
+      createApp().request(
+        `/api/admin/admin-audit-log?${query}`,
+        { method: 'GET', headers: { 'X-Admin-Permissions': 'admin:admin_audit:read' } },
+        mockEnv
+      );
+    expect((await list('action=a.x&action=b.y&result=success,failure&severity=warn')).status).toBe(
+      200
+    );
+    expect(mockAuditRepo.searchAuditLogs.mock.calls.at(-1)?.[0]).toMatchObject({
+      action: ['a.x', 'b.y'],
+      result: ['success', 'failure'],
+      severity: ['warn'],
+    });
+    expect((await list('result=success,maybe')).status).toBe(400);
+  });
+
   it('skips the count first and asks again with a total only for a view that is not cursor-paged', async () => {
     mockAuditRepo.searchAuditLogs.mockResolvedValue({
       items: [],

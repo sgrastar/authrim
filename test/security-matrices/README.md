@@ -10,12 +10,13 @@ repository tests with no external runtime dependency.
 
 ## Suites
 
-| Suite                                                    | Cases |
-| -------------------------------------------------------- | ----: |
-| [Authorization](./authorize-matrix/README.md)            |   269 |
-| [Token](./token-matrix/README.md)                        |   239 |
-| [Runtime topology](./runtime-topology-matrix/README.md)  |   175 |
-| [State transitions](./state-transition-matrix/README.md) |   489 |
+| Suite                                                       | Cases |
+| ----------------------------------------------------------- | ----: |
+| [Authorization](./authorize-matrix/README.md)               |   269 |
+| [Token](./token-matrix/README.md)                           |   239 |
+| [Runtime topology](./runtime-topology-matrix/README.md)     |   175 |
+| [State transitions](./state-transition-matrix/README.md)    |   489 |
+| [End-user authorization](./end-user-authz-matrix/README.md) |  1047 |
 
 Each suite keeps its deterministic case table, production observation adapters, independent coverage
 checks, `COVERAGE.md`, and `FINDINGS.md` together. Shared Cloudflare-compatible fakes and covering-array
@@ -31,6 +32,9 @@ utilities live in `fixtures/`.
   registry snapshots, D1 allocation and ownership, canonical issuers, cache state, and service bindings.
 - State transitions: refresh theft and revocation, device flow, CIBA reservation, audit/DLQ/logging
   queues, redelivery, out-of-order batches, and durable side effects.
+- End-user authorization: RBAC (direct, group and ancestor-group roles with scope and lifecycle), ABAC
+  tenant rules, ReBAC tuples and group usersets, and the order in which they decide, observed
+  through the Check API and the claims of ID tokens and access tokens.
 
 Every matrix checks observable results and relevant side effects. Coverage meta-tests independently
 enumerate legal pairs and selected security-critical triples, reject faulty constraints, and verify

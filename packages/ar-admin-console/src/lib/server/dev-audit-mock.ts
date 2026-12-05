@@ -27,7 +27,8 @@ import {
 	sampleEmailDeliveries
 } from '#lib/api/fake/email-deliveries-fake.js';
 import { ApiError } from '#lib/api/api-error.js';
-import type { AuditResult } from '#lib/api/admin-audit.js';
+import type { AuditResult, AuditSeverity } from '#lib/api/admin-audit.js';
+import { readValues } from '#lib/api/list-filter.js';
 
 export interface MockAnswer {
 	status: number;
@@ -116,8 +117,9 @@ async function answerAdminAudit(
 		const page = Number(params.get('page') ?? 1);
 		const result = await client.list({
 			actor: params.get('admin_user_id') ?? undefined,
-			action: params.get('action') ?? undefined,
-			result: (params.get('result') as AuditResult | null) ?? undefined,
+			action: readValues(params, 'action'),
+			result: readValues(params, 'result') as AuditResult[],
+			severity: readValues(params, 'severity') as AuditSeverity[],
 			from: params.get('start_date') ? new Date(params.get('start_date') as string) : undefined,
 			to: params.get('end_date') ? new Date(params.get('end_date') as string) : undefined,
 			at: { page },

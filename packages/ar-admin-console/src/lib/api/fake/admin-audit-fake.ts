@@ -161,9 +161,10 @@ export function createFakeAdminAudit(options: FakeAdminAuditOptions = {}): Admin
 			const matching = entries.filter(
 				(row) =>
 					(!query.actor || row.admin_user_id === query.actor) &&
-					(!query.action || row.action === query.action) &&
-					(!query.result || row.result === query.result) &&
-					(!query.severity || row.severity === query.severity) &&
+					(!query.action?.length || query.action.includes(row.action)) &&
+					(!query.result?.length || query.result.includes(row.result)) &&
+					(!query.severity?.length ||
+						(row.severity !== undefined && query.severity.includes(row.severity))) &&
 					(!query.from || row.created_at >= query.from.getTime()) &&
 					(!query.to || row.created_at <= query.to.getTime())
 			);

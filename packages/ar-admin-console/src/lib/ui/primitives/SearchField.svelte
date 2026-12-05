@@ -73,6 +73,7 @@
 			readonly={busy()}
 			oninput={() => search()}
 			onkeydown={(event) => {
+				if (event.isComposing) return;
 				if (event.key === 'Enter') {
 					event.preventDefault();
 					search(true);

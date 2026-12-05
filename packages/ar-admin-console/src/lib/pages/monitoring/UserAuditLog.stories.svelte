@@ -178,11 +178,19 @@
 	play={async ({ canvasElement }) => {
 		const canvas = within(canvasElement);
 		await canvas.findByText('auth.login.succeeded');
-		await userEvent.selectOptions(
-			canvas.getByRole('combobox', { name: t('uaud.filter.event') }),
-			'auth.password.failed'
-		);
+		await userEvent.click(canvas.getByRole('combobox', { name: t('uaud.filter.event') }));
+		await userEvent.click(await canvas.findByRole('option', { name: /auth\.password\.failed/ }));
+		// Choosing only edits the filter: the list stays until a search.
+		await canvas.findByText(t('filter.unapplied'));
+		await expect(canvas.queryByText('auth.login.succeeded')).not.toBeNull();
+		await userEvent.click(canvas.getByRole('button', { name: t('filter.search') }));
 		await waitFor(() => expect(canvas.queryByText('auth.login.succeeded')).toBeNull());
+		await canvas.findAllByText('auth.password.failed');
+		// A second event widens the list (any of them), not narrows it.
+		await userEvent.click(canvas.getByRole('combobox', { name: t('uaud.filter.event') }));
+		await userEvent.click(await canvas.findByRole('option', { name: /auth\.login\.succeeded/ }));
+		await userEvent.click(canvas.getByRole('button', { name: t('filter.search') }));
+		await canvas.findAllByText('auth.login.succeeded');
 		await canvas.findAllByText('auth.password.failed');
 	}}
 >
@@ -214,10 +222,9 @@
 	play={async ({ canvasElement }) => {
 		const canvas = within(canvasElement);
 		await canvas.findByText('auth.login.succeeded');
-		await userEvent.selectOptions(
-			canvas.getByRole('combobox', { name: t('uaud.filter.result') }),
-			'failure'
-		);
+		await userEvent.click(canvas.getByRole('combobox', { name: t('uaud.filter.result') }));
+		await userEvent.click(await canvas.findByRole('option', { name: t('uaud.result.failure') }));
+		await userEvent.click(canvas.getByRole('button', { name: t('filter.search') }));
 		await waitFor(() => expect(canvas.queryByText('auth.login.succeeded')).toBeNull());
 		await canvas.findAllByText('auth.password.failed');
 	}}
@@ -232,10 +239,9 @@
 	play={async ({ canvasElement }) => {
 		const canvas = within(canvasElement);
 		await canvas.findAllByText('auth.login.succeeded');
-		await userEvent.selectOptions(
-			canvas.getByRole('combobox', { name: t('uaud.filter.severity') }),
-			'error'
-		);
+		await userEvent.click(canvas.getByRole('combobox', { name: t('uaud.filter.severity') }));
+		await userEvent.click(await canvas.findByRole('option', { name: t('uaud.severity.error') }));
+		await userEvent.click(canvas.getByRole('button', { name: t('filter.search') }));
 		await waitFor(() => expect(canvas.queryByText('auth.login.succeeded')).toBeNull());
 		await canvas.findAllByText('security.rate_limit.exceeded');
 	}}

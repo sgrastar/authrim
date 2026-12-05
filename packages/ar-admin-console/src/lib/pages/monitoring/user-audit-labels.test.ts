@@ -28,10 +28,10 @@ describe('user audit labels', () => {
 
 	it('lists all events first, then the common ones, and keeps an event outside them selectable', () => {
 		const options = eventOptions(t, hasMessage);
-		expect(options[0]).toEqual({ value: '', label: 'uaud.filter.event.all' });
-		expect(options).toHaveLength(COMMON_USER_AUDIT_EVENTS.length + 1);
-		expect(options[1].value).toBe('auth.login.succeeded');
-		const extra = eventOptions(t, hasMessage, 'x.y.z');
+		expect(options).toHaveLength(COMMON_USER_AUDIT_EVENTS.length);
+		expect(options[0].value).toBe('auth.login.succeeded');
+		const extra = eventOptions(t, hasMessage, ['x.y.z', 'auth.login.succeeded']);
+		expect(extra).toHaveLength(COMMON_USER_AUDIT_EVENTS.length + 1);
 		expect(extra.at(-1)).toEqual({ value: 'x.y.z', label: 'x.y.z' });
 	});
 

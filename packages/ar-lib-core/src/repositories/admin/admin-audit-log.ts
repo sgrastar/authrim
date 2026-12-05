@@ -62,12 +62,13 @@ export interface AdminAuditLogEntryWithDetailReference {
 export interface AdminAuditLogFilterOptions {
   tenant_id?: string;
   admin_user_id?: string;
-  action?: string;
+  /** One value, or several (any of them). */
+  action?: string | readonly string[];
   action_prefix?: string;
   resource_type?: string;
   resource_id?: string;
-  result?: AdminAuditLogResult;
-  severity?: AdminAuditLogSeverity;
+  result?: AdminAuditLogResult | readonly AdminAuditLogResult[];
+  severity?: AdminAuditLogSeverity | readonly AdminAuditLogSeverity[];
   ip_address?: string;
   from_timestamp?: number;
   to_timestamp?: number;
@@ -230,10 +231,15 @@ export class AdminAuditLogRepository extends BaseRepository<AdminAuditLogEntity>
       conditions.push('admin_user_id = ?');
       params.push(filters.admin_user_id);
     }
-    if (filters.action) {
-      conditions.push('action = ?');
-      params.push(filters.action);
-    }
+    const anyOf = (column: string, value: string | readonly string[] | undefined) => {
+      const values = typeof value === 'string' ? [value] : [...(value ?? [])];
+      if (values.length === 0 || (values.length === 1 && !values[0])) return;
+      conditions.push(
+        values.length === 1 ? `${column} = ?` : `${column} IN (${values.map(() => '?').join(', ')})`
+      );
+      params.push(...values);
+    };
+    anyOf('action', filters.action);
     if (filters.action_prefix) {
       conditions.push('action LIKE ?');
       params.push(`${filters.action_prefix}%`);
@@ -246,14 +252,8 @@ export class AdminAuditLogRepository extends BaseRepository<AdminAuditLogEntity>
       conditions.push('resource_id = ?');
       params.push(filters.resource_id);
     }
-    if (filters.result) {
-      conditions.push('result = ?');
-      params.push(filters.result);
-    }
-    if (filters.severity) {
-      conditions.push('severity = ?');
-      params.push(filters.severity);
-    }
+    anyOf('result', filters.result);
+    anyOf('severity', filters.severity);
     if (filters.ip_address) {
       conditions.push('ip_address = ?');
       params.push(filters.ip_address);
