@@ -32,6 +32,7 @@ import {
   adminAuthMiddleware,
   ADMIN_PERMISSIONS,
   requireDedicatedAdminDatabaseAdapter,
+  chunkForBoundParameters,
 } from '@authrim/ar-lib-core';
 import {
   auditAdminSensitiveRead,
@@ -183,6 +184,27 @@ function buildAuditActorView(
 }
 
 /**
+ * Names of the admins behind a page of audit rows, keyed by admin id. Each distinct id is looked up
+ * once, in as few statements as D1's bound-parameter limit allows.
+ */
+export async function loadAdminUserNames(
+  adapter: { query<T>(sql: string, params?: unknown[]): Promise<T[]> },
+  tenantId: string,
+  adminUserIds: readonly (string | null | undefined)[]
+): Promise<Map<string, string | null>> {
+  const ids = [...new Set(adminUserIds.filter((id): id is string => !!id))];
+  const names = new Map<string, string | null>();
+  for (const chunk of chunkForBoundParameters(ids, 1)) {
+    const rows = await adapter.query<{ id: string; name: string | null }>(
+      `SELECT id,name FROM admin_users WHERE tenant_id=? AND id IN (${chunk.map(() => '?').join(',')})`,
+      [tenantId, ...chunk]
+    );
+    for (const row of rows) names.set(row.id, row.name);
+  }
+  return names;
+}
+
+/**
  * GET /api/admin/admin-audit-log
  * List Admin audit log entries with pagination and filtering
  */
@@ -280,27 +302,21 @@ export async function listAdminAuditLogs(c: AdminContext, reportReadCost = false
 
     // Enrich with admin user info if available
     const metadataAdapter = requireDedicatedAdminDatabaseAdapter(c.env, 'admin-audit-metadata');
-    const enrichedItems = await Promise.all(
-      logs.items.map(async (log) => {
-        let adminUserName: string | null = null;
-        if (log.admin_user_id) {
-          const user = await metadataAdapter.queryOne<{
-            id: string;
-            name: string | null;
-            email: string;
-          }>('SELECT id,name,email FROM admin_users WHERE tenant_id=? AND id=?', [
-            tenantId,
-            log.admin_user_id,
-          ]);
-          adminUserName = user?.name || null;
-        }
-        return {
-          ...log,
-          admin_user_name: adminUserName,
-          ...buildAuditActorView(log, adminUserName),
-        };
-      })
+    // One lookup per distinct admin (chunked to D1's bound-parameter limit), not one per row: a
+    // page of rows fired as parallel queries overruns the adapter's admission queue.
+    const adminNames = await loadAdminUserNames(
+      metadataAdapter,
+      tenantId,
+      logs.items.map((log) => log.admin_user_id)
     );
+    const enrichedItems = logs.items.map((log) => {
+      const adminUserName = (log.admin_user_id && adminNames.get(log.admin_user_id)) || null;
+      return {
+        ...log,
+        admin_user_name: adminUserName,
+        ...buildAuditActorView(log, adminUserName),
+      };
+    });
 
     const archivePage = logRead.pagination();
     if (archivePage)
