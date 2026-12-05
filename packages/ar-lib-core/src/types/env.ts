@@ -441,6 +441,8 @@ export interface Env extends LogIcebergSettingsEnv {
   LOG_ARCHIVE_STREAM?: import('cloudflare:pipelines').Pipeline;
   LOG_ARCHIVE_CATALOG_READ_TOKEN?: string;
   LOG_ARCHIVE_CATALOG_WRITE_TOKEN?: string;
+  /** R2 SQL read token for the log screens (only when the archive query engine is r2_sql). */
+  LOG_ARCHIVE_R2_SQL_READ_TOKEN?: string;
   /** Separate cold archive (ar-management only); see log-archive-cold-compaction.ts. */
   LOG_ARCHIVE_COLD?: R2Bucket;
   LOG_ARCHIVE_COLD_CATALOG_WRITE_TOKEN?: string;

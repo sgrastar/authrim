@@ -529,6 +529,14 @@ const REVIEWED_FIELDS: readonly [string, TenantSettingValueType, TenantSettingHa
   `,
     ],
     [
+      'log-storage',
+      'enum',
+      'value',
+      `
+    log-storage.archive_query_engine
+  `,
+    ],
+    [
       'admin-notices',
       'number',
       'value',

@@ -13,6 +13,8 @@ export interface LogStorageSettings {
   'log-storage.d1_retention_days': number;
   /** Data files of the log archive read at once by the admin log screens (1 reads one at a time) */
   'log-storage.archive_read_concurrency': number;
+  /** Which engine reads the log archive for the admin log screens */
+  'log-storage.archive_query_engine': string;
 }
 
 export const LOG_STORAGE_SETTINGS_META: Record<keyof LogStorageSettings, SettingMeta> = {
@@ -43,6 +45,17 @@ export const LOG_STORAGE_SETTINGS_META: Record<keyof LogStorageSettings, Setting
     max: 8,
     integer: true,
   },
+  'log-storage.archive_query_engine': {
+    key: 'log-storage.archive_query_engine',
+    type: 'enum',
+    enum: ['current', 'r2_sql'],
+    default: 'current',
+    envKey: 'AUTHRIM_LOG_ARCHIVE_QUERY_ENGINE',
+    label: 'Archive query engine',
+    description:
+      'How the admin log screens read the log archive in R2. Only the remote pipeline mode honours r2_sql; the scheduled mode and local staging always use current. current opens the data files in the Worker. r2_sql asks the R2 SQL service instead: it needs the R2 SQL read token on the deployment, always reads the latest data (a listing is eventually consistent), and has no 128-file limit. Without the token, r2_sql reads fail until the setting is changed back.',
+    visibility: 'admin',
+  },
 };
 
 export const LOG_STORAGE_CATEGORY_META: CategoryMeta = {
@@ -55,4 +68,5 @@ export const LOG_STORAGE_CATEGORY_META: CategoryMeta = {
 export const LOG_STORAGE_DEFAULTS: LogStorageSettings = {
   'log-storage.d1_retention_days': 0,
   'log-storage.archive_read_concurrency': 4,
+  'log-storage.archive_query_engine': 'current',
 };
