@@ -1,5 +1,10 @@
 import {
+  LOG_ARCHIVE_READ_LIMITS,
+  R2SqlClient,
   normalizeArchiveReadConcurrency,
+  R2SqlOrderUnsupportedError,
+  readR2SqlNewestFirst,
+  readR2SqlWindow,
   readSnapshotNewestFirst,
   readSnapshotRecords,
   type FileSummaryStore,
@@ -20,6 +25,7 @@ import {
 import type { DatabaseAdapter } from '../db/adapter';
 import {
   assertLogIcebergActivated,
+  assertLogIcebergRemoteConfig,
   resolveLogIcebergConfig,
   type LogIcebergConfig,
 } from './log-iceberg-config';
@@ -207,6 +213,8 @@ interface ReadPorts {
   readConcurrency?: number;
   /** Best-effort per-file summary cache for cursor pages; absent when no KV is bound. */
   fileSummaries?: FileSummaryStore;
+  /** When set, archive rows come from R2 SQL (always the current snapshot) instead of data files. */
+  sql?: Pick<R2SqlClient, 'query'>;
 }
 
 function validateScope(input: LogIcebergReadScope): number {
@@ -262,6 +270,11 @@ export function createLogIcebergReadPort(
   config: LogIcebergConfig,
   ports: ReadPorts
 ): LogArchiveQueryPort {
+  /** Where the archive table lives for R2 SQL; only a remote archive has one. */
+  function sqlTarget() {
+    assertLogIcebergRemoteConfig(config);
+    return { namespace: config.namespace, table: config.table };
+  }
   async function loadArchiveTable() {
     if (!ports.catalog) throw new Error('log_iceberg_catalog_unavailable');
     const watermark = await ports.admin.queryOne<ReadWatermark>(
@@ -312,36 +325,54 @@ export function createLogIcebergReadPort(
       };
     }
     const { table, watermark } = await loadArchiveTable();
-    const cold = await readSnapshotRecords({
-      table,
-      ...(ports.readConcurrency === undefined ? {} : { concurrency: ports.readConcurrency }),
-      store: ports.store(table),
-      tenantKey,
-      sourceDatasets: [input.sourceDataset],
-      nowMs: now,
-      eventAtFrom: input.fromMs,
-      eventAtTo:
-        input.toMs === undefined || input.toMs === Number.MAX_SAFE_INTEGER
-          ? undefined
-          : input.toMs + 1,
-      ...(eventId ? { eventIds: [eventId] } : {}),
-      ...(rowFilters(env, input) ? { equals: input.equals } : {}),
-      ...logIcebergWindowPruning(
-        config.mode,
-        input.fromMs,
-        resolveLogIcebergReadWindowMargin(env.AUTHRIM_LOG_ARCHIVE_READ_WINDOW_MARGIN_MS),
-        eventId,
-        input.sourceDataset
-      ),
-      ...(watermark
-        ? {
-            watermark: {
-              tableUuid: watermark.table_uuid,
-              minimumSequenceNumber: watermark.minimum_sequence_number,
-            },
-          }
-        : {}),
-    });
+    const cold = ports.sql
+      ? {
+          records: await readR2SqlWindow({
+            client: ports.sql,
+            ...sqlTarget(),
+            tenantKey,
+            sourceDataset: input.sourceDataset,
+            eventAtFrom: input.fromMs,
+            eventAtTo:
+              input.toMs === undefined || input.toMs === Number.MAX_SAFE_INTEGER
+                ? undefined
+                : input.toMs + 1,
+            nowMs: now,
+            ...(eventId ? { eventIds: [eventId] } : {}),
+            ...(rowFilters(env, input) ? { equals: input.equals } : {}),
+            maxRows: LOG_ARCHIVE_READ_LIMITS.maxRows,
+          }),
+        }
+      : await readSnapshotRecords({
+          table,
+          ...(ports.readConcurrency === undefined ? {} : { concurrency: ports.readConcurrency }),
+          store: ports.store(table),
+          tenantKey,
+          sourceDatasets: [input.sourceDataset],
+          nowMs: now,
+          eventAtFrom: input.fromMs,
+          eventAtTo:
+            input.toMs === undefined || input.toMs === Number.MAX_SAFE_INTEGER
+              ? undefined
+              : input.toMs + 1,
+          ...(eventId ? { eventIds: [eventId] } : {}),
+          ...(rowFilters(env, input) ? { equals: input.equals } : {}),
+          ...logIcebergWindowPruning(
+            config.mode,
+            input.fromMs,
+            resolveLogIcebergReadWindowMargin(env.AUTHRIM_LOG_ARCHIVE_READ_WINDOW_MARGIN_MS),
+            eventId,
+            input.sourceDataset
+          ),
+          ...(watermark
+            ? {
+                watermark: {
+                  tableUuid: watermark.table_uuid,
+                  minimumSequenceNumber: watermark.minimum_sequence_number,
+                },
+              }
+            : {}),
+        });
     const eligible = await filterPublishedCoreLogRecords(
       ports.admin,
       input.tenantId,
@@ -435,7 +466,10 @@ export function createLogIcebergReadPort(
         config.mode !== 'pipeline' ||
         config.localStagingOnly ||
         !ports.catalog ||
-        margin === null ||
+        // The margin only matters to file pruning; a SQL position query does not use it.
+        (margin === null && !ports.sql) ||
+        // Only datasets whose view time is event_at can be cut by position: a row whose view time
+        // differs could sit outside the fetched rows and never reach the order check below.
         !LOG_ICEBERG_PRUNABLE_DATASETS.has(input.sourceDataset)
       )
         return null;
@@ -446,13 +480,23 @@ export function createLogIcebergReadPort(
       const resolveKeys = createLogIcebergKeyResolver(env);
       const tenantKey = await ports.tenantKey(input.tenantId);
       const { table, watermark } = await loadArchiveTable();
+      // R2 SQL cannot read a named snapshot: it always reads the latest, and pages are cut by an
+      // exact (event_at, event_id) position, so a cursor's snapshot never expires on that engine.
+      // A cursor from the current engine names a real snapshot this engine cannot honour.
       if (
+        ports.sql &&
+        input.snapshotId !== undefined &&
+        input.snapshotId !== R2_SQL_POSITION_MARKER
+      )
+        throw new LogIcebergSnapshotExpiredError();
+      if (
+        !ports.sql &&
         input.snapshotId !== undefined &&
         !table.metadata.snapshots?.some((item) => String(item['snapshot-id']) === input.snapshotId)
       )
         throw new LogIcebergSnapshotExpiredError();
       // The watermark proof must hold for the snapshot actually read, not only the current one.
-      if (input.snapshotId !== undefined) {
+      if (!ports.sql && input.snapshotId !== undefined) {
         try {
           assertLogIcebergWatermarkLineage(table, watermark, input.snapshotId);
         } catch {
@@ -460,38 +504,71 @@ export function createLogIcebergReadPort(
           throw new LogIcebergSnapshotExpiredError();
         }
       }
-      const page = await readSnapshotNewestFirst({
-        table,
-        store: ports.store(table),
-        tenantKey,
-        sourceDataset: input.sourceDataset,
-        nowMs: now,
-        limit: input.limit,
-        skewMs: margin,
-        eventAtFrom: input.fromMs,
-        eventAtTo:
-          input.toMs === undefined || input.toMs === Number.MAX_SAFE_INTEGER
-            ? undefined
-            : input.toMs + 1,
-        ...(rowFilters(env, input) ? { equals: input.equals } : {}),
-        ...(rowFilters(env, input) && env.AUTHRIM_LOG_ARCHIVE_DICTIONARY_SKIP !== 'off'
-          ? { dictionarySkip: true }
-          : {}),
-        ...(input.after ? { after: input.after } : {}),
-        ...(ports.fileSummaries && env.AUTHRIM_LOG_ARCHIVE_FILE_SUMMARIES !== 'off'
-          ? { fileSummaries: ports.fileSummaries }
-          : {}),
-        ...(input.snapshotId === undefined ? {} : { snapshotId: input.snapshotId }),
-        ...(ports.readConcurrency === undefined ? {} : { concurrency: ports.readConcurrency }),
-        ...(watermark
-          ? {
-              watermark: {
-                tableUuid: watermark.table_uuid,
-                minimumSequenceNumber: watermark.minimum_sequence_number,
-              },
-            }
-          : {}),
-      });
+      // An order SQL cannot cut exactly (non-ASCII ids) is the same situation as a mismatched view
+      // time: the caller reads the window instead.
+      const sqlNewestFirst = async (options: Parameters<typeof readR2SqlNewestFirst>[0]) => {
+        try {
+          return await readR2SqlNewestFirst(options);
+        } catch (error) {
+          if (error instanceof R2SqlOrderUnsupportedError) throw new LogIcebergOrderMismatchError();
+          throw error;
+        }
+      };
+      const page = ports.sql
+        ? {
+            ...(await sqlNewestFirst({
+              client: ports.sql,
+              ...sqlTarget(),
+              tenantKey,
+              sourceDataset: input.sourceDataset,
+              eventAtFrom: input.fromMs,
+              eventAtTo:
+                input.toMs === undefined || input.toMs === Number.MAX_SAFE_INTEGER
+                  ? undefined
+                  : input.toMs + 1,
+              ...(rowFilters(env, input) ? { equals: input.equals } : {}),
+              nowMs: now,
+              limit: input.limit,
+              ...(input.after ? { after: input.after } : {}),
+            })),
+            // Not a snapshot: a fixed marker that makes the admin cursor position-only. The current
+            // engine finds no such snapshot, so a cursor outlives an engine switch only as a 410.
+            snapshotId: R2_SQL_POSITION_MARKER,
+            filesRead: 0,
+            filesTotal: 0,
+          }
+        : await readSnapshotNewestFirst({
+            table,
+            store: ports.store(table),
+            tenantKey,
+            sourceDataset: input.sourceDataset,
+            nowMs: now,
+            limit: input.limit,
+            skewMs: margin as number,
+            eventAtFrom: input.fromMs,
+            eventAtTo:
+              input.toMs === undefined || input.toMs === Number.MAX_SAFE_INTEGER
+                ? undefined
+                : input.toMs + 1,
+            ...(rowFilters(env, input) ? { equals: input.equals } : {}),
+            ...(rowFilters(env, input) && env.AUTHRIM_LOG_ARCHIVE_DICTIONARY_SKIP !== 'off'
+              ? { dictionarySkip: true }
+              : {}),
+            ...(input.after ? { after: input.after } : {}),
+            ...(ports.fileSummaries && env.AUTHRIM_LOG_ARCHIVE_FILE_SUMMARIES !== 'off'
+              ? { fileSummaries: ports.fileSummaries }
+              : {}),
+            ...(input.snapshotId === undefined ? {} : { snapshotId: input.snapshotId }),
+            ...(ports.readConcurrency === undefined ? {} : { concurrency: ports.readConcurrency }),
+            ...(watermark
+              ? {
+                  watermark: {
+                    tableUuid: watermark.table_uuid,
+                    minimumSequenceNumber: watermark.minimum_sequence_number,
+                  },
+                }
+              : {}),
+          });
       const eligible = await filterPublishedCoreLogRecords(
         ports.admin,
         input.tenantId,
@@ -565,6 +642,45 @@ async function archiveReadConcurrency(env: LogIcebergReadEnv): Promise<number> {
 }
 
 /** The one place that chooses the archive engine; only the current Iceberg reader exists. */
+/** KV override, else the environment variable, else `current`; a failed read keeps `current`. */
+/** The cursor's snapshot slot on R2 SQL, where no snapshot can be pinned. */
+export const R2_SQL_POSITION_MARKER = '0';
+
+export async function archiveQueryEngine(env: LogIcebergReadEnv): Promise<'current' | 'r2_sql'> {
+  try {
+    const { values } = await resolvePlatformSettingsWithSources(env, 'log-storage', {});
+    return values['log-storage.archive_query_engine'] === 'r2_sql' ? 'r2_sql' : 'current';
+  } catch {
+    // A failed settings read must not undo an engine chosen by the environment variable.
+    return (env as { AUTHRIM_LOG_ARCHIVE_QUERY_ENGINE?: string })
+      .AUTHRIM_LOG_ARCHIVE_QUERY_ENGINE === 'r2_sql'
+      ? 'r2_sql'
+      : 'current';
+  }
+}
+
+/** R2 SQL client for the archive bucket, or undefined on the current engine. */
+export async function archiveSqlClient(
+  env: LogIcebergReadEnv,
+  config: LogIcebergConfig
+): Promise<R2SqlClient | undefined> {
+  // Only the Pipelines mode: the scheduled mode proves completeness against a snapshot SQL cannot read.
+  if (
+    config.localStagingOnly ||
+    config.mode !== 'pipeline' ||
+    (await archiveQueryEngine(env)) !== 'r2_sql'
+  )
+    return undefined;
+  // Selecting r2_sql without its token fails loudly instead of silently reading another way.
+  if (!env.LOG_ARCHIVE_R2_SQL_READ_TOKEN)
+    throw new Error('log_iceberg_r2_sql_credentials_unavailable');
+  return new R2SqlClient({
+    accountId: config.accountId,
+    bucket: config.bucket,
+    token: env.LOG_ARCHIVE_R2_SQL_READ_TOKEN,
+  });
+}
+
 async function productionPort(env: LogIcebergReadEnv): Promise<LogArchiveQueryPort> {
   const config = resolveLogIcebergConfig(env);
   assertLogIcebergActivated(config);
@@ -576,6 +692,7 @@ async function productionPort(env: LogIcebergReadEnv): Promise<LogArchiveQueryPo
     tenantKey: (tenantId) => writer.resolveTenantKey(tenantId),
     admin: ensureDatabaseAdapter(env.DB_ADMIN, 'log-iceberg-read'),
     readConcurrency: await archiveReadConcurrency(env),
+    ...(await archiveSqlClient(env, config).then((sql) => (sql ? { sql } : {}))),
     ...(env.AUTHRIM_CONFIG && env.LOG_ARCHIVE_CONTENT_HMAC_KEY
       ? {
           fileSummaries: createLogIcebergFileSummaryStore(
