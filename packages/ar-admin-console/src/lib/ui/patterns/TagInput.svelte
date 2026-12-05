@@ -23,6 +23,8 @@
 		/** Keep the label for screen readers only (e.g. inside a filter bar). */
 		hideLabel?: boolean;
 		size?: 'md' | 'sm';
+		/** Fixed width (CSS length) so the box does not resize as chips are added; chips wrap inside it. */
+		width?: string;
 		disabled?: boolean;
 		/** The most values that can be chosen; once reached, only removing is possible. */
 		max?: number;
@@ -38,6 +40,7 @@
 		placeholder,
 		hideLabel = false,
 		size = 'md',
+		width = '28rem',
 		disabled = false,
 		max,
 		changed = false,
@@ -150,6 +153,7 @@
 	class="tags"
 	class:tags--sm={size === 'sm'}
 	class:is-changed={changed}
+	style:--tags-width={width}
 	bind:this={root}
 	{onfocusout}
 >
@@ -275,7 +279,9 @@
 		display: grid;
 		gap: 5px;
 		min-width: 0;
-		min-inline-size: 180px;
+		inline-size: min(100%, var(--tags-width, 28rem));
+		flex: 0 0 auto;
+		max-inline-size: 100%;
 	}
 
 	.tags__label {
