@@ -445,6 +445,8 @@ export interface BatchRevokeEventData extends BaseEventData {
   revoked: number;
   /** Number of invalid/already revoked tokens */
   invalid: number;
+  /** Number of tokens whose revocation failed operationally (retryable) */
+  failed?: number;
 }
 
 /**

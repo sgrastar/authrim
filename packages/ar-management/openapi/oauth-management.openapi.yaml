@@ -190,6 +190,14 @@ paths:
       responses:
         '200':
           $ref: '#/components/responses/BatchRevoke'
+        '503':
+          description: At least one token could not be revoked because of an operational failure.
+            The body lists each token's result (`failed` items may still be valid); revocation is
+            idempotent, so retry the request.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BatchRevokeResponse'
   /me/devices:
     get:
       tags:
@@ -769,18 +777,22 @@ components:
                 enum:
                   - revoked
                   - invalid
+                  - failed
         summary:
           type: object
           required:
             - total
             - revoked
             - invalid
+            - failed
           properties:
             total:
               type: integer
             revoked:
               type: integer
             invalid:
+              type: integer
+            failed:
               type: integer
     MyDeviceUpdateRequest:
       type: object
