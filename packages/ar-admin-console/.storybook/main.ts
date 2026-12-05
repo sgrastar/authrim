@@ -1,8 +1,9 @@
 import type { StorybookConfig } from '@storybook/sveltekit';
 import { existsSync, statSync } from 'node:fs';
-import { join, resolve, sep } from 'node:path';
+import { join, resolve, sep, dirname } from 'node:path';
 import remarkGfm from 'remark-gfm';
 import type { Plugin } from 'vite';
+import { fileURLToPath } from 'node:url';
 
 /** Storybook's own pages; they and files on disk pass, anything else that reaches here is a 404. */
 const STORYBOOK_PAGES = new Set(['/', '/index.html', '/iframe.html']);
@@ -69,17 +70,16 @@ const config: StorybookConfig = {
 	// The icon of Storybook's tab (manager and preview); not part of the console's own build.
 	staticDirs: ['./public'],
 	addons: [
-		'@storybook/addon-svelte-csf',
 		{
 			// MDX 3 does not parse GitHub-flavoured Markdown (tables, strikethrough) on its own.
-			name: '@storybook/addon-docs',
+			name: getAbsolutePath('@storybook/addon-docs'),
 			options: { mdxPluginOptions: { mdxCompileOptions: { remarkPlugins: [remarkGfm] } } }
 		},
-		'@storybook/addon-a11y',
-		'@storybook/addon-vitest'
+		getAbsolutePath('@storybook/addon-a11y'),
+		getAbsolutePath('@storybook/addon-vitest')
 	],
 	framework: {
-		name: '@storybook/sveltekit',
+		name: getAbsolutePath('@storybook/sveltekit'),
 		options: {}
 	},
 	core: {
@@ -88,7 +88,32 @@ const config: StorybookConfig = {
 	viteFinal: async (viteConfig) => {
 		viteConfig.plugins = [noSvelteKitPages, ...(viteConfig.plugins ?? [])];
 		return viteConfig;
-	}
+	},
+	storySorts: [
+		{
+			order: [
+				'Introduction',
+				'Design rules',
+				'Tokens',
+				['Themes', 'Scales', 'Icons'],
+				'Primitives',
+				['*', 'All themes'],
+				'Patterns',
+				['*', 'All themes'],
+				'Templates',
+				'Pages',
+				'Shell'
+			]
+		}
+	]
 };
 
 export default config;
+
+/**
+ * This function is used to resolve the absolute path of a package.
+ * It is needed in projects that are set up within a monorepo.
+ */
+function getAbsolutePath(value: string): string {
+	return dirname(fileURLToPath(import.meta.resolve(`${value}/package.json`)));
+}

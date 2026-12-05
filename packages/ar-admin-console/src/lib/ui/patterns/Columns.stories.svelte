@@ -1,5 +1,5 @@
 <script module lang="ts">
-	import { defineMeta } from '@storybook/addon-svelte-csf';
+	import { defineMeta } from '@storybook/sveltekit';
 	import { expect } from 'storybook/test';
 	import { named, subcomponents } from '../stories/subcomponents';
 	import ColumnSpan from './ColumnSpan.svelte';

@@ -1,5 +1,5 @@
 <script module lang="ts">
-	import { defineMeta } from '@storybook/addon-svelte-csf';
+	import { defineMeta } from '@storybook/sveltekit';
 	import { expect, userEvent, within } from 'storybook/test';
 	import { FAKE_BANNER_IMAGE, FAKE_LAUNCHER_ICONS } from '#lib/api/fake/launchers-fake.js';
 	import { sampleTenants } from '#lib/api/fake/tenants-fake.js';

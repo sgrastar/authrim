@@ -1,5 +1,5 @@
 <script module lang="ts">
-	import { defineMeta } from '@storybook/addon-svelte-csf';
+	import { defineMeta } from '@storybook/sveltekit';
 	import { expect, userEvent, within } from 'storybook/test';
 	import { sample } from '../stories/sample';
 	import CheckboxRow from './CheckboxRow.svelte';
@@ -175,7 +175,7 @@
 <!-- A narrow screen puts the name above the control. -->
 <Story
 	name="Narrow screen"
-	parameters={{ viewport: { defaultViewport: 'mobile1' } }}
+	globals={{ viewport: { value: 'mobile1', isRotated: false } }}
 	play={async ({ canvasElement }) => {
 		const canvas = within(canvasElement);
 		const control = canvas.getByRole('textbox', { name: 'Code' });

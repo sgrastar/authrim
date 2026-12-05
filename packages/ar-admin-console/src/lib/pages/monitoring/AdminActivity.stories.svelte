@@ -1,5 +1,5 @@
 <script module lang="ts">
-	import { defineMeta } from '@storybook/addon-svelte-csf';
+	import { defineMeta } from '@storybook/sveltekit';
 	import { expect, fireEvent, userEvent, waitFor, within } from 'storybook/test';
 	import type { AdminAccess } from '#lib/access/access.js';
 	import { persona } from '#lib/access/personas.js';

@@ -1,5 +1,5 @@
 <script module lang="ts">
-	import { defineMeta } from '@storybook/addon-svelte-csf';
+	import { defineMeta } from '@storybook/sveltekit';
 	import { expect, userEvent, waitFor, within } from 'storybook/test';
 	import { t, type MessageKey } from '#lib/i18n/i18n.svelte.js';
 	import type { CsvImportKind } from '#lib/api/identifier-materials.js';

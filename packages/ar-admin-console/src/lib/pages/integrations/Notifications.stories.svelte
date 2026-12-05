@@ -1,5 +1,5 @@
 <script module lang="ts">
-	import { defineMeta } from '@storybook/addon-svelte-csf';
+	import { defineMeta } from '@storybook/sveltekit';
 	import { expect, userEvent, waitFor, within } from 'storybook/test';
 	import { createFakeAdminNotices } from '#lib/api/fake/admin-notices-fake.js';
 	import { createFakeNoticeDelivery } from '#lib/api/fake/notice-delivery-fake.js';
