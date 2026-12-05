@@ -55,7 +55,17 @@ describe('createLogIcebergFileSummaryStore', () => {
         [b, { minEventAt: 200, rows: 1 }],
       ])
     );
-    const [kA, kB] = puts.map((p) => p.key);
+    // put() writes the entries concurrently, so the order of `puts` is not a's then b's: find
+    // each key by the value stored under it.
+    const keyOf = (minEventAt: number) =>
+      puts
+        .map((p) => p.key)
+        .find(
+          (k) =>
+            (JSON.parse(data.get(k) ?? '{}') as { minEventAt?: number }).minEventAt === minEventAt
+        ) ?? '';
+    const kA = keyOf(100);
+    const kB = keyOf(200);
     // Edited value (a later minimum would hide rows), same MAC.
     data.set(kA, JSON.stringify({ ...JSON.parse(data.get(kA) ?? '{}'), minEventAt: 300 }));
     expect((await store.get([a])).size).toBe(0);
