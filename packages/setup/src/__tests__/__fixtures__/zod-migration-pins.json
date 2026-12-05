@@ -1470,6 +1470,11 @@
             "capability": "logging.archive.cold.catalog.write",
             "name": "LOG_ARCHIVE_COLD_CATALOG_WRITE_TOKEN",
             "required": false
+          },
+          {
+            "capability": "logging.archive.sql.read",
+            "name": "LOG_ARCHIVE_R2_SQL_READ_TOKEN",
+            "required": false
           }
         ],
         "worker": "ar-management"
