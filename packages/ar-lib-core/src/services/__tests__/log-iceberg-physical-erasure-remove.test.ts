@@ -442,10 +442,23 @@ describe('physical removal phase', () => {
     expect(stateOf(live.digest)).toBe('live_output');
   });
 
+  const staleCursor = () => ({
+    version: 1,
+    tableUuid: f.config.tableUuid,
+    snapshotId: '1',
+    physicalFingerprint: 'a'.repeat(64),
+    artifactsDigest: 'b'.repeat(64),
+    manifest: 0,
+    entry: 0,
+  });
+
   it('goes back to reference discovery when the catalog moved', async () => {
     const a = await artifact('moved.parquet');
     heads.set(a.path, { size: 7, etag: 'e' });
-    const stale = await run([a.digest], { catalogSignature: 'f'.repeat(64), refCursor: undefined });
+    const stale = await run([a.digest], {
+      catalogSignature: 'f'.repeat(64),
+      refCursor: staleCursor(),
+    });
     expect(stale.state.phase).toBe('references');
     expect(stale.state).not.toHaveProperty('refCursor');
     expect(calls).toEqual([]);
@@ -457,13 +470,28 @@ describe('physical removal phase', () => {
     const b = await artifact('second.parquet');
     heads.set(a.path, { size: 7, etag: 'e' });
     heads.set(b.path, { size: 7, etag: 'e' });
-    changeAfterLoads = 1; // the entry load is unchanged, every later one differs
-    const { state } = await run([a.digest, b.digest].sort());
-    expect(state.phase).toBe('references');
-    expect(state).not.toHaveProperty('refCursor');
+    const digests = [a.digest, b.digest].sort();
+    // The entry load is unchanged; every later load differs.
+    changeAfterLoads = 1;
+    const early = await run(digests, { refCursor: staleCursor() });
+    expect(early.state.phase).toBe('references');
+    expect(early.state).not.toHaveProperty('refCursor');
     expect(calls).toEqual([]);
     expect(stateOf(a.digest)).toBe('found');
     expect(loads).toBe(2);
+
+    // Only the second per-object load differs: the first object is finished, the second is not.
+    loads = 0;
+    changeAfterLoads = 2;
+    const late = await run(digests, { refCursor: staleCursor() });
+    expect(late.state.phase).toBe('references');
+    expect(late.state).not.toHaveProperty('refCursor');
+    const first = [a, b].find((x) => x.digest === digests[0]) as { path: string; digest: string };
+    const second = [a, b].find((x) => x.digest === digests[1]) as { path: string; digest: string };
+    expect(calls).toEqual([`head:${first.path}`, `delete:${first.path}`, `head:${first.path}`]);
+    expect(stateOf(first.digest)).toBe('removed');
+    expect(stateOf(second.digest)).toBe('found');
+    expect(loads).toBe(3);
   });
 
   it('stops before touching anything when the caller fence is lost', async () => {
