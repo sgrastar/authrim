@@ -1492,6 +1492,35 @@ describe('Router Worker', () => {
       expect(exposeHeaders).toContain('Location');
     });
 
+    it('should expose the log coverage and read-cost headers', async () => {
+      const req = new Request('https://example.com/api/health', {
+        headers: { Origin: 'https://app.example.com' },
+      });
+      const res = await app.fetch(req, mockEnv);
+
+      const exposed = (res.headers.get('Access-Control-Expose-Headers') ?? '')
+        .split(',')
+        .map((h) => h.trim().toLowerCase());
+      for (const name of [
+        'x-authrim-log-consistency',
+        'x-authrim-log-pending-deliveries',
+        'x-authrim-log-complete',
+        'x-authrim-log-read-rounds',
+        'x-authrim-log-read-requests',
+        'x-authrim-log-read-bytes',
+        'x-authrim-log-read-files-total',
+        'x-authrim-log-read-files-read',
+        'x-authrim-log-read-files-skipped',
+        'x-authrim-log-read-files-dictionary-skipped',
+        'x-authrim-log-read-dictionary-fallbacks',
+        'x-authrim-log-read-summary-cache-hits',
+        'x-authrim-log-read-summary-lane-ms',
+        'x-authrim-log-read-dictionary-lane-ms',
+      ]) {
+        expect(exposed).toContain(name);
+      }
+    });
+
     it('should allow exact Admin UI origin with credentials for Admin API preflight', async () => {
       const envWithAdminOrigin = {
         ...mockEnv,

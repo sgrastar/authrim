@@ -329,7 +329,13 @@ describe('CORS', () => {
       env
     );
     expect(res.headers.get('access-control-expose-headers')).toBe(
-      'X-RateLimit-Limit,X-RateLimit-Remaining,X-RateLimit-Reset,Retry-After,ETag,Location'
+      'X-RateLimit-Limit,X-RateLimit-Remaining,X-RateLimit-Reset,Retry-After,ETag,Location,' +
+        'X-Authrim-Log-Consistency,X-Authrim-Log-Pending-Deliveries,X-Authrim-Log-Complete,' +
+        'X-Authrim-Log-Read-Rounds,X-Authrim-Log-Read-Requests,X-Authrim-Log-Read-Bytes,' +
+        'X-Authrim-Log-Read-Files-Total,X-Authrim-Log-Read-Files-Read,' +
+        'X-Authrim-Log-Read-Files-Skipped,X-Authrim-Log-Read-Files-Dictionary-Skipped,' +
+        'X-Authrim-Log-Read-Dictionary-Fallbacks,X-Authrim-Log-Read-Summary-Cache-Hits,' +
+        'X-Authrim-Log-Read-Summary-Lane-Ms,X-Authrim-Log-Read-Dictionary-Lane-Ms'
     );
   });
 
