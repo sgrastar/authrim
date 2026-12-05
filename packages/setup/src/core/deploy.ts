@@ -1,4 +1,10 @@
 import { assertColdTokenShape } from './log-archive-secrets.js';
+
+/** Archive tokens taken from the environment or a private key file, shape-checked, never echoed. */
+const CHECKED_LOG_ARCHIVE_TOKENS: ReadonlySet<string> = new Set([
+  'LOG_ARCHIVE_COLD_CATALOG_WRITE_TOKEN',
+  'LOG_ARCHIVE_R2_SQL_READ_TOKEN',
+]);
 import { assertLogArchiveColdLockMatches, logArchiveColdRuntimeVars } from './log-archive-cold.js';
 import {
   assertLogArchiveImplemented,
@@ -4743,9 +4749,9 @@ export async function loadDeploySecretsFromKeys(
       }
       continue;
     }
-    if (secretName === 'LOG_ARCHIVE_COLD_CATALOG_WRITE_TOKEN') {
+    if (CHECKED_LOG_ARCHIVE_TOKENS.has(secretName)) {
       // Same precedence as provisioning: the environment override wins over the key file.
-      const fromEnvironment = process.env.LOG_ARCHIVE_COLD_CATALOG_WRITE_TOKEN?.trim();
+      const fromEnvironment = process.env[secretName]?.trim();
       if (fromEnvironment) {
         secrets[secretName] = assertColdTokenShape(fromEnvironment);
         continue;
@@ -4760,31 +4766,30 @@ export async function loadDeploySecretsFromKeys(
       filePath &&
       (existsSync(filePath) ||
         // A dangling link is a misconfigured file, not an absent one.
-        (secretName === 'LOG_ARCHIVE_COLD_CATALOG_WRITE_TOKEN' &&
+        (CHECKED_LOG_ARCHIVE_TOKENS.has(secretName) &&
           lstatSync(filePath, { throwIfNoEntry: false }) !== undefined))
     ) {
       // The cold token takes the same private-file checks (no symlink, owner-only) as provisioning.
-      const value =
-        secretName === 'LOG_ARCHIVE_COLD_CATALOG_WRITE_TOKEN'
-          ? ((await readPrivateFileSecurely(filePath, {
-              maxBytes: 16 * 1024,
-              invalidError: 'log_archive_secret_file_invalid',
-              permissionsError: 'log_archive_secret_file_permissions_invalid',
-            })) ?? '')
-          : await readFile(filePath, 'utf-8');
+      const value = CHECKED_LOG_ARCHIVE_TOKENS.has(secretName)
+        ? ((await readPrivateFileSecurely(filePath, {
+            maxBytes: 16 * 1024,
+            invalidError: 'log_archive_secret_file_invalid',
+            permissionsError: 'log_archive_secret_file_permissions_invalid',
+          })) ?? '')
+        : await readFile(filePath, 'utf-8');
       if (!value.trim()) {
         // An explicit but blank key file is a mistake, never "leave the Worker's secret as is".
         throw new Error(`deploy_secret_file_blank:${fileName}`);
       }
       // A cold token with a line break would fail only at runtime, and must never reach an error text.
-      if (secretName === 'LOG_ARCHIVE_COLD_CATALOG_WRITE_TOKEN') assertColdTokenShape(value.trim());
+      if (CHECKED_LOG_ARCHIVE_TOKENS.has(secretName)) assertColdTokenShape(value.trim());
       // A Lookup HMAC key file may end in a newline (editors and `echo` add one). Control's
       // fingerprint covers the key without surrounding whitespace, and the runtime hashes the
       // secret exactly as delivered, so the trimmed key is what must be distributed.
       secrets[secretName] =
         LOOKUP_HMAC_SECRET_NAME.test(secretName) ||
         secretName === 'AUTHRIM_REPLICATION_WRITER_SECRET' ||
-        secretName === 'LOG_ARCHIVE_COLD_CATALOG_WRITE_TOKEN'
+        CHECKED_LOG_ARCHIVE_TOKENS.has(secretName)
           ? value.trim()
           : value;
     }
