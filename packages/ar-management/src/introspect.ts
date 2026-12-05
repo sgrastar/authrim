@@ -707,7 +707,16 @@ export async function introspectHandler(c: Context<{ Bindings: Env }>) {
 
   // Get matching key with hierarchical caching (memory → KV → DO → env)
   const log = getLogger(c).module('INTROSPECT');
-  const matchingKey = await getKeyByKid(c.env, getTenantIdFromContext(c), tokenKid);
+  let matchingKey: Awaited<ReturnType<typeof getKeyByKid>>;
+  try {
+    matchingKey = await getKeyByKid(c.env, getTenantIdFromContext(c), tokenKid);
+  } catch (err) {
+    log.error('Signing keys are unavailable', { action: 'introspect' }, err as Error);
+    return c.json(
+      { error: 'server_error', error_description: 'Signing keys are unavailable' },
+      503
+    );
+  }
   if (matchingKey) {
     try {
       publicKey = (await importJWK(matchingKey, 'RS256')) as CryptoKey;

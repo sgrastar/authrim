@@ -330,7 +330,14 @@ export async function revokeHandler(c: Context<{ Bindings: Env }>) {
   }
 
   // Get matching key from KeyManager DO (with hierarchical caching: memory → KV → DO → env)
-  const matchingKey = await getKeyByKid(c.env, getTenantIdFromContext(c), tokenKid);
+  let matchingKey: Awaited<ReturnType<typeof getKeyByKid>>;
+  try {
+    matchingKey = await getKeyByKid(c.env, getTenantIdFromContext(c), tokenKid);
+  } catch (err) {
+    // Answering 200 would tell the client the token is revoked while it was never verified
+    log.error('Signing keys are unavailable for revocation', { action: 'revoke' }, err as Error);
+    return c.json({ error: 'temporarily_unavailable' }, 503);
+  }
   if (matchingKey) {
     try {
       publicKey = (await importJWK(matchingKey, 'RS256')) as CryptoKey;

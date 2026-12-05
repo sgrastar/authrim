@@ -386,6 +386,32 @@ describe('Batch Revocation Handler', () => {
     (getRefreshToken as Mock).mockResolvedValue(null);
   });
 
+  it('reports a token as failed with 503, not invalid, when the signing keys cannot be read', async () => {
+    const { getKeyByKid, deleteRefreshToken, revokeToken } = await import('@authrim/ar-lib-core');
+    (getKeyByKid as Mock).mockRejectedValueOnce(new Error('keys down'));
+    (deleteRefreshToken as Mock).mockClear();
+    (revokeToken as Mock).mockClear();
+
+    const res = await app.request(
+      '/revoke/batch',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Basic ' + btoa('test-client-id:test-secret'),
+        },
+        body: JSON.stringify({ tokens: [{ token: 'eyJhbGciOiJSUzI1NiJ9.refresh-token' }] }),
+      },
+      mockEnv
+    );
+
+    expect(res.status).toBe(503);
+    const json = await res.json<BatchRevokeResponse>();
+    expect(json.summary).toMatchObject({ invalid: 0, failed: 1, revoked: 0 });
+    expect(deleteRefreshToken).not.toHaveBeenCalled();
+    expect(revokeToken).not.toHaveBeenCalled();
+  });
+
   it('should handle refresh token with cascade revocation', async () => {
     const { deleteRefreshToken, revokeToken, getRefreshToken, parseToken } =
       await import('@authrim/ar-lib-core');
