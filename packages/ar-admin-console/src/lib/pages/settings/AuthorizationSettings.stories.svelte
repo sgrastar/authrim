@@ -1,5 +1,5 @@
 <script module lang="ts">
-	import { defineMeta } from '@storybook/addon-svelte-csf';
+	import { defineMeta } from '@storybook/sveltekit';
 	import { expect, userEvent, within } from 'storybook/test';
 	import { persona } from '#lib/access/personas.js';
 	import { createFakeAuthz } from '#lib/api/fake/end-user-authz-fake.js';

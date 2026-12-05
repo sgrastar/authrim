@@ -1,5 +1,5 @@
 <script module lang="ts">
-	import { defineMeta } from '@storybook/addon-svelte-csf';
+	import { defineMeta } from '@storybook/sveltekit';
 	import { expect, userEvent, waitFor, within } from 'storybook/test';
 	import { adminAccess } from '#lib/access/admin-access.svelte.js';
 	import { createFakeLiteMode } from '#lib/api/fake/login-ui-lite-mode-fake.js';

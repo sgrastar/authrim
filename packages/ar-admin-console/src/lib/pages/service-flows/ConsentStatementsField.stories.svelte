@@ -1,5 +1,5 @@
 <script module lang="ts">
-	import { defineMeta } from '@storybook/addon-svelte-csf';
+	import { defineMeta } from '@storybook/sveltekit';
 	import { expect, userEvent, waitFor, within } from 'storybook/test';
 	import { i18n, t } from '#lib/i18n/i18n.svelte.js';
 	import { statementPreset } from '#lib/pages/customization/statements/statement-presets.js';

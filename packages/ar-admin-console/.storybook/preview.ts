@@ -139,24 +139,6 @@ const preview: Preview = {
 	],
 	parameters: {
 		layout: 'padded',
-		options: {
-			// Bottom-up: read the system the way it is built.
-			storySort: {
-				order: [
-					'Introduction',
-					'Design rules',
-					'Tokens',
-					['Themes', 'Scales', 'Icons'],
-					'Primitives',
-					['*', 'All themes'],
-					'Patterns',
-					['*', 'All themes'],
-					'Templates',
-					'Pages',
-					'Shell'
-				]
-			}
-		},
 		controls: { matchers: { color: /(background|color)$/i } },
 		a11y: {
 			// Fail story tests on accessibility violations, not just report them.

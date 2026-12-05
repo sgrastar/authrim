@@ -1,5 +1,5 @@
 <script module lang="ts">
-	import { defineMeta } from '@storybook/addon-svelte-csf';
+	import { defineMeta } from '@storybook/sveltekit';
 	import { expect, userEvent, waitFor, within } from 'storybook/test';
 	import ToastAllTones, { showAllTones } from '../stories/ToastAllTones.svelte';
 	import ToastDemo from '../stories/ToastDemo.svelte';

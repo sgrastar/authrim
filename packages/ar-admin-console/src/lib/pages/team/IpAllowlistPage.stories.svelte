@@ -1,5 +1,5 @@
 <script module lang="ts">
-	import { defineMeta } from '@storybook/addon-svelte-csf';
+	import { defineMeta } from '@storybook/sveltekit';
 	import { expect, userEvent, waitFor, within } from 'storybook/test';
 	import { ipAllowlistAccess } from '#lib/access/access.js';
 	import { fakeIpAllowlist } from '#lib/api/fake/admin-ip-allowlist-fake.js';

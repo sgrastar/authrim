@@ -1,5 +1,5 @@
 <script module lang="ts">
-	import { defineMeta } from '@storybook/addon-svelte-csf';
+	import { defineMeta } from '@storybook/sveltekit';
 	import { named, subcomponents } from '../stories/subcomponents';
 	import FlowScope from './FlowScope.svelte';
 	import FlowSequence from './FlowSequence.svelte';

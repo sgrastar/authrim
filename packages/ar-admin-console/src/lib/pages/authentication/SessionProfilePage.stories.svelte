@@ -1,5 +1,5 @@
 <script module lang="ts">
-	import { defineMeta } from '@storybook/addon-svelte-csf';
+	import { defineMeta } from '@storybook/sveltekit';
 	import { expect, fn, userEvent, waitFor, within } from 'storybook/test';
 	import { createFakeSessionProfiles } from '#lib/api/fake/session-profiles-fake.js';
 	import { fakeLayer } from '#lib/api/fake/profile-fake-core.js';

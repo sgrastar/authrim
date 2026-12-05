@@ -1,5 +1,5 @@
 <script module lang="ts">
-	import { defineMeta } from '@storybook/addon-svelte-csf';
+	import { defineMeta } from '@storybook/sveltekit';
 	import { expect, fireEvent, userEvent, waitFor, within } from 'storybook/test';
 	import { createFakeScreens } from '#lib/api/fake/screens-fake.js';
 	import { t, tIn } from '#lib/i18n/i18n.svelte.js';
@@ -589,7 +589,7 @@
 
 <Story
 	name="Phone width"
-	parameters={{ viewport: { defaultViewport: 'mobile1' } }}
+	globals={{ viewport: { value: 'mobile1', isRotated: false } }}
 	play={async ({ canvasElement }) => {
 		const canvas = within(canvasElement);
 		// Stacked: editing first, the preview after it.
