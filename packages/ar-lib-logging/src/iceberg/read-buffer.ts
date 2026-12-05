@@ -75,7 +75,9 @@ export function safeReadResolver(options: {
   const waiting: (() => void)[] = [];
   const admit = (): void => {
     check();
-    if (++requests > 256) throw new IcebergBudgetError('Archive read request budget exceeded');
+    // Refused requests are not counted, so the figure `stats()` reports is what was admitted.
+    if (requests >= 256) throw new IcebergBudgetError('Archive read request budget exceeded');
+    requests++;
   };
   const run = async <T>(fn: () => Promise<T>): Promise<T> => {
     if (active < concurrency) active++;
@@ -293,6 +295,8 @@ export function safeReadResolver(options: {
   const parquetFiles = new Map<string, ReturnType<typeof openParquet>>();
   return {
     check,
+    /** Object-store requests admitted and bytes reserved so far (for measurement only). */
+    stats: (): { requests: number; bytes: number } => ({ requests, bytes }),
     /** Pushes the deadline back by time the read spent on optional work that is not part of it. */
     extendDeadline: (ms: number): void => {
       if (Number.isFinite(ms) && ms > 0) deadline += ms;

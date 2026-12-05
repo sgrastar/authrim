@@ -394,18 +394,20 @@ describe('collectNewestFirstFiles on a Pipeline table', () => {
       };
       const seen: string[] = [];
       let skipped = 0;
+      let hits = 0;
       let after: { at: number; id: string } | undefined;
       let snapshotId: string | undefined;
       for (let guard = 0; guard < 10; guard++) {
         const page = await readSnapshotNewestFirst({ ...scope, limit, after, snapshotId });
         snapshotId = page.snapshotId ?? undefined;
         skipped += page.filesSkipped;
+        hits += page.meter.summaryCacheHits;
         seen.push(...page.records.map((r) => r.event_id));
         if (!page.hasMore) break;
         const last = page.records[page.records.length - 1];
         after = { at: last.event_at, id: last.event_id };
       }
-      return { seen, skipped };
+      return { seen, skipped, hits };
     }
 
     it('returns the same rows with, without and with a poisoned-empty cache; skips files newer than the cursor', async () => {
@@ -421,6 +423,9 @@ describe('collectNewestFirstFiles on a Pipeline table', () => {
       const again = await pageAll(f, cache.store);
       expect(again.seen).toEqual(plain.seen);
       expect(cache.calls.put).toBe(putsBefore);
+      // The meter counts the summaries it used, and none when there was no cache.
+      expect(again.hits).toBeGreaterThan(0);
+      expect(plain.hits).toBe(0);
     });
 
     it('does not use a summary on the first page (no cursor)', async () => {
@@ -634,7 +639,14 @@ describe('collectNewestFirstFiles on a Pipeline table', () => {
       limit = 100
     ) {
       const seen: string[] = [];
-      const total = { skipped: 0, dictionarySkipped: 0, fallbacks: 0, read: 0 };
+      const total = {
+        skipped: 0,
+        dictionarySkipped: 0,
+        fallbacks: 0,
+        read: 0,
+        dictionaryLaneMs: 0,
+        summaryLaneMs: 0,
+      };
       let after: { at: number; id: string } | undefined;
       let snapshotId: string | undefined;
       for (let guard = 0; guard < 60; guard++) {
@@ -652,6 +664,8 @@ describe('collectNewestFirstFiles on a Pipeline table', () => {
         total.dictionarySkipped += page.filesDictionarySkipped;
         total.fallbacks += page.dictionaryFallbacks;
         total.read += page.filesRead;
+        total.dictionaryLaneMs += page.meter.dictionaryLaneMs;
+        total.summaryLaneMs += page.meter.summaryLaneMs;
         if (!page.hasMore) break;
         const last = page.records[page.records.length - 1];
         after = { at: last.event_at, id: last.event_id };
@@ -716,6 +730,44 @@ describe('collectNewestFirstFiles on a Pipeline table', () => {
       expect(page.filesRead).toBe(4);
       expect(page.records).toEqual([]);
     });
+    it('reports the read cost as plain non-negative integers', async () => {
+      const f = await build(rowsOf, 12);
+      const base = scopeOf(f);
+      const seen = { calls: 0, bytes: 0 };
+      const count = (data: Uint8Array) => {
+        seen.calls++;
+        seen.bytes += data.byteLength;
+        return data;
+      };
+      const page = await readSnapshotNewestFirst({
+        ...base,
+        store: {
+          ...base.store,
+          read: async (path: string, maximumBytes: number) =>
+            count(await base.store.read(path, maximumBytes)),
+          readRange: async (path: string, offset: number, length: number) =>
+            count(await base.store.readRange(path, offset, length)),
+        },
+        equals: { action: ['none'] },
+        dictionarySkip: true,
+        dictionaryMinFileBytes: 0,
+        limit: 100,
+      });
+      expect(page.filesDictionarySkipped).toBe(4);
+      // Every object the store handed out was admitted by one of the counted resolvers
+      // (the dictionary checks use their own), so the meter must cover them all.
+      expect(seen.calls).toBeGreaterThan(0);
+      expect(page.meter.requests).toBeGreaterThanOrEqual(seen.calls);
+      expect(page.meter.bytes).toBeGreaterThanOrEqual(seen.bytes);
+      for (const value of Object.values(page.meter)) {
+        expect(Number.isInteger(value)).toBe(true);
+        expect(value).toBeGreaterThanOrEqual(0);
+      }
+      // The metadata reads and the dictionary pages all went through a counted resolver.
+      expect(page.meter.requests).toBeGreaterThan(0);
+      expect(page.meter.bytes).toBeGreaterThan(0);
+      expect(page.meter.summaryCacheHits).toBe(0);
+    });
     it('reads on when the dictionary answer is late, and counts it as a fallback', async () => {
       const f = await build(rowsOf, 12);
       dictionaryFault.hang = true;
@@ -727,6 +779,9 @@ describe('collectNewestFirstFiles on a Pipeline table', () => {
         expect(on.seen).toHaveLength(12);
         expect(on.dictionarySkipped).toBe(0);
         expect(on.fallbacks).toBeGreaterThan(0);
+        // The check hung until its allowance ran out; the summaries were never involved.
+        expect(on.dictionaryLaneMs).toBeGreaterThanOrEqual(2000);
+        expect(on.summaryLaneMs).toBe(0);
       } finally {
         dictionaryFault.hang = false;
         vi.useRealTimers();

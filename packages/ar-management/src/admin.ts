@@ -1,6 +1,7 @@
 import {
   archiveEquals,
   logCoverageHeaders,
+  logReadCostHeaders,
   logDetailWindow,
   logPageRequest,
   blankFilter,
@@ -1410,6 +1411,7 @@ export async function adminAuditLogListHandler(c: Context<{ Bindings: Env }>) {
 
     const hotQuery = await getAuditHotQuerySupport(c.env, tenantId, {
       onCoverage: logCoverageHeaders(c),
+      onReadCost: logReadCostHeaders(c),
       page: logPageRequest(c, tenantId, limit),
       // Admin configuration changes that older releases wrote here belong to the admin audit log.
       excludeRow: isAdminOperationCoreEventRow,

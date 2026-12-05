@@ -17,6 +17,7 @@ import {
   createLogReadAdapter,
   inClause,
   logCoverageHeaders,
+  logReadCostHeaders,
   logDetailWindow,
   logPageRequest,
   MAX_FILTER_VALUES,
@@ -175,6 +176,7 @@ systemLogsRouter.get('/', async (c) => {
       tenantId,
       dataset: SYSTEM_EVENTS_DATASET,
       onCoverage: logCoverageHeaders(c),
+      onReadCost: logReadCostHeaders(c),
       page: logPageRequest(c, tenantId, limit),
     });
     const rows = await logRead.adapter.query<SystemEventRow>(
