@@ -95,7 +95,7 @@
 
 	function addFromText() {
 		const pick = shown[active] ?? shown[0];
-		if (pick && !value.includes(pick.value)) toggle(pick.value);
+		if (pick && (active >= 0 || !value.includes(pick.value))) toggle(pick.value);
 		else text = '';
 		active = -1;
 	}

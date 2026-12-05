@@ -57,7 +57,7 @@ adminAuditRouter.use(
 
 /** `end_date` given as a day (`2026-11-07`) rather than an instant. */
 const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
-const AUDIT_RESULTS = new Set(['success', 'failure']);
+const AUDIT_RESULTS = new Set(['success', 'failure', 'error']);
 const AUDIT_SEVERITIES = new Set(['debug', 'info', 'warn', 'error', 'critical']);
 
 /**
@@ -231,7 +231,7 @@ export async function listAdminAuditLogs(c: AdminContext) {
     const action = actionValues;
     const resourceType = c.req.query('resource_type');
     const resourceId = c.req.query('resource_id');
-    const result = resultValues as ('success' | 'failure')[] | undefined;
+    const result = resultValues as ('success' | 'failure' | 'error')[] | undefined;
     const severity = severityValues as
       | ('debug' | 'info' | 'warn' | 'error' | 'critical')[]
       | undefined;

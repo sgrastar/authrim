@@ -29811,6 +29811,7 @@ paths:
               enum:
                 - success
                 - failure
+                - error
           description: Filter by result. May be repeated (`result=a&result=b`) or comma-separated (`result=a,b`); an event matching any of the values is listed. At most 20 values.
         - name: severity
           in: query

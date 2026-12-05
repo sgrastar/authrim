@@ -300,16 +300,22 @@ function digest(text: string): string {
   return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(36);
 }
 
-export function logPageRequest(c: Context, tenantId: string, limit: number): LogPageRequest {
+export function logPageRequest(
+  c: Context,
+  tenantId: string,
+  limit: number,
+  /** Filters this endpoint reads as several values; the others are exact single values. */
+  multiValueFilters: ReadonlySet<string> = MULTI_VALUE_FILTERS
+): LogPageRequest {
   const url = new URL(c.req.url);
   const multi = new Map<string, Set<string>>();
   const filters: Array<[string, string]> = [];
   for (const [key, value] of url.searchParams.entries()) {
     if (['page', 'cursor', 'limit'].includes(key)) continue;
-    if (!MULTI_VALUE_FILTERS.has(key)) filters.push([key, value]);
+    if (!multiValueFilters.has(key)) filters.push([key, value]);
     else {
       const set = multi.get(key) ?? new Set<string>();
-      for (const part of value.split(',')) if (part) set.add(part);
+      for (const part of value.split(',')) if (part.trim()) set.add(part.trim());
       multi.set(key, set);
     }
   }
