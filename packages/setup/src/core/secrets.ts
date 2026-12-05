@@ -14,6 +14,7 @@ export const SECRET_NAMES = [
   'LOG_ARCHIVE_CATALOG_READ_TOKEN',
   'LOG_ARCHIVE_CATALOG_WRITE_TOKEN',
   'LOG_ARCHIVE_COLD_CATALOG_WRITE_TOKEN',
+  'LOG_ARCHIVE_R2_SQL_READ_TOKEN',
   'FLOW_RUNTIME_HMAC_SECRET',
   'VC_TRANSACTION_CODE_HMAC_SECRET',
   'VC_EVIDENCE_HMAC_SECRET',
@@ -69,6 +70,7 @@ export const SECRET_KEY_FILES: Partial<Record<SecretName, string>> = {
   LOG_ARCHIVE_CATALOG_READ_TOKEN: 'log_archive_catalog_read_token.txt',
   LOG_ARCHIVE_CATALOG_WRITE_TOKEN: 'log_archive_catalog_write_token.txt',
   LOG_ARCHIVE_COLD_CATALOG_WRITE_TOKEN: 'log_archive_cold_catalog_write_token.txt',
+  LOG_ARCHIVE_R2_SQL_READ_TOKEN: 'log_archive_r2_sql_read_token.txt',
   FLOW_RUNTIME_HMAC_SECRET: 'flow_runtime_hmac_secret.txt',
   VC_TRANSACTION_CODE_HMAC_SECRET: 'vc_transaction_code_hmac_secret.txt',
   VC_EVIDENCE_HMAC_SECRET: 'vc_evidence_hmac_secret.txt',
@@ -188,6 +190,9 @@ export const SECRET_UPLOAD_PLAN: Record<WorkerComponent, readonly SecretName[]> 
     'NOTIFICATION_INTENT_HMAC_KEY',
     'TENANT_RUNTIME_REGISTRY_VERIFYING_PUBLIC_JWKS',
     'VC_PROFILE_CONTRACT_HMAC_SECRET',
+    // Optional (see OPTIONAL_DEPLOY_SECRET_NAMES): read only when the admin setting selects the
+    // R2 SQL archive engine, so it is distributed when present and never required.
+    'LOG_ARCHIVE_R2_SQL_READ_TOKEN',
     'AGENT_ELEVATION_ENCRYPTION_KEY',
     'LOOKUP_HMAC_KEY_SLOT_A',
     'LOOKUP_HMAC_KEY_SLOT_B',
@@ -261,6 +266,7 @@ export const OPTIONAL_DEPLOY_SECRET_NAMES: readonly SecretName[] = [
   'LOG_ARCHIVE_CATALOG_READ_TOKEN',
   'LOG_ARCHIVE_CATALOG_WRITE_TOKEN',
   'LOG_ARCHIVE_COLD_CATALOG_WRITE_TOKEN',
+  'LOG_ARCHIVE_R2_SQL_READ_TOKEN',
   'CLOUDFLARE_KV_API_TOKEN',
   'CLOUDFLARE_R2_API_TOKEN',
   'RESEND_API_KEY',
