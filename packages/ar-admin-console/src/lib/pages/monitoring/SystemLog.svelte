@@ -253,6 +253,8 @@
 			<DateRangeField label={t('slog.filter.range')} hideLabel size="sm" bind:value={range} />
 			<TagInput
 				label={t('slog.filter.source')}
+				width="100%"
+				rows={2}
 				hideLabel
 				size="sm"
 				max={MAX_FILTER_VALUES}
@@ -262,6 +264,7 @@
 			/>
 			<TagInput
 				label={t('slog.filter.severity')}
+				width="100%"
 				hideLabel
 				size="sm"
 				max={MAX_FILTER_VALUES}

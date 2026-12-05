@@ -102,10 +102,12 @@
 		max-width: 360px;
 	}
 
+	/* One control per row, so adding chips never reflows the others. */
 	.filter-bar__filters {
 		display: flex;
-		flex-wrap: wrap;
-		align-items: flex-end;
+		flex-direction: column;
+		align-items: flex-start;
+		flex: 1 1 100%;
 		gap: var(--space-related);
 	}
 

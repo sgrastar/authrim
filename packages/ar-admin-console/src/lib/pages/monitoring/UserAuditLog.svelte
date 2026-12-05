@@ -287,6 +287,8 @@
 			<DateRangeField label={t('uaud.filter.range')} hideLabel size="sm" bind:value={range} />
 			<TagInput
 				label={t('uaud.filter.event')}
+				width="100%"
+				rows={2}
 				hideLabel
 				size="sm"
 				max={MAX_FILTER_VALUES}
@@ -296,6 +298,7 @@
 			/>
 			<TagInput
 				label={t('uaud.filter.result')}
+				width="50%"
 				hideLabel
 				size="sm"
 				max={MAX_FILTER_VALUES}
@@ -305,6 +308,7 @@
 			/>
 			<TagInput
 				label={t('uaud.filter.severity')}
+				width="100%"
 				hideLabel
 				size="sm"
 				max={MAX_FILTER_VALUES}

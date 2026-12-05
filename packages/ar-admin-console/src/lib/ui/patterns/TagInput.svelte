@@ -25,6 +25,8 @@
 		size?: 'md' | 'sm';
 		/** Fixed width (CSS length) so the box does not resize as chips are added; chips wrap inside it. */
 		width?: string;
+		/** Lines of chips the empty box is tall enough for, so it does not grow when filled. */
+		rows?: number;
 		disabled?: boolean;
 		/** The most values that can be chosen; once reached, only removing is possible. */
 		max?: number;
@@ -41,6 +43,7 @@
 		hideLabel = false,
 		size = 'md',
 		width = '28rem',
+		rows = 1,
 		disabled = false,
 		max,
 		changed = false,
@@ -154,6 +157,7 @@
 	class:tags--sm={size === 'sm'}
 	class:is-changed={changed}
 	style:--tags-width={width}
+	style:--tags-rows={rows}
 	bind:this={root}
 	{onfocusout}
 >
@@ -295,7 +299,7 @@
 		align-items: center;
 		flex-wrap: wrap;
 		gap: 4px;
-		min-height: var(--control-h);
+		min-height: calc(var(--control-h) * var(--tags-rows, 1));
 		padding: 2px 4px;
 		border: 1px solid var(--border-strong);
 		border-radius: var(--radius-control);
@@ -304,7 +308,7 @@
 	}
 
 	.tags--sm .tags__box {
-		min-height: var(--control-h-sm);
+		min-height: calc(var(--control-h-sm) * var(--tags-rows, 1));
 	}
 
 	.tags__box:focus-within {
