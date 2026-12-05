@@ -91,3 +91,8 @@ auditConfig:
     # -> @rolldown/plugin-babel; Authrim runtime imports agents/mcp.
     # Review by 2026-12-01; remove when a supported fixed release is available.
     - GHSA-fc5q-39xc-vjpf
+    # glob <=14.0.5 (an absolute `ignore` pattern is bypassed when the cwd contains braces,
+    # GHSA-c6wh-w8c3-cv3g): the only copy is glob 7.2.3 under the dev-only Lighthouse CI
+    # (@lhci/cli > chrome-launcher 0.13 > rimraf 3), which never passes `ignore` patterns. The fix
+    # is 14.0.6, a major line rimraf 3 cannot take. Drop when @lhci/cli moves off rimraf 3.
+    - GHSA-c6wh-w8c3-cv3g

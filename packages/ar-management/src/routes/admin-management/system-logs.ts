@@ -13,10 +13,14 @@
  */
 import { logQueryErrorResponse } from '../../log-archive-query';
 import {
+  blankFilter,
   createLogReadAdapter,
+  inClause,
   logCoverageHeaders,
   logDetailWindow,
   logPageRequest,
+  MAX_FILTER_VALUES,
+  queryValues,
 } from '../../log-read-adapter';
 import { Hono } from 'hono';
 import type { Context } from 'hono';
@@ -111,7 +115,8 @@ systemLogsRouter.use(
 
 /**
  * GET /api/admin/system-logs
- * Newest first. Filters: source, event_type, severity, result, target_type, target_id,
+ * Newest first. Filters: source, event_type, severity, result (source, severity and result accept several values:
+ * repeated or comma-separated), target_type, target_id,
  * request_id, start_date, end_date. Pages by cursor (`limit` 1..100, default 50).
  */
 systemLogsRouter.get('/', async (c) => {
@@ -130,15 +135,22 @@ systemLogsRouter.get('/', async (c) => {
       ['target_id', null],
       ['request_id', null],
     ] as const) {
-      const value = c.req.query(column);
-      if (value === undefined || value === '') continue;
-      if (!FILTER_VALUE.test(value) || (allowed && !allowed.has(value))) {
+      // source, severity and result take several values (OR within the field).
+      const many = column === 'source' || column === 'severity' || column === 'result';
+      const values = many ? queryValues(c, column) : [c.req.query(column) ?? ''].filter(Boolean);
+      if (values.length === 0 && !(many && blankFilter(c, column))) continue;
+      if (
+        (many && blankFilter(c, column)) ||
+        values.length > MAX_FILTER_VALUES ||
+        values.some((value) => !FILTER_VALUE.test(value) || (allowed && !allowed.has(value)))
+      ) {
         return createErrorResponse(c, AR_ERROR_CODES.ADMIN_INVALID_REQUEST, {
           extensions: { error_description: `Invalid ${column} filter.` },
         });
       }
-      conditions.push(`${column} = ?`);
-      bindings.push(value);
+      const [clause, clauseBindings] = inClause(column, values);
+      conditions.push(clause);
+      bindings.push(...clauseBindings);
     }
 
     const from = parseInstant(c.req.query('start_date'), false);

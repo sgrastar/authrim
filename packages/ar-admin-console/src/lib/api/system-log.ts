@@ -10,6 +10,7 @@
  * and the entry in full, and the list already carries each entry's details.
  */
 import { API_BASE_URL, adminFetch } from './admin-request';
+import { appendValues } from './list-filter';
 import { ApiError, errorFromResponse } from './api-error';
 import type { AuditSeverity } from './admin-audit';
 import { LOG_QUERY_INCOMPLETE, instant } from './user-audit';
@@ -40,12 +41,12 @@ export interface SystemLogEntry {
 }
 
 export interface SystemLogQuery {
-	/** Exact source (`authrim/<surface>`). */
-	source?: string;
+	/** Exact sources (`authrim/<surface>`); any of them matches. */
+	source?: readonly string[];
 	/** Exact event name. */
 	eventType?: string;
-	severity?: AuditSeverity;
-	result?: SystemLogResult;
+	severity?: readonly AuditSeverity[];
+	result?: readonly SystemLogResult[];
 	targetId?: string;
 	/** The period; always bounded. */
 	from: Date;
@@ -84,10 +85,10 @@ export function systemLogParams(query: SystemLogQuery): URLSearchParams {
 	const params = new URLSearchParams();
 	params.set('limit', String(query.limit ?? SYSTEM_LOG_PAGE_SIZE));
 	if (query.cursor) params.set('cursor', query.cursor);
-	if (query.source) params.set('source', query.source);
+	appendValues(params, 'source', query.source);
 	if (query.eventType) params.set('event_type', query.eventType);
-	if (query.severity) params.set('severity', query.severity);
-	if (query.result) params.set('result', query.result);
+	appendValues(params, 'severity', query.severity);
+	appendValues(params, 'result', query.result);
 	if (query.targetId) params.set('target_id', query.targetId);
 	params.set('start_date', instant(query.from, 'down'));
 	params.set('end_date', instant(query.to, 'up'));

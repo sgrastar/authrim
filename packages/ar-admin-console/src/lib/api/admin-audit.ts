@@ -11,6 +11,7 @@
  */
 import { API_BASE_URL, adminFetch } from './admin-request';
 import { errorFromResponse } from './api-error';
+import { appendValues } from './list-filter';
 
 export type AuditResult = 'success' | 'failure';
 export type AuditSeverity = 'debug' | 'info' | 'warn' | 'error' | 'critical';
@@ -50,9 +51,10 @@ export type AuditPosition = { page: number } | { cursor: string };
 export interface AdminAuditQuery {
 	/** Only this admin user (`admin_user_id`). */
 	actor?: string;
-	action?: string;
-	result?: AuditResult;
-	severity?: AuditSeverity;
+	/** Any of these actions (several values: OR). */
+	action?: readonly string[];
+	result?: readonly AuditResult[];
+	severity?: readonly AuditSeverity[];
 	from?: Date;
 	to?: Date;
 	/** Where to start; the first page when omitted. */
@@ -86,9 +88,9 @@ export function auditListParams(query: AdminAuditQuery): URLSearchParams {
 	if (query.at && 'cursor' in query.at) params.set('cursor', query.at.cursor);
 	else params.set('page', String(query.at?.page ?? 1));
 	if (query.actor) params.set('admin_user_id', query.actor);
-	if (query.action) params.set('action', query.action);
-	if (query.result) params.set('result', query.result);
-	if (query.severity) params.set('severity', query.severity);
+	appendValues(params, 'action', query.action);
+	appendValues(params, 'result', query.result);
+	appendValues(params, 'severity', query.severity);
 	// Instants, not days: the API reads a bare date as the whole day.
 	if (query.from) params.set('start_date', query.from.toISOString());
 	if (query.to) params.set('end_date', query.to.toISOString());

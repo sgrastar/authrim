@@ -94,10 +94,9 @@
 	play={async ({ canvasElement }) => {
 		const canvas = within(canvasElement);
 		await waitFor(() => expect(rowsIn(canvas).length).toBeGreaterThan(0));
-		await userEvent.selectOptions(
-			canvas.getByLabelText(t('slog.filter.source')),
-			'authrim/saml_metadata_scheduler'
-		);
+		await userEvent.click(canvas.getByRole('combobox', { name: t('slog.filter.source') }));
+		await userEvent.click(await canvas.findByRole('option', { name: /saml_metadata_scheduler/ }));
+		await userEvent.click(canvas.getByRole('button', { name: t('filter.search') }));
 		await waitFor(() => {
 			const rows = rowsIn(canvas);
 			expect(rows.length).toBeGreaterThan(0);

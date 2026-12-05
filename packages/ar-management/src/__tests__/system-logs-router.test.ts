@@ -172,6 +172,34 @@ describe('system logs router', () => {
     ]);
   });
 
+  it('takes several values for source, severity and result: repeated or comma-separated', async () => {
+    const res = await request(
+      '/api/admin/system-logs?severity=warn&severity=error&result=failure,partial&source=authrim/a,authrim/b&source=authrim/a'
+    );
+    expect(res.status).toBe(200);
+    const [sql, bindings] = mockAdapter.query.mock.calls[0] as [string, unknown[]];
+    expect(sql).toContain(
+      'tenant_id = ? AND source IN (?, ?) AND severity IN (?, ?) AND result IN (?, ?)'
+    );
+    expect(bindings).toEqual([
+      'tenant-a',
+      'authrim/a',
+      'authrim/b',
+      'warn',
+      'error',
+      'failure',
+      'partial',
+      50,
+    ]);
+  });
+
+  it('refuses one bad value among several, and too many values', async () => {
+    expect((await request('/api/admin/system-logs?severity=warn,loud')).status).toBe(400);
+    const many = Array.from({ length: 21 }, (_, i) => `authrim/s${i}`).join(',');
+    expect((await request(`/api/admin/system-logs?source=${many}`)).status).toBe(400);
+    expect(mockAdapter.query).not.toHaveBeenCalled();
+  });
+
   it('clamps the limit and refuses unknown filter values and a reversed period', async () => {
     await request('/api/admin/system-logs?limit=500');
     expect((mockAdapter.query.mock.calls[0] as [string, unknown[]])[1]).toEqual(['tenant-a', 100]);
