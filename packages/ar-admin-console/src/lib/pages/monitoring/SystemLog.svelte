@@ -21,11 +21,12 @@
 	import FilterBar from '#lib/ui/patterns/FilterBar.svelte';
 	import LoadingState from '#lib/ui/patterns/LoadingState.svelte';
 	import PageHeader from '#lib/ui/patterns/PageHeader.svelte';
+	import TagInput from '#lib/ui/patterns/TagInput.svelte';
+	import { MAX_FILTER_VALUES } from '#lib/api/list-filter.js';
 	import Badge from '#lib/ui/primitives/Badge.svelte';
 	import Button from '#lib/ui/primitives/Button.svelte';
 	import Link from '#lib/ui/primitives/Link.svelte';
 	import SearchField from '#lib/ui/primitives/SearchField.svelte';
-	import Select from '#lib/ui/primitives/Select.svelte';
 	import Page from '#lib/ui/templates/Page.svelte';
 	import DateTime from '#lib/ui/time/DateTime.svelte';
 	import SystemLogEntryDetail from './SystemLogEntryDetail.svelte';
@@ -71,9 +72,25 @@
 
 	// svelte-ignore state_referenced_locally
 	let range = $state<DateRange>(initialRange);
-	let source = $state('');
-	let severity = $state<'' | AuditSeverity>('');
+	let source = $state<string[]>([]);
+	let severity = $state<AuditSeverity[]>([]);
 	let eventType = $state('');
+
+	/** The filters as edited in the bar. */
+	function edited() {
+		return $state.snapshot({
+			range,
+			sources: source,
+			severities: severity,
+			eventType: eventType.trim()
+		});
+	}
+	/**
+	 * The filters of the list being shown: what the last search used. Editing the bar changes
+	 * `edited()` only; the list reads again when the search button (or Enter) is pressed.
+	 */
+	let applied = $state.raw(edited());
+	const dirty = $derived(JSON.stringify(edited()) !== JSON.stringify(applied));
 	let rows = $state<SystemLogEntry[]>([]);
 	let next = $state<string | null>(null);
 	let mayLag = $state(false);
@@ -85,9 +102,11 @@
 	let moreExpired = $state(false);
 	let selectedId = $state<string | null>(null);
 	const selected = $derived(rows.find((row) => row.id === selectedId) ?? null);
-	const filtered = $derived(range.preset !== '7d' || !!source || !!severity || !!eventType);
+	const filtered = $derived(
+		range.preset !== '7d' || source.length > 0 || severity.length > 0 || !!eventType
+	);
 	/** The API takes a name, a code or an ID as the event filter; anything else is said, not sent. */
-	const eventTypeValid = $derived(isValidFilterValue(eventType));
+	const eventTypeValid = $derived(isValidFilterValue(applied.eventType));
 
 	/**
 	 * The period of the list being shown, fixed when it is read from the top: the next pages must
@@ -106,9 +125,9 @@
 	function query(cursor?: string) {
 		return {
 			...bounds,
-			source: source || undefined,
-			severity: severity || undefined,
-			eventType: eventType || undefined,
+			source: applied.sources.length ? applied.sources : undefined,
+			severity: applied.severities.length ? applied.severities : undefined,
+			eventType: applied.eventType || undefined,
 			cursor
 		};
 	}
@@ -123,7 +142,7 @@
 		loadingMore = false;
 		moreFailed = false;
 		moreExpired = false;
-		if (isReversed(range) || !eventTypeValid) {
+		if (isReversed(applied.range) || !eventTypeValid) {
 			// The field says the period is the wrong way round, or the event name is not one the
 			// API would accept; nothing is listed for it, and nothing of the previous list (its
 			// next page) may be asked for with these filters.
@@ -136,7 +155,7 @@
 			return;
 		}
 		phase = 'loading';
-		bounds = boundsOf(range);
+		bounds = boundsOf(applied.range);
 		try {
 			const page = await client.list(query());
 			if (mine !== generation) return;
@@ -181,23 +200,28 @@
 		}
 	}
 
-	// The filters (and who is looking) decide the list: read it again from the top when they change.
+	// The list is read when the page opens (and when who is looking changes), then only on a search.
 	$effect(() => {
-		void [JSON.stringify(range), source, severity, eventType, eventTypeValid, canRead];
+		void canRead;
 		untrack(load);
 	});
 
+	function runSearch(): void {
+		applied = edited();
+		void load();
+	}
+
 	const sourceChoices = $derived(sourceOptions(t, hasMessage, source));
-	const severityChoices = $derived([
-		{ value: '', label: t('slog.filter.severity.all') },
-		...SEVERITIES.map((level) => ({ value: level, label: t(SEVERITY_LABEL[level]) }))
-	]);
+	const severityChoices = $derived(
+		SEVERITIES.map((level) => ({ value: level, label: t(SEVERITY_LABEL[level]) }))
+	);
 
 	function clear(): void {
 		range = { preset: '7d' };
-		source = '';
-		severity = '';
+		source = [];
+		severity = [];
 		eventType = '';
+		runSearch();
 	}
 </script>
 
@@ -210,32 +234,40 @@
 		{#if canReadUserAudit}
 			<Link standalone href="/admin/monitoring/audit">{t('slog.otherLogs')}</Link>
 		{/if}
-		<FilterBar active={filtered} onclear={clear}>
+		<FilterBar
+			active={filtered}
+			onclear={clear}
+			onsubmit={runSearch}
+			{dirty}
+			searching={phase === 'loading'}
+		>
 			{#snippet search()}
 				<SearchField
 					label={t('slog.filter.event')}
 					placeholder={t('slog.filter.event')}
 					size="sm"
-					delay={300}
 					latinOnly
-					value={eventType}
-					onsearch={(value) => (eventType = value.trim())}
+					bind:value={eventType}
 				/>
 			{/snippet}
 			<DateRangeField label={t('slog.filter.range')} hideLabel size="sm" bind:value={range} />
-			<Select
+			<TagInput
 				label={t('slog.filter.source')}
 				hideLabel
 				size="sm"
+				max={MAX_FILTER_VALUES}
+				placeholder={t('slog.filter.source.all')}
 				options={sourceChoices}
 				bind:value={source}
 			/>
-			<Select
+			<TagInput
 				label={t('slog.filter.severity')}
 				hideLabel
 				size="sm"
+				max={MAX_FILTER_VALUES}
+				placeholder={t('slog.filter.severity.all')}
 				options={severityChoices}
-				bind:value={() => severity, (value) => (severity = value as '' | AuditSeverity)}
+				bind:value={() => severity, (value) => (severity = value as AuditSeverity[])}
 			/>
 		</FilterBar>
 

@@ -51,21 +51,18 @@ export function eventLabel(code: string, t: Translate, hasMessage: HasMessage): 
 export function sourceOptions(
 	t: Translate,
 	hasMessage: HasMessage,
-	current = ''
+	current: readonly string[] = []
 ): Array<{ value: string; label: string }> {
-	const sources =
-		current && !SYSTEM_LOG_SOURCES.includes(current)
-			? [...SYSTEM_LOG_SOURCES, current]
-			: SYSTEM_LOG_SOURCES;
-	return [
-		{ value: '', label: t('slog.filter.source.all') },
-		...sources.map((source) => ({
-			value: source,
-			label: sourceLabelKey(source, hasMessage)
-				? `${sourceLabel(source, t, hasMessage)} (${surfaceOf(source)})`
-				: surfaceOf(source)
-		}))
+	const sources = [
+		...SYSTEM_LOG_SOURCES,
+		...current.filter((source) => !SYSTEM_LOG_SOURCES.includes(source))
 	];
+	return sources.map((source) => ({
+		value: source,
+		label: sourceLabelKey(source, hasMessage)
+			? `${sourceLabel(source, t, hasMessage)} (${surfaceOf(source)})`
+			: surfaceOf(source)
+	}));
 }
 
 export const SEVERITIES: readonly AuditSeverity[] = ['debug', 'info', 'warn', 'error', 'critical'];

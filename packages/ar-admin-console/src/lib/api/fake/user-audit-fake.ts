@@ -5,6 +5,7 @@
  * decoding as the HTTP one. Users and addresses are fictional (documentation ranges).
  */
 import { ApiError } from '../api-error';
+import { readValues } from '../list-filter';
 import {
 	USER_AUDIT_PAGE_SIZE,
 	UserAuditIncompleteError,
@@ -222,9 +223,9 @@ export function answerUserAuditList(
 	);
 	const size = options.pageSize ? Math.min(limit, options.pageSize) : limit;
 	const userId = params.get('user_id');
-	const action = params.get('action');
-	const result = params.get('result');
-	const severity = params.get('severity');
+	const action = readValues(params, 'action');
+	const result = readValues(params, 'result');
+	const severity = readValues(params, 'severity');
 	const clientId = params.get('client_id');
 	const start = params.get('start_date');
 	const end = params.get('end_date');
@@ -238,9 +239,9 @@ export function answerUserAuditList(
 			const at = Date.parse(row.createdAt);
 			return (
 				(!userId || row.userId === userId) &&
-				(!action || row.action === action) &&
-				(!result || row.result === result) &&
-				(!severity || row.severity === severity) &&
+				(!action.length || action.includes(row.action)) &&
+				(!result.length || (!!row.result && result.includes(row.result))) &&
+				(!severity.length || (!!row.severity && severity.includes(row.severity))) &&
 				(!clientId || row.clientId === clientId) &&
 				(startMs === null || at >= startMs) &&
 				(endMs === null || at <= endMs) &&
@@ -248,7 +249,15 @@ export function answerUserAuditList(
 			);
 		});
 
-	const scope = JSON.stringify([userId, action, result, severity, clientId, start, end]);
+	const scope = JSON.stringify([
+		userId,
+		[...action].sort(),
+		[...result].sort(),
+		[...severity].sort(),
+		clientId,
+		start,
+		end
+	]);
 	let from = 0;
 	const cursor = params.get('cursor');
 	if (cursor) {

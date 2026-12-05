@@ -6,6 +6,9 @@ import {
   logCoverageHeaders,
   type LogPageRequest,
   archiveEquals,
+  blankFilter,
+  MAX_FILTER_VALUES,
+  queryValues,
 } from '../../log-read-adapter';
 /**
  * Admin Audit Log API
@@ -54,6 +57,8 @@ adminAuditRouter.use(
 
 /** `end_date` given as a day (`2026-11-07`) rather than an instant. */
 const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
+const AUDIT_RESULTS = new Set(['success', 'failure']);
+const AUDIT_SEVERITIES = new Set(['debug', 'info', 'warn', 'error', 'critical']);
 
 /**
  * Helper to get DB_ADMIN adapter
@@ -177,10 +182,29 @@ export async function listAdminAuditLogs(c: AdminContext) {
   try {
     // The archive columns these filters name are written from the same entry as the row, so the
     // reader can drop non-matching rows before decrypting them. The SQL filters still apply.
+    const filterValues = (name: string) => {
+      const values = queryValues(c, name);
+      return values.length ? values : undefined;
+    };
     const queryEquals = (name: string) => {
       const value = c.req.query(name);
       return value ? [value] : undefined;
     };
+    const actionValues = filterValues('action');
+    const resultValues = filterValues('result');
+    const severityValues = filterValues('severity');
+    const tooMany = [actionValues, resultValues, severityValues].some(
+      (values) => (values?.length ?? 0) > MAX_FILTER_VALUES
+    );
+    const badEnum =
+      resultValues?.some((value) => !AUDIT_RESULTS.has(value)) ||
+      severityValues?.some((value) => !AUDIT_SEVERITIES.has(value));
+    const blank = ['action', 'result', 'severity'].some((name) => blankFilter(c, name));
+    if (tooMany || badEnum || blank) {
+      return createErrorResponse(c, AR_ERROR_CODES.ADMIN_INVALID_REQUEST, {
+        extensions: { error_description: 'Invalid action, result or severity filter.' },
+      });
+    }
     const logRead = getAdminLogRead(
       c,
       logPageRequest(
@@ -190,10 +214,10 @@ export async function listAdminAuditLogs(c: AdminContext) {
       ),
       archiveEquals({
         subject_id: queryEquals('admin_user_id'),
-        action: queryEquals('action'),
+        action: actionValues,
         resource_id: queryEquals('resource_id'),
-        result: queryEquals('result'),
-        severity: queryEquals('severity'),
+        result: resultValues,
+        severity: severityValues,
       })
     );
     const adapter = logRead.adapter;
@@ -204,16 +228,12 @@ export async function listAdminAuditLogs(c: AdminContext) {
     const page = parseInt(c.req.query('page') || '1', 10);
     const limit = Math.min(parseInt(c.req.query('limit') || '50', 10), 100);
     const adminUserId = c.req.query('admin_user_id');
-    const action = c.req.query('action');
+    const action = actionValues;
     const resourceType = c.req.query('resource_type');
     const resourceId = c.req.query('resource_id');
-    const result = c.req.query('result') as 'success' | 'failure' | undefined;
-    const severity = c.req.query('severity') as
-      | 'debug'
-      | 'info'
-      | 'warn'
-      | 'error'
-      | 'critical'
+    const result = resultValues as ('success' | 'failure')[] | undefined;
+    const severity = severityValues as
+      | ('debug' | 'info' | 'warn' | 'error' | 'critical')[]
       | undefined;
     const startDate = c.req.query('start_date');
     const endDate = c.req.query('end_date');

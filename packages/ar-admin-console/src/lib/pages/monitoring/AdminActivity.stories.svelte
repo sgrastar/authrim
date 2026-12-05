@@ -110,10 +110,13 @@
 	play={async ({ canvasElement }) => {
 		const canvas = within(canvasElement);
 		await canvas.findAllByRole('button', { name: t('aud.row.open', { name: 'Alice Tanaka' }) });
-		await userEvent.selectOptions(
-			canvas.getByRole('combobox', { name: t('aud.filter.result') }),
-			'failure'
-		);
+		await userEvent.click(canvas.getByRole('combobox', { name: t('aud.filter.result') }));
+		await userEvent.click(await canvas.findByRole('option', { name: t('aud.result.failure') }));
+		// Nothing is read until the search is pressed.
+		await expect(
+			canvas.queryAllByRole('button', { name: t('aud.row.open', { name: 'Alice Tanaka' }) }).length
+		).toBeGreaterThan(0);
+		await userEvent.click(canvas.getByRole('button', { name: t('filter.search') }));
 		await waitFor(() =>
 			expect(
 				canvas.queryAllByRole('button', { name: t('aud.row.open', { name: 'Alice Tanaka' }) })
@@ -160,6 +163,7 @@
 		await fireEvent.change(from[0], { target: { value: '2026-11-07T12:00' } });
 		await fireEvent.change(from[1], { target: { value: '2026-11-01T12:00' } });
 		await canvas.findByText(t('range.order'));
+		await userEvent.click(canvas.getByRole('button', { name: t('filter.search') }));
 		// Nothing listed for it, and no next page of the previous list to ask for.
 		await canvas.findByText(t('aud.empty'));
 		expect(canvas.queryByRole('button', { name: t('aud.more') })).toBeNull();

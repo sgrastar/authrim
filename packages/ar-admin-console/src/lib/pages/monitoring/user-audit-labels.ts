@@ -94,23 +94,20 @@ export function eventLabel(code: string, t: Translate, hasMessage: HasMessage): 
 	return code || t('uaud.event.unknown');
 }
 
-/** The event filter's options: all events, then the common ones (and `current`, if it is not one). */
+/** The event filter's choices: the common events (and any of `current` that is not one). */
 export function eventOptions(
 	t: Translate,
 	hasMessage: HasMessage,
-	current = ''
+	current: readonly string[] = []
 ): Array<{ value: string; label: string }> {
-	const codes =
-		current && !COMMON_USER_AUDIT_EVENTS.includes(current)
-			? [...COMMON_USER_AUDIT_EVENTS, current]
-			: COMMON_USER_AUDIT_EVENTS;
-	return [
-		{ value: '', label: t('uaud.filter.event.all') },
-		...codes.map((code) => ({
-			value: code,
-			label: eventLabelKey(code, hasMessage) ? `${eventLabel(code, t, hasMessage)} (${code})` : code
-		}))
+	const codes = [
+		...COMMON_USER_AUDIT_EVENTS,
+		...current.filter((code) => !COMMON_USER_AUDIT_EVENTS.includes(code))
 	];
+	return codes.map((code) => ({
+		value: code,
+		label: eventLabelKey(code, hasMessage) ? `${eventLabel(code, t, hasMessage)} (${code})` : code
+	}));
 }
 
 export const RESULT_LABEL: Record<UserAuditResult, MessageKey> = {

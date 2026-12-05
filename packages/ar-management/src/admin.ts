@@ -3,6 +3,10 @@ import {
   logCoverageHeaders,
   logDetailWindow,
   logPageRequest,
+  blankFilter,
+  inClause,
+  MAX_FILTER_VALUES,
+  queryValues,
 } from './log-read-adapter';
 import { logQueryErrorResponse } from './log-archive-query';
 /**
@@ -1334,16 +1338,37 @@ export async function adminAuditLogListHandler(c: Context<{ Bindings: Env }>) {
     const offset = (page - 1) * limit;
     // Filters
     const userId = c.req.query('user_id');
-    const action = c.req.query('action');
+    // action, result and severity take several values (repeated or comma-separated): OR within
+    // the field, AND across fields.
+    const actions = queryValues(c, 'action');
+    const resultFilters = queryValues(c, 'result');
+    const severityFilters = queryValues(c, 'severity');
     const resourceType = c.req.query('resource_type');
     const resourceId = c.req.query('resource_id');
-    const resultFilter = c.req.query('result');
-    const severityFilter = c.req.query('severity');
     const clientIdFilter = c.req.query('client_id');
     const startDate = c.req.query('start_date'); // ISO 8601 format
     const endDate = c.req.query('end_date'); // ISO 8601 format
 
-    if (resultFilter && !AUDIT_LOG_RESULTS.includes(resultFilter)) {
+    if (['action', 'result', 'severity'].some((name) => blankFilter(c, name))) {
+      return c.json(
+        {
+          error: 'invalid_request',
+          error_description: 'Invalid action, result or severity filter.',
+        },
+        400
+      );
+    }
+    if (
+      actions.length > MAX_FILTER_VALUES ||
+      resultFilters.length > MAX_FILTER_VALUES ||
+      severityFilters.length > MAX_FILTER_VALUES
+    ) {
+      return c.json(
+        { error: 'invalid_request', error_description: 'too many values in a filter' },
+        400
+      );
+    }
+    if (resultFilters.some((value) => !AUDIT_LOG_RESULTS.includes(value))) {
       return c.json(
         {
           error: 'invalid_request',
@@ -1352,7 +1377,7 @@ export async function adminAuditLogListHandler(c: Context<{ Bindings: Env }>) {
         400
       );
     }
-    if (severityFilter && !AUDIT_LOG_SEVERITIES.includes(severityFilter)) {
+    if (severityFilters.some((value) => !AUDIT_LOG_SEVERITIES.includes(value))) {
       return c.json(
         {
           error: 'invalid_request',
@@ -1391,9 +1416,9 @@ export async function adminAuditLogListHandler(c: Context<{ Bindings: Env }>) {
       // Each of these is also a SQL condition below; the archive read only decodes fewer rows.
       equals: archiveEquals({
         subject_id: anonymizedUserId ? [anonymizedUserId] : undefined,
-        action: action ? [action] : undefined,
-        result: resultFilter ? [resultFilter] : undefined,
-        severity: severityFilter ? [severityFilter] : undefined,
+        action: actions.length ? actions : undefined,
+        result: resultFilters.length ? resultFilters : undefined,
+        severity: severityFilters.length ? severityFilters : undefined,
         client_id: clientIdFilter ? [clientIdFilter] : undefined,
       }),
     });
@@ -1419,25 +1444,22 @@ export async function adminAuditLogListHandler(c: Context<{ Bindings: Env }>) {
       }
     }
 
-    if (action) {
-      conditions.push(`${actionColumn} = ?`);
-      params.push(action);
-    }
+    const anyOf = (column: string, values: string[]) => {
+      if (values.length === 0) return;
+      const [clause, bound] = inClause(column, values);
+      conditions.push(clause);
+      params.push(...bound);
+    };
+    anyOf(actionColumn, actions);
 
     if (context.mode === 'unified') {
-      if (resultFilter) {
-        conditions.push('result = ?');
-        params.push(resultFilter);
-      }
+      anyOf('result', resultFilters);
       if (clientIdFilter) {
         conditions.push('client_id = ?');
         params.push(clientIdFilter);
       }
     }
-    if (severityFilter) {
-      conditions.push('severity = ?');
-      params.push(severityFilter);
-    }
+    anyOf('severity', severityFilters);
 
     const resourceFilter = buildAuditResourceFilter(context, resourceType, resourceId);
     if (resourceFilter.clause) {

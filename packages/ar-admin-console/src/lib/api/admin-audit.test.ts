@@ -5,22 +5,18 @@ describe('admin audit client', () => {
 	it('sends the filters, and instants rather than days', () => {
 		const params = auditListParams({
 			actor: 'adm_1',
-			action: 'admin.role.grant',
-			result: 'failure',
-			severity: 'warn',
+			action: ['admin.role.grant', 'admin.role.revoke'],
+			result: ['failure'],
+			severity: ['warn', 'error'],
 			from: new Date('2026-11-07T09:00:00Z'),
 			to: new Date('2026-11-07T10:30:00Z')
 		});
-		expect(Object.fromEntries(params)).toEqual({
-			limit: '50',
-			page: '1',
-			admin_user_id: 'adm_1',
-			action: 'admin.role.grant',
-			result: 'failure',
-			severity: 'warn',
-			start_date: '2026-11-07T09:00:00.000Z',
-			end_date: '2026-11-07T10:30:00.000Z'
-		});
+		expect(params.getAll('action')).toEqual(['admin.role.grant', 'admin.role.revoke']);
+		expect(params.getAll('result')).toEqual(['failure']);
+		expect(params.getAll('severity')).toEqual(['warn', 'error']);
+		expect(params.get('admin_user_id')).toBe('adm_1');
+		expect(params.get('start_date')).toBe('2026-11-07T09:00:00.000Z');
+		expect(params.get('end_date')).toBe('2026-11-07T10:30:00.000Z');
 		expect(auditListParams({ at: { cursor: 'c1' } }).get('cursor')).toBe('c1');
 		expect(auditListParams({ at: { cursor: 'c1' } }).has('page')).toBe(false);
 	});

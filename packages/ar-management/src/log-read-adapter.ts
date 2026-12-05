@@ -167,6 +167,48 @@ export interface LogPageRequest {
   scope: string;
   page?: number;
 }
+/** The most values one list filter may carry. */
+export const MAX_FILTER_VALUES = 20;
+
+/**
+ * The values of a list filter: `name=a&name=b` and `name=a,b` both work (and mix). Blank entries
+ * are dropped and repeats collapsed, keeping the order given. Validation is the caller's.
+ */
+export function queryValues(
+  c: { req: { queries(name: string): string[] | undefined } },
+  name: string
+): string[] {
+  const out: string[] = [];
+  for (const raw of c.req.queries(name) ?? []) {
+    for (const part of raw.split(',')) {
+      const value = part.trim();
+      if (value && !out.includes(value)) out.push(value);
+      // Stop reading past the limit: the caller refuses more than MAX_FILTER_VALUES anyway.
+      if (out.length > MAX_FILTER_VALUES) return out;
+    }
+  }
+  return out;
+}
+
+/**
+ * Whether a filter was given a value that holds no usable value (`result=%20`, `severity=,`):
+ * that is refused rather than read as "no filter". An empty `name=` stays "no filter".
+ */
+export function blankFilter(
+  c: { req: { queries(name: string): string[] | undefined } },
+  name: string
+): boolean {
+  const raw = c.req.queries(name) ?? [];
+  return raw.some((value) => value !== '') && queryValues(c, name).length === 0;
+}
+
+/** `column IN (?, ?, …)` (or `column = ?` for one value) with its bindings. */
+export function inClause(column: string, values: readonly string[]): [string, string[]] {
+  return values.length === 1
+    ? [`${column} = ?`, [values[0]]]
+    : [`${column} IN (${values.map(() => '?').join(', ')})`, [...values]];
+}
+
 /**
  * Keeps only the filters the archive reader accepts (1..100 values of 1..512 characters). A
  * filter it would reject is left to the query's own SQL, which returns the same rows, so an
@@ -241,16 +283,49 @@ export function decodeCursor(
   }
 }
 
+/** Filters that take several values: spelling and order of the values do not change the query. */
+const MULTI_VALUE_FILTERS = new Set(['action', 'result', 'severity', 'source']);
+
+/** A short stable digest (cyrb53): the cursor names its query by it when the query text is long. */
+function digest(text: string): string {
+  let h1 = 0xdeadbeef;
+  let h2 = 0x41c6ce57;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 2654435761);
+    h2 = Math.imul(h2 ^ ch, 1597334677);
+  }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(36);
+}
+
 export function logPageRequest(c: Context, tenantId: string, limit: number): LogPageRequest {
   const url = new URL(c.req.url);
-  const filters = [...url.searchParams.entries()]
-    .filter(([key]) => !['page', 'cursor', 'limit'].includes(key))
-    .sort(([a, av], [b, bv]) => a.localeCompare(b) || av.localeCompare(bv));
+  const multi = new Map<string, Set<string>>();
+  const filters: Array<[string, string]> = [];
+  for (const [key, value] of url.searchParams.entries()) {
+    if (['page', 'cursor', 'limit'].includes(key)) continue;
+    if (!MULTI_VALUE_FILTERS.has(key)) filters.push([key, value]);
+    else {
+      const set = multi.get(key) ?? new Set<string>();
+      for (const part of value.split(',')) if (part) set.add(part);
+      multi.set(key, set);
+    }
+  }
+  for (const [key, set] of multi) for (const value of set) filters.push([key, value]);
+  filters.sort(
+    ([a, av], [b, bv]) =>
+      a.localeCompare(b) || av.localeCompare(bv) || (av < bv ? -1 : av > bv ? 1 : 0)
+  );
+  const scope = JSON.stringify([tenantId, url.pathname, filters]);
   return {
     limit,
     cursor: c.req.query('cursor'),
     page: Number(c.req.query('page') ?? 1),
-    scope: JSON.stringify([tenantId, url.pathname, filters]),
+    // The cursor carries the scope; a long query (many values) is named by a digest so the
+    // cursor stays under the size the API accepts. Short scopes are unchanged.
+    scope: scope.length > 512 ? `h:${digest(scope)}:${scope.length}` : scope,
   };
 }
 

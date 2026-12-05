@@ -40,13 +40,8 @@ describe('system log labels', () => {
 	});
 
 	it('lists the known sources, plus the current one when it is not among them', () => {
-		const options = sourceOptions(t, has, 'authrim/other');
-		expect(options[0]).toEqual({ value: '', label: ja['slog.filter.source.all'] });
-		expect(options.map((option) => option.value)).toEqual([
-			'',
-			...SYSTEM_LOG_SOURCES,
-			'authrim/other'
-		]);
+		const options = sourceOptions(t, has, ['authrim/other', SYSTEM_LOG_SOURCES[0]]);
+		expect(options.map((option) => option.value)).toEqual([...SYSTEM_LOG_SOURCES, 'authrim/other']);
 		expect(options.at(-1)?.label).toBe('other');
 	});
 

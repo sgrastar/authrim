@@ -20,10 +20,11 @@
 	import FilterBar from '#lib/ui/patterns/FilterBar.svelte';
 	import LoadingState from '#lib/ui/patterns/LoadingState.svelte';
 	import PageHeader from '#lib/ui/patterns/PageHeader.svelte';
+	import TagInput from '#lib/ui/patterns/TagInput.svelte';
+	import { MAX_FILTER_VALUES } from '#lib/api/list-filter.js';
 	import Badge from '#lib/ui/primitives/Badge.svelte';
 	import Button from '#lib/ui/primitives/Button.svelte';
 	import SearchField from '#lib/ui/primitives/SearchField.svelte';
-	import Select from '#lib/ui/primitives/Select.svelte';
 	import Page from '#lib/ui/templates/Page.svelte';
 	import DateTime from '#lib/ui/time/DateTime.svelte';
 	import AuditEntryDetail from './AuditEntryDetail.svelte';
@@ -63,10 +64,27 @@
 
 	// svelte-ignore state_referenced_locally
 	let range = $state<DateRange>(initialRange);
-	let action = $state('');
-	let result = $state<'' | AuditResult>('');
-	let severity = $state<'' | AuditSeverity>('');
+	let actionFilter = $state<string[]>([]);
+	let result = $state<AuditResult[]>([]);
+	let severity = $state<AuditSeverity[]>([]);
 	let actor = $state('');
+
+	/** The filters as edited in the bar. */
+	function edited() {
+		return $state.snapshot({
+			range,
+			actions: actionFilter,
+			results: result,
+			severities: severity,
+			actor: actor.trim()
+		});
+	}
+	/**
+	 * The filters of the list being shown: what the last search used. Editing the bar changes
+	 * `edited()` only; the list reads again when the search button (or Enter) is pressed.
+	 */
+	let applied = $state.raw(edited());
+	const dirty = $derived(JSON.stringify(edited()) !== JSON.stringify(applied));
 
 	let actions = $state<string[]>([]);
 	let rows = $state<AdminAuditEntry[]>([]);
@@ -81,7 +99,13 @@
 	let selectedId = $state<string | null>(null);
 	const selected = $derived(rows.find((row) => row.id === selectedId) ?? null);
 
-	const filtered = $derived(range.preset !== '7d' || !!action || !!result || !!severity || !!actor);
+	const filtered = $derived(
+		range.preset !== '7d' ||
+			actionFilter.length > 0 ||
+			result.length > 0 ||
+			severity.length > 0 ||
+			!!actor
+	);
 
 	/**
 	 * The period of the list being shown, fixed when it is read from the top: the next pages must
@@ -92,10 +116,10 @@
 	function query(at?: AuditPosition) {
 		const { from, to } = bounds;
 		return {
-			actor: actor.trim() || undefined,
-			action: action || undefined,
-			result: result || undefined,
-			severity: severity || undefined,
+			actor: applied.actor || undefined,
+			action: applied.actions.length ? applied.actions : undefined,
+			result: applied.results.length ? applied.results : undefined,
+			severity: applied.severities.length ? applied.severities : undefined,
 			from,
 			to,
 			at
@@ -109,7 +133,7 @@
 			phase = 'forbidden';
 			return;
 		}
-		if (isReversed(range)) {
+		if (isReversed(applied.range)) {
 			// The field says the period is the wrong way round; nothing is listed for it, and
 			// nothing of the previous list (its next page) may be asked for with these filters.
 			rows = [];
@@ -127,7 +151,7 @@
 		moreFailed = false;
 		moreExpired = false;
 		loadingMore = false;
-		bounds = resolveRange(range, now());
+		bounds = resolveRange(applied.range, now());
 		try {
 			const page = await client.list(query());
 			if (mine !== generation) return;
@@ -171,11 +195,16 @@
 		}
 	}
 
-	// The filters (and who is looking) decide the list: read it again from the top when they change.
+	// The list is read when the page opens (and when who is looking changes), then only on a search.
 	$effect(() => {
-		void [JSON.stringify(range), action, result, severity, actor, canRead];
+		void canRead;
 		untrack(load);
 	});
+
+	function runSearch(): void {
+		applied = edited();
+		void load();
+	}
 
 	$effect(() => {
 		if (!canRead) return;
@@ -187,25 +216,28 @@
 		return () => (current = false);
 	});
 
-	const actionOptions = $derived([
-		{ value: '', label: t('aud.filter.action.all') },
-		...[...new Set([...actions, ...(action ? [action] : [])])].map((name) => {
+	const actionOptions = $derived(
+		[...new Set([...actions, ...actionFilter])].map((name) => {
 			const key = actionLabelKey(name, hasMessage);
 			return { value: name, label: key ? `${t(key)} (${name})` : name };
 		})
-	]);
+	);
 
-	const severityChoices = $derived([
-		{ value: '', label: t('aud.filter.severity.all') },
-		...SEVERITIES.map((level) => ({ value: level, label: t(SEVERITY_LABEL[level]) }))
-	]);
+	const resultChoices = $derived(
+		(['success', 'failure'] as const).map((value) => ({ value, label: t(RESULT_LABEL[value]) }))
+	);
+
+	const severityChoices = $derived(
+		SEVERITIES.map((level) => ({ value: level, label: t(SEVERITY_LABEL[level]) }))
+	);
 
 	function clear(): void {
 		range = { preset: '7d' };
-		action = '';
-		result = '';
-		severity = '';
+		actionFilter = [];
+		result = [];
+		severity = [];
 		actor = '';
+		runSearch();
 	}
 </script>
 
@@ -215,42 +247,49 @@
 	{#if phase === 'forbidden'}
 		<EmptyState icon="lock" title={t('aud.noAccess')} />
 	{:else}
-		<FilterBar results={total ?? undefined} active={filtered} onclear={clear}>
+		<FilterBar
+			results={total ?? undefined}
+			active={filtered}
+			onclear={clear}
+			onsubmit={runSearch}
+			{dirty}
+			searching={phase === 'loading'}
+		>
 			{#snippet search()}
 				<SearchField
 					label={t('aud.filter.actor')}
 					placeholder={t('aud.filter.actor')}
 					size="sm"
-					delay={300}
-					value={actor}
-					onsearch={(value) => (actor = value)}
+					bind:value={actor}
 				/>
 			{/snippet}
 			<DateRangeField label={t('aud.filter.range')} hideLabel size="sm" bind:value={range} />
-			<Select
+			<TagInput
 				label={t('aud.filter.action')}
 				hideLabel
 				size="sm"
+				max={MAX_FILTER_VALUES}
+				placeholder={t('aud.filter.action.all')}
 				options={actionOptions}
-				bind:value={action}
+				bind:value={actionFilter}
 			/>
-			<Select
+			<TagInput
 				label={t('aud.filter.result')}
 				hideLabel
 				size="sm"
-				options={[
-					{ value: '', label: t('aud.filter.result.all') },
-					{ value: 'success', label: t('aud.result.success') },
-					{ value: 'failure', label: t('aud.result.failure') }
-				]}
-				bind:value={() => result, (value) => (result = value as '' | AuditResult)}
+				max={MAX_FILTER_VALUES}
+				placeholder={t('aud.filter.result.all')}
+				options={resultChoices}
+				bind:value={() => result, (value) => (result = value as AuditResult[])}
 			/>
-			<Select
+			<TagInput
 				label={t('aud.filter.severity')}
 				hideLabel
 				size="sm"
+				max={MAX_FILTER_VALUES}
+				placeholder={t('aud.filter.severity.all')}
 				options={severityChoices}
-				bind:value={() => severity, (value) => (severity = value as '' | AuditSeverity)}
+				bind:value={() => severity, (value) => (severity = value as AuditSeverity[])}
 			/>
 		</FilterBar>
 
