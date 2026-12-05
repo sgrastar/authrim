@@ -92,6 +92,10 @@ const page = (records: ReturnType<typeof rec>[], hasMore = false) => ({
   hasMore,
   filesRead: 1,
   filesTotal: 3,
+  filesSkipped: 4,
+  filesDictionarySkipped: 5,
+  dictionaryFallbacks: 6,
+  meter: { requests: 7, bytes: 8, summaryCacheHits: 9, summaryLaneMs: 10, dictionaryLaneMs: 11 },
 });
 
 describe('readNewestFirstPage', () => {
@@ -112,6 +116,16 @@ describe('readNewestFirstPage', () => {
       pendingDeliveries: 2,
       filesRead: 1,
       filesTotal: 3,
+      filesSkipped: 4,
+      filesDictionarySkipped: 5,
+      dictionaryFallbacks: 6,
+      meter: {
+        requests: 7,
+        bytes: 8,
+        summaryCacheHits: 9,
+        summaryLaneMs: 10,
+        dictionaryLaneMs: 11,
+      },
     });
     expect(result?.rows.map((r) => r.id)).toEqual(['b', 'a']);
     const options = nf.mock.calls.at(-1)?.[0];

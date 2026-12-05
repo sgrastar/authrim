@@ -922,6 +922,18 @@ export interface NewestFirstReadOptions extends Omit<
    */
   dictionaryMinFileBytes?: number;
 }
+/** Measurements of one newest-first read; numbers only, never names or keys. */
+export interface NewestFirstReadMeter {
+  /** Object-store requests the read budget admitted by the time the page was complete, all resolvers together. */
+  requests: number;
+  /** Bytes those requests reserved (failed reads keep their reservation). */
+  bytes: number;
+  /** Cached file summaries that were valid and used. */
+  summaryCacheHits: number;
+  /** Milliseconds the summary and dictionary lanes were spent (a lane that timed out counts its whole allowance). */
+  summaryLaneMs: number;
+  dictionaryLaneMs: number;
+}
 export interface NewestFirstReadResult {
   tableUuid: string;
   snapshotId: string | null;
@@ -938,6 +950,7 @@ export interface NewestFirstReadResult {
   filesDictionarySkipped: number;
   /** Dictionary checks that could not be completed (budget, timeout, odd page) and read normally. */
   dictionaryFallbacks: number;
+  meter: NewestFirstReadMeter;
 }
 
 /** Reads every page of one data file (a file is read only when its pages leave its own entry). */
@@ -1031,6 +1044,7 @@ export async function readSnapshotNewestFirst(
       filesSkipped: 0,
       filesDictionarySkipped: 0,
       dictionaryFallbacks: 0,
+      meter: { requests: 0, bytes: 0, summaryCacheHits: 0, summaryLaneMs: 0, dictionaryLaneMs: 0 },
     };
   const resolver = newResolver(scope, limits);
   const plan = new NewestFirstPlan(
@@ -1056,6 +1070,7 @@ export async function readSnapshotNewestFirst(
   let filesSkipped = 0;
   let filesDictionarySkipped = 0;
   let dictionaryFallbacks = 0;
+  let summaryCacheHits = 0;
   // Summaries are built on their own resolver: an optimisation that runs out of budget must not
   // spend the budget the real read needs.
   let summaryResolver: ReturnType<typeof newResolver> | undefined;
@@ -1065,8 +1080,8 @@ export async function readSnapshotNewestFirst(
   // work shares one small allowance per request; the first timeout (or running dry) switches the
   // optimisation off for the rest of the request.
   // Dictionary checks have a lane of their own so a slow one never switches the summaries off.
-  const summaryLane = { left: FILE_SUMMARY_TOTAL_MS };
-  const dictionaryLane = { left: DICTIONARY_TOTAL_MS };
+  const summaryLane = { left: FILE_SUMMARY_TOTAL_MS, used: 0 };
+  const dictionaryLane = { left: DICTIONARY_TOTAL_MS, used: 0 };
   let extended = 0;
   const cacheStep = async <T>(
     work: () => Promise<T>,
@@ -1082,6 +1097,8 @@ export async function readSnapshotNewestFirst(
     extended += grant;
     resolver.extendDeadline(grant);
     lane.left -= spent;
+    // Reported separately from `left`: a timeout zeroes `left` but must not erase earlier waits.
+    lane.used += result === undefined ? Math.max(spent, lane.left + spent) : spent;
     if (result === undefined) lane.left = 0;
     return result;
   };
@@ -1134,7 +1151,9 @@ export async function readSnapshotNewestFirst(
     if (!after || !fileSummaries) return undefined;
     const key = fileSummaryKey(file, scope.tenantKey, sourceDataset);
     const stored = await cacheStep(() => fileSummaries.get([key]));
-    return validFileSummary(stored?.get(key), file.recordCount);
+    const valid = validFileSummary(stored?.get(key), file.recordCount);
+    if (valid) summaryCacheHits++;
+    return valid;
   };
   const builtSummary = async (file: NewestFirstFile): Promise<FileSummary | undefined> => {
     const summary = await cacheStep(async () => {
@@ -1172,6 +1191,19 @@ export async function readSnapshotNewestFirst(
           filesSkipped,
           filesDictionarySkipped,
           dictionaryFallbacks,
+          meter: {
+            requests:
+              resolver.stats().requests +
+              (summaryResolver?.stats().requests ?? 0) +
+              (dictionaryResolver?.stats().requests ?? 0),
+            bytes:
+              resolver.stats().bytes +
+              (summaryResolver?.stats().bytes ?? 0) +
+              (dictionaryResolver?.stats().bytes ?? 0),
+            summaryCacheHits,
+            summaryLaneMs: Math.min(FILE_SUMMARY_TOTAL_MS, summaryLane.used),
+            dictionaryLaneMs: Math.min(DICTIONARY_TOTAL_MS, dictionaryLane.used),
+          },
         }
       : undefined;
   for (;;) {
