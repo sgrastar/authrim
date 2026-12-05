@@ -12,6 +12,7 @@ import type { LogIcebergRuntimeEnv } from './log-iceberg-runtime';
 export interface LogIcebergCatalogEnv extends LogIcebergRuntimeEnv {
   LOG_ARCHIVE_CATALOG_READ_TOKEN?: string;
   LOG_ARCHIVE_CATALOG_WRITE_TOKEN?: string;
+  LOG_ARCHIVE_R2_SQL_READ_TOKEN?: string;
 }
 
 /** Secrets stay in the server; a fresh REST load is required for each source-delete boundary. */
