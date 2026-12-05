@@ -75,6 +75,7 @@
 
 	function toggle(choice: string) {
 		if (inactive) return;
+		if (options.find((o) => o.value === choice)?.disabled) return;
 		if (!value.includes(choice) && full) {
 			text = '';
 			return;
@@ -222,8 +223,11 @@
 			aria-label={t('tag.toggle', { label })}
 			onmousedown={(event) => event.preventDefault()}
 			onclick={() => {
-				if (open) open = false;
-				else {
+				if (open) {
+					open = false;
+					text = '';
+					active = -1;
+				} else {
 					input?.focus();
 					show();
 				}

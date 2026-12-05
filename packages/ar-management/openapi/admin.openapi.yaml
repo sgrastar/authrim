@@ -59183,6 +59183,7 @@ components:
           enum:
             - success
             - failure
+            - error
         severity:
           type: string
           enum:
