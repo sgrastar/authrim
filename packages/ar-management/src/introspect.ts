@@ -862,14 +862,20 @@ export async function introspectHandler(c: Context<{ Bindings: Env }>) {
         ? accountStateUnavailableResponse(c)
         : c.json<IntrospectionResponse>({ active: false });
     }
-    const refreshTokenData = await getRefreshToken(
-      c.env,
-      refreshAccount.userId,
-      rtv,
-      tokenClientId!,
-      jti,
-      tenantId
-    );
+    let refreshTokenData: Awaited<ReturnType<typeof getRefreshToken>>;
+    try {
+      refreshTokenData = await getRefreshToken(
+        c.env,
+        refreshAccount.userId,
+        rtv,
+        tokenClientId!,
+        jti,
+        tenantId
+      );
+    } catch {
+      // An unreadable family is not "inactive": refuse so the caller retries
+      return accountStateUnavailableResponse(c);
+    }
     if (!refreshTokenData) {
       return c.json<IntrospectionResponse>({
         active: false,

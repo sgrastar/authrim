@@ -184,6 +184,14 @@ describe('refresh_token grant: verification and family state', () => {
       expectNotRotated();
     });
 
+    it('answers 503, not invalid_grant, when the rotator cannot be read', async () => {
+      mocks.getRefreshToken.mockRejectedValue(new Error('rotator down'));
+      const result = await refresh(env, presented);
+      expect(result.status).toBe(503);
+      expect(result.body).toMatchObject({ error: 'temporarily_unavailable' });
+      expectNotRotated();
+    });
+
     it('refuses a family begun without a pushed, signed request at FAL3', async () => {
       mocks.settings.assurance = FAL3_SETTINGS;
       const result = await refresh(env, presented);

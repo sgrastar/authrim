@@ -284,14 +284,14 @@ describe('getRefreshToken', () => {
     }
   });
 
-  it('logs and returns null when validation throws', async () => {
+  it('logs and rethrows when validation throws, so a read failure is not read as an invalid token', async () => {
     const failure = new Error('rpc down');
     const { env } = makeEnv({
       validateRpc: async () => {
         throw failure;
       },
     });
-    expect(await getRefreshToken(env, 'u', 1, 'c1', 'rt_a', 't')).toBeNull();
+    await expect(getRefreshToken(env, 'u', 1, 'c1', 'rt_a', 't')).rejects.toBe(failure);
     expect(h.logs.error).toEqual([['Failed to get refresh token', {}, failure]]);
   });
 });
