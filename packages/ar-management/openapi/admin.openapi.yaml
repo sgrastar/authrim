@@ -2625,6 +2625,28 @@ paths:
               $ref: '#/components/headers/LogPendingDeliveries'
             X-Authrim-Log-Complete:
               $ref: '#/components/headers/LogComplete'
+            X-Authrim-Log-Read-Rounds:
+              $ref: '#/components/headers/LogReadRounds'
+            X-Authrim-Log-Read-Requests:
+              $ref: '#/components/headers/LogReadRequests'
+            X-Authrim-Log-Read-Bytes:
+              $ref: '#/components/headers/LogReadBytes'
+            X-Authrim-Log-Read-Files-Total:
+              $ref: '#/components/headers/LogReadFilesTotal'
+            X-Authrim-Log-Read-Files-Read:
+              $ref: '#/components/headers/LogReadFilesRead'
+            X-Authrim-Log-Read-Files-Skipped:
+              $ref: '#/components/headers/LogReadFilesSkipped'
+            X-Authrim-Log-Read-Files-Dictionary-Skipped:
+              $ref: '#/components/headers/LogReadFilesDictionarySkipped'
+            X-Authrim-Log-Read-Dictionary-Fallbacks:
+              $ref: '#/components/headers/LogReadDictionaryFallbacks'
+            X-Authrim-Log-Read-Summary-Cache-Hits:
+              $ref: '#/components/headers/LogReadSummaryCacheHits'
+            X-Authrim-Log-Read-Summary-Lane-Ms:
+              $ref: '#/components/headers/LogReadSummaryLaneMs'
+            X-Authrim-Log-Read-Dictionary-Lane-Ms:
+              $ref: '#/components/headers/LogReadDictionaryLaneMs'
           description: Audit events from the current authorized Iceberg view and scheduled staging.
           content:
             application/json:
@@ -29986,7 +30008,7 @@ paths:
         an empty success.
       responses:
         '200':
-          $ref: '#/components/responses/AdminAuditLogList'
+          $ref: '#/components/responses/AdminAuditLogUserList'
         '401':
           $ref: '#/components/responses/Error'
         '403':
@@ -43254,6 +43276,61 @@ components:
       description: True only for a complete bounded snapshot query. Pipeline responses remain false; incomplete reads return 503.
       schema:
         type: boolean
+    LogReadRounds:
+      description: "Archive reads this response needed. Present only when the page was read newest first from the archive; a non-negative integer."
+      schema:
+        type: integer
+        minimum: 0
+    LogReadRequests:
+      description: "Object-store requests the archive read budget admitted, taken at the end of each archive read and summed. Present only when the page was read newest first from the archive; a non-negative integer."
+      schema:
+        type: integer
+        minimum: 0
+    LogReadBytes:
+      description: "Bytes the archive reads reserved, counted the same way as Requests. Present only when the page was read newest first from the archive; a non-negative integer."
+      schema:
+        type: integer
+        minimum: 0
+    LogReadFilesTotal:
+      description: "Candidate data files. Present only when the page was read newest first from the archive; a non-negative integer."
+      schema:
+        type: integer
+        minimum: 0
+    LogReadFilesRead:
+      description: "Data files read for their rows (files a dictionary check excluded are not counted); summed over the archive reads of the page. Present only when the page was read newest first from the archive; a non-negative integer."
+      schema:
+        type: integer
+        minimum: 0
+    LogReadFilesSkipped:
+      description: "Data files proven to add nothing. Present only when the page was read newest first from the archive; a non-negative integer."
+      schema:
+        type: integer
+        minimum: 0
+    LogReadFilesDictionarySkipped:
+      description: "Of those, files excluded by a dictionary check. Present only when the page was read newest first from the archive; a non-negative integer."
+      schema:
+        type: integer
+        minimum: 0
+    LogReadDictionaryFallbacks:
+      description: "Dictionary checks that failed or timed out without an answer (the file was then read or skipped by another proof). Present only when the page was read newest first from the archive; a non-negative integer."
+      schema:
+        type: integer
+        minimum: 0
+    LogReadSummaryCacheHits:
+      description: "Cached file summaries used. Present only when the page was read newest first from the archive; a non-negative integer."
+      schema:
+        type: integer
+        minimum: 0
+    LogReadSummaryLaneMs:
+      description: "Milliseconds of the summary allowance used (parallel waits add up; a lane that timed out counts its whole allowance). Present only when the page was read newest first from the archive; a non-negative integer."
+      schema:
+        type: integer
+        minimum: 0
+    LogReadDictionaryLaneMs:
+      description: "Milliseconds of the dictionary-check allowance used (parallel waits add up; a lane that timed out counts its whole allowance). Present only when the page was read newest first from the archive; a non-negative integer."
+      schema:
+        type: integer
+        minimum: 0
   securitySchemes:
     replicationExportCredential:
       type: http
@@ -48011,6 +48088,62 @@ components:
           $ref: '#/components/headers/LogPendingDeliveries'
         X-Authrim-Log-Complete:
           $ref: '#/components/headers/LogComplete'
+        X-Authrim-Log-Read-Rounds:
+          $ref: '#/components/headers/LogReadRounds'
+        X-Authrim-Log-Read-Requests:
+          $ref: '#/components/headers/LogReadRequests'
+        X-Authrim-Log-Read-Bytes:
+          $ref: '#/components/headers/LogReadBytes'
+        X-Authrim-Log-Read-Files-Total:
+          $ref: '#/components/headers/LogReadFilesTotal'
+        X-Authrim-Log-Read-Files-Read:
+          $ref: '#/components/headers/LogReadFilesRead'
+        X-Authrim-Log-Read-Files-Skipped:
+          $ref: '#/components/headers/LogReadFilesSkipped'
+        X-Authrim-Log-Read-Files-Dictionary-Skipped:
+          $ref: '#/components/headers/LogReadFilesDictionarySkipped'
+        X-Authrim-Log-Read-Dictionary-Fallbacks:
+          $ref: '#/components/headers/LogReadDictionaryFallbacks'
+        X-Authrim-Log-Read-Summary-Cache-Hits:
+          $ref: '#/components/headers/LogReadSummaryCacheHits'
+        X-Authrim-Log-Read-Summary-Lane-Ms:
+          $ref: '#/components/headers/LogReadSummaryLaneMs'
+        X-Authrim-Log-Read-Dictionary-Lane-Ms:
+          $ref: '#/components/headers/LogReadDictionaryLaneMs'
+      description: Successful JSON response.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/AdminAuditLogListResponse'
+          example:
+            items:
+              - id: audit_123
+                tenant_id: tenant_123
+                admin_user_id: admin_123
+                admin_email: admin@example.com
+                action: admin_policy.create
+                resource_type: admin_policy
+                resource_id: policy_123
+                result: success
+                severity: info
+                metadata: {}
+                created_at: 1770000000000
+                admin_user_name: Admin User
+                actor_type: admin_user
+                actor_id: admin_123
+                actor_display_name: Admin User
+            total: 1
+            page: 1
+            limit: 50
+            totalPages: 1
+    AdminAuditLogUserList:
+      headers:
+        X-Authrim-Log-Consistency:
+          $ref: '#/components/headers/LogConsistency'
+        X-Authrim-Log-Pending-Deliveries:
+          $ref: '#/components/headers/LogPendingDeliveries'
+        X-Authrim-Log-Complete:
+          $ref: '#/components/headers/LogComplete'
       description: Successful JSON response.
       content:
         application/json:
@@ -48647,6 +48780,28 @@ components:
           $ref: '#/components/headers/LogPendingDeliveries'
         X-Authrim-Log-Complete:
           $ref: '#/components/headers/LogComplete'
+        X-Authrim-Log-Read-Rounds:
+          $ref: '#/components/headers/LogReadRounds'
+        X-Authrim-Log-Read-Requests:
+          $ref: '#/components/headers/LogReadRequests'
+        X-Authrim-Log-Read-Bytes:
+          $ref: '#/components/headers/LogReadBytes'
+        X-Authrim-Log-Read-Files-Total:
+          $ref: '#/components/headers/LogReadFilesTotal'
+        X-Authrim-Log-Read-Files-Read:
+          $ref: '#/components/headers/LogReadFilesRead'
+        X-Authrim-Log-Read-Files-Skipped:
+          $ref: '#/components/headers/LogReadFilesSkipped'
+        X-Authrim-Log-Read-Files-Dictionary-Skipped:
+          $ref: '#/components/headers/LogReadFilesDictionarySkipped'
+        X-Authrim-Log-Read-Dictionary-Fallbacks:
+          $ref: '#/components/headers/LogReadDictionaryFallbacks'
+        X-Authrim-Log-Read-Summary-Cache-Hits:
+          $ref: '#/components/headers/LogReadSummaryCacheHits'
+        X-Authrim-Log-Read-Summary-Lane-Ms:
+          $ref: '#/components/headers/LogReadSummaryLaneMs'
+        X-Authrim-Log-Read-Dictionary-Lane-Ms:
+          $ref: '#/components/headers/LogReadDictionaryLaneMs'
       description: System log list response.
       content:
         application/json:

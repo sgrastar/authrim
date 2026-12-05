@@ -8,6 +8,7 @@ import {
   type LogArchiveEquals,
   type LogArchiveRecord,
   type IcebergLoadedTable,
+  type NewestFirstReadMeter,
 } from '@authrim/ar-lib-logging/iceberg';
 import type { LogArchiveQueryPort } from './log-archive-query-port';
 import { createLogIcebergFileSummaryStore } from './log-iceberg-file-summaries';
@@ -149,6 +150,11 @@ export interface LogIcebergNewestFirstResult {
   pendingDeliveries: number;
   filesRead: number;
   filesTotal: number;
+  /** Numbers describing how the archive was read (see NewestFirstReadMeter). */
+  filesSkipped: number;
+  filesDictionarySkipped: number;
+  dictionaryFallbacks: number;
+  meter: NewestFirstReadMeter;
 }
 interface ReadWatermark {
   table_uuid: string;
@@ -511,6 +517,10 @@ export function createLogIcebergReadPort(
         pendingDeliveries: await deliveryStatus(input),
         filesRead: page.filesRead,
         filesTotal: page.filesTotal,
+        filesSkipped: page.filesSkipped,
+        filesDictionarySkipped: page.filesDictionarySkipped,
+        dictionaryFallbacks: page.dictionaryFallbacks,
+        meter: page.meter,
       };
     },
     /** Endpoint must verify its additional before/after/reason permission first. */
