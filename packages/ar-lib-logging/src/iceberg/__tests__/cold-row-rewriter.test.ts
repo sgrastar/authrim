@@ -178,7 +178,7 @@ describe('ColdRowRewriter', () => {
       subjectId: SUBJECT,
     } as const;
     const { files, snapshotId } = await f.rewriter.list();
-    expect(await f.rewriter.count(files[0]!, rule)).toBe(1);
+    expect(await f.rewriter.count(files[0], rule)).toBe(1);
     await f.rewriter.rewrite({
       rule,
       bucket: f.bucket,
