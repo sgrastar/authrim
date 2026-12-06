@@ -262,6 +262,10 @@
             {
               "path": "033_log_archive_cold_sweeps.sql",
               "checksum": "0d2243ae6dc21f6868e0ed44f0392e183e8db3edd26c2e21dc303386380eb39e"
+            },
+            {
+              "path": "034_log_archive_cold_sweeps_reclaim.sql",
+              "checksum": "d1e71d3e02c20873b10f4bcfeca9be48fc6ea459f6cd51ab231582fb5020e437"
             }
           ]
         },
@@ -681,6 +685,10 @@
         {
           "path": "033_log_archive_cold_sweeps.sql",
           "checksum": "0d2243ae6dc21f6868e0ed44f0392e183e8db3edd26c2e21dc303386380eb39e"
+        },
+        {
+          "path": "034_log_archive_cold_sweeps_reclaim.sql",
+          "checksum": "d1e71d3e02c20873b10f4bcfeca9be48fc6ea459f6cd51ab231582fb5020e437"
         }
       ]
     },
