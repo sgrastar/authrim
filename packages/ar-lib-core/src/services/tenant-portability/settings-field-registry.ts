@@ -534,6 +534,7 @@ const REVIEWED_FIELDS: readonly [string, TenantSettingValueType, TenantSettingHa
       'value',
       `
     log-storage.archive_query_engine
+    log-storage.archive_cold_read
   `,
     ],
     [

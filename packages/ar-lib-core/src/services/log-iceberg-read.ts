@@ -15,8 +15,22 @@ import {
   type LogArchiveRecord,
   type IcebergLoadedTable,
   type NewestFirstReadMeter,
+  type OpenedColdArchive,
+  ColdSnapshotUnavailableError,
 } from '@authrim/ar-lib-logging/iceberg';
 import type { LogArchiveQueryPort } from './log-archive-query-port';
+import {
+  WINDOW_END,
+  archiveColdReadSetting,
+  createColdReadSource,
+  encodeCompositePin,
+  loadCompleteRuns,
+  parseCompositePin,
+  planSegments,
+  runsVersion,
+  windowBounds,
+  type ColdReadSource,
+} from './log-iceberg-cold-read';
 import { createLogIcebergFileSummaryStore } from './log-iceberg-file-summaries';
 import { ensureDatabaseAdapter } from '../db';
 import {
@@ -24,6 +38,7 @@ import {
   type EffectiveSettingsEnv,
 } from './effective-settings';
 import type { DatabaseAdapter } from '../db/adapter';
+import type { Env } from '../types/env';
 import {
   assertLogIcebergActivated,
   assertLogIcebergRemoteConfig,
@@ -231,6 +246,8 @@ interface ReadPorts {
   fileSummaries?: FileSummaryStore;
   /** When set, archive rows come from R2 SQL (always the current snapshot) instead of data files. */
   sql?: Pick<R2SqlClient, 'query'>;
+  /** The cold table; days the cold transfer completed are read from it instead of the hot table. */
+  cold?: ColdReadSource;
 }
 
 function validateScope(input: LogIcebergReadScope): number {
@@ -308,7 +325,70 @@ export function createLogIcebergReadPort(
     assertLogIcebergWatermarkLineage(table, watermark);
     return { table, watermark };
   }
-  async function records(input: LogIcebergReadScope, eventId?: string) {
+  function markerTables(cold: ColdReadSource) {
+    assertLogIcebergRemoteConfig(config);
+    return { hotTableUuid: config.tableUuid, coldTableUuid: cold.tableUuid };
+  }
+  /**
+   * The window read, cut by day: completed days come from the cold table, the rest from the hot
+   * one (`readHot` takes an exclusive end). An event-id lookup tries the hot table over the whole
+   * window first, then the cold days.
+   */
+  async function readWindowSegments(
+    input: LogIcebergReadScope,
+    eventId: string | undefined,
+    tenantKey: string,
+    detailLookup: boolean,
+    readHot: (
+      fromMs: number | undefined,
+      toExclusive: number
+    ) => Promise<{ records: LogArchiveRecord[] }>
+  ): Promise<{ records: LogArchiveRecord[] }> {
+    const { lo, hi } = windowBounds(input.fromMs, input.toMs);
+    if (!ports.cold) return readHot(input.fromMs, hi);
+    const runs = await loadCompleteRuns(ports.admin, markerTables(ports.cold), lo, hi);
+    if (runs.length === 0) return readHot(input.fromMs, hi);
+    // A detail lookup does not know the day: hot first, then the completed days. Any other read
+    // (an event-id filter included) keeps the day exclusive, so it never shows what a listing hides.
+    if (eventId && detailLookup) {
+      const hot = await readHot(input.fromMs, hi);
+      if (hot.records.length > 0) return hot;
+    }
+    const records: LogArchiveRecord[] = [];
+    let cold: OpenedColdArchive | undefined;
+    // One budget for the whole read: every cold segment draws from what is left.
+    const left = {
+      maxFiles: LOG_ARCHIVE_READ_LIMITS.maxFiles,
+      maxBytes: LOG_ARCHIVE_READ_LIMITS.maxBytes,
+      deadline: Date.now() + LOG_ARCHIVE_READ_LIMITS.deadlineMs,
+    };
+    for (const segment of planSegments(lo, hi, runs)) {
+      if (segment.kind === 'hot') {
+        if (eventId && detailLookup) continue;
+        records.push(
+          ...(await readHot(segment.from === lo ? input.fromMs : segment.from, segment.to)).records
+        );
+        continue;
+      }
+      cold ??= await ports.cold.open();
+      const page = await cold.readSegment({
+        tenantKey,
+        sourceDataset: input.sourceDataset,
+        fromMs: segment.from,
+        toMs: segment.to,
+        limit: LOG_ARCHIVE_READ_LIMITS.maxRows + 1,
+        ...(rowFilters(env, input) ? { equals: input.equals } : {}),
+        ...(eventId ? { eventId } : {}),
+        budget: { ...left },
+      });
+      left.maxFiles -= page.filesRead;
+      left.maxBytes -= page.bytesRead;
+      if (page.hasMore) throw new Error('log_iceberg_read_budget_exceeded');
+      records.push(...page.records.filter((record) => !eventId || record.event_id === eventId));
+    }
+    return { records };
+  }
+  async function records(input: LogIcebergReadScope, eventId?: string, detailLookup = false) {
     const now = validateScope(input);
     const tenantKey = await ports.tenantKey(input.tenantId);
     // Never reverse these reads: a source can disappear while parts are read.
@@ -359,36 +439,35 @@ export function createLogIcebergReadPort(
             maxRows: LOG_ARCHIVE_READ_LIMITS.maxRows,
           }),
         }
-      : await readSnapshotRecords({
-          table,
-          ...(ports.readConcurrency === undefined ? {} : { concurrency: ports.readConcurrency }),
-          store: ports.store(table),
-          tenantKey,
-          sourceDatasets: [input.sourceDataset],
-          nowMs: now,
-          eventAtFrom: input.fromMs,
-          eventAtTo:
-            input.toMs === undefined || input.toMs === Number.MAX_SAFE_INTEGER
-              ? undefined
-              : input.toMs + 1,
-          ...(eventId ? { eventIds: [eventId] } : {}),
-          ...(rowFilters(env, input) ? { equals: input.equals } : {}),
-          ...logIcebergWindowPruning(
-            config.mode,
-            input.fromMs,
-            resolveLogIcebergReadWindowMargin(env.AUTHRIM_LOG_ARCHIVE_READ_WINDOW_MARGIN_MS),
-            eventId,
-            input.sourceDataset
-          ),
-          ...(watermark
-            ? {
-                watermark: {
-                  tableUuid: watermark.table_uuid,
-                  minimumSequenceNumber: watermark.minimum_sequence_number,
-                },
-              }
-            : {}),
-        });
+      : await readWindowSegments(input, eventId, tenantKey, detailLookup, async (fromMs, toMs) =>
+          readSnapshotRecords({
+            table,
+            ...(ports.readConcurrency === undefined ? {} : { concurrency: ports.readConcurrency }),
+            store: ports.store(table),
+            tenantKey,
+            sourceDatasets: [input.sourceDataset],
+            nowMs: now,
+            eventAtFrom: fromMs,
+            eventAtTo: toMs >= WINDOW_END ? undefined : toMs,
+            ...(eventId ? { eventIds: [eventId] } : {}),
+            ...(rowFilters(env, input) ? { equals: input.equals } : {}),
+            ...logIcebergWindowPruning(
+              config.mode,
+              fromMs,
+              resolveLogIcebergReadWindowMargin(env.AUTHRIM_LOG_ARCHIVE_READ_WINDOW_MARGIN_MS),
+              eventId,
+              input.sourceDataset
+            ),
+            ...(watermark
+              ? {
+                  watermark: {
+                    tableUuid: watermark.table_uuid,
+                    minimumSequenceNumber: watermark.minimum_sequence_number,
+                  },
+                }
+              : {}),
+          })
+        );
     const eligible = await filterPublishedCoreLogRecords(
       ports.admin,
       input.tenantId,
@@ -477,7 +556,15 @@ export function createLogIcebergReadPort(
       const now = validateScope(input);
       // Key configuration is validated first, as every read does, although no row is decrypted.
       createLogIcebergKeyResolver(env);
-      if (config.localStagingOnly || ports.sql) {
+      // A window that holds completed days is read from two tables: it is counted from the rows.
+      const bounds = windowBounds(input.fromMs, input.toMs);
+      const readsCold =
+        ports.cold !== undefined &&
+        !config.localStagingOnly &&
+        !ports.sql &&
+        (await loadCompleteRuns(ports.admin, markerTables(ports.cold), bounds.lo, bounds.hi))
+          .length > 0;
+      if (config.localStagingOnly || ports.sql || readsCold) {
         const result = await records(input, input.eventId);
         return {
           count: Math.min(result.all.length, LOG_ICEBERG_COUNT_MAX_ROWS),
@@ -624,6 +711,13 @@ export function createLogIcebergReadPort(
       const resolveKeys = createLogIcebergKeyResolver(env);
       const tenantKey = await ports.tenantKey(input.tenantId);
       const { table, watermark } = await loadArchiveTable();
+      // A composite cursor (hot and cold snapshots and the completed days it was cut by) belongs
+      // to a deployment that reads both tables; any other deployment cannot honour it.
+      const pin = parseCompositePin(input.snapshotId);
+      if (pin && !ports.cold) throw new LogIcebergSnapshotExpiredError();
+      if (ports.cold && !ports.sql && input.snapshotId !== undefined && !pin)
+        throw new LogIcebergSnapshotExpiredError();
+      const hotSnapshotId = ports.cold && pin ? (pin.hot ?? undefined) : input.snapshotId;
       // R2 SQL cannot read a named snapshot: it always reads the latest, and pages are cut by an
       // exact (event_at, event_id) position, so a cursor's snapshot never expires on that engine.
       // A cursor from the current engine names a real snapshot this engine cannot honour.
@@ -635,14 +729,14 @@ export function createLogIcebergReadPort(
         throw new LogIcebergSnapshotExpiredError();
       if (
         !ports.sql &&
-        input.snapshotId !== undefined &&
-        !table.metadata.snapshots?.some((item) => String(item['snapshot-id']) === input.snapshotId)
+        hotSnapshotId !== undefined &&
+        !table.metadata.snapshots?.some((item) => String(item['snapshot-id']) === hotSnapshotId)
       )
         throw new LogIcebergSnapshotExpiredError();
       // The watermark proof must hold for the snapshot actually read, not only the current one.
-      if (!ports.sql && input.snapshotId !== undefined) {
+      if (!ports.sql && hotSnapshotId !== undefined) {
         try {
-          assertLogIcebergWatermarkLineage(table, watermark, input.snapshotId);
+          assertLogIcebergWatermarkLineage(table, watermark, hotSnapshotId);
         } catch {
           // Maintenance moved the watermark past this snapshot: the cursor is no longer usable.
           throw new LogIcebergSnapshotExpiredError();
@@ -657,6 +751,160 @@ export function createLogIcebergReadPort(
           if (error instanceof R2SqlOrderUnsupportedError) throw new LogIcebergOrderMismatchError();
           throw error;
         }
+      };
+      const readHot = (range: {
+        fromMs: number | undefined;
+        toExclusive: number;
+        after: { at: number; id: string } | undefined;
+        limit: number;
+        snapshotId: string | undefined;
+      }) =>
+        readSnapshotNewestFirst({
+          table,
+          store: ports.store(table),
+          tenantKey,
+          sourceDataset: input.sourceDataset,
+          nowMs: now,
+          limit: range.limit,
+          skewMs: margin as number,
+          eventAtFrom: range.fromMs,
+          eventAtTo: range.toExclusive >= WINDOW_END ? undefined : range.toExclusive,
+          ...(rowFilters(env, input) ? { equals: input.equals } : {}),
+          ...(rowFilters(env, input) && env.AUTHRIM_LOG_ARCHIVE_DICTIONARY_SKIP !== 'off'
+            ? { dictionarySkip: true }
+            : {}),
+          ...(range.after ? { after: range.after } : {}),
+          ...(ports.fileSummaries && env.AUTHRIM_LOG_ARCHIVE_FILE_SUMMARIES !== 'off'
+            ? { fileSummaries: ports.fileSummaries }
+            : {}),
+          ...(range.snapshotId === undefined ? {} : { snapshotId: range.snapshotId }),
+          ...(ports.readConcurrency === undefined ? {} : { concurrency: ports.readConcurrency }),
+          ...(watermark
+            ? {
+                watermark: {
+                  tableUuid: watermark.table_uuid,
+                  minimumSequenceNumber: watermark.minimum_sequence_number,
+                },
+              }
+            : {}),
+        });
+      /**
+       * Hot and cold pages joined: the window is cut by completed day, the newest part is read
+       * first and the next part only while the page is short. The pins of both tables ride in the
+       * cursor, together with a digest of the completed days it was cut by.
+       */
+      const compositePage = async () => {
+        const source = ports.cold as ColdReadSource;
+        const { lo, hi } = windowBounds(input.fromMs, input.toMs);
+        const runs = await loadCompleteRuns(ports.admin, markerTables(source), lo, hi);
+        const version = runsVersion(runs, lo, hi);
+        // A day was completed (or its marker changed) since the first page: the cut moved.
+        if (pin && pin.version !== version) throw new LogIcebergSnapshotExpiredError();
+        let hotPin = pin?.hot ?? null;
+        let coldPin = pin?.cold ?? null;
+        let cold: OpenedColdArchive | undefined;
+        // The first page pins both tables, also the one it does not read yet, so every later page
+        // of the listing sees the same two snapshots (a re-copy in between stays invisible).
+        const current = table.metadata['current-snapshot-id'];
+        if (hotPin === null && current !== undefined && current !== null && Number(current) >= 0)
+          hotPin = String(current);
+        if (coldPin === null && runs.length > 0) {
+          try {
+            cold = await source.open();
+          } catch (error) {
+            if (error instanceof ColdSnapshotUnavailableError)
+              throw new LogIcebergSnapshotExpiredError();
+            throw error;
+          }
+          // An empty table is pinned as snapshot 0: rows copied later end the listing with a 410.
+          coldPin = cold.snapshotId ?? '0';
+        }
+        const records: LogArchiveRecord[] = [];
+        const total = {
+          filesTotal: 0,
+          filesRead: 0,
+          filesSkipped: 0,
+          filesDictionarySkipped: 0,
+          dictionaryFallbacks: 0,
+          meter: {
+            requests: 0,
+            bytes: 0,
+            summaryCacheHits: 0,
+            summaryLaneMs: 0,
+            dictionaryLaneMs: 0,
+          },
+        };
+        const left = {
+          maxFiles: LOG_ARCHIVE_READ_LIMITS.maxFiles,
+          maxBytes: LOG_ARCHIVE_READ_LIMITS.maxBytes,
+          deadline: Date.now() + LOG_ARCHIVE_READ_LIMITS.deadlineMs,
+        };
+        let hasMore = false;
+        // Rows can only be older than the cursor's position: later parts are skipped outright.
+        const segments = planSegments(lo, hi, runs).filter(
+          (segment) => !input.after || segment.from <= input.after.at
+        );
+        for (let index = 0; index < segments.length; index++) {
+          const segment = segments[index];
+          const wanted = input.limit - records.length;
+          let more: boolean;
+          if (segment.kind === 'hot') {
+            const hot = await readHot({
+              fromMs: segment.from === lo ? input.fromMs : segment.from,
+              toExclusive: segment.to,
+              after: input.after,
+              limit: wanted,
+              snapshotId: hotPin ?? undefined,
+            });
+            hotPin = hot.snapshotId ?? hotPin;
+            records.push(...hot.records);
+            total.filesTotal += hot.filesTotal;
+            total.filesRead += hot.filesRead;
+            total.filesSkipped += hot.filesSkipped;
+            total.filesDictionarySkipped += hot.filesDictionarySkipped;
+            total.dictionaryFallbacks += hot.dictionaryFallbacks;
+            for (const key of Object.keys(total.meter) as (keyof NewestFirstReadMeter)[])
+              total.meter[key] += hot.meter[key];
+            more = hot.hasMore;
+          } else {
+            try {
+              cold ??= await source.open(coldPin ?? undefined);
+            } catch (error) {
+              if (error instanceof ColdSnapshotUnavailableError)
+                throw new LogIcebergSnapshotExpiredError();
+              throw error;
+            }
+            coldPin = cold.snapshotId ?? coldPin ?? '0';
+            const page = await cold.readSegment({
+              tenantKey,
+              sourceDataset: input.sourceDataset,
+              fromMs: segment.from,
+              toMs: segment.to,
+              ...(input.after ? { after: input.after } : {}),
+              limit: wanted,
+              ...(rowFilters(env, input) ? { equals: input.equals } : {}),
+              budget: { ...left },
+            });
+            left.maxFiles -= page.filesRead;
+            left.maxBytes -= page.bytesRead;
+            records.push(...page.records);
+            total.filesTotal += page.filesRead;
+            total.filesRead += page.filesRead;
+            total.meter.requests += page.filesRead;
+            total.meter.bytes += page.bytesRead;
+            more = page.hasMore;
+          }
+          if (more || (records.length >= input.limit && index + 1 < segments.length)) {
+            hasMore = true;
+            break;
+          }
+        }
+        return {
+          records,
+          hasMore,
+          snapshotId: encodeCompositePin({ hot: hotPin, cold: coldPin, version }),
+          ...total,
+        };
       };
       const page = ports.sql
         ? {
@@ -692,38 +940,15 @@ export function createLogIcebergReadPort(
               dictionaryLaneMs: 0,
             },
           }
-        : await readSnapshotNewestFirst({
-            table,
-            store: ports.store(table),
-            tenantKey,
-            sourceDataset: input.sourceDataset,
-            nowMs: now,
-            limit: input.limit,
-            skewMs: margin as number,
-            eventAtFrom: input.fromMs,
-            eventAtTo:
-              input.toMs === undefined || input.toMs === Number.MAX_SAFE_INTEGER
-                ? undefined
-                : input.toMs + 1,
-            ...(rowFilters(env, input) ? { equals: input.equals } : {}),
-            ...(rowFilters(env, input) && env.AUTHRIM_LOG_ARCHIVE_DICTIONARY_SKIP !== 'off'
-              ? { dictionarySkip: true }
-              : {}),
-            ...(input.after ? { after: input.after } : {}),
-            ...(ports.fileSummaries && env.AUTHRIM_LOG_ARCHIVE_FILE_SUMMARIES !== 'off'
-              ? { fileSummaries: ports.fileSummaries }
-              : {}),
-            ...(input.snapshotId === undefined ? {} : { snapshotId: input.snapshotId }),
-            ...(ports.readConcurrency === undefined ? {} : { concurrency: ports.readConcurrency }),
-            ...(watermark
-              ? {
-                  watermark: {
-                    tableUuid: watermark.table_uuid,
-                    minimumSequenceNumber: watermark.minimum_sequence_number,
-                  },
-                }
-              : {}),
-          });
+        : ports.cold
+          ? await compositePage()
+          : await readHot({
+              fromMs: input.fromMs,
+              toExclusive: windowBounds(input.fromMs, input.toMs).hi,
+              after: input.after,
+              limit: input.limit,
+              snapshotId: input.snapshotId,
+            });
       const eligible = await filterPublishedCoreLogRecords(
         ports.admin,
         input.tenantId,
@@ -762,7 +987,7 @@ export function createLogIcebergReadPort(
       const resolveKeys = createLogIcebergKeyResolver(env);
       if (!input.eventId || input.eventId.length > 256)
         throw new Error('log_iceberg_detail_scope_invalid');
-      const result = await records(input, input.eventId);
+      const result = await records(input, input.eventId, true);
       if (result.all.length === 0) return null;
       const record = result.all[0];
       const body = await decryptLogIcebergRecord(
@@ -836,6 +1061,21 @@ export async function archiveSqlClient(
   });
 }
 
+/**
+ * The cold table joins the reads only on the current engine in the Pipelines mode, with cold
+ * reading switched on and a cold table configured. r2_sql keeps reading the hot table alone.
+ */
+async function coldReadPort(
+  env: LogIcebergReadEnv,
+  config: LogIcebergConfig
+): Promise<{ cold?: ColdReadSource }> {
+  if (config.localStagingOnly || config.mode !== 'pipeline') return {};
+  if ((await archiveColdReadSetting(env)) !== 'on') return {};
+  if ((await archiveQueryEngine(env)) !== 'current') return {};
+  const cold = createColdReadSource(env as unknown as Env);
+  return cold ? { cold } : {};
+}
+
 async function productionPort(env: LogIcebergReadEnv): Promise<LogArchiveQueryPort> {
   const config = resolveLogIcebergConfig(env);
   assertLogIcebergActivated(config);
@@ -848,6 +1088,7 @@ async function productionPort(env: LogIcebergReadEnv): Promise<LogArchiveQueryPo
     admin: ensureDatabaseAdapter(env.DB_ADMIN, 'log-iceberg-read'),
     readConcurrency: await archiveReadConcurrency(env),
     ...(await archiveSqlClient(env, config).then((sql) => (sql ? { sql } : {}))),
+    ...(await coldReadPort(env, config)),
     ...(env.AUTHRIM_CONFIG && env.LOG_ARCHIVE_CONTENT_HMAC_KEY
       ? {
           fileSummaries: createLogIcebergFileSummaryStore(

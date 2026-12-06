@@ -21,6 +21,7 @@ export * from './cold-writer.js';
 export * from './cold-planner.js';
 export * from './cold-compactor.js';
 export * from './cold-keys.js';
+export * from './cold-reader.js';
 export * from './cold-row-rewriter.js';
 export * from './cold-transfer.js';
 export * from './hot-manifest-rewrite.js';

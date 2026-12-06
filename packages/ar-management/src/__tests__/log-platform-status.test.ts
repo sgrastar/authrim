@@ -195,6 +195,7 @@ describe('buildLogPlatformStatus', () => {
       selected: 'current',
       source: 'default',
       r2_sql_token_bound: false,
+      cold_read: { selected: 'off', active: false, inactive_reason: null },
     });
 
     const secret = 'r2-sql-secret-value';
@@ -213,8 +214,41 @@ describe('buildLogPlatformStatus', () => {
       selected: 'r2_sql',
       source: 'env',
       r2_sql_token_bound: true,
+      cold_read: { selected: 'off', active: false, inactive_reason: null },
     });
     expect(JSON.stringify(bound)).not.toContain(secret);
+  });
+
+  it('says why a selected cold read does nothing', async () => {
+    const onR2Sql = await buildLogPlatformStatus(
+      input({
+        platform: true,
+        tenantId: null,
+        env: {
+          ...(input({}).env as object),
+          AUTHRIM_LOG_ARCHIVE_COLD_READ: 'on',
+          AUTHRIM_LOG_ARCHIVE_QUERY_ENGINE: 'r2_sql',
+          LOG_ARCHIVE_R2_SQL_READ_TOKEN: 'x',
+        } as any,
+      })
+    );
+    expect(onR2Sql.archive.query_engine?.cold_read).toEqual({
+      selected: 'on',
+      active: false,
+      inactive_reason: 'cold_read_inactive_engine',
+    });
+    const unconfigured = await buildLogPlatformStatus(
+      input({
+        platform: true,
+        tenantId: null,
+        env: { ...(input({}).env as object), AUTHRIM_LOG_ARCHIVE_COLD_READ: 'on' } as any,
+      })
+    );
+    expect(unconfigured.archive.query_engine?.cold_read).toMatchObject({
+      selected: 'on',
+      active: false,
+      inactive_reason: 'cold_not_configured',
+    });
   });
 
   it('still reports the query engine of an unconfigured archive to a platform caller', async () => {
@@ -226,6 +260,7 @@ describe('buildLogPlatformStatus', () => {
       selected: 'current',
       source: 'default',
       r2_sql_token_bound: false,
+      cold_read: { selected: 'off', active: false, inactive_reason: null },
     });
   });
 

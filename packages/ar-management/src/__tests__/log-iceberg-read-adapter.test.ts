@@ -730,6 +730,22 @@ describe('newest-first listing pages', () => {
     );
   });
 
+  it('accepts a composite pin of the hot and cold snapshots, and nothing like it', () => {
+    const pin = (snapshotId: string) =>
+      make(cursorText({ v: 2, scope: 'scope', at: 3000, id: 'c', snapshotId }));
+    expect(() => pin('c1.7.55.1a2b')).not.toThrow();
+    expect(() => pin('c1.-.-.zz')).not.toThrow();
+    for (const bad of [
+      'c1.7.55',
+      'c1.7.55.',
+      'c1.x.55.zz',
+      'c2.7.55.zz',
+      'c1.7.55.ZZ',
+      'c1.7.55.123456789',
+    ])
+      expect(() => pin(bad)).toThrow(LogQueryInvalidRequestError);
+  });
+
   it('rejects a malformed snapshot pin', () => {
     expect(() =>
       make(cursorText({ v: 2, scope: 'scope', at: 3000, id: 'c', snapshotId: '../x' }))
