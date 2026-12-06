@@ -1,4 +1,5 @@
 import { ensureDatabaseAdapter, type DatabaseAdapter, type Env } from '@authrim/ar-lib-core';
+import { COLD_TENANT_PURGE_DATASET } from '@authrim/ar-lib-core/services/log-archive-cold-sweeps';
 import {
   ColdRowRewriter,
   logArchiveTenantBucket,
@@ -464,12 +465,15 @@ export async function sweepColdArchive(deps: ColdSweepDeps): Promise<Record<stri
     const bucket = await logArchiveTenantBucket(current.tenant_key!);
     const result = await pass(
       current,
-      {
-        kind: 'subject',
-        tenantKey: current.tenant_key!,
-        sourceDataset: current.source_dataset!,
-        subjectId: current.subject_id!,
-      },
+      // A tenant purge is an erasure row whose dataset is the purge marker: every row of the tenant.
+      current.source_dataset === COLD_TENANT_PURGE_DATASET
+        ? { kind: 'tenant', tenantKey: current.tenant_key! }
+        : {
+            kind: 'subject',
+            tenantKey: current.tenant_key!,
+            sourceDataset: current.source_dataset!,
+            subjectId: current.subject_id!,
+          },
       (file) => file.bucket === bucket
     );
     summary.removedRows += result.removedRows;
