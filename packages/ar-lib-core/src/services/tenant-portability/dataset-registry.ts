@@ -226,7 +226,7 @@ const TABLE_GROUPS: Partial<
       log_iceberg_event_receipts log_iceberg_records log_iceberg_record_parts
       log_iceberg_outbox log_iceberg_export_batches log_iceberg_read_watermarks
       log_iceberg_erasure_artifacts log_iceberg_publications log_sign_in_attempt_receipts
-      log_archive_cold_day_markers log_iceberg_retention_jobs log_iceberg_retention_artifacts log_iceberg_backup_seen log_iceberg_restore_holds log_iceberg_restore_activations
+      log_archive_cold_day_markers log_archive_cold_sweeps log_iceberg_retention_jobs log_iceberg_retention_artifacts log_iceberg_backup_seen log_iceberg_restore_holds log_iceberg_restore_activations
       authrim_migrations migration_metadata tenant_database_migration_state
       admin_audit_coverage_status admin_search_projections federation_metadata_refresh_jobs
       identifier_replacement_scheduler_state mapping_activation_leases projection_jobs
