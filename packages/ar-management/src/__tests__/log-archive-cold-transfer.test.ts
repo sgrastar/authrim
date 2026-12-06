@@ -47,6 +47,7 @@ describe('coldTransferSkipReason', () => {
     LOG_ARCHIVE: {},
     LOG_ARCHIVE_CATALOG_READ_TOKEN: 'x',
     DB_ADMIN: {},
+    DB: {},
   };
   const check = (over: Record<string, unknown>) =>
     coldTransferSkipReason({ ...ready, ...over } as unknown as Env);
@@ -64,6 +65,7 @@ describe('coldTransferSkipReason', () => {
       'hot_catalog_credentials_missing'
     );
     expect(check({ DB_ADMIN: undefined })).toBe('admin_database_missing');
+    expect(check({ DB: undefined })).toBe('core_database_missing');
     expect(check({})).toBeNull();
   });
 });
