@@ -14,6 +14,60 @@ export interface ColdDataFile {
   dayStartMs: number;
   sizeBytes: number;
   recordCount: number;
+  /**
+   * Lower bound of the file's non-null `expires_at` values (epoch ms). `null`: no row of the file
+   * expires. Absent: unknown (no statistics), so the file must be read to know.
+   */
+  expiresAtMin?: number | null;
+}
+
+/** `expires_at` is field 9 of the archive schema. */
+const EXPIRES_AT_FIELD_ID = 9;
+
+function boundBytes(map: unknown, fieldId: number): Uint8Array | undefined {
+  if (Array.isArray(map)) {
+    const entry = (map as { key?: unknown; value?: unknown }[]).find(
+      (candidate) => candidate && Number(candidate.key) === fieldId
+    );
+    return entry?.value instanceof Uint8Array ? entry.value : undefined;
+  }
+  if (map && typeof map === 'object') {
+    const value = (map as Record<number, unknown>)[fieldId];
+    return value instanceof Uint8Array ? value : undefined;
+  }
+  return undefined;
+}
+
+function countFor(map: unknown, fieldId: number): bigint | undefined {
+  if (Array.isArray(map)) {
+    const entry = (map as { key?: unknown; value?: unknown }[]).find(
+      (candidate) => candidate && Number(candidate.key) === fieldId
+    );
+    return entry === undefined ? undefined : BigInt(entry.value as number | bigint | string);
+  }
+  if (map && typeof map === 'object') {
+    const value = (map as Record<number, unknown>)[fieldId];
+    return value === undefined ? undefined : BigInt(value as never);
+  }
+  return undefined;
+}
+
+/** `long` bounds are 8 little-endian bytes (Iceberg single-value serialization). */
+function expiresAtMinOf(data: {
+  lower_bounds?: unknown;
+  value_counts?: unknown;
+  null_value_counts?: unknown;
+  record_count: unknown;
+}): number | null | undefined {
+  const lower = boundBytes(data.lower_bounds, EXPIRES_AT_FIELD_ID);
+  if (lower && lower.byteLength === 8) {
+    const value = new DataView(lower.buffer, lower.byteOffset, 8).getBigInt64(0, true);
+    return value >= 0n && value <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(value) : undefined;
+  }
+  // No bound is recorded when every value is null.
+  const nulls = countFor(data.null_value_counts, EXPIRES_AT_FIELD_ID);
+  if (nulls !== undefined && nulls === BigInt(data.record_count as never)) return null;
+  return undefined;
 }
 
 export interface ColdCompactionConfig {
@@ -274,6 +328,7 @@ export async function listColdDataFiles(options: {
         dayStartMs: day * DAY_MS,
         sizeBytes: Number(data.file_size_in_bytes),
         recordCount: Number(data.record_count),
+        ...(expiresAtMinOf(data) !== undefined ? { expiresAtMin: expiresAtMinOf(data) } : {}),
       });
     }
   }

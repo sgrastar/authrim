@@ -69,6 +69,9 @@ patchedDependencies:
   hyparquet-compressors@1.1.2:
     hash: b5pdudi6sdf2wl4yranfbr3vfa
     path: patches/hyparquet-compressors@1.1.2.patch
+  icebird@0.9.2:
+    hash: bddmfvykwggitanqfg65v2etmi
+    path: patches/icebird@0.9.2.patch
 
 importers:
 
@@ -672,7 +675,7 @@ importers:
         version: 0.17.0
       icebird:
         specifier: 0.9.2
-        version: 0.9.2(@aws-sdk/credential-providers@3.1152.0)
+        version: 0.9.2(patch_hash=bddmfvykwggitanqfg65v2etmi)(@aws-sdk/credential-providers@3.1152.0)
     devDependencies:
       '@cloudflare/workers-types':
         specifier: ^5.20260903.1
@@ -11880,7 +11883,7 @@ snapshots:
 
   hysnappy@1.1.1: {}
 
-  icebird@0.9.2(@aws-sdk/credential-providers@3.1152.0):
+  icebird@0.9.2(patch_hash=bddmfvykwggitanqfg65v2etmi)(@aws-sdk/credential-providers@3.1152.0):
     dependencies:
       hyparquet: 1.31.5
       hyparquet-compressors: 1.1.2(patch_hash=b5pdudi6sdf2wl4yranfbr3vfa)

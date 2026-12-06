@@ -15,6 +15,11 @@ import { cleanupOrphanedUserImportUploads } from './user-import-jobs';
 import { coldArchiveTouched, runColdArchiveCompaction } from './log-archive-cold-compaction';
 import { coldTransferSkipReason, runColdArchiveTransfer } from './log-archive-cold-transfer';
 import {
+  coldSweepSkipReason,
+  readColdSweepClock,
+  runColdArchiveSweeps,
+} from './log-archive-cold-sweep';
+import {
   hotManifestRewriteSkipReason,
   runHotArchiveManifestRewrite,
 } from './log-archive-hot-manifest-rewrite';
@@ -103,7 +108,7 @@ const TASKS = [
   { id: 'logging_storage_maintenance', name: 'Logging storage maintenance' },
   { id: 'log_archive_cold_compaction', name: 'Cold log archive compaction' },
   { id: 'log_archive_hot_manifest_rewrite', name: 'Hot log archive manifest rewrite' },
-  { id: 'log_archive_cold_transfer', name: 'Hot to cold log archive transfer' },
+  { id: 'log_archive_cold_transfer', name: 'Hot to cold log archive transfer and cold clean-up' },
   { id: 'object_artifact_cleanup', name: 'Object artifact cleanup' },
   { id: 'audit_retention', name: 'Log retention and delivery' },
   { id: 'check_api_audit_retention', name: 'Check API audit retention' },
@@ -299,9 +304,16 @@ function taskAvailability(env: Env, id: TaskId): { enabled: boolean; reason: str
       : { enabled: true, reason: null };
   }
   if (id === 'log_archive_cold_transfer') {
+    // One task (one lease) for the transfer and the cold clean-up, so a transfer can never be
+    // committing while a sweep decides it is finished. The clean-up applies whenever a cold archive
+    // exists, even with the transfer switched off.
     const skipped = coldTransferSkipReason(env);
-    return skipped
-      ? { enabled: false, reason: `Hot to cold log archive transfer does not apply (${skipped})` }
+    const sweepSkipped = coldSweepSkipReason(env);
+    return skipped && sweepSkipped
+      ? {
+          enabled: false,
+          reason: `Hot to cold log archive transfer and cold clean-up do not apply (${skipped}; ${sweepSkipped})`,
+        }
       : { enabled: true, reason: null };
   }
   if (id === 'object_artifact_cleanup') {
@@ -899,11 +911,25 @@ export async function processR2StorageMaintenance(env: Env, log: MaintenanceLogg
       log
     );
   // Off unless the deployment opts in; compaction above runs first so the cold table is tidy.
-  if (!coldTransferSkipReason(env))
+  if (!coldTransferSkipReason(env) || !coldSweepSkipReason(env))
     await runTrackedMaintenanceTask(
       env,
       'log_archive_cold_transfer',
-      ({ assertLease }) => runColdArchiveTransfer(env, { assertLease }),
+      async ({ assertLease }) => {
+        // A failing transfer must not hold back the erasure clean-up (and the other way round).
+        let failure: Error | undefined;
+        // Taken before the transfer: an erasure pass counts only if this whole run began after the deny.
+        const runStartedAt = coldSweepSkipReason(env) ? undefined : await readColdSweepClock(env);
+        let transfer: Record<string, unknown> | undefined;
+        try {
+          transfer = await runColdArchiveTransfer(env, { assertLease });
+        } catch (error) {
+          failure = error instanceof Error ? error : new Error(String(error));
+        }
+        const sweep = await runColdArchiveSweeps(env, { assertLease, runStartedAt });
+        if (failure) throw failure;
+        return { transfer, sweep };
+      },
       log
     );
 }

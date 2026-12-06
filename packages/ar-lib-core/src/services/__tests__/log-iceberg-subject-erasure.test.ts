@@ -300,6 +300,44 @@ describe('deny-first PII subject erasure', () => {
       'sweeping'
     );
   });
+  it('stays open until the cold archive has also removed the subject, and completes once it has', async () => {
+    await f.staging.put('tenant-a', await make('only-local'));
+    const physicalErasure = {
+      async step() {
+        return {
+          complete: true,
+          proofJson: JSON.stringify({
+            tableUuid: f.config.tableUuid,
+            noSnapshotsOrArtifacts: true,
+          }),
+        };
+      },
+    };
+    let coldComplete = false;
+    const asked: unknown[] = [];
+    const coldSweep = {
+      async ensure(value: unknown) {
+        asked.push(value);
+        return { complete: coldComplete };
+      },
+    };
+    // Hot is clean, cold is not: the job stays open, and the obligation names exactly the subject.
+    expect(await run({ physicalErasure, coldSweep })).toEqual({ complete: false, removed: 1 });
+    expect(f.db.prepare('SELECT state FROM log_iceberg_subject_erasures').get()?.state).not.toBe(
+      'completed'
+    );
+    expect(asked[0]).toMatchObject({
+      tenantKey: 'key-a',
+      sourceDataset: 'pii.pii_log',
+      subjectId: subject,
+    });
+    coldComplete = true;
+    expect(await run({ physicalErasure, coldSweep })).toEqual({ complete: true, removed: 1 });
+    expect(f.db.prepare('SELECT state FROM log_iceberg_subject_erasures').get()?.state).toBe(
+      'completed'
+    );
+  });
+
   it('protects capturing retry envelopes and seals deterministic keys against late immutable PUTs', async () => {
     const row = await make('queued');
     const id = await logIcebergRecordId(row);
