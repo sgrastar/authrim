@@ -249,4 +249,78 @@ describe('archive read request budget', () => {
     await expect(drain(`${manifest}.256`)).rejects.toThrow('Archive read request budget exceeded');
     expect(counting.stats.total).toBe(256);
   });
+
+  describe('manifest lookahead while locating data files', () => {
+    /** Counts requests and how many manifest reads overlap, each held for a few ms. */
+    function slowStore(store: MemoryStore) {
+      const counting = countingStore(store);
+      const stats = { avroInFlight: 0, avroMax: 0, inFlight: 0, max: 0 };
+      const original = counting.port.read.bind(counting.port);
+      counting.port.read = async (path, limit) => {
+        const avro = path.endsWith('.avro');
+        stats.inFlight++;
+        stats.max = Math.max(stats.max, stats.inFlight);
+        if (avro) {
+          stats.avroInFlight++;
+          stats.avroMax = Math.max(stats.avroMax, stats.avroInFlight);
+        }
+        try {
+          await new Promise((resolve) => setTimeout(resolve, 5));
+          return await original(path, limit);
+        } finally {
+          stats.inFlight--;
+          if (avro) stats.avroInFlight--;
+        }
+      };
+      return { ...counting, flight: stats };
+    }
+    const read = async (f: Awaited<ReturnType<typeof manyFiles>>, concurrency: number) => {
+      const counting = slowStore(f.store);
+      const result = await readSnapshotRecords({
+        table: await f.catalog.loadTable(),
+        store: counting.port,
+        tenantKey: 'tenant-test',
+        sourceDatasets: ['core.event_log'],
+        nowMs: 1793000005000,
+        concurrency,
+      });
+      return { result, counting };
+    };
+
+    it('returns the same records and the same request count as the serial scan, within the concurrency', async () => {
+      const files = 20;
+      const f = await manyFiles(files, 10);
+      const serial = await read(f, 1);
+      const parallel = await read(f, 4);
+      expect(parallel.result.records.map((r) => r.event_id)).toEqual(
+        serial.result.records.map((r) => r.event_id)
+      );
+      expect(serial.result.records).toHaveLength(files * 10);
+      expect(parallel.counting.stats).toEqual(serial.counting.stats);
+      expect(serial.counting.flight.max).toBe(1);
+      // Manifests are fetched ahead, but never more than `concurrency` requests at once.
+      expect(parallel.counting.flight.avroMax).toBeGreaterThan(1);
+      expect(parallel.counting.flight.max).toBeLessThanOrEqual(4);
+    });
+
+    it('surfaces a failed manifest read in order and stops', async () => {
+      const f = await manyFiles(6, 5);
+      const counting = slowStore(f.store);
+      const manifests = paths(f.store, '-m0.avro');
+      const broken = manifests[3];
+      const original = counting.port.read.bind(counting.port);
+      counting.port.read = (path, limit) =>
+        path === broken ? Promise.reject(new Error('manifest unavailable')) : original(path, limit);
+      await expect(
+        readSnapshotRecords({
+          table: await f.catalog.loadTable(),
+          store: counting.port,
+          tenantKey: 'tenant-test',
+          sourceDatasets: ['core.event_log'],
+          nowMs: 1793000005000,
+          concurrency: 4,
+        })
+      ).rejects.toThrow('manifest unavailable');
+    });
+  });
 });
