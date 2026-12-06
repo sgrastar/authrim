@@ -7,6 +7,11 @@ import type {
   IcebergBatchReceipt,
 } from '@authrim/ar-lib-logging/iceberg';
 
+/** Complete days this recent are looked at again for rows that reached the hot table late. */
+export const COLD_RECOPY_WINDOW_DAYS = 7;
+/** A complete day is looked at again at most this often. */
+export const COLD_RECOPY_INTERVAL_MS = 86_400_000;
+
 const PRIMARY = { consistencyClass: 'primary_required' } as const;
 
 /** A scope of the hot table with the tenant it belongs to (the readers filter by tenant id). */
@@ -52,7 +57,12 @@ export class ColdDayMarkers {
   constructor(
     private readonly admin: DatabaseAdapter,
     private readonly tables: { hotTableUuid: string; coldTableUuid: string },
-    private readonly now: () => number = Date.now
+    private readonly now: () => number = Date.now,
+    /**
+     * Commit time (ms) of the hot snapshot this run reads. A day's copy remembers the oldest one
+     * its scopes were read from, so a later pass can read only what was committed since.
+     */
+    private readonly hotScanAt: number | null = null
   ) {}
 
   private key(dayStartMs: number): unknown[] {
@@ -77,15 +87,83 @@ export class ColdDayMarkers {
       PRIMARY
     );
     if (!row) throw new Error('log_archive_cold_marker_missing');
+    // A copy that has not saved a scope yet starts from this run's snapshot. One that has keeps the
+    // snapshot of the run that began it (scopes handled then may miss what came since); a copy
+    // without a recorded one stays unknown, so its day is read in full later.
+    if (this.hotScanAt !== null)
+      await this.admin.execute(
+        `UPDATE log_archive_cold_day_markers SET hot_scan_at=?
+         WHERE hot_table_uuid=? AND cold_table_uuid=? AND day_start_ms=?
+           AND state='copying' AND cursor='' AND hot_scan_at IS NULL`,
+        [this.hotScanAt, ...this.key(dayStartMs)]
+      );
     return { state: row.state, rowsExpected: row.rows_expected, cursor: row.cursor };
   }
 
   /** Never moves a complete day back, and never moves the cursor of another run backwards. */
   async progress(dayStartMs: number, cursor: string, rowsExpected: number): Promise<void> {
+    // Starting over (empty cursor): the snapshot the day was read from no longer applies.
     await this.admin.execute(
-      `UPDATE log_archive_cold_day_markers SET cursor=?,rows_expected=?,updated_at=?
+      `UPDATE log_archive_cold_day_markers
+       SET cursor=?,rows_expected=?,updated_at=?,hot_scan_at=CASE WHEN ?='' THEN NULL ELSE hot_scan_at END
        WHERE hot_table_uuid=? AND cold_table_uuid=? AND day_start_ms=? AND state='copying'`,
-      [cursor, rowsExpected, this.now(), ...this.key(dayStartMs)]
+      [cursor, rowsExpected, this.now(), cursor, ...this.key(dayStartMs)]
+    );
+  }
+
+  /**
+   * Complete days of the last `windowDays` days whose late rows have not been looked for within
+   * `intervalMs` (completing the day counts as a look), least recently looked at first. `hotScanAt` null = read the whole day.
+   */
+  async recopyDue(
+    windowDays: number,
+    intervalMs: number,
+    limit: number
+  ): Promise<Array<{ dayStartMs: number; hotScanAt: number | null }>> {
+    const at = this.now();
+    const rows = await this.admin.query<{ day_start_ms: number; hot_scan_at: number | null }>(
+      `SELECT day_start_ms,hot_scan_at FROM log_archive_cold_day_markers
+       WHERE hot_table_uuid=? AND cold_table_uuid=? AND state='complete'
+         AND day_start_ms>=? AND COALESCE(recopied_at,completed_at,0)<=?
+       ORDER BY COALESCE(recopied_at,completed_at,0),day_start_ms LIMIT ?`,
+      [
+        this.tables.hotTableUuid,
+        this.tables.coldTableUuid,
+        at - windowDays * 86_400_000,
+        at - intervalMs,
+        limit,
+      ],
+      PRIMARY
+    );
+    return rows.map((row) => ({ dayStartMs: row.day_start_ms, hotScanAt: row.hot_scan_at }));
+  }
+
+  /** How many days `recopyDue` would list (no limit). */
+  async recopyDueCount(windowDays: number, intervalMs: number): Promise<number> {
+    const at = this.now();
+    const row = await this.admin.queryOne<{ n: number }>(
+      `SELECT COUNT(*) AS n FROM log_archive_cold_day_markers
+       WHERE hot_table_uuid=? AND cold_table_uuid=? AND state='complete'
+         AND day_start_ms>=? AND COALESCE(recopied_at,completed_at,0)<=?`,
+      [
+        this.tables.hotTableUuid,
+        this.tables.coldTableUuid,
+        at - windowDays * 86_400_000,
+        at - intervalMs,
+      ],
+      PRIMARY
+    );
+    return row?.n ?? 0;
+  }
+
+  /** A pass over a complete day finished: its late rows are in the cold table as of this run's snapshot; the day now holds `coldRows`. */
+  async recopied(dayStartMs: number, coldRows: number): Promise<void> {
+    const at = this.now();
+    await this.admin.execute(
+      `UPDATE log_archive_cold_day_markers
+       SET rows_expected=?,hot_scan_at=COALESCE(?,hot_scan_at),recopied_at=?,updated_at=?
+       WHERE hot_table_uuid=? AND cold_table_uuid=? AND day_start_ms=? AND state='complete'`,
+      [coldRows, this.hotScanAt, at, at, ...this.key(dayStartMs)]
     );
   }
 

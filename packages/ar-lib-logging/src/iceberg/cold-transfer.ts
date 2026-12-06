@@ -54,6 +54,12 @@ export interface ColdTransferPorts {
     begin(dayStartMs: number): Promise<ColdTransferMarker>;
     progress(dayStartMs: number, cursor: string, rowsExpected: number): Promise<void>;
     complete(dayStartMs: number, rowsExpected: number): Promise<void>;
+    /**
+     * A late-row pass over a complete day finished; the cold table holds `coldRows` rows of the day.
+     * The total is read from the cold table, not added up from this pass, so a pass that was cut
+     * after it appended (and so finds those rows present next time) cannot leave it short.
+     */
+    recopied(dayStartMs: number, coldRows: number): Promise<void>;
   };
 }
 
@@ -85,8 +91,10 @@ export const COLD_TRANSFER_SCOPE_COST = 50;
  *
  * `complete` means: every row that was in the hot table when its scope was read is in the cold
  * table. A row that reaches the hot table afterwards (a late delivery, a Core log published late)
- * is NOT covered. Whoever starts to rely on the cold copy of a day (a reader, a hot delete) must run
- * this function for the day again first: it appends only the difference.
+ * is NOT covered by the run that completed the day. The transfer task looks for such rows again
+ * (`recopy`: a pass over the hot data manifests committed since the day was read) for the last few
+ * days; whoever relies on the cold copy of a day (a reader, a hot delete) must check that the day
+ * has had such a pass (or run this function for the whole day again): it appends only the difference.
  */
 export async function transferColdDay(
   ports: ColdTransferPorts,
@@ -100,12 +108,22 @@ export async function transferColdDay(
      * (partial) once it is used up.
      */
     budget?: { remaining: number };
+    /**
+     * A late-row pass over a day that is already complete: `readHotDay` is expected to yield only
+     * what reached the hot table since the day was read. The marker stays complete (readers keep
+     * the day on the cold side), nothing is checkpointed (a cut pass is simply run again), the cold
+     * day total is not compared with what was read (it only covers this pass) but recorded, and `markers.recopied` is
+     * called when the pass finishes.
+     */
+    recopy?: boolean;
   }
 ): Promise<ColdTransferDayResult> {
   const { dayStartMs } = options;
   if (!Number.isSafeInteger(dayStartMs) || dayStartMs < 0 || dayStartMs % DAY_MS !== 0)
     throw new Error('Invalid cold transfer day');
   const marker = await ports.markers.begin(dayStartMs);
+  if (options.recopy && marker.state !== 'complete')
+    throw new Error('Cold recopy needs a complete day');
   let cursor = marker.state === 'complete' ? '' : marker.cursor;
   let rowsExpected = marker.state === 'complete' ? 0 : marker.rowsExpected;
   let appended = 0;
@@ -185,9 +203,14 @@ export async function transferColdDay(
       rowsExpected += inScope;
       cursor = scope.id;
       // Checkpoint per scope: everything up to here is in the cold table.
-      await ports.markers.progress(dayStartMs, cursor, rowsExpected);
+      if (!options.recopy) await ports.markers.progress(dayStartMs, cursor, rowsExpected);
     }
     if (scopes.length < SCOPE_PAGE) break;
+  }
+  if (options.recopy) {
+    await ports.assertFence();
+    await ports.markers.recopied(dayStartMs, await ports.coldDayCount(dayStartMs));
+    return { status: 'complete', rowsExpected, appended, alreadyPresent };
   }
   // The cold table may hold MORE than was read (rows that expired or were erased after they were
   // copied are removed by the cold clean-up, not here); fewer means an append did not land.

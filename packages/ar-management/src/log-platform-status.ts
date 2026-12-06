@@ -5,7 +5,11 @@
  * code registry. No Basin Catalog maintenance API is called (Workers hold no account API token),
  * so compaction is inferred from the table's own snapshots.
  */
-import { ColdDayMarkers } from './log-archive-cold-transfer-store';
+import {
+  ColdDayMarkers,
+  COLD_RECOPY_INTERVAL_MS,
+  COLD_RECOPY_WINDOW_DAYS,
+} from './log-archive-cold-transfer-store';
 import { resolveColdArchiveConfig } from './log-archive-cold-compaction';
 import { archiveColdReadSetting } from '@authrim/ar-lib-core/services/log-iceberg-cold-read';
 import {
@@ -128,6 +132,13 @@ export interface LogPlatformArchiveStatus {
     complete_days: number;
     rows: number;
     newest_complete_day: number | null;
+    /**
+     * Complete days of the last `recopy_window_days` days whose late rows (delivered to the hot
+     * table after the day was copied) have not been looked for in the last day. Turn the cold
+     * read on only once this is 0, and keep it on for as long as new days complete.
+     */
+    recopy_due_days: number;
+    recopy_window_days: number;
   } | null;
   /** Outcome of the 24-hour admin audit read through the ordinary read path. */
   read_probe: {
@@ -439,15 +450,19 @@ async function describeColdTransfer(
   const coldTableUuid = input.env.AUTHRIM_LOG_ARCHIVE_COLD_TABLE_UUID;
   if (!coldTableUuid || !config.tableUuid) return null;
   try {
-    const summary = await new ColdDayMarkers(input.adapter, {
+    const markers = new ColdDayMarkers(input.adapter, {
       hotTableUuid: config.tableUuid,
       coldTableUuid,
-    }).summary();
+    });
+    const summary = await markers.summary();
+    const dueDays = await markers.recopyDueCount(COLD_RECOPY_WINDOW_DAYS, COLD_RECOPY_INTERVAL_MS);
     return {
       enabled: input.env.AUTHRIM_LOG_ARCHIVE_COLD_TRANSFER === 'on',
       complete_days: summary.completeDays,
       rows: summary.rows,
       newest_complete_day: summary.newestCompleteDay,
+      recopy_due_days: dueDays,
+      recopy_window_days: COLD_RECOPY_WINDOW_DAYS,
     };
   } catch {
     // The view must not fail because the markers table is not there yet (database not migrated).

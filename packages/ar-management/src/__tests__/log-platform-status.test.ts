@@ -298,6 +298,8 @@ describe('buildLogPlatformStatus', () => {
       AUTHRIM_LOG_ARCHIVE_COLD_TRANSFER: 'on',
     };
     const adapter = fakeAdapter({
+      // The count of days whose late rows have not been looked for (matched before the summary row).
+      recopied_at: { n: 2 },
       log_archive_cold_day_markers: { days: 3, rows: 120, newest: NOW - 86_400_000 * 3 },
     });
     const platform = await buildLogPlatformStatus(
@@ -308,6 +310,8 @@ describe('buildLogPlatformStatus', () => {
       complete_days: 3,
       rows: 120,
       newest_complete_day: NOW - 86_400_000 * 3,
+      recopy_due_days: 2,
+      recopy_window_days: 7,
     });
     expect(
       (await buildLogPlatformStatus(input({ env, adapter }))).archive.cold_transfer

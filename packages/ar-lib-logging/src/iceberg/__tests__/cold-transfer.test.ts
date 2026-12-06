@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { ColdIcebergWriter } from '../cold-writer.js';
 import { ColdTableReader } from '../cold-keys.js';
 import {
@@ -53,6 +53,7 @@ function fixture(hot: Map<string, LogArchiveRecord[]>, scopes: ColdTransferScope
   });
   const reader = new ColdTableReader({ catalog, store });
   const markers = new Map<number, ColdTransferMarker & { done?: boolean }>();
+  const recopies: Array<{ day: number; coldRows: number }> = [];
   let appends = 0;
   const ports: ColdTransferPorts = {
     scopes: async (after, limit) => scopes.filter((s) => s.id > after).slice(0, limit),
@@ -85,9 +86,14 @@ function fixture(hot: Map<string, LogArchiveRecord[]>, scopes: ColdTransferScope
       complete: async (day, rowsExpected) => {
         markers.set(day, { state: 'complete', rowsExpected, cursor: '' });
       },
+      recopied: async (day, coldRows) => {
+        const current = markers.get(day)!;
+        markers.set(day, { ...current, rowsExpected: coldRows });
+        recopies.push({ day, coldRows });
+      },
     },
   };
-  return { ports, markers, catalog, erased, appends: () => appends };
+  return { ports, markers, catalog, erased, recopies, appends: () => appends };
 }
 
 const rowOf = (tenant: string, id: string, dataset = 'core.event_log', at = DAY + 1000) =>
@@ -138,6 +144,70 @@ describe('transferColdDay', () => {
       rowsExpected: 4,
       appended: 1,
       alreadyPresent: 3,
+    });
+  });
+
+  describe('late-row pass (recopy)', () => {
+    it('copies only the rows that arrived late, keeps the day complete and counts them', async () => {
+      const source = hot();
+      const f = fixture(source, scopes);
+      await transferColdDay(f.ports, options());
+      // The pass is handed only what reached the hot table since the day was read.
+      const late = new Map([['a', [rowOf('t_tenantone', 'late')]]]);
+      f.ports.readHotDay = async function* (scope) {
+        yield late.get(scope.id) ?? [];
+      };
+      const states: string[] = [];
+      const begin = f.ports.markers.begin;
+      f.ports.markers.begin = async (day) => {
+        const marker = await begin(day);
+        states.push(marker.state);
+        return marker;
+      };
+      const coldDayCount = vi.fn(f.ports.coldDayCount);
+      f.ports.coldDayCount = coldDayCount;
+      const result = await transferColdDay(f.ports, { ...options(), recopy: true });
+      expect(result).toMatchObject({ status: 'complete', appended: 1, alreadyPresent: 0 });
+      expect(states).toEqual(['complete']);
+      expect(f.markers.get(DAY)).toMatchObject({ state: 'complete', rowsExpected: 4, cursor: '' });
+      expect(f.recopies).toEqual([{ day: DAY, coldRows: 4 }]);
+      // The cold day total is recorded, not compared with this pass's few rows (a cut pass that
+      // had appended is not lost from it: it is read from the cold table).
+      expect(coldDayCount).toHaveBeenCalledTimes(1);
+      // A second pass over the same rows (a rewritten manifest is read again) adds nothing.
+      expect(await transferColdDay(f.ports, { ...options(), recopy: true })).toMatchObject({
+        status: 'complete',
+        appended: 0,
+        alreadyPresent: 1,
+      });
+      expect(f.markers.get(DAY)?.rowsExpected).toBe(4);
+    });
+
+    it('does not mark a cut pass as done, and refuses a day that is not complete', async () => {
+      const f = fixture(hot(), scopes);
+      await expect(transferColdDay(f.ports, { ...options(), recopy: true })).rejects.toThrow(
+        'Cold recopy needs a complete day'
+      );
+      await transferColdDay(f.ports, options());
+      const result = await transferColdDay(f.ports, {
+        ...options(),
+        deadline: Date.now() - 1,
+        recopy: true,
+      });
+      expect(result.status).toBe('partial');
+      expect(f.recopies).toEqual([]);
+    });
+
+    it('leaves out a row erased since it arrived', async () => {
+      const f = fixture(hot(), scopes);
+      await transferColdDay(f.ports, options());
+      f.ports.readHotDay = async function* () {
+        yield [rowOf('t_tenantone', 'late-erased')];
+      };
+      f.erased.add('late-erased');
+      expect(await transferColdDay(f.ports, { ...options(), recopy: true })).toMatchObject({
+        appended: 0,
+      });
     });
   });
 

@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ScheduledIcebergWriter } from '../writer.js';
 import { readSnapshotRecords } from '../reader.js';
 import {
@@ -128,6 +128,39 @@ describe('hot manifest rewrite', () => {
     const stats = await hotManifestStatus({ table: await f.catalog.loadTable(), store: f.store });
     expect(stats.dataManifests).toBe(result.manifestsAfter);
     expect(stats.lastRewriteAt).toBe(current['timestamp-ms']);
+  });
+
+  describe('a late-row pass bounded by manifest commit time', () => {
+    afterEach(() => vi.useRealTimers());
+
+    it('still finds every row committed after the bound, whether or not the older manifests were folded', async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(1793000000000);
+      const f = await seeded(total);
+      await remember(f.catalog);
+      // The bound a transfer run records: the commit time of the snapshot it reads from.
+      const bound = f.catalog.metadata.snapshots!.at(-1)!['timestamp-ms'];
+      vi.setSystemTime(bound + 10_000);
+      await f.append(total); // delivered after the day was read
+      const bounded = async () =>
+        (await scan(f, { dataManifestsAddedFrom: bound })).records.map((row) => row.event_id);
+      expect(await bounded()).toContain(`event-${String(total).padStart(3, '0')}`);
+      vi.setSystemTime(bound + 20_000);
+      expect((await f.rewriter().rewrite()).status).toBe('committed');
+      // The folded manifests now carry the rewrite's commit time, so they are read again (extra
+      // reads, never missing rows): the same rows come back, and the new one is among them.
+      const after = await bounded();
+      expect(after).toContain(`event-${String(total).padStart(3, '0')}`);
+      expect(after).toHaveLength(total + 1);
+      // A bound taken after the rewrite skips everything the rewrite folded.
+      const rewriteAt = f.catalog.metadata.snapshots!.at(-1)!['timestamp-ms'];
+      vi.setSystemTime(rewriteAt + 10_000);
+      await f.append(total + 1);
+      const lateOnly = (await scan(f, { dataManifestsAddedFrom: rewriteAt + 1 })).records.map(
+        (row) => row.event_id
+      );
+      expect(lateOnly).toEqual([`event-${String(total + 1).padStart(3, '0')}`]);
+    });
   });
 
   it('reads fewer objects after the rewrite', async () => {
