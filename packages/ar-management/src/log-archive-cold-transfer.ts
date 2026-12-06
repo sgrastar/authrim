@@ -25,6 +25,8 @@ import { openColdArchive } from './log-archive-cold-open';
 import {
   ColdBatchJournal,
   ColdDayMarkers,
+  COLD_RECOPY_INTERVAL_MS,
+  COLD_RECOPY_WINDOW_DAYS,
   listHotScopes,
   type ColdTransferHotScope,
 } from './log-archive-cold-transfer-store';
@@ -47,6 +49,18 @@ export const COLD_TRANSFER_RUN_BUDGET_MS = 4 * 60 * 1000;
 export const COLD_TRANSFER_MAX_ROWS_PER_RUN = 20_000;
 /** A scope-day read is split into halves until a window fits the reader's budgets (down to 1 ms). */
 const MIN_WINDOW_MS = 1;
+
+/** Commit time (ms) of the table's current snapshot, or null for a table without one. */
+function currentSnapshotCommitMs(metadata: {
+  'current-snapshot-id'?: string | number | bigint | null;
+  snapshots?: ReadonlyArray<{ 'snapshot-id': string | number | bigint; 'timestamp-ms': number }>;
+}): number | null {
+  const id = metadata['current-snapshot-id'];
+  if (id === undefined || id === null || String(id) === '-1') return null;
+  const snapshot = metadata.snapshots?.find((item) => String(item['snapshot-id']) === String(id));
+  const at = snapshot?.['timestamp-ms'];
+  return typeof at === 'number' && Number.isSafeInteger(at) ? at : null;
+}
 
 /**
  * Why the hot -> cold transfer has nothing to do, or null when it applies. It is off unless the
@@ -120,10 +134,14 @@ export async function runColdArchiveTransfer(
   } = await openColdArchive(env, coldConfig);
 
   const journal = new ColdBatchJournal(admin, coldConfig.tableUuid, options.assertLease, now);
+  // Commit time of the hot snapshot every read of this run is made from (the catalog's own clock,
+  // not this Worker's): what is committed at or after it is not covered by this run's reads.
+  const hotSnapshotAt = currentSnapshotCommitMs(hotTable.metadata);
   const markers = new ColdDayMarkers(
     admin,
     { hotTableUuid: hotConfig.tableUuid, coldTableUuid: coldConfig.tableUuid },
-    now
+    now,
+    hotSnapshotAt
   );
   const reader = new ColdTableReader({
     catalog: coldCatalog,
@@ -152,7 +170,8 @@ export async function runColdArchiveTransfer(
     scope: ColdTransferHotScope,
     from: number,
     to: number,
-    deadline: number
+    deadline: number,
+    addedFrom?: number
   ): AsyncGenerator<LogArchiveRecord[]> {
     if (now() > deadline) return;
     let records: LogArchiveRecord[];
@@ -166,6 +185,8 @@ export async function runColdArchiveTransfer(
           nowMs: now(),
           eventAtFrom: from,
           eventAtTo: to,
+          // A late-row pass skips the hot data manifests committed before the day was read.
+          ...(addedFrom === undefined ? {} : { dataManifestsAddedFrom: addedFrom }),
           ...(watermark
             ? {
                 watermark: {
@@ -183,8 +204,8 @@ export async function runColdArchiveTransfer(
       // PR notes); the halving then only repeats the listing until MIN_WINDOW_MS and rethrows.
       if (!(error instanceof IcebergBudgetError) || to - from <= MIN_WINDOW_MS) throw error;
       const middle = from + Math.floor((to - from) / 2);
-      yield* readWindows(scope, from, middle, deadline);
-      yield* readWindows(scope, middle, to, deadline);
+      yield* readWindows(scope, from, middle, deadline, addedFrom);
+      yield* readWindows(scope, middle, to, deadline, addedFrom);
       return;
     }
     yield records;
@@ -218,22 +239,10 @@ export async function runColdArchiveTransfer(
     );
   };
 
-  let days = 0;
-  const results: Record<string, number> = { complete: 0, partial: 0, mismatch: 0 };
-  let appended = 0;
-  const budget = { remaining: COLD_TRANSFER_MAX_ROWS_PER_RUN };
-  // Days start at the activation day. Logs restored from before it (their event_at is kept) are not
-  // reached yet: a known limit until the oldest event day of the hot table can be read cheaply.
-  let day = await markers.nextDay(Math.floor(hotConfig.activatedAt / DAY_MS) * DAY_MS);
-  const closedBefore = now() - (COLD_TRANSFER_CLOSED_DAY_LAG_DAYS + 1) * DAY_MS;
-  while (
-    days < COLD_TRANSFER_MAX_DAYS_PER_RUN &&
-    budget.remaining > 0 &&
-    day <= closedBefore &&
-    now() - startedAt < COLD_TRANSFER_RUN_BUDGET_MS
-  ) {
-    await options.assertLease();
-    const result = await transferColdDay(
+  /** Set for the days of a late-row pass: only hot data manifests committed since then are read. */
+  let readAddedFrom: number | undefined;
+  const transferDay = (dayStartMs: number, recopy: boolean) =>
+    transferColdDay(
       {
         scopes: async (afterId, limit) => {
           const page = await listHotScopes(
@@ -258,7 +267,13 @@ export async function runColdArchiveTransfer(
             readHotDay: async function* (scope: { id: string }, dayStartMs, deadline) {
               const full = scopeById.get(scope.id);
               if (!full) throw new Error('log_archive_cold_scope_unknown');
-              for await (const rows of readWindows(full, dayStartMs, dayStartMs + DAY_MS, deadline))
+              for await (const rows of readWindows(
+                full,
+                dayStartMs,
+                dayStartMs + DAY_MS,
+                deadline,
+                readAddedFrom
+              ))
                 yield withinDay(rows, dayStartMs);
             },
             recheck: async (scope: { id: string }, rows) => {
@@ -278,12 +293,30 @@ export async function runColdArchiveTransfer(
         markers,
       },
       {
-        dayStartMs: day,
+        dayStartMs,
+        ...(recopy ? { recopy: true } : {}),
         coldTableUuid: coldConfig.tableUuid,
         deadline: startedAt + COLD_TRANSFER_RUN_BUDGET_MS,
         budget,
       }
     );
+
+  let days = 0;
+  const results: Record<string, number> = { complete: 0, partial: 0, mismatch: 0 };
+  let appended = 0;
+  const budget = { remaining: COLD_TRANSFER_MAX_ROWS_PER_RUN };
+  // Days start at the activation day. Logs restored from before it (their event_at is kept) are not
+  // reached yet: a known limit until the oldest event day of the hot table can be read cheaply.
+  let day = await markers.nextDay(Math.floor(hotConfig.activatedAt / DAY_MS) * DAY_MS);
+  const closedBefore = now() - (COLD_TRANSFER_CLOSED_DAY_LAG_DAYS + 1) * DAY_MS;
+  while (
+    days < COLD_TRANSFER_MAX_DAYS_PER_RUN &&
+    budget.remaining > 0 &&
+    day <= closedBefore &&
+    now() - startedAt < COLD_TRANSFER_RUN_BUDGET_MS
+  ) {
+    await options.assertLease();
+    const result = await transferDay(day, false);
     results[result.status] = (results[result.status] ?? 0) + 1;
     appended += result.appended;
     // A partial or mismatched day is retried first next time; do not skip past it.
@@ -291,6 +324,24 @@ export async function runColdArchiveTransfer(
     days++;
     day += DAY_MS;
   }
+  // Rows that reached the hot table after a day was read. Skipped while a day is still being
+  // copied (that day is retried first) or once this run's time or budget is used up.
+  const recopy = { days: 0, appended: 0, partial: 0 };
+  if (results.partial === 0 && results.mismatch === 0) {
+    const due = await markers.recopyDue(COLD_RECOPY_WINDOW_DAYS, COLD_RECOPY_INTERVAL_MS, 8);
+    for (const item of due) {
+      if (budget.remaining <= 0 || now() - startedAt >= COLD_TRANSFER_RUN_BUDGET_MS) break;
+      await options.assertLease();
+      // An unknown snapshot (null) reads the whole day once.
+      readAddedFrom = item.hotScanAt ?? undefined;
+      const result = await transferDay(item.dayStartMs, true);
+      readAddedFrom = undefined;
+      recopy.appended += result.appended;
+      if (result.status === 'complete') recopy.days++;
+      else recopy.partial++;
+      if (result.status !== 'complete') break;
+    }
+  }
   const summary = await markers.summary();
-  return { configured: true, days, ...results, appended, ...summary };
+  return { configured: true, days, ...results, appended, recopy, ...summary };
 }

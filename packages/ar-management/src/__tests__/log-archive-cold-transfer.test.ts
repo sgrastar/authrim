@@ -25,6 +25,12 @@ function openAdmin(): DatabaseAdapter {
       'utf8'
     )
   );
+  db.exec(
+    readFileSync(
+      resolve(REPO_ROOT, 'migrations/admin/d1/035_log_archive_cold_day_recopy.sql'),
+      'utf8'
+    )
+  );
   db.exec(`CREATE TABLE log_iceberg_retention_jobs (
     id TEXT PRIMARY KEY, table_uuid TEXT, storage_generation TEXT, tenant_id TEXT,
     tenant_key TEXT, source_dataset TEXT)`);
@@ -104,6 +110,100 @@ describe('ColdDayMarkers', () => {
     await a.begin(DAY);
     await a.complete(DAY, 1);
     expect(await b.nextDay(DAY)).toBe(DAY);
+  });
+});
+
+describe('ColdDayMarkers late-row bookkeeping', () => {
+  const D = 86_400_000;
+  const tables = { hotTableUuid: HOT, coldTableUuid: COLD };
+  const scanAt = async (admin: DatabaseAdapter, day: number) =>
+    (
+      await admin.queryOne<{ hot_scan_at: number | null; recopied_at: number | null }>(
+        'SELECT hot_scan_at,recopied_at FROM log_archive_cold_day_markers WHERE day_start_ms=?',
+        [day]
+      )
+    )?.hot_scan_at;
+
+  it('keeps the oldest snapshot a copy started from, and forgets it when the copy starts over', async () => {
+    const admin = openAdmin();
+    const first = new ColdDayMarkers(admin, tables, () => 5, 1_000);
+    await first.begin(DAY);
+    expect(await scanAt(admin, DAY)).toBe(1_000);
+    await first.progress(DAY, 'scope-a', 3);
+    // A later run resumes the copy: scopes handled before it were read from the older snapshot.
+    const second = new ColdDayMarkers(admin, tables, () => 6, 9_000);
+    await second.begin(DAY);
+    expect(await scanAt(admin, DAY)).toBe(1_000);
+    // Starting over (mismatch) drops it; the next run's begin records its own.
+    await second.progress(DAY, '', 0);
+    expect(await scanAt(admin, DAY)).toBeNull();
+    await new ColdDayMarkers(admin, tables, () => 7, 12_000).begin(DAY);
+    expect(await scanAt(admin, DAY)).toBe(12_000);
+  });
+
+  it('leaves a copy that has no recorded snapshot unknown once scopes were saved', async () => {
+    const admin = openAdmin();
+    // A copy begun before the column existed: scopes saved, snapshot unknown.
+    await admin.execute(
+      `INSERT INTO log_archive_cold_day_markers(hot_table_uuid,cold_table_uuid,day_start_ms,state,rows_expected,cursor,created_at,updated_at)
+       VALUES(?,?,?,'copying',4,'scope-a',1,1)`,
+      [HOT, COLD, DAY]
+    );
+    await new ColdDayMarkers(admin, tables, () => 5, 1_000).begin(DAY);
+    expect(await scanAt(admin, DAY)).toBeNull();
+  });
+
+  it('lists complete days of the last week that were not looked at today, least recent first', async () => {
+    const admin = openAdmin();
+    const now = DAY + 10 * D;
+    let clock = DAY;
+    const markers = new ColdDayMarkers(admin, tables, () => clock, now - 1);
+    for (const offset of [0, 1, 4, 5, 9]) {
+      await markers.begin(DAY + offset * D);
+      await markers.complete(DAY + offset * D, 2);
+    }
+    await markers.begin(DAY + 6 * D); // still copying: never listed
+    // The oldest days are outside the window; day 5 was looked at an hour ago, so it is not due.
+    clock = now - 3_600_000;
+    await markers.recopied(DAY + 5 * D, 0);
+    clock = now;
+    expect((await markers.recopyDue(7, D, 10)).map((d) => d.dayStartMs)).toEqual([
+      DAY + 4 * D,
+      DAY + 9 * D,
+    ]);
+    expect(await markers.recopyDueCount(7, D)).toBe(2);
+    // Two days later the window starts at day 5; the one looked at longest ago comes first.
+    clock = now + 2 * D;
+    expect((await markers.recopyDue(7, D, 10)).map((d) => d.dayStartMs)).toEqual([
+      DAY + 9 * D,
+      DAY + 5 * D,
+    ]);
+    expect((await markers.recopyDue(7, D, 1)).length).toBe(1);
+  });
+
+  it('does not list a day in the first day after it completed', async () => {
+    const admin = openAdmin();
+    let clock = DAY + 5 * D;
+    const markers = new ColdDayMarkers(admin, tables, () => clock);
+    await markers.begin(DAY + 4 * D);
+    await markers.complete(DAY + 4 * D, 1);
+    clock += D - 1;
+    expect(await markers.recopyDueCount(7, D)).toBe(0);
+    clock += 1;
+    expect(await markers.recopyDueCount(7, D)).toBe(1);
+  });
+
+  it('records the cold day total after a pass, its snapshot, and never touches a day still copying', async () => {
+    const admin = openAdmin();
+    const markers = new ColdDayMarkers(admin, tables, () => 50, 2_000);
+    await markers.begin(DAY);
+    await markers.complete(DAY, 3);
+    await markers.recopied(DAY, 5);
+    expect(await markers.summary()).toMatchObject({ completeDays: 1, rows: 5 });
+    expect(await scanAt(admin, DAY)).toBe(2_000);
+    await markers.begin(DAY + D);
+    await markers.recopied(DAY + D, 9);
+    expect((await markers.begin(DAY + D)).rowsExpected).toBe(0);
   });
 });
 
