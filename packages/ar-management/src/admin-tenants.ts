@@ -57,6 +57,8 @@ import {
   generateVersion,
   requireDedicatedAdminDatabaseAdapter,
   runTenantBackupCoveredEffect,
+  isDatabaseSource,
+  readTenantDatabaseAppliedSchemaVersion,
 } from '@authrim/ar-lib-core';
 import { DatabaseSettingsCanonicalStore } from '@authrim/ar-lib-core/services/settings-canonical-store';
 import { requireAdminStepUp } from './admin-step-up-gate';
@@ -827,6 +829,30 @@ async function publishProvisionedTenantRegistry(
   if (placement.isolationPolicy !== operation.isolationPolicy) {
     throw new Error('tenant_provisioning_runtime_placement_mismatch');
   }
+  // The registry must carry the schema version the database is actually migrated to; a stale
+  // version makes the deep health check mark the store degraded.
+  const appliedSchemaVersions = new Map<string, number>();
+  for (const bindingRef of new Set(targets.map((target) => target.bindingRef))) {
+    const source = (env as unknown as Record<string, unknown>)[bindingRef];
+    if (!isDatabaseSource(source)) {
+      throw new Error('tenant_provisioning_schema_version_unavailable');
+    }
+    let version: number;
+    try {
+      version = await readTenantDatabaseAppliedSchemaVersion(source);
+    } catch {
+      throw new Error('tenant_provisioning_schema_version_unavailable');
+    }
+    if (!Number.isSafeInteger(version) || version < 1) {
+      throw new Error('tenant_provisioning_schema_version_unavailable');
+    }
+    appliedSchemaVersions.set(bindingRef, version);
+  }
+  const appliedSchemaVersion = (bindingRef: string): number => {
+    const version = appliedSchemaVersions.get(bindingRef);
+    if (version === undefined) throw new Error('tenant_provisioning_schema_version_unavailable');
+    return version;
+  };
   for (const target of targets) {
     const role = target.dataRole === 'tenant_pii' ? 'tenant_pii' : 'tenant_core';
     const shardGroup = target.dataRole === 'tenant_core/users' ? 'users' : 'default';
@@ -838,7 +864,7 @@ async function publishProvisionedTenantRegistry(
       database_id: target.databaseId,
       database_name: target.databaseName,
       binding_ref: target.bindingRef,
-      schema_version: 1,
+      schema_version: appliedSchemaVersion(target.bindingRef),
       status: 'active',
       shard_group: shardGroup,
       shard_index: 0,

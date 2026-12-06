@@ -281,6 +281,10 @@
             {
               "path": "003_service_site_binding.sql",
               "checksum": "812a9b0bb20f3a7143d25f36ea569c4c5d104351bd8062d71fa3da371da88e1b"
+            },
+            {
+              "path": "004_backup_boundary_rearm.sql",
+              "checksum": "185988a6164467ba6e1e95046926da2a36df694f4cf2f5f60b4f2d8cbd395829"
             }
           ]
         },
@@ -708,6 +712,10 @@
         {
           "path": "003_service_site_binding.sql",
           "checksum": "812a9b0bb20f3a7143d25f36ea569c4c5d104351bd8062d71fa3da371da88e1b"
+        },
+        {
+          "path": "004_backup_boundary_rearm.sql",
+          "checksum": "185988a6164467ba6e1e95046926da2a36df694f4cf2f5f60b4f2d8cbd395829"
         }
       ]
     },

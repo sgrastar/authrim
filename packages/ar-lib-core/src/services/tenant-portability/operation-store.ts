@@ -198,12 +198,15 @@ export class TenantBackupOperationStore {
   /**
    * `reason` records a permanent failure that could not be cleaned up, so it stays visible while
    * the operation retries. A cleanup retry keeps the reason it is cleaning up for.
+   * `transient` marks contention rather than a fault: the operation backs off as usual but is
+   * never parked in 'waiting' for it.
    */
   async retryFailure(
     lease: TenantBackupLease,
     revision: number,
     now: number,
-    reason: TenantBackupPermanentFailure | null = null
+    reason: TenantBackupPermanentFailure | null = null,
+    options: { transient?: boolean } = {}
   ): Promise<TenantBackupOperation | null> {
     leaseValues(lease);
     time(now);
@@ -216,8 +219,9 @@ export class TenantBackupOperationStore {
       throw new Error('invalid_backup_operation_retry');
     return this.database.queryOne(
       `UPDATE tenant_backup_operations
-      SET state=CASE WHEN state='cancelling' THEN 'cancelling' WHEN failure_count>=7 THEN 'waiting' ELSE 'queued' END,
-      next_attempt_at=?+MIN(60000,1000*(1 << MIN(failure_count,6))),failure_count=failure_count+1,
+      SET state=CASE WHEN state='cancelling' THEN 'cancelling' WHEN failure_count>=7 AND ?=0 THEN 'waiting' ELSE 'queued' END,
+      next_attempt_at=?+MIN(60000,1000*(1 << MIN(failure_count,6))),
+      failure_count=CASE WHEN ?=1 THEN MIN(failure_count+1,6) ELSE failure_count+1 END,
       last_error_code='backup_operation_slice_failed',
       failure_reason=CASE WHEN state='cancelling' THEN failure_reason ELSE coalesce(?, failure_reason) END,
       lease_owner=NULL,lease_expires_at=NULL,
@@ -225,7 +229,11 @@ export class TenantBackupOperationStore {
       WHERE tenant_id=? AND id=? AND state IN ('running','cancelling') AND lease_owner=?
       AND fencing_token=? AND revision=? AND lease_expires_at>? AND updated_at<=? RETURNING *`,
       [
+        options.transient === true ? 1 : 0,
         now,
+        // Contention keeps backing off at the cap, but does not use up the fault budget: a later
+        // real failure still gets its retries before the operation is parked.
+        options.transient === true ? 1 : 0,
         reason,
         now,
         lease.tenantId,
