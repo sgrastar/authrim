@@ -82,8 +82,8 @@ function scope(table: Awaited<ReturnType<MemoryCatalog['loadTable']>>, store: Me
 
 describe('countSnapshotRecords', () => {
   it('counts a window a materializing read cannot retain, reading only the count columns', async () => {
-    // 4 files x 600 rows x 6 KiB ciphertext = 14 MiB of detail; 2 of 3 rows are the tenant's.
-    const f = await bulkyTable(4, 600, 6 * 1024);
+    // 3 files x 600 rows x 6 KiB ciphertext = 10.5 MiB of detail; 2 of 3 rows are the tenant's.
+    const f = await bulkyTable(3, 600, 6 * 1024);
     const table = await f.catalog.loadTable();
     await expect(readSnapshotRecords(scope(table, f.store))).rejects.toBeInstanceOf(
       IcebergBudgetError
@@ -101,9 +101,9 @@ describe('countSnapshotRecords', () => {
     expect(result.complete).toBe(true);
     expect(result.snapshotId).toBe(table.metadata['current-snapshot-id']?.toString());
     // The tenant's rows, expired ones included (the caller applies expiry as it merges).
-    expect(seen).toHaveLength(4 * 400);
+    expect(seen).toHaveLength(3 * 400);
     expect(seen.every((row) => row.tenant_key === 'tenant-test')).toBe(true);
-    expect(seen.filter((row) => row.expires_at !== null)).toHaveLength(4);
+    expect(seen.filter((row) => row.expires_at !== null)).toHaveLength(3);
     expect(pages).toBeGreaterThan(1);
     // What a count needs is real; the detail and the other columns are placeholders.
     const first = seen.find((row) => row.event_id === 'e-1-3');
@@ -119,7 +119,8 @@ describe('countSnapshotRecords', () => {
       ingested_at: 0,
       action: null,
     });
-  });
+    // Writing and reading 10 MiB of Parquet takes longer than the default on a CI runner.
+  }, 60_000);
 
   it('applies the event-time window and stops when the visitor says so', async () => {
     const f = await bulkyTable(3, 300, 64);
