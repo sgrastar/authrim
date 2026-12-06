@@ -1,0 +1,617 @@
+{
+  "full": {
+    "input": {
+      "version": 1,
+      "kind": "authrim.key_manager_tenant_backup.v1",
+      "rsa": {
+        "secrets": {
+          "pairwise:b": {
+            "updatedAt": 3,
+            "active": {
+              "value": "v2",
+              "kid": "secret-2",
+              "createdAt": 2
+            },
+            "secretRef": "pairwise:b",
+            "previous": {
+              "createdAt": 1,
+              "value": "v1",
+              "kid": "secret-1"
+            }
+          },
+          "pairwise:a": {
+            "secretRef": "pairwise:a",
+            "active": {
+              "kid": "secret-a",
+              "value": "va",
+              "createdAt": 5
+            },
+            "updatedAt": 5
+          }
+        },
+        "lastRotation": 100,
+        "keys": [
+          {
+            "publicJWK": {
+              "kty": "RSA",
+              "n": "04Lf2KmbIIWYggLd6645reNkRYUI_2yh5137YM8Oma52V-ftwCCpssNKrzzlKt7aYAsl_7BL2XERYnyvHz_Hev-O8usBERrwyD_6Ej0oV5sCDxolpzmEeM02v4T14U-iZ2BYuPlAJwZ7LLrl11qdOsT3WeQLj6y3JbRW06M1zbbaKkti7MrRm2x6tHXQVbsBDgsegxAYe_0H6m-1sTm8E5YZG8IEWZJ66147A2NjLDDMZhLOv6vrc8CuL2YKdhUZ1ZvKLcorj-Q7LaanC4yf5hx9UlXDDHgMyT_QLNSIv6dUKeEMwLdY-hJMAevliKZrLMTOJZiWvs93KxfplCqmaw",
+              "e": "AQAB",
+              "kid": "rsa-old",
+              "use": "sig",
+              "alg": "RS256"
+            },
+            "kid": "rsa-old",
+            "status": "revoked",
+            "createdAt": 100,
+            "privatePEM": "-----BEGIN PRIVATE KEY-----\nMIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKYwggSiAgEAAoIBAQDTgt/YqZsghZiC\nAt3rrjmt42RFhQj/bKHnXftgzw6ZrnZX5+3AIKmyw0qvPOUq3tpgCyX/sEvZcRFi\nfK8fP8d6/47y6wERGvDIP/oSPShXmwIPGiWnOYR4zTa/hPXhT6JnYFi4+UAnBnss\nuuXXWp06xPdZ5AuPrLcltFbTozXNttoqS2LsytGbbHq0ddBVuwEOCx6DEBh7/Qfq\nb7WxObwTlhkbwgRZknrrXjsDY2MsMMxmEs6/q+tzwK4vZgp2FRnVm8otyiuP5Dst\npqcLjJ/mHH1SVcMMeAzJP9As1Ii/p1Qp4QzAt1j6EkwB6+WIpmssxM4lmJa+z3cr\nF+mUKqZrAgMBAAECggEAGAgL0zamC6JniwdfW9/zlBMSI/ydt+5e+4YylwkU4Wzb\nQQP21ThWKkZFGIxPL2PwT4REwNHbiazulZA8EiKxfANITx0DWy8Cl4X+rY7UTsEr\nu+KJJQBZ0aM4qrb6fCs2SmTof7prdGOooBLrerXux6wfEdAME5AYo7M4lZrldJCy\nkLWpSypzVE8ZNsGfGmdCpN2YC7Uu+Esjdk3A4n6v6VI8G1Zf9x3f0D2bj4wumrYY\nTHwH3unR3+HGX8mx/j/FhUwZ+xcLGVQtNj77lUrcUr1Rz8wMzKgTuXeGgoDPs/ln\nvQmv5hupHYG/p9zO8GPMIKoFAWF+ldoCTFx1xqghSQKBgQDx0Wz5G2PRO5zk68PH\ngPM/qoAYFWNixGViHHt9Gs3t41NG3TZs05LGkRa77/762tsKYy2lDNyIxNd+4Z2n\n6p50o56zYtA/g9npOkoB8wkdm4G6z6QI5yFEiSLEB2pR6dvfUMia6K6ke2U/Q6FB\nH/Mh+bp1Sqw8q/vUyjicCPqp+QKBgQDf6m6e31c/84tv7MzbFmwejfolCJVh7wJm\njA6eVSvCLZjmas9vtLFKpx2lO3oPzddnpuTmB2VTDPDpWAl/NsayIZuoX+SSPTeh\ntxNOeiHZKSjD29ozXmWjdlP56BHbILprZTyx6Zsd1GhOkOHmCh5GtsBTnZnBOwlm\nTbsaBt4MgwJ/OKzc3YWN33wZSY34VMnkOQe8/egFYyCkoloKl0ew/BBLdFBkcR0l\nSWS371RQbnrc25JjIEvjZCq+Vv6J9NEIUk4G5AREyp4cdI00y0Aq4sWPojkIOQ3y\nvh1mCIu0X35wCeblHWlrhSFmmW1AXgMe+NeO2+6kb5Pfcf/zRJ7WIQKBgQDTrIi6\ng6O1fwQ34IGgM0guckUgsUaWeB2q14gSQa3GONisKhjDHuvjCKxLwTgYrJyPDgSh\nOCifJEKyNFl1+1BGoOLHfy9S17A5nhoQPAC3i+NPlAxoNzqaFog4XRxULFJOqDuC\nbLYIsv2QGAKVNsd8TdLuuLPbKXYvUhgn+In9BQKBgQCV/8E0X0PwXA18OARHIKGV\nL9V/cm50hT3jMZRiTo7kP3IbNtXjwZmn6f+rnWn0alOs64268gtK7LTRHkSFiyXO\nYkibtL/eBFSTL1gF7bhd98XqSA9qNVfRLyvVsA2vF7lsHKt72llgOl4JQQOG7DYA\nyB+yXSVHiI/EQF9zH3uAiA==\n-----END PRIVATE KEY-----",
+            "revokedAt": 90,
+            "revokedReason": "compromised"
+          },
+          {
+            "publicJWK": {
+              "kty": "RSA",
+              "n": "04Lf2KmbIIWYggLd6645reNkRYUI_2yh5137YM8Oma52V-ftwCCpssNKrzzlKt7aYAsl_7BL2XERYnyvHz_Hev-O8usBERrwyD_6Ej0oV5sCDxolpzmEeM02v4T14U-iZ2BYuPlAJwZ7LLrl11qdOsT3WeQLj6y3JbRW06M1zbbaKkti7MrRm2x6tHXQVbsBDgsegxAYe_0H6m-1sTm8E5YZG8IEWZJ66147A2NjLDDMZhLOv6vrc8CuL2YKdhUZ1ZvKLcorj-Q7LaanC4yf5hx9UlXDDHgMyT_QLNSIv6dUKeEMwLdY-hJMAevliKZrLMTOJZiWvs93KxfplCqmaw",
+              "e": "AQAB",
+              "kid": "rsa-prev",
+              "use": "sig",
+              "alg": "RS256"
+            },
+            "kid": "rsa-prev",
+            "status": "overlap",
+            "createdAt": 100,
+            "privatePEM": "-----BEGIN PRIVATE KEY-----\nMIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKYwggSiAgEAAoIBAQDTgt/YqZsghZiC\nAt3rrjmt42RFhQj/bKHnXftgzw6ZrnZX5+3AIKmyw0qvPOUq3tpgCyX/sEvZcRFi\nfK8fP8d6/47y6wERGvDIP/oSPShXmwIPGiWnOYR4zTa/hPXhT6JnYFi4+UAnBnss\nuuXXWp06xPdZ5AuPrLcltFbTozXNttoqS2LsytGbbHq0ddBVuwEOCx6DEBh7/Qfq\nb7WxObwTlhkbwgRZknrrXjsDY2MsMMxmEs6/q+tzwK4vZgp2FRnVm8otyiuP5Dst\npqcLjJ/mHH1SVcMMeAzJP9As1Ii/p1Qp4QzAt1j6EkwB6+WIpmssxM4lmJa+z3cr\nF+mUKqZrAgMBAAECggEAGAgL0zamC6JniwdfW9/zlBMSI/ydt+5e+4YylwkU4Wzb\nQQP21ThWKkZFGIxPL2PwT4REwNHbiazulZA8EiKxfANITx0DWy8Cl4X+rY7UTsEr\nu+KJJQBZ0aM4qrb6fCs2SmTof7prdGOooBLrerXux6wfEdAME5AYo7M4lZrldJCy\nkLWpSypzVE8ZNsGfGmdCpN2YC7Uu+Esjdk3A4n6v6VI8G1Zf9x3f0D2bj4wumrYY\nTHwH3unR3+HGX8mx/j/FhUwZ+xcLGVQtNj77lUrcUr1Rz8wMzKgTuXeGgoDPs/ln\nvQmv5hupHYG/p9zO8GPMIKoFAWF+ldoCTFx1xqghSQKBgQDx0Wz5G2PRO5zk68PH\ngPM/qoAYFWNixGViHHt9Gs3t41NG3TZs05LGkRa77/762tsKYy2lDNyIxNd+4Z2n\n6p50o56zYtA/g9npOkoB8wkdm4G6z6QI5yFEiSLEB2pR6dvfUMia6K6ke2U/Q6FB\nH/Mh+bp1Sqw8q/vUyjicCPqp+QKBgQDf6m6e31c/84tv7MzbFmwejfolCJVh7wJm\njA6eVSvCLZjmas9vtLFKpx2lO3oPzddnpuTmB2VTDPDpWAl/NsayIZuoX+SSPTeh\ntxNOeiHZKSjD29ozXmWjdlP56BHbILprZTyx6Zsd1GhOkOHmCh5GtsBTnZnBOwlm\nTbsaBt4MgwJ/OKzc3YWN33wZSY34VMnkOQe8/egFYyCkoloKl0ew/BBLdFBkcR0l\nSWS371RQbnrc25JjIEvjZCq+Vv6J9NEIUk4G5AREyp4cdI00y0Aq4sWPojkIOQ3y\nvh1mCIu0X35wCeblHWlrhSFmmW1AXgMe+NeO2+6kb5Pfcf/zRJ7WIQKBgQDTrIi6\ng6O1fwQ34IGgM0guckUgsUaWeB2q14gSQa3GONisKhjDHuvjCKxLwTgYrJyPDgSh\nOCifJEKyNFl1+1BGoOLHfy9S17A5nhoQPAC3i+NPlAxoNzqaFog4XRxULFJOqDuC\nbLYIsv2QGAKVNsd8TdLuuLPbKXYvUhgn+In9BQKBgQCV/8E0X0PwXA18OARHIKGV\nL9V/cm50hT3jMZRiTo7kP3IbNtXjwZmn6f+rnWn0alOs64268gtK7LTRHkSFiyXO\nYkibtL/eBFSTL1gF7bhd98XqSA9qNVfRLyvVsA2vF7lsHKt72llgOl4JQQOG7DYA\nyB+yXSVHiI/EQF9zH3uAiA==\n-----END PRIVATE KEY-----",
+            "expiresAt": 900
+          },
+          {
+            "publicJWK": {
+              "kty": "RSA",
+              "n": "04Lf2KmbIIWYggLd6645reNkRYUI_2yh5137YM8Oma52V-ftwCCpssNKrzzlKt7aYAsl_7BL2XERYnyvHz_Hev-O8usBERrwyD_6Ej0oV5sCDxolpzmEeM02v4T14U-iZ2BYuPlAJwZ7LLrl11qdOsT3WeQLj6y3JbRW06M1zbbaKkti7MrRm2x6tHXQVbsBDgsegxAYe_0H6m-1sTm8E5YZG8IEWZJ66147A2NjLDDMZhLOv6vrc8CuL2YKdhUZ1ZvKLcorj-Q7LaanC4yf5hx9UlXDDHgMyT_QLNSIv6dUKeEMwLdY-hJMAevliKZrLMTOJZiWvs93KxfplCqmaw",
+              "e": "AQAB",
+              "kid": "rsa-a",
+              "use": "sig",
+              "alg": "RS256"
+            },
+            "kid": "rsa-a",
+            "status": "active",
+            "createdAt": 100,
+            "privatePEM": "-----BEGIN PRIVATE KEY-----\nMIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKYwggSiAgEAAoIBAQDTgt/YqZsghZiC\nAt3rrjmt42RFhQj/bKHnXftgzw6ZrnZX5+3AIKmyw0qvPOUq3tpgCyX/sEvZcRFi\nfK8fP8d6/47y6wERGvDIP/oSPShXmwIPGiWnOYR4zTa/hPXhT6JnYFi4+UAnBnss\nuuXXWp06xPdZ5AuPrLcltFbTozXNttoqS2LsytGbbHq0ddBVuwEOCx6DEBh7/Qfq\nb7WxObwTlhkbwgRZknrrXjsDY2MsMMxmEs6/q+tzwK4vZgp2FRnVm8otyiuP5Dst\npqcLjJ/mHH1SVcMMeAzJP9As1Ii/p1Qp4QzAt1j6EkwB6+WIpmssxM4lmJa+z3cr\nF+mUKqZrAgMBAAECggEAGAgL0zamC6JniwdfW9/zlBMSI/ydt+5e+4YylwkU4Wzb\nQQP21ThWKkZFGIxPL2PwT4REwNHbiazulZA8EiKxfANITx0DWy8Cl4X+rY7UTsEr\nu+KJJQBZ0aM4qrb6fCs2SmTof7prdGOooBLrerXux6wfEdAME5AYo7M4lZrldJCy\nkLWpSypzVE8ZNsGfGmdCpN2YC7Uu+Esjdk3A4n6v6VI8G1Zf9x3f0D2bj4wumrYY\nTHwH3unR3+HGX8mx/j/FhUwZ+xcLGVQtNj77lUrcUr1Rz8wMzKgTuXeGgoDPs/ln\nvQmv5hupHYG/p9zO8GPMIKoFAWF+ldoCTFx1xqghSQKBgQDx0Wz5G2PRO5zk68PH\ngPM/qoAYFWNixGViHHt9Gs3t41NG3TZs05LGkRa77/762tsKYy2lDNyIxNd+4Z2n\n6p50o56zYtA/g9npOkoB8wkdm4G6z6QI5yFEiSLEB2pR6dvfUMia6K6ke2U/Q6FB\nH/Mh+bp1Sqw8q/vUyjicCPqp+QKBgQDf6m6e31c/84tv7MzbFmwejfolCJVh7wJm\njA6eVSvCLZjmas9vtLFKpx2lO3oPzddnpuTmB2VTDPDpWAl/NsayIZuoX+SSPTeh\ntxNOeiHZKSjD29ozXmWjdlP56BHbILprZTyx6Zsd1GhOkOHmCh5GtsBTnZnBOwlm\nTbsaBt4MgwJ/OKzc3YWN33wZSY34VMnkOQe8/egFYyCkoloKl0ew/BBLdFBkcR0l\nSWS371RQbnrc25JjIEvjZCq+Vv6J9NEIUk4G5AREyp4cdI00y0Aq4sWPojkIOQ3y\nvh1mCIu0X35wCeblHWlrhSFmmW1AXgMe+NeO2+6kb5Pfcf/zRJ7WIQKBgQDTrIi6\ng6O1fwQ34IGgM0guckUgsUaWeB2q14gSQa3GONisKhjDHuvjCKxLwTgYrJyPDgSh\nOCifJEKyNFl1+1BGoOLHfy9S17A5nhoQPAC3i+NPlAxoNzqaFog4XRxULFJOqDuC\nbLYIsv2QGAKVNsd8TdLuuLPbKXYvUhgn+In9BQKBgQCV/8E0X0PwXA18OARHIKGV\nL9V/cm50hT3jMZRiTo7kP3IbNtXjwZmn6f+rnWn0alOs64268gtK7LTRHkSFiyXO\nYkibtL/eBFSTL1gF7bhd98XqSA9qNVfRLyvVsA2vF7lsHKt72llgOl4JQQOG7DYA\nyB+yXSVHiI/EQF9zH3uAiA==\n-----END PRIVATE KEY-----",
+            "certificatePEM": "-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----",
+            "certificateCreatedAt": 101,
+            "certificateSha256Thumbprint": "thumb"
+          }
+        ],
+        "activeKeyId": "rsa-a",
+        "config": {
+          "rotationIntervalDays": 90,
+          "retentionPeriodDays": 30
+        }
+      },
+      "vcEc": {
+        "config": {
+          "rotationIntervalDays": 90,
+          "retentionPeriodDays": 30
+        },
+        "lastRotation": null,
+        "keys": [
+          {
+            "curve": "P-256",
+            "publicJWK": {
+              "kty": "EC",
+              "x": "UUyYJJuq4zTsoe1RKwm2-lVENpWE6fAXWzfhlDKZ54o",
+              "y": "1D3ptpiKdo_Tqd7QcKEshcF346B9chp18y6_Q4LPFbU",
+              "crv": "P-256",
+              "kid": "vc-a",
+              "use": "sig",
+              "alg": "ES256"
+            },
+            "kid": "vc-a",
+            "algorithm": "ES256",
+            "status": "active",
+            "createdAt": 100,
+            "privatePEM": "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgoo+B/RZa1wWASWhx\n9N+Z9HDTmJVQ4Ab0bZ6oONrvJaihRANCAARRTJgkm6rjNOyh7VErCbb6VUQ2lYTp\n8BdbN+GUMpnnitQ96baYinaP06ne0HChLIXBd+OgfXIadfMuv0OCzxW1\n-----END PRIVATE KEY-----"
+          },
+          {
+            "curve": "P-256",
+            "publicJWK": {
+              "kty": "EC",
+              "x": "UUyYJJuq4zTsoe1RKwm2-lVENpWE6fAXWzfhlDKZ54o",
+              "y": "1D3ptpiKdo_Tqd7QcKEshcF346B9chp18y6_Q4LPFbU",
+              "crv": "P-256",
+              "kid": "vc-prev",
+              "use": "sig",
+              "alg": "ES256"
+            },
+            "kid": "vc-prev",
+            "algorithm": "ES256",
+            "status": "overlap",
+            "createdAt": 100,
+            "privatePEM": "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgoo+B/RZa1wWASWhx\n9N+Z9HDTmJVQ4Ab0bZ6oONrvJaihRANCAARRTJgkm6rjNOyh7VErCbb6VUQ2lYTp\n8BdbN+GUMpnnitQ96baYinaP06ne0HChLIXBd+OgfXIadfMuv0OCzxW1\n-----END PRIVATE KEY-----",
+            "expiresAt": 800
+          }
+        ],
+        "activeKeyIds": {
+          "ES512": null,
+          "ES256": "vc-a",
+          "ES384": null
+        },
+        "retiredPublicKeys": [
+          {
+            "retainUntil": 2000,
+            "kid": "vc-gone",
+            "algorithm": "ES256",
+            "publicJWK": {
+              "kty": "EC",
+              "x": "UUyYJJuq4zTsoe1RKwm2-lVENpWE6fAXWzfhlDKZ54o",
+              "y": "1D3ptpiKdo_Tqd7QcKEshcF346B9chp18y6_Q4LPFbU",
+              "crv": "P-256",
+              "kid": "vc-gone",
+              "use": "sig",
+              "alg": "ES256"
+            },
+            "retiredAt": 1000
+          }
+        ]
+      },
+      "oidcEs256": {
+        "keys": [
+          {
+            "curve": "P-256",
+            "publicJWK": {
+              "kty": "EC",
+              "x": "UUyYJJuq4zTsoe1RKwm2-lVENpWE6fAXWzfhlDKZ54o",
+              "y": "1D3ptpiKdo_Tqd7QcKEshcF346B9chp18y6_Q4LPFbU",
+              "crv": "P-256",
+              "kid": "es-a",
+              "use": "sig",
+              "alg": "ES256"
+            },
+            "kid": "es-a",
+            "algorithm": "ES256",
+            "status": "active",
+            "createdAt": 100,
+            "privatePEM": "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgoo+B/RZa1wWASWhx\n9N+Z9HDTmJVQ4Ab0bZ6oONrvJaihRANCAARRTJgkm6rjNOyh7VErCbb6VUQ2lYTp\n8BdbN+GUMpnnitQ96baYinaP06ne0HChLIXBd+OgfXIadfMuv0OCzxW1\n-----END PRIVATE KEY-----"
+          }
+        ],
+        "activeKeyId": "es-a",
+        "config": {
+          "rotationIntervalDays": 90,
+          "retentionPeriodDays": 30
+        },
+        "lastRotation": 100
+      },
+      "oidcPs256": {
+        "keys": [
+          {
+            "publicJWK": {
+              "kty": "RSA",
+              "n": "04Lf2KmbIIWYggLd6645reNkRYUI_2yh5137YM8Oma52V-ftwCCpssNKrzzlKt7aYAsl_7BL2XERYnyvHz_Hev-O8usBERrwyD_6Ej0oV5sCDxolpzmEeM02v4T14U-iZ2BYuPlAJwZ7LLrl11qdOsT3WeQLj6y3JbRW06M1zbbaKkti7MrRm2x6tHXQVbsBDgsegxAYe_0H6m-1sTm8E5YZG8IEWZJ66147A2NjLDDMZhLOv6vrc8CuL2YKdhUZ1ZvKLcorj-Q7LaanC4yf5hx9UlXDDHgMyT_QLNSIv6dUKeEMwLdY-hJMAevliKZrLMTOJZiWvs93KxfplCqmaw",
+              "e": "AQAB",
+              "kid": "ps-a",
+              "use": "sig",
+              "alg": "PS256"
+            },
+            "kid": "ps-a",
+            "status": "active",
+            "createdAt": 100,
+            "privatePEM": "-----BEGIN PRIVATE KEY-----\nMIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKYwggSiAgEAAoIBAQDTgt/YqZsghZiC\nAt3rrjmt42RFhQj/bKHnXftgzw6ZrnZX5+3AIKmyw0qvPOUq3tpgCyX/sEvZcRFi\nfK8fP8d6/47y6wERGvDIP/oSPShXmwIPGiWnOYR4zTa/hPXhT6JnYFi4+UAnBnss\nuuXXWp06xPdZ5AuPrLcltFbTozXNttoqS2LsytGbbHq0ddBVuwEOCx6DEBh7/Qfq\nb7WxObwTlhkbwgRZknrrXjsDY2MsMMxmEs6/q+tzwK4vZgp2FRnVm8otyiuP5Dst\npqcLjJ/mHH1SVcMMeAzJP9As1Ii/p1Qp4QzAt1j6EkwB6+WIpmssxM4lmJa+z3cr\nF+mUKqZrAgMBAAECggEAGAgL0zamC6JniwdfW9/zlBMSI/ydt+5e+4YylwkU4Wzb\nQQP21ThWKkZFGIxPL2PwT4REwNHbiazulZA8EiKxfANITx0DWy8Cl4X+rY7UTsEr\nu+KJJQBZ0aM4qrb6fCs2SmTof7prdGOooBLrerXux6wfEdAME5AYo7M4lZrldJCy\nkLWpSypzVE8ZNsGfGmdCpN2YC7Uu+Esjdk3A4n6v6VI8G1Zf9x3f0D2bj4wumrYY\nTHwH3unR3+HGX8mx/j/FhUwZ+xcLGVQtNj77lUrcUr1Rz8wMzKgTuXeGgoDPs/ln\nvQmv5hupHYG/p9zO8GPMIKoFAWF+ldoCTFx1xqghSQKBgQDx0Wz5G2PRO5zk68PH\ngPM/qoAYFWNixGViHHt9Gs3t41NG3TZs05LGkRa77/762tsKYy2lDNyIxNd+4Z2n\n6p50o56zYtA/g9npOkoB8wkdm4G6z6QI5yFEiSLEB2pR6dvfUMia6K6ke2U/Q6FB\nH/Mh+bp1Sqw8q/vUyjicCPqp+QKBgQDf6m6e31c/84tv7MzbFmwejfolCJVh7wJm\njA6eVSvCLZjmas9vtLFKpx2lO3oPzddnpuTmB2VTDPDpWAl/NsayIZuoX+SSPTeh\ntxNOeiHZKSjD29ozXmWjdlP56BHbILprZTyx6Zsd1GhOkOHmCh5GtsBTnZnBOwlm\nTbsaBt4MgwJ/OKzc3YWN33wZSY34VMnkOQe8/egFYyCkoloKl0ew/BBLdFBkcR0l\nSWS371RQbnrc25JjIEvjZCq+Vv6J9NEIUk4G5AREyp4cdI00y0Aq4sWPojkIOQ3y\nvh1mCIu0X35wCeblHWlrhSFmmW1AXgMe+NeO2+6kb5Pfcf/zRJ7WIQKBgQDTrIi6\ng6O1fwQ34IGgM0guckUgsUaWeB2q14gSQa3GONisKhjDHuvjCKxLwTgYrJyPDgSh\nOCifJEKyNFl1+1BGoOLHfy9S17A5nhoQPAC3i+NPlAxoNzqaFog4XRxULFJOqDuC\nbLYIsv2QGAKVNsd8TdLuuLPbKXYvUhgn+In9BQKBgQCV/8E0X0PwXA18OARHIKGV\nL9V/cm50hT3jMZRiTo7kP3IbNtXjwZmn6f+rnWn0alOs64268gtK7LTRHkSFiyXO\nYkibtL/eBFSTL1gF7bhd98XqSA9qNVfRLyvVsA2vF7lsHKt72llgOl4JQQOG7DYA\nyB+yXSVHiI/EQF9zH3uAiA==\n-----END PRIVATE KEY-----"
+          }
+        ],
+        "activeKeyId": "ps-a",
+        "config": {
+          "rotationIntervalDays": 90,
+          "retentionPeriodDays": 30
+        },
+        "lastRotation": 100
+      },
+      "requestObjectEnc": {
+        "keys": [
+          {
+            "publicJWK": {
+              "kty": "RSA",
+              "n": "04Lf2KmbIIWYggLd6645reNkRYUI_2yh5137YM8Oma52V-ftwCCpssNKrzzlKt7aYAsl_7BL2XERYnyvHz_Hev-O8usBERrwyD_6Ej0oV5sCDxolpzmEeM02v4T14U-iZ2BYuPlAJwZ7LLrl11qdOsT3WeQLj6y3JbRW06M1zbbaKkti7MrRm2x6tHXQVbsBDgsegxAYe_0H6m-1sTm8E5YZG8IEWZJ66147A2NjLDDMZhLOv6vrc8CuL2YKdhUZ1ZvKLcorj-Q7LaanC4yf5hx9UlXDDHgMyT_QLNSIv6dUKeEMwLdY-hJMAevliKZrLMTOJZiWvs93KxfplCqmaw",
+              "e": "AQAB",
+              "kid": "enc-a",
+              "use": "enc",
+              "alg": "RSA-OAEP-256"
+            },
+            "kid": "enc-a",
+            "status": "active",
+            "createdAt": 100,
+            "privatePEM": "-----BEGIN PRIVATE KEY-----\nMIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKYwggSiAgEAAoIBAQDTgt/YqZsghZiC\nAt3rrjmt42RFhQj/bKHnXftgzw6ZrnZX5+3AIKmyw0qvPOUq3tpgCyX/sEvZcRFi\nfK8fP8d6/47y6wERGvDIP/oSPShXmwIPGiWnOYR4zTa/hPXhT6JnYFi4+UAnBnss\nuuXXWp06xPdZ5AuPrLcltFbTozXNttoqS2LsytGbbHq0ddBVuwEOCx6DEBh7/Qfq\nb7WxObwTlhkbwgRZknrrXjsDY2MsMMxmEs6/q+tzwK4vZgp2FRnVm8otyiuP5Dst\npqcLjJ/mHH1SVcMMeAzJP9As1Ii/p1Qp4QzAt1j6EkwB6+WIpmssxM4lmJa+z3cr\nF+mUKqZrAgMBAAECggEAGAgL0zamC6JniwdfW9/zlBMSI/ydt+5e+4YylwkU4Wzb\nQQP21ThWKkZFGIxPL2PwT4REwNHbiazulZA8EiKxfANITx0DWy8Cl4X+rY7UTsEr\nu+KJJQBZ0aM4qrb6fCs2SmTof7prdGOooBLrerXux6wfEdAME5AYo7M4lZrldJCy\nkLWpSypzVE8ZNsGfGmdCpN2YC7Uu+Esjdk3A4n6v6VI8G1Zf9x3f0D2bj4wumrYY\nTHwH3unR3+HGX8mx/j/FhUwZ+xcLGVQtNj77lUrcUr1Rz8wMzKgTuXeGgoDPs/ln\nvQmv5hupHYG/p9zO8GPMIKoFAWF+ldoCTFx1xqghSQKBgQDx0Wz5G2PRO5zk68PH\ngPM/qoAYFWNixGViHHt9Gs3t41NG3TZs05LGkRa77/762tsKYy2lDNyIxNd+4Z2n\n6p50o56zYtA/g9npOkoB8wkdm4G6z6QI5yFEiSLEB2pR6dvfUMia6K6ke2U/Q6FB\nH/Mh+bp1Sqw8q/vUyjicCPqp+QKBgQDf6m6e31c/84tv7MzbFmwejfolCJVh7wJm\njA6eVSvCLZjmas9vtLFKpx2lO3oPzddnpuTmB2VTDPDpWAl/NsayIZuoX+SSPTeh\ntxNOeiHZKSjD29ozXmWjdlP56BHbILprZTyx6Zsd1GhOkOHmCh5GtsBTnZnBOwlm\nTbsaBt4MgwJ/OKzc3YWN33wZSY34VMnkOQe8/egFYyCkoloKl0ew/BBLdFBkcR0l\nSWS371RQbnrc25JjIEvjZCq+Vv6J9NEIUk4G5AREyp4cdI00y0Aq4sWPojkIOQ3y\nvh1mCIu0X35wCeblHWlrhSFmmW1AXgMe+NeO2+6kb5Pfcf/zRJ7WIQKBgQDTrIi6\ng6O1fwQ34IGgM0guckUgsUaWeB2q14gSQa3GONisKhjDHuvjCKxLwTgYrJyPDgSh\nOCifJEKyNFl1+1BGoOLHfy9S17A5nhoQPAC3i+NPlAxoNzqaFog4XRxULFJOqDuC\nbLYIsv2QGAKVNsd8TdLuuLPbKXYvUhgn+In9BQKBgQCV/8E0X0PwXA18OARHIKGV\nL9V/cm50hT3jMZRiTo7kP3IbNtXjwZmn6f+rnWn0alOs64268gtK7LTRHkSFiyXO\nYkibtL/eBFSTL1gF7bhd98XqSA9qNVfRLyvVsA2vF7lsHKt72llgOl4JQQOG7DYA\nyB+yXSVHiI/EQF9zH3uAiA==\n-----END PRIVATE KEY-----"
+          }
+        ],
+        "activeKeyId": "enc-a",
+        "config": {
+          "rotationIntervalDays": 90,
+          "retentionPeriodDays": 30
+        },
+        "lastRotation": 100
+      }
+    },
+    "normalizedJsonSha256": "f257bfac5b29c45e9d6990197a77f4fd4845c2304a5553b50f10c732bf6df6bb",
+    "encodedRowSha256": "7ab541ccc8ab1d2b8b05352aaa27f8ba13c232358d259d0e9b891e184326a18f"
+  },
+  "legacyAbsent": {
+    "input": {
+      "version": 1,
+      "kind": "authrim.key_manager_tenant_backup.v1",
+      "rsa": {
+        "secrets": {
+          "pairwise:b": {
+            "updatedAt": 3,
+            "active": {
+              "value": "v2",
+              "kid": "secret-2",
+              "createdAt": 2
+            },
+            "secretRef": "pairwise:b",
+            "previous": {
+              "createdAt": 1,
+              "value": "v1",
+              "kid": "secret-1"
+            }
+          },
+          "pairwise:a": {
+            "secretRef": "pairwise:a",
+            "active": {
+              "kid": "secret-a",
+              "value": "va",
+              "createdAt": 5
+            },
+            "updatedAt": 5
+          }
+        },
+        "lastRotation": 100,
+        "keys": [
+          {
+            "publicJWK": {
+              "kty": "RSA",
+              "n": "04Lf2KmbIIWYggLd6645reNkRYUI_2yh5137YM8Oma52V-ftwCCpssNKrzzlKt7aYAsl_7BL2XERYnyvHz_Hev-O8usBERrwyD_6Ej0oV5sCDxolpzmEeM02v4T14U-iZ2BYuPlAJwZ7LLrl11qdOsT3WeQLj6y3JbRW06M1zbbaKkti7MrRm2x6tHXQVbsBDgsegxAYe_0H6m-1sTm8E5YZG8IEWZJ66147A2NjLDDMZhLOv6vrc8CuL2YKdhUZ1ZvKLcorj-Q7LaanC4yf5hx9UlXDDHgMyT_QLNSIv6dUKeEMwLdY-hJMAevliKZrLMTOJZiWvs93KxfplCqmaw",
+              "e": "AQAB",
+              "kid": "rsa-old",
+              "use": "sig",
+              "alg": "RS256"
+            },
+            "kid": "rsa-old",
+            "status": "revoked",
+            "createdAt": 100,
+            "privatePEM": "-----BEGIN PRIVATE KEY-----\nMIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKYwggSiAgEAAoIBAQDTgt/YqZsghZiC\nAt3rrjmt42RFhQj/bKHnXftgzw6ZrnZX5+3AIKmyw0qvPOUq3tpgCyX/sEvZcRFi\nfK8fP8d6/47y6wERGvDIP/oSPShXmwIPGiWnOYR4zTa/hPXhT6JnYFi4+UAnBnss\nuuXXWp06xPdZ5AuPrLcltFbTozXNttoqS2LsytGbbHq0ddBVuwEOCx6DEBh7/Qfq\nb7WxObwTlhkbwgRZknrrXjsDY2MsMMxmEs6/q+tzwK4vZgp2FRnVm8otyiuP5Dst\npqcLjJ/mHH1SVcMMeAzJP9As1Ii/p1Qp4QzAt1j6EkwB6+WIpmssxM4lmJa+z3cr\nF+mUKqZrAgMBAAECggEAGAgL0zamC6JniwdfW9/zlBMSI/ydt+5e+4YylwkU4Wzb\nQQP21ThWKkZFGIxPL2PwT4REwNHbiazulZA8EiKxfANITx0DWy8Cl4X+rY7UTsEr\nu+KJJQBZ0aM4qrb6fCs2SmTof7prdGOooBLrerXux6wfEdAME5AYo7M4lZrldJCy\nkLWpSypzVE8ZNsGfGmdCpN2YC7Uu+Esjdk3A4n6v6VI8G1Zf9x3f0D2bj4wumrYY\nTHwH3unR3+HGX8mx/j/FhUwZ+xcLGVQtNj77lUrcUr1Rz8wMzKgTuXeGgoDPs/ln\nvQmv5hupHYG/p9zO8GPMIKoFAWF+ldoCTFx1xqghSQKBgQDx0Wz5G2PRO5zk68PH\ngPM/qoAYFWNixGViHHt9Gs3t41NG3TZs05LGkRa77/762tsKYy2lDNyIxNd+4Z2n\n6p50o56zYtA/g9npOkoB8wkdm4G6z6QI5yFEiSLEB2pR6dvfUMia6K6ke2U/Q6FB\nH/Mh+bp1Sqw8q/vUyjicCPqp+QKBgQDf6m6e31c/84tv7MzbFmwejfolCJVh7wJm\njA6eVSvCLZjmas9vtLFKpx2lO3oPzddnpuTmB2VTDPDpWAl/NsayIZuoX+SSPTeh\ntxNOeiHZKSjD29ozXmWjdlP56BHbILprZTyx6Zsd1GhOkOHmCh5GtsBTnZnBOwlm\nTbsaBt4MgwJ/OKzc3YWN33wZSY34VMnkOQe8/egFYyCkoloKl0ew/BBLdFBkcR0l\nSWS371RQbnrc25JjIEvjZCq+Vv6J9NEIUk4G5AREyp4cdI00y0Aq4sWPojkIOQ3y\nvh1mCIu0X35wCeblHWlrhSFmmW1AXgMe+NeO2+6kb5Pfcf/zRJ7WIQKBgQDTrIi6\ng6O1fwQ34IGgM0guckUgsUaWeB2q14gSQa3GONisKhjDHuvjCKxLwTgYrJyPDgSh\nOCifJEKyNFl1+1BGoOLHfy9S17A5nhoQPAC3i+NPlAxoNzqaFog4XRxULFJOqDuC\nbLYIsv2QGAKVNsd8TdLuuLPbKXYvUhgn+In9BQKBgQCV/8E0X0PwXA18OARHIKGV\nL9V/cm50hT3jMZRiTo7kP3IbNtXjwZmn6f+rnWn0alOs64268gtK7LTRHkSFiyXO\nYkibtL/eBFSTL1gF7bhd98XqSA9qNVfRLyvVsA2vF7lsHKt72llgOl4JQQOG7DYA\nyB+yXSVHiI/EQF9zH3uAiA==\n-----END PRIVATE KEY-----",
+            "revokedAt": 90,
+            "revokedReason": "compromised"
+          },
+          {
+            "publicJWK": {
+              "kty": "RSA",
+              "n": "04Lf2KmbIIWYggLd6645reNkRYUI_2yh5137YM8Oma52V-ftwCCpssNKrzzlKt7aYAsl_7BL2XERYnyvHz_Hev-O8usBERrwyD_6Ej0oV5sCDxolpzmEeM02v4T14U-iZ2BYuPlAJwZ7LLrl11qdOsT3WeQLj6y3JbRW06M1zbbaKkti7MrRm2x6tHXQVbsBDgsegxAYe_0H6m-1sTm8E5YZG8IEWZJ66147A2NjLDDMZhLOv6vrc8CuL2YKdhUZ1ZvKLcorj-Q7LaanC4yf5hx9UlXDDHgMyT_QLNSIv6dUKeEMwLdY-hJMAevliKZrLMTOJZiWvs93KxfplCqmaw",
+              "e": "AQAB",
+              "kid": "rsa-prev",
+              "use": "sig",
+              "alg": "RS256"
+            },
+            "kid": "rsa-prev",
+            "status": "overlap",
+            "createdAt": 100,
+            "privatePEM": "-----BEGIN PRIVATE KEY-----\nMIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKYwggSiAgEAAoIBAQDTgt/YqZsghZiC\nAt3rrjmt42RFhQj/bKHnXftgzw6ZrnZX5+3AIKmyw0qvPOUq3tpgCyX/sEvZcRFi\nfK8fP8d6/47y6wERGvDIP/oSPShXmwIPGiWnOYR4zTa/hPXhT6JnYFi4+UAnBnss\nuuXXWp06xPdZ5AuPrLcltFbTozXNttoqS2LsytGbbHq0ddBVuwEOCx6DEBh7/Qfq\nb7WxObwTlhkbwgRZknrrXjsDY2MsMMxmEs6/q+tzwK4vZgp2FRnVm8otyiuP5Dst\npqcLjJ/mHH1SVcMMeAzJP9As1Ii/p1Qp4QzAt1j6EkwB6+WIpmssxM4lmJa+z3cr\nF+mUKqZrAgMBAAECggEAGAgL0zamC6JniwdfW9/zlBMSI/ydt+5e+4YylwkU4Wzb\nQQP21ThWKkZFGIxPL2PwT4REwNHbiazulZA8EiKxfANITx0DWy8Cl4X+rY7UTsEr\nu+KJJQBZ0aM4qrb6fCs2SmTof7prdGOooBLrerXux6wfEdAME5AYo7M4lZrldJCy\nkLWpSypzVE8ZNsGfGmdCpN2YC7Uu+Esjdk3A4n6v6VI8G1Zf9x3f0D2bj4wumrYY\nTHwH3unR3+HGX8mx/j/FhUwZ+xcLGVQtNj77lUrcUr1Rz8wMzKgTuXeGgoDPs/ln\nvQmv5hupHYG/p9zO8GPMIKoFAWF+ldoCTFx1xqghSQKBgQDx0Wz5G2PRO5zk68PH\ngPM/qoAYFWNixGViHHt9Gs3t41NG3TZs05LGkRa77/762tsKYy2lDNyIxNd+4Z2n\n6p50o56zYtA/g9npOkoB8wkdm4G6z6QI5yFEiSLEB2pR6dvfUMia6K6ke2U/Q6FB\nH/Mh+bp1Sqw8q/vUyjicCPqp+QKBgQDf6m6e31c/84tv7MzbFmwejfolCJVh7wJm\njA6eVSvCLZjmas9vtLFKpx2lO3oPzddnpuTmB2VTDPDpWAl/NsayIZuoX+SSPTeh\ntxNOeiHZKSjD29ozXmWjdlP56BHbILprZTyx6Zsd1GhOkOHmCh5GtsBTnZnBOwlm\nTbsaBt4MgwJ/OKzc3YWN33wZSY34VMnkOQe8/egFYyCkoloKl0ew/BBLdFBkcR0l\nSWS371RQbnrc25JjIEvjZCq+Vv6J9NEIUk4G5AREyp4cdI00y0Aq4sWPojkIOQ3y\nvh1mCIu0X35wCeblHWlrhSFmmW1AXgMe+NeO2+6kb5Pfcf/zRJ7WIQKBgQDTrIi6\ng6O1fwQ34IGgM0guckUgsUaWeB2q14gSQa3GONisKhjDHuvjCKxLwTgYrJyPDgSh\nOCifJEKyNFl1+1BGoOLHfy9S17A5nhoQPAC3i+NPlAxoNzqaFog4XRxULFJOqDuC\nbLYIsv2QGAKVNsd8TdLuuLPbKXYvUhgn+In9BQKBgQCV/8E0X0PwXA18OARHIKGV\nL9V/cm50hT3jMZRiTo7kP3IbNtXjwZmn6f+rnWn0alOs64268gtK7LTRHkSFiyXO\nYkibtL/eBFSTL1gF7bhd98XqSA9qNVfRLyvVsA2vF7lsHKt72llgOl4JQQOG7DYA\nyB+yXSVHiI/EQF9zH3uAiA==\n-----END PRIVATE KEY-----",
+            "expiresAt": 900
+          },
+          {
+            "publicJWK": {
+              "kty": "RSA",
+              "n": "04Lf2KmbIIWYggLd6645reNkRYUI_2yh5137YM8Oma52V-ftwCCpssNKrzzlKt7aYAsl_7BL2XERYnyvHz_Hev-O8usBERrwyD_6Ej0oV5sCDxolpzmEeM02v4T14U-iZ2BYuPlAJwZ7LLrl11qdOsT3WeQLj6y3JbRW06M1zbbaKkti7MrRm2x6tHXQVbsBDgsegxAYe_0H6m-1sTm8E5YZG8IEWZJ66147A2NjLDDMZhLOv6vrc8CuL2YKdhUZ1ZvKLcorj-Q7LaanC4yf5hx9UlXDDHgMyT_QLNSIv6dUKeEMwLdY-hJMAevliKZrLMTOJZiWvs93KxfplCqmaw",
+              "e": "AQAB",
+              "kid": "rsa-a",
+              "use": "sig",
+              "alg": "RS256"
+            },
+            "kid": "rsa-a",
+            "status": "active",
+            "createdAt": 100,
+            "privatePEM": "-----BEGIN PRIVATE KEY-----\nMIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKYwggSiAgEAAoIBAQDTgt/YqZsghZiC\nAt3rrjmt42RFhQj/bKHnXftgzw6ZrnZX5+3AIKmyw0qvPOUq3tpgCyX/sEvZcRFi\nfK8fP8d6/47y6wERGvDIP/oSPShXmwIPGiWnOYR4zTa/hPXhT6JnYFi4+UAnBnss\nuuXXWp06xPdZ5AuPrLcltFbTozXNttoqS2LsytGbbHq0ddBVuwEOCx6DEBh7/Qfq\nb7WxObwTlhkbwgRZknrrXjsDY2MsMMxmEs6/q+tzwK4vZgp2FRnVm8otyiuP5Dst\npqcLjJ/mHH1SVcMMeAzJP9As1Ii/p1Qp4QzAt1j6EkwB6+WIpmssxM4lmJa+z3cr\nF+mUKqZrAgMBAAECggEAGAgL0zamC6JniwdfW9/zlBMSI/ydt+5e+4YylwkU4Wzb\nQQP21ThWKkZFGIxPL2PwT4REwNHbiazulZA8EiKxfANITx0DWy8Cl4X+rY7UTsEr\nu+KJJQBZ0aM4qrb6fCs2SmTof7prdGOooBLrerXux6wfEdAME5AYo7M4lZrldJCy\nkLWpSypzVE8ZNsGfGmdCpN2YC7Uu+Esjdk3A4n6v6VI8G1Zf9x3f0D2bj4wumrYY\nTHwH3unR3+HGX8mx/j/FhUwZ+xcLGVQtNj77lUrcUr1Rz8wMzKgTuXeGgoDPs/ln\nvQmv5hupHYG/p9zO8GPMIKoFAWF+ldoCTFx1xqghSQKBgQDx0Wz5G2PRO5zk68PH\ngPM/qoAYFWNixGViHHt9Gs3t41NG3TZs05LGkRa77/762tsKYy2lDNyIxNd+4Z2n\n6p50o56zYtA/g9npOkoB8wkdm4G6z6QI5yFEiSLEB2pR6dvfUMia6K6ke2U/Q6FB\nH/Mh+bp1Sqw8q/vUyjicCPqp+QKBgQDf6m6e31c/84tv7MzbFmwejfolCJVh7wJm\njA6eVSvCLZjmas9vtLFKpx2lO3oPzddnpuTmB2VTDPDpWAl/NsayIZuoX+SSPTeh\ntxNOeiHZKSjD29ozXmWjdlP56BHbILprZTyx6Zsd1GhOkOHmCh5GtsBTnZnBOwlm\nTbsaBt4MgwJ/OKzc3YWN33wZSY34VMnkOQe8/egFYyCkoloKl0ew/BBLdFBkcR0l\nSWS371RQbnrc25JjIEvjZCq+Vv6J9NEIUk4G5AREyp4cdI00y0Aq4sWPojkIOQ3y\nvh1mCIu0X35wCeblHWlrhSFmmW1AXgMe+NeO2+6kb5Pfcf/zRJ7WIQKBgQDTrIi6\ng6O1fwQ34IGgM0guckUgsUaWeB2q14gSQa3GONisKhjDHuvjCKxLwTgYrJyPDgSh\nOCifJEKyNFl1+1BGoOLHfy9S17A5nhoQPAC3i+NPlAxoNzqaFog4XRxULFJOqDuC\nbLYIsv2QGAKVNsd8TdLuuLPbKXYvUhgn+In9BQKBgQCV/8E0X0PwXA18OARHIKGV\nL9V/cm50hT3jMZRiTo7kP3IbNtXjwZmn6f+rnWn0alOs64268gtK7LTRHkSFiyXO\nYkibtL/eBFSTL1gF7bhd98XqSA9qNVfRLyvVsA2vF7lsHKt72llgOl4JQQOG7DYA\nyB+yXSVHiI/EQF9zH3uAiA==\n-----END PRIVATE KEY-----",
+            "certificatePEM": "-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----",
+            "certificateCreatedAt": 101,
+            "certificateSha256Thumbprint": "thumb"
+          }
+        ],
+        "activeKeyId": "rsa-a",
+        "config": {
+          "rotationIntervalDays": 90,
+          "retentionPeriodDays": 30
+        }
+      },
+      "vcEc": {
+        "config": {
+          "rotationIntervalDays": 90,
+          "retentionPeriodDays": 30
+        },
+        "lastRotation": null,
+        "keys": [
+          {
+            "curve": "P-256",
+            "publicJWK": {
+              "kty": "EC",
+              "x": "UUyYJJuq4zTsoe1RKwm2-lVENpWE6fAXWzfhlDKZ54o",
+              "y": "1D3ptpiKdo_Tqd7QcKEshcF346B9chp18y6_Q4LPFbU",
+              "crv": "P-256",
+              "kid": "vc-a",
+              "use": "sig",
+              "alg": "ES256"
+            },
+            "kid": "vc-a",
+            "algorithm": "ES256",
+            "status": "active",
+            "createdAt": 100,
+            "privatePEM": "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgoo+B/RZa1wWASWhx\n9N+Z9HDTmJVQ4Ab0bZ6oONrvJaihRANCAARRTJgkm6rjNOyh7VErCbb6VUQ2lYTp\n8BdbN+GUMpnnitQ96baYinaP06ne0HChLIXBd+OgfXIadfMuv0OCzxW1\n-----END PRIVATE KEY-----"
+          },
+          {
+            "curve": "P-256",
+            "publicJWK": {
+              "kty": "EC",
+              "x": "UUyYJJuq4zTsoe1RKwm2-lVENpWE6fAXWzfhlDKZ54o",
+              "y": "1D3ptpiKdo_Tqd7QcKEshcF346B9chp18y6_Q4LPFbU",
+              "crv": "P-256",
+              "kid": "vc-prev",
+              "use": "sig",
+              "alg": "ES256"
+            },
+            "kid": "vc-prev",
+            "algorithm": "ES256",
+            "status": "overlap",
+            "createdAt": 100,
+            "privatePEM": "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgoo+B/RZa1wWASWhx\n9N+Z9HDTmJVQ4Ab0bZ6oONrvJaihRANCAARRTJgkm6rjNOyh7VErCbb6VUQ2lYTp\n8BdbN+GUMpnnitQ96baYinaP06ne0HChLIXBd+OgfXIadfMuv0OCzxW1\n-----END PRIVATE KEY-----",
+            "expiresAt": 800
+          }
+        ],
+        "activeKeyIds": {
+          "ES512": null,
+          "ES256": "vc-a",
+          "ES384": null
+        }
+      },
+      "oidcEs256": {
+        "keys": [
+          {
+            "curve": "P-256",
+            "publicJWK": {
+              "kty": "EC",
+              "x": "UUyYJJuq4zTsoe1RKwm2-lVENpWE6fAXWzfhlDKZ54o",
+              "y": "1D3ptpiKdo_Tqd7QcKEshcF346B9chp18y6_Q4LPFbU",
+              "crv": "P-256",
+              "kid": "es-a",
+              "use": "sig",
+              "alg": "ES256"
+            },
+            "kid": "es-a",
+            "algorithm": "ES256",
+            "status": "active",
+            "createdAt": 100,
+            "privatePEM": "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgoo+B/RZa1wWASWhx\n9N+Z9HDTmJVQ4Ab0bZ6oONrvJaihRANCAARRTJgkm6rjNOyh7VErCbb6VUQ2lYTp\n8BdbN+GUMpnnitQ96baYinaP06ne0HChLIXBd+OgfXIadfMuv0OCzxW1\n-----END PRIVATE KEY-----"
+          }
+        ],
+        "activeKeyId": "es-a",
+        "config": {
+          "rotationIntervalDays": 90,
+          "retentionPeriodDays": 30
+        },
+        "lastRotation": 100
+      },
+      "oidcPs256": {
+        "keys": [
+          {
+            "publicJWK": {
+              "kty": "RSA",
+              "n": "04Lf2KmbIIWYggLd6645reNkRYUI_2yh5137YM8Oma52V-ftwCCpssNKrzzlKt7aYAsl_7BL2XERYnyvHz_Hev-O8usBERrwyD_6Ej0oV5sCDxolpzmEeM02v4T14U-iZ2BYuPlAJwZ7LLrl11qdOsT3WeQLj6y3JbRW06M1zbbaKkti7MrRm2x6tHXQVbsBDgsegxAYe_0H6m-1sTm8E5YZG8IEWZJ66147A2NjLDDMZhLOv6vrc8CuL2YKdhUZ1ZvKLcorj-Q7LaanC4yf5hx9UlXDDHgMyT_QLNSIv6dUKeEMwLdY-hJMAevliKZrLMTOJZiWvs93KxfplCqmaw",
+              "e": "AQAB",
+              "kid": "ps-a",
+              "use": "sig",
+              "alg": "PS256"
+            },
+            "kid": "ps-a",
+            "status": "active",
+            "createdAt": 100,
+            "privatePEM": "-----BEGIN PRIVATE KEY-----\nMIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKYwggSiAgEAAoIBAQDTgt/YqZsghZiC\nAt3rrjmt42RFhQj/bKHnXftgzw6ZrnZX5+3AIKmyw0qvPOUq3tpgCyX/sEvZcRFi\nfK8fP8d6/47y6wERGvDIP/oSPShXmwIPGiWnOYR4zTa/hPXhT6JnYFi4+UAnBnss\nuuXXWp06xPdZ5AuPrLcltFbTozXNttoqS2LsytGbbHq0ddBVuwEOCx6DEBh7/Qfq\nb7WxObwTlhkbwgRZknrrXjsDY2MsMMxmEs6/q+tzwK4vZgp2FRnVm8otyiuP5Dst\npqcLjJ/mHH1SVcMMeAzJP9As1Ii/p1Qp4QzAt1j6EkwB6+WIpmssxM4lmJa+z3cr\nF+mUKqZrAgMBAAECggEAGAgL0zamC6JniwdfW9/zlBMSI/ydt+5e+4YylwkU4Wzb\nQQP21ThWKkZFGIxPL2PwT4REwNHbiazulZA8EiKxfANITx0DWy8Cl4X+rY7UTsEr\nu+KJJQBZ0aM4qrb6fCs2SmTof7prdGOooBLrerXux6wfEdAME5AYo7M4lZrldJCy\nkLWpSypzVE8ZNsGfGmdCpN2YC7Uu+Esjdk3A4n6v6VI8G1Zf9x3f0D2bj4wumrYY\nTHwH3unR3+HGX8mx/j/FhUwZ+xcLGVQtNj77lUrcUr1Rz8wMzKgTuXeGgoDPs/ln\nvQmv5hupHYG/p9zO8GPMIKoFAWF+ldoCTFx1xqghSQKBgQDx0Wz5G2PRO5zk68PH\ngPM/qoAYFWNixGViHHt9Gs3t41NG3TZs05LGkRa77/762tsKYy2lDNyIxNd+4Z2n\n6p50o56zYtA/g9npOkoB8wkdm4G6z6QI5yFEiSLEB2pR6dvfUMia6K6ke2U/Q6FB\nH/Mh+bp1Sqw8q/vUyjicCPqp+QKBgQDf6m6e31c/84tv7MzbFmwejfolCJVh7wJm\njA6eVSvCLZjmas9vtLFKpx2lO3oPzddnpuTmB2VTDPDpWAl/NsayIZuoX+SSPTeh\ntxNOeiHZKSjD29ozXmWjdlP56BHbILprZTyx6Zsd1GhOkOHmCh5GtsBTnZnBOwlm\nTbsaBt4MgwJ/OKzc3YWN33wZSY34VMnkOQe8/egFYyCkoloKl0ew/BBLdFBkcR0l\nSWS371RQbnrc25JjIEvjZCq+Vv6J9NEIUk4G5AREyp4cdI00y0Aq4sWPojkIOQ3y\nvh1mCIu0X35wCeblHWlrhSFmmW1AXgMe+NeO2+6kb5Pfcf/zRJ7WIQKBgQDTrIi6\ng6O1fwQ34IGgM0guckUgsUaWeB2q14gSQa3GONisKhjDHuvjCKxLwTgYrJyPDgSh\nOCifJEKyNFl1+1BGoOLHfy9S17A5nhoQPAC3i+NPlAxoNzqaFog4XRxULFJOqDuC\nbLYIsv2QGAKVNsd8TdLuuLPbKXYvUhgn+In9BQKBgQCV/8E0X0PwXA18OARHIKGV\nL9V/cm50hT3jMZRiTo7kP3IbNtXjwZmn6f+rnWn0alOs64268gtK7LTRHkSFiyXO\nYkibtL/eBFSTL1gF7bhd98XqSA9qNVfRLyvVsA2vF7lsHKt72llgOl4JQQOG7DYA\nyB+yXSVHiI/EQF9zH3uAiA==\n-----END PRIVATE KEY-----"
+          }
+        ],
+        "activeKeyId": "ps-a",
+        "config": {
+          "rotationIntervalDays": 90,
+          "retentionPeriodDays": 30
+        },
+        "lastRotation": 100
+      }
+    },
+    "normalizedJsonSha256": "6459488323425d94f9cf22145435845cec604f0a669708d411bf3268c51725b8",
+    "encodedRowSha256": "c1fa26451fc57890a9ff4402a6ef2a51121a331c0399ce425865b7a7ca4f027d"
+  },
+  "legacyEmpty": {
+    "input": {
+      "version": 1,
+      "kind": "authrim.key_manager_tenant_backup.v1",
+      "rsa": {
+        "secrets": {
+          "pairwise:b": {
+            "updatedAt": 3,
+            "active": {
+              "value": "v2",
+              "kid": "secret-2",
+              "createdAt": 2
+            },
+            "secretRef": "pairwise:b",
+            "previous": {
+              "createdAt": 1,
+              "value": "v1",
+              "kid": "secret-1"
+            }
+          },
+          "pairwise:a": {
+            "secretRef": "pairwise:a",
+            "active": {
+              "kid": "secret-a",
+              "value": "va",
+              "createdAt": 5
+            },
+            "updatedAt": 5
+          }
+        },
+        "lastRotation": 100,
+        "keys": [
+          {
+            "publicJWK": {
+              "kty": "RSA",
+              "n": "04Lf2KmbIIWYggLd6645reNkRYUI_2yh5137YM8Oma52V-ftwCCpssNKrzzlKt7aYAsl_7BL2XERYnyvHz_Hev-O8usBERrwyD_6Ej0oV5sCDxolpzmEeM02v4T14U-iZ2BYuPlAJwZ7LLrl11qdOsT3WeQLj6y3JbRW06M1zbbaKkti7MrRm2x6tHXQVbsBDgsegxAYe_0H6m-1sTm8E5YZG8IEWZJ66147A2NjLDDMZhLOv6vrc8CuL2YKdhUZ1ZvKLcorj-Q7LaanC4yf5hx9UlXDDHgMyT_QLNSIv6dUKeEMwLdY-hJMAevliKZrLMTOJZiWvs93KxfplCqmaw",
+              "e": "AQAB",
+              "kid": "rsa-old",
+              "use": "sig",
+              "alg": "RS256"
+            },
+            "kid": "rsa-old",
+            "status": "revoked",
+            "createdAt": 100,
+            "privatePEM": "-----BEGIN PRIVATE KEY-----\nMIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKYwggSiAgEAAoIBAQDTgt/YqZsghZiC\nAt3rrjmt42RFhQj/bKHnXftgzw6ZrnZX5+3AIKmyw0qvPOUq3tpgCyX/sEvZcRFi\nfK8fP8d6/47y6wERGvDIP/oSPShXmwIPGiWnOYR4zTa/hPXhT6JnYFi4+UAnBnss\nuuXXWp06xPdZ5AuPrLcltFbTozXNttoqS2LsytGbbHq0ddBVuwEOCx6DEBh7/Qfq\nb7WxObwTlhkbwgRZknrrXjsDY2MsMMxmEs6/q+tzwK4vZgp2FRnVm8otyiuP5Dst\npqcLjJ/mHH1SVcMMeAzJP9As1Ii/p1Qp4QzAt1j6EkwB6+WIpmssxM4lmJa+z3cr\nF+mUKqZrAgMBAAECggEAGAgL0zamC6JniwdfW9/zlBMSI/ydt+5e+4YylwkU4Wzb\nQQP21ThWKkZFGIxPL2PwT4REwNHbiazulZA8EiKxfANITx0DWy8Cl4X+rY7UTsEr\nu+KJJQBZ0aM4qrb6fCs2SmTof7prdGOooBLrerXux6wfEdAME5AYo7M4lZrldJCy\nkLWpSypzVE8ZNsGfGmdCpN2YC7Uu+Esjdk3A4n6v6VI8G1Zf9x3f0D2bj4wumrYY\nTHwH3unR3+HGX8mx/j/FhUwZ+xcLGVQtNj77lUrcUr1Rz8wMzKgTuXeGgoDPs/ln\nvQmv5hupHYG/p9zO8GPMIKoFAWF+ldoCTFx1xqghSQKBgQDx0Wz5G2PRO5zk68PH\ngPM/qoAYFWNixGViHHt9Gs3t41NG3TZs05LGkRa77/762tsKYy2lDNyIxNd+4Z2n\n6p50o56zYtA/g9npOkoB8wkdm4G6z6QI5yFEiSLEB2pR6dvfUMia6K6ke2U/Q6FB\nH/Mh+bp1Sqw8q/vUyjicCPqp+QKBgQDf6m6e31c/84tv7MzbFmwejfolCJVh7wJm\njA6eVSvCLZjmas9vtLFKpx2lO3oPzddnpuTmB2VTDPDpWAl/NsayIZuoX+SSPTeh\ntxNOeiHZKSjD29ozXmWjdlP56BHbILprZTyx6Zsd1GhOkOHmCh5GtsBTnZnBOwlm\nTbsaBt4MgwJ/OKzc3YWN33wZSY34VMnkOQe8/egFYyCkoloKl0ew/BBLdFBkcR0l\nSWS371RQbnrc25JjIEvjZCq+Vv6J9NEIUk4G5AREyp4cdI00y0Aq4sWPojkIOQ3y\nvh1mCIu0X35wCeblHWlrhSFmmW1AXgMe+NeO2+6kb5Pfcf/zRJ7WIQKBgQDTrIi6\ng6O1fwQ34IGgM0guckUgsUaWeB2q14gSQa3GONisKhjDHuvjCKxLwTgYrJyPDgSh\nOCifJEKyNFl1+1BGoOLHfy9S17A5nhoQPAC3i+NPlAxoNzqaFog4XRxULFJOqDuC\nbLYIsv2QGAKVNsd8TdLuuLPbKXYvUhgn+In9BQKBgQCV/8E0X0PwXA18OARHIKGV\nL9V/cm50hT3jMZRiTo7kP3IbNtXjwZmn6f+rnWn0alOs64268gtK7LTRHkSFiyXO\nYkibtL/eBFSTL1gF7bhd98XqSA9qNVfRLyvVsA2vF7lsHKt72llgOl4JQQOG7DYA\nyB+yXSVHiI/EQF9zH3uAiA==\n-----END PRIVATE KEY-----",
+            "revokedAt": 90,
+            "revokedReason": "compromised"
+          },
+          {
+            "publicJWK": {
+              "kty": "RSA",
+              "n": "04Lf2KmbIIWYggLd6645reNkRYUI_2yh5137YM8Oma52V-ftwCCpssNKrzzlKt7aYAsl_7BL2XERYnyvHz_Hev-O8usBERrwyD_6Ej0oV5sCDxolpzmEeM02v4T14U-iZ2BYuPlAJwZ7LLrl11qdOsT3WeQLj6y3JbRW06M1zbbaKkti7MrRm2x6tHXQVbsBDgsegxAYe_0H6m-1sTm8E5YZG8IEWZJ66147A2NjLDDMZhLOv6vrc8CuL2YKdhUZ1ZvKLcorj-Q7LaanC4yf5hx9UlXDDHgMyT_QLNSIv6dUKeEMwLdY-hJMAevliKZrLMTOJZiWvs93KxfplCqmaw",
+              "e": "AQAB",
+              "kid": "rsa-prev",
+              "use": "sig",
+              "alg": "RS256"
+            },
+            "kid": "rsa-prev",
+            "status": "overlap",
+            "createdAt": 100,
+            "privatePEM": "-----BEGIN PRIVATE KEY-----\nMIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKYwggSiAgEAAoIBAQDTgt/YqZsghZiC\nAt3rrjmt42RFhQj/bKHnXftgzw6ZrnZX5+3AIKmyw0qvPOUq3tpgCyX/sEvZcRFi\nfK8fP8d6/47y6wERGvDIP/oSPShXmwIPGiWnOYR4zTa/hPXhT6JnYFi4+UAnBnss\nuuXXWp06xPdZ5AuPrLcltFbTozXNttoqS2LsytGbbHq0ddBVuwEOCx6DEBh7/Qfq\nb7WxObwTlhkbwgRZknrrXjsDY2MsMMxmEs6/q+tzwK4vZgp2FRnVm8otyiuP5Dst\npqcLjJ/mHH1SVcMMeAzJP9As1Ii/p1Qp4QzAt1j6EkwB6+WIpmssxM4lmJa+z3cr\nF+mUKqZrAgMBAAECggEAGAgL0zamC6JniwdfW9/zlBMSI/ydt+5e+4YylwkU4Wzb\nQQP21ThWKkZFGIxPL2PwT4REwNHbiazulZA8EiKxfANITx0DWy8Cl4X+rY7UTsEr\nu+KJJQBZ0aM4qrb6fCs2SmTof7prdGOooBLrerXux6wfEdAME5AYo7M4lZrldJCy\nkLWpSypzVE8ZNsGfGmdCpN2YC7Uu+Esjdk3A4n6v6VI8G1Zf9x3f0D2bj4wumrYY\nTHwH3unR3+HGX8mx/j/FhUwZ+xcLGVQtNj77lUrcUr1Rz8wMzKgTuXeGgoDPs/ln\nvQmv5hupHYG/p9zO8GPMIKoFAWF+ldoCTFx1xqghSQKBgQDx0Wz5G2PRO5zk68PH\ngPM/qoAYFWNixGViHHt9Gs3t41NG3TZs05LGkRa77/762tsKYy2lDNyIxNd+4Z2n\n6p50o56zYtA/g9npOkoB8wkdm4G6z6QI5yFEiSLEB2pR6dvfUMia6K6ke2U/Q6FB\nH/Mh+bp1Sqw8q/vUyjicCPqp+QKBgQDf6m6e31c/84tv7MzbFmwejfolCJVh7wJm\njA6eVSvCLZjmas9vtLFKpx2lO3oPzddnpuTmB2VTDPDpWAl/NsayIZuoX+SSPTeh\ntxNOeiHZKSjD29ozXmWjdlP56BHbILprZTyx6Zsd1GhOkOHmCh5GtsBTnZnBOwlm\nTbsaBt4MgwJ/OKzc3YWN33wZSY34VMnkOQe8/egFYyCkoloKl0ew/BBLdFBkcR0l\nSWS371RQbnrc25JjIEvjZCq+Vv6J9NEIUk4G5AREyp4cdI00y0Aq4sWPojkIOQ3y\nvh1mCIu0X35wCeblHWlrhSFmmW1AXgMe+NeO2+6kb5Pfcf/zRJ7WIQKBgQDTrIi6\ng6O1fwQ34IGgM0guckUgsUaWeB2q14gSQa3GONisKhjDHuvjCKxLwTgYrJyPDgSh\nOCifJEKyNFl1+1BGoOLHfy9S17A5nhoQPAC3i+NPlAxoNzqaFog4XRxULFJOqDuC\nbLYIsv2QGAKVNsd8TdLuuLPbKXYvUhgn+In9BQKBgQCV/8E0X0PwXA18OARHIKGV\nL9V/cm50hT3jMZRiTo7kP3IbNtXjwZmn6f+rnWn0alOs64268gtK7LTRHkSFiyXO\nYkibtL/eBFSTL1gF7bhd98XqSA9qNVfRLyvVsA2vF7lsHKt72llgOl4JQQOG7DYA\nyB+yXSVHiI/EQF9zH3uAiA==\n-----END PRIVATE KEY-----",
+            "expiresAt": 900
+          },
+          {
+            "publicJWK": {
+              "kty": "RSA",
+              "n": "04Lf2KmbIIWYggLd6645reNkRYUI_2yh5137YM8Oma52V-ftwCCpssNKrzzlKt7aYAsl_7BL2XERYnyvHz_Hev-O8usBERrwyD_6Ej0oV5sCDxolpzmEeM02v4T14U-iZ2BYuPlAJwZ7LLrl11qdOsT3WeQLj6y3JbRW06M1zbbaKkti7MrRm2x6tHXQVbsBDgsegxAYe_0H6m-1sTm8E5YZG8IEWZJ66147A2NjLDDMZhLOv6vrc8CuL2YKdhUZ1ZvKLcorj-Q7LaanC4yf5hx9UlXDDHgMyT_QLNSIv6dUKeEMwLdY-hJMAevliKZrLMTOJZiWvs93KxfplCqmaw",
+              "e": "AQAB",
+              "kid": "rsa-a",
+              "use": "sig",
+              "alg": "RS256"
+            },
+            "kid": "rsa-a",
+            "status": "active",
+            "createdAt": 100,
+            "privatePEM": "-----BEGIN PRIVATE KEY-----\nMIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKYwggSiAgEAAoIBAQDTgt/YqZsghZiC\nAt3rrjmt42RFhQj/bKHnXftgzw6ZrnZX5+3AIKmyw0qvPOUq3tpgCyX/sEvZcRFi\nfK8fP8d6/47y6wERGvDIP/oSPShXmwIPGiWnOYR4zTa/hPXhT6JnYFi4+UAnBnss\nuuXXWp06xPdZ5AuPrLcltFbTozXNttoqS2LsytGbbHq0ddBVuwEOCx6DEBh7/Qfq\nb7WxObwTlhkbwgRZknrrXjsDY2MsMMxmEs6/q+tzwK4vZgp2FRnVm8otyiuP5Dst\npqcLjJ/mHH1SVcMMeAzJP9As1Ii/p1Qp4QzAt1j6EkwB6+WIpmssxM4lmJa+z3cr\nF+mUKqZrAgMBAAECggEAGAgL0zamC6JniwdfW9/zlBMSI/ydt+5e+4YylwkU4Wzb\nQQP21ThWKkZFGIxPL2PwT4REwNHbiazulZA8EiKxfANITx0DWy8Cl4X+rY7UTsEr\nu+KJJQBZ0aM4qrb6fCs2SmTof7prdGOooBLrerXux6wfEdAME5AYo7M4lZrldJCy\nkLWpSypzVE8ZNsGfGmdCpN2YC7Uu+Esjdk3A4n6v6VI8G1Zf9x3f0D2bj4wumrYY\nTHwH3unR3+HGX8mx/j/FhUwZ+xcLGVQtNj77lUrcUr1Rz8wMzKgTuXeGgoDPs/ln\nvQmv5hupHYG/p9zO8GPMIKoFAWF+ldoCTFx1xqghSQKBgQDx0Wz5G2PRO5zk68PH\ngPM/qoAYFWNixGViHHt9Gs3t41NG3TZs05LGkRa77/762tsKYy2lDNyIxNd+4Z2n\n6p50o56zYtA/g9npOkoB8wkdm4G6z6QI5yFEiSLEB2pR6dvfUMia6K6ke2U/Q6FB\nH/Mh+bp1Sqw8q/vUyjicCPqp+QKBgQDf6m6e31c/84tv7MzbFmwejfolCJVh7wJm\njA6eVSvCLZjmas9vtLFKpx2lO3oPzddnpuTmB2VTDPDpWAl/NsayIZuoX+SSPTeh\ntxNOeiHZKSjD29ozXmWjdlP56BHbILprZTyx6Zsd1GhOkOHmCh5GtsBTnZnBOwlm\nTbsaBt4MgwJ/OKzc3YWN33wZSY34VMnkOQe8/egFYyCkoloKl0ew/BBLdFBkcR0l\nSWS371RQbnrc25JjIEvjZCq+Vv6J9NEIUk4G5AREyp4cdI00y0Aq4sWPojkIOQ3y\nvh1mCIu0X35wCeblHWlrhSFmmW1AXgMe+NeO2+6kb5Pfcf/zRJ7WIQKBgQDTrIi6\ng6O1fwQ34IGgM0guckUgsUaWeB2q14gSQa3GONisKhjDHuvjCKxLwTgYrJyPDgSh\nOCifJEKyNFl1+1BGoOLHfy9S17A5nhoQPAC3i+NPlAxoNzqaFog4XRxULFJOqDuC\nbLYIsv2QGAKVNsd8TdLuuLPbKXYvUhgn+In9BQKBgQCV/8E0X0PwXA18OARHIKGV\nL9V/cm50hT3jMZRiTo7kP3IbNtXjwZmn6f+rnWn0alOs64268gtK7LTRHkSFiyXO\nYkibtL/eBFSTL1gF7bhd98XqSA9qNVfRLyvVsA2vF7lsHKt72llgOl4JQQOG7DYA\nyB+yXSVHiI/EQF9zH3uAiA==\n-----END PRIVATE KEY-----",
+            "certificatePEM": "-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----",
+            "certificateCreatedAt": 101,
+            "certificateSha256Thumbprint": "thumb"
+          }
+        ],
+        "activeKeyId": "rsa-a",
+        "config": {
+          "rotationIntervalDays": 90,
+          "retentionPeriodDays": 30
+        }
+      },
+      "vcEc": {
+        "config": {
+          "rotationIntervalDays": 90,
+          "retentionPeriodDays": 30
+        },
+        "lastRotation": null,
+        "keys": [
+          {
+            "curve": "P-256",
+            "publicJWK": {
+              "kty": "EC",
+              "x": "UUyYJJuq4zTsoe1RKwm2-lVENpWE6fAXWzfhlDKZ54o",
+              "y": "1D3ptpiKdo_Tqd7QcKEshcF346B9chp18y6_Q4LPFbU",
+              "crv": "P-256",
+              "kid": "vc-a",
+              "use": "sig",
+              "alg": "ES256"
+            },
+            "kid": "vc-a",
+            "algorithm": "ES256",
+            "status": "active",
+            "createdAt": 100,
+            "privatePEM": "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgoo+B/RZa1wWASWhx\n9N+Z9HDTmJVQ4Ab0bZ6oONrvJaihRANCAARRTJgkm6rjNOyh7VErCbb6VUQ2lYTp\n8BdbN+GUMpnnitQ96baYinaP06ne0HChLIXBd+OgfXIadfMuv0OCzxW1\n-----END PRIVATE KEY-----"
+          },
+          {
+            "curve": "P-256",
+            "publicJWK": {
+              "kty": "EC",
+              "x": "UUyYJJuq4zTsoe1RKwm2-lVENpWE6fAXWzfhlDKZ54o",
+              "y": "1D3ptpiKdo_Tqd7QcKEshcF346B9chp18y6_Q4LPFbU",
+              "crv": "P-256",
+              "kid": "vc-prev",
+              "use": "sig",
+              "alg": "ES256"
+            },
+            "kid": "vc-prev",
+            "algorithm": "ES256",
+            "status": "overlap",
+            "createdAt": 100,
+            "privatePEM": "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgoo+B/RZa1wWASWhx\n9N+Z9HDTmJVQ4Ab0bZ6oONrvJaihRANCAARRTJgkm6rjNOyh7VErCbb6VUQ2lYTp\n8BdbN+GUMpnnitQ96baYinaP06ne0HChLIXBd+OgfXIadfMuv0OCzxW1\n-----END PRIVATE KEY-----",
+            "expiresAt": 800
+          }
+        ],
+        "activeKeyIds": {
+          "ES512": null,
+          "ES256": "vc-a",
+          "ES384": null
+        },
+        "retiredPublicKeys": []
+      },
+      "oidcEs256": {
+        "keys": [
+          {
+            "curve": "P-256",
+            "publicJWK": {
+              "kty": "EC",
+              "x": "UUyYJJuq4zTsoe1RKwm2-lVENpWE6fAXWzfhlDKZ54o",
+              "y": "1D3ptpiKdo_Tqd7QcKEshcF346B9chp18y6_Q4LPFbU",
+              "crv": "P-256",
+              "kid": "es-a",
+              "use": "sig",
+              "alg": "ES256"
+            },
+            "kid": "es-a",
+            "algorithm": "ES256",
+            "status": "active",
+            "createdAt": 100,
+            "privatePEM": "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgoo+B/RZa1wWASWhx\n9N+Z9HDTmJVQ4Ab0bZ6oONrvJaihRANCAARRTJgkm6rjNOyh7VErCbb6VUQ2lYTp\n8BdbN+GUMpnnitQ96baYinaP06ne0HChLIXBd+OgfXIadfMuv0OCzxW1\n-----END PRIVATE KEY-----"
+          }
+        ],
+        "activeKeyId": "es-a",
+        "config": {
+          "rotationIntervalDays": 90,
+          "retentionPeriodDays": 30
+        },
+        "lastRotation": 100
+      },
+      "oidcPs256": {
+        "keys": [
+          {
+            "publicJWK": {
+              "kty": "RSA",
+              "n": "04Lf2KmbIIWYggLd6645reNkRYUI_2yh5137YM8Oma52V-ftwCCpssNKrzzlKt7aYAsl_7BL2XERYnyvHz_Hev-O8usBERrwyD_6Ej0oV5sCDxolpzmEeM02v4T14U-iZ2BYuPlAJwZ7LLrl11qdOsT3WeQLj6y3JbRW06M1zbbaKkti7MrRm2x6tHXQVbsBDgsegxAYe_0H6m-1sTm8E5YZG8IEWZJ66147A2NjLDDMZhLOv6vrc8CuL2YKdhUZ1ZvKLcorj-Q7LaanC4yf5hx9UlXDDHgMyT_QLNSIv6dUKeEMwLdY-hJMAevliKZrLMTOJZiWvs93KxfplCqmaw",
+              "e": "AQAB",
+              "kid": "ps-a",
+              "use": "sig",
+              "alg": "PS256"
+            },
+            "kid": "ps-a",
+            "status": "active",
+            "createdAt": 100,
+            "privatePEM": "-----BEGIN PRIVATE KEY-----\nMIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKYwggSiAgEAAoIBAQDTgt/YqZsghZiC\nAt3rrjmt42RFhQj/bKHnXftgzw6ZrnZX5+3AIKmyw0qvPOUq3tpgCyX/sEvZcRFi\nfK8fP8d6/47y6wERGvDIP/oSPShXmwIPGiWnOYR4zTa/hPXhT6JnYFi4+UAnBnss\nuuXXWp06xPdZ5AuPrLcltFbTozXNttoqS2LsytGbbHq0ddBVuwEOCx6DEBh7/Qfq\nb7WxObwTlhkbwgRZknrrXjsDY2MsMMxmEs6/q+tzwK4vZgp2FRnVm8otyiuP5Dst\npqcLjJ/mHH1SVcMMeAzJP9As1Ii/p1Qp4QzAt1j6EkwB6+WIpmssxM4lmJa+z3cr\nF+mUKqZrAgMBAAECggEAGAgL0zamC6JniwdfW9/zlBMSI/ydt+5e+4YylwkU4Wzb\nQQP21ThWKkZFGIxPL2PwT4REwNHbiazulZA8EiKxfANITx0DWy8Cl4X+rY7UTsEr\nu+KJJQBZ0aM4qrb6fCs2SmTof7prdGOooBLrerXux6wfEdAME5AYo7M4lZrldJCy\nkLWpSypzVE8ZNsGfGmdCpN2YC7Uu+Esjdk3A4n6v6VI8G1Zf9x3f0D2bj4wumrYY\nTHwH3unR3+HGX8mx/j/FhUwZ+xcLGVQtNj77lUrcUr1Rz8wMzKgTuXeGgoDPs/ln\nvQmv5hupHYG/p9zO8GPMIKoFAWF+ldoCTFx1xqghSQKBgQDx0Wz5G2PRO5zk68PH\ngPM/qoAYFWNixGViHHt9Gs3t41NG3TZs05LGkRa77/762tsKYy2lDNyIxNd+4Z2n\n6p50o56zYtA/g9npOkoB8wkdm4G6z6QI5yFEiSLEB2pR6dvfUMia6K6ke2U/Q6FB\nH/Mh+bp1Sqw8q/vUyjicCPqp+QKBgQDf6m6e31c/84tv7MzbFmwejfolCJVh7wJm\njA6eVSvCLZjmas9vtLFKpx2lO3oPzddnpuTmB2VTDPDpWAl/NsayIZuoX+SSPTeh\ntxNOeiHZKSjD29ozXmWjdlP56BHbILprZTyx6Zsd1GhOkOHmCh5GtsBTnZnBOwlm\nTbsaBt4MgwJ/OKzc3YWN33wZSY34VMnkOQe8/egFYyCkoloKl0ew/BBLdFBkcR0l\nSWS371RQbnrc25JjIEvjZCq+Vv6J9NEIUk4G5AREyp4cdI00y0Aq4sWPojkIOQ3y\nvh1mCIu0X35wCeblHWlrhSFmmW1AXgMe+NeO2+6kb5Pfcf/zRJ7WIQKBgQDTrIi6\ng6O1fwQ34IGgM0guckUgsUaWeB2q14gSQa3GONisKhjDHuvjCKxLwTgYrJyPDgSh\nOCifJEKyNFl1+1BGoOLHfy9S17A5nhoQPAC3i+NPlAxoNzqaFog4XRxULFJOqDuC\nbLYIsv2QGAKVNsd8TdLuuLPbKXYvUhgn+In9BQKBgQCV/8E0X0PwXA18OARHIKGV\nL9V/cm50hT3jMZRiTo7kP3IbNtXjwZmn6f+rnWn0alOs64268gtK7LTRHkSFiyXO\nYkibtL/eBFSTL1gF7bhd98XqSA9qNVfRLyvVsA2vF7lsHKt72llgOl4JQQOG7DYA\nyB+yXSVHiI/EQF9zH3uAiA==\n-----END PRIVATE KEY-----"
+          }
+        ],
+        "activeKeyId": "ps-a",
+        "config": {
+          "rotationIntervalDays": 90,
+          "retentionPeriodDays": 30
+        },
+        "lastRotation": 100
+      }
+    },
+    "normalizedJsonSha256": "3ddda6f2c9b3a7e46be8eb1e90f6f4f0f7e947ac9c569d749c557b8af32e717c",
+    "encodedRowSha256": "d2b82539671f41adf77538136bfec46e2ac7c5a7f521b4480aab37abceb76e32"
+  }
+}
