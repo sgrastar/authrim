@@ -23,10 +23,16 @@ import {
 } from '@authrim/ar-lib-core/services/log-iceberg-config';
 import {
   createLogIcebergCatalog,
+  createLogIcebergObjectStore,
   type LogIcebergCatalogEnv,
 } from '@authrim/ar-lib-core/services/log-iceberg-catalog';
 import { logIcebergPublicationVisibleSql } from '@authrim/ar-lib-core/services/log-iceberg-store';
-import { LOG_ARCHIVE_READ_LIMITS, type IcebergLoadedTable } from '@authrim/ar-lib-logging/iceberg';
+import {
+  HOT_MANIFEST_REWRITE_THRESHOLD,
+  LOG_ARCHIVE_READ_LIMITS,
+  hotManifestStatus,
+  type IcebergLoadedTable,
+} from '@authrim/ar-lib-logging/iceberg';
 import {
   LOGGING_ADMIN_AUDIT_COVERAGE_REGISTRY,
   summarizeAdminAuditCoverage,
@@ -84,6 +90,16 @@ export interface LogPlatformArchiveStatus {
     selected: 'current' | 'r2_sql';
     source: 'kv' | 'env' | 'default';
     r2_sql_token_bound: boolean;
+  } | null;
+  /**
+   * Platform callers only: how many data manifests the hot table's current snapshot lists (a
+   * current-engine read opens each one) and when the manifest rewrite last ran. Null when the
+   * table or the bucket binding cannot be read, or in the scheduled mode.
+   */
+  hot_manifests: {
+    data_manifests: number;
+    rewrite_threshold: number;
+    last_rewrite_at: number | null;
   } | null;
   /** Outcome of the 24-hour admin audit read through the ordinary read path. */
   read_probe: {
@@ -191,6 +207,10 @@ export interface LogPlatformReadProbe {
 export interface BuildLogPlatformStatusInput {
   env: LogIcebergSettingsEnv & LogIcebergCatalogEnv;
   adapter: DatabaseAdapter;
+  /** Injected in tests; reads the manifest list through the archive bucket binding by default. */
+  hotManifestStatus?: (
+    table: IcebergLoadedTable
+  ) => Promise<{ dataManifests: number; lastRewriteAt: number | null }>;
   repository?: Pick<
     AdminLoggingControlRepository,
     'detectCatalogRepairFindings' | 'readCoverageLastCheckedAt'
@@ -324,6 +344,27 @@ async function describeQueryEngine(
   }
 }
 
+async function describeHotManifests(
+  input: BuildLogPlatformStatusInput,
+  table: IcebergLoadedTable
+): Promise<LogPlatformArchiveStatus['hot_manifests']> {
+  try {
+    const status = await (
+      input.hotManifestStatus ??
+      ((loaded: IcebergLoadedTable) =>
+        hotManifestStatus({ table: loaded, store: createLogIcebergObjectStore(input.env, loaded) }))
+    )(table);
+    return {
+      data_manifests: status.dataManifests,
+      rewrite_threshold: HOT_MANIFEST_REWRITE_THRESHOLD,
+      last_rewrite_at: status.lastRewriteAt,
+    };
+  } catch {
+    // The view must not fail because the bucket binding or the manifest list is unreadable.
+    return null;
+  }
+}
+
 async function describeArchive(
   input: BuildLogPlatformStatusInput
 ): Promise<{ archive: LogPlatformArchiveStatus; config: LogIcebergConfig | null }> {
@@ -340,6 +381,7 @@ async function describeArchive(
     table: null,
     table_size_hint: null,
     query_engine: null,
+    hot_manifests: null,
     read_probe: input.readProbe,
   };
   // The engine and the token do not depend on the archive being configured.
@@ -377,6 +419,8 @@ async function describeArchive(
         data_files_over_limit:
           typeof files === 'number' && files > LOG_ARCHIVE_READ_LIMITS.maxFiles,
       };
+      if (config.mode === 'pipeline')
+        archive.hot_manifests = await describeHotManifests(input, table);
     }
   } catch (error) {
     archive.reachability_error = errorCode(error);
