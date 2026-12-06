@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { sampleLogPlatformStatus } from '#lib/api/fake/log-platform-fake.js';
 import type { LogPlatformArchive } from '#lib/api/log-platform.js';
-import { honoursR2Sql, storageWarnings } from './storage-topology-model';
+import { honoursR2Sql, hotManifestsDue, storageWarnings } from './storage-topology-model';
 
 function archive(
 	engine: NonNullable<LogPlatformArchive['query_engine']> | null,
@@ -53,5 +53,24 @@ describe('honoursR2Sql', () => {
 		expect(honoursR2Sql({ mode: 'pipeline', local_staging_only: true })).toBe(false);
 		expect(honoursR2Sql({ mode: 'scheduled', local_staging_only: false })).toBe(false);
 		expect(honoursR2Sql({ mode: null, local_staging_only: false })).toBe(false);
+	});
+});
+
+describe('hotManifestsDue', () => {
+	const hot = (data_manifests: number | null) =>
+		({
+			hot_manifests:
+				data_manifests === null
+					? null
+					: { data_manifests, rewrite_threshold: 16, last_rewrite_at: null }
+		}) as Pick<LogPlatformArchive, 'hot_manifests'>;
+
+	it('is due only above the threshold', () => {
+		expect(hotManifestsDue(hot(16))).toBe(false);
+		expect(hotManifestsDue(hot(17))).toBe(true);
+	});
+
+	it('is quiet when the count is unknown', () => {
+		expect(hotManifestsDue(hot(null))).toBe(false);
 	});
 });

@@ -69,6 +69,16 @@ export interface LogPlatformArchive {
 		source: 'kv' | 'env' | 'default';
 		r2_sql_token_bound: boolean;
 	} | null;
+	/**
+	 * Platform callers only: how many data manifests the hot table lists (a current-engine read
+	 * opens each one), the count above which the maintenance folds them, and when it last did.
+	 * Null when the table or the bucket cannot be read.
+	 */
+	hot_manifests: {
+		data_manifests: number;
+		rewrite_threshold: number;
+		last_rewrite_at: number | null;
+	} | null;
 	read_probe: LogPlatformReadProbe;
 }
 

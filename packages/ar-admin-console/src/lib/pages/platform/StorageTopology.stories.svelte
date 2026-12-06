@@ -90,6 +90,24 @@
 </Story>
 
 <Story
+	name="Manifests over the threshold"
+	play={async ({ canvasElement }) => {
+		const canvas = within(canvasElement);
+		await canvas.findByText(t('stor.manifests.due'));
+		await expect(canvas.getByText('34 / 16')).toBeInTheDocument();
+		await expect(canvas.getByText(t('stor.manifests.never'))).toBeInTheDocument();
+	}}
+>
+	{#snippet template()}
+		<StorageTopology
+			logPlatform={createFakeLogPlatform({ scenario: 'manifests-due', delay: 80 })}
+			settings={createFakeSettings({ access: () => platform, latency: 100 })}
+			access={platform}
+		/>
+	{/snippet}
+</Story>
+
+<Story
 	name="Token not deployed yet"
 	play={async ({ canvasElement }) => {
 		const canvas = within(canvasElement);

@@ -22,6 +22,10 @@ export const arStorageTopology: Record<keyof typeof jaStorageTopology, string> =
 	'stor.token': 'رمز قراءة R2 SQL',
 	'stor.token.bound': 'تم توزيعه',
 	'stor.token.missing': 'لم يتم توزيعه',
+	'stor.manifests': 'ملفات البيان للبيانات / حد الدمج',
+	'stor.manifests.last': 'آخر دمج لملفات البيان',
+	'stor.manifests.never': 'لم يحدث بعد',
+	'stor.manifests.due': 'عدد ملفات البيان للبيانات يتجاوز الحد. سيدمجها تشغيل الصيانة التالي.',
 	'stor.warn.tokenMissing':
 		'تم اختيار r2_sql لكن هذا النشر لا يحتوي على رمز قراءة R2 SQL، لذا تفشل كل قراءات السجلات. وزّع الرمز (setup update) أو ارجع إلى current.',
 	'stor.warn.tokenMissingPick': 'لا تختر r2_sql ما دام الرمز غير موزّع: ستفشل كل قراءات السجلات.',

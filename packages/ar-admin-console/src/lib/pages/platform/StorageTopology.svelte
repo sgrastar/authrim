@@ -13,7 +13,8 @@
 	import PageHeader from '#lib/ui/patterns/PageHeader.svelte';
 	import Badge from '#lib/ui/primitives/Badge.svelte';
 	import Page from '#lib/ui/templates/Page.svelte';
-	import { storageWarnings } from './storage-topology-model';
+	import DateTime from '#lib/ui/time/DateTime.svelte';
+	import { hotManifestsDue, storageWarnings } from './storage-topology-model';
 
 	/**
 	 * Platform → Infrastructure → Storage topology: where the platform keeps its data. Only the
@@ -68,6 +69,7 @@
 	}
 
 	const warnings = $derived(archive ? storageWarnings(archive) : []);
+	const hotDue = $derived(archive ? hotManifestsDue(archive) : false);
 	const modeKey = $derived(
 		!archive || !archive.configured
 			? 'stor.mode.unconfigured'
@@ -98,7 +100,22 @@
 						{t(engine.r2_sql_token_bound ? 'stor.token.bound' : 'stor.token.missing')}
 					</Badge>
 				</DetailItem>
+				{#if archive.hot_manifests}
+					<DetailItem label={t('stor.manifests')}>
+						{archive.hot_manifests.data_manifests} / {archive.hot_manifests.rewrite_threshold}
+					</DetailItem>
+					<DetailItem label={t('stor.manifests.last')}>
+						{#if archive.hot_manifests.last_rewrite_at !== null}
+							<DateTime value={archive.hot_manifests.last_rewrite_at} />
+						{:else}
+							{t('stor.manifests.never')}
+						{/if}
+					</DetailItem>
+				{/if}
 			</DetailList>
+			{#if hotDue}
+				<Callout tone="info">{t('stor.manifests.due')}</Callout>
+			{/if}
 			{#each warnings as warning (warning)}
 				<Callout tone={warning === 'token_missing' ? 'danger' : 'warning'} live>
 					{t(
