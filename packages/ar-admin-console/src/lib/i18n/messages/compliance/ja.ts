@@ -43,6 +43,8 @@ export const jaCompliance = {
 	'cmp.fact.retentionOk': 'すべての区分が予定どおり削除されています',
 	'cmp.fact.audit': '直近30日のエントリ {entries} 件',
 	'cmp.fact.auditNotQueryable': '監査ログの保存先をここから検索できません（{status}）',
+	'cmp.fact.auditReadIncomplete':
+		'監査ログの直近30日分を読み切れませんでした。しばらくしてからもう一度お試しください',
 	'cmp.fact.adminMfa': '管理者 {total} 人中 {with} 人がパスキーあり',
 	'cmp.fact.mfaEnforced': '既定 {aal}・スコープ {scopes} 件で必須',
 	'cmp.fact.mfaNotEnforced': 'AAL2 以上を求める認可はありません',
