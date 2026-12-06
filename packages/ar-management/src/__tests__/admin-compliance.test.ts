@@ -4,7 +4,13 @@ const mocks = vi.hoisted(() => ({
   core: { query: vi.fn(), queryOne: vi.fn(), execute: vi.fn() },
   admin: { queryOne: vi.fn() },
   auditDb: { queryOne: vi.fn() },
-  adminAuditDb: { queryOne: vi.fn() },
+  countLogRows: vi.fn<
+    (input: { tenantId: string; dataset: string; fromMs?: number; toMs?: number }) => Promise<{
+      count: number;
+      at_least: boolean;
+      coverage: { complete: boolean };
+    }>
+  >(),
   hotSupport: vi.fn(),
   audit: vi.fn(),
   logger: { error: vi.fn(), warn: vi.fn() },
@@ -17,14 +23,8 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock('../log-read-adapter', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../log-read-adapter')>();
-  return {
-    ...actual,
-    // The admin audit log is read on its own; the end-user log through the hot-query adapter.
-    createLogReadAdapter: (input: { adapter: unknown; dataset: string }) => ({
-      adapter: input.dataset === 'admin.admin_audit_log' ? mocks.adminAuditDb : input.adapter,
-      coverage: () => undefined,
-    }),
-  };
+  // Both audit logs are counted through the archive's counting read, never materialized.
+  return { ...actual, countLogRows: mocks.countLogRows };
 });
 
 vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
@@ -103,7 +103,9 @@ describe('admin compliance APIs', () => {
     mocks.core.execute.mockResolvedValue({ success: true, rowsAffected: 1 });
     mocks.admin.queryOne.mockResolvedValue(null);
     mocks.auditDb.queryOne.mockResolvedValue(null);
-    mocks.adminAuditDb.queryOne.mockReset().mockResolvedValue({ last_30_days: 0 });
+    mocks.countLogRows
+      .mockReset()
+      .mockResolvedValue({ count: 0, at_least: false, coverage: { complete: false } });
     mocks.hotSupport.mockReturnValue({ supported: false, status: 'not_supported' });
     mocks.audit.mockResolvedValue(undefined);
     mocks.resolveStores.mockResolvedValue([{ source: {}, bindingRef: 'DB_PII' }]);
@@ -189,10 +191,13 @@ describe('admin compliance APIs', () => {
       pii_retention_days: 365,
       total_entries: null,
       entries_last_30_days: null,
+      entries_last_30_days_at_least: false,
       admin_total_entries: null,
       admin_entries_last_30_days: null,
+      admin_entries_last_30_days_at_least: false,
       hot_query_status: 'not_supported',
     });
+    expect(mocks.countLogRows).not.toHaveBeenCalled();
     expect(body.data_retention).toEqual({ expired_records: 2, attention: [] });
     expect(body.mfa.users.with_any).toBe(9);
     expect(body.accounts).toEqual({ pending_deletions: 3 });
@@ -221,31 +226,35 @@ describe('admin compliance APIs', () => {
   it('counts audit entries of the last 30 days where the audit log can be queried', async () => {
     mocks.hotSupport.mockReturnValueOnce({
       supported: true,
-      context: { adapter: mocks.auditDb, createdAtUnit: 'seconds' },
+      context: { adapter: mocks.auditDb, mode: 'event_log' },
     });
-    mocks.auditDb.queryOne.mockResolvedValueOnce({ last_30_days: 0 });
-    const before = Math.floor(Date.now() / 1000);
+    const before = Date.now();
     const body = (await (await adminComplianceStatusHandler(context())).json()) as Record<
       string,
       any
     >;
-    // All-time totals are never counted: the archive reader materializes what it counts.
+    // All-time totals are never counted; the window is counted, not read.
     expect(body.audit_log).toMatchObject({
       total_entries: null,
       entries_last_30_days: 0,
+      entries_last_30_days_at_least: false,
       admin_total_entries: null,
       admin_entries_last_30_days: 0,
+      admin_entries_last_30_days_at_least: false,
       hot_query_status: 'supported',
     });
-    // Only the 30-day window is read, bounded by created_at in the query itself.
-    const [sql, params] = mocks.auditDb.queryOne.mock.calls[0] as [string, unknown[]];
-    expect(sql).toMatch(/SELECT COUNT\(\*\) AS last_30_days\s+FROM audit_events/);
-    expect(sql).toContain('WHERE tenant_id = ? AND created_at >= ?');
-    expect(sql).not.toContain('AS total');
-    expect(params[0]).toBe('tenant-a');
-    const boundary = Number(params[1]);
-    expect(boundary).toBeGreaterThan(before - 31 * 24 * 60 * 60);
-    expect(boundary).toBeLessThanOrEqual(before - 29 * 24 * 60 * 60);
+    expect(mocks.auditDb.queryOne).not.toHaveBeenCalled();
+    // The end-user log of the profile, then the admin log, each over the last 30 days (ms).
+    expect(mocks.countLogRows).toHaveBeenCalledTimes(2);
+    const calls = mocks.countLogRows.mock.calls.map((call) => call[0] as Record<string, unknown>);
+    expect(calls.map((call) => call.dataset)).toEqual(['core.event_log', 'admin.admin_audit_log']);
+    for (const call of calls) {
+      expect(call.tenantId).toBe('tenant-a');
+      expect(call).not.toHaveProperty('toMs');
+      const boundary = Number(call.fromMs);
+      expect(boundary).toBeGreaterThan(before - 31 * 24 * 60 * 60 * 1000);
+      expect(boundary).toBeLessThanOrEqual(before - 29 * 24 * 60 * 60 * 1000);
+    }
     expect(
       (body.checks as Array<{ id: string; status: string }>).find(
         (check) => check.id === 'audit_logging'
@@ -253,19 +262,31 @@ describe('admin compliance APIs', () => {
     ).toBe('warning');
   });
 
+  it('counts the legacy audit log for a legacy profile', async () => {
+    mocks.hotSupport.mockReturnValueOnce({
+      supported: true,
+      context: { adapter: mocks.auditDb, mode: 'legacy' },
+    });
+    await adminComplianceStatusHandler(context());
+    expect(mocks.countLogRows.mock.calls.map((call) => call[0].dataset)).toEqual([
+      'core.audit_log',
+      'admin.admin_audit_log',
+    ]);
+  });
+
   it('counts admin audit records, and a tenant with only admin activity is being audited', async () => {
     mocks.hotSupport.mockReturnValueOnce({
       supported: true,
-      context: { adapter: mocks.auditDb, createdAtUnit: 'seconds' },
+      context: { adapter: mocks.auditDb, mode: 'event_log' },
     });
-    mocks.auditDb.queryOne.mockResolvedValueOnce({ last_30_days: 0 });
-    mocks.adminAuditDb.queryOne.mockResolvedValueOnce({ last_30_days: 2 });
-    const before = Date.now();
+    mocks.countLogRows
+      .mockResolvedValueOnce({ count: 0, at_least: false, coverage: { complete: false } })
+      .mockResolvedValueOnce({ count: 2, at_least: false, coverage: { complete: false } });
     const body = await (
       await adminComplianceStatusHandler(context())
     ).json<{
       audit_log: Record<string, unknown>;
-      checks: Array<{ id: string; status: string }>;
+      checks: Array<{ id: string; status: string; facts: Record<string, unknown> }>;
     }>();
     expect(body.audit_log).toMatchObject({
       total_entries: null,
@@ -275,33 +296,54 @@ describe('admin compliance APIs', () => {
     });
     const check = body.checks.find((candidate) => candidate.id === 'audit_logging');
     expect(check?.status).toBe('compliant');
-    // The admin log keeps milliseconds: the 30-day boundary is passed in milliseconds.
-    const [sql, params] = mocks.adminAuditDb.queryOne.mock.calls[0] as [string, unknown[]];
-    expect(sql).toContain('FROM admin_audit_log');
-    expect(sql).toContain('WHERE tenant_id = ? AND created_at >= ?');
-    expect(params[0]).toBe('tenant-a');
-    const boundary = Number(params[1]);
-    expect(boundary).toBeGreaterThan(before - 31 * 24 * 60 * 60 * 1000);
-    expect(boundary).toBeLessThanOrEqual(before - 29 * 24 * 60 * 60 * 1000);
+    expect(check?.facts).toEqual({ hot_query_status: 'supported', entries_last_30_days: 2 });
+  });
+
+  it('reports a count that stopped at the ceiling as a floor', async () => {
+    mocks.hotSupport.mockReturnValueOnce({
+      supported: true,
+      context: { adapter: mocks.auditDb, mode: 'event_log' },
+    });
+    mocks.countLogRows
+      .mockResolvedValueOnce({ count: 10_000, at_least: true, coverage: { complete: false } })
+      .mockResolvedValueOnce({ count: 7, at_least: false, coverage: { complete: false } });
+    const body = await (
+      await adminComplianceStatusHandler(context())
+    ).json<{
+      audit_log: Record<string, unknown>;
+      checks: Array<{ id: string; status: string; facts: Record<string, unknown> }>;
+    }>();
+    expect(body.audit_log).toMatchObject({
+      entries_last_30_days: 10_000,
+      entries_last_30_days_at_least: true,
+      admin_entries_last_30_days: 7,
+      admin_entries_last_30_days_at_least: false,
+    });
+    const check = body.checks.find((candidate) => candidate.id === 'audit_logging');
+    expect(check?.status).toBe('compliant');
+    expect(check?.facts).toEqual({
+      hot_query_status: 'supported',
+      entries_last_30_days: 10_007,
+      entries_last_30_days_at_least: true,
+    });
   });
 
   it.each([
-    [
-      'end-user',
-      () => mocks.auditDb.queryOne.mockRejectedValueOnce(new LogQueryIncompleteError('x')),
-    ],
+    ['end-user', () => mocks.countLogRows.mockRejectedValueOnce(new LogQueryIncompleteError('x'))],
     [
       'admin',
-      () => mocks.adminAuditDb.queryOne.mockRejectedValueOnce(new LogQueryIncompleteError('x')),
+      () =>
+        mocks.countLogRows
+          .mockResolvedValueOnce({ count: 5, at_least: false, coverage: { complete: false } })
+          .mockRejectedValueOnce(new LogQueryIncompleteError('x')),
     ],
   ])(
     'reports the audit log as read_incomplete, not 503, when the %s window cannot be read',
     async (_which, fail) => {
       mocks.hotSupport.mockReturnValueOnce({
         supported: true,
-        context: { adapter: mocks.auditDb, createdAtUnit: 'seconds' },
+        context: { adapter: mocks.auditDb, mode: 'event_log' },
       });
-      mocks.auditDb.queryOne.mockResolvedValue({ last_30_days: 5 });
       fail();
       const response = await adminComplianceStatusHandler(context());
       expect(response.status).toBe(200);
@@ -337,9 +379,9 @@ describe('admin compliance APIs', () => {
   it('still answers 503 when the audit count fails for another reason', async () => {
     mocks.hotSupport.mockReturnValueOnce({
       supported: true,
-      context: { adapter: mocks.auditDb, createdAtUnit: 'seconds' },
+      context: { adapter: mocks.auditDb, mode: 'event_log' },
     });
-    mocks.auditDb.queryOne.mockRejectedValueOnce(new Error('d1 down'));
+    mocks.countLogRows.mockRejectedValueOnce(new Error('d1 down'));
     expect((await adminComplianceStatusHandler(context())).status).toBe(503);
   });
 

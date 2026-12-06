@@ -1,6 +1,7 @@
 import type { DatabaseAdapter, Env, QueryOptions } from '@authrim/ar-lib-core';
 import type { Context } from 'hono';
 import {
+  countLogIcebergDataset,
   readLogIcebergDataset,
   readLogIcebergNewestFirstPage,
   loadLogIcebergProtectedDetail,
@@ -62,6 +63,69 @@ function plainReason(error: Error): string {
 /** `reason` is a short internal code for the Worker log: never SQL, parameters or row data. */
 function fail(reason: string): never {
   throw new LogQueryIncompleteError(reason);
+}
+
+export interface LogRowCount {
+  /** Rows of the dataset in the window, after the view's expiry, erasure and publication rules. */
+  count: number;
+  /** True when the window holds `count` rows or more: the count stopped at the reader's ceiling. */
+  at_least: boolean;
+  coverage: LogReadCoverage;
+}
+/**
+ * Counts the rows a view of `dataset` would hold in a time window (`fromMs` and `toMs` inclusive,
+ * in milliseconds), without reading them: the archive decodes only the columns the count needs
+ * and keeps no row, so a window a `SELECT COUNT(*)` through the SQL view cannot materialize
+ * within the read budgets is still counted. The count stops at the reader's ceiling
+ * (`at_least`). Failures are reported like the SQL view's: `LogQueryIncompleteError` with the
+ * reason for the Worker log.
+ */
+export async function countLogRows(input: {
+  env: Env;
+  tenantId: string;
+  dataset: string;
+  fromMs?: number;
+  toMs?: number;
+}): Promise<LogRowCount> {
+  if (!input.tenantId || !/^[a-z][a-z0-9_-]*\.[a-z][a-z0-9_]*$/.test(input.dataset))
+    fail('scope_invalid');
+  for (const value of [input.fromMs, input.toMs])
+    if (value !== undefined && (!Number.isSafeInteger(value) || value < 0))
+      fail('window_bind_invalid');
+  if (input.fromMs !== undefined && input.toMs !== undefined && input.fromMs > input.toMs)
+    throw new LogQueryInvalidRequestError('Invalid log time range.');
+  try {
+    const result = await countLogIcebergDataset(input.env, {
+      tenantId: input.tenantId,
+      sourceDataset: input.dataset,
+      ...(input.fromMs === undefined ? {} : { fromMs: input.fromMs }),
+      ...(input.toMs === undefined ? {} : { toMs: input.toMs }),
+      now: Date.now(),
+    });
+    if (
+      !Number.isSafeInteger(result.count) ||
+      result.count < 0 ||
+      typeof result.atLeast !== 'boolean' ||
+      typeof result.hasArchive !== 'boolean' ||
+      !['eventual', 'snapshot', 'local_hot_only'].includes(result.consistency) ||
+      !Number.isSafeInteger(result.pendingDeliveries) ||
+      result.pendingDeliveries < 0
+    )
+      fail('core_result_shape');
+    return {
+      count: result.count,
+      at_least: result.atLeast,
+      coverage: {
+        consistency: result.consistency,
+        pending_deliveries: result.pendingDeliveries,
+        complete: result.consistency === 'snapshot',
+      },
+    };
+  } catch (error) {
+    if (error instanceof LogQueryInvalidRequestError || error instanceof LogQueryIncompleteError)
+      throw error;
+    return fail(logReadFailureReason(error));
+  }
 }
 interface Token {
   word: string;

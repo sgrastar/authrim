@@ -41,6 +41,7 @@ export const enCompliance: Record<keyof typeof jaCompliance, string> = {
 		'Retention categories needing attention: {count} · records past their retention: {expired}',
 	'cmp.fact.retentionOk': 'Every category is deleted on schedule',
 	'cmp.fact.audit': 'Entries in the last 30 days: {entries}',
+	'cmp.fact.auditAtLeast': 'Entries in the last 30 days: {entries} or more',
 	'cmp.fact.auditNotQueryable': 'The audit store cannot be queried here ({status})',
 	'cmp.fact.auditReadIncomplete':
 		'The last 30 days of the audit log could not be read in full; try again later',

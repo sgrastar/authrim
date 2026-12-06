@@ -42,6 +42,7 @@ export const jaCompliance = {
 		'要確認の保持区分 {count} 件・保持期間を過ぎたレコード {expired} 件',
 	'cmp.fact.retentionOk': 'すべての区分が予定どおり削除されています',
 	'cmp.fact.audit': '直近30日のエントリ {entries} 件',
+	'cmp.fact.auditAtLeast': '直近30日のエントリ {entries} 件以上',
 	'cmp.fact.auditNotQueryable': '監査ログの保存先をここから検索できません（{status}）',
 	'cmp.fact.auditReadIncomplete':
 		'監査ログの直近30日分を読み切れませんでした。しばらくしてからもう一度お試しください',
