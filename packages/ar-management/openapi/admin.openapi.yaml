@@ -64632,23 +64632,27 @@ components:
             total_entries:
               type: [integer, 'null']
               description:
-                Entries of the end-user audit log. Null when the audit log cannot be queried here
-                (an archive-only profile).
+                Always null. All-time entries of the end-user audit log are not counted (the
+                archive is read within fixed budgets; only the last 30 days are read).
             entries_last_30_days:
               type: [integer, 'null']
+              description:
+                Entries of the end-user audit log in the last 30 days. Null when the audit log
+                cannot be queried here (an archive-only profile) or the window could not be read
+                (hot_query_status read_incomplete, after a reader budget or an archive failure;
+                the other facts are still answered).
             admin_total_entries:
               type: [integer, 'null']
-              description:
-                Records of the admin audit log, where admin operations are recorded. Null when
-                the end-user audit log cannot be queried here.
+              description: Always null (all-time admin audit records are not counted).
             admin_entries_last_30_days:
               type: [integer, 'null']
               description:
-                Admin audit records of the last 30 days. The audit_logging check counts these
-                with the end-user entries.
+                Admin audit records of the last 30 days, where admin operations are recorded.
+                The audit_logging check counts these with the end-user entries. Null as
+                entries_last_30_days is.
             hot_query_status:
               type: string
-              enum: [supported, not_supported, pending_runtime_support]
+              enum: [supported, not_supported, pending_runtime_support, read_incomplete]
         mfa:
           type: object
           required: [enforcement, admins, users]

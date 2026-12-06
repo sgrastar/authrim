@@ -98,6 +98,9 @@ describe('compliance checks', () => {
     const auditStatus = (audit: ComplianceCheckInput['audit']) =>
       statuses(buildComplianceChecks(input({ audit }))).audit_logging;
     expect(auditStatus({ hot_query_status: 'supported', entries_last_30_days: 0 })).toBe('warning');
+    expect(auditStatus({ hot_query_status: 'read_incomplete', entries_last_30_days: null })).toBe(
+      'warning'
+    );
     expect(
       auditStatus({ hot_query_status: 'pending_runtime_support', entries_last_30_days: null })
     ).toBe('warning');

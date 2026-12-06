@@ -41,6 +41,8 @@ export const deCompliance: Record<keyof typeof jaCompliance, string> = {
 	'cmp.fact.retentionOk': 'Jede Kategorie wird planmäßig gelöscht',
 	'cmp.fact.audit': 'Einträge der letzten 30 Tage: {entries}',
 	'cmp.fact.auditNotQueryable': 'Der Audit-Speicher ist hier nicht abfragbar ({status})',
+	'cmp.fact.auditReadIncomplete':
+		'Die letzten 30 Tage des Audit-Logs konnten nicht vollständig gelesen werden; später erneut versuchen',
 	'cmp.fact.adminMfa': 'Admins mit Passkey: {with} von {total}',
 	'cmp.fact.mfaEnforced': 'Verlangt: Standard {aal}, Scopes: {scopes}',
 	'cmp.fact.mfaNotEnforced': 'Keine Autorisierung verlangt AAL2 oder höher',
