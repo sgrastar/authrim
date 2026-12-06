@@ -251,7 +251,8 @@
       }
     },
     "patchedDependencies": {
-      "hyparquet-compressors@1.1.2": "patches/hyparquet-compressors@1.1.2.patch"
+      "hyparquet-compressors@1.1.2": "patches/hyparquet-compressors@1.1.2.patch",
+      "icebird@0.9.2": "patches/icebird@0.9.2.patch"
     }
   }
 }
