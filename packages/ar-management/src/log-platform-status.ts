@@ -6,6 +6,8 @@
  * so compaction is inferred from the table's own snapshots.
  */
 import { ColdDayMarkers } from './log-archive-cold-transfer-store';
+import { resolveColdArchiveConfig } from './log-archive-cold-compaction';
+import { archiveColdReadSetting } from '@authrim/ar-lib-core/services/log-iceberg-cold-read';
 import {
   LOG_ICEBERG_INTENT_ORPHAN_AFTER_MS,
   logIcebergAbandonedIntentSql,
@@ -91,6 +93,20 @@ export interface LogPlatformArchiveStatus {
     selected: 'current' | 'r2_sql';
     source: 'kv' | 'env' | 'default';
     r2_sql_token_bound: boolean;
+    /**
+     * Whether completed days are read from the cold table. `inactive_reason` says why a selected
+     * setting does nothing: `cold_read_inactive_engine` (r2_sql reads the hot table alone) or
+     * `cold_not_configured`.
+     */
+    cold_read: {
+      selected: 'on' | 'off';
+      active: boolean;
+      inactive_reason:
+        | 'cold_read_inactive_engine'
+        | 'cold_read_inactive_mode'
+        | 'cold_not_configured'
+        | null;
+    };
   } | null;
   /**
    * Platform callers only: how many data manifests the hot table's current snapshot lists (a
@@ -330,11 +346,46 @@ export function summarizeLogArchiveTable(
   };
 }
 
+/** True only for a complete cold configuration (a partial one makes the reader fail, not read). */
+function coldConfigured(env: BuildLogPlatformStatusInput['env']): boolean {
+  try {
+    return resolveColdArchiveConfig(env) !== undefined;
+  } catch {
+    return false;
+  }
+}
+
 async function describeQueryEngine(
   env: BuildLogPlatformStatusInput['env']
 ): Promise<NonNullable<LogPlatformArchiveStatus['query_engine']>> {
   const key = 'log-storage.archive_query_engine';
   const r2SqlTokenBound = Boolean(env.LOG_ARCHIVE_R2_SQL_READ_TOKEN);
+  const withColdRead = async (
+    engine: Omit<NonNullable<LogPlatformArchiveStatus['query_engine']>, 'cold_read'>
+  ): Promise<NonNullable<LogPlatformArchiveStatus['query_engine']>> => {
+    const selected = await archiveColdReadSetting(env as EffectiveSettingsEnv);
+    const reason =
+      selected === 'off'
+        ? null
+        : engine.selected !== 'current'
+          ? 'cold_read_inactive_engine'
+          : (env as { AUTHRIM_LOG_ARCHIVE_MODE?: string }).AUTHRIM_LOG_ARCHIVE_MODE !==
+                'pipeline' ||
+              (env as { AUTHRIM_LOG_ARCHIVE_LOCAL_STAGING_ONLY?: string })
+                .AUTHRIM_LOG_ARCHIVE_LOCAL_STAGING_ONLY === 'true'
+            ? 'cold_read_inactive_mode'
+            : !coldConfigured(env)
+              ? 'cold_not_configured'
+              : null;
+    return {
+      ...engine,
+      cold_read: {
+        selected,
+        active: selected === 'on' && reason === null,
+        inactive_reason: reason,
+      },
+    };
+  };
   try {
     const { values, sources } = await resolvePlatformSettingsWithSources(
       env as EffectiveSettingsEnv,
@@ -343,20 +394,20 @@ async function describeQueryEngine(
       { fresh: true }
     );
     const source = sources[key];
-    return {
+    return await withColdRead({
       selected: values[key] === 'r2_sql' ? 'r2_sql' : 'current',
       source: source === 'kv' || source === 'env' ? source : 'default',
       r2_sql_token_bound: r2SqlTokenBound,
-    };
+    });
   } catch {
     // Same fallback as the reader: a failed settings read leaves the environment variable.
     const fromEnv = (env as { AUTHRIM_LOG_ARCHIVE_QUERY_ENGINE?: string })
       .AUTHRIM_LOG_ARCHIVE_QUERY_ENGINE;
-    return {
+    return withColdRead({
       selected: fromEnv === 'r2_sql' ? 'r2_sql' : 'current',
       source: fromEnv === 'r2_sql' || fromEnv === 'current' ? 'env' : 'default',
       r2_sql_token_bound: r2SqlTokenBound,
-    };
+    });
   }
 }
 

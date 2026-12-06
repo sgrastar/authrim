@@ -938,7 +938,8 @@ place(
 // Not shown: deploy-time, in development, and duplicates
 
 place('hidden', 'Deploy-time or internal', {
-	hidden: ['tenant.user_id_format']
+	// Turned on through the Admin API once the cold transfer is on and late rows are re-copied.
+	hidden: ['tenant.user_id_format', 'log-storage.archive_cold_read']
 });
 place('hidden', 'Kept by the profile screens', {
 	hidden: [

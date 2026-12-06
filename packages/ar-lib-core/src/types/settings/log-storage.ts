@@ -15,6 +15,8 @@ export interface LogStorageSettings {
   'log-storage.archive_read_concurrency': number;
   /** Which engine reads the log archive for the admin log screens */
   'log-storage.archive_query_engine': string;
+  /** Whether the admin log screens also read the cold archive table (days the cold transfer completed) */
+  'log-storage.archive_cold_read': string;
 }
 
 export const LOG_STORAGE_SETTINGS_META: Record<keyof LogStorageSettings, SettingMeta> = {
@@ -56,6 +58,17 @@ export const LOG_STORAGE_SETTINGS_META: Record<keyof LogStorageSettings, Setting
       'How the admin log screens read the log archive in R2. Only the remote pipeline mode honours r2_sql; the scheduled mode and local staging always use current. current opens the data files in the Worker. r2_sql asks the R2 SQL service instead: it needs the R2 SQL read token on the deployment, always reads the latest data (a listing is eventually consistent), and has no 128-file limit. Without the token, r2_sql reads fail until the setting is changed back.',
     visibility: 'admin',
   },
+  'log-storage.archive_cold_read': {
+    key: 'log-storage.archive_cold_read',
+    type: 'enum',
+    enum: ['off', 'on'],
+    default: 'off',
+    envKey: 'AUTHRIM_LOG_ARCHIVE_COLD_READ',
+    label: 'Read the cold archive',
+    description:
+      'When on, a day the cold transfer has completed is read from the cold archive table instead of the hot one (a day is read from one table only). Only the current query engine honours it; r2_sql keeps reading the hot table. Leave it off until the cold transfer is on and late-arriving rows are re-copied: a row that reaches the hot table after its day was copied is not shown while this is on.',
+    visibility: 'admin',
+  },
 };
 
 export const LOG_STORAGE_CATEGORY_META: CategoryMeta = {
@@ -69,4 +82,5 @@ export const LOG_STORAGE_DEFAULTS: LogStorageSettings = {
   'log-storage.d1_retention_days': 0,
   'log-storage.archive_read_concurrency': 4,
   'log-storage.archive_query_engine': 'current',
+  'log-storage.archive_cold_read': 'off',
 };
