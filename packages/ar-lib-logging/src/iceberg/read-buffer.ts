@@ -49,7 +49,16 @@ export function safeReadResolver(options: {
   /** Maximum overlapping object-store requests (default 6). */
   concurrency?: number;
   filters: Map<string, ArchiveParquetFilter>;
+  /**
+   * Ceiling of the decoded column values charged over the whole read (default 8 MiB). A read that
+   * keeps every row it decodes needs the default; a scan that counts rows and lets each page go
+   * (`countSnapshotRecords`) may charge more, as the values are only alive page by page.
+   */
+  maxRetainedBytes?: number;
 }) {
+  const maxRetainedBytes = options.maxRetainedBytes ?? 8 * 1024 * 1024;
+  if (!Number.isSafeInteger(maxRetainedBytes) || maxRetainedBytes < 1)
+    throw new Error('Invalid archive retained value budget');
   let deadline = options.deadline;
   let bytes = 0;
   let requests = 0;
@@ -285,7 +294,7 @@ export function safeReadResolver(options: {
         check();
       },
       reserveValues(amount: number) {
-        if (!Number.isSafeInteger(amount) || amount < 0 || retained + amount > 8 * 1024 * 1024)
+        if (!Number.isSafeInteger(amount) || amount < 0 || retained + amount > maxRetainedBytes)
           throw new IcebergBudgetError('Archive retained value budget exceeded');
         retained += amount;
       },

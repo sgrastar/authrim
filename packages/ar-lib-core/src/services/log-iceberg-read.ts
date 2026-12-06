@@ -1,6 +1,7 @@
 import {
   LOG_ARCHIVE_READ_LIMITS,
   R2SqlClient,
+  countSnapshotRecords,
   normalizeArchiveReadConcurrency,
   R2SqlOrderUnsupportedError,
   readR2SqlNewestFirst,
@@ -204,6 +205,21 @@ export interface LogIcebergDatasetReadResult {
   consistency: 'eventual' | 'snapshot' | 'local_hot_only';
   pendingDeliveries: number;
 }
+/** Rows a scope holds, counted; a count stops at `LOG_ICEBERG_COUNT_MAX_ROWS` and says so. */
+export interface LogIcebergDatasetCountResult {
+  count: number;
+  /** True when the scope holds `count` rows or more (the count stopped at the ceiling). */
+  atLeast: boolean;
+  hasArchive: boolean;
+  consistency: LogIcebergDatasetReadResult['consistency'];
+  pendingDeliveries: number;
+}
+/** Where a count stops. The checks that count ("any activity in 30 days?") need no more. */
+export const LOG_ICEBERG_COUNT_MAX_ROWS = 10_000;
+/** Rows gathered between two rounds of the erasure and publication filters (one query per 64). */
+const COUNT_FILTER_BATCH = 512;
+/** Wall time a count may take in all, hot rows and archive together (the archive's own is 10 s). */
+export const LOG_ICEBERG_COUNT_DEADLINE_MS = 20_000;
 interface ReadPorts {
   catalog?: IcebergCatalogPort;
   store: (table: Awaited<ReturnType<IcebergCatalogPort['loadTable']>>) => IcebergObjectStore;
@@ -445,6 +461,134 @@ export function createLogIcebergReadPort(
       return {
         rows,
         hasArchive: result.hasArchive,
+        consistency: consistency(),
+        pendingDeliveries: await deliveryStatus(input),
+      };
+    },
+    /**
+     * Counts what `readDataset` would return, without decrypting a row and without keeping the
+     * rows: the archive is scanned a page at a time with only the identity, time, expiry, subject
+     * and HMAC columns read, and each page goes through the same erasure and publication filters,
+     * the same expiry rule and the same identity de-duplication before it is let go. The count
+     * stops at `LOG_ICEBERG_COUNT_MAX_ROWS` (`atLeast`). On R2 SQL, or with no remote archive,
+     * the rows are read as `readDataset` reads them (its budgets apply) and counted.
+     */
+    async countDataset(input: LogIcebergReadScope): Promise<LogIcebergDatasetCountResult> {
+      const now = validateScope(input);
+      // Key configuration is validated first, as every read does, although no row is decrypted.
+      createLogIcebergKeyResolver(env);
+      if (config.localStagingOnly || ports.sql) {
+        const result = await records(input, input.eventId);
+        return {
+          count: Math.min(result.all.length, LOG_ICEBERG_COUNT_MAX_ROWS),
+          atLeast: result.all.length >= LOG_ICEBERG_COUNT_MAX_ROWS,
+          hasArchive: result.hasArchive,
+          consistency: consistency(),
+          pendingDeliveries: await deliveryStatus(input),
+        };
+      }
+      const tenantKey = await ports.tenantKey(input.tenantId);
+      const deadline = Date.now() + LOG_ICEBERG_COUNT_DEADLINE_MS;
+      /** Identity to payload HMAC: the same identity with another content is a collision. */
+      const seen = new Map<string, string>();
+      let count = 0;
+      let pending: LogArchiveRecord[] = [];
+      let hasArchive = false;
+      /** Filters, expires and de-duplicates the rows gathered so far; true while under the ceiling. */
+      const settle = async (): Promise<boolean> => {
+        // Rows the filters drop (an erased subject's, say) never reach the ceiling: the deadline
+        // bounds that walk, on the hot rows as on the archive.
+        if (Date.now() > deadline) throw new Error('log_iceberg_count_deadline_exceeded');
+        const batch = pending;
+        pending = [];
+        const eligible = await filterPublishedCoreLogRecords(
+          ports.admin,
+          input.tenantId,
+          await filterUnErasedLogIcebergRecords(ports.admin, input.tenantId, batch)
+        );
+        for (const record of eligible) {
+          if (input.eventId !== undefined && record.event_id !== input.eventId) continue;
+          if (record.expires_at !== null && record.expires_at <= now) continue;
+          const id = JSON.stringify([record.tenant_key, record.source_dataset, record.event_id]);
+          const earlier = seen.get(id);
+          if (earlier !== undefined) {
+            // A read of these rows would fail on the collision; so does the count.
+            if (earlier !== record.payload_hmac)
+              throw new Error('log_iceberg_count_identity_collision');
+            continue;
+          }
+          seen.set(id, record.payload_hmac);
+          count++;
+        }
+        return count < LOG_ICEBERG_COUNT_MAX_ROWS;
+      };
+      /** Takes a page of rows; settles every `COUNT_FILTER_BATCH`; false once the ceiling is reached. */
+      const deliver = async (rows: readonly LogArchiveRecord[]): Promise<boolean> => {
+        pending.push(...rows);
+        if (pending.length < COUNT_FILTER_BATCH) return true;
+        under = await settle();
+        return under;
+      };
+      let under = true;
+      // Never reverse these reads (see `records`): the hot rows first, then the archive. The hot
+      // rows are paged without their bodies, so a count is not bound by `readTenant`'s budget.
+      if (config.mode === 'scheduled') {
+        await new SqlLogIcebergRecordStore(ports.admin).countTenant(
+          {
+            tenantId: input.tenantId,
+            tenantKey,
+            sourceDataset: input.sourceDataset,
+            now,
+            fromMs: input.fromMs,
+            toMs: input.toMs,
+            eventId: input.eventId,
+          },
+          deliver
+        );
+      }
+      if (under && pending.length) under = await settle();
+      if (under) {
+        const { table, watermark } = await loadArchiveTable();
+        await countSnapshotRecords({
+          table,
+          ...(ports.readConcurrency === undefined ? {} : { concurrency: ports.readConcurrency }),
+          store: ports.store(table),
+          tenantKey,
+          sourceDatasets: [input.sourceDataset],
+          nowMs: now,
+          eventAtFrom: input.fromMs,
+          eventAtTo:
+            input.toMs === undefined || input.toMs === Number.MAX_SAFE_INTEGER
+              ? undefined
+              : input.toMs + 1,
+          ...(input.eventId ? { eventIds: [input.eventId] } : {}),
+          ...(rowFilters(env, input) ? { equals: input.equals } : {}),
+          ...logIcebergWindowPruning(
+            config.mode,
+            input.fromMs,
+            resolveLogIcebergReadWindowMargin(env.AUTHRIM_LOG_ARCHIVE_READ_WINDOW_MARGIN_MS),
+            input.eventId,
+            input.sourceDataset
+          ),
+          ...(watermark
+            ? {
+                watermark: {
+                  tableUuid: watermark.table_uuid,
+                  minimumSequenceNumber: watermark.minimum_sequence_number,
+                },
+              }
+            : {}),
+          onRecords: async (rows) => {
+            hasArchive = true;
+            return deliver(rows);
+          },
+        });
+        if (under && pending.length) under = await settle();
+      }
+      return {
+        count: Math.min(count, LOG_ICEBERG_COUNT_MAX_ROWS),
+        atLeast: count >= LOG_ICEBERG_COUNT_MAX_ROWS,
+        hasArchive,
         consistency: consistency(),
         pendingDeliveries: await deliveryStatus(input),
       };
@@ -721,6 +865,13 @@ export async function readLogIcebergDataset(
   input: LogIcebergReadScope
 ): Promise<LogIcebergDatasetReadResult> {
   return (await productionPort(env)).readDataset(input);
+}
+/** Caller authorizes the dataset/tenant before invoking this server-only API. */
+export async function countLogIcebergDataset(
+  env: LogIcebergReadEnv,
+  input: LogIcebergReadScope
+): Promise<LogIcebergDatasetCountResult> {
+  return (await productionPort(env)).countDataset(input);
 }
 export async function loadLogIcebergProtectedDetail(
   env: LogIcebergReadEnv,
