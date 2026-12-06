@@ -13,6 +13,7 @@ import {
 } from '@authrim/ar-lib-core';
 import { cleanupOrphanedUserImportUploads } from './user-import-jobs';
 import { coldArchiveTouched, runColdArchiveCompaction } from './log-archive-cold-compaction';
+import { coldReaperSkipReason, runColdArchiveReaper } from './log-archive-cold-reaper';
 import { coldTransferSkipReason, runColdArchiveTransfer } from './log-archive-cold-transfer';
 import {
   coldSweepSkipReason,
@@ -109,6 +110,10 @@ const TASKS = [
   { id: 'log_archive_cold_compaction', name: 'Cold log archive compaction' },
   { id: 'log_archive_hot_manifest_rewrite', name: 'Hot log archive manifest rewrite' },
   { id: 'log_archive_cold_transfer', name: 'Hot to cold log archive transfer and cold clean-up' },
+  {
+    id: 'log_archive_cold_reaper',
+    name: 'Cold log archive snapshot expiry and object reclamation',
+  },
   { id: 'object_artifact_cleanup', name: 'Object artifact cleanup' },
   { id: 'audit_retention', name: 'Log retention and delivery' },
   { id: 'check_api_audit_retention', name: 'Check API audit retention' },
@@ -314,6 +319,12 @@ function taskAvailability(env: Env, id: TaskId): { enabled: boolean; reason: str
           enabled: false,
           reason: `Hot to cold log archive transfer and cold clean-up do not apply (${skipped}; ${sweepSkipped})`,
         }
+      : { enabled: true, reason: null };
+  }
+  if (id === 'log_archive_cold_reaper') {
+    const skipped = coldReaperSkipReason(env);
+    return skipped
+      ? { enabled: false, reason: `Cold log archive reclamation does not apply (${skipped})` }
       : { enabled: true, reason: null };
   }
   if (id === 'object_artifact_cleanup') {
@@ -930,6 +941,14 @@ export async function processR2StorageMaintenance(env: Env, log: MaintenanceLogg
         if (failure) throw failure;
         return { transfer, sweep };
       },
+      log
+    );
+  // Last: it deletes what the compaction, the rewrites and the sweeps above left unreferenced.
+  if (!coldReaperSkipReason(env))
+    await runTrackedMaintenanceTask(
+      env,
+      'log_archive_cold_reaper',
+      ({ assertLease }) => runColdArchiveReaper(env, { assertLease }),
       log
     );
 }
