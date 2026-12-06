@@ -167,6 +167,8 @@ describe('transferColdDay', () => {
       coldRows: 2,
     });
     expect(f.markers.get(DAY)?.state).toBe('copying');
+    // The checkpoint is dropped: the day is read again (the cold clean-up may have removed rows).
+    expect(f.markers.get(DAY)).toMatchObject({ cursor: '', rowsExpected: 0 });
   });
 
   it('completes when the cold table holds more (rows expired or erased since were not removed yet)', async () => {

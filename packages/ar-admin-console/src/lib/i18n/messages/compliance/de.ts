@@ -40,6 +40,7 @@ export const deCompliance: Record<keyof typeof jaCompliance, string> = {
 		'Zu prüfende Aufbewahrungskategorien: {count} · Datensätze nach Ablauf: {expired}',
 	'cmp.fact.retentionOk': 'Jede Kategorie wird planmäßig gelöscht',
 	'cmp.fact.audit': 'Einträge der letzten 30 Tage: {entries}',
+	'cmp.fact.auditAtLeast': 'Einträge der letzten 30 Tage: mindestens {entries}',
 	'cmp.fact.auditNotQueryable': 'Der Audit-Speicher ist hier nicht abfragbar ({status})',
 	'cmp.fact.auditReadIncomplete':
 		'Die letzten 30 Tage des Audit-Logs konnten nicht vollständig gelesen werden; später erneut versuchen',

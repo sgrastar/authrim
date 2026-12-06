@@ -15,26 +15,23 @@ import {
   ColdIcebergWriter,
   ColdTableReader,
   IcebergBudgetError,
-  R2IcebergObjectStore,
   coldRowKey,
-  inspectLogArchiveColdTable,
   readSnapshotRecords,
   transferColdDay,
-  type IcebergCatalogPort,
   type LogArchiveRecord,
 } from '@authrim/ar-lib-logging/iceberg';
-import {
-  assertPinned,
-  coldArchiveTouched,
-  defaultCatalog,
-  resolveColdArchiveConfig,
-} from './log-archive-cold-compaction';
+import { coldArchiveTouched, resolveColdArchiveConfig } from './log-archive-cold-compaction';
+import { openColdArchive } from './log-archive-cold-open';
 import {
   ColdBatchJournal,
   ColdDayMarkers,
   listHotScopes,
   type ColdTransferHotScope,
 } from './log-archive-cold-transfer-store';
+import {
+  createDeletedTenantCheck,
+  excludeDeletedTenants,
+} from './log-archive-cold-transfer-deleted-tenants';
 
 const DAY_MS = 86_400_000;
 /** A day is copied once its midnight is this many days old (late rows have arrived by then). */
@@ -64,6 +61,8 @@ export function coldTransferSkipReason(env: Env): string | null {
   if (!env.LOG_ARCHIVE) return 'hot_binding_missing';
   if (!env.LOG_ARCHIVE_CATALOG_READ_TOKEN) return 'hot_catalog_credentials_missing';
   if (!env.DB_ADMIN) return 'admin_database_missing';
+  // Needed to leave a deleted tenant's rows out of the cold table.
+  if (!env.DB) return 'core_database_missing';
   return null;
 }
 
@@ -88,6 +87,10 @@ export async function runColdArchiveTransfer(
   const coldConfig = resolveColdArchiveConfig(env);
   if (!coldConfig) return { skipped: 'cold_not_configured' };
   const admin = ensureDatabaseAdapter(env.DB_ADMIN, 'log-archive-cold-transfer');
+  const isDeletedTenant = createDeletedTenantCheck(
+    ensureDatabaseAdapter(env.DB, 'log-archive-cold-transfer-tenants'),
+    now
+  );
 
   // Hot table: the same identity and physical-shape checks as every read of it.
   const hotCatalog = createLogIcebergCatalog(env, hotConfig, 'read');
@@ -110,31 +113,11 @@ export async function runColdArchiveTransfer(
   assertLogIcebergWatermarkLineage(hotTable, watermark);
   const hotStore = createLogIcebergObjectStore(env, hotTable);
 
-  // Cold table: pinned before anything is read or written, and on every reload.
-  const coldBase = defaultCatalog(coldConfig, env.LOG_ARCHIVE_COLD_CATALOG_WRITE_TOKEN!);
-  const coldLoaded = await coldBase.loadTable();
-  const coldMetadata = inspectLogArchiveColdTable(coldLoaded.metadata);
-  await assertPinned(coldConfig, coldMetadata, undefined);
-  const location = coldMetadata.location;
-  const coldCatalog: IcebergCatalogPort = {
-    loadTable: async () => {
-      const table = await coldBase.loadTable();
-      await assertPinned(coldConfig, inspectLogArchiveColdTable(table.metadata), location);
-      return table;
-    },
-    commit: (...args: Parameters<IcebergCatalogPort['commit']>) => coldBase.commit(...args),
-  };
-  const coldStore = new R2IcebergObjectStore(env.LOG_ARCHIVE_COLD!, location);
-  // An empty table touches no object, so a binding that points at the wrong bucket would go
-  // unnoticed and rows would be written there: the catalog's current metadata file must be
-  // readable through the binding before anything is written.
-  try {
-    await coldStore.size(coldLoaded.metadataLocation);
-  } catch (error) {
-    if (error instanceof Error && error.message === 'Iceberg object missing')
-      throw new Error('log_archive_cold_bucket_binding_mismatch');
-    throw error;
-  }
+  const {
+    catalog: coldCatalog,
+    store: coldStore,
+    location,
+  } = await openColdArchive(env, coldConfig);
 
   const journal = new ColdBatchJournal(admin, coldConfig.tableUuid, options.assertLease, now);
   const markers = new ColdDayMarkers(
@@ -260,19 +243,31 @@ export async function runColdArchiveTransfer(
             limit
           );
           for (const scope of page) scopeById.set(scope.id, scope);
+          // One query for the page, not one per scope (the invocation's query budget).
+          await isDeletedTenant.prefetch(page.map((scope) => scope.tenantId));
           return page;
         },
-        readHotDay: async function* (scope, dayStartMs, deadline) {
-          const full = scopeById.get(scope.id);
-          if (!full) throw new Error('log_archive_cold_scope_unknown');
-          for await (const rows of readWindows(full, dayStartMs, dayStartMs + DAY_MS, deadline))
-            yield withinDay(rows, dayStartMs);
-        },
-        recheck: async (scope, rows) => {
-          const full = scopeById.get(scope.id);
-          if (!full) throw new Error('log_archive_cold_scope_unknown');
-          return eligible(full, rows);
-        },
+        ...excludeDeletedTenants(
+          isDeletedTenant,
+          (scope: { id: string }) => {
+            const full = scopeById.get(scope.id);
+            if (!full) throw new Error('log_archive_cold_scope_unknown');
+            return full.tenantId;
+          },
+          {
+            readHotDay: async function* (scope: { id: string }, dayStartMs, deadline) {
+              const full = scopeById.get(scope.id);
+              if (!full) throw new Error('log_archive_cold_scope_unknown');
+              for await (const rows of readWindows(full, dayStartMs, dayStartMs + DAY_MS, deadline))
+                yield withinDay(rows, dayStartMs);
+            },
+            recheck: async (scope: { id: string }, rows) => {
+              const full = scopeById.get(scope.id);
+              if (!full) throw new Error('log_archive_cold_scope_unknown');
+              return eligible(full, rows);
+            },
+          }
+        ),
         coldKeys: (bucket, dayStartMs) =>
           reader.keys(bucket, dayStartMs, { deadline: startedAt + COLD_TRANSFER_RUN_BUDGET_MS }),
         coldDayCount: (dayStartMs) => reader.dayRecordCount(dayStartMs),

@@ -96,7 +96,12 @@ export function checkFacts(check: ComplianceCheck): string {
 		}
 		case 'audit_logging':
 			return facts.hot_query_status === 'supported'
-				? t('cmp.fact.audit', { entries: count(facts.entries_last_30_days) })
+				? t(
+						facts.entries_last_30_days_at_least === true
+							? 'cmp.fact.auditAtLeast'
+							: 'cmp.fact.audit',
+						{ entries: count(facts.entries_last_30_days) }
+					)
 				: facts.hot_query_status === 'read_incomplete'
 					? t('cmp.fact.auditReadIncomplete')
 					: t('cmp.fact.auditNotQueryable', { status: String(facts.hot_query_status) });

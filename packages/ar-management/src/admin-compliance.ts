@@ -14,7 +14,7 @@
  */
 
 import type { Context } from 'hono';
-import { createLogReadAdapter } from './log-read-adapter';
+import { countLogRows } from './log-read-adapter';
 import { LogQueryIncompleteError, logQueryErrorResponse } from './log-archive-query';
 import { logReadFailureReason } from './log-read-adapter';
 import type { Env } from '@authrim/ar-lib-core';
@@ -31,11 +31,7 @@ import {
   rbacIdBatches,
   type AuditProfile,
 } from '@authrim/ar-lib-core';
-import {
-  getAuditHotQuerySqlSpec,
-  getAuditHotQuerySupportForProfile,
-  getAuditTimeRange,
-} from './audit-hot-query';
+import { getAuditHotQuerySupportForProfile } from './audit-hot-query';
 import {
   buildComplianceChecks,
   summarizeFrameworks,
@@ -65,29 +61,18 @@ function createAdapter(c: Context<{ Bindings: Env }>, tenantId: string): Databas
 // Handlers
 // =============================================================================
 
-/** Admin audit records of the last 30 days. */
-async function adminAuditLogStats(env: Env, tenantId: string, fromMs: number) {
-  const logRead = createLogReadAdapter({ env, tenantId, dataset: 'admin.admin_audit_log' });
-  const row = await logRead.adapter.queryOne<{ last_30_days: number | null }>(
-    `SELECT COUNT(*) AS last_30_days
-       FROM admin_audit_log
-      WHERE tenant_id = ? AND created_at >= ?`,
-    [tenantId, fromMs]
-  );
-  return { last30Days: Number(row?.last_30_days ?? 0) };
-}
-
 /**
  * Audit activity of the last 30 days, from the end-user and the admin audit logs.
  *
- * Only that window is read. The archive reader materializes the rows it counts, within fixed
- * budgets, so a count over the whole log fails as soon as a tenant has logged enough: all-time
- * totals are not counted (`total` is always null).
+ * Only that window is counted, and counted without reading the rows: the archive decodes the few
+ * columns a count needs and keeps nothing, so the count does not depend on how much a tenant
+ * logged. It stops at the reader's ceiling (`atLeast`: the window holds that many or more).
+ * All-time totals are not counted (`total` is always null).
  *
- * A window read that does not complete, whatever stopped it (a budget, the Catalog, a
- * watermark: the adapter reports them all as `LogQueryIncompleteError`), is answered as
- * `read_incomplete` with the other facts, rather than as a 503 for the whole status; the reason
- * goes to the Worker log, as the 503 path would have logged it.
+ * A count that does not complete, whatever stopped it (a budget, the Catalog, a watermark: the
+ * adapter reports them all as `LogQueryIncompleteError`), is answered as `read_incomplete` with
+ * the other facts, rather than as a 503 for the whole status; the reason goes to the Worker log,
+ * as the 503 path would have logged it.
  */
 async function auditLogStats(
   env: Env,
@@ -96,33 +81,36 @@ async function auditLogStats(
   tenantId: string
 ) {
   const hotQuery = getAuditHotQuerySupportForProfile(env, auditProfile, tenantId);
-  const none = { total: null, last30Days: null, adminTotal: null, adminLast30Days: null };
+  const none = {
+    total: null,
+    last30Days: null,
+    last30DaysAtLeast: false,
+    adminTotal: null,
+    adminLast30Days: null,
+    adminLast30DaysAtLeast: false,
+  };
   if (!hotQuery.supported || !hotQuery.context) return { hotQueryStatus: hotQuery.status, ...none };
-  const nowTs = Math.floor(Date.now() / 1000);
-  const context = hotQuery.context;
-  const logRead = createLogReadAdapter({
-    env,
-    tenantId,
-    adapter: context.adapter,
-    dataset: context.mode === 'legacy' ? 'core.audit_log' : 'core.event_log',
-  });
-  const { tableName } = getAuditHotQuerySqlSpec(hotQuery.context);
-  const [fromTs] = getAuditTimeRange(nowTs - 30 * 24 * 60 * 60, nowTs, hotQuery.context);
+  const fromMs = Date.now() - 30 * 24 * 60 * 60 * 1000;
   try {
-    const row = await logRead.adapter.queryOne<{ last_30_days: number | null }>(
-      `SELECT COUNT(*) AS last_30_days
-         FROM ${tableName}
-        WHERE tenant_id = ? AND created_at >= ?`,
-      [tenantId, fromTs]
-    );
-    // Admin operations are recorded in the admin audit log, which keeps milliseconds.
-    const admin = await adminAuditLogStats(env, tenantId, (nowTs - 30 * 24 * 60 * 60) * 1000);
+    // The two logs are counted at once (each is an archive scan of its own). Admin operations are
+    // recorded in the admin audit log.
+    const [endUser, admin] = await Promise.all([
+      countLogRows({
+        env,
+        tenantId,
+        dataset: hotQuery.context.mode === 'legacy' ? 'core.audit_log' : 'core.event_log',
+        fromMs,
+      }),
+      countLogRows({ env, tenantId, dataset: 'admin.admin_audit_log', fromMs }),
+    ]);
     return {
       hotQueryStatus: 'supported' as const,
       total: null,
-      last30Days: Number(row?.last_30_days ?? 0),
+      last30Days: endUser.count,
+      last30DaysAtLeast: endUser.at_least,
       adminTotal: null,
-      adminLast30Days: admin.last30Days,
+      adminLast30Days: admin.count,
+      adminLast30DaysAtLeast: admin.at_least,
     };
   } catch (error) {
     // The other facts are still reported; the check shows the audit log as not readable.
@@ -336,6 +324,7 @@ export async function readComplianceStatus(c: Context<{ Bindings: Env }>) {
       // Both logs count: a tenant whose only activity was admin work is still being audited.
       entries_last_30_days:
         audit.last30Days === null ? null : audit.last30Days + (audit.adminLast30Days ?? 0),
+      entries_last_30_days_at_least: audit.last30DaysAtLeast || audit.adminLast30DaysAtLeast,
     },
     mfa: { enforcement, admins, users },
     rbac: access,
@@ -353,8 +342,10 @@ export async function readComplianceStatus(c: Context<{ Bindings: Env }>) {
       pii_retention_days: retentionDays('audit_pii'),
       total_entries: audit.total,
       entries_last_30_days: audit.last30Days,
+      entries_last_30_days_at_least: audit.last30DaysAtLeast,
       admin_total_entries: audit.adminTotal,
       admin_entries_last_30_days: audit.adminLast30Days,
+      admin_entries_last_30_days_at_least: audit.adminLast30DaysAtLeast,
       hot_query_status: audit.hotQueryStatus,
     },
     mfa: { enforcement, admins, users },

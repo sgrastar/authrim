@@ -36,11 +36,15 @@ export class IcebergLifecycle {
       catalog: IcebergCatalogPort;
       store: IcebergObjectStore;
       tableLocation: string;
+      /** Table shape check; the hot archive's by default (the cold archive passes its own). */
+      assertTable?: (metadata: unknown) => void;
     }
   ) {}
   private async load(): Promise<IcebergLoadedTable> {
     const table = await this.options.catalog.loadTable();
-    assertLogArchiveTable(table.metadata);
+    const assertTable: (metadata: unknown) => void =
+      this.options.assertTable ?? assertLogArchiveTable;
+    assertTable(table.metadata);
     if (table.metadata.location !== this.options.tableLocation)
       throw new Error('Iceberg lifecycle table location changed');
     return table;

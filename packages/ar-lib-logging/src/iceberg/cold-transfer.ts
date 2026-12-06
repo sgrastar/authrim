@@ -192,8 +192,13 @@ export async function transferColdDay(
   // The cold table may hold MORE than was read (rows that expired or were erased after they were
   // copied are removed by the cold clean-up, not here); fewer means an append did not land.
   const coldRows = await ports.coldDayCount(dayStartMs);
-  if (coldRows < rowsExpected)
+  if (coldRows < rowsExpected) {
+    // Rows the cold clean-up removed after they were copied (expired, erased) are also missing, so
+    // the checkpoint is dropped and the day is read again: what is still due is copied again (keys
+    // already in cold are skipped) and the count is rebuilt from what is eligible now.
+    await ports.markers.progress(dayStartMs, '', 0);
     return { status: 'mismatch', rowsExpected, coldRows, appended, alreadyPresent };
+  }
   await ports.assertFence();
   await ports.markers.complete(dayStartMs, rowsExpected);
   return { status: 'complete', rowsExpected, appended, alreadyPresent };
