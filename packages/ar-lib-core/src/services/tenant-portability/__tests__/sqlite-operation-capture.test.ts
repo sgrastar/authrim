@@ -776,6 +776,131 @@ it('connects real SQL snapshot start to durable boundary receipts and preserves 
   }
 });
 
+async function boundaryRun(
+  input: Awaited<ReturnType<typeof fixture>>['input'],
+  participants: Parameters<typeof startTenantBackupSnapshotBoundary>[0]['participants']
+) {
+  const control = controlFixture('control');
+  controlDatabases.push(control.db);
+  const head = await input.inventory.head();
+  const run = () =>
+    startTenantBackupSnapshotBoundary({
+      identity: {
+        environmentId: 'env',
+        tenantId: 'a',
+        boundaryId: 'boundary',
+        operationId: 'op',
+        inventoryDigest: head.chain_digest,
+      },
+      admission: new TenantBackupMutationAdmission(control.adapter, 'env'),
+      receipts: new TenantBackupBoundaryReceipts(control.adapter),
+      participants,
+      signal: input.context.signal,
+      now: () => now,
+      async assertReady() {},
+    });
+  return { control, run };
+}
+
+it('reads no schema digest inside the hold and accepts DDL undone before release', async () => {
+  const { sourceDb, input } = await fixture();
+  try {
+    const prepared = await sqliteBoundaryParticipant(input);
+    let holding = false;
+    const digestReads: boolean[] = [];
+    const queryOne = input.source.database.queryOne;
+    input.source.database.queryOne = async <T>(sql: string, params: unknown[] = []) => {
+      if (sql.includes('definitions_json')) digestReads.push(holding);
+      return queryOne<T>(sql, params);
+    };
+    const { control, run } = await boundaryRun(input, [
+      {
+        ...prepared,
+        async start(assertHeld, boundaryUnixMs) {
+          holding = true;
+          sourceDb.exec('CREATE TABLE transient(x)');
+          try {
+            await prepared.start(assertHeld, boundaryUnixMs);
+          } finally {
+            sourceDb.exec('DROP TABLE transient');
+            holding = false;
+          }
+        },
+      },
+    ]);
+    expect((await run()).state).toBe('released');
+    // Once before admission and once after release; none while writers are held.
+    expect(digestReads).toEqual([false, false]);
+    expect(
+      control.db.prepare('SELECT state FROM tenant_backup_mutation_boundaries').get()?.state
+    ).toBe('released');
+  } finally {
+    sourceDb.close();
+  }
+});
+
+it('rejects a schema change before admission without holding writers', async () => {
+  const { sourceDb, input } = await fixture();
+  try {
+    const participant = await sqliteBoundaryParticipant(input);
+    sourceDb.exec('CREATE TABLE changed(x)');
+    const { control, run } = await boundaryRun(input, [participant]);
+    await expect(run()).rejects.toThrow(
+      'backup_snapshot_boundary_failed:backup_schema_changed_during_boundary'
+    );
+    expect(
+      control.db.prepare('SELECT count(*) n FROM tenant_backup_mutation_boundaries').get()?.n
+    ).toBe(0);
+    expect(sourceDb.prepare('SELECT count(*) n FROM tenant_backup_snapshots').get()?.n).toBe(0);
+  } finally {
+    sourceDb.close();
+  }
+});
+
+it('detects a schema change kept across the hold after release, also on recovery', async () => {
+  const { sourceDb, input } = await fixture();
+  try {
+    const prepared = await sqliteBoundaryParticipant(input);
+    const { control, run } = await boundaryRun(input, [
+      {
+        ...prepared,
+        async start(assertHeld, boundaryUnixMs) {
+          await prepared.start(assertHeld, boundaryUnixMs);
+          sourceDb.exec('CREATE TABLE changed(x)');
+        },
+      },
+    ]);
+    await expect(run()).rejects.toThrow(
+      'backup_snapshot_boundary_failed:backup_schema_changed_during_boundary'
+    );
+    expect(
+      control.db.prepare('SELECT state FROM tenant_backup_mutation_boundaries').get()?.state
+    ).toBe('released');
+    await expect(run()).rejects.toThrow('backup_schema_changed_during_boundary');
+  } finally {
+    sourceDb.close();
+  }
+});
+
+it('still rejects a schema change in the direct capture start', async () => {
+  const { sourceDb, input } = await fixture();
+  try {
+    let boundaryChecks = 0;
+    await expect(
+      startTenantBackupSqliteCapture({
+        ...input,
+        async assertBoundary() {
+          // The first check belongs to preparation; change the schema right after it.
+          if (++boundaryChecks === 2) sourceDb.exec('CREATE TABLE changed(x)');
+        },
+      })
+    ).rejects.toThrow('backup_schema_changed_during_boundary');
+    expect(sourceDb.prepare('SELECT count(*) n FROM tenant_backup_snapshots').get()?.n).toBe(0);
+  } finally {
+    sourceDb.close();
+  }
+});
+
 it('reads only the owned planned snapshot and binds continuation to dataset, source and operation', async () => {
   const { sourceDb, schemas, input } = await fixture();
   try {
