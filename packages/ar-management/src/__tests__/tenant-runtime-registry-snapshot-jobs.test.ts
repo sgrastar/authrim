@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 const {
   mockEnsureDatabaseAdapter,
   mockPublishTenantRuntimeRegistrySnapshot,
+  mockReadTenantDatabaseAppliedSchemaVersion,
   mockResolveTenantRuntimePlacementSnapshot,
   mockRepository,
   MockTenantDatabaseRegistryRepository,
@@ -20,6 +21,7 @@ const {
   return {
     mockEnsureDatabaseAdapter: vi.fn((source: unknown) => source),
     mockPublishTenantRuntimeRegistrySnapshot: vi.fn(),
+    mockReadTenantDatabaseAppliedSchemaVersion: vi.fn(),
     mockResolveTenantRuntimePlacementSnapshot: vi.fn(),
     mockRepository: repository,
     MockTenantDatabaseRegistryRepository: vi.fn(MockRepositoryConstructor),
@@ -32,6 +34,7 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
     ...actual,
     ensureDatabaseAdapter: mockEnsureDatabaseAdapter,
     publishTenantRuntimeRegistrySnapshot: mockPublishTenantRuntimeRegistrySnapshot,
+    readTenantDatabaseAppliedSchemaVersion: mockReadTenantDatabaseAppliedSchemaVersion,
     TenantDatabaseRegistryRepository: MockTenantDatabaseRegistryRepository,
   };
 });
@@ -159,7 +162,7 @@ describe('tenant runtime registry snapshot jobs', () => {
     });
   });
 
-  it('reconciles every Control scale-out target before publishing the tenant snapshot', async () => {
+  function scaleOutFixture() {
     const metadata = (dataRole: string) =>
       JSON.stringify({
         control_data_role: dataRole,
@@ -222,15 +225,29 @@ describe('tenant runtime registry snapshot jobs', () => {
       target('tenant_pii', 'PII_1', 1),
       target('tenant_pii', 'PII_2', 2),
     ]);
-
-    const summary = await refreshTenantRuntimeRegistrySnapshots(
-      {
-        DB_ADMIN: 'control',
-        TENANT_RUNTIME_REGISTRY: snapshotStore,
-        CONTROL: { ...controlSigner, getTenantRuntimeRouteTargets },
-      } as never,
-      logger
+    const d1 = (name: string) => ({ name, prepare: vi.fn(), batch: vi.fn() });
+    const bindings: Record<string, unknown> = {
+      TDB_DEFAULT: d1('TDB_DEFAULT'),
+      TDB_USERS_1: d1('TDB_USERS_1'),
+      TDB_USERS_2: d1('TDB_USERS_2'),
+      TDB_PII_1: d1('TDB_PII_1'),
+      TDB_PII_2: d1('TDB_PII_2'),
+    };
+    mockReadTenantDatabaseAppliedSchemaVersion.mockImplementation(async (source: unknown) =>
+      String((source as { name: string }).name).startsWith('TDB_PII') ? 4 : 24
     );
+    const env = {
+      DB_ADMIN: 'control',
+      TENANT_RUNTIME_REGISTRY: snapshotStore,
+      CONTROL: { ...controlSigner, getTenantRuntimeRouteTargets },
+      ...bindings,
+    };
+    return { env, bindings, getTenantRuntimeRouteTargets };
+  }
+
+  it('reconciles every Control scale-out target before publishing the tenant snapshot', async () => {
+    const { env, getTenantRuntimeRouteTargets } = scaleOutFixture();
+    const summary = await refreshTenantRuntimeRegistrySnapshots(env as never, logger);
 
     expect(summary).toEqual({ scanned: 1, published: 1, skipped: 0, failed: 0 });
     expect(getTenantRuntimeRouteTargets).toHaveBeenCalledWith({
@@ -247,8 +264,14 @@ describe('tenant runtime registry snapshot jobs', () => {
         shard_index: 1,
         shard_count: 2,
         binding_ref: 'TDB_USERS_2',
+        schema_version: 24,
       })
     );
+    expect(mockRepository.upsertRegistryRow).toHaveBeenCalledWith(
+      expect.objectContaining({ binding_ref: 'TDB_PII_2', schema_version: 4 })
+    );
+    // Each distinct binding is read once.
+    expect(mockReadTenantDatabaseAppliedSchemaVersion).toHaveBeenCalledTimes(5);
     expect(mockRepository.setActivePointer).toHaveBeenCalledWith(
       expect.objectContaining({
         tenant_id: 'tenant-a',
@@ -259,6 +282,23 @@ describe('tenant runtime registry snapshot jobs', () => {
       })
     );
     expect(mockPublishTenantRuntimeRegistrySnapshot).toHaveBeenCalledTimes(1);
+  });
+
+  it('fails the scale-out sync without writing rows when a binding is missing', async () => {
+    const { env } = scaleOutFixture();
+    delete (env as Record<string, unknown>).TDB_PII_2;
+    const summary = await refreshTenantRuntimeRegistrySnapshots(env as never, logger);
+    expect(summary).toEqual({ scanned: 1, published: 0, skipped: 0, failed: 1 });
+    expect(mockRepository.upsertRegistryRow).not.toHaveBeenCalled();
+    expect(mockPublishTenantRuntimeRegistrySnapshot).not.toHaveBeenCalled();
+  });
+
+  it('fails the scale-out sync without writing rows when a schema version cannot be read', async () => {
+    const { env } = scaleOutFixture();
+    mockReadTenantDatabaseAppliedSchemaVersion.mockRejectedValueOnce(new Error('no table'));
+    const summary = await refreshTenantRuntimeRegistrySnapshots(env as never, logger);
+    expect(summary).toEqual({ scanned: 1, published: 0, skipped: 0, failed: 1 });
+    expect(mockRepository.upsertRegistryRow).not.toHaveBeenCalled();
   });
 
   it('continues publishing remaining tenants when one snapshot fails', async () => {

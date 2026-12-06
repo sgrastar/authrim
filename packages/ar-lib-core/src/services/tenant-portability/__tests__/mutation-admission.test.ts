@@ -17,12 +17,13 @@ let adapter: Pick<DatabaseAdapter, 'queryOne' | 'execute'>;
 let admission: TenantBackupMutationAdmission;
 beforeEach(() => {
   db = new DatabaseSync(':memory:');
-  db.exec(
-    readRenderedMigrationSql(
-      new URL('../../../../../../migrations/control/d1/', import.meta.url),
-      '001_0_5_0_control_baseline.sql'
-    )
-  );
+  for (const file of ['001_0_5_0_control_baseline.sql', '004_backup_boundary_rearm.sql'])
+    db.exec(
+      readRenderedMigrationSql(
+        new URL('../../../../../../migrations/control/d1/', import.meta.url),
+        file
+      )
+    );
   adapter = {
     async queryOne<T>(sql: string, params: unknown[] = []) {
       return (db.prepare(sql).get(...(params as SQLInputValue[])) as T) ?? null;
@@ -114,7 +115,14 @@ it('never treats an unresolved permit as complete or extends a retried admission
   expect((await restarted.begin({ ...boundary, now: 5099 }))?.deadline_at).toBe(5100);
   expect(await restarted.hold('a', 'boundary', 5100)).toBeNull();
   expect(await restarted.acquire('a', 'after-timeout', 5100)).toBe(true);
-  expect(await restarted.begin({ ...boundary, now: 5101 })).toBeNull();
+  // Past its deadline the never-held attempt is re-armed with a fresh window instead of being
+  // refused forever; give it up again so another attempt can be admitted.
+  expect(await restarted.begin({ ...boundary, now: 5101 })).toMatchObject({
+    state: 'draining',
+    created_at: 5101,
+    deadline_at: 10101,
+  });
+  await restarted.abort('a', 'boundary', 5101);
   expect((await restarted.begin({ ...boundary, id: 'retry-boundary', now: 5102 }))?.state).toBe(
     'draining'
   );
@@ -122,6 +130,139 @@ it('never treats an unresolved permit as complete or extends a retried admission
   expect(await restarted.hold('a', 'retry-boundary', 5104)).toBeNull();
   await restarted.complete('a', 'unknown-completion', 5105);
   expect((await restarted.hold('a', 'retry-boundary', 5106))?.state).toBe('held');
+});
+it('re-arms only an aborted attempt that was never held, when no other boundary is active', async () => {
+  const stateOf = (id: string) =>
+    db.prepare('SELECT state FROM tenant_backup_mutation_boundaries WHERE id=?').get(id)?.state;
+  expect(await admission.acquire('a', 'writer', 99)).toBe(true);
+  expect(await admission.begin(boundary)).toMatchObject({ state: 'draining' });
+  expect(await admission.hold('a', 'boundary', 101)).toBeNull();
+  await admission.abort('a', 'boundary', 102);
+  // Same deterministic id after a writers-pending failure: a fresh draining window, then held.
+  expect(await admission.begin({ ...boundary, now: 200 })).toMatchObject({
+    state: 'draining',
+    created_at: 200,
+    deadline_at: 5200,
+    held_at: null,
+  });
+  await admission.complete('a', 'writer', 201);
+  expect(await admission.hold('a', 'boundary', 202)).toMatchObject({ state: 'held' });
+  await admission.abort('a', 'boundary', 203);
+  // Once held, participants may have started snapshots: never re-armed.
+  expect(await admission.begin({ ...boundary, now: 300 })).toBeNull();
+  expect(stateOf('boundary')).toBe('aborted');
+
+  // Not re-armed while another boundary of the tenant is active, nor under another identity.
+  expect(await admission.begin({ ...boundary, id: 'second', now: 400 })).not.toBeNull();
+  await admission.abort('a', 'second', 401);
+  expect(await admission.begin({ ...boundary, id: 'third', now: 402 })).not.toBeNull();
+  expect(await admission.begin({ ...boundary, id: 'second', now: 403 })).toBeNull();
+  expect(stateOf('second')).toBe('aborted');
+  await admission.abort('a', 'third', 404);
+  expect(
+    await admission.begin({ ...boundary, id: 'second', operationId: 'other', now: 405 })
+  ).toBeNull();
+  expect(
+    await admission.begin({ ...boundary, id: 'second', inventoryDigest: 'cd'.repeat(32), now: 405 })
+  ).toBeNull();
+  expect(stateOf('second')).toBe('aborted');
+});
+it('allows only the never-held re-arm transition in the boundary triggers', () => {
+  const insert = (id: string, state: string, heldAt: number | null, releasedAt: number | null) => {
+    db.prepare(
+      `INSERT INTO tenant_backup_mutation_boundaries
+       (id,tenant_id,operation_id,inventory_digest,state,created_at,deadline_at,environment_id)
+       VALUES (?,?,?,?,'draining',100,5100,'legacy')`
+    ).run(id, `tenant-${id}`, 'backup', 'ab'.repeat(32));
+    if (state === 'released')
+      db.prepare(
+        'INSERT INTO tenant_backup_boundary_plans(boundary_id,participants_json,participant_count) VALUES (?,\'[{"resourceId":"r","snapshotId":"s"}]\',1)'
+      ).run(id);
+    if (heldAt !== null)
+      db.prepare(
+        "UPDATE tenant_backup_mutation_boundaries SET state='held',held_at=? WHERE id=?"
+      ).run(heldAt, id);
+    if (state === 'released') {
+      db.prepare(
+        "INSERT INTO tenant_backup_boundary_receipts(boundary_id,resource_id,snapshot_id,acknowledged_at) VALUES (?,'r','s',155)"
+      ).run(id);
+      db.prepare(
+        "UPDATE tenant_backup_mutation_boundaries SET state='released',released_at=? WHERE id=?"
+      ).run(releasedAt, id);
+    } else if (state === 'aborted')
+      db.prepare("UPDATE tenant_backup_mutation_boundaries SET state='aborted' WHERE id=?").run(id);
+  };
+  const rearm = (id: string) =>
+    db
+      .prepare(
+        "UPDATE tenant_backup_mutation_boundaries SET state='draining',created_at=200,deadline_at=5200 WHERE id=?"
+      )
+      .run(id);
+  insert('never-held', 'aborted', null, null);
+  insert('was-held', 'aborted', 150, null);
+  insert('released', 'released', 150, 160);
+  insert('active', 'draining', null, null);
+  expect(() => rearm('was-held')).toThrow('backup_mutation_boundary_regression');
+  expect(() => rearm('released')).toThrow('backup_mutation_boundary_regression');
+  // created_at/deadline_at stay immutable outside the re-arm transition.
+  expect(() =>
+    db
+      .prepare(
+        "UPDATE tenant_backup_mutation_boundaries SET created_at=200,deadline_at=5200 WHERE id='active'"
+      )
+      .run()
+  ).toThrow('backup_mutation_boundary_identity');
+  expect(() =>
+    db
+      .prepare(
+        "UPDATE tenant_backup_mutation_boundaries SET created_at=200,deadline_at=5200 WHERE id='never-held'"
+      )
+      .run()
+  ).toThrow('backup_mutation_boundary_identity');
+  // Identity stays immutable even in the re-arm transition.
+  expect(() =>
+    db
+      .prepare(
+        "UPDATE tenant_backup_mutation_boundaries SET state='draining',operation_id='other' WHERE id='never-held'"
+      )
+      .run()
+  ).toThrow('backup_mutation_boundary_identity');
+  expect(() =>
+    db
+      .prepare(
+        "UPDATE tenant_backup_mutation_boundaries SET state='draining',environment_id='env-x' WHERE id='never-held'"
+      )
+      .run()
+  ).toThrow('backup_mutation_boundary_environment_identity');
+  // Aborted never goes anywhere but back to draining, and held never returns to draining.
+  expect(() =>
+    db
+      .prepare("UPDATE tenant_backup_mutation_boundaries SET state='held' WHERE id='never-held'")
+      .run()
+  ).toThrow();
+  expect(() =>
+    db
+      .prepare(
+        "UPDATE tenant_backup_mutation_boundaries SET state='held',held_at=300 WHERE id='never-held'"
+      )
+      .run()
+  ).toThrow('backup_mutation_boundary_regression');
+  db.prepare(
+    "UPDATE tenant_backup_mutation_boundaries SET state='held',held_at=300 WHERE id='active'"
+  ).run();
+  expect(() =>
+    db
+      .prepare("UPDATE tenant_backup_mutation_boundaries SET state='draining' WHERE id='active'")
+      .run()
+  ).toThrow('backup_mutation_boundary_regression');
+  rearm('never-held');
+  expect(
+    db
+      .prepare(
+        "SELECT state,created_at,deadline_at,held_at FROM tenant_backup_mutation_boundaries WHERE id='never-held'"
+      )
+      .get()
+  ).toEqual({ state: 'draining', created_at: 200, deadline_at: 5200, held_at: null });
 });
 it.each(['tenant', 'environment'] as const)(
   'strict SAML DR retains an old uncompleted %s permit until explicit completion',

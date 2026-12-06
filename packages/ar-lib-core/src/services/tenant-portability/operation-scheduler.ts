@@ -6,6 +6,9 @@ import {
 } from './operation-store';
 import { executeTenantBackupBatch, type TenantBackupOperationHandlers } from './operation-executor';
 
+const TENANT_BACKUP_BOUNDARY_WRITERS_PENDING_FAILURE =
+  'backup_snapshot_boundary_failed:backup_boundary_writers_pending';
+
 /**
  * One bounded scheduling tick. The database lease arbitrates overlapping invocations. All
  * operations of a tick share one Worker invocation, so `budgetMs` caps the whole tick: once it has
@@ -111,7 +114,11 @@ export async function runTenantBackupScheduler(
           failures++;
           continue;
         }
-        await store.retryFailure(lease, current.revision, now(), permanent);
+        // Writers still draining when the boundary is admitted is contention, not a fault: keep
+        // retrying with back-off instead of parking the operation in 'waiting'.
+        await store.retryFailure(lease, current.revision, now(), permanent, {
+          transient: errorCode === TENANT_BACKUP_BOUNDARY_WRITERS_PENDING_FAILURE,
+        });
       }
       failures++;
     }

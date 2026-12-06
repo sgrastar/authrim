@@ -1,0 +1,304 @@
+import { readRenderedMigrationSql } from '../../../../test/helpers/migration-source.mjs';
+import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
+
+import { afterEach, beforeEach, expect, it } from 'vitest';
+import type { ControlEnv } from '../types';
+import {
+  controlTenantBackupBoundary,
+  TENANT_BACKUP_BOUNDARY_DRAIN_MIN_REMAINING_MS,
+  TENANT_BACKUP_BOUNDARY_DRAIN_RETRY_MS,
+} from '../tenant-backup-boundary';
+import { controlTenantMutationPermit } from '../tenant-backup-mutation-permits';
+
+let sql: DatabaseSync;
+let database: ControlEnv['CONTROL_DB'];
+
+beforeEach(() => {
+  sql = new DatabaseSync(':memory:');
+  for (const file of ['001_0_5_0_control_baseline.sql', '004_backup_boundary_rearm.sql'])
+    sql.exec(
+      readRenderedMigrationSql(new URL('../../../../migrations/control/d1/', import.meta.url), file)
+    );
+  sql.exec(
+    "INSERT INTO control_environments(environment_id,environment_name,issuer,created_at,updated_at) VALUES ('env-a','a','urn:authrim:control:env-a',1,1); INSERT INTO control_tenant_placement_policies(environment_id,tenant_id,isolation_policy,source_operation_id,idempotency_key,created_at,updated_at) VALUES ('env-a','tenant','shared_pool','op-a','key-a',1,1)"
+  );
+  type Bound = { statement: string; params: SQLInputValue[] };
+  database = {
+    prepare(statement: string) {
+      return {
+        bind(...params: unknown[]) {
+          return {
+            statement,
+            params: params as SQLInputValue[],
+            async first<T>() {
+              return (sql.prepare(statement).get(...(params as SQLInputValue[])) as T) ?? null;
+            },
+            async run() {
+              const result = sql.prepare(statement).run(...(params as SQLInputValue[]));
+              return { success: true, meta: { changes: Number(result.changes) } };
+            },
+          };
+        },
+      };
+    },
+    async batch(statements: Bound[]) {
+      sql.exec('BEGIN');
+      try {
+        const results = statements.map(({ statement, params }) => ({
+          success: true,
+          results: sql.prepare(statement).all(...params),
+        }));
+        sql.exec('COMMIT');
+        return results;
+      } catch (error) {
+        sql.exec('ROLLBACK');
+        throw error;
+      }
+    },
+  } as unknown as ControlEnv['CONTROL_DB'];
+});
+afterEach(() => sql.close());
+
+const participants = [
+  { resourceId: 'core', snapshotId: 'core-snapshot' },
+  { resourceId: 'pii', snapshotId: 'pii-snapshot' },
+];
+const cronWriter = crypto.randomUUID();
+const admitRequest = {
+  action: 'admit',
+  tenantId: 'tenant',
+  operationId: 'backup',
+  boundaryId: 'ab'.repeat(32),
+  inventoryDigest: 'cd'.repeat(32),
+  participants,
+};
+
+async function acquireEnvironmentPermit(permitId: string, now: number) {
+  return controlTenantMutationPermit({
+    database,
+    environmentId: 'env-a',
+    caller: 'ar-management',
+    scope: 'environment',
+    action: 'acquire',
+    request: { permitId },
+    now,
+  });
+}
+
+it('waits for an in-flight environment writer to finish and then holds the boundary', async () => {
+  expect(await acquireEnvironmentPermit(cronWriter, 90)).toEqual({ admitted: true });
+  let clock = 100;
+  const sleeps: number[] = [];
+  const result = await controlTenantBackupBoundary({
+    database,
+    environmentId: 'env-a',
+    caller: 'ar-management',
+    now: 100,
+    request: admitRequest,
+    drainWait: {
+      now: () => clock,
+      async sleep(ms) {
+        sleeps.push(ms);
+        clock += ms;
+        // The writer finishes during the second pause.
+        if (sleeps.length === 2)
+          await controlTenantMutationPermit({
+            database,
+            environmentId: 'env-a',
+            caller: 'ar-management',
+            scope: 'environment',
+            action: 'complete',
+            request: { permitId: cronWriter },
+            now: clock,
+          });
+      },
+    },
+  });
+  expect(sleeps).toEqual([
+    TENANT_BACKUP_BOUNDARY_DRAIN_RETRY_MS,
+    TENANT_BACKUP_BOUNDARY_DRAIN_RETRY_MS,
+  ]);
+  expect(result.boundary).toMatchObject({
+    state: 'held',
+    held_at: 100 + 2 * TENANT_BACKUP_BOUNDARY_DRAIN_RETRY_MS,
+    deadline_at: 5100,
+  });
+  // A writer arriving while the boundary drained was refused, so it could not prolong the wait.
+  expect(await acquireEnvironmentPermit(crypto.randomUUID(), 101)).toEqual({ admitted: false });
+});
+
+it('gives up while half of the admission window is still left for the participants', async () => {
+  expect(await acquireEnvironmentPermit(cronWriter, 90)).toEqual({ admitted: true });
+  let clock = 100;
+  let sleeps = 0;
+  const result = await controlTenantBackupBoundary({
+    database,
+    environmentId: 'env-a',
+    caller: 'ar-management',
+    now: 100,
+    request: admitRequest,
+    drainWait: {
+      now: () => clock,
+      async sleep(ms) {
+        sleeps += 1;
+        clock += ms;
+      },
+    },
+  });
+  expect(result).toMatchObject({ boundary: null, accepted: false });
+  // The last hold attempt still leaves at least half of the 5 s window for the snapshots.
+  expect(sleeps).toBe(10);
+  expect(clock).toBe(2600);
+  expect(5100 - clock).toBeGreaterThanOrEqual(TENANT_BACKUP_BOUNDARY_DRAIN_MIN_REMAINING_MS);
+  expect(sql.prepare('SELECT state FROM tenant_backup_mutation_boundaries').get()?.state).toBe(
+    'draining'
+  );
+});
+
+it('keeps a single attempt for a fixed storage-test clock without a drain wait', async () => {
+  expect(await acquireEnvironmentPermit(cronWriter, 90)).toEqual({ admitted: true });
+  const result = await controlTenantBackupBoundary({
+    database,
+    environmentId: 'env-a',
+    caller: 'ar-management',
+    now: 100,
+    request: admitRequest,
+  });
+  expect(result.boundary).toBeNull();
+});
+
+const boundaryIdentity = {
+  tenantId: 'tenant',
+  operationId: 'backup',
+  boundaryId: 'ab'.repeat(32),
+  inventoryDigest: 'cd'.repeat(32),
+};
+async function boundaryRpc(request: Record<string, unknown>, now: number) {
+  return controlTenantBackupBoundary({
+    database,
+    environmentId: 'env-a',
+    caller: 'ar-management',
+    now,
+    request: { ...boundaryIdentity, ...request },
+  });
+}
+function rowsByOperation(): Record<string, Record<string, unknown>> {
+  return Object.fromEntries(
+    (
+      sql
+        .prepare(
+          'SELECT operation_id,state,created_at,deadline_at,held_at FROM tenant_backup_mutation_boundaries'
+        )
+        .all() as Array<Record<string, unknown>>
+    ).map((row) => [String(row.operation_id), row])
+  );
+}
+async function completeEnvironmentPermit(permitId: string, now: number) {
+  await controlTenantMutationPermit({
+    database,
+    environmentId: 'env-a',
+    caller: 'ar-management',
+    scope: 'environment',
+    action: 'complete',
+    request: { permitId },
+    now,
+  });
+}
+
+it('re-arms an aborted boundary that was never held and then holds it', async () => {
+  expect(await acquireEnvironmentPermit(cronWriter, 90)).toEqual({ admitted: true });
+  expect((await boundaryRpc({ action: 'admit', participants }, 100)).boundary).toBeNull();
+  await boundaryRpc({ action: 'abort' }, 101);
+  expect(rowsByOperation().backup).toMatchObject({ state: 'aborted', held_at: null });
+  await completeEnvironmentPermit(cronWriter, 150);
+  // Same deterministic id on retry: a fresh window, the first attempt's plan reused, then held.
+  expect((await boundaryRpc({ action: 'admit', participants }, 200)).boundary).toMatchObject({
+    state: 'held',
+    created_at: 200,
+    deadline_at: 5200,
+    held_at: 200,
+  });
+  expect(sql.prepare('SELECT count(*) n FROM tenant_backup_boundary_plans').get()?.n).toBe(1);
+});
+
+it('never holds a re-armed boundary whose stored plan differs from this admission', async () => {
+  expect(await acquireEnvironmentPermit(cronWriter, 90)).toEqual({ admitted: true });
+  expect((await boundaryRpc({ action: 'admit', participants }, 100)).boundary).toBeNull();
+  await boundaryRpc({ action: 'abort' }, 101);
+  await completeEnvironmentPermit(cronWriter, 150);
+  const changed = [{ resourceId: 'core', snapshotId: 'other-snapshot' }];
+  await expect(boundaryRpc({ action: 'admit', participants: changed }, 200)).rejects.toThrow(
+    'backup_boundary_terminal'
+  );
+  expect(rowsByOperation().backup).toMatchObject({ state: 'draining', held_at: null });
+});
+
+it('never re-arms a boundary that was held before it was aborted', async () => {
+  expect((await boundaryRpc({ action: 'admit', participants }, 100)).boundary?.state).toBe('held');
+  await boundaryRpc({ action: 'abort' }, 101);
+  await expect(boundaryRpc({ action: 'admit', participants }, 200)).rejects.toThrow(
+    'backup_boundary_terminal'
+  );
+  expect(rowsByOperation().backup).toMatchObject({ state: 'aborted', held_at: 100 });
+  // The schema refuses it too, whatever the caller does.
+  expect(() =>
+    sql
+      .prepare(
+        "UPDATE tenant_backup_mutation_boundaries SET state='draining',created_at=200,deadline_at=5200"
+      )
+      .run()
+  ).toThrow('backup_mutation_boundary_regression');
+});
+
+it('never re-arms a released boundary', async () => {
+  expect((await boundaryRpc({ action: 'admit', participants }, 100)).boundary?.state).toBe('held');
+  expect((await boundaryRpc({ action: 'acknowledgeAll', participants }, 101)).accepted).toBe(true);
+  expect((await boundaryRpc({ action: 'release' }, 102)).boundary?.state).toBe('released');
+  await expect(boundaryRpc({ action: 'admit', participants }, 200)).rejects.toThrow(
+    'backup_boundary_terminal'
+  );
+  expect(rowsByOperation().backup).toMatchObject({ state: 'released', created_at: 100 });
+  expect(() =>
+    sql
+      .prepare(
+        "UPDATE tenant_backup_mutation_boundaries SET state='draining',created_at=200,deadline_at=5200"
+      )
+      .run()
+  ).toThrow('backup_mutation_boundary_regression');
+});
+
+it('does not re-arm while another boundary of the tenant is active', async () => {
+  expect(await acquireEnvironmentPermit(cronWriter, 90)).toEqual({ admitted: true });
+  expect((await boundaryRpc({ action: 'admit', participants }, 100)).boundary).toBeNull();
+  await boundaryRpc({ action: 'abort' }, 101);
+  const other = { operationId: 'other-backup', boundaryId: 'ef'.repeat(32) };
+  expect((await boundaryRpc({ ...other, action: 'admit', participants }, 102)).boundary).toBeNull();
+  expect((await boundaryRpc({ action: 'admit', participants }, 103)).boundary).toBeNull();
+  expect(rowsByOperation()).toMatchObject({
+    backup: { state: 'aborted', created_at: 100 },
+    'other-backup': { state: 'draining' },
+  });
+});
+
+it('keeps created_at and deadline_at immutable outside the re-arm transition', async () => {
+  expect(await acquireEnvironmentPermit(cronWriter, 90)).toEqual({ admitted: true });
+  expect((await boundaryRpc({ action: 'admit', participants }, 100)).boundary).toBeNull();
+  expect(() =>
+    sql
+      .prepare('UPDATE tenant_backup_mutation_boundaries SET created_at=200,deadline_at=5200')
+      .run()
+  ).toThrow('backup_mutation_boundary_identity');
+  await boundaryRpc({ action: 'abort' }, 101);
+  expect(() =>
+    sql
+      .prepare('UPDATE tenant_backup_mutation_boundaries SET created_at=200,deadline_at=5200')
+      .run()
+  ).toThrow('backup_mutation_boundary_identity');
+  expect(() =>
+    sql
+      .prepare(
+        "UPDATE tenant_backup_mutation_boundaries SET state='draining',created_at=200,deadline_at=5200,operation_id='x'"
+      )
+      .run()
+  ).toThrow('backup_mutation_boundary_identity');
+});

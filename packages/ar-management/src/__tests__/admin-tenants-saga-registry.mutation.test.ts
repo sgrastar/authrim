@@ -32,6 +32,7 @@ const fakes = vi.hoisted(() => ({
   auditLog: vi.fn(),
   d1: new Map<string, unknown>(),
   backupCovered: vi.fn(),
+  appliedSchemaVersion: vi.fn(),
 }));
 
 vi.mock('@authrim/ar-lib-core', async () => {
@@ -39,6 +40,10 @@ vi.mock('@authrim/ar-lib-core', async () => {
   return {
     ...harness.buildCoreMock(),
     runTenantBackupCoveredEffect: fakes.backupCovered,
+    isDatabaseSource: vi.fn(
+      (value: unknown) => !!value && typeof (value as { prepare?: unknown }).prepare === 'function'
+    ),
+    readTenantDatabaseAppliedSchemaVersion: fakes.appliedSchemaVersion,
     ensureDatabaseAdapter: vi.fn((db: unknown) => db),
     createD1Adapter: vi.fn((db: unknown, name: string) => fakes.d1.get(name) ?? db),
     createAuditLog: fakes.auditLog,
@@ -226,6 +231,7 @@ beforeEach(() => {
   fakes.signer.mockReset();
   fakes.clonePrepare.mockReset();
   fakes.auditLog.mockReset();
+  fakes.appliedSchemaVersion.mockReset();
   vi.mocked(usesNakedDomainIssuer).mockReturnValue(false);
   vi.useFakeTimers();
   vi.setSystemTime(new Date('2026-01-01T00:00:00Z'));
@@ -254,7 +260,15 @@ describe('publishRegistry', () => {
     selectedRoute = coreRoute(),
     envExtra: Record<string, unknown> = {}
   ) {
-    const { deps, env } = await dependencies({ CONTROL: control(list), ...envExtra });
+    const { deps, env } = await dependencies({
+      CONTROL: control(list),
+      'DB_tenant_core/users': { prepare: vi.fn() },
+      DB_tenant_pii: { prepare: vi.fn() },
+      ...envExtra,
+    });
+    fakes.appliedSchemaVersion.mockImplementation(async (source: unknown) =>
+      source === env.DB_tenant_pii ? 4 : 24
+    );
     fakes.placement.mockResolvedValue({ isolationPolicy: 'tenant_exclusive', policyGeneration: 6 });
     fakes.publishSnapshot.mockResolvedValue(publishedSnapshot());
     fakes.signer.mockResolvedValue('signer-object');
@@ -383,7 +397,7 @@ describe('publishRegistry', () => {
       database_id: 'db-tenant_core/default',
       database_name: 'name-tenant_core/default',
       binding_ref: 'DB_tenant_core/default',
-      schema_version: 1,
+      schema_version: 24,
       status: 'active',
       shard_group: 'default',
       shard_index: 0,
@@ -405,6 +419,10 @@ describe('publishRegistry', () => {
         control_placement_policy_generation: 6,
       }),
     });
+    expect(fakes.registry.upsertRegistryRow.mock.calls.map(([row]) => row.schema_version)).toEqual([
+      24, 24, 4,
+    ]);
+    expect(fakes.appliedSchemaVersion).toHaveBeenCalledTimes(3);
     const roles = fakes.registry.upsertRegistryRow.mock.calls.map(([row]) => [
       row.role,
       row.shard_group,
@@ -430,6 +448,24 @@ describe('publishRegistry', () => {
         updated_by: 'platform-admin',
       }))
     );
+  });
+
+  it('refuses to write registry rows when a target binding is missing', async () => {
+    const { run } = await publish(targets(), operation(), coreRoute(), {
+      DB_tenant_pii: undefined,
+    });
+    await expect(run()).rejects.toThrow('tenant_provisioning_schema_version_unavailable');
+    expect(fakes.registry.upsertRegistryRow).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['cannot be read', () => Promise.reject(new Error('no migrations table'))],
+    ['is zero', () => Promise.resolve(0)],
+  ])('refuses to write registry rows when the applied schema version %s', async (_name, read) => {
+    const { run } = await publish(targets());
+    fakes.appliedSchemaVersion.mockImplementation(read);
+    await expect(run()).rejects.toThrow('tenant_provisioning_schema_version_unavailable');
+    expect(fakes.registry.upsertRegistryRow).not.toHaveBeenCalled();
   });
 
   it('configures region shards, publishes the snapshot signed by Control, and prepares the alias directory', async () => {

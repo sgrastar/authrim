@@ -122,6 +122,27 @@ export class TenantBackupMutationAdmission {
       `UPDATE tenant_backup_mutation_boundaries SET state='aborted' WHERE tenant_id=? AND environment_id=? AND state IN ('draining','held') AND deadline_at<=${sqliteBoundaryClockParameter(this.databaseClock)}`,
       [input.tenantId, this.environmentId, input.now]
     );
+    // The boundary id is deterministic, so a retry after a failed admission meets its own aborted
+    // row. Re-arm it only if it was never held (no participant can have started a snapshot under
+    // it) and the tenant has no other active boundary.
+    await this.database.execute(
+      `UPDATE tenant_backup_mutation_boundaries SET state='draining',created_at=?,deadline_at=?
+       WHERE id=? AND tenant_id=? AND operation_id=? AND inventory_digest=? AND environment_id=?
+       AND state='aborted' AND held_at IS NULL AND released_at IS NULL
+       AND NOT EXISTS (SELECT 1 FROM tenant_backup_mutation_boundaries
+         WHERE tenant_id=? AND environment_id=? AND state IN ('draining','held'))`,
+      [
+        input.now,
+        input.now + TENANT_BACKUP_BOUNDARY_DEADLINE_MS,
+        input.id,
+        input.tenantId,
+        input.operationId,
+        input.inventoryDigest,
+        this.environmentId,
+        input.tenantId,
+        this.environmentId,
+      ]
+    );
     await this.database.queryOne(
       `INSERT INTO tenant_backup_mutation_boundaries(id,tenant_id,operation_id,inventory_digest,state,created_at,deadline_at,environment_id)
        SELECT ?,?,?,?,'draining',?,?,? WHERE NOT EXISTS (SELECT 1 FROM tenant_backup_mutation_boundaries

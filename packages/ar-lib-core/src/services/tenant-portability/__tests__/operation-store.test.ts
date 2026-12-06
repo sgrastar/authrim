@@ -926,6 +926,38 @@ it('starts no transition or operation once the scheduler run budget has passed',
     )
   ).rejects.toThrow('invalid_backup_scheduler_budget');
 });
+it('keeps retrying a boundary whose writers are still draining without parking it', async () => {
+  await store.create(create);
+  let now = 101;
+  let failure = 'backup_snapshot_boundary_failed:backup_boundary_writers_pending';
+  const handlers: TenantBackupOperationHandlers = {
+    async run() {
+      throw new Error(failure);
+    },
+    async cleanup() {
+      throw new Error('private');
+    },
+  };
+  for (let i = 0; i < 10; i++) {
+    expect(
+      await runTenantBackupScheduler(adapter, handlers, new AbortController().signal, () => now)
+    ).toMatchObject({ failures: 1, failureCodes: [failure] });
+    const current = await store.get(create.tenantId, create.id);
+    // Contention does not use up the fault budget: the count stops at 6.
+    expect(current).toMatchObject({ state: 'queued', failure_count: Math.min(i + 1, 6) });
+    // Back-off is unchanged and still capped at 60 s.
+    expect(current!.next_attempt_at - now).toBe(Math.min(60_000, 1000 * 2 ** Math.min(i, 6)));
+    now = current!.next_attempt_at;
+  }
+  // A real failure afterwards still gets a retry before the usual budget parks the operation.
+  failure = 'backup_snapshot_boundary_failed:backup_boundary_plan_rejected';
+  await runTenantBackupScheduler(adapter, handlers, new AbortController().signal, () => now);
+  const afterFirst = await store.get(create.tenantId, create.id);
+  expect(afterFirst).toMatchObject({ state: 'queued', failure_count: 7 });
+  now = afterFirst!.next_attempt_at;
+  await runTenantBackupScheduler(adapter, handlers, new AbortController().signal, () => now);
+  expect((await store.get(create.tenantId, create.id))?.state).toBe('waiting');
+});
 it('stops normal retries after eight failures while cancellation remains recoverable', async () => {
   await store.create(create);
   let now = 101;

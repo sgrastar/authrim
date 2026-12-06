@@ -847,7 +847,8 @@ export async function verifyTenantRuntimeRegistrySnapshotSignature(
 function getHealthStatus(
   row: TenantDatabaseRegistryRow
 ): TenantRuntimeRegistryStoreSnapshot['healthStatus'] {
-  if (row.status === 'degraded_pending_snapshot') return 'degraded_pending_snapshot';
+  // `degraded_pending_snapshot` only records that the previous publish failed. The snapshot
+  // being built is the successful re-publish, after which the row is marked `active`.
   if (row.status === 'degraded') return 'degraded';
   return 'active';
 }
@@ -962,7 +963,7 @@ function toStoreSnapshot(
     bindingRef: row.binding_ref,
     connectionRef: row.connection_ref,
     deploymentTarget: row.deployment_target,
-    status: row.status,
+    status: row.status === 'degraded_pending_snapshot' ? 'active' : row.status,
     healthStatus: getHealthStatus(row),
     databaseId: row.database_id,
     databaseName: row.database_name,
