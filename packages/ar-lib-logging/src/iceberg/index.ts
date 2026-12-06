@@ -20,4 +20,5 @@ export * from './cold-schema.js';
 export * from './cold-writer.js';
 export * from './cold-planner.js';
 export * from './cold-compactor.js';
+export * from './hot-manifest-rewrite.js';
 export * from './r2-sql.js';

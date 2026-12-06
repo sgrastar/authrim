@@ -229,6 +229,45 @@ describe('buildLogPlatformStatus', () => {
     });
   });
 
+  it('reports the hot table manifest count to a platform caller only, and survives an unreadable list', async () => {
+    const hotManifestStatus = vi.fn(async () => ({ dataManifests: 21, lastRewriteAt: NOW - 5000 }));
+    const platform = await buildLogPlatformStatus(
+      input({ platform: true, tenantId: null, hotManifestStatus })
+    );
+    expect(platform.archive.hot_manifests).toEqual({
+      data_manifests: 21,
+      rewrite_threshold: 16,
+      last_rewrite_at: NOW - 5000,
+    });
+
+    const tenant = await buildLogPlatformStatus(input({ hotManifestStatus }));
+    expect(tenant.archive.hot_manifests).toBeNull();
+
+    const broken = await buildLogPlatformStatus(
+      input({
+        platform: true,
+        tenantId: null,
+        hotManifestStatus: async () => {
+          throw new Error('unreadable');
+        },
+      })
+    );
+    expect(broken.archive.hot_manifests).toBeNull();
+    expect(broken.archive.reachable).toBe(true);
+  });
+
+  it('has no hot manifest count in the scheduled mode', async () => {
+    const status = await buildLogPlatformStatus(
+      input({
+        env: scheduledEnv,
+        platform: true,
+        tenantId: null,
+        hotManifestStatus: async () => ({ dataManifests: 40, lastRewriteAt: null }),
+      })
+    );
+    expect(status.archive.hot_manifests).toBeNull();
+  });
+
   it('keeps the query engine out of a tenant caller view', async () => {
     const status = await buildLogPlatformStatus(
       input({

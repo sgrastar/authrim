@@ -13,6 +13,10 @@ import {
 } from '@authrim/ar-lib-core';
 import { cleanupOrphanedUserImportUploads } from './user-import-jobs';
 import { coldArchiveTouched, runColdArchiveCompaction } from './log-archive-cold-compaction';
+import {
+  hotManifestRewriteSkipReason,
+  runHotArchiveManifestRewrite,
+} from './log-archive-hot-manifest-rewrite';
 
 export const R2_STORAGE_MAINTENANCE_CRON = '0 */6 * * *';
 const SCHEDULE_STATE_PREFIX = 'jobs:scheduled-task-state:v1:';
@@ -97,6 +101,7 @@ const TASKS = [
   { id: 'r2_bucket_metrics_scan', name: 'R2 bucket metrics scan' },
   { id: 'logging_storage_maintenance', name: 'Logging storage maintenance' },
   { id: 'log_archive_cold_compaction', name: 'Cold log archive compaction' },
+  { id: 'log_archive_hot_manifest_rewrite', name: 'Hot log archive manifest rewrite' },
   { id: 'object_artifact_cleanup', name: 'Object artifact cleanup' },
   { id: 'audit_retention', name: 'Log retention and delivery' },
   { id: 'check_api_audit_retention', name: 'Check API audit retention' },
@@ -284,6 +289,12 @@ function taskAvailability(env: Env, id: TaskId): { enabled: boolean; reason: str
       return { enabled: false, reason: 'No cold log archive is configured' };
     }
     return { enabled: true, reason: null };
+  }
+  if (id === 'log_archive_hot_manifest_rewrite') {
+    const skipped = hotManifestRewriteSkipReason(env);
+    return skipped
+      ? { enabled: false, reason: `Hot log archive manifest rewrite does not apply (${skipped})` }
+      : { enabled: true, reason: null };
   }
   if (id === 'object_artifact_cleanup') {
     return env.EXPORT_ARTIFACTS && env.IMPORT_ARTIFACTS && env.SENSITIVE_DETAILS
@@ -868,6 +879,15 @@ export async function processR2StorageMaintenance(env: Env, log: MaintenanceLogg
       env,
       'log_archive_cold_compaction',
       ({ assertLease }) => runColdArchiveCompaction(env, { assertLease }),
+      log
+    );
+  // Skipped (not failed) where the table or its credentials are absent, so the job can ship
+  // before the deployment has what it needs.
+  if (!hotManifestRewriteSkipReason(env))
+    await runTrackedMaintenanceTask(
+      env,
+      'log_archive_hot_manifest_rewrite',
+      ({ assertLease }) => runHotArchiveManifestRewrite(env, { assertLease }),
       log
     );
 }

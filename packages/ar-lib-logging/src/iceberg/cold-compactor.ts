@@ -74,7 +74,7 @@ const COMPACTION_DEADLINE_MS = 25_000;
  * Parquet at most) is not inspected before decoding as the hot reader does; the bytes budget
  * bounds what is held, and PR-D measures the real memory.
  */
-function wholeObjectResolver(
+export function wholeObjectResolver(
   store: IcebergObjectStore,
   identity: string,
   limits: IcebergWriterLimits,

@@ -147,11 +147,16 @@ describe('R2 scheduled storage maintenance', () => {
     await processR2StorageMaintenance(env, log);
     const dashboard = await getR2MaintenanceDashboard(env);
 
-    expect(dashboard.schedules).toHaveLength(12);
+    expect(dashboard.schedules).toHaveLength(13);
     expect(dashboard.schedules).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
           id: 'log_archive_cold_compaction',
+          enabled: false,
+          status: 'disabled',
+        }),
+        expect.objectContaining({
+          id: 'log_archive_hot_manifest_rewrite',
           enabled: false,
           status: 'disabled',
         }),
