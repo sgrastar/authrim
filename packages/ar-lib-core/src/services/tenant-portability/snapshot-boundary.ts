@@ -12,13 +12,18 @@ import {
 export interface TenantBackupBoundaryStart extends BackupBoundaryParticipant {
   /** Must resolve only after the exact snapshot is active; retain uncertain starts for cleanup. */
   start(assertHeld: () => Promise<void>, boundaryUnixMs: number): Promise<void>;
+  /**
+   * Optional source-schema check, run outside the hold: before admission and after release.
+   * Equal results around the hold mean no schema change persisted across the snapshot start.
+   */
+  verifySchema?: () => Promise<void>;
 }
 
 /** Adapter for an already prepared SQL resource, retaining its operation and DDL guards. */
 export async function sqliteBoundaryParticipant(
   input: TenantBackupSqliteCaptureInput
 ): Promise<TenantBackupBoundaryStart> {
-  const start = await prepareTenantBackupSqliteCaptureStart(input);
+  const { start, verifySchema } = await prepareTenantBackupSqliteCaptureStart(input);
   return {
     resourceId: input.resourceId,
     snapshotId: input.snapshotId,
@@ -26,6 +31,7 @@ export async function sqliteBoundaryParticipant(
       await assertHeld();
       await start(assertHeld);
     },
+    verifySchema,
   };
 }
 
@@ -51,10 +57,16 @@ export async function startTenantBackupSnapshotBoundary(input: {
     resourceId: item.resourceId,
     snapshotId: item.snapshotId,
     start: item.start.bind(item),
+    verifySchema: item.verifySchema?.bind(item),
   }));
   const check = async () => {
     signal.throwIfAborted();
     await input.assertReady();
+    signal.throwIfAborted();
+  };
+  // Schema checks stay outside the short writer hold; each one reads the full source schema.
+  const verifySchemas = async () => {
+    await Promise.all(participants.map(async (participant) => participant.verifySchema?.()));
     signal.throwIfAborted();
   };
   await check();
@@ -62,10 +74,13 @@ export async function startTenantBackupSnapshotBoundary(input: {
   if (recovered) {
     if (!Number.isSafeInteger(recovered.held_at) || (recovered.held_at ?? -1) < 0)
       throw new Error('backup_boundary_snapshot_timestamp_invalid');
+    await verifySchemas();
     await check();
     return recovered;
   }
   try {
+    // Runs before this attempt admits anything; abort only touches a draining or held row.
+    await verifySchemas();
     const admissionInput = {
       id: identity.boundaryId,
       tenantId: identity.tenantId,
@@ -119,6 +134,8 @@ export async function startTenantBackupSnapshotBoundary(input: {
     if (!released) throw new Error('backup_boundary_release_rejected');
     if (released.held_at !== boundaryUnixMs)
       throw new Error('backup_boundary_snapshot_timestamp_invalid');
+    // A schema change kept across the hold fails closed; abort leaves the released row as is.
+    await verifySchemas();
     return released;
   } catch (error) {
     // A lost successful release response remains released; abort only changes active attempts.

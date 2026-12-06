@@ -640,6 +640,104 @@ it('recovers release persistence after an actual lost response and cannot abort 
   expect((await admission.hold('a', 'other', 104))?.state).toBe('held');
 });
 
+it('coordinator checks schemas before admission and after release, never inside the hold', async () => {
+  const events: string[] = [];
+  const boundaryState = () =>
+    String(
+      db.prepare("SELECT state FROM tenant_backup_mutation_boundaries WHERE id='boundary'").get()
+        ?.state ?? 'none'
+    );
+  const input = {
+    identity: receiptIdentity,
+    admission,
+    receipts: new TenantBackupBoundaryReceipts(adapter),
+    signal: new AbortController().signal,
+    now: () => 101,
+    async assertReady() {},
+    participants: participants.map((participant) => ({
+      ...participant,
+      async start() {
+        events.push(`start:${boundaryState()}`);
+      },
+      async verifySchema() {
+        events.push(`verify:${boundaryState()}`);
+      },
+    })),
+  };
+  expect((await startTenantBackupSnapshotBoundary(input)).state).toBe('released');
+  expect(events).toEqual([
+    'verify:none',
+    'verify:none',
+    'start:held',
+    'start:held',
+    'verify:released',
+    'verify:released',
+  ]);
+  // The recovery path verifies again after the release it reads back, without restarting.
+  events.length = 0;
+  expect((await startTenantBackupSnapshotBoundary(input)).state).toBe('released');
+  expect(events).toEqual(['verify:released', 'verify:released']);
+});
+
+it('coordinator holds nothing when a schema changed before admission', async () => {
+  let starts = 0;
+  const input = {
+    identity: receiptIdentity,
+    admission,
+    receipts: new TenantBackupBoundaryReceipts(adapter),
+    signal: new AbortController().signal,
+    now: () => 101,
+    async assertReady() {},
+    participants: participants.map((participant, index) => ({
+      ...participant,
+      async start() {
+        starts++;
+      },
+      async verifySchema() {
+        if (index === 1) throw new Error('backup_schema_changed_during_boundary');
+      },
+    })),
+  };
+  await expect(startTenantBackupSnapshotBoundary(input)).rejects.toThrow(
+    'backup_snapshot_boundary_failed:backup_schema_changed_during_boundary'
+  );
+  expect(starts).toBe(0);
+  expect(db.prepare('SELECT count(*) n FROM tenant_backup_mutation_boundaries').get()?.n).toBe(0);
+  expect(await admission.acquire('a', 'after-failure', 102)).toBe(true);
+});
+
+it('coordinator fails closed when a schema change is kept across the hold, also on recovery', async () => {
+  let changed = false;
+  const input = {
+    identity: receiptIdentity,
+    admission,
+    receipts: new TenantBackupBoundaryReceipts(adapter),
+    signal: new AbortController().signal,
+    now: () => 101,
+    async assertReady() {},
+    participants: participants.map((participant) => ({
+      ...participant,
+      async start() {
+        changed = true;
+      },
+      async verifySchema() {
+        if (changed) throw new Error('backup_schema_changed_during_boundary');
+      },
+    })),
+  };
+  await expect(startTenantBackupSnapshotBoundary(input)).rejects.toThrow(
+    'backup_snapshot_boundary_failed:backup_schema_changed_during_boundary'
+  );
+  // The failure comes after release: abort leaves the released boundary untouched.
+  expect(
+    db.prepare("SELECT state FROM tenant_backup_mutation_boundaries WHERE id='boundary'").get()
+      ?.state
+  ).toBe('released');
+  await expect(startTenantBackupSnapshotBoundary(input)).rejects.toThrow(
+    'backup_schema_changed_during_boundary'
+  );
+});
+
 it.each(['plan', 'hold', 'acknowledge', 'release'])(
   'rejects delayed %s at SQL execution time even when the bound RPC timestamp is still valid',
   async (action) => {

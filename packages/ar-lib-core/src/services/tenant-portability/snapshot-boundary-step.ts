@@ -154,6 +154,7 @@ export async function runPreparedSnapshotBoundaryStep(input: {
       resourceId: participant.resourceId,
       snapshotId: participant.snapshotId,
       start: participant.start.bind(participant),
+      verifySchema: participant.verifySchema?.bind(participant),
     });
   // The callback can inspect identities, but cannot silently remove a required SQL resource.
   const frozenParticipants = Object.freeze(
