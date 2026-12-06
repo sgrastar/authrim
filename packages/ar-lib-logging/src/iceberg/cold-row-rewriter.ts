@@ -33,7 +33,9 @@ export type ColdDropRule =
   /** Rows whose `expires_at` has passed (`expires_at <= nowMs`, as every reader treats them). */
   | { kind: 'expired'; nowMs: number }
   /** Every row of one PII subject of one tenant. */
-  | { kind: 'subject'; tenantKey: string; sourceDataset: string; subjectId: string };
+  | { kind: 'subject'; tenantKey: string; sourceDataset: string; subjectId: string }
+  /** Every row of one tenant (the tenant was deleted). Other tenants of the same bucket stay. */
+  | { kind: 'tenant'; tenantKey: string };
 
 /** Columns the drop rules look at, so scanning a file decodes as little as possible. */
 const SCAN_COLUMNS = ['tenant_key', 'source_dataset', 'subject_id', 'expires_at'];
@@ -45,6 +47,7 @@ export function coldRowDropped(rule: ColdDropRule, row: DroppableRow): boolean {
     if (row.expires_at === null || row.expires_at === undefined) return false;
     return Number(row.expires_at) <= rule.nowMs;
   }
+  if (rule.kind === 'tenant') return row.tenant_key === rule.tenantKey;
   return (
     row.tenant_key === rule.tenantKey &&
     row.source_dataset === rule.sourceDataset &&
@@ -71,9 +74,9 @@ function snapshotDescends(
 
 /** The rule without the volatile part: a retry must find its own earlier commit. */
 function ruleIdentity(rule: ColdDropRule): unknown[] {
-  return rule.kind === 'expired'
-    ? ['expired']
-    : ['subject', rule.tenantKey, rule.sourceDataset, rule.subjectId];
+  if (rule.kind === 'expired') return ['expired'];
+  if (rule.kind === 'tenant') return ['tenant', rule.tenantKey];
+  return ['subject', rule.tenantKey, rule.sourceDataset, rule.subjectId];
 }
 
 /** Hard bounds of one rewrite: the reader's budgets, never more rows than a compaction set. */
