@@ -42,6 +42,8 @@ export const enCompliance: Record<keyof typeof jaCompliance, string> = {
 	'cmp.fact.retentionOk': 'Every category is deleted on schedule',
 	'cmp.fact.audit': 'Entries in the last 30 days: {entries}',
 	'cmp.fact.auditNotQueryable': 'The audit store cannot be queried here ({status})',
+	'cmp.fact.auditReadIncomplete':
+		'The last 30 days of the audit log could not be read in full; try again later',
 	'cmp.fact.adminMfa': 'Admins with a passkey: {with} of {total}',
 	'cmp.fact.mfaEnforced': 'Required: default {aal}, scopes: {scopes}',
 	'cmp.fact.mfaNotEnforced': 'No authorization requires AAL2 or above',

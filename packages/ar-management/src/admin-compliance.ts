@@ -15,7 +15,8 @@
 
 import type { Context } from 'hono';
 import { createLogReadAdapter } from './log-read-adapter';
-import { logQueryErrorResponse } from './log-archive-query';
+import { LogQueryIncompleteError, logQueryErrorResponse } from './log-archive-query';
+import { logReadFailureReason } from './log-read-adapter';
 import type { Env } from '@authrim/ar-lib-core';
 import {
   createAuthContextFromHono,
@@ -64,33 +65,39 @@ function createAdapter(c: Context<{ Bindings: Env }>, tenantId: string): Databas
 // Handlers
 // =============================================================================
 
-/** Admin audit records: all of them, and those of the last 30 days. */
+/** Admin audit records of the last 30 days. */
 async function adminAuditLogStats(env: Env, tenantId: string, fromMs: number) {
   const logRead = createLogReadAdapter({ env, tenantId, dataset: 'admin.admin_audit_log' });
-  const row = await logRead.adapter.queryOne<{
-    total: number | null;
-    last_30_days: number | null;
-  }>(
-    `SELECT COUNT(*) AS total,
-            SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END) AS last_30_days
+  const row = await logRead.adapter.queryOne<{ last_30_days: number | null }>(
+    `SELECT COUNT(*) AS last_30_days
        FROM admin_audit_log
-      WHERE tenant_id = ?`,
-    [fromMs, tenantId]
+      WHERE tenant_id = ? AND created_at >= ?`,
+    [tenantId, fromMs]
   );
-  return { total: Number(row?.total ?? 0), last30Days: Number(row?.last_30_days ?? 0) };
+  return { last30Days: Number(row?.last_30_days ?? 0) };
 }
 
-async function auditLogStats(env: Env, auditProfile: AuditProfile, tenantId: string) {
+/**
+ * Audit activity of the last 30 days, from the end-user and the admin audit logs.
+ *
+ * Only that window is read. The archive reader materializes the rows it counts, within fixed
+ * budgets, so a count over the whole log fails as soon as a tenant has logged enough: all-time
+ * totals are not counted (`total` is always null).
+ *
+ * A window read that does not complete, whatever stopped it (a budget, the Catalog, a
+ * watermark: the adapter reports them all as `LogQueryIncompleteError`), is answered as
+ * `read_incomplete` with the other facts, rather than as a 503 for the whole status; the reason
+ * goes to the Worker log, as the 503 path would have logged it.
+ */
+async function auditLogStats(
+  env: Env,
+  log: ReturnType<ReturnType<typeof getLogger>['module']>,
+  auditProfile: AuditProfile,
+  tenantId: string
+) {
   const hotQuery = getAuditHotQuerySupportForProfile(env, auditProfile, tenantId);
-  if (!hotQuery.supported || !hotQuery.context) {
-    return {
-      hotQueryStatus: hotQuery.status,
-      total: null,
-      last30Days: null,
-      adminTotal: null,
-      adminLast30Days: null,
-    };
-  }
+  const none = { total: null, last30Days: null, adminTotal: null, adminLast30Days: null };
+  if (!hotQuery.supported || !hotQuery.context) return { hotQueryStatus: hotQuery.status, ...none };
   const nowTs = Math.floor(Date.now() / 1000);
   const context = hotQuery.context;
   const logRead = createLogReadAdapter({
@@ -101,25 +108,32 @@ async function auditLogStats(env: Env, auditProfile: AuditProfile, tenantId: str
   });
   const { tableName } = getAuditHotQuerySqlSpec(hotQuery.context);
   const [fromTs] = getAuditTimeRange(nowTs - 30 * 24 * 60 * 60, nowTs, hotQuery.context);
-  const row = await logRead.adapter.queryOne<{
-    total: number | null;
-    last_30_days: number | null;
-  }>(
-    `SELECT COUNT(*) AS total,
-            SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END) AS last_30_days
-       FROM ${tableName}
-      WHERE tenant_id = ?`,
-    [fromTs, tenantId]
-  );
-  // Admin operations are recorded in the admin audit log, which keeps milliseconds.
-  const admin = await adminAuditLogStats(env, tenantId, (nowTs - 30 * 24 * 60 * 60) * 1000);
-  return {
-    hotQueryStatus: 'supported' as const,
-    total: Number(row?.total ?? 0),
-    last30Days: Number(row?.last_30_days ?? 0),
-    adminTotal: admin.total,
-    adminLast30Days: admin.last30Days,
-  };
+  try {
+    const row = await logRead.adapter.queryOne<{ last_30_days: number | null }>(
+      `SELECT COUNT(*) AS last_30_days
+         FROM ${tableName}
+        WHERE tenant_id = ? AND created_at >= ?`,
+      [tenantId, fromTs]
+    );
+    // Admin operations are recorded in the admin audit log, which keeps milliseconds.
+    const admin = await adminAuditLogStats(env, tenantId, (nowTs - 30 * 24 * 60 * 60) * 1000);
+    return {
+      hotQueryStatus: 'supported' as const,
+      total: null,
+      last30Days: Number(row?.last_30_days ?? 0),
+      adminTotal: null,
+      adminLast30Days: admin.last30Days,
+    };
+  } catch (error) {
+    // The other facts are still reported; the check shows the audit log as not readable.
+    if (!(error instanceof LogQueryIncompleteError)) throw error;
+    log.warn('Audit activity could not be read', {
+      action: 'compliance_status',
+      tenantId,
+      reason: logReadFailureReason(error),
+    });
+    return { hotQueryStatus: 'read_incomplete' as const, ...none };
+  }
 }
 
 /** Rows read per statement when counting users with a role across stores. */
@@ -298,7 +312,7 @@ export async function readComplianceStatus(c: Context<{ Bindings: Env }>) {
         ensureDatabaseAdapter(store.source, `compliance-pii:${index}`)
       ),
     }),
-    auditLogStats(c.env, auditProfile, tenantId),
+    auditLogStats(c.env, getLogger(c).module('ADMIN-COMPLIANCE'), auditProfile, tenantId),
     readMfaEnforcement(c.env, tenantId),
     countAdminMfa(adminAdapter, tenantId),
     countUserMfa(c.env, tenantId, {

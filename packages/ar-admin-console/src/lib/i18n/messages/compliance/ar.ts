@@ -41,6 +41,8 @@ export const arCompliance: Record<keyof typeof jaCompliance, string> = {
 	'cmp.fact.retentionOk': 'تُحذف كل الفئات في موعدها',
 	'cmp.fact.audit': 'إدخالات آخر 30 يومًا: {entries}',
 	'cmp.fact.auditNotQueryable': 'لا يمكن الاستعلام عن مخزن التدقيق من هنا ({status})',
+	'cmp.fact.auditReadIncomplete':
+		'تعذّرت قراءة آخر 30 يومًا من سجل التدقيق بالكامل؛ حاول مرة أخرى لاحقًا',
 	'cmp.fact.adminMfa': 'مسؤولون لديهم مفتاح مرور: {with} من {total}',
 	'cmp.fact.mfaEnforced': 'مطلوب: الافتراضي {aal}، النطاقات: {scopes}',
 	'cmp.fact.mfaNotEnforced': 'لا يتطلب أي تفويض AAL2 أو أعلى',
