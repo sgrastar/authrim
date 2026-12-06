@@ -428,6 +428,44 @@ describe('collectNewestFirstFiles on a Pipeline table', () => {
       expect(plain.hits).toBe(0);
     });
 
+    it('charges the summary lane for real time, not once per file of a parallel batch', async () => {
+      const f = await build();
+      vi.useRealTimers();
+      const cache = memoryStore();
+      await pageAll(f, cache.store);
+      const delayed: FileSummaryStore = {
+        get: async (keys) => {
+          await new Promise((resolve) => setTimeout(resolve, 400));
+          return cache.store.get(keys);
+        },
+        put: (entries) => cache.store.put(entries),
+      };
+      const scope = {
+        table: f.table,
+        store: f.store,
+        tenantKey: 'tenant-test',
+        sourceDataset: 'core.event_log',
+        nowMs: 1_793_000_100_000,
+        skewMs: SKEW,
+        concurrency: 4,
+      };
+      const first = await readSnapshotNewestFirst({ ...scope, limit: 1 });
+      const last = first.records[0];
+      const page = await readSnapshotNewestFirst({
+        ...scope,
+        fileSummaries: delayed,
+        limit: 1,
+        after: { at: last.event_at, id: last.event_id },
+        snapshotId: first.snapshotId ?? undefined,
+      });
+      expect(page.meter.summaryCacheHits).toBeGreaterThanOrEqual(2);
+      // Each batch waits ~400 ms once however many of its files look up in parallel; charging
+      // every file separately would be hits x 400 ms.
+      const batches = Math.ceil(page.meter.summaryCacheHits / 4);
+      expect(page.meter.summaryLaneMs).toBeLessThan(batches * 400 + 300);
+      expect(page.meter.summaryLaneMs).toBeGreaterThanOrEqual(400);
+    }, 20_000);
+
     it('does not use a summary on the first page (no cursor)', async () => {
       const f = await build();
       const cache = memoryStore();
