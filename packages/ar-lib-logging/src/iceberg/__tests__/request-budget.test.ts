@@ -334,6 +334,9 @@ describe('archive read request budget', () => {
       expect(serial.files).toHaveLength(20);
       expect(ahead.files).toEqual(serial.files);
       expect(ahead.counting.stats).toEqual(serial.counting.stats);
+      // One request per manifest (its length comes from the list, no HEAD) plus the list itself,
+      // which has no advertised length and so costs a HEAD and a read.
+      expect(serial.counting.stats).toEqual({ read: 21, size: 1, readRange: 0, total: 22 });
       expect(serial.counting.flight.max).toBe(1);
       expect(ahead.counting.flight.avroMax).toBeGreaterThan(1);
       expect(ahead.counting.flight.max).toBeLessThanOrEqual(4);

@@ -123,11 +123,14 @@ export async function collectNewestFirstFiles(
         const candidate = listBatch.records[next] as Manifest;
         if (!candidate || typeof candidate.manifest_path !== 'string' || candidate.content !== 0)
           continue;
-        options.resolver.prefetchAvro(candidate.manifest_path);
+        options.resolver.prefetchAvro(candidate.manifest_path, candidate.manifest_length);
         ahead++;
       }
       let entryIndex = -1;
-      for await (const batch of options.resolver.avroBatches(manifest.manifest_path)) {
+      for await (const batch of options.resolver.avroBatches(
+        manifest.manifest_path,
+        manifest.manifest_length
+      )) {
         for (const value of batch.records) {
           entryIndex++;
           const entry = value as ManifestEntry;
