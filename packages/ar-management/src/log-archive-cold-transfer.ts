@@ -15,20 +15,12 @@ import {
   ColdIcebergWriter,
   ColdTableReader,
   IcebergBudgetError,
-  R2IcebergObjectStore,
   coldRowKey,
-  inspectLogArchiveColdTable,
   readSnapshotRecords,
   transferColdDay,
-  type IcebergCatalogPort,
   type LogArchiveRecord,
 } from '@authrim/ar-lib-logging/iceberg';
-import {
-  assertPinned,
-  coldArchiveTouched,
-  defaultCatalog,
-  resolveColdArchiveConfig,
-} from './log-archive-cold-compaction';
+import { coldArchiveTouched, resolveColdArchiveConfig } from './log-archive-cold-compaction';
 import { openColdArchive } from './log-archive-cold-open';
 import {
   ColdBatchJournal,
