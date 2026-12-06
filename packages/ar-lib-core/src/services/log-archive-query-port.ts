@@ -1,4 +1,5 @@
 import type {
+  LogIcebergDatasetCountResult,
   LogIcebergDatasetReadResult,
   LogIcebergNewestFirstInput,
   LogIcebergNewestFirstResult,
@@ -15,6 +16,12 @@ import type {
  */
 export interface LogArchiveQueryPort {
   readDataset(input: LogIcebergReadScope): Promise<LogIcebergDatasetReadResult>;
+  /**
+   * How many rows `readDataset` would return for the scope, without decrypting or keeping them:
+   * the same tenant, window, expiry, erasure and publication rules, counted up to
+   * `LOG_ICEBERG_COUNT_MAX_ROWS` (`atLeast` then says the count is a floor).
+   */
+  countDataset(input: LogIcebergReadScope): Promise<LogIcebergDatasetCountResult>;
   /** Null when this deployment or dataset cannot be read newest first (read the window instead). */
   readNewestFirstPage(
     input: LogIcebergNewestFirstInput

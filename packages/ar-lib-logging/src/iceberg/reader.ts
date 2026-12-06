@@ -39,6 +39,7 @@ import {
 } from './read-buffer.js';
 import { inspectLogArchiveTable, logArchivePhysicalFingerprint } from './physical-schema.js';
 import { assertLogArchiveTable } from './catalog.js';
+import { LOG_ARCHIVE_SCHEMA_VERSION } from './capabilities.js';
 import {
   assertLogArchiveRecord,
   LOG_ARCHIVE_EQUALS_FIELDS,
@@ -120,6 +121,49 @@ const READ_LIMITS: {
   maxFileBytes: number;
   deadlineMs: number;
 } = { ...LOG_ARCHIVE_READ_LIMITS };
+/**
+ * Budgets of a counting scan (`countSnapshotRecords`). It keeps no row, so it may look at many
+ * more candidate rows than a materializing read; bytes, files and time stay as they are.
+ */
+export const LOG_ARCHIVE_COUNT_LIMITS = {
+  maxRows: 500_000,
+  maxFiles: 128,
+  maxBytes: 32 * 1024 * 1024,
+  maxFileBytes: 8 * 1024 * 1024,
+  deadlineMs: 10_000,
+} as const;
+const COUNT_LIMITS: typeof READ_LIMITS = { ...LOG_ARCHIVE_COUNT_LIMITS };
+/** Decoded values a counting scan may charge in all: its pages are let go, so it is a scan bound. */
+const COUNT_RETAINED_BYTES = 64 * 1024 * 1024;
+/**
+ * The columns a counting scan decodes: what the row predicates, the identity, the expiry and the
+ * callers' erasure and publication filters look at. Nothing else of a row is read.
+ */
+const COUNT_PROJECTION = [
+  'tenant_key',
+  'source_dataset',
+  'event_id',
+  'storage_generation',
+  'event_at',
+  'expires_at',
+  'subject_id',
+  'payload_hmac',
+] as const;
+/** Values of the columns a counting scan does not read; `assertLogArchiveRecord` needs them all. */
+const COUNT_PLACEHOLDERS = {
+  schema_version: LOG_ARCHIVE_SCHEMA_VERSION,
+  log_type: 'count-only',
+  ingested_at: 0,
+  action: null,
+  result: null,
+  severity: null,
+  reason_code: null,
+  request_id: null,
+  client_id: null,
+  resource_id: null,
+  detail_ciphertext: 'position-only',
+  detail_key_version: '1',
+} as const;
 
 function rowFromParquet(value: unknown): LogArchiveRecord {
   if (typeof value !== 'object' || value === null || Array.isArray(value))
@@ -244,7 +288,7 @@ export interface SnapshotPageResult extends SnapshotReadResult {
 /** Longest equality value; the archive stores `action` and the other plaintext columns up to this. */
 const EQUALS_VALUE_MAX = 512;
 
-function validateRead(options: SnapshotReadOptions) {
+function validateRead(options: SnapshotReadOptions, ceiling: typeof READ_LIMITS = READ_LIMITS) {
   assertLogArchiveTable(options.table.metadata);
   if (
     !options.tenantKey ||
@@ -283,9 +327,9 @@ function validateRead(options: SnapshotReadOptions) {
         )))
   )
     throw new Error('Invalid archive read scope');
-  const limits = { ...READ_LIMITS, ...options.limits };
+  const limits = { ...ceiling, ...options.limits };
   for (const key of Object.keys(READ_LIMITS) as (keyof typeof READ_LIMITS)[])
-    if (!Number.isSafeInteger(limits[key]) || limits[key] < 1 || limits[key] > READ_LIMITS[key])
+    if (!Number.isSafeInteger(limits[key]) || limits[key] < 1 || limits[key] > ceiling[key])
       throw new Error('Invalid archive read budget');
   return limits;
 }
@@ -316,13 +360,18 @@ function snapshotIdentity(options: SnapshotReadOptions, cursor?: SnapshotScanCur
     throw new Error('Archive snapshot is behind the committed source watermark');
   return { id, sequence };
 }
-function newResolver(options: SnapshotReadOptions, limits: typeof READ_LIMITS) {
+function newResolver(
+  options: SnapshotReadOptions,
+  limits: typeof READ_LIMITS,
+  maxRetainedBytes?: number
+) {
   return safeReadResolver({
     store: options.store,
     ...limits,
     deadline: Date.now() + limits.deadlineMs,
     concurrency: normalizeArchiveReadConcurrency(options.concurrency),
     filters: new Map(),
+    ...(maxRetainedBytes === undefined ? {} : { maxRetainedBytes }),
   });
 }
 async function scopeDigest(
@@ -371,9 +420,16 @@ async function readPage(
     manifestLookahead?: number;
     /** Internal: read nothing unless the located data file is exactly this entry. */
     onlyEntry?: { manifest: number; entry: number };
+    /**
+     * Internal (`countSnapshotRecords`): rows are visited and let go, so only the columns the
+     * predicates and the callers' filters need are decoded, under the counting budgets.
+     */
+    countOnly?: boolean;
   }
 ): Promise<SnapshotPageResult & { located?: ManifestScanPosition }> {
-  const limits = validateRead(options);
+  if (options.countOnly && (!options.planRows || !options.visitRow || !options.resolver))
+    throw new Error('Archive counting scan requires a row visitor and its own resolver');
+  const limits = validateRead(options, options.countOnly ? COUNT_LIMITS : READ_LIMITS);
   // The commit-time bound depends on snapshot history, which can expire between public pages
   // without changing the cursor digest. Only the one-shot scan, which keeps one metadata object
   // and passes its own resolver, may continue a cursor under that bound.
@@ -593,6 +649,21 @@ async function readPage(
           Object.hasOwn(predicate, String(profile.fieldIds.detail_ciphertext))
         )
       ));
+  // A counting scan reads only the count columns, so the columns the equality deletes that apply
+  // to this file compare must be added, or a deleted row would pass as live.
+  const countProjection = options.countOnly
+    ? [
+        ...new Set([
+          ...COUNT_PROJECTION,
+          ...secondaryEquals,
+          ...equalityGroups.flatMap((group) =>
+            group.rows.flatMap((predicate) =>
+              Object.keys(predicate).map((id) => columnNamesById[Number(id)])
+            )
+          ),
+        ]),
+      ].filter((name): name is string => typeof name === 'string')
+    : [];
   const groups: { start: number; end: number }[] = [];
   let nextRow = selectedRows.nextRow;
   for (const physical of selectedRows.rows) {
@@ -639,9 +710,11 @@ async function readPage(
         ? {}
         : {
             projection: [
-              ...LOG_ARCHIVE_FIELDS.filter((field) => field.name !== 'detail_ciphertext').map(
-                (field) => field.name
-              ),
+              ...(options.countOnly
+                ? countProjection
+                : LOG_ARCHIVE_FIELDS.filter((field) => field.name !== 'detail_ciphertext').map(
+                    (field) => field.name
+                  )),
               ...(profile.providerField ? [profile.providerField.name] : []),
             ],
           }),
@@ -658,7 +731,11 @@ async function readPage(
       )
         continue;
       const row = rowFromParquet(
-        needsCiphertext ? raw : { ...raw, detail_ciphertext: 'position-only' }
+        needsCiphertext
+          ? raw
+          : options.countOnly
+            ? { ...COUNT_PLACEHOLDERS, ...raw, detail_ciphertext: 'position-only' }
+            : { ...raw, detail_ciphertext: 'position-only' }
       );
       if (
         row.tenant_key !== options.tenantKey ||
@@ -896,6 +973,58 @@ async function scanSnapshotRecords(
 }
 export function readSnapshotRecords(options: SnapshotReadOptions): Promise<SnapshotReadResult> {
   return scanSnapshotRecords(options);
+}
+
+export interface SnapshotCountResult {
+  tableUuid: string;
+  snapshotId: string | null;
+  sequenceNumber: number;
+  /** False when `onRecords` stopped the scan; every row before that point was delivered. */
+  complete: boolean;
+}
+/**
+ * Visits the scoped rows of one snapshot without keeping any: a counting read. Rows arrive in
+ * file order, a page (at most 128 rows) at a time, with only the identity, time, expiry, subject
+ * and payload HMAC columns read; the other fields carry placeholders and the detail stays
+ * unread. Expired rows ARE delivered (the caller decides on expiry as it merges), and a row that
+ * is present twice (a restore) is delivered twice. `onRecords` may return false to stop early.
+ * Budgets are `LOG_ARCHIVE_COUNT_LIMITS`; exhaustion throws, never a short count.
+ */
+export async function countSnapshotRecords(
+  options: SnapshotReadOptions & {
+    onRecords: (rows: readonly LogArchiveRecord[]) => Promise<boolean | void> | boolean | void;
+  }
+): Promise<SnapshotCountResult> {
+  const limits = validateRead(options, COUNT_LIMITS);
+  const resolver = newResolver(options, limits, COUNT_RETAINED_BYTES);
+  let cursor: SnapshotScanCursor | undefined;
+  // Pages are small; the deadline and the row budget bound the scan, this only bounds a loop.
+  for (let page = 0; page < 100_000; page++) {
+    const batch: LogArchiveRecord[] = [];
+    const result = await readPage({
+      ...options,
+      limits,
+      pageSize: Math.min(128, limits.maxRows),
+      cursor,
+      resolver,
+      planRows: true,
+      countOnly: true,
+      visitRow: (row) => {
+        batch.push(row);
+      },
+    });
+    const identity = {
+      tableUuid: result.tableUuid,
+      snapshotId: result.snapshotId,
+      sequenceNumber: result.sequenceNumber,
+    };
+    if (batch.length && (await options.onRecords(batch)) === false)
+      return { ...identity, complete: false };
+    if (result.complete) return { ...identity, complete: true };
+    if (!result.nextCursor) throw new Error('Archive counting scan lost its position');
+    cursor = result.nextCursor;
+  }
+  throw new IcebergBudgetError('Archive counting scan page budget exceeded');
 }
 
 export interface NewestFirstReadOptions extends Omit<
