@@ -59,7 +59,7 @@ export async function readColdSweepClock(env: Env): Promise<number> {
 }
 
 /** Recorded as the finishing snapshot of a sweep that ran on a table without any. */
-const NO_SNAPSHOT = 'none';
+export const NO_SNAPSHOT = 'none';
 
 interface Cursor {
   day: number;
@@ -348,28 +348,62 @@ export async function sweepColdArchive(deps: ColdSweepDeps): Promise<Record<stri
     return stop(true);
   }
 
-  // 0. A cold table restored to an older state may hold subjects a finished sweep removed: when the
-  // snapshot the newest finished sweep ended at is no longer in the table's history, reopen them.
-  const finished = await admin.query<{ completed_snapshot_id: string }>(
-    `SELECT DISTINCT completed_snapshot_id FROM log_archive_cold_sweeps
+  // 0. A cold table restored to an older state may hold subjects a finished sweep removed. Before
+  // the reaper has reclaimed, the snapshot the sweep ended at must still be in the table's history;
+  // after, that snapshot is gone by design and the table's sequence number (which only grows) says
+  // whether the table went back.
+  const finished = await admin.query<{
+    id: string;
+    completed_snapshot_id: string;
+    reclaimed_snapshot_id: string | null;
+  }>(
+    `SELECT id,completed_snapshot_id,reclaimed_snapshot_id FROM log_archive_cold_sweeps
      WHERE cold_table_uuid=? AND kind='erasure' AND state='completed' AND completed_snapshot_id IS NOT NULL`,
     [deps.coldTableUuid],
     PRIMARY
   );
   if (finished.length > 0) {
-    const { current, ancestors } = await rewriter.lineage();
+    const { current, ancestors, snapshotIds, lastSequenceNumber } = await rewriter.lineage();
+    // The newest reclaim watermark stays in the table (the reaper protects it): when it is gone the
+    // table went back to an older state than every reclaim, whatever its sequence number is now.
+    const watermark = await admin.queryOne<{
+      reclaimed_snapshot_id: string;
+      reclaimed_sequence: number | null;
+    }>(
+      `SELECT reclaimed_snapshot_id,reclaimed_sequence FROM log_archive_cold_sweeps
+       WHERE cold_table_uuid=? AND kind='erasure' AND reclaimed_snapshot_id IS NOT NULL AND reclaimed_snapshot_id!='none'
+       ORDER BY reclaimed_sequence DESC LIMIT 1`,
+      [deps.coldTableUuid],
+      PRIMARY
+    );
+    // Released on purpose while a later sweep waits: that sweep's own snapshot (kept by the reaper
+    // with its path to the current one) stands in until it is reclaimed.
+    const waitingPresent = finished.some(
+      (row) =>
+        row.reclaimed_snapshot_id === null &&
+        row.completed_snapshot_id !== NO_SNAPSHOT &&
+        snapshotIds.has(row.completed_snapshot_id)
+    );
+    // A table whose sequence number is below the watermark's went back, whatever else is in it (a
+    // restore that brings back older snapshots next to a waiting sweep's own).
+    const rolledBack =
+      watermark !== null &&
+      ((!snapshotIds.has(watermark.reclaimed_snapshot_id) && !waitingPresent) ||
+        (watermark.reclaimed_sequence !== null &&
+          lastSequenceNumber < Number(watermark.reclaimed_sequence)));
     for (const done of finished) {
       // 'none': finished while the table had no snapshot; any later state may hold the subject.
-      if (
+      const intact =
         done.completed_snapshot_id === NO_SNAPSHOT
           ? current === undefined
-          : ancestors.has(done.completed_snapshot_id)
-      )
-        continue;
+          : done.reclaimed_snapshot_id !== null
+            ? !rolledBack
+            : ancestors.has(done.completed_snapshot_id);
+      if (intact) continue;
       await admin.execute(
-        `UPDATE log_archive_cold_sweeps SET state='pending',pass_started_at=NULL,cursor_day=-1,cursor_bucket=-1,cursor_path='',cursor_snapshot=NULL,completed_snapshot_id=NULL,updated_at=${DB_NOW}
-         WHERE cold_table_uuid=? AND kind='erasure' AND state='completed' AND completed_snapshot_id=?`,
-        [deps.coldTableUuid, done.completed_snapshot_id]
+        `UPDATE log_archive_cold_sweeps SET state='pending',pass_started_at=NULL,cursor_day=-1,cursor_bucket=-1,cursor_path='',cursor_snapshot=NULL,completed_snapshot_id=NULL,reclaimed_snapshot_id=NULL,reclaimed_sequence=NULL,updated_at=${DB_NOW}
+         WHERE id=? AND state='completed'`,
+        [done.id]
       );
       summary.erasureReopened++;
     }
@@ -443,13 +477,15 @@ export async function sweepColdArchive(deps: ColdSweepDeps): Promise<Record<stri
       // Only the run that still holds the lease, and only the pass it began, may finish the sweep.
       await assertLease();
       await admin.execute(
-        `UPDATE log_archive_cold_sweeps SET state='completed',cursor_day=?,cursor_bucket=?,cursor_path=?,cursor_snapshot=?,completed_snapshot_id=?,removed_rows=removed_rows+?,updated_at=${DB_NOW} WHERE id=? AND state='sweeping' AND pass_started_at=?`,
+        `UPDATE log_archive_cold_sweeps SET state='completed',cursor_day=?,cursor_bucket=?,cursor_path=?,cursor_snapshot=?,completed_snapshot_id=?,reclaimed_snapshot_id=?,reclaimed_sequence=?,removed_rows=removed_rows+?,updated_at=${DB_NOW} WHERE id=? AND state='sweeping' AND pass_started_at=?`,
         [
           result.cursor.day,
           result.cursor.bucket,
           result.cursor.path,
           result.snapshot ?? null,
           result.snapshot ?? NO_SNAPSHOT,
+          null,
+          null,
           result.unsavedRows,
           row.id,
           current.pass_started_at,
