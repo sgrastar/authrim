@@ -25,7 +25,13 @@ export type LogPlatformScenario =
 	| 'unreachable'
 	| 'scheduled'
 	| 'orphaned'
-	| 'tenant';
+	| 'tenant'
+	/** The R2 SQL engine is selected in the console and the token is deployed. */
+	| 'r2-sql'
+	/** r2_sql is selected but the deployment has no token: every log read fails. */
+	| 'r2-sql-no-token'
+	/** current is selected and the token is deployed: r2_sql can be chosen. */
+	| 'token-ready';
 
 export interface FakeLogPlatformOptions {
 	scenario?: LogPlatformScenario;
@@ -74,6 +80,7 @@ function base(): LogPlatformStatus {
 			reachability_error: null,
 			table: structuredClone(healthyTable),
 			table_size_hint: { max_files: 128, data_files_over_limit: false },
+			query_engine: { selected: 'current', source: 'default', r2_sql_token_bound: false },
 			read_probe: {
 				ok: true,
 				reason: null,
@@ -164,6 +171,7 @@ export function sampleLogPlatformStatus(
 				reachability_error: null,
 				table: null,
 				table_size_hint: null,
+				query_engine: { selected: 'current', source: 'default', r2_sql_token_bound: false },
 				read_probe: {
 					ok: false,
 					reason: 'log_iceberg_configuration_required',
@@ -243,9 +251,34 @@ export function sampleLogPlatformStatus(
 			};
 			return status;
 		}
+		case 'r2-sql':
+			status.archive.query_engine = { selected: 'r2_sql', source: 'kv', r2_sql_token_bound: true };
+			status.archive.read_probe.coverage = {
+				consistency: 'eventual',
+				pending_deliveries: 0,
+				complete: false
+			};
+			return status;
+		case 'r2-sql-no-token':
+			status.archive.query_engine = { selected: 'r2_sql', source: 'kv', r2_sql_token_bound: false };
+			status.archive.read_probe = {
+				ok: false,
+				reason: 'log_iceberg_r2_sql_credentials_unavailable',
+				has_archive: false,
+				coverage: null
+			};
+			return status;
+		case 'token-ready':
+			status.archive.query_engine = {
+				selected: 'current',
+				source: 'default',
+				r2_sql_token_bound: true
+			};
+			return status;
 		case 'tenant':
 			status.archive.table = null;
 			status.archive.table_size_hint = null;
+			status.archive.query_engine = null;
 			status.delivery.recent = { prepared: 0, published: 212, aborted: 0, ingested: 212 };
 			status.delivery.oldest_prepared_at = null;
 			status.delivery.last_ingested_at = LOG_PLATFORM_NOW - 9 * 60_000;

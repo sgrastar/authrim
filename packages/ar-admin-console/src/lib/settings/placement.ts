@@ -568,6 +568,32 @@ export const TENANT_DISCOVERY: SettingsPageDef = {
 	]
 };
 
+/**
+ * Platform → Infrastructure → Storage topology: where the platform keeps its data. For now the
+ * log archive section only: how long log rows stay in D1, and how the admin log screens read the
+ * archive in R2. All three settings are the platform's (`log-storage`), read and saved at the
+ * platform scope.
+ */
+export const PLATFORM_STORAGE_TOPOLOGY: SettingsPageDef = {
+	id: 'platform-storage-topology',
+	nav: 'plat-infra/storage',
+	title: 'nav.pi.storage',
+	description: 'stor.page.desc',
+	sections: [
+		{
+			id: 'log-archive',
+			title: 'stor.logArchive.title',
+			description: 'stor.logArchive.desc',
+			level: 'platform',
+			settings: [
+				{ key: 'log-storage.archive_query_engine', depth: 'primary' },
+				{ key: 'log-storage.d1_retention_days', depth: 'primary' },
+				{ key: 'log-storage.archive_read_concurrency', depth: 'primary' }
+			]
+		}
+	]
+};
+
 export const SETTINGS_PAGES: readonly SettingsPageDef[] = [
 	LOGOUT,
 	PROTECTION,
@@ -577,5 +603,6 @@ export const SETTINGS_PAGES: readonly SettingsPageDef[] = [
 	TEAM,
 	GENERAL,
 	AUTHORIZATION,
-	TENANT_DISCOVERY
+	TENANT_DISCOVERY,
+	PLATFORM_STORAGE_TOPOLOGY
 ];

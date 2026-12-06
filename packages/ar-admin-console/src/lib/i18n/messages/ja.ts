@@ -20,6 +20,7 @@ import { jaUserAudit } from './user-audit/ja';
 import { jaSystemLog } from './system-log/ja';
 import { jaEmailDeliveries } from './email-deliveries/ja';
 import { jaLogPlatform } from './log-platform/ja';
+import { jaStorageTopology } from './storage-topology/ja';
 import { jaTeam } from './team/ja';
 import { jaAuthz } from './authz/ja';
 import { jaIpAllowlist } from './ip-allowlist/ja';
@@ -74,6 +75,7 @@ export const ja = {
 	...jaSystemLog,
 	...jaEmailDeliveries,
 	...jaLogPlatform,
+	...jaStorageTopology,
 	...jaTeam,
 	...jaAuthz,
 	...jaIpAllowlist,

@@ -11,7 +11,11 @@ import {
   logIcebergOrphanIntentSql,
 } from '@authrim/ar-lib-core/services/log-iceberg-intent-reclaim';
 import type { DatabaseAdapter } from '@authrim/ar-lib-core';
-import { AdminLoggingControlRepository } from '@authrim/ar-lib-core';
+import {
+  AdminLoggingControlRepository,
+  resolvePlatformSettingsWithSources,
+  type EffectiveSettingsEnv,
+} from '@authrim/ar-lib-core';
 import {
   resolveLogIcebergConfig,
   type LogIcebergConfig,
@@ -70,6 +74,16 @@ export interface LogPlatformArchiveStatus {
   table_size_hint: {
     max_files: number;
     data_files_over_limit: boolean;
+  } | null;
+  /**
+   * Which engine the admin log screens read the archive with, platform callers only (null for
+   * a tenant caller). `r2_sql_token_bound` only says the deployment carries the R2 SQL read
+   * token; the token value is never returned.
+   */
+  query_engine: {
+    selected: 'current' | 'r2_sql';
+    source: 'kv' | 'env' | 'default';
+    r2_sql_token_bound: boolean;
   } | null;
   /** Outcome of the 24-hour admin audit read through the ordinary read path. */
   read_probe: {
@@ -280,6 +294,36 @@ export function summarizeLogArchiveTable(
   };
 }
 
+async function describeQueryEngine(
+  env: BuildLogPlatformStatusInput['env']
+): Promise<NonNullable<LogPlatformArchiveStatus['query_engine']>> {
+  const key = 'log-storage.archive_query_engine';
+  const r2SqlTokenBound = Boolean(env.LOG_ARCHIVE_R2_SQL_READ_TOKEN);
+  try {
+    const { values, sources } = await resolvePlatformSettingsWithSources(
+      env as EffectiveSettingsEnv,
+      'log-storage',
+      // Read right after a save from the console: a cached value would show the old engine.
+      { fresh: true }
+    );
+    const source = sources[key];
+    return {
+      selected: values[key] === 'r2_sql' ? 'r2_sql' : 'current',
+      source: source === 'kv' || source === 'env' ? source : 'default',
+      r2_sql_token_bound: r2SqlTokenBound,
+    };
+  } catch {
+    // Same fallback as the reader: a failed settings read leaves the environment variable.
+    const fromEnv = (env as { AUTHRIM_LOG_ARCHIVE_QUERY_ENGINE?: string })
+      .AUTHRIM_LOG_ARCHIVE_QUERY_ENGINE;
+    return {
+      selected: fromEnv === 'r2_sql' ? 'r2_sql' : 'current',
+      source: fromEnv === 'r2_sql' || fromEnv === 'current' ? 'env' : 'default',
+      r2_sql_token_bound: r2SqlTokenBound,
+    };
+  }
+}
+
 async function describeArchive(
   input: BuildLogPlatformStatusInput
 ): Promise<{ archive: LogPlatformArchiveStatus; config: LogIcebergConfig | null }> {
@@ -295,8 +339,11 @@ async function describeArchive(
     reachability_error: null,
     table: null,
     table_size_hint: null,
+    query_engine: null,
     read_probe: input.readProbe,
   };
+  // The engine and the token do not depend on the archive being configured.
+  if (input.platform) base.query_engine = await describeQueryEngine(input.env);
   let config: LogIcebergConfig;
   try {
     config = resolveLogIcebergConfig(input.env);

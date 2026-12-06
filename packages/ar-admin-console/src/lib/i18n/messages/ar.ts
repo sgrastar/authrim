@@ -21,6 +21,7 @@ import { arUserAudit } from './user-audit/ar';
 import { arSystemLog } from './system-log/ar';
 import { arEmailDeliveries } from './email-deliveries/ar';
 import { arLogPlatform } from './log-platform/ar';
+import { arStorageTopology } from './storage-topology/ar';
 import { arTeam } from './team/ar';
 import { arAuthz } from './authz/ar';
 import { arIpAllowlist } from './ip-allowlist/ar';
@@ -72,6 +73,7 @@ export const ar = {
 	...arSystemLog,
 	...arEmailDeliveries,
 	...arLogPlatform,
+	...arStorageTopology,
 	...arTeam,
 	...arAuthz,
 	...arIpAllowlist,
