@@ -144,7 +144,13 @@ export class ColdRowRewriter {
   }
 
   /** The current snapshot and every snapshot it descends from (metadata only, no manifest read). */
-  async lineage(): Promise<{ current: string | undefined; ancestors: Set<string> }> {
+  async lineage(): Promise<{
+    current: string | undefined;
+    ancestors: Set<string>;
+    /** Every snapshot the table still has, on the current history or not. */
+    snapshotIds: Set<string>;
+    lastSequenceNumber: number;
+  }> {
     const loaded = await this.options.catalog.loadTable();
     const metadata = inspectLogArchiveColdTable(loaded.metadata);
     const ancestors = new Set<string>();
@@ -157,7 +163,12 @@ export class ColdRowRewriter {
       ancestors.add(String(id));
       id = byId.get(String(id))?.['parent-snapshot-id'];
     }
-    return { current, ancestors };
+    return {
+      current,
+      ancestors,
+      snapshotIds: new Set(byId.keys()),
+      lastSequenceNumber: Number(metadata['last-sequence-number']),
+    };
   }
 
   /** The live files of the current snapshot and the snapshot they belong to. */

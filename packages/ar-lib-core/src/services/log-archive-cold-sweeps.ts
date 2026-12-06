@@ -42,13 +42,19 @@ export async function ensureColdErasureSweep(
       input.subjectId,
     ]
   );
-  const row = await admin.queryOne<{ state: string; erasure_id: string }>(
-    'SELECT state,erasure_id FROM log_archive_cold_sweeps WHERE id=?',
+  const row = await admin.queryOne<{
+    state: string;
+    erasure_id: string;
+    reclaimed_snapshot_id: string | null;
+  }>(
+    'SELECT state,erasure_id,reclaimed_snapshot_id FROM log_archive_cold_sweeps WHERE id=?',
     [id],
     { consistencyClass: 'primary_required' }
   );
   // The insert is conditional on the erasure row existing with this identity.
   if (!row || row.erasure_id !== input.erasureId)
     throw new Error('log_archive_cold_sweep_identity_changed');
-  return { complete: row.state === 'completed' };
+  // Complete means gone from the live table AND physically: the reaper has reclaimed what older
+  // snapshots held.
+  return { complete: row.state === 'completed' && row.reclaimed_snapshot_id !== null };
 }

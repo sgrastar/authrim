@@ -23,7 +23,11 @@ const ERASURE_ID = 'erasure-1';
 
 function openAdmin() {
   const db = new DatabaseSync(':memory:');
-  for (const name of ['032_log_archive_cold_transfer.sql', '033_log_archive_cold_sweeps.sql'])
+  for (const name of [
+    '032_log_archive_cold_transfer.sql',
+    '033_log_archive_cold_sweeps.sql',
+    '034_log_archive_cold_sweeps_reclaim.sql',
+  ])
     db.exec(readFileSync(resolve(REPO_ROOT, 'migrations/admin/d1/', name), 'utf8'));
   db.exec(`CREATE TABLE log_iceberg_subject_erasures (
     id TEXT PRIMARY KEY, tenant_id TEXT, tenant_key TEXT, source_dataset TEXT, subject_id TEXT,
@@ -60,6 +64,7 @@ function fakeRewriter(files: FakeFile[]) {
       return {
         current: String(current()),
         ancestors: new Set(Array.from({ length: current() }, (_, i) => String(i + 1))),
+        snapshotIds: new Set(Array.from({ length: current() }, (_, i) => String(i + 1))),
       };
     },
     async count(file: ColdDataFile, rule: ColdDropRule) {
@@ -114,6 +119,13 @@ function file(
     reads: 0,
     ...over,
   };
+}
+
+/** What the reaper records once nothing older than the sweep's snapshot is left. */
+function markReclaimed(db: ReturnType<typeof openAdmin>['db']) {
+  db.prepare(
+    "UPDATE log_archive_cold_sweeps SET reclaimed_snapshot_id=COALESCE(completed_snapshot_id,'1'), reclaimed_sequence=1 WHERE state='completed'"
+  ).run();
 }
 
 async function setup() {
@@ -188,6 +200,9 @@ describe('ensureColdErasureSweep', () => {
     expect(await ensure(admin)).toEqual({ complete: false });
     expect(sweepStates(db)).toHaveLength(1);
     db.prepare("UPDATE log_archive_cold_sweeps SET state='completed'").run();
+    // Finished in the live table, but not yet physically: older snapshots may still hold the rows.
+    expect(await ensure(admin)).toEqual({ complete: false });
+    markReclaimed(db);
     expect(await ensure(admin)).toEqual({ complete: true });
   });
 
@@ -240,6 +255,7 @@ describe('sweepColdArchive: erasure', () => {
       state: 'completed',
       removed_rows: 2,
     });
+    markReclaimed(s.db);
     expect(await ensure(s.admin)).toEqual({ complete: true });
   });
 
@@ -519,18 +535,53 @@ describe('sweepColdArchive: bounds', () => {
     expect(await ensure(s.admin)).toEqual({ complete: false });
   });
 
-  it('reopens finished erasure sweeps when the cold table no longer has their snapshot', async () => {
+  it('reopens a finished sweep when the cold table no longer has its snapshot', async () => {
     const s = await setup();
     await ensure(s.admin);
     const { rewriter } = fakeRewriter([file('a', s.bucket, 0)]);
     await run(s, rewriter, 2_000);
-    expect(await ensure(s.admin)).toEqual({ complete: true });
     // The table was restored to an older state: the sweep's snapshot is not in its history.
     s.db
       .prepare("UPDATE log_archive_cold_sweeps SET completed_snapshot_id='99' WHERE kind='erasure'")
       .run();
     const again = await run(s, rewriter, 3_000);
     expect(again).toMatchObject({ erasureReopened: 1, erasureCompleted: 1 });
+  });
+
+  it('does not reopen a reclaimed sweep because its watermark was released for a waiting sweep', async () => {
+    const s = await setup();
+    await ensure(s.admin);
+    const { rewriter } = fakeRewriter([file('a', s.bucket, 0)]);
+    await run(s, rewriter, 2_000);
+    markReclaimed(s.db);
+    // Another finished sweep waits for the reaper, and its snapshot is in the table.
+    s.db
+      .prepare(
+        `INSERT INTO log_archive_cold_sweeps (id,cold_table_uuid,kind,erasure_id,tenant_key,source_dataset,subject_id,denied_at,state,pass_started_at,completed_snapshot_id,created_at,updated_at)
+         SELECT 'waiting',cold_table_uuid,kind,'er-2',tenant_key,source_dataset,'subject-2',denied_at,'completed',pass_started_at,'1',created_at,updated_at FROM log_archive_cold_sweeps WHERE kind='erasure'`
+      )
+      .run();
+    s.db
+      .prepare("UPDATE log_archive_cold_sweeps SET reclaimed_snapshot_id='99' WHERE id!='waiting'")
+      .run();
+    expect(await run(s, rewriter, 3_000)).toMatchObject({ erasureReopened: 0 });
+  });
+
+  it('reopens a reclaimed sweep when the newest reclaim watermark is no longer in the table', async () => {
+    const s = await setup();
+    await ensure(s.admin);
+    const { rewriter } = fakeRewriter([file('a', s.bucket, 0)]);
+    await run(s, rewriter, 2_000);
+    markReclaimed(s.db);
+    expect(await ensure(s.admin)).toEqual({ complete: true });
+    // Reclaimed, and the table still has the watermark: left alone.
+    expect(await run(s, rewriter, 3_000)).toMatchObject({ erasureReopened: 0 });
+    expect(await ensure(s.admin)).toEqual({ complete: true });
+    // The table went back to a state before the watermark.
+    s.db.prepare("UPDATE log_archive_cold_sweeps SET reclaimed_snapshot_id='99'").run();
+    const again = await run(s, rewriter, 4_000);
+    expect(again).toMatchObject({ erasureReopened: 1, erasureCompleted: 1 });
+    expect(await ensure(s.admin)).toEqual({ complete: false });
   });
 
   it('does not declare an erasure finished while a transfer batch may still commit', async () => {

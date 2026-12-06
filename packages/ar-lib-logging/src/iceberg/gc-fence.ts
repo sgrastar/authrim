@@ -17,6 +17,8 @@ export async function advanceIcebergMainForGc(input: {
   store: IcebergObjectStore;
   operationId: string;
   assertFence: () => Promise<void>;
+  /** Table shape check; the hot archive's by default. */
+  inspect?: (metadata: unknown) => unknown;
 }): Promise<{ table: IcebergLoadedTable; snapshotId: string; sequenceNumber: number }> {
   if (!/^[a-f0-9]{64}$/.test(input.operationId)) throw new Error('Invalid Iceberg GC fence');
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(input.operationId));
@@ -44,7 +46,7 @@ export async function advanceIcebergMainForGc(input: {
   };
   for (let attempt = 0; attempt < 3; attempt++) {
     const table = await input.catalog.loadTable();
-    inspectLogArchiveTable(table.metadata);
+    (input.inspect ?? inspectLogArchiveTable)(table.metadata);
     const done = existing(table);
     if (done) {
       await input.assertFence();
