@@ -64639,8 +64639,8 @@ components:
               description:
                 Entries of the end-user audit log in the last 30 days. Null when the audit log
                 cannot be queried here (an archive-only profile) or the window could not be read
-                (hot_query_status read_incomplete: a reader budget or an archive failure; the
-                other facts are still answered).
+                (hot_query_status read_incomplete, after a reader budget or an archive failure;
+                the other facts are still answered).
             admin_total_entries:
               type: [integer, 'null']
               description: Always null (all-time admin audit records are not counted).
