@@ -340,7 +340,7 @@ export function getAdminProxyMetadataFromContext(
   };
 }
 
-function parseStoredAuditRoutingRules(value: string | null): AuditStorageRoutingRule[] {
+export function parseStoredAuditRoutingRules(value: string | null): AuditStorageRoutingRule[] {
   if (!value) {
     return [];
   }
