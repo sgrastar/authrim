@@ -3,10 +3,15 @@ import {
   IcebergRestCatalog,
   R2IcebergObjectStore,
   inspectLogArchiveColdTable,
-  logArchiveColdFingerprint,
   type IcebergCatalogPort,
 } from '@authrim/ar-lib-logging/iceberg';
 import type { Env } from '@authrim/ar-lib-core';
+import {
+  assertPinned,
+  defaultCatalog,
+  resolveColdArchiveConfig,
+  type ColdArchiveConfig,
+} from '@authrim/ar-lib-core/services/log-archive-cold-archive';
 
 /** One run merges at most this many sets, so a backlog is spread over several runs. */
 export const COLD_COMPACTION_MAX_SETS_PER_RUN = 8;
@@ -16,79 +21,13 @@ export const COLD_COMPACTION_MAX_SETS_PER_RUN = 8;
  */
 export const COLD_COMPACTION_RUN_BUDGET_MS = 4 * 60 * 1000;
 
-const COLD_VARS = [
-  'AUTHRIM_LOG_ARCHIVE_COLD_ACCOUNT_ID',
-  'AUTHRIM_LOG_ARCHIVE_COLD_BUCKET',
-  'AUTHRIM_LOG_ARCHIVE_COLD_CATALOG_URI',
-  'AUTHRIM_LOG_ARCHIVE_COLD_WAREHOUSE',
-  'AUTHRIM_LOG_ARCHIVE_COLD_NAMESPACE',
-  'AUTHRIM_LOG_ARCHIVE_COLD_TABLE',
-  'AUTHRIM_LOG_ARCHIVE_COLD_TABLE_UUID',
-  'AUTHRIM_LOG_ARCHIVE_COLD_PHYSICAL_FINGERPRINT',
-] as const;
-
-/** True when any cold setting exists (even a partial one), so a half-wired deploy is not hidden. */
-export function coldArchiveTouched(
-  env: Pick<
-    Env,
-    (typeof COLD_VARS)[number] | 'LOG_ARCHIVE_COLD' | 'LOG_ARCHIVE_COLD_CATALOG_WRITE_TOKEN'
-  >
-): boolean {
-  return (
-    COLD_VARS.some((key) => env[key] !== undefined) ||
-    Boolean(env.LOG_ARCHIVE_COLD) ||
-    env.LOG_ARCHIVE_COLD_CATALOG_WRITE_TOKEN !== undefined
-  );
-}
-
-export interface ColdArchiveConfig {
-  physicalFingerprint: string;
-  bucket: string;
-  catalogUri: string;
-  warehouse: string;
-  namespace: string;
-  table: string;
-  tableUuid: string;
-}
-
-/**
- * The cold archive is optional. No variable at all means "not configured" (undefined); a partial
- * or inconsistent set is an error, so a half-wired deploy fails loudly instead of doing nothing.
- */
-export function resolveColdArchiveConfig(
-  env: Pick<
-    Env,
-    (typeof COLD_VARS)[number] | 'LOG_ARCHIVE_COLD' | 'LOG_ARCHIVE_COLD_CATALOG_WRITE_TOKEN'
-  >
-): ColdArchiveConfig | undefined {
-  const present = COLD_VARS.filter((key) => env[key] !== undefined && env[key] !== '');
-  if (!coldArchiveTouched(env)) return undefined;
-  if (present.length !== COLD_VARS.length)
-    throw new Error('log_archive_cold_configuration_partial');
-  if (!env.LOG_ARCHIVE_COLD) throw new Error('log_archive_cold_bucket_binding_missing');
-  if (!env.LOG_ARCHIVE_COLD_CATALOG_WRITE_TOKEN)
-    throw new Error('log_archive_cold_catalog_credentials_unavailable');
-  const accountId = env.AUTHRIM_LOG_ARCHIVE_COLD_ACCOUNT_ID!;
-  const bucket = env.AUTHRIM_LOG_ARCHIVE_COLD_BUCKET!;
-  // The token is sent to this URI, so it must be exactly the account's Data Catalog for the bucket.
-  if (!/^[a-f0-9]{32}$/u.test(accountId) || !/^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/u.test(bucket))
-    throw new Error('log_archive_cold_configuration_invalid');
-  if (
-    env.AUTHRIM_LOG_ARCHIVE_COLD_WAREHOUSE !== `${accountId}_${bucket}` ||
-    env.AUTHRIM_LOG_ARCHIVE_COLD_CATALOG_URI !==
-      `https://catalog.cloudflarestorage.com/${accountId}/${bucket}`
-  )
-    throw new Error('log_archive_cold_configuration_invalid');
-  return {
-    physicalFingerprint: env.AUTHRIM_LOG_ARCHIVE_COLD_PHYSICAL_FINGERPRINT!,
-    bucket: env.AUTHRIM_LOG_ARCHIVE_COLD_BUCKET!,
-    catalogUri: env.AUTHRIM_LOG_ARCHIVE_COLD_CATALOG_URI,
-    warehouse: env.AUTHRIM_LOG_ARCHIVE_COLD_WAREHOUSE,
-    namespace: env.AUTHRIM_LOG_ARCHIVE_COLD_NAMESPACE!,
-    table: env.AUTHRIM_LOG_ARCHIVE_COLD_TABLE!,
-    tableUuid: env.AUTHRIM_LOG_ARCHIVE_COLD_TABLE_UUID!,
-  };
-}
+export {
+  coldArchiveTouched,
+  resolveColdArchiveConfig,
+  assertPinned,
+  defaultCatalog,
+  type ColdArchiveConfig,
+} from '@authrim/ar-lib-core/services/log-archive-cold-archive';
 
 export interface ColdCompactionRunOptions {
   /** Throws once the run's lease is no longer held; checked before every object write. */
@@ -199,31 +138,4 @@ export async function runColdArchiveCompaction(
   }
 
   return summary(plan?.sets.length ?? 0);
-}
-
-export function defaultCatalog(config: ColdArchiveConfig, token: string): IcebergRestCatalog {
-  return new IcebergRestCatalog({
-    uri: config.catalogUri,
-    warehouse: config.warehouse,
-    namespace: [config.namespace],
-    table: config.table,
-    bucketName: config.bucket,
-    token,
-    tableKind: 'cold',
-  });
-}
-
-export async function assertPinned(
-  config: ColdArchiveConfig,
-  metadata: { 'table-uuid': string; location: string },
-  location: string | undefined
-): Promise<void> {
-  if (metadata['table-uuid'] !== config.tableUuid)
-    throw new Error('log_archive_cold_table_changed');
-  if (!metadata.location.startsWith(`s3://${config.bucket}/`))
-    throw new Error('log_archive_cold_location_changed');
-  if (location !== undefined && metadata.location !== location)
-    throw new Error('log_archive_cold_location_changed');
-  if ((await logArchiveColdFingerprint(metadata)) !== config.physicalFingerprint)
-    throw new Error('log_archive_cold_physical_fingerprint_changed');
 }
