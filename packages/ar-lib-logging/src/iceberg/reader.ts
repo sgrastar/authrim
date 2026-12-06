@@ -1059,6 +1059,7 @@ export async function readSnapshotNewestFirst(
       skewMs,
       eventAtFrom: scope.eventAtFrom,
       maxFiles: limits.maxFiles,
+      manifestLookahead: normalizeArchiveReadConcurrency(scope.concurrency),
     })
   );
   const rows = new NewestFirstRows(after, limits.maxRows);

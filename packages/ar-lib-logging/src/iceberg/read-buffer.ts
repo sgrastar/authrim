@@ -328,8 +328,12 @@ export function safeReadResolver(options: {
      * budgets are charged as when it is read later (once per object); a failure is reported to
      * whoever reads it, never here. */
     prefetchAvro(path: string, expectedLength?: unknown): void {
+      const advertised = advertisedLength(expectedLength);
+      // An object of unknown length reserves up to 1 MiB until it has been read: that is only
+      // done in turn, never ahead of the reads that need the budget.
+      if (advertised === undefined && !options.store.size) return;
       try {
-        loadAvro(path, advertisedLength(expectedLength)).catch(() => undefined);
+        loadAvro(path, advertised).catch(() => undefined);
       } catch {
         // Over budget: the real read reports it in order.
       }

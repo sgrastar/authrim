@@ -3,6 +3,7 @@ import { ByteWriter } from 'hyparquet-writer/src/bytewriter.js';
 import { prepareAppend, stageSnapshotForAppend } from 'icebird/src/write/stage.js';
 import { WHOLE_OBJECT_READ_BYTES, safeReadResolver } from '../read-buffer.js';
 import { readSnapshotRecords } from '../reader.js';
+import { collectNewestFirstFiles } from '../newest-first.js';
 import type { IcebergObjectStore } from '../types.js';
 import { LOCATION, MemoryCatalog, MemoryStore, record } from './fixtures.js';
 
@@ -301,6 +302,62 @@ describe('archive read request budget', () => {
       // Manifests are fetched ahead, but never more than `concurrency` requests at once.
       expect(parallel.counting.flight.avroMax).toBeGreaterThan(1);
       expect(parallel.counting.flight.max).toBeLessThanOrEqual(4);
+    });
+
+    it('collects the newest-first file list in the same order with the same requests, ahead but within the concurrency', async () => {
+      const f = await manyFiles(20, 4);
+      const collect = async (concurrency: number, lookahead: number) => {
+        const counting = slowStore(f.store);
+        const table = await f.catalog.loadTable();
+        const resolver = safeReadResolver({
+          store: counting.port,
+          maxFiles: 128,
+          maxBytes: 32 << 20,
+          maxFileBytes: 8 << 20,
+          maxRows: 10_000,
+          deadline: Date.now() + 60_000,
+          filters: new Map(),
+          concurrency,
+        });
+        const files = await collectNewestFirstFiles({
+          metadata: table.metadata,
+          snapshotId: String(table.metadata['current-snapshot-id']),
+          resolver,
+          skewMs: 0,
+          maxFiles: 128,
+          manifestLookahead: lookahead,
+        });
+        return { files, counting };
+      };
+      const serial = await collect(1, 0);
+      const ahead = await collect(4, 4);
+      expect(serial.files).toHaveLength(20);
+      expect(ahead.files).toEqual(serial.files);
+      expect(ahead.counting.stats).toEqual(serial.counting.stats);
+      expect(serial.counting.flight.max).toBe(1);
+      expect(ahead.counting.flight.avroMax).toBeGreaterThan(1);
+      expect(ahead.counting.flight.max).toBeLessThanOrEqual(4);
+    });
+
+    it('does not prefetch a manifest of unknown length when the store cannot report sizes', async () => {
+      const f = await manyFiles(3, 2);
+      const counting = countingStore(f.store);
+      const { size: _size, ...withoutSize } = counting.port;
+      const resolver = safeReadResolver({
+        store: withoutSize,
+        maxFiles: 128,
+        maxBytes: 32 << 20,
+        maxFileBytes: 8 << 20,
+        maxRows: 10_000,
+        deadline: Date.now() + 60_000,
+        filters: new Map(),
+        concurrency: 4,
+      });
+      const [manifest] = paths(f.store, '-m0.avro');
+      resolver.prefetchAvro(manifest);
+      resolver.prefetchAvro(manifest, 0);
+      await Promise.resolve();
+      expect(counting.stats.total).toBe(0);
     });
 
     it('surfaces a failed manifest read in order and stops', async () => {
