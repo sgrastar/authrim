@@ -197,6 +197,8 @@ export async function sweepColdArchive(deps: ColdSweepDeps): Promise<Record<stri
     erasureCompleted: 0,
     erasureHeldByTransfer: 0,
     erasureReopened: 0,
+    // Deleted tenants whose rows are not yet gone from the cold table (swept and reclaimed).
+    tenantPurgesOpen: 0,
     expiryRan: false,
     expiryCycleCompleted: false,
     removedRows: 0,
@@ -409,6 +411,14 @@ export async function sweepColdArchive(deps: ColdSweepDeps): Promise<Record<stri
       summary.erasureReopened++;
     }
   }
+
+  const purgesOpen = await admin.queryOne<{ n: number }>(
+    `SELECT COUNT(*) AS n FROM log_archive_cold_sweeps
+     WHERE cold_table_uuid=? AND kind='erasure' AND source_dataset=? AND reclaimed_snapshot_id IS NULL`,
+    [deps.coldTableUuid, COLD_TENANT_PURGE_DATASET],
+    PRIMARY
+  );
+  summary.tenantPurgesOpen = Number(purgesOpen?.n ?? 0);
 
   // 1. Subject erasures: the job that asked for them completes only when its sweep does.
   const erasures = await admin.query<SweepRow>(
