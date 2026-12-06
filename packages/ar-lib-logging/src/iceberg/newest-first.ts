@@ -75,6 +75,9 @@ export interface NewestFirstCollectOptions {
   eventAtFrom?: number;
   /** Refuse (never truncate) when more candidate files than this remain after pruning. */
   maxFiles: number;
+  /** Start fetching up to this many data manifests ahead of the one being read (same order,
+   * same budgets as a serial pass, never more than the resolver's concurrency at once). */
+  manifestLookahead?: number;
 }
 
 /**
@@ -95,8 +98,10 @@ export async function collectNewestFirstFiles(
     committedAt.set(String(item['snapshot-id']), item['timestamp-ms']);
   const files: NewestFirstFile[] = [];
   let manifestIndex = -1;
+  const lookahead = Math.max(0, Math.floor(options.manifestLookahead ?? 0));
   for await (const listBatch of options.resolver.avroBatches(snapshot['manifest-list'])) {
-    for (const raw of listBatch.records) {
+    for (let at = 0; at < listBatch.records.length; at++) {
+      const raw = listBatch.records[at];
       options.resolver.check();
       manifestIndex++;
       const manifest = raw as Manifest;
@@ -109,8 +114,23 @@ export async function collectNewestFirstFiles(
       if (manifest.content !== 0) continue;
       const specId = manifest.partition_spec_id ?? 0;
       const dayName = dayFieldName(options.metadata, specId);
+      // Every data manifest of the list is read in order, so the next ones can start now.
+      for (
+        let next = at + 1, ahead = 0;
+        next < listBatch.records.length && ahead < lookahead - 1;
+        next++
+      ) {
+        const candidate = listBatch.records[next] as Manifest;
+        if (!candidate || typeof candidate.manifest_path !== 'string' || candidate.content !== 0)
+          continue;
+        options.resolver.prefetchAvro(candidate.manifest_path, candidate.manifest_length);
+        ahead++;
+      }
       let entryIndex = -1;
-      for await (const batch of options.resolver.avroBatches(manifest.manifest_path)) {
+      for await (const batch of options.resolver.avroBatches(
+        manifest.manifest_path,
+        manifest.manifest_length
+      )) {
         for (const value of batch.records) {
           entryIndex++;
           const entry = value as ManifestEntry;

@@ -292,6 +292,21 @@ export function safeReadResolver(options: {
     };
   };
   const avroObjects = new Map<string, Promise<Uint8Array>>();
+  /** Starts (once per path) the fetch of a manifest object; later callers share it. */
+  const loadAvro = (path: string, advertised: number | undefined): Promise<Uint8Array> => {
+    let pending = avroObjects.get(path);
+    if (!pending) {
+      countFile();
+      const sizeReader = options.store.size?.bind(options.store);
+      pending = (async () => {
+        const length =
+          advertised ?? (sizeReader ? await serial(() => sizeReader(path)) : undefined);
+        return transfer((limit) => options.store.read(path, limit), length);
+      })();
+      avroObjects.set(path, pending);
+    }
+    return pending;
+  };
   const parquetFiles = new Map<string, ReturnType<typeof openParquet>>();
   return {
     check,
@@ -309,6 +324,20 @@ export function safeReadResolver(options: {
       if (Number.isSafeInteger(amount) && amount > 0)
         metadataDecodedBytes = Math.max(0, metadataDecodedBytes - amount);
     },
+    /** Starts fetching a manifest the scan is about to need, without waiting for it. The same
+     * budgets are charged as when it is read later (once per object); a failure is reported to
+     * whoever reads it, never here. */
+    prefetchAvro(path: string, expectedLength?: unknown): void {
+      const advertised = advertisedLength(expectedLength);
+      // An object of unknown length reserves up to 1 MiB until it has been read: that is only
+      // done in turn, never ahead of the reads that need the budget.
+      if (advertised === undefined && !options.store.size) return;
+      try {
+        loadAvro(path, advertised).catch(() => undefined);
+      } catch {
+        // Over budget: the real read reports it in order.
+      }
+    },
     /** `expectedLength` is the manifest list's `manifest_length` (or another
      * advertised length): with it a manifest costs one request, without it a
      * HEAD precedes the read. */
@@ -316,17 +345,7 @@ export function safeReadResolver(options: {
       // Manifests are immutable and each page of a scan re-walks them: fetch
       // (and charge file/request/byte budgets for) each object once per read.
       const advertised = advertisedLength(expectedLength);
-      let pending = avroObjects.get(path);
-      if (!pending) {
-        countFile();
-        const sizeReader = options.store.size?.bind(options.store);
-        pending = (async () => {
-          const length =
-            advertised ?? (sizeReader ? await serial(() => sizeReader(path)) : undefined);
-          return transfer((limit) => options.store.read(path, limit), length);
-        })();
-        avroObjects.set(path, pending);
-      }
+      const pending = loadAvro(path, advertised);
       const data = await pending;
       // A cached object is checked against every caller's advertised length too.
       if (advertised !== undefined && data.byteLength !== advertised)

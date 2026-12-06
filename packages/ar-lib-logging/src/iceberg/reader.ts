@@ -367,6 +367,8 @@ async function readPage(
     startPosition?: ManifestScanPosition;
     /** Internal: only locate the next candidate data file; read none of it. */
     locateOnly?: boolean;
+    /** Internal: data manifests to start fetching ahead while locating (complete scans only). */
+    manifestLookahead?: number;
     /** Internal: read nothing unless the located data file is exactly this entry. */
     onlyEntry?: { manifest: number; entry: number };
   }
@@ -433,6 +435,7 @@ async function readPage(
     mayMatch: (entry) =>
       profile.mode === 'pipeline' ||
       manifestMayMatch(entry, options, Boolean(options.visitRow), profile.fieldIds),
+    manifestLookahead: options.manifestLookahead,
   });
   // The descriptors findSnapshotFile retained live only inside this page:
   // their allocation goes back once the page is built (a concurrent page's
@@ -742,6 +745,7 @@ async function scanFilesConcurrently(
       pageSize,
       startPosition: start,
       locateOnly: true,
+      manifestLookahead: normalizeArchiveReadConcurrency(options.concurrency),
       resolver,
     });
     identity = {
@@ -1055,6 +1059,7 @@ export async function readSnapshotNewestFirst(
       skewMs,
       eventAtFrom: scope.eventAtFrom,
       maxFiles: limits.maxFiles,
+      manifestLookahead: normalizeArchiveReadConcurrency(scope.concurrency),
     })
   );
   const rows = new NewestFirstRows(after, limits.maxRows);

@@ -25,6 +25,10 @@ export async function findSnapshotFile(options: {
    * snapshot is no longer in the metadata are still read, since their age is unknown. */
   dataManifestsAddedFrom?: number;
   mayMatch: (entry: ArchiveManifestEntry) => boolean;
+  /** Complete scans only: start fetching up to this many data manifests ahead of the one being
+   * read (same order, same filters, never past this call's 24-manifest window). The read order,
+   * the results and the budgets charged are those of a serial scan. */
+  manifestLookahead?: number;
 }): Promise<{
   data?: { entry: ArchiveManifestEntry; position: ManifestScanPosition };
   deletes: ArchiveManifestEntry[];
@@ -57,8 +61,18 @@ export async function findSnapshotFile(options: {
   let examined = 0;
   let continuation: ManifestScanPosition | undefined;
   let reserved = 0;
+  const lookahead = Math.max(0, Math.floor(options.manifestLookahead ?? 0));
+  // Same tests the loop below applies, minus the ones that depend on the scan's progress.
+  const wantsRead = (manifest: Manifest, index: number): boolean =>
+    Boolean(manifest) &&
+    typeof manifest.manifest_path === 'string' &&
+    manifest.content === 0 &&
+    index >= options.position.manifest &&
+    !(options.filter && !manifestMightMatch(options.filter, manifest, schema, options.metadata)) &&
+    !committedBefore(manifest);
   for await (const listBatch of options.resolver.avroBatches(snapshot['manifest-list'])) {
-    for (const raw of listBatch.records) {
+    for (let at = 0; at < listBatch.records.length; at++) {
+      const raw = listBatch.records[at];
       options.resolver.check();
       manifestIndex++;
       const manifest = raw as Manifest;
@@ -79,6 +93,20 @@ export async function findSnapshotFile(options: {
       if (manifest.content === 0 && ++examined > 24) {
         continuation = { manifest: manifestIndex, entry: 0, row: 0 };
         continue;
+      }
+      if (lookahead > 1 && manifest.content === 0) {
+        // This manifest was just counted in `examined`; the window allows 24 in all.
+        let ahead = 0;
+        for (
+          let next = at + 1;
+          next < listBatch.records.length && ahead < lookahead - 1 && examined + ahead < 24;
+          next++
+        ) {
+          const candidate = listBatch.records[next] as Manifest;
+          if (!wantsRead(candidate, manifestIndex + (next - at))) continue;
+          options.resolver.prefetchAvro(candidate.manifest_path, candidate.manifest_length);
+          ahead++;
+        }
       }
       let entryIndex = -1;
       for await (const batch of options.resolver.avroBatches(
