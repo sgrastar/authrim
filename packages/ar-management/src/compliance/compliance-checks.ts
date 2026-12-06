@@ -70,6 +70,8 @@ export interface ComplianceCheckInput {
      */
     hot_query_status: 'supported' | 'not_supported' | 'pending_runtime_support' | 'read_incomplete';
     entries_last_30_days: number | null;
+    /** True when the window holds `entries_last_30_days` rows or more (the count has a ceiling). */
+    entries_last_30_days_at_least?: boolean;
   };
   mfa: { enforcement: MfaEnforcement; admins: AdminMfaCoverage; users: UserMfaCoverage };
   rbac: { active_roles: number; users_with_roles: number };
@@ -104,7 +106,11 @@ export function buildComplianceChecks(input: ComplianceCheckInput): ComplianceCh
         (audit.hot_query_status === 'supported' && audit.entries_last_30_days === 0)
         ? 'warning'
         : 'compliant',
-      { hot_query_status: audit.hot_query_status, entries_last_30_days: audit.entries_last_30_days }
+      {
+        hot_query_status: audit.hot_query_status,
+        entries_last_30_days: audit.entries_last_30_days,
+        ...(audit.entries_last_30_days_at_least ? { entries_last_30_days_at_least: true } : {}),
+      }
     ),
     check(
       'admin_mfa',

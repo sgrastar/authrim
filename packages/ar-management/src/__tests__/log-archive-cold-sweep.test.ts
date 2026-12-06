@@ -4,7 +4,10 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { DatabaseSync } from './test-sqlite';
 import type { DatabaseAdapter, Env } from '@authrim/ar-lib-core';
-import { ensureColdErasureSweep } from '@authrim/ar-lib-core/services/log-archive-cold-sweeps';
+import {
+  ensureColdErasureSweep,
+  ensureColdTenantPurge,
+} from '@authrim/ar-lib-core/services/log-archive-cold-sweeps';
 import {
   logArchiveTenantBucket,
   type ColdDataFile,
@@ -52,6 +55,7 @@ interface FakeFile extends ColdDataFile {
 
 /** A rewriter whose files only remember how many rows each rule would remove. */
 function fakeRewriter(files: FakeFile[]) {
+  const ruleKinds: string[] = [];
   const rewrites: { day: number; bucket: number; paths: string[]; dropped: number }[] = [];
   /** Snapshots other writers (a compaction) committed meanwhile. */
   const external = { count: 0 };
@@ -79,6 +83,7 @@ function fakeRewriter(files: FakeFile[]) {
       files: readonly ColdDataFile[];
       expectedDropped: number;
     }): Promise<ColdRewriteResult> {
+      ruleKinds.push(input.rule.kind);
       rewrites.push({
         day: input.dayStartMs,
         bucket: input.bucket,
@@ -100,7 +105,7 @@ function fakeRewriter(files: FakeFile[]) {
       };
     },
   };
-  return { rewriter: stub as unknown as ColdRowRewriter, rewrites, external };
+  return { rewriter: stub as unknown as ColdRowRewriter, rewrites, external, ruleKinds };
 }
 
 function file(
@@ -273,6 +278,61 @@ describe('sweepColdArchive: erasure', () => {
     await run(s, rewriter, 2_000);
     expect(rewrites.map((r) => r.paths)).toEqual([['mine-0'], ['mine-2']]);
     expect(files.find((f) => f.path === 'other')!.reads).toBe(0);
+  });
+
+  it('purges a whole tenant: its bucket only, tenant rule, complete only after reclaim', async () => {
+    const s = await setup();
+    expect(
+      await ensureColdTenantPurge(s.admin, { coldTableUuid: COLD, tenantKey: TENANT_KEY })
+    ).toEqual({
+      complete: false,
+    });
+    expect(
+      await ensureColdTenantPurge(s.admin, { coldTableUuid: COLD, tenantKey: TENANT_KEY })
+    ).toEqual({
+      complete: false,
+    });
+    expect(sweepStates(s.db)).toHaveLength(1);
+    // The marker row passes the real CHECK of migration 033 (real SQL, not a mock).
+    expect(
+      s.db
+        .prepare(
+          'SELECT kind,erasure_id,source_dataset,subject_id,tenant_key FROM log_archive_cold_sweeps'
+        )
+        .all()
+    ).toEqual([
+      {
+        kind: 'erasure',
+        erasure_id: `tenant-purge:${TENANT_KEY}`,
+        source_dataset: '*tenant*',
+        subject_id: '',
+        tenant_key: TENANT_KEY,
+      },
+    ]);
+    // The deny time is the database clock; the run below uses the test's own clock.
+    s.db.prepare('UPDATE log_archive_cold_sweeps SET denied_at=1000').run();
+    const files = [
+      file('mine', s.bucket, 0, { drops: { expired: 0, subject: 2 } }),
+      file('other', (s.bucket + 1) % 32, 1, {
+        expiresAtMin: null,
+        drops: { expired: 0, subject: 9 },
+      }),
+    ];
+    const { rewriter, rewrites, ruleKinds } = fakeRewriter(files);
+    await run(s, rewriter, 2_000);
+    expect(rewrites.map((r) => r.paths)).toEqual([['mine']]);
+    expect(ruleKinds).toEqual(['tenant']);
+    expect(sweepStates(s.db)[0].state).toBe('completed');
+    expect(
+      await ensureColdTenantPurge(s.admin, { coldTableUuid: COLD, tenantKey: TENANT_KEY })
+    ).toEqual({ complete: false });
+    markReclaimed(s.db);
+    expect(
+      await ensureColdTenantPurge(s.admin, { coldTableUuid: COLD, tenantKey: TENANT_KEY })
+    ).toEqual({ complete: true });
+    await expect(
+      ensureColdTenantPurge(s.admin, { coldTableUuid: COLD, tenantKey: 'not a key' })
+    ).rejects.toThrow('cold_tenant_key_invalid');
   });
 
   it('resumes after the last clean day when a run runs out of time', async () => {

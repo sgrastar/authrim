@@ -5,6 +5,7 @@ import { sqliteAdapter } from '../../repositories/__tests__/sqlite-core-schema';
 import { buildLogIcebergRecord } from '../log-iceberg-record';
 import type { LogIcebergConfig } from '../log-iceberg-config';
 import { SqlLogIcebergRecordStore, type LogIcebergStagedHead } from '../log-iceberg-store';
+import type { LogArchiveRecord } from '@authrim/ar-lib-logging/iceberg/schema';
 
 const now = 1_800_000_000_000;
 const config: LogIcebergConfig = {
@@ -78,6 +79,35 @@ describe('new-generation encrypted DB staging (real SQL)', () => {
     const header = fixture.db.prepare('SELECT header_json FROM log_iceberg_records').get();
     expect(header?.header_json).not.toContain('日本語');
     expect(header?.header_json).not.toContain('private@example.invalid');
+  });
+
+  it('counts the tenant rows in pages without reading a body', async () => {
+    for (const id of ['event-1', 'event-2', 'event-3'])
+      await store.put(scope.tenantId, await makeRecord(id, { id, value: 'x'.repeat(50_000) }));
+    const pages: LogArchiveRecord[][] = [];
+    await store.countTenant(scope, (rows) => {
+      pages.push([...rows]);
+    });
+    expect(pages).toHaveLength(1);
+    const rows = pages[0];
+    expect(rows.map((row) => row.event_id).sort()).toEqual(['event-1', 'event-2', 'event-3']);
+    // The header's own values are returned; only the detail is a placeholder.
+    const full = (await store.readTenant(scope)).find((row) => row.event_id === 'event-2');
+    const counted = rows.find((row) => row.event_id === 'event-2');
+    expect(counted).toEqual({ ...full, detail_ciphertext: 'position-only' });
+    // A visitor that returns false stops the stream.
+    let delivered = 0;
+    await store.countTenant(scope, (page) => {
+      delivered += page.length;
+      return false;
+    });
+    expect(delivered).toBe(3);
+    // The window applies as it does to a read.
+    const windowed: string[] = [];
+    await store.countTenant({ ...scope, eventId: 'event-3' }, (page) => {
+      windowed.push(...page.map((row) => row.event_id));
+    });
+    expect(windowed).toEqual(['event-3']);
   });
 
   it('retains the first immutable envelope on an identical retry with another nonce', async () => {

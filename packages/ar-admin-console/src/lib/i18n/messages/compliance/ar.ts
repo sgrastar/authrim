@@ -40,6 +40,7 @@ export const arCompliance: Record<keyof typeof jaCompliance, string> = {
 		'فئات احتفاظ تحتاج إلى مراجعة: {count} · سجلات تجاوزت مدة الاحتفاظ: {expired}',
 	'cmp.fact.retentionOk': 'تُحذف كل الفئات في موعدها',
 	'cmp.fact.audit': 'إدخالات آخر 30 يومًا: {entries}',
+	'cmp.fact.auditAtLeast': 'إدخالات آخر 30 يومًا: {entries} أو أكثر',
 	'cmp.fact.auditNotQueryable': 'لا يمكن الاستعلام عن مخزن التدقيق من هنا ({status})',
 	'cmp.fact.auditReadIncomplete':
 		'تعذّرت قراءة آخر 30 يومًا من سجل التدقيق بالكامل؛ حاول مرة أخرى لاحقًا',

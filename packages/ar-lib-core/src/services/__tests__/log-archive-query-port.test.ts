@@ -10,10 +10,11 @@ describe('LogArchiveQueryPort', () => {
     expect(factory).toBe(createLogIcebergReadPort);
   });
 
-  it('exposes exactly the three read operations the log views use', () => {
+  it('exposes exactly the four read operations the log views use', () => {
     // Building the reader only creates closures; no port is touched until an operation runs.
     const reader: LogArchiveQueryPort = createCurrentIcebergReader({}, {} as never, {} as never);
     expect(Object.keys(reader).sort()).toEqual([
+      'countDataset',
       'loadProtectedDetail',
       'readDataset',
       'readNewestFirstPage',

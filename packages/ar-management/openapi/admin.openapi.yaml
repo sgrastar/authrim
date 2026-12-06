@@ -64619,8 +64619,10 @@ components:
             - pii_retention_days
             - total_entries
             - entries_last_30_days
+            - entries_last_30_days_at_least
             - admin_total_entries
             - admin_entries_last_30_days
+            - admin_entries_last_30_days_at_least
             - hot_query_status
           properties:
             enabled:
@@ -64637,10 +64639,16 @@ components:
             entries_last_30_days:
               type: [integer, 'null']
               description:
-                Entries of the end-user audit log in the last 30 days. Null when the audit log
-                cannot be queried here (an archive-only profile) or the window could not be read
-                (hot_query_status read_incomplete, after a reader budget or an archive failure;
-                the other facts are still answered).
+                Entries of the end-user audit log in the last 30 days, counted without reading the
+                rows. The count stops at a ceiling (see entries_last_30_days_at_least). Null when
+                the audit log cannot be queried here (an archive-only profile) or the window could
+                not be counted (hot_query_status read_incomplete, after a reader budget or an
+                archive failure; the other facts are still answered).
+            entries_last_30_days_at_least:
+              type: boolean
+              description:
+                True when the window holds entries_last_30_days entries or more (the count stopped
+                at its ceiling of 10000). False when the count is exact or null.
             admin_total_entries:
               type: [integer, 'null']
               description: Always null (all-time admin audit records are not counted).
@@ -64650,6 +64658,9 @@ components:
                 Admin audit records of the last 30 days, where admin operations are recorded.
                 The audit_logging check counts these with the end-user entries. Null as
                 entries_last_30_days is.
+            admin_entries_last_30_days_at_least:
+              type: boolean
+              description: As entries_last_30_days_at_least, for the admin audit log.
             hot_query_status:
               type: string
               enum: [supported, not_supported, pending_runtime_support, read_incomplete]
