@@ -59,6 +59,16 @@ export interface LogPlatformArchive {
 	} | null;
 	/** Platform callers only; a heuristic, `read_probe` is the real answer. */
 	table_size_hint: { max_files: number; data_files_over_limit: boolean } | null;
+	/**
+	 * Platform callers only: which engine reads the archive for the admin log screens, where
+	 * that setting comes from, and whether this deployment carries the R2 SQL read token
+	 * (never its value).
+	 */
+	query_engine: {
+		selected: 'current' | 'r2_sql';
+		source: 'kv' | 'env' | 'default';
+		r2_sql_token_bound: boolean;
+	} | null;
 	read_probe: LogPlatformReadProbe;
 }
 

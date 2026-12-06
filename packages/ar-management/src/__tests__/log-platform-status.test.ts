@@ -189,6 +189,55 @@ describe('buildLogPlatformStatus', () => {
     expect(status.audit_coverage.covered).toBeGreaterThan(0);
   });
 
+  it('reports the archive query engine to a platform caller without exposing the token', async () => {
+    const plain = await buildLogPlatformStatus(input({ platform: true, tenantId: null }));
+    expect(plain.archive.query_engine).toEqual({
+      selected: 'current',
+      source: 'default',
+      r2_sql_token_bound: false,
+    });
+
+    const secret = 'r2-sql-secret-value';
+    const bound = await buildLogPlatformStatus(
+      input({
+        platform: true,
+        tenantId: null,
+        env: {
+          ...pipelineEnv,
+          AUTHRIM_LOG_ARCHIVE_QUERY_ENGINE: 'r2_sql',
+          LOG_ARCHIVE_R2_SQL_READ_TOKEN: secret,
+        },
+      })
+    );
+    expect(bound.archive.query_engine).toEqual({
+      selected: 'r2_sql',
+      source: 'env',
+      r2_sql_token_bound: true,
+    });
+    expect(JSON.stringify(bound)).not.toContain(secret);
+  });
+
+  it('still reports the query engine of an unconfigured archive to a platform caller', async () => {
+    const status = await buildLogPlatformStatus(
+      input({ env: {} as any, platform: true, tenantId: null })
+    );
+    expect(status.archive.configured).toBe(false);
+    expect(status.archive.query_engine).toEqual({
+      selected: 'current',
+      source: 'default',
+      r2_sql_token_bound: false,
+    });
+  });
+
+  it('keeps the query engine out of a tenant caller view', async () => {
+    const status = await buildLogPlatformStatus(
+      input({
+        env: { ...pipelineEnv, AUTHRIM_LOG_ARCHIVE_QUERY_ENGINE: 'r2_sql' },
+      })
+    );
+    expect(status.archive.query_engine).toBeNull();
+  });
+
   it('flags, for a platform caller, a pipeline archive whose table outgrew the read limit', async () => {
     const adapter = fakeAdapter({
       "WHERE state = 'prepared'": { oldest: NOW - 5000 },
