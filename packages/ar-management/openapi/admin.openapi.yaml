@@ -30344,7 +30344,10 @@ paths:
         chunks (a bounded sample of repair findings and the sensitive-detail index per store) and the
         24-hour delivery lane totals. The table's own statistics (snapshots, data file count, last
         compaction, the read-limit size hint) are shared by every tenant and are therefore returned
-        only to a platform caller; a tenant caller gets `archive.table: null`. The response is never
+        only to a platform caller; a tenant caller gets `archive.table: null`. A platform caller also
+        gets `archive.query_engine` (`selected`: `current` or `r2_sql`, `source`: `kv`, `env` or
+        `default`, `r2_sql_token_bound`: whether the deployment carries the R2 SQL read token, never
+        its value); a tenant caller gets `archive.query_engine: null`. The response is never
         503: a broken archive is reported in `archive.reachability_error` / `archive.read_probe`.
       responses:
         '200':

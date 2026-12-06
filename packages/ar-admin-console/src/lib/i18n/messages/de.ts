@@ -21,6 +21,7 @@ import { deUserAudit } from './user-audit/de';
 import { deSystemLog } from './system-log/de';
 import { deEmailDeliveries } from './email-deliveries/de';
 import { deLogPlatform } from './log-platform/de';
+import { deStorageTopology } from './storage-topology/de';
 import { deTeam } from './team/de';
 import { deAuthz } from './authz/de';
 import { deIpAllowlist } from './ip-allowlist/de';
@@ -72,6 +73,7 @@ export const de = {
 	...deSystemLog,
 	...deEmailDeliveries,
 	...deLogPlatform,
+	...deStorageTopology,
 	...deTeam,
 	...deAuthz,
 	...deIpAllowlist,

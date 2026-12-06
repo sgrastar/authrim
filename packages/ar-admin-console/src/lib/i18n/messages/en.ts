@@ -21,6 +21,7 @@ import { enUserAudit } from './user-audit/en';
 import { enSystemLog } from './system-log/en';
 import { enEmailDeliveries } from './email-deliveries/en';
 import { enLogPlatform } from './log-platform/en';
+import { enStorageTopology } from './storage-topology/en';
 import { enTeam } from './team/en';
 import { enAuthz } from './authz/en';
 import { enIpAllowlist } from './ip-allowlist/en';
@@ -72,6 +73,7 @@ export const en = {
 	...enSystemLog,
 	...enEmailDeliveries,
 	...enLogPlatform,
+	...enStorageTopology,
 	...enTeam,
 	...enAuthz,
 	...enIpAllowlist,
