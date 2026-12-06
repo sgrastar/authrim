@@ -28,6 +28,10 @@ import {
   listHotScopes,
   type ColdTransferHotScope,
 } from './log-archive-cold-transfer-store';
+import {
+  createDeletedTenantCheck,
+  excludeDeletedTenants,
+} from './log-archive-cold-transfer-deleted-tenants';
 
 const DAY_MS = 86_400_000;
 /** A day is copied once its midnight is this many days old (late rows have arrived by then). */
@@ -57,6 +61,8 @@ export function coldTransferSkipReason(env: Env): string | null {
   if (!env.LOG_ARCHIVE) return 'hot_binding_missing';
   if (!env.LOG_ARCHIVE_CATALOG_READ_TOKEN) return 'hot_catalog_credentials_missing';
   if (!env.DB_ADMIN) return 'admin_database_missing';
+  // Needed to leave a deleted tenant's rows out of the cold table.
+  if (!env.DB) return 'core_database_missing';
   return null;
 }
 
@@ -81,6 +87,10 @@ export async function runColdArchiveTransfer(
   const coldConfig = resolveColdArchiveConfig(env);
   if (!coldConfig) return { skipped: 'cold_not_configured' };
   const admin = ensureDatabaseAdapter(env.DB_ADMIN, 'log-archive-cold-transfer');
+  const isDeletedTenant = createDeletedTenantCheck(
+    ensureDatabaseAdapter(env.DB, 'log-archive-cold-transfer-tenants'),
+    now
+  );
 
   // Hot table: the same identity and physical-shape checks as every read of it.
   const hotCatalog = createLogIcebergCatalog(env, hotConfig, 'read');
@@ -233,19 +243,31 @@ export async function runColdArchiveTransfer(
             limit
           );
           for (const scope of page) scopeById.set(scope.id, scope);
+          // One query for the page, not one per scope (the invocation's query budget).
+          await isDeletedTenant.prefetch(page.map((scope) => scope.tenantId));
           return page;
         },
-        readHotDay: async function* (scope, dayStartMs, deadline) {
-          const full = scopeById.get(scope.id);
-          if (!full) throw new Error('log_archive_cold_scope_unknown');
-          for await (const rows of readWindows(full, dayStartMs, dayStartMs + DAY_MS, deadline))
-            yield withinDay(rows, dayStartMs);
-        },
-        recheck: async (scope, rows) => {
-          const full = scopeById.get(scope.id);
-          if (!full) throw new Error('log_archive_cold_scope_unknown');
-          return eligible(full, rows);
-        },
+        ...excludeDeletedTenants(
+          isDeletedTenant,
+          (scope: { id: string }) => {
+            const full = scopeById.get(scope.id);
+            if (!full) throw new Error('log_archive_cold_scope_unknown');
+            return full.tenantId;
+          },
+          {
+            readHotDay: async function* (scope: { id: string }, dayStartMs, deadline) {
+              const full = scopeById.get(scope.id);
+              if (!full) throw new Error('log_archive_cold_scope_unknown');
+              for await (const rows of readWindows(full, dayStartMs, dayStartMs + DAY_MS, deadline))
+                yield withinDay(rows, dayStartMs);
+            },
+            recheck: async (scope: { id: string }, rows) => {
+              const full = scopeById.get(scope.id);
+              if (!full) throw new Error('log_archive_cold_scope_unknown');
+              return eligible(full, rows);
+            },
+          }
+        ),
         coldKeys: (bucket, dayStartMs) =>
           reader.keys(bucket, dayStartMs, { deadline: startedAt + COLD_TRANSFER_RUN_BUDGET_MS }),
         coldDayCount: (dayStartMs) => reader.dayRecordCount(dayStartMs),
