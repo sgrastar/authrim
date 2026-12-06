@@ -151,6 +151,54 @@ describe('countSnapshotRecords', () => {
     expect(delivered).toBeLessThan(3 * 200);
   });
 
+  it('reads files in parallel but hands pages over one at a time, with the serial result', async () => {
+    const f = await bulkyTable(5, 300, 64);
+    const table = await f.catalog.loadTable();
+    const ids = async (concurrency: number) => {
+      const seen: string[] = [];
+      let inFlight = 0;
+      let overlapped = false;
+      const result = await countSnapshotRecords({
+        ...scope(table, f.store),
+        concurrency,
+        onRecords: async (rows) => {
+          if (++inFlight > 1) overlapped = true;
+          await new Promise((resolve) => setTimeout(resolve, 1));
+          seen.push(...rows.map((row) => row.event_id));
+          inFlight--;
+        },
+      });
+      expect(result.complete).toBe(true);
+      expect(overlapped).toBe(false);
+      return seen.sort();
+    };
+    const serial = await ids(1);
+    expect(serial).toHaveLength(5 * 200);
+    expect(await ids(4)).toEqual(serial);
+  });
+
+  it('stops before listing the whole table when the caller has enough', async () => {
+    const f = await bulkyTable(5, 300, 64);
+    const table = await f.catalog.loadTable();
+    // Five candidate files over a four-file budget: a full scan fails loudly...
+    await expect(
+      countSnapshotRecords({
+        ...scope(table, f.store),
+        concurrency: 1,
+        limits: { maxFiles: 4 },
+        onRecords: () => {},
+      })
+    ).rejects.toBeInstanceOf(IcebergBudgetError);
+    // ...but a caller that stops on its first page never reaches the files past the budget.
+    const stopped = await countSnapshotRecords({
+      ...scope(table, f.store),
+      concurrency: 1,
+      limits: { maxFiles: 4 },
+      onRecords: () => false,
+    });
+    expect(stopped.complete).toBe(false);
+  });
+
   it('keeps the counting budgets within their own ceiling and fails loudly beyond it', async () => {
     const f = await bulkyTable(1, 30, 64);
     const table = await f.catalog.loadTable();
