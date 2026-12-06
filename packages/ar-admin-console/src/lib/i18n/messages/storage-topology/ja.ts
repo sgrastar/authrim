@@ -24,6 +24,10 @@ export const jaStorageTopology = {
 	'stor.token': 'R2 SQL 読み取りトークン',
 	'stor.token.bound': '配布済み',
 	'stor.token.missing': '未配布',
+	'stor.manifests': 'データ manifest 数 / 統合の閾値',
+	'stor.manifests.last': '最後の統合',
+	'stor.manifests.never': 'まだ統合されていません',
+	'stor.manifests.due': 'データ manifest が閾値を超えています。次回の保守で統合されます。',
 	'stor.warn.tokenMissing':
 		'r2_sql が選ばれていますが、R2 SQL 読み取りトークンがこのデプロイにありません。ログの読み取りはすべて失敗します。トークンを配布する（setup update）か、current に戻してください。',
 	'stor.warn.tokenMissingPick':

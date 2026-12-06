@@ -22,6 +22,11 @@ export const enStorageTopology: Record<keyof typeof jaStorageTopology, string> =
 	'stor.token': 'R2 SQL read token',
 	'stor.token.bound': 'Deployed',
 	'stor.token.missing': 'Not deployed',
+	'stor.manifests': 'Data manifests / rewrite threshold',
+	'stor.manifests.last': 'Last manifest rewrite',
+	'stor.manifests.never': 'Never',
+	'stor.manifests.due':
+		'There are more data manifests than the threshold. The next maintenance run folds them.',
 	'stor.warn.tokenMissing':
 		'r2_sql is selected, but this deployment has no R2 SQL read token, so every log read fails. Deploy the token (setup update) or switch back to current.',
 	'stor.warn.tokenMissingPick':

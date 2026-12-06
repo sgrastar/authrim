@@ -22,6 +22,11 @@ export const deStorageTopology: Record<keyof typeof jaStorageTopology, string> =
 	'stor.token': 'R2-SQL-Lesetoken',
 	'stor.token.bound': 'Bereitgestellt',
 	'stor.token.missing': 'Nicht bereitgestellt',
+	'stor.manifests': 'Daten-Manifeste / Schwelle zum Zusammenführen',
+	'stor.manifests.last': 'Letztes Zusammenführen der Manifeste',
+	'stor.manifests.never': 'Noch nie',
+	'stor.manifests.due':
+		'Es gibt mehr Daten-Manifeste als die Schwelle. Der nächste Wartungslauf führt sie zusammen.',
 	'stor.warn.tokenMissing':
 		'r2_sql ist gewählt, aber dieses Deployment hat kein R2-SQL-Lesetoken; jedes Lesen von Protokollen schlägt fehl. Stellen Sie das Token bereit (setup update) oder wechseln Sie zurück zu current.',
 	'stor.warn.tokenMissingPick':

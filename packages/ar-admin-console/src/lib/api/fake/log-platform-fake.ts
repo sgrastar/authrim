@@ -31,7 +31,9 @@ export type LogPlatformScenario =
 	/** r2_sql is selected but the deployment has no token: every log read fails. */
 	| 'r2-sql-no-token'
 	/** current is selected and the token is deployed: r2_sql can be chosen. */
-	| 'token-ready';
+	| 'token-ready'
+	/** The hot table lists more data manifests than the threshold and was never folded. */
+	| 'manifests-due';
 
 export interface FakeLogPlatformOptions {
 	scenario?: LogPlatformScenario;
@@ -81,6 +83,11 @@ function base(): LogPlatformStatus {
 			table: structuredClone(healthyTable),
 			table_size_hint: { max_files: 128, data_files_over_limit: false },
 			query_engine: { selected: 'current', source: 'default', r2_sql_token_bound: false },
+			hot_manifests: {
+				data_manifests: 9,
+				rewrite_threshold: 16,
+				last_rewrite_at: LOG_PLATFORM_NOW - 3 * HOUR
+			},
 			read_probe: {
 				ok: true,
 				reason: null,
@@ -172,6 +179,7 @@ export function sampleLogPlatformStatus(
 				table: null,
 				table_size_hint: null,
 				query_engine: { selected: 'current', source: 'default', r2_sql_token_bound: false },
+				hot_manifests: null,
 				read_probe: {
 					ok: false,
 					reason: 'log_iceberg_configuration_required',
@@ -193,6 +201,7 @@ export function sampleLogPlatformStatus(
 			status.archive.reachability_error = 'iceberg_catalog_http_503';
 			status.archive.table = null;
 			status.archive.table_size_hint = null;
+			status.archive.hot_manifests = null;
 			status.archive.read_probe = {
 				ok: false,
 				reason: 'archive_catalog_unavailable',
@@ -214,6 +223,7 @@ export function sampleLogPlatformStatus(
 		case 'scheduled':
 			status.archive.mode = 'scheduled';
 			status.archive.export_interval_minutes = 15;
+			status.archive.hot_manifests = null;
 			status.archive.read_probe.coverage = {
 				consistency: 'snapshot',
 				pending_deliveries: 0,
@@ -275,8 +285,16 @@ export function sampleLogPlatformStatus(
 				r2_sql_token_bound: true
 			};
 			return status;
+		case 'manifests-due':
+			status.archive.hot_manifests = {
+				data_manifests: 34,
+				rewrite_threshold: 16,
+				last_rewrite_at: null
+			};
+			return status;
 		case 'tenant':
 			status.archive.table = null;
+			status.archive.hot_manifests = null;
 			status.archive.table_size_hint = null;
 			status.archive.query_engine = null;
 			status.delivery.recent = { prepared: 0, published: 212, aborted: 0, ingested: 212 };

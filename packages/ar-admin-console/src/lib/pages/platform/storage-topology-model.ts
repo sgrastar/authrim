@@ -26,3 +26,9 @@ export function storageWarnings(archive: LogPlatformArchive): StorageWarning[] {
 	}
 	return !engine.r2_sql_token_bound && honoursR2Sql(archive) ? ['token_missing_pick'] : [];
 }
+
+/** The hot table lists more data manifests than the threshold: the next maintenance run folds them. */
+export function hotManifestsDue(archive: Pick<LogPlatformArchive, 'hot_manifests'>): boolean {
+	const hot = archive.hot_manifests;
+	return !!hot && hot.data_manifests > hot.rewrite_threshold;
+}
