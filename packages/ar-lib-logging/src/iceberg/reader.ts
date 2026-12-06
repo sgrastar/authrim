@@ -1085,25 +1085,35 @@ export async function readSnapshotNewestFirst(
   // work shares one small allowance per request; the first timeout (or running dry) switches the
   // optimisation off for the rest of the request.
   // Dictionary checks have a lane of their own so a slow one never switches the summaries off.
-  const summaryLane = { left: FILE_SUMMARY_TOTAL_MS, used: 0 };
-  const dictionaryLane = { left: DICTIONARY_TOTAL_MS, used: 0 };
+  // `active`/`mark` make the lanes count real time: waits that overlap (a batch runs its files in
+  // parallel) are charged once, not once per file.
+  const summaryLane = { left: FILE_SUMMARY_TOTAL_MS, used: 0, active: 0, mark: 0 };
+  const dictionaryLane = { left: DICTIONARY_TOTAL_MS, used: 0, active: 0, mark: 0 };
   let extended = 0;
   const cacheStep = async <T>(
     work: () => Promise<T>,
     lane = summaryLane
   ): Promise<T | undefined> => {
-    if (lane.left <= 0) return undefined;
-    const started = Date.now();
-    const result = await withinMs(lane.left, work());
-    const spent = Date.now() - started;
+    const began = Date.now();
+    // Time the waits already in flight have used but not yet been charged for.
+    const allowance = lane.left - (lane.active > 0 ? began - lane.mark : 0);
+    if (allowance <= 0) return undefined;
+    if (lane.active === 0) lane.mark = began;
+    lane.active++;
+    const result = await withinMs(allowance, work());
+    lane.active--;
+    const now = Date.now();
+    // Whoever finishes first is charged the time since the last charge; the rest of an overlap
+    // is already paid for.
+    const spent = Math.max(0, now - lane.mark);
+    lane.mark = now;
     // The read's own clock does not run while it waits on the optional work.
-    // Parallel waits overlap in real time, so the total extension never exceeds the allowances.
     const grant = Math.min(spent, FILE_SUMMARY_TOTAL_MS + DICTIONARY_TOTAL_MS - extended);
     extended += grant;
     resolver.extendDeadline(grant);
     lane.left -= spent;
     // Reported separately from `left`: a timeout zeroes `left` but must not erase earlier waits.
-    lane.used += result === undefined ? Math.max(spent, lane.left + spent) : spent;
+    lane.used += result === undefined ? Math.max(spent, allowance) : spent;
     if (result === undefined) lane.left = 0;
     return result;
   };
