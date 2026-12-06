@@ -92,14 +92,17 @@ async function auditLogStats(
   if (!hotQuery.supported || !hotQuery.context) return { hotQueryStatus: hotQuery.status, ...none };
   const fromMs = Date.now() - 30 * 24 * 60 * 60 * 1000;
   try {
-    const endUser = await countLogRows({
-      env,
-      tenantId,
-      dataset: hotQuery.context.mode === 'legacy' ? 'core.audit_log' : 'core.event_log',
-      fromMs,
-    });
-    // Admin operations are recorded in the admin audit log.
-    const admin = await countLogRows({ env, tenantId, dataset: 'admin.admin_audit_log', fromMs });
+    // The two logs are counted at once (each is an archive scan of its own). Admin operations are
+    // recorded in the admin audit log.
+    const [endUser, admin] = await Promise.all([
+      countLogRows({
+        env,
+        tenantId,
+        dataset: hotQuery.context.mode === 'legacy' ? 'core.audit_log' : 'core.event_log',
+        fromMs,
+      }),
+      countLogRows({ env, tenantId, dataset: 'admin.admin_audit_log', fromMs }),
+    ]);
     return {
       hotQueryStatus: 'supported' as const,
       total: null,
