@@ -29,6 +29,7 @@ import {
   defaultCatalog,
   resolveColdArchiveConfig,
 } from './log-archive-cold-compaction';
+import { openColdArchive } from './log-archive-cold-open';
 import {
   ColdBatchJournal,
   ColdDayMarkers,
@@ -110,31 +111,11 @@ export async function runColdArchiveTransfer(
   assertLogIcebergWatermarkLineage(hotTable, watermark);
   const hotStore = createLogIcebergObjectStore(env, hotTable);
 
-  // Cold table: pinned before anything is read or written, and on every reload.
-  const coldBase = defaultCatalog(coldConfig, env.LOG_ARCHIVE_COLD_CATALOG_WRITE_TOKEN!);
-  const coldLoaded = await coldBase.loadTable();
-  const coldMetadata = inspectLogArchiveColdTable(coldLoaded.metadata);
-  await assertPinned(coldConfig, coldMetadata, undefined);
-  const location = coldMetadata.location;
-  const coldCatalog: IcebergCatalogPort = {
-    loadTable: async () => {
-      const table = await coldBase.loadTable();
-      await assertPinned(coldConfig, inspectLogArchiveColdTable(table.metadata), location);
-      return table;
-    },
-    commit: (...args: Parameters<IcebergCatalogPort['commit']>) => coldBase.commit(...args),
-  };
-  const coldStore = new R2IcebergObjectStore(env.LOG_ARCHIVE_COLD!, location);
-  // An empty table touches no object, so a binding that points at the wrong bucket would go
-  // unnoticed and rows would be written there: the catalog's current metadata file must be
-  // readable through the binding before anything is written.
-  try {
-    await coldStore.size(coldLoaded.metadataLocation);
-  } catch (error) {
-    if (error instanceof Error && error.message === 'Iceberg object missing')
-      throw new Error('log_archive_cold_bucket_binding_mismatch');
-    throw error;
-  }
+  const {
+    catalog: coldCatalog,
+    store: coldStore,
+    location,
+  } = await openColdArchive(env, coldConfig);
 
   const journal = new ColdBatchJournal(admin, coldConfig.tableUuid, options.assertLease, now);
   const markers = new ColdDayMarkers(

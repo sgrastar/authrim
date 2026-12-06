@@ -2,6 +2,7 @@ import { LOG_ICEBERG_PII_SUBJECT_ID } from './log-iceberg-erasure-filter';
 import { retireLogIcebergRetryObject } from './log-iceberg-retry-marker';
 import { createLogIcebergPhysicalErasurePort } from './log-iceberg-physical-erasure';
 import { LOG_ICEBERG_DB_NOW, LogIcebergTableLease } from './log-iceberg-lease';
+import { ensureColdErasureSweep } from './log-archive-cold-sweeps';
 import { listCapturingTenantBackupTenantKeys } from './tenant-portability/r2-generation-retention';
 import type { DatabaseAdapter } from '../db/adapter';
 import { ensureDatabaseAdapter } from '../db';
@@ -72,6 +73,18 @@ export interface LogIcebergSubjectErasurePorts {
   store: (table: IcebergLoadedTable) => IcebergObjectStore;
   retryObjects?: Pick<R2Bucket, 'head' | 'put'>;
   physicalErasure?: LogIcebergPhysicalErasurePort;
+  /**
+   * Set when the environment has a cold archive: the erasure is not complete until the subject is
+   * also gone from the cold table. Absent when there is no cold archive.
+   */
+  coldSweep?: {
+    ensure(input: {
+      erasureId: string;
+      tenantKey: string;
+      sourceDataset: string;
+      subjectId: string;
+    }): Promise<{ complete: boolean }>;
+  };
   capturingTenantKeys?: () => Promise<Set<string>>;
 }
 interface ErasureRow {
@@ -362,6 +375,20 @@ export async function eraseLogIcebergSubjectPage(
       )
     )
       return result();
+    // The cold copy of the subject is removed by the cold archive's own maintenance task. The
+    // obligation is recorded here (idempotent) and read back; the job stays open until it is done.
+    if (
+      ports.coldSweep &&
+      !(
+        await ports.coldSweep.ensure({
+          erasureId: id,
+          tenantKey: input.tenantKey,
+          sourceDataset: input.sourceDataset,
+          subjectId: input.subjectId,
+        })
+      ).complete
+    )
+      return result();
     await ports.admin.execute(
       `UPDATE log_iceberg_subject_erasures SET state='completed',snapshot_id=?,scan_cursor_json=NULL,updated_at=${LOG_ICEBERG_DB_NOW} WHERE id=? AND ${lease.predicate}`,
       [String(table.metadata['current-snapshot-id'] ?? ''), id, ...lease.params]
@@ -374,7 +401,7 @@ export async function eraseLogIcebergSubjectPage(
 }
 
 export async function eraseLogIcebergSubject(
-  env: LogIcebergCatalogEnv,
+  env: LogIcebergCatalogEnv & { AUTHRIM_LOG_ARCHIVE_COLD_TABLE_UUID?: string },
   input: LogIcebergSubjectErasureInput
 ): Promise<{ complete: boolean; removed: number }> {
   validate(input);
@@ -399,6 +426,17 @@ export async function eraseLogIcebergSubject(
           },
           store: (table) => createLogIcebergObjectStore(env, table),
           retryObjects: env.LOG_ARCHIVE,
+          ...(env.AUTHRIM_LOG_ARCHIVE_COLD_TABLE_UUID
+            ? {
+                coldSweep: {
+                  ensure: (value) =>
+                    ensureColdErasureSweep(admin, {
+                      ...value,
+                      coldTableUuid: env.AUTHRIM_LOG_ARCHIVE_COLD_TABLE_UUID!,
+                    }),
+                },
+              }
+            : {}),
           physicalErasure: {
             step: (value, assertFence) =>
               createLogIcebergPhysicalErasurePort(env, config).step(value, assertFence),
