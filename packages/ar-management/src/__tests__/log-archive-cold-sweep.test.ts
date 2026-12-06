@@ -319,7 +319,7 @@ describe('sweepColdArchive: erasure', () => {
       }),
     ];
     const { rewriter, rewrites, ruleKinds } = fakeRewriter(files);
-    await run(s, rewriter, 2_000);
+    expect(await run(s, rewriter, 2_000)).toMatchObject({ tenantPurgesOpen: 1 });
     expect(rewrites.map((r) => r.paths)).toEqual([['mine']]);
     expect(ruleKinds).toEqual(['tenant']);
     expect(sweepStates(s.db)[0].state).toBe('completed');
@@ -327,6 +327,7 @@ describe('sweepColdArchive: erasure', () => {
       await ensureColdTenantPurge(s.admin, { coldTableUuid: COLD, tenantKey: TENANT_KEY })
     ).toEqual({ complete: false });
     markReclaimed(s.db);
+    expect(await run(s, rewriter, 3_000)).toMatchObject({ tenantPurgesOpen: 0 });
     expect(
       await ensureColdTenantPurge(s.admin, { coldTableUuid: COLD, tenantKey: TENANT_KEY })
     ).toEqual({ complete: true });

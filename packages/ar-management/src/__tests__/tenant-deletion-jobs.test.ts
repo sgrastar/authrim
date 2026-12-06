@@ -13,6 +13,7 @@ const {
   mockPublishTenantRuntimeRegistryRouteState,
   mockPurgeTenantAuthoritativeShards,
   mockPurgeTenantHomedAdmins,
+  mockRegisterColdTenantPurge,
   mockCreateAdminPurgeAuditWriter,
 } = vi.hoisted(() => {
   const tx = {
@@ -49,6 +50,7 @@ const {
     mockPublishTenantRuntimeRegistryRouteState: vi.fn(),
     mockPurgeTenantAuthoritativeShards: vi.fn(),
     mockPurgeTenantHomedAdmins: vi.fn(),
+    mockRegisterColdTenantPurge: vi.fn(),
     mockCreateAdminPurgeAuditWriter: vi.fn(),
   };
 });
@@ -77,6 +79,10 @@ vi.mock('../tenant-deletion-authoritative-purge', () => ({
 vi.mock('../tenant-deletion-admin-accounts', () => ({
   purgeTenantHomedAdmins: mockPurgeTenantHomedAdmins,
   createTenantAdminPurgeAuditWriter: mockCreateAdminPurgeAuditWriter,
+}));
+
+vi.mock('../log-archive-cold-tenant-purge', () => ({
+  registerColdTenantPurge: mockRegisterColdTenantPurge,
 }));
 
 import { processPendingTenantDeletionJobs } from '../tenant-deletion-jobs';
@@ -191,6 +197,11 @@ describe('tenant deletion jobs', () => {
     mockPurgeTenantAuthoritativeShards.mockResolvedValue(undefined);
     mockPurgeTenantHomedAdmins.mockReset();
     mockPurgeTenantHomedAdmins.mockResolvedValue({ removed: 0, kept: [] });
+    mockRegisterColdTenantPurge.mockReset();
+    mockRegisterColdTenantPurge.mockResolvedValue({
+      status: 'skipped',
+      reason: 'cold_not_configured',
+    });
     mockCreateAdminPurgeAuditWriter.mockReset();
     mockCreateAdminPurgeAuditWriter.mockReturnValue(vi.fn());
     mockGetTenantDeletionInventory.mockReset();
@@ -902,6 +913,54 @@ describe('tenant deletion jobs', () => {
       }))
       .find(({ call }) => isDeletedLifecycleWrite(call))?.order;
     expect(deletedOrder).toBeGreaterThan(purgeOrder);
+  });
+
+  it('asks the cold log archive to drop the tenant right after it is marked deleted, and does not wait for it', async () => {
+    mockAdapter.query.mockResolvedValue([
+      {
+        id: 'job-purge',
+        tenant_id: 'operator-tenant',
+        created_at: 1_700_000_000,
+        config: JSON.stringify({ tenant_id: 'target-tenant', skip_backup: true }),
+      },
+    ]);
+    mockRegisterColdTenantPurge.mockResolvedValue({ status: 'registered' });
+
+    await processPendingTenantDeletionJobs(controlEnvironment(), logger);
+
+    expect(mockRegisterColdTenantPurge).toHaveBeenCalledTimes(1);
+    expect(mockRegisterColdTenantPurge).toHaveBeenCalledWith(expect.anything(), 'target-tenant');
+    const deletedOrder = mockControlAdapter.execute.mock.calls
+      .map((call, index) => ({
+        call,
+        order: mockControlAdapter.execute.mock.invocationCallOrder[index],
+      }))
+      .find(({ call }) => isDeletedLifecycleWrite(call))?.order;
+    expect(mockRegisterColdTenantPurge.mock.invocationCallOrder[0]).toBeGreaterThan(deletedOrder!);
+    // The job completes at once: registration is all it waits for.
+    expect(logger.info).toHaveBeenCalledWith(
+      'Tenant deletion job completed',
+      expect.objectContaining({ cold_log_purge: 'registered' })
+    );
+  });
+
+  it('retries the job, without a second completion, when the cold registration fails', async () => {
+    mockAdapter.query.mockResolvedValue([
+      {
+        id: 'job-purge',
+        tenant_id: 'operator-tenant',
+        created_at: 1_700_000_000,
+        config: JSON.stringify({ tenant_id: 'target-tenant', skip_backup: true }),
+      },
+    ]);
+    mockRegisterColdTenantPurge.mockRejectedValue(new Error('cold_registration_failed'));
+
+    await processPendingTenantDeletionJobs(controlEnvironment(), logger);
+
+    expect(logger.info).not.toHaveBeenCalledWith(
+      'Tenant deletion job completed',
+      expect.anything()
+    );
   });
 
   it('removes them on the finalized-resume branch as well', async () => {
