@@ -5,6 +5,7 @@
  * code registry. No Basin Catalog maintenance API is called (Workers hold no account API token),
  * so compaction is inferred from the table's own snapshots.
  */
+import { ColdDayMarkers } from './log-archive-cold-transfer-store';
 import {
   LOG_ICEBERG_INTENT_ORPHAN_AFTER_MS,
   logIcebergAbandonedIntentSql,
@@ -100,6 +101,17 @@ export interface LogPlatformArchiveStatus {
     data_manifests: number;
     rewrite_threshold: number;
     last_rewrite_at: number | null;
+  } | null;
+  /**
+   * Platform callers only, when a cold archive is configured: whether the hot -> cold transfer is
+   * switched on and how far it has got (days the cold table holds completely). Null otherwise or
+   * when the markers cannot be read. Nothing reads the cold table yet.
+   */
+  cold_transfer: {
+    enabled: boolean;
+    complete_days: number;
+    rows: number;
+    newest_complete_day: number | null;
   } | null;
   /** Outcome of the 24-hour admin audit read through the ordinary read path. */
   read_probe: {
@@ -205,7 +217,11 @@ export interface LogPlatformReadProbe {
 }
 
 export interface BuildLogPlatformStatusInput {
-  env: LogIcebergSettingsEnv & LogIcebergCatalogEnv;
+  env: LogIcebergSettingsEnv &
+    LogIcebergCatalogEnv & {
+      AUTHRIM_LOG_ARCHIVE_COLD_TABLE_UUID?: string;
+      AUTHRIM_LOG_ARCHIVE_COLD_TRANSFER?: string;
+    };
   adapter: DatabaseAdapter;
   /** Injected in tests; reads the manifest list through the archive bucket binding by default. */
   hotManifestStatus?: (
@@ -365,6 +381,29 @@ async function describeHotManifests(
   }
 }
 
+async function describeColdTransfer(
+  input: BuildLogPlatformStatusInput,
+  config: LogIcebergConfig
+): Promise<LogPlatformArchiveStatus['cold_transfer']> {
+  const coldTableUuid = input.env.AUTHRIM_LOG_ARCHIVE_COLD_TABLE_UUID;
+  if (!coldTableUuid || !config.tableUuid) return null;
+  try {
+    const summary = await new ColdDayMarkers(input.adapter, {
+      hotTableUuid: config.tableUuid,
+      coldTableUuid,
+    }).summary();
+    return {
+      enabled: input.env.AUTHRIM_LOG_ARCHIVE_COLD_TRANSFER === 'on',
+      complete_days: summary.completeDays,
+      rows: summary.rows,
+      newest_complete_day: summary.newestCompleteDay,
+    };
+  } catch {
+    // The view must not fail because the markers table is not there yet (database not migrated).
+    return null;
+  }
+}
+
 async function describeArchive(
   input: BuildLogPlatformStatusInput
 ): Promise<{ archive: LogPlatformArchiveStatus; config: LogIcebergConfig | null }> {
@@ -382,6 +421,7 @@ async function describeArchive(
     table_size_hint: null,
     query_engine: null,
     hot_manifests: null,
+    cold_transfer: null,
     read_probe: input.readProbe,
   };
   // The engine and the token do not depend on the archive being configured.
@@ -421,6 +461,7 @@ async function describeArchive(
       };
       if (config.mode === 'pipeline')
         archive.hot_manifests = await describeHotManifests(input, table);
+      archive.cold_transfer = await describeColdTransfer(input, config);
     }
   } catch (error) {
     archive.reachability_error = errorCode(error);

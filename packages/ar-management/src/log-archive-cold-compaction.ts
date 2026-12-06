@@ -201,7 +201,7 @@ export async function runColdArchiveCompaction(
   return summary(plan?.sets.length ?? 0);
 }
 
-function defaultCatalog(config: ColdArchiveConfig, token: string): IcebergRestCatalog {
+export function defaultCatalog(config: ColdArchiveConfig, token: string): IcebergRestCatalog {
   return new IcebergRestCatalog({
     uri: config.catalogUri,
     warehouse: config.warehouse,
@@ -213,7 +213,7 @@ function defaultCatalog(config: ColdArchiveConfig, token: string): IcebergRestCa
   });
 }
 
-async function assertPinned(
+export async function assertPinned(
   config: ColdArchiveConfig,
   metadata: { 'table-uuid': string; location: string },
   location: string | undefined

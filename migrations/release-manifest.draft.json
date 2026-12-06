@@ -254,6 +254,10 @@
             {
               "path": "031_tenant_service_flow_presets.sql",
               "checksum": "6d2b9eb81b4f35a664936725c6f2f0997345c0d9d20d06ae4a3b1078ea428c01"
+            },
+            {
+              "path": "032_log_archive_cold_transfer.sql",
+              "checksum": "285e47dd5e1af337873307f80751c0a5e522480226d1bc0da62c4c5083de59dc"
             }
           ]
         },
@@ -665,6 +669,10 @@
         {
           "path": "031_tenant_service_flow_presets.sql",
           "checksum": "6d2b9eb81b4f35a664936725c6f2f0997345c0d9d20d06ae4a3b1078ea428c01"
+        },
+        {
+          "path": "032_log_archive_cold_transfer.sql",
+          "checksum": "285e47dd5e1af337873307f80751c0a5e522480226d1bc0da62c4c5083de59dc"
         }
       ]
     },

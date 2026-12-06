@@ -256,6 +256,44 @@ describe('buildLogPlatformStatus', () => {
     expect(broken.archive.reachable).toBe(true);
   });
 
+  it('reports the cold transfer progress to a platform caller only, when a cold table is configured', async () => {
+    const env = {
+      ...pipelineEnv,
+      AUTHRIM_LOG_ARCHIVE_COLD_TABLE_UUID: 'cold-uuid',
+      AUTHRIM_LOG_ARCHIVE_COLD_TRANSFER: 'on',
+    };
+    const adapter = fakeAdapter({
+      log_archive_cold_day_markers: { days: 3, rows: 120, newest: NOW - 86_400_000 * 3 },
+    });
+    const platform = await buildLogPlatformStatus(
+      input({ env, adapter, platform: true, tenantId: null })
+    );
+    expect(platform.archive.cold_transfer).toEqual({
+      enabled: true,
+      complete_days: 3,
+      rows: 120,
+      newest_complete_day: NOW - 86_400_000 * 3,
+    });
+    expect(
+      (await buildLogPlatformStatus(input({ env, adapter }))).archive.cold_transfer
+    ).toBeNull();
+    // No cold table configured: nothing to report.
+    const plain = await buildLogPlatformStatus(input({ adapter, platform: true, tenantId: null }));
+    expect(plain.archive.cold_transfer).toBeNull();
+    // The markers table not being there yet (database not migrated) must not fail the view.
+    const broken = {
+      ...adapter,
+      queryOne: async (sql: string, ...rest: unknown[]) => {
+        if (sql.includes('log_archive_cold_day_markers')) throw new Error('no such table');
+        return (adapter.queryOne as (...args: unknown[]) => unknown)(sql, ...rest);
+      },
+    } as unknown as typeof adapter;
+    const status = await buildLogPlatformStatus(
+      input({ env, adapter: broken, platform: true, tenantId: null })
+    );
+    expect(status.archive.cold_transfer).toBeNull();
+  });
+
   it('has no hot manifest count in the scheduled mode', async () => {
     const status = await buildLogPlatformStatus(
       input({

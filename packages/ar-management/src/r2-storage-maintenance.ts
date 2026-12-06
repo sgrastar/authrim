@@ -13,6 +13,7 @@ import {
 } from '@authrim/ar-lib-core';
 import { cleanupOrphanedUserImportUploads } from './user-import-jobs';
 import { coldArchiveTouched, runColdArchiveCompaction } from './log-archive-cold-compaction';
+import { coldTransferSkipReason, runColdArchiveTransfer } from './log-archive-cold-transfer';
 import {
   hotManifestRewriteSkipReason,
   runHotArchiveManifestRewrite,
@@ -102,6 +103,7 @@ const TASKS = [
   { id: 'logging_storage_maintenance', name: 'Logging storage maintenance' },
   { id: 'log_archive_cold_compaction', name: 'Cold log archive compaction' },
   { id: 'log_archive_hot_manifest_rewrite', name: 'Hot log archive manifest rewrite' },
+  { id: 'log_archive_cold_transfer', name: 'Hot to cold log archive transfer' },
   { id: 'object_artifact_cleanup', name: 'Object artifact cleanup' },
   { id: 'audit_retention', name: 'Log retention and delivery' },
   { id: 'check_api_audit_retention', name: 'Check API audit retention' },
@@ -294,6 +296,12 @@ function taskAvailability(env: Env, id: TaskId): { enabled: boolean; reason: str
     const skipped = hotManifestRewriteSkipReason(env);
     return skipped
       ? { enabled: false, reason: `Hot log archive manifest rewrite does not apply (${skipped})` }
+      : { enabled: true, reason: null };
+  }
+  if (id === 'log_archive_cold_transfer') {
+    const skipped = coldTransferSkipReason(env);
+    return skipped
+      ? { enabled: false, reason: `Hot to cold log archive transfer does not apply (${skipped})` }
       : { enabled: true, reason: null };
   }
   if (id === 'object_artifact_cleanup') {
@@ -888,6 +896,14 @@ export async function processR2StorageMaintenance(env: Env, log: MaintenanceLogg
       env,
       'log_archive_hot_manifest_rewrite',
       ({ assertLease }) => runHotArchiveManifestRewrite(env, { assertLease }),
+      log
+    );
+  // Off unless the deployment opts in; compaction above runs first so the cold table is tidy.
+  if (!coldTransferSkipReason(env))
+    await runTrackedMaintenanceTask(
+      env,
+      'log_archive_cold_transfer',
+      ({ assertLease }) => runColdArchiveTransfer(env, { assertLease }),
       log
     );
 }
