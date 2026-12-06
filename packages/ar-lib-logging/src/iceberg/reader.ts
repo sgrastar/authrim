@@ -983,12 +983,14 @@ export interface SnapshotCountResult {
   complete: boolean;
 }
 /**
- * Visits the scoped rows of one snapshot without keeping any: a counting read. Rows arrive in
- * file order, a page (at most 128 rows) at a time, with only the identity, time, expiry, subject
- * and payload HMAC columns read; the other fields carry placeholders and the detail stays
- * unread. Expired rows ARE delivered (the caller decides on expiry as it merges), and a row that
- * is present twice (a restore) is delivered twice. `onRecords` may return false to stop early.
- * Budgets are `LOG_ARCHIVE_COUNT_LIMITS`; exhaustion throws, never a short count.
+ * Visits the scoped rows of one snapshot without keeping any: a counting read. The candidate data
+ * files are located as they are needed and read `concurrency` at a time (as `readSnapshotRecords` does), a
+ * page (at most 128 rows) at a time, with only the identity, time, expiry, subject and payload
+ * HMAC columns read; the other fields carry placeholders and the detail stays unread. Pages reach
+ * `onRecords` one at a time (never two calls at once) but in no fixed file order. Expired rows ARE
+ * delivered (the caller decides on expiry as it merges), and a row that is present twice (a
+ * restore) is delivered twice. `onRecords` may return false to stop early. Budgets are
+ * `LOG_ARCHIVE_COUNT_LIMITS`; exhaustion throws, never a short count.
  */
 export async function countSnapshotRecords(
   options: SnapshotReadOptions & {
@@ -997,35 +999,119 @@ export async function countSnapshotRecords(
 ): Promise<SnapshotCountResult> {
   const limits = validateRead(options, COUNT_LIMITS);
   const resolver = newResolver(options, limits, COUNT_RETAINED_BYTES);
-  let cursor: SnapshotScanCursor | undefined;
-  // Pages are small; the deadline and the row budget bound the scan, this only bounds a loop.
-  for (let page = 0; page < 100_000; page++) {
-    const batch: LogArchiveRecord[] = [];
-    const result = await readPage({
-      ...options,
-      limits,
-      pageSize: Math.min(128, limits.maxRows),
-      cursor,
-      resolver,
-      planRows: true,
-      countOnly: true,
-      visitRow: (row) => {
-        batch.push(row);
-      },
+  const concurrency = normalizeArchiveReadConcurrency(options.concurrency);
+  const pageSize = Math.min(128, limits.maxRows);
+  const count = {
+    ...options,
+    limits,
+    pageSize,
+    resolver,
+    planRows: true,
+    countOnly: true,
+  } as const;
+  // Data files are located one at a time, as a worker asks for the next (manifests only; no data
+  // file is opened), so a scan the caller stops early never lists the rest of the table.
+  let start: ManifestScanPosition = { manifest: 0, entry: 0, row: 0 };
+  let identity: Omit<SnapshotCountResult, 'complete'> | undefined;
+  let exhausted = false;
+  let locateCalls = 0;
+  let locatedFiles = 0;
+  let failed = false;
+  let stopped = false;
+  let locating: Promise<unknown> = Promise.resolve();
+  const nextFile = (): Promise<ManifestScanPosition | undefined> => {
+    const found = locating.then(async () => {
+      while (!exhausted && !stopped && !failed) {
+        if (++locateCalls > COUNT_LOCATE_CALLS)
+          throw new IcebergBudgetError('Archive counting scan locate budget exceeded');
+        const located = await readPage({
+          ...count,
+          startPosition: start,
+          locateOnly: true,
+          manifestLookahead: concurrency,
+          visitRow: () => {},
+        });
+        identity = {
+          tableUuid: located.tableUuid,
+          snapshotId: located.snapshotId,
+          sequenceNumber: located.sequenceNumber,
+        };
+        if (located.located) {
+          if (++locatedFiles > limits.maxFiles)
+            throw new IcebergBudgetError('Archive file read budget exceeded');
+          start = { manifest: located.located.manifest, entry: located.located.entry + 1, row: 0 };
+          return located.located;
+        }
+        if (located.nextCursor) start = located.nextCursor.position;
+        else exhausted = true;
+      }
+      return undefined;
     });
-    const identity = {
-      tableUuid: result.tableUuid,
-      snapshotId: result.snapshotId,
-      sequenceNumber: result.sequenceNumber,
-    };
-    if (batch.length && (await options.onRecords(batch)) === false)
-      return { ...identity, complete: false };
-    if (result.complete) return { ...identity, complete: true };
-    if (!result.nextCursor) throw new Error('Archive counting scan lost its position');
-    cursor = result.nextCursor;
-  }
-  throw new IcebergBudgetError('Archive counting scan page budget exceeded');
+    // The next request waits for this one, whatever its outcome.
+    locating = found.catch(() => undefined);
+    return found;
+  };
+  // Files are read `concurrency` at a time. Deliveries are chained, so `onRecords` never runs twice
+  // at once, and a worker waits for its own page to be taken before it reads the next one.
+  let pagesStarted = 0;
+  let delivery: Promise<void> = Promise.resolve();
+  const deliver = (batch: LogArchiveRecord[]): Promise<void> => {
+    delivery = delivery.then(async () => {
+      if (stopped || failed) return;
+      if ((await options.onRecords(batch)) === false) stopped = true;
+    });
+    return delivery;
+  };
+  const worker = async () => {
+    try {
+      while (!failed && !stopped) {
+        const home = await nextFile();
+        if (!home) return;
+        let cursor: SnapshotScanCursor | undefined;
+        let startPosition: ManifestScanPosition | undefined = home;
+        for (;;) {
+          if (failed || stopped) return;
+          // Pages are small; the deadline and the row budget bound the scan, this bounds a loop.
+          if (++pagesStarted > COUNT_PAGE_LIMIT)
+            throw new IcebergBudgetError('Archive counting scan page budget exceeded');
+          const batch: LogArchiveRecord[] = [];
+          const result = await readPage({
+            ...count,
+            cursor,
+            startPosition,
+            onlyEntry: { manifest: home.manifest, entry: home.entry },
+            visitRow: (row) => {
+              batch.push(row);
+            },
+          });
+          startPosition = undefined;
+          if (batch.length) await deliver(batch);
+          const moved =
+            result.complete ||
+            !result.nextCursor ||
+            result.nextCursor.position.manifest !== home.manifest ||
+            result.nextCursor.position.entry !== home.entry;
+          if (moved) break;
+          cursor = result.nextCursor;
+        }
+      }
+    } catch (error) {
+      // Once the caller has what it needs, a read still in flight is not needed: its failure (a
+      // deadline, a budget) does not undo the count already delivered.
+      if (stopped) return;
+      failed = true;
+      throw error;
+    }
+  };
+  await Promise.all(Array.from({ length: concurrency }, () => worker()));
+  await delivery;
+  if (!identity) throw new Error('Archive read identity unavailable');
+  return { ...identity, complete: !stopped };
 }
+/** Manifest steps the counting scan may take to locate its files. */
+const COUNT_LOCATE_CALLS = 1024;
+/** Pages the counting scan may read in all. */
+const COUNT_PAGE_LIMIT = 100_000;
 
 export interface NewestFirstReadOptions extends Omit<
   SnapshotReadOptions,
