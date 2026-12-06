@@ -58,3 +58,56 @@ export async function ensureColdErasureSweep(
   // snapshots held.
   return { complete: row.state === 'completed' && row.reclaimed_snapshot_id !== null };
 }
+
+/**
+ * `source_dataset` of an erasure-kind sweep row that removes a whole tenant (no real dataset has this
+ * name). The row keeps every rule of an erasure sweep: complete only when swept and reclaimed.
+ */
+export const COLD_TENANT_PURGE_DATASET = '*tenant*';
+
+/**
+ * Idempotently records that a deleted tenant's rows must leave the cold table. The row's `denied_at`
+ * is the admin database clock (ms) at the first registration: a pass counts only if the run that
+ * began it started after that. A second call for the same tenant changes nothing.
+ */
+export async function ensureColdTenantPurge(
+  admin: DatabaseAdapter,
+  input: { coldTableUuid: string; tenantKey: string }
+): Promise<{ complete: boolean }> {
+  if (!/^[0-9a-f-]{36}$/u.test(input.coldTableUuid)) throw new Error('cold_table_uuid_invalid');
+  if (!/^t_[A-Za-z0-9_-]{1,64}$/u.test(input.tenantKey)) throw new Error('cold_tenant_key_invalid');
+  const id = await logIcebergDigest(
+    JSON.stringify(['cold-tenant-purge', input.coldTableUuid, input.tenantKey])
+  );
+  const now = "CAST(strftime('%s','now') AS INTEGER)*1000";
+  await admin.execute(
+    `INSERT INTO log_archive_cold_sweeps
+       (id,cold_table_uuid,kind,erasure_id,tenant_key,source_dataset,subject_id,denied_at,state,created_at,updated_at)
+     VALUES (?,?,'erasure',?,?,?,'',${now},'pending',${now},${now})
+     ON CONFLICT(id) DO NOTHING`,
+    [
+      id,
+      input.coldTableUuid,
+      `tenant-purge:${input.tenantKey}`,
+      input.tenantKey,
+      COLD_TENANT_PURGE_DATASET,
+    ]
+  );
+  const row = await admin.queryOne<{
+    state: string;
+    tenant_key: string;
+    source_dataset: string;
+    reclaimed_snapshot_id: string | null;
+  }>(
+    'SELECT state,tenant_key,source_dataset,reclaimed_snapshot_id FROM log_archive_cold_sweeps WHERE id=?',
+    [id],
+    { consistencyClass: 'primary_required' }
+  );
+  if (
+    !row ||
+    row.tenant_key !== input.tenantKey ||
+    row.source_dataset !== COLD_TENANT_PURGE_DATASET
+  )
+    throw new Error('log_archive_cold_sweep_identity_changed');
+  return { complete: row.state === 'completed' && row.reclaimed_snapshot_id !== null };
+}

@@ -110,6 +110,10 @@ describe('coldRowDropped', () => {
     expect(coldRowDropped(subject, { ...base, subject_id: 'x' })).toBe(false);
     expect(coldRowDropped(subject, { ...base, tenant_key: 'u' })).toBe(false);
     expect(coldRowDropped(subject, { ...base, source_dataset: 'core.event_log' })).toBe(false);
+    const tenant = { kind: 'tenant', tenantKey: 't' } as const;
+    expect(coldRowDropped(tenant, base)).toBe(true);
+    expect(coldRowDropped(tenant, { ...base, subject_id: null })).toBe(true);
+    expect(coldRowDropped(tenant, { ...base, tenant_key: 'u' })).toBe(false);
   });
 });
 
@@ -188,6 +192,28 @@ describe('ColdRowRewriter', () => {
       expectedDropped: 1,
     });
     expect(await liveIds(f)).toEqual(['e1', 'e2']);
+  });
+
+  it('removes every row of one tenant and leaves another tenant of the same bucket', async () => {
+    const f0 = await seeded([]);
+    let other = '';
+    for (let i = 0; !other; i++) {
+      const key = `t_neighbour_${i}`;
+      if ((await logArchiveTenantBucket(key)) === f0.bucket) other = key;
+    }
+    const f = await seeded([[{}, {}, { tenant_key: other }]]);
+    const rule = { kind: 'tenant', tenantKey: f.tenant } as const;
+    const { files, snapshotId } = await f.rewriter.list();
+    expect(await f.rewriter.count(files[0], rule)).toBe(2);
+    await f.rewriter.rewrite({
+      rule,
+      bucket: f.bucket,
+      dayStartMs: DAY,
+      files,
+      baseSnapshotId: snapshotId!,
+      expectedDropped: 2,
+    });
+    expect(await liveIds(f)).toEqual(['e2']);
   });
 
   it('refuses to commit when the rewrite would remove another number of rows', async () => {
