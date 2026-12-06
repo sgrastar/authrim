@@ -454,6 +454,8 @@ export interface Env extends LogIcebergSettingsEnv {
   AUTHRIM_LOG_ARCHIVE_COLD_TABLE?: string;
   AUTHRIM_LOG_ARCHIVE_COLD_TABLE_UUID?: string;
   AUTHRIM_LOG_ARCHIVE_COLD_PHYSICAL_FINGERPRINT?: string;
+  /** `on` lets the maintenance copy closed days from the hot to the cold log archive (default off). */
+  AUTHRIM_LOG_ARCHIVE_COLD_TRANSFER?: string;
   LOG_ARCHIVE_CONTENT_HMAC_KEY?: string;
   /** Private log-only master history; never expose in config or API responses. */
   LOG_ARCHIVE_ROOT_KEYRING?: string;
