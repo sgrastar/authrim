@@ -331,7 +331,7 @@
 		const canvas = within(canvasElement);
 		// The safe answers to start with: the same reply for everyone, and staying on the page.
 		const unregistered = await canvas.findByRole('combobox', {
-			name: /When someone without an account comes/
+			name: /When someone without an account tries to sign in/
 		});
 		await expect(unregistered).toHaveValue('generic');
 		await expect(
