@@ -14,6 +14,7 @@ import {
 import { logIcebergDigest, logIcebergRecordId } from '../log-iceberg-store';
 import { logIcebergOutboxIntentStatement } from '../log-iceberg-runtime';
 import { isLogIcebergRetryErasureMarker } from '../log-iceberg-retry-marker';
+import { TenantBackupMutationDeferredError } from '../tenant-portability/covered-mutation';
 
 const HOUR = 60 * 60 * 1000;
 
@@ -294,6 +295,18 @@ describe('orphaned outbox intent reclaim', () => {
     });
     expect(state(o.id).next_attempt_at).toBeGreaterThan(dbNow);
     expect(objects.get(o.key)?.bytes.length).toBeGreaterThan(0);
+  });
+
+  it('skips a tenant a backup export asked to wait: no failure and no error code', async () => {
+    const o = await orphan(await f.record());
+    const retired = await orphan(await f.record('b'), { acknowledged: true, expiresAt: dbNow - 1 });
+    const before = [state(o.id), state(retired.id)];
+    ports.coverTenant = async () => {
+      throw new TenantBackupMutationDeferredError();
+    };
+    expect(await run()).toEqual(nothing);
+    expect([state(o.id), state(retired.id)]).toEqual(before);
+    expect(abandoned).toEqual([]);
   });
 
   it('leaves a capturing tenant alone and moves on to the next tenant in the same run', async () => {

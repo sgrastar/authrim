@@ -1,19 +1,22 @@
 import { TenantBackupMutationAdmission } from '@authrim/ar-lib-core/services/tenant-portability/mutation-admission';
 import type { ControlEnv } from './types';
 
-function request(value: unknown): { tenantId: string; permitId: string } {
+function request(value: unknown): { tenantId: string; permitId: string; background: boolean } {
   if (!value || typeof value !== 'object' || Array.isArray(value))
     throw new Error('invalid_backup_mutation_permit');
   const input = value as Record<string, unknown>;
+  // Only `true` may be named: an omitted field is an ordinary permit, as before the field existed.
+  const background = Object.hasOwn(input, 'background');
   if (
-    Object.keys(input).length !== 2 ||
+    (background && input.background !== true) ||
+    Object.keys(input).length !== (background ? 3 : 2) ||
     typeof input.tenantId !== 'string' ||
     !/^[A-Za-z0-9_.:-]{1,128}$/.test(input.tenantId) ||
     typeof input.permitId !== 'string' ||
     !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(input.permitId)
   )
     throw new Error('invalid_backup_mutation_permit');
-  return { tenantId: input.tenantId, permitId: input.permitId };
+  return { tenantId: input.tenantId, permitId: input.permitId, background };
 }
 export async function controlBackupIdentity(...parts: string[]): Promise<string> {
   const hash = new Uint8Array(
@@ -34,15 +37,21 @@ export async function controlTenantMutationPermit(input: {
 }): Promise<{ admitted: boolean } | void> {
   let value = input.request;
   if (input.scope === 'environment') {
+    const background = !!value && typeof value === 'object' && Object.hasOwn(value, 'background');
     if (
       !value ||
       typeof value !== 'object' ||
       Array.isArray(value) ||
-      Object.keys(value).length !== 1 ||
-      !('permitId' in value)
+      Object.keys(value).length !== (background ? 2 : 1) ||
+      !('permitId' in value) ||
+      (background && (value as { background?: unknown }).background !== true)
     )
       throw new Error('invalid_backup_mutation_permit');
-    value = { permitId: value.permitId, tenantId: '__environment__' };
+    value = {
+      permitId: value.permitId,
+      tenantId: '__environment__',
+      ...(background ? { background: true } : {}),
+    };
   }
   const parsed = request(value);
   const tenant = await controlBackupIdentity(
@@ -83,7 +92,11 @@ export async function controlTenantMutationPermit(input: {
       await admission.completeEnvironment(permit, input.now);
       return;
     }
-    return { admitted: await admission.acquireEnvironment(permit, input.now) };
+    return {
+      admitted: await admission.acquireEnvironment(permit, input.now, {
+        background: parsed.background,
+      }),
+    };
   }
   if (input.action === 'complete') {
     // Completion remains possible if placement metadata changes while a writer is in flight.
@@ -97,5 +110,9 @@ export async function controlTenantMutationPermit(input: {
     .bind(input.environmentId, parsed.tenantId)
     .first();
   if (!registered) throw new Error('invalid_backup_mutation_tenant');
-  return { admitted: await admission.acquire(tenant, permit, input.now) };
+  return {
+    admitted: await admission.acquire(tenant, permit, input.now, {
+      background: parsed.background,
+    }),
+  };
 }

@@ -3,6 +3,10 @@ import type {
   TenantBackupBoundaryRequest,
   TenantBackupBoundaryResponse,
 } from '../tenant-portability/boundary-rpc-contract';
+import type {
+  TenantBackupExportNoticeRequest,
+  TenantBackupExportNoticeResponse,
+} from '../tenant-portability/export-notice';
 export type ControlOperationStatus =
   | 'queued'
   | 'running'
@@ -1473,18 +1477,28 @@ export interface ControlServiceBinding {
   tenantBackupSnapshotBoundary?(
     input: TenantBackupBoundaryRequest
   ): Promise<TenantBackupBoundaryResponse>;
+  /** The export's notice to background work before its snapshot boundary (ar-management only). */
+  tenantBackupExportNotice?(
+    input: TenantBackupExportNoticeRequest
+  ): Promise<TenantBackupExportNoticeResponse>;
   reportR2BucketMetrics?(
     request: ControlR2BucketMetricReportRequest
   ): Promise<ControlR2BucketMetricInventory>;
   getR2BucketMetrics?(): Promise<ControlR2BucketMetricInventory>;
-  /** Internal logical-writer admission; only trusted service-binding callers may invoke these. */
+  /**
+   * Internal logical-writer admission; only trusted service-binding callers may invoke these.
+   * `background: true` marks cron work that can skip a round: it is also refused while a backup
+   * export notice is in force. Omitted, the permit behaves as it always has.
+   */
   acquireTenantBackupMutationPermit?(input: {
     tenantId: string;
     permitId: string;
+    background?: true;
   }): Promise<{ admitted: boolean }>;
   completeTenantBackupMutationPermit?(input: { tenantId: string; permitId: string }): Promise<void>;
   acquireEnvironmentBackupMutationPermit?(input: {
     permitId: string;
+    background?: true;
   }): Promise<{ admitted: boolean }>;
   completeEnvironmentBackupMutationPermit?(input: { permitId: string }): Promise<void>;
   getReleaseMigrationRolloutStatus?(): Promise<ControlReleaseRolloutStatus>;

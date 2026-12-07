@@ -7,6 +7,7 @@ import {
   type LogIcebergQueueReference,
 } from '../log-iceberg-runtime';
 import { icebergFixture } from './log-iceberg-test-fixture';
+import { TenantBackupMutationDeferredError } from '../tenant-portability/covered-mutation';
 
 describe('metadata-only Pipeline crash recovery (real SQL)', () => {
   let f: Awaited<ReturnType<typeof icebergFixture>>;
@@ -200,5 +201,28 @@ describe('metadata-only Pipeline crash recovery (real SQL)', () => {
       failed: 0,
     });
     expect(query).not.toHaveBeenCalled();
+  });
+  it('skips a tenant a backup export asked to wait, without counting a failure', async () => {
+    const p = fixture();
+    const refs = await p.writer.preparePipelineReferences({
+      tenantId: 'tenant-a',
+      storageGeneration: p.config.generation,
+      records: [await f.record()],
+    });
+    await f.adapter.batch(refs.map((ref) => logIcebergOutboxStatement('tenant-a', ref, f.now)));
+    const before = f.db.prepare('SELECT * FROM log_iceberg_outbox').get();
+    const deferred = {
+      ...p.ports,
+      coverTenant: async <T>(_tenant: string, _run: () => Promise<T>): Promise<T> => {
+        throw new TenantBackupMutationDeferredError();
+      },
+    };
+    expect(await dispatchLogIcebergOutboxPage(p.config, deferred)).toEqual({
+      leased: true,
+      queued: 0,
+      failed: 0,
+    });
+    expect(f.db.prepare('SELECT * FROM log_iceberg_outbox').get()).toEqual(before);
+    expect(p.queue).not.toHaveBeenCalled();
   });
 });

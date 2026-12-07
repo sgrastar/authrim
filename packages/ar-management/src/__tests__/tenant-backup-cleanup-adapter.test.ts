@@ -4,12 +4,16 @@ import type { Env } from '@authrim/ar-lib-core';
 const mocks = vi.hoisted(() => ({
   database: {},
   abort: vi.fn(),
+  clearNotice: vi.fn(),
   restore: vi.fn(),
 }));
 vi.mock('@authrim/ar-lib-core', () => ({
   requireDedicatedAdminDatabaseAdapter: () => mocks.database,
 }));
-vi.mock('../tenant-backup-services', () => ({ abortTenantBackupBoundary: mocks.abort }));
+vi.mock('../tenant-backup-services', () => ({
+  abortTenantBackupBoundary: mocks.abort,
+  clearTenantBackupExportNotice: mocks.clearNotice,
+}));
 vi.mock('@authrim/ar-lib-core/services/tenant-portability/restore-target-cleanup', () => ({
   cleanupTenantBackupRestoreTargetPage: mocks.restore,
 }));
@@ -38,6 +42,8 @@ it('combines built-in boundary and restore receipts with installed physical clea
   await expect(adapter.cleanupAdditionalPage(context)).resolves.toEqual({ done: true });
   await adapter.assertClean(context);
   expect(mocks.abort).toHaveBeenCalledWith(env, context, now);
+  // A cancelled or failed export also removes its notice to background work.
+  expect(mocks.clearNotice).toHaveBeenCalledWith(env, context);
   expect(mocks.restore).toHaveBeenCalledWith(
     expect.objectContaining({ database: mocks.database, context, now })
   );

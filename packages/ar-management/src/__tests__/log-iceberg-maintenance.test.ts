@@ -1,5 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import type { Env } from '@authrim/ar-lib-core';
+import {
+  TenantBackupMutationDeferredError,
+  TenantBackupMutationUnavailableError,
+  type Env,
+} from '@authrim/ar-lib-core';
 import { runLogIcebergScheduledMaintenance } from '../log-iceberg-maintenance';
 const mocks = vi.hoisted(() => ({
   delivery: vi.fn(),
@@ -134,6 +138,17 @@ describe('new-mode maintenance on the existing minute tick', () => {
       mocks.put.mock.calls.filter(([key]) => String(key).includes('retention-cursor'))
     ).toEqual([['jobs:log-iceberg:retention-cursor:generation', '']]);
     expect(mocks.snapshots).toHaveBeenCalledOnce();
+  });
+  it('treats a scope that waits for a tenant backup export as skipped, not failed', async () => {
+    const a = { id: 'a'.repeat(64), tenant_id: 'tenant-a', source_dataset: 'core.audit_log' };
+    mocks.query.mockResolvedValueOnce([a]).mockResolvedValueOnce([]);
+    mocks.retention.mockRejectedValueOnce(new TenantBackupMutationDeferredError());
+    mocks.snapshots.mockRejectedValueOnce(new TenantBackupMutationDeferredError());
+    await expect(tick(1)).resolves.toEqual({ ran: true, mode: 'scheduled' });
+    // Any other refusal is still a failed run.
+    mocks.query.mockResolvedValueOnce([a]).mockResolvedValueOnce([]);
+    mocks.retention.mockRejectedValueOnce(new TenantBackupMutationUnavailableError());
+    await expect(tick(1)).rejects.toThrow('log_iceberg_maintenance_deferred');
   });
   it('limits progressing work to four steps per scope and resumes subject erasure', async () => {
     mocks.query

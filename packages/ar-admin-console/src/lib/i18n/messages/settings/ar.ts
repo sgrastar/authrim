@@ -442,6 +442,21 @@ export const arSettings: Record<keyof typeof jaSettings, string> = {
 	'set.k.tenant_backup.boundary_deadline.5s': '5 ثوانٍ',
 	'set.k.tenant_backup.boundary_deadline.15s': '15 ثانية',
 	'set.k.tenant_backup.boundary_deadline.60s': '60 ثانية',
+	'set.k.tenant_backup.export_notice_ttl': 'إشعار النسخ الاحتياطي للأعمال الخلفية',
+	'set.k.tenant_backup.export_notice_ttl.desc':
+		'قبل أن يأخذ النسخ الاحتياطي للمستأجر لقطته، يطلب من الأعمال الخلفية (صيانة السجلات المجدولة والمهام المجدولة الأخرى) إيقاف عمليات الكتابة مؤقتًا، حتى لا تنتظرها اللقطة. لا تتوقف طلبات المستخدمين أبدًا. هذه هي مدة بقاء الإشعار إذا توقف النسخ الاحتياطي عن تجديده؛ وتنتظر الأعمال الخلفية للمستأجر وللبيئة كلها هذه المدة على الأكثر. عند الإيقاف لا يُرسَل أي إشعار. إعداد على مستوى المنصة، والقيمة الافتراضية دقيقتان.',
+	'set.k.tenant_backup.export_notice_ttl.off': 'إيقاف',
+	'set.k.tenant_backup.export_notice_ttl.1m': 'دقيقة واحدة',
+	'set.k.tenant_backup.export_notice_ttl.2m': 'دقيقتان',
+	'set.k.tenant_backup.export_notice_ttl.5m': '5 دقائق',
+	'set.k.tenant_backup.export_notice_ttl.10m': '10 دقائق',
+	'set.k.tenant_backup.export_notice_max_wait': 'مدة انتظار النسخ الاحتياطي للأعمال الخلفية',
+	'set.k.tenant_backup.export_notice_max_wait.desc':
+		'المدة التي ينتظرها النسخ الاحتياطي للمستأجر، بعد إشعاره، حتى تنتهي عمليات الكتابة الخلفية التي بدأت قبله. بعدها يأخذ لقطته كما لو لم يكن هناك إشعار. إعداد على مستوى المنصة، والقيمة الافتراضية دقيقتان.',
+	'set.k.tenant_backup.export_notice_max_wait.30s': '30 ثانية',
+	'set.k.tenant_backup.export_notice_max_wait.1m': 'دقيقة واحدة',
+	'set.k.tenant_backup.export_notice_max_wait.2m': 'دقيقتان',
+	'set.k.tenant_backup.export_notice_max_wait.5m': '5 دقائق',
 
 	'set.k.tenant_capabilities.webhooks': 'السماح للمستأجرين باستخدام Webhooks',
 	'set.k.tenant_capabilities.webhooks.desc':

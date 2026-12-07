@@ -88,6 +88,8 @@ import {
   hasAdminPermission,
   type AdminAuthContext,
   runTenantBackupCoveredEffect,
+  isTenantBackupMutationDeferred,
+  withTenantBackupBackgroundMutation,
   withTenantBackupMutationCoverage,
   type TenantBackupMutationCoverage,
   ADMIN_ROLE_GROUPS,
@@ -4355,9 +4357,13 @@ const TENANT_BACKUP_SCHEDULED_BUDGET_MS = 15_000;
 
 async function handleScheduled(event: ScheduledEvent, env: Env): Promise<void> {
   const log = createLogger().module('SCHEDULED');
+  // Cron work asks for background permits: while a backup export has noticed a tenant, its writes
+  // skip this run and the next run picks them up. The backup operations themselves are not
+  // background work and keep using `env`.
+  const background = withTenantBackupBackgroundMutation(env);
   try {
     if (event.cron === '* * * * *')
-      await runSamlDrCoveredOperation(env, undefined, (covered) =>
+      await runSamlDrCoveredOperation(background, undefined, (covered) =>
         runTrackedMaintenanceTask(
           covered,
           'audit_retention',
@@ -4436,15 +4442,18 @@ async function handleScheduled(event: ScheduledEvent, env: Env): Promise<void> {
   }
 
   try {
-    await runSamlDrCoveredOperation(env, undefined, (covered) =>
+    await runSamlDrCoveredOperation(background, undefined, (covered) =>
       runTenantBackupCoveredEffect(covered, { environment: true }, () =>
         handleCoveredScheduled(event, covered, log)
       )
     );
   } catch (error) {
-    log.warn('Scheduled mutations deferred by backup admission', {
-      ...schedulerErrorMeta(error),
-    });
+    if (isTenantBackupMutationDeferred(error))
+      log.debug('Scheduled mutations wait for a tenant backup export');
+    else
+      log.warn('Scheduled mutations deferred by backup admission', {
+        ...schedulerErrorMeta(error),
+      });
   }
 }
 

@@ -959,6 +959,26 @@ it('keeps retrying a boundary whose writers are still draining without parking i
   await runTenantBackupScheduler(adapter, handlers, new AbortController().signal, () => now);
   expect((await store.get(create.tenantId, create.id))?.state).toBe('waiting');
 });
+it('keeps retrying an export whose notice waits for background writers without parking it', async () => {
+  await store.create(create);
+  let now = 101;
+  const handlers: TenantBackupOperationHandlers = {
+    async run() {
+      throw new Error('backup_export_notice_pending');
+    },
+    async cleanup() {
+      throw new Error('private');
+    },
+  };
+  for (let i = 0; i < 8; i++) {
+    expect(
+      await runTenantBackupScheduler(adapter, handlers, new AbortController().signal, () => now)
+    ).toMatchObject({ failures: 1, failureCodes: ['backup_export_notice_pending'] });
+    const current = await store.get(create.tenantId, create.id);
+    expect(current).toMatchObject({ state: 'queued', failure_count: Math.min(i + 1, 6) });
+    now = current!.next_attempt_at;
+  }
+});
 it('reports the step timings of a failed boundary next to its code, and nothing for others', async () => {
   await store.create(create);
   const timings = {

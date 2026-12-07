@@ -1320,6 +1320,8 @@ const REVIEWED_FIELDS: readonly [string, TenantSettingValueType, TenantSettingHa
       'value',
       `
     tenant_backup.boundary_deadline
+    tenant_backup.export_notice_ttl
+    tenant_backup.export_notice_max_wait
   `,
     ],
     [

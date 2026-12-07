@@ -327,6 +327,7 @@ const SURFACES: Partial<Record<SamlDrWriterComponent, readonly string[]>> = {
     'boundary:rpc:ControlWorker.acquireTenantBackupMutationPermit',
     'boundary:rpc:ControlWorker.completeEnvironmentBackupMutationPermit',
     'boundary:rpc:ControlWorker.completeTenantBackupMutationPermit',
+    'boundary:rpc:ControlWorker.tenantBackupExportNotice',
     'boundary:rpc:ControlWorker.tenantBackupSnapshotBoundary',
     'boundary:rpc:SamlDrMutationEntrypoint.acquireEnvironmentBackupMutationPermit',
     'boundary:rpc:SamlDrMutationEntrypoint.completeEnvironmentBackupMutationPermit',

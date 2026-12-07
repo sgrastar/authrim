@@ -59,29 +59,68 @@ export class TenantBackupMutationAdmission {
     validate(0, environmentId);
   }
 
-  /** Retry uses the same privately held id. Never share a root permit between independent writers. */
-  async acquire(tenantId: string, permitId: string, now: number): Promise<boolean> {
-    return this.acquireScope(tenantId, permitId, now, 'tenant');
+  /**
+   * Retry uses the same privately held id. Never share a root permit between independent writers.
+   * A background permit (cron work that can wait a round) is also refused while a backup export
+   * notice for the tenant has not expired; other permits do not look at notices.
+   */
+  async acquire(
+    tenantId: string,
+    permitId: string,
+    now: number,
+    options: { background?: boolean } = {}
+  ): Promise<boolean> {
+    return this.acquireScope(tenantId, permitId, now, 'tenant', options.background === true);
   }
 
-  async acquireEnvironment(permitId: string, now: number): Promise<boolean> {
-    return this.acquireScope('__environment__', permitId, now, 'environment');
+  /** A background environment permit is refused while any unexpired export notice exists. */
+  async acquireEnvironment(
+    permitId: string,
+    now: number,
+    options: { background?: boolean } = {}
+  ): Promise<boolean> {
+    return this.acquireScope(
+      '__environment__',
+      permitId,
+      now,
+      'environment',
+      options.background === true
+    );
   }
 
   private async acquireScope(
     tenantId: string,
     permitId: string,
     now: number,
-    scope: 'tenant' | 'environment'
+    scope: 'tenant' | 'environment',
+    background: boolean
   ): Promise<boolean> {
     validate(now, tenantId, permitId);
+    const clock = sqliteBoundaryClockParameter(this.databaseClock);
     await this.database.queryOne(
       `INSERT INTO tenant_backup_mutation_permits(id,tenant_id,created_at,environment_id,scope)
        SELECT ?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM tenant_backup_mutation_boundaries
          WHERE environment_id=? AND (?='environment' OR tenant_id=?)
-         AND state IN ('draining','held') AND deadline_at>${sqliteBoundaryClockParameter(this.databaseClock)})
+         AND state IN ('draining','held') AND deadline_at>${clock})${
+           background
+             ? `
+         AND NOT EXISTS (SELECT 1 FROM tenant_backup_export_notices
+           WHERE environment_id=? AND (?='environment' OR tenant_id=?) AND expires_at>${clock})`
+             : ''
+         }
        ON CONFLICT(id) DO NOTHING RETURNING id`,
-      [permitId, tenantId, now, this.environmentId, scope, this.environmentId, scope, tenantId, now]
+      [
+        permitId,
+        tenantId,
+        now,
+        this.environmentId,
+        scope,
+        this.environmentId,
+        scope,
+        tenantId,
+        now,
+        ...(background ? [this.environmentId, scope, tenantId, now] : []),
+      ]
     );
     return !!(await this.database.queryOne(
       `SELECT id FROM tenant_backup_mutation_permits WHERE id=? AND tenant_id=? AND environment_id=? AND scope=? AND completed_at IS NULL AND created_at<=?`,

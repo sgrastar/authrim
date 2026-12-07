@@ -1,4 +1,5 @@
 import { createTenantBackupBoundaryRpcClient } from '@authrim/ar-lib-core/services/tenant-portability/boundary-rpc-client';
+import { createTenantBackupExportNoticeClient } from '@authrim/ar-lib-core/services/tenant-portability/export-notice';
 import { cleanupExpiredTenantBackupArtifact } from '@authrim/ar-lib-core/services/tenant-portability/expired-artifact-cleanup';
 import { requireDedicatedAdminDatabaseAdapter, type Env } from '@authrim/ar-lib-core';
 import { TenantBackupOperationKeyStore } from '@authrim/ar-lib-core/services/tenant-portability/operation-key-store';
@@ -113,6 +114,22 @@ export function getTenantBackupBoundaryClient(
     ...operation,
     environmentId: env.AUTHRIM_ENVIRONMENT_NAME,
   });
+}
+
+/** Remove the export's notice to background work; a notice left behind expires on its own. */
+export async function clearTenantBackupExportNotice(
+  env: Env,
+  context: Pick<TenantBackupStepContext, 'lease'>
+): Promise<void> {
+  const notice = createTenantBackupExportNoticeClient(env.CONTROL, {
+    tenantId: context.lease.tenantId,
+    operationId: context.lease.operationId,
+  });
+  try {
+    await notice?.clear();
+  } catch {
+    // The notice expires on its own.
+  }
 }
 
 /** Abort the exact operation boundary if capture reached inventory sealing; absence is idempotent. */

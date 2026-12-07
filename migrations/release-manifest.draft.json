@@ -289,6 +289,10 @@
             {
               "path": "004_backup_boundary_rearm.sql",
               "checksum": "185988a6164467ba6e1e95046926da2a36df694f4cf2f5f60b4f2d8cbd395829"
+            },
+            {
+              "path": "005_backup_export_notice.sql",
+              "checksum": "d94572b5889f8798c3ec6f1a8c0d1bde5273b86750374af74fa3e9c3d490ebc4"
             }
           ]
         },
@@ -724,6 +728,10 @@
         {
           "path": "004_backup_boundary_rearm.sql",
           "checksum": "185988a6164467ba6e1e95046926da2a36df694f4cf2f5f60b4f2d8cbd395829"
+        },
+        {
+          "path": "005_backup_export_notice.sql",
+          "checksum": "d94572b5889f8798c3ec6f1a8c0d1bde5273b86750374af74fa3e9c3d490ebc4"
         }
       ]
     },

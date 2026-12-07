@@ -1,4 +1,8 @@
-import { ensureDatabaseAdapter, type Env } from '@authrim/ar-lib-core';
+import {
+  ensureDatabaseAdapter,
+  isTenantBackupMutationDeferred,
+  type Env,
+} from '@authrim/ar-lib-core';
 import {
   assertLogIcebergActivated,
   resolveLogIcebergConfig,
@@ -51,8 +55,10 @@ export async function runLogIcebergScheduledMaintenance(
         result.failed > 0
       )
         failed = true;
-    } catch {
-      failed = true;
+    } catch (error) {
+      // A tenant backup export asked background work to wait: this scope skips the run, which
+      // is not a failure of the maintenance.
+      if (!isTenantBackupMutationDeferred(error)) failed = true;
     }
   };
   // Prepared publications must be reconciled even when this is not an export tick.
