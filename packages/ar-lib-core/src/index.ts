@@ -888,8 +888,11 @@ export {
 
 export {
   hasTenantBackupMutationCoverage,
+  isTenantBackupMutationDeferred,
   runTenantBackupCoveredEffect,
+  TenantBackupMutationDeferredError,
   TenantBackupMutationUnavailableError,
+  withTenantBackupBackgroundMutation,
   withTenantBackupMutationCoverage,
   type TenantBackupMutationCoverage,
 } from './services/tenant-portability/covered-mutation';

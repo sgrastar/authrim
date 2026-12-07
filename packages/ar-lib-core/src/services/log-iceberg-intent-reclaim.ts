@@ -40,7 +40,10 @@ import {
   logIcebergMutationScope,
 } from './log-iceberg-runtime';
 import { listCapturingTenantBackupTenantKeys } from './tenant-portability/r2-generation-retention';
-import { runTenantBackupCoveredEffect } from './tenant-portability/covered-mutation';
+import {
+  isTenantBackupMutationDeferred,
+  runTenantBackupCoveredEffect,
+} from './tenant-portability/covered-mutation';
 import { logSystemEvent } from '../utils/system-event-log';
 import type { Env } from '../types/env';
 
@@ -219,6 +222,8 @@ export async function reclaimLogIcebergOrphanIntents(
           }
         });
       } catch (error) {
+        // A backup export asked background work to wait: the next run picks the row up.
+        if (isTenantBackupMutationDeferred(error)) continue;
         await failed(row, error);
       }
     }
@@ -269,6 +274,8 @@ export async function reclaimLogIcebergOrphanIntents(
           result.retired++;
         });
       } catch (error) {
+        // A backup export asked background work to wait: the next run picks the row up.
+        if (isTenantBackupMutationDeferred(error)) continue;
         await failed(row, error);
       }
     }

@@ -5,7 +5,7 @@ import {
   type TenantBackupRestoreCleanupTarget,
 } from '@authrim/ar-lib-core/services/tenant-portability/restore-target-cleanup';
 import type { TenantBackupStepContext } from '@authrim/ar-lib-core/services/tenant-portability/operation-executor';
-import { abortTenantBackupBoundary } from './tenant-backup-services';
+import { abortTenantBackupBoundary, clearTenantBackupExportNotice } from './tenant-backup-services';
 
 type SnapshotResolver = TenantBackupOperationCleanupAdapter['resolveSnapshotSource'];
 
@@ -31,7 +31,11 @@ export function createTenantBackupInstalledCleanupAdapter(
 ): TenantBackupOperationCleanupAdapter {
   const database = requireDedicatedAdminDatabaseAdapter(env, 'tenant-backup');
   return {
-    abortBoundary: (context) => abortTenantBackupBoundary(env, context, now),
+    abortBoundary: async (context) => {
+      // A cancelled or failed export no longer needs background work to wait for it.
+      await clearTenantBackupExportNotice(env, context);
+      await abortTenantBackupBoundary(env, context, now);
+    },
     ...(ports.prepareImportCleanup
       ? { prepareImportCleanup: (context) => ports.prepareImportCleanup!(context) }
       : {}),

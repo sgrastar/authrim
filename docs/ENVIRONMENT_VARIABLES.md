@@ -179,15 +179,27 @@ refuses.
 
 ### Tenant backup
 
-| Variable                          | Type | Default | Description                                                                                |
-| --------------------------------- | ---- | ------- | ------------------------------------------------------------------------------------------ |
-| `TENANT_BACKUP_BOUNDARY_DEADLINE` | enum | `5s`    | Longest a backup export may refuse a tenant's writes for its snapshot (`5s`, `15s`, `60s`) |
+| Variable                               | Type | Default | Description                                                                                          |
+| -------------------------------------- | ---- | ------- | ---------------------------------------------------------------------------------------------------- |
+| `TENANT_BACKUP_BOUNDARY_DEADLINE`      | enum | `5s`    | Longest a backup export may refuse a tenant's writes for its snapshot (`5s`, `15s`, `60s`)           |
+| `TENANT_BACKUP_EXPORT_NOTICE_TTL`      | enum | `2m`    | How long an export's notice pauses background writes if not renewed (`off`, `1m`, `2m`, `5m`, `10m`) |
+| `TENANT_BACKUP_EXPORT_NOTICE_MAX_WAIT` | enum | `2m`    | Longest an export waits for running background writes after its notice (`30s`, `1m`, `2m`, `5m`)     |
 
 The deployment default of the platform setting `tenant_backup.boundary_deadline` (Settings API,
 `tenant-backup` category, platform scope; a value saved there overrides the variable). Writes are
 refused only until the snapshot is taken, usually a few seconds; the window bounds how long they
 stay refused when an export stops partway. Any other value reads as `5s`. Set by the management
 worker, which asks Control for a boundary of that window.
+
+`TENANT_BACKUP_EXPORT_NOTICE_TTL` and `TENANT_BACKUP_EXPORT_NOTICE_MAX_WAIT` are the deployment
+defaults of `tenant_backup.export_notice_ttl` and `tenant_backup.export_notice_max_wait` (same
+category and scope). Before it admits its snapshot, an export writes a notice to Control: while it
+lasts, scheduled background work (log maintenance and the other management cron jobs) skips its
+writes for that tenant, and its environment-wide writes, until a later run. User requests are never
+paused. The export renews the notice on each attempt and removes it when its snapshot is released
+or it is cancelled; the lifetime bounds the pause if it stops. The export waits for background
+writes that started before the notice, at most the max wait, then admits as it would without a
+notice. `off` sends no notice; any other unknown value reads as the default.
 
 ### Admin invitations
 

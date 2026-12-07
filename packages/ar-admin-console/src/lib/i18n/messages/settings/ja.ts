@@ -447,6 +447,21 @@ export const jaSettings = {
 	'set.k.tenant_backup.boundary_deadline.5s': '5 秒',
 	'set.k.tenant_backup.boundary_deadline.15s': '15 秒',
 	'set.k.tenant_backup.boundary_deadline.60s': '60 秒',
+	'set.k.tenant_backup.export_notice_ttl': 'バックアップから裏の処理への予告',
+	'set.k.tenant_backup.export_notice_ttl.desc':
+		'テナントのバックアップは、スナップショットを取る前に、裏の処理（定期的なログの保守などの定期ジョブ）に書き込みを休むよう予告します。スナップショットがそれらの書き込みを待たずに済むようにするためです。利用者からのリクエストは止まりません。これは、バックアップが予告を更新しなくなったときに予告が続く長さです。そのテナントの裏の処理と、環境全体の裏の処理は、最長でこの時間だけ待ちます。オフにすると予告しません。プラットフォーム設定で、既定は 2 分です。',
+	'set.k.tenant_backup.export_notice_ttl.off': 'オフ',
+	'set.k.tenant_backup.export_notice_ttl.1m': '1 分',
+	'set.k.tenant_backup.export_notice_ttl.2m': '2 分',
+	'set.k.tenant_backup.export_notice_ttl.5m': '5 分',
+	'set.k.tenant_backup.export_notice_ttl.10m': '10 分',
+	'set.k.tenant_backup.export_notice_max_wait': 'バックアップが裏の処理を待つ長さ',
+	'set.k.tenant_backup.export_notice_max_wait.desc':
+		'予告の後、すでに始まっていた裏の処理の書き込みが終わるのを、テナントのバックアップが待つ最長の時間です。過ぎたら、予告がないときと同じようにスナップショットを取ります。プラットフォーム設定で、既定は 2 分です。',
+	'set.k.tenant_backup.export_notice_max_wait.30s': '30 秒',
+	'set.k.tenant_backup.export_notice_max_wait.1m': '1 分',
+	'set.k.tenant_backup.export_notice_max_wait.2m': '2 分',
+	'set.k.tenant_backup.export_notice_max_wait.5m': '5 分',
 
 	'set.k.tenant_capabilities.webhooks': 'テナントに Webhook を許可する',
 	'set.k.tenant_capabilities.webhooks.desc':

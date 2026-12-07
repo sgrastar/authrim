@@ -460,6 +460,21 @@ export const deSettings: Record<keyof typeof jaSettings, string> = {
 	'set.k.tenant_backup.boundary_deadline.5s': '5 Sekunden',
 	'set.k.tenant_backup.boundary_deadline.15s': '15 Sekunden',
 	'set.k.tenant_backup.boundary_deadline.60s': '60 Sekunden',
+	'set.k.tenant_backup.export_notice_ttl': 'Backup-Ankündigung an Hintergrundarbeit',
+	'set.k.tenant_backup.export_notice_ttl.desc':
+		'Bevor ein Tenant-Backup seinen Snapshot erstellt, bittet es die Hintergrundarbeit (geplante Protokollwartung und andere geplante Aufgaben), ihre Schreibvorgänge auszusetzen, damit der Snapshot nicht auf sie warten muss. Anfragen von Benutzern werden nie angehalten. So lange gilt die Ankündigung, wenn das Backup sie nicht mehr erneuert; die Hintergrundarbeit des Tenants und die der ganzen Umgebung wartet höchstens so lange. Aus sendet keine Ankündigung. Plattformeinstellung; Standard 2 Minuten.',
+	'set.k.tenant_backup.export_notice_ttl.off': 'Aus',
+	'set.k.tenant_backup.export_notice_ttl.1m': '1 Minute',
+	'set.k.tenant_backup.export_notice_ttl.2m': '2 Minuten',
+	'set.k.tenant_backup.export_notice_ttl.5m': '5 Minuten',
+	'set.k.tenant_backup.export_notice_ttl.10m': '10 Minuten',
+	'set.k.tenant_backup.export_notice_max_wait': 'Backup-Wartezeit auf Hintergrundarbeit',
+	'set.k.tenant_backup.export_notice_max_wait.desc':
+		'Wie lange ein Tenant-Backup nach seiner Ankündigung darauf wartet, dass bereits begonnene Schreibvorgänge der Hintergrundarbeit enden. Danach erstellt es seinen Snapshot wie ohne Ankündigung. Plattformeinstellung; Standard 2 Minuten.',
+	'set.k.tenant_backup.export_notice_max_wait.30s': '30 Sekunden',
+	'set.k.tenant_backup.export_notice_max_wait.1m': '1 Minute',
+	'set.k.tenant_backup.export_notice_max_wait.2m': '2 Minuten',
+	'set.k.tenant_backup.export_notice_max_wait.5m': '5 Minuten',
 
 	'set.k.tenant_capabilities.webhooks': 'Tenants dürfen Webhooks nutzen',
 	'set.k.tenant_capabilities.webhooks.desc':

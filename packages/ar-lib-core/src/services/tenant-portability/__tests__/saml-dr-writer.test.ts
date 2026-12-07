@@ -1,6 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { SamlDrWriterInventoryReceipt } from '../saml-dr-writer-contract';
-import { hasTenantBackupMutationCoverage } from '../covered-mutation';
+import {
+  hasTenantBackupMutationCoverage,
+  isTenantBackupMutationDeferred,
+  withTenantBackupBackgroundMutation,
+} from '../covered-mutation';
 import {
   assertSamlDrWriterCoverage,
   runSamlDrCoveredFetch,
@@ -35,6 +39,72 @@ function fixture() {
   } as unknown as ExecutionContext;
   return { env, context, control, order };
 }
+
+function backgroundFixture(admit: (request: Record<string, unknown>) => { admitted: boolean }) {
+  const requests: Record<string, unknown>[] = [];
+  const control = {
+    acquireEnvironmentBackupMutationPermit: vi.fn(async (request: Record<string, unknown>) => {
+      requests.push(request);
+      return admit(request);
+    }),
+    completeEnvironmentBackupMutationPermit: vi.fn(async () => {}),
+  };
+  const env = {
+    ENABLE_SAML_DR_EXPORT: 'true',
+    TENANT_BACKUP_WRAPPING_KEY: 'key',
+    SAML_DR_MUTATION_CONTROL: control,
+    CONTROL: {},
+  };
+  return { env, control, requests };
+}
+
+describe('SAML DR outer permit of background work', () => {
+  it('asks for a background permit when CONTROL is marked, and an ordinary one otherwise', async () => {
+    const { env, requests } = backgroundFixture(() => ({ admitted: true }));
+    await runSamlDrCoveredOperation(env, undefined, async () => 'ok');
+    await runSamlDrCoveredOperation(
+      withTenantBackupBackgroundMutation(env),
+      undefined,
+      async () => 'ok'
+    );
+    expect(requests).toEqual([
+      { permitId: expect.any(String) as string },
+      { permitId: expect.any(String) as string, background: true },
+    ]);
+  });
+
+  it('reports a refused background permit as deferred, and nothing runs', async () => {
+    const { env } = backgroundFixture(() => ({ admitted: false }));
+    const effect = vi.fn(async () => 'ok');
+    const error = await runSamlDrCoveredOperation(
+      withTenantBackupBackgroundMutation(env),
+      undefined,
+      effect
+    ).catch((caught: unknown) => caught);
+    expect(isTenantBackupMutationDeferred(error)).toBe(true);
+    expect(effect).not.toHaveBeenCalled();
+  });
+
+  it('falls back to an ordinary permit when an older entrypoint hides its refusal', async () => {
+    const { env, control, requests } = backgroundFixture((request) => {
+      // An entrypoint that predates the field reports every error as its unavailable code.
+      if ('background' in request) throw new Error('saml_dr_writer_unavailable');
+      return { admitted: true };
+    });
+    await expect(
+      runSamlDrCoveredOperation(
+        withTenantBackupBackgroundMutation(env),
+        undefined,
+        async () => 'ok'
+      )
+    ).resolves.toBe('ok');
+    expect(requests).toEqual([
+      { permitId: requests[0]?.permitId, background: true },
+      { permitId: requests[0]?.permitId },
+    ]);
+    expect(control.completeEnvironmentBackupMutationPermit).toHaveBeenCalledTimes(1);
+  });
+});
 
 describe('opt-in SAML source writer guard', () => {
   it('retains a live held tenant scope through deferred effects without widening it', async () => {

@@ -8,6 +8,7 @@ import { readControlEnvironmentReplicationInventory } from './environment-replic
 import { verifyEnvironmentSamlDrWriterInventory } from './saml-dr-writer-inventory';
 import type { SamlDrWriterInventoryReceipt } from '@authrim/ar-lib-core/services/tenant-portability/saml-dr-writer-contract';
 import { controlTenantBackupBoundary } from './tenant-backup-boundary';
+import { controlTenantBackupExportNotice } from './tenant-backup-export-notice';
 import { controlTenantMutationPermit } from './tenant-backup-mutation-permits';
 import { runControlSamlDrOperation } from './saml-dr-mutation-entrypoint';
 import { samlDrWaitUntil } from '@authrim/ar-lib-core/services/tenant-portability/saml-dr-writer';
@@ -1229,6 +1230,7 @@ export const SAML_DR_CONTROL_SURFACE = {
     'acquireTenantBackupMutationPermit',
     'completeEnvironmentBackupMutationPermit',
     'completeTenantBackupMutationPermit',
+    'tenantBackupExportNotice',
     'tenantBackupSnapshotBoundary',
   ],
   readonly: [
@@ -1821,6 +1823,19 @@ export default class ControlWorker extends WorkerEntrypoint<ControlEnv, ControlR
         strictIncompletePermits: this.env.ENABLE_SAML_DR_EXPORT === 'true',
       });
     });
+  }
+
+  tenantBackupExportNotice(input: unknown) {
+    return rpcResult(async () => {
+      const caller = authorizedCaller(this.ctx.props);
+      return controlTenantBackupExportNotice({
+        database: this.env.CONTROL_DB,
+        environmentId: caller.environmentId,
+        request: input,
+        now: Date.now(),
+        strictIncompletePermits: this.env.ENABLE_SAML_DR_EXPORT === 'true',
+      });
+    }, 'tenantBackupExportNotice');
   }
 
   acquireTenantBackupMutationPermit(input: unknown) {
