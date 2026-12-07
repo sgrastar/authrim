@@ -80,7 +80,7 @@ describe('noteUnavailableAnswer', () => {
 		noteUnavailableAnswer(new Response('busy', { status: 503 }), '');
 		noteUnavailableAnswer(new Response('busy', { status: 503 }), '');
 		expect(toast.items.map((item) => [item.tone, item.message])).toEqual([
-			['error', 'The server cannot answer for the moment. Wait a moment, then try again.']
+			['error', 'The server is temporarily unavailable. Wait a moment, then try again.']
 		]);
 	});
 

@@ -12,7 +12,7 @@ const translation = {
 	account_guestPasskey: 'পাসকি দিয়ে নিবন্ধন করুন',
 	account_guestCode: 'যাচাইকরণ কোড',
 	account_guestConfirm: 'নিবন্ধন সম্পন্ন করুন',
-	account_guestPending: 'নিবন্ধন প্রক্রিয়াধীন। সম্পন্ন হয়েছে কিনা দেখতে আবার চেষ্টা করতে পারেন।',
+	account_guestPending: 'নিবন্ধন চলছে। এটি সম্পন্ন হয়েছে কিনা দেখতে আবার চেষ্টা করুন।',
 	account_guestRetry: 'আবার চেষ্টা করুন',
 	account_guestError: 'নিবন্ধন সম্পন্ন করা যায়নি। যাচাইকরণ কোড পরীক্ষা করুন বা আবার চেষ্টা করুন।',
 	account_guestCollision:
@@ -81,8 +81,7 @@ const translation = {
 	account_loadFailed: 'অ্যাকাউন্টের ডেটা লোড করা যায়নি',
 	account_refresh: 'রিফ্রেশ',
 	account_reauth: 'পুনরায় প্রমাণীকরণ',
-	account_reauthRequired:
-		'সাম্প্রতিক প্রমাণীকরণ প্রয়োজন। পুনরায় প্রমাণীকরণ করুন এবং আবার চেষ্টা করুন।',
+	account_reauthRequired: 'সাম্প্রতিক সাইন-ইন প্রয়োজন। আপনার পরিচয় যাচাই করে আবার চেষ্টা করুন।',
 	account_reauthTitle: 'পুনরায় প্রমাণীকরণ',
 	account_reauthDescription:
 		'নিরাপত্তার জন্য সংবেদনশীল এই অপারেশন চালিয়ে যাওয়ার আগে আপনার পরিচয় নিশ্চিত করুন।',
@@ -169,7 +168,7 @@ const translation = {
 	account_reauthTotpCodePlaceholder: '৬ বা ৮ অঙ্কের কোড',
 	account_actionFailed: 'অপারেশন ব্যর্থ',
 	account_remainingLoginMethodRequired: 'এই পদ্ধতি মুছে ফেলার আগে আরেকটি লগইন পদ্ধতি যোগ করুন।',
-	account_activityIncomplete: 'কার্যকলাপের ফলাফল অসম্পূর্ণ। পরে আবার চেষ্টা করুন।',
+	account_activityIncomplete: 'সব কার্যকলাপ লোড করা যায়নি। অনুগ্রহ করে পরে আবার চেষ্টা করুন।',
 	account_activityLoadMore: 'আগের কার্যকলাপ লোড করুন',
 	account_activityTitle: 'কার্যকলাপ',
 	account_operationNameUpdated: 'নাম পরিবর্তন করা হয়েছে',
@@ -246,7 +245,7 @@ const translation = {
 	account_consentWithdrawConfirmStatement:
 		'{name}-এ আপনার সম্মতি প্রত্যাহার করবেন? এটি বাধ্যতামূলক হলে পরের বার সাইন ইনের সময় আপনাকে আবার সম্মত হতে বলা হবে।',
 	account_consentWithdrawn: 'সম্মতি প্রত্যাহার করা হয়েছে।',
-	account_consentWithdrawGone: 'এই সম্মতি আর নেই। তালিকা রিফ্রেশ করা হয়েছে।',
+	account_consentWithdrawGone: 'এই সম্মতি আর সক্রিয় নেই। তালিকা রিফ্রেশ করা হয়েছে।',
 	account_consentWithdrawFailed: 'সম্মতি প্রত্যাহার করা যায়নি। আবার চেষ্টা করুন।',
 	login_title: 'ফিরে আসতে স্বাগতম',
 	login_subtitle: 'আপনার অ্যাকাউন্টে সাইন ইন করুন',
@@ -283,14 +282,14 @@ const translation = {
 	login_continueWith: '{provider} দিয়ে চালিয়ে যান',
 	login_humanVerificationLoading: 'নিরাপত্তা যাচাই লোড হচ্ছে...',
 	login_humanVerificationLoadFailed:
-		'সিকিউরিটি চেক লোড করা যায়নি। পৃষ্ঠাটি পুনরায় লোড করুন এবং আবার চেষ্টা করুন।',
+		'নিরাপত্তা যাচাই লোড করা যায়নি। পৃষ্ঠাটি পুনরায় লোড করুন এবং আবার চেষ্টা করুন।',
 	login_humanVerificationUnavailable:
-		'মানুষ যাচাইকরণ এখন উপলব্ধ নয়। অনুগ্রহ করে প্রশাসকের সঙ্গে যোগাযোগ করুন।',
+		'নিরাপত্তা যাচাই এখন উপলব্ধ নয়। আপনার প্রশাসকের সাথে যোগাযোগ করুন।',
 	login_noMethodsAvailable:
 		'এই সংস্থার জন্য কোনও প্রমাণীকরণ পদ্ধতি সক্ষম নয়। আপনার প্রশাসকের সাথে যোগাযোগ করুন।',
 	login_passkeyPreparing: 'পাসকি প্রমাণীকরণ প্রস্তুত হচ্ছে...',
-	login_passkeyPrompt: 'আপনার ব্রাউজারে বা ডিভাইসে পাস কী অনুরোধটি পূরণ করুন।',
-	login_passkeyVerifying: 'প্রমাণীকরণের ফলাফল যাচাই করা।',
+	login_passkeyPrompt: 'আপনার ব্রাউজার বা ডিভাইসে পাসকি অনুরোধটি সম্পন্ন করুন।',
+	login_passkeyVerifying: 'প্রমাণীকরণের ফলাফল যাচাই করা হচ্ছে...',
 	login_methodsLoadFailed: 'প্রমাণীকরণ পদ্ধতি লোড করা যায়নি।',
 	login_organizationId: 'সংগঠনের আইডি',
 	login_directoryMigrationPasskeyRequired:
@@ -330,14 +329,14 @@ const translation = {
 	discover_error_manualRequired:
 		'আপনার সংগঠনটি স্বয়ংক্রিয়ভাবে সনাক্ত করা যায়নি। তার কোড বা সনাক্তকারী লিখুন।',
 	discover_error_invitationUnresolved: 'আমন্ত্রণ গ্রহণ করা সম্ভব হয়নি।',
-	discover_error_resolveFailed: 'সংগঠনটি শনাক্ত করা যায়নি',
+	discover_error_resolveFailed: 'সংগঠনটি শনাক্ত করা যায়নি।',
 	header_signUp: 'নিবন্ধন করুন',
 	header_login: 'সাইন ইন করুন',
 	header_logout: 'সাইন আউট',
 	logout_completeTitle: 'আপনি সাইন আউট করেছেন',
-	logout_completeDescription: 'আপনার সেশনটি নিরাপদে শেষ হয়েছে।',
+	logout_completeDescription: 'আপনার সেশন শেষ হয়েছে।',
 	landing_metaDescription:
-		'Authrim - ক্লাউডফ্লেয়ার ওয়ার্কার্সের সাথে নির্মিত একটি আধুনিক ওপেনআইডি কানেক্ট প্রোভাইডার।',
+		'Authrim হলো Cloudflare Workers-এ নির্মিত একটি OpenID Connect প্রোভাইডার।',
 	landing_providerBadge: 'ওপেনআইডি সংযোগ প্রদানকারী',
 	landing_signedInAs: 'যে অ্যাকাউন্টে সাইন ইন করা আছে:',
 	register_title: 'আপনার অ্যাকাউন্ট তৈরি করুন',
@@ -354,9 +353,9 @@ const translation = {
 		'এই সংস্থার জন্য কোনও নিবন্ধকরণ পদ্ধতি সক্ষম নয়। আপনার প্রশাসকের সাথে যোগাযোগ করুন।',
 	register_requiredFieldsMissing:
 		'এই নিবন্ধন ফর্মটিতে একটি প্রয়োজনীয় ক্ষেত্র অনুপস্থিত। আপনার প্রশাসকের সাথে যোগাযোগ করুন।',
-	register_passkeyPreparing: 'পাস কী রেজিস্ট্রেশন প্রস্তুতি।',
-	register_passkeyPrompt: 'আপনার ব্রাউজারে বা ডিভাইসে পাস কী অনুরোধটি পূরণ করুন।',
-	register_passkeyVerifying: 'নিবন্ধনের ফলাফল যাচাই করা।',
+	register_passkeyPreparing: 'পাসকি নিবন্ধন প্রস্তুত হচ্ছে...',
+	register_passkeyPrompt: 'আপনার ব্রাউজার বা ডিভাইসে পাসকি অনুরোধটি সম্পন্ন করুন।',
+	register_passkeyVerifying: 'নিবন্ধনের ফলাফল যাচাই করা হচ্ছে...',
 	register_invitation:
 		'আপনাকে {tenant}-এ আমন্ত্রণ জানানো হয়েছে। চালিয়ে যেতে আপনার অ্যাকাউন্ট তৈরি করুন।',
 	register_mobileDevice: 'মোবাইল ডিভাইস',
@@ -366,7 +365,7 @@ const translation = {
 	emailCode_title: 'আপনার ইমেইল চেক করুন',
 	emailCode_subtitle: 'আমরা একটি যাচাইকরণ কোড পাঠিয়েছি',
 	emailCode_instructions:
-		'আপনার ই-মেইলের ৬ অঙ্কের কোড লিখুন। কোডের মেয়াদ কতক্ষণ, তা ই-মেইলে লেখা আছে।',
+		'আপনার ইমেইলে আসা ৬ অঙ্কের কোড লিখুন। কোডের মেয়াদ কখন শেষ হবে তা জানতে ইমেইল দেখুন।',
 	emailCode_codeLabel: 'যাচাইকরণ কোড',
 	emailCode_verifyButton: 'যাচাই করুন',
 	emailCode_resendButton: 'কোড আবার পাঠান',
@@ -415,7 +414,7 @@ const translation = {
 	statement_pageExternal: 'এই নথিটি অন্য একটি সাইটে প্রকাশিত।',
 	statement_pageNotFound: 'এই বিবৃতিটি পাওয়া যায়নি।',
 	statement_pageUnavailable: 'বিবৃতিটি লোড করা যায়নি। পরে আবার চেষ্টা করুন।',
-	consent_item_version_updated: '{oldVersion} → {newVersion} আপডেট',
+	consent_item_version_updated: '{oldVersion} থেকে {newVersion}-এ আপডেট করা হয়েছে',
 	consent_item_required_badge: 'প্রয়োজনীয়',
 	consent_item_optional_badge: 'অপশনাল',
 	consent_item_processing_purpose: 'প্রক্রিয়াকরণের উদ্দেশ্য',
@@ -424,7 +423,7 @@ const translation = {
 	consent_release_saml_nameid: 'এই পরিষেবার জন্য আপনার শনাক্তকারী',
 	consent_release_saml_nameid_email: 'আপনার ইমেল ঠিকানা (এই পরিষেবার জন্য আপনার শনাক্তকারী)',
 	consent_release_hint:
-		'আবশ্যক হিসেবে চিহ্নিত আইটেমগুলো আপনি অনুমতি দিলে সবসময় শেয়ার করা হয়। যে ঐচ্ছিক আইটেম শেয়ার করতে চান না তার টিক তুলে দিন।',
+		'প্রয়োজনীয় হিসেবে চিহ্নিত আইটেমগুলো চালিয়ে গেলে সবসময় শেয়ার করা হয়। যে ঐচ্ছিক আইটেমগুলো শেয়ার করতে চান না, সেগুলোর টিক তুলে দিন।',
 	consent_release_purpose: 'উদ্দেশ্য',
 	consent_release_deferred: '(অনুমতির পরে তৈরি হবে)',
 	consent_release_carried_hint:
@@ -452,7 +451,7 @@ const translation = {
 	consent_delete_account_link: 'অ্যাকাউন্ট মুছে ফেলার অনুরোধ',
 	consent_block_message:
 		'চালিয়ে যেতে আপনাকে সব প্রয়োজনীয় সম্মতির বিষয়ে রাজি হতে হবে। রাজি না হলে অ্যাকাউন্ট মুছে ফেলার অনুরোধ করতে পারেন।',
-	error_title: 'উফ্ফ! কিছু একটা ভুল হয়েছে।',
+	error_title: 'কিছু একটা ভুল হয়েছে',
 	error_subtitle: 'আপনার অনুরোধ প্রক্রিয়া করার সময় একটি ত্রুটি ঘটেছে।',
 	error_contactSupport: 'যদি এই সমস্যাটি অব্যাহত থাকে, তাহলে দয়া করে সহায়তার সাথে যোগাযোগ করুন',
 	error_errorCode: 'ত্রুটি কোড',
@@ -566,7 +565,7 @@ const translation = {
 		'প্রমাণীকরণের সময় একটি ত্রুটি ঘটেছে। দয়া করে আবার চেষ্টা করুন।',
 	login_extError_reauthNotProven_title: 'সাইন-ইন নিশ্চিত হয়নি',
 	login_extError_reauthNotProven_message:
-		'আপনার সাইন-ইন প্রদানকারী নিশ্চিত করেনি যে আপনি আবার সাইন ইন করেছেন। আবার সাইন ইন করুন বা অন্য একটি পদ্ধতি বেছে নিন।',
+		'আপনার পরিচয় প্রদানকারী নতুন সাইন-ইন নিশ্চিত করেনি। আবার সাইন ইন করার চেষ্টা করুন অথবা অন্য কোনো পদ্ধতি বেছে নিন।',
 	login_extError_default_title: 'প্রমাণীকরণ ত্রুটি',
 	login_extError_default_message: 'বাহ্যিক প্রমাণীকরণের সময় একটি ত্রুটি ঘটেছে।',
 	login_signingInTo: 'যে অ্যাপ্লিকেশনে সাইন ইন করছেন:',

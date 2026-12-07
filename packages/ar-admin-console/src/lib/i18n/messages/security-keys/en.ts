@@ -51,7 +51,7 @@ export const enSecurityKeys: Record<keyof typeof jaSecurityKeys, string> = {
 	'sk.recovery.cancel': 'Cancel request',
 	'sk.recovery.cancelTitle': 'Cancel the recovery request?',
 	'sk.recovery.cancelBody': 'The key you registered for it will not be added.',
-	'sk.recovery.cancelled': 'The recovery request was cancelled.',
+	'sk.recovery.cancelled': 'The recovery request was canceled.',
 	'sk.error': 'The security key could not be changed. Please try again.',
 	'sk.error.notDeviceBound':
 		'Keys that sync (passkeys) cannot be used. Use a USB or NFC security key.',
@@ -63,7 +63,7 @@ export const enSecurityKeys: Record<keyof typeof jaSecurityKeys, string> = {
 		'Recovery cannot be requested because email cannot be sent. Set up email delivery.',
 	'sk.error.pending': 'A recovery request is already open.',
 	'sk.error.waiting': 'It cannot be completed yet. Please try again after {date}.',
-	'sk.error.cancelled': 'The confirmation was cancelled.',
+	'sk.error.cancelled': 'The confirmation was canceled.',
 	'sk.error.windowClosed':
 		'The window for registering a first key has closed. File a recovery request instead.',
 	'sk.addTotp': 'Add authenticator app',
@@ -97,7 +97,7 @@ export const enSecurityKeys: Record<keyof typeof jaSecurityKeys, string> = {
 	'sk.others.cancelTitle': 'Cancel the request of {email}?',
 	'sk.others.cancelBody':
 		'The key registered for it will not be added. The administrator and the tenant’s administrators are emailed.',
-	'sk.others.cancelled': 'The request was cancelled.',
+	'sk.others.cancelled': 'The request was canceled.',
 	'sk.others.noPermission': 'You are not allowed to do this.',
 	'sk.others.loadFailed': 'Recovery requests could not be loaded.'
 };

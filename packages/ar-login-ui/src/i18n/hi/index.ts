@@ -13,7 +13,7 @@ const translation = {
 	account_guestCode: 'सत्यापन कोड',
 	account_guestConfirm: 'पंजीकरण पूरा करें',
 	account_guestPending:
-		'पंजीकरण प्रक्रिया में है। पूरा होने की जाँच के लिए आप पुनः प्रयास कर सकते हैं।',
+		'पंजीकरण चल रहा है। यह पूरा हुआ या नहीं, यह देखने के लिए फिर से प्रयास करें।',
 	account_guestRetry: 'पुनः प्रयास करें',
 	account_guestError: 'पंजीकरण पूरा नहीं हो सका। सत्यापन कोड जाँचें या पुनः प्रयास करें।',
 	account_guestCollision:
@@ -83,7 +83,7 @@ const translation = {
 	account_refresh: 'रीफ़्रेश करें',
 	account_reauth: 'पुनः प्रमाणीकरण',
 	account_reauthRequired:
-		'हालिया प्रमाणीकरण की आवश्यकता होती है। पुनः प्रमाणीकरण और पुनः प्रयास करें।',
+		'हाल ही का साइन-इन आवश्यक है। अपनी पहचान सत्यापित करें और फिर से प्रयास करें।',
 	account_reauthTitle: 'पुनः प्रमाणीकरण',
 	account_reauthDescription:
 		'इस सुरक्षा संवेदनशील ऑपरेशन के साथ जारी रखने से पहले अपनी पहचान की पुष्टि करें।',
@@ -167,7 +167,8 @@ const translation = {
 	account_reauthTotpCodePlaceholder: '6 या 8 अंकों का कोड',
 	account_actionFailed: 'ऑपरेशन विफल रहा',
 	account_remainingLoginMethodRequired: 'इस विधि को हटाने से पहले एक और लॉगिन विधि जोड़ें।',
-	account_activityIncomplete: 'गतिविधि के परिणाम अधूरे हैं। कृपया बाद में फिर से कोशिश करें।',
+	account_activityIncomplete:
+		'सभी गतिविधियाँ लोड नहीं की जा सकीं। कृपया बाद में फिर से प्रयास करें।',
 	account_activityLoadMore: 'पुरानी गतिविधि लोड करें',
 	account_activityTitle: 'गतिविधि',
 	account_operationNameUpdated: 'नाम बदल दिया गया',
@@ -242,7 +243,7 @@ const translation = {
 	account_consentWithdrawConfirmStatement:
 		'{name} पर अपनी स्वीकृति वापस लें? यदि यह आवश्यक है, तो अगली बार साइन इन करने पर आपसे दोबारा स्वीकृति माँगी जाएगी।',
 	account_consentWithdrawn: 'सहमति वापस ले ली गई।',
-	account_consentWithdrawGone: 'यह सहमति पहले ही हट चुकी है। सूची ताज़ा की गई।',
+	account_consentWithdrawGone: 'यह सहमति अब सक्रिय नहीं है। सूची रीफ़्रेश कर दी गई है।',
 	account_consentWithdrawFailed: 'सहमति वापस नहीं ली जा सकी। फिर से कोशिश करें।',
 	login_title: 'वापस आपका स्वागत है',
 	login_subtitle: 'अपने खाते में साइन इन करें',
@@ -280,12 +281,12 @@ const translation = {
 	login_humanVerificationLoadFailed:
 		'सुरक्षा जाँच लोड नहीं की जा सकी। पृष्ठ को फिर से लोड करें और पुनः प्रयास करें।',
 	login_humanVerificationUnavailable:
-		'मानव सत्यापन अभी उपलब्ध नहीं है। कृपया अपने व्यवस्थापक से संपर्क करें।',
+		'सुरक्षा जाँच अभी उपलब्ध नहीं है। अपने प्रशासक से संपर्क करें।',
 	login_noMethodsAvailable:
 		'इस संगठन के लिए कोई प्रमाणीकरण विधि सक्षम नहीं है। अपने प्रशासक से संपर्क करें।',
 	login_passkeyPreparing: 'पासकी प्रमाणीकरण तैयार हो रहा है...',
 	login_passkeyPrompt: 'अपने ब्राउज़र या डिवाइस पर पासकी अनुरोध पूरा करें।',
-	login_passkeyVerifying: 'प्रमाणीकरण परिणाम का सत्यापन।',
+	login_passkeyVerifying: 'प्रमाणीकरण परिणाम सत्यापित किया जा रहा है...',
 	login_methodsLoadFailed: 'प्रमाणीकरण विधियों को लोड नहीं किया जा सका।',
 	login_organizationId: 'संगठन आईडी',
 	login_directoryMigrationPasskeyRequired:
@@ -325,14 +326,13 @@ const translation = {
 	discover_error_manualRequired:
 		'आपका संगठन स्वचालित रूप से पहचाना नहीं जा सका। उसका कोड या पहचानकर्ता दर्ज करें।',
 	discover_error_invitationUnresolved: 'निमंत्रण को संसाधित नहीं किया जा सका।',
-	discover_error_resolveFailed: 'संगठन की पहचान नहीं की जा सकी',
+	discover_error_resolveFailed: 'संगठन की पहचान नहीं की जा सकी।',
 	header_signUp: 'साइन अप करें',
 	header_login: 'साइन इन करें',
 	header_logout: 'साइन आउट करें',
 	logout_completeTitle: 'आप साइन आउट हो गए हैं',
-	logout_completeDescription: 'आपका सत्र सुरक्षित रूप से समाप्त हो गया है।',
-	landing_metaDescription:
-		'Authrim - क्लाउडफ्लेयर वर्कर्स के साथ निर्मित एक आधुनिक ओपनआईडी कनेक्ट प्रदाता।',
+	logout_completeDescription: 'आपका सत्र समाप्त हो गया है।',
+	landing_metaDescription: 'Authrim, Cloudflare Workers पर निर्मित एक OpenID Connect प्रदाता है।',
 	landing_providerBadge: 'OpenID कनेक्ट प्रदाता',
 	landing_signedInAs: 'इस रूप में साइन इन:',
 	register_title: 'अपना खाता बनाएं',
@@ -348,9 +348,9 @@ const translation = {
 		'इस संगठन के लिए कोई पंजीकरण विधि सक्षम नहीं है। अपने प्रशासक से संपर्क करें।',
 	register_requiredFieldsMissing:
 		'इस पंजीकरण पत्र में एक आवश्यक फ़ील्ड गायब है। अपने प्रशासक से संपर्क करें।',
-	register_passkeyPreparing: 'पास कुंजी पंजीकरण की तैयारी।',
-	register_passkeyPrompt: 'अपने ब्राउज़र में या अपने डिवाइस पर पासवर्ड कुंजी अनुरोध को पूरा करें।',
-	register_passkeyVerifying: 'पंजीकरण परिणाम का सत्यापन।',
+	register_passkeyPreparing: 'पासकी पंजीकरण तैयार हो रहा है...',
+	register_passkeyPrompt: 'अपने ब्राउज़र या डिवाइस पर पासकी अनुरोध पूरा करें।',
+	register_passkeyVerifying: 'पंजीकरण परिणाम सत्यापित किया जा रहा है...',
 	register_invitation: 'आपको {tenant} में आमंत्रित किया गया था। जारी रखने के लिए अपना खाता बनाएं।',
 	register_mobileDevice: 'मोबाइल डिवाइस',
 	register_desktopDevice: 'डेस्कटॉप',
@@ -358,7 +358,7 @@ const translation = {
 	emailCode_title: 'अपने ईमेल की जाँच करें',
 	emailCode_subtitle: 'हमने एक सत्यापन कोड भेजा है',
 	emailCode_instructions:
-		'अपने ईमेल से 6 अंकों का कोड दर्ज करें। कोड कितनी देर मान्य है, यह ईमेल में लिखा है।',
+		'अपने ईमेल में आया 6 अंकों का कोड दर्ज करें। कोड कब समाप्त होगा, यह जानने के लिए ईमेल देखें।',
 	emailCode_codeLabel: 'सत्यापन कोड',
 	emailCode_verifyButton: 'सत्यापित करें',
 	emailCode_resendButton: 'फिर से कोड भेजें',
@@ -406,7 +406,7 @@ const translation = {
 	statement_pageExternal: 'यह दस्तावेज़ किसी दूसरी साइट पर प्रकाशित है।',
 	statement_pageNotFound: 'यह विवरण नहीं मिला।',
 	statement_pageUnavailable: 'विवरण लोड नहीं हो सका। बाद में फिर से कोशिश करें।',
-	consent_item_version_updated: '{oldVersion} → {newVersion} अद्यतन',
+	consent_item_version_updated: '{oldVersion} से {newVersion} पर अपडेट किया गया',
 	consent_item_required_badge: 'आवश्यक',
 	consent_item_optional_badge: 'वैकल्पिक',
 	consent_item_processing_purpose: 'प्रसंस्करण का उद्देश्य',
@@ -415,7 +415,7 @@ const translation = {
 	consent_release_saml_nameid: 'इस सेवा के लिए आपका पहचानकर्ता',
 	consent_release_saml_nameid_email: 'आपका ईमेल पता (इस सेवा के लिए आपके पहचानकर्ता के रूप में)',
 	consent_release_hint:
-		'आवश्यक के रूप में चिह्नित आइटम अनुमति देने पर हमेशा साझा किए जाते हैं। जो वैकल्पिक आइटम साझा नहीं करना चाहते, उनका चयन हटा दें।',
+		'आवश्यक के रूप में चिह्नित आइटम जारी रखने पर हमेशा साझा किए जाते हैं। जिन वैकल्पिक आइटम को आप साझा नहीं करना चाहते, उनका चयन हटा दें।',
 	consent_release_purpose: 'उद्देश्य',
 	consent_release_deferred: '(अनुमति के बाद बनाया जाएगा)',
 	consent_release_carried_hint:
@@ -443,7 +443,7 @@ const translation = {
 	consent_delete_account_link: 'खाता हटाने का अनुरोध',
 	consent_block_message:
 		'आपको जारी रखने के लिए सभी आवश्यक सहमति वस्तुओं से सहमत होना चाहिए। यदि आप सहमत नहीं हैं, तो आप खाता हटाने का अनुरोध कर सकते हैं।',
-	error_title: 'ओह! कुछ गड़बड़ हो गई',
+	error_title: 'कुछ गड़बड़ हो गई',
 	error_subtitle: 'आपके अनुरोध को संसाधित करते समय एक त्रुटि हुई।',
 	error_contactSupport: 'यदि यह समस्या बनी रहती है, तो कृपया सहायता से संपर्क करें',
 	error_errorCode: 'त्रुटि कोड',
@@ -557,7 +557,7 @@ const translation = {
 		'प्रमाणीकरण के दौरान एक त्रुटि हुई। कृपया पुनः प्रयास करें।',
 	login_extError_reauthNotProven_title: 'साइन-इन की पुष्टि नहीं हुई',
 	login_extError_reauthNotProven_message:
-		'आपके साइन-इन प्रदाता ने पुष्टि नहीं की कि आपने फिर से साइन इन किया। फिर से साइन इन करें या कोई अन्य तरीका चुनें।',
+		'आपके पहचान प्रदाता ने नए साइन-इन की पुष्टि नहीं की। फिर से साइन इन करने का प्रयास करें या कोई अन्य तरीका चुनें।',
 	login_extError_default_title: 'प्रमाणीकरण त्रुटि',
 	login_extError_default_message: 'बाहरी प्रमाणीकरण के दौरान एक त्रुटि हुई।',
 	login_signingInTo: 'इसमें साइन इन किया जा रहा है:',

@@ -12,8 +12,7 @@ const th = createTranslation({
 	account_guestPasskey: 'ลงทะเบียนด้วยพาสคีย์',
 	account_guestCode: 'รหัสยืนยัน',
 	account_guestConfirm: 'ยืนยันการลงทะเบียน',
-	account_guestPending:
-		'กำลังดำเนินการลงทะเบียน คุณสามารถลองอีกครั้งเพื่อตรวจสอบว่าเสร็จสมบูรณ์แล้วหรือไม่',
+	account_guestPending: 'กำลังดำเนินการลงทะเบียน ลองอีกครั้งเพื่อตรวจสอบว่าเสร็จสมบูรณ์แล้วหรือไม่',
 	account_guestRetry: 'ลองอีกครั้ง',
 	account_guestError: 'ไม่สามารถลงทะเบียนให้เสร็จสมบูรณ์ได้ โปรดตรวจสอบรหัสยืนยันหรือลองอีกครั้ง',
 	account_guestCollision:
@@ -82,7 +81,8 @@ const th = createTranslation({
 	account_loadFailed: 'โหลดข้อมูลบัญชีไม่ได้',
 	account_refresh: 'รีเฟรช',
 	account_reauth: 'ยืนยันตัวตนอีกครั้ง',
-	account_reauthRequired: 'จำเป็นต้องยืนยันตัวตนล่าสุด โปรดยืนยันตัวตนอีกครั้งแล้วลองใหม่',
+	account_reauthRequired:
+		'จำเป็นต้องมีการเข้าสู่ระบบเมื่อไม่นานมานี้ โปรดยืนยันตัวตนแล้วลองอีกครั้ง',
 	account_reauthTitle: 'การยืนยันตัวตนอีกครั้ง',
 	account_reauthDescription: 'ยืนยันตัวตนของคุณก่อนดำเนินการที่มีความสำคัญด้านความปลอดภัยนี้ต่อ',
 	account_reauthWithPasskey: 'ยืนยันตัวตนอีกครั้งด้วยพาสคีย์',
@@ -164,7 +164,7 @@ const th = createTranslation({
 	account_reauthTotpCodePlaceholder: 'รหัส 6 หรือ 8 หลัก',
 	account_actionFailed: 'ดำเนินการไม่สำเร็จ',
 	account_remainingLoginMethodRequired: 'เพิ่มวิธีเข้าสู่ระบบอื่นก่อนลบวิธีนี้',
-	account_activityIncomplete: 'ผลกิจกรรมยังไม่ครบถ้วน โปรดลองอีกครั้งในภายหลัง',
+	account_activityIncomplete: 'ไม่สามารถโหลดกิจกรรมทั้งหมดได้ โปรดลองอีกครั้งในภายหลัง',
 	account_activityLoadMore: 'โหลดกิจกรรมก่อนหน้า',
 	account_activityTitle: 'กิจกรรม',
 	account_operationNameUpdated: 'เปลี่ยนชื่อแล้ว',
@@ -240,7 +240,7 @@ const th = createTranslation({
 	account_consentWithdrawConfirmStatement:
 		'ถอนการยอมรับ {name} ของคุณหรือไม่ หากเป็นรายการที่จำเป็น คุณจะถูกขอให้ยอมรับอีกครั้งเมื่อลงชื่อเข้าใช้ครั้งถัดไป',
 	account_consentWithdrawn: 'ถอนความยินยอมแล้ว',
-	account_consentWithdrawGone: 'ไม่มีความยินยอมนี้แล้ว รีเฟรชรายการแล้ว',
+	account_consentWithdrawGone: 'ความยินยอมนี้ไม่ได้ใช้งานแล้ว รีเฟรชรายการแล้ว',
 	account_consentWithdrawFailed: 'ไม่สามารถถอนความยินยอมได้ โปรดลองอีกครั้ง',
 	login_title: 'ยินดีต้อนรับกลับ',
 	login_subtitle: 'เข้าสู่ระบบบัญชีของคุณ',
@@ -278,7 +278,7 @@ const th = createTranslation({
 	login_humanVerificationLoadFailed:
 		'โหลดการตรวจสอบความปลอดภัยไม่ได้ โปรดโหลดหน้าใหม่แล้วลองอีกครั้ง',
 	login_humanVerificationUnavailable:
-		'การยืนยันว่าเป็นมนุษย์ไม่พร้อมใช้งานในขณะนี้ โปรดติดต่อผู้ดูแลระบบ',
+		'การตรวจสอบความปลอดภัยไม่พร้อมใช้งานในขณะนี้ โปรดติดต่อผู้ดูแลระบบ',
 	login_noMethodsAvailable: 'องค์กรนี้ไม่ได้เปิดใช้วิธียืนยันตัวตน โปรดติดต่อผู้ดูแลระบบ',
 	login_passkeyPreparing: 'กำลังเตรียมการยืนยันตัวตนด้วยพาสคีย์',
 	login_passkeyPrompt: 'ดำเนินการตามคำขอพาสคีย์ในเบราว์เซอร์หรือบนอุปกรณ์ของคุณให้เสร็จ',
@@ -322,9 +322,8 @@ const th = createTranslation({
 	header_login: 'เข้าสู่ระบบ',
 	header_logout: 'ออกจากระบบ',
 	logout_completeTitle: 'ออกจากระบบแล้ว',
-	logout_completeDescription: 'เซสชันของคุณสิ้นสุดอย่างปลอดภัยแล้ว',
-	landing_metaDescription:
-		'Authrim - ผู้ให้บริการ OpenID Connect สมัยใหม่ที่สร้างบน Cloudflare Workers',
+	logout_completeDescription: 'เซสชันของคุณสิ้นสุดลงแล้ว',
+	landing_metaDescription: 'Authrim เป็นผู้ให้บริการ OpenID Connect ที่สร้างบน Cloudflare Workers',
 	landing_providerBadge: 'ผู้ให้บริการ OpenID Connect',
 	landing_signedInAs: 'เข้าสู่ระบบในชื่อ',
 	register_title: 'สร้างบัญชีของคุณ',
@@ -348,7 +347,7 @@ const th = createTranslation({
 	register_metaDescription: 'สร้างบัญชีด้วยพาสคีย์ รหัสทางอีเมล หรือวิธีอื่นที่ใช้งานได้',
 	emailCode_title: 'ตรวจสอบอีเมลของคุณ',
 	emailCode_subtitle: 'เราได้ส่งรหัสยืนยันไปยัง',
-	emailCode_instructions: 'กรอกรหัส 6 หลักจากอีเมลของคุณ อีเมลระบุว่ารหัสใช้ได้นานเท่าใด',
+	emailCode_instructions: 'กรอกรหัส 6 หลักจากอีเมลของคุณ ตรวจสอบเวลาหมดอายุของรหัสได้ในอีเมล',
 	emailCode_codeLabel: 'รหัสยืนยัน',
 	emailCode_verifyButton: 'ยืนยัน',
 	emailCode_resendButton: 'ส่งรหัสอีกครั้ง',
@@ -405,7 +404,7 @@ const th = createTranslation({
 	consent_release_saml_nameid: 'ตัวระบุของคุณสำหรับบริการนี้',
 	consent_release_saml_nameid_email: 'ที่อยู่อีเมลของคุณ (เป็นตัวระบุสำหรับบริการนี้)',
 	consent_release_hint:
-		'รายการที่ทำเครื่องหมายว่าจำเป็นจะถูกแชร์เสมอเมื่อคุณอนุญาต ยกเลิกการเลือกรายการที่ไม่บังคับซึ่งคุณไม่ต้องการแชร์',
+		'รายการที่ทำเครื่องหมายว่าจำเป็นจะถูกแชร์เสมอเมื่อคุณดำเนินการต่อ ยกเลิกการเลือกรายการที่เลือกได้ซึ่งคุณไม่ต้องการแชร์',
 	consent_release_purpose: 'วัตถุประสงค์',
 	consent_release_deferred: '(สร้างหลังจากอนุญาต)',
 	consent_release_carried_hint:
@@ -543,7 +542,7 @@ const th = createTranslation({
 	login_extError_callbackFailed_message: 'เกิดข้อผิดพลาดระหว่างยืนยันตัวตน โปรดลองอีกครั้ง',
 	login_extError_reauthNotProven_title: 'ไม่สามารถยืนยันการลงชื่อเข้าใช้',
 	login_extError_reauthNotProven_message:
-		'ผู้ให้บริการลงชื่อเข้าใช้ไม่ได้ยืนยันว่าคุณลงชื่อเข้าใช้อีกครั้ง โปรดลงชื่อเข้าใช้อีกครั้งหรือเลือกวิธีอื่น',
+		'ผู้ให้บริการข้อมูลประจำตัวไม่ได้ยืนยันการเข้าสู่ระบบครั้งใหม่ โปรดลองเข้าสู่ระบบอีกครั้งหรือเลือกวิธีอื่น',
 	login_extError_default_title: 'ข้อผิดพลาดในการยืนยันตัวตน',
 	login_extError_default_message: 'เกิดข้อผิดพลาดระหว่างการยืนยันตัวตนภายนอก',
 	login_signingInTo: 'กำลังเข้าสู่ระบบ',

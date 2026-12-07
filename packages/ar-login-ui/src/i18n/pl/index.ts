@@ -13,7 +13,7 @@ const translation = {
 	account_guestCode: 'Kod weryfikacyjny',
 	account_guestConfirm: 'Zakończ rejestrację',
 	account_guestPending:
-		'Rejestracja jest w toku. Możesz spróbować ponownie, aby sprawdzić, czy została zakończona.',
+		'Rejestracja jest w toku. Spróbuj ponownie, aby sprawdzić, czy została zakończona.',
 	account_guestRetry: 'Spróbuj ponownie',
 	account_guestError:
 		'Nie udało się zakończyć rejestracji. Sprawdź kod weryfikacyjny lub spróbuj ponownie.',
@@ -84,10 +84,10 @@ const translation = {
 	account_refresh: 'Odśwież',
 	account_reauth: 'Uwierzytelnij ponownie',
 	account_reauthRequired:
-		'Wymagane jest ponowne uwierzytelnienie. Potwierdź swoją tożsamość i spróbuj ponownie.',
+		'Wymagane jest niedawne logowanie. Potwierdź swoją tożsamość i spróbuj ponownie.',
 	account_reauthTitle: 'Potwierdź swoją tożsamość',
 	account_reauthDescription: 'Potwierdź tożsamość przed kontynuacją tej operacji.',
-	account_reauthWithPasskey: 'Potwierdź ponownie przez Passkey',
+	account_reauthWithPasskey: 'Potwierdź kluczem dostępu',
 	account_reauthWithEmailCode: 'Potwierdź ponownie kodem e-mail',
 	account_reauthEmailCodeSent: 'Kod weryfikacyjny został wysłany na adres {email}.',
 	account_reauthEmailCodePlaceholder: '6-cyfrowy kod',
@@ -136,18 +136,18 @@ const translation = {
 	account_operationSocialUnlinked: 'Odłączono konto zewnętrzne',
 	account_passkeyUnsupported: 'Ta przeglądarka nie obsługuje rejestracji kluczy dostępu.',
 	account_passkeyRegistrationCancelled:
-		'Rejestracja Passkey została anulowana lub zakończona. Proszę spróbować jeszcze raz.',
+		'Rejestracja klucza dostępu została anulowana lub przekroczyła limit czasu. Spróbuj ponownie.',
 	account_passkeyAlreadyRegistered: 'Ten klucz dostępu jest już zarejestrowany na tym koncie.',
 	account_passkeyRegistrationInterrupted:
-		'Rejestracja Passkey została przerwana. Proszę spróbować jeszcze raz.',
+		'Rejestracja klucza dostępu została przerwana. Spróbuj ponownie.',
 	account_passkeyAuthenticatorUnsupported:
 		'Ten moduł uwierzytelniający nie spełnia wymagań klucza dostępu. Spróbuj użyć innego.',
 	account_passkeyAuthenticatorUnavailable:
 		'Moduł uwierzytelniający nie mógł ukończyć rejestracji klucza dostępu. Spróbuj ponownie lub użyj innego.',
 	account_passkeyConfigurationError:
-		'Rejestracja Passkey nie jest dostępna na tej stronie. Skontaktuj się z wsparciem, jeśli problem trwa.',
+		'Rejestracja klucza dostępu nie jest dostępna na tej stronie. Skontaktuj się z pomocą techniczną, jeśli problem nie ustąpi.',
 	account_passkeyRegistrationFailed:
-		'Rejestracja Passkey nie powiodła się. Proszę spróbować jeszcze raz.',
+		'Rejestracja klucza dostępu nie powiodła się. Spróbuj ponownie.',
 	account_totp: 'Aplikacje uwierzytelniające',
 	account_totpName: 'Nazwa aplikacji uwierzytelniającej',
 	account_totpDefaultName: 'Aplikacja uwierzytelniająca',
@@ -169,7 +169,7 @@ const translation = {
 	account_reauthTotpCodePlaceholder: '6- lub 8-cyfrowy kod',
 	account_actionFailed: 'Operacja zawiodła.',
 	account_remainingLoginMethodRequired: 'Dodaj inną metodę logowania przed usunięciem tej metody.',
-	account_activityIncomplete: 'Wyniki aktywności są niepełne. Spróbuj ponownie później.',
+	account_activityIncomplete: 'Nie udało się wczytać całej aktywności. Spróbuj ponownie później.',
 	account_activityLoadMore: 'Wczytaj starsze aktywności',
 	account_activityTitle: 'Aktywność',
 	account_operationNameUpdated: 'Zmieniono nazwę',
@@ -245,7 +245,7 @@ const translation = {
 	account_consentWithdrawConfirmStatement:
 		'Cofnąć zgodę na {name}? Jeśli jest wymagana, przy następnym logowaniu zostaniesz poproszony o ponowną zgodę.',
 	account_consentWithdrawn: 'Zgoda została cofnięta.',
-	account_consentWithdrawGone: 'Ta zgoda już nie istnieje. Lista została odświeżona.',
+	account_consentWithdrawGone: 'Ta zgoda nie jest już aktywna. Lista została odświeżona.',
 	account_consentWithdrawFailed: 'Nie udało się cofnąć zgody. Spróbuj ponownie.',
 	login_title: 'Witamy ponownie',
 	login_subtitle: 'Zaloguj się na swoje konto',
@@ -276,14 +276,14 @@ const translation = {
 	login_errorDirectoryInvalidCredentials: 'Nazwa użytkownika lub hasło jest nieprawidłowe',
 	login_errorDirectoryUnavailable: 'Logowanie do katalogu jest tymczasowo niedostępne',
 	login_errorDirectoryUnmapped: 'Konto tego katalogu nie jest powiązane z użytkownikiem Authrim',
-	login_errorDirectoryFailed: 'Nie udało się zalogować się do katalogu',
+	login_errorDirectoryFailed: 'Nie udało się zalogować do katalogu',
 	login_orContinueWith: 'Lub kontynuuj za pomocą',
 	login_continueWith: 'Kontynuuj za pomocą {provider}',
 	login_humanVerificationLoading: 'Sprawdzanie bezpieczeństwa...',
 	login_humanVerificationLoadFailed:
-		'Nie udało się wczytać zabezpieczenia. Odśwież stronę i spróbuj ponownie.',
+		'Nie udało się wczytać sprawdzania bezpieczeństwa. Odśwież stronę i spróbuj ponownie.',
 	login_humanVerificationUnavailable:
-		'Weryfikacja, że jesteś człowiekiem, jest obecnie niedostępna. Skontaktuj się z administratorem.',
+		'Sprawdzanie bezpieczeństwa jest obecnie niedostępne. Skontaktuj się z administratorem.',
 	login_noMethodsAvailable:
 		'Żadna metoda uwierzytelniania nie jest włączona do tej organizacji. Skontaktuj się ze swoim administratorem.',
 	login_passkeyPreparing: 'Przygotowywanie uwierzytelniania kluczem dostępu…',
@@ -297,7 +297,8 @@ const translation = {
 		'Logowanie do katalogu jest tymczasowo niedostępne. Kontynuuj za pomocą kodu e-mail.',
 	login_directoryVerificationCodeSent: 'Kod weryfikacyjny został wysłany na adres {email}.',
 	login_directoryMigrationPasskeyName: 'Klucz do migracji katalogu',
-	login_metaDescription: 'Zaloguj się za pomocą Passkey, kodu e-mail lub innej dostępnej metody.',
+	login_metaDescription:
+		'Zaloguj się za pomocą klucza dostępu, kodu e-mail lub innej dostępnej metody.',
 	runtime_screenUnavailable:
 		'Żaden ekran nie jest skonfigurowany do tego kroku. Skontaktuj się ze swoim administratorem.',
 	discover_pageTitle: 'Wybierz swoją organizację',
@@ -328,18 +329,17 @@ const translation = {
 	discover_error_manualRequired:
 		'Nie udało się automatycznie rozpoznać Twojej organizacji. Wprowadź jej kod lub identyfikator.',
 	discover_error_invitationUnresolved: 'Zaproszenie nie mogło zostać przetworzone.',
-	discover_error_resolveFailed: 'Nie udało się rozpoznać organizacji',
+	discover_error_resolveFailed: 'Nie udało się rozpoznać organizacji.',
 	header_signUp: 'Zarejestruj się',
 	header_login: 'Zaloguj się',
 	header_logout: 'Wyloguj się',
 	logout_completeTitle: 'Wylogowano',
-	logout_completeDescription: 'Twoja sesja zakończyła się bezpiecznie.',
-	landing_metaDescription:
-		'Authrim — nowoczesny dostawca OpenID Connect oparty na Cloudflare Workers.',
+	logout_completeDescription: 'Twoja sesja została zakończona.',
+	landing_metaDescription: 'Authrim to dostawca OpenID Connect oparty na Cloudflare Workers.',
 	landing_providerBadge: 'Dostawca OpenID Connect',
 	landing_signedInAs: 'Zalogowano jako:',
 	register_title: 'Utwórz konto',
-	register_subtitle: 'Zacznij od Authrima.',
+	register_subtitle: 'Zacznij korzystać z Authrim',
 	register_createWithPasskey: 'Utwórz konto za pomocą klucza dostępu',
 	register_sendCode: 'Wyślij kod e-mailem',
 	register_createWithTotp: 'Utwórz konto z aplikacją 2FA',
@@ -363,7 +363,7 @@ const translation = {
 	emailCode_title: 'Sprawdź pocztę',
 	emailCode_subtitle: 'Wysłaliśmy kod weryfikacyjny do',
 	emailCode_instructions:
-		'Wpisz 6-cyfrowy kod z poczty e-mail. W wiadomości podano, jak długo kod jest ważny.',
+		'Wpisz 6-cyfrowy kod z wiadomości e-mail. Sprawdź w niej, kiedy kod wygasa.',
 	emailCode_codeLabel: 'Kod weryfikacyjny',
 	emailCode_verifyButton: 'Sprawdź',
 	emailCode_resendButton: 'Wyślij kod ponownie',
@@ -411,7 +411,7 @@ const translation = {
 	statement_pageExternal: 'Ten dokument jest opublikowany w innej witrynie.',
 	statement_pageNotFound: 'Nie znaleziono tego oświadczenia.',
 	statement_pageUnavailable: 'Nie udało się wczytać oświadczenia. Spróbuj ponownie później.',
-	consent_item_version_updated: '{oldVersion} → {newVersion} zaktualizowane',
+	consent_item_version_updated: 'Zaktualizowano z {oldVersion} do {newVersion}',
 	consent_item_required_badge: 'Wymagane',
 	consent_item_optional_badge: 'Opcjonalne',
 	consent_item_processing_purpose: 'Cel przetwarzania',
@@ -420,7 +420,7 @@ const translation = {
 	consent_release_saml_nameid: 'Twój identyfikator w tej usłudze',
 	consent_release_saml_nameid_email: 'Twój adres e-mail (jako identyfikator w tej usłudze)',
 	consent_release_hint:
-		'Elementy oznaczone jako wymagane są zawsze udostępniane, jeśli wyrazisz zgodę. Odznacz elementy opcjonalne, których nie chcesz udostępniać.',
+		'Elementy oznaczone jako Wymagane są zawsze udostępniane po przejściu dalej. Odznacz opcjonalne elementy, których nie chcesz udostępniać.',
 	consent_release_purpose: 'Cel',
 	consent_release_deferred: '(wygenerowane po zgodzie)',
 	consent_release_carried_hint:
@@ -448,7 +448,7 @@ const translation = {
 	consent_delete_account_link: 'Żądanie usunięcia konta',
 	consent_block_message:
 		'Musisz zgodzić się na wszystkie wymagane punkty zgody na kontynuację. Jeśli nie zgadzasz się, możesz zażądać usunięcia konta.',
-	error_title: 'Ups! Coś poszło nie tak.',
+	error_title: 'Coś poszło nie tak',
 	error_subtitle: 'Wystąpił błąd podczas przetwarzania Twojego żądania.',
 	error_contactSupport: 'Jeśli problem będzie się powtarzać, skontaktuj się z pomocą techniczną.',
 	error_errorCode: 'Kod błędu',
@@ -524,8 +524,8 @@ const translation = {
 	ciba_errorNoLongerWaiting:
 		'Nie udało się potwierdzić Twojej odpowiedzi, ale to żądanie już nie oczekuje.',
 	reauth_title: 'Sprawdź swoją tożsamość',
-	reauth_subtitle: 'Dla bezpieczeństwa, proszę ponownie uwierzytelnić, aby kontynuować.',
-	reauth_verifyWithPasskey: 'Sprawdź przy użyciu Passkey',
+	reauth_subtitle: 'Ze względów bezpieczeństwa potwierdź ponownie tożsamość, aby kontynuować.',
+	reauth_verifyWithPasskey: 'Potwierdź kluczem dostępu',
 	reauth_verifyWithEmailCode: 'Potwierdź kodem e-mail',
 	reauth_verifyWithTotp: 'Potwierdź w aplikacji 2FA',
 	callback_title: 'Logowanie',
@@ -561,7 +561,7 @@ const translation = {
 		'Wystąpił błąd podczas uwierzytelniania. Spróbuj ponownie.',
 	login_extError_reauthNotProven_title: 'Nie potwierdzono logowania',
 	login_extError_reauthNotProven_message:
-		'Twój dostawca logowania nie potwierdził, że zalogowałeś się ponownie. Zaloguj się ponownie lub wybierz inną metodę.',
+		'Dostawca tożsamości nie potwierdził ponownego logowania. Spróbuj zalogować się ponownie lub wybierz inną metodę.',
 	login_extError_default_title: 'Błąd uwierzytelniania',
 	login_extError_default_message: 'Wystąpił błąd podczas uwierzytelniania zewnętrznego.',
 	login_signingInTo: 'Logowanie do',

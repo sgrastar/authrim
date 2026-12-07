@@ -36,7 +36,7 @@ describe('the email-code page, Back to the app (real DOM)', () => {
 		const { getByRole } = render(VerifyEmailCodeView, {
 			props: { ...base, backHref: '/login?saml_request_id=r&saml_login_nonce=n' }
 		});
-		expect(getByRole('link', { name: /back to login/iu }).getAttribute('href')).toBe(
+		expect(getByRole('link', { name: /back to sign in/iu }).getAttribute('href')).toBe(
 			'/login?saml_request_id=r&saml_login_nonce=n'
 		);
 	});

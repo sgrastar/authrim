@@ -1,5 +1,5 @@
 /**
- * Keyring as a step-up second factor: the presentation dialog and its enrolment. Spread into
+ * Keyring as a step-up second factor: the presentation dialog and its enrollment. Spread into
  * `../en.ts`.
  */
 export const enKeyringPresentation = {
@@ -27,7 +27,7 @@ export const enKeyringPresentation = {
 	'kp.failed.stale':
 		'The confirmation this rests on is no longer fresh. Start the operation again.',
 	'kp.error': 'The request could not be started.',
-	'kp.error.cancelled': 'The confirmation was cancelled.',
+	'kp.error.cancelled': 'The confirmation was canceled.',
 	'kp.error.notRegistered': 'No Keyring credential is registered as a second factor yet.',
 	'kp.error.notEligible': 'You cannot use the admin credential at the moment.',
 	'kp.error.unavailable': 'Keyring is not available in this environment.',

@@ -199,17 +199,17 @@ export const de = {
 	'app.language': 'Sprache',
 	'plat.inherit.title': 'Einstellungen hier gelten als Vorgabe für alle Mandanten',
 	'plat.inherit.body':
-		'Eine Änderung erreicht jeden Mandanten, der diese Einstellung nicht überschrieben hat. Jeder Mandant kann sie im eigenen Wirkungsbereich überschreiben (das Überschreiben lässt sich auch sperren).',
+		'Änderungen gelten für jeden Mandanten, der diese Einstellung nicht überschrieben hat. Jeder Mandant kann sie im eigenen Wirkungsbereich überschreiben (das Überschreiben kann auch untersagt werden).',
 	'plat.inherit.pill': 'Vorgabe für alle Mandanten',
 	'plat.inherit.tag': '',
 	'plat.lookup.title': 'Über alle Mandanten hinweg suchen',
 	'plat.lookup.body':
-		'Hier wird nachgeschlagen, nicht konfiguriert. Eine Kennung wie eine E-Mail-Adresse führt zu Mandant und Konto, und von dort geht es in diesen Mandanten weiter. Grundlage ist das Kontoverzeichnis mit blind indizierten Kennungen.',
+		'Dieser Bereich dient der Suche, nicht der Konfiguration. Suchen Sie über das Kontoverzeichnis anhand einer Kennung wie einer E-Mail-Adresse nach Mandant und Konto und öffnen Sie diesen Mandanten.',
 	'plat.lookup.pill': 'Mandantenübergreifende Suche',
 	'plat.lookup.tag': 'Suche',
 	'plat.tenant.title': 'Hier nicht einstellbar',
 	'plat.tenant.body':
-		'Der Wert unterscheidet sich je Mandant, deshalb gibt es keine plattformweite Vorgabe. Wechseln Sie in den Wirkungsbereich eines Mandanten.',
+		'Diese Einstellung unterscheidet sich je Mandant, daher gibt es keine plattformweite Vorgabe. Wechseln Sie in den Wirkungsbereich eines Mandanten, um sie zu konfigurieren.',
 	'plat.tenant.pill': 'Nur im Mandanten',
 	'plat.tenant.tag': 'Mandant',
 	'plat.template.title': 'Geteilt wird nur die Verbindungsdefinition',
@@ -232,8 +232,8 @@ export const de = {
 	'notify.short.info': 'Info.',
 	'notify.dismiss': 'Entfernen',
 	'notify.hint.critical': 'Eine Störung liegt vor',
-	'notify.hint.high': 'Eine Störung droht, wenn nichts geschieht',
-	'notify.hint.caution': 'Keine Störung, aber ein Problem',
+	'notify.hint.high': 'Führt wahrscheinlich zu einer Störung, wenn nichts unternommen wird',
+	'notify.hint.caution': 'Erfordert Aufmerksamkeit, auch wenn keine Störung vorliegt',
 	'notify.hint.info': 'Alles andere',
 	'scope.platform.name': 'Alle Mandanten (Plattform)',
 	'scope.meta.tenant': 'Mandant',
@@ -311,7 +311,7 @@ export const de = {
 	'common.rateLimitedRetryIn':
 		'Zu viele Anfragen. Warten Sie etwa {seconds} Sekunden und versuchen Sie es erneut.',
 	'common.serviceUnavailable':
-		'Der Server kann im Moment nicht antworten. Warten Sie einen Moment und versuchen Sie es erneut.',
+		'Der Server ist vorübergehend nicht erreichbar. Warten Sie einen Moment und versuchen Sie es erneut.',
 	'common.releasePaused':
 		'Diese Umgebung wird gerade aktualisiert. Bis die Aktualisierung abgeschlossen ist, können keine Änderungen gespeichert werden. Warten Sie einen Moment und versuchen Sie es erneut.',
 	'common.moreInfo': 'Weitere Informationen',
@@ -320,7 +320,7 @@ export const de = {
 	'common.changed': 'Geändert',
 	'common.required': 'Pflicht',
 	'unsaved.leaveBody':
-		'Wenn Sie diese Seite verlassen, gehen die nicht gespeicherten Änderungen verloren.',
+		'Wenn Sie diese Seite verlassen, gehen Ihre ungespeicherten Änderungen verloren.',
 	'unsaved.leave': 'Verwerfen und verlassen',
 	'unsaved.stay': 'Auf dieser Seite bleiben',
 	'builder.parts': 'Bausteine',
@@ -544,7 +544,7 @@ export const de = {
 	'me.passkey.error': 'Der Passkey konnte nicht geändert werden.',
 	'me.passkey.loadFailed': 'Passkeys konnten nicht geladen werden.',
 	'me.session': 'Anmeldung',
-	'me.signOutDesc': 'Beendet Ihre Anmeldung in diesem Browser.',
+	'me.signOutDesc': 'Beendet Ihre Sitzung in diesem Browser.',
 	'theme.look.standardDesc': 'Warme, ruhige Farben',
 	'theme.look.swissGridDesc': 'Flach, eckig, kontrastreich',
 	'theme.look.frostedDesc': 'Durchscheinend wie Milchglas',
@@ -590,7 +590,7 @@ export const de = {
 	'secret.show': '{name} anzeigen',
 	'secret.hide': '{name} verbergen',
 	'secret.once':
-		'Dieser Wert wird nur jetzt angezeigt. Kopieren Sie ihn und bewahren Sie ihn sicher auf, bevor Sie schließen.',
+		'Dieser Wert wird nur einmal angezeigt. Kopieren Sie ihn und bewahren Sie ihn an einem sicheren Ort auf, bevor Sie schließen.',
 	'secret.stored': 'Festgelegt (der gespeicherte Wert kann nicht angezeigt werden)',
 	'secret.notSet': 'Nicht festgelegt',
 	'secret.replace': 'Ersetzen',
@@ -817,7 +817,7 @@ export const de = {
 	'map.pickStep': 'Schritt wählen',
 	'map.t.normalize_empty': 'Leere Werte vereinheitlichen',
 	'map.d.normalize_empty':
-		'Macht aus keinem Wert, leerem Text und Text nur aus Leerzeichen (voll- oder halbbreit) eines: kein Wert, leerer Text oder ein fester Text.',
+		'Wandelt fehlende, leere oder nur aus Leerzeichen (voll- oder halbbreit) bestehende Werte in keinen Wert, leeren Text oder einen festen Wert um.',
 	'map.p.spaces': 'Text nur aus Leerzeichen als leer werten (voll- und halbbreit)',
 	'map.p.emptyAs': 'Leere Werte werden',
 	'map.p.empty': 'Leerer Text',
@@ -862,7 +862,7 @@ export const de = {
 	'picker.groups': 'Gruppen',
 	'map.c.convert': 'Werte umwandeln',
 	'map.t.replace_text': 'Text ersetzen',
-	'map.d.replace_text': 'Ersetzt den angegebenen Text durch anderen.',
+	'map.d.replace_text': 'Ersetzt übereinstimmenden Text durch einen anderen Wert.',
 	'map.t.to_halfwidth': 'Vollbreite zu Halbbreite',
 	'map.d.to_halfwidth':
 		'Macht vollbreite Buchstaben, Ziffern, Zeichen und Leerzeichen halbbreit; Katakana auf Wunsch.',
@@ -881,7 +881,7 @@ export const de = {
 		'Behält (oder entfernt) passende Werte, z. B. Gruppen, die mit „app-“ beginnen.',
 	'map.t.hash': 'Hash (HMAC-SHA-256)',
 	'map.d.hash':
-		'Hash mit dem geheimen Schlüssel des Mandanten: eine pseudonyme ID, die sich nicht zurückführen lässt.',
+		'Hasht den Wert mit dem geheimen Schlüssel des Mandanten, um eine nicht umkehrbare pseudonyme ID zu erzeugen.',
 	'map.t.default_if_empty': 'Standardwert, wenn leer',
 	'map.d.default_if_empty': 'Setzt einen festen Wert nur, wenn keiner vorhanden ist.',
 	'map.p.find': 'Suchen',
@@ -985,7 +985,7 @@ export const de = {
 	'keyring.confirm.check':
 		'Prüfen Sie, ob der in Keyring angezeigte Schlüssel-Bestätigungscode mit dem hier angezeigten Code übereinstimmt.',
 	'keyring.confirm.mismatch':
-		'Weichen die Codes ab oder hat Keyring keine Berechtigung erhalten, hat möglicherweise jemand anderes den QR-Code verwendet. Widerrufen Sie die Berechtigung in der Liste unten und erstellen Sie dann einen neuen Code.',
+		'Weichen die Codes ab oder hat Keyring keine Berechtigung erhalten, hat möglicherweise jemand anderes den QR-Code verwendet. Widerrufen Sie die Berechtigung unten und erstellen Sie einen neuen Code.',
 	'keyring.ended.failed': 'Ausstellung fehlgeschlagen',
 	'keyring.ended.failedBody':
 		'Die Berechtigung konnte nicht ausgestellt werden. Erstellen Sie einen neuen Code und versuchen Sie es erneut.',
@@ -1026,7 +1026,7 @@ export const de = {
 	'keyring.credentials.revokeRemovesFactor':
 		'Der Schlüssel dieses Nachweises ist als zweiter Faktor registriert. Wenn Sie ihn widerrufen, wird dieser zweite Faktor für alle Nachweise mit demselben Schlüssel entfernt (auch erneuerte). Ein alter Nachweis wird mit seinem Ablauf ungültig, auch wenn Sie ihn nicht widerrufen.',
 	'keyring.credentials.revokeBody':
-		'Die Berechtigung funktioniert sofort nicht mehr und kann nicht wiederhergestellt werden. Um Keyring wieder zu nutzen, müssen Sie eine neue Berechtigung hinzufügen.',
+		'Die Berechtigung funktioniert sofort nicht mehr und kann nicht wiederhergestellt werden. Um Keyring wieder zu nutzen, fügen Sie eine neue Berechtigung hinzu.',
 	'keyring.credentials.revoked': 'Berechtigung widerrufen.',
 	'keyring.credentials.error.busy':
 		'Die Berechtigung wird gerade durch eine andere Anfrage geändert. Versuchen Sie es gleich noch einmal.'

@@ -480,7 +480,7 @@ export const enServiceFlows: Record<keyof typeof jaServiceFlows, string> = {
 	'sf.extra.role.member': 'Member',
 	'sf.extra.role.editor': 'Editor',
 	'sf.extra.role.admin': 'Administrator',
-	'sf.extra.roleNote': 'Told apart from deciding in advance who may be assigned a role.',
+	'sf.extra.roleNote': 'Separate from deciding in advance who may be assigned a role.',
 
 	'sf.group.signup': 'Sign-up',
 	'sf.part.signup-flow': 'Sign-up flow to use',
@@ -582,7 +582,7 @@ export const enServiceFlows: Record<keyof typeof jaServiceFlows, string> = {
 	'sf.fed.mappingSet.sp': 'Mapping (SP role)',
 	'sf.fed.mappingSet.idp': 'Mapping (IdP role)',
 	'sf.fed.required.hint':
-		'Attributes ticked as required are always released to every service of this federation (they cannot be unticked on the consent screen). People without a value cannot sign in to those services.',
+		'Attributes checked as required are always released to every service of this federation (they cannot be unchecked on the consent screen). People without a value cannot sign in to those services.',
 	'sf.fed.mappingSet.failed': 'The mappings could not be loaded.',
 	'sf.fed.idpSelection.label': 'How people pick their institution',
 	'sf.fed.idpSelection.authrim': 'Authrim’s search page',
@@ -619,9 +619,9 @@ export const enServiceFlows: Record<keyof typeof jaServiceFlows, string> = {
 	// SAML federation page: status, exceptions, entities, trust
 	'sf.fed.statusCard.title': 'Fetch status',
 	'sf.fed.statusCard.refresh': 'Update now',
-	'sf.fed.statusCard.expiredTitle': 'The metadata has run out',
+	'sf.fed.statusCard.expiredTitle': 'The metadata has expired',
 	'sf.fed.statusCard.expiredBody':
-		'Metadata that has run out cannot be used for new sign-ins. Check that the federation has published new metadata, then update.',
+		'Expired metadata cannot be used for new sign-ins. Check that the federation has published new metadata, then update.',
 	'sf.fed.statusCard.failedTitle': 'Recent fetches are failing',
 	'sf.fed.statusCard.failedBody':
 		'{count} in a row have failed. The metadata fetched before stays in use.',
@@ -851,7 +851,7 @@ export const enServiceFlows: Record<keyof typeof jaServiceFlows, string> = {
 	'sf.fed.entities.col.nameAndId': 'Name / entity ID',
 	'sf.fed.entities.kw.category': 'Keyword category',
 	'sf.fed.entities.kw.none': 'Choose a category',
-	'sf.fed.entities.kw.limit': 'At most {max} keywords can be ticked.',
+	'sf.fed.entities.kw.limit': 'At most {max} keywords can be selected.',
 	'sf.fed.entities.kw.values': 'Keywords of {kind}',
 	'sf.fed.entities.bulk.exclude': 'Set the selected aside',
 	'sf.fed.entities.bulk.include': 'Take the selected back',
@@ -885,7 +885,7 @@ export const enServiceFlows: Record<keyof typeof jaServiceFlows, string> = {
 	'sf.fed.entities.perPage': 'Per page',
 	'sf.fed.entities.previous': 'Previous',
 	'sf.fed.entities.next': 'Next',
-	'sf.fed.materialize.title': 'Make an own connection',
+	'sf.fed.materialize.title': 'Create its own connection',
 	'sf.fed.materialize.submit': 'Create connection',
 	'sf.fed.materialize.excluded':
 		'This entity is set aside. With a connection of its own it can be used regardless.',

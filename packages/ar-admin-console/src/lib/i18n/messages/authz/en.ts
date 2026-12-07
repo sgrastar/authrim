@@ -3,7 +3,7 @@ import type { jaAuthz } from './ja';
 export const enAuthz: Record<keyof typeof jaAuthz, string> = {
 	// Shared
 	'az.error.generic': 'That could not be done. Try again in a moment.',
-	'az.error.cancelled': 'The extra verification was cancelled: nothing was changed.',
+	'az.error.cancelled': 'The extra verification was canceled: nothing was changed.',
 	'az.error.beyondCeiling':
 		'You do not have permission to do this. The operation may involve a role above your grant tier.',
 	'az.error.notFound': 'It was not found. Another administrator may have deleted it.',
@@ -64,7 +64,7 @@ export const enAuthz: Record<keyof typeof jaAuthz, string> = {
 	'grp.new.submit': 'Create',
 	'grp.new.kind': 'Kind',
 	'grp.new.kind.static.desc':
-		'Members are added by hand; SCIM, provisioning rules and invitations add them too.',
+		'Members are added manually; SCIM, provisioning rules and invitations add them too.',
 	'grp.new.kind.dynamic.desc':
 		'Members are decided from users’ attributes. The rule is set on the group’s Dynamic rule tab once it is made.',
 	'grp.new.name': 'Name',
@@ -134,7 +134,7 @@ export const enAuthz: Record<keyof typeof jaAuthz, string> = {
 	'grp.members.loadFailed': 'The members could not be loaded.',
 	'grp.members.more': 'Load more',
 	'grp.members.dynamicNote':
-		'Rows from the dynamic rule change each time the rule is evaluated. Rows added by hand stay, whatever the rule says.',
+		'Rows from the dynamic rule change each time the rule is evaluated. Rows added manually stay, whatever the rule says.',
 	'grp.members.add': 'Add members',
 	'grp.members.add.title': 'Add members to {name}',
 	'grp.members.add.desc': 'The users added become manual members.',
@@ -178,7 +178,7 @@ export const enAuthz: Record<keyof typeof jaAuthz, string> = {
 
 	'grp.rule.title': 'Dynamic rule',
 	'grp.rule.desc':
-		'Who is in the group, decided from users’ attributes. Saving stops the memberships the old rule gave at once, and they are evaluated again.',
+		'Who is in the group, decided from users’ attributes. Saving stops the memberships the old rule gave immediately, and they are evaluated again.',
 	'grp.rule.enabled': 'Use the rule',
 	'grp.rule.enabledDesc': 'Off: nobody is in the group by the rule, and the group is inactive.',
 	'grp.rule.condition': 'Condition',
@@ -194,7 +194,7 @@ export const enAuthz: Record<keyof typeof jaAuthz, string> = {
 	'grp.rule.missing': 'This group’s rule was not found.',
 	'grp.rule.scans': 'Evaluation',
 	'grp.rule.scansDesc':
-		'How far the evaluation of the rules has got, per account store. The rules are at revision {revision}.',
+		'Progress of rule evaluation, per account store. The rules are at revision {revision}.',
 	'grp.rule.scans.col.shard': 'Store',
 	'grp.rule.scans.col.status': 'State',
 	'grp.rule.scans.col.processed': 'Processed',
@@ -218,7 +218,7 @@ export const enAuthz: Record<keyof typeof jaAuthz, string> = {
 	'grp.error.hasChildren': 'It has child groups: move or delete them first.',
 	'grp.error.scopedGrant': 'Another group’s role is scoped to this group: remove that role first.',
 	'grp.error.keyTaken': 'Another group uses this key.',
-	'grp.error.changed': 'The group was changed meanwhile. Load it again and retry.',
+	'grp.error.changed': 'The group was changed in the meantime. Load it again and retry.',
 	'grp.error.otherSource':
 		'This membership comes from SCIM, a rule, the dynamic rule or an invitation: change it at its source.',
 	'grp.error.accountInactive': 'The account is suspended, locked or being deleted.',
@@ -304,10 +304,10 @@ export const enAuthz: Record<keyof typeof jaAuthz, string> = {
 	'eur.d.delete.confirmTitle': 'Delete {name}?',
 	'eur.d.delete.confirmBody': 'This cannot be undone.',
 	'eur.error.inUse':
-		'This role is still given to users or groups (or was changed meanwhile): remove every grant and try again.',
-	'eur.error.changed': 'The role was changed meanwhile. Load it again and retry.',
+		'This role is still given to users or groups (or was changed in the meantime): remove every grant and try again.',
+	'eur.error.changed': 'The role was changed in the meantime. Load it again and retry.',
 	'eur.error.inUseGroup':
-		'This role is given to a group, or was changed meanwhile. Remove it from the groups and try again.',
+		'This role is given to a group, or was changed in the meantime. Remove it from the groups and try again.',
 	'eur.error.exists': 'A role with this name, or the same grant, already exists.',
 	'eur.error.system': 'A preset role cannot be changed or deleted.',
 
@@ -469,7 +469,7 @@ export const enAuthz: Record<keyof typeof jaAuthz, string> = {
 	'az.keys.secret.done': 'I have saved the key',
 	'az.picker.groupTypedId': 'Use this group ID',
 	'az.picker.groupSearchRefused': 'Group search was refused; the ID is used as typed',
-	'az.picker.searchRefused': 'You may not search users: used as a user ID',
+	'az.picker.searchRefused': 'You do not have permission to search users; using as a user ID',
 	'az.picker.groupPlaceholder': 'Group key or name',
 	'acc.form.rebacRelation': 'Relationship (optional)',
 	'acc.form.rebacRelationHint':
@@ -481,7 +481,7 @@ export const enAuthz: Record<keyof typeof jaAuthz, string> = {
 	'grp.edit.parentHint':
 		'Empty: a top-level group. A group below this one cannot be its parent (the API refuses the loop).',
 	'grp.rule.savedExpiryPending':
-		'Saved. Some account stores were not reached: some former memberships are still pending expiry.',
+		'Saved. Some account stores were not reached: some former memberships are still pending expiration.',
 	'az.keys.expired': 'Expired',
 	'set.k.feature.enable_id_level_permissions': 'Per-resource permissions in access tokens',
 	'set.k.feature.enable_id_level_permissions.desc':
@@ -558,7 +558,7 @@ export const enAuthz: Record<keyof typeof jaAuthz, string> = {
 	'pol.toast.created': 'Policy “{name}” was created.',
 	'pol.toast.deleted': 'Policy “{name}” was deleted.',
 	'pol.delete.title': 'Delete this policy',
-	'pol.delete.desc': 'The policy stops applying at once. This cannot be undone.',
+	'pol.delete.desc': 'The policy stops applying immediately. This cannot be undone.',
 	'pol.delete.action': 'Delete policy',
 	'pol.delete.confirmTitle': 'Delete “{name}”?',
 	'pol.delete.confirmBody': 'Access checks stop using this policy immediately.',
@@ -813,7 +813,7 @@ export const enAuthz: Record<keyof typeof jaAuthz, string> = {
 	'rb.via.unknown_membership':
 		'The answer is “no” because this user’s group memberships could not be read. It does not mean the user is in no group: try again later.',
 	'rb.error.forbidden':
-		'You may not do this. Changing relationships takes a tenant administrator with the permission to change roles.',
+		'You do not have permission to do this. Changing relationships requires a tenant administrator with permission to change roles.',
 	'rb.error.tupleTypeNotAllowed':
 		'This kind of tuple is not accepted. Use a user, the members of a group, or an object that a definition follows with “follow a relation to another object”.',
 	'rb.error.tupleExists': 'This tuple already exists.',

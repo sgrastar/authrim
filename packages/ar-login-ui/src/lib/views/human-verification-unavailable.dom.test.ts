@@ -6,7 +6,7 @@ import LoginView from './LoginView.svelte';
 import ReauthView from './ReauthView.svelte';
 import SignupView from './SignupView.svelte';
 
-const MESSAGE = /Human verification is currently unavailable/i;
+const MESSAGE = /Security check is currently unavailable/i;
 const DISMISS = { name: /dismiss/i };
 
 const humanVerification = {

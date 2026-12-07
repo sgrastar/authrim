@@ -12,7 +12,7 @@ const translation = {
 	account_guestPasskey: 'Jisajili kwa Passkey',
 	account_guestCode: 'Nambari ya uthibitisho',
 	account_guestConfirm: 'Kamilisha usajili',
-	account_guestPending: 'Usajili unaendelea. Unaweza kujaribu tena ili kuangalia kama umekamilika.',
+	account_guestPending: 'Usajili unaendelea. Jaribu tena ili kuangalia kama umekamilika.',
 	account_guestRetry: 'Jaribu tena',
 	account_guestError:
 		'Usajili haukuweza kukamilika. Angalia nambari ya uthibitisho au ujaribu tena.',
@@ -83,7 +83,7 @@ const translation = {
 	account_refresh: 'Onyesha upya',
 	account_reauth: 'Kuthibitisha upya',
 	account_reauthRequired:
-		'Uthibitisho wa hivi karibuni unahitajika. Tumia tena uthibitisho na ujaribu tena.',
+		'Kuingia hivi karibuni kunahitajika. Thibitisha utambulisho wako kisha ujaribu tena.',
 	account_reauthTitle: 'Kuthibitishwa upya',
 	account_reauthDescription:
 		'Thibitisha utambulisho wako kabla ya kuendelea na operesheni hii ya usalama.',
@@ -170,7 +170,7 @@ const translation = {
 	account_actionFailed: 'Operesheni hiyo ilishindwa',
 	account_remainingLoginMethodRequired:
 		'Ongeza mbinu nyingine ya kuingia kabla ya kufuta mbinu hii.',
-	account_activityIncomplete: 'Matokeo ya shughuli hayajakamilika. Tafadhali jaribu tena baadaye.',
+	account_activityIncomplete: 'Shughuli zote hazikuweza kupakiwa. Tafadhali jaribu tena baadaye.',
 	account_activityLoadMore: 'Pakia shughuli za awali',
 	account_activityTitle: 'Shughuli',
 	account_operationNameUpdated: 'Jina limebadilishwa',
@@ -244,7 +244,7 @@ const translation = {
 	account_consentWithdrawConfirmStatement:
 		'Ondoa makubaliano yako kwa {name}? Ikiwa yanahitajika, utaombwa kukubali tena utakapoingia wakati ujao.',
 	account_consentWithdrawn: 'Idhini imeondolewa.',
-	account_consentWithdrawGone: 'Idhini hii haipo tena. Orodha imesasishwa.',
+	account_consentWithdrawGone: 'Idhini hii haifanyi kazi tena. Orodha imeonyeshwa upya.',
 	account_consentWithdrawFailed: 'Idhini haikuweza kuondolewa. Jaribu tena.',
 	login_title: 'Karibu tena',
 	login_subtitle: 'Ingia kwenye akaunti yako',
@@ -282,12 +282,12 @@ const translation = {
 	login_humanVerificationLoadFailed:
 		'Ukaguzi wa usalama haukuweza kupakiwa. Pakia tena ukurasa na ujaribu tena.',
 	login_humanVerificationUnavailable:
-		'Uthibitishaji wa binadamu haupatikani kwa sasa. Wasiliana na msimamizi wako.',
+		'Ukaguzi wa usalama haupatikani kwa sasa. Wasiliana na msimamizi wako.',
 	login_noMethodsAvailable:
 		'Hakuna njia ya uthibitisho imewezeshwa kwa ajili ya shirika hili. Wasiliana na msimamizi wako.',
 	login_passkeyPreparing: 'Inatayarisha uthibitishaji wa Passkey...',
-	login_passkeyPrompt: 'Jaza ombi la ufunguo katika kivinjari chako au kwenye kifaa chako.',
-	login_passkeyVerifying: 'Kuthibitisha matokeo ya uthibitisho.',
+	login_passkeyPrompt: 'Kamilisha ombi la Passkey katika kivinjari chako au kwenye kifaa chako.',
+	login_passkeyVerifying: 'Inathibitisha matokeo ya uthibitishaji...',
 	login_methodsLoadFailed: 'Mbinu za uthibitishaji hazikuweza kupakiwa.',
 	login_organizationId: 'Kitambulisho cha shirika',
 	login_directoryMigrationPasskeyRequired:
@@ -327,14 +327,14 @@ const translation = {
 	discover_error_manualRequired:
 		'Shirika lako halikuweza kutambuliwa kiatomati. Ingiza nambari au kitambulisho chake.',
 	discover_error_invitationUnresolved: 'Mwaliko huo haukuweza kushughulikiwa.',
-	discover_error_resolveFailed: 'Shirika halikuweza kutambuliwa',
+	discover_error_resolveFailed: 'Shirika halikuweza kutambuliwa.',
 	header_signUp: 'Jiandikishe',
 	header_login: 'Ingia',
 	header_logout: 'Ondoka',
 	logout_completeTitle: 'Umeondoka',
-	logout_completeDescription: 'Kipindi chako kimehitimishwa salama.',
+	logout_completeDescription: 'Kipindi chako kimeisha.',
 	landing_metaDescription:
-		'Authrim - Mtoa huduma wa kisasa wa OpenID Connect aliyejengwa na Wafanyakazi wa Cloudflare.',
+		'Authrim ni mtoa huduma wa OpenID Connect aliyejengwa kwenye Cloudflare Workers.',
 	landing_providerBadge: 'OpenID Connect Mtoaji',
 	landing_signedInAs: 'Umeingia kama:',
 	register_title: 'Unda akaunti yako',
@@ -351,9 +351,9 @@ const translation = {
 		'Hakuna njia ya kujisajili iliyowezeshwa kwa shirika hili. Wasiliana na msimamizi wako.',
 	register_requiredFieldsMissing:
 		'Fomu hii ya kujiandikisha haina uwanja unaohitajika. Wasiliana na msimamizi wako.',
-	register_passkeyPreparing: 'Kuandaa usajili Passkey.',
-	register_passkeyPrompt: 'Jaza ombi la ufunguo katika kivinjari chako au kwenye kifaa chako.',
-	register_passkeyVerifying: 'Kudhibitisha matokeo ya usajili.',
+	register_passkeyPreparing: 'Inaandaa usajili wa Passkey...',
+	register_passkeyPrompt: 'Kamilisha ombi la Passkey katika kivinjari chako au kwenye kifaa chako.',
+	register_passkeyVerifying: 'Inathibitisha matokeo ya usajili...',
 	register_invitation: 'Ulialikwa kwenye {tenant}. Unda akaunti yako kuendelea.',
 	register_mobileDevice: 'Kifaa cha mkononi',
 	register_desktopDevice: 'Kompyuta',
@@ -362,7 +362,7 @@ const translation = {
 	emailCode_title: 'Angalia barua pepe yako',
 	emailCode_subtitle: 'Tumetuma nambari ya uthibitisho kwa',
 	emailCode_instructions:
-		'Ingiza msimbo wa tarakimu 6 kutoka kwenye barua pepe yako. Barua pepe inaeleza muda ambao msimbo utadumu.',
+		'Ingiza msimbo wa tarakimu 6 kutoka kwenye barua pepe yako. Angalia barua pepe kujua muda ambao msimbo utaisha.',
 	emailCode_codeLabel: 'Nambari ya uthibitisho',
 	emailCode_verifyButton: 'Thibitisha',
 	emailCode_resendButton: 'Tuma msimbo tena',
@@ -409,7 +409,7 @@ const translation = {
 	statement_pageExternal: 'Hati hii imechapishwa kwenye tovuti nyingine.',
 	statement_pageNotFound: 'Taarifa hii haikupatikana.',
 	statement_pageUnavailable: 'Imeshindikana kupakia taarifa. Jaribu tena baadaye.',
-	consent_item_version_updated: '{oldVersion} → {newVersion} imesasishwa',
+	consent_item_version_updated: 'Imesasishwa kutoka {oldVersion} hadi {newVersion}',
 	consent_item_required_badge: 'Inahitajika',
 	consent_item_optional_badge: 'Hiari',
 	consent_item_processing_purpose: 'Kusudi la usindikaji',
@@ -419,7 +419,7 @@ const translation = {
 	consent_release_saml_nameid_email:
 		'Anwani yako ya barua pepe (kama kitambulisho chako kwa huduma hii)',
 	consent_release_hint:
-		'Vipengee vilivyowekwa alama ya Lazima hushirikiwa kila wakati ukiruhusu. Ondoa tiki kwenye vipengee vya hiari usivyotaka kushiriki.',
+		'Vipengee vilivyowekwa alama ya Inahitajika hushirikiwa kila wakati unapoendelea. Ondoa tiki kwenye vipengee vya hiari usivyotaka kushiriki.',
 	consent_release_purpose: 'Madhumuni',
 	consent_release_deferred: '(itaundwa baada ya kuruhusu)',
 	consent_release_carried_hint:
@@ -447,7 +447,7 @@ const translation = {
 	consent_delete_account_link: 'Ombi la kufutwa kwa akaunti',
 	consent_block_message:
 		'Lazima ukubali vipengele vyote vya idhini vinavyohitajika ili kuendelea. Usipokubali, unaweza kuomba akaunti ifutwe.',
-	error_title: 'Ups! Kitu kilikwenda vibaya',
+	error_title: 'Kuna tatizo limetokea',
 	error_subtitle: 'Tulipata kosa wakati wa kusindika ombi lako',
 	error_contactSupport: 'Ikiwa tatizo hili linaendelea, tafadhali wasiliana na msaada',
 	error_errorCode: 'Nambari ya kosa',
@@ -561,7 +561,7 @@ const translation = {
 		'Hitilafu ilitokea wakati wa uthibitisho. Tafadhali jaribu tena.',
 	login_extError_reauthNotProven_title: 'Kuingia hakujathibitishwa',
 	login_extError_reauthNotProven_message:
-		'Mtoa huduma wako wa kuingia hakuthibitisha kuwa uliingia tena. Ingia tena au chagua njia nyingine.',
+		'Mtoa huduma wako wa utambulisho hakuthibitisha kuingia upya. Jaribu kuingia tena au chagua njia nyingine.',
 	login_extError_default_title: 'Kosa la uthibitisho',
 	login_extError_default_message: 'Kosa lilitokea wakati wa uthibitisho wa nje.',
 	login_signingInTo: 'Inaingia kwenye:',

@@ -29,7 +29,7 @@ const ko = createTranslation({
 	account_guestPasskey: 'Passkey로 등록',
 	account_guestCode: '인증 코드',
 	account_guestConfirm: '등록 완료',
-	account_guestPending: '등록을 처리하고 있습니다. 다시 시도하여 완료 여부를 확인할 수 있습니다.',
+	account_guestPending: '등록이 진행 중입니다. 완료되었는지 확인하려면 다시 시도하세요.',
 	account_guestRetry: '다시 시도',
 	account_guestError: '등록을 완료할 수 없습니다. 인증 코드를 확인하거나 다시 시도하세요.',
 	account_guestCollision:
@@ -81,7 +81,7 @@ const ko = createTranslation({
 	account_loadFailed: '계정 데이터를 불러올 수 없습니다',
 	account_refresh: '새로고침',
 	account_reauth: '다시 인증',
-	account_reauthRequired: '최근 인증이 필요합니다. 다시 인증한 후 시도하세요.',
+	account_reauthRequired: '최근 로그인이 필요합니다. 본인 확인 후 다시 시도하세요.',
 	account_reauthTitle: '재인증',
 	account_reauthDescription: '보안에 민감한 작업을 계속하기 전에 본인임을 확인하세요.',
 	account_reauthWithPasskey: 'Passkey로 다시 인증',
@@ -238,7 +238,7 @@ const ko = createTranslation({
 	account_consentWithdrawConfirmStatement:
 		'{name}에 대한 동의를 철회할까요? 필수 항목이라면 다음 로그인 때 다시 동의하셔야 합니다.',
 	account_consentWithdrawn: '동의를 철회했습니다.',
-	account_consentWithdrawGone: '이 동의는 이미 없습니다. 목록을 새로 고쳤습니다.',
+	account_consentWithdrawGone: '이 동의는 더 이상 유효하지 않습니다. 목록을 새로 고쳤습니다.',
 	account_consentWithdrawFailed: '동의를 철회하지 못했습니다. 다시 시도해 주세요.',
 	login_title: '다시 오신 것을 환영합니다',
 	login_subtitle: '계정에 로그인하세요',
@@ -275,7 +275,7 @@ const ko = createTranslation({
 	login_humanVerificationLoading: '보안 확인을 불러오는 중...',
 	login_humanVerificationLoadFailed:
 		'보안 확인을 불러올 수 없습니다. 페이지를 새로고침한 후 다시 시도하세요.',
-	login_humanVerificationUnavailable: '사람 확인을 현재 사용할 수 없습니다. 관리자에게 문의하세요.',
+	login_humanVerificationUnavailable: '보안 확인을 현재 사용할 수 없습니다. 관리자에게 문의하세요.',
 	login_noMethodsAvailable:
 		'이 조직에서 사용할 수 있는 인증 방법이 없습니다. 관리자에게 문의하세요.',
 	login_passkeyPreparing: 'Passkey 인증을 준비하고 있습니다.',
@@ -306,13 +306,13 @@ const ko = createTranslation({
 	discover_error_manualRequired:
 		'조직을 자동으로 확인할 수 없습니다. 코드 또는 식별자를 입력하세요.',
 	discover_error_invitationUnresolved: '초대를 확인할 수 없습니다.',
-	discover_error_resolveFailed: '조직을 확인할 수 없습니다',
+	discover_error_resolveFailed: '조직을 확인할 수 없습니다.',
 	header_signUp: '가입',
 	header_login: '로그인',
 	header_logout: '로그아웃',
 	logout_completeTitle: '로그아웃되었습니다',
-	logout_completeDescription: '세션이 안전하게 종료되었습니다.',
-	landing_metaDescription: 'Authrim - Cloudflare Workers로 구축한 최신 OpenID Connect 제공자.',
+	logout_completeDescription: '세션이 종료되었습니다.',
+	landing_metaDescription: 'Authrim은 Cloudflare Workers로 구축한 OpenID Connect 제공자입니다.',
 	landing_providerBadge: 'OpenID Connect 제공자',
 	register_title: '계정 만들기',
 	register_subtitle: 'Authrim 시작하기',
@@ -365,17 +365,17 @@ const ko = createTranslation({
 	login_extError_callbackFailed_message: '인증 중 오류가 발생했습니다. 다시 시도하세요.',
 	login_extError_reauthNotProven_title: '로그인을 확인하지 못했습니다',
 	login_extError_reauthNotProven_message:
-		'로그인 제공자가 다시 로그인했음을 확인하지 않았습니다. 다시 로그인하거나 다른 방법을 선택하세요.',
+		'로그인 제공자에서 새로 로그인한 사실이 확인되지 않았습니다. 다시 로그인하거나 다른 방법을 선택하세요.',
 	login_extError_default_title: '인증 오류',
 	login_extError_default_message: '외부 인증 중 오류가 발생했습니다.',
 	lite_javascriptRequired:
 		'이 페이지는 브라우저에서 보안 확인을 실행합니다. JavaScript를 켠 다음 페이지를 새로 고치세요.',
 	lite_passkeyUnsupported:
-		'이 브라우저에서는 여기서 패스키를 사용할 수 없습니다. 다른 로그인 방법을 선택하세요.',
+		'이 브라우저에서는 Passkey를 사용할 수 없습니다. 다른 로그인 방법을 선택하세요.',
 	lite_socialStarted:
 		'이 페이지에서 외부 계정 로그인을 시작했습니다. 다른 방법으로 로그인하려면 처음부터 다시 시작하세요.',
 	lite_passkeyFailed:
-		'패스키 로그인을 완료하지 못했습니다. 다시 시도하거나 다른 로그인 방법을 선택하세요.',
+		'Passkey 로그인을 완료하지 못했습니다. 다시 시도하거나 다른 로그인 방법을 선택하세요.',
 	lite_provisioningWait: '계정을 준비하고 있습니다. 잠시 기다린 후 계속을 선택하세요.',
 	lite_provisioningFailed: '계정을 준비하지 못했습니다. 처음부터 다시 시작하세요.',
 	lite_reauthSessionEnded: '이 페이지를 연 세션이 종료되었거나 변경되었습니다. 다시 로그인하세요.',

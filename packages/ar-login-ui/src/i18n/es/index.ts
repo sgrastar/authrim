@@ -30,7 +30,7 @@ const es = createTranslation({
 	account_guestCode: 'Código de verificación',
 	account_guestConfirm: 'Completar registro',
 	account_guestPending:
-		'El registro está en curso. Puedes reintentar para comprobar si se ha completado.',
+		'El registro está en curso. Inténtalo de nuevo para comprobar si ha terminado.',
 	account_guestRetry: 'Reintentar',
 	account_guestError:
 		'No se pudo completar el registro. Comprueba el código de verificación o inténtalo de nuevo.',
@@ -84,7 +84,7 @@ const es = createTranslation({
 	account_refresh: 'Actualizar',
 	account_reauth: 'Volver a autenticar',
 	account_reauthRequired:
-		'Se requiere una autenticación reciente. Vuelve a autenticarte e inténtalo de nuevo.',
+		'Se requiere un inicio de sesión reciente. Verifica tu identidad e inténtalo de nuevo.',
 	account_reauthTitle: 'Reautenticación',
 	account_reauthDescription:
 		'Confirma tu identidad antes de continuar con esta operación sensible.',
@@ -170,8 +170,7 @@ const es = createTranslation({
 	account_reauthTotpCodePlaceholder: 'Código de 6 u 8 dígitos',
 	account_actionFailed: 'La operación falló',
 	account_remainingLoginMethodRequired: 'Añade otro método de acceso antes de eliminar este.',
-	account_activityIncomplete:
-		'Los resultados de actividad están incompletos. Vuelve a intentarlo más tarde.',
+	account_activityIncomplete: 'No se pudo cargar toda la actividad. Vuelve a intentarlo más tarde.',
 	account_activityLoadMore: 'Cargar actividad anterior',
 	account_activityTitle: 'Actividad',
 	account_operationNameUpdated: 'Nombre cambiado',
@@ -250,7 +249,7 @@ const es = createTranslation({
 	account_consentWithdrawConfirmStatement:
 		'¿Retirar tu aceptación de {name}? Si es obligatoria, se te pedirá aceptarla de nuevo en tu próximo inicio de sesión.',
 	account_consentWithdrawn: 'Se retiró el consentimiento.',
-	account_consentWithdrawGone: 'Este consentimiento ya no existe. Se actualizó la lista.',
+	account_consentWithdrawGone: 'Este consentimiento ya no está activo. Se ha actualizado la lista.',
 	account_consentWithdrawFailed: 'No se pudo retirar el consentimiento. Inténtalo de nuevo.',
 	login_title: 'Te damos la bienvenida',
 	login_subtitle: 'Inicia sesión en tu cuenta',
@@ -289,7 +288,7 @@ const es = createTranslation({
 	login_humanVerificationLoadFailed:
 		'No se pudo cargar la comprobación. Recarga la página e inténtalo de nuevo.',
 	login_humanVerificationUnavailable:
-		'La verificación humana no está disponible en este momento. Póngase en contacto con el administrador.',
+		'La comprobación de seguridad no está disponible en este momento. Contacta con el administrador.',
 	login_noMethodsAvailable:
 		'No hay ningún método de autenticación habilitado para esta organización. Contacta con el administrador.',
 	login_passkeyPreparing: 'Preparando la autenticación con Passkey.',
@@ -324,14 +323,13 @@ const es = createTranslation({
 	discover_error_manualRequired:
 		'No se pudo identificar la organización automáticamente. Introduce su código o identificador.',
 	discover_error_invitationUnresolved: 'No se pudo procesar la invitación.',
-	discover_error_resolveFailed: 'No se pudo identificar la organización',
+	discover_error_resolveFailed: 'No se pudo identificar la organización.',
 	header_signUp: 'Registrarse',
 	header_login: 'Iniciar sesión',
 	header_logout: 'Cerrar sesión',
 	logout_completeTitle: 'Has cerrado sesión',
-	logout_completeDescription: 'Tu sesión ha finalizado de forma segura.',
-	landing_metaDescription:
-		'Authrim: un moderno proveedor OpenID Connect creado con Cloudflare Workers.',
+	logout_completeDescription: 'Tu sesión ha finalizado.',
+	landing_metaDescription: 'Authrim es un proveedor OpenID Connect creado con Cloudflare Workers.',
 	landing_providerBadge: 'Proveedor OpenID Connect',
 	register_title: 'Crea tu cuenta',
 	register_subtitle: 'Empieza a usar Authrim',
@@ -388,17 +386,17 @@ const es = createTranslation({
 		'Se produjo un error durante la autenticación. Inténtalo de nuevo.',
 	login_extError_reauthNotProven_title: 'Inicio de sesión no confirmado',
 	login_extError_reauthNotProven_message:
-		'Tu proveedor de inicio de sesión no confirmó que volviste a iniciar sesión. Vuelve a iniciar sesión o elige otro método.',
+		'Tu proveedor de identidad no confirmó un inicio de sesión reciente. Intenta iniciar sesión de nuevo o elige otro método.',
 	login_extError_default_title: 'Error de autenticación',
 	login_extError_default_message: 'Se produjo un error durante la autenticación externa.',
 	lite_javascriptRequired:
 		'Esta página realiza una comprobación de seguridad en su navegador. Active JavaScript y vuelva a cargar la página.',
 	lite_passkeyUnsupported:
-		'Este navegador no puede usar una clave de acceso aquí. Elija otra forma de iniciar sesión.',
+		'Este navegador no puede usar una Passkey aquí. Elige otra forma de iniciar sesión.',
 	lite_socialStarted:
 		'Se inició el acceso con una cuenta externa desde esta página. Para acceder de otra forma, empieza de nuevo.',
 	lite_passkeyFailed:
-		'No se completó el inicio de sesión con la clave de acceso. Inténtelo de nuevo o elija otra forma de iniciar sesión.',
+		'No se completó el inicio de sesión con Passkey. Inténtalo de nuevo o elige otra forma de iniciar sesión.',
 	lite_provisioningWait:
 		'Se está configurando tu cuenta. Espera un momento y luego selecciona Continuar.',
 	lite_provisioningFailed: 'No se pudo configurar tu cuenta. Vuelve a empezar.',

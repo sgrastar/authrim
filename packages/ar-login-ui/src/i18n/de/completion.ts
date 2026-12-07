@@ -50,7 +50,7 @@ const completion = {
 	emailCode_title: 'Prüfen Sie Ihre E-Mails',
 	emailCode_subtitle: 'Wir haben einen Bestätigungscode gesendet an',
 	emailCode_instructions:
-		'Geben Sie den sechsstelligen Code aus Ihrer E-Mail ein. Die E-Mail nennt, wie lange er gültig ist.',
+		'Geben Sie den 6-stelligen Code aus Ihrer E-Mail ein. Wann der Code abläuft, steht in der E-Mail.',
 	emailCode_codeLabel: 'Bestätigungscode',
 	emailCode_resendSuccess: 'Code wurde erfolgreich gesendet',
 	emailCode_success: 'Bestätigung abgeschlossen. Sie werden weitergeleitet...',
@@ -75,7 +75,7 @@ const completion = {
 	consent_trustedClient: 'Vertrauenswürdige Anwendung',
 	consent_items_optional_title: 'Optionale Einwilligungen',
 	consent_item_view_document: 'Dokument anzeigen',
-	consent_item_version_updated: 'Version aktualisiert: {oldVersion} → {newVersion}',
+	consent_item_version_updated: 'Von {oldVersion} auf {newVersion} aktualisiert',
 	consent_item_required_badge: 'Erforderlich',
 	consent_item_optional_badge: 'Optional',
 	consent_item_processing_purpose: 'Verarbeitungszweck',
@@ -84,7 +84,7 @@ const completion = {
 	consent_release_saml_nameid: 'Ihre Kennung für diesen Dienst',
 	consent_release_saml_nameid_email: 'Ihre E-Mail-Adresse (als Ihre Kennung für diesen Dienst)',
 	consent_release_hint:
-		'Als „Erforderlich“ gekennzeichnete Angaben werden bei Zustimmung immer weitergegeben. Deaktivieren Sie optionale Angaben, die Sie nicht weitergeben möchten.',
+		'Als „Erforderlich“ gekennzeichnete Angaben werden beim Fortfahren immer weitergegeben. Deaktivieren Sie optionale Angaben, die Sie nicht weitergeben möchten.',
 	consent_release_purpose: 'Zweck',
 	consent_release_deferred: '(wird nach der Zustimmung erzeugt)',
 	consent_release_carried_hint:
@@ -112,7 +112,7 @@ const completion = {
 	consent_delete_account_link: 'Kontolöschung beantragen',
 	consent_block_message:
 		'Sie müssen allen erforderlichen Einwilligungen zustimmen, um fortzufahren. Wenn Sie nicht zustimmen, können Sie die Löschung Ihres Kontos beantragen.',
-	error_title: 'Hoppla! Etwas ist schiefgelaufen',
+	error_title: 'Etwas ist schiefgelaufen',
 	error_subtitle: 'Bei der Verarbeitung Ihrer Anfrage ist ein Fehler aufgetreten',
 	error_contactSupport: 'Wenn das Problem weiterhin besteht, wenden Sie sich an den Support',
 	error_errorCode: 'Fehlercode',

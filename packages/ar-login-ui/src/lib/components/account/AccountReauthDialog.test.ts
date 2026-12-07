@@ -57,12 +57,12 @@ describe('AccountReauthDialog', () => {
 
 	it('offers each available method', () => {
 		const body = renderDialog(all);
-		expect(body).toContain('Re-authenticate with Passkey');
+		expect(body).toContain('Re-authenticate with passkey');
 		expect(body).toContain('Re-authenticate with email code');
 		expect(body).toContain('Re-authenticate with authenticator app');
 
 		const passkeyOnly = renderDialog({ passkeyAvailable: true });
-		expect(passkeyOnly).toContain('Re-authenticate with Passkey');
+		expect(passkeyOnly).toContain('Re-authenticate with passkey');
 		expect(passkeyOnly).not.toContain('email code');
 		expect(passkeyOnly).not.toContain('authenticator app');
 		expect(passkeyOnly).not.toContain('role="alert"');
@@ -111,7 +111,7 @@ describe('AccountReauthDialog', () => {
 		const body = renderDialog({ ...all, pending: 'email' });
 
 		expect(button(body, 'Re-authenticate with email code')).toContain('aria-busy="true"');
-		expect(button(body, 'Re-authenticate with Passkey')).toMatch(/disabled[^>]*aria-busy="false"/);
+		expect(button(body, 'Re-authenticate with passkey')).toMatch(/disabled[^>]*aria-busy="false"/);
 		expect(button(body, 'Cancel')).not.toContain('disabled');
 	});
 

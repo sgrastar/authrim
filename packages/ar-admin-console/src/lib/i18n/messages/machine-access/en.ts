@@ -116,7 +116,7 @@ export const enMachineAccess: Record<keyof typeof jaMachineAccess, string> = {
 	'mc.key.status.revoked': 'Revoked',
 	'mc.key.status.expired': 'Expired',
 	'mc.key.status.notYet': 'Not yet valid',
-	'mc.key.noEnd': 'No expiry',
+	'mc.key.noEnd': 'No expiration',
 	'mc.key.revoke': 'Revoke',
 	'mc.key.revokeTitle': 'Revoke key {kid}?',
 	'mc.key.revokeBody': 'The machine can no longer sign in with this key. This cannot be undone.',
@@ -131,9 +131,10 @@ export const enMachineAccess: Record<keyof typeof jaMachineAccess, string> = {
 	'mc.key.kidTaken': 'This machine already has a key with this ID',
 	'mc.key.jwk': 'Public key (JWK)',
 	'mc.key.jwkHint': 'Paste JSON shaped like { "kty": "EC", "crv": "P-256", "x": "…", "y": "…" }.',
-	'mc.key.advancedDesc': 'Algorithm, key name and expiry. You usually do not need to change these.',
+	'mc.key.advancedDesc':
+		'Algorithm, key name, and expiration. You usually do not need to change these.',
 	'mc.key.alg': 'Algorithm',
-	'mc.key.algAuto': 'Work it out from the key',
+	'mc.key.algAuto': 'Detect from the key',
 	'mc.key.algHint': 'ES256, PS256 and RS256 are supported.',
 	'mc.key.name': 'Key name',
 	'mc.key.nameHint': 'Left empty, the key ID is used.',
@@ -159,7 +160,7 @@ export const enMachineAccess: Record<keyof typeof jaMachineAccess, string> = {
 	'mc.toast.keyAdded': 'Key {kid} was added',
 	'mc.toast.keyRevoked': 'Key {kid} was revoked',
 
-	'mc.error.cancelled': 'The identity check was cancelled, so nothing was sent.',
+	'mc.error.cancelled': 'The identity check was canceled, so nothing was sent.',
 	'mc.error.capabilityOff':
 		'The platform has switched off handing out new machine keys and permissions.',
 	'mc.error.invalid':

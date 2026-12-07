@@ -12,7 +12,7 @@ const vi = createTranslation({
 	account_guestPasskey: 'Đăng ký bằng khoá truy cập',
 	account_guestCode: 'Mã xác minh',
 	account_guestConfirm: 'Hoàn tất đăng ký',
-	account_guestPending: 'Đang xử lý đăng ký. Bạn có thể thử lại để kiểm tra xem đã hoàn tất chưa.',
+	account_guestPending: 'Đang tiến hành đăng ký. Hãy thử lại để kiểm tra xem đã hoàn tất chưa.',
 	account_guestRetry: 'Thử lại',
 	account_guestError: 'Không thể hoàn tất đăng ký. Hãy kiểm tra mã xác minh hoặc thử lại.',
 	account_guestCollision:
@@ -81,7 +81,7 @@ const vi = createTranslation({
 	account_loadFailed: 'Không thể tải dữ liệu tài khoản',
 	account_refresh: 'Làm mới',
 	account_reauth: 'Xác thực lại',
-	account_reauthRequired: 'Bạn cần xác thực gần đây. Hãy xác thực lại rồi thử lần nữa.',
+	account_reauthRequired: 'Cần có lần đăng nhập gần đây. Hãy xác minh danh tính rồi thử lại.',
 	account_reauthTitle: 'Xác thực lại',
 	account_reauthDescription:
 		'Hãy xác nhận danh tính trước khi tiếp tục thao tác nhạy cảm về bảo mật này.',
@@ -168,7 +168,7 @@ const vi = createTranslation({
 	account_actionFailed: 'Thao tác không thành công',
 	account_remainingLoginMethodRequired:
 		'Hãy thêm một phương thức đăng nhập khác trước khi xóa phương thức này.',
-	account_activityIncomplete: 'Kết quả hoạt động chưa đầy đủ. Vui lòng thử lại sau.',
+	account_activityIncomplete: 'Không thể tải toàn bộ hoạt động. Vui lòng thử lại sau.',
 	account_activityLoadMore: 'Tải hoạt động cũ hơn',
 	account_activityTitle: 'Hoạt động',
 	account_operationNameUpdated: 'Đã đổi tên',
@@ -244,7 +244,7 @@ const vi = createTranslation({
 	account_consentWithdrawConfirmStatement:
 		'Thu hồi sự chấp thuận của bạn với {name}? Nếu đây là mục bắt buộc, bạn sẽ được yêu cầu chấp thuận lại vào lần đăng nhập tiếp theo.',
 	account_consentWithdrawn: 'Đã thu hồi sự đồng ý.',
-	account_consentWithdrawGone: 'Sự đồng ý này không còn nữa. Danh sách đã được làm mới.',
+	account_consentWithdrawGone: 'Sự đồng ý này không còn hiệu lực. Danh sách đã được làm mới.',
 	account_consentWithdrawFailed: 'Không thể thu hồi sự đồng ý. Hãy thử lại.',
 	login_title: 'Chào mừng bạn trở lại',
 	login_subtitle: 'Đăng nhập vào tài khoản',
@@ -282,7 +282,7 @@ const vi = createTranslation({
 	login_humanVerificationLoadFailed:
 		'Không thể tải bước kiểm tra bảo mật. Hãy tải lại trang rồi thử lần nữa.',
 	login_humanVerificationUnavailable:
-		'Xác minh con người hiện không khả dụng. Vui lòng liên hệ quản trị viên.',
+		'Bước kiểm tra bảo mật hiện không khả dụng. Vui lòng liên hệ quản trị viên.',
 	login_noMethodsAvailable:
 		'Tổ chức này chưa bật phương thức xác thực nào. Hãy liên hệ quản trị viên.',
 	login_passkeyPreparing: 'Đang chuẩn bị xác thực bằng khoá truy cập.',
@@ -329,14 +329,14 @@ const vi = createTranslation({
 	discover_error_manualRequired:
 		'Không thể tự động xác định tổ chức của bạn. Hãy nhập mã hoặc định danh tổ chức.',
 	discover_error_invitationUnresolved: 'Không thể xử lý lời mời.',
-	discover_error_resolveFailed: 'Không thể xác định tổ chức',
+	discover_error_resolveFailed: 'Không thể xác định tổ chức.',
 	header_signUp: 'Đăng ký',
 	header_login: 'Đăng nhập',
 	header_logout: 'Đăng xuất',
 	logout_completeTitle: 'Bạn đã đăng xuất',
-	logout_completeDescription: 'Phiên của bạn đã kết thúc an toàn.',
+	logout_completeDescription: 'Phiên của bạn đã kết thúc.',
 	landing_metaDescription:
-		'Authrim - Nhà cung cấp OpenID Connect hiện đại được xây dựng trên Cloudflare Workers.',
+		'Authrim là nhà cung cấp OpenID Connect được xây dựng trên Cloudflare Workers.',
 	landing_providerBadge: 'Nhà cung cấp OpenID Connect',
 	landing_signedInAs: 'Đã đăng nhập với tên',
 	register_title: 'Tạo tài khoản',
@@ -364,8 +364,7 @@ const vi = createTranslation({
 		'Tạo tài khoản bằng khoá truy cập, mã email hoặc một phương thức khác đang khả dụng.',
 	emailCode_title: 'Kiểm tra email của bạn',
 	emailCode_subtitle: 'Chúng tôi đã gửi mã xác minh đến',
-	emailCode_instructions:
-		'Nhập mã gồm 6 chữ số trong email. Email cho biết mã có hiệu lực trong bao lâu.',
+	emailCode_instructions: 'Nhập mã gồm 6 chữ số trong email. Xem thời hạn của mã trong email.',
 	emailCode_codeLabel: 'Mã xác minh',
 	emailCode_verifyButton: 'Xác minh',
 	emailCode_resendButton: 'Gửi lại mã',
@@ -422,7 +421,7 @@ const vi = createTranslation({
 	consent_release_saml_nameid: 'Mã định danh của bạn cho dịch vụ này',
 	consent_release_saml_nameid_email: 'Địa chỉ email của bạn (làm mã định danh cho dịch vụ này)',
 	consent_release_hint:
-		'Các mục đánh dấu là bắt buộc luôn được chia sẻ nếu bạn cho phép. Bỏ chọn những mục tùy chọn mà bạn không muốn chia sẻ.',
+		'Các mục đánh dấu Bắt buộc luôn được chia sẻ khi bạn tiếp tục. Hãy bỏ chọn những mục tùy chọn mà bạn không muốn chia sẻ.',
 	consent_release_purpose: 'Mục đích',
 	consent_release_deferred: '(được tạo sau khi bạn cho phép)',
 	consent_release_carried_hint:
@@ -560,7 +559,7 @@ const vi = createTranslation({
 	login_extError_callbackFailed_message: 'Đã xảy ra lỗi trong quá trình xác thực. Hãy thử lại.',
 	login_extError_reauthNotProven_title: 'Chưa xác nhận đăng nhập',
 	login_extError_reauthNotProven_message:
-		'Nhà cung cấp đăng nhập không xác nhận rằng bạn đã đăng nhập lại. Hãy đăng nhập lại hoặc chọn phương thức khác.',
+		'Nhà cung cấp danh tính không xác nhận lần đăng nhập mới. Hãy thử đăng nhập lại hoặc chọn phương thức khác.',
 	login_extError_default_title: 'Lỗi xác thực',
 	login_extError_default_message: 'Đã xảy ra lỗi trong quá trình xác thực bên ngoài.',
 	login_signingInTo: 'Đang đăng nhập vào',
@@ -570,11 +569,11 @@ const vi = createTranslation({
 	lite_javascriptRequired:
 		'Trang này chạy một bước kiểm tra bảo mật trong trình duyệt của bạn. Hãy bật JavaScript, rồi tải lại trang.',
 	lite_passkeyUnsupported:
-		'Trình duyệt này không thể dùng khóa truy cập ở đây. Hãy chọn cách đăng nhập khác.',
+		'Trình duyệt này không thể dùng khoá truy cập ở đây. Hãy chọn cách đăng nhập khác.',
 	lite_socialStarted:
 		'Đăng nhập bằng tài khoản bên ngoài đã được bắt đầu từ trang này. Để đăng nhập theo cách khác, hãy bắt đầu lại.',
 	lite_passkeyFailed:
-		'Đăng nhập bằng khóa truy cập chưa hoàn tất. Hãy thử lại hoặc chọn cách đăng nhập khác.',
+		'Đăng nhập bằng khoá truy cập chưa hoàn tất. Hãy thử lại hoặc chọn cách đăng nhập khác.',
 	lite_provisioningWait:
 		'Tài khoản của bạn đang được thiết lập. Hãy đợi một chút, rồi chọn Tiếp tục.',
 	lite_provisioningFailed: 'Không thể thiết lập tài khoản của bạn. Hãy bắt đầu lại.',

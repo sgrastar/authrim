@@ -22,7 +22,7 @@ vi.mock('#lib/api/authentication-methods.js', async (importOriginal) => {
 
 import Harness from '#lib/testing/ReauthPageHarness.svelte';
 
-const MESSAGE = /Human verification is currently unavailable/i;
+const MESSAGE = /Security check is currently unavailable/i;
 
 function methods(humanVerification: Record<string, unknown>) {
 	return {

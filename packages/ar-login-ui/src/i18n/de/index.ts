@@ -31,7 +31,7 @@ const de = createTranslation({
 	account_guestCode: 'Bestätigungscode',
 	account_guestConfirm: 'Registrierung abschließen',
 	account_guestPending:
-		'Die Registrierung wird verarbeitet. Versuchen Sie es erneut, um den Abschluss zu prüfen.',
+		'Die Registrierung läuft noch. Versuchen Sie es erneut, um zu prüfen, ob sie abgeschlossen ist.',
 	account_guestRetry: 'Erneut versuchen',
 	account_guestError:
 		'Die Registrierung konnte nicht abgeschlossen werden. Prüfen Sie den Bestätigungscode oder versuchen Sie es erneut.',
@@ -85,7 +85,7 @@ const de = createTranslation({
 	account_refresh: 'Aktualisieren',
 	account_reauth: 'Erneut authentifizieren',
 	account_reauthRequired:
-		'Eine aktuelle Authentifizierung ist erforderlich. Authentifizieren Sie sich erneut.',
+		'Eine aktuelle Anmeldung ist erforderlich. Bestätigen Sie Ihre Identität und versuchen Sie es erneut.',
 	account_reauthTitle: 'Erneute Authentifizierung',
 	account_reauthDescription:
 		'Bestätigen Sie Ihre Identität, bevor Sie diesen sensiblen Vorgang fortsetzen.',
@@ -254,7 +254,7 @@ const de = createTranslation({
 		'Ihre Zustimmung zu {name} widerrufen? Falls sie erforderlich ist, werden Sie bei der nächsten Anmeldung erneut um Zustimmung gebeten.',
 	account_consentWithdrawn: 'Die Einwilligung wurde widerrufen.',
 	account_consentWithdrawGone:
-		'Diese Einwilligung existiert nicht mehr. Die Liste wurde aktualisiert.',
+		'Diese Einwilligung ist nicht mehr aktiv. Die Liste wurde aktualisiert.',
 	account_consentWithdrawFailed:
 		'Die Einwilligung konnte nicht widerrufen werden. Versuchen Sie es erneut.',
 	login_title: 'Willkommen zurück',
@@ -293,7 +293,7 @@ const de = createTranslation({
 	login_humanVerificationLoadFailed:
 		'Die Sicherheitsprüfung konnte nicht geladen werden. Laden Sie die Seite neu.',
 	login_humanVerificationUnavailable:
-		'Die Prüfung, ob Sie ein Mensch sind, ist derzeit nicht verfügbar. Wenden Sie sich an den Administrator.',
+		'Die Sicherheitsprüfung ist derzeit nicht verfügbar. Wenden Sie sich an den Administrator.',
 	login_noMethodsAvailable:
 		'Für diesen Mandanten ist keine Authentifizierungsmethode aktiviert. Wenden Sie sich an den Administrator.',
 	login_passkeyPreparing: 'Passkey-Authentifizierung wird vorbereitet.',
@@ -327,13 +327,13 @@ const de = createTranslation({
 	discover_error_manualRequired:
 		'Der Mandant konnte nicht automatisch ermittelt werden. Geben Sie Code oder Kennung ein.',
 	discover_error_invitationUnresolved: 'Die Einladung konnte nicht verarbeitet werden.',
-	discover_error_resolveFailed: 'Mandant konnte nicht ermittelt werden',
+	discover_error_resolveFailed: 'Der Mandant konnte nicht ermittelt werden.',
 	header_signUp: 'Registrieren',
 	header_login: 'Anmelden',
 	header_logout: 'Abmelden',
 	logout_completeTitle: 'Sie sind abgemeldet',
-	logout_completeDescription: 'Ihre Sitzung wurde sicher beendet.',
-	landing_metaDescription: 'Authrim – ein moderner OpenID-Connect-Anbieter auf Cloudflare Workers.',
+	logout_completeDescription: 'Ihre Sitzung wurde beendet.',
+	landing_metaDescription: 'Authrim ist ein OpenID-Connect-Anbieter auf Cloudflare Workers.',
 	landing_providerBadge: 'OpenID-Connect-Anbieter',
 	register_title: 'Konto erstellen',
 	register_subtitle: 'Starten Sie mit Authrim',
@@ -391,7 +391,7 @@ const de = createTranslation({
 		'Bei der Authentifizierung ist ein Fehler aufgetreten. Versuchen Sie es erneut.',
 	login_extError_reauthNotProven_title: 'Anmeldung nicht bestätigt',
 	login_extError_reauthNotProven_message:
-		'Ihr Anmeldeanbieter hat nicht bestätigt, dass Sie sich erneut angemeldet haben. Melden Sie sich erneut an oder wählen Sie eine andere Methode.',
+		'Ihr Identitätsanbieter hat keine erneute Anmeldung bestätigt. Melden Sie sich erneut an oder wählen Sie eine andere Methode.',
 	login_extError_default_title: 'Authentifizierungsfehler',
 	login_extError_default_message: 'Bei der externen Authentifizierung ist ein Fehler aufgetreten.',
 	lite_javascriptRequired:
@@ -399,7 +399,7 @@ const de = createTranslation({
 	lite_passkeyUnsupported:
 		'Dieser Browser kann hier keinen Passkey verwenden. Wählen Sie eine andere Anmeldemethode.',
 	lite_socialStarted:
-		'Die Anmeldung mit einem externen Konto wurde auf dieser Seite gestartet. Um dich anders anzumelden, beginne von vorn.',
+		'Die Anmeldung mit einem externen Konto wurde auf dieser Seite gestartet. Um sich anders anzumelden, beginnen Sie von vorn.',
 	lite_passkeyFailed:
 		'Die Anmeldung mit Passkey wurde nicht abgeschlossen. Versuchen Sie es erneut oder wählen Sie eine andere Anmeldemethode.',
 	lite_provisioningWait:
