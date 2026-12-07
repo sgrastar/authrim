@@ -7,12 +7,12 @@
  * Doubles: the lookup directory (account resolution), the sign-in-method removal lease and the
  * account provisioning RPC (its SQL is the saga's).
  */
-import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Env } from '@authrim/ar-lib-core';
 import { renderPortableMigrationSql } from '../../../ar-lib-core/dist/migrations/sql-portability';
 import { adapterOver, migrate, type RealSqlAdapter } from './helpers/real-sql';
+import { readMigrationSource } from '../../../../test/helpers/migration-source.mjs';
 
 const TENANT = 'tenant-a';
 const USER = 'user-a';
@@ -236,12 +236,9 @@ describe('provider data deletion (real Core and PII schemas)', () => {
     const coreDb = migrate('core');
     coreDb.exec(
       renderPortableMigrationSql(
-        readFileSync(
-          path.resolve(
-            __dirname,
-            '../../../../migrations/core/d1/006_external_idp_data_deletion_requests.sql'
-          ),
-          'utf8'
+        readMigrationSource(
+          path.resolve(__dirname, '../../../../migrations/core/d1'),
+          '006_external_idp_data_deletion_requests.sql'
         ),
         'sqlite'
       )

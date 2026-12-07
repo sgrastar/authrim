@@ -1,5 +1,5 @@
 import { createHmac } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { readMigrationSource } from '../../../../test/helpers/migration-source.mjs';
 import { resolve } from 'node:path';
 import { Hono } from 'hono';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -56,9 +56,7 @@ const migrations = [
   '020_identifier_source_values.sql',
   '022_mapped_identifier_exceptions.sql',
 ]
-  .map((file) =>
-    readFileSync(resolve(__dirname, `../../../../migrations/admin/d1/${file}`), 'utf8')
-  )
+  .map((file) => readMigrationSource(resolve(__dirname, '../../../../migrations/admin/d1'), file))
   .join('\n');
 /** The part of node:sqlite used here (this package has no Node types). */
 interface SqliteStatement {

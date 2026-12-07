@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { readMigrationSource } from '../../../../test/helpers/migration-source.mjs';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DatabaseAdapter } from '@authrim/ar-lib-core';
 import { openCoreStore } from './helpers/core-schema-sqlite';
@@ -43,9 +43,9 @@ import { flowUsages, screenRefsInFlowDocument } from '../admin-screen-usage';
 // Admin operations are recorded through the forwarding shim (see the helper).
 vi.mock('../admin-operation-audit', () => import('./helpers/legacy-admin-audit-shim'));
 
-const MIGRATION = new URL(
-  '../../../../migrations/core/d1/004_screens_version.sql',
-  import.meta.url
+const MIGRATION = readMigrationSource(
+  new URL('../../../../migrations/core/d1/', import.meta.url),
+  '004_screens_version.sql'
 );
 
 let db: SQLiteDatabase;
@@ -160,7 +160,7 @@ const runtimeStep = (nodeId: string, screenRef: string) => ({
 beforeEach(() => {
   const store = openCoreStore('tenant-a');
   db = store.db;
-  db.exec(readFileSync(MIGRATION, 'utf8'));
+  db.exec(MIGRATION);
   state.adapter = store.adapter;
   state.loginUi = null;
   legacyConfig.value = null;

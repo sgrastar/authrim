@@ -11,14 +11,14 @@ import { splitMigrationSql } from '@authrim/ar-lib-core/services/control-plane/m
 import { createHash } from 'node:crypto';
 import { canonicalMappingGraphJson } from '@authrim/ar-lib-core/services/mapping-graph-snapshot';
 import { DatabaseSync } from 'node:sqlite';
-import { readFileSync } from 'node:fs';
+import { readMigrationSource } from '../../../../test/helpers/migration-source.mjs';
 import { describe, expect, it } from 'vitest';
 import { mappingGraphMigrationSuffix } from '../core/mapping-graph-migration';
 import { mappingGraphMaterialSql } from '@authrim/ar-lib-core/services/mapping-graph-snapshot';
 
-const migration = readFileSync(
-  new URL('../../../../migrations/admin/d1/023_mapping_rule_graph.sql', import.meta.url),
-  'utf8'
+const migration = readMigrationSource(
+  new URL('../../../../migrations/admin/d1/', import.meta.url),
+  '023_mapping_rule_graph.sql'
 );
 function database() {
   const db = new DatabaseSync(':memory:');

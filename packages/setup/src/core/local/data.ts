@@ -186,7 +186,11 @@ export async function applyLocalMigrations(input: {
       });
       const scriptPath = join(scratch, `${binding}.sql`);
       await writeFile(scriptPath, script, { mode: 0o600 });
-      const result = await executeD1Migration(database.name, scriptPath, undefined, { target });
+      // A fresh stream from the baseline up: no stored mapping sets exist for 023 to convert.
+      const result = await executeD1Migration(database.name, scriptPath, undefined, {
+        target,
+        skipMappingGraphStep: true,
+      });
       if (!result.success) {
         throw new Error(`Migration of ${binding} (${streamId}) failed: ${result.error}`);
       }

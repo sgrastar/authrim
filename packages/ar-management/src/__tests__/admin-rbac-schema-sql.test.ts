@@ -2,7 +2,7 @@
  * The user-relationship handlers against the real core schema
  * (every core migration, in order), so a column the schema does not have fails here.
  */
-import { readFileSync } from 'node:fs';
+import { readMigrationSource } from '../../../../test/helpers/migration-source.mjs';
 import { fileURLToPath } from 'node:url';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -86,7 +86,7 @@ function coreDatabase(): SQLiteDatabase {
     '020_relationship_userset_relation.sql',
     '021_check_resource_registry.sql',
   ]) {
-    db.exec(renderSqliteMigration(readFileSync(`${directory}/${file}`, 'utf8')));
+    db.exec(renderSqliteMigration(readMigrationSource(directory, file)));
   }
   // Users live in users_core / PII; the rows here stand alone.
   db.exec('PRAGMA foreign_keys = OFF');

@@ -259,7 +259,7 @@ describe('physical erasure receipt parsing', () => {
   });
 
   it('validates optional string fields', async () => {
-    expect((await parsed({ batchAfter: 'a\nb'.replace('\n', ' ') })).batchAfter).toBe('a b');
+    expect((await parsed({ batchAfter: 'a b' })).batchAfter).toBe('a b');
     await rejects({ batchAfter: 'a\u0001' });
     await rejects({ batchAfter: 1 });
     await rejects({ batchAfter: 'x'.repeat(257) });

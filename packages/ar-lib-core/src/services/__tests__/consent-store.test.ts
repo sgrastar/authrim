@@ -1,7 +1,7 @@
-import { readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, expect, it } from 'vitest';
 import type { DatabaseAdapter } from '../../db/adapter';
+import { readMigrationSource } from '../../../../../test/helpers/migration-source.mjs';
 import { renderPortableMigrationSql } from '../../migrations/sql-portability';
 import { D1OperationError } from '../../utils/d1-retry';
 import {
@@ -28,7 +28,7 @@ function createConsentDatabase(
     '010_information_release_consent.sql',
     '022_canonical_consent_history.sql',
   ]) {
-    db.exec(renderPortableMigrationSql(readFileSync(new URL(file, MIGRATIONS), 'utf8'), 'sqlite'));
+    db.exec(renderPortableMigrationSql(readMigrationSource(MIGRATIONS, file), 'sqlite'));
   }
   const values = (params: unknown[] = []) => params as SqlValue[];
   let insertSeen = false;
@@ -373,7 +373,7 @@ describe('canonical consent history migration', () => {
     const db = new DatabaseSync(':memory:');
     db.exec(
       renderPortableMigrationSql(
-        readFileSync(new URL('001_0_5_0_core_baseline.sql', MIGRATIONS), 'utf8'),
+        readMigrationSource(MIGRATIONS, '001_0_5_0_core_baseline.sql'),
         'sqlite'
       )
     );
@@ -383,7 +383,7 @@ describe('canonical consent history migration', () => {
     );
     db.exec(`INSERT INTO consent_history (id, tenant_id, user_id, client_id, action, created_at, metadata_json)
       VALUES ('original-history', 'tenant-a', 'legacy-user', 'client-1', 'granted', 123, '{"kept":true}')`);
-    db.exec(readFileSync(new URL('022_canonical_consent_history.sql', MIGRATIONS), 'utf8'));
+    db.exec(readMigrationSource(MIGRATIONS, '022_canonical_consent_history.sql'));
     expect(
       db.prepare('SELECT id, user_id, created_at, metadata_json FROM consent_history').get()
     ).toEqual({

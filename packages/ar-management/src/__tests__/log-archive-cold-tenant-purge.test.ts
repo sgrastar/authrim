@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { readMigrationSource } from '../../../../test/helpers/migration-source.mjs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
@@ -37,7 +37,7 @@ function setup(env: Record<string, unknown> = {}) {
     '033_log_archive_cold_sweeps.sql',
     '034_log_archive_cold_sweeps_reclaim.sql',
   ])
-    admin.exec(readFileSync(resolve(REPO_ROOT, 'migrations/admin/d1/', name), 'utf8'));
+    admin.exec(readMigrationSource(resolve(REPO_ROOT, 'migrations/admin/d1'), name));
   const core = new DatabaseSync(':memory:');
   core.exec('CREATE TABLE tenants (id TEXT PRIMARY KEY, tenant_key TEXT)');
   core.prepare('INSERT INTO tenants VALUES (?,?)').run('gone', 't_gone_key');

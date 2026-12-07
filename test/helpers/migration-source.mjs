@@ -57,18 +57,18 @@ export function readMigrationSource(directory, filename) {
     const index = markers.findIndex((marker) => marker[1] === filename);
     if (index < 0) throw new Error(`Missing consolidated migration marker: ${filename}`);
     const marker = markers[index];
-    // mergeSqlFiles trims each source's trailing whitespace. Source SQL uses one final newline;
-    // restore it, then verify the exact rendered bytes against the original manifest checksum.
-    const section =
-      sql.slice(marker.index + marker[0].length, markers[index + 1]?.index).trimEnd() + '\n';
+    // mergeSqlFiles trims each source's trailing whitespace. Sources end in one or more newlines;
+    // restore the count whose rendered bytes match the original manifest checksum exactly.
+    const body = sql.slice(marker.index + marker[0].length, markers[index + 1]?.index).trimEnd();
     const dialect = bundle.dialect === 'postgresql' ? 'postgres' : bundle.dialect;
-    const checksum = createHash('sha256')
-      .update(renderPortableMigrationSql(section, dialect))
-      .digest('hex');
-    if (checksum !== source.checksum) {
-      throw new Error(`Consolidated migration checksum mismatch: ${filename} in ${bundlePath}`);
+    for (let newlines = 1; newlines <= 4; newlines += 1) {
+      const section = body + '\n'.repeat(newlines);
+      const checksum = createHash('sha256')
+        .update(renderPortableMigrationSql(section, dialect))
+        .digest('hex');
+      if (checksum === source.checksum) return section;
     }
-    return section;
+    throw new Error(`Consolidated migration checksum mismatch: ${filename} in ${bundlePath}`);
   }
   throw new Error(`Migration source not found: ${filename} in ${streamDirectory}`);
 }
@@ -91,15 +91,44 @@ export function readRenderedMigrationSql(directory, filename) {
  */
 export function listMigrationSourceFiles(directory) {
   const { streamDirectory, bundles, freshBaselines } = releaseSources(directory);
-  const history = new Set();
+  // Each release bundle keeps its own source order; bundles follow one another in file order, so
+  // the sources of a later release (whose numbering restarts) never interleave with earlier ones.
+  const baselines = [];
+  const history = [];
   const additions = [];
   for (const file of readdirSync(streamDirectory)
     .filter((name) => name.endsWith('.sql') && !freshBaselines.has(name))
     .sort()) {
     const sources = bundles.get(file)?.supersedes.map((source) => source.path);
-    if (sources) for (const source of sources) history.add(source);
-    else if (file.endsWith('_baseline.sql')) history.add(file);
+    if (sources) history.push(...sources.filter((source) => !history.includes(source)));
+    else if (file.endsWith('_baseline.sql')) baselines.push(file);
     else additions.push(file);
   }
-  return [...[...history].sort(), ...additions];
+  return [...baselines, ...history, ...additions];
+}
+
+/**
+ * The files a fresh install applies after the `<baseline>` fresh baseline of a stream: the release
+ * deltas of later versions in version order, then unreleased additions in file order.
+ */
+export function listMigrationsAfterFreshBaseline(directory, baseline) {
+  const streamDirectory = directory instanceof URL ? fileURLToPath(directory) : resolve(directory);
+  const parse = (version) => version.split(/[._]/).map(Number);
+  const compare = (a, b) => {
+    const [x, y] = [parse(a), parse(b)];
+    for (let i = 0; i < 3; i += 1) if (x[i] !== y[i]) return x[i] - y[i];
+    return 0;
+  };
+  const deltas = [];
+  const additions = [];
+  for (const file of readdirSync(streamDirectory)
+    .filter((name) => name.endsWith('.sql'))
+    .sort()) {
+    if (file.endsWith('_baseline.sql')) continue;
+    const release = /^\d{3}_(\d+_\d+_\d+)_[a-z0-9_]+_delta\.sql$/u.exec(file);
+    if (!release) additions.push(file);
+    else if (compare(release[1], baseline) > 0) deltas.push({ file, version: release[1] });
+  }
+  deltas.sort((a, b) => compare(a.version, b.version));
+  return [...deltas.map((item) => item.file), ...additions];
 }

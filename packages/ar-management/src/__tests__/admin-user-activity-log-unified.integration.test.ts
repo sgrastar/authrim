@@ -1,7 +1,7 @@
 import { logProducerFixture } from '../../../../test/helpers/log-iceberg-producer-fixture.mjs';
 import type { LogIcebergReadScope } from '@authrim/ar-lib-core/services/log-iceberg-read';
 import type { LogIcebergSqlRow } from '@authrim/ar-lib-core/services/log-iceberg-row-codec';
-import { readFileSync } from 'node:fs';
+import { readMigrationSource } from '../../../../test/helpers/migration-source.mjs';
 import { Hono } from 'hono';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -140,7 +140,7 @@ function database(family: 'core' | 'pii'): {
   if (family === 'pii')
     files.push('003_screen_responses.sql', '004_account_pii_erasure_markers.sql');
   for (const file of files) {
-    db.exec(renderPortableMigrationSql(readFileSync(new URL(file, dir), 'utf8'), 'sqlite'));
+    db.exec(renderPortableMigrationSql(readMigrationSource(dir, file), 'sqlite'));
   }
   const adapter = {
     query: async <T>(sql: string, params: unknown[] = []) =>
