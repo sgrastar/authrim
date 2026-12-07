@@ -63,13 +63,11 @@ describe('executeD1Migration: a fresh local admin stream (baseline and 0.5.1 del
   it('creates the schema on an empty database when the mapping-graph step is skipped', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'authrim-local-'));
     try {
-      const { migrationsRoot, manifest, draft } = await loadLocalRelease(
-        join(import.meta.dirname, '../../../..')
-      );
-      expect({ version: manifest.productVersion, draft }).toEqual({
-        version: '0.5.1',
-        draft: false,
-      });
+      // The published 0.5.1 release: its admin stream is the 0.5.0 baseline and the 0.5.1 delta.
+      const { migrationsRoot } = await loadLocalRelease(join(import.meta.dirname, '../../../..'));
+      const manifest = JSON.parse(
+        await readFile(join(migrationsRoot, 'releases/0.5.1.json'), 'utf8')
+      ) as Parameters<typeof buildLocalMigrationScript>[0]['manifest'];
       const path = join(directory, 'DB_ADMIN.sql');
       await writeFile(
         path,
