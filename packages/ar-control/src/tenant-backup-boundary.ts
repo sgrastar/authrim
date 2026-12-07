@@ -35,7 +35,8 @@ function request(value: unknown): TenantBackupBoundaryRequest {
     body.action === 'admit' ||
     body.action === 'plan' ||
     body.action === 'readReleased' ||
-    body.action === 'acknowledgeAll';
+    body.action === 'acknowledgeAll' ||
+    body.action === 'acknowledgeAllAndRelease';
   const ack = body.action === 'acknowledge';
   // Only admit may name the admission window of the boundary it creates.
   const namesWindow = body.action === 'admit' && Object.hasOwn(body, 'deadlineMs');
@@ -52,6 +53,7 @@ function request(value: unknown): TenantBackupBoundaryRequest {
       'readReleased',
       'acknowledge',
       'acknowledgeAll',
+      'acknowledgeAllAndRelease',
     ].includes(String(body.action)) ||
     Object.keys(body).length !== (list || ack ? 6 : 5) + (namesWindow ? 1 : 0) ||
     (namesWindow && !isSelectableTenantBackupBoundaryDeadline(body.deadlineMs)) ||
@@ -417,6 +419,19 @@ export async function controlTenantBackupBoundary(input: {
     case 'release':
       boundary = await receipts.release(identity, now);
       break;
+    case 'acknowledgeAllAndRelease': {
+      // One batch: receipts, release (same conditions as the separate calls), released row.
+      const statements = receipts.acknowledgeAllAndReleaseStatements(
+        identity,
+        parsed.participants,
+        now
+      );
+      const results = await input.database.batch(
+        statements.map(({ sql, params }) => input.database.prepare(sql).bind(...params))
+      );
+      boundary = (results[2]?.results?.[0] as TenantMutationBoundary | undefined) ?? null;
+      break;
+    }
     case 'abort':
       await receipts.abort(identity, now);
       accepted = true;

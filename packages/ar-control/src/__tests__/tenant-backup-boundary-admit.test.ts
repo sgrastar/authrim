@@ -365,6 +365,89 @@ it('waits for writers over half of a longer window', async () => {
   expect(15_100 - clock).toBeGreaterThanOrEqual(tenantBackupBoundaryDrainMinRemainingMs(15_000));
 });
 
+function receiptCount(): unknown {
+  return sql.prepare('SELECT count(*) n FROM tenant_backup_boundary_receipts').get()?.n;
+}
+it('records every receipt and releases in one batch', async () => {
+  expect((await boundaryRpc({ action: 'admit', participants }, 100)).boundary?.state).toBe('held');
+  const result = await boundaryRpc({ action: 'acknowledgeAllAndRelease', participants }, 101);
+  expect(result).toMatchObject({
+    accepted: true,
+    boundary: {
+      id: 'ab'.repeat(32),
+      tenant_id: 'tenant',
+      state: 'released',
+      held_at: 100,
+      released_at: 101,
+    },
+  });
+  expect(receiptCount()).toBe(2);
+  // A lost response replays to the same immutable release.
+  expect(
+    (await boundaryRpc({ action: 'acknowledgeAllAndRelease', participants }, 102)).boundary
+  ).toMatchObject({ state: 'released', released_at: 101 });
+  // A replay with a list that is not the plan is refused, as readReleased refuses it.
+  for (const list of [
+    [participants[0]],
+    [participants[0], { resourceId: 'pii', snapshotId: 'other-snapshot' }],
+  ])
+    expect(
+      await boundaryRpc({ action: 'acknowledgeAllAndRelease', participants: list }, 103)
+    ).toEqual({ environmentId: 'env-a', boundary: null, accepted: false });
+});
+it('refuses the combined release past the deadline and keeps no receipt', async () => {
+  expect((await boundaryRpc({ action: 'admit', participants }, 100)).boundary?.deadline_at).toBe(
+    5100
+  );
+  expect(await boundaryRpc({ action: 'acknowledgeAllAndRelease', participants }, 5100)).toEqual({
+    environmentId: 'env-a',
+    boundary: null,
+    accepted: false,
+  });
+  expect(receiptCount()).toBe(0);
+  expect(rowsByOperation().backup).toMatchObject({ state: 'held' });
+});
+it('refuses the combined release of an aborted boundary', async () => {
+  expect((await boundaryRpc({ action: 'admit', participants }, 100)).boundary?.state).toBe('held');
+  await boundaryRpc({ action: 'abort' }, 101);
+  expect(
+    (await boundaryRpc({ action: 'acknowledgeAllAndRelease', participants }, 102)).boundary
+  ).toBeNull();
+  expect(receiptCount()).toBe(0);
+  expect(rowsByOperation().backup).toMatchObject({ state: 'aborted' });
+});
+it('refuses the combined release without every planned receipt', async () => {
+  expect((await boundaryRpc({ action: 'admit', participants }, 100)).boundary?.state).toBe('held');
+  // Only part of the plan, or a different snapshot: the receipts are refused, so is the release.
+  for (const list of [
+    [participants[0]],
+    [participants[0], { resourceId: 'pii', snapshotId: 'other-snapshot' }],
+  ])
+    expect(
+      (await boundaryRpc({ action: 'acknowledgeAllAndRelease', participants: list }, 101)).boundary
+    ).toBeNull();
+  expect(receiptCount()).toBe(0);
+  // Even with every receipt already recorded, a list that is not the plan does not release.
+  expect((await boundaryRpc({ action: 'acknowledgeAll', participants }, 102)).accepted).toBe(true);
+  expect(
+    (
+      await boundaryRpc(
+        { action: 'acknowledgeAllAndRelease', participants: [participants[0]] },
+        103
+      )
+    ).boundary
+  ).toBeNull();
+  expect(rowsByOperation().backup).toMatchObject({ state: 'held' });
+  expect(
+    (await boundaryRpc({ action: 'acknowledgeAllAndRelease', participants }, 104)).boundary?.state
+  ).toBe('released');
+});
+it('refuses a combined release without its participant list', async () => {
+  await expect(boundaryRpc({ action: 'acknowledgeAllAndRelease' }, 100)).rejects.toThrow(
+    'invalid_backup_boundary_request'
+  );
+});
+
 it('keeps the window of a boundary another admission already created', async () => {
   expect(await acquireEnvironmentPermit(cronWriter, 90)).toEqual({ admitted: true });
   expect((await boundaryRpc({ action: 'admit', participants }, 100)).boundary).toBeNull();

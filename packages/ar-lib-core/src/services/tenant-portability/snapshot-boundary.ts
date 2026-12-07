@@ -40,7 +40,7 @@ export interface TenantBackupBoundaryTimings {
   drainMs?: number;
   /** Deadline minus hold: the time left for every step inside the hold. */
   holdBudgetMs?: number;
-  /** `check()` and `receipts.assertHeld` right after the hold. */
+  /** `assertHeldInvariants`, run once inside the hold alongside the starts. */
   checkMs?: number;
   /** Each participant's start, in participant order. */
   startMs?: number[];
@@ -48,6 +48,7 @@ export interface TenantBackupBoundaryTimings {
   participantCodes?: string[];
   postStartCheckMs?: number;
   acknowledgeMs?: number;
+  /** The release, or the combined receipts-and-release call when Control offers it. */
   releaseMs?: number;
   /** Hold to the failure. */
   sinceHoldMs?: number;
@@ -71,17 +72,23 @@ const STABLE_BOUNDARY_CODE = /^[a-z][a-z0-9_]{0,63}$/;
  */
 const PARTICIPANT_FAILURE_CODE = /^backup_[a-z0-9_]{1,57}$/;
 
-/** Adapter for an already prepared SQL resource, retaining its operation and DDL guards. */
+/**
+ * Adapter for an already prepared SQL resource, retaining its operation and DDL guards.
+ * With `deferOwnerCheck`, the start skips its capture-owner check; the caller must then check
+ * every SQL owner after the release (`TenantBackupSnapshotResources.assertCaptureOwners`).
+ */
 export async function sqliteBoundaryParticipant(
-  input: TenantBackupSqliteCaptureInput
+  input: TenantBackupSqliteCaptureInput,
+  options: { deferOwnerCheck?: boolean } = {}
 ): Promise<TenantBackupBoundaryStart> {
   const { start, verifySchema } = await prepareTenantBackupSqliteCaptureStart(input);
+  const deferOwnerCheck = options.deferOwnerCheck === true;
   return {
     resourceId: input.resourceId,
     snapshotId: input.snapshotId,
     async start(assertHeld) {
       await assertHeld();
-      await start(assertHeld);
+      await start(assertHeld, { deferOwnerCheck });
     },
     verifySchema,
   };
@@ -101,6 +108,12 @@ export async function startTenantBackupSnapshotBoundary(input: {
   signal: AbortSignal;
   now: () => number;
   assertReady: () => Promise<void>;
+  /**
+   * Checks whose result can change back and forth (not monotonic), so passing before admission
+   * and after release does not prove the held state. Runs once inside the hold, alongside the
+   * starts; writers need a mutation permit, so the held state cannot change while it runs.
+   */
+  assertHeldInvariants?: () => Promise<void>;
   /** Admission window of a new boundary (a selectable deadline); omitted means the default. */
   deadlineMs?: number;
 }): Promise<TenantMutationBoundary> {
@@ -113,6 +126,9 @@ export async function startTenantBackupSnapshotBoundary(input: {
     start: item.start.bind(item),
     verifySchema: item.verifySchema?.bind(item),
   }));
+  const assertHeldInvariants = input.assertHeldInvariants;
+  // Before admission and after release only: the operation lease and the monotonic source checks
+  // hold across the whole hold when they pass on both sides of it.
   const check = async () => {
     signal.throwIfAborted();
     await input.assertReady();
@@ -191,29 +207,44 @@ export async function startTenantBackupSnapshotBoundary(input: {
       if (!Number.isSafeInteger(timestamp) || timestamp < 0 || timestamp >= held.deadline_at)
         throw new Error('backup_boundary_not_held');
     };
-    await timed(
-      'check',
-      (ms) => (timings.checkMs = ms),
-      async () => {
-        await check();
-        await receipts.assertHeld(identity, now());
-      }
-    );
     timings.stage = 'start';
     const startMs = participants.map(() => 0);
     timings.startMs = startMs;
+    // No remote check runs inside the hold: admit returned `held`, the deadline is checked on the
+    // local clock, and an aborted or expired boundary refuses the receipts and the release in SQL.
     // Await every start, including failures, so abort cannot race our own unfinished callbacks.
-    const starts = await Promise.allSettled(
-      participants.map(async (participant, index) => {
-        const startedAt = now();
-        try {
-          await participant.start(assertHeld, boundaryUnixMs);
-          await assertHeld();
-        } finally {
-          startMs[index] = Math.max(0, now() - startedAt);
-        }
-      })
-    );
+    const [heldCheck, starts] = await Promise.all([
+      assertHeldInvariants
+        ? (async () => {
+            const startedAt = now();
+            try {
+              await assertHeld();
+              await assertHeldInvariants();
+              await assertHeld();
+            } finally {
+              timings.checkMs = Math.max(0, now() - startedAt);
+            }
+          })().then(
+            () => null,
+            (error: unknown) => ({ error })
+          )
+        : null,
+      Promise.allSettled(
+        participants.map(async (participant, index) => {
+          const startedAt = now();
+          try {
+            await participant.start(assertHeld, boundaryUnixMs);
+            await assertHeld();
+          } finally {
+            startMs[index] = Math.max(0, now() - startedAt);
+          }
+        })
+      ),
+    ]);
+    if (heldCheck) {
+      timings.stage = 'check';
+      throw heldCheck.error;
+    }
     if (starts.some((result) => result.status === 'rejected')) {
       timings.participantCodes = starts.map((result) =>
         result.status === 'fulfilled'
@@ -224,35 +255,38 @@ export async function startTenantBackupSnapshotBoundary(input: {
       );
       throw new Error('backup_boundary_participant_failed');
     }
-    await timed(
-      'post_start_check',
-      (ms) => (timings.postStartCheckMs = ms),
-      async () => {
-        await assertHeld();
-        await check();
-        await receipts.assertHeld(identity, now());
-      }
-    );
-    const acknowledged = await timed(
-      'acknowledge',
-      (ms) => (timings.acknowledgeMs = ms),
-      async () =>
-        receipts.acknowledgeAll
-          ? await receipts.acknowledgeAll(identity, participants, now())
-          : (
-              await Promise.all(
-                participants.map((participant) =>
-                  receipts.acknowledge(identity, participant, now())
+    await timed('post_start_check', (ms) => (timings.postStartCheckMs = ms), assertHeld);
+    let released: TenantMutationBoundary | null;
+    if (receipts.acknowledgeAllAndRelease) {
+      const acknowledgeAllAndRelease = receipts.acknowledgeAllAndRelease.bind(receipts);
+      // Every receipt and the release in one Control call (one batch); same conditions.
+      released = await timed(
+        'release',
+        (ms) => (timings.releaseMs = ms),
+        async () => acknowledgeAllAndRelease(identity, participants, now())
+      );
+    } else {
+      const acknowledged = await timed(
+        'acknowledge',
+        (ms) => (timings.acknowledgeMs = ms),
+        async () =>
+          receipts.acknowledgeAll
+            ? await receipts.acknowledgeAll(identity, participants, now())
+            : (
+                await Promise.all(
+                  participants.map((participant) =>
+                    receipts.acknowledge(identity, participant, now())
+                  )
                 )
-              )
-            ).every(Boolean)
-    );
-    if (!acknowledged) throw new Error('backup_boundary_receipt_rejected');
-    const released = await timed(
-      'release',
-      (ms) => (timings.releaseMs = ms),
-      async () => receipts.release(identity, now())
-    );
+              ).every(Boolean)
+      );
+      if (!acknowledged) throw new Error('backup_boundary_receipt_rejected');
+      released = await timed(
+        'release',
+        (ms) => (timings.releaseMs = ms),
+        async () => receipts.release(identity, now())
+      );
+    }
     if (!released) throw new Error('backup_boundary_release_rejected');
     if (released.held_at !== boundaryUnixMs)
       throw new Error('backup_boundary_snapshot_timestamp_invalid');

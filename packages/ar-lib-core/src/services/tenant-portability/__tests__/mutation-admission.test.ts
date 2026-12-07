@@ -642,14 +642,144 @@ it('coordinator failure carries step timings and the stable codes of rejected st
     verifySchemaMs: 0,
     admitMs: 0,
     drainMs: 0,
-    checkMs: 0,
     startMs: [70_000, 0],
     participantCodes: ['backup_boundary_not_held', 'other'],
     sinceHoldMs: 70_000,
   });
+  // No held-state check was given, so none ran inside the hold.
+  expect(timings.checkMs).toBeUndefined();
   expect(timings.holdBudgetMs).toBeGreaterThan(0);
   // Source text never reaches the timings.
   expect(JSON.stringify(timings)).not.toContain('private');
+});
+function boundaryState(): string | undefined {
+  return db.prepare("SELECT state FROM tenant_backup_mutation_boundaries WHERE id='boundary'").get()
+    ?.state as string | undefined;
+}
+it('runs no readiness check while held, only before admission and after release', async () => {
+  const receipts = new TenantBackupBoundaryReceipts(adapter);
+  const statesAtCheck: Array<string | undefined> = [];
+  const heldCalls: string[] = [];
+  const counted = {
+    plan: receipts.plan.bind(receipts),
+    acknowledge: receipts.acknowledge.bind(receipts),
+    acknowledgeAll: receipts.acknowledgeAll.bind(receipts),
+    readReleased: receipts.readReleased.bind(receipts),
+    release: receipts.release.bind(receipts),
+    abort: receipts.abort.bind(receipts),
+    async assertHeld(...args: Parameters<TenantBackupBoundaryReceipts['assertHeld']>) {
+      heldCalls.push('assertHeld');
+      return receipts.assertHeld(...args);
+    },
+  };
+  const released = await startTenantBackupSnapshotBoundary({
+    identity: receiptIdentity,
+    admission,
+    receipts: counted,
+    signal: new AbortController().signal,
+    now: () => 101,
+    async assertReady() {
+      statesAtCheck.push(boundaryState());
+    },
+    participants: participants.map((participant) => ({ ...participant, async start() {} })),
+  });
+  expect(released.state).toBe('released');
+  // Once before admission (no row yet) and nothing until the release.
+  expect(statesAtCheck).toEqual([undefined]);
+  // The held state is not asked of Control during the hold either.
+  expect(heldCalls).toEqual([]);
+});
+it('runs the held-state check once inside the hold, alongside the starts', async () => {
+  const receipts = new TenantBackupBoundaryReceipts(adapter);
+  const statesAtHeldCheck: Array<string | undefined> = [];
+  const released = await startTenantBackupSnapshotBoundary({
+    identity: receiptIdentity,
+    admission,
+    receipts,
+    signal: new AbortController().signal,
+    now: () => 101,
+    async assertReady() {},
+    async assertHeldInvariants() {
+      statesAtHeldCheck.push(boundaryState());
+    },
+    participants: participants.map((participant) => ({ ...participant, async start() {} })),
+  });
+  expect(released.state).toBe('released');
+  expect(statesAtHeldCheck).toEqual(['held']);
+});
+it('aborts the boundary when the held-state check fails, with its own code', async () => {
+  const receipts = new TenantBackupBoundaryReceipts(adapter);
+  const failure = await startTenantBackupSnapshotBoundary({
+    identity: receiptIdentity,
+    admission,
+    receipts,
+    signal: new AbortController().signal,
+    now: () => 101,
+    async assertReady() {},
+    async assertHeldInvariants() {
+      throw new Error('backup_identity_mapping_history_unsettled');
+    },
+    participants: participants.map((participant) => ({ ...participant, async start() {} })),
+  }).catch((error: unknown) => error);
+  expect(failure).toBeInstanceOf(TenantBackupBoundaryFailure);
+  expect((failure as TenantBackupBoundaryFailure).message).toBe(
+    'backup_snapshot_boundary_failed:backup_identity_mapping_history_unsettled'
+  );
+  expect((failure as TenantBackupBoundaryFailure).timings).toMatchObject({
+    stage: 'check',
+    checkMs: 0,
+  });
+  expect(boundaryState()).toBe('aborted');
+  expect(db.prepare('SELECT count(*) n FROM tenant_backup_boundary_receipts').get()?.n).toBe(0);
+});
+it('uses the combined receipts-and-release call when the port offers it', async () => {
+  const receipts = new TenantBackupBoundaryReceipts(adapter);
+  const calls: string[] = [];
+  const port = {
+    plan: receipts.plan.bind(receipts),
+    acknowledge: receipts.acknowledge.bind(receipts),
+    assertHeld: receipts.assertHeld.bind(receipts),
+    readReleased: receipts.readReleased.bind(receipts),
+    abort: receipts.abort.bind(receipts),
+    async acknowledgeAll(...args: Parameters<TenantBackupBoundaryReceipts['acknowledgeAll']>) {
+      calls.push('acknowledgeAll');
+      return receipts.acknowledgeAll(...args);
+    },
+    async release(...args: Parameters<TenantBackupBoundaryReceipts['release']>) {
+      calls.push('release');
+      return receipts.release(...args);
+    },
+    async acknowledgeAllAndRelease(
+      ...args: Parameters<TenantBackupBoundaryReceipts['acknowledgeAll']>
+    ) {
+      calls.push('acknowledgeAllAndRelease');
+      return (await receipts.acknowledgeAll(...args)) ? receipts.release(args[0], args[2]) : null;
+    },
+  };
+  let clock = 101;
+  const input = {
+    identity: receiptIdentity,
+    admission,
+    receipts: port,
+    signal: new AbortController().signal,
+    now: () => clock,
+    async assertReady() {},
+    participants: participants.map((participant) => ({ ...participant, async start() {} })),
+  };
+  expect((await startTenantBackupSnapshotBoundary(input)).state).toBe('released');
+  expect(calls).toEqual(['acknowledgeAllAndRelease']);
+  // A refused combined call aborts the attempt like a refused release.
+  calls.length = 0;
+  clock = 101;
+  const refused = await startTenantBackupSnapshotBoundary({
+    ...input,
+    identity: { ...receiptIdentity, boundaryId: 'second' },
+    receipts: { ...port, acknowledgeAllAndRelease: async () => null },
+  }).catch((error: unknown) => error);
+  expect((refused as Error).message).toBe(
+    'backup_snapshot_boundary_failed:backup_boundary_release_rejected'
+  );
+  expect(calls).toEqual([]);
 });
 it('coordinator failure before the hold reports its stage without hold timings', async () => {
   const receipts = new TenantBackupBoundaryReceipts(adapter);
