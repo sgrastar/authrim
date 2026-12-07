@@ -5,6 +5,10 @@ import {
   TenantBackupOperationStore,
 } from './operation-store';
 import { executeTenantBackupBatch, type TenantBackupOperationHandlers } from './operation-executor';
+import { TenantBackupBoundaryFailure, type TenantBackupBoundaryTimings } from './snapshot-boundary';
+
+/** At most one tick's worth of failed boundary attempts (the tick claims at most 5 operations). */
+const TENANT_BACKUP_BOUNDARY_TIMINGS_LIMIT = 5;
 
 const TENANT_BACKUP_BOUNDARY_WRITERS_PENDING_FAILURE =
   'backup_snapshot_boundary_failed:backup_boundary_writers_pending';
@@ -25,7 +29,14 @@ export async function runTenantBackupScheduler(
   maxTransitionsPerOperation = 1,
   budgetMs?: number,
   tickTransitions?: number
-): Promise<{ inspected: number; advanced: number; failures: number; failureCodes: string[] }> {
+): Promise<{
+  inspected: number;
+  advanced: number;
+  failures: number;
+  failureCodes: string[];
+  /** Step timings of failed snapshot boundaries, for the log; present only when one failed. */
+  boundaryTimings?: (TenantBackupBoundaryTimings & { code: string })[];
+}> {
   signal.throwIfAborted();
   const timestamp = now();
   if (!Number.isSafeInteger(timestamp) || timestamp < 0)
@@ -62,6 +73,7 @@ export async function runTenantBackupScheduler(
   let advanced = 0,
     failures = 0;
   const failureCodes = new Set<string>();
+  const boundaryTimings: (TenantBackupBoundaryTimings & { code: string })[] = [];
   let spent = 0;
   for (const item of due) {
     if (deadline !== undefined && now() >= deadline) break;
@@ -93,6 +105,11 @@ export async function runTenantBackupScheduler(
           ? cause.message
           : 'backup_operation_slice_failed';
       failureCodes.add(errorCode);
+      if (
+        cause instanceof TenantBackupBoundaryFailure &&
+        boundaryTimings.length < TENANT_BACKUP_BOUNDARY_TIMINGS_LIMIT
+      )
+        boundaryTimings.push({ code: errorCode, ...cause.timings });
       // Do not reschedule a new owner after cancellation, lease takeover, or a stale response.
       if (current?.lease_owner === workerId) {
         const lease = {
@@ -123,5 +140,11 @@ export async function runTenantBackupScheduler(
       failures++;
     }
   }
-  return { inspected: due.length, advanced, failures, failureCodes: [...failureCodes].sort() };
+  return {
+    inspected: due.length,
+    advanced,
+    failures,
+    failureCodes: [...failureCodes].sort(),
+    ...(boundaryTimings.length ? { boundaryTimings } : {}),
+  };
 }
