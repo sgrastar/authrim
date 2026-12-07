@@ -1,4 +1,9 @@
 import type { Env } from '@authrim/ar-lib-core';
+import { resolvePlatformSettingsWithSources } from '@authrim/ar-lib-core/services/effective-settings';
+import {
+  TENANT_BACKUP_BOUNDARY_DEADLINE_KEY,
+  tenantBackupBoundaryDeadlineMs,
+} from '@authrim/ar-lib-core/types/settings/tenant-backup';
 import type { TenantPortableDataset } from '@authrim/ar-lib-core/services/tenant-portability/module-contract';
 import type { TenantBackupSelection } from '@authrim/ar-lib-core/services/tenant-portability/selection-contract';
 import type {
@@ -155,6 +160,21 @@ function verifiedArtifactCursor(value: string | null): string {
 }
 
 /** Dispatch one export phase only; the common scheduler owns the outer lease/checkpoint. */
+/**
+ * The snapshot window in force: the platform's saved value, else the environment variable, else
+ * 5 s. A settings document that cannot be read leaves the default (the shortest write freeze).
+ */
+async function resolveBoundaryDeadlineMs(env: Env): Promise<number> {
+  try {
+    const { values } = await resolvePlatformSettingsWithSources(env, 'tenant-backup', {
+      fresh: true,
+    });
+    return tenantBackupBoundaryDeadlineMs(values[TENANT_BACKUP_BOUNDARY_DEADLINE_KEY]);
+  } catch {
+    return tenantBackupBoundaryDeadlineMs(undefined);
+  }
+}
+
 export async function runTenantBackupExportOperationStep(
   env: Env,
   context: TenantBackupStepContext,
@@ -291,6 +311,7 @@ export async function runTenantBackupExportOperationStep(
     const common = await adapterContext();
     const additionalParticipants = await adapter.additionalParticipants(common);
     const tenantKey = adapter.tenantKey ? await adapter.tenantKey(common) : undefined;
+    const deadlineMs = await resolveBoundaryDeadlineMs(env);
     return runPreparedSnapshotBoundaryStep({
       context,
       inventory,
@@ -307,6 +328,7 @@ export async function runTenantBackupExportOperationStep(
         database: await resolveSource(resource),
       }),
       assertReady: async () => adapter.assertBoundaryReady(await adapterContext()),
+      deadlineMs,
       assertCoverage: async (sqliteResources, participants) => {
         const current = await adapterContext();
         if (

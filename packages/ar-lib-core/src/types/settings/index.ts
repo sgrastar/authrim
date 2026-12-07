@@ -42,6 +42,7 @@ export * from './authentication-methods';
 export * from './account-lifecycle';
 export * from './diagnostic-logging';
 export * from './dr-backup';
+export * from './tenant-backup';
 export * from './login-entry';
 export * from './tenant-discovery-ui';
 export * from './support-ops';

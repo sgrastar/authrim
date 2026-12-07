@@ -14,6 +14,7 @@ const mocks = vi.hoisted(() => ({
   boundaryStep: vi.fn<(...args: unknown[]) => Promise<unknown>>(),
   head: vi.fn<(...args: unknown[]) => Promise<unknown>>(),
   releaseSnapshots: vi.fn<(...args: unknown[]) => Promise<unknown>>(),
+  platformSettings: vi.fn<(...args: unknown[]) => Promise<unknown>>(async () => ({ values: {} })),
   database: {},
   source: {},
 }));
@@ -52,6 +53,9 @@ vi.mock('../tenant-backup-execution', () => ({
   loadTenantBackupExportExecution: (...args: unknown[]) => mocks.load(...args),
   runTenantBackupArtifactExecution: (...args: unknown[]) => mocks.artifact(...args),
   runTenantBackupExportPreparation: (...args: unknown[]) => mocks.prepare(...args),
+}));
+vi.mock('@authrim/ar-lib-core/services/effective-settings', () => ({
+  resolvePlatformSettingsWithSources: (...args: unknown[]) => mocks.platformSettings(...args),
 }));
 vi.mock('../tenant-backup-services', () => ({
   getTenantBackupBoundaryClient: () => ({ admission: {}, receipts: {} }),
@@ -266,6 +270,29 @@ it('requires exact SQL resource coverage before accepting non-SQL participants',
   await expect(
     runTenantBackupExportOperationStep(env, phase('admit_snapshot_boundary'), adapter)
   ).rejects.toThrow('backup_export_dispatch_invalid');
+});
+
+it('asks for the platform snapshot window, and for 5 s when it cannot be read', async () => {
+  const adapter = installed();
+  const windows: unknown[] = [];
+  mocks.boundaryStep.mockImplementation(async (raw) => {
+    windows.push((raw as { deadlineMs?: number }).deadlineMs);
+  });
+  for (const answer of [
+    async () => ({ values: { 'tenant_backup.boundary_deadline': '15s' } }),
+    async () => ({ values: { 'tenant_backup.boundary_deadline': '60s' } }),
+    async () => ({ values: {} }),
+    async () => ({ values: { 'tenant_backup.boundary_deadline': '30s' } }),
+    async () => {
+      throw new Error('settings unavailable');
+    },
+  ]) {
+    mocks.platformSettings.mockImplementationOnce(answer);
+    await runTenantBackupExportOperationStep(env, phase('admit_snapshot_boundary'), adapter);
+  }
+  expect(windows).toEqual([15_000, 60_000, 5_000, 5_000, 5_000]);
+  expect(mocks.platformSettings).toHaveBeenCalledWith(env, 'tenant-backup', { fresh: true });
+  mocks.boundaryStep.mockReset();
 });
 
 it('forwards installed readers and final coverage to artifact execution', async () => {

@@ -674,6 +674,33 @@ it('coordinator failure before the hold reports its stage without hold timings',
   });
 });
 
+it('coordinator asks for the chosen admission window, and for none when it was not given', async () => {
+  const receipts = new TenantBackupBoundaryReceipts(adapter);
+  const windows: unknown[] = [];
+  const port = {
+    begin: admission.begin.bind(admission),
+    hold: admission.hold.bind(admission),
+    async admit(value: Record<string, unknown>) {
+      windows.push(Object.hasOwn(value, 'deadlineMs') ? value.deadlineMs : 'none');
+      return null;
+    },
+  };
+  for (const deadlineMs of [15_000, undefined])
+    await expect(
+      startTenantBackupSnapshotBoundary({
+        identity: receiptIdentity,
+        admission: port,
+        receipts,
+        signal: new AbortController().signal,
+        now: () => 101,
+        async assertReady() {},
+        participants: participants.map((participant) => ({ ...participant, async start() {} })),
+        ...(deadlineMs === undefined ? {} : { deadlineMs }),
+      })
+    ).rejects.toThrow('backup_boundary_writers_pending');
+  expect(windows).toEqual([15_000, 'none']);
+});
+
 it('recovers release persistence after an actual lost response and cannot abort another operation', async () => {
   let loseRelease = true;
   const receipts = new TenantBackupBoundaryReceipts({

@@ -1315,6 +1315,14 @@ const REVIEWED_FIELDS: readonly [string, TenantSettingValueType, TenantSettingHa
   `,
     ],
     [
+      'tenant-backup',
+      'enum',
+      'value',
+      `
+    tenant_backup.boundary_deadline
+  `,
+    ],
+    [
       'tenant-capabilities',
       'boolean',
       'value',

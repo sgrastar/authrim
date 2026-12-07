@@ -89,6 +89,12 @@ info:
     control. The console reads it from `GET /api/admin/me/session`; the Login UI from
     `GET /api/auth/authentication-methods`.
 
+    The platform setting category `tenant-backup` (platform scope only) holds
+    `tenant_backup.boundary_deadline` (`5s`, `15s` or `60s`; default `5s`, environment variable
+    `TENANT_BACKUP_BOUNDARY_DEADLINE`): the longest a tenant backup export may refuse the tenant's
+    writes while it takes its snapshot. Writes are refused only until the snapshot is taken; the
+    window bounds the refusal when an export stops partway.
+
     The platform can turn a named capability off for tenants (platform setting category
     `tenant-capabilities`: `webhooks`, `dynamic_client_registration`, `external_plugins`,
     `bulk_jobs`, `admin_sent_email`, `machine_credentials`, `email_provider_config`,

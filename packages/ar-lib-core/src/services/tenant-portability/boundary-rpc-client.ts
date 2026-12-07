@@ -10,6 +10,7 @@ import {
   TENANT_BACKUP_INTERMEDIATE_BOUNDARY_DEADLINE_MS,
   TENANT_BACKUP_LEGACY_BOUNDARY_DEADLINE_MS,
   TENANT_BACKUP_LONG_BOUNDARY_DEADLINE_MS,
+  isSelectableTenantBackupBoundaryDeadline,
 } from './mutation-admission';
 
 type Scope = Omit<BackupBoundaryIdentity, 'boundaryId'>;
@@ -112,6 +113,11 @@ export function createTenantBackupBoundaryRpcClient(
     } else if (returnsBoundary && result.accepted) fail();
     return result;
   }
+  function deadlineField(deadlineMs: number | undefined): { deadlineMs?: number } {
+    if (deadlineMs === undefined || deadlineMs === TENANT_BACKUP_BOUNDARY_DEADLINE_MS) return {};
+    if (!isSelectableTenantBackupBoundaryDeadline(deadlineMs)) fail();
+    return { deadlineMs };
+  }
   const receipts: TenantBackupBoundaryReceiptsPort = {
     async plan(value, participants, _now) {
       return (
@@ -186,6 +192,8 @@ export function createTenantBackupBoundaryRpcClient(
               resourceId,
               snapshotId,
             })),
+            // The default window is sent as no field, so a Control without the field still admits.
+            ...deadlineField(value.deadlineMs),
           })
         ).boundary;
       },

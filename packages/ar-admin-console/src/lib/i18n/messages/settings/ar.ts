@@ -436,6 +436,13 @@ export const arSettings: Record<keyof typeof jaSettings, string> = {
 	'set.k.bulk_apply.max_keys_per_request.desc':
 		'أكبر عدد من الإعدادات (المفاتيح المضبوطة أو المُزالة عبر كل الفئات) يمكن أن يحمله طلب تطبيق جماعي واحد. يُحصر بين 1 و100. إعداد على مستوى المنصة، والقيمة الافتراضية 20.',
 
+	'set.k.tenant_backup.boundary_deadline': 'مهلة لقطة النسخ الاحتياطي',
+	'set.k.tenant_backup.boundary_deadline.desc':
+		'أطول مدة يجوز فيها للنسخ الاحتياطي للمستأجر إيقاف عمليات الكتابة لديه أثناء أخذ اللقطة. تُرفض الكتابة فقط حتى تُؤخذ اللقطة، وعادةً ما يستغرق ذلك ثوانيَ قليلة؛ وتكون للمهلة أهمية إذا توقف النسخ الاحتياطي في منتصفه، إذ تظل الكتابة مرفوضة حتى انتهاء المهلة. اختر مهلة أطول إذا فشل النسخ الاحتياطي بالخطأ backup_boundary_not_held. إعداد على مستوى المنصة، والقيمة الافتراضية 5 ثوانٍ.',
+	'set.k.tenant_backup.boundary_deadline.5s': '5 ثوانٍ',
+	'set.k.tenant_backup.boundary_deadline.15s': '15 ثانية',
+	'set.k.tenant_backup.boundary_deadline.60s': '60 ثانية',
+
 	'set.k.tenant_capabilities.webhooks': 'السماح للمستأجرين باستخدام Webhooks',
 	'set.k.tenant_capabilities.webhooks.desc':
 		'عند الإيقاف: لا يستطيع المستأجرون إدارة Webhooks عبر Admin API، ولا يُسلَّم أي Webhook للمستأجرين. تُهمَل الأحداث التي تقع أثناء الإيقاف ولا تُسلَّم لاحقًا. تُسقَط أحداث Webhook الحسابات المستحقة في قائمة الانتظار عند معالجتها وتُسجَّل في سجل النظام (webhook.outbox.dropped)، أما الأحداث التي ما زالت منتظرة لحظة إعادة التشغيل فتُسلَّم. مسؤولو المنصة مستثنون في Admin API. يسري التغيير خلال دقيقة تقريبًا. الإعداد الافتراضي: مفعّل.',
