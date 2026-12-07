@@ -1,7 +1,9 @@
 import { isPublicClientJwks } from '@authrim/ar-lib-core/utils/public-client-keys';
-import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { readRenderedMigrationSql } from '../../../../test/helpers/migration-source.mjs';
+import {
+  readMigrationSource,
+  readRenderedMigrationSql,
+} from '../../../../test/helpers/migration-source.mjs';
 import { DatabaseSync } from './test-sqlite';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Hono, type Context } from 'hono';
@@ -118,21 +120,21 @@ beforeEach(async () => {
     )
   );
   db.exec(
-    readFileSync(
-      resolve(__dirname, '../../../../migrations/core/d1/010_information_release_consent.sql'),
-      'utf8'
+    readMigrationSource(
+      resolve(__dirname, '../../../../migrations/core/d1'),
+      '010_information_release_consent.sql'
     )
   );
   db.exec(
-    readFileSync(
-      resolve(__dirname, '../../../../migrations/core/d1/012_oauth_client_enabled.sql'),
-      'utf8'
+    readMigrationSource(
+      resolve(__dirname, '../../../../migrations/core/d1'),
+      '012_oauth_client_enabled.sql'
     )
   );
   db.exec(
-    readFileSync(
-      resolve(__dirname, '../../../../migrations/core/d1/023_client_webauthn_related_origins.sql'),
-      'utf8'
+    readMigrationSource(
+      resolve(__dirname, '../../../../migrations/core/d1'),
+      '023_client_webauthn_related_origins.sql'
     )
   );
   insertTenant(db, 'tenant-a');

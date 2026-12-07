@@ -1,6 +1,6 @@
 // @ts-expect-error node:sqlite is available in the required runtime but this package omits Node types.
 import { DatabaseSync } from 'node:sqlite';
-import { readFileSync } from 'node:fs';
+import { readMigrationSource } from '../../../../test/helpers/migration-source.mjs';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
 import { generateVersion, type Env } from '@authrim/ar-lib-core';
@@ -90,7 +90,7 @@ export function freshDatabase(family: Family) {
       ? ['003_screen_responses.sql', '004_account_pii_erasure_markers.sql']
       : []),
   ])
-    database.exec(renderSqliteMigration(readFileSync(`${directory}/${file}`, 'utf8')));
+    database.exec(renderSqliteMigration(readMigrationSource(directory, file)));
   database.exec('PRAGMA foreign_keys = ON');
   return database;
 }

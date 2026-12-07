@@ -9,6 +9,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import type { DatabaseAdapter, ExecuteResult, PreparedStatement } from '../../db/adapter';
+import { readMigrationSource } from '../../../../../test/helpers/migration-source.mjs';
 
 function findWorkspaceRoot(start: string): string {
   let current = start;
@@ -46,7 +47,9 @@ export function createStatusTestDb(): StatusTestDb {
   const baseline = readSql('migrations/core/d1/001_0_5_0_core_baseline.sql');
   sqlite.exec(tableDdl(baseline, 'status_lists'));
   sqlite.exec(tableDdl(baseline, 'issued_credentials'));
-  sqlite.exec(readSql('migrations/core/d1/003_credential_status_list_formats.sql'));
+  sqlite.exec(
+    readMigrationSource(join(root, 'migrations/core/d1'), '003_credential_status_list_formats.sql')
+  );
 
   const bind = (values: unknown[] = []): SQLInputValue[] =>
     values.map((value) => {

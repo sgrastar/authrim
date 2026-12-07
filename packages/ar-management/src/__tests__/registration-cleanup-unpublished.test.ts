@@ -6,7 +6,7 @@
  * the move to `deleting` and its publication blocked, its reserved Control allocation released
  * and a committed one counted.
  */
-import { readFileSync } from 'node:fs';
+import { readMigrationSource } from '../../../../test/helpers/migration-source.mjs';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   createLookupBlindIndex,
@@ -201,12 +201,9 @@ beforeEach(() => {
   db = store.db;
   db.exec(
     renderPortableMigrationSql(
-      readFileSync(
-        new URL(
-          '../../../../migrations/core/d1/007_account_registration_pending.sql',
-          import.meta.url
-        ),
-        'utf8'
+      readMigrationSource(
+        new URL('../../../../migrations/core/d1/', import.meta.url),
+        '007_account_registration_pending.sql'
       ),
       'sqlite'
     )

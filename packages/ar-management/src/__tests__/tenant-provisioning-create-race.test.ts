@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { readMigrationSource } from '../../../../test/helpers/migration-source.mjs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -103,14 +103,14 @@ const REPO_ROOT = fileURLToPath(new URL('../../../../', import.meta.url));
 function openDatabases() {
   const admin = new DatabaseSync(':memory:');
   admin.exec(
-    readFileSync(resolve(REPO_ROOT, 'migrations/admin/d1/001_0_4_0_admin_baseline.sql'), 'utf8')
+    readMigrationSource(resolve(REPO_ROOT, 'migrations/admin/d1'), '001_0_4_0_admin_baseline.sql')
       .replaceAll('__AUTHRIM_NOW_EPOCH_MILLISECONDS__', '(unixepoch() * 1000)')
       .replaceAll('__AUTHRIM_NOW_EPOCH_SECONDS__', 'unixepoch()')
   );
   admin.exec(
-    readFileSync(
-      resolve(REPO_ROOT, 'migrations/admin/d1/031_tenant_service_flow_presets.sql'),
-      'utf8'
+    readMigrationSource(
+      resolve(REPO_ROOT, 'migrations/admin/d1'),
+      '031_tenant_service_flow_presets.sql'
     )
   );
   const platform = new DatabaseSync(':memory:');

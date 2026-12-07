@@ -3,10 +3,10 @@
  * schema: written only under the current withdrawal generation, with a revision every decision
  * moves on, its history in the same batch, and a withdrawal that ends it.
  */
-import { readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, expect, it } from 'vitest';
 import type { DatabaseAdapter } from '../../db/adapter';
+import { readMigrationSource } from '../../../../../test/helpers/migration-source.mjs';
 import { renderPortableMigrationSql } from '../../migrations/sql-portability';
 import {
   findSamlSpReleaseConsent,
@@ -29,7 +29,7 @@ function createDatabase() {
     '022_canonical_consent_history.sql',
     '024_saml_sp_release_consent_labels.sql',
   ]) {
-    db.exec(renderPortableMigrationSql(readFileSync(new URL(file, MIGRATIONS), 'utf8'), 'sqlite'));
+    db.exec(renderPortableMigrationSql(readMigrationSource(MIGRATIONS, file), 'sqlite'));
   }
   db.exec('PRAGMA foreign_keys = ON');
   const values = (params: unknown[] = []) => params as SqlValue[];

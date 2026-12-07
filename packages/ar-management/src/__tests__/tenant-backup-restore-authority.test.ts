@@ -7,7 +7,7 @@ import {
 } from '@authrim/ar-lib-core/services/log-iceberg-row-codec';
 // @ts-expect-error node:sqlite is available in the required runtime but this package omits Node types.
 import { DatabaseSync } from 'node:sqlite';
-import { readFileSync } from 'node:fs';
+import { readMigrationSource } from '../../../../test/helpers/migration-source.mjs';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -83,7 +83,7 @@ function freshDatabase(family: 'core' | 'pii' | 'admin') {
       : []),
   ])
     database.exec(
-      readFileSync(`${directory}/${file}`, 'utf8')
+      readMigrationSource(directory, file)
         .replaceAll(
           '__AUTHRIM_NOW_PRECISE_EPOCH_MILLISECONDS__',
           "(CAST(strftime('%s', 'now') AS INTEGER) * 1000 + CAST(substr(strftime('%f', 'now'), 4, 3) AS INTEGER))"

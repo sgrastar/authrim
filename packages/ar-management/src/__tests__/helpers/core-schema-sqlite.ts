@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { readMigrationSource } from '../../../../../test/helpers/migration-source.mjs';
 import type { DatabaseAdapter, PreparedStatement } from '@authrim/ar-lib-core';
 import { renderPortableMigrationSql } from '../../../../ar-lib-core/dist/migrations/sql-portability';
 import { DatabaseSync, type SQLInputValue, type SQLiteDatabase } from '../test-sqlite';
@@ -31,9 +31,7 @@ export function openCoreStore(tenantId = 'tenant-a'): {
     '021_check_resource_registry.sql',
     '023_client_webauthn_related_origins.sql',
   ]) {
-    db.exec(
-      renderPortableMigrationSql(readFileSync(new URL(file, CORE_MIGRATIONS), 'utf8'), 'sqlite')
-    );
+    db.exec(renderPortableMigrationSql(readMigrationSource(CORE_MIGRATIONS, file), 'sqlite'));
   }
   db.prepare(
     `INSERT INTO tenants (id, tenant_code, tenant_key, name, created_at, updated_at)

@@ -3,7 +3,7 @@
  * person and their assurance evidence, so an IAL read runs the production query against the
  * production columns. Counts the reads of the evidence table.
  */
-import { readFileSync } from 'node:fs';
+import { readMigrationSource } from '../../../../../../test/helpers/migration-source.mjs';
 import type { DatabaseAdapter } from '@authrim/ar-lib-core';
 
 type SqlValue = string | number | null;
@@ -88,7 +88,7 @@ export async function createEvidenceDb(userId: string = EVIDENCE_USER): Promise<
   };
   const db = new DatabaseSync(':memory:');
   for (const file of ['001_0_5_0_core_baseline.sql', '011_saml_sp_release_consent.sql']) {
-    db.exec(renderForSqlite(readFileSync(new URL(file, MIGRATIONS), 'utf8')));
+    db.exec(renderForSqlite(readMigrationSource(MIGRATIONS, file)));
   }
   let reads = 0;
   let evidenceError: Error | null = null;

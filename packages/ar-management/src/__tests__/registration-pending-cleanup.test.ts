@@ -4,7 +4,7 @@
  * saga (no address fingerprint, system audit without PII), kept when proven, postponed when held,
  * unpublished or failed, and bounded by the tenant's switch and per-run limits.
  */
-import { readFileSync } from 'node:fs';
+import { readMigrationSource } from '../../../../test/helpers/migration-source.mjs';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DatabaseAdapter, Env, Logger } from '@authrim/ar-lib-core';
 import { renderPortableMigrationSql } from '../../../ar-lib-core/dist/migrations/sql-portability';
@@ -52,12 +52,9 @@ function store() {
   const { db, adapter } = openCoreStore(TENANT);
   db.exec(
     renderPortableMigrationSql(
-      readFileSync(
-        new URL(
-          '../../../../migrations/core/d1/007_account_registration_pending.sql',
-          import.meta.url
-        ),
-        'utf8'
+      readMigrationSource(
+        new URL('../../../../migrations/core/d1/', import.meta.url),
+        '007_account_registration_pending.sql'
       ),
       'sqlite'
     )

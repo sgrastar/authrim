@@ -1,4 +1,3 @@
-import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
@@ -9,6 +8,7 @@ import {
   type CloudflareWorkerDeployment,
   type CloudflareWorkerSettings,
 } from '@authrim/ar-lib-core/control-plane';
+import { readMigrationSource } from '../../../../test/helpers/migration-source.mjs';
 import { ServiceSiteBindingService } from '../service-site-binding';
 import { D1ServiceSiteBindingRepository } from '../service-site-binding-repository';
 import { ServiceSiteBindingReconciler } from '../service-site-binding-reconciler';
@@ -192,7 +192,7 @@ describe('service site binding', () => {
   beforeEach(() => {
     database = new DatabaseSync(':memory:');
     for (const file of ['001_0_5_0_control_baseline.sql', '003_service_site_binding.sql']) {
-      database.exec(readFileSync(resolve(REPO_ROOT, 'migrations/control/d1', file), 'utf8'));
+      database.exec(readMigrationSource(resolve(REPO_ROOT, 'migrations/control/d1'), file));
     }
     seed(database);
     now = 1_000;
