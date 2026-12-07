@@ -735,6 +735,10 @@ describe('newest-first listing pages', () => {
       make(cursorText({ v: 2, scope: 'scope', at: 3000, id: 'c', snapshotId }));
     expect(() => pin('c1.7.55.1a2b')).not.toThrow();
     expect(() => pin('c1.-.-.zz')).not.toThrow();
+    // The R2 SQL composite pin carries the completed-day digest alone.
+    expect(() => pin('r2sql.1a2b')).not.toThrow();
+    for (const bad of ['r2sql.', 'r2sql.ZZ', 'r2sql.123456789', 'r2sql.1a.2b'])
+      expect(() => pin(bad)).toThrow(LogQueryInvalidRequestError);
     for (const bad of [
       'c1.7.55',
       'c1.7.55.',

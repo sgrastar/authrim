@@ -30346,8 +30346,9 @@ paths:
         compaction, the read-limit size hint) are shared by every tenant and are therefore returned
         only to a platform caller; a tenant caller gets `archive.table: null`. A platform caller also
         gets `archive.query_engine` (`selected`: `current` or `r2_sql`, `source`: `kv`, `env` or
-        `default`, `r2_sql_token_bound`: whether the deployment carries the R2 SQL read token, never
-        its value); a tenant caller gets `archive.query_engine: null`. The response is never
+        `default`, `r2_sql_token_bound`: whether the deployment carries the R2 SQL read token,
+        `cold_r2_sql_token_bound`: whether it carries its own token for the cold bucket, never
+        either value); a tenant caller gets `archive.query_engine: null`. The response is never
         503: a broken archive is reported in `archive.reachability_error` / `archive.read_probe`.
       responses:
         '200':

@@ -336,8 +336,11 @@ export function decodeCursor(
       if (
         decoded.v !== 2 ||
         typeof decoded.snapshotId !== 'string' ||
-        // A snapshot id, or a composite pin (hot and cold snapshots plus the completed-day digest).
-        !/^(\d{1,20}|c1\.(\d{1,20}|-)\.(\d{1,20}|-)\.[0-9a-z]{1,8})$/.test(decoded.snapshotId)
+        // A snapshot id, a composite pin (hot and cold snapshots plus the completed-day digest), or
+        // the R2 SQL composite pin (the completed-day digest alone).
+        !/^(\d{1,20}|r2sql\.[0-9a-z]{1,8}|c1\.(\d{1,20}|-)\.(\d{1,20}|-)\.[0-9a-z]{1,8})$/.test(
+          decoded.snapshotId
+        )
       )
         throw new Error();
       return { at: decoded.at, id: decoded.id, snapshotId: decoded.snapshotId };

@@ -199,6 +199,32 @@ function r2SqlInteger(value: number): string {
   return String(value);
 }
 
+/**
+ * The cold table stores `event_at` as a timestamptz, the hot table as a long. This is the ONE place
+ * that spells an `event_at` instant in SQL and reads one back. The timestamp spelling
+ * (`TIMESTAMP '...Z'`) and the accepted response shapes are NOT yet verified against the real
+ * service: a change after that check belongs here and nowhere else.
+ */
+export function r2SqlEventAt(ms: number, cold: boolean): string {
+  const value = r2SqlInteger(ms);
+  if (!cold) return value;
+  const date = new Date(ms);
+  if (Number.isNaN(date.getTime())) throw new Error('r2_sql_literal_invalid');
+  return `TIMESTAMP '${date.toISOString()}'`;
+}
+
+/** An `event_at` value read from a cold row, as epoch milliseconds (a number, or an ISO-like text). */
+export function r2SqlEventAtToMs(value: unknown): number {
+  if (typeof value === 'number' && Number.isSafeInteger(value)) return value;
+  if (typeof value !== 'string') throw new R2SqlError('response_invalid');
+  const text = value.trim().replace(' ', 'T');
+  // Without a zone the value is read as UTC, the zone the table stores.
+  const zoned = /(?:Z|[+-]\d{2}:?\d{2})$/u.test(text) ? text : `${text}Z`;
+  const ms = Date.parse(zoned);
+  if (!Number.isSafeInteger(ms)) throw new R2SqlError('response_invalid');
+  return ms;
+}
+
 export interface R2SqlScope {
   client: Pick<R2SqlClient, 'query'>;
   namespace: string;
@@ -211,18 +237,26 @@ export interface R2SqlScope {
   equals?: LogArchiveEquals;
   /** Rows whose `expires_at` is at or before this instant are not part of any answer. */
   nowMs?: number;
+  /**
+   * Set when the table is the cold one: `event_at` is a timestamptz, and the rows are partitioned by
+   * `tenant_bucket`, which the query names so the service can skip other tenants' partitions.
+   */
+  cold?: { tenantBucket: number };
 }
 
 function whereClause(scope: R2SqlScope): string[] {
   // The tenant key is embedded in SQL, so only the exact key format is accepted.
   if (!isLogArchiveTenantKey(scope.tenantKey)) throw new Error('r2_sql_tenant_key_invalid');
+  const isCold = scope.cold !== undefined;
   const conditions = [
     `tenant_key = ${r2SqlString(scope.tenantKey)}`,
     `source_dataset = ${r2SqlString(scope.sourceDataset)}`,
   ];
   if (scope.eventAtFrom !== undefined)
-    conditions.push(`event_at >= ${r2SqlInteger(scope.eventAtFrom)}`);
-  if (scope.eventAtTo !== undefined) conditions.push(`event_at < ${r2SqlInteger(scope.eventAtTo)}`);
+    conditions.push(`event_at >= ${r2SqlEventAt(scope.eventAtFrom, isCold)}`);
+  if (scope.eventAtTo !== undefined)
+    conditions.push(`event_at < ${r2SqlEventAt(scope.eventAtTo, isCold)}`);
+  if (scope.cold) conditions.push(`tenant_bucket = ${r2SqlInteger(scope.cold.tenantBucket)}`);
   if (scope.nowMs !== undefined)
     conditions.push(`(expires_at IS NULL OR expires_at > ${r2SqlInteger(scope.nowMs)})`);
   for (const field of LOG_ARCHIVE_EQUALS_FIELDS) {
@@ -258,12 +292,21 @@ function sameContent(a: LogArchiveRecord, b: LogArchiveRecord): boolean {
   return LOG_ARCHIVE_FIELDS.every(({ name }) => VOLATILE.has(name) || a[name] === b[name]);
 }
 
+/** Cold rows carry a timestamptz `event_at`; the archive record holds epoch milliseconds. */
+function normalizeRow(
+  raw: Record<string, unknown>,
+  scope: Pick<R2SqlScope, 'cold'>
+): Record<string, unknown> {
+  return scope.cold ? { ...raw, event_at: r2SqlEventAtToMs(raw.event_at) } : raw;
+}
+
 function toRecords(
   rows: readonly Record<string, unknown>[],
-  scope: Pick<R2SqlScope, 'tenantKey' | 'sourceDataset'>
+  scope: Pick<R2SqlScope, 'tenantKey' | 'sourceDataset' | 'cold'>
 ): LogArchiveRecord[] {
   const byKey = new Map<string, LogArchiveRecord>();
-  for (const raw of rows) {
+  for (const original of rows) {
+    const raw = normalizeRow(original, scope);
     assertLogArchiveRecord(raw);
     const row = raw as LogArchiveRecord;
     // Never trust the engine to have applied the scope: another tenant's row must not get through.
@@ -351,7 +394,8 @@ async function assertCopiesAgree(
     if (rows.length >= R2_SQL_MAX_LIMIT)
       throw new IcebergBudgetError('Archive copy check budget exceeded');
     const seen = new Set<string>();
-    for (const raw of rows) {
+    for (const original of rows) {
+      const raw = normalizeRow(original, options);
       assertLogArchiveRecord(raw);
       const row = raw as LogArchiveRecord;
       if (row.tenant_key !== options.tenantKey || row.source_dataset !== options.sourceDataset)
@@ -378,10 +422,11 @@ export async function readR2SqlNewestFirst(
   if (!Number.isSafeInteger(options.limit) || options.limit < 1 || options.limit > 1000)
     throw new Error('Invalid newest-first limit');
   const conditions = whereClause(options);
+  const isColdScope = options.cold !== undefined;
   if (options.after && NON_ASCII.test(options.after.id)) throw new R2SqlOrderUnsupportedError();
   if (options.after)
     conditions.push(
-      `(event_at < ${r2SqlInteger(options.after.at)} OR (event_at = ${r2SqlInteger(options.after.at)} AND event_id < ${r2SqlIdExpression(options.after.id)}))`
+      `(event_at < ${r2SqlEventAt(options.after.at, isColdScope)} OR (event_at = ${r2SqlEventAt(options.after.at, isColdScope)} AND event_id < ${r2SqlIdExpression(options.after.id)}))`
     );
   const wanted = options.limit + 1;
   let fetch = Math.min(wanted + Math.ceil(wanted / 2), R2_SQL_MAX_LIMIT);

@@ -98,18 +98,18 @@ export interface LogPlatformArchiveStatus {
     source: 'kv' | 'env' | 'default';
     r2_sql_token_bound: boolean;
     /**
+     * Whether the deployment carries its own R2 SQL read token for the cold bucket. Without it the
+     * hot bucket's token is tried against the cold bucket. The value is never returned.
+     */
+    cold_r2_sql_token_bound: boolean;
+    /**
      * Whether completed days are read from the cold table. `inactive_reason` says why a selected
-     * setting does nothing: `cold_read_inactive_engine` (r2_sql reads the hot table alone) or
-     * `cold_not_configured`.
+     * setting does nothing: `cold_read_inactive_mode` or `cold_not_configured`.
      */
     cold_read: {
       selected: 'on' | 'off';
       active: boolean;
-      inactive_reason:
-        | 'cold_read_inactive_engine'
-        | 'cold_read_inactive_mode'
-        | 'cold_not_configured'
-        | null;
+      inactive_reason: 'cold_read_inactive_mode' | 'cold_not_configured' | null;
     };
   } | null;
   /**
@@ -371,6 +371,7 @@ async function describeQueryEngine(
 ): Promise<NonNullable<LogPlatformArchiveStatus['query_engine']>> {
   const key = 'log-storage.archive_query_engine';
   const r2SqlTokenBound = Boolean(env.LOG_ARCHIVE_R2_SQL_READ_TOKEN);
+  const coldTokenBound = Boolean(env.LOG_ARCHIVE_COLD_R2_SQL_READ_TOKEN);
   const withColdRead = async (
     engine: Omit<NonNullable<LogPlatformArchiveStatus['query_engine']>, 'cold_read'>
   ): Promise<NonNullable<LogPlatformArchiveStatus['query_engine']>> => {
@@ -378,16 +379,13 @@ async function describeQueryEngine(
     const reason =
       selected === 'off'
         ? null
-        : engine.selected !== 'current'
-          ? 'cold_read_inactive_engine'
-          : (env as { AUTHRIM_LOG_ARCHIVE_MODE?: string }).AUTHRIM_LOG_ARCHIVE_MODE !==
-                'pipeline' ||
-              (env as { AUTHRIM_LOG_ARCHIVE_LOCAL_STAGING_ONLY?: string })
-                .AUTHRIM_LOG_ARCHIVE_LOCAL_STAGING_ONLY === 'true'
-            ? 'cold_read_inactive_mode'
-            : !coldConfigured(env)
-              ? 'cold_not_configured'
-              : null;
+        : (env as { AUTHRIM_LOG_ARCHIVE_MODE?: string }).AUTHRIM_LOG_ARCHIVE_MODE !== 'pipeline' ||
+            (env as { AUTHRIM_LOG_ARCHIVE_LOCAL_STAGING_ONLY?: string })
+              .AUTHRIM_LOG_ARCHIVE_LOCAL_STAGING_ONLY === 'true'
+          ? 'cold_read_inactive_mode'
+          : !coldConfigured(env)
+            ? 'cold_not_configured'
+            : null;
     return {
       ...engine,
       cold_read: {
@@ -409,6 +407,7 @@ async function describeQueryEngine(
       selected: values[key] === 'r2_sql' ? 'r2_sql' : 'current',
       source: source === 'kv' || source === 'env' ? source : 'default',
       r2_sql_token_bound: r2SqlTokenBound,
+      cold_r2_sql_token_bound: coldTokenBound,
     });
   } catch {
     // Same fallback as the reader: a failed settings read leaves the environment variable.
@@ -418,6 +417,7 @@ async function describeQueryEngine(
       selected: fromEnv === 'r2_sql' ? 'r2_sql' : 'current',
       source: fromEnv === 'r2_sql' || fromEnv === 'current' ? 'env' : 'default',
       r2_sql_token_bound: r2SqlTokenBound,
+      cold_r2_sql_token_bound: coldTokenBound,
     });
   }
 }

@@ -337,3 +337,57 @@ describe('event ids with control characters', () => {
     ).rejects.toThrow('r2_sql_literal_invalid');
   });
 });
+
+describe('cold table scope (timestamptz event_at, tenant_bucket)', () => {
+  const cold = { tenantBucket: 7 };
+  const iso = (ms: number) => new Date(ms).toISOString();
+
+  it('spells event_at as a timestamp, adds the bucket, and reads timestamps back as milliseconds', async () => {
+    const query = vi.fn().mockResolvedValue([
+      { ...record('e1', 0), event_at: '2026-12-07T00:00:00.123Z' },
+      { ...record('e2', 0), event_at: '2026-12-07 00:00:00.5' },
+    ]);
+    const from = Date.UTC(2026, 11, 7);
+    const out = await readR2SqlWindow({
+      ...scope({ query }),
+      cold,
+      eventAtFrom: from,
+      eventAtTo: from + 86_400_000,
+      maxRows: 10,
+    });
+    expect(out.map((r) => r.event_at)).toEqual([from + 123, from + 500]);
+    const sql = query.mock.calls[0][0] as string;
+    expect(sql).toContain(`event_at >= TIMESTAMP '${iso(from)}'`);
+    expect(sql).toContain(`event_at < TIMESTAMP '${iso(from + 86_400_000)}'`);
+    expect(sql).toContain('tenant_bucket = 7');
+  });
+
+  it('leaves the hot table spelling (integers, no bucket) untouched', async () => {
+    const query = vi.fn().mockResolvedValue([]);
+    await readR2SqlWindow({ ...scope({ query }), eventAtFrom: 10, maxRows: 10 });
+    const sql = query.mock.calls[0][0] as string;
+    expect(sql).toContain('event_at >= 10');
+    expect(sql).not.toContain('tenant_bucket');
+    expect(sql).not.toContain('TIMESTAMP');
+  });
+
+  it('cuts a newest-first page by a timestamp position and refuses a bad timestamp', async () => {
+    const at = Date.UTC(2026, 11, 7, 12);
+    const query = vi.fn().mockResolvedValue([{ ...record('b', 0), event_at: iso(at - 1000) }]);
+    const page = await readR2SqlNewestFirst({
+      ...scope({ query }),
+      cold,
+      limit: 1,
+      after: { at, id: 'z' },
+    });
+    expect(page.records[0].event_at).toBe(at - 1000);
+    const sql = query.mock.calls[0][0] as string;
+    expect(sql).toContain(
+      `(event_at < TIMESTAMP '${iso(at)}' OR (event_at = TIMESTAMP '${iso(at)}' AND event_id < 'z'))`
+    );
+    const bad = vi.fn().mockResolvedValue([{ ...record('b', 0), event_at: 'not a time' }]);
+    await expect(
+      readR2SqlWindow({ ...scope({ query: bad }), cold, maxRows: 10 })
+    ).rejects.toMatchObject({ reason: 'response_invalid' });
+  });
+});
