@@ -1,7 +1,7 @@
 openapi: 3.2.0
 info:
   title: Authrim External Identity Bridge API
-  version: 0.5.1
+  version: 0.5.2
   description: >
     Browser continuation endpoints owned by the external identity bridge.
     An external sign-in bound to an RP login service Flow signs in existing accounts only.

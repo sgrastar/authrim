@@ -1,6 +1,6 @@
 {
   "name": "@authrim/ar-wallet-provider",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "type": "module",
   "private": true,
   "description": "Authrim-operated Keyring wallet provider: verifies Apple App Attest and signs wallet and key attestation JWTs",
