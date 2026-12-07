@@ -368,6 +368,11 @@ export async function createProductionTenantBackupExportAdapter(
           await assertSources();
           await assertIdentityMappingHistoryBoundaryReady(env, currentContext().lease.tenantId);
         },
+        // Unsettled receipts can appear and then settle again, so passing before admission and
+        // after release does not prove the held state. Every writer takes a mutation permit, so
+        // one check inside the hold sees exactly the state the snapshot captures.
+        assertHeldInvariants: async () =>
+          assertIdentityMappingHistoryBoundaryReady(env, currentContext().lease.tenantId),
       },
       // The same scheduler handles both kinds. Each callback remains fail closed when invoked for
       // the wrong operation kind, so an export can never acquire a restore target.

@@ -67,6 +67,36 @@ export class TenantBackupSnapshotResources {
     if (!live) throw new Error('backup_resource_fenced');
   }
 
+  /**
+   * assertCaptureOwner for several resources in one query: every (resource, snapshot) pair must
+   * still be a live reservation of this leased running operation.
+   */
+  async assertCaptureOwners(
+    lease: Readonly<TenantBackupLease>,
+    owners: readonly { resourceId: string; snapshotId: string }[]
+  ): Promise<void> {
+    if (owners.length === 0) return;
+    if (new Set(owners.map(({ resourceId }) => resourceId)).size !== owners.length)
+      throw new Error('backup_resource_identity');
+    const live = await this.database.queryOne<{ owned: number | string }>(
+      `SELECT count(DISTINCT r.resource_id) AS owned FROM tenant_backup_snapshot_resources r
+      JOIN tenant_backup_operations o ON o.id=r.operation_id AND o.tenant_id=r.tenant_id
+      JOIN json_each(?) owner ON r.resource_id=json_extract(owner.value,'$.resourceId')
+        AND r.snapshot_id=json_extract(owner.value,'$.snapshotId')
+      WHERE r.cleaned=0
+      AND o.tenant_id=? AND o.id=? AND o.lease_owner=? AND o.fencing_token=?
+      AND o.lease_expires_at>? AND o.updated_at<=? AND o.state='running'`,
+      // One JSON parameter: D1 caps bound parameters at 100, and a boundary has up to 64 owners.
+      [
+        JSON.stringify(owners.map(({ resourceId, snapshotId }) => ({ resourceId, snapshotId }))),
+        ...this.params(lease),
+      ]
+    );
+    // The admin database is D1 only (no PostgreSQL schema), so SQLite JSON functions are fine here;
+    // Number() only guards the driver's count type.
+    if (Number(live?.owned) !== owners.length) throw new Error('backup_resource_fenced');
+  }
+
   /** Resolve the immutable snapshot identity recorded before the source write began. */
   async loadCapture(
     lease: Readonly<TenantBackupLease>,

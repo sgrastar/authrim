@@ -23,6 +23,8 @@ export interface TenantBackupInstalledSqliteExportPorts {
   assertSources(input: AdapterContext): Promise<void>;
   /** Hold the installed source mutation/DDL guard during snapshot admission. */
   assertBoundaryReady(input: AdapterContext): Promise<void>;
+  /** Non-monotonic part of assertBoundaryReady, checked once inside the snapshot hold. */
+  assertHeldInvariants?(input: AdapterContext): Promise<void>;
   /** Transform environment-encrypted fields before bundle encryption. */
   transformedDatasetIds?: readonly string[];
   filterRow?(
@@ -224,6 +226,12 @@ export function createTenantBackupInstalledSqliteExportAdapter(input: {
     prepareSources: (context) => input.ports.prepareSources(context),
     assertSources: (context) => input.ports.assertSources(context),
     assertBoundaryReady: (context) => input.ports.assertBoundaryReady(context),
+    ...(input.ports.assertHeldInvariants
+      ? {
+          assertHeldInvariants: (context: AdapterContext) =>
+            input.ports.assertHeldInvariants?.(context) ?? Promise.resolve(),
+        }
+      : {}),
     async additionalParticipants() {
       return [];
     },

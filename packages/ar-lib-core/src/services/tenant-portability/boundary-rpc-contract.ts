@@ -22,6 +22,11 @@ export type TenantBackupBoundaryRequest = Identity &
         action: 'plan' | 'readReleased' | 'acknowledgeAll';
         participants: BackupBoundaryParticipant[];
       }
+    | {
+        /** acknowledgeAll and release in one Control call (one batch); unknown to older Controls. */
+        action: 'acknowledgeAllAndRelease';
+        participants: BackupBoundaryParticipant[];
+      }
     | { action: 'acknowledge'; participant: BackupBoundaryParticipant }
   );
 export interface TenantBackupBoundaryResponse {
@@ -49,4 +54,13 @@ export type TenantBackupBoundaryReceiptsPort = Pick<
     participants: readonly BackupBoundaryParticipant[],
     now: number
   ): Promise<boolean>;
+  /**
+   * Record every receipt and release in one round trip. Resolves to the released boundary, or
+   * null when the receipts or the release were refused (not held, past the deadline, aborted).
+   */
+  acknowledgeAllAndRelease?(
+    input: Parameters<TenantBackupBoundaryReceipts['acknowledge']>[0],
+    participants: readonly BackupBoundaryParticipant[],
+    now: number
+  ): Promise<TenantMutationBoundary | null>;
 };

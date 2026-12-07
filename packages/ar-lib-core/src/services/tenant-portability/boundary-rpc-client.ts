@@ -66,9 +66,14 @@ export function createTenantBackupBoundaryRpcClient(
     )
       fail();
     const b = result.boundary;
-    const returnsBoundary = ['admit', 'begin', 'hold', 'release', 'readReleased'].includes(
-      request.action
-    );
+    const returnsBoundary = [
+      'admit',
+      'begin',
+      'hold',
+      'release',
+      'acknowledgeAllAndRelease',
+      'readReleased',
+    ].includes(request.action);
     if (b) {
       if (
         !returnsBoundary ||
@@ -91,7 +96,11 @@ export function createTenantBackupBoundaryRpcClient(
       if (request.action === 'begin' && !['draining', 'held'].includes(b.state)) fail();
       if (request.action === 'admit' && b.state !== 'held') fail();
       if (request.action === 'hold' && b.state !== 'held') fail();
-      if (['release', 'readReleased'].includes(request.action) && b.state !== 'released') fail();
+      if (
+        ['release', 'acknowledgeAllAndRelease', 'readReleased'].includes(request.action) &&
+        b.state !== 'released'
+      )
+        fail();
       if (b.state === 'held' || b.state === 'released') {
         if (
           !Number.isSafeInteger(b.held_at) ||
@@ -118,6 +127,9 @@ export function createTenantBackupBoundaryRpcClient(
     if (!isSelectableTenantBackupBoundaryDeadline(deadlineMs)) fail();
     return { deadlineMs };
   }
+  // A Control older than the combined action refuses it as an invalid request, before any write.
+  // Remember that for this client and use the two separate calls instead.
+  let combinedReleaseUnsupported = false;
   const receipts: TenantBackupBoundaryReceiptsPort = {
     async plan(value, participants, _now) {
       return (
@@ -151,6 +163,26 @@ export function createTenantBackupBoundaryRpcClient(
           })),
         })
       ).accepted;
+    },
+    async acknowledgeAllAndRelease(value, participants, now) {
+      const list = participants.map(({ resourceId, snapshotId }) => ({ resourceId, snapshotId }));
+      if (!combinedReleaseUnsupported) {
+        try {
+          return (
+            await call({
+              ...identity(value),
+              action: 'acknowledgeAllAndRelease',
+              participants: list,
+            })
+          ).boundary;
+        } catch (error) {
+          if (!(error instanceof Error) || error.message !== 'invalid_backup_boundary_request')
+            throw error;
+          combinedReleaseUnsupported = true;
+        }
+      }
+      if (!(await receipts.acknowledgeAll?.(value, participants, now))) return null;
+      return receipts.release(value, now);
     },
     async assertHeld(value, _now) {
       if (!(await call({ ...identity(value), action: 'assertHeld' })).accepted) fail();

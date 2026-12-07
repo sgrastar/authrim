@@ -272,6 +272,24 @@ it('requires exact SQL resource coverage before accepting non-SQL participants',
   ).rejects.toThrow('backup_export_dispatch_invalid');
 });
 
+it('passes the installed held-state check to the boundary step only when there is one', async () => {
+  const seen: Array<(() => Promise<void>) | undefined> = [];
+  mocks.boundaryStep.mockImplementation(async (raw) => {
+    seen.push((raw as { assertHeldInvariants?: () => Promise<void> }).assertHeldInvariants);
+  });
+  await runTenantBackupExportOperationStep(env, phase('admit_snapshot_boundary'), installed());
+  const assertHeldInvariants = vi.fn(async () => {});
+  const adapter = { ...installed(), assertHeldInvariants };
+  await runTenantBackupExportOperationStep(env, phase('admit_snapshot_boundary'), adapter);
+  expect(seen[0]).toBeUndefined();
+  expect(assertHeldInvariants).not.toHaveBeenCalled();
+  await seen[1]?.();
+  expect(assertHeldInvariants).toHaveBeenCalledTimes(1);
+  // The held check is its own call; the readiness check is not run in its place.
+  expect(adapter.assertBoundaryReady).not.toHaveBeenCalled();
+  mocks.boundaryStep.mockReset();
+});
+
 it('asks for the platform snapshot window, and for 5 s when it cannot be read', async () => {
   const adapter = installed();
   const windows: unknown[] = [];
