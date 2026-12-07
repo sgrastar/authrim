@@ -265,6 +265,28 @@ it('requires settled history at the snapshot boundary even when users are not se
   expect(mocks.historyBoundary).toHaveBeenCalledWith(expect.any(Object), 'tenant-a');
 });
 
+it('checks settled history once more inside the snapshot hold', async () => {
+  const context = {
+    lease: { tenantId: 'tenant-a', operationId: 'operation-a' },
+    signal: new AbortController().signal,
+    selection: { users: false, logs: { audit: true } },
+  } as never;
+  const database = { query: vi.fn(), queryOne: vi.fn(), execute: vi.fn(), getType: () => 'd1' };
+  await createProductionTenantBackupExportAdapter({ DB_ADMIN: database } as never, context);
+  const input = mocks.phase8.mock.calls.at(-1)?.[0] as {
+    ports: { export: { assertHeldInvariants?(): Promise<void> } };
+  };
+  mocks.historyBoundary.mockClear();
+  mocks.historyBoundary.mockRejectedValueOnce(
+    new Error('backup_identity_mapping_history_unsettled')
+  );
+  await expect(input.ports.export.assertHeldInvariants?.()).rejects.toThrow(
+    'backup_identity_mapping_history_unsettled'
+  );
+  expect(mocks.historyBoundary).toHaveBeenCalledTimes(1);
+  expect(mocks.historyBoundary).toHaveBeenCalledWith(expect.any(Object), 'tenant-a');
+});
+
 it('resolves the tenant key only from the canonical default core database', async () => {
   mocks.resources.mockResolvedValue([
     {

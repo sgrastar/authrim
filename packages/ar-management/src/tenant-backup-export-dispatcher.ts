@@ -61,6 +61,11 @@ export interface TenantBackupInstalledExportAdapter {
   assertSources(input: AdapterContext): Promise<void>;
   /** Hold the installed routing/DDL guard while SQL capture definitions are checked or started. */
   assertBoundaryReady(input: AdapterContext): Promise<void>;
+  /**
+   * The part of assertBoundaryReady that is not monotonic (it can fail, pass, then fail again),
+   * so it must observe the held state: run once inside the snapshot hold.
+   */
+  assertHeldInvariants?(input: AdapterContext): Promise<void>;
   /** Return every selected KV/DO/R2 participant; SQL participants are added by the dispatcher. */
   additionalParticipants(input: AdapterContext): Promise<readonly TenantBackupBoundaryStart[]>;
   /** Compare the final participant set against every selected installed storage dependency. */
@@ -328,6 +333,12 @@ export async function runTenantBackupExportOperationStep(
         database: await resolveSource(resource),
       }),
       assertReady: async () => adapter.assertBoundaryReady(await adapterContext()),
+      ...(adapter.assertHeldInvariants
+        ? {
+            assertHeldInvariants: async () =>
+              adapter.assertHeldInvariants?.(await adapterContext()),
+          }
+        : {}),
       deadlineMs,
       assertCoverage: async (sqliteResources, participants) => {
         const current = await adapterContext();
