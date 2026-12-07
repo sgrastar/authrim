@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { readMigrationSource } from '../../../../test/helpers/migration-source.mjs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
@@ -20,15 +20,15 @@ const COLD = 'cold-uuid';
 function openAdmin(): DatabaseAdapter {
   const db = new DatabaseSync(':memory:');
   db.exec(
-    readFileSync(
-      resolve(REPO_ROOT, 'migrations/admin/d1/032_log_archive_cold_transfer.sql'),
-      'utf8'
+    readMigrationSource(
+      resolve(REPO_ROOT, 'migrations/admin/d1'),
+      '032_log_archive_cold_transfer.sql'
     )
   );
   db.exec(
-    readFileSync(
-      resolve(REPO_ROOT, 'migrations/admin/d1/035_log_archive_cold_day_recopy.sql'),
-      'utf8'
+    readMigrationSource(
+      resolve(REPO_ROOT, 'migrations/admin/d1'),
+      '035_log_archive_cold_day_recopy.sql'
     )
   );
   db.exec(`CREATE TABLE log_iceberg_retention_jobs (

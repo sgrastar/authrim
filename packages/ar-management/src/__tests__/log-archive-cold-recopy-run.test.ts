@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { readMigrationSource } from '../../../../test/helpers/migration-source.mjs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -98,7 +98,7 @@ import { runColdArchiveTransfer } from '../log-archive-cold-transfer';
 function adminDb() {
   const db = new DatabaseSync(':memory:');
   for (const file of ['032_log_archive_cold_transfer', '035_log_archive_cold_day_recopy'])
-    db.exec(readFileSync(resolve(REPO_ROOT, `migrations/admin/d1/${file}.sql`), 'utf8'));
+    db.exec(readMigrationSource(resolve(REPO_ROOT, 'migrations/admin/d1'), `${file}.sql`));
   db.exec(
     `CREATE TABLE log_iceberg_read_watermarks (id TEXT, table_uuid TEXT, minimum_sequence_number INTEGER, snapshot_id TEXT)`
   );

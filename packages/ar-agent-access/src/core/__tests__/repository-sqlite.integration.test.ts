@@ -1,6 +1,7 @@
 import { recordingAdminAgentAuditWriter } from './helpers/admin-audit-writer';
+import { readMigrationSource } from '../../../../../test/helpers/migration-source.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type {
@@ -131,9 +132,9 @@ class SqliteCliAdapter implements DatabaseAdapter {
 
 /** The admin groups migration: its tables and the view of what an admin holds. */
 function adminGroupsMigrationSql(): string {
-  return readFileSync(
-    new URL('../../../../../migrations/admin/d1/012_admin_groups.sql', import.meta.url),
-    'utf8'
+  return readMigrationSource(
+    new URL('../../../../../migrations/admin/d1/', import.meta.url),
+    '012_admin_groups.sql'
   );
 }
 
@@ -1815,7 +1816,7 @@ describeWithSqlite('AgentBulkRepository SQLite lifecycle', () => {
     // directory are for existing environments and would collide with it.
     const migrationSql = ['001_0_5_0_admin_baseline.sql', '012_admin_groups.sql']
       .map((filename) =>
-        readFileSync(path.join(migrationDirectory, filename), 'utf8')
+        readMigrationSource(migrationDirectory, filename)
           .replaceAll('__AUTHRIM_NOW_EPOCH_MILLISECONDS__', '0')
           .replaceAll('__AUTHRIM_NOW_EPOCH_SECONDS__', '0')
       )

@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { readMigrationSource } from '../../../../../test/helpers/migration-source.mjs';
 import { resolve } from 'node:path';
 import { DatabaseSync, type SQLiteDatabase } from '../test-sqlite';
 
@@ -12,7 +12,7 @@ const REPO_ROOT = resolve(__dirname, '../../../../..');
 export function openCoreDatabase(): SQLiteDatabase {
   const db = new DatabaseSync(':memory:');
   db.exec(
-    readFileSync(resolve(REPO_ROOT, 'migrations/core/d1/001_0_4_0_core_baseline.sql'), 'utf8')
+    readMigrationSource(resolve(REPO_ROOT, 'migrations/core/d1'), '001_0_4_0_core_baseline.sql')
       .replaceAll(
         '__AUTHRIM_NOW_PRECISE_EPOCH_MILLISECONDS__',
         "(CAST(strftime('%s', 'now') AS INTEGER) * 1000)"
@@ -21,9 +21,9 @@ export function openCoreDatabase(): SQLiteDatabase {
       .replaceAll('__AUTHRIM_NOW_EPOCH_SECONDS__', 'unixepoch()')
   );
   db.exec(
-    readFileSync(
-      resolve(REPO_ROOT, 'migrations/core/d1/023_client_webauthn_related_origins.sql'),
-      'utf8'
+    readMigrationSource(
+      resolve(REPO_ROOT, 'migrations/core/d1'),
+      '023_client_webauthn_related_origins.sql'
     )
   );
   // The baseline seeds the default tenant; the tests name their own.

@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { readMigrationSource } from '../../../../test/helpers/migration-source.mjs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { logProducerFixture } from '../../../../test/helpers/log-iceberg-producer-fixture.mjs';
 import { IdentityMappingControlPlaneRepository } from '../identity-mapping-control-plane';
@@ -13,28 +13,22 @@ async function fixture(mode: 'scheduled' | 'pipeline') {
   const f = await logProducerFixture(mode, { separateAdmin: true });
   close.push(f.close);
   f.db.exec(
-    readFileSync(
-      new URL('../../../../migrations/core/d1/015_end_user_groups.sql', import.meta.url),
-      'utf8'
+    readMigrationSource(
+      new URL('../../../../migrations/core/d1/', import.meta.url),
+      '015_end_user_groups.sql'
     )
   );
   f.db.exec(
-    readFileSync(
-      new URL(
-        '../../../../migrations/core/d1/017_service_group_scim_membership_inputs.sql',
-        import.meta.url
-      ),
-      'utf8'
+    readMigrationSource(
+      new URL('../../../../migrations/core/d1/', import.meta.url),
+      '017_service_group_scim_membership_inputs.sql'
     )
   );
   // The delegation guard reads relationships.from_relation (ReBAC usersets, 020).
   f.db.exec(
-    readFileSync(
-      new URL(
-        '../../../../migrations/core/d1/020_relationship_userset_relation.sql',
-        import.meta.url
-      ),
-      'utf8'
+    readMigrationSource(
+      new URL('../../../../migrations/core/d1/', import.meta.url),
+      '020_relationship_userset_relation.sql'
     )
   );
   f.db

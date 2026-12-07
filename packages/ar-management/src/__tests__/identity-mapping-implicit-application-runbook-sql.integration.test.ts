@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import { readMigrationSource } from '../../../../test/helpers/migration-source.mjs';
 import { resolve } from 'node:path';
 import { DatabaseSync } from './test-sqlite';
 import { fileURLToPath } from 'node:url';
@@ -32,7 +33,12 @@ function baseline(...paths: string[]): InstanceType<typeof DatabaseSync> {
   const db = new DatabaseSync(':memory:');
   db.exec(
     paths
-      .map((path) => readFileSync(resolve(REPO_ROOT, path), 'utf8'))
+      .map((path) =>
+        readMigrationSource(
+          resolve(REPO_ROOT, path.slice(0, path.lastIndexOf('/'))),
+          path.slice(path.lastIndexOf('/') + 1)
+        )
+      )
       .join('\n')
       .replaceAll('__AUTHRIM_NOW_EPOCH_MILLISECONDS__', '(unixepoch() * 1000)')
       .replaceAll('__AUTHRIM_NOW_EPOCH_SECONDS__', 'unixepoch()')

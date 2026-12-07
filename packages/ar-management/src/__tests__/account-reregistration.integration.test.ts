@@ -9,7 +9,7 @@
  * the clean-up of unfinished sign-ups all run, with its own lifecycle moves and outbox writes; only
  * the steps outside this database (Lookup, PII, sessions, tombstones) are stubbed.
  */
-import { readFileSync } from 'node:fs';
+import { readMigrationSource } from '../../../../test/helpers/migration-source.mjs';
 import {
   accountDirectoryRemovalOutboxId,
   CanonicalIdentityRepository,
@@ -177,7 +177,7 @@ function openCore(): { database: SQLiteDatabase; adapter: DatabaseAdapter } {
   ])
     db.exec(
       renderPortableMigrationSql(
-        readFileSync(new URL(`../../../../migrations/core/d1/${file}`, import.meta.url), 'utf8'),
+        readMigrationSource(new URL('../../../../migrations/core/d1/', import.meta.url), file),
         'sqlite'
       )
     );

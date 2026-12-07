@@ -7,7 +7,7 @@
  * and contract rules that follow are the real ones.
  */
 
-import { readFileSync } from 'node:fs';
+import { readMigrationSource } from '../../../../../test/helpers/migration-source.mjs';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DatabaseAdapter, PreparedStatement } from '@authrim/ar-lib-core';
 
@@ -69,9 +69,9 @@ interface Json {
 function sqliteStore() {
   const db = new DatabaseSync(':memory:');
   db.exec(
-    readFileSync(
-      new URL('../../../../../migrations/core/d1/021_check_resource_registry.sql', import.meta.url),
-      'utf8'
+    readMigrationSource(
+      new URL('../../../../../migrations/core/d1/', import.meta.url),
+      '021_check_resource_registry.sql'
     )
   );
   const values = (params: unknown[] = []) =>

@@ -1,7 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { describe, expect, it } from 'vitest';
 import {
-  listMigrationSourceFiles,
+  listMigrationsAfterFreshBaseline,
   readMigrationSource,
 } from '../../../../test/helpers/migration-source.mjs';
 import { renderPortableMigrationSql } from '../core/sql-portability.js';
@@ -76,12 +76,7 @@ describe('the initial tenant bootstrap on a fresh core database', () => {
   /** A fresh install: the 0.5.0 baseline and every later delta, as setup applies them. */
   function freshCore(): DatabaseSync {
     const db = new DatabaseSync(':memory:');
-    const files = listMigrationSourceFiles(CORE);
-    const number = (name: string) => Number(name.split('_')[0]);
-    const start = files.findIndex(
-      (name, index) => index > 0 && number(name) < number(files[index - 1])
-    );
-    const later = start < 0 ? [] : files.slice(start).filter((name) => number(name) > 2);
+    const later = listMigrationsAfterFreshBaseline(CORE, '0.5.0');
     for (const file of ['001_0_5_0_core_baseline.sql', ...later]) {
       db.exec(renderPortableMigrationSql(readMigrationSource(CORE, file), 'sqlite'));
     }

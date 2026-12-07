@@ -56,6 +56,7 @@ import {
   type Env,
 } from '@authrim/ar-lib-core';
 import { freshInstallMigrationFiles } from './helpers/real-sql';
+import { readMigrationSource } from '../../../../test/helpers/migration-source.mjs';
 import { ChallengeStore } from '../../../ar-lib-core/dist/durable-objects/ChallengeStore';
 import { renderPortableMigrationSql } from '../../../ar-lib-core/dist/migrations/sql-portability';
 
@@ -2301,7 +2302,7 @@ describe('sign-in sequences through the real handlers', () => {
         '015_platform_profiles.sql',
       ])
         logFixture.adminDb.exec(
-          readFileSync(path.resolve(__dirname, '../../../../migrations/admin/d1', file), 'utf8')
+          readMigrationSource(path.resolve(__dirname, '../../../../migrations/admin/d1'), file)
         );
       await logFixture.adminAdapter.execute(
         `INSERT INTO authentication_method_profiles (id,tenant_id,name,name_key,values_json,version,created_at,updated_at) VALUES ('rp-passkey-only',?,'RP passkey','rp passkey',?,1,1,1)`,

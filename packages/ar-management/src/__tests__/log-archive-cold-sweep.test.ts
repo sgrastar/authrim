@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { readMigrationSource } from '../../../../test/helpers/migration-source.mjs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
@@ -31,7 +31,7 @@ function openAdmin() {
     '033_log_archive_cold_sweeps.sql',
     '034_log_archive_cold_sweeps_reclaim.sql',
   ])
-    db.exec(readFileSync(resolve(REPO_ROOT, 'migrations/admin/d1/', name), 'utf8'));
+    db.exec(readMigrationSource(resolve(REPO_ROOT, 'migrations/admin/d1'), name));
   db.exec(`CREATE TABLE log_iceberg_subject_erasures (
     id TEXT PRIMARY KEY, tenant_id TEXT, tenant_key TEXT, source_dataset TEXT, subject_id TEXT,
     state TEXT, created_at INTEGER, updated_at INTEGER)`);
