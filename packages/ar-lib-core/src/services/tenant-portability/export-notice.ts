@@ -4,6 +4,16 @@ import {
   TENANT_BACKUP_EXPORT_NOTICE_TTLS_MS,
 } from '../../types/settings/tenant-backup';
 import { TENANT_BACKUP_MUTATION_PERMIT_LEASE_MS } from './mutation-admission';
+import type {
+  TenantBackupExportNoticeRequest,
+  TenantBackupExportNoticeResponse,
+} from './export-notice-contract';
+
+export type {
+  TenantBackupExportNoticeRequest,
+  TenantBackupExportNoticeResponse,
+} from './export-notice-contract';
+export { TENANT_BACKUP_EXPORT_NOTICE_PENDING } from './export-notice-contract';
 
 /**
  * Backup export notice. Before an export admits its snapshot boundary it writes a notice for the
@@ -11,9 +21,6 @@ import { TENANT_BACKUP_MUTATION_PERMIT_LEASE_MS } from './mutation-admission';
  * environment-scope permits while any notice exists, so the permits background work keeps open
  * almost all the time drain before the boundary. Permits of user requests never look at notices.
  */
-
-/** The export step's "not yet": background permits opened before the notice are still open. */
-export const TENANT_BACKUP_EXPORT_NOTICE_PENDING = 'backup_export_notice_pending';
 
 /**
  * Permits are stamped with the clock of the Control invocation that admitted them. One opened by
@@ -32,23 +39,6 @@ export const TENANT_BACKUP_EXPORT_NOTICE_RETENTION_MS = 24 * 60 * 60 * 1000;
 
 /** Rows one arm or clear removes at most, so the sweep stays a bounded part of the call. */
 export const TENANT_BACKUP_EXPORT_NOTICE_SWEEP_LIMIT = 32;
-
-export type TenantBackupExportNoticeRequest =
-  | {
-      action: 'arm';
-      tenantId: string;
-      operationId: string;
-      /** How long the notice lasts unless the export renews it. */
-      ttlMs: number;
-      /** How long the export waits, from its first notice, for background permits to finish. */
-      maxWaitMs: number;
-    }
-  | { action: 'clear'; tenantId: string; operationId: string };
-
-/** `ready`: the export may admit its boundary now. A cleared notice answers `ready: true`. */
-export interface TenantBackupExportNoticeResponse {
-  ready: boolean;
-}
 
 function invalid(): never {
   throw new Error('invalid_backup_export_notice_request');

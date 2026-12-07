@@ -6,7 +6,7 @@ import {
 } from './operation-store';
 import { executeTenantBackupBatch, type TenantBackupOperationHandlers } from './operation-executor';
 import { TenantBackupBoundaryFailure, type TenantBackupBoundaryTimings } from './snapshot-boundary';
-import { TENANT_BACKUP_EXPORT_NOTICE_PENDING } from './export-notice';
+import { TENANT_BACKUP_EXPORT_NOTICE_PENDING } from './export-notice-contract';
 
 /** At most one tick's worth of failed boundary attempts (the tick claims at most 5 operations). */
 const TENANT_BACKUP_BOUNDARY_TIMINGS_LIMIT = 5;

@@ -6,7 +6,7 @@ import type {
 import type {
   TenantBackupExportNoticeRequest,
   TenantBackupExportNoticeResponse,
-} from '../tenant-portability/export-notice';
+} from '../tenant-portability/export-notice-contract';
 export type ControlOperationStatus =
   | 'queued'
   | 'running'
