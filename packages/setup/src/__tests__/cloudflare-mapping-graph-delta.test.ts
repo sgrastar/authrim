@@ -1,7 +1,7 @@
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync } from 'node:sqlite';
 import { describe, expect, it, vi } from 'vitest';
 import {
   DELTA,
@@ -15,6 +15,7 @@ const execaMock = vi.hoisted(() => vi.fn());
 vi.mock('execa', () => ({ execa: execaMock }));
 
 import { executeD1Migration, type LocalWranglerTarget } from '../core/cloudflare.js';
+import { buildLocalMigrationScript, loadLocalRelease } from '../core/local/data.js';
 
 /** Wrangler's `d1 execute` on SQLite: `--command ... --json` reads rows, `--file` runs a file. */
 function wranglerOn(db: DatabaseSync) {
@@ -52,6 +53,48 @@ describe('executeD1Migration: 0.5.1 admin delta on a 0.5.0 database with stored 
       expect(state.snapshots[0]?.snapshot_hash).not.toBe('old-hash');
       expect(state.dependencies).toHaveLength(1);
       expect(state).toEqual(graphState(await sourceResult()));
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('executeD1Migration: a fresh local admin stream (baseline and 0.5.1 delta in one script)', () => {
+  it('creates the schema on an empty database when the mapping-graph step is skipped', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'authrim-local-'));
+    try {
+      const { migrationsRoot, manifest, draft } = await loadLocalRelease(
+        join(import.meta.dirname, '../../../..')
+      );
+      expect({ version: manifest.productVersion, draft }).toEqual({
+        version: '0.5.1',
+        draft: false,
+      });
+      const path = join(directory, 'DB_ADMIN.sql');
+      await writeFile(
+        path,
+        await buildLocalMigrationScript({ migrationsRoot, manifest, streamId: 'admin-d1', now: 1 })
+      );
+      const target: LocalWranglerTarget = {
+        configPath: 'w.toml',
+        persistTo: directory,
+        cwd: directory,
+      };
+
+      // Without the opt-out, the 023 pre-read runs before the baseline creates mapping_rules.
+      wranglerOn(new DatabaseSync(':memory:'));
+      const refused = await executeD1Migration('admin-db', path, undefined, { target });
+      expect(refused.success).toBe(false);
+      expect(refused.error).toMatch(/no such table/u);
+
+      const db = new DatabaseSync(':memory:');
+      wranglerOn(db);
+      await expect(
+        executeD1Migration('admin-db', path, undefined, { target, skipMappingGraphStep: true })
+      ).resolves.toEqual({ success: true });
+      expect(
+        db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE name = 'mapping_rules'").get()
+      ).toEqual({ n: 1 });
     } finally {
       await rm(directory, { recursive: true, force: true });
     }

@@ -4373,6 +4373,12 @@ export async function executeD1Migration(
     transactionSuffixSql?: string;
     verifyCommitted?: () => Promise<boolean>;
     target?: LocalWranglerTarget;
+    /**
+     * Skip the 023 mapping-graph recompilation. Only for a script that also creates the schema
+     * (a fresh local stream): there are no stored mapping sets to convert, and the step's pre-read
+     * would run before the baseline in the same script has created the tables.
+     */
+    skipMappingGraphStep?: boolean;
   } = {}
 ): Promise<{ success: boolean; error?: string }> {
   try {
@@ -4380,11 +4386,11 @@ export async function executeD1Migration(
     const { readFileSync } = await import('node:fs');
     const renderedSql = renderPortableMigrationSql(readFileSync(sqlFilePath, 'utf-8'), 'sqlite');
     // The 023 recompilation statements run right after the 023 SQL, also inside a 0.5.1+ delta.
-    const graphPlan = await mappingGraphMigrationPlan(
-      basename(sqlFilePath),
-      renderedSql,
-      (sql: string) => queryD1Rows(dbName, sql, { target: options.target })
-    );
+    const graphPlan = options.skipMappingGraphStep
+      ? null
+      : await mappingGraphMigrationPlan(basename(sqlFilePath), renderedSql, (sql: string) =>
+          queryD1Rows(dbName, sql, { target: options.target })
+        );
     const migrationSql = graphPlan
       ? `${graphPlan.before}${graphPlan.section}\n${graphPlan.statements.join('\n')}\n${graphPlan.after}`
       : `${renderedSql}\n`;

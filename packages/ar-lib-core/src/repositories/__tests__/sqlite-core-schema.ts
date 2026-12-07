@@ -1,6 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import {
   listMigrationSourceFiles,
+  listMigrationsAfterFreshBaseline,
   readMigrationSource,
 } from '../../../../../test/helpers/migration-source.mjs';
 import type { DatabaseAdapter, PreparedStatement } from '../../db/adapter';
@@ -13,17 +14,9 @@ const MIGRATIONS = {
   admin: new URL('../../../../../migrations/admin/d1/', import.meta.url),
 };
 
-/**
- * Migrations added after the 0.5.0 baseline and its delta. listMigrationSourceFiles lists the
- * consolidated history first and these after it, so they start where the numbering drops.
- */
+/** What a fresh install applies after the 0.5.0 baseline: later release deltas, then additions. */
 function migrationsAfterBaseline(migrations: URL): string[] {
-  const files = listMigrationSourceFiles(migrations);
-  const number = (name: string) => Number(name.split('_')[0]);
-  const start = files.findIndex(
-    (name, index) => index > 0 && number(name) < number(files[index - 1])
-  );
-  return start < 0 ? [] : files.slice(start).filter((name) => number(name) > 2);
+  return listMigrationsAfterFreshBaseline(migrations, '0.5.0');
 }
 
 type SqlValue = string | number | null;
