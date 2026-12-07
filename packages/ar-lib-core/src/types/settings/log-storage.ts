@@ -66,7 +66,7 @@ export const LOG_STORAGE_SETTINGS_META: Record<keyof LogStorageSettings, Setting
     envKey: 'AUTHRIM_LOG_ARCHIVE_COLD_READ',
     label: 'Read the cold archive',
     description:
-      'When on, a day the cold transfer has completed is read from the cold archive table instead of the hot one (a day is read from one table only). Only the current query engine honours it; r2_sql keeps reading the hot table. Leave it off until the cold transfer is on and late-arriving rows are re-copied: a row that reaches the hot table after its day was copied is not shown while this is on.',
+      'When on, a day the cold transfer has completed is read from the cold archive table instead of the hot one (a day is read from one table only). Both query engines honour it (r2_sql reads the cold bucket through its own R2 SQL client, with LOG_ARCHIVE_COLD_R2_SQL_READ_TOKEN or else the hot bucket token). Leave it off until the cold transfer is on and late-arriving rows are re-copied: a row that reaches the hot table after its day was copied is not shown while this is on.',
     visibility: 'admin',
   },
 };

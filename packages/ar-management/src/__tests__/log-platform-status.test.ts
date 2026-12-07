@@ -195,6 +195,7 @@ describe('buildLogPlatformStatus', () => {
       selected: 'current',
       source: 'default',
       r2_sql_token_bound: false,
+      cold_r2_sql_token_bound: false,
       cold_read: { selected: 'off', active: false, inactive_reason: null },
     });
 
@@ -214,12 +215,13 @@ describe('buildLogPlatformStatus', () => {
       selected: 'r2_sql',
       source: 'env',
       r2_sql_token_bound: true,
+      cold_r2_sql_token_bound: false,
       cold_read: { selected: 'off', active: false, inactive_reason: null },
     });
     expect(JSON.stringify(bound)).not.toContain(secret);
   });
 
-  it('says why a selected cold read does nothing', async () => {
+  it('says why a selected cold read does nothing, and whether the cold R2 SQL token is bound', async () => {
     const onR2Sql = await buildLogPlatformStatus(
       input({
         platform: true,
@@ -232,11 +234,25 @@ describe('buildLogPlatformStatus', () => {
         } as any,
       })
     );
+    // r2_sql reads the cold table too now; without a cold archive it says so, like the current engine.
     expect(onR2Sql.archive.query_engine?.cold_read).toEqual({
       selected: 'on',
       active: false,
-      inactive_reason: 'cold_read_inactive_engine',
+      inactive_reason: 'cold_not_configured',
     });
+    const withColdToken = await buildLogPlatformStatus(
+      input({
+        platform: true,
+        tenantId: null,
+        env: {
+          ...(input({}).env as object),
+          AUTHRIM_LOG_ARCHIVE_QUERY_ENGINE: 'r2_sql',
+          LOG_ARCHIVE_COLD_R2_SQL_READ_TOKEN: 'cold-secret-value',
+        } as any,
+      })
+    );
+    expect(withColdToken.archive.query_engine?.cold_r2_sql_token_bound).toBe(true);
+    expect(JSON.stringify(withColdToken)).not.toContain('cold-secret-value');
     const unconfigured = await buildLogPlatformStatus(
       input({
         platform: true,
@@ -260,6 +276,7 @@ describe('buildLogPlatformStatus', () => {
       selected: 'current',
       source: 'default',
       r2_sql_token_bound: false,
+      cold_r2_sql_token_bound: false,
       cold_read: { selected: 'off', active: false, inactive_reason: null },
     });
   });
