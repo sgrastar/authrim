@@ -638,6 +638,28 @@ describe('log archive setup contract', () => {
     ).rejects.toThrow('distinct_catalog_token_ids');
   });
 
+  it('re-inspects an extra (cold) token unless Setup issued it and says so', async () => {
+    const f = fixture('scheduled');
+    f.overrides.set('tokens/permission_groups?scope=com.cloudflare.api.account', { status: 403 });
+    f.overrides.set('tokens/read-id', { status: 403 });
+    f.overrides.set('tokens/write-id', { status: 403 });
+    await expect(
+      f.options.api.verifyCatalogCredentials(tokenRead, tokenWrite, undefined, {
+        inspectPolicies: false,
+        extraWriteTokens: ['fake-cold-token'],
+      })
+    ).rejects.toThrow('permission_required');
+    f.calls.length = 0;
+    await expect(
+      f.options.api.verifyCatalogCredentials(tokenRead, tokenWrite, undefined, {
+        inspectPolicies: false,
+        extraWriteTokens: ['fake-cold-token'],
+        inspectExtraPolicies: false,
+      })
+    ).resolves.toBeUndefined();
+    expect(f.calls.every((call) => call.path === 'tokens/verify')).toBe(true);
+  });
+
   it('skips the policy read in deploy preflight only for tokens Setup issued for this account', async () => {
     implemented.push('scheduled');
     const f = fixture('scheduled');
@@ -1754,5 +1776,40 @@ describe('log archive setup contract', () => {
     expect(
       (await stat(join(directory, '.authrim/demo/pending-log-archive-secrets.json'))).mode & 0o777
     ).toBe(0o600);
+  });
+
+  it('publishes the cold write token as its own 0600 key file and refuses one equal to a hot token', async () => {
+    const directory = await mkdtemp(join(process.cwd(), '.test-log-setup-'));
+    directories.push(directory);
+    const keys = join(directory, 'keys');
+    await mkdir(keys, { recursive: true, mode: 0o700 });
+    await writeFile(join(keys, 'object_encryption_root_key.txt'), 'ab'.repeat(32), { mode: 0o600 });
+    const cold = 'fake-cold-write-token';
+    await expect(
+      stageLogArchiveSecrets(directory, 'demo', {
+        readToken: tokenRead,
+        writeToken: tokenWrite,
+        sinkToken: tokenSink,
+        coldWriteToken: tokenWrite,
+      })
+    ).rejects.toThrow('log_archive_cold_token_must_differ_from_hot');
+    await stageLogArchiveSecrets(directory, 'demo', {
+      readToken: tokenRead,
+      writeToken: tokenWrite,
+      sinkToken: tokenSink,
+      coldWriteToken: cold,
+    });
+    await publishLogArchiveSecrets(directory, 'demo', keys, 'pipeline');
+    const file = join(keys, 'log_archive_cold_catalog_write_token.txt');
+    expect(await readFile(file, 'utf8')).toBe(`${cold}\n`);
+    expect((await stat(file)).mode & 0o777).toBe(0o600);
+    expect(await readFile(join(keys, 'log_archive_catalog_write_token.txt'), 'utf8')).toBe(
+      `${tokenWrite}\n`
+    );
+    expect((await loadLogArchiveSecrets(directory, 'demo', keys)).coldWriteToken).toBe(cold);
+    // A key file the operator put there afterwards is kept, not overwritten by the staged one.
+    await writeFile(file, 'operator-cold-token\n', { mode: 0o600 });
+    await publishLogArchiveSecrets(directory, 'demo', keys, 'pipeline');
+    expect(await readFile(file, 'utf8')).toBe('operator-cold-token\n');
   });
 });

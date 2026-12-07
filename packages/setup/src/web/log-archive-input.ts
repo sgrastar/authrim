@@ -50,7 +50,11 @@ export function logArchiveStagedChoice(
 }
 
 /** Translate synchronous source resolution and asynchronous issuance at the same CLI boundary. */
-export function withLogArchiveCliErrors<T>(locale: string, action: () => T): T {
+export function withLogArchiveCliErrors<T>(
+  locale: string,
+  action: () => T,
+  options: { cold?: boolean; cliFlag?: boolean } = {}
+): T {
   const failure = (error: unknown): never => {
     const detail = error as {
       code?: unknown;
@@ -75,6 +79,17 @@ export function withLogArchiveCliErrors<T>(locale: string, action: () => T): T {
         // Which step Cloudflare refused and what it said: the cause, not only the code.
         (refusal && typeof status === 'number'
           ? ` [${formatLogArchiveFailure(status, refusal)}]`
+          : '') +
+        (options.cold
+          ? '\n' +
+            coldIssuanceGuidance(
+              locale,
+              options.cliFlag !== false,
+              [
+                'log_archive_child_cleanup_unconfirmed',
+                'log_archive_bootstrap_revocation_unconfirmed',
+              ].includes(code)
+            )
           : '')
     );
   };
@@ -84,6 +99,36 @@ export function withLogArchiveCliErrors<T>(locale: string, action: () => T): T {
   } catch (error) {
     return failure(error);
   }
+}
+
+/**
+ * Three lines appended to a failed token issuance when the cold archive is in use: the cold
+ * token is issued in the same round, a retry needs a new one-time token, and the two ways out.
+ */
+export function coldIssuanceGuidance(
+  locale: string,
+  cliFlag: boolean,
+  unconfirmed = false
+): string {
+  // Cleanup or revocation could not be confirmed: do not claim either happened.
+  const ja = locale.startsWith('ja');
+  const options = ja
+    ? (cliFlag ? 'cold を使わない場合は --no-cold-archive を指定してください。' : '') +
+      'トークンを自分で用意する場合は LOG_ARCHIVE_COLD_CATALOG_WRITE_TOKEN を設定してください。'
+    : (cliFlag ? 'To skip the cold archive, pass --no-cold-archive. ' : '') +
+      'To supply the token yourself, set LOG_ARCHIVE_COLD_CATALOG_WRITE_TOKEN.';
+  if (unconfirmed) return options;
+  if (ja)
+    return [
+      'cold 用の書き込みトークンは、ログ用トークンと同じ回で自動発行します。この回で失敗した場合、作成済みの子トークンは取り消しの対象です。',
+      '再試行には、新しい一時トークンを用意してください（前回の一時トークンは使用済みとして扱ってください）。',
+      options,
+    ].join('\n');
+  return [
+    'The cold write token is issued in the same round as the log tokens. If this round fails, any child token it created is subject to removal.',
+    'Prepare a new one-time token for a retry (treat the previous one as spent).',
+    options,
+  ].join('\n');
 }
 
 const messages = [
@@ -257,6 +302,11 @@ const messages = [
     ],
     'ローカルの秘密情報または復旧情報を読み取れません。ファイルとアクセス権を確認してください。',
     'Local secrets or recovery state could not be read. Check the files and permissions.',
+  ],
+  [
+    ['log_archive_cold_write_token_missing'],
+    'このログ保存環境には cold 用の書き込みトークンがありません（cold なしで発行された環境には、自動では追加しません）。LOG_ARCHIVE_COLD_CATALOG_WRITE_TOKEN を設定するか、cold を使わない設定にしてください。',
+    'This log archive environment has no cold write token (environments issued without cold are not given one automatically). Set LOG_ARCHIVE_COLD_CATALOG_WRITE_TOKEN, or disable the cold archive.',
   ],
 ] as const;
 

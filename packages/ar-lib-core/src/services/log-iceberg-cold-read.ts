@@ -127,6 +127,38 @@ export interface ColdReadSource {
 
 type ColdReadEnv = EffectiveSettingsEnv & { AUTHRIM_LOG_ARCHIVE_COLD_READ?: string };
 
+type ColdTransferEnv = EffectiveSettingsEnv & { AUTHRIM_LOG_ARCHIVE_COLD_TRANSFER?: string };
+
+/**
+ * Whether the hot -> cold transfer is switched on, and where the answer came from: KV override,
+ * else the environment variable, else off. A failed settings read keeps the variable.
+ * `fresh` skips the cache (a status read right after a save).
+ */
+export async function archiveColdTransferSetting(
+  env: ColdTransferEnv,
+  options: { fresh?: boolean } = {}
+): Promise<{ selected: 'on' | 'off'; source: 'kv' | 'env' | 'default' }> {
+  const key = 'log-storage.archive_cold_transfer';
+  try {
+    const { values, sources } = await resolvePlatformSettingsWithSources(
+      env,
+      'log-storage',
+      options.fresh ? { fresh: true } : {}
+    );
+    const source = sources[key];
+    return {
+      selected: values[key] === 'on' ? 'on' : 'off',
+      source: source === 'kv' || source === 'env' ? source : 'default',
+    };
+  } catch {
+    const fromEnv = env.AUTHRIM_LOG_ARCHIVE_COLD_TRANSFER;
+    return {
+      selected: fromEnv === 'on' ? 'on' : 'off',
+      source: fromEnv === 'on' || fromEnv === 'off' ? 'env' : 'default',
+    };
+  }
+}
+
 /** KV override, else the environment variable, else off; a failed settings read keeps the variable. */
 export async function archiveColdReadSetting(env: ColdReadEnv): Promise<'on' | 'off'> {
   try {
