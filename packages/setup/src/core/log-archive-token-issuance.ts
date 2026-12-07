@@ -172,6 +172,11 @@ export interface LogArchiveTokenIssuanceInput {
   authority?: CloudflareTokenAuthority;
   fetcher?: typeof fetch;
   keysDir?: string;
+  /**
+   * Also issue the cold bucket's own write token, as a fourth child of this same one-time round.
+   * Pipelines mode only. Leave it off when the operator supplies the cold token themselves.
+   */
+  cold?: boolean;
 }
 
 export type LogArchiveTokenIssuanceResult = LogArchiveIssuedTokenIds & {
@@ -189,6 +194,7 @@ function issuedIds(artifact: PendingLogArchiveBootstrap): LogArchiveIssuedTokenI
     readTokenId: artifact.childTokenIds[0]!,
     writeTokenId: artifact.childTokenIds[1]!,
     ...(artifact.childTokenIds[2] ? { sinkTokenId: artifact.childTokenIds[2] } : {}),
+    ...(artifact.childTokenIds[3] ? { coldWriteTokenId: artifact.childTokenIds[3] } : {}),
   };
 }
 
@@ -271,8 +277,16 @@ export async function ensureLogArchiveTokens(
         ...(evidence.issuance.consumedBootstrapFingerprints ?? []),
       ].includes(bootstrapFingerprint(input.bootstrapToken))
     ) {
-      const { readTokenId, writeTokenId, sinkTokenId } = evidence.issuance;
-      return { readTokenId, writeTokenId, ...(sinkTokenId ? { sinkTokenId } : {}), reused: true };
+      const { readTokenId, writeTokenId, sinkTokenId, coldWriteTokenId } = evidence.issuance;
+      // A round issued before the cold archive was wanted has no cold token, and none is added
+      // here: the caller stops with guidance (the cold token is missing) instead.
+      return {
+        readTokenId,
+        writeTokenId,
+        ...(sinkTokenId ? { sinkTokenId } : {}),
+        ...(coldWriteTokenId ? { coldWriteTokenId } : {}),
+        reused: true,
+      };
     }
     throw new LogArchiveTokenIssuanceError('log_archive_staged_credentials_exist', true);
   }
@@ -285,7 +299,9 @@ export async function issueLogArchiveTokens(
   if (
     !/^[a-f0-9]{32}$/u.test(input.accountId) ||
     !/^[a-z][a-z0-9-]{0,31}$/u.test(input.environment) ||
-    !['scheduled', 'pipeline'].includes(input.mode)
+    !['scheduled', 'pipeline'].includes(input.mode) ||
+    // The cold archive is fed from the Pipelines hot table only.
+    (input.cold && input.mode !== 'pipeline')
   )
     throw new LogArchiveTokenIssuanceError('log_archive_request_invalid');
   const bootstrapToken = input.bootstrapToken.trim();
@@ -322,6 +338,9 @@ export async function issueLogArchiveTokens(
             writeTokenId: evidence.issuance.writeTokenId,
             ...(evidence.issuance.sinkTokenId
               ? { sinkTokenId: evidence.issuance.sinkTokenId }
+              : {}),
+            ...(evidence.issuance.coldWriteTokenId
+              ? { coldWriteTokenId: evidence.issuance.coldWriteTokenId }
               : {}),
           })
       )
@@ -508,7 +527,11 @@ export async function issueLogArchiveTokens(
       throw new LogArchiveTokenIssuanceError('log_archive_permission_group_invalid');
     artifact.preservedTokenIds = (await authority.listTokens()).map((token) => token.id);
     const children: CloudflareTokenRecord[] = [];
-    for (const role of input.mode === 'pipeline' ? ['read', 'write', 'sink'] : ['read', 'write']) {
+    const roles =
+      input.mode === 'pipeline'
+        ? ['read', 'write', 'sink', ...(input.cold ? ['cold-write'] : [])]
+        : ['read', 'write'];
+    for (const role of roles) {
       const groupIds = (role === 'read' ? selected.slice(0, 3) : selected.slice(3)).map(
         (group) => group.id
       );
@@ -598,12 +621,20 @@ export async function issueLogArchiveTokens(
       readToken: children[0]!.value!,
       writeToken: children[1]!.value!,
       ...(children[2] ? { sinkToken: children[2].value! } : {}),
+      ...(children[3] ? { coldWriteToken: children[3].value! } : {}),
     };
+    // The cold token is checked as an extra write credential: active, a different token (by id)
+    // from every hot one, and carrying Catalog + Storage write, all by policy inspection.
     await new LogArchiveApi(
       input.accountId,
       bootstrapToken,
       input.fetcher
-    ).verifyCatalogCredentials(secrets.readToken, secrets.writeToken, secrets.sinkToken);
+    ).verifyCatalogCredentials(
+      secrets.readToken,
+      secrets.writeToken,
+      secrets.sinkToken,
+      secrets.coldWriteToken ? { extraWriteTokens: [secrets.coldWriteToken] } : {}
+    );
     artifact.stagedSecretsFingerprint = logArchiveSecretsFingerprint(secrets);
     await stagePendingBootstrap({ baseDir: input.baseDir, artifact });
     await stageLogArchiveSecrets(input.baseDir, input.environment, secrets, {

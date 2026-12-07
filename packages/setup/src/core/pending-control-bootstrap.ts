@@ -463,7 +463,7 @@ function parseLogArchiveArtifact(raw: unknown, environment: string): PendingLogA
       (!value.stagedSecretsFingerprint ||
         value.pendingCreateName !== null ||
         !Array.isArray(value.childTokenIds) ||
-        ![2, 3].includes(value.childTokenIds.length))) ||
+        ![2, 3, 4].includes(value.childTokenIds.length))) ||
     value.purpose !== 'log-archive' ||
     value.environment !== environment ||
     typeof value.accountId !== 'string' ||
@@ -476,11 +476,11 @@ function parseLogArchiveArtifact(raw: unknown, environment: string): PendingLogA
     typeof value.bootstrapTokenId !== 'string' ||
     !TOKEN_ID.test(value.bootstrapTokenId) ||
     !Array.isArray(value.childTokenNames) ||
-    value.childTokenNames.length > 3 ||
+    value.childTokenNames.length > 4 ||
     value.childTokenNames.some(
       (name) =>
         typeof name !== 'string' ||
-        !['read', 'write', 'sink'].some(
+        !['read', 'write', 'sink', 'cold-write'].some(
           (role) =>
             name === `authrim-${environment}-${value.accountId.slice(0, 8)}-log-archive-${role}`
         )

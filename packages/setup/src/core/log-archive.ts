@@ -418,10 +418,13 @@ export class LogArchiveApi {
       inspectPolicies?: boolean;
       /** Write credentials Setup did not issue (e.g. the cold archive's): always policy-inspected. */
       extraWriteTokens?: readonly string[];
+      /** false: also skip policy inspection of the extra tokens (issued by Setup, already verified). */
+      inspectExtraPolicies?: boolean;
     } = {}
   ): Promise<void> {
     const extra = options.extraWriteTokens ?? [];
-    const inspectPolicies = options.inspectPolicies !== false || extra.length > 0;
+    const inspectExtra = extra.length > 0 && options.inspectExtraPolicies !== false;
+    const inspectPolicies = options.inspectPolicies !== false || inspectExtra;
     const groups = inspectPolicies
       ? await this.request<Array<{ id: string; name: string }>>(
           'tokens/permission_groups?scope=com.cloudflare.api.account'
@@ -447,7 +450,7 @@ export class LogArchiveApi {
         throw new Error('log_archive_distinct_catalog_token_ids_required');
       tokenIds.add(verified.id);
       // Tokens Setup issued itself were inspected at issuance; only the extra ones always are.
-      if (options.inspectPolicies === false && !extra.includes(token)) continue;
+      if (options.inspectPolicies === false && (!extra.includes(token) || !inspectExtra)) continue;
       const record = await this.request<{
         policies: Array<{
           effect: string;

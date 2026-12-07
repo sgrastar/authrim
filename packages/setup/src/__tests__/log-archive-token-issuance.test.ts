@@ -158,6 +158,69 @@ describe('log archive secrets fingerprint', () => {
   });
 });
 
+describe('cold write token issuance', () => {
+  it('issues a fourth child that differs from the hot write token in value and ID, without leaking values', async () => {
+    const f = await fixture();
+    const result = await issueLogArchiveTokens({ ...f.input, mode: 'pipeline', cold: true });
+    expect(JSON.stringify(result)).not.toContain(sentinel);
+    expect(f.authority.createToken).toHaveBeenCalledTimes(4);
+    const secrets = await loadLogArchiveSecrets(f.baseDir, 'demo');
+    expect(secrets.coldWriteToken).toContain(sentinel);
+    expect(secrets.coldWriteToken).not.toBe(secrets.writeToken);
+    expect(secrets.coldWriteToken).not.toBe(secrets.readToken);
+    expect(secrets.coldWriteToken).not.toBe(secrets.sinkToken);
+    const evidence = await loadStagedLogArchiveEvidence(f.baseDir, 'demo');
+    const ids = evidence?.issuance;
+    expect(ids?.coldWriteTokenId).toMatch(/^[a-f0-9]{32}$/);
+    expect(ids?.coldWriteTokenId).not.toBe(ids?.writeTokenId);
+    expect(
+      new Set([ids?.readTokenId, ids?.writeTokenId, ids?.sinkTokenId, ids?.coldWriteTokenId]).size
+    ).toBe(4);
+    const cold = [...f.records.values()].find((r) => r.id === ids?.coldWriteTokenId);
+    expect(cold?.policies[0].permission_groups.map((g) => g.id)).toEqual(['3', '4']);
+  });
+
+  it('does not issue a cold child unless asked', async () => {
+    const f = await fixture();
+    await issueLogArchiveTokens({ ...f.input, mode: 'pipeline' });
+    expect(f.authority.createToken).toHaveBeenCalledTimes(3);
+    expect((await loadLogArchiveSecrets(f.baseDir, 'demo')).coldWriteToken).toBeUndefined();
+  });
+
+  it('rejects cold outside pipeline mode before creating anything', async () => {
+    const f = await fixture();
+    await expect(
+      issueLogArchiveTokens({ ...f.input, mode: 'scheduled', cold: true })
+    ).rejects.toThrow();
+    expect(f.authority.createToken).not.toHaveBeenCalled();
+  });
+
+  it('removes the hot children too when only the cold issuance fails', async () => {
+    const f = await fixture();
+    let calls = 0;
+    const real = f.authority.createToken.getMockImplementation();
+    vi.mocked(f.authority.createToken).mockImplementation(async (input) => {
+      calls += 1;
+      if (calls === 4) throw new Error(sentinel);
+      return real!(input);
+    });
+    const error = await issueLogArchiveTokens({ ...f.input, mode: 'pipeline', cold: true }).catch(
+      (e: Error) => e
+    );
+    expect(String(error)).not.toContain(sentinel);
+    expect(f.deleted).toEqual(
+      expect.arrayContaining([
+        '2'.padStart(32, '0'),
+        '3'.padStart(32, '0'),
+        '4'.padStart(32, '0'),
+        bootstrapId,
+      ])
+    );
+    expect([...f.records.keys()]).toEqual([]);
+    await expect(loadLogArchiveSecrets(f.baseDir, 'demo')).rejects.toThrow();
+  });
+});
+
 describe('Catalog token issuance', () => {
   it.each(['scheduled', 'pipeline'] as const)(
     'issues and stages exact account policies for %s without returning values',
