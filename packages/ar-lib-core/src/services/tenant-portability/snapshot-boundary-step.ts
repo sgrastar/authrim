@@ -68,6 +68,8 @@ export async function runPreparedSnapshotBoundaryStep(input: {
   /** Hold routing/DDL exclusion and check operation-owned resource availability across the call. */
   assertReady(): Promise<void>;
   now(): number;
+  /** Admission window of a new boundary; omitted means the default. */
+  deadlineMs?: number;
 }): Promise<TenantBackupStepResult> {
   const { operation, lease, signal } = input.context;
   signal.throwIfAborted();
@@ -192,6 +194,7 @@ export async function runPreparedSnapshotBoundaryStep(input: {
     signal,
     now: () => input.now(),
     assertReady,
+    ...(input.deadlineMs === undefined ? {} : { deadlineMs: input.deadlineMs }),
   });
   await assertReady();
   return {

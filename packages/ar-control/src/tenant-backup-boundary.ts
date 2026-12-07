@@ -2,6 +2,7 @@ import {
   TENANT_BACKUP_BOUNDARY_DEADLINE_MS,
   TENANT_BACKUP_MUTATION_PERMIT_LEASE_MS,
   TenantBackupMutationAdmission,
+  isSelectableTenantBackupBoundaryDeadline,
   type TenantMutationBoundary,
 } from '@authrim/ar-lib-core/services/tenant-portability/mutation-admission';
 import {
@@ -36,6 +37,8 @@ function request(value: unknown): TenantBackupBoundaryRequest {
     body.action === 'readReleased' ||
     body.action === 'acknowledgeAll';
   const ack = body.action === 'acknowledge';
+  // Only admit may name the admission window of the boundary it creates.
+  const namesWindow = body.action === 'admit' && Object.hasOwn(body, 'deadlineMs');
   if (
     typeof body.action !== 'string' ||
     ![
@@ -50,7 +53,8 @@ function request(value: unknown): TenantBackupBoundaryRequest {
       'acknowledge',
       'acknowledgeAll',
     ].includes(String(body.action)) ||
-    Object.keys(body).length !== (list || ack ? 6 : 5) ||
+    Object.keys(body).length !== (list || ack ? 6 : 5) + (namesWindow ? 1 : 0) ||
+    (namesWindow && !isSelectableTenantBackupBoundaryDeadline(body.deadlineMs)) ||
     typeof body.tenantId !== 'string' ||
     !/^[A-Za-z0-9_.:-]{1,128}$/.test(body.tenantId) ||
     typeof body.operationId !== 'string' ||
@@ -74,7 +78,12 @@ function request(value: unknown): TenantBackupBoundaryRequest {
 export const TENANT_BACKUP_BOUNDARY_DRAIN_RETRY_MS = 250;
 
 /** Stop waiting while at least half of the admission window is left for participant snapshots. */
-export const TENANT_BACKUP_BOUNDARY_DRAIN_MIN_REMAINING_MS = TENANT_BACKUP_BOUNDARY_DEADLINE_MS / 2;
+export function tenantBackupBoundaryDrainMinRemainingMs(windowMs: number): number {
+  return windowMs / 2;
+}
+/** The same for the default 5 s window. */
+export const TENANT_BACKUP_BOUNDARY_DRAIN_MIN_REMAINING_MS =
+  tenantBackupBoundaryDrainMinRemainingMs(TENANT_BACKUP_BOUNDARY_DEADLINE_MS);
 
 /** Clock and sleep for the drain wait. Deterministic storage tests omit it (single attempt). */
 export interface TenantBackupBoundaryDrainWait {
@@ -90,6 +99,8 @@ async function admitBoundaryBatch(input: {
   operationId: string;
   inventoryDigest: string;
   participants: readonly BackupBoundaryParticipant[];
+  /** Admission window of a boundary this call creates or re-arms. */
+  deadlineMs: number;
   now: number;
   databaseClock: boolean;
   strictIncompletePermits: boolean;
@@ -155,7 +166,7 @@ async function admitBoundaryBatch(input: {
       .bind(
         input.now,
         input.now,
-        TENANT_BACKUP_BOUNDARY_DEADLINE_MS,
+        input.deadlineMs,
         input.boundaryId,
         input.tenantId,
         input.environmentId,
@@ -180,7 +191,7 @@ async function admitBoundaryBatch(input: {
         input.tenantId,
         input.operationId,
         input.inventoryDigest,
-        TENANT_BACKUP_BOUNDARY_DEADLINE_MS,
+        input.deadlineMs,
         input.environmentId,
         input.tenantId,
         input.environmentId
@@ -240,7 +251,7 @@ async function admitBoundaryBatch(input: {
   // participants to start their snapshots after the hold.
   const draining = await input.database
     .prepare(
-      `SELECT deadline_at FROM tenant_backup_mutation_boundaries
+      `SELECT created_at,deadline_at FROM tenant_backup_mutation_boundaries
        WHERE id=? AND tenant_id=? AND environment_id=? AND operation_id=? AND inventory_digest=?
        AND state='draining'`
     )
@@ -251,15 +262,22 @@ async function admitBoundaryBatch(input: {
       input.operationId,
       input.inventoryDigest
     )
-    .first<{ deadline_at: number }>();
-  if (!draining || !Number.isSafeInteger(draining.deadline_at)) return null;
-  const maxAttempts = Math.ceil(
-    TENANT_BACKUP_BOUNDARY_DEADLINE_MS / TENANT_BACKUP_BOUNDARY_DRAIN_RETRY_MS
-  );
+    .first<{ created_at: number; deadline_at: number }>();
+  if (
+    !draining ||
+    !Number.isSafeInteger(draining.created_at) ||
+    !Number.isSafeInteger(draining.deadline_at)
+  )
+    return null;
+  // The row's own window: an attempt re-armed by another request keeps the window it was given.
+  const windowMs = draining.deadline_at - draining.created_at;
+  if (!(windowMs > 0)) return null;
+  const minRemainingMs = tenantBackupBoundaryDrainMinRemainingMs(windowMs);
+  const maxAttempts = Math.ceil(windowMs / TENANT_BACKUP_BOUNDARY_DRAIN_RETRY_MS);
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
     const remainingAfterSleep =
       draining.deadline_at - (wait.now() + TENANT_BACKUP_BOUNDARY_DRAIN_RETRY_MS);
-    if (remainingAfterSleep < TENANT_BACKUP_BOUNDARY_DRAIN_MIN_REMAINING_MS) break;
+    if (remainingAfterSleep < minRemainingMs) break;
     await wait.sleep(TENANT_BACKUP_BOUNDARY_DRAIN_RETRY_MS);
     const retried = await holdStatement(wait.now()).first<TenantMutationBoundary>();
     if (retried) return retried;
@@ -343,6 +361,10 @@ export async function controlTenantBackupBoundary(input: {
         operationId: parsed.operationId,
         inventoryDigest: parsed.inventoryDigest,
         participants: parsed.participants,
+        deadlineMs:
+          parsed.action === 'admit' && parsed.deadlineMs !== undefined
+            ? parsed.deadlineMs
+            : TENANT_BACKUP_BOUNDARY_DEADLINE_MS,
         now,
         databaseClock,
         strictIncompletePermits: input.strictIncompletePermits === true,

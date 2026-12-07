@@ -8,6 +8,21 @@ export const TENANT_BACKUP_LEGACY_BOUNDARY_DEADLINE_MS = 2_000;
 export const TENANT_BACKUP_INTERMEDIATE_BOUNDARY_DEADLINE_MS = 15_000;
 export const TENANT_BACKUP_LONG_BOUNDARY_DEADLINE_MS = 60_000;
 /**
+ * The admission windows a caller may ask for when it creates a boundary (the stored CHECK also
+ * keeps the legacy 2 s). The window bounds how long tenant writers are refused if the exporter stops
+ * mid-hold; a released or aborted boundary admits writers again at once.
+ */
+export const TENANT_BACKUP_SELECTABLE_BOUNDARY_DEADLINES_MS: readonly number[] = Object.freeze([
+  TENANT_BACKUP_BOUNDARY_DEADLINE_MS,
+  TENANT_BACKUP_INTERMEDIATE_BOUNDARY_DEADLINE_MS,
+  TENANT_BACKUP_LONG_BOUNDARY_DEADLINE_MS,
+]);
+export function isSelectableTenantBackupBoundaryDeadline(value: unknown): value is number {
+  return (
+    typeof value === 'number' && TENANT_BACKUP_SELECTABLE_BOUNDARY_DEADLINES_MS.includes(value)
+  );
+}
+/**
  * Legacy permit lease. SAML DR strict admission never treats age as proof that a writer stopped:
  * open requests and RPCs may still be active, so their permits require explicit completion.
  */

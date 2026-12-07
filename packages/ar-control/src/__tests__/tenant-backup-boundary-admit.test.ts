@@ -7,6 +7,7 @@ import {
   controlTenantBackupBoundary,
   TENANT_BACKUP_BOUNDARY_DRAIN_MIN_REMAINING_MS,
   TENANT_BACKUP_BOUNDARY_DRAIN_RETRY_MS,
+  tenantBackupBoundaryDrainMinRemainingMs,
 } from '../tenant-backup-boundary';
 import { controlTenantMutationPermit } from '../tenant-backup-mutation-permits';
 
@@ -301,4 +302,75 @@ it('keeps created_at and deadline_at immutable outside the re-arm transition', a
       )
       .run()
   ).toThrow('backup_mutation_boundary_identity');
+});
+
+it('creates the boundary with the window the admission names', async () => {
+  const result = await boundaryRpc({ action: 'admit', participants, deadlineMs: 15_000 }, 100);
+  expect(result.boundary).toMatchObject({ state: 'held', created_at: 100, deadline_at: 15_100 });
+});
+
+it('re-arms an aborted attempt with the window of the new admission', async () => {
+  expect(await acquireEnvironmentPermit(cronWriter, 90)).toEqual({ admitted: true });
+  expect((await boundaryRpc({ action: 'admit', participants }, 100)).boundary).toBeNull();
+  await boundaryRpc({ action: 'abort' }, 101);
+  await completeEnvironmentPermit(cronWriter, 150);
+  expect(
+    (await boundaryRpc({ action: 'admit', participants, deadlineMs: 60_000 }, 200)).boundary
+  ).toMatchObject({ state: 'held', created_at: 200, deadline_at: 60_200 });
+});
+
+it.each([7_000, 2_000, '15000', null, -5_000])(
+  'refuses an admission window that is not one of the choices (%s)',
+  async (deadlineMs) => {
+    await expect(boundaryRpc({ action: 'admit', participants, deadlineMs }, 100)).rejects.toThrow(
+      'invalid_backup_boundary_request'
+    );
+    expect(sql.prepare('SELECT count(*) n FROM tenant_backup_mutation_boundaries').get()?.n).toBe(
+      0
+    );
+  }
+);
+
+it('takes a window only on admit', async () => {
+  await expect(boundaryRpc({ action: 'begin', deadlineMs: 15_000 }, 100)).rejects.toThrow(
+    'invalid_backup_boundary_request'
+  );
+  await expect(
+    boundaryRpc({ action: 'plan', participants, deadlineMs: 15_000 }, 100)
+  ).rejects.toThrow('invalid_backup_boundary_request');
+});
+
+it('waits for writers over half of a longer window', async () => {
+  expect(await acquireEnvironmentPermit(cronWriter, 90)).toEqual({ admitted: true });
+  let clock = 100;
+  let sleeps = 0;
+  const result = await controlTenantBackupBoundary({
+    database,
+    environmentId: 'env-a',
+    caller: 'ar-management',
+    now: 100,
+    request: { ...admitRequest, deadlineMs: 15_000 },
+    drainWait: {
+      now: () => clock,
+      async sleep(ms) {
+        sleeps += 1;
+        clock += ms;
+      },
+    },
+  });
+  expect(result).toMatchObject({ boundary: null, accepted: false });
+  // Half of the 15 s window stays for the snapshots: 7.5 s of waiting, 30 pauses.
+  expect(sleeps).toBe(30);
+  expect(clock).toBe(7_600);
+  expect(15_100 - clock).toBeGreaterThanOrEqual(tenantBackupBoundaryDrainMinRemainingMs(15_000));
+});
+
+it('keeps the window of a boundary another admission already created', async () => {
+  expect(await acquireEnvironmentPermit(cronWriter, 90)).toEqual({ admitted: true });
+  expect((await boundaryRpc({ action: 'admit', participants }, 100)).boundary).toBeNull();
+  await completeEnvironmentPermit(cronWriter, 150);
+  // Still draining from the first call: its 5 s window stands, whatever this call asks.
+  expect(
+    (await boundaryRpc({ action: 'admit', participants, deadlineMs: 60_000 }, 200)).boundary
+  ).toMatchObject({ state: 'held', created_at: 100, deadline_at: 5_100 });
 });

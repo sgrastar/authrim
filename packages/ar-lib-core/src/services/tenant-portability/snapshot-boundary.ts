@@ -101,6 +101,8 @@ export async function startTenantBackupSnapshotBoundary(input: {
   signal: AbortSignal;
   now: () => number;
   assertReady: () => Promise<void>;
+  /** Admission window of a new boundary (a selectable deadline); omitted means the default. */
+  deadlineMs?: number;
 }): Promise<TenantMutationBoundary> {
   const { admission, receipts, signal, now } = input;
   const identity = { ...input.identity };
@@ -161,7 +163,12 @@ export async function startTenantBackupSnapshotBoundary(input: {
       (ms) => (timings.admitMs = ms),
       async () =>
         admission.admit
-          ? await admission.admit(admissionInput, participants)
+          ? await admission.admit(
+              input.deadlineMs === undefined
+                ? admissionInput
+                : { ...admissionInput, deadlineMs: input.deadlineMs },
+              participants
+            )
           : await (async () => {
               const boundary = await admission.begin(admissionInput);
               if (!boundary) throw new Error('backup_boundary_unavailable');

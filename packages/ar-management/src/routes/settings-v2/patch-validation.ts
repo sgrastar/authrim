@@ -745,6 +745,7 @@ const CATEGORY_VALIDATION_KIND: Readonly<Record<string, ValidationKind>> = {
   plugin: 'value',
   'diagnostic-logging': 'value',
   'bulk-apply': 'value',
+  'tenant-backup': 'value',
   'tenant-capabilities': 'value',
   'environment-banner': 'value',
   'machine-access': 'value',
@@ -778,6 +779,8 @@ export function validateCategoryPatch(
       return validateIdentityMappingPatch(body, scope === 'platform' ? 'platform' : 'tenant');
     case 'bulk-apply':
       return validateKnownSettingKeys('bulk-apply', 'bulk apply', body);
+    case 'tenant-backup':
+      return validateKnownSettingKeys('tenant-backup', 'tenant backup', body);
     case 'tenant-capabilities':
       return validateKnownSettingKeys('tenant-capabilities', 'tenant capabilities', body);
     case 'environment-banner':

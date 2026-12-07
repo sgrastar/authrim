@@ -48,6 +48,7 @@ import { SERVICE_SITE_CATEGORY_META } from './service-site';
 import { GROUPS_CATEGORY_META } from './groups';
 import { IDENTITY_MAPPING_CATEGORY_META } from './identity-mapping';
 import { BULK_APPLY_CATEGORY_META } from './bulk-apply';
+import { TENANT_BACKUP_CATEGORY_META } from './tenant-backup';
 import { TENANT_CAPABILITIES_CATEGORY_META } from './tenant-capabilities';
 import { ADMIN_INVITATIONS_CATEGORY_META } from './admin-invitations';
 import { MACHINE_ACCESS_CATEGORY_META } from './machine-access';
@@ -121,6 +122,8 @@ export const ALL_CATEGORY_META = {
   'identity-mapping': IDENTITY_MAPPING_CATEGORY_META,
   // Limits of the bulk apply (platform)
   'bulk-apply': BULK_APPLY_CATEGORY_META,
+  // How a tenant backup export takes its snapshot (platform)
+  'tenant-backup': TENANT_BACKUP_CATEGORY_META,
   // Capabilities the platform can turn off for tenants (platform)
   'tenant-capabilities': TENANT_CAPABILITIES_CATEGORY_META,
   // Handing an admin invitation's enrollment code over in the API response (platform)
@@ -308,6 +311,10 @@ export const CATEGORY_SCOPE_CONFIG: Record<
   },
   // The bulk apply's limits: the platform's alone.
   'bulk-apply': {
+    allowedScopes: ['platform'],
+  },
+  // The backup snapshot window: the platform's alone.
+  'tenant-backup': {
     allowedScopes: ['platform'],
   },
   // The capability switches: the platform's alone.

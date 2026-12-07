@@ -13,7 +13,13 @@ export type TenantBackupBoundaryRequest = Identity &
   (
     | { action: 'begin' | 'hold' | 'release' | 'abort' | 'assertHeld' }
     | {
-        action: 'admit' | 'plan' | 'readReleased' | 'acknowledgeAll';
+        action: 'admit';
+        participants: BackupBoundaryParticipant[];
+        /** Admission window of a new boundary; omitted means the default 5 s. */
+        deadlineMs?: number;
+      }
+    | {
+        action: 'plan' | 'readReleased' | 'acknowledgeAll';
         participants: BackupBoundaryParticipant[];
       }
     | { action: 'acknowledge'; participant: BackupBoundaryParticipant }
@@ -30,7 +36,7 @@ export type TenantBackupBoundaryAdmissionPort = Pick<
 > & {
   /** Production Control combines begin, plan and hold in one RPC to keep T0 admission bounded. */
   admit?(
-    value: Parameters<TenantBackupMutationAdmission['begin']>[0],
+    value: Parameters<TenantBackupMutationAdmission['begin']>[0] & { deadlineMs?: number },
     participants: readonly BackupBoundaryParticipant[]
   ): Promise<TenantMutationBoundary | null>;
 };

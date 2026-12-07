@@ -443,6 +443,13 @@ export const enSettings: Record<keyof typeof jaSettings, string> = {
 	'set.k.bulk_apply.max_keys_per_request.desc':
 		'The most settings (keys set or cleared, over all categories) one bulk apply request may carry. Held between 1 and 100. Platform setting; 20 by default.',
 
+	'set.k.tenant_backup.boundary_deadline': 'Backup snapshot window',
+	'set.k.tenant_backup.boundary_deadline.desc':
+		"The longest a tenant backup may hold the tenant's writes while it takes its snapshot. Writes are refused only until the snapshot is taken, usually a few seconds; the window matters when a backup stops partway, as writes stay refused until it ends. Choose a longer window when backups fail with backup_boundary_not_held. Platform setting; 5 seconds by default.",
+	'set.k.tenant_backup.boundary_deadline.5s': '5 seconds',
+	'set.k.tenant_backup.boundary_deadline.15s': '15 seconds',
+	'set.k.tenant_backup.boundary_deadline.60s': '60 seconds',
+
 	'set.k.tenant_capabilities.webhooks': 'Tenants may use webhooks',
 	'set.k.tenant_capabilities.webhooks.desc':
 		'Off: tenants cannot manage webhooks through the Admin API, and no webhook is delivered for a tenant. Events that occur while it is off are discarded and not delivered later. Due account webhook events waiting in the queue are discarded as they are processed and recorded in the system log (webhook.outbox.dropped); events still waiting at the moment it is turned back on are delivered. Platform administrators are exempt at the Admin API. A change takes effect within about a minute. On by default.',

@@ -441,6 +441,13 @@ export const jaSettings = {
 	'set.k.bulk_apply.max_keys_per_request.desc':
 		'一括適用の 1 回のリクエストに含められる設定（設定または解除するキー。カテゴリをまたいだ合計）の上限です。1 から 100 の範囲に収めます。プラットフォーム設定で、既定は 20 です。',
 
+	'set.k.tenant_backup.boundary_deadline': 'バックアップのスナップショットの猶予',
+	'set.k.tenant_backup.boundary_deadline.desc':
+		'テナントのバックアップがスナップショットを取るあいだ、テナントへの書き込みを止めてよい最長の時間です。書き込みが止まるのはスナップショットを取り終えるまで（ふつうは数秒）です。この長さが効くのは、バックアップが途中で止まったときで、そのときは時間切れまで書き込みが止まります。バックアップが backup_boundary_not_held で失敗するときに長くします。プラットフォーム設定で、既定は 5 秒です。',
+	'set.k.tenant_backup.boundary_deadline.5s': '5 秒',
+	'set.k.tenant_backup.boundary_deadline.15s': '15 秒',
+	'set.k.tenant_backup.boundary_deadline.60s': '60 秒',
+
 	'set.k.tenant_capabilities.webhooks': 'テナントに Webhook を許可する',
 	'set.k.tenant_capabilities.webhooks.desc':
 		'オフにすると、テナントは Admin API で Webhook を管理できなくなり、テナントの Webhook は配信されません。オフの間に発生したイベントは破棄され、後から配信されません。送信待ちのアカウント Webhook イベントは、処理されるたびに期限が来たものから破棄され、システムログ（webhook.outbox.dropped）に記録されます。オンに戻した時点でまだ送信待ちに残っているイベントは配信されます。プラットフォーム管理者は Admin API では対象外です。変更は最大で約 1 分で反映されます。既定はオンです。',

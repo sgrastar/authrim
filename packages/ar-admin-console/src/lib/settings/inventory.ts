@@ -934,6 +934,16 @@ place(
 	}
 );
 
+place(
+	'plat-infra/scale',
+	'Backups',
+	{ advanced: ['tenant_backup.boundary_deadline'] },
+	{
+		'tenant_backup.boundary_deadline':
+			'Platform setting only. Writes stop only until the snapshot is taken; the window is how long they may stay stopped if a backup stops partway.'
+	}
+);
+
 // ---------------------------------------------------------------------------------------------
 // Not shown: deploy-time, in development, and duplicates
 

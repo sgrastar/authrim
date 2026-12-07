@@ -454,6 +454,13 @@ export const deSettings: Record<keyof typeof jaSettings, string> = {
 	'set.k.bulk_apply.max_keys_per_request.desc':
 		'Die höchste Zahl an Einstellungen (gesetzte oder gelöschte Schlüssel, über alle Kategorien), die eine Sammelanwendung enthalten darf. Wird auf 1 bis 100 begrenzt. Plattformeinstellung; Standard 20.',
 
+	'set.k.tenant_backup.boundary_deadline': 'Zeitfenster des Backup-Snapshots',
+	'set.k.tenant_backup.boundary_deadline.desc':
+		'Die längste Zeit, die ein Tenant-Backup die Schreibvorgänge des Tenants anhalten darf, während es seinen Snapshot erstellt. Schreibvorgänge werden nur abgelehnt, bis der Snapshot steht, meist wenige Sekunden; das Zeitfenster zählt, wenn ein Backup mittendrin abbricht, denn dann bleiben Schreibvorgänge bis zu seinem Ende abgelehnt. Wählen Sie ein längeres Fenster, wenn Backups mit backup_boundary_not_held fehlschlagen. Plattformeinstellung; Standard 5 Sekunden.',
+	'set.k.tenant_backup.boundary_deadline.5s': '5 Sekunden',
+	'set.k.tenant_backup.boundary_deadline.15s': '15 Sekunden',
+	'set.k.tenant_backup.boundary_deadline.60s': '60 Sekunden',
+
 	'set.k.tenant_capabilities.webhooks': 'Tenants dürfen Webhooks nutzen',
 	'set.k.tenant_capabilities.webhooks.desc':
 		'Aus: Tenants können Webhooks nicht über die Admin-API verwalten, und für Tenants wird kein Webhook zugestellt. Ereignisse, die in dieser Zeit auftreten, werden verworfen und nicht nachgeliefert. Fällige Konto-Webhook-Ereignisse in der Warteschlange werden bei der Verarbeitung verworfen und im Systemprotokoll festgehalten (webhook.outbox.dropped); Ereignisse, die beim Wiedereinschalten noch warten, werden zugestellt. Plattformadministratoren sind an der Admin-API ausgenommen. Eine Änderung wirkt nach etwa einer Minute. Standardmäßig an.',
