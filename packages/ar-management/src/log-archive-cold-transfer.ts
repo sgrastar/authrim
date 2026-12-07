@@ -1,3 +1,4 @@
+import { archiveColdTransferSetting } from '@authrim/ar-lib-core/services/log-iceberg-cold-read';
 import { ensureDatabaseAdapter, type Env } from '@authrim/ar-lib-core';
 import {
   assertLogIcebergActivated,
@@ -64,11 +65,13 @@ function currentSnapshotCommitMs(metadata: {
 
 /**
  * Why the hot -> cold transfer has nothing to do, or null when it applies. It is off unless the
- * deployment sets `AUTHRIM_LOG_ARCHIVE_COLD_TRANSFER=on`, and it needs both archives: a remote
+ * setting `log-storage.archive_cold_transfer` is on (KV, else `AUTHRIM_LOG_ARCHIVE_COLD_TRANSFER`), and it needs both archives: a remote
  * Pipelines hot table and a configured cold table.
  */
-export function coldTransferSkipReason(env: Env): string | null {
-  if (env.AUTHRIM_LOG_ARCHIVE_COLD_TRANSFER !== 'on') return 'transfer_disabled';
+export async function coldTransferSkipReason(env: Env): Promise<string | null> {
+  // Fresh: a switch turned off in the console must stop this at the next run, not a cache TTL later.
+  if ((await archiveColdTransferSetting(env, { fresh: true })).selected !== 'on')
+    return 'transfer_disabled';
   if (env.AUTHRIM_LOG_ARCHIVE_MODE !== 'pipeline') return 'not_pipeline_mode';
   if (env.AUTHRIM_LOG_ARCHIVE_LOCAL_STAGING_ONLY === 'true') return 'local_staging_only';
   if (!coldArchiveTouched(env)) return 'cold_not_configured';
@@ -90,7 +93,7 @@ export async function runColdArchiveTransfer(
   env: Env,
   options: ColdTransferRunOptions
 ): Promise<Record<string, unknown>> {
-  const skipped = coldTransferSkipReason(env);
+  const skipped = await coldTransferSkipReason(env);
   if (skipped) return { skipped };
   const now = options.now ?? Date.now;
   const startedAt = now();

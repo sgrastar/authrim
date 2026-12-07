@@ -11,7 +11,10 @@ import {
   COLD_RECOPY_WINDOW_DAYS,
 } from './log-archive-cold-transfer-store';
 import { resolveColdArchiveConfig } from './log-archive-cold-compaction';
-import { archiveColdReadSetting } from '@authrim/ar-lib-core/services/log-iceberg-cold-read';
+import {
+  archiveColdReadSetting,
+  archiveColdTransferSetting,
+} from '@authrim/ar-lib-core/services/log-iceberg-cold-read';
 import {
   LOG_ICEBERG_INTENT_ORPHAN_AFTER_MS,
   logIcebergAbandonedIntentSql,
@@ -129,6 +132,9 @@ export interface LogPlatformArchiveStatus {
    */
   cold_transfer: {
     enabled: boolean;
+    /** The `archive_cold_transfer` setting (`enabled` is the same answer) and where it came from. */
+    selected: 'on' | 'off';
+    source: 'kv' | 'env' | 'default';
     complete_days: number;
     rows: number;
     newest_complete_day: number | null;
@@ -456,8 +462,14 @@ async function describeColdTransfer(
     });
     const summary = await markers.summary();
     const dueDays = await markers.recopyDueCount(COLD_RECOPY_WINDOW_DAYS, COLD_RECOPY_INTERVAL_MS);
+    // Read right after a save from the console: a cached value would show the old setting.
+    const setting = await archiveColdTransferSetting(input.env, {
+      fresh: true,
+    });
     return {
-      enabled: input.env.AUTHRIM_LOG_ARCHIVE_COLD_TRANSFER === 'on',
+      enabled: setting.selected === 'on',
+      selected: setting.selected,
+      source: setting.source,
       complete_days: summary.completeDays,
       rows: summary.rows,
       newest_complete_day: summary.newestCompleteDay,
