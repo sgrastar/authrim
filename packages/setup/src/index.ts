@@ -100,6 +100,7 @@ program
     '--tenant-placement <mode>',
     'Initial tenant placement policy (tenant_exclusive or shared_pool)'
   )
+  .option('--no-cold-archive', 'Do not enable the cold log archive for a new Pipelines environment')
   .option('--lang <code>', 'Language (en, ja, zh-CN, etc.)')
   .action(timedCommand('init', initCommand));
 

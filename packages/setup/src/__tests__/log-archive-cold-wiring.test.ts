@@ -10,8 +10,10 @@ import {
   deriveLogArchiveColdPlace,
 } from '../core/log-archive-cold.js';
 import { planLogArchive } from '../core/log-archive.js';
+import { coldIssuanceGuidance } from '../web/log-archive-input.js';
 import {
   assertColdTokenShape,
+  isColdWriteTokenSupplied,
   logArchiveColdBucketNameOf,
   loadLogArchiveColdWriteToken,
   logArchiveColdProvisionOptions,
@@ -122,5 +124,40 @@ describe('cold archive wiring from setup input', () => {
         lock: { logArchiveCold: lock, accountId: 'b'.repeat(32) },
       })
     ).toBe(false);
+  });
+  it('treats an environment or key-file cold token as supplied, so none is issued', async () => {
+    await expect(isColdWriteTokenSupplied(keysDir)).resolves.toBe(false);
+    await expect(isColdWriteTokenSupplied()).resolves.toBe(false);
+    process.env.LOG_ARCHIVE_COLD_CATALOG_WRITE_TOKEN = 'from-env';
+    await expect(isColdWriteTokenSupplied()).resolves.toBe(true);
+    delete process.env.LOG_ARCHIVE_COLD_CATALOG_WRITE_TOKEN;
+    const file = join(keysDir, 'log_archive_cold_catalog_write_token.txt');
+    await writeFile(file, 'from-file\n');
+    await chmod(file, 0o600);
+    await expect(isColdWriteTokenSupplied(keysDir)).resolves.toBe(true);
+  });
+
+  it.each(['ja', 'en'])('the issuance failure guidance has three lines (%s)', (locale) => {
+    const cli = coldIssuanceGuidance(locale, true).split('\n');
+    expect(cli).toHaveLength(3);
+    expect(cli[2]).toContain('--no-cold-archive');
+    expect(cli[2]).toContain('LOG_ARCHIVE_COLD_CATALOG_WRITE_TOKEN');
+    const web = coldIssuanceGuidance(locale, false).split('\n');
+    expect(web).toHaveLength(3);
+    expect(web[2]).not.toContain('--no-cold-archive');
+  });
+  it('does not overwrite a key file it cannot read: a wrongly-permissioned cold file is an error', async () => {
+    const file = join(keysDir, 'log_archive_cold_catalog_write_token.txt');
+    await writeFile(file, 'from-file\n');
+    await chmod(file, 0o644);
+    await expect(isColdWriteTokenSupplied(keysDir)).rejects.toThrow();
+  });
+
+  it('claims neither cleanup nor revocation when either is unconfirmed', () => {
+    const text = coldIssuanceGuidance('en', true, true);
+    expect(text.split('\n')).toHaveLength(1);
+    expect(text).not.toContain('removed');
+    expect(text).not.toContain('revoked');
+    expect(text).toContain('LOG_ARCHIVE_COLD_CATALOG_WRITE_TOKEN');
   });
 });
