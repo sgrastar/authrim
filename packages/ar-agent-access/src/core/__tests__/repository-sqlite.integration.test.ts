@@ -1,6 +1,7 @@
 import { recordingAdminAgentAuditWriter } from './helpers/admin-audit-writer';
+import { readMigrationSource } from '../../../../../test/helpers/migration-source.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type {
@@ -129,6 +130,14 @@ class SqliteCliAdapter implements DatabaseAdapter {
   }
 }
 
+/** The admin groups migration: its tables and the view of what an admin holds. */
+function adminGroupsMigrationSql(): string {
+  return readMigrationSource(
+    new URL('../../../../../migrations/admin/d1/', import.meta.url),
+    '012_admin_groups.sql'
+  );
+}
+
 const sqlite3Path = findSqlite3();
 const describeWithSqlite = sqlite3Path ? describe : describe.skip;
 
@@ -254,7 +263,8 @@ describeWithSqlite('AdminAgentAccessRepository SQLite fences', () => {
           ip_address TEXT, user_agent TEXT, created_at INTEGER NOT NULL,
           expires_at INTEGER NOT NULL, last_activity_at INTEGER,
           mfa_verified INTEGER NOT NULL, mfa_verified_at INTEGER,
-          parent_session_id TEXT, derived_target_tenant_id TEXT
+          parent_session_id TEXT, derived_target_tenant_id TEXT,
+          passkey_verified_at INTEGER, passkey_credential_id TEXT
         );
         CREATE TABLE admin_users (
           id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL,
@@ -267,8 +277,9 @@ describeWithSqlite('AdminAgentAccessRepository SQLite fences', () => {
         CREATE TABLE admin_role_assignments (
           id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, admin_user_id TEXT NOT NULL,
           admin_role_id TEXT NOT NULL, scope_type TEXT NOT NULL, scope_id TEXT,
-          expires_at INTEGER
-        );`,
+          expires_at INTEGER, assigned_by TEXT, created_at INTEGER
+        );
+        ${adminGroupsMigrationSql()}`,
       ],
       { encoding: 'utf8' }
     );
@@ -299,6 +310,44 @@ describeWithSqlite('AdminAgentAccessRepository SQLite fences', () => {
     await expect(
       repository.getActiveDelegatorPermissions('target-tenant', 'admin-global', Date.now())
     ).resolves.toEqual(['admin:agent:use', 'admin:clients:read']);
+  });
+
+  it('counts what an admin group gives the delegator, for its tenant, until the membership ends', async () => {
+    await adapter.execute(
+      `INSERT INTO admin_users (id, tenant_id, is_active, status)
+       VALUES (?, ?, 1, 'active')`,
+      ['admin-grouped', 'home-tenant']
+    );
+    await adapter.execute(
+      `INSERT INTO admin_roles (id, tenant_id, permissions_json, inherits_from, is_system)
+       VALUES (?, ?, ?, NULL, 0)`,
+      ['role-grouped', 'home-tenant', '["admin:clients:read"]']
+    );
+    await adapter.execute(
+      `INSERT INTO admin_groups (id, tenant_id, group_key, display_name, created_at, updated_at)
+       VALUES ('group-1', 'home-tenant', 'ops', 'Ops', 1, 1)`
+    );
+    await adapter.execute(
+      `INSERT INTO admin_group_role_grants
+         (id, tenant_id, admin_group_id, admin_role_id, scope_id, created_at, updated_at)
+       VALUES ('grant-1', 'home-tenant', 'group-1', 'role-grouped', 'home-tenant', 1, 1)`
+    );
+    await adapter.execute(
+      `INSERT INTO admin_group_members (id, tenant_id, admin_group_id, admin_user_id, created_at)
+       VALUES ('member-1', 'home-tenant', 'group-1', 'admin-grouped', 1)`
+    );
+
+    await expect(
+      repository.getActiveDelegatorPermissions('home-tenant', 'admin-grouped', Date.now())
+    ).resolves.toEqual(['admin:clients:read']);
+    await expect(
+      repository.getActiveDelegatorPermissions('target-tenant', 'admin-grouped', Date.now())
+    ).resolves.toEqual([]);
+
+    await adapter.execute("DELETE FROM admin_group_members WHERE id = 'member-1'");
+    await expect(
+      repository.getActiveDelegatorPermissions('home-tenant', 'admin-grouped', Date.now())
+    ).resolves.toEqual([]);
   });
 
   it('does not apply a home-tenant-only assignment to another target tenant', async () => {
@@ -505,6 +554,7 @@ describeWithSqlite('AdminAgentAccessRepository SQLite fences', () => {
           createdAt: 150,
           expiresAt: 1000,
           mfaVerifiedAt: 150,
+          passkeyCredentialId: 'credential-1',
         },
         audit: audit('agent.login_handoff.consumed', 'audit-consumed', 220),
       })
@@ -549,12 +599,20 @@ describeWithSqlite('AdminAgentAccessRepository SQLite fences', () => {
         id: string;
         parent_session_id: string;
         derived_target_tenant_id: string;
-      }>('SELECT id, parent_session_id, derived_target_tenant_id FROM admin_sessions')
+        passkey_verified_at: number;
+        passkey_credential_id: string;
+      }>(
+        `SELECT id, parent_session_id, derived_target_tenant_id, passkey_verified_at,
+                passkey_credential_id FROM admin_sessions`
+      )
     ).toEqual([
       {
         id: 'target-session-1',
         parent_session_id: 'admin-session-secret',
         derived_target_tenant_id: 'tenant-1',
+        // The handoff session carries the source session's passkey evidence, not a new one.
+        passkey_verified_at: 150,
+        passkey_credential_id: 'credential-1',
       },
     ]);
   });
@@ -746,8 +804,8 @@ describeWithSqlite('AdminAgentAccessRepository SQLite fences', () => {
       tools: [readTool],
       permissions: ['admin:clients:read'],
     };
-    const taskDigest1 = await sha256Base64Url(canonicalizeJson(taskResolved1 as never));
-    const policyDigest = await sha256Base64Url(canonicalizeJson(policy as never));
+    const taskDigest1 = await sha256Base64Url(canonicalizeJson(taskResolved1));
+    const policyDigest = await sha256Base64Url(canonicalizeJson(policy));
     const accessHash1 = await sha256Base64Url(
       canonicalizeJson({
         purpose: 'authrim-agent-self-service-snapshot-v1',
@@ -896,11 +954,9 @@ describeWithSqlite('AdminAgentAccessRepository SQLite fences', () => {
       tools: [readTool, userTool],
       permissions: ['admin:clients:read', 'admin:users:read'],
     };
-    const taskDigest2 = await sha256Base64Url(canonicalizeJson(taskResolved2 as never));
+    const taskDigest2 = await sha256Base64Url(canonicalizeJson(taskResolved2));
     const replacementPolicy = { ...policy, maxPerCall: 2 };
-    const replacementPolicyDigest = await sha256Base64Url(
-      canonicalizeJson(replacementPolicy as never)
-    );
+    const replacementPolicyDigest = await sha256Base64Url(canonicalizeJson(replacementPolicy));
     const accessHash2 = await sha256Base64Url(
       canonicalizeJson({
         purpose: 'authrim-agent-self-service-snapshot-v1',
@@ -1758,9 +1814,9 @@ describeWithSqlite('AgentBulkRepository SQLite lifecycle', () => {
       : path.resolve(process.cwd(), '../../migrations/admin/d1');
     // The fresh-install baseline only: the 0.4.0 baseline and the 0.4.1 bridge delta in the same
     // directory are for existing environments and would collide with it.
-    const migrationSql = ['001_0_5_0_admin_baseline.sql']
+    const migrationSql = ['001_0_5_0_admin_baseline.sql', '012_admin_groups.sql']
       .map((filename) =>
-        readFileSync(path.join(migrationDirectory, filename), 'utf8')
+        readMigrationSource(migrationDirectory, filename)
           .replaceAll('__AUTHRIM_NOW_EPOCH_MILLISECONDS__', '0')
           .replaceAll('__AUTHRIM_NOW_EPOCH_SECONDS__', '0')
       )
@@ -1909,7 +1965,7 @@ describeWithSqlite('AgentBulkRepository SQLite lifecycle', () => {
         controlTenantId: 'platform',
         bulkPlanId: 'bulk-1',
         bulkPlanVersion: 1,
-        executionId: child!.id,
+        executionId: child.id,
         expectedStage: 'validate',
         ownerId: 'worker-1',
         leaseExpiresAt: 64_000,
@@ -1918,14 +1974,14 @@ describeWithSqlite('AgentBulkRepository SQLite lifecycle', () => {
         now: 4_000,
       })
     ).resolves.toBe(true);
-    const claimed = await repository.getTenantExecution('platform', 'bulk-1', 1, child!.id);
+    const claimed = await repository.getTenantExecution('platform', 'bulk-1', 1, child.id);
     expect(claimed).toMatchObject({ status: 'running', executionAttempt: 1, executionFence: 1 });
     await expect(
       repository.advanceTenantStage({
         controlTenantId: 'platform',
         bulkPlanId: 'bulk-1',
         bulkPlanVersion: 1,
-        executionId: child!.id,
+        executionId: child.id,
         executionAttempt: 1,
         executionFence: 1,
         from: 'validate',
@@ -1938,7 +1994,7 @@ describeWithSqlite('AgentBulkRepository SQLite lifecycle', () => {
           ...auditBase,
           id: 'audit-validated',
           action: 'agent.bulk_tenant.validated',
-          resourceId: child!.id,
+          resourceId: child.id,
           createdAt: 5_000,
         },
       })
@@ -1948,7 +2004,7 @@ describeWithSqlite('AgentBulkRepository SQLite lifecycle', () => {
         controlTenantId: 'platform',
         bulkPlanId: 'bulk-1',
         bulkPlanVersion: 1,
-        executionId: child!.id,
+        executionId: child.id,
         expectedStage: 'apply',
         ownerId: 'worker-2',
         leaseExpiresAt: 66_000,
@@ -1957,13 +2013,13 @@ describeWithSqlite('AgentBulkRepository SQLite lifecycle', () => {
         now: 6_000,
       })
     ).resolves.toBe(true);
-    const applying = await repository.getTenantExecution('platform', 'bulk-1', 1, child!.id);
+    const applying = await repository.getTenantExecution('platform', 'bulk-1', 1, child.id);
     await expect(
       repository.completeTenant({
         controlTenantId: 'platform',
         bulkPlanId: 'bulk-1',
         bulkPlanVersion: 1,
-        executionId: child!.id,
+        executionId: child.id,
         executionAttempt: applying!.executionAttempt,
         executionFence: applying!.executionFence,
         status: 'failed',
@@ -1973,7 +2029,7 @@ describeWithSqlite('AgentBulkRepository SQLite lifecycle', () => {
           ...auditBase,
           id: 'audit-failed',
           action: 'agent.bulk_tenant.failed',
-          resourceId: child!.id,
+          resourceId: child.id,
           createdAt: 7_000,
         },
       })
@@ -1984,7 +2040,7 @@ describeWithSqlite('AgentBulkRepository SQLite lifecycle', () => {
     await adapter.execute(
       `UPDATE agent_bulk_tenant_executions SET status = 'running', failure_kind = NULL,
         completed_at = NULL WHERE id = ?`,
-      [child!.id]
+      [child.id]
     );
     await adapter.execute(
       `UPDATE agent_bulk_plans SET failed_count = 0 WHERE id = ? AND version = ?`,
@@ -2015,7 +2071,7 @@ describeWithSqlite('AgentBulkRepository SQLite lifecycle', () => {
       indeterminateCount: 1,
     });
     await expect(
-      repository.getTenantExecution('platform', 'bulk-1', 1, child!.id)
+      repository.getTenantExecution('platform', 'bulk-1', 1, child.id)
     ).resolves.toMatchObject({ status: 'indeterminate', failureKind: 'plan_cancelled' });
     await expect(
       repository.transition({

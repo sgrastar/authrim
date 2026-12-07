@@ -1,10 +1,10 @@
 <script lang="ts">
 	/** Recent changes made to the account, newest first, each with its time. */
 	import AccountSectionSkeleton from '../AccountSectionSkeleton.svelte';
-	import type { AccountOperation } from '$lib/api/account';
+	import type { AccountOperation } from '#lib/api/account.js';
 	import { LL, getLocale } from '$i18n/i18n-svelte';
 	import type { TranslationFunctions } from '$i18n/i18n-types';
-	import { formatTimestamp, normalizeTimestampToMillis } from '$lib/utils/date';
+	import { formatTimestamp, normalizeTimestampToMillis } from '#lib/utils/date.js';
 	import AccountWidgetPanel from './AccountWidgetPanel.svelte';
 	import type { AccountWidgetHeadingLevel } from './types';
 
@@ -51,6 +51,7 @@
 			ll.account_operationTotpBackupCodesRegenerated(),
 		'account.totp.reauthenticated': (ll) => ll.account_operationTotpReauthenticated(),
 		'account.session.revoked': (ll) => ll.account_operationSessionRevoked(),
+		'account.consent.withdrawn': (ll) => ll.account_operationConsentWithdrawn(),
 		'account.social_account.linked': (ll) => ll.account_operationSocialLinked(),
 		'account.social_account.unlinked': (ll) => ll.account_operationSocialUnlinked()
 	};

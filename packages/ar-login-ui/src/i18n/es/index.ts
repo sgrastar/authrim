@@ -2,6 +2,22 @@ import { createTranslation } from '../create-translation';
 import completion from './completion';
 
 const es = createTranslation({
+	consent_statement_agree: 'Acepto {title}',
+	consent_statement_read: 'Leer {title}',
+	consent_statement_newTab: '(se abre en una pestaña nueva)',
+	consent_statement_open: 'Abrir',
+	consent_statement_openLabel: 'Abrir {title}',
+	consent_statement_agreeButton: 'Acepto',
+	consent_statement_close: 'Cerrar',
+	consent_statement_scrollHint: 'Desplázate hasta el final para aceptar.',
+	statement_pageVersion: 'Versión del {date}',
+	statement_pageCurrent: 'Versión actual',
+	statement_pageOlder: 'Esta es una versión anterior.',
+	statement_pageShowCurrent: 'Ver la versión actual',
+	statement_pageVersions: 'Versiones publicadas',
+	statement_pageExternal: 'Este documento está publicado en otro sitio.',
+	statement_pageNotFound: 'No se encontró esta declaración.',
+	statement_pageUnavailable: 'No se pudo cargar la declaración. Inténtelo de nuevo más tarde.',
 	account_guestLogoutWarning:
 		'Si cierras sesión, no podrás volver a esta cuenta de invitado. Regístrate primero para conservar el acceso a tu cuenta y tus datos. ¿Cerrar sesión de todos modos?',
 	account_guestTitle: 'Registra tu cuenta',
@@ -14,7 +30,7 @@ const es = createTranslation({
 	account_guestCode: 'Código de verificación',
 	account_guestConfirm: 'Completar registro',
 	account_guestPending:
-		'El registro está en curso. Puedes reintentar para comprobar si se ha completado.',
+		'El registro está en curso. Inténtalo de nuevo para comprobar si ha terminado.',
 	account_guestRetry: 'Reintentar',
 	account_guestError:
 		'No se pudo completar el registro. Comprueba el código de verificación o inténtalo de nuevo.',
@@ -29,7 +45,7 @@ const es = createTranslation({
 	login_guestNoExpiry: 'No hay eliminación automática programada para nuevas cuentas de invitado.',
 
 	...completion,
-	app_subtitle: 'Identidad y acceso en todas partes.',
+	app_subtitle: 'Tu cuenta, siempre segura.',
 	dialog_cancel: 'Cancelar',
 	dialog_close: 'Cerrar',
 	language_switch: 'Cambiar idioma',
@@ -68,7 +84,7 @@ const es = createTranslation({
 	account_refresh: 'Actualizar',
 	account_reauth: 'Volver a autenticar',
 	account_reauthRequired:
-		'Se requiere una autenticación reciente. Vuelve a autenticarte e inténtalo de nuevo.',
+		'Se requiere un inicio de sesión reciente. Verifica tu identidad e inténtalo de nuevo.',
 	account_reauthTitle: 'Reautenticación',
 	account_reauthDescription:
 		'Confirma tu identidad antes de continuar con esta operación sensible.',
@@ -154,14 +170,14 @@ const es = createTranslation({
 	account_reauthTotpCodePlaceholder: 'Código de 6 u 8 dígitos',
 	account_actionFailed: 'La operación falló',
 	account_remainingLoginMethodRequired: 'Añade otro método de acceso antes de eliminar este.',
-	account_activityIncomplete:
-		'Los resultados de actividad están incompletos. Vuelve a intentarlo más tarde.',
+	account_activityIncomplete: 'No se pudo cargar toda la actividad. Vuelve a intentarlo más tarde.',
 	account_activityLoadMore: 'Cargar actividad anterior',
 	account_activityTitle: 'Actividad',
 	account_operationNameUpdated: 'Nombre cambiado',
 	account_operationPasskeyCreated: 'Passkey añadida',
 	account_operationPasskeyUpdated: 'Passkey renombrada',
 	account_operationPasskeyDeleted: 'Passkey eliminada',
+	account_operationConsentWithdrawn: 'Consentimiento a un servicio retirado',
 	account_operationSessionRevoked: 'Sesión cerrada',
 	account_operationGuestCreated: 'Cuenta de invitado creada',
 	account_operationGuestUpgradeFailed: 'Error en el registro de invitado',
@@ -181,7 +197,6 @@ const es = createTranslation({
 	account_operationTotpBackupCodesRegenerated: 'Códigos de respaldo regenerados',
 	account_operationTotpReauthenticated: 'Autenticado de nuevo con la aplicación de autenticación',
 	account_launcherTitle: 'Mis aplicaciones',
-	account_launcherDescription: 'Busca y abre las aplicaciones disponibles para ti.',
 	account_launcherLoadFailed: 'No se pudieron cargar las aplicaciones.',
 	account_launcherEmpty: 'No hay aplicaciones disponibles.',
 	account_launcherSearch: 'Buscar aplicaciones',
@@ -201,6 +216,17 @@ const es = createTranslation({
 	account_consentExpiresAt: 'Caduca',
 	account_consentNoExpiry: 'Sin caducidad',
 	account_consentPolicyVersions: 'Versiones de políticas',
+	account_consentInformationRelease: 'Información proporcionada',
+	account_consentInformationRefused: 'Rechazado',
+	account_consentInformationDeclined: 'No proporcionada',
+	account_consentInformationNone: 'Ninguna',
+	account_consentInformationTrusted: 'Todo lo que solicita el servicio (servicio de confianza)',
+	account_consentInformationRequiredOnly:
+		'Solo los elementos obligatorios (el servicio no pregunta)',
+	account_consentInformationNotRecorded:
+		'Aún sin decidir (se te preguntará en tu próximo inicio de sesión)',
+	account_consentInformationSuperseded:
+		'(cambiado: se le preguntará en su próximo inicio de sesión)',
 	account_consentPrivacyPolicy: 'Política de privacidad',
 	account_consentTerms: 'Términos',
 	account_consentVersion: 'Consentimiento',
@@ -214,6 +240,17 @@ const es = createTranslation({
 	account_consentSelectedOnce: 'Solo esta vez',
 	account_consentSelectedAlways: 'Permitir siempre',
 	account_consentSelectedNone: 'No permitir',
+	account_consentWithdraw: 'Retirar el consentimiento',
+	account_consentWithdrawFor: 'Retirar el consentimiento para {name}',
+	account_consentWithdrawConfirmService:
+		'¿Retirar tu consentimiento para {name}? El servicio volverá a pedírtelo la próxima vez que lo uses y es posible que se cierre tu sesión en él.',
+	account_consentWithdrawConfirmSamlSp:
+		'¿Retirar tu consentimiento para {name}? El servicio volverá a preguntarte en tu próximo inicio de sesión.',
+	account_consentWithdrawConfirmStatement:
+		'¿Retirar tu aceptación de {name}? Si es obligatoria, se te pedirá aceptarla de nuevo en tu próximo inicio de sesión.',
+	account_consentWithdrawn: 'Se retiró el consentimiento.',
+	account_consentWithdrawGone: 'Este consentimiento ya no está activo. Se ha actualizado la lista.',
+	account_consentWithdrawFailed: 'No se pudo retirar el consentimiento. Inténtalo de nuevo.',
 	login_title: 'Te damos la bienvenida',
 	login_subtitle: 'Inicia sesión en tu cuenta',
 	login_signInWithPasskey: 'Iniciar sesión con Passkey',
@@ -232,6 +269,10 @@ const es = createTranslation({
 	login_directoryPasswordLabel: 'Contraseña',
 	login_directoryPasswordPlaceholder: 'Contraseña',
 	login_createAccount: '¿No tienes cuenta? Créala',
+	login_accountNotFound: 'Ninguna cuenta usa esta dirección',
+	login_accountNotFoundSignUp: 'Regístrate',
+	login_backToApp: 'Volver a la aplicación',
+	login_cancelFailed: 'No se pudo volver a la aplicación. Inténtalo de nuevo.',
 	login_errorEmailRequired: 'El correo electrónico es obligatorio',
 	login_errorEmailInvalid: 'Introduce un correo electrónico válido',
 	login_errorDirectoryUsernameRequired: 'El nombre de usuario es obligatorio',
@@ -247,7 +288,7 @@ const es = createTranslation({
 	login_humanVerificationLoadFailed:
 		'No se pudo cargar la comprobación. Recarga la página e inténtalo de nuevo.',
 	login_humanVerificationUnavailable:
-		'La verificación humana no está disponible en este momento. Póngase en contacto con el administrador.',
+		'La comprobación de seguridad no está disponible en este momento. Contacta con el administrador.',
 	login_noMethodsAvailable:
 		'No hay ningún método de autenticación habilitado para esta organización. Contacta con el administrador.',
 	login_passkeyPreparing: 'Preparando la autenticación con Passkey.',
@@ -282,14 +323,13 @@ const es = createTranslation({
 	discover_error_manualRequired:
 		'No se pudo identificar la organización automáticamente. Introduce su código o identificador.',
 	discover_error_invitationUnresolved: 'No se pudo procesar la invitación.',
-	discover_error_resolveFailed: 'No se pudo identificar la organización',
+	discover_error_resolveFailed: 'No se pudo identificar la organización.',
 	header_signUp: 'Registrarse',
 	header_login: 'Iniciar sesión',
 	header_logout: 'Cerrar sesión',
 	logout_completeTitle: 'Has cerrado sesión',
-	logout_completeDescription: 'Tu sesión ha finalizado de forma segura.',
-	landing_metaDescription:
-		'Authrim: un moderno proveedor OpenID Connect creado con Cloudflare Workers.',
+	logout_completeDescription: 'Tu sesión ha finalizado.',
+	landing_metaDescription: 'Authrim es un proveedor OpenID Connect creado con Cloudflare Workers.',
 	landing_providerBadge: 'Proveedor OpenID Connect',
 	register_title: 'Crea tu cuenta',
 	register_subtitle: 'Empieza a usar Authrim',
@@ -346,9 +386,43 @@ const es = createTranslation({
 		'Se produjo un error durante la autenticación. Inténtalo de nuevo.',
 	login_extError_reauthNotProven_title: 'Inicio de sesión no confirmado',
 	login_extError_reauthNotProven_message:
-		'Tu proveedor de inicio de sesión no confirmó que volviste a iniciar sesión. Vuelve a iniciar sesión o elige otro método.',
+		'Tu proveedor de identidad no confirmó un inicio de sesión reciente. Intenta iniciar sesión de nuevo o elige otro método.',
 	login_extError_default_title: 'Error de autenticación',
-	login_extError_default_message: 'Se produjo un error durante la autenticación externa.'
+	login_extError_default_message: 'Se produjo un error durante la autenticación externa.',
+	lite_javascriptRequired:
+		'Esta página realiza una comprobación de seguridad en su navegador. Active JavaScript y vuelva a cargar la página.',
+	lite_passkeyUnsupported:
+		'Este navegador no puede usar una Passkey aquí. Elige otra forma de iniciar sesión.',
+	lite_socialStarted:
+		'Se inició el acceso con una cuenta externa desde esta página. Para acceder de otra forma, empieza de nuevo.',
+	lite_passkeyFailed:
+		'No se completó el inicio de sesión con Passkey. Inténtalo de nuevo o elige otra forma de iniciar sesión.',
+	lite_provisioningWait:
+		'Se está configurando tu cuenta. Espera un momento y luego selecciona Continuar.',
+	lite_provisioningFailed: 'No se pudo configurar tu cuenta. Vuelve a empezar.',
+	lite_reauthSessionEnded:
+		'La sesión para la que se abrió esta página ha terminado o ha cambiado. Vuelve a iniciar sesión.',
+	lite_reauthAnotherWay: 'Usar otro método',
+	tenantDeleted_title: 'Esta página de inicio de sesión ya no está disponible',
+	tenantDeleted_description:
+		'El servicio al que pertenecía esta página fue eliminado. Ya no puede iniciar sesión aquí.',
+	tenantDeleted_autoRemoved:
+		'Hemos pedido a este dispositivo que elimine las Passkeys guardadas para esta página.',
+	tenantDeleted_chooseHint:
+		'Si todavía hay una Passkey de esta página guardada en este dispositivo, puede elegirla para que se elimine.',
+	tenantDeleted_chooseButton: 'Eliminar una Passkey guardada',
+	tenantDeleted_chosenRemoved: 'Hemos pedido a este dispositivo que elimine esa Passkey.',
+	tenantDeleted_manualHint:
+		'Las Passkeys guardadas en una llave de seguridad, o en una aplicación a la que este navegador no llega, deben eliminarse desde los ajustes de esa llave o aplicación.',
+	federation_picker_pageTitle: 'Choose your institution',
+	federation_picker_title: 'Choose your institution',
+	federation_picker_subtitle: 'Search for the institution you belong to and sign in through it.',
+	federation_picker_searchLabel: 'Institution name',
+	federation_picker_searchPlaceholder: 'Start typing the institution name',
+	federation_picker_noResults: 'No institution matches your search.',
+	federation_picker_loadError: 'The list of institutions could not be loaded. Try again later.',
+	federation_picker_more: 'Showing the first results. Narrow the search to find others.',
+	federation_picker_back: 'Back to sign in'
 });
 
 export default es;

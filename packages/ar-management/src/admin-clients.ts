@@ -1,15 +1,34 @@
+import { readWebAuthnRelatedOrigins } from '@authrim/ar-lib-core/utils/webauthn-related-origins';
+import {
+  clientEnableBlockers,
+  requiresClientConfigurationValidation,
+} from './client-configuration';
+import {
+  classifyClientTrustTransition,
+  clientTrustSettings,
+  clientTrustDigest,
+  clientTrustPolicy,
+  requireClientTrustStepUp,
+} from './client-trust';
+import {
+  adminClientAdvancedSchema,
+  adminClientUpdateEnvelopeSchema,
+  clientKeySettingsProblem,
+  storedClientKeySettingsProblem,
+} from './admin-client-advanced';
+import { publicJwkSet } from './routes/policy/client-key-redaction';
+import { runLiteGuardedWrite } from './lite-mode-guard';
+import { validatePairwiseClientMetadata } from './pairwise-client-validation';
 import { samlDrAll } from '@authrim/ar-lib-core/services/tenant-portability/saml-dr-writer';
 import { Context } from 'hono';
 import type { Env } from '@authrim/ar-lib-core';
 import {
   getTenantIdFromContext,
   createAuthContextFromHono,
-  D1Adapter,
   createErrorResponse,
   createCompatibilityErrorResponse,
   AR_ERROR_CODES,
   validateAllowedOrigins,
-  createAuditLogFromContext,
   getLogger,
   hashClientSecret,
   publishEvent,
@@ -19,7 +38,6 @@ import {
   invalidateClientCacheOnDelete,
   putClient,
   buildKVKey,
-  getClient,
   GRANT_TYPES,
   getWebOriginRegistry,
   replaceWebOriginRegistry,
@@ -28,10 +46,16 @@ import {
   type WebOriginRegistryDocument,
   type WebOriginRegistryWritePayload,
   DEFAULT_ASC_ALLOWED_TRANSFORMED_CLAIMS,
+  normalizeRegistryInput,
+  type CreateClientInput,
+  clientRowForCreate,
+  type UpdateClientInput,
   requireAdminDatabaseAdapter,
   validateOidcMappingSetReference,
   type DatabaseAdapter,
-  type AttributeReleaseConsentPolicy,
+  type InformationReleaseConsentSetting,
+  parseInformationReleaseConsentSetting,
+  readInformationReleaseConsentSetting,
   type ClaimReleasePolicy,
   buildContractKey,
   resolveTokenExchangeCeilingRefusal,
@@ -48,7 +72,7 @@ import {
   toMilliseconds,
 } from './admin-shared';
 import {
-  disableTenantDiscoveryAliasDirectory,
+  disableTenantDiscoveryAliasDirectoryIfPublished,
   ensureActiveTenantDiscoveryAliasDirectory,
   resolveTenantDiscoveryAliasDirectoryInput,
 } from './tenant-alias-directory';
@@ -68,6 +92,9 @@ import {
   readIdentityMappingClientHistoryReceipt,
 } from '@authrim/ar-lib-core/services/identity-mapping-client-history-receipt';
 import { runTenantBackupCoveredMutation } from './tenant-backup-writer';
+import { requireAdminStepUp } from './admin-step-up-gate';
+import { isSystemManagedClient } from './system-managed-clients';
+import { recordAdminOperationAudit } from './admin-operation-audit';
 
 type AdminClientApplicationType = 'web' | 'native' | 'spa' | 'service';
 type AdminBrowserPublicClientMode = 'strict' | 'cookie_fallback';
@@ -111,11 +138,6 @@ const VALID_CLAIM_RELEASE_POLICIES = new Set<ClaimReleasePolicy>([
   'scope_required',
   'claims_allowed',
   'forbidden',
-]);
-const VALID_ATTRIBUTE_RELEASE_CONSENT_MODES = new Set([
-  'once',
-  'every_time',
-  'until_attributes_change',
 ]);
 const VALID_ASC_TRANSFORMED_CLAIMS = new Set(DEFAULT_ASC_ALLOWED_TRANSFORMED_CLAIMS);
 const VALID_GRANT_TYPES = new Set([
@@ -171,7 +193,7 @@ async function deleteClientAndOwnedPolicy(
   const authCtx = createAuthContextFromHono(c, tenantId);
   if (!(await authCtx.repositories.client.exists(clientId))) return false;
 
-  await disableTenantDiscoveryAliasDirectory(
+  await disableTenantDiscoveryAliasDirectoryIfPublished(
     c.env,
     await resolveTenantDiscoveryAliasDirectoryInput(c.env, {
       tenantId,
@@ -391,7 +413,7 @@ async function redirectUriPolicyResponse(
     : null;
 }
 
-function validateRedirectUriList(
+export function validateRedirectUriList(
   value: unknown,
   field: string,
   required: boolean
@@ -399,12 +421,12 @@ function validateRedirectUriList(
   if (value === undefined && !required) {
     return { ok: true, value: undefined };
   }
-  if (!Array.isArray(value) || value.length === 0) {
+  if (!Array.isArray(value) || (required && value.length === 0)) {
     return {
       ok: false,
       error: required
         ? `${field} is required and must be a non-empty array`
-        : `${field} must be a non-empty array`,
+        : `${field} must be an array`,
     };
   }
   if (value.some((uri) => typeof uri !== 'string')) {
@@ -486,24 +508,6 @@ function validateTokenEndpointAuthMethod(
     };
   }
   return { ok: true, value: value as AdminTokenEndpointAuthMethod };
-}
-
-function validatePkcePolicy(
-  grantTypes: string[],
-  tokenEndpointAuthMethod: AdminTokenEndpointAuthMethod,
-  requirePkce: unknown
-): { ok: true } | { ok: false; error: string } {
-  if (
-    tokenEndpointAuthMethod === 'none' &&
-    grantTypes.includes(GRANT_TYPES.AUTHORIZATION_CODE) &&
-    requirePkce !== true
-  ) {
-    return {
-      ok: false,
-      error: 'require_pkce must be true for public clients using the authorization_code grant',
-    };
-  }
-  return { ok: true };
 }
 
 function validateOptionalChannelArrayField(
@@ -807,61 +811,14 @@ async function validateOIDCIdentityMappingSelector(
   }
 }
 
-function parseAttributeReleaseConsentPolicyField(
+function validateOptionalInformationReleaseConsentField(
   value: unknown
-): AttributeReleaseConsentPolicy | null {
-  let current = value;
-  if (typeof current === 'string') {
-    const trimmed = current.trim();
-    if (!trimmed) {
-      return null;
-    }
-    try {
-      current = JSON.parse(trimmed);
-    } catch {
-      return null;
-    }
-  }
-  const validation = validateOptionalAttributeReleaseConsentPolicyField(
-    current,
-    'attribute_release_consent'
-  );
-  return validation.ok ? (validation.value ?? null) : null;
-}
-
-function validateOptionalAttributeReleaseConsentPolicyField(
-  value: unknown,
-  field: string
-): { ok: true; value?: AttributeReleaseConsentPolicy | null } | { ok: false; error: string } {
+): { ok: true; value?: InformationReleaseConsentSetting } | { ok: false; error: string } {
   if (value === undefined) {
     return { ok: true, value: undefined };
   }
-  if (value === null) {
-    return { ok: true, value: null };
-  }
-  if (typeof value !== 'object' || Array.isArray(value)) {
-    return { ok: false, error: `${field} must be an object or null` };
-  }
-  const input = value as { enabled?: unknown; mode?: unknown };
-  if (typeof input.enabled !== 'boolean') {
-    return { ok: false, error: `${field}.enabled must be boolean` };
-  }
-  if (input.mode !== undefined && !VALID_ATTRIBUTE_RELEASE_CONSENT_MODES.has(String(input.mode))) {
-    return {
-      ok: false,
-      error: `${field}.mode must be one of once, every_time, until_attributes_change`,
-    };
-  }
-  return {
-    ok: true,
-    value: {
-      enabled: input.enabled,
-      mode:
-        input.mode === 'every_time' || input.mode === 'until_attributes_change'
-          ? input.mode
-          : 'once',
-    },
-  };
+  const parsed = parseInformationReleaseConsentSetting(value);
+  return parsed.ok ? { ok: true, value: parsed.setting } : { ok: false, error: parsed.error };
 }
 
 function validateWebOriginRegistryField(
@@ -974,9 +931,19 @@ async function tokenExchangeCeilingWarnings(
 export async function adminClientCreateHandler(c: Context<{ Bindings: Env }>) {
   try {
     const body = await c.req.json<{
+      jwks?: Record<string, unknown> | null;
+      jwks_uri?: string | null;
+      token_endpoint_auth_signing_alg?: string | null;
+      post_logout_redirect_uris?: string[] | null;
+      frontchannel_logout_uri?: string | null;
+      backchannel_logout_uri?: string | null;
+      frontchannel_logout_session_required?: boolean;
+      backchannel_logout_session_required?: boolean;
+      tls_client_certificate_bound_access_tokens?: boolean;
+      enabled?: boolean;
       client_name: string;
       description?: string | null;
-      redirect_uris: string[];
+      redirect_uris?: string[];
       grant_types?: string[];
       response_types?: string[];
       scope?: string;
@@ -993,7 +960,7 @@ export async function adminClientCreateHandler(c: Context<{ Bindings: Env }>) {
       allow_claims_without_scope?: boolean;
       claims_parameter_policy?: Record<string, ClaimReleasePolicy> | null;
       identity_mapping?: AdminOIDCIdentityMappingSelector | null;
-      attribute_release_consent?: AttributeReleaseConsentPolicy | null;
+      information_release_consent?: InformationReleaseConsentSetting | null;
       asc_enabled?: boolean;
       asc_protected_request_required?: boolean;
       asc_sao_enabled?: boolean;
@@ -1002,6 +969,7 @@ export async function adminClientCreateHandler(c: Context<{ Bindings: Env }>) {
       // allowed_redirect_origins is retained for custom redirect URI compatibility.
       // web_origin_registry is the source of truth for browser handoff/CORS/iframe metadata.
       allowed_redirect_origins?: string[];
+      webauthn_related_origins?: string[];
       web_origin_registry?: WebOriginRegistryWritePayload | null;
       require_pkce?: boolean;
       minimum_ial?: string | null;
@@ -1029,9 +997,20 @@ export async function adminClientCreateHandler(c: Context<{ Bindings: Env }>) {
       default_resource?: string | null;
     }>();
 
-    const unsupportedLegacyField = findUnsupportedLegacyClientField(
-      body as Record<string, unknown>
-    );
+    const envelope = adminClientUpdateEnvelopeSchema.safeParse(body);
+    if (!envelope.success)
+      return c.json(
+        { error: 'invalid_request', error_description: envelope.error.issues[0]?.message },
+        400
+      );
+    const advancedResult = adminClientAdvancedSchema.safeParse(body);
+    if (!advancedResult.success)
+      return c.json(
+        { error: 'invalid_request', error_description: advancedResult.error.issues[0]?.message },
+        400
+      );
+    const advanced = advancedResult.data;
+    const unsupportedLegacyField = findUnsupportedLegacyClientField(body);
     if (unsupportedLegacyField) {
       if (unsupportedLegacyField === 'app_suite') {
         return createCompatibilityErrorResponse('legacy_app_suite_not_supported', 400);
@@ -1070,7 +1049,7 @@ export async function adminClientCreateHandler(c: Context<{ Bindings: Env }>) {
     const redirectUrisValidation = validateRedirectUriList(
       body.redirect_uris,
       'redirect_uris',
-      true
+      false
     );
     if (!redirectUrisValidation.ok) {
       return c.json(
@@ -1146,21 +1125,6 @@ export async function adminClientCreateHandler(c: Context<{ Bindings: Env }>) {
     const validatedGrantTypes = grantTypesValidation.value ?? [GRANT_TYPES.AUTHORIZATION_CODE];
     const validatedTokenEndpointAuthMethod =
       tokenEndpointAuthMethodValidation.value ?? 'client_secret_basic';
-
-    const pkcePolicyValidation = validatePkcePolicy(
-      validatedGrantTypes,
-      validatedTokenEndpointAuthMethod,
-      requirePkceValidation.value ?? false
-    );
-    if (!pkcePolicyValidation.ok) {
-      return c.json(
-        {
-          error: 'invalid_request',
-          error_description: pkcePolicyValidation.error,
-        },
-        400
-      );
-    }
 
     let validatedAllowedOrigins: string[] | undefined;
     if (body.allowed_redirect_origins !== undefined) {
@@ -1295,15 +1259,14 @@ export async function adminClientCreateHandler(c: Context<{ Bindings: Env }>) {
         400
       );
     }
-    const attributeReleaseConsentValidation = validateOptionalAttributeReleaseConsentPolicyField(
-      body.attribute_release_consent,
-      'attribute_release_consent'
+    const informationReleaseConsentValidation = validateOptionalInformationReleaseConsentField(
+      body.information_release_consent
     );
-    if (!attributeReleaseConsentValidation.ok) {
+    if (!informationReleaseConsentValidation.ok) {
       return c.json(
         {
           error: 'invalid_request',
-          error_description: attributeReleaseConsentValidation.error,
+          error_description: informationReleaseConsentValidation.error,
         },
         400
       );
@@ -1572,13 +1535,36 @@ export async function adminClientCreateHandler(c: Context<{ Bindings: Env }>) {
         identityMappingError.status
       );
     }
-    const isPublicClient = tokenEndpointAuthMethodValidation.value === 'none';
+    // OIDC Core 8.1, as at registration (DCR): one sector for a pairwise client.
+    const pairwiseError = await validatePairwiseClientMetadata({
+      subjectType: body.subject_type,
+      allowIncomplete: true,
+      redirectUris: validatedRedirectUris,
+      sectorIdentifierUri: body.sector_identifier_uri,
+    });
+    if (pairwiseError) {
+      return c.json(
+        { error: 'invalid_request', error_description: pairwiseError.error_description },
+        400
+      );
+    }
+    const keyError = await clientKeySettingsProblem(
+      advanced,
+      validatedTokenEndpointAuthMethod,
+      true,
+      false
+    );
+    if (keyError) return c.json({ error: 'invalid_request', error_description: keyError }, 400);
+    const isPublicClient =
+      validatedTokenEndpointAuthMethod === 'none' ||
+      validatedTokenEndpointAuthMethod === 'private_key_jwt';
     const clientSecret = isPublicClient
       ? undefined
       : crypto.randomUUID().replace(/-/g, '') + crypto.randomUUID().replace(/-/g, '');
     const clientSecretHash = clientSecret ? await hashClientSecret(clientSecret) : undefined;
 
-    const client = await authCtx.repositories.client.create({
+    const createInput: CreateClientInput = {
+      ...advanced,
       client_name: body.client_name,
       description: descriptionValidation.value,
       client_secret_hash: clientSecretHash,
@@ -1597,7 +1583,9 @@ export async function adminClientCreateHandler(c: Context<{ Bindings: Env }>) {
         deviceSecretIntrospectionTrustGroupsValidation.value,
       redirect_uris: validatedRedirectUris,
       grant_types: validatedGrantTypes,
-      response_types: body.response_types || ['code'],
+      response_types:
+        body.response_types ??
+        (validatedGrantTypes.includes(GRANT_TYPES.AUTHORIZATION_CODE) ? ['code'] : []),
       scope: body.scope || 'openid profile email',
       logo_uri: body.logo_uri || null,
       client_uri: body.client_uri || null,
@@ -1612,7 +1600,8 @@ export async function adminClientCreateHandler(c: Context<{ Bindings: Env }>) {
       allow_claims_without_scope: body.allow_claims_without_scope || false,
       claims_parameter_policy: claimsParameterPolicyValidation.value,
       identity_mapping: identityMappingValidation.value,
-      attribute_release_consent: attributeReleaseConsentValidation.value,
+      information_release_consent:
+        informationReleaseConsentValidation.value ?? readInformationReleaseConsentSetting(null),
       asc_enabled: ascEnabledValidation.value ?? true,
       asc_protected_request_required: ascProtectedRequestRequiredValidation.value ?? true,
       asc_sao_enabled: ascSaoEnabledValidation.value ?? true,
@@ -1629,9 +1618,39 @@ export async function adminClientCreateHandler(c: Context<{ Bindings: Env }>) {
       default_audience: body.default_audience ?? null,
       default_resource: defaultResourceValidation.value,
       allowed_redirect_origins: validatedAllowedOrigins,
+      webauthn_related_origins: envelope.data.webauthn_related_origins,
       require_pkce: requirePkceValidation.value ?? false,
       minimum_ial: minimumIalValidation.value ?? null,
+    };
+    createInput.enabled = body.enabled ?? true;
+    const missing = clientEnableBlockers(createInput);
+    if (requiresClientConfigurationValidation(createInput.enabled, 'L2') && missing.length)
+      return c.json({ error: 'client_configuration_required_to_enable', missing }, 400);
+    const { client_secret_hash: _generatedSecret, ...approvalInput } = clientRowForCreate(
+      createInput,
+      tenantId,
+      '',
+      0
+    );
+    const refused = await requireClientTrustStepUp(c, {
+      tenantId,
+      level: createInput.enabled ? 'L2' : 'L0',
+      params: {
+        action: 'client.create',
+        enabled: createInput.enabled,
+        idempotency_key: c.req.header('Idempotency-Key'),
+        request_sha256: await clientTrustDigest(body),
+        trust_sha256: await clientTrustDigest(clientTrustSettings(approvalInput)),
+        effective_trust_sha256: await clientTrustDigest({
+          ...clientTrustSettings(approvalInput),
+          web_origin_registry: webOriginRegistryPayload
+            ? normalizeRegistryInput(webOriginRegistryPayload)
+            : [],
+        }),
+      },
     });
+    if (refused) return refused;
+    const client = await authCtx.repositories.client.create(createInput);
 
     let webOriginRegistry: WebOriginRegistryDocument = { origins: [] };
     if (webOriginRegistryPayload) {
@@ -1663,6 +1682,7 @@ export async function adminClientCreateHandler(c: Context<{ Bindings: Env }>) {
     await ensureActiveTenantDiscoveryAliasDirectory(c.env, discoveryAlias);
 
     await putClient(c.env, {
+      enabled: client.enabled,
       client_id: client.client_id,
       client_secret_hash: client.client_secret_hash ?? undefined,
       client_name: client.client_name,
@@ -1700,6 +1720,8 @@ export async function adminClientCreateHandler(c: Context<{ Bindings: Env }>) {
         ? parseClientStringArray(client.post_logout_redirect_uris, [])
         : undefined,
       token_endpoint_auth_method: client.token_endpoint_auth_method,
+      token_endpoint_auth_signing_alg: client.token_endpoint_auth_signing_alg ?? undefined,
+      tls_client_certificate_bound_access_tokens: client.tls_client_certificate_bound_access_tokens,
       subject_type: client.subject_type ?? undefined,
       sector_identifier_uri: client.sector_identifier_uri ?? undefined,
       jwks: client.jwks ? JSON.parse(client.jwks) : undefined,
@@ -1710,8 +1732,10 @@ export async function adminClientCreateHandler(c: Context<{ Bindings: Env }>) {
       claims_parameter_policy:
         parseClaimsParameterPolicyField(client.claims_parameter_policy) ?? undefined,
       identity_mapping: parseIdentityMappingSelectorField(client.identity_mapping),
-      attribute_release_consent:
-        parseAttributeReleaseConsentPolicyField(client.attribute_release_consent) ?? undefined,
+      webauthn_related_origins: readWebAuthnRelatedOrigins(client.webauthn_related_origins),
+      information_release_consent: readInformationReleaseConsentSetting(
+        client.information_release_consent
+      ),
       asc_enabled: client.asc_enabled,
       asc_protected_request_required: client.asc_protected_request_required,
       asc_sao_enabled: client.asc_sao_enabled,
@@ -1774,12 +1798,14 @@ export async function adminClientCreateHandler(c: Context<{ Bindings: Env }>) {
       );
     });
 
-    await createAuditLogFromContext(c, 'client.created', 'client', client.client_id, {
-      client_name: client.client_name,
-      grant_types: client.grant_types,
-    });
-    scheduleAdminAuditLog(c, 'client.created', client.client_id, 'success', {
-      client_name: client.client_name,
+    await recordAdminOperationAudit(c, {
+      action: 'client.created',
+      resourceType: 'client',
+      resourceId: client.client_id,
+      metadata: {
+        client_name: client.client_name,
+        grant_types: client.grant_types,
+      },
     });
 
     const tokenExchangeWarnings = await tokenExchangeCeilingWarnings(c, tenantId, client);
@@ -1787,6 +1813,9 @@ export async function adminClientCreateHandler(c: Context<{ Bindings: Env }>) {
     return c.json(
       {
         client: {
+          enabled: client.enabled,
+          enable_blockers: clientEnableBlockers(client),
+          system_managed: isSystemManagedClient(client),
           client_id: client.client_id,
           client_secret: clientSecret,
           client_name: client.client_name,
@@ -1817,6 +1846,14 @@ export async function adminClientCreateHandler(c: Context<{ Bindings: Env }>) {
           policy_uri: client.policy_uri,
           tos_uri: client.tos_uri,
           contacts: client.contacts ? parseClientStringArray(client.contacts, []) : [],
+          jwks: readPublicClientJwks(client.jwks),
+          jwks_uri: client.jwks_uri,
+          token_endpoint_auth_signing_alg: client.token_endpoint_auth_signing_alg,
+          post_logout_redirect_uris: parseClientStringArray(client.post_logout_redirect_uris, []),
+          frontchannel_logout_uri: client.frontchannel_logout_uri,
+          backchannel_logout_uri: client.backchannel_logout_uri,
+          frontchannel_logout_session_required: client.frontchannel_logout_session_required,
+          backchannel_logout_session_required: client.backchannel_logout_session_required,
           token_endpoint_auth_method: client.token_endpoint_auth_method,
           subject_type: client.subject_type,
           sector_identifier_uri: client.sector_identifier_uri,
@@ -1825,8 +1862,9 @@ export async function adminClientCreateHandler(c: Context<{ Bindings: Env }>) {
           allow_claims_without_scope: client.allow_claims_without_scope,
           claims_parameter_policy: parseClaimsParameterPolicyField(client.claims_parameter_policy),
           identity_mapping: parseIdentityMappingSelectorField(client.identity_mapping),
-          attribute_release_consent: parseAttributeReleaseConsentPolicyField(
-            client.attribute_release_consent
+          webauthn_related_origins: readWebAuthnRelatedOrigins(client.webauthn_related_origins),
+          information_release_consent: readInformationReleaseConsentSetting(
+            client.information_release_consent
           ),
           asc_enabled: client.asc_enabled,
           asc_protected_request_required: client.asc_protected_request_required,
@@ -1857,7 +1895,7 @@ export async function adminClientCreateHandler(c: Context<{ Bindings: Env }>) {
           require_pkce: client.require_pkce,
           minimum_ial: client.minimum_ial ?? null,
           created_at: client.created_at,
-          updated_at: client.updated_at,
+          updated_at: toMilliseconds(client.updated_at),
         },
         ...(tokenExchangeWarnings.length > 0 && { warnings: tokenExchangeWarnings }),
       },
@@ -1893,6 +1931,11 @@ export async function adminClientsListHandler(c: Context<{ Bindings: Env }>) {
       const { client_secret_hash: _excluded, ...clientWithoutHash } = client;
       return {
         ...clientWithoutHash,
+        enabled: client.enabled,
+        enable_blockers: clientEnableBlockers(client),
+        system_managed: isSystemManagedClient(client),
+        jwks: readPublicClientJwks(client.jwks),
+        post_logout_redirect_uris: parseClientStringArray(client.post_logout_redirect_uris, []),
         redirect_uris: parseClientStringArray(client.redirect_uris, []),
         grant_types: parseClientStringArray(client.grant_types, ['authorization_code']),
         response_types: parseClientStringArray(client.response_types, ['code']),
@@ -1914,8 +1957,9 @@ export async function adminClientsListHandler(c: Context<{ Bindings: Env }>) {
           : [],
         claims_parameter_policy: parseClaimsParameterPolicyField(client.claims_parameter_policy),
         identity_mapping: parseIdentityMappingSelectorField(client.identity_mapping),
-        attribute_release_consent: parseAttributeReleaseConsentPolicyField(
-          client.attribute_release_consent
+        webauthn_related_origins: readWebAuthnRelatedOrigins(client.webauthn_related_origins),
+        information_release_consent: readInformationReleaseConsentSetting(
+          client.information_release_consent
         ),
         asc_allowed_transformed_claims: client.asc_allowed_transformed_claims
           ? parseClientStringArray(client.asc_allowed_transformed_claims, [])
@@ -1976,6 +2020,10 @@ export async function adminClientGetHandler(c: Context<{ Bindings: Env }>) {
     );
     const formattedClient = {
       ...clientWithoutHash,
+      enable_blockers: clientEnableBlockers(client),
+      system_managed: isSystemManagedClient(client),
+      jwks: readPublicClientJwks(client.jwks),
+      post_logout_redirect_uris: parseClientStringArray(client.post_logout_redirect_uris, []),
       redirect_uris: parseClientStringArray(client.redirect_uris, []),
       grant_types: parseClientStringArray(client.grant_types, ['authorization_code']),
       response_types: parseClientStringArray(client.response_types, ['code']),
@@ -1997,15 +2045,16 @@ export async function adminClientGetHandler(c: Context<{ Bindings: Env }>) {
         : [],
       claims_parameter_policy: parseClaimsParameterPolicyField(client.claims_parameter_policy),
       identity_mapping: parseIdentityMappingSelectorField(client.identity_mapping),
-      attribute_release_consent: parseAttributeReleaseConsentPolicyField(
-        client.attribute_release_consent
+      webauthn_related_origins: readWebAuthnRelatedOrigins(client.webauthn_related_origins),
+      information_release_consent: readInformationReleaseConsentSetting(
+        client.information_release_consent
       ),
       asc_allowed_transformed_claims: client.asc_allowed_transformed_claims
         ? parseClientStringArray(client.asc_allowed_transformed_claims, [])
         : null,
       web_origin_registry: webOriginRegistry,
-      created_at: toMilliseconds(client.created_at as number),
-      updated_at: toMilliseconds(client.updated_at as number),
+      created_at: toMilliseconds(client.created_at),
+      updated_at: toMilliseconds(client.updated_at),
     };
 
     return c.json({
@@ -2038,10 +2087,24 @@ export async function adminClientUpdateWithHistoryContext(
     restoreAudit?: { restoredFrom: string; reason?: string };
   } = {}
 ): Promise<Response> {
-  return runTenantBackupCoveredMutation({
-    env: c.env,
-    tenantId: getTenantIdFromContext(c),
-    run: () => executeAdminClientUpdate(c, internal),
+  const tenantId = getTenantIdFromContext(c);
+  // The body is read once (an internal reader's answer is kept; Hono keeps the request's).
+  const internalBody = internal.readBody ? internal.readBody() : null;
+  const effective = internalBody ? { ...internal, readBody: () => internalBody } : internal;
+  const save = () =>
+    runTenantBackupCoveredMutation({
+      env: c.env,
+      tenantId,
+      run: () => executeAdminClientUpdate(c, effective),
+    });
+  // An application's own Login UI cannot serve a tenant in lite mode (lite-mode-guard.ts).
+  const body = await (internalBody ?? c.req.json<Record<string, unknown>>()).catch(() => null);
+  const loginUiUrl = body?.login_ui_url;
+  if (typeof loginUiUrl !== 'string' || loginUiUrl.trim() === '') return save();
+  const clientId = internal.clientId ?? c.req.param('id') ?? '';
+  return runLiteGuardedWrite(c, tenantId, {
+    check: async () => [{ code: 'client_login_ui_url', subject: clientId }],
+    write: save,
   });
 }
 
@@ -2071,10 +2134,17 @@ async function executeAdminClientUpdate(
       );
     }
 
-    const body = internal.readBody ? await internal.readBody() : await c.req.json();
-    const unsupportedLegacyField = findUnsupportedLegacyClientField(
-      body as Record<string, unknown>
-    );
+    const rawBody: unknown = internal.readBody
+      ? await internal.readBody()
+      : await c.req.json<unknown>();
+    const envelope = adminClientUpdateEnvelopeSchema.safeParse(rawBody);
+    if (!envelope.success)
+      return c.json(
+        { error: 'invalid_request', error_description: envelope.error.issues[0]?.message },
+        400
+      );
+    const body = envelope.data;
+    const unsupportedLegacyField = findUnsupportedLegacyClientField(body);
     if (unsupportedLegacyField) {
       if (unsupportedLegacyField === 'app_suite') {
         return createCompatibilityErrorResponse('legacy_app_suite_not_supported', 400);
@@ -2089,6 +2159,32 @@ async function executeAdminClientUpdate(
       );
     }
 
+    const advancedResult = adminClientAdvancedSchema.safeParse(body);
+    if (!advancedResult.success)
+      return c.json(
+        { error: 'invalid_request', error_description: advancedResult.error.issues[0]?.message },
+        400
+      );
+    const advanced = advancedResult.data;
+    const requestedVersion: unknown = body.expected_updated_at;
+    if (
+      requestedVersion !== undefined &&
+      (!Number.isSafeInteger(requestedVersion) ||
+        typeof requestedVersion !== 'number' ||
+        requestedVersion < 0)
+    )
+      return c.json(
+        {
+          error: 'invalid_request',
+          error_description: 'expected_updated_at must be an integer timestamp',
+        },
+        400
+      );
+    if (
+      requestedVersion !== undefined &&
+      requestedVersion !== toMilliseconds(existingClient.updated_at)
+    )
+      return c.json({ error: 'conflict', reason: 'version_conflict' }, 409);
     const {
       client_name,
       description,
@@ -2106,7 +2202,7 @@ async function executeAdminClientUpdate(
       allow_claims_without_scope,
       claims_parameter_policy,
       identity_mapping,
-      attribute_release_consent,
+      information_release_consent,
       asc_enabled,
       asc_protected_request_required,
       asc_sao_enabled,
@@ -2142,6 +2238,8 @@ async function executeAdminClientUpdate(
       id_token_signed_response_alg,
       userinfo_signed_response_alg,
     } = body;
+    const subject_type = body.subject_type;
+    const sector_identifier_uri = body.sector_identifier_uri;
 
     const idTokenSigningAlgorithmValidation = validateOptionalEnumField(
       id_token_signed_response_alg,
@@ -2275,6 +2373,56 @@ async function executeAdminClientUpdate(
       if (updateRedirectPolicy) return updateRedirectPolicy;
     }
 
+    // OIDC Core 8.1: the pairwise configuration the client will have, checked as at registration
+    // (a change of the subject type, the sector URI or the redirect URIs re-checks it: the sector
+    // URI must still list every redirect URI).
+    if (
+      subject_type !== undefined ||
+      sector_identifier_uri !== undefined ||
+      redirect_uris !== undefined ||
+      body.enabled === true
+    ) {
+      if (subject_type !== undefined && subject_type !== 'public' && subject_type !== 'pairwise') {
+        return c.json(
+          {
+            error: 'invalid_request',
+            error_description: 'subject_type must be one of: public, pairwise',
+          },
+          400
+        );
+      }
+      if (
+        sector_identifier_uri !== undefined &&
+        sector_identifier_uri !== null &&
+        typeof sector_identifier_uri !== 'string'
+      ) {
+        return c.json(
+          {
+            error: 'invalid_request',
+            error_description: 'sector_identifier_uri must be a string or null',
+          },
+          400
+        );
+      }
+      const effectiveSectorUri =
+        sector_identifier_uri !== undefined
+          ? sector_identifier_uri
+          : (existingClient.sector_identifier_uri ?? null);
+      const pairwiseError = await validatePairwiseClientMetadata({
+        subjectType: subject_type ?? existingClient.subject_type ?? 'public',
+        allowIncomplete: true,
+        redirectUris:
+          redirectUrisValidation.value ?? parseClientStringArray(existingClient.redirect_uris, []),
+        sectorIdentifierUri: effectiveSectorUri || null,
+      });
+      if (pairwiseError) {
+        return c.json(
+          { error: 'invalid_request', error_description: pairwiseError.error_description },
+          400
+        );
+      }
+    }
+
     const grantTypesValidation = validateGrantTypes(grant_types, 'grant_types');
     if (!grantTypesValidation.ok) {
       return c.json(
@@ -2340,32 +2488,43 @@ async function executeAdminClientUpdate(
       );
     }
 
-    const effectiveGrantTypes =
-      grantTypesValidation.value ??
-      parseClientStringArray(existingClient.grant_types, [GRANT_TYPES.AUTHORIZATION_CODE]);
     const effectiveTokenEndpointAuthMethod =
       tokenEndpointAuthMethodValidation.value ??
       (existingTokenEndpointAuthMethodValidation.ok
         ? existingTokenEndpointAuthMethodValidation.value
         : undefined) ??
       'client_secret_basic';
-    const effectiveRequirePkce =
-      requirePkceValidation.value ?? Boolean(existingClient.require_pkce);
-    const pkcePolicyValidation = validatePkcePolicy(
-      effectiveGrantTypes,
-      effectiveTokenEndpointAuthMethod,
-      effectiveRequirePkce
-    );
-    if (!pkcePolicyValidation.ok) {
+    if (
+      existingClient.token_endpoint_auth_method === 'none' &&
+      token_endpoint_auth_method !== undefined &&
+      effectiveTokenEndpointAuthMethod !== 'none'
+    )
       return c.json(
         {
           error: 'invalid_request',
-          error_description: pkcePolicyValidation.error,
+          error_description: 'Public clients cannot become confidential through this update',
         },
         400
       );
-    }
-
+    if (
+      (effectiveTokenEndpointAuthMethod === 'client_secret_basic' ||
+        effectiveTokenEndpointAuthMethod === 'client_secret_post') &&
+      token_endpoint_auth_method !== undefined &&
+      existingClient.token_endpoint_auth_method !== 'client_secret_basic' &&
+      existingClient.token_endpoint_auth_method !== 'client_secret_post'
+    )
+      return c.json(
+        {
+          error: 'invalid_request',
+          error_description: 'Changing to secret authentication requires the credential lifecycle',
+        },
+        400
+      );
+    const keyChanged =
+      advanced.jwks !== undefined ||
+      advanced.jwks_uri !== undefined ||
+      advanced.token_endpoint_auth_signing_alg !== undefined ||
+      token_endpoint_auth_method !== undefined;
     if (response_types !== undefined) {
       if (!Array.isArray(response_types) || response_types.some((v) => typeof v !== 'string')) {
         return c.json(
@@ -2484,15 +2643,14 @@ async function executeAdminClientUpdate(
       );
     }
 
-    const attributeReleaseConsentValidation = validateOptionalAttributeReleaseConsentPolicyField(
-      attribute_release_consent,
-      'attribute_release_consent'
+    const informationReleaseConsentValidation = validateOptionalInformationReleaseConsentField(
+      information_release_consent
     );
-    if (!attributeReleaseConsentValidation.ok) {
+    if (!informationReleaseConsentValidation.ok) {
       return c.json(
         {
           error: 'invalid_request',
-          error_description: attributeReleaseConsentValidation.error,
+          error_description: informationReleaseConsentValidation.error,
         },
         400
       );
@@ -2744,6 +2902,7 @@ async function executeAdminClientUpdate(
     }
 
     const hasClientUpdates = [
+      envelope.data.webauthn_related_origins,
       client_name,
       description,
       redirect_uris,
@@ -2760,7 +2919,7 @@ async function executeAdminClientUpdate(
       allow_claims_without_scope,
       claims_parameter_policy,
       identity_mapping,
-      attribute_release_consent,
+      information_release_consent,
       asc_enabled,
       asc_protected_request_required,
       asc_sao_enabled,
@@ -2794,6 +2953,9 @@ async function executeAdminClientUpdate(
       default_resource,
       id_token_signed_response_alg,
       userinfo_signed_response_alg,
+      subject_type,
+      sector_identifier_uri,
+      ...Object.values(advanced),
     ].some((v) => v !== undefined);
     const hasRegistryUpdate = webOriginRegistryPayload !== undefined;
     const hasUpdates = hasClientUpdates || hasRegistryUpdate;
@@ -2808,6 +2970,165 @@ async function executeAdminClientUpdate(
     const agentExpectedUpdatedAt = c.get('agentExpectedClientUpdatedAt' as never) as
       | number
       | undefined;
+    if (
+      internal.expectedUpdatedAt !== undefined &&
+      internal.expectedUpdatedAt !== existingClient.updated_at
+    )
+      return c.json({ error: 'conflict', reason: 'version_conflict' }, 409);
+    if (
+      agentExpectedUpdatedAt !== undefined &&
+      agentExpectedUpdatedAt !== existingClient.updated_at
+    )
+      return c.json(
+        {
+          error: 'precondition_failed',
+          error_description: 'The client changed after the Agent plan validated it',
+        },
+        412
+      );
+    const updateInput: UpdateClientInput = {
+      ...advanced,
+      client_name,
+      description: descriptionValidation.value,
+      redirect_uris: redirectUrisValidation.value,
+      grant_types: grantTypesValidation.value,
+      response_types,
+      token_endpoint_auth_method: tokenEndpointAuthMethodValidation.value,
+      scope,
+      logo_uri,
+      client_uri,
+      policy_uri,
+      tos_uri,
+      is_trusted,
+      skip_consent,
+      allow_claims_without_scope,
+      claims_parameter_policy: claimsParameterPolicyValidation.value,
+      identity_mapping: identityMappingValidation.value,
+      information_release_consent: informationReleaseConsentValidation.value,
+      asc_enabled: ascEnabledValidation.value ?? undefined,
+      asc_protected_request_required: ascProtectedRequestRequiredValidation.value ?? undefined,
+      asc_sao_enabled: ascSaoEnabledValidation.value ?? undefined,
+      asc_transformed_claims_enabled: ascTransformedClaimsEnabledValidation.value ?? undefined,
+      asc_allowed_transformed_claims: ascAllowedTransformedClaimsValidation.value,
+      allowed_redirect_origins: validatedAllowedOrigins,
+      webauthn_related_origins: envelope.data.webauthn_related_origins,
+      require_pkce: requirePkceValidation.value,
+      minimum_ial: minimumIalValidation.value,
+      initiate_login_uri,
+      login_ui_url,
+      application_type: applicationTypeValidation.value,
+      trust_group: trustGroupValidation.value,
+      browser_public_client_mode: browserPublicClientModeValidation.value,
+      browser_refresh_token_policy: browserRefreshTokenPolicyValidation.value,
+      native_sso_enabled: nativeSsoEnabledValidation.value,
+      native_channel_allowed: nativeChannelAllowedValidation.value,
+      allowed_channels: allowedChannelsValidation.value,
+      device_secret_revoke_enabled: deviceSecretRevokeEnabledValidation.value,
+      device_secret_revoke_trust_groups: deviceSecretRevokeTrustGroupsValidation.value,
+      device_secret_introspection_enabled: deviceSecretIntrospectionEnabledValidation.value,
+      device_secret_introspection_trust_groups:
+        deviceSecretIntrospectionTrustGroupsValidation.value,
+      token_exchange_allowed,
+      allowed_subject_token_clients: allowedSubjectTokenClientsValidation.value,
+      allowed_token_exchange_resources: allowedTokenExchangeResourcesValidation.value,
+      delegation_mode,
+      client_credentials_allowed,
+      allowed_scopes: allowedScopesValidation.value,
+      requestable_scopes: requestableScopesValidation.value,
+      default_scope,
+      default_audience,
+      default_resource: defaultResourceValidation.value,
+      id_token_signed_response_alg: idTokenSigningAlgorithmValidation.value,
+      userinfo_signed_response_alg: userInfoSigningAlgorithmValidation.value,
+      subject_type,
+      sector_identifier_uri,
+    };
+    const effectiveClient = {
+      ...existingClient,
+      ...Object.fromEntries(Object.entries(updateInput).filter(([, value]) => value !== undefined)),
+    };
+    if (updateInput.trust_group !== undefined)
+      effectiveClient.trust_group_id = updateInput.trust_group;
+    effectiveClient.application_type ??= 'web';
+    effectiveClient.browser_refresh_token_policy ??= 'disabled';
+    const beforeRegistry = await getWebOriginRegistry(
+      c.env,
+      tenantId,
+      clientId,
+      authCtx.coreAdapter,
+      { bypassCache: true }
+    );
+    const afterRegistry =
+      webOriginRegistryPayload === undefined
+        ? beforeRegistry
+        : {
+            origins: normalizeRegistryInput(webOriginRegistryPayload),
+          };
+    const beforeTrust = {
+      ...clientTrustSettings(existingClient),
+      web_origin_registry: beforeRegistry,
+    };
+    const afterTrust = {
+      ...clientTrustSettings(effectiveClient),
+      web_origin_registry: afterRegistry,
+    };
+    const level = classifyClientTrustTransition({
+      before: { ...beforeTrust, enabled: existingClient.enabled },
+      after: { ...afterTrust, enabled: effectiveClient.enabled },
+    });
+    const validateConfiguration = requiresClientConfigurationValidation(
+      effectiveClient.enabled,
+      level
+    );
+    if (validateConfiguration) {
+      const missing = clientEnableBlockers(effectiveClient);
+      if (missing.length)
+        return c.json({ error: 'client_configuration_required_to_enable', missing }, 400);
+    }
+    if (keyChanged || validateConfiguration) {
+      const keyError = await storedClientKeySettingsProblem(
+        {
+          jwks: advanced.jwks !== undefined ? advanced.jwks : existingClient.jwks,
+          jwks_uri: advanced.jwks_uri !== undefined ? advanced.jwks_uri : existingClient.jwks_uri,
+          token_endpoint_auth_signing_alg:
+            advanced.token_endpoint_auth_signing_alg !== undefined
+              ? advanced.token_endpoint_auth_signing_alg
+              : existingClient.token_endpoint_auth_signing_alg,
+        },
+        effectiveTokenEndpointAuthMethod,
+        true,
+        validateConfiguration
+      );
+      if (keyError) return c.json({ error: 'invalid_request', error_description: keyError }, 400);
+    }
+    const refused = await requireClientTrustStepUp(c, {
+      tenantId,
+      targetIds: [clientId],
+      level,
+      resourceVersion: String(existingClient.updated_at),
+      params: {
+        action: internal.via === 'restore' ? 'client.restore' : 'client.update',
+        enabled: effectiveClient.enabled,
+        expected_updated_at: existingClient.updated_at,
+        trust_sha256: await clientTrustDigest(
+          clientTrustSettings({
+            ...updateInput,
+            ...(webOriginRegistryPayload === undefined
+              ? {}
+              : { web_origin_registry: afterRegistry }),
+          })
+        ),
+        ...(level === 'L2'
+          ? {
+              effective_trust_sha256: await clientTrustDigest({
+                ...clientTrustSettings(afterTrust),
+                trust_policy: await clientTrustPolicy(authCtx.coreAdapter, tenantId, clientId),
+              }),
+            }
+          : {}),
+      },
+    });
+    if (refused) return refused;
     const mappingChanged =
       identityMappingValidation.value !== undefined &&
       !identityMappingLevelHistoryChoicesEqual(
@@ -2816,9 +3137,7 @@ async function executeAdminClientUpdate(
         identityMappingValidation.value
       );
     const expectedUpdatedAt =
-      internal.expectedUpdatedAt ??
-      agentExpectedUpdatedAt ??
-      (identityMappingValidation.value !== undefined ? existingClient.updated_at : undefined);
+      internal.expectedUpdatedAt ?? agentExpectedUpdatedAt ?? existingClient.updated_at;
     if (
       internal.expectedUpdatedAt !== undefined &&
       existingClient.updated_at !== internal.expectedUpdatedAt
@@ -2893,68 +3212,15 @@ async function executeAdminClientUpdate(
     };
     let updatedClient: typeof existingClient | null;
     try {
-      updatedClient = hasClientUpdates
+      updatedClient = hasUpdates
         ? await authCtx.repositories.client.update(
             clientId,
-            {
-              client_name,
-              description: descriptionValidation.value,
-              redirect_uris: redirectUrisValidation.value,
-              grant_types: grantTypesValidation.value,
-              response_types,
-              token_endpoint_auth_method: tokenEndpointAuthMethodValidation.value,
-              scope,
-              logo_uri,
-              client_uri,
-              policy_uri,
-              tos_uri,
-              is_trusted,
-              skip_consent,
-              allow_claims_without_scope,
-              claims_parameter_policy: claimsParameterPolicyValidation.value,
-              identity_mapping: identityMappingValidation.value,
-              attribute_release_consent: attributeReleaseConsentValidation.value,
-              asc_enabled: ascEnabledValidation.value ?? undefined,
-              asc_protected_request_required:
-                ascProtectedRequestRequiredValidation.value ?? undefined,
-              asc_sao_enabled: ascSaoEnabledValidation.value ?? undefined,
-              asc_transformed_claims_enabled:
-                ascTransformedClaimsEnabledValidation.value ?? undefined,
-              asc_allowed_transformed_claims: ascAllowedTransformedClaimsValidation.value,
-              allowed_redirect_origins: validatedAllowedOrigins,
-              require_pkce: requirePkceValidation.value,
-              minimum_ial: minimumIalValidation.value,
-              initiate_login_uri,
-              login_ui_url,
-              application_type: applicationTypeValidation.value,
-              trust_group: trustGroupValidation.value,
-              browser_public_client_mode: browserPublicClientModeValidation.value,
-              browser_refresh_token_policy: browserRefreshTokenPolicyValidation.value,
-              native_sso_enabled: nativeSsoEnabledValidation.value,
-              native_channel_allowed: nativeChannelAllowedValidation.value,
-              allowed_channels: allowedChannelsValidation.value,
-              device_secret_revoke_enabled: deviceSecretRevokeEnabledValidation.value,
-              device_secret_revoke_trust_groups: deviceSecretRevokeTrustGroupsValidation.value,
-              device_secret_introspection_enabled: deviceSecretIntrospectionEnabledValidation.value,
-              device_secret_introspection_trust_groups:
-                deviceSecretIntrospectionTrustGroupsValidation.value,
-              token_exchange_allowed,
-              allowed_subject_token_clients: allowedSubjectTokenClientsValidation.value,
-              allowed_token_exchange_resources: allowedTokenExchangeResourcesValidation.value,
-              delegation_mode,
-              client_credentials_allowed,
-              allowed_scopes: allowedScopesValidation.value,
-              requestable_scopes: requestableScopesValidation.value,
-              default_scope,
-              default_audience,
-              default_resource: defaultResourceValidation.value,
-              id_token_signed_response_alg: idTokenSigningAlgorithmValidation.value,
-              userinfo_signed_response_alg: userInfoSigningAlgorithmValidation.value,
-            },
+            updateInput,
             expectedUpdatedAt === undefined
               ? undefined
               : {
                   expectedUpdatedAt,
+                  webOriginRegistry: webOriginRegistryPayload,
                   ...(history
                     ? {
                         identityMappingHistoryReceipt: {
@@ -2996,7 +3262,7 @@ async function executeAdminClientUpdate(
       );
     }
 
-    if (hasClientUpdates && !updatedClient && expectedUpdatedAt !== undefined) {
+    if (hasUpdates && !updatedClient && expectedUpdatedAt !== undefined) {
       return c.json(
         {
           error: agentExpectedUpdatedAt !== undefined ? 'precondition_failed' : 'conflict',
@@ -3008,29 +3274,22 @@ async function executeAdminClientUpdate(
       );
     }
 
-    let webOriginRegistry =
-      webOriginRegistryPayload !== undefined
-        ? undefined
-        : await getWebOriginRegistry(c.env, tenantId, clientId, authCtx.coreAdapter);
-    if (webOriginRegistryPayload !== undefined) {
-      try {
-        webOriginRegistry = await replaceWebOriginRegistry(
-          authCtx.coreAdapter,
-          tenantId,
-          clientId,
-          webOriginRegistryPayload
-        );
-        await invalidateWebOriginRegistryCache(c.env, tenantId, clientId);
-      } catch (error) {
-        return c.json(
-          {
-            error: 'invalid_request',
-            error_description:
-              error instanceof Error ? error.message : 'Invalid web_origin_registry',
-          },
-          400
-        );
-      }
+    const webOriginRegistry = await getWebOriginRegistry(
+      c.env,
+      tenantId,
+      clientId,
+      authCtx.coreAdapter,
+      { bypassCache: true }
+    );
+    if (hasRegistryUpdate) await invalidateWebOriginRegistryCache(c.env, tenantId, clientId);
+    if (updatedClient && existingClient.enabled !== updatedClient.enabled) {
+      const action = updatedClient.enabled ? 'client.enabled' : 'client.disabled';
+      await recordAdminOperationAudit(c, {
+        action: action,
+        resourceType: 'client',
+        resourceId: clientId,
+        metadata: {},
+      });
     }
 
     const log = getLogger(c).module('ADMIN-CLIENT');
@@ -3059,29 +3318,23 @@ async function executeAdminClientUpdate(
       minimumIalValidation.value !== undefined
         ? { minimum_ial: updatedClient?.minimum_ial ?? null }
         : {};
-    await createAuditLogFromContext(c, 'client.updated', 'client', clientId, {
-      client_name: updatedClient?.client_name,
-      ...minimumIalChange,
-      ...(internal.restoreAudit
-        ? {
-            restored_from: internal.restoreAudit.restoredFrom,
-            ...(internal.restoreAudit.reason
-              ? { restore_reason: internal.restoreAudit.reason }
-              : {}),
-          }
-        : {}),
-    });
-    scheduleAdminAuditLog(c, 'client.updated', clientId, 'success', {
-      client_name: updatedClient?.client_name,
-      ...minimumIalChange,
-      ...(internal.restoreAudit
-        ? {
-            restored_from: internal.restoreAudit.restoredFrom,
-            ...(internal.restoreAudit.reason
-              ? { restore_reason: internal.restoreAudit.reason }
-              : {}),
-          }
-        : {}),
+    await recordAdminOperationAudit(c, {
+      action: 'client.updated',
+      resourceType: 'client',
+      resourceId: clientId,
+      metadata: {
+        client_name: updatedClient?.client_name,
+        ...minimumIalChange,
+        ...(Object.keys(advanced).length ? { advanced_fields: Object.keys(advanced) } : {}),
+        ...(internal.restoreAudit
+          ? {
+              restored_from: internal.restoreAudit.restoredFrom,
+              ...(internal.restoreAudit.reason
+                ? { restore_reason: internal.restoreAudit.reason }
+                : {}),
+            }
+          : {}),
+      },
     });
 
     // Only an update that touches token exchange is told what the tenant's ceilings mean for it.
@@ -3097,6 +3350,14 @@ async function executeAdminClientUpdate(
         ...(tokenExchangeWarnings.length > 0 && { warnings: tokenExchangeWarnings }),
         client: {
           ...clientWithoutHash,
+          enable_blockers: clientEnableBlockers(updatedClient),
+          system_managed: isSystemManagedClient(updatedClient),
+          updated_at: toMilliseconds(updatedClient.updated_at),
+          jwks: readPublicClientJwks(updatedClient.jwks),
+          post_logout_redirect_uris: parseClientStringArray(
+            updatedClient.post_logout_redirect_uris,
+            []
+          ),
           redirect_uris: parseClientStringArray(updatedClient.redirect_uris, []),
           grant_types: parseClientStringArray(updatedClient.grant_types, ['authorization_code']),
           response_types: parseClientStringArray(updatedClient.response_types, ['code']),
@@ -3122,8 +3383,11 @@ async function executeAdminClientUpdate(
             updatedClient.claims_parameter_policy
           ),
           identity_mapping: parseIdentityMappingSelectorField(updatedClient.identity_mapping),
-          attribute_release_consent: parseAttributeReleaseConsentPolicyField(
-            updatedClient.attribute_release_consent
+          webauthn_related_origins: readWebAuthnRelatedOrigins(
+            updatedClient?.webauthn_related_origins
+          ),
+          information_release_consent: readInformationReleaseConsentSetting(
+            updatedClient.information_release_consent
           ),
           asc_allowed_transformed_claims: updatedClient.asc_allowed_transformed_claims
             ? parseClientStringArray(updatedClient.asc_allowed_transformed_claims, [])
@@ -3160,6 +3424,16 @@ export async function adminClientDeleteHandler(c: Context<{ Bindings: Env }>) {
   try {
     const clientId = c.req.param('id')!;
     const tenantId = getTenantIdFromContext(c);
+    const authCtx = createAuthContextFromHono(c, tenantId);
+    if (!(await authCtx.repositories.client.exists(clientId)))
+      return c.json({ error: 'not_found' }, 404);
+    const refused = await requireClientTrustStepUp(c, {
+      tenantId,
+      targetIds: [clientId],
+      level: 'L1',
+      params: { action: 'client.delete' },
+    });
+    if (refused) return refused;
     const deleted = await deleteClientAndOwnedPolicy(c, tenantId, clientId);
 
     if (!deleted) {
@@ -3197,8 +3471,12 @@ export async function adminClientDeleteHandler(c: Context<{ Bindings: Env }>) {
       );
     });
 
-    await createAuditLogFromContext(c, 'client.deleted', 'client', clientId, {});
-    scheduleAdminAuditLog(c, 'client.deleted', clientId, 'success');
+    await recordAdminOperationAudit(c, {
+      action: 'client.deleted',
+      resourceType: 'client',
+      resourceId: clientId,
+      metadata: {},
+    });
 
     return c.json({
       success: true,
@@ -3221,7 +3499,12 @@ export async function adminClientsBulkDeleteHandler(c: Context<{ Bindings: Env }
     const body = await c.req.json<{ client_ids: string[] }>();
     const { client_ids } = body;
 
-    if (!client_ids || !Array.isArray(client_ids) || client_ids.length === 0) {
+    if (
+      !client_ids ||
+      !Array.isArray(client_ids) ||
+      client_ids.length === 0 ||
+      client_ids.some((id) => typeof id !== 'string' || !id.trim())
+    ) {
       return c.json(
         {
           error: 'invalid_request',
@@ -3242,6 +3525,13 @@ export async function adminClientsBulkDeleteHandler(c: Context<{ Bindings: Env }
     }
 
     const tenantId = getTenantIdFromContext(c);
+    const refused = await requireClientTrustStepUp(c, {
+      tenantId,
+      targetIds: client_ids,
+      level: 'L1',
+      params: { action: 'client.bulk_delete' },
+    });
+    if (refused) return refused;
     const log = getLogger(c).module('ADMIN-CLIENT');
     const successfullyDeletedIds: string[] = [];
     const failedIds: string[] = [];
@@ -3320,19 +3610,78 @@ export async function adminClientRegenerateSecretHandler(c: Context<{ Bindings: 
       }>()
       .catch(() => ({ revoke_existing_tokens: undefined, grace_period_hours: undefined }));
 
+    if (
+      body.revoke_existing_tokens !== undefined &&
+      typeof body.revoke_existing_tokens !== 'boolean'
+    )
+      return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_INVALID_VALUE, {
+        variables: { field: 'revoke_existing_tokens', reason: 'Must be boolean' },
+      });
     const gracePeriodHours = body.grace_period_hours;
-    if (gracePeriodHours !== undefined && (gracePeriodHours < 1 || gracePeriodHours > 168)) {
+    if (
+      gracePeriodHours !== undefined &&
+      (!Number.isInteger(gracePeriodHours) || gracePeriodHours < 1 || gracePeriodHours > 168)
+    ) {
       return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_INVALID_VALUE, {
         variables: { field: 'grace_period_hours', reason: 'Must be between 1 and 168 hours' },
       });
     }
 
     const adapter = createAuthContextFromHono(c, tenantId).coreAdapter;
-    const client = await getClient(c.env, tenantId, clientId, adapter);
+    const client = await createAuthContextFromHono(c, tenantId).repositories.client.findByClientId(
+      clientId
+    );
 
     if (!client || client.tenant_id !== tenantId) {
       return createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND);
     }
+
+    if (requiresClientConfigurationValidation(client.enabled, 'L2')) {
+      const missing = clientEnableBlockers({ ...client, client_secret_hash: 'replacement' });
+      if (missing.length)
+        return c.json({ error: 'client_configuration_required_to_enable', missing }, 400);
+      const keyError = await storedClientKeySettingsProblem(
+        client,
+        client.token_endpoint_auth_method,
+        true,
+        true
+      );
+      if (keyError) return c.json({ error: 'invalid_request', error_description: keyError }, 400);
+    }
+
+    const refused = await requireAdminStepUp(
+      c as unknown as Parameters<typeof requireAdminStepUp>[0],
+      {
+        operation: 'client.secret.rotate',
+        ...(client.enabled ? { alsoCovers: ['client.trust.activate' as const] } : {}),
+        resourceVersion: client.updated_at,
+        targetTenantId: tenantId,
+        targetIds: [clientId],
+        params: {
+          action: 'client.secret.rotate',
+          enabled: client.enabled,
+          expected_updated_at: client.updated_at,
+          revoke_existing_tokens: body.revoke_existing_tokens === true,
+          grace_period_hours: gracePeriodHours ?? null,
+          ...(client.enabled
+            ? {
+                effective_trust_sha256: await clientTrustDigest({
+                  ...clientTrustSettings(client),
+                  web_origin_registry: await getWebOriginRegistry(
+                    c.env,
+                    tenantId,
+                    clientId,
+                    adapter,
+                    { bypassCache: true }
+                  ),
+                  trust_policy: await clientTrustPolicy(adapter, tenantId, clientId),
+                }),
+              }
+            : {}),
+        },
+      }
+    );
+    if (refused) return refused;
 
     const randomBytes = new Uint8Array(32);
     crypto.getRandomValues(randomBytes);
@@ -3350,22 +3699,42 @@ export async function adminClientRegenerateSecretHandler(c: Context<{ Bindings: 
       });
     }
 
-    await adapter.execute(
-      `UPDATE oauth_clients SET
-        client_secret_hash = ?,
-        updated_at = ?
-       WHERE tenant_id = ? AND client_id = ?`,
-      [newSecretHash, nowTs, tenantId, clientId]
-    );
-
+    const rotation = {
+      sql: 'UPDATE oauth_clients SET client_secret_hash = ?, updated_at = ? WHERE tenant_id = ? AND client_id = ? AND updated_at = ?',
+      params: [
+        newSecretHash,
+        Math.max(Date.now(), client.updated_at + 1),
+        tenantId,
+        clientId,
+        client.updated_at,
+      ],
+    };
     let revokedTokens = 0;
+    let rotated: { rowsAffected: number };
     if (body.revoke_existing_tokens) {
-      const tokenResult = await adapter.execute(
-        'UPDATE refresh_tokens SET revoked = 1, revoked_at = ? WHERE tenant_id = ? AND client_id = ? AND revoked = 0',
-        [nowTs, tenantId, clientId]
-      );
-      revokedTokens = tokenResult.rowsAffected;
-    }
+      const guard = [tenantId, clientId, client.updated_at];
+      const statements = [
+        ...(adapter.getType() === 'postgres'
+          ? [
+              {
+                sql: 'SELECT 1 FROM oauth_clients WHERE tenant_id = ? AND client_id = ? AND updated_at = ? FOR UPDATE',
+                params: guard,
+              },
+            ]
+          : []),
+        {
+          sql: `UPDATE refresh_tokens SET revoked = 1, revoked_at = ? WHERE tenant_id = ? AND client_id = ? AND revoked = 0
+          AND EXISTS (SELECT 1 FROM oauth_clients WHERE tenant_id = ? AND client_id = ? AND updated_at = ?)`,
+          params: [nowTs, tenantId, clientId, ...guard],
+        },
+        rotation,
+      ];
+      const results = await adapter.batch(statements);
+      rotated = results[results.length - 1];
+      revokedTokens = results[results.length - 2].rowsAffected;
+    } else rotated = await adapter.execute(rotation.sql, rotation.params);
+    if (!rotated.rowsAffected)
+      return c.json({ error: 'conflict', reason: 'version_conflict' }, 409);
 
     try {
       await c.env.CLIENTS_CACHE.delete(buildKVKey('client', clientId, tenantId));
@@ -3376,13 +3745,14 @@ export async function adminClientRegenerateSecretHandler(c: Context<{ Bindings: 
       });
     }
 
-    await createAuditLogFromContext(c, 'client.secret_regenerate', 'client', clientId, {
-      grace_period_hours: gracePeriodHours,
-      revoked_tokens: revokedTokens,
-    });
-    scheduleAdminAuditLog(c, 'client.secret_regenerated', clientId, 'success', {
-      grace_period_hours: gracePeriodHours,
-      revoked_tokens: revokedTokens,
+    await recordAdminOperationAudit(c, {
+      action: 'client.secret_regenerated',
+      resourceType: 'client',
+      resourceId: clientId,
+      metadata: {
+        grace_period_hours: gracePeriodHours,
+        revoked_tokens: revokedTokens,
+      },
     });
 
     log.info('Client secret regenerated', {
@@ -3403,5 +3773,15 @@ export async function adminClientRegenerateSecretHandler(c: Context<{ Bindings: 
   } catch (error) {
     logSanitizedError('Admin client regenerate secret error', error);
     return createErrorResponse(c, AR_ERROR_CODES.INTERNAL_ERROR);
+  }
+}
+
+/** Reads remain defensive for historical records; mutations reject rather than redact keys. */
+function readPublicClientJwks(value: string | null): Record<string, unknown> | null {
+  if (!value) return null;
+  try {
+    return publicJwkSet(JSON.parse(value)) ?? null;
+  } catch {
+    return null;
   }
 }

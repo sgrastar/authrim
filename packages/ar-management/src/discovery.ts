@@ -3,6 +3,8 @@ import { legacyUrlString, z } from './zod';
 import type { Env, LoginEntrySettings } from '@authrim/ar-lib-core';
 import {
   LOGIN_ENTRY_DEFAULTS,
+  LOGIN_ENTRY_SETTINGS_META,
+  readSettingEnvValue,
   LOGIN_UI_DEFAULTS,
   TENANT_DISCOVERY_UI_DEFAULTS,
   createLookupAliasIndex,
@@ -19,7 +21,12 @@ import {
   type LookupAliasKind,
   type ResolvedLookupAlias,
 } from '@authrim/ar-lib-core';
-import { getLogger, getTenantSettingsDocument } from '@authrim/ar-lib-core';
+import {
+  createLogger,
+  getLogger,
+  getTenantSettingsDocument,
+  isUnservableRouteError,
+} from '@authrim/ar-lib-core';
 import { invitationHasUsesLeft } from '@authrim/ar-lib-core/services/invitation-auth-core';
 import { SignJWT, jwtVerify } from 'jose';
 import { getSingleTenantId, isSingleTenantMode } from './single-tenant-guard';
@@ -356,7 +363,7 @@ async function mapDiscoveryTenantsBounded<T, R>(
     Array.from({ length: Math.min(DISCOVERY_TENANT_READ_CONCURRENCY, values.length) }, async () => {
       while (cursor < values.length) {
         const index = cursor++;
-        results[index] = await operation(values[index]!);
+        results[index] = await operation(values[index]);
       }
     })
   );
@@ -384,7 +391,7 @@ function assertDynamicAliasRouteNotAhead(
 type DiscoveryMethod = DiscoveryConfigResponse['config']['discovery_methods'][number];
 type DiscoveryUIConfig = DiscoveryConfigResponse['ui'];
 
-const DISCOVERY_UI_THEME_OPTIONS = ['light', 'dark'] as const;
+const DISCOVERY_UI_THEME_OPTIONS = ['light', 'dark', 'auto'] as const;
 
 async function readSettingsRecord(
   kv: KVNamespace | undefined,
@@ -401,22 +408,55 @@ async function readSettingsRecord(
   }
 }
 
-function normalizeDiscoveryMethods(raw: string | undefined): DiscoveryMethod[] {
-  if (!raw) return ['email_exact', 'tenant_code', 'tenant_slug'];
-
-  try {
-    const parsed = JSON.parse(raw) as unknown;
-    if (!Array.isArray(parsed)) {
-      return ['email_exact', 'tenant_code', 'tenant_slug'];
+/**
+ * The methods a stored `login-entry.discovery_methods` names; the catalog's default when it is
+ * unset or not a JSON list (the same list the Settings API shows as the inherited value).
+ */
+export function normalizeDiscoveryMethods(raw: string | undefined): DiscoveryMethod[] {
+  const list = (value: string): DiscoveryMethod[] | null => {
+    try {
+      const parsed = JSON.parse(value) as unknown;
+      if (!Array.isArray(parsed)) return null;
+      return parsed.filter(
+        (entry): entry is DiscoveryMethod =>
+          typeof entry === 'string' && DISCOVERY_METHODS.includes(entry)
+      );
+    } catch {
+      return null;
     }
+  };
+  return (
+    (raw ? list(raw) : null) ?? list(LOGIN_ENTRY_DEFAULTS['login-entry.discovery_methods']) ?? []
+  );
+}
 
-    return parsed.filter(
-      (value): value is DiscoveryMethod =>
-        typeof value === 'string' && DISCOVERY_METHODS.includes(value)
-    );
-  } catch {
-    return ['email_exact', 'tenant_code', 'tenant_slug'];
+/**
+ * A login-entry setting not stored at the scope in use: the deployment's environment variable
+ * when it names one (and holds a valid value), else the code default.
+ */
+const warnedInvalidLoginEntryEnv = new Set<string>();
+
+function envLoginEntry<K extends keyof LoginEntrySettings>(
+  env: Env,
+  key: K
+): LoginEntrySettings[K] {
+  const meta = LOGIN_ENTRY_SETTINGS_META[key];
+  const fromEnv = readSettingEnvValue(env as unknown as Record<string, unknown>, meta);
+  const raw = meta.envKey ? (env as unknown as Record<string, unknown>)[meta.envKey] : undefined;
+  if (
+    fromEnv === undefined &&
+    meta.envKey &&
+    typeof raw === 'string' &&
+    raw.trim() !== '' &&
+    !warnedInvalidLoginEntryEnv.has(meta.envKey)
+  ) {
+    // An invalid value falls back to the default; the value itself is not logged.
+    warnedInvalidLoginEntryEnv.add(meta.envKey);
+    createLogger()
+      .module('DISCOVERY')
+      .warn(`${meta.envKey} holds an invalid value; using the default`);
   }
+  return (fromEnv ?? LOGIN_ENTRY_DEFAULTS[key]) as LoginEntrySettings[K];
 }
 
 async function getDiscoverySettings(
@@ -451,7 +491,7 @@ async function getDiscoverySettings(
     tenant_id: scope.type === 'tenant' ? scope.id : getDefaultTenantId(env),
     mode:
       (stored?.['login-entry.mode'] as LoginEntrySettings['login-entry.mode'] | undefined) ??
-      LOGIN_ENTRY_DEFAULTS['login-entry.mode'],
+      envLoginEntry(env, 'login-entry.mode'),
     discovery_methods: discoveryMethods,
     email_resolution_policy: emailResolutionPolicy,
     selection_policy:
@@ -466,16 +506,16 @@ async function getDiscoverySettings(
       LOGIN_ENTRY_DEFAULTS['login-entry.remember_last_tenant'],
     redirect_default_login_to_discovery:
       (stored?.['login-entry.redirect_default_login_to_discovery'] as boolean | undefined) ??
-      LOGIN_ENTRY_DEFAULTS['login-entry.redirect_default_login_to_discovery'],
+      envLoginEntry(env, 'login-entry.redirect_default_login_to_discovery'),
     require_common_discovery_before_login:
       (stored?.['login-entry.require_common_discovery_before_login'] as boolean | undefined) ??
-      LOGIN_ENTRY_DEFAULTS['login-entry.require_common_discovery_before_login'],
+      envLoginEntry(env, 'login-entry.require_common_discovery_before_login'),
     skip_discovery_if_only_one_tenant:
       (stored?.['login-entry.skip_discovery_if_only_one_tenant'] as boolean | undefined) ??
       LOGIN_ENTRY_DEFAULTS['login-entry.skip_discovery_if_only_one_tenant'],
     redirect_tenant_discover_to_common_entry:
       (stored?.['login-entry.redirect_tenant_discover_to_common_entry'] as boolean | undefined) ??
-      LOGIN_ENTRY_DEFAULTS['login-entry.redirect_tenant_discover_to_common_entry'],
+      envLoginEntry(env, 'login-entry.redirect_tenant_discover_to_common_entry'),
   };
 }
 
@@ -537,6 +577,9 @@ function normalizeAbsoluteUrl(value: string): string | null {
   try {
     const url = new URL(value);
     url.hash = '';
+    // The Login UI adds the visitor's language to the grant's address after it is signed
+    // (`withPreferredLanguage`), so the language never counts when the address is compared.
+    url.searchParams.delete('lang');
     return url.toString();
   } catch {
     return null;
@@ -666,46 +709,169 @@ function appendLoginHint(url: string, loginHint?: string): string {
   return nextUrl.toString();
 }
 
-async function getSingleActiveTenantCandidate(env: Env): Promise<DiscoveryCandidate | null> {
-  const tenants = (
-    await mapDiscoveryTenantsBounded(
-      await resolveDiscoveryAliasesFromLookup(
-        env,
-        'environment_tenant',
-        env.AUTHRIM_ENVIRONMENT_NAME ?? ''
-      ),
-      async (alias) => {
-        const store = await resolveTenantDefaultStore(env, alias.tenantId);
-        return queryActiveTenantFromStore(alias.tenantId, store.source);
-      }
-    )
-  ).filter((tenant): tenant is TenantLookupRow => tenant !== null);
+// De-duplication memory only: (tenant id, error code) -> when it was last logged. Warnings and errors have
+// separate memories so quarantine warnings can never crowd out errors; when a memory is full the
+// oldest entry is dropped, and a tenant that keeps failing is logged again after the interval.
+const loggedTenantProblems = { warn: new Map<string, number>(), error: new Map<string, number>() };
+const MAX_LOGGED_TENANT_PROBLEMS = 256;
+const TENANT_PROBLEM_LOG_INTERVAL_MS = 10 * 60 * 1000;
 
-  if (tenants.length !== 1) {
-    return null;
-  }
-
-  return buildCandidate(env, tenants[0], 'tenant_slug');
+function describeDiscoveryError(error: unknown): { name: string; code: string; message: string } {
+  const e = error as { name?: unknown; code?: unknown; message?: unknown } | null;
+  return {
+    name: typeof e?.name === 'string' ? e.name : 'Error',
+    code: typeof e?.code === 'string' ? e.code : 'unknown',
+    message: (typeof e?.message === 'string' ? e.message : String(error)).slice(0, 300),
+  };
 }
 
-async function getActiveTenantWayfCandidates(env: Env): Promise<DiscoveryCandidate[]> {
-  const tenants = (
-    await mapDiscoveryTenantsBounded(
-      await resolveDiscoveryAliasesFromLookup(
-        env,
-        'environment_tenant',
-        env.AUTHRIM_ENVIRONMENT_NAME ?? ''
-      ),
-      async (alias) => {
-        const store = await resolveTenantDefaultStore(env, alias.tenantId);
-        return queryActiveTenantFromStore(alias.tenantId, store.source);
-      }
-    )
-  )
-    .filter((tenant): tenant is TenantLookupRow => tenant !== null)
-    .sort((left, right) => left.name.localeCompare(right.name) || left.id.localeCompare(right.id));
+/** Logs a tenant's problem once per tenant, error and level (bounded); no secrets, the error code only. */
+function logTenantProblemOnce(
+  level: 'warn' | 'error',
+  tenantId: string,
+  text: string,
+  error: unknown
+): void {
+  const { name, code, message } = describeDiscoveryError(error);
+  // A new failure mode of an already-logged tenant is a new entry.
+  const key = `${tenantId}\0${code === 'unknown' ? message : code}`;
+  const memory = loggedTenantProblems[level];
+  const now = Date.now();
+  const last = memory.get(key);
+  if (last !== undefined && now - last < TENANT_PROBLEM_LOG_INTERVAL_MS) {
+    return;
+  }
+  memory.delete(key);
+  memory.set(key, now);
+  if (memory.size > MAX_LOGGED_TENANT_PROBLEMS) {
+    const oldest = memory.keys().next().value;
+    if (oldest !== undefined) memory.delete(oldest);
+  }
+  const log = createLogger().module('DISCOVERY');
+  const fields = { skippedTenantId: tenantId, errorName: name, errorCode: code };
+  if (level === 'error') log.error(text, fields);
+  else log.warn(text, fields);
+}
 
-  return mapDiscoveryTenantsBounded(tenants, (tenant) => buildCandidate(env, tenant, 'wayf'));
+/**
+ * Every active tenant of the environment, for the common entry. A tenant whose route is
+ * deliberately not servable (`quarantined_route`: being deleted or quarantined) is left out of
+ * the list (warn once) and does not fail the page, but it is "unknown", not "absent": it sets
+ * `unservable`, so the single-tenant shortcut is not offered. Any other failure (which may be
+ * tampering or a platform fault, see environment-tenant-directory) also leaves that tenant out,
+ * is logged as an error and marks the listing `incomplete`. Swallowing these per tenant is
+ * deliberate (keeping the common entry up is the point) and differs from
+ * `listEnvironmentTenantDefaultStores`, which fails the whole listing. The alias route is
+ * revalidated as on the other discovery paths. A failed resolution is never an active tenant.
+ */
+async function getActiveEnvironmentTenants(
+  env: Env
+): Promise<{ tenants: TenantLookupRow[]; incomplete: boolean; unservable: boolean }> {
+  const aliases = await resolveDiscoveryAliasesFromLookup(
+    env,
+    'environment_tenant',
+    env.AUTHRIM_ENVIRONMENT_NAME ?? ''
+  );
+  let incomplete = false;
+  let unservable = false;
+  const tenants = await mapDiscoveryTenantsBounded(aliases, async (alias) => {
+    try {
+      const store = await resolveTenantDefaultStore(env, alias.tenantId);
+      assertDynamicAliasRouteNotAhead(alias, store);
+      const tenant = await queryActiveTenantFromStore(alias.tenantId, store.source);
+      if (tenant && tenant.id !== alias.tenantId) {
+        throw new Error('tenant_alias_destination_revalidation_failed');
+      }
+      return tenant;
+    } catch (error) {
+      if (isUnservableRouteError(error)) {
+        unservable = true;
+        logTenantProblemOnce(
+          'warn',
+          alias.tenantId,
+          'Leaving a quarantined tenant out of the common entry',
+          error
+        );
+      } else {
+        incomplete = true;
+        logTenantProblemOnce(
+          'error',
+          alias.tenantId,
+          'A tenant could not be resolved for the common entry; it is left out',
+          error
+        );
+      }
+      return null;
+    }
+  });
+  return {
+    tenants: tenants.filter((tenant): tenant is TenantLookupRow => tenant !== null),
+    incomplete,
+    unservable,
+  };
+}
+
+/** The WAYF list of an environment listing, and whether building it dropped a tenant. */
+async function buildWayfCandidates(
+  env: Env,
+  listed: TenantLookupRow[]
+): Promise<{ candidates: DiscoveryCandidate[]; dropped: boolean }> {
+  const tenants = [...listed].sort(
+    (left, right) => left.name.localeCompare(right.name) || left.id.localeCompare(right.id)
+  );
+
+  const built = await mapDiscoveryTenantsBounded(tenants, async (tenant) => {
+    try {
+      return await buildCandidate(env, tenant, 'wayf');
+    } catch (error) {
+      // Its presentation cannot be read right now: left out of the list, not a failed page.
+      logTenantProblemOnce(
+        'error',
+        tenant.id,
+        'A tenant candidate could not be built for the common entry; it is left out',
+        error
+      );
+      return null;
+    }
+  });
+  const candidates = built.filter(
+    (candidate): candidate is DiscoveryCandidate => candidate !== null
+  );
+  return { candidates, dropped: candidates.length !== tenants.length };
+}
+
+/**
+ * The environment's tenants are read once per request: the single-tenant shortcut and the WAYF
+ * list come from the same reading, so they cannot disagree. The shortcut is offered only when
+ * every tenant could be read and built (nothing incomplete or dropped) and exactly one is active.
+ */
+async function getCommonEntryTenantCandidates(
+  env: Env,
+  want: { single: boolean; wayf: boolean }
+): Promise<{ single?: DiscoveryCandidate; wayf?: DiscoveryCandidate[] }> {
+  if (!want.single && !want.wayf) return {};
+  const listing = await getActiveEnvironmentTenants(env);
+  const wayf = want.wayf ? await buildWayfCandidates(env, listing.tenants) : undefined;
+  let single: DiscoveryCandidate | undefined;
+  if (
+    want.single &&
+    !listing.incomplete &&
+    !listing.unservable &&
+    !wayf?.dropped &&
+    listing.tenants.length === 1
+  ) {
+    try {
+      single = await buildCandidate(env, listing.tenants[0], 'tenant_slug');
+    } catch (error) {
+      logTenantProblemOnce(
+        'error',
+        listing.tenants[0].id,
+        'The only tenant could not be built for the common entry',
+        error
+      );
+    }
+  }
+  return { single, wayf: wayf?.candidates };
 }
 
 function readSettingString(record: Record<string, unknown> | null, key: string): string | null {
@@ -940,7 +1106,7 @@ function cacheTenantCandidatePresentation(
     if (entry.expiresAt <= now) tenantCandidatePresentationCache.delete(key);
   }
   while (tenantCandidatePresentationCache.size >= MAX_TENANT_CANDIDATE_PRESENTATION_CACHE_ENTRIES) {
-    const oldest = tenantCandidatePresentationCache.keys().next().value as string | undefined;
+    const oldest = tenantCandidatePresentationCache.keys().next().value;
     if (oldest === undefined) break;
     tenantCandidatePresentationCache.delete(oldest);
   }
@@ -953,7 +1119,7 @@ function cacheTenantCandidatePresentation(
 function tenantCandidatePresentationCacheKey(env: Env, tenantId: string): string {
   const scopeId = (value: unknown): string => {
     if (!value || (typeof value !== 'object' && typeof value !== 'function')) return '';
-    const scope = value as object;
+    const scope = value;
     let id = tenantCandidatePresentationScopeIds.get(scope);
     if (!id) {
       id = nextTenantCandidatePresentationScopeId;
@@ -1097,9 +1263,7 @@ async function resolveInvitationDiscovery(
 
   // Uses left, counting reservations that expired unapplied as returned (an abandoned sign-up
   // must not leave the link dead until another sign-up starts).
-  if (
-    !(await invitationHasUsesLeft(adapter, { ...invitation, role_id: null, org_id: null }, now))
-  ) {
+  if (!(await invitationHasUsesLeft(adapter, { ...invitation, role_id: null }, now))) {
     return null;
   }
 
@@ -1295,14 +1459,11 @@ export async function getDiscoveryConfigHandler(c: Context<{ Bindings: Env }>) {
     const config = await getDiscoverySettings(c.env, settingsScope);
     const singleTenantMode = isSingleTenantMode(c.env);
     const defaultCandidate = singleTenantMode ? await getSingleTenantCandidate(c.env) : undefined;
-    const singleActiveTenantCandidate =
-      !singleTenantMode && commonEntryHost && config.skip_discovery_if_only_one_tenant
-        ? await getSingleActiveTenantCandidate(c.env)
-        : undefined;
-    const wayfCandidates =
-      !singleTenantMode && config.discovery_methods.includes('wayf')
-        ? await getActiveTenantWayfCandidates(c.env)
-        : undefined;
+    const { single: singleActiveTenantCandidate, wayf: wayfCandidates } =
+      await getCommonEntryTenantCandidates(c.env, {
+        single: !singleTenantMode && commonEntryHost && config.skip_discovery_if_only_one_tenant,
+        wayf: !singleTenantMode && config.discovery_methods.includes('wayf'),
+      });
     const commonDiscoverUrl = await getCommonDiscoverUrl(c.env);
     const tenantId = settingsScope.type === 'tenant' ? settingsScope.id : getDefaultTenantId(c.env);
     const ui = await getDiscoveryUiConfig(
@@ -1322,7 +1483,12 @@ export async function getDiscoveryConfigHandler(c: Context<{ Bindings: Env }>) {
       default_candidate: defaultCandidate ?? undefined,
     } satisfies DiscoveryConfigResponse);
   } catch (error) {
-    log.error('Failed to load discovery config', { error: String(error) });
+    const cause = describeDiscoveryError(error);
+    log.error('Failed to load discovery config', {
+      errorName: cause.name,
+      errorCode: cause.code,
+      errorMessage: cause.message,
+    });
     return c.json({ error: 'server_error', message: 'Failed to load discovery config' }, 500);
   }
 }

@@ -143,17 +143,27 @@ export async function startTenantBackupSqliteCapture(
   input: TenantBackupSqliteCaptureInput
 ): Promise<void> {
   const prepared = await prepareTenantBackupSqliteCaptureStart(input);
-  await prepared(input.assertBoundary);
+  await input.assertBoundary();
+  await prepared.verifySchema();
+  await prepared.start(input.assertBoundary);
 }
 
 /**
  * Perform the expensive complete-plan verification before the short cross-store write hold.
- * The returned start rechecks a compact schema fingerprint under the hold, then relies on the
- * atomic start statement for exact capture-trigger and primary-key validation.
+ * The returned start does not read the schema: a boundary calls verifySchema before admission and
+ * again after release, so equal fingerprints around the hold rule out a lasting schema change. The
+ * atomic start statement still performs exact capture-trigger and primary-key validation.
  */
 export async function prepareTenantBackupSqliteCaptureStart(
   input: TenantBackupSqliteCaptureInput
-): Promise<(assertBoundary: () => Promise<void>) => Promise<void>> {
+): Promise<{
+  /** `deferOwnerCheck` leaves the post-write owner check to the caller, after the release. */
+  start: (
+    assertBoundary: () => Promise<void>,
+    options?: { deferOwnerCheck?: boolean }
+  ) => Promise<void>;
+  verifySchema: () => Promise<void>;
+}> {
   const { context, resources, source, resourceId, snapshotId } = input;
   const { lease, signal } = context;
   const expectedSchemaDigest = input.expectedBoundarySchemaDigest;
@@ -179,27 +189,36 @@ export async function prepareTenantBackupSqliteCaptureStart(
   );
   // Persist write-ahead ownership before the short cross-store hold. A failed admission keeps the
   // reservation for idempotent retry and cancellation cleanup, while the hold only performs the
-  // compact schema check and atomic source snapshot start.
+  // atomic source snapshot start.
   await resources.reserve(lease, resourceId, snapshotId);
   await resources.assertCaptureOwner(lease, resourceId, snapshotId);
-  return async (assertBoundary) => {
+  const verifySchema = async () => {
     signal.throwIfAborted();
-    await assertBoundary();
     if (
       (await readBackupSqliteBoundarySchemaDigest(source.database, signal)) !== preparedSchemaDigest
     )
       throw new Error('backup_schema_changed_during_boundary');
+  };
+  const start = async (
+    assertBoundary: () => Promise<void>,
+    options: { deferOwnerCheck?: boolean } = {}
+  ) => {
+    signal.throwIfAborted();
     await assertBoundary();
     // The durable reservation and live operation lease were verified immediately before the
     // cross-store hold. Avoid repeating that remote check before the atomic source write. The
     // post-write check remains mandatory so cancellation racing the write is retained for cleanup.
+    // A snapshot boundary may defer it until after its release and check every SQL owner at once:
+    // the check guards cleanup, not writer exclusion, so it need not run inside the hold.
     const result = await source.database.execute(statement.sql, statement.params);
     if (!result.success || result.rowsAffected !== 1)
       throw new Error('backup_snapshot_start_rejected');
     signal.throwIfAborted();
-    await resources.assertCaptureOwner(lease, resourceId, snapshotId);
+    if (options.deferOwnerCheck !== true)
+      await resources.assertCaptureOwner(lease, resourceId, snapshotId);
     await assertBoundary();
   };
+  return { start, verifySchema };
 }
 
 /** One persisted installation/start step; cross-store admission remains the coordinator's guard. */

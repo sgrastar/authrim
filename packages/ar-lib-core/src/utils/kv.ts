@@ -1,3 +1,4 @@
+import { readWebAuthnRelatedOrigins } from './webauthn-related-origins';
 /**
  * KV Storage Utilities
  *
@@ -15,19 +16,25 @@ import { ensureDatabaseAdapter, type DatabaseSource } from '../db';
 import { buildKVKey, buildDOInstanceName } from './tenant-context';
 import { resolveEffectiveSettings } from '../services/effective-settings';
 import { readClientMinimumIAL } from '../services/identity-assurance';
+import { readInformationReleaseConsentSetting } from '../services/information-release-consent';
 import { getRevocationStoreByJti } from './token-revocation-sharding';
 import type { DatabaseAdapter, PIIStatus } from '../db/adapter';
 import { createLogger } from './logger';
+import { KV_MIN_TTL_SECONDS } from './kv-ttl';
 import { createCompatibilityError } from './errors';
 import { readResponseTextWithLimit } from './url-security';
 import { CanonicalRuntimeUserStore } from '../repositories/identity';
+import { resolveWalletClient } from '../vc/wallet-allowlist-read';
 
 /** User cache lifetime unless USER_CACHE_TTL sets one (it includes PII). */
 const DEFAULT_USER_CACHE_TTL_SECONDS = 3600;
 /** Consent cache lifetime unless CONSENT_CACHE_TTL sets one (consent changes rarely). */
 const DEFAULT_CONSENT_CACHE_TTL_SECONDS = 86400;
 
-/** A cache lifetime from its environment variable (whole positive seconds), else the default. */
+/**
+ * A cache lifetime from its environment variable (whole positive seconds), else the default.
+ * One under KV's 60-second minimum turns the cache off rather than lengthening it.
+ */
 function cacheTtlSeconds(value: string | undefined, fallback: number): number {
   const parsed = value ? parseInt(value, 10) : NaN;
   return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : fallback;
@@ -346,8 +353,14 @@ export async function getCachedUser(
     return await getUserFromD1(tenantId, userId, sources);
   }
 
+  // The cache lifetime (TTL from USER_CACHE_TTL, else the default; shorter for PII). One under
+  // KV's 60-second minimum turns the cache off for reads too, so no entry outlives it.
+  const userCacheTTL = cacheTtlSeconds(env.USER_CACHE_TTL, DEFAULT_USER_CACHE_TTL_SECONDS);
+  const effectiveCacheTTL =
+    piiCacheMode === 'encrypted_short_ttl' ? getPiiCacheTtl(env, userCacheTTL) : userCacheTTL;
+
   // If USER_CACHE is not configured, fall back to D1 directly
-  if (!env.USER_CACHE) {
+  if (!env.USER_CACHE || effectiveCacheTTL < KV_MIN_TTL_SECONDS) {
     return await getUserFromD1(tenantId, userId, sources);
   }
 
@@ -378,9 +391,8 @@ export async function getCachedUser(
     return null;
   }
 
-  // Step 3: Populate USER_CACHE (TTL from USER_CACHE_TTL, else the default)
+  // Step 3: Populate USER_CACHE
   try {
-    const userCacheTTL = cacheTtlSeconds(env.USER_CACHE_TTL, DEFAULT_USER_CACHE_TTL_SECONDS);
     if (piiCacheMode === 'encrypted_short_ttl') {
       const encrypted = await encryptCachedUser(
         env,
@@ -392,12 +404,12 @@ export async function getCachedUser(
       );
       if (encrypted) {
         await env.USER_CACHE.put(cacheKey, JSON.stringify(encrypted), {
-          expirationTtl: getPiiCacheTtl(env, userCacheTTL),
+          expirationTtl: effectiveCacheTTL,
         });
       }
     } else {
       await env.USER_CACHE.put(cacheKey, JSON.stringify(user), {
-        expirationTtl: userCacheTTL,
+        expirationTtl: effectiveCacheTTL,
       });
     }
   } catch {
@@ -600,8 +612,12 @@ export async function getCachedConsent(
    */
   options: { refresh?: boolean } = {}
 ): Promise<CachedConsent | null> {
+  // TTL from CONSENT_CACHE_TTL, else the default. One under KV's 60-second minimum turns the
+  // cache off for reads too, so no entry outlives it.
+  const consentCacheTTL = cacheTtlSeconds(env.CONSENT_CACHE_TTL, DEFAULT_CONSENT_CACHE_TTL_SECONDS);
+
   // If CONSENT_CACHE is not configured, fall back to D1 directly
-  if (!env.CONSENT_CACHE) {
+  if (!env.CONSENT_CACHE || consentCacheTTL < KV_MIN_TTL_SECONDS) {
     return await getConsentFromDatabase(userId, clientId, tenantId, coreDbSource);
   }
 
@@ -636,12 +652,8 @@ export async function getCachedConsent(
     return null;
   }
 
-  // Step 3: Populate CONSENT_CACHE (TTL from CONSENT_CACHE_TTL, else the default)
+  // Step 3: Populate CONSENT_CACHE
   try {
-    const consentCacheTTL = cacheTtlSeconds(
-      env.CONSENT_CACHE_TTL,
-      DEFAULT_CONSENT_CACHE_TTL_SECONDS
-    );
     await env.CONSENT_CACHE.put(cacheKey, JSON.stringify(consent), {
       expirationTtl: consentCacheTTL,
     });
@@ -951,12 +963,14 @@ export async function getClient(
   env: Env,
   tenantId: string,
   clientId: string,
-  coreDbSource: DatabaseSource
+  coreDbSource: DatabaseSource,
+  options: { includeDisabled?: boolean; storedOnly?: boolean } = {}
 ): Promise<ClientMetadata | null> {
   // Client metadata is a security boundary for redirect URIs, secrets, and
   // revocation. Always read it from D1 so admin changes take effect immediately.
   const coreAdapter: DatabaseAdapter = ensureDatabaseAdapter(coreDbSource, 'client-cache');
   const result = await coreAdapter.queryOne<{
+    enabled: number;
     client_id: string;
     client_secret_hash: string | null;
     client_name: string | null;
@@ -986,7 +1000,8 @@ export async function getClient(
     allow_claims_without_scope: number | null;
     claims_parameter_policy: string | null;
     identity_mapping: string | null;
-    attribute_release_consent: string | null;
+    information_release_consent: string | null;
+    webauthn_related_origins?: string | null;
     asc_enabled: number | null;
     asc_protected_request_required: number | null;
     asc_sao_enabled: number | null;
@@ -1054,12 +1069,21 @@ export async function getClient(
   }>('SELECT * FROM oauth_clients WHERE tenant_id = ? AND client_id = ?', [tenantId, clientId]);
 
   if (!result) {
+    // A wallet type on the tenant's allowlist is a client that is never stored (design D, S2).
+    // The read side of the allowlist is a module of its own so this import can be static: a dynamic
+    // import here made the bundler wrap hundreds of modules in lazy initialisers, and workers that
+    // bundle zod then failed at start-up (Cloudflare 10021).
+    if (options.storedOnly || !(env.SETTINGS ?? env.AUTHRIM_CONFIG)) return null;
+    return resolveWalletClient(env, tenantId, clientId, options);
+  }
+  if (!options.includeDisabled && result.enabled === 0) {
     return null;
   }
 
   // Step 3: Convert D1 result to client metadata format
   // Note: ClientMetadata has many optional properties; we construct the subset stored in D1
   const clientData: ClientMetadata = {
+    enabled: result.enabled !== 0,
     client_id: result.client_id,
     client_secret_hash: result.client_secret_hash ?? undefined,
     client_name: result.client_name ?? undefined,
@@ -1127,9 +1151,10 @@ export async function getClient(
     claims_parameter_policy: result.claims_parameter_policy
       ? JSON.parse(result.claims_parameter_policy)
       : undefined,
+    webauthn_related_origins: readWebAuthnRelatedOrigins(result.webauthn_related_origins),
     identity_mapping: result.identity_mapping ? JSON.parse(result.identity_mapping) : undefined,
-    attribute_release_consent: result.attribute_release_consent
-      ? JSON.parse(result.attribute_release_consent)
+    information_release_consent: result.information_release_consent
+      ? readInformationReleaseConsentSetting(result.information_release_consent)
       : undefined,
     asc_enabled:
       result.asc_enabled === null || result.asc_enabled === undefined
@@ -1304,6 +1329,49 @@ export async function revokeToken(
   if (!response.ok) {
     const error = await readResponseTextWithLimit(response, TOKEN_REVOCATION_ERROR_BODY_MAX_BYTES);
     throw new Error(`Failed to revoke token: ${error}`);
+  }
+}
+
+/**
+ * The revocation state of a token's JWT ID, failing closed: `unavailable` when the revocation
+ * store is not bound, answers with an error, or cannot be reached (isTokenRevoked reads those as
+ * "not revoked"). For decisions that must not outlive a revocation (the Check API's self
+ * contract).
+ */
+export async function readTokenRevocationState(
+  env: Env,
+  jti: string,
+  tenantId: string
+): Promise<'revoked' | 'active' | 'unavailable'> {
+  if (!env.TOKEN_REVOCATION_STORE) return 'unavailable';
+  try {
+    const { stub, instanceName } = await getRevocationStoreByJti(env, jti, tenantId);
+    const response = await stub.fetch(`http://internal/check?jti=${encodeURIComponent(jti)}`, {
+      method: 'GET',
+    });
+    if (!response.ok) return 'unavailable';
+    const data = await response.json<{ revoked?: unknown }>();
+    if (data.revoked === true) return 'revoked';
+    if (data.revoked !== false) return 'unavailable';
+
+    const legacyInstanceName = buildDOInstanceName('token-revocation', tenantId);
+    if (legacyInstanceName !== instanceName) {
+      const legacyStub = env.TOKEN_REVOCATION_STORE.get(
+        env.TOKEN_REVOCATION_STORE.idFromName(legacyInstanceName)
+      );
+      const legacyResponse = await legacyStub.fetch(
+        `http://internal/check?jti=${encodeURIComponent(jti)}`,
+        { method: 'GET' }
+      );
+      if (!legacyResponse.ok) return 'unavailable';
+      const legacyData = await legacyResponse.json<{ revoked?: unknown }>();
+      if (legacyData.revoked === true) return 'revoked';
+      if (legacyData.revoked !== false) return 'unavailable';
+    }
+    return 'active';
+  } catch (error) {
+    log.error('Failed to read token revocation state', {}, error as Error);
+    return 'unavailable';
   }
 }
 

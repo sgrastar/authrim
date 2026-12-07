@@ -168,7 +168,7 @@ function emailAdditionOperationId(challengeId: string): string {
   return `account-email-addition:${challengeId.slice('identifier-replacement-'.length)}`;
 }
 
-export async function addVerifiedAccountEmail(
+export async function addAccountEmail(
   c: Context<{ Bindings: Env }>,
   input: {
     tenantId: string;
@@ -177,6 +177,7 @@ export async function addVerifiedAccountEmail(
     email: string;
     idempotencyKeySha256: string;
     preparedPublication?: AccountDirectoryPublication;
+    verified?: boolean;
   }
 ): Promise<string> {
   const accountData = getAccountDataContextFromHono(c);
@@ -231,14 +232,14 @@ export async function addVerifiedAccountEmail(
        id, tenant_id, subject_id, account_id, contact_type, purpose, normalized_hash,
        value_storage_ref, display_label, is_primary, verification_state, lifecycle_state,
        created_at, updated_at, deleted_at
-     ) VALUES (?, ?, ?, ?, 'email', 'primary', ?, ?, NULL, 1, 'verified', 'active', ?, ?, NULL)
+     ) VALUES (?, ?, ?, ?, 'email', 'primary', ?, ?, NULL, 1, ?, 'active', ?, ?, NULL)
      ON CONFLICT(id) DO UPDATE SET
        subject_id = excluded.subject_id,
        account_id = excluded.account_id,
        normalized_hash = excluded.normalized_hash,
        value_storage_ref = excluded.value_storage_ref,
        is_primary = 1,
-       verification_state = 'verified',
+       verification_state = excluded.verification_state,
        lifecycle_state = 'active',
        updated_at = excluded.updated_at,
        deleted_at = NULL
@@ -255,6 +256,7 @@ export async function addVerifiedAccountEmail(
         userId: input.accountId,
         field: 'email',
       }),
+      input.verified === false ? 'unverified' : 'verified',
       now,
       now,
     ]
@@ -273,7 +275,7 @@ export async function addVerifiedAccountEmail(
   if (
     contact?.account_id !== account.id ||
     contact.subject_id !== account.primary_subject_id ||
-    contact.verification_state !== 'verified' ||
+    contact.verification_state !== (input.verified === false ? 'unverified' : 'verified') ||
     contact.lifecycle_state !== 'active'
   ) {
     throw new Error('account_email_addition_contact_conflict');
@@ -294,6 +296,7 @@ export async function addVerifiedAccountEmail(
        lifecycle_state = 'active',
        updated_at = excluded.updated_at
      WHERE identity_sensitive_values.lifecycle_state <> 'active'
+        OR CAST(identity_sensitive_values.value_json AS TEXT) IN ('""', 'null')
         OR identity_sensitive_values.value_json = excluded.value_json`,
       params: [
         `sensitive-value:${input.accountId}:email`,
@@ -317,6 +320,13 @@ export async function addVerifiedAccountEmail(
     throw new Error('account_email_addition_authoritative_conflict');
   }
   return operationId;
+}
+
+export async function addVerifiedAccountEmail(
+  c: Context<{ Bindings: Env }>,
+  input: Omit<Parameters<typeof addAccountEmail>[1], 'verified'>
+): Promise<string> {
+  return addAccountEmail(c, { ...input, verified: true });
 }
 
 export async function startAccountIdentifierReplacementHandler(

@@ -18,15 +18,16 @@ import type {
 } from '@authrim/ar-lib-core/utils/settings-manager';
 import { adminFetch, API_BASE_URL } from './admin-request';
 import { errorFromResponse } from './api-error';
+import { stepUpHeaders, withStepUp } from './admin-step-up';
 
 export type { CategoryName, SettingSource, SettingsPatchRequest, SettingsPatchResult };
 
 /**
- * A category as read. `locked`: settings the scope above has fixed, which this scope may not
- * override (shown, but not offered for change).
- * TODO(api): the Settings API has no locks yet; only the in-memory API sends them.
+ * A category as read. `locked`: settings the platform has fixed. Read at a tenant or an app, they
+ * show the platform's value (a value stored here is ignored) and cannot be set there; read at the
+ * platform it is the list the platform edits.
  */
-export type SettingsGetResult = CoreSettingsGetResult & { locked?: string[] };
+export type SettingsGetResult = CoreSettingsGetResult;
 
 /** Where settings are read and written. */
 export type SettingsTarget =
@@ -90,13 +91,17 @@ export const httpSettings: SettingsClient = {
 		return (await response.json()) as SettingsGetResult;
 	},
 	async patch(target, category, request) {
-		const response = await adminFetch(`${API_BASE_URL}${settingsPath(target, category)}`, {
-			method: 'PATCH',
-			body: JSON.stringify(request),
-			includeJsonContentType: true,
-			tenantId: tenantOf(target)
+		// Some settings (retention, step-up policy) are protected by L1/L2 step-up.
+		return withStepUp(async (receipt) => {
+			const response = await adminFetch(`${API_BASE_URL}${settingsPath(target, category)}`, {
+				method: 'PATCH',
+				body: JSON.stringify(request),
+				headers: stepUpHeaders(receipt),
+				includeJsonContentType: true,
+				tenantId: tenantOf(target)
+			});
+			if (!response.ok) throw await errorFromResponse(response);
+			return (await response.json()) as SettingsPatchResult;
 		});
-		if (!response.ok) throw await errorFromResponse(response);
-		return (await response.json()) as SettingsPatchResult;
 	}
 };

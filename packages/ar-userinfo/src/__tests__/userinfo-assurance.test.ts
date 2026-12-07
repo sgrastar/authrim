@@ -13,13 +13,18 @@ const mockGetClientCached = vi.hoisted(() => vi.fn());
 const mockCanonicalFindByLegacyUserId = vi.hoisted(() => vi.fn());
 const mockResolveEffectiveSettings = vi.hoisted(() => vi.fn());
 const mockApplyOIDCIdentityMapping = vi.hoisted(() => vi.fn());
-const mockEnforceOIDCAttributeReleaseConsent = vi.hoisted(() => vi.fn());
 const mockCreatePIIContextFromHono = vi.hoisted(() => vi.fn());
 
+// No consent withdrawal is recorded (generation 0) unless a test says otherwise.
+const mockFindConsentRevocation = vi.hoisted(() =>
+  vi.fn().mockResolvedValue({ generation: 0, revokedAt: null })
+);
 vi.mock('@authrim/ar-lib-core', async () => {
   const actual = await vi.importActual('@authrim/ar-lib-core');
   return {
     ...actual,
+    findOAuthClientConsentRevocation: mockFindConsentRevocation,
+    createAccountAuthContextFromHono: () => ({ coreAdapter: {} }),
     introspectTokenFromContext: mockIntrospectTokenFromContext,
     getClientCached: mockGetClientCached,
     CanonicalRuntimeUserProjectionRepository: vi.fn().mockImplementation(function () {
@@ -28,7 +33,6 @@ vi.mock('@authrim/ar-lib-core', async () => {
     CanonicalSensitiveValueResolver: vi.fn(),
     resolveEffectiveSettings: mockResolveEffectiveSettings,
     applyOIDCIdentityMapping: mockApplyOIDCIdentityMapping,
-    enforceOIDCAttributeReleaseConsent: mockEnforceOIDCAttributeReleaseConsent,
     resolveAccountDataContextFromHono: vi.fn().mockResolvedValue(undefined),
     createPIIContextFromHono: mockCreatePIIContextFromHono,
     isUserInfoEncryptionRequired: () => false,
@@ -120,6 +124,7 @@ describe('UserInfo identity assurance claims', () => {
   let evidenceReads: number;
   let settings: Record<string, unknown>;
   let assuranceSettingReads: number;
+  let approval: string[];
 
   beforeEach(() => {
     vi.clearAllMocks();
@@ -139,7 +144,7 @@ describe('UserInfo identity assurance claims', () => {
     mockApplyOIDCIdentityMapping.mockImplementation(async (input: { claims: unknown }) => ({
       claims: input.claims,
     }));
-    mockEnforceOIDCAttributeReleaseConsent.mockResolvedValue(undefined);
+    approval = ['*'];
     mockCreatePIIContextFromHono.mockReturnValue({
       coreAdapter: {
         query: vi.fn(async (sql: string) => {
@@ -157,6 +162,7 @@ describe('UserInfo identity assurance claims', () => {
     mockIntrospectTokenFromContext.mockResolvedValue({
       valid: true,
       claims: {
+        authrim_release: approval,
         sub: 'user-123',
         client_id: 'client-1',
         scope: token.scope,
@@ -219,44 +225,24 @@ describe('UserInfo identity assurance claims', () => {
   });
 
   describe('for an access token whose client no longer exists', () => {
-    it('does not release it, by scope or by claims parameter, and reads no evidence', async () => {
+    it.each([
+      ['by scope', { scope: 'openid eduperson_assurance' }],
+      [
+        'by claims parameter',
+        { scope: 'openid', claims: { userinfo: { eduperson_assurance: null } } },
+      ],
+      ['for a request that asks for nothing about assurance', { scope: 'openid profile' }],
+    ])('answers invalid_token and reads no evidence (%s)', async (_name, request) => {
       evidence = [evidenceRow('IAL2')];
       mockGetClientCached.mockResolvedValue(null);
 
-      const byScope = await userinfo({ scope: 'openid eduperson_assurance' });
-      expect(byScope.status).toBe(200);
-      expect(byScope.body).toEqual({ sub: 'user-123' });
-      expect(byScope.logger.warn).toHaveBeenCalled();
+      const { body, status } = await userinfo(request);
 
-      const byClaims = await userinfo({
-        scope: 'openid eduperson_assurance',
-        claims: { userinfo: { eduperson_assurance: null } },
-      });
-      expect(byClaims.body).not.toHaveProperty('eduperson_assurance');
+      // The app's identity mapping (a pairwise app's sub above all) cannot be applied, so the
+      // token is not answered with unmapped claims.
+      expect(status).toBe(401);
+      expect(body).toMatchObject({ error: 'invalid_token' });
       expect(evidenceReads).toBe(0);
-    });
-
-    it('says so in the log for a claims parameter request that has no assurance scope', async () => {
-      evidence = [evidenceRow('IAL2')];
-      mockGetClientCached.mockResolvedValue(null);
-
-      const { body, status, logger } = await userinfo({
-        scope: 'openid',
-        claims: { userinfo: { eduperson_assurance: null } },
-      });
-
-      expect(status).toBe(200);
-      expect(body).not.toHaveProperty('eduperson_assurance');
-      expect(logger.warn).toHaveBeenCalled();
-      expect(evidenceReads).toBe(0);
-    });
-
-    it('still answers the request that asks for nothing about assurance', async () => {
-      mockGetClientCached.mockResolvedValue(null);
-      const { body, status, logger } = await userinfo({ scope: 'openid profile' });
-      expect(status).toBe(200);
-      expect(body.given_name).toBe('Test');
-      expect(logger.warn).not.toHaveBeenCalled();
     });
   });
 
@@ -307,16 +293,25 @@ describe('UserInfo identity assurance claims', () => {
       expect(body).not.toHaveProperty('eduperson_assurance');
     });
 
-    it('holds them to the attribute release consent', async () => {
+    it('holds them to the information release approval the grant carries', async () => {
       evidence = [evidenceRow('IAL2')];
-      let consented: Record<string, unknown> = {};
-      mockEnforceOIDCAttributeReleaseConsent.mockImplementation(
-        async (input: { claims: Record<string, unknown> }) => {
-          consented = { ...input.claims };
+      let optionalOut: Set<string> | undefined;
+      mockApplyOIDCIdentityMapping.mockImplementation(
+        async (input: { claims: unknown; releaseOptionalOut?: Set<string> }) => {
+          optionalOut = input.releaseOptionalOut;
+          optionalOut?.add('eduperson_assurance');
+          return { claims: input.claims };
         }
       );
-      await userinfo({ scope: 'openid eduperson_assurance' });
-      expect(consented.eduperson_assurance).toEqual([IAL1_URI, IAL2_URI]);
+
+      approval = [];
+      const dropped = await userinfo({ scope: 'openid eduperson_assurance' });
+      expect(dropped.status).toBe(200);
+      expect(dropped.body).not.toHaveProperty('eduperson_assurance');
+
+      approval = ['eduperson_assurance'];
+      const released = await userinfo({ scope: 'openid eduperson_assurance' });
+      expect(released.body.eduperson_assurance).toEqual([IAL1_URI, IAL2_URI]);
     });
   });
 });

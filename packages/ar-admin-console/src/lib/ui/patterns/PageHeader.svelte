@@ -16,8 +16,17 @@
 		eyebrow?: Snippet;
 		/** What the page is, as badges at the top end of the title row (its kind, its status). */
 		badges?: Snippet;
+		/** A small action beside the title, such as editing its name. */
+		titleAction?: Snippet;
+		/** Replaces the visible title while it is edited; the page heading remains for navigation. */
+		titleEditor?: Snippet;
 		/** The title element, so a page that replaces what was on screen can move focus to it. */
 		titleElement?: HTMLHeadingElement | null;
+		/**
+		 * The page needs no drawn heading (its first block says what it is), but keeps one for
+		 * screen readers and for moving focus. Nothing else of the header is drawn.
+		 */
+		hidden?: boolean;
 	}
 
 	let {
@@ -27,26 +36,43 @@
 		actions,
 		eyebrow,
 		badges,
-		titleElement = $bindable(null)
+		titleAction,
+		titleEditor,
+		titleElement = $bindable(null),
+		hidden = false
 	}: Props = $props();
 </script>
 
-<header class="page-head">
-	{#if back}<div class="page-head__back">{@render back()}</div>{/if}
-	{#if eyebrow}<div class="page-head__eyebrow">{@render eyebrow()}</div>{/if}
-	<div class="page-head__row">
-		<div class="page-head__text">
-			<h1 bind:this={titleElement} tabindex="-1">{title}</h1>
-			{#if description}<p>{description}</p>{/if}
-		</div>
-		{#if badges || actions}
-			<div class="page-head__aside">
-				{#if badges}<div class="page-head__badges">{@render badges()}</div>{/if}
-				{#if actions}<div class="page-head__actions">{@render actions()}</div>{/if}
+{#if hidden}
+	<h1 class="sr-only" bind:this={titleElement} tabindex="-1">{title}</h1>
+{:else}
+	<header class="page-head">
+		{#if back}<div class="page-head__back">{@render back()}</div>{/if}
+		{#if eyebrow}<div class="page-head__eyebrow">{@render eyebrow()}</div>{/if}
+		<div class="page-head__row">
+			<div class="page-head__text">
+				{#if titleEditor}
+					<h1 class="sr-only" bind:this={titleElement} tabindex="-1">{title}</h1>
+					{@render titleEditor()}
+				{:else if titleAction}
+					<div class="page-head__title-inline">
+						<h1 bind:this={titleElement} tabindex="-1">{title}</h1>
+						{@render titleAction()}
+					</div>
+				{:else}
+					<h1 bind:this={titleElement} tabindex="-1">{title}</h1>
+				{/if}
+				{#if description}<p>{description}</p>{/if}
 			</div>
-		{/if}
-	</div>
-</header>
+			{#if badges || actions}
+				<div class="page-head__aside">
+					{#if badges}<div class="page-head__badges">{@render badges()}</div>{/if}
+					{#if actions}<div class="page-head__actions">{@render actions()}</div>{/if}
+				</div>
+			{/if}
+		</div>
+	</header>
+{/if}
 
 <style>
 	.page-head {
@@ -98,6 +124,13 @@
 	.page-head__text {
 		min-width: 0;
 		flex: 1 1 320px;
+	}
+
+	.page-head__title-inline {
+		display: flex;
+		align-items: center;
+		gap: 4px;
+		min-width: 0;
 	}
 
 	h1 {

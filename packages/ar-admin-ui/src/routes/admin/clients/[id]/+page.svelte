@@ -1,21 +1,22 @@
 <script lang="ts">
 	import { goto } from '$app/navigation';
-	import { page } from '$app/stores';
+	import { page } from '$app/state';
 	import { getLocale, LL } from '$i18n/i18n-svelte';
 	import {
 		adminClientsAPI,
-		type AttributeReleaseConsentPolicy,
+		type InformationReleaseAsk,
+		type InformationReleaseConsentSetting,
 		type ClaimReleasePolicy,
 		type ClaimsParameterPolicy,
 		type Client,
 		type ClientIdentityMappingFieldMappingSetSelector,
 		type ClientUsage,
 		type UpdateClientInput
-	} from '$lib/api/admin-clients';
+	} from '#lib/api/admin-clients.js';
 	import {
 		adminIdentityMappingAPI,
 		type IdentityMappingFieldMappingSetSummary
-	} from '$lib/api/admin-identity-mapping';
+	} from '#lib/api/admin-identity-mapping.js';
 	import {
 		buildClientDownstreamGrantFormFromClient,
 		createDefaultClientDownstreamGrantForm,
@@ -23,24 +24,24 @@
 		formatClientListForTextarea,
 		toClientDownstreamGrantUpdateInput,
 		type ClientDownstreamGrantForm
-	} from '$lib/admin/client-downstream-grant';
+	} from '#lib/admin/client-downstream-grant.js';
 	import {
 		adminSettingsAPI,
 		scopedSettingsAPI,
 		type CategorySettings,
 		SettingsConflictError
-	} from '$lib/api/admin-settings';
-	import { Modal, ToggleSwitch } from '$lib/components';
-	import ClientGuestSettings from '$lib/components/admin/ClientGuestSettings.svelte';
-	import AdminDetailHeader from '$lib/components/admin/AdminDetailHeader.svelte';
-	import ConsentPolicyTargetSettings from '$lib/components/admin/ConsentPolicyTargetSettings.svelte';
-	import FlowAssignmentSettings from '$lib/components/admin/FlowAssignmentSettings.svelte';
-	import AdminPageShell from '$lib/components/admin/AdminPageShell.svelte';
-	import AdminSection from '$lib/components/admin/AdminSection.svelte';
-	import AdminTabs, { type AdminTabItem } from '$lib/components/admin/AdminTabs.svelte';
+	} from '#lib/api/admin-settings.js';
+	import { Modal, ToggleSwitch } from '#lib/components/index.js';
+	import ClientGuestSettings from '#lib/components/admin/ClientGuestSettings.svelte';
+	import AdminDetailHeader from '#lib/components/admin/AdminDetailHeader.svelte';
+	import ConsentPolicyTargetSettings from '#lib/components/admin/ConsentPolicyTargetSettings.svelte';
+	import FlowAssignmentSettings from '#lib/components/admin/FlowAssignmentSettings.svelte';
+	import AdminPageShell from '#lib/components/admin/AdminPageShell.svelte';
+	import AdminSection from '#lib/components/admin/AdminSection.svelte';
+	import AdminTabs, { type AdminTabItem } from '#lib/components/admin/AdminTabs.svelte';
 	import { onMount } from 'svelte';
 
-	const clientId = $derived($page.params.id ?? '');
+	const clientId = $derived(page.params.id ?? '');
 
 	let client = $state<Client | null>(null);
 	let usage = $state<ClientUsage | null>(null);
@@ -359,31 +360,48 @@
 			: fieldMappingSetId;
 	}
 
-	function attributeReleaseConsentValue(policy?: AttributeReleaseConsentPolicy | null): string {
-		return policy?.enabled ? policy.mode : 'disabled';
+	const DEFAULT_INFORMATION_RELEASE_CONSENT: InformationReleaseConsentSetting = {
+		enabled: true,
+		ask: 'once',
+		show_values: true,
+		purpose_statement_id: null
+	};
+
+	function informationReleaseConsentValue(
+		setting?: InformationReleaseConsentSetting | null
+	): InformationReleaseConsentSetting {
+		return { ...DEFAULT_INFORMATION_RELEASE_CONSENT, ...(setting ?? {}) };
 	}
 
-	function setAttributeReleaseConsent(value: string) {
-		editForm.attribute_release_consent =
-			value === 'disabled'
-				? null
-				: {
-						enabled: true,
-						mode: value === 'every_time' || value === 'until_attributes_change' ? value : 'once'
-					};
+	function updateInformationReleaseConsent(patch: Partial<InformationReleaseConsentSetting>) {
+		editForm.information_release_consent = {
+			...informationReleaseConsentValue(editForm.information_release_consent),
+			...patch
+		};
 	}
 
-	function attributeReleaseConsentLabel(policy?: AttributeReleaseConsentPolicy | null): string {
-		switch (attributeReleaseConsentValue(policy)) {
-			case 'once':
-				return $LL.admin_client_detail_attribute_release_consent_once();
+	function informationReleaseAskLabel(ask: InformationReleaseAsk): string {
+		switch (ask) {
 			case 'every_time':
-				return $LL.admin_client_detail_attribute_release_consent_every_time();
-			case 'until_attributes_change':
-				return $LL.admin_client_detail_attribute_release_consent_until_attributes_change();
+				return $LL.admin_client_detail_information_release_consent_ask_every_time();
+			case 'when_items_change':
+				return $LL.admin_client_detail_information_release_consent_ask_when_items_change();
 			default:
-				return $LL.admin_client_detail_attribute_release_consent_disabled();
+				return $LL.admin_client_detail_information_release_consent_ask_once();
 		}
+	}
+
+	function informationReleaseConsentLabel(
+		setting?: InformationReleaseConsentSetting | null
+	): string {
+		const value = informationReleaseConsentValue(setting);
+		if (!value.enabled) return $LL.admin_client_detail_information_release_consent_off();
+		const parts = [informationReleaseAskLabel(value.ask)];
+		if (value.show_values) {
+			parts.push($LL.admin_client_detail_information_release_consent_show_values());
+		}
+		if (value.purpose_statement_id) parts.push(value.purpose_statement_id);
+		return parts.join(' / ');
 	}
 
 	/** The value of the Mapping Set select that stands for the opt-out { mode: 'none' }. */
@@ -485,6 +503,7 @@
 
 	function clientFormEquals(a: UpdateClientInput | null, b: UpdateClientInput | null): boolean {
 		if (!a || !b) return false;
+
 		return (
 			(a.client_name ?? '') === (b.client_name ?? '') &&
 			(a.description ?? '') === (b.description ?? '') &&
@@ -501,8 +520,8 @@
 			Boolean(a.allow_claims_without_scope) === Boolean(b.allow_claims_without_scope) &&
 			identityMappingSelectValue(a.identity_mapping) ===
 				identityMappingSelectValue(b.identity_mapping) &&
-			attributeReleaseConsentValue(a.attribute_release_consent) ===
-				attributeReleaseConsentValue(b.attribute_release_consent) &&
+			JSON.stringify(informationReleaseConsentValue(a.information_release_consent)) ===
+				JSON.stringify(informationReleaseConsentValue(b.information_release_consent)) &&
 			(a.asc_enabled ?? true) === (b.asc_enabled ?? true) &&
 			(a.asc_protected_request_required ?? true) === (b.asc_protected_request_required ?? true) &&
 			(a.asc_sao_enabled ?? true) === (b.asc_sao_enabled ?? true) &&
@@ -719,6 +738,7 @@
 			!initialDownstreamGrantEditForm
 		)
 			return false;
+
 		return (
 			!clientFormEquals(editForm, initialEditForm) ||
 			claimsParameterPolicyText !== initialClaimsParameterPolicyText ||
@@ -958,7 +978,9 @@
 								destinationNamespace: client.identity_mapping.destinationNamespace ?? 'oidc.claim'
 							}
 						: null,
-			attribute_release_consent: client.attribute_release_consent ?? null,
+			information_release_consent: informationReleaseConsentValue(
+				client.information_release_consent
+			),
 			asc_allowed_transformed_claims: getEffectiveAscAllowedTransformedClaims(client)
 		};
 		claimsParameterPolicyText = formatClaimsParameterPolicy(client.claims_parameter_policy);
@@ -1537,9 +1559,10 @@
 								readonly
 								class="input-readonly"
 							/>
-							<button class="btn btn-warning btn-sm" onclick={() => (showRegenerateModal = true)}>
-								{$LL.admin_client_detail_regenerateSecret()}
-							</button>
+
+							<button class="btn btn-warning btn-sm" onclick={() => (showRegenerateModal = true)}
+								>{$LL.admin_client_detail_regenerateSecret()}</button
+							>
 						</div>
 						<p class="form-hint">{$LL.admin_client_detail_client_secret_hint()}</p>
 					</div>
@@ -1948,9 +1971,10 @@
 								{$LL.admin_client_detail_delete_desc()}
 							</p>
 						</div>
-						<button class="btn btn-danger" onclick={() => (showDeleteModal = true)}>
-							{$LL.admin_client_detail_deleteClient()}
-						</button>
+
+						<button class="btn btn-danger" onclick={() => (showDeleteModal = true)}
+							>{$LL.admin_client_detail_deleteClient()}</button
+						>
 					</div>
 				</section>
 			{:else if activeTab === 'tokens'}
@@ -2452,7 +2476,8 @@
 									class="form-input textarea-input"
 									rows="5"
 									bind:value={downstreamGrantEditForm.allowed_subject_token_clients}
-									placeholder="svc-client-a&#10;svc-client-b"
+									placeholder="svc-client-a
+svc-client-b"
 								></textarea>
 								<p class="form-hint">
 									{$LL.admin_client_detail_subject_token_clients_hint()}
@@ -2478,7 +2503,8 @@
 									class="form-input textarea-input"
 									rows="5"
 									bind:value={downstreamGrantEditForm.allowed_token_exchange_resources}
-									placeholder="svc://op-userinfo/customer-profile&#10;svc://op-userinfo/customer-export"
+									placeholder="svc://op-userinfo/customer-profile
+svc://op-userinfo/customer-export"
 								></textarea>
 								<p class="form-hint">
 									{$LL.admin_client_detail_token_exchange_resources_hint()}
@@ -2726,36 +2752,82 @@
 
 						<div class="form-group">
 							<!-- svelte-ignore a11y_label_has_associated_control -->
-							<label class="form-label">{$LL.admin_client_detail_attribute_release_consent()}</label
+							<label class="form-label"
+								>{$LL.admin_client_detail_information_release_consent()}</label
 							>
 							{#if isEditing}
-								<select
-									class="form-select"
-									value={attributeReleaseConsentValue(editForm.attribute_release_consent)}
-									onchange={(event) => setAttributeReleaseConsent(event.currentTarget.value)}
-								>
-									<option value="disabled"
-										>{$LL.admin_client_detail_attribute_release_consent_disabled()}</option
+								{@const releaseConsent = informationReleaseConsentValue(
+									editForm.information_release_consent
+								)}
+								<label class="checkbox-list-item">
+									<input
+										type="checkbox"
+										checked={releaseConsent.enabled}
+										onchange={(event) =>
+											updateInformationReleaseConsent({ enabled: event.currentTarget.checked })}
+									/>
+									{$LL.admin_client_detail_information_release_consent_enabled()}
+								</label>
+								{#if releaseConsent.enabled}
+									<label class="form-label" for="information-release-ask"
+										>{$LL.admin_client_detail_information_release_consent_ask()}</label
 									>
-									<option value="once"
-										>{$LL.admin_client_detail_attribute_release_consent_once()}</option
+									<select
+										id="information-release-ask"
+										class="form-select"
+										value={releaseConsent.ask}
+										onchange={(event) =>
+											updateInformationReleaseConsent({
+												ask: event.currentTarget.value as InformationReleaseAsk
+											})}
 									>
-									<option value="every_time"
-										>{$LL.admin_client_detail_attribute_release_consent_every_time()}</option
+										<option value="once"
+											>{$LL.admin_client_detail_information_release_consent_ask_once()}</option
+										>
+										<option value="every_time"
+											>{$LL.admin_client_detail_information_release_consent_ask_every_time()}</option
+										>
+										<option value="when_items_change"
+											>{$LL.admin_client_detail_information_release_consent_ask_when_items_change()}</option
+										>
+									</select>
+									<label class="checkbox-list-item">
+										<input
+											type="checkbox"
+											checked={releaseConsent.show_values}
+											onchange={(event) =>
+												updateInformationReleaseConsent({
+													show_values: event.currentTarget.checked
+												})}
+										/>
+										{$LL.admin_client_detail_information_release_consent_show_values()}
+									</label>
+									<label class="form-label" for="information-release-purpose"
+										>{$LL.admin_client_detail_information_release_consent_purpose()}</label
 									>
-									<option value="until_attributes_change"
-										>{$LL.admin_client_detail_attribute_release_consent_until_attributes_change()}</option
-									>
-								</select>
+									<input
+										id="information-release-purpose"
+										type="text"
+										class="form-input"
+										value={releaseConsent.purpose_statement_id ?? ''}
+										oninput={(event) =>
+											updateInformationReleaseConsent({
+												purpose_statement_id: event.currentTarget.value.trim() || null
+											})}
+									/>
+									<p class="form-hint">
+										{$LL.admin_client_detail_information_release_consent_purpose_hint()}
+									</p>
+								{/if}
 								<p class="form-hint">
-									{$LL.admin_client_detail_attribute_release_consent_hint()}
+									{$LL.admin_client_detail_information_release_consent_hint()}
 								</p>
 							{:else}
 								<p class="display-text">
-									{attributeReleaseConsentLabel(client.attribute_release_consent)}
+									{informationReleaseConsentLabel(client.information_release_consent)}
 								</p>
 								<p class="form-hint">
-									{$LL.admin_client_detail_attribute_release_consent_display_hint()}
+									{$LL.admin_client_detail_information_release_consent_display_hint()}
 								</p>
 							{/if}
 						</div>
@@ -2792,7 +2864,8 @@
 									class="form-input textarea-input"
 									rows="6"
 									bind:value={claimsParameterPolicyText}
-									placeholder="email: claims_allowed&#10;birthdate: claims_allowed"
+									placeholder="email: claims_allowed
+birthdate: claims_allowed"
 								></textarea>
 								<p class="form-hint">
 									{$LL.admin_clients_new_claims_policy_hint()}
@@ -3749,9 +3822,10 @@
 				{$LL.admin_client_detail_done()}
 			</button>
 		{:else}
-			<button class="btn btn-secondary" onclick={() => (showRegenerateModal = false)}>
-				{$LL.admin_client_detail_cancel()}
-			</button>
+			<button class="btn btn-secondary" onclick={() => (showRegenerateModal = false)}
+				>{$LL.admin_client_detail_cancel()}</button
+			>
+
 			<button class="btn btn-warning" onclick={handleRegenerateSecret} disabled={regenerating}>
 				{regenerating
 					? $LL.admin_client_detail_regenerating()

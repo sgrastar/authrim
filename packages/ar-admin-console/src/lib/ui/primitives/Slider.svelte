@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { useChangeMark } from '../save/save-scope';
 	import { useBusy } from '../busy/busy';
-	import { i18n, t } from '$lib/i18n/i18n.svelte';
+	import { i18n, t } from '#lib/i18n/i18n.svelte.js';
 
 	/**
 	 * Numeric value on a range (native <input type="range">, so keyboard, touch and screen
@@ -25,6 +25,10 @@
 		/** Only allow tick values (overrides `step`). */
 		snapToTicks?: boolean;
 		showValue?: boolean;
+		/** One line: the track with its value after it, the label for screen readers only. */
+		compact?: boolean;
+		/** Label and track closer together, for a stack of sliders that belong together. */
+		dense?: boolean;
 		format?: 'number' | 'percent';
 		unit?: string;
 		hint?: string;
@@ -46,6 +50,8 @@
 		tickLabels = false,
 		snapToTicks = false,
 		showValue = true,
+		compact = false,
+		dense = false,
 		format = 'number',
 		unit,
 		hint,
@@ -111,9 +117,15 @@
 	}
 </script>
 
-<div class="slider" class:is-disabled={off} class:is-changed={isChanged}>
+<div
+	class="slider"
+	class:slider--compact={compact}
+	class:slider--dense={dense}
+	class:is-disabled={off}
+	class:is-changed={isChanged}
+>
 	<div class="slider__top">
-		<label class="slider__label" for="{uid}-input"
+		<label class="slider__label" class:sr-only={compact} for="{uid}-input"
 			>{label}{#if isChanged}<span class="sr-only"> ({t('common.changed')})</span>{/if}</label
 		>
 		{#if showValue}<output class="slider__value" for="{uid}-input">{display(value)}</output>{/if}
@@ -149,6 +161,40 @@
 		--thumb: 18px;
 		display: grid;
 		gap: 6px;
+	}
+
+	.slider--dense {
+		--thumb: 16px;
+		gap: 0;
+	}
+
+	.slider--dense .slider__value {
+		font-size: var(--fs-label);
+	}
+
+	/* One line: the value sits after the track (the label is for screen readers). */
+	.slider--compact {
+		--thumb: 14px;
+		display: flex;
+		align-items: center;
+		gap: 8px;
+	}
+
+	.slider--compact .slider__top {
+		order: 2;
+	}
+
+	.slider--compact .slider__value {
+		min-width: 3.2ch;
+		font-size: var(--fs-caption);
+		font-weight: var(--fw-medium);
+		text-align: end;
+	}
+
+	.slider--compact .slider__control {
+		flex: 1;
+		min-width: 0;
+		padding-bottom: 0;
 	}
 
 	.slider.is-disabled {
@@ -190,11 +236,10 @@
 	}
 
 	/* Changed, not saved yet: the thumb gets a ring in the change colour. */
-	.is-changed input::-webkit-slider-thumb {
+	:global(:root[data-change-highlight='on']) .is-changed input::-webkit-slider-thumb {
 		box-shadow: 0 0 0 4px var(--changed-ring);
 	}
-
-	.is-changed input::-moz-range-thumb {
+	:global(:root[data-change-highlight='on']) .is-changed input::-moz-range-thumb {
 		box-shadow: 0 0 0 4px var(--changed-ring);
 	}
 

@@ -19,7 +19,7 @@
  * setting the API adds cannot silently go missing from the console.
  */
 import { ALL_CATEGORY_META, type CategoryName } from '@authrim/ar-lib-core/types/settings/catalog';
-import type { MessageKey } from '$lib/i18n/i18n.svelte';
+import type { MessageKey } from '#lib/i18n/i18n.svelte.js';
 
 export type Depth = 'primary' | 'advanced' | 'search' | 'hidden';
 
@@ -39,6 +39,12 @@ export interface SettingsSection {
 	description?: MessageKey;
 	/** One line under the closed Advanced heading: what is inside. */
 	advanced?: MessageKey;
+	/**
+	 * Set for the whole deployment, whichever tenant is open: read and saved at the platform
+	 * scope, and shown only to admins who may see platform settings. For settings the API lets
+	 * only the platform set (`scopes: ['platform']`) that belong with a tenant page's own.
+	 */
+	level?: 'platform';
 	settings: readonly PlacedSetting[];
 }
 
@@ -70,66 +76,66 @@ export function categoryOf(key: string): CategoryName {
 
 /** Every category a page reads, in the order first used. */
 export function categoriesOf(page: SettingsPageDef): CategoryName[] {
-	const seen: CategoryName[] = [];
+	return [...new Set(partsOf(page).map((part) => part.category))];
+}
+
+/**
+ * One read and one save of a page: a category at the page's scope, or at the platform for a
+ * `level: 'platform'` section. A page that shows a category at both scopes has two parts of it,
+ * each with its own version.
+ */
+export interface SettingsPart {
+	/** The category's name at the page's scope; `platform/<category>` at the platform. */
+	id: string;
+	category: CategoryName;
+	platform: boolean;
+}
+
+/** The part a setting of a section is read from and saved to. */
+export function partIdOf(section: Pick<SettingsSection, 'level'>, key: string): string {
+	const category = categoryOf(key);
+	return section.level === 'platform' ? `platform/${category}` : category;
+}
+
+/** The part of a setting placed on a page (each setting has one place on a page). */
+export function partOfKey(page: SettingsPageDef, key: string): string {
+	const section = page.sections.find((candidate) =>
+		candidate.settings.some((setting) => setting.key === key)
+	);
+	if (!section) throw new Error(`Not on ${page.id}: ${key}`);
+	return partIdOf(section, key);
+}
+
+/** Every part a page reads, in the order first used. */
+export function partsOf(page: SettingsPageDef): SettingsPart[] {
+	const parts: SettingsPart[] = [];
 	for (const section of page.sections) {
 		for (const setting of section.settings) {
-			const category = categoryOf(setting.key);
-			if (!seen.includes(category)) seen.push(category);
+			const id = partIdOf(section, setting.key);
+			if (parts.some((part) => part.id === id)) continue;
+			parts.push({
+				id,
+				category: categoryOf(setting.key),
+				platform: section.level === 'platform'
+			});
 		}
 	}
-	return seen;
+	return parts;
 }
 
 // ---------------------------------------------------------------------------------------------
 // Pages
 
-/** Authentication → Staying signed in: how long a sign-in lasts, for people and for apps. */
-export const STAYING_SIGNED_IN: SettingsPageDef = {
-	id: 'staying-signed-in',
-	nav: 'authentication/staying-signed-in',
-	title: 'set.page.stayingSignedIn',
-	description: 'set.page.stayingSignedIn.desc',
+/**
+ * Authentication → Logout: how the tenant tells apps a person signed out (back-channel logout
+ * delivery). Each app's own logout addresses are the app's.
+ */
+export const LOGOUT: SettingsPageDef = {
+	id: 'logout',
+	nav: 'authentication/logout',
+	title: 'set.page.logout',
+	description: 'set.page.logout.desc',
 	sections: [
-		{
-			id: 'sign-in',
-			title: 'set.section.signIn',
-			description: 'set.section.signIn.desc',
-			advanced: 'set.section.signIn.advanced',
-			settings: [
-				{ key: 'session.default_ttl', depth: 'primary' },
-				{ key: 'session.refresh_default', depth: 'primary' },
-				{ key: 'oauth.sso_enabled', depth: 'primary' },
-				{ key: 'session.ttl.passkey', depth: 'advanced' },
-				{ key: 'session.ttl.email_code', depth: 'advanced' },
-				{ key: 'session.ttl.directory_password', depth: 'advanced' },
-				{ key: 'session.ttl.direct_auth', depth: 'advanced' },
-				{ key: 'session.ttl.did', depth: 'advanced' },
-				{ key: 'session.ttl.guest', depth: 'advanced' },
-				{ key: 'session.ttl.passkey_registration', depth: 'advanced' },
-				{ key: 'session.max_ttl', depth: 'advanced' }
-			]
-		},
-		{
-			id: 'app-tokens',
-			title: 'set.section.appTokens',
-			description: 'set.section.appTokens.desc',
-			advanced: 'set.section.appTokens.advanced',
-			settings: [
-				{ key: 'oauth.access_token_expiry', depth: 'primary' },
-				{ key: 'oauth.refresh_token_expiry', depth: 'primary' },
-				{ key: 'oauth.id_token_expiry', depth: 'advanced' },
-				{ key: 'oauth.refresh_token_rotation', depth: 'advanced' },
-				{ key: 'oauth.refresh_token_sliding_window_enabled', depth: 'advanced' },
-				{ key: 'oauth.refresh_token_absolute_expiry_enabled', depth: 'advanced' },
-				{
-					key: 'oauth.refresh_token_absolute_expiry',
-					depth: 'advanced',
-					when: { key: 'oauth.refresh_token_absolute_expiry_enabled', is: true }
-				},
-				{ key: 'oauth.offline_access_required', depth: 'advanced' },
-				{ key: 'oauth.refresh_id_token_reissue', depth: 'advanced' }
-			]
-		},
 		{
 			id: 'logout',
 			title: 'set.section.logout',
@@ -151,7 +157,7 @@ export const STAYING_SIGNED_IN: SettingsPageDef = {
 /** Settings → Signing keys: how the tenant signs ID tokens, and whether apps may choose. */
 export const SIGNING_KEYS: SettingsPageDef = {
 	id: 'signing-keys',
-	nav: 'settings/signing-keys',
+	nav: 'authentication/signing-keys',
 	title: 'set.page.signingKeys',
 	description: 'set.page.signingKeys.desc',
 	sections: [
@@ -168,16 +174,38 @@ export const SIGNING_KEYS: SettingsPageDef = {
 };
 
 /**
- * Applications → App defaults: what every app of the tenant must meet (the tenant's security
+ * Authentication → Tokens and protocols: the tokens apps get (their lifetimes), what every app
+ * of the tenant must meet (the tenant's security
  * floor: an app's own settings can add a requirement but not waive one) and the tenant-wide
  * protocol rules. More of the draft in `inventory.ts` moves here as it is built.
  */
-export const APP_DEFAULTS: SettingsPageDef = {
-	id: 'app-defaults',
-	nav: 'applications/defaults',
-	title: 'set.page.appDefaults',
-	description: 'set.page.appDefaults.desc',
+export const TOKENS: SettingsPageDef = {
+	id: 'tokens',
+	nav: 'authentication/tokens',
+	title: 'set.page.tokens',
+	description: 'set.page.tokens.desc',
 	sections: [
+		{
+			id: 'app-tokens',
+			title: 'set.section.appTokens',
+			description: 'set.section.appTokens.desc',
+			advanced: 'set.section.appTokens.advanced',
+			settings: [
+				{ key: 'oauth.access_token_expiry', depth: 'primary' },
+				{ key: 'oauth.refresh_token_expiry', depth: 'primary' },
+				{ key: 'oauth.id_token_expiry', depth: 'advanced' },
+				{ key: 'oauth.refresh_token_rotation', depth: 'advanced' },
+				{ key: 'oauth.refresh_token_sliding_window_enabled', depth: 'advanced' },
+				{ key: 'oauth.refresh_token_absolute_expiry_enabled', depth: 'advanced' },
+				{
+					key: 'oauth.refresh_token_absolute_expiry',
+					depth: 'advanced',
+					when: { key: 'oauth.refresh_token_absolute_expiry_enabled', is: true }
+				},
+				{ key: 'oauth.offline_access_required', depth: 'advanced' },
+				{ key: 'oauth.refresh_id_token_reissue', depth: 'advanced' }
+			]
+		},
 		{
 			id: 'authorization-requests',
 			title: 'set.section.authRequests',
@@ -256,8 +284,7 @@ export const APP_DEFAULTS: SettingsPageDef = {
 
 /**
  * Authentication → Attack protection: what keeps sign-in and sign-up from being abused. More of
- * the draft in `inventory.ts` (failed sign-ins, bot protection, API rate limits) moves here as it
- * is built.
+ * the draft in `inventory.ts` (bot protection, API rate limits) moves here as it is built.
  */
 export const PROTECTION: SettingsPageDef = {
 	id: 'protection',
@@ -265,6 +292,12 @@ export const PROTECTION: SettingsPageDef = {
 	title: 'set.page.protection',
 	description: 'set.page.protection.desc',
 	sections: [
+		{
+			id: 'failed-sign-ins',
+			title: 'set.section.failedSignIns',
+			description: 'set.section.failedSignIns.desc',
+			settings: [{ key: 'rate_limit.auth_max_failed_attempts', depth: 'primary' }]
+		},
 		{
 			id: 'email-sending',
 			title: 'set.section.emailSending',
@@ -338,10 +371,238 @@ export const ENTERPRISE_SAML: SettingsPageDef = {
 	]
 };
 
+/**
+ * Settings → Administrators: how admins sign in to this console. The tenant's own part (how long
+ * an admin stays signed in, which operations ask for more), and for platform admins the switches
+ * that hold for every tenant. The list of administrators is still in the previous Admin UI.
+ */
+export const TEAM: SettingsPageDef = {
+	id: 'team',
+	nav: 'settings/team',
+	title: 'set.page.team',
+	description: 'set.page.team.desc',
+	sections: [
+		{
+			id: 'admin-sign-in',
+			title: 'set.section.adminSignIn',
+			description: 'set.section.adminSignIn.desc',
+			settings: [
+				{ key: 'session.ttl.admin_passkey', depth: 'primary' },
+				{ key: 'security.admin_step_up_overrides', depth: 'primary' },
+				{ key: 'security.admin_second_factor_allowed_kinds', depth: 'primary' }
+			]
+		},
+		{
+			id: 'admin-sign-in-platform',
+			title: 'set.section.adminSignInPlatform',
+			description: 'set.section.adminSignInPlatform.desc',
+			level: 'platform',
+			settings: [
+				{ key: 'security.admin_sign_in_methods', depth: 'primary' },
+				{ key: 'security.admin_step_up_enforced', depth: 'primary' },
+				{ key: 'security.admin_keyring_dc_api', depth: 'primary' },
+				{ key: 'security.admin_last_resort_reenroll_window_seconds', depth: 'advanced' }
+			]
+		},
+		{
+			id: 'admin-invitations-platform',
+			title: 'set.section.adminInvitationsPlatform',
+			description: 'set.section.adminInvitationsPlatform.desc',
+			level: 'platform',
+			settings: [{ key: 'admin_invitations.code_handoff_enabled', depth: 'primary' }]
+		},
+		{
+			// Next to the invitation code handoff: both are about what a machine credential may do.
+			id: 'machine-access-platform',
+			title: 'set.section.machineAccessPlatform',
+			description: 'set.section.machineAccessPlatform.desc',
+			level: 'platform',
+			settings: [{ key: 'machine_access.all_scope_excluded_tenants', depth: 'primary' }]
+		}
+	]
+};
+
+/**
+ * Settings → General, platform part: the environment banner (a notice band at the top of the Login
+ * UI and this console, and an optional noindex for the Login UI). Set for the whole deployment, so
+ * the section is read and saved at the platform and shown only to platform admins; the page's own
+ * content (what the tenant is called, its addresses) is not a setting and is built apart. How the
+ * sign-in screens are entered lives on Platform → Tenants → Tenant discovery (`TENANT_DISCOVERY`).
+ */
+export const GENERAL: SettingsPageDef = {
+	id: 'general',
+	nav: 'settings/general',
+	title: 'set.page.general',
+	description: 'set.page.general.desc',
+	sections: [
+		{
+			id: 'environment-banner',
+			title: 'set.section.environmentBanner',
+			description: 'set.section.environmentBanner.desc',
+			level: 'platform',
+			settings: [
+				{ key: 'environment_banner.enabled', depth: 'primary' },
+				{ key: 'environment_banner.text', depth: 'primary' },
+				{ key: 'environment_banner.text_localizations', depth: 'primary' },
+				{ key: 'environment_banner.noindex', depth: 'primary' }
+			]
+		}
+	]
+};
+
+/**
+ * Settings → Authorization: what the end-user authorization engines take part in (ABAC rules,
+ * relationships), the Check API (the audience of an end-user's own token here; whether the API
+ * answers at all is the platform's), how long a dynamic group membership grants before it is
+ * checked again, and which RBAC claims go into ID and access tokens. The Check API keys are listed
+ * on the same page, from their own API.
+ */
+export const AUTHORIZATION: SettingsPageDef = {
+	id: 'authorization',
+	nav: 'access/authorization',
+	title: 'set.page.authorization',
+	description: 'set.page.authorization.desc',
+	sections: [
+		{
+			id: 'authz-engines',
+			title: 'set.section.authzEngines',
+			description: 'set.section.authzEngines.desc',
+			settings: [
+				{ key: 'feature.enable_abac', depth: 'primary' },
+				{ key: 'feature.enable_rebac', depth: 'primary' },
+				{ key: 'feature.enable_verified_attributes', depth: 'advanced' }
+			]
+		},
+		{
+			id: 'check-api',
+			title: 'set.section.checkApi',
+			description: 'set.section.checkApi.desc',
+			settings: [{ key: 'check.audience', depth: 'primary' }]
+		},
+		{
+			id: 'check-api-platform',
+			title: 'set.section.checkApiPlatform',
+			description: 'set.section.checkApiPlatform.desc',
+			level: 'platform',
+			settings: [{ key: 'feature.enable_check_api', depth: 'primary' }]
+		},
+		{
+			id: 'dynamic-groups',
+			title: 'set.section.dynamicGroups',
+			description: 'set.section.dynamicGroups.desc',
+			settings: [{ key: 'groups.dynamic_freshness_seconds', depth: 'primary' }]
+		},
+		{
+			id: 'rbac-claims',
+			title: 'set.section.rbacClaims',
+			description: 'set.section.rbacClaims.desc',
+			settings: [
+				{ key: 'tokens.rbac_id_token_claims', depth: 'primary' },
+				{ key: 'tokens.rbac_access_token_claims', depth: 'primary' },
+				// Only what the access token carries: the Check API always evaluates them.
+				{ key: 'feature.enable_id_level_permissions', depth: 'primary' }
+			]
+		}
+	]
+};
+
+/**
+ * Platform → Tenants → Tenant discovery: how the sign-in screens are entered (`login-entry.mode`
+ * and its two companions: whether a tenant's own address first asks the visitor to find the
+ * tenant), how a visitor on the common entry finds their tenant (which ways are offered, what
+ * happens with one or several matches), and what the shared tenant-finding page says and looks
+ * like. Platform settings; the page itself adds how a request is mapped to a tenant and a way to
+ * try a hostname, so the entry section follows that order card. The tenant-side override switches
+ * mean nothing at the platform and are hidden.
+ */
+export const TENANT_DISCOVERY: SettingsPageDef = {
+	id: 'tenant-discovery',
+	nav: 'plat-tenants/discovery',
+	title: 'nav.auth.discovery',
+	description: 'td.page.desc',
+	sections: [
+		{
+			id: 'login-entry-platform',
+			title: 'set.section.loginEntryPlatform',
+			description: 'set.section.loginEntryPlatform.desc',
+			level: 'platform',
+			settings: [
+				{ key: 'login-entry.mode', depth: 'primary' },
+				{ key: 'login-entry.require_common_discovery_before_login', depth: 'advanced' },
+				{ key: 'login-entry.redirect_tenant_discover_to_common_entry', depth: 'advanced' }
+			]
+		},
+		{
+			id: 'tenant-finding',
+			title: 'set.section.tenantFinding',
+			description: 'set.section.tenantFinding.desc',
+			advanced: 'set.section.tenantFinding.advanced',
+			level: 'platform',
+			settings: [
+				{ key: 'login-entry.discovery_methods', depth: 'primary' },
+				{ key: 'login-entry.selection_policy', depth: 'primary' },
+				{ key: 'login-entry.remember_last_tenant', depth: 'primary' },
+				{ key: 'login-entry.skip_discovery_if_only_one_tenant', depth: 'advanced' },
+				{ key: 'login-entry.email_resolution_policy', depth: 'advanced' },
+				{ key: 'login-entry.override_enabled', depth: 'hidden' }
+			]
+		},
+		{
+			id: 'discovery-screen',
+			title: 'set.section.discoveryScreen',
+			description: 'set.section.discoveryScreen.desc',
+			advanced: 'set.section.discoveryScreen.advanced',
+			level: 'platform',
+			settings: [
+				{ key: 'tenant-discovery-ui.inherit_from_login_ui', depth: 'primary' },
+				{ key: 'tenant-discovery-ui.brand_name', depth: 'primary' },
+				{ key: 'tenant-discovery-ui.logo_url', depth: 'primary' },
+				{ key: 'tenant-discovery-ui.theme', depth: 'primary' },
+				{ key: 'tenant-discovery-ui.title_text', depth: 'primary' },
+				{ key: 'tenant-discovery-ui.subtitle_text', depth: 'primary' },
+				{ key: 'tenant-discovery-ui.kicker_text', depth: 'advanced' },
+				{ key: 'tenant-discovery-ui.page_title', depth: 'advanced' },
+				{ key: 'tenant-discovery-ui.override_enabled', depth: 'hidden' }
+			]
+		}
+	]
+};
+
+/**
+ * Platform → Infrastructure → Storage topology: where the platform keeps its data. For now the
+ * log archive section only: how long log rows stay in D1, and how the admin log screens read the
+ * archive in R2. All three settings are the platform's (`log-storage`), read and saved at the
+ * platform scope.
+ */
+export const PLATFORM_STORAGE_TOPOLOGY: SettingsPageDef = {
+	id: 'platform-storage-topology',
+	nav: 'plat-infra/storage',
+	title: 'nav.pi.storage',
+	description: 'stor.page.desc',
+	sections: [
+		{
+			id: 'log-archive',
+			title: 'stor.logArchive.title',
+			description: 'stor.logArchive.desc',
+			level: 'platform',
+			settings: [
+				{ key: 'log-storage.archive_query_engine', depth: 'primary' },
+				{ key: 'log-storage.d1_retention_days', depth: 'primary' },
+				{ key: 'log-storage.archive_read_concurrency', depth: 'primary' }
+			]
+		}
+	]
+};
+
 export const SETTINGS_PAGES: readonly SettingsPageDef[] = [
-	STAYING_SIGNED_IN,
+	LOGOUT,
 	PROTECTION,
 	ENTERPRISE_SAML,
 	SIGNING_KEYS,
-	APP_DEFAULTS
+	TOKENS,
+	TEAM,
+	GENERAL,
+	AUTHORIZATION,
+	TENANT_DISCOVERY,
+	PLATFORM_STORAGE_TOPOLOGY
 ];

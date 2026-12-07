@@ -1,4 +1,14 @@
 <script module lang="ts">
+	import type {
+		ConsentInformationRelease as ReleaseData,
+		ConsentInformationReleaseItem as ReleaseItem
+	} from '#lib/api/client.js';
+
+	export type {
+		ConsentInformationRelease,
+		ConsentInformationReleaseItem
+	} from '#lib/api/client.js';
+
 	export interface ConsentScopeInfo {
 		name: string;
 		title: string;
@@ -23,14 +33,6 @@
 		picture?: string;
 	}
 
-	export interface ConsentOrgInfo {
-		id: string;
-		name: string;
-		type: string;
-		is_primary: boolean;
-		plan?: string;
-	}
-
 	export interface ConsentActingAsInfo {
 		id: string;
 		name?: string;
@@ -40,7 +42,6 @@
 	}
 
 	export interface ConsentFeatureFlags {
-		org_selector_enabled: boolean;
 		acting_as_enabled: boolean;
 		show_roles: boolean;
 	}
@@ -76,15 +77,16 @@
 		client: ConsentClientInfo;
 		scopes: ConsentScopeInfo[];
 		user: ConsentUserInfo;
-		organizations: ConsentOrgInfo[];
-		primary_org: ConsentOrgInfo | null;
 		roles: string[];
 		acting_as: ConsentActingAsInfo | null;
-		target_org_id: string | null;
 		features: ConsentFeatureFlags;
 		consent_items?: ConsentScreenItem[];
 		consent_management_enabled?: boolean;
 		consent_language?: string;
+		/** The information the app would be given, for the user to approve (optional items). */
+		information_release?: ReleaseData;
+		/** A SAML SP's screen has no scopes; absent: OIDC. */
+		protocol?: 'oidc' | 'saml';
 	}
 </script>
 
@@ -93,19 +95,26 @@
 	 * The consent page, as the user sees it. The route owns the state and the requests; this
 	 * component only draws what it is given and reports what the user does.
 	 */
-	import { Button, Card, Spinner } from '$lib/components';
+	import { Button, Card, Spinner } from '#lib/components/index.js';
 	import { LL } from '$i18n/i18n-svelte';
-	import { isValidImageUrl, isValidLinkUrl } from '$lib/utils/url-validation';
+	import { isValidImageUrl, isValidLinkUrl } from '#lib/utils/url-validation.js';
+	import SanitizedHtml from '#lib/components/SanitizedHtml.svelte';
+	import { sanitizeRuntimeConsentHtml } from '#lib/consent/runtime-consent-html.js';
+	import {
+		formatReleaseValue,
+		releaseItemLabel,
+		releaseDefaultChecked
+	} from '#lib/consent-release.js';
 
 	type Props = {
 		loading?: boolean;
 		error?: string;
 		consentData?: ConsentScreenData | null;
-		selectedOrgId?: string | null;
 		consentItemDecisions?: Record<string, 'granted' | 'denied'>;
+		/** Optional information items by claim name: true while kept checked (unset = its default). */
+		releaseChoices?: Record<string, boolean>;
 		allowLoading?: boolean;
 		denyLoading?: boolean;
-		onOrgChange?: (event: Event) => void;
 		onSwitchAccount?: () => void;
 		onAllow?: () => void;
 		onDeny?: () => void;
@@ -115,19 +124,15 @@
 		loading = false,
 		error = '',
 		consentData = null,
-		selectedOrgId = null,
 		consentItemDecisions = $bindable({}),
+		releaseChoices = $bindable({}),
 		allowLoading = false,
 		denyLoading = false,
-		onOrgChange,
 		onSwitchAccount,
 		onAllow,
 		onDeny
 	}: Props = $props();
 
-	const selectedOrg = $derived(
-		consentData?.organizations.find((o) => o.id === selectedOrgId) || consentData?.primary_org
-	);
 	const hasBlockingConsentItems = $derived(
 		Boolean(
 			consentData?.consent_management_enabled &&
@@ -152,6 +157,23 @@
 		return scopeLabels[scope] || scope;
 	}
 
+	const release = $derived(consentData?.information_release);
+	const requiredRelease = $derived(release?.items.filter((item) => item.required) ?? []);
+	const optionalRelease = $derived(release?.items.filter((item) => !item.required) ?? []);
+
+	function releaseValue(item: ReleaseItem): string | null {
+		if (!release?.show_values) return null;
+		if (item.deferred) return $LL.consent_release_deferred();
+		return formatReleaseValue(item.value);
+	}
+
+	/** A click on the row's empty space (not on the box or the label, which the browser toggles itself) flips an optional item. */
+	function toggleReleaseRow(event: MouseEvent, item: ReleaseItem): void {
+		const target = event.target as HTMLElement | null;
+		if (target?.closest('input, label')) return;
+		releaseChoices[item.name] = !(releaseChoices[item.name] ?? releaseDefaultChecked(item));
+	}
+
 	function getActingAsDisplayName(actingAs: ConsentActingAsInfo): string {
 		return actingAs.name || actingAs.email;
 	}
@@ -174,21 +196,22 @@
 					alt={consentData.client.client_name}
 					class="h-16 w-16 mx-auto mb-4 rounded-lg"
 				/>
-			{:else}
-				<div class="auth-icon-badge" style="margin-bottom: 16px;">
-					<div class="auth-icon-badge__circle" style="width: 64px; height: 64px;">
-						<div class="i-ph-buildings h-8 w-8 auth-icon-badge__icon"></div>
-					</div>
-				</div>
 			{/if}
 
-			<h2 class="auth-section-title" style="text-align: center;">
+			<h2 class="auth-section-title consent-heading" style="text-align: center;">
 				{$LL.consent_title({ clientName: consentData.client.client_name })}
 			</h2>
 
 			<p class="auth-section-subtitle" style="text-align: center;">
 				{$LL.consent_subtitle()}
 			</p>
+
+			<!-- A SAML SP is named by its metadata; its entityID (a URL) is what proves which one. -->
+			{#if consentData.protocol === 'saml' && consentData.client.client_id !== consentData.client.client_name}
+				<p class="consent-entity-id" data-testid="consent-entity-id">
+					{consentData.client.client_id}
+				</p>
+			{/if}
 
 			{#if consentData.client.is_trusted}
 				<div class="mt-2">
@@ -219,7 +242,7 @@
 				<div class="flex items-start gap-3">
 					<div
 						class="i-ph-warning h-5 w-5 flex-shrink-0 mt-0.5"
-						style="color: var(--warning);"
+						style="color: var(--warning-fg, var(--warning));"
 					></div>
 					<div>
 						<h3 class="auth-warning-banner__title">
@@ -241,52 +264,6 @@
 		{/if}
 
 		<div style="border-top: 1px solid var(--border); padding-top: 24px; margin-bottom: 24px;">
-			<!-- Organization Selector -->
-			{#if consentData.features.org_selector_enabled && consentData.organizations.length > 1}
-				<div class="mb-6">
-					<label
-						for="org-select"
-						class="block text-sm font-medium mb-2"
-						style="color: var(--text-secondary);"
-					>
-						{$LL.consent_organizationSelect()}
-					</label>
-					<select
-						id="org-select"
-						class="auth-lang-select"
-						style="width: 100%; padding: 10px 12px; font-size: 0.875rem;"
-						value={selectedOrgId || ''}
-						onchange={onOrgChange}
-					>
-						{#each consentData.organizations as org (org.id)}
-							<option value={org.id}>
-								{org.name}
-								{#if org.is_primary}
-									({$LL.consent_primaryOrg()})
-								{/if}
-							</option>
-						{/each}
-					</select>
-				</div>
-			{/if}
-
-			<!-- Current Organization Display -->
-			{#if !consentData.features.org_selector_enabled && selectedOrg}
-				<div class="auth-info-box mb-6">
-					<p class="auth-info-box__label">
-						{$LL.consent_currentOrganization()}
-					</p>
-					<p class="auth-info-box__value">
-						{selectedOrg.name}
-						{#if selectedOrg.is_primary}
-							<span style="margin-inline-start: 8px; font-size: 0.75rem; color: var(--primary);">
-								({$LL.consent_primaryOrg()})
-							</span>
-						{/if}
-					</p>
-				</div>
-			{/if}
-
 			<!-- Roles Display -->
 			{#if consentData.features.show_roles && consentData.roles.length > 0}
 				<div class="mb-6">
@@ -336,14 +313,14 @@
 									</span>
 									<span
 										class="px-1.5 py-0.5 rounded text-xs"
-										style="background: var(--danger-light, #fef2f2); color: var(--danger);"
+										style="background: var(--danger-light, #fef2f2); color: var(--danger-fg, var(--danger));"
 									>
 										{$LL.consent_item_required_badge()}
 									</span>
 									{#if item.needs_version_upgrade && item.current_version}
 										<span
 											class="px-1.5 py-0.5 rounded text-xs"
-											style="background: var(--warning-light, #fffbeb); color: var(--warning);"
+											style="background: var(--warning-light, #fffbeb); color: var(--warning-fg, var(--warning));"
 										>
 											{$LL.consent_item_version_updated({
 												oldVersion: item.current_version,
@@ -352,9 +329,11 @@
 										</span>
 									{/if}
 								</div>
-								<p class="text-xs mt-1" style="color: var(--text-secondary);">
-									{item.description}
-								</p>
+								<SanitizedHtml
+									tag="div"
+									class="text-xs mt-1 consent-item-description"
+									sanitizedHtml={sanitizeRuntimeConsentHtml(item.description)}
+								/>
 								{#if item.processing_purpose}
 									<p class="text-xs mt-1" style="color: var(--text-secondary);">
 										<strong>{$LL.consent_item_processing_purpose()}:</strong>
@@ -366,18 +345,6 @@
 										<strong>{$LL.consent_item_withdrawal_impact()}:</strong>
 										{item.withdrawal_impact}
 									</p>
-								{/if}
-								{#if item.document_url && isValidLinkUrl(item.document_url)}
-									<a
-										href={item.document_url}
-										target="_blank"
-										rel="noopener noreferrer"
-										class="inline-flex items-center gap-1 text-xs mt-1"
-										style="color: var(--primary);"
-									>
-										{$LL.consent_item_view_document()}
-										<span class="i-ph-arrow-square-out h-3 w-3"></span>
-									</a>
 								{/if}
 							</div>
 						</div>
@@ -422,7 +389,7 @@
 									{#if item.needs_version_upgrade && item.current_version}
 										<span
 											class="px-1.5 py-0.5 rounded text-xs"
-											style="background: var(--warning-light, #fffbeb); color: var(--warning);"
+											style="background: var(--warning-light, #fffbeb); color: var(--warning-fg, var(--warning));"
 										>
 											{$LL.consent_item_version_updated({
 												oldVersion: item.current_version,
@@ -431,9 +398,11 @@
 										</span>
 									{/if}
 								</div>
-								<p class="text-xs mt-1" style="color: var(--text-secondary);">
-									{item.description}
-								</p>
+								<SanitizedHtml
+									tag="div"
+									class="text-xs mt-1 consent-item-description"
+									sanitizedHtml={sanitizeRuntimeConsentHtml(item.description)}
+								/>
 								{#if item.processing_purpose}
 									<p class="text-xs mt-1" style="color: var(--text-secondary);">
 										<strong>{$LL.consent_item_processing_purpose()}:</strong>
@@ -446,37 +415,145 @@
 										{item.withdrawal_impact}
 									</p>
 								{/if}
-								{#if item.document_url && isValidLinkUrl(item.document_url)}
-									<a
-										href={item.document_url}
-										target="_blank"
-										rel="noopener noreferrer"
-										class="inline-flex items-center gap-1 text-xs mt-1"
-										style="color: var(--primary);"
-									>
-										{$LL.consent_item_view_document()}
-										<span class="i-ph-arrow-square-out h-3 w-3"></span>
-									</a>
-								{/if}
 							</div>
 						</div>
 					{/each}
 				</div>
 			{/if}
 
-			<!-- Scopes -->
-			<h3 class="text-sm font-medium mb-4" style="color: var(--text-primary);">
-				{$LL.consent_scopesTitle()}
-			</h3>
+			<!-- Information shared with the app (release consent) -->
+			{#if release && release.items.length > 0}
+				<div
+					class="mb-6"
+					role="group"
+					aria-labelledby="release-title"
+					data-testid="information-release"
+				>
+					<h3
+						id="release-title"
+						class="text-sm font-medium mb-1 consent-heading"
+						style="color: var(--text-primary);"
+					>
+						{$LL.consent_release_title({ clientName: consentData.client.client_name })}
+					</h3>
+					<p class="text-xs mb-3" style="color: var(--text-secondary);">
+						{$LL.consent_release_hint()}
+					</p>
+					{#if release.carried_over}
+						<!-- Only the items not answered before are listed: the earlier answers stand. -->
+						<p
+							class="text-xs mb-3"
+							style="color: var(--text-secondary);"
+							data-testid="release-carried-over"
+						>
+							{$LL.consent_release_carried_hint({
+								count: release.carried_over.approved + release.carried_over.declined
+							})}
+						</p>
+					{/if}
+					<!-- One line per item: the box, the label, the badge, then the value. A required item
+					     is ticked and cannot be unticked: approving releases it. -->
+					<ul class="release-list">
+						{#each requiredRelease as item, index (item.name)}
+							{@const checkId = `release-required-${index}`}
+							<li class="release-row" data-release-item={item.name} data-required="true">
+								<input
+									id={checkId}
+									type="checkbox"
+									class="release-row__check"
+									checked
+									disabled
+									aria-describedby={releaseValue(item) ? `${checkId}-value` : undefined}
+								/>
+								<label for={checkId} class="release-row__label">{releaseItemLabel($LL, item)}</label
+								>
+								<span class="release-row__badge release-row__badge--required">
+									{$LL.consent_item_required_badge()}
+								</span>
+								{#if releaseValue(item)}
+									<span
+										id="{checkId}-value"
+										class="release-row__value"
+										class:release-row__value--deferred={item.deferred}>{releaseValue(item)}</span
+									>
+								{/if}
+							</li>
+						{/each}
+						{#each optionalRelease as item, index (item.name)}
+							{@const checkId = `release-optional-${index}`}
+							<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
+							<li
+								class="release-row release-row--clickable"
+								data-release-item={item.name}
+								data-required="false"
+								onclick={(event) => toggleReleaseRow(event, item)}
+							>
+								<input
+									id={checkId}
+									type="checkbox"
+									class="release-row__check"
+									checked={releaseChoices[item.name] ?? releaseDefaultChecked(item)}
+									aria-describedby={releaseValue(item) ? `${checkId}-value` : undefined}
+									onchange={(event) => {
+										releaseChoices[item.name] = event.currentTarget.checked;
+									}}
+								/>
+								<label for={checkId} class="release-row__label">{releaseItemLabel($LL, item)}</label
+								>
+								<span class="release-row__badge release-row__badge--optional">
+									{$LL.consent_item_optional_badge()}
+								</span>
+								{#if releaseValue(item)}
+									<span
+										id="{checkId}-value"
+										class="release-row__value"
+										class:release-row__value--deferred={item.deferred}>{releaseValue(item)}</span
+									>
+								{/if}
+							</li>
+						{/each}
+					</ul>
+					{#if release.purpose}
+						<div class="mt-3" data-testid="release-purpose">
+							<p class="text-xs" style="color: var(--text-secondary);">
+								<strong>{$LL.consent_release_purpose()}:</strong>
+								{release.purpose.title}
+							</p>
+							{#if release.purpose.description}
+								<SanitizedHtml
+									tag="div"
+									class="text-xs mt-1 consent-item-description"
+									sanitizedHtml={sanitizeRuntimeConsentHtml(release.purpose.description)}
+								/>
+							{/if}
+							{#if release.purpose.inline_content}
+								<p
+									class="text-xs mt-1"
+									style="color: var(--text-secondary); white-space: pre-wrap;"
+								>
+									{release.purpose.inline_content}
+								</p>
+							{/if}
+						</div>
+					{/if}
+				</div>
+			{/if}
 
-			<ul class="auth-scopes-list mb-6">
-				{#each consentData.scopes as scope (scope.name)}
-					<li>
-						<div class="i-ph-check-circle h-5 w-5 auth-scopes-list__icon"></div>
-						<span>{getScopeLabel(scope.name)}</span>
-					</li>
-				{/each}
-			</ul>
+			<!-- Scopes (a SAML SP's screen has none) -->
+			{#if consentData.scopes?.length}
+				<h3 class="text-sm font-medium mb-4" style="color: var(--text-primary);">
+					{$LL.consent_scopesTitle()}
+				</h3>
+
+				<ul class="auth-scopes-list mb-6">
+					{#each consentData.scopes as scope (scope.name)}
+						<li>
+							<div class="i-ph-check-circle h-5 w-5 auth-scopes-list__icon"></div>
+							<span>{getScopeLabel(scope.name)}</span>
+						</li>
+					{/each}
+				</ul>
+			{/if}
 
 			<!-- User Info -->
 			<div class="auth-info-box">
@@ -559,7 +636,7 @@
 						target="_blank"
 						rel="noopener noreferrer"
 						class="text-xs"
-						style="color: var(--danger);"
+						style="color: var(--danger-fg, var(--danger));"
 					>
 						{$LL.consent_delete_account_link()}
 					</a>
@@ -603,7 +680,108 @@
 {:else}
 	<!-- Error State -->
 	<Card class="text-center py-12">
-		<div class="i-ph-warning-circle h-12 w-12 mx-auto mb-4" style="color: var(--danger);"></div>
-		<p style="color: var(--danger);">{error || $LL.error_unknown()}</p>
+		<p style="color: var(--danger-fg, var(--danger));">{error || $LL.error_unknown()}</p>
 	</Card>
 {/if}
+
+<style>
+	/* A heading that carries the app's name: an entityID (a long URL) must break, not be cut. */
+	.consent-heading {
+		overflow-wrap: anywhere;
+	}
+
+	/* The SP's entityID under the title: small, muted, breaks anywhere (a long URL). */
+	.consent-entity-id {
+		margin: 4px 0 0;
+		font-family: var(--font-mono, ui-monospace, monospace);
+		font-size: 0.75rem;
+		color: var(--text-muted);
+		overflow-wrap: anywhere;
+	}
+
+	/* The information release: one compact line per item, the value after the badge. On a narrow
+	   screen the value wraps under the label. */
+	.release-list {
+		margin: 0;
+		padding: 0;
+		list-style: none;
+		display: grid;
+		gap: 4px;
+	}
+
+	.release-row {
+		display: flex;
+		align-items: center;
+		flex-wrap: wrap;
+		gap: 4px 8px;
+		padding: 6px 10px;
+		border-radius: var(--radius-sm, 8px);
+		background: var(--bg-subtle);
+	}
+
+	.release-row--clickable {
+		cursor: pointer;
+	}
+
+	.release-row__check {
+		flex-shrink: 0;
+		margin: 0;
+		accent-color: var(--primary);
+	}
+
+	.release-row__check:disabled {
+		cursor: not-allowed;
+	}
+
+	.release-row__label {
+		min-width: 0;
+		font-size: 0.875rem;
+		font-weight: 500;
+		color: var(--login-text-color, var(--text-primary));
+		overflow-wrap: anywhere;
+	}
+
+	.release-row__badge {
+		padding: 1px 6px;
+		border-radius: 4px;
+		font-size: 0.75rem;
+		line-height: 1.4;
+	}
+
+	.release-row__badge--required {
+		background: var(--danger-light, #fef2f2);
+		color: var(--danger-fg, var(--danger));
+	}
+
+	.release-row__badge--optional {
+		background: var(--primary-light, #eff6ff);
+		color: var(--primary);
+	}
+
+	.release-row__value {
+		flex: 1 1 10rem;
+		min-width: 0;
+		font-size: 0.75rem;
+		color: var(--text-secondary);
+		overflow-wrap: anywhere;
+		text-align: right;
+	}
+
+	.release-row__value--deferred {
+		font-style: italic;
+	}
+
+	/* A statement's description is HTML (runtime-consent-html.ts): its links are the document's. */
+	:global(.consent-item-description) {
+		color: var(--text-secondary);
+	}
+
+	:global(.consent-item-description a) {
+		color: var(--primary);
+		text-decoration: underline;
+	}
+
+	:global(.consent-item-description p) {
+		margin: 0;
+	}
+</style>

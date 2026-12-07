@@ -1,0 +1,55 @@
+diff --git a/src/write/rewrite.js b/src/write/rewrite.js
+index 40b700b7af49f57c923e4b4683f59deb1b65a8d7..ac34d4fdfa9b9b6f14f6fc7edb56e4bbd74a64a9 100644
+--- a/src/write/rewrite.js
++++ b/src/write/rewrite.js
+@@ -72,10 +72,11 @@ import { checkWriteFormat, newSnapshotId, resolveParquetCodec } from './stage.js
+  * @param {number} [options.sortOrderId] - Sort order id to apply; defaults to the table default.
+  * @param {number} [options.partitionSpecId] - Target partition spec id for the rewritten files; defaults to `default-spec-id`.
+  * @param {number} [options.targetFileRows] - Max rows per output file (split large partitions).
++ * @param {(row: Record<string, any>) => boolean} [options.rowFilter] - Authrim patch: keep only the live rows it accepts. The rows it rejects are dropped (counted in `deleted-records` but not `added-records`); a rewrite that keeps no row writes no data file and no data manifest.
+  * @returns {Promise<StagedUpdate>}
+  */
+ export async function icebergStageRewrite({
+-  tableUrl, metadata, resolver, files, sortOrderId, partitionSpecId, targetFileRows,
++  tableUrl, metadata, resolver, files, sortOrderId, partitionSpecId, targetFileRows, rowFilter,
+ }) {
+   if (!tableUrl) throw new Error('tableUrl is required')
+   if (!resolver?.writer) throw new Error('resolver.writer is required')
+@@ -196,7 +197,7 @@ export async function icebergStageRewrite({
+     }
+     return rows
+   }))
+-  const liveRows = victimRowArrays.flat()
++  const liveRows = rowFilter ? victimRowArrays.flat().filter(rowFilter) : victimRowArrays.flat()
+   const sortedRows = comparator ? [...liveRows].sort(comparator) : liveRows
+ 
+   // Preserve mode requires complete lineage across the rewritten rows: rows
+@@ -329,7 +330,7 @@ export async function icebergStageRewrite({
+ 
+   const addedRowCount = writtenDataFiles.reduce((sum, f) => sum + f.dataFile.record_count, 0n)
+   const addedFilesSize = writtenDataFiles.reduce((sum, f) => sum + f.dataFile.file_size_in_bytes, 0n)
+-  {
++  if (writtenDataFiles.length > 0) {
+     const manifestPath = `${tableUrl}/metadata/${manifestUuid}-m0.avro`
+     const manifestWriter = writerFn(manifestPath)
+     await writeDataManifest({
+diff --git a/types/write/rewrite.d.ts b/types/write/rewrite.d.ts
+index 13431219375df9600003207e3f8f11c28b54f6dc..c5dbd8b7ee330257a47d56e314588160c0a3f965 100644
+--- a/types/write/rewrite.d.ts
++++ b/types/write/rewrite.d.ts
+@@ -56,7 +56,7 @@ import type { Resolver, StagedUpdate, TableMetadata } from '../../src/types.js';
+  * @param {number} [options.targetFileRows] - Max rows per output file (split large partitions).
+  * @returns {Promise<StagedUpdate>}
+  */
+-export declare function icebergStageRewrite({ tableUrl, metadata, resolver, files, sortOrderId, partitionSpecId, targetFileRows, }: {
++export declare function icebergStageRewrite({ tableUrl, metadata, resolver, files, sortOrderId, partitionSpecId, targetFileRows, rowFilter, }: {
+     tableUrl: string;
+     metadata: TableMetadata;
+     resolver: Resolver;
+@@ -64,5 +64,6 @@ export declare function icebergStageRewrite({ tableUrl, metadata, resolver, file
+     sortOrderId?: number;
+     partitionSpecId?: number;
+     targetFileRows?: number;
++    rowFilter?: (row: Record<string, any>) => boolean;
+ }): Promise<StagedUpdate>;
+ //# sourceMappingURL=rewrite.d.ts.map

@@ -6,6 +6,8 @@
 
 import { describe, it, expect } from 'vitest';
 import {
+  redactSecretPathSegments,
+  redactSecretPathsInLogLine,
   isCompactJwt,
   isProtectedForm,
   maskIpAddress,
@@ -520,5 +522,102 @@ describe('what counts as already protected', () => {
     );
     const twice = await inMode('full', once as unknown as DiagnosticLogEntry);
     expect(twice).toEqual(once);
+  });
+});
+
+describe('redactSecretPathSegments', () => {
+  it('hides the pre-authorized code carried by a credential offer path', () => {
+    expect(
+      redactSecretPathSegments('/vci/offers/g1:apac:3:co_550e8400.abcdefghijklmnopqrstuvwxyzABCDEF')
+    ).toBe('/vci/offers/[REDACTED]');
+    expect(redactSecretPathSegments('/vci/offers/code/extra')).toBe('/vci/offers/[REDACTED]/extra');
+  });
+
+  it('hides the confirmation code of a provider data deletion status path', () => {
+    for (const prefix of ['/auth/external/facebook', '/api/external/provider-1']) {
+      expect(redactSecretPathSegments(`${prefix}/data-deletion/AbCdEfGhIjKlMnOpQrStUv`)).toBe(
+        `${prefix}/data-deletion/[REDACTED]`
+      );
+    }
+  });
+
+  it('is not bypassed by percent-encoding or repeated slashes', () => {
+    expect(redactSecretPathSegments('/%61uth/external/facebook/data-deletion/AbCdEfGh')).toBe(
+      '/%61uth/external/facebook/data-deletion/[REDACTED]'
+    );
+    expect(redactSecretPathSegments('/auth/external/facebook/data%2Ddeletion/AbCdEfGh')).toBe(
+      '/auth/external/facebook/data%2Ddeletion/[REDACTED]'
+    );
+    expect(redactSecretPathSegments('//vci/%6fffers/code')).toBe('/vci/%6fffers/[REDACTED]');
+    expect(redactSecretPathSegments('/auth//external/facebook/data-deletion/AbCd')).toBe(
+      '/auth/external/facebook/data-deletion/[REDACTED]'
+    );
+    expect(redactSecretPathsInLogLine('<-- GET /%61pi/external/fb/data-deletion/AbCd')).toBe(
+      '<-- GET /%61pi/external/fb/data-deletion/[REDACTED]'
+    );
+  });
+
+  it('keeps an encoded slash inside a segment (a provider slug) as one segment', () => {
+    expect(
+      redactSecretPathSegments(
+        '/auth/external/facebook%2Fprod/data-deletion/AbCdEfGhIjKlMnOpQrStUv'
+      )
+    ).toBe('/auth/external/facebook%2Fprod/data-deletion/[REDACTED]');
+    expect(
+      redactSecretPathsInLogLine('--> GET /api/external/a%2Fb/data-deletion/AbCd 200 2ms')
+    ).toBe('--> GET /api/external/a%2Fb/data-deletion/[REDACTED] 200 2ms');
+    // Nor does it make one secret path out of two segments.
+    expect(redactSecretPathSegments('/vci%2Foffers/code')).toBe('/vci%2Foffers/code');
+  });
+
+  it('leaves every other path unchanged', () => {
+    for (const path of [
+      '/%zz/not-decodable',
+      '/auth/external/%E3%81%82/start',
+      '/vci/offers/',
+      '/vci/token',
+      '/api/vci/offers/x',
+      '/vci/offersx/y',
+      '/auth/external/facebook/data-deletion',
+      '/auth/external/facebook/deauthorize',
+      '/x/auth/external/facebook/data-deletion/code',
+    ]) {
+      expect(redactSecretPathSegments(path)).toBe(path);
+    }
+  });
+});
+
+describe('redactSecretPathsInLogLine', () => {
+  it('redacts the paths of hono/logger lines and nothing else', () => {
+    expect(redactSecretPathsInLogLine('<-- GET /auth/external/fb/data-deletion/AbCd')).toBe(
+      '<-- GET /auth/external/fb/data-deletion/[REDACTED]'
+    );
+    expect(redactSecretPathsInLogLine('--> GET /vci/offers/secret-code 200 3ms')).toBe(
+      '--> GET /vci/offers/[REDACTED] 200 3ms'
+    );
+    expect(redactSecretPathsInLogLine('--> POST /token 200 3ms')).toBe('--> POST /token 200 3ms');
+    // The query string is logged too: the one-time code of a wallet login return stays out of it.
+    const wallet = redactSecretPathsInLogLine(
+      '<-- GET /admin/login/wallet?request_id=g1:apac:0:vp_1&response_code=SECRETSECRET'
+    );
+    expect(wallet).not.toContain('SECRETSECRET');
+    expect(wallet).toContain('/admin/login/wallet?');
+    expect(wallet).toContain('request_id=g1:apac:0:vp_1');
+    expect(
+      redactSecretPathsInLogLine('--> GET /oauth/authorize?scope=openid&state=abc 302 2ms')
+    ).toBe('--> GET /oauth/authorize?scope=openid&state=abc 302 2ms');
+    // Encoded names, a value with `;`, and the device authorization link are covered too.
+    for (const line of [
+      '<-- GET /admin/login/wallet?response%5Fcode=SECRETSECRET',
+      '<-- GET /admin/login/wallet?x=1&RESPONSE_CODE=SECRETSECRET&y=2',
+      '<-- GET /device?user_code=SECRETSECRET',
+      '<-- GET /cb?client_secret=abc;SECRETSECRET',
+    ]) {
+      expect(redactSecretPathsInLogLine(line), line).not.toContain('SECRETSECRET');
+    }
+    // A public value that contains `?` or `=` is left as it was.
+    expect(redactSecretPathsInLogLine('<-- GET /a?next=/b?c=d&scope=openid')).toBe(
+      '<-- GET /a?next=/b?c=d&scope=openid'
+    );
   });
 });

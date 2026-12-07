@@ -20,20 +20,26 @@ import {
   type JWEEncryption,
   parseClaimsRequest,
   evaluateClaimsForTarget,
+  claimsRequestRestrictsSub,
+  pairwiseTokenLacksReference,
   buildStandardUserClaims,
   canonicalProjectionToOIDCClaimsUser,
-  canServeUserInfoWithPIIStatus,
-  resolveOIDCPIIRequirement,
   applyOIDCIdentityMapping,
   createAuthContextFromHono,
   OIDCIdentityMappingRuntimeError,
-  enforceOIDCAttributeReleaseConsent,
-  OIDCAttributeReleaseConsentRequiredError,
+  applyReleaseApproval,
+  readReleaseApproval,
+  RELEASE_APPROVAL_CLAIM,
+  accessTokenConsentGrant,
+  isAccessTokenConsentWithdrawn,
+  findOAuthClientConsentRevocation,
+  createAccountAuthContextFromHono,
   setBoundedMapEntry,
   resolveAccountDataContextFromHono,
   resolveIDTokenSigningPolicy,
   resolveAssuranceClaims,
-  asksForEduPersonAssurance,
+  resolveDisclosedServerClaims,
+  loadSubjectServerClaims,
 } from '@authrim/ar-lib-core';
 import {
   resolveUserInfoSigningAlgorithm,
@@ -131,6 +137,9 @@ export async function userinfoHandler(c: Context<{ Bindings: Env }>) {
   // resource indicator while retaining issuer-scoped access tokens for compatibility.
   const introspection = await introspectTokenFromContext(c, {
     audience: [requestIssuer, `${requestIssuer.replace(/\/$/u, '')}/userinfo`],
+    // An app that is given a pairwise sub holds a token whose sub is not the user's id: the account
+    // is opened from its sealed reference.
+    allowSubjectReference: true,
   });
 
   if (!introspection.valid) {
@@ -157,7 +166,10 @@ export async function userinfoHandler(c: Context<{ Bindings: Env }>) {
     return c.json({ error: 'server_error', error_description: 'Missing claims' }, 500);
   }
   const tokenClaims = introspection.claims;
-  const sub = tokenClaims.sub as string;
+  // The sub recorded in the token (the one the app was given: never derived again here), and the
+  // account it is for (every lookup is by the account's id, never by the recorded sub).
+  const recordedSub = tokenClaims.sub as string;
+  const sub = introspection.accountUserId ?? recordedSub;
   const scope = (tokenClaims.scope as string) || '';
   const claimsParam = (tokenClaims.claims as string) || undefined;
   const scopes = scope.split(' ');
@@ -217,6 +229,39 @@ export async function userinfoHandler(c: Context<{ Bindings: Env }>) {
     );
   }
 
+  // A withdrawal of the consent the token was granted under ends it here too, as it does at the
+  // token endpoint and introspection: the token's generation must still be the current one.
+  const consentGrant = accessTokenConsentGrant(tokenClaims);
+  if (consentGrant.clientId) {
+    let withdrawn: boolean;
+    try {
+      withdrawn = isAccessTokenConsentWithdrawn(
+        await findOAuthClientConsentRevocation(
+          createAccountAuthContextFromHono(c, tenantId).coreAdapter,
+          { tenantId, userId: sub, clientId: consentGrant.clientId }
+        ),
+        tokenClaims
+      );
+    } catch (error) {
+      log.error('Failed to read the consent withdrawal for UserInfo', {}, error as Error);
+      c.header('Cache-Control', 'no-store');
+      c.header('Pragma', 'no-cache');
+      return c.json(
+        { error: 'temporarily_unavailable', error_description: 'Consent state is unavailable' },
+        503
+      );
+    }
+    if (withdrawn) {
+      c.header('WWW-Authenticate', 'Bearer error="invalid_token"');
+      c.header('Cache-Control', 'no-store');
+      c.header('Pragma', 'no-cache');
+      return c.json(
+        { error: 'invalid_token', error_description: 'The access token is invalid' },
+        401
+      );
+    }
+  }
+
   const parsedClaims = parseClaimsRequest(claimsParam);
   const claimsRequest = parsedClaims.ok ? parsedClaims.request : undefined;
 
@@ -228,7 +273,6 @@ export async function userinfoHandler(c: Context<{ Bindings: Env }>) {
   );
   const projection = await canonicalProjectionRepository.findByLegacyUserId(sub);
   const user = projection ? canonicalProjectionToOIDCClaimsUser(projection) : null;
-  const piiStatus = undefined;
 
   if (!user) {
     // Security: Generic message to prevent user enumeration
@@ -242,29 +286,6 @@ export async function userinfoHandler(c: Context<{ Bindings: Env }>) {
     );
   }
 
-  const piiRequirement = resolveOIDCPIIRequirement({
-    scopes,
-    claimsRequest,
-    targets: ['userinfo'],
-  });
-  if (piiStatus) {
-    const piiAccess = canServeUserInfoWithPIIStatus(piiStatus, {
-      requiresPII: piiRequirement.requiresPII,
-    });
-    if (!piiAccess.ok) {
-      const status = piiAccess.error === 'invalid_token' ? 401 : 503;
-      c.header('Cache-Control', 'no-store');
-      c.header('Pragma', 'no-cache');
-      return c.json(
-        {
-          error: piiAccess.error,
-          error_description: piiAccess.error_description,
-        },
-        status
-      );
-    }
-  }
-
   const userData = {
     ...buildStandardUserClaims(user),
     sub,
@@ -274,41 +295,87 @@ export async function userinfoHandler(c: Context<{ Bindings: Env }>) {
   // Extract client_id from token claims
   const client_id = tokenClaims.client_id as string;
   const clientMetadata = client_id ? await getClientCached(c, c.env, client_id) : null;
+  if (pairwiseTokenLacksReference(tokenClaims, clientMetadata)) {
+    // A pairwise app's token issued before its tokens carried the account reference.
+    return c.json(
+      { error: 'invalid_token', error_description: 'The access token is invalid' },
+      401
+    );
+  }
+
+  // The app's identity mapping decides the sub (a pairwise app's included) and what is released:
+  // a token with no client, or one whose client is gone, is never answered with unmapped claims.
+  if (!client_id || !clientMetadata) {
+    return c.json(
+      {
+        error: 'invalid_token',
+        error_description: 'The access token is invalid',
+      },
+      401
+    );
+  }
 
   // eduperson_assurance comes from the person's evidence, read now and only when the request asks
   // for it and the tenant has values to release. A failed read releases nothing (and is logged).
-  // Without the client's metadata (the client was deleted, and an access token it was issued is
-  // still valid) the client's claims policy, identity mapping, Destination Profile and attribute
-  // release consent cannot be applied, and those are what decide who may be told a person's
-  // assurance. So it is not released then: the rest of UserInfo is answered as before.
-  const assuranceRequest = {
+  // A token whose client is unknown never gets here (it is refused above): the client's claims
+  // policy, identity mapping, Destination Profile and attribute release consent decide who may be
+  // told a person's assurance, and they cannot be applied without the client's metadata.
+  const assuranceClaims = await resolveAssuranceClaims({
     target: 'userinfo' as const,
     scopes,
     claimsRequest,
     includeScopeClaims: true,
-  };
-  if (!clientMetadata && asksForEduPersonAssurance(assuranceRequest)) {
-    log.warn('eduperson_assurance not released: the client of the access token is unknown', {
-      client_id,
-    });
-  }
-  const assuranceClaims = clientMetadata
-    ? await resolveAssuranceClaims({
-        ...assuranceRequest,
+    tenantId,
+    userId: sub,
+    clientPolicy: clientMetadata,
+    requestScope: c,
+    loadSettings: () => resolveEffectiveSettings(c.env, 'assurance', { tenantId }),
+    getAdapter: () => piiCtx.coreAdapter,
+    onError: (message, error) => log.error(message, { client_id }, error as Error),
+  });
+
+  // A `sub` value the claims request names is the sub the app was given, as recorded in the token
+  // (never derived again: the app's configuration may have changed since), never the account's id.
+  const subjectValue = claimsRequestRestrictsSub(claimsRequest, 'userinfo')
+    ? recordedSub
+    : undefined;
+  // Authorization claims computed from the subject's effective roles and groups, under the tenant's
+  // ID token claim settings. They go through the Destination Profile like the other claims (a
+  // profile that hides them hides them; one that requires them gets them), as server-computed
+  // values: no claims parameter or mapping can supply or replace them (see below). Computed before
+  // the claims are evaluated, so an SAO omit or abort rule on them sees the real value.
+  // Only the claims the app's Destination Profile lists for UserInfo are handed to the evaluator,
+  // as a deep copy (the evaluator edits values in place, and the cache holds the originals): an
+  // SAO rule outcome then cannot tell the app what its profile does not release.
+  let serverClaims: Record<string, unknown> = {};
+  try {
+    serverClaims = await resolveDisclosedServerClaims({
+      env: c.env,
+      tenantId,
+      clientId: client_id,
+      selector: clientMetadata.identity_mapping,
+      surface: 'userinfo',
+      grantedScopes: scopes,
+      claims: await loadSubjectServerClaims(
+        c.env,
+        {
+          metadata: createAuthContextFromHono(c, tenantId).coreAdapter,
+          account: createAccountAuthContextFromHono(c, tenantId).coreAdapter,
+        },
         tenantId,
-        userId: sub,
-        clientPolicy: clientMetadata,
-        requestScope: c,
-        loadSettings: () => resolveEffectiveSettings(c.env, 'assurance', { tenantId }),
-        getAdapter: () => piiCtx.coreAdapter,
-        onError: (message, error) => log.error(message, { client_id }, error as Error),
-      })
-    : {};
+        sub
+      ),
+    });
+  } catch (error) {
+    // The same as at the token endpoint: the response goes on without claims it cannot compute.
+    log.error('Failed to read RBAC claims for UserInfo', { client_id }, error as Error);
+  }
 
   const claimEvaluation = evaluateClaimsForTarget({
     target: 'userinfo',
+    ...(subjectValue !== undefined ? { subjectValue } : {}),
     claimsRequest,
-    initialClaims: { sub },
+    initialClaims: { sub, ...serverClaims },
     availableClaims: {
       ...userData,
       ...(assuranceClaims.eduperson_assurance
@@ -333,7 +400,13 @@ export async function userinfoHandler(c: Context<{ Bindings: Env }>) {
   // Released with the other claims, so the app's identity mapping, Destination Profile and
   // attribute release consent hold it to the same rules.
   const userClaims: Record<string, unknown> = claimEvaluation.claims;
+  // A computed claim an SAO rule omitted stays omitted.
+  for (const name of Object.keys(serverClaims)) {
+    if (!(name in userClaims)) delete serverClaims[name];
+  }
 
+  // The optional fields of the app's Destination Profile among the claims (see below).
+  const releaseOptional = new Set<string>();
   if (client_id && clientMetadata) {
     const failureContext: IdentityMappingFailureContext = {};
     try {
@@ -344,7 +417,12 @@ export async function userinfoHandler(c: Context<{ Bindings: Env }>) {
         tenantId,
         clientId: client_id,
         failureContext,
+        subjectType: clientMetadata.subject_type ?? 'public',
+        // The sub recorded in the token is not derived again (a failed salt or sector read must not
+        // fail a valid token's UserInfo); the claims name the account for every lookup.
+        fixedSubject: recordedSub,
         sectorIdentifier: clientMetadata.sector_identifier_uri,
+        redirectUris: clientMetadata.redirect_uris,
         selector: clientMetadata.identity_mapping,
         destinationSurface: 'userinfo',
         grantedScopes: scopes,
@@ -352,18 +430,29 @@ export async function userinfoHandler(c: Context<{ Bindings: Env }>) {
         // The request (its scope, or a claims parameter the client's policy lets through) allowed
         // eduperson_assurance already, as authorize judges it for an ID token: a Destination
         // Profile field that names no scope does not ask for it again.
-        ...(assuranceClaims.eduperson_assurance
-          ? { authorizedClaimNames: ['eduperson_assurance'] }
-          : {}),
+        authorizedClaimNames: [
+          ...(assuranceClaims.eduperson_assurance ? ['eduperson_assurance'] : []),
+          ...Object.keys(serverClaims),
+        ],
         // The mapping reads the user's attributes, not only what these scopes release, so it
         // derives the same sub as the ID token does.
         sourceAttributes: userData,
+        releaseOptionalOut: releaseOptional,
       });
       if (mapped.claims !== userClaims) {
         Object.keys(userClaims).forEach((key) => {
           delete userClaims[key];
         });
         Object.assign(userClaims, mapped.claims);
+      }
+      // The response names the user as the token does: the mapping, given the account, derives
+      // today's sub, which a later change of the app's configuration may have moved.
+      if ('sub' in userClaims) userClaims.sub = recordedSub;
+      // The server-computed values stand: what the profile let through is the computed value, and
+      // nothing the mapping wrote under these names is released.
+      for (const name of ['authrim_roles', 'authrim_groups']) {
+        if (name in serverClaims && name in userClaims) userClaims[name] = serverClaims[name];
+        else delete userClaims[name];
       }
     } catch (mappingError) {
       failureContext.code ??=
@@ -434,55 +523,35 @@ export async function userinfoHandler(c: Context<{ Bindings: Env }>) {
     );
   }
 
-  if (client_id && clientMetadata) {
-    try {
-      await enforceOIDCAttributeReleaseConsent({
-        env: c.env,
-        tenantId,
-        subjectId: sub,
-        clientMetadata,
-        claims: userClaims,
-        target: 'userinfo',
-      });
-    } catch (consentError) {
-      log.warn('OIDC UserInfo claim release consent required', {
-        client_id,
-        reasonCodes:
-          consentError instanceof OIDCAttributeReleaseConsentRequiredError
-            ? consentError.reasonCodes
-            : [],
-      });
-      if (consentError instanceof OIDCAttributeReleaseConsentRequiredError) {
-        c.header('Cache-Control', 'no-store');
-        c.header('Pragma', 'no-cache');
-        return c.json(
-          {
-            error: 'consent_required',
-            error_description: describeOIDCUserInfoClaimReleaseConsentRequired(consentError),
-          },
-          403
-        );
-      }
-      return c.json(
-        {
-          error: 'server_error',
-          error_description: 'Failed to evaluate claim release consent',
-        },
-        500
-      );
-    }
-  }
-
-  // JWE: Check if client requires UserInfo encryption (RFC 7516)
-  if (!client_id || !clientMetadata) {
-    // If no client_id in token or metadata not found, return unencrypted response
-    // OIDC Security: Set cache control headers to prevent caching of user data
+  // The information release the token's authorization was approved for: claims about the person
+  // it does not approve are left out, and a required one it does not approve refuses the answer
+  // (the app asks for authorization again, where the person is asked).
+  const held = applyReleaseApproval(
+    userClaims,
+    releaseOptional,
+    readReleaseApproval(tokenClaims[RELEASE_APPROVAL_CLAIM])
+  );
+  if (!held.ok) {
+    log.warn('OIDC UserInfo claim release is not approved', {
+      client_id,
+      missing: held.missing.length,
+    });
     c.header('Cache-Control', 'no-store');
     c.header('Pragma', 'no-cache');
-    return c.json(userClaims);
+    return c.json(
+      {
+        error: 'consent_required',
+        error_description: 'User consent is required before releasing UserInfo claims',
+      },
+      403
+    );
   }
+  Object.keys(userClaims).forEach((key) => {
+    delete userClaims[key];
+  });
+  Object.assign(userClaims, held.claims);
 
-  // Check if client requires UserInfo encryption
+  // JWE: Check if client requires UserInfo encryption (RFC 7516)
   if (isUserInfoEncryptionRequired(clientMetadata)) {
     const alg = clientMetadata.userinfo_encrypted_response_alg as string;
     const enc = clientMetadata.userinfo_encrypted_response_enc as string;
@@ -631,16 +700,4 @@ export async function userinfoHandler(c: Context<{ Bindings: Env }>) {
   c.header('Cache-Control', 'no-store');
   c.header('Pragma', 'no-cache');
   return c.json(userClaims);
-}
-
-function describeOIDCUserInfoClaimReleaseConsentRequired(
-  error: OIDCAttributeReleaseConsentRequiredError
-): string {
-  if (error.reasonCodes.includes('release.attribute_consent.attribute_set_changed')) {
-    return 'User consent is required because the UserInfo claim set has changed';
-  }
-  if (error.reasonCodes.includes('release.attribute_consent.every_time')) {
-    return 'User consent is required for this UserInfo claim release';
-  }
-  return 'User consent is required before releasing UserInfo claims';
 }

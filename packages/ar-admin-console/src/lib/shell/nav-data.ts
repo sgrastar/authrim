@@ -1,8 +1,7 @@
 /**
  * Information architecture: every area (top-level category) and item (left nav) the console
  * knows about. Ported from the admin UI redesign mock (private/admin-ui-redesign-2026), which is
- * where the structure was decided. `legacyRoutes` records which legacy Admin UI pages each item
- * takes over, so nothing is dropped while pages are rebuilt one by one.
+ * where the structure was decided.
  *
  * Labels are message keys. Edit this file (not the shell components) to change the navigation.
  */
@@ -14,8 +13,7 @@ export const TENANT_AREAS: readonly NavArea[] = [
 		label: 'nav.overview',
 		icon: 'gauge',
 		scope: 'tenant',
-		children: [],
-		legacyRoutes: ['/admin']
+		children: []
 	},
 	{
 		id: 'users',
@@ -26,69 +24,51 @@ export const TENANT_AREAS: readonly NavArea[] = [
 			{
 				id: 'all',
 				label: 'nav.users.all',
-				icon: 'users',
+				group: 'nav.group.people',
 				platform: 'lookup',
-				legacyRoutes: ['/admin/users', '/admin/users/[id]', '/admin/users/new']
+				details: true,
+				requires: { permission: 'admin:users:read' }
 			},
 			{
 				id: 'agents',
 				label: 'nav.users.agents',
-				icon: 'robot',
-				platform: 'lookup',
-				legacyRoutes: ['(new) エージェントアカウント']
+				group: 'nav.group.people',
+				platform: 'lookup'
 			},
 			{
-				id: 'organizations',
-				label: 'nav.users.orgs',
-				icon: 'building',
+				id: 'groups',
+				label: 'nav.users.groups',
+				group: 'nav.group.people',
 				platform: 'tenant',
-				retire: 'retire.org',
-				legacyRoutes: ['/admin/organizations']
-			},
-			{
-				id: 'service-groups',
-				label: 'nav.users.serviceGroups',
-				icon: 'stack',
-				platform: 'tenant',
-				legacyRoutes: ['/admin/service-groups']
+				requires: { permission: 'admin:groups:read' },
+				// …/groups/<id>: a group's page (members, roles, nesting, dynamic rule).
+				details: true
 			},
 			{
 				id: 'lifecycle',
 				label: 'nav.users.lifecycle',
-				icon: 'clock',
-				platform: 'tenant',
-				legacyRoutes: ['/admin/account-lifecycle']
-			},
-			{
-				id: 'sessions',
-				label: 'nav.users.sessions',
-				icon: 'clock',
-				platform: 'lookup',
-				legacyRoutes: ['/admin/sessions']
+				group: 'nav.group.lifecycle',
+				platform: 'tenant'
 			},
 			{
 				id: 'invitations',
 				label: 'nav.users.invitations',
-				icon: 'mail',
-				platform: 'tenant',
-				legacyRoutes: ['/admin/tenants/[id]/invitations', '(new) エンドユーザー招待']
+				group: 'nav.group.lifecycle',
+				platform: 'tenant'
+			},
+			{
+				id: 'sessions',
+				label: 'nav.users.sessions',
+				group: 'nav.group.handling',
+				platform: 'lookup'
 			},
 			{
 				id: 'support',
 				label: 'nav.users.support',
-				icon: 'sparkle',
-				platform: 'lookup',
-				legacyRoutes: ['/admin/support-ops']
-			},
-			{
-				id: 'resolution',
-				label: 'nav.users.resolution',
-				icon: 'check',
-				platform: 'lookup',
-				legacyRoutes: ['/admin/resolution-center', '/admin/field-mapping/resolution-center']
+				group: 'nav.group.handling',
+				platform: 'lookup'
 			}
-		],
-		legacyRoutes: []
+		]
 	},
 	{
 		id: 'access',
@@ -98,77 +78,83 @@ export const TENANT_AREAS: readonly NavArea[] = [
 		children: [
 			{
 				id: 'apis',
-				label: 'nav.apps.apis',
-				icon: 'stack',
-				legacyRoutes: ['(new) API / リソース定義']
+				label: 'nav.access.protectedResources',
+				group: 'nav.access.group.protected'
 			},
 			{
 				id: 'roles',
 				label: 'nav.access.roles',
-				icon: 'shield',
-				legacyRoutes: ['/admin/roles', '/admin/roles/[id]']
+				group: 'nav.access.group.grants',
+				platform: 'tenant',
+				requires: { permission: 'admin:roles:read' },
+				// …/roles/<id> and …/roles/new: a role's page.
+				details: true
 			},
 			{
 				id: 'role-rules',
 				label: 'nav.access.roleRules',
-				icon: 'check',
-				legacyRoutes: ['/admin/role-rules', '/admin/roles (割り当てルール タブ)']
-			},
-			{
-				id: 'attributes',
-				label: 'nav.access.attributes',
-				icon: 'list',
-				legacyRoutes: ['/admin/attributes']
+				group: 'nav.access.group.grants'
 			},
 			{
 				id: 'relationships',
 				label: 'nav.access.relationships',
-				icon: 'link',
-				legacyRoutes: ['/admin/rebac', '/admin/rebac/definitions', '/admin/rebac/tuples']
+				group: 'nav.access.group.grants',
+				platform: 'tenant',
+				// As the API: reading `admin:roles:read`, changing `admin:roles:write`.
+				requires: { permission: 'admin:roles:read' },
+				// …/relationships/definitions/<id> and …/definitions/new: a definition's page.
+				details: true
 			},
 			{
 				id: 'policies',
 				label: 'nav.access.policies',
-				icon: 'file',
-				legacyRoutes: ['/admin/policies']
+				group: 'nav.access.group.grants',
+				platform: 'tenant',
+				// As the API: reading `admin:roles:read`, changing `admin:roles:write`.
+				requires: { permission: 'admin:roles:read' },
+				// …/policies/<id> and …/policies/new: a policy's page.
+				details: true
+			},
+			{
+				id: 'authorization',
+				label: 'nav.set.authorization',
+				group: 'nav.access.group.grants',
+				platform: 'tenant',
+				// The settings of these categories, or the Check API keys (their read or write permission).
+				requires: {
+					settings: ['feature-flags', 'check', 'groups', 'tokens'],
+					anyPermission: ['admin:security:read', 'admin:security:write']
+				}
 			},
 			{
 				id: 'schema-setting',
 				label: 'nav.data.schema',
-				icon: 'list',
-				platform: 'template',
-				legacyRoutes: ['/admin/custom-claims', '/admin/custom-claims/[id]']
+				group: 'nav.access.group.attributes',
+				platform: 'template'
 			},
 			{
 				id: 'profiles',
 				label: 'nav.data.profiles',
-				icon: 'stack',
-				platform: 'template',
-				legacyRoutes: ['/admin/field-mapping/profiles', '/admin/field-mapping/profiles/edit']
+				group: 'nav.access.group.attributes',
+				platform: 'template'
 			},
 			{
 				id: 'mapping-sets',
 				label: 'nav.data.mappingSets',
-				icon: 'file',
+				group: 'nav.access.group.attributes',
 				platform: 'template',
-				legacyRoutes: ['/admin/field-mapping/field-mapping-sets', '/admin/field-mapping/edit']
+				details: true,
+				requires: { permission: 'admin:settings:read' }
 			},
 			{
-				id: 'identifiers',
-				label: 'nav.data.identifiers',
-				icon: 'fingerprint',
-				platform: 'template',
-				legacyRoutes: ['/admin/field-mapping/persistent-identifiers']
-			},
-			{
-				id: 'simulator',
-				label: 'nav.access.simulator',
-				icon: 'map',
+				id: 'access-check',
+				label: 'nav.access.accessCheck',
+				spaced: true,
 				platform: 'tenant',
-				legacyRoutes: ['/admin/access-trace', '/admin/rebac (Permission Check)']
+				// As the page (authzAccess().check) and the API: either read permission opens it.
+				requires: { anyPermission: ['admin:roles:read', 'admin:groups:read'] }
 			}
-		],
-		legacyRoutes: []
+		]
 	},
 	{
 		id: 'applications',
@@ -179,31 +165,10 @@ export const TENANT_AREAS: readonly NavArea[] = [
 			{
 				id: 'all',
 				label: 'nav.apps.all',
-				icon: 'app',
 				platform: 'template',
-				ownsSide: true,
-				legacyRoutes: [
-					'/admin/clients',
-					'/admin/clients/[id]',
-					'/admin/clients/new',
-					'/admin/flows',
-					'/admin/flows/[id]',
-					'/admin/settings/flows',
-					'/admin/webhooks',
-					'/admin/webhooks/[id]/deliveries',
-					'/admin/iat-tokens',
-					'/admin/scim-tokens'
-				]
-			},
-			{
-				id: 'defaults',
-				label: 'nav.apps.defaults',
-				icon: 'gear',
-				platform: 'tenant',
-				legacyRoutes: []
+				ownsSide: true
 			}
-		],
-		legacyRoutes: []
+		]
 	},
 	{
 		id: 'authentication',
@@ -214,70 +179,73 @@ export const TENANT_AREAS: readonly NavArea[] = [
 			{
 				id: 'methods',
 				label: 'nav.auth.methods',
-				icon: 'fingerprint',
-				legacyRoutes: ['/admin/authentication-methods', '/admin/authentication-methods/[profileId]']
-			},
-			{
-				id: 'staying-signed-in',
-				label: 'nav.auth.stayingSignedIn',
-				icon: 'clock',
-				platform: 'tenant',
-				requires: { settings: ['session', 'oauth'] },
-				legacyRoutes: []
+				group: 'nav.group.signin',
+				details: true
 			},
 			{
 				id: 'social',
 				label: 'nav.auth.social',
-				icon: 'globe',
-				legacyRoutes: ['/admin/external-idp', '/admin/external-idp/[id]']
+				group: 'nav.group.signin'
 			},
 			{
 				id: 'token-refresh',
 				label: 'nav.auth.tokenRefresh',
-				icon: 'activity',
-				legacyRoutes: ['/admin/external-token-refresh']
+				group: 'nav.group.signin'
 			},
 			{
 				id: 'enterprise',
 				label: 'nav.auth.enterprise',
-				icon: 'building',
+				group: 'nav.group.signin',
 				platform: 'tenant',
-				requires: { settings: ['federation'] },
-				legacyRoutes: ['/admin/saml', '/admin/saml/[id]', '/admin/saml/local']
+				// The SAML settings (those categories), or the tenant's own SAML identity below them
+				// (its read permission): either opens the page.
+				requires: {
+					settings: ['federation', 'institution'],
+					permission: 'admin:saml_providers:read'
+				}
 			},
 			{
 				id: 'directory',
 				label: 'nav.auth.directory',
-				icon: 'stack',
-				legacyRoutes: [
-					'/admin/directory-authentication',
-					'/admin/directory-authentication/fleet',
-					'/admin/directory-authentication/migration'
-				]
+				group: 'nav.group.signin'
 			},
 			{
-				id: 'federation-trust',
-				label: 'nav.data.federationTrust',
-				icon: 'building',
-				platform: 'template',
-				legacyRoutes: ['/admin/field-mapping/federation-trust']
+				id: 'session-profiles',
+				label: 'nav.auth.sessionProfiles',
+				group: 'nav.group.sessionToken',
+				// In platform scope: the platform's session profiles and its Default.
+				details: true,
+				// The profiles API answers to the session settings' access (SSO is held with them).
+				requires: { settings: ['session'] }
+			},
+			{
+				id: 'logout',
+				label: 'nav.auth.logout',
+				group: 'nav.group.sessionToken',
+				platform: 'tenant',
+				requires: { settings: ['session'] }
+			},
+			{
+				id: 'tokens',
+				label: 'nav.auth.tokens',
+				group: 'nav.group.sessionToken',
+				platform: 'tenant',
+				requires: { settings: ['oauth', 'tokens', 'security', 'federation', 'assurance'] }
+			},
+			{
+				id: 'signing-keys',
+				label: 'nav.set.signingKeys',
+				group: 'nav.group.sessionToken',
+				platform: 'tenant'
 			},
 			{
 				id: 'protection',
 				label: 'nav.auth.protection',
-				icon: 'lock',
+				spaced: true,
 				platform: 'tenant',
-				requires: { settings: ['rate-limit'] },
-				legacyRoutes: ['/admin/security']
-			},
-			{
-				id: 'ip-allowlist',
-				label: 'nav.auth.ipAllowlist',
-				icon: 'shield',
-				legacyRoutes: ['/admin/ip-allowlist']
+				requires: { settings: ['rate-limit'] }
 			}
-		],
-		legacyRoutes: []
+		]
 	},
 	{
 		id: 'customization',
@@ -288,53 +256,49 @@ export const TENANT_AREAS: readonly NavArea[] = [
 			{
 				id: 'branding',
 				label: 'nav.custom.branding',
-				icon: 'brush',
-				legacyRoutes: ['/admin/themes']
+				group: 'nav.group.look',
+				// The theme editor: …/branding/new and …/branding/<theme id>.
+				details: true
 			},
 			{
 				id: 'login-ui',
 				label: 'nav.custom.loginUi',
-				icon: 'device',
-				legacyRoutes: ['/admin/login-ui']
+				group: 'nav.group.look'
 			},
 			{
 				id: 'screens',
 				label: 'nav.custom.screens',
-				icon: 'list',
-				legacyRoutes: ['/admin/screens']
+				group: 'nav.group.look',
+				// The screen builder: …/screens/new and …/screens/<screen id>.
+				details: true
 			},
 			{
 				id: 'account-page',
 				label: 'nav.custom.accountPage',
-				icon: 'app',
-				legacyRoutes: ['/admin/account-page']
+				group: 'nav.group.look',
+				// The account page editor: …/account-page/<page id>.
+				details: true
 			},
 			{
 				id: 'launchers',
 				label: 'nav.custom.launchers',
-				icon: 'sparkle',
-				legacyRoutes: ['/admin/launchers']
-			},
-			{
-				id: 'consent',
-				label: 'nav.custom.consent',
-				icon: 'check',
-				legacyRoutes: ['/admin/consent-policies', '/admin/consent-policies/[id]']
+				group: 'nav.group.docs',
+				// The launcher editor: …/launchers/new and …/launchers/<launcher id>.
+				details: true
 			},
 			{
 				id: 'statements',
 				label: 'nav.custom.statements',
-				icon: 'file',
-				legacyRoutes: ['/admin/consent-statements', '/admin/consent-statements/[id]']
+				group: 'nav.group.docs',
+				// The statement page: …/statements/new and …/statements/<statement id>.
+				details: true
 			},
 			{
 				id: 'emails',
 				label: 'nav.custom.emails',
-				icon: 'mail',
-				legacyRoutes: ['/admin/email-settings']
+				spaced: true
 			}
-		],
-		legacyRoutes: []
+		]
 	},
 	{
 		id: 'monitoring',
@@ -345,53 +309,33 @@ export const TENANT_AREAS: readonly NavArea[] = [
 			{
 				id: 'audit',
 				label: 'nav.mon.audit',
-				icon: 'file',
-				legacyRoutes: ['/admin/audit-logs', '/admin/audit-logs/[id]']
+				requires: { permission: 'admin:audit:read' }
 			},
 			{
 				id: 'admin-activity',
 				label: 'nav.mon.adminActivity',
-				icon: 'shield',
-				legacyRoutes: ['/admin/admin-audit']
+				requires: { permission: 'admin:admin_audit:read' }
 			},
 			{
-				id: 'admin-logging',
-				label: 'nav.mon.adminLogging',
-				icon: 'lock',
-				legacyRoutes: ['/admin/admin-logging']
+				id: 'log-platform',
+				label: 'nav.mon.logPlatform',
+				requires: { permission: 'admin:admin_logging:overview:read' }
 			},
 			{
 				id: 'system',
 				label: 'nav.mon.system',
-				icon: 'activity',
-				legacyRoutes: ['/admin/operational-logs']
-			},
-			{
-				id: 'diagnostics',
-				label: 'nav.mon.diagnostics',
-				icon: 'warning',
-				legacyRoutes: ['/admin/diagnostic-logging', '/admin/diagnostic-logging/export']
+				requires: { permission: 'admin:system_logs:read' }
 			},
 			{
 				id: 'deliveries',
 				label: 'nav.mon.deliveries',
-				icon: 'mail',
-				legacyRoutes: ['/admin/email-deliveries']
+				requires: { permission: 'admin:email_deliveries:read' }
 			},
 			{
-				id: 'log-settings',
-				label: 'nav.mon.settings',
-				icon: 'gear',
-				legacyRoutes: ['/admin/logging-policies']
-			},
-			{
-				id: 'destinations',
-				label: 'nav.mon.destinations',
-				icon: 'database',
-				legacyRoutes: ['/admin/storage-destinations']
+				id: 'runtime',
+				label: 'nav.set.runtime'
 			}
-		],
-		legacyRoutes: []
+		]
 	},
 	{
 		id: 'integrations',
@@ -401,18 +345,13 @@ export const TENANT_AREAS: readonly NavArea[] = [
 		children: [
 			{
 				id: 'plugins',
-				label: 'nav.int.plugins',
-				icon: 'plug',
-				legacyRoutes: ['/admin/plugins']
+				label: 'nav.int.plugins'
 			},
 			{
 				id: 'notifications',
-				label: 'nav.int.notifications',
-				icon: 'bell',
-				legacyRoutes: ['/admin/notifications']
+				label: 'nav.int.notifications'
 			}
-		],
-		legacyRoutes: []
+		]
 	},
 	{
 		id: 'settings',
@@ -423,62 +362,65 @@ export const TENANT_AREAS: readonly NavArea[] = [
 			{
 				id: 'general',
 				label: 'nav.set.general',
-				icon: 'info',
-				platform: 'tenant',
-				legacyRoutes: ['/admin/info']
+				group: 'nav.group.basics',
+				platform: 'tenant'
 			},
 			{
 				id: 'tenant-config',
 				label: 'nav.set.tenantConfig',
-				icon: 'gear',
-				legacyRoutes: ['/admin/settings', '/admin/settings/[category]']
-			},
-			{
-				id: 'signing-keys',
-				label: 'nav.set.signingKeys',
-				icon: 'key',
-				platform: 'tenant',
-				legacyRoutes: ['/admin/settings/signing-keys']
-			},
-			{
-				id: 'runtime',
-				label: 'nav.set.runtime',
-				icon: 'activity',
-				legacyRoutes: [
-					'/admin/settings/runtime-profiles',
-					'/admin/settings/cache-mode',
-					'/admin/settings/sharding'
-				]
+				group: 'nav.group.basics'
 			},
 			{
 				id: 'domains',
 				label: 'nav.set.domains',
-				icon: 'globe',
-				platform: 'tenant',
-				legacyRoutes: ['/admin/tenant-vanity-domains', '/admin/platform/tenant-domain-mappings']
+				group: 'nav.group.basics',
+				platform: 'tenant'
 			},
 			{
 				id: 'compliance',
 				label: 'nav.set.compliance',
-				icon: 'check',
-				legacyRoutes: ['/admin/compliance', '/admin/directory-authentication/compliance']
+				group: 'nav.group.basics'
 			},
 			{
 				id: 'team',
 				label: 'nav.set.team',
-				icon: 'users',
+				group: 'nav.group.admins',
 				platform: 'tenant',
-				legacyRoutes: ['/admin/admins (このテナントの管理者のみ)']
+				// The administrators (their read permission) or how they sign in (those settings).
+				requires: {
+					settings: ['session', 'security', 'admin-invitations', 'machine-access'],
+					permission: 'admin:admin_users:read'
+				},
+				// …/team/invite (later, an administrator's page).
+				details: true
+			},
+			{
+				id: 'team-groups',
+				label: 'nav.set.teamGroups',
+				group: 'nav.group.admins',
+				platform: 'tenant',
+				requires: { permission: 'admin:admin_users:read' },
+				// …/team-groups/<id>: a group's page.
+				details: true
 			},
 			{
 				id: 'team-roles',
 				label: 'nav.set.teamRoles',
-				icon: 'shield',
+				group: 'nav.group.admins',
 				platform: 'tenant',
-				legacyRoutes: ['/admin/admin-roles (このテナントへの割り当てのみ)']
+				requires: { permission: 'admin:admin_roles:read' },
+				// …/team-roles/<id> and …/team-roles/new: a role's page.
+				details: true
+			},
+			{
+				id: 'team-ip-allowlist',
+				label: 'nav.set.teamIpAllowlist',
+				group: 'nav.group.admins',
+				platform: 'tenant',
+				// Which addresses the tenant's administrators may sign in from (not end users).
+				requires: { permission: 'admin:ip_allowlist:read' }
 			}
-		],
-		legacyRoutes: []
+		]
 	}
 ];
 
@@ -488,8 +430,7 @@ export const PLATFORM_AREAS: readonly NavArea[] = [
 		label: 'nav.platArea.overview',
 		icon: 'gauge',
 		scope: 'platform',
-		children: [],
-		legacyRoutes: ['(new) 全テナントの状態サマリ']
+		children: []
 	},
 	{
 		id: 'plat-tenants',
@@ -500,35 +441,22 @@ export const PLATFORM_AREAS: readonly NavArea[] = [
 			{
 				id: 'list',
 				label: 'nav.pt.list',
-				icon: 'building',
-				legacyRoutes: ['/admin/tenants', '/admin/tenants/[id]']
-			},
-			{
-				id: 'provisioning',
-				label: 'nav.pt.provisioning',
-				icon: 'plus',
-				legacyRoutes: ['/admin/tenants/new', '/admin/tenants/clone']
+				// Creating a tenant starts from the list; copying one from its page.
+				details: true
 			},
 			{
 				id: 'discovery',
-				label: 'nav.auth.discovery',
-				icon: 'map',
-				legacyRoutes: ['/admin/tenant-discovery']
+				label: 'nav.auth.discovery'
 			},
 			{
 				id: 'domains',
-				label: 'nav.pt.domains',
-				icon: 'globe',
-				legacyRoutes: ['/admin/tenant-vanity-domains', '/admin/platform/tenant-domain-mappings']
+				label: 'nav.pt.domains'
 			},
 			{
 				id: 'invitations',
-				label: 'nav.pt.invitations',
-				icon: 'mail',
-				legacyRoutes: ['/admin/tenants/[id]/invitations']
+				label: 'nav.pt.invitations'
 			}
-		],
-		legacyRoutes: []
+		]
 	},
 	{
 		id: 'plat-admins',
@@ -538,63 +466,38 @@ export const PLATFORM_AREAS: readonly NavArea[] = [
 		children: [
 			{
 				id: 'users',
-				label: 'nav.pa.users',
-				icon: 'users',
-				legacyRoutes: ['/admin/admins (全テナント)', '/admin/admins/[id]']
+				label: 'nav.pa.users'
 			},
 			{
 				id: 'roles',
-				label: 'nav.pa.roles',
-				icon: 'shield',
-				legacyRoutes: ['/admin/admin-rbac', '/admin/admin-rbac/[id]', '/admin/admin-roles']
+				label: 'nav.pa.roles'
+			},
+			{
+				id: 'sign-in',
+				label: 'nav.pa.signIn'
 			},
 			{
 				id: 'attributes',
-				label: 'nav.pa.attributes',
-				icon: 'list',
-				legacyRoutes: ['/admin/admin-abac']
+				label: 'nav.pa.attributes'
 			},
 			{
 				id: 'relationships',
-				label: 'nav.pa.relationships',
-				icon: 'link',
-				legacyRoutes: [
-					'/admin/admin-rebac',
-					'/admin/admin-rebac/definitions',
-					'/admin/admin-rebac/tuples'
-				]
+				label: 'nav.pa.relationships'
 			},
 			{
 				id: 'policies',
-				label: 'nav.pa.policies',
-				icon: 'file',
-				legacyRoutes: ['/admin/admin-policies', '/admin/admin-access-control']
+				label: 'nav.pa.policies'
 			},
 			{
 				id: 'machine',
 				label: 'nav.pa.machine',
-				icon: 'robot',
-				legacyRoutes: ['/admin/machine-access']
+				details: true
 			},
 			{
 				id: 'agents',
-				label: 'nav.pa.agents',
-				icon: 'robot',
-				legacyRoutes: [
-					'/admin/agent-access',
-					'/admin/agent-access/grants',
-					'/admin/agent-access/plans',
-					'/admin/agent-access/baselines',
-					'/admin/agent-access/bulk-plans',
-					'/admin/agent-access/templates',
-					'/admin/agent-access/scope-policies',
-					'/admin/agent-access/task-sets',
-					'/admin/agent-access/secret-refs',
-					'/admin/agent-access/settings'
-				]
+				label: 'nav.pa.agents'
 			}
-		],
-		legacyRoutes: []
+		]
 	},
 	{
 		id: 'plat-infra',
@@ -604,42 +507,29 @@ export const PLATFORM_AREAS: readonly NavArea[] = [
 		children: [
 			{
 				id: 'releases',
-				label: 'nav.pi.releases',
-				icon: 'stack',
-				legacyRoutes: ['/admin/control-plane']
+				label: 'nav.pi.releases'
 			},
 			{
 				id: 'database-connections',
-				label: 'nav.data.sources',
-				icon: 'database',
-				legacyRoutes: ['/admin/database-connections', '/admin/database-connections/[id]']
+				label: 'nav.data.sources'
 			},
 			{
 				id: 'scale',
-				label: 'nav.pi.scale',
-				icon: 'activity',
-				legacyRoutes: ['/admin/scale']
+				label: 'nav.pi.scale'
 			},
 			{
 				id: 'storage',
-				label: 'nav.pi.storage',
-				icon: 'database',
-				legacyRoutes: ['/admin/storage-topology']
+				label: 'nav.pi.storage'
 			},
 			{
 				id: 'backup',
-				label: 'nav.pi.backup',
-				icon: 'file',
-				legacyRoutes: ['/admin/dr-backup']
+				label: 'nav.pi.backup'
 			},
 			{
 				id: 'jobs',
-				label: 'nav.pi.jobs',
-				icon: 'list',
-				legacyRoutes: ['/admin/jobs']
+				label: 'nav.pi.jobs'
 			}
-		],
-		legacyRoutes: []
+		]
 	},
 	{
 		id: 'plat-approvals',
@@ -651,18 +541,13 @@ export const PLATFORM_AREAS: readonly NavArea[] = [
 			{
 				id: 'queue',
 				label: 'nav.pv.queue',
-				icon: 'check',
-				badge: '3',
-				legacyRoutes: ['/admin/approvals']
+				badge: '3'
 			},
 			{
 				id: 'elevations',
-				label: 'nav.pv.elevations',
-				icon: 'lock',
-				legacyRoutes: ['/admin/agent-access/elevations/[id]']
+				label: 'nav.pv.elevations'
 			}
-		],
-		legacyRoutes: []
+		]
 	}
 ];
 
@@ -672,6 +557,9 @@ export const TENANT_TOPNAV: readonly TopEntry[] = [
 		id: 'overview'
 	},
 	{
+		id: 'applications'
+	},
+	{
 		id: 'users'
 	},
 	{
@@ -679,9 +567,6 @@ export const TENANT_TOPNAV: readonly TopEntry[] = [
 	},
 	{
 		id: 'authentication'
-	},
-	{
-		id: 'applications'
 	},
 	{
 		id: 'customization'
@@ -719,15 +604,15 @@ export const PLATFORM_TOPNAV: readonly TopEntry[] = [
 		id: 'plat-approvals'
 	},
 	{
+		id: 'applications',
+		inherited: true
+	},
+	{
 		id: 'users',
 		inherited: true
 	},
 	{
 		id: 'access',
-		inherited: true
-	},
-	{
-		id: 'applications',
 		inherited: true
 	},
 	{

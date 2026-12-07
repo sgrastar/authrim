@@ -1,3 +1,5 @@
+import type { RegistrationPolicy } from '@authrim/ar-lib-core';
+
 /**
  * External IdP Types
  * Types for upstream provider configuration, linked identities, and auth state
@@ -53,6 +55,12 @@ export interface UpstreamProvider {
   autoLinkEmail: boolean;
   jitProvisioning: boolean;
   requireEmailVerified: boolean;
+  /**
+   * Whether the tenant trusts the addresses this provider gives (it checks them itself). A
+   * sign-up Flow whose policy lists `low_trust` has the address of a sign-up through a provider
+   * with this off checked by email code. Stored with the provider's quirks; default false.
+   */
+  trustEmail?: boolean;
   /**
    * Always fetch userinfo even when id_token contains claims.
    * Enable this for OIDC RP certification testing or when userinfo
@@ -174,6 +182,12 @@ export interface ExternalIdpAuthState {
    * interaction of the tenant: the callback records the sign-in's failures with it.
    */
   attemptInteractionId?: string;
+  /**
+   * The authorization request (challenge id) the sign-in answers: the callback holds it to that
+   * request's app (the interaction must have been started for it; with none, the app's own
+   * sign-in Flow holds).
+   */
+  flowChallengeId?: string;
   expiresAt: number;
   createdAt: number;
 }
@@ -269,6 +283,10 @@ export interface StitchingConfig {
 }
 
 export interface HandleIdentityParams {
+  /** Receiver-owned graph projection; never read from an upstream claim. */
+  mappedCustomClaims?: Record<string, string>;
+  /** Receiver-owned claims before graph projection, for policy evaluation and raw-claim storage. */
+  upstreamClaims?: UserInfo;
   provider: UpstreamProvider;
   userInfo: UserInfo;
   tokens: TokenResponse;
@@ -279,12 +297,40 @@ export interface HandleIdentityParams {
    * for that email (and, when the tenant requires it, only when the provider verified it).
    */
   invitation?: { invitedEmail: string | null; requireVerifiedEmail: boolean };
+  /**
+   * False when this sign-in may not create an account: a tenant in lite mode creates one only for
+   * a sign-in begun at a lite start, whose proof of work also met the sign-up requirement.
+   */
+  accountCreationAllowed?: boolean;
+  /**
+   * Reads the `external_email_check` of the registration Flow this sign-in runs (null: it runs
+   * none, so nothing extra is checked). Called only where an account would be created; a
+   * sign-in that finds its account never reads it. A sign-in that would create an account the
+   * policy asks to have its address checked creates none.
+   */
+  /**
+   * The sign-up policy an account made here is held to (the registration Flow the start named,
+   * else the tenant's own), read only where an account would be made. Null: none applies.
+   */
+  loadSignUpPolicy?: () => Promise<{ policy: RegistrationPolicy; profileRef: string } | null>;
+  /**
+   * True for a re-authentication, which has its own switch. Any other sign-in that finds an
+   * existing account signs in to it only with a provider the tenant lets sign people in
+   * (whatever its start was for: a sign-up that finds the account is a sign-in).
+   */
+  reauthentication?: boolean;
 }
 
 export interface HandleIdentityReadyResult {
   status: 'ready';
   userId: string;
   isNewUser: boolean;
+  /**
+   * True where this sign-in finished creating an account an earlier one provisioned (a sign-up,
+   * as a new account is), though the account is not new (isNewUser false: its invitation, if
+   * any, was the earlier sign-in's).
+   */
+  finishedAccountCreation?: true;
   linkedIdentityId: string;
   stitchedFromExisting: boolean;
   /** Roles assigned during JIT provisioning */
@@ -293,8 +339,8 @@ export interface HandleIdentityReadyResult {
     scope_type: string;
     scope_target: string;
   }>;
-  /** Organizations joined during JIT provisioning */
-  orgs_joined?: string[];
+  /** Groups joined during JIT provisioning (by the matched rules) */
+  groups_joined?: string[];
   /** Attributes set during JIT provisioning */
   attributes_set?: Array<{
     name: string;
@@ -309,7 +355,7 @@ export interface HandleIdentityPendingResult {
   stitchedFromExisting: false;
   linkedIdentityId?: string;
   roles_assigned?: HandleIdentityReadyResult['roles_assigned'];
-  orgs_joined?: HandleIdentityReadyResult['orgs_joined'];
+  groups_joined?: HandleIdentityReadyResult['groups_joined'];
   attributes_set?: HandleIdentityReadyResult['attributes_set'];
   accountId: string;
   operationId: string;

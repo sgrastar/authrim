@@ -1,17 +1,21 @@
 <script lang="ts">
-	import { t, type MessageKey } from '$lib/i18n/i18n.svelte';
-	import Callout from '$lib/ui/patterns/Callout.svelte';
-	import CheckboxRow from '$lib/ui/patterns/CheckboxRow.svelte';
-	import ListField from '$lib/ui/patterns/ListField.svelte';
-	import SelectRow from '$lib/ui/patterns/SelectRow.svelte';
-	import TextRow from '$lib/ui/patterns/TextRow.svelte';
-	import ToggleRow from '$lib/ui/patterns/ToggleRow.svelte';
+	import { t, type MessageKey } from '#lib/i18n/i18n.svelte.js';
+	import Checkbox from '#lib/ui/primitives/Checkbox.svelte';
+	import Callout from '#lib/ui/patterns/Callout.svelte';
+	import CheckboxRow from '#lib/ui/patterns/CheckboxRow.svelte';
+	import ListField from '#lib/ui/patterns/ListField.svelte';
+	import SelectRow from '#lib/ui/patterns/SelectRow.svelte';
+	import TextRow from '#lib/ui/patterns/TextRow.svelte';
+	import ToggleRow from '#lib/ui/patterns/ToggleRow.svelte';
 	import OurDetails from './OurDetails.svelte';
+	import PublicClientKeys from './PublicClientKeys.svelte';
 	import {
 		APP_TYPES,
 		defaultsForAppType,
 		TENANT_ISSUER,
 		redirectUriProblem,
+		callbackOrigins,
+		relatedOriginProblem,
 		type AppType,
 		type RpForm
 	} from './connection-model';
@@ -24,11 +28,28 @@
 	interface Props {
 		step: string;
 		form: RpForm;
+		live?: boolean;
+		/** Saved settings never change application type or credential family. */
+		editing?: boolean;
+		allowIncomplete?: boolean;
+		storedAuthMethod?: string | null;
+		storedPkce?: boolean | null;
 	}
 
-	let { step, form = $bindable() }: Props = $props();
+	let {
+		step,
+		form = $bindable(),
+		live = false,
+		editing = false,
+		allowIncomplete = !editing,
+		storedAuthMethod = null,
+		storedPkce = null
+	}: Props = $props();
 
-	const secretless = $derived(form.appType !== 'web');
+	const secretless = $derived(editing ? storedAuthMethod === 'none' : form.appType !== 'web');
+	const secretAuth = $derived(
+		storedAuthMethod === 'client_secret_basic' || storedAuthMethod === 'client_secret_post'
+	);
 
 	/** What the chosen way of proving itself means, under the dropdown. */
 	const AUTH_DESCRIPTION: Record<string, MessageKey> = {
@@ -56,19 +77,25 @@
 	}
 </script>
 
-{#if step === 'rp-app'}
-	<TextRow label={t('sf.row.name')} hint={t('sf.rp.nameHint')} bind:value={form.name} />
-	<SelectRow
-		label={t('sf.row.appType')}
-		value={form.appType}
-		onchange={chooseAppType}
-		hint={appTypeDescription}
-		options={[
-			{ value: 'web', label: t(APP_TYPES.web) },
-			{ value: 'spa', label: t(APP_TYPES.spa) },
-			{ value: 'native', label: t(APP_TYPES.native) }
-		]}
+{#if step === 'rp-app' || step === 'rp-name'}
+	<TextRow
+		required={live}
+		label={t('sf.row.name')}
+		hint={t('sf.rp.nameHint')}
+		bind:value={form.name}
 	/>
+	{#if step === 'rp-app'}<SelectRow
+			label={t('sf.row.appType')}
+			value={form.appType}
+			onchange={chooseAppType}
+			hint={appTypeDescription}
+			options={[
+				{ value: 'web', label: t(APP_TYPES.web) },
+				{ value: 'spa', label: t(APP_TYPES.spa) },
+				{ value: 'native', label: t(APP_TYPES.native) }
+			]}
+		/>
+	{/if}
 {:else if step === 'rp-share'}
 	<OurDetails
 		items={[
@@ -90,33 +117,74 @@
 		hint={t('sf.rp.redirectHint')}
 		placeholder="https://app.example.com/callback"
 		addLabel={t('sf.rp.addRedirect')}
+		required={editing && !allowIncomplete}
 		mono
-		required
 		validate={redirectUriProblem}
 		bind:values={form.redirectUris}
 	/>
+	<Checkbox
+		bind:checked={form.relatedOriginsEnabled}
+		description={t('sf.rp.relatedOriginsHint')}
+		onchange={(event) => {
+			if (event.currentTarget.checked && !form.relatedOrigins?.length)
+				form.relatedOrigins = callbackOrigins(form.redirectUris);
+		}}>{t('sf.rp.relatedOrigins')}</Checkbox
+	>
+	{#if form.relatedOriginsEnabled}
+		<ListField
+			label={t('sf.rp.relatedDomains')}
+			hint={t('sf.rp.relatedDomainsHint')}
+			placeholder="https://app.example.com"
+			addLabel={t('sf.rp.addRelatedDomain')}
+			required
+			mono
+			max={100}
+			validate={relatedOriginProblem}
+			bind:values={form.relatedOrigins}
+		/>
+	{/if}
 {:else if step === 'rp-signin'}
-	<SelectRow
-		label={t('sf.rp.authLabel')}
-		value={form.authMethod}
-		onchange={(value) => (form.authMethod = value)}
-		hint={authDescription}
-		options={[
-			{ value: 'client_secret_basic', label: t('sf.rp.auth.basic'), disabled: secretless },
-			{ value: 'client_secret_post', label: t('sf.rp.auth.post'), disabled: secretless },
-			{ value: 'private_key_jwt', label: t('sf.rp.auth.jwt'), disabled: secretless },
-			{ value: 'none', label: t('sf.rp.auth.none'), disabled: !secretless }
-		]}
-	/>
+	{#if editing && !secretAuth && storedAuthMethod !== 'private_key_jwt'}
+		<Callout tone="info"
+			>{t('sf.live.authReadonly', { method: storedAuthMethod ?? t('sf.live.unset') })}</Callout
+		>
+	{:else}
+		<SelectRow
+			label={t('sf.rp.authLabel')}
+			value={form.authMethod}
+			onchange={(value) => (form.authMethod = value)}
+			hint={authDescription}
+			options={[
+				{ value: 'client_secret_basic', label: t('sf.rp.auth.basic'), disabled: secretless },
+				{ value: 'client_secret_post', label: t('sf.rp.auth.post'), disabled: secretless },
+				{
+					value: 'private_key_jwt',
+					label: t('sf.rp.auth.jwt'),
+					disabled:
+						secretless || (live && form.appType !== 'web' && storedAuthMethod !== 'private_key_jwt')
+				},
+				{ value: 'none', label: t('sf.rp.auth.none'), disabled: !secretless }
+			].filter((option) =>
+				editing
+					? option.value === 'private_key_jwt' ||
+						(secretAuth && ['client_secret_basic', 'client_secret_post'].includes(option.value))
+					: true
+			)}
+		/>
+	{/if}
+	{#if live && form.authMethod === 'private_key_jwt'}<PublicClientKeys
+			bind:form
+			allowEmpty={allowIncomplete}
+		/>{/if}
 	{#if secretless}
 		<Callout tone="info">{t('sf.rp.pkceOnly')}</Callout>
 	{/if}
-	<ToggleRow
-		label={t('sf.rp.requirePkce')}
-		description={secretless ? t('sf.rp.pkceAlways') : t('sf.rp.pkceRecommended')}
-		bind:checked={form.pkce}
-		disabled={secretless}
-	/>
+	{#if !editing || storedPkce !== null}<ToggleRow
+			label={t('sf.rp.requirePkce')}
+			description={secretless ? t('sf.rp.pkceAlways') : t('sf.rp.pkceRecommended')}
+			bind:checked={form.pkce}
+			disabled={secretless && (!editing || form.pkce)}
+		/>{:else}<Callout tone="info">{t('sf.live.pkceUnset')}</Callout>{/if}
 {:else if step === 'rp-info'}
 	<CheckboxRow
 		label={t('sf.rp.scopesTitle')}

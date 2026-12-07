@@ -1,9 +1,15 @@
 openapi: 3.2.0
 info:
   title: Authrim External Identity Bridge API
-  version: 0.5.0
+  version: 0.5.1
   description: >
     Browser continuation endpoints owned by the external identity bridge.
+    An external sign-in bound to an RP login service Flow signs in existing accounts only.
+    Account creation and provisioning completion require a live RP registration interaction;
+    no tenant registration Flow is substituted for an RP login or expired interaction.
+    Ordinary RP cookie handoffs require the same user and AS session that completed the
+    assigned service Flow. Credential-only handoffs are continued through Runtime authentication
+    and receive a final exchange artifact after completion.
 
     When coordinated SAML DR export is enabled, every operation can additionally return HTTP 503
     while source updates are paused or update admission is unavailable. This availability response
@@ -11,6 +17,66 @@ info:
     "Service temporarily unavailable" (no response body for HEAD). Clients may retry after the
     indicated delay; a failed response does not establish whether an earlier write completed.
 paths:
+  /api/admin/external-providers/{id}:
+    get:
+      summary: Read public upstream provider settings and version.
+      description: Requires admin:external_providers:read in the current tenant. Stored credentials are represented by presence flags and never returned.
+      security:
+        - adminBearer: []
+        - adminSessionCookie: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Sanitized provider record with integer updatedAt and public runtime settings.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        '403':
+          description: Insufficient permission.
+        '404':
+          description: No provider in the current tenant.
+    put:
+      summary: Partially update upstream provider settings with version protection.
+      description: >-
+        Requires admin:external_providers:write and the existing trust-update step-up through the
+        Management Admin API. The optional expected_updated_at is the integer updatedAt from GET.
+        A stale or concurrent update returns 409. All updates use a conditional SQL write so they
+        cannot replace another request's intervening changes. Omitted credentials, attribute
+        mappings, provider quirks and unknown settings are preserved. Public settings use the
+        existing runtime fields; this operation adds no new OAuth flow or credential lifecycle.
+      security:
+        - adminBearer: []
+        - adminSessionCookie: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpstreamAdvancedUpdate'
+      responses:
+        '200':
+          description: Sanitized stored provider with its new updatedAt.
+        '400':
+          description: Invalid metadata, value bounds or public HTTPS endpoint URL.
+        '403':
+          description: Insufficient permission or cancelled trust-update step-up.
+        '404':
+          description: No provider in the current tenant.
+        '409':
+          description: Loaded version is stale or a concurrent write won the conditional update.
   /auth/external/{provider}/start:
     get:
       operationId: startExternalIdentityLogin
@@ -20,7 +86,19 @@ paths:
         code_challenge and code_challenge_method=S256. A one-use link_intent issued for the current
         browser session starts account linking instead; runtime_interaction_id is ignored for
         linking. The optional interaction association does not alter provider selection,
-        client redirect validation, PKCE, or the normal authorization redirect.
+        client redirect validation, PKCE, or the normal authorization redirect. A tenant in lite
+        Login UI mode starts only with lite_txn and lite_grant (a one-time start grant of the
+        browser's lite transaction, bound to its __Host-authrim_lite cookie, the provider as named
+        in the path and the tenant's current lite policy revision); such a start ignores every other query
+        parameter and takes the client, the authorization challenge and the interaction from the
+        transaction and the grant, and returns to the lite /callback with lite_txn and lite_grant
+        (its failures too). A sign-in checks the provider's sign-in switch, a sign-up
+        (purpose=signup, or a lite transaction made for sign-up) its sign-up switch; the callback
+        then lets it sign in to an existing account only while sign-in is on, and create one only
+        while sign-up is on. The optional scope selects Authrim/RP token scopes, independently
+        of the upstream provider's administrator-configured scopes. It is bound to the stored
+        browser request and preserved through either code or SSO handoff issuance. The token
+        endpoint enforces the client's scope ceiling; a callback cannot replace the saved scope.
       parameters:
         - name: provider
           in: path
@@ -33,6 +111,12 @@ paths:
           description: Required for sign-in; not required for a validated account-link intent.
           schema:
             type: string
+        - name: scope
+          in: query
+          description: Space-delimited Authrim token scopes; ignored for lite and account-link starts. This does not change upstream provider scopes.
+          schema:
+            type: string
+            maxLength: 2048
         - name: code_challenge
           in: query
           description: The client's PKCE challenge, required for sign-in.
@@ -51,6 +135,35 @@ paths:
         - name: link_intent
           in: query
           description: One-use account-link intent bound to the current browser session.
+          schema:
+            type: string
+        - name: purpose
+          in: query
+          required: false
+          description: >-
+            signup when started from the sign-up screen: the start checks the provider's sign-up
+            switch and verifies human verification for sign-up (with the sign-in requirement as
+            well). Any other value, or none, is a sign-in; a link, a re-authentication and a silent
+            sign-in (prompt=none) are never a sign-up. Ignored for a lite Login UI tenant.
+          schema:
+            type: string
+            enum:
+              - login
+              - signup
+        - name: lite_txn
+          in: query
+          required: false
+          description: >-
+            Lite Login UI tenants only: the browser's lite transaction holding the start grant.
+          schema:
+            type: string
+        - name: lite_grant
+          in: query
+          required: false
+          description: >-
+            Lite Login UI tenants only: the one-time start grant to consume. Without a grant that
+            can be consumed for this browser and provider, the start answers 403
+            lite_mode_endpoint_unavailable before anything else is done.
           schema:
             type: string
         - name: runtime_interaction_id
@@ -76,7 +189,10 @@ paths:
         '400':
           description: Existing sign-in validation failed, such as missing client PKCE or invalid human verification.
         '403':
-          description: The provider is not permitted for the requested sign-in or re-authentication.
+          description: >-
+            The provider is not permitted for the requested sign-in, sign-up or re-authentication, or a
+            lite Login UI tenant's start has no start grant it can consume
+            (lite_mode_endpoint_unavailable).
         '404':
           description: The provider is unknown or disabled, or a signup invitation is unavailable.
         '429':
@@ -94,7 +210,19 @@ paths:
         code_challenge and code_challenge_method=S256. A one-use link_intent issued for the current
         browser session starts account linking instead; runtime_interaction_id is ignored for
         linking. The optional interaction association does not alter provider selection,
-        client redirect validation, PKCE, or the normal authorization redirect.
+        client redirect validation, PKCE, or the normal authorization redirect. A tenant in lite
+        Login UI mode starts only with lite_txn and lite_grant (a one-time start grant of the
+        browser's lite transaction, bound to its __Host-authrim_lite cookie, the provider as named
+        in the path and the tenant's current lite policy revision); such a start ignores every other query
+        parameter and takes the client, the authorization challenge and the interaction from the
+        transaction and the grant, and returns to the lite /callback with lite_txn and lite_grant
+        (its failures too). A sign-in checks the provider's sign-in switch, a sign-up
+        (purpose=signup, or a lite transaction made for sign-up) its sign-up switch; the callback
+        then lets it sign in to an existing account only while sign-in is on, and create one only
+        while sign-up is on. The optional scope selects Authrim/RP token scopes, independently
+        of the upstream provider's administrator-configured scopes. It is bound to the stored
+        browser request and preserved through either code or SSO handoff issuance. The token
+        endpoint enforces the client's scope ceiling; a callback cannot replace the saved scope.
       parameters:
         - name: provider
           in: path
@@ -107,6 +235,12 @@ paths:
           description: Required for sign-in; not required for a validated account-link intent.
           schema:
             type: string
+        - name: scope
+          in: query
+          description: Space-delimited Authrim token scopes; ignored for lite and account-link starts. This does not change upstream provider scopes.
+          schema:
+            type: string
+            maxLength: 2048
         - name: code_challenge
           in: query
           description: The client's PKCE challenge, required for sign-in.
@@ -125,6 +259,35 @@ paths:
         - name: link_intent
           in: query
           description: One-use account-link intent bound to the current browser session.
+          schema:
+            type: string
+        - name: purpose
+          in: query
+          required: false
+          description: >-
+            signup when started from the sign-up screen: the start checks the provider's sign-up
+            switch and verifies human verification for sign-up (with the sign-in requirement as
+            well). Any other value, or none, is a sign-in; a link, a re-authentication and a silent
+            sign-in (prompt=none) are never a sign-up. Ignored for a lite Login UI tenant.
+          schema:
+            type: string
+            enum:
+              - login
+              - signup
+        - name: lite_txn
+          in: query
+          required: false
+          description: >-
+            Lite Login UI tenants only: the browser's lite transaction holding the start grant.
+          schema:
+            type: string
+        - name: lite_grant
+          in: query
+          required: false
+          description: >-
+            Lite Login UI tenants only: the one-time start grant to consume. Without a grant that
+            can be consumed for this browser and provider, the start answers 403
+            lite_mode_endpoint_unavailable before anything else is done.
           schema:
             type: string
         - name: runtime_interaction_id
@@ -150,7 +313,10 @@ paths:
         '400':
           description: Existing sign-in validation failed, such as missing client PKCE or invalid human verification.
         '403':
-          description: The provider is not permitted for the requested sign-in or re-authentication.
+          description: >-
+            The provider is not permitted for the requested sign-in, sign-up or re-authentication, or a
+            lite Login UI tenant's start has no start grant it can consume
+            (lite_mode_endpoint_unavailable).
         '404':
           description: The provider is unknown or disabled, or a signup invitation is unavailable.
         '429':
@@ -351,10 +517,193 @@ paths:
               schema:
                 type: string
                 format: uri
+  /handoff/finalize:
+    post:
+      operationId: finalizeExternalHandoff
+      summary: Finalize a handoff into an HttpOnly session cookie
+      description: >-
+        Redeems the one-time handoff for its client and saved state. Origin, or Referer when
+        Origin is absent, must match a registered client redirect origin. Returns a managed
+        HttpOnly session cookie and no OAuth token material. External IdP handoffs enforce the
+        current assigned service Flow and recorded interaction before creating an RP session;
+        a refused method or missing profile returns 403, and unreadable policy returns 503.
+        SAML cookie handoffs retain their protocol-specific validation. An app proxy must pin
+        client_id to its server-owned value. response_mode cannot select token issuance here.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [handoff_token, state, client_id]
+              properties:
+                handoff_token:
+                  type: string
+                state:
+                  type: string
+                client_id:
+                  type: string
+      responses:
+        '200':
+          description: Managed session established; redirect_url is data for application navigation.
+          headers:
+            Set-Cookie:
+              schema:
+                type: string
+              description: HttpOnly managed session cookie; never copy its credential into JSON.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [ok, expires_in, redirect_url]
+                properties:
+                  ok:
+                    type: boolean
+                    const: true
+                  expires_in:
+                    type: integer
+                    minimum: 1
+                  redirect_url:
+                    type: string
+        '400':
+          description: Missing fields, invalid state, expired or replayed handoff.
+        '401':
+          description: Unknown or disabled client, or unavailable source session.
+        '403':
+          description: Origin or current service authentication policy refused the request.
+        '429':
+          description: Too many handoff attempts.
+        '500':
+          description: Internal error.
+        '503':
+          description: Provider or Flow policy could not be read; no RP session created.
+  /auth/external/handoff/finalize:
+    post:
+      operationId: finalizeExternalHandoffAuthAlias
+      summary: Finalize a handoff into an HttpOnly session cookie
+      description: >-
+        Redeems the one-time handoff for its client and saved state. Origin, or Referer when
+        Origin is absent, must match a registered client redirect origin. Returns a managed
+        HttpOnly session cookie and no OAuth token material. External IdP handoffs enforce the
+        current assigned service Flow and recorded interaction before creating an RP session;
+        a refused method or missing profile returns 403, and unreadable policy returns 503.
+        SAML cookie handoffs retain their protocol-specific validation. An app proxy must pin
+        client_id to its server-owned value. response_mode cannot select token issuance here.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [handoff_token, state, client_id]
+              properties:
+                handoff_token:
+                  type: string
+                state:
+                  type: string
+                client_id:
+                  type: string
+      responses:
+        '200':
+          description: Managed session established; redirect_url is data for application navigation.
+          headers:
+            Set-Cookie:
+              schema:
+                type: string
+              description: HttpOnly managed session cookie; never copy its credential into JSON.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [ok, expires_in, redirect_url]
+                properties:
+                  ok:
+                    type: boolean
+                    const: true
+                  expires_in:
+                    type: integer
+                    minimum: 1
+                  redirect_url:
+                    type: string
+        '400':
+          description: Missing fields, invalid state, expired or replayed handoff.
+        '401':
+          description: Unknown or disabled client, or unavailable source session.
+        '403':
+          description: Origin or current service authentication policy refused the request.
+        '429':
+          description: Too many handoff attempts.
+        '500':
+          description: Internal error.
+        '503':
+          description: Provider or Flow policy could not be read; no RP session created.
+  /api/external/handoff/finalize:
+    post:
+      operationId: finalizeExternalHandoffApiAlias
+      summary: Finalize a handoff into an HttpOnly session cookie
+      description: >-
+        Redeems the one-time handoff for its client and saved state. Origin, or Referer when
+        Origin is absent, must match a registered client redirect origin. Returns a managed
+        HttpOnly session cookie and no OAuth token material. External IdP handoffs enforce the
+        current assigned service Flow and recorded interaction before creating an RP session;
+        a refused method or missing profile returns 403, and unreadable policy returns 503.
+        SAML cookie handoffs retain their protocol-specific validation. An app proxy must pin
+        client_id to its server-owned value. response_mode cannot select token issuance here.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [handoff_token, state, client_id]
+              properties:
+                handoff_token:
+                  type: string
+                state:
+                  type: string
+                client_id:
+                  type: string
+      responses:
+        '200':
+          description: Managed session established; redirect_url is data for application navigation.
+          headers:
+            Set-Cookie:
+              schema:
+                type: string
+              description: HttpOnly managed session cookie; never copy its credential into JSON.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [ok, expires_in, redirect_url]
+                properties:
+                  ok:
+                    type: boolean
+                    const: true
+                  expires_in:
+                    type: integer
+                    minimum: 1
+                  redirect_url:
+                    type: string
+        '400':
+          description: Missing fields, invalid state, expired or replayed handoff.
+        '401':
+          description: Unknown or disabled client, or unavailable source session.
+        '403':
+          description: Origin or current service authentication policy refused the request.
+        '429':
+          description: Too many handoff attempts.
+        '500':
+          description: Internal error.
+        '503':
+          description: Provider or Flow policy could not be read; no RP session created.
   /handoff/verify:
     post:
       operationId: verifyExternalHandoff
-      summary: Exchange a handoff token for a DPoP-bound access token
+      summary: Redeem an external handoff with proof of possession
       description: >-
         Redeems the one-time handoff artifact an external IdP login produced, for the client and
         state it was bound to, and returns an access token bound to the DPoP proof's key. With
@@ -364,6 +713,15 @@ paths:
         temporarily_unavailable. Neither refusal spends the artifact. The request must come from
         an origin of the client's registered redirect URIs, given by Origin or, without it,
         Referer; a request with neither, or from another origin, is refused with 403.
+        For canonical SDK OAuth tokens, send response_mode=direct_auth with S256 PKCE.
+        This returns only direct_auth_artifact, expires_in (60 seconds), and provider_id.
+        Redeem the artifact at /token with the direct-auth-finish grant, matching provider_id,
+        client_id, browser channel, code_verifier and DPoP proof. This mode never creates
+        an opaque RP session and does not accept a SAML cookie handoff. Legacy requests
+        without response_mode retain the DPoP-bound opaque RP session response. Opaque session issuance
+        also checks the current assigned service Flow and the handoff's recorded interaction.
+        A refused method or missing profile returns 403 access_denied; unreadable Flow policy
+        returns 503 temporarily_unavailable. Neither refusal creates an RP session.
       parameters:
         - name: DPoP
           in: header
@@ -388,7 +746,7 @@ paths:
               $ref: '#/components/schemas/HandoffVerifyRequest'
       responses:
         '200':
-          description: A DPoP-bound access token (and, when included, the session and user).
+          description: A DPoP-bound opaque session token, or a canonical one-use Direct Auth artifact in direct_auth mode.
           content:
             application/json:
               schema:
@@ -437,7 +795,7 @@ paths:
   /auth/external/handoff/verify:
     post:
       operationId: verifyExternalHandoffAuthPath
-      summary: Exchange a handoff token for a DPoP-bound access token (alternative path)
+      summary: Redeem an external handoff with proof of possession (alternative path)
       description: >-
         Redeems the one-time handoff artifact an external IdP login produced, for the client and
         state it was bound to, and returns an access token bound to the DPoP proof's key. With
@@ -447,6 +805,15 @@ paths:
         temporarily_unavailable. Neither refusal spends the artifact. The request must come from
         an origin of the client's registered redirect URIs, given by Origin or, without it,
         Referer; a request with neither, or from another origin, is refused with 403.
+        For canonical SDK OAuth tokens, send response_mode=direct_auth with S256 PKCE.
+        This returns only direct_auth_artifact, expires_in (60 seconds), and provider_id.
+        Redeem the artifact at /token with the direct-auth-finish grant, matching provider_id,
+        client_id, browser channel, code_verifier and DPoP proof. This mode never creates
+        an opaque RP session and does not accept a SAML cookie handoff. Legacy requests
+        without response_mode retain the DPoP-bound opaque RP session response. Opaque session issuance
+        also checks the current assigned service Flow and the handoff's recorded interaction.
+        A refused method or missing profile returns 403 access_denied; unreadable Flow policy
+        returns 503 temporarily_unavailable. Neither refusal creates an RP session.
       parameters:
         - name: DPoP
           in: header
@@ -471,7 +838,7 @@ paths:
               $ref: '#/components/schemas/HandoffVerifyRequest'
       responses:
         '200':
-          description: A DPoP-bound access token (and, when included, the session and user).
+          description: A DPoP-bound opaque session token, or a canonical one-use Direct Auth artifact in direct_auth mode.
           content:
             application/json:
               schema:
@@ -520,7 +887,7 @@ paths:
   /api/external/handoff/verify:
     post:
       operationId: verifyExternalHandoffApiPath
-      summary: Exchange a handoff token for a DPoP-bound access token (alternative path)
+      summary: Redeem an external handoff with proof of possession (alternative path)
       description: >-
         Redeems the one-time handoff artifact an external IdP login produced, for the client and
         state it was bound to, and returns an access token bound to the DPoP proof's key. With
@@ -530,6 +897,15 @@ paths:
         temporarily_unavailable. Neither refusal spends the artifact. The request must come from
         an origin of the client's registered redirect URIs, given by Origin or, without it,
         Referer; a request with neither, or from another origin, is refused with 403.
+        For canonical SDK OAuth tokens, send response_mode=direct_auth with S256 PKCE.
+        This returns only direct_auth_artifact, expires_in (60 seconds), and provider_id.
+        Redeem the artifact at /token with the direct-auth-finish grant, matching provider_id,
+        client_id, browser channel, code_verifier and DPoP proof. This mode never creates
+        an opaque RP session and does not accept a SAML cookie handoff. Legacy requests
+        without response_mode retain the DPoP-bound opaque RP session response. Opaque session issuance
+        also checks the current assigned service Flow and the handoff's recorded interaction.
+        A refused method or missing profile returns 403 access_denied; unreadable Flow policy
+        returns 503 temporarily_unavailable. Neither refusal creates an RP session.
       parameters:
         - name: DPoP
           in: header
@@ -554,7 +930,7 @@ paths:
               $ref: '#/components/schemas/HandoffVerifyRequest'
       responses:
         '200':
-          description: A DPoP-bound access token (and, when included, the session and user).
+          description: A DPoP-bound opaque session token, or a canonical one-use Direct Auth artifact in direct_auth mode.
           content:
             application/json:
               schema:
@@ -600,8 +976,231 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/OAuthError'
+  /auth/external/{provider}/data-deletion:
+    post:
+      operationId: receiveFacebookDataDeletionRequest
+      summary: Facebook Data Deletion Request Callback
+      description: >-
+        Called by Meta with a `signed_request` signed by the provider's app secret (HMAC-SHA256;
+        `issued_at` must be within `external_idp.signed_request_max_age_seconds`). Unlinks the
+        person's Facebook identity and erases the data received from Facebook (linked identity,
+        profile values and upstream tokens); the Authrim account is kept. The status of a
+        request that needs the operator's individual handling is `operator_action_required`,
+        which gives no reason. The answer is the same whether or not the person had a link.
+      parameters:
+        - $ref: '#/components/parameters/FacebookProvider'
+      requestBody:
+        $ref: '#/components/requestBodies/FacebookSignedRequest'
+      responses:
+        '200':
+          description: The request was processed; Meta shows the person the status URL and code.
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                const: no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FacebookDataDeletionResponse'
+        '400':
+          description: >-
+            The signed request is missing, malformed, wrongly signed, not HMAC-SHA256, stale, a
+            login-flow request (carries `code` or `oauth_token`), or one already processed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OAuthError'
+        '404':
+          description: No Facebook Login provider of this tenant has this id or slug.
+        '500':
+          description: The app secret is unavailable or the unlink could not be completed safely.
+        '503':
+          description: >-
+            `temporarily_unavailable`: another change to how the account signs in is running, or
+            the account is being deleted (the deletion erases the link) and nothing was done
+            here. Retry after the Retry-After delay. Never recorded as done. A suspended or
+            locked account is unlinked like an active one.
+  /auth/external/{provider}/data-deletion/{code}:
+    get:
+      operationId: getFacebookDataDeletionStatus
+      summary: Status of a Facebook data deletion request
+      description: >-
+        Public: the confirmation code is the only key. Shows only the request's state, as an HTML
+        page, or as JSON when the request accepts `application/json` and not `text/html`.
+      parameters:
+        - $ref: '#/components/parameters/FacebookProvider'
+        - name: code
+          in: path
+          required: true
+          schema:
+            type: string
+            pattern: '^[A-Za-z0-9_-]{22}$'
+      responses:
+        '200':
+          description: The request's state.
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                const: no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FacebookDataDeletionStatus'
+            text/html:
+              schema:
+                type: string
+        '404':
+          description: No request has this confirmation code for this provider.
+  /api/external/{provider}/data-deletion:
+    post:
+      operationId: receiveFacebookDataDeletionRequestApi
+      summary: Facebook Data Deletion Request Callback
+      description: >-
+        Called by Meta with a `signed_request` signed by the provider's app secret (HMAC-SHA256;
+        `issued_at` must be within `external_idp.signed_request_max_age_seconds`). Unlinks the
+        person's Facebook identity and erases the data received from Facebook (linked identity,
+        profile values and upstream tokens); the Authrim account is kept. The status of a
+        request that needs the operator's individual handling is `operator_action_required`,
+        which gives no reason. The answer is the same whether or not the person had a link.
+      parameters:
+        - $ref: '#/components/parameters/FacebookProvider'
+      requestBody:
+        $ref: '#/components/requestBodies/FacebookSignedRequest'
+      responses:
+        '200':
+          description: The request was processed; Meta shows the person the status URL and code.
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                const: no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FacebookDataDeletionResponse'
+        '400':
+          description: >-
+            The signed request is missing, malformed, wrongly signed, not HMAC-SHA256, stale, a
+            login-flow request (carries `code` or `oauth_token`), or one already processed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OAuthError'
+        '404':
+          description: No Facebook Login provider of this tenant has this id or slug.
+        '500':
+          description: The app secret is unavailable or the unlink could not be completed safely.
+        '503':
+          description: >-
+            `temporarily_unavailable`: another change to how the account signs in is running, or
+            the account is being deleted (the deletion erases the link) and nothing was done
+            here. Retry after the Retry-After delay. Never recorded as done. A suspended or
+            locked account is unlinked like an active one.
+  /api/external/{provider}/data-deletion/{code}:
+    get:
+      operationId: getFacebookDataDeletionStatusApi
+      summary: Status of a Facebook data deletion request
+      description: >-
+        Public: the confirmation code is the only key. Shows only the request's state, as an HTML
+        page, or as JSON when the request accepts `application/json` and not `text/html`.
+      parameters:
+        - $ref: '#/components/parameters/FacebookProvider'
+        - name: code
+          in: path
+          required: true
+          schema:
+            type: string
+            pattern: '^[A-Za-z0-9_-]{22}$'
+      responses:
+        '200':
+          description: The request's state.
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                const: no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FacebookDataDeletionStatus'
+            text/html:
+              schema:
+                type: string
+        '404':
+          description: No request has this confirmation code for this provider.
+  /auth/external/{provider}/deauthorize:
+    post:
+      operationId: receiveFacebookDeauthorization
+      summary: Facebook Deauthorize Callback
+      description: >-
+        Called by Meta with a `signed_request` when the person removes the app. Verified and
+        handled like the data deletion callback (unlink, account kept), but
+        no status record is kept.
+      parameters:
+        - $ref: '#/components/parameters/FacebookProvider'
+      requestBody:
+        $ref: '#/components/requestBodies/FacebookSignedRequest'
+      responses:
+        '200':
+          description: The request was processed.
+        '400':
+          description: >-
+            The signed request is missing, malformed, wrongly signed, not HMAC-SHA256, stale, a
+            login-flow request (carries `code` or `oauth_token`), or one already processed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OAuthError'
+        '404':
+          description: No Facebook Login provider of this tenant has this id or slug.
+        '500':
+          description: The app secret is unavailable or the unlink could not be completed safely.
+        '503':
+          description: >-
+            Another change to how the account signs in is running, or the account is being deleted
+            (nothing was done); retry later.
+  /api/external/{provider}/deauthorize:
+    post:
+      operationId: receiveFacebookDeauthorizationApi
+      summary: Facebook Deauthorize Callback
+      description: >-
+        Called by Meta with a `signed_request` when the person removes the app. Verified and
+        handled like the data deletion callback (unlink, account kept), but
+        no status record is kept.
+      parameters:
+        - $ref: '#/components/parameters/FacebookProvider'
+      requestBody:
+        $ref: '#/components/requestBodies/FacebookSignedRequest'
+      responses:
+        '200':
+          description: The request was processed.
+        '400':
+          description: >-
+            The signed request is missing, malformed, wrongly signed, not HMAC-SHA256, stale, a
+            login-flow request (carries `code` or `oauth_token`), or one already processed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OAuthError'
+        '404':
+          description: No Facebook Login provider of this tenant has this id or slug.
+        '500':
+          description: The app secret is unavailable or the unlink could not be completed safely.
+        '503':
+          description: >-
+            Another change to how the account signs in is running, or the account is being deleted
+            (nothing was done); retry later.
 components:
   securitySchemes:
+    adminBearer:
+      type: http
+      scheme: bearer
+    adminSessionCookie:
+      type: apiKey
+      in: cookie
+      name: authrim_admin_session
     authrimSession:
       type: apiKey
       in: cookie
@@ -611,7 +1210,110 @@ components:
       in: cookie
       name: authrim_external_provisioning_<digest-prefix>
       description: Dynamically named HttpOnly browser-binding cookie.
+  parameters:
+    FacebookProvider:
+      name: provider
+      in: path
+      required: true
+      description: The id or slug of a Facebook Login provider configuration of the tenant.
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 256
+  requestBodies:
+    FacebookSignedRequest:
+      required: true
+      content:
+        application/x-www-form-urlencoded:
+          schema:
+            $ref: '#/components/schemas/FacebookSignedRequestForm'
+        multipart/form-data:
+          schema:
+            $ref: '#/components/schemas/FacebookSignedRequestForm'
   schemas:
+    UpstreamAdvancedUpdate:
+      type: object
+      additionalProperties: true
+      properties:
+        expected_updated_at:
+          type: integer
+          minimum: 0
+        authorization_endpoint:
+          type: string
+          format: uri
+        token_endpoint:
+          type: string
+          format: uri
+        userinfo_endpoint:
+          type: string
+          format: uri
+        jwks_uri:
+          type: string
+          format: uri
+        token_endpoint_auth_method:
+          type: string
+          enum: [client_secret_basic, client_secret_post]
+        always_fetch_userinfo:
+          type: boolean
+        enable_sso:
+          type: boolean
+        profile_update_fields:
+          type: [array, 'null']
+          items:
+            type: string
+          description: Null follows the tenant; an empty list updates none; otherwise validated standard profile field names.
+        button_text:
+          type: string
+          maxLength: 256
+        button_color:
+          type: string
+          pattern: '^#[0-9a-fA-F]{6}$'
+        priority:
+          type: integer
+          minimum: -100000
+          maximum: 100000
+    FacebookSignedRequestForm:
+      type: object
+      required:
+        - signed_request
+      properties:
+        signed_request:
+          type: string
+          maxLength: 4096
+          description: '`<signature>.<payload>`, each base64url (Meta signed request).'
+    FacebookDataDeletionResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - url
+        - confirmation_code
+      properties:
+        url:
+          type: string
+          format: uri
+          description: The status page of the request.
+        confirmation_code:
+          type: string
+          pattern: '^[A-Za-z0-9_-]{22}$'
+    FacebookDataDeletionStatus:
+      type: object
+      additionalProperties: false
+      required:
+        - confirmation_code
+        - status
+      properties:
+        confirmation_code:
+          type: string
+          pattern: '^[A-Za-z0-9_-]{22}$'
+        status:
+          type: string
+          enum:
+            - pending
+            - completed
+            - operator_action_required
+          description: >-
+            `operator_action_required`: the request needs the service operator's individual
+            handling (no reason is given).
     HandoffVerifyRequest:
       type: object
       required:
@@ -625,6 +1327,18 @@ components:
           type: string
         client_id:
           type: string
+        response_mode:
+          type: string
+          enum: [direct_auth]
+          description: Return a one-use canonical Direct Auth artifact instead of an opaque RP session token.
+        code_challenge:
+          type: string
+          pattern: '^[A-Za-z0-9_-]{43}$'
+          description: Required with response_mode=direct_auth; S256 challenge for the subsequent token redemption.
+        code_challenge_method:
+          type: string
+          enum: [S256]
+          description: Required with response_mode=direct_auth.
     OAuthError:
       type: object
       required:

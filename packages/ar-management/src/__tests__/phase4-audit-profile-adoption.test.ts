@@ -8,11 +8,17 @@ vi.mock('@authrim/ar-lib-core', async (original) => ({
 
 const readLogs = vi.hoisted(() => vi.fn());
 vi.mock('@authrim/ar-lib-core/services/log-iceberg-read', () => ({
+  readLogIcebergNewestFirstPage: async () => null,
+  LogIcebergSnapshotExpiredError: class extends Error {},
+  LogIcebergOrderMismatchError: class extends Error {},
   readLogIcebergDataset: readLogs,
   loadLogIcebergProtectedDetail: vi.fn(async () => null),
 }));
 
 import { adminSecurityIpReputationHandler } from '../admin-security';
+
+// Admin operations are recorded through the forwarding shim (see the helper).
+vi.mock('../admin-operation-audit', () => import('./helpers/legacy-admin-audit-shim'));
 
 function createSqlAwareMockDB(
   handler: (

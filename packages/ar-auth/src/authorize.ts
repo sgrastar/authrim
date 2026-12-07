@@ -1,3 +1,4 @@
+import { resolveAuthorizationTarget } from './authorization-target';
 import type { Context } from 'hono';
 import type { ClientMetadata, Env } from '@authrim/ar-lib-core';
 import {
@@ -7,12 +8,17 @@ import {
   validateClientId,
   validateRedirectUri,
   validateScope,
+  isWalletClient,
+  walletScopeAllowed,
+  WALLET_ONLY_SCOPE,
   getClientAllowedScopes,
   validateState,
   validateNonce,
   isRedirectUriRegistered,
   redirectUriMatchOptionsFor,
   resolveEffectiveSettings,
+  readDefaultProfileLayer,
+  layerResolvedSettings,
   falRequiresDpop,
   falRequiresSignedPushedRequest,
   evaluateSessionAssurance,
@@ -47,7 +53,12 @@ import {
   getChallengeStoreByChallengeId,
   generateRegionAwareJti,
   createAuthContextFromHono,
+  loadAssignedServiceFlowProfileRefs,
+  loadInteractionFlowProfileRefs,
+  readSessionProfile,
+  sessionProfileSso,
   createAccountAuthContextFromHono,
+  resolveDisclosedServerClaims,
   createPIIContextFromHono,
   getTenantMetadataContextFromHono,
   resolveAccountDataContextFromHono,
@@ -73,9 +84,10 @@ import {
   getLogger,
   createLogger,
   // Consent Management
-  resolveConsentRequirements,
+  resolveStatementRequirements,
+  ssoConsentStatementsForTarget,
+  flowConditionAttributeReader,
   checkUserConsentSatisfaction,
-  getUserClaimsForRules,
   resolveClientTrustPolicy,
   resolveSignInConfirmationPolicy,
   // Settings Manager
@@ -84,11 +96,20 @@ import {
   OAUTH_CATEGORY_META,
   parseClaimsRequest,
   evaluateClaimsForTarget,
+  claimsRequestRestrictsSub,
+  deriveIDTokenSubject,
+  readAttributesOncePerRequest,
+  issuedSubjectClaims,
   buildStandardUserClaims,
   standardUserAttributeNames,
   canonicalProjectionToOIDCClaimsUser,
   hasSAORulesForTarget,
-  normalizeAttributeReleaseConsentPolicy,
+  readInformationReleaseConsentSetting,
+  automaticReleaseApproval,
+  reusableReleaseApproval,
+  findReleaseConsentRecord,
+  readReleaseApproval,
+  RELEASE_APPROVAL_CLAIM,
   resolveProtocolSettings,
   type FAPIProtocolSettings,
   type OIDCProtocolSettings,
@@ -154,7 +175,8 @@ import { type FAL } from '@authrim/ar-lib-core';
 import { getRequestIssuer } from './issuer';
 import type { FAPI2MessageSigningConfig } from './fapi-message-signing';
 import { timeAuthRequestDiagnosticOperation } from './request-diagnostics';
-import { isSelfRegistrationAvailable } from './authentication-method-settings';
+import { computeReleaseCandidates } from './release-candidates';
+import { resolveDirectIssuanceRBACClaims } from './authorize-rbac-claims';
 
 const DEFAULT_HANDOFF_ARTIFACT_TTL_SECONDS = 60;
 const MIN_HANDOFF_ARTIFACT_TTL_SECONDS = 30;
@@ -167,15 +189,6 @@ function splitScopes(scope: string | undefined | null): string[] {
     .split(/\s+/)
     .map((value) => value.trim())
     .filter((value) => value.length > 0);
-}
-
-function collectRequestedClaimNames(
-  request: ReturnType<typeof parseClaimsRequest>['request']
-): string[] {
-  if (!request) return [];
-  return Array.from(
-    new Set([...Object.keys(request.userinfo ?? {}), ...Object.keys(request.id_token ?? {})])
-  );
 }
 
 /**
@@ -231,6 +244,12 @@ function isClientPublic(clientMetadata: {
   );
 }
 
+/** response_type=id_token: no access token, so the ID token carries the scope claims. */
+function isIdTokenOnlyResponse(responseType: string | undefined): boolean {
+  const types = splitScopes(responseType);
+  return types.includes('id_token') && !types.includes('token') && !types.includes('code');
+}
+
 function responseTypeIssuesAuthorizationCode(responseType: string | undefined): boolean {
   return splitScopes(responseType).includes('code');
 }
@@ -254,6 +273,20 @@ async function loadOIDCClaimsUser(
     claimNames ? { claimNames } : undefined
   );
   return projection ? canonicalProjectionToOIDCClaimsUser(projection) : null;
+}
+
+/** The same read, made once for this request (the sub is derived before the tokens are signed). */
+function loadUserAttributesOnce(
+  c: Context<{ Bindings: Env }>,
+  tenantId: string,
+  userId: string,
+  names: readonly string[]
+): Promise<Record<string, unknown> | null> {
+  return readAttributesOncePerRequest(
+    c.req.raw,
+    `${tenantId}\u0000${userId}\u0000${[...names].sort().join(',')}`,
+    () => loadUserAttributesForMapping(c, tenantId, userId, names)
+  );
 }
 
 /**
@@ -705,6 +738,8 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
   let scope: string | undefined;
   let state: string | undefined;
   let nonce: string | undefined;
+  let resource: unknown;
+  let audience: unknown;
   let code_challenge: string | undefined;
   let code_challenge_method: string | undefined;
   let claims: string | undefined;
@@ -738,6 +773,7 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
   // The confirmation of a re-authentication: when it was asked for (milliseconds). Only a session
   // proven after it is that re-authentication's result.
   let confirmedReauthIssuedAt: number | undefined;
+  let confirmedSourceChallengeId: string | undefined;
   // The auth_time of a re-authentication completed before consent: the consent screen ran after it,
   // so the time it was confirmed (now) would make the authentication look newer than it is.
   let confirmedReauthAuthTime: number | undefined;
@@ -746,8 +782,9 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
   let confirmedConsentUserId: string | undefined;
   // The consent withdrawal generation the confirmed consent was approved under.
   let confirmedConsentGeneration: number | undefined;
+  // The claim names the consent screen approved the information release for.
+  let confirmedReleaseApproval: string[] | null = null;
   // Phase 2-B RBAC extensions
-  let org_id: string | undefined; // Target organization ID
   let acting_as: string | undefined; // Acting on behalf of user ID
   let _consent_confirmed: string | undefined; // Internal: consent was confirmed
   // Custom Redirect URIs (Authrim Extension)
@@ -757,7 +794,7 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
   if (c.req.method === 'POST') {
     // Parse POST body (application/x-www-form-urlencoded)
     try {
-      const body = await c.req.parseBody();
+      const body = await c.req.parseBody({ all: true });
       request_uri = typeof body.request_uri === 'string' ? body.request_uri : undefined;
       request = typeof body.request === 'string' ? body.request : undefined;
       response_type = typeof body.response_type === 'string' ? body.response_type : undefined;
@@ -766,6 +803,8 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
       scope = typeof body.scope === 'string' ? body.scope : undefined;
       state = typeof body.state === 'string' ? body.state : undefined;
       nonce = typeof body.nonce === 'string' ? body.nonce : undefined;
+      resource = body.resource;
+      audience = body.audience;
       code_challenge = typeof body.code_challenge === 'string' ? body.code_challenge : undefined;
       code_challenge_method =
         typeof body.code_challenge_method === 'string' ? body.code_challenge_method : undefined;
@@ -788,7 +827,6 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
           ? body._consent_confirmation_challenge
           : undefined;
       // Phase 2-B RBAC extensions
-      org_id = typeof body.org_id === 'string' ? body.org_id : undefined;
       acting_as = typeof body.acting_as === 'string' ? body.acting_as : undefined;
       // Custom Redirect URIs (Authrim Extension)
       error_uri = typeof body.error_uri === 'string' ? body.error_uri : undefined;
@@ -812,6 +850,8 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
     scope = c.req.query('scope');
     state = c.req.query('state');
     nonce = c.req.query('nonce');
+    resource = c.req.queries('resource');
+    audience = c.req.query('audience');
     code_challenge = c.req.query('code_challenge');
     code_challenge_method = c.req.query('code_challenge_method');
     claims = c.req.query('claims');
@@ -829,7 +869,6 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
     _confirmation_challenge = c.req.query('_confirmation_challenge');
     _consent_confirmation_challenge = c.req.query('_consent_confirmation_challenge');
     // Phase 2-B RBAC extensions
-    org_id = c.req.query('org_id');
     acting_as = c.req.query('acting_as');
     // Custom Redirect URIs (Authrim Extension)
     error_uri = c.req.query('error_uri') ?? undefined;
@@ -860,6 +899,7 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
       userId?: string;
       metadata?: {
         purpose?: string;
+        source_challenge_id?: unknown;
         authTime?: number;
         sessionUserId?: string;
         sessionId?: string;
@@ -978,6 +1018,10 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
       );
     }
 
+    confirmedSourceChallengeId =
+      typeof confirmationData.metadata.source_challenge_id === 'string'
+        ? confirmationData.metadata.source_challenge_id
+        : undefined;
     _confirmed = 'true';
     if (typeof confirmationData.metadata.authTime === 'number') {
       _auth_time = confirmationData.metadata.authTime.toString();
@@ -1034,11 +1078,13 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
       userId?: string;
       metadata?: {
         purpose?: string;
+        source_challenge_id?: unknown;
         sessionId?: string;
         browserBinding?: string;
         authorization_request?: unknown;
         confirmed_reauth?: unknown;
         consent_generation?: unknown;
+        release_approval?: unknown;
       };
     };
 
@@ -1155,6 +1201,10 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
       );
     }
 
+    confirmedSourceChallengeId =
+      typeof confirmationData.metadata.source_challenge_id === 'string'
+        ? confirmationData.metadata.source_challenge_id
+        : undefined;
     _consent_confirmed = 'true';
     confirmedConsentUserId = confirmationData.userId;
     const approvedGeneration = confirmationData.metadata.consent_generation;
@@ -1162,6 +1212,7 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
       typeof approvedGeneration === 'number' && Number.isSafeInteger(approvedGeneration)
         ? approvedGeneration
         : undefined;
+    confirmedReleaseApproval = readReleaseApproval(confirmationData.metadata.release_approval);
     // A re-authentication (prompt=login, max_age, step-up) completed before the consent screen
     // stays completed: the restored request still carries prompt=login / max_age, and asking
     // again would send the user back and forth between the two screens.
@@ -1198,6 +1249,8 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
     scope = restoredAuthorizationRequest.scope;
     state = restoredAuthorizationRequest.state;
     nonce = restoredAuthorizationRequest.nonce;
+    resource = restoredAuthorizationRequest.resource;
+    audience = restoredAuthorizationRequest.audience;
     code_challenge = restoredAuthorizationRequest.code_challenge;
     code_challenge_method = restoredAuthorizationRequest.code_challenge_method;
     claims = restoredAuthorizationRequest.claims;
@@ -1213,7 +1266,6 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
     ui_locales = restoredAuthorizationRequest.ui_locales;
     login_hint = restoredAuthorizationRequest.login_hint;
     handoff = restoredAuthorizationRequest.handoff;
-    org_id = restoredAuthorizationRequest.org_id;
     acting_as = restoredAuthorizationRequest.acting_as;
     error_uri = restoredAuthorizationRequest.error_uri;
     cancel_uri = restoredAuthorizationRequest.cancel_uri;
@@ -1626,6 +1678,8 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
         scope: string;
         state?: string;
         nonce?: string;
+        resource?: string;
+        audience?: string;
         code_challenge?: string;
         code_challenge_method?: string;
         claims?: string;
@@ -1666,7 +1720,7 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
           // New region-sharded format: route via embedded shard info
           const tenantId = getTenantIdFromContext(c);
           const { stub } = getPARRequestStoreByUri(c.env, request_uri!, tenantId);
-          stored = (await stub.getRequestRpc(request_uri!)) as PARRequestData | null;
+          stored = await stub.getRequestRpc(request_uri!);
         } else {
           // Legacy format: route via client_id
           if (!client_id) {
@@ -1680,7 +1734,7 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
           }
           const id = c.env.PAR_REQUEST_STORE.idFromName(client_id);
           const stub = c.env.PAR_REQUEST_STORE.get(id);
-          stored = (await stub.getRequestRpc(request_uri!)) as PARRequestData | null;
+          stored = await stub.getRequestRpc(request_uri!);
         }
 
         const requestTenantId = getTenantIdFromContext(c);
@@ -1702,6 +1756,8 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
           scope: stored.scope,
           state: stored.state,
           nonce: stored.nonce,
+          resource: stored.resource,
+          audience: stored.audience,
           code_challenge: stored.code_challenge,
           code_challenge_method: stored.code_challenge_method,
           claims: stored.claims,
@@ -1792,6 +1848,8 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
         scope: string;
         state?: string;
         nonce?: string;
+        resource?: string;
+        audience?: string;
         code_challenge?: string;
         code_challenge_method?: string;
         claims?: string;
@@ -1830,6 +1888,8 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
         scope = parData.scope;
         state = parData.state;
         nonce = parData.nonce;
+        resource = parData.resource;
+        audience = parData.audience;
         code_challenge = parData.code_challenge;
         code_challenge_method = parData.code_challenge_method;
         claims = parData.claims;
@@ -2021,7 +2081,7 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
             action: 'security_warning',
             algorithm: 'none',
           });
-          requestObjectClaims = parseToken(jwtRequest) as Record<string, unknown>;
+          requestObjectClaims = parseToken(jwtRequest);
           claimsRequestIntegrityProtected = false;
           requestObjectSigned = false;
         } else {
@@ -2069,9 +2129,7 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
             Array.isArray(clientResult.jwks.keys)
           ) {
             // Find a suitable key for signature verification
-            const signingKey = (clientResult.jwks.keys as PublicJWK[]).find((key) =>
-              isSigningJWK(key)
-            );
+            const signingKey = clientResult.jwks.keys.find((key) => isSigningJWK(key));
 
             if (!signingKey) {
               return c.json(
@@ -2142,7 +2200,7 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
           const verified = await verifyToken(jwtRequest, publicKey, client_id, {
             audience: getRequestIssuer(c),
           });
-          requestObjectClaims = verified as Record<string, unknown>;
+          requestObjectClaims = verified;
           claimsRequestIntegrityProtected = true;
           requestObjectSigned = true;
         }
@@ -2198,6 +2256,8 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
         if (requestObjectClaims.scope) scope = requestObjectClaims.scope as string;
         if (requestObjectClaims.state) state = requestObjectClaims.state as string;
         if (requestObjectClaims.nonce) nonce = requestObjectClaims.nonce as string;
+        if (requestObjectClaims.resource !== undefined) resource = requestObjectClaims.resource;
+        if (requestObjectClaims.audience !== undefined) audience = requestObjectClaims.audience;
         if (requestObjectClaims.code_challenge)
           code_challenge = requestObjectClaims.code_challenge as string;
         if (requestObjectClaims.code_challenge_method)
@@ -2354,7 +2414,7 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
 
   // VG-006: Validate response_type against client's allowed response_types
   // RFC 7591 Section 2: response_types defaults to ["code"] if not specified
-  const clientResponseTypes = (clientMetadata.response_types as string[] | undefined) || ['code'];
+  const clientResponseTypes = clientMetadata.response_types || ['code'];
 
   // FAPI 2.0 and OIDC settings saved for the tenant or client (see resolveProtocolSettings).
   let fapiConfig: FAPIProtocolSettings = {};
@@ -2776,21 +2836,21 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
       errorUri: validatedErrorUri,
     });
 
-  if (configuredResponseTypes && !configuredResponseTypes.includes(response_type!)) {
+  if (configuredResponseTypes && !configuredResponseTypes.includes(response_type)) {
     return sendError(
       'unsupported_response_type',
       `Response type '${response_type}' is not enabled for this tenant`
     );
   }
 
-  if (!profileAllowedResponseTypes.includes(response_type!)) {
+  if (!profileAllowedResponseTypes.includes(response_type)) {
     return sendError(
       'unsupported_response_type',
       `Response type '${response_type}' is not allowed for this tenant profile. Allowed: ${profileAllowedResponseTypes.join(', ')}`
     );
   }
 
-  if (!clientResponseTypes.includes(response_type!)) {
+  if (!clientResponseTypes.includes(response_type)) {
     return sendError(
       'unsupported_response_type',
       `Response type '${response_type}' is not allowed for this client. Allowed: ${clientResponseTypes.join(', ')}`
@@ -2852,10 +2912,33 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
     );
   }
 
+  const target = resolveAuthorizationTarget(clientMetadata, resource, audience);
+  if (!target.ok) return sendError('invalid_target', target.description);
+  const authorizationGrantResource = target.resource;
+  // Persist the resolved target as part of each trusted login/consent continuation. It must not
+  // change when client defaults are edited while the user is signing in.
+  resource = resource === undefined ? undefined : authorizationGrantResource;
+  audience = resource === undefined ? authorizationGrantResource : undefined;
+
   // Validate scope
-  const scopeValidation = validateScope(scope);
+  // A wallet type (attestation-authenticated) asks for credential scopes only, not an OIDC login.
+  const walletClient = isWalletClient(clientMetadata);
+  const scopeValidation = walletClient
+    ? validateScope(scope, { requireOpenid: false })
+    : validateScope(scope);
   if (!scopeValidation.valid) {
     return sendError('invalid_scope', scopeValidation.error);
+  }
+  if (walletClient && !walletScopeAllowed(scope)) {
+    return sendError('invalid_scope', 'Scope not allowed for this client');
+  }
+  // The credential scope belongs to wallet types only, and a wallet's request is the one it pushed
+  // after authenticating: a direct request is refused whatever else it carries.
+  if (!walletClient && splitScopes(scope ?? '').includes(WALLET_ONLY_SCOPE)) {
+    return sendError('invalid_scope', 'Scope not allowed for this client');
+  }
+  if (walletClient && !par_request_uri) {
+    return sendError('invalid_request', 'A pushed authorization request is required');
   }
 
   // OIDC Core 11: offline_access is ignored unless the response returns an authorization code
@@ -2960,7 +3043,7 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
   // - id_token token: nonce REQUIRED (id_token returned directly)
   // - code id_token: nonce REQUIRED (id_token returned directly)
   // - code id_token token: nonce REQUIRED (id_token returned directly)
-  const nonceCheckResponseTypes = response_type!.split(/\s+/);
+  const nonceCheckResponseTypes = response_type.split(/\s+/);
   const nonceCheckIncludesIdToken = nonceCheckResponseTypes.includes('id_token');
   const requiresNonce = nonceCheckIncludesIdToken;
   if (requiresNonce && !nonce) {
@@ -3003,7 +3086,7 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
     // OAuth 2.0 Multiple Response Type Encoding Practices: credentials returned
     // directly from the authorization endpoint must not be placed in the query,
     // where they leak through browser history, server logs and Referer headers.
-    const responseTypes = response_type!.split(/\s+/);
+    const responseTypes = response_type.split(/\s+/);
     if (
       baseMode === 'query' &&
       (responseTypes.includes('token') || responseTypes.includes('id_token'))
@@ -3097,11 +3180,23 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
             tenantId,
           })
           .catch(() => null),
-        settingsManager
-          .getAll('oauth', {
+        Promise.all([
+          settingsManager.getAll('oauth', {
             type: 'tenant',
             id: tenantId,
-          })
+          }),
+          // The platform's Default session rules (default-profile-layer.ts). Unreadable, the
+          // tenant's single sign-on setting is not used: SSO is off rather than unlocked.
+          readDefaultProfileLayer(c.env, 'oauth').catch(() => null),
+        ])
+          .then(([resolved, layer]) =>
+            layer
+              ? layerResolvedSettings(resolved, layer, 'tenant')
+              : {
+                  ...resolved,
+                  sources: { ...resolved.sources, 'oauth.sso_enabled': 'default' as const },
+                }
+          )
           .catch(() => null),
       ])
   );
@@ -3180,7 +3275,7 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
         // Check if session is not expired
         if (session.expiresAt > Date.now()) {
           sessionUserId = session.userId;
-          sessionData = session.data as Record<string, unknown> | undefined;
+          sessionData = session.data;
           sessionDataUserId = session.userId;
           // Check if this is an anonymous session (architecture-decisions.md §17)
           isAnonymousSession = session.data?.is_guest_session === true;
@@ -3275,6 +3370,8 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
   let ssoEnabled = false; // Default: disabled for security
   // prompt=create (Initiating User Registration): off unless the tenant turned it on.
   let promptCreateEnabled = false;
+  let registrationFlowRequested = false;
+  let serviceFlowKind: 'login' | 'registration' = 'login';
 
   try {
     let clientSsoSetting: boolean | null = null;
@@ -3314,14 +3411,77 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
       });
     }
 
-    // Priority: Client setting > Tenant setting > Default (false)
-    ssoEnabled = clientSsoSetting ?? tenantSsoSetting ?? false;
+    // Resolve the Login UI entry, including a registration reached from its login screen.
+    registrationFlowRequested =
+      promptCreateEnabled && promptValues.has('create') && !promptValues.has('none');
+    // Hosted authorization uses Login UI's explicitly assigned tenant Flow. RP service
+    // definitions are for Direct Auth; they are never an implicit hosted fallback.
+    let serviceFlowRefs;
+    try {
+      serviceFlowKind = registrationFlowRequested ? 'registration' : 'login';
+      if (confirmedSourceChallengeId && typeof sessionData?.runtime_interaction_id === 'string') {
+        const completedFlow = await loadInteractionFlowProfileRefs(
+          createAuthContextFromHono(c, tenantId).coreAdapter,
+          tenantId,
+          sessionData.runtime_interaction_id
+        );
+        if (
+          completedFlow?.completed &&
+          completedFlow.clientId === validClientId &&
+          completedFlow.userId === sessionUserId &&
+          completedFlow.authorizationChallengeId === confirmedSourceChallengeId &&
+          completedFlow.targetType === 'tenant' &&
+          (completedFlow.flowKind === 'login' || completedFlow.flowKind === 'registration')
+        )
+          serviceFlowKind = completedFlow.flowKind;
+      }
+      serviceFlowRefs = await loadAssignedServiceFlowProfileRefs(
+        createAuthContextFromHono(c, tenantId).coreAdapter,
+        tenantId,
+        {},
+        serviceFlowKind
+      );
+    } catch (error) {
+      log.warn('Login UI service-flow definition could not be read', {
+        errorType: error instanceof Error ? error.name : 'Unknown',
+      });
+      return sendError(
+        'temporarily_unavailable',
+        'The Login UI service-flow definition could not be read'
+      );
+    }
+    if (!serviceFlowRefs)
+      return sendError('invalid_request', 'The Login UI service flow is not configured');
+
+    // The session profile of Login UI's assigned sign-in Flow, where
+    // the app sets nothing itself. A profile that cannot be read turns single sign-on off.
+    let profileSsoSetting: boolean | null = null;
+    if (clientSsoSetting === null) {
+      try {
+        const refs = serviceFlowRefs;
+        if (refs && refs.sessionProfileRef !== 'default') {
+          profileSsoSetting = sessionProfileSso(
+            await readSessionProfile(c.env, tenantId, refs.sessionProfileRef)
+          );
+        }
+      } catch (error) {
+        log.warn('Failed to read the sign-in Flow session profile; SSO disabled', {
+          action: 'sso_profile_error',
+          errorType: error instanceof Error ? error.name : 'Unknown',
+        });
+        profileSsoSetting = false;
+      }
+    }
+
+    // Priority: Client setting > the sign-in Flow's session profile > Tenant setting > false
+    ssoEnabled = clientSsoSetting ?? profileSsoSetting ?? tenantSsoSetting ?? false;
 
     log.info('SSO configuration', {
       action: 'sso_config',
       clientId: validClientId,
       tenantSsoSetting,
       clientSsoSetting,
+      profileSsoSetting,
       ssoEnabled,
     });
   } catch (error) {
@@ -3332,37 +3492,20 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
     ssoEnabled = false;
   }
 
-  // prompt=create (Initiating User Registration via OpenID Connect 1.0): the client asks for the
-  // sign-up screen first. Honoured only while the tenant turned it on and offers a sign-up
-  // method; otherwise it is an unknown prompt value, which is ignored like any other. The browser's
-  // session does not answer it: only an authentication made after this request completes it (the
-  // login challenge below). Once the sign-up (or sign-in) came back (_confirmed, or the consent
-  // that follows it) the request is continued, not sent to sign up again. none cannot be combined
-  // with any value (rejected in the prompt handling below), so it is not acted on here.
+  // The requested Login UI registration Flow owns its methods. Disabled or unavailable methods
+  // are resolved by that Flow, never by silently changing this request into RP login.
+  // Continuations finish the original request instead of opening another sign-up interaction.
   let signUpRequested = false;
-  if (
-    promptCreateEnabled &&
-    _confirmed !== 'true' &&
-    _consent_confirmed !== 'true' &&
-    promptValues.has('create') &&
-    !promptValues.has('none')
-  ) {
-    if (await isSelfRegistrationAvailable(c.env, tenantId)) {
-      signUpRequested = true;
-      log.info('prompt=create - sending the user to sign up', {
-        action: 'prompt_create',
-        clientId: validClientId,
-        hadSession: sessionUserId !== undefined,
-      });
-      sessionUserId = undefined;
-      authTime = undefined;
-      isAnonymousSession = false;
-    } else {
-      log.info('prompt=create ignored - the tenant offers no sign-up method', {
-        action: 'prompt_create_ignored',
-        clientId: validClientId,
-      });
-    }
+  if (registrationFlowRequested && _confirmed !== 'true' && _consent_confirmed !== 'true') {
+    signUpRequested = true;
+    log.info('prompt=create - sending the user to sign up', {
+      action: 'prompt_create',
+      clientId: validClientId,
+      hadSession: sessionUserId !== undefined,
+    });
+    sessionUserId = undefined;
+    authTime = undefined;
+    isAnonymousSession = false;
   }
 
   // id_token_hint (OIDC Core 3.1.2.1, 3.1.2.2): an ID token this server issued, naming the
@@ -3782,6 +3925,8 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
         scope,
         state,
         nonce,
+        resource,
+        audience,
         code_challenge,
         code_challenge_method,
         claims,
@@ -3885,6 +4030,8 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
         scope,
         state,
         nonce,
+        resource,
+        audience,
         code_challenge,
         code_challenge_method,
         claims,
@@ -4019,6 +4166,11 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
     });
     return current?.consent_generation === consentWithdrawal.generation ? current : null;
   };
+  // The claim names this authorization's information release is approved for, which the code
+  // and tokens it issues carry (information-release-consent.ts): the consent screen's answer, the
+  // automatic approval (a trusted app, or one that does not ask), or the person's earlier
+  // decision when it still answers what this request would release.
+  let releaseApproval: string[] | null = consentConfirmed ? confirmedReleaseApproval : null;
 
   // Enforce PAR request_uri one-time use only after the request has reached an authenticated
   // authorization journey. The Durable Object consume remains atomic, so concurrent attempts
@@ -4090,12 +4242,9 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
       });
     }
 
-    const attributeReleaseConsentPolicy = normalizeAttributeReleaseConsentPolicy(
-      clientMetadata?.attribute_release_consent
+    const releaseSetting = readInformationReleaseConsentSetting(
+      clientMetadata?.information_release_consent
     );
-    const requiresPerAuthorizationAttributeReleaseConsent =
-      attributeReleaseConsentPolicy?.enabled === true &&
-      attributeReleaseConsentPolicy.mode === 'every_time';
     const requiresEveryTimeSignInConfirmation = signInConfirmationMode === 'every_time';
 
     // Debug: Log consent decision factors
@@ -4106,8 +4255,7 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
       firstParty,
       clientTrustPolicySource,
       signInConfirmationMode,
-      attributeReleaseConsentMode: attributeReleaseConsentPolicy?.mode ?? null,
-      requiresPerAuthorizationAttributeReleaseConsent,
+      informationReleaseConsent: releaseSetting.enabled ? releaseSetting.ask : 'off',
       // Legacy D1 fields (for migration tracking)
       legacy_is_trusted: clientMetadata?.is_trusted,
       legacy_skip_consent: clientMetadata?.skip_consent,
@@ -4117,6 +4265,49 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
     // (unless prompt=consent is explicitly specified)
     const isTrustedClient = !consentRequired;
 
+    // Information release: approved without asking (trust, or a setting that does not ask), or by
+    // the person's earlier decision while it still answers this request's candidates; otherwise
+    // the consent screen asks. Judged apart from the scope consent, the documents and prompt.
+    let releaseNeedsAsking = false;
+    const automaticRelease = automaticReleaseApproval(releaseSetting, isTrustedClient);
+    if (automaticRelease) {
+      releaseApproval = automaticRelease.approval;
+    } else {
+      try {
+        const record = await findReleaseConsentRecord(accountAuthCtx.coreAdapter, {
+          tenantId,
+          userId: sub,
+          clientId: validClientId,
+          consentGeneration: consentWithdrawal.generation,
+        });
+        // Without a decision of the person's own to reuse, the screen asks (and computes what it
+        // shows); only a reusable one is checked against what this request would release.
+        const reusable =
+          record !== null && record.basis === 'user' && releaseSetting.ask !== 'every_time';
+        const release =
+          reusable && clientMetadata
+            ? await computeReleaseCandidates({
+                c,
+                tenantId,
+                userId: sub,
+                clientId: validClientId,
+                clientMetadata,
+                scopes: splitScopes(scope),
+                claimsRequest: parsedClaimsRequest.request,
+                claimsRequestProtected: claimsRequestIntegrityProtected === true,
+                idTokenOnly: isIdTokenOnlyResponse(response_type),
+              })
+            : { candidates: [] };
+        releaseApproval = reusable
+          ? reusableReleaseApproval(releaseSetting, record, release.candidates)
+          : null;
+        releaseNeedsAsking = releaseApproval === null;
+      } catch (error) {
+        log.error('Failed to check information release consent', {}, error as Error);
+        return sendError('server_error', 'Failed to evaluate information release consent');
+      }
+    }
+
     log.info('Consent check - decision', {
       action: 'consent_check_decision',
       clientId: validClientId,
@@ -4125,7 +4316,7 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
       willSkipConsent:
         isTrustedClient &&
         !promptValues.has('consent') &&
-        !requiresPerAuthorizationAttributeReleaseConsent &&
+        !releaseNeedsAsking &&
         !requiresFirstTimeSignInConfirmation &&
         !requiresEveryTimeSignInConfirmation,
     });
@@ -4134,7 +4325,7 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
     if (
       isTrustedClient &&
       !promptValues.has('consent') &&
-      !requiresPerAuthorizationAttributeReleaseConsent &&
+      !releaseNeedsAsking &&
       !requiresFirstTimeSignInConfirmation &&
       !requiresEveryTimeSignInConfirmation
     ) {
@@ -4164,6 +4355,14 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
               expiresAt: null,
               now,
               consentGeneration: consentWithdrawal.generation,
+              release: {
+                presented: [],
+                approved: releaseApproval ?? [],
+                declined: [],
+                mode: releaseSetting.ask,
+                basis: automaticRelease?.basis ?? 'trust',
+              },
+              history: { action: 'granted', scopesAfter: splitScopes(scope) },
             })
           );
         } catch (error) {
@@ -4247,7 +4446,7 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
         if (promptValues.has('consent')) {
           consentRequired = true;
         }
-        if (requiresPerAuthorizationAttributeReleaseConsent) {
+        if (releaseNeedsAsking) {
           consentRequired = true;
         }
         if (requiresEveryTimeSignInConfirmation) {
@@ -4302,6 +4501,8 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
             scope,
             state,
             nonce,
+            resource,
+            audience,
             code_challenge,
             code_challenge_method,
             claims,
@@ -4326,12 +4527,14 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
             authorization_request_encrypted: requestObjectEncrypted,
             authorization_server: 'default',
             // Phase 2-B RBAC extensions
-            org_id,
             acting_as,
             // Custom Redirect URIs (Authrim Extension)
             error_uri: validatedErrorUri,
             cancel_uri: validatedCancelUri,
             confirmed_reauth: describeConfirmedReauthentication(),
+            ...(confirmedSourceChallengeId
+              ? { source_challenge_id: confirmedSourceChallengeId }
+              : {}),
           },
         });
 
@@ -4357,62 +4560,37 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
   }
 
   // ==========================================================================
-  // Consent Management Check (SAP CDC-like consent items)
-  // Only when consent_management_enabled and not already confirmed
+  // Consent statements the app's sign-in Flow requires (single sign-on)
+  // A person answered without going through the Flow must have agreed to the required statements
+  // that every way through it asks for (ar-lib-core flow-sso-consent.ts); otherwise they are asked
+  // for on the consent screen first. Not after the consent screen was answered.
   // ==========================================================================
   if (!consentConfirmed) {
     try {
       const tenantId = getTenantIdFromContext(c);
 
-      // Check KV first, then env, then code default (false)
-      let consentMgmtEnabled = false;
-      if (c.env.KV) {
-        try {
-          const settingsKv = c.env.KV;
-          const kvVal = await timeAuthRequestDiagnosticOperation(
-            c,
-            'auth_authorize_consent_management_config',
-            () => settingsKv.get('consent:consent_management_enabled')
-          );
-          if (kvVal !== null) {
-            consentMgmtEnabled = kvVal === 'true' || kvVal === '1';
-          } else {
-            const envVal = (c.env as unknown as Record<string, string>).ENABLE_CONSENT_MANAGEMENT;
-            consentMgmtEnabled = envVal === 'true' || envVal === '1';
-          }
-        } catch {
-          const envVal = (c.env as unknown as Record<string, string>).ENABLE_CONSENT_MANAGEMENT;
-          consentMgmtEnabled = envVal === 'true' || envVal === '1';
-        }
-      } else {
-        const envVal = (c.env as unknown as Record<string, string>).ENABLE_CONSENT_MANAGEMENT;
-        consentMgmtEnabled = envVal === 'true' || envVal === '1';
-      }
-
-      // Definitions are the tenant's (metadata); the user's profile and consent records live with
-      // the user's account, resolved above.
+      // Definitions are the tenant's (metadata); the user's consent records live with the user's
+      // account, resolved above.
       const authCtx = createAuthContextFromHono(c, tenantId);
       const accountAuthCtx = createAccountAuthContextFromHono(c, tenantId);
-      const piiCtx = createPIIContextFromHono(c, tenantId);
-      const userClaims = await timeAuthRequestDiagnosticOperation(
-        c,
-        'auth_authorize_consent_user_claims',
-        () =>
-          getUserClaimsForRules(accountAuthCtx.coreAdapter, tenantId, sub, piiCtx.defaultPiiAdapter)
-      );
       const requirements = await timeAuthRequestDiagnosticOperation(
         c,
         'auth_authorize_consent_requirements',
-        () =>
-          resolveConsentRequirements(authCtx.coreAdapter, tenantId, validClientId, userClaims, {
-            target_type: 'oidc_client',
-            target_id: validClientId,
-            requested_scopes: splitScopes(scope),
-            requested_claims: collectRequestedClaimNames(parsedClaimsRequest.request),
-          })
+        async () =>
+          resolveStatementRequirements(
+            authCtx.coreAdapter,
+            tenantId,
+            await ssoConsentStatementsForTarget(
+              authCtx.coreAdapter,
+              tenantId,
+              { type: 'tenant', id: null, clientId: validClientId },
+              flowConditionAttributeReader(c.env, tenantId, sub),
+              serviceFlowKind
+            )
+          )
       );
 
-      if (consentMgmtEnabled || requirements.length > 0) {
+      {
         if (requirements.length > 0) {
           const { satisfied, unsatisfied } = await timeAuthRequestDiagnosticOperation(
             c,
@@ -4458,6 +4636,8 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
                 scope,
                 state,
                 nonce,
+                resource,
+                audience,
                 code_challenge,
                 code_challenge_method,
                 claims,
@@ -4481,7 +4661,6 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
                 authorization_request_signed: requestObjectSigned,
                 authorization_request_encrypted: requestObjectEncrypted,
                 authorization_server: 'default',
-                org_id,
                 acting_as,
                 error_uri: validatedErrorUri,
                 cancel_uri: validatedCancelUri,
@@ -4489,6 +4668,9 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
                 consent_items_required: unsatisfied,
                 consent_items_enforcement: enforcement,
                 confirmed_reauth: describeConfirmedReauthentication(),
+                ...(confirmedSourceChallengeId
+                  ? { source_challenge_id: confirmedSourceChallengeId }
+                  : {}),
               },
             });
 
@@ -4545,7 +4727,7 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
       id: `handoff:${handoffToken}`,
       tenantId: getTenantIdFromContext(c),
       type: 'handoff',
-      userId: sessionUserId!,
+      userId: sessionUserId,
       challenge: sessionId!,
       ttl: handoffArtifactTtlSeconds,
       metadata: {
@@ -4592,7 +4774,7 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
   const validScope: string = scope as string;
 
   // Type narrowing: response_type is guaranteed to be defined (validated earlier)
-  const validResponseType: string = response_type!;
+  const validResponseType: string = response_type;
 
   // Parse response_type to determine what to return
   // Per OIDC Core 3.3: Hybrid Flow supports combinations of code, id_token, and token
@@ -4739,15 +4921,6 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
     // Store authorization code using AuthorizationCodeStore Durable Object (RPC)
     try {
       const authCodeStore = c.env.AUTH_CODE_STORE.get(authCodeStoreId);
-      const authorizationGrantResource =
-        typeof clientMetadata.default_resource === 'string' &&
-        clientMetadata.default_resource.length > 0
-          ? clientMetadata.default_resource
-          : typeof clientMetadata.default_audience === 'string' &&
-              clientMetadata.default_audience.length > 0
-            ? clientMetadata.default_audience
-            : undefined;
-
       // Code lifetime for the client or tenant, and the per-user code limit (Settings API, else
       // the older oauth-config value, else env, else the default); the code store's own values
       // apply otherwise.
@@ -4795,6 +4968,7 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
             consentConfirmed && confirmedConsentGeneration !== undefined
               ? confirmedConsentGeneration
               : consentWithdrawal.generation,
+          releaseApproval: releaseApproval ?? [],
         })
       );
       log.info('Stored authorization code', {
@@ -4837,6 +5011,15 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
     }
   }
 
+  // The RBAC claims of the tokens issued here, as the token endpoint computes them.
+  const { accessTokenRBACClaims, idTokenRBACClaims } = await resolveDirectIssuanceRBACClaims(
+    c,
+    tenantId,
+    sub,
+    { includesToken, includesIdToken },
+    log
+  );
+
   // Generate access token if needed (for implicit and hybrid flows)
   let accessToken: string | undefined;
   let accessTokenJti: string | undefined;
@@ -4856,10 +5039,33 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
         getTenantIdFromContext(c)
       );
 
+      // The sub the app receives (a pairwise app's, or what its identity mapping issues), and the
+      // sealed account reference when it is not the user's id: the access token names no account
+      // by its sub. A failure is the server's: never the user's id in its place.
+      const accessTokenSubject = await issuedSubjectClaims(
+        c.env,
+        { tenantId: getTenantIdFromContext(c), clientId: validClientId },
+        await deriveIDTokenSubject(
+          {
+            env: c.env,
+            adapter: createAuthContextFromHono(c, tenantId).coreAdapter,
+            tenantId,
+            clientId: validClientId,
+            clientMetadata,
+            loadUserAttributes: (userId, names) =>
+              loadUserAttributesOnce(c, tenantId, userId, names),
+            log,
+          },
+          sub
+        ),
+        sub
+      );
       const tokenResult = await createAccessToken(
         {
+          // The server-computed authorization claims (roles, groups, ...), before the protocol
+          // claims so those are assigned last, as at the token endpoint.
+          ...accessTokenRBACClaims,
           iss: issuer,
-          sub,
           aud: issuer, // Access token audience should be issuer (resource server), not client_id
           scope: validScope,
           client_id: validClientId,
@@ -4872,6 +5078,10 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
             consentClientId: validClientId,
             tokenClientId: validClientId,
           }),
+          // The information release this authorization was approved for (UserInfo holds to it).
+          [RELEASE_APPROVAL_CLAIM]: releaseApproval ?? [],
+          // The sub the app receives and, when it is not the user's id, the account reference.
+          ...accessTokenSubject,
           // Assurance (include_in_access_token): how the user authenticated, as RFC 9068 has it.
           ...(assuranceEnabled && assuranceSettings['assurance.include_in_access_token'] === true
             ? {
@@ -4952,6 +5162,21 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
         c_hash: cHash,
         at_hash: atHash,
         ...(oidcSid && { sid: oidcSid }), // OIDC Session Management: derived RP-specific session identifier
+        // The server-computed authorization claims (roles, groups, ...): only those the app's
+        // Destination Profile lists, so an SAO rule below cannot tell what it does not release
+        // (deep copies, as the evaluator edits values in place and the cache holds the originals).
+        ...(await resolveDisclosedServerClaims({
+          env: c.env,
+          tenantId,
+          clientId: validClientId,
+          selector: clientMetadata.identity_mapping,
+          surface: 'id_token',
+          grantedScopes: validScope.split(' ').filter(Boolean),
+          ...(includesIdToken && !includesToken && !includesCode
+            ? { alsoSurfaces: ['userinfo' as const] }
+            : {}),
+          claims: idTokenRBACClaims,
+        })),
       };
 
       // Add acr claim if acr_values was requested (OIDC Core 2: SHOULD return acr)
@@ -5002,8 +5227,26 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
             log.error(message, { clientId: validClientId }, error as Error),
         });
 
+        // A `sub` value the claims request names is the sub the app receives (a pairwise app's),
+        // never the account's id.
+        const subjectValue = claimsRequestRestrictsSub(parsedClaimsRequest.request, 'id_token')
+          ? await deriveIDTokenSubject(
+              {
+                env: c.env,
+                adapter: createAuthContextFromHono(c, tenantId).coreAdapter,
+                tenantId,
+                clientId: validClientId,
+                clientMetadata,
+                loadUserAttributes: (userId, names) =>
+                  loadUserAttributesOnce(c, tenantId, userId, names),
+                log,
+              },
+              sub
+            )
+          : undefined;
         const requestedClaims = evaluateClaimsForTarget({
           target: 'id_token',
+          ...(subjectValue !== undefined ? { subjectValue } : {}),
           claimsRequest: parsedClaimsRequest.request,
           initialClaims: idTokenClaims,
           availableClaims: {
@@ -5027,7 +5270,7 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
       // claims), its claim release consent, and the grant claims (the consent generation this
       // request was checked against, so a Token Exchange of the ID token is held to the consent
       // as its access token is, and the sealed account reference when the sub is not the user's
-      // id). The access token above keeps the user's id as its sub, as the token endpoint's does.
+      // id). The access token above carries the same sub and the account reference.
       const released = await releaseIDTokenClaims(
         {
           env: c.env,
@@ -5036,14 +5279,17 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
           clientId: validClientId,
           clientMetadata,
           waitUntil: getWaitUntilFromContext(c),
-          loadUserAttributes: (userId, names) =>
-            loadUserAttributesForMapping(c, tenantId, userId, names),
+          loadUserAttributes: (userId, names) => loadUserAttributesOnce(c, tenantId, userId, names),
           log,
         },
         {
           claims: idTokenClaims,
           grantedScopes: scopes.filter(Boolean),
-          grant: { userId: sub, consentGeneration: consentWithdrawal.generation },
+          grant: {
+            userId: sub,
+            consentGeneration: consentWithdrawal.generation,
+            releaseApproval,
+          },
           // The scope and claims-parameter claims above were authorized for this request already
           // (evaluateClaimsForTarget), and with no access token the ID token is the only place
           // the app can get them: the profile's UserInfo-only fields are released in it.
@@ -5234,9 +5480,10 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
 }
 
 /**
- * Whether an id_token_hint's sub names this user: the user's id, or the sub this app's ID tokens
- * carry for them when its identity mapping issues another one (pairwise or persistent
- * identifiers). A mapping that cannot be applied names no one.
+ * Whether an id_token_hint's sub names this user: the sub this app's ID tokens carry for them
+ * (their id, a pairwise sub, or what its identity mapping issues). Only that value matches, never
+ * the user's raw id: an app that is given another sub (a pairwise one above all) is not told the
+ * id by an id_token_hint that carries it. A sub that cannot be derived names no one.
  */
 async function idTokenHintNamesUser(
   c: Context<{ Bindings: Env }>,
@@ -5247,7 +5494,6 @@ async function idTokenHintNamesUser(
   hintSubject: string,
   userId: string
 ): Promise<boolean> {
-  if (hintSubject === userId) return true;
   try {
     // A mapping may derive sub from the user's attributes, which are read only if it does. Without
     // them the sub is derived from the id alone (a mismatch at worst, never a match).
@@ -5256,7 +5502,9 @@ async function idTokenHintNamesUser(
       env: c.env,
       tenantId,
       clientId,
+      subjectType: clientMetadata.subject_type ?? 'public',
       sectorIdentifier: clientMetadata.sector_identifier_uri,
+      redirectUris: clientMetadata.redirect_uris,
       selector: clientMetadata.identity_mapping,
       destinationSurface: 'id_token',
       grantedScopes: scope?.split(' ').filter(Boolean),
@@ -5511,11 +5759,34 @@ function createFragmentResponse(
  * Create a form_post response
  * Used when response_mode=form_post per OAuth 2.0 Form Post Response Mode
  */
+/**
+ * Requests whose form post responses are answered as data, not as an auto-submitting page: the
+ * lite Login UI's server, which sends the form from its own relay page (its CSP allows only its own
+ * fixed scripts). The data is what the page would hold: the destination and its fields. Its header
+ * is never a CORS-allowed one (cors-headers.ts): another origin's page cannot ask for the data.
+ */
+const STRUCTURED_FORM_POST = new WeakSet<Context>();
+
+/** Answers this request's form post responses as `{ form_post: { action, fields } }`. */
+export function answerFormPostAsData(c: Context<{ Bindings: Env }>): void {
+  STRUCTURED_FORM_POST.add(c);
+}
+
+/** Whether this request asked for its form post responses as data. */
+export function formPostAnsweredAsData(c: Context<{ Bindings: Env }>): boolean {
+  return STRUCTURED_FORM_POST.has(c);
+}
+
 function createFormPostResponse(
   c: Context<{ Bindings: Env }>,
   redirectUri: string,
   params: Record<string, string>
 ): Response {
+  if (STRUCTURED_FORM_POST.has(c)) {
+    return c.json({ form_post: { action: redirectUri, fields: Object.entries(params) } }, 200, {
+      'Cache-Control': 'no-store',
+    });
+  }
   // Generate nonce for CSP (Content Security Policy)
   const nonce = crypto.randomUUID();
 

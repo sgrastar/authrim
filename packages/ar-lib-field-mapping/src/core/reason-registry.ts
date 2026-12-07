@@ -2,6 +2,69 @@ import type { ReasonCategory, ReasonCode, ReasonCodeName, ReasonRegistryEntry } 
 
 export const REASON_REGISTRY: ReasonRegistryEntry[] = [
   {
+    code: 'transform.deferred_output',
+    category: 'transform',
+    severity: 'critical',
+    stability: 'stable',
+    description: 'An output still awaits consent preparation and cannot be released as a value.',
+  },
+  {
+    code: 'transform.hash_unavailable',
+    category: 'transform',
+    severity: 'critical',
+    stability: 'stable',
+    description: 'Tenant hash preparation failed or its dedicated key is missing.',
+  },
+  {
+    code: 'transform.limit_exceeded',
+    description: 'Transform input, output or collection exceeds its safety limit.',
+    category: 'transform',
+    severity: 'error',
+    stability: 'stable',
+  },
+  {
+    code: 'transform.work_limit_exceeded',
+    description: 'The mapping rule exhausted its work budget.',
+    category: 'transform',
+    severity: 'error',
+    stability: 'stable',
+  },
+  {
+    code: 'transform.unsafe_regex',
+    description: 'Pattern is outside the bounded regular expression subset.',
+    category: 'transform',
+    severity: 'error',
+    stability: 'stable',
+  },
+  {
+    code: 'transform.invalid_arity',
+    category: 'transform',
+    severity: 'error',
+    stability: 'stable',
+    description: 'Transform input count does not match the operation schema.',
+  },
+  {
+    code: 'transform.invalid_reference',
+    category: 'transform',
+    severity: 'critical',
+    stability: 'stable',
+    description: 'A graph reference is dangling, forward, cyclic or outside its rule.',
+  },
+  {
+    code: 'transform.identifier_post_transform_not_allowed',
+    category: 'transform',
+    severity: 'critical',
+    stability: 'stable',
+    description: 'An identifier dependency uses a forbidden post-transform.',
+  },
+  {
+    code: 'transform.duplicate_target',
+    category: 'transform',
+    severity: 'critical',
+    stability: 'stable',
+    description: 'Several graph rules write the same output target.',
+  },
+  {
     code: 'adapter.malformed_record',
     category: 'adapter',
     severity: 'error',
@@ -107,6 +170,14 @@ export const REASON_REGISTRY: ReasonRegistryEntry[] = [
     description: 'Transform step was evaluated during dry-run.',
   },
   {
+    code: 'transform.identifier_unavailable',
+    category: 'transform',
+    severity: 'critical',
+    stability: 'stable',
+    description:
+      'A persistent identifier could not be made (no single input value, no salt, or no stored value); nothing is released in its place.',
+  },
+  {
     code: 'transform.invalid_output',
     category: 'transform',
     severity: 'error',
@@ -144,9 +215,11 @@ export const REASON_REGISTRY: ReasonRegistryEntry[] = [
   {
     code: 'transform.unsupported_operation',
     category: 'transform',
-    severity: 'error',
+    // Critical: a step whose operation is not known (a removed one, a saved version from an older
+    // release) fails the whole mapping, so nothing is released as if it had run.
+    severity: 'critical',
     stability: 'stable',
-    description: 'Transform operation is not supported by PR1.',
+    description: 'Transform operation is not supported.',
   },
   {
     code: 'validation.cardinality_mismatch',

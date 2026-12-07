@@ -5,13 +5,14 @@
  * - GET /api/admin/signing-keys/status - Get status of all keys
  * - POST /api/admin/signing-keys/rotate - Perform normal key rotation
  * - POST /api/admin/signing-keys/emergency-rotate - Perform emergency rotation
+ * - POST /api/admin/signing-keys/vc/:kid/revoke - Revoke one VC issuer key by kid
  */
 
+import { requireAdminStepUp } from './admin-step-up-gate';
 import { samlDrAll } from '@authrim/ar-lib-core/services/tenant-portability/saml-dr-writer';
 import type { Context } from 'hono';
 import type { Env } from '@authrim/ar-lib-core';
 import {
-  createAuditLogFromContext,
   createErrorResponse,
   AR_ERROR_CODES,
   getLogger,
@@ -22,6 +23,7 @@ import type {
   KeyRotationResponse,
   EmergencyRotationRequest,
 } from '@authrim/ar-lib-core';
+import { recordAdminOperationAudit } from './admin-operation-audit';
 
 /**
  * Update the cross-worker cache-bust signal for signing keys.
@@ -59,14 +61,13 @@ export async function adminSigningKeysStatusHandler(c: Context<{ Bindings: Env }
     const data = (await keyManager.getStatusRpc()) as SigningKeysStatusResponse;
 
     // Record audit log (info severity for read operations)
-    await createAuditLogFromContext(
-      c,
-      'signing_keys.status.read',
-      'signing_keys',
-      data.activeKeyId || 'none',
-      { keyCount: data.keys.length },
-      'info'
-    );
+    await recordAdminOperationAudit(c, {
+      action: 'signing_keys.status.read',
+      resourceType: 'signing_keys',
+      resourceId: data.activeKeyId || 'none',
+      metadata: { keyCount: data.keys.length },
+      severity: 'info',
+    });
 
     return c.json(data);
   } catch (error) {
@@ -86,6 +87,12 @@ export async function adminSigningKeysRotateHandler(c: Context<{ Bindings: Env }
   try {
     const tenantId = getTenantIdFromContext(c);
     // Perform normal rotation via per-tenant KeyManager DO
+    const stepUpRefused = await requireAdminStepUp(c as never, {
+      operation: 'signing_key.rotate',
+      targetTenantId: tenantId,
+      params: { mode: 'normal' },
+    });
+    if (stepUpRefused) return stepUpRefused;
     const keyManagerId = c.env.KEY_MANAGER.idFromName(`${tenantId}-v3`);
     const keyManager = c.env.KEY_MANAGER.get(keyManagerId);
 
@@ -109,14 +116,13 @@ export async function adminSigningKeysRotateHandler(c: Context<{ Bindings: Env }
     ]);
 
     // Record audit log (warning severity for key rotation)
-    await createAuditLogFromContext(
-      c,
-      'signing_keys.rotate.normal',
-      'signing_keys',
-      data.key.kid,
-      { oldKeyId, newKeyId: data.key.kid, overlapPeriod: '24h' },
-      'warning'
-    );
+    await recordAdminOperationAudit(c, {
+      action: 'signing_keys.rotate.normal',
+      resourceType: 'signing_keys',
+      resourceId: data.key.kid,
+      metadata: { oldKeyId, newKeyId: data.key.kid, overlapPeriod: '24h' },
+      severity: 'warning',
+    });
 
     const result: KeyRotationResponse = {
       success: true,
@@ -160,6 +166,12 @@ export async function adminSigningKeysEmergencyRotateHandler(c: Context<{ Bindin
 
     const tenantId = getTenantIdFromContext(c);
     // Execute emergency rotation via per-tenant KeyManager DO
+    const stepUpRefused = await requireAdminStepUp(c as never, {
+      operation: 'signing_key.rotate',
+      targetTenantId: tenantId,
+      params: { mode: 'emergency', reason: body.reason },
+    });
+    if (stepUpRefused) return stepUpRefused;
     const keyManagerId = c.env.KEY_MANAGER.idFromName(`${tenantId}-v3`);
     const keyManager = c.env.KEY_MANAGER.get(keyManagerId);
 
@@ -183,14 +195,13 @@ export async function adminSigningKeysEmergencyRotateHandler(c: Context<{ Bindin
     }
 
     // Record CRITICAL audit log
-    await createAuditLogFromContext(
-      c,
-      'signing_keys.rotate.emergency',
-      'signing_keys',
-      result.newKid,
-      { reason: body.reason, oldKid: result.oldKid, newKid: result.newKid },
-      'critical'
-    );
+    await recordAdminOperationAudit(c, {
+      action: 'signing_keys.rotate.emergency',
+      resourceType: 'signing_keys',
+      resourceId: result.newKid,
+      metadata: { reason: body.reason, oldKid: result.oldKid, newKid: result.newKid },
+      severity: 'critical',
+    });
 
     const response_data: KeyRotationResponse = {
       success: true,
@@ -204,6 +215,68 @@ export async function adminSigningKeysEmergencyRotateHandler(c: Context<{ Bindin
   } catch (error) {
     const log = getLogger(c).module('SIGNING-KEYS');
     log.error('Failed to perform emergency key rotation', {}, error as Error);
+    return createErrorResponse(c, AR_ERROR_CODES.INTERNAL_ERROR);
+  }
+}
+
+/**
+ * POST /api/admin/signing-keys/vc/:kid/revoke
+ *
+ * Revoke a VC issuer (EC) signing key by kid, including a key already retired by normal rotation
+ * whose public half is still published for credential verification. Use when a key is known to be
+ * compromised; every credential it signed stops verifying.
+ *
+ * Request body: { "reason": "Key compromise detected - [details]" } (10 characters to 2048 bytes)
+ */
+export async function adminVcIssuerKeyRevokeHandler(c: Context<{ Bindings: Env }>) {
+  const log = getLogger(c).module('SIGNING-KEYS');
+  try {
+    const kid = c.req.param('kid');
+    const body = (await c.req.json().catch(() => null)) as { reason?: unknown } | null;
+    const reason = typeof body?.reason === 'string' ? body.reason.trim() : '';
+    if (!kid || kid.length > 256) {
+      return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_REQUIRED_FIELD, {
+        variables: { field: 'kid' },
+      });
+    }
+    // The stored reason must stay within what the DR backup of KeyManager state accepts
+    if (reason.length < 10 || new TextEncoder().encode(reason).byteLength > 2048) {
+      return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_REQUIRED_FIELD, {
+        variables: { field: 'reason' },
+      });
+    }
+
+    const tenantId = getTenantIdFromContext(c);
+    const stepUpRefused = await requireAdminStepUp(c as never, {
+      operation: 'signing_key.rotate',
+      targetTenantId: tenantId,
+      targetIds: [kid],
+      params: { mode: 'vc_issuer_revoke', reason },
+    });
+    if (stepUpRefused) return stepUpRefused;
+    const keyManager = c.env.KEY_MANAGER.get(c.env.KEY_MANAGER.idFromName(`${tenantId}-v3`));
+    const result = await keyManager.revokeVcIssuerKeyRpc(kid, reason);
+    if (!result.revoked) {
+      return createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND);
+    }
+
+    await recordAdminOperationAudit(c, {
+      action: 'signing_keys.vc_issuer.revoke',
+      resourceType: 'signing_keys',
+      resourceId: kid,
+      metadata: { reason, ...(result.replacedBy ? { replacedBy: result.replacedBy } : {}) },
+      severity: 'critical',
+    });
+
+    return c.json({
+      success: true,
+      revokedKeyId: kid,
+      ...(result.replacedBy ? { newKeyId: result.replacedBy } : {}),
+      warning:
+        'Credentials signed with this key no longer verify once cached issuer metadata expires (up to 5 minutes)',
+    });
+  } catch (error) {
+    log.error('Failed to revoke VC issuer key', {}, error as Error);
     return createErrorResponse(c, AR_ERROR_CODES.INTERNAL_ERROR);
   }
 }

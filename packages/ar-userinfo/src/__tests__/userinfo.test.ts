@@ -55,15 +55,20 @@ const mockCreateCustomClaimSchemaResolverFromSources = vi.hoisted(() =>
   })
 );
 const mockApplyOIDCIdentityMapping = vi.hoisted(() => vi.fn());
-const mockEnforceOIDCAttributeReleaseConsent = vi.hoisted(() => vi.fn());
 const mockResolveAccountDataContextFromHono = vi.hoisted(() => vi.fn());
 const mockCreatePIIContextFromHono = vi.hoisted(() => vi.fn());
 
 // Mock the shared module
+// No consent withdrawal is recorded (generation 0) unless a test says otherwise.
+const mockFindConsentRevocation = vi.hoisted(() =>
+  vi.fn().mockResolvedValue({ generation: 0, revokedAt: null })
+);
 vi.mock('@authrim/ar-lib-core', async () => {
   const actual = await vi.importActual('@authrim/ar-lib-core');
   return {
     ...actual,
+    findOAuthClientConsentRevocation: mockFindConsentRevocation,
+    createAccountAuthContextFromHono: () => ({ coreAdapter: {} }),
     introspectTokenFromContext: mockIntrospectTokenFromContext,
     getClient: mockGetClient,
     getClientCached: mockGetClientCached,
@@ -81,7 +86,6 @@ vi.mock('@authrim/ar-lib-core', async () => {
     resolveCustomClaimRuntimeSourcesFromHono: mockResolveCustomClaimRuntimeSourcesFromEnv,
     createCustomClaimSchemaResolverFromSources: mockCreateCustomClaimSchemaResolverFromSources,
     applyOIDCIdentityMapping: mockApplyOIDCIdentityMapping,
-    enforceOIDCAttributeReleaseConsent: mockEnforceOIDCAttributeReleaseConsent,
     resolveAccountDataContextFromHono: mockResolveAccountDataContextFromHono,
     createPIIContextFromHono: mockCreatePIIContextFromHono,
   };
@@ -98,7 +102,6 @@ import {
   validateJWEOptions,
   getCachedUser,
   getCachedUserCore,
-  OIDCAttributeReleaseConsentRequiredError,
   OIDCIdentityMappingRuntimeError,
 } from '@authrim/ar-lib-core';
 
@@ -245,8 +248,11 @@ describe('UserInfo Endpoint', () => {
     vi.clearAllMocks();
     // Re-apply mock implementations after vi.clearAllMocks()
     // This ensures mocks work consistently across all tests
-    mockGetClientCached.mockImplementation((_c: unknown, env: unknown, clientId: string) =>
-      mockGetClient(env, clientId)
+    // A client no test set up is a known client with no settings; a test that wants an unknown
+    // client (deleted since the token was issued) makes mockGetClientCached resolve null itself.
+    mockGetClientCached.mockImplementation(
+      async (_c: unknown, env: unknown, clientId: string) =>
+        (await mockGetClient(env, clientId)) ?? { client_id: clientId }
     );
     // Default mock for getCachedUser - returns sample user
     // Tests that need different behavior can override this
@@ -272,7 +278,7 @@ describe('UserInfo Endpoint', () => {
     mockApplyOIDCIdentityMapping.mockImplementation(async (input: { claims: unknown }) => ({
       claims: input.claims,
     }));
-    mockEnforceOIDCAttributeReleaseConsent.mockResolvedValue(undefined);
+    mockFindConsentRevocation.mockResolvedValue({ generation: 0, revokedAt: null });
     mockResolveAccountDataContextFromHono.mockResolvedValue(undefined);
     mockCreatePIIContextFromHono.mockReturnValue({
       coreAdapter: {},
@@ -303,6 +309,7 @@ describe('UserInfo Endpoint', () => {
 
       expect(introspectTokenFromContext).toHaveBeenCalledWith(c, {
         audience: ['https://op.example.com', 'https://op.example.com/userinfo'],
+        allowSubjectReference: true,
       });
       expect(c.header).toHaveBeenCalledWith('x-fapi-interaction-id', 'fapi-interaction-123');
 
@@ -397,6 +404,7 @@ describe('UserInfo Endpoint', () => {
       vi.mocked(introspectTokenFromContext).mockResolvedValue({
         valid: true,
         claims: {
+          authrim_release: ['*'],
           sub: 'user-123',
           scope: 'profile email',
           client_id: 'client-123',
@@ -429,6 +437,7 @@ describe('UserInfo Endpoint', () => {
       vi.mocked(introspectTokenFromContext).mockResolvedValue({
         valid: true,
         claims: {
+          authrim_release: ['*'],
           // Missing 'sub' claim
           scope: 'openid profile',
           client_id: 'client-123',
@@ -471,7 +480,7 @@ describe('UserInfo Endpoint', () => {
       const c = createMockContext({ headers: { Authorization: 'Bearer valid-token' } });
       vi.mocked(introspectTokenFromContext).mockResolvedValue({
         valid: true,
-        claims: { sub: 'user-123', scope: 'openid' },
+        claims: { authrim_release: ['*'], sub: 'user-123', scope: 'openid' },
       });
       await userinfoHandler(c);
 
@@ -482,7 +491,7 @@ describe('UserInfo Endpoint', () => {
       const c = createMockContext({ headers: { Authorization: 'Bearer valid-token' } });
       vi.mocked(introspectTokenFromContext).mockResolvedValue({
         valid: true,
-        claims: { sub: 'user-123', scope: 'openid' },
+        claims: { authrim_release: ['*'], sub: 'user-123', scope: 'openid' },
       });
       mockResolveAccountDataContextFromHono.mockRejectedValue(
         new Error('account_data_route_not_found')
@@ -500,7 +509,7 @@ describe('UserInfo Endpoint', () => {
       const c = createMockContext({ headers: { Authorization: 'Bearer valid-token' } });
       vi.mocked(introspectTokenFromContext).mockResolvedValue({
         valid: true,
-        claims: { sub: 'user-123', scope: 'openid' },
+        claims: { authrim_release: ['*'], sub: 'user-123', scope: 'openid' },
       });
       mockResolveAccountDataContextFromHono.mockRejectedValue(
         new Error('lookup_route_binding_generation_stale')
@@ -524,6 +533,7 @@ describe('UserInfo Endpoint', () => {
       vi.mocked(introspectTokenFromContext).mockResolvedValue({
         valid: true,
         claims: {
+          authrim_release: ['*'],
           sub: 'nonexistent-user',
           scope: 'openid profile',
           client_id: 'client-123',
@@ -578,6 +588,7 @@ describe('UserInfo Endpoint', () => {
       vi.mocked(introspectTokenFromContext).mockResolvedValue({
         valid: true,
         claims: {
+          authrim_release: ['*'],
           sub: 'user-123',
           scope: 'openid profile',
           client_id: 'client-123',
@@ -609,6 +620,7 @@ describe('UserInfo Endpoint', () => {
       vi.mocked(introspectTokenFromContext).mockResolvedValue({
         valid: true,
         claims: {
+          authrim_release: ['*'],
           sub: 'user-123',
           scope: 'openid',
           client_id: 'client-123',
@@ -645,6 +657,7 @@ describe('UserInfo Endpoint', () => {
       vi.mocked(introspectTokenFromContext).mockResolvedValue({
         valid: true,
         claims: {
+          authrim_release: ['*'],
           sub: 'user-123',
           scope: 'openid profile',
           client_id: 'client-123',
@@ -679,6 +692,7 @@ describe('UserInfo Endpoint', () => {
       vi.mocked(introspectTokenFromContext).mockResolvedValue({
         valid: true,
         claims: {
+          authrim_release: ['*'],
           sub: 'user-123',
           scope: 'openid email',
           client_id: 'client-123',
@@ -709,6 +723,7 @@ describe('UserInfo Endpoint', () => {
       vi.mocked(introspectTokenFromContext).mockResolvedValue({
         valid: true,
         claims: {
+          authrim_release: ['*'],
           sub: 'user-123',
           scope: 'openid profile email',
           client_id: 'client-123',
@@ -769,6 +784,7 @@ describe('UserInfo Endpoint', () => {
       vi.mocked(introspectTokenFromContext).mockResolvedValue({
         valid: true,
         claims: {
+          authrim_release: ['*'],
           sub: 'user-123',
           scope: 'openid email',
           client_id: 'client-123',
@@ -821,6 +837,7 @@ describe('UserInfo Endpoint', () => {
       vi.mocked(introspectTokenFromContext).mockResolvedValue({
         valid: true,
         claims: {
+          authrim_release: ['*'],
           sub: 'user-123',
           scope: 'openid email',
           client_id: 'client-123',
@@ -842,6 +859,7 @@ describe('UserInfo Endpoint', () => {
       vi.mocked(introspectTokenFromContext).mockResolvedValue({
         valid: true,
         claims: {
+          authrim_release: ['*'],
           sub: 'user-123',
           scope: 'openid phone',
           client_id: 'client-123',
@@ -870,6 +888,7 @@ describe('UserInfo Endpoint', () => {
       vi.mocked(introspectTokenFromContext).mockResolvedValue({
         valid: true,
         claims: {
+          authrim_release: ['*'],
           sub: 'user-123',
           scope: 'openid address',
           client_id: 'client-123',
@@ -902,6 +921,7 @@ describe('UserInfo Endpoint', () => {
       vi.mocked(introspectTokenFromContext).mockResolvedValue({
         valid: true,
         claims: {
+          authrim_release: ['*'],
           sub: 'user-123',
           scope: 'openid profile email phone address',
           client_id: 'client-123',
@@ -932,6 +952,7 @@ describe('UserInfo Endpoint', () => {
       vi.mocked(introspectTokenFromContext).mockResolvedValue({
         valid: true,
         claims: {
+          authrim_release: ['*'],
           sub: 'user-123',
           scope: '',
           client_id: 'client-123',
@@ -961,6 +982,7 @@ describe('UserInfo Endpoint', () => {
       vi.mocked(introspectTokenFromContext).mockResolvedValue({
         valid: true,
         claims: {
+          authrim_release: ['*'],
           sub: 'user-123',
           scope: 'openid',
           client_id: 'client-123',
@@ -1002,6 +1024,7 @@ describe('UserInfo Endpoint', () => {
       vi.mocked(introspectTokenFromContext).mockResolvedValue({
         valid: true,
         claims: {
+          authrim_release: ['*'],
           sub: 'user-123',
           scope: 'openid',
           client_id: 'client-123',
@@ -1041,6 +1064,7 @@ describe('UserInfo Endpoint', () => {
       vi.mocked(introspectTokenFromContext).mockResolvedValue({
         valid: true,
         claims: {
+          authrim_release: ['*'],
           sub: 'user-123',
           scope: 'openid profile',
           client_id: 'client-123',
@@ -1085,6 +1109,7 @@ describe('UserInfo Endpoint', () => {
       vi.mocked(introspectTokenFromContext).mockResolvedValue({
         valid: true,
         claims: {
+          authrim_release: ['*'],
           sub: 'user-123',
           scope: 'openid profile',
           client_id: 'client-123',
@@ -1110,6 +1135,7 @@ describe('UserInfo Endpoint', () => {
       vi.mocked(introspectTokenFromContext).mockResolvedValue({
         valid: true,
         claims: {
+          authrim_release: ['*'],
           sub: 'user-123',
           scope: 'openid profile email',
           client_id: 'client-123',
@@ -1196,7 +1222,6 @@ describe('UserInfo Endpoint', () => {
         expect(JSON.stringify(store.rows())).not.toMatch(
           /user-123|test@example.com|private-db-canary|private-write-canary|claims|stack/
         );
-        expect(mockEnforceOIDCAttributeReleaseConsent).not.toHaveBeenCalled();
       } finally {
         await Promise.all(pending);
         store.db.close();
@@ -1211,16 +1236,12 @@ describe('UserInfo Endpoint', () => {
 
       await userinfoHandler(c);
 
+      // The response names the user as the token does (its recorded sub), whatever the mapping
+      // derives now.
       expect(c.json).toHaveBeenCalledWith({
-        sub: 'pairwise-subject',
+        sub: 'user-123',
         department: 'security',
       });
-      expect(mockEnforceOIDCAttributeReleaseConsent).toHaveBeenCalledWith(
-        expect.objectContaining({
-          subjectId: 'user-123',
-          claims: { sub: 'pairwise-subject', department: 'security' },
-        })
-      );
     });
 
     it("gives the mapping the user's attributes, so it derives the ID token's sub whatever scope was released", async () => {
@@ -1237,6 +1258,111 @@ describe('UserInfo Endpoint', () => {
       expect(input.sourceAttributes).toHaveProperty('email');
       // What is released is still only what the scopes and consent allow.
       expect(input.claims).not.toBe(input.sourceAttributes);
+    });
+
+    describe("a pairwise app's UserInfo: the token carries the sub the app was given and the sealed account reference", () => {
+      let mappingInputSub: unknown;
+      function pairwiseRequest(
+        options: { claims?: string; reference?: boolean; tokenUse?: string | undefined } = {}
+      ) {
+        const c = prepareClientBoundRequest() as never;
+        vi.mocked(introspectTokenFromContext).mockResolvedValue({
+          valid: true,
+          claims: {
+            authrim_release: ['*'],
+            sub: 'pairwise-subject',
+            ...(options.tokenUse === undefined && 'tokenUse' in options
+              ? {}
+              : { token_use: options.tokenUse ?? 'access' }),
+            jti: 'jti-1',
+            scope: 'openid profile email',
+            client_id: 'client-123',
+            ...(options.reference === false ? {} : { authrim_subject_ref: 'sr1.sealed.value' }),
+            ...(options.claims ? { claims: options.claims } : {}),
+          },
+          ...(options.reference === false ? {} : { accountUserId: 'user-123' }),
+        });
+        vi.mocked(getClient).mockResolvedValue({
+          client_id: 'client-123',
+          subject_type: 'pairwise',
+        } as never);
+        mockApplyOIDCIdentityMapping.mockImplementation(
+          async (input: { claims: Record<string, unknown> }) => {
+            // What the mapping is given at the call (its input object is reused for the answer).
+            mappingInputSub = input.claims.sub;
+            // The mapping derives the sub from the account id the claims carry.
+            return { claims: { ...input.claims, sub: 'sub-derived-from-today-config' } };
+          }
+        );
+        return c;
+      }
+
+      it('is told the app accepts a sealed subject reference', async () => {
+        const c = pairwiseRequest();
+        await userinfoHandler(c);
+        expect(introspectTokenFromContext).toHaveBeenCalledWith(
+          c,
+          expect.objectContaining({ allowSubjectReference: true })
+        );
+      });
+
+      it('looks the user up by the account id, tells the mapping the subject type, and answers with the recorded sub', async () => {
+        const c = pairwiseRequest();
+
+        await userinfoHandler(c);
+
+        expect(mockResolveAccountDataContextFromHono).toHaveBeenCalledWith(c, 'user-123');
+        const input = mockApplyOIDCIdentityMapping.mock.calls.at(-1)?.[0] as {
+          subjectType: string;
+          claims: Record<string, unknown>;
+        };
+        expect(input.subjectType).toBe('pairwise');
+        // The recorded sub is handed over, so the mapping derives nothing for it.
+        expect((input as { fixedSubject?: string }).fixedSubject).toBe('pairwise-subject');
+        // The mapping is given the account (never the pairwise sub, which it would pair again)...
+        expect(mappingInputSub).toBe('user-123');
+        // ...and the response keeps the sub recorded at issuance, not the one derived now.
+        expect((c as { json: unknown }).json).toHaveBeenCalledWith(
+          expect.objectContaining({ sub: 'pairwise-subject' })
+        );
+      });
+
+      it.each([['value'], ['values']])(
+        'holds a claims parameter sub %s to the recorded sub: accepts it, refuses the account id',
+        async (kind) => {
+          const constraint = (sub: string) =>
+            JSON.stringify({
+              userinfo: { sub: kind === 'values' ? { values: [sub] } : { value: sub } },
+            });
+          const accepted = pairwiseRequest({ claims: constraint('pairwise-subject') });
+          await userinfoHandler(accepted);
+          expect((accepted as { json: unknown }).json).toHaveBeenCalledWith(
+            expect.objectContaining({ sub: 'pairwise-subject' })
+          );
+
+          for (const refused of ['user-123', 'sub-derived-from-today-config']) {
+            const c = pairwiseRequest({ claims: constraint(refused) });
+            await userinfoHandler(c);
+            expect((c as { json: unknown }).json).toHaveBeenCalledWith(
+              expect.objectContaining({ error: 'invalid_request' }),
+              400
+            );
+          }
+        }
+      );
+
+      it.each([['access'], [undefined]])(
+        'refuses a token without the reference (issued before tokens carried one), token_use %s',
+        async (tokenUse) => {
+          const c = pairwiseRequest({ reference: false, tokenUse });
+          await userinfoHandler(c);
+          expect((c as { json: unknown }).json).toHaveBeenCalledWith(
+            expect.objectContaining({ error: 'invalid_token' }),
+            401
+          );
+          expect(mockApplyOIDCIdentityMapping).not.toHaveBeenCalled();
+        }
+      );
     });
 
     it.each([
@@ -1256,58 +1382,163 @@ describe('UserInfo Endpoint', () => {
       await userinfoHandler(c);
 
       expect(c.json).toHaveBeenCalledWith(expect.objectContaining({ error: code }), status);
-      expect(mockEnforceOIDCAttributeReleaseConsent).not.toHaveBeenCalled();
     });
 
-    it.each([
-      [
-        ['release.attribute_consent.attribute_set_changed'],
-        'User consent is required because the UserInfo claim set has changed',
-      ],
-      [
-        ['release.attribute_consent.every_time'],
-        'User consent is required for this UserInfo claim release',
-      ],
-      [
-        ['release.attribute_consent.missing'],
-        'User consent is required before releasing UserInfo claims',
-      ],
-    ])('returns a stable consent_required response for reason %s', async (reasonCodes, message) => {
-      const c = prepareClientBoundRequest();
-      mockEnforceOIDCAttributeReleaseConsent.mockRejectedValue(
-        new OIDCAttributeReleaseConsentRequiredError({
-          claimSetHash: 'hash',
-          reasonCodes,
-          consentMode: 'once',
-          claimNames: ['email'],
-        })
-      );
+    describe('information release approval carried by the access token', () => {
+      // The mapping reports `email` as optional (the app's Destination Profile lists it so).
+      function mapWithOptionalEmail() {
+        mockApplyOIDCIdentityMapping.mockImplementation(
+          async (input: { claims: unknown; releaseOptionalOut?: Set<string> }) => {
+            input.releaseOptionalOut?.add('email');
+            return { claims: input.claims };
+          }
+        );
+      }
 
-      await userinfoHandler(c);
+      function requestWith(tokenClaims: Record<string, unknown>) {
+        const c = createMockContext({ headers: { Authorization: 'Bearer valid-token' } });
+        vi.mocked(introspectTokenFromContext).mockResolvedValue({
+          valid: true,
+          claims: {
+            sub: 'user-123',
+            scope: 'openid profile email',
+            client_id: 'client-123',
+            ...tokenClaims,
+          },
+        });
+        vi.mocked(getClient).mockResolvedValue({ client_id: 'client-123' } as never);
+        vi.mocked(isUserInfoEncryptionRequired).mockReturnValue(false);
+        return c;
+      }
 
-      expect(c.json).toHaveBeenCalledWith(
-        {
-          error: 'consent_required',
-          error_description: message,
-        },
-        403
-      );
-      expect(c.header).toHaveBeenCalledWith('Cache-Control', 'no-store');
+      it('drops an optional claim the approval does not name, and releases the approved ones', async () => {
+        mapWithOptionalEmail();
+        const c = requestWith({ authrim_release: ['email_verified'], scope: 'openid email' });
+
+        await userinfoHandler(c);
+
+        const body = vi.mocked(c.json).mock.calls[0][0] as Record<string, unknown>;
+        expect(body.sub).toBe('user-123');
+        expect(body).not.toHaveProperty('email');
+        expect(body.email_verified).toBe(true);
+      });
+
+      it('releases everything for a trusted approval (*)', async () => {
+        mapWithOptionalEmail();
+        const c = requestWith({ authrim_release: ['*'] });
+
+        await userinfoHandler(c);
+
+        const body = vi.mocked(c.json).mock.calls[0][0] as Record<string, unknown>;
+        expect(body.email).toBe('test@example.com');
+      });
+
+      it('answers 403 consent_required when a required claim is not approved', async () => {
+        // Without a Destination Profile everything is required.
+        const c = requestWith({ authrim_release: ['name'] });
+
+        await userinfoHandler(c);
+
+        expect(c.json).toHaveBeenCalledWith(
+          {
+            error: 'consent_required',
+            error_description: 'User consent is required before releasing UserInfo claims',
+          },
+          403
+        );
+        expect(c.header).toHaveBeenCalledWith('Cache-Control', 'no-store');
+      });
+
+      it('answers 403 consent_required for a token that carries no approval, since claims are asked for', async () => {
+        const c = requestWith({ authrim_release: undefined });
+
+        await userinfoHandler(c);
+
+        expect(c.json).toHaveBeenCalledWith(
+          expect.objectContaining({ error: 'consent_required' }),
+          403
+        );
+      });
+
+      it('releases only the protocol claims, without approval, when only openid was granted', async () => {
+        const c = requestWith({ authrim_release: undefined, scope: 'openid' });
+
+        await userinfoHandler(c);
+
+        expect(c.json).toHaveBeenCalledWith({ sub: 'user-123' });
+      });
+
+      it('answers 401 invalid_token when the app has no metadata (never unmapped claims)', async () => {
+        const c = requestWith({ authrim_release: ['*'] });
+        mockGetClientCached.mockResolvedValueOnce(null);
+
+        await userinfoHandler(c);
+
+        expect(c.json).toHaveBeenCalledWith(
+          expect.objectContaining({ error: 'invalid_token' }),
+          401
+        );
+      });
     });
 
-    it('masks unexpected consent service failures', async () => {
-      const c = prepareClientBoundRequest();
-      mockEnforceOIDCAttributeReleaseConsent.mockRejectedValue(new Error('database unavailable'));
+    describe('consent withdrawal', () => {
+      function requestWithGeneration(generation: number) {
+        const c = createMockContext({ headers: { Authorization: 'Bearer valid-token' } });
+        vi.mocked(introspectTokenFromContext).mockResolvedValue({
+          valid: true,
+          claims: {
+            sub: 'user-123',
+            scope: 'openid profile',
+            client_id: 'client-123',
+            authrim_release: ['*'],
+            authrim_consent_generation: generation,
+          },
+        });
+        vi.mocked(getClient).mockResolvedValue({ client_id: 'client-123' } as never);
+        return c;
+      }
 
-      await userinfoHandler(c);
+      it('answers 401 invalid_token for a token of a withdrawn consent generation', async () => {
+        mockFindConsentRevocation.mockResolvedValue({
+          generation: 2,
+          revokedAt: 1_700_000_000_000,
+        });
+        const c = requestWithGeneration(1);
 
-      expect(c.json).toHaveBeenCalledWith(
-        {
-          error: 'server_error',
-          error_description: 'Failed to evaluate claim release consent',
-        },
-        500
-      );
+        await userinfoHandler(c);
+
+        expect(c.json).toHaveBeenCalledWith(
+          expect.objectContaining({ error: 'invalid_token' }),
+          401
+        );
+        expect(c.header).toHaveBeenCalledWith('WWW-Authenticate', 'Bearer error="invalid_token"');
+      });
+
+      it('answers the token of the current generation', async () => {
+        mockFindConsentRevocation.mockResolvedValue({
+          generation: 2,
+          revokedAt: 1_700_000_000_000,
+        });
+        const c = requestWithGeneration(2);
+
+        await userinfoHandler(c);
+
+        const body = vi.mocked(c.json).mock.calls[0][0] as Record<string, unknown>;
+        expect(body.sub).toBe('user-123');
+        expect(body).not.toHaveProperty('error');
+      });
+
+      it('answers 503 when the withdrawal state cannot be read', async () => {
+        mockFindConsentRevocation.mockRejectedValue(new Error('database unavailable'));
+        const c = requestWithGeneration(1);
+
+        await userinfoHandler(c);
+
+        expect(c.json).toHaveBeenCalledWith(
+          expect.objectContaining({ error: 'temporarily_unavailable' }),
+          503
+        );
+      });
     });
   });
 
@@ -1334,6 +1565,7 @@ describe('UserInfo Endpoint', () => {
       vi.mocked(introspectTokenFromContext).mockResolvedValue({
         valid: true,
         claims: {
+          authrim_release: ['*'],
           sub: 'user-123',
           scope: 'openid profile',
           client_id: 'signed-client',
@@ -1373,7 +1605,12 @@ describe('UserInfo Endpoint', () => {
       });
       vi.mocked(introspectTokenFromContext).mockResolvedValue({
         valid: true,
-        claims: { sub: 'user-123', scope: 'openid profile', client_id: 'es-client' },
+        claims: {
+          authrim_release: ['*'],
+          sub: 'user-123',
+          scope: 'openid profile',
+          client_id: 'es-client',
+        },
       });
       vi.mocked(getClient).mockResolvedValue({
         client_id: 'es-client',
@@ -1399,6 +1636,7 @@ describe('UserInfo Endpoint', () => {
       vi.mocked(introspectTokenFromContext).mockResolvedValue({
         valid: true,
         claims: {
+          authrim_release: ['*'],
           sub: 'user-123',
           scope: 'openid profile',
           client_id: 'client-123',
@@ -1464,6 +1702,7 @@ MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7JHoJfg6yNzLM
       vi.mocked(introspectTokenFromContext).mockResolvedValue({
         valid: true,
         claims: {
+          authrim_release: ['*'],
           sub: 'user-123',
           scope: 'openid profile',
           client_id: 'client-123',
@@ -1505,6 +1744,7 @@ MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7JHoJfg6yNzLM
       vi.mocked(introspectTokenFromContext).mockResolvedValue({
         valid: true,
         claims: {
+          authrim_release: ['*'],
           sub: 'user-123',
           scope: 'openid profile',
           client_id: 'client-123',
@@ -1548,6 +1788,7 @@ MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7JHoJfg6yNzLM
       vi.mocked(introspectTokenFromContext).mockResolvedValue({
         valid: true,
         claims: {
+          authrim_release: ['*'],
           sub: 'user-123',
           scope: 'openid profile',
           client_id: 'client-123',
@@ -1595,6 +1836,7 @@ MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7JHoJfg6yNzLM
       vi.mocked(introspectTokenFromContext).mockResolvedValue({
         valid: true,
         claims: {
+          authrim_release: ['*'],
           sub: 'user-123',
           scope: 'openid email',
           client_id: 'client-123',
@@ -1627,6 +1869,7 @@ MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7JHoJfg6yNzLM
       vi.mocked(introspectTokenFromContext).mockResolvedValue({
         valid: true,
         claims: {
+          authrim_release: ['*'],
           sub: 'user-123',
           scope: 'openid phone',
           client_id: 'client-123',
@@ -1654,6 +1897,7 @@ MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7JHoJfg6yNzLM
       vi.mocked(introspectTokenFromContext).mockResolvedValue({
         valid: true,
         claims: {
+          authrim_release: ['*'],
           sub: 'user-123',
           scope: 'openid profile',
           client_id: 'client-123',
@@ -1686,6 +1930,7 @@ MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7JHoJfg6yNzLM
       vi.mocked(introspectTokenFromContext).mockResolvedValue({
         valid: true,
         claims: {
+          authrim_release: ['*'],
           sub: 'user-123',
           scope: 'openid address',
           client_id: 'client-123',
@@ -1713,6 +1958,7 @@ MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7JHoJfg6yNzLM
       vi.mocked(introspectTokenFromContext).mockResolvedValue({
         valid: true,
         claims: {
+          authrim_release: ['*'],
           sub: 'user-123',
           scope: 'openid profile email',
           client_id: 'client-123',
@@ -1766,6 +2012,7 @@ MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7JHoJfg6yNzLM
       vi.mocked(introspectTokenFromContext).mockResolvedValue({
         valid: true,
         claims: {
+          authrim_release: ['*'],
           sub: 'nonexistent-user',
           scope: 'openid',
           client_id: 'client-123',

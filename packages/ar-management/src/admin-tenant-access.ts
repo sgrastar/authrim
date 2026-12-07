@@ -1,11 +1,14 @@
 import type { Context } from 'hono';
 import type { AdminAuthContext, Env } from '@authrim/ar-lib-core';
 import {
+  ADMIN_PERMISSIONS,
   AR_ERROR_CODES,
   createErrorResponse,
   getTenantIdFromContext,
   hasGlobalAdminPermission,
   hasGlobalAdminRole,
+  hasGlobalMachinePermission,
+  isTenantAdminOpenPath,
   ADMIN_ROLE_GROUPS,
 } from '@authrim/ar-lib-core';
 
@@ -42,7 +45,11 @@ export function hasPlatformTenantManagementAuthority(
 
 function isGlobalMachineToken(adminAuth: AdminAuthContext): boolean {
   return (
-    adminAuth.authMethod === 'machine_access_token' && adminAuth.tenantScope?.includes('*') === true
+    adminAuth.authMethod === 'machine_access_token' &&
+    adminAuth.tenantScope?.includes('*') === true &&
+    // While tenants are excluded from the machine's all-tenants scope, it is confined to the
+    // request's tenant (`canAccessTenantResource` still lets it act there).
+    adminAuth.tenantExclusionActive !== true
   );
 }
 
@@ -90,13 +97,14 @@ export function getTenantInventoryScope(adminAuth: AdminAuthContext | undefined)
   return [...scopedTenantIds];
 }
 
+/**
+ * The routes under `/api/admin/tenants/{id}/` that skip the platform guard: their handlers check
+ * the caller's own tenant. The table lives in ar-lib-core, next to the request classification, so
+ * the tenant a request runs in cannot drift from what is opened. Pass the router's own path
+ * (`c.req.path`), never one taken from the raw URL.
+ */
 export function isTenantScopedAdminPath(pathname: string): boolean {
-  return (
-    /^\/api\/admin\/tenants\/[^/]+\/directory-(?:auth|connectors)(?:\/|$)/.test(pathname) ||
-    /^\/api\/admin\/tenants\/[^/]+\/settings(?:\/|$)/.test(pathname) ||
-    // The handler checks the caller's own tenant scope; the page lists issuer and endpoint URLs.
-    /^\/api\/admin\/tenants\/[^/]+\/info\/?$/.test(pathname)
-  );
+  return isTenantAdminOpenPath(pathname);
 }
 
 export async function requireTenantResourceAccess(
@@ -128,6 +136,71 @@ export async function requirePlatformTenantManagementAuthority(
     variables: {
       required_scope: 'platform',
       ...(requiredPermission ? { required_permission: requiredPermission } : {}),
+      reason: 'Tenant management requires platform administrator authority',
+    },
+  });
+}
+
+/**
+ * The handler-level check of the seven routes an automation machine principal runs on its own
+ * permission (create, follow and clean up a provisioning, delete, cancel a failed deletion): the platform role through a
+ * global assignment, or a machine token with a global scope holding `requiredPermission` (`*` and
+ * `admin:*` carry it). Unlike `hasPlatformTenantManagementAuthority` without a permission, a
+ * global machine token does not pass for holding anything at all; and a human needs the role.
+ */
+export function hasTenantProvisioningAuthority(
+  adminAuth: AdminAuthContext | undefined,
+  requiredPermission: string
+): boolean {
+  return (
+    adminAuth !== undefined &&
+    (hasGlobalAdminRole(adminAuth, [...PLATFORM_TENANT_MANAGEMENT_ROLES]) ||
+      hasGlobalMachinePermission(adminAuth, requiredPermission))
+  );
+}
+
+export async function requireTenantProvisioningAuthority(
+  c: Context<{ Bindings: Env }>,
+  requiredPermission: string
+): Promise<Response | null> {
+  if (hasTenantProvisioningAuthority(getAdminAuth(c), requiredPermission)) {
+    return null;
+  }
+
+  return await createErrorResponse(c, AR_ERROR_CODES.ADMIN_INSUFFICIENT_PERMISSIONS, {
+    variables: {
+      required_scope: 'platform',
+      required_permission: requiredPermission,
+      reason: 'Tenant provisioning requires platform administrator authority',
+    },
+  });
+}
+
+/**
+ * The handler-level check of `GET /api/admin/tenants/:id`. What passed before still passes: a
+ * platform role through a global assignment, and for any other caller exactly what
+ * `hasPlatformTenantManagementAuthority` admits. A machine token is the one narrowing: it must
+ * hold `admin:tenants:provision` with a global scope (`*` and `admin:*` carry it, so every machine
+ * the Worker guard let through before still passes), because a global machine token passes the
+ * check without a permission for holding anything at all.
+ */
+export function hasTenantReadAuthority(adminAuth: AdminAuthContext | undefined): boolean {
+  if (!adminAuth) return false;
+  if (hasGlobalAdminRole(adminAuth, [...PLATFORM_TENANT_MANAGEMENT_ROLES])) return true;
+  if (adminAuth.authMethod === 'machine_access_token') {
+    return hasGlobalMachinePermission(adminAuth, ADMIN_PERMISSIONS.TENANT_PROVISION);
+  }
+  return hasPlatformTenantManagementAuthority(adminAuth);
+}
+
+export async function requireTenantReadAuthority(
+  c: Context<{ Bindings: Env }>
+): Promise<Response | null> {
+  if (hasTenantReadAuthority(getAdminAuth(c))) return null;
+  return await createErrorResponse(c, AR_ERROR_CODES.ADMIN_INSUFFICIENT_PERMISSIONS, {
+    variables: {
+      required_scope: 'platform',
+      required_permission: ADMIN_PERMISSIONS.TENANT_PROVISION,
       reason: 'Tenant management requires platform administrator authority',
     },
   });

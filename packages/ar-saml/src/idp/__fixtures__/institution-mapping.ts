@@ -1,3 +1,4 @@
+import { withExplicitMappingGraphs } from '@authrim/ar-lib-field-mapping/test-support';
 /**
  * A mapping for an SP that is given the scoped attributes and, when the mapping chooses them, the
  * institution attributes, in the shape a deployed tenant has it (see production-shaped-mapping.ts).
@@ -5,6 +6,7 @@
  */
 import {
   OID_MAIL,
+  PRODUCTION_SP_ENTITY_ID,
   productionBinding,
   productionSpConfig,
   PRODUCTION_EDGES,
@@ -85,43 +87,42 @@ export const INSTITUTION_DESTINATION_SCHEMA = {
 /** The active mapping version: mail, then the edges chosen. */
 export function institutionBinding(edges: readonly object[]) {
   const binding = productionBinding({ withInputEdges: false });
-  return {
-    ...binding,
-    catalog: {
-      ...binding.catalog,
-      entries: [
-        ...binding.catalog.entries,
-        customClaimEntry('eduPersonScopedAffiliation'),
-        customClaimEntry('eduPersonPrincipalName'),
-      ],
+  return withExplicitMappingGraphs(
+    {
+      ...binding,
+      catalog: {
+        ...binding.catalog,
+        entries: [
+          ...binding.catalog.entries,
+          customClaimEntry('eduPersonScopedAffiliation'),
+          customClaimEntry('eduPersonPrincipalName'),
+        ],
+      },
+      edges: [PRODUCTION_EDGES[0], ...edges],
     },
-    edges: [PRODUCTION_EDGES[0], ...edges],
-  };
+    true
+  );
 }
 
 /**
- * A core adapter that holds the person's selection of every attribute of the destination profile
- * (an optional attribute reaches the SP only when the person selected it).
+ * The tenant's databases for an SP the tenant trusts: a trusted SP is released everything it is
+ * offered without asking (an optional attribute reaches it too), and no withdrawal has been made.
  */
 export function institutionCoreAdapter() {
-  const selected = [
-    OID_MAIL,
-    OID_EPSA,
-    OID_EPPN,
-    OID_SCHAC_HOME_ORGANIZATION,
-    OID_ORGANIZATION_NAME,
-  ];
   return {
-    query: async () => [],
-    queryOne: async (sql: string) =>
-      sql.includes('consent_records')
-        ? {
-            id: 'consent-selection',
-            released_attributes_json: JSON.stringify(selected),
-            evidence_json: '{}',
-            created_at: 1,
-          }
-        : null,
+    query: async (sql: string) =>
+      sql.includes('client_trust_policies')
+        ? [
+            {
+              target_type: 'saml_sp',
+              target_id: PRODUCTION_SP_ENTITY_ID,
+              first_party: 0,
+              trusted: 1,
+              skip_authorization_consent: 0,
+            },
+          ]
+        : [],
+    queryOne: async () => null,
     execute: async () => ({ rowsAffected: 0 }),
   };
 }
@@ -132,6 +133,6 @@ export function institutionSpConfig(required: readonly string[] = [OID_MAIL]) {
   return productionSpConfig(
     Object.fromEntries(
       names.map((name) => [name, required.includes(name) ? 'required' : 'optional'])
-    ) as Record<string, 'required' | 'optional'>
+    )
   );
 }

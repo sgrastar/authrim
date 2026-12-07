@@ -32,9 +32,23 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
   };
 });
 
+const { mockRequireAdminStepUp } = vi.hoisted(() => ({ mockRequireAdminStepUp: vi.fn() }));
+vi.mock('../admin-step-up-gate', () => ({
+  requireAdminStepUp: mockRequireAdminStepUp,
+  refuseAdminFreshAuth: vi.fn(),
+}));
+
 import { createAuditLogFromContext } from '@authrim/ar-lib-core';
 import { sweepExternalPluginGates } from '../external-plugin-gate-sweep';
 import settingsV2 from '../routes/settings-v2';
+import {
+  checkRolePermission,
+  hasPlatformSettingsView,
+} from '../routes/settings-v2/settings-authorization';
+import { ADMIN_ROLES, CATEGORY_SCOPE_CONFIG, type CategoryName } from '@authrim/ar-lib-core';
+
+// Admin operations are recorded through the forwarding shim (see the helper).
+vi.mock('../admin-operation-audit', () => import('./helpers/legacy-admin-audit-shim'));
 
 // Response types
 type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
@@ -126,10 +140,11 @@ function createAdminD1(): D1Database {
 }
 
 // Mock KV namespace
-function createMockKV(data: Record<string, string> = {}): KVNamespace {
+function createMockKV(data: Record<string, string> = {}, failingKeys: string[] = []): KVNamespace {
   const store = new Map<string, string>(Object.entries(data));
   return {
     get: vi.fn(async (key: string, options?: 'text' | 'json' | 'arrayBuffer' | 'stream') => {
+      if (failingKeys.includes(key)) throw new Error('kv down');
       const value = store.get(key);
       if (value === undefined) return null;
       // Handle JSON option
@@ -164,6 +179,31 @@ function createMockDB(): D1Database {
     batch: vi.fn(),
     dump: vi.fn(),
     exec: vi.fn(),
+  } as unknown as D1Database;
+}
+
+/** A database with the tenant's SAML service providers (`identity_providers`, `saml_sp`). */
+function createSamlProviderDB(
+  providers: Array<{ tenant_id: string; entityId: string; enabled: boolean }>
+): D1Database {
+  return {
+    prepare: vi.fn().mockImplementation((sql: string) => ({
+      bind: vi.fn().mockImplementation((...params: string[]) => ({
+        run: vi.fn().mockResolvedValue({ success: true }),
+        all: vi.fn().mockImplementation(async () => {
+          if (!sql.includes('FROM identity_providers')) return { results: [] };
+          return {
+            results: providers
+              .filter((provider) => provider.tenant_id === params[0])
+              .map((provider) => ({
+                config_json: JSON.stringify({ entityId: provider.entityId }),
+                enabled: provider.enabled ? 1 : 0,
+              })),
+          };
+        }),
+        first: vi.fn().mockResolvedValue(null),
+      })),
+    })),
   } as unknown as D1Database;
 }
 
@@ -295,6 +335,8 @@ const AUTHENTICATION_METHODS_KEY = 'settings:tenant:tenant_123:authentication-me
 describe('Settings API v2', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mockRequireAdminStepUp.mockReset();
+    mockRequireAdminStepUp.mockResolvedValue(null);
   });
 
   afterEach(() => {
@@ -484,7 +526,7 @@ describe('Settings API v2', () => {
         expect(body.values['login-entry.override_enabled']).toBe(false);
         expect(body.values['login-entry.mode']).toBe('discovery_optional');
         expect(body.values['login-entry.discovery_methods']).toBe(
-          '["email_exact","tenant_code","tenant_slug","wayf"]'
+          '["email_exact","tenant_code","tenant_slug"]'
         );
         expect(body.values['login-entry.email_resolution_policy']).toBe('exact_email_only');
         expect(body.values['login-entry.selection_policy']).toBe('select_if_multiple');
@@ -1146,6 +1188,75 @@ describe('Settings API v2', () => {
         expect(after.values['authentication-methods.did.login_enabled']).toBe(true);
       });
 
+      it('refuses a Default method change while the platform locks its Default, but lets it be cleared', async () => {
+        const mockKV = createMockKV({
+          'settings:tenant:tenant_123:authentication-methods': JSON.stringify({
+            'authentication-methods.passkey.login_enabled': true,
+          }),
+          'settings:platform:authentication-methods': JSON.stringify({
+            'authentication-methods.passkey.login_enabled': false,
+          }),
+          'settings:platform:profiles': JSON.stringify({ 'profiles.method.default_locked': true }),
+        });
+        const { app, mockEnv } = createTestApp({ kv: mockKV });
+        const url = '/api/admin/tenants/tenant_123/settings/authentication-methods';
+        const current = await (
+          await app.request(url, { method: 'GET' }, mockEnv)
+        ).json<
+          SettingsGetResult & {
+            default_profile: {
+              tenant_set_aside: string | null;
+              effective: Record<string, { value: unknown; source: string }>;
+            };
+          }
+        >();
+        // Stored, but set aside: what holds is the platform's.
+        expect(current.values['authentication-methods.passkey.login_enabled']).toBe(true);
+        expect(current.default_profile.tenant_set_aside).toBe('locked');
+        expect(
+          current.default_profile.effective['authentication-methods.passkey.login_enabled']
+        ).toEqual({ value: false, source: 'platform' });
+
+        const patch = (body: Record<string, unknown>) =>
+          app.request(
+            url,
+            {
+              method: 'PATCH',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ ifMatch: current.version, ...body }),
+            },
+            mockEnv
+          );
+        const refused = await patch({
+          set: { 'authentication-methods.passkey.login_enabled': false },
+        });
+        expect(refused.status).toBe(403);
+        expect((await refused.json<ApiResponse>()).error).toBe('default_profile_not_editable');
+        // A method's older single switch is never set (it would decide the uses unchecked).
+        const legacy = await patch({ set: { 'authentication-methods.email_otp.enabled': true } });
+        expect(legacy.status).toBe(400);
+        expect((await legacy.json<ApiResponse>()).error).toBe('legacy_setting_read_only');
+        // A setting outside the Default still saves.
+        const other = await patch({ set: { 'authentication-methods.signup.flow_required': true } });
+        expect(other.status).toBe(200);
+        const latest = await (
+          await app.request(url, { method: 'GET' }, mockEnv)
+        ).json<SettingsGetResult>();
+        const cleared = await app.request(
+          url,
+          {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              ifMatch: latest.version,
+              clear: ['authentication-methods.passkey.login_enabled'],
+            }),
+          },
+          mockEnv
+        );
+        expect(cleared.status).toBe(200);
+      });
+
       it('refuses a DID login switch that is not a boolean', async () => {
         const { app, mockEnv } = createTestApp();
         const url = '/api/admin/tenants/tenant_123/settings/authentication-methods';
@@ -1536,6 +1647,201 @@ describe('Settings API v2', () => {
           String(saved.values['login-ui.account_pages'])
         ) as typeof document;
         expect(savedDocument.pages[0]?.draft.screens[0]?.show_for_guests).toBe(false);
+      });
+
+      it('rejects a launcher switch that is not a boolean', async () => {
+        const mockKV = createMockKV();
+        const { app, mockEnv } = createTestApp({ kv: mockKV });
+        const getRes = await app.request(
+          '/api/admin/tenants/tenant_123/settings/login-ui',
+          { method: 'GET' },
+          mockEnv
+        );
+        const current = await getRes.json<SettingsGetResult>();
+        const now = new Date().toISOString();
+        const document = {
+          schema_version: 'authrim.account_pages.v1',
+          default_page_id: 'default-page',
+          pages: [
+            {
+              id: 'default-page',
+              name: 'Default',
+              base_preset_id: 'authrim-default',
+              base_preset_version: 3,
+              draft: {
+                schema_version: 'authrim.account_page.v1',
+                screens: [
+                  {
+                    id: 'apps',
+                    screen_key: 'account_launchers',
+                    width: 'full',
+                    enabled: true,
+                    condition: 'always',
+                    show_for_guests: true,
+                    launcher_search: 'yes',
+                  },
+                ],
+              },
+              published_version: 0,
+              published_at: '',
+              created_at: now,
+              updated_at: now,
+            },
+          ],
+        };
+        const res = await app.request(
+          '/api/admin/tenants/tenant_123/settings/login-ui',
+          {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              ifMatch: current.version,
+              set: { 'login-ui.account_pages': JSON.stringify(document) },
+            }),
+          },
+          mockEnv
+        );
+        expect(res.status).toBe(400);
+      });
+
+      it('accepts a published account page whose screen carries the guest registration widget', async () => {
+        const mockKV = createMockKV();
+        const { app, mockEnv } = createTestApp({ kv: mockKV });
+        const getRes = await app.request(
+          '/api/admin/tenants/tenant_123/settings/login-ui',
+          { method: 'GET' },
+          mockEnv
+        );
+        const current = await getRes.json<SettingsGetResult>();
+        const now = Date.now();
+        const draft = {
+          schema_version: 'authrim.account_page.v1',
+          screens: [
+            {
+              id: 'overview',
+              screen_key: 'account_overview',
+              width: 'full',
+              enabled: true,
+              condition: 'always',
+              show_for_guests: true,
+            },
+          ],
+        };
+        // The built-in overview screen has this widget; the preset places that screen.
+        const document = {
+          schema_version: 'authrim.account_pages.v1',
+          default_page_id: 'default-page',
+          pages: [
+            {
+              id: 'default-page',
+              name: 'Default',
+              base_preset_id: 'authrim-default',
+              base_preset_version: 3,
+              draft,
+              published: {
+                ...draft,
+                resolved_at: new Date(now).toISOString(),
+                screen_snapshots: {
+                  account_overview: {
+                    screen_kind: 'account',
+                    screen_key: 'account_overview',
+                    fields: [
+                      { block_type: 'heading', label: 'Overview' },
+                      { block_type: 'account_upgrade_widget', field: 'account.upgrade' },
+                    ],
+                  },
+                },
+              },
+              published_version: 1,
+              published_at: new Date(now).toISOString(),
+              created_at: now,
+              updated_at: now,
+            },
+          ],
+        };
+
+        const patchRes = await app.request(
+          '/api/admin/tenants/tenant_123/settings/login-ui',
+          {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              ifMatch: current.version,
+              set: { 'login-ui.account_pages': JSON.stringify(document) },
+            }),
+          },
+          mockEnv
+        );
+        expect(patchRes.status).toBe(200);
+        const result = await patchRes.json<{ applied: string[]; rejected: object }>();
+        expect(result.applied).toContain('login-ui.account_pages');
+        expect(result.rejected).toEqual({});
+      });
+
+      it('checks the launchers a launcher slot of an account page shows', async () => {
+        const mockKV = createMockKV();
+        const { app, mockEnv } = createTestApp({ kv: mockKV });
+        const now = Date.now();
+        const save = async (launcherIds: unknown) => {
+          // Each save is over the version the last one left.
+          const getRes = await app.request(
+            '/api/admin/tenants/tenant_123/settings/login-ui',
+            { method: 'GET' },
+            mockEnv
+          );
+          const current = await getRes.json<SettingsGetResult>();
+          const document = {
+            schema_version: 'authrim.account_pages.v1',
+            default_page_id: 'default-page',
+            pages: [
+              {
+                id: 'default-page',
+                name: 'Default',
+                base_preset_id: 'authrim-default',
+                base_preset_version: 3,
+                draft: {
+                  schema_version: 'authrim.account_page.v1',
+                  screens: [
+                    {
+                      id: 'apps',
+                      screen_key: 'account_launchers',
+                      width: 'full',
+                      enabled: true,
+                      condition: 'always',
+                      show_for_guests: true,
+                      launcher_ids: launcherIds,
+                    },
+                  ],
+                },
+                published_version: 0,
+                published_at: '',
+                created_at: now,
+                updated_at: now,
+              },
+            ],
+          };
+          const response = await app.request(
+            '/api/admin/tenants/tenant_123/settings/login-ui',
+            {
+              method: 'PATCH',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                ifMatch: current.version,
+                set: { 'login-ui.account_pages': JSON.stringify(document) },
+              }),
+            },
+            mockEnv
+          );
+          return response.status;
+        };
+
+        expect(await save(['mail', 'plc_00000000-0000-0000-0000-000000000000'])).toBe(200);
+        expect(await save([])).toBe(200);
+        expect(await save(['mail', 'mail'])).toBe(400);
+        expect(await save(['not safe'])).toBe(400);
+        expect(await save([7])).toBe(400);
+        expect(await save('mail')).toBe(400);
+        expect(await save(Array.from({ length: 101 }, (_, index) => `l${index}`))).toBe(400);
       });
 
       it('rejects untrusted external post-login redirect URLs', async () => {
@@ -1955,6 +2261,55 @@ describe('Settings API v2', () => {
         expect(body.message as string).toContain('App Login target client');
       });
 
+      it.each([
+        ['https://sp.example.com/metadata', 200, null],
+        ['https://missing.example.com', 404, 'was not found'],
+        ['https://off.example.com', 400, 'is disabled'],
+      ])(
+        "signs in to the SAML service provider %s after Login UI sign-in only when it is one of the tenant's, enabled",
+        async (entityId, status, reason) => {
+          const { app, mockEnv } = createTestApp({
+            kv: createMockKV({}),
+            db: createSamlProviderDB([
+              {
+                tenant_id: 'tenant_123',
+                entityId: 'https://sp.example.com/metadata',
+                enabled: true,
+              },
+              { tenant_id: 'tenant_123', entityId: 'https://off.example.com', enabled: false },
+            ]),
+          });
+          const getRes = await app.request(
+            '/api/admin/tenants/tenant_123/settings/login-entry',
+            { method: 'GET' },
+            mockEnv
+          );
+          const getData: SettingsGetResult = await getRes.json();
+
+          const res = await app.request(
+            '/api/admin/tenants/tenant_123/settings/login-entry',
+            {
+              method: 'PATCH',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                ifMatch: getData.version,
+                set: {
+                  'login-entry.post_login_behavior': 'saml_login',
+                  'login-entry.saml_login_sp_entity_id': entityId,
+                  'login-entry.saml_login_relay_state': '/dashboard',
+                },
+              }),
+            },
+            mockEnv
+          );
+
+          expect(res.status).toBe(status);
+          const body: ApiResponse & SettingsPatchResult = await res.json();
+          if (reason) expect(body.message as string).toContain(reason);
+          else expect(body.applied).toContain('login-entry.saml_login_sp_entity_id');
+        }
+      );
+
       it('should patch tenant-discovery-ui settings for tenant scope', async () => {
         const mockKV = createMockKV();
         const { app, mockEnv } = createTestApp({ kv: mockKV });
@@ -2024,7 +2379,6 @@ describe('Settings API v2', () => {
             userId: 'viewer_1',
             authMethod: 'bearer',
             roles: ['ar_viewer'],
-            org_id: 'tenant_123',
           },
         });
 
@@ -2081,7 +2435,6 @@ describe('Settings API v2', () => {
             userId: 'tenant_admin_1',
             authMethod: 'bearer',
             roles: ['ar_tenant_admin'],
-            org_id: 'tenant_123',
           },
         });
 
@@ -2562,7 +2915,7 @@ describe('Settings API v2', () => {
         expect(body.category).toBe('login-entry');
         expect(body.scope).toEqual({ type: 'platform' });
         expect(body.values['login-entry.discovery_methods']).toBe(
-          '["email_exact","tenant_code","tenant_slug","wayf"]'
+          '["email_exact","tenant_code","tenant_slug"]'
         );
         expect(body.values['login-entry.require_common_discovery_before_login']).toBe(true);
         expect(body.values['login-entry.skip_discovery_if_only_one_tenant']).toBe(true);
@@ -2772,6 +3125,31 @@ describe('Settings API v2', () => {
           });
           expect(res.status, url).toBe(200);
         }
+      });
+
+      it('accepts admin step-up levels only as raises of known operations, per tenant', async () => {
+        const { app, mockEnv } = createTestApp({ kv: createMockKV() });
+        const url = '/api/admin/tenants/tenant_123/settings/security';
+        for (const value of [
+          [],
+          { 'users.list': 'L2' },
+          { 'sessions.revoke_all': 'L3' },
+          { 'tenant.delete': 'L1' },
+        ]) {
+          const res = await patchAt(app, mockEnv, url, {
+            'security.admin_step_up_overrides': value,
+          });
+          expect(res.status, JSON.stringify(value)).toBe(400);
+          expect(await res.json<ApiResponse>()).toMatchObject({ error: 'validation_failed' });
+        }
+        const res = await patchAt(app, mockEnv, url, {
+          'security.admin_step_up_overrides': {
+            'sessions.revoke_all': 'L2',
+            'tenant.delete': 'L2',
+          },
+        });
+        expect(res.status).toBe(200);
+        expect((await res.json<{ rejected?: object }>()).rejected ?? {}).toEqual({});
       });
 
       it('accepts the assurance maps only as JSON objects of names to AAL1..AAL3', async () => {
@@ -3028,8 +3406,10 @@ describe('Settings API v2', () => {
         };
 
         expect(body.category).toBe('login-entry');
-        expect(Object.keys(body.settings)).toHaveLength(17);
+        expect(Object.keys(body.settings)).toHaveLength(19);
         expect(body.settings).toHaveProperty('login-entry.app_login_client_id');
+        expect(body.settings).toHaveProperty('login-entry.saml_login_sp_entity_id');
+        expect(body.settings).toHaveProperty('login-entry.saml_login_relay_state');
         expect(body.settings).toHaveProperty('login-entry.app_login_redirect_uri');
       });
 
@@ -4778,7 +5158,7 @@ describe('Settings API v2', () => {
     ];
 
     // Platform-only categories (not available at tenant scope)
-    const platformOnlyCategories = ['infrastructure', 'encryption'];
+    const platformOnlyCategories = ['infrastructure', 'encryption', 'tenant-capabilities'];
 
     it.each(tenantCategories)('should handle GET for tenant category: %s', async (category) => {
       const { app, mockEnv } = createTestApp();
@@ -4830,6 +5210,292 @@ describe('Settings API v2', () => {
     );
   });
 
+  describe('tenant-capabilities (platform-only switches)', () => {
+    const URL = '/api/admin/platform/settings/tenant-capabilities';
+
+    it('reads every capability as on by default, from the code default', async () => {
+      const { app, mockEnv } = createTestApp({ kv: createMockKV() });
+      const res = await app.request(URL, { method: 'GET' }, mockEnv);
+      expect(res.status).toBe(200);
+      const body = await res.json<SettingsGetResult>();
+      expect(body.values).toEqual({
+        'tenant_capabilities.webhooks': true,
+        'tenant_capabilities.dynamic_client_registration': true,
+        'tenant_capabilities.external_plugins': true,
+        'tenant_capabilities.bulk_jobs': true,
+        'tenant_capabilities.admin_sent_email': true,
+        'tenant_capabilities.machine_credentials': true,
+        'tenant_capabilities.email_provider_config': true,
+        'tenant_capabilities.directory_connectors': true,
+        'tenant_capabilities.external_identity_providers': true,
+        'tenant_capabilities.saml_metadata_url': true,
+      });
+      expect(body.sources?.['tenant_capabilities.webhooks']).toBe('default');
+    });
+
+    it('lets a deployment default one off by environment variable', async () => {
+      const { app, mockEnv } = createTestApp({
+        kv: createMockKV(),
+        env: { TENANT_CAPABILITIES_BULK_JOBS: 'false' },
+      });
+      const res = await app.request(URL, { method: 'GET' }, mockEnv);
+      const body = await res.json<SettingsGetResult>();
+      expect(body.values['tenant_capabilities.bulk_jobs']).toBe(false);
+      expect(body.sources?.['tenant_capabilities.bulk_jobs']).toBe('env');
+      expect(body.values['tenant_capabilities.webhooks']).toBe(true);
+    });
+
+    it('is saved through the platform PATCH and read back', async () => {
+      const { app, mockEnv } = createTestApp({ kv: createMockKV() });
+      const current = await (
+        await app.request(URL, { method: 'GET' }, mockEnv)
+      ).json<SettingsGetResult>();
+      const res = await app.request(
+        URL,
+        {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            ifMatch: current.version,
+            set: { 'tenant_capabilities.webhooks': false },
+          }),
+        },
+        mockEnv
+      );
+      expect(res.status).toBe(200);
+      const after = await (
+        await app.request(URL, { method: 'GET' }, mockEnv)
+      ).json<SettingsGetResult>();
+      expect(after.values['tenant_capabilities.webhooks']).toBe(false);
+      expect(after.values['tenant_capabilities.external_plugins']).toBe(true);
+    });
+
+    it('refuses keys that are not capabilities', async () => {
+      const { app, mockEnv } = createTestApp({ kv: createMockKV() });
+      const current = await (
+        await app.request(URL, { method: 'GET' }, mockEnv)
+      ).json<SettingsGetResult>();
+      const res = await app.request(
+        URL,
+        {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            ifMatch: current.version,
+            set: { 'tenant_capabilities.scim': false },
+          }),
+        },
+        mockEnv
+      );
+      expect(res.status).toBe(400);
+    });
+
+    describe('the dcr and plugin categories of a tenant while the capability is off', () => {
+      const CAPABILITIES = 'settings:platform:tenant-capabilities';
+      const off = (capability: string) =>
+        JSON.stringify({ [`tenant_capabilities.${capability}`]: false });
+      const tenantAdmin: AdminAuthContext = {
+        userId: 'tenant_admin',
+        authMethod: 'bearer',
+        roles: ['ar_tenant_admin'],
+        tenantScope: ['test_tenant'],
+        tenantId: 'test_tenant',
+      };
+      const patchCategory = async (
+        fixture: ReturnType<typeof createTestApp>,
+        category: string,
+        set: Record<string, unknown>
+      ) => {
+        const url = `/api/admin/tenants/test_tenant/settings/${category}`;
+        const current = await (
+          await fixture.app.request(url, { method: 'GET' }, fixture.mockEnv)
+        ).json<SettingsGetResult>();
+        return fixture.app.request(
+          url,
+          {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ ifMatch: current.version, set }),
+          },
+          fixture.mockEnv
+        );
+      };
+
+      it.each([
+        ['dcr', 'dynamic_client_registration', { 'dcr.enabled': true }],
+        ['plugin', 'external_plugins', { 'plugin.enabled': true }],
+      ] as const)(
+        'refuses %s for a tenant admin with 403 capability_disabled',
+        async (category, capability, set) => {
+          const fixture = createTestApp({
+            kv: createMockKV({ [CAPABILITIES]: off(capability) }),
+            adminAuth: tenantAdmin,
+          });
+          const res = await patchCategory(fixture, category, set);
+          expect(res.status).toBe(403);
+          expect(await res.json()).toMatchObject({ error: 'capability_disabled', capability });
+        }
+      );
+
+      it('refuses with 503 when the switch cannot be read', async () => {
+        const fixture = createTestApp({
+          kv: createMockKV({}, [CAPABILITIES]),
+          adminAuth: tenantAdmin,
+        });
+        const res = await patchCategory(fixture, 'dcr', { 'dcr.enabled': true });
+        expect(res.status).toBe(503);
+        expect(await res.json()).toMatchObject({ error: 'temporarily_unavailable' });
+      });
+
+      it('lets a caller with global platform authority through, and leaves other categories alone', async () => {
+        const exempt = createTestApp({
+          kv: createMockKV({ [CAPABILITIES]: off('dynamic_client_registration') }),
+        });
+        const platform = await patchCategory(exempt, 'dcr', { 'dcr.enabled': true });
+        expect(platform.status).toBe(200);
+
+        const tenant = createTestApp({
+          kv: createMockKV({ [CAPABILITIES]: off('dynamic_client_registration') }),
+          adminAuth: tenantAdmin,
+        });
+        const other = await patchCategory(tenant, 'tenant', { 'tenant.display_name': 'x' });
+        expect(other.status).not.toBe(503);
+        expect((await other.json<ApiResponse>()).error).not.toBe('capability_disabled');
+      });
+
+      it('is unchanged while the capability is on', async () => {
+        const fixture = createTestApp({ kv: createMockKV(), adminAuth: tenantAdmin });
+        const res = await patchCategory(fixture, 'dcr', { 'dcr.enabled': true });
+        expect(res.status).toBe(200);
+      });
+    });
+
+    it('cannot be changed by a tenant', async () => {
+      const { app, mockEnv } = createTestApp({ kv: createMockKV() });
+      const res = await app.request(
+        '/api/admin/tenants/test_tenant/settings/tenant-capabilities',
+        {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ifMatch: 'x', set: { 'tenant_capabilities.webhooks': false } }),
+        },
+        mockEnv
+      );
+      expect(res.status).toBe(400);
+      const body = await res.json<ApiResponse>();
+      expect(body.error).toBe('bad_request');
+    });
+  });
+
+  describe('environment-banner (platform-only)', () => {
+    const URL = '/api/admin/platform/settings/environment-banner';
+    const patch = async (
+      fixture: ReturnType<typeof createTestApp>,
+      set: Record<string, unknown>
+    ) => {
+      const current = await (
+        await fixture.app.request(URL, { method: 'GET' }, fixture.mockEnv)
+      ).json<SettingsGetResult>();
+      return fixture.app.request(
+        URL,
+        {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ifMatch: current.version, set }),
+        },
+        fixture.mockEnv
+      );
+    };
+
+    it('is off by default and reads the environment', async () => {
+      const { app, mockEnv } = createTestApp({
+        kv: createMockKV(),
+        env: { ENVIRONMENT_BANNER_NOINDEX: 'true' },
+      });
+      const res = await app.request(URL, { method: 'GET' }, mockEnv);
+      const body = await res.json<SettingsGetResult>();
+      expect(body.values).toEqual({
+        'environment_banner.enabled': false,
+        'environment_banner.text': '',
+        'environment_banner.text_localizations': '{}',
+        'environment_banner.noindex': true,
+      });
+    });
+
+    it('saves valid values', async () => {
+      const fixture = createTestApp({ kv: createMockKV() });
+      const res = await patch(fixture, {
+        'environment_banner.enabled': true,
+        'environment_banner.text': 'This is the staging environment.',
+        'environment_banner.text_localizations': '{"fr":"Ceci est l\'environnement de test."}',
+      });
+      expect(res.status).toBe(200);
+      const after = await (
+        await fixture.app.request(URL, { method: 'GET' }, fixture.mockEnv)
+      ).json<SettingsGetResult>();
+      expect(after.values['environment_banner.enabled']).toBe(true);
+      expect(after.values['environment_banner.text']).toBe('This is the staging environment.');
+    });
+
+    it.each([
+      ['a text over 200 characters', { 'environment_banner.text': 'x'.repeat(201) }],
+      ['a text with a control character', { 'environment_banner.text': 'a\u0007b' }],
+      ['a text that is not a string', { 'environment_banner.text': 5 }],
+      ['a map that is not JSON', { 'environment_banner.text_localizations': 'nope' }],
+      ['a map that is an array', { 'environment_banner.text_localizations': '[]' }],
+      ['a map with a bad language tag', { 'environment_banner.text_localizations': '{"!":"x"}' }],
+      ['a map with an empty text', { 'environment_banner.text_localizations': '{"fr":""}' }],
+      [
+        'a map of more than 16 languages',
+        {
+          'environment_banner.text_localizations': JSON.stringify(
+            Object.fromEntries(
+              Array.from({ length: 17 }, (_, i) => [`l${String.fromCharCode(97 + i)}`, 'x'])
+            )
+          ),
+        },
+      ],
+      ['an unknown key', { 'environment_banner.colour': 'red' }],
+    ])('refuses %s', async (_name, set) => {
+      const fixture = createTestApp({ kv: createMockKV() });
+      expect((await patch(fixture, set)).status).toBe(400);
+    });
+
+    it('bumps the global authentication methods cache revision when saved', async () => {
+      const mockKV = createMockKV();
+      const fixture = createTestApp({ kv: mockKV });
+      expect(await mockKV.get('cache:authentication-methods:v1:revision:global')).toBeNull();
+      const res = await patch(fixture, { 'environment_banner.enabled': true });
+      expect(res.status).toBe(200);
+      await expect(mockKV.get('cache:authentication-methods:v1:revision:global')).resolves.toEqual(
+        expect.any(String)
+      );
+    });
+
+    it('cannot be read or changed by a tenant', async () => {
+      const { app, mockEnv } = createTestApp({ kv: createMockKV() });
+      for (const method of ['GET', 'PATCH']) {
+        const res = await app.request(
+          '/api/admin/tenants/test_tenant/settings/environment-banner',
+          {
+            method,
+            headers: { 'Content-Type': 'application/json' },
+            ...(method === 'PATCH'
+              ? {
+                  body: JSON.stringify({
+                    ifMatch: 'x',
+                    set: { 'environment_banner.enabled': true },
+                  }),
+                }
+              : {}),
+          },
+          mockEnv
+        );
+        expect(res.status).toBe(400);
+      }
+    });
+  });
+
   describe('Single-tenant tenant guard', () => {
     it('should allow login-entry settings for the default tenant', async () => {
       const { app, mockEnv } = createTestApp({
@@ -4873,7 +5539,6 @@ describe('Settings API v2', () => {
           userId: 'tenant_admin_1',
           authMethod: 'bearer',
           roles: ['ar_tenant_admin'],
-          org_id: 'tenant_123',
           tenantId: 'tenant_123',
         },
       });
@@ -4895,7 +5560,6 @@ describe('Settings API v2', () => {
           userId: 'tenant_admin_1',
           authMethod: 'bearer',
           roles: ['ar_tenant_admin'],
-          org_id: 'tenant_123',
         },
       });
 
@@ -5040,6 +5704,795 @@ describe('Settings API v2', () => {
         mockEnv
       );
       expect(assurance.status).toBe(403);
+    });
+  });
+
+  describe('Machine Access token reads of platform and tenant settings', () => {
+    const PLATFORM_URL = '/api/admin/platform/settings/login-entry';
+    const machine = (overrides: Partial<AdminAuthContext>): AdminAuthContext => ({
+      userId: 'automation-machine',
+      authMethod: 'machine_access_token',
+      actorType: 'machine',
+      roles: [],
+      tenantId: 'tenant_123',
+      tenantScope: ['*'],
+      permissions: [],
+      globalPermissions: [],
+      ...overrides,
+    });
+
+    it('lets a global machine with the read permission read the version a write needs', async () => {
+      const { app, mockEnv } = createTestApp({
+        adminAuth: machine({
+          permissions: ['admin:settings:read', 'admin:settings:write'],
+          globalPermissions: ['admin:settings:read', 'admin:settings:write'],
+        }),
+      });
+
+      const read = await app.request(PLATFORM_URL, { method: 'GET' }, mockEnv);
+      expect(read.status).toBe(200);
+      const current: SettingsGetResult = await read.json();
+
+      const patch = await app.request(
+        PLATFORM_URL,
+        {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            ifMatch: current.version,
+            set: { 'login-entry.skip_discovery_if_only_one_tenant': true },
+          }),
+        },
+        mockEnv
+      );
+      expect(patch.status).toBe(200);
+    });
+
+    it('does not let the write permission stand in for the read permission', async () => {
+      const { app, mockEnv } = createTestApp({
+        adminAuth: machine({
+          permissions: ['admin:settings:write'],
+          globalPermissions: ['admin:settings:write'],
+        }),
+      });
+      expect((await app.request(PLATFORM_URL, { method: 'GET' }, mockEnv)).status).toBe(403);
+    });
+
+    it('refuses a machine without the permission, even with a role', async () => {
+      const { app, mockEnv } = createTestApp({
+        adminAuth: machine({
+          roles: ['ar_super_admin'],
+          permissions: ['admin:clients:read'],
+          globalPermissions: ['admin:clients:read'],
+        }),
+      });
+      expect((await app.request(PLATFORM_URL, { method: 'GET' }, mockEnv)).status).toBe(403);
+    });
+
+    it('keeps a category only the super admin may view closed to a read-only machine', async () => {
+      const readOnly = createTestApp({
+        adminAuth: machine({
+          permissions: ['admin:settings:read'],
+          globalPermissions: ['admin:settings:read'],
+        }),
+      });
+      const get = (t: ReturnType<typeof createTestApp>, category: string) =>
+        t.app.request(`/api/admin/platform/settings/${category}`, { method: 'GET' }, t.mockEnv);
+      expect((await get(readOnly, 'encryption')).status).toBe(403);
+      expect((await get(readOnly, 'infrastructure')).status).toBe(200);
+      expect((await get(readOnly, 'login-entry')).status).toBe(200);
+
+      const wildcard = createTestApp({
+        adminAuth: machine({ permissions: ['*'], globalPermissions: ['*'] }),
+      });
+      expect((await get(wildcard, 'encryption')).status).toBe(200);
+    });
+
+    it('lets a read-only machine view exactly the platform categories a non-super-admin role may', () => {
+      const readOnly = machine({
+        permissions: ['admin:settings:read'],
+        globalPermissions: ['admin:settings:read'],
+      });
+      const categories = (Object.keys(CATEGORY_SCOPE_CONFIG) as CategoryName[]).filter((category) =>
+        CATEGORY_SCOPE_CONFIG[category].allowedScopes.includes('platform')
+      );
+      expect(categories.length).toBeGreaterThan(5);
+      for (const category of categories) {
+        const nonSuperAdminMayView = Object.values(ADMIN_ROLES)
+          .filter((role) => role !== ADMIN_ROLES.SUPER_ADMIN)
+          .some((role) => checkRolePermission([role], category, 'platform', 'view'));
+        expect(hasPlatformSettingsView(readOnly, category), category).toBe(nonSuperAdminMayView);
+      }
+    });
+
+    it('refuses a machine limited to some tenants, whatever it holds', async () => {
+      const { app, mockEnv } = createTestApp({
+        adminAuth: machine({
+          tenantScope: ['tenant_123'],
+          permissions: ['admin:settings:read'],
+          globalPermissions: [],
+        }),
+      });
+      expect((await app.request(PLATFORM_URL, { method: 'GET' }, mockEnv)).status).toBe(403);
+    });
+
+    it('returns a machine exactly what a platform viewer gets (no value is added or unmasked)', async () => {
+      const kv = createMockKV({
+        'settings:platform:login-entry': JSON.stringify({
+          'login-entry.email_resolution_policy': 'disabled',
+        }),
+      });
+      const human = createTestApp({ kv });
+      const automation = createTestApp({
+        kv,
+        adminAuth: machine({
+          permissions: ['admin:settings:read'],
+          globalPermissions: ['admin:settings:read'],
+        }),
+      });
+      const humanBody = await (
+        await human.app.request(PLATFORM_URL, { method: 'GET' }, human.mockEnv)
+      ).json();
+      const machineRes = await automation.app.request(
+        PLATFORM_URL,
+        { method: 'GET' },
+        automation.mockEnv
+      );
+      expect(machineRes.status).toBe(200);
+      expect(await machineRes.json()).toEqual(humanBody);
+    });
+
+    it('reads a tenant only when the token is allowed for that tenant', async () => {
+      const { app, mockEnv } = createTestApp({
+        adminAuth: machine({
+          tenantScope: ['tenant_123'],
+          permissions: ['admin:settings:read'],
+        }),
+      });
+      expect(
+        (
+          await app.request(
+            '/api/admin/tenants/tenant_123/settings/diagnostic-logging',
+            { method: 'GET' },
+            mockEnv
+          )
+        ).status
+      ).toBe(200);
+      expect(
+        (
+          await app.request(
+            '/api/admin/tenants/tenant_other/settings/diagnostic-logging',
+            { method: 'GET' },
+            mockEnv
+          )
+        ).status
+      ).toBe(403);
+    });
+  });
+
+  describe('admin invitation code handoff switch', () => {
+    const URL_ = '/api/admin/platform/settings/admin-invitations';
+    const KEY = 'admin_invitations.code_handoff_enabled';
+    const refusal = () =>
+      new Response(JSON.stringify({ error: 'step_up_required' }), { status: 403 });
+    type Fixture = ReturnType<typeof createTestApp>;
+    const patch = async (
+      f: Fixture,
+      change: { set?: Record<string, unknown>; clear?: string[] }
+    ) => {
+      const current = await (
+        await f.app.request(URL_, { method: 'GET' }, f.mockEnv)
+      ).json<SettingsGetResult>();
+      return f.app.request(
+        URL_,
+        {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ifMatch: current.version, ...change }),
+        },
+        f.mockEnv
+      );
+    };
+
+    it('is off by default and platform only', async () => {
+      const f = createTestApp({ kv: createMockKV() });
+      const current = await (
+        await f.app.request(URL_, { method: 'GET' }, f.mockEnv)
+      ).json<SettingsGetResult>();
+      expect(current.values[KEY]).toBe(false);
+      const tenant = await f.app.request(
+        '/api/admin/tenants/tenant_123/settings/admin-invitations',
+        { method: 'GET' },
+        f.mockEnv
+      );
+      expect(tenant.status).toBeGreaterThanOrEqual(400);
+      const tenantPatch = await f.app.request(
+        '/api/admin/tenants/tenant_123/settings/admin-invitations',
+        {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ifMatch: 'x', set: { [KEY]: true } }),
+        },
+        f.mockEnv
+      );
+      expect(tenantPatch.status).toBeGreaterThanOrEqual(400);
+      expect(mockRequireAdminStepUp).not.toHaveBeenCalled();
+    });
+
+    it('turning it on needs the step-up, and is not saved when the step-up refuses', async () => {
+      const f = createTestApp({ kv: createMockKV() });
+      mockRequireAdminStepUp.mockResolvedValue(refusal());
+      const refused = await patch(f, { set: { [KEY]: true } });
+      expect(refused.status).toBe(403);
+      expect(mockRequireAdminStepUp.mock.calls[0][1]).toMatchObject({
+        operation: 'admin_invitation.code_handoff.enable',
+        params: { category: 'admin-invitations', scope: 'platform' },
+      });
+      const after = await (
+        await f.app.request(URL_, { method: 'GET' }, f.mockEnv)
+      ).json<SettingsGetResult>();
+      expect(after.values[KEY]).toBe(false);
+
+      mockRequireAdminStepUp.mockReset();
+      mockRequireAdminStepUp.mockResolvedValue(null);
+      expect((await patch(f, { set: { [KEY]: true } })).status).toBe(200);
+      expect(mockRequireAdminStepUp).toHaveBeenCalledTimes(1);
+    });
+
+    it('turning it off, or saving it off again, is free', async () => {
+      const f = createTestApp({ kv: createMockKV() });
+      expect((await patch(f, { set: { [KEY]: true } })).status).toBe(200);
+      mockRequireAdminStepUp.mockClear();
+      expect((await patch(f, { set: { [KEY]: false } })).status).toBe(200);
+      expect((await patch(f, { set: { [KEY]: false } })).status).toBeLessThan(500);
+      expect(mockRequireAdminStepUp).not.toHaveBeenCalled();
+    });
+
+    it('treats clearing a saved off value under an environment that says on as turning it on', async () => {
+      const f = createTestApp({
+        kv: createMockKV(),
+        env: { ADMIN_INVITATIONS_CODE_HANDOFF_ENABLED: 'true' },
+      });
+      // The environment already says on; a saved off wins over it, and removing that is "on".
+      mockRequireAdminStepUp.mockResolvedValue(null);
+      expect((await patch(f, { set: { [KEY]: false } })).status).toBe(200);
+      expect(mockRequireAdminStepUp).not.toHaveBeenCalled();
+      expect((await patch(f, { clear: [KEY] })).status).toBe(200);
+      expect(mockRequireAdminStepUp).toHaveBeenCalledTimes(1);
+      expect(mockRequireAdminStepUp.mock.calls[0][1]).toMatchObject({
+        operation: 'admin_invitation.code_handoff.enable',
+      });
+    });
+
+    it('cannot be rolled back through the history routes (the category has none)', async () => {
+      const f = createTestApp({ kv: createMockKV() });
+      const response = await f.app.request(
+        '/api/admin/settings/admin-invitations/rollback',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ targetVersion: 1 }),
+        },
+        f.mockEnv
+      );
+      expect(response.status).toBe(400);
+    });
+  });
+
+  describe('machine access: tenants an all-tenants scope does not include', () => {
+    const URL_ = '/api/admin/platform/settings/machine-access';
+    const KEY = 'machine_access.all_scope_excluded_tenants';
+    const refusal = () =>
+      new Response(JSON.stringify({ error: 'step_up_required' }), { status: 403 });
+    type Fixture = ReturnType<typeof createTestApp>;
+    const read = async (f: Fixture) =>
+      await (await f.app.request(URL_, { method: 'GET' }, f.mockEnv)).json<SettingsGetResult>();
+    const patch = async (
+      f: Fixture,
+      change: { set?: Record<string, unknown>; clear?: string[]; disable?: string[] }
+    ) => {
+      const current = await read(f);
+      return f.app.request(
+        URL_,
+        {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ifMatch: current.version, ...change }),
+        },
+        f.mockEnv
+      );
+    };
+
+    it('is empty by default, reads the environment variable, and is platform only', async () => {
+      const f = createTestApp({ kv: createMockKV() });
+      expect((await read(f)).values[KEY]).toBe('');
+      const fromEnv = createTestApp({
+        kv: createMockKV(),
+        env: { MACHINE_ACCESS_ALL_SCOPE_EXCLUDED_TENANTS: 'default' },
+      });
+      expect((await read(fromEnv)).values[KEY]).toBe('default');
+      for (const method of ['GET', 'PATCH']) {
+        const tenant = await f.app.request(
+          '/api/admin/tenants/tenant_123/settings/machine-access',
+          {
+            method,
+            headers: { 'Content-Type': 'application/json' },
+            ...(method === 'PATCH'
+              ? { body: JSON.stringify({ ifMatch: 'x', set: { [KEY]: 'default' } }) }
+              : {}),
+          },
+          f.mockEnv
+        );
+        expect(tenant.status).toBeGreaterThanOrEqual(400);
+      }
+    });
+
+    it('saves and reads back a list, and adding a tenant needs no step-up', async () => {
+      const f = createTestApp({ kv: createMockKV() });
+      expect((await patch(f, { set: { [KEY]: 'default' } })).status).toBe(200);
+      expect((await read(f)).values[KEY]).toBe('default');
+      expect((await patch(f, { set: { [KEY]: 'default,acme' } })).status).toBe(200);
+      expect((await read(f)).values[KEY]).toBe('default,acme');
+      expect(mockRequireAdminStepUp).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['an uppercase tenant', 'Default'],
+      ['a wildcard', '*'],
+      ['an empty entry', 'default,'],
+      ['a repeated tenant', 'default,default'],
+      ['a value that is not text', true],
+      ['a list of 51 tenants', Array.from({ length: 51 }, (_, i) => `t${i}`).join(',')],
+    ])('refuses %s with a clear message, and saves nothing', async (_name, value) => {
+      const f = createTestApp({ kv: createMockKV() });
+      const response = await patch(f, { set: { [KEY]: value } });
+      expect(response.status).toBe(400);
+      expect(JSON.stringify(await response.json())).toContain(KEY);
+      expect((await read(f)).values[KEY]).toBe('');
+    });
+
+    it('refuses disabling it, and an unknown key of the category', async () => {
+      const f = createTestApp({ kv: createMockKV() });
+      expect((await patch(f, { disable: [KEY] })).status).toBe(400);
+      expect((await patch(f, { set: { 'machine_access.other': 'x' } })).status).toBe(400);
+    });
+
+    it('removing a tenant, or emptying the list, needs the step-up and is not saved when it refuses', async () => {
+      const f = createTestApp({ kv: createMockKV() });
+      expect((await patch(f, { set: { [KEY]: 'default,acme' } })).status).toBe(200);
+      mockRequireAdminStepUp.mockResolvedValue(refusal());
+      for (const change of [
+        { set: { [KEY]: 'default' } },
+        { set: { [KEY]: '' } },
+        { set: { [KEY]: 'other' } },
+        { clear: [KEY] },
+      ]) {
+        mockRequireAdminStepUp.mockClear();
+        expect((await patch(f, change)).status, JSON.stringify(change)).toBe(403);
+        expect(mockRequireAdminStepUp.mock.calls[0][1]).toMatchObject({
+          operation: 'machine_access.excluded_tenants.relax',
+          params: { category: 'machine-access', scope: 'platform' },
+        });
+        expect((await read(f)).values[KEY]).toBe('default,acme');
+      }
+      mockRequireAdminStepUp.mockReset();
+      mockRequireAdminStepUp.mockResolvedValue(null);
+      expect((await patch(f, { set: { [KEY]: 'default' } })).status).toBe(200);
+      expect(mockRequireAdminStepUp).toHaveBeenCalledTimes(1);
+    });
+
+    it('treats clearing a saved list under an environment that lists a tenant as removing it', async () => {
+      const f = createTestApp({
+        kv: createMockKV(),
+        env: { MACHINE_ACCESS_ALL_SCOPE_EXCLUDED_TENANTS: 'default' },
+      });
+      mockRequireAdminStepUp.mockResolvedValue(null);
+      // A saved empty list wins over the environment: that lifts the protection.
+      expect((await patch(f, { set: { [KEY]: '' } })).status).toBe(200);
+      expect(mockRequireAdminStepUp).toHaveBeenCalledTimes(1);
+      mockRequireAdminStepUp.mockClear();
+      // Clearing the saved value goes back to the environment's list: tighter, so it is free.
+      expect((await patch(f, { clear: [KEY] })).status).toBe(200);
+      expect(mockRequireAdminStepUp).not.toHaveBeenCalled();
+    });
+
+    it('is a step-up no machine can be exempted from', async () => {
+      const { ADMIN_STEP_UP_ALWAYS_ENFORCED, ADMIN_STEP_UP_OPERATIONS } =
+        await import('@authrim/ar-lib-core');
+      expect(ADMIN_STEP_UP_OPERATIONS['machine_access.excluded_tenants.relax']).toBe('L2');
+      expect(ADMIN_STEP_UP_ALWAYS_ENFORCED.has('machine_access.excluded_tenants.relax')).toBe(true);
+    });
+  });
+
+  describe('admin step-up on settings that weaken a protection', () => {
+    const TENANT_SECURITY = '/api/admin/tenants/tenant_123/settings/security';
+    const PLATFORM_SECURITY = '/api/admin/platform/settings/security';
+    const PLATFORM_CHECK_AUDIT = '/api/admin/platform/settings/check-api-audit';
+    const PLATFORM_NOTICES = '/api/admin/platform/settings/admin-notices';
+    const refusal = () =>
+      new Response(JSON.stringify({ error: 'step_up_required' }), { status: 403 });
+
+    type Fixture = ReturnType<typeof createTestApp>;
+    const read = async (f: Fixture, url: string) =>
+      await (await f.app.request(url, { method: 'GET' }, f.mockEnv)).json<SettingsGetResult>();
+    const patch = async (
+      f: Fixture,
+      url: string,
+      change: { set?: Record<string, unknown>; clear?: string[] }
+    ) => {
+      const current = await read(f, url);
+      return f.app.request(
+        url,
+        {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ifMatch: current.version, ...change }),
+        },
+        f.mockEnv
+      );
+    };
+
+    it('raising a step-up level, or an unrelated setting, is not gated', async () => {
+      const f = createTestApp({ kv: createMockKV() });
+      const raise = await patch(f, TENANT_SECURITY, {
+        set: { 'security.admin_step_up_overrides': { 'sessions.revoke_all': 'L2' } },
+      });
+      expect(raise.status).toBe(200);
+      const other = await patch(f, TENANT_SECURITY, {
+        set: { 'security.dpop_nonce_required': true },
+      });
+      expect(other.status).toBeLessThan(500);
+      expect(mockRequireAdminStepUp).not.toHaveBeenCalled();
+    });
+
+    it('lowering or clearing a level is gated as admin_step_up.policy.relax', async () => {
+      const f = createTestApp({ kv: createMockKV() });
+      await patch(f, TENANT_SECURITY, {
+        set: {
+          'security.admin_step_up_overrides': {
+            'sessions.revoke_all': 'L2',
+            'tenant.delete': 'L2',
+          },
+        },
+      });
+      expect(mockRequireAdminStepUp).not.toHaveBeenCalled();
+
+      const lowered = await patch(f, TENANT_SECURITY, {
+        set: {
+          'security.admin_step_up_overrides': {
+            'sessions.revoke_all': 'L1',
+            'tenant.delete': 'L2',
+          },
+        },
+      });
+      expect(lowered.status).toBe(200);
+      expect(mockRequireAdminStepUp).toHaveBeenCalledTimes(1);
+      expect(mockRequireAdminStepUp.mock.calls[0][1]).toMatchObject({
+        operation: 'admin_step_up.policy.relax',
+        targetTenantId: 'tenant_123',
+        params: {
+          category: 'security',
+          scope: 'tenant',
+          admin_step_up_overrides: { 'sessions.revoke_all': 'L1', 'tenant.delete': 'L2' },
+        },
+      });
+
+      mockRequireAdminStepUp.mockClear();
+      const cleared = await patch(f, TENANT_SECURITY, {
+        clear: ['security.admin_step_up_overrides'],
+      });
+      expect(cleared.status).toBe(200);
+      expect(mockRequireAdminStepUp).toHaveBeenCalledTimes(1);
+    });
+
+    it('a refused relaxation saves nothing', async () => {
+      const f = createTestApp({ kv: createMockKV() });
+      await patch(f, TENANT_SECURITY, {
+        set: { 'security.admin_step_up_overrides': { 'sessions.revoke_all': 'L2' } },
+      });
+      mockRequireAdminStepUp.mockResolvedValue(refusal());
+      const res = await patch(f, TENANT_SECURITY, {
+        clear: ['security.admin_step_up_overrides'],
+      });
+      expect(res.status).toBe(403);
+      const after = await read(f, TENANT_SECURITY);
+      expect(after.values['security.admin_step_up_overrides']).toEqual({
+        'sessions.revoke_all': 'L2',
+      });
+    });
+
+    it('turning the platform enforcement switch off is gated, turning it on is not', async () => {
+      const f = createTestApp({ kv: createMockKV() });
+      const off = await patch(f, PLATFORM_SECURITY, {
+        set: { 'security.admin_step_up_enforced': false },
+      });
+      expect(off.status).toBe(200);
+      expect(mockRequireAdminStepUp).toHaveBeenCalledTimes(1);
+      expect(mockRequireAdminStepUp.mock.calls[0][1]).toMatchObject({
+        operation: 'admin_step_up.policy.relax',
+        params: { category: 'security', scope: 'platform', admin_step_up_enforced: false },
+      });
+      mockRequireAdminStepUp.mockClear();
+      const on = await patch(f, PLATFORM_SECURITY, {
+        set: { 'security.admin_step_up_enforced': true },
+      });
+      expect(on.status).toBe(200);
+      expect(mockRequireAdminStepUp).not.toHaveBeenCalled();
+    });
+
+    it('turning the switch off is refused without step-up and stays on', async () => {
+      const f = createTestApp({ kv: createMockKV() });
+      mockRequireAdminStepUp.mockResolvedValue(refusal());
+      const off = await patch(f, PLATFORM_SECURITY, {
+        set: { 'security.admin_step_up_enforced': false },
+      });
+      expect(off.status).toBe(403);
+      expect((await read(f, PLATFORM_SECURITY)).values['security.admin_step_up_enforced']).toBe(
+        true
+      );
+    });
+
+    it.each([
+      [PLATFORM_CHECK_AUDIT, 'audit.check_api_retention_days', 30, 120],
+      [PLATFORM_NOTICES, 'admin-notices.retention_days', 30, 120],
+    ])('%s: a shorter retention is gated, a longer one is not', async (url, key, short, long) => {
+      const f = createTestApp({ kv: createMockKV() });
+      const longer = await patch(f, url, { set: { [key]: long } });
+      expect(longer.status).toBe(200);
+      expect(mockRequireAdminStepUp).not.toHaveBeenCalled();
+
+      const shorter = await patch(f, url, { set: { [key]: short } });
+      expect(shorter.status).toBe(200);
+      expect(mockRequireAdminStepUp).toHaveBeenCalledTimes(1);
+      expect(mockRequireAdminStepUp.mock.calls[0][1]).toMatchObject({
+        operation: 'audit.retention.shorten',
+        params: { scope: 'platform', retention_days: { [key]: short } },
+      });
+
+      mockRequireAdminStepUp.mockResolvedValue(refusal());
+      const refused = await patch(f, url, { set: { [key]: 7 } });
+      expect(refused.status).toBe(403);
+      expect((await read(f, url)).values[key]).toBe(short);
+    });
+
+    it.each([
+      [PLATFORM_CHECK_AUDIT, 'audit.check_api_retention_days'],
+      [PLATFORM_NOTICES, 'admin-notices.retention_days'],
+    ])('%s: setting a value below the default for the first time is gated', async (url, key) => {
+      // Nothing set yet: the feature runs with its 90-day default, so 30 shortens it.
+      const f = createTestApp({ kv: createMockKV() });
+      mockRequireAdminStepUp.mockResolvedValue(refusal());
+      const res = await patch(f, url, { set: { [key]: 30 } });
+      expect(res.status).toBe(403);
+      expect(mockRequireAdminStepUp).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({ operation: 'audit.retention.shorten' })
+      );
+    });
+
+    it('an invalid PATCH is refused before the gate', async () => {
+      const f = createTestApp({ kv: createMockKV() });
+      const res = await patch(f, TENANT_SECURITY, {
+        set: { 'security.admin_step_up_overrides': { 'tenant.delete': 'L1' } },
+      });
+      expect(res.status).toBe(400);
+      expect(mockRequireAdminStepUp).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('Platform setting locks', () => {
+    const MAX = 'rate_limit.email_max_requests';
+    const WINDOW = 'rate_limit.email_window';
+    const HTTPS_ENABLED = 'oauth.https_request_uri_enabled';
+    const json = { 'Content-Type': 'application/json' };
+
+    function api(initial: Record<string, unknown> = {}, adminAuth?: AdminAuthContext) {
+      const kv = createMockKV(
+        Object.fromEntries(Object.entries(initial).map(([key, doc]) => [key, JSON.stringify(doc)]))
+      );
+      const { app, mockEnv } = createTestApp({ kv, adminAuth });
+      const get = async (path: string, headers: Record<string, string> = {}) =>
+        (
+          await app.request(`/api/admin${path}`, { method: 'GET', headers }, mockEnv)
+        ).json<SettingsGetResult>();
+      const patch = (path: string, body: Record<string, unknown>, headers = {}) =>
+        app.request(
+          `/api/admin${path}`,
+          { method: 'PATCH', headers: { ...json, ...headers }, body: JSON.stringify(body) },
+          mockEnv
+        );
+      return { kv, get, patch };
+    }
+
+    const audits = (name: string) =>
+      vi.mocked(createAuditLogFromContext).mock.calls.filter(([, action]) => action === name);
+
+    it('locks and unlocks keys with the same version check as any platform change', async () => {
+      const { get, patch } = api();
+      const before = await get('/platform/settings/rate-limit');
+      expect(before.locked).toEqual([]);
+
+      const res = await patch('/platform/settings/rate-limit', {
+        ifMatch: before.version,
+        set: { [MAX]: 5 },
+        lock: [MAX],
+      });
+      expect(res.status).toBe(200);
+      const body = await res.json<SettingsPatchResult>();
+      expect(body.applied).toEqual([MAX]);
+      expect(body.locked).toEqual([MAX]);
+      expect(body.unlocked).toEqual([]);
+
+      const after = await get('/platform/settings/rate-limit');
+      expect(after.locked).toEqual([MAX]);
+      expect(after.version).toBe(body.version);
+      expect(Object.keys(after.values)).not.toContain('__locked__');
+
+      // Audited with the locked key.
+      const events = audits('settings.settings.updated');
+      expect(events).toHaveLength(1);
+      expect(JSON.stringify(events[0][4])).toContain(`locked:${MAX}`);
+
+      // The old version no longer matches.
+      const stale = await patch('/platform/settings/rate-limit', {
+        ifMatch: before.version,
+        unlock: [MAX],
+      });
+      expect(stale.status).toBe(409);
+
+      const unlock = await patch('/platform/settings/rate-limit', {
+        ifMatch: after.version,
+        unlock: [MAX],
+      });
+      expect(unlock.status).toBe(200);
+      expect((await unlock.json<SettingsPatchResult>()).unlocked).toEqual([MAX]);
+      expect((await get('/platform/settings/rate-limit')).locked).toEqual([]);
+    });
+
+    it('refuses to lock a setting that is not lockable, per key, and is a 400 when nothing else changes', async () => {
+      const { get, patch } = api();
+      const current = await get('/platform/settings/rate-limit');
+      const res = await patch('/platform/settings/rate-limit', {
+        ifMatch: current.version,
+        lock: ['rate_limit.auth_max_failed_attempts', 'rate_limit.nonexistent'],
+      });
+      expect(res.status).toBe(400);
+      const body = await res.json<SettingsPatchResult>();
+      expect(body.rejected['rate_limit.auth_max_failed_attempts']).toMatch(/cannot be locked/);
+      expect(body.rejected['rate_limit.nonexistent']).toMatch(/Unknown/);
+      expect(audits('settings.patch.failure')).toHaveLength(1);
+
+      const mixed = await patch('/platform/settings/rate-limit', {
+        ifMatch: current.version,
+        lock: [WINDOW, 'rate_limit.auth_max_failed_attempts'],
+      });
+      expect(mixed.status).toBe(200);
+      const mixedBody = await mixed.json<SettingsPatchResult>();
+      expect(mixedBody.locked).toEqual([WINDOW]);
+      expect(Object.keys(mixedBody.rejected)).toEqual(['rate_limit.auth_max_failed_attempts']);
+    });
+
+    it('refuses locks in a category tenants cannot set', async () => {
+      const { get, patch } = api();
+      const current = await get('/platform/settings/profiles');
+      const res = await patch('/platform/settings/profiles', {
+        ifMatch: current.version,
+        lock: ['profiles.session.default_locked'],
+      });
+      expect(res.status).toBe(400);
+      expect((await res.json<{ message: string }>()).message).toMatch(/tenant scope/);
+    });
+
+    it('needs the authority to edit platform settings', async () => {
+      const { patch } = api(
+        {},
+        {
+          userId: 'tenant_admin',
+          authMethod: 'bearer',
+          roles: ['ar_tenant_admin'],
+          tenantScope: ['tenant_123'],
+        }
+      );
+      const res = await patch('/platform/settings/rate-limit', { ifMatch: 'any', lock: [MAX] });
+      expect(res.status).toBe(403);
+    });
+
+    describe('for a tenant', () => {
+      const docs = {
+        'settings:platform:rate-limit': { [MAX]: 5, __locked__: [MAX] },
+        'settings:tenant:tenant_123:rate-limit': { [MAX]: 9, [WINDOW]: 600 },
+      };
+
+      it('shows the platform value, source and locked keys, never the tenant value', async () => {
+        const { get } = api(docs);
+        const view = await get('/tenants/tenant_123/settings/rate-limit');
+        expect(view.locked).toEqual([MAX]);
+        expect(view.values[MAX]).toBe(5);
+        expect(view.sources[MAX]).toBe('platform');
+        expect(view.values[WINDOW]).toBe(600);
+        expect(view.sources[WINDOW]).toBe('kv');
+      });
+
+      it('refuses to set a locked key with a stable reason and audits the refusal', async () => {
+        const { get, patch, kv } = api(docs);
+        const view = await get('/tenants/tenant_123/settings/rate-limit');
+        const res = await patch('/tenants/tenant_123/settings/rate-limit', {
+          ifMatch: view.version,
+          set: { [MAX]: 4 },
+        });
+        expect(res.status).toBe(400);
+        const body = await res.json<SettingsPatchResult>();
+        expect(body.rejected[MAX]).toMatch(/^locked_by_platform/);
+        expect(audits('settings.patch.failure')).toHaveLength(1);
+        expect(JSON.stringify(audits('settings.patch.failure')[0][4])).toContain(
+          'locked_by_platform'
+        );
+        // Nothing was saved.
+        expect(
+          JSON.parse((await kv.get('settings:tenant:tenant_123:rate-limit')) as string)
+        ).toEqual({ [MAX]: 9, [WINDOW]: 600 });
+      });
+
+      it('applies the other keys of a request and reports the locked one; clear is allowed', async () => {
+        const { get, patch } = api(docs);
+        const view = await get('/tenants/tenant_123/settings/rate-limit');
+        const res = await patch('/tenants/tenant_123/settings/rate-limit', {
+          ifMatch: view.version,
+          set: { [MAX]: 4, [WINDOW]: 900 },
+        });
+        expect(res.status).toBe(200);
+        const body = await res.json<SettingsPatchResult>();
+        expect(body.applied).toEqual([WINDOW]);
+        expect(Object.keys(body.rejected)).toEqual([MAX]);
+
+        const next = await get('/tenants/tenant_123/settings/rate-limit');
+        const cleared = await patch('/tenants/tenant_123/settings/rate-limit', {
+          ifMatch: next.version,
+          clear: [MAX],
+        });
+        expect(cleared.status).toBe(200);
+        expect((await cleared.json<SettingsPatchResult>()).cleared).toEqual([MAX]);
+      });
+
+      it('cannot lock or unlock itself', async () => {
+        const { get, patch } = api(docs);
+        const view = await get('/tenants/tenant_123/settings/rate-limit');
+        const res = await patch('/tenants/tenant_123/settings/rate-limit', {
+          ifMatch: view.version,
+          unlock: [MAX],
+        });
+        expect(res.status).toBe(400);
+        expect((await res.json<SettingsPatchResult>()).rejected[MAX]).toMatch(/platform scope/);
+        expect((await get('/platform/settings/rate-limit')).locked).toEqual([MAX]);
+      });
+    });
+
+    describe('for a client', () => {
+      const docs = {
+        'client:test-tenant:client_abc:metadata': { tenant_id: 'test-tenant' },
+        'settings:platform:oauth': { [HTTPS_ENABLED]: false, __locked__: [HTTPS_ENABLED] },
+        'settings:tenant:test-tenant:oauth': { [HTTPS_ENABLED]: true },
+        'settings:client:test-tenant:client_abc:oauth': { [HTTPS_ENABLED]: true },
+      };
+      const headers = { 'X-Tenant-Id': 'test-tenant' };
+
+      it('shows the platform value and refuses to change a locked key', async () => {
+        const { get, patch } = api(docs);
+        const view = await get('/clients/client_abc/settings/oauth', headers);
+        expect(view.locked).toEqual([HTTPS_ENABLED]);
+        expect(view.values[HTTPS_ENABLED]).toBe(false);
+        expect(view.sources[HTTPS_ENABLED]).toBe('platform');
+
+        const res = await patch(
+          '/clients/client_abc/settings/oauth',
+          { ifMatch: view.version, set: { [HTTPS_ENABLED]: true } },
+          headers
+        );
+        expect(res.status).toBe(400);
+        expect((await res.json<SettingsPatchResult>()).rejected[HTTPS_ENABLED]).toMatch(
+          /^locked_by_platform/
+        );
+      });
     });
   });
 });

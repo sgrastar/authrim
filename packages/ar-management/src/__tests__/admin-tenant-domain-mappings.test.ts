@@ -49,12 +49,15 @@ import {
   updateTenantDomainMappingHandler,
 } from '../admin-tenant-domain-mappings';
 
+// Admin operations are recorded through the forwarding shim (see the helper).
+vi.mock('../admin-operation-audit', () => import('./helpers/legacy-admin-audit-shim'));
+
 function context(
   options: { query?: Record<string, string>; id?: string; body?: unknown; adminId?: string } = {}
 ) {
   return {
     get: vi.fn((name: string) =>
-      name === 'adminAuth' && options.adminId ? { adminId: options.adminId } : undefined
+      name === 'adminAuth' && options.adminId ? { actorId: options.adminId } : undefined
     ),
     req: {
       query: vi.fn((name: string) => options.query?.[name]),
@@ -357,6 +360,7 @@ describe('tenant domain mappings', () => {
     expect(mocks.adapter.execute).toHaveBeenCalledWith(expect.stringContaining('verified = 1'), [
       expect.any(Number),
       'mapping-1',
+      'token',
     ]);
     expect(mocks.audit).toHaveBeenCalledWith(
       expect.anything(),

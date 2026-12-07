@@ -115,6 +115,7 @@ function createRepository(options: {
       );
     }),
     updateActivePointerStatus: vi.fn(async () => undefined),
+    raiseActivePointerRuntimeGeneration: vi.fn(async () => 0),
     updateRegistryStatusAndMetadata: vi.fn(async () => undefined),
     getRuntimeCacheGeneration: vi.fn(async () => {
       if (options.runtimeCacheGeneration === undefined) return null;
@@ -602,7 +603,7 @@ describe('tenant-runtime-registry-snapshot', () => {
     const snapshotStore = createSnapshotStore();
     const { privateJwk } = await generateEd25519Jwks();
 
-    await publishTenantRuntimeRegistrySnapshot({
+    const published = await publishTenantRuntimeRegistrySnapshot({
       tenantId: 'tenant-a',
       placement: { isolationPolicy: 'tenant_exclusive', policyGeneration: 7 },
       repository,
@@ -612,6 +613,11 @@ describe('tenant-runtime-registry-snapshot', () => {
       signingKey: { privateJwk, keyId: 'runtime-registry-key-1' },
     });
 
+    // The successful re-publish carries the state the rows are moved to, not the failure marker.
+    expect(published.snapshot.stores).toHaveLength(1);
+    expect(published.snapshot.stores[0]).toEqual(
+      expect.objectContaining({ status: 'active', healthStatus: 'active' })
+    );
     expect(repository.updateActivePointerStatus).toHaveBeenCalledWith(
       'tenant-a',
       'tenant_core',
@@ -639,6 +645,27 @@ describe('tenant-runtime-registry-snapshot', () => {
     expect(JSON.parse(registryUpdate[2] as string)).not.toHaveProperty('snapshot_publish_error');
     expect(JSON.parse(registryUpdate[2] as string)).not.toHaveProperty(
       'snapshot_publish_failed_at'
+    );
+  });
+
+  it('keeps a degraded registry row degraded in the published snapshot', async () => {
+    const repository = createRepository({
+      rows: [createRegistryRow({ status: 'degraded' })],
+    });
+    const { privateJwk } = await generateEd25519Jwks();
+
+    const published = await publishTenantRuntimeRegistrySnapshot({
+      tenantId: 'tenant-a',
+      placement: { isolationPolicy: 'tenant_exclusive', policyGeneration: 7 },
+      repository,
+      snapshotStore: createSnapshotStore(),
+      actorId: 'system',
+      now: new Date('2026-05-16T00:00:00.000Z'),
+      signingKey: { privateJwk, keyId: 'runtime-registry-key-1' },
+    });
+
+    expect(published.snapshot.stores[0]).toEqual(
+      expect.objectContaining({ status: 'degraded', healthStatus: 'degraded' })
     );
   });
 

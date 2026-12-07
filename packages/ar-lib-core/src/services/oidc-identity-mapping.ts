@@ -1,6 +1,23 @@
-import { executeRuntimeMapping } from '@authrim/ar-lib-field-mapping/runtime';
+import { executeTenantMapping } from './mapping-hash';
+import {
+  analyzeMappingDependencies,
+  withMappingGraph,
+} from '@authrim/ar-lib-field-mapping/authoring';
+import { lastWriterMappingValues } from '@authrim/ar-lib-field-mapping/runtime';
 import type { FieldRef, SourceValueEnvelope } from '@authrim/ar-lib-field-mapping/contract';
+import {
+  computeBuiltInPairwiseSubject,
+  mappedPairwiseSubject,
+  createIdentifierExceptionReader,
+  createIdentifierSourceReader,
+  createStoredIdentifierLookup,
+  isInfrastructureIdentifierFailure,
+  prepareMappedIdentifiers,
+  resolvePairwiseSector,
+} from './mapped-identifiers';
+import { DEFAULT_IDENTIFIER_SALT_REF, readImportedIdentifierSalt } from './identifier-salt-refs';
 import type { DatabaseAdapter } from '../db/adapter';
+import { ensureDatabaseAdapter } from '../db/adapter-source';
 import type { Env } from '../types/env';
 import type { OIDCIdentityMappingFieldMappingSelector } from '../types/oidc';
 import type { IdentityMappingFailureContext } from './identity-mapping-failures';
@@ -33,14 +50,11 @@ import {
 } from './identity-mapping-set-binding';
 import {
   assertRuntimeIdentityMappingReleaseSafety,
+  isVirtualCanonicalCatalogVersion,
+  loadCustomClaimSchemaCatalogEntries,
+  mergeCanonicalCatalogEntries,
   type RuntimeIdentityMappingBinding,
 } from './identity-mapping-runtime-resolver';
-import {
-  generatePersistentIdentifier,
-  resolveOIDCPairwiseAudience,
-  type PersistentIdentifierAlgorithm,
-  type PersistentIdentifierAudienceMode,
-} from './persistent-identifiers';
 
 export interface ApplyOIDCIdentityMappingInput {
   /** The tenant Core database: the user's consent and attributes. Never read for a mapping. */
@@ -54,7 +68,20 @@ export interface ApplyOIDCIdentityMappingInput {
   /** The tenant the request is for. Consent, custom fields and identifiers stay with it. */
   tenantId: string;
   clientId: string;
+  /**
+   * The app's registered `subject_type`. Required, so a caller that holds the client cannot forget
+   * it: a pairwise app's sub is always pairwise (see `pairwiseSubject`), whatever its mapping does.
+   */
+  subjectType: 'public' | 'pairwise';
+  /**
+   * The sub the response must carry, already recorded (the sub of the access token UserInfo
+   * answers for): it is not derived again (no salt, sector or sub step is read), and the account
+   * the claims name is still the one every lookup uses. A mapping that writes sub does not change it.
+   */
+  fixedSubject?: string;
   sectorIdentifier?: string | null;
+  /** The client's registered redirect URIs: the pairwise sector when it has no sector URI. */
+  redirectUris?: readonly string[] | null;
   /**
    * The app's `identity_mapping`: its own Mapping Set, `{ mode: 'none' }`, or nothing (the tenant's
    * default, else the platform's, else no mapping). What it does not name is never looked up by
@@ -80,6 +107,8 @@ export interface ApplyOIDCIdentityMappingInput {
    * before. Ignored when `claimsAuthorizedByRequest` is set, which covers them all.
    */
   authorizedClaimNames?: readonly string[];
+  /** Consent-candidate computation only: see filterOidcClaimsByDestinationConsent. */
+  serverComputedPending?: boolean;
   /**
    * Set when the ID token is all the response gives the app (response_type=id_token carries no
    * access token to call UserInfo with), so the claims the profile lists for UserInfo are
@@ -106,6 +135,12 @@ export interface ApplyOIDCIdentityMappingInput {
     | ((names: string[]) => Promise<Record<string, unknown> | null>);
   /** For an explanation: filled with what each step decided (see `OIDCReleaseTrace`). */
   trace?: OIDCReleaseTrace;
+  /**
+   * Filled with the optional fields of the app's Destination Profile among the claims returned.
+   * Every applicable field is returned; the caller holds them to the grant's information release
+   * approval (information-release-consent.ts). Without a profile every claim is required.
+   */
+  releaseOptionalOut?: Set<string>;
   /** Scalar failure coordinates for issuance; never a trace, claim value or account identifier. */
   failureContext?: IdentityMappingFailureContext;
   /**
@@ -183,6 +218,35 @@ export async function deriveOIDCSubject(input: ApplyOIDCIdentityMappingInput): P
   return typeof claims.sub === 'string' ? claims.sub : userId;
 }
 
+/**
+ * The built-in pairwise sub of a pairwise app (OIDC Core §8.1): `authrim_sha256` over the sector
+ * and the user's id with the tenant's default salt, as a `persistent_identifier` step with those
+ * settings makes it. A test user (an explanation) gets the placeholder, reported as not evaluated.
+ * Throws when it cannot be made: the user's id is never released instead.
+ */
+async function builtInPairwiseSubject(
+  input: ApplyOIDCIdentityMappingInput,
+  placeholder: string | null
+): Promise<string> {
+  if (placeholder) return placeholder;
+  return computeBuiltInPairwiseSubject({
+    accountId: typeof input.claims.sub === 'string' && input.claims.sub ? input.claims.sub : null,
+    clientId: input.clientId,
+    sector: resolvePairwiseSector({
+      sectorIdentifierUri: input.sectorIdentifier,
+      redirectUris: input.redirectUris,
+    }),
+    loadDefaultSalt: () => loadDefaultIdentifierSalt(input.env, input.tenantId),
+  });
+}
+
+function oidcMappingGraph(binding: RuntimeIdentityMappingBinding, pairwiseSubject: boolean) {
+  return withMappingGraph({
+    ...binding,
+    graphRules: binding.graphRules?.map((rule) => ({ ...rule, pairwiseSubject })),
+  });
+}
+
 export async function applyOIDCIdentityMapping(
   input: ApplyOIDCIdentityMappingInput & { subjectOnly?: boolean }
 ): Promise<ApplyOIDCIdentityMappingResult> {
@@ -222,7 +286,10 @@ export async function applyOIDCIdentityMapping(
     }
     throw toOidcIdentityMappingRuntimeError(error, { clientId: input.clientId });
   }
-  const { selection, binding } = resolution;
+  const { selection } = resolution;
+  let binding = resolution.binding
+    ? oidcMappingGraph(resolution.binding, input.subjectType === 'pairwise')
+    : null;
   if (input.failureContext && selection.kind === 'bound') {
     input.failureContext.tier = selection.tier;
     input.failureContext.setId = selection.setId;
@@ -240,13 +307,25 @@ export async function applyOIDCIdentityMapping(
   }
 
   if (!binding) {
-    if (input.subjectOnly) return { claims: input.claims, binding: null };
+    const noMappingPlaceholder = input.fixture ? fixturePersistentIdentifier() : null;
+    const baseClaims =
+      input.fixedSubject !== undefined
+        ? { ...input.claims, sub: input.fixedSubject }
+        : input.subjectType === 'pairwise'
+          ? { ...input.claims, sub: await builtInPairwiseSubject(input, noMappingPlaceholder) }
+          : input.claims;
+    if (input.subjectOnly) return { claims: baseClaims, binding: null };
     if (input.trace) {
       input.trace.mapping = [];
-      input.trace.beforeRelease = tracePresence(input.claims);
+      input.trace.beforeRelease = tracePresence(baseClaims);
     }
     return {
-      claims: await applyOIDCDestinationFieldConsent(input, input.claims, null),
+      claims: await applyOIDCDestinationFieldConsent(
+        input,
+        baseClaims,
+        null,
+        noMappingPlaceholder && input.subjectType === 'pairwise' ? new Set(['sub']) : undefined
+      ),
       binding: null,
     };
   }
@@ -275,6 +354,55 @@ export async function applyOIDCIdentityMapping(
     ownedByPlatform ? PLATFORM_MAPPING_TENANT_ID : input.tenantId,
     binding.destinationProfileId
   );
+  // The app's namespace applies only where the app chose the set.
+  const destinationNamespace =
+    (selection.kind === 'bound' ? selection.selector?.destinationNamespace : undefined) ??
+    binding.destinationNamespace ??
+    'oidc.claim';
+
+  // The console's canonical catalog is derived from tenant schema, not stored in DB_ADMIN.
+  // Its Destination Profile is also the authority for output fields, including generated sub.
+  if (!ownedByPlatform && isVirtualCanonicalCatalogVersion(binding.catalog.identity?.id ?? '')) {
+    const sources = await resolveCustomClaimRuntimeSourcesFromEnv(input.env as Env, input.tenantId);
+    binding.catalog = {
+      ...binding.catalog,
+      entries: mergeCanonicalCatalogEntries(
+        binding.catalog.entries,
+        await loadCustomClaimSchemaCatalogEntries(
+          ensureDatabaseAdapter(sources.schemaDb, 'oidc-canonical-catalog'),
+          input.tenantId
+        )
+      ),
+    };
+  }
+  if (destinationDescriptor?.destinationType === 'oidc') {
+    const known = new Set(
+      binding.catalog.entries.flatMap((entry) => [
+        `${entry.namespace}:${entry.path}`,
+        ...(entry.aliases ?? []),
+      ])
+    );
+    binding.catalog = {
+      ...binding.catalog,
+      entries: [
+        ...binding.catalog.entries,
+        ...destinationDescriptor.fields
+          .filter((field) => !known.has(`${destinationNamespace}:${field.key}`))
+          .map((field) => ({
+            id: `destination.oidc.${destinationDescriptor.profileId}.${field.key}`,
+            namespace: destinationNamespace,
+            path: field.key,
+            valueType: field.valueType ?? 'string',
+            cardinality: field.valueMultiplicity ?? 'single',
+            classification:
+              field.classification as RuntimeIdentityMappingBinding['catalog']['entries'][number]['classification'],
+            targetType: 'destination-only' as const,
+          })),
+      ],
+    };
+  }
+  // Keep hydration when the graph is rebuilt after asynchronous identifier preparation.
+  if (resolution.binding) resolution.binding.catalog = binding.catalog;
   if (destinationDescriptor?.destinationType === 'oidc') {
     if (ownedByPlatform) {
       // One mapping serves every tenant, so a source whose classification cannot be told is
@@ -287,17 +415,66 @@ export async function applyOIDCIdentityMapping(
     }
   }
 
-  // The namespace the app's own selector names applies only where the app chose the set.
-  const destinationNamespace =
-    (selection.kind === 'bound' ? selection.selector?.destinationNamespace : undefined) ??
-    binding.destinationNamespace ??
-    'oidc.claim';
   const sourceClaims = await loadMappedCustomClaimSources(input, binding);
   const placeholder = input.fixture ? fixturePersistentIdentifier() : null;
-  const persistentIdentifiers = await resolveOIDCPersistentIdentifiers(input, binding, placeholder);
-  const runtimeResult = executeRuntimeMapping({
+  const sourceValues = toOIDCSourceValues(sourceClaims, binding);
+  // With a recorded sub, the steps that make the sub are not run: they take the recorded one.
+  const isSubjectStep = (step: { operation: string; outputTargetRef: FieldRef }) =>
+    step.operation === 'persistent_identifier' &&
+    step.outputTargetRef.side === 'destination' &&
+    step.outputTargetRef.namespace === destinationNamespace &&
+    step.outputTargetRef.path === 'sub';
+  const preparedTransforms =
+    input.fixedSubject !== undefined
+      ? (binding.transforms ?? []).filter((step) => !isSubjectStep(step))
+      : binding.transforms;
+  const mappedIdentifiers = await prepareMappedIdentifiers({
+    transforms: preparedTransforms,
+    // The authenticated account's ID as the runtime holds it (the user ID: `claims.sub` before
+    // any mapping), supplied here directly, never read through the mapping's custom claims.
+    accountId: typeof input.claims.sub === 'string' && input.claims.sub ? input.claims.sub : null,
+    recipient: {
+      protocol: 'oidc',
+      clientId: input.clientId,
+      sector: resolvePairwiseSector({
+        sectorIdentifierUri: input.sectorIdentifier,
+        redirectUris: input.redirectUris,
+      }),
+    },
+    loadDefaultSalt: () => loadDefaultIdentifierSalt(input.env, input.tenantId),
+    loadImportedSalt: (name) =>
+      readImportedIdentifierSalt(input.env.KEY_MANAGER, input.tenantId, name),
+    lookupStoredIdentifier: (store, audience, accountId) =>
+      createStoredIdentifierLookup(
+        requireDedicatedAdminDatabaseAdapter(input.env, 'mapped-identifier-store'),
+        input.tenantId
+      )(store, audience, accountId),
+    lookupSourceValue: (source, accountId) =>
+      createIdentifierSourceReader(
+        requireDedicatedAdminDatabaseAdapter(input.env, 'identifier-source-values'),
+        input.tenantId
+      )(source, accountId),
+    lookupException: (list, accountId, audience) =>
+      createIdentifierExceptionReader(
+        requireDedicatedAdminDatabaseAdapter(input.env, 'identifier-exceptions'),
+        input.tenantId
+      )(list, accountId, audience),
+    placeholder,
+  });
+  // Preparation awaits external reads. Rebuild the graph view from the selected binding so a
+  // settings replacement during that await is validated, never masked by a prepared identifier.
+  if (resolution.binding) {
+    binding = oidcMappingGraph(resolution.binding, input.subjectType === 'pairwise');
+  }
+  if (input.fixedSubject !== undefined) {
+    for (const step of binding.transforms ?? []) {
+      if (isSubjectStep(step)) mappedIdentifiers.identifiers[step.id] = input.fixedSubject;
+    }
+  }
+  const runtimeResult = await executeTenantMapping(input.env, input.tenantId, {
     catalog: binding.catalog,
-    sourceValues: toOIDCSourceValues(sourceClaims, binding),
+    graphRules: binding.graphRules,
+    sourceValues,
     edges: binding.edges,
     transforms: binding.transforms,
     validationRules: binding.validationRules,
@@ -305,16 +482,98 @@ export async function applyOIDCIdentityMapping(
     runtimeContext: {
       oidc: {
         clientId: input.clientId,
-        pairwiseSubject: typeof input.claims.sub === 'string' ? input.claims.sub : undefined,
-        persistentIdentifiers,
       },
+      identifiers: mappedIdentifiers.identifiers,
+      suppressedIdentifiers: mappedIdentifiers.suppressed,
     },
   });
+  // An identifier that could not be made stops the sub as well as the claims: no other value
+  // (the user's id) may stand in for it.
+  // Every identifier the mapping makes must be among what it released, where it said: an
+  // identifier dropped on the way (a target the catalog lacks, another namespace) would leave the
+  // user's id in its place.
+  const identifierMissing = (binding.transforms ?? []).some((step) => {
+    if (step.operation !== 'persistent_identifier') return false;
+    // Suppressed by an exception: no identifier, and no value in its place (checked below).
+    if (mappedIdentifiers.suppressed[step.id]) return false;
+    const made = mappedIdentifiers.identifiers[step.id];
+    const graph = binding.graphRules?.find((rule) => {
+      const dependencies = analyzeMappingDependencies({ ...rule, edgeCount: rule.edges.length });
+      return dependencies.stepIndexes.some((index) => rule.transforms[index].id === step.id);
+    });
+    const target = graph?.targetRef ?? step.outputTargetRef;
+    return (
+      !made ||
+      // A target without its side is read as a source by the runtime: never a release.
+      target.side !== 'destination' ||
+      target.namespace !== destinationNamespace ||
+      !(runtimeResult.values ?? []).some(
+        (value) =>
+          (graph !== undefined || value.value === made) &&
+          value.sourceRef.side === 'destination' &&
+          value.sourceRef.namespace === target.namespace &&
+          value.sourceRef.path === target.path
+      )
+    );
+  });
+  if (
+    identifierMissing ||
+    (runtimeResult.reasons ?? []).some(
+      (reason) => reason.code === 'transform.identifier_unavailable'
+    )
+  ) {
+    throw new OIDCIdentityMappingRuntimeError('OIDC persistent identifier could not be made', {
+      code: 'policy.persistent_identifier_unavailable',
+      fieldMappingSetId: binding.fieldMappingSetId,
+      fieldMappingVersionId: binding.fieldMappingVersionId,
+      clientId: input.clientId,
+      // The salt, a key or a lookup failed (not a block or a setting): a fault of the
+      // infrastructure, which a caller that tells the two apart answers as the server's.
+      ...(Object.values(mappedIdentifiers.failures).some(isInfrastructureIdentifierFailure)
+        ? { infrastructure: true }
+        : {}),
+    });
+  }
+
+  // A suppressed identifier is not made, and its target holds no value: the sub is required (a
+  // block on the step that makes it fails the mapping), any other claim is left out below.
+  const suppressedTargets = (binding.transforms ?? []).filter(
+    (step) =>
+      step.operation === 'persistent_identifier' &&
+      mappedIdentifiers.suppressed[step.id] &&
+      step.outputTargetRef.side === 'destination' &&
+      step.outputTargetRef.namespace === destinationNamespace
+  );
+  if (suppressedTargets.some((step) => step.outputTargetRef.path === 'sub')) {
+    throw new OIDCIdentityMappingRuntimeError('OIDC persistent identifier could not be made', {
+      code: 'policy.persistent_identifier_unavailable',
+      fieldMappingSetId: binding.fieldMappingSetId,
+      fieldMappingVersionId: binding.fieldMappingVersionId,
+      clientId: input.clientId,
+    });
+  }
+
+  // A step that cannot run (an operation that no longer exists, a saved version from an older
+  // release) fails the mapping for the subject alone as well (id_token_hint matching): other
+  // fields failing validation do not.
+  if (
+    input.subjectOnly &&
+    (runtimeResult.reasons ?? []).some(
+      (reason) => reason.category === 'transform' && reason.severity === 'critical'
+    )
+  ) {
+    throw new OIDCIdentityMappingRuntimeError('OIDC identity mapping failed', {
+      code: 'policy.identity_mapping_failed',
+      fieldMappingSetId: binding.fieldMappingSetId,
+      fieldMappingVersionId: binding.fieldMappingVersionId,
+      clientId: input.clientId,
+    });
+  }
 
   if (input.subjectOnly) {
-    // The last value wins, as issuance overwrites edge outputs with transform results.
+    // Graph rules emit only their final values; legacy conflict policies retain writer order.
     let subject: unknown = input.claims.sub;
-    for (const value of runtimeResult.values) {
+    for (const value of lastWriterMappingValues(runtimeResult.values)) {
       if (
         value.sourceRef.side === 'destination' &&
         value.sourceRef.namespace === destinationNamespace &&
@@ -322,6 +581,18 @@ export async function applyOIDCIdentityMapping(
       ) {
         subject = value.value;
       }
+    }
+    if (input.fixedSubject !== undefined) {
+      subject = input.fixedSubject;
+    } else if (input.subjectType === 'pairwise') {
+      subject =
+        mappedPairwiseSubject({
+          graphRules: binding.graphRules,
+          transforms: binding.transforms,
+          identifiers: mappedIdentifiers.identifiers,
+          destinationNamespace,
+          finalSubject: subject,
+        }) ?? (await builtInPairwiseSubject(input, placeholder));
     }
     assertMappedSubjectNotReserved(input, binding, subject);
     return { claims: { sub: subject }, binding };
@@ -338,7 +609,7 @@ export async function applyOIDCIdentityMapping(
 
   const mappedClaims = { ...input.claims };
   const produced = new Set<string>();
-  for (const value of runtimeResult.values) {
+  for (const value of lastWriterMappingValues(runtimeResult.values)) {
     if (value.sourceRef.side !== 'destination') {
       continue;
     }
@@ -350,6 +621,28 @@ export async function applyOIDCIdentityMapping(
     }
     mappedClaims[value.sourceRef.path] = value.value;
     produced.add(value.sourceRef.path);
+  }
+  // What an exception suppressed has no value: not the claim the request began with either.
+  for (const step of suppressedTargets) {
+    delete mappedClaims[step.outputTargetRef.path];
+    produced.delete(step.outputTargetRef.path);
+  }
+  if (input.fixedSubject !== undefined) {
+    mappedClaims.sub = input.fixedSubject;
+    produced.add('sub');
+  } else if (input.subjectType === 'pairwise') {
+    // The mapping's own sub stands only when one sector-audience persistent identifier step made
+    // it and nothing wrote over it; every other value (a copy of the user's id, other steps) is
+    // replaced by the built-in pairwise value.
+    mappedClaims.sub =
+      mappedPairwiseSubject({
+        graphRules: binding.graphRules,
+        transforms: binding.transforms,
+        identifiers: mappedIdentifiers.identifiers,
+        destinationNamespace,
+        finalSubject: mappedClaims.sub,
+      }) ?? (await builtInPairwiseSubject(input, placeholder));
+    produced.add('sub');
   }
   // For a test user, the claims whose final value is still the placeholder of a persistent
   // identifier (a later step that wrote another value over it is judged as usual).
@@ -394,7 +687,10 @@ async function loadMappedCustomClaimSources(
         : input.sourceAttributes) ?? {}
     );
     for (const key of missingKeys()) {
-      if (attributes[key] != null) claims = { ...claims, [key]: attributes[key] };
+      // Own keys only: a field called `constructor` must not read Object's.
+      if (Object.hasOwn(attributes, key) && attributes[key] != null) {
+        claims = { ...claims, [key]: attributes[key] };
+      }
     }
   }
 
@@ -411,7 +707,7 @@ async function loadMappedCustomClaimSources(
   const customKeys = missingKeys();
   if (customKeys.length === 0) return claims;
 
-  const featureConfig = await loadFeatureConfig(input.env as Env, input.tenantId);
+  const featureConfig = await loadFeatureConfig(input.env, input.tenantId);
   if (!featureConfig.enabled) return claims;
   const sources = await resolveCustomClaimRuntimeSourcesFromEnv(input.env as Env, input.tenantId, {
     accountId: subjectId,
@@ -479,7 +775,9 @@ async function applyOIDCDestinationFieldConsent(
     ...(input.fixture
       ? { assumedConsent: input.fixture.consent, unevaluatedClaims: unevaluated ?? new Set() }
       : {}),
+    ...(input.serverComputedPending ? { serverComputedPending: true } : {}),
     ...(input.trace ? { trace: input.trace } : {}),
+    ...(input.releaseOptionalOut ? { optionalOut: input.releaseOptionalOut } : {}),
     ...(input.claimsAuthorizedByRequest
       ? { authorizedClaims: unchangedClaimNames(input.claims, claims) }
       : authorizedClaimNames.length > 0
@@ -537,165 +835,13 @@ function claimValuesEqual(left: unknown, right: unknown): boolean {
   return false;
 }
 
-interface OIDCPersistentIdentifierProfileRow {
-  id: string;
-  mode: string;
-  algorithm: string;
-  protocol_scope: string;
-  secret_ref: string | null;
-  audience_mode: string | null;
-  lifecycle_state: string;
-}
-
-async function resolveOIDCPersistentIdentifiers(
-  input: ApplyOIDCIdentityMappingInput,
-  binding: RuntimeIdentityMappingBinding,
-  /** For a test user: the value every identifier takes instead of being derived. */
-  placeholder: string | null
-): Promise<Record<string, string>> {
-  const profileIds = findPersistentIdentifierProfileIds(binding, 'oidc_pairwise_sub');
-  if (profileIds.length === 0) {
-    return {};
-  }
-  // Not derived for a test user: no secret is read or created for it.
-  if (placeholder !== null) {
-    return Object.fromEntries(profileIds.map((id) => [id, placeholder]));
-  }
-
-  if (!input.env?.DB_ADMIN || !input.env.KEY_MANAGER) {
-    throw new OIDCIdentityMappingRuntimeError(
-      'OIDC persistent identifier profile is not available',
-      {
-        code: 'policy.persistent_identifier_profile_not_found',
-        fieldMappingSetId: binding.fieldMappingSetId,
-        fieldMappingVersionId: binding.fieldMappingVersionId,
-        clientId: input.clientId,
-      }
-    );
-  }
-
-  const adminAdapter = requireDedicatedAdminDatabaseAdapter(
-    input.env,
-    'oidc-persistent-identifier'
-  );
-  const output: Record<string, string> = {};
-
-  for (const profileId of profileIds) {
-    const profile = await loadOIDCPersistentIdentifierProfile(
-      adminAdapter,
-      input.tenantId,
-      profileId
-    );
-    if (!profile) {
-      throw new OIDCIdentityMappingRuntimeError(
-        'OIDC persistent identifier profile was not found',
-        {
-          code: 'policy.persistent_identifier_profile_not_found',
-          fieldMappingSetId: binding.fieldMappingSetId,
-          fieldMappingVersionId: binding.fieldMappingVersionId,
-          clientId: input.clientId,
-        }
-      );
-    }
-
-    if (
-      profile.mode !== 'computed' ||
-      !isComputedAlgorithm(profile.algorithm) ||
-      !['any', 'oidc', 'generic'].includes(profile.protocol_scope)
-    ) {
-      throw new OIDCIdentityMappingRuntimeError(
-        'OIDC persistent identifier profile mode is not supported',
-        {
-          code: 'policy.persistent_identifier_profile_unsupported_mode',
-          fieldMappingSetId: binding.fieldMappingSetId,
-          fieldMappingVersionId: binding.fieldMappingVersionId,
-          clientId: input.clientId,
-        }
-      );
-    }
-
-    if (!profile.secret_ref) {
-      throw new OIDCIdentityMappingRuntimeError(
-        'OIDC persistent identifier profile secret is not configured',
-        {
-          code: 'policy.persistent_identifier_secret_missing',
-          fieldMappingSetId: binding.fieldMappingSetId,
-          fieldMappingVersionId: binding.fieldMappingVersionId,
-          clientId: input.clientId,
-        }
-      );
-    }
-
-    const secret = await getPersistentIdentifierSecret(
-      input.env.KEY_MANAGER,
-      input.tenantId,
-      profile.secret_ref
-    );
-    if (!secret) {
-      throw new OIDCIdentityMappingRuntimeError(
-        'OIDC persistent identifier profile secret is not available',
-        {
-          code: 'policy.persistent_identifier_secret_missing',
-          fieldMappingSetId: binding.fieldMappingSetId,
-          fieldMappingVersionId: binding.fieldMappingVersionId,
-          clientId: input.clientId,
-        }
-      );
-    }
-
-    const subject = typeof input.claims.sub === 'string' ? input.claims.sub : undefined;
-    if (!subject) {
-      throw new OIDCIdentityMappingRuntimeError('OIDC subject is required for pairwise transform', {
-        code: 'policy.identity_mapping_failed',
-        fieldMappingSetId: binding.fieldMappingSetId,
-        fieldMappingVersionId: binding.fieldMappingVersionId,
-        clientId: input.clientId,
-      });
-    }
-
-    output[profile.id] = await generatePersistentIdentifier({
-      algorithm: profile.algorithm,
-      subject,
-      audience: resolveOIDCPairwiseAudience({
-        clientId: input.clientId,
-        sectorIdentifier: input.sectorIdentifier,
-        audienceMode: isAudienceMode(profile.audience_mode) ? profile.audience_mode : undefined,
-      }),
-      secret,
-    });
-  }
-
-  return output;
-}
-
-function findPersistentIdentifierProfileIds(
-  binding: RuntimeIdentityMappingBinding,
-  operation: string
-): string[] {
-  const ids = new Set<string>();
-  for (const transform of binding.transforms ?? []) {
-    if (transform.operation !== operation) continue;
-    const profileId = transform.parameters?.persistentIdentifierProfileId;
-    if (typeof profileId === 'string' && profileId.length > 0) {
-      ids.add(profileId);
-    }
-  }
-  return Array.from(ids);
-}
-
-async function loadOIDCPersistentIdentifierProfile(
-  adapter: DatabaseAdapter,
-  tenantId: string,
-  profileId: string
-): Promise<OIDCPersistentIdentifierProfileRow | null> {
-  const rows = await adapter.query<OIDCPersistentIdentifierProfileRow>(
-    `SELECT id, mode, algorithm, protocol_scope, secret_ref, audience_mode, lifecycle_state
-       FROM persistent_identifier_profiles
-      WHERE tenant_id = ? AND id = ? AND lifecycle_state = 'active'
-      LIMIT 1`,
-    [tenantId, profileId]
-  );
-  return rows[0] ?? null;
+/** The tenant's own identifier salt, from its key manager (made on first use). */
+async function loadDefaultIdentifierSalt(
+  env: Partial<Env>,
+  tenantId: string
+): Promise<string | null> {
+  if (!env.KEY_MANAGER) return null;
+  return getPersistentIdentifierSecret(env.KEY_MANAGER, tenantId, DEFAULT_IDENTIFIER_SALT_REF);
 }
 
 async function getPersistentIdentifierSecret(
@@ -709,14 +855,6 @@ async function getPersistentIdentifierSecret(
   };
   const secret = await keyManager.getOrCreateSecretRpc(secretRef);
   return typeof secret?.active?.value === 'string' ? secret.active.value : null;
-}
-
-function isComputedAlgorithm(value: string): value is PersistentIdentifierAlgorithm {
-  return value === 'authrim_sha256_base64url' || value === 'shibboleth_sha1_base64';
-}
-
-function isAudienceMode(value: string | null): value is PersistentIdentifierAudienceMode {
-  return value === 'runtime' || value === 'saml_sp_entity_id' || value === 'oidc_sector_identifier';
 }
 
 /** Which claims have a value and which an empty one (null, '' or []); never the value. */
@@ -775,6 +913,15 @@ function traceMappingTargets(
       if (source) entry.sources.add(source);
     }
   }
+  for (const rule of binding.graphRules ?? []) {
+    if (!releases(rule.targetRef)) continue;
+    const entry = target(rule.targetRef.path);
+    const dependencies = analyzeMappingDependencies({ ...rule, edgeCount: rule.edges.length });
+    for (const index of dependencies.edgeIndexes) {
+      const ref = rule.edges[index].sourceRef;
+      if (ref.side === 'source') entry.sources.add(ref.path);
+    }
+  }
   return [...targets].map(([claim, entry]) => ({
     claim,
     sources: [...entry.sources].sort(),
@@ -810,14 +957,8 @@ function toOIDCSourceValues(
   claims: Record<string, unknown>,
   binding: RuntimeIdentityMappingBinding
 ): SourceValueEnvelope[] {
-  const values: SourceValueEnvelope[] = Object.entries(claims).map(([path, value]) => ({
-    value,
-    sourceRef: { side: 'source', namespace: 'oidc.claim', path },
-    metadata: { oidcClaimName: path },
-  }));
-  const seen = new Set(
-    values.map((value) => `${value.sourceRef.namespace}:${value.sourceRef.path}`)
-  );
+  const values: SourceValueEnvelope[] = [];
+  const seen = new Set<string>();
   for (const ref of mappingSourceRefs(binding)) {
     if (!Object.prototype.hasOwnProperty.call(claims, ref.path)) continue;
     const key = `${ref.namespace}:${ref.path}`;
@@ -912,6 +1053,8 @@ export class OIDCIdentityMappingRuntimeError extends Error {
       fieldMappingSetId?: string;
       fieldMappingVersionId?: string;
       clientId?: string;
+      /** The cause is a fault of the infrastructure (a salt, key or lookup), not of the mapping. */
+      infrastructure?: boolean;
     }
   ) {
     super(message);

@@ -78,6 +78,22 @@ const REVIEWED_FIELDS: readonly [string, TenantSettingValueType, TenantSettingHa
   `,
     ],
     [
+      'session',
+      'string',
+      'value',
+      `
+    session.default_profile.base_version
+  `,
+    ],
+    [
+      'authentication-methods',
+      'string',
+      'value',
+      `
+    authentication-methods.default_profile.base_version
+  `,
+    ],
+    [
       'oauth',
       'string',
       'url_or_asset',
@@ -136,6 +152,8 @@ const REVIEWED_FIELDS: readonly [string, TenantSettingValueType, TenantSettingHa
       'boolean',
       'value',
       `
+    security.admin_step_up_enforced
+    security.admin_keyring_dc_api
     security.fapi_enabled
     security.fapi_strict_dpop
     security.fapi_allow_public_clients
@@ -338,7 +356,6 @@ const REVIEWED_FIELDS: readonly [string, TenantSettingValueType, TenantSettingHa
     feature.enable_rebac
     feature.enable_policy_logging
     feature.enable_verified_attributes
-    feature.enable_custom_rules
     feature.enable_policy_embedding
     feature.enable_id_level_permissions
     feature.enable_sd_jwt
@@ -508,6 +525,38 @@ const REVIEWED_FIELDS: readonly [string, TenantSettingValueType, TenantSettingHa
       'value',
       `
     log-storage.d1_retention_days
+    log-storage.archive_read_concurrency
+  `,
+    ],
+    [
+      'log-storage',
+      'enum',
+      'value',
+      `
+    log-storage.archive_query_engine
+    log-storage.archive_cold_read
+    log-storage.archive_cold_transfer
+  `,
+    ],
+    [
+      'admin-notices',
+      'number',
+      'value',
+      `
+    admin-notices.retention_days
+  `,
+    ],
+    [
+      'profiles',
+      'boolean',
+      'value',
+      `
+    profiles.method.tenant_change_allowed
+    profiles.method.tenant_create_allowed
+    profiles.session.tenant_change_allowed
+    profiles.session.tenant_create_allowed
+    profiles.method.default_locked
+    profiles.session.default_locked
   `,
     ],
     [
@@ -536,6 +585,8 @@ const REVIEWED_FIELDS: readonly [string, TenantSettingValueType, TenantSettingHa
       'value',
       `
     login-ui.theme
+    login-ui.template
+    login-ui.palette
     login-ui.theme_template
     login-ui.page_layout
     login-ui.font_family
@@ -546,14 +597,19 @@ const REVIEWED_FIELDS: readonly [string, TenantSettingValueType, TenantSettingHa
     login-ui.language_switcher_position
     login-ui.header_style
     login-ui.footer_style
+    login-ui.header_align
+    login-ui.footer_align
     login-ui.logo_layout
     login-ui.split_frame
+    login-ui.form_frame
+    login-ui.brand_panel_logo_display
     login-ui.split_panel_side
     login-ui.split_panel_width
     login-ui.split_background_mode
     login-ui.brand_content_mode
     login-ui.brand_position
     login-ui.brand_align
+    login-ui.lite_mode
   `,
     ],
     [
@@ -563,7 +619,13 @@ const REVIEWED_FIELDS: readonly [string, TenantSettingValueType, TenantSettingHa
       `
     login-ui.published_version
     login-ui.login_panel_background_opacity
+    login-ui.background_image_opacity
+    login-ui.background_image_dark_dim
+    login-ui.login_panel_background_dark_dim
+    login-ui.brand_panel_image_dark_dim
+    login-ui.brand_panel_image_opacity
     login-ui.account_page_published_version
+    login-ui.active_theme_version
   `,
     ],
     [
@@ -572,12 +634,25 @@ const REVIEWED_FIELDS: readonly [string, TenantSettingValueType, TenantSettingHa
       'value',
       `
     login-ui.published_at
+    login-ui.active_theme_id
     login-ui.background_color
     login-ui.accent_color
     login-ui.title_color
     login-ui.text_color
     login-ui.copy_color
+    login-ui.form_area_color
+    login-ui.brand_panel_background_color
+    login-ui.field_color
+    login-ui.secondary_button_color
+    login-ui.theme_toggle_background_color
+    login-ui.language_select_background_color
+    login-ui.link_color
+    login-ui.header_background_color
+    login-ui.header_text_color
+    login-ui.footer_background_color
+    login-ui.footer_text_color
     login-ui.brand_name
+    login-ui.header_name
     login-ui.brand_panel_title
     login-ui.brand_panel_text
     login-ui.supported_locales
@@ -595,6 +670,11 @@ const REVIEWED_FIELDS: readonly [string, TenantSettingValueType, TenantSettingHa
     login-ui.published_snapshot
     login-ui.rollback_snapshot
     login-ui.custom_css
+    login-ui.background_image_filters
+    login-ui.login_panel_background_filters
+    login-ui.brand_panel_image_filters
+    login-ui.dark_colors
+    login-ui.dark_images
     login-ui.text_localizations
     login-ui.footer_text
     login-ui.footer_links
@@ -615,6 +695,8 @@ const REVIEWED_FIELDS: readonly [string, TenantSettingValueType, TenantSettingHa
     login-ui.thumbnail_url
     login-ui.background_image_url
     login-ui.login_panel_background_image_url
+    login-ui.brand_panel_image_url
+    login-ui.lite_logo
   `,
     ],
     [
@@ -631,6 +713,7 @@ const REVIEWED_FIELDS: readonly [string, TenantSettingValueType, TenantSettingHa
       'value',
       `
     login-ui.show_english_language_names
+    login-ui.theme_fixed
     login-ui.header_enabled
     login-ui.subtitle_enabled
     login-ui.footer_enabled
@@ -638,6 +721,9 @@ const REVIEWED_FIELDS: readonly [string, TenantSettingValueType, TenantSettingHa
     login-ui.auth_switch_link_enabled
     login-ui.theme_toggle_enabled
     login-ui.language_select_enabled
+    login-ui.background_image_grayscale
+    login-ui.brand_panel_image_grayscale
+    login-ui.login_panel_background_grayscale
   `,
     ],
     [
@@ -665,6 +751,24 @@ const REVIEWED_FIELDS: readonly [string, TenantSettingValueType, TenantSettingHa
     authentication-methods.human_verification.signup_enabled
     authentication-methods.human_verification.reauth_enabled
     authentication-methods.directory_password.enabled
+    authentication-methods.signup.flow_required
+    authentication-methods.passkey.enabled
+    authentication-methods.email_otp.enabled
+    authentication-methods.totp.enabled
+  `,
+    ],
+    [
+      'authentication-methods',
+      'number',
+      'value',
+      `
+    authentication-methods.human_verification.pow_max_number
+    authentication-methods.human_verification.pow_challenge_ttl
+    authentication-methods.human_verification.pow_issue_per_ip_per_minute
+    authentication-methods.human_verification.pow_issue_per_tenant_per_minute
+    authentication-methods.human_verification.lite_txn_per_ip_per_minute
+    authentication-methods.human_verification.lite_txn_per_tenant_per_minute
+    authentication-methods.human_verification.lite_txn_per_browser
   `,
     ],
     [
@@ -725,6 +829,7 @@ const REVIEWED_FIELDS: readonly [string, TenantSettingValueType, TenantSettingHa
     account-lifecycle.guest.deletion_enabled
     account-lifecycle.guest.upgrade_enabled
     account-lifecycle.deletion.block_reregistration
+    account-lifecycle.registration.cleanup_enabled
   `,
     ],
     [
@@ -734,6 +839,9 @@ const REVIEWED_FIELDS: readonly [string, TenantSettingValueType, TenantSettingHa
       `
     account-lifecycle.guest.deletion_after_days
     account-lifecycle.guest.upgrade_hold_minutes
+    account-lifecycle.registration.pending_ttl_hours
+    account-lifecycle.registration.cleanup_max_per_run
+    account-lifecycle.registration.cleanup_time_budget_seconds
     account-lifecycle.deletion.tombstone_retention_days
   `,
     ],
@@ -846,6 +954,8 @@ const REVIEWED_FIELDS: readonly [string, TenantSettingValueType, TenantSettingHa
       `
     login-entry.app_login_client_id
     login-entry.app_login_scope
+    login-entry.saml_login_sp_entity_id
+    login-entry.saml_login_relay_state
   `,
     ],
     [
@@ -934,6 +1044,22 @@ const REVIEWED_FIELDS: readonly [string, TenantSettingValueType, TenantSettingHa
   `,
     ],
     [
+      'groups',
+      'number',
+      'value',
+      `
+    groups.dynamic_freshness_seconds
+  `,
+    ],
+    [
+      'check',
+      'string',
+      'value',
+      `
+    check.audience
+  `,
+    ],
+    [
       'oauth',
       'enum',
       'value',
@@ -990,12 +1116,23 @@ const REVIEWED_FIELDS: readonly [string, TenantSettingValueType, TenantSettingHa
     ],
     [
       'security',
+      'json',
+      'structured',
+      `
+    security.admin_step_up_overrides
+    security.admin_second_factor_allowed_kinds
+    security.admin_sign_in_methods
+  `,
+    ],
+    [
+      'security',
       'number',
       'value',
       `
     security.request_object_max_age_seconds
     security.request_object_max_lifetime_seconds
     security.request_object_clock_skew_seconds
+    security.admin_last_resort_reenroll_window_seconds
   `,
     ],
     [
@@ -1083,6 +1220,9 @@ const REVIEWED_FIELDS: readonly [string, TenantSettingValueType, TenantSettingHa
     rate_limit.login_start
     rate_limit.send_challenge
     rate_limit.loadtest
+    rate_limit.admin_write
+    rate_limit.email_tenant_hourly_max
+    rate_limit.email_deployment_hourly_max
     rate_limit.strict_window_seconds
     rate_limit.moderate_window_seconds
     rate_limit.lenient_window_seconds
@@ -1090,6 +1230,7 @@ const REVIEWED_FIELDS: readonly [string, TenantSettingValueType, TenantSettingHa
     rate_limit.login_start_window_seconds
     rate_limit.send_challenge_window_seconds
     rate_limit.loadtest_window_seconds
+    rate_limit.admin_write_window_seconds
   `,
     ],
     [
@@ -1098,9 +1239,15 @@ const REVIEWED_FIELDS: readonly [string, TenantSettingValueType, TenantSettingHa
       'value',
       `
     external_idp.jit_require_verified_email
-    external_idp.jit_join_all_matching_orgs
-    external_idp.jit_allow_user_without_org
-    external_idp.jit_allow_unverified_domain_mappings
+  `,
+    ],
+    [
+      'external-idp',
+      'number',
+      'value',
+      `
+    external_idp.signed_request_max_age_seconds
+    external_idp.token_revocation_timeout_ms
   `,
     ],
     [
@@ -1166,6 +1313,74 @@ const REVIEWED_FIELDS: readonly [string, TenantSettingValueType, TenantSettingHa
       `
     bulk_apply.max_tenants_per_request
     bulk_apply.max_keys_per_request
+  `,
+    ],
+    [
+      'tenant-backup',
+      'enum',
+      'value',
+      `
+    tenant_backup.boundary_deadline
+    tenant_backup.export_notice_ttl
+    tenant_backup.export_notice_max_wait
+  `,
+    ],
+    [
+      'tenant-capabilities',
+      'boolean',
+      'value',
+      `
+    tenant_capabilities.webhooks
+    tenant_capabilities.dynamic_client_registration
+    tenant_capabilities.external_plugins
+    tenant_capabilities.bulk_jobs
+    tenant_capabilities.admin_sent_email
+    tenant_capabilities.machine_credentials
+    tenant_capabilities.email_provider_config
+    tenant_capabilities.directory_connectors
+    tenant_capabilities.external_identity_providers
+    tenant_capabilities.saml_metadata_url
+  `,
+    ],
+    [
+      'admin-invitations',
+      'boolean',
+      'value',
+      `
+    admin_invitations.code_handoff_enabled
+  `,
+    ],
+    [
+      'machine-access',
+      'string',
+      'value',
+      `
+    machine_access.all_scope_excluded_tenants
+  `,
+    ],
+    [
+      'environment-banner',
+      'boolean',
+      'value',
+      `
+    environment_banner.enabled
+    environment_banner.noindex
+  `,
+    ],
+    [
+      'environment-banner',
+      'string',
+      'value',
+      `
+    environment_banner.text
+  `,
+    ],
+    [
+      'environment-banner',
+      'string',
+      'structured',
+      `
+    environment_banner.text_localizations
   `,
     ],
   ];

@@ -11,9 +11,12 @@ import type { Env } from '@authrim/ar-lib-core/types/env';
 import {
   getConsentItemsForScreen,
   processConsentItemDecisions,
+  resolveStatementRequirements,
+  ssoConsentStatementsForTarget,
   StatementConsentAccountReadError,
 } from '@authrim/ar-lib-core';
 import { consentGetHandler, consentPostHandler } from '../consent';
+import { releasePresentationKey } from '@authrim/ar-lib-core';
 import { systemSettingsPlatformDocuments } from '@authrim/ar-lib-core/utils/system-settings-fields';
 
 /** A SETTINGS mock holding an older `system_settings` document's values as platform values. */
@@ -26,15 +29,46 @@ const mockRedirectWithError = vi.hoisted(() => vi.fn());
 const mockResolveClientTrustPolicy = vi.hoisted(() => vi.fn());
 const mockResolveAccountDataContextFromHono = vi.hoisted(() => vi.fn());
 const mockValidateActingAsRelationship = vi.hoisted(() => vi.fn());
+// Events consent.ts publishes without awaiting them. Delivery logs through the real ar-lib-core
+// logger, so each test waits for it; a log that lands after the file's last test reaches Vitest
+// while the worker is closing and fails the run as an unhandled error.
+const unawaitedEvents = vi.hoisted(() => ({ pending: [] as Promise<unknown>[] }));
 
+// What the app would release about the user (the release candidates the screen shows), and the
+// app's metadata when a test sets one: unset, the real lookup runs and the release is not asked.
+const releaseFixture = vi.hoisted(() => ({
+  client: undefined as Record<string, unknown> | undefined,
+  candidates: [] as Array<{ name: string; required: boolean }>,
+  values: {} as Record<string, unknown>,
+}));
+vi.mock('../release-candidates', () => ({
+  computeReleaseCandidates: vi.fn(async () => ({
+    candidates: releaseFixture.candidates,
+    values: releaseFixture.values,
+  })),
+}));
+
+const mockAnswerFormPostAsData = vi.hoisted(() => vi.fn());
 vi.mock('../authorize', () => ({
   redirectWithError: mockRedirectWithError,
+  answerFormPostAsData: mockAnswerFormPostAsData,
+  formPostAnsweredAsData: (c: { req: { header: (name: string) => string | undefined } }) =>
+    c.req.header('x-authrim-relay') === 'structured',
 }));
 
 vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@authrim/ar-lib-core')>();
   return {
     ...actual,
+    publishEvent: (...args: Parameters<typeof actual.publishEvent>) => {
+      const delivery = actual.publishEvent(...args);
+      unawaitedEvents.pending.push(delivery);
+      return delivery;
+    },
+    getClientCached: (...args: Parameters<typeof actual.getClientCached>) =>
+      releaseFixture.client
+        ? Promise.resolve(releaseFixture.client)
+        : actual.getClientCached(...args),
     getConsentUserInfo: vi.fn(async (_db, subjectId: string) => {
       if (subjectId !== 'user-123') return null;
       return {
@@ -45,6 +79,8 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
       };
     }),
     getConsentItemsForScreen: vi.fn(async () => []),
+    ssoConsentStatementsForTarget: vi.fn(async () => []),
+    resolveStatementRequirements: vi.fn(async () => []),
     processConsentItemDecisions: vi.fn(async () => undefined),
     resolveClientTrustPolicy: mockResolveClientTrustPolicy,
     resolveAccountDataContextFromHono: mockResolveAccountDataContextFromHono,
@@ -70,7 +106,10 @@ function createMockDB(options: {
 
   return {
     prepare: vi.fn().mockReturnValue(mockStatement),
-    batch: vi.fn().mockResolvedValue([]),
+    // Each statement of a batch changed one row (the consent write, then its history).
+    batch: vi.fn(async (statements: unknown[]) =>
+      statements.map(() => ({ success: true, meta: { changes: 1 } }))
+    ),
     _mockStatement: mockStatement,
   } as unknown as D1Database & { _mockStatement: typeof mockStatement };
 }
@@ -272,6 +311,8 @@ describe('Consent Handlers', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     vi.mocked(getConsentItemsForScreen).mockResolvedValue([]);
+    vi.mocked(ssoConsentStatementsForTarget).mockResolvedValue([]);
+    vi.mocked(resolveStatementRequirements).mockResolvedValue([]);
     vi.mocked(processConsentItemDecisions).mockResolvedValue(undefined);
     mockResolveClientTrustPolicy.mockResolvedValue(null);
     mockValidateActingAsRelationship.mockResolvedValue({
@@ -292,7 +333,10 @@ describe('Consent Handlers', () => {
     );
   });
 
-  afterEach(() => {
+  afterEach(async () => {
+    while (unawaitedEvents.pending.length > 0) {
+      await Promise.allSettled(unawaitedEvents.pending.splice(0));
+    }
     vi.restoreAllMocks();
   });
 
@@ -440,6 +484,27 @@ describe('Consent Handlers', () => {
         expect(prepared(metadataDb)).toHaveBeenCalledTimes(1);
       });
 
+      it("asks for the statements the app's sign-in Flow requires at single sign-on", async () => {
+        const required = [{ statement_id: 'stmt-terms', required: true }];
+        const resolved = [{ statement_id: 'stmt-terms', is_required: true }];
+        vi.mocked(ssoConsentStatementsForTarget).mockResolvedValue(required);
+        vi.mocked(resolveStatementRequirements).mockResolvedValue(resolved as never);
+        const { c } = consentScreenContext();
+
+        const response = await consentGetHandler(c);
+
+        expect(response.status).toBe(200);
+        expect(vi.mocked(ssoConsentStatementsForTarget).mock.calls[0].slice(1)).toEqual([
+          expect.any(String),
+          { type: 'oidc_client', id: 'test-client' },
+          // The signed-in person's attributes are read for a condition on them.
+          expect.any(Function),
+        ]);
+        expect(vi.mocked(resolveStatementRequirements).mock.calls[0][2]).toEqual(required);
+        // The screen shows what those requirements resolve to, with the user's answers.
+        expect(vi.mocked(getConsentItemsForScreen).mock.calls[0][2]).toEqual(resolved);
+      });
+
       it('answers 503 instead of asking again or skipping when the account records cannot be read', async () => {
         vi.mocked(getConsentItemsForScreen).mockRejectedValue(
           new StatementConsentAccountReadError(new Error('account database down'))
@@ -507,82 +572,6 @@ describe('Consent Handlers', () => {
             client_name: 'Test Application',
           }),
           scopes: expect.any(Array),
-        })
-      );
-    });
-
-    it('reads policy versions from tenant metadata and the existing consent from the account', async () => {
-      const challengeStore = createMockChallengeStore({
-        id: 'consent-challenge-versioning',
-        type: 'consent',
-        userId: 'user-123',
-        metadata: {
-          client_id: 'test-client',
-          scope: 'openid profile',
-          redirect_uri: 'https://example.com/callback',
-          state: 'test-state',
-        },
-      });
-      // Each database answers only the queries it owns.
-      const sqlAwareDB = (answer: (sql: string, op: 'first' | 'all') => unknown) =>
-        ({
-          prepare: vi.fn((sql: string) => {
-            const statement = {
-              bind: vi.fn(() => statement),
-              first: vi.fn(async () => answer(sql, 'first') ?? null),
-              all: vi.fn(async () => ({ results: (answer(sql, 'all') as unknown[]) ?? [] })),
-              run: vi.fn(async () => ({ success: true })),
-            };
-            return statement;
-          }),
-          batch: vi.fn().mockResolvedValue([]),
-        }) as unknown as D1Database;
-      const metadataDB = sqlAwareDB((sql, op) => {
-        if (op === 'first' && sql.includes('oauth_clients')) {
-          return { client_id: 'test-client', client_name: 'Test Application', is_trusted: 0 };
-        }
-        if (op === 'all' && sql.includes('FROM consent_policy_versions')) {
-          return [
-            {
-              policy_type: 'privacy_policy',
-              version: 'v2',
-              policy_uri: 'https://example.com/privacy',
-              effective_at: 1,
-            },
-          ];
-        }
-        return undefined;
-      });
-      const accountDB = sqlAwareDB((sql, op) => {
-        if (op === 'all' && sql.includes('FROM oauth_client_consents')) {
-          return [{ privacy_policy_version: 'v1', tos_version: null, consent_version: 1 }];
-        }
-        return undefined;
-      });
-      const c = createMockContext({
-        query: { challenge_id: 'consent-challenge-versioning' },
-        headers: { accept: 'application/json' },
-        challengeStore,
-        db: metadataDB,
-        env: { CONSENT_VERSIONING_ENABLED: 'true' },
-      });
-      c.set('accountDataContext', {
-        ...c.get('accountDataContext'),
-        coreDb: accountDB,
-        piiDb: accountDB,
-      });
-
-      await consentGetHandler(c);
-
-      expect(c.json).toHaveBeenCalledWith(
-        expect.objectContaining({
-          versioning: {
-            requiresReconsent: true,
-            changedPolicies: ['privacy_policy'],
-            currentVersions: {
-              privacyPolicy: { version: 'v2', policyUri: 'https://example.com/privacy' },
-            },
-          },
         })
       );
     });
@@ -853,6 +842,70 @@ describe('Consent Handlers', () => {
       );
     });
 
+    it('answers a form post as data only for the lite relay that asks for it', async () => {
+      const store = () =>
+        createMockChallengeStore({
+          id: 'consent-challenge-123',
+          type: 'consent',
+          userId: 'user-123',
+          metadata: {
+            client_id: 'test-client',
+            redirect_uri: 'https://example.com/callback',
+            scope: 'openid',
+            state: 'test-state',
+          },
+        });
+      mockAnswerFormPostAsData.mockClear();
+      await consentPostHandler(
+        createMockContext({
+          method: 'POST',
+          body: { challenge_id: 'consent-challenge-123', approved: false },
+          headers: { 'content-type': 'application/json' },
+          challengeStore: store(),
+        }) as Parameters<typeof consentPostHandler>[0]
+      );
+      expect(mockAnswerFormPostAsData).not.toHaveBeenCalled();
+      await consentPostHandler(
+        createMockContext({
+          method: 'POST',
+          body: { challenge_id: 'consent-challenge-123', approved: false },
+          headers: { 'content-type': 'application/json', 'x-authrim-relay': 'structured' },
+          challengeStore: store(),
+        }) as Parameters<typeof consentPostHandler>[0]
+      );
+      expect(mockAnswerFormPostAsData).toHaveBeenCalledTimes(1);
+    });
+
+    it('denies a form_post request through the form post response when asked for data', async () => {
+      mockRedirectWithError.mockClear();
+      const c = createMockContext({
+        method: 'POST',
+        body: { challenge_id: 'consent-challenge-fp', approved: false },
+        headers: { 'content-type': 'application/json', 'x-authrim-relay': 'structured' },
+        challengeStore: createMockChallengeStore({
+          id: 'consent-challenge-fp',
+          type: 'consent',
+          userId: 'user-123',
+          metadata: {
+            client_id: 'test-client',
+            redirect_uri: 'https://example.com/callback',
+            scope: 'openid',
+            state: 'test-state',
+            response_mode: 'form_post',
+          },
+        }),
+      }) as Parameters<typeof consentPostHandler>[0];
+      await consentPostHandler(c);
+      expect(mockRedirectWithError).toHaveBeenCalledWith(
+        c,
+        'https://example.com/callback',
+        'access_denied',
+        'User denied the consent request',
+        'test-state',
+        expect.objectContaining({ responseMode: 'form_post', isUserCancellation: true })
+      );
+    });
+
     it('should include state in denial redirect', async () => {
       const challengeStore = createMockChallengeStore({
         id: 'consent-challenge-123',
@@ -1025,6 +1078,16 @@ describe('Consent Handlers', () => {
         const mockDB = createMockDB({ runResult: { success: true } });
         const statement = (mockDB as unknown as { _mockStatement: Record<string, unknown> })
           ._mockStatement;
+        if (options.consentWrites !== undefined) {
+          // The consent write is the first statement of the batch (its history follows).
+          vi.mocked(mockDB.batch).mockImplementation(
+            async (statements: unknown[]) =>
+              statements.map((_, index) => ({
+                success: true,
+                meta: { changes: index === 0 ? options.consentWrites : 1 },
+              })) as never
+          );
+        }
         vi.mocked(mockDB.prepare).mockImplementation((sql: string) => {
           if (sql.includes('SELECT generation, revoked_at FROM oauth_client_consent_revocations')) {
             return {
@@ -1191,6 +1254,7 @@ describe('Consent Handlers', () => {
           state: 'test-state',
           prompt: 'login',
           confirmed_reauth: confirmedReauth,
+          source_challenge_id: 'registration-authentication-request',
         },
       });
       const c = createMockContext({
@@ -1212,6 +1276,7 @@ describe('Consent Handlers', () => {
         metadata: {
           purpose: 'authorize_consent_confirmation',
           confirmed_reauth: confirmedReauth,
+          source_challenge_id: 'registration-authentication-request',
           // The consent withdrawal generation the approval was given under (none withdrawn).
           consent_generation: 0,
         },
@@ -1852,6 +1917,197 @@ describe('Consent Handlers', () => {
       const response = c.json.mock.calls[0][0] as { redirect_url: string };
       expect(response.redirect_url).toMatch(/^https:\/\/client\.example\/cancel/);
       expect(response.redirect_url).toContain('error=access_denied');
+    });
+  });
+  describe('information release', () => {
+    const CANDIDATES = [
+      { name: 'email', required: true },
+      { name: 'name', required: false },
+      { name: 'phone_number', required: false },
+    ];
+
+    beforeEach(() => {
+      releaseFixture.client = {
+        client_id: 'test-client',
+        information_release_consent: { enabled: true, ask: 'once', show_values: true },
+      };
+      releaseFixture.candidates = CANDIDATES;
+      releaseFixture.values = { email: 'user@example.com', name: 'Example User' };
+    });
+
+    afterEach(() => {
+      releaseFixture.client = undefined;
+      releaseFixture.candidates = [];
+      releaseFixture.values = {};
+    });
+
+    function challenge() {
+      return createMockChallengeStore({
+        id: 'consent-challenge-release',
+        type: 'consent',
+        userId: 'user-123',
+        metadata: {
+          response_type: 'code',
+          client_id: 'test-client',
+          redirect_uri: 'https://example.com/callback',
+          scope: 'openid profile email',
+          state: 'test-state',
+        },
+      });
+    }
+
+    async function key(candidates = CANDIDATES) {
+      return releasePresentationKey(candidates, null);
+    }
+
+    it('shows what the app would be given, with the optional items and a presentation key', async () => {
+      const mockDB = createMockDB({
+        firstResult: {
+          client_id: 'test-client',
+          client_name: 'Test Application',
+          logo_uri: null,
+          client_uri: null,
+          policy_uri: null,
+          tos_uri: null,
+          is_trusted: 0,
+        },
+      });
+      const c = createMockContext({
+        query: { challenge_id: 'consent-challenge-release' },
+        challengeStore: challenge(),
+        db: mockDB,
+        accountDb: createMockDB({}),
+      });
+
+      const response = await consentGetHandler(c);
+
+      expect(response.status).toBe(200);
+      const body = (await response.json()) as {
+        information_release?: {
+          items: Array<Record<string, unknown>>;
+          show_values: boolean;
+          presentation_key: string;
+        };
+      };
+      expect(body.information_release?.show_values).toBe(true);
+      expect(body.information_release?.presentation_key).toBe(await key());
+      expect(body.information_release?.items).toEqual([
+        expect.objectContaining({ name: 'email', required: true, value: 'user@example.com' }),
+        expect.objectContaining({ name: 'name', required: false, previously_approved: false }),
+        expect.objectContaining({ name: 'phone_number', required: false }),
+      ]);
+    });
+
+    it('records the decision with its history, and carries the approval in the confirmation challenge', async () => {
+      const challengeStore = challenge();
+      const mockDB = createMockDB({ runResult: { success: true } });
+      const c = createMockContext({
+        method: 'POST',
+        body: {
+          challenge_id: 'consent-challenge-release',
+          approved: true,
+          release_selected: ['name'],
+          release_presentation_key: await key(),
+        },
+        headers: { 'content-type': 'application/json' },
+        challengeStore,
+        db: mockDB,
+      });
+
+      await consentPostHandler(c);
+
+      const jsonBody = c.json.mock.calls[0][0] as { redirect_url: string };
+      const confirmation = new URL(jsonBody.redirect_url, 'https://example.com').searchParams.get(
+        '_consent_confirmation_challenge'
+      );
+      // Required items and the optional one the user chose; the one left unticked is declined.
+      expect(challengeStore._challenges.get(confirmation!)).toMatchObject({
+        metadata: { release_approval: ['email', 'name'] },
+      });
+      // The consent write and its history are one batch (nothing recorded without the other).
+      const sqls = vi.mocked(mockDB.prepare).mock.calls.map(([sql]) => sql);
+      expect(sqls.some((sql) => sql.includes('INSERT INTO oauth_client_consents'))).toBe(true);
+      expect(sqls.some((sql) => sql.includes('INSERT INTO consent_history'))).toBe(true);
+      expect(mockDB.batch).toHaveBeenCalledTimes(1);
+      const bound = JSON.stringify(
+        (mockDB as unknown as { _mockStatement: { bind: { mock: { calls: unknown[] } } } })
+          ._mockStatement.bind.mock.calls
+      );
+      // Approved: the required item and the one the user chose; declined: the one left unticked.
+      expect(bound).toContain('[\\"email\\",\\"name\\"]');
+      expect(bound).toContain('[\\"phone_number\\"]');
+      expect(bound).toContain('user');
+    });
+
+    it('answers 409 document_changed, and records nothing, when the items shown are no longer the ones to approve', async () => {
+      const challengeStore = challenge();
+      const mockDB = createMockDB({ runResult: { success: true } });
+      const stale = await key([{ name: 'email', required: true }]);
+      const c = createMockContext({
+        method: 'POST',
+        body: {
+          challenge_id: 'consent-challenge-release',
+          approved: true,
+          release_selected: ['name'],
+          release_presentation_key: stale,
+        },
+        headers: { 'content-type': 'application/json' },
+        challengeStore,
+        db: mockDB,
+      });
+
+      const response = await consentPostHandler(c);
+
+      expect(response.status).toBe(409);
+      await expect(response.json()).resolves.toMatchObject({ error: 'document_changed' });
+      expect(mockDB.batch).not.toHaveBeenCalled();
+    });
+
+    it('approves only the required items of an app that does not ask, and records that it was not asked', async () => {
+      releaseFixture.client = {
+        client_id: 'test-client',
+        information_release_consent: { enabled: false, ask: 'once', show_values: false },
+      };
+      const challengeStore = challenge();
+      const c = createMockContext({
+        method: 'POST',
+        body: { challenge_id: 'consent-challenge-release', approved: true },
+        headers: { 'content-type': 'application/json' },
+        challengeStore,
+        db: createMockDB({ runResult: { success: true } }),
+      });
+
+      await consentPostHandler(c);
+
+      const jsonBody = c.json.mock.calls[0][0] as { redirect_url: string };
+      const confirmation = new URL(jsonBody.redirect_url, 'https://example.com').searchParams.get(
+        '_consent_confirmation_challenge'
+      );
+      expect(challengeStore._challenges.get(confirmation!)).toMatchObject({
+        metadata: { release_approval: ['@required'] },
+      });
+    });
+
+    it('approves nothing, and keeps the empty answer, when there is nothing about the user to release', async () => {
+      releaseFixture.candidates = [];
+      const challengeStore = challenge();
+      const c = createMockContext({
+        method: 'POST',
+        body: { challenge_id: 'consent-challenge-release', approved: true },
+        headers: { 'content-type': 'application/json' },
+        challengeStore,
+        db: createMockDB({ runResult: { success: true } }),
+      });
+
+      await consentPostHandler(c);
+
+      const jsonBody = c.json.mock.calls[0][0] as { redirect_url: string };
+      const confirmation = new URL(jsonBody.redirect_url, 'https://example.com').searchParams.get(
+        '_consent_confirmation_challenge'
+      );
+      expect(challengeStore._challenges.get(confirmation!)).toMatchObject({
+        metadata: { release_approval: [] },
+      });
     });
   });
 });

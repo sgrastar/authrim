@@ -8,6 +8,7 @@ import {
   ADMIN_ROLE_DEFINITIONS,
   ADMIN_ROLE_GROUPS,
   ADMIN_ROLES,
+  adminMaxGrantTier,
   isReservedAdminRoleName,
   isStandardAdminRole,
 } from '../admin-roles';
@@ -96,8 +97,6 @@ describe('standard Admin roles', () => {
       'admin:logging:platform_defaults:update',
       'admin:logging:dlq:purge',
       'admin:admin_logging:repair:run',
-      'admin:saml_providers:signing:dr_bundle:export',
-      'admin:saml_providers:signing:dr_bundle:import',
       'admin:support_ops:break_glass:request',
       'admin:support_ops:break_glass:reveal',
       'admin:dr_backup:destination:select',
@@ -129,6 +128,10 @@ describe('standard Admin roles', () => {
     expect(hasAdminPermission(support, 'admin:users:unlock')).toBe(true);
     expect(hasAdminPermission(support, 'admin:users:write')).toBe(false);
     expect(hasAdminPermission(viewer, 'admin:audit:read')).toBe(true);
+    // The groups are listed by the roles themselves, not let through by the role permissions.
+    expect(hasAdminPermission(viewer, 'admin:groups:read')).toBe(true);
+    expect(hasAdminPermission(viewer, 'admin:groups:write')).toBe(false);
+    expect(hasAdminPermission(support, 'admin:groups:read')).toBe(false);
   });
 
   it('gives the tenant admin settings writes, ReBAC, IP allow lists and full recipients', () => {
@@ -143,6 +146,8 @@ describe('standard Admin roles', () => {
       'admin:support_ops:actions:approve',
       'admin:admin_users:write',
       'admin:admin_roles:write',
+      'admin:groups:read',
+      'admin:groups:write',
     ]) {
       expect(hasAdminPermission(tenantAdmin, permission), permission).toBe(true);
     }
@@ -152,6 +157,13 @@ describe('standard Admin roles', () => {
 describe('migration 054 (ar_ roles)', () => {
   const baseline = 'migrations/admin/d1/001_0_4_0_admin_baseline.sql';
   const migration = 'migrations/admin/d1/054_admin_roles_ar_prefix.sql';
+  // Later changes to the built-in roles' permissions, in order: the TypeScript module is what the
+  // migrations add up to.
+  const later = [
+    'migrations/admin/d1/025_tenant_admin_saml_dr_bundle.sql',
+    'migrations/admin/d1/028_system_logs_permission.sql',
+    'migrations/admin/d1/030_groups_permissions.sql',
+  ];
 
   function prepared(): DatabaseSync {
     const db = new DatabaseSync(':memory:');
@@ -184,16 +196,20 @@ describe('migration 054 (ar_ roles)', () => {
         .all(userId) as { name: string; scope: string }[]
     ).map(({ name, scope }) => `${name}/${scope}`);
 
-  it('seeds exactly the definitions in the TypeScript module', () => {
-    const db = prepared();
-    db.exec(sql(migration));
-    const rows = db
+  function seeded(db: DatabaseSync) {
+    return db
       .prepare(
         `SELECT id, name, display_name, description, permissions_json, hierarchy_level, role_type, is_system
            FROM admin_roles WHERE name LIKE 'ar\\_%' ESCAPE '\\' ORDER BY hierarchy_level DESC`
       )
       .all() as Record<string, unknown>[];
-    expect(rows).toEqual(
+  }
+
+  it('seeds exactly the definitions in the TypeScript module', () => {
+    const db = prepared();
+    db.exec(sql(migration));
+    for (const path of later) db.exec(sql(path));
+    expect(seeded(db)).toEqual(
       ADMIN_ROLE_DEFINITIONS.map((role) => ({
         id: role.id,
         name: role.name,
@@ -205,6 +221,98 @@ describe('migration 054 (ar_ roles)', () => {
         is_system: 1,
       }))
     );
+  });
+
+  it('025 gives the tenant admin the SAML DR bundle permissions once and leaves the other roles alone', () => {
+    const db = prepared();
+    db.exec(sql(migration));
+    const before = seeded(db);
+    const tenantAdminBefore = before.find((row) => row.name === ADMIN_ROLES.TENANT_ADMIN)!;
+    expect(tenantAdminBefore.permissions_json).not.toContain('dr_bundle');
+
+    db.exec(sql(later[0]));
+    db.exec(sql(later[0]));
+
+    const after = seeded(db);
+    expect(after.filter((row) => row.name !== ADMIN_ROLES.TENANT_ADMIN)).toEqual(
+      before.filter((row) => row.name !== ADMIN_ROLES.TENANT_ADMIN)
+    );
+    const permissions = JSON.parse(
+      after.find((row) => row.name === ADMIN_ROLES.TENANT_ADMIN)!.permissions_json as string
+    ) as string[];
+    expect(permissions.filter((permission) => permission.includes('dr_bundle'))).toEqual([
+      'admin:saml_providers:signing:dr_bundle:export',
+      'admin:saml_providers:signing:dr_bundle:import',
+    ]);
+    // Everything the module has for the role except what the later migrations add.
+    expect(permissions).toEqual(
+      byName(ADMIN_ROLES.TENANT_ADMIN).permissions.filter(
+        (permission) =>
+          !permission.startsWith('admin:system_logs:') && !permission.startsWith('admin:groups:')
+      )
+    );
+  });
+
+  it('030 gives the roles that hold the role permissions the group ones, once, and leaves the rest alone', () => {
+    const db = prepared();
+    db.exec(sql(migration));
+    for (const path of later.slice(0, 2)) db.exec(sql(path));
+    const before = seeded(db);
+    for (const row of before) expect(row.permissions_json).not.toContain('admin:groups');
+
+    db.exec(sql(later[2]));
+    db.exec(sql(later[2]));
+
+    const after = seeded(db);
+    for (const name of [ADMIN_ROLES.SUPER_ADMIN, ADMIN_ROLES.SUPPORT]) {
+      expect(after.find((row) => row.name === name)).toEqual(
+        before.find((row) => row.name === name)
+      );
+    }
+    const permissionsOf = (rows: Record<string, unknown>[], name: string) =>
+      JSON.parse(rows.find((row) => row.name === name)!.permissions_json as string) as string[];
+    expect(permissionsOf(after, ADMIN_ROLES.TENANT_ADMIN)).toEqual([
+      ...byName(ADMIN_ROLES.TENANT_ADMIN).permissions,
+    ]);
+    expect(permissionsOf(after, ADMIN_ROLES.VIEWER)).toEqual([
+      ...byName(ADMIN_ROLES.VIEWER).permissions,
+    ]);
+    const added = (name: string) =>
+      permissionsOf(after, name).filter((p) => !permissionsOf(before, name).includes(p));
+    expect(added(ADMIN_ROLES.TENANT_ADMIN)).toEqual(['admin:groups:*']);
+    expect(added(ADMIN_ROLES.VIEWER)).toEqual(['admin:groups:read']);
+  });
+
+  it('028 gives the tenant admin, support and viewer the system log permission once and leaves the super admin alone', () => {
+    const db = prepared();
+    db.exec(sql(migration));
+    db.exec(sql(later[0]));
+    const before = seeded(db);
+    for (const row of before) expect(row.permissions_json).not.toContain('system_logs');
+
+    db.exec(sql(later[1]));
+    db.exec(sql(later[1]));
+
+    const after = seeded(db);
+    expect(after.find((row) => row.name === ADMIN_ROLES.SUPER_ADMIN)).toEqual(
+      before.find((row) => row.name === ADMIN_ROLES.SUPER_ADMIN)
+    );
+    const added = (name: string) => {
+      const was = JSON.parse(
+        before.find((row) => row.name === name)!.permissions_json as string
+      ) as string[];
+      const is = JSON.parse(
+        after.find((row) => row.name === name)!.permissions_json as string
+      ) as string[];
+      // Everything the module has except what a later migration (030) adds.
+      expect(is).toEqual(
+        byName(name).permissions.filter((permission) => !permission.startsWith('admin:groups:'))
+      );
+      return is.filter((permission) => !was.includes(permission));
+    };
+    expect(added(ADMIN_ROLES.TENANT_ADMIN)).toEqual(['admin:system_logs:*']);
+    expect(added(ADMIN_ROLES.SUPPORT)).toEqual(['admin:system_logs:read']);
+    expect(added(ADMIN_ROLES.VIEWER)).toEqual(['admin:system_logs:read']);
   });
 
   it('removes the old standard roles and keeps the other built-in ones', () => {
@@ -424,5 +532,34 @@ describe('migration 054 (ar_ roles)', () => {
     ).toEqual({
       id: 'role_ar_viewer',
     });
+  });
+});
+
+describe('tenant provisioning and deletion permissions in the built-in roles', () => {
+  it('are named by no built-in role (only the wildcard roles carry them)', () => {
+    for (const role of ADMIN_ROLE_DEFINITIONS) {
+      expect(role.permissions).not.toContain(ADMIN_PERMISSIONS.TENANT_PROVISION);
+      expect(role.permissions).not.toContain(ADMIN_PERMISSIONS.TENANT_DELETE);
+    }
+  });
+});
+
+describe('end-user role delegation tiers of the admin roles', () => {
+  it('gives each standard role an explicit tier: super admin 3, tenant admin 2, the others 1', () => {
+    expect(
+      Object.fromEntries(ADMIN_ROLE_DEFINITIONS.map((role) => [role.name, role.maxGrantTier]))
+    ).toEqual({
+      [ADMIN_ROLES.SUPER_ADMIN]: 3,
+      [ADMIN_ROLES.TENANT_ADMIN]: 2,
+      [ADMIN_ROLES.SUPPORT]: 1,
+      [ADMIN_ROLES.VIEWER]: 1,
+    });
+  });
+
+  it('takes the highest tier of the roles held, 1 for a custom role, 0 without a role', () => {
+    expect(adminMaxGrantTier([])).toBe(0);
+    expect(adminMaxGrantTier(['custom_auditor'])).toBe(1);
+    expect(adminMaxGrantTier([ADMIN_ROLES.VIEWER, ADMIN_ROLES.TENANT_ADMIN])).toBe(2);
+    expect(adminMaxGrantTier([ADMIN_ROLES.TENANT_ADMIN, ADMIN_ROLES.SUPER_ADMIN])).toBe(3);
   });
 });

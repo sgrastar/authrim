@@ -293,6 +293,68 @@ describe('RuntimeScreen signup email fields', () => {
 		expect(body).toMatch(/<input[^>]*checked[^>]*\/>\s*<span[^>]*>\s*<strong[^>]*>Name<\/strong>/);
 	});
 
+	it("draws a text in a dialog by the widget's default, unless the step's entry says otherwise", () => {
+		setLocale('en');
+		const item = (
+			statement_id: string,
+			title: string,
+			text_display: 'inline' | 'modal' | null
+		) => ({
+			statement_id,
+			slug: statement_id,
+			category: 'terms',
+			title,
+			description: '',
+			document_url: null,
+			inline_content: '<p>The text of ' + title + '</p>',
+			version: '20261113',
+			version_id: 'v-' + statement_id,
+			is_required: false,
+			content_mode: 'checkbox' as const,
+			options: [],
+			attribute_value_display: null,
+			checkbox_mode: 'optional' as const,
+			checkbox_default_checked: false,
+			text_display,
+			require_scroll: null,
+			binding_type: null,
+			binding_value: null,
+			evidence_profile: null,
+			language_fallback: null,
+			display_order: 1
+		});
+		const body = render(RuntimeScreen, {
+			props: {
+				screen: {
+					fields: [
+						{
+							field: 'consent.terms',
+							label: 'Terms',
+							block_type: 'consent_widget',
+							consent_display: 'modal'
+						}
+					]
+				},
+				consentPolicy: {
+					id: 'p',
+					display_name: '',
+					description: null,
+					language: 'en',
+					default_language: 'en',
+					items: [item('a', 'Alpha', null), item('b', 'Bravo', 'inline')]
+				}
+			}
+		}).body;
+
+		// Alpha follows the widget (a dialog: its button, and the text only in the dialog's body);
+		// Bravo's entry says in place (the statement page's frame).
+		expect(body).toContain('Open Alpha');
+		expect(body).not.toContain('Open Bravo');
+		expect(body).toContain('statement-consent-frame');
+		// The step's order is kept: nothing is hidden or reordered.
+		expect(body.indexOf('>Alpha<')).toBeLessThan(body.indexOf('>Bravo<'));
+	});
+
 	it('renders Destination Profile choices when a legacy custom screen lacks a consent widget', () => {
 		setLocale('en');
 		const body = render(RuntimeScreen, {
@@ -408,5 +470,236 @@ describe('guest login widget', () => {
 		}).body;
 		expect(body).toContain('disabled');
 		expect(body).toContain('Guest');
+	});
+});
+
+describe('RuntimeScreen answer parts', () => {
+	function renderParts(
+		fields: Array<Record<string, unknown>>,
+		fieldValues: Record<string, string | boolean> = {}
+	) {
+		setLocale('en');
+		return render(RuntimeScreen, { props: { screen: { fields }, fieldValues } }).body;
+	}
+
+	const options = [
+		{ value: 'sales', label: 'Sales' },
+		{ value: 'dev', label: 'Development' }
+	];
+
+	it('draws a select with an empty choice first and the chosen value selected', () => {
+		const body = renderParts(
+			[{ field: 'department', label: 'Department', block_type: 'select', options }],
+			{ department: 'dev' }
+		);
+		expect(body).toContain('<select');
+		expect(body).toContain('<option value=""></option>');
+		expect(body).toMatch(/<option value="dev"[^>]*selected[^>]*>Development<\/option>/u);
+	});
+
+	it('draws a radio group with its label as the legend', () => {
+		const body = renderParts(
+			[{ field: 'plan', label: 'Plan', block_type: 'radio', required: true, options }],
+			{ plan: 'sales' }
+		);
+		expect(body).toContain('<fieldset');
+		expect(body).toMatch(/<legend[^>]*>\s*Plan/u);
+		expect(body.match(/type="radio"/gu)).toHaveLength(2);
+		expect(body).toMatch(/value="sales"[^>]*checked/u);
+	});
+
+	it('draws a checkbox with its label once', () => {
+		const body = renderParts([
+			{ field: 'newsletter', label: 'Send me news', block_type: 'checkbox', required: true }
+		]);
+		expect(body).toContain('type="checkbox"');
+		expect(body.match(/Send me news/gu)).toHaveLength(1);
+	});
+
+	it('draws the legacy yes/no form as a checkbox, its label once', () => {
+		const body = renderParts(
+			[{ field: 'agree', label: 'I agree', value_type: 'boolean', placeholder: 'I agree' }],
+			{ agree: true }
+		);
+		expect(body).toMatch(/type="checkbox"[^>]*checked/u);
+		expect(body.match(/I agree/gu)).toHaveLength(1);
+	});
+
+	it('names a legacy checkbox by its label and its own words together', () => {
+		const body = renderParts([
+			{
+				field: 'newsletter',
+				block_id: 'newsletter-1',
+				label: 'Newsletter',
+				value_type: 'boolean',
+				placeholder: 'Send me product news',
+				show_label: false
+			}
+		]);
+		expect(body).toContain(
+			'aria-labelledby="runtime-field-newsletter-1-question runtime-field-newsletter-1-box"'
+		);
+		expect(body).toMatch(/id="runtime-field-newsletter-1-question"[^>]*class="[^"]*sr-only/u);
+		expect(body).toContain('id="runtime-field-newsletter-1-box">Send me product news');
+	});
+
+	it('keeps a hidden label for screen readers', () => {
+		const body = renderParts([
+			{ field: 'department', label: 'Department', block_type: 'select', options, show_label: false }
+		]);
+		expect(body).toMatch(/<span class="[^"]*sr-only[^"]*"[^>]*>\s*Department/u);
+	});
+
+	it('lays a row out in three columns', () => {
+		const body = renderParts([
+			{ field: 'row', label: 'Row', block_type: 'layout_row', layout_columns: 3 },
+			{ field: 'a', label: 'A', layout_column: 1 },
+			{ field: 'b', label: 'B', layout_column: 2 },
+			{ field: 'c', label: 'C', layout_column: 3 }
+		]);
+		expect(body).toContain('repeat(3, minmax(0, 1fr))');
+		expect(body).toContain('grid-column: 3 / span 1;');
+	});
+});
+
+describe('auth switch link part', () => {
+	const part = {
+		field: 'auth.switch_link',
+		label: "Don't have an account? Create one",
+		required: false,
+		block_type: 'auth_switch_link',
+		order: 110
+	};
+
+	it('draws the link to the other screen where the part is placed', () => {
+		const { body } = render(RuntimeScreen, {
+			props: { screen: { fields: [emailField, part] }, switchLinkHref: '/signup' }
+		});
+		expect(body).toContain('href="/signup"');
+		expect(body).toContain('auth-bottom-link--in-card');
+		// The part is the last line, after the field.
+		expect(body.indexOf('name@example.edu')).toBeLessThan(body.indexOf('href="/signup"'));
+	});
+
+	it('uses the screen language for the standard wording, in either direction', () => {
+		setLocale('ja');
+		const login = render(RuntimeScreen, {
+			props: { screen: { fields: [part] }, switchLinkHref: '/signup', authMethodMode: 'login' }
+		}).body;
+		expect(login).toContain(loadedLocales.ja.login_createAccount);
+		const signup = render(RuntimeScreen, {
+			props: {
+				screen: { fields: [{ ...part, label: 'Already have an account? Sign in' }] },
+				switchLinkHref: '/login',
+				authMethodMode: 'signup'
+			}
+		}).body;
+		expect(signup).toContain(loadedLocales.ja.register_alreadyHaveAccount);
+		setLocale('en');
+	});
+
+	it('uses the standard wording when the label is empty, and keeps a custom label', () => {
+		const empty = render(RuntimeScreen, {
+			props: { screen: { fields: [{ ...part, label: '' }] }, switchLinkHref: '/signup' }
+		}).body;
+		expect(empty).toContain("Don't have an account? Create one");
+		const custom = render(RuntimeScreen, {
+			props: {
+				screen: { fields: [{ ...part, label: 'Join us' }] },
+				switchLinkHref: '/signup'
+			}
+		}).body;
+		expect(custom).toContain('Join us');
+	});
+
+	it('draws nothing without a place to go, or when the part is hidden', () => {
+		const none = render(RuntimeScreen, { props: { screen: { fields: [emailField, part] } } }).body;
+		expect(none).not.toContain('auth-bottom-link');
+		const hidden = render(RuntimeScreen, {
+			props: {
+				screen: { fields: [emailField, { ...part, display_condition: { mode: 'hidden' } }] },
+				switchLinkHref: '/signup'
+			}
+		}).body;
+		expect(hidden).not.toContain('auth-bottom-link');
+	});
+});
+
+describe('a link part', () => {
+	const linkScreen = (
+		link: Record<string, unknown>,
+		backScreens: string[] = [],
+		options: { withNext?: boolean } = {}
+	) => {
+		setLocale('en');
+		return render(RuntimeScreen, {
+			props: {
+				screen: {
+					fields: [
+						{ field: 'note', label: 'Note', required: false, block_type: 'identity_field' },
+						{ field: 'link.back', label: 'Back', required: false, block_type: 'link', ...link }
+					]
+				},
+				authMethodMode: 'signup',
+				fieldValues: {},
+				methodAvailability: {},
+				backScreens,
+				onBack: () => {},
+				...(options.withNext === false ? {} : { onNext: () => {} }),
+				onExit: () => {}
+			}
+		}).body;
+	};
+
+	it('is drawn as a link, not as an input', () => {
+		const body = linkScreen({ href: '/help' });
+		expect(body).toMatch(
+			/<a[^>]*href="\/help"[^>]*class="runtime-screen-link__text[^"]*"[^>]*>Back<\/a>/u
+		);
+		expect(body).not.toMatch(/<input[^>]*name="link\.back"/u);
+	});
+
+	it('draws an unsafe URL as text only', () => {
+		const body = linkScreen({ href: 'javascript:alert(1)' });
+		expect(body).not.toContain('javascript:');
+		expect(body).toContain('Back');
+	});
+
+	it('goes back to the screen before only where there is one, drawn as a button when its part says so', () => {
+		const usable = linkScreen({ link_action: 'back' }, ['step_one']);
+		expect(usable).toMatch(
+			/<button[^>]*class="runtime-screen-link__text[^"]*"[^>]*>Back<\/button>/u
+		);
+		expect(usable).not.toMatch(/<button[^>]*disabled[^>]*>Back<\/button>/u);
+		expect(linkScreen({ link_action: 'back' }, [])).toMatch(
+			/<button[^>]*disabled[^>]*>Back<\/button>/u
+		);
+		expect(linkScreen({ link_action: 'back', link_style: 'button' }, ['step_one'])).toMatch(
+			/<button[^>]*class="runtime-auth-button secondary[^"]*"[^>]*>Back<\/button>/u
+		);
+		expect(linkScreen({ href: '/help', link_style: 'button' })).toMatch(
+			/<a[^>]*class="runtime-auth-button secondary[^"]*"[^>]*>Back<\/a>/u
+		);
+	});
+
+	it('submits the screen, or leaves it by an exit, as a button (never a URL)', () => {
+		expect(linkScreen({ link_action: 'next' })).toMatch(/<button[^>]*>Back<\/button>/u);
+		// No Continue on the screen (a sign-in one): the part is shown disabled.
+		expect(linkScreen({ link_action: 'next' }, [], { withNext: false })).toMatch(
+			/<button[^>]*disabled[^>]*>Back<\/button>/u
+		);
+		for (const link of [
+			{ link_action: 'skip' },
+			{ link_action: 'exit', link_exit: 'social', href: '/elsewhere' }
+		]) {
+			const body = linkScreen(link);
+			expect(body).toMatch(/<button[^>]*>Back<\/button>/u);
+			expect(body).not.toMatch(/<button[^>]*disabled[^>]*>Back<\/button>/u);
+			expect(body).not.toContain('/elsewhere');
+		}
+		// An exit without a proper name does nothing: drawn as text.
+		expect(linkScreen({ link_action: 'exit', link_exit: 'Not A Name' })).not.toMatch(
+			/<button[^>]*>Back<\/button>/u
+		);
 	});
 });

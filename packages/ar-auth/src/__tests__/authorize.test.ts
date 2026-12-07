@@ -1,3 +1,4 @@
+import type { RuntimeIdentityMappingBinding } from '@authrim/ar-lib-core/services/identity-mapping-runtime-resolver';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { Hono } from 'hono';
 import {
@@ -12,7 +13,7 @@ import { authorizeHandler } from '../authorize';
 import { createHash } from 'node:crypto';
 import {
   buildPolicyConstrainedRegionShardConfig,
-  OIDCAttributeReleaseConsentRequiredError,
+  computeIdentifier,
   OIDCIdentityMappingRuntimeError,
   openSubjectReference,
 } from '@authrim/ar-lib-core';
@@ -74,10 +75,43 @@ const mockResolveAccountDataContextFromHono = vi.hoisted(() =>
     return context;
   })
 );
+// The statements the client's sign-in Flow requires at single sign-on, and what the user has
+// answered. Unset, the Flow requires none. Which statements a Flow requires and how an answer
+// satisfies a requirement are tested in ar-lib-core.
+const ssoStatementFixture = vi.hoisted(() => ({
+  useReal: false,
+  required: [] as string[],
+  /** The statements the user has not agreed to. */
+  unsatisfied: [] as string[],
+  asked: [] as unknown[][],
+}));
 vi.mock('@authrim/ar-lib-core', async () => {
   const actual = await vi.importActual('@authrim/ar-lib-core');
   return {
     ...actual,
+    ssoConsentStatementsForTarget: vi.fn(async (...args: unknown[]) => {
+      ssoStatementFixture.asked.push(args.slice(1));
+      if (ssoStatementFixture.useReal)
+        return (actual as typeof import('@authrim/ar-lib-core')).ssoConsentStatementsForTarget(
+          ...(args as Parameters<
+            typeof import('@authrim/ar-lib-core').ssoConsentStatementsForTarget
+          >)
+        );
+      return ssoStatementFixture.required.map((statement_id) => ({ statement_id, required: true }));
+    }),
+    resolveStatementRequirements: vi.fn(
+      async (_db: unknown, _tenant: string, entries: Array<{ statement_id: string }>) =>
+        entries.map((entry, order) => ({
+          statement_id: entry.statement_id,
+          is_required: true,
+          enforcement: 'block',
+          display_order: order,
+        }))
+    ),
+    checkUserConsentSatisfaction: vi.fn(async () => ({
+      satisfied: ssoStatementFixture.unsatisfied.length === 0,
+      unsatisfied: [...ssoStatementFixture.unsatisfied],
+    })),
     getClient: mockGetClient,
     // getClientCached wraps getClient, so we need to mock it too
     getClientCached: vi
@@ -188,14 +222,10 @@ vi.mock('@authrim/ar-lib-core/services/destination-profile-consent', async () =>
   };
 });
 
-// The shared ID token release steps (identity mapping, claim release consent) run inside
-// ar-lib-core, so they are mocked at their own modules; both run the real implementation unless a
-// test replaces them for one call.
+// The shared ID token release step (identity mapping) runs inside ar-lib-core, so it is mocked at
+// its own module; it runs the real implementation unless a test replaces it for one call.
 const mockApplyOIDCIdentityMapping = vi.hoisted(() =>
   vi.fn<(input: { claims: Record<string, unknown> }) => unknown>()
-);
-const mockEnforceOIDCAttributeReleaseConsent = vi.hoisted(() =>
-  vi.fn<(input: Record<string, unknown>) => unknown>()
 );
 vi.mock('@authrim/ar-lib-core/services/oidc-identity-mapping', async () => {
   const actual = await vi.importActual<Record<string, unknown>>(
@@ -206,15 +236,16 @@ vi.mock('@authrim/ar-lib-core/services/oidc-identity-mapping', async () => {
   );
   return { ...actual, applyOIDCIdentityMapping: mockApplyOIDCIdentityMapping };
 });
-vi.mock('@authrim/ar-lib-core/services/oidc-attribute-release-consent', async () => {
-  const actual = await vi.importActual<Record<string, unknown>>(
-    '@authrim/ar-lib-core/services/oidc-attribute-release-consent'
-  );
-  mockEnforceOIDCAttributeReleaseConsent.mockImplementation(
-    actual.enforceOIDCAttributeReleaseConsent as (...args: unknown[]) => unknown
-  );
-  return { ...actual, enforceOIDCAttributeReleaseConsent: mockEnforceOIDCAttributeReleaseConsent };
-});
+
+/** The release columns of a consent row the person decided on the consent screen (nothing asked). */
+const decidedRelease = {
+  release_presented_json: '[]',
+  release_approved_json: '[]',
+  release_declined_json: '[]',
+  release_mode: 'once',
+  release_basis: 'user',
+  release_decided_at: 1_700_000_000_000,
+};
 
 /**
  * Mock KV namespace for testing
@@ -250,6 +281,11 @@ class MockKVNamespace {
  * Mock D1 Database
  */
 function createMockDB() {
+  const serviceFlow = {
+    configured: true,
+    missingKinds: new Set<string>(),
+    lookup: undefined as undefined | ((sql: string, params: unknown[]) => Promise<unknown>),
+  };
   const trustPolicies = new Map<string, Record<string, unknown>>();
   // The bridge's external providers (`upstream_providers`), answered as the query asks for them:
   // the tenant's enabled rows, in order, up to the limit. `failure` makes the read throw.
@@ -264,7 +300,37 @@ function createMockDB() {
         boundParams = params;
         return statement;
       }),
-      first: vi.fn().mockResolvedValue(null),
+      first: vi.fn(async () => {
+        if (
+          (sql.includes('FROM flow_assignments') || sql.includes('FROM flow_interactions')) &&
+          serviceFlow.lookup
+        )
+          return serviceFlow.lookup(sql, boundParams);
+        return sql.includes('FROM flow_assignments') &&
+          sql.includes('runtime_snapshot_json') &&
+          serviceFlow.configured &&
+          !serviceFlow.missingKinds.has(
+            sql.includes("a.flow_kind = 'registration'") ? 'registration' : 'login'
+          ) &&
+          sql.includes("a.target_type = 'tenant'")
+          ? {
+              runtime_snapshot_json: JSON.stringify({
+                flow_kind: sql.includes("a.flow_kind = 'registration'") ? 'registration' : 'login',
+                ui: {
+                  steps: [
+                    {
+                      component: 'authentication_method_selector',
+                      config: {
+                        authentication_profile_ref: 'default',
+                        session_profile_ref: 'default',
+                      },
+                    },
+                  ],
+                },
+              }),
+            }
+          : null;
+      }),
       all: vi.fn(async () => {
         if (sql.includes('FROM client_trust_policies')) {
           const [tenantId, targetType, targetId] = boundParams.map(String);
@@ -290,10 +356,15 @@ function createMockDB() {
 
   return {
     prepare,
-    batch: vi.fn().mockResolvedValue([]),
+    // A batch reports the rows each statement changed (the consent write and its history).
+    batch: vi.fn(async (statements: unknown[]) =>
+      statements.map(() => ({ success: true, meta: { changes: 1 } }))
+    ),
+    _serviceFlow: serviceFlow,
     _trustPolicies: trustPolicies,
     _upstreamProviders: upstreamProviders,
   } as unknown as D1Database & {
+    _serviceFlow: typeof serviceFlow;
     _trustPolicies: Map<string, Record<string, unknown>>;
     _upstreamProviders: typeof upstreamProviders;
   };
@@ -622,7 +693,57 @@ describe('Authorization Handler', () => {
     env = createMockEnv();
   });
 
+  it.each([false, true])(
+    'requires the Login UI definition even with an SSO session (%s)',
+    async (withSession) => {
+      (env.DB as ReturnType<typeof createMockDB>)._serviceFlow.configured = false;
+      if (withSession) seedSession(env);
+      const response = await app.request(
+        '/authorize?client_id=test-client&redirect_uri=https%3A%2F%2Fexample.com%2Fcallback&response_type=code&scope=openid&state=service-required',
+        {},
+        env
+      );
+      const location = response.headers.get('Location');
+      expect(location).toBeTruthy();
+      expect(new URL(location!).searchParams.get('error')).toBe('invalid_request');
+      expect(new URL(location!).searchParams.get('error_description')).toContain(
+        'service flow is not configured'
+      );
+      expect(getChallengeMap(env).size).toBe(0);
+    }
+  );
   describe('Authorization Flow - Unauthenticated User', () => {
+    it.each(['code', 'id_token'])(
+      'refuses %s authorization for a client with no callback URLs without redirecting',
+      async (responseType) => {
+        mockGetClient.mockResolvedValue({
+          client_id: 'callback-later',
+          redirect_uris: [],
+          grant_types: ['authorization_code', 'implicit'],
+          response_types: ['code', 'id_token'],
+          scope: 'openid',
+          token_endpoint_auth_method: 'none',
+        });
+        const query = new URLSearchParams({
+          response_type: responseType,
+          client_id: 'callback-later',
+          redirect_uri: 'https://app.example.test/callback',
+          scope: 'openid',
+          nonce: 'callback-later-nonce',
+        });
+        const response = await app.request(
+          `/authorize?${query.toString()}`,
+          { method: 'GET' },
+          env
+        );
+        expect(response.status).toBe(400);
+        expect(response.headers.get('Location')).toBeNull();
+        const body = await response.text();
+        expect(body).toContain('invalid_client');
+        expect(body).toContain('Client has no registered redirect URIs');
+      }
+    );
+
     it('should redirect to login page when user is not authenticated', async () => {
       const response = await app.request(
         '/authorize?response_type=code&client_id=test-client&redirect_uri=https://example.com/callback&scope=openid&state=test-state',
@@ -2127,19 +2248,117 @@ describe('Authorization Handler', () => {
       }
     );
 
+    describe('the statements the sign-in Flow requires at single sign-on', () => {
+      beforeEach(() => {
+        ssoStatementFixture.required = [];
+        ssoStatementFixture.unsatisfied = [];
+        ssoStatementFixture.asked = [];
+      });
+      afterEach(() => {
+        ssoStatementFixture.required = [];
+        ssoStatementFixture.unsatisfied = [];
+      });
+
+      async function authorizeWithSession(state: string, extra = '') {
+        env.UI_URL = 'https://login.example.com';
+        await configureClientSettings(env, { 'client.sso_enabled': true });
+        // A trusted app: the consent to the app itself is not in question here.
+        configureClientTrustPolicy(env);
+        seedSession(env);
+        return app.request(
+          `/authorize?response_type=code&client_id=test-client&redirect_uri=https://example.com/callback&scope=openid&state=${state}${extra}`,
+          {
+            method: 'GET',
+            headers: { Cookie: `authrim_session=${encodeURIComponent(TEST_SESSION_ID)}` },
+          },
+          env
+        );
+      }
+
+      it('sends a person who has not agreed to the consent screen, naming the statements', async () => {
+        ssoStatementFixture.required = ['statement_terms'];
+        ssoStatementFixture.unsatisfied = ['statement_terms'];
+
+        const response = await authorizeWithSession('sso-terms-unanswered');
+
+        expect(response.status).toBe(302);
+        const location = new URL(response.headers.get('Location')!);
+        expect(location.origin + location.pathname).toBe('https://login.example.com/consent');
+        expect(getChallengeMap(env).get(location.searchParams.get('challenge_id')!)).toMatchObject({
+          type: 'consent',
+          userId: 'test-user',
+          metadata: {
+            client_id: 'test-client',
+            consent_items_required: ['statement_terms'],
+            consent_items_enforcement: 'block',
+          },
+        });
+        // The statements are those of the client's own sign-in Flow.
+        expect(ssoStatementFixture.asked).toEqual([
+          [
+            'default',
+            { type: 'tenant', id: null, clientId: 'test-client' },
+            expect.any(Function),
+            'login',
+          ],
+        ]);
+        expect(getAuthCodeStore(env).storeCodeRpc).not.toHaveBeenCalled();
+      });
+
+      it('answers consent_required without a screen when the request cannot show one', async () => {
+        ssoStatementFixture.required = ['statement_terms'];
+        ssoStatementFixture.unsatisfied = ['statement_terms'];
+
+        const response = await authorizeWithSession('sso-terms-none', '&prompt=none');
+
+        expect(response.status).toBe(302);
+        const location = new URL(response.headers.get('Location')!);
+        expect(location.origin + location.pathname).toBe('https://example.com/callback');
+        expect(location.searchParams.get('error')).toBe('consent_required');
+        expect(location.searchParams.get('state')).toBe('sso-terms-none');
+        expect(location.searchParams.get('code')).toBeNull();
+        expect(getAuthCodeStore(env).storeCodeRpc).not.toHaveBeenCalled();
+      });
+
+      it('does not ask again a person who has agreed to every required statement', async () => {
+        ssoStatementFixture.required = ['statement_terms'];
+        ssoStatementFixture.unsatisfied = [];
+
+        const response = await authorizeWithSession('sso-terms-answered', '&prompt=none');
+
+        expect(response.status).toBe(302);
+        const location = new URL(response.headers.get('Location')!);
+        expect(location.searchParams.get('error')).not.toBe('consent_required');
+        expect(location.pathname).not.toBe('/consent');
+      });
+
+      it('asks for no statement when the Flow requires none', async () => {
+        const response = await authorizeWithSession('sso-none-required', '&prompt=none');
+
+        const location = new URL(response.headers.get('Location')!);
+        expect(location.pathname).not.toBe('/consent');
+        expect(location.searchParams.get('consent_items_required')).toBeNull();
+      });
+    });
+
     it('finds the consent the user gave in the account database', async () => {
       // The consent screen records consents with the user's account; the tenant metadata database
       // (env.DB here) has none. prompt=none must find the one already given.
       await configureClientSettings(env, { 'client.sso_enabled': true });
       seedSession(env);
-      const consentRow = { scope: 'openid', granted_at: Date.now() - 1000, expires_at: null };
+      const consentRow = {
+        scope: 'openid',
+        granted_at: Date.now() - 1000,
+        expires_at: null,
+        ...decidedRelease,
+      };
       const accountDb = createMockDB();
       const prepare = vi.mocked(accountDb.prepare);
       const basePrepare = prepare.getMockImplementation()!;
       prepare.mockImplementation((sql: string) => {
         const statement = basePrepare(sql);
         if (sql.includes('FROM oauth_client_consents')) {
-          vi.mocked(statement.first).mockResolvedValue(consentRow as never);
+          vi.mocked(statement.first).mockResolvedValue(consentRow);
           vi.mocked(statement.all).mockResolvedValue({ results: [consentRow] } as never);
         }
         return statement;
@@ -2178,6 +2397,189 @@ describe('Authorization Handler', () => {
       expect(redirectUrl.searchParams.get('code')).toBeTruthy();
     });
 
+    describe('information release consent', () => {
+      const withRelease = {
+        release_presented_json: '[]',
+        release_approved_json: '[]',
+        release_declined_json: '[]',
+        release_mode: 'once',
+        release_basis: 'user',
+        release_decided_at: 1_700_000_000_000,
+      };
+      const NO_DECISION = {
+        release_presented_json: null,
+        release_approved_json: null,
+        release_declined_json: null,
+        release_mode: null,
+        release_basis: null,
+        release_decided_at: null,
+      };
+
+      function useConsentRow(row: Record<string, unknown>) {
+        const accountDb = createMockDB();
+        const prepare = vi.mocked(accountDb.prepare);
+        const basePrepare = prepare.getMockImplementation()!;
+        prepare.mockImplementation((sql: string) => {
+          const statement = basePrepare(sql);
+          if (sql.includes('FROM oauth_client_consents')) {
+            vi.mocked(statement.first).mockResolvedValue(row);
+            vi.mocked(statement.all).mockResolvedValue({ results: [row] } as never);
+          }
+          return statement;
+        });
+        mockResolveAccountDataContextFromHono.mockImplementationOnce(async (c, userId) => {
+          const context = {
+            tenantId: 'default',
+            accountId: userId,
+            legacyUserId: userId,
+            coreDb: accountDb,
+            piiDb: accountDb,
+            coreBindingRef: 'DB_ACCOUNT',
+            piiBindingRef: 'DB_ACCOUNT',
+            coreResidencyPartition: 'default',
+            piiResidencyPartition: 'default',
+            accountRouteGeneration: 1,
+            userCacheScope: { tenantId: 'default', accountRouteGeneration: 1 },
+            piiCacheMode: 'disabled',
+          };
+          c.set('accountDataContext', context);
+          return context;
+        });
+      }
+
+      function authorizeAs(prompt: string, extraHeaders: Record<string, string> = {}, extra = '') {
+        return app.request(
+          `/authorize?response_type=code&client_id=test-client&redirect_uri=https://example.com/callback&scope=openid&state=release&nonce=n&code_challenge=${'R'.repeat(43)}&code_challenge_method=S256${prompt}${extra}`,
+          {
+            method: 'GET',
+            headers: {
+              Cookie: `authrim_session=${encodeURIComponent(TEST_SESSION_ID)}`,
+              ...extraHeaders,
+            },
+          },
+          env
+        );
+      }
+
+      beforeEach(async () => {
+        await configureClientSettings(env, { 'client.sso_enabled': true });
+        // Not trusted: the information release is the person's decision.
+        configureClientTrustPolicy(env, { trusted: false, skipAuthorizationConsent: false });
+        seedSession(env);
+      });
+
+      it('issues the code without the screen when the person decided earlier, and stores the approval in it', async () => {
+        useConsentRow({
+          scope: 'openid',
+          granted_at: Date.now() - 1000,
+          expires_at: null,
+          consent_generation: 0,
+          ...withRelease,
+        });
+
+        const response = await authorizeAs('&prompt=none');
+
+        const location = new URL(response.headers.get('Location')!);
+        expect(location.searchParams.get('error')).toBeNull();
+        expect(location.searchParams.get('code')).toBeTruthy();
+        expect(getAuthCodeStore(env).storeCodeRpc).toHaveBeenCalledWith(
+          expect.objectContaining({ releaseApproval: [] })
+        );
+      });
+
+      it('answers consent_required to prompt=none when no release decision is recorded', async () => {
+        useConsentRow({
+          scope: 'openid',
+          granted_at: Date.now() - 1000,
+          expires_at: null,
+          consent_generation: 0,
+          ...NO_DECISION,
+        });
+
+        const response = await authorizeAs('&prompt=none');
+
+        const location = new URL(response.headers.get('Location')!);
+        expect(location.searchParams.get('error')).toBe('consent_required');
+        expect(location.searchParams.get('code')).toBeNull();
+        expect(getAuthCodeStore(env).storeCodeRpc).not.toHaveBeenCalled();
+      });
+
+      it('shows the consent screen when no release decision is recorded, though the scope consent exists', async () => {
+        useConsentRow({
+          scope: 'openid',
+          granted_at: Date.now() - 1000,
+          expires_at: null,
+          consent_generation: 0,
+          ...NO_DECISION,
+        });
+
+        const response = await authorizeAs('');
+
+        expect(new URL(response.headers.get('Location')!).pathname).toBe('/consent');
+        expect(getAuthCodeStore(env).storeCodeRpc).not.toHaveBeenCalled();
+      });
+
+      it('asks again, whatever was decided, when the app asks every time', async () => {
+        await configureClientSettings(env, { 'client.sso_enabled': true });
+        mockGetClient.mockResolvedValue({
+          client_id: 'test-client',
+          redirect_uris: ['https://example.com/callback'],
+          grant_types: ['authorization_code'],
+          response_types: ['code'],
+          scope: 'openid profile email phone address',
+          token_endpoint_auth_method: 'none',
+          information_release_consent: { enabled: true, ask: 'every_time' },
+        });
+        useConsentRow({
+          scope: 'openid',
+          granted_at: Date.now() - 1000,
+          expires_at: null,
+          consent_generation: 0,
+          ...withRelease,
+        });
+
+        const response = await authorizeAs('&prompt=none');
+
+        expect(new URL(response.headers.get('Location')!).searchParams.get('error')).toBe(
+          'consent_required'
+        );
+      });
+
+      it("takes the approval from the consent confirmation, as the person's answer on the screen", async () => {
+        getChallengeMap(env).set('confirm_release', {
+          id: 'confirm_release',
+          tenantId: 'default',
+          type: 'consent',
+          userId: 'test-user',
+          challenge: 'confirm_release',
+          metadata: {
+            purpose: 'authorize_consent_confirmation',
+            consent_generation: 0,
+            sessionId: TEST_SESSION_ID,
+            browserBinding: 'consent-browser-binding',
+            release_approval: ['email', 'name'],
+          },
+        });
+
+        const response = await authorizeAs(
+          '&prompt=none',
+          {
+            Cookie:
+              `authrim_session=${encodeURIComponent(TEST_SESSION_ID)}; ` +
+              'authrim_consent_confirmation=consent-browser-binding',
+          },
+          '&_consent_confirmation_challenge=confirm_release'
+        );
+
+        const location = new URL(response.headers.get('Location')!);
+        expect(location.searchParams.get('error')).toBeNull();
+        expect(location.searchParams.get('code')).toBeTruthy();
+        expect(getAuthCodeStore(env).storeCodeRpc).toHaveBeenCalledWith(
+          expect.objectContaining({ releaseApproval: ['email', 'name'] })
+        );
+      });
+    });
+
     describe('after the user withdrew a consent for the client', () => {
       /** An account database answering the given consent and consent withdrawal rows. */
       function useAccountDatabase(rows: {
@@ -2197,7 +2599,7 @@ describe('Authorization Handler', () => {
               : undefined;
           if (sql.includes('FROM oauth_client_consent')) reads.push(sql);
           if (row) {
-            vi.mocked(statement.first).mockResolvedValue(row as never);
+            vi.mocked(statement.first).mockResolvedValue(row);
             vi.mocked(statement.all).mockResolvedValue({ results: [row] } as never);
           }
           return statement;
@@ -2244,6 +2646,7 @@ describe('Authorization Handler', () => {
             granted_at: grantedAt,
             expires_at: null,
             consent_generation: 3,
+            ...decidedRelease,
           },
           withdrawal: { generation: 3, revoked_at: grantedAt - 1000 },
         });
@@ -2316,6 +2719,7 @@ describe('Authorization Handler', () => {
           granted_at: revokedAt + 1_000,
           expires_at: null,
           consent_generation: 2,
+          ...decidedRelease,
         };
         useAccountDatabase({
           consent: reconsent,
@@ -2334,7 +2738,12 @@ describe('Authorization Handler', () => {
         // The cache now holds the consent given again.
         expect(put).toHaveBeenCalledWith(
           expect.any(String),
-          JSON.stringify(reconsent),
+          JSON.stringify({
+            scope: reconsent.scope,
+            granted_at: reconsent.granted_at,
+            expires_at: reconsent.expires_at,
+            consent_generation: reconsent.consent_generation,
+          }),
           expect.anything()
         );
       });
@@ -2573,6 +2982,22 @@ describe('Authorization Handler', () => {
             claims: expect.objectContaining({ sub: 'test-user' }),
           })
         );
+      });
+
+      it("does not match the user's raw id when this app's ID tokens carry another sub", async () => {
+        const sign = await hintSigner();
+        mockDeriveOIDCSubject.mockResolvedValueOnce('pairwise-for-test-client');
+        const redirect = await authorizeWithHint(await sign('test-user'));
+        expect(redirect.searchParams.get('error')).toBe('login_required');
+        expect(redirect.searchParams.get('code')).toBeNull();
+      });
+
+      it('treats a sub that cannot be derived as a mismatch, never the raw id', async () => {
+        const sign = await hintSigner();
+        mockDeriveOIDCSubject.mockRejectedValueOnce(new Error('pairwise sub unavailable'));
+        const redirect = await authorizeWithHint(await sign('test-user'));
+        expect(redirect.searchParams.get('error')).toBe('login_required');
+        expect(redirect.searchParams.get('code')).toBeNull();
       });
 
       it('refuses a hint this server did not issue, even with a session', async () => {
@@ -2871,6 +3296,12 @@ describe('Authorization Handler', () => {
           client?: Record<string, unknown>;
           mapping?: (input: { claims: Record<string, unknown> }) => unknown;
           waitUntil?: (work: Promise<unknown>) => void;
+          /**
+           * An app that is not trusted, whose user decided on the consent screen earlier: what
+           * they approved and declined of the information released (the approval the ID token
+           * carries is the approved names among today's candidates).
+           */
+          release?: { approved: string[]; declined: string[] };
         } = {}
       ) {
         mockGetClient.mockResolvedValue({
@@ -2883,8 +3314,57 @@ describe('Authorization Handler', () => {
           ...options.client,
         });
         await configureClientSettings(env, { 'client.sso_enabled': true });
-        configureClientTrustPolicy(env);
+        configureClientTrustPolicy(
+          env,
+          options.release ? { trusted: false, skipAuthorizationConsent: false } : {}
+        );
         seedSession(env, 'mapped-user');
+        if (options.release) {
+          const consent = {
+            scope: options.scope ?? 'openid profile',
+            granted_at: Date.now() - 1000,
+            expires_at: null,
+            consent_generation: 0,
+            release_presented_json: JSON.stringify([
+              ...options.release.approved,
+              ...options.release.declined,
+            ]),
+            release_approved_json: JSON.stringify(options.release.approved),
+            release_declined_json: JSON.stringify(options.release.declined),
+            release_mode: 'once',
+            release_basis: 'user',
+            release_decided_at: Date.now() - 1000,
+          };
+          const accountDb = createMockDB();
+          const prepare = vi.mocked(accountDb.prepare);
+          const basePrepare = prepare.getMockImplementation()!;
+          prepare.mockImplementation((sql: string) => {
+            const statement = basePrepare(sql);
+            if (sql.includes('FROM oauth_client_consents')) {
+              vi.mocked(statement.first).mockResolvedValue(consent);
+              vi.mocked(statement.all).mockResolvedValue({ results: [consent] } as never);
+            }
+            return statement;
+          });
+          mockResolveAccountDataContextFromHono.mockImplementationOnce(async (c, userId) => {
+            const context = {
+              tenantId: 'default',
+              accountId: userId,
+              legacyUserId: userId,
+              coreDb: accountDb,
+              piiDb: accountDb,
+              coreBindingRef: 'DB_ACCOUNT',
+              piiBindingRef: 'DB_ACCOUNT',
+              coreResidencyPartition: 'default',
+              piiResidencyPartition: 'default',
+              accountRouteGeneration: 1,
+              userCacheScope: { tenantId: 'default', accountRouteGeneration: 1 },
+              piiCacheMode: 'disabled',
+            };
+            c.set('accountDataContext', context);
+            return context;
+          });
+        }
         if (options.rootKey !== false) {
           (env as unknown as Record<string, unknown>).OBJECT_ENCRYPTION_ROOT_KEY = ROOT_KEY;
         }
@@ -2897,6 +3377,8 @@ describe('Authorization Handler', () => {
               kid: 'mapped-signing-key',
               privatePEM,
             }),
+            // The tenant's default identifier salt (a pairwise app's sub).
+            getOrCreateSecretRpc: vi.fn().mockResolvedValue({ active: { value: 'tenant-salt' } }),
           }),
         } as unknown as Env['KEY_MANAGER'];
         if (options.mapping) {
@@ -3032,7 +3514,9 @@ describe('Authorization Handler', () => {
         const accessToken = decodeJwt(fragment.get('access_token')!);
         expect(idToken.sub).toBe(PAIRWISE_SUB);
         expect(idToken.department).toBe('research');
-        // The access token names the user, as the token endpoint's does for a code grant.
+        // (This test stands in for the mapping of the ID token alone: the sub the access token
+        // carries is derived by the real engine, which has no mapping bound here, so it is the
+        // user's id. The cases below with a bound mapping show the access token's pairwise sub.)
         expect(accessToken.sub).toBe('mapped-user');
         expect(accessToken).not.toHaveProperty('authrim_subject_ref');
         // The ID token's grant claims: the consent generation, and the account its sub stands for.
@@ -3045,6 +3529,36 @@ describe('Authorization Handler', () => {
           )
         ).resolves.toBe('mapped-user');
       });
+
+      it.each(['id_token token', 'code id_token token'])(
+        'gives a pairwise app the same pairwise sub in the access token (%s), with the account reference',
+        async (responseType) => {
+          const fragment = await authorizeFor(responseType, {
+            client: { subject_type: 'pairwise' },
+            scope: 'openid',
+          });
+
+          const accessToken = decodeJwt(fragment.get('access_token')!);
+          const expected = await computeIdentifier({
+            algorithm: 'authrim_sha256',
+            value: 'mapped-user',
+            audience: 'example.com',
+            salt: new TextEncoder().encode('tenant-salt'),
+          });
+          expect(accessToken.sub).toBe(expected);
+          if (fragment.get('id_token')) {
+            expect(decodeJwt(fragment.get('id_token')!).sub).toBe(expected);
+          }
+          await expect(
+            openSubjectReference(
+              env as unknown as { OBJECT_ENCRYPTION_ROOT_KEY: string },
+              { tenantId: 'default', clientId: 'test-client' },
+              accessToken.authrim_subject_ref as string
+            )
+          ).resolves.toBe('mapped-user');
+          expect(JSON.stringify(accessToken)).not.toContain('mapped-user');
+        }
+      );
 
       it('hands the mapping the ID token claims, for the destination surface and granted scopes', async () => {
         await authorizeFor('id_token', { mapping: (input) => input.claims });
@@ -3151,27 +3665,30 @@ describe('Authorization Handler', () => {
         expect(fragment.get('id_token')).toBeNull();
       });
 
-      it("holds the ID token's claims to the app's claim release consent, by the user's id", async () => {
-        mockEnforceOIDCAttributeReleaseConsent.mockImplementationOnce(async () => {
-          throw new OIDCAttributeReleaseConsentRequiredError({
-            claimSetHash: 'sha256:changed',
-            reasonCodes: ['release.attribute_consent.attribute_set_changed'],
-            consentMode: 'until_attributes_change',
-            claimNames: ['department'],
-          });
+      it('records the information release approval in the ID token, the access token and the stored code', async () => {
+        const fragment = await authorizeFor('code id_token token', { mapping: pairwise });
+
+        expect(decodeJwt(fragment.get('id_token')!).authrim_release).toEqual(['*']);
+        expect(decodeJwt(fragment.get('access_token')!).authrim_release).toEqual(['*']);
+        expect(getAuthCodeStore(env).storeCodeRpc).toHaveBeenCalledWith(
+          expect.objectContaining({ releaseApproval: ['*'] })
+        );
+      });
+
+      it("carries the person's earlier approval, among today's candidates, for an app that is not trusted", async () => {
+        mappingFixture.userRow = mappedUserRow();
+        const fragment = await authorizeFor('id_token token', {
+          scope: 'openid email',
+          client: { identity_mapping: null },
+          release: { approved: ['email', 'email_verified'], declined: [] },
         });
 
-        const fragment = await authorizeFor('id_token token', { mapping: pairwise });
-
-        expect(fragment.get('error')).toBe('consent_required');
-        expect(fragment.get('id_token')).toBeNull();
-        expect(mockEnforceOIDCAttributeReleaseConsent).toHaveBeenCalledWith(
-          expect.objectContaining({
-            subjectId: 'mapped-user',
-            target: 'id_token',
-            claims: expect.objectContaining({ sub: PAIRWISE_SUB, department: 'research' }),
-          })
-        );
+        const idToken = decodeJwt(fragment.get('id_token')!);
+        expect(idToken.authrim_release).toEqual(['email', 'email_verified']);
+        expect(decodeJwt(fragment.get('access_token')!).authrim_release).toEqual([
+          'email',
+          'email_verified',
+        ]);
       });
 
       describe('with identity assurance claims', () => {
@@ -3450,6 +3967,21 @@ describe('Authorization Handler', () => {
         beforeEach(() => {
           mappingFixture.userLookups = [];
           mappingFixture.userRow = mappedUserRow();
+          const edge: RuntimeIdentityMappingBinding['edges'][number] = {
+            id: 'edge-preferred-username-to-sub',
+            sourceRef: {
+              side: 'source',
+              namespace: 'oidc.claim',
+              path: 'preferred_username',
+              catalogEntryId: 'field.oidc.preferred_username',
+            },
+            targetRef: {
+              side: 'destination',
+              namespace: 'oidc.claim',
+              path: 'sub',
+              catalogEntryId: 'field.oidc.sub',
+            },
+          };
           mappingFixture.binding = {
             id: 'binding-1',
             tenantId: 'default',
@@ -3468,21 +4000,14 @@ describe('Authorization Handler', () => {
                 field('field.oidc.sub', 'sub'),
               ],
             },
-            edges: [
+            edges: [edge],
+            graphRules: [
               {
-                id: 'edge-preferred-username-to-sub',
-                sourceRef: {
-                  side: 'source',
-                  namespace: 'oidc.claim',
-                  path: 'preferred_username',
-                  catalogEntryId: 'field.oidc.preferred_username',
-                },
-                targetRef: {
-                  side: 'destination',
-                  namespace: 'oidc.claim',
-                  path: 'sub',
-                  catalogEntryId: 'field.oidc.sub',
-                },
+                id: 'rule-preferred-username-to-sub',
+                targetRef: edge.targetRef,
+                edges: [edge],
+                transforms: [],
+                output: { edgeIndex: 0 },
               },
             ],
             transforms: [],
@@ -3546,9 +4071,9 @@ describe('Authorization Handler', () => {
             }
             expect(idToken).not.toHaveProperty('phone_number');
             expect(idToken).not.toHaveProperty('email');
-            // The user's id stays the access token's sub, and the ID token's sealed account.
+            // The access token carries the sub the mapping derives too (and the account reference).
             if (fragment.get('access_token')) {
-              expect(decodeJwt(fragment.get('access_token')!).sub).toBe('mapped-user');
+              expect(decodeJwt(fragment.get('access_token')!).sub).toBe('alice');
             }
             await expect(
               openSubjectReference(
@@ -3580,7 +4105,7 @@ describe('Authorization Handler', () => {
               edges: unknown[];
               validationRules: unknown[];
             };
-            binding.edges = [];
+            Object.assign(binding, { edges: [], graphRules: [] });
             binding.validationRules = [
               {
                 id: 'rule-username-required',
@@ -3775,7 +4300,7 @@ describe('Authorization Handler', () => {
           expect(decodeJwt(granted.get('id_token')!).email).toBe('alice@example.com');
         });
 
-        describe('before the user has agreed to release any field', () => {
+        describe('after the user approved only the fields the profile requires', () => {
           beforeEach(() => {
             mappingFixture.profileConsent = 'none';
           });
@@ -3792,11 +4317,12 @@ describe('Authorization Handler', () => {
             const fragment = await authorizeFor('id_token', {
               scope: 'openid email phone',
               client: policy,
+              release: { approved: ['email'], declined: ['phone_number'] },
             });
 
             const idToken = decodeJwt(fragment.get('id_token')!);
             expect(idToken.email).toBe('alice@example.com');
-            // An optional field waits for the user's selection (the consent step stores it).
+            // An optional field the person declined is not released.
             expect(idToken).not.toHaveProperty('phone_number');
           });
         });
@@ -3814,7 +4340,33 @@ describe('Authorization Handler', () => {
           });
 
           it('is held to the Mapping Set the tenant names as its default, so its ID token loses the scope claims the profile makes optional', async () => {
-            const fragment = await authorizeFor('id_token', { scope: allScopes, client: policy });
+            const fragment = await authorizeFor('id_token', {
+              scope: allScopes,
+              client: policy,
+              release: {
+                approved: [],
+                declined: [
+                  'name',
+                  'given_name',
+                  'family_name',
+                  'middle_name',
+                  'nickname',
+                  'preferred_username',
+                  'profile',
+                  'picture',
+                  'website',
+                  'gender',
+                  'birthdate',
+                  'zoneinfo',
+                  'locale',
+                  'updated_at',
+                  'email',
+                  'email_verified',
+                  'phone_number',
+                  'phone_number_verified',
+                ],
+              },
+            });
 
             const idToken = decodeJwt(fragment.get('id_token')!);
             expect(idToken.sub).toBe('mapped-user');
@@ -3929,6 +4481,7 @@ describe('Authorization Handler', () => {
           const types = responseType.split(' ');
           const idToken = decodeJwt(fragment.get('id_token')!);
           expect(idToken.sub).toBe('mapped-user');
+          expect(idToken.authrim_release).toEqual(['*']);
           expect(Object.keys(idToken).sort()).toEqual(
             [
               'iss',
@@ -3937,8 +4490,11 @@ describe('Authorization Handler', () => {
               'iat',
               'exp',
               'auth_time',
+              'token_use',
               'nonce',
               'authrim_consent_generation',
+              // What the grant was approved to release (a trusted app: everything).
+              'authrim_release',
               // The mark that the sub is the user's id (no mapping chose another).
               'authrim_subject_account',
               'sid',
@@ -3947,7 +4503,9 @@ describe('Authorization Handler', () => {
             ].sort()
           );
           if (types.includes('token')) {
-            expect(decodeJwt(fragment.get('access_token')!).sub).toBe('mapped-user');
+            const accessToken = decodeJwt(fragment.get('access_token')!);
+            expect(accessToken.sub).toBe('mapped-user');
+            expect(accessToken.authrim_release).toEqual(['*']);
           }
         }
       );
@@ -5389,6 +5947,197 @@ describe('Authorization Handler', () => {
       };
     }
 
+    it('requires each explicitly assigned Login UI Flow, never an RP fallback, through migrated SQL', async () => {
+      await enablePromptCreate();
+      const db = migrate('core') as SqliteDatabase & { close(): void };
+      const adapter = adapterOver(db);
+      (env.DB as ReturnType<typeof createMockDB>)._serviceFlow.lookup = (sql, params) =>
+        adapter.queryOne(sql, params);
+      const call = (signup: boolean) =>
+        app.request(base + (signup ? '&prompt=create' : ''), {}, env);
+      try {
+        const assignments = await adapter.query<{ flow_kind: string; flow_id: string }>(
+          "SELECT flow_kind,flow_id FROM flow_assignments WHERE tenant_id='default' AND target_type='tenant'"
+        );
+        await adapter.execute(
+          `INSERT INTO flow_assignments (id,tenant_id,target_type,target_id,flow_kind,flow_id,enabled,created_at,updated_at)
+           SELECT 'rp-' || flow_kind,tenant_id,'oidc_client','test-client',flow_kind,flow_id,1,1,1
+           FROM flow_assignments WHERE tenant_id='default' AND target_type='tenant'`
+        );
+        await adapter.execute("DELETE FROM flow_assignments WHERE target_type='tenant'");
+        expect(destination(await call(true)).searchParams.get('error')).toBe('invalid_request');
+        for (const kind of ['registration', 'login']) {
+          await adapter.execute("DELETE FROM flow_assignments WHERE target_type='tenant'");
+          const written = await adapter.execute(
+            `INSERT INTO flow_assignments (id,tenant_id,target_type,target_id,flow_kind,flow_id,enabled,created_at,updated_at)
+             VALUES (?, 'default', 'tenant', NULL, ?, ?, 1, 1, 1)`,
+            ['hosted-' + kind, kind, assignments.find((row) => row.flow_kind === kind)?.flow_id]
+          );
+          expect(written.rowsAffected).toBe(1);
+          const own = destination(await call(kind === 'registration'));
+          expect(own.pathname).toBe(kind === 'registration' ? '/signup' : '/login');
+          const other = destination(await call(kind !== 'registration'));
+          expect(other.origin + other.pathname).toBe('https://example.com/callback');
+          expect(other.searchParams.get('error')).toBe('invalid_request');
+        }
+      } finally {
+        db.close();
+      }
+    });
+
+    it.each([
+      { prompt: 'create', old: false, loginConsent: false },
+      { prompt: undefined, old: false, loginConsent: false },
+      { prompt: undefined, old: true, loginConsent: true },
+      { prompt: undefined, old: false, loginConsent: false, viaConsent: true },
+    ])(
+      'uses consent from this request rather than an old registration: %j',
+      async ({ prompt, old, loginConsent, viaConsent }) => {
+        await enablePromptCreate();
+        await configureClientSettings(env, { 'client.sso_enabled': true });
+        configureClientTrustPolicy(env);
+        seedSession(env);
+        const raw = migrate('core') as SqliteDatabase & { close(): void };
+        const db = adapterOver(raw);
+        try {
+          (env.DB as ReturnType<typeof createMockDB>)._serviceFlow.lookup = (sql, params) =>
+            db.queryOne(sql, params);
+          const core = await import('@authrim/ar-lib-core');
+          const compiler = new URL('../../../ar-management/src/admin-flows.ts', import.meta.url)
+            .pathname;
+          const { buildRuntimeFromEditor } = (await import(compiler)) as {
+            buildRuntimeFromEditor: (
+              id: string,
+              kind: string,
+              editor: import('@authrim/ar-lib-core').FlowEditorState
+            ) => import('@authrim/ar-lib-core').FlowRuntimeContract;
+          };
+          const source = await db.queryOne<{ flow_id: string; version: string }>(
+            `SELECT a.flow_id,f.published_version_id AS version FROM flow_assignments a JOIN flows f ON f.id=a.flow_id WHERE a.target_type='tenant' AND a.flow_kind='login'`
+          );
+          const editor = core.buildLoginFlowEditor({
+            ...core.defaultLoginFlowSpec(),
+            consents: [{ statements: [{ statement_id: 'login-only-terms', required: true }] }],
+          });
+          const runtime = buildRuntimeFromEditor(source!.flow_id, 'login', editor);
+          await db.execute(
+            'UPDATE flow_versions SET runtime_snapshot_json=?,editor_snapshot_json=? WHERE id=?',
+            [JSON.stringify(runtime), JSON.stringify(editor), source!.version]
+          );
+          const registration = await db.queryOne<{ flow_id: string; version: string }>(
+            `SELECT a.flow_id,f.published_version_id AS version FROM flow_assignments a JOIN flows f ON f.id=a.flow_id
+           WHERE a.target_type='tenant' AND a.flow_kind='registration'`
+          );
+          if (!registration) throw new Error('Missing registration fixture');
+          await db.execute(
+            `INSERT INTO flow_interactions (id,tenant_id,flow_id,flow_version_id,client_id,user_id,state,contract_hash,signature,expires_at,created_at,updated_at,context_json)
+          VALUES ('completed-registration','default',?,?,'test-client','test-user','completed','hash','sig',?,1,1,?)`,
+            [
+              registration.flow_id,
+              registration.version,
+              Math.floor(Date.now() / 1000) + 600,
+              JSON.stringify({
+                target_type: 'tenant',
+                authorization_challenge_id: old ? 'older-request' : 'current-request',
+              }),
+            ]
+          );
+          const session = getSessionMap(env).get(TEST_SESSION_ID) as {
+            data: Record<string, unknown>;
+          };
+          session.data.runtime_interaction_id = 'completed-registration';
+          if (viaConsent)
+            await db.execute(
+              "DELETE FROM flow_assignments WHERE target_type='tenant' AND flow_kind='login'"
+            );
+          ssoStatementFixture.useReal = true;
+          let seen: string[] = [];
+          vi.mocked(core.checkUserConsentSatisfaction).mockImplementation(
+            async (...args: unknown[]) => {
+              seen = (args[3] as Array<{ statement_id: string }>).map((x) => x.statement_id);
+              return {
+                satisfied: !seen.includes('login-only-terms'),
+                unsatisfied: seen.filter((x) => x === 'login-only-terms'),
+              };
+            }
+          );
+          getChallengeMap(env).set('review-confirmation', {
+            id: 'review-confirmation',
+            tenantId: 'default',
+            type: 'reauth',
+            userId: 'test-user',
+            challenge: 'review-confirmation',
+            metadata: {
+              purpose: 'authorize_confirmation',
+              source_challenge_id: 'current-request',
+              authTime: Math.floor(Date.now() / 1000),
+              sessionUserId: 'test-user',
+              sessionId: TEST_SESSION_ID,
+              browserBinding: 'review-browser',
+              authorization_request: {
+                source: 'frontchannel',
+                authorization_server: 'default',
+                integrity_protected: false,
+                response_type: 'code',
+                client_id: 'test-client',
+                redirect_uri: 'https://example.com/callback',
+                scope: 'openid',
+                state: 'review-registration',
+                ...(prompt ? { prompt } : {}),
+              },
+            },
+          });
+          if (viaConsent) {
+            const confirmation = getChallengeMap(env).get('review-confirmation') as {
+              type: string;
+              metadata: Record<string, unknown>;
+            };
+            confirmation.type = 'consent';
+            confirmation.metadata.purpose = 'authorize_consent_confirmation';
+            confirmation.metadata.confirmed_reauth = { auth_time: Math.floor(Date.now() / 1000) };
+            confirmation.metadata.consent_generation = 0;
+            confirmation.metadata.release_approval = [];
+          }
+          const response = await app.request(
+            `/authorize?${viaConsent ? '_consent_confirmation_challenge' : '_confirmation_challenge'}=review-confirmation`,
+            {
+              headers: {
+                Cookie: `authrim_session=${encodeURIComponent(TEST_SESSION_ID)}; ${viaConsent ? 'authrim_consent_confirmation' : 'authrim_authorize_confirmation'}=review-browser`,
+              },
+            },
+            env
+          );
+          expect(response.status).toBe(302);
+          expect(new URL(response.headers.get('Location')!).searchParams.get('error')).toBeNull();
+          expect(seen.includes('login-only-terms')).toBe(loginConsent);
+        } finally {
+          ssoStatementFixture.useReal = false;
+          raw.close();
+        }
+      }
+    );
+
+    it('uses the Login UI registration definition independently of its login definition', async () => {
+      await enablePromptCreate();
+      (
+        env.DB as unknown as { _serviceFlow: { missingKinds: Set<string> } }
+      )._serviceFlow.missingKinds.add('login');
+      const url = destination(await app.request(`${base}&prompt=create`, {}, env));
+      expect(url.pathname).toBe('/signup');
+      expect(challengeOf(url).metadata.prompt).toBe('create');
+    });
+    it('does not substitute another definition for missing Login UI registration', async () => {
+      await enablePromptCreate();
+      (
+        env.DB as unknown as { _serviceFlow: { missingKinds: Set<string> } }
+      )._serviceFlow.missingKinds.add('registration');
+      const url = destination(await app.request(`${base}&prompt=create`, {}, env));
+      expect(url.origin + url.pathname).toBe('https://example.com/callback');
+      expect(url.searchParams.get('error')).toBe('invalid_request');
+      expect(url.searchParams.get('error_description')).toContain('service flow is not configured');
+      expect(getChallengeMap(env).size).toBe(0);
+    });
+
     it('sends the user to the sign-up page with the login challenge when enabled', async () => {
       await enablePromptCreate();
 
@@ -5446,7 +6195,7 @@ describe('Authorization Handler', () => {
       );
     });
 
-    it('goes to the sign-in page when the tenant offers no sign-up method', async () => {
+    it('keeps the RP registration entry when the tenant offers no sign-up method', async () => {
       await enablePromptCreate();
       await configureAuthenticationMethods({
         'authentication-methods.passkey.signup_enabled': false,
@@ -5455,10 +6204,10 @@ describe('Authorization Handler', () => {
 
       const url = destination(await app.request(`${base}&prompt=create`, {}, env));
 
-      expect(url.pathname).toBe('/login');
+      expect(url.pathname).toBe('/signup');
     });
 
-    it('goes to the sign-in page when the sign-up settings cannot be read', async () => {
+    it('keeps the RP registration entry when the sign-up settings cannot be read', async () => {
       await enablePromptCreate();
       await (env.SETTINGS as unknown as MockKVNamespace).put(
         'settings:tenant:default:authentication-methods',
@@ -5466,7 +6215,7 @@ describe('Authorization Handler', () => {
       );
 
       expect(destination(await app.request(`${base}&prompt=create`, {}, env)).pathname).toBe(
-        '/login'
+        '/signup'
       );
     });
 
@@ -5494,7 +6243,7 @@ describe('Authorization Handler', () => {
       );
     });
 
-    describe('through an external identity provider', () => {
+    describe('RP entry is independent of tenant provider availability', () => {
       const noOwnMethods = {
         'authentication-methods.passkey.signup_enabled': false,
         'authentication-methods.email_otp.signup_enabled': false,
@@ -5539,12 +6288,12 @@ describe('Authorization Handler', () => {
         expect(await outcome()).toBe('/signup');
       });
 
-      it('ignores prompt=create for a provider that can only link an existing account', async () => {
+      it('keeps the RP registration entry for a provider that can only link an existing account', async () => {
         await enablePromptCreate();
         await configureAuthenticationMethods(noOwnMethods);
         addProvider({ jit_provisioning: 0 });
 
-        expect(await outcome()).toBe('/login');
+        expect(await outcome()).toBe('/signup');
       });
 
       it('counts a provider that creates accounts even next to one that only links', async () => {
@@ -5556,20 +6305,20 @@ describe('Authorization Handler', () => {
         expect(await outcome()).toBe('/signup');
       });
 
-      it('ignores prompt=create when there is no provider', async () => {
+      it('keeps the RP registration entry when there is no provider', async () => {
         await enablePromptCreate();
         await configureAuthenticationMethods(noOwnMethods);
 
-        expect(await outcome()).toBe('/login');
+        expect(await outcome()).toBe('/signup');
       });
 
-      it("ignores prompt=create for a disabled provider, and for another tenant's", async () => {
+      it("keeps the RP registration entry for a disabled provider, and for another tenant's", async () => {
         await enablePromptCreate();
         await configureAuthenticationMethods(noOwnMethods);
         addProvider({ enabled: 0 });
         addProvider({ id: 'other', tenant_id: 'another-tenant' });
 
-        expect(await outcome()).toBe('/login');
+        expect(await outcome()).toBe('/signup');
       });
 
       it.each([
@@ -5593,7 +6342,7 @@ describe('Authorization Handler', () => {
             },
           ],
         ],
-      ])('ignores prompt=create when %s', async (_label, usage) => {
+      ])('keeps the RP registration entry when %s', async (_label, usage) => {
         await enablePromptCreate();
         await configureAuthenticationMethods({
           ...noOwnMethods,
@@ -5601,7 +6350,7 @@ describe('Authorization Handler', () => {
         });
         addProvider();
 
-        expect(await outcome()).toBe('/login');
+        expect(await outcome()).toBe('/signup');
       });
 
       it('goes to the sign-up page when the saved usage leaves sign-up on', async () => {
@@ -5617,23 +6366,23 @@ describe('Authorization Handler', () => {
         expect(await outcome()).toBe('/signup');
       });
 
-      it('ignores prompt=create when the tenant has turned JIT provisioning off', async () => {
+      it('keeps the RP registration entry when the tenant has turned JIT provisioning off', async () => {
         await enablePromptCreate();
         await configureAuthenticationMethods(noOwnMethods);
         await configureExternalIdp({ 'external_idp.jit_provisioning_enabled': false });
         addProvider();
 
-        expect(await outcome()).toBe('/login');
+        expect(await outcome()).toBe('/signup');
       });
 
       // The tenant's settings are read through the isolate's 60 s cache: one value per test.
       it.each([
         ['names the provider', 'prov-1', '/signup'],
         ['is empty (every provider)', '', '/signup'],
-        ['names only other providers', 'someone-else, x', '/login'],
-        ['names no provider', '-', '/login'],
+        ['names only other providers', 'someone-else, x', '/signup'],
+        ['names no provider', '-', '/signup'],
       ])(
-        "follows the tenant's list of providers allowed to create accounts: %s",
+        'keeps the RP registration entry regardless of the tenant provider list: %s',
         async (_label, allowed, expected) => {
           await enablePromptCreate();
           await configureAuthenticationMethods(noOwnMethods);
@@ -5653,7 +6402,7 @@ describe('Authorization Handler', () => {
         expect(await outcome()).toBe('/signup');
       });
 
-      it('ignores prompt=create when a provider has contradicting saved sign-up entries', async () => {
+      it('keeps the RP registration entry when a provider has contradicting saved sign-up entries', async () => {
         await enablePromptCreate();
         await configureAuthenticationMethods({
           ...noOwnMethods,
@@ -5664,25 +6413,25 @@ describe('Authorization Handler', () => {
         });
         addProvider();
 
-        expect(await outcome()).toBe('/login');
+        expect(await outcome()).toBe('/signup');
       });
 
-      it('ignores prompt=create when any JIT setting has the wrong type, as the bridge does', async () => {
+      it('keeps the RP registration entry when any JIT setting has the wrong type, as the bridge does', async () => {
         await enablePromptCreate();
         await configureAuthenticationMethods(noOwnMethods);
         await configureExternalIdp({ 'external_idp.jit_require_verified_email': 'maybe' });
         addProvider();
 
-        expect(await outcome()).toBe('/login');
+        expect(await outcome()).toBe('/signup');
       });
 
-      it('ignores prompt=create when the provider list cannot be read', async () => {
+      it('keeps the RP registration entry when the provider list cannot be read', async () => {
         await enablePromptCreate();
         await configureAuthenticationMethods(noOwnMethods);
         addProvider();
         upstream()._upstreamProviders.failure = true;
 
-        expect(await outcome()).toBe('/login');
+        expect(await outcome()).toBe('/signup');
       });
 
       it.each([
@@ -5701,13 +6450,13 @@ describe('Authorization Handler', () => {
               ],
             }),
         ],
-      ])('ignores prompt=create when %s', async (_label, damage) => {
+      ])('keeps the RP registration entry when %s', async (_label, damage) => {
         await enablePromptCreate();
         await configureAuthenticationMethods(noOwnMethods);
         addProvider();
         await damage();
 
-        expect(await outcome()).toBe('/login');
+        expect(await outcome()).toBe('/signup');
       });
 
       it("leaves the tenant's own methods as they were, and does not read providers for them", async () => {

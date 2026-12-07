@@ -1,4 +1,11 @@
 /**
+ * LEGACY FLOW ENGINE — scheduled for removal in a separate change.
+ * This is NOT the published Flow edited by the current Admin Console.
+ * Admin Console: /api/admin/flows -> flow_versions + flow_assignments.
+ * New SDK / Login UI runtime: /api/v1/login/interactions/* (../login-runtime-flow.ts).
+ * Do not connect new SDK integrations to /api/flow/* or this registry's built-in graphs.
+ */
+/**
  * Flow Engine - exports
  *
  * Track C: Flow Engine / UIContract unified entry point

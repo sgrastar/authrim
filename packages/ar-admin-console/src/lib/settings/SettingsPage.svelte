@@ -1,34 +1,41 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
-	import type { CategoryName } from '@authrim/ar-lib-core/types/settings/catalog';
-	import { settingsLevel, widest, type AccessLevel, type AdminAccess } from '$lib/access/access';
-	import { adminAccess } from '$lib/access/admin-access.svelte';
-	import { ApiError, ConflictError, RejectedError } from '$lib/api/api-error';
+	import { settingsLevel, widest, type AccessLevel, type AdminAccess } from '#lib/access/access.js';
+	import { adminAccess } from '#lib/access/admin-access.svelte.js';
+	import { ApiError, ConflictError, RejectedError } from '#lib/api/api-error.js';
 	import {
 		targetKey,
 		type SettingsClient,
 		type SettingsPatchResult,
 		type SettingsTarget
-	} from '$lib/api/settings';
-	import { t } from '$lib/i18n/i18n.svelte';
-	import Callout from '$lib/ui/patterns/Callout.svelte';
+	} from '#lib/api/settings.js';
+	import { t } from '#lib/i18n/i18n.svelte.js';
+	import Callout from '#lib/ui/patterns/Callout.svelte';
 	import { sectionNotices } from './setting-notices';
-	import Card from '$lib/ui/patterns/Card.svelte';
-	import DetailItem from '$lib/ui/patterns/DetailItem.svelte';
-	import DetailList from '$lib/ui/patterns/DetailList.svelte';
-	import Disclosure from '$lib/ui/patterns/Disclosure.svelte';
-	import EmptyState from '$lib/ui/patterns/EmptyState.svelte';
-	import LoadingState from '$lib/ui/patterns/LoadingState.svelte';
-	import PageHeader from '$lib/ui/patterns/PageHeader.svelte';
-	import Badge from '$lib/ui/primitives/Badge.svelte';
-	import Button from '$lib/ui/primitives/Button.svelte';
-	import OnOff from '$lib/ui/primitives/OnOff.svelte';
-	import { copyValue, Draft } from '$lib/ui/save/draft.svelte';
-	import { SaveStopped } from '$lib/ui/save/save-scope';
-	import SaveScope from '$lib/ui/save/SaveScope.svelte';
-	import Page from '$lib/ui/templates/Page.svelte';
+	import Card from '#lib/ui/patterns/Card.svelte';
+	import DetailItem from '#lib/ui/patterns/DetailItem.svelte';
+	import DetailList from '#lib/ui/patterns/DetailList.svelte';
+	import Disclosure from '#lib/ui/patterns/Disclosure.svelte';
+	import EmptyState from '#lib/ui/patterns/EmptyState.svelte';
+	import LoadingState from '#lib/ui/patterns/LoadingState.svelte';
+	import PageHeader from '#lib/ui/patterns/PageHeader.svelte';
+	import Badge from '#lib/ui/primitives/Badge.svelte';
+	import Button from '#lib/ui/primitives/Button.svelte';
+	import OnOff from '#lib/ui/primitives/OnOff.svelte';
+	import { copyValue, Draft } from '#lib/ui/save/draft.svelte.js';
+	import { SaveStopped } from '#lib/ui/save/save-scope.js';
+	import SaveScope from '#lib/ui/save/SaveScope.svelte';
+	import Page from '#lib/ui/templates/Page.svelte';
 	import ConflictDialog, { type ConflictChoice } from './ConflictDialog.svelte';
-	import { categoriesOf, categoryOf, type PlacedSetting, type SettingsPageDef } from './placement';
+	import {
+		partIdOf,
+		partOfKey,
+		partsOf,
+		type PlacedSetting,
+		type SettingsPageDef,
+		type SettingsPart,
+		type SettingsSection
+	} from './placement';
 	import SettingField from './SettingField.svelte';
 	import { formatSetting } from './setting-format';
 	import { settingText } from './setting-text';
@@ -37,6 +44,7 @@
 		changes,
 		fallbackOf,
 		fieldOf,
+		keyOf,
 		metaOf,
 		readBadge,
 		sectionView,
@@ -54,6 +62,8 @@
 	 * - which value applies (set here / the deployment's / Authrim's default) and going back;
 	 * - saving per category with the version read, refused values shown on their field, and
 	 *   someone else having saved first (ConflictDialog: the admin chooses).
+	 * A `level: 'platform'` section is read and saved at the platform scope, whatever `target`
+	 * is, and is left out for admins who may not see platform settings.
 	 */
 	interface Props {
 		page: SettingsPageDef;
@@ -61,27 +71,46 @@
 		target: SettingsTarget;
 		/** Who is looking; the signed-in admin unless given (Storybook). */
 		access?: AdminAccess;
+		/**
+		 * Draw the page frame and its header (default). Off, only the settings are drawn: for a
+		 * page that shows them as one of its tabs and has its own header.
+		 */
+		framed?: boolean;
+		/** A containing operation is pending; also blocks keyboard-triggered saves. */
+		disabled?: boolean;
+		/** A containing page with other unsaved work of its own owns the one leave guard (default on). */
+		guardNavigation?: boolean;
+		/** Whether there are unsaved changes, and whether a save is running (for a page around it). */
+		onstate?: (state: { dirty: boolean; saving: boolean }) => void;
 	}
 
-	let { page, client, target, access }: Props = $props();
+	let {
+		page,
+		client,
+		target,
+		access,
+		framed = true,
+		disabled = false,
+		guardNavigation = true,
+		onstate
+	}: Props = $props();
 
 	const who = $derived(access ?? adminAccess.current);
-	const categories = $derived(categoriesOf(page));
+	const parts = $derived(partsOf(page));
+	const partTarget = (part: SettingsPart): SettingsTarget =>
+		part.platform ? { level: 'platform' } : target;
 	const allowed = $derived(
 		Object.fromEntries(
-			categories.map((category) => [category, settingsLevel(who, category, target.level)])
-		) as Record<CategoryName, AccessLevel>
+			parts.map((part) => [part.id, settingsLevel(who, part.category, partTarget(part).level)])
+		) as Record<string, AccessLevel>
 	);
 
-	/** Categories the API refused although the rules above allowed them (a custom role…). */
-	let refused = $state<CategoryName[]>([]);
+	/** Parts the API refused although the rules above allowed them (a custom role…). */
+	let refused = $state<string[]>([]);
 	const levels = $derived(
 		Object.fromEntries(
-			categories.map((category) => [
-				category,
-				refused.includes(category) ? 'none' : allowed[category]
-			])
-		) as Record<CategoryName, AccessLevel>
+			parts.map((part) => [part.id, refused.includes(part.id) ? 'none' : allowed[part.id]])
+		) as Record<string, AccessLevel>
 	);
 	const pageLevel = $derived(widest(Object.values(levels)));
 
@@ -96,16 +125,16 @@
 	);
 
 	async function fetchAll(): Promise<Loaded> {
-		const readable = categories.filter((category) => allowed[category] !== 'none');
+		const readable = parts.filter((part) => allowed[part.id] !== 'none');
 		const results = await Promise.allSettled(
-			readable.map((category) => client.get(target, category))
+			readable.map((part) => client.get(partTarget(part), part.category))
 		);
 		const next: Loaded = {};
-		const denied: CategoryName[] = [];
+		const denied: string[] = [];
 		results.forEach((result, i) => {
-			if (result.status === 'fulfilled') next[readable[i]] = result.value;
+			if (result.status === 'fulfilled') next[readable[i].id] = result.value;
 			else if (result.reason instanceof ApiError && result.reason.forbidden)
-				denied.push(readable[i]);
+				denied.push(readable[i].id);
 			else throw result.reason;
 		});
 		refused = denied;
@@ -143,15 +172,16 @@
 		return [...Object.keys(request.set ?? {}), ...(request.clear ?? [])].map(fieldOf);
 	}
 
-	function only(values: Values, category: CategoryName): Values {
+	function only(values: Values, part: string): Values {
 		return Object.fromEntries(
-			Object.entries(values).filter(
-				([field]) => categoryOf(field.replaceAll(':', '.')) === category
-			)
+			Object.entries(values).filter(([field]) => partOfKey(page, keyOf(field)) === part)
 		);
 	}
 
+	const partById = (id: string): SettingsPart => parts.find((part) => part.id === id)!;
+
 	async function save(screen: Values): Promise<void> {
+		if (disabled) throw new SaveStopped();
 		if (!draft) return;
 		refusals = {};
 		const plan = changes(page, draft.saved, screen);
@@ -166,8 +196,13 @@
 				hold(fieldOf(key));
 			}
 		};
-		const patch = (category: CategoryName, version: string): Promise<SettingsPatchResult> =>
-			client.patch(target, category, { ifMatch: version, ...plan.get(category) });
+		const patch = (id: string, version: string): Promise<SettingsPatchResult> => {
+			const part = partById(id);
+			return client.patch(partTarget(part), part.category, {
+				ifMatch: version,
+				...plan.get(id)
+			});
+		};
 
 		let stopped = false;
 		let failure: unknown = null;
@@ -182,7 +217,8 @@
 				if (error instanceof RejectedError) {
 					refuse(error.rejected);
 				} else if (error instanceof ConflictError) {
-					const latest = await client.get(target, category);
+					const part = partById(category);
+					const latest = await client.get(partTarget(part), part.category);
 					const theirs = changedBetween(
 						only(draft.saved, category),
 						valuesFrom(page, { [category]: latest })
@@ -226,9 +262,7 @@
 	}
 </script>
 
-<Page>
-	<PageHeader title={t(page.title)} description={t(page.description)} />
-
+{#snippet settings()}
 	{#if status === 'loading'}
 		<LoadingState label={t('common.loading')} />
 	{:else if status === 'forbidden'}
@@ -245,7 +279,7 @@
 				>{t('settings.readOnly.body')}</Callout
 			>
 		{/if}
-		<SaveScope {draft} onsave={save}>
+		<SaveScope {draft} onsave={save} {guardNavigation} {onstate}>
 			<div class="settings">
 				{#each page.sections as section (section.id)}
 					{@const view = sectionView(section, draft!.value, levels, draft!.saved)}
@@ -265,7 +299,7 @@
 								</div>
 							{/if}
 							<div class="settings__fields">
-								{@render rows(view.primary)}
+								{@render rows(section, view.primary)}
 								{#if view.advanced.length > 0}
 									<div class="settings__more">
 										<Disclosure
@@ -278,7 +312,7 @@
 													<Badge>{t('settings.setHere', { n: view.setHere })}</Badge>
 												{/if}
 											{/snippet}
-											{@render rows(view.advanced)}
+											{@render rows(section, view.advanced)}
 										</Disclosure>
 									</div>
 								{/if}
@@ -294,36 +328,47 @@
 			onchoose={(choice) => conflict?.resolve(choice)}
 		/>
 	{/if}
-</Page>
+{/snippet}
+
+{#if framed}
+	<Page>
+		<PageHeader title={t(page.title)} description={t(page.description)} />
+		{@render settings()}
+	</Page>
+{:else}
+	{@render settings()}
+{/if}
 
 <!-- A section's settings as table rows: a ruled list when the admin may only look, form rows
      (FieldRow, inside SettingField) when they may change them. -->
-{#snippet rows(settings: PlacedSetting[])}
+{#snippet rows(section: SettingsSection, settings: PlacedSetting[])}
 	{#if pageLevel === 'view'}
 		<DetailList ruled>
 			{#each settings as setting (setting.key)}
-				{@render one(setting)}
+				{@render one(section, setting)}
 			{/each}
 		</DetailList>
 	{:else}
 		<div class="settings__rows">
 			{#each settings as setting (setting.key)}
-				{@render one(setting)}
+				{@render one(section, setting)}
 			{/each}
 		</div>
 	{/if}
 {/snippet}
 
-{#snippet one(setting: PlacedSetting)}
+{#snippet one(section: SettingsSection, setting: PlacedSetting)}
 	{@const meta = metaOf(setting.key)!}
 	{@const field = fieldOf(setting.key)}
-	{#if levels[categoryOf(setting.key)] === 'edit'}
+	{@const part = partById(partIdOf(section, setting.key))}
+	{#if levels[part.id] === 'edit'}
 		<SettingField
 			key={setting.key}
 			{meta}
 			bind:entry={draft!.value[field]}
-			fallback={fallbackOf(setting.key, loaded)}
-			level={target.level}
+			peek={(other) => draft!.value[fieldOf(other)]?.v}
+			fallback={fallbackOf(setting.key, loaded, part.id)}
+			level={partTarget(part).level}
 			decimal={setting.decimal}
 			error={refusals[setting.key]
 				? t('settings.rejected', { reason: refusals[setting.key] })

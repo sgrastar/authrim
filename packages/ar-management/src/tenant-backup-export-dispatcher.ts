@@ -1,4 +1,17 @@
 import type { Env } from '@authrim/ar-lib-core';
+import { resolvePlatformSettingsWithSources } from '@authrim/ar-lib-core/services/effective-settings';
+import {
+  TENANT_BACKUP_BOUNDARY_DEADLINE_KEY,
+  TENANT_BACKUP_EXPORT_NOTICE_MAX_WAIT_KEY,
+  TENANT_BACKUP_EXPORT_NOTICE_TTL_KEY,
+  tenantBackupBoundaryDeadlineMs,
+  tenantBackupExportNoticeMaxWaitMs,
+  tenantBackupExportNoticeTtlMs,
+} from '@authrim/ar-lib-core/types/settings/tenant-backup';
+import {
+  createTenantBackupExportNoticeClient,
+  TENANT_BACKUP_EXPORT_NOTICE_PENDING,
+} from '@authrim/ar-lib-core/services/tenant-portability/export-notice';
 import type { TenantPortableDataset } from '@authrim/ar-lib-core/services/tenant-portability/module-contract';
 import type { TenantBackupSelection } from '@authrim/ar-lib-core/services/tenant-portability/selection-contract';
 import type {
@@ -22,7 +35,10 @@ import {
   runTenantBackupArtifactExecution,
   runTenantBackupExportPreparation,
 } from './tenant-backup-execution';
-import { getTenantBackupBoundaryClient } from './tenant-backup-services';
+import {
+  clearTenantBackupExportNotice,
+  getTenantBackupBoundaryClient,
+} from './tenant-backup-services';
 
 type RequiredDatabases = Parameters<typeof resolveTenantBackupDatabaseInventory>[2];
 type ResolvedDatabases = Awaited<ReturnType<typeof resolveTenantBackupDatabaseInventory>>;
@@ -56,6 +72,11 @@ export interface TenantBackupInstalledExportAdapter {
   assertSources(input: AdapterContext): Promise<void>;
   /** Hold the installed routing/DDL guard while SQL capture definitions are checked or started. */
   assertBoundaryReady(input: AdapterContext): Promise<void>;
+  /**
+   * The part of assertBoundaryReady that is not monotonic (it can fail, pass, then fail again),
+   * so it must observe the held state: run once inside the snapshot hold.
+   */
+  assertHeldInvariants?(input: AdapterContext): Promise<void>;
   /** Return every selected KV/DO/R2 participant; SQL participants are added by the dispatcher. */
   additionalParticipants(input: AdapterContext): Promise<readonly TenantBackupBoundaryStart[]>;
   /** Compare the final participant set against every selected installed storage dependency. */
@@ -155,6 +176,60 @@ function verifiedArtifactCursor(value: string | null): string {
 }
 
 /** Dispatch one export phase only; the common scheduler owns the outer lease/checkpoint. */
+/**
+ * The snapshot settings in force: the platform's saved value, else the environment variable, else
+ * the code default. A settings document that cannot be read leaves the defaults (the shortest
+ * write freeze, and a short notice to background work).
+ */
+async function resolveBoundarySettings(env: Env): Promise<{
+  deadlineMs: number;
+  noticeTtlMs: number | null;
+  noticeMaxWaitMs: number;
+}> {
+  let values: Record<string, unknown> = {};
+  try {
+    ({ values } = await resolvePlatformSettingsWithSources(env, 'tenant-backup', {
+      fresh: true,
+    }));
+  } catch {
+    values = {};
+  }
+  return {
+    deadlineMs: tenantBackupBoundaryDeadlineMs(values[TENANT_BACKUP_BOUNDARY_DEADLINE_KEY]),
+    noticeTtlMs: tenantBackupExportNoticeTtlMs(values[TENANT_BACKUP_EXPORT_NOTICE_TTL_KEY]),
+    noticeMaxWaitMs: tenantBackupExportNoticeMaxWaitMs(
+      values[TENANT_BACKUP_EXPORT_NOTICE_MAX_WAIT_KEY]
+    ),
+  };
+}
+
+/**
+ * Write or renew the export's notice to background work. Not ready: background writes that started
+ * before the notice are still running, so admission waits for the next scheduled run (retried as
+ * contention, without a new phase). A Control without the notice, or one that cannot answer, leaves
+ * admission as it was before notices existed.
+ */
+async function armExportNotice(
+  env: Env,
+  context: TenantBackupStepContext,
+  settings: { noticeTtlMs: number | null; noticeMaxWaitMs: number }
+): Promise<void> {
+  if (settings.noticeTtlMs === null) return;
+  const notice = createTenantBackupExportNoticeClient(env.CONTROL, {
+    tenantId: context.lease.tenantId,
+    operationId: context.lease.operationId,
+  });
+  if (!notice) return;
+  let ready = true;
+  try {
+    ready = await notice.arm(settings.noticeTtlMs, settings.noticeMaxWaitMs);
+  } catch {
+    ready = true;
+  }
+  context.signal.throwIfAborted();
+  if (!ready) throw new Error(TENANT_BACKUP_EXPORT_NOTICE_PENDING);
+}
+
 export async function runTenantBackupExportOperationStep(
   env: Env,
   context: TenantBackupStepContext,
@@ -283,6 +358,8 @@ export async function runTenantBackupExportOperationStep(
     const environmentId = env.AUTHRIM_ENVIRONMENT_NAME;
     if (!environmentId) throw new Error('backup_boundary_rpc_unavailable');
     const head = await inventory.headForLease(context.lease);
+    const settings = await resolveBoundarySettings(env);
+    await armExportNotice(env, context, settings);
     const boundary = getTenantBackupBoundaryClient(env, {
       tenantId: context.lease.tenantId,
       operationId: context.lease.operationId,
@@ -291,7 +368,8 @@ export async function runTenantBackupExportOperationStep(
     const common = await adapterContext();
     const additionalParticipants = await adapter.additionalParticipants(common);
     const tenantKey = adapter.tenantKey ? await adapter.tenantKey(common) : undefined;
-    return runPreparedSnapshotBoundaryStep({
+    const deadlineMs = settings.deadlineMs;
+    const result = await runPreparedSnapshotBoundaryStep({
       context,
       inventory,
       environmentId,
@@ -307,6 +385,13 @@ export async function runTenantBackupExportOperationStep(
         database: await resolveSource(resource),
       }),
       assertReady: async () => adapter.assertBoundaryReady(await adapterContext()),
+      ...(adapter.assertHeldInvariants
+        ? {
+            assertHeldInvariants: async () =>
+              adapter.assertHeldInvariants?.(await adapterContext()),
+          }
+        : {}),
+      deadlineMs,
       assertCoverage: async (sqliteResources, participants) => {
         const current = await adapterContext();
         if (
@@ -325,6 +410,9 @@ export async function runTenantBackupExportOperationStep(
       },
       now,
     });
+    // The boundary is released: background work no longer has to wait for this export.
+    await clearTenantBackupExportNotice(env, context);
+    return result;
   }
   if (context.operation.phase === 'release_export_resources') {
     const cursor = verifiedArtifactCursor(context.operation.cursor_json);

@@ -14,7 +14,8 @@
 	import { tick, type Snippet } from 'svelte';
 	import { SvelteSet } from 'svelte/reactivity';
 	import { beforeNavigate, goto } from '$app/navigation';
-	import { t } from '$lib/i18n/i18n.svelte';
+	import { StepUpCancelledError } from '#lib/api/admin-step-up.js';
+	import { t } from '#lib/i18n/i18n.svelte.js';
 	import { provideBusy } from '../busy/busy';
 	import SaveBar from '../patterns/SaveBar.svelte';
 	import { toast } from '../toast/toast.svelte';
@@ -43,12 +44,14 @@
 		onsave: (value: T) => Promise<void> | void;
 		/** Show the save bar. Off for forms with their own Save button. */
 		bar?: boolean;
+		/** A containing page may own the combined settings/mapping leave guard. */
+		guardNavigation?: boolean;
 		/** In-place page navigation must also protect unsaved work and running saves. */
 		onstate?: (state: { dirty: boolean; saving: boolean }) => void;
 		children: Snippet<[SaveControls]>;
 	}
 
-	let { draft, onsave, bar = true, onstate, children }: Props = $props();
+	let { draft, onsave, bar = true, guardNavigation = true, onstate, children }: Props = $props();
 
 	let saving = $state(false);
 	$effect(() => {
@@ -71,6 +74,8 @@
 	let leaveTo = $state<URL | null>(null);
 
 	beforeNavigate((navigation) => {
+		if (!guardNavigation || (navigation.shallow && navigation.type === 'goto')) return;
+
 		const decision = leaveDecision(navigation, draft.dirty);
 		if (decision === 'allow') return;
 		// Cancelling an unload makes the browser show its own "leave site?" dialog.
@@ -112,6 +117,10 @@
 			draft.commit();
 		} catch (error) {
 			if (error instanceof SaveStopped) return;
+			if (error instanceof StepUpCancelledError) {
+				toast.error(t('settings.stepUpCancelled'));
+				return;
+			}
 			toast.error(error instanceof Error && error.message ? error.message : t('common.saveFailed'));
 		} finally {
 			saving = false;
@@ -123,4 +132,5 @@
 {#if bar}
 	<SaveBar dirty={draft.dirty} {saving} {invalid} onsave={save} ondiscard={() => draft.discard()} />
 {/if}
+
 <LeaveConfirm open={leaveTo !== null} onleave={leave} onstay={() => (leaveTo = null)} />

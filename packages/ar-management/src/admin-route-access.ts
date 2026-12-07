@@ -1,12 +1,15 @@
 import type { Context, Hono, Next } from 'hono';
 import type { Env } from '@authrim/ar-lib-core';
+import { capabilityRefusal } from './capability-authorization';
 import {
   ADMIN_PERMISSIONS,
   getLogger,
   hasAdminPermission,
+  hasMalformedPercentEscape,
   hasGlobalAdminRole,
   ADMIN_ROLE_GROUPS,
   type AdminAuthContext,
+  type TenantCapability,
 } from '@authrim/ar-lib-core';
 
 export type AdminRouteMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
@@ -18,6 +21,11 @@ export interface AdminRouteAccessRule {
   anyPermissions?: string[];
   roles?: string[];
   authenticated?: boolean;
+  /**
+   * The capability the platform can turn off for tenants (category `tenant-capabilities`): while it
+   * is off, a caller without global platform authority is refused (403 capability_disabled).
+   */
+  capability?: TenantCapability;
   description: string;
 }
 
@@ -37,6 +45,22 @@ function rule(input: RuleInput): AdminRouteAccessRule {
     ...input,
     methods: input.methods ?? ALL_METHODS,
   };
+}
+
+/**
+ * The rules with a capability set. `onlyMethods` limits it to the rules whose methods all lie in
+ * that list (a family whose reads stay open while its writes need the capability).
+ */
+function forCapability(
+  capability: TenantCapability,
+  rules: AdminRouteAccessRule[],
+  onlyMethods?: readonly AdminRouteMethod[]
+): AdminRouteAccessRule[] {
+  return rules.map((accessRule) =>
+    !onlyMethods || accessRule.methods.every((method) => onlyMethods.includes(method))
+      ? { ...accessRule, capability }
+      : accessRule
+  );
 }
 
 function authenticated(pattern: string, description: string): AdminRouteAccessRule {
@@ -98,6 +122,251 @@ function writeOnly(pattern: string, permission: string, description: string): Ad
   });
 }
 
+/**
+ * The seven tenant routes an automation machine principal may run on its own permission, without
+ * `admin:*`: create, read one tenant, follow and clean up a provisioning, delete, and cancel a
+ * failed deletion (on the deletion permission). Each is admitted by what it
+ * accepted before (the settings permission, or the platform role) or by its own permission; no
+ * other method or path under `/api/admin/tenants` is touched. They sit ahead of the tenant
+ * catch-alls (first match wins), and the Worker's system-admin guard asks the same table which
+ * permission a request is on (`tenantProvisioningRoutePermission`), so the two cannot drift.
+ */
+const TENANT_PROVISIONING_PERMISSION = new Map<AdminRouteAccessRule, string>();
+
+function tenantProvisioningRule(
+  pattern: string,
+  method: AdminRouteMethod,
+  existingPermission: string,
+  ownPermission: string,
+  description: string
+): AdminRouteAccessRule {
+  const accessRule = rule({
+    pattern,
+    methods: [method],
+    anyPermissions: [existingPermission, ownPermission],
+    roles: PLATFORM_ADMIN_ROLES,
+    description,
+  });
+  TENANT_PROVISIONING_PERMISSION.set(accessRule, ownPermission);
+  return accessRule;
+}
+
+const TENANT_PROVISIONING_RULES: AdminRouteAccessRule[] = [
+  tenantProvisioningRule(
+    '/api/admin/tenants',
+    'POST',
+    ADMIN_PERMISSIONS.SETTINGS_WRITE,
+    ADMIN_PERMISSIONS.TENANT_PROVISION,
+    'tenant administration create'
+  ),
+  tenantProvisioningRule(
+    '/api/admin/tenants/:tenantId',
+    'GET',
+    ADMIN_PERMISSIONS.SETTINGS_READ,
+    ADMIN_PERMISSIONS.TENANT_PROVISION,
+    'tenant read'
+  ),
+  tenantProvisioningRule(
+    '/api/admin/tenants/:tenantId/provisioning',
+    'GET',
+    ADMIN_PERMISSIONS.SETTINGS_READ,
+    ADMIN_PERMISSIONS.TENANT_PROVISION,
+    'tenant provisioning status'
+  ),
+  tenantProvisioningRule(
+    '/api/admin/tenants/:tenantId/provisioning/retry',
+    'POST',
+    ADMIN_PERMISSIONS.SETTINGS_WRITE,
+    ADMIN_PERMISSIONS.TENANT_PROVISION,
+    'tenant provisioning retry'
+  ),
+  tenantProvisioningRule(
+    '/api/admin/tenants/:tenantId/provisioning/cleanup',
+    'POST',
+    ADMIN_PERMISSIONS.SETTINGS_WRITE,
+    ADMIN_PERMISSIONS.TENANT_PROVISION,
+    'tenant provisioning cleanup'
+  ),
+  tenantProvisioningRule(
+    '/api/admin/tenants/:tenantId',
+    'DELETE',
+    ADMIN_PERMISSIONS.SETTINGS_WRITE,
+    ADMIN_PERMISSIONS.TENANT_DELETE,
+    'tenant deletion'
+  ),
+  tenantProvisioningRule(
+    '/api/admin/tenants/:tenantId/deletion/cancel',
+    'POST',
+    ADMIN_PERMISSIONS.SETTINGS_WRITE,
+    ADMIN_PERMISSIONS.TENANT_DELETE,
+    'tenant deletion cancel'
+  ),
+];
+
+/**
+ * Routes that moved out of /api/admin/field-mapping, declared one by one: [pattern, methods,
+ * description]. Nothing here is a wildcard, so a method or a path that is not routed has no rule.
+ */
+const MOVED_MAPPING_ROUTES: ReadonlyArray<readonly [string, AdminRouteMethod[], string]> = [
+  ['/api/admin/identity-mapping/preview/csv', ['POST'], 'identity mapping'],
+  ['/api/admin/identity-mapping/preview/saml', ['POST'], 'identity mapping'],
+  ['/api/admin/identity-mapping/preview/oidc', ['POST'], 'identity mapping'],
+  ['/api/admin/identity-mapping/oidc-scopes', ['GET', 'POST'], 'identity mapping'],
+  ['/api/admin/identity-mapping/oidc-scopes/:id', ['PUT', 'DELETE'], 'identity mapping'],
+  ['/api/admin/identifiers/stores', ['GET'], 'persistent identifiers'],
+  ['/api/admin/identifiers/stores/:name/import', ['POST'], 'persistent identifiers'],
+  ['/api/admin/identifiers/sources', ['GET'], 'persistent identifiers'],
+  ['/api/admin/identifiers/sources/:name/import', ['POST'], 'persistent identifiers'],
+  ['/api/admin/identifiers/exceptions', ['GET'], 'persistent identifiers'],
+  ['/api/admin/identifiers/exceptions/:name/import', ['POST'], 'persistent identifiers'],
+  ['/api/admin/identifiers/hash-key', ['GET'], 'persistent identifiers'],
+  ['/api/admin/identifiers/hash-key/rotate', ['POST'], 'persistent identifiers'],
+  ['/api/admin/identifiers/salts', ['GET'], 'persistent identifiers'],
+  ['/api/admin/identifiers/salts/:name', ['PUT'], 'persistent identifiers'],
+  ['/api/admin/identity-mapping/catalogs', ['GET', 'POST'], 'identity mapping'],
+  ['/api/admin/identity-mapping/protocol-schemas', ['GET', 'POST'], 'identity mapping'],
+  ['/api/admin/identity-mapping/external-schemas', ['GET', 'POST'], 'identity mapping'],
+  ['/api/admin/identity-mapping/source-profiles', ['GET', 'POST'], 'identity mapping'],
+  ['/api/admin/identity-mapping/source-profiles/csv/parse', ['POST'], 'identity mapping'],
+  [
+    '/api/admin/identity-mapping/source-profiles/:sourceProfileId',
+    ['PUT', 'DELETE'],
+    'identity mapping',
+  ],
+  [
+    '/api/admin/identity-mapping/source-profiles/:sourceProfileId/versions/:sourceProfileVersionId/review',
+    ['POST'],
+    'identity mapping',
+  ],
+  [
+    '/api/admin/identity-mapping/source-profiles/:sourceProfileId/versions/:sourceProfileVersionId/activate',
+    ['POST'],
+    'identity mapping',
+  ],
+  ['/api/admin/identity-mapping/destination-profiles', ['GET', 'POST'], 'identity mapping'],
+  [
+    '/api/admin/identity-mapping/destination-profiles/:destinationProfileId',
+    ['PUT', 'DELETE'],
+    'identity mapping',
+  ],
+  [
+    '/api/admin/identity-mapping/destination-profiles/:destinationProfileId/versions/:destinationProfileVersionId/review',
+    ['POST'],
+    'identity mapping',
+  ],
+  [
+    '/api/admin/identity-mapping/destination-profiles/:destinationProfileId/versions/:destinationProfileVersionId/activate',
+    ['POST'],
+    'identity mapping',
+  ],
+  ['/api/admin/identity-mapping/attribute-groups', ['GET', 'POST'], 'identity mapping'],
+  ['/api/admin/identity-mapping/attribute-fields', ['GET', 'POST'], 'identity mapping'],
+  ['/api/admin/identity-mapping/templates', ['GET', 'POST'], 'identity mapping'],
+  ['/api/admin/identity-mapping/source-authority-contracts', ['GET', 'POST'], 'identity mapping'],
+  ['/api/admin/identity-mapping/source-authority-contracts/evaluate', ['POST'], 'identity mapping'],
+  ['/api/admin/identity-mapping/schema-readiness', ['GET'], 'identity mapping'],
+  ['/api/admin/identity-mapping/review-tasks', ['GET', 'POST'], 'identity mapping'],
+  [
+    '/api/admin/identity-mapping/review-tasks/:reviewTaskId/transition',
+    ['POST'],
+    'identity mapping',
+  ],
+  ['/api/admin/identity-mapping/review-task-groups', ['POST'], 'identity mapping'],
+  ['/api/admin/identity-mapping/operational-notifications', ['POST'], 'identity mapping'],
+  [
+    '/api/admin/identity-mapping/operational-notification-states/:stateId/acknowledge',
+    ['POST'],
+    'identity mapping',
+  ],
+  [
+    '/api/admin/identity-mapping/operational-notification-states/:stateId/resolve',
+    ['POST'],
+    'identity mapping',
+  ],
+  ['/api/admin/identity-mapping/entitlements', ['POST'], 'identity mapping'],
+  ['/api/admin/identity-mapping/provisioning-assignment-rules', ['POST'], 'identity mapping'],
+  [
+    '/api/admin/identity-mapping/provisioning-assignment-rules/:ruleId/evaluate',
+    ['POST'],
+    'identity mapping',
+  ],
+  ['/api/admin/identity-mapping/lifecycle-signals', ['POST'], 'identity mapping'],
+  ['/api/admin/identifiers/key-registries', ['POST', 'GET'], 'persistent identifiers'],
+  [
+    '/api/admin/identifiers/key-registries/:keyRegistryId/rotate',
+    ['POST'],
+    'persistent identifiers',
+  ],
+  [
+    '/api/admin/identifiers/key-registries/:keyRegistryId/access-events',
+    ['POST'],
+    'persistent identifiers',
+  ],
+  ['/api/admin/federation/trust-sources', ['POST', 'GET'], 'federation trust sources'],
+  [
+    '/api/admin/federation/trust-sources/:trustSourceId',
+    ['PUT', 'DELETE', 'GET'],
+    'federation trust sources',
+  ],
+  [
+    '/api/admin/federation/trust-sources/:trustSourceId/metadata-documents',
+    ['GET'],
+    'federation trust sources',
+  ],
+  [
+    '/api/admin/federation/trust-sources/:trustSourceId/entities',
+    ['GET'],
+    'federation trust sources',
+  ],
+  [
+    '/api/admin/federation/trust-sources/:trustSourceId/entity-keywords',
+    ['GET'],
+    'federation trust sources',
+  ],
+  [
+    '/api/admin/federation/trust-sources/:trustSourceId/requested-attributes',
+    ['GET'],
+    'federation trust sources',
+  ],
+  [
+    '/api/admin/federation/trust-sources/:trustSourceId/refresh-history',
+    ['GET'],
+    'federation trust sources',
+  ],
+  ['/api/admin/federation/metadata-documents', ['POST'], 'federation trust sources'],
+];
+
+function mappedRoute(
+  pattern: string,
+  methods: AdminRouteMethod[],
+  description: string
+): AdminRouteAccessRule[] {
+  const reads = methods.filter((method) => method === 'GET');
+  const writes = methods.filter((method) => method !== 'GET');
+  return [
+    ...(reads.length
+      ? [
+          rule({
+            pattern,
+            methods: reads,
+            permissions: [ADMIN_PERMISSIONS.SETTINGS_READ],
+            description: `${description} read`,
+          }),
+        ]
+      : []),
+    ...(writes.length
+      ? [
+          rule({
+            pattern,
+            methods: writes,
+            permissions: [ADMIN_PERMISSIONS.SETTINGS_WRITE],
+            description: `${description} write`,
+          }),
+        ]
+      : []),
+  ];
+}
+
 export const ADMIN_ROUTE_ACCESS_RULES: AdminRouteAccessRule[] = [
   rule({
     pattern: '/api/internal/versions/:workerName',
@@ -115,8 +384,35 @@ export const ADMIN_ROUTE_ACCESS_RULES: AdminRouteAccessRule[] = [
   authenticated('/api/admin/sessions/me', 'removed legacy session endpoint'),
   authenticated('/api/admin/me/passkeys', 'current admin passkey management'),
   authenticated('/api/admin/me/passkeys/*', 'current admin passkey management'),
+  authenticated('/api/admin/me/reauth/*', 'current admin session re-authentication'),
+  authenticated(
+    '/api/admin/me/step-up/*',
+    'current admin session step-up requirements and receipts'
+  ),
+  authenticated('/api/admin/me/second-factors', 'current admin step-up second factors'),
+  authenticated('/api/admin/me/second-factors/*', 'current admin step-up second factors'),
+  authenticated(
+    '/api/admin/me/keyring/*',
+    'current admin Keyring second factor (step-up, enrolment)'
+  ),
+  authenticated('/api/admin/me/second-factor-recovery', 'current admin second-factor recovery'),
+  authenticated('/api/admin/me/second-factor-recovery/*', 'current admin second-factor recovery'),
+  authenticated('/api/admin/me/notice-preferences', 'current admin notice email preferences'),
+  authenticated('/api/admin/me/onboarding', 'current admin first-steps checklist progress'),
+  authenticated('/api/admin/me/onboarding/*', 'current admin first-steps checklist progress'),
   authenticated('/api/admin/me/agent-consents', 'current admin Agent consent management'),
   authenticated('/api/admin/me/agent-consents/*', 'current admin Agent consent management'),
+  authenticated('/api/admin/me/wallet-credentials', 'current admin wallet credential list'),
+  authenticated('/api/admin/me/wallet-credentials/offers', 'current admin wallet credential offer'),
+  authenticated(
+    '/api/admin/me/wallet-credentials/haip-offer',
+    'current admin wallet credential HAIP offer'
+  ),
+  authenticated(
+    '/api/admin/me/wallet-credentials/offers/*',
+    'current admin wallet credential offer progress'
+  ),
+  authenticated('/api/admin/me/wallet-credentials/*', 'current admin wallet credential revocation'),
 
   ...byMethod(
     '/api/admin/tenant-backups',
@@ -187,7 +483,8 @@ export const ADMIN_ROUTE_ACCESS_RULES: AdminRouteAccessRule[] = [
     pattern: '/api/admin/clients/:id',
     methods: ['PUT', 'PATCH'],
     permissions: [ADMIN_PERMISSIONS.CLIENTS_UPDATE],
-    description: 'Update OAuth client',
+    description:
+      'Update OAuth client settings and public keys (the client management gate also requires clients:write)',
   }),
   rule({
     pattern: '/api/admin/clients/:id/regenerate-secret',
@@ -200,6 +497,13 @@ export const ADMIN_ROUTE_ACCESS_RULES: AdminRouteAccessRule[] = [
     methods: ['POST'],
     permissions: [ADMIN_PERMISSIONS.POLICY_SIMULATE],
     description: 'Simulate authorization policy',
+  }),
+  rule({
+    // A read: evaluates the end-user check for a subject (debug details), writes nothing.
+    pattern: '/api/admin/access-check',
+    methods: ['POST'],
+    anyPermissions: [ADMIN_PERMISSIONS.ROLES_READ, ADMIN_PERMISSIONS.GROUPS_READ],
+    description: 'Check an end user’s access (unified check, server contract, debug)',
   }),
   rule({
     pattern: '/api/admin/flows/:id/validate',
@@ -287,19 +591,26 @@ export const ADMIN_ROUTE_ACCESS_RULES: AdminRouteAccessRule[] = [
     ADMIN_PERMISSIONS.ROLES_DELETE,
     'end-user roles'
   ),
+  // Granting or removing a role through a group, and changing who is in a group that carries
+  // roles, also needs the role-grant permission and grant ceiling: the handlers check both.
   ...byMethod(
-    '/api/admin/organizations',
-    ADMIN_PERMISSIONS.ROLES_READ,
-    ADMIN_PERMISSIONS.ROLES_WRITE,
-    ADMIN_PERMISSIONS.ROLES_WRITE,
-    'organizations and access graph'
+    '/api/admin/groups',
+    ADMIN_PERMISSIONS.GROUPS_READ,
+    ADMIN_PERMISSIONS.GROUPS_WRITE,
+    ADMIN_PERMISSIONS.GROUPS_WRITE,
+    'end-user groups'
   ),
   ...byMethod(
-    '/api/admin/organizations/*',
-    ADMIN_PERMISSIONS.ROLES_READ,
-    ADMIN_PERMISSIONS.ROLES_WRITE,
-    ADMIN_PERMISSIONS.ROLES_WRITE,
-    'organizations and access graph'
+    '/api/admin/groups/*',
+    ADMIN_PERMISSIONS.GROUPS_READ,
+    ADMIN_PERMISSIONS.GROUPS_WRITE,
+    ADMIN_PERMISSIONS.GROUPS_WRITE,
+    'end-user groups'
+  ),
+  readOnly(
+    '/api/admin/users/:id/groups',
+    ADMIN_PERMISSIONS.GROUPS_READ,
+    'end-user group memberships'
   ),
   ...byMethod(
     '/api/admin/policies',
@@ -456,6 +767,22 @@ export const ADMIN_ROUTE_ACCESS_RULES: AdminRouteAccessRule[] = [
     ADMIN_PERMISSIONS.USERS_DELETE,
     'end users'
   ),
+  // Sends e-mail to a user on an administrator's request: needs the admin_sent_email capability.
+  // Same permission as the catch-all below.
+  ...forCapability('admin_sent_email', [
+    rule({
+      pattern: '/api/admin/users/:id/send-email',
+      methods: ['POST'],
+      permissions: [ADMIN_PERMISSIONS.USERS_WRITE],
+      description: 'end user e-mail sent on an administrator request',
+    }),
+  ]),
+  rule({
+    pattern: '/api/admin/users/:id/profile',
+    methods: ['GET'],
+    permissions: [ADMIN_PERMISSIONS.USERS_READ, ADMIN_PERMISSIONS.USERS_WRITE],
+    description: 'end user profile editing schema',
+  }),
   ...byMethod(
     '/api/admin/users/*',
     ADMIN_PERMISSIONS.USERS_READ,
@@ -463,6 +790,12 @@ export const ADMIN_ROUTE_ACCESS_RULES: AdminRouteAccessRule[] = [
     ADMIN_PERMISSIONS.USERS_DELETE,
     'end users'
   ),
+  rule({
+    pattern: '/api/admin/assets/login-ui/presets',
+    methods: ['GET'],
+    permissions: [ADMIN_PERMISSIONS.SETTINGS_READ],
+    description: 'List the Login UI background presets',
+  }),
   ...byMethod(
     '/api/admin/assets/login-ui',
     ADMIN_PERMISSIONS.SETTINGS_READ,
@@ -577,6 +910,54 @@ export const ADMIN_ROUTE_ACCESS_RULES: AdminRouteAccessRule[] = [
     'application launchers'
   ),
   ...byMethod(
+    '/api/admin/platform/authentication-method-profiles',
+    ADMIN_PERMISSIONS.SETTINGS_READ,
+    ADMIN_PERMISSIONS.SETTINGS_WRITE,
+    ADMIN_PERMISSIONS.SETTINGS_WRITE,
+    'platform authentication method profiles',
+    PLATFORM_ADMIN_ROLES
+  ),
+  ...byMethod(
+    '/api/admin/platform/authentication-method-profiles/*',
+    ADMIN_PERMISSIONS.SETTINGS_READ,
+    ADMIN_PERMISSIONS.SETTINGS_WRITE,
+    ADMIN_PERMISSIONS.SETTINGS_WRITE,
+    'platform authentication method profile',
+    PLATFORM_ADMIN_ROLES
+  ),
+  ...byMethod(
+    '/api/admin/platform/session-profiles',
+    ADMIN_PERMISSIONS.SETTINGS_READ,
+    ADMIN_PERMISSIONS.SETTINGS_WRITE,
+    ADMIN_PERMISSIONS.SETTINGS_WRITE,
+    'platform session profiles',
+    PLATFORM_ADMIN_ROLES
+  ),
+  ...byMethod(
+    '/api/admin/platform/launchers',
+    ADMIN_PERMISSIONS.SETTINGS_READ,
+    ADMIN_PERMISSIONS.SETTINGS_WRITE,
+    ADMIN_PERMISSIONS.SETTINGS_WRITE,
+    'platform application launchers',
+    PLATFORM_ADMIN_ROLES
+  ),
+  ...byMethod(
+    '/api/admin/platform/launchers/*',
+    ADMIN_PERMISSIONS.SETTINGS_READ,
+    ADMIN_PERMISSIONS.SETTINGS_WRITE,
+    ADMIN_PERMISSIONS.SETTINGS_WRITE,
+    'platform application launcher',
+    PLATFORM_ADMIN_ROLES
+  ),
+  ...byMethod(
+    '/api/admin/platform/session-profiles/*',
+    ADMIN_PERMISSIONS.SETTINGS_READ,
+    ADMIN_PERMISSIONS.SETTINGS_WRITE,
+    ADMIN_PERMISSIONS.SETTINGS_WRITE,
+    'platform session profile',
+    PLATFORM_ADMIN_ROLES
+  ),
+  ...byMethod(
     '/api/admin/platform/settings/*',
     ADMIN_PERMISSIONS.SETTINGS_READ,
     ADMIN_PERMISSIONS.SETTINGS_WRITE,
@@ -620,6 +1001,112 @@ export const ADMIN_ROUTE_ACCESS_RULES: AdminRouteAccessRule[] = [
     permissions: [ADMIN_PERMISSIONS.SETTINGS_LOGIN_UI_UPDATE],
     description: 'tenant login UI settings update',
   }),
+  // Saved Login UI themes: reading is settings read; saving, deleting and applying one is the
+  // same authority as the login-ui settings PATCH (applying writes that document).
+  // The lite Login UI switch: reading is settings read; switching changes the Login UI and the
+  // human verification provider, so it needs settings write (the route checks both categories).
+  rule({
+    pattern: '/api/admin/login-ui/lite-mode',
+    methods: READ_METHODS,
+    permissions: [ADMIN_PERMISSIONS.SETTINGS_READ],
+    description: 'lite login UI policy and readiness read',
+  }),
+  rule({
+    pattern: '/api/admin/login-ui/lite-mode',
+    methods: ['PUT'],
+    permissions: [ADMIN_PERMISSIONS.SETTINGS_WRITE],
+    description: 'lite login UI switch',
+  }),
+  rule({
+    pattern: '/api/admin/login-ui/themes',
+    methods: READ_METHODS,
+    permissions: [ADMIN_PERMISSIONS.SETTINGS_READ],
+    description: 'saved login UI themes read',
+  }),
+  rule({
+    pattern: '/api/admin/authentication-method-profiles',
+    methods: READ_METHODS,
+    permissions: [ADMIN_PERMISSIONS.SETTINGS_READ],
+    description: 'authentication method profiles read',
+  }),
+  rule({
+    pattern: '/api/admin/authentication-method-profiles/*',
+    methods: READ_METHODS,
+    permissions: [ADMIN_PERMISSIONS.SETTINGS_READ],
+    description: 'authentication method profile read',
+  }),
+  rule({
+    pattern: '/api/admin/authentication-method-profiles',
+    methods: [...WRITE_METHODS, ...DELETE_METHODS],
+    permissions: [ADMIN_PERMISSIONS.SETTINGS_WRITE],
+    description: 'authentication method profiles write',
+  }),
+  rule({
+    pattern: '/api/admin/authentication-method-profiles/*',
+    methods: [...WRITE_METHODS, ...DELETE_METHODS],
+    permissions: [ADMIN_PERMISSIONS.SETTINGS_WRITE],
+    description: 'authentication method profile write and delete',
+  }),
+  rule({
+    pattern: '/api/admin/session-profiles',
+    methods: READ_METHODS,
+    permissions: [ADMIN_PERMISSIONS.SETTINGS_READ],
+    description: 'session profiles read',
+  }),
+  rule({
+    pattern: '/api/admin/session-profiles/*',
+    methods: READ_METHODS,
+    permissions: [ADMIN_PERMISSIONS.SETTINGS_READ],
+    description: 'session profile read',
+  }),
+  rule({
+    pattern: '/api/admin/session-profiles',
+    methods: [...WRITE_METHODS, ...DELETE_METHODS],
+    permissions: [ADMIN_PERMISSIONS.SETTINGS_WRITE],
+    description: 'session profiles write',
+  }),
+  rule({
+    pattern: '/api/admin/session-profiles/*',
+    methods: [...WRITE_METHODS, ...DELETE_METHODS],
+    permissions: [ADMIN_PERMISSIONS.SETTINGS_WRITE],
+    description: 'session profile write and delete',
+  }),
+  rule({
+    pattern: '/api/admin/login-ui/themes/*',
+    methods: READ_METHODS,
+    permissions: [ADMIN_PERMISSIONS.SETTINGS_READ],
+    description: 'saved login UI theme read',
+  }),
+  rule({
+    pattern: '/api/admin/login-ui/themes',
+    methods: [...WRITE_METHODS, ...DELETE_METHODS],
+    permissions: [ADMIN_PERMISSIONS.SETTINGS_LOGIN_UI_UPDATE],
+    description: 'saved login UI themes write',
+  }),
+  rule({
+    pattern: '/api/admin/login-ui/themes/*',
+    methods: [...WRITE_METHODS, ...DELETE_METHODS],
+    permissions: [ADMIN_PERMISSIONS.SETTINGS_LOGIN_UI_UPDATE],
+    description: 'saved login UI theme write, delete and apply',
+  }),
+  // The settings of a capability change only while the platform has it on: the same permissions as
+  // the catch-all below (reads are not tagged and fall through to it).
+  ...forCapability('dynamic_client_registration', [
+    rule({
+      pattern: '/api/admin/tenants/:tenantId/settings/dcr',
+      methods: [...WRITE_METHODS, ...DELETE_METHODS],
+      permissions: [ADMIN_PERMISSIONS.SETTINGS_WRITE],
+      description: 'scoped tenant settings write (dynamic client registration)',
+    }),
+  ]),
+  ...forCapability('external_plugins', [
+    rule({
+      pattern: '/api/admin/tenants/:tenantId/settings/plugin',
+      methods: [...WRITE_METHODS, ...DELETE_METHODS],
+      permissions: [ADMIN_PERMISSIONS.SETTINGS_WRITE],
+      description: 'scoped tenant settings write (external plugins)',
+    }),
+  ]),
   ...byMethod(
     '/api/admin/tenants/:tenantId/settings/*',
     ADMIN_PERMISSIONS.SETTINGS_READ,
@@ -627,13 +1114,69 @@ export const ADMIN_ROUTE_ACCESS_RULES: AdminRouteAccessRule[] = [
     ADMIN_PERMISSIONS.SETTINGS_WRITE,
     'scoped tenant settings'
   ),
-  ...byMethod(
-    '/api/admin/tenants/:tenantId/email-settings',
-    ADMIN_PERMISSIONS.SETTINGS_READ,
-    ADMIN_PERMISSIONS.SETTINGS_WRITE,
-    ADMIN_PERMISSIONS.SETTINGS_WRITE,
-    'tenant email settings'
+  // Which provider the tenant's mail goes through: writes need the email_provider_config
+  // capability; reading stays open.
+  ...forCapability(
+    'email_provider_config',
+    byMethod(
+      '/api/admin/tenants/:tenantId/email-settings',
+      ADMIN_PERMISSIONS.SETTINGS_READ,
+      ADMIN_PERMISSIONS.SETTINGS_WRITE,
+      ADMIN_PERMISSIONS.SETTINGS_WRITE,
+      'tenant email settings'
+    ),
+    [...WRITE_METHODS, ...DELETE_METHODS]
   ),
+  // A tenant Admin reaches these for the tenant the handler resolves from the path (see
+  // requireTenantResourceAccess); the catch-all below stays platform-only for everything else.
+  rule({
+    pattern: '/api/admin/tenants/:tenantId/invitations',
+    methods: READ_METHODS,
+    permissions: [ADMIN_PERMISSIONS.USERS_READ],
+    description: 'tenant sign-up invitations read',
+  }),
+  rule({
+    // An invitation can carry a role, so creating one needs the same authority as assigning it.
+    pattern: '/api/admin/tenants/:tenantId/invitations',
+    methods: ['POST'],
+    permissions: [ADMIN_PERMISSIONS.USERS_WRITE, ADMIN_PERMISSIONS.ROLES_WRITE],
+    description: 'tenant sign-up invitations create',
+  }),
+  rule({
+    pattern: '/api/admin/tenants/:tenantId/invitations/*',
+    methods: DELETE_METHODS,
+    permissions: [ADMIN_PERMISSIONS.USERS_WRITE, ADMIN_PERMISSIONS.ROLES_WRITE],
+    description: 'tenant sign-up invitations cancel',
+  }),
+  readOnly(
+    '/api/admin/tenants/:tenantId/runtime-profiles',
+    ADMIN_PERMISSIONS.SETTINGS_READ,
+    'tenant effective runtime profiles'
+  ),
+  // What makes the platform reach an endpoint the tenant chose (connector secrets, the health
+  // check) needs the directory_connectors capability. Saving the connector settings (PUT) is
+  // judged by its handler, which still lets a save that only removes or switches off through;
+  // reads, the pending users and the fleet stay open.
+  ...forCapability('directory_connectors', [
+    rule({
+      pattern: '/api/admin/tenants/:tenantId/directory-connectors/:connectorId/secret',
+      methods: ['POST'],
+      permissions: [ADMIN_PERMISSIONS.DIRECTORY_AUTH_WRITE],
+      description: 'tenant directory connector secret issue',
+    }),
+    rule({
+      pattern: '/api/admin/tenants/:tenantId/directory-connectors/:connectorId/secret/rotate',
+      methods: ['POST'],
+      permissions: [ADMIN_PERMISSIONS.DIRECTORY_AUTH_WRITE],
+      description: 'tenant directory connector secret rotate',
+    }),
+    rule({
+      pattern: '/api/admin/tenants/:tenantId/directory-connectors/:connectorId/health',
+      methods: ['POST'],
+      permissions: [ADMIN_PERMISSIONS.DIRECTORY_AUTH_WRITE],
+      description: 'tenant directory connector health check',
+    }),
+  ]),
   ...byMethod(
     '/api/admin/tenants/:tenantId/directory-connectors',
     ADMIN_PERMISSIONS.DIRECTORY_AUTH_READ,
@@ -747,6 +1290,13 @@ export const ADMIN_ROUTE_ACCESS_RULES: AdminRouteAccessRule[] = [
     ADMIN_PERMISSIONS.SETTINGS_WRITE,
     'tenant audit settings'
   ),
+  ...TENANT_PROVISIONING_RULES,
+  rule({
+    pattern: '/api/admin/tenant-flow-presets',
+    methods: ['GET'],
+    permissions: [ADMIN_PERMISSIONS.TENANT_PROVISION],
+    description: 'select published service flows for tenant provisioning',
+  }),
   ...byMethod(
     '/api/admin/tenants',
     ADMIN_PERMISSIONS.SETTINGS_READ,
@@ -857,20 +1407,6 @@ export const ADMIN_ROUTE_ACCESS_RULES: AdminRouteAccessRule[] = [
     'platform tenant vanity domains',
     PLATFORM_ADMIN_ROLES
   ),
-  ...byMethod(
-    '/api/admin/org-domain-mappings',
-    ADMIN_PERMISSIONS.SETTINGS_READ,
-    ADMIN_PERMISSIONS.SETTINGS_WRITE,
-    ADMIN_PERMISSIONS.SETTINGS_WRITE,
-    'organization domain mappings'
-  ),
-  ...byMethod(
-    '/api/admin/org-domain-mappings/*',
-    ADMIN_PERMISSIONS.SETTINGS_READ,
-    ADMIN_PERMISSIONS.SETTINGS_WRITE,
-    ADMIN_PERMISSIONS.SETTINGS_WRITE,
-    'organization domain mappings'
-  ),
 
   ...byMethod(
     '/api/admin/attributes',
@@ -918,20 +1454,49 @@ export const ADMIN_ROUTE_ACCESS_RULES: AdminRouteAccessRule[] = [
     ADMIN_PERMISSIONS.SETTINGS_WRITE,
     'token claim rules'
   ),
-  ...byMethod(
-    '/api/admin/field-mapping',
-    ADMIN_PERMISSIONS.SETTINGS_READ,
-    ADMIN_PERMISSIONS.SETTINGS_WRITE,
-    ADMIN_PERMISSIONS.SETTINGS_WRITE,
-    'identity field mapping'
+  // The routes that moved out of /api/admin/field-mapping: each is declared as it is routed, so a
+  // method or a path that is not routed has no rule (deny by default). Settings read for GET and
+  // settings write for the rest, as before.
+  ...MOVED_MAPPING_ROUTES.flatMap(([pattern, methods, description]) =>
+    mappedRoute(pattern, methods, description)
   ),
-  ...byMethod(
-    '/api/admin/field-mapping/*',
-    ADMIN_PERMISSIONS.SETTINGS_READ,
-    ADMIN_PERMISSIONS.SETTINGS_WRITE,
-    ADMIN_PERMISSIONS.SETTINGS_WRITE,
-    'identity field mapping'
-  ),
+  rule({
+    pattern: '/api/admin/identity-mapping/inbound/op/:id',
+    methods: ['GET'],
+    permissions: [ADMIN_PERMISSIONS.SETTINGS_READ, ADMIN_PERMISSIONS.EXTERNAL_PROVIDERS_READ],
+    description: 'incoming connection mapping',
+  }),
+  rule({
+    pattern: '/api/admin/identity-mapping/inbound/op/:id',
+    methods: ['PUT'],
+    permissions: [ADMIN_PERMISSIONS.SETTINGS_WRITE, ADMIN_PERMISSIONS.EXTERNAL_PROVIDERS_WRITE],
+    capability: 'external_identity_providers',
+    description: 'incoming connection mapping',
+  }),
+  rule({
+    pattern: '/api/admin/identity-mapping/inbound/op/:id/preview',
+    methods: ['POST'],
+    permissions: [ADMIN_PERMISSIONS.SETTINGS_READ, ADMIN_PERMISSIONS.EXTERNAL_PROVIDERS_READ],
+    description: 'incoming connection mapping',
+  }),
+  rule({
+    pattern: '/api/admin/identity-mapping/inbound/idp/:id',
+    methods: ['GET'],
+    permissions: [ADMIN_PERMISSIONS.SETTINGS_READ, ADMIN_PERMISSIONS.SAML_PROVIDERS_READ],
+    description: 'incoming connection mapping',
+  }),
+  rule({
+    pattern: '/api/admin/identity-mapping/inbound/idp/:id',
+    methods: ['PUT'],
+    permissions: [ADMIN_PERMISSIONS.SETTINGS_WRITE, ADMIN_PERMISSIONS.SAML_PROVIDERS_UPDATE],
+    description: 'incoming connection mapping',
+  }),
+  rule({
+    pattern: '/api/admin/identity-mapping/inbound/idp/:id/preview',
+    methods: ['POST'],
+    permissions: [ADMIN_PERMISSIONS.SETTINGS_READ, ADMIN_PERMISSIONS.SAML_PROVIDERS_READ],
+    description: 'incoming connection mapping',
+  }),
   ...byMethod(
     '/api/admin/identity-mapping/sets',
     ADMIN_PERMISSIONS.SETTINGS_READ,
@@ -1080,6 +1645,14 @@ export const ADMIN_ROUTE_ACCESS_RULES: AdminRouteAccessRule[] = [
     'screens',
     TENANT_ADMIN_ROLES
   ),
+  // Before `/api/admin/screens/*`: the answers people gave are theirs (personal data).
+  rule({
+    pattern: '/api/admin/screens/:id/responses',
+    methods: READ_METHODS,
+    permissions: [ADMIN_PERMISSIONS.USERS_READ],
+    roles: TENANT_ADMIN_ROLES,
+    description: 'screen response records read',
+  }),
   ...byMethod(
     '/api/admin/screens/*',
     ADMIN_PERMISSIONS.SETTINGS_READ,
@@ -1088,6 +1661,19 @@ export const ADMIN_ROUTE_ACCESS_RULES: AdminRouteAccessRule[] = [
     'screens',
     TENANT_ADMIN_ROLES
   ),
+  rule({
+    pattern: '/api/admin/clients/:id/service-flow',
+    methods: ['GET'],
+    permissions: [ADMIN_PERMISSIONS.CLIENTS_READ, ADMIN_PERMISSIONS.SETTINGS_READ],
+    description: 'Read RP service-flow definition',
+  }),
+  rule({
+    pattern: '/api/admin/clients/:id/service-flow',
+    methods: ['PUT'],
+    permissions: [ADMIN_PERMISSIONS.CLIENTS_WRITE, ADMIN_PERMISSIONS.SETTINGS_WRITE],
+    roles: TENANT_ADMIN_ROLES,
+    description: 'Save RP service-flow definition',
+  }),
   ...byMethod(
     '/api/admin/flow-assignments',
     ADMIN_PERMISSIONS.SETTINGS_READ,
@@ -1111,19 +1697,27 @@ export const ADMIN_ROUTE_ACCESS_RULES: AdminRouteAccessRule[] = [
     ADMIN_PERMISSIONS.SECURITY_WRITE,
     'signing keys'
   ),
-  ...byMethod(
-    '/api/admin/scim-tokens',
-    ADMIN_PERMISSIONS.SECURITY_READ,
-    ADMIN_PERMISSIONS.SECURITY_WRITE,
-    ADMIN_PERMISSIONS.SECURITY_WRITE,
-    'SCIM bearer tokens'
+  ...forCapability(
+    'machine_credentials',
+    byMethod(
+      '/api/admin/scim-tokens',
+      ADMIN_PERMISSIONS.SECURITY_READ,
+      ADMIN_PERMISSIONS.SECURITY_WRITE,
+      ADMIN_PERMISSIONS.SECURITY_WRITE,
+      'SCIM bearer tokens'
+    ),
+    WRITE_METHODS
   ),
-  ...byMethod(
-    '/api/admin/scim-tokens/*',
-    ADMIN_PERMISSIONS.SECURITY_READ,
-    ADMIN_PERMISSIONS.SECURITY_WRITE,
-    ADMIN_PERMISSIONS.SECURITY_WRITE,
-    'SCIM bearer tokens'
+  ...forCapability(
+    'machine_credentials',
+    byMethod(
+      '/api/admin/scim-tokens/*',
+      ADMIN_PERMISSIONS.SECURITY_READ,
+      ADMIN_PERMISSIONS.SECURITY_WRITE,
+      ADMIN_PERMISSIONS.SECURITY_WRITE,
+      'SCIM bearer tokens'
+    ),
+    WRITE_METHODS
   ),
   ...byMethod(
     '/api/admin/scim-settings',
@@ -1167,19 +1761,27 @@ export const ADMIN_ROUTE_ACCESS_RULES: AdminRouteAccessRule[] = [
     ADMIN_PERMISSIONS.SETTINGS_WRITE,
     'logout notification failures'
   ),
-  ...byMethod(
-    '/api/admin/check-api-keys',
-    ADMIN_PERMISSIONS.SECURITY_READ,
-    ADMIN_PERMISSIONS.SECURITY_WRITE,
-    ADMIN_PERMISSIONS.SECURITY_WRITE,
-    'check API keys'
+  ...forCapability(
+    'machine_credentials',
+    byMethod(
+      '/api/admin/check-api-keys',
+      ADMIN_PERMISSIONS.SECURITY_READ,
+      ADMIN_PERMISSIONS.SECURITY_WRITE,
+      ADMIN_PERMISSIONS.SECURITY_WRITE,
+      'check API keys'
+    ),
+    WRITE_METHODS
   ),
-  ...byMethod(
-    '/api/admin/check-api-keys/*',
-    ADMIN_PERMISSIONS.SECURITY_READ,
-    ADMIN_PERMISSIONS.SECURITY_WRITE,
-    ADMIN_PERMISSIONS.SECURITY_WRITE,
-    'check API keys'
+  ...forCapability(
+    'machine_credentials',
+    byMethod(
+      '/api/admin/check-api-keys/*',
+      ADMIN_PERMISSIONS.SECURITY_READ,
+      ADMIN_PERMISSIONS.SECURITY_WRITE,
+      ADMIN_PERMISSIONS.SECURITY_WRITE,
+      'check API keys'
+    ),
+    WRITE_METHODS
   ),
   ...byMethod(
     '/api/admin/security',
@@ -1212,19 +1814,30 @@ export const ADMIN_ROUTE_ACCESS_RULES: AdminRouteAccessRule[] = [
     'verifiable credential status'
   ),
 
-  ...byMethod(
-    '/api/admin/external-providers',
-    ADMIN_PERMISSIONS.EXTERNAL_PROVIDERS_READ,
-    ADMIN_PERMISSIONS.EXTERNAL_PROVIDERS_WRITE,
-    ADMIN_PERMISSIONS.EXTERNAL_PROVIDERS_DELETE,
-    'external identity providers'
+  // Adding or changing an external identity provider (create, update, OIDC discovery, dynamic
+  // registration at the provider) needs the external_identity_providers capability; reads and
+  // deletes stay open.
+  ...forCapability(
+    'external_identity_providers',
+    byMethod(
+      '/api/admin/external-providers',
+      ADMIN_PERMISSIONS.EXTERNAL_PROVIDERS_READ,
+      ADMIN_PERMISSIONS.EXTERNAL_PROVIDERS_WRITE,
+      ADMIN_PERMISSIONS.EXTERNAL_PROVIDERS_DELETE,
+      'external identity providers'
+    ),
+    WRITE_METHODS
   ),
-  ...byMethod(
-    '/api/admin/external-providers/*',
-    ADMIN_PERMISSIONS.EXTERNAL_PROVIDERS_READ,
-    ADMIN_PERMISSIONS.EXTERNAL_PROVIDERS_WRITE,
-    ADMIN_PERMISSIONS.EXTERNAL_PROVIDERS_DELETE,
-    'external identity providers'
+  ...forCapability(
+    'external_identity_providers',
+    byMethod(
+      '/api/admin/external-providers/*',
+      ADMIN_PERMISSIONS.EXTERNAL_PROVIDERS_READ,
+      ADMIN_PERMISSIONS.EXTERNAL_PROVIDERS_WRITE,
+      ADMIN_PERMISSIONS.EXTERNAL_PROVIDERS_DELETE,
+      'external identity providers'
+    ),
+    WRITE_METHODS
   ),
   ...byMethod(
     '/api/admin/external-token-refresh',
@@ -1254,12 +1867,72 @@ export const ADMIN_ROUTE_ACCESS_RULES: AdminRouteAccessRule[] = [
     ADMIN_PERMISSIONS.ADMIN_USERS_DELETE,
     'admin users'
   ),
+  // Another admin's security keys: read with admin users read, revoke with admin users write
+  // (and L2 in the handler); ahead of the generic rule, whose DELETE means deleting the admin.
+  rule({
+    pattern: '/api/admin/admins/:id/second-factors',
+    methods: READ_METHODS,
+    permissions: [ADMIN_PERMISSIONS.ADMIN_USERS_READ],
+    description: "another admin's second factors read",
+  }),
+  rule({
+    pattern: '/api/admin/admins/:id/second-factors/:factorId',
+    methods: DELETE_METHODS,
+    permissions: [ADMIN_PERMISSIONS.ADMIN_USERS_WRITE],
+    description: "another admin's second factor revoke",
+  }),
   ...byMethod(
     '/api/admin/admins/*',
     ADMIN_PERMISSIONS.ADMIN_USERS_READ,
     ADMIN_PERMISSIONS.ADMIN_USERS_WRITE,
     ADMIN_PERMISSIONS.ADMIN_USERS_DELETE,
     'admin users'
+  ),
+  rule({
+    pattern: '/api/admin/admin-second-factor-recoveries',
+    methods: READ_METHODS,
+    permissions: [ADMIN_PERMISSIONS.ADMIN_USERS_READ],
+    description: 'admin second-factor recovery requests read',
+  }),
+  rule({
+    pattern: '/api/admin/admin-second-factor-recoveries/*',
+    methods: WRITE_METHODS,
+    permissions: [ADMIN_PERMISSIONS.ADMIN_USERS_WRITE],
+    description: 'admin second-factor recovery request cancel',
+  }),
+  // Notices: each admin reads their own audience's; the handlers check resolving against it.
+  rule({
+    pattern: '/api/admin/notices',
+    methods: READ_METHODS,
+    authenticated: true,
+    description: 'admin console notices read',
+  }),
+  rule({
+    pattern: '/api/admin/notices',
+    methods: WRITE_METHODS,
+    permissions: [ADMIN_PERMISSIONS.SETTINGS_WRITE],
+    description: 'admin console announcement publish',
+  }),
+  rule({
+    pattern: '/api/admin/notices/:id/deliveries',
+    methods: READ_METHODS,
+    permissions: [ADMIN_PERMISSIONS.SETTINGS_READ],
+    description: 'admin console notice delivery status',
+  }),
+  authenticated('/api/admin/notices/*', 'admin console notice read, dismiss and resolve'),
+  ...byMethod(
+    '/api/admin/notice-channels',
+    ADMIN_PERMISSIONS.SETTINGS_READ,
+    ADMIN_PERMISSIONS.SETTINGS_WRITE,
+    ADMIN_PERMISSIONS.SETTINGS_WRITE,
+    'admin notice Slack channels'
+  ),
+  ...byMethod(
+    '/api/admin/notice-channels/*',
+    ADMIN_PERMISSIONS.SETTINGS_READ,
+    ADMIN_PERMISSIONS.SETTINGS_WRITE,
+    ADMIN_PERMISSIONS.SETTINGS_WRITE,
+    'admin notice Slack channel'
   ),
   rule({
     pattern: '/api/admin/admin-invitations',
@@ -1292,6 +1965,22 @@ export const ADMIN_ROUTE_ACCESS_RULES: AdminRouteAccessRule[] = [
     ADMIN_PERMISSIONS.ADMIN_ROLES_WRITE,
     ADMIN_PERMISSIONS.ADMIN_ROLES_DELETE,
     'admin roles'
+  ),
+  // Admin groups: read with admin users read; every change gives or takes roles away, so it is
+  // held to admin roles write as a direct assignment is (and to the role checks in the handler).
+  ...byMethod(
+    '/api/admin/admin-groups',
+    ADMIN_PERMISSIONS.ADMIN_USERS_READ,
+    ADMIN_PERMISSIONS.ADMIN_ROLES_WRITE,
+    ADMIN_PERMISSIONS.ADMIN_ROLES_WRITE,
+    'admin groups'
+  ),
+  ...byMethod(
+    '/api/admin/admin-groups/*',
+    ADMIN_PERMISSIONS.ADMIN_USERS_READ,
+    ADMIN_PERMISSIONS.ADMIN_ROLES_WRITE,
+    ADMIN_PERMISSIONS.ADMIN_ROLES_WRITE,
+    'admin groups'
   ),
   ...byMethod(
     '/api/admin/ip-allowlist',
@@ -1416,6 +2105,20 @@ export const ADMIN_ROUTE_ACCESS_RULES: AdminRouteAccessRule[] = [
     'operational logs'
   ),
   ...byMethod(
+    '/api/admin/system-logs',
+    ADMIN_PERMISSIONS.SYSTEM_LOGS_READ,
+    ADMIN_PERMISSIONS.SYSTEM_LOGS_READ,
+    ADMIN_PERMISSIONS.SYSTEM_LOGS_READ,
+    'system logs'
+  ),
+  ...byMethod(
+    '/api/admin/system-logs/*',
+    ADMIN_PERMISSIONS.SYSTEM_LOGS_READ,
+    ADMIN_PERMISSIONS.SYSTEM_LOGS_READ,
+    ADMIN_PERMISSIONS.SYSTEM_LOGS_READ,
+    'system logs'
+  ),
+  ...byMethod(
     '/api/admin/storage-destinations',
     ADMIN_PERMISSIONS.STORAGE_DESTINATIONS_LIST,
     ADMIN_PERMISSIONS.STORAGE_DESTINATIONS_CREATE,
@@ -1451,6 +2154,14 @@ export const ADMIN_ROUTE_ACCESS_RULES: AdminRouteAccessRule[] = [
     'platform D1 read replication',
     PLATFORM_ADMIN_ROLES
   ),
+  ...byMethod(
+    '/api/admin/platform/service-site',
+    ADMIN_PERMISSIONS.CONTROL_PLANE_READ,
+    ADMIN_PERMISSIONS.CONTROL_PLANE_PROVISION,
+    ADMIN_PERMISSIONS.CONTROL_PLANE_PROVISION,
+    'platform service site attachment',
+    PLATFORM_ADMIN_ROLES
+  ),
   rule({
     pattern: '/api/admin/platform/control-plane/capacity/preview',
     methods: ['POST'],
@@ -1479,6 +2190,14 @@ export const ADMIN_ROUTE_ACCESS_RULES: AdminRouteAccessRule[] = [
     permissions: [ADMIN_PERMISSIONS.CONTROL_PLANE_ROTATE],
     roles: PLATFORM_ADMIN_ROLES,
     description: 'platform control plane lookup HMAC generation observation',
+  }),
+  // The last-resort second-factor recovery: only the exact permission, which the setup tool's
+  // short-lived principal holds (no role, no wildcard); the handler also requires a machine token.
+  rule({
+    pattern: '/api/admin/platform/last-resort-recovery/second-factors',
+    methods: ['POST'],
+    permissions: [ADMIN_PERMISSIONS.ADMIN_LAST_RESORT_RECOVERY],
+    description: 'last-resort admin second-factor recovery',
   }),
   ...byMethod(
     '/api/admin/platform/control-plane/*',
@@ -1574,28 +2293,37 @@ export const ADMIN_ROUTE_ACCESS_RULES: AdminRouteAccessRule[] = [
     'diagnostic logging'
   ),
 
-  ...byMethod(
-    '/api/admin/webhooks',
-    ADMIN_PERMISSIONS.WEBHOOKS_READ,
-    ADMIN_PERMISSIONS.WEBHOOKS_WRITE,
-    ADMIN_PERMISSIONS.WEBHOOKS_DELETE,
-    'webhooks'
-  ),
-  ...byMethod(
-    '/api/admin/webhooks/*',
-    ADMIN_PERMISSIONS.WEBHOOKS_READ,
-    ADMIN_PERMISSIONS.WEBHOOKS_WRITE,
-    ADMIN_PERMISSIONS.WEBHOOKS_DELETE,
-    'webhooks'
-  ),
+  ...forCapability('webhooks', [
+    ...byMethod(
+      '/api/admin/webhooks',
+      ADMIN_PERMISSIONS.WEBHOOKS_READ,
+      ADMIN_PERMISSIONS.WEBHOOKS_WRITE,
+      ADMIN_PERMISSIONS.WEBHOOKS_DELETE,
+      'webhooks'
+    ),
+    ...byMethod(
+      '/api/admin/webhooks/*',
+      ADMIN_PERMISSIONS.WEBHOOKS_READ,
+      ADMIN_PERMISSIONS.WEBHOOKS_WRITE,
+      ADMIN_PERMISSIONS.WEBHOOKS_DELETE,
+      'webhooks'
+    ),
+  ]),
 
-  ...byMethod(
-    '/api/admin/jobs',
-    ADMIN_PERMISSIONS.JOBS_READ,
-    ADMIN_PERMISSIONS.JOBS_WRITE,
-    ADMIN_PERMISSIONS.JOBS_WRITE,
-    'admin jobs',
-    TENANT_ADMIN_ROLES
+  // Every write (POST/PUT/PATCH) under the jobs prefix creates bulk work (user import and its
+  // upload, bulk update, report generation): it needs the bulk_jobs
+  // capability. Reads and DELETE stay open while it is off.
+  ...forCapability(
+    'bulk_jobs',
+    byMethod(
+      '/api/admin/jobs',
+      ADMIN_PERMISSIONS.JOBS_READ,
+      ADMIN_PERMISSIONS.JOBS_WRITE,
+      ADMIN_PERMISSIONS.JOBS_WRITE,
+      'admin jobs',
+      TENANT_ADMIN_ROLES
+    ),
+    WRITE_METHODS
   ),
   rule({
     pattern: '/api/admin/jobs/schedules',
@@ -1603,13 +2331,17 @@ export const ADMIN_ROUTE_ACCESS_RULES: AdminRouteAccessRule[] = [
     roles: PLATFORM_ADMIN_ROLES,
     description: 'platform R2 maintenance schedules and storage metrics',
   }),
-  ...byMethod(
-    '/api/admin/jobs/*',
-    ADMIN_PERMISSIONS.JOBS_READ,
-    ADMIN_PERMISSIONS.JOBS_WRITE,
-    ADMIN_PERMISSIONS.JOBS_WRITE,
-    'admin jobs',
-    TENANT_ADMIN_ROLES
+  ...forCapability(
+    'bulk_jobs',
+    byMethod(
+      '/api/admin/jobs/*',
+      ADMIN_PERMISSIONS.JOBS_READ,
+      ADMIN_PERMISSIONS.JOBS_WRITE,
+      ADMIN_PERMISSIONS.JOBS_WRITE,
+      'admin jobs',
+      TENANT_ADMIN_ROLES
+    ),
+    WRITE_METHODS
   ),
   ...byMethod(
     '/api/admin/support-ops',
@@ -1861,6 +2593,27 @@ export const ADMIN_ROUTE_ACCESS_RULES: AdminRouteAccessRule[] = [
     ADMIN_PERMISSIONS.ADMIN_AUDIT_READ,
     'Agent-safe Admin audit search'
   ),
+  // The resource registry of self-contract checks: changes also need a tenant administrator
+  // role (requireTenantAdminForChanges in index.ts); registered resources are read only here.
+  ...byMethod(
+    '/api/admin/check-resource-types',
+    ADMIN_PERMISSIONS.ROLES_READ,
+    ADMIN_PERMISSIONS.ROLES_WRITE,
+    ADMIN_PERMISSIONS.ROLES_DELETE,
+    'check resource types'
+  ),
+  ...byMethod(
+    '/api/admin/check-resource-types/*',
+    ADMIN_PERMISSIONS.ROLES_READ,
+    ADMIN_PERMISSIONS.ROLES_WRITE,
+    ADMIN_PERMISSIONS.ROLES_DELETE,
+    'check resource types'
+  ),
+  readOnly(
+    '/api/admin/check-resources',
+    ADMIN_PERMISSIONS.ROLES_READ,
+    'registered check resources'
+  ),
   ...byMethod(
     '/api/admin/rebac',
     ADMIN_PERMISSIONS.ROLES_READ,
@@ -1924,20 +2677,6 @@ export const ADMIN_ROUTE_ACCESS_RULES: AdminRouteAccessRule[] = [
     'consent statements'
   ),
   ...byMethod(
-    '/api/admin/consent-policies',
-    ADMIN_PERMISSIONS.SETTINGS_READ,
-    ADMIN_PERMISSIONS.SETTINGS_WRITE,
-    ADMIN_PERMISSIONS.SETTINGS_WRITE,
-    'consent policies'
-  ),
-  ...byMethod(
-    '/api/admin/consent-policies/*',
-    ADMIN_PERMISSIONS.SETTINGS_READ,
-    ADMIN_PERMISSIONS.SETTINGS_WRITE,
-    ADMIN_PERMISSIONS.SETTINGS_WRITE,
-    'consent policies'
-  ),
-  ...byMethod(
     '/api/admin/client-trust-policies',
     ADMIN_PERMISSIONS.SETTINGS_READ,
     ADMIN_PERMISSIONS.SETTINGS_WRITE,
@@ -1945,25 +2684,18 @@ export const ADMIN_ROUTE_ACCESS_RULES: AdminRouteAccessRule[] = [
     'client trust policies'
   ),
   ...byMethod(
+    '/api/admin/wallet-attestation-allowlist',
+    ADMIN_PERMISSIONS.SETTINGS_READ,
+    ADMIN_PERMISSIONS.SETTINGS_WRITE,
+    ADMIN_PERMISSIONS.SETTINGS_WRITE,
+    'wallet attestation allowlist'
+  ),
+  ...byMethod(
     '/api/admin/sign-in-confirmation-policies',
     ADMIN_PERMISSIONS.SETTINGS_READ,
     ADMIN_PERMISSIONS.SETTINGS_WRITE,
     ADMIN_PERMISSIONS.SETTINGS_WRITE,
     'sign-in confirmation policies'
-  ),
-  ...byMethod(
-    '/api/admin/consent-requirements',
-    ADMIN_PERMISSIONS.SETTINGS_READ,
-    ADMIN_PERMISSIONS.SETTINGS_WRITE,
-    ADMIN_PERMISSIONS.SETTINGS_WRITE,
-    'consent requirements'
-  ),
-  ...byMethod(
-    '/api/admin/consent-requirements/*',
-    ADMIN_PERMISSIONS.SETTINGS_READ,
-    ADMIN_PERMISSIONS.SETTINGS_WRITE,
-    ADMIN_PERMISSIONS.SETTINGS_WRITE,
-    'consent requirements'
   ),
   ...byMethod(
     '/api/admin/plugins',
@@ -2065,6 +2797,17 @@ export function findAdminRouteAccessRule(
   );
 }
 
+/**
+ * The permission a request runs on when it is one of the seven tenant provisioning and deletion
+ * routes, otherwise null. `pathname` is the router's own path (`c.req.path`), matched by the same
+ * compiled patterns as the declared gate: an escaped, longer or trailing-slash spelling, or
+ * another method, is not one of them.
+ */
+export function tenantProvisioningRoutePermission(method: string, pathname: string): string | null {
+  const matched = findAdminRouteAccessRule(method, pathname);
+  return (matched && TENANT_PROVISIONING_PERMISSION.get(matched)) || null;
+}
+
 function hasAnyPermission(permissions: string[], required: string[]): boolean {
   return required.some((permission) => hasAdminPermission(permissions, permission));
 }
@@ -2114,7 +2857,7 @@ function insufficientPermissionsResponse(
     .module('ADMIN-ROUTE-ACCESS')
     .warn('Declared Admin route access denied', {
       method: c.req.method,
-      path: new URL(c.req.url).pathname,
+      path: c.req.path,
       authMethod: authContext?.authMethod,
       requiredPermissions: accessRule?.permissions ?? accessRule?.anyPermissions ?? [],
       actualPermissions: authContext?.permissions ?? [],
@@ -2128,6 +2871,31 @@ function insufficientPermissionsResponse(
   );
 }
 
+function capabilityRefusedResponse(
+  c: Context<{ Bindings: Env }>,
+  refusal: NonNullable<Awaited<ReturnType<typeof capabilityRefusal>>>
+): Response {
+  getLogger(c).module('ADMIN-ROUTE-ACCESS').warn('Admin route refused by a capability switch', {
+    method: c.req.method,
+    path: c.req.path,
+    capability: refusal.body.capability,
+    reason: refusal.body.error,
+  });
+  return c.json(refusal.body, refusal.status, refusal.status === 503 ? { 'Retry-After': '5' } : {});
+}
+
+/**
+ * The gate decides on the path the router dispatches on: Hono's own `c.req.path` (escapes of
+ * ordinary characters decoded; an escaped reserved character such as %2F stays escaped and stays
+ * inside its segment; `%25` stays `%25`). Matching the raw URL pathname instead let an escaped
+ * static segment (`/users/x/%6cegal-holds`) miss the specific rule of its route and fall to a
+ * weaker catch-all while the router still reached the specific handler.
+ *
+ * A raw path with a malformed escape is refused first (see `hasMalformedPercentEscape` for why a
+ * decision on `c.req.path` alone could be fooled by Hono repairing it). Double-encoded text such
+ * as `report%2520final` is allowed: it is one segment for the gate and the router, the handler's
+ * param is the once-decoded `report%20final`, and `%2564cr` never becomes the name `dcr`.
+ */
 export function enforceDeclaredAdminRouteAccess() {
   return async (c: Context<{ Bindings: Env }>, next: Next) => {
     const authContext = (c as unknown as { get: (key: string) => unknown }).get('adminAuth') as
@@ -2144,13 +2912,32 @@ export function enforceDeclaredAdminRouteAccess() {
       );
     }
 
-    const pathname = new URL(c.req.url).pathname;
+    if (hasMalformedPercentEscape(c.req.url)) {
+      return c.json(
+        { error: 'invalid_request', error_description: 'The request path is malformed.' },
+        400
+      );
+    }
+    const pathname = c.req.path;
     const accessRule = findAdminRouteAccessRule(c.req.method, pathname);
     if (!accessRule) {
       return insufficientPermissionsResponse(c);
     }
 
-    if (!isAllowedByRule(authContext, accessRule)) {
+    // A capability the platform has turned off is closed to everyone but a caller with global
+    // platform authority. It is judged before the permission, so the caller learns the real reason
+    // (the list of disabled capabilities is in the admin session for any signed-in caller anyway).
+    // When the switch cannot be read, a caller who would be allowed gets 503 (never "enabled");
+    // one the rule refuses anyway is refused as before.
+    const allowedByRule = isAllowedByRule(authContext, accessRule);
+    if (accessRule.capability) {
+      const refusal = await capabilityRefusal(c.env, authContext, accessRule.capability, {
+        permitted: allowedByRule,
+      });
+      if (refusal) return capabilityRefusedResponse(c, refusal);
+    }
+
+    if (!allowedByRule) {
       return insufficientPermissionsResponse(c, accessRule);
     }
 

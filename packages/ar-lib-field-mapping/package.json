@@ -1,6 +1,6 @@
 {
   "name": "@authrim/ar-lib-field-mapping",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "type": "module",
   "exports": {
     "./contract": {
@@ -35,13 +35,15 @@
     "lint": "eslint src --pass-on-unpruned-suppressions",
     "lint:prune-suppressions": "eslint src --prune-suppressions",
     "test": "vitest run",
+    "test:mutation": "mutator",
+    "test:mutation:diff": "mutator --since origin/develop --include-test-changes",
     "test:watch": "vitest",
     "clean": "rm -rf dist"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20260903.1",
     "@types/node": "^20.19.25",
-    "typescript": "^5.9.3",
+    "typescript": "^6.0.3",
     "vitest": "^4.1.12",
     "yaml": "2.9.1"
   }

@@ -9,6 +9,21 @@ import { DurableObject } from 'cloudflare:workers';
 import type { SqlStorageValue } from '@cloudflare/workers-types';
 import { createLogger } from '@authrim/ar-lib-core';
 import type { Env, VPRequestState } from '../../types';
+import {
+  AdminVPRequestTable,
+  type AdminVPMode,
+  type AdminVPRequestInput,
+  type AdminVPResult,
+  type AdminVPStatus,
+  type ReserveAdminVPResult,
+} from '../admin/admin-vp-request-store';
+import {
+  HaipLoginRequestTable,
+  type HaipLoginRequestInput,
+  type HaipLoginResult,
+  type HaipLoginStatus,
+  type ReserveHaipLoginResult,
+} from '../haip-login/haip-login-request-store';
 
 const log = createLogger().module('VC-VP-COORDINATOR');
 const DEFAULT_LEASE_MS = 60_000;
@@ -131,8 +146,13 @@ function minimizeVerifiedClaimNames(
 }
 
 export class VPRequestStoreV2 extends DurableObject<Env> {
+  private readonly admin: AdminVPRequestTable;
+  private readonly haipLogin: HaipLoginRequestTable;
+
   constructor(ctx: DurableObjectState, env?: Env) {
     super(ctx, env ?? ({} as Env));
+    this.admin = new AdminVPRequestTable(ctx.storage.sql);
+    this.haipLogin = new HaipLoginRequestTable(ctx.storage.sql);
     void ctx.blockConcurrencyWhile(async () => {
       this.initializeSchema();
     });
@@ -142,6 +162,198 @@ export class VPRequestStoreV2 extends DurableObject<Env> {
     initializeCredentialStoreSchema(this.ctx.storage, VP_INITIAL_SCHEMA, VP_PRIMARY_KEY_MIGRATION, [
       'vp_requests',
     ]);
+    this.admin.initialize();
+    this.haipLogin.initialize();
+  }
+
+  // ---- Administrator presentations (second factor of an admin step-up) ----
+
+  createAdminRequestRpc(input: AdminVPRequestInput): void {
+    this.admin.create(input);
+    this.scheduleAlarm(input.expiresAt);
+  }
+
+  getAdminRequestObjectRpc(input: { id: string; tenantId: string; now: number }): string | null {
+    return this.admin.requestObject(input.id, input.tenantId, input.now);
+  }
+
+  reserveAdminResponseRpc(input: {
+    id: string;
+    tenantId: string;
+    responseFingerprint: string;
+    now: number;
+    mode?: AdminVPMode;
+  }): ReserveAdminVPResult {
+    return this.admin.reserve(
+      input.id,
+      input.tenantId,
+      input.responseFingerprint,
+      input.now,
+      input.mode ?? 'direct_post'
+    );
+  }
+
+  completeAdminResponseRpc(input: {
+    id: string;
+    tenantId: string;
+    reservationId: string;
+    holderJkt: string;
+    credentialId: string;
+    now: number;
+  }): boolean {
+    return this.admin.complete(
+      input.id,
+      input.tenantId,
+      input.reservationId,
+      { holderJkt: input.holderJkt, credentialId: input.credentialId },
+      input.now
+    );
+  }
+
+  failAdminResponseRpc(input: {
+    id: string;
+    tenantId: string;
+    reservationId: string;
+    errorCode: string;
+  }): boolean {
+    return this.admin.fail(input.id, input.tenantId, input.reservationId, input.errorCode);
+  }
+
+  releaseAdminResponseRpc(input: {
+    id: string;
+    tenantId: string;
+    reservationId: string;
+    now: number;
+  }): boolean {
+    return this.admin.release(input.id, input.tenantId, input.reservationId, input.now);
+  }
+
+  getAdminStatusRpc(input: {
+    id: string;
+    tenantId: string;
+    adminUserId: string;
+    sessionId: string;
+    now: number;
+  }): { status: AdminVPStatus; expiresAt: number; errorCode?: string } | null {
+    return this.admin.status(
+      input.id,
+      input.tenantId,
+      input.adminUserId,
+      input.sessionId,
+      input.now
+    );
+  }
+
+  consumeAdminResultRpc(input: {
+    id: string;
+    tenantId: string;
+    adminUserId: string;
+    sessionId: string;
+    now: number;
+  }): AdminVPResult | null {
+    return this.admin.consume(
+      input.id,
+      input.tenantId,
+      input.adminUserId,
+      input.sessionId,
+      input.now
+    );
+  }
+
+  // ---- Login by a HAIP presentation (administrator sign-in) ----
+
+  createHaipLoginRequestRpc(input: HaipLoginRequestInput): void {
+    this.haipLogin.create(input);
+    this.scheduleAlarm(input.expiresAt);
+  }
+
+  getHaipLoginRequestObjectRpc(input: {
+    id: string;
+    tenantId: string;
+    now: number;
+  }): string | null {
+    return this.haipLogin.requestObject(input.id, input.tenantId, input.now);
+  }
+
+  reserveHaipLoginResponseRpc(input: {
+    id: string;
+    tenantId: string;
+    responseFingerprint: string;
+    now: number;
+  }): ReserveHaipLoginResult {
+    return this.haipLogin.reserve(input.id, input.tenantId, input.responseFingerprint, input.now);
+  }
+
+  completeHaipLoginResponseRpc(input: {
+    id: string;
+    tenantId: string;
+    reservationId: string;
+    adminUserId: string;
+    holderJkt: string;
+    credentialId: string;
+    responseCodeHash?: string;
+    now: number;
+  }): boolean {
+    return this.haipLogin.complete(
+      input.id,
+      input.tenantId,
+      input.reservationId,
+      {
+        adminUserId: input.adminUserId,
+        holderJkt: input.holderJkt,
+        credentialId: input.credentialId,
+        ...(input.responseCodeHash ? { responseCodeHash: input.responseCodeHash } : {}),
+      },
+      input.now
+    );
+  }
+
+  failHaipLoginResponseRpc(input: {
+    id: string;
+    tenantId: string;
+    reservationId: string;
+    errorCode: string;
+  }): boolean {
+    return this.haipLogin.fail(input.id, input.tenantId, input.reservationId, input.errorCode);
+  }
+
+  releaseHaipLoginResponseRpc(input: {
+    id: string;
+    tenantId: string;
+    reservationId: string;
+    now: number;
+  }): boolean {
+    return this.haipLogin.release(input.id, input.tenantId, input.reservationId, input.now);
+  }
+
+  getHaipLoginStatusRpc(input: {
+    id: string;
+    tenantId: string;
+    bindingHash: string;
+    now: number;
+  }): {
+    status: HaipLoginStatus;
+    flow: 'cross_device' | 'same_device';
+    expiresAt: number;
+    errorCode?: string;
+  } | null {
+    return this.haipLogin.status(input.id, input.tenantId, input.bindingHash, input.now);
+  }
+
+  consumeHaipLoginResultRpc(input: {
+    id: string;
+    tenantId: string;
+    bindingHash: string;
+    responseCodeHash?: string;
+    now: number;
+  }): HaipLoginResult | null {
+    return this.haipLogin.consume(
+      input.id,
+      input.tenantId,
+      input.bindingHash,
+      input.responseCodeHash,
+      input.now
+    );
   }
 
   createRequestRpc(input: VPRequestState): VPRequestState {
@@ -274,18 +486,21 @@ export class VPRequestStoreV2 extends DurableObject<Env> {
       row.expires_at
     );
     try {
-      const cursor = this.ctx.storage.sql.exec(
-        `UPDATE vp_requests SET status = 'processing', response_fingerprint = ?,
+      const updated = this.ctx.storage.sql
+        .exec(
+          `UPDATE vp_requests SET status = 'processing', response_fingerprint = ?,
          reservation_id = ?, lease_expires_at = ? WHERE id = ? AND tenant_id = ?
-         AND status = 'pending' AND expires_at > ?`,
-        fingerprint,
-        reservationId,
-        leaseExpiresAt,
-        id,
-        tenantId,
-        input.now
-      );
-      if (cursor.rowsWritten !== 1) return { reserved: false, reason: 'unavailable' };
+         AND status = 'pending' AND expires_at > ?
+       RETURNING id`,
+          fingerprint,
+          reservationId,
+          leaseExpiresAt,
+          id,
+          tenantId,
+          input.now
+        )
+        .toArray().length;
+      if (updated !== 1) return { reserved: false, reason: 'unavailable' };
       return {
         reserved: true,
         reservationId,
@@ -312,17 +527,20 @@ export class VPRequestStoreV2 extends DurableObject<Env> {
       input.verifiedClaimNames,
       extractRequestedClaimNames(row)
     );
-    const cursor = this.ctx.storage.sql.exec(
-      `UPDATE vp_requests SET status = 'verified', reservation_id = NULL,
+    const updated = this.ctx.storage.sql
+      .exec(
+        `UPDATE vp_requests SET status = 'verified', reservation_id = NULL,
        lease_expires_at = NULL, verified_claim_names_json = ?, error_code = NULL,
        error_description = NULL WHERE id = ? AND tenant_id = ? AND status = 'processing'
-       AND reservation_id = ?`,
-      minimizedClaimNames ? JSON.stringify(minimizedClaimNames) : null,
-      required(input.id, 'request_id'),
-      required(input.tenantId, 'tenant_id'),
-      required(input.reservationId, 'reservation_id')
-    );
-    return cursor.rowsWritten === 1;
+       AND reservation_id = ?
+       RETURNING id`,
+        minimizedClaimNames ? JSON.stringify(minimizedClaimNames) : null,
+        required(input.id, 'request_id'),
+        required(input.tenantId, 'tenant_id'),
+        required(input.reservationId, 'reservation_id')
+      )
+      .toArray().length;
+    return updated === 1;
   }
 
   failResponseRpc(input: {
@@ -332,30 +550,36 @@ export class VPRequestStoreV2 extends DurableObject<Env> {
     errorCode: string;
     errorDescription?: string;
   }): boolean {
-    const cursor = this.ctx.storage.sql.exec(
-      `UPDATE vp_requests SET status = 'failed', reservation_id = NULL,
+    const updated = this.ctx.storage.sql
+      .exec(
+        `UPDATE vp_requests SET status = 'failed', reservation_id = NULL,
        lease_expires_at = NULL, error_code = ?, error_description = ?
-       WHERE id = ? AND tenant_id = ? AND status = 'processing' AND reservation_id = ?`,
-      required(input.errorCode, 'error_code'),
-      input.errorDescription?.slice(0, 500) ?? null,
-      required(input.id, 'request_id'),
-      required(input.tenantId, 'tenant_id'),
-      required(input.reservationId, 'reservation_id')
-    );
-    return cursor.rowsWritten === 1;
+       WHERE id = ? AND tenant_id = ? AND status = 'processing' AND reservation_id = ?
+       RETURNING id`,
+        required(input.errorCode, 'error_code'),
+        input.errorDescription?.slice(0, 500) ?? null,
+        required(input.id, 'request_id'),
+        required(input.tenantId, 'tenant_id'),
+        required(input.reservationId, 'reservation_id')
+      )
+      .toArray().length;
+    return updated === 1;
   }
 
   releaseResponseRpc(input: { id: string; tenantId: string; reservationId: string }): boolean {
-    const cursor = this.ctx.storage.sql.exec(
-      `UPDATE vp_requests SET status = 'pending', response_fingerprint = NULL,
+    const updated = this.ctx.storage.sql
+      .exec(
+        `UPDATE vp_requests SET status = 'pending', response_fingerprint = NULL,
        reservation_id = NULL, lease_expires_at = NULL WHERE id = ? AND tenant_id = ?
-       AND status = 'processing' AND reservation_id = ? AND expires_at > ?`,
-      required(input.id, 'request_id'),
-      required(input.tenantId, 'tenant_id'),
-      required(input.reservationId, 'reservation_id'),
-      Date.now()
-    );
-    return cursor.rowsWritten === 1;
+       AND status = 'processing' AND reservation_id = ? AND expires_at > ?
+       RETURNING id`,
+        required(input.id, 'request_id'),
+        required(input.tenantId, 'tenant_id'),
+        required(input.reservationId, 'reservation_id'),
+        Date.now()
+      )
+      .toArray().length;
+    return updated === 1;
   }
 
   async alarm(): Promise<void> {
@@ -366,7 +590,7 @@ export class VPRequestStoreV2 extends DurableObject<Env> {
       now
     );
     this.ctx.storage.sql.exec(`DELETE FROM vp_requests WHERE expires_at < ?`, now - RETENTION_MS);
-    const nextAlarm = this.ctx.storage.sql
+    const nextRelyingParty = this.ctx.storage.sql
       .exec<{ next_at: number | null }>(
         `SELECT MIN(CASE WHEN expires_at > ? THEN expires_at ELSE expires_at + ? END) AS next_at
          FROM vp_requests WHERE expires_at + ? > ?`,
@@ -376,7 +600,14 @@ export class VPRequestStoreV2 extends DurableObject<Env> {
         now
       )
       .one().next_at;
-    if (nextAlarm !== null) await this.ctx.storage.setAlarm(Math.max(nextAlarm, now + 1_000));
+    const nextAdmin = this.admin.sweep(now);
+    const nextLogin = this.haipLogin.sweep(now);
+    const candidates = [nextRelyingParty, nextAdmin, nextLogin].filter(
+      (value): value is number => value !== null
+    );
+    if (candidates.length > 0) {
+      await this.ctx.storage.setAlarm(Math.max(Math.min(...candidates), now + 1_000));
+    }
   }
 
   async fetch(request: Request): Promise<Response> {

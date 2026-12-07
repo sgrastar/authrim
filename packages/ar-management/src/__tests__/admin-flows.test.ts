@@ -6,6 +6,7 @@ const mocks = vi.hoisted(() => {
     queryOne: vi.fn(),
     execute: vi.fn(),
     transaction: vi.fn(),
+    batch: vi.fn(),
   };
   return {
     db,
@@ -29,10 +30,29 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
       })),
     })),
     getTenantIdFromContext: vi.fn(() => 'tenant-1'),
+    // The tenant's profiles (admin database): only `members` (authentication methods) and
+    // `short` (session) exist.
+    requireDedicatedAdminDatabaseAdapter: vi.fn(() => ({
+      queryOne: vi.fn(async (sql: string, params: unknown[]) =>
+        params[1] === (sql.includes('session_profiles') ? 'short' : 'members')
+          ? {
+              id: params[1],
+              name: 'Profile',
+              values_json: '{}',
+              version: 1,
+              created_by: null,
+              created_at: 0,
+              updated_at: 0,
+            }
+          : null
+      ),
+    })),
   };
 });
 
+import { buildLoginFlowEditor } from '@authrim/ar-lib-core';
 import {
+  adminRpServiceFlowGetHandler,
   adminFlowAssignmentDeleteHandler,
   adminFlowAssignmentUpsertHandler,
   adminFlowCreateHandler,
@@ -40,9 +60,14 @@ import {
   adminFlowExportHandler,
   adminFlowImportHandler,
   adminFlowPublishHandler,
+  adminFlowProtectionHandler,
   adminFlowUpdateHandler,
   adminFlowValidateHandler,
+  seedDefaultRegistrationFlow,
 } from '../admin-flows';
+
+// Admin operations are recorded through the forwarding shim (see the helper).
+vi.mock('../admin-operation-audit', () => import('./helpers/legacy-admin-audit-shim'));
 
 interface TestFlowRow {
   id: string;
@@ -99,7 +124,7 @@ function createContext(options: {
     req: {
       json: vi.fn(async () => options.body ?? {}),
       param: vi.fn((name: string) => options.params?.[name]),
-      query: vi.fn(() => options.query ?? {}),
+      query: vi.fn((name?: string) => (name ? options.query?.[name] : (options.query ?? {}))),
     },
     get: vi.fn((name: string) => (name === 'adminAuth' ? { userId: 'admin-1' } : undefined)),
     json,
@@ -364,6 +389,15 @@ function installDbMock() {
   mocks.db.transaction.mockImplementation(async (fn: (tx: typeof mocks.db) => Promise<unknown>) => {
     return fn(mocks.db);
   });
+  mocks.db.batch.mockImplementation(
+    async (statements: Array<{ sql: string; params?: unknown[] }>) => {
+      const results: unknown[] = [];
+      for (const statement of statements) {
+        results.push(await mocks.db.execute(statement.sql, statement.params));
+      }
+      return results;
+    }
+  );
 }
 
 function seedFlow(overrides: Partial<TestFlowRow> = {}) {
@@ -405,6 +439,55 @@ describe('admin Flow management handlers', () => {
     mocks.generateId.mockReset();
     mocks.generateId.mockReturnValue('generated-id');
     installDbMock();
+  });
+
+  it('refuses edit, delete and publish for a platform-protected flow', async () => {
+    seedFlow({ is_builtin: 1 });
+    for (const handler of [
+      adminFlowUpdateHandler,
+      adminFlowDeleteHandler,
+      adminFlowPublishHandler,
+    ]) {
+      const response = await handler(
+        createContext({ params: { id: 'flow-1' }, body: { display_name: 'Changed' } })
+      );
+      expect(response.status).toBe(403);
+    }
+    expect(versions).toHaveLength(0);
+    expect(flows[0].display_name).toBe('Login Flow');
+    expect(mocks.db.execute).not.toHaveBeenCalled();
+  });
+
+  it('does not let a tenant administrator clear platform protection', async () => {
+    seedFlow({ is_builtin: 1 });
+    const response = await adminFlowProtectionHandler(
+      createContext({ params: { id: 'flow-1' }, body: { read_only: false } })
+    );
+    expect(response.status).toBe(403);
+    expect(mocks.db.execute).not.toHaveBeenCalled();
+  });
+
+  it('lets only a global platform administrator change the protection flag', async () => {
+    seedFlow();
+    const context = createContext({ params: { id: 'flow-1' }, body: { read_only: true } });
+    (context as { get: ReturnType<typeof vi.fn> }).get.mockImplementation((key: string) =>
+      key === 'adminAuth'
+        ? {
+            userId: 'platform-admin',
+            roles: ['ar_super_admin'],
+            globalRoles: ['ar_super_admin'],
+            permissions: ['*'],
+            globalPermissions: ['*'],
+            tenantScope: ['*'],
+          }
+        : undefined
+    );
+    const response = await adminFlowProtectionHandler(context);
+    expect(response.status).toBe(200);
+    expect(mocks.db.execute).toHaveBeenCalledWith(
+      expect.stringContaining('SET is_builtin = ?'),
+      expect.arrayContaining([1, 'platform-admin', 'tenant-1', 'flow-1'])
+    );
   });
 
   it('does not allow draft create to set published status directly', async () => {
@@ -468,63 +551,189 @@ describe('admin Flow management handlers', () => {
     expect(assignments).toHaveLength(0);
   });
 
-  it('keeps single-protocol missing consent policy references publish-blocking', async () => {
-    const editor = {
-      nodes: [
-        { id: 'entry', type: 'entry' },
-        {
-          id: 'oidc-consent',
-          type: 'consent',
-          config: {
-            consent_policy_ref: 'missing-oidc-policy',
-            completion_block: {
-              id: 'oidc-authorization-completion',
-              protocol: 'oidc',
-              purpose: 'authorization',
-              role: 'consent',
-            },
+  const oidcConsentEditor = (config: Record<string, unknown>) => ({
+    nodes: [
+      { id: 'entry', type: 'entry' },
+      {
+        id: 'oidc-consent',
+        type: 'consent',
+        config: {
+          ...config,
+          completion_block: {
+            id: 'oidc-authorization-completion',
+            protocol: 'oidc',
+            purpose: 'authorization',
+            role: 'consent',
           },
         },
-        {
-          id: 'oidc-complete',
-          type: 'complete',
-          config: {
-            completion_block: {
-              id: 'oidc-authorization-completion',
-              protocol: 'oidc',
-              purpose: 'authorization',
-              role: 'output',
-            },
+      },
+      {
+        id: 'oidc-complete',
+        type: 'complete',
+        config: {
+          completion_block: {
+            id: 'oidc-authorization-completion',
+            protocol: 'oidc',
+            purpose: 'authorization',
+            role: 'output',
           },
         },
-      ],
-      edges: [
-        {
-          id: 'entry:next->oidc-consent',
-          source: 'entry',
-          source_handle: 'next',
-          target: 'oidc-consent',
-        },
-        {
-          id: 'oidc-consent:accepted->oidc-complete',
-          source: 'oidc-consent',
-          source_handle: 'accepted',
-          target: 'oidc-complete',
-        },
-      ],
-    };
+      },
+    ],
+    edges: [
+      {
+        id: 'entry:next->oidc-consent',
+        source: 'entry',
+        source_handle: 'next',
+        target: 'oidc-consent',
+      },
+      {
+        id: 'oidc-consent:accepted->oidc-complete',
+        source: 'oidc-consent',
+        source_handle: 'accepted',
+        target: 'oidc-complete',
+      },
+    ],
+  });
 
-    const response = await adminFlowValidateHandler(createContext({ body: { editor } }));
-    const body = await readJson(response);
+  const validateEditor = async (editor: unknown) =>
+    readJson(await adminFlowValidateHandler(createContext({ body: { editor } })));
+
+  it('refuses a consent node that still names a removed consent policy', async () => {
+    const body = await validateEditor(
+      oidcConsentEditor({
+        consent_policy_ref: 'old-policy',
+        statements: [{ statement_id: 'terms', required: true }],
+      })
+    );
+
+    expect(body.valid).toBe(false);
+    expect(body.errors).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          level: 'error',
+          code: 'consent_policy_removed',
+          node_id: 'oidc-consent',
+        }),
+      ])
+    );
+  });
+
+  it.each([
+    ['a non-list', 'terms'],
+    ['an entry without an id', [{ required: true }]],
+    ['a repeated statement', [{ statement_id: 'terms' }, { statement_id: 'terms' }]],
+    ['a non-boolean required', [{ statement_id: 'terms', required: 'yes' }]],
+  ])('refuses malformed statements: %s', async (_name, statements) => {
+    const body = await validateEditor(oidcConsentEditor({ statements }));
+
+    expect(body.valid).toBe(false);
+    expect(body.errors).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ code: 'invalid_consent_statements', node_id: 'oidc-consent' }),
+      ])
+    );
+  });
+
+  it('keeps single-protocol missing or inactive consent statements publish-blocking', async () => {
+    mocks.db.queryOne.mockResolvedValueOnce(null).mockResolvedValueOnce({
+      is_active: 0,
+      current_version_id: 'version-1',
+    });
+    const body = await validateEditor(
+      oidcConsentEditor({
+        statements: [
+          { statement_id: 'missing', required: true },
+          { statement_id: 'off', required: false },
+        ],
+      })
+    );
 
     expect(body.valid).toBe(false);
     expect(body.errors).toMatchObject([
-      {
-        level: 'error',
-        code: 'missing_consent_policy',
-        node_id: 'oidc-consent',
-      },
+      { level: 'error', code: 'inactive_consent_statement', node_id: 'oidc-consent' },
+      { level: 'error', code: 'inactive_consent_statement', node_id: 'oidc-consent' },
     ]);
+  });
+
+  it('refuses an active consent statement that has no published version', async () => {
+    mocks.db.queryOne.mockResolvedValueOnce({ is_active: 1, current_version_id: null });
+    const body = await validateEditor(
+      oidcConsentEditor({ statements: [{ statement_id: 'draft-only', required: true }] })
+    );
+
+    expect(body.valid).toBe(false);
+    expect(body.errors).toMatchObject([
+      { code: 'missing_current_consent_statement_version', node_id: 'oidc-consent' },
+    ]);
+  });
+
+  it('accepts an active consent statement with a published version', async () => {
+    mocks.db.queryOne.mockResolvedValueOnce({ is_active: '1', current_version_id: 'version-1' });
+    const body = await validateEditor(
+      oidcConsentEditor({ statements: [{ statement_id: 'terms', required: true }] })
+    );
+
+    expect(body.errors).toEqual([]);
+  });
+
+  describe('a screen that asks for consent on its own submit', () => {
+    const screenEditor = () => ({
+      nodes: [
+        { id: 'entry', type: 'entry' },
+        {
+          id: 'screen-1',
+          type: 'screen',
+          config: { screen_ref: 'signup', statements: [{ statement_id: 'terms', required: true }] },
+        },
+        { id: 'complete', type: 'complete' },
+      ],
+      edges: [
+        { id: 'entry:next->screen-1', source: 'entry', source_handle: 'next', target: 'screen-1' },
+        {
+          id: 'screen-1:submitted->complete',
+          source: 'screen-1',
+          source_handle: 'submitted',
+          target: 'complete',
+        },
+      ],
+    });
+    const asks = (fields: unknown[]) => {
+      // The statement is checked first, then the screen it is asked on.
+      mocks.db.queryOne
+        .mockResolvedValueOnce({ is_active: 1, current_version_id: 'version-1' })
+        .mockResolvedValueOnce({ id: 'signup', is_active: 1, fields_json: JSON.stringify(fields) });
+    };
+
+    it('accepts a screen that shows a consent box', async () => {
+      asks([{ field: 'consent', label: 'Consent', block_type: 'consent_widget' }]);
+      const body = await validateEditor(screenEditor());
+      expect(body.errors).toEqual([]);
+    });
+
+    it('refuses a step that asks for consent but names no screen', async () => {
+      mocks.db.queryOne.mockResolvedValueOnce({ is_active: 1, current_version_id: 'version-1' });
+      const editor = screenEditor();
+      delete (editor.nodes[1].config as { screen_ref?: string }).screen_ref;
+      const body = await validateEditor(editor);
+      expect(body.errors).toMatchObject([{ code: 'missing_consent_screen', node_id: 'screen-1' }]);
+    });
+
+    it('refuses a screen with no consent box, or one that is never shown', async () => {
+      asks([{ field: 'title', label: 'Title', block_type: 'heading' }]);
+      let body = await validateEditor(screenEditor());
+      expect(body.errors).toMatchObject([{ code: 'missing_consent_widget', node_id: 'screen-1' }]);
+      asks([
+        {
+          field: 'consent',
+          label: 'Consent',
+          block_type: 'consent_widget',
+          display_condition: { mode: 'hidden' },
+        },
+      ]);
+      body = await validateEditor(screenEditor());
+      expect(body.errors).toMatchObject([{ code: 'missing_consent_widget', node_id: 'screen-1' }]);
+    });
   });
 
   it('rejects a custom consent screen that has no consent widget', async () => {
@@ -576,7 +785,7 @@ describe('admin Flow management handlers', () => {
     );
   });
 
-  it('treats missing consent policy references in multi-protocol completion branches as warnings', async () => {
+  it('treats missing consent statements in multi-protocol completion branches as warnings', async () => {
     const editor = {
       nodes: [
         { id: 'entry', type: 'entry' },
@@ -584,7 +793,7 @@ describe('admin Flow management handlers', () => {
           id: 'saml-consent',
           type: 'consent',
           config: {
-            consent_policy_ref: 'missing-saml-policy',
+            statements: [{ statement_id: 'missing-saml', required: true }],
             completion_block: {
               id: 'saml-attribute-release-completion',
               protocol: 'saml',
@@ -609,7 +818,7 @@ describe('admin Flow management handlers', () => {
           id: 'oidc-consent',
           type: 'consent',
           config: {
-            consent_policy_ref: 'missing-oidc-policy',
+            statements: [{ statement_id: 'missing-oidc', required: true }],
             completion_block: {
               id: 'oidc-authorization-completion',
               protocol: 'oidc',
@@ -667,12 +876,12 @@ describe('admin Flow management handlers', () => {
     expect(body.warnings).toMatchObject([
       {
         level: 'warning',
-        code: 'missing_consent_policy',
+        code: 'inactive_consent_statement',
         node_id: 'saml-consent',
       },
       {
         level: 'warning',
-        code: 'missing_consent_policy',
+        code: 'inactive_consent_statement',
         node_id: 'oidc-consent',
       },
     ]);
@@ -729,6 +938,398 @@ describe('admin Flow management handlers', () => {
     expect(Array.isArray(body.issues)).toBe(true);
     const issueCodes = (body.issues as Array<{ code: string }>).map((issue) => issue.code);
     expect(issueCodes).not.toContain('invalid_output_handle');
+  });
+
+  it('checks a registration step’s profile and policy before it can be published', async () => {
+    const editorWith = (config: Record<string, unknown>) => ({
+      nodes: [
+        { id: 'entry', type: 'entry' },
+        {
+          id: 'registration',
+          type: 'registration',
+          config: { outputs: [{ id: 'passkey', label: 'Passkey' }], ...config },
+        },
+        { id: 'complete', type: 'complete' },
+      ],
+      edges: [
+        { id: 'a', source: 'entry', source_handle: 'next', target: 'registration' },
+        { id: 'b', source: 'registration', source_handle: 'passkey', target: 'complete' },
+      ],
+    });
+    const codes = async (config: Record<string, unknown>) => {
+      const response = await adminFlowValidateHandler(
+        createContext({ body: { editor: editorWith(config) } })
+      );
+      const body = await readJson(response);
+      return (body.errors as Array<{ code: string }>).map((issue) => issue.code);
+    };
+
+    expect(await codes({ authentication_profile_ref: 'members' })).toEqual([]);
+    expect(await codes({ authentication_profile_ref: 'gone' })).toContain(
+      'unsupported_authentication_profile'
+    );
+    expect(
+      await codes({
+        authentication_profile_ref: 'default',
+        registration_policy: { eligibility: 'domain', allowed_domains: [] },
+      })
+    ).toContain('invalid_registration_policy');
+    expect(
+      await codes({
+        authentication_profile_ref: 'default',
+        registration_policy: { eligibility: 'domain', allowed_domains: ['example.com'] },
+      })
+    ).toEqual([]);
+  });
+
+  it('takes the sign-in Flow the console gives a tenant without one', async () => {
+    const editor = buildLoginFlowEditor({
+      profileRef: 'members',
+      sessionProfileRef: 'short',
+      completion: { behavior: 'service_site', service_site_path: '/portal' },
+      unregistered: 'generic',
+      onCancel: 'stay',
+      consents: [],
+    });
+    const response = await adminFlowValidateHandler(createContext({ body: { editor } }));
+    const body = await readJson(response);
+    expect(body.errors).toEqual([]);
+    expect(body.valid).toBe(true);
+  });
+
+  it('holds the runtime that is published to the profiles the tenant may name', async () => {
+    const { validateRuntimeProfileRefs } = await import('../admin-flows');
+    const exists = async (id: string) => id === 'short' || id === 'members';
+    const runtime = (config: Record<string, unknown>) =>
+      ({
+        flow_kind: 'login',
+        ui: { steps: [{ id: 's', component: 'authentication_method_selector', config }] },
+      }) as never;
+    expect(
+      await validateRuntimeProfileRefs(
+        runtime({ authentication_profile_ref: 'members', session_profile_ref: 'default' }),
+        exists
+      )
+    ).toEqual([]);
+    // A runtime naming what the editor never showed (another's, deleted, being deleted) is refused.
+    const issues = await validateRuntimeProfileRefs(
+      runtime({ authentication_profile_ref: 'gone', session_profile_ref: 'psp_deleting' }),
+      exists
+    );
+    expect(issues.map((issue) => issue.code)).toEqual([
+      'unsupported_authentication_profile',
+      'unsupported_session_profile',
+    ]);
+    // Repeats take no room: a bad reference after many good ones is still found.
+    const padded = {
+      flow_kind: 'login',
+      extra: Array.from({ length: 300 }, () => ({ authentication_profile_ref: 'members' })),
+      ui: { steps: [{ id: 's', config: { session_profile_ref: 'gone' } }] },
+    } as never;
+    expect((await validateRuntimeProfileRefs(padded, exists)).map((i) => i.code)).toEqual([
+      'unsupported_session_profile',
+    ]);
+    // One that names too many to check is refused, not passed.
+    const many = {
+      flow_kind: 'login',
+      extra: Array.from({ length: 300 }, (_, i) => ({ authentication_profile_ref: `p${i}` })),
+    } as never;
+    expect((await validateRuntimeProfileRefs(many, async () => true)).map((i) => i.code)).toEqual([
+      'runtime_profile_refs_unchecked',
+    ]);
+  });
+
+  it('checks a sign-in step’s session profile and destination before it can be published', async () => {
+    const editorWith = (config: Record<string, unknown>) => ({
+      nodes: [
+        { id: 'entry', type: 'entry' },
+        { id: 'authentication', type: 'authentication', config },
+        { id: 'complete', type: 'complete' },
+      ],
+      edges: [{ id: 'a', source: 'entry', source_handle: 'next', target: 'authentication' }],
+    });
+    const codes = async (config: Record<string, unknown>) => {
+      const response = await adminFlowValidateHandler(
+        createContext({ body: { editor: editorWith(config) } })
+      );
+      const body = await readJson(response);
+      return (body.errors as Array<{ code: string }>).map((issue) => issue.code);
+    };
+    const base = { authentication_profile_ref: 'default' };
+
+    expect(await codes({ ...base, session_profile_ref: 'short' })).not.toContain(
+      'unsupported_session_profile'
+    );
+    expect(await codes({ ...base, session_profile_ref: 'gone' })).toContain(
+      'unsupported_session_profile'
+    );
+    expect(await codes({ ...base, session_profile_ref: 'members' })).toContain(
+      'unsupported_session_profile'
+    );
+    expect(
+      await codes({ ...base, completion: { behavior: 'custom_url', redirect_url: '/welcome' } })
+    ).not.toContain('invalid_login_completion');
+    expect(await codes({ ...base, completion: { behavior: 'custom_url' } })).toContain(
+      'invalid_login_completion'
+    );
+    expect(await codes({ ...base, completion: { behavior: 'elsewhere' } })).toContain(
+      'invalid_login_completion'
+    );
+    // The sign-in options take their fixed values only.
+    expect(
+      await codes({ ...base, unregistered_signin: 'guide', on_cancel: 'error' })
+    ).not.toContain('invalid_login_option');
+    expect(await codes({ ...base, unregistered_signin: 'tell' })).toContain('invalid_login_option');
+    expect(await codes({ ...base, on_cancel: true })).toContain('invalid_login_option');
+  });
+
+  it('gives a new tenant its sign-up: the default registration Flow, published and assigned', async () => {
+    const seeded = await seedDefaultRegistrationFlow(mocks.db as never, 'tenant-1', 1000);
+    expect(seeded).not.toBeNull();
+    const flow = flows.find((row) => row.id === seeded?.flowId);
+    expect(flow).toMatchObject({ kind: 'registration', status: 'published' });
+    expect(flow?.published_version_id).toBeTruthy();
+    const runtime = parseRuntimeJson(
+      versions.find((version) => version.id === flow?.published_version_id)
+        ?.runtime_snapshot_json as string
+    );
+    expect(runtime.ui.steps.map((step) => step.source_node_id)).toEqual([
+      'request',
+      'registration',
+      'email-check',
+      'account-create',
+      'output',
+    ]);
+    expect(assignments).toContainEqual(
+      expect.objectContaining({
+        tenant_id: 'tenant-1',
+        target_type: 'tenant',
+        target_id: null,
+        flow_kind: 'registration',
+        flow_id: seeded?.flowId,
+      })
+    );
+    // Once is enough: a tenant with a sign-up keeps it.
+    expect(await seedDefaultRegistrationFlow(mocks.db as never, 'tenant-1', 1001)).toBeNull();
+  });
+
+  it('checks the statements of runtime steps as published, not only the editor nodes', async () => {
+    seedFlow({
+      draft_runtime_base_json: JSON.stringify({
+        flow_kind: 'login',
+        flow_id: 'flow-1',
+        ui: {
+          steps: [
+            { id: 'entry:step', source_node_id: 'entry', component: 'interaction_context' },
+            {
+              id: 'consent:step',
+              source_node_id: 'runtime-consent',
+              component: 'consent_policy',
+              render: true,
+              config: { statements: [{ statement_id: 'missing-terms', required: true }] },
+            },
+          ],
+        },
+      }),
+    });
+
+    const response = await adminFlowPublishHandler(createContext({ params: { id: 'flow-1' } }));
+    const body = await readJson(response);
+
+    expect(response.status).toBe(400);
+    const errors = (body.validation as { errors: Array<Record<string, unknown>> }).errors;
+    const runtimeError = errors.find((issue) => issue.node_id === 'runtime-consent');
+    expect(runtimeError?.code).toBe('inactive_consent_statement');
+    expect(String(runtimeError?.path)).toContain('$.runtime.ui.steps[1]');
+  });
+
+  it('checks an imported screen step that asks for consent for a shown consent box', async () => {
+    const publishWith = async (config: Record<string, unknown>) => {
+      seedFlow({
+        draft_runtime_base_json: JSON.stringify({
+          flow_kind: 'login',
+          flow_id: 'flow-1',
+          ui: {
+            steps: [
+              { id: 'entry:step', source_node_id: 'entry', component: 'interaction_context' },
+              { id: 'screen:step', source_node_id: 'screen-1', component: 'screen', config },
+            ],
+          },
+        }),
+      });
+      const base = mocks.db.queryOne.getMockImplementation() as (
+        sql: string,
+        params: unknown[]
+      ) => Promise<unknown>;
+      mocks.db.queryOne.mockImplementation(async (sql: string, params: unknown[] = []) =>
+        sql.includes('FROM flows')
+          ? base(sql, params)
+          : sql.includes('FROM screens')
+            ? {
+                id: 'signup',
+                is_active: 1,
+                fields_json: JSON.stringify([
+                  { field: 'email', label: 'Email', block_type: 'field' },
+                ]),
+              }
+            : { is_active: 1, current_version_id: 'version-1' }
+      );
+      const response = await adminFlowPublishHandler(createContext({ params: { id: 'flow-1' } }));
+      const body = await readJson(response);
+      return (body.validation as { errors: Array<Record<string, unknown>> } | undefined)?.errors;
+    };
+
+    const noBox = await publishWith({
+      screen_ref: 'signup',
+      statements: [{ statement_id: 'terms', required: true }],
+    });
+    expect(noBox?.find((issue) => issue.node_id === 'screen-1')?.code).toBe(
+      'missing_consent_widget'
+    );
+  });
+
+  // What a publish of a runtime with these steps answers, the database knowing one screen whose
+  // fields are `fields` and statements that are all active.
+  const publishSteps = async (
+    steps: Array<Record<string, unknown>>,
+    fields: Array<Record<string, unknown>>,
+    // The one screen key the database knows; any other reference finds nothing (as in a tenant
+    // whose screens carry real keys, not the generic `basic_profile`).
+    knownKey?: string
+  ) => {
+    seedFlow({
+      draft_runtime_base_json: JSON.stringify({
+        flow_kind: 'login',
+        flow_id: 'flow-1',
+        ui: {
+          steps: [
+            {
+              id: 'entry:step',
+              source_node_id: 'entry',
+              component: 'interaction_context',
+              render: false,
+            },
+            ...steps,
+          ],
+        },
+      }),
+    });
+    const base = mocks.db.queryOne.getMockImplementation() as (
+      sql: string,
+      params: unknown[]
+    ) => Promise<unknown>;
+    mocks.db.queryOne.mockImplementation(async (sql: string, params: unknown[] = []) =>
+      sql.includes('FROM flows')
+        ? base(sql, params)
+        : sql.includes('FROM screens')
+          ? knownKey && !params.includes(knownKey)
+            ? null
+            : {
+                id: 'signup',
+                screen_key: 'signup',
+                is_active: 1,
+                fields_json: JSON.stringify(fields),
+              }
+          : { is_active: 1, current_version_id: 'version-1' }
+    );
+    const response = await adminFlowPublishHandler(createContext({ params: { id: 'flow-1' } }));
+    const body = await readJson(response);
+    return {
+      status: response.status,
+      errors: (body.validation as { errors?: Array<Record<string, unknown>> } | undefined)?.errors,
+      warnings: (body.validation as { warnings?: Array<Record<string, unknown>> } | undefined)
+        ?.warnings,
+    };
+  };
+  const consentBox = [{ field: 'consent', label: 'Consent', block_type: 'consent_widget' }];
+  const terms = { statements: [{ statement_id: 'terms', required: true }] };
+
+  it('warns of the same statement asked on a screen and in a consent step, and still publishes', async () => {
+    const result = await publishSteps(
+      [
+        {
+          id: 'screen:step',
+          source_node_id: 'screen-1',
+          component: 'screen',
+          render: true,
+          config: { screen_ref: 'signup', ...terms },
+        },
+        {
+          id: 'consent:step',
+          source_node_id: 'consent-1',
+          component: 'consent_policy',
+          render: true,
+          config: terms,
+        },
+      ],
+      consentBox
+    );
+    expect(result.status).toBe(200);
+    expect(result.errors ?? []).toEqual([]);
+    expect(
+      (result.warnings ?? []).find((issue) => issue.code === 'duplicate_consent_statement')
+    ).toMatchObject({ node_id: 'consent-1' });
+  });
+
+  it('judges the generic basic_profile screen by the screen the runtime would show', async () => {
+    const result = await publishSteps(
+      [
+        {
+          id: 'screen:step',
+          source_node_id: 'screen-1',
+          component: 'screen',
+          render: true,
+          config: { screen_ref: 'basic_profile', ...terms },
+        },
+      ],
+      consentBox,
+      'profile_completion'
+    );
+    expect(result.status).toBe(200);
+    expect(result.errors ?? []).toEqual([]);
+  });
+
+  it('checks a sign-in method selector that asks for consent like any other screen step', async () => {
+    const noBox = await publishSteps(
+      [
+        {
+          id: 'login:step',
+          source_node_id: 'login-1',
+          component: 'authentication_method_selector',
+          render: true,
+          config: { screen_ref: 'signup', ...terms },
+        },
+      ],
+      [{ field: 'email', label: 'Email', block_type: 'field' }]
+    );
+    expect(noBox.errors?.find((issue) => issue.node_id === 'login-1')?.code).toBe(
+      'missing_consent_widget'
+    );
+  });
+
+  it('warns of a statement a sign-in method selector and a consent step both ask', async () => {
+    const duplicated = await publishSteps(
+      [
+        {
+          id: 'login:step',
+          source_node_id: 'login-1',
+          component: 'authentication_method_selector',
+          render: true,
+          config: { screen_ref: 'signup', ...terms },
+        },
+        {
+          id: 'consent:step',
+          source_node_id: 'consent-1',
+          component: 'consent_policy',
+          render: true,
+          config: terms,
+        },
+      ],
+      consentBox
+    );
+    expect(
+      (duplicated.warnings ?? []).some((issue) => issue.code === 'duplicate_consent_statement')
+    ).toBe(true);
   });
 
   it('increments publish version numbers returned as strings by adapters', async () => {
@@ -1032,4 +1633,33 @@ describe('admin Flow management handlers', () => {
       error_description: 'Flow is assigned and cannot be deleted',
     });
   });
+});
+
+describe('RP definition database booleans', () => {
+  it.each([
+    [true, true],
+    [1, 1],
+    [false, true],
+    [0, 1],
+    [true, false],
+    [1, 0],
+  ])(
+    'reads assignment enabled=%s and flow active=%s without a dialect-dependent result',
+    async (enabled, active) => {
+      mocks.db.queryOne.mockResolvedValueOnce({ client_id: 'rp' }).mockResolvedValueOnce({
+        id: 'owned',
+        published_version_id: 'v1',
+        editor_snapshot_json: JSON.stringify(validEditor),
+        enabled,
+        status: 'published',
+        is_active: active,
+      });
+      const response = await adminRpServiceFlowGetHandler(createContext({ params: { id: 'rp' } }));
+      expect(await response.json()).toMatchObject({
+        service_flow: {
+          active: (enabled === true || enabled === 1) && (active === true || active === 1),
+        },
+      });
+    }
+  );
 });

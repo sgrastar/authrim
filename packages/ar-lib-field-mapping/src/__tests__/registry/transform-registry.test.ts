@@ -31,26 +31,48 @@ describe('transform registry', () => {
     expect(executeTransformStep({ step, edgeValues: new Map() }).value).toBeUndefined();
   });
 
-  it('contains the PR1 operation set', () => {
+  it('contains the registered operation set', () => {
     expect(TRANSFORM_OPERATION_SCHEMAS.map((schema) => schema.operation).sort()).toEqual([
       'affix_text',
+      'array_build',
       'as_array',
+      'ascii_digits',
       'case',
       'concat',
+      'conditional',
+      'constant_boolean',
+      'constant_number',
+      'constant_text',
       'copy',
+      'date_format',
+      'default_if_empty',
       'fallback',
+      'filter_values',
       'first',
+      'has_value',
+      'hash',
       'join',
       'json_build',
+      'json_extract_array',
       'json_extract_boolean',
       'json_extract_integer',
+      'json_extract_or',
       'json_extract_text',
+      'keep_part',
       'normalize',
-      'oidc_pairwise_sub',
-      'saml_edu_person_targeted_id',
+      'normalize_empty',
+      'persistent_identifier',
+      'regex_replace',
+      'remove_text',
+      'replace_text',
       'split',
+      'strip_accents',
       'text_to_boolean',
+      'text_to_number',
+      'to_fullwidth',
+      'to_halfwidth',
       'trim',
+      'value_map',
     ]);
   });
 
@@ -99,58 +121,6 @@ describe('transform registry', () => {
         edgeValues,
       }).value?.value
     ).toBe('mailto:USER@EXAMPLE.TEST');
-  });
-
-  it('builds persistent identifier transform outputs from runtime context', () => {
-    const sourceRef = fieldRef('csv', 'subject');
-    const oidcTargetRef = { side: 'destination' as const, namespace: 'oidc.claim', path: 'sub' };
-    const oidcEdge = edge(sourceRef, oidcTargetRef);
-    const oidcStep: MappingTransformStep = {
-      id: 'transform.oidc.pairwise',
-      inputEdgeIds: [oidcEdge.id],
-      operation: 'oidc_pairwise_sub',
-      parameters: { persistentIdentifierProfileId: 'profile-a' },
-      outputTargetRef: oidcTargetRef,
-    };
-
-    expect(
-      executeTransformStep({
-        step: oidcStep,
-        edgeValues: new Map([[oidcEdge.id, sourceValue('csv', 'subject', 'ignored')]]),
-        runtimeContext: {
-          oidc: {
-            persistentIdentifiers: {
-              'profile-a': 'pairwise-sub-123',
-            },
-          },
-        },
-      }).value?.value
-    ).toBe('pairwise-sub-123');
-
-    const samlTargetRef = {
-      side: 'destination' as const,
-      namespace: 'saml.attribute',
-      path: 'eduPersonTargetedID',
-    };
-    const samlEdge = edge(sourceRef, samlTargetRef);
-    expect(
-      executeTransformStep({
-        step: {
-          id: 'transform.saml.targeted-id',
-          inputEdgeIds: [samlEdge.id],
-          operation: 'saml_edu_person_targeted_id',
-          outputTargetRef: samlTargetRef,
-        },
-        edgeValues: new Map([[samlEdge.id, sourceValue('csv', 'subject', 'ignored')]]),
-        runtimeContext: {
-          saml: {
-            localEntityId: 'https://idp.example.test',
-            partnerEntityId: 'https://sp.example.test',
-            eduPersonTargetedIdOpaque: 'opaque-123',
-          },
-        },
-      }).value?.value
-    ).toBe('https://idp.example.test!https://sp.example.test!opaque-123');
   });
 
   it('converts configured text tokens to nullable booleans', () => {
@@ -394,6 +364,6 @@ describe('transform registry', () => {
     });
 
     expect(result.value).toBeUndefined();
-    expect(result.reasons.map((item) => item.code)).toContain('transform.invalid_output');
+    expect(result.reasons.map((item) => item.code)).toContain('transform.limit_exceeded');
   });
 });

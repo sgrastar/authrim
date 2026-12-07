@@ -1,3 +1,4 @@
+import { directFlowFixtureRow } from './helpers/direct-flow-fixture';
 /**
  * Client Authentication Tests
  *
@@ -10,7 +11,13 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { sealSubjectReference, type Env } from '@authrim/ar-lib-core';
+import {
+  computeIdentifier,
+  openSubjectReference,
+  RELEASE_APPROVAL_CLAIM,
+  sealSubjectReference,
+  type Env,
+} from '@authrim/ar-lib-core';
 import { AuthorizationCodeStore } from '@authrim/ar-lib-core/durable-objects/AuthorizationCodeStore';
 import {
   createMockEnv,
@@ -54,6 +61,10 @@ const mocks = vi.hoisted(() => {
   };
 
   return {
+    // The jtis the replay guard (DPoPJTIStore check-and-store) has recorded.
+    replayJtis: new Set<string>(),
+    // The RATE_LIMITER Durable Object: fixed-window records per key.
+    rateLimitRecords: new Map<string, { count: number; resetAt: number; firstRequestAt: number }>(),
     // The sub an app's identity mapping gives its ID tokens (unset: the mapping as configured).
     mappedIdTokenSub: { value: undefined as string | undefined },
     // Logging
@@ -204,6 +215,13 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@authrim/ar-lib-core')>();
   return {
     ...actual,
+    isReplayJtiRecorded: async (_env: unknown, input: { jti: string }) =>
+      mocks.replayJtis.has(input.jti),
+    recordReplayJti: async (_env: unknown, input: { jti: string }) => {
+      if (mocks.replayJtis.has(input.jti)) return 'replayed';
+      mocks.replayJtis.add(input.jti);
+      return 'recorded';
+    },
     loadClientContractCached: (...args: Parameters<typeof actual.loadClientContractCached>) => {
       const override = mocks.mockGuestContract();
       return override === undefined
@@ -512,6 +530,8 @@ function resetAllMocks() {
       iss: 'https://service.example.com',
       sub: 'service-account',
       aud: 'https://auth.example.com/token',
+      scope: 'api:read',
+      resource: 'svc://service-api',
       exp: Math.floor(Date.now() / 1000) + 300,
       iat: Math.floor(Date.now() / 1000),
     },
@@ -728,6 +748,32 @@ describe('Client Authentication Tests', () => {
   beforeEach(() => {
     resetAllMocks();
     mockEnv = createMockEnv();
+    mocks.replayJtis.clear();
+    mocks.rateLimitRecords.clear();
+    const rateLimiterStub = {
+      getStatusRpc: async (key: string) => mocks.rateLimitRecords.get(key) ?? null,
+      incrementRpc: async (key: string, config: { windowSeconds: number; maxRequests: number }) => {
+        const now = Math.floor(Date.now() / 1000);
+        const existing = mocks.rateLimitRecords.get(key);
+        const record =
+          existing && now < existing.resetAt
+            ? { ...existing, count: existing.count + 1 }
+            : { count: 1, resetAt: now + config.windowSeconds, firstRequestAt: now };
+        mocks.rateLimitRecords.set(key, record);
+        const allowed = record.count <= config.maxRequests;
+        return {
+          allowed,
+          current: record.count,
+          limit: config.maxRequests,
+          resetAt: record.resetAt,
+          retryAfter: allowed ? 0 : record.resetAt - now,
+        };
+      },
+    };
+    (mockEnv as unknown as { RATE_LIMITER: unknown }).RATE_LIMITER = {
+      idFromName: (name: string) => name,
+      get: () => rateLimiterStub,
+    };
 
     // Setup default tenant profile
     mocks.mockLoadTenantProfileCached.mockResolvedValue({
@@ -915,6 +961,35 @@ describe('Client Authentication Tests', () => {
       }
     );
 
+    it('exchanges a pinned authorization resource without a client default and preserves the code on retargeting', async () => {
+      const resource = 'https://issuer.example.com';
+      const client = createConfidentialClient({
+        token_endpoint_auth_method: 'client_secret_post',
+        default_resource: undefined,
+      });
+      const code = 'explicit-authorization-resource';
+      const { state, store } = attachActualAuthorizationCodeStore(mockEnv);
+      mocks.mockGetClientCached.mockResolvedValue(client);
+      setSystemSettings({ fapi: { enabled: false } });
+      mocks.mockVerifyClientSecretHash.mockResolvedValue(true);
+      await storeCode(store, client.client_id, code, undefined, resource);
+
+      const wrong = await exchangeCode({
+        clientId: client.client_id,
+        code,
+        resource: 'https://other.example.com',
+      });
+      expect(wrong.response.status).toBe(400);
+      expect(wrong.body.error).toBe('invalid_target');
+      expect(state.read<{ used: boolean }>(`code:${code}`)?.used).toBe(false);
+      expect(mocks.mockCreateAccessToken).not.toHaveBeenCalled();
+
+      const correct = await exchangeCode({ clientId: client.client_id, code, resource });
+      expect(correct.response.status).toBe(200);
+      expect(correct.body.access_token).toBe('mock-access-token');
+      expect(mocks.mockCreateAccessToken.mock.calls[0][0]).toMatchObject({ aud: resource });
+    });
+
     securityRegressionIt(
       '[security regression] prevents an authorization code from being retargeted to another resource',
       async () => {
@@ -942,7 +1017,9 @@ describe('Client Authentication Tests', () => {
           error_description: 'Requested resource does not match the authorization grant',
         });
         expect(state.read<{ used: boolean }>(`code:${code}`)?.used).toBe(false);
-        expect(consumeCodeRpc).not.toHaveBeenCalled();
+        expect(consumeCodeRpc).toHaveBeenCalledWith(
+          expect.objectContaining({ expectedResource: 'svc://different-api' })
+        );
 
         const originalTarget = await exchangeCode({ clientId: client.client_id, code });
         expect(originalTarget.response.status).toBe(200);
@@ -1783,6 +1860,55 @@ describe('Client Authentication Tests', () => {
       expect(paths).not.toContain('/delete');
     });
 
+    it('gives a pairwise app the same pairwise sub in the access and refresh tokens, with the account reference', async () => {
+      const rootKey = 'ab'.repeat(32);
+      const salt = 'tenant-pairwise-salt';
+      (mockEnv as unknown as Record<string, unknown>).OBJECT_ENCRYPTION_ROOT_KEY = rootKey;
+      Object.assign(
+        mockEnv.KEY_MANAGER.get(mockEnv.KEY_MANAGER.idFromName('default-v3')) as unknown as Record<
+          string,
+          unknown
+        >,
+        { getOrCreateSecretRpc: vi.fn().mockResolvedValue({ active: { value: salt } }) }
+      );
+      const client = createCIBAClient({
+        client_secret_hash: CIBA_CLIENT_SECRET_HASH,
+        subject_type: 'pairwise',
+        redirect_uris: ['https://app.example.com/callback'],
+      });
+      configureCIBARequest(
+        client,
+        baseCIBAMetadata(client, {
+          status: 'approved',
+          sub: 'user-123',
+          scope: 'openid offline_access',
+        })
+      );
+
+      const { response } = await requestCIBAToken(client);
+
+      expect(response.status).toBe(200);
+      const expected = await computeIdentifier({
+        algorithm: 'authrim_sha256',
+        value: 'user-123',
+        audience: 'app.example.com',
+        salt: new TextEncoder().encode(salt),
+      });
+      const access = mocks.mockCreateAccessToken.mock.calls[0][0] as Record<string, unknown>;
+      const refresh = mocks.mockCreateRefreshToken.mock.calls[0][0] as Record<string, unknown>;
+      for (const claims of [access, refresh]) {
+        expect(claims.sub).toBe(expected);
+        expect(JSON.stringify(claims)).not.toContain('user-123');
+        await expect(
+          openSubjectReference(
+            { OBJECT_ENCRYPTION_ROOT_KEY: rootKey },
+            { tenantId: 'default', clientId: client.client_id },
+            claims.authrim_subject_ref as string
+          )
+        ).resolves.toBe('user-123');
+      }
+    });
+
     describe('identity assurance (IAL)', () => {
       const approved = (client: TestClientMetadata, scope = 'openid profile') =>
         baseCIBAMetadata(client, { status: 'approved', sub: 'user-123', scope });
@@ -2310,6 +2436,71 @@ describe('Client Authentication Tests', () => {
       expect(mocks.mockCreateRefreshToken).toHaveBeenCalledTimes(1);
     });
 
+    it('gives a pairwise app the same pairwise sub in the ID, access and refresh tokens, with the account reference', async () => {
+      const rootKey = 'ab'.repeat(32);
+      const salt = 'tenant-pairwise-salt';
+      (mockEnv as unknown as Record<string, unknown>).OBJECT_ENCRYPTION_ROOT_KEY = rootKey;
+      Object.assign(
+        mockEnv.KEY_MANAGER.get(mockEnv.KEY_MANAGER.idFromName('default-v3')) as unknown as Record<
+          string,
+          unknown
+        >,
+        { getOrCreateSecretRpc: vi.fn().mockResolvedValue({ active: { value: salt } }) }
+      );
+      const createFamilyRpc = vi.fn(async () => ({
+        version: 1,
+        newJti: 'rt-jti-001',
+        expiresIn: 2592000,
+        allowedScope: 'openid offline_access',
+      }));
+      mockEnv.REFRESH_TOKEN_ROTATOR.get = vi.fn().mockReturnValue({ createFamilyRpc });
+      mocks.mockGetClientCached.mockResolvedValue(
+        createPublicClient({
+          client_id: clientId,
+          default_resource: 'https://api.example.com',
+          subject_type: 'pairwise',
+          redirect_uris: ['https://app.example.com/callback'],
+        })
+      );
+      configureDeviceCode(
+        baseDeviceMetadata({
+          status: 'approved',
+          sub: 'user-123',
+          scope: 'openid offline_access',
+        })
+      );
+
+      const { response } = await requestDeviceToken();
+
+      expect(response.status).toBe(200);
+      const expected = await computeIdentifier({
+        algorithm: 'authrim_sha256',
+        value: 'user-123',
+        audience: 'app.example.com',
+        salt: new TextEncoder().encode(salt),
+      });
+      const access = mocks.mockCreateAccessToken.mock.calls[0][0] as Record<string, unknown>;
+      const refresh = mocks.mockCreateRefreshToken.mock.calls[0][0] as Record<string, unknown>;
+      for (const claims of [access, refresh]) {
+        expect(claims.sub).toBe(expected);
+        expect(JSON.stringify(claims)).not.toContain('user-123');
+        await expect(
+          openSubjectReference(
+            { OBJECT_ENCRYPTION_ROOT_KEY: rootKey },
+            { tenantId: 'default', clientId },
+            claims.authrim_subject_ref as string
+          )
+        ).resolves.toBe('user-123');
+      }
+      // The refresh token verifies on refresh as the other grants' do: issuer and audience.
+      expect(typeof refresh.iss).toBe('string');
+      expect(refresh.aud).toBe(clientId);
+      // The family is kept by the account id, and records the sub the app was given.
+      expect(createFamilyRpc).toHaveBeenCalledWith(
+        expect.objectContaining({ userId: 'user-123', issuedSubject: expected })
+      );
+    });
+
     describe('the target of an app registered without one of its own', () => {
       // A registration (POST /register) without the authorization code grant copies the tenant's
       // dcr.default_audience / dcr.default_resource into the app's columns. The token endpoint
@@ -2494,6 +2685,16 @@ describe('Client Authentication Tests', () => {
   // ==========================================================================
 
   describe('Direct Auth custom grant', () => {
+    beforeEach(() => {
+      const prepare = mockEnv.TDB_TEST_CORE.prepare.getMockImplementation();
+      if (!prepare) throw new Error('The core DB fixture must provide prepared statements');
+      mockEnv.TDB_TEST_CORE.prepare.mockImplementation((sql: string) => {
+        const statement = prepare(sql);
+        const row = directFlowFixtureRow(sql);
+        if (row) statement.first.mockResolvedValue(row);
+        return statement;
+      });
+    });
     it('records exactly one mapping failure for a redeemed Direct Auth artifact', async () => {
       const store = failureStore();
       const client = createPublicClient({ identity_mapping: { fieldMappingSetId: 'set-gone' } });
@@ -2504,7 +2705,14 @@ describe('Client Authentication Tests', () => {
         consumeChallengeRpc: vi.fn().mockResolvedValue({
           challenge: await createPkceChallenge(verifier),
           userId: data.userId,
-          metadata: { client_id: client.client_id, channel: 'browser', transaction_id: 'txn-b6' },
+          metadata: {
+            runtime_interaction_id: 'direct-flow',
+            flow_final_artifact: true,
+            flow_session_id: 'flow-session',
+            client_id: client.client_id,
+            channel: 'browser',
+            transaction_id: 'txn-b6',
+          },
         }),
       });
       mocks.mockExtractDPoPProof.mockReturnValue('dpop-proof');
@@ -2546,7 +2754,14 @@ describe('Client Authentication Tests', () => {
           consumeChallengeRpc: vi.fn().mockResolvedValue({
             challenge: await createPkceChallenge(codeVerifier),
             userId: authCodeData.userId,
-            metadata: { client_id: client.client_id, channel: 'browser', transaction_id: 'txn-1' },
+            metadata: {
+              runtime_interaction_id: 'direct-flow',
+              flow_final_artifact: true,
+              flow_session_id: 'flow-session',
+              client_id: client.client_id,
+              channel: 'browser',
+              transaction_id: 'txn-1',
+            },
           }),
         });
         mocks.mockExtractDPoPProof.mockReturnValue('dpop-proof');
@@ -2607,6 +2822,9 @@ describe('Client Authentication Tests', () => {
           challenge: await createPkceChallenge(codeVerifier),
           userId: authCodeData.userId,
           metadata: {
+            runtime_interaction_id: 'direct-flow',
+            flow_final_artifact: true,
+            flow_session_id: 'flow-session',
             client_id: client.client_id,
             channel: 'browser',
             transaction_id: 'txn-saml',
@@ -2653,6 +2871,9 @@ describe('Client Authentication Tests', () => {
         challenge: codeChallenge,
         userId: authCodeData.userId,
         metadata: {
+          runtime_interaction_id: 'direct-flow',
+          flow_final_artifact: true,
+          flow_session_id: 'flow-session',
           client_id: client.client_id,
           channel: 'browser',
           transaction_id: 'txn-001',
@@ -2734,7 +2955,13 @@ describe('Client Authentication Tests', () => {
       const consumeArtifactRpcMock = vi.fn().mockResolvedValue({
         challenge: await createPkceChallenge(codeVerifier),
         userId: authCodeData.userId,
-        metadata: { client_id: client.client_id, channel: 'browser' },
+        metadata: {
+          runtime_interaction_id: 'direct-flow',
+          flow_final_artifact: true,
+          flow_session_id: 'flow-session',
+          client_id: client.client_id,
+          channel: 'browser',
+        },
       });
       mocks.mockGetClientCached.mockResolvedValue(client);
       mocks.mockGetChallengeStoreByChallengeId.mockResolvedValue({
@@ -2791,7 +3018,13 @@ describe('Client Authentication Tests', () => {
           consumeChallengeRpc: vi.fn().mockResolvedValue({
             challenge: await createPkceChallenge(codeVerifier),
             userId: authCodeData.userId,
-            metadata: { client_id: client.client_id, channel: 'browser' },
+            metadata: {
+              runtime_interaction_id: 'direct-flow',
+              flow_final_artifact: true,
+              flow_session_id: 'flow-session',
+              client_id: client.client_id,
+              channel: 'browser',
+            },
           }),
         });
         mocks.mockExtractDPoPProof.mockReturnValue('dpop-proof');
@@ -2836,6 +3069,9 @@ describe('Client Authentication Tests', () => {
         challenge: codeChallenge,
         userId: authCodeData.userId,
         metadata: {
+          runtime_interaction_id: 'direct-flow',
+          flow_final_artifact: true,
+          flow_session_id: 'flow-session',
           client_id: client.client_id,
           channel: 'browser',
           transaction_id: 'txn-001',
@@ -2888,6 +3124,9 @@ describe('Client Authentication Tests', () => {
         challenge: codeChallenge,
         userId: 'user-001',
         metadata: {
+          runtime_interaction_id: 'direct-flow',
+          flow_final_artifact: true,
+          flow_session_id: 'flow-session',
           client_id: client.client_id,
           channel: 'native',
           transaction_id: 'txn-001',
@@ -2970,6 +3209,9 @@ describe('Client Authentication Tests', () => {
         challenge: codeChallenge,
         userId: 'user-001',
         metadata: {
+          runtime_interaction_id: 'direct-flow',
+          flow_final_artifact: true,
+          flow_session_id: 'flow-session',
           client_id: 'other-client',
           channel: 'browser',
           transaction_id: 'txn-001',
@@ -3008,6 +3250,9 @@ describe('Client Authentication Tests', () => {
         challenge: codeChallenge,
         userId: 'user-001',
         metadata: {
+          runtime_interaction_id: 'direct-flow',
+          flow_final_artifact: true,
+          flow_session_id: 'flow-session',
           client_id: client.client_id,
           channel: 'browser',
           provider_slug: 'google',
@@ -3047,6 +3292,9 @@ describe('Client Authentication Tests', () => {
         challenge: codeChallenge,
         userId: 'user-001',
         metadata: {
+          runtime_interaction_id: 'direct-flow',
+          flow_final_artifact: true,
+          flow_session_id: 'flow-session',
           client_id: client.client_id,
           channel: 'browser',
           transaction_id: 'txn-001',
@@ -3784,7 +4032,7 @@ describe('Client Authentication Tests', () => {
         expect(first.status).toBe(503);
         expect(mocks.mockDeviceSecretRepository.validateAndUse).not.toHaveBeenCalled();
         // The ID token was not marked used by the failed attempt.
-        expect(await mockEnv.AUTHRIM_CONFIG.get('native-sso:jti:id-token-jti-1')).toBeNull();
+        expect(mocks.replayJtis.has('native-sso-id-token:id-token-jti-1')).toBe(false);
 
         useRootKey(ROOT_KEY);
         const retry = await tokenHandler(createNativeSSOTokenExchangeContext(client.client_id));
@@ -3818,6 +4066,51 @@ describe('Client Authentication Tests', () => {
           expect(mocks.mockDeviceSecretRepository.validateAndUse).not.toHaveBeenCalled();
         }
       );
+
+      it('gives a pairwise app its own pairwise sub in the access and refresh tokens, with the account reference', async () => {
+        const salt = 'tenant-pairwise-salt';
+        Object.assign(
+          mockEnv.KEY_MANAGER.get(
+            mockEnv.KEY_MANAGER.idFromName('default-v3')
+          ) as unknown as Record<string, unknown>,
+          { getOrCreateSecretRpc: vi.fn().mockResolvedValue({ active: { value: salt } }) }
+        );
+        const client = setupNativeSSOValidationTest(
+          { sub: 'user-001' },
+          { subject_type: 'pairwise', redirect_uris: ['https://native.example.com/callback'] }
+        );
+        useRootKey(ROOT_KEY);
+
+        const response = await tokenHandler(createNativeSSOTokenExchangeContext(client.client_id));
+
+        expect(response.status).toBe(200);
+        const expected = await computeIdentifier({
+          algorithm: 'authrim_sha256',
+          value: 'user-001',
+          audience: 'native.example.com',
+          salt: new TextEncoder().encode(salt),
+        });
+        const access = mocks.mockCreateAccessToken.mock.calls.at(-1)?.[0] as Record<
+          string,
+          unknown
+        >;
+        expect(access.sub).toBe(expected);
+        expect(JSON.stringify(access)).not.toContain('user-001');
+        await expect(
+          openSubjectReference(
+            { OBJECT_ENCRYPTION_ROOT_KEY: ROOT_KEY },
+            { tenantId: 'default', clientId: client.client_id },
+            access.authrim_subject_ref as string
+          )
+        ).resolves.toBe('user-001');
+        const refresh = mocks.mockCreateRefreshToken.mock.calls.at(-1)?.[0] as
+          | Record<string, unknown>
+          | undefined;
+        if (refresh) {
+          expect(refresh.sub).toBe(expected);
+          expect(JSON.stringify(refresh)).not.toContain('user-001');
+        }
+      });
 
       it('still exchanges an ID token whose sub is the user, with no reference', async () => {
         const client = setupNativeSSOValidationTest({ sub: 'user-001' });
@@ -4193,11 +4486,12 @@ describe('Client Authentication Tests', () => {
 
     it('should return native_sso_rate_limited with retry metadata when blocked', async () => {
       const client = setupNativeSSOValidationTest();
-      mockEnv.AUTHRIM_CONFIG.get = vi.fn().mockImplementation(async (key: string) => {
-        if (key.startsWith('native-sso:ratelimit:')) {
-          return JSON.stringify({ count: 10, blockedUntil: Date.now() + 20_000 });
-        }
-        return null;
+      // The client is blocked for another 20 seconds.
+      const now = Math.floor(Date.now() / 1000);
+      mocks.rateLimitRecords.set(`native-sso:default:${client.client_id}:unknown:blocked`, {
+        count: 1,
+        resetAt: now + 20,
+        firstRequestAt: now,
       });
 
       const response = await tokenHandler(createNativeSSOTokenExchangeContext(client.client_id));
@@ -4806,14 +5100,24 @@ describe('Client Authentication Tests', () => {
       expectNativeSSOInstallationMetadata(body, client.client_id);
     });
 
+    it('records the subject ID Token jti once, so presenting it again is a replay', async () => {
+      const client = setupNativeSSOValidationTest({ jti: 'once-jti-001' });
+
+      const first = await tokenHandler(createNativeSSOTokenExchangeContext(client.client_id));
+      expect(first.status).toBe(200);
+      expect(mocks.replayJtis.has('native-sso-id-token:once-jti-001')).toBe(true);
+
+      const second = await tokenHandler(createNativeSSOTokenExchangeContext(client.client_id));
+      const body = await parseJsonResponse<{ error: string; error_details?: { code?: string } }>(
+        second
+      );
+      expect(second.status).toBe(400);
+      expect(body.error_details?.code).toBe('id_token_replayed');
+    });
+
     it('should return id_token_replayed when a subject ID Token jti was already used', async () => {
       const client = setupNativeSSOValidationTest({ jti: 'replayed-jti-001' });
-      mockEnv.AUTHRIM_CONFIG.get = vi.fn().mockImplementation(async (key: string) => {
-        if (key.startsWith('native-sso:jti:')) {
-          return '1';
-        }
-        return null;
-      });
+      mocks.replayJtis.add('native-sso-id-token:replayed-jti-001');
 
       const response = await tokenHandler(createNativeSSOTokenExchangeContext(client.client_id));
       const body = await parseJsonResponse<{ error: string; error_details?: { code?: string } }>(
@@ -6585,7 +6889,7 @@ describe('Client Authentication Tests', () => {
       );
       mocks.mockValidateJWTBearerAssertion.mockResolvedValueOnce({
         valid: true,
-        claims: { iss: 'service-a', sub: 'service-account' },
+        claims: { iss: 'service-a', sub: 'service-account', scope: 'api:read' },
       });
       const app = await requestJWTBearer();
       expect(app.response.status).toBe(400);
@@ -6605,6 +6909,10 @@ describe('Client Authentication Tests', () => {
 
     describe('identity assurance (IAL)', () => {
       it('issues a scope the map holds to a level when assurance is off, reading no evidence', async () => {
+        mocks.mockValidateJWTBearerAssertion.mockResolvedValueOnce({
+          valid: true,
+          claims: { iss: 'https://service.example.com', sub: 'service-account', scope: 'openid' },
+        });
         const evidence = useEvidenceAdapter(mocks.mockD1Adapter(), []);
         setAssuranceSettings({
           'assurance.scope_ial_requirements': JSON.stringify({ openid: 'IAL2' }),
@@ -6617,6 +6925,10 @@ describe('Client Authentication Tests', () => {
       });
 
       it('does not issue a scope the map holds to a level: the subject has no evidence here', async () => {
+        mocks.mockValidateJWTBearerAssertion.mockResolvedValueOnce({
+          valid: true,
+          claims: { iss: 'https://service.example.com', sub: 'service-account', scope: 'openid' },
+        });
         const evidence = useEvidenceAdapter(mocks.mockD1Adapter(), [evidenceRow('IAL3')]);
         setAssuranceSettings({
           'assurance.enabled': true,
@@ -6665,7 +6977,7 @@ describe('Client Authentication Tests', () => {
 
       mocks.mockValidateJWTBearerAssertion.mockResolvedValueOnce({
         valid: true,
-        claims: { iss: 'https://unknown.example.com', sub: 'service-account' },
+        claims: { iss: 'https://unknown.example.com', sub: 'service-account', scope: 'api:read' },
       });
       const unknown = await requestJWTBearer();
       expect(unknown.response.status).toBe(400);
@@ -6676,6 +6988,10 @@ describe('Client Authentication Tests', () => {
     });
 
     it('rejects scopes outside the trusted issuer policy', async () => {
+      mocks.mockValidateJWTBearerAssertion.mockResolvedValueOnce({
+        valid: true,
+        claims: { iss: 'https://service.example.com', sub: 'service-account', scope: 'api:write' },
+      });
       mocks.mockParseTrustedIssuers.mockReturnValueOnce(
         new Map([
           [
@@ -6717,6 +7033,32 @@ describe('Client Authentication Tests', () => {
       );
     });
 
+    it('rejects an assertion without a signed scope', async () => {
+      mocks.mockValidateJWTBearerAssertion.mockResolvedValueOnce({
+        valid: true,
+        claims: {
+          iss: 'https://service.example.com',
+          sub: 'service-account',
+          resource: 'svc://service-api',
+        },
+      });
+      const result = await requestJWTBearer();
+      expect(result.response.status).toBe(400);
+      expect(result.body).toMatchObject({ error: 'invalid_scope' });
+      expect(mocks.mockCreateAccessToken).not.toHaveBeenCalled();
+    });
+
+    it('rejects a requested resource absent from the signed assertion', async () => {
+      mocks.mockValidateJWTBearerAssertion.mockResolvedValueOnce({
+        valid: true,
+        claims: { iss: 'https://service.example.com', sub: 'service-account', scope: 'api:read' },
+      });
+      const result = await requestJWTBearer({ resource: 'svc://service-admin-api' });
+      expect(result.response.status).toBe(400);
+      expect(result.body).toMatchObject({ error: 'invalid_target' });
+      expect(mocks.mockCreateAccessToken).not.toHaveBeenCalled();
+    });
+
     it('fails closed when JWT bearer access token creation fails', async () => {
       mocks.mockCreateAccessToken.mockRejectedValueOnce(new Error('signing failed'));
       const result = await requestJWTBearer({ scope: 'api:read' });
@@ -6728,6 +7070,15 @@ describe('Client Authentication Tests', () => {
     });
 
     it('should issue JWT bearer access token for an explicit resource target', async () => {
+      mocks.mockValidateJWTBearerAssertion.mockResolvedValueOnce({
+        valid: true,
+        claims: {
+          iss: 'https://service.example.com',
+          sub: 'service-account',
+          scope: 'api:read',
+          resource: 'svc://service-admin-api',
+        },
+      });
       const response = await tokenHandler(
         createMockContext({
           method: 'POST',
@@ -6780,6 +7131,10 @@ describe('Client Authentication Tests', () => {
     });
 
     it('should reject JWT bearer when no request or trusted issuer target is configured', async () => {
+      mocks.mockValidateJWTBearerAssertion.mockResolvedValueOnce({
+        valid: true,
+        claims: { iss: 'https://service.example.com', sub: 'service-account', scope: 'api:read' },
+      });
       mocks.mockParseTrustedIssuers.mockReturnValue(
         new Map([
           [
@@ -6812,6 +7167,15 @@ describe('Client Authentication Tests', () => {
     });
 
     it('should reject JWT bearer resource outside trusted issuer allowed_resources', async () => {
+      mocks.mockValidateJWTBearerAssertion.mockResolvedValueOnce({
+        valid: true,
+        claims: {
+          iss: 'https://service.example.com',
+          sub: 'service-account',
+          scope: 'api:read',
+          resource: 'svc://other-api',
+        },
+      });
       const response = await tokenHandler(
         createMockContext({
           method: 'POST',
@@ -7306,6 +7670,61 @@ describe('Client Authentication Tests', () => {
       );
     });
 
+    it('puts the exact requested name in the scope of a token for a stored wildcard', async () => {
+      // The token endpoint expands what the principal holds by a wildcard into the name asked for:
+      // the token's scope is not "what the principal holds by exact name" (the Admin API
+      // authentication reads the stored grant for that).
+      mockAdminMachineAccess({
+        principalType: 'automation',
+        principalId: 'amp_auto',
+        clientId: 'auto-client',
+        credentialId: 'amk_auto',
+        credentialKid: 'auto-kid',
+        principalPermissions: ['*'],
+        principalTenantScopes: [{ scope_mode: 'all', tenant_id: null }],
+      });
+      mocks.mockParseToken.mockReturnValue({
+        iss: 'auto-client',
+        sub: 'auto-client',
+        aud: 'https://test.example.com/token',
+        exp: Math.floor(Date.now() / 1000) + 60,
+        iat: Math.floor(Date.now() / 1000),
+        jti: 'assertion-wild',
+      });
+      mocks.mockParseTokenHeader.mockReturnValue({ alg: 'ES256', kid: 'auto-kid' });
+      mocks.mockValidateClientAssertion.mockResolvedValue({
+        valid: true,
+        client_id: 'auto-client',
+      });
+
+      const response = await tokenHandler(
+        createMockContext({
+          method: 'POST',
+          body: {
+            grant_type: 'client_credentials',
+            client_id: 'auto-client',
+            client_assertion_type: 'urn:ietf:params:oauth:client-assertion-type:jwt-bearer',
+            client_assertion: 'header.payload.signature',
+            audience: 'authrim:admin-api',
+            scope: 'admin:control_plane:read',
+          },
+          env: { ...mockEnv, ENABLE_CLIENT_CREDENTIALS: 'true' },
+        })
+      );
+      expect(response.status).toBe(200);
+      expect(mocks.mockCreateAccessToken).toHaveBeenCalledWith(
+        expect.objectContaining({
+          actor_id: 'amp_auto',
+          scope: 'admin:control_plane:read',
+          tenant_scope: ['*'],
+        }),
+        expect.anything(),
+        expect.any(String),
+        expect.any(Number),
+        expect.any(String)
+      );
+    });
+
     it('signs a token from one consistent state when the principal changes while it is read', async () => {
       // L: the wildcard for one tenant. G: a global scope with only a narrow permission. Each is a
       // state the Admin could have stored; the pair "L's permissions with G's scope" never was.
@@ -7383,7 +7802,7 @@ describe('Client Authentication Tests', () => {
       );
 
       expect(response.status).toBe(200);
-      const claims = mocks.mockCreateAccessToken.mock.calls[0]![0] as {
+      const claims = mocks.mockCreateAccessToken.mock.calls[0][0] as {
         scope: string;
         tenant_scope: string[];
       };
@@ -7448,7 +7867,7 @@ describe('Client Authentication Tests', () => {
 
         expect(response.status).toBe(200);
         expect(lookups).toBe(2);
-        expect(mocks.mockCreateAccessToken.mock.calls[0]![3]).toBeLessThanOrEqual(limit);
+        expect(mocks.mockCreateAccessToken.mock.calls[0][3]).toBeLessThanOrEqual(limit);
       }
     );
 
@@ -8198,6 +8617,82 @@ describe('Client Authentication Tests', () => {
 
       expect(response.status).toBe(401);
       expect(body.error).toBe('invalid_client');
+    });
+  });
+
+  describe('Information release approval travels with the authorization code grant', () => {
+    async function exchange(approval: string[] | undefined) {
+      const client = createConfidentialClient({ token_endpoint_auth_method: 'client_secret_post' });
+      const authCodeData = createAuthCodeData({ scope: 'openid profile offline_access' });
+      if (approval === undefined) delete authCodeData.releaseApproval;
+      else authCodeData.releaseApproval = approval;
+      const createFamilyRpc = vi.fn(async (request: { jti: string; scope: string }) => ({
+        version: 1,
+        newJti: request.jti,
+        expiresIn: 3600,
+        allowedScope: request.scope,
+      }));
+      mocks.mockGetClientCached.mockResolvedValue(client);
+      mockEnv.AUTH_CODE_STORE.get = vi.fn().mockReturnValue({
+        consumeCodeRpc: vi.fn().mockResolvedValue(authCodeData),
+        registerIssuedTokensRpc: vi.fn().mockResolvedValue(true),
+      });
+      const env = {
+        ...mockEnv,
+        REFRESH_TOKEN_ROTATOR: {
+          idFromName: vi.fn((name: string) => name),
+          get: vi.fn(() => ({ createFamilyRpc, revokeFamilyIfFirstJtiRpc: vi.fn() })),
+        },
+      } as unknown as typeof mockEnv;
+      const response = await tokenHandler(
+        createMockContext({
+          body: {
+            grant_type: 'authorization_code',
+            code: 'valid-auth-code',
+            redirect_uri: authCodeData.redirectUri,
+            client_id: client.client_id,
+            client_secret: 'valid-secret',
+          },
+          env,
+        })
+      );
+      return { response, createFamilyRpc };
+    }
+
+    it("puts the code's approval on the access token and in the refresh family", async () => {
+      const { response, createFamilyRpc } = await exchange(['email', 'name']);
+
+      expect(response.status).toBe(200);
+      expect(mocks.mockCreateAccessToken.mock.calls.at(-1)?.[0]).toMatchObject({
+        [RELEASE_APPROVAL_CLAIM]: ['email', 'name'],
+      });
+      expect(createFamilyRpc).toHaveBeenCalledWith(
+        expect.objectContaining({ releaseApproval: ['email', 'name'] })
+      );
+    });
+
+    it('carries the trusted approval marker through unchanged', async () => {
+      const { response, createFamilyRpc } = await exchange(['*']);
+
+      expect(response.status).toBe(200);
+      expect(mocks.mockCreateAccessToken.mock.calls.at(-1)?.[0]).toMatchObject({
+        [RELEASE_APPROVAL_CLAIM]: ['*'],
+      });
+      expect(createFamilyRpc).toHaveBeenCalledWith(
+        expect.objectContaining({ releaseApproval: ['*'] })
+      );
+    });
+
+    it('carries an empty approval (not an absent one) when the code has none', async () => {
+      const { response, createFamilyRpc } = await exchange(undefined);
+
+      expect(response.status).toBe(200);
+      expect(mocks.mockCreateAccessToken.mock.calls.at(-1)?.[0]).toMatchObject({
+        [RELEASE_APPROVAL_CLAIM]: [],
+      });
+      expect(createFamilyRpc).toHaveBeenCalledWith(
+        expect.objectContaining({ releaseApproval: [] })
+      );
     });
   });
 });

@@ -54,6 +54,11 @@
       "required": true
     },
     {
+      "name": "DPOP_JTI_STORE",
+      "kind": "durable_object_namespace",
+      "required": true
+    },
+    {
       "name": "CREDENTIAL_OFFER_STORE",
       "kind": "durable_object_namespace",
       "required": true
@@ -99,6 +104,12 @@
       "required": true
     },
     {
+      "name": "ADMIN_CREDENTIAL_ELIGIBILITY",
+      "kind": "service",
+      "required": false,
+      "capability": "admin_credential.eligibility"
+    },
+    {
       "name": "LOG_ARCHIVE_WRITER",
       "kind": "service",
       "required": false,
@@ -140,6 +151,21 @@
       "name": "VC_PROFILE_CONTRACT_HMAC_SECRET",
       "capability": "vc_profile_contract.verify",
       "required": true
+    },
+    {
+      "name": "VC_ISSUING_CA_PRIVATE_KEY_PEM",
+      "capability": "vc_issuer_certificate.issue",
+      "required": false
+    },
+    {
+      "name": "VC_ISSUING_CA_CERTIFICATE",
+      "capability": "vc_issuer_certificate.issue",
+      "required": false
+    },
+    {
+      "name": "VC_X5C_ISSUING_CA_SHA256",
+      "capability": "vc_issuer_certificate.trust",
+      "required": false
     },
     {
       "name": "TENANT_RUNTIME_REGISTRY_VERIFYING_PUBLIC_JWKS",

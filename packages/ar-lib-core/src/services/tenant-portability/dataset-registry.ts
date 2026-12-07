@@ -40,23 +40,23 @@ const TABLE_GROUPS: Partial<
   core: {
     delivery_state: 'internal_notification_delivery_attempts internal_notification_events',
     settings: `
-      application_launchers branding_settings check_api_keys client_consent_overrides
-      client_trust_policies consent_policies consent_policy_items consent_policy_versions
+      application_launchers branding_settings check_api_keys check_resource_types check_resources
+      client_trust_policies
       consent_statement_localizations consent_statement_versions consent_statements credential_configurations
       custom_claim_schemas directory_auth_retention_policies directory_auth_tenant_policies directory_connector_instances
       field_usage_bindings flow_assignments flow_versions flows
-      groups identity_providers internal_notification_delivery_routes logging_quota_policies
-      lookup_retention_policies oauth_clients oidc_scopes org_domain_mappings
-      organizations policy_rules presentation_definitions provisioning_assignment_rules
+      group_role_assignments groups identity_providers internal_notification_delivery_routes logging_quota_policies
+      lookup_retention_policies oauth_clients oidc_scopes
+      policy_rules policy_rules_version presentation_definitions provisioning_assignment_rules
       relation_definitions resource_permissions role_assignment_rules roles
-      saml_attribute_presets scope_mappings screens sign_in_confirmation_policies
-      status_lists tenant_consent_requirements tenant_domain_mappings tenant_vanity_domains
+      saml_attribute_presets scope_mappings screens service_group_catalog service_group_revisions shared_launcher_states sign_in_confirmation_policies
+      status_lists tenant_domain_mappings tenant_vanity_domains
       tenants token_claim_rules trusted_issuers upstream_providers
       web_origin_registry webhook_configs
     `,
     users: `
-      account_creation_operations account_legal_hold_states account_lifecycle_event_outbox account_webhook_outbox
-      assurance_evidence attribute_release_consents attribute_verifications consent_records
+      account_creation_operations account_legal_hold_states account_lifecycle_event_outbox account_registration_pending account_webhook_outbox
+      assurance_evidence attribute_verifications consent_records
       contact_points contact_verifications delegations device_installations
       device_secrets directory_auth_migration_transactions directory_auth_migration_user_states directory_identity_links
       directory_jit_pending_users entitlements external_lifecycle_signal_decisions group_memberships
@@ -64,13 +64,14 @@ const TABLE_GROUPS: Partial<
       idempotency_keys identity_accounts identity_bindings identity_resolution_candidates
       identity_subjects issued_credentials launcher_favorites legal_holds
       notification_delivery_intents oauth_client_consent_revocations oauth_client_consents passkeys
+      saml_sp_release_consent_revocations saml_sp_release_consents
       plugin_account_metadata
       plugin_account_metadata_mutations plugin_hook_outbox profile_attribute_values
       profiles provisioning_assignment_ownership provisioning_revocation_receipts relationships role_assignments
-      service_group_inputs service_group_manual service_group_write_boundaries structured_attribute_values subject_account_links
-      subject_org_membership tenant_invitation_redemptions tenant_invitations totp_backup_codes totp_credentials
+      service_group_inputs service_group_write_boundaries structured_attribute_values subject_account_links
+      tenant_invitation_redemptions tenant_invitations totp_backup_codes totp_credentials
       statement_consent_key_states statement_consent_operations statement_consent_admissions
-      user_consent_records user_custom_fields user_roles
+      user_consent_records user_custom_fields
       user_verified_attributes users users_core value_provenance
       webhook_deliveries
     `,
@@ -107,14 +108,13 @@ const TABLE_GROUPS: Partial<
       log_iceberg_core_publications statement_consent_guards statement_consent_projection_jobs statement_consent_retention_permits
       directory_auth_release_advisories
       identity_binding_lookup_indexes legal_hold_projection_outbox lookup_retention_policy_projection_outbox refresh_token_shard_configs
-      relationship_closure service_group_catalog service_group_epoch service_group_results
-      service_group_revisions service_group_scans tenant_database_probe_results
+      dynamic_membership_publications relationship_closure service_group_epoch service_group_results service_group_scans tenant_database_probe_results
       tenant_placement_migration_captures tenant_placement_migration_outbox
     `,
     ephemeral: `tenant_backup_restore_targets tenant_backup_snapshots tenant_backup_preimages
       guest_core_mutation_epoch
       authrim_runtime_probes
-      ciba_requests credential_offers device_codes external_idp_auth_states
+      ciba_requests credential_offers device_codes external_idp_auth_states external_idp_data_deletion_requests
       flow_interaction_steps flow_interactions password_reset_tokens sessions
       user_token_families vp_requests support_ops_account_result_receipts
     `,
@@ -124,9 +124,9 @@ const TABLE_GROUPS: Partial<
     // preserves that evidence but consumes every restored challenge, so no source login/session
     // can authorize work in the target environment.
     users: `
-      account_webhook_delivery_fields account_webhook_outbox account_webhook_snapshots external_identifier_unlink_operations
+      account_pii_erasure_markers account_webhook_delivery_fields account_webhook_outbox account_webhook_snapshots external_identifier_unlink_operations
       guest_upgrade_operations guest_pii_erasure_markers identity_identifier_replacement_challenges identity_identifier_replacement_operations identity_sensitive_values linked_identities
-      pairwise_subject_identifiers pii_log_purge_operations service_group_inputs service_group_write_boundaries subject_identifiers user_anonymization_map
+      pairwise_subject_identifiers pii_log_purge_operations screen_responses service_group_inputs service_group_write_boundaries subject_identifiers user_anonymization_map
       users_pii users_pii_tombstone
     `,
     sensitive_logs: `
@@ -149,19 +149,28 @@ const TABLE_GROUPS: Partial<
     delivery_state: 'internal_notification_delivery_attempts internal_notification_events',
     admin: `
       admin_agent_grants admin_agent_token_revocation_outbox admin_attribute_values admin_attributes admin_audit_receipts
-      admin_database_connection_usages admin_invitations admin_jobs admin_relationships
+      admin_database_connection_usages admin_group_members admin_group_role_grants admin_groups
+      admin_invitation_groups admin_invitations admin_jobs admin_relationships
       admin_role_assignments admin_storage_destination_usages admin_users agent_bulk_plans
       agent_bulk_tenant_executions agent_configuration_plan_steps agent_configuration_plans agent_consents
       agent_management_executions agent_plan_confirmations approval_request_approvals approval_requests
       blind_index_rotation_jobs idempotency_records logging_catalog_repair_jobs logging_dlq_items
       logging_export_jobs logging_message_export_builds logging_message_idempotency_keys logging_message_jobs
-      logging_message_repair_findings logging_quota_evaluations logging_rewrap_jobs logging_usage_aggregates
+      logging_message_repair_findings logging_quota_evaluations logging_usage_aggregates
       operational_notification_states replay_jobs review_task_groups review_tasks
       rewrap_jobs
     `,
     // Anonymous deletion denial is business state, independent of log selection.
     // The restore adapter discards source physical cursors and starts target GC anew.
-    users: 'log_iceberg_subject_erasures',
+    // Per-person identifiers kept from another IdP, and the values imported for accounts into
+    // identifier sources (both bound to an account and erased with it), the exceptions to a step
+    // (per account and recipient; the account's rows erased with it), and the HMACs of values
+    // retired from them: user data, never in a settings-only backup. The retired HMACs are made
+    // under a key the tenant's key manager holds (a settings-kind secret): the registry cannot
+    // declare that dependency, so each retired row carries the key's id and an import refuses to
+    // run when the key it finds is missing or another (ar-management identifier-retired-values).
+    users:
+      'identifier_source_values log_iceberg_subject_erasures mapped_identifier_exceptions mapped_identifier_values retired_identifier_values',
     settings: `
       identity_mapping_level_history
       admin_destination_capabilities admin_destinations admin_ip_allowlist admin_logging_critical_policies
@@ -176,11 +185,11 @@ const TABLE_GROUPS: Partial<
       field_catalog_entries field_catalog_versions field_catalogs field_mapping_activations
       field_mapping_sets field_mapping_versions identity_mapping_test_users
       internal_notification_delivery_routes key_material_refs
-      key_registries key_versions logging_destination_overrides logging_fallback_policies
-      logging_key_material_bodies logging_key_registry logging_key_versions logging_policy_snapshots
+      key_registries key_versions authentication_method_profiles session_profiles login_ui_themes logging_destination_overrides logging_fallback_policies
+      logging_key_material_bodies logging_policy_snapshots
       logging_quota_policies mapping_conflict_rules mapping_release_rules mapping_rule_edges
-      mapping_rules mapping_templates mapping_transform_steps mapping_validation_rules
-      persistent_identifier_profiles protocol_schema_catalogs source_authority_contracts source_profile_parse_drafts
+      mapping_rules mapping_templates mapping_transform_steps mapping_transform_step_inputs mapping_validation_rules
+      protocol_schema_catalogs source_authority_contracts source_profile_parse_drafts
       source_profile_versions source_profiles storage_destination_assignments tenant_settings_documents
     `,
     audit: `
@@ -199,9 +208,15 @@ const TABLE_GROUPS: Partial<
     `,
     // platform_settings_documents holds platform-wide settings and settings_legacy_import_state
     // the environment's one-time settings import (no tenant identity): the target environment
-    // keeps its own, so a tenant backup neither exports nor replaces them.
+    // keeps its own, so a tenant backup neither exports nor replaces them. The platform's
+    // profiles are the environment's too: a tenant's change to one (a row with base_profile_id)
+    // is the tenant's, and depends on the target environment having that platform profile. So are
+    // the platform's launchers and whom they are shared with: a tenant's own state of one (core
+    // application_launchers) is the tenant's.
     external: `
       admin_database_connections admin_storage_destinations platform_settings_documents
+      platform_authentication_method_profiles platform_session_profiles
+      platform_launchers platform_launcher_tenants
       settings_legacy_import_state
       admin_machine_credential_permissions admin_machine_credential_tenant_scopes admin_machine_credentials
       admin_machine_principal_permissions admin_machine_principal_tenant_scopes admin_machine_principals
@@ -211,7 +226,7 @@ const TABLE_GROUPS: Partial<
       log_iceberg_event_receipts log_iceberg_records log_iceberg_record_parts
       log_iceberg_outbox log_iceberg_export_batches log_iceberg_read_watermarks
       log_iceberg_erasure_artifacts log_iceberg_publications log_sign_in_attempt_receipts
-      log_iceberg_retention_jobs log_iceberg_retention_artifacts log_iceberg_backup_seen log_iceberg_restore_holds log_iceberg_restore_activations
+      log_archive_cold_day_markers log_archive_cold_sweeps log_iceberg_retention_jobs log_iceberg_retention_artifacts log_iceberg_backup_seen log_iceberg_restore_holds log_iceberg_restore_activations
       authrim_migrations migration_metadata tenant_database_migration_state
       admin_audit_coverage_status admin_search_projections federation_metadata_refresh_jobs
       identifier_replacement_scheduler_state mapping_activation_leases projection_jobs
@@ -223,7 +238,7 @@ const TABLE_GROUPS: Partial<
     ephemeral: `tenant_backup_restore_targets tenant_backup_snapshots tenant_backup_preimages
       authrim_runtime_probes
       admin_external_token_refresh_runs admin_external_token_refresh_tenant_runs
-      admin_agent_delegation_jtis admin_agent_login_handoffs admin_agent_mcp_sessions admin_agent_token_families admin_passkeys
+      admin_agent_delegation_jtis admin_agent_login_handoffs admin_agent_mcp_sessions admin_agent_token_families admin_passkeys admin_second_factors admin_second_factor_recoveries admin_notices admin_notice_dismissals admin_notice_preferences admin_onboarding_progress admin_notice_channels admin_notice_deliveries
       admin_machine_assertion_jti admin_sessions admin_setup_tokens agent_elevation_challenges
       tenant_backup_replication_grants tenant_backup_uploads tenant_backup_upload_parts tenant_backup_operation_inputs tenant_backup_export_manifests tenant_backup_export_datasets tenant_backup_export_spills tenant_backup_publications tenant_backup_input_validations tenant_backup_dataset_inspections tenant_backup_input_receipts tenant_backup_container_inputs tenant_backup_input_frames tenant_backup_cipher_streams tenant_backup_cipher_frames tenant_backup_snapshot_resources tenant_backup_execution_inventories tenant_backup_execution_inventory_items tenant_backup_restore_plan_inventories tenant_backup_restore_plan_inventory_items tenant_backup_restore_cleanup_receipts tenant_backup_r2_restore_objects tenant_backup_r2_restore_parts admin_invitation_enrollments elevation_grants tenant_backup_artifact_attempts tenant_backup_artifact_parts tenant_backup_operations tenant_backup_key_handoffs tenant_backup_validation_sessions
       tenant_backup_validation_records tenant_backup_validation_references
@@ -231,7 +246,7 @@ const TABLE_GROUPS: Partial<
       tenant_backup_restored_holds
       tenant_backup_r2_retired_generations
       tenant_backup_restored_hold_objects tenant_backup_import_discards
-      log_archive_batches
+      log_archive_batches log_archive_cold_batches
     `,
   },
   control: {
@@ -265,8 +280,9 @@ const TABLE_GROUPS: Partial<
       control_tenant_shard_allocations control_tenant_shard_assignments control_tenant_shards control_worker_binding_reconciler_leases
       control_worker_binding_reconciliations control_worker_deployment_leases control_worker_desired_bindings control_worker_inventory_change_events
       control_worker_inventory_drift_findings control_worker_observed_bindings control_worker_required_data_roles
+      control_service_site_bindings
     `,
-    ephemeral: `tenant_backup_boundary_plans tenant_backup_boundary_receipts tenant_backup_mutation_permits tenant_backup_mutation_boundaries tenant_backup_restore_targets tenant_backup_snapshots tenant_backup_preimages authrim_runtime_probes`,
+    ephemeral: `tenant_backup_boundary_plans tenant_backup_boundary_receipts tenant_backup_export_notices tenant_backup_mutation_permits tenant_backup_mutation_boundaries tenant_backup_restore_targets tenant_backup_snapshots tenant_backup_preimages authrim_runtime_probes`,
   },
   lookup: {
     rebuild: `
@@ -332,7 +348,7 @@ export const TENANT_DATASET_ROW_PARTITIONS: readonly TenantDatasetRowPartition[]
     values: [
       { value: 'user', kind: 'users' },
       { value: 'role', kind: 'settings' },
-      { value: 'org', kind: 'settings' },
+      { value: 'group', kind: 'settings' },
     ],
   },
 ];

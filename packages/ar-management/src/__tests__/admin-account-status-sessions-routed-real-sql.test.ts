@@ -15,6 +15,11 @@ vi.mock('../../../ar-lib-core/dist/repositories/pii/audit-log', async (original)
     piiLogRows.push(...structuredClone(rows));
   },
 }));
+vi.mock('../admin-step-up-gate', () => ({
+  requireAdminStepUp: vi.fn(async () => null),
+  refuseAdminFreshAuth: vi.fn(),
+}));
+
 import { readFileSync } from 'node:fs';
 import { Hono } from 'hono';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -140,6 +145,9 @@ import {
   adminSessionsListHandler,
   adminUserRevokeAllSessionsHandler,
 } from '../admin-user-sessions';
+
+// Admin operations are recorded through the forwarding shim (see the helper).
+vi.mock('../admin-operation-audit', () => import('./helpers/legacy-admin-audit-shim'));
 
 function openStore(family: 'core' | 'pii'): Store {
   const db = new DatabaseSync(':memory:');
@@ -345,7 +353,7 @@ for (const topology of ['shared_pool', 'tenant_exclusive', 'single'] as const) {
         await seed(metadata, defaultPii, USER, TENANT, 'metadata-decoy@example.test');
       app = new Hono<{ Bindings: Env }>();
       app.use('*', async (c, next) => {
-        c.set('tenantId' as never, TENANT as never);
+        c.set('tenantId' as never, TENANT);
         c.set(
           'tenantMetadataContext' as never,
           {

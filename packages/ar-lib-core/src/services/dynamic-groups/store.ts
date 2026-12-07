@@ -1,5 +1,12 @@
-import type { DatabaseAdapter } from '../../db';
+import type { DatabaseAdapter, TransactionContext } from '../../db';
+import { lockGroupCatalog } from '../group-catalog';
+import {
+  authorizationVersionFence,
+  raiseAuthorizationVersion,
+  readAuthorizationVersion,
+} from './role-guard';
 import { compileGroups, evaluateGroupInputDelta } from './engine';
+import { canonicalDynamicGroupStatements } from './canonical';
 import type { Evaluation, EvaluationInput, Field, GroupPlan, ServiceGroup, Scalar } from './model';
 import {
   prepareCoreLogPublication,
@@ -128,7 +135,8 @@ export class DynamicGroupStore {
       [this.tenantId],
       primary
     );
-    if (!row) return null;
+    // An empty first row (revision 0, `{}`) a save that lost a race left: no catalog yet.
+    if (!row || (Number(row.revision) === 0 && row.plan_json === '{}')) return null;
     const plan = JSON.parse(row.plan_json) as GroupPlan;
     if (plan.tenantId !== this.tenantId) throw new Error('group_tenant_mismatch');
     return { revision: Number(row.revision), plan };
@@ -137,7 +145,12 @@ export class DynamicGroupStore {
     groups: ServiceGroup[],
     fields: Record<string, Field>,
     expected: number,
-    actorId: string
+    actorId: string,
+    /**
+     * The caller's checks of the change (delegation, roles of affected groups): run right before
+     * the write, on PostgreSQL inside its transaction after the group catalog lock.
+     */
+    check?: (db: Pick<TransactionContext, 'query' | 'queryOne'>) => Promise<void>
   ): Promise<Catalog> {
     if (!Number.isSafeInteger(expected) || expected < 0) throw new Error('group_version_invalid');
     const plan = compileGroups(this.tenantId, groups, fields);
@@ -148,20 +161,82 @@ export class DynamicGroupStore {
     if (new TextEncoder().encode(json).length > 512 * 1024) throw new Error('group_catalog_limit');
     const now = Date.now();
     const token = crypto.randomUUID();
-    await this.db.batch([
+    const kept = new Set(plan.groups.map((group) => group.id));
+    const removed = (old?.plan.groups ?? []).map((g) => g.id).filter((id) => !kept.has(id));
+    if (removed.length > 40) throw new Error('group_catalog_limit');
+    // A removed group is a canonical group: like the groups API, it is not removed while another
+    // group has it as parent or a group role grant has it as scope. Checked in the catalog write
+    // itself, so it holds with the write (a D1 batch is one transaction; on PostgreSQL the write
+    // runs under the tenant's group catalog lock, as reparenting and grants do).
+    const slots = removed.map(() => '?').join(', ');
+    const removalGuard = removed.length
+      ? {
+          sql: ` AND NOT EXISTS (SELECT 1 FROM "groups" WHERE tenant_id = ? AND parent_group_id IN (${slots}))
+            AND NOT EXISTS (SELECT 1 FROM group_role_assignments WHERE tenant_id = ? AND scope_type = 'group' AND scope_target IN (${slots}))`,
+          params: [this.tenantId, ...removed, this.tenantId, ...removed.map((id) => `group:${id}`)],
+        }
+      : { sql: '', params: [] };
+    // The tenant authorization version (role-guard's readAuthorizationVersion) the checks read:
+    // the catalog write holds only while it is unchanged, and raises it (last statement), so a
+    // ReBAC group userset written while these checks ran makes this save conflict, and the other
+    // way round (each side's fence fails when the other committed first).
+    const tokenFence = {
+      sql: 'EXISTS (SELECT 1 FROM service_group_catalog WHERE tenant_id = ? AND write_token = ?)',
+      params: [this.tenantId, token],
+    };
+    const statementsAt = (version: number | null) => [
+      // The empty first row the update below fills: only while the version still holds, so a
+      // save that loses the race leaves nothing behind.
       {
-        sql: `INSERT INTO service_group_catalog(tenant_id, revision, plan_json, updated_at, write_token) VALUES (?, 0, '{}', ?, '') ON CONFLICT(tenant_id) DO NOTHING`,
-        params: [this.tenantId, now],
+        sql: `INSERT INTO service_group_catalog(tenant_id, revision, plan_json, updated_at, write_token) SELECT ?, 0, '{}', CAST(? AS BIGINT), '' WHERE ${authorizationVersionFence(this.tenantId, version).sql} ON CONFLICT(tenant_id) DO NOTHING`,
+        params: [this.tenantId, now, ...authorizationVersionFence(this.tenantId, version).params],
       },
       {
-        sql: 'UPDATE service_group_catalog SET revision = ?, plan_json = ?, updated_at = ?, write_token = ? WHERE tenant_id = ? AND revision = ?',
-        params: [expected + 1, json, now, token, this.tenantId, expected],
+        sql: `UPDATE service_group_catalog SET revision = ?, plan_json = ?, updated_at = ?, write_token = ? WHERE tenant_id = ? AND revision = ?${removalGuard.sql} AND ${authorizationVersionFence(this.tenantId, version).sql}`,
+        params: [
+          expected + 1,
+          json,
+          now,
+          token,
+          this.tenantId,
+          expected,
+          ...removalGuard.params,
+          ...authorizationVersionFence(this.tenantId, version).params,
+        ],
       },
       {
         sql: `INSERT INTO service_group_revisions(tenant_id, revision, plan_json, actor_id, created_at) SELECT tenant_id, revision, plan_json, ?, ? FROM service_group_catalog WHERE tenant_id = ? AND write_token = ?`,
         params: [actorId, now, this.tenantId, token],
       },
-    ]);
+      // The canonical `groups` rows (see canonical.ts), in the same batch and fenced by the same
+      // token: a conflicting save writes neither the catalog nor them.
+      ...canonicalDynamicGroupStatements(
+        this.tenantId,
+        plan.groups,
+        removed,
+        expected + 1,
+        tokenFence,
+        now
+      ),
+      raiseAuthorizationVersion(this.tenantId, tokenFence),
+    ];
+    if (this.db.getType() === 'postgres') {
+      // One transaction under the tenant's group catalog lock (the one reparenting and grants
+      // take): the caller's checks read the state the write is made in.
+      await this.db.transaction(async (tx) => {
+        await lockGroupCatalog(tx, this.tenantId, 'postgres');
+        const version = await readAuthorizationVersion(tx, this.tenantId);
+        await check?.(tx);
+        for (const statement of statementsAt(version))
+          await tx.execute(statement.sql, statement.params);
+      });
+    } else {
+      // D1 takes no lock: the version is read before the checks, and the batch holds only while
+      // it is unchanged (see statementsAt).
+      const version = await readAuthorizationVersion(this.db, this.tenantId);
+      await check?.(this.db);
+      await this.db.batch(statementsAt(version));
+    }
     const current = await this.db.queryOne<{ write_token: string }>(
       'SELECT write_token FROM service_group_catalog WHERE tenant_id = ?',
       [this.tenantId],
@@ -170,50 +245,6 @@ export class DynamicGroupStore {
     if (current?.write_token !== token) throw new Error('group_version_conflict');
     return { revision: expected + 1, plan };
   }
-  async setManual(
-    userId: string,
-    groupId: string,
-    present: boolean,
-    actorId: string
-  ): Promise<void> {
-    const catalog = await this.catalog();
-    if (!catalog?.plan.groups.some((g) => g.id === groupId && g.enabled))
-      throw new Error('group_not_found');
-    const audit = await this.prepareAudit({
-      userId,
-      ruleVersion: catalog.revision,
-      generation: 0,
-      eventType: 'manual',
-      detail: { actorId, groupId, present },
-    });
-    if (audit.state === 'committed' || audit.state === 'published') {
-      await audit.dispatch();
-      return;
-    }
-    const catalogGuard =
-      'EXISTS(SELECT 1 FROM service_group_catalog WHERE tenant_id=? AND revision=?)';
-    await this.db.batch(
-      audit.wrapBusinessBatch(
-        [
-          present
-            ? {
-                sql: `INSERT INTO service_group_manual(tenant_id,user_id,group_id) SELECT ?,?,? WHERE ${catalogGuard} ON CONFLICT(tenant_id,user_id,group_id) DO NOTHING`,
-                params: [this.tenantId, userId, groupId, this.tenantId, catalog.revision],
-              }
-            : {
-                sql: `DELETE FROM service_group_manual WHERE tenant_id=? AND user_id=? AND group_id=? AND ${catalogGuard}`,
-                params: [this.tenantId, userId, groupId, this.tenantId, catalog.revision],
-              },
-        ],
-        {
-          where: `${catalogGuard} AND ${present ? '' : 'NOT '}EXISTS(SELECT 1 FROM service_group_manual WHERE tenant_id=? AND user_id=? AND group_id=?)`,
-          params: [this.tenantId, catalog.revision, this.tenantId, userId, groupId],
-        }
-      )
-    );
-    await this.finishAudit(audit);
-  }
-
   async snapshot(userId: string, reader: GroupInputReader): Promise<GroupSnapshot> {
     if (reader.tenantId !== this.tenantId || reader.userId !== userId)
       throw new Error('group_tenant_or_subject_mismatch');
@@ -245,6 +276,9 @@ export class DynamicGroupStore {
       else if (
         row?.result_json &&
         catalog?.revision === snapshot.ruleVersion &&
+        // Past the time its input changes by itself, the result is stale.
+        (snapshot.evaluation?.inputValidUntil === undefined ||
+          snapshot.evaluation.inputValidUntil > Math.floor(Date.now() / 1000)) &&
         equalVersion(await reader.version(), snapshot.inputVersion)
       )
         snapshot.freshness = 'fresh';
@@ -302,6 +336,9 @@ export class DynamicGroupStore {
         input,
         old.ruleVersion === catalog.revision ? (old.evaluation ?? undefined) : undefined
       );
+      // Valid only until the input changes by itself (a manual membership starting or ending).
+      delete evaluation.inputValidUntil;
+      if (input.validUntil !== undefined) evaluation.inputValidUntil = input.validUntil;
       if (!equalVersion(after, await reader.version())) throw new Error('group_input_changed');
       const json = JSON.stringify(evaluation);
       const evaluatedAt = Date.now();

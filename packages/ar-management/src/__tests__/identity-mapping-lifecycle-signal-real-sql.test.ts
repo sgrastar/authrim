@@ -5,7 +5,7 @@ import { logProducerFixture } from '../../../../test/helpers/log-iceberg-produce
  * bounded owner search and all account/journal SQL are real. Logout/audit delivery is observed.
  */
 import { Hono, type Context } from 'hono';
-import { readFileSync } from 'node:fs';
+import { readMigrationSource } from '../../../../test/helpers/migration-source.mjs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ensureDatabaseAdapter, type Env } from '@authrim/ar-lib-core';
 import { SessionRevocationStore } from '@authrim/ar-lib-core/durable-objects/SessionRevocationStore';
@@ -569,10 +569,12 @@ describe.each(['scheduled', 'pipeline'] as const)(
       const db = new DatabaseSync(':memory:');
       dispose.push(() => db.close());
       const directory = new URL('../../../../migrations/admin/d1/', import.meta.url);
-      for (const name of [`001_0_5_0_admin_baseline.sql`])
-        db.exec(
-          renderPortableMigrationSql(readFileSync(new URL(name, directory), 'utf8'), 'sqlite')
-        );
+      for (const name of [
+        `001_0_5_0_admin_baseline.sql`,
+        `021_mapping_transform_step_target.sql`,
+        `023_mapping_rule_graph.sql`,
+      ])
+        db.exec(renderPortableMigrationSql(readMigrationSource(directory, name), 'sqlite'));
       db.exec('PRAGMA foreign_keys=ON');
       const env = { ...f.env, DB_ADMIN: d1OverSqlite(db) };
       expect(ensureDatabaseAdapter(env.DB_ADMIN, 'test').getType()).toBe('d1');
@@ -585,11 +587,11 @@ describe.each(['scheduled', 'pipeline'] as const)(
         await next();
       });
       app.post(
-        '/api/admin/field-mapping/lifecycle-signals',
+        '/api/admin/identity-mapping/lifecycle-signals',
         adminIdentityMappingLifecycleSignalRecordHandler
       );
       const response = await app.request(
-        '/api/admin/field-mapping/lifecycle-signals',
+        '/api/admin/identity-mapping/lifecycle-signals',
         {
           method: 'POST',
           headers: {
@@ -650,7 +652,7 @@ describe.each(['scheduled', 'pipeline'] as const)(
       const inventories = world.stores.mock.calls.length;
       const replay = () =>
         app.request(
-          '/api/admin/field-mapping/lifecycle-signals',
+          '/api/admin/identity-mapping/lifecycle-signals',
           {
             method: 'POST',
             headers: {

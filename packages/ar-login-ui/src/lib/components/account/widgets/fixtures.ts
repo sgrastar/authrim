@@ -10,7 +10,7 @@ import type {
 	AccountStatementConsent,
 	AccountTotpCredential,
 	GuestUpgradeStatus
-} from '$lib/api/account';
+} from '#lib/api/account.js';
 import type { AccountTotpEnrollment } from './types';
 
 /** 2026-08-09 10:30 UTC, so every story shows the same dates. */
@@ -107,6 +107,7 @@ export const launcher = (overrides: Partial<AccountLauncher> = {}): AccountLaunc
 	icon_value: 'calendar',
 	icon_color: '#ffffff',
 	background_color: '#2563eb',
+	tile_background_color: null,
 	grid_width: 2,
 	sort_order: 1,
 	enabled: true,
@@ -154,6 +155,54 @@ export const launchers = (): AccountLauncher[] => [
 	})
 ];
 
+/** Tiles in the admin's own colours: a dark one (white text) and a light one (black text). */
+export const colouredLaunchers = (): AccountLauncher[] => [
+	launcher({
+		tile_background_color: '#1e3a8a',
+		icon_color: '#1e3a8a',
+		background_color: '#ffffff'
+	}),
+	launcher({
+		id: 'launcher-wiki',
+		name: 'Wiki',
+		description: 'Handbooks and how-tos.',
+		category: 'Knowledge',
+		icon_value: 'book-open',
+		tile_background_color: '#fde68a',
+		launch_href: '#launch-wiki'
+	}),
+	...launchers().slice(1, 3)
+];
+
+/**
+ * Tiles with a picture across their width: one with neither icon nor name drawn (the picture says
+ * it all), one with its name under the picture. The pictures are uploaded launcher backgrounds,
+ * paths of the page's own origin.
+ */
+export const pictureLaunchers = (): AccountLauncher[] => [
+	launcher({
+		id: 'launcher-library',
+		name: 'Library',
+		description: 'Search the catalogue.',
+		category: 'Campus',
+		background_image_url:
+			'/api/assets/_platform/login-ui/launcher-background/0f8fad5b-d9cb-469f-a165-70867728950e.webp',
+		hide_icon: true,
+		hide_name: true,
+		launch_href: '#launch-library'
+	}),
+	launcher({
+		id: 'launcher-help',
+		name: 'IT help desk',
+		description: 'Report a problem.',
+		background_image_url:
+			'/api/assets/acme/login-ui/launcher-background/7c9e6679-7425-40de-944b-e07fc1f90ae7.png',
+		hide_icon: true,
+		launch_href: '#launch-help'
+	}),
+	...launchers().slice(1, 2)
+];
+
 export const guestUpgradeStatus = (
 	overrides: Partial<GuestUpgradeStatus> = {}
 ): GuestUpgradeStatus => ({
@@ -191,6 +240,12 @@ export const clientConsent = (
 	scopes: ['openid', 'profile', 'email'],
 	grantedAt: FIXTURE_NOW - 20 * DAY,
 	policyVersions: { privacyPolicyVersion: '2026-04', tosVersion: '3.1' },
+	informationRelease: {
+		basis: 'user',
+		approved: ['name', 'email'],
+		declined: ['picture'],
+		decidedAt: FIXTURE_NOW - 20 * DAY
+	},
 	...overrides
 });
 
@@ -208,6 +263,7 @@ export const statementConsent = (
 	grantedAt: FIXTURE_NOW - 5 * DAY,
 	updatedAt: FIXTURE_NOW - 5 * DAY,
 	selectedValue: 'always',
+	withdrawable: true,
 	...overrides
 });
 

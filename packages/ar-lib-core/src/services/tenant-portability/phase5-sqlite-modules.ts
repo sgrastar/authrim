@@ -26,6 +26,14 @@ export const PHASE5_SQLITE_TABLE_GROUPS: readonly Phase5TableGroup[] = [
   },
   {
     family: 'core',
+    module: 'authorization',
+    // The service (dynamic) group rules and their immutable revisions: restored as settings, so
+    // the target has the rules (and can evaluate again) before any reconcile runs. Results,
+    // scans and the epoch are rebuilt there.
+    tables: ['service_group_catalog', 'service_group_revisions'],
+  },
+  {
+    family: 'core',
     module: 'credentials',
     // profile_registry is shared installed configuration without tenant-owned rows. Tenant
     // settings retain its logical ID and the target resolves that prerequisite separately.
@@ -40,6 +48,11 @@ export const PHASE5_SQLITE_TABLE_GROUPS: readonly Phase5TableGroup[] = [
       'lookup_retention_policies',
       'webhook_configs',
     ],
+  },
+  {
+    family: 'admin',
+    module: 'flows-ui',
+    tables: ['authentication_method_profiles', 'session_profiles', 'login_ui_themes'],
   },
   {
     family: 'admin',
@@ -76,8 +89,6 @@ export const PHASE5_SQLITE_TABLE_GROUPS: readonly Phase5TableGroup[] = [
       'logging_destination_overrides',
       'logging_fallback_policies',
       'logging_key_material_bodies',
-      'logging_key_registry',
-      'logging_key_versions',
       'logging_policy_snapshots',
       'logging_quota_policies',
       'storage_destination_assignments',

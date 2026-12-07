@@ -3,12 +3,12 @@
  * signup routes hand to RuntimeScreen. Block order, labels and conditions follow the shipped
  * default screens (`DEFAULT_SCREENS` in ar-management) plus the blocks an admin can add.
  */
-import type { ExternalProvider } from '$lib/api/authentication-methods';
+import type { ExternalProvider } from '#lib/api/authentication-methods.js';
 import type {
 	FlowRuntimeConsentPolicyContent,
 	FlowRuntimeDestinationFieldConsentContent
-} from '$lib/api/flow-runtime';
-import { getExternalProviderIconClass } from '$lib/login-provider-icons';
+} from '#lib/api/flow-runtime.js';
+import { getExternalProviderIconClass } from '#lib/login-provider-icons.js';
 
 export type SampleField = Record<string, unknown> & { field: string; label: string };
 
@@ -115,12 +115,16 @@ export const blocks = {
 		code_input_mode: method,
 		text: 'Enter the code from your email or authenticator app.'
 	}),
-	consent: (): SampleField => ({
+	consent: (presentation?: {
+		consent_display?: 'inline' | 'modal';
+		consent_require_scroll?: boolean;
+	}): SampleField => ({
 		field: 'consent.policy',
 		label: 'Consent confirmation',
 		required: true,
 		block_type: 'consent_widget',
-		text: 'Review the consent items required for this step.'
+		text: 'Review the consent items required for this step.',
+		...presentation
 	}),
 	security: (timing: 'initial' | 'submit' = 'initial'): SampleField => ({
 		field: 'security.verification',
@@ -149,7 +153,28 @@ export const blocks = {
 		value_type: 'boolean',
 		placeholder
 	}),
-	row: (columns: 1 | 2, id = 'row-1'): SampleField => ({
+	/** A checkbox part (its label is the box's text). */
+	tick: (field: string, label: string, extra: Record<string, unknown> = {}): SampleField => ({
+		field,
+		label,
+		block_type: 'checkbox',
+		...extra
+	}),
+	/** A select or radio part with its choices (as the run time sends them). */
+	choice: (
+		blockType: 'select' | 'radio',
+		field: string,
+		label: string,
+		options: Array<[string, string]>,
+		extra: Record<string, unknown> = {}
+	): SampleField => ({
+		field,
+		label,
+		block_type: blockType,
+		options: options.map(([value, optionLabel]) => ({ value, label: optionLabel })),
+		...extra
+	}),
+	row: (columns: 1 | 2 | 3, id = 'row-1'): SampleField => ({
 		field: `layout.${id}`,
 		label: 'Layout row',
 		block_type: 'layout_row',
@@ -233,7 +258,7 @@ const providers: ExternalProvider[] = [
 	}
 ];
 
-/** What routes/login maps `visibleExternalProviders` to before handing them to RuntimeScreen. */
+/** What routes/(main)/login maps `visibleExternalProviders` to before handing them to RuntimeScreen. */
 export const externalProviders = providers.map((provider) => ({
 	id: provider.id,
 	label: provider.name,
@@ -300,6 +325,27 @@ export const consentPolicy: FlowRuntimeConsentPolicyContent = {
 			display_order: 2
 		}
 	]
+};
+
+/** The same terms, but with the texts kept in Authrim (a long one scrolls): for the widget's own settings. */
+export const consentPolicyWithText: FlowRuntimeConsentPolicyContent = {
+	...consentPolicy,
+	items: consentPolicy.items.map((item) =>
+		item.statement_id === 'newsletter'
+			? item
+			: {
+					...item,
+					document_url: null,
+					// The privacy notice is the step's own exception: drawn in place.
+					text_display: item.statement_id === 'privacy' ? ('inline' as const) : null,
+					inline_content: (
+						'<p><strong>1. Scope.</strong> These terms apply to every service we provide.</p>' +
+						'<p><strong>2. Your account.</strong> You are responsible for what is done with your account.</p>' +
+						'<p><strong>3. Changes.</strong> We tell you before these terms change.</p>' +
+						'<p><strong>4. Ending.</strong> You can close your account at any time.</p>'
+					).repeat(5)
+				}
+	)
 };
 
 export const destinationFieldConsent: FlowRuntimeDestinationFieldConsentContent = {

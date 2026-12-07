@@ -1,7 +1,13 @@
 import { readRenderedMigrationSql } from '../../../../test/helpers/migration-source.mjs';
 
 import { resolve } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+
+// These tests are about other behaviour: the step-up gate (tested on its own) lets the request through.
+vi.mock('../admin-step-up-gate', () => ({
+  requireAdminStepUp: vi.fn(async () => null),
+  refuseAdminFreshAuth: vi.fn(),
+}));
 import { Hono } from 'hono';
 import { adminAuthMiddleware, type DatabaseAdapter, type Env } from '@authrim/ar-lib-core';
 import { adminRolesRouter } from '../routes/admin-management/admin-roles';
@@ -19,12 +25,9 @@ const REPO_ROOT = resolve(__dirname, '../../../..');
 
 function openAdminDatabase(): SQLiteDatabase {
   const db = new DatabaseSync(':memory:');
-  db.exec(
-    readRenderedMigrationSql(
-      resolve(REPO_ROOT, 'migrations/admin/d1/'),
-      '001_0_5_0_admin_baseline.sql'
-    )
-  );
+  for (const file of ['001_0_5_0_admin_baseline.sql', '012_admin_groups.sql']) {
+    db.exec(readRenderedMigrationSql(resolve(REPO_ROOT, 'migrations/admin/d1/'), file));
+  }
 
   return db;
 }
@@ -128,7 +131,7 @@ function setup() {
         },
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
       },
-      { DB_ADMIN: adapter } as unknown as Env
+      { DB_ADMIN: adapter, DEFAULT_TENANT_ID: TENANT } as unknown as Env
     );
     return { status: response.status, json: (await response.json()) as Record<string, any> };
   };

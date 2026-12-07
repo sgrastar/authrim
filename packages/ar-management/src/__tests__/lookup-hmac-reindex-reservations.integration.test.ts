@@ -204,7 +204,8 @@ describe('HMAC reindex and the reservations of the new generation', () => {
     );
     // The reindex reads guest devices next to passkeys; they belong to a later migration.
     core.exec(
-      `CREATE TABLE guest_devices (
+      `ALTER TABLE identity_accounts ADD COLUMN registration_state TEXT NOT NULL DEFAULT 'registered';
+       CREATE TABLE guest_devices (
          id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, user_id TEXT NOT NULL,
          resume_credential_hash TEXT NOT NULL, created_at INTEGER NOT NULL, is_active INTEGER NOT NULL
        )`
@@ -944,6 +945,7 @@ describe('HMAC reindex and the reservations of the new generation', () => {
     function replacement(revoke: () => Promise<void> = async () => {}) {
       return new IdentifierReplacementCoordinator({
         pii: createD1Adapter(d1(pii), 'pii'),
+        webhookCoreForAccount: async () => createD1Adapter(d1(core), 'core'),
         lookupForBucket: async () => d1(lookup, convergeHook),
         revokeCredentials: revoke,
         now: () => NOW_SECONDS,

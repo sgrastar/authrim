@@ -1,7 +1,14 @@
-import { ALL_CATEGORY_META } from '@authrim/ar-lib-core/types/settings/catalog';
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
+import {
+	ALL_CATEGORY_META,
+	CATEGORY_SCOPE_CONFIG
+} from '@authrim/ar-lib-core/types/settings/catalog';
 import { describe, expect, it } from 'vitest';
-import { hasMessage } from '$lib/i18n/i18n.svelte';
-import { PLATFORM_AREAS, TENANT_AREAS } from '$lib/shell/nav-data';
+import { hasMessage } from '#lib/i18n/i18n.svelte.js';
+import { navHref } from '#lib/shell/nav.js';
+import { PLATFORM_AREAS, TENANT_AREAS } from '#lib/shell/nav-data.js';
+import type { NavItem } from '#lib/shell/nav-types.js';
 import { API_GROUPS, API_PAGES, groupOf } from './api-inventory';
 import { API_OPERATIONS } from './api-operations';
 import { NOT_APPLIED } from './effect';
@@ -29,6 +36,25 @@ const MAPPING_SCAN_KEYS = [
 ] as const;
 
 describe('where settings live', () => {
+	it('lists a page in the navigation for every category it shows', () => {
+		const items = new Map<string, NavItem>(
+			[...TENANT_AREAS, ...PLATFORM_AREAS].flatMap((area) =>
+				area.children.map((item) => [`${area.id}/${item.id}`, item] as const)
+			)
+		);
+		for (const page of SETTINGS_PAGES) {
+			const required = items.get(page.nav)?.requires?.settings;
+			if (!required) continue;
+			const shown = new Set(
+				page.sections.flatMap((section) => section.settings.map((s) => categoryOf(s.key)))
+			);
+			expect(
+				[...shown].filter((c) => !required.includes(c)),
+				page.id
+			).toEqual([]);
+		}
+	});
+
 	it('places only settings the API has', () => {
 		for (const key of [...placed, ...drafted]) {
 			const category = ALL_CATEGORY_META[categoryOf(key)];
@@ -108,7 +134,7 @@ describe('where settings live', () => {
 	});
 
 	it('puts the prompt=create switch on the app defaults page', () => {
-		const page = SETTINGS_PAGES.find((candidate) => candidate.id === 'app-defaults');
+		const page = SETTINGS_PAGES.find((candidate) => candidate.id === 'tokens');
 		const setting = page?.sections
 			.flatMap((section) => section.settings)
 			.find((candidate) => candidate.key === 'oauth.prompt_create_enabled');
@@ -310,6 +336,130 @@ describe('where settings live', () => {
 		});
 	});
 
+	it('places the environment banner once, as applied platform-only settings, in a platform section of Settings → General', () => {
+		const page = SETTINGS_PAGES.find((candidate) => candidate.id === 'general');
+		const section = page?.sections.find((candidate) => candidate.id === 'environment-banner');
+		expect(page?.nav).toBe('settings/general');
+		expect(section?.level).toBe('platform');
+		for (const [key, envKey] of [
+			['environment_banner.enabled', 'ENVIRONMENT_BANNER_ENABLED'],
+			['environment_banner.text', 'ENVIRONMENT_BANNER_TEXT'],
+			['environment_banner.text_localizations', 'ENVIRONMENT_BANNER_TEXT_LOCALIZATIONS'],
+			['environment_banner.noindex', 'ENVIRONMENT_BANNER_NOINDEX']
+		] as const) {
+			const meta = ALL_CATEGORY_META['environment-banner'].settings[key];
+			expect(categoryOf(key)).toBe('environment-banner');
+			expect(meta.status).toBeUndefined();
+			expect(NOT_APPLIED.has(key)).toBe(false);
+			// The platform's alone: a tenant can neither see nor change it.
+			expect(meta.scopes).toEqual(['platform']);
+			expect(CATEGORY_SCOPE_CONFIG['environment-banner'].allowedScopes).toEqual(['platform']);
+			expect(meta.envKey).toBe(envKey);
+			expect(drafted).not.toContain(key);
+			expect(section?.settings.filter((s) => s.key === key)).toEqual([{ key, depth: 'primary' }]);
+			// Named in every language the console has.
+			expect(hasMessage(settingText(key).label)).toBe(true);
+			expect(settingText(key).description).toBeDefined();
+		}
+	});
+
+	it('places the machine access exclusion once, as an applied platform-only setting, in a platform section of the team settings', () => {
+		const key = 'machine_access.all_scope_excluded_tenants';
+		const page = SETTINGS_PAGES.find((candidate) => candidate.id === 'team');
+		const section = page?.sections.find((candidate) => candidate.id === 'machine-access-platform');
+		expect(section?.level).toBe('platform');
+		const meta = ALL_CATEGORY_META['machine-access'].settings[key];
+		expect(categoryOf(key)).toBe('machine-access');
+		expect(meta.status).toBeUndefined();
+		expect(NOT_APPLIED.has(key)).toBe(false);
+		// The platform's alone: a tenant can neither see nor change it.
+		expect(meta.scopes).toEqual(['platform']);
+		expect(CATEGORY_SCOPE_CONFIG['machine-access'].allowedScopes).toEqual(['platform']);
+		expect(meta.envKey).toBe('MACHINE_ACCESS_ALL_SCOPE_EXCLUDED_TENANTS');
+		expect(meta.default).toBe('');
+		expect(drafted).not.toContain(key);
+		expect(section?.settings).toEqual([{ key, depth: 'primary' }]);
+		expect(hasMessage(settingText(key).label)).toBe(true);
+		expect(settingText(key).description).toBeDefined();
+		// The team page's navigation entry opens for this category too.
+		const team = [...TENANT_AREAS, ...PLATFORM_AREAS]
+			.flatMap((area) => area.children)
+			.find((item) => item.id === 'team');
+		expect(team?.requires?.settings).toContain('machine-access');
+	});
+
+	it('places the login entry mode and its two switches once, first on the tenant discovery page, not on Settings → General', () => {
+		const general = SETTINGS_PAGES.find((candidate) => candidate.id === 'general');
+		expect(general?.sections.map((s) => s.id)).toEqual(['environment-banner']);
+		const page = SETTINGS_PAGES.find((candidate) => candidate.id === 'tenant-discovery');
+		const section = page?.sections.find((candidate) => candidate.id === 'login-entry-platform');
+		expect(page?.sections[0]?.id).toBe('login-entry-platform');
+		expect(section?.level).toBe('platform');
+		for (const [key, envKey, depth] of [
+			['login-entry.mode', 'LOGIN_ENTRY_MODE', 'primary'],
+			[
+				'login-entry.require_common_discovery_before_login',
+				'LOGIN_ENTRY_REQUIRE_COMMON_DISCOVERY_BEFORE_LOGIN',
+				'advanced'
+			],
+			[
+				'login-entry.redirect_tenant_discover_to_common_entry',
+				'LOGIN_ENTRY_REDIRECT_TENANT_DISCOVER_TO_COMMON_ENTRY',
+				'advanced'
+			]
+		] as const) {
+			const meta = ALL_CATEGORY_META['login-entry'].settings[key];
+			expect(categoryOf(key)).toBe('login-entry');
+			expect(meta.envKey).toBe(envKey);
+			expect(NOT_APPLIED.has(key)).toBe(false);
+			expect(drafted).not.toContain(key);
+			expect(section?.settings.filter((s) => s.key === key)).toEqual([{ key, depth }]);
+			expect(hasMessage(settingText(key).label)).toBe(true);
+			expect(settingText(key).description).toBeDefined();
+		}
+		for (const choice of ['tenant_only', 'discovery_optional', 'discovery_required']) {
+			expect(hasMessage(settingText('login-entry.mode').choice(choice)), choice).toBe(true);
+		}
+	});
+
+	it('places the tenant capability switches once, as applied platform-only booleans on the capabilities page', () => {
+		for (const capability of [
+			'webhooks',
+			'dynamic_client_registration',
+			'external_plugins',
+			'bulk_jobs',
+			'admin_sent_email',
+			'machine_credentials',
+			'email_provider_config',
+			'directory_connectors',
+			'external_identity_providers',
+			'saml_metadata_url'
+		] as const) {
+			const key = `tenant_capabilities.${capability}`;
+			const meta = ALL_CATEGORY_META['tenant-capabilities'].settings[key];
+			expect(categoryOf(key)).toBe('tenant-capabilities');
+			expect(meta.type).toBe('boolean');
+			// Every capability is on unless the platform turns it off.
+			expect(meta.default).toBe(true);
+			expect(meta.status).toBeUndefined();
+			expect(NOT_APPLIED.has(key)).toBe(false);
+			expect(meta.scopes).toEqual(['platform']);
+			expect(meta.envKey).toBe(`TENANT_CAPABILITIES_${capability.toUpperCase()}`);
+			expect(placed).not.toContain(key);
+			expect(DRAFT.filter((entry) => entry.key === key)).toMatchObject([
+				{ page: 'plat-tenants/capabilities', depth: 'primary' }
+			]);
+			// Named in every language the console has.
+			expect(hasMessage(settingText(key).label)).toBe(true);
+			expect(settingText(key).description).toBeDefined();
+		}
+		expect(CATEGORY_SCOPE_CONFIG['tenant-capabilities'].allowedScopes).toEqual(['platform']);
+		expect(DRAFT_PAGES.find((page) => page.id === 'plat-tenants/capabilities')).toMatchObject({
+			scope: 'platform',
+			proposed: true
+		});
+	});
+
 	it('places the institution scopes and names once, on the SAML page, as applied tenant-only settings', () => {
 		const page = SETTINGS_PAGES.find((candidate) => candidate.id === 'enterprise');
 		for (const key of ['institution.scopes', 'institution.display_names']) {
@@ -352,6 +502,34 @@ describe('where settings live', () => {
 			const meta = ALL_CATEGORY_META[categoryOf(key)].settings[key];
 			for (const choice of meta.enum ?? []) {
 				expect(hasMessage(settingText(key).choice(choice)), `${key}: ${choice}`).toBe(true);
+			}
+		}
+	});
+
+	it('gives every built settings page a route of its own', () => {
+		// A page in SETTINGS_PAGES without a route falls through to the placeholder: its settings
+		// would be placed, and so out of the draft, yet nowhere an admin can change them.
+		const routes = join(import.meta.dirname, '../../routes/admin/(console)');
+		for (const page of SETTINGS_PAGES) {
+			const [area, item] = page.nav.split('/');
+			// Platform areas drop their `plat-` prefix and live under /admin/platform (nav.ts).
+			const kind = PLATFORM_AREAS.some((a) => a.id === area) ? 'platform' : 'tenant';
+			const route = navHref(kind, area, item).replace(/^\/admin\//, '');
+			expect(existsSync(join(routes, route, '+page.svelte')), page.nav).toBe(true);
+		}
+	});
+
+	it('places each setting where the API lets it be set', () => {
+		for (const page of SETTINGS_PAGES) {
+			for (const section of page.sections) {
+				// Built pages are tenant pages; a platform section is read at the platform.
+				const level = section.level ?? 'tenant';
+				for (const { key } of section.settings) {
+					const category = categoryOf(key);
+					const meta = ALL_CATEGORY_META[category].settings[key] as { scopes?: string[] };
+					expect(CATEGORY_SCOPE_CONFIG[category].allowedScopes, key).toContain(level);
+					if (meta.scopes) expect(meta.scopes, `${page.id}: ${key}`).toContain(level);
+				}
 			}
 		}
 	});

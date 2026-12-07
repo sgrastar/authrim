@@ -19,7 +19,8 @@ const {
   resolveSources: vi.fn(),
 }));
 
-vi.mock('../identity-mapping-runtime-resolver', () => ({
+vi.mock('../identity-mapping-runtime-resolver', async (original) => ({
+  ...(await original<typeof import('../identity-mapping-runtime-resolver')>()),
   resolveRuntimeIdentityMappingBinding: vi.fn(),
   assertRuntimeIdentityMappingReleaseSafety: assertReleaseSafety,
 }));
@@ -39,7 +40,10 @@ vi.mock('../identity-mapping-resolution', () => ({
     };
   },
 }));
-vi.mock('@authrim/ar-lib-field-mapping/runtime', () => ({ executeRuntimeMapping: executeMapping }));
+vi.mock('@authrim/ar-lib-field-mapping/runtime', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@authrim/ar-lib-field-mapping/runtime')>()),
+  executeRuntimeMapping: executeMapping,
+}));
 vi.mock('../destination-profile-consent', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../destination-profile-consent')>()),
   filterOidcClaimsByDestinationConsent: vi.fn(
@@ -89,6 +93,7 @@ const binding = {
 };
 
 const base = {
+  subjectType: 'public' as const,
   adapter,
   env: { DB_ADMIN: adminAdapter as never },
   tenantId: 'tenant-a',

@@ -1,3 +1,6 @@
+import { generateAuthCode } from '../utils/direct-auth-code';
+import { clientStateOf, requestScopeOf } from '../utils/state';
+import { mapOIDCInboundUserInfo } from '../services/inbound-mapping';
 /**
  * External IdP Callback Handler
  * GET/POST /auth/external/:provider/callback - Handle OAuth callback
@@ -25,6 +28,7 @@ import {
   buildIssuerUrl,
   getDefaultTenantId,
   getTenantIdFromContext,
+  getExternalCallbackRelayOrigin,
   createDiagnosticLoggerFromContext,
   getDiagnosticSessionId,
   DIAGNOSTIC_FLOW_ID_HEADER,
@@ -48,9 +52,22 @@ import {
   AR_ERROR_CODES,
   createErrorResponse,
   safeFetchJson,
-  resolveSessionTtl,
 } from '@authrim/ar-lib-core';
-import { consumeAuthState, getAuthStateCookieName, matchesAuthStateCookie } from '../utils/state';
+import { externalSignInMayCreateAccount, isLiteExternalFlow } from '../services/lite-start';
+import { externalSessionProfile, loadExternalSignUpPolicy } from '../services/external-email-check';
+import {
+  consumeAuthState,
+  getAuthStateCookieName,
+  isPendingAuthState,
+  matchesAuthStateCookie,
+} from '../utils/state';
+import {
+  boundedRelayParams,
+  CALLBACK_RELAY_PARAM,
+  keepRelayedCallback,
+  relayedCallbackUrl,
+  takeRelayedCallback,
+} from '../services/callback-relay';
 import { getProviderByIdOrSlug } from '../services/provider-store';
 import {
   assertExternalProviderUsageAllowed,
@@ -139,6 +156,100 @@ async function getCallbackParams(c: Context<{ Bindings: Env }>): Promise<{
   return { code, idToken, state, error, errorDescription, issuer, responseJwt, tenantId, user };
 }
 
+type CallbackParams = Awaited<ReturnType<typeof getCallbackParams>>;
+
+/**
+ * The callback on the platform issuer host for a tenant whose sign-ins start on its primary
+ * custom domain (services/callback-relay.ts): a provider's form post is kept for the sign-in it
+ * answers, which must still be waiting for it, and the browser goes on to the same callback on
+ * the custom domain, where its cookies are. Nothing else is done here.
+ */
+async function relayCallbackToCanonicalOrigin(
+  c: Context<{ Bindings: Env }>,
+  canonicalOrigin: string,
+  providerIdOrSlug: string
+): Promise<Response> {
+  const log = getLogger(c).module('CALLBACK');
+  try {
+    const params = await getCallbackParams(c);
+    const kept = boundedRelayParams({
+      code: params.code,
+      idToken: params.idToken,
+      state: params.state,
+      error: params.error,
+      errorDescription: params.errorDescription,
+      issuer: params.issuer,
+      responseJwt: params.responseJwt,
+      user: params.user,
+    });
+    if (!kept) return redirectWithError(c, 'invalid_request', 'Invalid provider response');
+    let state = kept.state;
+    if (!state && kept.responseJwt) {
+      try {
+        state = extractUnverifiedJarmState(kept.responseJwt);
+      } catch {
+        state = undefined;
+      }
+    }
+    if (!state) return redirectWithError(c, 'invalid_request', 'Missing state');
+    const provider = await getProviderByIdOrSlug(c.env, providerIdOrSlug, params.tenantId);
+    if (!provider) return redirectWithError(c, 'unknown_provider', 'Provider not found');
+    if (!(await isPendingAuthState(c.env, params.tenantId, provider.id, state))) {
+      return redirectWithError(c, 'invalid_state', 'State validation failed or expired');
+    }
+    const handle = await keepRelayedCallback(c.env, {
+      tenantId: params.tenantId,
+      providerKey: providerIdOrSlug,
+      state,
+      params: kept,
+    });
+    if (!handle) {
+      return redirectWithError(c, 'invalid_state', 'The provider response was already received');
+    }
+    return c.newResponse(null, 303, {
+      Location: relayedCallbackUrl(providerIdOrSlug, canonicalOrigin, handle),
+      'Cache-Control': 'no-store',
+      'Referrer-Policy': 'no-referrer',
+    });
+  } catch (error) {
+    log.warn('Failed to relay the provider response to the custom domain', {
+      errorName: error instanceof Error ? error.name : 'Unknown',
+    });
+    return redirectWithError(c, 'server_error', 'The sign-in could not be completed');
+  }
+}
+
+/**
+ * The answer the browser brings to the callback: a relayed one taken by its handle (only by the
+ * browser that started the sign-in), or the query / form body's own. Null for a handle that names
+ * no answer for this browser.
+ */
+async function readCallbackParams(
+  c: Context<{ Bindings: Env }>,
+  providerIdOrSlug: string
+): Promise<CallbackParams | null> {
+  const handle = c.req.method === 'GET' ? c.req.query(CALLBACK_RELAY_PARAM) : undefined;
+  if (handle === undefined) return getCallbackParams(c);
+  const tenantId = getTenantIdFromContext(c);
+  const relayed = await takeRelayedCallback(c, {
+    tenantId,
+    providerKey: providerIdOrSlug,
+    handle,
+  });
+  if (!relayed) return null;
+  return {
+    code: relayed.code,
+    idToken: relayed.idToken,
+    state: relayed.state,
+    error: relayed.error,
+    errorDescription: relayed.errorDescription,
+    issuer: relayed.issuer,
+    responseJwt: relayed.responseJwt,
+    tenantId,
+    user: relayed.user,
+  };
+}
+
 /**
  * Hybrid responses use fragment encoding by default. Fragments are never sent
  * to the server, so the browser relays an allowlisted set of parameters in a
@@ -200,31 +311,6 @@ async function getProvisioningChallengeStore(
  * Generate authorization code for Direct Auth token exchange
  * TTL: 60 seconds, single-use
  */
-async function generateAuthCode(
-  env: Env,
-  tenantId: string,
-  userId: string,
-  codeChallenge: string,
-  metadata?: Record<string, unknown>
-): Promise<string> {
-  const authCode = crypto.randomUUID();
-  const challengeStore = await getChallengeStoreByChallengeId(env, authCode, tenantId);
-
-  await challengeStore.storeChallengeRpc({
-    id: `direct_auth:${authCode}`,
-    tenantId,
-    type: 'direct_auth_code',
-    userId,
-    challenge: codeChallenge, // Store code_challenge for verification
-    ttl: 60, // 60 seconds
-    metadata: {
-      ...metadata,
-      created_at: Date.now(),
-    },
-  });
-
-  return authCode;
-}
 
 /** Leeway between Authrim's clock and a provider's (OIDC Core's usual skew allowance). */
 const REAUTH_CLOCK_SKEW_SECONDS = 60;
@@ -347,9 +433,21 @@ async function completeExternalAuthentication(
       return createErrorResponse(c, AR_ERROR_CODES.USER_INACTIVE);
     }
 
+    // session.default_ttl (external IdP sign-in has no lifetime setting of its own), as the
+    // Flow's session profile sets it; and the Flow's method profile takes this provider.
+    const flowSession = await externalSessionProfile(c.env, {
+      tenantId,
+      interactionId: authState.attemptInteractionId,
+      challengeId: authState.flowChallengeId,
+      provider,
+      isNewUser: result.isNewUser === true,
+    });
+    if (!flowSession.allowed) {
+      scheduleExternalSignInFailure(c, authState, result.userId, 'method_disabled');
+      return createErrorResponse(c, AR_ERROR_CODES.POLICY_INSUFFICIENT_PERMISSIONS);
+    }
     const { stub: sessionStore, sessionId } = await getSessionStoreForNewSession(c.env, tenantId);
-    // session.default_ttl: external IdP sign-in has no lifetime setting of its own.
-    const sessionTTL = (await resolveSessionTtl(c.env, tenantId, 'default')).seconds;
+    const sessionTTL = flowSession.profiled.ttl.seconds;
     const encryptionKey = getEncryptionKeyOrUndefined(c.env);
     const upstreamIdTokenEncrypted =
       input.upstreamIdToken && encryptionKey
@@ -378,6 +476,9 @@ async function completeExternalAuthentication(
         ...(input.reauthProvenAt !== undefined
           ? { reauth_proven_amr: ['external_idp'], reauth_proven_at: input.reauthProvenAt }
           : {}),
+        // The Flow interaction it was made in (see ar-auth login-runtime-flow).
+        ...(flowSession.interactionId ? { runtime_interaction_id: flowSession.interactionId } : {}),
+        ...flowSession.profiled.snapshot,
       },
       tenantId
     );
@@ -416,37 +517,60 @@ async function completeExternalAuthentication(
       ttl: 30,
       metadata: {
         client_id: clientId,
-        state: authState.state,
+        ...(requestScopeOf(authState.state) !== undefined
+          ? { scope: requestScopeOf(authState.state) }
+          : {}),
+        state: clientStateOf(authState.state) ?? authState.state,
+        provider_id: provider.id,
+        provider_slug: provider.slug ?? provider.id,
+        ...(authState.attemptInteractionId
+          ? { attempt_interaction_id: authState.attemptInteractionId }
+          : {}),
+        ...(authState.flowChallengeId
+          ? { authorization_challenge_id: authState.flowChallengeId }
+          : {}),
         aud: 'handoff',
         created_at: Date.now(),
         // A sign-in's artifact names its provider, so that redeeming it checks the tenant's
-        // sign-in switch again. A re-authentication has its own switch.
+        // switches again: the sign-in one, or for an account this sign-in created or finished
+        // creating, either (it was a sign-up). A re-authentication has its own switch.
         ...(input.reauthProvenAt === undefined && authState.reauthRequestedAt === undefined
-          ? { external_provider_usage_key: externalProviderUsageKey(provider) }
+          ? {
+              external_provider_usage_key: externalProviderUsageKey(provider),
+              ...(result.isNewUser || result.finishedAccountCreation === true
+                ? { external_provider_usage: 'signup' }
+                : {}),
+            }
           : {}),
       },
     });
     const redirectUrl = new URL(authState.redirectUri);
     redirectUrl.searchParams.set('handoff_token', handoffToken);
-    redirectUrl.searchParams.set('state', authState.state);
-    return new Response(null, {
-      status: 302,
-      headers: {
-        Location: redirectUrl.toString(),
-        'Referrer-Policy': 'no-referrer',
-        'Cache-Control': 'no-store',
-      },
+    redirectUrl.searchParams.set('state', clientStateOf(authState.state) ?? authState.state);
+    return c.newResponse(null, 302, {
+      Location: redirectUrl.toString(),
+      'Referrer-Policy': 'no-referrer',
+      'Cache-Control': 'no-store',
     });
   }
 
   const authCode = await generateAuthCode(c.env, tenantId, result.userId, codeChallenge, {
     method: 'external_idp',
+    ...(requestScopeOf(authState.state) !== undefined
+      ? { scope: requestScopeOf(authState.state) }
+      : {}),
     provider: provider.id,
     provider_id: provider.id,
     provider_slug: provider.slug ?? provider.id,
     client_id: clientId,
     is_new_user: result.isNewUser,
     stitched_from_existing: result.stitchedFromExisting,
+    // The Flow interaction the sign-in ran in (checked at the start to answer the same request):
+    // the session follows its profiles and is recorded as made in it. A new account is a sign-up.
+    ...(authState.attemptInteractionId
+      ? { attempt_interaction_id: authState.attemptInteractionId }
+      : {}),
+    ...(result.isNewUser ? { usage: 'signup' } : {}),
     // The session made from this code keeps the upstream acr, as the SSO path does.
     ...(input.upstreamAcr ? { upstream_acr: input.upstreamAcr } : {}),
     ...(input.reauthProvenAt !== undefined
@@ -455,13 +579,12 @@ async function completeExternalAuthentication(
   });
   const redirectUrl = new URL(authState.redirectUri);
   redirectUrl.searchParams.set('code', authCode);
-  return new Response(null, {
-    status: 302,
-    headers: {
-      Location: redirectUrl.toString(),
-      'Referrer-Policy': 'no-referrer',
-      'Cache-Control': 'no-store',
-    },
+  const clientState = clientStateOf(authState.state);
+  if (clientState) redirectUrl.searchParams.set('state', clientState);
+  return c.newResponse(null, 302, {
+    Location: redirectUrl.toString(),
+    'Referrer-Policy': 'no-referrer',
+    'Cache-Control': 'no-store',
   });
 }
 
@@ -540,13 +663,10 @@ async function beginExternalIdpProvisioningContinuation(
   redirect.searchParams.set('provisioning_token', token);
   redirect.searchParams.set('provisioning_tenant', continuation.authState.tenantId);
   redirect.searchParams.set('state', continuation.authState.state);
-  return new Response(null, {
-    status: 302,
-    headers: {
-      Location: redirect.toString(),
-      'Cache-Control': 'no-store',
-      'Referrer-Policy': 'no-referrer',
-    },
+  return c.newResponse(null, 302, {
+    Location: redirect.toString(),
+    'Cache-Control': 'no-store',
+    'Referrer-Policy': 'no-referrer',
   });
 }
 
@@ -678,6 +798,7 @@ export async function handleExternalProvisioningStatus(
     );
     const provisioner = c.env.EXTERNAL_IDP_ACCOUNT_PROVISIONER;
     if (!provisioner) throw new Error('external_idp_account_provisioner_unavailable');
+    rememberSdkReturn(c, loaded.continuation.authState);
     const expected = loaded.continuation.result;
     const status = await provisioner.getExternalIdpAccountProvisioningStatus({
       schemaVersion: 1,
@@ -739,6 +860,9 @@ export async function handleExternalProvisioningResume(
     const tenantId = c.req.query('tenant');
     if (!token || !tenantId) throw new Error('external_idp_provisioning_token_invalid');
     const loaded = await loadExternalIdpContinuation(c, token, tenantId);
+    if (isLiteExternalFlow(loaded.continuation.authState.flowId)) {
+      LITE_ERROR_RETURNS.set(c, loaded.continuation.authState.redirectUri);
+    }
     const expected = loaded.continuation.result;
     const provisioner = c.env.EXTERNAL_IDP_ACCOUNT_PROVISIONER;
     if (!provisioner) throw new Error('external_idp_account_provisioner_unavailable');
@@ -775,12 +899,26 @@ export async function handleExternalProvisioningResume(
     if (!provider || provider.id !== expected.providerId) {
       throw new Error('external_idp_provisioning_provider_mismatch');
     }
-    // The tenant may have turned the provider's sign-in or sign-up off since the account was
-    // provisioned: decided before its identity is activated and a session is made.
-    if (loaded.continuation.authState.reauthRequestedAt === undefined) {
-      await assertExternalProviderUsageAllowed(c.env, tenantId, provider, 'login');
-    }
+    // The tenant may have turned the provider's sign-up off since the account was provisioned:
+    // decided before its identity is activated and a session is made. Finishing the account is
+    // its creation, which only the sign-up switch decides (a sign-up-only provider finishes it).
     await assertExternalProviderUsageAllowed(c.env, tenantId, provider, 'signup');
+    // Finishing the account is still its creation: a tenant in lite mode lets only a sign-in begun
+    // at a lite start do it (one provisioned before the switch is not finished here).
+    if (
+      !(await externalSignInMayCreateAccount(
+        c.env,
+        tenantId,
+        loaded.continuation.authState.flowId,
+        loaded.continuation.authState.attemptInteractionId
+      ))
+    ) {
+      throw new ExternalIdPError(
+        ExternalIdPErrorCode.JIT_PROVISIONING_DISABLED,
+        'Automatic account creation is not available for this sign-in.',
+        { providerName: provider.name }
+      );
+    }
     const completed = await completeExternalIdpJIT(c.env, {
       tenantId,
       userId: expected.userId,
@@ -805,9 +943,6 @@ export async function handleExternalProvisioningResume(
       throw new Error('external_idp_provisioning_consume_mismatch');
     }
     deleteCookie(c, continuationCookieName(loaded.digest), { path: '/' });
-    if (!completed.linkedIdentityId) {
-      throw new Error('external_idp_provisioning_provider_mismatch');
-    }
     return await completeExternalAuthentication(c, {
       authState: loaded.continuation.authState,
       provider,
@@ -821,7 +956,7 @@ export async function handleExternalProvisioningResume(
         linkedIdentityId: completed.linkedIdentityId,
         stitchedFromExisting: false,
         roles_assigned: completed.roles_assigned,
-        orgs_joined: completed.orgs_joined,
+        groups_joined: completed.groups_joined,
       },
     });
   } catch (error) {
@@ -934,7 +1069,16 @@ export async function handleExternalCallback(c: Context<{ Bindings: Env }>): Pro
   const log = getLogger(c).module('CALLBACK');
   const providerIdOrSlug = c.req.param('provider');
   if (!providerIdOrSlug) return redirectWithError(c, 'invalid_request', 'Missing provider');
-  const callbackParams = await getCallbackParams(c);
+  const relayOrigin = getExternalCallbackRelayOrigin(c);
+  if (relayOrigin) return relayCallbackToCanonicalOrigin(c, relayOrigin, providerIdOrSlug);
+  const callbackParams = await readCallbackParams(c, providerIdOrSlug);
+  if (!callbackParams) {
+    return redirectWithError(
+      c,
+      'invalid_state',
+      'The provider response is not available to this browser'
+    );
+  }
   let { code, state, error, errorDescription, issuer } = callbackParams;
   const { idToken, responseJwt, tenantId, user } = callbackParams;
   let diagnosticLogger: Awaited<ReturnType<typeof createDiagnosticLoggerFromContext>> = null;
@@ -1037,9 +1181,13 @@ export async function handleExternalCallback(c: Context<{ Bindings: Env }>): Pro
       });
       return redirectWithError(c, 'invalid_state', 'State validation failed or expired');
     }
+    rememberSdkReturn(c, authState);
     if (authState.attemptInteractionId) {
       attempt = authState;
     }
+    // A sign-in begun at a lite start reports its failures to its lite callback page (which
+    // clears the start for its transaction), not to the sign-in page.
+    if (isLiteExternalFlow(authState.flowId)) LITE_ERROR_RETURNS.set(c, authState.redirectUri);
 
     // Verify the provider ID matches (authState always stores the actual ID)
     if (authState.providerId !== provider.id) {
@@ -1061,11 +1209,18 @@ export async function handleExternalCallback(c: Context<{ Bindings: Env }>): Pro
       };
     }
 
-    // 2b. The tenant may have turned this provider's sign-in off since the sign-in started. Before
-    // the code is exchanged and before any account, session or artifact is made. A link and a
+    // 2b. The tenant may have turned this provider's sign-in and sign-up off since the sign-in
+    // started. Before the code is exchanged and before any account, session or artifact is made.
+    // Which of the two the sign-in is decides its own switch once it is known (identity
+    // resolution: an existing account needs sign-in, a new one sign-up). A link and a
     // re-authentication have their own switches.
     if (!link && authState.reauthRequestedAt === undefined) {
-      await assertExternalProviderUsageAllowed(c.env, authState.tenantId, provider, 'login');
+      await assertExternalProviderUsageAllowed(
+        c.env,
+        authState.tenantId,
+        provider,
+        'login_or_signup'
+      );
     }
 
     const flowId = authState.flowId;
@@ -1352,6 +1507,26 @@ export async function handleExternalCallback(c: Context<{ Bindings: Env }>): Pro
           diagnosticSessionId,
         }
       : undefined;
+    // An OpenID Connect provider is believed through its ID Token (validated against the nonce
+    // this sign-in sent): its UserInfo alone never names the person. A FAPI plain OAuth profile
+    // has no ID Token by design and reads its resource instead.
+    if (
+      provider.providerType === 'oidc' &&
+      !(fapi2Enabled && fapi2Config?.profile === 'plain_oauth')
+    ) {
+      if (!tokens.id_token) {
+        throw new ExternalIdPError(
+          ExternalIdPErrorCode.CALLBACK_FAILED,
+          'Missing ID token from OpenID Connect provider'
+        );
+      }
+      if (!authState.nonce) {
+        throw new ExternalIdPError(
+          ExternalIdPErrorCode.CALLBACK_FAILED,
+          'Missing nonce for ID token validation'
+        );
+      }
+    }
     if (provider.providerType === 'oidc' && tokens.id_token && authState.nonce) {
       if (fapi2Enabled) fapi2Stage = 'id-token';
       // Use the new options-based signature for comprehensive OIDC validation
@@ -1400,7 +1575,10 @@ export async function handleExternalCallback(c: Context<{ Bindings: Env }>): Pro
           resourceUrl: fapi2Config.resourceUrl,
           accessToken: tokens.access_token,
         });
-        if (idTokenSub && typeof resourceData.sub === 'string') {
+        // The resource names no other person than the validated ID Token: a subject of another
+        // type is as much a mismatch as another value.
+        if (idTokenSub && resourceData.sub !== undefined) {
+          if (typeof resourceData.sub !== 'string') throw new UserInfoSubjectMismatchError();
           assertUserInfoSubjectMatches(idTokenSub, resourceData.sub);
         }
         await recordCallbackDiagnostic(log, () =>
@@ -1413,13 +1591,11 @@ export async function handleExternalCallback(c: Context<{ Bindings: Env }>): Pro
             details: {
               dpop_authorization_scheme_accepted: true,
               subject_consistent:
-                !idTokenSub ||
-                typeof resourceData.sub !== 'string' ||
-                resourceData.sub === idTokenSub,
+                !idTokenSub || resourceData.sub === undefined || resourceData.sub === idTokenSub,
             },
           })
         );
-        userInfo = { ...userInfo, ...resourceData };
+        userInfo = { ...userInfo, ...resourceData, sub: userInfo.sub };
       } else if (provider.alwaysFetchUserinfo && !fapi2Client) {
         try {
           const {
@@ -1583,7 +1759,11 @@ export async function handleExternalCallback(c: Context<{ Bindings: Env }>): Pro
     if (isTwitterProvider(provider) && provider.providerType === 'oauth2') {
       const quirks = provider.providerQuirks as TwitterProviderQuirks | undefined;
       if (quirks?.userFields) {
-        const twitterUserInfo = await fetchTwitterUserInfo(tokens.access_token, quirks);
+        const twitterUserInfo = await fetchTwitterUserInfo(
+          tokens.access_token,
+          quirks.userFields,
+          quirks.expansions
+        );
         if (twitterUserInfo) {
           userInfo = { ...userInfo, ...twitterUserInfo };
         }
@@ -1592,10 +1772,17 @@ export async function handleExternalCallback(c: Context<{ Bindings: Env }>): Pro
 
     // 6.5. Normalize userinfo using attributeMapping (important for OAuth2 providers)
     // OAuth2 providers like GitHub may use different claim names (e.g., "id" instead of "sub")
-    userInfo = normalizeUserInfo(userInfo, provider.attributeMapping);
+    const upstreamClaims = userInfo;
+    const inbound = await mapOIDCInboundUserInfo(c.env, authState.tenantId, provider, userInfo);
+    userInfo = inbound?.userInfo ?? normalizeUserInfo(userInfo, provider.attributeMapping);
 
-    // Ensure sub is present (required for identity linking)
-    if (!userInfo.sub) {
+    // The subject must be a non-empty string (a number is taken as its text): an object or
+    // another type names no account.
+    const mappedSub: unknown = userInfo.sub;
+    if (typeof mappedSub === 'number' && Number.isFinite(mappedSub)) {
+      userInfo = { ...userInfo, sub: String(mappedSub) };
+    }
+    if (typeof userInfo.sub !== 'string' || userInfo.sub.trim() === '') {
       if (link) return redirectToLinkResult(c, link.tenantId, { linked: false, reason: 'failed' });
       return recordFailure(
         redirectWithError(
@@ -1613,7 +1800,30 @@ export async function handleExternalCallback(c: Context<{ Bindings: Env }>): Pro
       const session = link.sessionId
         ? await readAccountSession(c.env, link.tenantId, link.sessionId)
         : null;
-      if (!session || session.userId !== link.userId) {
+      // The browser that brings the answer back, when it sends its session (a provider's
+      // cross-site form post carries no Lax cookie; its state cookie binds it to the browser that
+      // started): still the session that asked for the link, of the same user. A browser signed
+      // in as someone else since never attaches the account to the first one.
+      const browserSessionId = c.req
+        .header('Cookie')
+        ?.match(/(?:^|;\s*)authrim_session=([^;]+)/)?.[1];
+      let sameBrowserSession = true;
+      if (browserSessionId !== undefined) {
+        let decoded: string | null = null;
+        try {
+          decoded = decodeURIComponent(browserSessionId);
+        } catch {
+          decoded = null;
+        }
+        const current = decoded
+          ? await readAccountSession(c.env, link.tenantId, decoded).catch(() => null)
+          : null;
+        sameBrowserSession =
+          current !== null &&
+          current.sessionId === link.sessionId &&
+          current.userId === link.userId;
+      }
+      if (!session || session.userId !== link.userId || !sameBrowserSession) {
         return redirectToLinkResult(c, link.tenantId, {
           linked: false,
           reason: 'session_expired',
@@ -1622,6 +1832,7 @@ export async function handleExternalCallback(c: Context<{ Bindings: Env }>): Pro
       const linked = await handleIdentity(c.env, {
         provider,
         userInfo,
+        upstreamClaims: inbound ? upstreamClaims : undefined,
         tokens,
         linkingUserId: link.userId,
         tenantId: link.tenantId,
@@ -1661,13 +1872,33 @@ export async function handleExternalCallback(c: Context<{ Bindings: Env }>): Pro
           inviteId: signupInvitation.inviteId,
         })
       : null;
+    // A tenant in lite mode creates an account only for a sign-in begun at a lite start.
+    const accountCreationAllowed = await externalSignInMayCreateAccount(
+      c.env,
+      authState.tenantId,
+      authState.flowId,
+      authState.attemptInteractionId
+    );
+    // The sign-up policy an account made here is held to (the registration Flow the start named,
+    // else the tenant's own), read only where an account would be made. A link (an account already
+    // signed in) makes none.
+    const attemptInteractionId = authState.attemptInteractionId;
+    const loadSignUpPolicy = authState.userId
+      ? undefined
+      : () => loadExternalSignUpPolicy(c.env, authState.tenantId, attemptInteractionId);
     const result = await handleIdentity(c.env, {
       provider,
       userInfo,
       tokens,
+      mappedCustomClaims: inbound?.customClaims,
+      upstreamClaims: inbound ? upstreamClaims : undefined,
       linkingUserId: authState.userId,
       tenantId: authState.tenantId,
       ...(invitation ? { invitation } : {}),
+      ...(accountCreationAllowed ? {} : { accountCreationAllowed: false }),
+      ...(loadSignUpPolicy ? { loadSignUpPolicy } : {}),
+      // A re-authentication has its own switch (checked at the start).
+      ...(authState.reauthRequestedAt === undefined ? {} : { reauthentication: true }),
     });
     // Created here (now or once provisioning finishes): the use goes to that account.
     if (result.isNewUser) unsettledInvitation = null;
@@ -1984,14 +2215,23 @@ async function redirectToLinkResult(
   tenantId: string,
   outcome: Parameters<typeof accountPageLinkResultUrl>[2]
 ): Promise<Response> {
-  return new Response(null, {
-    status: 302,
-    headers: {
-      Location: await accountPageLinkResultUrl(c.env, tenantId, outcome),
-      'Referrer-Policy': 'no-referrer',
-      'Cache-Control': 'no-store',
-    },
+  return c.newResponse(null, 302, {
+    Location: await accountPageLinkResultUrl(c.env, tenantId, outcome),
+    'Referrer-Policy': 'no-referrer',
+    'Cache-Control': 'no-store',
   });
+}
+
+/**
+ * The lite callback page a request's errors go to: set once the request has the stored state of
+ * a sign-in begun at a lite start (its return, which the start made: the lite `/callback` of its
+ * transaction and grant).
+ */
+const LITE_ERROR_RETURNS = new WeakMap<Context, string>();
+const SDK_ERROR_RETURNS = new WeakMap<Context, { uri: string; state: string }>();
+function rememberSdkReturn(c: Context, authState: ExternalIdpAuthState): void {
+  const state = clientStateOf(authState.state);
+  if (state) SDK_ERROR_RETURNS.set(c, { uri: authState.redirectUri, state });
 }
 
 async function redirectWithError(
@@ -1999,6 +2239,28 @@ async function redirectWithError(
   error: string,
   description?: string
 ): Promise<Response> {
+  const liteReturn = LITE_ERROR_RETURNS.get(c);
+  if (liteReturn) {
+    const url = new URL(liteReturn);
+    url.searchParams.set('error', error);
+    return c.newResponse(null, 302, {
+      Location: url.toString(),
+      'Referrer-Policy': 'no-referrer',
+      'Cache-Control': 'no-store',
+    });
+  }
+  const sdkReturn = SDK_ERROR_RETURNS.get(c);
+  if (sdkReturn) {
+    const url = new URL(sdkReturn.uri);
+    url.searchParams.set('error', error);
+    url.searchParams.set('state', sdkReturn.state);
+    if (description) url.searchParams.set('error_description', description);
+    return c.newResponse(null, 302, {
+      Location: url.toString(),
+      'Referrer-Policy': 'no-referrer',
+      'Cache-Control': 'no-store',
+    });
+  }
   const tenantId = getTenantIdFromContext(c);
   const uiConfig = await getUIConfig(c.env, tenantId);
 
@@ -2021,13 +2283,10 @@ async function redirectWithError(
     redirectUrl.searchParams.set('tenant_hint', tenantId);
   }
 
-  return new Response(null, {
-    status: 302,
-    headers: {
-      Location: redirectUrl.toString(),
-      'Referrer-Policy': 'no-referrer',
-      'Cache-Control': 'no-store',
-    },
+  return c.newResponse(null, 302, {
+    Location: redirectUrl.toString(),
+    'Referrer-Policy': 'no-referrer',
+    'Cache-Control': 'no-store',
   });
 }
 
@@ -2112,7 +2371,7 @@ function normalizeUserInfo(userInfo: UserInfo, attributeMapping: Record<string, 
     const value = getNestedValue(userInfo, sourcePath);
     if (value !== undefined) {
       // Convert numbers to strings for sub (required for OIDC compatibility)
-      if (targetClaim === 'sub' && typeof value === 'number') {
+      if (targetClaim === 'sub' && typeof value === 'number' && Number.isFinite(value)) {
         (normalized as Record<string, unknown>)[targetClaim] = String(value);
       } else {
         (normalized as Record<string, unknown>)[targetClaim] = value;
@@ -2281,21 +2540,18 @@ function isFacebookProvider(provider: UpstreamProvider): boolean {
 async function fetchFacebookUserInfo(
   accessToken: string,
   appSecret: string,
-  quirks?: FacebookProviderQuirks
+  quirks: FacebookProviderQuirks
 ): Promise<Record<string, unknown> | null> {
   try {
-    const apiVersion = quirks?.apiVersion || 'v20.0';
-    const fields = quirks?.fields?.join(',') || 'id,name,email,picture.type(large)';
+    const apiVersion = quirks.apiVersion || 'v20.0';
+    const fields = quirks.fields?.join(',') || 'id,name,email,picture.type(large)';
 
     const url = new URL(`https://graph.facebook.com/${apiVersion}/me`);
     url.searchParams.set('fields', fields);
     url.searchParams.set('access_token', accessToken);
 
-    // Add app_secret_proof if enabled
-    if (quirks?.useAppSecretProof) {
-      const proof = await generateAppSecretProof(accessToken, appSecret);
-      url.searchParams.set('appsecret_proof', proof);
-    }
+    // The caller re-fetches only for a provider that asks for the app secret proof.
+    url.searchParams.set('appsecret_proof', await generateAppSecretProof(accessToken, appSecret));
 
     const data = await safeFetchJson<Record<string, unknown>>(url.toString(), {
       timeoutMs: 5000,
@@ -2337,23 +2593,20 @@ function isTwitterProvider(provider: UpstreamProvider): boolean {
  * Fetch user info from Twitter API v2 with user.fields
  *
  * @param accessToken - Twitter access token
- * @param quirks - Twitter provider quirks
+ * @param userFields - The `user.fields` the provider is configured to ask for
+ * @param expansions - The `expansions` to ask for, if any
  * @returns User info or null if failed
  */
 async function fetchTwitterUserInfo(
   accessToken: string,
-  quirks?: TwitterProviderQuirks
+  userFields: string,
+  expansions?: string
 ): Promise<Record<string, unknown> | null> {
   try {
     const url = new URL('https://api.twitter.com/2/users/me');
-
-    // Add user.fields
-    const userFields = quirks?.userFields || 'id,name,username,profile_image_url';
     url.searchParams.set('user.fields', userFields);
-
-    // Add expansions if specified
-    if (quirks?.expansions) {
-      url.searchParams.set('expansions', quirks.expansions);
+    if (expansions) {
+      url.searchParams.set('expansions', expansions);
     }
 
     const data = await safeFetchJson<Record<string, unknown>>(url.toString(), {

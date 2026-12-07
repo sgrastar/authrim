@@ -1,3 +1,4 @@
+import { withExplicitMappingGraphs } from '@authrim/ar-lib-field-mapping/test-support';
 /**
  * SAML 2.0 Integration Tests
  * Tests HTTP-level behavior for SAML ACS and SLO endpoints
@@ -95,6 +96,8 @@ const mockGetIdPConfigByEntityId = vi.fn();
 const mockGetIdPUsageKeyByEntityId = vi.fn(async (..._args: unknown[]) => null as unknown);
 vi.mock('../admin/providers', () => ({
   getIdPUsageKeyByEntityId: (...args: unknown[]) => mockGetIdPUsageKeyByEntityId(...args),
+  // SP metadata asks whether a federation source uses an external Discovery Service.
+  hasExternalDiscoverySource: async () => false,
   getIdPConfigByEntityId: async (...args: any[]) => {
     const config = await mockGetIdPConfigByEntityId(...args);
     return config
@@ -301,59 +304,65 @@ function createTestSAMLInboundMappingBinding() {
       ),
     ],
   };
-  return {
-    id: 'test-saml-inbound-activation',
-    tenantId: 'default',
-    fieldMappingSetId: 'test-saml-inbound',
-    fieldMappingVersionId: 'test-saml-inbound-v1',
-    catalog,
-    edges: [
-      mappingEdge('edge.nameId.email', 'saml.subject', 'nameId', 'authrim.profile', 'email'),
-      mappingEdge('edge.attribute.email', 'saml.attribute', 'email', 'authrim.profile', 'email'),
-      mappingEdge(
-        'edge.displayName.name',
-        'saml.attribute',
-        'displayName',
-        'authrim.profile',
-        'name'
-      ),
-      mappingEdge(
-        'edge.givenName.given_name',
-        'saml.attribute',
-        'givenName',
-        'authrim.profile',
-        'given_name'
-      ),
-      mappingEdge('edge.locale.locale', 'saml.attribute', 'locale', 'authrim.profile', 'locale'),
-      mappingEdge(
-        'edge.photo.picture_url',
-        'saml.attribute',
-        'photo',
-        'authrim.profile',
-        'picture_url'
-      ),
-      mappingEdge(
-        'edge.department.customClaim',
-        'saml.attribute',
-        'department',
-        'authrim.custom_claims',
-        'department'
-      ),
-    ],
-    transforms: [],
-    validationRules: [],
-    fieldMappingSet: {
-      id: 'test-saml-inbound-v1',
-      rules: [],
+  return withExplicitMappingGraphs(
+    {
+      id: 'test-saml-inbound-activation',
+      tenantId: 'default',
+      fieldMappingSetId: 'test-saml-inbound',
+      fieldMappingVersionId: 'test-saml-inbound-v1',
+      catalog,
+      edges: [
+        mappingEdge('edge.nameId.email', 'saml.subject', 'nameId', 'authrim.profile', 'email'),
+        mappingEdge('edge.attribute.email', 'saml.attribute', 'email', 'authrim.profile', 'email'),
+        mappingEdge(
+          'edge.displayName.name',
+          'saml.attribute',
+          'displayName',
+          'authrim.profile',
+          'name'
+        ),
+        mappingEdge(
+          'edge.givenName.given_name',
+          'saml.attribute',
+          'givenName',
+          'authrim.profile',
+          'given_name'
+        ),
+        mappingEdge('edge.locale.locale', 'saml.attribute', 'locale', 'authrim.profile', 'locale'),
+        mappingEdge(
+          'edge.photo.picture_url',
+          'saml.attribute',
+          'photo',
+          'authrim.profile',
+          'picture_url'
+        ),
+        mappingEdge(
+          'edge.department.customClaim',
+          'saml.attribute',
+          'department',
+          'authrim.custom_claims',
+          'department'
+        ),
+      ],
+      transforms: [],
+      validationRules: [],
+      fieldMappingSet: {
+        id: 'test-saml-inbound-v1',
+        rules: [],
+      },
     },
-  };
+    true
+  );
 }
 
 function createTestSAMLInboundNoEmailMappingBinding() {
-  return {
-    ...createTestSAMLInboundMappingBinding(),
-    edges: [],
-  };
+  return withExplicitMappingGraphs(
+    {
+      ...createTestSAMLInboundMappingBinding(),
+      edges: [],
+    },
+    true
+  );
 }
 
 function fieldCatalogEntry(id: string, namespace: string, path: string, targetType: string) {
@@ -834,7 +843,7 @@ describe('SAML Integration', () => {
         }),
       } as any,
     };
-    mockEnv.DB_ADMIN = mockEnv.TDB_TEST_CORE as Env['DB_ADMIN'];
+    mockEnv.DB_ADMIN = mockEnv.TDB_TEST_CORE;
 
     // Create Hono app
     app = new Hono();
@@ -2573,6 +2582,130 @@ describe('SAML Integration', () => {
 
       expect(res.status).toBe(302);
       expect(mockProvisionAuthAccount).toHaveBeenCalledOnce();
+    });
+
+    describe('a response to our request, whose start checked the switch for its purpose', () => {
+      const serveRequest = () => {
+        const requestId = `_${'a'.repeat(32)}`;
+        const createdAt = Date.now() - 5_000;
+        mockEnv.SAML_REQUEST_STORE = {
+          idFromName: vi.fn((name: string) => name),
+          get: vi.fn(() => ({
+            fetch: vi.fn().mockResolvedValue(
+              Response.json({
+                requestId,
+                issuer: 'https://idp.example.com',
+                destination: 'https://idp.example.com/sso',
+                binding: 'post',
+                used: true,
+                type: 'authn_request',
+                createdAt,
+                expiresAt: createdAt + 300_000,
+              })
+            ),
+          })),
+        } as unknown as Env['SAML_REQUEST_STORE'];
+        return requestId;
+      };
+      const handoffMetadata = (token: string | null) =>
+        (mockChallengeStore.get(`handoff:${token}`) as { metadata: Record<string, unknown> })
+          .metadata;
+      const respond = (nameId: string, email?: string) =>
+        callACSDirectly(
+          createMockSAMLResponse({
+            inResponseTo: serveRequest(),
+            nameId,
+            nameIdFormat,
+            ...(email ? { attributes: [{ name: 'email', value: email }] } : {}),
+          }),
+          'https://ui.example.com/'
+        );
+      const linkedUser = () => {
+        mockRuntimeUsersById.set('linked-user-001', {
+          id: 'linked-user-001',
+          email: 'linked@example.com',
+          active: true,
+          lifecycle_state: 'active',
+          email_verified: true,
+        });
+        mockResolveAccountDataContextByIdentifier.mockResolvedValueOnce({
+          coreDb: createMockAdapter({
+            queryOne: (sql) =>
+              sql.includes('SELECT id, email_verified FROM users_core WHERE id')
+                ? { id: 'linked-user-001', email_verified: 1 }
+                : null,
+          }),
+          piiDb: createMockAdapter({
+            queryOne: (sql) =>
+              sql.includes('WHERE tenant_id = ? AND provider_id = ? AND provider_user_id = ?')
+                ? { id: 'saml-link-001', user_id: 'linked-user-001' }
+                : null,
+          }),
+        });
+      };
+
+      it('creates the account with an IdP for sign-up only, its artifact marked a sign-up', async () => {
+        useSettings(entry({ loginEnabled: false, signupEnabled: true }));
+
+        const res = await respond('persistent-subject-signup-only', 'signup-only@example.com');
+
+        expect(res.status).toBe(302);
+        expect(mockProvisionAuthAccount).toHaveBeenCalledOnce();
+        const token = new URL(res.headers.get('Location')!).searchParams.get('handoff_token');
+        expect(handoffMetadata(token)).toEqual(
+          expect.objectContaining({
+            external_provider_usage_key: IDP_ROW,
+            external_provider_usage: 'signup',
+          })
+        );
+      });
+
+      it('does not sign in to an existing account with an IdP for sign-up only', async () => {
+        useSettings(entry({ loginEnabled: false, signupEnabled: true }));
+        linkedUser();
+
+        const res = await respond('persistent-subject-123');
+
+        expect(res.status).toBe(403);
+        expect(res.headers.get('Set-Cookie')).toBeNull();
+        expect(mockSessionStoreFetch).not.toHaveBeenCalled();
+        expect(mockProvisionAuthAccount).not.toHaveBeenCalled();
+      });
+
+      it("signs in an existing account with an IdP for sign-in only, its artifact a sign-in's", async () => {
+        useSettings(entry({ loginEnabled: true, signupEnabled: false }));
+        linkedUser();
+
+        const res = await respond('persistent-subject-123');
+
+        expect(res.status).toBe(302);
+        expect(mockProvisionAuthAccount).not.toHaveBeenCalled();
+        const location = new URL(res.headers.get('Location')!);
+        const token = location.searchParams.get('handoff_token');
+        expect(token).toBeTruthy();
+        expect(handoffMetadata(token)).toEqual(
+          expect.objectContaining({ external_provider_usage_key: IDP_ROW })
+        );
+        expect(handoffMetadata(token)).not.toHaveProperty('external_provider_usage');
+      });
+
+      it('refuses with an IdP turned off for both, making nothing', async () => {
+        useSettings(entry({ loginEnabled: false, signupEnabled: false }));
+
+        const res = await respond('persistent-subject-both-off', 'both-off@example.com');
+
+        expect(res.status).toBe(403);
+        expectNothingMade();
+      });
+    });
+
+    it('takes a response nobody asked for as a sign-in: an IdP for sign-up only refuses it', async () => {
+      useSettings(entry({ loginEnabled: false, signupEnabled: true }));
+
+      const res = await newUser();
+
+      expect(res.status).toBe(403);
+      expectNothingMade();
     });
 
     it("names the IdP in a sign-in's handoff artifact, so redeeming it checks the switch again", async () => {

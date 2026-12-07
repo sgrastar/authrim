@@ -24,6 +24,7 @@ import {
   getDefaultTenantId,
   getAdminCookieSameSite,
   requireDedicatedAdminDatabaseAdapter,
+  scheduleAdminAuthenticationAudit,
   timingSafeEqual,
   ADMIN_UI_BFF_MODE_HEADER,
   ADMIN_UI_FORWARDED_ORIGIN_HEADER,
@@ -425,6 +426,7 @@ adminSetupApiApp.post('/api/admin/setup-token/passkey/complete', async (c) => {
       public_key: publicKeyB64,
       counter,
       transports,
+      aaguid: verification.registrationInfo.aaguid || undefined,
       device_name: 'Admin UI Setup Passkey',
     });
 
@@ -698,6 +700,10 @@ adminSetupApiApp.post('/api/admin/auth/passkey/verify', async (c) => {
       return c.json({ error: 'auth_failed', error_description: 'Admin user not found' }, 401);
     }
 
+    // The shared Admin host does not identify the account's tenant. Keep the same home
+    // tenant as invitation enrollment so the session can resolve this user and their roles.
+    const tenantId = adminUser.tenant_id;
+
     // Convert stored public key
     const publicKey = Uint8Array.from(Buffer.from(passkey.public_key, 'base64'));
 
@@ -720,6 +726,13 @@ adminSetupApiApp.post('/api/admin/auth/passkey/verify', async (c) => {
     } catch (error) {
       logger.error('Admin passkey verification failed', { action: 'admin_verify' }, error as Error);
       await c.env.AUTHRIM_CONFIG.delete(`admin_auth:challenge:${challengeId}`);
+      scheduleAdminAuthenticationAudit(c, {
+        tenantId,
+        action: 'admin.login_failed',
+        method: 'passkey',
+        adminUserId: adminUser.id,
+        reason: 'passkey_verification_failed',
+      });
       return c.json(
         { error: 'auth_failed', error_description: 'Passkey verification failed' },
         401
@@ -728,6 +741,13 @@ adminSetupApiApp.post('/api/admin/auth/passkey/verify', async (c) => {
 
     if (!verification.verified) {
       await c.env.AUTHRIM_CONFIG.delete(`admin_auth:challenge:${challengeId}`);
+      scheduleAdminAuthenticationAudit(c, {
+        tenantId,
+        action: 'admin.login_failed',
+        method: 'passkey',
+        adminUserId: adminUser.id,
+        reason: 'passkey_not_verified',
+      });
       return c.json({ error: 'auth_failed', error_description: 'Passkey not verified' }, 401);
     }
 
@@ -738,7 +758,6 @@ adminSetupApiApp.post('/api/admin/auth/passkey/verify', async (c) => {
     // Admin sessions use D1 (not SessionStore DO) for simpler management
     const sessionId = generateId();
     const now = Date.now();
-    const tenantId = getDefaultTenantId(c.env);
     const sessionTtl = await resolveSessionTtl(c.env, tenantId, 'admin_passkey');
     const expiresAt = now + sessionTtl.milliseconds;
     const adminSessionRepo = new AdminSessionRepository(adminAdapter, tenantId);
@@ -755,6 +774,7 @@ adminSetupApiApp.post('/api/admin/auth/passkey/verify', async (c) => {
         // A verified passkey assertion includes required user verification and
         // is the fresh MFA event used by high-risk Admin operations.
         mfa_verified: true,
+        passkey_credential_id: passkey.credential_id,
       });
     } catch (error) {
       logger.error('Failed to create admin session', { action: 'session_create' }, error as Error);
@@ -773,6 +793,14 @@ adminSetupApiApp.post('/api/admin/auth/passkey/verify', async (c) => {
       secure: true,
       sameSite: getAdminCookieSameSite(c.env),
       maxAge: sessionTtl.seconds,
+    });
+
+    scheduleAdminAuthenticationAudit(c, {
+      tenantId,
+      action: 'admin.login',
+      method: 'passkey',
+      adminUserId: adminUser.id,
+      sessionId,
     });
 
     logger.info('Admin login successful', {

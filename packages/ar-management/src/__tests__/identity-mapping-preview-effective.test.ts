@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+// Receipt handling is covered by client-trust-retry; these tests compare mapping previews.
+vi.mock('../admin-step-up-gate', () => ({ requireAdminStepUp: async () => null }));
 import { logProducerFixture } from '../../../../test/helpers/log-iceberg-producer-fixture.mjs';
 import { adminAuthMiddleware, PLATFORM_MAPPING_TENANT_ID } from '@authrim/ar-lib-core';
 
@@ -46,6 +48,9 @@ import {
 import { insertOAuthClient, insertTenant, openCoreDatabase } from './helpers/core-database';
 import { seedDestinationProfile, seedMapping } from './helpers/identity-mapping-seed';
 import { adminOpenApiSchemas, shapeErrors } from './helpers/openapi-shape';
+
+// Admin operations are recorded through the forwarding shim (see the helper).
+vi.mock('../admin-operation-audit', () => import('./helpers/legacy-admin-audit-shim'));
 
 /**
  * A trial of a choice that is not saved: the answer is the effective endpoint's, before and after,
@@ -689,6 +694,23 @@ describe('a comparison of two sets', () => {
             path: 'email',
           })
         );
+    }
+
+    for (const id of ['a', 'a2']) {
+      t.db
+        .prepare(
+          `INSERT INTO mapping_transform_steps (id,tenant_id,rule_id,step_order,operation,parameters_json,created_at,updated_at)
+        VALUES (?, ?, ?, 0, 'concat', '{}', 1, 1)`
+        )
+        .run(`concat-${id}`, TENANT, `rule-${id}`);
+      t.db
+        .prepare(
+          `INSERT INTO mapping_transform_step_inputs (tenant_id,step_id,position,edge_id) VALUES (?, ?, 0, ?), (?, ?, 1, ?)`
+        )
+        .run(TENANT, `concat-${id}`, `edge-${id}-0`, TENANT, `concat-${id}`, `edge-nickname-${id}`);
+      t.db
+        .prepare(`UPDATE mapping_rules SET output_edge_id=NULL,output_step_id=? WHERE id=?`)
+        .run(`concat-${id}`, `rule-${id}`);
     }
 
     const result = await compare(t, 'set-a', 'set-a2');

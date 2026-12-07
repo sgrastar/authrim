@@ -14,6 +14,7 @@ import { createLogger } from './logger';
 import { parseBasicAuth } from './basic-auth';
 import { parseToken } from './jwt';
 import { getDPoPJTIStoreForNewJTI } from './dpop-jti-sharding';
+import { recordRuntimeReplay } from './jti-replay-guard';
 
 const log = createLogger().module('CLIENT_AUTH');
 const MAX_CLIENT_ASSERTION_SIZE_BYTES = 16 * 1024;
@@ -152,6 +153,8 @@ export interface ClientAuthenticationPresentation {
   clientSecretPost: boolean;
   clientAssertion: boolean;
   clientAssertionType?: string;
+  /** `OAuth-Client-Attestation` (and `-PoP`) headers presented (attest_jwt_client_auth). */
+  attestation?: boolean;
 }
 
 export type ClientAuthenticationMethodValidationResult =
@@ -171,7 +174,8 @@ export function validateRegisteredClientAuthenticationMethod(
   const presentedCount =
     Number(presentation.basic) +
     Number(presentation.clientSecretPost) +
-    Number(presentation.clientAssertion);
+    Number(presentation.clientAssertion) +
+    Number(presentation.attestation === true);
 
   if (presentedCount > 1) {
     return {
@@ -183,6 +187,12 @@ export function validateRegisteredClientAuthenticationMethod(
   // Preserve compatibility for legacy records that predate explicit method metadata.
   // Newly registered clients always have an explicit token_endpoint_auth_method.
   const registeredMethod = client.token_endpoint_auth_method;
+  if (presentation.attestation === true && registeredMethod !== 'attest_jwt_client_auth') {
+    return {
+      valid: false,
+      errorDescription: `Client must authenticate using ${registeredMethod ?? 'its registered method'}`,
+    };
+  }
   if (!registeredMethod) {
     return { valid: true };
   }
@@ -194,6 +204,10 @@ export function validateRegisteredClientAuthenticationMethod(
   switch (registeredMethod) {
     case 'private_key_jwt':
       if (presentedCount === 1 && hasJwtBearerAssertion) return { valid: true };
+      break;
+    case 'attest_jwt_client_auth':
+      // Only a wallet attestation authenticates this client; a secret or assertion never does.
+      if (presentedCount === 1 && presentation.attestation === true) return { valid: true };
       break;
     case 'client_secret_jwt':
       // Legacy rows may still contain this method. Authrim stores only a one-way
@@ -671,7 +685,7 @@ export async function validateClientAssertion(
     } else if (client.jwks?.keys && client.jwks.keys.length > 0) {
       // Use embedded JWKS only if jwks_uri is not provided
       log.debug('Using embedded JWKS (no jwks_uri configured)');
-      jwksKeys = client.jwks.keys as JWK[];
+      jwksKeys = client.jwks.keys;
     }
 
     // Find key by kid (or use first key if no kid specified)
@@ -725,6 +739,29 @@ export async function validateClientAssertion(
 
     if (options.replayProtection) {
       const { env, tenantId } = options.replayProtection;
+      const ttlSeconds = Math.max(1, claims.exp - now + Math.max(0, clockSkewSeconds));
+      if (env.AUTH_RUNTIME_PORTS) {
+        // Keyed by client too: the Durable Object path below gets that from its per-client shard.
+        const outcome = await recordRuntimeReplay(env, {
+          tenantId,
+          key: `client-assertion:${JSON.stringify([client.client_id, claims.jti])}`,
+          ttlSeconds,
+        }).catch((error: unknown) => {
+          log.error('Client assertion replay store unavailable', {}, error as Error);
+          return 'unavailable' as const;
+        });
+        if (outcome !== 'recorded') {
+          return {
+            valid: false,
+            error: outcome === 'replayed' ? 'invalid_client' : 'server_error',
+            error_description:
+              outcome === 'replayed'
+                ? 'Client assertion replay detected'
+                : 'Client assertion replay protection unavailable',
+          };
+        }
+        return { valid: true, client_id: client.client_id };
+      }
       const { stub } = await getDPoPJTIStoreForNewJTI(
         env,
         tenantId,
@@ -738,7 +775,7 @@ export async function validateClientAssertion(
           jti: `client-assertion:${claims.jti}`,
           client_id: client.client_id,
           iat: claims.iat ?? now,
-          ttl: Math.max(1, claims.exp - now + Math.max(0, clockSkewSeconds)),
+          ttl: ttlSeconds,
         }),
       });
       if (!replayResponse.ok) {

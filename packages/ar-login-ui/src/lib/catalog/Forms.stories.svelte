@@ -1,13 +1,13 @@
 <script module lang="ts">
-	import { defineMeta } from '@storybook/addon-svelte-csf';
-	import Input from '$lib/components/Input.svelte';
-	import PinCodeInput from '$lib/components/PinCodeInput.svelte';
-	import ToggleSwitch from '$lib/components/ToggleSwitch.svelte';
-	import TurnstileWidget from '$lib/components/TurnstileWidget.svelte';
-	import Catalog from '$lib/storybook/Catalog.svelte';
-	import { blocks, screenOf } from '$lib/storybook/fixtures';
-	import RuntimeScreenHarness from '$lib/storybook/RuntimeScreenHarness.svelte';
-	import Specimen from '$lib/storybook/Specimen.svelte';
+	import { defineMeta } from '@storybook/sveltekit';
+	import Input from '#lib/components/Input.svelte';
+	import PinCodeInput from '#lib/components/PinCodeInput.svelte';
+	import ToggleSwitch from '#lib/components/ToggleSwitch.svelte';
+	import TurnstileWidget from '#lib/components/TurnstileWidget.svelte';
+	import Catalog from '#lib/storybook/Catalog.svelte';
+	import { blocks, screenOf } from '#lib/storybook/fixtures.js';
+	import RuntimeScreenHarness from '#lib/storybook/RuntimeScreenHarness.svelte';
+	import Specimen from '#lib/storybook/Specimen.svelte';
 
 	const { Story } = defineMeta({
 		title: 'Catalog/Forms',
@@ -180,11 +180,11 @@
 			<Specimen
 				name="Select"
 				source="select.custom-field-select / select.auth-lang-select"
-				where="signup enum fields (route style); organisation picker on consent; language picker."
+				where="signup enum fields (route style); language picker."
 			>
-				<select class="auth-lang-select" aria-label={$LL.consent_organizationSelect()}>
-					<option>Acme Inc.</option>
-					<option>Acme Labs</option>
+				<select class="auth-lang-select" aria-label={$LL.language_switch()}>
+					<option>English</option>
+					<option>Japanese</option>
 				</select>
 			</Specimen>
 			<Specimen

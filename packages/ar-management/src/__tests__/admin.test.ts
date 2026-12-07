@@ -17,6 +17,7 @@ const readNewLogs = vi.hoisted(() => vi.fn());
 vi.mock('@authrim/ar-lib-core/services/log-iceberg-read', async (original) => ({
   ...(await original<typeof import('@authrim/ar-lib-core/services/log-iceberg-read')>()),
   readLogIcebergDataset: readNewLogs,
+  readLogIcebergNewestFirstPage: async () => null,
 }));
 const piiLogFailure = vi.hoisted(() => ({ next: false }));
 const piiLogRows = vi.hoisted(() => [] as Array<import('@authrim/ar-lib-core').PIIAuditLog>);
@@ -35,7 +36,9 @@ vi.mock('../../../ar-lib-core/dist/repositories/pii/audit-log', async (original)
   },
 }));
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import type { Context } from 'hono';
 import type { DatabaseAdapter, Env, GuestLifecycleRow } from '@authrim/ar-lib-core';
+import { createAuditLogFromContext, NotificationQuotaExceededError } from '@authrim/ar-lib-core';
 import { logProducerFixture } from '../../../../test/helpers/log-iceberg-producer-fixture.mjs';
 let newLogFixture: Awaited<ReturnType<typeof logProducerFixture>>;
 const auditBackgroundWork: Promise<unknown>[] = [];
@@ -68,6 +71,7 @@ const {
   markAccountRemovalsReady,
   attemptAccountRemovals,
   eraseAccountPii,
+  fenceAccountDeletion,
   produceNotificationDelivery,
   resolveCustomClaimRuntimeSources,
   writeCanonicalAccountAuthoritative,
@@ -103,12 +107,18 @@ const {
   markAccountRemovalsReady: vi.fn(),
   attemptAccountRemovals: vi.fn(),
   eraseAccountPii: vi.fn(),
+  fenceAccountDeletion: vi.fn(async () => undefined),
   produceNotificationDelivery: vi.fn(),
   resolveCustomClaimRuntimeSources: vi.fn(),
   writeCanonicalAccountAuthoritative: vi.fn(async (_input?: any) => ({ userId: 'user-written' })),
   getSessionStoreForNewSession: vi.fn(),
 }));
 
+const mockRequireAdminStepUp = vi.hoisted(() => vi.fn());
+vi.mock('../admin-step-up-gate', () => ({
+  requireAdminStepUp: mockRequireAdminStepUp,
+  refuseAdminFreshAuth: vi.fn(),
+}));
 vi.mock('../account-authoritative-write', () => ({ writeCanonicalAccountAuthoritative }));
 
 vi.mock('../account-directory-producer', () => ({
@@ -121,6 +131,8 @@ vi.mock('../account-directory-removal-producer', () => ({
   markAccountDirectoryRemovalsReady: markAccountRemovalsReady,
   attemptImmediateAccountDirectoryRemovals: attemptAccountRemovals,
   eraseAccountPiiAfterDirectoryRemovalPrepared: eraseAccountPii,
+  fenceAccountDeletion,
+  AccountDeletionHeldError: class AccountDeletionHeldError extends Error {},
 }));
 
 // The tombstone keyring every mock environment holds (TOMBSTONE_HMAC_KEYRING).
@@ -163,6 +175,7 @@ async function expectedTombstoneEmailIndex(email: string): Promise<string> {
   return createTombstoneEmailIndex(email, TOMBSTONE_TEST_KEY);
 }
 
+const disableAliasIfPublished = vi.hoisted(() => vi.fn());
 vi.mock('../tenant-alias-directory', () => ({
   resolveTenantDiscoveryAliasDirectoryInput: vi.fn(async (_env, input) => ({
     ...input,
@@ -181,6 +194,7 @@ vi.mock('../tenant-alias-directory', () => ({
   })),
   ensureActiveTenantDiscoveryAliasDirectory: vi.fn().mockResolvedValue(undefined),
   disableTenantDiscoveryAliasDirectory: vi.fn().mockResolvedValue(undefined),
+  disableTenantDiscoveryAliasDirectoryIfPublished: disableAliasIfPublished,
 }));
 
 vi.mock('../cross-shard-account-list', () => ({
@@ -253,8 +267,50 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
       piiCacheMode: 'encrypted_short_ttl',
     });
   };
+  const resolveProfileSet = vi.fn(async (env: Partial<Env>) => {
+    const auditProfileId = (env as Record<string, unknown>).DEFAULT_AUDIT_PROFILE_ID;
+    if (auditProfileId === 'builtin:audit:archive-only-logpush') {
+      return {
+        auditProfile: {
+          id: 'builtin:audit:archive-only-logpush',
+          kind: 'audit',
+          label: 'Archive Only + Logpush',
+          builtin: true,
+          primary: null,
+          archive: { type: 'r2', bucketRef: 'DIAGNOSTIC_LOGS', prefix: 'audit/' },
+          sinks: [],
+        },
+      };
+    }
+    if (auditProfileId === 'custom:audit:postgres-primary') {
+      return {
+        auditProfile: {
+          id: 'custom:audit:postgres-primary',
+          kind: 'audit',
+          label: 'Postgres Primary',
+          builtin: false,
+          primary: { type: 'postgres', connectionRef: 'audit-primary', dataset: 'event_log' },
+          archive: null,
+          sinks: [],
+        },
+      };
+    }
+    return {
+      auditProfile: {
+        id: 'builtin:audit:standard',
+        kind: 'audit',
+        label: 'Standard Audit',
+        builtin: true,
+        primary: { type: 'd1', bindingRef: 'DB', dataset: 'event_log' },
+        archive: null,
+        sinks: [],
+      },
+    };
+  });
   return {
     ...actual,
+    // Pass-through, so a test can read an entry's details (the stored copy is encrypted).
+    createAuditLogFromContext: vi.fn(actual.createAuditLogFromContext),
     checkEmailRegistration: async (...args: Parameters<typeof actual.checkEmailRegistration>) =>
       registrationCheck.override ?? actual.checkEmailRegistration(...args),
     createAccountAuthContextFromHono: vi.fn((c, tenantId) => {
@@ -304,46 +360,9 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
         };
       }
     ),
-    resolveTenantRuntimeProfilesFromEnv: vi.fn(async (env: Partial<Env>) => {
-      const auditProfileId = (env as Record<string, unknown>).DEFAULT_AUDIT_PROFILE_ID;
-      if (auditProfileId === 'builtin:audit:archive-only-logpush') {
-        return {
-          auditProfile: {
-            id: 'builtin:audit:archive-only-logpush',
-            kind: 'audit',
-            label: 'Archive Only + Logpush',
-            builtin: true,
-            primary: null,
-            archive: { type: 'r2', bucketRef: 'DIAGNOSTIC_LOGS', prefix: 'audit/' },
-            sinks: [],
-          },
-        };
-      }
-      if (auditProfileId === 'custom:audit:postgres-primary') {
-        return {
-          auditProfile: {
-            id: 'custom:audit:postgres-primary',
-            kind: 'audit',
-            label: 'Postgres Primary',
-            builtin: false,
-            primary: { type: 'postgres', connectionRef: 'audit-primary', dataset: 'event_log' },
-            archive: null,
-            sinks: [],
-          },
-        };
-      }
-      return {
-        auditProfile: {
-          id: 'builtin:audit:standard',
-          kind: 'audit',
-          label: 'Standard Audit',
-          builtin: true,
-          primary: { type: 'd1', bindingRef: 'DB', dataset: 'event_log' },
-          archive: null,
-          sinks: [],
-        },
-      };
-    }),
+    resolveTenantRuntimeProfilesFromEnv: resolveProfileSet,
+    resolveTenantAuditProfileFromEnv: async (env: Partial<Env>) =>
+      (await resolveProfileSet(env)).auditProfile,
     resolveAccountDataContextByIdentifierFromHono: resolveAccountDataContextByIdentifier,
     resolveOtpAccountCoreDataContextByIdentifierFromHono:
       resolveOtpAccountCoreDataContextByIdentifier,
@@ -635,6 +654,9 @@ import {
   adminUserConsentRevokeHandler,
 } from '../admin';
 
+// Admin operations are recorded through the forwarding shim (see the helper).
+vi.mock('../admin-operation-audit', () => import('./helpers/legacy-admin-audit-shim'));
+
 const groupBoundaryDatabases: Array<ReturnType<typeof installGroupBoundaryFixture>> = [];
 
 // Helper to create mock D1Database
@@ -683,7 +705,11 @@ function createMockDB(options: {
   const binding = {
     prepare: vi.fn((sql: string) => {
       currentSql = sql;
-      if (sql.includes('FROM guest_account_lifecycle')) return guestLifecycleStatement;
+      if (
+        sql.includes('FROM guest_account_lifecycle') ||
+        sql.includes('JOIN identity_identifier_replacement_history history')
+      )
+        return guestLifecycleStatement;
       return mockStatement;
     }),
     batch: vi
@@ -914,6 +940,8 @@ function createMockContext(options: {
       url: `https://op.example.com/api/admin/audit-logs?${new URLSearchParams(options.query ?? {}).toString()}`,
       path: '/api/admin/audit-logs',
       query: (name: string) => options.query?.[name],
+      queries: (name: string) =>
+        options.query?.[name] === undefined ? undefined : [options.query[name]],
       param: (name: string) => options.params?.[name],
       json: options.jsonError
         ? vi.fn().mockRejectedValue(options.jsonError)
@@ -1102,9 +1130,14 @@ function createRoutedAccountDatabases(userId: string) {
   );
   const accountPiiSqls: string[] = [];
   const accountPiiCalls: Array<{ sql: string; params: unknown[] }> = [];
+  const accountPiiFirst: Array<[string, unknown]> = [];
   const accountPiiDb = createSqlAwareMockDB(async (sql, params, op) => {
     accountPiiSqls.push(sql);
     accountPiiCalls.push({ sql, params });
+    if (op === 'first') {
+      const found = accountPiiFirst.find(([fragment]) => sql.includes(fragment))?.[1];
+      return typeof found === 'function' ? (found as () => unknown)() : found;
+    }
     return op === 'run' ? { success: true } : undefined;
   });
   const attachAccount = (c: { set(key: string, value: unknown): void }) =>
@@ -1125,6 +1158,7 @@ function createRoutedAccountDatabases(userId: string) {
       )
     );
   return {
+    accountPiiFirst,
     metadataDb,
     metadataPiiDb,
     metadataSqls,
@@ -1924,6 +1958,127 @@ describe('Admin API Handlers', () => {
         expect.objectContaining({ tenantId: 'default', sourceDataset: 'core.event_log' })
       );
     });
+    // createMockContext is untyped; the handler is called with a typed context.
+    const typedContext = (options: Parameters<typeof createMockContext>[0] = {}) =>
+      createMockContext(options) as unknown as Context<{ Bindings: Env }>;
+
+    it('passes result, severity, client_id and action to the archive read and to the SQL', async () => {
+      const base = {
+        tenant_id: 'default',
+        anonymized_user_id: null,
+        event_type: 'auth.login.failed',
+        event_category: 'auth',
+        result: 'failure',
+        severity: 'warn',
+        client_id: 'client-1',
+        created_at: Date.now(),
+        details_json: '{}',
+      };
+      logReadRows.push(
+        { ...base, id: 'match' },
+        { ...base, id: 'other-result', result: 'success' },
+        { ...base, id: 'other-severity', severity: 'info' },
+        { ...base, id: 'other-client', client_id: 'client-2' },
+        { ...base, id: 'other-action', event_type: 'auth.login.succeeded' }
+      );
+      const c = typedContext({
+        query: {
+          result: 'failure',
+          severity: 'warn',
+          client_id: 'client-1',
+          action: 'auth.login.failed',
+        },
+      });
+
+      const response = await adminAuditLogListHandler(c);
+
+      expect(response.status).toBe(200);
+      expect(readNewLogs).toHaveBeenCalledWith(
+        c.env,
+        expect.objectContaining({
+          equals: {
+            action: ['auth.login.failed'],
+            result: ['failure'],
+            severity: ['warn'],
+            client_id: ['client-1'],
+          },
+        })
+      );
+      await expect(response.json()).resolves.toMatchObject({
+        entries: [expect.objectContaining({ id: 'match' })],
+      });
+    });
+
+    it('takes several values per filter and refuses a bad one among them', async () => {
+      const c = typedContext({
+        query: {
+          result: 'failure,partial',
+          severity: 'warn,error',
+          action: 'auth.login.failed,auth.login.succeeded',
+        },
+      });
+
+      const response = await adminAuditLogListHandler(c);
+
+      expect(response.status).toBe(200);
+      expect(readNewLogs).toHaveBeenCalledWith(
+        c.env,
+        expect.objectContaining({
+          equals: {
+            action: ['auth.login.failed', 'auth.login.succeeded'],
+            result: ['failure', 'partial'],
+            severity: ['warn', 'error'],
+          },
+        })
+      );
+      const bad = await adminAuditLogListHandler(
+        typedContext({ query: { severity: 'warn,loud' } })
+      );
+      expect(bad.status).toBe(400);
+      const wide = await adminAuditLogListHandler(
+        typedContext({ query: { action: Array.from({ length: 21 }, (_, i) => `a${i}`).join(',') } })
+      );
+      expect(wide.status).toBe(400);
+    });
+
+    it('accepts the partial result and a 256-character client_id', async () => {
+      const c = typedContext({ query: { result: 'partial', client_id: 'a'.repeat(256) } });
+
+      const response = await adminAuditLogListHandler(c);
+
+      expect(response.status).toBe(200);
+      expect(readNewLogs).toHaveBeenCalledWith(
+        c.env,
+        expect.objectContaining({
+          equals: { result: ['partial'], client_id: ['a'.repeat(256)] },
+        })
+      );
+    });
+
+    it('still refuses page 2 when the user has no anonymization mapping', async () => {
+      const piiDb = createSqlAwareMockDB(() => null);
+      const c = typedContext({
+        query: { user_id: 'user-without-map', page: '2' },
+        dbPII: piiDb,
+      });
+
+      const response = await adminAuditLogListHandler(c);
+
+      expect(response.status).toBe(400);
+    });
+
+    it.each([
+      ['result', 'maybe'],
+      ['severity', 'warning'],
+      ['client_id', 'bad id with spaces'],
+    ])('refuses an invalid %s filter with 400', async (name, value) => {
+      const c = typedContext({ query: { [name]: value } });
+
+      const response = await adminAuditLogListHandler(c);
+
+      expect(response.status).toBe(400);
+      await expect(response.json()).resolves.toMatchObject({ error: 'invalid_request' });
+    });
   });
 
   describe('adminUserActivityLogHandler', () => {
@@ -2269,8 +2424,60 @@ describe('Admin API Handlers', () => {
       expect(findExactCrossShardAccounts).toHaveBeenCalledWith({
         tenantId: 'default',
         identifier: 'metadata-route@example.com',
+        purpose: 'admin_view',
       });
       expect(listCrossShardAccounts).not.toHaveBeenCalled();
+    });
+
+    it('finds a suspended user by email and keeps it when filtering for stored PII', async () => {
+      const userId = 'user-suspended-email';
+      const createdAt = Date.UTC(2026, 6, 10, 10, 40, 0);
+      canonicalRuntimeUsers.set(userId, {
+        id: userId,
+        tenant_id: 'default',
+        lifecycle_state: 'suspended',
+        active: 0,
+        email: 'suspended-email@example.com',
+        name: 'Suspended User',
+        email_verified: 1,
+        phone_number_verified: 0,
+        created_at: new Date(createdAt).toISOString(),
+        updated_at: new Date(createdAt).toISOString(),
+      });
+      findExactCrossShardAccounts.mockResolvedValue([
+        {
+          id: `account:${userId}`,
+          legacyUserId: userId,
+          tenantId: 'default',
+          accountType: 'user',
+          lifecycleState: 'suspended',
+          displayLabel: 'Suspended User',
+          createdAt,
+          coreBindingRef: 'DB',
+          piiBindingRef: 'DB_PII',
+        },
+      ]);
+      const core = createMockDB({ allResults: [] });
+      const pii = createMockDB({ allResults: [] });
+      const tenantMetadataContext = {
+        tenantId: 'default',
+        coreDb: core,
+        route: { allocationScope: 'shared_pool' as const, source: core },
+      };
+
+      const active = await adminUsersListHandler(
+        createMockContext({
+          query: { search: 'suspended-email@example.com', pii_status: 'active' },
+          db: core,
+          dbPII: pii,
+          tenantMetadataContext,
+        }) as Parameters<typeof adminUsersListHandler>[0]
+      );
+      // The account is inactive, but its PII is still stored: the filter is about the PII.
+      const body: unknown = await active.json();
+      expect(body).toMatchObject({
+        users: [expect.objectContaining({ id: userId, pii_status: 'active' })],
+      });
     });
 
     it('returns retryable 503 while a scale-out route is waiting for registry publication', async () => {
@@ -4015,12 +4222,45 @@ describe('Admin API Handlers', () => {
   });
 
   describe('adminUserDeletePiiHandler (routed account)', () => {
+    /** The mock context, typed (createMockContext answers `any`). */
+    const piiDeleteContext = (options: Parameters<typeof createMockContext>[0]) =>
+      createMockContext(options) as Parameters<typeof adminUserDeletePiiHandler>[0] & {
+        json: ReturnType<typeof vi.fn>;
+      };
     function routeAccountSources(dbs: ReturnType<typeof createRoutedAccountDatabases>) {
       resolveCustomClaimRuntimeSources.mockImplementationOnce(async (env: Partial<Env>) => ({
         schemaDb: env.DB,
         nonPiiDb: dbs.accountCoreDb,
         piiDb: dbs.accountPiiDb,
       }));
+    }
+    /** ar-bridge's admin entrypoint, with its token revocation RPC. */
+    function upstreamRevocationBridge(
+      revoke: (input: unknown) => Promise<unknown> = async () => ({
+        schemaVersion: 1,
+        identities: [],
+      })
+    ) {
+      return {
+        fetch: vi.fn(),
+        connect: vi.fn(),
+        revokeUserLinkedIdentityTokens: vi.fn(revoke),
+      } as unknown as NonNullable<Env['EXTERNAL_IDP_ADMIN']> & {
+        revokeUserLinkedIdentityTokens: ReturnType<typeof vi.fn>;
+      };
+    }
+    /** The `user.pii_deleted` audit entry's details and severity. */
+    function piiDeletedAudit(userId: string): {
+      details: Record<string, unknown>;
+      severity: unknown;
+    } {
+      const call = vi
+        .mocked(createAuditLogFromContext)
+        .mock.calls.find(
+          ([, action, , resourceId]) => action === 'user.pii_deleted' && resourceId === userId
+        );
+      expect(call).toBeDefined();
+      return { details: call![4], severity: call![5] };
     }
 
     it('finds the user, writes the tombstone and erases PII in the account databases', async () => {
@@ -4046,8 +4286,277 @@ describe('Admin API Handlers', () => {
       expect(dbs.accountPiiSqls).toContainEqual(
         expect.stringContaining('INSERT INTO users_pii_tombstone')
       );
+      // The response records go too, after the tombstone (which keeps new ones from being kept).
+      const tombstoneAt = dbs.accountPiiSqls.findIndex((sql) =>
+        sql.includes('INSERT INTO users_pii_tombstone')
+      );
+      const responsesAt = dbs.accountPiiSqls.findIndex((sql) =>
+        sql.includes('DELETE FROM screen_responses WHERE tenant_id = ? AND user_id = ?')
+      );
+      expect(responsesAt).toBeGreaterThan(tombstoneAt);
+      // Earlier webhook events' addresses go before the profile changes; the raw values marked
+      // deleted and the provider profile after it, with the core custom attributes.
+      const snapshotsAt = dbs.accountPiiSqls.findIndex((sql) =>
+        sql.includes("UPDATE account_webhook_snapshots SET email_before_json = 'null'")
+      );
+      const valuesAt = dbs.accountPiiSqls.findIndex((sql) =>
+        /UPDATE identity_sensitive_values\s+SET value_json = NULL, lifecycle_state = 'deleted'/u.test(
+          sql
+        )
+      );
+      const providerAt = dbs.accountPiiSqls.findIndex((sql) =>
+        sql.includes('UPDATE linked_identities')
+      );
+      expect(snapshotsAt).toBeGreaterThan(tombstoneAt);
+      expect(valuesAt).toBeGreaterThan(snapshotsAt);
+      expect(providerAt).toBeGreaterThan(snapshotsAt);
+      expect(dbs.accountCoreSqls).toContainEqual(
+        expect.stringContaining(
+          'DELETE FROM user_custom_fields WHERE tenant_id = ? AND user_id = ?'
+        )
+      );
+      // A second pass after the check again: an operation finished in the meantime is erased too
+      // (its history and its webhook snapshot).
+      const count = (pattern: RegExp) =>
+        dbs.accountPiiSqls.filter((sql) => pattern.test(sql)).length;
+      expect(count(/UPDATE identity_identifier_replacement_history/u)).toBe(2);
+      expect(count(/UPDATE account_webhook_snapshots SET email_before_json = 'null'/u)).toBe(2);
+      expect(count(/FROM identity_identifier_replacement_operations[\s\S]*state NOT IN/u)).toBe(2);
       expect(dbs.metadataUserSqls()).toEqual([]);
       expect(canonicalRuntimeUsers.get(userId)).toMatchObject({ email: null });
+    });
+
+    it.each([
+      ['FROM identity_identifier_replacement_operations', 'identifier_change_in_progress'],
+      ['FROM linked_identities', 'account_provisioning_pending'],
+    ])('waits (409, nothing erased) while %s holds the values', async (fragment, code) => {
+      const userId = `user-routed-delete-pii-wait-${code}`;
+      const dbs = createRoutedAccountDatabases(userId);
+      dbs.accountPiiFirst.push([fragment, { operation_id: 'op', id: 'li' }]);
+      // Tokens are stored, but nothing is revoked while the deletion waits.
+      dbs.accountPiiFirst.push(['AS upstream_token_identity', { upstream_token_identity: 1 }]);
+      routeAccountSources(dbs);
+      const bridge = upstreamRevocationBridge();
+      const c = piiDeleteContext({
+        method: 'DELETE',
+        params: { id: userId },
+        db: dbs.metadataDb,
+        dbPII: dbs.metadataPiiDb,
+        envOverrides: { EXTERNAL_IDP_ADMIN: bridge },
+      });
+
+      await adminUserDeletePiiHandler(c);
+
+      expect(c.json).toHaveBeenCalledWith(expect.objectContaining({ error: code }), 409);
+      expect(dbs.accountPiiSqls).not.toContainEqual(
+        expect.stringContaining('INSERT INTO users_pii_tombstone')
+      );
+      expect(dbs.accountPiiSqls.some((sql) => /^\s*(UPDATE|DELETE)/u.test(sql))).toBe(false);
+      expect(bridge.revokeUserLinkedIdentityTokens).not.toHaveBeenCalled();
+    });
+
+    it('answers 409 when an operation started while it erased (to be run again)', async () => {
+      const userId = 'user-routed-delete-pii-started-since';
+      const dbs = createRoutedAccountDatabases(userId);
+      let checks = 0;
+      // No change under way at the first check; one started before the second.
+      dbs.accountPiiFirst.push([
+        'FROM identity_identifier_replacement_operations',
+        () => (++checks > 1 ? { operation_id: 'op' } : undefined),
+      ]);
+      dbs.accountPiiFirst.push(['AS upstream_token_identity', { upstream_token_identity: 1 }]);
+      routeAccountSources(dbs);
+      const erasedAtCall: boolean[] = [];
+      const bridge = upstreamRevocationBridge(async () => {
+        erasedAtCall.push(
+          dbs.accountPiiSqls.some((sql) => sql.includes('UPDATE linked_identities'))
+        );
+        return { schemaVersion: 1, identities: [{ providerId: 'p1', outcome: 'revoked' }] };
+      });
+      const c = piiDeleteContext({
+        method: 'DELETE',
+        params: { id: userId },
+        db: dbs.metadataDb,
+        dbPII: dbs.metadataPiiDb,
+        envOverrides: { EXTERNAL_IDP_ADMIN: bridge },
+      });
+
+      await adminUserDeletePiiHandler(c);
+
+      await Promise.all(vi.mocked(c.executionCtx.waitUntil).mock.calls.map(([promise]) => promise));
+      // The erasure is recorded, also when the answer asks for the deletion to be run again.
+      expect(await newLogFixture.rows('admin.admin_audit_log', 'default')).toContainEqual(
+        expect.objectContaining({
+          action: 'user.pii_deleted',
+          resource_id: userId,
+          result: 'success',
+        })
+      );
+      expect(checks).toBe(2);
+      // Erased once; the operation that started holds the rest until it has finished.
+      expect(
+        dbs.accountPiiSqls.filter((sql) =>
+          /UPDATE identity_identifier_replacement_history/u.test(sql)
+        )
+      ).toHaveLength(1);
+      expect(c.json).toHaveBeenCalledWith(
+        expect.objectContaining({ error: 'identifier_change_in_progress' }),
+        409
+      );
+      expect(dbs.accountPiiSqls).toContainEqual(
+        expect.stringContaining('UPDATE identity_sensitive_values')
+      );
+      // Unlike a 409 before anything is erased, this one has erased the tokens: they were
+      // revoked first (once: there is no second pass).
+      expect(erasedAtCall).toEqual([false]);
+      expect(piiDeletedAudit(userId).details).toMatchObject({
+        retry_required: true,
+        upstream_token_revocation: { status: 'completed', identities: 1 },
+      });
+    });
+
+    it('revokes the stored upstream tokens at the bridge before erasing them', async () => {
+      const userId = 'user-routed-delete-pii-revoke';
+      const dbs = createRoutedAccountDatabases(userId);
+      let presenceChecks = 0;
+      // Stored at the first pass; erased by it, so none at the second.
+      dbs.accountPiiFirst.push([
+        'AS upstream_token_identity',
+        () => (++presenceChecks === 1 ? { upstream_token_identity: 1 } : undefined),
+      ]);
+      routeAccountSources(dbs);
+      const erasedAtCall: boolean[] = [];
+      const bridge = upstreamRevocationBridge(async () => {
+        erasedAtCall.push(
+          dbs.accountPiiSqls.some((sql) => sql.includes('UPDATE linked_identities'))
+        );
+        return { schemaVersion: 1, identities: [{ providerId: 'p1', outcome: 'revoked' }] };
+      });
+      const c = piiDeleteContext({
+        method: 'DELETE',
+        params: { id: userId },
+        db: dbs.metadataDb,
+        dbPII: dbs.metadataPiiDb,
+        envOverrides: { EXTERNAL_IDP_ADMIN: bridge },
+      });
+
+      await adminUserDeletePiiHandler(c);
+
+      expect(c.json).toHaveBeenCalledWith(expect.objectContaining({ success: true }));
+      // The tenant and the user only (ar-bridge reads and decrypts the tokens itself), before the
+      // erasure nulled them; the second pass found none stored and made no call.
+      expect(bridge.revokeUserLinkedIdentityTokens).toHaveBeenCalledTimes(1);
+      expect(bridge.revokeUserLinkedIdentityTokens).toHaveBeenCalledWith({
+        schemaVersion: 1,
+        tenantId: 'default',
+        userId,
+        timeoutMs: 3000,
+      });
+      expect(erasedAtCall).toEqual([false]);
+      expect(presenceChecks).toBe(2);
+      expect(piiDeletedAudit(userId)).toMatchObject({
+        details: {
+          upstream_token_revocation: {
+            status: 'completed',
+            identities: 1,
+            outcomes: { revoked: 1 },
+          },
+        },
+        severity: 'info',
+      });
+    });
+
+    it('revokes tokens stored since the first pass before the second erasure', async () => {
+      const userId = 'user-routed-delete-pii-revoke-twice';
+      const dbs = createRoutedAccountDatabases(userId);
+      dbs.accountPiiFirst.push(['AS upstream_token_identity', { upstream_token_identity: 1 }]);
+      routeAccountSources(dbs);
+      const erasuresAtCall: number[] = [];
+      const bridge = upstreamRevocationBridge(async () => {
+        erasuresAtCall.push(
+          dbs.accountPiiSqls.filter((sql) => sql.includes('UPDATE linked_identities')).length
+        );
+        return { schemaVersion: 1, identities: [{ providerId: 'p1', outcome: 'revoked' }] };
+      });
+      const c = piiDeleteContext({
+        method: 'DELETE',
+        params: { id: userId },
+        db: dbs.metadataDb,
+        dbPII: dbs.metadataPiiDb,
+        envOverrides: { EXTERNAL_IDP_ADMIN: bridge },
+      });
+
+      await adminUserDeletePiiHandler(c);
+
+      // Each call came before its own erasure pass.
+      expect(erasuresAtCall).toEqual([0, 1]);
+      expect(piiDeletedAudit(userId).details).toMatchObject({
+        upstream_token_revocation: { status: 'completed', identities: 2, outcomes: { revoked: 2 } },
+      });
+    });
+
+    it('erases and answers success when the revocation fails, recording it in the audit', async () => {
+      const userId = 'user-routed-delete-pii-revoke-fails';
+      const dbs = createRoutedAccountDatabases(userId);
+      let presenceChecks = 0;
+      dbs.accountPiiFirst.push([
+        'AS upstream_token_identity',
+        () => (++presenceChecks === 1 ? { upstream_token_identity: 1 } : undefined),
+      ]);
+      routeAccountSources(dbs);
+      const bridge = upstreamRevocationBridge(async () => {
+        throw new Error('idp unreachable: refresh token plain-refresh-token');
+      });
+      const c = piiDeleteContext({
+        method: 'DELETE',
+        params: { id: userId },
+        db: dbs.metadataDb,
+        dbPII: dbs.metadataPiiDb,
+        envOverrides: { EXTERNAL_IDP_ADMIN: bridge },
+      });
+
+      await adminUserDeletePiiHandler(c);
+
+      expect(c.json).toHaveBeenCalledWith(
+        expect.objectContaining({ success: true, pii_status: 'deleted' })
+      );
+      expect(dbs.accountPiiSqls).toContainEqual(
+        expect.stringContaining('UPDATE linked_identities')
+      );
+      const audit = piiDeletedAudit(userId);
+      // Recorded as a warning: a grant may still be valid at the provider.
+      expect(audit).toMatchObject({
+        details: { upstream_token_revocation: { status: 'failed', identities: 0 } },
+        severity: 'warning',
+      });
+      expect(JSON.stringify(audit)).not.toContain('plain-refresh-token');
+    });
+
+    it('does not revoke while a legal hold keeps the PII', async () => {
+      const userId = 'user-routed-held-pii-revoke';
+      const dbs = createRoutedAccountDatabases(userId);
+      dbs.accountCoreResults.first.push([
+        'FROM legal_holds hold',
+        { hold_id: 'legal-hold:routed', reason_code: 'regulatory_review' },
+      ]);
+      dbs.accountPiiFirst.push(['AS upstream_token_identity', { upstream_token_identity: 1 }]);
+      routeAccountSources(dbs);
+      const bridge = upstreamRevocationBridge();
+      const c = piiDeleteContext({
+        method: 'DELETE',
+        params: { id: userId },
+        db: dbs.metadataDb,
+        dbPII: dbs.metadataPiiDb,
+        envOverrides: { EXTERNAL_IDP_ADMIN: bridge },
+      });
+
+      await adminUserDeletePiiHandler(c);
+
+      expect(c.json).toHaveBeenCalledWith(
+        expect.objectContaining({ error: 'legal_hold_active' }),
+        409
+      );
+      expect(bridge.revokeUserLinkedIdentityTokens).not.toHaveBeenCalled();
     });
 
     it("keeps the erased address's keyed index and the requested retention in the tombstone", async () => {
@@ -4362,7 +4871,10 @@ describe('Admin API Handlers', () => {
           last_login_at: null,
         });
       });
-      (mockDB as any)._mockStatement.all
+      mockDB._mockStatement.all
+        .mockResolvedValueOnce({
+          results: [createCustomClaimSchemaRow({ is_required: 0 })],
+        })
         .mockResolvedValueOnce({
           results: [createCustomClaimSchemaRow({ is_required: 0 })],
         })
@@ -4509,7 +5021,10 @@ describe('Admin API Handlers', () => {
       const mockDB = createMockDB({
         runResult: { success: true },
       });
-      (mockDB as any)._mockStatement.all
+      mockDB._mockStatement.all
+        .mockResolvedValueOnce({
+          results: [createCustomClaimSchemaRow({ is_required: 0 })],
+        })
         .mockResolvedValueOnce({
           results: [createCustomClaimSchemaRow({ is_required: 0 })],
         })
@@ -5030,6 +5545,42 @@ describe('Admin API Handlers', () => {
       );
     });
 
+    it('answers 409 and erases nothing when a hold is placed during the deletion', async () => {
+      const { AccountDeletionHeldError } = await import('../account-directory-removal-producer');
+      fenceAccountDeletion.mockRejectedValueOnce(new AccountDeletionHeldError());
+      const userId = 'user-to-delete';
+      const piiDb = createSqlAwareMockDB(async (_sql, _params, op) =>
+        op === 'run' ? { success: true } : undefined
+      );
+      const context: unknown = createMockContext({
+        method: 'DELETE',
+        params: { id: userId },
+        db: createMockDB({
+          firstResult: { id: userId, email: 'delete@example.com' },
+          runResult: { success: true },
+        }),
+        dbPII: piiDb,
+      });
+      const c = context as Parameters<typeof adminUserDeleteHandler>[0] & {
+        json: ReturnType<typeof vi.fn>;
+      };
+
+      await adminUserDeleteHandler(c);
+
+      expect(c.json).toHaveBeenCalledWith(
+        expect.objectContaining({ error: 'legal_hold_active' }),
+        409
+      );
+      expect(fenceAccountDeletion).toHaveBeenCalledWith(expect.anything(), {
+        tenantId: 'default',
+        userId,
+      });
+      const { prepare } = piiDb as unknown as { prepare: ReturnType<typeof vi.fn> };
+      const piiSqls = prepare.mock.calls.map((call) => String(call[0]));
+      expect(piiSqls.some((sql) => sql.includes('INSERT INTO users_pii_tombstone'))).toBe(false);
+      expect(eraseAccountPii).not.toHaveBeenCalled();
+    });
+
     it("deletes the user's audit pseudonym after writing the tombstone", async () => {
       const userId = 'user-to-delete';
       const mockDB = createMockDB({
@@ -5056,6 +5607,15 @@ describe('Admin API Handlers', () => {
       );
       expect(tombstone).toBeGreaterThanOrEqual(0);
       expect(pseudonym).toBeGreaterThan(tombstone);
+      // Without account routing there is no directory to remove routes from, but the account's
+      // PII (linked identities, response records, subject identifiers) is erased all the same.
+      expect(eraseAccountPii).toHaveBeenCalledTimes(1);
+      const [, erased] = eraseAccountPii.mock.calls[0] as unknown as [
+        unknown,
+        { tenantId: string; userId: string; core: unknown },
+      ];
+      expect(erased).toMatchObject({ tenantId: 'default', userId });
+      expect(erased.core).toBeDefined();
     });
 
     it('should mark the canonical runtime user deleted when runtime cutover is enabled', async () => {
@@ -5402,11 +5962,11 @@ describe('Admin API Handlers', () => {
         sql.includes('INSERT INTO users_pii_tombstone')
       );
       expect((piiDb.prepare as any).mock.invocationCallOrder[tombstoneCall]).toBeLessThan(
-        eraseAccountPii.mock.invocationCallOrder[0]!
+        eraseAccountPii.mock.invocationCallOrder[0]
       );
-      expect(coreSqls).toContainEqual(
-        expect.stringContaining('DELETE FROM subject_org_membership')
-      );
+      // Organisations and the SCIM user_roles are gone: nothing deletes from them.
+      expect(coreSqls).not.toContainEqual(expect.stringContaining('subject_org_membership'));
+      expect(coreSqls).not.toContainEqual(expect.stringContaining('user_roles'));
       expect(coreSqls).toContainEqual(
         expect.stringContaining('DELETE FROM passkeys WHERE tenant_id = ? AND user_id = ?')
       );
@@ -5417,9 +5977,6 @@ describe('Admin API Handlers', () => {
         expect.stringContaining(
           'DELETE FROM session_clients WHERE tenant_id = ? AND session_id = ?'
         )
-      );
-      expect(coreSqls).toContainEqual(
-        expect.stringContaining('DELETE FROM user_roles WHERE tenant_id = ? AND user_id = ?')
       );
       expect(canonicalRuntimeUsers.get(userId)).toEqual(
         expect.objectContaining({ active: 0, lifecycle_state: 'deleted' })
@@ -5558,6 +6115,39 @@ describe('Admin API Handlers', () => {
       expect(response.status).toBe(502);
       await expect(response.json()).resolves.toMatchObject({ error: 'email_delivery_failed' });
     });
+
+    it('answers 429 with the quota scope and Retry-After when the e-mail quota is used up', async () => {
+      vi.mocked(produceNotificationDelivery).mockRejectedValueOnce(
+        new NotificationQuotaExceededError('tenant', 1800)
+      );
+      const context = createUserEmailContext().context as unknown as Parameters<
+        typeof adminUserSendEmailHandler
+      >[0];
+
+      const response = await adminUserSendEmailHandler(context);
+
+      expect(response.status).toBe(429);
+      expect(response.headers.get('Retry-After')).toBe('1800');
+      await expect(response.json()).resolves.toEqual({
+        error: 'email_quota_exceeded',
+        scope: 'tenant',
+      });
+    });
+
+    it('answers 429 without Retry-After when the limiter reports no reset time', async () => {
+      vi.mocked(produceNotificationDelivery).mockRejectedValueOnce(
+        new NotificationQuotaExceededError('deployment')
+      );
+      const context = createUserEmailContext().context as unknown as Parameters<
+        typeof adminUserSendEmailHandler
+      >[0];
+
+      const response = await adminUserSendEmailHandler(context);
+
+      expect(response.status).toBe(429);
+      expect(response.headers.get('Retry-After')).toBeNull();
+      await expect(response.json()).resolves.toMatchObject({ scope: 'deployment' });
+    });
   });
 
   describe('adminClientsListHandler', () => {
@@ -5583,6 +6173,17 @@ describe('Admin API Handlers', () => {
             created_at: Date.now(),
             updated_at: Date.now(),
           },
+          {
+            client_id: 'login-ui-client',
+            client_name: 'Login UI',
+            description:
+              'System-managed public OAuth client used by the built-in Authrim Login UI.',
+            redirect_uris: '["https://login.example.com/callback"]',
+            grant_types: '["authorization_code"]',
+            response_types: '["code"]',
+            created_at: Date.now(),
+            updated_at: Date.now(),
+          },
         ],
       });
 
@@ -5593,9 +6194,14 @@ describe('Admin API Handlers', () => {
 
       await adminClientsListHandler(c);
 
+      // The clients Authrim registered for itself are marked; the tenant's own are not.
       expect(c.json).toHaveBeenCalledWith(
         expect.objectContaining({
-          clients: expect.any(Array),
+          clients: [
+            expect.objectContaining({ client_id: 'client-1', system_managed: false }),
+            expect.objectContaining({ client_id: 'client-2', system_managed: false }),
+            expect.objectContaining({ client_id: 'login-ui-client', system_managed: true }),
+          ],
           pagination: expect.objectContaining({
             page: 1,
             limit: 10,
@@ -5665,7 +6271,7 @@ describe('Admin API Handlers', () => {
     it('should return client details', async () => {
       const clientId = 'test-client';
       const mockDB = createMockDB({
-        firstResult: {
+        firstResult: createOAuthClientRow(clientId, {
           client_id: clientId,
           client_name: 'Test Client',
           client_secret: 'secret-hash',
@@ -5675,7 +6281,7 @@ describe('Admin API Handlers', () => {
           scope: 'openid profile email',
           created_at: Date.now(),
           updated_at: Date.now(),
-        },
+        }),
       });
 
       const c = createMockContext({
@@ -5721,7 +6327,7 @@ describe('Admin API Handlers', () => {
     it('should normalize JSON fields in response', async () => {
       const clientId = 'json-normalize-client';
       const mockDB = createMockDB({
-        firstResult: {
+        firstResult: createOAuthClientRow(clientId, {
           client_id: clientId,
           client_name: 'Normalize Client',
           redirect_uris: '["https://a.com","https://b.com"]',
@@ -5731,7 +6337,7 @@ describe('Admin API Handlers', () => {
           contacts: '["admin@example.com"]',
           created_at: Date.now(),
           updated_at: Date.now(),
-        },
+        }),
       });
 
       const c = createMockContext({
@@ -5753,14 +6359,74 @@ describe('Admin API Handlers', () => {
     });
   });
 
+  describe('pairwise clients (OIDC Core 8.1)', () => {
+    it.each([
+      [
+        'redirect URIs on several hosts without a sector_identifier_uri',
+        {
+          subject_type: 'pairwise',
+          redirect_uris: ['https://a.example/cb', 'https://b.example/cb'],
+        },
+      ],
+      [
+        'a sector_identifier_uri that is not HTTPS',
+        {
+          subject_type: 'pairwise',
+          redirect_uris: ['https://a.example/cb'],
+          sector_identifier_uri: 'http://a.example/sector.json',
+        },
+      ],
+    ])('is refused on create with %s', async (_name, extra) => {
+      const mockDB = createMockDB({ firstResult: null, runResult: { success: true } });
+      const c = createMockContext({
+        method: 'POST',
+        body: { client_name: 'Pairwise Client', ...extra },
+        db: mockDB,
+      }) as never;
+      const response = await adminClientCreateHandler(c);
+      expect(response.status).toBe(400);
+      expect(mockDB.prepare).not.toHaveBeenCalledWith(expect.stringContaining('INSERT'));
+    });
+
+    it.each([
+      [
+        'a change to pairwise on several hosts',
+        {
+          subject_type: 'pairwise',
+          redirect_uris: ['https://a.example/cb', 'https://b.example/cb'],
+        },
+      ],
+      [
+        'a sector_identifier_uri that is not HTTPS',
+        { subject_type: 'pairwise', sector_identifier_uri: 'http://a.example/sector.json' },
+      ],
+      ['an unknown subject_type', { subject_type: 'ephemeral' }],
+    ])('is refused on update with %s', async (_name, body) => {
+      const updateDB = createMockDB({
+        firstResult: createOAuthClientRow('pairwise-client'),
+        runResult: { success: true, meta: { changes: 1 } },
+      });
+      const c = createMockContext({
+        method: 'PUT',
+        params: { id: 'pairwise-client' },
+        body,
+        db: updateDB,
+      }) as never;
+      const response = await adminClientUpdateHandler(c);
+      expect(response.status).toBe(400);
+      expect(updateDB.prepare).not.toHaveBeenCalledWith(expect.stringContaining('UPDATE'));
+    });
+  });
+
   describe('adminClientCreateHandler', () => {
-    it('should require redirect_uris', async () => {
+    it('accepts omitted redirect_uris for later callback configuration in a draft', async () => {
       const mockDB = createMockDB({});
 
       const c = createMockContext({
         method: 'POST',
         body: {
           client_name: 'Client without URIs',
+          enabled: false,
         },
         db: mockDB,
       });
@@ -5769,10 +6435,13 @@ describe('Admin API Handlers', () => {
 
       expect(c.json).toHaveBeenCalledWith(
         expect.objectContaining({
-          error: 'invalid_request',
-          error_description: expect.stringContaining('redirect_uris'),
+          client: expect.objectContaining({
+            redirect_uris: [],
+            enabled: false,
+            enable_blockers: ['redirect_uris'],
+          }),
         }),
-        400
+        201
       );
     });
 
@@ -5829,6 +6498,23 @@ describe('Admin API Handlers', () => {
         }),
         201
       );
+    });
+
+    it('ignores a client_id in the body: the server generates it', async () => {
+      const mockDB = createMockDB({ firstResult: null, runResult: { success: true } });
+      const c = createMockContext({
+        method: 'POST',
+        body: {
+          client_id: 'caller-chosen-id',
+          client_name: 'Chosen Id Client',
+          redirect_uris: ['https://example.com/callback'],
+        },
+        db: mockDB,
+      }) as never;
+
+      const response = await adminClientCreateHandler(c);
+
+      expect(await response.text()).not.toContain('caller-chosen-id');
     });
 
     it('validates and persists the selected OIDC Mapping Set on create', async () => {
@@ -6348,7 +7034,7 @@ describe('Admin API Handlers', () => {
             ...body,
           },
           db: createMockDB({ firstResult: null, runResult: { success: true } }),
-          envOverrides: envOverrides as Partial<Env>,
+          envOverrides: envOverrides,
         });
         await adminClientCreateHandler(c);
         return c;
@@ -6621,14 +7307,14 @@ describe('Admin API Handlers', () => {
           [null, null],
         ] as const) {
           const mockDB = createMockDB({
-            firstResult: {
+            firstResult: createOAuthClientRow('assurance-client', {
               client_id: 'assurance-client',
               client_name: 'Existing Client',
               redirect_uris: '["https://example.com/callback"]',
               grant_types: '["authorization_code"]',
               response_types: '["code"]',
               minimum_ial: given === null ? 'IAL2' : null,
-            },
+            }),
             runResult: { success: true },
           });
           const c = createMockContext({
@@ -6650,14 +7336,14 @@ describe('Admin API Handlers', () => {
 
       it('leaves the minimum alone when an update does not mention it', async () => {
         const mockDB = createMockDB({
-          firstResult: {
+          firstResult: createOAuthClientRow('assurance-client', {
             client_id: 'assurance-client',
             client_name: 'Existing Client',
             redirect_uris: '["https://example.com/callback"]',
             grant_types: '["authorization_code"]',
             response_types: '["code"]',
             minimum_ial: 'IAL2',
-          },
+          }),
           runResult: { success: true },
         });
         const c = createMockContext({
@@ -6676,13 +7362,13 @@ describe('Admin API Handlers', () => {
         'refuses %j as a minimum on update, leaving the stored one',
         async (minimum_ial) => {
           const mockDB = createMockDB({
-            firstResult: {
+            firstResult: createOAuthClientRow('assurance-client', {
               client_id: 'assurance-client',
               client_name: 'Existing Client',
               redirect_uris: '["https://example.com/callback"]',
               grant_types: '["authorization_code"]',
               response_types: '["code"]',
-            },
+            }),
             runResult: { success: true },
           });
           const c = createMockContext({
@@ -6859,9 +7545,8 @@ describe('Admin API Handlers', () => {
 
       expect(c.json).toHaveBeenCalledWith(
         expect.objectContaining({
-          error: 'invalid_request',
-          error_description:
-            'require_pkce must be true for public clients using the authorization_code grant',
+          error: 'client_configuration_required_to_enable',
+          missing: ['require_pkce'],
         }),
         400
       );
@@ -6998,13 +7683,13 @@ describe('Admin API Handlers', () => {
     it('should reject legacy app_suite in admin client update', async () => {
       const clientId = 'legacy-client-update';
       const mockDB = createMockDB({
-        firstResult: {
+        firstResult: createOAuthClientRow(clientId, {
           client_id: clientId,
           client_name: 'Existing Client',
           redirect_uris: '["https://example.com/callback"]',
           grant_types: '["authorization_code"]',
           response_types: '["code"]',
-        },
+        }),
       });
 
       const c = createMockContext({
@@ -7032,14 +7717,14 @@ describe('Admin API Handlers', () => {
 
     it('lets an Agent Access connection keep its loopback redirect, by its stored scopes', async () => {
       const mockDB = createMockDB({
-        firstResult: {
+        firstResult: createOAuthClientRow('agent-connection', {
           client_id: 'agent-connection',
           client_name: 'MCP client',
           redirect_uris: '["http://localhost:18080/callback"]',
           grant_types: '["authorization_code","refresh_token"]',
           response_types: '["code"]',
           requestable_scopes: '["agent:read"]',
-        },
+        }),
       });
       const c = createMockContext({
         method: 'PUT',
@@ -7055,14 +7740,14 @@ describe('Admin API Handlers', () => {
 
     it('checks a cleared application type as web', async () => {
       const mockDB = createMockDB({
-        firstResult: {
+        firstResult: createOAuthClientRow('native-app', {
           client_id: 'native-app',
           client_name: 'Native app',
           application_type: 'native',
           redirect_uris: '["http://127.0.0.1:49152/callback"]',
           grant_types: '["authorization_code"]',
           response_types: '["code"]',
-        },
+        }),
       });
       const c = createMockContext({
         method: 'PUT',
@@ -7078,13 +7763,13 @@ describe('Admin API Handlers', () => {
 
     it('recognizes agent scopes as the scope validation reads them (trimmed)', async () => {
       const mockDB = createMockDB({
-        firstResult: {
+        firstResult: createOAuthClientRow('agent-connection', {
           client_id: 'agent-connection',
           client_name: 'MCP client',
           redirect_uris: '["http://localhost:18080/callback"]',
           grant_types: '["authorization_code","refresh_token"]',
           response_types: '["code"]',
-        },
+        }),
       });
       const c = createMockContext({
         method: 'PUT',
@@ -7100,7 +7785,7 @@ describe('Admin API Handlers', () => {
 
     it('checks the redirect URIs again when an Agent Access connection loses its agent scopes', async () => {
       const mockDB = createMockDB({
-        firstResult: {
+        firstResult: createOAuthClientRow('former-agent', {
           client_id: 'former-agent',
           client_name: 'MCP client',
           redirect_uris: '["https://example.com/callback"]',
@@ -7108,7 +7793,7 @@ describe('Admin API Handlers', () => {
           response_types: '["code"]',
           scope: 'openid',
           requestable_scopes: '["agent:read"]',
-        },
+        }),
       });
       const c = createMockContext({
         method: 'PUT',
@@ -7124,13 +7809,13 @@ describe('Admin API Handlers', () => {
 
     it('refuses another ID token algorithm while the tenant signs every ID token with its own', async () => {
       const mockDB = createMockDB({
-        firstResult: {
+        firstResult: createOAuthClientRow('client-locked-alg', {
           client_id: 'client-locked-alg',
           client_name: 'Existing Client',
           redirect_uris: '["https://example.com/callback"]',
           grant_types: '["authorization_code"]',
           response_types: '["code"]',
-        },
+        }),
       });
       const c = createMockContext({
         method: 'PUT',
@@ -7168,21 +7853,25 @@ describe('Admin API Handlers', () => {
       (mockDB as any)._mockStatement.first.mockImplementation(() => {
         queryCount++;
         if (queryCount === 1) {
-          return Promise.resolve({
+          return Promise.resolve(
+            createOAuthClientRow(clientId, {
+              client_id: clientId,
+              client_name: 'Old Name',
+              redirect_uris: '["https://old.com/cb"]',
+              grant_types: '["authorization_code"]',
+              response_types: '["code"]',
+            })
+          );
+        }
+        return Promise.resolve(
+          createOAuthClientRow(clientId, {
             client_id: clientId,
-            client_name: 'Old Name',
-            redirect_uris: '["https://old.com/cb"]',
+            client_name: 'Updated Client Name',
+            redirect_uris: '["https://new.com/callback"]',
             grant_types: '["authorization_code"]',
             response_types: '["code"]',
-          });
-        }
-        return Promise.resolve({
-          client_id: clientId,
-          client_name: 'Updated Client Name',
-          redirect_uris: '["https://new.com/callback"]',
-          grant_types: '["authorization_code"]',
-          response_types: '["code"]',
-        });
+          })
+        );
       });
 
       const c = createMockContext({
@@ -7205,6 +7894,8 @@ describe('Admin API Handlers', () => {
           client: expect.objectContaining({
             client_id: clientId,
             client_name: 'Updated Client Name',
+            enabled: true,
+            enable_blockers: [],
           }),
         })
       );
@@ -7253,39 +7944,43 @@ describe('Admin API Handlers', () => {
       (mockDB as any)._mockStatement.first.mockImplementation(() => {
         queryCount++;
         if (queryCount === 1) {
-          return Promise.resolve({
+          return Promise.resolve(
+            createOAuthClientRow(clientId, {
+              client_id: clientId,
+              client_name: 'Existing Client',
+              redirect_uris: '["https://example.com/callback"]',
+              grant_types: '["authorization_code"]',
+              response_types: '["code"]',
+              token_exchange_allowed: 0,
+              allowed_subject_token_clients: null,
+              allowed_token_exchange_resources: null,
+              delegation_mode: 'none',
+              client_credentials_allowed: 0,
+              allowed_scopes: '["openid"]',
+              requestable_scopes: '["agent:read"]',
+              default_scope: 'openid',
+              default_audience: null,
+            })
+          );
+        }
+        return Promise.resolve(
+          createOAuthClientRow(clientId, {
             client_id: clientId,
             client_name: 'Existing Client',
             redirect_uris: '["https://example.com/callback"]',
             grant_types: '["authorization_code"]',
             response_types: '["code"]',
-            token_exchange_allowed: 0,
-            allowed_subject_token_clients: null,
-            allowed_token_exchange_resources: null,
-            delegation_mode: 'none',
-            client_credentials_allowed: 0,
-            allowed_scopes: '["openid"]',
-            requestable_scopes: '["agent:read"]',
-            default_scope: 'openid',
-            default_audience: null,
-          });
-        }
-        return Promise.resolve({
-          client_id: clientId,
-          client_name: 'Existing Client',
-          redirect_uris: '["https://example.com/callback"]',
-          grant_types: '["authorization_code"]',
-          response_types: '["code"]',
-          token_exchange_allowed: 1,
-          allowed_subject_token_clients: '["svc-client-a"]',
-          allowed_token_exchange_resources: '["svc://op-userinfo/customer-profile"]',
-          delegation_mode: 'delegation',
-          client_credentials_allowed: 1,
-          allowed_scopes: '["openid","profile"]',
-          requestable_scopes: '["agent:read","agent:write"]',
-          default_scope: 'openid profile',
-          default_audience: 'svc://op-userinfo/customer-profile',
-        });
+            token_exchange_allowed: 1,
+            allowed_subject_token_clients: '["svc-client-a"]',
+            allowed_token_exchange_resources: '["svc://op-userinfo/customer-profile"]',
+            delegation_mode: 'delegation',
+            client_credentials_allowed: 1,
+            allowed_scopes: '["openid","profile"]',
+            requestable_scopes: '["agent:read","agent:write"]',
+            default_scope: 'openid profile',
+            default_audience: 'svc://op-userinfo/customer-profile',
+          })
+        );
       });
 
       const c = createMockContext({
@@ -7332,13 +8027,13 @@ describe('Admin API Handlers', () => {
         saved: { token_exchange_allowed: number; delegation_mode: string }
       ) => {
         const clientId = 'client-ceiling-update';
-        const row = {
+        const row = createOAuthClientRow(clientId, {
           client_id: clientId,
           client_name: 'Existing Client',
           redirect_uris: '["https://example.com/callback"]',
           grant_types: '["authorization_code"]',
           response_types: '["code"]',
-        };
+        });
         const mockDB = createMockDB({ runResult: { success: true, meta: { changes: 1 } } });
         let queryCount = 0;
         (mockDB as any)._mockStatement.first.mockImplementation(() => {
@@ -7397,34 +8092,38 @@ describe('Admin API Handlers', () => {
       (mockDB as any)._mockStatement.first.mockImplementation(() => {
         queryCount++;
         if (queryCount === 1) {
-          return Promise.resolve({
+          return Promise.resolve(
+            createOAuthClientRow(clientId, {
+              client_id: clientId,
+              client_name: 'Existing Client',
+              redirect_uris: '["https://example.com/callback"]',
+              grant_types: '["authorization_code"]',
+              response_types: '["code"]',
+            })
+          );
+        }
+        return Promise.resolve(
+          createOAuthClientRow(clientId, {
             client_id: clientId,
             client_name: 'Existing Client',
             redirect_uris: '["https://example.com/callback"]',
             grant_types: '["authorization_code"]',
             response_types: '["code"]',
-          });
-        }
-        return Promise.resolve({
-          client_id: clientId,
-          client_name: 'Existing Client',
-          redirect_uris: '["https://example.com/callback"]',
-          grant_types: '["authorization_code"]',
-          response_types: '["code"]',
-          application_type: 'native',
-          trust_group: 'wallet-suite',
-          trust_group_id: 'wallet-suite',
-          browser_public_client_mode: 'strict',
-          browser_refresh_token_policy: 'disabled',
-          native_sso_enabled: 0,
-          native_channel_allowed: 1,
-          allowed_channels: '["browser","native"]',
-          device_secret_revoke_enabled: 1,
-          device_secret_revoke_trust_groups: '["wallet-suite"]',
-          device_secret_introspection_enabled: 0,
-          device_secret_introspection_trust_groups: '["wallet-suite"]',
-          default_resource: 'svc://wallet-api',
-        });
+            application_type: 'native',
+            trust_group: 'wallet-suite',
+            trust_group_id: 'wallet-suite',
+            browser_public_client_mode: 'strict',
+            browser_refresh_token_policy: 'disabled',
+            native_sso_enabled: 0,
+            native_channel_allowed: 1,
+            allowed_channels: '["browser","native"]',
+            device_secret_revoke_enabled: 1,
+            device_secret_revoke_trust_groups: '["wallet-suite"]',
+            device_secret_introspection_enabled: 0,
+            device_secret_introspection_trust_groups: '["wallet-suite"]',
+            default_resource: 'svc://wallet-api',
+          })
+        );
       });
 
       const c = createMockContext({
@@ -7473,13 +8172,13 @@ describe('Admin API Handlers', () => {
     it('should reject legacy browser public client mode on update', async () => {
       const clientId = 'legacy-browser-client-update';
       const mockDB = createMockDB({
-        firstResult: {
+        firstResult: createOAuthClientRow(clientId, {
           client_id: clientId,
           client_name: 'Existing Client',
           redirect_uris: '["https://example.com/callback"]',
           grant_types: '["authorization_code"]',
           response_types: '["code"]',
-        },
+        }),
         runResult: { success: true },
       });
 
@@ -7513,28 +8212,32 @@ describe('Admin API Handlers', () => {
       (mockDB as any)._mockStatement.first.mockImplementation(() => {
         queryCount++;
         if (queryCount === 1) {
-          return Promise.resolve({
+          return Promise.resolve(
+            createOAuthClientRow(clientId, {
+              client_id: clientId,
+              client_name: 'Existing Client',
+              redirect_uris: '["https://example.com/callback"]',
+              grant_types: '["authorization_code"]',
+              response_types: '["code"]',
+            })
+          );
+        }
+        return Promise.resolve(
+          createOAuthClientRow(clientId, {
             client_id: clientId,
             client_name: 'Existing Client',
             redirect_uris: '["https://example.com/callback"]',
             grant_types: '["authorization_code"]',
             response_types: '["code"]',
-          });
-        }
-        return Promise.resolve({
-          client_id: clientId,
-          client_name: 'Existing Client',
-          redirect_uris: '["https://example.com/callback"]',
-          grant_types: '["authorization_code"]',
-          response_types: '["code"]',
-          allow_claims_without_scope: 0,
-          claims_parameter_policy: '{"email":"claims_allowed","birthdate":"claims_allowed"}',
-          asc_enabled: 1,
-          asc_protected_request_required: 1,
-          asc_sao_enabled: 1,
-          asc_transformed_claims_enabled: 1,
-          asc_allowed_transformed_claims: '["age_over_18","email_domain"]',
-        });
+            allow_claims_without_scope: 0,
+            claims_parameter_policy: '{"email":"claims_allowed","birthdate":"claims_allowed"}',
+            asc_enabled: 1,
+            asc_protected_request_required: 1,
+            asc_sao_enabled: 1,
+            asc_transformed_claims_enabled: 1,
+            asc_allowed_transformed_claims: '["age_over_18","email_domain"]',
+          })
+        );
       });
 
       const c = createMockContext({
@@ -7606,13 +8309,15 @@ describe('Admin API Handlers', () => {
         runResult: { success: true },
       });
 
-      (mockDB as any)._mockStatement.first.mockResolvedValue({
-        client_id: clientId,
-        client_name: 'Existing Client',
-        redirect_uris: '["https://example.com/callback"]',
-        grant_types: '["authorization_code"]',
-        response_types: '["code"]',
-      });
+      (mockDB as any)._mockStatement.first.mockResolvedValue(
+        createOAuthClientRow(clientId, {
+          client_id: clientId,
+          client_name: 'Existing Client',
+          redirect_uris: '["https://example.com/callback"]',
+          grant_types: '["authorization_code"]',
+          response_types: '["code"]',
+        })
+      );
 
       const c = createMockContext({
         method: 'PUT',
@@ -7640,13 +8345,15 @@ describe('Admin API Handlers', () => {
         runResult: { success: true },
       });
 
-      (mockDB as any)._mockStatement.first.mockResolvedValue({
-        client_id: clientId,
-        client_name: 'Existing Client',
-        redirect_uris: '["https://example.com/callback"]',
-        grant_types: '["authorization_code"]',
-        response_types: '["code"]',
-      });
+      (mockDB as any)._mockStatement.first.mockResolvedValue(
+        createOAuthClientRow(clientId, {
+          client_id: clientId,
+          client_name: 'Existing Client',
+          redirect_uris: '["https://example.com/callback"]',
+          grant_types: '["authorization_code"]',
+          response_types: '["code"]',
+        })
+      );
 
       const c = createMockContext({
         method: 'PUT',
@@ -7674,13 +8381,15 @@ describe('Admin API Handlers', () => {
         runResult: { success: true },
       });
 
-      (mockDB as any)._mockStatement.first.mockResolvedValue({
-        client_id: clientId,
-        client_name: 'Existing Client',
-        redirect_uris: '["https://example.com/callback"]',
-        grant_types: '["authorization_code"]',
-        response_types: '["code"]',
-      });
+      (mockDB as any)._mockStatement.first.mockResolvedValue(
+        createOAuthClientRow(clientId, {
+          client_id: clientId,
+          client_name: 'Existing Client',
+          redirect_uris: '["https://example.com/callback"]',
+          grant_types: '["authorization_code"]',
+          response_types: '["code"]',
+        })
+      );
 
       const c = createMockContext({
         method: 'PUT',
@@ -7709,13 +8418,15 @@ describe('Admin API Handlers', () => {
         runResult: { success: true },
       });
 
-      (mockDB as any)._mockStatement.first.mockResolvedValue({
-        client_id: clientId,
-        client_name: 'Existing Client',
-        redirect_uris: '["https://example.com/callback"]',
-        grant_types: '["authorization_code"]',
-        response_types: '["code"]',
-      });
+      (mockDB as any)._mockStatement.first.mockResolvedValue(
+        createOAuthClientRow(clientId, {
+          client_id: clientId,
+          client_name: 'Existing Client',
+          redirect_uris: '["https://example.com/callback"]',
+          grant_types: '["authorization_code"]',
+          response_types: '["code"]',
+        })
+      );
 
       const c = createMockContext({
         method: 'PUT',
@@ -7743,15 +8454,17 @@ describe('Admin API Handlers', () => {
         runResult: { success: true },
       });
 
-      (mockDB as any)._mockStatement.first.mockResolvedValue({
-        client_id: clientId,
-        client_name: 'Existing Client',
-        redirect_uris: '["https://example.com/callback"]',
-        grant_types: '["authorization_code"]',
-        response_types: '["code"]',
-        token_endpoint_auth_method: 'client_secret_basic',
-        require_pkce: 1,
-      });
+      (mockDB as any)._mockStatement.first.mockResolvedValue(
+        createOAuthClientRow(clientId, {
+          client_id: clientId,
+          client_name: 'Existing Client',
+          redirect_uris: '["https://example.com/callback"]',
+          grant_types: '["authorization_code"]',
+          response_types: '["code"]',
+          token_endpoint_auth_method: 'client_secret_basic',
+          require_pkce: 1,
+        })
+      );
 
       const c = createMockContext({
         method: 'PUT',
@@ -7767,9 +8480,8 @@ describe('Admin API Handlers', () => {
 
       expect(c.json).toHaveBeenCalledWith(
         expect.objectContaining({
-          error: 'invalid_request',
-          error_description:
-            'require_pkce must be true for public clients using the authorization_code grant',
+          error: 'client_configuration_required_to_enable',
+          missing: ['require_pkce'],
         }),
         400
       );
@@ -7781,13 +8493,15 @@ describe('Admin API Handlers', () => {
         runResult: { success: true },
       });
 
-      (mockDB as any)._mockStatement.first.mockResolvedValue({
-        client_id: clientId,
-        client_name: 'Existing Client',
-        redirect_uris: '["https://example.com/callback"]',
-        grant_types: '["authorization_code"]',
-        response_types: '["code"]',
-      });
+      (mockDB as any)._mockStatement.first.mockResolvedValue(
+        createOAuthClientRow(clientId, {
+          client_id: clientId,
+          client_name: 'Existing Client',
+          redirect_uris: '["https://example.com/callback"]',
+          grant_types: '["authorization_code"]',
+          response_types: '["code"]',
+        })
+      );
 
       const c = createMockContext({
         method: 'PUT',
@@ -7806,6 +8520,30 @@ describe('Admin API Handlers', () => {
   });
 
   describe('adminClientDeleteHandler', () => {
+    it('deactivates the discovery alias before deleting, and stops when that fails', async () => {
+      disableAliasIfPublished.mockReset();
+      disableAliasIfPublished.mockRejectedValueOnce(new Error('tenant_alias_already_owned'));
+      const mockDB = createMockDB({
+        firstResult: createOAuthClientRow('client-with-alias', {
+          client_id: 'client-with-alias',
+          client_name: 'Aliased',
+        }),
+        runResult: { success: true, meta: { changes: 1 } },
+      });
+      const c = createMockContext({
+        method: 'DELETE',
+        params: { id: 'client-with-alias' },
+        db: mockDB,
+        envOverrides: { ENVIRONMENT: 'dev' },
+      }) as never;
+
+      const response = await adminClientDeleteHandler(c);
+
+      expect(disableAliasIfPublished).toHaveBeenCalledTimes(1);
+      expect(response.status).toBe(500);
+      expect(mockDB.batch).not.toHaveBeenCalled();
+    });
+
     it('should delete client successfully', async () => {
       const clientId = 'client-to-delete';
       const settings = createMockKVNamespace({
@@ -7818,7 +8556,10 @@ describe('Admin API Handlers', () => {
         'dev:contract:client:default:other-client': '{"version":1}',
       });
       const mockDB = createMockDB({
-        firstResult: { client_id: clientId, client_name: 'Delete Me' },
+        firstResult: createOAuthClientRow(clientId, {
+          client_id: clientId,
+          client_name: 'Delete Me',
+        }),
         runResult: { success: true, meta: { changes: 1 } },
       });
 
@@ -7862,7 +8603,7 @@ describe('Admin API Handlers', () => {
       const settings = createMockKVNamespace();
       settings.list.mockRejectedValueOnce(new Error('kv unavailable'));
       const mockDB = createMockDB({
-        firstResult: { client_id: clientId },
+        firstResult: createOAuthClientRow(clientId, { client_id: clientId }),
         runResult: { success: true },
       });
       const c = createMockContext({
@@ -7901,7 +8642,6 @@ describe('Admin API Handlers', () => {
       expect(c.json).toHaveBeenCalledWith(
         expect.objectContaining({
           error: 'not_found',
-          error_description: 'The requested resource was not found',
         }),
         404
       );
@@ -7909,6 +8649,53 @@ describe('Admin API Handlers', () => {
   });
 
   describe('adminClientRegenerateSecretHandler', () => {
+    beforeEach(() => {
+      mockRequireAdminStepUp.mockReset();
+      mockRequireAdminStepUp.mockResolvedValue(null);
+    });
+
+    it('is gated as client.secret.rotate (L1) after the client is found, and refused without a fresh passkey', async () => {
+      const missing = createMockContext({
+        method: 'POST',
+        params: { id: 'client-gone' },
+        db: createMockDB({ firstResult: null }),
+      }) as unknown as Parameters<typeof adminClientRegenerateSecretHandler>[0];
+      expect((await adminClientRegenerateSecretHandler(missing)).status).toBe(404);
+      const invalid = createMockContext({
+        method: 'POST',
+        params: { id: 'client-x' },
+        body: { grace_period_hours: 0 },
+      }) as unknown as Parameters<typeof adminClientRegenerateSecretHandler>[0];
+      expect((await adminClientRegenerateSecretHandler(invalid)).status).toBe(400);
+      expect(mockRequireAdminStepUp).not.toHaveBeenCalled();
+
+      mockRequireAdminStepUp.mockResolvedValue(
+        new Response(JSON.stringify({ error: 'admin_fresh_auth_required' }), { status: 403 })
+      );
+      const mockDB = createMockDB({ firstResult: createOAuthClientRow('client-gated') });
+      const mockClientCache = createMockKVNamespace({});
+      const c = createMockContext({
+        method: 'POST',
+        params: { id: 'client-gated' },
+        body: { revoke_existing_tokens: true },
+        db: mockDB,
+        envOverrides: { CLIENTS_CACHE: mockClientCache as unknown as Env['CLIENTS_CACHE'] },
+      }) as unknown as Parameters<typeof adminClientRegenerateSecretHandler>[0];
+      const response = await adminClientRegenerateSecretHandler(c);
+      expect(response.status).toBe(403);
+      expect(mockRequireAdminStepUp).toHaveBeenCalledTimes(1);
+      expect((mockRequireAdminStepUp.mock.calls[0] as [unknown, unknown])[1]).toMatchObject({
+        operation: 'client.secret.rotate',
+        targetIds: ['client-gated'],
+        params: { revoke_existing_tokens: true },
+      });
+      expect(mockClientCache.delete).not.toHaveBeenCalled();
+      const updates = (mockDB.prepare as unknown as { mock: { calls: string[][] } }).mock.calls
+        .map(([sql]) => sql)
+        .filter((sql) => /UPDATE (oauth_clients|refresh_tokens)/.test(sql));
+      expect(updates).toEqual([]);
+    });
+
     it('should reject grace periods outside the supported range', async () => {
       const c = createMockContext({
         method: 'POST',
@@ -8012,7 +8799,7 @@ describe('Admin API Handlers', () => {
         runResult: {
           success: true,
           meta: {
-            changes: 0,
+            changes: 1,
             duration: 1,
           },
         } as unknown as { success: boolean },

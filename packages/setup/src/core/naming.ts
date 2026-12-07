@@ -78,6 +78,8 @@ export const DURABLE_OBJECTS = [
   { name: 'FLOW_STATE_STORE', className: 'FlowStateStore' },
   { name: 'DEVICE_SECRET_ROUTE_STORE', className: 'DeviceSecretRouteStore' },
   { name: 'USER_CODE_RATE_LIMITER', className: 'UserCodeRateLimiter' },
+  { name: 'LITE_POLICY_STORE', className: 'LitePolicyStore' },
+  { name: 'LITE_TXN_STORE', className: 'LiteTxnStore' },
 ] as const;
 
 export type DurableObjectBinding = (typeof DURABLE_OBJECTS)[number];
@@ -140,7 +142,9 @@ export const WORKER_REQUIRED_DATA_ROLES: Record<
   // lookup: the device and CIBA approval APIs resolve the session's account through the lookup
   // directory before reading the user and its consent withdrawals.
   'ar-async': ['tenant_core/default', 'tenant_core/users', 'tenant_pii', 'lookup'],
-  'ar-policy': ['tenant_core/default', 'tenant_core/users'],
+  // lookup: the Check API's self contract resolves the token's account (account_id) through the
+  // lookup directory, as UserInfo does, where no RUNTIME_DATA_PORTS binding resolves it.
+  'ar-policy': ['tenant_core/default', 'tenant_core/users', 'lookup'],
   'ar-saml': ['tenant_core/default', 'tenant_core/users', 'tenant_pii', 'lookup'],
   'ar-bridge': ['tenant_core/default', 'tenant_core/users', 'tenant_pii', 'lookup'],
   'ar-vc': ['tenant_core/default', 'tenant_core/users', 'tenant_pii', 'lookup'],
@@ -178,7 +182,8 @@ export function getBuiltinD1BindingsForComponent(
   // Policy resolves tenant/account adapters from the request-scoped Runtime
   // Registry context. It must not receive the deployment Core binding as a
   // fallback route.
-  if (component === 'ar-policy') return [];
+  // LOOKUP_DB: the lookup directory that resolves a token's account (not a Core route).
+  if (component === 'ar-policy') return ['LOOKUP_DB'];
   if (component === 'ar-saml') return ['DB', 'DB_PII', 'DB_ADMIN', 'LOOKUP_DB'];
   if (component === 'ar-vc') return ['DB_ADMIN', 'LOOKUP_DB'];
   if (component === 'ar-async') return ['LOOKUP_DB'];
@@ -285,7 +290,9 @@ export const WORKER_DEPLOYMENT_DEPENDENCIES: Record<WorkerComponent, readonly Wo
   'ar-policy': ['ar-lib-core', 'ar-plugin-runner'],
   'ar-saml': ['ar-lib-core', 'ar-plugin-runner'],
   'ar-vc': ['ar-lib-core'],
-  'ar-auth': ['ar-lib-core', 'ar-bridge', 'ar-plugin-runner'],
+  // ar-vc: the administrator wallet sign-in binds VC_ISSUER (the VC -> Management bootstrap config
+  // lets ar-vc exist first, without Management).
+  'ar-auth': ['ar-lib-core', 'ar-bridge', 'ar-plugin-runner', 'ar-vc'],
   'ar-management': [
     'ar-lib-core',
     'ar-control',

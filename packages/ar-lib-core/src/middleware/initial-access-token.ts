@@ -14,6 +14,7 @@ import type { Context, MiddlewareHandler } from 'hono';
 import type { Env } from '../types/env';
 import { createLogger } from '../utils/logger';
 import { getDCRSetting } from '../utils/dcr-config';
+import { dynamicClientRegistrationRefusal } from '../services/tenant-capabilities';
 import { buildDOKey } from '../utils/tenant-context';
 import { getTenantIdFromContext } from './request-context';
 
@@ -23,6 +24,7 @@ const log = createLogger().module('INITIAL-ACCESS-TOKEN');
  * Token metadata stored in context
  */
 interface TokenMetadata {
+  tenantId?: string;
   single_use?: boolean;
   description?: string;
 }
@@ -85,11 +87,17 @@ export function initialAccessTokenMiddleware(): MiddlewareHandler<{
   return async (c: Context<{ Bindings: Env; Variables: ContextVariables }>, next) => {
     const env = c.env;
 
+    // The platform can turn dynamic client registration off for tenants.
+    const capabilityRefusal = await dynamicClientRegistrationRefusal(env);
+    if (capabilityRefusal) {
+      return c.json(capabilityRefusal, 403);
+    }
+
     // ==========================================================================
     // DCR Initial Access Token Requirement Check
     // Priority: dcr.require_initial_access_token (KV/env) > ENABLE_OPEN_REGISTRATION (legacy)
     // ==========================================================================
-    const tenantId = getTenantIdFromContext(c as unknown as Context<{ Bindings: Env }>);
+    const tenantId = getTenantIdFromContext(c);
     const requireIAT = await getDCRSetting('dcr.require_initial_access_token', env, tenantId);
 
     // Legacy support: ENABLE_OPEN_REGISTRATION is inverse of require_initial_access_token
@@ -159,6 +167,20 @@ export function initialAccessTokenMiddleware(): MiddlewareHandler<{
 
       // Token is valid - check if it's single-use
       const metadata = tokenData as TokenMetadata;
+
+      // Legacy unscoped tokens must be reissued. Check before consuming a single-use token.
+      if (metadata.tenantId !== tenantId) {
+        return c.json(
+          {
+            error: 'invalid_token',
+            error_description: 'The provided Initial Access Token is invalid or has expired',
+          },
+          401,
+          {
+            'WWW-Authenticate': 'Bearer realm="Dynamic Client Registration", error="invalid_token"',
+          }
+        );
+      }
 
       if (metadata.single_use) {
         // KV cannot atomically consume a value. Serialize the claim through a

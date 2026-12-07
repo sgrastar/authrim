@@ -29,12 +29,21 @@
 
 import type { KVNamespace } from '@cloudflare/workers-types';
 import { ensureDatabaseAdapter } from '../db';
+import { createLogger } from './logger';
+import { isValidPermissionName, parseConcretePermission } from './permission-grammar';
+import type { Env } from '../types/env';
+import {
+  bumpTenantRBACCacheVersion,
+  cachedRoleData,
+  invalidateSubjectRBACCache,
+} from './rbac-cache';
 import {
   resolveSubjectRoles,
   roleAssignmentHolds,
   type RoleAssignmentTarget,
   type TenantRBACDatabases,
 } from '../services/tenant-rbac';
+import { resolveSubjectGroups } from '../services/group-membership';
 
 function requireTenantId(tenantId: string, context: string): string {
   const normalized = tenantId.trim();
@@ -162,17 +171,63 @@ export function formatIdLevelPermission(resource: string, id: string, action: st
  * Cache key prefix for ID-level permissions
  */
 // v2: a role's grants only for resources its assignment covers. Entries computed before are not
-// read (they expire on their own).
-const ID_PERMISSION_CACHE_PREFIX = 'policy:idperms:v2:';
+// read (they expire on their own). v4: grants to the subject's groups count; organisations removed.
+// v6: without conditional rows, unusable actions_json or roles below their wildcard tier.
+const ID_PERMISSION_CACHE_PREFIX = 'policy:idperms:v6:';
 
 /**
  * Convert database row to ResourcePermission object
  */
+const log = createLogger().module('RESOURCE-PERMISSIONS');
+
+/** Rows already reported as unusable (once per row and isolate; bounded). */
+const reportedUnusableRows = new Set<string>();
+
+function reportUnusableRow(id: string | undefined, reason: string): void {
+  const key = `${id ?? '?'}:${reason}`;
+  if (reportedUnusableRows.has(key)) return;
+  if (reportedUnusableRows.size >= 1000) reportedUnusableRows.clear();
+  reportedUnusableRows.add(key);
+  log.warn('ID-level permission row ignored', { rowId: id, reason });
+}
+
+/**
+ * The actions of an ID-level row: a flat array of `*` or action names (the permission grammar),
+ * or null when `actions_json` is anything else (a nested array, a string, other values). Such a
+ * row grants nothing, in the Check API and in tokens alike; no value is ever stringified.
+ */
+export function parseIdLevelActions(actionsJson: unknown): string[] | null {
+  if (typeof actionsJson !== 'string') return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(actionsJson);
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(parsed)) return null;
+  const actions: unknown[] = parsed;
+  return actions.every(
+    (action): action is string =>
+      typeof action === 'string' && (action === '*' || isValidPermissionName(action))
+  )
+    ? actions
+    : null;
+}
+
 function rowToResourcePermission(row: ResourcePermissionRow): ResourcePermission {
+  let condition: Record<string, unknown> | undefined;
+  if (row.condition_json) {
+    try {
+      condition = JSON.parse(row.condition_json) as Record<string, unknown>;
+    } catch {
+      // Unreadable: still a condition (the row is conditional, never unconditional).
+      condition = { unreadable: true };
+    }
+  }
   return {
     ...row,
-    actions: JSON.parse(row.actions_json) as string[],
-    condition: row.condition_json ? JSON.parse(row.condition_json) : undefined,
+    actions: parseIdLevelActions(row.actions_json) ?? [],
+    condition,
     is_active: row.is_active === 1,
     expires_at: row.expires_at ?? undefined,
   };
@@ -189,19 +244,20 @@ interface SubjectGrants {
 }
 
 /**
- * Who the subject's `resource_permissions` rows are granted to: the subject itself and each of
- * its roles, as one or more SQL conditions (one per batch of role ids). The grants are tenant
- * settings (metadata database); which roles the subject has is account data (account database),
- * so the role ids are read first and passed in. A row granted to a role counts only for a
- * resource one of the role's assignments holds for (an assignment limited to an organisation
- * holds only when the resource's organisation is known, `orgId`).
+ * Who the subject's `resource_permissions` rows are granted to: the subject itself, each of its
+ * effective groups (direct memberships and their ancestors) and each of its roles, as one or more
+ * SQL conditions (one per batch of ids). The grants are tenant settings (metadata database); which
+ * roles and groups the subject has is account data (account database), so the ids are read first
+ * and passed in. A row granted to a role counts only for a resource one of the role's assignments
+ * holds for (an assignment limited to a group holds only when the resource's groups are known,
+ * `groupIds`).
  */
 async function subjectGrants(
   dbs: TenantRBACDatabases,
   subjectId: string,
   tenantId: string,
   now: number,
-  orgId?: string
+  options: Pick<RoleAssignmentTarget, 'groupIds'> = {}
 ): Promise<SubjectGrants> {
   // Roles of the tenant only: an assignment of a role it does not have grants nothing.
   const assignments = new Map<string, { scope: string; scopeTarget: string }[]>();
@@ -212,7 +268,16 @@ async function subjectGrants(
     ]);
   }
   const roleIds = [...assignments.keys()];
+  const { effectiveGroupIds } = await resolveSubjectGroups(dbs, tenantId, subjectId, now);
+  const groupIds = [...effectiveGroupIds];
   const clauses = [{ sql: `(subject_type = 'user' AND subject_id = ?)`, params: [subjectId] }];
+  for (let offset = 0; offset < groupIds.length; offset += ROLE_SUBJECT_BATCH_SIZE) {
+    const batch = groupIds.slice(offset, offset + ROLE_SUBJECT_BATCH_SIZE);
+    clauses.push({
+      sql: `(subject_type = 'group' AND subject_id IN (${batch.map(() => '?').join(', ')}))`,
+      params: batch,
+    });
+  }
   for (let offset = 0; offset < roleIds.length; offset += ROLE_SUBJECT_BATCH_SIZE) {
     const batch = roleIds.slice(offset, offset + ROLE_SUBJECT_BATCH_SIZE);
     clauses.push({
@@ -227,7 +292,7 @@ async function subjectGrants(
       (assignments.get(row.subject_id) ?? []).some((assignment) =>
         roleAssignmentHolds(assignment, {
           tenantId,
-          orgId,
+          ...options,
           resourceType: row.resourceType,
           resourceId: row.resourceId,
         })
@@ -239,7 +304,7 @@ async function subjectGrants(
  * Get ID-level permissions for a user from database
  *
  * Queries resource_permissions table for all active permissions
- * granted to the user (directly or through roles/orgs).
+ * granted to the user (directly, through its groups or through its roles).
  *
  * @param dbs - The tenant's metadata and the subject's account database
  * @param subjectId - User ID
@@ -309,45 +374,39 @@ export async function evaluateIdLevelPermissions(
   options: {
     cache?: KVNamespace;
     cacheTTL?: number;
+    env?: Env;
   } = {}
 ): Promise<string[]> {
   const normalizedTenantId = requireTenantId(tenantId, 'evaluateIdLevelPermissions');
-  // Try cache first
-  const cacheKey = options.cache
-    ? `${ID_PERMISSION_CACHE_PREFIX}${normalizedTenantId}:${subjectId}`
-    : null;
-
-  if (cacheKey && options.cache) {
-    const cached = await options.cache.get(cacheKey);
-    if (cached) {
-      try {
-        return JSON.parse(cached) as string[];
-      } catch {
-        // Cache is corrupted, fetch fresh
-      }
+  // Cached under the RBAC generations, so a revoked membership or group role is not re-added here.
+  return cachedRoleData(
+    dbs,
+    normalizedTenantId,
+    subjectId,
+    `${ID_PERMISSION_CACHE_PREFIX}${normalizedTenantId}:${subjectId}`,
+    { cache: options.cache, env: options.env, cacheTTL: options.cacheTTL ?? 300 },
+    async () => {
+      const permissions = await getUserIdLevelPermissions(dbs, subjectId, normalizedTenantId);
+      return permissions.flatMap((perm) => {
+        // A conditional grant is not an unconditional claim: it is never embedded.
+        if (perm.condition !== undefined) return [];
+        // Empty when actions_json is not a flat array in the grammar (rowToResourcePermission).
+        if (perm.actions.length === 0) {
+          reportUnusableRow(perm.id, 'actions_json');
+          return [];
+        }
+        return perm.actions.flatMap((action) => {
+          const permission = formatIdLevelPermission(perm.resource_type, perm.resource_id, action);
+          // `*` stays as the stored grant says; other entries must be a checkable permission.
+          if (action !== '*' && !parseConcretePermission(permission)) {
+            reportUnusableRow(perm.id, 'permission');
+            return [];
+          }
+          return [permission];
+        });
+      });
     }
-  }
-
-  // Fetch from database
-  const permissions = await getUserIdLevelPermissions(dbs, subjectId, normalizedTenantId);
-
-  // Format as scope strings
-  const permissionStrings: string[] = [];
-  for (const perm of permissions) {
-    for (const action of perm.actions) {
-      permissionStrings.push(formatIdLevelPermission(perm.resource_type, perm.resource_id, action));
-    }
-  }
-
-  // Cache the result
-  if (cacheKey && options.cache) {
-    const ttl = options.cacheTTL ?? 300;
-    await options.cache.put(cacheKey, JSON.stringify(permissionStrings), {
-      expirationTtl: ttl,
-    });
-  }
-
-  return permissionStrings;
+  );
 }
 
 /**
@@ -359,7 +418,7 @@ export async function evaluateIdLevelPermissions(
  * @param resourceId - Resource ID
  * @param action - Action name
  * @param tenantId - Tenant ID
- * @param options - orgId: the organisation the resource belongs to, when known
+ * @param options - groupIds: the groups the resource belongs to, when known
  * @returns true if user has the permission
  */
 export async function hasIdLevelPermission(
@@ -369,20 +428,22 @@ export async function hasIdLevelPermission(
   resourceId: string,
   action: string,
   tenantId: string,
-  options: { orgId?: string } = {}
+  options: Pick<RoleAssignmentTarget, 'groupIds'> = {}
 ): Promise<boolean> {
   const normalizedTenantId = requireTenantId(tenantId, 'ID-level permission check');
   const now = Math.floor(Date.now() / 1000);
   const adapter = ensureDatabaseAdapter(dbs.metadata, 'resource-permissions');
-  const fullResult: { actions_json: string }[] = [];
-  const grants = await subjectGrants(dbs, subjectId, normalizedTenantId, now, options.orgId);
+  const fullResult: { id?: string; actions_json: string; condition_json?: string | null }[] = [];
+  const grants = await subjectGrants(dbs, subjectId, normalizedTenantId, now, options);
   for (const grantedTo of grants.clauses) {
     const rows = await adapter.query<{
+      id?: string;
       actions_json: string;
+      condition_json?: string | null;
       subject_type: string;
       subject_id: string;
     }>(
-      `SELECT actions_json, subject_type, subject_id
+      `SELECT id, actions_json, condition_json, subject_type, subject_id
            FROM resource_permissions
            WHERE tenant_id = ?
              AND resource_type = ?
@@ -399,15 +460,21 @@ export async function hasIdLevelPermission(
     );
   }
 
-  // Check if the action is in the actions_json
+  // Check if the action is in the actions_json: a flat array in the grammar only (another shape,
+  // such as a nested array or a string, grants nothing). A row with a condition grants nothing
+  // here: conditions are not evaluated, and an unevaluated condition is not met (fail closed).
   for (const row of fullResult) {
-    try {
-      const actions = JSON.parse(row.actions_json) as string[];
-      if (actions.includes(action) || actions.includes('*')) {
-        return true;
-      }
-    } catch {
-      // Skip invalid JSON
+    if (row.condition_json) {
+      reportUnusableRow(row.id, 'condition_not_evaluated');
+      continue;
+    }
+    const actions = parseIdLevelActions(row.actions_json);
+    if (!actions) {
+      reportUnusableRow(row.id, 'actions_json');
+      continue;
+    }
+    if (actions.includes(action) || actions.includes('*')) {
+      return true;
     }
   }
 
@@ -502,13 +569,18 @@ export async function getEmbeddingLimits(
 export async function invalidateIdPermissionCache(
   cache: KVNamespace,
   subjectId: string,
-  tenantId: string
+  tenantId: string,
+  subjectType: string = 'user'
 ): Promise<void> {
-  const cacheKey = `${ID_PERMISSION_CACHE_PREFIX}${requireTenantId(
-    tenantId,
-    'invalidateIdPermissionCache'
-  )}:${subjectId}`;
-  await cache.delete(cacheKey);
+  const tenant = requireTenantId(tenantId, 'invalidateIdPermissionCache');
+  // Cached results are keyed by user. A grant to a role (or another non-user subject) reaches
+  // every holder, so the tenant generation moves; a grant to a user moves that user's generation.
+  if (subjectType === 'user') {
+    await invalidateSubjectRBACCache(cache, tenant, subjectId);
+    await cache.delete(`${ID_PERMISSION_CACHE_PREFIX}${tenant}:${subjectId}`);
+  } else {
+    await bumpTenantRBACCacheVersion(cache, tenant);
+  }
 }
 
 function compareText(left: string, right: string): number {

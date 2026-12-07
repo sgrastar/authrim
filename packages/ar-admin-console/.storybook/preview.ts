@@ -27,6 +27,8 @@ const LOOKS = [
 function applyGlobals(globals: Record<string, unknown>): void {
 	const scheme = globals.scheme === 'dark' ? 'dark' : 'light';
 	const look = typeof globals.look === 'string' ? globals.look : 'standard';
+	// A prior story may have started a theme wash; keep its interpolated colors out of this story.
+	document.documentElement.classList.remove('theme-transitioning', 'theme-to-light');
 	applyThemeAttributes(document.documentElement, scheme, scheme, look);
 	// Look at the console as this kind of admin: navigation and pages follow its access.
 	adminAccess.setOverride(persona(globals.admin).access);
@@ -137,24 +139,6 @@ const preview: Preview = {
 	],
 	parameters: {
 		layout: 'padded',
-		options: {
-			// Bottom-up: read the system the way it is built.
-			storySort: {
-				order: [
-					'Introduction',
-					'Design rules',
-					'Tokens',
-					['Themes', 'Scales', 'Icons'],
-					'Primitives',
-					['*', 'All themes'],
-					'Patterns',
-					['*', 'All themes'],
-					'Templates',
-					'Pages',
-					'Shell'
-				]
-			}
-		},
 		controls: { matchers: { color: /(background|color)$/i } },
 		a11y: {
 			// Fail story tests on accessibility violations, not just report them.

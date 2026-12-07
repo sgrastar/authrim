@@ -1,3 +1,4 @@
+import { resolveAuthorizationTarget } from './authorization-target';
 /**
  * PAR (Pushed Authorization Request) Endpoint Handler
  * RFC 9126 - OAuth 2.0 Pushed Authorization Requests
@@ -17,7 +18,7 @@
  */
 
 import type { Context } from 'hono';
-import type { Env, ClientMetadata } from '@authrim/ar-lib-core';
+import type { Env } from '@authrim/ar-lib-core';
 import { RFCError } from '@authrim/ar-lib-core';
 import { HTTP_STATUS } from '@authrim/ar-lib-core';
 import {
@@ -47,6 +48,10 @@ import {
   type AppSecurityRequirements,
   resolveEffectiveSettings,
   falRequiresSignedPushedRequest,
+  authenticateWalletClient,
+  hasWalletAttestationHeaders,
+  walletScopeAllowed,
+  WALLET_ONLY_SCOPE,
   type FAPIProtocolSettings,
   type OIDCProtocolSettings,
   FAPI2_MESSAGE_SIGNING_ALGS,
@@ -72,6 +77,8 @@ const SIGNED_AUTHORIZATION_PARAMETERS: ReadonlyArray<[string, (value: unknown) =
   ['scope', supplied],
   ['state', supplied],
   ['nonce', supplied],
+  ['resource', suppliedIfDefined],
+  ['audience', suppliedIfDefined],
   ['code_challenge', supplied],
   ['code_challenge_method', supplied],
   ['response_mode', supplied],
@@ -118,6 +125,8 @@ interface PARRequestParams {
   scope?: string;
   state?: string | undefined;
   nonce?: string | undefined;
+  resource?: unknown;
+  audience?: unknown;
   code_challenge?: string | undefined;
   code_challenge_method?: string | undefined;
   response_mode?: string | undefined;
@@ -192,6 +201,8 @@ function validatePARParams(formData: Record<string, unknown>, clientId: string):
     scope: typeof scope === 'string' ? scope : undefined,
     state: typeof formData.state === 'string' ? formData.state : undefined,
     nonce: typeof formData.nonce === 'string' ? formData.nonce : undefined,
+    resource: formData.resource,
+    audience: formData.audience,
     code_challenge:
       typeof formData.code_challenge === 'string' ? formData.code_challenge : undefined,
     code_challenge_method:
@@ -306,7 +317,7 @@ export async function parHandler(c: Context<{ Bindings: Env }>): Promise<Respons
       );
     }
 
-    const formData = await c.req.parseBody();
+    const formData = await c.req.parseBody({ all: true });
 
     // RFC 9126: request_uri is an authorization endpoint parameter produced by PAR; it is not
     // accepted as input to the pushed authorization request endpoint. Reject it explicitly
@@ -341,14 +352,10 @@ export async function parHandler(c: Context<{ Bindings: Env }>): Promise<Respons
 
     // RFC 9126 permits authenticated clients to omit the outer client_id. private_key_jwt
     // identifies the client through the assertion issuer; its signature is verified below.
-    const clientId = resolvePARClientId(
-      formData as Record<string, unknown>,
-      client_assertion,
-      client_assertion_type
-    );
+    const clientId = resolvePARClientId(formData, client_assertion, client_assertion_type);
 
     // Validate request parameters
-    const params = validatePARParams(formData as Record<string, unknown>, clientId);
+    const params = validatePARParams(formData, clientId);
 
     // Validate client_id
     const clientValidation = validateClientId(params.client_id);
@@ -356,14 +363,53 @@ export async function parHandler(c: Context<{ Bindings: Env }>): Promise<Respons
       throw new RFCError('invalid_client', 401, clientValidation.error || 'Invalid client_id');
     }
 
-    // Verify client exists (request-level cached)
-    const clientData = await getClientCached(c, c.env, params.client_id);
+    // A wallet authenticates with a client attestation (HAIP, attest_jwt_client_auth). It is the
+    // only credential that identifies a wallet type, so its verification replaces the client
+    // lookup: the client is the allowlisted wallet type the attestation names.
+    const requestHeaders = { get: (name: string) => c.req.header(name) ?? null };
+    let walletAuthenticated = false;
+    let clientData: Awaited<ReturnType<typeof getClientCached>>;
+    if (hasWalletAttestationHeaders(requestHeaders)) {
+      const wallet = await authenticateWalletClient({
+        env: c.env,
+        tenantId: getTenantIdFromContext(c),
+        headers: requestHeaders,
+        issuer,
+        clientId: params.client_id,
+      });
+      if (!wallet.ok) {
+        log.warn('Wallet attestation refused', { reason: wallet.error });
+        throw new RFCError(
+          wallet.error === 'wallet_allowlist_unavailable'
+            ? 'temporarily_unavailable'
+            : 'invalid_client',
+          wallet.error === 'wallet_allowlist_unavailable' ? 503 : 401,
+          'Client authentication failed'
+        );
+      }
+      // A wallet type and a stored client never share an id: with a stored row (disabled too) the
+      // authorize and token endpoints would resolve another client than this one.
+      if (
+        await getClientCached(c, c.env, params.client_id, {
+          includeDisabled: true,
+          storedOnly: true,
+        })
+      ) {
+        log.warn('Wallet client id collides with a stored client');
+        throw new RFCError('invalid_client', 401, 'Client authentication failed');
+      }
+      walletAuthenticated = true;
+      clientData = wallet.client;
+    } else {
+      // Verify client exists (request-level cached)
+      clientData = await getClientCached(c, c.env, params.client_id);
+    }
     if (!clientData) {
       throw new RFCError('invalid_client', 401, 'Client authentication failed');
     }
 
     // Cast to ClientMetadata for type safety
-    const clientMetadata = clientData as unknown as ClientMetadata;
+    const clientMetadata = clientData;
 
     // =========================================================================
     // Load FAPI 2.0 / OIDC configuration from SETTINGS KV
@@ -411,6 +457,7 @@ export async function parHandler(c: Context<{ Bindings: Env }>): Promise<Respons
       clientSecretPost: typeof formData.client_secret === 'string',
       clientAssertion: Boolean(client_assertion),
       clientAssertionType: client_assertion_type,
+      attestation: walletAuthenticated,
     });
     if (!methodValidation.valid) {
       return c.json(
@@ -481,6 +528,17 @@ export async function parHandler(c: Context<{ Bindings: Env }>): Promise<Respons
     // P3: FAPI 2.0 Specific Requirements
     // =========================================================================
     if (fapiConfig.enabled) {
+      // The token endpoint accepts only private_key_jwt under FAPI; a wallet is refused at both
+      // endpoints rather than accepted here and refused there.
+      if (walletAuthenticated) {
+        return c.json(
+          {
+            error: 'invalid_client',
+            error_description: 'FAPI 2.0 requires private_key_jwt authentication for PAR',
+          },
+          401
+        );
+      }
       // FAPI 2.0: Require private_key_jwt authentication
       if (fapiConfig.requirePrivateKeyJwt !== false) {
         if (
@@ -702,7 +760,7 @@ export async function parHandler(c: Context<{ Bindings: Env }>): Promise<Respons
             log.warn('Using unsigned request object (alg=none) - dev/testing only', {
               action: 'security_warning',
             });
-            requestObjectClaims = parseToken(jwtRequest) as Record<string, unknown>;
+            requestObjectClaims = parseToken(jwtRequest);
           } else {
             if (!alg || !requestObjectSigningAlgorithms.includes(alg)) {
               return c.json(
@@ -750,7 +808,7 @@ export async function parHandler(c: Context<{ Bindings: Env }>): Promise<Respons
                     400
                   );
                 }
-                cryptoKey = imported as CryptoKey;
+                cryptoKey = imported;
               } else {
                 return c.json(
                   {
@@ -801,7 +859,7 @@ export async function parHandler(c: Context<{ Bindings: Env }>): Promise<Respons
                     400
                   );
                 }
-                cryptoKey = imported as CryptoKey;
+                cryptoKey = imported;
               } catch (error) {
                 log.error(
                   'Failed to fetch client jwks_uri',
@@ -901,6 +959,10 @@ export async function parHandler(c: Context<{ Bindings: Env }>): Promise<Respons
           if (requestObjectClaims.scope) params.scope = requestObjectClaims.scope as string;
           if (requestObjectClaims.state) params.state = requestObjectClaims.state as string;
           if (requestObjectClaims.nonce) params.nonce = requestObjectClaims.nonce as string;
+          if (requestObjectClaims.resource !== undefined)
+            params.resource = requestObjectClaims.resource;
+          if (requestObjectClaims.audience !== undefined)
+            params.audience = requestObjectClaims.audience;
           if (requestObjectClaims.code_challenge)
             params.code_challenge = requestObjectClaims.code_challenge as string;
           if (requestObjectClaims.code_challenge_method)
@@ -1046,10 +1108,32 @@ export async function parHandler(c: Context<{ Bindings: Env }>): Promise<Respons
       params.cancel_uri = customRedirectValidation.validatedUris?.cancel_uri;
     }
 
-    // Validate scope
-    const scopeValidation = validateScope(params.scope);
+    // Validate scope. A wallet asks for credential scopes only, not for an OIDC login.
+    const scopeValidation = walletAuthenticated
+      ? validateScope(params.scope, { requireOpenid: false })
+      : validateScope(params.scope);
     if (!scopeValidation.valid) {
       throw new RFCError('invalid_scope', 400, scopeValidation.error || 'Invalid scope');
+    }
+    if (!walletAuthenticated && params.scope.split(' ').includes(WALLET_ONLY_SCOPE)) {
+      throw new RFCError('invalid_scope', 400, 'Scope not allowed for this client');
+    }
+    if (walletAuthenticated) {
+      if (!walletScopeAllowed(params.scope)) {
+        throw new RFCError('invalid_scope', 400, 'Scope not allowed for this client');
+      }
+      // A wallet asks for the credential scope alone: no rich authorization details ride along.
+      if (params.authorization_details) {
+        throw new RFCError('invalid_request', 400, 'authorization_details is not allowed');
+      }
+      // What authorize would refuse is refused here: the code flow with PKCE S256 only.
+      if (
+        params.response_type !== 'code' ||
+        !params.code_challenge ||
+        params.code_challenge_method !== 'S256'
+      ) {
+        throw new RFCError('invalid_request', 400, 'The code flow with PKCE (S256) is required');
+      }
     }
 
     // RFC 9396: Rich Authorization Requests (RAR) validation
@@ -1175,6 +1259,14 @@ export async function parHandler(c: Context<{ Bindings: Env }>): Promise<Respons
         jktPrefix: dpopJkt?.substring(0, 16),
       });
     }
+    // The wallet's tokens are DPoP-bound: the code is bound to the key from this request on.
+    if (walletAuthenticated && !dpopJkt && !params.dpop_jkt) {
+      throw new RFCError(
+        'invalid_request',
+        400,
+        'A DPoP key binding (DPoP proof or dpop_jkt) is required'
+      );
+    }
 
     dpopJkt ??= params.dpop_jkt;
 
@@ -1202,6 +1294,10 @@ export async function parHandler(c: Context<{ Bindings: Env }>): Promise<Respons
       );
     }
 
+    const target = resolveAuthorizationTarget(clientMetadata, params.resource, params.audience);
+    if (!target.ok)
+      return c.json({ error: 'invalid_target', error_description: target.description }, 400);
+
     const requestData = {
       tenant_id: getTenantIdFromContext(c),
       client_id: params.client_id,
@@ -1210,6 +1306,8 @@ export async function parHandler(c: Context<{ Bindings: Env }>): Promise<Respons
       scope: params.scope,
       state: params.state,
       nonce: params.nonce,
+      resource: params.resource === undefined ? undefined : target.resource,
+      audience: params.resource === undefined ? target.resource : undefined,
       code_challenge: params.code_challenge,
       code_challenge_method: params.code_challenge_method,
       response_mode: params.response_mode,

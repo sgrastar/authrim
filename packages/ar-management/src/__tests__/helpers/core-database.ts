@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { readMigrationSource } from '../../../../../test/helpers/migration-source.mjs';
 import { resolve } from 'node:path';
 import { DatabaseSync, type SQLiteDatabase } from '../test-sqlite';
 
@@ -12,13 +12,19 @@ const REPO_ROOT = resolve(__dirname, '../../../../..');
 export function openCoreDatabase(): SQLiteDatabase {
   const db = new DatabaseSync(':memory:');
   db.exec(
-    readFileSync(resolve(REPO_ROOT, 'migrations/core/d1/001_0_4_0_core_baseline.sql'), 'utf8')
+    readMigrationSource(resolve(REPO_ROOT, 'migrations/core/d1'), '001_0_4_0_core_baseline.sql')
       .replaceAll(
         '__AUTHRIM_NOW_PRECISE_EPOCH_MILLISECONDS__',
         "(CAST(strftime('%s', 'now') AS INTEGER) * 1000)"
       )
       .replaceAll('__AUTHRIM_NOW_EPOCH_MILLISECONDS__', '(unixepoch() * 1000)')
       .replaceAll('__AUTHRIM_NOW_EPOCH_SECONDS__', 'unixepoch()')
+  );
+  db.exec(
+    readMigrationSource(
+      resolve(REPO_ROOT, 'migrations/core/d1'),
+      '023_client_webauthn_related_origins.sql'
+    )
   );
   // The baseline seeds the default tenant; the tests name their own.
   db.exec('DELETE FROM tenants');
@@ -45,8 +51,9 @@ export function insertOAuthClient(
         : JSON.stringify(input.identityMapping);
   db.prepare(
     `INSERT INTO oauth_clients (client_id, client_name, redirect_uris, grant_types, response_types,
-       tenant_id, identity_mapping, created_at, updated_at)
-     VALUES (?, ?, '[]', '[]', '[]', ?, ?, 1, 1)`
+       token_endpoint_auth_method, require_pkce, tenant_id, identity_mapping, created_at, updated_at)
+     VALUES (?, ?, '["https://example.com/callback"]', '["authorization_code"]', '["code"]',
+       'none', 1, ?, ?, 1, 1)`
   ).run(input.clientId, `Client ${input.clientId}`, input.tenantId, mapping);
 }
 

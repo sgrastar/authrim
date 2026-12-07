@@ -3,14 +3,14 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { APPROVAL_ENDPOINTS } from './approval-endpoints';
 
-vi.mock('$app/environment', () => ({
+vi.mock('$app/env', () => ({
 	browser: true,
 	dev: false,
 	building: false,
 	version: 'test'
 }));
 
-vi.mock('$lib/stores/diagnostic', () => ({
+vi.mock('#lib/stores/diagnostic.js', () => ({
 	getDiagnosticSessionId: vi.fn(() => 'diag-test')
 }));
 

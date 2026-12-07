@@ -16,6 +16,18 @@ import {
 const PART_BYTES = 64 * 1024;
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 const MAX_READ_BYTES = 4 * 1024 * 1024;
+/** Staged heads a counting page holds (headers are at most 16 KiB each). */
+export const LOG_ICEBERG_STAGING_COUNT_PAGE = 512;
+
+export interface LogIcebergTenantScope {
+  tenantId: string;
+  tenantKey: string;
+  sourceDataset: string;
+  now: number;
+  fromMs?: number;
+  toMs?: number;
+  eventId?: string;
+}
 const encoder = new TextEncoder();
 
 /** Source-owned static SQL; request values belong only in params. */
@@ -365,15 +377,7 @@ export class SqlLogIcebergRecordStore {
     );
   }
 
-  async readTenant(input: {
-    tenantId: string;
-    tenantKey: string;
-    sourceDataset: string;
-    now: number;
-    fromMs?: number;
-    toMs?: number;
-    eventId?: string;
-  }): Promise<LogArchiveRecord[]> {
+  private tenantScope(input: LogIcebergTenantScope): { conditions: string[]; params: unknown[] } {
     if (
       !input.tenantId ||
       !input.tenantKey ||
@@ -405,6 +409,74 @@ export class SqlLogIcebergRecordStore {
       conditions.push(`event_at${comparison}?`);
       params.push(value);
     }
+    return { conditions, params };
+  }
+
+  /**
+   * The tenant's staged rows newest first, in pages of `LOG_ICEBERG_STAGING_COUNT_PAGE`, as records
+   * whose detail is a placeholder: no body is read, so a count is not bound by the read budget of
+   * `readTenant`. Each page passes the restore-hold filter as a read does. The visitor returns false
+   * to stop; a stream of more than 1,000 pages is a budget failure.
+   */
+  async countTenant(
+    input: LogIcebergTenantScope,
+    onRecords: (rows: readonly LogArchiveRecord[]) => Promise<boolean | void> | boolean | void
+  ): Promise<void> {
+    const scope = this.tenantScope(input);
+    let cursor: { event_at: number; id: string } | undefined;
+    for (let page = 0; page < 1000; page++) {
+      const conditions = [...scope.conditions];
+      const params = [...scope.params];
+      if (cursor) {
+        conditions.push('(event_at<? OR (event_at=? AND id<?))');
+        params.push(cursor.event_at, cursor.event_at, cursor.id);
+      }
+      const heads = await this.adapter.query<
+        Omit<
+          LogIcebergStagedHead,
+          'publication_id' | 'envelope_digest' | 'body_bytes' | 'part_count' | 'batch_id'
+        >
+      >(
+        `SELECT id,tenant_id,tenant_key,source_dataset,event_id,storage_generation,event_at,ingested_at,expires_at,payload_hmac,header_json
+         FROM log_iceberg_records WHERE ${conditions.join(' AND ')}
+         ORDER BY event_at DESC,id DESC LIMIT ${LOG_ICEBERG_STAGING_COUNT_PAGE}`,
+        params,
+        { consistencyClass: 'primary_required' }
+      );
+      if (heads.length === 0) return;
+      const entries: { id: string; tenantId: string; record: LogArchiveRecord }[] = [];
+      for (const head of heads) {
+        if (typeof head.header_json !== 'string' || head.header_json.length > 16 * 1024)
+          throw new Error('log_iceberg_staging_invalid');
+        const header = JSON.parse(head.header_json) as unknown;
+        if (!header || typeof header !== 'object' || Array.isArray(header))
+          throw new Error('log_iceberg_staging_invalid');
+        const record = { ...header, detail_ciphertext: 'position-only' };
+        assertLogArchiveRecord(record);
+        if (
+          record.tenant_key !== head.tenant_key ||
+          record.source_dataset !== head.source_dataset ||
+          record.event_id !== head.event_id ||
+          record.payload_hmac !== head.payload_hmac ||
+          record.storage_generation !== head.storage_generation ||
+          record.event_at !== head.event_at ||
+          record.ingested_at !== head.ingested_at ||
+          record.expires_at !== head.expires_at
+        )
+          throw new Error('log_iceberg_staging_scope_mismatch');
+        entries.push({ id: head.id, tenantId: head.tenant_id, record });
+      }
+      const visible = await filterLogIcebergRestoreRecords(this.adapter, entries);
+      if ((await onRecords(visible)) === false) return;
+      if (heads.length < LOG_ICEBERG_STAGING_COUNT_PAGE) return;
+      const last = heads[heads.length - 1];
+      cursor = { event_at: last.event_at, id: last.id };
+    }
+    throw new Error('log_iceberg_staging_budget_exceeded');
+  }
+
+  async readTenant(input: LogIcebergTenantScope): Promise<LogArchiveRecord[]> {
+    const { conditions, params } = this.tenantScope(input);
     const sizes = await this.adapter.query<{
       id: string;
       body_bytes: number;

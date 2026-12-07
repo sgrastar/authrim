@@ -21,11 +21,21 @@ export async function findSnapshotFile(options: {
   resolver: ReturnType<typeof safeReadResolver>;
   position: ManifestScanPosition;
   filter?: ArchiveParquetFilter;
+  /** Skip data manifests added by a snapshot committed before this time (ms). Manifests whose
+   * snapshot is no longer in the metadata are still read, since their age is unknown. */
+  dataManifestsAddedFrom?: number;
   mayMatch: (entry: ArchiveManifestEntry) => boolean;
+  /** Complete scans only: start fetching up to this many data manifests ahead of the one being
+   * read (same order, same filters, never past this call's 24-manifest window). The read order,
+   * the results and the budgets charged are those of a serial scan. */
+  manifestLookahead?: number;
 }): Promise<{
   data?: { entry: ArchiveManifestEntry; position: ManifestScanPosition };
   deletes: ArchiveManifestEntry[];
   continuation?: ManifestScanPosition;
+  /** Metadata allocation charged for the descriptors returned here; the caller
+   * gives it back (`releaseMetadata`) once it has finished with them. */
+  reserved: number;
 }> {
   const snapshot = options.metadata.snapshots?.find(
     (item) => String(item['snapshot-id']) === options.snapshotId
@@ -35,13 +45,34 @@ export async function findSnapshotFile(options: {
     (item) => item['schema-id'] === (snapshot['schema-id'] ?? options.metadata['current-schema-id'])
   );
   if (!schema) throw new Error('Archive snapshot schema unavailable');
+  const addedFrom = options.dataManifestsAddedFrom;
+  const committedAt = new Map<string, number>();
+  if (addedFrom !== undefined)
+    for (const item of options.metadata.snapshots ?? [])
+      committedAt.set(String(item['snapshot-id']), item['timestamp-ms']);
+  const committedBefore = (manifest: Manifest): boolean => {
+    if (addedFrom === undefined || manifest.added_snapshot_id == null) return false;
+    const at = committedAt.get(String(manifest.added_snapshot_id));
+    return at !== undefined && at < addedFrom;
+  };
   let manifestIndex = -1;
   let result: { entry: ArchiveManifestEntry; position: ManifestScanPosition } | undefined;
   const deletes: ArchiveManifestEntry[] = [];
   let examined = 0;
   let continuation: ManifestScanPosition | undefined;
+  let reserved = 0;
+  const lookahead = Math.max(0, Math.floor(options.manifestLookahead ?? 0));
+  // Same tests the loop below applies, minus the ones that depend on the scan's progress.
+  const wantsRead = (manifest: Manifest, index: number): boolean =>
+    Boolean(manifest) &&
+    typeof manifest.manifest_path === 'string' &&
+    manifest.content === 0 &&
+    index >= options.position.manifest &&
+    !(options.filter && !manifestMightMatch(options.filter, manifest, schema, options.metadata)) &&
+    !committedBefore(manifest);
   for await (const listBatch of options.resolver.avroBatches(snapshot['manifest-list'])) {
-    for (const raw of listBatch.records) {
+    for (let at = 0; at < listBatch.records.length; at++) {
+      const raw = listBatch.records[at];
       options.resolver.check();
       manifestIndex++;
       const manifest = raw as Manifest;
@@ -53,6 +84,7 @@ export async function findSnapshotFile(options: {
         throw new Error('Invalid archive manifest list record');
       if (options.filter && !manifestMightMatch(options.filter, manifest, schema, options.metadata))
         continue;
+      if (manifest.content === 0 && committedBefore(manifest)) continue;
       if (
         manifest.content === 0 &&
         (result || continuation || manifestIndex < options.position.manifest)
@@ -62,8 +94,25 @@ export async function findSnapshotFile(options: {
         continuation = { manifest: manifestIndex, entry: 0, row: 0 };
         continue;
       }
+      if (lookahead > 1 && manifest.content === 0) {
+        // This manifest was just counted in `examined`; the window allows 24 in all.
+        let ahead = 0;
+        for (
+          let next = at + 1;
+          next < listBatch.records.length && ahead < lookahead - 1 && examined + ahead < 24;
+          next++
+        ) {
+          const candidate = listBatch.records[next] as Manifest;
+          if (!wantsRead(candidate, manifestIndex + (next - at))) continue;
+          options.resolver.prefetchAvro(candidate.manifest_path, candidate.manifest_length);
+          ahead++;
+        }
+      }
       let entryIndex = -1;
-      for await (const batch of options.resolver.avroBatches(manifest.manifest_path)) {
+      for await (const batch of options.resolver.avroBatches(
+        manifest.manifest_path,
+        manifest.manifest_length
+      )) {
         let retained = false;
         for (const value of batch.records) {
           entryIndex++;
@@ -116,9 +165,12 @@ export async function findSnapshotFile(options: {
         }
         // A retained descriptor can reference any value of its batch. Charge
         // the entire batch rather than an average record-size estimate.
-        if (retained) options.resolver.reserveMetadata(batch.metrics.estimatedDecodedBytes);
+        if (retained) {
+          options.resolver.reserveMetadata(batch.metrics.estimatedDecodedBytes);
+          reserved += batch.metrics.estimatedDecodedBytes;
+        }
       }
     }
   }
-  return { data: result, deletes, continuation };
+  return { data: result, deletes, continuation, reserved };
 }

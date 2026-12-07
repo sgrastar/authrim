@@ -24,7 +24,6 @@ import type {
   IClientStore,
   ISessionStore,
   IPasskeyStore,
-  IOrganizationStore,
   IRoleStore,
   IRoleAssignmentStore,
   IRelationshipStore,
@@ -33,12 +32,7 @@ import type {
   Session,
   Passkey,
 } from '../interfaces';
-import {
-  OrganizationStore,
-  RoleStore,
-  RoleAssignmentStore,
-  RelationshipStore,
-} from '../repositories';
+import { RoleStore, RoleAssignmentStore, RelationshipStore } from '../repositories';
 import type { Env } from '../../types/env';
 import type { D1Result } from '../../utils/d1-retry';
 import { buildDOInstanceName } from '../../utils/tenant-context';
@@ -164,13 +158,12 @@ export class CloudflareStorageAdapter implements IStorageAdapter {
     const doId = this.env.SESSION_STORE.idFromName(
       buildDOInstanceName('session', this.getConfiguredTenantId())
     );
-    return this.env.SESSION_STORE.get(doId) as unknown as SessionStoreRpcStub;
+    return this.env.SESSION_STORE.get(doId);
   }
 
   getExistingSessionStoreStub(sessionId: string): SessionStoreRpcStub {
     if (isRegionShardedSessionId(sessionId)) {
-      return getSessionStoreBySessionId(this.env, sessionId, this.getConfiguredTenantId())
-        .stub as unknown as SessionStoreRpcStub;
+      return getSessionStoreBySessionId(this.env, sessionId, this.getConfiguredTenantId()).stub;
     }
 
     return this.getLegacySessionStoreStub();
@@ -598,7 +591,7 @@ export class CloudflareStorageAdapter implements IStorageAdapter {
     }
     const stmt = this.env.DB_PII.prepare(sql);
     const result = await stmt.bind(...params).run();
-    return result as D1Result;
+    return result;
   }
 
   /** D1 owns atomicity; never emulate a protected batch with sequential execute calls. */
@@ -1147,7 +1140,6 @@ export function createStorageAdapter(
   sessionStore: ISessionStore;
   passkeyStore: IPasskeyStore;
   // RBAC stores (Phase 1)
-  organizationStore: IOrganizationStore;
   roleStore: IRoleStore;
   roleAssignmentStore: IRoleAssignmentStore;
   relationshipStore: IRelationshipStore;
@@ -1161,7 +1153,6 @@ export function createStorageAdapter(
     sessionStore: new SessionStore(adapter, env),
     passkeyStore: new PasskeyStore(adapter),
     // RBAC stores (Phase 1)
-    organizationStore: new OrganizationStore(adapter),
     roleStore: new RoleStore(adapter),
     roleAssignmentStore: new RoleAssignmentStore(adapter),
     relationshipStore: new RelationshipStore(adapter),

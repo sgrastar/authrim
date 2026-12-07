@@ -60,6 +60,8 @@ describe('buildProxyHeaders', () => {
 					'X-Session-Id': 'session-123',
 					'X-Request-Id': 'req-browser-1',
 					'X-Tenant-Id': 'first',
+					'If-Match': '"mapping-version-1"',
+					'If-None-Match': '"catalog-version-1"',
 					Authorization: 'Bearer browser-token',
 					'X-Forwarded-Host': 'attacker.example',
 					Cookie: 'theme=dark; authrim_admin_session=session-123; analytics_id=abc'
@@ -75,6 +77,8 @@ describe('buildProxyHeaders', () => {
 		);
 
 		expect(headers.get('X-Tenant-Id')).toBe('first');
+		expect(headers.get('If-Match')).toBe('"mapping-version-1"');
+		expect(headers.get('If-None-Match')).toBe('"catalog-version-1"');
 		expect(headers.get('X-Session-Id')).toBeNull();
 		expect(headers.get('Authorization')).toBeNull();
 		expect(headers.get('Origin')).toBe('https://api.authrim.example');
@@ -133,6 +137,30 @@ describe('devMockOnly', () => {
 	});
 });
 
+describe('buildProxyHeaders wallet login cookie', () => {
+	function build(pathname: string) {
+		const event = {
+			url: new URL(`https://mt-ar-admin-ui.pages.dev${pathname}`),
+			request: new Request(`https://mt-ar-admin-ui.pages.dev${pathname}`, {
+				headers: {
+					Host: 'mt-ar-admin-ui.pages.dev',
+					Cookie:
+						'theme=dark; authrim_admin_wallet_login=binding-1; authrim_admin_session=session-123'
+				}
+			}),
+			getClientAddress: () => '203.0.113.10'
+		} as unknown as Parameters<typeof buildProxyHeaders>[0];
+		return buildProxyHeaders(event, 'multi-tenant.authrim.com', 'https://api.authrim.example');
+	}
+
+	it('forwards the wallet login binding cookie to the wallet login routes only', () => {
+		expect(build('/api/admin/auth/wallet-login/status').get('Cookie')).toBe(
+			'authrim_admin_wallet_login=binding-1; authrim_admin_session=session-123'
+		);
+		expect(build('/api/admin/stats').get('Cookie')).toBe('authrim_admin_session=session-123');
+	});
+});
+
 describe('securityHeaders', () => {
 	it('marks HTML shell responses as non-cacheable', async () => {
 		const resolve = vi.fn(
@@ -156,13 +184,39 @@ describe('securityHeaders', () => {
 		expect(response.headers.get('Pragma')).toBe('no-cache');
 		expect(response.headers.get('Content-Security-Policy')).toContain("default-src 'self'");
 	});
+
+	// Stored Login UI images are paths on the API, loaded from its origin when there is no proxy.
+	it('lets images load from a plain HTTP API origin in local development', async () => {
+		const csp = async (env: Record<string, unknown>) => {
+			const event = {
+				url: new URL('http://localhost:5174/admin/login'),
+				request: new Request('http://localhost:5174/admin/login', { method: 'GET' }),
+				platform: { env },
+				getClientAddress: () => '127.0.0.1'
+			} as unknown as Parameters<typeof securityHeaders>[0]['event'];
+			const response = await securityHeaders({
+				event,
+				resolve: vi.fn(
+					async () => new Response('page', { headers: { 'content-type': 'text/html' } })
+				)
+			});
+			return response.headers.get('Content-Security-Policy') ?? '';
+		};
+		expect(await csp({ PUBLIC_API_BASE_URL: 'http://localhost:8787' })).toContain(
+			"img-src 'self' https: data: blob: http://localhost:8787"
+		);
+		// An HTTPS API is already covered by https:, and nothing else is added.
+		expect(await csp({ PUBLIC_API_BASE_URL: 'https://api.example.com' })).toContain(
+			"img-src 'self' https: data: blob:;"
+		);
+	});
 });
 
 describe('apiProxy', () => {
 	// The dev mock, imported on first use, brings in the fake Settings API and the whole settings
 	// catalog. Load it here, outside the per-test time limit, which a busy full run can exceed.
 	beforeAll(async () => {
-		await import('$lib/server/dev-console-mock');
+		await import('#lib/server/dev-console-mock.js');
 	}, 60_000);
 
 	it('preserves binary proxy request bodies and enforces a byte limit', async () => {
@@ -441,6 +495,38 @@ describe('apiProxy', () => {
 		expect(proxiedHeaders.get('Authorization')).toBe('Bearer bff-machine-access-token');
 		expect(proxiedHeaders.get('X-Authrim-Admin-UI-Api-Mode')).toBe('cross-site-proxy-bff');
 		expect(proxiedHeaders.get('Cookie')).toBe('authrim_admin_session=session-123');
+		expect(resolve).not.toHaveBeenCalled();
+	});
+
+	it('does not require a BFF machine token to read the Admin sign-in methods', async () => {
+		const bffEnv = await createBffEnv();
+		const fetch = vi
+			.fn()
+			.mockResolvedValueOnce(new Response('{"methods":{"passkey":true,"vc":false}}'));
+		const resolve = vi.fn(async () => new Response('resolved'));
+		const event = {
+			url: new URL('https://mt-ar-admin-ui.pages.dev/api/admin/auth/methods'),
+			request: new Request('https://mt-ar-admin-ui.pages.dev/api/admin/auth/methods', {
+				headers: { Origin: 'https://mt-ar-admin-ui.pages.dev' }
+			}),
+			platform: {
+				env: {
+					AR_ROUTER: { fetch },
+					PUBLIC_AUTHRIM_ISSUER: 'https://api.authrim.example',
+					...bffEnv
+				}
+			},
+			getClientAddress: () => '203.0.113.10'
+		} as unknown as Parameters<typeof apiProxy>[0]['event'];
+
+		const response = await apiProxy({ event, resolve });
+		const proxiedRequest = fetch.mock.calls[0][0] as Request;
+
+		expect(response.status).toBe(200);
+		expect(await response.text()).toBe('{"methods":{"passkey":true,"vc":false}}');
+		expect(proxiedRequest.url).toBe('https://api.authrim.example/api/admin/auth/methods');
+		expect(proxiedRequest.headers.get('Authorization')).toBeNull();
+		expect(proxiedRequest.headers.get('X-Authrim-Admin-UI-Api-Mode')).toBe('cross-site-proxy-bff');
 		expect(resolve).not.toHaveBeenCalled();
 	});
 

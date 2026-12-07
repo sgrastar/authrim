@@ -1,10 +1,11 @@
+import { runtimeAuthenticationContinuation } from './login-runtime-auth-continuation';
+import { FLOW_SESSION_CONTEXT } from './flow-authentication-context';
 import { emitLogIcebergRow } from '@authrim/ar-lib-core/services/log-iceberg-emitter';
 import { readSamlDrFlowRuntimeEnabled } from '@authrim/ar-lib-core/services/tenant-portability/saml-dr-runtime-settings';
 import type { Context } from 'hono';
 import {
   consentPresentationKey,
   consentStepKey,
-  destinationPresentationKey,
 } from '@authrim/ar-lib-core/utils/consent-presentation-key';
 import {
   consumeAuthorizationChallengeContinuation,
@@ -13,16 +14,25 @@ import {
   reauthProofFromRecord,
 } from './direct-auth';
 import { checkSAMLChallengeForFlow } from './saml-authorization-challenge';
+import { flowCompletionRedirect } from './registration-policy-gate';
 import {
   getTenantSettingsDocument,
+  resolvePostLoginRedirectUrl,
   readSettingsFlag,
   FLOW_RUNTIME_CONTRACT_SCHEMA_VERSION,
   FLOW_RUNTIME_INTERACTION_TTL_SECONDS,
   createAuthContextFromHono,
+  hashSAMLLoginNonce,
+  isSAMLLoginNonce,
   createAccountAuthContextFromHono,
   resolveAccountDataContextFromHono,
   createPIIContextFromHono,
   evaluateFlowConditionRows,
+  conditionUserAttributeKeys,
+  conditionsReadSignedInUser,
+  runtimeConditionExpressions,
+  stepConditionExpressions,
+  flowConditionAttributeReader,
   generateId,
   getChallengeStoreByChallengeId,
   getFeatureFlag,
@@ -30,24 +40,27 @@ import {
   getSessionStoreBySessionId,
   getTenantIdFromContext,
   hashIpAddress,
-  isOidcFieldApplicableToScopes,
-  canReleaseClaim,
+  processConsentItemDecisions,
+  readFlowConsentStatements,
+  readStatementConsentDefinition,
+  readStatementConsentRecord,
+  resolveStatementRequirements,
+  statementConsentSatisfied,
+  type FlowConsentStatement,
   parseClaimsRequest,
   OIDC_STANDARD_CLAIM_SCOPE,
-  type OIDCClaimsClientPolicy,
   isShardedSessionId,
-  loadDestinationProfileConsentDescriptor,
-  resolveOidcFieldRequiredScopes,
-  resolveDestinationProfileConsentVersion,
-  resolveRuntimeIdentityMappingBinding,
-  resolveOidcIdentityMappingBinding,
-  toOidcIdentityMappingRuntimeError,
-  requireDedicatedAdminDatabaseAdapter,
   CanonicalRuntimeUserStore,
+  ensureDatabaseAdapter,
+  persistCustomClaimWrite,
+  resolveCustomClaimRuntimeSourcesFromHono,
+  validateCustomClaimWrite,
   resolveAccountCoreDataContext,
-  resolveSubjectOrganizations,
-  resolveSubjectRoles,
+  resolveSubjectRolesAndGroups,
+  roleAssignmentHolds,
   type DatabaseAdapter,
+  type PreparedStatement,
+  type ExecuteResult,
   type Env,
   type TenantRBACDatabases,
   type Challenge,
@@ -61,11 +74,48 @@ import {
   type FlowRuntimeErrorAction,
   type FlowRuntimeErrorCategory,
   type FlowRuntimeStep,
-  type DestinationProfileConsentDescriptor,
-  type DestinationFieldReleasePolicies,
   type Session,
+  type FlowScreenSubmittedEventData,
+  FLOW_EVENTS,
+  contextWithoutScreenAnswers,
+  expireFlowInteractions,
+  screenAnswerEntriesOf,
+  screenAnswersOf,
+  publishEvent,
   isSAMLAuthorizationChallenge,
+  flowProfileRefsOfRuntime,
+  layerTenantSettingsDocument,
 } from '@authrim/ar-lib-core';
+import { resolveRuntimeScreenRow } from '@authrim/ar-lib-core/services/runtime-screen-resolution';
+import { applyRuntimeScreenOptions, runtimeAttributeKey } from './runtime-screen-options';
+import { screenRoutingHandle } from './runtime-screen-exits';
+import { narrowHandlesByProfile, readAuthenticationProfile } from './authentication-profile';
+import {
+  BACK_LOOKBACK,
+  backTargets,
+  type BackStep,
+  type BackTarget,
+  type BackVisit,
+} from './runtime-back-navigation';
+import {
+  hasSignInMethodPart,
+  readRuntimeScreenAnswers,
+  splitOffProfileAnswers,
+  splitProfileAnswers,
+  type OffProfileScreenAnswers,
+  type RuntimeScreenAnswer,
+  type RuntimeScreenAnswerProblem,
+  type ScreenAnswerValue,
+} from './runtime-screen-answers';
+import {
+  cancelAppKind,
+  useUpOidcRequest,
+  oidcCancelAnswer,
+  peekOidcRequest,
+  runtimeCancelAvailable,
+  samlCancelGrant,
+  type CancelTarget,
+} from './login-runtime-cancel';
 
 type AuthContext = Context<{ Bindings: Env }>;
 type FlowRuntimeEnv = Env & {
@@ -85,9 +135,15 @@ interface StartRequest {
   requested_locale?: string;
   authorization_challenge_id?: string;
   saml_request_id?: string;
+  /**
+   * The nonce the IdP put on the login URL for this SAML request. Only its hash is kept; a SAML
+   * cancel is offered only to an interaction started with one.
+   */
+  saml_login_nonce?: string;
   saml_sp_entity_id?: string;
   return_to?: string;
   resume_interaction_id?: string;
+  resume_authentication?: unknown;
   contract_hash?: string;
   signature?: string;
 }
@@ -99,6 +155,13 @@ interface SubmitRequest {
   contract_hash?: string;
   signature?: string;
   input?: unknown;
+  /** Going back (`/back`): the key of the screen to go back to. */
+  target_screen?: string;
+  /**
+   * The visit of the step the request was made on (`current_visit_id`), when the client knows it:
+   * a request made on an earlier visit of the same step (before going back and on) is refused.
+   */
+  visit_id?: string;
 }
 
 interface EmailVerificationChallengeRequest {
@@ -107,7 +170,12 @@ interface EmailVerificationChallengeRequest {
   signature?: string;
 }
 
-interface FlowAssignmentRow {
+interface LoginUiFlowAvailability {
+  login_ui_login_available?: boolean | number;
+  login_ui_registration_available?: boolean | number;
+}
+
+interface FlowAssignmentRow extends LoginUiFlowAvailability {
   flow_id: string;
   target_type: FlowAssignmentTargetType;
   target_id: string | null;
@@ -124,7 +192,7 @@ interface FlowVersionRow {
   published_at: number;
 }
 
-interface FlowInteractionRow {
+interface FlowInteractionRow extends LoginUiFlowAvailability {
   id: string;
   flow_id: string;
   flow_version_id: string;
@@ -165,6 +233,8 @@ interface FlowRequestContext {
   saml_sp_id: string | null;
   authorization_challenge_id: string | null;
   saml_request_id: string | null;
+  /** SHA-256 (hex) of the login nonce the interaction was started with; never the nonce. */
+  saml_login_nonce_hash?: string | null;
   saml_sp_entity_id: string | null;
   return_to: string | null;
   requested_scope: string[];
@@ -211,6 +281,13 @@ interface RuntimeConsentPolicyItem extends FlowRuntimeJsonObject {
   attribute_value_display: 'names' | 'masked_values' | 'full_values' | null;
   checkbox_mode: 'none' | 'required' | 'optional';
   checkbox_default_checked: boolean;
+  /**
+   * The Flow step's override of how its text is drawn (null: as the screen's consent widget
+   * says). Presentation only: what is asked and recorded does not depend on it.
+   */
+  text_display: 'inline' | 'modal' | null;
+  /** The step's override of the scroll requirement (null: as the widget says); kept by the UI. */
+  require_scroll: boolean | null;
   binding_type: string | null;
   binding_value: string | null;
   evidence_profile: string | null;
@@ -234,34 +311,6 @@ interface RuntimeConsentPolicyContent extends FlowRuntimeJsonObject {
   items: RuntimeConsentPolicyItem[];
 }
 
-interface RuntimeDestinationFieldConsentContent extends FlowRuntimeJsonObject {
-  profile_id: string;
-  profile_version_id: string;
-  consent_version: string;
-  destination_type: 'oidc' | 'saml';
-  consent_mode: 'once' | 'every_time' | 'until_attributes_change' | null;
-  fields: Array<{
-    key: string;
-    label: string;
-    required: boolean;
-    nullable: boolean;
-    classification: string;
-    surfaces: string[];
-    required_scopes: string[];
-  }>;
-}
-
-interface RuntimeScreenRow {
-  id: string;
-  screen_key: string;
-  display_name: string;
-  description: string | null;
-  screen_kind: string;
-  fields_json: string | null;
-  localizations_json: string | null;
-  settings_json: string | null;
-}
-
 interface RuntimeScreenFieldLocalization {
   label?: string;
   text?: string;
@@ -274,35 +323,6 @@ interface RuntimeScreenLocalization {
   description?: string;
   fields?: Record<string, RuntimeScreenFieldLocalization>;
 }
-
-const DEFAULT_RUNTIME_SCREEN_KEYS = new Set([
-  'login',
-  'registration',
-  'profile_completion',
-  'code_input',
-  'consent',
-]);
-
-type RuntimeConsentRecordBindingType =
-  | 'subject'
-  | 'identity_schema'
-  | 'destination_field_mapping_set'
-  | 'user_decision';
-
-type RuntimeConsentRecordKind =
-  | 'terms'
-  | 'privacy'
-  | 'attribute_release'
-  | 'scope_claim_release'
-  | 'form_confirmation'
-  | 'custom';
-
-type RuntimeConsentRecordResourceType =
-  | 'userinfo'
-  | 'id_token'
-  | 'saml_attributes'
-  | 'document'
-  | 'custom';
 
 type RuntimeConsentRecordDecision = 'accepted' | 'rejected' | 'once' | 'always' | 'selected';
 
@@ -363,8 +383,243 @@ export function clearLoginRuntimeFlowVersionCacheForTests(): void {
   loginRuntimeFeatureFlagCache.clear();
 }
 
+/**
+ * Runs the statements the callback writes as one batch: all of them or none (a D1 batch is
+ * atomic, where a callback transaction runs and commits each statement on its own), in one round
+ * trip.
+ */
+async function writeAtomically(
+  db: DatabaseAdapter,
+  build: (write: (sql: string, params: unknown[]) => void) => void
+): Promise<ExecuteResult[]> {
+  const statements: PreparedStatement[] = [];
+  build((sql, params) => {
+    statements.push({ sql, params });
+  });
+  return db.batch(statements);
+}
+
+/**
+ * How long a submit holds its interaction (claimRuntimeSubmit) at most, in seconds: a submit that
+ * neither saves its step nor lets go of it (a request cut off) keeps the step from being submitted
+ * again only until then.
+ */
+const FLOW_SUBMIT_CLAIM_TTL_SECONDS = 60;
+/**
+ * How long after its claim a submit may still start recording anything (consent, profile answers,
+ * a response record, the authorization continuation, the step), in milliseconds. Past it the
+ * submit stops (step_conflict) and records nothing more; what it started before has the rest of
+ * the claim (50 seconds) to finish, so it does not overlap a submit that takes the step after the
+ * claim lapsed. This is a bound in time, not a fence the other stores check: a write started in
+ * the window and held up past the claim's expiry could still land after such a submit. The
+ * interaction itself (its step, its context) is only ever written under the claim.
+ */
+const FLOW_SUBMIT_CLAIM_ACT_WINDOW_MS = 10_000;
+
+/** A runtime submit's hold on its interaction (see claimRuntimeSubmit). */
+interface RuntimeSubmitClaim {
+  id: string;
+  /** Set once the step is saved under the claim; otherwise the claim is let go of. */
+  saved: boolean;
+  /** Until when (Date.now()) the submit may still start recording. */
+  actBeforeMs: number;
+}
+
+/** Whether a submit's claim is too old for it to start recording anything more. */
+function runtimeSubmitClaimLapsed(claim: RuntimeSubmitClaim): boolean {
+  return Date.now() >= claim.actBeforeMs;
+}
+
+/** `IS` for a comparison that holds for two nulls, in the database's dialect. */
+function nullSafeEquals(db: DatabaseAdapter): string {
+  const type = db.getType();
+  return type === 'postgres' || type === 'aurora-dsql' ? 'IS NOT DISTINCT FROM' : 'IS';
+}
+
+/** A write refused because a concurrent one changed the same row (PostgreSQL, Aurora DSQL). */
+function isSerializationConflict(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    'code' in error &&
+    (error as { code?: unknown }).code === '40001'
+  );
+}
+
+/**
+ * The submit of a step holds its interaction before anything is recorded: one conditional UPDATE,
+ * which only one of two submits of the same step (two tabs, a retried request) can make while the
+ * other's claim is held. The other is answered `step_conflict` and records nothing; its browser
+ * picks the interaction up again (where the winner left it). The claim is taken only over the
+ * interaction as the submit read it (step, context, contract), the interaction is written only
+ * under it, and a submit that does not save its step lets go of it.
+ */
+async function claimRuntimeSubmit(
+  db: DatabaseAdapter,
+  tenantId: string,
+  interaction: FlowInteractionRow,
+  claimId: string,
+  now: number
+): Promise<'claimed' | 'conflict' | 'not_active'> {
+  let claimed: ExecuteResult;
+  try {
+    claimed = await db.execute(
+      `UPDATE flow_interactions
+          SET submit_claim_id = ?, submit_claim_expires_at = ?
+        WHERE tenant_id = ? AND id = ? AND state IN ('created', 'active')
+          AND current_step_id = ?
+          AND context_json ${nullSafeEquals(db)} ? AND contract_hash = ? AND signature = ?
+          AND (submit_claim_expires_at IS NULL OR submit_claim_expires_at <= ?)`,
+      [
+        claimId,
+        now + FLOW_SUBMIT_CLAIM_TTL_SECONDS,
+        tenantId,
+        interaction.id,
+        interaction.current_step_id,
+        // As it was read and verified: a resume that wrote since (a new contract, the context
+        // it shows) is not written over with what this submit read before it.
+        interaction.context_json,
+        interaction.contract_hash,
+        interaction.signature,
+        now,
+      ]
+    );
+  } catch (error) {
+    // Aurora DSQL refuses the second of two concurrent claims at its commit.
+    if (isSerializationConflict(error)) return 'conflict';
+    throw error;
+  }
+  if ((claimed.rowsAffected ?? 0) > 0) return 'claimed';
+  const current = await db.queryOne<{ state: string }>(
+    'SELECT state FROM flow_interactions WHERE tenant_id = ? AND id = ?',
+    [tenantId, interaction.id]
+  );
+  return current && (current.state === 'created' || current.state === 'active')
+    ? 'conflict'
+    : 'not_active';
+}
+
+/** Lets go of a claim whose submit did not save its step (a refusal, a failure). */
+async function releaseRuntimeSubmitClaim(
+  c: AuthContext,
+  db: DatabaseAdapter,
+  tenantId: string,
+  interactionId: string,
+  claimId: string
+): Promise<void> {
+  try {
+    await db.execute(
+      `UPDATE flow_interactions SET submit_claim_id = NULL, submit_claim_expires_at = NULL
+        WHERE tenant_id = ? AND id = ? AND submit_claim_id = ?`,
+      [tenantId, interactionId, claimId]
+    );
+  } catch (error) {
+    // The claim lapses at its expiry: the answer already decided is not replaced by this failure.
+    getLogger(c)
+      .module('LOGIN-RUNTIME-FLOW')
+      .warn('Failed to release the Flow submit claim', {
+        action: 'flow_submit_claim_release',
+        interaction_id: interactionId,
+        error: error instanceof Error ? error.name : 'unknown',
+      });
+  }
+}
+
+function stepConflictError(c: AuthContext, interactionId: string) {
+  return runtimeError(
+    c,
+    409,
+    'step_conflict',
+    'This step was submitted at the same time from elsewhere; load the interaction again',
+    'AR_FLOW_STEP_CONFLICT',
+    'recoverable',
+    'retry_step',
+    interactionId
+  );
+}
+
 function nowSeconds(): number {
   return Math.floor(Date.now() / 1000);
+}
+
+function cancelRetryable(c: AuthContext) {
+  return c.json(
+    {
+      error: 'temporarily_unavailable',
+      error_description: 'The authorization request could not be closed; send the cancel again',
+    },
+    503
+  );
+}
+
+/** The context key a cancel keeps the app's answer under (so a repeat answers the same). */
+const CANCEL_ANSWER_CONTEXT_KEY = 'login_cancel_answer';
+/** Set once this cancel has used the authorization request up (a repeat then answers directly). */
+const CANCEL_CLOSED_CONTEXT_KEY = 'login_cancel_challenge_closed';
+
+/**
+ * Uses up the authorization request of an ended cancel and, once it has, records that with the
+ * interaction (compare-and-set on the context read). A record that cannot be written is only
+ * logged: the request is used up, and the answer is still given.
+ */
+async function closeCancelledChallenge(
+  c: AuthContext,
+  db: DatabaseAdapter,
+  tenantId: string,
+  interactionId: string,
+  contextJson: string | null,
+  types: readonly ('login' | 'reauth')[]
+): Promise<'closed' | 'elsewhere' | 'unavailable'> {
+  const challengeId = readOptionalString(
+    parseJsonObject(contextJson).authorization_challenge_id,
+    128
+  );
+  if (!challengeId) return 'unavailable';
+  const closed = await useUpOidcRequest(
+    c.env,
+    tenantId,
+    challengeId,
+    types,
+    `cancel:${interactionId}`
+  );
+  if (closed !== 'closed') return closed;
+  try {
+    await db.execute(
+      `UPDATE flow_interactions SET context_json = ?, updated_at = ?
+        WHERE tenant_id = ? AND id = ? AND state = 'failed' AND context_json = ?`,
+      [
+        JSON.stringify({ ...parseJsonObject(contextJson), [CANCEL_CLOSED_CONTEXT_KEY]: true }),
+        nowSeconds(),
+        tenantId,
+        interactionId,
+        contextJson,
+      ]
+    );
+  } catch {
+    getLogger(c)
+      .module('LOGIN-RUNTIME-FLOW')
+      .warn('Could not record that a cancel used up its authorization request', {
+        action: 'flow_cancel_closed',
+        interaction_id: interactionId,
+      });
+  }
+  return 'closed';
+}
+
+function cancelTargetOf(ctx: FlowRequestContext): CancelTarget {
+  return {
+    samlLoginNonceHash: ctx.saml_login_nonce_hash ?? null,
+    protocol: ctx.protocol,
+    authorizationChallengeId: ctx.authorization_challenge_id,
+    samlRequestId: ctx.saml_request_id,
+    clientId: ctx.client_id,
+    samlSpId: ctx.saml_sp_id,
+  };
+}
+
+/** Whether `POST .../cancel` would accept the interaction (told to the UI as `cancel_available`). */
+function cancelAvailableOf(runtime: unknown, state: string, ctx: FlowRequestContext): boolean {
+  return runtimeCancelAvailable({ runtime, state, target: cancelTargetOf(ctx) });
 }
 
 function readString(value: unknown, maxLength = 256): string | null {
@@ -441,25 +696,6 @@ function parseJsonObjectArray(value: string | null): FlowRuntimeJsonObject[] {
   }
 }
 
-/**
- * A string array read back from a stored record (scopes, field keys), whole: it was accepted when
- * it was written, so nothing is cut off. Absent is an empty list; anything that is not a list of
- * strings is null, which the caller treats as not covering anything (the consent is asked again).
- */
-function parseStoredStringArray(value: unknown): string[] | null {
-  if (value === undefined || value === null || value === '') return [];
-  let parsed: unknown = value;
-  if (typeof value === 'string') {
-    try {
-      parsed = JSON.parse(value) as unknown;
-    } catch {
-      return null;
-    }
-  }
-  if (!Array.isArray(parsed)) return null;
-  return parsed.every((item): item is string => typeof item === 'string') ? parsed : null;
-}
-
 function parseRuntimeJsonObject(value: string | null): FlowRuntimeJsonObject {
   return parseJsonObject(value) as FlowRuntimeJsonObject;
 }
@@ -483,7 +719,7 @@ function selectRuntimeScreenLocalization(
   ];
   for (const candidate of candidates) {
     if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) {
-      return candidate as RuntimeScreenLocalization;
+      return candidate;
     }
   }
   return null;
@@ -569,10 +805,15 @@ function normalizeRegistrationFieldKey(field: string): string {
     : normalized;
 }
 
+/** The input parts that answer an attribute of the profile. */
+const PROFILE_INPUT_BLOCK_TYPES = new Set(['identity_field', 'select', 'radio', 'checkbox']);
+
 function registrationIdentityFieldKey(field: FlowRuntimeJsonObject): string | null {
   const fieldName = readString(field.field, 200);
   const blockType = readString(field.block_type, 80) ?? 'identity_field';
-  if (blockType !== 'identity_field' || !fieldName) return null;
+  if (!PROFILE_INPUT_BLOCK_TYPES.has(blockType) || !fieldName) return null;
+  // An answer not stored to the profile is not an attribute, whatever its key.
+  if (field.store_to_profile === false) return null;
   return normalizeRegistrationFieldKey(fieldName);
 }
 
@@ -844,28 +1085,36 @@ function resolveTarget(body: StartRequest): ResolvedTarget | null {
   const explicitTargetType = body.target_type;
   const explicitTargetId = readString(body.target_id, 200);
 
+  // The app a Flow is chosen for is the app the interaction is recorded and checked for: a target
+  // that names one app (or the tenant) while the request names another is refused, or the Flow of
+  // one would run for another's authorization request (sign-in-flow-binding).
   if (explicitTargetType) {
     if (explicitTargetType === 'tenant') {
-      return { targetType: 'tenant', targetId: null, clientId, samlSpId };
+      if (clientId || samlSpId) return null;
+      return { targetType: 'tenant', targetId: null, clientId: null, samlSpId: null };
     }
     if (explicitTargetType === 'oidc_client' && explicitTargetId) {
+      if (samlSpId || (clientId && clientId !== explicitTargetId)) return null;
       return {
         targetType: 'oidc_client',
         targetId: explicitTargetId,
-        clientId: clientId ?? explicitTargetId,
-        samlSpId,
+        clientId: explicitTargetId,
+        samlSpId: null,
       };
     }
     if (explicitTargetType === 'saml_sp' && explicitTargetId) {
+      if (clientId || (samlSpId && samlSpId !== explicitTargetId)) return null;
       return {
         targetType: 'saml_sp',
         targetId: explicitTargetId,
-        clientId,
-        samlSpId: samlSpId ?? explicitTargetId,
+        clientId: null,
+        samlSpId: explicitTargetId,
       };
     }
     return null;
   }
+  // Both an OIDC client and a SAML SP: which app it is for cannot be told.
+  if (clientId && samlSpId) return null;
 
   if (clientId) {
     return { targetType: 'oidc_client', targetId: clientId, clientId, samlSpId };
@@ -876,6 +1125,25 @@ function resolveTarget(body: StartRequest): ResolvedTarget | null {
   return { targetType: 'tenant', targetId: null, clientId, samlSpId };
 }
 
+/** Read switch-link availability with the assignment/interaction, without extra round trips. */
+function loginUiAvailabilitySql(tenantColumn: string, samlSpColumn = 'NULL'): string {
+  return (['login', 'registration'] as const)
+    .map(
+      (kind) => `EXISTS (
+    SELECT 1 FROM flow_assignments available
+    JOIN flows available_flow ON available_flow.id=available.flow_id AND available_flow.tenant_id=available.tenant_id
+    JOIN flow_versions available_version ON available_version.id=available_flow.published_version_id
+      AND available_version.flow_id=available_flow.id AND available_version.tenant_id=available_flow.tenant_id
+    WHERE available.tenant_id=${tenantColumn} AND available.flow_kind='${kind}'
+      AND available.enabled=TRUE AND available_flow.kind=available.flow_kind
+      AND available_flow.is_active=TRUE AND available_flow.status='published' AND available_flow.deleted_at IS NULL
+      AND ((available.target_type='tenant' AND available.target_id IS NULL)
+        OR (available.target_type='saml_sp' AND available.target_id=${samlSpColumn}))
+  ) AS login_ui_${kind}_available`
+    )
+    .join(', ');
+}
+
 async function resolveAssignment(
   db: DatabaseAdapter,
   tenantId: string,
@@ -884,7 +1152,8 @@ async function resolveAssignment(
 ): Promise<FlowAssignmentRow | null> {
   if (target.targetType !== 'tenant' && target.targetId) {
     const specific = await db.queryOne<FlowAssignmentRow>(
-      `SELECT a.flow_id, a.target_type, a.target_id, a.flow_kind, f.published_version_id
+      `SELECT a.flow_id, a.target_type, a.target_id, a.flow_kind, f.published_version_id,
+              ${loginUiAvailabilitySql('a.tenant_id', target.targetType === 'saml_sp' ? 'a.target_id' : 'NULL')}
        FROM flow_assignments a
        JOIN flows f ON f.id = a.flow_id AND f.tenant_id = a.tenant_id
        WHERE a.tenant_id = ?
@@ -892,15 +1161,20 @@ async function resolveAssignment(
          AND a.target_id = ?
          AND a.flow_kind = ?
          AND a.enabled = TRUE
-         AND f.status = 'published'
+         AND f.kind = a.flow_kind
+       AND f.is_active = TRUE
+       AND f.status = 'published'
          AND f.deleted_at IS NULL`,
       [tenantId, target.targetType, target.targetId, flowKind]
     );
     if (specific) return specific;
+    // RP login and registration both require an explicit assignment for the requested kind.
+    if (target.targetType === 'oidc_client') return null;
   }
 
   return db.queryOne<FlowAssignmentRow>(
-    `SELECT a.flow_id, a.target_type, a.target_id, a.flow_kind, f.published_version_id
+    `SELECT a.flow_id, a.target_type, a.target_id, a.flow_kind, f.published_version_id,
+            ${loginUiAvailabilitySql('a.tenant_id', target.samlSpId ? '?' : 'NULL')}
      FROM flow_assignments a
      JOIN flows f ON f.id = a.flow_id AND f.tenant_id = a.tenant_id
      WHERE a.tenant_id = ?
@@ -908,9 +1182,11 @@ async function resolveAssignment(
        AND a.target_id IS NULL
        AND a.flow_kind = ?
        AND a.enabled = TRUE
+       AND f.kind = a.flow_kind
+       AND f.is_active = TRUE
        AND f.status = 'published'
        AND f.deleted_at IS NULL`,
-    [tenantId, flowKind]
+    [...(target.samlSpId ? [target.samlSpId, target.samlSpId] : []), tenantId, flowKind]
   );
 }
 
@@ -987,6 +1263,30 @@ function normalizeRuntime(
     flow_kind: assignment.flow_kind,
     flow_id: assignment.flow_id,
     flow_version_id: version.id,
+    ui: {
+      ...runtime.ui,
+      steps: runtime.ui.steps.map((step) =>
+        (assignment.flow_kind !== 'login' && assignment.flow_kind !== 'registration') ||
+        assignment.target_type === 'oidc_client' ||
+        (assignment.login_ui_login_available === undefined &&
+          assignment.login_ui_registration_available === undefined)
+          ? step
+          : {
+              ...step,
+              content: {
+                ...step.content,
+                login_ui_flows: {
+                  login:
+                    assignment.login_ui_login_available === true ||
+                    assignment.login_ui_login_available === 1,
+                  registration:
+                    assignment.login_ui_registration_available === true ||
+                    assignment.login_ui_registration_available === 1,
+                },
+              },
+            }
+      ),
+    },
     protocol_context: requestContext
       ? {
           protocol: requestContext.protocol,
@@ -1004,18 +1304,18 @@ function normalizeRuntime(
             requestContext.client_id ||
             requestContext.authorization_challenge_id ||
             requestContext.requested_scope.length > 0
-              ? ({
+              ? {
                   client_id: requestContext.client_id,
                   authorization_challenge_id: requestContext.authorization_challenge_id,
                   requested_scope: requestContext.requested_scope,
-                } as FlowRuntimeJsonObject)
+                }
               : null,
           saml: requestContext.saml_sp_id
-            ? ({
+            ? {
                 saml_sp_id: requestContext.saml_sp_id,
                 saml_request_id: requestContext.saml_request_id,
                 saml_sp_entity_id: requestContext.saml_sp_entity_id,
-              } as FlowRuntimeJsonObject)
+              }
             : null,
         }
       : runtime.protocol_context,
@@ -1035,6 +1335,8 @@ function getPreparedRuntimeContractCacheKey(
     assignment.flow_kind,
     assignment.target_type,
     assignment.target_id,
+    assignment.login_ui_login_available,
+    assignment.login_ui_registration_available,
     requestContext.protocol,
     requestContext.target_type,
     requestContext.target_id,
@@ -1117,90 +1419,6 @@ function parseJsonRecord(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : {};
-}
-
-function readLocalizedRuntimeString(
-  value: unknown,
-  language: string,
-  defaultLanguage = 'en'
-): string {
-  if (typeof value === 'string') return value;
-  const record = parseJsonRecord(value);
-  const preferred = record[language] ?? record[defaultLanguage] ?? record.en;
-  return typeof preferred === 'string' ? preferred : '';
-}
-
-function normalizeRuntimeConsentContentMode(
-  value: unknown,
-  category: string,
-  checkboxMode: string
-): RuntimeConsentPolicyItem['content_mode'] {
-  if (value === 'display_only' || value === 'checkbox' || value === 'radio') return value;
-  if (category === 'saml_attribute_release_confirmation') return 'radio';
-  return checkboxMode === 'required' || checkboxMode === 'optional' ? 'checkbox' : 'display_only';
-}
-
-function normalizeRuntimeAttributeValueDisplay(
-  value: unknown,
-  category: string
-): RuntimeConsentPolicyItem['attribute_value_display'] {
-  if (value === 'names' || value === 'masked_values' || value === 'full_values') return value;
-  return category === 'saml_attribute_release_confirmation' ? 'masked_values' : null;
-}
-
-function defaultRuntimeConsentOptions(
-  category: string,
-  language: string
-): RuntimeConsentPolicyOption[] {
-  if (category !== 'saml_attribute_release_confirmation') return [];
-  const ja = language === 'ja';
-  return [
-    {
-      id: 'option-1',
-      value: 'once',
-      label: ja ? '今回のみ同意' : 'Allow this time only',
-      description: ja
-        ? '今回のログインに限って属性送信を許可します。'
-        : 'Allow this attribute release only for the current sign-in.',
-    },
-    {
-      id: 'option-2',
-      value: 'always',
-      label: ja ? '今後も同意' : 'Always allow for this service',
-      description: ja
-        ? 'このサービスへの今後のログインでも、この選択を利用します。'
-        : 'Remember this choice for future sign-ins to this service.',
-    },
-  ];
-}
-
-function normalizeRuntimeConsentOptions(
-  value: unknown,
-  category: string,
-  language: string,
-  defaultLanguage: string
-): RuntimeConsentPolicyOption[] {
-  if (!Array.isArray(value)) return defaultRuntimeConsentOptions(category, language);
-  const options = value
-    .map((raw, index) => {
-      const record = parseJsonRecord(raw);
-      const selectedValue = readString(record.value, 128) ?? `option-${index + 1}`;
-      const label =
-        readLocalizedRuntimeString(record.labels, language, defaultLanguage) ||
-        readLocalizedRuntimeString(record.label, language, defaultLanguage) ||
-        selectedValue;
-      const description =
-        readLocalizedRuntimeString(record.descriptions, language, defaultLanguage) ||
-        readLocalizedRuntimeString(record.description, language, defaultLanguage);
-      return {
-        id: readString(record.id, 128) ?? `option-${index + 1}`,
-        value: selectedValue,
-        label,
-        description,
-      };
-    })
-    .filter((option) => option.value);
-  return options.length > 0 ? options : defaultRuntimeConsentOptions(category, language);
 }
 
 function readBooleanSetting(
@@ -1406,11 +1624,19 @@ async function resolveRuntimeAuthenticationHandles(
   c: AuthContext,
   tenantId: string,
   flowKind: FlowKind,
-  component: string
+  component: string,
+  /** The step's authentication method profile (`default`: the tenant's methods as they are). */
+  profileRef: string | null = null
 ): Promise<string[]> {
   const env = c.env;
   const rawSettings = await env.SETTINGS?.get(`settings:tenant:${tenantId}:authentication-methods`);
-  const settings = parseJsonRecord(rawSettings);
+  // The platform's Default methods under the tenant's (default-profile-layer.ts). Unreadable, it
+  // is thrown (the step fails) rather than offering methods the platform may have turned off.
+  const settings = await layerTenantSettingsDocument(
+    env,
+    'authentication-methods',
+    parseJsonRecord(rawSettings)
+  );
   const usage =
     component === 'registration_method_selector' || flowKind === 'registration'
       ? 'signup'
@@ -1483,55 +1709,13 @@ async function resolveRuntimeAuthenticationHandles(
     handles.push(...(await fetchRuntimeExternalProviderHandles(c, tenantId, usage, usageById)));
   }
 
-  return [...new Set(handles)];
+  // The tenant's methods, narrowed by the step's profile (authentication-profile.ts).
+  const profile = await readAuthenticationProfile(env, tenantId, profileRef);
+  return narrowHandlesByProfile([...new Set(handles)], profile, usage);
 }
 
 function requestedLanguage(requestContext: FlowRequestContext): string {
   return requestContext.locale || 'en';
-}
-
-function consentBindingMatchesRequestContext(
-  bindingType: string | null,
-  bindingValue: string | null,
-  requestContext: FlowRequestContext
-): boolean {
-  if (!bindingType || !bindingValue) return true;
-  const values = bindingValue
-    .split(/[\s,]+/)
-    .map((item) => item.trim())
-    .filter(Boolean);
-  if (values.length === 0) return true;
-  const valueSet = new Set(values);
-  if (bindingType === 'scope') {
-    return requestContext.requested_scope.some((scope) => valueSet.has(scope));
-  }
-  if (bindingType === 'subject') return true;
-  if (bindingType === 'destination_field_set') return true;
-  return true;
-}
-
-async function getConsentVersionForPolicyItem(
-  db: DatabaseAdapter,
-  tenantId: string,
-  statementId: string,
-  versionMode: string,
-  versionId: string | null
-): Promise<{ id: string; version: string } | null> {
-  if (versionMode === 'fixed' && versionId) {
-    return db.queryOne<{ id: string; version: string }>(
-      `SELECT id, version
-         FROM consent_statement_versions
-        WHERE tenant_id = ? AND statement_id = ? AND id = ? AND status = 'active'`,
-      [tenantId, statementId, versionId]
-    );
-  }
-  return db.queryOne<{ id: string; version: string }>(
-    `SELECT id, version
-       FROM consent_statement_versions
-      WHERE tenant_id = ? AND statement_id = ? AND is_current = 1 AND status = 'active'
-      LIMIT 1`,
-    [tenantId, statementId]
-  );
 }
 
 async function getConsentLocalizationForRuntime(
@@ -1569,118 +1753,57 @@ async function getConsentLocalizationForRuntime(
   );
 }
 
-async function resolveRuntimeConsentPolicyContent(
+/**
+ * What a step asks for (its `statements`): each active statement with a current version, in the
+ * order listed, in the request's language. The current version is always the one asked.
+ */
+async function resolveRuntimeConsentStatementsContent(
   db: DatabaseAdapter,
   tenantId: string,
-  policyId: string,
+  stepId: string,
+  statements: readonly FlowConsentStatement[],
   requestContext: FlowRequestContext
-): Promise<RuntimeConsentPolicyContent | null> {
-  const policy = await db.queryOne<{
-    id: string;
-    display_name: string;
-    description: string | null;
-    is_active: number;
-  }>(
-    `SELECT id, display_name, description, is_active
-       FROM consent_policies
-      WHERE tenant_id = ? AND id = ?`,
-    [tenantId, policyId]
-  );
-  if (!policy || policy.is_active !== 1) return null;
-
-  const itemRows = await db.query<{
-    statement_id: string;
-    requirement: string;
-    version_mode: string;
-    version_id: string | null;
-    checkbox_mode: string;
-    checkbox_default_checked: number;
-    binding_type: string | null;
-    binding_value: string | null;
-    evidence_profile: string | null;
-    language_fallback: string | null;
-    display_order: number;
-    slug: string;
-    category: string;
-    conditional_rules_json: string | null;
-  }>(
-    `SELECT i.statement_id, i.requirement, i.version_mode, i.version_id,
-            i.checkbox_mode, i.checkbox_default_checked, i.binding_type, i.binding_value,
-            i.evidence_profile, i.language_fallback, i.display_order,
-            s.slug, s.category, r.conditional_rules_json
-       FROM consent_policy_items i
-       JOIN consent_statements s ON s.id = i.statement_id AND s.tenant_id = i.tenant_id
-       LEFT JOIN tenant_consent_requirements r
-         ON r.statement_id = i.statement_id AND r.tenant_id = i.tenant_id
-      WHERE i.tenant_id = ? AND i.policy_id = ? AND s.is_active = 1
-      ORDER BY i.display_order ASC, i.created_at ASC`,
-    [tenantId, policyId]
-  );
+): Promise<RuntimeConsentPolicyContent> {
   const language = requestedLanguage(requestContext);
+  const requirements = await resolveStatementRequirements(db, tenantId, statements);
   const items: RuntimeConsentPolicyItem[] = [];
-
-  for (const row of itemRows) {
-    if (row.requirement === 'hidden') continue;
-    if (!consentBindingMatchesRequestContext(row.binding_type, row.binding_value, requestContext)) {
-      continue;
-    }
-    const version = await getConsentVersionForPolicyItem(
+  for (const requirement of requirements) {
+    const own = statements.find((entry) => entry.statement_id === requirement.statement_id);
+    const localization = await getConsentLocalizationForRuntime(
       db,
       tenantId,
-      row.statement_id,
-      row.version_mode,
-      row.version_id
-    );
-    if (!version) continue;
-    const localization = await getConsentLocalizationForRuntime(db, tenantId, version.id, language);
-    const statementRules = parseJsonRecord(row.conditional_rules_json);
-    const contentMode = normalizeRuntimeConsentContentMode(
-      statementRules.content_mode,
-      row.category,
-      row.checkbox_mode
+      requirement.current_version.id,
+      language
     );
     items.push({
-      statement_id: row.statement_id,
-      slug: row.slug,
-      category: row.category,
-      title: localization?.title || row.slug,
+      statement_id: requirement.statement_id,
+      slug: requirement.statement.slug,
+      category: requirement.statement.category,
+      title: localization?.title || requirement.statement.slug,
       description: localization?.description || '',
       document_url: localization?.document_url ?? null,
       inline_content: localization?.inline_content ?? null,
-      version: version.version,
-      version_id: version.id,
-      is_required: row.requirement === 'required',
-      content_mode: contentMode,
-      options:
-        contentMode === 'radio' || contentMode === 'checkbox'
-          ? normalizeRuntimeConsentOptions(
-              statementRules.content_options,
-              row.category,
-              language,
-              'en'
-            )
-          : [],
-      attribute_value_display: normalizeRuntimeAttributeValueDisplay(
-        statementRules.attribute_value_display,
-        row.category
-      ),
-      checkbox_mode:
-        row.checkbox_mode === 'required' || row.checkbox_mode === 'optional'
-          ? row.checkbox_mode
-          : 'none',
-      checkbox_default_checked: row.checkbox_default_checked === 1,
-      binding_type: row.binding_type,
-      binding_value: row.binding_value,
-      evidence_profile: row.evidence_profile,
-      language_fallback: row.language_fallback,
-      display_order: row.display_order,
+      version: requirement.current_version.version,
+      version_id: requirement.current_version.id,
+      is_required: requirement.is_required,
+      content_mode: 'checkbox',
+      options: [],
+      attribute_value_display: null,
+      checkbox_mode: requirement.is_required ? 'required' : 'optional',
+      checkbox_default_checked: false,
+      text_display: own?.display ?? null,
+      require_scroll: own?.require_scroll ?? null,
+      binding_type: null,
+      binding_value: null,
+      evidence_profile: null,
+      language_fallback: null,
+      display_order: requirement.display_order,
     });
   }
-
   return {
-    id: policy.id,
-    display_name: policy.display_name,
-    description: policy.description,
+    id: stepId,
+    display_name: '',
+    description: null,
     language,
     default_language: 'en',
     items,
@@ -1694,27 +1817,7 @@ async function resolveRuntimeScreenContent(
   component: string | undefined,
   requestContext: FlowRequestContext
 ): Promise<FlowRuntimeJsonObject | null> {
-  if (!screenRef) return null;
-  const queryScreen = (scopeTenantId: string, ref: string, systemOnly = false) =>
-    db.queryOne<RuntimeScreenRow>(
-      `SELECT id, screen_key, display_name, description, screen_kind, fields_json,
-            localizations_json, settings_json
-       FROM screens
-      WHERE tenant_id = ?
-        AND is_active = 1
-        ${systemOnly ? 'AND is_system = 1' : ''}
-        AND (id = ? OR screen_key = ?)
-      LIMIT 1`,
-      [scopeTenantId, ref, ref]
-    );
-  const fallbackScreenRef =
-    screenRef === 'basic_profile' ? defaultScreenKeyForRuntimeComponent(component) : screenRef;
-  const row =
-    (await queryScreen(tenantId, screenRef)) ??
-    (screenRef === 'basic_profile' ? await queryScreen(tenantId, fallbackScreenRef) : null) ??
-    (DEFAULT_RUNTIME_SCREEN_KEYS.has(fallbackScreenRef)
-      ? await queryScreen('default', fallbackScreenRef, true)
-      : null);
+  const row = await resolveRuntimeScreenRow(db, tenantId, screenRef, component);
   if (!row) return null;
   let fields = applyRuntimeScreenDefaultMetadata(
     row.screen_key,
@@ -1724,11 +1827,16 @@ async function resolveRuntimeScreenContent(
     fields = await applyRegistrationSchemaRequirements(db, tenantId, fields);
   }
   const localizations = parseRuntimeJsonObject(row.localizations_json);
-  const localized = applyRuntimeScreenLocalization(
-    fields,
+  const language = requestedLanguage(requestContext);
+  const localized = applyRuntimeScreenLocalization(fields, localizations, language, 'en');
+  // The choices of the select and radio parts: the Identity Schema's now, or the part's own.
+  const withOptions = await applyRuntimeScreenOptions(
+    db,
+    tenantId,
+    localized.fields,
     localizations,
-    requestedLanguage(requestContext),
-    'en'
+    language,
+    screenLocalizationKey
   );
   return {
     id: row.id,
@@ -1736,255 +1844,122 @@ async function resolveRuntimeScreenContent(
     display_name: localized.displayName ?? row.display_name,
     description: localized.description ?? row.description,
     screen_kind: row.screen_kind,
-    fields: localized.fields,
+    fields: withOptions,
     localizations,
     settings: parseRuntimeJsonObject(row.settings_json),
   };
 }
 
-async function resolveRuntimeDestinationFieldConsent(
+/** The step components that sign a person in or up on the built-in form when they name no screen. */
+const SIGN_IN_SELECTOR_COMPONENTS: ReadonlySet<string> = new Set([
+  'authentication_method_selector',
+  'registration_method_selector',
+]);
+
+/** How many of an interaction's latest step visits a sign-up looks back through. */
+const SIGN_UP_STEP_LOOKBACK = 20;
+/** The most visits of one second read at the edge of that look-back. */
+const SIGN_UP_SAME_SECOND_LIMIT = 200;
+
+/** The screen a sign-up started from a Flow is checked against (see resolveSignUpScreen). */
+export type SignUpFlowScreen =
+  | { kind: 'screen'; stepId: string; screen: FlowRuntimeJsonObject }
+  /** A sign-in step that shows the built-in form: the Identity Schema alone says what is asked. */
+  | { kind: 'built_in' }
+  | { kind: 'invalid'; reason: 'interaction_not_found' | 'not_a_sign_up_step' };
+
+/**
+ * The screen a sign-up told about the Flow interaction `interactionId` was entered on, as the
+ * server resolves it (never what the browser says the screen was). It is the screen of the
+ * interaction's current step when that step is one a person signs in or up on (its screen has a
+ * sign-in part, or it is a method selector showing the built-in form); otherwise that of the
+ * latest step visited that is one (a code resent from the code step after the choice: the
+ * registration's values are still those entered before it). An interaction that is not live, or
+ * has no such step, is no place to sign up from.
+ */
+export async function resolveSignUpScreen(
   c: AuthContext,
-  db: DatabaseAdapter,
   tenantId: string,
-  requestContext: FlowRequestContext
-): Promise<RuntimeDestinationFieldConsentContent | null> {
-  if (requestContext.protocol === 'direct') return null;
-  // An OIDC request reads the Admin database only when the Mapping Set it is bound to is one (a
-  // selection of none needs none), and fails then if it is not bound, as the release of claims
-  // does. The other protocols have nothing to look up without it.
-  if (!c.env.DB_ADMIN && requestContext.protocol !== 'oidc') return null;
-
-  const adminAdapter = c.env.DB_ADMIN
-    ? requireDedicatedAdminDatabaseAdapter(c.env, 'flow-destination-profile-consent')
-    : null;
-  const selector = await resolveRuntimeDestinationProfileSelector(
+  interactionId: string
+): Promise<SignUpFlowScreen> {
+  const db = createAuthContextFromHono(c, tenantId).coreAdapter;
+  const interaction = await db.queryOne<FlowInteractionRow>(
+    `SELECT id, flow_id, flow_version_id, user_id, client_id, saml_sp_id, state, current_node_id,
+            current_step_id, context_json, contract_hash, signature, expires_at
+       FROM flow_interactions
+      WHERE tenant_id = ? AND id = ?`,
+    [tenantId, interactionId]
+  );
+  if (
+    !interaction ||
+    (interaction.state !== 'created' && interaction.state !== 'active') ||
+    interaction.expires_at <= nowSeconds()
+  ) {
+    return { kind: 'invalid', reason: 'interaction_not_found' };
+  }
+  const version = await getFlowVersion(
     db,
-    adminAdapter,
-    c.env,
     tenantId,
-    requestContext
+    interaction.flow_id,
+    interaction.flow_version_id
   );
-  if (!selector) return null;
-  // A selector is only returned with an Admin database to read the profile from.
-  if (!adminAdapter) return null;
-  const descriptor = await loadDestinationProfileConsentDescriptor(
-    adminAdapter,
-    tenantId,
-    selector.profileId
-  );
-  if (!descriptor || descriptor.destinationType !== requestContext.protocol) return null;
+  const runtime = version ? parseRuntimeSnapshot(version.runtime_snapshot_json) : null;
+  if (!runtime) return { kind: 'invalid', reason: 'not_a_sign_up_step' };
 
-  const fields = applicableDestinationConsentFields(
-    descriptor,
-    requestContext,
-    selector.fieldPolicies,
-    selector.claimsPolicy
+  type Visit = { step_id: string; created_at: number; state_json: string | null };
+  let visits = await db.query<Visit>(
+    `SELECT step_id, created_at, state_json FROM flow_interaction_steps
+      WHERE tenant_id = ? AND interaction_id = ? AND state <> 'skipped'
+      ORDER BY created_at DESC, id DESC
+      LIMIT ${SIGN_UP_STEP_LOOKBACK}`,
+    [tenantId, interaction.id]
   );
-  if (fields.length === 0) return null;
-  return {
-    profile_id: descriptor.profileId,
-    profile_version_id: descriptor.profileVersionId,
-    consent_version: resolveDestinationProfileConsentVersion(
-      descriptor.profileVersionId,
-      selector.fieldPolicies
-    ),
-    destination_type: descriptor.destinationType,
-    consent_mode: selector.consentMode ?? null,
-    fields: fields.map((field) => ({
-      key: field.key,
-      label: field.label,
-      required: field.required,
-      nullable: field.nullable,
-      classification: field.classification,
-      surfaces: field.surfaces,
-      required_scopes:
-        descriptor.destinationType === 'oidc'
-          ? resolveOidcFieldRequiredScopes(field)
-          : field.requiredScopes,
-    })),
+  // The visits of the oldest second listed may go on past the limit: all of that second are read
+  // instead, so the order below never misses a later one of it.
+  if (visits.length === SIGN_UP_STEP_LOOKBACK) {
+    const boundary = visits[visits.length - 1].created_at;
+    const sameSecond = await db.query<Visit>(
+      `SELECT step_id, created_at, state_json FROM flow_interaction_steps
+        WHERE tenant_id = ? AND interaction_id = ? AND state <> 'skipped' AND created_at = ?
+        LIMIT ${SIGN_UP_SAME_SECOND_LIMIT + 1}`,
+      [tenantId, interaction.id, boundary]
+    );
+    // More than that in one second is no order to tell the step a sign-up started on by.
+    if (sameSecond.length > SIGN_UP_SAME_SECOND_LIMIT) {
+      return { kind: 'invalid', reason: 'not_a_sign_up_step' };
+    }
+    visits = [...visits.filter((visit) => visit.created_at !== boundary), ...sameSecond];
+  }
+  // Latest first: by when each visit was completed, to the millisecond where it was recorded
+  // (two steps can be passed within the second `created_at` counts), else by its second.
+  const visitedAt = (visit: { created_at: number; state_json: string | null }) => {
+    const ms = parseJsonObject(visit.state_json).completed_at_ms;
+    return typeof ms === 'number' && Number.isFinite(ms) ? ms : Number(visit.created_at) * 1000;
   };
-}
-
-async function resolveRuntimeDestinationProfileSelector(
-  db: DatabaseAdapter,
-  adminDb: DatabaseAdapter | null,
-  env: Env,
-  tenantId: string,
-  requestContext: FlowRequestContext
-): Promise<{
-  profileId: string;
-  fieldPolicies?: DestinationFieldReleasePolicies;
-  consentMode?: 'once' | 'every_time' | 'until_attributes_change';
-  /** The client's policy for claims requested through the claims parameter. */
-  claimsPolicy?: OIDCClaimsClientPolicy;
-} | null> {
-  if (requestContext.protocol === 'oidc' && requestContext.client_id) {
-    const row = await db.queryOne<{
-      identity_mapping: string | null;
-      attribute_release_consent: string | null;
-      allow_claims_without_scope?: number | boolean | null;
-      claims_parameter_policy?: string | null;
-    }>(
-      `SELECT identity_mapping, attribute_release_consent, allow_claims_without_scope,
-              claims_parameter_policy
-         FROM oauth_clients
-        WHERE tenant_id = ? AND client_id = ?`,
-      [tenantId, requestContext.client_id]
-    );
-    const claimsPolicy: OIDCClaimsClientPolicy = {
-      allow_claims_without_scope:
-        row?.allow_claims_without_scope === 1 || row?.allow_claims_without_scope === true,
-      claims_parameter_policy: parseJsonRecord(
-        row?.claims_parameter_policy
-      ) as OIDCClaimsClientPolicy['claims_parameter_policy'],
-    };
-    // The same selection and reading of the Mapping Set the ID token and UserInfo go through
-    // (applyOIDCIdentityMapping), so the fields the user is asked about are the fields the release
-    // is held to. An app's own choice, else the tenant's default, else the platform's, else none:
-    // an activation's scope never binds an app to a set. A choice that cannot be used fails.
-    let profileId: string | undefined;
-    try {
-      const resolution = await resolveOidcIdentityMappingBinding({
-        env,
-        tenantId,
-        clientId: requestContext.client_id,
-        clientSelector: row?.identity_mapping,
-      });
-      // Exactly one Destination Profile is checked by the reading of the set.
-      profileId = resolution.binding?.destinationProfileId;
-    } catch (error) {
-      throw toOidcIdentityMappingRuntimeError(error, { clientId: requestContext.client_id });
+  const visited = [...visits].sort((a, b) => visitedAt(b) - visitedAt(a));
+  const candidates: string[] = [];
+  for (const stepId of [interaction.current_step_id, ...visited.map((row) => row.step_id)]) {
+    if (stepId && !candidates.includes(stepId)) candidates.push(stepId);
+  }
+  const requestContext = getRequestContextFromInteraction(interaction);
+  for (const stepId of candidates) {
+    const step = runtime.ui.steps.find((candidate) => candidate.id === stepId);
+    if (!step) continue;
+    const screenRef = readString(parseJsonRecord(step.config).screen_ref, 200);
+    if (!screenRef) {
+      if (SIGN_IN_SELECTOR_COMPONENTS.has(step.component)) return { kind: 'built_in' };
+      continue;
     }
-    return profileId
-      ? {
-          profileId,
-          consentMode: readAttributeReleaseConsentMode(row?.attribute_release_consent),
-          claimsPolicy,
-        }
-      : null;
-  }
-
-  if (requestContext.protocol === 'saml' && requestContext.saml_sp_id) {
-    if (!adminDb) return null;
-    const rows = await db.query<{ id: string; config_json: string }>(
-      `SELECT id, config_json
-         FROM identity_providers
-        WHERE tenant_id = ? AND provider_type = 'saml_sp' AND enabled = 1`,
-      [tenantId]
+    const screen = await resolveRuntimeScreenContent(
+      db,
+      tenantId,
+      screenRef,
+      step.component,
+      requestContext
     );
-    const expectedIds = new Set(
-      [requestContext.saml_sp_id, requestContext.saml_sp_entity_id].filter(
-        (value): value is string => Boolean(value)
-      )
-    );
-    for (const row of rows) {
-      const config = parseJsonRecord(row.config_json);
-      if (!expectedIds.has(row.id) && !expectedIds.has(readString(config.entityId, 512) ?? '')) {
-        continue;
-      }
-      const selector = parseJsonRecord(config.identityMapping);
-      const fieldMappingSetId = readString(selector.fieldMappingSetId, 200);
-      let profileId: string | undefined;
-      if (fieldMappingSetId) {
-        const binding = await resolveRuntimeIdentityMappingBinding(adminDb, {
-          tenantId,
-          protocol: 'saml',
-          role: 'idp',
-          fieldMappingSetId,
-          fieldMappingVersionId: readString(selector.fieldMappingVersionId, 200) ?? undefined,
-          partnerEntityId: readString(config.entityId, 512) ?? undefined,
-        });
-        if (
-          !binding ||
-          binding.destinationProfileIds.length !== 1 ||
-          !binding.destinationProfileId
-        ) {
-          throw new Error('SAML Mapping Set must resolve exactly one Destination Profile');
-        }
-        profileId = binding.destinationProfileId;
-      } else {
-        profileId = readString(selector.destinationProfileId, 200) ?? undefined;
-      }
-      return profileId
-        ? {
-            profileId,
-            fieldPolicies: readDestinationFieldReleasePolicies(selector.destinationFieldPolicies),
-            consentMode: readAttributeReleaseConsentMode(config.attributeReleaseConsent),
-          }
-        : null;
-    }
+    if (screen && hasSignInMethodPart(screen)) return { kind: 'screen', stepId, screen };
   }
-  return null;
-}
-
-function readAttributeReleaseConsentMode(
-  value: unknown
-): 'once' | 'every_time' | 'until_attributes_change' | undefined {
-  const policy = parseJsonRecord(value);
-  if (policy.enabled !== true) return undefined;
-  return policy.mode === 'every_time' || policy.mode === 'until_attributes_change'
-    ? policy.mode
-    : 'once';
-}
-
-function applicableDestinationConsentFields(
-  descriptor: DestinationProfileConsentDescriptor,
-  requestContext: FlowRequestContext,
-  fieldPolicies?: DestinationFieldReleasePolicies,
-  claimsPolicy?: OIDCClaimsClientPolicy
-) {
-  if (descriptor.destinationType === 'saml') {
-    return descriptor.fields
-      .filter((field) => fieldPolicies?.[field.key] !== 'hidden')
-      .map((field) => ({
-        ...field,
-        required: fieldPolicies?.[field.key] === 'required',
-        nullable: fieldPolicies?.[field.key] === 'required' ? false : true,
-      }));
-  }
-  // The release filter's own judgement, so the fields asked about and required here are the
-  // fields that can be released: a standard claim that lists no scope needs its OIDC scope.
-  const scopes =
-    requestContext.requested_scope.length === 0 ? null : new Set(requestContext.requested_scope);
-  // A claim the request names in its claims parameter and the client's policy lets through
-  // without its scope is released as the scope claims are (the OIDC scope it would need counts as
-  // granted, a scope of the profile's own does not), so its field is asked about too.
-  const requestedClaims = new Set(
-    (requestContext.requested_claims ?? []).filter((name) =>
-      canReleaseClaim(name, scopes ?? new Set<string>(), claimsPolicy ?? {})
-    )
-  );
-  return descriptor.fields.filter((field) => {
-    const standardScope = requestedClaims.has(field.key)
-      ? OIDC_STANDARD_CLAIM_SCOPE[field.key]
-      : undefined;
-    return isOidcFieldApplicableToScopes(
-      field,
-      scopes && standardScope ? new Set([...scopes, standardScope]) : scopes
-    );
-  });
-}
-
-function readDestinationFieldReleasePolicies(
-  value: unknown
-): DestinationFieldReleasePolicies | undefined {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
-  const policies: DestinationFieldReleasePolicies = {};
-  for (const [key, mode] of Object.entries(value)) {
-    if (mode === 'required' || mode === 'optional' || mode === 'hidden') {
-      policies[key] = mode;
-    }
-  }
-  return policies;
-}
-
-function defaultScreenKeyForRuntimeComponent(component?: string): string {
-  if (component === 'registration_method_selector') return 'registration';
-  if (component === 'authentication_method_selector') return 'login';
-  if (component === 'email_verification') return 'code_input';
-  if (component === 'screen') return 'profile_completion';
-  if (component === 'consent_policy') return 'consent';
-  return 'profile_completion';
+  return { kind: 'invalid', reason: 'not_a_sign_up_step' };
 }
 
 async function hydrateRuntimeContract(
@@ -1995,12 +1970,6 @@ async function hydrateRuntimeContract(
   requestContext: FlowRequestContext,
   editor: FlowEditorState | null = null
 ): Promise<FlowRuntimeContract> {
-  const destinationFieldConsent = await resolveRuntimeDestinationFieldConsent(
-    c,
-    db,
-    tenantId,
-    requestContext
-  );
   const steps = await Promise.all(
     runtime.ui.steps.map(async (step) => {
       const config = parseJsonRecord(step.config);
@@ -2008,15 +1977,27 @@ async function hydrateRuntimeContract(
       const nextConfig: FlowRuntimeJsonObject = { ...(config as FlowRuntimeJsonObject) };
       const nextContent: FlowRuntimeJsonObject = { ...(content as FlowRuntimeJsonObject) };
 
+      const screenRef = readString(config.screen_ref, 200);
+      if (screenRef) {
+        nextConfig.screen = await resolveRuntimeScreenContent(
+          db,
+          tenantId,
+          screenRef,
+          step.component,
+          requestContext
+        );
+      }
       if (
         step.component === 'authentication_method_selector' ||
-        step.component === 'registration_method_selector'
+        step.component === 'registration_method_selector' ||
+        (step.component === 'screen' && hasSignInMethodPart(nextConfig.screen))
       ) {
         const handles = await resolveRuntimeAuthenticationHandles(
           c,
           tenantId,
           runtime.flow_kind,
-          step.component
+          step.component,
+          readString(config.authentication_profile_ref, 200)
         );
         // Never advertise a guest action that has no route through the published Flow.
         if (
@@ -2035,27 +2016,16 @@ async function hydrateRuntimeContract(
         };
       }
 
-      const screenRef = readString(config.screen_ref, 200);
-      if (screenRef) {
-        const screen = await resolveRuntimeScreenContent(
+      const consentStatements = readFlowConsentStatements(config);
+      // Also for an empty list: what is shown and what a submit is judged by are built alike.
+      if (consentStatements) {
+        nextContent.consent_policy = await resolveRuntimeConsentStatementsContent(
           db,
           tenantId,
-          screenRef,
-          step.component,
+          step.id,
+          consentStatements,
           requestContext
         );
-        nextConfig.screen = screen;
-      }
-
-      const policyId = readString(config.consent_policy_ref, 200);
-      if (policyId) {
-        const policy = policyId
-          ? await resolveRuntimeConsentPolicyContent(db, tenantId, policyId, requestContext)
-          : null;
-        nextContent.consent_policy = policy;
-      }
-      if (step.component === 'consent_policy' && destinationFieldConsent) {
-        nextContent.destination_field_consent = destinationFieldConsent;
       }
 
       return {
@@ -2087,13 +2057,20 @@ function createRequestContext(
     | 'saml_request_id'
     | 'saml_sp_entity_id'
     | 'return_to'
-  >
+  >,
+  flowKind: FlowKind
 ): FlowRequestContext {
   const requestedScope = parseStringList(body.requested_scope ?? body.scope);
   const locale = readOptionalString(body.requested_locale ?? body.locale, 64);
   const samlSpEntityId = readOptionalString(body.saml_sp_entity_id, 512) ?? target.samlSpId;
   return {
-    protocol: target.samlSpId ? 'saml' : target.clientId ? 'oidc' : 'direct',
+    // Login UI's standalone entry uses the OIDC authentication surface too; absence of an RP
+    // authorization request must not send its published protocol branch down the SAML path.
+    protocol: target.samlSpId
+      ? 'saml'
+      : target.clientId || flowKind === 'login' || flowKind === 'registration'
+        ? 'oidc'
+        : 'direct',
     target_type: target.targetType,
     target_id: target.targetId,
     client_id: target.clientId,
@@ -2118,7 +2095,11 @@ async function validateRuntimeAuthorizationChallengeBinding(
 
   // A SAML SP target takes the challenge of a SAML request; any other target must be an OIDC client.
   const samlTarget = requestContext.protocol === 'saml';
-  if (!samlTarget && (requestContext.protocol !== 'oidc' || !target.clientId)) {
+  if (
+    !samlTarget &&
+    target.targetType !== 'tenant' &&
+    (requestContext.protocol !== 'oidc' || !target.clientId)
+  ) {
     return jsonError(
       c,
       400,
@@ -2191,6 +2172,13 @@ async function validateRuntimeAuthorizationChallengeBinding(
   }
 
   const challengeClientId = readOptionalString(challenge.metadata?.client_id, 200);
+  if (target.targetType === 'tenant' && challengeClientId) {
+    // Login UI's tenant assignment owns authentication. The server-issued challenge, never a
+    // caller-supplied client ID, still binds the interaction to the RP being authorized.
+    target.clientId = challengeClientId;
+    requestContext.client_id = challengeClientId;
+    requestContext.protocol = 'oidc';
+  }
   if (!challengeClientId || challengeClientId !== target.clientId) {
     return jsonError(
       c,
@@ -2253,6 +2241,7 @@ function getRequestContextFromInteraction(interaction: FlowInteractionRow): Flow
     saml_sp_id: interaction.saml_sp_id,
     authorization_challenge_id: readOptionalString(raw.authorization_challenge_id, 128),
     saml_request_id: readOptionalString(raw.saml_request_id, 512),
+    saml_login_nonce_hash: readOptionalString(raw.saml_login_nonce_hash, 128),
     saml_sp_entity_id:
       readOptionalString(raw.saml_sp_entity_id, 512) ??
       readOptionalString(raw.saml_sp_id, 512) ??
@@ -2276,21 +2265,6 @@ function getFirstStep(runtime: FlowRuntimeContract): FlowRuntimeStep | null {
 function bytesToBase64Url(bytes: ArrayBuffer): string {
   const binary = String.fromCharCode(...new Uint8Array(bytes));
   return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
-}
-
-/**
- * An identifier made from what a record is about, so the same record has the same identifier
- * however often it is written (the table's primary key then keeps it from being written twice).
- */
-async function deterministicRecordId(
-  kind: string,
-  ...parts: Array<string | null>
-): Promise<string> {
-  const digest = await crypto.subtle.digest(
-    'SHA-256',
-    new TextEncoder().encode(JSON.stringify([kind, ...parts]))
-  );
-  return `${kind}_${Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('')}`;
 }
 
 async function sha256Base64Url(value: string): Promise<string> {
@@ -2400,17 +2374,59 @@ function stepMatchesRequestProtocol(
   return !protocol || protocol === requestContext.protocol;
 }
 
+/**
+ * Whether the step an edge leads to suits the request's protocol: by its own completion, or, for
+ * a step that is not a completion (a consent step put before one), by the completions its own
+ * edges lead to, all of one protocol.
+ */
+function targetMatchesRequestProtocol(
+  runtime: FlowRuntimeContract,
+  editor: FlowEditorState | null,
+  target: string,
+  requestContext: FlowRequestContext | null
+): boolean {
+  const step = findRuntimeStepBySourceNode(runtime, target);
+  if (!step || !requestContext || readRuntimeCompletionBlock(step) || !editor) {
+    return stepMatchesRequestProtocol(step, requestContext);
+  }
+  // The completions the target goes on to, through any steps between (consent steps and their
+  // conditions before a completion): each one's protocol, null for one that names none.
+  const protocols = new Set<string | null>();
+  const seen = new Set<string>([target]);
+  const queue = [target];
+  while (queue.length > 0 && seen.size <= runtime.ui.steps.length) {
+    const source = queue.shift() as string;
+    for (const edge of editor.edges.filter((candidate) => candidate.source === source)) {
+      const next = findRuntimeStepBySourceNode(runtime, edge.target);
+      const block = next ? readRuntimeCompletionBlock(next) : null;
+      if (block) {
+        protocols.add(typeof block.protocol === 'string' ? block.protocol : null);
+      } else if (!next || !editor.edges.some((candidate) => candidate.source === edge.target)) {
+        // Not a step, or one that goes on in order: where it ends is not known from here.
+        protocols.add(null);
+      } else if (!seen.has(edge.target)) {
+        seen.add(edge.target);
+        queue.push(edge.target);
+      }
+    }
+  }
+  if (protocols.size !== 1) return true;
+  const [protocol] = [...protocols];
+  return !protocol || protocol === requestContext.protocol;
+}
+
 function selectProtocolCompatibleEdge<T extends { target: string }>(
   runtime: FlowRuntimeContract,
   edges: T[],
-  requestContext: FlowRequestContext | null
+  requestContext: FlowRequestContext | null,
+  editor: FlowEditorState | null = null
 ): T | null {
   if (edges.length === 0) return null;
   if (edges.length === 1) return edges[0];
 
   return (
     edges.find((edge) =>
-      stepMatchesRequestProtocol(findRuntimeStepBySourceNode(runtime, edge.target), requestContext)
+      targetMatchesRequestProtocol(runtime, editor, edge.target, requestContext)
     ) ?? edges[0]
   );
 }
@@ -2429,7 +2445,12 @@ function resolveNextStep(
       const selectedEdges = selectedHandle
         ? outgoingEdges.filter((edge) => edge.source_handle === selectedHandle)
         : [];
-      const selectedEdge = selectProtocolCompatibleEdge(runtime, selectedEdges, requestContext);
+      const selectedEdge = selectProtocolCompatibleEdge(
+        runtime,
+        selectedEdges,
+        requestContext,
+        editor
+      );
       if (selectedHandle && !selectedEdge) {
         return { step: null, errorCode: 'AR_FLOW_INVALID_SELECTED_HANDLE' };
       }
@@ -2438,7 +2459,7 @@ function resolveNextStep(
         (edge) => !edge.source_handle || edge.source_handle === 'next'
       );
       const defaultEdge =
-        selectProtocolCompatibleEdge(runtime, defaultEdges, requestContext) ??
+        selectProtocolCompatibleEdge(runtime, defaultEdges, requestContext, editor) ??
         (outgoingEdges.length === 1 ? outgoingEdges[0] : null);
       if (!selectedHandle && !defaultEdge) {
         return { step: null, errorCode: 'AR_FLOW_SELECTED_HANDLE_REQUIRED' };
@@ -2456,6 +2477,23 @@ function resolveNextStep(
   }
 
   return { step: runtime.ui.steps[currentIndex + 1] ?? null };
+}
+
+/**
+ * The handle a step's submit is routed by: a screen's own exit with no edge of its own follows
+ * the screen's submit, and an exit the screen does not offer is `undefined` (see
+ * `screenRoutingHandle`); every other handle as it was sent.
+ */
+function routingHandleOf(
+  step: FlowRuntimeStep,
+  editor: FlowEditorState | null,
+  handle: string | null
+): string | null | undefined {
+  if (step.component !== 'screen') return handle;
+  const outgoing = (editor?.edges ?? [])
+    .filter((edge) => edge.source === step.source_node_id)
+    .map((edge) => edge.source_handle);
+  return screenRoutingHandle(parseJsonRecord(step.config).screen, handle, outgoing);
 }
 
 function getRuntimeStepIndex(runtime: FlowRuntimeContract, step: FlowRuntimeStep): number {
@@ -2488,44 +2526,47 @@ function withRuntimeConsentPolicyContent(
   };
 }
 
-function withoutRuntimeDestinationFieldConsent(step: FlowRuntimeStep): FlowRuntimeStep {
-  const remainingContent = {
-    ...(parseJsonRecord(step.content) as FlowRuntimeJsonObject),
-  };
-  delete remainingContent.destination_field_consent;
-  return {
-    ...step,
-    content: remainingContent,
-  };
-}
-
-function readRuntimeDestinationFieldConsent(
-  step: FlowRuntimeStep
-): RuntimeDestinationFieldConsentContent | null {
-  const content = parseJsonRecord(step.content);
-  const consent = parseJsonRecord(content.destination_field_consent);
-  const profileId = readString(consent.profile_id, 200);
-  const profileVersionId = readString(consent.profile_version_id, 200);
-  if (
-    !profileId ||
-    !profileVersionId ||
-    (consent.destination_type !== 'oidc' && consent.destination_type !== 'saml') ||
-    !Array.isArray(consent.fields)
-  ) {
-    return null;
-  }
-  return {
-    ...consent,
-    consent_version: readString(consent.consent_version, 240) ?? profileVersionId,
-  } as RuntimeDestinationFieldConsentContent;
-}
-
 function parseConditionConfig(value: unknown): FlowConditionConfig | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
   const config = value as FlowConditionConfig;
   if (!Array.isArray(config.rows)) return null;
   if (!config.otherwise || typeof config.otherwise !== 'object') return null;
   return config;
+}
+
+function isMethodSelectorStep(step: FlowRuntimeStep): boolean {
+  return (
+    step.component === 'authentication_method_selector' ||
+    step.component === 'registration_method_selector'
+  );
+}
+
+/**
+ * Whether a method selection of this run is complete (its method chosen), however many steps came
+ * after it: asked of the selection steps themselves.
+ */
+async function hasCompletedMethodSelection(
+  db: DatabaseAdapter,
+  tenantId: string,
+  interactionId: string,
+  runtime: FlowRuntimeContract
+): Promise<boolean> {
+  const stepIds = [
+    ...new Set(runtime.ui.steps.filter(isMethodSelectorStep).map((step) => step.id)),
+  ];
+  if (stepIds.length === 0) return false;
+  const row = await db.queryOne<{ found: number }>(
+    `SELECT 1 AS found
+     FROM flow_interaction_steps
+     WHERE tenant_id = ?
+       AND interaction_id = ?
+       AND state = 'completed'
+       AND selected_handle IS NOT NULL
+       AND step_id IN (${stepIds.map(() => '?').join(', ')})
+     LIMIT 1`,
+    [tenantId, interactionId, ...stepIds]
+  );
+  return row !== null && row !== undefined;
 }
 
 async function getLatestCompletedAuthenticationMethod(
@@ -2570,7 +2611,9 @@ async function buildConditionEvaluationContext(
   db: DatabaseAdapter,
   tenantId: string,
   interaction: FlowInteractionRow,
-  runtime: FlowRuntimeContract
+  runtime: FlowRuntimeContract,
+  /** The conditions being evaluated now (their groups decide whether unknown ones matter). */
+  evaluated: readonly unknown[] = []
 ): Promise<FlowConditionEvaluationContext> {
   const requestContext = parseJsonObject(interaction.context_json);
   const authenticationMethod = await getLatestCompletedAuthenticationMethod(
@@ -2591,8 +2634,22 @@ async function buildConditionEvaluationContext(
     requested_scope: parseScopeList(requestContext.requested_scope),
     authentication_method: authenticationMethod,
     user: interaction.user_id
-      ? await getFlowConditionUserContext(c, db, tenantId, interaction.user_id)
+      ? await getFlowConditionUserContext(
+          c,
+          db,
+          tenantId,
+          interaction.user_id,
+          // Only the attributes a condition of this Flow reads (none: nothing is read).
+          conditionUserAttributeKeys(runtimeConditionExpressions(runtime)),
+          conditionGroupIds(evaluated),
+          conditionsReadRoles(evaluated)
+        )
       : undefined,
+    // The choices screen steps sent to the Flow (a screen answer condition reads them).
+    screen_answers: screenAnswersOf(requestContext.screen_answers),
+    ...(typeof requestContext.locale === 'string' && requestContext.locale
+      ? { locale: requestContext.locale }
+      : {}),
   };
 }
 
@@ -2600,9 +2657,12 @@ async function getFlowConditionUserContext(
   c: AuthContext,
   db: DatabaseAdapter,
   tenantId: string,
-  userId: string
+  userId: string,
+  attributeKeys: readonly string[] = [],
+  conditionGroups: ReadonlySet<string> = new Set(),
+  readsRoles = true
 ): Promise<NonNullable<FlowConditionEvaluationContext['user']>> {
-  // Role and organisation definitions are in the tenant metadata database (`db`); the user's
+  // Role and group definitions are in the tenant metadata database (`db`); the user's
   // assignments and memberships in the user's account database. A user the tenant has no account
   // for has none; one whose account or roles cannot be read throws, so no condition is decided
   // without them (a condition may route admins to a stronger step).
@@ -2613,51 +2673,116 @@ async function getFlowConditionUserContext(
   } catch (error) {
     if (!(error instanceof Error && error.message === 'account_data_route_not_found')) throw error;
   }
-  const [roles, orgIds] = await Promise.all([
-    getFlowConditionUserRoles(db, rbac, tenantId, userId),
-    getFlowConditionUserOrgIds(rbac, tenantId, userId),
+  const [{ roles, groupIds }, attributes] = await Promise.all([
+    getFlowConditionUserRolesAndGroups(rbac, tenantId, userId, conditionGroups, readsRoles),
+    // Read, like the roles, only for a user the tenant has an account for; one that cannot be
+    // read throws, so no condition on it is decided without it.
+    rbac && attributeKeys.length > 0
+      ? flowConditionAttributeReader(c.env, tenantId, userId)([...attributeKeys])
+      : Promise.resolve(undefined),
   ]);
   return {
     roles,
-    org_ids: orgIds,
+    group_ids: groupIds,
+    ...(attributes ? { attributes } : {}),
   };
 }
 
-async function getFlowConditionUserRoles(
-  metadata: DatabaseAdapter,
-  rbac: TenantRBACDatabases | null,
-  tenantId: string,
-  userId: string
-): Promise<string[]> {
-  try {
-    const rows = await metadata.query<{ name: string }>(
-      `SELECT DISTINCT r.name
-         FROM user_roles ur
-         JOIN roles r ON r.tenant_id = ur.tenant_id AND r.id = ur.role_id
-        WHERE ur.tenant_id = ? AND ur.user_id = ?`,
-      [tenantId, userId]
-    );
-    if (rows.length > 0) return rows.map((row) => row.name).filter(Boolean);
-  } catch {
-    // Optional RBAC tables differ by runtime topology; fail closed below.
-  }
+/** Stands for "any group" in conditionGroupIds: a `user.group` condition naming no group. */
+const ANY_GROUP = '\u0000any';
 
-  if (!rbac) return [];
-  const roles = await resolveSubjectRoles(rbac, tenantId, userId);
-  return [...new Set(roles.map(({ role }) => role.name))].filter(Boolean);
+/**
+ * The group ids the conditions name (`group_membership`'s group, `user.group`'s values), one
+ * level into `all` as the evaluator reads them; ANY_GROUP for a `user.group` naming none (such as
+ * `exists` / `not_exists`, which read whether there is any group at all).
+ */
+/** Whether the conditions read the user's roles (`user.role`, one level into `all`). */
+function conditionsReadRoles(conditions: readonly unknown[]): boolean {
+  const reads = (condition: unknown): boolean => {
+    if (!condition || typeof condition !== 'object') return false;
+    const record = condition as Record<string, unknown>;
+    if (record.type === 'user.role') return true;
+    return record.type === 'all' && Array.isArray(record.all) && record.all.some(reads);
+  };
+  return conditions.some(reads);
 }
 
-async function getFlowConditionUserOrgIds(
+function conditionGroupIds(conditions: readonly unknown[]): Set<string> {
+  const ids = new Set<string>();
+  const visit = (condition: unknown) => {
+    if (!condition || typeof condition !== 'object') return;
+    const record = condition as Record<string, unknown>;
+    if (record.type === 'group_membership') {
+      const ref = record.group_ref as { id?: unknown } | undefined;
+      if (typeof ref?.id === 'string') ids.add(ref.id);
+    } else if (record.type === 'user.group') {
+      // By the operator first, as the evaluator reads it: exists / not_exists read whether
+      // there is any group at all (a stored value is ignored); the others name `values`, else
+      // `value` (expected() in condition-operators.ts).
+      if (record.operator === 'exists' || record.operator === 'not_exists') {
+        ids.add(ANY_GROUP);
+        return;
+      }
+      const named = Array.isArray(record.values)
+        ? (record.values as unknown[])
+        : record.value === undefined
+          ? []
+          : [record.value];
+      // Whether this condition names a valid id at all (not whether the set grew: another
+      // condition may already name the same group).
+      const valid = named.filter(
+        (value): value is string | number => typeof value === 'string' || typeof value === 'number'
+      );
+      for (const value of valid) ids.add(String(value));
+      if (!valid.length) ids.add(ANY_GROUP);
+    } else if (record.type === 'all' && Array.isArray(record.all)) {
+      record.all.forEach(visit);
+    }
+  };
+  conditions.forEach(visit);
+  return ids;
+}
+
+/**
+ * The user's effective role names (direct assignments and those of the user's groups, ancestors
+ * included) whose assignment holds across the tenant (global, or tenant-scoped to this tenant),
+ * and the user's effective group ids (active memberships of active groups and their ancestors),
+ * read together as tokens and the Check API read them. A role held only for a group's or a
+ * resource's sake does not count, however it was assigned. SCIM group membership reaches them
+ * through the groups, as every other membership does.
+ *
+ * Throws (so no branch is chosen: AR_FLOW_CONDITION_CONTEXT_UNAVAILABLE) when the roles are
+ * incomplete (a group with a role grant has an unknown membership), or when a group the
+ * conditions name has an unknown membership and the user is not known to be in it.
+ */
+async function getFlowConditionUserRolesAndGroups(
   rbac: TenantRBACDatabases | null,
   tenantId: string,
-  userId: string
-): Promise<string[]> {
-  if (!rbac) return [];
-  // Active organisations only, as tokens, consent and the Check API see them.
-  const memberships = await resolveSubjectOrganizations(rbac, tenantId, userId, {
-    activeOnly: true,
-  });
-  return [...new Set(memberships.map(({ organization }) => organization.id))];
+  userId: string,
+  conditionGroups: ReadonlySet<string>,
+  readsRoles: boolean
+): Promise<{ roles: string[]; groupIds: string[] }> {
+  if (!rbac) return { roles: [], groupIds: [] };
+  const { roles, effectiveGroupIds, unknownGroupIds, rolesComplete } =
+    await resolveSubjectRolesAndGroups(rbac, tenantId, userId, Math.floor(Date.now() / 1000));
+  // Incomplete roles matter only to a condition on them (group conditions have their own check).
+  if (readsRoles && !rolesComplete) throw new Error('flow_condition_roles_incomplete');
+  const known = new Set(effectiveGroupIds);
+  if (unknownGroupIds.some((id) => conditionGroups.has(id) && !known.has(id)))
+    throw new Error('flow_condition_groups_uncertain');
+  // "Any group" with none known and some unknown: whether there is one is not known.
+  if (conditionGroups.has(ANY_GROUP) && known.size === 0 && unknownGroupIds.length > 0)
+    throw new Error('flow_condition_groups_uncertain');
+  const held = roles.filter(({ assignment }) =>
+    roleAssignmentHolds(
+      { scope: assignment.scope_type, scopeTarget: assignment.scope_target },
+      { tenantId }
+    )
+  );
+  return {
+    roles: [...new Set(held.map(({ role }) => role.name))].filter(Boolean),
+    groupIds: effectiveGroupIds,
+  };
 }
 
 async function resolveConditionSelectedHandle(input: {
@@ -2684,10 +2809,11 @@ async function resolveConditionSelectedHandle(input: {
       input.db,
       input.tenantId,
       input.interaction,
-      input.runtime
+      input.runtime,
+      stepConditionExpressions(input.step)
     );
   } catch (error) {
-    // The user's roles or organisations could not be read: no branch is chosen without them.
+    // The user's roles or groups could not be read: no branch is chosen without them.
     getLogger(input.c)
       .module('LOGIN-RUNTIME-FLOW')
       .warn('Flow condition context unavailable', {
@@ -2710,7 +2836,7 @@ async function resolveSessionCheckSelectedHandle(
   c: AuthContext,
   tenantId: string,
   requestContext: FlowRequestContext,
-  options: { createdAfterMs?: number } = {}
+  options: RuntimeSessionOptions = {}
 ): Promise<{
   selectedHandle: 'continue' | 'authenticate' | null;
   userId: string | null;
@@ -2839,11 +2965,74 @@ async function resolveAutoAdvanceForStep(input: {
     return { selectedHandle };
   }
 
+  if (
+    input.step.component === 'email_verification' &&
+    input.runtime.flow_kind === 'registration' &&
+    input.interaction.user_id &&
+    (await signedInUserHasNoEmail(input.c, input.tenantId, input.interaction.user_id))
+  ) {
+    // An email check of a sign-up whose account has no address: there is nothing to prove, so it
+    // goes on by the check's own `verified` edge. Decided here, while the server advances; a
+    // handle a client submits at that step is judged as before.
+    return { selectedHandle: 'verified' };
+  }
+
   if (input.step.render === false && input.step.component !== 'email_verification') {
     return { selectedHandle: null };
   }
 
   return null;
+}
+
+/**
+ * Whether the person signed in on this request is `userId`, and their stored account has no email
+ * address at all. Read from the server's records (the session, the account), never from the
+ * request. An account with an address (verified or not), no session, another person's session or
+ * anything unreadable is false.
+ */
+async function signedInUserHasNoEmail(
+  c: AuthContext,
+  tenantId: string,
+  userId: string
+): Promise<boolean> {
+  try {
+    const session = await getCurrentSession(c, tenantId);
+    if (!session || session.userId !== userId) return false;
+    await resolveAccountDataContextFromHono(c, userId);
+    const authCtx = createAccountAuthContextFromHono(c, tenantId);
+    const piiCtx = createPIIContextFromHono(c, tenantId);
+    const runtimeUsers = new CanonicalRuntimeUserStore({
+      coreAdapter: authCtx.coreAdapter,
+      piiAdapter: piiCtx.defaultPiiAdapter,
+      tenantId,
+    });
+    const user = await runtimeUsers.findById(userId, { includeInactive: true });
+    if (!user || user.active !== 1 || user.email !== null) return false;
+    if (!user.account_id || !user.subject_id) return false;
+
+    // A missing or unreadable sensitive value can project as `email: null` even while an email
+    // record still exists. In that case the address is not known to be absent, so keep the check.
+    const contact = await authCtx.coreAdapter.queryOne<{ present: number }>(
+      `SELECT 1 AS present FROM contact_points
+        WHERE tenant_id = ? AND contact_type = 'email' AND lifecycle_state = 'active'
+          AND (account_id = ? OR (account_id IS NULL AND subject_id = ?))
+        LIMIT 1`,
+      [tenantId, user.account_id, user.subject_id]
+    );
+    if (contact) return false;
+    const attribute = await authCtx.coreAdapter.queryOne<{ present: number }>(
+      `SELECT 1 AS present FROM profiles p
+        JOIN profile_attribute_values v ON v.profile_id = p.id AND v.tenant_id = p.tenant_id
+       WHERE p.tenant_id = ? AND p.subject_id = ? AND p.lifecycle_state = 'active'
+         AND v.lifecycle_state = 'active'
+         AND v.catalog_entry_id IN ('email', 'field.canonical.email')
+       LIMIT 1`,
+      [tenantId, user.subject_id]
+    );
+    return !attribute;
+  } catch {
+    return false;
+  }
 }
 
 function buildCompletedRuntimeOutput(input: {
@@ -2943,13 +3132,49 @@ function interactionStartedAtMs(interaction: FlowInteractionRow): number {
     : (interaction.expires_at - FLOW_RUNTIME_INTERACTION_TTL_SECONDS + 1) * 1000;
 }
 
+/**
+ * Which sessions an interaction takes, beyond what its authorization request asks
+ * (`resolveSessionForChallenge`).
+ *
+ * - A registration: only a sign-in made since it began (`createdAfterMs`).
+ * - Any Flow: a session made since it began must have been made in it (`madeIn`). Its sign-in ran
+ *   under this Flow's profiles only then; one made in another interaction (another request's Flow,
+ *   with wider methods or a longer session) or in none would carry this Flow's request on settings
+ *   it does not allow. A session from before the interaction is single sign-on, which the request
+ *   judges. A sign-in route that does not record its interaction in the session is taken only
+ *   while this Flow sets nothing of its own (both profiles Default).
+ */
+interface RuntimeSessionOptions {
+  createdAfterMs?: number;
+  madeIn?: { interactionId: string; startedAtMs: number; profilesAreDefault: boolean };
+}
+
 function sessionOptionsForRuntime(
   runtime: FlowRuntimeContract,
   interaction: FlowInteractionRow
-): { createdAfterMs?: number } {
-  return runtime.flow_kind === 'registration'
-    ? { createdAfterMs: interactionStartedAtMs(interaction) }
-    : {};
+): RuntimeSessionOptions {
+  const startedAtMs = interactionStartedAtMs(interaction);
+  const refs = flowProfileRefsOfRuntime(runtime);
+  return {
+    ...(runtime.flow_kind === 'registration' ? { createdAfterMs: startedAtMs } : {}),
+    madeIn: {
+      interactionId: interaction.id,
+      startedAtMs,
+      profilesAreDefault:
+        refs.methodProfileRef === 'default' && refs.sessionProfileRef === 'default',
+    },
+  };
+}
+
+/** Whether a session may stand for the interaction (see `RuntimeSessionOptions.madeIn`). */
+function sessionMadeInInteraction(
+  session: Session,
+  madeIn: RuntimeSessionOptions['madeIn']
+): boolean {
+  if (!madeIn || session.createdAt < madeIn.startedAtMs) return true;
+  const recorded = session.data?.runtime_interaction_id;
+  if (typeof recorded === 'string' && recorded) return recorded === madeIn.interactionId;
+  return madeIn.profilesAreDefault;
 }
 
 /**
@@ -2969,8 +3194,7 @@ async function resolveSessionForChallenge(
   c: AuthContext,
   tenantId: string,
   authorizationChallengeId: string | undefined | null,
-  options: {
-    createdAfterMs?: number;
+  options: RuntimeSessionOptions & {
     /**
      * Judge the authorization request (is it gone) even with no session to judge: a request that
      * is gone is found out at once, not when the user has signed in to no purpose.
@@ -2980,10 +3204,13 @@ async function resolveSessionForChallenge(
 ): Promise<SessionForChallenge> {
   const current = await getCurrentSession(c, tenantId);
   // A registration is answered only by a sign-in made since it began: a session from before
-  // (another account's, or the same one's) is no proof of this registration.
+  // (another account's, or the same one's) is no proof of this registration. A session made
+  // since the interaction began in another (or none) is no proof of it either: the person signs
+  // in again, under this Flow.
   const session =
     current?.userId &&
-    (options.createdAfterMs === undefined || current.createdAt >= options.createdAfterMs)
+    (options.createdAfterMs === undefined || current.createdAt >= options.createdAfterMs) &&
+    sessionMadeInInteraction(current, options.madeIn)
       ? current
       : null;
   if (!authorizationChallengeId || (!session && !options.judgeChallengeWithoutSession)) {
@@ -3034,7 +3261,7 @@ async function resolveSessionForChallenge(
 /** What the session proves for a re-authentication: the server-recorded method and proof time. */
 function getSessionReauthProof(session: Session) {
   return reauthProofFromRecord(
-    session.data as Record<string, unknown> | undefined,
+    session.data,
     Array.isArray(session.data?.amr) ? session.data.amr : undefined,
     Array.isArray(session.data?.unverified_amr) ? session.data.unverified_amr : undefined
   );
@@ -3057,6 +3284,19 @@ async function resolveCompletedProtocolRedirect(input: {
   /** The session the challenge accepts as proof, if any (see resolveSessionForChallenge). */
   session: Session | null;
 }): Promise<{ redirectUrl?: string; response?: Response }> {
+  // A sign-in made on the Login UI itself (no application, no SAML request): it goes where the
+  // Flow's completion says, else where the tenant sends people. Resolved here, by the server,
+  // with the same checks as the authentication API's own destination.
+  if (
+    input.requestContext.protocol === 'direct' &&
+    !input.requestContext.authorization_challenge_id &&
+    !input.requestContext.return_to
+  ) {
+    const redirectUrl =
+      (await flowCompletionRedirect(input.c, input.tenantId, input.interaction.id)) ??
+      (await resolvePostLoginRedirectUrl(input.c.env, input.tenantId)).redirectUrl;
+    return redirectUrl ? { redirectUrl } : {};
+  }
   if (
     (input.requestContext.protocol !== 'oidc' && input.requestContext.protocol !== 'saml') ||
     !input.requestContext.authorization_challenge_id
@@ -3124,10 +3364,11 @@ function eventTypeForCompletedStep(step: FlowRuntimeStep): string {
 interface HeldRuntimeConsent {
   policy: RuntimeConsentPolicyContent;
   decisions: Record<string, RuntimeConsentItemDecision>;
-  destination?: {
-    consent: RuntimeDestinationFieldConsentContent;
-    selected_fields: string[];
-  };
+  /**
+   * When it was given (ms), for consent held until someone signs in: recorded later, it does not
+   * override an answer to the same statement given after it (in a later step of the Flow).
+   */
+  given_at_ms?: number;
 }
 
 interface RuntimeAuditEventInput {
@@ -3240,6 +3481,8 @@ function getSessionIdFromRequest(c: AuthContext): string | null {
 }
 
 async function getCurrentSession(c: AuthContext, tenantId: string): Promise<Session | null> {
+  const scoped = c.get?.(FLOW_SESSION_CONTEXT);
+  if (scoped) return scoped;
   const sessionId = getSessionIdFromRequest(c);
   if (!sessionId || !isShardedSessionId(sessionId)) return null;
   const { stub: sessionStore } = getSessionStoreBySessionId(c.env, sessionId, tenantId);
@@ -3262,7 +3505,11 @@ export async function getRecentVerifiedEmailSessionUserId(
   const amr = Array.isArray(rawAmr)
     ? rawAmr.filter((value): value is string => typeof value === 'string')
     : [];
-  if (!amr.includes('email_code') && !amr.includes('email_verification_protocol')) {
+  const scopedEmail =
+    session.data?.flow_authentication === interactionId &&
+    typeof session.data?.flow_email_verified_at === 'number' &&
+    session.data.flow_email_verified_at >= notBefore;
+  if (!scopedEmail && !amr.includes('email_code') && !amr.includes('email_verification_protocol')) {
     return null;
   }
   if (session.data?.runtime_interaction_id !== interactionId) {
@@ -3329,14 +3576,6 @@ function readConsentSelectedValueMap(input: unknown): Record<string, string> {
   return selectedValues;
 }
 
-function readDestinationFieldDecisionMap(input: unknown): Record<string, boolean> {
-  const inputRecord = parseJsonRecord(input);
-  const raw = parseJsonRecord(inputRecord.destination_field_decisions);
-  return Object.fromEntries(
-    Object.entries(raw).filter((entry): entry is [string, boolean] => typeof entry[1] === 'boolean')
-  );
-}
-
 function consentOptionValueSet(item: RuntimeConsentPolicyItem): Set<string> {
   return new Set(item.options.map((option) => option.value));
 }
@@ -3384,213 +3623,71 @@ function consentItemInputSatisfied(
   return decision.decision !== 'rejected';
 }
 
-function normalizeConsentRecordKind(category: string): RuntimeConsentRecordKind {
-  const normalized = category.trim().toLowerCase();
-  if (
-    normalized === 'terms' ||
-    normalized === 'terms_of_service' ||
-    normalized === 'service_terms'
-  ) {
-    return 'terms';
-  }
-  if (normalized === 'privacy' || normalized === 'privacy_policy') return 'privacy';
-  if (
-    normalized === 'attribute_release' ||
-    normalized === 'saml_attribute_release' ||
-    normalized === 'saml_attribute_release_confirmation'
-  ) {
-    return 'attribute_release';
-  }
-  if (
-    normalized === 'scope_claim_release' ||
-    normalized === 'oidc_scope_claim_release' ||
-    normalized === 'data_release'
-  ) {
-    return 'scope_claim_release';
-  }
-  if (normalized === 'form_confirmation' || normalized === 'screen') {
-    return 'form_confirmation';
-  }
-  return 'custom';
-}
-
-function normalizeConsentRecordBindingType(
-  bindingType: string | null,
-  requestContext: FlowRequestContext
-): RuntimeConsentRecordBindingType {
-  const normalized = bindingType?.trim().toLowerCase() ?? '';
-  if (
-    normalized === 'identity_schema' ||
-    normalized === 'claim' ||
-    normalized === 'saml_attribute'
-  ) {
-    return 'identity_schema';
-  }
-  if (
-    normalized === 'destination_field_mapping_set' ||
-    normalized === 'destination_field_set' ||
-    normalized === 'field_mapping_set'
-  ) {
-    return 'destination_field_mapping_set';
-  }
-  if (normalized === 'user_decision' || normalized === 'scope') return 'user_decision';
-  if (requestContext.protocol === 'saml') return 'user_decision';
-  return 'subject';
-}
-
-function consentRecordResourceType(
-  item: RuntimeConsentPolicyItem,
-  requestContext: FlowRequestContext
-): RuntimeConsentRecordResourceType {
-  const kind = normalizeConsentRecordKind(item.category);
-  if (kind === 'terms' || kind === 'privacy') return 'document';
-  if (requestContext.protocol === 'saml') return 'saml_attributes';
-  if (kind === 'scope_claim_release') return 'userinfo';
-  return 'custom';
-}
-
-function consentRecordRecipient(input: {
-  interaction: FlowInteractionRow;
-  requestContext: FlowRequestContext;
-}): { recipientType: 'oidc_client' | 'saml_sp' | 'tenant'; recipientId: string | null } {
-  const recipientType =
-    input.requestContext.protocol === 'saml'
-      ? 'saml_sp'
-      : input.requestContext.protocol === 'oidc'
-        ? 'oidc_client'
-        : 'tenant';
-  const recipientId =
-    input.interaction.saml_sp_id ?? input.interaction.client_id ?? input.requestContext.target_id;
-  return { recipientType, recipientId };
-}
-
-async function hasActiveAcceptedConsentRecord(input: {
+/**
+ * Whether the subject has already answered a statement the step asks for, so it is not asked
+ * again: agreed to it, to a version from the one agreement is required from, and not expired; or,
+ * for an optional statement, declined (or withdrew) it since that version. Records are the
+ * subject's statement consents, kept with the account (user_consent_records): one per statement,
+ * whatever app or Flow it was given in.
+ */
+async function statementAlreadyAnswered(input: {
+  c: AuthContext;
   db: DatabaseAdapter;
   tenantId: string;
-  interaction: FlowInteractionRow;
-  requestContext: FlowRequestContext;
   userId: string;
-  policyId: string;
   item: RuntimeConsentPolicyItem;
 }): Promise<boolean> {
-  const { recipientType, recipientId } = consentRecordRecipient(input);
-  const bindingType = normalizeConsentRecordBindingType(
-    input.item.binding_type,
-    input.requestContext
+  const definition = await readStatementConsentDefinition(
+    input.db,
+    input.tenantId,
+    input.item.statement_id
   );
-  const protocol =
-    input.requestContext.protocol === 'direct' ? 'custom' : input.requestContext.protocol;
-  const now = nowSeconds();
-  const row = await input.db.queryOne<{ id: string }>(
-    `SELECT id
-       FROM consent_records
-      WHERE tenant_id = ?
-        AND subject_user_id = ?
-        AND protocol = ?
-        AND recipient_type = ?
-        AND ((recipient_id = ?) OR (recipient_id IS NULL AND ? IS NULL))
-        AND binding_type = ?
-        AND ((binding_key = ?) OR (binding_key IS NULL AND ? IS NULL))
-        AND statement_id = ?
-        AND statement_version = ?
-        AND policy_id = ?
-        AND decision IN ('accepted', 'always', 'selected')
-        AND status = 'active'
-        AND (expires_at IS NULL OR expires_at > ?)
-      ORDER BY created_at DESC, id DESC
-      LIMIT 1`,
-    [
-      input.tenantId,
-      input.userId,
-      protocol,
-      recipientType,
-      recipientId,
-      recipientId,
-      bindingType,
-      input.item.binding_value,
-      input.item.binding_value,
-      input.item.statement_id,
-      input.item.version,
-      input.policyId,
-      now,
-    ]
+  if (!definition) return false;
+  await resolveAccountDataContextFromHono(input.c, input.userId);
+  const account = createAccountAuthContextFromHono(input.c, input.tenantId).coreAdapter;
+  const record = await readStatementConsentRecord(
+    account,
+    input.tenantId,
+    input.userId,
+    input.item.statement_id
   );
-  return Boolean(row);
+  if (statementConsentSatisfied(record, definition)) return true;
+  const from = definition.required_consent_version ?? definition.version;
+  return (
+    !input.item.is_required &&
+    record !== null &&
+    (record.status === 'denied' || record.status === 'withdrawn') &&
+    record.version >= from
+  );
 }
 
-async function hasActiveDestinationFieldConsentRecord(input: {
+/** The statements of a step's consent the subject has not answered yet (what is shown). */
+async function withoutAnsweredStatements(input: {
+  c: AuthContext;
   db: DatabaseAdapter;
   tenantId: string;
-  interaction: FlowInteractionRow;
-  requestContext: FlowRequestContext;
   userId: string;
-  consent: RuntimeDestinationFieldConsentContent;
-}): Promise<boolean> {
-  if (input.consent.consent_mode === 'every_time') return false;
-  const { recipientType, recipientId } = consentRecordRecipient(input);
-  const destinationRecipientId =
-    input.consent.destination_type === 'saml'
-      ? (input.requestContext.saml_sp_entity_id ?? recipientId)
-      : recipientId;
-  const row = await input.db.queryOne<{
-    id: string;
-    released_scopes_json: unknown;
-    evidence_json?: unknown;
-  }>(
-    `SELECT id, released_scopes_json, evidence_json
-       FROM consent_records
-      WHERE tenant_id = ?
-        AND subject_user_id = ?
-        AND protocol = ?
-        AND recipient_type = ?
-        AND ((recipient_id = ?) OR (recipient_id IS NULL AND ? IS NULL))
-        AND binding_type = 'destination_field_mapping_set'
-        AND binding_key = ?
-        AND statement_id = ?
-        AND statement_version = ?
-        AND decision = 'selected'
-        AND status = 'active'
-        AND (expires_at IS NULL OR expires_at > ?)
-      ORDER BY created_at DESC, id DESC
-      LIMIT 1`,
-    [
-      input.tenantId,
-      input.userId,
-      input.requestContext.protocol,
-      recipientType,
-      destinationRecipientId,
-      destinationRecipientId,
-      input.consent.profile_id,
-      `destination_profile:${input.consent.profile_id}`,
-      input.consent.consent_version,
-      nowSeconds(),
-    ]
-  );
-  if (!row) return false;
-  if (input.consent.destination_type !== 'oidc') return true;
-  const storedScopes = parseStoredStringArray(row.released_scopes_json);
-  if (!storedScopes) return false;
-  const releasedScopes = new Set(storedScopes);
-  if (!input.requestContext.requested_scope.every((scope) => releasedScopes.has(scope))) {
-    return false;
+  policy: RuntimeConsentPolicyContent;
+}): Promise<RuntimeConsentPolicyContent> {
+  const items: RuntimeConsentPolicyItem[] = [];
+  for (const item of input.policy.items) {
+    if (
+      !(await statementAlreadyAnswered({
+        c: input.c,
+        db: input.db,
+        tenantId: input.tenantId,
+        userId: input.userId,
+        item,
+      }))
+    ) {
+      items.push(item);
+    }
   }
-  // The consent covers the fields asked about now only if it was asked about them: a field a
-  // claims parameter newly asks for (the scope unchanged) is asked about before it can be selected.
-  // A record from before the fields were kept stands for the fields its scopes made applicable.
-  const presented = parseStoredStringArray(parseJsonRecord(row.evidence_json).presented_field_keys);
-  if (!presented) return false;
-  const covered = new Set(presented);
-  return input.consent.fields.every(
-    (field) =>
-      covered.has(field.key) ||
-      (presented.length === 0 &&
-        (field.key === 'sub' ||
-          field.required_scopes.length === 0 ||
-          field.required_scopes.some((scope) => releasedScopes.has(scope))))
-  );
+  return { ...input.policy, items };
 }
 
 async function removeAcceptedConsentItems(input: {
+  c: AuthContext;
   db: DatabaseAdapter;
   tenantId: string;
   interaction: FlowInteractionRow;
@@ -3598,43 +3695,19 @@ async function removeAcceptedConsentItems(input: {
   userId: string | null;
   step: FlowRuntimeStep;
 }): Promise<FlowRuntimeStep> {
-  if (input.step.component !== 'consent_policy' || !input.userId) return input.step;
+  if (!input.userId) return input.step;
   const policy = readRuntimeConsentPolicyContent(input.step);
   if (!policy) return input.step;
-  const remainingItems: RuntimeConsentPolicyItem[] = [];
-  for (const item of policy.items) {
-    const alreadyAccepted = await hasActiveAcceptedConsentRecord({
+  return withRuntimeConsentPolicyContent(
+    input.step,
+    await withoutAnsweredStatements({
+      c: input.c,
       db: input.db,
       tenantId: input.tenantId,
-      interaction: input.interaction,
-      requestContext: input.requestContext,
       userId: input.userId,
-      policyId: policy.id,
-      item,
-    });
-    if (!alreadyAccepted) {
-      remainingItems.push(item);
-    }
-  }
-  let step = withRuntimeConsentPolicyContent(input.step, {
-    ...policy,
-    items: remainingItems,
-  });
-  const destinationFieldConsent = readRuntimeDestinationFieldConsent(step);
-  if (
-    destinationFieldConsent &&
-    (await hasActiveDestinationFieldConsentRecord({
-      db: input.db,
-      tenantId: input.tenantId,
-      interaction: input.interaction,
-      requestContext: input.requestContext,
-      userId: input.userId,
-      consent: destinationFieldConsent,
-    }))
-  ) {
-    step = withoutRuntimeDestinationFieldConsent(step);
-  }
-  return step;
+      policy,
+    })
+  );
 }
 
 async function resolveNextDisplayStep(input: {
@@ -3648,6 +3721,11 @@ async function resolveNextDisplayStep(input: {
   userId: string | null;
   initialStep: FlowRuntimeStep | null;
   completeTerminalStep?: boolean;
+  /**
+   * Whether the run waits for a sign-in (`runtimeWaitsForSignIn` in the submit): a condition that
+   * reads the person is then held as the current step, judged once someone is signed in.
+   */
+  awaitsSignIn?: () => Promise<boolean>;
 }): Promise<{
   step: FlowRuntimeStep | null;
   terminalStep: FlowRuntimeStep | null;
@@ -3682,11 +3760,27 @@ async function resolveNextDisplayStep(input: {
         : { step: null, terminalStep: step, userId, autoAdvancedSteps };
     }
 
+    if (
+      step.component === 'condition' &&
+      !userId &&
+      input.awaitsSignIn &&
+      conditionsReadSignedInUser(stepConditionExpressions(step)) &&
+      (await input.awaitsSignIn())
+    ) {
+      // Judged now it would be judged for nobody: it waits, like the completion, for the sign-in.
+      return { step, terminalStep: null, userId, autoAdvancedSteps };
+    }
+
     const autoAdvance = await resolveAutoAdvanceForStep({
       c: input.c,
       db: input.db,
       tenantId: input.tenantId,
-      interaction: input.interaction,
+      // As the run knows it by now: a session check on the way may have found who it is, and a
+      // condition after it judges them (their roles, attributes).
+      interaction:
+        userId === input.interaction.user_id
+          ? input.interaction
+          : { ...input.interaction, user_id: userId },
       runtime: input.runtime,
       step,
     });
@@ -3752,6 +3846,7 @@ async function resolveNextDisplayStep(input: {
 
     if (step.component === 'consent_policy') {
       const filteredStep = await removeAcceptedConsentItems({
+        c: input.c,
         db: input.db,
         tenantId: input.tenantId,
         interaction: input.interaction,
@@ -3760,8 +3855,7 @@ async function resolveNextDisplayStep(input: {
         step,
       });
       const policy = readRuntimeConsentPolicyContent(filteredStep);
-      const destinationFieldConsent = readRuntimeDestinationFieldConsent(filteredStep);
-      if (!policy || policy.items.length > 0 || destinationFieldConsent) {
+      if (!policy || policy.items.length > 0) {
         return { step: filteredStep, terminalStep: null, userId, autoAdvancedSteps };
       }
 
@@ -3800,7 +3894,21 @@ async function resolveNextDisplayStep(input: {
       continue;
     }
 
-    return { step, terminalStep: null, userId, autoAdvancedSteps };
+    // A step that asks for consent with its choice (a method selector) leaves out, as a consent
+    // step does, what the signed-in person has answered already.
+    const shown =
+      userId && readRuntimeConsentPolicyContent(step)
+        ? await removeAcceptedConsentItems({
+            c: input.c,
+            db: input.db,
+            tenantId: input.tenantId,
+            interaction: input.interaction,
+            requestContext: input.requestContext,
+            userId,
+            step,
+          })
+        : step;
+    return { step: shown, terminalStep: null, userId, autoAdvancedSteps };
   }
 
   return { step: null, terminalStep: null, userId, autoAdvancedSteps };
@@ -3815,10 +3923,12 @@ async function persistInitialAutoAdvancedSteps(input: {
   nextStep: FlowRuntimeStep;
   userId: string | null;
   now: number;
-}): Promise<void> {
-  if (input.autoAdvancedSteps.length === 0) return;
+}): Promise<string> {
+  if (input.autoAdvancedSteps.length === 0) return input.initialStepRowId;
 
-  await input.db.transaction(async (tx) => {
+  // The visit of the step the person is shown (the interaction's current visit).
+  let visitId = input.initialStepRowId;
+  await writeAtomically(input.db, (write) => {
     for (let index = 0; index < input.autoAdvancedSteps.length; index += 1) {
       const advanced = input.autoAdvancedSteps[index];
       const stateJson = JSON.stringify({
@@ -3829,14 +3939,14 @@ async function persistInitialAutoAdvancedSteps(input: {
       });
 
       if (index === 0) {
-        await tx.execute(
+        write(
           `UPDATE flow_interaction_steps
              SET state = 'completed', selected_handle = ?, state_json = ?, updated_at = ?
            WHERE tenant_id = ? AND id = ? AND state IN ('pending', 'waiting_input', 'processing')`,
           [advanced.selectedHandle, stateJson, input.now, input.tenantId, input.initialStepRowId]
         );
       } else {
-        await tx.execute(
+        write(
           `INSERT INTO flow_interaction_steps (
             id, tenant_id, interaction_id, node_id, step_id, state, selected_handle, state_json,
             created_at, updated_at
@@ -3856,13 +3966,14 @@ async function persistInitialAutoAdvancedSteps(input: {
       }
     }
 
-    await tx.execute(
+    visitId = generateId();
+    write(
       `INSERT INTO flow_interaction_steps (
         id, tenant_id, interaction_id, node_id, step_id, state, selected_handle, state_json,
         created_at, updated_at
       ) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)`,
       [
-        generateId(),
+        visitId,
         input.tenantId,
         input.interaction.id,
         input.nextStep.source_node_id,
@@ -3873,7 +3984,7 @@ async function persistInitialAutoAdvancedSteps(input: {
       ]
     );
 
-    await tx.execute(
+    write(
       `UPDATE flow_interactions
          SET user_id = COALESCE(user_id, ?), current_node_id = ?, current_step_id = ?,
              updated_at = ?, completed_at = NULL
@@ -3888,6 +3999,7 @@ async function persistInitialAutoAdvancedSteps(input: {
       ]
     );
   });
+  return visitId;
 }
 
 function createInitialAutoAdvanceAuditEvents(input: {
@@ -3918,262 +4030,363 @@ function createInitialAutoAdvanceAuditEvents(input: {
 }
 
 /** Exported for the tests of how records are written. */
-export async function insertFlowConsentRecords(input: {
+/**
+ * Records the subject's answers to the statements a step asked for, with the subject's account
+ * (user_consent_records, through the statement consent transitions: one record per statement,
+ * the latest answer standing, history kept). An agreement is recorded to the version that was
+ * shown; if that is no longer the current version, nothing is recorded (`document_changed`).
+ * A declined statement the subject had agreed to is a withdrawal, which a statement that cannot
+ * be withdrawn does not take.
+ */
+export async function recordFlowStatementConsents(input: {
+  c: AuthContext;
   db: DatabaseAdapter;
   tenantId: string;
   interaction: FlowInteractionRow;
-  step: FlowRuntimeStep;
   policy: RuntimeConsentPolicyContent;
-  requestContext: FlowRequestContext;
   userId: string;
   decisions: Record<string, RuntimeConsentItemDecision>;
+  /** When the answers were given, if earlier than now (consent held until someone signed in). */
+  givenAtMs?: number;
+  /** Given before anyone had signed in: who was answering was not known then. */
+  heldBeforeSignIn?: boolean;
+  ipAddress?: string;
   ipHash?: string;
   userAgent?: string;
 }): Promise<void> {
-  const now = nowSeconds();
-  const { recipientType, recipientId } = consentRecordRecipient(input);
-  const releasedScopes =
-    input.requestContext.protocol === 'oidc' && input.requestContext.requested_scope.length > 0
-      ? JSON.stringify(input.requestContext.requested_scope)
-      : null;
-
+  if (input.policy.items.length === 0) return;
+  await resolveAccountDataContextFromHono(input.c, input.userId);
+  const account = createAccountAuthContextFromHono(input.c, input.tenantId).coreAdapter;
+  const decisions: Record<string, 'granted' | 'denied'> = {};
+  const targets: Record<string, { version_id: string; version: string }> = {};
   for (const item of input.policy.items) {
-    const itemDecision = input.decisions[item.statement_id] ?? {
-      decision: 'rejected',
-      selectedValue: null,
-    };
-    const bindingType = normalizeConsentRecordBindingType(item.binding_type, input.requestContext);
-    const resourceType = consentRecordResourceType(item, input.requestContext);
-    await input.db.execute(
-      // One record per interaction, step, statement and version: a retry of the same decision
-      // changes nothing, and a retry with another decision replaces it (the last one stands).
-      `INSERT INTO consent_records (
-        id, tenant_id, subject_user_id, actor_user_id, protocol, consent_kind,
-        client_id, saml_sp_id, recipient_type, recipient_id, binding_type, binding_key,
-        resource_type, resource_id, purpose_key, statement_id, statement_version, policy_id,
-        flow_id, flow_version_id, flow_node_id, decision, selected_value, selected_options_json,
-        released_scopes_json, released_claims_json, released_attributes_json, status, expires_at,
-        revoked_at, evidence_json, created_at, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(id) DO UPDATE SET
-        decision = excluded.decision,
-        selected_value = excluded.selected_value,
-        selected_options_json = excluded.selected_options_json,
-        released_scopes_json = excluded.released_scopes_json,
-        evidence_json = excluded.evidence_json,
-        updated_at = excluded.updated_at`,
-      [
-        await deterministicRecordId(
-          'consent',
-          input.interaction.id,
-          input.step.id,
-          item.statement_id,
-          item.version
-        ),
+    const decision = input.decisions[item.statement_id]?.decision;
+    if (input.givenAtMs !== undefined) {
+      const current = await readStatementConsentRecord(
+        account,
         input.tenantId,
         input.userId,
-        input.userId,
-        input.requestContext.protocol === 'direct' ? 'custom' : input.requestContext.protocol,
-        normalizeConsentRecordKind(item.category),
-        input.interaction.client_id,
-        input.interaction.saml_sp_id,
-        recipientType,
-        recipientId,
-        bindingType,
-        item.binding_value,
-        resourceType,
-        item.binding_value,
-        item.category,
-        item.statement_id,
-        item.version,
-        input.policy.id,
-        input.interaction.flow_id,
-        input.interaction.flow_version_id,
-        input.step.source_node_id,
-        itemDecision.decision,
-        itemDecision.selectedValue,
-        itemDecision.selectedValue ? JSON.stringify([itemDecision.selectedValue]) : null,
-        releasedScopes,
-        null,
-        null,
-        'active',
-        null,
-        null,
-        JSON.stringify({
-          source: 'flow_runtime',
-          interaction_id: input.interaction.id,
-          step_id: input.step.id,
-          node_id: input.step.source_node_id,
-          statement_slug: item.slug,
-          statement_version_id: item.version_id,
-          content_mode: item.content_mode,
-          checkbox_mode: item.checkbox_mode,
-          is_required: item.is_required,
-          selected_value: itemDecision.selectedValue,
-          attribute_value_display: item.attribute_value_display,
-          requested_scope: input.requestContext.requested_scope,
-          authorization_challenge_id: input.requestContext.authorization_challenge_id,
-          saml_request_id: input.requestContext.saml_request_id,
-          saml_sp_entity_id: input.requestContext.saml_sp_entity_id,
-          user_agent: input.userAgent,
-          ip_address_hash: input.ipHash,
-        }),
-        now,
-        now,
-      ]
-    );
+        item.statement_id
+      );
+      // Answered again since (a later step): the later answer stands.
+      if (current && current.updated_at > input.givenAtMs) continue;
+      // Answered before anyone knew who was answering, a box left unticked did not show the
+      // person's own agreement: it does not withdraw it.
+      if (input.heldBeforeSignIn && decision !== 'accepted' && current?.status === 'granted') {
+        continue;
+      }
+    }
+    decisions[item.statement_id] = decision === 'accepted' ? 'granted' : 'denied';
+    targets[item.statement_id] = { version_id: item.version_id, version: item.version };
+  }
+  if (Object.keys(decisions).length === 0) return;
+  await processConsentItemDecisions(
+    {
+      metadata: input.db,
+      account,
+    },
+    input.tenantId,
+    input.userId,
+    decisions,
+    {
+      ip_address: input.ipAddress || undefined,
+      user_agent: input.userAgent,
+      client_id: input.interaction.client_id ?? input.interaction.saml_sp_id ?? undefined,
+    },
+    input.ipHash,
+    targets,
+    {
+      env: input.c.env,
+      ...(input.givenAtMs !== undefined ? { givenAtMs: input.givenAtMs } : {}),
+    }
+  );
+}
+
+/**
+ * Prepares the profile answers of a `screen` step for `userId`: everything is checked first (the
+ * Identity Schema's type and rules for a custom attribute, the user's profile for a standard
+ * field), with nothing written; `write` then stores them (standard profile fields with
+ * `updateProfileFields`, custom attributes through the schema's checked write). Writing the same
+ * answers again (a retried submit) leaves the same values. Answers kept off the profile are
+ * never passed here.
+ */
+async function prepareRuntimeScreenProfileAnswers(input: {
+  c: AuthContext;
+  tenantId: string;
+  userId: string;
+  answers: RuntimeScreenAnswer[];
+}): Promise<{ ok: true; write: () => Promise<void> } | { ok: false; error: string }> {
+  const { c, tenantId, userId, answers } = input;
+  await resolveAccountDataContextFromHono(c, userId);
+  const sources = await resolveCustomClaimRuntimeSourcesFromHono(c, tenantId);
+  const schemaRows = await ensureDatabaseAdapter(
+    sources.schemaDb,
+    'flow-screen-answer-schemas'
+  ).query<{ field_key: string }>(
+    `SELECT field_key FROM custom_claim_schemas WHERE tenant_id = ? AND is_active = 1`,
+    [tenantId]
+  );
+  const customKeys = new Map(
+    schemaRows.map((row) => [runtimeAttributeKey(row.field_key), row.field_key] as const)
+  );
+  const split = splitProfileAnswers(answers, customKeys);
+  if (split.skipped.length > 0) {
+    getLogger(c).module('LOGIN-RUNTIME-FLOW').info('Screen answers not stored to the profile', {
+      action: 'flow_screen_answers',
+      skipped_fields: split.skipped,
+    });
+  }
+
+  const validation =
+    Object.keys(split.custom).length > 0
+      ? await validateCustomClaimWrite({
+          db: sources.nonPiiDb,
+          dbPii: sources.piiDb,
+          schemaDb: sources.schemaDb,
+          tenantId,
+          userId,
+          submitted: split.custom,
+          requireCompleteRecord: false,
+          mergeExistingValues: false,
+        })
+      : null;
+  if (validation && !validation.ok) return { ok: false, error: validation.error };
+  // An answer never clears a stored value: one the schema reads as empty (such as `[]`) is not
+  // an answer, and is refused rather than deleting what is stored.
+  if (
+    validation &&
+    (validation.nonPiiKeysToDelete.length > 0 || validation.piiKeysToDelete.length > 0)
+  ) {
+    const key = [...validation.nonPiiKeysToDelete, ...validation.piiKeysToDelete][0];
+    return { ok: false, error: `The answer for ${key} is empty` };
+  }
+
+  const hasProfile = Object.keys(split.profile).length > 0;
+  const users = new CanonicalRuntimeUserStore({
+    coreAdapter: createAccountAuthContextFromHono(c, tenantId).coreAdapter,
+    piiAdapter: createPIIContextFromHono(c, tenantId).defaultPiiAdapter,
+    tenantId,
+  });
+  if (hasProfile && !(await users.hasProfile(userId))) {
+    return { ok: false, error: 'The profile cannot be updated' };
+  }
+
+  return {
+    ok: true,
+    write: async () => {
+      if (hasProfile && !(await users.updateProfileFields(userId, split.profile))) {
+        throw new Error('flow_screen_profile_unavailable');
+      }
+      if (validation) {
+        await persistCustomClaimWrite({
+          db: sources.nonPiiDb,
+          dbPii: sources.piiDb,
+          schemaDb: sources.schemaDb,
+          tenantId,
+          userId,
+          validation,
+        });
+      }
+    },
+  };
+}
+
+/** The interaction's context with a screen step's choices set (an empty set removes them). */
+function withRuntimeScreenAnswers(
+  context: Record<string, unknown>,
+  stepId: string,
+  answers: Record<string, ScreenAnswerValue>
+): Record<string, unknown> {
+  // The step moves to the end each time it is answered: the list is in the order of the last
+  // answers, and a key answered on two steps reads the latest (see screenAnswerEntriesOf).
+  const entries = screenAnswerEntriesOf(context.screen_answers).filter(
+    (entry) => entry.step_id !== stepId
+  );
+  if (Object.keys(answers).length > 0) entries.push({ step_id: stepId, answers });
+  const next = { ...context };
+  if (entries.length > 0) next.screen_answers = entries;
+  else delete next.screen_answers;
+  return next;
+}
+
+/** The interaction's context without any screen step's choices. */
+function withoutRuntimeScreenAnswers(context: Record<string, unknown>): Record<string, unknown> {
+  const next = { ...context };
+  delete next.screen_answers;
+  return next;
+}
+
+/**
+ * Publishes `flow.screen.submitted` for a saved screen step, without being waited for (its
+ * failure is logged). It carries the answers going to the Flow, free text included, so it is not
+ * written to the audit log (which keeps an event's data).
+ */
+function scheduleScreenSubmittedEvent(
+  c: AuthContext,
+  input: {
+    tenantId: string;
+    interaction: FlowInteractionRow;
+    step: FlowRuntimeStep;
+    userId: string | null;
+    submissionId: string;
+    answers: Record<string, ScreenAnswerValue>;
+  }
+): void {
+  const screen = runtimeStepScreenIdentity(input.step);
+  if (!screen) return;
+  const warn = (failure: string) =>
+    getLogger(c).module('LOGIN-RUNTIME-FLOW').warn('Failed to publish flow.screen.submitted', {
+      action: 'event_publish',
+      interaction_id: input.interaction.id,
+      failure,
+    });
+  const delivery = publishEvent(
+    c,
+    {
+      type: FLOW_EVENTS.SCREEN_SUBMITTED,
+      tenantId: input.tenantId,
+      data: {
+        interactionId: input.interaction.id,
+        flowId: input.interaction.flow_id,
+        flowVersionId: input.interaction.flow_version_id,
+        stepId: input.step.id,
+        submissionId: input.submissionId,
+        screenId: screen.id,
+        screenKey: screen.screen_key,
+        userId: input.userId,
+        answers: input.answers,
+      } satisfies FlowScreenSubmittedEventData,
+    },
+    { skipAuditLog: true }
+  )
+    .then((result) => {
+      // Never the answers: what failed, and where.
+      if (!result.success) {
+        warn((result.errors ?? []).map((failure) => `${failure.target}:${failure.name}`).join(','));
+      }
+    })
+    .catch((error: unknown) => warn(error instanceof Error ? error.name : 'unknown'));
+  if (c.executionCtx && typeof c.executionCtx.waitUntil === 'function') {
+    c.executionCtx.waitUntil(delivery);
   }
 }
 
-/** Exported for the tests of how records are written. */
-export async function insertDestinationFieldConsentRecord(input: {
-  db: DatabaseAdapter;
-  tenantId: string;
-  interaction: FlowInteractionRow;
-  step: FlowRuntimeStep;
-  policyId: string;
-  requestContext: FlowRequestContext;
-  userId: string;
-  consent: RuntimeDestinationFieldConsentContent;
-  selectedFields: string[];
-  /**
-   * The consent version that applies as this is written (read just before, not the one this
-   * record is in): the record in that version is the one that stands. A record in another version
-   * (a request delayed past a change of the terms) is written but does not displace it.
-   */
-  currentConsentVersion?: string;
-  ipHash?: string;
-  userAgent?: string;
-}): Promise<void> {
-  const now = nowSeconds();
-  const { recipientType, recipientId } = consentRecordRecipient(input);
-  const destinationRecipientId =
-    input.consent.destination_type === 'saml'
-      ? (input.requestContext.saml_sp_entity_id ?? recipientId)
-      : recipientId;
-  const releasedScopes =
-    input.requestContext.protocol === 'oidc' && input.requestContext.requested_scope.length > 0
-      ? JSON.stringify(input.requestContext.requested_scope)
-      : null;
-  const releasedClaims =
-    input.consent.destination_type === 'oidc' ? JSON.stringify(input.selectedFields) : null;
-  const releasedAttributes =
-    input.consent.destination_type === 'saml' ? JSON.stringify(input.selectedFields) : null;
+/** Whether `userId` is a registered account (not a guest, and known to the profile store). */
+async function isRegisteredRuntimeUser(
+  c: AuthContext,
+  tenantId: string,
+  userId: string
+): Promise<boolean> {
+  await resolveAccountDataContextFromHono(c, userId);
+  const user = await new CanonicalRuntimeUserStore({
+    coreAdapter: createAccountAuthContextFromHono(c, tenantId).coreAdapter,
+    piiAdapter: createPIIContextFromHono(c, tenantId).defaultPiiAdapter,
+    tenantId,
+  }).findById(userId);
+  return user?.registration_state === 'registered';
+}
 
-  // One record per interaction, step, profile and consent version: a retry updates it (the last
-  // selection stands). Afterwards every active record of the binding but one is retired, in one
-  // statement, the record just written included. The one that stands is the one in the consent
-  // version that applies (read just before, not the version this record is in), and then the latest
-  // by (created_at, id): a record written late in an older version does not displace one in the
-  // version that applies, and a retry of an older record does not retire a newer one. A reader asks
-  // for the version that applies, and then takes the same order.
-  const recordId = await deterministicRecordId(
-    'consent_destination',
-    input.interaction.id,
-    input.step.id,
-    input.consent.profile_id,
-    input.consent.profile_version_id,
-    input.consent.consent_version
-  );
-  await input.db.execute(
-    `INSERT INTO consent_records (
-      id, tenant_id, subject_user_id, actor_user_id, protocol, consent_kind,
-      client_id, saml_sp_id, recipient_type, recipient_id, binding_type, binding_key,
-      resource_type, resource_id, purpose_key, statement_id, statement_version, policy_id,
-      flow_id, flow_version_id, flow_node_id, decision, selected_value, selected_options_json,
-      released_scopes_json, released_claims_json, released_attributes_json, status, expires_at,
-      revoked_at, evidence_json, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT(id) DO UPDATE SET
-      selected_options_json = excluded.selected_options_json,
-      released_scopes_json = excluded.released_scopes_json,
-      released_claims_json = excluded.released_claims_json,
-      released_attributes_json = excluded.released_attributes_json,
-      evidence_json = excluded.evidence_json,
-      updated_at = excluded.updated_at`,
+/**
+ * Stores a screen step's response record for `userId`, in their PII database: one row per visit
+ * of the step (keyed by the step's row), so a retried submit replaces its own answers instead of
+ * adding a row, and a row is never moved to another user or tenant.
+ */
+async function writeRuntimeScreenResponse(input: {
+  c: AuthContext;
+  tenantId: string;
+  userId: string;
+  screen: { id: string; screen_key: string };
+  interaction: FlowInteractionRow;
+  stepId: string;
+  stepRowId: string;
+  answers: Record<string, ScreenAnswerValue>;
+}): Promise<void> {
+  const { c, tenantId, userId } = input;
+  await resolveAccountDataContextFromHono(c, userId);
+  const pii = createPIIContextFromHono(c, tenantId).defaultPiiAdapter;
+  const now = Date.now();
+  // Not for an account being deleted: its tombstone is written before its PII is erased, so a
+  // record written first is erased with the rest, and none is written after. Nor for a guest
+  // being erased (the handler keeps no guest record; the database refuses one under erasure).
+  await pii.execute(
+    `INSERT INTO screen_responses (
+       id, tenant_id, user_id, screen_id, screen_key, flow_id, flow_version_id, interaction_id,
+       step_id, answers_json, created_at, updated_at
+     )
+     SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+      WHERE NOT EXISTS (
+        SELECT 1 FROM users_pii_tombstone WHERE tenant_id = ? AND id = ?
+      ) AND NOT EXISTS (
+        SELECT 1 FROM guest_pii_erasure_markers WHERE tenant_id = ? AND user_id = ?
+      )
+     ON CONFLICT (id) DO UPDATE SET answers_json = excluded.answers_json,
+       updated_at = excluded.updated_at
+     WHERE screen_responses.tenant_id = excluded.tenant_id
+       AND screen_responses.user_id = excluded.user_id`,
     [
-      recordId,
-      input.tenantId,
-      input.userId,
-      input.userId,
-      input.requestContext.protocol,
-      input.consent.destination_type === 'oidc' ? 'scope_claim_release' : 'attribute_release',
-      input.interaction.client_id,
-      input.interaction.saml_sp_id,
-      recipientType,
-      destinationRecipientId,
-      'destination_field_mapping_set',
-      input.consent.profile_id,
-      input.consent.destination_type === 'oidc' ? 'userinfo' : 'saml_attributes',
-      input.consent.profile_id,
-      'destination_field_release',
-      `destination_profile:${input.consent.profile_id}`,
-      input.consent.consent_version,
-      input.policyId,
+      input.stepRowId,
+      tenantId,
+      userId,
+      input.screen.id,
+      input.screen.screen_key,
       input.interaction.flow_id,
       input.interaction.flow_version_id,
-      input.step.source_node_id,
-      'selected',
-      null,
-      JSON.stringify(input.selectedFields),
-      releasedScopes,
-      releasedClaims,
-      releasedAttributes,
-      'active',
-      null,
-      null,
-      JSON.stringify({
-        source: 'flow_runtime',
-        interaction_id: input.interaction.id,
-        step_id: input.step.id,
-        node_id: input.step.source_node_id,
-        destination_profile_id: input.consent.profile_id,
-        destination_profile_version_id: input.consent.profile_version_id,
-        selected_field_keys: input.selectedFields,
-        // What the user was asked about, so a later request that asks about more is told apart
-        // from one for which a field was declined.
-        presented_field_keys: input.consent.fields.map((field) => field.key),
-        saml_request_id: input.requestContext.saml_request_id,
-        user_agent: input.userAgent,
-        ip_address_hash: input.ipHash,
-      }),
+      input.interaction.id,
+      input.stepId,
+      JSON.stringify(input.answers),
       now,
       now,
+      tenantId,
+      userId,
+      tenantId,
+      userId,
     ]
   );
-  const bindingMatch = `tenant_id = ?
-        AND subject_user_id = ?
-        AND protocol = ?
-        AND recipient_type = ?
-        AND ((recipient_id = ?) OR (recipient_id IS NULL AND ? IS NULL))
-        AND binding_type = 'destination_field_mapping_set'
-        AND binding_key = ?
-        AND status = 'active'`;
-  const bindingParams = [
-    input.tenantId,
-    input.userId,
-    input.requestContext.protocol,
-    recipientType,
-    destinationRecipientId,
-    destinationRecipientId,
-    input.consent.profile_id,
-  ];
-  await input.db.execute(
-    `UPDATE consent_records
-        SET status = 'superseded', updated_at = ?
-      WHERE ${bindingMatch}
-        AND id <> (
-          SELECT id FROM consent_records
-           WHERE ${bindingMatch}
-           ORDER BY CASE WHEN statement_version = ? THEN 0 ELSE 1 END, created_at DESC, id DESC
-           LIMIT 1
-        )`,
-    [
-      now,
-      ...bindingParams,
-      ...bindingParams,
-      input.currentConsentVersion ?? input.consent.consent_version,
-    ]
+}
+
+/** Removes what an earlier submit of this visit of a step kept for `userId` (a visit left empty). */
+async function clearRuntimeScreenResponse(
+  c: AuthContext,
+  tenantId: string,
+  userId: string,
+  stepRowId: string
+): Promise<void> {
+  await resolveAccountDataContextFromHono(c, userId);
+  await createPIIContextFromHono(c, tenantId).defaultPiiAdapter.execute(
+    `DELETE FROM screen_responses WHERE tenant_id = ? AND user_id = ? AND id = ?`,
+    [tenantId, userId, stepRowId]
+  );
+}
+
+/** The screen a step shows, as the server resolved it: its id and key (null if it has none). */
+function runtimeStepScreenIdentity(
+  step: FlowRuntimeStep
+): { id: string; screen_key: string } | null {
+  const screen = parseJsonRecord(parseJsonRecord(step.config).screen);
+  const id = readString(screen.id, 200);
+  const key = readString(screen.screen_key, 200);
+  return id && key ? { id, screen_key: key } : null;
+}
+
+function screenAnswerError(
+  c: AuthContext,
+  interactionId: string,
+  problem: RuntimeScreenAnswerProblem | 'invalid_profile_value',
+  field: string | null,
+  description: string
+) {
+  return c.json(
+    {
+      error: 'invalid_screen_answers',
+      error_description: description,
+      error_code: 'AR_FLOW_SCREEN_ANSWERS_INVALID',
+      category: 'recoverable' satisfies FlowRuntimeErrorCategory,
+      action: 'retry_step' satisfies FlowRuntimeErrorAction,
+      interaction_id: interactionId,
+      problem,
+      field,
+    },
+    400
   );
 }
 
@@ -4186,6 +4399,8 @@ async function persistRuntimeConsentStep(input: {
   submitInput: unknown;
   /** The session the challenge accepts as proof, if any (see resolveSessionForChallenge). */
   session: Session | null;
+  /** The submit's claim on the interaction (claimRuntimeSubmit). */
+  claimId: string;
 }): Promise<{
   ok: boolean;
   response?: Response;
@@ -4194,10 +4409,9 @@ async function persistRuntimeConsentStep(input: {
   held?: HeldRuntimeConsent;
 }> {
   const requestContext = getRequestContextFromInteraction(input.interaction);
-  const destinationFieldConsent = readRuntimeDestinationFieldConsent(input.step);
   const config = parseJsonRecord(input.step.config);
-  const policyId = readString(config.consent_policy_ref, 200);
-  if (!policyId) {
+  const consentStatements = readFlowConsentStatements(config);
+  if (!consentStatements?.length) {
     if (input.step.component !== 'consent_policy') return { ok: true };
     return {
       ok: false,
@@ -4205,7 +4419,7 @@ async function persistRuntimeConsentStep(input: {
         input.c,
         409,
         'invalid_consent_policy',
-        'Consent policy is not configured for this Flow step',
+        'No consent statements are configured for this Flow step',
         'AR_FLOW_CONSENT_POLICY_MISSING',
         'configuration_error',
         'contact_administrator',
@@ -4227,28 +4441,24 @@ async function persistRuntimeConsentStep(input: {
     };
   }
 
-  const policy = await resolveRuntimeConsentPolicyContent(
+  const configured = await resolveRuntimeConsentStatementsContent(
     input.db,
     input.tenantId,
-    policyId,
+    input.step.id,
+    consentStatements ?? [],
     requestContext
   );
-  if (!policy) {
-    return {
-      ok: false,
-      response: runtimeError(
-        input.c,
-        409,
-        'invalid_consent_policy',
-        'Consent policy is unavailable',
-        'AR_FLOW_CONSENT_POLICY_UNAVAILABLE',
-        'configuration_error',
-        'contact_administrator',
-        input.interaction.id
-      ),
-    };
-  }
-
+  // What is asked of someone signed in leaves out what they have answered already (as when it is
+  // shown): those are neither required again nor recorded again.
+  const policy = input.session?.userId
+    ? await withoutAnsweredStatements({
+        c: input.c,
+        db: input.db,
+        tenantId: input.tenantId,
+        userId: input.session.userId,
+        policy: configured,
+      })
+    : configured;
   // What is accepted is what was shown: if the terms are not those the contract of this
   // interaction was prepared with (changed since, or the contract came from a cache that is behind),
   // nothing is accepted, and the browser is asked to resume with a contract prepared anew.
@@ -4257,11 +4467,19 @@ async function persistRuntimeConsentStep(input: {
   )[input.step.id];
   if (
     typeof presented === 'string' &&
-    presented !== consentStepKey(policy, destinationFieldConsent)
+    // Kept from the contract, which lists every statement the step asks for: judged against all of
+    // them (what was answered already is left out only of what is required and recorded).
+    presented !== consentStepKey(configured, null)
   ) {
     return {
       ok: false,
-      response: await consentChangedResponse(input.c, input.db, input.tenantId, input.interaction),
+      response: await consentChangedResponse(
+        input.c,
+        input.db,
+        input.tenantId,
+        input.interaction,
+        input.claimId
+      ),
     };
   }
 
@@ -4291,7 +4509,6 @@ async function persistRuntimeConsentStep(input: {
 
   const submitted = readConsentDecisionMap(input.submitInput);
   const submittedSelectedValues = readConsentSelectedValueMap(input.submitInput);
-  const submittedDestinationFields = readDestinationFieldDecisionMap(input.submitInput);
   const decisions = Object.fromEntries(
     policy.items.map((item) => [
       item.statement_id,
@@ -4320,39 +4537,11 @@ async function persistRuntimeConsentStep(input: {
       ),
     };
   }
-  const missingRequiredDestinationFields = destinationFieldConsent?.fields.filter(
-    (field) => field.required && submittedDestinationFields[field.key] !== true
-  );
-  if (missingRequiredDestinationFields && missingRequiredDestinationFields.length > 0) {
-    return {
-      ok: false,
-      response: runtimeError(
-        input.c,
-        400,
-        'consent_required',
-        'Required destination fields must be granted',
-        'AR_FLOW_DESTINATION_FIELD_CONSENT_REQUIRED',
-        'recoverable',
-        'retry_step',
-        input.interaction.id
-      ),
-    };
-  }
-
   // What was validated, and for which statements and versions: this is what gets recorded.
   const given: HeldRuntimeConsent = {
     policy,
     decisions,
-    ...(destinationFieldConsent
-      ? {
-          destination: {
-            consent: destinationFieldConsent,
-            selected_fields: destinationFieldConsent.fields
-              .filter((field) => field.required || submittedDestinationFields[field.key] === true)
-              .map((field) => field.key),
-          },
-        }
-      : {}),
+    given_at_ms: Date.now(),
   };
 
   if (!userId) {
@@ -4370,6 +4559,7 @@ async function persistRuntimeConsentStep(input: {
     requestContext,
     consent: given,
     userId,
+    claimId: input.claimId,
   });
   return recorded.ok ? { ok: true, userId } : recorded;
 }
@@ -4441,6 +4631,10 @@ async function recordRuntimeConsent(input: {
   requestContext: FlowRequestContext;
   consent: HeldRuntimeConsent;
   userId: string;
+  /** The submit's claim on the interaction (claimRuntimeSubmit). */
+  claimId: string;
+  /** Consent held from before sign-in, recorded now (see recordFlowStatementConsents). */
+  heldBeforeSignIn?: boolean;
 }): Promise<{ ok: true } | { ok: false; response: Response }> {
   if (!(await claimInteractionUser(input.db, input.tenantId, input.interaction, input.userId))) {
     return {
@@ -4456,58 +4650,55 @@ async function recordRuntimeConsent(input: {
     ? await hashIpAddress(ipAddress, input.tenantId, input.c.env.KV ?? null, input.c.env)
     : undefined;
   const userAgent = getRequestHeader(input.c, 'User-Agent');
-  await insertFlowConsentRecords({
-    db: input.db,
-    tenantId: input.tenantId,
-    interaction: input.interaction,
-    step: input.step,
-    policy: input.consent.policy,
-    requestContext: input.requestContext,
-    userId: input.userId,
-    decisions: input.consent.decisions,
-    ipHash,
-    userAgent,
-  });
-  if (input.consent.destination) {
-    // The version that applies now: this record may be in an older one.
-    const applicable = await resolveRuntimeDestinationFieldConsent(
-      input.c,
-      input.db,
-      input.tenantId,
-      input.requestContext
-    );
-    await insertDestinationFieldConsentRecord({
+  try {
+    await recordFlowStatementConsents({
+      c: input.c,
       db: input.db,
       tenantId: input.tenantId,
       interaction: input.interaction,
-      step: input.step,
-      policyId: input.consent.policy.id,
-      requestContext: input.requestContext,
+      policy: input.consent.policy,
+      ...(typeof input.consent.given_at_ms === 'number'
+        ? { givenAtMs: input.consent.given_at_ms }
+        : {}),
       userId: input.userId,
-      consent: input.consent.destination.consent,
-      selectedFields: input.consent.destination.selected_fields,
-      currentConsentVersion:
-        applicable?.profile_id === input.consent.destination.consent.profile_id
-          ? applicable.consent_version
-          : undefined,
+      decisions: input.consent.decisions,
+      ...(input.heldBeforeSignIn ? { heldBeforeSignIn: true } : {}),
+      ipAddress,
       ipHash,
       userAgent,
     });
+  } catch (error) {
+    // A statement was published anew (or retired) after it was shown: nothing of it is recorded,
+    // and it is asked for again.
+    if (
+      error instanceof Error &&
+      ['document_changed', 'statement_consent_transition_rejected'].includes(error.message)
+    ) {
+      return {
+        ok: false,
+        response: await consentChangedResponse(
+          input.c,
+          input.db,
+          input.tenantId,
+          input.interaction,
+          input.claimId
+        ),
+      };
+    }
+    throw error;
   }
   return { ok: true };
 }
 
 /**
- * What the consent steps of a contract ask, by step: the statements, their versions and terms, the
- * destination fields. Kept with the interaction as what its browser was shown.
+ * What the consent steps of a contract ask, by step: the statements, their versions and terms. Kept with the interaction as what its browser was shown.
  */
 function consentPresentedKeys(contract: FlowRuntimeContract): Record<string, string> {
   const keys: Record<string, string> = {};
   for (const step of contract.ui.steps) {
     const policy = readRuntimeConsentPolicyContent(step);
-    const destination = readRuntimeDestinationFieldConsent(step);
-    if (!policy && !destination) continue;
-    keys[step.id] = consentStepKey(policy, destination);
+    if (!policy) continue;
+    keys[step.id] = consentStepKey(policy, null);
   }
   return keys;
 }
@@ -4521,10 +4712,16 @@ async function consentChangedResponse(
   c: AuthContext,
   db: DatabaseAdapter,
   tenantId: string,
-  interaction: FlowInteractionRow
+  interaction: FlowInteractionRow,
+  claimId: string
 ) {
-  await db.execute(
-    `UPDATE flow_interactions SET context_json = ?, updated_at = ? WHERE tenant_id = ? AND id = ?`,
+  const written = await db.execute(
+    // Only while it is open: a context read before it ended is not written back over the one it
+    // ended with (its screen answers are removed then). And only under the submit's claim: the
+    // context it read is then still the one stored.
+    `UPDATE flow_interactions SET context_json = ?, updated_at = ?
+      WHERE tenant_id = ? AND id = ? AND state IN ('created', 'active')
+        AND submit_claim_id = ? AND submit_claim_expires_at IS NOT NULL`,
     [
       JSON.stringify({
         ...parseJsonObject(interaction.context_json),
@@ -4533,8 +4730,10 @@ async function consentChangedResponse(
       nowSeconds(),
       tenantId,
       interaction.id,
+      claimId,
     ]
   );
+  if ((written.rowsAffected ?? 0) === 0) return stepConflictError(c, interaction.id);
   return runtimeError(
     c,
     400,
@@ -4561,6 +4760,8 @@ async function recordHeldRuntimeConsent(input: {
   runtime: FlowRuntimeContract;
   requestContext: FlowRequestContext;
   session: Session;
+  /** The submit's claim on the interaction (claimRuntimeSubmit). */
+  claimId: string;
 }): Promise<{ response?: Response }> {
   const rows = await input.db.query<{ id: string; step_id: string; state_json: string | null }>(
     `SELECT id, step_id, state_json
@@ -4569,26 +4770,50 @@ async function recordHeldRuntimeConsent(input: {
         AND state_json LIKE '%"held_consent"%'`,
     [input.tenantId, input.interaction.id]
   );
-  for (const row of rows ?? []) {
+  // The latest held answer first: an earlier one for the same statement then finds it recorded
+  // after it was given and leaves it (the last answer stands).
+  const heldAt = (row: { state_json: string | null }) => {
+    const held = parseJsonRecord(row.state_json).held_consent as HeldRuntimeConsent | undefined;
+    return typeof held?.given_at_ms === 'number' ? held.given_at_ms : 0;
+  };
+  const ordered = [...(rows ?? [])].sort((left, right) => heldAt(right) - heldAt(left));
+  // For each statement, only its latest held answer is recorded: an earlier one is left out here,
+  // whatever the latest one changes in the record (it may change nothing).
+  const latestFor = new Map<string, string>();
+  for (const row of ordered) {
+    const held = parseJsonRecord(row.state_json).held_consent as HeldRuntimeConsent | undefined;
+    for (const statementId of Object.keys(held?.decisions ?? {})) {
+      if (!latestFor.has(statementId)) latestFor.set(statementId, row.id);
+    }
+  }
+  for (const row of ordered) {
     const state = parseJsonRecord(row.state_json);
     const held = state.held_consent as HeldRuntimeConsent | undefined;
     const step = input.runtime.ui.steps.find((candidate) => candidate.id === row.step_id);
     if (!held?.policy || !held.decisions || !step) continue;
 
-    const current = await resolveRuntimeConsentPolicyContent(
-      input.db,
-      input.tenantId,
-      held.policy.id,
-      input.requestContext
-    );
-    const currentDestination = readRuntimeDestinationFieldConsent(step);
+    const heldStatements = readFlowConsentStatements(step.config);
+    const current = heldStatements?.length
+      ? await resolveRuntimeConsentStatementsContent(
+          input.db,
+          input.tenantId,
+          step.id,
+          heldStatements,
+          input.requestContext
+        )
+      : null;
+    // A statement answered again in a later held answer is judged (and recorded) by that one only.
+    const ownItem = (item: { statement_id: string }) =>
+      latestFor.get(item.statement_id) === row.id || !(item.statement_id in held.decisions);
+    const currentOwn = current ? { ...current, items: current.items.filter(ownItem) } : null;
+    const heldOwn = { ...held.policy, items: held.policy.items.filter(ownItem) };
     // What was accepted must still be what is asked: the same statements in the same versions and
     // terms (required or not, how they are agreed to), and, judged by what is asked now, nothing
     // required that was not given.
     if (
-      !current ||
-      consentPresentationKey(current) !== consentPresentationKey(held.policy) ||
-      current.items.some((item) => {
+      !currentOwn ||
+      consentPresentationKey(currentOwn) !== consentPresentationKey(heldOwn) ||
+      currentOwn.items.some((item) => {
         const decision = held.decisions[item.statement_id];
         return (
           !decision ||
@@ -4597,38 +4822,55 @@ async function recordHeldRuntimeConsent(input: {
           (decision.selectedValue !== null &&
             !consentOptionValueSet(item).has(decision.selectedValue))
         );
-      }) ||
-      (held.destination &&
-        (!currentDestination ||
-          destinationPresentationKey(currentDestination) !==
-            destinationPresentationKey(held.destination.consent) ||
-          currentDestination.fields.some(
-            (field) => field.required && !held.destination?.selected_fields.includes(field.key)
-          )))
+      })
     ) {
       // The consent is asked for again: the interaction goes back to the step that took it (the
-      // signed-in browser resumes there), with nothing held.
-      await input.db.transaction(async (tx) => {
-        await tx.execute(
-          `UPDATE flow_interaction_steps
-              SET state = 'waiting_input', selected_handle = NULL, state_json = NULL, updated_at = ?
-            WHERE tenant_id = ? AND id = ?`,
-          [nowSeconds(), input.tenantId, row.id]
-        );
-        await tx.execute(
+      // signed-in browser resumes there), with nothing held. Only under the submit's claim, as
+      // its step is saved: the interaction first, the step row only if it was moved.
+      const rewound = await writeAtomically(input.db, (write) => {
+        write(
           `UPDATE flow_interactions
               SET state = 'active', current_node_id = ?, current_step_id = ?, updated_at = ?,
                   completed_at = NULL
-            WHERE tenant_id = ? AND id = ?`,
-          [step.source_node_id, step.id, nowSeconds(), input.tenantId, input.interaction.id]
+            WHERE tenant_id = ? AND id = ? AND state IN ('created', 'active')
+              AND submit_claim_id = ? AND submit_claim_expires_at IS NOT NULL`,
+          [
+            step.source_node_id,
+            step.id,
+            nowSeconds(),
+            input.tenantId,
+            input.interaction.id,
+            input.claimId,
+          ]
+        );
+        write(
+          `UPDATE flow_interaction_steps
+              SET state = 'waiting_input', selected_handle = NULL, state_json = NULL, updated_at = ?
+            WHERE tenant_id = ? AND id = ?
+              AND EXISTS (
+                SELECT 1 FROM flow_interactions
+                 WHERE tenant_id = ? AND id = ? AND submit_claim_id = ?
+                   AND submit_claim_expires_at IS NOT NULL)`,
+          [
+            nowSeconds(),
+            input.tenantId,
+            row.id,
+            input.tenantId,
+            input.interaction.id,
+            input.claimId,
+          ]
         );
       });
+      if ((rewound[0]?.rowsAffected ?? 0) === 0) {
+        return { response: stepConflictError(input.c, input.interaction.id) };
+      }
       return {
         response: await consentChangedResponse(
           input.c,
           input.db,
           input.tenantId,
-          input.interaction
+          input.interaction,
+          input.claimId
         ),
       };
     }
@@ -4643,20 +4885,33 @@ async function recordHeldRuntimeConsent(input: {
       interaction: input.interaction,
       step,
       requestContext: input.requestContext,
-      consent: held,
+      consent: { ...held, policy: heldOwn },
       userId: input.session.userId,
+      claimId: input.claimId,
+      heldBeforeSignIn: true,
     });
     if (!recorded.ok) return { response: recorded.response };
-    await input.db.execute(
+    // Over the state read, only under the submit's claim (nothing else writes the row then).
+    const marked = await input.db.execute(
       `UPDATE flow_interaction_steps SET state_json = ?, updated_at = ?
-        WHERE tenant_id = ? AND id = ?`,
+        WHERE tenant_id = ? AND id = ?
+          AND EXISTS (
+            SELECT 1 FROM flow_interactions
+             WHERE tenant_id = ? AND id = ? AND state IN ('created', 'active')
+               AND submit_claim_id = ? AND submit_claim_expires_at IS NOT NULL)`,
       [
         JSON.stringify({ ...state, held_consent_recorded: true }),
         nowSeconds(),
         input.tenantId,
         row.id,
+        input.tenantId,
+        input.interaction.id,
+        input.claimId,
       ]
     );
+    if ((marked.rowsAffected ?? 0) === 0) {
+      return { response: stepConflictError(input.c, input.interaction.id) };
+    }
   }
   return {};
 }
@@ -4669,14 +4924,8 @@ export async function cleanupExpiredFlowInteractions(
   const now = options.now ?? nowSeconds();
   const retentionSeconds = Math.max(0, options.retentionSeconds ?? 24 * 60 * 60);
   const cutoff = now - retentionSeconds;
-  const expiredResult = await db.execute(
-    `UPDATE flow_interactions
-     SET state = 'expired', updated_at = ?
-     WHERE tenant_id = ?
-       AND state IN ('created', 'active')
-       AND expires_at <= ?`,
-    [now, tenantId, now]
-  );
+  // Expired with their screen answers removed, as the scheduled maintenance does.
+  const expired = await expireFlowInteractions(db, tenantId, now);
   const deletedStepsResult = await db.execute(
     `DELETE FROM flow_interaction_steps
      WHERE tenant_id = ?
@@ -4691,10 +4940,13 @@ export async function cleanupExpiredFlowInteractions(
   );
 
   return {
-    expired: expiredResult.rowsAffected ?? 0,
+    expired,
     deletedSteps: deletedStepsResult.rowsAffected ?? 0,
   };
 }
+
+/** The waits (ms) before a resume reads its interaction again (see resumeInteractionOnce). */
+const RESUME_RETRY_DELAYS_MS = [100, 200, 400, 800];
 
 async function resumeInteraction(
   c: AuthContext,
@@ -4703,14 +4955,54 @@ async function resumeInteraction(
   interactionId: string,
   submittedContractHash: string | null,
   submittedSignature: string | null,
-  requestedLocale: string | null
+  requestedLocale: string | null,
+  resumeAuthentication?: unknown
 ) {
+  for (let attempt = 0; ; attempt += 1) {
+    const resumed = await resumeInteractionOnce(
+      c,
+      db,
+      tenantId,
+      interactionId,
+      submittedContractHash,
+      submittedSignature,
+      requestedLocale,
+      resumeAuthentication
+    );
+    if (resumed !== 'busy') return resumed;
+    const delay = RESUME_RETRY_DELAYS_MS[attempt];
+    // A submit that keeps the step longer than this: the browser loads the interaction again.
+    if (delay === undefined) return stepConflictError(c, interactionId);
+    await new Promise((resolve) => setTimeout(resolve, delay));
+  }
+}
+
+/**
+ * One reading of the interaction for a resume. `busy` when a submit holds the interaction or it
+ * changed after it was read: what the resume writes (the context, the contract) is written over
+ * what it read only, never over what a submit saved meanwhile, and a submit's own write is not
+ * undone by it while the submit holds the step.
+ */
+async function resumeInteractionOnce(
+  c: AuthContext,
+  db: DatabaseAdapter,
+  tenantId: string,
+  interactionId: string,
+  submittedContractHash: string | null,
+  submittedSignature: string | null,
+  requestedLocale: string | null,
+  resumeAuthentication?: unknown
+): Promise<Response | 'busy'> {
   const now = nowSeconds();
-  const interaction = await db.queryOne<FlowInteractionRow>(
+  const interaction = await db.queryOne<
+    FlowInteractionRow & { submit_claim_expires_at: number | null }
+  >(
     `SELECT id, flow_id, flow_version_id, user_id, client_id, saml_sp_id, state, current_node_id,
-            current_step_id, context_json, contract_hash, signature, expires_at
+            current_step_id, context_json, contract_hash, signature, expires_at,
+            submit_claim_expires_at,
+            ${loginUiAvailabilitySql('flow_interactions.tenant_id', 'flow_interactions.saml_sp_id')}
      FROM flow_interactions
-     WHERE tenant_id = ? AND id = ? AND state IN ('created', 'active') AND expires_at > ?`,
+     WHERE tenant_id = ? AND id = ? AND state IN ('created', 'active', 'completed') AND expires_at > ?`,
     [tenantId, interactionId, now]
   );
   if (!interaction) {
@@ -4752,6 +5044,43 @@ async function resumeInteraction(
       interactionId
     );
   }
+  let recoveredOutput: Record<string, unknown> | null = null;
+  if (interaction.state === 'completed') {
+    const stored = parseJsonObject(interaction.context_json).completed_result;
+    const result =
+      stored && typeof stored === 'object' && !Array.isArray(stored)
+        ? (stored as Record<string, unknown>)
+        : {};
+    const output = result.output;
+    const session = await getCurrentSession(c, tenantId);
+    // A signed pointer alone must never disclose a protocol continuation. Require the same
+    // live session that completed this interaction, not another session of the same person.
+    if (
+      !session ||
+      session.userId !== interaction.user_id ||
+      typeof result.session_hash !== 'string' ||
+      !constantTimeStringEqual(
+        result.session_hash,
+        await sha256Base64Url(`${tenantId}:${interaction.id}:${session.id}`)
+      ) ||
+      !output ||
+      typeof output !== 'object' ||
+      Array.isArray(output) ||
+      typeof (output as Record<string, unknown>).action !== 'string'
+    ) {
+      return jsonError(
+        c,
+        404,
+        'interaction_not_found',
+        'Flow interaction was not found or expired'
+      );
+    }
+    recoveredOutput = output as Record<string, unknown>;
+  }
+  // A submit is saving the step: it is read again once the submit is done.
+  if (interaction.submit_claim_expires_at !== null && interaction.submit_claim_expires_at > now) {
+    return 'busy';
+  }
 
   const version = await getFlowVersion(
     db,
@@ -4768,7 +5097,7 @@ async function resumeInteraction(
   // An authorization request that is gone is found out when the interaction is picked up again, not
   // when the user has signed in to no purpose. (One that was continued and left its confirmation is
   // not gone: its result can still be had.)
-  if (storedRequestContext.authorization_challenge_id) {
+  if (storedRequestContext.authorization_challenge_id && interaction.state !== 'completed') {
     let freshness: Awaited<ReturnType<typeof readAuthorizationChallengeFreshness>>;
     try {
       freshness = await readAuthorizationChallengeFreshness(
@@ -4802,13 +5131,11 @@ async function resumeInteraction(
   const assignment: FlowAssignmentRow = {
     flow_id: interaction.flow_id,
     flow_kind: runtime.flow_kind,
-    target_type: interaction.saml_sp_id
-      ? 'saml_sp'
-      : interaction.client_id
-        ? 'oidc_client'
-        : 'tenant',
-    target_id: interaction.saml_sp_id ?? interaction.client_id,
+    target_type: requestContext.target_type,
+    target_id: requestContext.target_id,
     published_version_id: interaction.flow_version_id,
+    login_ui_login_available: interaction.login_ui_login_available,
+    login_ui_registration_available: interaction.login_ui_registration_available,
   };
   const { contract, contractHash } = await prepareRuntimeContract({
     c,
@@ -4825,20 +5152,111 @@ async function resumeInteraction(
     expiresAt: interaction.expires_at,
     secret,
   });
-  await db.execute(
-    `UPDATE flow_interactions
-			 SET context_json = ?, contract_hash = ?, signature = ?, updated_at = ?
-		 WHERE tenant_id = ? AND id = ?`,
-    [
-      // What this contract asks consent to is what the browser is shown from now on.
-      JSON.stringify({ ...nextContextBase, consent_presented: consentPresentedKeys(contract) }),
-      contractHash,
+  if (recoveredOutput) {
+    return c.json({
+      schema_version: FLOW_RUNTIME_CONTRACT_SCHEMA_VERSION,
+      interaction: {
+        id: interaction.id,
+        state: 'completed',
+        flow_id: interaction.flow_id,
+        flow_version_id: interaction.flow_version_id,
+        current_node_id: null,
+        current_step_id: null,
+        current_visit_id: null,
+        expires_at: interaction.expires_at,
+        cancel_available: false,
+      },
+      contract,
+      contract_hash: contractHash,
       signature,
-      now,
-      tenantId,
-      interaction.id,
-    ]
+      expires_in: Math.max(0, interaction.expires_at - now),
+      resumed: true,
+      output: recoveredOutput,
+      back_screens: [],
+    });
+  }
+  // Only over what was read, and not while a submit holds the step (it may be saving a context
+  // read before this one).
+  let written: ExecuteResult;
+  try {
+    written = await db.execute(
+      `UPDATE flow_interactions
+			 SET context_json = ?, contract_hash = ?, signature = ?, updated_at = ?
+		 WHERE tenant_id = ? AND id = ? AND state IN ('created', 'active')
+		   AND current_step_id ${nullSafeEquals(db)} ? AND context_json ${nullSafeEquals(db)} ?
+		   AND (submit_claim_expires_at IS NULL OR submit_claim_expires_at <= ?)`,
+      [
+        // What this contract asks consent to is what the browser is shown from now on.
+        JSON.stringify({ ...nextContextBase, consent_presented: consentPresentedKeys(contract) }),
+        contractHash,
+        signature,
+        now,
+        tenantId,
+        interaction.id,
+        interaction.current_step_id,
+        interaction.context_json,
+        now,
+      ]
+    );
+  } catch (error) {
+    // Aurora DSQL: a concurrent write (a submit's claim) refused this one; it is read again.
+    if (isSerializationConflict(error)) return 'busy';
+    throw error;
+  }
+  if ((written.rowsAffected ?? 0) === 0) return 'busy';
+  // The visit of the current step: a page drawn for an earlier visit of the same step (before
+  // going back and on again) is told apart by it.
+  const currentVisit = interaction.current_step_id
+    ? await db.queryOne<{ id: string }>(
+        `SELECT id FROM flow_interaction_steps
+          WHERE tenant_id = ? AND interaction_id = ? AND step_id = ?
+            AND state IN ('pending', 'waiting_input', 'processing')
+          ORDER BY created_at DESC, id DESC
+          LIMIT 1`,
+        [tenantId, interaction.id, interaction.current_step_id]
+      )
+    : null;
+  // A submit took the step between the write above and this read: read the interaction again
+  // rather than answer a step without its visit.
+  if (interaction.current_step_id && !currentVisit) return 'busy';
+  const backScreens = await runtimeBackScreens(
+    db,
+    tenantId,
+    interaction.id,
+    interaction.current_step_id,
+    {
+      runtime: contract,
+      editor: parseEditorSnapshot(version.editor_snapshot_json),
+      requestContext,
+    }
   );
+
+  const authenticationContinuation = resumeAuthentication
+    ? await runtimeAuthenticationContinuation({
+        db,
+        tenantId,
+        interactionId: interaction.id,
+        currentStepId: interaction.current_step_id,
+        currentVisitId: currentVisit?.id ?? null,
+        contract,
+        requested: resumeAuthentication,
+      })
+    : undefined;
+
+  if (authenticationContinuation) {
+    // A submit or back that raced the ancestry read makes this frame stale. Retry instead of
+    // confirming a credential against a visit that is no longer current.
+    const stillCurrent = await db.queryOne<{ id: string }>(
+      `SELECT s.id FROM flow_interaction_steps s JOIN flow_interactions i
+          ON i.tenant_id = s.tenant_id AND i.id = s.interaction_id
+        WHERE s.tenant_id = ? AND s.interaction_id = ? AND s.id = ?
+          AND s.step_id = i.current_step_id AND s.state IN ('pending', 'waiting_input', 'processing')
+          AND i.state IN ('created', 'active')
+          AND (i.submit_claim_expires_at IS NULL OR i.submit_claim_expires_at <= ?)`,
+      [tenantId, interaction.id, authenticationContinuation.current_visit_id, now]
+    );
+    if (!stillCurrent) return 'busy';
+  }
 
   return c.json({
     schema_version: FLOW_RUNTIME_CONTRACT_SCHEMA_VERSION,
@@ -4849,13 +5267,20 @@ async function resumeInteraction(
       flow_version_id: interaction.flow_version_id,
       current_node_id: interaction.current_node_id,
       current_step_id: interaction.current_step_id,
+      current_visit_id: currentVisit?.id ?? null,
       expires_at: interaction.expires_at,
+      cancel_available: cancelAvailableOf(runtime, interaction.state, requestContext),
     },
+    ...(authenticationContinuation
+      ? { authentication_continuation: authenticationContinuation }
+      : {}),
     contract,
     contract_hash: contractHash,
     signature,
     expires_in: Math.max(0, interaction.expires_at - now),
     resumed: true,
+    // The screens a link on the current screen can go back to (see `/back`).
+    back_screens: backScreens,
   });
 }
 
@@ -4888,7 +5313,8 @@ export async function loginRuntimeInteractionStartHandler(c: AuthContext) {
         resumeInteractionId,
         readString(body.contract_hash, 256),
         readString(body.signature, 512),
-        readOptionalString(body.requested_locale ?? body.locale, 64)
+        readOptionalString(body.requested_locale ?? body.locale, 64),
+        body.resume_authentication
       )
     );
     writeRuntimeStartTiming(c, timing, { result: 'resume' });
@@ -4914,8 +5340,23 @@ export async function loginRuntimeInteractionStartHandler(c: AuthContext) {
     );
   }
   const requestContext = timeRuntimeStartValue(timing, 'request_context', () =>
-    createRequestContext(target, body)
+    createRequestContext(target, body, flowKind)
   );
+  // Only the hash of the login nonce is kept (in the interaction's context, never sent back).
+  if (body.saml_login_nonce !== undefined && body.saml_login_nonce !== null) {
+    if (!isSAMLLoginNonce(body.saml_login_nonce)) {
+      return jsonError(
+        c,
+        400,
+        'invalid_request',
+        'saml_login_nonce is not valid',
+        'AR_FLOW_INVALID_REQUEST'
+      );
+    }
+    if (requestContext.saml_request_id) {
+      requestContext.saml_login_nonce_hash = await hashSAMLLoginNonce(body.saml_login_nonce);
+    }
+  }
   const challengeBindingError = await timeRuntimeStartSpan(timing, 'authorization_challenge', () =>
     validateRuntimeAuthorizationChallengeBinding(c, tenantId, target, requestContext)
   );
@@ -5034,8 +5475,8 @@ export async function loginRuntimeInteractionStartHandler(c: AuthContext) {
   );
 
   await timeRuntimeStartSpan(timing, 'initial_tx', () =>
-    db.transaction(async (tx) => {
-      await tx.execute(
+    writeAtomically(db, (write) => {
+      write(
         `INSERT INTO flow_interactions (
         id, tenant_id, flow_id, flow_version_id, user_id, client_id, saml_sp_id, state,
         current_node_id, current_step_id, context_json, contract_hash, signature, expires_at, created_at,
@@ -5058,7 +5499,7 @@ export async function loginRuntimeInteractionStartHandler(c: AuthContext) {
           now,
         ]
       );
-      await tx.execute(
+      write(
         `INSERT INTO flow_interaction_steps (
         id, tenant_id, interaction_id, node_id, step_id, state, selected_handle, state_json,
         created_at, updated_at
@@ -5196,8 +5637,9 @@ export async function loginRuntimeInteractionStartHandler(c: AuthContext) {
       'Published Flow runtime has no displayable initial step'
     );
   }
+  let currentVisitId = stepRowId;
   if (initialDisplayResolution.autoAdvancedSteps.length > 0) {
-    await timeRuntimeStartSpan(timing, 'persist_auto_advance', () =>
+    currentVisitId = await timeRuntimeStartSpan(timing, 'persist_auto_advance', () =>
       persistInitialAutoAdvancedSteps({
         db,
         tenantId,
@@ -5254,7 +5696,9 @@ export async function loginRuntimeInteractionStartHandler(c: AuthContext) {
       flow_version_id: version.id,
       current_node_id: initialCurrentStep.source_node_id,
       current_step_id: initialCurrentStep.id,
+      current_visit_id: currentVisitId,
       expires_at: expiresAt,
+      cancel_available: cancelAvailableOf(runtime, 'active', requestContext),
     },
     assignment: {
       target_type: assignment.target_type,
@@ -5298,6 +5742,52 @@ function generateEmailVerificationNonce(): string {
     .replace(/\+/g, '-')
     .replace(/\//g, '_')
     .replace(/=+$/g, '');
+}
+
+/** An email ownership proof is only accepted on the signed, active verification step. */
+export async function readRuntimeEmailVerificationStep(
+  c: AuthContext,
+  body: Record<string, unknown>
+) {
+  const tenantId = getTenantIdFromContext(c);
+  const interactionId = c.req.param('interaction_id');
+  if (!(await isLoginRuntimeFlowEnabled(c.env, tenantId)) || !interactionId) return null;
+  const db = createAuthContextFromHono(c, tenantId).coreAdapter;
+  const interaction = await db.queryOne<FlowInteractionRow>(
+    `SELECT id,flow_id,flow_version_id,user_id,client_id,saml_sp_id,state,current_node_id,
+      current_step_id,context_json,contract_hash,signature,expires_at
+     FROM flow_interactions WHERE tenant_id=? AND id=?`,
+    [tenantId, interactionId]
+  );
+  const secret = getRuntimeHmacSecret(c.env);
+  if (
+    !interaction ||
+    !secret ||
+    interaction.state !== 'active' ||
+    interaction.expires_at <= nowSeconds() ||
+    body.step_id !== interaction.current_step_id ||
+    !(await verifyContractSignature({
+      interactionId,
+      contractHash: interaction.contract_hash,
+      expiresAt: interaction.expires_at,
+      storedSignature: interaction.signature,
+      submittedContractHash: readString(body.contract_hash, 256),
+      submittedSignature: readString(body.signature, 512),
+      secret,
+    }))
+  )
+    return null;
+  const version = await getFlowVersion(
+    db,
+    tenantId,
+    interaction.flow_id,
+    interaction.flow_version_id
+  );
+  const runtime = version ? parseRuntimeSnapshot(version.runtime_snapshot_json) : null;
+  const current = runtime ? findCurrentStep(runtime, interaction) : null;
+  if (runtime?.flow_kind !== 'registration' || current?.step.component !== 'email_verification')
+    return null;
+  return interaction;
 }
 
 export async function loginRuntimeEmailVerificationChallengeHandler(c: AuthContext) {
@@ -5441,12 +5931,8 @@ export async function loginRuntimeEmailVerificationChallengeHandler(c: AuthConte
             {
               flow_id: interaction.flow_id,
               flow_kind: runtimeSnapshot.flow_kind,
-              target_type: interaction.saml_sp_id
-                ? 'saml_sp'
-                : interaction.client_id
-                  ? 'oidc_client'
-                  : 'tenant',
-              target_id: interaction.saml_sp_id ?? interaction.client_id,
+              target_type: requestContext.target_type,
+              target_id: requestContext.target_id,
               published_version_id: interaction.flow_version_id,
             },
             version,
@@ -5520,7 +6006,37 @@ export async function loginRuntimeEmailVerificationChallengeHandler(c: AuthConte
   });
 }
 
-export async function loginRuntimeInteractionSubmitHandler(c: AuthContext) {
+/**
+ * A live interaction a request may act on at its current step: the Flow runtime is on, the
+ * interaction is active and not expired, the contract the browser holds is the one signed for it,
+ * and the step the request names is the current one. Otherwise, the error to answer.
+ */
+async function openRuntimeStepRequest(
+  c: AuthContext,
+  options: {
+    /**
+     * Also open an interaction a cancel ended (state `failed`), authorised in every other way
+     * the same: for a repeat of the cancel, which answers what the first one did.
+     */
+    allowFailed?: boolean;
+    /**
+     * The step the request was made on may be left out (a cancel): the contract hash and signature
+     * still authorise it, and a step that is named must still be the current one.
+     */
+    stepOptional?: boolean;
+  } = {}
+): Promise<
+  | Response
+  | {
+      tenantId: string;
+      interactionId: string;
+      interaction: FlowInteractionRow;
+      db: DatabaseAdapter;
+      body: SubmitRequest;
+      selectedHandle: string | null;
+      now: number;
+    }
+> {
   const tenantId = getTenantIdFromContext(c);
   const enabled = await isLoginRuntimeFlowEnabled(c.env, tenantId);
   if (!enabled) {
@@ -5555,7 +6071,7 @@ export async function loginRuntimeInteractionSubmitHandler(c: AuthContext) {
   const submittedContractHash = readString(body.contract_hash, 256);
   const submittedSignature = readString(body.signature, 512);
 
-  if (!submittedStepId) {
+  if (!submittedStepId && !options.stepOptional) {
     return runtimeError(
       c,
       400,
@@ -5592,7 +6108,11 @@ export async function loginRuntimeInteractionSubmitHandler(c: AuthContext) {
     );
   }
 
-  if (interaction.state !== 'created' && interaction.state !== 'active') {
+  if (
+    interaction.state !== 'created' &&
+    interaction.state !== 'active' &&
+    !(options.allowFailed && interaction.state === 'failed')
+  ) {
     return runtimeError(
       c,
       409,
@@ -5605,12 +6125,23 @@ export async function loginRuntimeInteractionSubmitHandler(c: AuthContext) {
     );
   }
 
-  if (interaction.expires_at <= now) {
+  if (interaction.expires_at <= now && interaction.state !== 'failed') {
+    // Expired with its screen answers removed: they served the steps that never came. Only over
+    // the context read: one a concurrent submit changed since is left open, and the scheduled
+    // maintenance expires it with its answers removed.
     await db.execute(
       `UPDATE flow_interactions
-       SET state = 'expired', updated_at = ?
-       WHERE tenant_id = ? AND id = ? AND state IN ('created', 'active')`,
-      [now, tenantId, interactionId]
+       SET state = 'expired', updated_at = ?,
+           context_json = COALESCE(?, context_json)
+       WHERE tenant_id = ? AND id = ? AND state IN ('created', 'active')
+         AND context_json ${nullSafeEquals(db)} ?`,
+      [
+        now,
+        contextWithoutScreenAnswers(interaction.context_json),
+        tenantId,
+        interactionId,
+        interaction.context_json,
+      ]
     );
     await insertAuditEvent(c.env, tenantId, interaction, {
       eventType: 'flow.interaction.failed',
@@ -5672,7 +6203,7 @@ export async function loginRuntimeInteractionSubmitHandler(c: AuthContext) {
   }
 
   if (
-    submittedStepId !== interaction.current_step_id ||
+    (submittedStepId ? submittedStepId !== interaction.current_step_id : !options.stepOptional) ||
     (submittedNodeId && submittedNodeId !== interaction.current_node_id)
   ) {
     await insertAuditEvent(c.env, tenantId, interaction, {
@@ -5693,6 +6224,633 @@ export async function loginRuntimeInteractionSubmitHandler(c: AuthContext) {
     );
   }
 
+  return { tenantId, interactionId, interaction, db, body, selectedHandle, now };
+}
+
+export async function loginRuntimeInteractionSubmitHandler(c: AuthContext) {
+  const opened = await openRuntimeStepRequest(c);
+  if (opened instanceof Response) return opened;
+  const { tenantId, interactionId, interaction, db, body, selectedHandle, now } = opened;
+
+  // From here on this submit holds the interaction: a second submit of the same step (another
+  // tab, a retried request) is answered step_conflict before it records anything.
+  // The claim's expiry and the window to act in are counted from the same moment, the claim's.
+  const claimedAtMs = Date.now();
+  const claim: RuntimeSubmitClaim = {
+    id: crypto.randomUUID(),
+    saved: false,
+    actBeforeMs: claimedAtMs + FLOW_SUBMIT_CLAIM_ACT_WINDOW_MS,
+  };
+  const claimed = await claimRuntimeSubmit(
+    db,
+    tenantId,
+    interaction,
+    claim.id,
+    Math.floor(claimedAtMs / 1000)
+  );
+  if (claimed === 'not_active') {
+    return runtimeError(
+      c,
+      409,
+      'interaction_not_active',
+      'Flow interaction is no longer active',
+      'AR_FLOW_NOT_ACTIVE',
+      'restart_required',
+      'restart_interaction',
+      interactionId
+    );
+  }
+  if (claimed === 'conflict') return stepConflictError(c, interactionId);
+  try {
+    return await submitClaimedRuntimeStep({
+      c,
+      db,
+      tenantId,
+      interactionId,
+      interaction,
+      body,
+      selectedHandle,
+      now,
+      claim,
+    });
+  } catch (error) {
+    // Aurora DSQL: a write to the interaction refused because a concurrent one changed it.
+    if (!claim.saved && isSerializationConflict(error)) return stepConflictError(c, interactionId);
+    throw error;
+  } finally {
+    if (!claim.saved) await releaseRuntimeSubmitClaim(c, db, tenantId, interactionId, claim.id);
+  }
+}
+
+/** The steps of a hydrated runtime as going back sees them: each with the key of its screen. */
+function backStepsOf(runtime: FlowRuntimeContract): Map<string, BackStep> {
+  return new Map(
+    runtime.ui.steps.map((step) => {
+      const screen = parseJsonRecord(parseJsonRecord(step.config).screen);
+      return [
+        step.id,
+        {
+          id: step.id,
+          component: step.component,
+          screenKey: readString(screen.screen_key, 200),
+        },
+      ];
+    })
+  );
+}
+
+/**
+ * The screens the person can go back to from the interaction's current step, nearest first (see
+ * runtime-back-navigation). Read from the interaction's completed visits.
+ */
+async function runtimeBackTargets(
+  db: DatabaseAdapter,
+  tenantId: string,
+  interactionId: string,
+  currentStepId: string | null,
+  flow: RuntimeBackFlow
+): Promise<BackTarget[]> {
+  const { runtime, editor, requestContext } = flow;
+  const steps = backStepsOf(runtime);
+  const current = currentStepId ? steps.get(currentStepId) : undefined;
+  if (!current || current.component !== 'screen') return [];
+  const visits = await db.query<BackVisit>(
+    `SELECT id, step_id, selected_handle, created_at, state_json FROM flow_interaction_steps
+      WHERE tenant_id = ? AND interaction_id = ? AND state = 'completed'
+      ORDER BY created_at DESC, id DESC
+      LIMIT ${BACK_LOOKBACK}`,
+    [tenantId, interactionId]
+  );
+  // A full page may have cut the oldest second short: its visits are left out (the way back
+  // stops before them rather than pass one it did not read).
+  const oldestSecond =
+    visits.length === BACK_LOOKBACK
+      ? Math.min(...visits.map((visit) => Number(visit.created_at)))
+      : null;
+  const read =
+    oldestSecond === null
+      ? visits
+      : visits.filter((visit) => Number(visit.created_at) !== oldestSecond);
+  // Where the Flow goes from a visit, by the way out it took (as a submit resolves it).
+  const nextStepIdOf = (visit: BackVisit) => {
+    const index = runtime.ui.steps.findIndex((step) => step.id === visit.step_id);
+    if (index < 0) return null;
+    const routed = routingHandleOf(runtime.ui.steps[index], editor, visit.selected_handle ?? null);
+    if (routed === undefined) return null;
+    return resolveNextStep(runtime, index, editor, routed, requestContext).step?.id ?? null;
+  };
+  return backTargets(current, read, steps, nextStepIdOf);
+}
+
+/** What going back reads of the Flow: its hydrated runtime, its graph and the request. */
+interface RuntimeBackFlow {
+  runtime: FlowRuntimeContract;
+  editor: FlowEditorState | null;
+  requestContext: FlowRequestContext;
+}
+
+/** The keys of the screens a link on the current screen can go back to (for the browser). */
+async function runtimeBackScreens(
+  db: DatabaseAdapter,
+  tenantId: string,
+  interactionId: string,
+  currentStepId: string | null,
+  flow: RuntimeBackFlow
+): Promise<string[]> {
+  const targets = await runtimeBackTargets(db, tenantId, interactionId, currentStepId, flow);
+  return targets.map((target) => target.screenKey);
+}
+
+/** The interaction's published runtime, hydrated as the browser was given it; null when gone. */
+async function hydratedInteractionRuntime(
+  c: AuthContext,
+  db: DatabaseAdapter,
+  tenantId: string,
+  interaction: FlowInteractionRow
+): Promise<RuntimeBackFlow | null> {
+  const version = await getFlowVersion(
+    db,
+    tenantId,
+    interaction.flow_id,
+    interaction.flow_version_id
+  );
+  const runtimeSnapshot = version ? parseRuntimeSnapshot(version.runtime_snapshot_json) : null;
+  if (!version || !runtimeSnapshot) return null;
+  const editor = parseEditorSnapshot(version.editor_snapshot_json);
+  const requestContext = getRequestContextFromInteraction(interaction);
+  const runtime = await hydrateRuntimeContract(
+    c,
+    db,
+    tenantId,
+    normalizeRuntime(
+      runtimeSnapshot,
+      {
+        flow_id: interaction.flow_id,
+        flow_kind: runtimeSnapshot.flow_kind,
+        target_type: requestContext.target_type,
+        target_id: requestContext.target_id,
+        published_version_id: interaction.flow_version_id,
+      },
+      version,
+      requestContext
+    ),
+    requestContext,
+    editor
+  );
+  return { runtime, editor, requestContext };
+}
+
+/**
+ * `POST /api/v1/login/interactions/:interaction_id/back`: from the current screen, back to a
+ * screen passed before with only screens since (a screen part `link` with `link_screen`). The
+ * screens passed since are undone and shown again as the person goes on; their answers stay with
+ * the interaction until they are submitted again. Held like a submit (claimRuntimeSubmit), so it
+ * and a submit of the same step cannot both land.
+ */
+export async function loginRuntimeInteractionBackHandler(c: AuthContext) {
+  const opened = await openRuntimeStepRequest(c);
+  if (opened instanceof Response) return opened;
+  const { tenantId, interactionId, interaction, db, body, now } = opened;
+  const targetScreen = readString(body.target_screen, 96);
+  const notAllowed = () =>
+    runtimeError(
+      c,
+      409,
+      'back_not_allowed',
+      'This screen cannot be gone back to from here',
+      'AR_FLOW_BACK_NOT_ALLOWED',
+      'recoverable',
+      'retry_step',
+      interactionId
+    );
+  if (!targetScreen) return notAllowed();
+
+  const flow = await hydratedInteractionRuntime(c, db, tenantId, interaction);
+  const runtime = flow?.runtime;
+  const current = runtime ? findCurrentStep(runtime, interaction) : null;
+  if (!flow || !runtime || !current) {
+    return runtimeError(
+      c,
+      409,
+      'flow_version_unavailable',
+      'Published Flow version is unavailable',
+      'AR_FLOW_VERSION_UNAVAILABLE',
+      'configuration_error',
+      'contact_administrator',
+      interactionId
+    );
+  }
+
+  const claimedAtMs = Date.now();
+  const claim: RuntimeSubmitClaim = {
+    id: crypto.randomUUID(),
+    saved: false,
+    actBeforeMs: claimedAtMs + FLOW_SUBMIT_CLAIM_ACT_WINDOW_MS,
+  };
+  const claimed = await claimRuntimeSubmit(
+    db,
+    tenantId,
+    interaction,
+    claim.id,
+    Math.floor(claimedAtMs / 1000)
+  );
+  if (claimed === 'not_active') {
+    return runtimeError(
+      c,
+      409,
+      'interaction_not_active',
+      'Flow interaction is no longer active',
+      'AR_FLOW_NOT_ACTIVE',
+      'restart_required',
+      'restart_interaction',
+      interactionId
+    );
+  }
+  if (claimed === 'conflict') return stepConflictError(c, interactionId);
+  try {
+    // Made on an earlier visit of this screen (another tab, before going back and on): not this one.
+    const submittedVisitId = readOptionalString(body.visit_id, 200);
+    if (submittedVisitId) {
+      const visit = await db.queryOne<{ id: string }>(
+        `SELECT id FROM flow_interaction_steps
+          WHERE tenant_id = ? AND interaction_id = ? AND step_id = ?
+            AND state IN ('pending', 'waiting_input', 'processing')
+          ORDER BY created_at DESC, id DESC
+          LIMIT 1`,
+        [tenantId, interactionId, current.step.id]
+      );
+      if (visit?.id !== submittedVisitId) return stepConflictError(c, interactionId);
+    }
+    // Read under the claim: no submit can move the interaction on while the way back is chosen.
+    const targets = await runtimeBackTargets(
+      db,
+      tenantId,
+      interactionId,
+      interaction.current_step_id,
+      flow
+    );
+    const target = targets.find((candidate) => candidate.screenKey === targetScreen);
+    const targetStep = target
+      ? runtime.ui.steps.find((step) => step.id === target.stepId)
+      : undefined;
+    if (!target || !targetStep) return notAllowed();
+    const heldByThisClaim = `EXISTS (
+         SELECT 1 FROM flow_interactions
+          WHERE tenant_id = ? AND id = ? AND submit_claim_id = ? AND submit_claim_expires_at IS NULL)`;
+    if (runtimeSubmitClaimLapsed(claim)) return stepConflictError(c, interactionId);
+    const undone = JSON.stringify({
+      returned_to_step_id: target.stepId,
+      returned_at_ms: Date.now(),
+    });
+    const targetVisitId = generateId();
+    let saved: ExecuteResult[];
+    try {
+      saved = await writeAtomically(db, (write) => {
+        // The interaction first, under the claim and still at the step it was read at.
+        write(
+          `UPDATE flow_interactions
+              SET current_node_id = ?, current_step_id = ?, updated_at = ?,
+                  submit_claim_expires_at = NULL
+            WHERE tenant_id = ? AND id = ? AND state IN ('created', 'active')
+              AND current_step_id = ? AND submit_claim_id = ?
+              AND submit_claim_expires_at IS NOT NULL`,
+          [
+            targetStep.source_node_id,
+            targetStep.id,
+            now,
+            tenantId,
+            interactionId,
+            current.step.id,
+            claim.id,
+          ]
+        );
+        // The step left (not completed) and the screens passed since the target are undone: they
+        // are no longer behind the person.
+        write(
+          `UPDATE flow_interaction_steps
+              SET state = 'skipped', state_json = ?, updated_at = ?
+            WHERE tenant_id = ? AND interaction_id = ? AND step_id = ?
+              AND state IN ('pending', 'waiting_input', 'processing')
+              AND ${heldByThisClaim}`,
+          [undone, now, tenantId, interactionId, current.step.id, tenantId, interactionId, claim.id]
+        );
+        for (const visitId of target.undoneVisitIds) {
+          write(
+            `UPDATE flow_interaction_steps
+                SET state = 'skipped', updated_at = ?
+              WHERE tenant_id = ? AND id = ? AND interaction_id = ? AND state = 'completed'
+                AND ${heldByThisClaim}`,
+            [now, tenantId, visitId, interactionId, tenantId, interactionId, claim.id]
+          );
+        }
+        write(
+          `INSERT INTO flow_interaction_steps (
+            id, tenant_id, interaction_id, node_id, step_id, state, selected_handle, state_json,
+            created_at, updated_at
+          ) SELECT ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?
+             WHERE ${heldByThisClaim}`,
+          [
+            targetVisitId,
+            tenantId,
+            interactionId,
+            targetStep.source_node_id,
+            targetStep.id,
+            getStepStateForRuntimeStep(targetStep),
+            now,
+            now,
+            tenantId,
+            interactionId,
+            claim.id,
+          ]
+        );
+      });
+    } catch (error) {
+      if (isSerializationConflict(error)) return stepConflictError(c, interactionId);
+      throw error;
+    }
+    if ((saved[0]?.rowsAffected ?? 0) === 0) return stepConflictError(c, interactionId);
+    // Saved under the claim, its expiry cleared (as a submit leaves it): the next submit claims anew.
+    claim.saved = true;
+
+    await scheduleRuntimeAuditEvents(
+      c,
+      tenantId,
+      interaction,
+      [
+        {
+          eventType: 'flow.node.entered',
+          result: 'success',
+          nodeId: targetStep.source_node_id,
+          userId: interaction.user_id,
+        },
+      ],
+      'back_navigation'
+    );
+    const backScreens = await runtimeBackScreens(db, tenantId, interactionId, targetStep.id, flow);
+    return c.json({
+      schema_version: FLOW_RUNTIME_CONTRACT_SCHEMA_VERSION,
+      interaction: {
+        id: interactionId,
+        state: interaction.state,
+        flow_id: interaction.flow_id,
+        flow_version_id: interaction.flow_version_id,
+        current_node_id: targetStep.source_node_id,
+        current_step_id: targetStep.id,
+        current_visit_id: targetVisitId,
+        expires_at: interaction.expires_at,
+        cancel_available: cancelAvailableOf(runtime, interaction.state, flow.requestContext),
+      },
+      step: runtimeStepResponse(targetStep),
+      completed: false,
+      output: null,
+      back_screens: backScreens,
+    });
+  } catch (error) {
+    if (!claim.saved && isSerializationConflict(error)) return stepConflictError(c, interactionId);
+    throw error;
+  } finally {
+    if (!claim.saved) await releaseRuntimeSubmitClaim(c, db, tenantId, interactionId, claim.id);
+  }
+}
+
+/**
+ * `POST /api/v1/login/interactions/:interaction_id/cancel`: the person stops signing in and goes
+ * back to the app. Authorised and held like a submit (interaction state, expiry, contract hash,
+ * HMAC signature, current step; the claim of `claimRuntimeSubmit`), so it and a submit of the same
+ * step cannot both land.
+ *
+ * Accepted only for a live interaction of a `login` Flow whose sign-in step says
+ * `on_cancel: error`, started for an OIDC authorization request or a SAML request; otherwise 409
+ * `cancel_not_available`, changing nothing. The interaction ends (`failed`) and cannot be
+ * continued. OIDC: the authorization request is used up and the app is sent `access_denied`
+ * (answered as a denied consent: `{ redirect_url }`). SAML: answers `{ redirect_url }`, a path of
+ * the IdP that answers the SP once (ar-lib-core `saml-login-cancel.ts`).
+ */
+export async function loginRuntimeInteractionCancelHandler(c: AuthContext) {
+  const notAvailable = (interactionId?: string) =>
+    runtimeError(
+      c,
+      409,
+      'cancel_not_available',
+      'Cancelling is not available for this sign-in',
+      'AR_FLOW_CANCEL_NOT_AVAILABLE',
+      'recoverable',
+      'retry_step',
+      interactionId
+    );
+  const opened = await openRuntimeStepRequest(c, { allowFailed: true, stepOptional: true });
+  if (opened instanceof Response) {
+    // An interaction that is not live (ended already, or cancelled before) is a cancel not offered.
+    if (opened.status === 409) {
+      const refused = await opened
+        .clone()
+        .json<{ error?: string }>()
+        .catch(() => null);
+      if (refused?.error === 'interaction_not_active') {
+        return notAvailable(readString(c.req.param('interaction_id'), 128) ?? undefined);
+      }
+    }
+    return opened;
+  }
+  const { tenantId, interactionId, interaction, db, now } = opened;
+
+  // A repeat: an interaction a cancel ended (and only one) answers what that cancel answered, so
+  // a cancel whose answer was lost can be sent again. Authorised as the first one was. A cancel of
+  // a SAML request keeps only the hash of its one-time token, so it has no answer to repeat.
+  if (interaction.state === 'failed') {
+    const stored = parseJsonObject(interaction.context_json)[CANCEL_ANSWER_CONTEXT_KEY];
+    if (interaction.expires_at > now && stored && typeof stored === 'object') {
+      // The first cancel may have ended before it used the authorization request up (recorded
+      // once it has): tried again, and only then is the stored answer given. A request found used
+      // by someone else means the sign-in went on elsewhere.
+      const ctx = parseJsonObject(interaction.context_json);
+      const challengeId = readOptionalString(ctx.authorization_challenge_id, 128);
+      if (challengeId && ctx[CANCEL_CLOSED_CONTEXT_KEY] !== true) {
+        const closed = await closeCancelledChallenge(
+          c,
+          db,
+          tenantId,
+          interactionId,
+          interaction.context_json,
+          ['login', 'reauth']
+        );
+        if (closed === 'elsewhere') return notAvailable(interactionId);
+        if (closed === 'unavailable') return cancelRetryable(c);
+      }
+      return c.json(stored);
+    }
+    return notAvailable(interactionId);
+  }
+
+  const flow = await hydratedInteractionRuntime(c, db, tenantId, interaction);
+  if (!flow) {
+    return runtimeError(
+      c,
+      409,
+      'flow_version_unavailable',
+      'Published Flow version is unavailable',
+      'AR_FLOW_VERSION_UNAVAILABLE',
+      'configuration_error',
+      'contact_administrator',
+      interactionId
+    );
+  }
+  const target = cancelTargetOf(flow.requestContext);
+  const appKind = cancelAppKind(target);
+  if (
+    !appKind ||
+    !runtimeCancelAvailable({ runtime: flow.runtime, state: interaction.state, target })
+  ) {
+    return notAvailable(interactionId);
+  }
+
+  const claimedAtMs = Date.now();
+  const claim: RuntimeSubmitClaim = {
+    id: crypto.randomUUID(),
+    saved: false,
+    actBeforeMs: claimedAtMs + FLOW_SUBMIT_CLAIM_ACT_WINDOW_MS,
+  };
+  const claimed = await claimRuntimeSubmit(
+    db,
+    tenantId,
+    interaction,
+    claim.id,
+    Math.floor(claimedAtMs / 1000)
+  );
+  if (claimed === 'not_active') return notAvailable(interactionId);
+  if (claimed === 'conflict') return stepConflictError(c, interactionId);
+  try {
+    // Nothing is changed until the answer is built and can be kept: a read that fails, a request
+    // that cannot be answered, leaves the sign-in as it was and the cancel can be sent again.
+    let appAnswer: Response;
+    let samlHandoff: Awaited<ReturnType<typeof samlCancelGrant>> | null = null;
+    let oidcRequest: Awaited<ReturnType<typeof peekOidcRequest>> | null = null;
+    let answerBody: Record<string, unknown> | null = null;
+    if (appKind === 'oidc') {
+      oidcRequest = await peekOidcRequest(
+        c.env,
+        tenantId,
+        target.authorizationChallengeId as string,
+        interaction.client_id as string
+      );
+      if (oidcRequest === 'unavailable') {
+        return c.json(
+          {
+            error: 'temporarily_unavailable',
+            error_description: 'The authorization request could not be checked',
+          },
+          503
+        );
+      }
+      if (oidcRequest === 'gone') return notAvailable(interactionId);
+      appAnswer = await oidcCancelAnswer(c, tenantId, oidcRequest.metadata);
+      if (appAnswer.status >= 400) return appAnswer;
+      answerBody = await appAnswer.clone().json<Record<string, unknown>>();
+    } else {
+      samlHandoff = await samlCancelGrant(interactionId);
+      appAnswer = c.json({ redirect_url: samlHandoff.redirectPath });
+    }
+
+    if (runtimeSubmitClaimLapsed(claim)) return stepConflictError(c, interactionId);
+
+    const stored = parseJsonObject(interaction.context_json);
+    const endedContext = JSON.stringify({
+      ...withoutRuntimeScreenAnswers(stored),
+      ...(samlHandoff ? { login_cancel: samlHandoff.context } : {}),
+      ...(answerBody ? { [CANCEL_ANSWER_CONTEXT_KEY]: answerBody } : {}),
+    });
+    const heldByThisClaim = `EXISTS (
+         SELECT 1 FROM flow_interactions
+          WHERE tenant_id = ? AND id = ? AND submit_claim_id = ? AND submit_claim_expires_at IS NULL)`;
+    let saved: ExecuteResult[];
+    try {
+      saved = await writeAtomically(db, (write) => {
+        write(
+          `UPDATE flow_interactions
+              SET state = 'failed', updated_at = ?, context_json = ?,
+                  submit_claim_expires_at = NULL
+            WHERE tenant_id = ? AND id = ? AND state IN ('created', 'active')
+              AND current_step_id = ? AND submit_claim_id = ?
+              AND submit_claim_expires_at IS NOT NULL`,
+          [now, endedContext, tenantId, interactionId, interaction.current_step_id, claim.id]
+        );
+        write(
+          `UPDATE flow_interaction_steps
+              SET state = 'failed', state_json = ?, updated_at = ?
+            WHERE tenant_id = ? AND interaction_id = ? AND step_id = ?
+              AND state IN ('pending', 'waiting_input', 'processing')
+              AND ${heldByThisClaim}`,
+          [
+            JSON.stringify({ cancelled_by_user: true, cancelled_at_ms: Date.now() }),
+            now,
+            tenantId,
+            interactionId,
+            interaction.current_step_id,
+            tenantId,
+            interactionId,
+            claim.id,
+          ]
+        );
+      });
+    } catch (error) {
+      if (isSerializationConflict(error)) return stepConflictError(c, interactionId);
+      throw error;
+    }
+    if ((saved[0]?.rowsAffected ?? 0) === 0) return stepConflictError(c, interactionId);
+    claim.saved = true;
+
+    await scheduleRuntimeAuditEvents(
+      c,
+      tenantId,
+      interaction,
+      [
+        {
+          eventType: 'flow.interaction.failed',
+          result: 'cancelled',
+          nodeId: interaction.current_node_id,
+          errorCode: 'AR_FLOW_CANCELLED',
+          userId: interaction.user_id,
+          metadata: { protocol: appKind },
+        },
+      ],
+      'cancel'
+    );
+    // The interaction is ended and holds its answer. The app is answered only once THIS cancel
+    // used the authorization request up (recorded with the interaction, so a repeat can answer):
+    // a request another sign-in of it already used means the sign-in went on elsewhere, and a
+    // store that cannot be told is retryable.
+    if (oidcRequest && typeof oidcRequest === 'object') {
+      const closed = await closeCancelledChallenge(c, db, tenantId, interactionId, endedContext, [
+        oidcRequest.type,
+      ]);
+      if (closed === 'elsewhere') return notAvailable(interactionId);
+      if (closed === 'unavailable') return cancelRetryable(c);
+    }
+    return appAnswer;
+  } catch (error) {
+    if (!claim.saved && isSerializationConflict(error)) return stepConflictError(c, interactionId);
+    throw error;
+  } finally {
+    if (!claim.saved) await releaseRuntimeSubmitClaim(c, db, tenantId, interactionId, claim.id);
+  }
+}
+
+/**
+ * The submit of a step, once it holds its interaction (claimRuntimeSubmit): `claim.saved` is set
+ * when the step is saved under the claim; otherwise the caller lets go of it.
+ */
+async function submitClaimedRuntimeStep(input: {
+  c: AuthContext;
+  db: DatabaseAdapter;
+  tenantId: string;
+  interactionId: string;
+  interaction: FlowInteractionRow;
+  body: SubmitRequest;
+  selectedHandle: string | null;
+  now: number;
+  claim: RuntimeSubmitClaim;
+}): Promise<Response> {
+  const { c, db, tenantId, interactionId, interaction, body, selectedHandle, now, claim } = input;
   const stepState = await db.queryOne<FlowInteractionStepRow>(
     `SELECT id, interaction_id, node_id, step_id, state, selected_handle, state_json
      FROM flow_interaction_steps
@@ -5702,6 +6860,11 @@ export async function loginRuntimeInteractionSubmitHandler(c: AuthContext) {
      LIMIT 1`,
     [tenantId, interactionId, interaction.current_node_id, interaction.current_step_id]
   );
+  // Made on an earlier visit of this step (another tab, before going back and on): not this one.
+  const submittedVisitId = readOptionalString(body.visit_id, 200);
+  if (stepState && submittedVisitId && submittedVisitId !== stepState.id) {
+    return stepConflictError(c, interactionId);
+  }
   if (!stepState || stepState.state === 'completed' || stepState.state === 'failed') {
     return runtimeError(
       c,
@@ -5735,12 +6898,8 @@ export async function loginRuntimeInteractionSubmitHandler(c: AuthContext) {
             {
               flow_id: interaction.flow_id,
               flow_kind: runtimeSnapshot.flow_kind,
-              target_type: interaction.saml_sp_id
-                ? 'saml_sp'
-                : interaction.client_id
-                  ? 'oidc_client'
-                  : 'tenant',
-              target_id: interaction.saml_sp_id ?? interaction.client_id,
+              target_type: requestContext.target_type,
+              target_id: requestContext.target_id,
               published_version_id: interaction.flow_version_id,
             },
             version,
@@ -5777,6 +6936,64 @@ export async function loginRuntimeInteractionSubmitHandler(c: AuthContext) {
     );
   }
 
+  // Enforce the offered methods on submission as well as in the rendered contract.
+  if (selectedHandle && SIGN_IN_SELECTOR_COMPONENTS.has(current.step.component)) {
+    const offered = parseJsonRecord(current.step.config).output_handles;
+    if (!Array.isArray(offered) || !offered.includes(selectedHandle)) {
+      return runtimeError(
+        c,
+        400,
+        'authentication_method_unavailable',
+        'The selected authentication method is not available in this service flow',
+        'AR_FLOW_AUTH_METHOD_UNAVAILABLE',
+        'recoverable',
+        'retry_step',
+        interactionId
+      );
+    }
+  }
+
+  const sessionForChallenge = await resolveSessionForChallenge(
+    c,
+    tenantId,
+    requestContext.authorization_challenge_id,
+    { ...sessionOptionsForRuntime(runtime, interaction), judgeChallengeWithoutSession: true }
+  );
+  if (sessionForChallenge.unavailable) {
+    // Nothing is recorded yet: the browser may submit this step again.
+    return authorizationRequestUnavailable(c, interactionId);
+  }
+  if (sessionForChallenge.expired) {
+    // Signing in again does not answer a request that is gone, so this is not a request to sign in.
+    return runtimeError(
+      c,
+      400,
+      authorizationRequestExpired().error,
+      authorizationRequestExpired().message ?? '',
+      'AR_FLOW_AUTH_REQUEST_EXPIRED',
+      'restart_required',
+      'restart_interaction',
+      interactionId
+    );
+  }
+  const challengeSession = sessionForChallenge.session;
+
+  // A login or registration is complete only for someone signed in (with a session the
+  // authorization request accepts). Until then the interaction waits at its completion step: the
+  // method is chosen first (an emailed code, an external provider) and the proof comes later, so
+  // the completion is submitted again, by the browser, once it exists.
+  const completionNeedsSession =
+    (runtime.flow_kind === 'login' || runtime.flow_kind === 'registration') && !challengeSession;
+  // Whether this run waits for that sign-in: the method is chosen (here, or by a step before) and
+  // the proof is still to come. Read once, when a condition that reads the person asks.
+  let awaitsSignIn: Promise<boolean> | null = null;
+  const runtimeWaitsForSignIn = () =>
+    (awaitsSignIn ??= completionNeedsSession
+      ? isMethodSelectorStep(current.step)
+        ? Promise.resolve(true)
+        : hasCompletedMethodSelection(db, tenantId, interaction.id, runtime)
+      : Promise.resolve(false));
+
   let branchResolution: {
     selectedHandle: string | null;
     userId?: string | null;
@@ -5785,11 +7002,31 @@ export async function loginRuntimeInteractionSubmitHandler(c: AuthContext) {
     unavailable?: true;
   };
   if (current.step.component === 'condition') {
+    // A condition held for the sign-in (see resolveNextDisplayStep) is judged for the person signed
+    // in now; with no one yet it waits, like the completion.
+    const judgedFor = interaction.user_id ?? challengeSession?.userId ?? null;
+    if (
+      !judgedFor &&
+      conditionsReadSignedInUser(stepConditionExpressions(current.step)) &&
+      (await runtimeWaitsForSignIn())
+    ) {
+      return runtimeError(
+        c,
+        401,
+        'authentication_required',
+        'Sign in to continue',
+        'AR_FLOW_CONDITION_AUTH_REQUIRED',
+        'reauthentication_required',
+        'reauthenticate',
+        interactionId
+      );
+    }
     branchResolution = await resolveConditionSelectedHandle({
       c,
       db,
       tenantId,
-      interaction,
+      interaction:
+        judgedFor === interaction.user_id ? interaction : { ...interaction, user_id: judgedFor },
       runtime,
       step: current.step,
     });
@@ -5801,7 +7038,12 @@ export async function loginRuntimeInteractionSubmitHandler(c: AuthContext) {
       sessionOptionsForRuntime(runtime, interaction)
     );
   } else {
-    branchResolution = { selectedHandle };
+    // A screen sent with no way out is its submit: its answers are read like one (no way out
+    // that reads none is taken unnamed).
+    branchResolution = {
+      selectedHandle:
+        current.step.component === 'screen' ? (selectedHandle ?? 'submitted') : selectedHandle,
+    };
   }
 
   if (branchResolution.unavailable) {
@@ -5874,10 +7116,14 @@ export async function loginRuntimeInteractionSubmitHandler(c: AuthContext) {
     }
     branchResolution.userId = verifiedUserId;
   }
-  const nextResolution =
+  const routedHandle = routingHandleOf(current.step, editor, effectiveSelectedHandle);
+  const nextResolution: { step: FlowRuntimeStep | null; errorCode?: string } =
     current.step.component === 'completion'
-      ? { step: null as FlowRuntimeStep | null }
-      : resolveNextStep(runtime, current.index, editor, effectiveSelectedHandle, requestContext);
+      ? { step: null }
+      : routedHandle === undefined
+        ? // An exit the screen does not offer (no link part names it).
+          { step: null, errorCode: 'AR_FLOW_INVALID_SELECTED_HANDLE' }
+        : resolveNextStep(runtime, current.index, editor, routedHandle, requestContext);
   if (nextResolution.errorCode) {
     await insertAuditEvent(c.env, tenantId, interaction, {
       eventType: 'flow.interaction.failed',
@@ -5898,37 +7144,6 @@ export async function loginRuntimeInteractionSubmitHandler(c: AuthContext) {
     );
   }
 
-  const sessionForChallenge = await resolveSessionForChallenge(
-    c,
-    tenantId,
-    requestContext.authorization_challenge_id,
-    { ...sessionOptionsForRuntime(runtime, interaction), judgeChallengeWithoutSession: true }
-  );
-  if (sessionForChallenge.unavailable) {
-    // Nothing is recorded yet: the browser may submit this step again.
-    return authorizationRequestUnavailable(c, interactionId);
-  }
-  if (sessionForChallenge.expired) {
-    // Signing in again does not answer a request that is gone, so this is not a request to sign in.
-    return runtimeError(
-      c,
-      400,
-      authorizationRequestExpired().error,
-      authorizationRequestExpired().message ?? '',
-      'AR_FLOW_AUTH_REQUEST_EXPIRED',
-      'restart_required',
-      'restart_interaction',
-      interactionId
-    );
-  }
-  const challengeSession = sessionForChallenge.session;
-
-  // A login or registration is complete only for someone signed in (with a session the
-  // authorization request accepts). Until then the interaction waits at its completion step: the
-  // method is chosen first (an emailed code, an external provider) and the proof comes later, so
-  // the completion is submitted again, by the browser, once it exists.
-  const completionNeedsSession =
-    (runtime.flow_kind === 'login' || runtime.flow_kind === 'registration') && !challengeSession;
   if (current.step.component === 'completion' && completionNeedsSession) {
     return runtimeError(
       c,
@@ -5942,6 +7157,112 @@ export async function loginRuntimeInteractionSubmitHandler(c: AuthContext) {
     );
   }
 
+  // A screen's answers, when it is submitted: checked against the screen the step shows (the
+  // server's), and its profile answers prepared for the signed-in user, before anything is
+  // recorded (a refused submit changes nothing, not even whom the interaction is about).
+  let screenAnswers: {
+    userId: string;
+    /** Null when nothing goes to the profile. */
+    writeProfile: (() => Promise<void>) | null;
+    /** Null when the visit keeps no record. */
+    writeRecord: (() => Promise<void>) | null;
+  } | null = null;
+  let offProfileAnswers: OffProfileScreenAnswers | null = null;
+  let clearRecordFor: string | null = null;
+  if (current.step.component === 'screen' && effectiveSelectedHandle === 'submitted') {
+    const read = readRuntimeScreenAnswers(parseJsonRecord(current.step.config).screen, body.input);
+    if (!read.ok) {
+      return screenAnswerError(
+        c,
+        interactionId,
+        read.problem,
+        read.field,
+        read.field ? `The answer for ${read.field} is not valid` : 'The answers are not valid'
+      );
+    }
+    offProfileAnswers = splitOffProfileAnswers(read.answers);
+    const hasProfileAnswers = read.answers.some(
+      (answer) => answer.storeToProfile && answer.value !== null
+    );
+    const recordAnswers = offProfileAnswers.record;
+    const hasRecordAnswers = Object.keys(recordAnswers).length > 0;
+    // A visit left all empty replaces what an earlier submit of it kept: nothing is asked of the
+    // person for it (no sign-in, no claim), the record is only cleared for whom it was kept.
+    if (offProfileAnswers.hasRecordPart && !hasRecordAnswers && challengeSession?.userId) {
+      clearRecordFor = challengeSession.userId;
+    }
+    const screen = runtimeStepScreenIdentity(current.step);
+    if (hasRecordAnswers && !screen) {
+      // A record names its screen; a step whose screen has no identity cannot keep one.
+      return screenAnswerError(c, interactionId, 'invalid_input', null, 'The screen is not known');
+    }
+    if (hasProfileAnswers || hasRecordAnswers) {
+      // Only for the person signed in, and only on an interaction about them (or no one yet): the
+      // profile and the response record are that person's.
+      const sessionUserId = challengeSession?.userId ?? null;
+      if (!sessionUserId) {
+        return runtimeError(
+          c,
+          401,
+          'authentication_required',
+          'Sign in to continue',
+          'AR_FLOW_SCREEN_ANSWERS_AUTH_REQUIRED',
+          'reauthentication_required',
+          'reauthenticate',
+          interactionId
+        );
+      }
+      if (interaction.user_id && interaction.user_id !== sessionUserId) {
+        return sessionUserMismatch(c, interactionId);
+      }
+      let writeProfile: (() => Promise<void>) | null = null;
+      let writeRecord: (() => Promise<void>) | null = null;
+      if (hasProfileAnswers) {
+        const prepared = await prepareRuntimeScreenProfileAnswers({
+          c,
+          tenantId,
+          userId: sessionUserId,
+          answers: read.answers,
+        });
+        if (!prepared.ok) {
+          return screenAnswerError(c, interactionId, 'invalid_profile_value', null, prepared.error);
+        }
+        writeProfile = prepared.write;
+      }
+      if (
+        hasRecordAnswers &&
+        screen &&
+        !(await isRegisteredRuntimeUser(c, tenantId, sessionUserId))
+      ) {
+        // A guest's answers are not kept as a record: a guest's PII is erased under a fence that
+        // knows only its own tables, and a record outliving the guest would be personal data
+        // nobody erases. The Flow goes on; the answers still reach the Flow and its event.
+        getLogger(c)
+          .module('LOGIN-RUNTIME-FLOW')
+          .info('Screen response record not kept for a guest', {
+            action: 'flow_screen_answers',
+            interaction_id: interactionId,
+          });
+      } else if (hasRecordAnswers && screen) {
+        writeRecord = () =>
+          writeRuntimeScreenResponse({
+            c,
+            tenantId,
+            userId: sessionUserId,
+            screen,
+            interaction,
+            stepId: current.step.id,
+            stepRowId: stepState.id,
+            answers: recordAnswers,
+          });
+      }
+      screenAnswers = { userId: sessionUserId, writeProfile, writeRecord };
+    }
+  }
+
+  // Before each thing this submit records: only within its claim's window (see
+  // FLOW_SUBMIT_CLAIM_ACT_WINDOW_MS).
+  if (runtimeSubmitClaimLapsed(claim)) return stepConflictError(c, interactionId);
   const consentResult = await persistRuntimeConsentStep({
     c,
     db,
@@ -5950,6 +7271,7 @@ export async function loginRuntimeInteractionSubmitHandler(c: AuthContext) {
     step: current.step,
     submitInput: body.input,
     session: challengeSession,
+    claimId: claim.id,
   });
   if (!consentResult.ok) {
     return (
@@ -5972,17 +7294,38 @@ export async function loginRuntimeInteractionSubmitHandler(c: AuthContext) {
     (current.step.component === 'authentication_method_selector' ||
       current.step.component === 'registration_method_selector' ||
       current.step.component === 'completion' ||
+      // Judged for the person signed in (above): the interaction is theirs.
+      current.step.component === 'condition' ||
       nextResolution.step?.component === 'consent_policy' ||
       nextResolution.step?.component === 'completion')
   ) {
     // Not a session the challenge would refuse: that one is not this sign-in.
     resolvedUserId = challengeSession?.userId ?? null;
+    if (resolvedUserId && runtimeSubmitClaimLapsed(claim)) {
+      return stepConflictError(c, interactionId);
+    }
     if (
       resolvedUserId &&
       !(await claimInteractionUser(db, tenantId, interaction, resolvedUserId))
     ) {
       return sessionUserMismatch(c, interactionId);
     }
+  }
+
+  // A screen's profile answers and response record, checked and prepared before anything is
+  // recorded: stored once the interaction is about the person signed in.
+  if (screenAnswers && resolvedUserId && resolvedUserId !== screenAnswers.userId) {
+    return sessionUserMismatch(c, interactionId);
+  }
+  if (screenAnswers?.writeProfile) {
+    if (runtimeSubmitClaimLapsed(claim)) return stepConflictError(c, interactionId);
+    if (!(await claimInteractionUser(db, tenantId, interaction, screenAnswers.userId))) {
+      return sessionUserMismatch(c, interactionId);
+    }
+    if (runtimeSubmitClaimLapsed(claim)) return stepConflictError(c, interactionId);
+    resolvedUserId = screenAnswers.userId;
+    // Before the next steps are judged: a condition after the screen may read what it stored.
+    await screenAnswers.writeProfile();
   }
 
   const visibleStepResolution =
@@ -5997,7 +7340,20 @@ export async function loginRuntimeInteractionSubmitHandler(c: AuthContext) {
           c,
           db,
           tenantId,
-          interaction,
+          // The choices this submit sends to the Flow count for the conditions after it (they are
+          // written with the step).
+          interaction: offProfileAnswers?.hasFlowContextPart
+            ? {
+                ...interaction,
+                context_json: JSON.stringify(
+                  withRuntimeScreenAnswers(
+                    parseJsonObject(interaction.context_json),
+                    current.step.id,
+                    offProfileAnswers.flowContext
+                  )
+                ),
+              }
+            : interaction,
           runtime,
           editor,
           requestContext,
@@ -6005,6 +7361,7 @@ export async function loginRuntimeInteractionSubmitHandler(c: AuthContext) {
           initialStep: nextResolution.step,
           // Without a session the completion is not reached: it waits as the current step.
           ...(completionNeedsSession ? { completeTerminalStep: false } : {}),
+          awaitsSignIn: runtimeWaitsForSignIn,
         });
   if (visibleStepResolution.unavailable) {
     return authorizationRequestUnavailable(c, interactionId);
@@ -6050,12 +7407,33 @@ export async function loginRuntimeInteractionSubmitHandler(c: AuthContext) {
     );
   }
   resolvedUserId = visibleStepResolution.userId ?? resolvedUserId;
+  if (runtimeSubmitClaimLapsed(claim)) return stepConflictError(c, interactionId);
   if (
     visibleStepResolution.userId &&
     visibleStepResolution.userId !== interaction.user_id &&
     !(await claimInteractionUser(db, tenantId, interaction, visibleStepResolution.userId))
   ) {
     return sessionUserMismatch(c, interactionId);
+  }
+
+  // The response record, once the steps after the screen accepted the submit (a condition that
+  // ends the interaction keeps none, and the interaction is not claimed for it before then).
+  if ((screenAnswers?.writeRecord || clearRecordFor) && runtimeSubmitClaimLapsed(claim)) {
+    return stepConflictError(c, interactionId);
+  }
+  if (screenAnswers?.writeRecord) {
+    if (resolvedUserId && resolvedUserId !== screenAnswers.userId) {
+      return sessionUserMismatch(c, interactionId);
+    }
+    if (!(await claimInteractionUser(db, tenantId, interaction, screenAnswers.userId))) {
+      return sessionUserMismatch(c, interactionId);
+    }
+    if (runtimeSubmitClaimLapsed(claim)) return stepConflictError(c, interactionId);
+    resolvedUserId = screenAnswers.userId;
+    await screenAnswers.writeRecord();
+  }
+  if (clearRecordFor && resolvedUserId === clearRecordFor) {
+    await clearRuntimeScreenResponse(c, tenantId, clearRecordFor, stepState.id);
   }
 
   const nextStep = visibleStepResolution.step;
@@ -6072,12 +7450,14 @@ export async function loginRuntimeInteractionSubmitHandler(c: AuthContext) {
   // submit again.
   let completedProtocolRedirect: { redirectUrl?: string; response?: Response } = {};
   if (completed) {
+    if (runtimeSubmitClaimLapsed(claim)) return stepConflictError(c, interactionId);
     if (challengeSession) {
       // Whatever was recorded before, the interaction ends for the user whose session ends it, and
       // for that user alone: the claim is made (and the user checked) here, every time.
       if (!(await claimInteractionUser(db, tenantId, interaction, challengeSession.userId))) {
         return sessionUserMismatch(c, interactionId);
       }
+      if (runtimeSubmitClaimLapsed(claim)) return stepConflictError(c, interactionId);
       resolvedUserId = challengeSession.userId;
       const heldConsent = await recordHeldRuntimeConsent({
         c,
@@ -6087,9 +7467,11 @@ export async function loginRuntimeInteractionSubmitHandler(c: AuthContext) {
         runtime,
         requestContext,
         session: challengeSession,
+        claimId: claim.id,
       });
       if (heldConsent.response) return heldConsent.response;
     }
+    if (runtimeSubmitClaimLapsed(claim)) return stepConflictError(c, interactionId);
     completedProtocolRedirect = await resolveCompletedProtocolRedirect({
       c,
       db,
@@ -6105,58 +7487,144 @@ export async function loginRuntimeInteractionSubmitHandler(c: AuthContext) {
     }
   }
 
-  await db.transaction(async (tx) => {
-    await tx.execute(
-      `UPDATE flow_interaction_steps
-       SET state = 'completed', selected_handle = ?, state_json = ?, updated_at = ?
-       WHERE tenant_id = ? AND id = ? AND state IN ('pending', 'waiting_input', 'processing')`,
-      [
+  // The choices a screen sends to the Flow are kept with the interaction, by step (a step shown
+  // again replaces its own), so a later step can be chosen by them. They serve the steps still to
+  // come: an interaction that ends here keeps none (it outlives the person's account otherwise).
+  const storedContext = parseJsonObject(interaction.context_json);
+  const keptContext = offProfileAnswers?.hasFlowContextPart
+    ? withRuntimeScreenAnswers(storedContext, current.step.id, offProfileAnswers.flowContext)
+    : storedContext;
+  const completedOutput = completed
+    ? buildCompletedRuntimeOutput({
+        interaction,
+        requestContext,
+        currentStep: outputStep,
         effectiveSelectedHandle,
-        JSON.stringify({
-          selected_handle: effectiveSelectedHandle,
-          submitted_handle: selectedHandle,
-          completed_at: now,
-          ...(consentResult.held ? { held_consent: consentResult.held } : {}),
-        }),
-        now,
-        tenantId,
-        stepState.id,
-      ]
-    );
+        redirectUrl: completedProtocolRedirect.redirectUrl,
+      })
+    : null;
+  const completedContext =
+    completed && challengeSession
+      ? {
+          ...withoutRuntimeScreenAnswers(keptContext),
+          completed_result: {
+            output: completedOutput,
+            session_hash: await sha256Base64Url(
+              `${tenantId}:${interaction.id}:${challengeSession.id}`
+            ),
+          },
+        }
+      : null;
+  const nextContextJson = completedContext
+    ? JSON.stringify(completedContext)
+    : offProfileAnswers?.hasFlowContextPart || (completed && 'screen_answers' in storedContext)
+      ? JSON.stringify(completed ? withoutRuntimeScreenAnswers(keptContext) : keptContext)
+      : null;
 
-    if (nextStep) {
-      const nextStepRowId = generateId();
-      await tx.execute(
-        `INSERT INTO flow_interaction_steps (
-          id, tenant_id, interaction_id, node_id, step_id, state, selected_handle, state_json,
-          created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)`,
+  // Saved only under this submit's claim, still at its step: the interaction first (the claim's
+  // expiry cleared, its id kept), then the step rows, each written only if the interaction was.
+  // A claim lost meanwhile (held past its expiry and taken by another submit) saves nothing.
+  const heldByThisSubmit = `EXISTS (
+         SELECT 1 FROM flow_interactions
+          WHERE tenant_id = ? AND id = ? AND submit_claim_id = ? AND submit_claim_expires_at IS NULL)`;
+  if (runtimeSubmitClaimLapsed(claim)) return stepConflictError(c, interactionId);
+  const nextVisitId = nextStep ? generateId() : null;
+  let saved: ExecuteResult[];
+  try {
+    saved = await writeAtomically(db, (write) => {
+      write(
+        `UPDATE flow_interactions
+            SET state = ?, current_node_id = ?, current_step_id = ?, updated_at = ?,
+                completed_at = ?, context_json = COALESCE(?, context_json),
+                submit_claim_expires_at = NULL
+          WHERE tenant_id = ? AND id = ? AND state IN ('created', 'active')
+            AND current_step_id = ? AND submit_claim_id = ?
+            AND submit_claim_expires_at IS NOT NULL`,
         [
-          nextStepRowId,
+          nextState,
+          nextStep?.source_node_id ?? null,
+          nextStep?.id ?? null,
+          now,
+          completedAt,
+          // The choices a screen sends to the Flow: kept only while the interaction is still at
+          // this step (the condition above), so a late copy of a submit already taken does not
+          // undo what later steps keep.
+          nextContextJson,
           tenantId,
           interactionId,
-          nextStep.source_node_id,
-          nextStep.id,
-          getStepStateForRuntimeStep(nextStep),
-          now,
-          now,
+          current.step.id,
+          claim.id,
         ]
       );
-      await tx.execute(
-        `UPDATE flow_interactions
-         SET state = ?, current_node_id = ?, current_step_id = ?, updated_at = ?, completed_at = NULL
-         WHERE tenant_id = ? AND id = ?`,
-        [nextState, nextStep.source_node_id, nextStep.id, now, tenantId, interactionId]
+      write(
+        `UPDATE flow_interaction_steps
+         SET state = 'completed', selected_handle = ?, state_json = ?, updated_at = ?
+         WHERE tenant_id = ? AND id = ? AND state IN ('pending', 'waiting_input', 'processing')
+           AND ${heldByThisSubmit}`,
+        [
+          effectiveSelectedHandle,
+          JSON.stringify({
+            ...(typeof parseJsonObject(stepState.state_json).previous_visit_id === 'string'
+              ? { previous_visit_id: parseJsonObject(stepState.state_json).previous_visit_id }
+              : {}),
+            selected_handle: effectiveSelectedHandle,
+            submitted_handle: selectedHandle,
+            completed_at: now,
+            // The order of the visits within a second (`created_at` counts seconds): a sign-up
+            // resent from a later step finds the step it started on by it (resolveSignUpScreen).
+            completed_at_ms: Date.now(),
+            ...(consentResult.held ? { held_consent: consentResult.held } : {}),
+          }),
+          now,
+          tenantId,
+          stepState.id,
+          tenantId,
+          interactionId,
+          claim.id,
+        ]
       );
-    } else {
-      await tx.execute(
-        `UPDATE flow_interactions
-         SET state = ?, current_node_id = NULL, current_step_id = NULL, updated_at = ?, completed_at = ?
-         WHERE tenant_id = ? AND id = ?`,
-        [nextState, now, completedAt, tenantId, interactionId]
-      );
-    }
-  });
+
+      if (nextStep) {
+        write(
+          `INSERT INTO flow_interaction_steps (
+          id, tenant_id, interaction_id, node_id, step_id, state, selected_handle, state_json,
+          created_at, updated_at
+        ) SELECT ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?
+           WHERE ${heldByThisSubmit}`,
+          [
+            nextVisitId,
+            tenantId,
+            interactionId,
+            nextStep.source_node_id,
+            nextStep.id,
+            getStepStateForRuntimeStep(nextStep),
+            JSON.stringify({ previous_visit_id: stepState.id }),
+            now,
+            now,
+            tenantId,
+            interactionId,
+            claim.id,
+          ]
+        );
+      }
+    });
+  } catch (error) {
+    // Aurora DSQL: a concurrent write to the interaction refused this one at its commit.
+    if (isSerializationConflict(error)) return stepConflictError(c, interactionId);
+    throw error;
+  }
+  if ((saved[0]?.rowsAffected ?? 0) === 0) {
+    // Nothing was saved, and none of the audit below is written: the step was taken by another
+    // submit after this one's claim expired.
+    getLogger(c)
+      .module('LOGIN-RUNTIME-FLOW')
+      .warn('Flow submit claim lost before the step was saved', {
+        action: 'flow_submit_claim_lost',
+        interaction_id: interactionId,
+      });
+    return stepConflictError(c, interactionId);
+  }
+  claim.saved = true;
 
   // The audit of a step that is saved is written without being waited for, and its failure is
   // logged, not answered: the step is saved and, if it was the last, so is the continuation, which
@@ -6196,6 +7664,16 @@ export async function loginRuntimeInteractionSubmitHandler(c: AuthContext) {
     });
   }
   await scheduleRuntimeAuditEvents(c, tenantId, interaction, completionAudit, 'submit_completion');
+  if (offProfileAnswers?.hasFlowEventPart) {
+    scheduleScreenSubmittedEvent(c, {
+      tenantId,
+      interaction,
+      step: current.step,
+      userId: resolvedUserId ?? null,
+      submissionId: stepState.id,
+      answers: offProfileAnswers.flowEvent,
+    });
+  }
 
   getLogger(c)
     .module('LOGIN-RUNTIME-FLOW')
@@ -6208,6 +7686,13 @@ export async function loginRuntimeInteractionSubmitHandler(c: AuthContext) {
       completed,
     });
 
+  const backScreens = nextStep
+    ? await runtimeBackScreens(db, tenantId, interactionId, nextStep.id, {
+        runtime,
+        editor,
+        requestContext,
+      })
+    : [];
   return c.json({
     schema_version: FLOW_RUNTIME_CONTRACT_SCHEMA_VERSION,
     interaction: {
@@ -6217,18 +7702,13 @@ export async function loginRuntimeInteractionSubmitHandler(c: AuthContext) {
       flow_version_id: interaction.flow_version_id,
       current_node_id: nextStep?.source_node_id ?? null,
       current_step_id: nextStep?.id ?? null,
+      current_visit_id: nextVisitId,
       expires_at: interaction.expires_at,
+      cancel_available: cancelAvailableOf(runtime, nextState, requestContext),
     },
     step: runtimeStepResponse(nextStep),
     completed,
-    output: completed
-      ? buildCompletedRuntimeOutput({
-          interaction,
-          requestContext,
-          currentStep: outputStep,
-          effectiveSelectedHandle,
-          redirectUrl: completedProtocolRedirect.redirectUrl,
-        })
-      : null,
+    output: completedOutput,
+    back_screens: backScreens,
   });
 }

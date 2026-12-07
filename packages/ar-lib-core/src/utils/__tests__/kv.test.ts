@@ -364,6 +364,60 @@ describe('KV Utilities', () => {
       expect(env.DB.prepare).toHaveBeenCalled();
     });
 
+    describe('a wallet type on the tenant allowlist', () => {
+      const key = 'settings:tenant:default:wallet-attestation-allowlist';
+      const list = (enabled: boolean) =>
+        JSON.stringify({
+          version: 1,
+          updatedAt: 7,
+          revision: 2,
+          entries: [
+            {
+              clientId: 'keyring-wallet',
+              label: 'Keyring',
+              enabled,
+              attestationRoots: [],
+              keyAttestationRoots: [],
+              redirectUris: ['https://wallet.example.com/cb'],
+            },
+          ],
+        });
+
+      it('resolves to a virtual client only for the tenant that lists it (disabled ones on request)', async () => {
+        await authrimConfigKV.put(key, list(false));
+        // Disabled: not a usable client.
+        expect(await getClient(env, 'default', 'keyring-wallet', env.DB)).toBeNull();
+        const found = await getClient(env, 'default', 'keyring-wallet', env.DB, {
+          includeDisabled: true,
+        });
+        expect(found).toMatchObject({
+          client_id: 'keyring-wallet',
+          enabled: false,
+          token_endpoint_auth_method: 'attest_jwt_client_auth',
+          tenant_id: 'default',
+        });
+        expect(found?.client_secret_hash).toBeUndefined();
+        // Another tenant's list does not make it a client here.
+        expect(
+          await getClient(env, 'other', 'keyring-wallet', env.DB, { includeDisabled: true })
+        ).toBeNull();
+      });
+
+      it('is not a client when the list is missing, corrupt or does not name it', async () => {
+        expect(
+          await getClient(env, 'default', 'keyring-wallet', env.DB, { includeDisabled: true })
+        ).toBeNull();
+        await authrimConfigKV.put(key, '{"version":9}');
+        expect(
+          await getClient(env, 'default', 'keyring-wallet', env.DB, { includeDisabled: true })
+        ).toBeNull();
+        await authrimConfigKV.put(key, list(false));
+        expect(
+          await getClient(env, 'default', 'unlisted', env.DB, { includeDisabled: true })
+        ).toBeNull();
+      });
+    });
+
     it('should isolate cached client metadata by tenant', async () => {
       const clientId = 'shared-client-id';
 
@@ -600,7 +654,7 @@ describe('KV Utilities', () => {
 
     it('should isolate cached user metadata by tenant', async () => {
       const userCacheKV = new MockKVNamespace();
-      (env as unknown as Env).USER_CACHE = userCacheKV as unknown as KVNamespace;
+      env.USER_CACHE = userCacheKV as unknown as KVNamespace;
       const userId = 'shared-user-id';
 
       await userCacheKV.put(
@@ -628,7 +682,7 @@ describe('KV Utilities', () => {
 
     it('should ignore old user cache entries when route scope changes', async () => {
       const userCacheKV = new MockKVNamespace();
-      (env as unknown as Env).USER_CACHE = userCacheKV as unknown as KVNamespace;
+      env.USER_CACHE = userCacheKV as unknown as KVNamespace;
       const userId = 'profile-scoped-user';
 
       await userCacheKV.put(
@@ -673,7 +727,7 @@ describe('KV Utilities', () => {
 
     it('encrypts short-TTL cross-request PII cache entries', async () => {
       const userCacheKV = new MockKVNamespace();
-      (env as unknown as Env).USER_CACHE = userCacheKV as unknown as KVNamespace;
+      env.USER_CACHE = userCacheKV as unknown as KVNamespace;
       env.OBJECT_ENCRYPTION_ROOT_KEY =
         '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
       env.OBJECT_ENCRYPTION_KEY_VERSION = '7';
@@ -708,7 +762,7 @@ describe('KV Utilities', () => {
 
     it('does not read or write cross-request PII cache when no_cross_request_pii mode is enabled', async () => {
       const userCacheKV = new MockKVNamespace();
-      (env as unknown as Env).USER_CACHE = userCacheKV as unknown as KVNamespace;
+      env.USER_CACHE = userCacheKV as unknown as KVNamespace;
       const { coreAdapter, piiAdapter } = createCanonicalUserAdapters();
 
       const user = await getCachedUser(env, 'tenant-a', 'user-1', {
@@ -771,7 +825,7 @@ describe('KV Utilities', () => {
       });
       const consentCacheKV = new MockKVNamespace();
       (env as unknown as { DB?: D1Database }).DB = undefined;
-      (env as unknown as Env).CONSENT_CACHE = consentCacheKV as unknown as KVNamespace;
+      env.CONSENT_CACHE = consentCacheKV as unknown as KVNamespace;
       (env as unknown as Record<string, string>).CONSENT_CACHE_TTL = '120';
 
       const consent = await getCachedConsent(env, 'user-2', 'client-2', 'tenant-b', coreAdapter);
@@ -805,7 +859,7 @@ describe('KV Utilities', () => {
           consent_generation: 1,
         })
       );
-      (env as unknown as Env).CONSENT_CACHE = consentCacheKV as unknown as KVNamespace;
+      env.CONSENT_CACHE = consentCacheKV as unknown as KVNamespace;
 
       const consent = await getCachedConsent(env, 'user-2', 'client-2', 'tenant-b', coreAdapter, {
         refresh: true,
@@ -818,7 +872,7 @@ describe('KV Utilities', () => {
     it('does not negative-cache a missing consent', async () => {
       const coreAdapter = createMockAdapter(null);
       const consentCacheKV = new MockKVNamespace();
-      (env as unknown as Env).CONSENT_CACHE = consentCacheKV as unknown as KVNamespace;
+      env.CONSENT_CACHE = consentCacheKV as unknown as KVNamespace;
 
       await expect(
         getCachedConsent(env, 'user-3', 'client-3', 'tenant-c', coreAdapter)

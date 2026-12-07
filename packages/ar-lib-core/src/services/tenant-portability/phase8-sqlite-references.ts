@@ -77,6 +77,10 @@ export const PHASE8_INSTALLED_TENANT_SEED_DATASETS = [
   'admin.field_catalogs',
   'admin.tenant_runtime_cache_generations',
   'admin.tenant_settings_documents',
+  // Core migration 013's terms of service and privacy policy (the baseline tenant's).
+  'core.consent_statement_localizations',
+  'core.consent_statement_versions',
+  'core.consent_statements',
   'core.custom_claim_schemas',
   'core.flow_assignments',
   'core.flow_versions',
@@ -147,6 +151,7 @@ type AdminReferenceRule =
 export const PHASE8_ADMIN_REFERENCE_RESTORE_RULES: Readonly<Record<string, AdminReferenceRule>> = {
   'admin.admin_agent_grants': { columns: ['grantor_id', 'delegator_id'] },
   'admin.admin_attribute_values': { columns: ['admin_user_id'] },
+  'admin.admin_group_members': { columns: ['admin_user_id'] },
   'admin.admin_invitations': { columns: ['admin_user_id'] },
   'admin.admin_role_assignments': { columns: ['admin_user_id'] },
   'admin.agent_consents': { columns: ['user_id'] },
@@ -226,7 +231,13 @@ function inspectMappedAdminReferences(
     : [];
 }
 
-/** Validate physical foreign keys before any restore target is mutated. */
+// A membership's group lives in metadata, often a different physical database.
+const phase8RowReferences = [
+  ...PHASE8_SQLITE_FOREIGN_KEY_RULES,
+  { from: 'core.group_memberships', columns: ['group_id'], to: 'core.groups' },
+];
+
+/** Validate logical references and physical foreign keys before any restore target is mutated. */
 export function inspectPhase8SqliteReferences(
   datasetId: string,
   row: PortableSqliteRow,
@@ -234,15 +245,15 @@ export function inspectPhase8SqliteReferences(
 ): readonly TenantPortableDependency[] {
   if (phase5Ids.has(datasetId)) return inspectPhase5SqliteReferences(datasetId, row, identity);
   if (!phase8Ids.has(datasetId)) invalid();
-  const physical = PHASE8_SQLITE_FOREIGN_KEY_RULES.filter(({ from }) => from === datasetId).flatMap(
-    ({ columns, to }) => {
+  const physical = phase8RowReferences
+    .filter(({ from }) => from === datasetId)
+    .flatMap(({ columns, to }) => {
       const values = columns.map((column) => field(row, column));
       // SQLite does not enforce a composite FK when any child column is NULL.
       if (values.some(([type, value]) => type === 'null' && value === null)) return [];
       if (values.some(([type, value]) => type === 'null' || value === null)) invalid();
       return [reference(identity, to, values)];
-    }
-  );
+    });
   const mapped = inspectMappedAdminReferences(datasetId, row, identity);
   return [...physical, ...mapped].filter(
     (dependency, index, values) =>
@@ -260,9 +271,9 @@ export function phase8SqliteRestoreDependencies(datasetId: string): readonly str
   if (!phase8Ids.has(datasetId)) invalid();
   return [
     ...new Set(
-      PHASE8_SQLITE_FOREIGN_KEY_RULES.filter(
-        ({ from, to }) => from === datasetId && to !== from
-      ).map(({ to }) => to)
+      phase8RowReferences
+        .filter(({ from, to }) => from === datasetId && to !== from)
+        .map(({ to }) => to)
     ),
   ].sort();
 }

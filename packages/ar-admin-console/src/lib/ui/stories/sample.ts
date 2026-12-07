@@ -2,9 +2,9 @@
  * Sample copy for stories, in every console locale, so the toolbar language switch shows how
  * components cope with long German compounds and right-to-left Arabic. Not used by the app.
  */
-import { i18n } from '$lib/i18n/i18n.svelte';
-import { pseudoLocalize } from '$lib/i18n/pseudo';
-import type { Locale } from '$lib/i18n/locales';
+import { i18n } from '#lib/i18n/i18n.svelte.js';
+import { pseudoLocalize } from '#lib/i18n/pseudo.js';
+import type { Locale } from '#lib/i18n/locales.js';
 
 const SAMPLES = {
 	create: ['作成', 'Create', 'Erstellen', 'إنشاء'],
@@ -259,6 +259,12 @@ const SAMPLES = {
 		'أنشئ العنصر الأول للبدء.'
 	],
 	loading: ['読み込み中', 'Loading', 'Wird geladen', 'جارٍ التحميل'],
+	loadingDetail: [
+		'ユーザーの一覧を読み込んでいます。少し時間がかかることがあります。',
+		'Loading the user list. This can take a moment.',
+		'Die Benutzerliste wird geladen. Das kann einen Moment dauern.',
+		'جارٍ تحميل قائمة المستخدمين. قد يستغرق ذلك لحظة.'
+	],
 	createTenant: ['テナントを作成', 'Create tenant', 'Mandanten erstellen', 'إنشاء مستأجر'],
 
 	closeNodeTitle: [

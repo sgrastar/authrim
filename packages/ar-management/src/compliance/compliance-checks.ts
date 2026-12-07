@@ -65,10 +65,13 @@ export interface ComplianceCheckInput {
   audit: {
     /**
      * Whether the tenant's audit log can be queried here: supported, not_supported (an
-     * archive-only profile, by design), or pending_runtime_support (its store is not available).
+     * archive-only profile, by design), pending_runtime_support (its store is not available), or
+     * read_incomplete (the 30-day window could not be read: a reader budget or an archive failure).
      */
-    hot_query_status: 'supported' | 'not_supported' | 'pending_runtime_support';
+    hot_query_status: 'supported' | 'not_supported' | 'pending_runtime_support' | 'read_incomplete';
     entries_last_30_days: number | null;
+    /** True when the window holds `entries_last_30_days` rows or more (the count has a ceiling). */
+    entries_last_30_days_at_least?: boolean;
   };
   mfa: { enforcement: MfaEnforcement; admins: AdminMfaCoverage; users: UserMfaCoverage };
   rbac: { active_roles: number; users_with_roles: number };
@@ -93,15 +96,21 @@ export function buildComplianceChecks(input: ComplianceCheckInput): ComplianceCh
       attention: retention.attention.map((item) => `${item.category}:${item.reason}`),
       expired_records: retention.expired_records,
     }),
-    // Audit logging is always on. A primary store that is not available, or a queryable log
-    // with no entries for 30 days, is a warning; an archive-only profile is by design.
+    // Audit logging is always on. A primary store that is not available, a window that could
+    // not be read, or a queryable log with no entries for 30 days, is a warning; an archive-only
+    // profile is by design.
     check(
       'audit_logging',
       audit.hot_query_status === 'pending_runtime_support' ||
+        audit.hot_query_status === 'read_incomplete' ||
         (audit.hot_query_status === 'supported' && audit.entries_last_30_days === 0)
         ? 'warning'
         : 'compliant',
-      { hot_query_status: audit.hot_query_status, entries_last_30_days: audit.entries_last_30_days }
+      {
+        hot_query_status: audit.hot_query_status,
+        entries_last_30_days: audit.entries_last_30_days,
+        ...(audit.entries_last_30_days_at_least ? { entries_last_30_days_at_least: true } : {}),
+      }
     ),
     check(
       'admin_mfa',

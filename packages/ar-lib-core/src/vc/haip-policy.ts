@@ -55,8 +55,8 @@ export interface HaipPolicy {
   /** Allowed client ID schemes (HAIP: x509_san_dns, verifier_attestation required; did, x509_san_uri optional) */
   allowedClientIdSchemes?: HaipClientIdScheme[];
 
-  /** Require confirmation claim (cnf) to use JWK thumbprint (jkt) vs full JWK */
-  requireJktInCnf?: boolean;
+  /** Require the confirmation claim (cnf) to carry the holder's full JWK (HAIP 1.0 §6.1.1) */
+  requireJwkInCnf?: boolean;
 
   /** Require type header (typ: "dc+sd-jwt") in issuer JWT */
   requireTypHeader?: boolean;
@@ -81,7 +81,9 @@ export type HaipClientIdScheme =
   | 'did'
   | 'verifier_attestation'
   | 'x509_san_dns'
-  | 'x509_san_uri';
+  | 'x509_san_uri'
+  /** OpenID4VP 1.0: `x509_hash:<base64url SHA-256 of the verifier certificate>` (HAIP 1.0 Final). */
+  | 'x509_hash';
 
 /**
  * HAIP-compliant signature algorithms
@@ -118,10 +120,21 @@ export const HAIP_DRAFT_06: HaipPolicy = {
   requireNonceInKBJWT: true,
   requireAudienceInKBJWT: true,
   allowedClientIdSchemes: ['x509_san_dns', 'verifier_attestation', 'did', 'x509_san_uri'],
-  requireJktInCnf: true,
+  requireJwkInCnf: true,
   requireTypHeader: true,
   maxClockSkew: 300, // 5 minutes
   requireTrustChain: false, // Optional per spec
+};
+
+/**
+ * HAIP 1.0 Final (2025-12-24) for the verifier: the signed request names the verifier by
+ * `x509_hash`, the wallet answers encrypted (`direct_post.jwt`), `did` is no longer a HAIP client
+ * identifier scheme, and the issuer's `x5c` chain is the issuer trust (a pinned trust anchor).
+ */
+export const HAIP_FINAL_1_0: HaipPolicy = {
+  ...HAIP_DRAFT_06,
+  allowedClientIdSchemes: ['x509_hash'],
+  requireTrustChain: true,
 };
 
 /**
@@ -149,9 +162,7 @@ export function getHaipPolicy(version: HaipProfileVersion): HaipPolicy {
     case 'draft-06':
       return { ...HAIP_DRAFT_06 };
     case 'final-1.0':
-      // When Final is released, update this
-      // For now, use draft-06 as baseline
-      return { ...HAIP_DRAFT_06 };
+      return { ...HAIP_FINAL_1_0 };
     default:
       return { ...HAIP_DRAFT_06 };
   }
@@ -362,9 +373,9 @@ export class HaipPolicyEvaluator {
       }
     }
 
-    // Check cnf JKT requirement
-    if (this.policy.requireJktInCnf && result.cnfUsesJkt === false) {
-      warnings.push('Confirmation claim should use JWK thumbprint (jkt) for HAIP compliance');
+    // Check cnf JWK requirement
+    if (this.policy.requireJwkInCnf && result.cnfUsesJwk === false) {
+      warnings.push('Confirmation claim should carry the holder JWK (cnf.jwk) for HAIP compliance');
     }
 
     // Check type header requirement
@@ -453,8 +464,8 @@ export interface HaipVerificationInput {
   /** Client ID scheme used */
   clientIdScheme?: HaipClientIdScheme;
 
-  /** Does cnf claim use JWK thumbprint (jkt) */
-  cnfUsesJkt?: boolean;
+  /** Does the cnf claim carry the holder's full JWK */
+  cnfUsesJwk?: boolean;
 
   /** Does issuer JWT have correct type header (dc+sd-jwt) */
   hasCorrectTypHeader?: boolean;

@@ -32,7 +32,7 @@ import {
   type AuditStorageRoutingRule,
   type TenantPIIConfig,
 } from '../services/audit';
-import { resolveTenantRuntimeProfilesFromEnv } from '../services/runtime-profile-resolver';
+import { resolveTenantAuditProfileFromEnv } from '../services/runtime-profile-resolver';
 import { getCachedAnonymizedUserId } from '../services/audit/anonymized-user-id-cache';
 import {
   mirrorableResourceId,
@@ -40,6 +40,7 @@ import {
   resolveAuditClientId,
   resolveAuditSessionRef,
   resolveAuditSubjectUserId,
+  sessionDigest,
 } from './audit-log-subject';
 import {
   createLogIcebergPolicySnapshotObjectStore,
@@ -59,8 +60,16 @@ import {
 import type { LoggingDestination } from '@authrim/ar-lib-logging/destinations';
 import type { LogPlane, LogType } from '@authrim/ar-lib-logging/contract';
 
+import { settingsStorageKey } from './settings-manager';
+import { readStoredTenantPIIConfig } from './pii-config';
+import {
+  AUDIT_ROUTING_CATEGORY,
+  AUDIT_ROUTING_RULES_KEY,
+  LEGACY_AUDIT_ROUTING_RULES_KV_KEY,
+} from '../types/settings/audit-routing';
+
 const log = createLogger().module('AUDIT_LOG');
-const KV_KEY_ROUTING_RULES = 'audit_routing_rules';
+const KV_KEY_ROUTING_RULES = LEGACY_AUDIT_ROUTING_RULES_KV_KEY;
 const RUNTIME_LOGGING_POLICY_CACHE_TTL_MS = 60_000;
 const runtimeLoggingPolicySnapshotCache =
   new RuntimeLoggingPolicySnapshotMemoryCache<RuntimeLoggingPolicySnapshotPayload>({
@@ -86,7 +95,7 @@ export class AuditLogDeliveryError extends Error {
   }
 }
 
-function requireAuditTenantId(tenantId: string | undefined, action: string): string | null {
+export function requireAuditTenantId(tenantId: string | undefined, action: string): string | null {
   const normalized = tenantId?.trim();
   if (!normalized) {
     log.error('Cannot create audit log: tenantId is required', { action });
@@ -118,18 +127,17 @@ export interface LegacyAuditLogWriteInput {
   createdAt: number;
 }
 
-function getUnifiedAuditService(env: Env): IAuditService {
+export function getUnifiedAuditService(env: Env): IAuditService {
   return createAuditService({
     env,
     configKv: env.AUTHRIM_CONFIG,
     logger: log.module('AUDIT'),
-    resolveAuditProfile: async (tenantId) =>
-      (await resolveTenantRuntimeProfilesFromEnv(env, tenantId)).auditProfile,
+    resolveAuditProfile: async (tenantId) => await resolveTenantAuditProfileFromEnv(env, tenantId),
     resolveDeliveryPlan: async (input) => resolveAuditDeliveryPlanFromEnv(env, input),
   });
 }
 
-function mapLegacySeverity(severity: AuditLogEntry['severity']): EventSeverity {
+export function mapLegacySeverity(severity: AuditLogEntry['severity']): EventSeverity {
   if (severity === 'warning') {
     return 'warn';
   }
@@ -139,7 +147,7 @@ function mapLegacySeverity(severity: AuditLogEntry['severity']): EventSeverity {
 // Legacy audit actions are loosely structured, so use a heuristic based on
 // action prefix first and resource second to keep event_category stable enough
 // for filtering without forcing a breaking rename of all existing actions.
-function mapLegacyAuditCategory(action: string, resource: string): EventCategory {
+export function mapLegacyAuditCategory(action: string, resource: string): EventCategory {
   const prefix = action.split(/[._]/)[0];
 
   if (prefix === 'auth' || prefix === 'login' || prefix === 'logout' || prefix === 'passkey') {
@@ -195,7 +203,10 @@ const AUDIT_ERROR_CODE_PATTERN = /^[A-Za-z0-9_.:-]{1,128}$/u;
  * The outcome of a legacy audit entry: a `result` its data states, else a failure for a failed
  * action (`auth.passkey.failed`, `auth.email_code.send_failed`), else a success.
  */
-function mapLegacyAuditResult(action: string, metadata: Record<string, unknown>): EventResult {
+export function mapLegacyAuditResult(
+  action: string,
+  metadata: Record<string, unknown>
+): EventResult {
   if (typeof metadata.result === 'string' && EVENT_RESULTS.has(metadata.result)) {
     return metadata.result as EventResult;
   }
@@ -206,7 +217,7 @@ function mapLegacyAuditResult(action: string, metadata: Record<string, unknown>)
 }
 
 /** The error code an unsuccessful entry carries (`errorCode`, or `error_code` in snake_case data). */
-function mapLegacyAuditErrorCode(
+export function mapLegacyAuditErrorCode(
   result: EventResult,
   metadata: Record<string, unknown>
 ): string | undefined {
@@ -221,12 +232,27 @@ async function resolveAuditBackpressure(
 ): Promise<NonNullable<AuditProfile['backpressure']>['mode']> {
   try {
     return (
-      (await resolveTenantRuntimeProfilesFromEnv(env, tenantId)).auditProfile.backpressure?.mode ??
-      'event_class'
+      (await resolveTenantAuditProfileFromEnv(env, tenantId)).backpressure?.mode ?? 'event_class'
     );
   } catch {
     return 'event_class';
   }
+}
+
+/**
+ * Whether a failed write of this action must fail the operation, under the tenant's audit
+ * profile: its backpressure mode can make every action fail closed. A profile that cannot be
+ * read leaves the action's own class in force, as the core audit write does.
+ */
+export async function isTenantAuditActionFailClosed(
+  env: Env,
+  tenantId: string,
+  action: string
+): Promise<boolean> {
+  return (
+    resolveAuditEventFailureBehavior(action, await resolveAuditBackpressure(env, tenantId))
+      .behavior === 'fail_closed_or_strong_retry'
+  );
 }
 
 async function resolveFinalAnonymizedUserId(
@@ -314,7 +340,7 @@ export function getAdminProxyMetadataFromContext(
   };
 }
 
-function parseStoredAuditRoutingRules(value: string | null): AuditStorageRoutingRule[] {
+export function parseStoredAuditRoutingRules(value: string | null): AuditStorageRoutingRule[] {
   if (!value) {
     return [];
   }
@@ -831,13 +857,40 @@ function snapshotAuditDeliveryPlan(
   };
 }
 
-async function getCachedAuditRoutingRules(kv: KVNamespace): Promise<AuditStorageRoutingRule[]> {
+/**
+ * The stored routing rules as JSON text: the settings document projected to SETTINGS (the
+ * source once it exists), else the legacy AUTHRIM_CONFIG value (until the document is created
+ * from it). Null when none is stored.
+ */
+async function readStoredAuditRoutingRulesJson(
+  legacyKv: KVNamespace | undefined,
+  settingsKv: KVNamespace | undefined
+): Promise<string | null> {
+  if (settingsKv) {
+    const raw = await settingsKv.get(
+      settingsStorageKey(AUDIT_ROUTING_CATEGORY, { type: 'platform' })
+    );
+    if (raw !== null) {
+      const document = JSON.parse(raw) as Record<string, unknown> | null;
+      const rules = document?.[AUDIT_ROUTING_RULES_KEY];
+      if (rules === undefined) return null;
+      if (!Array.isArray(rules)) throw new Error('audit_routing_rules_invalid');
+      return JSON.stringify(rules);
+    }
+  }
+  return legacyKv ? legacyKv.get(KV_KEY_ROUTING_RULES) : null;
+}
+
+async function getCachedAuditRoutingRules(
+  kv: KVNamespace,
+  settingsKv?: KVNamespace
+): Promise<AuditStorageRoutingRule[]> {
   const now = Date.now();
   const cached = auditRoutingRulesCache.get(kv);
   if (cached && cached.expiresAt > now) {
     return cached.rules;
   }
-  const routingValue = await kv.get(KV_KEY_ROUTING_RULES);
+  const routingValue = await readStoredAuditRoutingRulesJson(kv, settingsKv);
   const rules = parseStoredAuditRoutingRules(routingValue);
   auditRoutingRulesCache.set(kv, {
     rules,
@@ -868,7 +921,7 @@ async function resolveAuditDeliveryPlanFromEnv(
   let routingRules: AuditStorageRoutingRule[] = [];
 
   try {
-    routingRules = await getCachedAuditRoutingRules(env.AUTHRIM_CONFIG);
+    routingRules = await getCachedAuditRoutingRules(env.AUTHRIM_CONFIG, env.SETTINGS);
   } catch {
     return null;
   }
@@ -994,22 +1047,17 @@ export async function resolveTenantAuditRetentionFromEnv(
 ): Promise<TenantAuditRetention> {
   const auditProfile =
     options.auditProfile ??
-    (await resolveTenantRuntimeProfilesFromEnv(env, tenantId, { strict: true })).auditProfile;
+    (await resolveTenantAuditProfileFromEnv(env, tenantId, { strict: true }));
   let defaults: TenantPIIConfig = DEFAULT_PII_CONFIG;
   let routingRules: AuditStorageRoutingRule[] = [];
-  if (env.AUTHRIM_CONFIG) {
+  if (env.AUTHRIM_CONFIG || env.SETTINGS) {
     const [storedConfig, storedRules] = await Promise.all([
-      env.AUTHRIM_CONFIG.get(`pii_config:${tenantId}`),
-      env.AUTHRIM_CONFIG.get(KV_KEY_ROUTING_RULES),
+      readStoredTenantPIIConfig({ settings: env.SETTINGS, legacy: env.AUTHRIM_CONFIG }, tenantId),
+      readStoredAuditRoutingRulesJson(env.AUTHRIM_CONFIG, env.SETTINGS),
     ]);
-    // A write ignores a config it cannot parse; shown to admins, it is unreadable, not absent.
-    if (storedConfig !== null) {
-      const parsed: unknown = JSON.parse(storedConfig);
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-        throw new Error('pii_config_invalid');
-      }
-      defaults = parsed as TenantPIIConfig;
-    }
+    // A write ignores a config it cannot parse; shown to admins, it is unreadable, not absent
+    // (the readers throw on a value that does not parse).
+    if (storedConfig !== null) defaults = storedConfig;
     // Only a missing value is no rules; anything stored must parse (an empty string does not).
     if (storedRules !== null) {
       const parsed: unknown = JSON.parse(storedRules);
@@ -1156,7 +1204,17 @@ export async function createAuditLog(
   }
   if (env.AUDIT_RUNTIME_PORTS) {
     try {
-      await env.AUDIT_RUNTIME_PORTS.append({ ...entry, id, tenantId, createdAt: createdAtMs });
+      // A session resource ID is a live cookie credential. Keep only its correlatable digest
+      // before handing the entry to any deployment-owned audit writer.
+      const resourceId =
+        entry.resource === 'session' ? await sessionDigest(entry.resourceId) : entry.resourceId;
+      await env.AUDIT_RUNTIME_PORTS.append({
+        ...entry,
+        id,
+        tenantId,
+        createdAt: createdAtMs,
+        resourceId,
+      });
     } catch {
       throw new AuditLogDeliveryError('audit_log_runtime_write_failed', entry.action, tenantId);
     }
@@ -1199,6 +1257,11 @@ export async function createAuditLog(
 
 /**
  * Helper function to create audit log from Hono context
+ *
+ * @deprecated Writes to the end-user (core) audit log under the admin's context. Admin
+ * operations belong in the admin audit log: ar-management records them with
+ * recordAdminOperationAudit. Kept for the calls that retry with a stable audit ID until they
+ * move; the ar-management audit gate lists them.
  *
  * Automatically extracts tenantId, IP address, and user agent from the request.
  * Requires adminAuth context to be set by adminAuthMiddleware.
@@ -1315,6 +1378,8 @@ export function scheduleAuditLog(
 
 /**
  * Helper to create and schedule audit log from Hono context
+ *
+ * @deprecated See createAuditLogFromContext; nothing calls this any more.
  *
  * Combines createAuditLogFromContext with waitUntil scheduling.
  * This is the recommended way to create audit logs in admin handlers

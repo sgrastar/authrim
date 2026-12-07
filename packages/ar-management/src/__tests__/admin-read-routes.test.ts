@@ -210,6 +210,22 @@ describe('the policy router', () => {
   });
 });
 
+describe('RP service-definition permissions', () => {
+  it.each([
+    ['GET', 200, 200, 200, 200],
+    ['PUT', 200, 200, 403, 403],
+  ] as const)('%s requires both client and settings permissions', async (method, ...expected) => {
+    const app = newApp();
+    app.use('/api/admin/clients/:id/service-flow', requireTenantAdminForChanges());
+    app.on(method, '/api/admin/clients/:id/service-flow', (c) => c.json({ reached: true }));
+    for (const [index, role] of ROLES.entries()) {
+      expect(await statusOf(app, method, '/api/admin/clients/rp/service-flow', role), role).toBe(
+        expected[index]
+      );
+    }
+  });
+});
+
 describe('the client profile', () => {
   const PROFILE = {
     encryption: {

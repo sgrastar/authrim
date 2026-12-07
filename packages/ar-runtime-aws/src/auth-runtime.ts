@@ -13,6 +13,7 @@ import type {
   AccountAuthStateStore,
   AuthorizationCodeStore,
   RateLimitStore,
+  ReplayGuardStore,
   TransientStateStore,
   StoreChallengeInput,
   TransientChallenge,
@@ -29,6 +30,8 @@ export interface CreateAuthRuntimePortsInput {
   /** Normal SAML passkey sign-in emits a Direct Auth code before session redemption. */
   authorizationCodes: AuthorizationCodeStore;
   rateLimit: RateLimitStore;
+  /** One-time token jtis (DPoP, client assertions, Native SSO, logout tokens). */
+  replayGuard: ReplayGuardStore;
   /** Stored only in the opaque session ID; The state store does not shard by this label. */
   sessionRegion?: RegionKey;
 }
@@ -85,6 +88,7 @@ function challengeRecord(row: TransientChallenge): Challenge {
     ...(row.email !== undefined ? { email: row.email } : {}),
     ...(row.redirectUri !== undefined ? { redirectUri: row.redirectUri } : {}),
     ...(row.metadata !== undefined ? { metadata: row.metadata } : {}),
+    ...(row.consumedBy !== undefined ? { consumedBy: row.consumedBy } : {}),
   };
 }
 
@@ -130,6 +134,16 @@ export function createAuthRuntimePorts(input: CreateAuthRuntimePortsInput): Auth
 
   return {
     rateLimit: { check: (request) => input.rateLimit.check(request) },
+    replayGuard: {
+      record(request) {
+        assertTenantId(request.tenantId);
+        return input.replayGuard.record(request);
+      },
+      isRecorded(request) {
+        assertTenantId(request.tenantId);
+        return input.replayGuard.isRecorded(request);
+      },
+    },
     authorizationCodes: { store: (request) => input.authorizationCodes.store(request) },
     challenges: {
       forIdentity(identity) {
@@ -177,7 +191,12 @@ export function createAuthRuntimePorts(input: CreateAuthRuntimePortsInput): Auth
           },
           async getChallengeRpc(id) {
             const row = await input.state.getChallenge({ tenantId, id });
-            return row ? challengeRecord(row) : null;
+            if (row) return challengeRecord(row);
+            // A consumed challenge is read back only when it was consumed with an operation id,
+            // so that operation can recognise its own consume (a login cancel whose answer was
+            // lost). Any other consumed challenge stays unreadable, as before.
+            const consumed = await input.state.getConsumedChallenge({ tenantId, id });
+            return consumed ? { ...challengeRecord(consumed), consumed: true } : null;
           },
         };
       },

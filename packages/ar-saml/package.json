@@ -1,13 +1,28 @@
 {
   "name": "@authrim/ar-saml",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "type": "module",
   "private": true,
   "exports": {
     ".": "./src/index.ts",
     "./idp-app": "./src/idp-app.ts",
     "./idp-readiness": "./src/idp-readiness.ts",
-    "./src/*": "./src/*.ts"
+    "./src/*": "./src/*.ts",
+    "./inbound-receiver": {
+      "types": "./src/inbound-receiver.d.ts",
+      "import": "./src/sp/acs.ts",
+      "default": "./src/sp/acs.ts"
+    },
+    "./admin-providers": {
+      "types": "./src/admin-providers.d.ts",
+      "import": "./src/admin/providers.ts",
+      "default": "./src/admin/providers.ts"
+    },
+    "./release-explain": {
+      "types": "./src/release-explain.d.ts",
+      "import": "./src/idp/explain-release.ts",
+      "default": "./src/idp/explain-release.ts"
+    }
   },
   "scripts": {
     "dev": "wrangler dev",
@@ -17,6 +32,9 @@
     "lint": "eslint src --pass-on-unpruned-suppressions",
     "lint:prune-suppressions": "eslint src --prune-suppressions",
     "test": "vitest run --fileParallelism=false",
+    "test:mutation": "mutator",
+    "test:mutation:diff": "mutator --since origin/develop --include-test-changes",
+    "test:mutation:stryker": "stryker run",
     "test:property": "vitest run -c vitest.property.config.ts",
     "clean": "rm -rf dist"
   },
@@ -24,7 +42,7 @@
     "@authrim/ar-lib-core": "workspace:*",
     "@authrim/ar-lib-field-mapping": "workspace:*",
     "@xmldom/xmldom": "^0.8.15",
-    "hono": "4.13.2",
+    "hono": "4.13.18",
     "jose": "^6.2.13",
     "pako": "^3.0.2",
     "saxes": "6.0.0",
@@ -34,7 +52,7 @@
     "@cloudflare/workers-types": "^5.20260903.1",
     "@vitest/ui": "^4.1.12",
     "fast-check": "^4.5.3",
-    "typescript": "^5.9.3",
+    "typescript": "^6.0.3",
     "vitest": "^4.1.12",
     "wrangler": "^4.152.0",
     "yaml": "2.9.1"

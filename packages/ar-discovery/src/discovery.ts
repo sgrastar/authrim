@@ -7,6 +7,7 @@ import type {
   TenantProfile,
 } from '@authrim/ar-lib-core';
 import {
+  loadWalletAllowlist,
   SUPPORTED_JWE_ALG,
   SUPPORTED_JWE_ENC,
   REQUEST_OBJECT_ENCRYPTION_ALGS,
@@ -22,6 +23,7 @@ import {
   AAL_ACR_VALUES,
   isNativeSSOEnabled,
   loadTenantProfileCached,
+  isTenantCapabilityEnabledAtRuntime,
   filterGrantTypesByProfile,
   getLogger,
   // Request-level caching for feature flags (Phase 2)
@@ -31,6 +33,7 @@ import {
   // KV caching utilities (Phase 2)
   buildVersionedKey,
   getCacheTTL,
+  kvTtlSeconds,
   PREDEFINED_TRANSFORMED_CLAIMS,
   resolveProtocolSettings,
   type FAPIProtocolSettings,
@@ -212,8 +215,15 @@ export async function discoveryHandler(c: Context<{ Bindings: Env }>) {
   // An explicit setting wins; the legacy flag (flag:ENABLE_FLOW_ENGINE or env) applies only
   // when the tenant and platform documents leave it unset (request-level cached).
   const flowEngineEnabled =
-    readSettingsFlag(tenantFlags as Record<string, unknown> | null, 'feature.enable_flow_engine') ??
+    readSettingsFlag(tenantFlags, 'feature.enable_flow_engine') ??
     (await getFeatureFlagCached(c, 'ENABLE_FLOW_ENGINE', c.env, false));
+
+  // The platform can turn dynamic client registration off for tenants: the metadata then leaves
+  // out the registration endpoint (an unreadable switch keeps it advertised, as before).
+  const dcrCapabilityEnabled = await isTenantCapabilityEnabledAtRuntime(
+    c.env,
+    'dynamic_client_registration'
+  );
 
   // Load TenantProfile for profile-based grant_types filtering (request-level cached)
   // §16: Human Auth / AI Ephemeral Auth two-layer model
@@ -231,7 +241,20 @@ export async function discoveryHandler(c: Context<{ Bindings: Env }>) {
   const profileHash = `profile=${tenantProfile.type}`;
   const assuranceClaimsHash = `ea=${eduPersonAssuranceSupported}`;
   const signingAlgorithmsHash = `oidc_algs=${publishedSigningAlgorithms.join(',')}:id_token_algs=${idTokenSigningAlgorithms.join(',')}`;
-  const settingsHash = `${currentSettingsJson}:acr=${acrValuesSupported.join(',')}:issuer=${issuer}:async=${asyncEnabled}:te=${tokenExchangeEnabled}:cc=${clientCredentialsEnabled}:ns=${nativeSSOEnabled}:rar=${rarEnabled}:ai=${aiScopesEnabled}:idjag=${idJagEnabled}:fe=${flowEngineEnabled}:${profileHash}:${logoutHash}:${signingAlgorithmsHash}:${assuranceClaimsHash}:cuc=${cibaUserCodeSupported}:pc=${promptCreateSupported}`;
+  // Wallets may authenticate by attestation only where the tenant has allowlisted one (and not
+  // under FAPI, which accepts private_key_jwt alone), so it is advertised only then.
+  let walletAttestationEnabled = false;
+  if (!fapiConfig.enabled) {
+    try {
+      walletAttestationEnabled = (await loadWalletAllowlist(c.env, tenantId)).entries.some(
+        (entry) => entry.enabled
+      );
+    } catch {
+      // An unreadable list accepts no wallet, so nothing is advertised.
+    }
+  }
+
+  const settingsHash = `${currentSettingsJson}:acr=${acrValuesSupported.join(',')}:issuer=${issuer}:async=${asyncEnabled}:te=${tokenExchangeEnabled}:cc=${clientCredentialsEnabled}:ns=${nativeSSOEnabled}:rar=${rarEnabled}:ai=${aiScopesEnabled}:idjag=${idJagEnabled}:fe=${flowEngineEnabled}:${profileHash}:${logoutHash}:${signingAlgorithmsHash}:${assuranceClaimsHash}:cuc=${cibaUserCodeSupported}:pc=${promptCreateSupported}:dcrcap=${dcrCapabilityEnabled}:wallet=${walletAttestationEnabled}`;
   // A digest of everything the metadata depends on: a fixed-length key, however long the settings
   // (a KV key is at most 512 bytes).
   const settingsDigest = Array.from(
@@ -240,6 +263,8 @@ export async function discoveryHandler(c: Context<{ Bindings: Env }>) {
   ).join('');
   const cacheKey = `${tenantId}:${settingsDigest}`;
   const discoveryTTL = await getCacheTTL(c.env, 'discovery');
+  // KV refuses TTLs under 60 s (maintenance mode uses 30 s).
+  const discoveryKvTTL = kvTtlSeconds(discoveryTTL);
   const kvCacheKey = buildVersionedKey('discovery', cacheKey);
 
   const cachedMetadata = metadataCache.get(cacheKey);
@@ -257,7 +282,7 @@ export async function discoveryHandler(c: Context<{ Bindings: Env }>) {
     try {
       const cached = await c.env.AUTHRIM_CONFIG.get(kvCacheKey, {
         type: 'json',
-        cacheTtl: discoveryTTL,
+        cacheTtl: discoveryKvTTL,
       });
       if (cached) {
         c.header('Cache-Control', `public, max-age=${discoveryTTL}`);
@@ -306,7 +331,7 @@ export async function discoveryHandler(c: Context<{ Bindings: Env }>) {
     token_endpoint: `${issuer}/token`,
     userinfo_endpoint: `${issuer}/userinfo`,
     jwks_uri: `${issuer}/.well-known/jwks.json`,
-    registration_endpoint: `${issuer}/register`,
+    ...(dcrCapabilityEnabled ? { registration_endpoint: `${issuer}/register` } : {}),
     // RFC 7662: Token Introspection endpoint
     introspection_endpoint: `${issuer}/introspect`,
     // RFC 7009: Token Revocation endpoint
@@ -425,12 +450,23 @@ export async function discoveryHandler(c: Context<{ Bindings: Env }>) {
     // Dynamic token endpoint auth methods based on OIDC config
     token_endpoint_auth_methods_supported: fapiConfig.enabled
       ? ['private_key_jwt']
-      : oidcConfig.tokenEndpointAuthMethodsSupported || [
-          'client_secret_basic',
-          'client_secret_post',
-          'private_key_jwt',
-          'none',
+      : [
+          ...(
+            oidcConfig.tokenEndpointAuthMethodsSupported || [
+              'client_secret_basic',
+              'client_secret_post',
+              'private_key_jwt',
+              'none',
+            ]
+          ).filter((method) => method !== 'attest_jwt_client_auth'),
+          ...(walletAttestationEnabled ? ['attest_jwt_client_auth'] : []),
         ],
+    ...(walletAttestationEnabled
+      ? {
+          client_attestation_signing_alg_values_supported: ['ES256'],
+          client_attestation_pop_signing_alg_values_supported: ['ES256'],
+        }
+      : {}),
     token_endpoint_auth_signing_alg_values_supported: fapiConfig.enabled
       ? [...FAPI2_MESSAGE_SIGNING_ALGS]
       : [...CLIENT_ASSERTION_SIGNING_ALGS],
@@ -547,7 +583,7 @@ export async function discoveryHandler(c: Context<{ Bindings: Env }>) {
   // =========================================================================
   if (c.env.AUTHRIM_CONFIG) {
     c.env.AUTHRIM_CONFIG.put(kvCacheKey, JSON.stringify(metadata), {
-      expirationTtl: discoveryTTL,
+      expirationTtl: discoveryKvTTL,
     }).catch((error) => {
       // Log but don't fail the request
       log.warn('Failed to write discovery cache to KV', { tenantId }, error as Error);

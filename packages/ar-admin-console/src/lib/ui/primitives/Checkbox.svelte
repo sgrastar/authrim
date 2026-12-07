@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { useChangeMark } from '../save/save-scope';
-	import { t } from '$lib/i18n/i18n.svelte';
+	import { t } from '#lib/i18n/i18n.svelte.js';
 	import { useBusy } from '../busy/busy';
 	import type { Snippet } from 'svelte';
 	import Icon from '../icons/Icon.svelte';
@@ -66,6 +66,7 @@
 {#snippet box()}<label
 		class="checkbox"
 		class:checkbox--sm={size === 'sm'}
+		class:checkbox--label-hidden={hideLabel}
 		class:is-disabled={off}
 		class:is-changed={isChanged}
 		class:mark-option={changeMark === 'option' && !hideLabel}
@@ -124,6 +125,10 @@
 		gap: 7px;
 	}
 
+	.checkbox--label-hidden {
+		gap: 0;
+	}
+
 	.checkbox.is-disabled {
 		cursor: not-allowed;
 		opacity: 0.5;
@@ -170,14 +175,13 @@
 	/* Changed, not saved yet: the whole option (box, label, description) takes the change
 	   wash — padding and an equal negative margin, so nothing moves — and the box a ring.
 	   With changeMark="box" (a table cell, a grid cell) only the ring; its container washes. */
-	.checkbox.is-changed.mark-option {
+	:global(:root[data-change-highlight='on']) .checkbox.is-changed.mark-option {
 		margin: -5px -8px;
 		padding: 5px 8px;
 		border-radius: var(--radius-control);
 		background: var(--changed-bg);
 	}
-
-	.is-changed .checkbox__box {
+	:global(:root[data-change-highlight='on']) .is-changed .checkbox__box {
 		box-shadow: 0 0 0 3px var(--changed-ring);
 	}
 

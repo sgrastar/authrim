@@ -60,21 +60,6 @@ interface DestinationProfileRow {
   matching_profile_count?: number;
 }
 
-interface DestinationFieldConsentRow {
-  id: string;
-  released_claims_json: unknown;
-  released_attributes_json: unknown;
-  evidence_json: unknown;
-  created_at: number;
-}
-
-interface SelectedDestinationFields {
-  recordId: string;
-  fields: Set<string>;
-  evidence: Record<string, unknown>;
-  createdAt: number;
-}
-
 export const OIDC_PROTOCOL_ENVELOPE_CLAIMS = new Set([
   'iss',
   'aud',
@@ -130,6 +115,7 @@ export const INTROSPECTION_PROTOCOL_ENVELOPE_CLAIMS = new Set([
  */
 export const AUTHORIZATION_SERVER_GRANT_CLAIMS = new Set([
   'authrim_consent_generation',
+  'authrim_release',
   'authrim_consent_client_id',
   'authrim_subject_issuer',
   'authrim_subject_ref',
@@ -167,6 +153,25 @@ export const AUTHORIZATION_SERVER_ASSURANCE_CLAIMS = new Set([
   VERIFIED_CLAIMS_CLAIM,
 ]);
 
+/**
+ * Claims the authorization server computes from the tenant's own records for the token, not from
+ * the person's attributes: the RBAC claims (roles, groups, permissions) and the
+ * account lifecycle. They are not information the person is asked to release
+ * (information-release-consent.ts), so no identity mapping may produce them either: a mapped value
+ * under one of these names would reach the app without the person's approval.
+ */
+export const AUTHORIZATION_SERVER_COMPUTED_CLAIMS = new Set([
+  'authrim_roles',
+  'authrim_scoped_roles',
+  'authrim_permissions',
+  'authrim_scoped_permissions',
+  'authrim_resource_permissions',
+  'authrim_groups',
+  'authrim_user_type',
+  'authrim_relationships_summary',
+  'authrim_account_lifecycle',
+]);
+
 export function isProtectedIdentityMappingDestinationClaim(
   namespace: string,
   path: string
@@ -174,6 +179,7 @@ export function isProtectedIdentityMappingDestinationClaim(
   if (AUTHORIZATION_SERVER_GRANT_CLAIMS.has(path)) return true;
   if (AUTHORIZATION_SERVER_PRINCIPAL_CLAIMS.has(path)) return true;
   if (AUTHORIZATION_SERVER_ASSURANCE_CLAIMS.has(path)) return true;
+  if (AUTHORIZATION_SERVER_COMPUTED_CLAIMS.has(path)) return true;
   if (namespace === 'introspection.claim') {
     return path !== 'sub' && INTROSPECTION_PROTOCOL_ENVELOPE_CLAIMS.has(path);
   }
@@ -332,11 +338,23 @@ export async function filterOidcClaimsByDestinationConsent(input: {
   /** Filled with what was decided for each field (an explanation; never a value). */
   trace?: { release?: OidcDestinationReleaseTrace };
   /**
+   * Filled with the optional fields among those released. Every applicable field is released
+   * here; which optional ones the person approved is the grant's information release approval,
+   * applied by the caller (information-release-consent.ts).
+   */
+  optionalOut?: Set<string>;
+  /**
    * For an explanation: claims whose value is a placeholder for one the explanation did not
    * derive (a test user's persistent identifier). Their values are not checked against the
    * profile, which judges the real value.
    */
   unevaluatedClaims?: ReadonlySet<string>;
+  /**
+   * Set only by the consent screen's candidate computation: the server-computed authorization
+   * claims (roles, groups, ...) are not computed there, so a profile requiring one is not failed
+   * for lacking it. Every real release keeps the strict required check.
+   */
+  serverComputedPending?: boolean;
 }): Promise<Record<string, unknown>> {
   const descriptor = await loadDestinationProfileConsentDescriptor(
     input.adminAdapter,
@@ -435,34 +453,24 @@ export async function filterOidcClaimsByDestinationConsent(input: {
       ? applicableFields.filter((field) => !input.unevaluatedClaims?.has(field.key))
       : applicableFields,
     filtered,
-    'OIDC'
+    'OIDC',
+    input.serverComputedPending === true
   );
 
-  const selected =
-    assumedSelection !== undefined
-      ? assumedSelection && { fields: assumedSelection }
-      : await loadSelectedDestinationFields({
-          coreAdapter: input.coreAdapter,
-          tenantId: input.tenantId,
-          subjectId: input.subjectId,
-          protocol: 'oidc',
-          recipientType: 'oidc_client',
-          recipientId: input.clientId,
-          profileId: descriptor.profileId,
-          profileVersionId: descriptor.profileVersionId,
-          jsonColumn: 'released_claims_json',
-        });
-  if (assumedSelection === undefined) recordTrace(selected?.fields ?? null);
-  if (!selected) {
-    for (const field of applicableFields) {
-      if (!field.required) delete filtered[field.key];
-    }
-    return filtered;
-  }
-
+  if (assumedSelection === undefined) recordTrace(null);
   for (const field of applicableFields) {
-    if (!field.required && !selected.fields.has(field.key)) {
-      delete filtered[field.key];
+    if (field.required) continue;
+    if (assumedSelection !== undefined) {
+      // An explanation: the selection it assumes decides.
+      if (!assumedSelection?.has(field.key)) delete filtered[field.key];
+      continue;
+    }
+    // Optional only when no applicable entry of the profile requires the same claim.
+    if (
+      Object.prototype.hasOwnProperty.call(filtered, field.key) &&
+      !applicableFields.some((other) => other.key === field.key && other.required)
+    ) {
+      input.optionalOut?.add(field.key);
     }
   }
   return filtered;
@@ -515,7 +523,7 @@ export async function filterIntrospectionClaimsByResourceServerProfile(input: {
       'active'
     );
   }
-  validateReleasedDestinationFields(allowed.values(), filtered, 'Resource Server');
+  validateReleasedDestinationFields(allowed.values(), filtered, 'Resource Server', false);
   return filtered;
 }
 
@@ -562,77 +570,47 @@ export async function loadResourceServerDestinationProfileDescriptor(
   };
 }
 
-export async function filterSamlAttributesByDestinationConsent<T extends { name: string }>(input: {
-  coreAdapter: DatabaseAdapter;
+/**
+ * A SAML SP's attributes held to its Destination Profile: the attributes the profile names and
+ * does not hide, checked against the profile (types, release safety), with which are required
+ * (the SP's field policies: `required`) and what each is called. Which optional attributes are
+ * released is the person's information release decision (saml-release-consent.ts), applied by
+ * the caller; a required attribute that is missing refuses the release here.
+ */
+export async function filterSamlAttributesByDestinationProfile<T extends { name: string }>(input: {
   adminAdapter: DatabaseAdapter;
   tenantId: string;
-  subjectId: string;
-  samlSpId: string;
   profileId: string;
   fieldPolicies?: DestinationFieldReleasePolicies;
   releaseSafetyBinding?: Pick<RuntimeIdentityMappingBinding, 'catalog' | 'edges'>;
   attributes: T[];
-}): Promise<T[]> {
-  return (await filterSamlAttributesByDestinationConsentWithStatus(input)).attributes;
-}
-
-export async function filterSamlAttributesByDestinationConsentWithStatus<
-  T extends { name: string },
->(input: {
-  coreAdapter: DatabaseAdapter;
-  adminAdapter: DatabaseAdapter;
-  tenantId: string;
-  subjectId: string;
-  samlSpId: string;
-  profileId: string;
-  fieldPolicies?: DestinationFieldReleasePolicies;
-  releaseSafetyBinding?: Pick<RuntimeIdentityMappingBinding, 'catalog' | 'edges'>;
-  attributes: T[];
-}): Promise<{
-  attributes: T[];
-  consentApplied: boolean;
-  consentRecordId?: string;
-  consentEvidence?: Record<string, unknown>;
-  consentCreatedAt?: number;
-}> {
+}): Promise<SamlDestinationProfileRelease<T>> {
   const descriptor = await loadDestinationProfileConsentDescriptor(
     input.adminAdapter,
     input.tenantId,
     input.profileId
   );
-  return filterSamlAttributesByDestinationConsentDescriptorWithStatus({
-    coreAdapter: input.coreAdapter,
-    tenantId: input.tenantId,
-    subjectId: input.subjectId,
-    samlSpId: input.samlSpId,
-    profileId: input.profileId,
-    fieldPolicies: input.fieldPolicies,
-    releaseSafetyBinding: input.releaseSafetyBinding,
-    attributes: input.attributes,
-    descriptor,
-  });
+  return filterSamlAttributesByDestinationProfileDescriptor({ ...input, descriptor });
 }
 
-/** The same release gate with a profile descriptor imported from a verified Admin snapshot. */
-export async function filterSamlAttributesByDestinationConsentDescriptorWithStatus<
+export interface SamlDestinationProfileRelease<T> {
+  attributes: T[];
+  /** Names of the attributes the SP requires. */
+  required: Set<string>;
+  /** What each attribute is called on the profile. */
+  labels: Map<string, string>;
+}
+
+/** The same, with a profile descriptor imported from a verified Admin snapshot. */
+export function filterSamlAttributesByDestinationProfileDescriptor<
   T extends { name: string },
 >(input: {
-  coreAdapter: DatabaseAdapter;
-  tenantId: string;
-  subjectId: string;
-  samlSpId: string;
   profileId: string;
   fieldPolicies?: DestinationFieldReleasePolicies;
   releaseSafetyBinding?: Pick<RuntimeIdentityMappingBinding, 'catalog' | 'edges'>;
   attributes: T[];
   descriptor: DestinationProfileConsentDescriptor | null;
-}): Promise<{
-  attributes: T[];
-  consentApplied: boolean;
-  consentRecordId?: string;
-  consentEvidence?: Record<string, unknown>;
-  consentCreatedAt?: number;
-}> {
+}): SamlDestinationProfileRelease<T> {
   const descriptor = input.descriptor;
   if (!descriptor) {
     throw new DestinationProfileReleaseValidationError(
@@ -681,91 +659,14 @@ export async function filterSamlAttributesByDestinationConsentDescriptorWithStat
       missingRequired[0]
     );
   }
-
-  const selected = await loadSelectedDestinationFields({
-    coreAdapter: input.coreAdapter,
-    tenantId: input.tenantId,
-    subjectId: input.subjectId,
-    protocol: 'saml',
-    recipientType: 'saml_sp',
-    recipientId: input.samlSpId,
-    profileId: descriptor.profileId,
-    profileVersionId: descriptor.profileVersionId,
-    consentVersion: resolveDestinationProfileConsentVersion(
-      descriptor.profileVersionId,
-      input.fieldPolicies
-    ),
-    jsonColumn: 'released_attributes_json',
-  });
-  const required = new Set(
-    Object.entries(input.fieldPolicies ?? {})
-      .filter(([, mode]) => mode === 'required')
-      .map(([key]) => key)
-  );
-  if (!selected) {
-    return {
-      attributes: visibleAttributes.filter((attribute) => required.has(attribute.name)),
-      consentApplied: false,
-    };
-  }
   return {
-    attributes: visibleAttributes.filter(
-      (attribute) => required.has(attribute.name) || selected.fields.has(attribute.name)
+    attributes: visibleAttributes,
+    required: new Set(
+      Object.entries(input.fieldPolicies ?? {})
+        .filter(([, mode]) => mode === 'required')
+        .map(([key]) => key)
     ),
-    consentApplied: true,
-    consentRecordId: selected.recordId,
-    consentEvidence: selected.evidence,
-    consentCreatedAt: selected.createdAt,
-  };
-}
-
-async function loadSelectedDestinationFields(input: {
-  coreAdapter: DatabaseAdapter;
-  tenantId: string;
-  subjectId: string;
-  protocol: DestinationProfileConsentType;
-  recipientType: 'oidc_client' | 'saml_sp';
-  recipientId: string;
-  profileId: string;
-  profileVersionId: string;
-  consentVersion?: string;
-  jsonColumn: 'released_claims_json' | 'released_attributes_json';
-}): Promise<SelectedDestinationFields | null> {
-  const row = await input.coreAdapter.queryOne<DestinationFieldConsentRow>(
-    `SELECT id, released_claims_json, released_attributes_json, evidence_json, created_at
-       FROM consent_records
-      WHERE tenant_id = ?
-        AND subject_user_id = ?
-        AND protocol = ?
-        AND recipient_type = ?
-        AND recipient_id = ?
-        AND binding_type = 'destination_field_mapping_set'
-        AND binding_key = ?
-        AND statement_id = ?
-        AND statement_version = ?
-        AND decision IN ('accepted', 'selected', 'once', 'always')
-        AND status = 'active'
-        AND (expires_at IS NULL OR expires_at > ?)
-      ORDER BY created_at DESC, id DESC
-      LIMIT 1`,
-    [
-      input.tenantId,
-      input.subjectId,
-      input.protocol,
-      input.recipientType,
-      input.recipientId,
-      input.profileId,
-      `destination_profile:${input.profileId}`,
-      input.consentVersion ?? input.profileVersionId,
-      Math.floor(Date.now() / 1000),
-    ]
-  );
-  if (!row) return null;
-  return {
-    recordId: row.id,
-    fields: new Set(parseJsonStringArray(row[input.jsonColumn])),
-    evidence: parseJsonRecord(row.evidence_json),
-    createdAt: row.created_at,
+    labels: new Map(descriptor.fields.map((field) => [field.key, field.label])),
   };
 }
 
@@ -868,23 +769,6 @@ function parseJsonRecord(value: unknown): Record<string, unknown> {
   }
 }
 
-function parseJsonStringArray(value: unknown): string[] {
-  const parsed = (() => {
-    if (Array.isArray(value)) return value;
-    if (typeof value !== 'string') return [];
-    try {
-      const result: unknown = JSON.parse(value);
-      return Array.isArray(result) ? result : [];
-    } catch {
-      return [];
-    }
-  })();
-  return parsed
-    .map(String)
-    .map((item) => item.trim())
-    .filter(Boolean);
-}
-
 function readValueMultiplicity(value: unknown): 'single' | 'multi' | null {
   return value === 'single' || value === 'multi' ? value : null;
 }
@@ -892,11 +776,17 @@ function readValueMultiplicity(value: unknown): 'single' | 'multi' | null {
 function validateReleasedDestinationFields(
   fields: Iterable<DestinationProfileConsentField>,
   claims: Record<string, unknown>,
-  destinationLabel: string
+  destinationLabel: string,
+  serverComputedPending = false
 ): void {
   for (const field of fields) {
     const hasValue = Object.prototype.hasOwnProperty.call(claims, field.key);
-    if (field.required && !hasValue) {
+    // The consent screen does not compute the server's claims (see serverComputedPending).
+    if (
+      field.required &&
+      !hasValue &&
+      !(serverComputedPending && AUTHORIZATION_SERVER_COMPUTED_CLAIMS.has(field.key))
+    ) {
       throw new DestinationProfileReleaseValidationError(
         `Required ${destinationLabel} destination claim is missing: ${field.key}`,
         'required_field_missing',

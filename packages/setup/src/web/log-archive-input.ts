@@ -1,3 +1,5 @@
+import { formatLogArchiveFailure, type LogArchiveFailureDetail } from '../core/log-archive.js';
+
 /** Pure helpers shared by browser markup and offline unit tests. No token values in messages. */
 export function logArchiveInputError(input: {
   mode?: string;
@@ -48,7 +50,11 @@ export function logArchiveStagedChoice(
 }
 
 /** Translate synchronous source resolution and asynchronous issuance at the same CLI boundary. */
-export function withLogArchiveCliErrors<T>(locale: string, action: () => T): T {
+export function withLogArchiveCliErrors<T>(
+  locale: string,
+  action: () => T,
+  options: { cold?: boolean; cliFlag?: boolean } = {}
+): T {
   const failure = (error: unknown): never => {
     const detail = error as {
       code?: unknown;
@@ -61,12 +67,30 @@ export function withLogArchiveCliErrors<T>(locale: string, action: () => T): T {
       typeof candidate === 'string' && /^log_archive_[a-z0-9_]+$/u.test(candidate)
         ? candidate
         : 'log_archive_token_issuance_failed';
+    const refusal = (error as { detail?: LogArchiveFailureDetail; status?: unknown } | null)
+      ?.detail;
+    const status = (error as { status?: unknown } | null)?.status;
     throw new Error(
       logArchiveErrorMessage(
         code,
         locale,
         detail?.cleanupRequired === true || detail?.childCleanupRequired === true
-      )
+      ) +
+        // Which step Cloudflare refused and what it said: the cause, not only the code.
+        (refusal && typeof status === 'number'
+          ? ` [${formatLogArchiveFailure(status, refusal)}]`
+          : '') +
+        (options.cold
+          ? '\n' +
+            coldIssuanceGuidance(
+              locale,
+              options.cliFlag !== false,
+              [
+                'log_archive_child_cleanup_unconfirmed',
+                'log_archive_bootstrap_revocation_unconfirmed',
+              ].includes(code)
+            )
+          : '')
     );
   };
   try {
@@ -77,7 +101,45 @@ export function withLogArchiveCliErrors<T>(locale: string, action: () => T): T {
   }
 }
 
+/**
+ * Three lines appended to a failed token issuance when the cold archive is in use: the cold
+ * token is issued in the same round, a retry needs a new one-time token, and the two ways out.
+ */
+export function coldIssuanceGuidance(
+  locale: string,
+  cliFlag: boolean,
+  unconfirmed = false
+): string {
+  // Cleanup or revocation could not be confirmed: do not claim either happened.
+  const ja = locale.startsWith('ja');
+  const options = ja
+    ? (cliFlag ? 'cold を使わない場合は --no-cold-archive を指定してください。' : '') +
+      'トークンを自分で用意する場合は LOG_ARCHIVE_COLD_CATALOG_WRITE_TOKEN を設定してください。'
+    : (cliFlag ? 'To skip the cold archive, pass --no-cold-archive. ' : '') +
+      'To supply the token yourself, set LOG_ARCHIVE_COLD_CATALOG_WRITE_TOKEN.';
+  if (unconfirmed) return options;
+  if (ja)
+    return [
+      'cold 用の書き込みトークンは、ログ用トークンと同じ回で自動発行します。この回で失敗した場合、作成済みの子トークンは取り消しの対象です。',
+      '再試行には、新しい一時トークンを用意してください（前回の一時トークンは使用済みとして扱ってください）。',
+      options,
+    ].join('\n');
+  return [
+    'The cold write token is issued in the same round as the log tokens. If this round fails, any child token it created is subject to removal.',
+    'Prepare a new one-time token for a retry (treat the previous one as spent).',
+    options,
+  ].join('\n');
+}
+
 const messages = [
+  [
+    [
+      'log_archive_catalog_maintenance_credential_absent',
+      'log_archive_provider_compaction_credential_missing',
+    ],
+    'Catalog の保守用資格情報が登録されていないため、プロバイダ側の圧縮（compaction）が実行できません。書き込みトークンを確認して再実行してください。',
+    'The Catalog maintenance credential is not registered, so provider compaction cannot run. Check the write token and run setup again.',
+  ],
   [
     ['log_archive_pending_recovery_required'],
     '前回の自動発行の復旧が必要です。手入力せず、自動発行で前回の一時トークン（失効確認ができない場合は新しい復旧用の一時トークン）を入力して再開してください。',
@@ -212,9 +274,14 @@ const messages = [
     'Supply explicit Catalog tokens or a bootstrap token, with no mixing of sources.',
   ],
   [
-    ['log_archive_permission_or_subscription_required'],
-    'Cloudflareのトークン権限とR2・Catalogの契約を確認してください。手動で入力したトークンを検証する場合は、ログイン中の認証情報にAPI Tokensの読み取り権限が必要です。',
-    'Check Cloudflare token permissions and R2 / Catalog subscriptions. Verifying manually entered tokens also needs a login credential that can read API Tokens.',
+    ['log_archive_cloudflare_authentication_failed'],
+    'Cloudflareが認証情報を受け付けませんでした（401）。括弧内の step で拒否された呼び出しを確認してください。トークンの検証（token_verify など）なら、入力したCatalogトークンが正しく有効か確認し、必要なら再発行してください。それ以外の呼び出しはログイン中の認証情報を使います。`wrangler login` でログインし直すか、CLOUDFLARE_API_TOKEN を確認して再試行してください。',
+    'Cloudflare did not accept the credential (401). The step in brackets shows which call was refused. For a token check (such as token_verify), make sure the Catalog token you entered is correct and active, and reissue it if needed. Other calls use the login credential: run `wrangler login` again or check CLOUDFLARE_API_TOKEN, then retry.',
+  ],
+  [
+    ['log_archive_permission_required'],
+    'Cloudflareが要求を拒否しました（403）。括弧内の step と Cloudflare のエラーで、権限が足りない呼び出しを確認してください。手動で入力したトークンを検証する場合は、ログイン中の認証情報にAPI Tokensの読み取り権限も必要です。',
+    'Cloudflare refused the request (403). The step and the Cloudflare error in brackets show which call lacked a permission. Verifying manually entered tokens also needs a login credential that can read API Tokens.',
   ],
   [
     [
@@ -235,6 +302,11 @@ const messages = [
     ],
     'ローカルの秘密情報または復旧情報を読み取れません。ファイルとアクセス権を確認してください。',
     'Local secrets or recovery state could not be read. Check the files and permissions.',
+  ],
+  [
+    ['log_archive_cold_write_token_missing'],
+    'このログ保存環境には cold 用の書き込みトークンがありません（cold なしで発行された環境には、自動では追加しません）。LOG_ARCHIVE_COLD_CATALOG_WRITE_TOKEN を設定するか、cold を使わない設定にしてください。',
+    'This log archive environment has no cold write token (environments issued without cold are not given one automatically). Set LOG_ARCHIVE_COLD_CATALOG_WRITE_TOKEN, or disable the cold archive.',
   ],
 ] as const;
 

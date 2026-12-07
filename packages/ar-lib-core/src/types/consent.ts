@@ -2,12 +2,10 @@
  * Consent Screen Type Definitions
  *
  * Phase 2-B: Consent Screen Enhancement
- * - Organization info display
- * - Organization switching
  * - Acting-as (delegation) support
  */
 
-import type { OrganizationType, PlanType, RelationshipType, PermissionLevel } from './rbac';
+import type { RelationshipType, PermissionLevel } from './rbac';
 import type { ConsentScreenItem, ConsentEnforcement } from './consent-statements';
 
 // =============================================================================
@@ -71,26 +69,6 @@ export interface ConsentUserInfo {
 }
 
 // =============================================================================
-// Organization Information
-// =============================================================================
-
-/**
- * Organization information for consent screen
- */
-export interface ConsentOrgInfo {
-  /** Organization ID */
-  id: string;
-  /** Organization name */
-  name: string;
-  /** Organization type */
-  type: OrganizationType;
-  /** Whether this is the user's primary organization */
-  is_primary: boolean;
-  /** Subscription plan (optional) */
-  plan?: PlanType;
-}
-
-// =============================================================================
 // Acting-As (Delegation) Information
 // =============================================================================
 
@@ -131,20 +109,11 @@ export interface ConsentScreenData {
   /** Currently authenticated user */
   user: ConsentUserInfo;
 
-  /** All organizations the user belongs to */
-  organizations: ConsentOrgInfo[];
-
-  /** User's primary organization (null if no org membership) */
-  primary_org: ConsentOrgInfo | null;
-
-  /** User's role names in the current/target organization */
+  /** User's role names */
   roles: string[];
 
   /** Acting-as info (null if not acting on behalf of someone) */
   acting_as: ConsentActingAsInfo | null;
-
-  /** Target organization ID from request (for org-scoped consent) */
-  target_org_id: string | null;
 
   /** RBAC feature flags for UI display */
   features: ConsentFeatureFlags;
@@ -154,8 +123,6 @@ export interface ConsentScreenData {
  * Feature flags for conditional UI rendering
  */
 export interface ConsentFeatureFlags {
-  /** Show organization selector for multi-org users */
-  org_selector_enabled: boolean;
   /** Show acting-as indicator and allow delegation */
   acting_as_enabled: boolean;
   /** Show user's roles on consent screen */
@@ -189,8 +156,6 @@ export interface ConsentChallengeMetadata {
   ui_locales?: string;
 
   // RBAC extensions (Phase 2-B)
-  /** Target organization ID for org-scoped authorization */
-  org_id?: string;
   /** Acting on behalf of this user ID */
   acting_as?: string;
   /** Relationship type for acting-as */
@@ -222,8 +187,6 @@ export interface ConsentSubmission {
   challenge_id: string;
   /** Whether consent was approved */
   approved: boolean;
-  /** Selected organization ID (for multi-org users) */
-  selected_org_id?: string;
   /** Acting-as user ID (if delegation is active) */
   acting_as_user_id?: string;
   /** Selected scopes (if UI allows scope selection) */
@@ -365,6 +328,32 @@ export interface UserConsentRecord {
   expiresAt?: number;
   /** Policy versions agreed to */
   policyVersions?: ConsentVersionInfo;
+  /** The information release decision recorded with the consent (absent: none recorded) */
+  informationRelease?: AccountInformationRelease;
+}
+
+/** What a person's account page shows about the information a service is given. */
+export interface AccountInformationRelease {
+  /** user: the person chose; trust: everything, the service is trusted; not_asked: required only. */
+  basis: 'user' | 'trust' | 'not_asked';
+  /** Claims the person approved (basis user). */
+  approved: string[];
+  /** Optional claims the person declined (basis user). */
+  declined: string[];
+  /** When it was decided (milliseconds since the epoch). */
+  decidedAt: number;
+  /**
+   * The service's policy made this decision and no longer decides: what was already issued keeps
+   * it, and the next sign-in asks the person.
+   */
+  superseded?: boolean;
+  /** A SAML SP the person refused on the consent screen (nothing is released to it). */
+  refused?: boolean;
+  /**
+   * For a SAML SP: what the items were called on the consent screen (item key → label), so the
+   * page names them rather than showing attribute OIDs. Absent on records made before it was kept.
+   */
+  labels?: Record<string, string>;
 }
 
 // =============================================================================
@@ -384,7 +373,14 @@ export type DataExportFormat = 'json' | 'csv';
 /**
  * Data export sections
  */
-export type DataExportSection = 'profile' | 'consents' | 'sessions' | 'audit_log' | 'passkeys';
+export type DataExportSection =
+  | 'profile'
+  | 'consents'
+  | 'sessions'
+  | 'audit_log'
+  | 'passkeys'
+  /** What the person answered to login screens kept as response records (screen_responses). */
+  | 'screen_responses';
 
 /**
  * Data export request
@@ -478,12 +474,29 @@ export interface ExportedUserData {
       termsOfService?: string;
     };
   }>;
+  /**
+   * Information release decisions on SAML service providers (item keys: the attribute name and
+   * NameFormat, or the NameID format; never values).
+   */
+  samlReleaseConsents?: Array<{
+    spEntityId: string;
+    approved: string[];
+    declined: string[];
+    refused: boolean;
+    mode: string;
+    basis: string;
+    decidedAt: string;
+  }>;
   /** Consent change history (audit log) */
   consentHistory?: Array<{
     action: string;
     clientId: string;
     scopesBefore?: string[];
     scopesAfter?: string[];
+    /** The information release decided with it (item names only). */
+    release?: Record<string, unknown>;
+    /** The protocol of a SAML SP's entry (`clientId` is then its entity ID). */
+    protocol?: string;
     timestamp: string;
   }>;
   /** Active sessions */
@@ -499,6 +512,17 @@ export interface ExportedUserData {
     deviceName?: string;
     createdAt: string;
     lastUsedAt?: string;
+  }>;
+  /** The answers kept as response records, one per visit of a screen step. */
+  screenResponses?: Array<{
+    id: string;
+    screenId: string;
+    screenKey: string;
+    flowId: string;
+    /** The answers by the part's key, as given. */
+    answers: Record<string, unknown>;
+    createdAt: string;
+    updatedAt: string;
   }>;
 }
 
@@ -576,30 +600,11 @@ export interface ExtendedConsentScreenData extends ConsentScreenData {
   /** Whether granular scope selection is enabled */
   granular_scopes_enabled?: boolean;
 
-  /** Current policy versions for this tenant */
-  current_policy_versions?: CurrentPolicyVersions;
-
-  /** Whether re-consent is required due to policy update */
-  requires_reconsent?: boolean;
-
-  /** Reason for requiring re-consent */
-  reconsent_reason?: 'policy_updated' | 'scopes_changed' | 'expired';
-
   /** Previous consent info (if updating existing consent) */
   previous_consent?: {
     scopes: string[];
     grantedAt: number;
     policyVersions?: ConsentVersionInfo;
-  };
-
-  /** Versioning information (structured format for UI consumption) */
-  versioning?: {
-    requiresReconsent: boolean;
-    changedPolicies: string[];
-    currentVersions: {
-      privacyPolicy?: { version: string; policyUri?: string };
-      termsOfService?: { version: string; policyUri?: string };
-    };
   };
 
   // Consent Management (SAP CDC-like)
@@ -609,18 +614,65 @@ export interface ExtendedConsentScreenData extends ConsentScreenData {
   consent_management_enabled?: boolean;
   /** Consent language resolved for this user */
   consent_language?: string;
+  /** The information the app would be given about the user, to approve (release consent). */
+  information_release?: ConsentInformationReleaseScreen;
+  /**
+   * The protocol of the request: a SAML SP's screen has no scopes or roles, and its
+   * `client` is the SP (client_id = its entity ID). Absent: OIDC.
+   */
+  protocol?: 'oidc' | 'saml';
+}
+
+/**
+ * One piece of information the app would be given: an OIDC claim, or a SAML SP's attribute or
+ * NameID.
+ */
+export interface ConsentInformationReleaseItem {
+  /** The claim name; for a SAML SP, the item's key (saml-release-consent.ts). */
+  name: string;
+  /** For a SAML SP: what the item is called, and whether it is an attribute or the NameID. */
+  label?: string;
+  kind?: 'attribute' | 'nameid';
+  /** For a SAML SP: the value is made only once approved (never shown). */
+  deferred?: boolean;
+  /** Required by the app: approving the request releases it. Optional ones can be left out. */
+  required: boolean;
+  /** Whether the user approved it last time (for the account page; the screen starts every optional item checked). */
+  previously_approved?: boolean;
+  /** The value released, when the app's setting shows values. */
+  value?: unknown;
+}
+
+/** The information release part of the consent screen. */
+export interface ConsentInformationReleaseScreen {
+  items: ConsentInformationReleaseItem[];
+  show_values: boolean;
+  /** Sent back with the answer: it is taken only for what was shown. */
+  presentation_key: string;
+  /**
+   * Present when `items` are only the ones not answered before: how many earlier answers are
+   * carried into this decision (approved items keep being released, declined ones withheld).
+   */
+  carried_over?: { approved: number; declined: number };
+  /** Why the app is given the information (shown only, not agreed to). */
+  purpose?: {
+    statement_id: string;
+    version: string;
+    title: string;
+    description?: string;
+    document_url?: string | null;
+    inline_content?: string | null;
+  };
 }
 
 /**
  * Extended consent submission with policy acknowledgement
  */
 export interface ExtendedConsentSubmission extends ConsentSubmission {
-  /** Acknowledged policy versions */
-  acknowledged_policy_versions?: {
-    privacy_policy?: string;
-    terms_of_service?: string;
-  };
-
   /** Consent item decisions (statement_id -> 'granted' | 'denied') */
   consent_item_decisions?: Record<string, 'granted' | 'denied'>;
+  /** The optional information items the user approved (the required ones go with approval). */
+  release_selected?: string[];
+  /** The presentation_key of the information release that was shown. */
+  release_presentation_key?: string;
 }

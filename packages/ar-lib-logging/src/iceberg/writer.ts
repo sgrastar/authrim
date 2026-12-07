@@ -68,11 +68,11 @@ const DEFAULT_LIMITS: IcebergWriterLimits = {
   maxObjects: 32,
   maxCommitAttempts: 3,
 };
-async function digest(value: string): Promise<string> {
+export async function digest(value: string): Promise<string> {
   const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value));
   return [...new Uint8Array(bytes)].map((v) => v.toString(16).padStart(2, '0')).join('');
 }
-function canonicalRow(record: LogArchiveRecord): string {
+export function canonicalRow(record: LogArchiveRecord): string {
   return JSON.stringify(
     Object.fromEntries(Object.entries(record).sort(([a], [b]) => a.localeCompare(b)))
   );
@@ -125,7 +125,7 @@ export function boundedResolver(
     },
   };
 }
-function receiptInCurrentHistory(
+export function receiptInCurrentHistory(
   metadata: IcebergTableMetadata,
   receipt: IcebergBatchReceipt
 ): boolean {

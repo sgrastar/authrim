@@ -5,7 +5,7 @@ import {
   filterIntrospectionClaimsByResourceServerProfile,
   filterOidcClaimsByDestinationConsent,
   filterOidcClaimsWithoutDestinationProfile,
-  filterSamlAttributesByDestinationConsent,
+  filterSamlAttributesByDestinationProfile,
   isOidcFieldApplicableToScopes,
   isProtectedIdentityMappingDestinationClaim,
   loadDestinationProfileConsentDescriptor,
@@ -118,8 +118,13 @@ describe('destination profile field consent', () => {
           schema_json: JSON.stringify({ claims }),
         }),
       });
-    const release = (claims: unknown[], grantedScopes: string[]) =>
+    const release = (
+      claims: unknown[],
+      grantedScopes: string[],
+      extra: { serverComputedPending?: boolean } = {}
+    ) =>
       filterOidcClaimsByDestinationConsent({
+        ...extra,
         // The user has agreed to release every field, so the profile and the scopes decide.
         coreAdapter: adapter({
           queryOne: vi.fn().mockResolvedValue({
@@ -142,6 +147,31 @@ describe('destination profile field consent', () => {
       await expect(
         release([{ claimName: 'sub', required: true }], ['openid', 'eduperson_assurance'])
       ).resolves.toEqual({ sub: 'user_1' });
+    });
+
+    it('does not fail the consent-candidate computation for a required server-computed claim it has not computed', async () => {
+      const claims = [
+        { claimName: 'sub', required: true },
+        { claimName: 'authrim_groups', required: true },
+        { claimName: 'authrim_roles', required: true },
+      ];
+      await expect(release(claims, ['openid'], { serverComputedPending: true })).resolves.toEqual({
+        sub: 'user_1',
+      });
+    });
+
+    it('keeps the required check strict for a real release', async () => {
+      for (const name of ['authrim_user_type', 'authrim_groups']) {
+        await expect(
+          release(
+            [
+              { claimName: 'sub', required: true },
+              { claimName: name, required: true },
+            ],
+            ['openid']
+          )
+        ).rejects.toMatchObject({ code: 'required_field_missing' });
+      }
     });
 
     it('needs the eduperson_assurance scope for a listed eduperson_assurance field that names none', async () => {
@@ -295,7 +325,7 @@ describe('destination profile field consent', () => {
     ]);
   });
 
-  it('removes an unselected optional OIDC claim while preserving required and envelope claims', async () => {
+  it('releases every listed OIDC claim and reports the optional ones (the approval of the grant decides)', async () => {
     const adminAdapter = adapter({
       queryOne: vi.fn().mockResolvedValue({
         profile_id: 'profile_oidc',
@@ -317,7 +347,9 @@ describe('destination profile field consent', () => {
       }),
     });
 
+    const optional = new Set<string>();
     const claims = await filterOidcClaimsByDestinationConsent({
+      optionalOut: optional,
       coreAdapter,
       adminAdapter,
       tenantId: 'tenant_a',
@@ -333,11 +365,15 @@ describe('destination profile field consent', () => {
       },
     });
 
-    expect(claims).toEqual({ iss: 'https://issuer.example', sub: 'user_1', name: 'A' });
-    expect(coreAdapter.queryOne).toHaveBeenCalledWith(
-      expect.stringContaining('AND statement_version = ?'),
-      expect.arrayContaining(['destination_profile:profile_oidc', 'version_1'])
-    );
+    expect(claims).toEqual({
+      iss: 'https://issuer.example',
+      sub: 'user_1',
+      email: 'a@example.com',
+      name: 'A',
+    });
+    expect(optional).toEqual(new Set(['email', 'name']));
+    // The person's choice is no longer read from the Flow's consent records.
+    expect(coreAdapter.queryOne).not.toHaveBeenCalled();
   });
 
   it('fails OIDC release when a required claim is missing or a non-nullable claim is null', async () => {
@@ -853,19 +889,9 @@ describe('destination profile field consent', () => {
         }),
       }),
     });
-    const coreAdapter = adapter({
-      queryOne: vi.fn().mockResolvedValue({
-        released_claims_json: null,
-        released_attributes_json: ['mail', 'department'],
-      }),
-    });
-
-    const attributes = await filterSamlAttributesByDestinationConsent({
-      coreAdapter,
+    const release = await filterSamlAttributesByDestinationProfile({
       adminAdapter,
       tenantId: 'tenant_a',
-      subjectId: 'user_1',
-      samlSpId: 'https://sp.example',
       profileId: 'profile_saml',
       fieldPolicies: {
         mail: 'required',
@@ -880,14 +906,12 @@ describe('destination profile field consent', () => {
       ],
     });
 
-    expect(attributes.map((attribute) => attribute.name)).toEqual(['mail', 'department']);
-    expect(coreAdapter.queryOne).toHaveBeenCalledWith(
-      expect.stringContaining('AND statement_version = ?'),
-      expect.arrayContaining([expect.stringContaining('version_2:sp-policy-')])
-    );
+    // Hidden and unlisted attributes are dropped; which optional ones go is the person's approval.
+    expect(release.attributes.map((attribute) => attribute.name)).toEqual(['mail', 'department']);
+    expect([...release.required]).toEqual(['mail']);
   });
 
-  it('fails closed to required SAML attributes when no destination consent exists', async () => {
+  it('reports which SAML attributes the SP requires, and their labels', async () => {
     const adminAdapter = adapter({
       queryOne: vi.fn().mockResolvedValue({
         profile_id: 'profile_saml',
@@ -901,14 +925,9 @@ describe('destination profile field consent', () => {
         }),
       }),
     });
-    const coreAdapter = adapter({ queryOne: vi.fn().mockResolvedValue(null) });
-
-    const attributes = await filterSamlAttributesByDestinationConsent({
-      coreAdapter,
+    const release = await filterSamlAttributesByDestinationProfile({
       adminAdapter,
       tenantId: 'tenant_a',
-      subjectId: 'user_1',
-      samlSpId: 'https://sp.example',
       profileId: 'profile_saml',
       fieldPolicies: { mail: 'required', displayName: 'optional' },
       attributes: [
@@ -917,7 +936,10 @@ describe('destination profile field consent', () => {
       ],
     });
 
-    expect(attributes.map((attribute) => attribute.name)).toEqual(['mail']);
+    expect(release.attributes.map((attribute) => attribute.name)).toEqual(['mail', 'displayName']);
+    expect(release.required.has('mail')).toBe(true);
+    expect(release.required.has('displayName')).toBe(false);
+    expect(release.labels.get('mail')).toBe('mail');
   });
 
   it('rejects SAML attribute values outside the destination profile contract', async () => {
@@ -938,15 +960,10 @@ describe('destination profile field consent', () => {
         }),
       }),
     });
-    const coreAdapter = adapter({ queryOne: vi.fn().mockResolvedValue(null) });
-
     await expect(
-      filterSamlAttributesByDestinationConsent({
-        coreAdapter,
+      filterSamlAttributesByDestinationProfile({
         adminAdapter,
         tenantId: 'tenant_a',
-        subjectId: 'user_1',
-        samlSpId: 'https://sp.example',
         profileId: 'profile_saml',
         attributes: [{ name: 'eduPersonAffiliation', values: ['staff'] }],
       })
@@ -967,15 +984,10 @@ describe('destination profile field consent', () => {
         }),
       }),
     });
-    const coreAdapter = adapter({ queryOne: vi.fn().mockResolvedValue(null) });
-
     await expect(
-      filterSamlAttributesByDestinationConsent({
-        coreAdapter,
+      filterSamlAttributesByDestinationProfile({
         adminAdapter,
         tenantId: 'tenant_a',
-        subjectId: 'user_1',
-        samlSpId: 'https://sp.example',
         profileId: 'profile_saml',
         releaseSafetyBinding: {
           catalog: {
@@ -1006,6 +1018,45 @@ describe('destination profile field consent', () => {
         attributes: [{ name: 'mail', values: ['user@example.com'] }],
       })
     ).rejects.toThrow(/cannot lower sensitive classification/i);
+  });
+});
+
+describe('the claims the person is asked to release', () => {
+  it('does not let a mapping produce the claims the server computes (RBAC, lifecycle)', () => {
+    for (const claim of ['authrim_roles', 'authrim_groups', 'authrim_account_lifecycle']) {
+      expect(isProtectedIdentityMappingDestinationClaim('oidc.claim', claim)).toBe(true);
+    }
+  });
+
+  it('keeps a claim required when one applicable entry requires it and another does not', async () => {
+    const adminAdapter = {
+      queryOne: vi.fn().mockResolvedValue({
+        profile_id: 'profile_oidc',
+        destination_type: 'oidc',
+        version_id: 'version_1',
+        schema_json: JSON.stringify({
+          claims: [
+            { claimName: 'sub', required: true },
+            { claimName: 'email', required: true, surfaces: ['id_token'] },
+            { claimName: 'email', required: false, surfaces: ['userinfo'] },
+          ],
+        }),
+      }),
+    } as unknown as DatabaseAdapter;
+    const optional = new Set<string>();
+    await filterOidcClaimsByDestinationConsent({
+      coreAdapter: {} as DatabaseAdapter,
+      adminAdapter,
+      tenantId: 'tenant_a',
+      subjectId: 'user_1',
+      clientId: 'client_1',
+      profileId: 'profile_oidc',
+      surface: 'id_token',
+      alsoSurfaces: ['userinfo'],
+      optionalOut: optional,
+      claims: { sub: 'user_1', email: 'a@example.com' },
+    });
+    expect(optional.has('email')).toBe(false);
   });
 });
 

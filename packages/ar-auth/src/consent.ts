@@ -8,8 +8,6 @@
  *    return { redirect_url }
  *
  * Phase 2-B: Consent Screen Enhancement
- * - Organization info display
- * - Organization switching (via selected_org_id)
  * - Acting-as (delegation) support
  */
 
@@ -36,7 +34,6 @@ import {
   getActingAsUserInfo,
   validateActingAsRelationship,
   parseConsentFeatureFlags,
-  getRolesInOrganization,
   invalidateConsentCache,
   getChallengeStoreByChallengeId,
   getSessionStoreBySessionId,
@@ -48,17 +45,17 @@ import {
   getConsentDefaultExpirationDays,
   getConsentExpirationEnabled,
   getConsentGranularScopes,
-  getConsentVersioningEnabled,
   // Event System
   publishEvent,
   CONSENT_EVENTS,
   type ConsentEventData,
   // Consent Versioning
-  getCurrentPolicyVersions,
-  checkRequiresReconsent,
-  recordConsentHistory,
   // Consent Management
   getConsentItemsForScreen,
+  checkUserConsentSatisfaction,
+  resolveStatementRequirements,
+  ssoConsentStatementsForTarget,
+  flowConditionAttributeReader,
   StatementConsentAccountReadError,
   type StatementConsentStores,
   processConsentItemDecisions,
@@ -74,8 +71,11 @@ import {
   resolveAccountDataContextFromHono,
   generateSecureRandomString,
   getSessionCookieSameSite,
+  resolveWalletClient,
 } from '@authrim/ar-lib-core';
-import { redirectWithError } from './authorize';
+import { answerFormPostAsData, formPostAnsweredAsData, redirectWithError } from './authorize';
+import { answerInformationRelease, loadInformationReleaseScreen } from './consent-release';
+import { samlConsentGet, samlConsentPost } from './consent-saml';
 import type { FAPI2MessageSigningConfig } from './fapi-message-signing';
 
 // Scope descriptions (human-readable)
@@ -110,13 +110,13 @@ const SCOPE_DESCRIPTIONS: Record<string, { title: string; description: string }>
   },
 };
 
-type SessionBoundConsentChallenge = {
+export type SessionBoundConsentChallenge = {
   userId: string;
   expiresAt?: number;
   metadata?: ConsentChallengeMetadata & { session_id?: unknown };
 };
 
-async function validateConsentSessionBinding(
+export async function validateConsentSessionBinding(
   c: Context<{ Bindings: Env }>,
   challenge: SessionBoundConsentChallenge
 ): Promise<Response | null> {
@@ -184,11 +184,18 @@ async function createConsentConfirmationChallenge(
   /** A re-authentication /authorize completed before sending the user here; it hands it back. */
   confirmedReauth: unknown,
   /** The user's consent withdrawal generation for the client when the consent was approved. */
-  consentGeneration: number
+  consentGeneration: number,
+  /** The claim names the information release was approved for (information-release-consent.ts). */
+  releaseApproval: string[],
+  sourceChallengeId?: string
 ): Promise<{ id: string; browserBinding: string }> {
   const confirmationId = crypto.randomUUID();
   const browserBinding = generateSecureRandomString(32);
-  const confirmationStore = await getChallengeStoreByChallengeId(c.env, confirmationId, tenantId);
+  const confirmationStore = (await getChallengeStoreByChallengeId(
+    c.env,
+    confirmationId,
+    tenantId
+  )) as AuthChallengeStoreRpc;
   await confirmationStore.storeChallengeRpc({
     id: confirmationId,
     tenantId,
@@ -198,11 +205,13 @@ async function createConsentConfirmationChallenge(
     ttl: 60,
     metadata: {
       purpose: 'authorize_consent_confirmation',
+      ...(sourceChallengeId ? { source_challenge_id: sourceChallengeId } : {}),
       sessionId,
       browserBinding,
       authorization_request: authorizationRequest,
       ...(confirmedReauth !== undefined ? { confirmed_reauth: confirmedReauth } : {}),
       consent_generation: consentGeneration,
+      release_approval: releaseApproval,
     },
   });
   return { id: confirmationId, browserBinding };
@@ -222,24 +231,6 @@ function parseScopesToInfo(scope: string): ConsentScopeInfo[] {
       required: scopeName === 'openid',
     };
   });
-}
-
-function splitScopes(scope: string | undefined | null): string[] {
-  return (scope ?? '')
-    .split(/\s+/)
-    .map((value) => value.trim())
-    .filter((value) => value.length > 0);
-}
-
-function collectRequestedClaimNames(claims: unknown): string[] {
-  const parsed = parseClaimsRequest(typeof claims === 'string' ? claims : undefined);
-  if (!parsed.ok || !parsed.request) return [];
-  return Array.from(
-    new Set([
-      ...Object.keys(parsed.request.userinfo ?? {}),
-      ...Object.keys(parsed.request.id_token ?? {}),
-    ])
-  );
 }
 
 /**
@@ -264,11 +255,11 @@ export async function consentGetHandler(c: Context<{ Bindings: Env }>) {
 
     // Retrieve consent challenge from ChallengeStore (RPC)
     // Use challengeId-based sharding
-    const challengeStore = await getChallengeStoreByChallengeId(
+    const challengeStore = (await getChallengeStoreByChallengeId(
       c.env,
       challenge_id,
       getTenantIdFromContext(c)
-    );
+    )) as AuthChallengeStoreRpc;
 
     const challengeData = await challengeStore.getChallengeRpc(challenge_id);
 
@@ -302,6 +293,11 @@ export async function consentGetHandler(c: Context<{ Bindings: Env }>) {
     const sessionError = await validateConsentSessionBinding(c, typedChallengeData);
     if (sessionError) return sessionError;
 
+    // A SAML service's consent (the SAML IdP put it on the challenge): shown from the challenge.
+    if ((typedChallengeData.metadata as { protocol?: unknown } | undefined)?.protocol === 'saml') {
+      return await samlConsentGet(c, challenge_id, typedChallengeData);
+    }
+
     const metadata = typedChallengeData.metadata || {};
     const client_id = metadata.client_id as string;
     const scope = metadata.scope as string;
@@ -310,28 +306,32 @@ export async function consentGetHandler(c: Context<{ Bindings: Env }>) {
     // Load client metadata via Repository
     const tenantId = getTenantIdFromContext(c);
     const tenantAuthCtx = createAuthContextFromHono(c, tenantId);
-    const [client, trustPolicy] = await Promise.all([
+    const [storedClient, trustPolicy] = await Promise.all([
       tenantAuthCtx.repositories.client.findByClientId(client_id),
       resolveClientTrustPolicy(tenantAuthCtx.coreAdapter, tenantId, 'oidc_client', client_id),
     ]);
 
+    // A wallet type on the tenant's allowlist has no stored row; it is a client all the same.
+    const client = storedClient ?? (await resolveWalletClient(c.env, tenantId, client_id));
+
     // Map to clientRow format for compatibility
-    const clientRow = client
-      ? {
-          client_id: client.client_id,
-          client_name: client.client_name ?? null,
-          logo_uri: client.logo_uri ?? null,
-          client_uri: client.client_uri ?? null,
-          policy_uri: client.policy_uri ?? null,
-          tos_uri: client.tos_uri ?? null,
-          // Legacy oauth_clients trust flags are compatibility data, not consent authority.
-          is_trusted:
-            trustPolicy?.first_party &&
-            (trustPolicy.trusted || trustPolicy.skip_authorization_consent)
-              ? 1
-              : null,
-        }
-      : null;
+    const clientRow =
+      client && client.enabled !== false
+        ? {
+            client_id: client.client_id,
+            client_name: client.client_name ?? null,
+            logo_uri: client.logo_uri ?? null,
+            client_uri: client.client_uri ?? null,
+            policy_uri: client.policy_uri ?? null,
+            tos_uri: client.tos_uri ?? null,
+            // Legacy oauth_clients trust flags are compatibility data, not consent authority.
+            is_trusted:
+              trustPolicy?.first_party &&
+              (trustPolicy.trusted || trustPolicy.skip_authorization_consent)
+                ? 1
+                : null,
+          }
+        : null;
 
     if (!clientRow) {
       return c.json(
@@ -395,7 +395,7 @@ async function handleJsonConsentGet(
   const { challenge_id, userId, clientRow, scopeDetails, metadata } = params;
   const tenantId = getTenantIdFromContext(c);
   const authCtx = createAccountAuthContextFromHono(c, tenantId);
-  // Roles and organisations: defined in the tenant metadata database, assigned in the account's.
+  // Roles: defined in the tenant metadata database, assigned in the account's.
   const rbacDbs = {
     metadata: createAuthContextFromHono(c, tenantId).coreAdapter,
     account: authCtx.coreAdapter,
@@ -430,12 +430,11 @@ async function handleJsonConsentGet(
     );
   }
 
-  // Get RBAC data (organizations, roles)
+  // Get RBAC data (roles)
   const rbacData = await getConsentRBACData(rbacDbs, userId, tenantId);
 
   // Parse feature flags from environment
   const features = parseConsentFeatureFlags(
-    c.env.ENABLE_RBAC_CONSENT_ORG_SELECTOR,
     c.env.ENABLE_RBAC_CONSENT_ACTING_AS,
     c.env.ENABLE_RBAC_CONSENT_SHOW_ROLES
   );
@@ -451,69 +450,11 @@ async function handleJsonConsentGet(
     );
   }
 
-  // Determine target org and get roles for that org
-  const targetOrgId = metadata.org_id || rbacData.primary_org?.id || null;
-  let roles = rbacData.roles;
-
-  // If targeting a specific org, get roles for that org
-  if (targetOrgId) {
-    roles = await getRolesInOrganization(rbacDbs, userId, targetOrgId, tenantId);
-  }
+  const roles = rbacData.roles;
 
   // Get consent settings
 
-  // Check versioning and re-consent requirements
-  const versioningEnabled = await getConsentVersioningEnabled(c.env);
   const granularScopesEnabled = await getConsentGranularScopes(c.env);
-
-  let versioningInfo:
-    | {
-        requiresReconsent: boolean;
-        changedPolicies: string[];
-        currentVersions: {
-          privacyPolicy?: { version: string; policyUri?: string };
-          termsOfService?: { version: string; policyUri?: string };
-        };
-      }
-    | undefined;
-
-  if (versioningEnabled) {
-    // Policy versions are tenant metadata; the user's existing consent (read below) is account data.
-    const currentVersions = await getCurrentPolicyVersions(
-      createAuthContextFromHono(c, tenantId).coreAdapter,
-      tenantId
-    );
-
-    // Check if re-consent is needed due to policy changes
-    const reconsentCheck = await checkRequiresReconsent(
-      authCtx.coreAdapter,
-      userId,
-      clientRow.client_id,
-      tenantId,
-      currentVersions
-    );
-
-    versioningInfo = {
-      requiresReconsent: reconsentCheck.requiresReconsent,
-      changedPolicies: reconsentCheck.changedPolicies,
-      currentVersions: currentVersions
-        ? {
-            privacyPolicy: currentVersions.privacyPolicy
-              ? {
-                  version: currentVersions.privacyPolicy.version,
-                  policyUri: currentVersions.privacyPolicy.policyUri,
-                }
-              : undefined,
-            termsOfService: currentVersions.termsOfService
-              ? {
-                  version: currentVersions.termsOfService.version,
-                  policyUri: currentVersions.termsOfService.policyUri,
-                }
-              : undefined,
-          }
-        : {},
-    };
-  }
 
   // Check consent management items
   let consentItems: ExtendedConsentScreenData['consent_items'];
@@ -521,28 +462,8 @@ async function handleJsonConsentGet(
   let consentLanguage = 'en';
 
   try {
-    // Check if consent management is enabled
-    let mgmtEnabled = false;
-    if (c.env.KV) {
-      try {
-        const kvVal = await c.env.KV.get('consent:consent_management_enabled');
-        if (kvVal !== null) {
-          mgmtEnabled = kvVal === 'true' || kvVal === '1';
-        } else {
-          const envVal = (c.env as unknown as Record<string, string>).ENABLE_CONSENT_MANAGEMENT;
-          mgmtEnabled = envVal === 'true' || envVal === '1';
-        }
-      } catch {
-        const envVal = (c.env as unknown as Record<string, string>).ENABLE_CONSENT_MANAGEMENT;
-        mgmtEnabled = envVal === 'true' || envVal === '1';
-      }
-    } else {
-      const envVal = (c.env as unknown as Record<string, string>).ENABLE_CONSENT_MANAGEMENT;
-      mgmtEnabled = envVal === 'true' || envVal === '1';
-    }
-
     // Determine language from ui_locales or Accept-Language
-    const uiLocales = metadata.ui_locales as string | undefined;
+    const uiLocales = metadata.ui_locales;
     const acceptLang = c.req.header('Accept-Language');
     consentLanguage = uiLocales?.split(' ')[0] || acceptLang?.split(',')[0]?.split('-')[0] || 'en';
 
@@ -557,22 +478,14 @@ async function handleJsonConsentGet(
       }
     }
 
-    consentItems = await getConsentItemsForScreen(
-      statementConsentStores(c, tenantId),
+    consentItems = await loadConsentScreenItems(c, {
       tenantId,
-      clientRow.client_id,
+      clientId: clientRow.client_id,
       userId,
-      consentLanguage,
-      defaultLang,
-      {
-        target_type: 'oidc_client',
-        target_id: clientRow.client_id,
-        requested_scopes: splitScopes(metadata.scope as string | undefined),
-        requested_claims: collectRequestedClaimNames(metadata.claims),
-      },
-      piiCtx.defaultPiiAdapter
-    );
-    consentManagementEnabled = mgmtEnabled || (consentItems?.length ?? 0) > 0;
+      language: consentLanguage,
+      defaultLanguage: defaultLang,
+    });
+    consentManagementEnabled = (consentItems?.length ?? 0) > 0;
   } catch (err) {
     // The account's records are the only evidence of what was agreed to: when they cannot be
     // read the screen neither asks again nor skips a required item.
@@ -582,25 +495,60 @@ async function handleJsonConsentGet(
     // Non-blocking: consent management items are optional
   }
 
+  // What the app would be given about the user, to approve. Unreadable, the screen is not shown
+  // without it (it would approve information the user never saw).
+  let informationRelease: ExtendedConsentScreenData['information_release'];
+  try {
+    const consentGeneration = (
+      await findOAuthClientConsentRevocation(authCtx.coreAdapter, {
+        tenantId,
+        userId,
+        clientId: clientRow.client_id,
+      })
+    ).generation;
+    informationRelease = await loadInformationReleaseScreen({
+      c,
+      tenantId,
+      userId,
+      clientId: clientRow.client_id,
+      metadata,
+      language: consentLanguage,
+      defaultLanguage: 'en',
+      consentGeneration,
+    });
+  } catch (error) {
+    getLogger(c)
+      .module('CONSENT')
+      .error(
+        'Failed to load the information release',
+        { action: 'consent_release' },
+        error as Error
+      );
+    return c.json(
+      {
+        error: 'temporarily_unavailable',
+        error_description: 'The information to approve is temporarily unavailable',
+      },
+      503
+    );
+  }
+
   // Build response with extended data
   const responseData: ExtendedConsentScreenData = {
     challenge_id,
     client,
     scopes: scopeDetails,
     user: userInfo,
-    organizations: rbacData.organizations,
-    primary_org: rbacData.primary_org,
     roles,
     acting_as: actingAsInfo,
-    target_org_id: targetOrgId,
     features,
     // Extended consent features
     granular_scopes_enabled: granularScopesEnabled,
-    versioning: versioningInfo,
     // Consent management
     consent_items: consentItems,
     consent_management_enabled: consentManagementEnabled,
     consent_language: consentLanguage,
+    ...(informationRelease ? { information_release: informationRelease } : {}),
   };
 
   return c.json(responseData);
@@ -610,7 +558,7 @@ async function handleJsonConsentGet(
  * Statement definitions are the tenant's (metadata database); the subject's consent records live
  * with the subject's account (resolved by the caller before this is used).
  */
-function statementConsentStores(
+export function statementConsentStores(
   c: Context<{ Bindings: Env }>,
   tenantId: string
 ): StatementConsentStores {
@@ -620,7 +568,7 @@ function statementConsentStores(
   };
 }
 
-function consentRecordsUnavailable(
+export function consentRecordsUnavailable(
   c: Context<{ Bindings: Env }>,
   error: StatementConsentAccountReadError
 ): Response {
@@ -636,40 +584,58 @@ function consentRecordsUnavailable(
   );
 }
 
-async function loadConsentScreenItems(
+/**
+ * The statements the consent screen asks for: those the app's sign-in Flow requires at single
+ * sign-on (flow-sso-consent.ts), with the user's current answers.
+ */
+export async function loadConsentScreenItems(
   c: Context<{ Bindings: Env }>,
   params: {
     tenantId: string;
     clientId: string;
+    /** The kind of service asked for (an OIDC client unless said otherwise). */
+    targetType?: 'oidc_client' | 'saml_sp';
     userId: string;
-    metadata: ConsentChallengeMetadata;
     language?: string;
     defaultLanguage?: string;
   }
 ): Promise<ConsentScreenItem[]> {
-  const piiCtx = createPIIContextFromHono(c, params.tenantId);
-  return getConsentItemsForScreen(
-    statementConsentStores(c, params.tenantId),
+  const stores = statementConsentStores(c, params.tenantId);
+  const requirements = await resolveStatementRequirements(
+    stores.metadata,
     params.tenantId,
-    params.clientId,
+    await ssoConsentStatementsForTarget(
+      stores.metadata,
+      params.tenantId,
+      { type: params.targetType ?? 'oidc_client', id: params.clientId },
+      flowConditionAttributeReader(c.env, params.tenantId, params.userId)
+    )
+  );
+  // Only what the user has not yet agreed to (as the Flow leaves out what is answered): a statement
+  // agreed to from the version it is required from is neither asked nor recorded again.
+  const { unsatisfied } = await checkUserConsentSatisfaction(
+    stores.account,
+    params.tenantId,
+    params.userId,
+    requirements
+  ).catch((error: unknown) => {
+    throw new StatementConsentAccountReadError(error);
+  });
+  return getConsentItemsForScreen(
+    stores,
+    params.tenantId,
+    requirements.filter((requirement) => unsatisfied.includes(requirement.statement_id)),
     params.userId,
     params.language ?? 'en',
-    params.defaultLanguage ?? 'en',
-    {
-      target_type: 'oidc_client',
-      target_id: params.clientId,
-      requested_scopes: splitScopes(params.metadata.scope as string | undefined),
-      requested_claims: collectRequestedClaimNames(params.metadata.claims),
-    },
-    piiCtx.defaultPiiAdapter
+    params.defaultLanguage ?? 'en'
   );
 }
 
-type DisplayedStatementVersions = Record<
+export type DisplayedStatementVersions = Record<
   string,
   { version_id: string; content_hash: string | null }
 >;
-function statementSnapshotsMatch(
+export function statementSnapshotsMatch(
   items: ConsentScreenItem[],
   displayed: DisplayedStatementVersions | undefined
 ): boolean {
@@ -694,7 +660,7 @@ function statementSnapshotsMatch(
 }
 
 /** Refresh consent, never approval. Preserve the original challenge's expiry and session binding. */
-async function changedConsentDocument(
+export async function changedConsentDocument(
   c: Context<{ Bindings: Env }>,
   pending: SessionBoundConsentChallenge,
   consumed: boolean
@@ -737,11 +703,16 @@ async function changedConsentDocument(
  * Handle consent approval/denial
  * POST /auth/consent
  *
- * JSON body only: { challenge_id, approved, selected_org_id, acting_as_user_id, selected_scopes,
- * acknowledged_policy_versions, consent_item_decisions }. Responds with { redirect_url }.
+ * JSON body only: { challenge_id, approved, acting_as_user_id, selected_scopes,
+ * consent_item_decisions }. Responds with { redirect_url }.
  */
 export async function consentPostHandler(c: Context<{ Bindings: Env }>) {
+  // The lite Login UI's server sends a form post itself (its relay page): it asks for the data.
+  if (c.req.header('X-Authrim-Relay') === 'structured') answerFormPostAsData(c);
   const log = getLogger(c).module('CONSENT');
+  // Only an approval consumed by this request may be restored after a storage failure.
+  // Keep its original deadline and session binding; never restore a completed approval.
+  let retryableApproval: (SessionBoundConsentChallenge & { id: string }) | undefined;
 
   try {
     const contentType = c.req.header('Content-Type') || '';
@@ -758,19 +729,24 @@ export async function consentPostHandler(c: Context<{ Bindings: Env }>) {
     const jsonBody = await c.req.json<{
       challenge_id?: string;
       approved?: boolean;
-      selected_org_id?: string;
       acting_as_user_id?: string;
       selected_scopes?: string[];
-      acknowledged_policy_versions?: { privacy_policy?: string; terms_of_service?: string };
       consent_item_decisions?: Record<string, 'granted' | 'denied'>;
       consent_item_versions?: DisplayedStatementVersions;
+      release_selected?: unknown;
+      release_presentation_key?: unknown;
     }>();
+    const releaseSelected = Array.isArray(jsonBody.release_selected)
+      ? jsonBody.release_selected.filter((name): name is string => typeof name === 'string')
+      : undefined;
+    const releasePresentationKey =
+      typeof jsonBody.release_presentation_key === 'string'
+        ? jsonBody.release_presentation_key
+        : undefined;
     const challenge_id = jsonBody.challenge_id;
     const approved = jsonBody.approved === true;
-    const selected_org_id = jsonBody.selected_org_id;
     const acting_as_user_id = jsonBody.acting_as_user_id;
     const selected_scopes = jsonBody.selected_scopes;
-    const acknowledged_policy_versions = jsonBody.acknowledged_policy_versions;
     const consent_item_decisions = jsonBody.consent_item_decisions;
 
     if (!challenge_id) {
@@ -786,11 +762,11 @@ export async function consentPostHandler(c: Context<{ Bindings: Env }>) {
     // Verify the current browser session before consuming the bearer challenge. The challenge is
     // routing state, not proof that the stored user approved this operation.
     // Use challengeId-based sharding - must match the shard used during challenge creation
-    const challengeStore = await getChallengeStoreByChallengeId(
+    const challengeStore = (await getChallengeStoreByChallengeId(
       c.env,
       challenge_id,
       getTenantIdFromContext(c)
-    );
+    )) as AuthChallengeStoreRpc;
 
     const pendingChallenge = (await challengeStore.getChallengeRpc(
       challenge_id
@@ -806,6 +782,16 @@ export async function consentPostHandler(c: Context<{ Bindings: Env }>) {
     }
     const sessionError = await validateConsentSessionBinding(c, pendingChallenge);
     if (sessionError) return sessionError;
+    // A SAML service's consent is decided on the challenge, not used up here (consent-saml.ts).
+    if ((pendingChallenge.metadata as { protocol?: unknown } | undefined)?.protocol === 'saml') {
+      return await samlConsentPost(c, challenge_id, pendingChallenge, {
+        approved,
+        consentItemDecisions: consent_item_decisions,
+        consentItemVersions: jsonBody.consent_item_versions,
+        releaseSelected,
+        releasePresentationKey,
+      });
+    }
     const consentSessionId = pendingChallenge.metadata!.session_id as string;
 
     // The consent withdrawal generation an approval is given under, read before the challenge is
@@ -853,12 +839,23 @@ export async function consentPostHandler(c: Context<{ Bindings: Env }>) {
         tenantId: getTenantIdFromContext(c),
         clientId: pendingChallenge.metadata.client_id,
         userId: pendingChallenge.userId,
-        metadata: pendingChallenge.metadata,
         language: 'en',
         defaultLanguage: 'en',
       });
       if (!statementSnapshotsMatch(pendingItems, jsonBody.consent_item_versions))
         return await changedConsentDocument(c, pendingChallenge, false);
+      // The information release shown must be the one the app would be given now.
+      const shownRelease = await answerInformationRelease({
+        c,
+        tenantId: getTenantIdFromContext(c),
+        userId: pendingChallenge.userId,
+        clientId: pendingChallenge.metadata.client_id,
+        metadata: pendingChallenge.metadata,
+        effectiveScopes: (pendingChallenge.metadata.scope ?? '').split(' ').filter(Boolean),
+        selected: releaseSelected,
+        presentationKey: releasePresentationKey,
+      });
+      if (!shownRelease.ok) return await changedConsentDocument(c, pendingChallenge, false);
     }
 
     let consumedChallengeData: {
@@ -867,12 +864,12 @@ export async function consentPostHandler(c: Context<{ Bindings: Env }>) {
     };
 
     try {
-      consumedChallengeData = (await challengeStore.consumeChallengeRpc({
+      consumedChallengeData = await challengeStore.consumeChallengeRpc({
         id: challenge_id,
         tenantId: getTenantIdFromContext(c),
         type: 'consent',
         challenge: challenge_id,
-      })) as { userId: string; metadata?: ConsentChallengeMetadata };
+      });
     } catch {
       return c.json(
         {
@@ -885,6 +882,7 @@ export async function consentPostHandler(c: Context<{ Bindings: Env }>) {
 
     const metadata = consumedChallengeData.metadata || {};
     const userId = consumedChallengeData.userId;
+    if (approved) retryableApproval = { ...pendingChallenge, id: challenge_id };
 
     // If denied, return the error redirect for the Login UI to follow
     // User cancellation uses cancel_uri (Authrim Extension) if available
@@ -905,9 +903,9 @@ export async function consentPostHandler(c: Context<{ Bindings: Env }>) {
       });
 
       const redirectUri = metadata.redirect_uri as string;
-      const cancelUri = metadata.cancel_uri as string | undefined;
+      const cancelUri = metadata.cancel_uri;
 
-      const responseMode = metadata.response_mode as string | undefined;
+      const responseMode = metadata.response_mode;
       const isJarm =
         responseMode === 'jwt' ||
         (typeof responseMode === 'string' && responseMode.endsWith('.jwt'));
@@ -950,7 +948,7 @@ export async function consentPostHandler(c: Context<{ Bindings: Env }>) {
           redirectUri,
           'access_denied',
           'User denied the consent request',
-          metadata.state as string | undefined,
+          metadata.state,
           {
             responseMode,
             responseType: metadata.response_type,
@@ -967,6 +965,19 @@ export async function consentPostHandler(c: Context<{ Bindings: Env }>) {
         return response;
       }
 
+      // A form post response mode, for a caller that sends the form itself (the lite Login UI's
+      // relay): the destination and its fields. The SPA follows `redirect_url` as before.
+      if (responseMode === 'form_post' && formPostAnsweredAsData(c)) {
+        return await redirectWithError(
+          c,
+          redirectUri,
+          'access_denied',
+          'User denied the consent request',
+          metadata.state,
+          { responseMode, cancelUri, isUserCancellation: true }
+        );
+      }
+
       // Use cancel_uri for user-initiated denial, fallback to redirect_uri
       const targetUri = cancelUri || redirectUri;
       const redirectUrl = new URL(targetUri);
@@ -974,7 +985,7 @@ export async function consentPostHandler(c: Context<{ Bindings: Env }>) {
       redirectUrl.searchParams.set('error_description', 'User denied the consent request');
       // state is always included (same rules as redirect_uri)
       if (metadata.state) {
-        redirectUrl.searchParams.set('state', metadata.state as string);
+        redirectUrl.searchParams.set('state', metadata.state);
       }
 
       // The Login UI navigates to the returned URL
@@ -987,9 +998,6 @@ export async function consentPostHandler(c: Context<{ Bindings: Env }>) {
     const consentId = crypto.randomUUID();
     const now = Date.now();
 
-    // Use selected_org_id if provided, otherwise use metadata.org_id
-    const effectiveOrgId = selected_org_id || metadata.org_id || null;
-
     // Get AuthContext for database access
     const tenantId = getTenantIdFromContext(c);
     await resolveAccountDataContextFromHono(c, userId);
@@ -1001,7 +1009,6 @@ export async function consentPostHandler(c: Context<{ Bindings: Env }>) {
     let validatedActingAsUserId: string | undefined;
     if (requestedActingAsUserId) {
       const features = parseConsentFeatureFlags(
-        c.env.ENABLE_RBAC_CONSENT_ORG_SELECTOR,
         c.env.ENABLE_RBAC_CONSENT_ACTING_AS,
         c.env.ENABLE_RBAC_CONSENT_SHOW_ROLES
       );
@@ -1044,7 +1051,7 @@ export async function consentPostHandler(c: Context<{ Bindings: Env }>) {
 
     if (granularScopesEnabled && selected_scopes && selected_scopes.length > 0) {
       // Validate: openid is required and cannot be deselected
-      if (!selected_scopes.includes('openid')) {
+      if (requestedScope.split(' ').includes('openid') && !selected_scopes.includes('openid')) {
         return c.json(
           {
             error: 'invalid_request',
@@ -1076,12 +1083,23 @@ export async function consentPostHandler(c: Context<{ Bindings: Env }>) {
       tenantId,
       clientId: client_id,
       userId,
-      metadata,
       language: 'en',
       defaultLanguage: 'en',
     });
     if (!statementSnapshotsMatch(consentItems, jsonBody.consent_item_versions))
       return await changedConsentDocument(c, pendingChallenge, true);
+    // The information release, taken for what was shown and approved for the scopes kept.
+    const releaseAnswer = await answerInformationRelease({
+      c,
+      tenantId,
+      userId,
+      clientId: client_id,
+      metadata,
+      effectiveScopes: effectiveScope.split(' ').filter(Boolean),
+      selected: releaseSelected,
+      presentationKey: releasePresentationKey,
+    });
+    if (!releaseAnswer.ok) return await changedConsentDocument(c, pendingChallenge, true);
     const targets = Object.fromEntries(
       consentItems.map((item) => [
         item.statement_id,
@@ -1128,10 +1146,6 @@ export async function consentPostHandler(c: Context<{ Bindings: Env }>) {
     if (expirationEnabled && defaultExpirationDays > 0) {
       expiresAt = now + defaultExpirationDays * 24 * 60 * 60 * 1000;
     }
-
-    // Get policy versions if versioning is enabled
-    const privacyPolicyVersion = acknowledged_policy_versions?.privacy_policy || null;
-    const tosVersion = acknowledged_policy_versions?.terms_of_service || null;
 
     // Process consent item decisions (consent management)
     if (consentItems.length > 0) {
@@ -1221,10 +1235,17 @@ export async function consentPostHandler(c: Context<{ Bindings: Env }>) {
         selectedScopesJson,
         grantedAt: now,
         expiresAt,
-        privacyPolicyVersion,
-        tosVersion,
+        privacyPolicyVersion: null,
+        tosVersion: null,
         now,
         consentGeneration,
+        ...(releaseAnswer.decision ? { release: releaseAnswer.decision } : {}),
+        // The history of this approval, written with it (a withdrawal racing it leaves neither).
+        history: {
+          action: 'granted',
+          scopesAfter: effectiveScope.split(' '),
+          userAgent: c.req.header('User-Agent') ?? null,
+        },
       });
     } catch (error) {
       // The application's consent generation changed; approval must restart.
@@ -1244,32 +1265,6 @@ export async function consentPostHandler(c: Context<{ Bindings: Env }>) {
     // Invalidate consent cache so next check reflects updated consent
     await invalidateConsentCache(c.env, userId, tenantId, client_id);
 
-    // Check if versioning is enabled for history recording
-    const versioningEnabled = await getConsentVersioningEnabled(c.env);
-
-    // Determine if this is a new consent or update
-    // (We check by looking at consent_history or by the presence of policy versions)
-    const isVersionUpgrade = versioningEnabled && (privacyPolicyVersion || tosVersion);
-
-    // Record consent history for audit trail (GDPR compliance)
-    if (versioningEnabled) {
-      try {
-        await recordConsentHistory(authCtx.coreAdapter, {
-          tenantId,
-          userId,
-          clientId: client_id,
-          action: isVersionUpgrade ? 'version_upgraded' : 'granted',
-          scopesAfter: effectiveScope.split(' '),
-          privacyPolicyVersion: privacyPolicyVersion ?? undefined,
-          tosVersion: tosVersion ?? undefined,
-          userAgent: c.req.header('User-Agent'),
-        });
-      } catch (historyError) {
-        log.warn('Failed to record consent history', { action: 'record_history' });
-        // Non-blocking - don't fail the consent flow
-      }
-    }
-
     // Publish consent.granted event (non-blocking)
     publishEvent(c, {
       type: CONSENT_EVENTS.GRANTED,
@@ -1283,30 +1278,12 @@ export async function consentPostHandler(c: Context<{ Bindings: Env }>) {
       log.warn('Failed to publish consent.granted event', { action: 'event_publish' });
     });
 
-    // Publish VERSION_UPGRADED event if policy versions were acknowledged
-    if (isVersionUpgrade) {
-      publishEvent(c, {
-        type: CONSENT_EVENTS.VERSION_UPGRADED,
-        tenantId,
-        data: {
-          userId,
-          clientId: client_id,
-          scopes: effectiveScope.split(' '),
-          newPrivacyPolicyVersion: privacyPolicyVersion ?? undefined,
-          newTosVersion: tosVersion ?? undefined,
-        } satisfies ExtendedConsentEventData,
-      }).catch((err) => {
-        log.warn('Failed to publish consent.version_upgraded event', { action: 'event_publish' });
-      });
-    }
-
     // PII Protection: Don't log userId (can be used for user tracking)
     log.info('Consent granted', { action: 'grant', scope: effectiveScope });
 
     const authorizationMetadata = metadata as unknown as Record<string, unknown>;
     const authorizationRequest = createAuthorizationRequestContinuation(authorizationMetadata, {
       scope: effectiveScope,
-      org_id: effectiveOrgId || undefined,
       acting_as: validatedActingAsUserId,
     });
     const consentConfirmation = await createConsentConfirmationChallenge(
@@ -1316,7 +1293,11 @@ export async function consentPostHandler(c: Context<{ Bindings: Env }>) {
       consentSessionId,
       authorizationRequest,
       authorizationMetadata.confirmed_reauth,
-      consentGeneration
+      consentGeneration,
+      releaseAnswer.approval,
+      typeof authorizationMetadata.source_challenge_id === 'string'
+        ? authorizationMetadata.source_challenge_id
+        : undefined
     );
     const redirectUrl = buildAuthorizeContinuationUrl(
       authorizationMetadata,
@@ -1334,8 +1315,37 @@ export async function consentPostHandler(c: Context<{ Bindings: Env }>) {
         c.env
       )}; Secure; Max-Age=120`
     );
+    retryableApproval = undefined;
     return response;
   } catch (error) {
+    if (retryableApproval && Number.isSafeInteger(retryableApproval.expiresAt)) {
+      const remaining = Number(retryableApproval.expiresAt) - Date.now();
+      if (remaining > 0) {
+        try {
+          const store = (await getChallengeStoreByChallengeId(
+            c.env,
+            retryableApproval.id,
+            getTenantIdFromContext(c)
+          )) as AuthChallengeStoreRpc;
+          await store.storeChallengeRpc({
+            id: retryableApproval.id,
+            tenantId: getTenantIdFromContext(c),
+            type: 'consent',
+            userId: retryableApproval.userId,
+            challenge: retryableApproval.id,
+            ttl: Math.ceil(remaining / 1000),
+            notAfterMs: retryableApproval.expiresAt,
+            metadata: { ...retryableApproval.metadata },
+          });
+        } catch (restoreError) {
+          log.error(
+            'Failed to restore consent after storage failure',
+            { action: 'restore_consent' },
+            restoreError as Error
+          );
+        }
+      }
+    }
     // The screen's items are rebuilt on submit; unreadable account records are a temporary outage,
     // not a failed submission, and nothing was recorded.
     if (error instanceof StatementConsentAccountReadError) {

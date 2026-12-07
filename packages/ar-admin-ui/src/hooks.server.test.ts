@@ -1,4 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+
+vi.mock('$app/env/public', () => ({
+	PUBLIC_API_PROXY_BACKEND_URL: '',
+	PUBLIC_API_BASE_URL: '',
+	PUBLIC_AUTHRIM_ISSUER: ''
+}));
 import {
 	apiProxy,
 	buildProxyHeaders,
@@ -82,6 +88,30 @@ describe('buildProxyHeaders', () => {
 		expect(headers.get('X-Forwarded-Host')).toBe('multi-tenant.authrim.com');
 		expect(headers.get('X-Authrim-Admin-UI-Api-Mode')).toBe('cross-site-proxy-bff');
 		expect(headers.get('Cookie')).toBe('authrim_admin_session=session-123');
+	});
+});
+
+describe('buildProxyHeaders wallet login cookie', () => {
+	function build(pathname: string) {
+		const event = {
+			url: new URL(`https://mt-ar-admin-ui.pages.dev${pathname}`),
+			request: new Request(`https://mt-ar-admin-ui.pages.dev${pathname}`, {
+				headers: {
+					Host: 'mt-ar-admin-ui.pages.dev',
+					Cookie:
+						'theme=dark; authrim_admin_wallet_login=binding-1; authrim_admin_session=session-123'
+				}
+			}),
+			getClientAddress: () => '203.0.113.10'
+		} as unknown as Parameters<typeof buildProxyHeaders>[0];
+		return buildProxyHeaders(event, 'multi-tenant.authrim.com', 'https://api.authrim.example');
+	}
+
+	it('forwards the wallet login binding cookie to the wallet login routes only', () => {
+		expect(build('/api/admin/auth/wallet-login/status').get('Cookie')).toBe(
+			'authrim_admin_wallet_login=binding-1; authrim_admin_session=session-123'
+		);
+		expect(build('/api/admin/stats').get('Cookie')).toBe('authrim_admin_session=session-123');
 	});
 });
 

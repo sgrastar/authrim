@@ -1,6 +1,6 @@
 <script lang="ts">
 	/**
-	 * Renders its children the way `src/routes/+layout.svelte` does: Login UI stores in context
+	 * Renders its children the way `src/routes/(main)/+layout.svelte` does: Login UI stores in context
 	 * and a `.login-ui-theme-boundary` carrying the data-* attributes that app.css keys on.
 	 *
 	 * The boundary is repeated here instead of imported because the layout owns it inline; the
@@ -9,12 +9,13 @@
 	import type { Snippet } from 'svelte';
 	import { untrack } from 'svelte';
 	import { LL, getLocale } from '$i18n/i18n-svelte';
-	import type { AuthenticationMethodsResponse } from '$lib/api/authentication-methods';
-	import { toDocumentDirection } from '$lib/i18n/locales';
-	import { applyAuthenticationMethodsToLoginUI } from '$lib/stores/login-ui-configuration';
-	import { initializeLoginUIStores } from '$lib/stores/login-ui-context';
+	import type { AuthenticationMethodsResponse } from '#lib/api/authentication-methods.js';
+	import { toDocumentDirection } from '#lib/i18n/locales.js';
+	import { applyAuthenticationMethodsToLoginUI } from '#lib/stores/login-ui-configuration.js';
+	import { initializeLoginUIStores } from '#lib/stores/login-ui-context.js';
 	import { buildLoginUIConfig, type LoginUIOverrides } from './config';
 	import { sbGlobals, type Scheme, type ThemeTemplate } from './globals.svelte';
+	import type { PaletteId, TemplateId } from '#lib/palettes.js';
 
 	type Props = {
 		children: Snippet;
@@ -23,16 +24,32 @@
 		/** Cell height in px when `fit` is `cell`. */
 		height?: number;
 		/** Explicit values pin a frame; omitted values follow the toolbar. */
+		template?: TemplateId;
+		palette?: PaletteId;
+		/** One of the four pre-palette names: pins both template and palette (the older gallery cells). */
 		theme?: ThemeTemplate;
 		scheme?: Scheme;
 		/** What the Admin console would save for this tenant, on top of the theme's defaults. */
 		ui?: LoginUIOverrides;
 	};
 
-	let { children, fit = 'surface', height = 640, theme, scheme, ui }: Props = $props();
+	let {
+		children,
+		fit = 'surface',
+		height = 640,
+		theme,
+		template,
+		palette,
+		scheme,
+		ui
+	}: Props = $props();
 
 	const stores = initializeLoginUIStores();
 	const { brandingStore, loginUIPageStore, themeStore } = stores;
+	$effect(() => {
+		loginUIPageStore.setColourMode(themeStore.mode);
+		brandingStore.setColourMode(themeStore.mode);
+	});
 
 	// A part is shown on a centred page whatever the theme's own layout is: a split panel grid
 	// around a single button says nothing about the button.
@@ -45,10 +62,13 @@
 	const response = $derived<AuthenticationMethodsResponse>({
 		methods: {} as AuthenticationMethodsResponse['methods'],
 		ui: buildLoginUIConfig(
-			{
-				theme: theme ?? sbGlobals.theme,
-				scheme: scheme ?? sbGlobals.scheme
-			},
+			theme
+				? { theme, scheme: scheme ?? sbGlobals.scheme }
+				: {
+						template: template ?? sbGlobals.template,
+						palette: palette ?? sbGlobals.palette,
+						scheme: scheme ?? sbGlobals.scheme
+					},
 			effectiveUi
 		),
 		meta: { cacheTTL: 0, revision: 'storybook' }
@@ -74,6 +94,9 @@
 	class="login-ui-theme-boundary"
 	data-theme={themeStore.mode}
 	data-login-theme={loginUIPageStore.themeTemplate}
+	data-login-template={loginUIPageStore.template}
+	data-login-palette={loginUIPageStore.palette}
+	data-form-frame={loginUIPageStore.formFrame}
 	data-page-layout={loginUIPageStore.layout}
 	data-font-family={loginUIPageStore.fontFamily}
 	data-font-scale={loginUIPageStore.fontScale}
@@ -94,6 +117,16 @@
 	data-brand-position={loginUIPageStore.brandPosition}
 	data-brand-align={loginUIPageStore.brandAlign}
 	data-logo-display={loginUIPageStore.logoDisplay}
+	data-brand-panel-logo-display={loginUIPageStore.brandPanelLogoDisplay}
+	data-has-brand-panel-image={loginUIPageStore.brandPanelImageUrl ? 'true' : 'false'}
+	data-page-background-grayscale={String(loginUIPageStore.backgroundImageGrayscale)}
+	data-login-panel-background-grayscale={String(loginUIPageStore.loginPanelBackgroundGrayscale)}
+	data-brand-panel-image-grayscale={String(loginUIPageStore.brandPanelImageGrayscale)}
+	data-has-form-area-color={loginUIPageStore.formAreaColor ? 'true' : 'false'}
+	data-has-brand-panel-background-color={loginUIPageStore.brandPanelBackgroundColor
+		? 'true'
+		: 'false'}
+	data-has-accent-color={loginUIPageStore.accentColor ? 'true' : 'false'}
 	data-branding-loaded={brandingStore.isLoaded ? '' : undefined}
 	style:--login-page-background-color={loginUIPageStore.backgroundColor || undefined}
 	style:--login-accent-color={loginUIPageStore.accentColor || undefined}
@@ -101,12 +134,9 @@
 	style:--login-title-color={loginUIPageStore.titleColor || undefined}
 	style:--login-text-color={loginUIPageStore.textColor || undefined}
 	style:--login-copy-color={loginUIPageStore.copyColor || undefined}
-	style:--login-page-background-layer={loginUIPageStore.backgroundImageUrl
-		? `url("${loginUIPageStore.backgroundImageUrl}")`
-		: undefined}
-	style:--login-panel-background-layer={loginUIPageStore.loginPanelBackgroundImageUrl
-		? `url("${loginUIPageStore.loginPanelBackgroundImageUrl}")`
-		: undefined}
+	style:--login-page-background-layer={loginUIPageStore.backgroundImageLayer ?? undefined}
+	style:--login-panel-background-layer={loginUIPageStore.loginPanelBackgroundLayer ?? undefined}
+	style:--login-page-image-dim={loginUIPageStore.backgroundImageDimLayer ?? undefined}
 	style:--login-panel-background-fill={loginUIPageStore.loginPanelBackgroundColor
 		? loginUIPageStore.loginPanelBackgroundGradientColor
 			? `linear-gradient(135deg, ${loginUIPageStore.loginPanelBackgroundColor}, ${loginUIPageStore.loginPanelBackgroundGradientColor})`
@@ -115,6 +145,20 @@
 	style:--login-panel-background-opacity={String(
 		loginUIPageStore.loginPanelBackgroundOpacity / 100
 	)}
+	style:--login-form-area-color={loginUIPageStore.formAreaColor || undefined}
+	style:--login-brand-panel-background-color={loginUIPageStore.brandPanelBackgroundColor ||
+		undefined}
+	style:--login-theme-toggle-background-color={loginUIPageStore.themeToggleBackgroundColor ||
+		undefined}
+	style:--login-theme-toggle-text-color={loginUIPageStore.themeToggleTextColor || undefined}
+	style:--login-language-select-background-color={loginUIPageStore.languageSelectBackgroundColor ||
+		undefined}
+	style:--login-language-select-text-color={loginUIPageStore.languageSelectTextColor || undefined}
+	style:--login-page-background-opacity={String(loginUIPageStore.backgroundImageOpacity / 100)}
+	style:--login-brand-panel-image-layer={loginUIPageStore.brandPanelImageLayer ?? undefined}
+	style:--login-panel-background-filter={loginUIPageStore.loginPanelBackgroundFilter || undefined}
+	style:--login-brand-panel-image-filter={loginUIPageStore.brandPanelImageFilter || undefined}
+	style:--login-brand-panel-image-opacity={String(loginUIPageStore.brandPanelImageOpacity / 100)}
 >
 	<div class="sb-box" data-fit={fit} style:--sb-cell-height={`${height}px`} dir={direction}>
 		{#if fit === 'surface'}

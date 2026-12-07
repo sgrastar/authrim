@@ -1,5 +1,5 @@
 <script module lang="ts">
-	import { defineMeta } from '@storybook/addon-svelte-csf';
+	import { defineMeta } from '@storybook/sveltekit';
 	import { named, subcomponents } from '../ui/stories/subcomponents';
 	import AppShell from './AppShell.svelte';
 	import Header from './Header.svelte';
@@ -14,6 +14,7 @@
 	import type { ShellNotification } from './notifications';
 	import PlaceholderPage from './PlaceholderPage.svelte';
 	import { expect, userEvent, waitFor, within } from 'storybook/test';
+	import { t } from '#lib/i18n/i18n.svelte.js';
 	import ShellDemo from './ShellDemo.svelte';
 
 	const many: ShellNotification[] = [
@@ -83,16 +84,108 @@
 			docs: {
 				description: {
 					component:
-						'The console frame: header with the scope switcher, header categories, left nav and the phone drawer. Click categories to see the left nav turn over (click several quickly to see the turn abandoned for the new rows); switch the scope to the platform to see the category bar flip.'
+						"The console frame: header with the scope switcher, header categories, left nav and the phone drawer. Click categories to see the left nav turn over (click several quickly to see the turn abandoned for the new rows); switch the scope to the platform to see the category bar flip.\n\nRest the pointer on a category to drop a menu of its pages, as the OS menu bar does; while one is open, slide along the bar to open the next. A click on a category still opens its first page. From the keyboard: ↓ on a category opens its menu, ↑ ↓ walk it, ← → move to the next category's menu, Esc closes it. Touch has no menus (a tap opens the category)."
 				}
 			}
 		}
 	});
 </script>
 
-<Story name="Tenant scope" args={{ path: '/admin/users/all' }} />
+<!-- The header always has its notification area, in every scope. -->
+<Story
+	name="Tenant scope"
+	args={{ path: '/admin/users/all' }}
+	play={async ({ canvasElement }) => {
+		const canvas = within(canvasElement);
+		await expect(canvas.getByRole('button', { name: /Notifications|通知/ })).toBeInTheDocument();
+	}}
+/>
 
-<Story name="Platform scope" args={{ path: '/admin/platform/users/all' }} />
+<Story
+	name="Many tenant scopes"
+	args={{ path: '/admin/users/all', manyScopes: true }}
+	play={async ({ canvasElement }) => {
+		const canvas = within(canvasElement);
+		await userEvent.click(canvas.getByRole('button', { name: /Acme Corporation/ }));
+		const list = canvasElement.querySelector<HTMLUListElement>('.options');
+		if (!list) throw new Error('Scope options list is missing');
+		await expect(list.scrollHeight).toBeGreaterThan(list.clientHeight);
+		// Each tenant says what state it is in; one being deleted is listed but cannot be chosen.
+		await expect(within(list).getAllByText('Active').length).toBeGreaterThan(2);
+		await expect(within(list).getByText('Suspended')).toBeInTheDocument();
+		const deleting = within(list).getByRole('button', { name: /Demo tenant 01/ });
+		await expect(deleting).toBeDisabled();
+		await expect(within(deleting).getByText('Deleting')).toBeInTheDocument();
+		await expect(within(list).getByRole('button', { name: /Demo tenant 02/ })).toBeEnabled();
+		await expect(
+			canvas.queryByText(/Changes stay inside this tenant|このテナントの中だけ/)
+		).toBeNull();
+	}}
+/>
+
+<!-- A platform administrator's menu: the platform, then the way to the tenant list, then the
+     tenants, each group set apart by a rule. -->
+<Story
+	name="Scope menu with tenant list link"
+	args={{ path: '/admin/users/all' }}
+	globals={{ admin: 'platform' }}
+	play={async ({ canvasElement }) => {
+		const canvas = within(canvasElement);
+		await userEvent.click(canvas.getByRole('button', { name: /Acme Corporation/ }));
+		const list = canvasElement.querySelector<HTMLUListElement>('.options');
+		if (!list) throw new Error('Scope options list is missing');
+		const rows = Array.from(list.children).map((row) =>
+			row.classList.contains('sep') ? 'sep' : (row.textContent ?? '').trim()
+		);
+		await expect(rows[0]).toMatch(/プラットフォーム全体/);
+		await expect(rows[1]).toBe('sep');
+		await expect(rows[2]).toBe(t('scope.tenantList'));
+		await expect(rows[3]).toBe('sep');
+		await expect(rows[4]).toMatch(/Acme Corporation/);
+		const link = within(list).getByRole('link', { name: t('scope.tenantList') });
+		await expect(link).toHaveAttribute('href', '/admin/platform/tenants/list');
+	}}
+/>
+
+<!-- Without the platform-wide permission the menu is unchanged: tenants only, no list link. -->
+<Story
+	name="Scope menu without platform permission"
+	args={{ path: '/admin/users/all', noPlatform: true }}
+	globals={{ admin: 'tenant' }}
+	play={async ({ canvasElement }) => {
+		const canvas = within(canvasElement);
+		await userEvent.click(canvas.getByRole('button', { name: /Acme Corporation/ }));
+		const list = canvasElement.querySelector<HTMLUListElement>('.options');
+		if (!list) throw new Error('Scope options list is missing');
+		await expect(within(list).queryByRole('link')).toBeNull();
+		await expect(within(list).queryByText(/プラットフォーム全体/)).toBeNull();
+		await expect(list.querySelector('.sep')).toBeNull();
+	}}
+/>
+
+<!-- Pages not built yet carry a barricade at the end of their name in the left nav. -->
+<Story
+	name="Pages under construction"
+	args={{ path: '/admin/users/all', built: ['/admin/users/all'] }}
+	play={async ({ canvasElement }) => {
+		const canvas = within(canvasElement);
+		const built = canvas.getByRole('link', { name: 'All users' });
+		await expect(within(built).queryByText('Under construction')).toBeNull();
+		const unbuilt = canvas.getByRole('link', { name: /Agents/ });
+		await expect(within(unbuilt).getByText('Under construction')).toBeInTheDocument();
+	}}
+>
+	{#snippet template(args)}<ShellDemo {...args} />{/snippet}
+</Story>
+
+<Story
+	name="Platform scope"
+	args={{ path: '/admin/platform/users/all' }}
+	play={async ({ canvasElement }) => {
+		const canvas = within(canvasElement);
+		await expect(canvas.getByRole('button', { name: /Notifications|通知/ })).toBeInTheDocument();
+	}}
+/>
 
 <Story
 	name="Category turn"
@@ -100,7 +193,7 @@
 	play={async ({ canvasElement }) => {
 		const canvas = within(canvasElement);
 		const nav = canvas.getAllByRole('navigation')[0];
-		await userEvent.click(within(nav).getAllByRole('link')[2]);
+		await userEvent.click(within(nav).getAllByRole('link')[3]);
 		// The category lands on its first item, and the left nav now lists its items.
 		await waitFor(() =>
 			expect(
@@ -110,7 +203,87 @@
 	}}
 />
 
-<Story name="Notifications: none" args={{ path: '/admin/users/all', notifications: [] }} />
+<Story
+	name="Category menus"
+	args={{ path: '/admin/monitoring/audit' }}
+	play={async ({ canvasElement }) => {
+		const canvas = within(canvasElement);
+		const nav = canvas.getAllByRole('navigation')[0];
+		const [, , users, access] = within(nav).getAllByRole('link');
+		const expanded = () => nav.querySelector('button[aria-expanded="true"]');
+		const menuOf = (link: HTMLElement) =>
+			canvas.queryByRole('group', { name: link.textContent!.trim() });
+		// ↓ on a category drops its menu and puts the keyboard on its first page.
+		users.focus();
+		await userEvent.keyboard('{ArrowDown}');
+		await waitFor(() => expect(menuOf(users)).not.toBeNull());
+		await waitFor(() => expect(menuOf(users)!.contains(document.activeElement)).toBe(true));
+		// → moves to the next category's menu; Esc closes it and goes back to that category.
+		await userEvent.keyboard('{ArrowRight}');
+		await waitFor(() => expect(menuOf(access)).not.toBeNull());
+		await expect(expanded()).not.toBeNull();
+		await userEvent.keyboard('{Escape}');
+		await waitFor(() => expect(menuOf(access)).toBeNull());
+		await expect(access).toHaveFocus();
+		// Tab from the category reaches its menu button: Enter opens the menu (screen readers).
+		await userEvent.tab();
+		await expect(document.activeElement?.getAttribute('aria-expanded')).toBe('false');
+		const accessToggle = document.activeElement as HTMLElement;
+		await userEvent.keyboard('{Enter}');
+		await waitFor(() => expect(menuOf(access)).not.toBeNull());
+		// Shift+Tab from the menu goes back to its category's button, not to the end of the bar.
+		await waitFor(() => expect(menuOf(access)!.contains(document.activeElement)).toBe(true));
+		await userEvent.tab({ shift: true });
+		await waitFor(() => expect(menuOf(access)).toBeNull());
+		await expect(accessToggle).toHaveFocus();
+		await userEvent.keyboard('{Enter}');
+		await waitFor(() => expect(menuOf(access)).not.toBeNull());
+		// Esc closes it from anywhere, not only from inside the menu.
+		(document.activeElement as HTMLElement).blur();
+		await userEvent.keyboard('{Escape}');
+		await waitFor(() => expect(menuOf(access)).toBeNull());
+	}}
+/>
+
+<Story
+	name="Notifications: none"
+	args={{ path: '/admin/users/all', notifications: [] }}
+	play={async ({ canvasElement }) => {
+		const canvas = within(canvasElement);
+		// Opened with nothing in it, the list says so in a line instead of unfolding empty.
+		await userEvent.click(canvas.getByRole('button', { name: /Notifications|通知/ }));
+		await expect(canvas.getByText(/No notifications|お知らせはありません/)).toBeVisible();
+		// No empty list behind it, hidden or not.
+		await expect(canvasElement.querySelector('.notify__list')).toBeNull();
+	}}
+/>
+
+<Story
+	name="Environment banner"
+	args={{
+		path: '/admin/users/all',
+		environmentBanner: {
+			text: 'This is the staging environment. Data here may be reset at any time.'
+		}
+	}}
+	play={async ({ canvasElement }) => {
+		const canvas = within(canvasElement);
+		// A flat band under the header categories, above the left nav and the page.
+		const band = canvas.getByRole('region', { name: /Environment notice|環境の案内/ });
+		await expect(band).toHaveTextContent('This is the staging environment.');
+		await expect(getComputedStyle(band).position).toBe('static');
+	}}
+/>
+
+<Story
+	name="Environment banner: long text"
+	args={{
+		path: '/admin/platform/users/all',
+		environmentBanner: {
+			text: 'This is the staging environment used to rehearse upgrades before they reach production. Accounts, applications and settings created here are not copied anywhere, and the whole environment may be rebuilt without notice, so do not keep anything here that you need.'
+		}
+	}}
+/>
 
 <Story name="Notifications: many" args={{ path: '/admin/users/all', notifications: busy }} />
 

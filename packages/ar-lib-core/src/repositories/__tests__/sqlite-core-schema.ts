@@ -1,6 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import {
   listMigrationSourceFiles,
+  listMigrationsAfterFreshBaseline,
   readMigrationSource,
 } from '../../../../../test/helpers/migration-source.mjs';
 import type { DatabaseAdapter, PreparedStatement } from '../../db/adapter';
@@ -12,6 +13,11 @@ const MIGRATIONS = {
   pii: new URL('../../../../../migrations/pii/d1/', import.meta.url),
   admin: new URL('../../../../../migrations/admin/d1/', import.meta.url),
 };
+
+/** What a fresh install applies after the 0.5.0 baseline: later release deltas, then additions. */
+function migrationsAfterBaseline(migrations: URL): string[] {
+  return listMigrationsAfterFreshBaseline(migrations, '0.5.0');
+}
 
 type SqlValue = string | number | null;
 const values = (params: unknown[] = []) =>
@@ -29,7 +35,10 @@ export function sqliteAdapter(
   const migrations = MIGRATIONS[plane];
   const files = Number.isFinite(through)
     ? listMigrationSourceFiles(migrations).filter((name) => Number(name.split('_')[0]) <= through)
-    : [`001_0_5_0_${plane}_baseline.sql`];
+    : [
+        `001_0_5_0_${plane}_baseline.sql`,
+        ...(plane === 'core' ? migrationsAfterBaseline(migrations) : []),
+      ];
   for (const file of files) {
     db.exec(renderPortableMigrationSql(readMigrationSource(migrations, file), 'sqlite'));
   }
@@ -38,6 +47,11 @@ export function sqliteAdapter(
     return { success: true, rowsAffected: changes };
   };
   const adapter = {
+    async transaction<T>(fn: (tx: DatabaseAdapter) => Promise<T>) {
+      return fn(adapter);
+    },
+    isHealthy: async () => ({ healthy: true, latencyMs: 0, type: 'd1' }),
+    close: async () => db.close(),
     getType: () => 'd1' as const,
     async query(sql: string, params?: unknown[]) {
       return db.prepare(sql).all(...values(params));

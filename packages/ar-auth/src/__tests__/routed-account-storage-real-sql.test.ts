@@ -41,6 +41,8 @@ const NEW_USER = 'user_signed_up';
 const NEW_EMAIL = 'new@example.com';
 const EMAIL = 'routed@example.com';
 const CREDENTIAL_ID = 'Y3JlZGVudGlhbC1pZC0x';
+/** The longest WebAuthn credential ID (1,023 raw bytes) in base64url: 1,364 characters. */
+const LONGEST_CREDENTIAL_ID = `${'Q'.repeat(1363)}w`;
 const PUBLIC_KEY = btoa('public-key-bytes');
 const PII_ENCRYPTION_KEY = 'a'.repeat(64);
 const TOTP_SECRET = 'JBSWY3DPEHPK3PXP';
@@ -63,6 +65,8 @@ const world = vi.hoisted(() => ({
   accountPii: undefined as unknown,
   /** Lookup's identifier routes: identifier -> legacy user id. */
   identifierRoutes: new Map<string, string>(),
+  /** The credential ID the authenticator answers at registration (default CREDENTIAL_ID). */
+  registeredCredentialId: undefined as string | undefined,
   challenge: undefined as undefined | Record<string, unknown>,
   storedChallenges: [] as Array<Record<string, unknown>>,
   /** The SessionStore's live sessions. */
@@ -102,6 +106,11 @@ async function attachAccount(c: { set(key: string, value: unknown): void }, user
   c.set('accountDataContext', context);
   return context;
 }
+
+const LOOKUP_KEY = vi.hoisted(() => ({
+  generation: 1,
+  secret: '0123456789abcdef0123456789abcdef',
+}));
 
 vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@authrim/ar-lib-core')>();
@@ -151,8 +160,14 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
     resolveAccountDataContextByIdentifierFromHono: vi.fn(
       async (
         c: { set(key: string, value: unknown): void },
-        input: { identifier: string | { issuer: string; subject: string } }
+        input: {
+          indexKind: 'email_exact' | 'external_subject';
+          identifier: string | { issuer: string; subject: string };
+        }
       ) => {
+        // Lookup finds an account by the identifier's blind index, so an identifier it cannot
+        // index fails as it does there.
+        await actual.createLookupBlindIndexes(input.indexKind, input.identifier, [LOOKUP_KEY]);
         const key =
           typeof input.identifier === 'string'
             ? input.identifier
@@ -180,7 +195,7 @@ vi.mock('@simplewebauthn/server', async (importOriginal) => ({
     verified: true,
     registrationInfo: {
       credential: {
-        id: CREDENTIAL_ID,
+        id: world.registeredCredentialId ?? CREDENTIAL_ID,
         publicKey: Uint8Array.from(atob(PUBLIC_KEY), (char) => char.charCodeAt(0)),
         counter: 0,
       },
@@ -205,8 +220,18 @@ vi.mock('../session-ttl', () => ({
 
 vi.mock('../account-provisioning', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../account-provisioning')>()),
-  // Publishing the credential's Lookup route goes through the Control Plane provisioner.
-  publishTenantD1PasskeyRoute: vi.fn(async () => 201),
+  // Publishing the credential's Lookup route goes through the Control Plane provisioner, which
+  // indexes the credential under its RP ID.
+  publishTenantD1PasskeyRoute: vi.fn(
+    async (_c: unknown, input: { userId: string; credentialId: string; rpId: string }) => {
+      const lib =
+        await vi.importActual<typeof import('@authrim/ar-lib-core')>('@authrim/ar-lib-core');
+      const subject = lib.passkeyCredentialLookupSubject(input);
+      await lib.createLookupBlindIndexes('external_subject', subject, [LOOKUP_KEY]);
+      world.identifierRoutes.set(`${subject.issuer}|${subject.subject}`, input.userId);
+      return 201;
+    }
+  ),
   // The Control Plane provisioner: it creates the account at its destination (the account
   // databases) and publishes its address route.
   provisionTenantD1EmailAccount: vi.fn(
@@ -219,6 +244,9 @@ vi.mock('../account-provisioning', async (importOriginal) => ({
         runtimeUser: Record<string, unknown>;
       }
     ) => {
+      // As the provisioner: an email code's or a passkey's account is an unfinished sign-up's,
+      // marked with it (72 h by default).
+      const now = Math.floor(Date.now() / 1000);
       const { CanonicalRuntimeUserStore: Store } =
         await vi.importActual<typeof import('@authrim/ar-lib-core')>('@authrim/ar-lib-core');
       await new Store({
@@ -229,6 +257,15 @@ vi.mock('../account-provisioning', async (importOriginal) => ({
         ...(input.runtimeUser as unknown as Parameters<CanonicalRuntimeUserStore['syncUser']>[0]),
         userId: input.candidateUserId,
         email: input.email,
+        ...(['email_code', 'passkey'].includes((input as unknown as { flow: string }).flow)
+          ? {
+              registrationPending: {
+                flow: (input as unknown as { flow: 'email_code' | 'passkey' }).flow,
+                createdAt: now,
+                expiresAt: now + 72 * 3600,
+              },
+            }
+          : {}),
       });
       if (input.email) world.identifierRoutes.set(input.email, input.candidateUserId);
       return {
@@ -257,11 +294,13 @@ import {
 } from '../passkey';
 import { totpLoginStartHandler, totpLoginVerifyHandler, totpSignupActivateHandler } from '../totp';
 import { passkeyCredentialLookupSubject } from '@authrim/ar-lib-core';
+import { freshInstallMigrationFiles } from './helpers/real-sql';
 
 function migrate(folder: string): SqliteDatabase {
   const db = new DatabaseSync(':memory:');
   const directory = path.resolve(__dirname, '../../../../migrations', folder, 'd1');
-  for (const file of [`001_0_5_0_${folder}_baseline.sql`]) {
+  // A fresh installation's files (the baseline, then the migrations after it).
+  for (const file of freshInstallMigrationFiles(folder)) {
     db.exec(renderPortableMigrationSql(readFileSync(path.join(directory, file), 'utf8'), 'sqlite'));
   }
   return db;
@@ -282,7 +321,7 @@ function adapterOver(db: SqliteDatabase): DatabaseAdapter & { raw: SqliteDatabas
     raw: db,
     query: async (sql: string, params?: unknown[]) => db.prepare(sql).all(...bind(params)),
     queryOne: async (sql: string, params?: unknown[]) =>
-      (db.prepare(sql).get(...bind(params)) as unknown) ?? null,
+      db.prepare(sql).get(...bind(params)) ?? null,
     execute: async (sql: string, params?: unknown[]) => executeStatement(sql, params),
     transaction: async (fn: (tx: unknown) => Promise<unknown>) => fn(adapter),
     batch: async (statements: Array<{ sql: string; params?: unknown[] }>) => {
@@ -457,6 +496,7 @@ describe.each(['shared_pool', 'tenant_exclusive'] as const)(
       world.accountCore = databases.accountCore;
       world.accountPii = databases.accountPii;
       world.identifierRoutes.clear();
+      world.registeredCredentialId = undefined;
       world.challenge = undefined;
       world.storedChallenges = [];
       world.sessions.clear();
@@ -465,7 +505,46 @@ describe.each(['shared_pool', 'tenant_exclusive'] as const)(
       await seedAccount(databases);
     });
 
-    it('signs a new address up into the account databases', async () => {
+    it('verifies an address on the existing passkey account using the real Core and PII stores', async () => {
+      const users = new CanonicalRuntimeUserStore({
+        tenantId: TENANT,
+        coreAdapter: databases.accountCore,
+        piiAdapter: databases.accountPii,
+      });
+      const id = 'passkey-account-without-email';
+      await users.syncUser({ userId: id, active: true });
+      // Lookup publication is the fixture boundary. A scoped credential already requires this
+      // account to be active; only acknowledge publication before testing the email mutation.
+      await databases.accountCore.execute(
+        "UPDATE identity_accounts SET directory_publication_state='active' WHERE legacy_user_id=?",
+        [id]
+      );
+      expect(
+        await users.findById(id),
+        'New account must be visible before verification'
+      ).not.toBeNull();
+      expect(await users.updateProfileFields(id, { email: NEW_EMAIL })).toBe(true);
+      expect(await users.findById(id)).toMatchObject({ id, email: NEW_EMAIL, email_verified: 0 });
+      expect(await users.markEmailVerified(id)).toBe(true);
+      expect(await users.findById(id)).toMatchObject({ id, email: NEW_EMAIL, email_verified: 1 });
+      expect(await users.findByEmail(NEW_EMAIL)).toMatchObject({ id });
+      expect(
+        count(
+          databases.accountCore.raw,
+          'SELECT COUNT(*) AS n FROM identity_accounts WHERE legacy_user_id=?',
+          id
+        )
+      ).toBe(1);
+      expect(
+        count(
+          databases.metadata.raw,
+          'SELECT COUNT(*) AS n FROM identity_accounts WHERE legacy_user_id=?',
+          id
+        )
+      ).toBe(0);
+    });
+
+    it('does not create a passkey account for an unverified email address', async () => {
       // A row in the metadata database for the same user id must never be read as the account's.
       databases.metadata.raw
         .prepare(
@@ -489,29 +568,37 @@ describe.each(['shared_pool', 'tenant_exclusive'] as const)(
         executionCtx
       );
 
-      expect(response.status).toBe(200);
-      const body = (await response.json()) as {
-        userId: string;
-        options: { excludeCredentials?: unknown[] };
-      };
-      expect(body.userId).toBe(NEW_USER);
-      // The new account has no passkeys yet: the planted metadata row is not offered for exclusion.
-      expect(body.options.excludeCredentials ?? []).toEqual([]);
+      expect(response.status).toBe(403);
+      expect(await response.json()).toMatchObject({ reason: 'signup_email_check_required' });
       expect(
         count(
           databases.accountCore.raw,
           'SELECT COUNT(*) AS n FROM identity_accounts WHERE legacy_user_id = ?',
           NEW_USER
         )
-      ).toBe(1);
+      ).toBe(0);
       expect(count(databases.metadata.raw, 'SELECT COUNT(*) AS n FROM identity_accounts')).toBe(0);
-      expect(world.storedChallenges).toEqual([
-        expect.objectContaining({ id: `passkey_reg:${NEW_USER}`, userId: NEW_USER }),
-      ]);
+      expect(world.storedChallenges).toEqual([]);
+      // No pending registration is left for an address the caller has not proved.
+      expect(
+        count(
+          databases.accountCore.raw,
+          `SELECT COUNT(*) AS n FROM account_registration_pending
+            WHERE user_id = ? AND flow = 'passkey' AND expires_at - created_at = 259200`,
+          NEW_USER
+        )
+      ).toBe(0);
     });
 
     it('stores a registered passkey in the account database, not the metadata database', async () => {
       world.challenge = { challenge: 'registration-challenge', userId: USER };
+      // The sign-up that made the account is unfinished until its passkey is registered.
+      databases.accountCore.raw
+        .prepare(
+          `INSERT INTO account_registration_pending (tenant_id, user_id, flow, created_at, expires_at)
+           VALUES (?, ?, 'passkey', 1, 2)`
+        )
+        .run(TENANT, USER);
       const hono = app(allocationScope, databases, (h) =>
         h.post('/api/auth/passkeys/register/verify', passkeyRegisterVerifyHandler)
       );
@@ -550,6 +637,14 @@ describe.each(['shared_pool', 'tenant_exclusive'] as const)(
       ).toBe(1);
       expect(count(databases.metadata.raw, 'SELECT COUNT(*) AS n FROM passkeys')).toBe(0);
       expect(count(databases.metadata.raw, 'SELECT COUNT(*) AS n FROM identity_accounts')).toBe(0);
+      // Its passkey registered: the account is no longer one the clean-up deletes.
+      expect(
+        count(
+          databases.accountCore.raw,
+          'SELECT COUNT(*) AS n FROM account_registration_pending WHERE user_id = ?',
+          USER
+        )
+      ).toBe(0);
     });
 
     it('ends the session it opened when the passkey cannot be stored', async () => {
@@ -671,6 +766,65 @@ describe.each(['shared_pool', 'tenant_exclusive'] as const)(
       const body = (await response.json()) as { userId?: string; user?: { email?: string } };
       expect(body.user?.email ?? null).toBe(EMAIL);
       expect(count(databases.metadata.raw, 'SELECT COUNT(*) AS n FROM passkeys')).toBe(0);
+    });
+
+    it('registers and signs in with a WebAuthn-maximum (1,364-character) credential ID', async () => {
+      expect(LONGEST_CREDENTIAL_ID).toHaveLength(1364);
+      world.registeredCredentialId = LONGEST_CREDENTIAL_ID;
+      world.challenge = { challenge: 'registration-challenge', userId: USER };
+      const hono = app(allocationScope, databases, (h) => {
+        h.post('/api/auth/passkeys/register/verify', passkeyRegisterVerifyHandler);
+        h.post('/api/auth/passkeys/login/verify', passkeyLoginVerifyHandler);
+      });
+      const credential = (response: Record<string, unknown>) => ({
+        id: LONGEST_CREDENTIAL_ID,
+        rawId: LONGEST_CREDENTIAL_ID,
+        response,
+        type: 'public-key',
+      });
+
+      const registered = await hono.request(
+        '/api/auth/passkeys/register/verify',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Origin: ORIGIN },
+          body: JSON.stringify({ userId: USER, credential: credential({}) }),
+        },
+        env(),
+        executionCtx
+      );
+      expect(registered.status).toBe(200);
+      expect(
+        count(
+          databases.accountCore.raw,
+          'SELECT COUNT(*) AS n FROM passkeys WHERE user_id = ? AND credential_id = ?',
+          USER,
+          LONGEST_CREDENTIAL_ID
+        )
+      ).toBe(1);
+      const subject = passkeyCredentialLookupSubject({
+        credentialId: LONGEST_CREDENTIAL_ID,
+        rpId: 'login.example.com',
+      });
+      expect(world.identifierRoutes.get(`${subject.issuer}|${subject.subject}`)).toBe(USER);
+
+      world.challenge = { challenge: 'authentication-challenge' };
+      const signedIn = await hono.request(
+        '/api/auth/passkeys/login/verify',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Origin: ORIGIN },
+          body: JSON.stringify({
+            challengeId: 'challenge-1',
+            credential: credential({ userHandle: btoa(USER).replace(/=+$/u, '') }),
+          }),
+        },
+        env(),
+        executionCtx
+      );
+      expect(signedIn.status).toBe(200);
+      const body = await signedIn.json<{ user?: { email?: string } }>();
+      expect(body.user?.email ?? null).toBe(EMAIL);
     });
 
     it('signs in with a TOTP credential kept in the account database', async () => {

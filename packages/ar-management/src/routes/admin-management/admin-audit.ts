@@ -4,7 +4,12 @@ import {
   logDetailWindow,
   logPageRequest,
   logCoverageHeaders,
+  logReadCostHeaders,
   type LogPageRequest,
+  archiveEquals,
+  blankFilter,
+  MAX_FILTER_VALUES,
+  queryValues,
 } from '../../log-read-adapter';
 /**
  * Admin Audit Log API
@@ -18,6 +23,7 @@ import {
 import { Hono } from 'hono';
 import type { Context } from 'hono';
 import type { Env, AdminAuthContext, AdminAuditLogEntry } from '@authrim/ar-lib-core';
+import type { LogIcebergEquals } from '@authrim/ar-lib-core/services/log-iceberg-read';
 import {
   AdminAuditLogRepository,
   createErrorResponse,
@@ -26,6 +32,8 @@ import {
   adminAuthMiddleware,
   ADMIN_PERMISSIONS,
   requireDedicatedAdminDatabaseAdapter,
+  chunkForBoundParameters,
+  getLogger,
 } from '@authrim/ar-lib-core';
 import {
   auditAdminSensitiveRead,
@@ -50,20 +58,48 @@ adminAuditRouter.use(
   })
 );
 
+/** `end_date` given as a day (`2026-11-07`) rather than an instant. */
+const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
+const AUDIT_RESULTS = new Set(['success', 'failure', 'error']);
+const AUDIT_SEVERITIES = new Set(['debug', 'info', 'warn', 'error', 'critical']);
+
 /**
  * Helper to get DB_ADMIN adapter
  */
-function getAdminLogRead(c: AdminContext, page?: LogPageRequest) {
+function getAdminLogRead(
+  c: AdminContext,
+  page?: LogPageRequest,
+  equals?: LogIcebergEquals,
+  /** Only the activity list reports what its read cost (as response headers). */
+  reportReadCost = false
+) {
   return createLogReadAdapter({
     env: c.env,
     tenantId: getTenantIdFromContext(c),
     adapter: requireDedicatedAdminDatabaseAdapter(c.env, 'admin-management'),
     dataset: 'admin.admin_audit_log',
     onCoverage: logCoverageHeaders(c),
+    ...(reportReadCost ? { onReadCost: logReadCostHeaders(c) } : {}),
     page,
+    ...(equals && Object.keys(equals).length ? { equals } : {}),
     ...(c.req.param('id') ? logDetailWindow(c) : {}),
   });
 }
+/**
+ * An archive listing is paged by cursor and shows no total, and counting it would read the whole
+ * window, so the count is skipped; a view that is not cursor-paged still gets one.
+ */
+async function searchAuditLogsPaged(
+  auditRepo: AdminAuditLogRepository,
+  logRead: ReturnType<typeof getAdminLogRead>,
+  filters: Parameters<AdminAuditLogRepository['searchAuditLogs']>[0],
+  page: number,
+  limit: number
+) {
+  const logs = await auditRepo.searchAuditLogs(filters, { page, limit, includeTotal: false });
+  return logRead.pagination() ? logs : auditRepo.searchAuditLogs(filters, { page, limit });
+}
+
 function getAdminAdapter(c: AdminContext) {
   return getAdminLogRead(c).adapter;
 }
@@ -123,6 +159,16 @@ function buildAuditActorView(
     };
   }
 
+  // A principal recorded by ID only (a deferred operation): its kind was not kept.
+  if (metadataActorType === 'unrecorded') {
+    const actorId = getMetadataString(metadata, 'admin_actor_id');
+    return {
+      actor_type: 'unrecorded',
+      actor_id: actorId,
+      actor_display_name: actorId || 'Unknown principal',
+    };
+  }
+
   if (metadataActorType === 'system' || log.admin_user_id === 'system') {
     return {
       actor_type: 'system',
@@ -139,18 +185,72 @@ function buildAuditActorView(
 }
 
 /**
+ * Names of the admins behind a page of audit rows, keyed by admin id. Each distinct id is looked up
+ * once, in as few statements as D1's bound-parameter limit allows.
+ */
+export async function loadAdminUserNames(
+  adapter: { query<T>(sql: string, params?: unknown[]): Promise<T[]> },
+  tenantId: string,
+  adminUserIds: readonly (string | null | undefined)[]
+): Promise<Map<string, string | null>> {
+  const ids = [...new Set(adminUserIds.filter((id): id is string => !!id))];
+  const names = new Map<string, string | null>();
+  for (const chunk of chunkForBoundParameters(ids, 1)) {
+    const rows = await adapter.query<{ id: string; name: string | null }>(
+      `SELECT id,name FROM admin_users WHERE tenant_id=? AND id IN (${chunk.map(() => '?').join(',')})`,
+      [tenantId, ...chunk]
+    );
+    for (const row of rows) names.set(row.id, row.name);
+  }
+  return names;
+}
+
+/**
  * GET /api/admin/admin-audit-log
  * List Admin audit log entries with pagination and filtering
  */
-export async function listAdminAuditLogs(c: AdminContext) {
+export async function listAdminAuditLogs(c: AdminContext, reportReadCost = false) {
   try {
+    // The archive columns these filters name are written from the same entry as the row, so the
+    // reader can drop non-matching rows before decrypting them. The SQL filters still apply.
+    const filterValues = (name: string) => {
+      const values = queryValues(c, name);
+      return values.length ? values : undefined;
+    };
+    const queryEquals = (name: string) => {
+      const value = c.req.query(name);
+      return value ? [value] : undefined;
+    };
+    const actionValues = filterValues('action');
+    const resultValues = filterValues('result');
+    const severityValues = filterValues('severity');
+    const tooMany = [actionValues, resultValues, severityValues].some(
+      (values) => (values?.length ?? 0) > MAX_FILTER_VALUES
+    );
+    const badEnum =
+      resultValues?.some((value) => !AUDIT_RESULTS.has(value)) ||
+      severityValues?.some((value) => !AUDIT_SEVERITIES.has(value));
+    const blank = ['action', 'result', 'severity'].some((name) => blankFilter(c, name));
+    if (tooMany || badEnum || blank) {
+      return createErrorResponse(c, AR_ERROR_CODES.ADMIN_INVALID_REQUEST, {
+        extensions: { error_description: 'Invalid action, result or severity filter.' },
+      });
+    }
     const logRead = getAdminLogRead(
       c,
       logPageRequest(
         c,
         getTenantIdFromContext(c),
         Math.min(Number(c.req.query('limit') || 50), 100)
-      )
+      ),
+      archiveEquals({
+        subject_id: queryEquals('admin_user_id'),
+        action: actionValues,
+        resource_id: queryEquals('resource_id'),
+        result: resultValues,
+        severity: severityValues,
+      }),
+      reportReadCost
     );
     const adapter = logRead.adapter;
     const auditRepo = new AdminAuditLogRepository(adapter);
@@ -160,16 +260,12 @@ export async function listAdminAuditLogs(c: AdminContext) {
     const page = parseInt(c.req.query('page') || '1', 10);
     const limit = Math.min(parseInt(c.req.query('limit') || '50', 10), 100);
     const adminUserId = c.req.query('admin_user_id');
-    const action = c.req.query('action');
+    const action = actionValues;
     const resourceType = c.req.query('resource_type');
     const resourceId = c.req.query('resource_id');
-    const result = c.req.query('result') as 'success' | 'failure' | undefined;
-    const severity = c.req.query('severity') as
-      | 'debug'
-      | 'info'
-      | 'warn'
-      | 'error'
-      | 'critical'
+    const result = resultValues as ('success' | 'failure' | 'error')[] | undefined;
+    const severity = severityValues as
+      | ('debug' | 'info' | 'warn' | 'error' | 'critical')[]
       | undefined;
     const startDate = c.req.query('start_date');
     const endDate = c.req.query('end_date');
@@ -187,52 +283,41 @@ export async function listAdminAuditLogs(c: AdminContext) {
     if (endDate) {
       const parsed = Date.parse(endDate);
       if (!isNaN(parsed)) {
-        // Include the entire day
-        endTimestamp = parsed + 24 * 60 * 60 * 1000 - 1;
+        // A date alone includes that whole day; a timestamp is the inclusive end itself.
+        endTimestamp = DATE_ONLY.test(endDate) ? parsed + 24 * 60 * 60 * 1000 - 1 : parsed;
       }
     }
 
-    const logs = await auditRepo.searchAuditLogs(
-      {
-        tenant_id: tenantId,
-        admin_user_id: adminUserId,
-        action,
-        resource_type: resourceType,
-        resource_id: resourceId,
-        result,
-        severity,
-        from_timestamp: startTimestamp,
-        to_timestamp: endTimestamp,
-      },
-      {
-        page,
-        limit,
-      }
-    );
+    const auditFilters = {
+      tenant_id: tenantId,
+      admin_user_id: adminUserId,
+      action,
+      resource_type: resourceType,
+      resource_id: resourceId,
+      result,
+      severity,
+      from_timestamp: startTimestamp,
+      to_timestamp: endTimestamp,
+    };
+    const logs = await searchAuditLogsPaged(auditRepo, logRead, auditFilters, page, limit);
 
     // Enrich with admin user info if available
     const metadataAdapter = requireDedicatedAdminDatabaseAdapter(c.env, 'admin-audit-metadata');
-    const enrichedItems = await Promise.all(
-      logs.items.map(async (log) => {
-        let adminUserName: string | null = null;
-        if (log.admin_user_id) {
-          const user = await metadataAdapter.queryOne<{
-            id: string;
-            name: string | null;
-            email: string;
-          }>('SELECT id,name,email FROM admin_users WHERE tenant_id=? AND id=?', [
-            tenantId,
-            log.admin_user_id,
-          ]);
-          adminUserName = user?.name || null;
-        }
-        return {
-          ...log,
-          admin_user_name: adminUserName,
-          ...buildAuditActorView(log, adminUserName),
-        };
-      })
+    // One lookup per distinct admin (chunked to D1's bound-parameter limit), not one per row: a
+    // page of rows fired as parallel queries overruns the adapter's admission queue.
+    const adminNames = await loadAdminUserNames(
+      metadataAdapter,
+      tenantId,
+      logs.items.map((log) => log.admin_user_id)
     );
+    const enrichedItems = logs.items.map((log) => {
+      const adminUserName = (log.admin_user_id && adminNames.get(log.admin_user_id)) || null;
+      return {
+        ...log,
+        admin_user_name: adminUserName,
+        ...buildAuditActorView(log, adminUserName),
+      };
+    });
 
     const archivePage = logRead.pagination();
     if (archivePage)
@@ -251,11 +336,15 @@ export async function listAdminAuditLogs(c: AdminContext) {
   } catch (error) {
     const incomplete = logQueryErrorResponse(c, error);
     if (incomplete) return incomplete;
+    // The response only says AR900001, so keep the cause where an operator can find it (no row data).
+    getLogger(c as unknown as Context<{ Bindings: Env }>)
+      .module('ADMIN-AUDIT-LOG')
+      .error('List failed', {}, error instanceof Error ? error : new Error(String(error)));
     return createErrorResponse(c, AR_ERROR_CODES.INTERNAL_ERROR);
   }
 }
 
-adminAuditRouter.get('/', listAdminAuditLogs);
+adminAuditRouter.get('/', (c) => listAdminAuditLogs(c, true));
 
 /**
  * GET /api/admin/admin-audit-log/:id
@@ -268,7 +357,7 @@ adminAuditRouter.get('/:id', async (c) => {
     const metadataAdapter = requireDedicatedAdminDatabaseAdapter(c.env, 'admin-audit-metadata');
     const tenantId = getTenantIdFromContext(c);
 
-    const id = c.req.param('id')!;
+    const id = c.req.param('id');
     const logRecord = await auditRepo.getAuditLogWithDetailReference(id);
 
     if (!logRecord) {
@@ -494,25 +583,23 @@ adminAuditRouter.get('/user/:userId', async (c) => {
         c,
         getTenantIdFromContext(c),
         Math.min(Number(c.req.query('limit') || 50), 100)
-      )
+      ),
+      archiveEquals({ subject_id: [c.req.param('userId')] })
     );
     const adapter = logRead.adapter;
     const auditRepo = new AdminAuditLogRepository(adapter);
     const tenantId = getTenantIdFromContext(c);
 
-    const userId = c.req.param('userId')!;
+    const userId = c.req.param('userId');
     const page = parseInt(c.req.query('page') || '1', 10);
     const limit = Math.min(parseInt(c.req.query('limit') || '50', 10), 100);
 
-    const logs = await auditRepo.searchAuditLogs(
-      {
-        tenant_id: tenantId,
-        admin_user_id: userId,
-      },
-      {
-        page,
-        limit,
-      }
+    const logs = await searchAuditLogsPaged(
+      auditRepo,
+      logRead,
+      { tenant_id: tenantId, admin_user_id: userId },
+      page,
+      limit
     );
 
     const archivePage = logRead.pagination();

@@ -3,11 +3,12 @@
 	 * RuntimeScreen with the state the login route keeps for it, so a story can type, tick and
 	 * click. Every callback is also reported through `onAction` (wired to the Actions panel).
 	 */
-	import RuntimeScreen from '$lib/components/RuntimeScreen.svelte';
+	import RuntimeScreen from '#lib/components/RuntimeScreen.svelte';
 	import { untrack } from 'svelte';
 	import {
 		allMethods,
 		consentPolicy as sampleConsentPolicy,
+		consentPolicyWithText as sampleConsentPolicyWithText,
 		destinationFieldConsent,
 		externalProviders as sampleProviders,
 		type SampleScreen
@@ -29,6 +30,8 @@
 		guest?: boolean;
 		guestRetention?: string;
 		withConsent?: boolean;
+		/** The statements drawn with a text of their own (to show the widget's dialog and scroll). */
+		consentWithText?: boolean;
 		withDestinationFields?: boolean;
 		humanVerification?: boolean;
 		humanVerificationVisible?: boolean;
@@ -39,6 +42,8 @@
 		/** Wrap in the page container and card; off when a page shell already provides them. */
 		framed?: boolean;
 		onAction?: (name: string, detail?: unknown) => void;
+		/** The screens a link part can go back to (`back_screens`). */
+		backScreens?: string[];
 	} & Partial<Pick<RuntimeScreenProps, 'consentReady' | 'emailVerificationProtocolEnabled'>>;
 
 	let {
@@ -51,6 +56,7 @@
 		guest = true,
 		guestRetention = '',
 		withConsent = false,
+		consentWithText = false,
 		withDestinationFields = false,
 		humanVerification = false,
 		humanVerificationVisible = false,
@@ -61,6 +67,7 @@
 		framed = true,
 		consentReady = true,
 		emailVerificationProtocolEnabled = false,
+		backScreens = [],
 		onAction
 	}: Props = $props();
 
@@ -96,7 +103,11 @@
 		onGuestLogin={() => onAction?.('guest')}
 		{fieldValues}
 		fieldErrors={errors}
-		consentPolicy={withConsent ? sampleConsentPolicy : null}
+		consentPolicy={withConsent
+			? consentWithText
+				? sampleConsentPolicyWithText
+				: sampleConsentPolicy
+			: null}
 		consentDecisions={decisions}
 		destinationFieldConsent={withDestinationFields ? destinationFieldConsent : null}
 		destinationFieldDecisions={destinationDecisions}
@@ -113,6 +124,10 @@
 		}}
 		onAuthAction={(method, action) => onAction?.('auth', { method, action })}
 		onExternalProviderAction={(id) => onAction?.('provider', id)}
+		{backScreens}
+		onBack={(screenKey) => onAction?.('back', screenKey)}
+		onNext={() => onAction?.('next')}
+		onExit={(handle) => onAction?.('exit', handle)}
 		onConsentDecisionChange={(id, checked) => {
 			decisions[id] = checked;
 			onAction?.('consent', { id, checked });

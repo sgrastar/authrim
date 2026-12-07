@@ -57,7 +57,8 @@ function getLogRead(c: AdminContext, list = false) {
           page: logPageRequest(
             c,
             tenantId,
-            Math.max(1, Math.min(Number(c.req.query('limit') || 50), 100))
+            Math.max(1, Math.min(Number(c.req.query('limit') || 50), 100)),
+            new Set<string>()
           ),
         }
       : logDetailWindow(c)),

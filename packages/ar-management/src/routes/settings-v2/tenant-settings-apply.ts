@@ -16,7 +16,12 @@ import {
   type DatabaseSource,
   type Env,
   type SettingScope,
+  defaultProfileLayerFrom,
+  isDefaultLayerCategory,
+  isDefaultLayerKey,
+  LEGACY_METHOD_SWITCHES,
 } from '@authrim/ar-lib-core';
+import { capabilityRefusal, SETTINGS_CATEGORY_CAPABILITY } from '../../capability-authorization';
 import { runTenantBackupCoveredMutation } from '../../tenant-backup-writer';
 import {
   humanVerificationDocumentRefusal,
@@ -31,7 +36,16 @@ import {
   reconcileRunnerExternalGate,
   setRunnerExternalGate,
 } from '../../external-plugin-gate-sync';
+import {
+  gateStepUpSettingsPatch,
+  patchTouchesStepUpSettings,
+  runStepUpSettingsAfterSave,
+  verifyProfileSwitch,
+  type StepUpSettingsPending,
+} from './step-up-settings';
+import type { ProfileSwitchGuard } from '../../profile-switch-verify';
 import { identityMappingReferenceProblem } from './identity-mapping-reference';
+import { guardTenantSettingsChangeForLite, patchTouchesLiteMode } from './lite-settings-guard';
 import {
   categoryPatchNeedsState,
   categoryValidationKind,
@@ -114,6 +128,11 @@ export interface ApplyTenantSettingsChangeInput {
   dryRun?: boolean;
   /** Keep the values of the change out of the audit records and the log (the bulk apply). */
   auditOmitValues?: boolean;
+  /**
+   * A change that would need a step-up is refused instead (bulk apply: one request cannot carry
+   * a receipt for each of its items, and stopping halfway would leave some applied).
+   */
+  refuseStepUp?: boolean;
   /** Provenance only; the actor and the atomic write stay in the normal settings writer. */
   identityMappingHistory?: {
     via: IdentityMappingLevelHistoryVia;
@@ -126,6 +145,13 @@ export interface ApplyTenantSettingsChangeInput {
    * hear of (and a refusal that gives no `code`) is to be read as `state` with no code.
    */
   onRefusal?: (refusal: ValidationRefusal) => void;
+  /**
+   * The lite Login UI switch recording the mode it published (`login-ui.lite_mode`). Only that
+   * route sets this; every other save refuses the key.
+   */
+  litePolicyRecord?: boolean;
+  /** Internal: the save already runs under the lite compatibility guard. */
+  liteGuarded?: boolean;
 }
 
 /** What a validation that refused a save was about; `code` is a fixed one, safe to give. */
@@ -184,6 +210,43 @@ export async function applyTenantSettingsChange(
     return errorResponse(c, 'forbidden', 'Cannot modify settings for this tenant', 403);
   }
 
+  // The settings of a capability the platform turned off for tenants cannot be changed by a caller
+  // without global platform authority, whatever route brought the change (the tenant PATCH route,
+  // the bulk apply). Same answers as the Admin API gate: 403 capability_disabled, 503 when the
+  // switch cannot be read.
+  const settingsCapability = SETTINGS_CATEGORY_CAPABILITY[category];
+  if (settingsCapability) {
+    const refusal = await capabilityRefusal(c.env, adminAuth, settingsCapability);
+    if (refusal) {
+      input.onRefusal?.({ kind: 'state', code: refusal.body.error });
+      return c.json(refusal.body, refusal.status);
+    }
+  }
+
+  // While the tenant is in lite mode, a change that would give it something the lite Login UI
+  // cannot do is refused, and a change of the actions that require human verification is
+  // published to the lite policy with it (lite-mode-guard.ts). The guard runs after the
+  // permission checks, so a caller that may not save learns nothing from its answer.
+  if (
+    !dryRun &&
+    !input.liteGuarded &&
+    !input.litePolicyRecord &&
+    (category === 'authentication-methods' ||
+      category === 'login-ui' ||
+      category === 'self-service')
+  ) {
+    const bodyPromise = input.readBody();
+    const readBody = () => bodyPromise;
+    return guardTenantSettingsChangeForLite({
+      c,
+      tenantId,
+      category,
+      actor: adminAuth?.userId ?? 'unknown',
+      readBody,
+      save: () => applyTenantSettingsChange({ ...input, readBody, liteGuarded: true }),
+    });
+  }
+
   // A dry run writes nothing, so it is not a mutation the tenant backup has to cover.
   const covered = (run: () => Promise<Response>): Promise<Response> =>
     dryRun ? run() : runTenantBackupCoveredMutation({ env: c.env, tenantId, run });
@@ -205,6 +268,17 @@ export async function applyTenantSettingsChange(
       if (!body.ifMatch) {
         await auditFailure({ category, scope, reason: 'if_match_required' });
         return errorResponse(c, 'bad_request', 'ifMatch is required for PATCH operations', 400);
+      }
+
+      if (category === 'login-ui' && !input.litePolicyRecord && patchTouchesLiteMode(body)) {
+        input.onRefusal?.({ kind: 'value', code: 'lite_mode_dedicated_route' });
+        await auditFailure({ category, scope, reason: 'lite_mode_dedicated_route' });
+        return errorResponse(
+          c,
+          'lite_mode_dedicated_route',
+          'login-ui.lite_mode is changed only through PUT /api/admin/login-ui/lite-mode, which checks the tenant first',
+          400
+        );
       }
 
       if (category === 'login-ui') {
@@ -237,6 +311,66 @@ export async function applyTenantSettingsChange(
             reason: 'tenant_ui_validation_failed',
           });
           return errorResponse(c, 'validation_failed', tenantUiError, 400);
+        }
+      }
+
+      // A Default profile's settings cannot be set or turned off while the platform sets the
+      // tenant's values aside (its Default locked, or tenants not allowed to change its
+      // profiles). Clearing them ("back to the platform's") is always allowed. The switches are
+      // read from the canonical store, not the runtime cache. Reads skip such values anyway
+      // (default-profile-layer.ts): this keeps a save from looking as if it took effect.
+      // A method's older single switch is read and removed only: set, it would decide the
+      // method's uses outside the Default's checks.
+      if (category === 'authentication-methods') {
+        const legacy = [...Object.keys(body.set ?? {}), ...(body.disable ?? [])].filter((key) =>
+          Object.prototype.hasOwnProperty.call(LEGACY_METHOD_SWITCHES, key)
+        );
+        if (legacy.length) {
+          input.onRefusal?.({ kind: 'value', code: 'legacy_setting_read_only' });
+          await auditFailure({
+            category,
+            scope,
+            reason: 'legacy_setting_read_only',
+            metadata: { keys: legacy },
+          });
+          return errorResponse(
+            c,
+            'legacy_setting_read_only',
+            "A method's older single switch can only be cleared; set the switch of each use instead",
+            400,
+            { keys: legacy }
+          );
+        }
+      }
+      if (isDefaultLayerCategory(category)) {
+        const touched = [...Object.keys(body.set ?? {}), ...(body.disable ?? [])].filter((key) =>
+          isDefaultLayerKey(category, key)
+        );
+        if (touched.length) {
+          const profiles = await manager.getAll('profiles', { type: 'platform' });
+          const { tenantSetAside } = defaultProfileLayerFrom(
+            category,
+            { values: {}, sources: {} },
+            profiles
+          );
+          if (tenantSetAside) {
+            input.onRefusal?.({ kind: 'state', code: `default_profile_${tenantSetAside}` });
+            await auditFailure({
+              category,
+              scope,
+              reason: `default_profile_${tenantSetAside}`,
+              metadata: { keys: touched },
+            });
+            return errorResponse(
+              c,
+              'default_profile_not_editable',
+              tenantSetAside === 'locked'
+                ? "The platform has locked its Default; the tenant's own values do not apply"
+                : 'The platform does not let tenants change its profiles',
+              403,
+              { reason: tenantSetAside, keys: touched }
+            );
+          }
         }
       }
 
@@ -476,10 +610,55 @@ export async function applyTenantSettingsChange(
         }
       }
 
+      // Weakening the step-up policy or shortening a retention needs a step-up of its own
+      // (a dry run only decides, so it spends nothing).
+      const switchGuard: ProfileSwitchGuard = { compared: [] };
+      const stepUpPending: StepUpSettingsPending = {};
+      if (!dryRun) {
+        const refused = await gateStepUpSettingsPatch({
+          c,
+          manager,
+          category,
+          scope,
+          targetTenantId: tenantId,
+          body,
+          actor,
+          refuse: input.refuseStepUp === true,
+          guard: switchGuard,
+          pending: stepUpPending,
+        });
+        if (refused) return refused;
+      }
+
       const result = await manager.patch(category, scope, body, actor, {
         parents: settingsParentScopes(category, scope),
         ...(dryRun ? { dryRun: true } : {}),
       });
+
+      // A profile compared for a profile switch changed after the decision: the save is put back.
+      if (
+        !dryRun &&
+        !(await verifyProfileSwitch({
+          env: c.env,
+          manager,
+          category,
+          scope,
+          guard: switchGuard,
+          result,
+          actor,
+        }))
+      ) {
+        return c.json(
+          {
+            error: 'conflict',
+            message:
+              'A runtime profile changed while this request was being decided; repeat the step-up and retry',
+          },
+          409
+        );
+      }
+
+      if (!dryRun) await runStepUpSettingsAfterSave(stepUpPending);
 
       if (
         !dryRun &&
@@ -616,4 +795,67 @@ export async function applyTenantSettingsChange(
       throw error;
     }
   });
+}
+
+/**
+ * The categories whose changes can be saved together (`saveTenantSettingsTogether`): those a
+ * save of has nothing to do before or after it beyond the checks `applyTenantSettingsChange`
+ * runs (no plugin gate, no lite guard, no step-up, no cache to clear).
+ */
+const TOGETHER_CATEGORIES: ReadonlySet<CategoryName> = new Set<CategoryName>(['session', 'oauth']);
+
+/**
+ * Saves changes of several categories of one tenant together: all of them or none. Each change
+ * must have been checked first with `applyTenantSettingsChange({ dryRun: true })` (permissions,
+ * the Default layer, validations); the versions they name are checked again here, so a document
+ * saved by someone else since that check saves nothing (409). Null when saved.
+ */
+export async function saveTenantSettingsTogether(input: {
+  c: TenantSettingsContext;
+  adminAuth: AdminAuthContext | undefined;
+  tenantId: string;
+  changes: ReadonlyArray<{
+    category: CategoryName;
+    body: { ifMatch: string; set: Record<string, unknown>; clear: string[] };
+  }>;
+}): Promise<Response | null> {
+  const { c, tenantId } = input;
+  for (const change of input.changes) {
+    if (!TOGETHER_CATEGORIES.has(change.category) || patchTouchesStepUpSettings(change.body))
+      throw new Error('settings_together_unsupported');
+  }
+  const scope: SettingScope = { type: 'tenant', id: tenantId };
+  const response = await runTenantBackupCoveredMutation({
+    env: c.env,
+    tenantId,
+    run: async () => {
+      const manager = getSettingsManager(c.env, c, true, false);
+      try {
+        await manager.patchMany(
+          scope,
+          input.changes.map((change) => ({
+            category: change.category,
+            request: change.body,
+            options: { parents: settingsParentScopes(change.category, scope) },
+          })),
+          input.adminAuth?.userId ?? 'unknown'
+        );
+        return new Response(null, { status: 204 });
+      } catch (error) {
+        if (!(error instanceof ConflictError)) throw error;
+        for (const change of input.changes)
+          await recordSettingsAuditFailure(c, {
+            category: change.category,
+            scope,
+            reason: 'version_conflict',
+            metadata: { current_version: error.currentVersion },
+          });
+        return c.json(
+          { error: 'conflict', message: error.message, currentVersion: error.currentVersion },
+          409
+        );
+      }
+    },
+  });
+  return response.status === 204 ? null : response;
 }

@@ -23,7 +23,13 @@ import {
   type ResourcePermissionSubjectType,
   hasIdLevelPermission,
   invalidateIdPermissionCache,
+  isValidPermissionId,
+  isValidPermissionName,
+  parseConcretePermission,
   resolveAccountCoreDataContext,
+  subtreeHasSelfWritableDynamicGroup,
+  lockGroupCatalog,
+  type DatabaseAdapter,
 } from '@authrim/ar-lib-core';
 import { resolveSettingsCoreAdapter, resolveSettingsTenantId } from './tenant-resolver';
 
@@ -41,7 +47,7 @@ function rowToPermission(row: ResourcePermissionRow): ResourcePermission {
   return {
     id: row.id,
     tenant_id: row.tenant_id,
-    subject_type: row.subject_type as ResourcePermissionSubjectType,
+    subject_type: row.subject_type,
     subject_id: row.subject_id,
     resource_type: row.resource_type,
     resource_id: row.resource_id,
@@ -55,29 +61,61 @@ function rowToPermission(row: ResourcePermissionRow): ResourcePermission {
   };
 }
 
-function validatePermissionInput(input: ResourcePermissionInput): string[] {
+/** A non-empty string after trimming (a JSON value of another type is not one). */
+function nonEmptyString(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
+function validatePermissionInput(input: unknown): string[] {
+  if (typeof input !== 'object' || input === null || Array.isArray(input)) {
+    return ['the body must be a JSON object'];
+  }
+  const body = input as Record<string, unknown>;
   const errors: string[] = [];
 
-  if (!input.subject_type) {
+  if (body.subject_type === undefined || body.subject_type === null || body.subject_type === '') {
     errors.push('subject_type is required');
-  } else if (!['user', 'role', 'org'].includes(input.subject_type)) {
-    errors.push('subject_type must be "user", "role", or "org"');
+  } else if (
+    typeof body.subject_type !== 'string' ||
+    !['user', 'role', 'group'].includes(body.subject_type)
+  ) {
+    errors.push('subject_type must be "user", "role", or "group"');
   }
 
-  if (!input.subject_id || input.subject_id.trim().length === 0) {
-    errors.push('subject_id is required');
+  if (!nonEmptyString(body.subject_id)) {
+    errors.push('subject_id is required and must be a string');
   }
 
-  if (!input.resource_type || input.resource_type.trim().length === 0) {
-    errors.push('resource_type is required');
+  // The permission grammar (see isValidPermission): the grant is `resource_type:resource_id:action`
+  // for each action, so each part must be one a check can name.
+  if (!nonEmptyString(body.resource_type)) {
+    errors.push('resource_type is required and must be a string');
+  } else if (!isValidPermissionName(body.resource_type)) {
+    errors.push('resource_type must match [a-z][a-z0-9_]*');
   }
 
-  if (!input.resource_id || input.resource_id.trim().length === 0) {
-    errors.push('resource_id is required');
+  if (!nonEmptyString(body.resource_id)) {
+    errors.push('resource_id is required and must be a string');
+  } else if (!isValidPermissionId(body.resource_id)) {
+    errors.push("resource_id must not contain whitespace, control characters or ':'");
   }
 
-  if (!input.actions || !Array.isArray(input.actions) || input.actions.length === 0) {
+  if (!Array.isArray(body.actions) || body.actions.length === 0) {
     errors.push('actions is required and must be a non-empty array');
+  } else if (
+    body.actions.some((action: unknown) => action !== '*' && !isValidPermissionName(action))
+  ) {
+    errors.push("each action must match [a-z][a-z0-9_]* or be '*'");
+  }
+
+  // Absent, or a plain object: any other JSON value (null, false, a string, an array, a number)
+  // is refused rather than stored as a condition nobody can read.
+  if (
+    'condition' in body &&
+    body.condition !== undefined &&
+    (typeof body.condition !== 'object' || body.condition === null || Array.isArray(body.condition))
+  ) {
+    errors.push('condition must be a JSON object when present');
   }
 
   return errors;
@@ -96,7 +134,7 @@ export async function createResourcePermission(c: Context) {
   const body = await c.req.json<ResourcePermissionInput>();
   const tenantId = resolveSettingsTenantId(c);
 
-  // Validate input
+  // Validate input (the body is a JSON value: type-guarded before it is read)
   const errors = validatePermissionInput(body);
   if (errors.length > 0) {
     return c.json(
@@ -133,34 +171,81 @@ export async function createResourcePermission(c: Context) {
       );
     }
 
-    // Insert permission
-    await coreAdapter.execute(
-      `INSERT INTO resource_permissions (
-        id, tenant_id, subject_type, subject_id,
-        resource_type, resource_id, actions_json, condition_json,
-        expires_at, is_active, granted_by, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        id,
-        tenantId,
-        body.subject_type,
-        body.subject_id,
-        body.resource_type,
-        body.resource_id,
-        JSON.stringify(body.actions),
-        body.condition ? JSON.stringify(body.condition) : null,
-        body.expires_at || null,
-        body.is_active !== false ? 1 : 0,
-        null, // granted_by - TODO: get from context
-        now,
-        now,
-      ]
-    );
+    const insert = (db: Pick<DatabaseAdapter, 'execute'>) =>
+      db.execute(
+        `INSERT INTO resource_permissions (
+          id, tenant_id, subject_type, subject_id,
+          resource_type, resource_id, actions_json, condition_json,
+          expires_at, is_active, granted_by, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          id,
+          tenantId,
+          body.subject_type,
+          body.subject_id,
+          body.resource_type,
+          body.resource_id,
+          JSON.stringify(body.actions),
+          body.condition ? JSON.stringify(body.condition) : null,
+          body.expires_at || null,
+          body.is_active !== false ? 1 : 0,
+          null, // granted_by - TODO: get from context
+          now,
+          now,
+        ]
+      );
+
+    if (body.subject_type === 'group') {
+      // A permission granted to a group reaches every member of it and of the groups below it, as
+      // a role granted to the group does: the group must be the tenant's, and no service group
+      // below it may be decided by an attribute users set themselves. The lock, the checks and the
+      // insert are one transaction, so on PostgreSQL the grant serialises with a reparent or a
+      // service-group save (as a group role grant does). On D1 the statements still run one by
+      // one: this narrows the window between the checks and the write, it does not close it.
+      const outcome = await coreAdapter.transaction(async (tx) => {
+        await lockGroupCatalog(tx, tenantId, coreAdapter.getType());
+        const group = await tx.queryOne<{ id: string }>(
+          'SELECT id FROM "groups" WHERE tenant_id = ? AND id = ?',
+          [tenantId, body.subject_id]
+        );
+        if (!group) return 'not_found' as const;
+        if (await subtreeHasSelfWritableDynamicGroup(tx, tenantId, body.subject_id))
+          return 'self_writable' as const;
+        await insert(tx);
+        return 'ok' as const;
+      });
+      if (outcome === 'not_found') {
+        return c.json(
+          {
+            error: 'invalid_request',
+            error_description: 'subject_id is not a group of the tenant',
+          },
+          400
+        );
+      }
+      if (outcome === 'self_writable') {
+        return c.json(
+          {
+            error: 'group_self_writable_attribute',
+            error_description:
+              'A service group below this group is decided by an attribute users can set themselves: it cannot carry permissions',
+          },
+          400
+        );
+      }
+    } else {
+      await insert(coreAdapter);
+    }
 
     // Invalidate cache for subject
     if (c.env.REBAC_CACHE) {
       try {
-        await invalidateIdPermissionCache(c.env.REBAC_CACHE, body.subject_id, tenantId);
+        await invalidateIdPermissionCache(
+          c.env.REBAC_CACHE,
+          body.subject_id,
+          tenantId,
+          body.subject_type ?? 'user'
+        );
       } catch {
         // Ignore cache invalidation errors
       }
@@ -315,7 +400,12 @@ export async function deleteResourcePermission(c: Context) {
     // Invalidate cache for subject
     if (c.env.REBAC_CACHE) {
       try {
-        await invalidateIdPermissionCache(c.env.REBAC_CACHE, existing.subject_id, tenantId);
+        await invalidateIdPermissionCache(
+          c.env.REBAC_CACHE,
+          existing.subject_id,
+          tenantId,
+          existing.subject_type
+        );
       } catch {
         // Ignore cache invalidation errors
       }
@@ -440,6 +530,29 @@ export async function checkResourcePermission(c: Context) {
   }>();
   const tenantId = resolveSettingsTenantId(c);
   const coreAdapter = resolveSettingsCoreAdapter(c);
+
+  // The check a grant answers is `resource_type:resource_id:action`, in the permission grammar.
+  const raw = body as unknown;
+  const fields =
+    typeof raw === 'object' && raw !== null && !Array.isArray(raw)
+      ? (raw as Record<string, unknown>)
+      : {};
+  if (
+    !nonEmptyString(fields.subject_id) ||
+    typeof fields.resource_type !== 'string' ||
+    typeof fields.resource_id !== 'string' ||
+    typeof fields.action !== 'string' ||
+    !parseConcretePermission(`${fields.resource_type}:${fields.resource_id}:${fields.action}`)
+  ) {
+    return c.json(
+      {
+        error: 'invalid_request',
+        error_description:
+          'subject_id, resource_type, resource_id and action are required, in the permission grammar',
+      },
+      400
+    );
+  }
 
   try {
     // Grants are in the tenant metadata database; the subject's roles, in its account database.

@@ -90,7 +90,12 @@ export function topEntryOf(kind: ScopeKind, areaId: string): TopEntry {
  */
 export function resolveNavPath(pathname: string): NavLocation | null {
 	const trimmed = pathname.replace(/\/+$/, '') || '/';
-	const segments = trimmed.split('/').filter(Boolean);
+	// A connection's own page (…/applications/all/<kind>/<id>) is a service flow: it is shown
+	// under the service flow list, not as a stray path that falls back to the overview.
+	const connection = /^\/admin\/applications\/all\/(?:rp|sp|op|idp|federation)\/[^/]+$/.test(
+		trimmed
+	);
+	const segments = (connection ? '/admin/applications/all' : trimmed).split('/').filter(Boolean);
 	if (segments[0] !== 'admin') return null;
 	const kind: ScopeKind = segments[1] === 'platform' ? 'platform' : 'tenant';
 	const rest = segments.slice(kind === 'platform' ? 2 : 1);
@@ -100,9 +105,9 @@ export function resolveNavPath(pathname: string): NavLocation | null {
 		const area = nav.byId.get(OVERVIEW_ID[kind]);
 		return area ? { kind, area, item: null, top: topEntryOf(kind, area.id) } : null;
 	}
-	if (rest.length > 2) return null;
+	if (rest.length > 3) return null;
 
-	const [segment, itemId] = rest;
+	const [segment, itemId, detail] = rest;
 	const area =
 		(kind === 'platform' ? nav.byId.get(`${PLATFORM_PREFIX}${segment}`) : undefined) ??
 		(segment.startsWith(PLATFORM_PREFIX) ? undefined : nav.byId.get(segment));
@@ -114,11 +119,14 @@ export function resolveNavPath(pathname: string): NavLocation | null {
 			: null;
 	}
 	const item = area.children.find((c) => c.id === itemId) ?? null;
-	return item ? { kind, area, item, top: topEntryOf(kind, area.id) } : null;
+	// A record's page under its item (…/branding/<id>) is shown as the item; only for an item that
+	// says it has such pages.
+	if (!item || (detail !== undefined && !item.details)) return null;
+	return { kind, area, item, top: topEntryOf(kind, area.id) };
 }
 
 /** Pages that live outside the navigation (reached from the account menu). */
-const STANDALONE_PATHS: ReadonlySet<string> = new Set(['/admin/me']);
+const STANDALONE_PATHS: ReadonlySet<string> = new Set(['/admin/me', '/admin/me/keyring']);
 
 export function isStandalonePath(pathname: string): boolean {
 	return STANDALONE_PATHS.has(pathname.replace(/\/+$/, '') || '/');

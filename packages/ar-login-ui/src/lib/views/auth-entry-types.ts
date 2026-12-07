@@ -5,8 +5,8 @@
 import type {
 	FlowRuntimeConsentPolicyContent,
 	FlowRuntimeDestinationFieldConsentContent
-} from '$lib/api/flow-runtime';
-import type { RuntimeAuthMethod } from '$lib/authrim/runtime-auth-handles';
+} from '#lib/api/flow-runtime.js';
+import type { RuntimeAuthMethod } from '#lib/authrim/runtime-auth-handles.js';
 
 export type HumanVerificationProvider = 'turnstile' | 'hcaptcha' | 'recaptcha' | 'custom';
 export type HumanVerificationMode = 'managed' | 'checkbox' | 'invisible' | 'score';
@@ -56,7 +56,7 @@ export type RuntimeStepView = {
 
 /** What the runtime screen draws beside the step itself; it changes as the person types. */
 export type RuntimeScreenState = {
-	fieldValues: Record<string, string>;
+	fieldValues: Record<string, string | boolean>;
 	methodAvailability: Partial<Record<RuntimeAuthMethod, boolean>>;
 	methodLoading: Partial<Record<RuntimeAuthMethod, boolean>>;
 	destinationFieldDecisions: Record<string, boolean>;
@@ -65,6 +65,8 @@ export type RuntimeScreenState = {
 	consentReady: boolean;
 	/** The runtime step is being submitted. */
 	loading: boolean;
+	/** The screens a link part on the current screen can go back to (`back_screens`). */
+	backScreens?: readonly string[];
 };
 
 /** The email-verification protocol challenge for the current step, when the tenant uses it. */

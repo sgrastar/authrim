@@ -16,20 +16,27 @@ import {
   createAuthContextFromHono,
   createErrorResponse,
   AR_ERROR_CODES,
-  createAuditLogFromContext,
   getLogger,
   produceNotificationDelivery,
 } from '@authrim/ar-lib-core';
 import { z } from './zod';
 import { ensureSupportedTenantId } from './single-tenant-guard';
 import { getCanonicalTenantBaseUrl } from './request-issuer';
-import { requireTenantResourceAccess } from './admin-tenant-access';
+import { getAdminAuth, requireTenantResourceAccess } from './admin-tenant-access';
+import {
+  mayManageEndUserRole,
+  ROLE_TIER_BELOW_WILDCARD,
+  roleTierCoversWildcards,
+} from './role-delegation';
+import { canManageGroupMembership } from './group-role-management';
+import { refuseWhileCapabilityOff } from './capability-authorization';
 import {
   disableTenantDiscoveryAliasDirectory,
   ensureActiveTenantDiscoveryAliasDirectory,
   prepareTenantDiscoveryAliasDirectory,
   resolveTenantDiscoveryAliasDirectoryInput,
 } from './tenant-alias-directory';
+import { recordAdminOperationAudit } from './admin-operation-audit';
 
 // =============================================================================
 // Constants
@@ -50,7 +57,7 @@ interface TenantInvitationRow {
   invited_email: string | null;
   invited_by: string;
   role_id: string | null;
-  org_id: string | null;
+  group_id: string | null;
   max_uses: number;
   use_count: number;
   expires_at: number;
@@ -65,7 +72,7 @@ interface TenantInvitationRow {
 const CreateInvitationSchema = z.object({
   invited_email: z.email().optional().nullable(),
   role_id: z.string().min(1).max(63).optional().nullable(),
-  org_id: z.string().min(1).max(63).optional().nullable(),
+  group_id: z.string().min(1).max(63).optional().nullable(),
   max_uses: z.number().int().min(-1).max(1000).optional().default(1),
   expires_in_hours: z
     .number()
@@ -92,7 +99,7 @@ function formatInvitation(row: TenantInvitationRow) {
     invited_email: row.invited_email,
     invited_by: row.invited_by,
     role_id: row.role_id,
-    org_id: row.org_id,
+    group_id: row.group_id ?? null,
     max_uses: row.max_uses,
     use_count: row.use_count,
     expires_at: row.expires_at,
@@ -134,7 +141,14 @@ export async function createTenantInvitationHandler(c: Context<{ Bindings: Env }
       return c.json({ error: 'invalid_request', details: z.flattenError(parsed.error) }, 400);
     }
 
-    const { invited_email, role_id, org_id, max_uses, expires_in_hours } = parsed.data;
+    const { invited_email, role_id, group_id, max_uses, expires_in_hours } = parsed.data;
+
+    // An invitation addressed to an e-mail address is mailed: refused, before anything is written,
+    // while admin_sent_email is off. One without an address sends nothing and stays possible.
+    if (invited_email) {
+      const capabilityOff = await refuseWhileCapabilityOff(c, 'admin_sent_email');
+      if (capabilityOff) return capabilityOff;
+    }
 
     // Verify tenant exists
     const adapter = createAuthContextFromHono(c, tenantId).coreAdapter;
@@ -147,22 +161,47 @@ export async function createTenantInvitationHandler(c: Context<{ Bindings: Env }
     }
 
     if (role_id) {
-      const role = await adapter.queryOne<{ id: string }>(
-        'SELECT id FROM roles WHERE id = ? AND tenant_id = ? AND is_assignable = 1',
+      const role = await adapter.queryOne<{
+        id: string;
+        grant_tier: number;
+        permissions_json: string;
+      }>(
+        'SELECT id, grant_tier, permissions_json FROM roles WHERE id = ? AND tenant_id = ? AND is_assignable = 1',
         [role_id, tenantId]
       );
       if (!role) {
         return c.json({ error: 'invalid_request', message: 'role_id is not assignable' }, 400);
       }
+      // A role below the tier its wildcards need is not given by an invitation either (409).
+      if (!roleTierCoversWildcards(role)) {
+        return c.json(
+          {
+            error: ROLE_TIER_BELOW_WILDCARD,
+            error_description: 'The role holds a wildcard its grant_tier does not allow',
+          },
+          409
+        );
+      }
+      // Redeeming the invitation assigns the role, so the inviter needs the same standing as when
+      // assigning it to a user: the role's grant tier within their ceiling, and only roles below
+      // their own level.
+      if (!mayManageEndUserRole(getAdminAuth(c) ?? null, role)) {
+        return createErrorResponse(c, AR_ERROR_CODES.ADMIN_INSUFFICIENT_PERMISSIONS);
+      }
     }
 
-    if (org_id) {
-      const organization = await adapter.queryOne<{ id: string }>(
-        'SELECT id FROM organizations WHERE id = ? AND tenant_id = ? AND is_active = 1',
-        [org_id, tenantId]
+    if (group_id) {
+      const group = await adapter.queryOne<{ id: string }>(
+        `SELECT id FROM "groups" WHERE id = ? AND tenant_id = ? AND lifecycle_state = 'active'`,
+        [group_id, tenantId]
       );
-      if (!organization) {
-        return c.json({ error: 'invalid_request', message: 'org_id is not active' }, 400);
+      if (!group) {
+        return c.json({ error: 'invalid_request', message: 'group_id is not active' }, 400);
+      }
+      // Redeeming the invitation adds the new account to the group, and so grants the roles the
+      // group and its ancestors carry: the inviter needs the standing to add a member to it.
+      if (!(await canManageGroupMembership(adapter, tenantId, getAdminAuth(c) ?? null, group_id))) {
+        return createErrorResponse(c, AR_ERROR_CODES.ADMIN_INSUFFICIENT_PERMISSIONS);
       }
     }
 
@@ -181,7 +220,7 @@ export async function createTenantInvitationHandler(c: Context<{ Bindings: Env }
     await prepareTenantDiscoveryAliasDirectory(c.env, discoveryAlias);
     await adapter.execute(
       `INSERT INTO tenant_invitations
-        (id, token, tenant_id, invited_email, invited_by, role_id, org_id, max_uses, use_count, expires_at, created_at, updated_at)
+        (id, token, tenant_id, invited_email, invited_by, role_id, group_id, max_uses, use_count, expires_at, created_at, updated_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
       [
         invitationId,
@@ -190,7 +229,7 @@ export async function createTenantInvitationHandler(c: Context<{ Bindings: Env }
         invited_email ?? null,
         adminId,
         role_id ?? null,
-        org_id ?? null,
+        group_id ?? null,
         max_uses,
         expiresAt,
         now,
@@ -246,13 +285,18 @@ export async function createTenantInvitationHandler(c: Context<{ Bindings: Env }
       }
     }
 
-    await createAuditLogFromContext(
-      c,
-      'tenant_invitation.create',
-      'tenant_invitation',
-      invitationId,
-      { tenant_id: tenantId, invited_email, role_id, org_id, email_sent: emailSent }
-    );
+    await recordAdminOperationAudit(c, {
+      action: 'tenant_invitation.create',
+      resourceType: 'tenant_invitation',
+      resourceId: invitationId,
+      metadata: {
+        tenant_id: tenantId,
+        invited_email,
+        role_id,
+        group_id,
+        email_sent: emailSent,
+      },
+    });
 
     return c.json(
       {
@@ -260,6 +304,7 @@ export async function createTenantInvitationHandler(c: Context<{ Bindings: Env }
         invite_url: inviteUrl,
         token,
         expires_at: expiresAt,
+        group_id: group_id ?? null,
         email_sent: emailSent,
       },
       201
@@ -368,8 +413,13 @@ export async function cancelTenantInvitationHandler(c: Context<{ Bindings: Env }
       tenantId,
     ]);
 
-    await createAuditLogFromContext(c, 'tenant_invitation.cancel', 'tenant_invitation', invId, {
-      tenant_id: tenantId,
+    await recordAdminOperationAudit(c, {
+      action: 'tenant_invitation.cancel',
+      resourceType: 'tenant_invitation',
+      resourceId: invId,
+      metadata: {
+        tenant_id: tenantId,
+      },
     });
 
     return c.json({ success: true });

@@ -27,6 +27,9 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@authrim/ar-lib-core')>();
   return {
     ...actual,
+    // The grant's request and approvers are read from the Admin DB, which is mocked here; the
+    // check itself is covered in admin-approvals-resource-binding.test.ts.
+    isElevationGrantBindingIntact: vi.fn(async () => true),
     adminAuthMiddleware: vi.fn(
       (options?: { requirePermissions?: string[] }) =>
         async (c: any, next: () => Promise<void>) => {
@@ -310,5 +313,160 @@ describe('adminAuditRouter detail permission', () => {
       machine_client_auth_method: 'private_key_jwt',
     });
     expect(mockUserRepo.getAdminUser).not.toHaveBeenCalledWith('amp_mcp_admin');
+  });
+
+  it('keeps a principal recorded by ID only apart from admin users', async () => {
+    mockAuditRepo.searchAuditLogs.mockResolvedValue({
+      items: [
+        {
+          id: 'audit-deferred-1',
+          tenant_id: 'tenant-a',
+          admin_user_id: null,
+          admin_email: null,
+          action: 'tenant.cloned',
+          resource_type: 'tenant',
+          resource_id: 'tenant-a',
+          result: 'success',
+          severity: 'info',
+          error_code: null,
+          error_message: null,
+          ip_address: 'internal',
+          user_agent: 'internal',
+          request_id: null,
+          session_id: null,
+          before: null,
+          after: null,
+          // As recordAdminOperationAuditFromEnv writes a deferred operation.
+          metadata: {
+            admin_actor_type: 'unrecorded',
+            admin_actor_id: 'amp_clone_bot',
+            admin_auth_method: 'deferred',
+          },
+          has_detail: false,
+          detail_artifact_id: null,
+          created_at: 1714550400000,
+        },
+      ],
+      total: 1,
+      page: 1,
+      limit: 50,
+      totalPages: 1,
+    });
+
+    const res = await createApp().request(
+      '/api/admin/admin-audit-log',
+      { method: 'GET', headers: { 'X-Admin-Permissions': 'admin:admin_audit:read' } },
+      mockEnv
+    );
+
+    expect(res.status).toBe(200);
+    const body = await res.json<{ items: Array<Record<string, unknown>> }>();
+    expect(body.items[0]).toMatchObject({
+      actor_type: 'unrecorded',
+      actor_id: 'amp_clone_bot',
+      actor_display_name: 'amp_clone_bot',
+    });
+    expect(mockUserRepo.getAdminUser).not.toHaveBeenCalledWith('amp_clone_bot');
+  });
+
+  it('reads end_date as the whole day for a date and as the instant for a timestamp', async () => {
+    mockAuditRepo.searchAuditLogs.mockResolvedValue({
+      items: [],
+      total: 0,
+      page: 1,
+      limit: 50,
+      totalPages: 0,
+    });
+    const app = createApp();
+    const list = (query: string) =>
+      app.request(
+        `/api/admin/admin-audit-log?${query}`,
+        { method: 'GET', headers: { 'X-Admin-Permissions': 'admin:admin_audit:read' } },
+        mockEnv
+      );
+
+    expect((await list('start_date=2026-11-01&end_date=2026-11-07')).status).toBe(200);
+    expect(mockAuditRepo.searchAuditLogs.mock.calls.at(-1)?.[0]).toMatchObject({
+      from_timestamp: Date.parse('2026-11-01'),
+      to_timestamp: Date.parse('2026-11-08') - 1,
+    });
+
+    expect(
+      (await list('start_date=2026-11-07T09%3A00%3A00.000Z&end_date=2026-11-07T10%3A30%3A00.000Z'))
+        .status
+    ).toBe(200);
+    expect(mockAuditRepo.searchAuditLogs.mock.calls.at(-1)?.[0]).toMatchObject({
+      from_timestamp: Date.parse('2026-11-07T09:00:00.000Z'),
+      to_timestamp: Date.parse('2026-11-07T10:30:00.000Z'),
+    });
+  });
+
+  it('takes several values for action, result and severity, and refuses a bad one', async () => {
+    mockAuditRepo.searchAuditLogs.mockResolvedValue({
+      items: [],
+      total: 0,
+      page: 1,
+      limit: 50,
+      totalPages: 0,
+    });
+    const list = (query: string) =>
+      createApp().request(
+        `/api/admin/admin-audit-log?${query}`,
+        { method: 'GET', headers: { 'X-Admin-Permissions': 'admin:admin_audit:read' } },
+        mockEnv
+      );
+    expect((await list('action=a.x&action=b.y&result=success,failure&severity=warn')).status).toBe(
+      200
+    );
+    expect(mockAuditRepo.searchAuditLogs.mock.calls.at(-1)?.[0]).toMatchObject({
+      action: ['a.x', 'b.y'],
+      result: ['success', 'failure'],
+      severity: ['warn'],
+    });
+    expect((await list('result=success,maybe')).status).toBe(400);
+  });
+
+  it('skips the count first and asks again with a total only for a view that is not cursor-paged', async () => {
+    mockAuditRepo.searchAuditLogs.mockResolvedValue({
+      items: [],
+      total: 0,
+      page: 1,
+      limit: 50,
+      totalPages: 0,
+    });
+    const response = await createApp().request(
+      '/api/admin/admin-audit-log',
+      { method: 'GET', headers: { 'X-Admin-Permissions': 'admin:admin_audit:read' } },
+      mockEnv
+    );
+    expect(response.status).toBe(200);
+    // The mocked adapter is not an archive view, so no cursor page exists and a total is needed.
+    expect(
+      (mockAuditRepo.searchAuditLogs.mock.calls as unknown[][]).map(
+        (call) => (call[1] as { includeTotal?: boolean } | undefined)?.includeTotal
+      )
+    ).toEqual([false, undefined]);
+  });
+
+  it('skips the count for the per-admin listing too', async () => {
+    mockAuditRepo.searchAuditLogs.mockResolvedValue({
+      items: [],
+      total: 0,
+      page: 1,
+      limit: 50,
+      totalPages: 0,
+    });
+    mockAuditRepo.searchAuditLogs.mockClear();
+    const response = await createApp().request(
+      '/api/admin/admin-audit-log/user/admin-1',
+      { method: 'GET', headers: { 'X-Admin-Permissions': 'admin:admin_audit:read' } },
+      mockEnv
+    );
+    expect(response.status).toBe(200);
+    expect(
+      (mockAuditRepo.searchAuditLogs.mock.calls as unknown[][]).map(
+        (call) => (call[1] as { includeTotal?: boolean } | undefined)?.includeTotal
+      )
+    ).toEqual([false, undefined]);
   });
 });

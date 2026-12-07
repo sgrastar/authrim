@@ -1,4 +1,5 @@
 import { samlDrAll } from '@authrim/ar-lib-core/services/tenant-portability/saml-dr-writer';
+import { ensureTenantLoginUiClient, resolveLoginUiClientId } from './tenant-login-ui-client';
 import type { Context } from 'hono';
 import { z } from './zod';
 import type { ControlTenantDefaultRouteAllocation, Env } from '@authrim/ar-lib-core';
@@ -8,8 +9,6 @@ import {
   CATEGORY_SCOPE_CONFIG,
   AR_ERROR_CODES,
   buildContractKey,
-  createAuditLog,
-  createAuditLogFromContext,
   createAuthContextFromHono,
   createErrorResponse,
   getLogger,
@@ -21,6 +20,7 @@ import {
   type DatabaseAdapter,
 } from '@authrim/ar-lib-core';
 import { requirePlatformTenantManagementAuthority } from './admin-tenant-access';
+import { requireAdminStepUp } from './admin-step-up-gate';
 import {
   createSingleTenantMutationError,
   ensureSupportedTenantId,
@@ -31,6 +31,10 @@ import {
   ensureActiveTenantDiscoveryAliasDirectory,
   resolveTenantDiscoveryAliasDirectoryInput,
 } from './tenant-alias-directory';
+import {
+  recordAdminOperationAudit,
+  recordAdminOperationAuditFromEnv,
+} from './admin-operation-audit';
 
 const TENANT_ID_REGEX = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/;
 // Keep synchronous clone work below the lowest Workers/D1 invocation budgets. Larger copies must
@@ -47,6 +51,7 @@ const CloneOptionsSchema = z
     settings: z.boolean().default(true),
     secret_settings: z.boolean().default(false),
     clients: z.boolean().default(false),
+    saml_providers: z.boolean().default(false),
     client_credentials: z.boolean().default(false),
     roles: z.boolean().default(true),
     admin_access: z.boolean().default(false),
@@ -84,6 +89,7 @@ const TenantCloneRequestSchema = z
     copy: CloneOptionsSchema.optional(),
     // Legacy flags remain accepted for existing API callers.
     include_clients: z.boolean().optional(),
+    include_saml_providers: z.boolean().optional(),
     include_roles: z.boolean().optional(),
     include_webhooks: z.boolean().optional(),
   })
@@ -131,7 +137,7 @@ export const OAUTH_CLIENT_CLONE_COLUMNS = [
   'allow_claims_without_scope',
   'claims_parameter_policy',
   'identity_mapping',
-  'attribute_release_consent',
+  'information_release_consent',
   'asc_enabled',
   'asc_protected_request_required',
   'asc_sao_enabled',
@@ -186,6 +192,10 @@ export const OAUTH_CLIENT_CLONE_COLUMNS = [
  * lifecycle. It must never be materialized as an ordinary OAuth client in another tenant.
  */
 export const OAUTH_CLIENT_NON_CLONE_COLUMNS: ReadonlySet<string> = new Set([
+  // Destination trust is activated separately; ordinary clones are drafts.
+  'enabled',
+  // Related domains must be explicitly opted in again for the destination RP.
+  'webauthn_related_origins',
   'agent_access_registration_mode',
   'agent_access_expires_at',
   'agent_access_last_used_at',
@@ -480,7 +490,12 @@ export function sanitizeCopiedSettingsValue(
       behavior === 'custom_url' &&
       typeof redirectUrl === 'string' &&
       /^https:\/\//i.test(redirectUrl.trim());
-    if (sourceBoundCustomRedirect || (behavior === 'app_login' && !context.includeClients)) {
+    // Copied SAML connections are disabled drafts: sign-in must still return to the account page.
+    if (
+      sourceBoundCustomRedirect ||
+      (behavior === 'app_login' && !context.includeClients) ||
+      behavior === 'saml_login'
+    ) {
       record['login-entry.post_login_behavior'] = 'account';
       record['login-entry.post_login_redirect_url'] = '/';
     }
@@ -489,6 +504,8 @@ export function sanitizeCopiedSettingsValue(
       record['login-entry.app_login_redirect_uri'] = '';
       record['login-entry.app_login_final_return_to'] = '';
     }
+    record['login-entry.saml_login_sp_entity_id'] = '';
+    record['login-entry.saml_login_relay_state'] = '';
   }
 
   if (category === 'diagnostic-logging' && !context.includeClients) {
@@ -503,6 +520,7 @@ function normalizeOptions(input: z.infer<typeof TenantCloneRequestSchema>): Clon
   return {
     ...parsed,
     clients: input.include_clients ?? parsed.clients,
+    saml_providers: input.include_saml_providers ?? parsed.saml_providers,
     roles: input.include_roles ?? parsed.roles,
     webhooks: input.include_webhooks ?? parsed.webhooks,
   };
@@ -529,8 +547,6 @@ async function estimateSelectedDatabaseQueries(
        (SELECT MAX(updated_at) FROM web_origin_registry WHERE tenant_id = ?) AS web_origins_updated,
        (SELECT COUNT(*) FROM client_trust_policies WHERE tenant_id = ?) AS trust_policies,
        (SELECT MAX(updated_at) FROM client_trust_policies WHERE tenant_id = ?) AS trust_updated,
-       (SELECT COUNT(*) FROM client_consent_overrides WHERE tenant_id = ?) AS consent_overrides,
-       (SELECT MAX(updated_at) FROM client_consent_overrides WHERE tenant_id = ?) AS consent_updated,
        (SELECT COUNT(*) FROM flow_assignments
          WHERE tenant_id = ? AND target_type = 'oidc_client') AS flow_assignments,
        (SELECT MAX(updated_at) FROM flow_assignments
@@ -540,7 +556,11 @@ async function estimateSelectedDatabaseQueries(
        (SELECT COUNT(*) FROM role_assignment_rules WHERE tenant_id = ?) AS role_rules,
        (SELECT MAX(updated_at) FROM role_assignment_rules WHERE tenant_id = ?) AS rules_updated,
        (SELECT COUNT(*) FROM webhook_configs WHERE tenant_id = ?) AS webhooks,
-       (SELECT MAX(updated_at) FROM webhook_configs WHERE tenant_id = ?) AS webhooks_updated`,
+       (SELECT MAX(updated_at) FROM webhook_configs WHERE tenant_id = ?) AS webhooks_updated,
+       (SELECT COUNT(*) FROM identity_providers
+         WHERE tenant_id = ? AND provider_type IN ('saml_sp', 'saml_idp')) AS saml_providers,
+       (SELECT MAX(updated_at) FROM identity_providers
+         WHERE tenant_id = ? AND provider_type IN ('saml_sp', 'saml_idp')) AS saml_providers_updated`,
     Array.from({ length: 16 }, () => tenantId)
   );
   const count = (field: string) => Number(counts?.[field] ?? 0);
@@ -555,10 +575,16 @@ async function estimateSelectedDatabaseQueries(
       web_origins_updated: counts?.web_origins_updated ?? null,
       trust_policies: count('trust_policies'),
       trust_updated: counts?.trust_updated ?? null,
-      consent_overrides: count('consent_overrides'),
-      consent_updated: counts?.consent_updated ?? null,
       flow_assignments: count('flow_assignments'),
       flows_updated: counts?.flows_updated ?? null,
+    });
+  }
+  if (options.saml_providers) {
+    // List the source and destination, then insert each non-conflicting provider once.
+    total += count('saml_providers') + 2;
+    Object.assign(sourceState, {
+      saml_providers: count('saml_providers'),
+      saml_providers_updated: counts?.saml_providers_updated ?? null,
     });
   }
   // Custom roles and admin roles require a second pass to restore inheritance.
@@ -592,11 +618,79 @@ async function estimateSelectedDatabaseQueries(
       [tenantId, tenantId, tenantId, Date.now(), tenantId, Date.now()]
     );
     total += Number(adminCounts?.roles ?? 0) * 2 + Number(adminCounts?.assignments ?? 0);
+    // What the copied assignments grant, not only how many there are: an assignment whose expiry
+    // or scope changed (which leaves created_at alone) changes this, and so the clone's step-up
+    // receipt and the provisioning's source check.
+    const assignmentRows = await admin.query<Record<string, unknown>>(
+      `SELECT id, admin_user_id, admin_role_id, scope_type, scope_id, expires_at
+         FROM admin_role_assignments
+        WHERE tenant_id = ? AND (expires_at IS NULL OR expires_at > ?)
+        ORDER BY id`,
+      [tenantId, Date.now()]
+    );
+    const assignmentsDigest = Array.from(
+      new Uint8Array(
+        await crypto.subtle.digest(
+          'SHA-256',
+          new TextEncoder().encode(
+            JSON.stringify(
+              assignmentRows.map((row) => [
+                row.id,
+                row.admin_user_id,
+                row.admin_role_id,
+                row.scope_type,
+                row.scope_id ?? null,
+                row.expires_at ?? null,
+              ])
+            )
+          )
+        )
+      ),
+      (byte) => byte.toString(16).padStart(2, '0')
+    ).join('');
+    total += 1;
+    // The admin groups and the roles they give are copied too (not their members): what they
+    // give is part of what the receipt and the source check cover.
+    const groupRows = await admin.query<Record<string, unknown>>(
+      `SELECT grp.group_key, grp.display_name, grp.description, g.admin_role_id, g.expires_at
+         FROM admin_groups grp
+         LEFT JOIN admin_group_role_grants g
+           ON g.admin_group_id = grp.id AND g.tenant_id = grp.tenant_id
+          AND (g.expires_at IS NULL OR g.expires_at > ?)
+        WHERE grp.tenant_id = ?
+        ORDER BY grp.group_key, g.admin_role_id`,
+      [Date.now(), tenantId]
+    );
+    const groupsDigest = Array.from(
+      new Uint8Array(
+        await crypto.subtle.digest(
+          'SHA-256',
+          new TextEncoder().encode(
+            JSON.stringify(
+              groupRows.map((row) => [
+                row.group_key,
+                row.display_name,
+                row.description ?? null,
+                row.admin_role_id ?? null,
+                row.expires_at ?? null,
+              ])
+            )
+          )
+        )
+      ),
+      (byte) => byte.toString(16).padStart(2, '0')
+    ).join('');
+    // One INSERT per group and one per grant the copy makes, and the reads that list them.
+    const groupCount = new Set(groupRows.map((row) => row.group_key)).size;
+    const grantCount = groupRows.filter((row) => row.admin_role_id != null).length;
+    total += 3 + groupCount + grantCount;
     Object.assign(sourceState, {
+      admin_groups_digest: groupsDigest,
       admin_roles: Number(adminCounts?.roles ?? 0),
       admin_roles_updated: adminCounts?.roles_updated ?? null,
       admin_assignments: Number(adminCounts?.assignments ?? 0),
       admin_assignments_updated: adminCounts?.assignments_updated ?? null,
+      admin_assignments_digest: assignmentsDigest,
     });
   }
   // Provisioning, source reads, activation, and the two-phase audit trail consume a fixed budget.
@@ -918,17 +1012,14 @@ function containsUncopiedScopeReference(serialized: string): boolean {
   const visit = (node: unknown, key = ''): boolean => {
     const normalizedKey = key.toLowerCase().replaceAll('_', '');
     const hasValue = node !== null && node !== undefined && node !== '';
-    if (
-      hasValue &&
-      ['orgid', 'organizationid', 'resourceid', 'scopetarget', 'tenantid'].includes(normalizedKey)
-    ) {
+    if (hasValue && ['groupid', 'resourceid', 'scopetarget', 'tenantid'].includes(normalizedKey)) {
       return true;
     }
     if (normalizedKey === 'scopetype' && node !== 'global') return true;
     if (Array.isArray(node)) return node.some((child) => visit(child, key));
     if (!node || typeof node !== 'object') return false;
     const record = node as Record<string, unknown>;
-    if (typeof record.type === 'string' && record.type.toLowerCase() === 'join_org') return true;
+    if (typeof record.type === 'string' && record.type.toLowerCase() === 'join_group') return true;
     return Object.entries(record).some(([childKey, child]) => visit(child, childKey));
   };
   return visit(JSON.parse(serialized) as unknown);
@@ -975,29 +1066,151 @@ function sanitizeContractKeyMaterial(node: unknown): unknown {
   );
 }
 
+/** Preserve portable peer configuration, never the source tenant's approval or signing keys. */
+export function sanitizeSAMLProviderCloneConfig(serialized: string): Record<string, unknown> {
+  const config = parseSettingsRecord(serialized);
+  if (!config) throw new Error('tenant_clone_saml_config_invalid');
+  for (const field of [
+    'trustApproval',
+    'signingKeyPolicy',
+    'aggregateImport',
+    'certificateValidation',
+    'metadataLastFetched',
+    'metadataHash',
+    'metadataCriticalFields',
+    'metadataRefreshStatus',
+    'updatedAt',
+  ])
+    delete config[field];
+  const policy = config.metadataRefreshPolicy;
+  delete config.metadataRefreshPolicy;
+  if (policy && typeof policy === 'object' && !Array.isArray(policy)) {
+    // Only polling choices are portable. Source validity, suspension and verification are not.
+    config.metadataRefreshPolicy = Object.fromEntries(
+      Object.entries(policy).filter(([field]) => field === 'mode' || field === 'intervalSeconds')
+    );
+  }
+  const mapping = config.identityMapping;
+  if (mapping && typeof mapping === 'object' && !Array.isArray(mapping)) {
+    // Mapping Sets and their profiles/versions are not a tenant-clone category. Keep attribute
+    // rules, but require the destination admin to select a destination-owned Mapping Set.
+    const sourceReferences = new Set([
+      'fieldMappingSetId',
+      'fieldMappingVersionId',
+      'sourceProfileId',
+      'destinationProfileId',
+    ]);
+    config.identityMapping = Object.fromEntries(
+      Object.entries(mapping).filter(([field]) => !sourceReferences.has(field))
+    );
+  } else {
+    delete config.identityMapping;
+  }
+  // This is new provenance, not a copy of source approval. Drafts never shadow federation entries.
+  config.trustApproval = { state: 'draft' };
+  return config;
+}
+
+async function cloneSAMLProviders(
+  source: DatabaseAdapter,
+  target: DatabaseAdapter,
+  sourceTenantId: string,
+  targetTenantId: string,
+  now: number,
+  createdIds: string[]
+): Promise<{ copied: number; skipped: number; warnings: string[] }> {
+  const providers = await source.query<{
+    id: string;
+    name: string;
+    provider_type: string;
+    config_json: string;
+  }>(
+    `SELECT id, name, provider_type, config_json FROM identity_providers
+      WHERE tenant_id = ? AND provider_type IN ('saml_sp', 'saml_idp') ORDER BY id`,
+    [sourceTenantId]
+  );
+  const existing = await target.query<{ id: string; provider_type: string; config_json: string }>(
+    `SELECT id, provider_type, config_json FROM identity_providers
+      WHERE tenant_id = ? AND provider_type IN ('saml_sp', 'saml_idp')`,
+    [targetTenantId]
+  );
+  // Match provider registration uniqueness: one entity ID can identify both an SP and an IdP.
+  const entityKeys = new Set(
+    existing.flatMap((row) => {
+      const entityId = parseSettingsRecord(row.config_json)?.entityId;
+      return typeof entityId === 'string' && entityId
+        ? [JSON.stringify([row.provider_type, entityId])]
+        : [];
+    })
+  );
+  const ids = new Set(existing.map((row) => row.id));
+  const result: { copied: number; skipped: number; warnings: string[] } = {
+    copied: 0,
+    skipped: 0,
+    warnings: [],
+  };
+  for (const provider of providers) {
+    const config = sanitizeSAMLProviderCloneConfig(provider.config_json);
+    const entityId = typeof config.entityId === 'string' ? config.entityId : '';
+    const entityKey = JSON.stringify([provider.provider_type, entityId]);
+    // Stable IDs also make retrying an interrupted copy idempotent for empty drafts.
+    const id = `saml-clone-${await sha256Hex(JSON.stringify([sourceTenantId, targetTenantId, provider.id]))}`;
+    if (ids.has(id) || (entityId && entityKeys.has(entityKey))) {
+      result.skipped += 1;
+      result.warnings.push(
+        `SAML provider ${provider.name} (${entityId || provider.id}) was skipped because the destination already contains the same provider type and entity ID, or clone ID.`
+      );
+      continue;
+    }
+    await target.execute(
+      `INSERT INTO identity_providers
+        (id, tenant_id, name, provider_type, config_json, enabled, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, 0, ?, ?)`,
+      [id, targetTenantId, provider.name, provider.provider_type, JSON.stringify(config), now, now]
+    );
+    createdIds.push(id);
+    ids.add(id);
+    if (entityId) entityKeys.add(entityKey);
+    result.copied += 1;
+  }
+  return result;
+}
+
 async function cloneClients(
   source: DatabaseAdapter,
   target: DatabaseAdapter,
   sourceTenantId: string,
   targetTenantId: string,
   includeCredentials: boolean,
-  now: number
+  now: number,
+  loginUiClientId: string
 ): Promise<{ clients: number; clientIds: Set<string>; webOrigins: number; trustPolicies: number }> {
   const selectedColumns = OAUTH_CLIENT_CLONE_COLUMNS.map((column) =>
     !includeCredentials && CLIENT_CREDENTIAL_COLUMNS.has(column) ? `NULL AS ${column}` : column
   );
-  const clients = await source.query<Record<string, unknown>>(
-    `SELECT ${selectedColumns.join(', ')} FROM oauth_clients
+  // The source's Login UI client is never copied: it carries the source's redirect URIs and web
+  // origin. The target gets its own once the copy is done (ensureTenantLoginUiClient).
+  const clients = (
+    await source.query<Record<string, unknown>>(
+      `SELECT ${selectedColumns.join(', ')} FROM oauth_clients
       WHERE tenant_id = ? AND agent_access_registration_mode IS NULL`,
-    [sourceTenantId]
-  );
+      [sourceTenantId]
+    )
+  ).filter((client) => String(client.client_id) !== loginUiClientId);
   const clientIds = new Set(clients.map((client) => String(client.client_id)));
-  const columns = ['tenant_id', ...OAUTH_CLIENT_CLONE_COLUMNS, 'created_at', 'updated_at'];
+  const columns = [
+    'enabled',
+    'tenant_id',
+    ...OAUTH_CLIENT_CLONE_COLUMNS,
+    'created_at',
+    'updated_at',
+  ];
   const placeholders = columns.map(() => '?').join(', ');
   for (const client of clients) {
     await target.execute(
       `INSERT INTO oauth_clients (${columns.join(', ')}) VALUES (${placeholders})`,
       [
+        0,
         targetTenantId,
         ...OAUTH_CLIENT_CLONE_COLUMNS.map((column) => {
           if (!includeCredentials && CLIENT_CREDENTIAL_COLUMNS.has(column)) return null;
@@ -1159,8 +1372,8 @@ async function cloneRoles(
 }> {
   const ruleNow = Math.floor(now / 1000);
   const roles = await source.query<Record<string, unknown>>(
-    `SELECT id, name, description, permissions_json, role_type, hierarchy_level,
-            is_assignable, parent_role_id, display_name
+    `SELECT id, name, description, permissions_json, role_type, grant_tier,
+            is_assignable, display_name
        FROM roles WHERE tenant_id = ? AND is_system = 0`,
     [sourceTenantId]
   );
@@ -1185,9 +1398,9 @@ async function cloneRoles(
   for (const role of roles) {
     await target.execute(
       `INSERT INTO roles (
-         id, tenant_id, name, description, permissions_json, role_type, hierarchy_level,
-         is_assignable, parent_role_id, display_name, is_system, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+         id, tenant_id, name, description, permissions_json, role_type, grant_tier,
+         is_assignable, display_name, is_system, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
       [
         idMap.get(String(role.id)),
         targetTenantId,
@@ -1195,9 +1408,8 @@ async function cloneRoles(
         role.description,
         role.permissions_json,
         role.role_type,
-        role.hierarchy_level ?? 0,
+        role.grant_tier ?? 1,
         role.is_assignable ?? 1,
-        null,
         role.display_name,
         now,
         now,
@@ -1205,18 +1417,6 @@ async function cloneRoles(
     );
   }
   let unresolvedRoleReferences = 0;
-  for (const role of roles) {
-    const sourceParentRoleId = nonEmptyString(role.parent_role_id);
-    const parentRoleId = sourceParentRoleId ? (idMap.get(sourceParentRoleId) ?? null) : null;
-    if (sourceParentRoleId && !parentRoleId) unresolvedRoleReferences += 1;
-    if (parentRoleId) {
-      await target.execute('UPDATE roles SET parent_role_id = ? WHERE tenant_id = ? AND id = ?', [
-        parentRoleId,
-        targetTenantId,
-        idMap.get(String(role.id)),
-      ]);
-    }
-  }
 
   const rules = await source.query<Record<string, unknown>>(
     `SELECT name, description, role_id, scope_type, scope_target, conditions_json, actions_json,
@@ -1292,6 +1492,8 @@ async function cloneAdminAccess(
   assignments: number;
   skippedAssignments: number;
   unresolvedInheritance: number;
+  groups: number;
+  groupGrants: number;
 }> {
   const roles = await adapter.query<Record<string, unknown>>(
     `SELECT id, name, display_name, description, permissions_json, hierarchy_level, role_type,
@@ -1382,11 +1584,71 @@ async function cloneAdminAccess(
     );
     copied += 1;
   }
+  // Admin groups with the roles they give; their members are the source tenant's administrators
+  // and stay behind (a group holds its own tenant's administrators only).
+  const groups = await adapter.query<Record<string, unknown>>(
+    `SELECT id, group_key, display_name, description FROM admin_groups WHERE tenant_id = ?`,
+    [sourceTenantId]
+  );
+  const groupIdMap = new Map(groups.map((group) => [String(group.id), crypto.randomUUID()]));
+  for (const group of groups) {
+    await adapter.execute(
+      `INSERT INTO admin_groups
+         (id, tenant_id, group_key, display_name, description, revision, created_by, created_at,
+          updated_at)
+       VALUES (?, ?, ?, ?, ?, 1, NULL, ?, ?)`,
+      [
+        groupIdMap.get(String(group.id)),
+        targetTenantId,
+        group.group_key,
+        group.display_name,
+        group.description ?? null,
+        now,
+        now,
+      ]
+    );
+  }
+  const grants = await adapter.query<Record<string, unknown>>(
+    `SELECT g.admin_group_id, g.admin_role_id, g.expires_at, g.assigned_by, r.is_system
+       FROM admin_group_role_grants g
+       JOIN admin_roles r ON r.id = g.admin_role_id
+      WHERE g.tenant_id = ? AND (g.expires_at IS NULL OR g.expires_at > ?)`,
+    [sourceTenantId, now]
+  );
+  let groupGrants = 0;
+  for (const grant of grants) {
+    const groupId = groupIdMap.get(String(grant.admin_group_id));
+    const roleId =
+      Number(grant.is_system) === 1
+        ? String(grant.admin_role_id)
+        : idMap.get(String(grant.admin_role_id));
+    if (!groupId || !roleId) continue;
+    await adapter.execute(
+      `INSERT INTO admin_group_role_grants
+         (id, tenant_id, admin_group_id, admin_role_id, scope_type, scope_id, expires_at,
+          assigned_by, created_at, updated_at)
+       VALUES (?, ?, ?, ?, 'tenant', ?, ?, ?, ?, ?)`,
+      [
+        crypto.randomUUID(),
+        targetTenantId,
+        groupId,
+        roleId,
+        targetTenantId,
+        grant.expires_at ?? null,
+        grant.assigned_by ?? null,
+        now,
+        now,
+      ]
+    );
+    groupGrants += 1;
+  }
   return {
     roles: roles.length,
     assignments: copied,
     skippedAssignments: skipped,
     unresolvedInheritance,
+    groups: groups.length,
+    groupGrants,
   };
 }
 
@@ -1450,10 +1712,8 @@ async function cleanupInternalCloneDatabaseRows(
   const tables = [
     'role_assignment_rules',
     'role_assignments',
-    'user_roles',
     'roles',
     'webhook_configs',
-    'client_consent_overrides',
     'client_trust_policies',
     'web_origin_registry',
     'oauth_clients',
@@ -1498,6 +1758,8 @@ async function executeTenantCloneHandler(
   let provisioned = false;
   let adminAccessTouched = false;
   const writtenKvKeys: KvRollbackEntry[] = [];
+  const clonedSAMLProviderIds: string[] = [];
+  const samlCloneWarnings: string[] = [];
   try {
     let requestBody: unknown;
     try {
@@ -1609,6 +1871,40 @@ async function executeTenantCloneHandler(
         database_version: await sha256Hex(sourceDatabaseSnapshot.sourceVersion),
         kv_version: sourceKvVersion,
       };
+      // Copying admin access grants admin roles in the new tenant, and copying webhooks sets up
+      // destinations (with their secrets, if asked): the same step-ups as doing either directly.
+      // One receipt covers one operation, so a clone that needs both is refused. Bound to what is
+      // copied and to the source as it is now (the provisioning checks the source is unchanged).
+      const stepUpOperations = [
+        ...(options.admin_access ? (['admin.role.grant'] as const) : []),
+        ...(options.webhooks ? (['webhook.destination.update'] as const) : []),
+      ];
+      if (stepUpOperations.length > 1) {
+        return c.json(
+          {
+            error: 'step_up_separate_operations',
+            error_description:
+              'Copying admin access and webhooks needs two different step-ups: clone with one of them, and set up the other in the new tenant',
+            operations: stepUpOperations,
+          },
+          400
+        );
+      }
+      if (stepUpOperations[0]) {
+        const refused = await requireAdminStepUp(c as never, {
+          operation: stepUpOperations[0],
+          targetTenantId: sourceTenantId,
+          targetIds: [targetTenantId],
+          params: {
+            kind: 'tenant.clone',
+            source_tenant_id: sourceTenantId,
+            target_tenant_id: targetTenantId,
+            copy: options,
+            source_snapshot: sourceSnapshot,
+          },
+        });
+        if (refused) return refused;
+      }
       const started = await beginTenantProvisioning(c, {
         id: targetTenantId,
         tenantCode: parsed.data.tenant_code ?? targetTenantId,
@@ -1620,10 +1916,15 @@ async function executeTenantCloneHandler(
         preparationPayload: { copy: options, source_snapshot: sourceSnapshot },
       });
       if (started instanceof Response) return started;
-      await createAuditLogFromContext(c, 'tenant.clone.requested', 'tenant', targetTenantId, {
-        source_tenant_id: sourceTenantId,
-        operation_id: started.operation.operationId,
-        options,
+      await recordAdminOperationAudit(c, {
+        action: 'tenant.clone.requested',
+        resourceType: 'tenant',
+        resourceId: targetTenantId,
+        metadata: {
+          source_tenant_id: sourceTenantId,
+          operation_id: started.operation.operationId,
+          options,
+        },
       });
       return c.json(
         {
@@ -1652,11 +1953,12 @@ async function executeTenantCloneHandler(
       secret_settings_skipped: 0,
       unclassified_settings_skipped: 0,
       clients: 0,
+      saml_providers: 0,
+      saml_providers_skipped: 0,
       client_settings: 0,
       client_contracts: 0,
       client_web_origins: 0,
       client_trust_policies: 0,
-      client_consent_overrides_skipped: 0,
       client_flow_assignments_skipped: 0,
       roles: 0,
       role_assignment_rules: 0,
@@ -1666,6 +1968,8 @@ async function executeTenantCloneHandler(
       admin_role_assignments: 0,
       admin_role_assignments_skipped: 0,
       admin_role_inheritance_unresolved: 0,
+      admin_groups: 0,
+      admin_group_role_grants: 0,
       webhooks: 0,
       client_webhooks_skipped: 0,
     };
@@ -1786,15 +2090,26 @@ async function executeTenantCloneHandler(
       }
     }
 
+    if (options.saml_providers) {
+      const cloned = await cloneSAMLProviders(
+        sourceAdapter,
+        targetAdapter,
+        sourceTenantId,
+        targetTenantId,
+        now,
+        clonedSAMLProviderIds
+      );
+      summary.saml_providers = cloned.copied;
+      summary.saml_providers_skipped = cloned.skipped;
+      samlCloneWarnings.push(...cloned.warnings);
+    }
     if (options.clients) {
       const dependencyCounts = await sourceAdapter.queryOne<Record<string, unknown>>(
         `SELECT
-           (SELECT COUNT(*) FROM client_consent_overrides WHERE tenant_id = ?) AS consent_overrides,
            (SELECT COUNT(*) FROM flow_assignments
              WHERE tenant_id = ? AND target_type = 'oidc_client') AS flow_assignments`,
-        [sourceTenantId, sourceTenantId]
+        [sourceTenantId]
       );
-      summary.client_consent_overrides_skipped = Number(dependencyCounts?.consent_overrides ?? 0);
       summary.client_flow_assignments_skipped = Number(dependencyCounts?.flow_assignments ?? 0);
       const clonedClients = await cloneClients(
         sourceAdapter,
@@ -1802,7 +2117,8 @@ async function executeTenantCloneHandler(
         sourceTenantId,
         targetTenantId,
         options.client_credentials,
-        now
+        now,
+        await resolveLoginUiClientId(c.env)
       );
       clonedClientIds = clonedClients.clientIds;
       for (const clientId of clonedClientIds) {
@@ -1851,6 +2167,8 @@ async function executeTenantCloneHandler(
       summary.admin_role_assignments = cloned.assignments;
       summary.admin_role_assignments_skipped = cloned.skippedAssignments;
       summary.admin_role_inheritance_unresolved = cloned.unresolvedInheritance;
+      summary.admin_groups = cloned.groups;
+      summary.admin_group_role_grants = cloned.groupGrants;
     }
     if (options.webhooks) {
       const cloned = await cloneWebhooks(
@@ -1868,6 +2186,12 @@ async function executeTenantCloneHandler(
 
     const warnings = [
       'Tenant signing private keys were not copied; a new isolated signing key was generated.',
+      ...samlCloneWarnings,
+      ...(options.saml_providers
+        ? [
+            'SAML connections were copied as disabled, unapproved drafts. Signing keys, federation verification and Mapping Set references were omitted; select a destination Mapping Set and obtain L2 approval before enabling.',
+          ]
+        : []),
       ...(options.settings || options.clients
         ? [
             'KV-backed configuration is eventually consistent across regions; allow propagation before directing production traffic to the new tenant.',
@@ -1906,7 +2230,7 @@ async function executeTenantCloneHandler(
         : []),
       ...(summary.role_assignment_rules_skipped > 0
         ? [
-            `${summary.role_assignment_rules_skipped} role assignment rules were omitted because they were malformed or referenced tenant, organization, or resource scope data that was not copied.`,
+            `${summary.role_assignment_rules_skipped} role assignment rules were omitted because they were malformed or referenced tenant, group, or resource scope data that was not copied.`,
           ]
         : []),
       ...(summary.admin_role_inheritance_unresolved > 0
@@ -1922,11 +2246,6 @@ async function executeTenantCloneHandler(
       ...(summary.client_webhooks_skipped > 0
         ? [
             `${summary.client_webhooks_skipped} client-scoped webhooks were omitted because their clients were not copied.`,
-          ]
-        : []),
-      ...(summary.client_consent_overrides_skipped > 0
-        ? [
-            `${summary.client_consent_overrides_skipped} client consent overrides were omitted because consent statements and policies are separate tenant resources.`,
           ]
         : []),
       ...(summary.client_flow_assignments_skipped > 0
@@ -1963,21 +2282,20 @@ async function executeTenantCloneHandler(
 
     const keyManager = c.env.KEY_MANAGER.get(c.env.KEY_MANAGER.idFromName(`${targetTenantId}-v3`));
     await keyManager.rotateKeysRpc();
-    await createAuditLog(c.env, {
+    // An internal step of the clone: the administrator is the one who asked for it.
+    await recordAdminOperationAuditFromEnv(c.env, {
       tenantId: targetTenantId,
-      userId: internal.actorId,
+      actorId: internal.actorId,
       action: 'tenant.clone.prepared',
-      resource: 'tenant',
+      resourceType: 'tenant',
       resourceId: targetTenantId,
-      ipAddress: 'internal',
-      userAgent: 'tenant-provisioning-saga',
-      metadata: JSON.stringify({
+      metadata: {
         source_tenant_id: sourceTenantId,
         options,
         cloned_items: summary,
         signing_keys: 'generated',
         operation: 'control-plane-provisioning',
-      }),
+      },
       severity: 'info',
     });
     const activatedTenant: Record<string, unknown> = {
@@ -2021,6 +2339,13 @@ async function executeTenantCloneHandler(
     if (provisioned && targetTenantId && internal) {
       await rollbackKvWrites(writtenKvKeys);
       try {
+        // Preserve destination providers that caused a duplicate skip; remove only our inserts.
+        if (clonedSAMLProviderIds.length > 0) {
+          await internal.targetAdapter.execute(
+            `DELETE FROM identity_providers WHERE tenant_id = ? AND id IN (${clonedSAMLProviderIds.map(() => '?').join(', ')})`,
+            [targetTenantId, ...clonedSAMLProviderIds]
+          );
+        }
         await cleanupInternalCloneDatabaseRows(internal.targetAdapter, targetTenantId);
       } catch {
         // The provisioning operation remains blocked and cleanup can be retried safely.
@@ -2031,6 +2356,10 @@ async function executeTenantCloneHandler(
             'DELETE FROM admin_role_assignments WHERE tenant_id = ?',
             [targetTenantId]
           );
+          // With their members and grants.
+          await internal.adminAdapter.execute('DELETE FROM admin_groups WHERE tenant_id = ?', [
+            targetTenantId,
+          ]);
           await internal.adminAdapter.execute(
             'DELETE FROM admin_roles WHERE tenant_id = ? AND is_system = 0',
             [targetTenantId]
@@ -2127,6 +2456,7 @@ export async function prepareTenantCloneForProvisioning(
   await adminAdapter.execute('DELETE FROM admin_role_assignments WHERE tenant_id = ?', [
     operation.tenantId,
   ]);
+  await adminAdapter.execute('DELETE FROM admin_groups WHERE tenant_id = ?', [operation.tenantId]);
   await adminAdapter.execute('DELETE FROM admin_roles WHERE tenant_id = ? AND is_system = 0', [
     operation.tenantId,
   ]);
@@ -2172,6 +2502,9 @@ export async function prepareTenantCloneForProvisioning(
     db: targetAdapter,
     tenantId: operation.tenantId,
   });
+  // The cleanup above removed the seeded Login UI client and the copy leaves the source's out:
+  // the target ends with its own, for its own origin. A retry runs the same cleanup first.
+  await ensureTenantLoginUiClient(env, targetAdapter, operation.tenantId);
   const result = (await response.json()) as Record<string, unknown>;
   if (
     result.source_tenant_id !== operation.sourceTenantId ||

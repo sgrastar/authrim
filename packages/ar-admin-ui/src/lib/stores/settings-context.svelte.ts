@@ -5,8 +5,8 @@
  * Tracks current scope level (platform/tenant/client) and selected entity IDs.
  */
 
-import { browser } from '$app/environment';
-import { adminFetch } from '$lib/api/admin-request';
+import { browser } from '$app/env';
+import { adminFetch } from '#lib/api/admin-request.js';
 import { adminAuth } from './admin-auth.svelte';
 
 /**

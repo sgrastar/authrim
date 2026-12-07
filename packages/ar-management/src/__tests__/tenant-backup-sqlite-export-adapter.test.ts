@@ -101,6 +101,19 @@ it('delegates bounded installed source preparation', async () => {
   );
 });
 
+it('forwards the held-state check only when its ports have one', async () => {
+  const { adapter, context, ports } = fixture();
+  expect(adapter.assertHeldInvariants).toBeUndefined();
+  const assertHeldInvariants = vi.fn(async () => {});
+  const withCheck = createTenantBackupInstalledSqliteExportAdapter({
+    requiredDatabases: { roles: ['tenant_core'], fixed: [] },
+    registrations: [registration],
+    ports: { ...ports, assertHeldInvariants },
+  });
+  await withCheck.assertHeldInvariants?.(context);
+  expect(assertHeldInvariants).toHaveBeenCalledWith(context);
+});
+
 it('requires exact registered dataset and SQL participant coverage', async () => {
   const { adapter, context } = fixture();
   await adapter.assertCoverage({

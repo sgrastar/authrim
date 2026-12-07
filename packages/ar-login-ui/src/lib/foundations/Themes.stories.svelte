@@ -1,7 +1,7 @@
 <script module lang="ts">
-	import { defineMeta } from '@storybook/addon-svelte-csf';
-	import LoginUIFrame from '$lib/storybook/LoginUIFrame.svelte';
-	import { THEME_TEMPLATES, THEME_TEMPLATE_LABELS } from '$lib/storybook/globals.svelte';
+	import { defineMeta } from '@storybook/sveltekit';
+	import LoginUIFrame from '#lib/storybook/LoginUIFrame.svelte';
+	import { THEME_TEMPLATES, THEME_TEMPLATE_LABELS } from '#lib/storybook/globals.svelte.js';
 	import TokenSwatches from './TokenSwatches.svelte';
 
 	const { Story } = defineMeta({
@@ -21,7 +21,7 @@
 			docs: {
 				description: {
 					component:
-						"Colour and shape tokens of each theme, read live from the CSS. A page is the product of the **theme** (Meridian, Classic, Split brand panel, Full-bleed glass: palette and corner shapes), light or dark, and the **layout** (see Page shell). Each theme brings its own palette in each mode; Full-bleed glass takes its accent from the tenant's accent colour."
+						"Colour and shape tokens of each theme, read live from the CSS. A page is the product of the **theme** (Clean, Classic, Split brand panel, Full-bleed glass: palette and corner shapes), light or dark, and the **layout** (see Page shell). Each theme brings its own palette in each mode; Full-bleed glass takes its accent from the tenant's accent colour."
 				}
 			}
 		}

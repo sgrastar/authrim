@@ -152,7 +152,7 @@ const integerIn =
     Number.isInteger(v) && (v as number) >= min && (v as number) <= max;
 /** A time in UNIX seconds (0 or less is no real bound: a range ending in 1970 never applies). */
 const epochSeconds: ParamCheck = (v) => Number.isSafeInteger(v) && (v as number) > 0;
-const scope: ParamCheck = (v) => v === 'global' || v === 'org' || v === 'resource';
+const scope: ParamCheck = (v) => v === 'global' || v === 'group' || v === 'resource';
 /** An IANA time zone the runtime knows (an unknown one would silently be read as UTC). */
 const timeZone: ParamCheck = (v) => {
   if (!text(v)) return false;
@@ -166,6 +166,10 @@ const timeZone: ParamCheck = (v) => {
 const days: ParamCheck = (v) => Array.isArray(v) && v.length > 0 && v.every(integerIn(0, 6));
 
 const ROLE_PARAMS = { scope: optional(scope), scopeTarget: optional(text) };
+/** A value a resource attribute is compared with: a string, a finite number or a boolean. */
+const scalar: ParamCheck = (v) =>
+  typeof v === 'string' || typeof v === 'boolean' || (typeof v === 'number' && Number.isFinite(v));
+const scalars: ParamCheck = (v) => Array.isArray(v) && v.length > 0 && v.every(scalar);
 const NUMERIC_PARAMS = { name: text, value: number };
 
 /**
@@ -178,10 +182,13 @@ const CONDITION_PARAMS: Record<ConditionType, Record<string, ParamCheck>> = {
   has_any_role: { roles: texts, ...ROLE_PARAMS },
   has_all_roles: { roles: texts, ...ROLE_PARAMS },
   is_resource_owner: {},
-  same_organization: {},
+  in_group: { group_id: text },
+  in_any_group: { group_ids: texts },
+  in_all_groups: { group_ids: texts },
+  not_in_any_group: { group_ids: texts },
+  same_group: {},
   has_relationship: { types: texts },
   user_type_is: { types: texts },
-  plan_allows: { plans: texts },
   attribute_equals: {
     name: text,
     value: (v) => typeof v === 'string',
@@ -189,6 +196,8 @@ const CONDITION_PARAMS: Record<ConditionType, Record<string, ParamCheck>> = {
   },
   attribute_exists: { name: text, checkExpiry: optional(flag) },
   attribute_in: { name: text, values: texts, checkExpiry: optional(flag) },
+  resource_attribute_equals: { attribute: text, value: scalar },
+  resource_attribute_in: { attribute: text, values: scalars },
   time_in_range: {
     startHour: integerIn(0, 23),
     endHour: integerIn(0, 24),
@@ -224,9 +233,18 @@ export const ATTRIBUTE_CONDITION_TYPES: ReadonlySet<string> = new Set<ConditionT
   'numeric_between',
 ]);
 
+/** Condition types that read the subject's effective groups. */
+export const GROUP_CONDITION_TYPES: ReadonlySet<string> = new Set<ConditionType>([
+  'in_group',
+  'in_any_group',
+  'in_all_groups',
+  'not_in_any_group',
+  'same_group',
+]);
+
 /**
- * Condition types the Check API can evaluate: it knows the subject's roles and verified
- * attributes, the resource and the time, but not the subject's user type, organization, plan or
+ * Condition types the Check API can evaluate: it knows the subject's roles, effective groups and
+ * verified attributes, the resource and the time, but not the subject's user type or
  * relationships, nor the request's country, IP or rate counts.
  */
 export const CHECK_API_CONDITION_TYPES: ReadonlySet<string> = new Set<ConditionType>([
@@ -234,9 +252,16 @@ export const CHECK_API_CONDITION_TYPES: ReadonlySet<string> = new Set<ConditionT
   'has_any_role',
   'has_all_roles',
   'is_resource_owner',
+  'in_group',
+  'in_any_group',
+  'in_all_groups',
+  'not_in_any_group',
+  'same_group',
   'attribute_equals',
   'attribute_exists',
   'attribute_in',
+  'resource_attribute_equals',
+  'resource_attribute_in',
   'time_in_range',
   'day_of_week',
   'valid_during',
@@ -324,6 +349,46 @@ function evaluatedAt(context: PolicyContext): number {
 }
 
 /**
+ * The subject's known groups, or null when they are unknown or one of `named` that the subject is
+ * not known to be in has an unknown membership (the condition is then not met).
+ */
+function knownGroups(context: PolicyContext, named: readonly string[]): string[] | null {
+  const groups = context.subject.groupIds;
+  if (groups === undefined) return null;
+  const unknown = context.subject.unknownGroupIds;
+  if (unknown?.length && named.some((id) => unknown.includes(id) && !groups.includes(id)))
+    return null;
+  return groups;
+}
+
+/**
+ * A resource attribute as a scalar (string, finite number or boolean), or undefined when the
+ * resource has no such own attribute or it is of another kind.
+ */
+function resourceAttribute(
+  context: PolicyContext,
+  name: string
+): string | number | boolean | undefined {
+  const attributes = context.resource.attributes;
+  if (!attributes || !Object.prototype.hasOwnProperty.call(attributes, name)) return undefined;
+  const value = attributes[name];
+  if (typeof value === 'string' || typeof value === 'boolean') return value;
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
+/**
+ * Whether a resource attribute matches a rule value: equal when of the same type; a string rule
+ * value also matches a boolean or number attribute that reads the same (String(attribute)).
+ * A number or boolean rule value never matches a string attribute.
+ */
+function resourceValueMatches(attribute: string | number | boolean, expected: unknown): boolean {
+  if (typeof attribute === typeof expected) return attribute === expected;
+  return typeof expected === 'string' && typeof attribute !== 'string'
+    ? String(attribute) === expected
+    : false;
+}
+
+/**
  * Condition evaluator functions
  */
 type ConditionEvaluator = (params: Record<string, unknown>, context: PolicyContext) => boolean;
@@ -373,14 +438,53 @@ const conditionEvaluators: Record<ConditionType, ConditionEvaluator> = {
     return context.subject.id === context.resource.ownerId;
   },
 
-  /**
-   * Check if subject and resource are in the same organization
-   */
-  same_organization: (_params, context) => {
-    if (!context.subject.orgId || !context.resource.orgId) {
-      return false;
-    }
-    return context.subject.orgId === context.resource.orgId;
+  // ==========================================================================
+  // Group conditions: the subject's effective groups (direct memberships and their ancestors).
+  // Unknown memberships (groupIds undefined, or a named group in unknownGroupIds and not in
+  // groupIds) meet none of them, the negative one included.
+  // ==========================================================================
+
+  /** Subject is in the group. Params: group_id */
+  in_group: (params, context) => {
+    const groups = knownGroups(context, [params.group_id as string]);
+    return groups !== null && groups.includes(params.group_id as string);
+  },
+
+  /** Subject is in any of the groups. Params: group_ids */
+  in_any_group: (params, context) => {
+    const ids = params.group_ids as string[];
+    const groups = knownGroups(context, ids);
+    return groups !== null && ids.some((id) => groups.includes(id));
+  },
+
+  /** Subject is in all of the groups. Params: group_ids */
+  in_all_groups: (params, context) => {
+    const ids = params.group_ids as string[];
+    const groups = knownGroups(context, ids);
+    return groups !== null && ids.every((id) => groups.includes(id));
+  },
+
+  /** Subject is in none of the groups (unmet when a membership is unknown). Params: group_ids */
+  not_in_any_group: (params, context) => {
+    const ids = params.group_ids as string[];
+    const groups = context.subject.groupIds;
+    const unknown = new Set(context.subject.unknownGroupIds ?? []);
+    return (
+      groups !== undefined &&
+      !ids.some((id) => unknown.has(id)) &&
+      !ids.some((id) => groups.includes(id))
+    );
+  },
+
+  /** Subject shares at least one group with the resource (unmet when it has none). No params. */
+  same_group: (_params, context) => {
+    const resourceGroups = context.resource.groupIds;
+    const groups = resourceGroups ? knownGroups(context, resourceGroups) : null;
+    return (
+      groups !== null &&
+      resourceGroups !== undefined &&
+      resourceGroups.some((id) => groups.includes(id))
+    );
   },
 
   /**
@@ -410,14 +514,6 @@ const conditionEvaluators: Record<ConditionType, ConditionEvaluator> = {
     return (
       context.subject.userType !== undefined && allowedTypes.includes(context.subject.userType)
     );
-  },
-
-  /**
-   * Check if organization plan allows the action
-   */
-  plan_allows: (params, context) => {
-    const allowedPlans = params.plans as string[];
-    return context.subject.plan !== undefined && allowedPlans.includes(context.subject.plan);
   },
 
   // ==========================================================================
@@ -507,6 +603,31 @@ const conditionEvaluators: Record<ConditionType, ConditionEvaluator> = {
       if (checkExpiry && attr.expiresAt && attr.expiresAt <= now) return false;
       return true;
     });
+  },
+
+  // ==========================================================================
+  // Resource attribute conditions: the resource's own attributes (`resource.attributes`; the
+  // server contract's resource_context.attributes, the self contract's resource registry).
+  // A resource without the attribute meets neither; an object, array or null attribute meets
+  // neither. Values of the same type compare by value. A rule value that is a string (what the
+  // Admin console's forms save) also matches a boolean or finite-number attribute written the
+  // same way (`"true"` matches true, `"3"` matches 3: String(attribute) === value); a rule value
+  // that is a number or boolean never matches a string attribute (`3` does not match `"3"`).
+  // ==========================================================================
+
+  /** Resource attribute equals a value. Params: attribute, value (string, number or boolean) */
+  resource_attribute_equals: (params, context) => {
+    const value = resourceAttribute(context, params.attribute as string);
+    return value !== undefined && resourceValueMatches(value, params.value);
+  },
+
+  /** Resource attribute value is one of the values. Params: attribute, values */
+  resource_attribute_in: (params, context) => {
+    const value = resourceAttribute(context, params.attribute as string);
+    return (
+      value !== undefined &&
+      (params.values as unknown[]).some((expected) => resourceValueMatches(value, expected))
+    );
   },
 
   // ==========================================================================
@@ -608,7 +729,7 @@ const conditionEvaluators: Record<ConditionType, ConditionEvaluator> = {
   valid_during: (params, context) => {
     const from = params.from as number | undefined;
     const to = params.to as number | undefined;
-    const now = Math.floor(context.timestamp / 1000);
+    const now = Math.floor(evaluatedAt(context) / 1000);
 
     if (from !== undefined && now < from) return false;
     if (to !== undefined && now > to) return false;

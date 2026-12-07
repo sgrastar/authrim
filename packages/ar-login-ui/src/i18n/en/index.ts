@@ -2,7 +2,7 @@ import type { BaseTranslation } from '../i18n-types';
 
 const en = {
 	account_guestLogoutWarning:
-		'Logging out will prevent you from returning to this guest account. Register first to keep access to your account and data. Log out anyway?',
+		'Signing out will prevent you from returning to this guest account. Register first to keep access to your account and data. Sign out anyway?',
 	account_guestTitle: 'Register your account',
 	account_guestDescription: 'Keep the same account and data when you register.',
 	account_guestDue: 'Eligible for automatic deletion from {date:string}.',
@@ -12,7 +12,7 @@ const en = {
 	account_guestPasskey: 'Register with a passkey',
 	account_guestCode: 'Confirmation code',
 	account_guestConfirm: 'Confirm registration',
-	account_guestPending: 'Registration is in progress. You can retry to check completion.',
+	account_guestPending: 'Registration is in progress. Try again to check if it has finished.',
 	account_guestRetry: 'Retry',
 	account_guestError:
 		'Registration could not be completed. Check the confirmation code or try again.',
@@ -27,7 +27,7 @@ const en = {
 	login_guestNoExpiry: 'No automatic deletion is scheduled for new guest accounts.',
 
 	app_title: 'Authrim',
-	app_subtitle: 'Identity & Access at the edge of everywhere.',
+	app_subtitle: 'Your account, kept safe.',
 	button_openDialog: 'Open Dialog',
 	dialog_title: 'Melt UI Dialog',
 	dialog_description:
@@ -53,7 +53,7 @@ const en = {
 	common_name: 'Full name',
 	common_namePlaceholder: 'John Doe',
 	common_continue: 'Continue',
-	common_backToLogin: 'Back to login',
+	common_backToLogin: 'Back to sign in',
 	common_or: 'or',
 	common_loading: 'Loading...',
 	common_userFallback: 'User',
@@ -85,11 +85,11 @@ const en = {
 	account_loadFailed: 'Could not load account data',
 	account_refresh: 'Refresh',
 	account_reauth: 'Re-authenticate',
-	account_reauthRequired: 'Recent authentication is required. Re-authenticate and retry.',
+	account_reauthRequired: 'A recent sign-in is required. Verify your identity and try again.',
 	account_reauthTitle: 'Re-authentication',
 	account_reauthDescription:
 		'Confirm your identity before continuing with this security-sensitive operation.',
-	account_reauthWithPasskey: 'Re-authenticate with Passkey',
+	account_reauthWithPasskey: 'Re-authenticate with passkey',
 	account_reauthWithEmailCode: 'Re-authenticate with email code',
 	account_reauthEmailCodeSent: 'A verification code was sent to {email:string}.',
 	account_reauthEmailCodePlaceholder: '6-digit code',
@@ -105,7 +105,7 @@ const en = {
 	account_unknownDevice: 'Device details unavailable',
 	account_sessionLocation: 'Location: {country:string}',
 	account_signedInAt: 'Signed in {time:string}',
-	account_logoutSession: 'Log out',
+	account_logoutSession: 'Sign out',
 	account_passkeyName: 'Passkey name',
 	account_addPasskey: 'Add passkey',
 	account_delete: 'Delete',
@@ -118,7 +118,7 @@ const en = {
 	account_socialLinkedAt: 'Linked {date}',
 	account_socialLastUsed: 'Last used {date}',
 	account_socialUnlink: 'Unlink',
-	account_socialUnlinkConfirm: 'Unlink {provider}? You will no longer be able to log in with it.',
+	account_socialUnlinkConfirm: 'Unlink {provider}? You will no longer be able to sign in with it.',
 	account_socialUnlinkConfirmAction: 'Unlink {provider}',
 	account_socialLinked: 'The account was linked.',
 	account_socialUnlinked: 'The account was unlinked.',
@@ -128,23 +128,23 @@ const en = {
 		"The provider has not verified that account's email address.",
 	account_socialErrorSessionExpired:
 		'Your confirmation expired before the link finished. Confirm again and retry.',
-	account_socialErrorCancelled: 'Linking was cancelled.',
+	account_socialErrorCancelled: 'Linking was canceled.',
 	account_socialErrorFailed: 'The account could not be linked. Try again.',
 	account_socialErrorLastMethod:
-		'This is your last way to log in. Add a passkey or another login method first.',
+		'This is your last way to sign in. Add a passkey or another sign-in method first.',
 	account_socialErrorInProgress:
-		'Another change to your login methods is in progress. Try again in a moment.',
+		'Another change to your sign-in methods is in progress. Try again in a moment.',
 	account_operationSocialLinked: 'External account linked',
 	account_operationSocialUnlinked: 'External account unlinked',
 	account_passkeyUnsupported: 'This browser does not support passkey registration.',
 	account_passkeyRegistrationCancelled:
-		'Passkey registration was cancelled or timed out. Please try again.',
+		'Passkey registration was canceled or timed out. Please try again.',
 	account_passkeyAlreadyRegistered: 'This authenticator is already registered for this account.',
 	account_passkeyRegistrationInterrupted: 'Passkey registration was interrupted. Please try again.',
 	account_passkeyAuthenticatorUnsupported:
-		'This authenticator does not meet the requirements for this Passkey. Try another authenticator.',
+		'This authenticator does not meet the requirements for this passkey. Try another authenticator.',
 	account_passkeyAuthenticatorUnavailable:
-		'The authenticator could not complete Passkey registration. Try again or use another authenticator.',
+		'The authenticator could not complete passkey registration. Try again or use another authenticator.',
 	account_passkeyConfigurationError:
 		'Passkey registration is not available for this site. Contact support if the problem continues.',
 	account_passkeyRegistrationFailed: 'Passkey registration failed. Please try again.',
@@ -168,14 +168,15 @@ const en = {
 	account_reauthWithTotp: 'Re-authenticate with authenticator app',
 	account_reauthTotpCodePlaceholder: '6- or 8-digit code',
 	account_actionFailed: 'The operation failed',
-	account_remainingLoginMethodRequired: 'Add another login method before deleting this method.',
-	account_activityIncomplete: 'Activity results are incomplete. Please retry later.',
+	account_remainingLoginMethodRequired: 'Add another sign-in method before deleting this method.',
+	account_activityIncomplete: 'Could not load all activity. Please try again later.',
 	account_activityLoadMore: 'Load older activity',
 	account_activityTitle: 'Activity',
 	account_operationNameUpdated: 'Name changed',
 	account_operationPasskeyCreated: 'Passkey added',
 	account_operationPasskeyUpdated: 'Passkey renamed',
 	account_operationPasskeyDeleted: 'Passkey deleted',
+	account_operationConsentWithdrawn: 'Consent to a service withdrawn',
 	account_operationSessionRevoked: 'Session ended',
 	account_operationGuestCreated: 'Guest account created',
 	account_operationGuestUpgradeFailed: 'Guest registration failed',
@@ -186,7 +187,7 @@ const en = {
 	account_operationEmailReauthenticated: 'Re-authenticated by email',
 	account_operationDeviceUpdated: 'Device renamed',
 	account_operationDeviceUnlinked: 'Device unlinked',
-	account_operationPasskeyReauthenticated: 'Re-authenticated by Passkey',
+	account_operationPasskeyReauthenticated: 'Re-authenticated by passkey',
 	account_operationTotpEnrollmentStarted: 'Authenticator setup started',
 	account_operationTotpActivated: 'Authenticator activated',
 	account_operationTotpUpdated: 'Authenticator renamed',
@@ -194,7 +195,6 @@ const en = {
 	account_operationTotpBackupCodesRegenerated: 'Backup codes regenerated',
 	account_operationTotpReauthenticated: 'Re-authenticated by authenticator',
 	account_launcherTitle: 'My applications',
-	account_launcherDescription: 'Search and open the applications available to you.',
 	account_launcherLoadFailed: 'Applications could not be loaded.',
 	account_launcherEmpty: 'No applications are available.',
 	account_launcherSearch: 'Search applications',
@@ -214,6 +214,14 @@ const en = {
 	account_consentExpiresAt: 'Expires',
 	account_consentNoExpiry: 'No expiration',
 	account_consentPolicyVersions: 'Policy versions',
+	account_consentInformationRelease: 'Information provided',
+	account_consentInformationRefused: 'Refused',
+	account_consentInformationDeclined: 'Not provided',
+	account_consentInformationNone: 'None',
+	account_consentInformationTrusted: 'Everything the service asks for (a trusted service)',
+	account_consentInformationRequiredOnly: 'Required items only (the service does not ask)',
+	account_consentInformationNotRecorded: 'Not decided yet (you will be asked at your next sign-in)',
+	account_consentInformationSuperseded: '(changed: you will be asked at your next sign-in)',
 	account_consentPrivacyPolicy: 'Privacy policy',
 	account_consentTerms: 'Terms',
 	account_consentVersion: 'Consent',
@@ -227,15 +235,26 @@ const en = {
 	account_consentSelectedOnce: 'This time only',
 	account_consentSelectedAlways: 'Always allow',
 	account_consentSelectedNone: 'Do not allow',
+	account_consentWithdraw: 'Withdraw consent',
+	account_consentWithdrawFor: 'Withdraw consent for {name}',
+	account_consentWithdrawConfirmService:
+		'Withdraw your consent for {name}? The service will ask for your consent again the next time you use it, and you may be signed out of it.',
+	account_consentWithdrawConfirmSamlSp:
+		'Withdraw your consent for {name}? The service will ask again the next time you sign in.',
+	account_consentWithdrawConfirmStatement:
+		'Withdraw your agreement to {name}? If it is required, you will be asked to agree again at your next sign-in.',
+	account_consentWithdrawn: 'The consent was withdrawn.',
+	account_consentWithdrawGone: 'This consent is no longer active. The list has been refreshed.',
+	account_consentWithdrawFailed: 'The consent could not be withdrawn. Try again.',
 
 	login_title: 'Welcome back',
 	login_subtitle: 'Sign in to your account',
-	login_signInWithPasskey: 'Sign in with Passkey',
+	login_signInWithPasskey: 'Sign in with passkey',
 	login_sendCode: 'Send code by email',
 	login_totpIdentifierLabel: 'Email address',
 	login_totpIdentifierPlaceholder: 'you@example.com',
 	login_totpCodeLabel: 'Authenticator code',
-	login_totpCodePlaceholder: '6 or 8 digit code',
+	login_totpCodePlaceholder: '6- or 8-digit code',
 	login_totpContinue: 'Sign in with authenticator app',
 	login_totpVerify: 'Verify authenticator code',
 	login_totpIdentifierRequired: 'Email address is required',
@@ -246,6 +265,10 @@ const en = {
 	login_directoryPasswordLabel: 'Password',
 	login_directoryPasswordPlaceholder: 'Password',
 	login_createAccount: "Don't have an account? Create one",
+	login_accountNotFound: 'No account uses this address',
+	login_accountNotFoundSignUp: 'Sign up',
+	login_backToApp: 'Back to the app',
+	login_cancelFailed: 'Could not go back to the app. Please try again.',
 	login_errorEmailRequired: 'Email address is required',
 	login_errorEmailInvalid: 'Please enter a valid email address',
 	login_errorDirectoryUsernameRequired: 'Username is required',
@@ -260,7 +283,7 @@ const en = {
 	login_humanVerificationLoadFailed:
 		'Security check could not be loaded. Reload the page and try again.',
 	login_humanVerificationUnavailable:
-		'Human verification is currently unavailable. Contact your administrator.',
+		'Security check is currently unavailable. Contact your administrator.',
 	login_noMethodsAvailable:
 		'No authentication method is enabled for this organization. Contact your administrator.',
 	login_passkeyPreparing: 'Preparing passkey authentication.',
@@ -305,22 +328,21 @@ const en = {
 	discover_error_manualRequired:
 		'Your organization could not be identified automatically. Enter its code or identifier.',
 	discover_error_invitationUnresolved: 'The invitation could not be processed.',
-	discover_error_resolveFailed: 'Could not identify the organization',
+	discover_error_resolveFailed: 'Could not identify the organization.',
 
 	header_signUp: 'Sign up',
 	header_login: 'Sign in',
 	header_logout: 'Sign out',
 	logout_completeTitle: "You're signed out",
-	logout_completeDescription: 'Your session has ended safely.',
+	logout_completeDescription: 'Your session has ended.',
 
-	landing_metaDescription:
-		'Authrim - A modern OpenID Connect Provider built with Cloudflare Workers.',
+	landing_metaDescription: 'Authrim is an OpenID Connect provider built on Cloudflare Workers.',
 	landing_providerBadge: 'OpenID Connect Provider',
 	landing_signedInAs: 'Signed in as',
 
 	register_title: 'Create your account',
 	register_subtitle: 'Get started with Authrim',
-	register_createWithPasskey: 'Create account with Passkey',
+	register_createWithPasskey: 'Create account with passkey',
 	register_sendCode: 'Send code by email',
 	register_createWithTotp: 'Sign up with authenticator app',
 	register_totpSetupTitle: 'Set up authenticator app',
@@ -344,7 +366,7 @@ const en = {
 	emailCode_title: 'Check your email',
 	emailCode_subtitle: "We've sent a verification code to",
 	emailCode_instructions:
-		'Enter the 6-digit code from your email. The email says how long the code lasts.',
+		'Enter the 6-digit code from your email. Check the email for when the code expires.',
 	emailCode_codeLabel: 'Verification code',
 	emailCode_verifyButton: 'Verify',
 	emailCode_resendButton: 'Resend code',
@@ -370,9 +392,6 @@ const en = {
 	consent_scope_address: 'View your address',
 	consent_scope_offline_access: "Access your account when you're not using the app",
 
-	consent_organizationSelect: 'Select organization',
-	consent_primaryOrg: 'Primary',
-	consent_currentOrganization: 'Current organization',
 	consent_actingOnBehalfOf: 'Acting on behalf of {name:string}',
 	consent_delegatedAccess: 'Delegated access',
 	consent_delegatedAccessWarning:
@@ -383,16 +402,61 @@ const en = {
 	consent_items_required_title: 'Required consents',
 	consent_items_optional_title: 'Optional consents',
 	consent_item_view_document: 'View document',
-	consent_item_version_updated: '{oldVersion:string} → {newVersion:string} updated',
+	consent_statement_agree: 'I agree to {title:string}',
+	consent_statement_read: 'Read {title:string}',
+	consent_statement_newTab: '(opens in a new tab)',
+	consent_statement_open: 'Open',
+	consent_statement_openLabel: 'Open {title}',
+	consent_statement_agreeButton: 'I agree',
+	consent_statement_close: 'Close',
+	consent_statement_scrollHint: 'Scroll to the end to agree.',
+	statement_pageVersion: 'Version of {date:string}',
+	statement_pageCurrent: 'Current version',
+	statement_pageOlder: 'This is an earlier version.',
+	statement_pageShowCurrent: 'See the current version',
+	statement_pageVersions: 'Published versions',
+	statement_pageExternal: 'This document is published on another site.',
+	statement_pageNotFound: 'This statement could not be found.',
+	statement_pageUnavailable: 'The statement could not be loaded. Try again later.',
+	consent_item_version_updated: 'Updated from {oldVersion:string} to {newVersion:string}',
 	consent_item_required_badge: 'Required',
 	consent_item_optional_badge: 'Optional',
 	consent_item_processing_purpose: 'Processing purpose',
 	consent_item_withdrawal_impact: 'Withdrawal impact',
+	consent_release_title: 'Information shared with {clientName:string}',
+	consent_release_saml_nameid: 'Your identifier for this service',
+	consent_release_saml_nameid_email: 'Your email address (as your identifier for this service)',
+	consent_release_hint:
+		'Items marked Required are always shared when you continue. Uncheck any optional items you do not want to share.',
+	consent_release_purpose: 'Purpose',
+	consent_release_deferred: '(generated after you allow)',
+	consent_release_carried_hint:
+		'{count:number} item(s) keep your earlier answer. Only the items that need an answer now are shown here.',
+	consent_claim_sub: 'Account identifier',
+	consent_claim_name: 'Full name',
+	consent_claim_given_name: 'First name',
+	consent_claim_family_name: 'Last name',
+	consent_claim_middle_name: 'Middle name',
+	consent_claim_nickname: 'Nickname',
+	consent_claim_preferred_username: 'Username',
+	consent_claim_profile: 'Profile page',
+	consent_claim_picture: 'Profile picture',
+	consent_claim_website: 'Website',
+	consent_claim_email: 'Email address',
+	consent_claim_email_verified: 'Email verified',
+	consent_claim_gender: 'Gender',
+	consent_claim_birthdate: 'Date of birth',
+	consent_claim_zoneinfo: 'Time zone',
+	consent_claim_locale: 'Language',
+	consent_claim_phone_number: 'Phone number',
+	consent_claim_phone_number_verified: 'Phone number verified',
+	consent_claim_address: 'Postal address',
+	consent_claim_updated_at: 'Profile last updated',
 	consent_delete_account_link: 'Request account deletion',
 	consent_block_message:
 		'You must agree to all required consent items to continue. If you do not agree, you may request account deletion.',
 
-	error_title: 'Oops! Something went wrong',
+	error_title: 'Something went wrong',
 	error_subtitle: 'We encountered an error while processing your request',
 	error_contactSupport: 'If this problem persists, please contact support',
 	error_errorCode: 'Error code',
@@ -474,7 +538,7 @@ const en = {
 
 	reauth_title: 'Verify your identity',
 	reauth_subtitle: 'For security, please re-authenticate to continue',
-	reauth_verifyWithPasskey: 'Verify with Passkey',
+	reauth_verifyWithPasskey: 'Verify with passkey',
 	reauth_verifyWithEmailCode: 'Verify with email code',
 	reauth_verifyWithTotp: 'Verify with authenticator app',
 
@@ -513,7 +577,7 @@ const en = {
 		'An error occurred during authentication. Please try again.',
 	login_extError_reauthNotProven_title: 'Sign-in not confirmed',
 	login_extError_reauthNotProven_message:
-		'Your sign-in provider did not confirm that you signed in again. Sign in again or choose another method.',
+		'Your identity provider did not confirm a fresh sign-in. Try signing in again or choose another method.',
 	login_extError_default_title: 'Authentication error',
 	login_extError_default_message: 'An error occurred during external authentication.',
 
@@ -525,7 +589,38 @@ const en = {
 	common_dismissAlert: 'Dismiss alert',
 
 	// Accessibility
-	emailCode_digitLabel: 'Digit {position:number} of 6'
+	emailCode_digitLabel: 'Digit {position:number} of 6',
+	lite_javascriptRequired:
+		'This page runs a security check in your browser. Turn on JavaScript, then reload the page.',
+	lite_passkeyUnsupported: 'This browser cannot use a passkey here. Choose another way to sign in.',
+	lite_socialStarted:
+		'Sign-in with an external account was started from this page. To sign in another way, start again.',
+	lite_passkeyFailed:
+		'The passkey sign-in did not finish. Try again, or choose another way to sign in.',
+	lite_provisioningWait: 'Your account is being set up. Wait a moment, then select Continue.',
+	lite_provisioningFailed: 'Your account could not be set up. Start again.',
+	lite_reauthSessionEnded:
+		'The session this page was opened for has ended or changed. Sign in again.',
+	lite_reauthAnotherWay: 'Use another way',
+	tenantDeleted_title: 'This sign-in page is no longer available',
+	tenantDeleted_description:
+		'The service this page belonged to was deleted. You can no longer sign in here.',
+	tenantDeleted_autoRemoved: 'We asked this device to remove the passkeys saved for this page.',
+	tenantDeleted_chooseHint:
+		'If a passkey for this page is still saved on this device, you can pick it to have it removed.',
+	tenantDeleted_chooseButton: 'Remove a saved passkey',
+	tenantDeleted_chosenRemoved: 'We asked this device to remove that passkey.',
+	tenantDeleted_manualHint:
+		'Passkeys on a security key, or in an app this browser cannot reach, have to be removed in the settings of that key or app.',
+	federation_picker_pageTitle: 'Choose your institution',
+	federation_picker_title: 'Choose your institution',
+	federation_picker_subtitle: 'Search for the institution you belong to and sign in through it.',
+	federation_picker_searchLabel: 'Institution name',
+	federation_picker_searchPlaceholder: 'Start typing the institution name',
+	federation_picker_noResults: 'No institution matches your search.',
+	federation_picker_loadError: 'The list of institutions could not be loaded. Try again later.',
+	federation_picker_more: 'Showing the first results. Narrow the search to find others.',
+	federation_picker_back: 'Back to sign in'
 } satisfies BaseTranslation;
 
 export default en;

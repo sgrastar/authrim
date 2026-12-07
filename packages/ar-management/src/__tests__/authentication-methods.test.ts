@@ -30,11 +30,23 @@ const { mockLogger, mockResolveAuthCorePersistenceAdapterFromEnv } = vi.hoisted(
   };
 });
 
+// The admin database the federation sources are read from: unset, the real lookup runs (and
+// finds no binding); a test sets an implementation to serve source rows.
+const mockRequireAdminAdapter = vi.hoisted(() => vi.fn());
+
 // Mock getLogger from ar-lib-core
 vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@authrim/ar-lib-core')>();
   return {
     ...actual,
+    requireDedicatedAdminDatabaseAdapter: (
+      ...args: Parameters<typeof actual.requireDedicatedAdminDatabaseAdapter>
+    ) =>
+      mockRequireAdminAdapter.getMockImplementation()
+        ? (mockRequireAdminAdapter(...args) as ReturnType<
+            typeof actual.requireDedicatedAdminDatabaseAdapter
+          >)
+        : actual.requireDedicatedAdminDatabaseAdapter(...args),
     getLogger: () => mockLogger,
     resolveAuthCorePersistenceAdapterFromEnv: mockResolveAuthCorePersistenceAdapterFromEnv,
     readAuthenticationMethodsCacheRevision: async (
@@ -55,8 +67,45 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
 import { Hono } from 'hono';
 import type { Env } from '@authrim/ar-lib-core';
 import { deriveEncryptionKey, encryptSecretFields } from '@authrim/ar-lib-plugin';
-import { externalSignupProviderIds } from '@authrim/ar-lib-core';
+import { externalSignupProviderIds, readEnvironmentBanner } from '@authrim/ar-lib-core';
 import { getAuthenticationMethodsHandler } from '../authentication-methods';
+
+/** The slice of the served `ui` object that the typed assertions below read. */
+interface ServedLoginUi {
+  theme: string;
+  /** The deprecated pre-palette name, sent for older Login UI builds. */
+  themeTemplate: string;
+  themeFixed: boolean;
+  branding: { headerName: string };
+  pageTemplate: {
+    template: string;
+    palette: string;
+    layout: string;
+    formFrame: string;
+    brandPanelLogoDisplay: string;
+    topbarPosition: string;
+    accentColor: string;
+    backgroundColor: string;
+    titleColor: string;
+    textColor: string;
+    copyColor: string;
+    formAreaColor: string;
+    loginPanelBackgroundGrayscale: boolean;
+  };
+  appearance: {
+    backgroundImageUrl: string | null;
+    loginPanelBackgroundImageUrl: string | null;
+    darkImages: { logoUrl: string | null } | null;
+    backgroundImageDarkDim: number;
+    loginPanelBackgroundDarkDim: number;
+    brandPanelImageDarkDim: number;
+    backgroundImageGrayscale: boolean;
+    brandPanelImageGrayscale: boolean;
+    backgroundImageOpacity: number;
+    brandPanelImageOpacity: number;
+    brandPanelImageUrl: string | null;
+  };
+}
 
 // =============================================================================
 // Mock helpers
@@ -207,15 +256,22 @@ describe('Authentication Methods API', () => {
       const res = await app.request('/api/auth/authentication-methods', { method: 'GET' }, mockEnv);
       const body = (await res.json()) as any;
 
-      expect(body.ui.theme).toBe('light');
+      expect(body.ui.theme).toBe('auto');
+      expect((body as { ui: ServedLoginUi }).ui.themeFixed).toBe(false);
       // The colour variants are gone: a value stored before is not served.
       expect(body.ui).not.toHaveProperty('variant');
       expect(body.ui.branding.brandName).toBe('Authrim');
+      expect((body as { ui: ServedLoginUi }).ui.branding.headerName).toBe('');
       expect(body.ui.branding.logoUrl).toBeNull();
       expect(body.ui.branding.faviconUrl).toBeNull();
-      expect(body.ui.themeTemplate).toBe('meridian');
+      expect(body.ui.themeTemplate).toBe('clean');
       expect(body.ui.pageTemplate).toMatchObject({
+        template: 'standard',
+        palette: 'clean',
         layout: 'centered_card',
+        formAreaColor: '',
+        formFrame: 'full',
+        brandPanelLogoDisplay: 'inherit',
         logoLayout: 'stack',
         topbarPosition: 'below_card',
         themeToggleEnabled: true,
@@ -288,6 +344,7 @@ describe('Authentication Methods API', () => {
 
       expect(body.ui.appearance.backgroundImageUrl).toBeNull();
       expect(body.ui.appearance.loginPanelBackgroundImageUrl).toBeNull();
+      expect((body as { ui: ServedLoginUi }).ui.appearance.darkImages).toBeNull();
       expect(body.ui.appearance.thumbnailUrl).toBeNull();
       expect(body.ui.appearance.customCss).toBeNull();
       expect(body.ui.appearance.headerText).toBeNull();
@@ -295,6 +352,75 @@ describe('Authentication Methods API', () => {
       expect(body.ui.appearance.footerText).toBeNull();
       expect(body.ui.appearance.footerLinks).toEqual([]);
       expect(body.ui.appearance.customBlocks).toEqual([]);
+    });
+
+    it('serves the dark logo alone, and each shared picture’s dark-mode dimming', async () => {
+      const settingsKV = createMockKV({
+        'settings:tenant:default:login-ui': JSON.stringify({
+          'login-ui.logo_url': 'https://example.com/light-logo.png',
+          'login-ui.background_image_url': 'https://example.com/light-bg.png',
+          'login-ui.login_panel_background_image_url': 'https://example.com/light-form.png',
+          // An older theme's dark page and form-area pictures are no longer apart.
+          'login-ui.dark_images': JSON.stringify({
+            logo: 'https://example.com/dark-logo.png',
+            background: 'https://example.com/dark-bg.png',
+            form_area: 'https://example.com/dark-form.png',
+          }),
+          'login-ui.background_image_dark_dim': 45,
+          'login-ui.login_panel_background_dark_dim': 20,
+          'login-ui.brand_panel_image_dark_dim': '60',
+        }),
+      });
+      const { app, mockEnv } = createTestApp({ settingsKV });
+      const res = await app.request('/api/auth/authentication-methods', { method: 'GET' }, mockEnv);
+      const body = await res.json<{ ui: ServedLoginUi }>();
+      expect(body.ui.appearance.darkImages).toEqual({
+        logoUrl: 'https://example.com/dark-logo.png',
+      });
+      expect(body.ui.appearance.backgroundImageDarkDim).toBe(45);
+      expect(body.ui.appearance.loginPanelBackgroundDarkDim).toBe(20);
+      expect(body.ui.appearance.brandPanelImageDarkDim).toBe(60);
+      expect(body.ui.appearance.backgroundImageUrl).toBe('https://example.com/light-bg.png');
+    });
+
+    it('serves the form-area and brand panel filters, with an older grayscale switch folded in', async () => {
+      const settingsKV = createMockKV({
+        'settings:tenant:default:login-ui': JSON.stringify({
+          'login-ui.login_panel_background_filters': 'blur:2;invert:100',
+          'login-ui.login_panel_background_grayscale': true,
+          'login-ui.brand_panel_image_filters': 'grayscale:40;nope:1',
+          'login-ui.brand_panel_image_grayscale': true,
+        }),
+      });
+      const { app, mockEnv } = createTestApp({ settingsKV });
+      const res = await app.request('/api/auth/authentication-methods', { method: 'GET' }, mockEnv);
+      const body = await res.json<{
+        ui: { appearance: Record<string, unknown> };
+      }>();
+      // The switch is a full grayscale first; a grayscale of its own wins; unknown entries drop.
+      expect(body.ui.appearance.loginPanelBackgroundImageFilters).toEqual([
+        { name: 'grayscale', value: 100 },
+        { name: 'blur', value: 2 },
+        { name: 'invert', value: 100 },
+      ]);
+      expect(body.ui.appearance.brandPanelImageFilters).toEqual([{ name: 'grayscale', value: 40 }]);
+    });
+
+    it('takes no unsafe dark logo, and bounds the dimming', async () => {
+      const settingsKV = createMockKV({
+        'settings:tenant:default:login-ui': JSON.stringify({
+          'login-ui.dark_images': JSON.stringify({ logo: 'http://example.com/unsafe.png' }),
+          'login-ui.background_image_dark_dim': 250,
+          'login-ui.login_panel_background_dark_dim': 'lots',
+        }),
+      });
+      const { app, mockEnv } = createTestApp({ settingsKV });
+      const res = await app.request('/api/auth/authentication-methods', { method: 'GET' }, mockEnv);
+      const body = await res.json<{ ui: ServedLoginUi }>();
+      expect(body.ui.appearance.darkImages).toEqual({ logoUrl: null });
+      expect(body.ui.appearance.backgroundImageDarkDim).toBe(100);
+      expect(body.ui.appearance.loginPanelBackgroundDarkDim).toBe(0);
+      expect(body.ui.appearance.brandPanelImageDarkDim).toBe(0);
     });
 
     it('should include meta with cacheTTL and revision', async () => {
@@ -359,6 +485,52 @@ describe('Authentication Methods API', () => {
           },
         },
       });
+    });
+
+    it('keeps only an answer whose lite mode was read from the store', async () => {
+      const liteStore = (snapshotFails: boolean) => ({
+        idFromName: (name: string) => name,
+        get: (name: string) =>
+          name.startsWith('lite-policy-marker:')
+            ? { isEverLiteRpc: async () => true }
+            : {
+                getSnapshotRpc: async (tenantId: string) => {
+                  if (snapshotFails) throw new Error('down');
+                  return {
+                    tenantId,
+                    liteMode: 'always',
+                    humanVerificationRequired: { login: true, signup: false, reauth: false },
+                    policyRevision: 'rev-1',
+                    generation: 1,
+                    updatedAt: 1,
+                  };
+                },
+              },
+      });
+      const run = async (snapshotFails: boolean) => {
+        const edgeCache = createMockEdgeCache();
+        (globalThis as unknown as { caches: unknown }).caches = { default: edgeCache };
+        const settingsKV = createMockKV({
+          'cache:authentication-methods:v1:revision:tenant:default': 'tenant-rev-1',
+        });
+        const { app, mockEnv } = createTestApp({ settingsKV });
+        const res = await app.request(
+          'https://first.test.authrim.com/api/auth/authentication-methods',
+          { method: 'GET' },
+          { ...mockEnv, LITE_POLICY_STORE: liteStore(snapshotFails) }
+        );
+        return { res, edgeCache };
+      };
+
+      const read = await run(false);
+      await expect(read.res.json()).resolves.toMatchObject({ ui: { lite: { mode: 'always' } } });
+      expect(read.edgeCache.put).toHaveBeenCalledTimes(1);
+
+      // The policy cannot be read: the runtimes' answer (unknown, for an ever-lite tenant) is
+      // served, but not kept.
+      const unread = await run(true);
+      await expect(unread.res.json()).resolves.toMatchObject({ ui: { lite: { mode: 'unknown' } } });
+      expect(unread.edgeCache.put).not.toHaveBeenCalled();
     });
 
     it('should emit diagnostic timing when diagnostics are enabled and a session header is present', async () => {
@@ -531,6 +703,87 @@ describe('Authentication Methods API', () => {
   // ===========================================================================
   // Method enable/disable via the tenant's settings
   // ===========================================================================
+
+  describe('environment banner (platform setting)', () => {
+    const get = async (kv: Record<string, string>, extraEnv: Record<string, unknown> = {}) => {
+      const { app, mockEnv } = createTestApp({ settingsKV: createMockKV(kv) });
+      const res = await app.request(
+        '/api/auth/authentication-methods',
+        { method: 'GET' },
+        Object.assign(mockEnv, extraEnv)
+      );
+      expect(res.status).toBe(200);
+      const body: { environmentBanner?: unknown } = await res.json();
+      return body;
+    };
+    const PLATFORM = 'settings:platform:environment-banner';
+
+    it('carries nothing while the banner is off', async () => {
+      const body = await get({});
+      expect(body).not.toHaveProperty('environmentBanner');
+    });
+
+    it('carries the text and its languages only while enabled', async () => {
+      const body = await get({
+        [PLATFORM]: JSON.stringify({
+          'environment_banner.enabled': true,
+          'environment_banner.text': 'This is the staging environment.',
+          'environment_banner.text_localizations': '{"ja":"ステージング環境です"}',
+        }),
+      });
+      expect(body.environmentBanner).toEqual({
+        text: 'This is the staging environment.',
+        textLocalizations: { ja: 'ステージング環境です' },
+        noindex: false,
+      });
+      const off = await get({
+        [PLATFORM]: JSON.stringify({
+          'environment_banner.enabled': false,
+          'environment_banner.text': 'This is the staging environment.',
+        }),
+      });
+      expect(off).not.toHaveProperty('environmentBanner');
+    });
+
+    it('carries noindex alone, without a notice', async () => {
+      const body = await get({}, { ENVIRONMENT_BANNER_NOINDEX: 'true' });
+      expect(body.environmentBanner).toEqual({ noindex: true });
+    });
+
+    it('is built from a fresh read: an isolate holding the old setting does not store it under the new revision', async () => {
+      const kv = createMockKV({
+        [PLATFORM]: JSON.stringify({
+          'environment_banner.enabled': true,
+          'environment_banner.text': 'Old text',
+        }),
+      });
+      const { app, mockEnv } = createTestApp({ settingsKV: kv });
+      // The isolate has read the old document (its ~60 s settings cache now holds it).
+      expect((await readEnvironmentBanner(mockEnv)).text).toBe('Old text');
+      // A save writes the new document; the cached read would still say Old text.
+      await kv.put(
+        PLATFORM,
+        JSON.stringify({
+          'environment_banner.enabled': true,
+          'environment_banner.text': 'New text',
+        })
+      );
+      expect((await readEnvironmentBanner(mockEnv)).text).toBe('Old text');
+      const res = await app.request('/api/auth/authentication-methods', { method: 'GET' }, mockEnv);
+      const body: { environmentBanner?: { text?: string } } = await res.json();
+      expect(body.environmentBanner?.text).toBe('New text');
+    });
+
+    it('is not taken from a tenant document', async () => {
+      const body = await get({
+        'settings:tenant:default:environment-banner': JSON.stringify({
+          'environment_banner.enabled': true,
+          'environment_banner.text': 'Tenant text',
+        }),
+      });
+      expect(body).not.toHaveProperty('environmentBanner');
+    });
+  });
 
   describe('method toggling via SETTINGS KV', () => {
     it('should disable passkey when the tenant turns it off', async () => {
@@ -1256,6 +1509,155 @@ describe('Authentication Methods API', () => {
       );
     });
 
+    describe('federation sources as sign-in options', () => {
+      const automaticIdp = JSON.stringify({
+        runtimeResolution: {
+          mode: 'automatic',
+          roles: ['saml_idp'],
+          idpFieldMappingSetId: 'set-1',
+        },
+      });
+      const serve = (rows: Array<Record<string, unknown>>) => {
+        mockResolveAuthCorePersistenceAdapterFromEnv.mockResolvedValue({
+          query: vi.fn(async () => []),
+        });
+        const query = vi.fn(async () => rows);
+        mockRequireAdminAdapter.mockImplementation(() => ({ query }));
+        return query;
+      };
+      const providersOf = async (settingsKV?: KVNamespace) => {
+        const { app, mockEnv } = createTestApp({ settingsKV });
+        const res = await app.request(
+          '/api/auth/authentication-methods',
+          { method: 'GET' },
+          mockEnv
+        );
+        const body = await res.json<{
+          methods?: { external?: { providers?: Array<Record<string, unknown>> } };
+        }>();
+        return body.methods?.external?.providers ?? [];
+      };
+
+      afterEach(() => {
+        mockRequireAdminAdapter.mockReset();
+      });
+
+      it('offers "sign in through this federation" for a source that can serve IdPs', async () => {
+        const query = serve([
+          { id: 'fed_1', display_name: 'Research Federation', protocol_payload_json: automaticIdp },
+        ]);
+        const providers = await providersOf();
+        expect(providers).toContainEqual(
+          expect.objectContaining({
+            id: 'saml-federation:fed_1',
+            name: 'Research Federation',
+            type: 'saml',
+            startMode: 'saml_sp',
+            startUrl: '/saml/sp/login?federation=fed_1',
+            loginEnabled: true,
+            signupEnabled: true,
+            // A re-authentication asks one known IdP; a federation start has not chosen one.
+            reauthEnabled: false,
+          })
+        );
+        // The stable id used for matching the saved switches stays internal.
+        expect(providers.find((p) => p.id === 'saml-federation:fed_1')).not.toHaveProperty(
+          'stableId'
+        );
+        const [sql, params] = query.mock.calls[0] as unknown as [string, unknown[]];
+        expect(sql).toContain("lifecycle_state = 'active'");
+        // Only a verified runtime snapshot: what runtime resolution itself requires.
+        expect(sql).toContain("d.validation_state = 'valid'");
+        expect(sql).toContain("d.document_type = 'saml_aggregate_runtime_snapshot'");
+        expect(params[0]).toBe('default');
+      });
+
+      it('leaves out sources that cannot serve IdPs: inventory only, SP only, no mapping set, expired', async () => {
+        serve([
+          {
+            id: 'inv',
+            display_name: 'Inventory',
+            protocol_payload_json: JSON.stringify({
+              runtimeResolution: { mode: 'inventory_only', roles: [] },
+            }),
+          },
+          {
+            id: 'sp',
+            display_name: 'SP only',
+            protocol_payload_json: JSON.stringify({
+              runtimeResolution: {
+                mode: 'automatic',
+                roles: ['saml_sp'],
+                spFieldMappingSetId: 's',
+              },
+            }),
+          },
+          {
+            id: 'nomap',
+            display_name: 'No mapping',
+            protocol_payload_json: JSON.stringify({
+              runtimeResolution: { mode: 'automatic', roles: ['saml_idp'] },
+            }),
+          },
+          {
+            id: 'old',
+            display_name: 'Expired',
+            protocol_payload_json: JSON.stringify({
+              ...JSON.parse(automaticIdp),
+              polling: { acceptedValidUntil: '2001-01-01T00:00:00Z' },
+            }),
+          },
+        ]);
+        expect(
+          (await providersOf()).filter((p) => String(p.id).startsWith('saml-federation:'))
+        ).toEqual([]);
+      });
+
+      it('applies the saved sign-in and sign-up switches filed under the source', async () => {
+        serve([
+          { id: 'fed_1', display_name: 'Research Federation', protocol_payload_json: automaticIdp },
+        ]);
+        const kv = createMockKV({
+          'settings:tenant:default:authentication-methods': JSON.stringify({
+            'authentication-methods.external_provider_usage': JSON.stringify([
+              {
+                id: 'saml-federation:fed_1',
+                providerId: 'fed_1',
+                loginEnabled: false,
+                signupEnabled: true,
+                reauthEnabled: false,
+              },
+            ]),
+          }),
+        });
+        const entry = (await providersOf(kv)).find((p) => p.id === 'saml-federation:fed_1');
+        expect(entry).toMatchObject({ loginEnabled: false, signupEnabled: true });
+      });
+
+      it('offers no federation while SAML is off, and no entry when the read fails', async () => {
+        serve([
+          { id: 'fed_1', display_name: 'Research Federation', protocol_payload_json: automaticIdp },
+        ]);
+        const off = createMockKV({
+          'settings:tenant:default:federation': JSON.stringify({
+            'federation.saml_enabled': false,
+          }),
+        });
+        expect(
+          (await providersOf(off)).some((p) => String(p.id).startsWith('saml-federation:'))
+        ).toBe(false);
+
+        mockRequireAdminAdapter.mockImplementation(() => ({
+          query: vi.fn(async () => {
+            throw new Error('database unavailable');
+          }),
+        }));
+        expect((await providersOf()).some((p) => String(p.id).startsWith('saml-federation:'))).toBe(
+          false
+        );
+      });
+    });
+
     describe('the tenant SAML switch', () => {
       const samlRows = () =>
         mockResolveAuthCorePersistenceAdapterFromEnv.mockResolvedValue({
@@ -1946,6 +2348,116 @@ describe('Authentication Methods API', () => {
       }
     );
 
+    it('serves the bars, link and dark colours, dropping colours the pages would not apply', async () => {
+      const settingsKV = createMockKV({
+        'settings:tenant:default:login-ui': JSON.stringify({
+          'login-ui.theme': 'auto',
+          'login-ui.link_color': 'rgb(100%, 0%, 0%)',
+          'login-ui.brand_panel_background_color': '#090d1e61',
+          'login-ui.theme_toggle_background_color': '#111111',
+          'login-ui.language_select_background_color': 'url(x)',
+          'login-ui.header_background_color': '#1f2a44',
+          'login-ui.footer_text_color': 'rgba(10, 20, 30, 0.5)',
+          'login-ui.header_align': 'center',
+          'login-ui.footer_align': 'nowhere',
+          'login-ui.topbar_position': 'header_right',
+          'login-ui.dark_colors': JSON.stringify({
+            accent: '#93aef2',
+            brand_panel_background: '#01020380',
+            theme_toggle_background: '#eeeeee',
+            language_select_background: '#222222',
+            link: 'red',
+          }),
+        }),
+      });
+      const { app, mockEnv } = createTestApp({ settingsKV });
+
+      const res = await app.request('/api/auth/authentication-methods', { method: 'GET' }, mockEnv);
+      const body = await res.json<{ ui: { pageTemplate: Record<string, unknown> } }>();
+
+      expect(res.status).toBe(200);
+      expect(body.ui.pageTemplate).toMatchObject({
+        linkColor: '',
+        brandPanelBackgroundColor: '#090d1e61',
+        themeToggleBackgroundColor: '#111111',
+        languageSelectBackgroundColor: '',
+        headerBackgroundColor: '#1f2a44',
+        footerTextColor: 'rgba(10, 20, 30, 0.5)',
+        headerAlign: 'center',
+        footerAlign: 'center',
+        topbarPosition: 'header_right',
+        darkColors: {
+          accent: '#93aef2',
+          brand_panel_background: '#01020380',
+          theme_toggle_background: '#eeeeee',
+          language_select_background: '#222222',
+        },
+      });
+    });
+
+    it('serves the light colours of a tenant fixed to dark mode as its dark ones until it has a dark set', async () => {
+      const request = async (settings: Record<string, string>) => {
+        const settingsKV = createMockKV({
+          'settings:tenant:default:login-ui': JSON.stringify({
+            'login-ui.theme': 'dark',
+            'login-ui.background_color': '#101820',
+            'login-ui.accent_color': '#ff8800',
+            'login-ui.title_color': 'white',
+            ...settings,
+          }),
+        });
+        const { app, mockEnv } = createTestApp({ settingsKV });
+        const res = await app.request(
+          '/api/auth/authentication-methods',
+          { method: 'GET' },
+          mockEnv
+        );
+        const body = await res.json<{ ui: { pageTemplate: { darkColors: unknown } } }>();
+        return body.ui.pageTemplate.darkColors;
+      };
+      // No dark set yet: the colours it set, as they are served, are its dark ones.
+      expect(await request({})).toEqual({
+        background: '#101820',
+        accent: '#ff8800',
+        title: 'white',
+      });
+      // A dark set of its own, even an empty one: the light colours stay light.
+      expect(await request({ 'login-ui.dark_colors': '' })).toEqual({});
+      expect(await request({ 'login-ui.theme': 'auto' })).toEqual({});
+    });
+
+    it('carries the light colours over once, from the scope that sets them', async () => {
+      const settingsKV = createMockKV({
+        'settings:platform:login-ui': JSON.stringify({
+          'login-ui.theme': 'dark',
+          'login-ui.background_color': '#111111',
+        }),
+        'settings:tenant:default:login-ui': JSON.stringify({
+          'login-ui.background_color': '#222222',
+        }),
+      });
+      const { app, mockEnv } = createTestApp({ settingsKV });
+      const res = await app.request('/api/auth/authentication-methods', { method: 'GET' }, mockEnv);
+      const body = await res.json<{ ui: { pageTemplate: { darkColors: unknown } } }>();
+      expect(body.ui.pageTemplate.darkColors).toEqual({ background: '#222222' });
+    });
+
+    it('keeps a dark set written at the platform, even an empty one', async () => {
+      const settingsKV = createMockKV({
+        'settings:platform:login-ui': JSON.stringify({
+          'login-ui.theme': 'dark',
+          'login-ui.dark_colors': '',
+        }),
+        'settings:tenant:default:login-ui': JSON.stringify({
+          'login-ui.background_color': '#222222',
+        }),
+      });
+      const { app, mockEnv } = createTestApp({ settingsKV });
+      const res = await app.request('/api/auth/authentication-methods', { method: 'GET' }, mockEnv);
+      const body = await res.json<{ ui: { pageTemplate: { darkColors: unknown } } }>();
+      expect(body.ui.pageTemplate.darkColors).toEqual({});
+    });
+
     it('keeps a tenant accent the pages apply over the platform accent', async () => {
       const settingsKV = createMockKV({
         'settings:platform:login-ui': JSON.stringify({ 'login-ui.accent_color': '#2563eb' }),
@@ -2040,8 +2552,16 @@ describe('Authentication Methods API', () => {
         'settings:tenant:default:login-ui': JSON.stringify({
           'login-ui.theme': 'dark',
           'login-ui.variant': 'navy',
-          'login-ui.theme_template': 'fullbleed-glass',
-          'login-ui.page_layout': 'fullbleed_card',
+          'login-ui.template': 'split',
+          'login-ui.palette': 'swiss-grid',
+          'login-ui.theme_fixed': true,
+          'login-ui.form_area_color': '#ffffff80',
+          'login-ui.form_frame': 'card',
+          'login-ui.header_name': 'My App Console',
+          'login-ui.brand_panel_logo_display': 'text',
+          'login-ui.background_image_opacity': 35,
+          'login-ui.brand_panel_image_url': 'https://example.com/brand.jpg',
+          'login-ui.brand_panel_image_opacity': 55,
           'login-ui.font_family': 'mono',
           'login-ui.font_scale': 'spacious',
           'login-ui.background_color': '#0b1220',
@@ -2118,9 +2638,16 @@ describe('Authentication Methods API', () => {
       expect(body.ui.branding.brandName).toBe('My App');
       expect(body.ui.branding.logoUrl).toBe('https://example.com/logo.png');
       expect(body.ui.branding.faviconUrl).toBe('https://example.com/favicon.ico');
+      expect((body as { ui: ServedLoginUi }).ui.themeFixed).toBe(true);
+      expect((body as { ui: ServedLoginUi }).ui.branding.headerName).toBe('My App Console');
       expect(body.ui.themeTemplate).toBe('fullbleed-glass');
       expect(body.ui.pageTemplate).toMatchObject({
-        layout: 'fullbleed_card',
+        template: 'split',
+        palette: 'swiss-grid',
+        layout: 'split_panel',
+        formAreaColor: '#ffffff80',
+        formFrame: 'card',
+        brandPanelLogoDisplay: 'text',
         fontFamily: 'mono',
         fontScale: 'spacious',
         backgroundColor: '#0b1220',
@@ -2157,6 +2684,11 @@ describe('Authentication Methods API', () => {
       expect(body.ui.supportedLocales).toEqual(['en', 'ja', 'fr']);
       expect(body.ui.defaultLocale).toBe('fr');
       expect(body.ui.appearance.backgroundImageUrl).toBe('https://example.com/bg.jpg');
+      expect((body as { ui: ServedLoginUi }).ui.appearance.backgroundImageOpacity).toBe(35);
+      expect((body as { ui: ServedLoginUi }).ui.appearance.brandPanelImageUrl).toBe(
+        'https://example.com/brand.jpg'
+      );
+      expect((body as { ui: ServedLoginUi }).ui.appearance.brandPanelImageOpacity).toBe(55);
       expect(body.ui.appearance.loginPanelBackgroundImageUrl).toBe('https://example.com/panel.jpg');
       expect(body.ui.appearance.thumbnailUrl).toBe('https://example.com/thumb.webp');
       expect(body.ui.appearance.customCss).toBe('.auth-page { background: #fff; }');
@@ -2228,6 +2760,303 @@ describe('Authentication Methods API', () => {
   });
 
   // ===========================================================================
+  // Template / palette / theme parity fields
+  // ===========================================================================
+
+  describe('Login UI template, palette and theme parity', () => {
+    async function getUi(
+      tenantLoginUi: Record<string, unknown>,
+      extra: Record<string, string> = {}
+    ): Promise<ServedLoginUi> {
+      const settingsKV = createMockKV({
+        'settings:tenant:default:login-ui': JSON.stringify(tenantLoginUi),
+        ...extra,
+      });
+      const { app, mockEnv } = createTestApp({ settingsKV });
+      const res = await app.request('/api/auth/authentication-methods', { method: 'GET' }, mockEnv);
+      expect(res.status).toBe(200);
+      return (await res.json<{ ui: ServedLoginUi }>()).ui;
+    }
+
+    it.each(['standard', 'split', 'minimal'])('serves the template %s', async (template) => {
+      const ui = await getUi({ 'login-ui.template': template });
+      expect(ui.pageTemplate.template).toBe(template);
+      expect(ui.pageTemplate.layout).toBe(template === 'split' ? 'split_panel' : 'centered_card');
+    });
+
+    it.each(['clean', 'classic', 'swiss-grid', 'glass', 'clear-glass'])(
+      'serves the palette %s',
+      async (palette) => {
+        const ui = await getUi({ 'login-ui.palette': palette });
+        expect(ui.pageTemplate.palette).toBe(palette);
+      }
+    );
+
+    it.each([
+      // An older Login UI build knows only the four old names: it gets the nearest one it has.
+      ['classic', 'standard', 'classic'],
+      ['clean', 'standard', 'clean'],
+      ['clean', 'split', 'split-brand-panel'],
+      ['swiss-grid', 'standard', 'fullbleed-glass'],
+      ['glass', 'standard', 'clean'],
+      ['glass', 'split', 'split-brand-panel'],
+      ['clear-glass', 'standard', 'clean'],
+      ['clear-glass', 'split', 'split-brand-panel'],
+    ])(
+      'sends the palette %s on the %s template as the old name %s',
+      async (palette, template, legacy) => {
+        const ui = await getUi({ 'login-ui.palette': palette, 'login-ui.template': template });
+        expect(ui.themeTemplate).toBe(legacy);
+      }
+    );
+
+    it.each(['neon', 'meridian', 'flat'])(
+      'falls back to Clean for unsupported palette %s',
+      async (palette) => {
+        const ui = await getUi({ 'login-ui.template': 'fullbleed', 'login-ui.palette': palette });
+        expect(ui.pageTemplate.template).toBe('standard');
+        expect(ui.pageTemplate.palette).toBe('clean');
+      }
+    );
+
+    it('never returns fullbleed_card as the layout', async () => {
+      const ui = await getUi({ 'login-ui.page_layout': 'fullbleed_card' });
+      expect(ui.pageTemplate.layout).toBe('centered_card');
+      expect(ui.pageTemplate.template).toBe('standard');
+    });
+
+    it('derives the template from the deprecated page_layout only when template was never set', async () => {
+      expect((await getUi({ 'login-ui.page_layout': 'split_panel' })).pageTemplate.template).toBe(
+        'split'
+      );
+      expect((await getUi({ 'login-ui.page_layout': 'centered_card' })).pageTemplate.template).toBe(
+        'standard'
+      );
+      const both = await getUi({
+        'login-ui.page_layout': 'split_panel',
+        'login-ui.template': 'minimal',
+      });
+      expect(both.pageTemplate.template).toBe('minimal');
+    });
+
+    it.each([
+      ['classic', 'classic'],
+      ['clean', 'clean'],
+      ['split-brand-panel', 'clean'],
+      // The old Full-bleed glass is Swiss Grid now; `glass` is a new palette.
+      ['fullbleed-glass', 'swiss-grid'],
+    ])(
+      'derives the palette from the deprecated theme_template %s as %s',
+      async (legacy, palette) => {
+        expect((await getUi({ 'login-ui.theme_template': legacy })).pageTemplate.palette).toBe(
+          palette
+        );
+      }
+    );
+
+    it('prefers the palette over the deprecated theme_template', async () => {
+      const ui = await getUi({
+        'login-ui.theme_template': 'classic',
+        'login-ui.palette': 'clean',
+      });
+      expect(ui.pageTemplate.palette).toBe('clean');
+    });
+
+    it('inherits a platform template when the tenant sets nothing', async () => {
+      const ui = await getUi(
+        {},
+        {
+          'settings:platform:login-ui': JSON.stringify({
+            'login-ui.template': 'minimal',
+            'login-ui.palette': 'clean',
+          }),
+        }
+      );
+      expect(ui.pageTemplate.template).toBe('minimal');
+      expect(ui.pageTemplate.palette).toBe('clean');
+    });
+
+    it('serves auto, light and dark as the theme mode and rejects other values', async () => {
+      for (const mode of ['auto', 'light', 'dark']) {
+        expect((await getUi({ 'login-ui.theme': mode })).theme).toBe(mode);
+      }
+      expect((await getUi({ 'login-ui.theme': 'sepia' })).theme).toBe('auto');
+    });
+
+    it('serves theme_fixed as a boolean and falls back for junk', async () => {
+      const dark = { 'login-ui.theme': 'dark' };
+      expect((await getUi({ ...dark, 'login-ui.theme_fixed': true })).themeFixed).toBe(true);
+      expect((await getUi({ ...dark, 'login-ui.theme_fixed': 'true' })).themeFixed).toBe(true);
+      expect((await getUi({ ...dark, 'login-ui.theme_fixed': 'yes' })).themeFixed).toBe(false);
+    });
+
+    it('fixes only a light or dark mode: theme_fixed is ignored while the theme is auto', async () => {
+      expect((await getUi({ 'login-ui.theme_fixed': true })).themeFixed).toBe(false);
+      expect(
+        (await getUi({ 'login-ui.theme': 'auto', 'login-ui.theme_fixed': true })).themeFixed
+      ).toBe(false);
+      expect(
+        (await getUi({ 'login-ui.theme': 'light', 'login-ui.theme_fixed': true })).themeFixed
+      ).toBe(true);
+    });
+
+    it('serves form_frame, full unless the card is chosen, and full for junk', async () => {
+      expect((await getUi({})).pageTemplate.formFrame).toBe('full');
+      expect((await getUi({ 'login-ui.form_frame': 'card' })).pageTemplate.formFrame).toBe('card');
+      expect((await getUi({ 'login-ui.form_frame': 'full' })).pageTemplate.formFrame).toBe('full');
+      expect((await getUi({ 'login-ui.form_frame': 'floating' })).pageTemplate.formFrame).toBe(
+        'full'
+      );
+    });
+
+    it('serves header_name and brand_panel_logo_display', async () => {
+      const ui = await getUi({
+        'login-ui.header_name': '  Console  ',
+        'login-ui.brand_panel_logo_display': 'hidden',
+      });
+      expect(ui.branding.headerName).toBe('Console');
+      expect(ui.pageTemplate.brandPanelLogoDisplay).toBe('hidden');
+      const junk = await getUi({ 'login-ui.brand_panel_logo_display': 'sideways' });
+      expect(junk.pageTemplate.brandPanelLogoDisplay).toBe('inherit');
+    });
+
+    it.each(['form_bottom_left', 'form_bottom_center', 'form_bottom_right'])(
+      'serves the topbar position %s',
+      async (position) => {
+        expect(
+          (await getUi({ 'login-ui.topbar_position': position })).pageTemplate.topbarPosition
+        ).toBe(position);
+      }
+    );
+
+    it('bounds the image opacities to 0-100 and falls back for junk', async () => {
+      const high = await getUi({
+        'login-ui.background_image_opacity': 250,
+        'login-ui.brand_panel_image_opacity': -5,
+      });
+      expect(high.appearance.backgroundImageOpacity).toBe(100);
+      expect(high.appearance.brandPanelImageOpacity).toBe(0);
+      const text = await getUi({ 'login-ui.background_image_opacity': '40' });
+      expect(text.appearance.backgroundImageOpacity).toBe(40);
+      const junk = await getUi({
+        'login-ui.background_image_opacity': 'lots',
+        'login-ui.brand_panel_image_opacity': null,
+      });
+      expect(junk.appearance.backgroundImageOpacity).toBe(100);
+      expect(junk.appearance.brandPanelImageOpacity).toBe(100);
+    });
+
+    it('ignores an inherited property name as the deprecated theme_template', async () => {
+      for (const legacy of ['constructor', 'toString', '__proto__']) {
+        const ui = await getUi({ 'login-ui.theme_template': legacy });
+        expect(ui.pageTemplate.palette, legacy).toBe('clean');
+      }
+    });
+
+    it('treats an empty or blank opacity as unset and keeps the inherited value', async () => {
+      const inherited = {
+        'settings:platform:login-ui': JSON.stringify({
+          'login-ui.background_image_opacity': 80,
+          'login-ui.brand_panel_image_opacity': 70,
+        }),
+      };
+      for (const blank of ['', '   ']) {
+        const ui = await getUi(
+          {
+            'login-ui.background_image_opacity': blank,
+            'login-ui.brand_panel_image_opacity': blank,
+          },
+          inherited
+        );
+        expect(ui.appearance.backgroundImageOpacity, JSON.stringify(blank)).toBe(80);
+        expect(ui.appearance.brandPanelImageOpacity, JSON.stringify(blank)).toBe(70);
+      }
+    });
+
+    it('validates the brand panel image URL like the other image URLs', async () => {
+      const valid = await getUi({ 'login-ui.brand_panel_image_url': 'https://example.com/a.png' });
+      expect(valid.appearance.brandPanelImageUrl).toBe('https://example.com/a.png');
+      const asset = '/api/assets/tenant_1/login-ui/panel-background/abc.webp';
+      expect(
+        (await getUi({ 'login-ui.brand_panel_image_url': asset })).appearance.brandPanelImageUrl
+      ).toBe(asset);
+      for (const bad of ['http://example.com/a.png', 'javascript:alert(1)', '/api/assets/x/../y']) {
+        expect(
+          (await getUi({ 'login-ui.brand_panel_image_url': bad })).appearance.brandPanelImageUrl
+        ).toBeNull();
+      }
+    });
+
+    it('accepts a shared background preset path for the images, and serves the grayscale flags', async () => {
+      const preset = '/api/assets/presets/login-ui/backgrounds/nature/hatenohama-day.webp';
+      const ui = await getUi({
+        'login-ui.background_image_url': preset,
+        'login-ui.brand_panel_image_url': preset,
+        'login-ui.login_panel_background_image_url': preset,
+        'login-ui.background_image_grayscale': true,
+        'login-ui.brand_panel_image_grayscale': 'true',
+      });
+      expect(ui.appearance.backgroundImageUrl).toBe(preset);
+      expect(ui.appearance.brandPanelImageUrl).toBe(preset);
+      expect(ui.appearance.loginPanelBackgroundImageUrl).toBe(preset);
+      expect(ui.appearance.backgroundImageGrayscale).toBe(true);
+      expect(ui.appearance.brandPanelImageGrayscale).toBe(true);
+      expect(ui.pageTemplate.loginPanelBackgroundGrayscale).toBe(false);
+      expect(
+        (
+          await getUi({
+            'login-ui.background_image_url': '/api/assets/presets/login-ui/backgrounds/x/../a.webp',
+          })
+        ).appearance.backgroundImageUrl
+      ).toBeNull();
+    });
+
+    it('accepts 8-digit hex for the page colours and the form area colour', async () => {
+      const ui = await getUi({
+        'login-ui.background_color': '#0b122080',
+        'login-ui.title_color': '#111827cc',
+        'login-ui.text_color': '#1f2937FF',
+        'login-ui.copy_color': '#4b556380',
+        'login-ui.form_area_color': '#ffffff99',
+      });
+      expect(ui.pageTemplate).toMatchObject({
+        backgroundColor: '#0b122080',
+        titleColor: '#111827cc',
+        textColor: '#1f2937FF',
+        copyColor: '#4b556380',
+        formAreaColor: '#ffffff99',
+      });
+    });
+
+    it('drops malformed hex colours (5, 7 and 9 digits) and non-colours', async () => {
+      const ui = await getUi({
+        'login-ui.background_color': '#12345',
+        'login-ui.title_color': '#1234567',
+        'login-ui.text_color': '#123456789',
+        'login-ui.form_area_color': 'url(x)',
+      });
+      expect(ui.pageTemplate).toMatchObject({
+        backgroundColor: '',
+        titleColor: '',
+        textColor: '',
+        formAreaColor: '',
+      });
+    });
+
+    it('keeps the accent colour opaque-only', async () => {
+      expect((await getUi({ 'login-ui.accent_color': '#336699' })).pageTemplate.accentColor).toBe(
+        '#336699'
+      );
+      expect((await getUi({ 'login-ui.accent_color': '#abc' })).pageTemplate.accentColor).toBe(
+        '#abc'
+      );
+      expect((await getUi({ 'login-ui.accent_color': '#336699cc' })).pageTemplate.accentColor).toBe(
+        ''
+      );
+    });
+  });
+
+  // ===========================================================================
   // Error handling
   // ===========================================================================
 
@@ -2279,7 +3108,7 @@ describe('Authentication Methods API', () => {
       expect(res.status).toBe(200);
       const body = (await res.json()) as any;
 
-      expect(body.ui.theme).toBe('light');
+      expect(body.ui.theme).toBe('auto');
       // The colour variants are gone: a value stored before is not served.
       expect(body.ui).not.toHaveProperty('variant');
       expect(body.ui.appearance.footerLinks).toEqual([]);

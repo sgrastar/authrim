@@ -1,3 +1,5 @@
+import { executeTenantMapping } from '@authrim/ar-lib-core/services/mapping-hash';
+import { runtimeMappingSnapshotMatches } from '@authrim/ar-lib-core/services/mapping-snapshot-equivalence';
 /**
  * Attribute Verification Routes
  *
@@ -14,6 +16,7 @@
  * Important: This is NOT for login - VC is used as attribute proof only.
  */
 
+import { isConfiguredShard } from '../../utils/configured-shard';
 import type { Context } from 'hono';
 import type { Env, VPRequestState } from '../../types';
 import {
@@ -24,13 +27,14 @@ import {
   getTenantIdFromContext,
   resolveAuthCorePersistenceAdapterFromEnv,
   introspectTokenFromContext,
+  introspectedTokenClient,
+  resolveIntrospectedAccountUserId,
   requireDedicatedAdminDatabaseAdapter,
   resolveRuntimeIdentityMappingBinding,
   executeServerFlow,
   getActiveAccessTokenProtectedResourceContext,
 } from '@authrim/ar-lib-core';
 import type { FlowRuntimeContract } from '@authrim/ar-lib-core';
-import { executeRuntimeMapping } from '@authrim/ar-lib-field-mapping/runtime';
 import type { SourceValueEnvelope } from '@authrim/ar-lib-field-mapping/contract';
 import { getRequestIssuerUrl, getRequestVerifierIdentifier } from '../../request-identifiers';
 import {
@@ -121,7 +125,10 @@ async function buildMappedAttributePolicy(
       fieldMappingVersionId: request.verificationMappingVersionId,
     }
   );
-  if (!binding || binding.mappingSnapshotHash !== request.verificationMappingSnapshotHash) {
+  if (
+    !binding ||
+    !runtimeMappingSnapshotMatches(binding, request.verificationMappingSnapshotHash)
+  ) {
     throw new Error('vp_mapping_snapshot_unavailable');
   }
   const sourceRefs = new Map(
@@ -146,8 +153,9 @@ async function buildMappedAttributePolicy(
     }
     if (value !== undefined && value !== null) sourceValues.push({ value, sourceRef: ref });
   }
-  const mapped = executeRuntimeMapping({
+  const mapped = await executeTenantMapping(c.env, request.tenantId, {
     catalog: binding.catalog,
+    graphRules: binding.graphRules,
     sourceValues,
     edges: binding.edges,
     transforms: binding.transforms,
@@ -300,7 +308,10 @@ export async function initiateAttributeVerification(
         fieldMappingVersionId: profile.verification_mapping_version_id,
       }
     );
-    if (!mapping || mapping.mappingSnapshotHash !== profile.verification_mapping_snapshot_hash) {
+    if (
+      !mapping ||
+      !runtimeMappingSnapshotMatches(mapping, profile.verification_mapping_snapshot_hash)
+    ) {
       return c.json(
         { error: 'invalid_request', error_description: 'Verification mapping is unavailable' },
         409
@@ -423,7 +434,10 @@ export async function attributeVerifyResponse(c: Context<{ Bindings: Env }>): Pr
 
     // Get VP request from Durable Object
     const tenantId = getTenantIdFromContext(c);
-    const { stub } = getVPRequestStoreById(c.env, body.state, tenantId);
+    const { stub, resolution } = getVPRequestStoreById(c.env, body.state, tenantId);
+    if (!(await isConfiguredShard(c.env, tenantId, resolution))) {
+      return c.json({ error: 'invalid_request', error_description: 'VP request unavailable' }, 400);
+    }
     const reserveResponse = await stub.fetch(
       new Request('https://internal/reserve', {
         method: 'POST',
@@ -709,7 +723,7 @@ export async function getAttributes(c: Context<{ Bindings: Env }>): Promise<Resp
           fieldMappingVersionId: verification.mapping_version_id,
         }
       ).catch(() => null);
-      if (!binding || binding.mappingSnapshotHash !== verification.mapping_snapshot_hash) {
+      if (!binding || !runtimeMappingSnapshotMatches(binding, verification.mapping_snapshot_hash)) {
         await verificationRepo.invalidateVerification(
           userInfo.tenantId,
           verification.id,
@@ -724,7 +738,8 @@ export async function getAttributes(c: Context<{ Bindings: Env }>): Promise<Resp
     );
 
     return c.json({
-      user_id: userInfo.userId,
+      // The sub the token carries (the one the app was given), never the account's internal id.
+      user_id: userInfo.presentedSub,
       attributes,
     });
   } catch (error) {
@@ -750,22 +765,33 @@ export async function getAttributes(c: Context<{ Bindings: Env }>): Promise<Resp
 async function validateAccessToken(
   c: Context<{ Bindings: Env }>,
   forceOnlineCheck = false
-): Promise<{ userId: string; tenantId: string } | null> {
+): Promise<{ userId: string; presentedSub: string; tenantId: string } | null> {
   try {
     if (!forceOnlineCheck) {
       const protectedContext = getActiveAccessTokenProtectedResourceContext(c);
       if (protectedContext) {
-        return { userId: protectedContext.subject, tenantId: protectedContext.tenantId };
+        const presented = protectedContext.claims.sub;
+        return {
+          userId: protectedContext.subject,
+          presentedSub: typeof presented === 'string' ? presented : protectedContext.subject,
+          tenantId: protectedContext.tenantId,
+        };
       }
     }
-    const result = await introspectTokenFromContext(
-      c as unknown as Parameters<typeof introspectTokenFromContext>[0]
-    );
+    const introspectionContext = c as unknown as Parameters<typeof introspectTokenFromContext>[0];
+    const result = await introspectTokenFromContext(introspectionContext, {
+      allowSubjectReference: true,
+    });
     if (!result.valid || !result.claims) {
       return null;
     }
     const payload = result.claims as Record<string, unknown>;
-    const subject = typeof payload.sub === 'string' ? payload.sub : '';
+    // The account the token is for: opened from the reference of a pairwise app's token.
+    const subject =
+      resolveIntrospectedAccountUserId(
+        result,
+        await introspectedTokenClient(introspectionContext, result)
+      ) ?? '';
     const tenantId = typeof payload.tenant_id === 'string' ? payload.tenant_id : '';
     if (!subject || tenantId !== getTenantIdFromContext(c)) return null;
     const expectedAudience =
@@ -774,7 +800,7 @@ async function validateAccessToken(
     if (!audiences.includes(expectedAudience)) return null;
     const scopes = typeof payload.scope === 'string' ? payload.scope.split(/\s+/u) : [];
     if (!scopes.includes('vc.attribute')) return null;
-    return { userId: subject, tenantId };
+    return { userId: subject, presentedSub: String(payload.sub), tenantId };
   } catch (e) {
     standaloneLog.error('Access token validation failed', {}, e as Error);
     return null;
@@ -821,8 +847,9 @@ function buildPresentationDefinition(
 /**
  * Build authorization request URL for wallet
  *
- * OpenID4VP 1.0: Supports both inline presentation_definition and URI reference.
- * Uses inline for small PDs (< 2KB), URI reference for larger ones.
+ * The request is always `direct_post` with an inline presentation definition, so the wallet
+ * answers at `response_uri`. OpenID4VP 1.0: small definitions (< 2KB) travel inline, larger ones by
+ * URI reference.
  */
 function buildAuthorizationRequestUrl(
   c: Context<{ Bindings: Env }>,
@@ -835,29 +862,14 @@ function buildAuthorizationRequestUrl(
     response_mode: vpRequest.responseMode,
     nonce: vpRequest.nonce,
     state: vpRequest.id,
+    response_uri: vpRequest.responseUri,
   });
 
-  // OpenID4VP 1.0: Use response_uri for direct_post, redirect_uri for fragment/query
-  if (vpRequest.responseMode === 'direct_post' || vpRequest.responseMode === 'direct_post.jwt') {
-    params.set('response_uri', vpRequest.responseUri);
-  } else {
-    params.set('redirect_uri', vpRequest.responseUri);
-  }
-
-  // OpenID4VP 1.0: Support both inline and URI reference for presentation_definition
-  // Use inline for small PDs (< 2KB), URI reference for larger ones
   const MAX_INLINE_PD_SIZE = 2048;
-  if (vpRequest.presentationDefinition) {
-    const pdJson = JSON.stringify(vpRequest.presentationDefinition);
-    if (pdJson.length < MAX_INLINE_PD_SIZE) {
-      // Inline presentation definition (more efficient for small PDs)
-      params.set('presentation_definition', pdJson);
-    } else {
-      // URI reference for large presentation definitions
-      params.set('presentation_definition_uri', `${baseUrl}/vp/pd/${vpRequest.id}`);
-    }
+  const pdJson = JSON.stringify(vpRequest.presentationDefinition);
+  if (pdJson.length < MAX_INLINE_PD_SIZE) {
+    params.set('presentation_definition', pdJson);
   } else {
-    // Fallback to URI reference when PD not provided inline
     params.set('presentation_definition_uri', `${baseUrl}/vp/pd/${vpRequest.id}`);
   }
 

@@ -1,5 +1,6 @@
 import {
   derivePluginInstallationId,
+  getTenantCapabilityState,
   requireDedicatedAdminDatabaseAdapter,
   type Env,
 } from '@authrim/ar-lib-core';
@@ -70,6 +71,7 @@ import {
   ADMIN_ROLES_DATASET,
   createTenantBackupRestoreAuthorityGuard,
 } from './tenant-backup-restore-authority';
+import { loadBundlePlatformProfileWarnings } from './tenant-backup-platform-profile-warnings';
 import { createTenantBackupGuestAuthority } from './tenant-backup-guest-authority';
 import type { createProductionGuestRestoreAuthority } from './tenant-backup-guest-authority-production';
 
@@ -163,9 +165,9 @@ export function createPhase8TenantBackupInstalledAdapter(
       }
     | {
         planned?: never;
-        loadPlanned(
+        loadPlanned: (
           context: TenantBackupStepContext
-        ): Promise<readonly PlannedInstalledSqliteDataset[]>;
+        ) => Promise<readonly PlannedInstalledSqliteDataset[]>;
       }
   )
 ) {
@@ -308,6 +310,7 @@ export function createPhase8TenantBackupInstalledAdapter(
     database,
     logEnv: input.env,
     now,
+    capabilityState: (capability) => getTenantCapabilityState(input.env, capability),
     // The bundle's own role definitions, from the validated input under the sealed restore plan.
     loadBundleRoles: async (context) => {
       const datasets = await validatedInput.loadValidatedSqliteDatasets(context);
@@ -475,6 +478,9 @@ export function createPhase8TenantBackupInstalledAdapter(
       validatedInput.isDatasetSelected(context, planDigest, datasetId),
     ...r2Objects,
     ...icebergRestores,
+    // The port itself is requester-agnostic; a restore holds the record to the requester's recorded
+    // authority first (built-in notifier configuration needs `email_provider_config`).
+    importPlugin: restoreAuthority.wrapPluginImport(input.ports.otherStores.importPlugin),
     restoreAdminEnvelope: (...args: Parameters<typeof adminEnvelopes.restoreAdminEnvelope>) =>
       adminEnvelopes.restoreAdminEnvelope(...args),
     verifyAdminEnvelope: (...args: Parameters<typeof adminEnvelopes.verifyAdminEnvelope>) =>
@@ -486,8 +492,16 @@ export function createPhase8TenantBackupInstalledAdapter(
     env: input.env,
     planned: input.planned ?? [],
     now: input.now,
+    wrapRecordPolicies: (recordPolicies) => restoreAuthority.wrapRecords(recordPolicies),
     ports: {
       ...input.ports,
+      loadPreviewWarnings: (context, planDigest) =>
+        loadBundlePlatformProfileWarnings({
+          validatedInput,
+          admin: database,
+          context,
+          planDigest,
+        }),
       rowTransform,
       otherStores,
       cleanup: {
@@ -610,7 +624,7 @@ export function createPhase8TenantBackupInstalledAdapter(
           const rule = tenantDatasetSelectionRule(dataset.kind, context.selection);
           if (rule.action !== 'selected' && rule.action !== 'resolve_references') continue;
           targets.push({
-            datasetId: dataset.id as TenantBackupR2PlanTarget['datasetId'],
+            datasetId: dataset.id,
             port,
             snapshotId: await tenantBackupRecordSnapshotId(context, port.resourceId),
           });

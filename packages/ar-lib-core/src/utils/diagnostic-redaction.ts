@@ -254,6 +254,10 @@ const SECRET_KEYS = new Set([
   'idtoken',
   'refreshtoken',
   'codeverifier',
+  'flowauthorization',
+  'flowsessionid',
+  'finalartifact',
+  'codedata',
   'clientsecret',
   'clientassertion',
   'assertion',
@@ -1372,6 +1376,118 @@ function redactCredentials(text: string): string {
     }
     return `${scheme}${space}[TOKEN_REDACTED]`;
   });
+}
+
+/**
+ * Request paths with a segment that is a bearer secret, as the router's segments (each one
+ * percent-decoded): a credential offer's pre-authorized code (`/vci/offers/<code>`), and a
+ * provider data deletion request's confirmation code (`/(auth|api)/external/<provider>/
+ * data-deletion/<code>`), which opens the request's status. Each rule names the index of the
+ * secret segment when the path is one of them.
+ */
+const SECRET_PATH_RULES: readonly ((segments: readonly string[]) => number | null)[] = [
+  (s) => (s[0] === 'vci' && s[1] === 'offers' && s[2] ? 2 : null),
+  (s) =>
+    (s[0] === 'auth' || s[0] === 'api') &&
+    s[1] === 'external' &&
+    s[2] &&
+    s[3] === 'data-deletion' &&
+    s[4]
+      ? 4
+      : null,
+];
+
+function decodeSegment(segment: string): string {
+  try {
+    return decodeURIComponent(segment);
+  } catch {
+    return segment;
+  }
+}
+
+/**
+ * Request path safe to log: segments that carry a credential (`/vci/offers/<pre-authorized
+ * code>`, `/auth/external/<provider>/data-deletion/<confirmation code>`) are replaced,
+ * everything else is returned unchanged.
+ *
+ * The path is matched segment by segment as the router reads it: each segment percent-decoded
+ * on its own (an encoded `/` inside one, as in a provider slug, stays inside it), and empty
+ * segments (repeated slashes) skipped, so `/%61uth/external/...` is no way around it. A path
+ * that matches is written with its segments as they came (repeated slashes collapsed).
+ */
+export function redactSecretPathSegments(path: string): string {
+  if (!path.startsWith('/')) return path;
+  const raw = path.slice(1).split('/');
+  // A trailing empty segment is kept (it is not one of the secret ones); others are skipped.
+  const kept = raw.filter((segment, index) => segment !== '' || index === raw.length - 1);
+  const decoded = kept.map(decodeSegment);
+  for (const rule of SECRET_PATH_RULES) {
+    const secret = rule(decoded);
+    if (secret !== null) {
+      return `/${kept.map((segment, index) => (index === secret ? '[REDACTED]' : segment)).join('/')}`;
+    }
+  }
+  return path;
+}
+
+/**
+ * Query parameters that are secret only in an access log line. `response_code` is also a plain
+ * status name elsewhere (see isSecretName), so it is not a secret name in general; in a URL it is
+ * the one-time code a wallet login redirect carries back to the console. `user_code` is the
+ * confirmation code of a device authorization link (`verification_uri_complete`).
+ */
+const LOG_LINE_SECRET_QUERY_NAMES = new Set(['response_code', 'user_code']);
+
+function decodeQueryName(raw: string): string {
+  try {
+    return decodeURIComponent(raw.replace(/\+/gu, ' '));
+  } catch {
+    return raw;
+  }
+}
+
+/**
+ * The query string of an access log path (without its `?`), with the WHOLE value of every secret
+ * parameter replaced. It is read the way a server reads it: items split at `&`, name and value at
+ * the item's first `=`, the name percent-decoded (`response%5Fcode`).
+ */
+function redactLogLineQuery(query: string): string {
+  return query
+    .split('&')
+    .map((item) => {
+      const equals = item.indexOf('=');
+      if (equals < 0) return item;
+      const name = decodeQueryName(item.slice(0, equals));
+      return LOG_LINE_SECRET_QUERY_NAMES.has(name.toLowerCase()) || isSecretName(name)
+        ? `${item.slice(0, equals)}=[REDACTED]`
+        : item;
+    })
+    .join('&');
+}
+
+/**
+ * An access log line (hono/logger: `<-- GET /path`, `--> GET /path 200 3ms`) safe to write: each
+ * path in it as redactSecretPathSegments leaves it, and the values of secret query parameters
+ * (`response_code`, `code`, ...) replaced.
+ */
+export function redactSecretPathsInLogLine(line: string): string {
+  return line
+    .split(' ')
+    .map((part) => {
+      if (!part.startsWith('/')) return part;
+      // hono/logger prints the query string too (`/admin/login/wallet?response_code=...`).
+      const query = part.indexOf('?');
+      if (query < 0) return redactSecretPathSegments(part);
+      const redacted = redactLogLineQuery(part.slice(query + 1));
+      return `${redactSecretPathSegments(part.slice(0, query))}?${redacted}`;
+    })
+    .join(' ');
+}
+
+/** hono/logger's print function, with the secret path segments redacted. */
+export function redactingAccessLogPrinter(message: string, ...rest: string[]): void {
+  // eslint-disable-next-line no-console -- hono/logger's own printer is console.log
+  console.log(redactSecretPathsInLogLine(message), ...rest);
 }
 
 /**

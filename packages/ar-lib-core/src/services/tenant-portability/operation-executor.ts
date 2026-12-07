@@ -3,6 +3,7 @@ import {
   type TenantBackupLease,
   type TenantBackupOperation,
 } from './operation-store';
+import { TenantBackupBoundaryFailure } from './snapshot-boundary';
 
 export interface TenantBackupStepContext {
   operation: Readonly<TenantBackupOperation>;
@@ -35,7 +36,10 @@ function stableFailureCause(error: unknown): Error | undefined {
     /^[a-z0-9_:-]{1,128}$/.test(error.message) &&
     error.message !== 'backup_operation_slice_failed'
   )
-    return new Error(error.message);
+    // Boundary timings are durations and stable codes only, so they may reach the log too.
+    return error instanceof TenantBackupBoundaryFailure
+      ? new TenantBackupBoundaryFailure(error.message, { ...error.timings })
+      : new Error(error.message);
   return undefined;
 }
 

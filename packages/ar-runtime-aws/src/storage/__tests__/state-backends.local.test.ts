@@ -86,6 +86,7 @@ for (const backend of ['postgresql', 'dynamodb'] as const) {
           'account-auth-schema.sql',
           'schema.sql',
           'rate-limit-schema.sql',
+          'replay-guard-schema.sql',
           'authorization-code-schema.sql',
           'persistent-nameid-schema.sql',
         ]) {
@@ -224,6 +225,29 @@ for (const backend of ['postgresql', 'dynamodb'] as const) {
         })
       ).toBe(true);
     });
+    it('keeps the consuming operation and reads back only a consume that named one', async () => {
+      const input = {
+        tenantId: tenant,
+        id: randomUUID(),
+        type: 'login',
+        userId: 'operation-user',
+        challenge: 'operation-secret',
+        ttlMs: 60000,
+      };
+      const plain = { ...input, id: randomUUID() };
+      expect(await stores.state.storeChallenge(input)).toBe(true);
+      expect(await stores.state.storeChallenge(plain)).toBe(true);
+      expect(await stores.state.getConsumedChallenge(input)).toBeNull();
+      expect(await stores.state.consumeChallenge({ ...input, operationId: 'op-1' })).not.toBeNull();
+      expect(await stores.state.consumeChallenge(plain)).not.toBeNull();
+      expect(await stores.state.getConsumedChallenge(input)).toMatchObject({
+        id: input.id,
+        consumedBy: 'op-1',
+      });
+      expect(await stores.state.getConsumedChallenge({ ...input, tenantId: 'other' })).toBeNull();
+      expect(await stores.state.getConsumedChallenge(plain)).toBeNull();
+      expect(await stores.state.getChallenge(input)).toBeNull();
+    });
     it('enforces expiry without cleanup and clips challenges to the parent deadline', async () => {
       const input = {
         tenantId: tenant,
@@ -242,7 +266,8 @@ for (const backend of ['postgresql', 'dynamodb'] as const) {
         false
       );
     });
-    it('retains SAML immutable bindings and original deadline across trusted continuations', async () => {
+    it('runs the SAML AuthnRequest lifecycle: create once, read, update at a revision, complete once', async () => {
+      const now = Date.now();
       const request = {
         requestId: randomUUID(),
         issuer: 'https://sp.example.test',
@@ -250,43 +275,55 @@ for (const backend of ['postgresql', 'dynamodb'] as const) {
         acsUrl: 'https://sp.example.test/acs',
         binding: 'HTTP-Redirect',
         type: 'authn_request',
-        createdAt: Date.now(),
-        expiresAt: Date.now() + 30000,
+        createdAt: now,
+        expiresAt: now + 30000,
+        retainUntil: now + 60000,
         used: false,
-        data: { a: 1, b: 2 },
+        data: { a: 1 },
+        context: { loginNonceHash: 'held-hash' },
       } as unknown as SAMLRequestData;
       const input = { tenantId: tenant, spEntityId: request.issuer, request };
-      await stores.state.storeSamlRequest(input);
-      const consume = {
+      expect(await stores.state.createSamlRequest(input)).toBe(true);
+      expect(await stores.state.createSamlRequest(input)).toBe(false);
+      const key = {
         tenantId: tenant,
         spEntityId: input.spEntityId,
         requestId: request.requestId,
       };
+      expect(await stores.state.readSamlRequest({ ...key, tenantId: 'other' })).toBeNull();
       expect(
-        await stores.state.consumeSamlRequest({
-          ...consume,
-          spEntityId: 'https://wrong-sp.example.test',
-        })
+        await stores.state.readSamlRequest({ ...key, spEntityId: 'https://wrong-sp.example.test' })
       ).toBeNull();
+      expect(await stores.state.readSamlRequest(key)).toMatchObject({ revision: 1, used: false });
+      expect(await stores.state.readSamlRequest(key)).not.toBeNull();
+      const updates = await Promise.all(
+        Array.from({ length: 6 }, () =>
+          stores.state.updateSamlRequest({
+            ...key,
+            expectedRevision: 1,
+            context: { loginNonceHash: 'held-hash', reauthentication: { issuedAt: now } },
+          })
+        )
+      );
+      expect(updates.filter(Boolean)).toHaveLength(1);
+      expect(
+        await stores.state.completeSamlRequest({ ...key, loginNonceHash: 'other' })
+      ).toBeNull();
+      expect(await stores.state.completeSamlRequest({ ...key, expectedRevision: 1 })).toBeNull();
       const once = await Promise.all(
-        Array.from({ length: 8 }, () => stores.state.consumeSamlRequest(consume))
+        Array.from({ length: 6 }, () =>
+          stores.state.completeSamlRequest({
+            ...key,
+            expectedRevision: 2,
+            loginNonceHash: 'held-hash',
+          })
+        )
       );
       expect(once.filter(Boolean)).toHaveLength(1);
-      await expect(
-        stores.state.storeSamlRequest({
-          ...input,
-          request: { ...request, destination: 'https://attacker.example.test' },
-        })
-      ).rejects.toThrow();
-      await stores.state.storeSamlRequest({
-        ...input,
-        request: {
-          ...request,
-          expiresAt: request.expiresAt + 1000,
-          data: { b: 2, a: 1 },
-        } as unknown as SAMLRequestData,
-      });
-      expect((await stores.state.consumeSamlRequest(consume))?.expiresAt).toBe(request.expiresAt);
+      expect(await stores.state.completeSamlRequest(key)).toBeNull();
+      expect(await stores.state.readSamlRequest(key)).toBeNull();
+      // Completed, the id still blocks a second create.
+      expect(await stores.state.createSamlRequest(input)).toBe(false);
     });
     it('keeps KV tenant scoped, supports overwrite and rejects expired keys', async () => {
       const input = { tenantId: tenant, key: randomUUID(), value: 'one', ttlMs: 60000 };
@@ -403,6 +440,23 @@ for (const backend of ['postgresql', 'dynamodb'] as const) {
       await expect(stores.persistentNameIDs.get({ tenantId: 'other', key })).rejects.toThrow(
         'aws_persistent_nameid_invalid'
       );
+    });
+    it('lets exactly one of concurrent presentations record a replay jti', async () => {
+      const input = { tenantId: tenant, key: `dpop:["client","${randomUUID()}"]`, ttlSeconds: 2 };
+      const results = await Promise.allSettled(
+        Array.from({ length: 12 }, () => stores.replayGuard.record(input))
+      );
+      expect(results.every((r) => r.status === 'fulfilled')).toBe(true);
+      expect(
+        results.filter((r) => r.status === 'fulfilled' && r.value === 'recorded')
+      ).toHaveLength(1);
+      expect(await stores.replayGuard.isRecorded(input)).toBe(true);
+      expect(await stores.replayGuard.record({ ...input, tenantId: 'other-tenant' })).toBe(
+        'recorded'
+      );
+      await delay(2100);
+      expect(await stores.replayGuard.isRecorded(input)).toBe(false);
+      expect(await stores.replayGuard.record(input)).toBe('recorded');
     });
   });
 }

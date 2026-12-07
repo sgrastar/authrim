@@ -12,49 +12,38 @@
  * Operations, parameter names and defaults follow the runtime engine
  * (@authrim/ar-lib-field-mapping, core/transforms.ts), which evaluates what is saved here.
  *
- * TODO(api): read and write through the field-mapping versions API. The runtime runs
- * `transforms: MappingTransformStep[]`, each step reading `inputEdgeIds` (source values or
- * earlier steps' outputs). Compile these steps into that graph: a step before the combining
- * step becomes one runtime step per source edge; the combining step reads all of their
- * outputs; later steps chain on its output. Positions on a canvas are not needed any more.
+ * The Mapping Set facade reads/writes persisted rules through mapping-codec.ts. A step before
+ * combining expands per source; combining reads those ordered outputs; later steps chain.
  * The sample output is computed by the engine itself (mapping-preview.ts), so the console
  * never shows a result the runtime would not produce.
- * TODO(runtime): the "Generate a value" steps (constant_text / _boolean / _number) have no
- * runtime operation yet. Add one `constant` operation to TRANSFORM_OPERATION_SCHEMAS —
- * parameters `value` and `valueType` (string | boolean | number), no input edges — and
- * compile these three to it. A mapping made only of such a step has no source edge.
- * TODO(runtime): these steps have no runtime operation yet either: keep_part, remove_text,
- * replace_text, regex_replace, to_halfwidth, to_fullwidth, strip_accents, ascii_digits,
- * value_map, text_to_number, date_format (with its time zone), filter_values, json_extract_array,
- * array_build, conditional, has_value, normalize_empty, json_extract_or, default_if_empty
- * and hash. The console computes all but hash for the sample
- * (mapping-preview.ts, localStep / localCombine), which is the behaviour to implement:
- * strings only (each item of a list), anything else passes through.
- * - hash is HMAC-SHA-256 with a per-tenant key (add it to scripts/setup-keys.sh), hex or
- *   base64url.
- * - Tables (value_map) are saved as JSON text: [["from", "to"], …].
- * - conditional saves its condition as the console's ConditionGroup (JSON text); the
- *   attributes it reads become extra input edges of the step, besides the value it changes.
- * - Regular expressions run on the server, so bound them there: at most REGEX_MAX
- *   characters, a length limit on the input, and preferably a linear-time engine (RE2-like)
- *   so no pattern can hang a worker.
- * TODO(api): boolean settings (trimItems, omitEmpty, unique) are saved as booleans, as the
- * runtime expects; the key map of "Build JSON" is JSON text ({"mail": "email"}).
+ * Structure, conditions and constants share the backend engine. Hash preview stays deferred.
  */
 
 /** Attribute types as the catalogs name them; "[]" marks multi-valued. */
 export type MappingType = 'string' | 'string[]' | 'number' | 'boolean' | 'date' | 'object';
 
+import {
+	TRANSFORM_OPERATION_SCHEMAS,
+	readMappingCondition,
+	persistentIdentifierSettingsProblem,
+	safeTransformPattern,
+	TRANSFORM_LIMITS
+} from '@authrim/ar-lib-field-mapping/authoring';
 import type { ConditionGroup } from './condition-model';
+import type { FieldRef } from '@authrim/ar-lib-field-mapping/contract';
 
 export interface MappingField {
+	/** Persisted field identity supplied by the HTTP editor adapter. Stories may use keys alone. */
+	ref?: FieldRef & { profileId?: string };
 	key: string;
 	label?: string;
 	type: MappingType;
 	/** Receiving side: must be filled. */
 	required?: boolean;
 	/** Sending side: a sample value (a recent sign-in, a test user), for the sample output. */
-	example?: string | readonly string[];
+	example?: unknown;
+	/** Receiving side: what a value looks like, from the output source's sample values. */
+	samples?: readonly string[];
 }
 
 /**
@@ -81,6 +70,7 @@ export type TransformId =
 	| 'date_format'
 	| 'filter_values'
 	| 'hash'
+	| 'persistent_identifier'
 	| 'default_if_empty'
 	| 'as_array'
 	| 'split'
@@ -88,8 +78,6 @@ export type TransformId =
 	| 'first'
 	| 'concat'
 	| 'fallback'
-	| 'oidc_pairwise_sub'
-	| 'saml_edu_person_targeted_id'
 	| 'json_build'
 	| 'json_extract_text'
 	| 'json_extract_boolean'
@@ -167,7 +155,17 @@ export interface TransformParam {
 	condition?: boolean;
 	/** An IANA time zone ("Asia/Tokyo"), chosen from the browser's list. */
 	zone?: boolean;
+	/** Shown only while this holds, for rules a single `when` cannot say ("either of two settings"). */
+	applies?: (params: TransformStep['params']) => boolean;
+	/**
+	 * A name chosen from what an administrator imported (identifier sources, salts, stores of
+	 * identifiers, exception lists), with the import beside it. Saved as the name.
+	 */
+	material?: IdentifierMaterialKind;
 }
+
+/** What a persistent identifier step reads by name; see identifier-materials.ts. */
+export type IdentifierMaterialKind = 'source' | 'salt' | 'store' | 'exceptions';
 
 export interface TransformDef {
 	id: TransformId;
@@ -188,6 +186,31 @@ const LIST_FLAGS: readonly TransformParam[] = [
 	{ key: 'unique', flag: true }
 ];
 
+/**
+ * The persistent_identifier step's choices come from the runtime's own registry, so a value the
+ * console offers is one the runtime accepts.
+ */
+const PID_SCHEMA = TRANSFORM_OPERATION_SCHEMAS.find(
+	(schema) => schema.operation === 'persistent_identifier'
+);
+const pidOptions = (name: string): readonly string[] =>
+	PID_SCHEMA?.parameters.find((parameter) => parameter.name === name)?.allowedValues ?? [];
+const PID_INPUTS = pidOptions('input');
+const PID_FORMATS = pidOptions('format');
+const PID_ALGORITHMS = pidOptions('algorithm');
+
+/** A scope (the domain after the "@") is for the identifiers that are the same for every recipient. */
+const pidScoped = (params: TransformStep['params']) =>
+	params.format === 'saml_pairwise_id' ||
+	params.format === 'saml_subject_id' ||
+	params.algorithm === 'simplesamlphp_pairwise_id' ||
+	params.algorithm === 'simplesamlphp_subject_id';
+
+const runtimeOptions = (operation: string, name: string): readonly string[] =>
+	TRANSFORM_OPERATION_SCHEMAS.find((schema) => schema.operation === operation)?.parameters.find(
+		(parameter) => parameter.name === name
+	)?.allowedValues ?? [];
+
 export const TRANSFORMS: readonly TransformDef[] = [
 	{ id: 'trim', category: 'clean', params: [] },
 	{
@@ -207,8 +230,8 @@ export const TRANSFORMS: readonly TransformDef[] = [
 		category: 'edit',
 		params: [
 			{ key: 'delimiter', required: true, initial: '@' },
-			{ key: 'keep', options: ['before', 'after'], required: true },
-			{ key: 'occurrence', options: ['first', 'last'], required: true }
+			{ key: 'keep', options: runtimeOptions('keep_part', 'keep'), required: true },
+			{ key: 'occurrence', options: runtimeOptions('keep_part', 'occurrence'), required: true }
 		]
 	},
 	{ id: 'remove_text', category: 'edit', params: [{ key: 'text', required: true }] },
@@ -244,7 +267,7 @@ export const TRANSFORMS: readonly TransformDef[] = [
 		category: 'clean',
 		params: [
 			{ key: 'spaces', flag: true, initial: 'true' },
-			{ key: 'emptyAs', options: ['none', 'empty', 'fixed'], required: true },
+			{ key: 'emptyAs', options: runtimeOptions('normalize_empty', 'emptyAs'), required: true },
 			{ key: 'emptyValue', required: true, when: { key: 'emptyAs', is: 'fixed' } }
 		]
 	},
@@ -257,7 +280,7 @@ export const TRANSFORMS: readonly TransformDef[] = [
 		params: [
 			{ key: 'entries', pairs: true, required: true },
 			{ key: 'ignoreCase', flag: true },
-			{ key: 'otherwise', options: ['as_is', 'none', 'fixed'], required: true },
+			{ key: 'otherwise', options: runtimeOptions('value_map', 'otherwise'), required: true },
 			{ key: 'fallbackValue', required: true, when: { key: 'otherwise', is: 'fixed' } }
 		]
 	},
@@ -275,8 +298,8 @@ export const TRANSFORMS: readonly TransformDef[] = [
 		id: 'date_format',
 		category: 'convert',
 		params: [
-			{ key: 'from', options: ['auto', 'iso', 'unix_s', 'unix_ms'], required: true },
-			{ key: 'to', options: ['iso', 'date', 'unix_s', 'unix_ms'], required: true },
+			{ key: 'from', options: runtimeOptions('date_format', 'from'), required: true },
+			{ key: 'to', options: runtimeOptions('date_format', 'to'), required: true },
 			// Unix time has no zone; ISO 8601 gets the zone's offset (+09:00), a date its day.
 			{ key: 'timeZone', zone: true, initial: 'UTC', when: { key: 'to', is: ['iso', 'date'] } }
 		]
@@ -347,7 +370,7 @@ export const TRANSFORMS: readonly TransformDef[] = [
 		params: [
 			{
 				key: 'how',
-				options: ['starts_with', 'ends_with', 'contains', 'equals', 'regex'],
+				options: runtimeOptions('filter_values', 'how'),
 				required: true
 			},
 			{ key: 'match', required: true },
@@ -372,22 +395,40 @@ export const TRANSFORMS: readonly TransformDef[] = [
 			{ key: 'unique', flag: true }
 		]
 	},
-	// TODO(api): choose from the tenant's persistent identifier profiles; empty = the default.
-	{
-		id: 'oidc_pairwise_sub',
-		category: 'identifier',
-		params: [{ key: 'persistentIdentifierProfileId', code: true }]
-	},
-	{
-		id: 'saml_edu_person_targeted_id',
-		category: 'identifier',
-		params: [{ key: 'persistentIdentifierProfileId', code: true }]
-	},
 	{
 		// A pseudonymous ID that cannot be turned back (keyed by the tenant).
 		id: 'hash',
 		category: 'identifier',
 		params: [{ key: 'encoding', options: ['hex', 'base64url'], required: true }]
+	},
+	{
+		// Made from the account's ID, or from a value imported for the account; never from the
+		// person's own attributes, so the step reads no source attribute (`generates`).
+		id: 'persistent_identifier',
+		category: 'identifier',
+		generates: true,
+		params: [
+			{ key: 'input', options: PID_INPUTS, required: true },
+			{ key: 'source', material: 'source', when: { key: 'input', is: 'source' } },
+			{ key: 'format', options: PID_FORMATS, required: true },
+			{ key: 'algorithm', options: PID_ALGORITHMS, required: true },
+			{
+				key: 'digest',
+				options: pidOptions('digest'),
+				when: { key: 'algorithm', is: 'shibboleth' }
+			},
+			{
+				key: 'encoding',
+				options: pidOptions('encoding'),
+				when: { key: 'algorithm', is: 'shibboleth' }
+			},
+			{ key: 'audience', options: pidOptions('audience'), required: true },
+			{ key: 'scope', applies: pidScoped },
+			{ key: 'salt', material: 'salt' },
+			{ key: 'stored', options: pidOptions('stored'), required: true },
+			{ key: 'store', material: 'store', when: { key: 'stored', is: ['prefer', 'require'] } },
+			{ key: 'exceptions', material: 'exceptions' }
+		]
 	},
 	{
 		id: 'json_build',
@@ -468,6 +509,7 @@ export function parsePairs(text: unknown): [string, string][] {
 
 /** Whether a setting applies now (its `when` is met). */
 export function paramApplies(param: TransformParam, params: TransformStep['params']): boolean {
+	if (param.applies && !param.applies(params)) return false;
 	if (!param.when) return true;
 	const all: readonly ParamWhen[] = 'key' in param.when ? [param.when] : param.when;
 	return all.every(({ key, is }) => {
@@ -486,11 +528,6 @@ export function parseCondition(text: unknown): ConditionGroup | null {
 		return null;
 	}
 }
-
-/** Whether a condition has at least one rule on an attribute. */
-const conditionSet = (group: ConditionGroup | null): boolean =>
-	!!group &&
-	group.children.some((child) => (child.kind === 'rule' ? !!child.field : conditionSet(child)));
 
 /** The fixed value that suits a receiving attribute of this type. */
 export function generatorFor(type: MappingType | undefined): TransformId {
@@ -534,6 +571,26 @@ export function newStep(transform: TransformId, id: string): TransformStep {
 	return { id, transform, params };
 }
 
+/**
+ * A persistent_identifier step's settings as the runtime takes them: only those that apply, and
+ * nothing for a setting left empty. The runtime refuses a step that carries a setting that does
+ * not apply to it (a digest for an algorithm that has none, a store with stored off), so this is
+ * what the console checks with `persistentIdentifierSettingsProblem` today.
+ *
+ * mapping-codec.ts uses this function when compiling both parameters and owned editor metadata.
+ * The step has no input edge: it is made from the account ID or an identifier source.
+ */
+export function identifierRuntimeParams(params: TransformStep['params']): Record<string, string> {
+	const def = transformDef('persistent_identifier');
+	const out: Record<string, string> = {};
+	for (const param of def.params) {
+		if (!paramApplies(param, params)) continue;
+		const value = params[param.key];
+		if (typeof value === 'string' && value !== '') out[param.key] = value;
+	}
+	return out;
+}
+
 const isMulti = (type: MappingType) => type.endsWith('[]');
 const single = (type: MappingType): MappingType => (isMulti(type) ? 'string' : type);
 
@@ -549,6 +606,7 @@ export function outputType(
 		case 'array_build':
 			return 'string[]';
 		case 'hash':
+		case 'persistent_identifier':
 			return 'string';
 		case 'conditional':
 			return params.valueType === 'as_boolean'
@@ -577,8 +635,6 @@ export function outputType(
 		case 'normalize':
 		case 'case':
 		case 'affix_text':
-		case 'oidc_pairwise_sub':
-		case 'saml_edu_person_targeted_id':
 		case 'json_extract_text':
 		case 'constant_text':
 			return 'string';
@@ -609,19 +665,9 @@ export function outputType(
 	}
 }
 
-/** Longest regular expression accepted (the runtime's JSON path limit). */
-export const REGEX_MAX = 512;
-
-/** Whether a pattern can be used: it compiles and is not too long. */
-export function patternWorks(pattern: string): boolean {
-	if (pattern.length > REGEX_MAX) return false;
-	try {
-		new RegExp(pattern, 'u');
-		return true;
-	} catch {
-		return false;
-	}
-}
+/** Shared server-side regex subset and limits. */
+export const REGEX_MAX = TRANSFORM_LIMITS.patternChars;
+export const patternWorks = safeTransformPattern;
 
 /** A date may go into a text attribute (written as ISO 8601); the reverse needs a step. */
 const datesAsText = (out: MappingType, target: MappingType) =>
@@ -635,6 +681,10 @@ export type MappingProblem =
 	| { kind: 'missingParam'; step: number; param: string }
 	| { kind: 'notNumber'; step: number }
 	| { kind: 'badPattern'; step: number }
+	/** A persistent identifier step the runtime would refuse; `reason` is the runtime's own word. */
+	| { kind: 'identifierSettings'; step: number; reason: string }
+	/** The identifier step makes the value itself, so a source attribute beside it is left over. */
+	| { kind: 'identifierWithSource'; step: number }
 	| { kind: 'manyIntoOne' }
 	| { kind: 'typeMismatch'; from: MappingType; to: MappingType };
 
@@ -689,8 +739,13 @@ export function mappingProblems(
 			const empty = param.pairs
 				? parsePairs(step.params[param.key]).length === 0
 				: param.condition
-					? !conditionSet(parseCondition(step.params[param.key]))
-					: !step.params[param.key];
+					? !readMappingCondition(step.params[param.key])
+					: step.transform.startsWith('constant_') && param.key === 'value'
+						? step.params.value === undefined ||
+							(step.transform === 'constant_number' &&
+								typeof step.params.value === 'string' &&
+								!step.params.value.trim())
+						: !step.params[param.key];
 			if (param.required && empty) {
 				found.push({ kind: 'missingParam', step: index + 1, param: param.key });
 			}
@@ -709,6 +764,11 @@ export function mappingProblems(
 				numbers.some((n) => typeof n === 'string' && n.trim() && !Number.isFinite(Number(n.trim())))
 			)
 				found.push({ kind: 'notNumber', step: index + 1 });
+		}
+		if (step.transform === 'persistent_identifier') {
+			const reason = persistentIdentifierSettingsProblem(identifierRuntimeParams(step.params));
+			if (reason) found.push({ kind: 'identifierSettings', step: index + 1, reason });
+			if (picked.length > 0) found.push({ kind: 'identifierWithSource', step: index + 1 });
 		}
 		const pattern = step.params.pattern;
 		if (step.transform === 'regex_replace' && typeof pattern === 'string' && pattern) {
@@ -757,4 +817,26 @@ export function fixesFor(
 		default:
 			return [];
 	}
+}
+
+/** Console text controls become safe typed constant parameters at the API/engine seam. */
+export function runtimeTransformParams(step: TransformStep): Record<string, unknown> {
+	if (step.transform === 'persistent_identifier') return identifierRuntimeParams(step.params);
+	if (step.transform === 'constant_boolean')
+		return {
+			value:
+				step.params.value === true || step.params.value === 'true'
+					? true
+					: step.params.value === false || step.params.value === 'false'
+						? false
+						: undefined
+		};
+	if (step.transform === 'constant_number')
+		return {
+			value:
+				typeof step.params.value === 'string' && step.params.value.trim()
+					? Number(step.params.value)
+					: NaN
+		};
+	return step.params;
 }

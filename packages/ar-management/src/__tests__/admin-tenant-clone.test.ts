@@ -17,7 +17,10 @@ const mocks = vi.hoisted(() => ({
   seedBuiltinProfileClaimSchemas: vi.fn(),
   rollback: vi.fn(),
   logger: { error: vi.fn() },
+  stepUp: vi.fn(async (): Promise<Response | null> => null),
 }));
+
+vi.mock('../admin-step-up-gate', () => ({ requireAdminStepUp: mocks.stepUp }));
 
 vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@authrim/ar-lib-core')>();
@@ -89,6 +92,9 @@ import {
   sanitizeCopiedSettingsValue,
 } from '../admin-tenant-clone';
 
+// Admin operations are recorded through the forwarding shim (see the helper).
+vi.mock('../admin-operation-audit', () => import('./helpers/legacy-admin-audit-shim'));
+
 function kvNamespace(initial: Record<string, string> = {}, pageSize = Number.POSITIVE_INFINITY) {
   const values = new Map(Object.entries(initial));
   const kv = {
@@ -136,6 +142,7 @@ async function adminTenantCloneHandler(c: Parameters<typeof publicAdminTenantClo
     return publicAdminTenantCloneHandler(c);
   }
   const env = c.env as unknown as Record<string, unknown>;
+  env.LOGIN_UI_CLIENT_ID ??= 'login-ui-test';
   env.KEY_MANAGER ??= {
     idFromName: vi.fn((name: string) => name),
     get: vi.fn(() => ({ rotateKeysRpc: vi.fn(async () => undefined) })),
@@ -279,10 +286,23 @@ describe('admin tenant clone', () => {
           ...readFileSync(new URL(`core/d1/${file}`, migrationsUrl), 'utf8').matchAll(
             /ALTER TABLE oauth_clients ADD COLUMN ([a-z_][a-z0-9_]*)/giu
           ),
-        ].map((match) => match[1]!.toLowerCase())
+        ].map((match) => match[1].toLowerCase())
       );
+    // Columns dropped after the baseline.
+    const droppedColumns = new Set(
+      readdirSync(new URL('core/d1/', migrationsUrl))
+        .filter((file) => file.endsWith('.sql'))
+        .flatMap((file) =>
+          [
+            ...readFileSync(new URL(`core/d1/${file}`, migrationsUrl), 'utf8').matchAll(
+              /ALTER TABLE oauth_clients DROP COLUMN ([a-z_][a-z0-9_]*)/giu
+            ),
+          ].map((match) => match[1].toLowerCase())
+        )
+    );
+    expect(OAUTH_CLIENT_NON_CLONE_COLUMNS.has('webauthn_related_origins')).toBe(true);
     expect(new Set([...OAUTH_CLIENT_CLONE_COLUMNS, ...OAUTH_CLIENT_NON_CLONE_COLUMNS])).toEqual(
-      new Set([...schemaColumns, ...addedColumns])
+      new Set([...schemaColumns, ...addedColumns].filter((column) => !droppedColumns.has(column)))
     );
     expect(
       OAUTH_CLIENT_CLONE_COLUMNS.filter((column) => OAUTH_CLIENT_NON_CLONE_COLUMNS.has(column))
@@ -526,6 +546,26 @@ describe('admin tenant clone', () => {
       'login-entry.app_login_redirect_uri': '',
     });
 
+    // Even copied SAML providers are disabled drafts, so sign-in returns to the account page.
+    expect(
+      JSON.parse(
+        sanitizeCopiedSettingsValue(
+          'login-entry',
+          JSON.stringify({
+            'login-entry.post_login_behavior': 'saml_login',
+            'login-entry.saml_login_sp_entity_id': 'https://sp.source.example/metadata',
+            'login-entry.saml_login_relay_state': '/dashboard',
+          }),
+          false,
+          { ...context, includeClients: true }
+        ) ?? '{}'
+      )
+    ).toMatchObject({
+      'login-entry.post_login_behavior': 'account',
+      'login-entry.saml_login_sp_entity_id': '',
+      'login-entry.saml_login_relay_state': '',
+    });
+
     expect(
       JSON.parse(
         sanitizeCopiedSettingsValue(
@@ -601,6 +641,243 @@ describe('admin tenant clone', () => {
       )
     ).toEqual({ keys: [{ kty: 'RSA', kid: 'rsa', n: 'n', e: 'AQAB' }] });
     expect(sanitizeClientJwks('{bad')).toBeNull();
+  });
+
+  describe('SAML connection drafts', () => {
+    const config = {
+      entityId: 'urn:source:sp',
+      acsUrl: 'https://sp.example.test/acs',
+      ssoUrl: 'https://idp.example.test/sso',
+      certificate: 'PEER-PUBLIC-CERTIFICATE',
+      certificates: ['PEER-PUBLIC-CERTIFICATE'],
+      attributeMapping: { email: 'mail' },
+      jitEmailLinkingPolicy: 'disabled',
+      metadataUrl: 'https://metadata.example.test/saml.xml',
+      metadataXml: '<EntityDescriptor entityID="urn:source:sp" />',
+      trustApproval: { state: 'approved', digest: 'source-approval' },
+      signingKeyPolicy: {
+        active: { keyRef: 'source-key-ref', certificate: 'SOURCE-SIGNING-CERT' },
+      },
+      aggregateImport: { aggregateEntityId: 'urn:source:sp', verification: { status: 'verified' } },
+      certificateValidation: { allExpired: false },
+      metadataHash: 'source-hash',
+      metadataLastFetched: 100,
+      metadataCriticalFields: { validUntil: '2000-01-01T00:00:00Z' },
+      metadataRefreshStatus: { current: {} },
+      metadataRefreshPolicy: {
+        mode: 'automatic',
+        intervalSeconds: 21600,
+        suspendedByMetadataSync: true,
+        sourceState: 'expired',
+        lastErrorCode: 'metadata_expired',
+        acceptedValidUntil: 'old',
+      },
+      identityMapping: {
+        fieldMappingSetId: 'source-set',
+        fieldMappingVersionId: 'source-version',
+        sourceProfileId: 'source-profile',
+        destinationProfileId: 'source-destination',
+        inboundContract: 'connection-v1',
+        destinationFieldPolicies: { mail: 'required' },
+        attributeDescriptors: { mail: { name: 'mail' } },
+      },
+      updatedAt: 'source-time',
+    };
+    const row = (id = 'sp-a', entityId = 'urn:source:sp', providerType = 'saml_sp') => ({
+      id,
+      name: id,
+      provider_type: providerType,
+      enabled: 1,
+      config_json: JSON.stringify({ ...config, entityId }),
+      created_at: 10,
+      updated_at: 20,
+    });
+    const request = (extra: Record<string, unknown> = {}) =>
+      context(
+        {
+          id: 'destination',
+          name: 'Destination',
+          copy: { settings: false, roles: false, saml_providers: true },
+          ...extra,
+        },
+        {}
+      );
+    const inserts = () =>
+      mocks.target.execute.mock.calls.filter(
+        ([sql]) => typeof sql === 'string' && sql.includes('INSERT INTO identity_providers')
+      );
+
+    it('copies SP and IdP peer settings as disabled drafts with fresh timestamps and no source authority', async () => {
+      mocks.source.query.mockResolvedValue([row(), row('idp-a', 'urn:source:idp', 'saml_idp')]);
+      const response = await adminTenantCloneHandler(request());
+      expect(response.status).toBe(201);
+      const body: unknown = await response.json();
+      expect(body).toMatchObject({
+        copy: { saml_providers: true },
+        cloned_items: { saml_providers: 2, saml_providers_skipped: 0 },
+      });
+      expect(inserts()).toHaveLength(2);
+      for (const [sql, values] of inserts()) {
+        expect(sql).toContain('VALUES (?, ?, ?, ?, ?, 0, ?, ?)');
+        const params: unknown = values;
+        if (!Array.isArray(params)) throw new Error('Missing cloned provider values');
+        expect(params[1]).toBe('destination');
+        expect(params[0]).not.toBe(params[2]);
+        expect(params[5]).toBeGreaterThan(20);
+        expect(params[6]).toBe(params[5]);
+        const cloned: unknown = JSON.parse(String(params[4]));
+        expect(cloned).toEqual({
+          entityId: params[3] === 'saml_sp' ? 'urn:source:sp' : 'urn:source:idp',
+          acsUrl: config.acsUrl,
+          ssoUrl: config.ssoUrl,
+          certificate: config.certificate,
+          certificates: config.certificates,
+          attributeMapping: config.attributeMapping,
+          jitEmailLinkingPolicy: 'disabled',
+          metadataUrl: config.metadataUrl,
+          metadataXml: config.metadataXml,
+          trustApproval: { state: 'draft' },
+          metadataRefreshPolicy: { mode: 'automatic', intervalSeconds: 21600 },
+          identityMapping: {
+            inboundContract: 'connection-v1',
+            destinationFieldPolicies: { mail: 'required' },
+            attributeDescriptors: { mail: { name: 'mail' } },
+          },
+        });
+      }
+      expect(mocks.source.query).not.toHaveBeenCalledWith(
+        expect.stringContaining('federation_saml_runtime_entities'),
+        expect.anything()
+      );
+    });
+
+    it.each(['saml_sp', 'saml_idp'])(
+      'copies both roles sharing an entity ID when %s is first',
+      async (firstRole) => {
+        const secondRole = firstRole === 'saml_sp' ? 'saml_idp' : 'saml_sp';
+        mocks.source.query.mockResolvedValue([
+          row('first', 'urn:shared', firstRole),
+          row('second', 'urn:shared', secondRole),
+        ]);
+        const response = await adminTenantCloneHandler(request());
+        expect(response.status).toBe(201);
+        const body: unknown = await response.json();
+        expect(body).toMatchObject({
+          cloned_items: { saml_providers: 2, saml_providers_skipped: 0 },
+        });
+        expect(inserts()).toHaveLength(2);
+        const roles = inserts().map(([, values]) => {
+          const params: unknown = values;
+          if (!Array.isArray(params)) throw new Error('Missing cloned provider values');
+          const cloned: unknown = JSON.parse(String(params[4]));
+          expect(cloned).toMatchObject({ entityId: 'urn:shared' });
+          return String(params[3]);
+        });
+        expect(roles).toEqual([firstRole, secondRole]);
+      }
+    );
+
+    it.each(['saml_sp', 'saml_idp'])(
+      'copies a shared entity ID when the destination only has the other role: %s',
+      async (providerType) => {
+        const otherRole = providerType === 'saml_sp' ? 'saml_idp' : 'saml_sp';
+        mocks.source.query.mockResolvedValue([row('source-provider', 'urn:shared', providerType)]);
+        mocks.target.query.mockResolvedValue([row('existing', 'urn:shared', otherRole)]);
+        const response = await adminTenantCloneHandler(request());
+        expect(response.status).toBe(201);
+        const body: unknown = await response.json();
+        expect(body).toMatchObject({
+          cloned_items: { saml_providers: 1, saml_providers_skipped: 0 },
+        });
+        expect(inserts()).toHaveLength(1);
+        const params: unknown = inserts()[0]?.[1];
+        if (!Array.isArray(params)) throw new Error('Missing cloned provider values');
+        expect(params[3]).toBe(providerType);
+      }
+    );
+
+    it.each([undefined, false])('does not copy SAML when the option is %s', async (selected) => {
+      const response = await adminTenantCloneHandler(
+        request({
+          copy: { settings: false, roles: false, saml_providers: selected },
+        })
+      );
+      expect(response.status).toBe(201);
+      expect(inserts()).toHaveLength(0);
+      expect(mocks.source.query).not.toHaveBeenCalled();
+      const body: unknown = await response.json();
+      expect(body).toMatchObject({
+        copy: { saml_providers: false },
+        cloned_items: { saml_providers: 0, saml_providers_skipped: 0 },
+      });
+    });
+
+    it('accepts the include_saml_providers alias and reports same-role duplicate destination entity IDs', async () => {
+      mocks.source.query.mockResolvedValue([row(), row('idp-a', 'urn:source:idp', 'saml_idp')]);
+      mocks.target.query.mockResolvedValue([row('existing', 'urn:source:sp', 'saml_sp')]);
+      const response = await adminTenantCloneHandler(
+        request({
+          copy: { settings: false, roles: false, saml_providers: false },
+          include_saml_providers: true,
+        })
+      );
+      expect(response.status).toBe(201);
+      expect(inserts()).toHaveLength(1);
+      const body: unknown = await response.json();
+      const duplicateWarnings: unknown = expect.arrayContaining([
+        expect.stringContaining('urn:source:sp'),
+      ]);
+      expect(body).toMatchObject({
+        cloned_items: { saml_providers: 1, saml_providers_skipped: 1 },
+        warnings: duplicateWarnings,
+      });
+      expect(mocks.target.execute).not.toHaveBeenCalledWith(
+        expect.stringContaining('DELETE FROM identity_providers'),
+        expect.anything()
+      );
+    });
+
+    it('does not duplicate an empty draft when retrying an interrupted clone', async () => {
+      mocks.source.query.mockResolvedValue([{ ...row(), config_json: '{}' }]);
+      expect((await adminTenantCloneHandler(request())).status).toBe(201);
+      const params: unknown = inserts()[0]?.[1];
+      if (!Array.isArray(params)) throw new Error('Missing cloned draft');
+      mocks.target.query.mockResolvedValue([
+        { id: String(params[0]), provider_type: 'saml_sp', config_json: String(params[4]) },
+      ]);
+      mocks.target.execute.mockClear();
+      expect((await adminTenantCloneHandler(request())).status).toBe(201);
+      expect(inserts()).toHaveLength(0);
+    });
+
+    it('includes SAML inserts and source reads in the synchronous clone budget', async () => {
+      mocks.source.queryOne
+        .mockResolvedValueOnce({ id: 'source', name: 'Source', lifecycle_state: 'active' })
+        .mockResolvedValueOnce({ saml_providers: 24, saml_providers_updated: 20 });
+      expect((await adminTenantCloneHandler(request())).status).toBe(400);
+      expect(inserts()).toHaveLength(0);
+    });
+
+    it('rolls back only newly inserted SAML rows after a later invalid source config', async () => {
+      mocks.source.query.mockResolvedValue([
+        row('duplicate'),
+        row('new', 'urn:new'),
+        { ...row('invalid'), config_json: '{' },
+      ]);
+      mocks.target.query.mockResolvedValue([row('existing')]);
+      expect((await adminTenantCloneHandler(request())).status).toBe(500);
+      const params: unknown = inserts()[0]?.[1];
+      if (!Array.isArray(params)) throw new Error('Missing inserted draft');
+      const removed = mocks.target.execute.mock.calls.filter(
+        ([sql]) => typeof sql === 'string' && sql.includes('DELETE FROM identity_providers')
+      );
+      expect(removed).toEqual([
+        [
+          'DELETE FROM identity_providers WHERE tenant_id = ? AND id IN (?)',
+          ['destination', params[0]],
+        ],
+      ]);
+    });
   });
 
   it('copies non-secret settings and creates a distinct tenant signing key', async () => {
@@ -722,6 +999,111 @@ describe('admin tenant clone', () => {
       ['a set whose owner cannot be looked up', { 'set-source': new Error('d1 unavailable') }],
     ])('does not copy a default that names %s', async (_name, owners) => {
       expect(JSON.parse((await cloneWith('set-source', owners))!)).toEqual({});
+    });
+  });
+
+  it('the source snapshot changes when a copied admin assignment changes what it grants', async () => {
+    const snapshotOf = async (expiresAt: number | null) => {
+      mocks.beginProvisioning.mockClear();
+      mocks.admin.query.mockImplementation(async (sql: string) =>
+        String(sql).includes('FROM admin_role_assignments')
+          ? [
+              {
+                id: 'a1',
+                admin_user_id: 'u1',
+                admin_role_id: 'r1',
+                scope_type: 'tenant',
+                scope_id: null,
+                expires_at: expiresAt,
+              },
+            ]
+          : []
+      );
+      await publicAdminTenantCloneHandler(
+        context(
+          {
+            id: 'destination',
+            name: 'Destination',
+            copy: { settings: false, roles: false, admin_access: true },
+          },
+          { SETTINGS: kvNamespace(), AUTHRIM_CONFIG: kvNamespace(), ENVIRONMENT: 'test' }
+        )
+      );
+      return (
+        mocks.beginProvisioning.mock.calls[0] as [
+          unknown,
+          { preparationPayload: { source_snapshot: { database_version: string } } },
+        ]
+      )[1].preparationPayload.source_snapshot.database_version;
+    };
+    const timeLimited = await snapshotOf(4_102_444_800_000);
+    const permanent = await snapshotOf(null);
+    expect(timeLimited).not.toBe(permanent);
+    mocks.admin.query.mockReset();
+    mocks.admin.query.mockResolvedValue([]);
+  });
+
+  describe('admin step-up', () => {
+    const start = (copy: Record<string, unknown>) =>
+      publicAdminTenantCloneHandler(
+        context(
+          { id: 'destination', name: 'Destination', copy },
+          { SETTINGS: kvNamespace(), AUTHRIM_CONFIG: kvNamespace(), ENVIRONMENT: 'test' }
+        )
+      );
+
+    beforeEach(() => {
+      mocks.stepUp.mockReset();
+      mocks.stepUp.mockResolvedValue(null);
+    });
+
+    it('copying admin access is a role grant: refused without step-up, nothing provisioned', async () => {
+      mocks.stepUp.mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: 'step_up_required' }), { status: 403 })
+      );
+      const response = await start({ settings: false, roles: false, admin_access: true });
+
+      expect(response.status).toBe(403);
+      expect(mocks.beginProvisioning).not.toHaveBeenCalled();
+      expect(mocks.stepUp).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({
+          operation: 'admin.role.grant',
+          targetIds: ['destination'],
+          params: expect.objectContaining({
+            kind: 'tenant.clone',
+            source_tenant_id: 'source',
+            copy: expect.objectContaining({ admin_access: true }) as unknown,
+            source_snapshot: expect.objectContaining({ tenant_updated_at: 1 }) as unknown,
+          }) as unknown,
+        })
+      );
+    });
+
+    it('copying webhooks is gated as a webhook destination change', async () => {
+      expect((await start({ settings: false, roles: false, webhooks: true })).status).toBe(202);
+      expect(mocks.stepUp).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({ operation: 'webhook.destination.update' })
+      );
+    });
+
+    it('a clone that needs both step-ups is refused before either', async () => {
+      const response = await start({
+        settings: false,
+        roles: false,
+        admin_access: true,
+        webhooks: true,
+      });
+      expect(response.status).toBe(400);
+      expect(await response.json()).toMatchObject({ error: 'step_up_separate_operations' });
+      expect(mocks.stepUp).not.toHaveBeenCalled();
+      expect(mocks.beginProvisioning).not.toHaveBeenCalled();
+    });
+
+    it('a clone without admin access or webhooks is not gated', async () => {
+      expect((await start({ settings: false, roles: false })).status).toBe(202);
+      expect(mocks.stepUp).not.toHaveBeenCalled();
     });
   });
 
@@ -1094,6 +1476,45 @@ describe('admin tenant clone', () => {
     expect(webhookRead?.[0]).toContain('NULL AS secret_encrypted, NULL AS headers');
   });
 
+  it("never copies the source's Login UI client, with its source origin and redirect URIs", async () => {
+    mocks.source.query.mockImplementation(async (sql: string) => {
+      if (sql.includes('FROM oauth_clients')) {
+        return [
+          {
+            client_id: 'login-ui-test',
+            client_name: 'Login UI',
+            redirect_uris: '["https://source.idp.example.test/callback"]',
+          },
+          { client_id: 'client-one', client_name: 'Client One' },
+        ];
+      }
+      if (sql.includes('FROM web_origin_registry')) {
+        return [
+          { client_id: 'login-ui-test', origin: 'https://source.idp.example.test' },
+          { client_id: 'client-one', origin: 'https://app.example.test' },
+        ];
+      }
+      return [];
+    });
+
+    const response = await adminTenantCloneHandler(
+      context(
+        { id: 'destination', name: 'Destination', copy: { clients: true } },
+        { SETTINGS: kvNamespace(), AUTHRIM_CONFIG: kvNamespace(), ENVIRONMENT: 'test' }
+      )
+    );
+
+    expect(response.status).toBe(201);
+    const clientInserts = mocks.target.execute.mock.calls.filter(([sql]) =>
+      String(sql).includes('INSERT INTO oauth_clients')
+    );
+    expect(clientInserts).toHaveLength(1);
+    expect(clientInserts[0]?.[1]).toContain('client-one');
+    expect(JSON.stringify(mocks.target.execute.mock.calls)).not.toContain(
+      'source.idp.example.test'
+    );
+  });
+
   it('reads and copies client and webhook credentials only when explicitly selected', async () => {
     mocks.source.query.mockImplementation(async (sql: string) => {
       if (sql.includes('FROM oauth_clients')) {
@@ -1407,6 +1828,88 @@ describe('admin tenant clone', () => {
     expect(Number((assignmentRead?.[1] as unknown[])[1])).toBeGreaterThan(1e12);
   });
 
+  it('copies admin groups with their roles, remapped, and leaves their members behind', async () => {
+    mocks.admin.query.mockImplementation(async (sql: string) => {
+      if (sql.includes('FROM admin_roles')) {
+        return [
+          {
+            id: 'source-custom-role',
+            name: 'support_custom',
+            display_name: 'Support Custom',
+            description: null,
+            permissions_json: '["admin:users:read"]',
+            hierarchy_level: 40,
+            role_type: 'custom',
+          },
+        ];
+      }
+      // The source digest of the groups
+      if (sql.includes('FROM admin_groups grp')) return [];
+      if (sql.includes('FROM admin_groups WHERE tenant_id')) {
+        return [
+          { id: 'source-group', group_key: 'help', display_name: 'Help', description: 'Desk' },
+        ];
+      }
+      if (sql.includes('FROM admin_group_role_grants g')) {
+        return [
+          {
+            admin_group_id: 'source-group',
+            admin_role_id: 'source-custom-role',
+            expires_at: null,
+            assigned_by: 'admin-root',
+            is_system: 0,
+          },
+          {
+            admin_group_id: 'source-group',
+            admin_role_id: 'role_ar_support',
+            expires_at: 9_999_999_999_999,
+            assigned_by: 'admin-root',
+            is_system: 1,
+          },
+        ];
+      }
+      return [];
+    });
+
+    const response = await adminTenantCloneHandler(
+      context(
+        { id: 'destination', name: 'Destination', copy: { admin_access: true } },
+        { SETTINGS: kvNamespace(), AUTHRIM_CONFIG: kvNamespace(), ENVIRONMENT: 'test' }
+      )
+    );
+    const body = await response.json<{
+      cloned_items: { admin_groups: number; admin_group_role_grants: number };
+    }>();
+    expect(response.status).toBe(201);
+    expect(body.cloned_items).toMatchObject({ admin_groups: 1, admin_group_role_grants: 2 });
+
+    const calls = mocks.admin.execute.mock.calls.map(([sql, params]) => ({
+      sql: String(sql),
+      params: params as unknown[],
+    }));
+    const groupInserts = calls.filter(({ sql }) => sql.includes('INSERT INTO admin_groups'));
+    expect(groupInserts).toHaveLength(1);
+    expect(groupInserts[0].params).toEqual(
+      expect.arrayContaining(['destination', 'help', 'Help', 'Desk'])
+    );
+    const newGroupId = groupInserts[0].params[0];
+    expect(newGroupId).not.toBe('source-group');
+    const grantInserts = calls.filter(({ sql }) =>
+      sql.includes('INSERT INTO admin_group_role_grants')
+    );
+    expect(grantInserts).toHaveLength(2);
+    for (const insert of grantInserts) {
+      expect(insert.params[1]).toBe('destination');
+      expect(insert.params[2]).toBe(newGroupId);
+      expect(insert.params[4]).toBe('destination');
+    }
+    // The custom role is the destination's copy; the system role stays itself.
+    expect(grantInserts[0].params[3]).not.toBe('source-custom-role');
+    expect(grantInserts[1].params[3]).toBe('role_ar_support');
+    // The members are the source tenant's administrators: not copied.
+    expect(calls.some(({ sql }) => sql.includes('INSERT INTO admin_group_members'))).toBe(false);
+  });
+
   it('restores custom Admin role inheritance and preserves system parents', async () => {
     mocks.admin.query.mockImplementation(async (sql: string) => {
       if (sql.includes('WHERE tenant_id = ? AND is_system = 0')) {
@@ -1447,12 +1950,12 @@ describe('admin tenant clone', () => {
     expect(updates.flatMap(([, params]) => params as unknown[])).not.toContain('parent-custom');
   });
 
-  it('remaps role parents and omits malformed or external-scope assignment rules', async () => {
+  it('remaps role ids and omits malformed or external-scope assignment rules', async () => {
     mocks.source.query.mockImplementation(async (sql: string) => {
       if (sql.includes('FROM roles WHERE tenant_id = ? AND is_system = 0')) {
         return [
-          { id: 'parent', name: 'parent', permissions_json: '[]', parent_role_id: null },
-          { id: 'child', name: 'child', permissions_json: '[]', parent_role_id: 'parent' },
+          { id: 'parent', name: 'parent', permissions_json: '[]' },
+          { id: 'child', name: 'child', permissions_json: '[]' },
         ];
       }
       if (sql.includes('FROM roles WHERE tenant_id = ? AND is_system = 1')) return [];
@@ -1475,10 +1978,10 @@ describe('admin tenant clone', () => {
             actions_json: '[]',
           },
           {
-            name: 'organization',
+            name: 'group',
             role_id: 'child',
-            scope_type: 'org',
-            scope_target: 'org:source',
+            scope_type: 'group',
+            scope_target: 'group:source',
             conditions_json: '{}',
             actions_json: '[]',
           },
@@ -1486,7 +1989,7 @@ describe('admin tenant clone', () => {
             name: 'global-with-target',
             role_id: 'child',
             scope_type: 'global',
-            scope_target: 'org:source',
+            scope_target: 'group:source',
             conditions_json: '{}',
             actions_json: '[]',
           },
@@ -1499,12 +2002,12 @@ describe('admin tenant clone', () => {
             actions_json: '[]',
           },
           {
-            name: 'join-organization-auto',
+            name: 'join-group',
             role_id: 'child',
             scope_type: 'global',
             scope_target: '',
             conditions_json: '{}',
-            actions_json: '[{"type":"join_org","org_id":"auto"}]',
+            actions_json: '[{"type":"join_group","group_id":"source-group"}]',
           },
           {
             name: 'tenant-scoped-action',
@@ -1516,11 +2019,11 @@ describe('admin tenant clone', () => {
               '[{"type":"assign_role","role_id":"child","scope_type":"tenant","scope_target":"source"}]',
           },
           {
-            name: 'numeric-organization-reference',
+            name: 'numeric-group-reference',
             role_id: 'child',
             scope_type: 'global',
             scope_target: '',
-            conditions_json: '{"organizationId":42}',
+            conditions_json: '{"groupId":42}',
             actions_json: '[]',
           },
         ];
@@ -1748,6 +2251,7 @@ describe('admin tenant clone', () => {
     const clientInsert = mocks.target.execute.mock.calls.find(([sql]) =>
       String(sql).includes('INSERT INTO oauth_clients')
     );
+    expect((clientInsert?.[1] as unknown[])[0]).toBe(0);
     expect((clientInsert?.[1] as unknown[]).slice(-2)).toEqual([now, now]);
   });
 
@@ -1948,6 +2452,9 @@ describe('admin tenant clone', () => {
   });
 
   it('cleans partially copied Admin access when its copy step fails', async () => {
+    // The first reads are the source snapshot's digests of the assignments and the admin groups.
+    mocks.admin.query.mockResolvedValueOnce([]);
+    mocks.admin.query.mockResolvedValueOnce([]);
     mocks.admin.query.mockResolvedValueOnce([
       {
         id: 'custom-admin',

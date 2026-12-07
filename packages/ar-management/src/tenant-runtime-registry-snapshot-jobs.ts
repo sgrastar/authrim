@@ -1,6 +1,8 @@
 import {
   ensureDatabaseAdapter,
+  isDatabaseSource,
   publishTenantRuntimeRegistrySnapshot,
+  readTenantDatabaseAppliedSchemaVersion,
   TenantDatabaseRegistryRepository,
   type ControlTenantShardCapacityTarget,
   type Env,
@@ -191,6 +193,32 @@ export async function synchronizeTenantRuntimeRegistryRoutes(input: {
     return false;
   }
 
+  // The registry must carry the schema version each database is actually migrated to; a stale
+  // version makes the deep health check mark the store degraded.
+  const appliedSchemaVersions = new Map<string, number>();
+  for (const bindingRef of targetBindings) {
+    const source = (input.env as unknown as Record<string, unknown>)[bindingRef];
+    if (!isDatabaseSource(source)) {
+      throw new Error('tenant_runtime_registry_schema_version_unavailable');
+    }
+    let version: number;
+    try {
+      version = await readTenantDatabaseAppliedSchemaVersion(source);
+    } catch {
+      throw new Error('tenant_runtime_registry_schema_version_unavailable');
+    }
+    if (!Number.isSafeInteger(version) || version < 1) {
+      throw new Error('tenant_runtime_registry_schema_version_unavailable');
+    }
+    appliedSchemaVersions.set(bindingRef, version);
+  }
+  const appliedSchemaVersion = (bindingRef: string): number => {
+    const version = appliedSchemaVersions.get(bindingRef);
+    if (version === undefined)
+      throw new Error('tenant_runtime_registry_schema_version_unavailable');
+    return version;
+  };
+
   const runtimeGeneration = Math.max(
     input.placement.policyGeneration,
     ...targets.map((target) => target.assignmentGeneration)
@@ -214,7 +242,7 @@ export async function synchronizeTenantRuntimeRegistryRoutes(input: {
     if (generations.size !== 1) {
       throw new Error('tenant_runtime_registry_control_generation_mismatch');
     }
-    const generation = ordered[0]!.routeGeneration;
+    const generation = ordered[0].routeGeneration;
     for (const [shardIndex, target] of ordered.entries()) {
       await input.repository.upsertRegistryRow({
         tenant_id: input.tenantId,
@@ -226,7 +254,7 @@ export async function synchronizeTenantRuntimeRegistryRoutes(input: {
         database_id: target.databaseId,
         database_name: target.databaseName,
         binding_ref: target.bindingRef,
-        schema_version: 1,
+        schema_version: appliedSchemaVersion(target.bindingRef),
         status: 'active',
         shard_count: ordered.length,
         shard_key_strategy: target.dataRole === 'tenant_core/default' ? 'none' : 'account_id',
@@ -252,7 +280,7 @@ export async function synchronizeTenantRuntimeRegistryRoutes(input: {
       shard_group: shardGroup,
       generation,
       shard_count: ordered.length,
-      shard_key_strategy: ordered[0]!.dataRole === 'tenant_core/default' ? 'none' : 'account_id',
+      shard_key_strategy: ordered[0].dataRole === 'tenant_core/default' ? 'none' : 'account_id',
       runtime_generation: runtimeGeneration,
       status: 'active',
       updated_by: input.actorId,

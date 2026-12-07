@@ -11,6 +11,7 @@ import type {
 import {
   bumpAuthenticationMethodsCacheRevision,
   createAuditLog,
+  logSystemEvent,
   createLogger,
   getDefaultTenantId,
   listEnvironmentTenantDefaultStores,
@@ -24,6 +25,7 @@ import {
   SINGLE_METADATA_FETCH_LIMIT_BYTES,
   extractEntityDescriptorXmls,
   isAggregateMetadata,
+  unwrapSingleEntityMetadata,
   verifyAggregateMetadata,
 } from './aggregate-metadata';
 import {
@@ -33,6 +35,7 @@ import {
   normalizeSAMLMetadataRefreshPolicy,
 } from './metadata-refresh';
 import { listFederationTrustProfiles, refreshSAMLProviderConfigFromMetadata } from './providers';
+import { hasApprovedSAMLProviderTrust } from './provider-trust';
 
 const log = createLogger().module('SAML-METADATA-POLLING');
 const TENANT_CURSOR_KEY = 'saml_metadata_polling:tenant_cursor';
@@ -240,7 +243,12 @@ function stableFailureCode(error: unknown): string {
   if (message.includes('signature') || message.includes('trust profile')) {
     return 'metadata_verification_failed';
   }
-  if (message.includes('does not contain entityID')) return 'federation_entity_missing';
+  if (
+    message.includes('does not contain entityID') ||
+    message.includes('federation_entity_missing')
+  ) {
+    return 'federation_entity_missing';
+  }
   if (message.includes('metadata_refresh_conflict')) return 'metadata_refresh_conflict';
   if (message.includes('metadata_refresh_superseded')) return 'metadata_refresh_superseded';
   if (message.includes('federation_trust_context_changed')) {
@@ -260,31 +268,32 @@ function sourceStateForFailure(
   return 'error';
 }
 
+/**
+ * The scheduler's refresh of one provider's metadata is the platform's own doing: it is recorded
+ * in the system log (not in a user's history), without the metadata URL.
+ */
 async function recordAutomaticProviderRefreshAudit(
   env: Env,
   tenantId: string,
   providerId: string,
-  metadataUrl: string,
   input: { changed?: boolean; errorCode?: string; expired?: boolean }
 ): Promise<void> {
   try {
-    await createAuditLog(env, {
+    await logSystemEvent(env, {
       tenantId,
-      userId: 'saml-metadata-scheduler',
+      source: 'authrim/saml_metadata_scheduler',
       action: input.errorCode
         ? 'saml.provider.metadata_refresh_failed'
         : 'saml.provider.metadata_refreshed',
-      resource: 'saml_provider',
-      resourceId: providerId,
-      ipAddress: 'automatic',
-      userAgent: 'authrim-saml-metadata-polling',
+      targetType: 'saml_provider',
+      targetId: providerId,
       severity: input.errorCode || input.expired ? 'warning' : 'info',
-      metadata: JSON.stringify({
-        changed: input.changed,
-        expired: input.expired,
-        error_code: input.errorCode,
-        source_url: metadataUrl,
-      }),
+      details: {
+        trigger: 'automatic',
+        changed: input.changed ?? null,
+        expired: input.expired ?? null,
+        error_code: input.errorCode ?? null,
+      },
     });
   } catch (error) {
     log.warn('Individual SAML metadata polling audit failed', {
@@ -381,6 +390,8 @@ async function applyEntityMetadataToProvider(
   let persistedConfig = result.config;
   const restoreMetadataSuspension =
     existingConfig.metadataRefreshPolicy?.suspendedByMetadataSync === true;
+  const restorationApproved =
+    restoreMetadataSuspension && (await hasApprovedSAMLProviderTrust(existingConfig));
   if (rejected) {
     const failureCode = certificatesExpired ? 'metadata_certificates_expired' : 'metadata_expired';
     persistedConfig = {
@@ -412,10 +423,16 @@ async function applyEntityMetadataToProvider(
         metadataUrl,
         result.metadataRefreshStatus.current.validUntil
       ),
-      suspendedByMetadataSync: undefined,
+      // Missing or mismatched approval stays suspended until an administrator approves at L2.
+      suspendedByMetadataSync: restoreMetadataSuspension && !restorationApproved ? true : undefined,
+      ...(restoreMetadataSuspension && !restorationApproved
+        ? { lastErrorCode: 'metadata_approval_required' }
+        : {}),
     };
+    // Parsing metadata must never replace the approval of local administrator-controlled settings.
+    persistedConfig.trustApproval = existingConfig.trustApproval;
   }
-  const nextEnabled = !rejected && (row.enabled === 1 || restoreMetadataSuspension);
+  const nextEnabled = !rejected && (row.enabled === 1 || restorationApproved);
   const update = await adapter.execute(
     `UPDATE identity_providers
         SET config_json = ?, enabled = ?, updated_at = ?
@@ -611,6 +628,17 @@ async function finishFederationRefreshJob(
            WHERE tenant_id = ? AND trust_source_id = ?
            ORDER BY created_at DESC, id DESC
            LIMIT ?
+        )
+        -- The latest job that recorded a verification result is what the Admin API reports as
+        -- the source's verification; a long run of 304 jobs must not retire it.
+        AND id NOT IN (
+          SELECT id
+            FROM federation_metadata_refresh_jobs
+           WHERE tenant_id = ? AND trust_source_id = ?
+             AND status = 'completed'
+             AND json_extract(cursor_json, '$.verificationStatus') IS NOT NULL
+           ORDER BY created_at DESC, id DESC
+           LIMIT 1
         )`,
     [
       source.tenant_id,
@@ -618,6 +646,8 @@ async function finishFederationRefreshJob(
       source.tenant_id,
       source.id,
       MAX_RETAINED_FEDERATION_REFRESH_JOBS_PER_SOURCE,
+      source.tenant_id,
+      source.id,
     ]
   );
 }
@@ -1172,7 +1202,9 @@ export async function refreshFederationMetadataSource(
   sourceId: string,
   tenantId: string,
   trigger: 'automatic' | 'manual' = 'manual',
-  now = Date.now()
+  now = Date.now(),
+  /** Runs once the source is known and usable, before anything is fetched or written. */
+  beforeApply?: () => Promise<void>
 ): Promise<FederationMetadataRefreshResult> {
   const admin = requireDedicatedAdminDatabaseAdapter(env, 'saml-federation-metadata-polling');
   const source = await admin.queryOne<FederationSourceRow>(
@@ -1199,6 +1231,7 @@ export async function refreshFederationMetadataSource(
   const payload = parseFederationSourcePayload(source.protocol_payload_json);
   const metadataUrl = resolveFederationSourceMetadataUrl(payload);
   if (!metadataUrl) throw new Error('federation_source_metadata_url_required');
+  await beforeApply?.();
   let polling = normalizeSAMLMetadataRefreshPolicy(payload.polling, metadataUrl, now);
   const providerCursor =
     trigger === 'automatic' ? await loadFederationProviderCursor(admin, source) : undefined;
@@ -1356,6 +1389,7 @@ export async function refreshFederationMetadataSource(
         documentId: document.documentId,
         changed: document.changed,
         entityCount: aggregate.entities.length,
+        verificationStatus: verification.status,
         providersUpdated: providers.updated,
         providersMissing: providers.missing,
         providersFailed: providers.failed,
@@ -1364,24 +1398,41 @@ export async function refreshFederationMetadataSource(
       now
     );
     try {
-      await createAuditLog(env, {
-        tenantId,
-        userId: trigger === 'automatic' ? 'saml-metadata-scheduler' : 'saml-admin',
-        action: 'saml.federation.metadata_refreshed',
-        resource: 'federation_trust_source',
-        resourceId: source.id,
-        ipAddress: trigger,
-        userAgent: 'authrim-saml-metadata-polling',
-        severity: providers.missing > 0 || providers.failed > 0 ? 'warning' : 'info',
-        metadata: JSON.stringify({
-          changed: document.changed,
-          entity_count: aggregate.entities.length,
-          providers_updated: providers.updated,
-          providers_missing: providers.missing,
-          providers_failed: providers.failed,
-          verification_status: verification.status,
-        }),
-      });
+      const severity = providers.missing > 0 || providers.failed > 0 ? 'warning' : 'info';
+      const details = {
+        changed: document.changed,
+        entity_count: aggregate.entities.length,
+        providers_updated: providers.updated,
+        providers_missing: providers.missing,
+        providers_failed: providers.failed,
+        verification_status: verification.status,
+      };
+      if (trigger === 'automatic') {
+        // The scheduler's doing: the system log, not a user's history.
+        await logSystemEvent(env, {
+          tenantId,
+          source: 'authrim/saml_metadata_scheduler',
+          action: 'saml.federation.metadata_refreshed',
+          targetType: 'federation_trust_source',
+          targetId: source.id,
+          severity,
+          details: { trigger, ...details },
+        });
+      } else {
+        // An administrator asked for it: recorded as before (moving it to the admin audit log is
+        // a separate change).
+        await createAuditLog(env, {
+          tenantId,
+          userId: 'saml-admin',
+          action: 'saml.federation.metadata_refreshed',
+          resource: 'federation_trust_source',
+          resourceId: source.id,
+          ipAddress: trigger,
+          userAgent: 'authrim-saml-metadata-polling',
+          severity,
+          metadata: JSON.stringify(details),
+        });
+      }
     } catch (auditError) {
       log.warn('Federation metadata polling audit failed', {
         sourceId: source.id,
@@ -1605,7 +1656,7 @@ async function pollIndividualProvidersForTenant(
       'federation_source_missing',
       now
     );
-    await recordAutomaticProviderRefreshAudit(env, tenantId, row.id, metadataUrl, {
+    await recordAutomaticProviderRefreshAudit(env, tenantId, row.id, {
       errorCode: 'federation_source_missing',
     });
     failed += 1;
@@ -1660,7 +1711,7 @@ async function pollIndividualProvidersForTenant(
             expiryFailureCode,
             now
           );
-          await recordAutomaticProviderRefreshAudit(env, tenantId, row.id, metadataUrl, {
+          await recordAutomaticProviderRefreshAudit(env, tenantId, row.id, {
             errorCode: expiryFailureCode,
             expired: true,
           });
@@ -1673,6 +1724,14 @@ async function pollIndividualProvidersForTenant(
           metadataUrl,
           config.metadataCriticalFields?.validUntil
         );
+        // A 304 updates fetch bookkeeping, not administrator intent. In particular it must not
+        // turn an automatically suspended relationship into an editable L0 draft.
+        if (config.metadataRefreshPolicy?.suspendedByMetadataSync === true) {
+          policy.suspendedByMetadataSync = true;
+          if (!(await hasApprovedSAMLProviderTrust(config))) {
+            policy.lastErrorCode = 'metadata_approval_required';
+          }
+        }
         const update = await adapter.execute(
           `UPDATE identity_providers
               SET config_json = ?, updated_at = ?
@@ -1694,36 +1753,40 @@ async function pollIndividualProvidersForTenant(
       if (metadataXml === undefined) throw new Error('metadata_response_body_missing');
       let aggregateImport = config.aggregateImport;
       if (isAggregateMetadata(metadataXml)) {
-        if (!aggregateImport?.aggregateEntityId)
-          throw new Error('aggregate_entity_snapshot_required');
-        const profiles = await listFederationTrustProfiles(env, tenantId);
-        const pinnedTrustProfileId =
-          aggregateImport.federationTrustProfileId ?? aggregateImport.verification.trustProfileId;
-        const pinnedProfile = pinnedTrustProfileId
-          ? profiles.find((profile) => profile.id === pinnedTrustProfileId)
-          : undefined;
-        const verificationProfiles = pinnedTrustProfileId
-          ? pinnedProfile
-            ? [pinnedProfile]
-            : []
-          : profiles;
-        const verified = await verifyAggregateMetadata(
-          metadataXml,
-          metadataUrl,
-          verificationProfiles,
-          pinnedProfile?.policy ?? 'strict'
-        );
-        metadataXml =
-          extractEntityDescriptorXmls(verified.aggregate.metadataXml, [
-            aggregateImport.aggregateEntityId,
-          ]).get(aggregateImport.aggregateEntityId) ?? '';
-        if (!metadataXml) throw new Error('federation_entity_missing');
-        aggregateImport = {
-          ...aggregateImport,
-          aggregateSourceUrl: metadataUrl,
-          federationTrustProfileId: verified.verification.trustProfileId ?? pinnedTrustProfileId,
-          verification: verified.verification,
-        };
+        if (!aggregateImport) {
+          metadataXml = unwrapSingleEntityMetadata(metadataXml);
+        } else {
+          if (!aggregateImport.aggregateEntityId)
+            throw new Error('aggregate_entity_snapshot_required');
+          const profiles = await listFederationTrustProfiles(env, tenantId);
+          const pinnedTrustProfileId =
+            aggregateImport.federationTrustProfileId ?? aggregateImport.verification.trustProfileId;
+          const pinnedProfile = pinnedTrustProfileId
+            ? profiles.find((profile) => profile.id === pinnedTrustProfileId)
+            : undefined;
+          const verificationProfiles = pinnedTrustProfileId
+            ? pinnedProfile
+              ? [pinnedProfile]
+              : []
+            : profiles;
+          const verified = await verifyAggregateMetadata(
+            metadataXml,
+            metadataUrl,
+            verificationProfiles,
+            pinnedProfile?.policy ?? 'strict'
+          );
+          metadataXml =
+            extractEntityDescriptorXmls(verified.aggregate.metadataXml, [
+              aggregateImport.aggregateEntityId,
+            ]).get(aggregateImport.aggregateEntityId) ?? '';
+          if (!metadataXml) throw new Error('federation_entity_missing');
+          aggregateImport = {
+            ...aggregateImport,
+            aggregateSourceUrl: metadataUrl,
+            federationTrustProfileId: verified.verification.trustProfileId ?? pinnedTrustProfileId,
+            verification: verified.verification,
+          };
+        }
       } else if (aggregateImport) {
         throw new Error('aggregate_source_not_aggregate');
       }
@@ -1740,7 +1803,7 @@ async function pollIndividualProvidersForTenant(
       if (applied.accepted) processed += 1;
       else failed += 1;
       if (applied.changed || applied.expired) {
-        await recordAutomaticProviderRefreshAudit(env, tenantId, row.id, metadataUrl, {
+        await recordAutomaticProviderRefreshAudit(env, tenantId, row.id, {
           changed: applied.changed,
           errorCode: applied.expired ? 'metadata_expired' : undefined,
           expired: applied.expired,
@@ -1760,7 +1823,7 @@ async function pollIndividualProvidersForTenant(
           });
         }
       }
-      await recordAutomaticProviderRefreshAudit(env, tenantId, row.id, metadataUrl, {
+      await recordAutomaticProviderRefreshAudit(env, tenantId, row.id, {
         errorCode: code,
       });
       log.warn('Individual SAML metadata polling failed', {

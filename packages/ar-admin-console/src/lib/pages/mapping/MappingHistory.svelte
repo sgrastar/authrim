@@ -1,21 +1,22 @@
 <script lang="ts">
-	import { ApiError } from '$lib/api/api-error';
+	import { StepUpCancelledError, withStepUp } from '#lib/api/admin-step-up.js';
+	import { ApiError } from '#lib/api/api-error.js';
 	import type {
 		HistoryEntry,
-		IdentityMappingClient,
+		IdentityMappingStoryClient,
 		RestorePreview
-	} from '$lib/api/identity-mapping';
-	import { t } from '$lib/i18n/i18n.svelte';
-	import Callout from '$lib/ui/patterns/Callout.svelte';
-	import Card from '$lib/ui/patterns/Card.svelte';
-	import DataTable from '$lib/ui/patterns/DataTable.svelte';
-	import EmptyState from '$lib/ui/patterns/EmptyState.svelte';
-	import FormDialog from '$lib/ui/patterns/FormDialog.svelte';
-	import LoadingState from '$lib/ui/patterns/LoadingState.svelte';
-	import Button from '$lib/ui/primitives/Button.svelte';
-	import DateTime from '$lib/ui/time/DateTime.svelte';
+	} from '#lib/api/identity-mapping.js';
+	import { t } from '#lib/i18n/i18n.svelte.js';
+	import Callout from '#lib/ui/patterns/Callout.svelte';
+	import Card from '#lib/ui/patterns/Card.svelte';
+	import DataTable from '#lib/ui/patterns/DataTable.svelte';
+	import EmptyState from '#lib/ui/patterns/EmptyState.svelte';
+	import FormDialog from '#lib/ui/patterns/FormDialog.svelte';
+	import LoadingState from '#lib/ui/patterns/LoadingState.svelte';
+	import Button from '#lib/ui/primitives/Button.svelte';
+	import DateTime from '#lib/ui/time/DateTime.svelte';
 	import MappingSection from './MappingSection.svelte';
-	import { toast } from '$lib/ui/toast/toast.svelte';
+	import { toast } from '#lib/ui/toast/toast.svelte.js';
 	import { changeText, label, levelValueText } from './labels';
 
 	/**
@@ -26,7 +27,7 @@
 	 * set is gone or switched off cannot be restored, and says why.
 	 */
 	interface Props {
-		client: IdentityMappingClient;
+		client: IdentityMappingStoryClient;
 		tenantId: string;
 		clientId?: string;
 		onbusy?: (busy: boolean) => void;
@@ -104,16 +105,21 @@
 		const confirmed = { tenantId, entryId: plan.entry.id, version: plan.expected_version };
 		restoring = true;
 		try {
-			await client.restore(confirmed.tenantId, confirmed.entryId, confirmed.version);
+			await withStepUp((receipt) => {
+				if (tenantId !== confirmed.tenantId) throw new StepUpCancelledError();
+				return client.restore(confirmed.tenantId, confirmed.entryId, confirmed.version, receipt);
+			});
 			onchanged?.();
 			plan = null;
 			toast.success(t('mc.hist.restored'));
 			await load();
 		} catch (error) {
 			dialogError =
-				error instanceof ApiError && error.status === 409
-					? t('mc.hist.conflict')
-					: t('mc.actionFailed');
+				error instanceof StepUpCancelledError
+					? t('settings.stepUpCancelled')
+					: error instanceof ApiError && error.status === 409
+						? t('mc.hist.conflict')
+						: t('mc.actionFailed');
 		} finally {
 			restoring = false;
 		}

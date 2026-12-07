@@ -109,6 +109,44 @@ describe('TokenRevocationStore', () => {
     vi.useRealTimers();
   });
 
+  describe('storage failures', () => {
+    const revoke = (jti: string) =>
+      store.fetch(
+        new Request('http://localhost/revoke', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ jti, ttl: 3600, reason: 'test' }),
+        })
+      );
+
+    it('does not answer "not revoked" from an empty list when the stored list cannot be read', async () => {
+      expect((await revoke('jti-1')).status).toBe(201);
+      // A restart that cannot read storage.
+      const restarted = new TokenRevocationStore(
+        mockState as unknown as DurableObjectState,
+        mockEnv
+      );
+      const get = vi
+        .spyOn(mockState.storage, 'get')
+        .mockRejectedValueOnce(new Error('storage unavailable'));
+      const failed = await restarted.fetch(
+        new Request('http://localhost/check?jti=jti-1', { method: 'GET' })
+      );
+      expect(failed.status).toBe(500);
+      // The next request reads again and finds the revocation.
+      get.mockRestore();
+      const retried = await restarted.fetch(
+        new Request('http://localhost/check?jti=jti-1', { method: 'GET' })
+      );
+      expect(await retried.json()).toMatchObject({ revoked: true });
+    });
+
+    it('does not report a revocation that could not be stored', async () => {
+      vi.spyOn(mockState.storage, 'put').mockRejectedValueOnce(new Error('write failed'));
+      expect((await revoke('jti-2')).status).toBe(500);
+    });
+  });
+
   describe('Revoke Token', () => {
     it('should revoke a token', async () => {
       const response = await store.fetch(
@@ -486,6 +524,45 @@ describe('TokenRevocationStore', () => {
       const body = (await response.json()) as any;
       expect(body.revokedTokens.active).toBe(1);
       expect(body.revokedTokens.expired).toBe(1);
+    });
+  });
+
+  describe('retention of a repeated revocation (characterization, AWS portability P1)', () => {
+    const post = (path: string, body: unknown) =>
+      store.fetch(
+        new Request(`http://localhost${path}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        })
+      );
+    const check = async (jti: string) =>
+      (
+        await (
+          await store.fetch(new Request(`http://localhost/check?jti=${jti}`))
+        ).json<{
+          revoked: boolean;
+        }>()
+      ).revoked;
+
+    it('the expiry of the LAST revoke wins and is counted from that call: a shorter ttl shortens the retention', async () => {
+      expect((await post('/revoke', { jti: 'jti-x', ttl: 3600 })).status).toBe(201);
+      expect(await check('jti-x')).toBe(true);
+      vi.advanceTimersByTime(1_000_000);
+      // A repeated revoke with a short ttl, 1,000 s after the first one.
+      expect((await post('/revoke', { jti: 'jti-x', ttl: 10 })).status).toBe(201);
+      vi.advanceTimersByTime(9_999);
+      expect(await check('jti-x')).toBe(true);
+      vi.advanceTimersByTime(1);
+      // Today the longer retention (3,600 s from the first call) is gone.
+      expect(await check('jti-x')).toBe(false);
+    });
+
+    it('a longer ttl extends it', async () => {
+      expect((await post('/revoke', { jti: 'jti-y', ttl: 10 })).status).toBe(201);
+      expect((await post('/revoke', { jti: 'jti-y', ttl: 3600 })).status).toBe(201);
+      vi.advanceTimersByTime(60 * 1000);
+      expect(await check('jti-y')).toBe(true);
     });
   });
 

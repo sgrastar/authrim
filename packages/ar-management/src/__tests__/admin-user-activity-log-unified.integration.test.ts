@@ -1,7 +1,7 @@
 import { logProducerFixture } from '../../../../test/helpers/log-iceberg-producer-fixture.mjs';
 import type { LogIcebergReadScope } from '@authrim/ar-lib-core/services/log-iceberg-read';
 import type { LogIcebergSqlRow } from '@authrim/ar-lib-core/services/log-iceberg-row-codec';
-import { readFileSync } from 'node:fs';
+import { readMigrationSource } from '../../../../test/helpers/migration-source.mjs';
 import { Hono } from 'hono';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -32,6 +32,9 @@ import { emitLogIcebergRow } from '@authrim/ar-lib-core/services/log-iceberg-emi
  */
 
 vi.mock('@authrim/ar-lib-core/services/log-iceberg-read', () => ({
+  readLogIcebergNewestFirstPage: async () => null,
+  LogIcebergSnapshotExpiredError: class extends Error {},
+  LogIcebergOrderMismatchError: class extends Error {},
   readLogIcebergDataset: async (
     env: Env & { testLogRows: (dataset: string) => Promise<LogIcebergSqlRow[]> },
     input: LogIcebergReadScope
@@ -133,8 +136,11 @@ function database(family: 'core' | 'pii'): {
   const db = new DatabaseSync(':memory:');
   databases.push(db);
   const dir = new URL(`../../../../migrations/${family}/d1/`, import.meta.url);
-  for (const file of [`001_0_5_0_${family}_baseline.sql`]) {
-    db.exec(renderPortableMigrationSql(readFileSync(new URL(file, dir), 'utf8'), 'sqlite'));
+  const files = [`001_0_5_0_${family}_baseline.sql`];
+  if (family === 'pii')
+    files.push('003_screen_responses.sql', '004_account_pii_erasure_markers.sql');
+  for (const file of files) {
+    db.exec(renderPortableMigrationSql(readMigrationSource(dir, file), 'sqlite'));
   }
   const adapter = {
     query: async <T>(sql: string, params: unknown[] = []) =>
@@ -508,5 +514,113 @@ describe('Account Page canonical operation history', () => {
     expect((await accountHistory('user-1')).operations).toHaveLength(1);
     await erase('user-1');
     expect((await accountHistory('user-1')).operations).toEqual([]);
+  });
+});
+
+describe('admin configuration changes in the end-user audit log', () => {
+  async function write(
+    env: Env,
+    entry: {
+      id: string;
+      userId: string;
+      action: string;
+      resource: string;
+      resourceId: string;
+      metadata?: Record<string, unknown>;
+    }
+  ) {
+    const pending: Promise<unknown>[] = [];
+    await createAuditLog(
+      env,
+      {
+        ...entry,
+        tenantId: 'default',
+        ipAddress: '192.0.2.1',
+        userAgent: 'test',
+        severity: 'info',
+        metadata: JSON.stringify(entry.metadata ?? {}),
+      },
+      { waitUntil: (promise) => pending.push(promise) }
+    );
+    await Promise.all(pending);
+  }
+
+  async function rows(env: Env) {
+    // user-1 is also an administrator: an older release wrote their screen change with them as
+    // the subject. user-2 was suspended by an administrator. A rate limit is a security event
+    // under the `security` resource, which admin routes also use.
+    await write(env, {
+      id: 'evt_screen_updated',
+      userId: 'user-1',
+      action: 'screen.updated',
+      resource: 'screen',
+      resourceId: 'screen-1',
+    });
+    await write(env, {
+      id: 'evt_user_suspended',
+      userId: 'user-1',
+      action: 'user.suspend',
+      resource: 'user',
+      resourceId: 'user-2',
+    });
+    await write(env, {
+      id: 'evt_rate_limited',
+      userId: 'system',
+      action: 'security.rate_limit.exceeded',
+      resource: 'security',
+      resourceId: 'event',
+      metadata: { userId: 'user-1', endpoint: '/token' },
+    });
+    // An action name an admin route uses, under a resource no admin route pairs it with.
+    await write(env, {
+      id: 'evt_generic_create',
+      userId: 'user-1',
+      action: 'create',
+      resource: 'account_profile',
+      resourceId: 'profile-1',
+    });
+  }
+
+  it('leaves listed admin operations out of the list and its total, and keeps the rest', async () => {
+    const { env } = await setup();
+    await rows(env);
+    const app = new Hono<{ Bindings: Env }>();
+    app.use('*', async (c, next) => {
+      c.set('tenantId' as never, 'default' as never);
+      await next();
+    });
+    app.get('/audit-log', adminAuditLogListHandler);
+    // One row per page: the cursor walks the visible rows only, and ends after the last one.
+    const seen: string[] = [];
+    let cursor: string | undefined;
+    let pages = 0;
+    for (let page = 0; page < 10; page += 1) {
+      pages += 1;
+      const query = `?limit=1${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`;
+      const response = await app.request(`/audit-log${query}`, {}, env);
+      expect(response.status).toBe(200);
+      const body = (await response.json()) as {
+        entries: Array<{ id: string }>;
+        pagination: { has_more?: boolean; next_cursor?: string | null };
+      };
+      seen.push(...body.entries.map((entry) => entry.id));
+      if (!body.pagination.has_more) break;
+      cursor = body.pagination.next_cursor ?? undefined;
+    }
+    expect(seen.sort()).toEqual(['evt_generic_create', 'evt_rate_limited', 'evt_user_suspended']);
+    expect(pages).toBe(3);
+  });
+
+  it("keeps an administrator's console changes out of their own activity log", async () => {
+    const { activity, env } = await setup();
+    await rows(env);
+    const listed = await activity('user-1');
+    expect(listed.data.map((entry) => entry.id).sort()).toEqual([
+      'evt_generic_create',
+      'evt_rate_limited',
+    ]);
+    expect((await activity('user-2')).data.map((entry) => entry.id)).toEqual([
+      'evt_user_suspended',
+    ]);
   });
 });

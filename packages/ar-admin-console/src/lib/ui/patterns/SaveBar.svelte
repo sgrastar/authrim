@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
-	import { t } from '$lib/i18n/i18n.svelte';
+	import { t } from '#lib/i18n/i18n.svelte.js';
 	import Button from '../primitives/Button.svelte';
 
 	/**
@@ -18,9 +18,21 @@
 		invalid?: boolean;
 		onsave: () => void;
 		ondiscard: () => void;
+		/** What the Save button says where "Save" alone would not tell what it does. */
+		saveLabel?: string;
+		/** What is wrong, in words, when `invalid` (instead of the general "fix the errors"). */
+		invalidMessage?: string;
 	}
 
-	let { dirty, saving = false, invalid = false, onsave, ondiscard }: Props = $props();
+	let {
+		dirty,
+		saving = false,
+		invalid = false,
+		onsave,
+		ondiscard,
+		saveLabel,
+		invalidMessage
+	}: Props = $props();
 
 	const shown = $derived(dirty || saving);
 
@@ -38,16 +50,31 @@
 			// filter (a Storybook preview, an animated container), which re-anchors it. Where the
 			// bar actually lands with the current `left` reveals that origin; subtract it.
 			const origin = bar ? bar.getBoundingClientRect().left - place.left : 0;
-			place = { left: target.left - origin, width: target.width };
+			const left = target.left - origin;
+			if (place.left !== left || place.width !== target.width)
+				place = { left, width: target.width };
+			barHeight = bar?.getBoundingClientRect().height ?? 0;
 		};
 		// Reads `place` to find the origin; untracked, or writing it would re-run this effect.
 		untrack(measure);
-		const observer = new ResizeObserver(measure);
+		// Measuring changes the bar's size and the space reserved below the page. Defer those
+		// writes to the next frame so they cannot re-enter the ResizeObserver delivery loop.
+		let frame: number | undefined;
+		const schedule = () => {
+			if (frame !== undefined) return;
+			frame = requestAnimationFrame(() => {
+				frame = undefined;
+				measure();
+			});
+		};
+		const observer = new ResizeObserver(schedule);
 		observer.observe(slot);
-		window.addEventListener('resize', measure);
+		if (bar) observer.observe(bar);
+		window.addEventListener('resize', schedule);
 		return () => {
 			observer.disconnect();
-			window.removeEventListener('resize', measure);
+			window.removeEventListener('resize', schedule);
+			if (frame !== undefined) cancelAnimationFrame(frame);
 		};
 	});
 </script>
@@ -69,16 +96,15 @@
 		bind:this={bar}
 		style:left="{place.left}px"
 		style:width="{place.width}px"
-		bind:offsetHeight={barHeight}
 	>
 		<div class="save-bar__card">
 			<p class="save-bar__msg" class:is-invalid={invalid} role="status">
-				{shown ? (invalid ? t('common.fixErrors') : t('common.unsaved')) : ''}
+				{shown ? (invalid ? (invalidMessage ?? t('common.fixErrors')) : t('common.unsaved')) : ''}
 			</p>
 			<div class="save-bar__actions">
 				<Button variant="ghost" disabled={saving} onclick={ondiscard}>{t('common.discard')}</Button>
 				<Button variant="primary" attention={!invalid} loading={saving} onclick={onsave}>
-					{saving ? t('common.saving') : t('common.save')}
+					{saving ? t('common.saving') : (saveLabel ?? t('common.save'))}
 				</Button>
 			</div>
 		</div>
@@ -150,7 +176,7 @@
 	}
 
 	/* Same colour as the changes it saves. */
-	.is-shown .save-bar__card {
+	:global(:root[data-change-highlight='on']) .is-shown .save-bar__card {
 		border-color: var(--changed-edge);
 		background: linear-gradient(var(--changed-bg), var(--changed-bg)), var(--surface-bg);
 	}

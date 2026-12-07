@@ -54,6 +54,10 @@ export interface CreateRefreshTokenFamilyInput {
   authContext?: RefreshTokenAuthContext;
   /** The user's consent withdrawal generation for the client the grant was given under. */
   consentGeneration?: number;
+  /** The claim names the grant's information release was approved for. */
+  releaseApproval?: string[];
+  /** The sub the grant's ID token carried (after the app's identity mapping): kept so a refresh gives the same one. */
+  issuedSubject?: string;
 }
 
 export interface CreateRefreshTokenFamilyResult {
@@ -100,7 +104,7 @@ export function getRefreshTokenRotatorStubByJti(
   const id = namespace.idFromName(instanceName);
 
   return {
-    stub: namespace.get(id) as unknown as RefreshTokenRotatorRpcStub,
+    stub: namespace.get(id),
     resolution: {
       instanceName,
       generation: parsedJti.generation,
@@ -145,6 +149,8 @@ export async function createRefreshTokenFamily(
     ...(input.resourceAudience && { resourceAudience: input.resourceAudience }),
     ...(input.authContext && { authContext: input.authContext }),
     ...(input.consentGeneration !== undefined && { consentGeneration: input.consentGeneration }),
+    ...(input.releaseApproval !== undefined && { releaseApproval: input.releaseApproval }),
+    ...(input.issuedSubject !== undefined && { issuedSubject: input.issuedSubject }),
     generation: shardConfig.currentGeneration,
     shardIndex,
   });

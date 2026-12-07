@@ -115,6 +115,8 @@ const MATRIX: readonly Row[] = [
   ['GET', '/api/admin/security/alerts', [T, T, F, T]],
   ['POST', '/api/admin/security/alerts/alert-1/acknowledge', [T, T, F, F]],
   ['GET', '/api/admin/compliance/status', [T, T, T, T]],
+  ['GET', '/api/admin/system-logs', [T, T, T, T]],
+  ['GET', '/api/admin/system-logs/evt-1', [T, T, T, T]],
   ['GET', '/api/admin/compliance/access-reviews/review-1/items', [T, T, T, T]],
   ['POST', '/api/admin/compliance/access-reviews', [T, T, F, F]],
   ['GET', '/api/admin/effective-policy', [T, T, F, T]],
@@ -134,6 +136,9 @@ const MATRIX: readonly Row[] = [
   // Platform-wide: only the super admin
   ['GET', '/api/admin/platform/control-plane/status', [T, F, F, F]],
   ['GET', '/api/admin/platform/read-replication', [T, F, F, F]],
+  ['GET', '/api/admin/platform/service-site', [T, F, F, F]],
+  ['PUT', '/api/admin/platform/service-site', [T, F, F, F]],
+  ['DELETE', '/api/admin/platform/service-site', [T, F, F, F]],
   ['GET', '/api/admin/platform/tenant-domain-mappings', [T, F, F, F]],
   ['GET', '/api/admin/jobs/schedules', [T, F, F, F]],
   ['GET', '/api/admin/tenant-backups', [T, F, F, F]],
@@ -146,7 +151,7 @@ describe('the standard Admin roles against the declared route access rules', () 
       expect(findAdminRouteAccessRule(method, path), 'a declared rule').not.toBeNull();
       const roles = [SUPER, TENANT_ADMIN, SUPPORT, VIEWER] as const;
       const statuses = await Promise.all(
-        roles.map(async (role) => (await apps[role].request(path, { method })).status)
+        roles.map(async (role) => (await apps[role].request(path, { method }, {})).status)
       );
       expect(statuses.map((status) => status === 200)).toEqual([...allowed]);
       for (const status of statuses) expect([200, 403]).toContain(status);

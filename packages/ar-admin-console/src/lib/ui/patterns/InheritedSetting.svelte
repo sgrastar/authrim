@@ -1,6 +1,6 @@
 <script lang="ts">
 	import type { Snippet } from 'svelte';
-	import { t } from '$lib/i18n/i18n.svelte';
+	import { t } from '#lib/i18n/i18n.svelte.js';
 	import { useBusy } from '../busy/busy';
 	import Icon from '../icons/Icon.svelte';
 	import { useChangeMark } from '../save/save-scope';
@@ -115,7 +115,7 @@
 	}
 
 	/* Changed, not saved yet: the line takes the change colour. */
-	.is-changed .inherit__state {
+	:global(:root[data-change-highlight='on']) .is-changed .inherit__state {
 		margin: -2px -6px;
 		padding: 2px 6px;
 		border-radius: var(--radius-xs);

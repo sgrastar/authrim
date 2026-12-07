@@ -6,6 +6,12 @@
  * operations that match the Flow runtime contract model.
  */
 
+import { ADMIN_PERMISSIONS } from '@authrim/ar-lib-core';
+import {
+  requirePlatformTenantManagementAuthority,
+  hasPlatformTenantManagementAuthority,
+  getAdminAuth,
+} from './admin-tenant-access';
 import { Context } from 'hono';
 import type {
   Env,
@@ -18,11 +24,13 @@ import type {
   FlowRuntimeContractPackage,
   FlowValidationIssue,
 } from '@authrim/ar-lib-core';
+import { runLiteGuardedWrite } from './lite-mode-guard';
+import { liteIssuesOfFlowRuntime, liteIssuesOfFlowSteps } from './lite-mode-readiness';
 import {
+  LITE_FLOW_KINDS,
   FLOW_NODE_DEFINITIONS,
   FLOW_RUNTIME_CONTRACT_SCHEMA_VERSION,
   createAuthContextFromHono,
-  createAuditLogFromContext,
   generateId,
   getFlowNodeDefinition,
   getLogger,
@@ -31,7 +39,22 @@ import {
   sanitizeImportedFlowContract,
   validateFlowEditorState,
   validateFlowRuntimeContractPackage,
+  AuthenticationMethodProfileRepository,
+  PlatformProfileRepository,
+  SessionProfileRepository,
+  isPlatformProfileId,
+  buildRegistrationFlowEditor,
+  defaultRegistrationFlowSpec,
+  readFlowCompletion,
+  readRegistrationPolicy,
+  requireDedicatedAdminDatabaseAdapter,
+  readFlowConsentStatements,
+  MAX_FLOW_CONSENT_STATEMENTS,
+  resolveRuntimeScreenRow,
+  screenShowsConsentWidget,
+  type ScreenField,
 } from '@authrim/ar-lib-core';
+import { recordAdminOperationAudit } from './admin-operation-audit';
 
 type AdminContext = Context<{ Bindings: Env; Variables: { adminAuth?: AdminAuthContext } }>;
 type BaseContext = Context<{ Bindings: Env }>;
@@ -279,7 +302,7 @@ function defaultEditorState(kind: FlowKind): FlowEditorState {
   };
 }
 
-function buildRuntimeFromEditor(
+export function buildRuntimeFromEditor(
   flowId: string,
   kind: FlowKind,
   editor: FlowEditorState
@@ -387,10 +410,105 @@ function consentReferenceIssueLevel(
   return 'warning';
 }
 
+/** Which kind of profile a step names: its methods, or its session. */
+type ProfileKind = 'method' | 'session';
+
+/**
+ * Whether the tenant may name a profile of the kind: one of its own, or one of the platform's
+ * that is not being deleted (a Flow takes no new reference to a profile on its way out).
+ */
+function profileExistsIn(c: AdminContext, tenantId: string) {
+  return async (id: string, kind: ProfileKind = 'method'): Promise<boolean> => {
+    try {
+      const adapter = requireDedicatedAdminDatabaseAdapter(c.env, 'admin-flows');
+      if (isPlatformProfileId(kind, id)) {
+        const platform = await new PlatformProfileRepository(adapter, kind).find(id);
+        return platform !== null && platform.state === 'active';
+      }
+      const repository =
+        kind === 'session'
+          ? new SessionProfileRepository(adapter)
+          : new AuthenticationMethodProfileRepository(adapter);
+      return (await repository.find(tenantId, id)) !== null;
+    } catch {
+      return false;
+    }
+  };
+}
+
+/**
+ * The profiles the runtime that is published names (it is kept as given, beside the editor):
+ * each must be one the tenant may name, as the editor's are, so a runtime cannot name a profile
+ * the editor's check never saw (another's, one being deleted, one not there).
+ */
+export async function validateRuntimeProfileRefs(
+  runtime: FlowRuntimeContract,
+  profileExists: (id: string, kind?: ProfileKind) => Promise<boolean>
+): Promise<FlowValidationIssue[]> {
+  const issues: FlowValidationIssue[] = [];
+  // Each distinct reference once (repeats take no room), and a runtime too deep or naming too
+  // many to be checked is refused rather than passed unchecked.
+  const found = new Map<string, { key: string; id: string; kind: ProfileKind }>();
+  let tooLarge = false;
+  const visit = (value: unknown, depth: number): void => {
+    if (tooLarge) return;
+    if (depth > 64 || found.size > 256) {
+      tooLarge = true;
+      return;
+    }
+    if (Array.isArray(value)) {
+      for (const item of value) visit(item, depth + 1);
+      return;
+    }
+    if (!isRecord(value)) return;
+    for (const [key, item] of Object.entries(value)) {
+      if (
+        (key === 'authentication_profile_ref' || key === 'session_profile_ref') &&
+        typeof item === 'string' &&
+        item &&
+        item !== 'default'
+      ) {
+        found.set(`${key}:${item}`, {
+          key,
+          id: item,
+          kind: key === 'session_profile_ref' ? 'session' : 'method',
+        });
+      }
+      visit(item, depth + 1);
+    }
+  };
+  visit(runtime, 0);
+  if (tooLarge) {
+    issues.push({
+      level: 'error',
+      code: 'runtime_profile_refs_unchecked',
+      message: 'The runtime names too many profiles, or is too deep, for them to be checked.',
+      path: '$.runtime',
+    });
+    return issues;
+  }
+  for (const ref of found.values()) {
+    if (await profileExists(ref.id, ref.kind)) continue;
+    issues.push({
+      level: 'error',
+      code:
+        ref.kind === 'session'
+          ? 'unsupported_session_profile'
+          : 'unsupported_authentication_profile',
+      message: `${ref.kind === 'session' ? 'Session' : 'Authentication method'} profile is not available: ${ref.id}.`,
+      path: '$.runtime',
+      ref: { type: 'reference', id: ref.id, key: ref.key },
+    });
+  }
+  return issues;
+}
+
 async function validateDraftReferences(
   db: DatabaseAdapter,
   tenantId: string,
-  editor: FlowEditorState
+  editor: FlowEditorState,
+  /** Whether the tenant has the profile (not `default`, always there). */
+  profileExists: (id: string, kind?: ProfileKind) => Promise<boolean> = async () => false
 ): Promise<FlowValidationIssue[]> {
   const issues: FlowValidationIssue[] = [];
   const completionProtocols = editorCompletionProtocols(editor);
@@ -399,7 +517,7 @@ async function validateDraftReferences(
     const path = `$.editor.nodes[${index}].config`;
     if (node.type === 'registration' || node.type === 'authentication') {
       const profileRef = readConfigString(node.config, 'authentication_profile_ref');
-      if (profileRef && profileRef !== 'default') {
+      if (profileRef && profileRef !== 'default' && !(await profileExists(profileRef))) {
         issues.push({
           level: 'error',
           code: 'unsupported_authentication_profile',
@@ -409,22 +527,79 @@ async function validateDraftReferences(
           ref: { type: 'reference', id: profileRef, key: 'authentication_profile_ref' },
         });
       }
+      const sessionRef = readConfigString(node.config, 'session_profile_ref');
+      if (sessionRef && sessionRef !== 'default' && !(await profileExists(sessionRef, 'session'))) {
+        issues.push({
+          level: 'error',
+          code: 'unsupported_session_profile',
+          message: `Session profile is not available: ${sessionRef}.`,
+          path: `${path}.session_profile_ref`,
+          node_id: node.id,
+          ref: { type: 'reference', id: sessionRef, key: 'session_profile_ref' },
+        });
+      }
+    }
+    // A registration step's policy (who may sign up, an address in use…), checked as it is
+    // saved: the runtime reads it field by field and would quietly fall back on a bad one.
+    if (node.type === 'registration' && isRecord(node.config)) {
+      const policy = node.config.registration_policy;
+      if (policy !== undefined) {
+        const read = readRegistrationPolicy(policy, true);
+        if (!read.ok) {
+          issues.push({
+            level: 'error',
+            code: 'invalid_registration_policy',
+            message: `Registration policy ${read.field}: ${read.reason}.`,
+            path: `${path}.registration_policy.${read.field}`,
+            node_id: node.id,
+          });
+        }
+      }
     }
 
-    const policyRef = readConfigString(node.config, 'consent_policy_ref');
-    if (policyRef) {
+    // A sign-in step's destination once signed in, checked as a sign-up's is: the runtime would
+    // quietly use the tenant's own destination for one it cannot read.
+    if (node.type === 'authentication' && isRecord(node.config) && node.config.completion != null) {
+      const read = readFlowCompletion(node.config.completion);
+      if (!read.ok) {
+        issues.push({
+          level: 'error',
+          code: 'invalid_login_completion',
+          message: `Sign-in completion: ${read.reason}.`,
+          path: `${path}.completion`,
+          node_id: node.id,
+        });
+      }
+    }
+
+    // A sign-in step's options take a fixed set of values: one the runtime does not know would
+    // quietly fall back to the default (the safe one), so it is refused here instead.
+    if (node.type === 'authentication' && isRecord(node.config)) {
+      for (const [key, allowed] of [
+        ['unregistered_signin', ['generic', 'guide']],
+        ['on_cancel', ['stay', 'error']],
+      ] as const) {
+        const value = node.config[key];
+        if (value != null && !(allowed as readonly unknown[]).includes(value)) {
+          issues.push({
+            level: 'error',
+            code: 'invalid_login_option',
+            message: `Sign-in ${key} must be one of: ${allowed.join(', ')}.`,
+            path: `${path}.${key}`,
+            node_id: node.id,
+          });
+        }
+      }
+    }
+
+    if (
+      node.type === 'consent' ||
+      (isRecord(node.config) &&
+        (node.config.statements !== undefined || node.config.consent_policy_ref !== undefined))
+    ) {
       const issueLevel =
         node.type === 'consent' ? consentReferenceIssueLevel(completionProtocols, node) : 'error';
-      issues.push(
-        ...(await validateConsentPolicyReference(
-          db,
-          tenantId,
-          node.id,
-          path,
-          policyRef,
-          issueLevel
-        ))
-      );
+      issues.push(...(await validateConsentStatements(db, tenantId, node, path, issueLevel)));
     }
 
     if (node.type === 'consent') {
@@ -433,6 +608,29 @@ async function validateDraftReferences(
         issues.push(
           ...(await validateConsentScreenReference(db, tenantId, node.id, path, screenRef))
         );
+      }
+    }
+
+    // A screen that asks for consent itself (its own statements, agreed to with its own submit)
+    // needs a consent box that is shown: without one the person cannot agree, and a required
+    // statement would stop them for good.
+    if (
+      (node.type === 'registration' || node.type === 'screen') &&
+      (readFlowConsentStatements(node.config)?.length ?? 0) > 0
+    ) {
+      const screenRef = readConfigString(node.config, 'screen_ref');
+      if (screenRef) {
+        issues.push(
+          ...(await validateConsentScreenReference(db, tenantId, node.id, path, screenRef, true))
+        );
+      } else {
+        issues.push({
+          level: 'error',
+          code: 'missing_consent_screen',
+          message: 'A step that asks for consent on its screen must name the screen (screen_ref).',
+          path: `${path}.screen_ref`,
+          node_id: node.id,
+        });
       }
     }
   }
@@ -445,19 +643,30 @@ async function validateConsentScreenReference(
   tenantId: string,
   nodeId: string,
   path: string,
-  screenRef: string
+  screenRef: string,
+  /** The consent box must also be shown (a screen that asks for consent on its own submit). */
+  shownOnly = false,
+  /** The step's component: what the generic `basic_profile` ref (and a missing screen) shows. */
+  component?: string
 ): Promise<FlowValidationIssue[]> {
-  const screen = await db.queryOne<{
-    id: string;
-    is_active: number;
-    fields_json: string;
-  }>(
-    `SELECT id, is_active, fields_json
+  // A step that asks for consent on its screen is judged by the screen a person would see: the
+  // runtime's own resolution (the generic ref, the system screen of a built-in key).
+  const resolved = shownOnly
+    ? await resolveRuntimeScreenRow(db, tenantId, screenRef, component)
+    : null;
+  const screen = resolved
+    ? { id: resolved.id, is_active: 1, fields_json: resolved.fields_json ?? '[]' }
+    : await db.queryOne<{
+        id: string;
+        is_active: number;
+        fields_json: string;
+      }>(
+        `SELECT id, is_active, fields_json
        FROM screens
       WHERE tenant_id = ? AND (id = ? OR screen_key = ?)
       LIMIT 1`,
-    [tenantId, screenRef, screenRef]
-  );
+        [tenantId, screenRef, screenRef]
+      );
   if (!screen) {
     return [
       {
@@ -492,7 +701,9 @@ async function validateConsentScreenReference(
   }
   if (
     !Array.isArray(fields) ||
-    !fields.some((field) => isRecord(field) && field.block_type === 'consent_widget')
+    !(shownOnly
+      ? screenShowsConsentWidget(fields.filter((field): field is ScreenField => isRecord(field)))
+      : fields.some((field) => isRecord(field) && field.block_type === 'consent_widget'))
   ) {
     return [
       {
@@ -509,117 +720,180 @@ async function validateConsentScreenReference(
   return [];
 }
 
-async function validateConsentPolicyReference(
+/**
+ * A step's `statements` (the consent statements it asks for): a well-formed list of statements
+ * that exist, are active and have a current version. Consent policies are gone: a node that still
+ * names one (`consent_policy_ref`) is refused, so it is not published asking for nothing.
+ */
+async function validateConsentStatements(
   db: DatabaseAdapter,
   tenantId: string,
-  nodeId: string,
+  node: FlowEditorState['nodes'][number],
   path: string,
-  policyId: string,
   blockingLevel: FlowValidationIssue['level']
 ): Promise<FlowValidationIssue[]> {
-  const policy = await db.queryOne<{ id: string; is_active: number }>(
-    'SELECT id, is_active FROM consent_policies WHERE tenant_id = ? AND id = ?',
-    [tenantId, policyId]
-  );
-  if (!policy) {
-    return [
-      {
-        level: blockingLevel,
-        code: 'missing_consent_policy',
-        message: `Consent policy does not exist: ${policyId}.`,
-        path: `${path}.consent_policy_ref`,
-        node_id: nodeId,
-        ref: { type: 'reference', id: policyId, key: 'consent_policy_ref' },
-      },
-    ];
-  }
-
+  const config = isRecord(node.config) ? node.config : {};
   const issues: FlowValidationIssue[] = [];
-  if (policy.is_active !== 1) {
+  if (config.consent_policy_ref !== undefined) {
     issues.push({
-      level: 'warning',
-      code: 'inactive_consent_policy',
-      message: `Consent policy is inactive: ${policyId}.`,
+      level: 'error',
+      code: 'consent_policy_removed',
+      message: 'Consent policies were removed; list the consent statements in statements.',
       path: `${path}.consent_policy_ref`,
-      node_id: nodeId,
-      ref: { type: 'reference', id: policyId, key: 'consent_policy_ref' },
+      node_id: node.id,
+      ref: { type: 'config', key: 'consent_policy_ref' },
     });
   }
-
-  const items = await db.query<{
-    id: string;
-    statement_id: string;
-    requirement: string;
-    version_mode: string;
-    version_id: string | null;
-    statement_active: number | null;
-    current_version_id: string | null;
-    fixed_version_id: string | null;
-  }>(
-    `SELECT i.id, i.statement_id, i.requirement, i.version_mode, i.version_id,
-            s.is_active AS statement_active,
-            current_v.id AS current_version_id,
-            fixed_v.id AS fixed_version_id
-       FROM consent_policy_items i
-       LEFT JOIN consent_statements s
-         ON s.tenant_id = i.tenant_id AND s.id = i.statement_id
-       LEFT JOIN consent_statement_versions current_v
-         ON current_v.tenant_id = i.tenant_id
-        AND current_v.statement_id = i.statement_id
-        AND current_v.is_current = 1
-       LEFT JOIN consent_statement_versions fixed_v
-         ON fixed_v.tenant_id = i.tenant_id
-        AND fixed_v.id = i.version_id
-      WHERE i.tenant_id = ? AND i.policy_id = ?
-      ORDER BY i.display_order, i.id`,
-    [tenantId, policyId]
-  );
-  const visibleItems = items.filter((item) => item.requirement !== 'hidden');
-  if (visibleItems.length === 0) {
+  if (config.statements === undefined) return issues;
+  const statements = readFlowConsentStatements(config);
+  if (!statements) {
     issues.push({
-      level: blockingLevel,
-      code: 'empty_consent_policy',
-      message: `Consent policy has no visible consent statements: ${policyId}.`,
-      path: `${path}.consent_policy_ref`,
-      node_id: nodeId,
-      ref: { type: 'reference', id: policyId, key: 'consent_policy_ref' },
+      level: 'error',
+      code: 'invalid_consent_statements',
+      message: `statements must be a list of up to ${MAX_FLOW_CONSENT_STATEMENTS} distinct { statement_id, required } entries.`,
+      path: `${path}.statements`,
+      node_id: node.id,
+      ref: { type: 'config', key: 'statements' },
     });
+    return issues;
   }
-
-  for (const item of visibleItems) {
-    if (item.statement_active !== 1) {
+  for (const [index, entry] of statements.entries()) {
+    const row = await db.queryOne<{
+      is_active: number | string;
+      current_version_id: string | null;
+    }>(
+      `SELECT s.is_active, v.id AS current_version_id
+         FROM consent_statements s
+         LEFT JOIN consent_statement_versions v
+           ON v.tenant_id = s.tenant_id AND v.statement_id = s.id
+          AND v.is_current = 1 AND v.status = 'active'
+        WHERE s.tenant_id = ? AND s.id = ? AND s.retired_at IS NULL`,
+      [tenantId, entry.statement_id]
+    );
+    if (!row || Number(row.is_active) !== 1) {
       issues.push({
         level: blockingLevel,
         code: 'inactive_consent_statement',
-        message: `Consent policy references an inactive or missing statement: ${item.statement_id}.`,
-        path: `${path}.consent_policy_ref`,
-        node_id: nodeId,
-        ref: { type: 'reference', id: item.statement_id, key: 'statement_id' },
+        message: `Consent statement is inactive or missing: ${entry.statement_id}.`,
+        path: `${path}.statements[${index}]`,
+        node_id: node.id,
+        ref: { type: 'reference', id: entry.statement_id, key: 'statement_id' },
       });
-    }
-    if (item.version_mode === 'fixed') {
-      if (!item.version_id || !item.fixed_version_id) {
-        issues.push({
-          level: blockingLevel,
-          code: 'missing_fixed_consent_statement_version',
-          message: `Consent policy item references a missing fixed version: ${item.id}.`,
-          path: `${path}.consent_policy_ref`,
-          node_id: nodeId,
-          ref: { type: 'reference', id: item.id, key: 'version_id' },
-        });
-      }
-    } else if (!item.current_version_id) {
+    } else if (!row.current_version_id) {
       issues.push({
         level: blockingLevel,
         code: 'missing_current_consent_statement_version',
-        message: `Consent statement has no current version: ${item.statement_id}.`,
-        path: `${path}.consent_policy_ref`,
-        node_id: nodeId,
-        ref: { type: 'reference', id: item.statement_id, key: 'current_version' },
+        message: `Consent statement has no published version: ${entry.statement_id}.`,
+        path: `${path}.statements[${index}]`,
+        node_id: node.id,
+        ref: { type: 'reference', id: entry.statement_id, key: 'current_version' },
       });
     }
   }
+  return issues;
+}
 
+/** The step components that show a screen: one with statements asks for consent on its own submit. */
+const SCREEN_CONSENT_COMPONENTS: ReadonlySet<string> = new Set([
+  'screen',
+  'registration_method_selector',
+  'authentication_method_selector',
+]);
+
+/**
+ * The statements of every runtime step, as published (also for a Flow imported without an editor
+ * that lists them): checked as the editor's nodes are, always as publish-blocking errors.
+ */
+async function validateRuntimeConsentStatements(
+  db: DatabaseAdapter,
+  tenantId: string,
+  runtime: FlowRuntimeContract
+): Promise<FlowValidationIssue[]> {
+  const issues: FlowValidationIssue[] = [];
+  for (const [index, step] of runtime.ui.steps.entries()) {
+    const config = isRecord(step.config) ? step.config : undefined;
+    if (!config || (config.statements === undefined && config.consent_policy_ref === undefined)) {
+      continue;
+    }
+    // Always, and blocking: the editor's checks may only warn (a Flow for several protocols), but
+    // what is published must not require a statement that cannot be asked for.
+    issues.push(
+      ...(await validateConsentStatements(
+        db,
+        tenantId,
+        { id: step.source_node_id, type: 'consent', config },
+        `$.runtime.ui.steps[${index}].config`,
+        'error'
+      ))
+    );
+    // A screen that asks for consent on its own submit must show a consent box, whether its
+    // contract came from the editor or was imported as it is.
+    if (
+      SCREEN_CONSENT_COMPONENTS.has(step.component) &&
+      (readFlowConsentStatements(config)?.length ?? 0) > 0
+    ) {
+      const path = `$.runtime.ui.steps[${index}].config`;
+      const screenRef = readConfigString(config, 'screen_ref');
+      issues.push(
+        ...(screenRef
+          ? await validateConsentScreenReference(
+              db,
+              tenantId,
+              step.source_node_id,
+              path,
+              screenRef,
+              true,
+              step.component
+            )
+          : [
+              {
+                level: 'error' as const,
+                code: 'missing_consent_screen',
+                message:
+                  'A step that asks for consent on its screen must name the screen (screen_ref).',
+                path: `${path}.screen_ref`,
+                node_id: step.source_node_id,
+              },
+            ])
+      );
+    }
+  }
+  issues.push(...duplicateScreenConsentIssues(runtime));
+  return issues;
+}
+
+/**
+ * A statement a screen asks for on its own submit and a standalone consent step asks for too
+ * would be asked twice (an answer given before sign-in is only recorded when the Flow completes,
+ * so the later step cannot tell it was answered): reported at publish.
+ */
+function duplicateScreenConsentIssues(runtime: FlowRuntimeContract): FlowValidationIssue[] {
+  const onScreens = new Map<string, string>();
+  for (const step of runtime.ui.steps) {
+    if (!SCREEN_CONSENT_COMPONENTS.has(step.component)) continue;
+    for (const entry of readFlowConsentStatements(step.config) ?? []) {
+      if (!onScreens.has(entry.statement_id))
+        onScreens.set(entry.statement_id, step.source_node_id);
+    }
+  }
+  const issues: FlowValidationIssue[] = [];
+  for (const [index, step] of runtime.ui.steps.entries()) {
+    if (step.component !== 'consent_policy') continue;
+    for (const entry of readFlowConsentStatements(step.config) ?? []) {
+      const screenNode = onScreens.get(entry.statement_id);
+      if (!screenNode) continue;
+      issues.push({
+        // A warning: the two steps may sit on branches that never meet (a condition between them),
+        // which only the Flow's author can tell.
+        level: 'warning',
+        code: 'duplicate_consent_statement',
+        message: `The statement ${entry.statement_id} is asked on the screen ${screenNode} and again in this consent step: ask it once.`,
+        path: `$.runtime.ui.steps[${index}].config.statements`,
+        node_id: step.source_node_id,
+        ref: { type: 'reference', id: entry.statement_id, key: 'statement_id' },
+      });
+    }
+  }
   return issues;
 }
 
@@ -651,6 +925,7 @@ function rowToFlow(row: FlowRow) {
     published_version_id: row.published_version_id,
     is_active: row.is_active === 1,
     is_builtin: row.is_builtin === 1,
+    read_only: row.is_builtin === 1,
     created_by: row.created_by,
     created_at: row.created_at,
     updated_by: row.updated_by,
@@ -787,7 +1062,13 @@ export async function adminFlowGetHandler(c: BaseContext) {
     );
 
     return c.json({
-      flow: rowToFlow(row),
+      flow: {
+        ...rowToFlow(row),
+        can_manage_protection: hasPlatformTenantManagementAuthority(
+          getAdminAuth(c),
+          ADMIN_PERMISSIONS.SETTINGS_WRITE
+        ),
+      },
       assignments: assignments.map(rowToAssignment),
     });
   } catch (error) {
@@ -870,9 +1151,14 @@ export async function adminFlowCreateHandler(c: AdminContext) {
       ]
     );
 
-    await createAuditLogFromContext(asBaseContext(c), 'flow_create', 'flow', flowId, {
-      slug,
-      kind,
+    await recordAdminOperationAudit(asBaseContext(c), {
+      action: 'flow_create',
+      resourceType: 'flow',
+      resourceId: flowId,
+      metadata: {
+        slug,
+        kind,
+      },
     });
 
     return c.json(
@@ -1017,13 +1303,26 @@ export async function adminFlowUpdateHandler(c: AdminContext) {
     const adminUserId = getAdminUserId(c);
     updates.push('updated_by = ?', 'updated_at = ?');
     params.push(adminUserId, now, tenantId, flowId);
-    await db.execute(
-      `UPDATE flows SET ${updates.join(', ')} WHERE tenant_id = ? AND id = ?`,
+    const changed = await db.execute(
+      `UPDATE flows SET ${updates.join(', ')} WHERE tenant_id = ? AND id = ? AND is_builtin = 0`,
       params
     );
+    if (changed.rowsAffected !== 1)
+      return c.json(
+        {
+          error: 'conflict',
+          error_description: 'Service flow is protected or changed; reload before saving',
+        },
+        409
+      );
 
-    await createAuditLogFromContext(asBaseContext(c), 'flow_update', 'flow', flowId, {
-      fields: Object.keys(body),
+    await recordAdminOperationAudit(asBaseContext(c), {
+      action: 'flow_update',
+      resourceType: 'flow',
+      resourceId: flowId,
+      metadata: {
+        fields: Object.keys(body),
+      },
     });
 
     const updated = await getFlowRow(db, tenantId, flowId);
@@ -1066,12 +1365,25 @@ export async function adminFlowDeleteHandler(c: AdminContext) {
     }
 
     const now = nowSeconds();
-    await db.execute(
-      'UPDATE flows SET deleted_at = ?, status = ?, is_active = 0, updated_at = ? WHERE tenant_id = ? AND id = ?',
+    const changed = await db.execute(
+      'UPDATE flows SET deleted_at = ?, status = ?, is_active = 0, updated_at = ? WHERE tenant_id = ? AND id = ? AND is_builtin = 0 AND NOT EXISTS (SELECT 1 FROM flow_assignments a WHERE a.tenant_id=flows.tenant_id AND a.flow_id=flows.id)',
       [now, 'disabled', now, tenantId, flowId]
     );
-    await createAuditLogFromContext(asBaseContext(c), 'flow_delete', 'flow', flowId, {
-      slug: existing.slug,
+    if (changed.rowsAffected !== 1)
+      return c.json(
+        {
+          error: 'conflict',
+          error_description: 'Service flow is protected or changed; reload before deleting',
+        },
+        409
+      );
+    await recordAdminOperationAudit(asBaseContext(c), {
+      action: 'flow_delete',
+      resourceType: 'flow',
+      resourceId: flowId,
+      metadata: {
+        slug: existing.slug,
+      },
     });
     return c.json({ success: true });
   } catch (error) {
@@ -1109,7 +1421,7 @@ export async function adminFlowValidateHandler(c: AdminContext) {
     return c.json(
       splitIssues([
         ...validateDraft(editor, true),
-        ...(await validateDraftReferences(db, tenantId, editor)),
+        ...(await validateDraftReferences(db, tenantId, editor, profileExistsIn(c, tenantId))),
       ])
     );
   } catch (error) {
@@ -1120,7 +1432,7 @@ export async function adminFlowValidateHandler(c: AdminContext) {
   }
 }
 
-export async function adminFlowPublishHandler(c: AdminContext) {
+async function adminFlowPublishUnguarded(c: AdminContext) {
   try {
     const tenantId = getTenantIdFromContext(asBaseContext(c));
     const db = getCoreAdapter(asBaseContext(c), tenantId);
@@ -1132,6 +1444,12 @@ export async function adminFlowPublishHandler(c: AdminContext) {
     if (!existing) {
       return c.json({ error: 'not_found', error_description: 'Flow not found' }, 404);
     }
+
+    if (existing.is_builtin === 1)
+      return c.json(
+        { error: 'forbidden', error_description: 'Read-only service flows cannot be published' },
+        403
+      );
 
     const editor = parseJson<FlowEditorState | null>(existing.draft_editor_json, null);
     if (!editor) {
@@ -1148,7 +1466,9 @@ export async function adminFlowPublishHandler(c: AdminContext) {
     const validation = splitIssues([
       ...validateDraft(editor, true),
       ...validateRuntimePackage(runtime, editor),
-      ...(await validateDraftReferences(db, tenantId, editor)),
+      ...(await validateDraftReferences(db, tenantId, editor, profileExistsIn(c, tenantId))),
+      ...(await validateRuntimeProfileRefs(runtime, profileExistsIn(c, tenantId))),
+      ...(await validateRuntimeConsentStatements(db, tenantId, runtime)),
     ]);
     if (!validation.valid) {
       return c.json(
@@ -1170,13 +1490,14 @@ export async function adminFlowPublishHandler(c: AdminContext) {
     const now = nowSeconds();
     const adminUserId = getAdminUserId(c);
 
-    await db.transaction(async (tx) => {
-      await tx.execute(
-        `INSERT INTO flow_versions (
+    const results = await db.batch([
+      {
+        sql: `INSERT INTO flow_versions (
           id, tenant_id, flow_id, version_number, schema_version, runtime_snapshot_json,
           editor_snapshot_json, validation_result_json, published_by, published_at, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [
+        ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? FROM flows
+          WHERE tenant_id = ? AND id = ? AND is_builtin = 0 AND deleted_at IS NULL`,
+        params: [
           versionId,
           tenantId,
           flowId,
@@ -1188,20 +1509,33 @@ export async function adminFlowPublishHandler(c: AdminContext) {
           adminUserId,
           now,
           now,
-        ]
+          tenantId,
+          flowId,
+        ],
+      },
+      {
+        sql: `UPDATE flows SET status = ?, is_active = 1, published_version_id = ?, updated_by = ?, updated_at = ?
+          WHERE tenant_id = ? AND id = ? AND is_builtin = 0 AND deleted_at IS NULL`,
+        params: ['published', versionId, adminUserId, now, tenantId, flowId],
+      },
+    ]);
+    if (results[0].rowsAffected !== 1 || results[1].rowsAffected !== 1)
+      return c.json(
+        {
+          error: 'conflict',
+          error_description: 'Service flow is protected or changed; reload before publishing',
+        },
+        409
       );
 
-      await tx.execute(
-        `UPDATE flows
-         SET status = ?, is_active = 1, published_version_id = ?, updated_by = ?, updated_at = ?
-         WHERE tenant_id = ? AND id = ?`,
-        ['published', versionId, adminUserId, now, tenantId, flowId]
-      );
-    });
-
-    await createAuditLogFromContext(asBaseContext(c), 'flow_publish', 'flow', flowId, {
-      flow_version_id: versionId,
-      version_number: nextVersion,
+    await recordAdminOperationAudit(asBaseContext(c), {
+      action: 'flow_publish',
+      resourceType: 'flow',
+      resourceId: flowId,
+      metadata: {
+        flow_version_id: versionId,
+        version_number: nextVersion,
+      },
     });
 
     return c.json({
@@ -1354,9 +1688,14 @@ export async function adminFlowImportHandler(c: AdminContext) {
       ]
     );
 
-    await createAuditLogFromContext(asBaseContext(c), 'flow_import', 'flow', flowId, {
-      slug,
-      kind,
+    await recordAdminOperationAudit(asBaseContext(c), {
+      action: 'flow_import',
+      resourceType: 'flow',
+      resourceId: flowId,
+      metadata: {
+        slug,
+        kind,
+      },
     });
 
     return c.json(
@@ -1371,6 +1710,301 @@ export async function adminFlowImportHandler(c: AdminContext) {
       .module('ADMIN-FLOWS')
       .error('Failed to import flow', {}, error as Error);
     return c.json({ error: 'server_error', error_description: 'Failed to import flow' }, 500);
+  }
+}
+
+/** The RP service-flow definition. No tenant/default lookup and no draft presented as active. */
+type RpServiceFlowKind = 'login' | 'registration';
+function rpServiceFlowKind(c: AdminContext): RpServiceFlowKind | null {
+  const kind = c.req.query('kind') ?? 'login';
+  return kind === 'login' || kind === 'registration' ? kind : null;
+}
+async function readRpServiceFlow(
+  db: DatabaseAdapter,
+  tenantId: string,
+  clientId: string,
+  kind: RpServiceFlowKind
+) {
+  return db.queryOne<{
+    id: string;
+    published_version_id: string | null;
+    editor_snapshot_json: string | null;
+    enabled: number | boolean;
+    status: string;
+    is_builtin: number;
+    is_active: number | boolean;
+  }>(
+    `SELECT f.id, f.published_version_id, v.editor_snapshot_json, a.enabled, f.status, f.is_builtin, f.is_active
+       FROM flow_assignments a JOIN flows f ON f.id = a.flow_id AND f.tenant_id = a.tenant_id
+       LEFT JOIN flow_versions v ON v.id = f.published_version_id AND v.flow_id = f.id AND v.tenant_id = f.tenant_id
+      WHERE a.tenant_id = ? AND a.target_type = 'oidc_client' AND a.target_id = ? AND a.flow_kind = ? AND f.kind = a.flow_kind AND f.deleted_at IS NULL`,
+    [tenantId, clientId, kind]
+  );
+}
+
+async function rpServiceClient(db: DatabaseAdapter, tenantId: string, clientId: string) {
+  return db.queryOne<{ client_id: string }>(
+    'SELECT client_id FROM oauth_clients WHERE tenant_id = ? AND client_id = ?',
+    [tenantId, clientId]
+  );
+}
+
+export async function adminRpServiceFlowGetHandler(c: AdminContext) {
+  const tenantId = getTenantIdFromContext(asBaseContext(c));
+  const clientId = getPathId(c);
+  if (!clientId) return invalidRequest(c, 'Client id is required');
+  const kind = rpServiceFlowKind(c);
+  if (!kind) return invalidRequest(c, 'kind must be login or registration');
+  try {
+    const db = getCoreAdapter(asBaseContext(c), tenantId);
+    if (!(await rpServiceClient(db, tenantId, clientId)))
+      return c.json({ error: 'not_found', error_description: 'Client not found' }, 404);
+    const row = await readRpServiceFlow(db, tenantId, clientId, kind);
+    return c.json({
+      service_flow: row
+        ? {
+            kind,
+            flow_id: row.id,
+            read_only: row.is_builtin === 1,
+            can_manage_protection: hasPlatformTenantManagementAuthority(
+              getAdminAuth(asBaseContext(c)),
+              ADMIN_PERMISSIONS.SETTINGS_WRITE
+            ),
+            editor: parseJson<FlowEditorState | null>(row.editor_snapshot_json, null),
+            version_id: row.published_version_id,
+            active:
+              (row.enabled === 1 || row.enabled === true) &&
+              (row.is_active === 1 || row.is_active === true) &&
+              row.status === 'published',
+          }
+        : null,
+    });
+  } catch (error) {
+    getLogger(asBaseContext(c))
+      .module('RP-SERVICE-FLOW')
+      .error('Failed to read RP service flow', {}, error as Error);
+    return c.json(
+      { error: 'server_error', error_description: 'Failed to read RP service flow' },
+      500
+    );
+  }
+}
+
+/** Save, validate and activate one RP-owned definition as one atomic operation. */
+export async function adminRpServiceFlowPutHandler(c: AdminContext) {
+  const tenantId = getTenantIdFromContext(asBaseContext(c));
+  const clientId = getPathId(c);
+  if (!clientId) return invalidRequest(c, 'Client id is required');
+  const kind = rpServiceFlowKind(c);
+  if (!kind) return invalidRequest(c, 'kind must be login or registration');
+  try {
+    const db = getCoreAdapter(asBaseContext(c), tenantId);
+    if (!(await rpServiceClient(db, tenantId, clientId)))
+      return c.json({ error: 'not_found', error_description: 'Client not found' }, 404);
+    const body = await c.req
+      .json<{
+        editor: FlowEditorState;
+        expected_version_id: string | null;
+      }>()
+      .catch(() => null);
+    if (
+      !body ||
+      !body.editor ||
+      !(body.expected_version_id === null || typeof body.expected_version_id === 'string')
+    )
+      return invalidRequest(c, 'editor and expected_version_id are required');
+    const current = await readRpServiceFlow(db, tenantId, clientId, kind);
+    if ((current?.published_version_id ?? null) !== body.expected_version_id)
+      return c.json(
+        { error: 'conflict', error_description: 'The service flow changed; reload before saving' },
+        409
+      );
+    const flowId = `rp-service:${tenantId}:${clientId}${kind === 'registration' ? ':registration' : ''}`;
+    const kindSql = kind === 'login' ? "'login'" : "'registration'";
+    const owned = await db.queryOne<FlowRow>('SELECT * FROM flows WHERE tenant_id = ? AND id = ?', [
+      tenantId,
+      flowId,
+    ]);
+    if (owned?.is_builtin === 1)
+      return c.json(
+        { error: 'forbidden', error_description: 'Read-only service flows cannot be modified' },
+        403
+      );
+    if (owned && owned.client_id !== clientId)
+      return c.json(
+        { error: 'conflict', error_description: 'Service flow ownership mismatch' },
+        409
+      );
+    const methodNodeType = kind === 'registration' ? 'registration' : 'authentication';
+    if (
+      !Array.isArray(body.editor.nodes) ||
+      !body.editor.nodes.some((node) => node.type === methodNodeType)
+    )
+      return invalidRequest(c, `The ${kind} service flow requires a ${methodNodeType} step`);
+    const structural = splitIssues(validateDraft(body.editor, true));
+    if (!structural.valid)
+      return c.json(
+        {
+          error: 'invalid_flow',
+          error_description: 'Service flow validation failed',
+          validation: structural,
+        },
+        400
+      );
+    const runtime = buildRuntimeFromEditor(flowId, kind, body.editor);
+    const validation = splitIssues([
+      ...validateDraft(body.editor, true),
+      ...validateRuntimePackage(runtime, body.editor),
+      ...(await validateDraftReferences(db, tenantId, body.editor, profileExistsIn(c, tenantId))),
+      ...(await validateRuntimeProfileRefs(runtime, profileExistsIn(c, tenantId))),
+      ...(await validateRuntimeConsentStatements(db, tenantId, runtime)),
+    ]);
+    if (!validation.valid)
+      return c.json(
+        { error: 'invalid_flow', error_description: 'Service flow validation failed', validation },
+        400
+      );
+    return await runLiteGuardedWrite(asBaseContext(c), tenantId, {
+      check: () => liteIssuesOfFlowSteps(db, tenantId, flowId, runtime.ui.steps),
+      write: async () => {
+        const versionId = generateId(),
+          now = nowSeconds(),
+          actor = getAdminUserId(c);
+        const latest = await db.queryOne<{ n: number }>(
+          'SELECT MAX(version_number) AS n FROM flow_versions WHERE tenant_id = ? AND flow_id = ?',
+          [tenantId, flowId]
+        );
+        const editorJson = JSON.stringify(body.editor),
+          runtimeJson = JSON.stringify(runtime);
+        const expected = body.expected_version_id;
+        const assignmentPredicate =
+          expected === null
+            ? `NOT EXISTS (SELECT 1 FROM flow_assignments WHERE tenant_id = ? AND target_type = 'oidc_client' AND target_id = ? AND flow_kind = ${kindSql})`
+            : `EXISTS (SELECT 1 FROM flow_assignments a JOIN flows f ON f.id = a.flow_id AND f.tenant_id = a.tenant_id WHERE a.tenant_id = ? AND a.target_type = 'oidc_client' AND a.target_id = ? AND a.flow_kind = ${kindSql} AND f.published_version_id = ?)`;
+        const predicate = `(${assignmentPredicate}) AND NOT EXISTS (SELECT 1 FROM flows WHERE tenant_id = ? AND id = ? AND is_builtin = 1)`;
+        // The version's NOT NULL id makes a stale assignment abort the complete batch.
+        const statements = [
+          ...(!owned
+            ? [
+                {
+                  sql: `INSERT INTO flows (id,tenant_id,client_id,profile_id,name,graph_definition,compiled_plan,version,is_active,is_builtin,created_by,created_at,updated_by,updated_at,slug,display_name,kind,status,draft_editor_json,draft_runtime_base_json)
+            VALUES (?,?,?,'human-basic',?,?,?,'1.0.0',TRUE,FALSE,?,?,?,?,?,?,${kindSql},'draft',?,?)`,
+                  params: [
+                    flowId,
+                    tenantId,
+                    clientId,
+                    clientId,
+                    editorJson,
+                    runtimeJson,
+                    actor,
+                    now,
+                    actor,
+                    now,
+                    `rp-${generateId()}`,
+                    clientId,
+                    editorJson,
+                    runtimeJson,
+                  ],
+                },
+              ]
+            : []),
+          {
+            sql: `INSERT INTO flow_versions (id,tenant_id,flow_id,version_number,schema_version,runtime_snapshot_json,editor_snapshot_json,validation_result_json,published_by,published_at,created_at)
+            VALUES (CASE WHEN ${predicate} THEN ? ELSE NULL END,?,?,?,?,?,?,?,?,?,?)`,
+            params: [
+              tenantId,
+              clientId,
+              ...(expected === null ? [] : [expected]),
+              tenantId,
+              flowId,
+              versionId,
+              tenantId,
+              flowId,
+              Number(latest?.n ?? 0) + 1,
+              FLOW_RUNTIME_CONTRACT_SCHEMA_VERSION,
+              runtimeJson,
+              editorJson,
+              JSON.stringify(validation),
+              actor,
+              now,
+              now,
+            ],
+          },
+          {
+            sql: `UPDATE flows SET graph_definition = ?, compiled_plan = ?, draft_editor_json = ?, draft_runtime_base_json = ?, status = 'published', is_active = TRUE, deleted_at = NULL, published_version_id = ?, updated_by = ?, updated_at = ? WHERE tenant_id = ? AND id = ?`,
+            params: [
+              editorJson,
+              runtimeJson,
+              editorJson,
+              runtimeJson,
+              versionId,
+              actor,
+              now,
+              tenantId,
+              flowId,
+            ],
+          },
+          {
+            sql: `DELETE FROM flow_assignments WHERE tenant_id = ? AND target_type = 'oidc_client' AND target_id = ? AND flow_kind = ${kindSql}`,
+            params: [tenantId, clientId],
+          },
+          {
+            sql: `INSERT INTO flow_assignments (id,tenant_id,target_type,target_id,flow_kind,flow_id,enabled,created_at,updated_at) VALUES (?,?,'oidc_client',?,${kindSql},?,TRUE,?,?)`,
+            params: [generateId(), tenantId, clientId, flowId, now, now],
+          },
+        ];
+        try {
+          await db.batch(statements);
+        } catch (error) {
+          const read = await readRpServiceFlow(db, tenantId, clientId, kind);
+          if (read?.is_builtin === 1)
+            return c.json(
+              {
+                error: 'forbidden',
+                error_description: 'Read-only service flows cannot be modified',
+              },
+              403
+            );
+          if ((read?.published_version_id ?? null) !== expected)
+            return c.json(
+              {
+                error: 'conflict',
+                error_description: 'The service flow changed; reload before saving',
+              },
+              409
+            );
+          throw error;
+        }
+        await recordAdminOperationAudit(asBaseContext(c), {
+          action: 'rp_service_flow_save',
+          resourceType: 'oauth_client',
+          resourceId: clientId,
+          metadata: { flow_id: flowId, flow_version_id: versionId },
+        });
+        return c.json({
+          service_flow: {
+            kind,
+            flow_id: flowId,
+            read_only: false,
+            can_manage_protection: hasPlatformTenantManagementAuthority(
+              getAdminAuth(asBaseContext(c)),
+              ADMIN_PERMISSIONS.SETTINGS_WRITE
+            ),
+            editor: body.editor,
+            version_id: versionId,
+            active: true,
+          },
+        });
+      },
+    });
+  } catch (error) {
+    getLogger(asBaseContext(c))
+      .module('RP-SERVICE-FLOW')
+      .error('Failed to save RP service flow', {}, error as Error);
+    return c.json(
+      { error: 'server_error', error_description: 'Failed to save RP service flow' },
+      500
+    );
   }
 }
 
@@ -1412,7 +2046,7 @@ export async function adminFlowAssignmentsListHandler(c: BaseContext) {
   }
 }
 
-export async function adminFlowAssignmentUpsertHandler(c: AdminContext) {
+async function adminFlowAssignmentUpsertUnguarded(c: AdminContext) {
   try {
     const tenantId = getTenantIdFromContext(asBaseContext(c));
     const db = getCoreAdapter(asBaseContext(c), tenantId);
@@ -1457,45 +2091,49 @@ export async function adminFlowAssignmentUpsertHandler(c: AdminContext) {
     const now = nowSeconds();
     const enabled = body.enabled !== false ? 1 : 0;
 
-    await db.execute(
-      body.target_type === 'tenant'
-        ? `DELETE FROM flow_assignments
-           WHERE tenant_id = ? AND target_type = ? AND target_id IS NULL AND flow_kind = ?`
-        : `DELETE FROM flow_assignments
-           WHERE tenant_id = ? AND target_type = ? AND target_id = ? AND flow_kind = ?`,
-      body.target_type === 'tenant'
-        ? [tenantId, body.target_type, body.flow_kind]
-        : [tenantId, body.target_type, targetId, body.flow_kind]
-    );
-    await db.execute(
-      `INSERT INTO flow_assignments (
-        id, tenant_id, target_type, target_id, flow_kind, flow_id, enabled, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        generateId(),
-        tenantId,
-        body.target_type,
-        targetId,
-        body.flow_kind,
-        body.flow_id,
-        enabled,
-        now,
-        now,
-      ]
-    );
-
-    await createAuditLogFromContext(
-      asBaseContext(c),
-      'flow_assignment_upsert',
-      'flow',
-      body.flow_id,
+    // Replacing an override is one atomic write: a failed insert must retain the old assignment.
+    await db.batch([
       {
+        sql:
+          body.target_type === 'tenant'
+            ? `DELETE FROM flow_assignments
+             WHERE tenant_id = ? AND target_type = ? AND target_id IS NULL AND flow_kind = ?`
+            : `DELETE FROM flow_assignments
+             WHERE tenant_id = ? AND target_type = ? AND target_id = ? AND flow_kind = ?`,
+        params:
+          body.target_type === 'tenant'
+            ? [tenantId, body.target_type, body.flow_kind]
+            : [tenantId, body.target_type, targetId, body.flow_kind],
+      },
+      {
+        sql: `INSERT INTO flow_assignments (
+          id, tenant_id, target_type, target_id, flow_kind, flow_id, enabled, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        params: [
+          generateId(),
+          tenantId,
+          body.target_type,
+          targetId,
+          body.flow_kind,
+          body.flow_id,
+          enabled,
+          now,
+          now,
+        ],
+      },
+    ]);
+
+    await recordAdminOperationAudit(asBaseContext(c), {
+      action: 'flow_assignment_upsert',
+      resourceType: 'flow',
+      resourceId: body.flow_id,
+      metadata: {
         target_type: body.target_type,
         target_id: targetId,
         flow_kind: body.flow_kind,
         enabled: enabled === 1,
-      }
-    );
+      },
+    });
 
     return c.json({ success: true });
   } catch (error) {
@@ -1547,17 +2185,16 @@ export async function adminFlowAssignmentDeleteHandler(c: AdminContext) {
         : [tenantId, body.target_type, targetId, body.flow_kind]
     );
 
-    await createAuditLogFromContext(
-      asBaseContext(c),
-      'flow_assignment_delete',
-      'flow_assignment',
-      `${body.target_type}:${targetId ?? 'tenant'}:${body.flow_kind}`,
-      {
+    await recordAdminOperationAudit(asBaseContext(c), {
+      action: 'flow_assignment_delete',
+      resourceType: 'flow_assignment',
+      resourceId: `${body.target_type}:${targetId ?? 'tenant'}:${body.flow_kind}`,
+      metadata: {
         target_type: body.target_type,
         target_id: targetId,
         flow_kind: body.flow_kind,
-      }
-    );
+      },
+    });
 
     return c.json({ success: true });
   } catch (error) {
@@ -1650,10 +2287,15 @@ export async function adminFlowCopyHandler(c: AdminContext) {
       ]
     );
 
-    await createAuditLogFromContext(asBaseContext(c), 'flow_copy', 'flow', newFlowId, {
-      source_flow_id: flowId,
-      slug,
-      kind,
+    await recordAdminOperationAudit(asBaseContext(c), {
+      action: 'flow_copy',
+      resourceType: 'flow',
+      resourceId: newFlowId,
+      metadata: {
+        source_flow_id: flowId,
+        slug,
+        kind,
+      },
     });
 
     const copied = await getFlowRow(db, tenantId, newFlowId);
@@ -1668,4 +2310,207 @@ export async function adminFlowCopyHandler(c: AdminContext) {
 
 export async function adminFlowCompileHandler(c: AdminContext) {
   return adminFlowPublishHandler(c);
+}
+
+/**
+ * Publishing a sign-in or sign-up Flow of a tenant in lite mode: refused when the new version has
+ * a component the lite Login UI cannot drive (lite-mode-guard.ts).
+ */
+export async function adminFlowPublishHandler(c: AdminContext) {
+  const tenantId = getTenantIdFromContext(asBaseContext(c));
+  return runLiteGuardedWrite(asBaseContext(c), tenantId, {
+    check: async () => {
+      const flowId = getPathId(c);
+      if (!flowId) return [];
+      const db = getCoreAdapter(asBaseContext(c), tenantId);
+      const existing = await getFlowRow(db, tenantId, flowId);
+      const kind = (existing?.kind || 'login') as FlowKind;
+      const editor = parseJson<FlowEditorState | null>(existing?.draft_editor_json, null);
+      if (!existing || !editor || !(LITE_FLOW_KINDS as readonly string[]).includes(kind)) return [];
+      const runtime = normalizeRuntime(
+        flowId,
+        kind,
+        editor,
+        parseJson<FlowRuntimeContract | null>(existing.draft_runtime_base_json, null)
+      );
+      return liteIssuesOfFlowSteps(db, tenantId, flowId, runtime.ui.steps);
+    },
+    write: () => adminFlowPublishUnguarded(c),
+  });
+}
+
+/**
+ * Assigning a Flow for sign-in or sign-up in a tenant in lite mode: refused when its published
+ * version has a component the lite Login UI cannot drive.
+ */
+export async function adminFlowAssignmentUpsertHandler(c: AdminContext) {
+  const tenantId = getTenantIdFromContext(asBaseContext(c));
+  return runLiteGuardedWrite(asBaseContext(c), tenantId, {
+    check: async () => {
+      const body = await c.req
+        .json<{ flow_kind?: unknown; flow_id?: unknown; enabled?: unknown }>()
+        .catch(() => null);
+      if (
+        !body ||
+        body.enabled === false ||
+        typeof body.flow_id !== 'string' ||
+        !(LITE_FLOW_KINDS as readonly string[]).includes(String(body.flow_kind))
+      ) {
+        return [];
+      }
+      const db = getCoreAdapter(asBaseContext(c), tenantId);
+      const flow = await getFlowRow(db, tenantId, body.flow_id);
+      if (!flow?.published_version_id) return [];
+      const version = await db.queryOne<{ runtime_snapshot_json: string | null }>(
+        'SELECT runtime_snapshot_json FROM flow_versions WHERE tenant_id = ? AND flow_id = ? AND id = ?',
+        [tenantId, flow.id, flow.published_version_id]
+      );
+      return liteIssuesOfFlowRuntime(db, tenantId, flow.id, version?.runtime_snapshot_json ?? null);
+    },
+    write: () => adminFlowAssignmentUpsertUnguarded(c),
+  });
+}
+
+/**
+ * A new tenant's sign-up: the default registration Flow (`defaultRegistrationFlowSpec`, its
+ * built-in screen, its own methods, the safer policy), published and assigned to the tenant, so
+ * people can sign up as soon as it exists. Nothing is done when the tenant already has a
+ * registration Flow assigned.
+ */
+export function seedDefaultRegistrationFlow(
+  db: DatabaseAdapter,
+  tenantId: string,
+  now: number = nowSeconds()
+): Promise<{ flowId: string } | null> {
+  return seedDefaultTenantFlow(db, tenantId, now, {
+    kind: 'registration',
+    name: 'Standard sign-up',
+    slug: 'standard-sign-up',
+    editor: buildRegistrationFlowEditor(defaultRegistrationFlowSpec()),
+  });
+}
+
+async function seedDefaultTenantFlow(
+  db: DatabaseAdapter,
+  tenantId: string,
+  now: number,
+  seed: { kind: 'registration' | 'login'; name: string; slug: string; editor: FlowEditorState }
+): Promise<{ flowId: string } | null> {
+  const { kind, name, slug, editor } = seed;
+  const assigned = await db.queryOne<{ flow_id: string }>(
+    `SELECT flow_id FROM flow_assignments
+      WHERE tenant_id = ? AND target_type = ? AND target_id IS NULL AND flow_kind = ?`,
+    [tenantId, 'tenant', kind]
+  );
+  if (assigned) return null;
+  const flowId = generateId();
+  const versionId = generateId();
+  const runtime = buildRuntimeFromEditor(flowId, kind, editor);
+  const issues = validateDraft(editor, true);
+  const validation = splitIssues([...issues, ...validateRuntimePackage(runtime, editor)]);
+  if (!validation.valid) throw new Error(`default_${kind}_flow_invalid`);
+  // The same statements as a draft made and published through the API.
+  // One batch: D1 applies it all or nothing, so a retry never finds half a Flow.
+  await db.batch([
+    {
+      sql: `INSERT INTO flows (
+        id, tenant_id, client_id, profile_id, name, description, graph_definition,
+        compiled_plan, version, is_active, is_builtin, created_by, created_at, updated_by,
+        updated_at, slug, display_name, kind, status, draft_editor_json, draft_runtime_base_json,
+        template_id
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      params: [
+        flowId,
+        tenantId,
+        null,
+        'human-basic',
+        name,
+        null,
+        JSON.stringify(editor),
+        JSON.stringify(runtime),
+        '1.0.0',
+        1,
+        0,
+        'system',
+        now,
+        'system',
+        now,
+        slug,
+        name,
+        kind,
+        'draft',
+        JSON.stringify(editor),
+        JSON.stringify(runtime),
+        null,
+      ],
+    },
+    {
+      sql: `INSERT INTO flow_versions (
+        id, tenant_id, flow_id, version_number, schema_version, runtime_snapshot_json,
+        editor_snapshot_json, validation_result_json, published_by, published_at, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      params: [
+        versionId,
+        tenantId,
+        flowId,
+        1,
+        FLOW_RUNTIME_CONTRACT_SCHEMA_VERSION,
+        JSON.stringify(runtime),
+        JSON.stringify(editor),
+        JSON.stringify(validation),
+        'system',
+        now,
+        now,
+      ],
+    },
+    {
+      sql: `UPDATE flows
+       SET status = ?, is_active = 1, published_version_id = ?, updated_by = ?, updated_at = ?
+       WHERE tenant_id = ? AND id = ?`,
+      params: ['published', versionId, 'system', now, tenantId, flowId],
+    },
+    {
+      sql: `INSERT INTO flow_assignments (
+        id, tenant_id, target_type, target_id, flow_kind, flow_id, enabled, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      params: [generateId(), tenantId, 'tenant', null, kind, flowId, 1, now, now],
+    },
+  ]);
+  return { flowId };
+}
+
+/** The existing built-in protection flag also protects platform-managed service-flow copies.
+ * Only platform administrators may lock/unlock; normal mutations never bypass this flag. */
+export async function adminFlowProtectionHandler(c: AdminContext) {
+  const forbidden = await requirePlatformTenantManagementAuthority(
+    asBaseContext(c),
+    ADMIN_PERMISSIONS.SETTINGS_WRITE
+  );
+  if (forbidden) return forbidden;
+  const body = await c.req.json<{ read_only?: unknown }>().catch(() => null);
+  if (!body || typeof body.read_only !== 'boolean' || Object.keys(body).length !== 1)
+    return invalidRequest(c, 'read_only must be a boolean');
+  const tenantId = getTenantIdFromContext(asBaseContext(c));
+  const db = getCoreAdapter(asBaseContext(c), tenantId);
+  const id = getPathId(c);
+  if (!id || !(await getFlowRow(db, tenantId, id))) return c.json({ error: 'not_found' }, 404);
+  const changed = await db.execute(
+    'UPDATE flows SET is_builtin = ?, updated_by = ?, updated_at = ? WHERE tenant_id = ? AND id = ? AND deleted_at IS NULL',
+    [body.read_only ? 1 : 0, getAdminUserId(c), nowSeconds(), tenantId, id]
+  );
+  if (changed.rowsAffected !== 1)
+    return c.json(
+      {
+        error: 'conflict',
+        error_description: 'Service flow changed; reload before setting protection',
+      },
+      409
+    );
+  await recordAdminOperationAudit(asBaseContext(c), {
+    action: 'flow_protection_change',
+    resourceType: 'flow',
+    resourceId: id,
+    metadata: { read_only: body.read_only },
+  });
+  return c.json({ read_only: body.read_only });
 }

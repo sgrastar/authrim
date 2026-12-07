@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { tick, type Snippet } from 'svelte';
-	import { t } from '$lib/i18n/i18n.svelte';
+	import { t } from '#lib/i18n/i18n.svelte.js';
 	import Button from '../primitives/Button.svelte';
 	import WizardSteps, { type WizardStep } from './WizardSteps.svelte';
 
@@ -64,7 +64,7 @@
 
 <div class="wizard">
 	<div class="wizard__side">
-		<WizardSteps {steps} {current} onselect={go} note={stepsNote} />
+		<WizardSteps {steps} {current} onselect={busy ? undefined : go} note={stepsNote} />
 	</div>
 	<div class="wizard__main">
 		<div class="wizard__head">

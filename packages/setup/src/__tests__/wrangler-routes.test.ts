@@ -1,6 +1,7 @@
 import { createArchiveTestConfig, generateArchiveTestWrangler } from './fixtures/log-archive.js';
 import { describe, expect, it } from 'vitest';
 import {
+  bootstrapWranglerOptions,
   buildResourceIdsFromLock,
   generateRoutes,
   parseWranglerToml,
@@ -29,6 +30,36 @@ describe('Worker placement generation', () => {
     expect(generated.services).not.toContainEqual(
       expect.objectContaining({ binding: 'ACCOUNT_PROVISIONER' })
     );
+  });
+  it('binds ar-vc to the admin credential eligibility entrypoint only when VC is enabled', () => {
+    const config = createArchiveTestConfig('test');
+    config.components.adminUi = false;
+    const binding = {
+      binding: 'ADMIN_CREDENTIAL_ELIGIBILITY',
+      service: 'test-ar-management',
+      entrypoint: 'AdminCredentialEligibilityEntrypoint',
+      props: { caller: 'ar-vc', environmentId: 'test' },
+    };
+    const enabled = generateArchiveTestWrangler(
+      'ar-vc',
+      { ...config, components: { ...config.components, vc: true } },
+      { d1: {}, kv: {} }
+    );
+    expect(enabled.services).toContainEqual(binding);
+    const disabled = generateArchiveTestWrangler(
+      'ar-vc',
+      { ...config, components: { ...config.components, vc: false } },
+      { d1: {}, kv: {} }
+    );
+    expect(disabled.services ?? []).not.toContainEqual(binding);
+    const bootstrap = generateArchiveTestWrangler(
+      'ar-vc',
+      { ...config, components: { ...config.components, vc: true } },
+      { d1: {}, kv: {} },
+      undefined,
+      bootstrapWranglerOptions('ar-vc')
+    );
+    expect(bootstrap.services ?? []).not.toContainEqual(binding);
   });
   it('binds the Admin database to UserInfo for the identity mapping and Destination Profile', () => {
     const config = createArchiveTestConfig('test');
@@ -448,9 +479,17 @@ describe('generateRoutes', () => {
       name: 'USER_CODE_RATE_LIMITER',
       class_name: 'UserCodeRateLimiter',
     });
-    expect(libCoreConfig.migrations?.at(-1)).toEqual({
+    expect(libCoreConfig.migrations?.at(-3)).toEqual({
       tag: 'v13',
       new_sqlite_classes: ['UserCodeRateLimiter'],
+    });
+    expect(libCoreConfig.migrations?.at(-2)).toEqual({
+      tag: 'v14',
+      new_sqlite_classes: ['LitePolicyStore'],
+    });
+    expect(libCoreConfig.migrations?.at(-1)).toEqual({
+      tag: 'v15',
+      new_sqlite_classes: ['LiteTxnStore'],
     });
     expect(
       libCoreConfig.migrations
@@ -588,6 +627,16 @@ describe('generateRoutes', () => {
       managementConfig.services?.filter((service) => service.binding !== 'LOG_ARCHIVE_WRITER')
     ).toEqual([
       { binding: 'EXTERNAL_IDP', service: 'emailtest-ar-bridge' },
+      {
+        binding: 'EXTERNAL_IDP_ADMIN',
+        service: 'emailtest-ar-bridge',
+        entrypoint: 'ExternalIdpAdminEntrypoint',
+        props: {
+          caller: 'ar-management',
+          environmentId: 'emailtest',
+          audience: 'authrim-external-idp-admin-v1',
+        },
+      },
       {
         binding: 'CONTROL',
         service: 'emailtest-ar-control',
@@ -1810,6 +1859,13 @@ crons = ["*/15 * * * *"]
     ]);
     // workers_dev should be false when custom domain is set
     expect(routerConfig.workers_dev).toBe(false);
+    // Custom domains: the Router asks ar-discovery which tenant owns the host.
+    expect(routerConfig.services).toContainEqual({
+      binding: 'TENANT_HOST',
+      service: 'test-ar-discovery',
+      entrypoint: 'TenantHostEntrypoint',
+      props: { caller: 'ar-router', audience: 'authrim-tenant-host-v1', environmentId: 'test' },
+    });
   });
 
   it('uses tenant.baseDomain, not api.custom, as the multi-tenant wildcard route base', () => {
@@ -2068,9 +2124,15 @@ crons = ["*/15 * * * *"]
       expect.arrayContaining([
         { binding: 'OP_VC', service: 'test-ar-vc' },
         { binding: 'LOGIN_UI_WORKER', service: 'test-ar-login-ui' },
+        {
+          binding: 'LOGIN_UI_EDGE',
+          service: 'test-ar-login-ui',
+          entrypoint: 'LoginUiEdgeEntrypoint',
+        },
         { binding: 'ADMIN_UI_WORKER', service: 'test-ar-admin-ui' },
       ])
     );
+    expect(routerConfig.services?.map((service) => service.binding)).not.toContain('TENANT_HOST');
   });
 
   it('adds service site binding to ar-router when configured', () => {

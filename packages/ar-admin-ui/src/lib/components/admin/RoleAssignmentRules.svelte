@@ -9,9 +9,9 @@
 		type RuleAction,
 		createEqualsCondition,
 		createAssignRoleAction
-	} from '$lib/api/admin-role-rules';
-	import { Modal, ToggleSwitch } from '$lib/components';
-	import { formatScope } from '$lib/admin/roles-i18n';
+	} from '#lib/api/admin-role-rules.js';
+	import { Modal, ToggleSwitch } from '#lib/components/index.js';
+	import { formatScope } from '#lib/admin/roles-i18n.js';
 	import AdminDataTable from './AdminDataTable.svelte';
 
 	interface Props {
@@ -217,8 +217,8 @@
 		switch (scope) {
 			case 'global':
 				return 'badge-scope global';
-			case 'organization':
-				return 'badge-scope organization';
+			case 'group':
+				return 'badge-scope group';
 			case 'client':
 				return 'badge-scope client';
 			default:
@@ -573,7 +573,7 @@
 		color: var(--color-accent);
 	}
 
-	.badge-scope.organization {
+	.badge-scope.group {
 		background: color-mix(in srgb, var(--color-success) 14%, transparent);
 		color: var(--color-success);
 	}

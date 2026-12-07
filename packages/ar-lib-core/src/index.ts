@@ -18,14 +18,25 @@ export * from './types/support-ops';
 export * from './types/runtime-profile';
 export * from './types/approval';
 export * from './types/screens';
+export * from './types/registration-policy';
+export * from './services/registration/interaction-policy';
+export * from './services/registration/authentication-profile';
+export * from './types/registration-flow-graph';
+export * from './types/login-flow-graph';
 export * from './types/login-ui-languages';
+export * from './types/login-ui-lite';
+export * from './types/login-ui-lite-txn';
 export * from './types/oidc-scopes';
 export * from './types/consent-records';
 export * from './services/notification-intent-routing';
 export * from './services/legacy-settings';
 export * from './services/legacy-settings-import';
 export * from './services/effective-settings';
+export * from './services/machine-excluded-tenants';
 export * from './services/external-plugin-gate';
+export * from './services/tenant-capabilities';
+export * from './services/environment-banner';
+export * from './services/tenant-capability-access';
 export * from './services/assurance';
 export * from './services/assurance-session';
 export * from './services/identity-assurance';
@@ -41,6 +52,7 @@ export * from './services/external-signup-availability';
 export * from './services/authorization-challenge-kind';
 export * from './services/saml-authorization-challenge';
 export * from './services/sign-in-limits';
+export * from './services/flow-screen-answer-cleanup';
 export * from './services/ciba-config';
 export * from './services/device-flow-settings';
 export * from './services/dcr-default-target';
@@ -57,11 +69,18 @@ export {
   AUTHORIZATION_SIGNING_ALGORITHMS,
 } from './utils/system-settings-fields';
 export * from './services/notification-delivery-producer';
+export * from './services/notification-email-quota';
 export * from './services/notification-installation-id';
 export * from './services/plugin-installation-id';
 export * from './services/plugin-host-interface-contract.js';
 export * from './services/human-verification-runner';
 export * from './services/human-verification-policy';
+export * from './services/lite-policy';
+export * from './services/lite-txn-access';
+export * from './services/human-verification-pow';
+export * from './services/lite-human-verification';
+export * from './services/lite-compatibility';
+export * from './services/runtime-screen-resolution';
 
 // RFC 7517: JWK Types
 export * from './types/jwk';
@@ -71,6 +90,8 @@ export * from './types/did';
 export * from './types/openid4vp';
 export * from './types/openid4vci';
 export * from './types/vc-service';
+export * from './types/vc-runtime-ports';
+export * from './types/wallet-provider-ports';
 export * from './types/credential-profile';
 
 // Phase A-6: Logout Types
@@ -103,7 +124,10 @@ export * from './types/settings/assurance-levels';
 
 // Utils
 export * from './db';
+export * from './utils/request-path';
+export * from './utils/admin-ip-match';
 export * from './utils/audit-log';
+export * from './utils/system-event-log';
 export * from './utils/client-authentication';
 export * from './utils/client-scopes';
 export * from './utils/crypto';
@@ -127,8 +151,10 @@ export * from './utils/mtls';
 export * from './utils/jwt-bearer';
 export * from './utils/keys';
 export * from './utils/kv';
+export * from './utils/kv-ttl';
 export * from './utils/logger';
 export * from './utils/origin-validator';
+export * from './utils/registered-client-origin';
 export * from './utils/admin-webauthn-origin';
 export * from './utils/pairwise';
 export * from './utils/sd-jwt';
@@ -146,12 +172,14 @@ export * from './utils/logout-validation';
 export * from './utils/rbac-claims';
 export * from './utils/policy-embedding';
 export * from './utils/resource-permissions';
+export * from './utils/permission-grammar';
 export * from './utils/consent-rbac';
 export * from './utils/refresh-token-sharding';
 export * from './utils/refresh-token-store';
 export * from './utils/consent-config';
 export * from './utils/oidc-claims';
 export * from './utils/canonical-runtime-claims';
+export * from './utils/stable-json';
 export * from './utils/dcr-config';
 export * from './utils/encryption-config';
 export * from './utils/settings-manager';
@@ -162,6 +190,8 @@ export * from './utils/challenge-sharding';
 export * from './utils/token-revocation-sharding';
 export * from './utils/region-sharding';
 export * from './utils/dpop-jti-sharding';
+export * from './utils/jti-replay-guard';
+export * from './utils/vc-runtime-ports';
 export * from './utils/par-sharding';
 export * from './utils/saml-request-store';
 export * from './utils/device-code-sharding';
@@ -181,6 +211,7 @@ export * from './utils/claim-normalizer';
 export * from './utils/feature-flags';
 export * from './utils/ssrf-protection';
 export * from './utils/post-login-routing';
+export * from './utils/account-page-published';
 export * from './utils/totp';
 export * from './utils/totp-backup-codes';
 
@@ -205,14 +236,21 @@ export * from './services/identity-mapping-source-reads';
 export * from './services/identity-mapping-output-graph';
 export * from './services/server-flow-execution';
 export * from './services/active-access-token-protected-resource';
+export * from './services/resource-context-resolver';
+export * from './services/check-resource-registry';
 export * from './services/lookup-directory';
 export * from './services/directory-auth';
 export * from './services/directory-connector-fleet';
+export * from './services/disclosed-server-claims';
 export * from './services/oidc-identity-mapping';
 export * from './services/introspection-identity-mapping';
-export * from './services/oidc-attribute-release-consent';
+export * from './services/information-release-consent';
+export * from './services/saml-release-consent';
+export * from './services/saml-release-consent-store';
 export * from './services/oidc-id-token-release';
-export * from './services/persistent-identifiers';
+export * from './services/identifier-algorithms';
+export * from './services/mapped-identifiers';
+export * from './services/identifier-salt-refs';
 export * from './utils/ui-config';
 export * from './utils/conformance-config';
 export * from './utils/custom-redirect';
@@ -228,17 +266,12 @@ export * from './utils/rar-validation';
 export * from './utils/native-sso-config';
 export * from './utils/native-sso-installation';
 
-// Consent Versioning (GDPR Article 7 - Informed Consent)
-export * from './utils/consent-versioning';
-
 // Consent Statements (SAP CDC-like Consent Management)
 export type {
   ConsentStatement,
   ConsentStatementVersion,
   ConsentStatementLocalization,
   ConsentStatementUserRecord,
-  TenantConsentRequirement,
-  ClientConsentOverride,
   ConsentScreenItem,
   ConsentItemDecision,
   ConsentEvidence,
@@ -249,9 +282,6 @@ export type {
   CreateConsentVersionInput,
   UpdateConsentVersionInput,
   UpsertLocalizationInput,
-  SetTenantRequirementInput,
-  SetClientOverrideInput,
-  ConditionalConsentRule,
   ConsentItemEventData,
   ConsentItemVersionUpgradedEventData,
 } from './types/consent-statements';
@@ -264,23 +294,18 @@ export {
   ConsentVersionStatus,
   ConsentRecordStatus,
   ConsentItemAction,
-  ConditionalRuleOperator,
 } from './types/consent-statements';
 export type {
-  ConsentPolicy,
-  ConsentPolicyItem,
-  ConsentPolicyAssignment,
-  ConsentPolicyAssignmentType,
-  ConsentPolicyCheckboxMode,
-  ConsentPolicyItemBindingType,
-  ConsentPolicyRequirement,
-  ConsentPolicyVersionMode,
   ClientTrustPolicy,
   ClientTrustPolicyTargetType,
   SignInConfirmationMode,
   SignInConfirmationPolicy,
 } from './types/consent-policies';
 export * from './utils/consent-statements';
+export * from './utils/consent-history';
+export * from './services/flow-consent-statements';
+export * from './services/flow-sso-consent';
+export * from './services/flow-condition-user-attributes';
 
 // Initial Setup (Admin Account Setup)
 export * from './utils/setup-token';
@@ -300,7 +325,9 @@ export * from './services/settings-history';
 export * from './services/auth-core-persistence-context';
 export * from './services/runtime-data-context';
 export * from './services/account-provisioning';
+export * from './services/external-idp-token-revocation';
 export * from './services/account-tombstone';
+export * from './services/account-registration-pending';
 export * from './services/tombstone-hmac-keyring';
 export * from './services/sign-in-attempts';
 export * from './services/pii-access-log';
@@ -317,13 +344,16 @@ export * from './services/object-catalog';
 export * from './services/sensitive-detail-chunk-store';
 export * from './services/identity-identifier-bridge';
 export * from './services/identity-resolution';
-export * from './services/identity-release-consent';
 export * from './services/logging-runtime-policy';
 export * from './services/logging-runtime-emitter';
 export * from './services/pii-compensation-policy';
 export * from './services/pii-write-compensation';
 export * from './services/approval-governance';
+export * from './services/approval-scope-binding';
 export * from './services/step-up';
+export * from './services/admin-step-up';
+export * from './services/admin-totp-secret';
+export * from './services/admin-step-up-gate';
 export * from './services/downstream-elevation-grant';
 export * from './services/downstream-elevation-grant-client';
 export * from './services/downstream-grant-protected-resource';
@@ -411,12 +441,20 @@ export {
 // Phase 9: VC (Verifiable Credentials)
 export * from './vc/haip-policy';
 export * from './vc/sd-jwt-vc';
+export * from './vc/x509-certificate';
+export * from './vc/wallet-attestation';
+export * from './vc/wallet-allowlist';
+export * from './vc/key-attestation';
+export * from './vc/haip-offer';
 export * from './vc/status-list';
 export * from './vc/status-list-manager';
+export * from './vc/status-list-codec';
+export * from './vc/credential-status-transition';
+export * from './vc/credential-status-reservation';
 
 // Services
 export * from './services/rule-evaluator';
-export * from './services/org-domain-resolver';
+export * from './services/jit-role-assignment';
 export * from './services/tenant-domain-resolver';
 export * from './services/tenant-vanity-domain-resolver';
 export * from './services/token-claim-evaluator';
@@ -425,6 +463,8 @@ export * from './services/support-ops';
 export * from './services/check-audit-service';
 export * from './services/permission-change-notifier';
 export * from './services/admin-database-adapter';
+export * from './services/admin-credential-eligibility';
+export * from './services/admin-authentication-audit';
 export * from './services/destination-profile-consent';
 export * from './services/backchannel-logout-sender';
 export * from './services/frontchannel-logout';
@@ -432,6 +472,9 @@ export * from './services/logout-webhook-sender';
 export * from './services/logout-fanout';
 export * from './services/invitation-auth-core';
 export * from './services/tenant-rbac';
+export * from './services/group-membership';
+export * from './services/group-catalog';
+export * from './services/group-role-assignments';
 export * from './services/tenant-rbac-directory';
 export * from './services/statement-consent-stores';
 export * from './services/statement-consent-records';
@@ -441,8 +484,19 @@ export * from './services/custom-claims';
 export * from './services/custom-claim-schema-history';
 export * from './services/profile-registry';
 export * from './services/runtime-profile-resolver';
+export * from './services/profile-registry-writer';
+export * from './services/audit-settings-documents';
 export * from './services/session-client-store';
 export * from './services/session-ttl';
+export * from './services/session-profile';
+export * from './services/flow-profile-refs';
+export * from './services/login-ui-client';
+export * from './services/saml-login-cancel';
+export * from './services/sign-in-flow-binding';
+export * from './services/direct-auth-flow-policy';
+export * from './services/platform-profiles';
+export * from './services/default-profile-layer';
+export * from './services/platform-profile-references';
 export * from './services/external-provider-session-store';
 export {
   advancePasskeyAuthenticationState,
@@ -503,6 +557,9 @@ export {
   isProtectedForm,
   maskIpAddress,
   redactSecretsInText,
+  redactSecretPathSegments,
+  redactSecretPathsInLogLine,
+  redactingAccessLogPrinter,
   redactCompactJwts,
   redactPhoneNumbers,
   redactPiiText,
@@ -545,6 +602,7 @@ export type {
   SecurityEventData,
   DomainEventData,
   SettingsEventData,
+  FlowScreenSubmittedEventData,
 } from './types/events';
 export {
   createUnifiedEvent,
@@ -560,6 +618,7 @@ export {
   SECURITY_EVENTS,
   DOMAIN_EVENTS,
   SETTINGS_EVENTS,
+  FLOW_EVENTS,
   EVENT_TYPES,
 } from './types/events';
 export * from './services/event-handler-registry';
@@ -582,6 +641,7 @@ export * from './middleware/deprecation-headers';
 export * from './middleware/sdk-compatibility';
 export * from './middleware/idempotency';
 export * from './middleware/diagnostic-logging-middleware';
+export * from './middleware/public-asset-resource-policy';
 export * from './middleware/csrf';
 
 // Plugin Context (Phase 9 - Plugin Architecture)
@@ -617,7 +677,11 @@ export type { ActorStorage, StoragePutOptions, StorageListOptions } from './acto
 export { CloudflareActorContext } from './actor';
 
 // Durable Objects
-export { KeyManager } from './durable-objects/KeyManager';
+export {
+  KeyManager,
+  assertImportableSigningKey,
+  haipLoginRequestShape,
+} from './durable-objects/KeyManager';
 export { ChallengeStore } from './durable-objects/ChallengeStore';
 export { DeviceSecretRouteStore } from './durable-objects/DeviceSecretRouteStore';
 export type { DeviceSecretRouteHint } from './durable-objects/DeviceSecretRouteStore';
@@ -627,6 +691,8 @@ export type {
   StoreChallengeRequest,
   ConsumeChallengeRequest,
   ConsumeChallengeResponse,
+  DecideChallengeRequest,
+  DecideChallengeOutcome,
 } from './durable-objects/ChallengeStore';
 export { DeviceCodeStore } from './durable-objects/DeviceCodeStore';
 export { CIBARequestStore } from './durable-objects/CIBARequestStore';
@@ -666,9 +732,13 @@ export {
   // Service
   ReBACService,
   createReBACService,
+  externalSubjectId,
+  externalSubjectRef,
   // Cache manager
   ReBACCacheManager,
   RequestScopedCache,
+  getReBACTenantVersion,
+  bumpReBACTenantVersion,
   // Closure manager
   ClosureManager,
   createClosureManager,
@@ -682,6 +752,16 @@ export {
   DEFAULT_MAX_DEPTH,
   REBAC_CACHE_PREFIX,
   DEFAULT_CLOSURE_BATCH_SIZE,
+  // Tuple type rules
+  ruleOnRelationshipTupleSource,
+  relationshipSourceTypes,
+  declaresTuplesetRelation,
+  REBAC_SUBJECT_FROM_TYPE,
+  REBAC_GROUP_FROM_TYPE,
+  // Group usersets
+  USERSET_MEMBER_RELATION,
+  expressionContainsExclusion,
+  relationDefinitionErrors,
 } from './rebac';
 
 export type {
@@ -710,6 +790,10 @@ export type {
   ParsedObject,
   // Config
   ReBACConfig,
+  ReBACCheckOptions,
+  ResolvedCheckRequest,
+  SubjectGroupState,
+  SubjectGroupsResolver,
   // Interfaces
   IReBACService,
   IRelationDefinitionStore,
@@ -717,6 +801,9 @@ export type {
   IReBACCacheManager,
   IRelationParser,
   RelationEvaluationContext,
+  RelationshipTupleSourceKind,
+  RelationshipTupleSourceRuling,
+  TupleTypeRuleStore,
 } from './rebac';
 
 export type {
@@ -755,6 +842,10 @@ export type {
   LauncherLaunchType,
   LauncherVisibility,
   LauncherVisibilityMode,
+  PlatformLauncher,
+  PlatformLauncherShareMode,
+  SharedLauncherState,
+  TenantLauncherListItem,
 } from './types/launchers';
 
 export { setBoundedMapEntry } from './utils/bounded-cache';
@@ -797,8 +888,11 @@ export {
 
 export {
   hasTenantBackupMutationCoverage,
+  isTenantBackupMutationDeferred,
   runTenantBackupCoveredEffect,
+  TenantBackupMutationDeferredError,
   TenantBackupMutationUnavailableError,
+  withTenantBackupBackgroundMutation,
   withTenantBackupMutationCoverage,
   type TenantBackupMutationCoverage,
 } from './services/tenant-portability/covered-mutation';
@@ -810,3 +904,4 @@ export * from './services/dynamic-groups';
 export * from './services/statement-consent-writes';
 
 export * from './services/statement-consent-generations';
+export * from './services/default-consent-statements';

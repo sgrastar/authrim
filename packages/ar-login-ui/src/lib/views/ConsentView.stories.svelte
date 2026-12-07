@@ -1,9 +1,9 @@
 <script module lang="ts">
-	import { defineMeta } from '@storybook/addon-svelte-csf';
+	import { defineMeta } from '@storybook/sveltekit';
 	import { expect, fn, userEvent, within } from 'storybook/test';
-	import AuthPageShell from '$lib/components/AuthPageShell.svelte';
-	import LoginUIFrame from '$lib/storybook/LoginUIFrame.svelte';
-	import { consentBase, consentItems } from './consent-fixtures';
+	import AuthPageShell from '#lib/components/AuthPageShell.svelte';
+	import LoginUIFrame from '#lib/storybook/LoginUIFrame.svelte';
+	import { consentBase, consentItems, informationRelease, samlConsent } from './consent-fixtures';
 	import ConsentView from './ConsentView.svelte';
 
 	const { Story } = defineMeta({
@@ -12,7 +12,6 @@
 		tags: ['autodocs'],
 		args: {
 			consentData: consentBase,
-			onOrgChange: fn(),
 			onSwitchAccount: fn(),
 			onAllow: fn(),
 			onDeny: fn()
@@ -22,16 +21,11 @@
 			docs: {
 				description: {
 					component:
-						'What an application is asking to access. Parts appear by tenant and client settings: trusted badge, delegated access warning, organisation picker, roles, and consent items (required items block Allow until given). The route (`src/routes/consent`) owns the requests.'
+						'What an application is asking to access. Parts appear by tenant and client settings: trusted badge, delegated access warning, roles, consent items (required items block Allow until given), and the information shared with the app (one line per item: required rows are ticked and locked, optional ones start ticked and can be unticked; values appear only when the app shows them). The route (`src/routes/(main)/consent`) owns the requests.'
 				}
 			}
 		}
 	});
-
-	const orgs = [
-		{ id: 'org1', name: 'Acme Inc.', type: 'company', is_primary: true },
-		{ id: 'org2', name: 'Acme Labs', type: 'company', is_primary: false }
-	];
 </script>
 
 {#snippet page(args: Parameters<typeof ConsentView>[1])}
@@ -79,14 +73,12 @@
 </Story>
 
 <Story
-	name="Organisation picker and roles"
+	name="Roles"
 	args={{
-		selectedOrgId: 'org1',
 		consentData: {
 			...consentBase,
-			organizations: orgs,
 			roles: ['admin', 'billing'],
-			features: { org_selector_enabled: true, acting_as_enabled: false, show_roles: true }
+			features: { acting_as_enabled: false, show_roles: true }
 		}
 	}}
 >
@@ -108,6 +100,53 @@
 	args={{
 		consentData: { ...consentBase, consent_management_enabled: true, consent_items: consentItems },
 		consentItemDecisions: { tos: 'granted', 'terms-update': 'granted', news: 'denied' }
+	}}
+>
+	{#snippet template(args)}{@render page(args)}{/snippet}
+</Story>
+
+<Story
+	name="Information release"
+	args={{ consentData: { ...consentBase, information_release: informationRelease } }}
+>
+	{#snippet template(args)}{@render page(args)}{/snippet}
+</Story>
+
+<Story
+	name="Information release (values hidden)"
+	args={{
+		consentData: {
+			...consentBase,
+			information_release: { ...informationRelease, show_values: false }
+		}
+	}}
+>
+	{#snippet template(args)}{@render page(args)}{/snippet}
+</Story>
+
+<Story name="SAML service provider" args={{ consentData: samlConsent }}>
+	{#snippet template(args)}{@render page(args)}{/snippet}
+</Story>
+
+<Story
+	name="Information release (toggle optional)"
+	args={{ consentData: { ...consentBase, information_release: informationRelease } }}
+	play={async ({ canvasElement }) => {
+		const canvas = within(canvasElement);
+		// Language-independent: the required items come first, ticked and locked; then the optional
+		// ones in the order given (phone, birthdate, ...), ticked and free to untick.
+		const boxes = canvas.getAllByRole('checkbox') as HTMLInputElement[];
+		const required = boxes.filter((box) => box.disabled);
+		const [phone, birthdate] = boxes.filter((box) => !box.disabled);
+		await expect(required).toHaveLength(2);
+		for (const box of required) await expect(box).toBeChecked();
+		await expect(phone).toBeChecked();
+		await expect(birthdate).toBeChecked();
+		await userEvent.click(phone);
+		await expect(phone).not.toBeChecked();
+		await expect(birthdate).toBeChecked();
+		await userEvent.click(phone);
+		await expect(phone).toBeChecked();
 	}}
 >
 	{#snippet template(args)}{@render page(args)}{/snippet}

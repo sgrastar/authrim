@@ -31,6 +31,8 @@ export { SAMLRequestStore } from './SAMLRequestStore';
 export { SAMLAggregateMetadataStore } from './SAMLAggregateMetadataStore';
 export { PermissionChangeHub } from './PermissionChangeHub';
 export { UserCodeRateLimiter } from './UserCodeRateLimiter';
+export { LitePolicyStore } from './LitePolicyStore';
+export { LiteTxnStore } from './LiteTxnStore';
 export { FlowStateStore } from './FlowStateStore';
 export { DeviceSecretRouteStore } from './DeviceSecretRouteStore';
 export type { DeviceSecretRouteHint } from './DeviceSecretRouteStore';
@@ -72,6 +74,8 @@ export type {
   StoreChallengeRequest,
   ConsumeChallengeRequest,
   ConsumeChallengeResponse,
+  DecideChallengeRequest,
+  DecideChallengeOutcome,
 } from './ChallengeStore';
 
 export type {

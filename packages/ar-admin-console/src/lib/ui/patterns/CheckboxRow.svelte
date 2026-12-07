@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { t } from '$lib/i18n/i18n.svelte';
+	import { t } from '#lib/i18n/i18n.svelte.js';
 	import type { CheckboxOption } from './CheckboxGroup.svelte';
 	import Checkbox from '../primitives/Checkbox.svelte';
 	import FieldRow from './FieldRow.svelte';
@@ -49,7 +49,7 @@
 				checked={selected.includes(option.value)}
 				description={option.description}
 				value={option.value}
-				{disabled}
+				disabled={disabled || option.disabled}
 				onchange={(event) => set(option.value, event.currentTarget.checked)}
 			>
 				{option.label}

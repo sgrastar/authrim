@@ -1,3 +1,9 @@
+import { MAPPING_HASH_SECRET_REF } from '../services/mapping-hash-ref';
+import {
+  IDENTIFIER_SALT_FINGERPRINT_KEY_REF,
+  IDENTIFIER_VALUE_HMAC_KEY_REF,
+  IMPORTED_IDENTIFIER_SALT_PREFIX,
+} from '../services/identifier-salt-refs';
 import { runSamlDrCoveredOperation } from '../services/tenant-portability/saml-dr-writer';
 /**
  * KeyManager Durable Object
@@ -27,6 +33,7 @@ import type { Env } from '../types/env';
 import type { KeyStatus } from '../types/admin';
 import { readRequestJsonWithLimit } from '../utils/body-limits';
 import { createLogger } from '../utils/logger';
+import { base64ToBytes, parseCertificate, validateVcSigningChain } from '../vc/x509-certificate';
 import {
   keyManagerTenantBackupSnapshotIsEmpty,
   keyManagerTenantBackupSnapshotsEqual,
@@ -50,6 +57,23 @@ class InvalidSecretRefError extends Error {
 
 function validateSecretRef(secretRef: string): void {
   if (!SECRET_REF_PATTERN.test(secretRef) || FORBIDDEN_SECRET_REFS.has(secretRef)) {
+    throw new InvalidSecretRefError();
+  }
+}
+
+/**
+ * The refs the private create / rotate paths (RPC and internal HTTP) never take: imported salts
+ * are written only by `importSecretRpc` (a made-up secret must not stand in for one), and the
+ * salt fingerprint key only by the import path itself.
+ */
+function validatePublicSecretRef(secretRef: string): void {
+  validateSecretRef(secretRef);
+  if (
+    secretRef.startsWith(IMPORTED_IDENTIFIER_SALT_PREFIX) ||
+    secretRef === IDENTIFIER_SALT_FINGERPRINT_KEY_REF ||
+    secretRef === MAPPING_HASH_SECRET_REF ||
+    secretRef === IDENTIFIER_VALUE_HMAC_KEY_REF
+  ) {
     throw new InvalidSecretRefError();
   }
 }
@@ -104,6 +128,189 @@ interface StoredECKey {
   expiresAt?: number;
   revokedAt?: number;
   revokedReason?: string;
+  /**
+   * VC signing keys only: the certificate chain for this key as base64 DER entries, leaf first,
+   * trust anchor excluded (the `x5c` header value). Set by `setVcIssuerKeyCertificateChainRpc`
+   * after the chain has been validated against this key.
+   */
+  certificateChain?: string[];
+  /** The earliest `notAfter` of any certificate in `certificateChain`, epoch milliseconds. */
+  certificateNotAfter?: number;
+  /** The issuer host the leaf was validated for; `x5c` is sent only for credentials of this host. */
+  certificateIssuerHost?: string;
+  /**
+   * SHA-256 (lower-case hex) of the issuing CA certificate that ended the chain when it was
+   * registered. `x5c` is sent only while this CA is still in the configured allowlist.
+   */
+  certificateCaSha256?: string;
+}
+
+/**
+ * The UTF-8 size of a value's JSON text, or null when it cannot be serialised (a cycle, a BigInt,
+ * undefined). The signing libraries measure and sign bytes, so limits are in bytes, not code units.
+ */
+function jsonByteLength(value: unknown): number | null {
+  try {
+    const text = JSON.stringify(value);
+    return typeof text === 'string' ? new TextEncoder().encode(text).byteLength : null;
+  } catch {
+    return null;
+  }
+}
+
+/** A JWT claims object: a plain, non-null object whose time claims, if present, are finite. */
+function isSignablePayload(payload: unknown): payload is JWTPayload {
+  if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) return false;
+  const claims = payload as Record<string, unknown>;
+  return ['iat', 'exp', 'nbf'].every(
+    (name) =>
+      claims[name] === undefined ||
+      (typeof claims[name] === 'number' && Number.isFinite(claims[name]))
+  );
+}
+
+/**
+ * The active VC ES256 key, created on first use. The retention cap is an expected refusal (it is
+ * raised before anything is written), returned as null; any other failure, a failed save
+ * included, propagates.
+ */
+async function ensureVcKeyOrRefusal(
+  ensure: () => Promise<StoredECKey>
+): Promise<StoredECKey | null> {
+  try {
+    return await ensure();
+  } catch (error) {
+    if (error instanceof Error && error.message === 'vc_issuer_key_retention_cap_reached') {
+      return null;
+    }
+    throw error;
+  }
+}
+
+/** An expected refusal returned out of a write-permit scope instead of thrown (see the RPCs). */
+interface Refusal {
+  refused: string;
+}
+
+/** What the certificate issuer needs to know about the active VC signing key. */
+export interface VcSigningCertificateState {
+  kid: string;
+  /** The public key to certify (no private member). */
+  publicJWK: JWK;
+  /** The host the stored chain was validated for, or null when the key has no chain. */
+  issuerHost: string | null;
+  /** SHA-256 (lower-case hex) of the issuing CA that ended the stored chain, or null. */
+  caSha256: string | null;
+  /** The earliest `notAfter` of the stored chain (epoch milliseconds), or null. */
+  chainNotAfter: number | null;
+}
+
+/** Options of the two VC signing RPCs. */
+export interface VcSigningOptions {
+  /**
+   * Fail the signing instead of falling back to a header without `x5c`. HAIP flows set this: a
+   * credential without the issuer certificate chain is not a HAIP credential.
+   */
+  requireX5c?: boolean;
+}
+
+/** The options of a VC signing RPC, or null when they are not a plain `{ requireX5c?: boolean }`. */
+function parseVcSigningOptions(options: unknown): VcSigningOptions | null {
+  if (options === undefined) return { requireX5c: false };
+  if (
+    typeof options !== 'object' ||
+    options === null ||
+    ![Object.prototype, null].includes(Object.getPrototypeOf(options) as object | null) ||
+    Object.keys(options).some((key) => key !== 'requireX5c') ||
+    (Object.hasOwn(options, 'requireX5c') &&
+      typeof (options as VcSigningOptions).requireX5c !== 'boolean')
+  ) {
+    return null;
+  }
+  return {
+    requireX5c:
+      Object.hasOwn(options, 'requireX5c') && (options as VcSigningOptions).requireX5c === true,
+  };
+}
+
+/** The configured Authrim issuing CA fingerprints: lower-case hex SHA-256, comma separated. */
+function trustedIssuingCaFingerprints(value: string | undefined): string[] {
+  return (value ?? '')
+    .split(',')
+    .map((entry) => entry.trim().toLowerCase())
+    .filter((entry) => /^[0-9a-f]{64}$/u.test(entry));
+}
+
+export interface SetVcIssuerKeyCertificateChainInput {
+  kid: string;
+  /** Base64 DER certificates, leaf first, trust anchor excluded. */
+  chain: string[];
+  /** The credential issuer host the leaf must name. */
+  issuerHost: string;
+}
+
+/**
+ * Certificate chains are not part of a tenant backup: a chain ties a key to the Authrim CA and to
+ * the tenant's issuer host at one point in time, and a restored key gets a new chain from the CA
+ * service. Backup export, verification and comparison all see the state without them.
+ */
+function withoutVcCertificateChains(
+  snapshot: KeyManagerTenantBackupSnapshot
+): KeyManagerTenantBackupSnapshot {
+  for (const key of snapshot.vcEc.keys as Partial<StoredECKey>[]) {
+    delete key.certificateChain;
+    delete key.certificateNotAfter;
+    delete key.certificateIssuerHost;
+    delete key.certificateCaSha256;
+  }
+  return snapshot;
+}
+
+/** The host of a credential issuer identifier: an https URL or `did:web:<host>`. */
+function issuerHostOf(issuer: unknown): string | null {
+  if (typeof issuer !== 'string') return null;
+  if (issuer.startsWith('did:web:')) {
+    const host = issuer.slice('did:web:'.length);
+    return /^[a-z0-9.-]{1,253}$/u.test(host) ? host : null;
+  }
+  try {
+    const url = new URL(issuer);
+    return url.protocol === 'https:' ? url.hostname.toLowerCase() : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The `x5c` protected-header member for a VC signing key, or undefined when it must not be sent.
+ * The chain is sent only while every certificate in it is valid, while its issuing CA is still
+ * trusted, for a token whose `iss` is on the host the leaf was validated for, and only for a token
+ * with a finite `exp` that the chain outlives (a verifier checking the chain later must still find
+ * it valid). Otherwise a token falls back to key resolution through the published JWKS, as before
+ * certificates existed, unless the caller required `x5c`.
+ */
+function x5cHeader(
+  key: StoredECKey,
+  now: number,
+  payload: JWTPayload,
+  trustedCas: string[]
+): { x5c: string[] } | undefined {
+  const host = issuerHostOf(payload.iss);
+  if (
+    !key.certificateChain ||
+    key.certificateChain.length === 0 ||
+    typeof key.certificateNotAfter !== 'number' ||
+    key.certificateNotAfter <= now ||
+    !key.certificateIssuerHost ||
+    host !== key.certificateIssuerHost ||
+    !key.certificateCaSha256 ||
+    !trustedCas.includes(key.certificateCaSha256)
+  ) {
+    return undefined;
+  }
+  if (typeof payload.exp !== 'number' || !Number.isFinite(payload.exp)) return undefined;
+  if (payload.exp * 1000 > key.certificateNotAfter) return undefined;
+  return { x5c: key.certificateChain };
 }
 
 export interface SignVCIAccessTokenInput {
@@ -111,7 +318,10 @@ export interface SignVCIAccessTokenInput {
   userId: string;
   offerId: string;
   credentialConfigurationId: string;
+  /** Authorization Server identifier (`iss`). */
   issuer: string;
+  /** Credential Issuer identifier (`aud`). */
+  audience: string;
   expiresInSeconds?: number;
 }
 
@@ -126,9 +336,275 @@ export interface SignSDJWTIssuerResult {
   kid: string;
 }
 
+export const HAIP_LOGIN_CLIENT_ID_PREFIX = 'x509_hash:';
+const X509_HASH_VALUE = /^[A-Za-z0-9_-]{43}$/u;
+
+function base64UrlOf(bytes: Uint8Array): string {
+  let binary = '';
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary).replace(/\+/gu, '-').replace(/\//gu, '_').replace(/=+$/u, '');
+}
+
+/** `x509_hash:` and the base64url SHA-256 of the DER of the chain's leaf certificate. */
+async function x509HashClientIdOf(chain: string[]): Promise<string> {
+  const leaf = base64ToBytes(chain[0]);
+  return `${HAIP_LOGIN_CLIENT_ID_PREFIX}${base64UrlOf(new Uint8Array(await crypto.subtle.digest('SHA-256', leaf)))}`;
+}
+
+const HAIP_LOGIN_RESPONSE_PATH = '/vp/login/response';
+const HAIP_LOGIN_PAYLOAD_KEYS = new Set([
+  'aud',
+  'client_id',
+  'response_type',
+  'response_mode',
+  'response_uri',
+  'nonce',
+  'state',
+  'iat',
+  'exp',
+  'client_metadata',
+  'dcql_query',
+]);
+const HAIP_LOGIN_METADATA_KEYS = new Set([
+  'jwks',
+  'encrypted_response_enc_values_supported',
+  'vp_formats_supported',
+]);
+
+/** One `dc+sd-jwt` credential query for one VCT, optionally limited to authority key identifiers. */
+function isHaipLoginDcqlQuery(value: unknown): boolean {
+  if (typeof value !== 'object' || value === null) return false;
+  const query = value as { credentials?: unknown };
+  if (Object.keys(value).length !== 1 || !Array.isArray(query.credentials)) return false;
+  if (query.credentials.length !== 1) return false;
+  const credential = query.credentials[0] as Record<string, unknown> | null;
+  if (typeof credential !== 'object' || credential === null) return false;
+  const allowed = new Set(['id', 'format', 'meta', 'claims', 'trusted_authorities']);
+  if (!Object.keys(credential).every((key) => allowed.has(key))) return false;
+  const meta = credential.meta as { vct_values?: unknown } | undefined;
+  const authorities = credential.trusted_authorities;
+  return (
+    typeof credential.id === 'string' &&
+    credential.format === 'dc+sd-jwt' &&
+    Array.isArray(meta?.vct_values) &&
+    meta.vct_values.length === 1 &&
+    typeof meta.vct_values[0] === 'string' &&
+    (authorities === undefined ||
+      (Array.isArray(authorities) &&
+        authorities.length === 1 &&
+        (authorities[0] as { type?: unknown }).type === 'aki'))
+  );
+}
+
+/**
+ * Whether `payload` is the one shape of a HAIP login request object KeyManager signs: a fresh,
+ * short-lived OpenID4VP request for a `vp_token` answered encrypted (`direct_post.jwt`) to an
+ * https `response_uri`, naming the verifier by `x509_hash`, with one ephemeral P-256 encryption
+ * key that carries a `kid`. Returns the response host and the hash named as the client id.
+ */
+export function haipLoginRequestShape(
+  payload: JWTPayload,
+  now: number
+): { clientHash: string; responseHost: string } | null {
+  const clientId = typeof payload.client_id === 'string' ? payload.client_id : '';
+  if (!clientId.startsWith(HAIP_LOGIN_CLIENT_ID_PREFIX)) return null;
+  const clientHash = clientId.slice(HAIP_LOGIN_CLIENT_ID_PREFIX.length);
+  if (!X509_HASH_VALUE.test(clientHash)) return null;
+  const iat = payload.iat;
+  const exp = payload.exp;
+  let responseUri: URL;
+  try {
+    responseUri = new URL(String(payload.response_uri));
+  } catch {
+    return null;
+  }
+  const metadata = payload.client_metadata as
+    | { jwks?: { keys?: Array<Record<string, unknown>> } }
+    | undefined;
+  const keys = metadata?.jwks?.keys;
+  const valid =
+    payload.aud === 'https://self-issued.me/v2' &&
+    payload.response_type === 'vp_token' &&
+    payload.response_mode === 'direct_post.jwt' &&
+    responseUri.protocol === 'https:' &&
+    responseUri.port === '' &&
+    typeof payload.nonce === 'string' &&
+    payload.nonce.length >= 16 &&
+    payload.nonce.length <= 128 &&
+    typeof payload.state === 'string' &&
+    payload.state.length >= 16 &&
+    payload.state.length <= 128 &&
+    typeof iat === 'number' &&
+    Math.abs(iat - now) <= 300 &&
+    typeof exp === 'number' &&
+    exp > iat &&
+    exp - iat <= 600 &&
+    responseUri.pathname === HAIP_LOGIN_RESPONSE_PATH &&
+    responseUri.search === '' &&
+    responseUri.hash === '' &&
+    responseUri.username === '' &&
+    responseUri.password === '' &&
+    Object.keys(payload).every((key) => HAIP_LOGIN_PAYLOAD_KEYS.has(key)) &&
+    Object.keys(metadata ?? {}).every((key) => HAIP_LOGIN_METADATA_KEYS.has(key)) &&
+    isHaipLoginDcqlQuery(payload.dcql_query) &&
+    Array.isArray(keys) &&
+    keys.length === 1 &&
+    keys[0].kty === 'EC' &&
+    keys[0].crv === 'P-256' &&
+    typeof keys[0].x === 'string' &&
+    typeof keys[0].y === 'string' &&
+    typeof keys[0].kid === 'string' &&
+    keys[0].kid.length > 0 &&
+    !('d' in keys[0]) &&
+    JSON.stringify(payload).length <= 16 * 1024;
+  return valid ? { clientHash, responseHost: responseUri.hostname } : null;
+}
+
+const ADMIN_VP_CLIENT_ID_PREFIX = 'decentralized_identifier:';
+const DID_WEB_HOST = /^did:web:[a-z0-9.-]{1,253}$/u;
+
+/**
+ * The did:web DID of an administrator presentation request, or null when the payload is not the
+ * one shape KeyManager signs for it: a fresh, short-lived OpenID4VP request for a `vp_token`
+ * posted back to an https `response_uri` on the DID's own host.
+ */
+export function adminVPRequestDid(payload: JWTPayload, now: number): string | null {
+  const clientId = typeof payload.client_id === 'string' ? payload.client_id : '';
+  if (!clientId.startsWith(ADMIN_VP_CLIENT_ID_PREFIX)) return null;
+  const did = clientId.slice(ADMIN_VP_CLIENT_ID_PREFIX.length);
+  if (!DID_WEB_HOST.test(did)) return null;
+  const iat = payload.iat;
+  const exp = payload.exp;
+  const transactionData = payload.transaction_data;
+  const common =
+    payload.response_type === 'vp_token' &&
+    typeof payload.nonce === 'string' &&
+    payload.nonce.length >= 16 &&
+    payload.nonce.length <= 128 &&
+    typeof iat === 'number' &&
+    Math.abs(iat - now) <= 300 &&
+    typeof exp === 'number' &&
+    exp > iat &&
+    exp - iat <= 600 &&
+    typeof payload.dcql_query === 'object' &&
+    payload.dcql_query !== null &&
+    Array.isArray(transactionData) &&
+    transactionData.length === 1 &&
+    typeof transactionData[0] === 'string' &&
+    transactionData[0].length <= 4096 &&
+    JSON.stringify(payload).length <= 16 * 1024;
+  if (!common) return null;
+
+  if (payload.response_mode === 'direct_post') {
+    // Cross-device: posted back to the DID's own host.
+    let responseUri: URL;
+    try {
+      responseUri = new URL(String(payload.response_uri));
+    } catch {
+      return null;
+    }
+    const valid =
+      responseUri.protocol === 'https:' &&
+      responseUri.hostname === did.slice('did:web:'.length) &&
+      responseUri.port === '' &&
+      typeof payload.state === 'string' &&
+      payload.state.length > 0 &&
+      payload.state.length <= 256;
+    return valid ? did : null;
+  }
+
+  if (payload.response_mode === 'dc_api.jwt') {
+    // Digital Credentials API (OpenID4VP 1.0 Appendix A): the browser hands the request to the
+    // wallet only for the one origin named here, and the answer comes back encrypted to the
+    // single ephemeral key of client_metadata.
+    const origins = payload.expected_origins;
+    const metadata = payload.client_metadata as
+      | { jwks?: { keys?: unknown }; encrypted_response_enc_values_supported?: unknown }
+      | undefined;
+    const keys = metadata?.jwks?.keys;
+    if (
+      !Array.isArray(origins) ||
+      origins.length !== 1 ||
+      typeof origins[0] !== 'string' ||
+      !isHttpsOrigin(origins[0]) ||
+      'response_uri' in payload ||
+      !Array.isArray(keys) ||
+      keys.length !== 1 ||
+      !isEncryptionPublicKey(keys[0])
+    ) {
+      return null;
+    }
+    return did;
+  }
+  return null;
+}
+
+function isHttpsOrigin(value: string): boolean {
+  try {
+    const url = new URL(value);
+    return url.protocol === 'https:' && url.origin === value;
+  } catch {
+    return false;
+  }
+}
+
+function isEncryptionPublicKey(value: unknown): boolean {
+  if (typeof value !== 'object' || value === null) return false;
+  const jwk = value as Record<string, unknown>;
+  return (
+    jwk.kty === 'EC' &&
+    jwk.crv === 'P-256' &&
+    typeof jwk.x === 'string' &&
+    typeof jwk.y === 'string' &&
+    !('d' in jwk) &&
+    jwk.use === 'enc' &&
+    jwk.alg === 'ECDH-ES'
+  );
+}
+
 export interface SignStatusListCredentialResult {
   token: string;
   kid: string;
+}
+
+/** Salts imported from other identity providers a tenant may keep. */
+const MAX_IMPORTED_SALTS = 32;
+/** What a portable key manager state carries at most (key-manager-portability MAX_SECRETS). */
+const MAX_PORTABLE_SECRETS = 256;
+
+/** The bytes of a base64 (or base64url) secret value; null when it is not base64. */
+function decodeSecretBytes(value: string): Uint8Array | null {
+  try {
+    const binary = atob(value.replace(/-/g, '+').replace(/_/g, '/'));
+    return Uint8Array.from(binary, (char) => char.charCodeAt(0));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * A short, stable fingerprint of an imported salt: the first 16 hex characters of HMAC-SHA-256
+ * over the salt's bytes, keyed with this key manager's own fingerprint key. A bare hash would let
+ * a weak salt be guessed offline from a fingerprint seen in the list or the audit log.
+ */
+async function saltFingerprint(keyValue: string, saltBase64: string): Promise<string> {
+  // The importer sends base64; anything else is taken as the text it is.
+  const salt = decodeSecretBytes(saltBase64) ?? new TextEncoder().encode(saltBase64);
+  const key = await crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(keyValue),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+  const mac = new Uint8Array(await crypto.subtle.sign('HMAC', key, salt));
+  return Array.from(mac.slice(0, 8), (byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
+function readFingerprintKey(secrets: Record<string, StoredSecret>): StoredSecret | undefined {
+  return Object.getOwnPropertyDescriptor(secrets, IDENTIFIER_SALT_FINGERPRINT_KEY_REF)?.value as
+    | StoredSecret
+    | undefined;
 }
 
 interface StoredSecretVersion {
@@ -172,7 +648,32 @@ interface ECKeyManagerState {
   activeKeyIds: Record<ECAlgorithm, string | null>;
   config: KeyRotationConfig;
   lastRotation: number | null;
+  /** Public halves of normally retired keys. Verify-only; absent in state stored before retention. */
+  retiredPublicKeys?: RetiredECPublicKey[];
 }
+
+/**
+ * Public key of an EC key retired by normal rotation. The private key is gone, so it can never
+ * sign; it is kept so long-lived credentials signed with it still verify until retainUntil.
+ */
+interface RetiredECPublicKey {
+  kid: string;
+  algorithm: ECAlgorithm;
+  publicJWK: JWK;
+  retiredAt: number;
+  retainUntil: number;
+}
+
+/** How long a normally retired EC public key stays resolvable (max credential lifetime). */
+const RETIRED_EC_PUBLIC_KEY_RETENTION_MS = 365 * 24 * 60 * 60 * 1000;
+/**
+ * Upper bound on retained public keys (same cap as DR backup). Rotation is refused before it is
+ * reached, so an unexpired retained key is never dropped.
+ */
+const MAX_RETIRED_EC_PUBLIC_KEYS = 1024;
+
+/** Longest stored `revokedReason`, in UTF-8 bytes (DR backup accepts at most 2048). */
+export const MAX_KEY_REVOCATION_REASON_BYTES = 2048;
 
 /** Dedicated EC state for OIDC ID Token and UserInfo signing. Never shared with VC keys. */
 interface OIDCECKeyManagerState {
@@ -278,6 +779,34 @@ async function verifyImportedKeyPair(
 }
 
 /**
+ * The checks `importKey` makes on a key before storing it, without touching any state: the kid,
+ * the public JWK, the private PEM and certificate shapes, and that the two halves are one pair.
+ * Lets a restore validate every key before it changes anything (or spends a step-up receipt).
+ * @returns The public JWK as `importKey` would store it
+ */
+export async function assertImportableSigningKey(input: {
+  kid: unknown;
+  publicJWK: unknown;
+  privatePEM: unknown;
+  certificatePEM?: unknown;
+}): Promise<JWK> {
+  const kid = typeof input.kid === 'string' ? input.kid.trim() : '';
+  if (!kid || kid.length > 256 || /[\u0000-\u001f\u007f]/.test(kid)) {
+    throw new Error('Invalid key ID');
+  }
+  if (!isImportablePublicJWK(input.publicJWK)) {
+    throw new Error('Invalid public JWK');
+  }
+  if (!isImportablePrivatePEM(input.privatePEM)) {
+    throw new Error('Invalid private PEM');
+  }
+  if (input.certificatePEM && !isImportableCertificatePEM(input.certificatePEM)) {
+    throw new Error('Invalid certificate PEM');
+  }
+  return verifyImportedKeyPair(kid, input.publicJWK, input.privatePEM);
+}
+
+/**
  * KeyManager Durable Object
  *
  * Manages cryptographic keys for JWT signing with automatic rotation support.
@@ -317,7 +846,14 @@ export const SAML_DR_KEY_MANAGER_SURFACE = {
     'signVCIAccessTokenRpc',
     'signSDJWTIssuerRpc',
     'signStatusListCredentialRpc',
+    'signAdminVPRequestRpc',
+    'signHaipLoginRequestRpc',
+    'getHaipLoginVerifierRpc',
     'getAllECPublicKeysRpc',
+    'getVcIssuerJwksRpc',
+    'revokeVcIssuerKeyRpc',
+    'setVcIssuerKeyCertificateChainRpc',
+    'getVcSigningCertificateStateRpc',
     'rotateECKeysRpc',
     'rotateECKeysWithPrivateRpc',
     'emergencyRotateECKeysRpc',
@@ -332,8 +868,12 @@ export const SAML_DR_KEY_MANAGER_SURFACE = {
     'shouldRotateKeys',
     'updateConfig',
     'getConfig',
+    'provisionMappingHashKeyRpc',
+    'rotateMappingHashKeyRpc',
     'getOrCreateSecretRpc',
     'rotateSecretRpc',
+    'importSecretRpc',
+    'identifierValueHmacsRpc',
     'storeCertificateForKey',
     'importKey',
     'generateNewECKey',
@@ -350,8 +890,81 @@ export const SAML_DR_KEY_MANAGER_SURFACE = {
     'releaseTenantBackupSnapshotRpc',
     'assertTenantBackupSnapshotReleasedRpc',
   ],
-  readonly: ['exportTenantBackupStateRpc', 'verifyTenantBackupStateRpc', 'getExistingSecretRpc'],
+  readonly: [
+    'exportTenantBackupStateRpc',
+    'verifyTenantBackupStateRpc',
+    'getExistingSecretRpc',
+    'listImportedSecretsRpc',
+  ],
 } as const;
+
+const TOKEN_STATUS_LIST_CLAIMS = new Set(['iss', 'sub', 'iat', 'exp', 'ttl', 'status_list']);
+const MAX_STATUS_LIST_TTL_SECONDS = 86400;
+
+function sameHttpsOrigin(a: string, b: string): boolean {
+  try {
+    const left = new URL(a);
+    const right = new URL(b);
+    return (
+      left.protocol === 'https:' && right.protocol === 'https:' && left.origin === right.origin
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** Token Status List (draft-14): https issuer, `sub` the list URI on the issuer's origin */
+function isValidTokenStatusListPayload(payload: JWTPayload, now: number): boolean {
+  const statusList = payload.status_list as { bits?: unknown; lst?: unknown } | undefined;
+  return (
+    Object.keys(payload).every((claim) => TOKEN_STATUS_LIST_CLAIMS.has(claim)) &&
+    typeof payload.iss === 'string' &&
+    typeof payload.sub === 'string' &&
+    sameHttpsOrigin(payload.iss, payload.sub) &&
+    typeof payload.iat === 'number' &&
+    payload.iat <= now + 60 &&
+    payload.iat >= now - 600 &&
+    typeof payload.exp === 'number' &&
+    payload.exp > now &&
+    payload.exp <= now + 86400 &&
+    typeof payload.ttl === 'number' &&
+    Number.isInteger(payload.ttl) &&
+    payload.ttl > 0 &&
+    payload.ttl <= MAX_STATUS_LIST_TTL_SECONDS &&
+    typeof statusList === 'object' &&
+    statusList !== null &&
+    [1, 2, 4, 8].includes(statusList.bits as number) &&
+    typeof statusList.lst === 'string'
+  );
+}
+
+/** Legacy Bitstring Status List JWT (did:web issuer, `vc` credential) */
+function isValidLegacyStatusListPayload(payload: JWTPayload, now: number): boolean {
+  const vc = payload.vc as
+    | {
+        type?: unknown;
+        credentialSubject?: { type?: unknown; statusPurpose?: unknown; encodedList?: unknown };
+      }
+    | undefined;
+  const subject = vc?.credentialSubject;
+  return (
+    typeof payload.iss === 'string' &&
+    payload.iss.startsWith('did:web:') &&
+    typeof payload.sub === 'string' &&
+    payload.sub.startsWith('https://') &&
+    typeof payload.iat === 'number' &&
+    Math.abs(payload.iat - now) <= 300 &&
+    typeof payload.exp === 'number' &&
+    payload.exp > now &&
+    payload.exp <= now + 86400 &&
+    Array.isArray(vc?.type) &&
+    vc.type.includes('BitstringStatusListCredential') &&
+    subject?.type === 'BitstringStatusList' &&
+    typeof subject.statusPurpose === 'string' &&
+    ['revocation', 'suspension'].includes(subject.statusPurpose) &&
+    typeof subject.encodedList === 'string'
+  );
+}
 
 export class KeyManager extends DurableObject<Env> {
   private keyManagerState: KeyManagerState | null = null;
@@ -360,6 +973,7 @@ export class KeyManager extends DurableObject<Env> {
   private oidcPS256KeyManagerState: OIDCPS256KeyManagerState | null = null;
   private oidcES256CreationPromise: Promise<StoredECKey> | null = null;
   private oidcPS256CreationPromise: Promise<StoredKey> | null = null;
+  private vcES256CreationPromise: Promise<StoredECKey> | null = null;
   private requestObjectEncKeyManagerState: RequestObjectEncKeyManagerState | null = null;
   private requestObjectEncCreationPromise: Promise<StoredKey> | null = null;
   #requiresAdmittedInitialization = false;
@@ -885,6 +1499,30 @@ export class KeyManager extends DurableObject<Env> {
   }
 
   /**
+   * RPC: JWKS for resolving VC issuer signing keys. Active and overlap keys plus public keys
+   * retained after normal rotation; never revoked keys or private members.
+   */
+  async getVcIssuerJwksRpc(): Promise<{ keys: JWK[] }> {
+    return runSamlDrCoveredOperation(this.env, undefined, async () => {
+      await this.#initializeState();
+      await this.#initializeECState();
+
+      const state = this.#getECState();
+      const now = Date.now();
+      const keys = new Map<string, JWK>();
+      for (const k of state.keys) {
+        if (k.status !== 'revoked') keys.set(k.kid, this.#publicOnlyECJWK(k.publicJWK, k.kid));
+      }
+      for (const r of state.retiredPublicKeys ?? []) {
+        if (r.retainUntil > now && !keys.has(r.kid)) {
+          keys.set(r.kid, this.#publicOnlyECJWK(r.publicJWK, r.kid));
+        }
+      }
+      return { keys: [...keys.values()] };
+    });
+  }
+
+  /**
    * RPC: Get the active EC signing key with private key (for internal VC signing)
    */
   async getActiveECKeyWithPrivateRpc(algorithm: ECAlgorithm): Promise<StoredECKey | null> {
@@ -903,6 +1541,7 @@ export class KeyManager extends DurableObject<Env> {
       const offerId = input.offerId?.trim();
       const configurationId = input.credentialConfigurationId?.trim();
       const issuer = input.issuer?.trim();
+      const audience = input.audience?.trim();
       if (
         !tenantId ||
         tenantId.length > 128 ||
@@ -913,13 +1552,15 @@ export class KeyManager extends DurableObject<Env> {
         !configurationId ||
         configurationId.length > 256 ||
         !issuer ||
-        issuer.length > 2048
+        issuer.length > 2048 ||
+        !audience ||
+        audience.length > 2048
       ) {
         throw new Error('invalid_vci_access_token_signing_input');
       }
-      const expiresIn = Math.min(Math.max(input.expiresInSeconds ?? 3600, 60), 3600);
-      const activeKey = await this.getActiveECKey('ES256');
-      if (!activeKey) throw new Error('vci_access_token_signing_key_unavailable');
+      // Bearer issuance tokens stay short-lived (OpenID4VCI §13.10).
+      const expiresIn = Math.min(Math.max(input.expiresInSeconds ?? 300, 60), 300);
+      const activeKey = await this.#ensureActiveVcES256Key();
       const privateKey = await importPKCS8(activeKey.privatePEM, 'ES256');
       const now = Math.floor(Date.now() / 1000);
       const jti = crypto.randomUUID();
@@ -935,91 +1576,258 @@ export class KeyManager extends DurableObject<Env> {
         .setJti(jti)
         .setExpirationTime(now + expiresIn)
         .setIssuer(issuer)
-        .setAudience(issuer)
+        .setAudience(audience)
         .sign(privateKey);
       return { token, kid: activeKey.kid, jti };
     });
   }
 
   /** Sign a bounded SD-JWT VC issuer payload without exporting the EC private key. */
-  async signSDJWTIssuerRpc(payload: JWTPayload): Promise<SignSDJWTIssuerResult> {
+  async signSDJWTIssuerRpc(
+    payload: JWTPayload,
+    options?: VcSigningOptions
+  ): Promise<SignSDJWTIssuerResult> {
+    const outcome = await runSamlDrCoveredOperation(
+      this.env,
+      undefined,
+      async (): Promise<SignSDJWTIssuerResult | Refusal> => {
+        // Admission comes first for every guarded RPC; the options are checked inside it, and an
+        // expected refusal is returned, not thrown: an exception inside a replication write
+        // permit is kept as an unconfirmed write and would block a later primary switch.
+        const parsed = parseVcSigningOptions(options);
+        if (!parsed) return { refused: 'invalid_vc_signing_options' };
+        const requireX5c = parsed.requireX5c === true;
+        if (!isSignablePayload(payload)) return { refused: 'invalid_sd_jwt_issuer_signing_input' };
+        await this.#initializeState();
+        const now = Math.floor(Date.now() / 1000);
+        const issuer = typeof payload.iss === 'string' ? payload.iss.trim() : '';
+        const vct = typeof payload.vct === 'string' ? payload.vct.trim() : '';
+        const encodedBytes = jsonByteLength(payload);
+        const disclosureHashes = payload._sd;
+        if (
+          !issuer ||
+          issuer.length > 2048 ||
+          !vct ||
+          vct.length > 512 ||
+          typeof payload.iat !== 'number' ||
+          Math.abs(payload.iat - now) > 300 ||
+          payload._sd_alg !== 'sha-256' ||
+          encodedBytes === null ||
+          encodedBytes > 64 * 1024 ||
+          (disclosureHashes !== undefined &&
+            (!Array.isArray(disclosureHashes) ||
+              disclosureHashes.length > 128 ||
+              disclosureHashes.some((value) => typeof value !== 'string' || value.length > 128)))
+        ) {
+          return { refused: 'invalid_sd_jwt_issuer_signing_input' };
+        }
+        const activeKey = await ensureVcKeyOrRefusal(() => this.#ensureActiveVcES256Key());
+        if (!activeKey) return { refused: 'vc_issuer_key_retention_cap_reached' };
+        const x5c = x5cHeader(
+          activeKey,
+          Date.now(),
+          payload,
+          trustedIssuingCaFingerprints(this.env.VC_X5C_ISSUING_CA_SHA256)
+        );
+        // An expected refusal is returned, not thrown: an exception inside a replication write
+        // permit is kept as an unconfirmed write and would block a later switch of the primary.
+        if (requireX5c && !x5c) return { refused: 'x5c_required' };
+        const privateKey = await importPKCS8(activeKey.privatePEM, 'ES256');
+        const token = await new SignJWT(payload)
+          .setProtectedHeader({
+            alg: 'ES256',
+            typ: 'dc+sd-jwt',
+            kid: activeKey.kid,
+            ...x5c,
+          })
+          .sign(privateKey);
+        return { token, kid: activeKey.kid };
+      }
+    );
+    if ('refused' in outcome) throw new Error(outcome.refused);
+    return outcome;
+  }
+
+  /**
+   * Sign the request object of an administrator presentation (OpenID4VP 1.0, signed request with
+   * the `decentralized_identifier` Client Identifier Prefix). Only that one fixed shape is
+   * accepted, and the `kid` is the DID URL under which the DID document publishes the key.
+   */
+  async signAdminVPRequestRpc(payload: JWTPayload): Promise<SignSDJWTIssuerResult> {
     return runSamlDrCoveredOperation(this.env, undefined, async () => {
       await this.#initializeState();
-      const now = Math.floor(Date.now() / 1000);
-      const issuer = typeof payload.iss === 'string' ? payload.iss.trim() : '';
-      const vct = typeof payload.vct === 'string' ? payload.vct.trim() : '';
-      const encodedPayload = JSON.stringify(payload);
-      const disclosureHashes = payload._sd;
-      if (
-        !issuer ||
-        issuer.length > 2048 ||
-        !vct ||
-        vct.length > 512 ||
-        typeof payload.iat !== 'number' ||
-        Math.abs(payload.iat - now) > 300 ||
-        payload._sd_alg !== 'sha-256' ||
-        encodedPayload.length > 64 * 1024 ||
-        (disclosureHashes !== undefined &&
-          (!Array.isArray(disclosureHashes) ||
-            disclosureHashes.length > 128 ||
-            disclosureHashes.some((value) => typeof value !== 'string' || value.length > 128)))
-      ) {
-        throw new Error('invalid_sd_jwt_issuer_signing_input');
-      }
-      const activeKey = await this.getActiveECKey('ES256');
-      if (!activeKey) throw new Error('sd_jwt_issuer_signing_key_unavailable');
+      const did = adminVPRequestDid(payload, Math.floor(Date.now() / 1000));
+      if (!did) throw new Error('invalid_admin_vp_request_signing_input');
+      const activeKey = await this.#ensureActiveVcES256Key();
       const privateKey = await importPKCS8(activeKey.privatePEM, 'ES256');
       const token = await new SignJWT(payload)
-        .setProtectedHeader({ alg: 'ES256', typ: 'dc+sd-jwt', kid: activeKey.kid })
+        .setProtectedHeader({
+          alg: 'ES256',
+          typ: 'oauth-authz-req+jwt',
+          kid: `${did}#${encodeURIComponent(activeKey.kid)}`,
+        })
         .sign(privateKey);
       return { token, kid: activeKey.kid };
     });
   }
 
-  /** Sign the fixed Bitstring Status List JWT contract without exporting key material. */
-  async signStatusListCredentialRpc(payload: JWTPayload): Promise<SignStatusListCredentialResult> {
-    return runSamlDrCoveredOperation(this.env, undefined, async () => {
-      await this.#initializeState();
-      const now = Math.floor(Date.now() / 1000);
-      const vc = payload.vc as
-        | {
-            type?: unknown;
-            credentialSubject?: {
-              type?: unknown;
-              statusPurpose?: unknown;
-              encodedList?: unknown;
-            };
-          }
-        | undefined;
-      const subject = vc?.credentialSubject;
-      const encodedPayload = JSON.stringify(payload);
-      if (
-        typeof payload.iss !== 'string' ||
-        !payload.iss.startsWith('did:web:') ||
-        typeof payload.sub !== 'string' ||
-        !payload.sub.startsWith('https://') ||
-        typeof payload.iat !== 'number' ||
-        Math.abs(payload.iat - now) > 300 ||
-        typeof payload.exp !== 'number' ||
-        payload.exp <= now ||
-        payload.exp > now + 86400 ||
-        !Array.isArray(vc?.type) ||
-        !vc.type.includes('BitstringStatusListCredential') ||
-        subject?.type !== 'BitstringStatusList' ||
-        !['revocation', 'suspension'].includes(String(subject.statusPurpose)) ||
-        typeof subject.encodedList !== 'string' ||
-        encodedPayload.length > 4 * 1024 * 1024
-      ) {
-        throw new Error('invalid_status_list_signing_input');
+  /**
+   * Sign the request object of a HAIP login (OpenID4VP 1.0, `x509_hash` Client Identifier
+   * Prefix, answered by `direct_post.jwt`). Only that one shape is accepted; the client id must be
+   * the hash of the leaf certificate of the key's own `x5c` chain, which travels in the header (the
+   * trust anchor excluded), and the response goes to the host the chain was issued for. Without a
+   * usable chain nothing is signed.
+   */
+  async signHaipLoginRequestRpc(payload: JWTPayload): Promise<SignSDJWTIssuerResult> {
+    const outcome = await runSamlDrCoveredOperation(
+      this.env,
+      undefined,
+      async (): Promise<SignSDJWTIssuerResult | Refusal> => {
+        await this.#initializeState();
+        await this.#initializeECState();
+        const now = Date.now();
+        const shape = isSignablePayload(payload)
+          ? haipLoginRequestShape(payload, Math.floor(now / 1000))
+          : null;
+        if (!shape) return { refused: 'invalid_haip_login_request_signing_input' };
+        const key = await ensureVcKeyOrRefusal(() => this.#ensureActiveVcES256Key());
+        if (!key) return { refused: 'vc_issuer_key_retention_cap_reached' };
+        const chain = key.certificateChain;
+        if (
+          !chain ||
+          chain.length === 0 ||
+          typeof key.certificateNotAfter !== 'number' ||
+          key.certificateNotAfter <= now ||
+          (payload.exp as number) * 1000 > key.certificateNotAfter ||
+          !key.certificateCaSha256 ||
+          !trustedIssuingCaFingerprints(this.env.VC_X5C_ISSUING_CA_SHA256).includes(
+            key.certificateCaSha256
+          ) ||
+          key.certificateIssuerHost !== shape.responseHost ||
+          (await x509HashClientIdOf(chain)) !== `${HAIP_LOGIN_CLIENT_ID_PREFIX}${shape.clientHash}`
+        ) {
+          return { refused: 'x5c_required' };
+        }
+        const privateKey = await importPKCS8(key.privatePEM, 'ES256');
+        const token = await new SignJWT(payload)
+          .setProtectedHeader({ alg: 'ES256', typ: 'oauth-authz-req+jwt', x5c: chain })
+          .sign(privateKey);
+        return { token, kid: key.kid };
       }
-      const activeKey = await this.getActiveECKey('ES256');
-      if (!activeKey) throw new Error('status_list_signing_key_unavailable');
-      const privateKey = await importPKCS8(activeKey.privatePEM, 'ES256');
-      const token = await new SignJWT(payload)
-        .setProtectedHeader({ alg: 'ES256', typ: 'statuslist+jwt', kid: activeKey.kid })
-        .sign(privateKey);
-      return { token, kid: activeKey.kid };
-    });
+    );
+    if ('refused' in outcome) throw new Error(outcome.refused);
+    return outcome;
+  }
+
+  /**
+   * What a HAIP login request names the verifier by: the `x509_hash` client identifier of the
+   * key's usable chain, the subject key identifier of its issuing CA (for the wallet's DCQL
+   * `trusted_authorities`) and the host the chain was issued for. Null when the key has no
+   * usable chain, so the login is not offered.
+   */
+  async getHaipLoginVerifierRpc(): Promise<{
+    clientId: string;
+    issuingCaAki: string;
+    issuerHost: string;
+    chainNotAfter: number;
+  } | null> {
+    const outcome = await runSamlDrCoveredOperation(
+      this.env,
+      undefined,
+      async (): Promise<
+        | { clientId: string; issuingCaAki: string; issuerHost: string; chainNotAfter: number }
+        | null
+        | Refusal
+      > => {
+        await this.#initializeState();
+        await this.#initializeECState();
+        const key = await ensureVcKeyOrRefusal(() => this.#ensureActiveVcES256Key());
+        if (!key) return { refused: 'vc_issuer_key_retention_cap_reached' };
+        const chain = key.certificateChain;
+        if (
+          !chain ||
+          chain.length !== 2 ||
+          typeof key.certificateNotAfter !== 'number' ||
+          key.certificateNotAfter <= Date.now() ||
+          !key.certificateIssuerHost ||
+          !key.certificateCaSha256 ||
+          !trustedIssuingCaFingerprints(this.env.VC_X5C_ISSUING_CA_SHA256).includes(
+            key.certificateCaSha256
+          )
+        ) {
+          return null;
+        }
+        const aki = parseCertificate(base64ToBytes(chain[1])).subjectKeyIdentifier;
+        if (!aki) return null;
+        return {
+          clientId: await x509HashClientIdOf(chain),
+          issuingCaAki: base64UrlOf(aki),
+          issuerHost: key.certificateIssuerHost,
+          chainNotAfter: key.certificateNotAfter,
+        };
+      }
+    );
+    if (outcome !== null && 'refused' in outcome) throw new Error(outcome.refused);
+    return outcome;
+  }
+
+  /**
+   * Sign a status list token without exporting key material. Two fixed shapes are accepted:
+   * the Token Status List (https `iss`, `sub` the list URI on the same origin, `ttl`,
+   * `status_list: { bits, lst }`) and the legacy Bitstring Status List JWT (did:web `iss`, `vc`).
+   */
+  async signStatusListCredentialRpc(
+    payload: JWTPayload,
+    options?: VcSigningOptions
+  ): Promise<SignStatusListCredentialResult> {
+    const outcome = await runSamlDrCoveredOperation(
+      this.env,
+      undefined,
+      async (): Promise<SignStatusListCredentialResult | Refusal> => {
+        const parsed = parseVcSigningOptions(options);
+        if (!parsed) return { refused: 'invalid_vc_signing_options' };
+        const requireX5c = parsed.requireX5c === true;
+        await this.#initializeState();
+        const now = Math.floor(Date.now() / 1000);
+        if (!isSignablePayload(payload)) return { refused: 'invalid_status_list_signing_input' };
+        const encodedBytes = jsonByteLength(payload);
+        if (encodedBytes === null || encodedBytes > 4 * 1024 * 1024)
+          return { refused: 'invalid_status_list_signing_input' };
+        const valid =
+          'status_list' in payload
+            ? isValidTokenStatusListPayload(payload, now)
+            : isValidLegacyStatusListPayload(payload, now);
+        if (!valid) {
+          return { refused: 'invalid_status_list_signing_input' };
+        }
+        const activeKey = await ensureVcKeyOrRefusal(() => this.#ensureActiveVcES256Key());
+        if (!activeKey) return { refused: 'vc_issuer_key_retention_cap_reached' };
+        // HAIP asks for `x5c` on the Token Status List only; the legacy Bitstring Status List
+        // credential (a did:web `vc` JWT) keeps resolving its key through the DID document.
+        const x5c =
+          'status_list' in payload
+            ? x5cHeader(
+                activeKey,
+                Date.now(),
+                payload,
+                trustedIssuingCaFingerprints(this.env.VC_X5C_ISSUING_CA_SHA256)
+              )
+            : undefined;
+        if (requireX5c && !x5c) return { refused: 'x5c_required' };
+        const privateKey = await importPKCS8(activeKey.privatePEM, 'ES256');
+        const token = await new SignJWT(payload)
+          .setProtectedHeader({
+            alg: 'ES256',
+            typ: 'statuslist+jwt',
+            kid: activeKey.kid,
+            ...x5c,
+          })
+          .sign(privateKey);
+        return { token, kid: activeKey.kid };
+      }
+    );
+    if ('refused' in outcome) throw new Error(outcome.refused);
+    return outcome;
   }
 
   /**
@@ -1064,6 +1872,179 @@ export class KeyManager extends DurableObject<Env> {
       await this.#initializeState();
       return this.emergencyRotateECKeys(algorithm, reason);
     });
+  }
+
+  /**
+   * RPC: Revoke one VC issuer EC key by kid, wherever it is in its lifecycle. An active key is
+   * replaced through emergency rotation; an overlap key is revoked at once; a public key retained
+   * after normal rotation is dropped. Credentials signed with the key then no longer verify.
+   */
+  async revokeVcIssuerKeyRpc(
+    kid: string,
+    reason: string
+  ): Promise<{ revoked: boolean; replacedBy?: string }> {
+    return runSamlDrCoveredOperation(this.env, undefined, async () => {
+      await this.#initializeState();
+      await this.#initializeECState();
+      const normalizedKid = typeof kid === 'string' ? kid.trim() : '';
+      if (!normalizedKid || normalizedKid.length > 256) throw new Error('invalid_kid');
+      if (
+        typeof reason !== 'string' ||
+        reason.trim().length < 10 ||
+        new TextEncoder().encode(reason).byteLength > MAX_KEY_REVOCATION_REASON_BYTES
+      ) {
+        throw new Error('invalid_revocation_reason');
+      }
+
+      const state = this.#getECState();
+      const activeAlgorithm = (Object.keys(state.activeKeyIds) as ECAlgorithm[]).find(
+        (algorithm) => state.activeKeyIds[algorithm] === normalizedKid
+      );
+      if (activeAlgorithm) {
+        const result = await this.emergencyRotateECKeys(activeAlgorithm, reason);
+        return { revoked: true, replacedBy: result.newKid };
+      }
+
+      const now = Date.now();
+      let revoked = false;
+      const key = state.keys.find((k) => k.kid === normalizedKid);
+      if (key && key.status !== 'revoked') {
+        key.status = 'revoked';
+        key.revokedAt = now;
+        key.revokedReason = reason;
+        revoked = true;
+      }
+      const retained = state.retiredPublicKeys ?? [];
+      if (retained.some((r) => r.kid === normalizedKid)) {
+        state.retiredPublicKeys = retained.filter((r) => r.kid !== normalizedKid);
+        revoked = true;
+      }
+      if (!revoked) return { revoked: false };
+
+      await this.#saveECState();
+      log.warn('VC issuer EC key revoked', {
+        kid: normalizedKid,
+        reason,
+        timestamp: new Date(now).toISOString(),
+      });
+      return { revoked: true };
+    });
+  }
+
+  /**
+   * RPC: Attach a certificate chain to one VC issuer ES256 key. The chain is validated here: the
+   * leaf must certify exactly this key and name the issuer host, every certificate must be valid
+   * now and signed by the next, and no certificate may be self-signed (the trust anchor is never
+   * delivered). Later credentials and status list tokens signed with the key carry it as `x5c`.
+   */
+  async setVcIssuerKeyCertificateChainRpc(
+    input: SetVcIssuerKeyCertificateChainInput
+  ): Promise<{ kid: string; leafNotAfter: number; chainNotAfter: number }> {
+    type Registered = { kid: string; leafNotAfter: number; chainNotAfter: number };
+    const outcome = await runSamlDrCoveredOperation(
+      this.env,
+      undefined,
+      async (): Promise<Registered | Refusal> => {
+        // Admission comes first for every guarded RPC. Every expected rejection from here on,
+        // including a bad argument, is returned, not thrown, so no write permit is left open.
+        const kid = typeof input?.kid === 'string' ? input.kid.trim() : '';
+        if (!kid || kid.length > 256) return { refused: 'invalid_kid' };
+        if (typeof input.issuerHost !== 'string') return { refused: 'invalid_issuer_host' };
+        const host = input.issuerHost.trim().toLowerCase();
+        await this.#initializeState();
+        await this.#initializeECState();
+        const findKey = (): StoredECKey | undefined =>
+          this.#getECState().keys.find(
+            (candidate) =>
+              candidate.kid === kid &&
+              candidate.algorithm === 'ES256' &&
+              candidate.status !== 'revoked'
+          );
+        const target = findKey();
+        if (!target) return { refused: 'vc_issuer_key_not_found' };
+
+        const trusted = trustedIssuingCaFingerprints(this.env.VC_X5C_ISSUING_CA_SHA256);
+        if (trusted.length === 0) return { refused: 'vc_x5c_trust_anchor_not_configured' };
+
+        // Only a failed save (an unknown outcome) throws from inside the permit.
+        let info: Awaited<ReturnType<typeof validateVcSigningChain>>;
+        try {
+          info = await validateVcSigningChain(input.chain, {
+            publicKey: target.publicJWK,
+            issuerHost: host,
+            now: Date.now(),
+            expectedLength: 2,
+            authrimProfile: true,
+            trustedFinalCertificateSha256: trusted,
+          });
+        } catch (error) {
+          return { refused: error instanceof Error ? error.message : 'invalid_certificate_chain' };
+        }
+
+        // The validation awaited: look the key up again, so a key that was revoked or cleaned up
+        // in the meantime is neither updated nor reported as updated.
+        const key = findKey();
+        if (
+          !key ||
+          key.publicJWK.x !== target.publicJWK.x ||
+          key.publicJWK.y !== target.publicJWK.y
+        ) {
+          return { refused: 'vc_issuer_key_not_found' };
+        }
+        const previous = {
+          certificateChain: key.certificateChain,
+          certificateNotAfter: key.certificateNotAfter,
+          certificateIssuerHost: key.certificateIssuerHost,
+          certificateCaSha256: key.certificateCaSha256,
+        };
+        key.certificateChain = info.x5c;
+        key.certificateNotAfter = info.chainNotAfter;
+        key.certificateIssuerHost = host;
+        key.certificateCaSha256 = info.finalCertificateSha256;
+        try {
+          await this.#saveECState();
+        } catch (error) {
+          // Keep memory equal to storage: a chain that was not saved must not be signed with.
+          Object.assign(key, previous);
+          throw error;
+        }
+        log.info('VC issuer key certificate chain stored', {
+          kid,
+          chainNotAfter: new Date(info.chainNotAfter).toISOString(),
+        });
+        return { kid, leafNotAfter: info.leafNotAfter, chainNotAfter: info.chainNotAfter };
+      }
+    );
+    if ('refused' in outcome) throw new Error(outcome.refused);
+    return outcome;
+  }
+
+  /**
+   * RPC: The active VC ES256 signing key and the state of its certificate chain, so the component
+   * that holds the issuing CA can tell whether a certificate is needed. The key is created if it
+   * does not exist yet. No private material and no chain is returned.
+   */
+  async getVcSigningCertificateStateRpc(): Promise<VcSigningCertificateState> {
+    const outcome = await runSamlDrCoveredOperation(
+      this.env,
+      undefined,
+      async (): Promise<VcSigningCertificateState | Refusal> => {
+        await this.#initializeState();
+        await this.#initializeECState();
+        const key = await ensureVcKeyOrRefusal(() => this.#ensureActiveVcES256Key());
+        if (!key) return { refused: 'vc_issuer_key_retention_cap_reached' };
+        const jwk = key.publicJWK;
+        return {
+          kid: key.kid,
+          publicJWK: { kty: 'EC', crv: 'P-256', x: jwk.x, y: jwk.y },
+          issuerHost: key.certificateIssuerHost ?? null,
+          caSha256: key.certificateCaSha256 ?? null,
+          chainNotAfter: key.certificateNotAfter ?? null,
+        };
+      }
+    );
+    if ('refused' in outcome) throw new Error(outcome.refused);
+    return outcome;
   }
 
   /**
@@ -1174,15 +2155,17 @@ export class KeyManager extends DurableObject<Env> {
   }
 
   #currentTenantBackupState(): KeyManagerTenantBackupSnapshot {
-    return structuredClone({
-      kind: 'authrim.key_manager_tenant_backup.v1',
-      version: 1,
-      rsa: { ...this.#getState(), secrets: this.#getState().secrets ?? {} },
-      vcEc: this.#getECState(),
-      oidcEs256: this.#getOIDCECState(),
-      oidcPs256: this.#getOIDCPS256State(),
-      requestObjectEnc: this.#getRequestObjectEncState(),
-    });
+    return withoutVcCertificateChains(
+      structuredClone({
+        kind: 'authrim.key_manager_tenant_backup.v1',
+        version: 1,
+        rsa: { ...this.#getState(), secrets: this.#getState().secrets ?? {} },
+        vcEc: this.#getECState(),
+        oidcEs256: this.#getOIDCECState(),
+        oidcPs256: this.#getOIDCPS256State(),
+        requestObjectEnc: this.#getRequestObjectEncState(),
+      })
+    );
   }
 
   /** A failed save must never turn an uncommitted in-memory value into backup authority. */
@@ -1198,15 +2181,17 @@ export class KeyManager extends DurableObject<Env> {
       ]);
       if (!rsa || !vcEc || !oidcEs256 || !oidcPs256 || !requestObjectEnc)
         throw new Error('saml_dr_key_manager_authority_uninitialized');
-      return structuredClone({
-        kind: 'authrim.key_manager_tenant_backup.v1',
-        version: 1,
-        rsa: { ...rsa, secrets: rsa.secrets ?? {} },
-        vcEc,
-        oidcEs256,
-        oidcPs256,
-        requestObjectEnc,
-      });
+      return withoutVcCertificateChains(
+        structuredClone({
+          kind: 'authrim.key_manager_tenant_backup.v1',
+          version: 1,
+          rsa: { ...rsa, secrets: rsa.secrets ?? {} },
+          vcEc,
+          oidcEs256,
+          oidcPs256,
+          requestObjectEnc,
+        })
+      );
     });
   }
 
@@ -1337,6 +2322,21 @@ export class KeyManager extends DurableObject<Env> {
     return this.#getOIDCPS256State()
       .keys.filter((key) => key.status !== 'revoked')
       .map((key) => key.publicJWK);
+  }
+
+  /**
+   * The VC issuer's ES256 signing key, created on first use like the RS256 OIDC key. Concurrent
+   * first signers share one creation so a new environment never gets two active keys.
+   */
+  async #ensureActiveVcES256Key(): Promise<StoredECKey> {
+    const active = await this.getActiveECKey('ES256');
+    if (active) return active;
+    if (!this.vcES256CreationPromise) {
+      this.vcES256CreationPromise = this.rotateECKeys('ES256').finally(() => {
+        this.vcES256CreationPromise = null;
+      });
+    }
+    return this.vcES256CreationPromise;
   }
 
   async #ensureActiveOIDCES256Key(): Promise<StoredECKey> {
@@ -1765,8 +2765,45 @@ export class KeyManager extends DurableObject<Env> {
     });
   }
 
+  /** Idempotent enrollment on the authorized Mapping Set write path; metadata only. */
+  async provisionMappingHashKeyRpc(): Promise<{ kid: string }> {
+    return runSamlDrCoveredOperation(this.env, undefined, async () => {
+      await this.#initializeState();
+      const secret = await this.#getOrCreateSecret(MAPPING_HASH_SECRET_REF);
+      return { kid: secret.active.kid };
+    });
+  }
+
+  /** Compare-and-swap rotation; retrying the previous kid returns the completed rotation. */
+  async rotateMappingHashKeyRpc(expectedKid: string): Promise<{ kid: string }> {
+    return runSamlDrCoveredOperation(this.env, undefined, async () => {
+      if (typeof expectedKid !== 'string' || !expectedKid || expectedKid.length > 256)
+        throw new Error('mapping_hash_key_conflict');
+      if (!(await this.getExistingSecretRpc(MAPPING_HASH_SECRET_REF)))
+        throw new Error('mapping_hash_key_missing');
+      // Refresh an admitted instance after snapshot/restore boundaries, without enrolling a missing key.
+      await this.#initializeState();
+      const state = this.#getState();
+      const current: StoredSecret | undefined = state.secrets?.[MAPPING_HASH_SECRET_REF];
+      if (!current) throw new Error('mapping_hash_key_missing');
+      if (current.previous?.kid === expectedKid) return { kid: current.active.kid };
+      if (current.active.kid !== expectedKid) throw new Error('mapping_hash_key_conflict');
+      const next: StoredSecret = {
+        secretRef: MAPPING_HASH_SECRET_REF,
+        active: this.#generateSecretVersion(),
+        previous: current.active,
+        updatedAt: Date.now(),
+      };
+      const secrets = { ...state.secrets, [MAPPING_HASH_SECRET_REF]: next };
+      await this.ctx.storage.put('state', { ...state, secrets });
+      state.secrets = secrets;
+      return { kid: next.active.kid };
+    });
+  }
+
   async getOrCreateSecretRpc(secretRef: string): Promise<StoredSecret> {
     return runSamlDrCoveredOperation(this.env, undefined, async () => {
+      validatePublicSecretRef(secretRef);
       await this.#initializeState();
       return this.#getOrCreateSecret(secretRef);
     });
@@ -1791,8 +2828,230 @@ export class KeyManager extends DurableObject<Env> {
     return existing ? structuredClone(existing) : null;
   }
 
+  /**
+   * Put a salt brought from another identity provider under `identifier-salt:import:<name>`
+   * (the only refs this writes). The value is the salt's bytes, base64-encoded. Putting the same
+   * value again changes nothing; a different value replaces the current one only when the caller
+   * names the current one's fingerprint, so a salt in use is never replaced by mistake. The value
+   * is never returned.
+   */
+  async importSecretRpc(input: {
+    secretRef: string;
+    value: string;
+    replaceFingerprint?: string;
+  }): Promise<{ fingerprint: string; outcome: 'created' | 'unchanged' | 'replaced' }> {
+    // One import at a time: the first one makes the fingerprint key, and a second that began
+    // before it was saved would make (and save) another, leaving the first salt's fingerprint
+    // different from the one listed.
+    const run = this.#importQueue.then(() => this.#importSecret(input));
+    this.#importQueue = run.then(
+      () => undefined,
+      () => undefined
+    );
+    return run;
+  }
+
+  #importQueue: Promise<void> = Promise.resolve();
+
+  async #importSecret(input: {
+    secretRef: string;
+    value: string;
+    replaceFingerprint?: string;
+  }): Promise<{ fingerprint: string; outcome: 'created' | 'unchanged' | 'replaced' }> {
+    return runSamlDrCoveredOperation(this.env, undefined, async () => {
+      validateSecretRef(input.secretRef);
+      if (!input.secretRef.startsWith(IMPORTED_IDENTIFIER_SALT_PREFIX)) {
+        throw new Error('imported_secret_ref_not_allowed');
+      }
+      if (typeof input.value !== 'string' || input.value.length === 0) {
+        throw new Error('imported_secret_value_invalid');
+      }
+      await this.#initializeState();
+      const state = this.#getState();
+      state.secrets ??= {};
+      const existingKey = readFingerprintKey(state.secrets);
+      // The fingerprint key is made here, with the import that first needs it (never by the list,
+      // which is a read path of the backup): it is saved together with the import.
+      const fingerprintKey: StoredSecret = existingKey ?? {
+        secretRef: IDENTIFIER_SALT_FINGERPRINT_KEY_REF,
+        active: this.#generateSecretVersion(),
+        updatedAt: Date.now(),
+      };
+      const fingerprint = await saltFingerprint(fingerprintKey.active.value, input.value);
+      const existing = Object.getOwnPropertyDescriptor(state.secrets, input.secretRef)?.value as
+        | StoredSecret
+        | undefined;
+      const refs = Object.keys(state.secrets);
+      if (!existing) {
+        // One more secret (and the key, when it is not there yet) must still fit what a backup of
+        // this key manager can carry.
+        const imported = refs.filter((ref) => ref.startsWith(IMPORTED_IDENTIFIER_SALT_PREFIX));
+        if (
+          imported.length >= MAX_IMPORTED_SALTS ||
+          refs.length + (existingKey ? 1 : 2) > MAX_PORTABLE_SECRETS
+        ) {
+          throw new Error('imported_secret_limit');
+        }
+      }
+      if (existing) {
+        const current = await saltFingerprint(fingerprintKey.active.value, existing.active.value);
+        if (current === fingerprint) {
+          if (!existingKey) await this.#storeFingerprintKey(state.secrets, fingerprintKey);
+          return { fingerprint, outcome: 'unchanged' };
+        }
+        if (input.replaceFingerprint !== current) {
+          if (!existingKey) await this.#storeFingerprintKey(state.secrets, fingerprintKey);
+          throw new Error('imported_secret_replace_mismatch');
+        }
+      }
+      const now = Date.now();
+      const secret: StoredSecret = {
+        secretRef: input.secretRef,
+        active: { kid: `secret-${now}-${crypto.randomUUID()}`, value: input.value, createdAt: now },
+        // The replaced salt is not kept: identifiers made with it are not made again.
+        updatedAt: now,
+      };
+      const define = (ref: string, value: StoredSecret) =>
+        Object.defineProperty(state.secrets, ref, {
+          value,
+          enumerable: true,
+          configurable: true,
+          writable: true,
+        });
+      define(input.secretRef, secret);
+      if (!existingKey) define(IDENTIFIER_SALT_FINGERPRINT_KEY_REF, fingerprintKey);
+      try {
+        await this.#saveState();
+      } catch (error) {
+        // Not saved: the salt in use stays the one that is stored, here as after a restart.
+        if (existing) define(input.secretRef, existing);
+        else delete state.secrets[input.secretRef];
+        if (!existingKey) delete state.secrets[IDENTIFIER_SALT_FINGERPRINT_KEY_REF];
+        throw error;
+      }
+      return { fingerprint, outcome: existing ? 'replaced' : 'created' };
+    });
+  }
+
+  async #storeFingerprintKey(
+    secrets: Record<string, StoredSecret>,
+    key: StoredSecret
+  ): Promise<void> {
+    Object.defineProperty(secrets, IDENTIFIER_SALT_FINGERPRINT_KEY_REF, {
+      value: key,
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
+    try {
+      await this.#saveState();
+    } catch (error) {
+      delete secrets[IDENTIFIER_SALT_FINGERPRINT_KEY_REF];
+      throw error;
+    }
+  }
+
+  /**
+   * HMAC-SHA-256 (hex) of each value under this key manager's own value key, with the key's id
+   * (the first 16 hex of an HMAC of a fixed text under it, so records made under another key are
+   * told apart). The key is made only when the caller says `create` (a tenant with no retired
+   * record and no value that could be retired): a missing key with `create` unset is refused, so
+   * a backup restored without its key never gets a fresh one that no record matches. It is saved
+   * with the state, so a restore of the key manager carries it; it never leaves.
+   */
+  async identifierValueHmacsRpc(
+    values: string[],
+    options: { create?: boolean } = {}
+  ): Promise<{ keyId: string; hmacs: string[] }> {
+    return runSamlDrCoveredOperation(this.env, undefined, async () => {
+      if (
+        !Array.isArray(values) ||
+        values.length > 1000 ||
+        values.some((value) => typeof value !== 'string')
+      ) {
+        throw new Error('identifier_value_hmac_input_invalid');
+      }
+      await this.#initializeState();
+      const state = this.#getState();
+      state.secrets ??= {};
+      let key = Object.getOwnPropertyDescriptor(state.secrets, IDENTIFIER_VALUE_HMAC_KEY_REF)
+        ?.value as StoredSecret | undefined;
+      if (!key) {
+        if (options.create !== true) throw new Error('identifier_value_key_missing');
+        if (Object.keys(state.secrets).length >= MAX_PORTABLE_SECRETS) {
+          throw new Error('imported_secret_limit');
+        }
+        key = {
+          secretRef: IDENTIFIER_VALUE_HMAC_KEY_REF,
+          active: this.#generateSecretVersion(),
+          updatedAt: Date.now(),
+        };
+        Object.defineProperty(state.secrets, IDENTIFIER_VALUE_HMAC_KEY_REF, {
+          value: key,
+          enumerable: true,
+          configurable: true,
+          writable: true,
+        });
+        try {
+          await this.#saveState();
+        } catch (error) {
+          delete state.secrets[IDENTIFIER_VALUE_HMAC_KEY_REF];
+          throw error;
+        }
+      }
+      const hmacKey = await crypto.subtle.importKey(
+        'raw',
+        new TextEncoder().encode(key.active.value),
+        { name: 'HMAC', hash: 'SHA-256' },
+        false,
+        ['sign']
+      );
+      const hex = (mac: ArrayBuffer) =>
+        Array.from(new Uint8Array(mac), (byte) => byte.toString(16).padStart(2, '0')).join('');
+      const hmacs: string[] = [];
+      for (const value of values) {
+        hmacs.push(hex(await crypto.subtle.sign('HMAC', hmacKey, new TextEncoder().encode(value))));
+      }
+      const keyId = hex(
+        await crypto.subtle.sign(
+          'HMAC',
+          hmacKey,
+          new TextEncoder().encode('authrim:identifier-value-key-id')
+        )
+      ).slice(0, 16);
+      return { keyId, hmacs };
+    });
+  }
+
+  /** The imported salts by name, with fingerprints only (never values). */
+  async listImportedSecretsRpc(): Promise<
+    Array<{ secretRef: string; fingerprint: string; updatedAt: number }>
+  > {
+    await this.initialization;
+    if (this.env.ENABLE_SAML_DR_EXPORT === 'true') await this.#assertSnapshotAuthority();
+    const state =
+      this.env.ENABLE_SAML_DR_EXPORT === 'true'
+        ? await this.ctx.storage.get<KeyManagerState>('state')
+        : this.keyManagerState;
+    const out: Array<{ secretRef: string; fingerprint: string; updatedAt: number }> = [];
+    // Read only: the key is never made here (this is a read path of the backup). Salts without
+    // their key cannot be told apart, so they are not listed with a made-up fingerprint.
+    const key = readFingerprintKey(state?.secrets ?? {});
+    for (const [secretRef, secret] of Object.entries(state?.secrets ?? {})) {
+      if (!secretRef.startsWith(IMPORTED_IDENTIFIER_SALT_PREFIX)) continue;
+      if (!key) throw new Error('imported_secret_fingerprint_key_missing');
+      out.push({
+        secretRef,
+        fingerprint: await saltFingerprint(key.active.value, secret.active.value),
+        updatedAt: secret.updatedAt,
+      });
+    }
+    return out.sort((a, b) => a.secretRef.localeCompare(b.secretRef));
+  }
+
   async rotateSecretRpc(secretRef: string): Promise<StoredSecret> {
     return runSamlDrCoveredOperation(this.env, undefined, async () => {
+      validatePublicSecretRef(secretRef);
       await this.#initializeState();
       return this.#rotateSecret(secretRef);
     });
@@ -1821,6 +3080,7 @@ export class KeyManager extends DurableObject<Env> {
       return existing;
     }
 
+    if (Object.keys(state.secrets).length >= MAX_PORTABLE_SECRETS) throw new Error('secret_limit');
     const secret: StoredSecret = {
       secretRef,
       active: this.#generateSecretVersion(),
@@ -1832,7 +3092,12 @@ export class KeyManager extends DurableObject<Env> {
       configurable: true,
       writable: true,
     });
-    await this.#saveState();
+    try {
+      await this.#saveState();
+    } catch (error) {
+      delete state.secrets[secretRef];
+      throw error;
+    }
     return secret;
   }
 
@@ -1895,20 +3160,8 @@ export class KeyManager extends DurableObject<Env> {
     return runSamlDrCoveredOperation(this.env, undefined, async () => {
       await this.#initializeState();
 
-      const kid = typeof input.kid === 'string' ? input.kid.trim() : '';
-      if (!kid || kid.length > 256 || /[\u0000-\u001f\u007f]/.test(kid)) {
-        throw new Error('Invalid key ID');
-      }
-      if (!isImportablePublicJWK(input.publicJWK)) {
-        throw new Error('Invalid public JWK');
-      }
-      if (!isImportablePrivatePEM(input.privatePEM)) {
-        throw new Error('Invalid private PEM');
-      }
-      if (input.certificatePEM && !isImportableCertificatePEM(input.certificatePEM)) {
-        throw new Error('Invalid certificate PEM');
-      }
-      const verifiedPublicJWK = await verifyImportedKeyPair(kid, input.publicJWK, input.privatePEM);
+      const verifiedPublicJWK = await assertImportableSigningKey(input);
+      const kid = input.kid.trim();
 
       const state = this.#getState();
       const status = normalizeImportedKeyStatus(input.status);
@@ -2019,7 +3272,9 @@ export class KeyManager extends DurableObject<Env> {
 
       const state = this.#getECState();
       const key = state.keys.find((k) => k.kid === kid);
-      if (!key) {
+      // A revoked key is never made active again: its certificate chain and signatures would
+      // otherwise come back with it.
+      if (!key || key.status === 'revoked') {
         // SECURITY: Do not expose kid value in error to prevent key enumeration
         throw new Error('EC key not found');
       }
@@ -2084,6 +3339,17 @@ export class KeyManager extends DurableObject<Env> {
     return runSamlDrCoveredOperation(this.env, undefined, async () => {
       await this.#initializeState();
       await this.#initializeECState();
+
+      // Every live key and every unexpired retained public key will be retained after this
+      // rotation. Refuse before changing state rather than drop a key that still verifies.
+      const current = this.#getECState();
+      const now = Date.now();
+      const retainedAfterRotation =
+        (current.retiredPublicKeys ?? []).filter((r) => r.retainUntil > now).length +
+        current.keys.filter((k) => k.status !== 'revoked').length;
+      if (retainedAfterRotation >= MAX_RETIRED_EC_PUBLIC_KEYS) {
+        throw new Error('vc_issuer_key_retention_cap_reached');
+      }
 
       // Generate new key
       const newKey = await this.generateNewECKey(algorithm);
@@ -2171,6 +3437,13 @@ export class KeyManager extends DurableObject<Env> {
       currentActiveKey.revokedAt = now;
       currentActiveKey.revokedReason = reason;
 
+      // A revoked key must not stay resolvable through public-key retention
+      if (state.retiredPublicKeys) {
+        state.retiredPublicKeys = state.retiredPublicKeys.filter(
+          (r) => r.kid !== currentActiveKey.kid
+        );
+      }
+
       // Update state
       state.activeKeyIds[algorithm] = newKey.kid;
       state.lastRotation = now;
@@ -2198,6 +3471,7 @@ export class KeyManager extends DurableObject<Env> {
     const state = this.#getECState();
     const retentionMillis = state.config.retentionPeriodDays * 24 * 60 * 60 * 1000;
     const now = Date.now();
+    const retired = (state.retiredPublicKeys ?? []).filter((r) => r.retainUntil > now);
 
     state.keys = state.keys.filter((k) => {
       // Always keep active keys
@@ -2205,8 +3479,17 @@ export class KeyManager extends DurableObject<Env> {
         return true;
       }
 
-      // Remove overlap keys that have expired
+      // Remove overlap keys that have expired, keeping only the public half
       if (k.status === 'overlap' && k.expiresAt && k.expiresAt < now) {
+        if (!retired.some((r) => r.kid === k.kid)) {
+          retired.push({
+            kid: k.kid,
+            algorithm: k.algorithm,
+            publicJWK: this.#publicOnlyECJWK(k.publicJWK, k.kid),
+            retiredAt: now,
+            retainUntil: now + RETIRED_EC_PUBLIC_KEY_RETENTION_MS,
+          });
+        }
         return false;
       }
 
@@ -2219,6 +3502,16 @@ export class KeyManager extends DurableObject<Env> {
       // Keep everything else
       return true;
     });
+
+    // Only write the field once there is something to retain, so older state shapes stay intact
+    if (retired.length > 0 || state.retiredPublicKeys !== undefined) {
+      state.retiredPublicKeys = retired;
+    }
+  }
+
+  /** Copy only the public members of an EC JWK (never d or other private parameters). */
+  #publicOnlyECJWK(jwk: JWK, kid: string): JWK {
+    return { kid, kty: jwk.kty, crv: jwk.crv, x: jwk.x, y: jwk.y, alg: jwk.alg, use: 'sig' };
   }
 
   /**
@@ -2450,6 +3743,7 @@ export class KeyManager extends DurableObject<Env> {
             ? secretPath.slice(0, -'/rotate'.length)
             : secretPath;
           const secretRef = decodeURIComponent(secretRefPath);
+          validatePublicSecretRef(secretRef);
 
           if (request.method === 'GET' && !isSecretRotation) {
             const secret = await this.#getOrCreateSecret(secretRef);
@@ -2468,7 +3762,9 @@ export class KeyManager extends DurableObject<Env> {
 
         const internalSecretMatch = path.match(/^\/internal\/secrets\/([^/]+)$/);
         if (internalSecretMatch && request.method === 'GET') {
-          const secret = await this.#getOrCreateSecret(decodeURIComponent(internalSecretMatch[1]));
+          const secretRef = decodeURIComponent(internalSecretMatch[1]);
+          validatePublicSecretRef(secretRef);
+          const secret = await this.#getOrCreateSecret(secretRef);
           return new Response(JSON.stringify(secret), {
             headers: { 'Content-Type': 'application/json' },
           });
@@ -2476,7 +3772,9 @@ export class KeyManager extends DurableObject<Env> {
 
         const internalSecretRotateMatch = path.match(/^\/internal\/secrets\/([^/]+)\/rotate$/);
         if (internalSecretRotateMatch && request.method === 'POST') {
-          const secret = await this.#rotateSecret(decodeURIComponent(internalSecretRotateMatch[1]));
+          const secretRef = decodeURIComponent(internalSecretRotateMatch[1]);
+          validatePublicSecretRef(secretRef);
+          const secret = await this.#rotateSecret(secretRef);
           return new Response(JSON.stringify(secret), {
             headers: { 'Content-Type': 'application/json' },
           });

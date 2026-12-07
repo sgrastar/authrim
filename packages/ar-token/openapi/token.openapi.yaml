@@ -1,7 +1,7 @@
 openapi: 3.2.0
 info:
   title: Authrim Token API
-  version: 0.5.0
+  version: 0.5.1
   summary: OAuth/OIDC token endpoint.
   description: >
     Initial OpenAPI contract for `@authrim/ar-token`.
@@ -50,6 +50,9 @@ paths:
         - OAuth
       summary: Exchange an OAuth grant for tokens.
       description: >
+        Token exchange has its own tenant/IP rate-limit budget; authorization and Direct Auth
+        traffic do not consume it. Configured limits and atomic fail-closed enforcement remain in
+        effect. A 429 response includes Retry-After and retry_after in seconds.
         Processes supported OAuth grants. Token exchange requests fail with `invalid_scope` when
         no requested scope remains after applying the subject token and client scope constraints.
         Native SSO scope requests must include `openid`, and client policy must permit it.
@@ -58,6 +61,10 @@ paths:
         Request account:lifecycle:read and call UserInfo for authrim_account_lifecycle,
         including registration_state and operational status; this object is not embedded in tokens.
         Guest scope restrictions and account availability checks also apply on refresh.
+        An authorization-code exchange resolves its requested resource/audience (or the client
+        default if omitted) and must match the target pinned in the authorization code. An explicit
+        target does not require a client default. Mismatched targets return invalid_target before
+        the code is spent, so a subsequent exchange for the original target remains possible.
         With tenant assurance enabled, grants that issue tokens for a user (authorization code,
         refresh token, device code, CIBA, token exchange, Native SSO and JWT bearer) follow the
         default FAL: FAL2 and above with fal2_requires_dpop refuse a request without a DPoP proof
@@ -79,6 +86,16 @@ paths:
         assurance enabled, the refreshed ID token carries the original auth_time, acr and amr
         (OIDC Core 12.2), and the refreshed access token the claims described above. Assurance settings
         that cannot be read return 503 temporarily_unavailable.
+        Direct Auth finish also enforces the service's assigned sign-in authentication-method
+        profile and the artifact's recorded, completed Flow interaction. Only the final Flow
+        artifact bound to its completing user and internal session can issue tokens; an unused
+        native proof or a proof belonging to another session cannot borrow that completion.
+        Active interactions cannot issue RP tokens. Omitting an interaction cannot
+        bypass the assigned profile; an expired interaction or one for another client or
+        authorization challenge is refused. A disallowed method returns 403 access_denied;
+        Flow assignment storage failures return 503 temporarily_unavailable. A Direct Auth code
+        must use the direct-auth-finish grant; sending it as a standard authorization_code
+        with the internal Direct Auth redirect URI returns 400 invalid_grant before consumption.
         Identity assurance (IAL): a client's minimum_ial applies whether or not assurance is on, and
         the scope-to-IAL map (assurance.scope_ial_requirements) while it is on. Every grant that
         issues tokens for a user checks the IAL the user's evidence supports now (read each time,

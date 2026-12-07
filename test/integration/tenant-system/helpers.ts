@@ -232,6 +232,7 @@ class TenantSystemD1Database {
       tenants: TenantRow[];
       users: UserRow[];
       clients: ClientRow[];
+      flowAssignments: Array<{ tenant_id: string; runtime_snapshot_json: string }>;
       invitations: InvitationRow[];
       domainMappings: DomainMappingRow[];
       vanityDomains: VanityDomainRow[];
@@ -266,6 +267,13 @@ class TenantSystemD1Database {
   }
 
   private async all<T>(query: string, params: unknown[]): Promise<T[]> {
+    if (
+      query.includes('FROM flow_assignments') &&
+      query.includes("a.target_type = 'tenant'") &&
+      query.includes("a.flow_kind = 'login'")
+    ) {
+      return this.data.flowAssignments.filter((row) => row.tenant_id === params[0]) as T[];
+    }
     if (this.databaseKind === 'pii' && query.includes('FROM users_pii WHERE email = ?')) {
       const email = String(params[0] ?? '');
       return this.data.users
@@ -610,6 +618,24 @@ export async function seedTenantDataset(
     })),
     users: tenantSystemExactEmailUsers.map((user) => ({ ...user, is_active: 1 as const })),
     clients: [tenantSystemOidcClients.first, tenantSystemOidcClients.second],
+    // Hosted authorization requires an explicitly assigned Login UI flow for each tenant.
+    flowAssignments: tenants.map(({ id }) => ({
+      tenant_id: id,
+      runtime_snapshot_json: JSON.stringify({
+        flow_kind: 'login',
+        ui: {
+          steps: [
+            {
+              component: 'authentication_method_selector',
+              config: {
+                authentication_profile_ref: 'default',
+                session_profile_ref: 'default',
+              },
+            },
+          ],
+        },
+      }),
+    })),
     invitations: [
       {
         id: 'invite-valid',

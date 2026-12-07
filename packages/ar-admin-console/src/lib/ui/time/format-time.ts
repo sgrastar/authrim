@@ -9,6 +9,10 @@ export type TimeStyle = 'date' | 'datetime' | 'time';
 
 export type TimeInput = Date | string | number;
 
+// The component isolates Latin-digit timestamps as LTR. Locale-inserted RTL marks
+// would otherwise reorder the date fragments inside that isolated text.
+const withoutDirectionMarks = (text: string): string => text.replace(/[\u061c\u200e\u200f]/g, '');
+
 const CALENDAR_DATE = /^\d{4}-\d{2}(-\d{2})?$/;
 
 export function isCalendarDate(value: TimeInput): value is string {
@@ -55,7 +59,7 @@ export function formatTime(
 			month: '2-digit',
 			...(day ? { day: '2-digit' } : {})
 		}).format(date);
-		return { text, zone: '', iso: value };
+		return { text: withoutDirectionMarks(text), zone: '', iso: value };
 	}
 
 	const date = toDate(value);
@@ -65,7 +69,7 @@ export function formatTime(
 	const zone =
 		options.zone === 'utc'
 			? 'UTC'
-			: (new Intl.DateTimeFormat(options.locale, {
+			: (new Intl.DateTimeFormat(options.locale.startsWith('ar') ? 'en' : options.locale, {
 					numberingSystem: 'latn',
 					timeZone,
 					timeZoneName: 'short'
@@ -87,6 +91,6 @@ export function formatTime(
 				}
 			: {})
 	};
-	const body = new Intl.DateTimeFormat(options.locale, fields).format(date);
+	const body = withoutDirectionMarks(new Intl.DateTimeFormat(options.locale, fields).format(date));
 	return { text: style === 'date' ? body : `${body} ${zone}`, zone, iso: date.toISOString() };
 }

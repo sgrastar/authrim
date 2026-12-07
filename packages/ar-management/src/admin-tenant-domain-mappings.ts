@@ -16,11 +16,10 @@
  */
 
 import type { Context } from 'hono';
-import type { Env } from '@authrim/ar-lib-core';
+import type { AdminAuthContext, Env } from '@authrim/ar-lib-core';
 import {
   createErrorResponse,
   AR_ERROR_CODES,
-  createAuditLogFromContext,
   resolveOptionalCoreAdapterFromHono,
   getLogger,
   generateEmailDomainHashWithVersion,
@@ -31,8 +30,12 @@ import {
   verifyDomainDnsTxt,
   calculateVerificationExpiry,
   isVerificationExpired,
+  refuseMachineOnExcludedTenant,
+  machineTenantSqlCondition,
+  isAllScopeNonPlatformMachine,
 } from '@authrim/ar-lib-core';
 import { z } from './zod';
+import { recordAdminOperationAudit } from './admin-operation-audit';
 
 // =============================================================================
 // Constants
@@ -127,6 +130,66 @@ function getCoreAdapter(c: Context<{ Bindings: Env }>) {
   return adapter;
 }
 
+/**
+ * The submitted domain must be the one the mapping was created for: it is validated, normalised,
+ * and hashed with the row's own hash version, and the hash has to equal the stored one. Without
+ * this, a mapping could be verified (or have a challenge issued) for any domain the caller controls.
+ * Returns the normalised domain, or the error response to return.
+ */
+async function requireDomainOfMapping(
+  c: Context<{ Bindings: Env }>,
+  existing: TenantDomainMappingRow,
+  submitted: unknown
+): Promise<{ domain: string } | { response: Response }> {
+  const raw = typeof submitted === 'string' ? submitted : '';
+  const validation = validateDomain(raw);
+  if (!validation.valid) {
+    return {
+      response: await createErrorResponse(c, AR_ERROR_CODES.VALIDATION_INVALID_VALUE, {
+        variables: { field: 'domain', reason: validation.error! },
+      }),
+    };
+  }
+  const domain = raw.toLowerCase().trim();
+  const hashConfig = await getEmailDomainHashConfig(c.env);
+  const { hash } = await generateEmailDomainHashWithVersion(
+    `user@${domain}`,
+    hashConfig,
+    existing.hash_version
+  );
+  if (hash !== existing.domain_hash) {
+    return {
+      response: await createErrorResponse(c, AR_ERROR_CODES.VALIDATION_INVALID_VALUE, {
+        variables: { field: 'domain', reason: 'The domain does not match this mapping' },
+      }),
+    };
+  }
+  return { domain };
+}
+
+/**
+ * A mapping decides which tenant a sign-in domain belongs to, so it is judged by the tenant it
+ * belongs to, as stored: an all-tenants machine token of a non-platform principal does not read or
+ * change a mapping of a tenant the platform excludes from that scope. Null when it may go ahead
+ * (also when the mapping does not exist: the handler answers not found as it did).
+ */
+async function refuseOnStoredMappingTenant(
+  c: Context<{ Bindings: Env }>,
+  adapter: ReturnType<typeof getCoreAdapter>,
+  id: string
+): Promise<Response | null> {
+  // Only an all-tenants machine of a non-platform principal is limited: no extra read for others.
+  const caller = (c as unknown as { get(key: string): AdminAuthContext | undefined }).get(
+    'adminAuth'
+  );
+  if (!isAllScopeNonPlatformMachine(caller)) return null;
+  const row = await adapter.queryOne<{ tenant_id: string }>(
+    'SELECT tenant_id FROM tenant_domain_mappings WHERE id = ?',
+    [id]
+  );
+  return row ? refuseMachineOnExcludedTenant(c as never, row.tenant_id) : null;
+}
+
 // =============================================================================
 // Handlers
 // =============================================================================
@@ -154,6 +217,14 @@ export async function listTenantDomainMappingsHandler(c: Context<{ Bindings: Env
     if (verified !== undefined) {
       query += ` AND verified = ?`;
       params.push(verified === 'true' ? 1 : 0);
+    }
+
+    // A machine token of a non-platform principal does not see (or count) the mappings of a tenant
+    // the platform excludes from its all-tenants scope: the same condition for the total and the page.
+    const hide = await machineTenantSqlCondition(c as never, 'tenant_id');
+    if (hide) {
+      query += ` AND ${hide.sql}`;
+      params.push(...hide.params);
     }
 
     const countQuery = query.replace('SELECT *', 'SELECT COUNT(*) as count');
@@ -207,6 +278,11 @@ export async function createTenantDomainMappingHandler(c: Context<{ Bindings: En
       });
     }
 
+    {
+      const refused = await refuseMachineOnExcludedTenant(c as never, tenant_id);
+      if (refused) return refused;
+    }
+
     const adapter = getCoreAdapter(c);
 
     // Verify tenant exists
@@ -237,8 +313,11 @@ export async function createTenantDomainMappingHandler(c: Context<{ Bindings: En
       });
     }
 
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any, @typescript-eslint/no-unsafe-member-access
-    const createdBy = (c as any).get('adminAuth')?.adminId as string | undefined;
+    // The caller: the Admin user id, or the machine principal id.
+    const adminAuth = (c as unknown as { get(key: string): unknown }).get('adminAuth') as
+      | { actorId?: string; userId?: string }
+      | undefined;
+    const createdBy = adminAuth?.actorId ?? adminAuth?.userId;
     const nowTs = Math.floor(Date.now() / 1000);
     const id = crypto.randomUUID();
 
@@ -267,16 +346,15 @@ export async function createTenantDomainMappingHandler(c: Context<{ Bindings: En
       [id]
     );
 
-    await createAuditLogFromContext(
-      c,
-      'tenant_domain_mapping.created',
-      'tenant_domain_mapping',
-      id,
-      {
+    await recordAdminOperationAudit(c, {
+      action: 'tenant_domain_mapping.created',
+      resourceType: 'tenant_domain_mapping',
+      resourceId: id,
+      metadata: {
         tenant_id,
         priority,
-      }
-    );
+      },
+    });
 
     return c.json(formatMapping(created!), 201);
   } catch (error) {
@@ -293,6 +371,10 @@ export async function getTenantDomainMappingHandler(c: Context<{ Bindings: Env }
   const id = c.req.param('id')!;
 
   try {
+    {
+      const refused = await refuseOnStoredMappingTenant(c, getCoreAdapter(c), id);
+      if (refused) return refused;
+    }
     const adapter = getCoreAdapter(c);
     const row = await adapter.queryOne<TenantDomainMappingRow>(
       'SELECT * FROM tenant_domain_mappings WHERE id = ?',
@@ -321,6 +403,10 @@ export async function updateTenantDomainMappingHandler(c: Context<{ Bindings: En
   const id = c.req.param('id')!;
 
   try {
+    {
+      const refused = await refuseOnStoredMappingTenant(c, getCoreAdapter(c), id);
+      if (refused) return refused;
+    }
     const body = await c.req.json<unknown>();
     const parseResult = UpdateSchema.safeParse(body);
 
@@ -395,15 +481,14 @@ export async function updateTenantDomainMappingHandler(c: Context<{ Bindings: En
       [id]
     );
 
-    await createAuditLogFromContext(
-      c,
-      'tenant_domain_mapping.updated',
-      'tenant_domain_mapping',
-      id,
-      {
+    await recordAdminOperationAudit(c, {
+      action: 'tenant_domain_mapping.updated',
+      resourceType: 'tenant_domain_mapping',
+      resourceId: id,
+      metadata: {
         changes: updates,
-      }
-    );
+      },
+    });
 
     return c.json(formatMapping(updated!));
   } catch (error) {
@@ -421,6 +506,10 @@ export async function deleteTenantDomainMappingHandler(c: Context<{ Bindings: En
   const id = c.req.param('id')!;
 
   try {
+    {
+      const refused = await refuseOnStoredMappingTenant(c, getCoreAdapter(c), id);
+      if (refused) return refused;
+    }
     const adapter = getCoreAdapter(c);
 
     const existing = await adapter.queryOne<{ id: string }>(
@@ -436,13 +525,12 @@ export async function deleteTenantDomainMappingHandler(c: Context<{ Bindings: En
 
     await adapter.execute('DELETE FROM tenant_domain_mappings WHERE id = ?', [id]);
 
-    await createAuditLogFromContext(
-      c,
-      'tenant_domain_mapping.deleted',
-      'tenant_domain_mapping',
-      id,
-      {}
-    );
+    await recordAdminOperationAudit(c, {
+      action: 'tenant_domain_mapping.deleted',
+      resourceType: 'tenant_domain_mapping',
+      resourceId: id,
+      metadata: {},
+    });
 
     return c.json({ success: true });
   } catch (error) {
@@ -469,6 +557,10 @@ export async function initiateTenantDomainVerificationHandler(c: Context<{ Bindi
     }
 
     const adapter = getCoreAdapter(c);
+    {
+      const refused = await refuseOnStoredMappingTenant(c, adapter, body.id);
+      if (refused) return refused;
+    }
     const existing = await adapter.queryOne<TenantDomainMappingRow>(
       'SELECT * FROM tenant_domain_mappings WHERE id = ?',
       [body.id]
@@ -480,6 +572,10 @@ export async function initiateTenantDomainVerificationHandler(c: Context<{ Bindi
       });
     }
 
+    const checked = await requireDomainOfMapping(c, existing, body.domain);
+    if ('response' in checked) return checked.response;
+    const { domain } = checked;
+
     const token = await generateVerificationToken();
     const expiresAt = calculateVerificationExpiry();
     const nowTs = Math.floor(Date.now() / 1000);
@@ -489,7 +585,12 @@ export async function initiateTenantDomainVerificationHandler(c: Context<{ Bindi
       [token, expiresAt, nowTs, body.id]
     );
 
-    const domain = body.domain.toLowerCase().trim();
+    await recordAdminOperationAudit(c, {
+      action: 'tenant_domain_mapping.verification_initiated',
+      resourceType: 'tenant_domain_mapping',
+      resourceId: body.id,
+      metadata: { domain },
+    });
 
     return c.json({
       id: body.id,
@@ -521,6 +622,10 @@ export async function confirmTenantDomainVerificationHandler(c: Context<{ Bindin
     }
 
     const adapter = getCoreAdapter(c);
+    {
+      const refused = await refuseOnStoredMappingTenant(c, adapter, body.id);
+      if (refused) return refused;
+    }
     const existing = await adapter.queryOne<TenantDomainMappingRow>(
       'SELECT * FROM tenant_domain_mappings WHERE id = ?',
       [body.id]
@@ -547,7 +652,10 @@ export async function confirmTenantDomainVerificationHandler(c: Context<{ Bindin
       });
     }
 
-    const domain = body.domain.toLowerCase().trim();
+    // Before any DNS lookup or state change: the domain has to be the mapping's own.
+    const checked = await requireDomainOfMapping(c, existing, body.domain);
+    if ('response' in checked) return checked.response;
+    const { domain } = checked;
     const verified = await verifyDomainDnsTxt(domain, existing.verification_token);
 
     if (!verified) {
@@ -560,23 +668,31 @@ export async function confirmTenantDomainVerificationHandler(c: Context<{ Bindin
     }
 
     const nowTs = Math.floor(Date.now() / 1000);
-    await adapter.execute(
-      'UPDATE tenant_domain_mappings SET verified = 1, verification_token = NULL, verification_expires_at = NULL, updated_at = ? WHERE id = ?',
-      [nowTs, body.id]
+    // Only the challenge that was just checked: a re-initiated one (new token) is left alone.
+    const marked = await adapter.execute(
+      'UPDATE tenant_domain_mappings SET verified = 1, verification_token = NULL, verification_expires_at = NULL, updated_at = ? WHERE id = ? AND verification_token = ?',
+      [nowTs, body.id, existing.verification_token]
     );
+    if (marked.rowsAffected !== 1) {
+      return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_INVALID_VALUE, {
+        variables: {
+          field: 'id',
+          reason: 'Verification was re-initiated meanwhile. Confirm the new challenge.',
+        },
+      });
+    }
 
     const updated = await adapter.queryOne<TenantDomainMappingRow>(
       'SELECT * FROM tenant_domain_mappings WHERE id = ?',
       [body.id]
     );
 
-    await createAuditLogFromContext(
-      c,
-      'tenant_domain_mapping.verified',
-      'tenant_domain_mapping',
-      body.id,
-      { domain }
-    );
+    await recordAdminOperationAudit(c, {
+      action: 'tenant_domain_mapping.verified',
+      resourceType: 'tenant_domain_mapping',
+      resourceId: body.id,
+      metadata: { domain },
+    });
 
     return c.json(formatMapping(updated!));
   } catch (error) {

@@ -1,3 +1,4 @@
+import { withExplicitMappingGraphs } from '@authrim/ar-lib-field-mapping/test-support';
 /**
  * Conditions Validation Tests
  *
@@ -13,7 +14,7 @@
  * @see https://docs.oasis-open.org/security/saml/v2.0/saml-core-2.0-os.pdf
  */
 
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { buildPolicyConstrainedRegionShardConfig, type Env } from '@authrim/ar-lib-core';
 
 type SamlTestEnv = Partial<Env> & {
@@ -87,35 +88,38 @@ function createTestSAMLInboundMappingBinding() {
     classification: 'pii',
     targetType,
   });
-  return {
-    id: 'test-saml-inbound-activation',
-    tenantId: 'default',
-    fieldMappingSetId: 'test-saml-inbound',
-    fieldMappingVersionId: 'test-saml-inbound-v1',
-    catalog: {
-      identity: {
-        id: 'test-saml-inbound-catalog',
-        version: '1',
-        contentHash: 'test-saml-inbound-catalog',
-        compatibilityRange: '^0.3.0',
+  return withExplicitMappingGraphs(
+    {
+      id: 'test-saml-inbound-activation',
+      tenantId: 'default',
+      fieldMappingSetId: 'test-saml-inbound',
+      fieldMappingVersionId: 'test-saml-inbound-v1',
+      catalog: {
+        identity: {
+          id: 'test-saml-inbound-catalog',
+          version: '1',
+          contentHash: 'test-saml-inbound-catalog',
+          compatibilityRange: '^0.3.0',
+        },
+        entries: [
+          entry('field.saml.subject.nameId', 'saml.subject', 'nameId', 'source'),
+          entry('field.profile.email', 'authrim.profile', 'email', 'canonical'),
+        ],
       },
-      entries: [
-        entry('field.saml.subject.nameId', 'saml.subject', 'nameId', 'source'),
-        entry('field.profile.email', 'authrim.profile', 'email', 'canonical'),
+      edges: [
+        {
+          id: 'edge.nameId.email',
+          sourceRef: { side: 'source', namespace: 'saml.subject', path: 'nameId' },
+          targetRef: { side: 'destination', namespace: 'authrim.profile', path: 'email' },
+          edgeKind: 'direct',
+        },
       ],
+      transforms: [],
+      validationRules: [],
+      fieldMappingSet: { id: 'test-saml-inbound-v1', rules: [] },
     },
-    edges: [
-      {
-        id: 'edge.nameId.email',
-        sourceRef: { side: 'source', namespace: 'saml.subject', path: 'nameId' },
-        targetRef: { side: 'destination', namespace: 'authrim.profile', path: 'email' },
-        edgeKind: 'direct',
-      },
-    ],
-    transforms: [],
-    validationRules: [],
-    fieldMappingSet: { id: 'test-saml-inbound-v1', rules: [] },
-  };
+    true
+  );
 }
 vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@authrim/ar-lib-core')>();
@@ -278,6 +282,17 @@ describe('Conditions Validation - SAML 2.0 Core Section 2.5', () => {
   // Model the tenant/IdP-scoped SAMLRequestStore atomic assertion consume operation.
   let usedAssertions: Set<string>;
 
+  // Work the handler hands to waitUntil (the audit log). It logs through the real ar-lib-core
+  // logger, so each test waits for it: a log that lands after the file's last test reaches
+  // Vitest while the worker is closing and fails the run as an unhandled error.
+  const pendingWork: Promise<unknown>[] = [];
+
+  afterEach(async () => {
+    while (pendingWork.length > 0) {
+      await Promise.allSettled(pendingWork.splice(0));
+    }
+  });
+
   beforeEach(() => {
     vi.clearAllMocks();
     usedAssertions = new Set();
@@ -378,7 +393,7 @@ describe('Conditions Validation - SAML 2.0 Core Section 2.5', () => {
         put: vi.fn().mockResolvedValue(undefined),
       } as unknown as Env['NONCE_STORE'],
     };
-    mockEnv.DB_ADMIN = mockEnv.TDB_TEST_CORE as Env['DB_ADMIN'];
+    mockEnv.DB_ADMIN = mockEnv.TDB_TEST_CORE;
   });
 
   /**
@@ -403,7 +418,9 @@ describe('Conditions Validation - SAML 2.0 Core Section 2.5', () => {
         key === 'tenantId' ? (options.tenantId ?? 'tenant-a') : undefined
       ),
       executionCtx: {
-        waitUntil: vi.fn(), // Mock waitUntil for async operations
+        waitUntil: vi.fn((promise: Promise<unknown>) => {
+          pendingWork.push(promise);
+        }),
       },
     };
 

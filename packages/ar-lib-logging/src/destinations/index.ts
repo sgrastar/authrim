@@ -1,3 +1,9 @@
+import {
+  HTTP_SINK_AUTH_MODE_CONFIG_KEYS,
+  isHttpSinkAuthMode,
+  resolveHttpSinkAuthMode,
+} from '../delivery/http-sink-auth';
+
 export type DestinationKind =
   | 'object_storage'
   | 'http_sink'
@@ -149,6 +155,17 @@ export function validateDestinationProviderConfig(
     }
   }
 
+  if (provider === 'http') {
+    // An explicitly provided auth mode must be a known one; omitting it is allowed (delivery then
+    // defaults to none, or bearer when a credential exists). Unknown modes are rejected at save
+    // time because delivery fails closed on them.
+    // Only the effective (highest-priority provided) key is validated, matching delivery.
+    const resolved = resolveHttpSinkAuthMode(config, HTTP_SINK_AUTH_MODE_CONFIG_KEYS);
+    if (resolved && !isHttpSinkAuthMode(resolved.mode)) {
+      errors.push({ field: resolved.key, message: 'invalid_value' });
+    }
+  }
+
   return {
     valid: errors.length === 0,
     errors,
@@ -161,6 +178,17 @@ export function getDefaultDestinationCapabilities(
 ): DestinationCapability[] {
   return [...DESTINATION_PROVIDER_SCHEMAS[provider].defaultCapabilities];
 }
+
+/**
+ * Health states a destination is used in. A destination that has not been checked yet (`unknown`,
+ * the state it is created in) is used, as a `configured` one always was; one a check found
+ * degraded, failing or unreachable is not. The admin API assigns by the same list.
+ */
+export const SELECTABLE_DESTINATION_HEALTH_STATUSES: readonly DestinationHealthStatus[] = [
+  'unknown',
+  'configured',
+  'healthy',
+];
 
 export function isDestinationSelectableForTenant(input: {
   destination: LoggingDestination;
@@ -176,7 +204,7 @@ export function isDestinationSelectableForTenant(input: {
   if (destination.lifecycleStatus !== 'active') {
     return false;
   }
-  if (!['configured', 'healthy'].includes(destination.healthStatus)) {
+  if (!SELECTABLE_DESTINATION_HEALTH_STATUSES.includes(destination.healthStatus)) {
     return false;
   }
   if (

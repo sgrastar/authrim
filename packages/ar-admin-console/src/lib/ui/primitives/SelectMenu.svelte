@@ -16,7 +16,7 @@
 
 <script lang="ts">
 	import { onMount, tick, type Snippet } from 'svelte';
-	import { t } from '$lib/i18n/i18n.svelte';
+	import { t } from '#lib/i18n/i18n.svelte.js';
 	import { useBusy } from '../busy/busy';
 	import Icon from '../icons/Icon.svelte';
 	import TypeBadge from './TypeBadge.svelte';
@@ -542,7 +542,7 @@
 	}
 
 	/* Changed, not saved yet: the box takes the change colour. */
-	.is-changed .select-menu__button {
+	:global(:root[data-change-highlight='on']) .is-changed .select-menu__button {
 		border-color: var(--changed-edge);
 		background-image: linear-gradient(var(--changed-bg), var(--changed-bg));
 	}

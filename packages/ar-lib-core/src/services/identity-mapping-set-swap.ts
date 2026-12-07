@@ -108,6 +108,8 @@ export function executionContextsOf(
           partnerEntityId: reference.clientId,
         },
       ];
+    case 'upstream_provider':
+      return [{ tenantId, protocol: 'oidc', role: 'rp', providerId: reference.providerId }];
     case 'saml_provider':
       return [
         {
@@ -138,6 +140,9 @@ export function executionContextsOf(
       ];
     case 'scim':
       return [{ tenantId, protocol: 'scim', role: 'receiver' }];
+    case 'mapping_set':
+      // A Mapping Set that reads from a Source Profile is not a place a mapping runs from.
+      return [];
   }
 }
 
@@ -219,11 +224,12 @@ export async function findMappingVersionSwapViolation(
   const needs = swapRequirementsOf(references);
   if (needs.exactlyOneProfile) {
     const edges = await adapter.query<{ target_ref_json: string }>(
-      `SELECT e.target_ref_json
-         FROM mapping_rules r
-         JOIN mapping_rule_edges e ON e.tenant_id = r.tenant_id AND e.rule_id = r.id
-        WHERE r.tenant_id = ? AND r.field_mapping_version_id = ?`,
-      [ownerTenantId, versionId]
+      `SELECT r.target_ref_json FROM mapping_rules r
+        WHERE r.tenant_id = ? AND r.field_mapping_version_id = ? AND r.target_ref_json IS NOT NULL
+        UNION ALL SELECT e.target_ref_json FROM mapping_rules r
+        JOIN mapping_rule_edges e ON e.tenant_id=r.tenant_id AND e.rule_id=r.id
+        WHERE r.tenant_id=? AND r.field_mapping_version_id=?`,
+      [ownerTenantId, versionId, ownerTenantId, versionId]
     );
     const targetRefs = edges.map((edge) => parseObject(edge.target_ref_json));
     // The set the runtime counts: the profiles the edges name and the one the scope names.

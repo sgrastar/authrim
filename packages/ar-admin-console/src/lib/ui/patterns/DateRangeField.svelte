@@ -1,6 +1,6 @@
 <script lang="ts">
-	import { t } from '$lib/i18n/i18n.svelte';
-	import type { MessageKey } from '$lib/i18n/messages/ja';
+	import { t } from '#lib/i18n/i18n.svelte.js';
+	import type { MessageKey } from '#lib/i18n/messages/ja.js';
 	import { useBusy } from '../busy/busy';
 	import Select from '../primitives/Select.svelte';
 	import { useChangeMark } from '../save/save-scope';
@@ -169,8 +169,7 @@
 		outline: 2px solid color-mix(in srgb, var(--focus-ring) 35%, transparent);
 		outline-offset: 0;
 	}
-
-	input.is-changed {
+	:global(:root[data-change-highlight='on']) input.is-changed {
 		border-color: var(--changed-edge);
 		background: linear-gradient(var(--changed-bg), var(--changed-bg)), var(--bg-input);
 	}

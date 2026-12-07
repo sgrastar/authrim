@@ -51,6 +51,32 @@ export const SESSION_WRONG_TENANT = 'g1:enam:0:session_matrix_wrong_tenant';
 export const SESSION_STORE_FAILURE = 'g1:enam:0:session_matrix_store_failure';
 export const SESSION_LEGACY_PLAIN = 'legacy-plain-session-id';
 
+/** Explicit tenant LoginUI assignment required by every hosted-authorization matrix fixture. */
+export function seedLoginUiFlow(kit: SecurityMatrixEnvKit, tenantId = REQUEST_TENANT): void {
+  kit.coreAdapter.addBehavior({
+    match: (sql, params) =>
+      sql.includes('FROM flow_assignments') &&
+      sql.includes("a.target_type = 'tenant'") &&
+      sql.includes("a.flow_kind = 'login'") &&
+      params[0] === tenantId,
+    result: () => [
+      {
+        runtime_snapshot_json: JSON.stringify({
+          flow_kind: 'login',
+          ui: {
+            steps: [
+              {
+                component: 'authentication_method_selector',
+                config: { authentication_profile_ref: 'default', session_profile_ref: 'default' },
+              },
+            ],
+          },
+        }),
+      },
+    ],
+  });
+}
+
 export interface SeedClientOptions {
   clientId: string;
   tenantId?: string;
@@ -416,6 +442,14 @@ export function seedConsent(kit: SecurityMatrixEnvKit, options: SeedConsentOptio
           scope,
           granted_at: 1699000000,
           expires_at: expiresAt,
+          // The person's information release decision recorded with the scope consent: nothing
+          // about the person beyond the protocol claims is released in this matrix.
+          release_presented_json: '[]',
+          release_approved_json: '[]',
+          release_declined_json: '[]',
+          release_mode: 'once',
+          release_basis: 'user',
+          release_decided_at: 1699000000,
         },
       ];
     },

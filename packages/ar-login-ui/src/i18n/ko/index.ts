@@ -2,6 +2,22 @@ import { createTranslation } from '../create-translation';
 import completion from './completion';
 
 const ko = createTranslation({
+	consent_statement_agree: '{title}에 동의합니다',
+	consent_statement_read: '{title} 읽기',
+	consent_statement_newTab: '(새 탭에서 열림)',
+	consent_statement_open: '열기',
+	consent_statement_openLabel: '{title} 열기',
+	consent_statement_agreeButton: '동의합니다',
+	consent_statement_close: '닫기',
+	consent_statement_scrollHint: '끝까지 스크롤하면 동의할 수 있습니다.',
+	statement_pageVersion: '{date} 버전',
+	statement_pageCurrent: '현재 버전',
+	statement_pageOlder: '이전 버전입니다.',
+	statement_pageShowCurrent: '현재 버전 보기',
+	statement_pageVersions: '게시된 버전',
+	statement_pageExternal: '이 문서는 다른 사이트에 게시되어 있습니다.',
+	statement_pageNotFound: '이 동의서를 찾을 수 없습니다.',
+	statement_pageUnavailable: '동의서를 불러오지 못했습니다. 잠시 후 다시 시도하세요.',
 	account_guestLogoutWarning:
 		'로그아웃하면 이 게스트 계정으로 돌아올 수 없습니다. 계정과 데이터에 계속 접근하려면 먼저 등록하세요. 그래도 로그아웃하시겠습니까?',
 	account_guestTitle: '계정 등록',
@@ -13,7 +29,7 @@ const ko = createTranslation({
 	account_guestPasskey: 'Passkey로 등록',
 	account_guestCode: '인증 코드',
 	account_guestConfirm: '등록 완료',
-	account_guestPending: '등록을 처리하고 있습니다. 다시 시도하여 완료 여부를 확인할 수 있습니다.',
+	account_guestPending: '등록이 진행 중입니다. 완료되었는지 확인하려면 다시 시도하세요.',
 	account_guestRetry: '다시 시도',
 	account_guestError: '등록을 완료할 수 없습니다. 인증 코드를 확인하거나 다시 시도하세요.',
 	account_guestCollision:
@@ -27,7 +43,7 @@ const ko = createTranslation({
 	login_guestNoExpiry: '새 게스트 계정의 자동 삭제가 설정되지 않았습니다.',
 
 	...completion,
-	app_subtitle: '어디서나 가능한 아이덴티티 및 액세스',
+	app_subtitle: '당신의 계정을 안전하게.',
 	dialog_cancel: '취소',
 	dialog_close: '닫기',
 	language_switch: '언어 변경',
@@ -65,7 +81,7 @@ const ko = createTranslation({
 	account_loadFailed: '계정 데이터를 불러올 수 없습니다',
 	account_refresh: '새로고침',
 	account_reauth: '다시 인증',
-	account_reauthRequired: '최근 인증이 필요합니다. 다시 인증한 후 시도하세요.',
+	account_reauthRequired: '최근 로그인이 필요합니다. 본인 확인 후 다시 시도하세요.',
 	account_reauthTitle: '재인증',
 	account_reauthDescription: '보안에 민감한 작업을 계속하기 전에 본인임을 확인하세요.',
 	account_reauthWithPasskey: 'Passkey로 다시 인증',
@@ -155,6 +171,7 @@ const ko = createTranslation({
 	account_operationPasskeyCreated: 'Passkey 추가됨',
 	account_operationPasskeyUpdated: 'Passkey 이름 변경됨',
 	account_operationPasskeyDeleted: 'Passkey 삭제됨',
+	account_operationConsentWithdrawn: '서비스 동의 철회',
 	account_operationSessionRevoked: '세션 종료됨',
 	account_operationGuestCreated: '게스트 계정 생성됨',
 	account_operationGuestUpgradeFailed: '게스트 등록 실패',
@@ -173,7 +190,6 @@ const ko = createTranslation({
 	account_operationTotpBackupCodesRegenerated: '백업 코드 다시 생성됨',
 	account_operationTotpReauthenticated: '인증 앱으로 다시 인증함',
 	account_launcherTitle: '내 애플리케이션',
-	account_launcherDescription: '사용 가능한 애플리케이션을 검색하고 엽니다.',
 	account_launcherLoadFailed: '애플리케이션을 불러올 수 없습니다.',
 	account_launcherEmpty: '사용 가능한 애플리케이션이 없습니다.',
 	account_launcherSearch: '애플리케이션 검색',
@@ -192,6 +208,14 @@ const ko = createTranslation({
 	account_consentExpiresAt: '만료',
 	account_consentNoExpiry: '만료 없음',
 	account_consentPolicyVersions: '정책 버전',
+	account_consentInformationRelease: '제공하는 정보',
+	account_consentInformationRefused: '거부함',
+	account_consentInformationDeclined: '제공하지 않는 정보',
+	account_consentInformationNone: '없음',
+	account_consentInformationTrusted: '서비스가 요청하는 모든 정보(신뢰할 수 있는 서비스)',
+	account_consentInformationRequiredOnly: '필수 항목만(이 서비스는 확인하지 않음)',
+	account_consentInformationNotRecorded: '아직 결정되지 않음(다음 로그인 때 확인합니다)',
+	account_consentInformationSuperseded: '(변경됨: 다음 로그인 때 확인합니다)',
 	account_consentPrivacyPolicy: '개인정보 처리방침',
 	account_consentTerms: '약관',
 	account_consentVersion: '동의',
@@ -205,6 +229,17 @@ const ko = createTranslation({
 	account_consentSelectedOnce: '이번만',
 	account_consentSelectedAlways: '항상 허용',
 	account_consentSelectedNone: '허용 안 함',
+	account_consentWithdraw: '동의 철회',
+	account_consentWithdrawFor: '{name}에 대한 동의 철회',
+	account_consentWithdrawConfirmService:
+		'{name}에 대한 동의를 철회할까요? 다음에 이 서비스를 이용할 때 다시 동의를 요청하며, 서비스에서 로그아웃될 수 있습니다.',
+	account_consentWithdrawConfirmSamlSp:
+		'{name}에 대한 동의를 철회할까요? 다음 로그인 때 서비스가 다시 묻습니다.',
+	account_consentWithdrawConfirmStatement:
+		'{name}에 대한 동의를 철회할까요? 필수 항목이라면 다음 로그인 때 다시 동의하셔야 합니다.',
+	account_consentWithdrawn: '동의를 철회했습니다.',
+	account_consentWithdrawGone: '이 동의는 더 이상 유효하지 않습니다. 목록을 새로 고쳤습니다.',
+	account_consentWithdrawFailed: '동의를 철회하지 못했습니다. 다시 시도해 주세요.',
 	login_title: '다시 오신 것을 환영합니다',
 	login_subtitle: '계정에 로그인하세요',
 	login_signInWithPasskey: 'Passkey로 로그인',
@@ -223,6 +258,10 @@ const ko = createTranslation({
 	login_directoryPasswordLabel: '비밀번호',
 	login_directoryPasswordPlaceholder: '비밀번호',
 	login_createAccount: '계정이 없으신가요? 계정 만들기',
+	login_accountNotFound: '이 주소를 사용하는 계정이 없습니다',
+	login_accountNotFoundSignUp: '회원가입',
+	login_backToApp: '앱으로 돌아가기',
+	login_cancelFailed: '앱으로 돌아가지 못했습니다. 다시 시도해 주세요.',
 	login_errorEmailRequired: '이메일 주소가 필요합니다',
 	login_errorEmailInvalid: '올바른 이메일 주소를 입력하세요',
 	login_errorDirectoryUsernameRequired: '사용자 이름이 필요합니다',
@@ -236,7 +275,7 @@ const ko = createTranslation({
 	login_humanVerificationLoading: '보안 확인을 불러오는 중...',
 	login_humanVerificationLoadFailed:
 		'보안 확인을 불러올 수 없습니다. 페이지를 새로고침한 후 다시 시도하세요.',
-	login_humanVerificationUnavailable: '사람 확인을 현재 사용할 수 없습니다. 관리자에게 문의하세요.',
+	login_humanVerificationUnavailable: '보안 확인을 현재 사용할 수 없습니다. 관리자에게 문의하세요.',
 	login_noMethodsAvailable:
 		'이 조직에서 사용할 수 있는 인증 방법이 없습니다. 관리자에게 문의하세요.',
 	login_passkeyPreparing: 'Passkey 인증을 준비하고 있습니다.',
@@ -267,13 +306,13 @@ const ko = createTranslation({
 	discover_error_manualRequired:
 		'조직을 자동으로 확인할 수 없습니다. 코드 또는 식별자를 입력하세요.',
 	discover_error_invitationUnresolved: '초대를 확인할 수 없습니다.',
-	discover_error_resolveFailed: '조직을 확인할 수 없습니다',
+	discover_error_resolveFailed: '조직을 확인할 수 없습니다.',
 	header_signUp: '가입',
 	header_login: '로그인',
 	header_logout: '로그아웃',
 	logout_completeTitle: '로그아웃되었습니다',
-	logout_completeDescription: '세션이 안전하게 종료되었습니다.',
-	landing_metaDescription: 'Authrim - Cloudflare Workers로 구축한 최신 OpenID Connect 제공자.',
+	logout_completeDescription: '세션이 종료되었습니다.',
+	landing_metaDescription: 'Authrim은 Cloudflare Workers로 구축한 OpenID Connect 제공자입니다.',
 	landing_providerBadge: 'OpenID Connect 제공자',
 	register_title: '계정 만들기',
 	register_subtitle: 'Authrim 시작하기',
@@ -326,9 +365,40 @@ const ko = createTranslation({
 	login_extError_callbackFailed_message: '인증 중 오류가 발생했습니다. 다시 시도하세요.',
 	login_extError_reauthNotProven_title: '로그인을 확인하지 못했습니다',
 	login_extError_reauthNotProven_message:
-		'로그인 제공자가 다시 로그인했음을 확인하지 않았습니다. 다시 로그인하거나 다른 방법을 선택하세요.',
+		'로그인 제공자에서 새로 로그인한 사실이 확인되지 않았습니다. 다시 로그인하거나 다른 방법을 선택하세요.',
 	login_extError_default_title: '인증 오류',
-	login_extError_default_message: '외부 인증 중 오류가 발생했습니다.'
+	login_extError_default_message: '외부 인증 중 오류가 발생했습니다.',
+	lite_javascriptRequired:
+		'이 페이지는 브라우저에서 보안 확인을 실행합니다. JavaScript를 켠 다음 페이지를 새로 고치세요.',
+	lite_passkeyUnsupported:
+		'이 브라우저에서는 Passkey를 사용할 수 없습니다. 다른 로그인 방법을 선택하세요.',
+	lite_socialStarted:
+		'이 페이지에서 외부 계정 로그인을 시작했습니다. 다른 방법으로 로그인하려면 처음부터 다시 시작하세요.',
+	lite_passkeyFailed:
+		'Passkey 로그인을 완료하지 못했습니다. 다시 시도하거나 다른 로그인 방법을 선택하세요.',
+	lite_provisioningWait: '계정을 준비하고 있습니다. 잠시 기다린 후 계속을 선택하세요.',
+	lite_provisioningFailed: '계정을 준비하지 못했습니다. 처음부터 다시 시작하세요.',
+	lite_reauthSessionEnded: '이 페이지를 연 세션이 종료되었거나 변경되었습니다. 다시 로그인하세요.',
+	lite_reauthAnotherWay: '다른 방법 사용',
+	tenantDeleted_title: '이 로그인 페이지는 더 이상 사용할 수 없습니다',
+	tenantDeleted_description:
+		'이 페이지의 서비스가 삭제되었습니다. 여기에서는 더 이상 로그인할 수 없습니다.',
+	tenantDeleted_autoRemoved: '이 페이지용으로 저장된 Passkey를 삭제하도록 이 기기에 요청했습니다.',
+	tenantDeleted_chooseHint:
+		'이 페이지의 Passkey가 이 기기에 아직 저장되어 있다면, 선택하여 삭제를 요청할 수 있습니다.',
+	tenantDeleted_chooseButton: '저장된 Passkey 삭제',
+	tenantDeleted_chosenRemoved: '선택한 Passkey를 삭제하도록 이 기기에 요청했습니다.',
+	tenantDeleted_manualHint:
+		'보안 키나 이 브라우저에서 접근할 수 없는 앱에 저장된 Passkey는 해당 키 또는 앱의 설정에서 삭제해야 합니다.',
+	federation_picker_pageTitle: 'Choose your institution',
+	federation_picker_title: 'Choose your institution',
+	federation_picker_subtitle: 'Search for the institution you belong to and sign in through it.',
+	federation_picker_searchLabel: 'Institution name',
+	federation_picker_searchPlaceholder: 'Start typing the institution name',
+	federation_picker_noResults: 'No institution matches your search.',
+	federation_picker_loadError: 'The list of institutions could not be loaded. Try again later.',
+	federation_picker_more: 'Showing the first results. Narrow the search to find others.',
+	federation_picker_back: 'Back to sign in'
 });
 
 export default ko;

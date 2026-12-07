@@ -1,3 +1,8 @@
+import {
+  equivalentMappingSnapshotHashes,
+  restoreMappingSnapshotMetadata,
+} from '@authrim/ar-lib-core/services/mapping-snapshot-equivalence';
+import { storedVCGraphBinding } from '@authrim/ar-lib-core/test-support/mapping-graph';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Context } from 'hono';
 import type { Env, VPRequestState } from '../../../types';
@@ -6,6 +11,12 @@ import {
   getAttributes,
   initiateAttributeVerification,
 } from '../attribute-verify';
+
+// Shard configuration lives in KV; these tests use IDs of configured shards.
+vi.mock('../../../utils/configured-shard', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../../utils/configured-shard')>()),
+  isConfiguredShard: vi.fn(async () => true),
+}));
 
 const mocks = vi.hoisted(() => ({
   adminQueryOne: vi.fn(),
@@ -37,6 +48,8 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
     })),
     resolveRuntimeIdentityMappingBinding: mocks.resolveMapping,
     introspectTokenFromContext: mocks.introspectToken,
+    // The token's client (the real read needs a request cache).
+    introspectedTokenClient: async () => ({ subject_type: 'public' }),
     getActiveAccessTokenProtectedResourceContext: mocks.protectedContext,
     executeServerFlow: mocks.executeServerFlow,
     AttributeVerificationRepository: class {
@@ -280,6 +293,27 @@ describe('attribute verification initiation', () => {
     }
   });
 
+  it('acts for the account a pairwise app’s token is for, never the sub it was given', async () => {
+    mocks.introspectToken.mockResolvedValue({
+      ...validTokenResult({ sub: 'sub-the-app-was-given', authrim_subject_ref: 'sr1.a.b' }),
+      accountUserId: 'user-real',
+    });
+    const stub = createRequestStub();
+    mocks.getNewStore.mockResolvedValue({ stub, requestId: REQUEST_ID });
+
+    const response = await initiateAttributeVerification(
+      createContext({ json: { credential_profile_id: 'profile-1' } })
+    );
+
+    expect(response.status).toBe(200);
+    expect(mocks.introspectToken).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ allowSubjectReference: true })
+    );
+    const stored = (await stub.fetch.mock.calls[0]?.[0].clone().json()) as VPRequestState;
+    expect(stored.userId).toBe('user-real');
+  });
+
   it('requires an explicitly selected credential profile', async () => {
     const response = await initiateAttributeVerification(createContext());
     expect(response.status).toBe(400);
@@ -305,16 +339,29 @@ describe('attribute verification initiation', () => {
     }
   );
 
-  it.each([[null], [{ ...mappingBinding, mappingSnapshotHash: 'changed' }]])(
-    'rejects an unavailable or changed mapping snapshot %#',
-    async (mapping) => {
-      mocks.resolveMapping.mockResolvedValue(mapping);
-      const response = await initiateAttributeVerification(
-        createContext({ json: { credential_profile_id: 'profile-1' } })
-      );
-      expect(response.status).toBe(409);
-    }
-  );
+  it.each([
+    [null],
+    [{ ...mappingBinding, mappingSnapshotHash: 'changed' }],
+    [{ ...mappingBinding, mappingSnapshotPinTrusted: false }],
+  ])('rejects an unavailable or changed mapping snapshot %#', async (mapping) => {
+    mocks.resolveMapping.mockResolvedValue(mapping);
+    const response = await initiateAttributeVerification(
+      createContext({ json: { credential_profile_id: 'profile-1' } })
+    );
+    expect(response.status).toBe(409);
+  });
+
+  it('uses the same migration equivalence check when initiating verification', async () => {
+    mocks.resolveMapping.mockResolvedValue({
+      ...mappingBinding,
+      mappingSnapshotHash: 'migrated',
+      equivalentMappingSnapshotHashes: ['snapshot-1'],
+    });
+    const response = await initiateAttributeVerification(
+      createContext({ json: { credential_profile_id: 'profile-1' } })
+    );
+    expect(response.status).toBe(200);
+  });
 
   it('returns a server error without an authorization request when persistence fails', async () => {
     const stub = createRequestStub(async () => new Response(null, { status: 503 }));
@@ -404,6 +451,20 @@ describe('attribute verification response', () => {
     const stub = createRequestStub();
     mocks.getStoreById.mockReturnValue({ stub });
     mocks.sha256Base64url.mockResolvedValue('vp-fingerprint');
+  });
+
+  it('completes an in-flight VP request pinned before the graph storage migration', async () => {
+    mocks.resolveMapping.mockResolvedValue({
+      ...mappingBinding,
+      mappingSnapshotHash: 'migrated-snapshot',
+      equivalentMappingSnapshotHashes: ['snapshot-1'],
+    });
+    useRequestState(pendingRequest());
+    const response = await attributeVerifyResponse(
+      createContext({ json: { vp_token: 'vp', state: REQUEST_ID } })
+    );
+    expect(response.status).toBe(200);
+    expect(mocks.linkVerificationToUser).toHaveBeenCalled();
   });
 
   it('rejects an inactive token before reading presentation state', async () => {
@@ -590,19 +651,20 @@ describe('attribute verification response', () => {
     }
   );
 
-  it.each([[null], [{ ...mappingBinding, mappingSnapshotHash: 'changed' }]])(
-    'rejects a deleted or replaced mapping snapshot during verification %#',
-    async (mapping) => {
-      mocks.resolveMapping.mockResolvedValue(mapping);
-      const stub = useRequestState(pendingRequest());
-      const response = await attributeVerifyResponse(
-        createContext({ json: { vp_token: 'vp', state: REQUEST_ID } })
-      );
-      expect(response.status).toBe(500);
-      expect(mocks.linkVerificationToUser).not.toHaveBeenCalled();
-      expect(await paths(stub)).toContain('/release');
-    }
-  );
+  it.each([
+    [null],
+    [{ ...mappingBinding, mappingSnapshotHash: 'changed' }],
+    [{ ...mappingBinding, mappingSnapshotPinTrusted: false }],
+  ])('rejects a deleted or replaced mapping snapshot during verification %#', async (mapping) => {
+    mocks.resolveMapping.mockResolvedValue(mapping);
+    const stub = useRequestState(pendingRequest());
+    const response = await attributeVerifyResponse(
+      createContext({ json: { vp_token: 'vp', state: REQUEST_ID } })
+    );
+    expect(response.status).toBe(500);
+    expect(mocks.linkVerificationToUser).not.toHaveBeenCalled();
+    expect(await paths(stub)).toContain('/release');
+  });
 
   it('rejects a mapping execution failure without committing raw claims', async () => {
     mocks.executeRuntimeMapping.mockReturnValue({ status: 'failed', values: [] });
@@ -726,6 +788,38 @@ describe('attribute verification response', () => {
     );
   });
 
+  it('evaluates an explicit graph loaded from stored rule/output rows before persisting attributes', async () => {
+    const binding = await storedVCGraphBinding('authrim.verified_attribute');
+    mocks.resolveMapping.mockResolvedValue(binding);
+    const runtime = await vi.importActual<typeof import('@authrim/ar-lib-field-mapping/runtime')>(
+      '@authrim/ar-lib-field-mapping/runtime'
+    );
+    mocks.executeRuntimeMapping.mockImplementation(runtime.executeRuntimeMapping);
+    mocks.verifyVPToken.mockResolvedValue({
+      ...validVerificationResult,
+      disclosedClaims: { age_over_18: true },
+    });
+    useRequestState(pendingRequest());
+    const response = await attributeVerifyResponse(
+      createContext({ json: { vp_token: 'vp', state: REQUEST_ID } })
+    );
+    expect(response.status).toBe(200);
+    expect(mocks.executeRuntimeMapping).toHaveBeenCalledWith(
+      expect.objectContaining({ graphRules: binding.graphRules })
+    );
+    expect(mocks.linkVerificationToUser).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.anything(),
+      expect.anything(),
+      expect.anything(),
+      'user-1',
+      expect.objectContaining({
+        attributes: [{ name: 'age_over_18', value: 'true', originalClaim: 'age_over_18' }],
+      })
+    );
+    mocks.executeRuntimeMapping.mockReset();
+  });
+
   it('persists only mapped attributes and commits the state transition', async () => {
     const stub = createRequestStub();
     mocks.getStoreById.mockReturnValue({ stub });
@@ -797,6 +891,81 @@ describe('verified attribute reads', () => {
     expect(mocks.invalidateStaleForUser).not.toHaveBeenCalled();
   });
 
+  it('retains evidence pinned before the graph storage migration while rejecting policy changes', async () => {
+    mocks.resolveMapping.mockResolvedValue({
+      ...mappingBinding,
+      mappingSnapshotHash: 'migrated-snapshot',
+      equivalentMappingSnapshotHashes: ['snapshot-1'],
+    });
+    mocks.findVerificationsByUser.mockResolvedValue({
+      items: [
+        {
+          id: 'migrated-evidence',
+          invalidated_at: null,
+          credential_profile_id: 'profile-1',
+          mapping_version_id: 'mapping-version-1',
+          mapping_snapshot_hash: 'snapshot-1',
+        },
+        {
+          id: 'different-policy',
+          invalidated_at: null,
+          credential_profile_id: 'profile-1',
+          mapping_version_id: 'mapping-version-1',
+          mapping_snapshot_hash: 'unrelated',
+        },
+      ],
+    });
+    mocks.getUserVerifiedAttributes.mockResolvedValue([{ name: 'age_over_18', value: 'true' }]);
+    const response = await getAttributes(createContext());
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      attributes: [{ name: 'age_over_18', value: 'true' }],
+    });
+    expect(mocks.invalidateVerification).toHaveBeenCalledExactlyOnceWith(
+      'tenant-1',
+      'different-policy',
+      'mapping_policy_changed'
+    );
+  });
+
+  it.each(['migrated', 'attacker-selected'])(
+    'rejects restored evidence pins even on direct hash equality: %s',
+    async (snapshotHash) => {
+      const metadata = restoreMappingSnapshotMetadata(
+        JSON.stringify({
+          dependencyGraphId: 'graph_023_forged',
+          graphMigration023: {
+            previousSnapshotHash: 'attacker-selected',
+            snapshotHash: 'migrated',
+          },
+        })
+      );
+      mocks.resolveMapping.mockResolvedValue({
+        ...mappingBinding,
+        mappingSnapshotHash: snapshotHash,
+        mappingSnapshotPinTrusted: false,
+        equivalentMappingSnapshotHashes: equivalentMappingSnapshotHashes(metadata, snapshotHash),
+      });
+      mocks.findVerificationsByUser.mockResolvedValue({
+        items: [
+          {
+            id: 'forged-evidence',
+            invalidated_at: null,
+            credential_profile_id: 'profile-1',
+            mapping_version_id: 'mapping-version-1',
+            mapping_snapshot_hash: 'attacker-selected',
+          },
+        ],
+      });
+      await getAttributes(createContext());
+      expect(mocks.invalidateVerification).toHaveBeenCalledExactlyOnceWith(
+        'tenant-1',
+        'forged-evidence',
+        'mapping_policy_changed'
+      );
+    }
+  );
+
   it('invalidates stale, untrusted, and mapping-changed evidence before returning attributes', async () => {
     mocks.findVerificationsByUser.mockResolvedValue({
       items: [
@@ -838,6 +1007,33 @@ describe('verified attribute reads', () => {
     );
     expect(mocks.invalidateVerification).toHaveBeenCalledTimes(1);
   });
+
+  it.each([[0], [1]])(
+    'names the user by the sub a pairwise app’s token carries, never the internal id (%s attributes)',
+    async (count) => {
+      mocks.introspectToken.mockResolvedValue({
+        ...validTokenResult({ sub: 'sub-the-app-was-given', authrim_subject_ref: 'sr1.a.b' }),
+        accountUserId: 'user-real',
+      });
+      mocks.findVerificationsByUser.mockResolvedValue({ items: [] });
+      mocks.getUserVerifiedAttributes.mockResolvedValue(
+        count === 0 ? [] : [{ name: 'age_over_18', value: 'true', expiresAt: Date.now() + 60_000 }]
+      );
+
+      const response = await getAttributes(createContext());
+      const body = await response.text();
+
+      expect(response.status).toBe(200);
+      expect(JSON.parse(body)).toMatchObject({ user_id: 'sub-the-app-was-given' });
+      expect(body).not.toContain('user-real');
+      // Looked up by the account.
+      expect(mocks.invalidateStaleForUser).toHaveBeenCalledWith(
+        'tenant-1',
+        'user-real',
+        expect.any(Number)
+      );
+    }
+  );
 
   it('fails closed when evidence storage is unavailable', async () => {
     mocks.findVerificationsByUser.mockRejectedValue(new Error('database unavailable'));

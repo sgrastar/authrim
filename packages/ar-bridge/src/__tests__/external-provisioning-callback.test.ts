@@ -148,6 +148,7 @@ async function fixture(options: {
     {
       RP_TOKEN_ENCRYPTION_KEY: ENCRYPTION_KEY,
       ISSUER_URL: 'https://auth.example.com',
+      AUTH_RUNTIME_PORTS: { authorizationCodes: { store: async () => undefined } },
       EXTERNAL_IDP_ACCOUNT_PROVISIONER: {
         getExternalIdpAccountProvisioningStatus: getStatus,
       },
@@ -162,7 +163,7 @@ describe('external IdP durable provisioning status', () => {
     mocks.completeJit.mockResolvedValue({
       linkedIdentityId: 'external-link-a',
       roles_assigned: [],
-      orgs_joined: [],
+      groups_joined: [],
     });
     mocks.getProvider.mockResolvedValue({
       id: 'provider-a',

@@ -1,6 +1,6 @@
 // @ts-expect-error node:sqlite is available in the required runtime but this package omits Node types.
 import { DatabaseSync } from 'node:sqlite';
-import { readFileSync } from 'node:fs';
+import { readMigrationSource } from '../../../../test/helpers/migration-source.mjs';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
 import { generateVersion, type Env } from '@authrim/ar-lib-core';
@@ -50,8 +50,47 @@ function renderSqliteMigration(sql: string): string {
 export function freshDatabase(family: Family) {
   const database = new DatabaseSync(':memory:');
   const directory = `${root}migrations/${family}/d1`;
-  for (const file of [`001_0_5_0_${family}_baseline.sql`])
-    database.exec(renderSqliteMigration(readFileSync(`${directory}/${file}`, 'utf8')));
+  // The 0.5.0 baseline, and the later admin tables the backup registry requires.
+  for (const file of [
+    `001_0_5_0_${family}_baseline.sql`,
+    ...(family === 'admin'
+      ? [
+          '009_login_ui_themes.sql',
+          '012_admin_groups.sql',
+          '013_authentication_method_profiles.sql',
+          '014_session_profiles.sql',
+          '015_platform_profiles.sql',
+          '017_mapped_identifier_values.sql',
+          '018_drop_persistent_identifier_profiles.sql',
+          '019_mapped_identifier_values_account_binding.sql',
+          '020_identifier_source_values.sql',
+          '021_mapping_transform_step_target.sql',
+          '022_mapped_identifier_exceptions.sql',
+          '023_mapping_rule_graph.sql',
+          '026_platform_launchers.sql',
+          '029_drop_logging_key_registry.sql',
+        ]
+      : []),
+    ...(family === 'core'
+      ? [
+          '007_account_registration_pending.sql',
+          '009_consent_policies_removed.sql',
+          '011_saml_sp_release_consent.sql',
+          '014_shared_launcher_states.sql',
+          '015_end_user_groups.sql',
+          '016_invitation_group.sql',
+          '017_service_group_scim_membership_inputs.sql',
+          '018_remove_organizations.sql',
+          '019_dynamic_publication_unknown_groups.sql',
+          '020_relationship_userset_relation.sql',
+          '021_check_resource_registry.sql',
+        ]
+      : []),
+    ...(family === 'pii'
+      ? ['003_screen_responses.sql', '004_account_pii_erasure_markers.sql']
+      : []),
+  ])
+    database.exec(renderSqliteMigration(readMigrationSource(directory, file)));
   database.exec('PRAGMA foreign_keys = ON');
   return database;
 }
@@ -166,9 +205,6 @@ describe('tenant restore discard plan on the installed schema', () => {
       expect(core.indexOf('sessions')).toBeLessThan(core.indexOf('users_core'));
       const admin = tables('admin');
       expect(admin.indexOf('field_catalog_versions')).toBeLessThan(admin.indexOf('field_catalogs'));
-      expect(admin.indexOf('logging_key_versions')).toBeLessThan(
-        admin.indexOf('logging_key_registry')
-      );
     } finally {
       for (const database of Object.values(databases)) database.close();
     }
@@ -295,8 +331,8 @@ async function environment(
       ('consent-b','tenant-b','user-b','client','granted',1);
     INSERT INTO roles(id,tenant_id,name,permissions_json,created_at) VALUES
       ('role-parent','tenant-a','parent','[]',1),('role-b','tenant-b','b','[]',1);
-    INSERT INTO roles(id,tenant_id,name,permissions_json,parent_role_id,created_at) VALUES
-      ('role-child','tenant-a','child','[]','role-parent',1);
+    INSERT INTO roles(id,tenant_id,name,permissions_json,created_at) VALUES
+      ('role-child','tenant-a','child','[]',1);
     INSERT INTO audit_log(id,tenant_id,action,created_at) VALUES
       ('audit-a','tenant-a','restored.history',1),('audit-b','tenant-b','b.history',1);
   `);

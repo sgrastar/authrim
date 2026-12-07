@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { ja } from '$lib/i18n/messages/ja';
-import { ICON_PATHS } from '$lib/ui/icons/icons';
+import { ja } from '#lib/i18n/messages/ja.js';
+import { ICON_PATHS } from '#lib/ui/icons/icons.js';
 import {
 	allNavHrefs,
 	isStandalonePath,
@@ -40,7 +40,7 @@ describe('navigation model', () => {
 			'/admin/nope',
 			'/admin/users',
 			'/admin/users/nope',
-			'/admin/users/all/extra',
+			'/admin/users/agents/extra',
 			'/admin/tenants/list',
 			'/admin/plat-tenants/list',
 			'/admin/platform/plat-tenants/list',
@@ -49,6 +49,20 @@ describe('navigation model', () => {
 		]) {
 			expect(resolveNavPath(path), path).toBeNull();
 		}
+	});
+
+	it('shows a record\u2019s page as its item, for an item that has such pages', () => {
+		for (const path of [
+			'/admin/customization/branding/new',
+			'/admin/customization/branding/thm_1'
+		]) {
+			const location = resolveNavPath(path);
+			expect(location?.item?.id, path).toBe('branding');
+			expect(location?.area.id).toBe('customization');
+		}
+		// Not deeper, and not under an item without such pages.
+		expect(resolveNavPath('/admin/customization/branding/thm_1/extra')).toBeNull();
+		expect(resolveNavPath('/admin/customization/login-ui/x')).toBeNull();
 	});
 
 	it('maps merged categories to the category that contains them', () => {
@@ -64,7 +78,6 @@ describe('navigation model', () => {
 			expect(ICON_PATHS).toHaveProperty(area.icon);
 			for (const item of area.children) {
 				expect(ja, `${area.id}/${item.id}`).toHaveProperty([item.label]);
-				expect(ICON_PATHS, `${area.id}/${item.id}`).toHaveProperty(item.icon);
 			}
 		}
 		for (const kind of ['tenant', 'platform'] as const) {
@@ -74,18 +87,10 @@ describe('navigation model', () => {
 		}
 	});
 
-	it('keeps every legacy Admin UI route assigned to an item', () => {
-		const legacy = [...TENANT_AREAS, ...PLATFORM_AREAS].flatMap((area) => [
-			...area.legacyRoutes,
-			...area.children.flatMap((item) => item.legacyRoutes)
-		]);
-		const routes = legacy.filter((route) => route.startsWith('/admin'));
-		expect(routes.length).toBeGreaterThan(100);
-	});
-
 	it('keeps personal settings outside the navigation', () => {
 		expect(isStandalonePath('/admin/me')).toBe(true);
 		expect(isStandalonePath('/admin/me/')).toBe(true);
+		expect(isStandalonePath('/admin/me/keyring')).toBe(true);
 		expect(isStandalonePath('/admin/users')).toBe(false);
 		expect(resolveNavPath('/admin/me')).toBeNull();
 		expect(allNavHrefs()).not.toContain('/admin/me');

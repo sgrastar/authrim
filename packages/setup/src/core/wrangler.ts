@@ -28,6 +28,7 @@ import {
   type KVNamespace,
 } from './naming.js';
 import { getSecretNamesForWorker } from './secrets.js';
+import { logArchiveColdRuntimeVars, type LogArchiveColdLock } from './log-archive-cold.js';
 import { classifyUiApiSite, type UiApiSiteClassification } from './site-classifier.js';
 import {
   getControlGeneratedDatabaseDataRoleFromBinding,
@@ -43,6 +44,7 @@ import { MANAGED_WORKER_DEPLOY_BUILD_COMMAND } from './managed-worker-deploy.js'
 
 export interface ResourceIds {
   logArchive?: LogArchiveLock;
+  logArchiveCold?: LogArchiveColdLock;
   d1: Record<string, { id: string; name: string }>;
   kv: Record<string, { id: string; name: string }>;
   queues?: Record<string, { id: string; name: string }>;
@@ -55,6 +57,7 @@ export interface ResourceIds {
 export function buildResourceIdsFromLock(lock: AuthrimLock, config?: AuthrimConfig): ResourceIds {
   return {
     ...(lock.logArchive ? { logArchive: lock.logArchive } : {}),
+    ...(lock.logArchiveCold ? { logArchiveCold: lock.logArchiveCold } : {}),
     d1: Object.fromEntries(
       Object.entries(lock.d1 || {}).map(([key, value]) => [key, { id: value.id, name: value.name }])
     ),
@@ -139,6 +142,8 @@ export interface GenerateWranglerConfigOptions {
   includeAuthAccountProvisioner?: boolean;
   /** Initial-deploy escape hatch for the Bridge -> Management -> Bridge bootstrap cycle. */
   includeExternalIdpAccountProvisioner?: boolean;
+  /** Initial-deploy escape hatch for the VC -> Management -> VC bootstrap cycle. */
+  includeAdminCredentialEligibility?: boolean;
   /**
    * Generate for `wrangler dev` on a developer machine instead of a Cloudflare deployment.
    * The managed-deploy build guard, placement and cron triggers are dropped, and Service Bindings
@@ -149,6 +154,22 @@ export interface GenerateWranglerConfigOptions {
 }
 
 /** Local development runs UIs and the API on different localhost ports, which browsers treat as one site. */
+/** Bindings left out of `wrangler.bootstrap.toml` for a Worker deployed before its target exists. */
+export function bootstrapWranglerOptions(
+  component: 'ar-control' | 'ar-auth' | 'ar-bridge' | 'ar-vc'
+): GenerateWranglerConfigOptions {
+  switch (component) {
+    case 'ar-control':
+      return { includeControlSmokeBindings: false, includeControlCronTriggers: false };
+    case 'ar-auth':
+      return { includeAuthAccountProvisioner: false };
+    case 'ar-bridge':
+      return { includeExternalIdpAccountProvisioner: false };
+    case 'ar-vc':
+      return { includeAdminCredentialEligibility: false };
+  }
+}
+
 export interface GenerateEnvVarsOptions {
   allowLocalhostSameSite?: boolean;
 }
@@ -400,6 +421,7 @@ const COMPONENT_KV_BINDINGS: Record<WorkerComponent, KVNamespace[]> = {
   'ar-agent-access': ['SETTINGS', 'AUTHRIM_CONFIG', 'TENANT_RUNTIME_REGISTRY'],
   'ar-router': ['SETTINGS', 'AUTHRIM_CONFIG'],
   'ar-async': ['INITIAL_ACCESS_TOKENS', 'SETTINGS', 'AUTHRIM_CONFIG', 'TENANT_RUNTIME_REGISTRY'],
+  // The Check API reads the token's client from oauth_clients (D1, per request), not a KV cache.
   'ar-policy': ['SETTINGS', 'REBAC_CACHE', 'AUTHRIM_CONFIG', 'TENANT_RUNTIME_REGISTRY'],
   'ar-saml': ['SETTINGS', 'AUTHRIM_CONFIG', 'STATE_STORE', 'TENANT_RUNTIME_REGISTRY'],
   'ar-bridge': ['SETTINGS', 'AUTHRIM_CONFIG', 'TENANT_RUNTIME_REGISTRY'],
@@ -429,6 +451,11 @@ const COMPONENT_DO_BINDINGS: Record<WorkerComponent, string[]> = {
     'PAR_REQUEST_STORE',
     'FLOW_STATE_STORE',
     'DPOP_JTI_STORE',
+    // LITE_POLICY_STORE: a tenant in lite mode verifies the lite Login UI's proof of work and
+    // refuses the endpoints the lite UI does not use.
+    'LITE_POLICY_STORE',
+    // LITE_TXN_STORE: the lite Login UI's transactions, behind ar-auth's LiteTxnEntrypoint.
+    'LITE_TXN_STORE',
   ],
   // SESSION_CLIENT_STORE: the authorization code exchange records the client in the session,
   // so a later logout knows to notify it.
@@ -466,6 +493,9 @@ const COMPONENT_DO_BINDINGS: Record<WorkerComponent, string[]> = {
     'VERSION_MANAGER',
     'CHALLENGE_STORE',
     'DPOP_JTI_STORE',
+    // LITE_POLICY_STORE: the tenant's lite Login UI policy; the admin guard publishes it and
+    // the authentication methods answer reports it to the Login UI.
+    'LITE_POLICY_STORE',
   ],
   'ar-agent-access': ['KEY_MANAGER', 'RATE_LIMITER', 'DPOP_JTI_STORE'],
   'ar-router': [],
@@ -480,19 +510,36 @@ const COMPONENT_DO_BINDINGS: Record<WorkerComponent, string[]> = {
     'USER_CODE_RATE_LIMITER',
     'RATE_LIMITER',
   ],
-  'ar-policy': ['PERMISSION_CHANGE_HUB'],
+  // RATE_LIMITER: the Check API counts each client's requests atomically (fails closed if absent).
+  // KEY_MANAGER, DPOP_JTI_STORE, TOKEN_REVOCATION_STORE: the Check API's self contract verifies
+  // end-user access tokens as the other protected resources (UserInfo) do; revocation fails closed.
+  'ar-policy': [
+    'PERMISSION_CHANGE_HUB',
+    'RATE_LIMITER',
+    'KEY_MANAGER',
+    'DPOP_JTI_STORE',
+    'TOKEN_REVOCATION_STORE',
+  ],
+  // RATE_LIMITER: the Admin API write limit (the same counter ar-management uses) on the SAML
+  // admin routes, which ar-router sends here directly.
   'ar-saml': [
     'KEY_MANAGER',
+    'RATE_LIMITER',
     'SAML_REQUEST_STORE',
     'SAML_AGGREGATE_METADATA_STORE',
     'SESSION_STORE',
     'SESSION_REVOCATION_STORE',
     'CHALLENGE_STORE',
+    // LITE_POLICY_STORE: a tenant in lite mode starts SAML sign-in only from the lite UI.
+    'LITE_POLICY_STORE',
+    // LITE_TXN_STORE: such a start consumes the lite UI transaction's one-time start grant.
+    'LITE_TXN_STORE',
   ],
   // RATE_LIMITER: /api/external/* is rate limited. Without it the limiter falls back to a
   // STATE_STORE KV the Bridge Worker does not have, and every request would answer 503.
   // SESSION_CLIENT_STORE: an upstream back-channel logout tells the relying parties signed in
   // through the sessions it ends; their logout targets are read from this store.
+  // DPOP_JTI_STORE: an upstream logout token's jti is recorded once, so a replay is refused.
   'ar-bridge': [
     'KEY_MANAGER',
     'SESSION_STORE',
@@ -500,8 +547,14 @@ const COMPONENT_DO_BINDINGS: Record<WorkerComponent, string[]> = {
     'SESSION_CLIENT_STORE',
     'CHALLENGE_STORE',
     'RATE_LIMITER',
+    'DPOP_JTI_STORE',
+    // LITE_POLICY_STORE: a tenant in lite mode starts external sign-in only from the lite UI.
+    'LITE_POLICY_STORE',
+    // LITE_TXN_STORE: such a start consumes the lite UI transaction's one-time start grant.
+    'LITE_TXN_STORE',
   ],
-  'ar-vc': ['KEY_MANAGER', 'RATE_LIMITER', 'TOKEN_REVOCATION_STORE'],
+  // DPOP_JTI_STORE: the HAIP credential endpoint records DPoP proofs and OP access token ids once.
+  'ar-vc': ['KEY_MANAGER', 'RATE_LIMITER', 'TOKEN_REVOCATION_STORE', 'DPOP_JTI_STORE'],
 };
 
 const COMPONENT_LOCAL_DO_BINDINGS: Partial<
@@ -771,6 +824,12 @@ export function generateWranglerConfig(
   ) {
     const locked = resourceIds.logArchive;
     Object.assign(wranglerConfig.vars, logArchiveRuntimeVars(archive, locked));
+    // Only the management worker runs the cold writer/compactor, so only it learns the cold place.
+    if (resourceIds.logArchiveCold && component === 'ar-management')
+      Object.assign(
+        wranglerConfig.vars,
+        logArchiveColdRuntimeVars(archive, resourceIds.logArchiveCold, locked.accountId)
+      );
     if (archive.mode === 'pipeline' && component === 'ar-management') {
       if (!locked.stream?.id) throw new Error('log_archive_stream_binding_missing');
       wranglerConfig.pipelines = [{ binding: 'LOG_ARCHIVE_STREAM', stream: locked.stream.id }];
@@ -1067,6 +1126,17 @@ export function generateWranglerConfig(
       { binding: 'LOG_ARCHIVE', bucket_name: archive.bucketName },
     ];
   }
+  // The cold writer/compactor reads and writes manifests and Parquet through this binding. Only a
+  // proven cold lock (bucket matches the R2 ownership record) is allowed to produce it.
+  if (archive && component === 'ar-management' && resourceIds.logArchiveCold) {
+    const cold = resourceIds.logArchiveCold;
+    if (resourceIds.r2?.LOG_ARCHIVE_COLD?.name !== cold.bucketName)
+      throw new Error('log_archive_cold_bucket_binding_mismatch');
+    wranglerConfig.r2_buckets = [
+      ...(wranglerConfig.r2_buckets ?? []),
+      { binding: 'LOG_ARCHIVE_COLD', bucket_name: cold.bucketName },
+    ];
+  }
 
   // Queues (optional)
   if (config.features.queue?.enabled && resourceIds.queues) {
@@ -1184,6 +1254,18 @@ export function generateWranglerConfig(
       });
     }
     if (component === 'ar-management') {
+      // Bridge admin routes are served only to this named entrypoint, never on the bridge's public
+      // fetch, so the management step-up gate cannot be bypassed by calling the bridge directly.
+      wranglerConfig.services.push({
+        binding: 'EXTERNAL_IDP_ADMIN',
+        service: `${env}-ar-bridge`,
+        entrypoint: 'ExternalIdpAdminEntrypoint',
+        props: {
+          caller: 'ar-management',
+          environmentId: env,
+          audience: 'authrim-external-idp-admin-v1',
+        },
+      });
       wranglerConfig.services.push({
         binding: 'CONTROL',
         service: `${env}-ar-control`,
@@ -1194,13 +1276,31 @@ export function generateWranglerConfig(
         },
       });
     }
-    if (component === 'ar-management' && config.components.vc === true) {
+    // ar-auth uses it for the administrator sign-in by a HAIP presentation (D-L, S4).
+    if (
+      (component === 'ar-management' || component === 'ar-auth') &&
+      config.components.vc === true
+    ) {
       wranglerConfig.services.push({
         binding: 'VC_ISSUER',
         service: `${env}-ar-vc`,
         entrypoint: 'VCIssuerEntrypoint',
       });
     }
+  }
+
+  if (
+    component === 'ar-vc' &&
+    config.components.vc === true &&
+    options.includeAdminCredentialEligibility !== false
+  ) {
+    wranglerConfig.services ??= [];
+    wranglerConfig.services.push({
+      binding: 'ADMIN_CREDENTIAL_ELIGIBILITY',
+      service: `${env}-ar-management`,
+      entrypoint: 'AdminCredentialEligibilityEntrypoint',
+      props: { caller: 'ar-vc', environmentId: env },
+    });
   }
 
   if (component === 'ar-plugin-runner') {
@@ -1271,7 +1371,12 @@ export function generateWranglerConfig(
   // Service Bindings for ar-router (required for routing to other workers)
   if (component === 'ar-router') {
     // Core services (always required)
-    const services: Array<{ binding: string; service: string }> = [
+    const services: Array<{
+      binding: string;
+      service: string;
+      entrypoint?: string;
+      props?: Record<string, string>;
+    }> = [
       { binding: 'OP_DISCOVERY', service: `${env}-ar-discovery` },
       { binding: 'OP_AUTH', service: `${env}-ar-auth` },
       { binding: 'OP_TOKEN', service: `${env}-ar-token` },
@@ -1287,8 +1392,25 @@ export function generateWranglerConfig(
     services.push({ binding: 'OP_ASYNC', service: `${env}-ar-async` });
     services.push({ binding: 'OP_SAML', service: `${env}-ar-saml` });
     services.push({ binding: 'OP_VC', service: `${env}-ar-vc` });
+    if (multiTenantEnabled) {
+      // Which tenant a custom domain belongs to: the Router has no tenant database, so it asks
+      // ar-discovery (TenantHostEntrypoint checks these props).
+      services.push({
+        binding: 'TENANT_HOST',
+        service: `${env}-ar-discovery`,
+        entrypoint: 'TenantHostEntrypoint',
+        props: { caller: 'ar-router', audience: 'authrim-tenant-host-v1', environmentId: env },
+      });
+    }
     if (config.components.loginUi) {
       services.push({ binding: 'LOGIN_UI_WORKER', service: `${env}-ar-login-ui` });
+      // The Login UI's edge entrypoint: the Router passes its Origin and IP checks as RPC
+      // arguments (ar-router/src/login-ui-edge.ts).
+      services.push({
+        binding: 'LOGIN_UI_EDGE',
+        service: `${env}-ar-login-ui`,
+        entrypoint: 'LoginUiEdgeEntrypoint',
+      });
     }
     if (config.components.adminUi) {
       services.push({ binding: 'ADMIN_UI_WORKER', service: `${env}-ar-admin-ui` });
@@ -1514,7 +1636,9 @@ export function generateEnvVars(
     component === 'ar-discovery' ||
     component === 'ar-management' ||
     component === 'ar-agent-access' ||
-    component === 'ar-saml'
+    component === 'ar-saml' ||
+    // The Check API verifies end-user access tokens against the issuer (single-tenant mode).
+    component === 'ar-policy'
   ) {
     vars['ISSUER_URL'] = issuerUrl;
   }
@@ -1564,6 +1688,11 @@ export function generateEnvVars(
 
       if (primaryTenantId) {
         vars['PRIMARY_TENANT_ID'] = primaryTenantId;
+      }
+
+      // Deployment default of the login entry mode (the discovery handler is in ar-management)
+      if (component === 'ar-management' && config.tenant.loginEntryMode) {
+        vars['LOGIN_ENTRY_MODE'] = config.tenant.loginEntryMode;
       }
 
       // Naked domain as issuer (use naked domain instead of tenant subdomain)
@@ -1625,6 +1754,11 @@ export function generateEnvVars(
       );
     }
     vars['ADMIN_COOKIE_SAME_SITE'] = 'Lax';
+  }
+
+  // ar-vc checks the console origin a wallet login may return the browser to (same-device flow).
+  if (component === 'ar-vc' && hasAdminUiOrigins) {
+    vars['ADMIN_UI_URL'] = adminUiUrl;
   }
 
   // ar-management also needs cookie configuration for admin sessions
@@ -1725,6 +1859,14 @@ export function generateEnvVars(
   }
   if (componentSecrets.includes('VC_PROFILE_CONTRACT_HMAC_SECRET')) {
     vars['VC_PROFILE_CONTRACT_HMAC_SECRET'] = ''; // Set via secret
+  }
+  // HAIP x5c: the issuing CA (credential issuer) and the fingerprints KeyManager pins chains to.
+  for (const name of [
+    'VC_ISSUING_CA_PRIVATE_KEY_PEM',
+    'VC_ISSUING_CA_CERTIFICATE',
+    'VC_X5C_ISSUING_CA_SHA256',
+  ] as const) {
+    if (componentSecrets.includes(name)) vars[name] = ''; // Set via secret
   }
 
   // ar-router: UI proxy configuration
@@ -1853,6 +1995,14 @@ function generateDOMigrations(): WranglerConfig['migrations'] {
     {
       tag: 'v13',
       new_sqlite_classes: ['UserCodeRateLimiter'],
+    },
+    {
+      tag: 'v14',
+      new_sqlite_classes: ['LitePolicyStore'],
+    },
+    {
+      tag: 'v15',
+      new_sqlite_classes: ['LiteTxnStore'],
     },
   ];
 }
@@ -2807,7 +2957,9 @@ export function generateUiWorkersWranglerConfig(options: UiWorkersWranglerOption
     `name = "${uiWorkerName}"`,
     `workers_dev = ${workersDev}`,
     `compatibility_date = "2024-01-01"`,
-    `compatibility_flags = ["nodejs_compat", "global_fetch_strictly_public"]`,
+    // rpc: the Login UI calls ar-auth's LiteTxnEntrypoint and serves LoginUiEdgeEntrypoint by
+    // RPC, which this compatibility date predates.
+    `compatibility_flags = ["nodejs_compat", "global_fetch_strictly_public", "rpc"]`,
     `main = ".svelte-kit/cloudflare/_worker.js"`,
     ``,
     `[assets]`,
@@ -2851,6 +3003,19 @@ export function generateUiWorkersWranglerConfig(options: UiWorkersWranglerOption
     }
   }
 
+  if (needsProxy && component === 'ar-login-ui') {
+    // The lite Login UI's transactions: ar-auth's LiteTxnEntrypoint, which checks these props.
+    // Only in the final, service-bound configuration (the lite UI runs behind the Router); the
+    // pass that creates the binding targets before the Router is deployed binds nothing.
+    lines.push(``, `[[services]]`);
+    lines.push(`binding = "LITE_TXN"`);
+    lines.push(`service = "${env}-ar-auth"`);
+    lines.push(`entrypoint = "LiteTxnEntrypoint"`);
+    lines.push(
+      `props = { caller = "ar-login-ui", environmentId = ${JSON.stringify(env)}, audience = "authrim-lite-txn-v1" }`
+    );
+  }
+
   return lines.join('\n') + '\n';
 }
 
@@ -2887,6 +3052,13 @@ export function parseGeneratedLogArchiveVars(
   if (result.AUTHRIM_LOG_ARCHIVE_LOCAL_STAGING_ONLY !== undefined)
     throw new Error('local_log_archive_cannot_be_deployed');
   return result;
+}
+
+/** True when the generated config carries the cold archive place (so the cold secret is needed). */
+export function parseGeneratedLogArchiveCold(content: string, environment: string): boolean {
+  return (
+    parseGeneratedLogArchiveVars(content, environment).AUTHRIM_LOG_ARCHIVE_COLD_BUCKET !== undefined
+  );
 }
 
 export function parseGeneratedLogArchiveMode(

@@ -27,12 +27,14 @@ export interface LoginEntrySettings {
   'login-entry.require_common_discovery_before_login': boolean;
   'login-entry.skip_discovery_if_only_one_tenant': boolean;
   'login-entry.redirect_tenant_discover_to_common_entry': boolean;
-  'login-entry.post_login_behavior': 'home' | 'account' | 'custom_url' | 'app_login';
+  'login-entry.post_login_behavior': 'home' | 'account' | 'custom_url' | 'app_login' | 'saml_login';
   'login-entry.post_login_redirect_url': string;
   'login-entry.app_login_client_id': string;
   'login-entry.app_login_redirect_uri': string;
   'login-entry.app_login_final_return_to': string;
   'login-entry.app_login_scope': string;
+  'login-entry.saml_login_sp_entity_id': string;
+  'login-entry.saml_login_relay_state': string;
 }
 
 /**
@@ -52,15 +54,19 @@ export const LOGIN_ENTRY_SETTINGS_META: Record<keyof LoginEntrySettings, Setting
     key: 'login-entry.mode',
     type: 'enum',
     default: 'discovery_optional',
+    envKey: 'LOGIN_ENTRY_MODE',
     label: 'Login Entry Mode',
-    description: 'Controls whether tenant discovery can be used before tenant login.',
+    description:
+      'Controls whether tenant discovery can be used before tenant login. tenant_only switches discovery off on every tenant host: each tenant host shows its own sign-in page directly.',
     enum: ['tenant_only', 'discovery_optional', 'discovery_required'],
     visibility: 'admin',
   },
   'login-entry.discovery_methods': {
     key: 'login-entry.discovery_methods',
     type: 'string',
-    default: '["email_exact","tenant_code","tenant_slug","wayf"]',
+    // The runtime's default (discovery.ts normalizeDiscoveryMethods reads it): the chooser (wayf)
+    // is opt-in, so the common entry lists no tenant names unless an administrator turns it on.
+    default: '["email_exact","tenant_code","tenant_slug"]',
     label: 'Discovery Methods',
     description:
       'JSON array of enabled discovery methods. Example: ["email_exact","tenant_code","tenant_slug","wayf"]',
@@ -104,6 +110,8 @@ export const LOGIN_ENTRY_SETTINGS_META: Record<keyof LoginEntrySettings, Setting
     key: 'login-entry.redirect_default_login_to_discovery',
     type: 'boolean',
     default: true,
+    envKey: 'LOGIN_ENTRY_REDIRECT_DEFAULT_LOGIN_TO_DISCOVERY',
+    envBoolean: 'strict',
     label: 'Redirect Default Login To Discovery',
     description:
       'Redirect the common-entry /login page to /discover while keeping tenant-specific /login unchanged.',
@@ -113,6 +121,8 @@ export const LOGIN_ENTRY_SETTINGS_META: Record<keyof LoginEntrySettings, Setting
     key: 'login-entry.require_common_discovery_before_login',
     type: 'boolean',
     default: true,
+    envKey: 'LOGIN_ENTRY_REQUIRE_COMMON_DISCOVERY_BEFORE_LOGIN',
+    envBoolean: 'strict',
     label: 'Require Common Discovery Before Login',
     description:
       'When enabled, direct tenant-host /login visits must pass through the shared /discover screen first. Challenge-based OIDC login remains unchanged.',
@@ -131,6 +141,8 @@ export const LOGIN_ENTRY_SETTINGS_META: Record<keyof LoginEntrySettings, Setting
     key: 'login-entry.redirect_tenant_discover_to_common_entry',
     type: 'boolean',
     default: true,
+    envKey: 'LOGIN_ENTRY_REDIRECT_TENANT_DISCOVER_TO_COMMON_ENTRY',
+    envBoolean: 'strict',
     label: 'Redirect Tenant Discover To Common Entry',
     description:
       'Redirect tenant-host /discover requests to the shared common-entry /discover page.',
@@ -143,7 +155,7 @@ export const LOGIN_ENTRY_SETTINGS_META: Record<keyof LoginEntrySettings, Setting
     label: 'Post Login Behavior',
     description:
       'Controls where users go after signing in directly from Login UI. OIDC and SAML initiated logins keep their protocol return destinations.',
-    enum: ['home', 'account', 'custom_url', 'app_login'],
+    enum: ['home', 'account', 'custom_url', 'app_login', 'saml_login'],
     visibility: 'admin',
   },
   'login-entry.post_login_redirect_url': {
@@ -189,6 +201,24 @@ export const LOGIN_ENTRY_SETTINGS_META: Record<keyof LoginEntrySettings, Setting
     description: 'OIDC scope used when Login UI starts the App Login client.',
     visibility: 'admin',
   },
+  'login-entry.saml_login_sp_entity_id': {
+    key: 'login-entry.saml_login_sp_entity_id',
+    type: 'string',
+    default: '',
+    label: 'SAML Login SP Entity ID',
+    description:
+      'SAML service provider signed in to (IdP-initiated SSO) after direct Login UI sign-in when post-login behavior is saml_login.',
+    visibility: 'admin',
+  },
+  'login-entry.saml_login_relay_state': {
+    key: 'login-entry.saml_login_relay_state',
+    type: 'string',
+    default: '',
+    label: 'SAML Login RelayState',
+    description:
+      'Optional RelayState (at most 80 bytes) sent to the SAML service provider, such as the page it opens after sign-in.',
+    visibility: 'admin',
+  },
 };
 
 /**
@@ -207,7 +237,7 @@ export const LOGIN_ENTRY_CATEGORY_META: CategoryMeta = {
 export const LOGIN_ENTRY_DEFAULTS: LoginEntrySettings = {
   'login-entry.override_enabled': false,
   'login-entry.mode': 'discovery_optional',
-  'login-entry.discovery_methods': '["email_exact","tenant_code","tenant_slug","wayf"]',
+  'login-entry.discovery_methods': '["email_exact","tenant_code","tenant_slug"]',
   'login-entry.email_resolution_policy': 'exact_email_only',
   'login-entry.selection_policy': 'select_if_multiple',
   'login-entry.allow_manual_tenant_entry': true,
@@ -222,4 +252,6 @@ export const LOGIN_ENTRY_DEFAULTS: LoginEntrySettings = {
   'login-entry.app_login_redirect_uri': '',
   'login-entry.app_login_final_return_to': '',
   'login-entry.app_login_scope': 'openid profile email',
+  'login-entry.saml_login_sp_entity_id': '',
+  'login-entry.saml_login_relay_state': '',
 };

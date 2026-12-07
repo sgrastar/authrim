@@ -62,12 +62,13 @@ export interface AdminAuditLogEntryWithDetailReference {
 export interface AdminAuditLogFilterOptions {
   tenant_id?: string;
   admin_user_id?: string;
-  action?: string;
+  /** One value, or several (any of them). */
+  action?: string | readonly string[];
   action_prefix?: string;
   resource_type?: string;
   resource_id?: string;
-  result?: AdminAuditLogResult;
-  severity?: AdminAuditLogSeverity;
+  result?: AdminAuditLogResult | readonly AdminAuditLogResult[];
+  severity?: AdminAuditLogSeverity | readonly AdminAuditLogSeverity[];
   ip_address?: string;
   from_timestamp?: number;
   to_timestamp?: number;
@@ -210,12 +211,14 @@ export class AdminAuditLogRepository extends BaseRepository<AdminAuditLogEntity>
    * Search audit logs with filters
    *
    * @param filters - Filter options
-   * @param options - Pagination options
+   * @param options - Pagination options. `includeTotal: false` skips the COUNT query and returns
+   *   total/totalPages 0 with hasNext false, for callers that page by cursor and never show a
+   *   total (counting an archive read means reading its whole window).
    * @returns Paginated audit log entries
    */
   async searchAuditLogs(
     filters: AdminAuditLogFilterOptions,
-    options?: PaginationOptions
+    options?: PaginationOptions & { includeTotal?: boolean }
   ): Promise<PaginationResult<AdminAuditLogEntry>> {
     const conditions: string[] = [];
     const params: unknown[] = [];
@@ -228,10 +231,15 @@ export class AdminAuditLogRepository extends BaseRepository<AdminAuditLogEntity>
       conditions.push('admin_user_id = ?');
       params.push(filters.admin_user_id);
     }
-    if (filters.action) {
-      conditions.push('action = ?');
-      params.push(filters.action);
-    }
+    const anyOf = (column: string, value: string | readonly string[] | undefined) => {
+      const values = typeof value === 'string' ? [value] : [...(value ?? [])];
+      if (values.length === 0 || (values.length === 1 && !values[0])) return;
+      conditions.push(
+        values.length === 1 ? `${column} = ?` : `${column} IN (${values.map(() => '?').join(', ')})`
+      );
+      params.push(...values);
+    };
+    anyOf('action', filters.action);
     if (filters.action_prefix) {
       conditions.push('action LIKE ?');
       params.push(`${filters.action_prefix}%`);
@@ -244,14 +252,8 @@ export class AdminAuditLogRepository extends BaseRepository<AdminAuditLogEntity>
       conditions.push('resource_id = ?');
       params.push(filters.resource_id);
     }
-    if (filters.result) {
-      conditions.push('result = ?');
-      params.push(filters.result);
-    }
-    if (filters.severity) {
-      conditions.push('severity = ?');
-      params.push(filters.severity);
-    }
+    anyOf('result', filters.result);
+    anyOf('severity', filters.severity);
     if (filters.ip_address) {
       conditions.push('ip_address = ?');
       params.push(filters.ip_address);
@@ -273,9 +275,13 @@ export class AdminAuditLogRepository extends BaseRepository<AdminAuditLogEntity>
     const offset = (page - 1) * limit;
 
     // Count query
-    const countSql = `SELECT COUNT(*) as count FROM admin_audit_log ${whereClause}`;
-    const countResult = await this.adapter.queryOne<{ count: number }>(countSql, params);
-    const total = countResult?.count ?? 0;
+    const includeTotal = options?.includeTotal !== false;
+    let total = 0;
+    if (includeTotal) {
+      const countSql = `SELECT COUNT(*) as count FROM admin_audit_log ${whereClause}`;
+      const countResult = await this.adapter.queryOne<{ count: number }>(countSql, params);
+      total = countResult?.count ?? 0;
+    }
 
     // Data query (always order by created_at DESC for audit logs)
     const qualifiedWhereClause = whereClause

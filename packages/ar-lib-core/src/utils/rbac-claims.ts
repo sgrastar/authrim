@@ -6,18 +6,18 @@
  *
  * Environment Variables:
  * - RBAC_ID_TOKEN_CLAIMS: Comma-separated list of claims to include in ID Token
- *   Default: "roles,user_type,org_id,plan,org_type"
- *   Available: roles,scoped_roles,user_type,org_id,org_name,plan,org_type,orgs,relationships_summary
+ *   Default: "roles,groups,permissions,user_type"
+ *   Available: roles,groups,permissions,scoped_roles,user_type,relationships_summary
  *
  * - RBAC_ACCESS_TOKEN_CLAIMS: Comma-separated list of claims to include in Access Token
- *   Default: "roles,org_id,org_type"
- *   Available: roles,scoped_roles,org_id,org_type,permissions,org_context
+ *   Default: "roles,groups"
+ *   Available: roles,groups,scoped_roles,permissions
  *
  * Usage:
  * ```typescript
  * import { getUserRBACClaims, getIDTokenRBACClaims, getAccessTokenRBACClaims } from '@authrim/ar-lib-core';
  *
- * // Roles and organisations are defined in the tenant metadata database and assigned in the
+ * // Roles and groups are defined in the tenant metadata database and assigned in the
  * // subject's account database (see services/tenant-rbac.ts).
  * const dbs = { metadata: tenantMetadataDb, account: accountCoreDb };
  * const claims = await getUserRBACClaims(dbs, subjectId, tenantId);
@@ -35,169 +35,47 @@
  * ```
  */
 
-import type { KVNamespace } from '@cloudflare/workers-types';
+import {
+  cachedRoleData,
+  requireTenantId,
+  buildRBACCacheKey,
+  buildCompositeRBACCacheKey,
+  type RBACClaimsOptions,
+} from './rbac-cache';
+export {
+  invalidateSubjectRBACCache,
+  bumpTenantRBACCacheVersion,
+  getTenantRBACCacheVersion,
+  getRBACCacheTTL,
+  getRBACCacheVersion,
+  type RBACClaimsOptions,
+} from './rbac-cache';
 import type { DatabaseSource } from '../db';
 import { ensureDatabaseAdapter } from '../db';
-import { createLogger } from './logger';
 import type {
   RBACTokenClaims,
   UserType,
-  PlanType,
-  OrganizationType,
   ScopeType,
-  TokenOrgInfo,
   TokenScopedRole,
+  TokenGroup,
   RelationshipsSummary,
   IDTokenClaimKey,
   AccessTokenClaimKey,
 } from '../types/rbac';
 import { DEFAULT_ID_TOKEN_CLAIMS, DEFAULT_ACCESS_TOKEN_CLAIMS } from '../types/rbac';
-import type { Env } from '../types/env';
 import {
-  resolveSubjectOrganizations,
   resolveSubjectRoles,
-  isSet,
+  resolveSubjectRolesAndGroups,
   roleAssignmentHolds,
+  roleScopeTargetError,
   rolePermissions,
-  type ResolvedSubjectOrganization,
   type ResolvedSubjectRole,
   type TenantRBACDatabases,
 } from '../services/tenant-rbac';
-
-const log = createLogger().module('RBAC_CLAIMS');
+import { rbacIdBatches, resolveSubjectGroups } from '../services/group-membership';
 
 function getRBACDatabaseAdapter(db: DatabaseSource) {
   return ensureDatabaseAdapter(db, 'rbac-claims');
-}
-
-function requireTenantId(tenantId: string | undefined, context: string): string {
-  const normalized = tenantId?.trim();
-  if (!normalized) {
-    throw new Error(`${context} requires tenantId`);
-  }
-  return normalized;
-}
-
-// =============================================================================
-// RBAC Cache Configuration
-// =============================================================================
-
-const DEFAULT_RBAC_CACHE_TTL = 600; // 10 minutes in seconds (default)
-// v2: roles named by the tenant metadata database, tenant-wide permissions from tenant-wide
-// assignments only. Entries computed before are not read (they expire on their own).
-const RBAC_CACHE_PREFIX = 'rbac:v2:';
-const DEFAULT_RBAC_CACHE_VERSION = 1; // Increment when CompositeRBACCache structure changes
-
-// In-memory cache for TTL value (avoid repeated KV reads)
-let cachedRBACCacheTTL: number | null = null;
-let cachedRBACCacheTTLAt = 0;
-const TTL_CACHE_DURATION_MS = 60000; // 1 minute
-
-// In-memory cache for version value (avoid repeated KV reads)
-let cachedRBACCacheVersion: number | null = null;
-let cachedRBACCacheVersionAt = 0;
-
-/**
- * Get RBAC cache TTL with dynamic configuration
- *
- * Priority: KV (rbac_cache_ttl) > Environment variable (RBAC_CACHE_TTL) > Default (600s)
- *
- * @param env - Environment bindings
- * @returns TTL in seconds
- */
-export async function getRBACCacheTTL(env: Env): Promise<number> {
-  const now = Date.now();
-
-  // Return cached value if within TTL
-  if (cachedRBACCacheTTL !== null && now - cachedRBACCacheTTLAt < TTL_CACHE_DURATION_MS) {
-    return cachedRBACCacheTTL;
-  }
-
-  // KV takes priority if available (dynamically changeable)
-  if (env.AUTHRIM_CONFIG) {
-    const kvValue = await env.AUTHRIM_CONFIG.get('rbac_cache_ttl');
-    if (kvValue) {
-      const parsed = parseInt(kvValue, 10);
-      if (!isNaN(parsed) && parsed > 0) {
-        cachedRBACCacheTTL = parsed;
-        cachedRBACCacheTTLAt = now;
-        return parsed;
-      }
-    }
-  }
-
-  // Fallback to environment variable
-  if (env.RBAC_CACHE_TTL) {
-    const parsed = parseInt(env.RBAC_CACHE_TTL, 10);
-    if (!isNaN(parsed) && parsed > 0) {
-      cachedRBACCacheTTL = parsed;
-      cachedRBACCacheTTLAt = now;
-      return parsed;
-    }
-  }
-
-  // Default value
-  cachedRBACCacheTTL = DEFAULT_RBAC_CACHE_TTL;
-  cachedRBACCacheTTLAt = now;
-  return DEFAULT_RBAC_CACHE_TTL;
-}
-
-/**
- * Get RBAC cache version with dynamic configuration
- *
- * Priority: KV (rbac_cache_version) > ENV (RBAC_CACHE_VERSION) > Default (1)
- *
- * Use case: When RBAC internal logic changes and cache needs invalidation,
- * increment the version in KV to force cache miss without deployment.
- *
- * @param env - Environment bindings
- * @returns Cache version number
- */
-export async function getRBACCacheVersion(env: Env): Promise<number> {
-  const now = Date.now();
-
-  // Return cached value if within TTL
-  if (cachedRBACCacheVersion !== null && now - cachedRBACCacheVersionAt < TTL_CACHE_DURATION_MS) {
-    return cachedRBACCacheVersion;
-  }
-
-  // KV takes priority if available (dynamically changeable)
-  if (env.AUTHRIM_CONFIG) {
-    const kvValue = await env.AUTHRIM_CONFIG.get('rbac_cache_version');
-    if (kvValue) {
-      const parsed = parseInt(kvValue, 10);
-      if (!isNaN(parsed) && parsed > 0) {
-        cachedRBACCacheVersion = parsed;
-        cachedRBACCacheVersionAt = now;
-        return parsed;
-      }
-    }
-  }
-
-  // Fallback to environment variable
-  if (env.RBAC_CACHE_VERSION) {
-    const parsed = parseInt(env.RBAC_CACHE_VERSION, 10);
-    if (!isNaN(parsed) && parsed > 0) {
-      cachedRBACCacheVersion = parsed;
-      cachedRBACCacheVersionAt = now;
-      return parsed;
-    }
-  }
-
-  // Default value
-  cachedRBACCacheVersion = DEFAULT_RBAC_CACHE_VERSION;
-  cachedRBACCacheVersionAt = now;
-  return DEFAULT_RBAC_CACHE_VERSION;
-}
-
-/**
- * Options for RBAC claims functions with caching support
- */
-export interface RBACClaimsOptions {
-  cache?: KVNamespace; // REBAC_CACHE KV namespace
-  claimsConfig?: string; // Comma-separated list of claims to include
-  env?: Env; // Environment bindings for dynamic TTL
-  tenantId: string; // Tenant ID for multi-tenant isolation
 }
 
 /**
@@ -209,160 +87,46 @@ export interface CompositeRBACCache {
   roles: string[];
   scoped_roles: TokenScopedRole[];
   permissions: string[];
-  organizations: TokenOrgInfo[];
+  groups: TokenGroup[];
   user_type: UserType;
-  plan: PlanType | null;
-  org_id: string | null;
-  org_name: string | null;
-  org_type: OrganizationType | null;
   relationships_summary: RelationshipsSummary;
   cached_at: number; // Unix timestamp
 }
 
-/**
- * Build cache key for RBAC claims (with multi-tenant support)
- */
-function buildRBACCacheKey(
-  subjectId: string,
-  tokenType: 'id' | 'access',
-  claimsConfig: string | undefined,
-  tenantId: string
-): string {
-  // Include claimsConfig hash to differentiate cache entries with different claim sets
-  const configHash = claimsConfig
-    ? Buffer.from(claimsConfig).toString('base64').slice(0, 8)
-    : 'default';
-  const tenant = requireTenantId(tenantId, 'buildRBACCacheKey');
-  return `${RBAC_CACHE_PREFIX}${tenant}:${tokenType}:${subjectId}:${configHash}`;
-}
-
-/**
- * Build cache key for Composite RBAC cache (all data in one entry)
- */
-function buildCompositeRBACCacheKey(subjectId: string, tenantId: string): string {
-  const tenant = requireTenantId(tenantId, 'buildCompositeRBACCacheKey');
-  return `${RBAC_CACHE_PREFIX}composite:${tenant}:${subjectId}`;
-}
-
-/**
- * Drops every cached RBAC entry of a subject (the composite entry and the per-token claim sets),
- * so a removed role or membership leaves tokens issued from now on rather than when the cache
- * expires. Per-token keys carry a hash of the claims configuration, so they are found by prefix.
- */
-export async function invalidateSubjectRBACCache(
-  cache: KVNamespace,
-  tenantId: string,
-  subjectId: string
-): Promise<void> {
-  const tenant = requireTenantId(tenantId, 'invalidateSubjectRBACCache');
-  const keys = [buildCompositeRBACCacheKey(subjectId, tenant)];
-  for (const tokenType of ['id', 'access'] as const) {
-    let cursor: string | undefined;
-    do {
-      const listed = await cache.list({
-        prefix: `${RBAC_CACHE_PREFIX}${tenant}:${tokenType}:${subjectId}:`,
-        cursor,
-      });
-      keys.push(...listed.keys.map((key) => key.name));
-      cursor = listed.list_complete ? undefined : listed.cursor;
-    } while (cursor);
-  }
-  await Promise.all(keys.map((key) => cache.delete(key)));
-}
-
-/**
- * Get or create composite RBAC cache for a user
- *
- * This function consolidates all RBAC data into a single KV entry,
- * reducing D1 queries from 7 to 1 on cache miss.
- *
- * Benefits:
- * - Single KV read for all RBAC data (cache hit)
- * - Single parallel D1 query batch on cache miss
- * - Multi-tenant isolation via tenantId in cache key
- *
- * @param dbs - The tenant's metadata and the subject's account database
- * @param subjectId - User ID
- * @param options - Options including cache KV, env for TTL, and tenantId
- * @returns Composite RBAC cache object
- */
 export async function getCompositeRBACCache(
   dbs: TenantRBACDatabases,
   subjectId: string,
   options: Partial<RBACClaimsOptions> = {}
 ): Promise<CompositeRBACCache> {
-  const { cache, env } = options;
   const tenantId = requireTenantId(options.tenantId, 'RBAC claims');
-
-  // Try cache first
-  if (cache) {
-    const cacheKey = buildCompositeRBACCacheKey(subjectId, tenantId);
-    try {
-      const cached = await cache.get(cacheKey);
-      if (cached) {
-        const parsed = JSON.parse(cached) as CompositeRBACCache;
-        // Get current version from KV/ENV
-        const currentVersion = env ? await getRBACCacheVersion(env) : DEFAULT_RBAC_CACHE_VERSION;
-        // Validate cache structure and version
-        if (
-          parsed.version === currentVersion &&
-          parsed.cached_at &&
-          typeof parsed.roles !== 'undefined'
-        ) {
-          return parsed;
-        }
-        // Version mismatch → treat as cache miss (will be refreshed)
-      }
-    } catch {
-      // PII Protection: Don't log full error object
-      log.warn('Composite RBAC cache read error');
-    }
-  }
-
-  // Cache miss - fetch all RBAC data in parallel
   const data = subjectRBACData(dbs, subjectId, tenantId);
-  const [subjectRoles, subjectOrganizations, userType, relationships] = await Promise.all([
-    data.roles(),
-    data.organizations(),
-    resolveUserType(dbs.account, subjectId, tenantId),
-    resolveRelationshipsSummary(dbs.account, subjectId, tenantId),
-  ]);
-  const orgInfo = organizationInfo(subjectOrganizations);
+  return cachedRoleData(
+    dbs,
+    tenantId,
+    subjectId,
+    buildCompositeRBACCacheKey(subjectId, tenantId),
+    { ...options, shouldCache: () => data.cacheable() },
+    async (version) => {
+      const [subjectRoles, subjectGroups, userType, relationships] = await Promise.all([
+        data.roles(),
+        data.groups(),
+        resolveUserType(dbs.account, subjectId, tenantId),
+        resolveRelationshipsSummary(dbs.account, subjectId, tenantId),
+      ]);
 
-  // Get current version for cache storage
-  const cacheVersion = env ? await getRBACCacheVersion(env) : DEFAULT_RBAC_CACHE_VERSION;
-
-  const compositeCache: CompositeRBACCache = {
-    version: cacheVersion,
-    roles: roleNames(subjectRoles),
-    scoped_roles: scopedRoles(subjectRoles),
-    permissions: grantedPermissions(subjectRoles, tenantId),
-    organizations: organizationList(subjectOrganizations),
-    user_type: userType,
-    plan: orgInfo?.plan ?? null,
-    org_id: orgInfo?.org_id ?? null,
-    org_name: primaryOrganization(subjectOrganizations)?.organization.name ?? null,
-    org_type: orgInfo?.org_type ?? null,
-    relationships_summary: relationships,
-    cached_at: Math.floor(Date.now() / 1000),
-  };
-
-  // Store in cache (fire-and-forget with dynamic TTL)
-  if (cache) {
-    const cacheKey = buildCompositeRBACCacheKey(subjectId, tenantId);
-    const storeCacheAsync = async () => {
-      try {
-        const ttl = env ? await getRBACCacheTTL(env) : DEFAULT_RBAC_CACHE_TTL;
-        await cache.put(cacheKey, JSON.stringify(compositeCache), { expirationTtl: ttl });
-      } catch {
-        // PII Protection: Don't log full error object
-        log.warn('Composite RBAC cache write error');
-      }
-    };
-    void storeCacheAsync();
-  }
-
-  return compositeCache;
+      return {
+        version,
+        roles: claimRoleNames(subjectRoles, tenantId),
+        scoped_roles: scopedRoles(subjectRoles, tenantId),
+        permissions: grantedPermissions(subjectRoles, tenantId),
+        // Unknown memberships: no group list at all (a partial one would read as complete).
+        groups: subjectGroups ?? [],
+        user_type: userType,
+        relationships_summary: relationships,
+        cached_at: Math.floor(Date.now() / 1000),
+      };
+    }
+  );
 }
 
 /**
@@ -389,32 +153,20 @@ export function extractIDTokenClaimsFromCache(
     claims.authrim_roles = compositeCache.roles;
   }
 
+  if (enabledClaims.includes('groups') && (compositeCache.groups?.length ?? 0) > 0) {
+    claims.authrim_groups = compositeCache.groups;
+  }
+
+  if (enabledClaims.includes('permissions') && compositeCache.permissions.length > 0) {
+    claims.authrim_permissions = compositeCache.permissions;
+  }
+
   if (enabledClaims.includes('scoped_roles') && compositeCache.scoped_roles.length > 0) {
     claims.authrim_scoped_roles = compositeCache.scoped_roles;
   }
 
   if (enabledClaims.includes('user_type')) {
     claims.authrim_user_type = compositeCache.user_type;
-  }
-
-  if (enabledClaims.includes('org_id') && compositeCache.org_id) {
-    claims.authrim_org_id = compositeCache.org_id;
-  }
-
-  if (enabledClaims.includes('org_name') && compositeCache.org_name) {
-    claims.authrim_org_name = compositeCache.org_name;
-  }
-
-  if (enabledClaims.includes('plan') && compositeCache.plan) {
-    claims.authrim_plan = compositeCache.plan;
-  }
-
-  if (enabledClaims.includes('org_type') && compositeCache.org_type) {
-    claims.authrim_org_type = compositeCache.org_type;
-  }
-
-  if (enabledClaims.includes('orgs') && compositeCache.organizations.length > 0) {
-    claims.authrim_orgs = compositeCache.organizations;
   }
 
   if (enabledClaims.includes('relationships_summary')) {
@@ -454,43 +206,35 @@ export function extractAccessTokenClaimsFromCache(
     claims.authrim_roles = compositeCache.roles;
   }
 
+  if (enabledClaims.includes('groups') && (compositeCache.groups?.length ?? 0) > 0) {
+    claims.authrim_groups = compositeCache.groups;
+  }
+
   if (enabledClaims.includes('scoped_roles') && compositeCache.scoped_roles.length > 0) {
     claims.authrim_scoped_roles = compositeCache.scoped_roles;
-  }
-
-  if (enabledClaims.includes('org_id') && compositeCache.org_id) {
-    claims.authrim_org_id = compositeCache.org_id;
-  }
-
-  if (enabledClaims.includes('org_type') && compositeCache.org_type) {
-    claims.authrim_org_type = compositeCache.org_type;
   }
 
   if (enabledClaims.includes('permissions') && compositeCache.permissions.length > 0) {
     claims.authrim_permissions = compositeCache.permissions;
   }
 
-  // org_context is not populated here - it requires request context (acting_as parameter)
-
   return claims;
 }
-/**
- * Resolved organization information
- */
-interface ResolvedOrgInfo {
-  org_id: string;
-  plan: PlanType;
-  org_type: OrganizationType;
-}
 
 /**
- * One subject's roles and active organisations, each read at most once per claim set.
+ * One subject's roles and groups, each read at most once per claim set.
  * Roles are read from the account database and named by the metadata database
  * (see services/tenant-rbac.ts); a claim set asks for several views of the same rows.
  */
 interface SubjectRBACData {
   roles(): Promise<ResolvedSubjectRole[]>;
-  organizations(): Promise<ResolvedSubjectOrganization[]>;
+  /** The group claims; null when the memberships are not known (the claim is left out). */
+  groups(): Promise<TokenGroup[] | null>;
+  /**
+   * Whether claims built from what was read may be cached: not while a membership is unknown or
+   * the roles are incomplete (resolveSubjectRolesAndGroups), whichever claims were asked for.
+   */
+  cacheable(): boolean;
 }
 
 function subjectRBACData(
@@ -498,14 +242,22 @@ function subjectRBACData(
   subjectId: string,
   tenantId: string
 ): SubjectRBACData {
-  let roles: Promise<ResolvedSubjectRole[]> | undefined;
-  let organizations: Promise<ResolvedSubjectOrganization[]> | undefined;
+  // Roles and groups are read once, together (one membership read).
+  let read: ReturnType<typeof resolveSubjectRolesAndGroups> | undefined;
+  let groups: Promise<TokenGroup[] | null> | undefined;
+  let cacheable = true;
+  const both = () =>
+    (read ??= resolveSubjectRolesAndGroups(dbs, tenantId, subjectId).then((result) => {
+      if (!result.rolesComplete || result.unknownGroupIds.length > 0) cacheable = false;
+      return result;
+    }));
   return {
-    roles: () => (roles ??= resolveSubjectRoles(dbs, tenantId, subjectId)),
-    organizations: () =>
-      (organizations ??= resolveSubjectOrganizations(dbs, tenantId, subjectId, {
-        activeOnly: true,
-      })),
+    roles: async () => (await both()).roles,
+    groups: () =>
+      (groups ??= both().then((result) =>
+        knownGroupClaims(dbs, tenantId, result.effectiveGroupIds, result.unknownGroupIds.length > 0)
+      )),
+    cacheable: () => cacheable,
   };
 }
 
@@ -513,17 +265,107 @@ function roleNames(roles: ResolvedSubjectRole[]): string[] {
   return [...new Set(roles.map(({ role }) => role.name))];
 }
 
-function scopedRoles(roles: ResolvedSubjectRole[]): TokenScopedRole[] {
-  return roles.map(({ role, assignment }) => ({
-    name: role.name,
-    scope: assignment.scope_type as ScopeType,
-    ...(assignment.scope_target && { scopeTarget: assignment.scope_target }),
-  }));
+/**
+ * The flat role claim holds only roles whose assignment holds across the tenant (global, or tenant
+ * in its own tenant), direct or through a group. A group- or resource-scoped assignment is only in
+ * authrim_scoped_roles with its target, so a reader of the flat claim never widens it.
+ */
+function claimRoleNames(roles: ResolvedSubjectRole[], tenantId: string): string[] {
+  return roleNames(
+    roles.filter(({ assignment }) =>
+      roleAssignmentHolds(
+        { scope: assignment.scope_type, scopeTarget: assignment.scope_target },
+        { tenantId }
+      )
+    )
+  );
+}
+
+/**
+ * The subject's effective groups (direct memberships and their ancestors, active only) as the
+ * authrim_groups claim (and SAML memberOf), ordered by key: the memberships that could be
+ * confirmed. While some are unknown (resolveSubjectGroups' `unknownGroupIds`) the known ones are
+ * still listed, so the list must not be read as "not a member" of the others; with none known
+ * and some unknown, it throws (an empty list would assert "no groups").
+ */
+export async function resolveSubjectGroupClaims(
+  dbs: TenantRBACDatabases,
+  tenantId: string,
+  subjectId: string
+): Promise<TokenGroup[]> {
+  const { effectiveGroupIds, uncertain } = await resolveSubjectGroups(
+    dbs,
+    tenantId,
+    subjectId,
+    Math.floor(Date.now() / 1000)
+  );
+  const groups = await knownGroupClaims(dbs, tenantId, effectiveGroupIds, uncertain);
+  if (groups === null) throw new Error('subject_groups_uncertain');
+  return groups;
+}
+
+/**
+ * The claims of the known groups; null (the claim is left out) when none is known while some
+ * are unknown, since an empty list would assert "no groups".
+ */
+async function knownGroupClaims(
+  dbs: TenantRBACDatabases,
+  tenantId: string,
+  effectiveGroupIds: Iterable<string>,
+  someUnknown: boolean
+): Promise<TokenGroup[] | null> {
+  const claims = await groupClaimsOf(dbs, tenantId, effectiveGroupIds);
+  return claims.length === 0 && someUnknown ? null : claims;
+}
+
+/** The claims of the groups `effectiveGroupIds`, ordered by key. */
+async function groupClaimsOf(
+  dbs: TenantRBACDatabases,
+  tenantId: string,
+  effectiveGroupIds: Iterable<string>
+): Promise<TokenGroup[]> {
+  const ids = [...effectiveGroupIds];
+  if (ids.length === 0) return [];
+  const db = getRBACDatabaseAdapter(dbs.metadata);
+  const groups: TokenGroup[] = [];
+  for (const batch of rbacIdBatches(ids)) {
+    const rows = await db.query<{
+      id: string;
+      group_key: string;
+      display_name: string;
+      kind: string;
+    }>(
+      `SELECT id, group_key, display_name, kind FROM "groups"
+        WHERE tenant_id = ? AND lifecycle_state = 'active'
+          AND id IN (${batch.map(() => '?').join(', ')})`,
+      [tenantId, ...batch]
+    );
+    for (const row of rows) {
+      groups.push({ id: row.id, key: row.group_key, name: row.display_name, kind: row.kind });
+    }
+  }
+  return groups.sort((left, right) => (left.key < right.key ? -1 : left.key > right.key ? 1 : 0));
+}
+
+function scopedRoles(roles: ResolvedSubjectRole[], tenantId: string): TokenScopedRole[] {
+  const claims = new Map<string, TokenScopedRole>();
+  for (const { role, assignment } of roles) {
+    // An assignment of a scope no reader knows (the removed `org`), or with a target that is not
+    // one of its scope, is not in the claim.
+    if (roleScopeTargetError(assignment.scope_type, assignment.scope_target, tenantId)) continue;
+    const claim = {
+      name: role.name,
+      scope: assignment.scope_type as ScopeType,
+      ...(assignment.scope_target && { scopeTarget: assignment.scope_target }),
+    };
+    claims.set(JSON.stringify(claim), claim);
+  }
+  return [...claims.values()];
 }
 
 /**
  * The tenant-wide permissions of the subject's roles: only from assignments that hold across the
- * tenant (global, or tenant in its own tenant). A role assigned in one organisation or on one
+ * tenant (global, or tenant in its own tenant). A role assigned in one group or on one
  * resource gives its permissions there only, so not in a tenant-wide claim (its role is still in
  * authrim_scoped_roles with its scope).
  */
@@ -542,39 +384,13 @@ function grantedPermissions(roles: ResolvedSubjectRole[], tenantId: string): str
   ].sort();
 }
 
-function primaryOrganization(
-  organizations: ResolvedSubjectOrganization[]
-): ResolvedSubjectOrganization | null {
-  return organizations.find(({ membership }) => isSet(membership.is_primary)) ?? null;
-}
-
-function organizationInfo(organizations: ResolvedSubjectOrganization[]): ResolvedOrgInfo | null {
-  const primary = primaryOrganization(organizations);
-  return primary
-    ? {
-        org_id: primary.organization.id,
-        plan: primary.organization.plan as PlanType,
-        org_type: primary.organization.org_type as OrganizationType,
-      }
-    : null;
-}
-
-function organizationList(organizations: ResolvedSubjectOrganization[]): TokenOrgInfo[] {
-  return organizations.map(({ organization, membership }) => ({
-    id: organization.id,
-    name: organization.name,
-    type: organization.org_type as OrganizationType,
-    is_primary: isSet(membership.is_primary),
-  }));
-}
-
 /**
  * Get user's effective roles from role_assignments
  *
  * Returns distinct role names that are:
  * 1. Assigned to the user
  * 2. Not expired
- * 3. Any scope (global, org, resource)
+ * 3. Any scope (global, tenant, group, resource)
  *
  * @param dbs - The tenant's metadata and the subject's account database
  * @param subjectId - User ID
@@ -586,24 +402,6 @@ export async function resolveEffectiveRoles(
   tenantId: string
 ): Promise<string[]> {
   return roleNames(await resolveSubjectRoles(dbs, tenantId, subjectId));
-}
-
-/**
- * Get user's primary organization information
- *
- * Returns the primary organization for the user based on
- * subject_org_membership.is_primary = 1.
- *
- * @param dbs - The tenant's metadata and the subject's account database
- * @param subjectId - User ID
- * @returns Organization info or null if no primary org
- */
-export async function resolveOrganizationInfo(
-  dbs: TenantRBACDatabases,
-  subjectId: string,
-  tenantId: string
-): Promise<ResolvedOrgInfo | null> {
-  return organizationInfo(await subjectRBACData(dbs, subjectId, tenantId).organizations());
 }
 
 /**
@@ -645,9 +443,6 @@ export async function resolveUserType(
  * // {
  * //   authrim_roles: ['end_user', 'billing_manager'],
  * //   authrim_user_type: 'end_user',
- * //   authrim_org_id: 'org_123',
- * //   authrim_plan: 'professional',
- * //   authrim_org_type: 'enterprise'
  * // }
  * ```
  */
@@ -658,13 +453,12 @@ export async function getUserRBACClaims(
 ): Promise<RBACTokenClaims> {
   const data = subjectRBACData(dbs, subjectId, tenantId);
   // Fetch all RBAC info in parallel
-  const [roles, organizations, userType] = await Promise.all([
+  const [roles, groups, userType] = await Promise.all([
     data.roles(),
-    data.organizations(),
+    data.groups(),
     resolveUserType(dbs.account, subjectId, tenantId),
   ]);
-  const names = roleNames(roles);
-  const orgInfo = organizationInfo(organizations);
+  const names = claimRoleNames(roles, tenantId);
 
   const claims: RBACTokenClaims = {};
 
@@ -673,15 +467,12 @@ export async function getUserRBACClaims(
     claims.authrim_roles = names;
   }
 
+  if (groups && groups.length > 0) {
+    claims.authrim_groups = groups;
+  }
+
   // Add user type
   claims.authrim_user_type = userType;
-
-  // Add organization info if user has a primary org
-  if (orgInfo) {
-    claims.authrim_org_id = orgInfo.org_id;
-    claims.authrim_plan = orgInfo.plan;
-    claims.authrim_org_type = orgInfo.org_type;
-  }
 
   return claims;
 }
@@ -691,12 +482,12 @@ export async function getUserRBACClaims(
  *
  * ID Token includes all RBAC claims:
  * - authrim_roles
+ * - authrim_groups
+ * - authrim_permissions
  * - authrim_user_type
- * - authrim_org_id
- * - authrim_plan
  *
  * When claimsConfig is provided, it controls which claims are included.
- * Available claims: roles,scoped_roles,user_type,org_id,org_name,plan,org_type,orgs,relationships_summary
+ * Available claims: roles,groups,permissions,scoped_roles,user_type,relationships_summary
  *
  * Caching: When cache (REBAC_CACHE KV) is provided, claims are cached for 5 minutes.
  *
@@ -716,47 +507,18 @@ export async function getIDTokenRBACClaims(
       ? { claimsConfig: claimsConfigOrOptions }
       : claimsConfigOrOptions || {};
 
-  const { cache, claimsConfig } = options;
+  const { claimsConfig } = options;
   const tenantId = requireTenantId(options.tenantId, 'RBAC claims');
-
-  // Try cache first
-  if (cache) {
-    const cacheKey = buildRBACCacheKey(subjectId, 'id', claimsConfig, tenantId);
-    try {
-      const cached = await cache.get(cacheKey);
-      if (cached) {
-        return JSON.parse(cached) as Partial<RBACTokenClaims>;
-      }
-    } catch {
-      // PII Protection: Don't log full error object
-      log.warn('RBAC cache read error (ID token)');
-    }
-  }
-
-  // Cache miss - fetch from D1
-  let claims: Partial<RBACTokenClaims>;
-  if (claimsConfig !== undefined) {
-    claims = await getIDTokenRBACClaimsConfigurable(dbs, subjectId, claimsConfig, tenantId);
-  } else {
-    claims = await getUserRBACClaims(dbs, subjectId, tenantId);
-  }
-
-  // Store in cache (fire-and-forget with dynamic TTL)
-  if (cache) {
-    const cacheKey = buildRBACCacheKey(subjectId, 'id', claimsConfig, tenantId);
-    const storeCacheAsync = async () => {
-      try {
-        const ttl = options.env ? await getRBACCacheTTL(options.env) : DEFAULT_RBAC_CACHE_TTL;
-        await cache.put(cacheKey, JSON.stringify(claims), { expirationTtl: ttl });
-      } catch {
-        // PII Protection: Don't log full error object
-        log.warn('RBAC cache write error (ID token)');
-      }
-    };
-    void storeCacheAsync();
-  }
-
-  return claims;
+  const data = subjectRBACData(dbs, subjectId, tenantId);
+  return cachedRoleData(
+    dbs,
+    tenantId,
+    subjectId,
+    buildRBACCacheKey(subjectId, 'id', claimsConfig, tenantId),
+    { ...options, shouldCache: () => data.cacheable() },
+    // One definition of the defaults: an unset config is the default claim list.
+    () => idTokenClaims(data, dbs, subjectId, claimsConfig, tenantId)
+  );
 }
 
 /**
@@ -764,10 +526,9 @@ export async function getIDTokenRBACClaims(
  *
  * Access Token includes:
  * - authrim_roles
- * - authrim_org_id
- * - authrim_org_type
+ * - authrim_groups
  *
- * Note: user_type and plan are omitted from access token
+ * Note: user_type is omitted from access token
  * as they are primarily for client-side display purposes.
  *
  * Caching: When cache (REBAC_CACHE KV) is provided, claims are cached for 5 minutes.
@@ -788,50 +549,24 @@ export async function getAccessTokenRBACClaims(
       ? { claimsConfig: claimsConfigOrOptions }
       : claimsConfigOrOptions || {};
 
-  const { cache, claimsConfig } = options;
+  const { claimsConfig } = options;
   const tenantId = requireTenantId(options.tenantId, 'RBAC claims');
-
-  // Try cache first
-  if (cache) {
-    const cacheKey = buildRBACCacheKey(subjectId, 'access', claimsConfig, tenantId);
-    try {
-      const cached = await cache.get(cacheKey);
-      if (cached) {
-        return JSON.parse(cached) as Partial<RBACTokenClaims>;
-      }
-    } catch {
-      // PII Protection: Don't log full error object
-      log.warn('RBAC cache read error (access token)');
-    }
-  }
-
-  // Cache miss - fetch from D1
-  const claims = await getAccessTokenRBACClaimsInternal(dbs, subjectId, claimsConfig, tenantId);
-
-  // Store in cache (fire-and-forget with dynamic TTL)
-  if (cache) {
-    const cacheKey = buildRBACCacheKey(subjectId, 'access', claimsConfig, tenantId);
-    const storeCacheAsync = async () => {
-      try {
-        const ttl = options.env ? await getRBACCacheTTL(options.env) : DEFAULT_RBAC_CACHE_TTL;
-        await cache.put(cacheKey, JSON.stringify(claims), { expirationTtl: ttl });
-      } catch {
-        // PII Protection: Don't log full error object
-        log.warn('RBAC cache write error (access token)');
-      }
-    };
-    void storeCacheAsync();
-  }
-
-  return claims;
+  const data = subjectRBACData(dbs, subjectId, tenantId);
+  return cachedRoleData(
+    dbs,
+    tenantId,
+    subjectId,
+    buildRBACCacheKey(subjectId, 'access', claimsConfig, tenantId),
+    { ...options, shouldCache: () => data.cacheable() },
+    () => getAccessTokenRBACClaimsInternal(data, claimsConfig, tenantId)
+  );
 }
 
 /**
  * Internal function to fetch access token RBAC claims from D1 (no caching)
  */
 async function getAccessTokenRBACClaimsInternal(
-  dbs: TenantRBACDatabases,
-  subjectId: string,
+  data: SubjectRBACData,
   claimsConfig: string | undefined,
   tenantId: string
 ): Promise<Partial<RBACTokenClaims>> {
@@ -844,19 +579,17 @@ async function getAccessTokenRBACClaimsInternal(
 
   // Determine what data to fetch based on enabled claims
   const needsRoles = enabledClaims.includes('roles');
+  const needsGroups = enabledClaims.includes('groups');
   const needsScopedRoles = enabledClaims.includes('scoped_roles');
-  const needsOrgInfo = enabledClaims.includes('org_id') || enabledClaims.includes('org_type');
   const needsPermissions = enabledClaims.includes('permissions');
 
   // Fetch required data in parallel
-  const data = subjectRBACData(dbs, subjectId, tenantId);
-  const [roles, organizations] = await Promise.all([
+  const [roles, groups] = await Promise.all([
     needsRoles || needsScopedRoles || needsPermissions ? data.roles() : Promise.resolve([]),
-    needsOrgInfo ? data.organizations() : Promise.resolve([]),
+    needsGroups ? data.groups() : Promise.resolve([]),
   ]);
-  const names = needsRoles ? roleNames(roles) : [];
-  const scoped = needsScopedRoles ? scopedRoles(roles) : [];
-  const orgInfo = needsOrgInfo ? organizationInfo(organizations) : null;
+  const names = needsRoles ? claimRoleNames(roles, tenantId) : [];
+  const scoped = needsScopedRoles ? scopedRoles(roles, tenantId) : [];
   const permissions = needsPermissions ? grantedPermissions(roles, tenantId) : [];
 
   // Add claims based on configuration
@@ -864,25 +597,17 @@ async function getAccessTokenRBACClaimsInternal(
     claims.authrim_roles = names;
   }
 
-  if (needsScopedRoles && scoped.length > 0) {
-    claims.authrim_scoped_roles = scoped;
+  if (needsGroups && groups && groups.length > 0) {
+    claims.authrim_groups = groups;
   }
 
-  if (orgInfo) {
-    if (enabledClaims.includes('org_id')) {
-      claims.authrim_org_id = orgInfo.org_id;
-    }
-    if (enabledClaims.includes('org_type')) {
-      claims.authrim_org_type = orgInfo.org_type;
-    }
+  if (needsScopedRoles && scoped.length > 0) {
+    claims.authrim_scoped_roles = scoped;
   }
 
   if (needsPermissions && permissions.length > 0) {
     claims.authrim_permissions = permissions;
   }
-
-  // org_context is not populated here - it requires request context (acting_as parameter)
-  // This will be handled at the token endpoint level
 
   return claims;
 }
@@ -903,22 +628,7 @@ export async function resolveScopedRoles(
   subjectId: string,
   tenantId: string
 ): Promise<TokenScopedRole[]> {
-  return scopedRoles(await resolveSubjectRoles(dbs, tenantId, subjectId));
-}
-
-/**
- * Get all organizations the user belongs to
- *
- * @param dbs - The tenant's metadata and the subject's account database
- * @param subjectId - User ID
- * @returns Array of organization info
- */
-export async function resolveAllOrganizations(
-  dbs: TenantRBACDatabases,
-  subjectId: string,
-  tenantId: string
-): Promise<TokenOrgInfo[]> {
-  return organizationList(await subjectRBACData(dbs, subjectId, tenantId).organizations());
+  return scopedRoles(await resolveSubjectRoles(dbs, tenantId, subjectId), tenantId);
 }
 
 /**
@@ -984,24 +694,6 @@ export async function resolvePermissions(
   return grantedPermissions(await resolveSubjectRoles(dbs, tenantId, subjectId), tenantId);
 }
 
-/**
- * Get primary organization name
- *
- * @param dbs - The tenant's metadata and the subject's account database
- * @param subjectId - User ID
- * @returns Organization name or null
- */
-export async function resolveOrganizationName(
-  dbs: TenantRBACDatabases,
-  subjectId: string,
-  tenantId: string
-): Promise<string | null> {
-  return (
-    primaryOrganization(await subjectRBACData(dbs, subjectId, tenantId).organizations())
-      ?.organization.name ?? null
-  );
-}
-
 // =============================================================================
 // Helper Functions
 // =============================================================================
@@ -1047,29 +739,38 @@ export async function getIDTokenRBACClaimsConfigurable(
   claimsConfig: string | undefined,
   tenantId: string
 ): Promise<Partial<RBACTokenClaims>> {
+  return idTokenClaims(
+    subjectRBACData(dbs, subjectId, tenantId),
+    dbs,
+    subjectId,
+    claimsConfig,
+    tenantId
+  );
+}
+
+async function idTokenClaims(
+  data: SubjectRBACData,
+  dbs: TenantRBACDatabases,
+  subjectId: string,
+  claimsConfig: string | undefined,
+  tenantId: string
+): Promise<Partial<RBACTokenClaims>> {
   const enabledClaims = parseClaimsConfig<IDTokenClaimKey>(claimsConfig, DEFAULT_ID_TOKEN_CLAIMS);
 
   const claims: Partial<RBACTokenClaims> = {};
 
   // Determine what data to fetch based on enabled claims
   const needsRoles = enabledClaims.includes('roles');
+  const needsGroups = enabledClaims.includes('groups');
+  const needsPermissions = enabledClaims.includes('permissions');
   const needsScopedRoles = enabledClaims.includes('scoped_roles');
   const needsUserType = enabledClaims.includes('user_type');
-  const needsOrgId = enabledClaims.includes('org_id');
-  const needsOrgName = enabledClaims.includes('org_name');
-  const needsPlan = enabledClaims.includes('plan');
-  const needsOrgType = enabledClaims.includes('org_type');
-  const needsOrgs = enabledClaims.includes('orgs');
   const needsRelationships = enabledClaims.includes('relationships_summary');
 
-  // Determine if we need basic org info
-  const needsBasicOrgInfo = needsOrgId || needsPlan || needsOrgType;
-
   // Fetch required data in parallel
-  const data = subjectRBACData(dbs, subjectId, tenantId);
-  const [roles, organizations, userType, relationships] = await Promise.all([
-    needsRoles || needsScopedRoles ? data.roles() : Promise.resolve([]),
-    needsBasicOrgInfo || needsOrgName || needsOrgs ? data.organizations() : Promise.resolve([]),
+  const [roles, groups, userType, relationships] = await Promise.all([
+    needsRoles || needsScopedRoles || needsPermissions ? data.roles() : Promise.resolve([]),
+    needsGroups ? data.groups() : Promise.resolve([]),
     needsUserType
       ? resolveUserType(dbs.account, subjectId, tenantId)
       : Promise.resolve('end_user' as UserType),
@@ -1077,17 +778,21 @@ export async function getIDTokenRBACClaimsConfigurable(
       ? resolveRelationshipsSummary(dbs.account, subjectId, tenantId)
       : Promise.resolve({ children_ids: [], parent_ids: [] }),
   ]);
-  const names = needsRoles ? roleNames(roles) : [];
-  const scoped = needsScopedRoles ? scopedRoles(roles) : [];
-  const orgInfo = needsBasicOrgInfo ? organizationInfo(organizations) : null;
-  const orgName = needsOrgName
-    ? (primaryOrganization(organizations)?.organization.name ?? null)
-    : null;
-  const orgs = needsOrgs ? organizationList(organizations) : [];
+  const names = needsRoles ? claimRoleNames(roles, tenantId) : [];
+  const scoped = needsScopedRoles ? scopedRoles(roles, tenantId) : [];
+  const permissions = needsPermissions ? grantedPermissions(roles, tenantId) : [];
 
   // Add claims based on configuration
   if (needsRoles && names.length > 0) {
     claims.authrim_roles = names;
+  }
+
+  if (needsGroups && groups && groups.length > 0) {
+    claims.authrim_groups = groups;
+  }
+
+  if (needsPermissions && permissions.length > 0) {
+    claims.authrim_permissions = permissions;
   }
 
   if (needsScopedRoles && scoped.length > 0) {
@@ -1096,26 +801,6 @@ export async function getIDTokenRBACClaimsConfigurable(
 
   if (needsUserType) {
     claims.authrim_user_type = userType;
-  }
-
-  if (orgInfo) {
-    if (needsOrgId) {
-      claims.authrim_org_id = orgInfo.org_id;
-    }
-    if (needsPlan) {
-      claims.authrim_plan = orgInfo.plan;
-    }
-    if (needsOrgType) {
-      claims.authrim_org_type = orgInfo.org_type;
-    }
-  }
-
-  if (needsOrgName && orgName) {
-    claims.authrim_org_name = orgName;
-  }
-
-  if (needsOrgs && orgs.length > 0) {
-    claims.authrim_orgs = orgs;
   }
 
   if (

@@ -35,12 +35,19 @@ function createHarness(permissions: string[], roles: string[] = []) {
   registerDeclaredAdminRouteAccessMiddleware(app);
 
   app.get('/api/admin/users', (c) => c.json({ ok: true }));
+  app.get('/api/admin/platform/settings/login-entry', (c) => c.json({ ok: true }));
   app.get('/api/admin/identity-mapping/history', (c) => c.json({ ok: true }));
   app.get('/api/admin/identity-mapping/failures', (c) => c.json({ ok: true }));
   app.post('/api/admin/platform/identity-mapping/preview-default', (c) => c.json({ ok: true }));
   app.post('/api/admin/identity-mapping/history/history-1/restore', (c) => c.json({ ok: true }));
   app.get('/api/admin/investigations/subjects/subject-1/status', (c) => c.json({ ok: true }));
   app.get('/api/admin/email-deliveries', (c) => c.json({ ok: true }));
+  app.get('/api/admin/check-resource-types', (c) => c.json({ ok: true }));
+  app.get('/api/admin/check-resource-types/documents', (c) => c.json({ ok: true }));
+  app.put('/api/admin/check-resource-types/documents', (c) => c.json({ ok: true }));
+  app.delete('/api/admin/check-resource-types/documents', (c) => c.json({ ok: true }));
+  app.get('/api/admin/check-resources', (c) => c.json({ ok: true }));
+  app.post('/api/admin/check-resources', (c) => c.json({ ok: true }));
   app.get('/api/admin/users/user-1/email-deliveries', (c) => c.json({ ok: true }));
   app.get('/api/admin/users/user-1/support-context', (c) => c.json({ ok: true }));
   app.put('/api/admin/users/user-1/support-context', (c) => c.json({ ok: true }));
@@ -62,6 +69,10 @@ function createHarness(permissions: string[], roles: string[] = []) {
   app.patch('/api/admin/tenants/tenant-a/settings/session', (c) => c.json({ ok: true }));
   app.patch('/api/admin/tenants/tenant-a/settings/login-ui', (c) => c.json({ ok: true }));
   app.post('/api/admin/tenants/tenant-a/clone', (c) => c.json({ ok: true }));
+  app.get('/api/admin/tenants/tenant-a/invitations', (c) => c.json({ ok: true }));
+  app.post('/api/admin/tenants/tenant-a/invitations', (c) => c.json({ ok: true }));
+  app.delete('/api/admin/tenants/tenant-a/invitations/invitation-1', (c) => c.json({ ok: true }));
+  app.get('/api/admin/tenants/tenant-a/runtime-profiles', (c) => c.json({ ok: true }));
   app.post('/api/admin/clients', (c) => c.json({ ok: true }));
   app.put('/api/admin/clients/client-1', (c) => c.json({ ok: true }));
   app.post('/api/admin/clients/client-1/regenerate-secret', (c) => c.json({ ok: true }));
@@ -76,12 +87,6 @@ function createHarness(permissions: string[], roles: string[] = []) {
   app.get('/api/admin/agent-grants/eligible-permissions', (c) => c.json({ ok: true }));
   app.post('/api/admin/agent-login-handoffs/alh_test/approve', (c) => c.json({ ok: true }));
   app.post('/api/admin/undocumented', (c) => c.json({ ok: true }));
-  app.get('/api/admin/consent-policies', (c) => c.json({ ok: true }));
-  app.post('/api/admin/consent-policies', (c) => c.json({ ok: true }));
-  app.get('/api/admin/consent-policies/policy-1', (c) => c.json({ ok: true }));
-  app.put('/api/admin/consent-policies/policy-1', (c) => c.json({ ok: true }));
-  app.delete('/api/admin/consent-policies/policy-1', (c) => c.json({ ok: true }));
-  app.put('/api/admin/consent-policies/policy-1/items', (c) => c.json({ ok: true }));
   app.get('/api/admin/client-trust-policies', (c) => c.json({ ok: true }));
   app.put('/api/admin/client-trust-policies', (c) => c.json({ ok: true }));
   app.get('/api/admin/sign-in-confirmation-policies', (c) => c.json({ ok: true }));
@@ -118,6 +123,14 @@ function createHarness(permissions: string[], roles: string[] = []) {
 }
 
 describe('declared admin route access', () => {
+  it('admits a machine on the settings read permission alone for platform settings reads, not on write', async () => {
+    const path = '/api/admin/platform/settings/login-entry';
+    expect((await createHarness([ADMIN_PERMISSIONS.SETTINGS_READ]).request(path)).status).toBe(200);
+    expect((await createHarness([ADMIN_PERMISSIONS.SETTINGS_WRITE]).request(path)).status).toBe(
+      403
+    );
+  });
+
   it('declares history reads and lets the restore handler select the exact write permission', async () => {
     const reader = createHarness([ADMIN_PERMISSIONS.SETTINGS_READ]);
     const settingsWriter = createHarness([ADMIN_PERMISSIONS.SETTINGS_WRITE]);
@@ -193,6 +206,35 @@ describe('declared admin route access', () => {
     await expect(
       writer.request('/api/admin/admin-invitations/invitation-1', { method: 'DELETE' })
     ).resolves.toMatchObject({ status: 200 });
+  });
+
+  it('lets a tenant Admin reach tenant invitations and runtime profiles without platform roles', async () => {
+    const reader = createHarness([ADMIN_PERMISSIONS.USERS_READ, ADMIN_PERMISSIONS.SETTINGS_READ]);
+    const partialWriter = createHarness([ADMIN_PERMISSIONS.USERS_WRITE]);
+    const writer = createHarness([ADMIN_PERMISSIONS.USERS_WRITE, ADMIN_PERMISSIONS.ROLES_WRITE]);
+    const invitations = '/api/admin/tenants/tenant-a/invitations';
+
+    await expect(reader.request(invitations)).resolves.toMatchObject({ status: 200 });
+    // An invitation can carry a role, so changing one needs role-assignment authority too.
+    await expect(reader.request(invitations, { method: 'POST' })).resolves.toMatchObject({
+      status: 403,
+    });
+    await expect(partialWriter.request(invitations, { method: 'POST' })).resolves.toMatchObject({
+      status: 403,
+    });
+    await expect(writer.request(invitations, { method: 'POST' })).resolves.toMatchObject({
+      status: 200,
+    });
+    await expect(
+      partialWriter.request(`${invitations}/invitation-1`, { method: 'DELETE' })
+    ).resolves.toMatchObject({ status: 403 });
+    await expect(
+      writer.request(`${invitations}/invitation-1`, { method: 'DELETE' })
+    ).resolves.toMatchObject({ status: 200 });
+
+    const profiles = '/api/admin/tenants/tenant-a/runtime-profiles';
+    await expect(reader.request(profiles)).resolves.toMatchObject({ status: 200 });
+    await expect(writer.request(profiles)).resolves.toMatchObject({ status: 403 });
   });
 
   it('enforces declared read/write/delete permissions before the handler runs', async () => {
@@ -463,6 +505,26 @@ describe('declared admin route access', () => {
     expect(response.status).toBe(200);
   });
 
+  it('keeps the check resource registry on the end-user role permissions', async () => {
+    const reader = createHarness([ADMIN_PERMISSIONS.ROLES_READ]);
+    const writer = createHarness([ADMIN_PERMISSIONS.ROLES_WRITE]);
+    const deleter = createHarness([ADMIN_PERMISSIONS.ROLES_DELETE]);
+    const types = '/api/admin/check-resource-types';
+
+    for (const path of [types, `${types}/documents`, '/api/admin/check-resources']) {
+      expect((await reader.request(path)).status).toBe(200);
+      expect((await writer.request(path)).status).toBe(403);
+    }
+    expect((await reader.request(`${types}/documents`, { method: 'PUT' })).status).toBe(403);
+    expect((await writer.request(`${types}/documents`, { method: 'PUT' })).status).toBe(200);
+    expect((await writer.request(`${types}/documents`, { method: 'DELETE' })).status).toBe(403);
+    expect((await deleter.request(`${types}/documents`, { method: 'DELETE' })).status).toBe(200);
+    // Registered resources are read only on the Admin API: no write is declared.
+    expect((await writer.request('/api/admin/check-resources', { method: 'POST' })).status).toBe(
+      403
+    );
+  });
+
   it('keeps email delivery diagnostics separate from ordinary user read access', async () => {
     const userReader = createHarness([ADMIN_PERMISSIONS.USERS_READ]);
     const deliveryReader = createHarness([ADMIN_PERMISSIONS.EMAIL_DELIVERIES_READ]);
@@ -481,16 +543,10 @@ describe('declared admin route access', () => {
     ).resolves.toMatchObject({ status: 200 });
   });
 
-  it('enforces consent policy read and write permissions across policy controls', async () => {
+  it('enforces settings read and write permissions across trust and sign-in confirmation policy controls', async () => {
     const reader = createHarness([ADMIN_PERMISSIONS.SETTINGS_READ]);
     const writer = createHarness([ADMIN_PERMISSIONS.SETTINGS_WRITE]);
 
-    await expect(reader.request('/api/admin/consent-policies')).resolves.toMatchObject({
-      status: 200,
-    });
-    await expect(reader.request('/api/admin/consent-policies/policy-1')).resolves.toMatchObject({
-      status: 200,
-    });
     await expect(reader.request('/api/admin/client-trust-policies')).resolves.toMatchObject({
       status: 200,
     });
@@ -501,36 +557,12 @@ describe('declared admin route access', () => {
     );
 
     await expect(
-      reader.request('/api/admin/consent-policies', { method: 'POST' })
-    ).resolves.toMatchObject({ status: 403 });
-    await expect(
-      reader.request('/api/admin/consent-policies/policy-1', { method: 'PUT' })
-    ).resolves.toMatchObject({ status: 403 });
-    await expect(
-      reader.request('/api/admin/consent-policies/policy-1', { method: 'DELETE' })
-    ).resolves.toMatchObject({ status: 403 });
-    await expect(
-      reader.request('/api/admin/consent-policies/policy-1/items', { method: 'PUT' })
-    ).resolves.toMatchObject({ status: 403 });
-    await expect(
       reader.request('/api/admin/client-trust-policies', { method: 'PUT' })
     ).resolves.toMatchObject({ status: 403 });
     await expect(
       reader.request('/api/admin/sign-in-confirmation-policies', { method: 'PUT' })
     ).resolves.toMatchObject({ status: 403 });
 
-    await expect(
-      writer.request('/api/admin/consent-policies', { method: 'POST' })
-    ).resolves.toMatchObject({ status: 200 });
-    await expect(
-      writer.request('/api/admin/consent-policies/policy-1', { method: 'PUT' })
-    ).resolves.toMatchObject({ status: 200 });
-    await expect(
-      writer.request('/api/admin/consent-policies/policy-1', { method: 'DELETE' })
-    ).resolves.toMatchObject({ status: 200 });
-    await expect(
-      writer.request('/api/admin/consent-policies/policy-1/items', { method: 'PUT' })
-    ).resolves.toMatchObject({ status: 200 });
     await expect(
       writer.request('/api/admin/client-trust-policies', { method: 'PUT' })
     ).resolves.toMatchObject({ status: 200 });

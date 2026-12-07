@@ -6,13 +6,18 @@
 		kind: ScopeKind;
 		name: string;
 		mark: string;
+		/** What state it is in, said at the row's end ("Active", "Deleted"). */
+		status?: { label: string; tone: 'success' | 'neutral' | 'warning' | 'danger' | 'info' };
+		/** Listed but not to be chosen (a tenant that is being deleted). */
+		disabled?: boolean;
 	}
 </script>
 
 <script lang="ts">
-	import { t } from '$lib/i18n/i18n.svelte';
-	import Icon from '$lib/ui/icons/Icon.svelte';
-	import Popover from '$lib/ui/patterns/Popover.svelte';
+	import { t } from '#lib/i18n/i18n.svelte.js';
+	import Icon from '#lib/ui/icons/Icon.svelte';
+	import Popover from '#lib/ui/patterns/Popover.svelte';
+	import Badge from '#lib/ui/primitives/Badge.svelte';
 
 	/**
 	 * "What am I operating on" — the only place the scope is chosen. Options come from the
@@ -23,16 +28,19 @@
 		options: readonly ScopeOption[];
 		currentId: string;
 		onselect: (option: ScopeOption) => void;
+		/**
+		 * Where the full tenant list is managed. Given only to administrators who may see the whole
+		 * platform: the menu then lists it between the platform entry and the tenants.
+		 */
+		tenantListHref?: string;
 	}
 
-	let { options, currentId, onselect }: Props = $props();
+	let { options, currentId, onselect, tenantListHref }: Props = $props();
 
 	const current = $derived(options.find((o) => o.id === currentId) ?? options[0]);
 	const single = $derived(options.length < 2);
 	const metaKey = (kind: ScopeKind) =>
 		kind === 'platform' ? 'scope.meta.platform' : 'scope.meta.tenant';
-	const hintKey = (kind: ScopeKind) =>
-		kind === 'platform' ? 'scope.hint.platform' : 'scope.hint.tenant';
 </script>
 
 {#snippet face(option: ScopeOption)}
@@ -47,7 +55,9 @@
 	{#if single}
 		<div class="switcher switcher--static">{@render face(current)}</div>
 	{:else}
-		<Popover label={t('scope.switch.title')}>
+		<!-- The panel is start-aligned under a trigger that sits ~90px in on phones (menu button + brand),
+		     so the width leaves that much room rather than the plain viewport margin. -->
+		<Popover label={t('scope.switch.title')} width="min(360px, calc(100vw - 110px))">
 			{#snippet trigger()}
 				<span class="switcher">
 					{@render face(current)}
@@ -59,7 +69,18 @@
 				<ul class="options">
 					{#each options as option, index (option.id)}
 						{#if index > 0 && options[index - 1].kind !== option.kind}
-							<li class="sep" role="presentation"></li>
+							<li class="sep" aria-hidden="true"></li>
+							{#if tenantListHref && options[index - 1].kind === 'platform'}
+								<!-- The tenant list sits between the platform and its tenants; the popover
+								     closes itself when the link is followed. -->
+								<li>
+									<a class="list-link" href={tenantListHref}>
+										<span>{t('scope.tenantList')}</span>
+										<span class="list-link__chevron"><Icon name="caretRight" /></span>
+									</a>
+								</li>
+								<li class="sep" aria-hidden="true"></li>
+							{/if}
 						{/if}
 						<li>
 							<button
@@ -67,6 +88,7 @@
 								class="option"
 								class:is-current={option.id === current.id}
 								aria-current={option.id === current.id ? 'true' : undefined}
+								disabled={option.disabled}
 								onclick={() => {
 									close();
 									if (option.id !== current.id) onselect(option);
@@ -76,12 +98,19 @@
 									>{option.mark}</span
 								>
 								<span class="option__body">
-									<span class="option__name">{option.name}</span>
-									<span class="option__hint">{t(hintKey(option.kind))}</span>
+									<span class="option__name" title={option.name}>{option.name}</span>
+									{#if option.kind === 'platform'}
+										<span class="option__hint">{t('scope.hint.platform')}</span>
+									{/if}
 								</span>
-								{#if option.id === current.id}
-									<span class="option__check"><Icon name="check" /></span>
-								{/if}
+								<span class="option__end">
+									{#if option.status}
+										<Badge tone={option.status.tone} dot size="sm">{option.status.label}</Badge>
+									{/if}
+									<span class="option__check">
+										{#if option.id === current.id}<Icon name="check" />{/if}
+									</span>
+								</span>
 							</button>
 						</li>
 					{/each}
@@ -171,6 +200,9 @@
 	.options {
 		margin: 0;
 		padding: 0;
+		max-height: min(420px, calc(100dvh - 120px));
+		overflow-y: auto;
+		overscroll-behavior: contain;
 		list-style: none;
 	}
 
@@ -180,9 +212,33 @@
 		background: var(--border-subtle);
 	}
 
+	/* Right-aligned, as a pointer onward rather than one of the choices. */
+	.list-link {
+		display: flex;
+		align-items: center;
+		justify-content: flex-end;
+		gap: 2px;
+		padding: 7px 8px;
+		border-radius: var(--radius-control);
+		color: var(--text-secondary);
+		font-size: var(--fs-caption);
+		font-weight: var(--fw-semibold);
+		text-decoration: none;
+	}
+
+	.list-link:hover {
+		background: var(--bg-hover);
+		color: var(--text-primary);
+	}
+
+	.list-link__chevron {
+		display: inline-flex;
+		--icon-size: var(--icon-sm);
+	}
+
 	.option {
 		display: flex;
-		align-items: flex-start;
+		align-items: center;
 		gap: 9px;
 		width: 100%;
 		padding: 8px;
@@ -194,6 +250,29 @@
 
 	.option:hover {
 		background: var(--bg-hover);
+	}
+
+	.option:disabled {
+		cursor: not-allowed;
+		opacity: 0.6;
+	}
+
+	.option:disabled:hover {
+		background: none;
+	}
+
+	.option__body {
+		flex: 1;
+	}
+
+	/* Badge and check sit in one trailing group; the check slot is always there, so every badge
+	   ends at the same edge whether or not its row is the current one. */
+	.option__end {
+		display: inline-flex;
+		flex-shrink: 0;
+		align-items: center;
+		gap: 8px;
+		margin-inline-start: auto;
 	}
 
 	.option.is-current {
@@ -211,8 +290,11 @@
 
 	.option__name {
 		display: block;
+		overflow: hidden;
 		font-size: var(--fs-body);
 		font-weight: var(--fw-semibold);
+		text-overflow: ellipsis;
+		white-space: nowrap;
 	}
 
 	.option__hint {
@@ -225,7 +307,8 @@
 
 	.option__check {
 		display: inline-flex;
-		margin-inline-start: auto;
+		width: var(--icon-md);
+		justify-content: center;
 		color: var(--primary);
 		--icon-size: var(--icon-md);
 	}

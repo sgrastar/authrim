@@ -15,15 +15,23 @@
 import type { Context, Next } from 'hono';
 import type { Env } from '../types/env';
 import { DEFAULT_TENANT_ID, resolveTenantFromRequest } from '../utils/tenant-context';
-import { getRequestHost, isMultiTenantEnabled, validateTenantExistsAsync } from '../utils/issuer';
+import {
+  buildIssuerUrl,
+  getRequestHost,
+  isMultiTenantEnabled,
+  validateTenantExistsAsync,
+} from '../utils/issuer';
 import { validateTenantRequestBinding } from '../utils/tenant-binding-policy';
 import {
   classifyTenantRequestPath,
+  extractTenantAdminOpenPathTenantId,
   extractTenantScopedPathTenantId,
   isAdminTenantHeaderRequired,
+  isTenantAdminOpenInventoryPath,
   isValidTenantIdentifier,
 } from '../utils/tenant-request-policy';
 import { createLogger, type Logger } from '../utils/logger';
+import { redactSecretPathSegments } from '../utils/diagnostic-redaction';
 import {
   getPrimaryTenantVanityDomain,
   resolveTenantFromVanityHost,
@@ -222,6 +230,62 @@ function shouldAttemptVanityHostResolution(
   return true;
 }
 
+/** An external IdP's authorization response endpoint (the Bridge's `:provider/callback`). */
+const EXTERNAL_IDP_CALLBACK_PATH = /^\/(?:auth|api)\/external\/[^/]+\/callback$/u;
+
+/** The context's own variable store, as the relay origin is kept in it. */
+interface RelayOriginContext {
+  get(key: string): unknown;
+  set(key: string, value: string): void;
+}
+
+/** The context key under which a relayed external IdP callback finds its canonical origin. */
+const EXTERNAL_CALLBACK_RELAY_ORIGIN = 'externalCallbackRelayOrigin';
+
+/**
+ * The tenant's canonical origin (its primary custom domain), when this request is an external
+ * IdP's form post brought to the callback registered at the provider: on the tenant's platform
+ * issuer host (`buildIssuerUrl`), which the redirect URI names, while the tenant's protocol traffic
+ * lives on its primary custom domain. Such a post is let through (the host is platform-controlled:
+ * it is not the tenant's to configure) for the Bridge only to relay it there, where the browser's
+ * own cookies for the sign-in are; nothing else is answered on that host. Null for any other
+ * request.
+ */
+async function resolveExternalCallbackRelayOrigin(
+  c: Context<{ Bindings: Env }>,
+  tenantId: string,
+  requestHost: string,
+  coreDb: AnyTenantMetadataContext['coreDb'] | undefined,
+  timingSpans: DiagnosticTimingSpan[] | null
+): Promise<string | null> {
+  if (c.req.method !== 'POST' || !EXTERNAL_IDP_CALLBACK_PATH.test(c.req.path)) return null;
+  let platformHost: string;
+  try {
+    platformHost = new URL(buildIssuerUrl(c.env, tenantId)).hostname.toLowerCase();
+  } catch {
+    return null;
+  }
+  if (platformHost !== requestHost) return null;
+  const primaryVanity = await timeDiagnosticSpan(timingSpans, 'rc_primary_vanity', () =>
+    getPrimaryTenantVanityDomain(
+      { AUTHRIM_CONFIG: c.env.AUTHRIM_CONFIG, tenantCoreDb: coreDb },
+      tenantId
+    )
+  );
+  if (!primaryVanity || primaryVanity.hostname === requestHost) return null;
+  return `https://${primaryVanity.hostname}`;
+}
+
+/**
+ * The canonical origin an external IdP callback on the platform issuer host is to be relayed to
+ * (set by the request context middleware, see resolveExternalCallbackRelayOrigin); null when the
+ * callback is on the host its sign-in started on and is handled where it is.
+ */
+export function getExternalCallbackRelayOrigin(c: object): string | null {
+  const value = (c as unknown as RelayOriginContext).get(EXTERNAL_CALLBACK_RELAY_ORIGIN);
+  return typeof value === 'string' && value ? value : null;
+}
+
 function isPublicAuthenticationMethodsPath(path: string): boolean {
   return path === '/api/auth/authentication-methods';
 }
@@ -298,7 +362,7 @@ function getPrimaryTenantIssuerHostname(env: Partial<Env>): string | null {
   return `${tenantId.toLowerCase()}.${baseDomain}`;
 }
 
-function isReservedUiHost(env: Partial<Env>, requestHost: string | undefined): boolean {
+export function isReservedUiHost(env: Partial<Env>, requestHost: string | undefined): boolean {
   if (!requestHost) {
     return false;
   }
@@ -318,6 +382,25 @@ function isReservedUiHost(env: Partial<Env>, requestHost: string | undefined): b
   }
 
   return loginUiHost !== getPrimaryTenantIssuerHostname(env);
+}
+
+/**
+ * The tenant a custom (vanity) domain belongs to, decided the way this middleware decides it for
+ * an ordinary protocol or REST request: only in multi-tenant mode and only for a host outside
+ * BASE_DOMAIN (a configured Login UI or Admin UI host there is looked up too, as below). Null
+ * when the host is not a vanity host or no active tenant owns it; throws when the lookup fails.
+ * Writes nothing, not even the resolver's KV hint.
+ * For Workers that need the same answer without running this middleware (the Router asks
+ * through ar-discovery's TenantHostEntrypoint).
+ */
+export async function resolveVanityHostTenantId(
+  env: Partial<Env>,
+  host: string | null | undefined
+): Promise<string | null> {
+  const requestHost = host?.split(':')[0]?.trim().toLowerCase();
+  if (!requestHost) return null;
+  if (!shouldAttemptVanityHostResolution(env, requestHost, 'public_protocol_or_rest')) return null;
+  return resolveTenantFromVanityHost(env, requestHost, { strict: true, readOnly: true });
 }
 
 export function requestContextMiddleware(options: RequestContextMiddlewareOptions = {}) {
@@ -417,7 +500,7 @@ export function requestContextMiddleware(options: RequestContextMiddlewareOption
       errorLogger.warn('Tenant resolution failed', {
         error: tenantResult.error,
         host: c.req.header('Host'),
-        path: c.req.path,
+        path: redactSecretPathSegments(c.req.path),
       });
 
       // Return appropriate error response
@@ -445,6 +528,18 @@ export function requestContextMiddleware(options: RequestContextMiddlewareOption
 
     if (requestClass === 'tenant_scoped_admin' && requestedTenantId) {
       tenantId = requestedTenantId;
+    }
+
+    // A tenant administrator's own tenant routes that are classified as inventory (info,
+    // invitations, runtime-profiles) send no tenant header: the tenant of the path is the tenant
+    // the caller's roles are worked out for. Without this the request runs in the host's tenant
+    // and a non-default tenant's administrator holds no role there. The header is not read, so it
+    // cannot name a tenant other than the path's. The handlers still check the caller's own scope.
+    if (isMultiTenantEnabled(c.env) && isTenantAdminOpenInventoryPath(c.req.path)) {
+      const pathTenantId = extractTenantAdminOpenPathTenantId(c.req.path);
+      if (pathTenantId && isValidTenantIdentifier(pathTenantId)) {
+        tenantId = pathTenantId;
+      }
     }
 
     if (
@@ -490,7 +585,7 @@ export function requestContextMiddleware(options: RequestContextMiddlewareOption
         errorLogger.warn('Tenant metadata source resolution failed', {
           error: code,
           tenantId,
-          path: c.req.path,
+          path: redactSecretPathSegments(c.req.path),
         });
         return c.json(
           { error: 'temporarily_unavailable', error_description: 'Tenant unavailable' },
@@ -508,15 +603,31 @@ export function requestContextMiddleware(options: RequestContextMiddlewareOption
         errorLogger.warn('Tenant existence check failed', {
           tenantId,
           host: c.req.header('Host'),
-          path: c.req.path,
+          path: redactSecretPathSegments(c.req.path),
         });
         return c.json({ error: 'not_found', error_description: 'Tenant not found' }, 404);
       }
     }
 
+    // An external IdP's form post to the callback registered at it (on the platform issuer host)
+    // for a tenant whose protocol traffic lives on its primary custom domain: let through for the
+    // Bridge to relay it there. It is not answered on this host, so neither canonicalized nor
+    // bound to the tenant's configured hosts (the platform issuer host is never one of them).
+    const externalCallbackRelayOrigin =
+      isMultiTenantEnabled(c.env) && tenantResult.success && requestHost
+        ? await resolveExternalCallbackRelayOrigin(
+            c,
+            tenantId,
+            requestHost,
+            tenantMetadataContext?.coreDb,
+            timingSpans
+          )
+        : null;
+
     // The legacy tenant subdomain is a platform-controlled alias, so it can be
     // canonicalized before tenant-configured host binding is evaluated.
     if (
+      !externalCallbackRelayOrigin &&
       isMultiTenantEnabled(c.env) &&
       tenantResult.success &&
       requestHost &&
@@ -551,6 +662,7 @@ export function requestContextMiddleware(options: RequestContextMiddlewareOption
     }
 
     const shouldValidateTenantBinding =
+      !externalCallbackRelayOrigin &&
       isMultiTenantEnabled(c.env) &&
       requestClass === 'public_protocol_or_rest' &&
       !!tenantId &&
@@ -565,7 +677,7 @@ export function requestContextMiddleware(options: RequestContextMiddlewareOption
         errorLogger.warn('Tenant host or identifier binding check failed', {
           tenantId,
           host: c.req.header('Host'),
-          path: c.req.path,
+          path: redactSecretPathSegments(c.req.path),
         });
         return c.json({ error: 'not_found', error_description: 'Tenant not found' }, 404);
       }
@@ -574,7 +686,12 @@ export function requestContextMiddleware(options: RequestContextMiddlewareOption
     // Every public protocol transaction for a tenant has exactly one issuer
     // namespace. Validate that the incoming host is tenant-bound before
     // canonicalizing it so an unapproved alias cannot disclose tenant routing.
-    if (isMultiTenantEnabled(c.env) && tenantResult.success && requestHost) {
+    if (
+      !externalCallbackRelayOrigin &&
+      isMultiTenantEnabled(c.env) &&
+      tenantResult.success &&
+      requestHost
+    ) {
       const primaryVanity = await timeDiagnosticSpan(timingSpans, 'rc_primary_vanity', () =>
         getPrimaryTenantVanityDomain(
           {
@@ -619,10 +736,16 @@ export function requestContextMiddleware(options: RequestContextMiddlewareOption
     if (tenantMetadataContext) {
       ctx.set('tenantMetadataContext', tenantMetadataContext);
     }
+    if (externalCallbackRelayOrigin) {
+      (c as unknown as RelayOriginContext).set(
+        EXTERNAL_CALLBACK_RELAY_ORIGIN,
+        externalCallbackRelayOrigin
+      );
+    }
     // Log request start
     logger.debug('Request started', {
       method: c.req.method,
-      path: c.req.path,
+      path: redactSecretPathSegments(c.req.path),
       host: c.req.header('Host'),
       userAgent: c.req.header('User-Agent'),
     });
@@ -640,7 +763,7 @@ export function requestContextMiddleware(options: RequestContextMiddlewareOption
         appendServerTiming(c, timingSpans);
         logger.info('Request context timing', {
           diagnosticSessionId,
-          path: c.req.path,
+          path: redactSecretPathSegments(c.req.path),
           request_class: requestClass,
           duration_ms: roundDiagnosticDurationMs(duration),
           spans_ms: Object.fromEntries(timingSpans.map((span) => [span.name, span.durationMs])),
@@ -648,7 +771,7 @@ export function requestContextMiddleware(options: RequestContextMiddlewareOption
       }
       logger.debug('Request completed', {
         method: c.req.method,
-        path: c.req.path,
+        path: redactSecretPathSegments(c.req.path),
         status: c.res.status,
         durationMs: duration,
       });

@@ -17,9 +17,11 @@ import {
   AdminUserRepository,
   AdminRoleRepository,
   AdminRoleAssignmentRepository,
+  AdminGroupRepository,
   AdminPasskeyRepository,
   createErrorResponse,
   AR_ERROR_CODES,
+  getDefaultTenantId,
   getTenantIdFromContext,
   adminAuthMiddleware,
   ADMIN_PERMISSIONS,
@@ -30,9 +32,20 @@ import {
   type AdminWriteGuard,
   requireDedicatedAdminDatabaseAdapter,
   type AdminUser,
+  createAuthContextFromHono,
 } from '@authrim/ar-lib-core';
 import { resolveAaguidAuthenticator } from '@authrim/ar-lib-core/webauthn/aaguid-metadata';
 import { writeAdminAuditLog } from '../../admin-shared';
+import { requireAdminStepUp } from '../../admin-step-up-gate';
+import { sendAdminEmailChangeNotices } from './admin-email-change-notice';
+import {
+  endedRevoked,
+  listRevocableAdminCredentialIds,
+  retireKeyringFactorsOfRevokedCredentials,
+  revokeAdminCredential,
+  type RevocationResult,
+} from './admin-wallet-credential-store';
+import { ensureCrossTenantPlacement } from './cross-tenant-placement';
 import {
   callerOutranks,
   callerOutranksGlobally,
@@ -317,6 +330,59 @@ adminUsersRouter.get('/', async (c) => {
 });
 
 /**
+ * GET /api/admin/admins/cross-tenant-exceptions
+ * Legacy cross-tenant administrators: admins with a current global assignment whose home tenant
+ * is not the deployment default tenant (admin credential design D9). Read-only; callers without
+ * the global wildcard only see their own tenant's admins.
+ */
+adminUsersRouter.get('/cross-tenant-exceptions', async (c) => {
+  try {
+    const authContext = c.get('adminAuth') as AdminAuthContext;
+    const adapter = getAdminAdapter(c);
+    const tenantId = getTenantIdFromContext(c);
+    const defaultTenantId = getDefaultTenantId(c.env);
+    const allTenants = hasGlobalAdminPermission(authContext, '*');
+
+    const rows = await adapter.query<{
+      id: string;
+      email: string;
+      tenant_id: string;
+      assignment_id: string;
+    }>(
+      `SELECT u.id, u.email, u.tenant_id, ra.id AS assignment_id
+         FROM admin_users u
+         JOIN admin_role_assignments ra ON ra.admin_user_id = u.id
+        WHERE ra.scope_type = 'global'
+          AND (ra.expires_at IS NULL OR ra.expires_at > ?)
+          AND u.tenant_id <> ?
+          ${allTenants ? '' : 'AND u.tenant_id = ?'}
+        ORDER BY u.tenant_id, u.email, ra.id
+        LIMIT 1000`,
+      allTenants ? [Date.now(), defaultTenantId] : [Date.now(), defaultTenantId, tenantId]
+    );
+
+    const byAdmin = new Map<
+      string,
+      { id: string; email: string; tenant_id: string; assignment_ids: string[] }
+    >();
+    for (const row of rows) {
+      const entry = byAdmin.get(row.id) ?? {
+        id: row.id,
+        email: row.email,
+        tenant_id: row.tenant_id,
+        assignment_ids: [],
+      };
+      entry.assignment_ids.push(row.assignment_id);
+      byAdmin.set(row.id, entry);
+    }
+    const items = [...byAdmin.values()];
+    return c.json({ items, total: items.length, default_tenant_id: defaultTenantId });
+  } catch {
+    return createErrorResponse(c, AR_ERROR_CODES.INTERNAL_ERROR);
+  }
+});
+
+/**
  * GET /api/admin/admins/:id
  * Get Admin user details
  */
@@ -326,7 +392,7 @@ adminUsersRouter.get('/:id', async (c) => {
     const userRepo = new AdminUserRepository(adapter);
     const passkeyRepo = new AdminPasskeyRepository(adapter);
 
-    const id = c.req.param('id')!;
+    const id = c.req.param('id');
     const tenantId = getTenantIdFromContext(c);
     const roleAssignmentRepo = new AdminRoleAssignmentRepository(adapter, tenantId);
 
@@ -335,11 +401,15 @@ adminUsersRouter.get('/:id', async (c) => {
       return createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND);
     }
 
-    // Get role assignments
-    const roleAssignments = await roleAssignmentRepo.getAssignmentsByUser(id);
+    // Every role the admin holds: their own assignments (which can be removed one by one) and
+    // the ones their groups give (changed through the group: no assignment_id).
+    const [roleAssignments, groups] = await Promise.all([
+      roleAssignmentRepo.getEffectiveAssignmentsByUser(id),
+      new AdminGroupRepository(adapter, tenantId).groupsOfUser(id),
+    ]);
     const roles = roleAssignments.map((ra) => ({
       id: ra.admin_role_id,
-      assignment_id: ra.id,
+      assignment_id: ra.source === 'direct' ? ra.id : null,
       role_id: ra.admin_role_id,
       name: ra.role.name,
       display_name: ra.role.display_name,
@@ -348,6 +418,9 @@ adminUsersRouter.get('/:id', async (c) => {
       assigned_at: ra.created_at,
       expires_at: ra.expires_at,
       assigned_by: ra.assigned_by,
+      source: ra.source,
+      admin_group_id: ra.admin_group_id,
+      admin_group_name: ra.admin_group_name,
     }));
 
     // Get passkeys
@@ -356,6 +429,7 @@ adminUsersRouter.get('/:id', async (c) => {
     return c.json({
       ...sanitizeAdminUser(user),
       roles,
+      groups,
       passkey_count: passkeys.length,
       passkeys: passkeys.map((passkey) => ({
         id: passkey.id,
@@ -408,7 +482,7 @@ adminUsersRouter.patch('/:id', async (c) => {
     const adapter = getAdminAdapter(c);
     const userRepo = new AdminUserRepository(adapter);
 
-    const id = c.req.param('id')!;
+    const id = c.req.param('id');
     const tenantId = getTenantIdFromContext(c);
 
     // Check if user exists
@@ -441,6 +515,29 @@ adminUsersRouter.patch('/:id', async (c) => {
       return createErrorResponse(c, AR_ERROR_CODES.ADMIN_INVALID_REQUEST);
     }
 
+    // A new email address redirects the account's notices (recovery requests among them), so it
+    // is checked, must be free in the tenant, and needs L2 below.
+    let newEmail: string | undefined;
+    if (body.email !== undefined) {
+      const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+      if (!email || email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        return createErrorResponse(c, AR_ERROR_CODES.ADMIN_INVALID_REQUEST);
+      }
+      if (email !== existing.email.toLowerCase()) {
+        const taken = await adapter.queryOne<{ id: string }>(
+          'SELECT id FROM admin_users WHERE tenant_id = ? AND email = ? AND id <> ?',
+          [tenantId, email, id]
+        );
+        if (taken) {
+          return c.json(
+            { error: 'email_in_use', error_description: 'Another admin account uses this address' },
+            409
+          );
+        }
+        newEmail = email;
+      }
+    }
+
     // Making an account unable to sign in is held to the same protections as the suspend route.
     const suspending = body.status === 'suspended' && existing.status === 'active';
     if (suspending) {
@@ -461,11 +558,22 @@ adminUsersRouter.patch('/:id', async (c) => {
       }
     }
 
+    // The receipt is spent here, after every check that can still refuse the request.
+    if (newEmail !== undefined) {
+      const stepUpRefused = await requireAdminStepUp(c as never, {
+        operation: 'admin.email.update',
+        targetTenantId: tenantId,
+        targetIds: [id],
+        params: { email: newEmail },
+      });
+      if (stepUpRefused) return stepUpRefused;
+    }
+
     const user = await userRepo.updateAdminUser(
       id,
       {
         name: body.name,
-        email: body.email?.toLowerCase(),
+        email: newEmail,
         status: body.status,
         mfa_enabled: body.mfa_enabled,
       },
@@ -482,6 +590,21 @@ adminUsersRouter.patch('/:id', async (c) => {
     await createAuditLog(c, 'admin_user.update', id, 'success', {
       changes: body,
     });
+
+    // The old address hears about the change (and the new one), after it took effect.
+    if (newEmail !== undefined) {
+      try {
+        await sendAdminEmailChangeNotices(c.env, {
+          tenantId,
+          adminUserId: id,
+          previousEmail: existing.email,
+          newEmail,
+          changedBy: authContext.userId,
+        });
+      } catch {
+        // The change stands; its notices are best effort.
+      }
+    }
 
     return c.json(sanitizeAdminUser(user));
   } catch (error) {
@@ -504,7 +627,7 @@ adminUsersRouter.delete('/:id', async (c) => {
     const adapter = getAdminAdapter(c);
     const userRepo = new AdminUserRepository(adapter);
 
-    const id = c.req.param('id')!;
+    const id = c.req.param('id');
     const tenantId = getTenantIdFromContext(c);
 
     // Check if user exists
@@ -578,7 +701,7 @@ adminUsersRouter.post('/:id/suspend', async (c) => {
     const adapter = getAdminAdapter(c);
     const userRepo = new AdminUserRepository(adapter);
 
-    const id = c.req.param('id')!;
+    const id = c.req.param('id');
     const tenantId = getTenantIdFromContext(c);
 
     // Check if user exists
@@ -635,6 +758,125 @@ adminUsersRouter.post('/:id/suspend', async (c) => {
 });
 
 /**
+ * POST /api/admin/admins/:id/wallet-credentials/revoke
+ * Revoke every pending, active or suspended wallet (Keyring) credential of an Admin user.
+ *
+ * Idempotent and retryable at any time, for an active, suspended or deactivated admin. Responds
+ * 200 only when every credential ended revoked (already revoked counts); 503 with Retry-After when
+ * any revocation hit a concurrent change or an error (retry); 409 when a credential cannot be
+ * revoked from its state. The body always lists per-credential results.
+ */
+adminUsersRouter.post('/:id/wallet-credentials/revoke', async (c) => {
+  const authContext = c.get('adminAuth') as AdminAuthContext;
+
+  if (!hasWritePermission(authContext)) {
+    return createErrorResponse(c, AR_ERROR_CODES.ADMIN_INSUFFICIENT_PERMISSIONS);
+  }
+
+  try {
+    const adapter = getAdminAdapter(c);
+
+    const id = c.req.param('id');
+    const tenantId = getTenantIdFromContext(c);
+
+    // One's own credentials are revoked one by one under the second-factor rules (the minimum,
+    // admin.second_factor.remove), on /api/admin/me/wallet-credentials.
+    if (id === authContext.userId) {
+      return c.json(
+        {
+          error: 'use_own_wallet_credential_route',
+          error_description: 'Revoke your own credentials from My account',
+        },
+        403
+      );
+    }
+
+    // The admin's home tenant is the tenant the account is stored under. A deactivated (soft
+    // deleted) account is included: its credentials must still be revocable.
+    const existing = await adapter.queryOne<{ id: string }>(
+      'SELECT id FROM admin_users WHERE tenant_id = ? AND id = ?',
+      [tenantId, id]
+    );
+    if (!existing) {
+      return createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND);
+    }
+
+    const authorityResponse = await requireAuthorityOverAccount(
+      c,
+      adapter,
+      tenantId,
+      authContext,
+      id,
+      ADMIN_PERMISSIONS.ADMIN_USERS_WRITE
+    );
+    if (authorityResponse) {
+      return authorityResponse;
+    }
+
+    // The receipt is spent here, after every check that can still refuse the request.
+    const stepUpRefused = await requireAdminStepUp(c as never, {
+      operation: 'admin_credential.revoke',
+      targetTenantId: tenantId,
+      targetIds: [id],
+      params: { scope: 'wallet_credentials' },
+    });
+    if (stepUpRefused) {
+      return stepUpRefused;
+    }
+
+    const coreAdapter = createAuthContextFromHono(
+      c as unknown as Context<{ Bindings: Env }>,
+      tenantId
+    ).coreAdapter;
+    const credentialIds = await listRevocableAdminCredentialIds(coreAdapter, tenantId, id);
+
+    const results: RevocationResult[] = [];
+    for (const credentialId of credentialIds) {
+      results.push({
+        id: credentialId,
+        outcome: await revokeAdminCredential(coreAdapter, tenantId, credentialId),
+      });
+    }
+    const allRevoked = results.every((result) => endedRevoked(result.outcome));
+    // Every revoked credential takes its Keyring factor with it, including ones an earlier call
+    // revoked but could not finish: a failure here is reported for a retry.
+    let factorsRetired = true;
+    try {
+      await retireKeyringFactorsOfRevokedCredentials(coreAdapter, adapter, tenantId, id);
+    } catch {
+      factorsRetired = false;
+    }
+
+    await createAuditLog(
+      c,
+      'admin_wallet_credential.revoked_all',
+      id,
+      allRevoked ? 'success' : 'failure',
+      {
+        credential_ids: credentialIds,
+        revoked_count: results.filter((result) => endedRevoked(result.outcome)).length,
+      }
+    );
+
+    c.header('Cache-Control', 'no-store');
+    if (allRevoked && factorsRetired) {
+      return c.json({ results, allRevoked }, 200);
+    }
+    if (!factorsRetired) {
+      c.header('Retry-After', '1');
+      return c.json({ results, allRevoked }, 503);
+    }
+    if (results.some((result) => result.outcome === 'conflict' || result.outcome === 'error')) {
+      c.header('Retry-After', '1');
+      return c.json({ results, allRevoked }, 503);
+    }
+    return c.json({ results, allRevoked }, 409);
+  } catch {
+    return createErrorResponse(c, AR_ERROR_CODES.INTERNAL_ERROR);
+  }
+});
+
+/**
  * POST /api/admin/admins/:id/activate
  * Activate a suspended Admin user
  */
@@ -649,7 +891,7 @@ adminUsersRouter.post('/:id/activate', async (c) => {
     const adapter = getAdminAdapter(c);
     const userRepo = new AdminUserRepository(adapter);
 
-    const id = c.req.param('id')!;
+    const id = c.req.param('id');
     const tenantId = getTenantIdFromContext(c);
 
     // Check if user exists
@@ -696,7 +938,7 @@ adminUsersRouter.post('/:id/unlock', async (c) => {
     const adapter = getAdminAdapter(c);
     const userRepo = new AdminUserRepository(adapter);
 
-    const id = c.req.param('id')!;
+    const id = c.req.param('id');
     const tenantId = getTenantIdFromContext(c);
 
     // Check if user exists
@@ -745,7 +987,7 @@ adminUsersRouter.post('/:id/roles', async (c) => {
     const userRepo = new AdminUserRepository(adapter);
     const roleRepo = new AdminRoleRepository(adapter);
 
-    const id = c.req.param('id')!;
+    const id = c.req.param('id');
     const tenantId = getTenantIdFromContext(c);
     const roleAssignmentRepo = new AdminRoleAssignmentRepository(adapter, tenantId);
 
@@ -811,6 +1053,14 @@ adminUsersRouter.post('/:id/roles', async (c) => {
       return createErrorResponse(c, AR_ERROR_CODES.ADMIN_INVALID_REQUEST);
     }
 
+    const placementRefusal = ensureCrossTenantPlacement(c, c.env, {
+      scopeType: normalizedScope.scopeType,
+      homeTenantId: user.tenant_id,
+    });
+    if (placementRefusal) {
+      return placementRefusal;
+    }
+
     const duplicate = await roleAssignmentRepo.assignmentExists({
       adminUserId: id,
       adminRoleId: body.role_id,
@@ -820,6 +1070,20 @@ adminUsersRouter.post('/:id/roles', async (c) => {
     if (duplicate) {
       return createErrorResponse(c, AR_ERROR_CODES.ADMIN_CONFLICT);
     }
+
+    // Validated and not a duplicate: the receipt is spent here, right before the grant.
+    const stepUpRefused = await requireAdminStepUp(c as never, {
+      operation: 'admin.role.grant',
+      targetTenantId: tenantId,
+      targetIds: [id, body.role_id],
+      params: {
+        role: body.role_id,
+        scope_type: normalizedScope.scopeType,
+        scope_id: normalizedScope.scopeId ?? null,
+        expires_at: body.expires_at ?? null,
+      },
+    });
+    if (stepUpRefused) return stepUpRefused;
 
     // Create assignment
     const assignment = await roleAssignmentRepo.assignRole({
@@ -863,8 +1127,8 @@ adminUsersRouter.delete('/:id/role-assignments/:assignmentId', async (c) => {
     const userRepo = new AdminUserRepository(adapter);
     const roleRepo = new AdminRoleRepository(adapter);
 
-    const id = c.req.param('id')!;
-    const assignmentId = c.req.param('assignmentId')!;
+    const id = c.req.param('id');
+    const assignmentId = c.req.param('assignmentId');
     const tenantId = getTenantIdFromContext(c);
     const roleAssignmentRepo = new AdminRoleAssignmentRepository(adapter, tenantId);
 
@@ -903,6 +1167,19 @@ adminUsersRouter.delete('/:id/role-assignments/:assignmentId', async (c) => {
     if (tenantAdminRefusal) {
       return tenantAdminRefusal;
     }
+
+    const stepUpRefused = await requireAdminStepUp(c as never, {
+      operation: 'admin.role.revoke',
+      targetTenantId: tenantId,
+      targetIds: [id, role.id],
+      params: {
+        role: role.id,
+        assignment_id: assignmentId,
+        scope_type: assignment.scope_type,
+        scope_id: assignment.scope_id ?? null,
+      },
+    });
+    if (stepUpRefused) return stepUpRefused;
 
     const removed = await roleAssignmentRepo.removeAssignmentById(
       assignmentId,
@@ -955,8 +1232,8 @@ adminUsersRouter.delete('/:id/roles/:roleId', async (c) => {
     const userRepo = new AdminUserRepository(adapter);
     const roleRepo = new AdminRoleRepository(adapter);
 
-    const id = c.req.param('id')!;
-    const roleId = c.req.param('roleId')!;
+    const id = c.req.param('id');
+    const roleId = c.req.param('roleId');
     const tenantId = getTenantIdFromContext(c);
     const roleAssignmentRepo = new AdminRoleAssignmentRepository(adapter, tenantId);
 
@@ -998,14 +1275,28 @@ adminUsersRouter.delete('/:id/roles/:roleId', async (c) => {
       }
     }
 
+    // Only the role's own assignments go; what the admin holds through a group stays.
     if (role.name === ADMIN_ROLES.TENANT_ADMIN) {
       const tenantAdminRefusal = await ensureTenantKeepsAdmin(c, adapter, tenantId, {
         adminUserId: id,
+        directOnly: true,
       });
       if (tenantAdminRefusal) {
         return tenantAdminRefusal;
       }
     }
+
+    if (held.length === 0) {
+      return createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND);
+    }
+
+    const stepUpRefused = await requireAdminStepUp(c as never, {
+      operation: 'admin.role.revoke',
+      targetTenantId: tenantId,
+      targetIds: [id, roleId],
+      params: { role: roleId },
+    });
+    if (stepUpRefused) return stepUpRefused;
 
     const removed = await roleAssignmentRepo.removeAssignment(
       id,
@@ -1015,7 +1306,7 @@ adminUsersRouter.delete('/:id/roles/:roleId', async (c) => {
       allOfGuards(
         isPlatformAdminRole(role.name) ? roleKeepsHolderGuard(tenantId, roleId, true) : undefined,
         role.name === ADMIN_ROLES.TENANT_ADMIN
-          ? tenantKeepsAdminGuard(tenantId, { adminUserId: id })
+          ? tenantKeepsAdminGuard(tenantId, { adminUserId: id, directOnly: true })
           : undefined
       )
     );

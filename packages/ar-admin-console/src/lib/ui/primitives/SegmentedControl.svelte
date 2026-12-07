@@ -11,7 +11,7 @@
 
 <script lang="ts">
 	import { useChangeMark } from '../save/save-scope';
-	import { t } from '$lib/i18n/i18n.svelte';
+	import { t } from '#lib/i18n/i18n.svelte.js';
 	import { useBusy } from '../busy/busy';
 	import Icon from '../icons/Icon.svelte';
 
@@ -110,6 +110,7 @@
 
 	.segmented__track {
 		display: inline-flex;
+		justify-self: start;
 		max-width: 100%;
 		gap: 2px;
 		padding: 2px;
@@ -121,6 +122,7 @@
 
 	.segmented--block .segmented__track {
 		display: flex;
+		justify-self: stretch;
 	}
 
 	.segmented--block .segment {
@@ -134,7 +136,7 @@
 	}
 
 	/* Changed, not saved yet: the control takes the change colour. */
-	.is-changed .segmented__track {
+	:global(:root[data-change-highlight='on']) .is-changed .segmented__track {
 		background: linear-gradient(var(--changed-bg), var(--changed-bg)), var(--bg-subtle);
 		box-shadow: 0 0 0 3px var(--changed-ring);
 	}

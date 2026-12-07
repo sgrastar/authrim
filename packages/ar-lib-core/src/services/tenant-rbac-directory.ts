@@ -1,7 +1,7 @@
 /**
  * Tenant-wide RBAC reads across the tenant's account databases
  *
- * A tenant's role assignments and organisation memberships are account data, spread over its
+ * A tenant's role assignments and group memberships are account data, spread over its
  * account databases (see tenant-rbac.ts). The admin views that count or list them for the whole
  * tenant read each of those databases (the bounded set of stores the tenant is assigned, each
  * once) and add up or merge what they find. A subject's rows are all in its own account
@@ -96,34 +96,6 @@ export async function countRoleAssignments(
   return total;
 }
 
-/** Organisation memberships by organisation, across the databases; only of `orgIds` when given. */
-export async function countOrganizationMembers(
-  stores: TenantAccountStores,
-  tenantId: string,
-  orgIds?: readonly string[]
-): Promise<Map<string, number>> {
-  const orgBatches = orgIds === undefined ? [null] : batches(orgIds);
-  const total = new Map<string, number>();
-  await Promise.all(
-    stores.map(async (adapter) => {
-      for (const ids of orgBatches) {
-        if (ids?.length === 0) continue;
-        const byOrg = ids ? ` AND org_id IN (${ids.map(() => '?').join(', ')})` : '';
-        addCounts(
-          total,
-          await adapter.query<{ key: string; count: number | null }>(
-            `SELECT org_id AS key, COUNT(*) AS count FROM subject_org_membership
-              WHERE tenant_id = ?${byOrg}
-              GROUP BY org_id`,
-            [tenantId, ...(ids ?? [])]
-          )
-        );
-      }
-    })
-  );
-  return total;
-}
-
 interface NewestFirst {
   id: string;
   created_at: number;
@@ -207,38 +179,75 @@ export async function listRoleAssignmentsPage(
   return { total, items };
 }
 
-export interface OrganizationMemberListRow {
+export interface GroupMemberListRow {
   id: string;
   subject_id: string;
-  org_id: string;
-  membership_type: string;
-  is_primary: number | boolean | null;
+  assignment_source: string;
+  source_ref: string;
+  lifecycle_state: string;
+  starts_at: number | null;
+  expires_at: number | null;
+  stale_after: number | null;
   created_at: number;
 }
 
-/** The members of an organisation, newest first, a page of them. */
-export async function listOrganizationMembersPage(
+/** The membership rows of a group (every source, any state), newest first, a page of them. */
+export async function listGroupMembersPage(
   stores: TenantAccountStores,
   tenantId: string,
-  orgId: string,
+  groupId: string,
   page: { limit: number; offset: number }
-): Promise<AccountStorePage<OrganizationMemberListRow>> {
+): Promise<AccountStorePage<GroupMemberListRow>> {
   const [total, items] = await Promise.all([
     sumCounts(
       stores,
-      'SELECT COUNT(*) AS count FROM subject_org_membership WHERE tenant_id = ? AND org_id = ?',
-      [tenantId, orgId]
+      'SELECT COUNT(*) AS count FROM group_memberships WHERE tenant_id = ? AND group_id = ?',
+      [tenantId, groupId]
     ),
     newestFirstPage(stores, page, (adapter, limit, offset) =>
-      adapter.query<OrganizationMemberListRow>(
-        `SELECT id, subject_id, org_id, membership_type, is_primary, created_at
-           FROM subject_org_membership
-          WHERE tenant_id = ? AND org_id = ?
+      adapter.query<GroupMemberListRow>(
+        `SELECT id, subject_id, assignment_source, source_ref, lifecycle_state, starts_at,
+                expires_at, stale_after, created_at
+           FROM group_memberships
+          WHERE tenant_id = ? AND group_id = ?
           ORDER BY created_at DESC, id DESC
           LIMIT ? OFFSET ?`,
-        [tenantId, orgId, limit, offset]
+        [tenantId, groupId, limit, offset]
       )
     ),
   ]);
   return { total, items };
+}
+
+/**
+ * Subjects whose membership in the group holds now (active, started, not expired, not stale: the
+ * conditions `resolveSubjectGroups` applies), by group, across the databases.
+ */
+export async function countGroupMembers(
+  stores: TenantAccountStores,
+  tenantId: string,
+  groupIds: readonly string[],
+  nowSeconds: number = Math.floor(Date.now() / 1000)
+): Promise<Map<string, number>> {
+  const total = new Map<string, number>();
+  await Promise.all(
+    stores.map(async (adapter) => {
+      for (const ids of batches(groupIds)) {
+        addCounts(
+          total,
+          await adapter.query<{ key: string; count: number | null }>(
+            `SELECT group_id AS key, COUNT(DISTINCT subject_id) AS count FROM group_memberships
+              WHERE tenant_id = ? AND lifecycle_state = 'active'
+                AND (starts_at IS NULL OR starts_at <= ?)
+                AND (expires_at IS NULL OR expires_at > ?)
+                AND (stale_after IS NULL OR stale_after > ?)
+                AND group_id IN (${ids.map(() => '?').join(', ')})
+              GROUP BY group_id`,
+            [tenantId, nowSeconds, nowSeconds, nowSeconds, ...ids]
+          )
+        );
+      }
+    })
+  );
+  return total;
 }

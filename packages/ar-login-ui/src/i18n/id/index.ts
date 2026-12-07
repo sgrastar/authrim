@@ -2,6 +2,22 @@ import { createTranslation } from '../create-translation';
 import completion from './completion';
 
 const id = createTranslation({
+	consent_statement_agree: 'Saya menyetujui {title}',
+	consent_statement_read: 'Baca {title}',
+	consent_statement_newTab: '(terbuka di tab baru)',
+	consent_statement_open: 'Buka',
+	consent_statement_openLabel: 'Buka {title}',
+	consent_statement_agreeButton: 'Saya setuju',
+	consent_statement_close: 'Tutup',
+	consent_statement_scrollHint: 'Gulir sampai akhir untuk menyetujui.',
+	statement_pageVersion: 'Versi {date}',
+	statement_pageCurrent: 'Versi saat ini',
+	statement_pageOlder: 'Ini adalah versi sebelumnya.',
+	statement_pageShowCurrent: 'Lihat versi saat ini',
+	statement_pageVersions: 'Versi yang dipublikasikan',
+	statement_pageExternal: 'Dokumen ini dipublikasikan di situs lain.',
+	statement_pageNotFound: 'Pernyataan ini tidak ditemukan.',
+	statement_pageUnavailable: 'Pernyataan tidak dapat dimuat. Coba lagi nanti.',
 	account_guestLogoutWarning:
 		'Setelah keluar, Anda tidak dapat kembali ke akun tamu ini. Daftar terlebih dahulu untuk mempertahankan akses ke akun dan data Anda. Tetap keluar?',
 	account_guestTitle: 'Daftarkan akun Anda',
@@ -14,7 +30,7 @@ const id = createTranslation({
 	account_guestCode: 'Kode verifikasi',
 	account_guestConfirm: 'Konfirmasi pendaftaran',
 	account_guestPending:
-		'Pendaftaran sedang diproses. Anda dapat mencoba lagi untuk memeriksa penyelesaiannya.',
+		'Pendaftaran sedang berlangsung. Coba lagi untuk memeriksa apakah sudah selesai.',
 	account_guestRetry: 'Coba lagi',
 	account_guestError:
 		'Pendaftaran tidak dapat diselesaikan. Periksa kode verifikasi atau coba lagi.',
@@ -29,7 +45,7 @@ const id = createTranslation({
 	login_guestNoExpiry: 'Penghapusan otomatis tidak dijadwalkan untuk akun tamu baru.',
 
 	...completion,
-	app_subtitle: 'Identitas dan akses di mana saja.',
+	app_subtitle: 'Akun Anda, tetap aman.',
 	dialog_cancel: 'Batal',
 	dialog_close: 'Tutup',
 	language_switch: 'Ganti bahasa',
@@ -68,7 +84,7 @@ const id = createTranslation({
 	account_refresh: 'Muat ulang',
 	account_reauth: 'Autentikasi ulang',
 	account_reauthRequired:
-		'Autentikasi terbaru diperlukan. Lakukan autentikasi ulang dan coba lagi.',
+		'Diperlukan proses masuk terbaru. Verifikasi identitas Anda, lalu coba lagi.',
 	account_reauthTitle: 'Autentikasi ulang',
 	account_reauthDescription:
 		'Konfirmasikan identitas Anda sebelum melanjutkan operasi sensitif ini.',
@@ -152,13 +168,14 @@ const id = createTranslation({
 	account_reauthTotpCodePlaceholder: 'Kode 6 atau 8 digit',
 	account_actionFailed: 'Operasi gagal',
 	account_remainingLoginMethodRequired: 'Tambahkan metode login lain sebelum menghapus metode ini.',
-	account_activityIncomplete: 'Hasil aktivitas belum lengkap. Coba lagi nanti.',
+	account_activityIncomplete: 'Tidak dapat memuat semua aktivitas. Coba lagi nanti.',
 	account_activityLoadMore: 'Muat aktivitas sebelumnya',
 	account_activityTitle: 'Aktivitas',
 	account_operationNameUpdated: 'Nama diubah',
 	account_operationPasskeyCreated: 'Passkey ditambahkan',
 	account_operationPasskeyUpdated: 'Passkey diganti nama',
 	account_operationPasskeyDeleted: 'Passkey dihapus',
+	account_operationConsentWithdrawn: 'Persetujuan untuk layanan ditarik',
 	account_operationSessionRevoked: 'Sesi diakhiri',
 	account_operationGuestCreated: 'Akun tamu dibuat',
 	account_operationGuestUpgradeFailed: 'Pendaftaran tamu gagal',
@@ -177,7 +194,6 @@ const id = createTranslation({
 	account_operationTotpBackupCodesRegenerated: 'Kode cadangan dibuat ulang',
 	account_operationTotpReauthenticated: 'Diautentikasi ulang dengan aplikasi autentikator',
 	account_launcherTitle: 'Aplikasi saya',
-	account_launcherDescription: 'Cari dan buka aplikasi yang tersedia untuk Anda.',
 	account_launcherLoadFailed: 'Aplikasi tidak dapat dimuat.',
 	account_launcherEmpty: 'Tidak ada aplikasi yang tersedia.',
 	account_launcherSearch: 'Cari aplikasi',
@@ -196,6 +212,15 @@ const id = createTranslation({
 	account_consentExpiresAt: 'Berakhir',
 	account_consentNoExpiry: 'Tanpa masa berlaku',
 	account_consentPolicyVersions: 'Versi kebijakan',
+	account_consentInformationRelease: 'Informasi yang diberikan',
+	account_consentInformationRefused: 'Ditolak',
+	account_consentInformationDeclined: 'Tidak diberikan',
+	account_consentInformationNone: 'Tidak ada',
+	account_consentInformationTrusted: 'Semua yang diminta layanan (layanan tepercaya)',
+	account_consentInformationRequiredOnly: 'Hanya item wajib (layanan tidak menanyakan)',
+	account_consentInformationNotRecorded:
+		'Belum ditentukan (Anda akan ditanya saat masuk berikutnya)',
+	account_consentInformationSuperseded: '(diubah: Anda akan ditanya saat masuk berikutnya)',
 	account_consentPrivacyPolicy: 'Kebijakan privasi',
 	account_consentTerms: 'Ketentuan',
 	account_consentVersion: 'Persetujuan',
@@ -209,6 +234,17 @@ const id = createTranslation({
 	account_consentSelectedOnce: 'Hanya kali ini',
 	account_consentSelectedAlways: 'Selalu izinkan',
 	account_consentSelectedNone: 'Jangan izinkan',
+	account_consentWithdraw: 'Cabut persetujuan',
+	account_consentWithdrawFor: 'Cabut persetujuan untuk {name}',
+	account_consentWithdrawConfirmService:
+		'Cabut persetujuan Anda untuk {name}? Layanan akan meminta persetujuan lagi saat Anda menggunakannya berikutnya, dan Anda mungkin keluar dari layanan tersebut.',
+	account_consentWithdrawConfirmSamlSp:
+		'Cabut persetujuan Anda untuk {name}? Layanan akan bertanya lagi saat Anda masuk berikutnya.',
+	account_consentWithdrawConfirmStatement:
+		'Cabut persetujuan Anda atas {name}? Jika wajib, Anda akan diminta menyetujuinya lagi saat masuk berikutnya.',
+	account_consentWithdrawn: 'Persetujuan telah dicabut.',
+	account_consentWithdrawGone: 'Persetujuan ini sudah tidak aktif. Daftar telah diperbarui.',
+	account_consentWithdrawFailed: 'Persetujuan tidak dapat dicabut. Coba lagi.',
 	login_title: 'Selamat datang kembali',
 	login_subtitle: 'Masuk ke akun Anda',
 	login_signInWithPasskey: 'Masuk dengan Passkey',
@@ -227,6 +263,10 @@ const id = createTranslation({
 	login_directoryPasswordLabel: 'Kata sandi',
 	login_directoryPasswordPlaceholder: 'Kata sandi',
 	login_createAccount: 'Belum punya akun? Buat akun',
+	login_accountNotFound: 'Tidak ada akun yang memakai alamat ini',
+	login_accountNotFoundSignUp: 'Daftar',
+	login_backToApp: 'Kembali ke aplikasi',
+	login_cancelFailed: 'Tidak dapat kembali ke aplikasi. Coba lagi.',
 	login_errorEmailRequired: 'Alamat email wajib diisi',
 	login_errorEmailInvalid: 'Masukkan alamat email yang valid',
 	login_errorDirectoryUsernameRequired: 'Nama pengguna wajib diisi',
@@ -241,7 +281,7 @@ const id = createTranslation({
 	login_humanVerificationLoadFailed:
 		'Pemeriksaan keamanan tidak dapat dimuat. Muat ulang halaman dan coba lagi.',
 	login_humanVerificationUnavailable:
-		'Verifikasi manusia saat ini tidak tersedia. Hubungi administrator Anda.',
+		'Pemeriksaan keamanan saat ini tidak tersedia. Hubungi administrator Anda.',
 	login_noMethodsAvailable:
 		'Tidak ada metode autentikasi yang aktif untuk organisasi ini. Hubungi administrator.',
 	login_passkeyPreparing: 'Menyiapkan autentikasi Passkey.',
@@ -274,14 +314,14 @@ const id = createTranslation({
 	discover_error_manualRequired:
 		'Organisasi tidak dapat ditentukan secara otomatis. Masukkan kode atau pengenal organisasi.',
 	discover_error_invitationUnresolved: 'Undangan tidak dapat diproses.',
-	discover_error_resolveFailed: 'Organisasi tidak dapat ditentukan',
+	discover_error_resolveFailed: 'Organisasi tidak dapat ditentukan.',
 	header_signUp: 'Daftar',
 	header_login: 'Masuk',
 	header_logout: 'Keluar',
 	logout_completeTitle: 'Anda telah keluar',
-	logout_completeDescription: 'Sesi Anda telah berakhir dengan aman.',
+	logout_completeDescription: 'Sesi Anda telah berakhir.',
 	landing_metaDescription:
-		'Authrim — penyedia OpenID Connect modern yang dibangun dengan Cloudflare Workers.',
+		'Authrim adalah penyedia OpenID Connect yang dibangun di atas Cloudflare Workers.',
 	landing_providerBadge: 'Penyedia OpenID Connect',
 	register_title: 'Buat akun Anda',
 	register_subtitle: 'Mulai menggunakan Authrim',
@@ -302,12 +342,18 @@ const id = createTranslation({
 	register_passkeyVerifying: 'Memverifikasi hasil pendaftaran.',
 	consent_privacyPolicy: 'Kebijakan Privasi',
 	consent_termsOfService: 'Ketentuan Layanan',
+	emailCode_instructions:
+		'Masukkan kode 6 digit dari email Anda. Periksa email untuk mengetahui kapan kode kedaluwarsa.',
 	emailCode_errorInvalid: 'Kode tidak valid atau kedaluwarsa',
 	emailCode_verifyButton: 'Verifikasi',
 	emailCode_resendButton: 'Kirim ulang kode',
 	emailCode_resendTimer: 'Kirim ulang dalam {seconds} dtk',
 	emailCode_digitLabel: 'Digit {position} dari 6',
 	consent_items_required_title: 'Persetujuan wajib',
+	consent_item_version_updated: 'Diperbarui dari {oldVersion} ke {newVersion}',
+	consent_release_hint:
+		'Item yang ditandai Wajib selalu dibagikan saat Anda melanjutkan. Hapus centang pada item opsional yang tidak ingin Anda bagikan.',
+	error_title: 'Terjadi kesalahan',
 	error_invalid_request: 'Parameter wajib tidak ada atau permintaan tidak valid',
 	error_access_denied: 'Anda menolak permintaan otorisasi',
 	error_server_error: 'Server otorisasi mengalami kesalahan tak terduga',
@@ -337,9 +383,42 @@ const id = createTranslation({
 	login_extError_callbackFailed_message: 'Terjadi kesalahan saat autentikasi. Coba lagi.',
 	login_extError_reauthNotProven_title: 'Masuk tidak terkonfirmasi',
 	login_extError_reauthNotProven_message:
-		'Penyedia masuk Anda tidak mengonfirmasi bahwa Anda masuk lagi. Masuk lagi atau pilih metode lain.',
+		'Penyedia identitas Anda tidak mengonfirmasi proses masuk terbaru. Coba masuk lagi atau pilih metode lain.',
 	login_extError_default_title: 'Kesalahan autentikasi',
-	login_extError_default_message: 'Terjadi kesalahan saat autentikasi eksternal.'
+	login_extError_default_message: 'Terjadi kesalahan saat autentikasi eksternal.',
+	lite_javascriptRequired:
+		'Halaman ini menjalankan pemeriksaan keamanan di browser Anda. Aktifkan JavaScript, lalu muat ulang halaman.',
+	lite_passkeyUnsupported:
+		'Browser ini tidak dapat menggunakan Passkey di sini. Pilih cara lain untuk masuk.',
+	lite_socialStarted:
+		'Masuk dengan akun eksternal telah dimulai dari halaman ini. Untuk masuk dengan cara lain, mulai lagi.',
+	lite_passkeyFailed:
+		'Masuk dengan Passkey tidak selesai. Coba lagi, atau pilih cara lain untuk masuk.',
+	lite_provisioningWait: 'Akun Anda sedang disiapkan. Tunggu sebentar, lalu pilih Lanjutkan.',
+	lite_provisioningFailed: 'Akun Anda tidak dapat disiapkan. Mulai lagi.',
+	lite_reauthSessionEnded:
+		'Sesi tempat halaman ini dibuka telah berakhir atau berubah. Masuk lagi.',
+	lite_reauthAnotherWay: 'Gunakan cara lain',
+	tenantDeleted_title: 'Halaman masuk ini tidak lagi tersedia',
+	tenantDeleted_description:
+		'Layanan pemilik halaman ini telah dihapus. Anda tidak dapat lagi masuk di sini.',
+	tenantDeleted_autoRemoved:
+		'Kami telah meminta perangkat ini menghapus Passkey yang disimpan untuk halaman ini.',
+	tenantDeleted_chooseHint:
+		'Jika Passkey untuk halaman ini masih tersimpan di perangkat ini, Anda dapat memilihnya agar dihapus.',
+	tenantDeleted_chooseButton: 'Hapus Passkey yang tersimpan',
+	tenantDeleted_chosenRemoved: 'Kami telah meminta perangkat ini menghapus Passkey tersebut.',
+	tenantDeleted_manualHint:
+		'Passkey pada kunci keamanan, atau di aplikasi yang tidak dapat dijangkau browser ini, harus dihapus dari pengaturan kunci atau aplikasi tersebut.',
+	federation_picker_pageTitle: 'Choose your institution',
+	federation_picker_title: 'Choose your institution',
+	federation_picker_subtitle: 'Search for the institution you belong to and sign in through it.',
+	federation_picker_searchLabel: 'Institution name',
+	federation_picker_searchPlaceholder: 'Start typing the institution name',
+	federation_picker_noResults: 'No institution matches your search.',
+	federation_picker_loadError: 'The list of institutions could not be loaded. Try again later.',
+	federation_picker_more: 'Showing the first results. Narrow the search to find others.',
+	federation_picker_back: 'Back to sign in'
 });
 
 export default id;

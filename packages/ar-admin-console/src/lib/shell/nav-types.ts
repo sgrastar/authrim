@@ -1,5 +1,5 @@
-import type { MessageKey } from '$lib/i18n/messages/ja';
-import type { IconName } from '$lib/ui/icons/icons';
+import type { MessageKey } from '#lib/i18n/messages/ja.js';
+import type { IconName } from '#lib/ui/icons/icons.js';
 import type { NavRequirement } from './nav-access';
 
 /** Which kind of subject an area manages. Drives the accent colour of the category. */
@@ -17,7 +17,6 @@ export type PlatformTreatment = 'inherit' | 'lookup' | 'tenant' | 'template';
 export interface NavItem {
 	id: string;
 	label: MessageKey;
-	icon: IconName;
 	/**
 	 * The page owns the left column, so no left nav is shown. Service flows: the list needs
 	 * the width, and the flow editor puts the flow diagram there instead.
@@ -29,7 +28,19 @@ export interface NavItem {
 	badge?: string;
 	/** What the page needs; admins who could not use it do not see the item (nav-access.ts). */
 	requires?: NavRequirement;
-	legacyRoutes: readonly string[];
+	/**
+	 * The page has pages of its own one level down (`…/<item>/<id>`, a record's editor): they are
+	 * shown as the item, in its place in the navigation. Other paths under the item are unknown.
+	 */
+	details?: boolean;
+	/**
+	 * The captioned group the item belongs to: a small caption is drawn above the first visible
+	 * item of each run of items sharing the key. Items without it follow the previous group's
+	 * items without a caption (use `spaced` to set one apart).
+	 */
+	group?: MessageKey;
+	/** A little room above the item, to set it apart from the group above (no caption). */
+	spaced?: boolean;
 }
 
 export interface NavArea {
@@ -39,7 +50,6 @@ export interface NavArea {
 	scope: AreaScope;
 	badge?: string;
 	children: readonly NavItem[];
-	legacyRoutes: readonly string[];
 }
 
 export interface TopEntry {

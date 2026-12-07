@@ -1,4 +1,5 @@
-import { adminFetch } from '$lib/api/admin-request';
+import type { InformationReleaseConsentSetting } from '#lib/api/admin-clients.js';
+import { adminFetch } from '#lib/api/admin-request.js';
 
 const API_BASE_URL = import.meta.env.PUBLIC_API_BASE_URL || '';
 
@@ -125,12 +126,6 @@ export interface SAMLAttributeReleaseRule {
 }
 
 export type SAMLJitEmailLinkingPolicy = 'email_linking' | 'jit_create_only' | 'disabled';
-export type AttributeReleaseConsentMode = 'once' | 'every_time' | 'until_attributes_change';
-export type SAMLAttributeReleaseConfirmationCompatibility = 'uapprove' | 'custom';
-export type SAMLAttributeReleaseConfirmationValueDisplay =
-	| 'names'
-	| 'masked_values'
-	| 'full_values';
 export type SAMLDestinationFieldReleaseMode = 'required' | 'optional' | 'hidden';
 
 export type SAMLMinimumIal = 'IAL1' | 'IAL2' | 'IAL3';
@@ -179,16 +174,8 @@ export interface SAMLProviderConfig {
 	attributeReleasePolicy?: {
 		attributes: SAMLAttributeReleaseRule[];
 	};
-	attributeReleaseConsent?: {
-		enabled: boolean;
-		mode: AttributeReleaseConsentMode;
-	};
-	attributeReleaseConfirmation?: {
-		compatibilityMode?: SAMLAttributeReleaseConfirmationCompatibility;
-		valueDisplay?: SAMLAttributeReleaseConfirmationValueDisplay;
-		templateStatementId?: string;
-		buttonLabel?: string;
-	};
+	/** Shared consent screen setting; absent = ask once, show values. */
+	informationReleaseConsent?: InformationReleaseConsentSetting;
 	identityMapping?: {
 		fieldMappingSetId?: string;
 		fieldMappingVersionId?: string;
@@ -1063,10 +1050,9 @@ export const adminSAMLAPI = {
 	},
 
 	async listFederationTrustProfiles(): Promise<{ profiles: SAMLFederationTrustProfile[] }> {
-		const response = await adminFetch(
-			`${API_BASE_URL}/api/admin/field-mapping/federation-trust-sources`,
-			{ method: 'GET' }
-		);
+		const response = await adminFetch(`${API_BASE_URL}/api/admin/federation/trust-sources`, {
+			method: 'GET'
+		});
 
 		if (!response.ok) {
 			throw await handleAPIError(response, 'Failed to list federation trust profiles');
@@ -1091,14 +1077,11 @@ export const adminSAMLAPI = {
 		request: SAMLFederationTrustProfileRequest
 	): Promise<SAMLFederationTrustProfile> {
 		const sourceRequest = await buildFederationTrustSourceRequest(request);
-		const response = await adminFetch(
-			`${API_BASE_URL}/api/admin/field-mapping/federation-trust-sources`,
-			{
-				method: 'POST',
-				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify(sourceRequest)
-			}
-		);
+		const response = await adminFetch(`${API_BASE_URL}/api/admin/federation/trust-sources`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify(sourceRequest)
+		});
 
 		if (!response.ok) {
 			throw await handleAPIError(response, 'Failed to create federation trust profile');
@@ -1123,7 +1106,7 @@ export const adminSAMLAPI = {
 	): Promise<SAMLFederationTrustProfile> {
 		const sourceRequest = await buildFederationTrustSourceRequest(request, id);
 		const response = await adminFetch(
-			`${API_BASE_URL}/api/admin/field-mapping/federation-trust-sources/${encodeURIComponent(id)}`,
+			`${API_BASE_URL}/api/admin/federation/trust-sources/${encodeURIComponent(id)}`,
 			{
 				method: 'PUT',
 				headers: { 'Content-Type': 'application/json' },
@@ -1150,7 +1133,7 @@ export const adminSAMLAPI = {
 
 	async deleteFederationTrustProfile(id: string): Promise<{ success: boolean }> {
 		const response = await adminFetch(
-			`${API_BASE_URL}/api/admin/field-mapping/federation-trust-sources/${encodeURIComponent(id)}`,
+			`${API_BASE_URL}/api/admin/federation/trust-sources/${encodeURIComponent(id)}`,
 			{ method: 'DELETE' }
 		);
 

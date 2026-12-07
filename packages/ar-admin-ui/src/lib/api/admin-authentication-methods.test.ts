@@ -21,20 +21,20 @@ const {
 	}
 }));
 
-vi.mock('$lib/api/admin-settings', () => ({
+vi.mock('#lib/api/admin-settings.js', () => ({
 	SettingsConflictError: class SettingsConflictError extends Error {},
 	adminSettingsAPI: mockAdminSettingsAPI
 }));
 
-vi.mock('$lib/api/admin-external-providers', () => ({
+vi.mock('#lib/api/admin-external-providers.js', () => ({
 	adminExternalProvidersAPI: mockAdminExternalProvidersAPI
 }));
 
-vi.mock('$lib/api/admin-saml', () => ({
+vi.mock('#lib/api/admin-saml.js', () => ({
 	adminSAMLAPI: mockAdminSAMLAPI
 }));
 
-vi.mock('$lib/api/admin-directory-connectors', () => ({
+vi.mock('#lib/api/admin-directory-connectors.js', () => ({
 	adminDirectoryConnectorsAPI: mockAdminDirectoryConnectorsAPI
 }));
 
@@ -189,6 +189,47 @@ describe('adminAuthenticationMethodsAPI', () => {
 		expect(saved[0]).toMatchObject({ id: 'entra', reauthAcceptWithoutAuthTime: true });
 		expect(saved[1]).toMatchObject({ id: 'github', reauthEnabled: false });
 		expect(saved[1]).not.toHaveProperty('reauthAcceptWithoutAuthTime');
+	});
+
+	it('keeps the switches of a federation source when it saves what it shows', async () => {
+		const federation = {
+			id: 'saml-federation:fed_1',
+			providerId: 'fed_1',
+			loginEnabled: false,
+			signupEnabled: true,
+			reauthEnabled: false
+		};
+		mockAdminSettingsAPI.getSettings.mockResolvedValue({
+			version: 'v1',
+			values: {
+				'authentication-methods.external_provider_usage': JSON.stringify([
+					{ id: 'github', providerId: 'p-github', loginEnabled: true },
+					federation
+				])
+			}
+		});
+		const result = await adminAuthenticationMethodsAPI.get('tenant-a');
+		// The screen does not list a federation source.
+		expect(result.externalProviderUsages.map((usage) => usage.id)).not.toContain(
+			'saml-federation:fed_1'
+		);
+
+		mockAdminSettingsAPI.updateSettings.mockResolvedValue({ version: 'v2', values: {} });
+		await adminAuthenticationMethodsAPI.update(
+			result.settings,
+			result.builtIn,
+			result.directoryPassword,
+			result.humanVerification,
+			[],
+			result.externalProviderUsages,
+			'tenant-a'
+		);
+		const saved = JSON.parse(
+			mockAdminSettingsAPI.updateSettings.mock.calls.at(-1)?.[1].set[
+				'authentication-methods.external_provider_usage'
+			]
+		) as Array<Record<string, unknown>>;
+		expect(saved.find((entry) => entry.id === 'saml-federation:fed_1')).toEqual(federation);
 	});
 
 	it("never shows another provider's entry that once had the same slug", async () => {

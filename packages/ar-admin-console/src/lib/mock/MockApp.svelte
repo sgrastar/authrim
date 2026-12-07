@@ -1,17 +1,21 @@
 <script lang="ts">
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
-	import { i18n } from '$lib/i18n/i18n.svelte';
-	import { adminAccess } from '$lib/access/admin-access.svelte';
-	import { persona } from '$lib/access/personas';
-	import AppShell from '$lib/shell/AppShell.svelte';
-	import { isStandalonePath, resolveNavPath } from '$lib/shell/nav';
-	import PlaceholderPage from '$lib/shell/PlaceholderPage.svelte';
-	import { overrideLanguageChange } from '$lib/shell/language';
-	import type { ScopeOption } from '$lib/shell/ScopeSwitcher.svelte';
-	import EmptyState from '$lib/ui/patterns/EmptyState.svelte';
-	import Page from '$lib/ui/templates/Page.svelte';
-	import { mockAccount, mockNotifications, mockScopes } from './fixtures/shell';
+	import { i18n } from '#lib/i18n/i18n.svelte.js';
+	import { tenantsAccess } from '#lib/access/access.js';
+	import { adminAccess } from '#lib/access/admin-access.svelte.js';
+	import { persona } from '#lib/access/personas.js';
+	import AppShell from '#lib/shell/AppShell.svelte';
+	import { TENANT_LIST_PATH } from '#lib/shell/scope-options.js';
+	import { isStandalonePath, resolveNavPath } from '#lib/shell/nav.js';
+	import PlaceholderPage from '#lib/shell/PlaceholderPage.svelte';
+	import StepUpDialog from '#lib/shell/StepUpDialog.svelte';
+	import { overrideLanguageChange } from '#lib/shell/language.js';
+	import type { ScopeOption } from '#lib/shell/ScopeSwitcher.svelte';
+	import EmptyState from '#lib/ui/patterns/EmptyState.svelte';
+	import Page from '#lib/ui/templates/Page.svelte';
+	import { mockNoticeInbox } from './fixtures/notices';
+	import { mockAccount, mockScopes } from './fixtures/shell';
 	import { consoleToMockHref, DEFAULT_PERSONA, mockToConsolePath, withPersona } from './paths';
 	import { mockPageFor } from './registry';
 
@@ -39,11 +43,26 @@
 	const known = $derived(resolveNavPath(consolePath));
 	const location = $derived(known ?? resolveNavPath('/admin')!);
 	const standalone = $derived(isStandalonePath(consolePath));
-	const loader = $derived(known ? mockPageFor(consolePath) : undefined);
+	// A record's page under an item that has them (…/branding/<id>) is the item's page, which reads
+	// the record from the address.
+	const recordOf = (path: string) => path.replace(/\/+$/, '').split('/').pop() ?? '';
+	const loader = $derived(
+		!known
+			? undefined
+			: (mockPageFor(consolePath) ??
+					(known.item?.details && recordOf(consolePath) !== known.item.id
+						? mockPageFor(consolePath.replace(/\/+$/, '').replace(/\/[^/]+$/, ''))
+						: undefined))
+	);
 
 	let tenant = $state('acme');
-	let dismissed = $state<string[]>([]);
-	const notifications = $derived(mockNotifications.filter((item) => !dismissed.includes(item.id)));
+	// The header reads the same in-memory notices as the Notifications page.
+	// Read again for another persona: platform notices are only a platform admin's.
+	$effect(() => {
+		void personaId;
+		void mockNoticeInbox.refresh({ reset: true });
+	});
+	$effect(() => mockNoticeInbox.start());
 	const currentScopeId = $derived(location.kind === 'platform' ? 'platform' : tenant);
 
 	async function selectScope(option: ScopeOption) {
@@ -104,15 +123,18 @@
 >
 	<AppShell
 		{location}
+		path={page.url.pathname}
 		scopes={mockScopes}
+		tenantListHref={tenantsAccess(adminAccess.current).read ? TENANT_LIST_PATH : undefined}
 		{currentScopeId}
 		onscope={selectScope}
 		account={mockAccount}
 		onsignout={() => {}}
 		{standalone}
-		{notifications}
-		ondismiss={(id) => (dismissed = [...dismissed, id])}
+		notifications={mockNoticeInbox.notifications}
+		ondismiss={(id) => mockNoticeInbox.dismiss(id)}
 		{banner}
+		built={(href) => mockPageFor(href) !== undefined}
 	>
 		{#key consolePath}
 			{#if !known}
@@ -133,6 +155,8 @@
 			{/if}
 		{/key}
 	</AppShell>
+	<!-- As in the console: operations that need a step-up ask here first. -->
+	<StepUpDialog />
 </div>
 
 <style>

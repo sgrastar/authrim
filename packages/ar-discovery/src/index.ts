@@ -1,3 +1,4 @@
+import { webauthnRelatedOriginsHandler } from './webauthn-related-origins';
 import { runSamlDrCoveredFetch } from '@authrim/ar-lib-core/services/tenant-portability/saml-dr-writer';
 import { Hono } from 'hono';
 import { cors } from 'hono/cors';
@@ -16,6 +17,7 @@ import {
 import { discoveryHandler } from './discovery';
 import { jwksHandler } from './jwks';
 import { webfingerHandler } from './webfinger';
+import { passkeyEndpointsHandler } from './passkey-endpoints';
 import {
   adminAgentAuthorizationServerMetadataHandler,
   agentProtectedResourceMetadataHandler,
@@ -102,6 +104,10 @@ app.get('/.well-known/webfinger', webfingerHandler);
 // JWKS endpoint (JSON Web Key Set)
 app.get('/.well-known/jwks.json', jwksHandler);
 
+// W3C A Well-Known URL for Passkey Endpoints (404 while passkey sign-in or the account page is off)
+app.get('/.well-known/passkey-endpoints', passkeyEndpointsHandler);
+app.get('/.well-known/webauthn', webauthnRelatedOriginsHandler);
+
 // 404 handler
 app.notFound((c) => {
   return c.json({ error: 'not_found', message: 'The requested resource was not found' }, 404);
@@ -110,7 +116,7 @@ app.notFound((c) => {
 // Error handler
 app.onError((err, c) => {
   const log = getLogger(c).module('DISCOVERY');
-  log.error('Unhandled error in discovery service', { error: err.message }, err as Error);
+  log.error('Unhandled error in discovery service', { error: err.message }, err);
   return c.json({ error: 'server_error', error_description: 'An unexpected error occurred' }, 500);
 });
 
@@ -121,5 +127,11 @@ app.fetch = (request, env, context) =>
     Promise.resolve(unguardedFetch(request, coveredEnv, coveredContext))
   );
 export const SAML_DR_WRITER_SURFACES = ['fetch'] as const;
+/** Read-only RPC: no tenant data is written, so no SAML DR admission is taken. */
+export const SAML_DR_READ_ONLY_SURFACES = [
+  'rpc:TenantHostEntrypoint.resolveTenantForHost',
+  'rpc:TenantHostEntrypoint.isRegisteredClientOrigin',
+] as const;
 export default app;
 export { RuntimeSmokeEntrypoint } from '@authrim/ar-lib-core';
+export { TenantHostEntrypoint } from './tenant-host-entrypoint';

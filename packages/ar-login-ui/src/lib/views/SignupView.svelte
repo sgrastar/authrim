@@ -58,15 +58,16 @@
 <script lang="ts">
 	/**
 	 * The account-creation page, as the person sees it inside the page shell. The route
-	 * (`src/routes/signup`) owns the state, validation, the requests, WebAuthn and the redirects;
+	 * (`src/routes/(main)/signup`) owns the state, validation, the requests, WebAuthn and the redirects;
 	 * this view only draws what it is given and reports what the person does.
 	 */
-	import { Button, Input, Card, Alert } from '$lib/components';
-	import AuthSwitchLink from '$lib/components/AuthSwitchLink.svelte';
-	import RuntimeScreen from '$lib/components/RuntimeScreen.svelte';
+	import { Button, Input, Card, Alert } from '#lib/components/index.js';
+	import AuthSwitchLink from '#lib/components/AuthSwitchLink.svelte';
+	import { screenHasPart } from '#lib/authrim/screen-parts.js';
+	import RuntimeScreen from '#lib/components/RuntimeScreen.svelte';
 	import { LL } from '$i18n/i18n-svelte';
-	import { handleCodeEnterKey } from '$lib/utils/code-enter-key';
-	import type { RuntimeAuthMethod } from '$lib/authrim/runtime-auth-handles';
+	import { handleCodeEnterKey } from '#lib/utils/code-enter-key.js';
+	import type { RuntimeAuthMethod } from '#lib/authrim/runtime-auth-handles.js';
 	import type {
 		EmailVerificationView,
 		ExternalProviderButton,
@@ -132,6 +133,10 @@
 		onDismissRuntimeFlowError?: () => void;
 		onRuntimeFieldValueChange?: (field: string, value: string | boolean) => void;
 		onRuntimeAuthAction?: (method: RuntimeAuthMethod, action?: RuntimeAuthAction) => void;
+		/** A link part that goes back to a screen of the Flow was chosen (its key). */
+		onRuntimeBack?: (screenKey: string) => void;
+		/** A link part that leaves the screen by an exit was chosen (the handle it submits with). */
+		onRuntimeExit?: (handle: string) => void;
 		onConsentDecisionChange?: (statementId: string, checked: boolean) => void;
 		onDestinationFieldDecisionChange?: (fieldKey: string, checked: boolean) => void;
 		onConsentSelectedValueChange?: (statementId: string, value: string) => void;
@@ -202,6 +207,8 @@
 		onDismissRuntimeFlowError,
 		onRuntimeFieldValueChange,
 		onRuntimeAuthAction,
+		onRuntimeBack,
+		onRuntimeExit,
 		onConsentDecisionChange,
 		onDestinationFieldDecisionChange,
 		onConsentSelectedValueChange,
@@ -331,6 +338,7 @@
 					<div class="runtime-screen-step mb-4">
 						<RuntimeScreen
 							screen={runtimeStep.screen}
+							switchLinkHref={loginHref ?? ''}
 							headingOverride={title}
 							disabled={busy}
 							authMethodMode="signup"
@@ -364,6 +372,12 @@
 							emailVerificationProtocolEnabled={emailVerification.enabled}
 							onFieldValueChange={onRuntimeFieldValueChange}
 							onAuthAction={onRuntimeAuthAction}
+							backScreens={runtime.backScreens ?? []}
+							onBack={onRuntimeBack}
+							onNext={runtimeStep.isAuthStep || !runtime.consentReady
+								? undefined
+								: () => onRuntimeContinue?.()}
+							onExit={onRuntimeExit}
 							onExternalProviderAction={onExternalProvider}
 							{onConsentDecisionChange}
 							{onDestinationFieldDecisionChange}
@@ -666,19 +680,19 @@
 					{$LL.register_termsAgreement()}
 				</p>
 			{/if}
+
+			<!-- Sign In Link: the last line of the card, for a screen that has no link part of its own -->
+			{#if loginHref && !(runtimeStep && !invitationEmailCode && screenHasPart(runtimeStep.screen, 'auth_switch_link'))}
+				<p class="auth-bottom-link auth-bottom-link--in-card">
+					<AuthSwitchLink
+						href={loginHref}
+						label={$LL.register_alreadyHaveAccount()}
+						loadingLabel={$LL.common_loading()}
+					/>
+				</p>
+			{/if}
 		</Card>
 	</form>
-{/if}
-
-<!-- Sign In Link -->
-{#if loginHref}
-	<p class="auth-bottom-link">
-		<AuthSwitchLink
-			href={loginHref}
-			label={$LL.register_alreadyHaveAccount()}
-			loadingLabel={$LL.common_loading()}
-		/>
-	</p>
 {/if}
 
 <style>
@@ -721,7 +735,7 @@
 
 	.custom-field-error {
 		font-size: 0.8125rem;
-		color: var(--danger);
+		color: var(--danger-fg, var(--danger));
 		margin-top: 6px;
 	}
 

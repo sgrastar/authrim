@@ -1,22 +1,43 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import * as flowPolicy from '@authrim/ar-lib-core/services/direct-auth-flow-policy';
+vi.mock('@authrim/ar-lib-core/services/direct-auth-flow-policy', () => ({
+  directAuthFlowAllowsMethod: vi.fn().mockResolvedValue(true),
+}));
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
   consumeChallengeRpc: vi.fn(),
+  storeChallengeRpc: vi.fn(),
+  storeCodeRpc: vi.fn(),
   getSessionRpc: vi.fn(),
   createSessionRpc: vi.fn(),
   findClientByClientId: vi.fn(),
-  findUserById: vi.fn(),
-  findUserPIIById: vi.fn(),
+  findUserById: vi.fn<
+    (id: string) => Promise<{
+      id: string;
+      is_active?: boolean | number;
+      email_verified?: boolean | number;
+    } | null>
+  >(),
+  findUserPIIById:
+    vi.fn<
+      (id: string) => Promise<{ id?: string; email?: string | null; name?: string | null } | null>
+    >(),
   extractDPoPProof: vi.fn(),
   validateDPoPProof: vi.fn(),
   resolveEffectiveSettings: vi.fn(),
 }));
 
 vi.mock('@authrim/ar-lib-core', async () => ({
+  isManagedLoginUiClient: vi.fn(async () => false),
   resolveEffectiveSettings: mocks.resolveEffectiveSettings,
   readExternalProviderUsagePolicy: (
     await vi.importActual<typeof import('@authrim/ar-lib-core')>('@authrim/ar-lib-core')
   ).readExternalProviderUsagePolicy,
+  sessionAssuranceEvidence: (
+    await vi.importActual<typeof import('@authrim/ar-lib-core/services/assurance')>(
+      '@authrim/ar-lib-core/services/assurance'
+    )
+  ).sessionAssuranceEvidence,
   falRequiresSignedPushedRequest: (
     await vi.importActual<typeof import('@authrim/ar-lib-core/services/assurance')>(
       '@authrim/ar-lib-core/services/assurance'
@@ -89,6 +110,7 @@ vi.mock('@authrim/ar-lib-core', async () => ({
   isAllowedOriginForClient: vi.fn().mockReturnValue(true),
   getChallengeStoreByChallengeId: vi.fn().mockResolvedValue({
     consumeChallengeRpc: mocks.consumeChallengeRpc,
+    storeChallengeRpc: mocks.storeChallengeRpc,
   }),
   getSessionStoreBySessionId: vi.fn().mockReturnValue({
     stub: {
@@ -129,6 +151,7 @@ function createContext(
       ENVIRONMENT: 'production',
       DPOP_JTI_STORE: {},
       SETTINGS: settings,
+      AUTH_RUNTIME_PORTS: { authorizationCodes: { store: mocks.storeCodeRpc } },
     },
     req: {
       method: 'POST',
@@ -154,12 +177,15 @@ function createContext(
         status,
         headers: responseHeaders,
       }),
-  } as any;
+  } as unknown as Parameters<typeof handleHandoffVerify>[0];
 }
 
 describe('handleHandoffVerify', () => {
+  afterEach(() => vi.useRealTimers());
   beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date'] });
     vi.clearAllMocks();
+    vi.mocked(flowPolicy.directAuthFlowAllowsMethod).mockResolvedValue(true);
     mocks.extractDPoPProof.mockReturnValue('dpop-proof');
     mocks.validateDPoPProof.mockResolvedValue({ valid: true, jkt: 'jkt-123' });
     mocks.findClientByClientId.mockResolvedValue({
@@ -172,10 +198,14 @@ describe('handleHandoffVerify', () => {
         client_id: 'client-123',
         state: 'state-123',
         aud: 'handoff',
+        provider_id: 'provider-123',
         created_at: Date.now(),
       },
     });
     mocks.getSessionRpc.mockResolvedValue({
+      id: 'as-session',
+      userId: 'user-123',
+      expiresAt: Date.now() + 3600000,
       data: {
         amr: ['external_idp'],
         acr: 'urn:mace:incommon:iap:bronze',
@@ -194,6 +224,49 @@ describe('handleHandoffVerify', () => {
     mocks.resolveEffectiveSettings.mockResolvedValue({});
   });
 
+  it.each(['denied', 'unavailable'])(
+    'does not create a Cookie when service Flow policy is %s',
+    async (reason) => {
+      if (reason === 'denied')
+        vi.mocked(flowPolicy.directAuthFlowAllowsMethod).mockResolvedValue(false);
+      else
+        vi.mocked(flowPolicy.directAuthFlowAllowsMethod).mockRejectedValue(
+          new Error('policy unavailable')
+        );
+      const response = await handleHandoffFinalize(
+        createContext('https://issuer.example.com/handoff/finalize')
+      );
+      expect(response.status).toBe(reason === 'denied' ? 403 : 503);
+      expect(response.headers.get('set-cookie')).toBeNull();
+      expect(mocks.createSessionRpc).not.toHaveBeenCalled();
+      expect(flowPolicy.directAuthFlowAllowsMethod).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.anything(),
+        'tenant-123',
+        'client-123',
+        expect.objectContaining({ method: 'external_idp', provider_id: 'provider-123' }),
+        {
+          managedSession: false,
+          requireCompleted: true,
+          completedSession: {
+            id: expect.any(String) as unknown,
+            userId: expect.any(String) as unknown,
+          },
+        }
+      );
+    }
+  );
+
+  it('refuses a disabled client before consuming the handoff artifact', async () => {
+    mocks.findClientByClientId.mockResolvedValue({
+      enabled: false,
+      redirect_uris: '["https://rp.example.com/callback"]',
+    });
+    const response = await handleHandoffVerify(createContext());
+    expect(response.status).toBe(400);
+    expect(mocks.consumeChallengeRpc).not.toHaveBeenCalled();
+  });
+
   it('refuses a handoff at FAL3 before the artifact is spent', async () => {
     mocks.resolveEffectiveSettings.mockResolvedValue({
       'assurance.enabled': true,
@@ -204,7 +277,7 @@ describe('handleHandoffVerify', () => {
     const response = await handleHandoffVerify(createContext());
 
     expect(response.status).toBe(400);
-    expect(((await response.json()) as { error: string }).error).toBe('unauthorized_client');
+    expect((await response.json<{ error: string }>()).error).toBe('unauthorized_client');
     expect(mocks.consumeChallengeRpc).not.toHaveBeenCalled();
   });
 
@@ -221,7 +294,7 @@ describe('handleHandoffVerify', () => {
     mocks.extractDPoPProof.mockReturnValue(undefined);
 
     const response = await handleHandoffVerify(createContext());
-    const body = (await response.json()) as { error: string; error_details?: { code: string } };
+    const body = await response.json<{ error: string; error_details?: { code: string } }>();
 
     expect(response.status).toBe(400);
     expect(body.error).toBe('invalid_request');
@@ -236,7 +309,7 @@ describe('handleHandoffVerify', () => {
     });
 
     const response = await handleHandoffVerify(createContext());
-    const body = (await response.json()) as { error: string; error_details?: { code: string } };
+    const body = await response.json<{ error: string; error_details?: { code: string } }>();
 
     expect(response.status).toBe(400);
     expect(body.error).toBe('invalid_request');
@@ -244,9 +317,126 @@ describe('handleHandoffVerify', () => {
     expect(mocks.consumeChallengeRpc).not.toHaveBeenCalled();
   });
 
+  it('redeems an SSO handoff into a PKCE-bound canonical artifact without an opaque RP token', async () => {
+    const stored = (await mocks.consumeChallengeRpc()) as { metadata: Record<string, unknown> };
+    mocks.consumeChallengeRpc.mockResolvedValue({
+      ...stored,
+      metadata: {
+        ...stored.metadata,
+        attempt_interaction_id: 'current-flow',
+        authorization_challenge_id: 'current-challenge',
+        scope: 'openid',
+      },
+    });
+    const source = (await mocks.getSessionRpc()) as { data: Record<string, unknown> };
+    mocks.getSessionRpc.mockResolvedValue({
+      ...source,
+      data: { ...source.data, runtime_interaction_id: 'old-completed-flow' },
+    });
+    const c = createContext();
+    vi.mocked(c.req.json).mockResolvedValue({
+      handoff_token: 'handoff-token',
+      state: 'state-123',
+      client_id: 'client-123',
+      response_mode: 'direct_auth',
+      code_challenge: 'a'.repeat(43),
+      code_challenge_method: 'S256',
+    });
+    const response = await handleHandoffVerify(c);
+    expect(response.status).toBe(200);
+    const result = await response.json<Record<string, unknown>>();
+    expect(typeof result.direct_auth_artifact).toBe('string');
+    expect(result.expires_in).toBe(60);
+    expect(result).not.toHaveProperty('access_token');
+    expect(result).not.toHaveProperty('user');
+    expect(result).not.toHaveProperty('session');
+    expect(mocks.createSessionRpc).not.toHaveBeenCalled();
+    expect(mocks.storeCodeRpc).toHaveBeenCalledWith(
+      expect.objectContaining({
+        code: result.direct_auth_artifact,
+        codeChallenge: 'a'.repeat(43),
+        codeChallengeMethod: 'S256',
+        clientId: 'client-123',
+        dpopJkt: 'jkt-123',
+        ttlSeconds: 60,
+        scope: 'openid',
+      })
+    );
+    expect(mocks.storeChallengeRpc).toHaveBeenCalledWith(
+      expect.objectContaining({
+        id: `direct_auth:${String(result.direct_auth_artifact)}`,
+        type: 'direct_auth_code',
+        userId: 'user-123',
+        challenge: 'a'.repeat(43),
+        ttl: 60,
+        metadata: {
+          method: 'external_idp',
+          client_id: 'client-123',
+          channel: 'browser',
+          provider_id: 'provider-123',
+          attempt_interaction_id: 'current-flow',
+          authorization_challenge_id: 'current-challenge',
+          scope: 'openid',
+          created_at: expect.any(Number) as unknown,
+          code_data: expect.objectContaining({
+            clientId: 'client-123',
+            userId: 'user-123',
+            dpopJkt: 'jkt-123',
+          }) as unknown,
+        },
+      })
+    );
+  });
+  it('does not reinterpret a SAML cookie handoff as an external-provider token grant', async () => {
+    const artifact = (await mocks.consumeChallengeRpc()) as { metadata: Record<string, unknown> };
+    mocks.consumeChallengeRpc.mockResolvedValue({
+      ...artifact,
+      metadata: { ...artifact.metadata, aud: 'saml_sp_cookie_handoff' },
+    });
+    const c = createContext();
+    vi.mocked(c.req.json).mockResolvedValue({
+      handoff_token: 'handoff-token',
+      state: 'state-123',
+      client_id: 'client-123',
+      response_mode: 'direct_auth',
+      code_challenge: 'a'.repeat(43),
+      code_challenge_method: 'S256',
+    });
+    expect((await handleHandoffVerify(c)).status).toBe(400);
+    expect(mocks.storeChallengeRpc).not.toHaveBeenCalled();
+  });
+  it.each(['bad_pkce', 'missing_pkce', 'unknown_mode'])(
+    'refuses invalid canonical handoff before consumption: %s',
+    async (scenario) => {
+      const c = createContext();
+      vi.mocked(c.req.json).mockResolvedValue({
+        handoff_token: 'handoff-token',
+        state: 'state-123',
+        client_id: 'client-123',
+        response_mode: scenario === 'unknown_mode' ? 'tokens' : 'direct_auth',
+        code_challenge: scenario === 'missing_pkce' ? undefined : 'bad',
+        code_challenge_method: 'S256',
+      });
+      expect((await handleHandoffVerify(c)).status).toBe(400);
+      expect(mocks.consumeChallengeRpc).not.toHaveBeenCalled();
+    }
+  );
+  it.each(['expired', 'different_user'])(
+    'does not exchange an unusable AS session: %s',
+    async (scenario) => {
+      mocks.getSessionRpc.mockResolvedValue({
+        userId: scenario === 'different_user' ? 'other' : 'user-123',
+        expiresAt: scenario === 'expired' ? Date.now() - 1 : Date.now() + 3600000,
+      });
+      expect((await handleHandoffVerify(createContext())).status).toBe(400);
+      expect(mocks.createSessionRpc).not.toHaveBeenCalled();
+      expect(mocks.storeChallengeRpc).not.toHaveBeenCalled();
+    }
+  );
+
   it('returns a pure DPoP token response by default and binds the RP token to the DPoP key', async () => {
     const response = await handleHandoffVerify(createContext());
-    const body = (await response.json()) as Record<string, unknown>;
+    const body = await response.json<Record<string, unknown>>();
 
     expect(response.status).toBe(200);
     expect(body).toMatchObject({
@@ -279,6 +469,8 @@ describe('handleHandoffVerify', () => {
 
   it('carries a verified new upstream login to the RP session, to complete a re-authentication', async () => {
     mocks.getSessionRpc.mockResolvedValue({
+      userId: 'user-123',
+      expiresAt: Date.now() + 3600000,
       data: {
         amr: ['external_idp'],
         acr: 'urn:mace:incommon:iap:bronze',
@@ -339,7 +531,7 @@ describe('handleHandoffVerify', () => {
       );
 
       expect(response.status).toBe(403);
-      expect(((await response.json()) as { error: string }).error).toBe('access_denied');
+      expect((await response.json<{ error: string }>()).error).toBe('access_denied');
       expect(mocks.getSessionRpc).not.toHaveBeenCalled();
       expect(mocks.createSessionRpc).not.toHaveBeenCalled();
     });
@@ -401,6 +593,38 @@ describe('handleHandoffVerify', () => {
       expect(mocks.createSessionRpc).toHaveBeenCalledOnce();
     });
 
+    it.each([
+      ['a sign-up-only provider', { loginEnabled: false, signupEnabled: true }, 'signup', 200],
+      ['a sign-in-only provider', { loginEnabled: true, signupEnabled: false }, 'signup', 200],
+      [
+        'a provider turned off for both',
+        { loginEnabled: false, signupEnabled: false },
+        'signup',
+        403,
+      ],
+      ['a sign-up-only provider', { loginEnabled: false, signupEnabled: true }, undefined, 403],
+      ['a sign-up-only provider', { loginEnabled: false, signupEnabled: true }, 'login', 403],
+    ])(
+      'with %s, answers an artifact whose sign-in usage is %s with %i',
+      async (_label, fields, usage, status) => {
+        mocks.consumeChallengeRpc.mockResolvedValue(
+          artifact({
+            external_provider_usage_key: usageKey,
+            ...(usage === undefined ? {} : { external_provider_usage: usage }),
+          })
+        );
+
+        const response = await handleHandoffVerify(
+          createContext(url, settingsWith(entry(fields))) as Parameters<
+            typeof handleHandoffVerify
+          >[0]
+        );
+
+        expect(response.status).toBe(status);
+        expect(mocks.createSessionRpc).toHaveBeenCalledTimes(status === 200 ? 1 : 0);
+      }
+    );
+
     it('does not check an artifact that names no provider (a re-authentication or a silent sign-in)', async () => {
       mocks.consumeChallengeRpc.mockResolvedValue(artifact({}));
 
@@ -416,7 +640,7 @@ describe('handleHandoffVerify', () => {
     const response = await handleHandoffVerify(
       createContext('https://issuer.example.com/handoff/verify?include=session,user')
     );
-    const body = (await response.json()) as Record<string, any>;
+    const body = await response.json<Record<string, any>>();
 
     expect(response.status).toBe(200);
     expect(body.session).toMatchObject({
@@ -444,7 +668,7 @@ describe('handleHandoffVerify', () => {
     });
 
     const response = await handleHandoffVerify(createContext());
-    const body = (await response.json()) as { error: string };
+    const body = await response.json<{ error: string }>();
 
     expect(response.status).toBe(400);
     expect(body.error).toBe('auth_invalid_code');
@@ -477,7 +701,7 @@ describe('handleHandoffVerify', () => {
     const response = await handleHandoffVerify(
       createContext('https://issuer.example.com/handoff/verify?include=user,session')
     );
-    const body = (await response.json()) as { error: string; error_description: string };
+    const body = await response.json<{ error: string; error_description: string }>();
 
     expect(response.status).toBe(400);
     expect(body.error).toBe('invalid_request');
@@ -489,7 +713,7 @@ describe('handleHandoffVerify', () => {
     const response = await handleHandoffFinalize(
       createContext('https://issuer.example.com/handoff/finalize')
     );
-    const body = (await response.json()) as Record<string, unknown>;
+    const body = await response.json<Record<string, unknown>>();
     const setCookie = response.headers.get('set-cookie') ?? '';
 
     expect(response.status).toBe(200);
@@ -565,7 +789,7 @@ describe('handleHandoffVerify', () => {
     const second = await handleHandoffFinalize(
       createContext('https://issuer.example.com/handoff/finalize')
     );
-    const secondBody = (await second.json()) as { error: string };
+    const secondBody = await second.json<{ error: string }>();
 
     expect(first.status).toBe(200);
     expect(second.status).toBe(400);

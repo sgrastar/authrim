@@ -11,26 +11,26 @@
 		type ReportType,
 		type ScheduledMaintenanceTask,
 		type R2BucketOperationalMetric
-	} from '$lib/api/admin-jobs';
+	} from '#lib/api/admin-jobs.js';
 	import {
 		adminStorageDestinationsAPI,
 		type StorageDestination
-	} from '$lib/api/admin-storage-destinations';
+	} from '#lib/api/admin-storage-destinations.js';
 	import {
 		formatDate,
 		isValidDownloadUrl,
 		DEFAULT_PAGE_SIZE,
 		JOB_POLLING_INTERVAL,
 		sanitizeText
-	} from '$lib/utils';
-	import { Modal } from '$lib/components';
+	} from '#lib/utils/index.js';
+	import { Modal } from '#lib/components/index.js';
 	import {
 		AdminDataTable,
 		AdminPageHeader,
 		AdminPageShell,
 		AdminSection,
 		AdminToolbar
-	} from '$lib/components/admin';
+	} from '#lib/components/admin/index.js';
 	import { LL } from '$i18n/i18n-svelte';
 
 	// State
@@ -500,7 +500,6 @@
 			users_import: $LL.admin_jobs_type_users_import(),
 			users_bulk_update: $LL.admin_jobs_type_users_bulk_update(),
 			report_generation: $LL.admin_jobs_type_report_generation(),
-			org_bulk_members: $LL.admin_jobs_type_org_bulk_members(),
 			tenant_delete: $LL.admin_jobs_type_tenant_delete(),
 			tenant_database_export: $LL.admin_jobs_type_tenant_database_export(),
 			tenant_database_restore_dry_run: $LL.admin_jobs_type_tenant_database_restore_dry_run(),
@@ -805,7 +804,6 @@
 					<option value="users_import">{$LL.admin_jobs_type_users_import()}</option>
 					<option value="users_bulk_update">{$LL.admin_jobs_type_users_bulk_update()}</option>
 					<option value="report_generation">{$LL.admin_jobs_type_report_generation()}</option>
-					<option value="org_bulk_members">{$LL.admin_jobs_type_org_bulk_members()}</option>
 					<option value="tenant_delete">{$LL.admin_jobs_type_tenant_delete()}</option>
 					<option value="tenant_database_export"
 						>{$LL.admin_jobs_type_tenant_database_export()}</option

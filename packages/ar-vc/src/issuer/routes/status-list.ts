@@ -1,16 +1,21 @@
 /**
- * Status List Credential Endpoint
+ * Status List Endpoint
  *
- * Serves Bitstring Status List 2021 credentials for credential revocation/suspension.
+ * Serves status lists for credential revocation/suspension:
+ * - Token Status List (`ietf_tsl_v1`, draft-14) as a `statuslist+jwt` token, the format of all
+ *   new lists;
+ * - the legacy Bitstring Status List JWT for lists created before.
  *
  * Features:
- * - ETag-based caching (Cache-Control: public, max-age=300)
+ * - ETag from the list version and the token's iat window, so a re-signed token never answers 304
+ *   with an expired one (Cache-Control: public, max-age = ttl = 300)
  * - If-None-Match support for 304 responses
- * - JWT-formatted status list credentials
  *
+ * @see https://datatracker.ietf.org/doc/draft-ietf-oauth-status-list/
  * @see https://w3c-ccg.github.io/vc-status-list-2021/
  */
 
+import { ensureVcSigningCertificate, type VcCertificateKeyManager } from '../services/issuer-ca';
 import type { Context } from 'hono';
 import type { JWTPayload } from 'jose';
 import type { Env } from '../../types';
@@ -19,9 +24,14 @@ import {
   getLogger,
   getTenantIdFromContext,
   resolveTenantMetadataContext,
+  loadWalletAllowlist,
   type Env as CoreEnv,
 } from '@authrim/ar-lib-core';
 import { getRequestIssuerUrl } from '../../request-identifiers';
+import { vciError } from '../oauth-errors';
+
+/** The Wallet Allowlist could not be read, so whether HAIP applies is unknown: nothing is signed. */
+class AllowlistUnavailableError extends Error {}
 
 /**
  * Status List Credential response format
@@ -53,6 +63,22 @@ interface StatusListData {
   purpose: 'revocation' | 'suspension';
   encoded_list: string;
   updated_at: string;
+  format: string;
+  bits: number;
+  version: number;
+}
+
+/** Token Status List refresh hint and the window `iat` is aligned to, seconds */
+const TOKEN_TTL_SECONDS = 300;
+const TOKEN_LIFETIME_SECONDS = 86400;
+
+function isTokenStatusList(listData: StatusListData): boolean {
+  return listData.format === 'ietf_tsl_v1';
+}
+
+/** `iat` aligned to a 5-minute window: identical tokens within a window, a fresh one after */
+function alignedIssuedAt(nowSeconds: number): number {
+  return Math.floor(nowSeconds / TOKEN_TTL_SECONDS) * TOKEN_TTL_SECONDS;
 }
 
 /**
@@ -82,7 +108,7 @@ async function getStatusList(
   const tenantMetadata = await resolveTenantMetadataContext(env as unknown as CoreEnv, tenantId);
   const adapter = ensureDatabaseAdapter(tenantMetadata.coreDb, 'vc-status-list');
   return adapter.queryOne<StatusListData>(
-    `SELECT public_id AS id, tenant_id, purpose, encoded_list, updated_at
+    `SELECT public_id AS id, tenant_id, purpose, encoded_list, updated_at, format, bits, version
      FROM status_lists
      WHERE tenant_id = ? AND public_id = ?`,
     [tenantId, listId]
@@ -90,7 +116,69 @@ async function getStatusList(
 }
 
 /**
- * Generate Status List Credential JWT
+ * Generate a Token Status List token (draft-14): `iss` is the credential issuer, `sub` the list URI
+ */
+async function generateTokenStatusListJWT(
+  env: Env,
+  listData: StatusListData,
+  issuerUrl: string,
+  iat: number
+): Promise<string> {
+  const keyManagerId = env.KEY_MANAGER.idFromName(`${listData.tenant_id}-v3`);
+  const keyManager = env.KEY_MANAGER.get(keyManagerId);
+
+  const payload = {
+    iss: issuerUrl,
+    sub: `${issuerUrl}/vci/status-lists/${listData.id}`,
+    iat,
+    exp: iat + TOKEN_LIFETIME_SECONDS,
+    ttl: TOKEN_TTL_SECONDS,
+    status_list: { bits: listData.bits, lst: listData.encoded_list },
+  };
+
+  const signingStub = keyManager as unknown as VcCertificateKeyManager & {
+    signStatusListCredentialRpc(
+      input: JWTPayload,
+      options?: { requireX5c: boolean }
+    ): Promise<{ token: string }>;
+  };
+  // A tenant that issues over HAIP signs its lists with an `x5c` chain or not at all: HAIP
+  // credentials reference these lists (HAIP 1.0 section 6.1).
+  const requireX5c = await servesHaipWallets(env, listData.tenant_id);
+  // HAIP `x5c` on the Token Status List: give the signing key its issuer certificate first.
+  await ensureVcSigningCertificate(
+    env,
+    signingStub,
+    issuerUrl,
+    listData.tenant_id,
+    Date.now(),
+    payload.exp * 1000
+  );
+  // A fresh stub: if the certificate calls broke the first one, the signing must not share its fate.
+  const signer = env.KEY_MANAGER.get(keyManagerId) as unknown as typeof signingStub;
+  return (
+    await (requireX5c
+      ? signer.signStatusListCredentialRpc(payload, { requireX5c: true })
+      : signer.signStatusListCredentialRpc(payload))
+  ).token;
+}
+
+/** Whether the tenant has a wallet that can obtain HAIP credentials (key attestation roots set). */
+async function servesHaipWallets(env: Env, tenantId: string): Promise<boolean> {
+  try {
+    return (await loadWalletAllowlist(env as unknown as CoreEnv, tenantId)).entries.some(
+      (entry) => entry.enabled && entry.keyAttestationRoots.length > 0
+    );
+  } catch (err) {
+    // "No allowlist configured" comes back as an empty list, not as an error. A read error leaves
+    // it unknown whether HAIP applies: signing without x5c could serve a list a HAIP credential
+    // refers to without its certificate chain, so refuse instead of relaxing the requirement.
+    throw new AllowlistUnavailableError('wallet allowlist unreadable', { cause: err });
+  }
+}
+
+/**
+ * Generate Status List Credential JWT (legacy Bitstring Status List)
  */
 async function generateStatusListCredentialJWT(
   env: Env,
@@ -165,8 +253,13 @@ export async function statusListRoute(c: Context<{ Bindings: Env }>): Promise<Re
     );
   }
 
-  // Calculate ETag
-  const etag = await calculateETag(listData.id, listData.encoded_list, listData.updated_at);
+  const tokenList = isTokenStatusList(listData);
+  const iat = alignedIssuedAt(Math.floor(Date.now() / 1000));
+
+  // Calculate ETag: Token Status Lists key it on the version and the iat window
+  const etag = tokenList
+    ? await calculateETag(listData.id, `v${listData.version}`, String(iat))
+    : await calculateETag(listData.id, listData.encoded_list, listData.updated_at);
 
   // Check If-None-Match header
   const ifNoneMatch = c.req.header('If-None-Match');
@@ -181,7 +274,9 @@ export async function statusListRoute(c: Context<{ Bindings: Env }>): Promise<Re
 
   try {
     // Generate JWT credential
-    const jwt = await generateStatusListCredentialJWT(c.env, listData, issuerUrl);
+    const jwt = tokenList
+      ? await generateTokenStatusListJWT(c.env, listData, issuerUrl, iat)
+      : await generateStatusListCredentialJWT(c.env, listData, issuerUrl);
 
     return c.text(jwt, 200, {
       'Content-Type': 'application/statuslist+jwt',
@@ -189,7 +284,23 @@ export async function statusListRoute(c: Context<{ Bindings: Env }>): Promise<Re
       ETag: etag,
     });
   } catch (err) {
+    // Allowlist unreadable: retry later; nothing was signed. The log tells a failed read (transient)
+    // from stored data that cannot be parsed (persistent) without echoing the stored content.
+    if (err instanceof AllowlistUnavailableError) {
+      const cause = err.cause;
+      log.error(
+        'Failed to generate status list credential: wallet allowlist unreadable',
+        { cause_name: cause instanceof Error ? cause.name : typeof cause },
+        err
+      );
+      return vciError(c, 503, 'temporarily_unavailable');
+    }
     log.error('Failed to generate status list credential', {}, err as Error);
+    // No certificate chain for a list a HAIP credential refers to: retry later (below 500, as the
+    // signing refused before anything was signed).
+    if (err instanceof Error && err.message.includes('x5c_required')) {
+      return c.json({ error: 'temporarily_unavailable' }, 424);
+    }
     return c.json(
       {
         error: 'server_error',
@@ -236,6 +347,9 @@ export async function statusListJsonRoute(c: Context<{ Bindings: Env }>): Promis
     id: listData.id,
     tenant_id: listData.tenant_id,
     purpose: listData.purpose,
+    format: listData.format,
+    bits: listData.bits,
+    version: listData.version,
     encoded_list: listData.encoded_list,
     updated_at: listData.updated_at,
   });

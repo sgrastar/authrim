@@ -50,6 +50,9 @@ import { insertOAuthClient, insertTenant, openCoreDatabase } from './helpers/cor
 import { d1OverSqlite } from './helpers/d1-over-sqlite';
 import { adminOpenApiSchemas, shapeErrors } from './helpers/openapi-shape';
 
+// Admin operations are recorded through the forwarding shim (see the helper).
+vi.mock('../admin-operation-audit', () => import('./helpers/legacy-admin-audit-shim'));
+
 /**
  * What a change of a Mapping Set's content would do, on the real Admin and Core schemas, the real
  * admin authentication and route access, sets made and saved through the real facade.
@@ -402,6 +405,7 @@ describe('a change of a tenant’s set', () => {
     const setId = await t.createSet(content);
     t.app(TENANT, 'app', { fieldMappingSetId: setId }, 'openid');
     const input = {
+      subjectType: 'public' as const,
       adapter: sqliteAdapter(t.cores[TENANT]),
       env: { DB_ADMIN: d1OverSqlite(t.db), SETTINGS: t.settings.namespace },
       tenantId: TENANT,
@@ -493,11 +497,23 @@ describe('a change of a tenant’s set', () => {
       });
       return created.activeVersion.id;
     };
-    const content = t.tenantContent([['nickname', 'email']]);
-    content.rules[0].edges.push({
-      ...content.rules[0].edges[0],
-      sourceRef: { side: 'source', namespace: 'authrim.profile', path: 'nickname' },
-    });
+    const base = t.tenantContent([['nickname', 'email']]);
+    const content = {
+      ...base,
+      rules: base.rules.map((rule) => ({
+        ...rule,
+        targetRef: rule.edges[0].targetRef,
+        edges: [
+          ...rule.edges,
+          {
+            ...rule.edges[0],
+            sourceRef: { side: 'source', namespace: 'authrim.profile', path: 'nickname' },
+          },
+        ],
+        transforms: [{ operation: 'concat', inputs: [{ edgeIndex: 0 }, { edgeIndex: 1 }] }],
+        output: { stepIndex: 0 },
+      })),
+    };
     const oldContent = { ...content, catalogVersionId: await catalog(before, 'before') };
     const draft = { ...content, catalogVersionId: await catalog(after, 'after') };
     const setId = await t.createSet(oldContent);

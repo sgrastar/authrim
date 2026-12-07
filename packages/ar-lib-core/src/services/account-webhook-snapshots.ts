@@ -40,14 +40,17 @@ export async function persistAccountEmailMutation(
         (id, tenant_id, user_id, account_id, event_type, registration_state,
          email_before_json, email_after_json, created_at, expires_at)
         SELECT ?, ?, ?, ?, 'account.email.changed', ?, previous_email, ?, ?, ? FROM
-        (SELECT COALESCE((SELECT CASE WHEN lifecycle_state = 'active' THEN CAST(value_json AS TEXT) ELSE 'null' END
+        (SELECT COALESCE((SELECT CASE WHEN lifecycle_state = 'active' ${
+          onlyIfAbsent ? `AND CAST(value_json AS TEXT) NOT IN ('""', 'null')` : ''
+        } THEN CAST(value_json AS TEXT) ELSE 'null' END
           FROM identity_sensitive_values WHERE tenant_id = ? AND owner_type = 'runtime_user'
           AND owner_id = ? AND value_key = 'email'), 'null') AS previous_email) previous
         WHERE previous_email <> ? ${
           onlyIfAbsent
             ? `AND NOT EXISTS (
           SELECT 1 FROM identity_sensitive_values WHERE tenant_id = ? AND owner_type = 'runtime_user'
-          AND owner_id = ? AND value_key = 'email' AND lifecycle_state = 'active')`
+          AND owner_id = ? AND value_key = 'email' AND lifecycle_state = 'active'
+          AND CAST(value_json AS TEXT) NOT IN ('""', 'null'))`
             : ''
         }`,
       params: [

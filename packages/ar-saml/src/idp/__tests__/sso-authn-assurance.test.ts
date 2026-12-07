@@ -1,3 +1,4 @@
+import { withExplicitMappingGraphs } from '@authrim/ar-lib-field-mapping/test-support';
 /**
  * The SAML IdP SSO endpoint and the AAL a sign-in must have: the SP's minimum AAL and the AAL of
  * the AuthnContextClassRef a request asks for, the step-up to authenticate again, the class
@@ -5,12 +6,16 @@
  *
  * Sessions live in an in-memory store that the endpoint reads (GET) and, for a step-up, combines
  * and writes (RPC, conditional on what it read); the stored AuthnRequest is an in-memory request
- * store that is consumed when the person comes back, as the real one is.
+ * store (helpers/saml-request-store-fake.ts) that is used up when the SP is answered, as the real one is.
  */
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Hono } from 'hono';
 import { SAML_NAMESPACES, STATUS_CODES } from '../../common/constants';
 import { createEvidenceDb, type EvidenceDb } from './helpers/evidence-db';
+import { createSamlRequestStoreFake } from './helpers/saml-request-store-fake';
+import { samlNameIdItemKey, samlAttributeItemKey } from '../release-items';
+
+const store = createSamlRequestStoreFake();
 
 interface StoredChallenge {
   id: string;
@@ -19,6 +24,9 @@ interface StoredChallenge {
   userId: string;
   ttl: number;
   metadata: Record<string, unknown>;
+  consumed?: boolean;
+  /** The consent screen's answer (`decideChallengeRpc`). */
+  decision?: Record<string, unknown>;
 }
 
 interface FakeSession {
@@ -34,7 +42,6 @@ const mocks = vi.hoisted(() => ({
   sessionId: undefined as string | undefined,
   sessions: new Map<string, unknown>(),
   sessionWrites: [] as Array<{ id: string; updates: Record<string, unknown> }>,
-  requests: new Map<string, unknown>(),
   /** The authorization challenges stored for the Login UI (ChallengeStore), by id. */
   challenges: new Map<string, StoredChallenge>(),
   challengeError: null as Error | null,
@@ -42,7 +49,6 @@ const mocks = vi.hoisted(() => ({
   assuranceSettings: null as Record<string, unknown> | null,
   settingsReads: 0,
   settingsError: null as Error | null,
-  consentError: null as Error | null,
   evidenceAdapter: null as unknown,
   buildResponse: vi.fn((_options?: unknown) => '<saml-success-response/>'),
   buildErrorResponse: vi.fn((_options?: unknown) => '<saml-error-response/>'),
@@ -92,26 +98,38 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
     ),
     getSessionStoreBySessionId: vi.fn(() => ({ stub: fakeSessionStore() })),
     isShardedSessionId: vi.fn((id: string) => id.startsWith('s')),
-    resolveAuthCorePersistenceAdapterFromEnv: vi.fn(async () => ({})),
-    requireAdminDatabaseAdapter: vi.fn(() => ({ query: vi.fn(async () => []) })),
-    resolveRuntimeIdentityMappingBinding: vi.fn(async () => ({
-      id: 'binding',
-      tenantId: 'tenant-a',
-      catalog: { entries: [] },
-      edges: [],
-      transforms: [],
-      validationRules: [],
-      fieldMappingSet: {},
-      fieldMappingSetId: 'set',
-      fieldMappingVersionId: 'version',
-      destinationNamespace: 'saml',
-      destinationProfileId: 'destination-profile-saml',
-      destinationProfileIds: ['destination-profile-saml'],
+    // No sign-in Flow is assigned: a session the sign-in made answers the request it was sent for.
+    // Nor a trust policy, a consent document requirement or a decision of the person.
+    resolveAuthCorePersistenceAdapterFromEnv: vi.fn(async () => ({
+      query: async () => [],
+      queryOne: async () => null,
     })),
-    filterSamlAttributesByDestinationConsentWithStatus: vi.fn(
-      async (input: { attributes: unknown[] }) => ({
+    requireAdminDatabaseAdapter: vi.fn(() => ({ query: vi.fn(async () => []) })),
+    resolveRuntimeIdentityMappingBinding: vi.fn(async () =>
+      withExplicitMappingGraphs(
+        {
+          id: 'binding',
+          tenantId: 'tenant-a',
+          catalog: { entries: [] },
+          edges: [],
+          transforms: [],
+          validationRules: [],
+          fieldMappingSet: {},
+          fieldMappingSetId: 'set',
+          fieldMappingVersionId: 'version',
+          destinationNamespace: 'saml',
+          destinationProfileId: 'destination-profile-saml',
+          destinationProfileIds: ['destination-profile-saml'],
+        },
+        true
+      )
+    ),
+    // The profile requires every attribute it is given.
+    filterSamlAttributesByDestinationProfile: vi.fn(
+      async (input: { attributes: Array<{ name: string }> }) => ({
         attributes: input.attributes,
-        consentApplied: false,
+        required: new Set(input.attributes.map((attribute) => attribute.name)),
+        labels: new Map<string, string>(),
       })
     ),
     getLocalization: vi.fn(async () => ({ locale: 'en', t: (key: string) => key })),
@@ -166,17 +184,6 @@ vi.mock('../attributes', async (importOriginal) => {
   };
 });
 
-vi.mock('../attribute-release-consent', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../attribute-release-consent')>();
-  return {
-    ...actual,
-    enforceSAMLAttributeReleaseConsent: vi.fn(async (input: { confirmedRelease?: unknown }) => {
-      if (input.confirmedRelease) return;
-      if (mocks.consentError) throw mocks.consentError;
-    }),
-  };
-});
-
 vi.mock('../subject', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../subject')>();
   return {
@@ -203,8 +210,7 @@ vi.mock('../error-response', async (importOriginal) => {
   };
 });
 
-import { handleIdPAttributeReleaseConsent, handleIdPSSO } from '../sso';
-import { SAMLAttributeReleaseConsentRequiredError } from '../attribute-release-consent';
+import { handleIdPSSO } from '../sso';
 
 const SP_ENTITY = 'https://sp.example.test/entity';
 const AAL1_REF = 'https://example.org/profile/AAL1';
@@ -224,6 +230,8 @@ function sp(overrides: Record<string, unknown> = {}) {
     authnRequestSignaturePolicy: 'optional',
     signResponses: true,
     signAssertions: false,
+    // The SP does not ask the person (these tests are about the sign-in, not the release).
+    informationReleaseConsent: { enabled: false },
     ...overrides,
   };
 }
@@ -253,7 +261,6 @@ function app() {
     await next();
   });
   route.all('/sso', handleIdPSSO as never);
-  route.post('/consent', handleIdPAttributeReleaseConsent as never);
   return route;
 }
 
@@ -277,24 +284,23 @@ function environment() {
           mocks.challenges.set(request.id, request);
           return { success: true };
         },
+        getChallengeRpc: async (id: string) => {
+          const challenge = mocks.challenges.get(id);
+          return challenge ? { ...challenge, consumed: challenge.consumed === true } : null;
+        },
+        consumeChallengeRpc: async (request: { id: string; requireDecided?: boolean }) => {
+          const challenge = mocks.challenges.get(request.id);
+          if (!challenge || challenge.consumed) throw new Error('Challenge not found or consumed');
+          if (request.requireDecided && !challenge.decision) throw new Error('not decided');
+          challenge.consumed = true;
+          return challenge;
+        },
       })),
     },
     SAML_REQUEST_STORE: {
       idFromName: vi.fn((name: string) => ({ name })),
       get: vi.fn(() => ({
-        fetch: async (url: string, init?: { body?: string }) => {
-          if (url.endsWith('/store')) {
-            const stored = JSON.parse(init?.body ?? '{}') as { requestId: string };
-            mocks.requests.set(stored.requestId, stored);
-            return new Response('{}', { status: 200 });
-          }
-          const requestId = decodeURIComponent(url.split('/').pop() ?? '');
-          const stored = mocks.requests.get(requestId);
-          mocks.requests.delete(requestId);
-          return stored
-            ? new Response(JSON.stringify(stored), { status: 200 })
-            : new Response(null, { status: 404 });
-        },
+        fetch: store.fetch,
       })),
     },
   };
@@ -337,6 +343,9 @@ async function send(request: Request) {
 /** The SP sends an AuthnRequest by POST, with the cookie of `sessionId` (if any). */
 async function post(xml: string, sessionId?: string) {
   mocks.sessionId = sessionId;
+  // Each request posted here is a new one from the SP, under the same id: one answered before is
+  // forgotten (the store refuses an id it knows, as a replay, which is not what these tests ask).
+  if (!store.waiting.has('_request')) store.known.delete('_request');
   const form = new FormData();
   form.set('SAMLRequest', btoa(xml));
   return send(
@@ -349,12 +358,13 @@ async function post(xml: string, sessionId?: string) {
 }
 
 /** The person comes back from the login page, with the cookie of `sessionId`. */
-async function resume(sessionId?: string) {
+async function resume(sessionId?: string, loginNonce?: string) {
   mocks.sessionId = sessionId;
   const query = new URLSearchParams({
     saml_request_id: '_request',
     saml_sp_entity_id: SP_ENTITY,
     return_to: 'saml_sso',
+    ...(loginNonce ? { saml_login_nonce: loginNonce } : {}),
   });
   return send(
     new Request(`https://tenant.example.test/sso?${query}`, {
@@ -371,11 +381,11 @@ interface StoredContext {
     requiredAal: string;
     completed?: { sessionId: string; aal: string };
   };
-  attributeReleaseConsentChallenge?: { challengeId: string };
+  releaseConsent?: { challengeId: string };
 }
 
 const storedContext = (): StoredContext | undefined =>
-  (mocks.requests.get('_request') as { context?: StoredContext } | undefined)?.context;
+  (store.waiting.get('_request') as { context?: StoredContext } | undefined)?.context;
 
 const stepUpOf = () => {
   const stepUp = storedContext()?.assuranceStepUp;
@@ -421,16 +431,16 @@ describe('SAML IdP SSO and authentication assurance', () => {
     mocks.sessionId = undefined;
     mocks.sessions.clear();
     mocks.sessionWrites.length = 0;
-    mocks.requests.clear();
+    store.reset();
     mocks.challenges.clear();
     mocks.challengeError = null;
     mocks.user = { id: 'user-a', email: 'user@example.test' };
     mocks.assuranceSettings = null;
     mocks.settingsReads = 0;
     mocks.settingsError = null;
-    mocks.consentError = null;
     mocks.evidenceAdapter = evidence.adapter;
     evidence.clearEvidence();
+    evidence.clearConsent();
     evidence.resetReads();
   });
 
@@ -441,7 +451,7 @@ describe('SAML IdP SSO and authentication assurance', () => {
       expect(response.status).toBe(200);
       expect(mocks.buildResponse).toHaveBeenCalledOnce();
       expect(mocks.settingsReads).toBe(0);
-      expect(mocks.requests.size).toBe(0);
+      expect(store.waiting.size).toBe(0);
     });
 
     it('does not apply the tenant table while assurance levels are off', async () => {
@@ -451,7 +461,7 @@ describe('SAML IdP SSO and authentication assurance', () => {
       const response = await post(authnRequestXml({ classRefs: [AAL2_REF] }), 's-1');
       expect(response.status).toBe(200);
       // The existing handling cannot satisfy an unlisted reference: NoAuthnContext, no sign-in.
-      expect(mocks.requests.size).toBe(0);
+      expect(store.waiting.size).toBe(0);
       expect(mocks.buildResponse).not.toHaveBeenCalled();
       expect(lastError()).toMatchObject({
         secondLevelStatusCode: STATUS_CODES.NO_AUTHN_CONTEXT,
@@ -469,7 +479,7 @@ describe('SAML IdP SSO and authentication assurance', () => {
       const response = await post(authnRequestXml(), 's-1');
       expect(response.status).toBe(200);
       expect(mocks.buildResponse).toHaveBeenCalledOnce();
-      expect(mocks.requests.size).toBe(0);
+      expect(store.waiting.size).toBe(0);
     });
 
     it('applies while assurance levels are off', async () => {
@@ -530,7 +540,7 @@ describe('SAML IdP SSO and authentication assurance', () => {
       const response = await resume('s-2');
       expect(response.status).toBe(200);
       expect(mocks.buildResponse).not.toHaveBeenCalled();
-      expect(mocks.requests.size).toBe(0);
+      expect(store.waiting.size).toBe(0);
       expect(lastError()).toMatchObject({
         statusCode: STATUS_CODES.RESPONDER,
         secondLevelStatusCode: STATUS_CODES.NO_AUTHN_CONTEXT,
@@ -577,7 +587,7 @@ describe('SAML IdP SSO and authentication assurance', () => {
       setSession('s-1', { amr: ['pwd'], proven_at: LONG_AGO });
       const response = await post(authnRequestXml({ isPassive: true }), 's-1');
       expect(response.status).toBe(200);
-      expect(mocks.requests.size).toBe(0);
+      expect(store.waiting.size).toBe(0);
       expect(mocks.buildResponse).not.toHaveBeenCalled();
       expect(lastError()).toMatchObject({
         statusCode: STATUS_CODES.RESPONDER,
@@ -628,7 +638,7 @@ describe('SAML IdP SSO and authentication assurance', () => {
       const response = await post(authnRequestXml(), 's-1');
       expect(response.status).toBe(200);
       expect(mocks.buildResponse).not.toHaveBeenCalled();
-      expect(mocks.requests.size).toBe(0);
+      expect(store.waiting.size).toBe(0);
       const answer = lastError();
       expect(answer?.statusCode).toBe(STATUS_CODES.RESPONDER);
       expect(answer?.secondLevelStatusCode).toBeUndefined();
@@ -640,7 +650,7 @@ describe('SAML IdP SSO and authentication assurance', () => {
       setSession('s-1', { amr: ['pwd'], proven_at: LONG_AGO });
       const response = await post(authnRequestXml(), 's-1');
       expect(response.status).toBe(200);
-      expect(mocks.requests.size).toBe(0);
+      expect(store.waiting.size).toBe(0);
       expect(lastError()).toMatchObject({ secondLevelStatusCode: STATUS_CODES.REQUEST_DENIED });
     });
   });
@@ -694,7 +704,7 @@ describe('SAML IdP SSO and authentication assurance', () => {
         's-1'
       );
       expect(response.status).toBe(200);
-      expect(mocks.requests.size).toBe(0);
+      expect(store.waiting.size).toBe(0);
       expect(lastError()).toMatchObject({ secondLevelStatusCode: STATUS_CODES.NO_AUTHN_CONTEXT });
     });
 
@@ -848,7 +858,7 @@ describe('SAML IdP SSO and authentication assurance', () => {
       const response = await post(authnRequestXml({ classRefs: [ppt] }), 's-1');
       expect(response.status).toBe(200);
       expect(lastSuccess()?.authnContextClassRef).toBe(ppt);
-      expect(mocks.requests.size).toBe(0);
+      expect(store.waiting.size).toBe(0);
     });
 
     it.each([
@@ -895,24 +905,22 @@ describe('SAML IdP SSO and authentication assurance', () => {
     });
   });
 
-  describe('attribute release consent after a step-up', () => {
+  describe('information release consent after a step-up', () => {
     it('is not judged again on the session that holds the combined evidence', async () => {
-      mocks.sp = sp({ minimumAal: 'AAL2' });
-      mocks.consentError = new SAMLAttributeReleaseConsentRequiredError({
-        attributeSetHash: 'hash',
-        reasonCodes: ['consent.required'],
-        consentMode: 'once',
-        attributes: [{ name: 'mail', values: ['user@example.test'] }],
+      mocks.sp = sp({
+        minimumAal: 'AAL2',
+        informationReleaseConsent: { enabled: true, ask: 'once' },
       });
       setSession('s-1', { amr: ['pwd'], proven_at: LONG_AGO });
       await post(authnRequestXml(), 's-1');
       const issuedAt = stepUpOf().issuedAt;
       setSession('s-2', { amr: ['totp'], proven_at: issuedAt + 10 });
 
-      // Back from the step-up: combined (AAL2), then the consent screen stores the request.
+      // Back from the step-up: combined (AAL2), then the consent screen is asked for.
       const consentScreen = await resume('s-2');
-      expect(consentScreen.status).toBe(200);
-      expect(await consentScreen.text()).toContain('name="challenge_id"');
+      expect(consentScreen.status).toBe(302);
+      const consentUrl = new URL(consentScreen.headers.get('location') ?? '');
+      expect(consentUrl.origin + consentUrl.pathname).toBe('https://ui.example.test/consent');
       expect(stepUpOf().completed).toEqual({
         sessionId: 's-2',
         aal: 'AAL2',
@@ -920,28 +928,43 @@ describe('SAML IdP SSO and authentication assurance', () => {
       // The session now records the combined factors, as old as the oldest proof.
       expect(sessionData('s-2')).toMatchObject({ amr: ['pwd', 'totp'], proven_at: LONG_AGO });
 
-      // The person approves; the request comes back with that session and is answered.
-      const challengeId = storedContext()?.attributeReleaseConsentChallenge?.challengeId ?? '';
-      const form = new FormData();
-      form.set('saml_request_id', '_request');
-      form.set('saml_sp_entity_id', SP_ENTITY);
-      form.set('challenge_id', challengeId);
-      form.set('attribute_set_hash', 'hash');
-      form.set('decision', 'approve_once');
-      mocks.sessionId = 's-2';
-      const approved = await send(
-        new Request('https://tenant.example.test/consent', {
-          method: 'POST',
-          body: form,
-          headers: { Cookie: 'authrim_session=s-2' },
-        })
-      );
-      expect(approved.status).toBe(302);
-      expect(stepUpOf().completed).toEqual({ sessionId: 's-2', aal: 'AAL2' });
-      mocks.consentError = null;
+      // The request waits for that consent challenge, with the step-up it was answered under.
+      const challengeId = storedContext()?.releaseConsent?.challengeId ?? '';
+      expect(consentUrl.searchParams.get('challenge_id')).toBe(challengeId);
+      const challenge = mocks.challenges.get(challengeId);
+      expect(challenge).toMatchObject({
+        type: 'consent',
+        userId: 'user-a',
+        metadata: { protocol: 'saml', session_id: 's-2', saml_request_id: '_request' },
+      });
+      expect(mocks.buildResponse).not.toHaveBeenCalled();
+
+      // The person approves (the screen records the decision and answers the challenge); the
+      // request comes back with that session and is answered, with no second step-up.
+      const items = (
+        challenge?.metadata as { release: { items: Array<{ key: string }> } }
+      ).release.items.map((item) => item.key);
+      expect(items).toEqual([
+        samlNameIdItemKey('urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress'),
+        samlAttributeItemKey({ name: 'mail' }),
+      ]);
+      evidence.saveReleaseDecision({
+        spEntityId: SP_ENTITY,
+        presented: items,
+        approved: items,
+      });
+      (challenge as StoredChallenge).decision = {
+        approved: true,
+        approved_items: items,
+        declined_items: [],
+        decision_revision: 1,
+        decided_at: Date.now(),
+      };
       const answered = await resume('s-2');
       expect(answered.status).toBe(200);
       expect(mocks.buildResponse).toHaveBeenCalledOnce();
+      expect(challenge?.consumed).toBe(true);
+      expect(store.waiting.size).toBe(0);
     });
   });
 
@@ -961,7 +984,7 @@ describe('SAML IdP SSO and authentication assurance', () => {
       const answered = await resume('s-2');
       expect(answered.status).toBe(200);
       expect(mocks.buildResponse).toHaveBeenCalledOnce();
-      expect(mocks.requests.size).toBe(0);
+      expect(store.waiting.size).toBe(0);
     });
 
     it('does not send the person round again when they come back with a session that is not that sign-in', async () => {
@@ -970,7 +993,7 @@ describe('SAML IdP SSO and authentication assurance', () => {
       // Back with the old session (the login page was skipped, or the session cannot be shown new).
       const response = await resume('s-1');
       expect(response.status).toBe(200);
-      expect(mocks.requests.size).toBe(0);
+      expect(store.waiting.size).toBe(0);
       expect(mocks.buildResponse).not.toHaveBeenCalled();
       expect(lastError()).toMatchObject({
         statusCode: STATUS_CODES.RESPONDER,
@@ -985,7 +1008,7 @@ describe('SAML IdP SSO and authentication assurance', () => {
       // The sign-in page was left, or the cookie was refused: they come back with no session.
       const response = await resume();
       expect(response.status).toBe(200);
-      expect(mocks.requests.size).toBe(0);
+      expect(store.waiting.size).toBe(0);
       expect(mocks.buildResponse).not.toHaveBeenCalled();
       expect(lastError()).toMatchObject({ secondLevelStatusCode: STATUS_CODES.AUTHN_FAILED });
     });
@@ -996,7 +1019,7 @@ describe('SAML IdP SSO and authentication assurance', () => {
       await post(authnRequestXml(), 's-1');
       const response = await resume();
       expect(response.status).toBe(200);
-      expect(mocks.requests.size).toBe(0);
+      expect(store.waiting.size).toBe(0);
       expect(mocks.buildResponse).not.toHaveBeenCalled();
       expect(lastError()).toMatchObject({ secondLevelStatusCode: STATUS_CODES.AUTHN_FAILED });
     });
@@ -1008,6 +1031,73 @@ describe('SAML IdP SSO and authentication assurance', () => {
       const back = await resume('s-1');
       expect(back.status).toBe(200);
       expect(mocks.buildResponse).toHaveBeenCalledOnce();
+    });
+
+    it('keeps the original login nonce hash when a resume sends the person round again, and issues no nonce', async () => {
+      const first = await post(authnRequestXml());
+      const nonce = new URL(first.headers.get('location') ?? '').searchParams.get(
+        'saml_login_nonce'
+      );
+      expect(nonce).toBeTruthy();
+      const hashOf = () =>
+        (store.waiting.get('_request') as { context: { loginNonceHash?: string } }).context
+          .loginNonceHash;
+      const original = hashOf();
+      expect(original).toMatch(/^[0-9a-f]{64}$/u);
+
+      // Someone who only knows the request id: resumed as ever, but given no nonce, and the
+      // request keeps the original hash (only the first browser's nonce can cancel it).
+      const stranger = await resume();
+      expect(stranger.status).toBe(302);
+      expect(
+        new URL(stranger.headers.get('location') ?? '').searchParams.has('saml_login_nonce')
+      ).toBe(false);
+      expect(hashOf()).toBe(original);
+
+      // The first browser presents its nonce: it is kept on the login URL.
+      const owner = await resume(undefined, nonce ?? '');
+      expect(
+        new URL(owner.headers.get('location') ?? '').searchParams.get('saml_login_nonce')
+      ).toBe(nonce);
+      expect(hashOf()).toBe(original);
+    });
+
+    it('does not answer with a session the sign-in made outside the SP’s own Flow', async () => {
+      // The SP's sign-in Flow names its own session profile; the session records no interaction.
+      const core = await import('@authrim/ar-lib-core');
+      const flowReads: string[] = [];
+      vi.mocked(core.resolveAuthCorePersistenceAdapterFromEnv).mockResolvedValue({
+        queryOne: async (sql: string) => {
+          flowReads.push(sql);
+          return sql.includes('FROM flow_assignments')
+            ? {
+                runtime_snapshot_json: JSON.stringify({
+                  flow_kind: 'login',
+                  ui: {
+                    steps: [
+                      {
+                        id: 'auth:step',
+                        component: 'authentication_method_selector',
+                        config: { session_profile_ref: 'short' },
+                      },
+                    ],
+                  },
+                }),
+              }
+            : null;
+        },
+      } as never);
+      const first = await post(authnRequestXml());
+      expect(first.status).toBe(302);
+      setSession('s-1', { amr: ['pwd'], proven_at: Date.now() });
+      const back = await resume('s-1');
+      // Sent to sign in again, under the SP's Flow.
+      expect(back.status).toBe(302);
+      expect(mocks.buildResponse).not.toHaveBeenCalled();
+      expect(flowReads.some((sql) => sql.includes('FROM flow_assignments'))).toBe(true);
+      vi.mocked(core.resolveAuthCorePersistenceAdapterFromEnv).mockResolvedValue({
+        queryOne: async () => null,
+      } as never);
     });
 
     it('also asks for the AAL the request needs after the sign-in it asked for', async () => {
@@ -1060,7 +1150,7 @@ describe('SAML IdP SSO and authentication assurance', () => {
       // accepts as the new sign-in is what the SSO endpoint counts.
       expect(challenge?.metadata.reauth_issued_at).toBe(stepUpOf().issuedAt);
       // It lasts as long as the stored request, and keeps the rest of the URL as it was.
-      const stored = mocks.requests.get('_request') as { expiresAt: number };
+      const stored = store.waiting.get('_request') as { expiresAt: number };
       expect(challenge!.ttl * 1000).toBeGreaterThan(stored.expiresAt - Date.now() - 5_000);
       expect(challenge!.ttl * 1000).toBeLessThanOrEqual(stored.expiresAt - Date.now() + 5_000);
       const params = new URL(location).searchParams;
@@ -1083,7 +1173,7 @@ describe('SAML IdP SSO and authentication assurance', () => {
       const reauth = await post(authnRequestXml(), 's-1');
       expect(new URL(reauth.headers.get('location') ?? '').pathname).toBe('/prove');
 
-      mocks.requests.clear();
+      store.reset();
       const signIn = await post(authnRequestXml());
       expect(new URL(signIn.headers.get('location') ?? '').pathname).toBe('/sign-in');
     });
@@ -1154,7 +1244,7 @@ describe('SAML IdP SSO and authentication assurance', () => {
       const answered = await resume('s-1');
       expect(answered.status).toBe(200);
       expect(mocks.buildResponse).toHaveBeenCalledOnce();
-      expect(mocks.requests.size).toBe(0);
+      expect(store.waiting.size).toBe(0);
     });
 
     it('answers an AAL2 step-up completed by re-proving the same session, and keeps the password old', async () => {

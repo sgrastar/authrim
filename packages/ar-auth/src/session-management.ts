@@ -17,10 +17,17 @@ import type { Env, Session } from '@authrim/ar-lib-core';
 import {
   generateCheckSessionIframeHtml,
   getSessionStoreBySessionId,
+  readTenantSessionSettingsStrict,
+  sessionExtensionPolicyFromSettings,
+  sessionExtensionPolicyOfData,
   getSessionClientMetadata,
   isShardedSessionId,
   getChallengeStoreByChallengeId,
   createAccountAuthContextFromHono,
+  createAuthContextFromHono,
+  loadTenantLoginFlowCompletion,
+  resolvePostLoginRedirectUrl,
+  resolveRegistrationCompletionRedirectUrl,
   resolveAccountDataContextFromHono,
   createPIIContextFromHono,
   CanonicalRuntimeUserStore,
@@ -32,7 +39,7 @@ import {
   BROWSER_STATE_COOKIE_NAME,
 } from '@authrim/ar-lib-core';
 import { getRequestIssuer } from './issuer';
-import { resolveSessionExtensionPolicy, resolveSessionTtl } from './session-ttl';
+import { resolveSessionTtl } from './session-ttl';
 
 function normalizeSessionOrigin(value: string | undefined | null): string | null {
   if (!value) {
@@ -142,7 +149,6 @@ export async function issueSessionTokenHandler(c: Context<{ Bindings: Env }>) {
     return c.json({
       token,
       expires_in: 300, // 5 minutes in seconds
-      session_id: session.id,
     });
   } catch (error) {
     log.error('Issue session token error', { action: 'issue_token' }, error as Error);
@@ -250,62 +256,58 @@ export async function verifySessionTokenHandler(c: Context<{ Bindings: Env }>) {
       );
     }
 
-    // Create a new session for the RP domain (if rp_origin provided)
-    // This allows the RP to have its own session cookie
-    let rpSessionId = session.id;
-    let rpSessionExpiresAt = session.expiresAt;
+    // The RP must receive its own session, never the original OP session credential.
     const normalizedRpOrigin = normalizeSessionOrigin(rp_origin);
 
-    if (rp_origin) {
-      if (!normalizedRpOrigin) {
-        return c.json(
-          {
-            error: 'invalid_request',
-            error_description: 'rp_origin must be an http(s) origin',
-          },
-          400
-        );
-      }
-
-      const normalizedIssuedRpOrigin = normalizeSessionOrigin(issuedRpOrigin);
-      if (normalizedIssuedRpOrigin && normalizedRpOrigin !== normalizedIssuedRpOrigin) {
-        return c.json(
-          {
-            error: 'invalid_request',
-            error_description: 'rp_origin does not match the session token origin',
-          },
-          400
-        );
-      }
-
-      // Create new session linked to the same user via RPC
-      try {
-        const rpSessionTtl = await resolveSessionTtl(c.env, getTenantIdFromContext(c), 'default');
-        const newSession = (await sessionStore.createSessionRpc(
-          crypto.randomUUID(), // Generate new session ID
-          session.userId,
-          rpSessionTtl.seconds,
-          {
-            ...getSessionClientMetadata(c.req.raw),
-            rpOrigin: normalizedRpOrigin,
-            parentSessionId: session.id,
-          },
-          getTenantIdFromContext(c)
-        )) as Session;
-        rpSessionId = newSession.id;
-        rpSessionExpiresAt = newSession.expiresAt;
-      } catch (error) {
-        log.warn('Failed to create RP session', { action: 'create_rp_session' });
-        // Fall back to original session ID
-      }
+    if (!normalizedRpOrigin) {
+      return c.json(
+        {
+          error: 'invalid_request',
+          error_description: 'rp_origin must be an http(s) origin',
+        },
+        400
+      );
     }
 
-    return c.json({
-      session_id: rpSessionId,
-      user_id: session.userId,
-      expires_at: rpSessionExpiresAt,
-      verified: true,
-    });
+    const normalizedIssuedRpOrigin = normalizeSessionOrigin(issuedRpOrigin);
+    if (normalizedIssuedRpOrigin && normalizedRpOrigin !== normalizedIssuedRpOrigin) {
+      return c.json(
+        {
+          error: 'invalid_request',
+          error_description: 'rp_origin does not match the session token origin',
+        },
+        400
+      );
+    }
+
+    // Create new session linked to the same user via RPC
+    try {
+      const rpSessionTtl = await resolveSessionTtl(c.env, getTenantIdFromContext(c), 'default');
+      const newSession = (await sessionStore.createSessionRpc(
+        crypto.randomUUID(), // Generate new session ID
+        session.userId,
+        rpSessionTtl.seconds,
+        {
+          ...getSessionClientMetadata(c.req.raw),
+          rpOrigin: normalizedRpOrigin,
+          parentSessionId: session.id,
+        },
+        getTenantIdFromContext(c)
+      )) as Session;
+      if (newSession.id === session.id) throw new Error('RP session reused OP session');
+      return c.json({
+        session_id: newSession.id,
+        user_id: session.userId,
+        expires_at: newSession.expiresAt,
+        verified: true,
+      });
+    } catch {
+      log.warn('Failed to create RP session', { action: 'create_rp_session' });
+      return c.json(
+        { error: 'server_error', error_description: 'Failed to create RP session' },
+        500
+      );
+    }
   } catch (error) {
     log.error('Verify session token error', { action: 'verify_token' }, error as Error);
     return c.json(
@@ -389,6 +391,32 @@ export async function sessionStatusHandler(c: Context<{ Bindings: Env }>) {
       );
     }
 
+    // Where a signed-in person who opens the sign-in page goes: the tenant's sign-in Flow's own
+    // destination, else the tenant's. Resolved here, with the checks the sign-in's own is, and
+    // only when asked for (`include=post_login`).
+    const includeDestination = (includeParam ?? '')
+      .split(',')
+      .map((item) => item.trim().toLowerCase())
+      .includes('post_login');
+    let postLoginRedirect: string | undefined;
+    if (includeDestination) {
+      try {
+        const tenantId = getTenantIdFromContext(c);
+        const completion = await loadTenantLoginFlowCompletion(
+          createAuthContextFromHono(c, tenantId).coreAdapter,
+          tenantId
+        );
+        postLoginRedirect = completion
+          ? (await resolveRegistrationCompletionRedirectUrl(c.env, tenantId, completion))
+              .redirectUrl
+          : (await resolvePostLoginRedirectUrl(c.env, tenantId)).redirectUrl;
+      } catch {
+        log.warn('Failed to resolve the post sign-in destination', {
+          action: 'resolve_post_login',
+        });
+      }
+    }
+
     // Fetch user email from the canonical runtime user store.
     let userEmail: string | undefined;
     let userName: string | undefined;
@@ -431,6 +459,7 @@ export async function sessionStatusHandler(c: Context<{ Bindings: Env }>) {
           : Math.floor(session.createdAt / 1000),
       ...(typeof session.data?.acr === 'string' && { acr: session.data.acr }),
       ...(Array.isArray(session.data?.amr) && { amr: session.data.amr }),
+      ...(postLoginRedirect && { post_login_redirect: postLoginRedirect }),
     });
   } catch (error) {
     log.error('Session status error', { action: 'status' }, error as Error);
@@ -510,8 +539,45 @@ export async function refreshSessionHandler(c: Context<{ Bindings: Env }>) {
     }
 
     const tenantId = getTenantIdFromContext(c);
-    // session.refresh_default turns extension off; session.max_ttl bounds it from creation.
-    const extension = await resolveSessionExtensionPolicy(c.env, tenantId);
+    const { stub: sessionStore } = getSessionStoreBySessionId(c.env, sessionId, tenantId);
+    // session.refresh_default turns extension off; session.max_ttl bounds it from creation. A
+    // session made under a session profile keeps the rules it was made with.
+    const current = (await sessionStore.getSessionRpc(sessionId)) as Session | null;
+    if (!current) {
+      return c.json(
+        {
+          error: 'invalid_grant',
+          error_description: 'Session not found or has expired',
+        },
+        404
+      );
+    }
+    // A session made under a named profile keeps that profile's rules; one made under Default
+    // (or before profiles) follows the tenant's rules as they are now, so turning extension off
+    // for the tenant still stops it.
+    const kept =
+      typeof current.data?.session_profile_id === 'string'
+        ? sessionExtensionPolicyOfData(current.data)
+        : null;
+    let extension = kept;
+    if (!extension) {
+      // Read strictly: settings that cannot be read do not fall back to the defaults (which
+      // allow extension) for a tenant that may have turned it off.
+      try {
+        extension = sessionExtensionPolicyFromSettings(
+          c.env,
+          await readTenantSessionSettingsStrict(c.env, tenantId)
+        );
+      } catch {
+        return c.json(
+          {
+            error: 'temporarily_unavailable',
+            error_description: 'Session settings are unavailable.',
+          },
+          503
+        );
+      }
+    }
     if (!extension.enabled) {
       return c.json(
         {
@@ -522,7 +588,6 @@ export async function refreshSessionHandler(c: Context<{ Bindings: Env }>) {
       );
     }
 
-    const { stub: sessionStore } = getSessionStoreBySessionId(c.env, sessionId, tenantId);
     const session = (await sessionStore.extendSessionRpc(
       sessionId,
       extendSeconds,

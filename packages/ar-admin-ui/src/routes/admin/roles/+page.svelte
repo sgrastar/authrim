@@ -1,33 +1,33 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { goto } from '$app/navigation';
-	import { page } from '$app/stores';
+	import { page } from '$app/state';
 	import { LL } from '$i18n/i18n-svelte';
-	import { settingsContext } from '$lib/stores/settings-context.svelte';
+	import { settingsContext } from '#lib/stores/settings-context.svelte.js';
 	import {
 		adminRolesAPI,
 		type Role,
 		getRoleType,
 		canDeleteRole,
 		type RoleType
-	} from '$lib/api/admin-roles';
+	} from '#lib/api/admin-roles.js';
 	import {
 		AdminDataTable,
 		AdminPageHeader,
 		AdminPageShell,
 		AdminSection,
 		AdminTabs
-	} from '$lib/components/admin';
-	import RoleAssignmentRules from '$lib/components/admin/RoleAssignmentRules.svelte';
-	import { Modal } from '$lib/components';
-	import { formatRoleFilterType, formatRoleType } from '$lib/admin/roles-i18n';
+	} from '#lib/components/admin/index.js';
+	import RoleAssignmentRules from '#lib/components/admin/RoleAssignmentRules.svelte';
+	import { Modal } from '#lib/components/index.js';
+	import { formatRoleFilterType, formatRoleType } from '#lib/admin/roles-i18n.js';
 
 	let roles: Role[] = $state([]);
 	let loading = $state(true);
 	let error = $state('');
 
 	// Tab state - 'roles' or 'rules'
-	let activeTab = $derived($page.url.searchParams.get('tab') || 'roles');
+	let activeTab = $derived(page.url.searchParams.get('tab') || 'roles');
 
 	// Filter state
 	let filterType: 'all' | RoleType = $state('all');
@@ -73,13 +73,13 @@
 	});
 
 	function switchTab(tab: string) {
-		const url = new URL($page.url);
+		const url = new URL(page.url.href);
 		if (tab === 'roles') {
 			url.searchParams.delete('tab');
 		} else {
 			url.searchParams.set('tab', tab);
 		}
-		goto(url.toString(), { replaceState: true, noScroll: true });
+		goto(url.toString(), { replace: true, reset: false });
 	}
 
 	function navigateToRole(role: Role) {
@@ -213,31 +213,26 @@
 				<button
 					class="filter-btn"
 					class:active={filterType === 'all'}
-					onclick={() => (filterType = 'all')}
+					onclick={() => (filterType = 'all')}>{$LL.admin_roles_filter_all()}</button
 				>
-					{$LL.admin_roles_filter_all()}
-				</button>
+
 				<button
 					class="filter-btn"
 					class:active={filterType === 'system'}
-					onclick={() => (filterType = 'system')}
+					onclick={() => (filterType = 'system')}>{$LL.admin_roles_filter_system()}</button
 				>
-					{$LL.admin_roles_filter_system()}
-				</button>
+
 				<button
 					class="filter-btn"
 					class:active={filterType === 'builtin'}
-					onclick={() => (filterType = 'builtin')}
+					onclick={() => (filterType = 'builtin')}>{$LL.admin_roles_filter_builtin()}</button
 				>
-					{$LL.admin_roles_filter_builtin()}
-				</button>
+
 				<button
 					class="filter-btn"
 					class:active={filterType === 'custom'}
-					onclick={() => (filterType = 'custom')}
+					onclick={() => (filterType = 'custom')}>{$LL.admin_roles_filter_custom()}</button
 				>
-					{$LL.admin_roles_filter_custom()}
-				</button>
 			</div>
 		</AdminSection>
 

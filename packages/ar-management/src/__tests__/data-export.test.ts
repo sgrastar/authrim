@@ -78,12 +78,17 @@ const {
   };
 });
 
+const mockTokenClient = vi.hoisted(() =>
+  vi.fn(async (): Promise<{ subject_type?: string } | null> => ({ subject_type: 'public' }))
+);
+
 // Mock the shared module
 vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@authrim/ar-lib-core')>();
   return {
     ...actual,
     introspectTokenFromContext: mockIntrospectTokenFromContext,
+    introspectedTokenClient: mockTokenClient,
     getSessionStoreBySessionId: mockGetSessionStoreBySessionId,
     getTenantIdFromContext: mockGetTenantIdFromContext,
     createAccountAuthContextFromHono: mockCreateAccountAuthContextFromHono,
@@ -230,6 +235,7 @@ function createMockR2ObjectStore(
 describe('Data Export API', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mockTokenClient.mockResolvedValue({ subject_type: 'public' });
     vi.spyOn(crypto, 'randomUUID').mockReturnValue('export-uuid-12345');
     // Reset adapter mocks
     mockCoreAdapter.query.mockReset();
@@ -243,6 +249,7 @@ describe('Data Export API', () => {
       })
     );
     mockPiiAdapter.query.mockReset();
+    mockPiiAdapter.query.mockResolvedValue([]);
     // Reset config mocks
     mockConfigManager.getConsentDataExportEnabled.mockResolvedValue(true);
     mockConfigManager.getConsentDataExportSyncThresholdKB.mockResolvedValue(1024);
@@ -335,11 +342,31 @@ describe('Data Export API', () => {
       expect(foreignTenant.status).toBe(401);
     });
 
-    it('should reject bearer tokens without data export scope', async () => {
-      mockIntrospectTokenFromContext.mockResolvedValue({
-        valid: true,
-        claims: { sub: 'user-123', scope: 'openid profile' },
-      });
+    it.each([
+      ['without the data export scope', { sub: 'user-123', scope: 'openid profile' }, 'public'],
+      [
+        'that names the user by a sealed reference',
+        {
+          sub: 'pairwise-abc',
+          scope: 'data_export',
+          authrim_subject_ref: 'sealed',
+          client_id: 'app',
+        },
+        'public',
+      ],
+      [
+        'of a pairwise app that carries no reference',
+        { sub: 'user-123', scope: 'data_export', client_id: 'app', token_use: 'access', jti: 'j1' },
+        'pairwise',
+      ],
+      [
+        'with no reference whose client cannot be read',
+        { sub: 'user-123', scope: 'data_export', client_id: 'gone' },
+        null,
+      ],
+    ])('should reject a bearer token %s', async (_name, claims, clientKind) => {
+      mockIntrospectTokenFromContext.mockResolvedValue({ valid: true, claims });
+      mockTokenClient.mockResolvedValue(clientKind ? { subject_type: clientKind } : null);
 
       const c = createMockContext({
         method: 'POST',
@@ -372,6 +399,69 @@ describe('Data Export API', () => {
 
       const body = (await response.json()) as { error: string };
       expect(body.error).toBe('feature_disabled');
+    });
+
+    it("exports the person's response records from their PII database", async () => {
+      mockCoreAdapter.query.mockResolvedValue([]);
+      mockPiiAdapter.query.mockImplementation(async (sql: string, params?: unknown[]) => {
+        if (sql.includes('SUM(LENGTH(answers_json))')) {
+          expect(params).toEqual(['default', 'user-123']);
+          return [{ count: 1 }];
+        }
+        if (sql.includes('FROM screen_responses')) {
+          expect(params).toEqual(['default', 'user-123']);
+          return [
+            {
+              id: 'response-1',
+              screen_id: 'screen_survey',
+              screen_key: 'survey',
+              flow_id: 'flow_1',
+              answers_json: JSON.stringify({ plan: 'pro', note: 'Call me later' }),
+              created_at: 1700000000000,
+              updated_at: '1700000005000',
+            },
+            {
+              id: 'response-2',
+              screen_id: 'screen_survey',
+              screen_key: 'survey',
+              flow_id: 'flow_1',
+              answers_json: 'not json',
+              created_at: 1700000010000,
+              updated_at: 1700000010000,
+            },
+          ];
+        }
+        return [];
+      });
+
+      const context: unknown = createMockContext({
+        method: 'POST',
+        headers: { Authorization: 'Bearer token', 'Content-Type': 'application/json' },
+        body: { sections: ['screen_responses'] },
+      });
+
+      const response = await dataExportRequestHandler(
+        context as Parameters<typeof dataExportRequestHandler>[0]
+      );
+      expect(response.status).toBe(200);
+      const body = await response.json<{
+        status: string;
+        data: { screenResponses?: Array<Record<string, unknown>>; profile?: unknown };
+      }>();
+      expect(body.status).toBe('completed');
+      expect(body.data.profile).toBeUndefined();
+      expect(body.data.screenResponses).toEqual([
+        {
+          id: 'response-1',
+          screenId: 'screen_survey',
+          screenKey: 'survey',
+          flowId: 'flow_1',
+          answers: { plan: 'pro', note: 'Call me later' },
+          createdAt: new Date(1700000000000).toISOString(),
+          updatedAt: new Date(1700000005000).toISOString(),
+        },
+        expect.objectContaining({ id: 'response-2', answers: {} }),
+      ]);
     });
 
     it('should create async export request for large data', async () => {

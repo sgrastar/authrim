@@ -1,8 +1,24 @@
+import { adminTenantFlowPresetsHandler } from './tenant-service-flow-presets';
+import {
+  getConnectionInboundMapping,
+  putConnectionInboundMapping,
+  previewConnectionInboundMapping,
+  inboundMappingIdempotency,
+} from './connection-inbound-mapping';
+import {
+  adminMappingHashKeyGetHandler,
+  adminMappingHashKeyRotateHandler,
+} from './mapping-hash-key';
 import {
   environmentReplicationGrantsRouter,
   environmentReplicationMachineRouter,
   isEnvironmentReplicationControlRequest,
 } from './routes/replication-environments';
+import {
+  publicLoginUiAssetResourcePolicy,
+  reconcileProfileRegistryProjection,
+  expireFlowInteractions,
+} from '@authrim/ar-lib-core';
 import { processTenantBackupMaintenance } from './tenant-backup-services';
 import { processTenantBackupOperations } from './tenant-backup-operation-dispatcher';
 import { createProductionTenantBackupExportAdapter } from './tenant-backup-production-export';
@@ -17,7 +33,6 @@ import {
   serviceGroupWrite,
   serviceGroupValidate,
   serviceGroupSubject,
-  serviceGroupManual,
   serviceGroupMembers,
 } from './service-groups';
 import { processScheduledServiceGroups } from './dynamic-groups-runtime';
@@ -29,10 +44,12 @@ import type { MessageBatch } from '@cloudflare/workers-types';
 import type { Env } from '@authrim/ar-lib-core';
 import {
   rateLimitMiddleware,
+  adminWriteRateLimitMiddleware,
   RateLimitProfiles,
   getRateLimitProfileAsync,
   initialAccessTokenMiddleware,
   adminAuthMiddleware,
+  hasGlobalMachinePermission,
   requestContextMiddleware,
   pluginContextMiddleware,
   createPluginLoader,
@@ -71,11 +88,16 @@ import {
   hasAdminPermission,
   type AdminAuthContext,
   runTenantBackupCoveredEffect,
+  isTenantBackupMutationDeferred,
+  withTenantBackupBackgroundMutation,
   withTenantBackupMutationCoverage,
   type TenantBackupMutationCoverage,
   ADMIN_ROLE_GROUPS,
 } from '@authrim/ar-lib-core';
 import { runRetentionMaintenance } from './retention-maintenance';
+import { processScheduledAdminNoticeRetention } from './admin-notice-retention';
+import { processScheduledSamlCertificateNotices } from './admin-notice-saml-certificates';
+import { processScheduledAdminNoticeDelivery } from './admin-notice-delivery';
 import { runObjectArtifactCleanup } from './artifact-cleanup';
 import { processLoggingStorageMaintenanceJobs } from './logging-storage-maintenance-jobs';
 import {
@@ -89,7 +111,9 @@ import {
   isTenantRuntimeRegistryRefreshCron,
   refreshTenantRuntimeRegistrySnapshots,
 } from './tenant-runtime-registry-snapshot-jobs';
-import { isTenantScopedAdminPath } from './admin-tenant-access';
+import { getAdminAuth, isTenantScopedAdminPath } from './admin-tenant-access';
+import { LOG_READ_COST_HEADERS } from './log-read-adapter';
+import { tenantAdminOpenDataContext } from './admin-tenant-open-context';
 import { authenticateAgentDownscopeBearer } from './agent-downscope-auth';
 import {
   isAgentElevationRecoveryCron,
@@ -110,6 +134,7 @@ import {
   listGuestLifecycleHandler,
 } from './admin-guest-retention';
 import { processGuestLifecycleMaintenance } from './guest-lifecycle-scheduled';
+import { processRegistrationPendingCleanup } from './registration-pending-cleanup';
 import { processScheduledAccountWebhookOutbox } from './account-webhook-outbox';
 import { processGuestDeletionAuditOutbox } from './guest-deletion-audit-outbox';
 import { processScheduledIdentifierReplacements } from './identifier-replacement-scheduled';
@@ -310,7 +335,7 @@ function managementRequestDiagnosticCheckpoint(name: string) {
 }
 
 // Import handlers
-import { registerHandler } from './register';
+import { adminAgentRegisterHandler, registerHandler } from './register';
 import {
   clientConfigGetHandler,
   clientConfigUpdateHandler,
@@ -321,6 +346,7 @@ import {
   adminSigningKeysStatusHandler,
   adminSigningKeysRotateHandler,
   adminSigningKeysEmergencyRotateHandler,
+  adminVcIssuerKeyRevokeHandler,
 } from './signing-keys';
 import { introspectHandler } from './introspect';
 import {
@@ -338,28 +364,21 @@ import {
   adminConsentLocalizationsListHandler,
   adminConsentLocalizationUpsertHandler,
   adminConsentLocalizationDeleteHandler,
-  adminConsentRequirementsListHandler,
-  adminConsentRequirementUpsertHandler,
-  adminConsentRequirementDeleteHandler,
-  adminConsentOverridesListHandler,
-  adminConsentOverrideUpsertHandler,
-  adminConsentOverrideDeleteHandler,
   adminUserConsentRecordsListHandler,
   adminUserConsentHistoryHandler,
   adminUserConsentWithdrawHandler,
 } from './admin-consent-statements';
+import { adminConsentStatementUsageHandler } from './admin-consent-statement-usage';
 import {
   adminClientTrustPoliciesListHandler,
   adminClientTrustPolicyUpsertHandler,
-  adminConsentPoliciesListHandler,
-  adminConsentPolicyCreateHandler,
-  adminConsentPolicyDeleteHandler,
-  adminConsentPolicyGetHandler,
-  adminConsentPolicyItemsReplaceHandler,
-  adminConsentPolicyUpdateHandler,
   adminSignInConfirmationPoliciesListHandler,
   adminSignInConfirmationPolicyUpsertHandler,
 } from './admin-consent-policies';
+import {
+  adminWalletAllowlistGetHandler,
+  adminWalletAllowlistPutHandler,
+} from './wallet-allowlist-admin';
 import { revokeHandler, batchRevokeHandler } from './revoke';
 import {
   adminUserAssuranceEvidenceCreateHandler,
@@ -378,6 +397,7 @@ import {
   adminStatsHandler,
   adminUsersListHandler,
   adminUserGetHandler,
+  adminUserProfileHandler,
   adminUserCreateHandler,
   adminUserCreationOperationHandler,
   adminUserUpdateHandler,
@@ -440,37 +460,53 @@ import {
 } from './external-providers';
 import { adminSessionStatusHandler, adminLogoutHandler } from './admin-session';
 import {
-  adminOrganizationsListHandler,
-  adminOrganizationGetHandler,
-  adminOrganizationCreateHandler,
-  adminOrganizationUpdateHandler,
-  adminOrganizationDeleteHandler,
-  adminOrganizationMembersListHandler,
-  adminOrganizationMemberAddHandler,
-  adminOrganizationMemberRemoveHandler,
   adminRolesListHandler,
   adminRoleGetHandler,
   adminRoleAssignmentsListHandler,
+  adminRoleGroupAssignmentsListHandler,
   adminUserRolesListHandler,
   adminUserRoleAssignHandler,
   adminUserRoleRemoveHandler,
   adminUserRelationshipsListHandler,
   adminUserRelationshipCreateHandler,
   adminUserRelationshipDeleteHandler,
-  adminOrganizationHierarchyHandler,
   adminUserEffectivePermissionsHandler,
   adminRoleCreateHandler,
   adminRoleUpdateHandler,
   adminRoleDeleteHandler,
 } from './admin-rbac';
+import {
+  adminGroupCreateHandler,
+  adminGroupDeleteHandler,
+  adminGroupGetHandler,
+  adminGroupMemberAddHandler,
+  adminGroupMemberRemoveHandler,
+  adminGroupMembersListHandler,
+  adminGroupRoleAssignHandler,
+  adminGroupRoleRemoveHandler,
+  adminGroupRolesListHandler,
+  adminGroupUpdateHandler,
+  adminGroupsListHandler,
+  adminUserGroupsListHandler,
+} from './admin-groups';
 import { registerAdminRbacPermissionMiddleware } from './admin-rbac-permissions';
-import { registerAdminResourcePermissionMiddleware } from './admin-resource-permissions';
+import { adminAccessCheckHandler } from './admin-access-check';
+import {
+  requireClientManagementPermission,
+  registerAdminResourcePermissionMiddleware,
+} from './admin-resource-permissions';
 import {
   enforceDeclaredAdminRouteAccess,
   registerDeclaredAdminRouteAccessMiddleware,
+  tenantProvisioningRoutePermission,
 } from './admin-route-access';
 import { requireInternalVersionManagerAuthority } from './internal-version-access';
-import { adminPublicAssetUploadHandler, servePublicAssetHandler } from './admin-public-assets';
+import {
+  adminLoginUiPresetsListHandler,
+  adminPublicAssetUploadHandler,
+  servePresetAssetHandler,
+  servePublicAssetHandler,
+} from './admin-public-assets';
 import {
   adminRelationDefinitionsListHandler,
   adminRelationDefinitionGetHandler,
@@ -524,6 +560,7 @@ import {
   adminFlowsListHandler,
   adminFlowGetHandler,
   adminFlowCreateHandler,
+  adminFlowProtectionHandler,
   adminFlowUpdateHandler,
   adminFlowDeleteHandler,
   adminFlowCopyHandler,
@@ -536,6 +573,8 @@ import {
   adminFlowImportHandler,
   adminFlowAssignmentsListHandler,
   adminFlowAssignmentUpsertHandler,
+  adminRpServiceFlowGetHandler,
+  adminRpServiceFlowPutHandler,
   adminFlowAssignmentDeleteHandler,
 } from './admin-flows';
 import {
@@ -554,9 +593,12 @@ import {
   adminScreensListHandler,
   adminScreenUpdateHandler,
 } from './admin-screens';
+import { adminScreenResponsesHandler } from './admin-screen-responses';
 import {
   adminLauncherCreateHandler,
+  adminLauncherCustomizationDeleteHandler,
   adminLauncherDeleteHandler,
+  adminLauncherGetHandler,
   adminLauncherOptionsHandler,
   adminLauncherOrderHandler,
   adminLaunchersListHandler,
@@ -591,7 +633,6 @@ import {
   adminJobsUsersImportHandler,
   adminJobsUsersBulkUpdateHandler,
   adminJobsReportsGenerateHandler,
-  adminJobsOrgBulkMembersHandler,
   adminJobTypesHandler,
   registerAdminJobPermissionMiddleware,
 } from './admin-jobs';
@@ -649,6 +690,7 @@ import {
   adminTenantGetHandler,
   adminTenantUpdateHandler,
   adminTenantDeleteHandler,
+  adminTenantDeletionCancelHandler,
   adminTenantSetDefaultHandler,
   adminTenantProvisioningCleanupHandler,
   adminTenantProvisioningRetryHandler,
@@ -703,9 +745,17 @@ import {
 } from './admin-tenant-invitations';
 import { requireSupportedTenantParam } from './single-tenant-guard';
 import { requireTenantAdminForChanges } from './admin-role-gates';
+import {
+  adminCheckResourceTypesListHandler,
+  adminCheckResourceTypeGetHandler,
+  adminCheckResourceTypePutHandler,
+  adminCheckResourceTypeDeleteHandler,
+  adminCheckResourcesListHandler,
+} from './admin-check-resources';
 import { adminTenantPolicyMiddleware } from './admin-tenant-policy';
 import { userConsentsListHandler, userConsentRevokeHandler } from './user-consents';
 import { getAuthenticationMethodsHandler } from './authentication-methods';
+import { tenantStatusHandler, tenantStatusRateLimit } from './tenant-status';
 import {
   getDiscoveryConfigHandler,
   postDiscoveryGrantHandler,
@@ -807,16 +857,6 @@ import {
 } from './routes/settings/role-assignment-rules';
 import { supportOpsRouter } from './support-ops';
 import {
-  createOrgDomainMapping,
-  listOrgDomainMappings,
-  getOrgDomainMapping,
-  updateOrgDomainMapping,
-  deleteOrgDomainMapping,
-  listOrgDomainMappingsByOrg,
-  verifyDomainOwnership,
-  confirmDomainVerification,
-} from './routes/settings/org-domain-mappings';
-import {
   getDomainHashKeysConfig,
   rotateDomainHashKey,
   completeDomainHashKeyRotation,
@@ -858,6 +898,8 @@ import settingsV2 from './routes/settings-v2';
 import { processLegacySettingsImport } from './legacy-settings-import';
 import policyRouter from './routes/policy';
 import adminManagementRouter from './routes/admin-management';
+import { createPlatformProfilesRouter } from './routes/platform-profiles';
+import { createPlatformLaunchersRouter } from './routes/platform-launchers';
 import diagnosticLoggingRouter from './routes/diagnostic-logging';
 import diagnosticLogIngestRouter from './routes/diagnostic-logging/ingest';
 import {
@@ -916,7 +958,12 @@ import {
   getAccountReauthStatusHandler,
 } from './account-page';
 import { getAccountCapabilitiesHandler } from './account-capabilities';
-import { listAccountConsentsHandler } from './account-consents';
+import {
+  listAccountConsentsHandler,
+  withdrawAccountOAuthClientConsentHandler,
+  withdrawAccountSamlConsentHandler,
+  withdrawAccountStatementConsentHandler,
+} from './account-consents';
 import { listAccountOperationsHandler } from './account-operations';
 import { listAccountSessionsHandler, deleteAccountSessionHandler } from './account-sessions';
 import {
@@ -966,14 +1013,19 @@ import {
   adminOidcReleasePreviewHandler,
   adminSamlReleasePreviewHandler,
 } from './identity-mapping-preview';
+import { adminIdentifierSaltPutHandler, adminIdentifierSaltsListHandler } from './identifier-salts';
 import {
-  adminPersistentIdentifierProfileCreateHandler,
-  adminPersistentIdentifierProfileDeleteHandler,
-  adminPersistentIdentifierProfileGetHandler,
-  adminPersistentIdentifierProfilesListHandler,
-  adminPersistentIdentifierProfileUpdateHandler,
-  adminPersistentIdentifierPreviewHandler,
-} from './persistent-identifier-profiles';
+  adminIdentifierSourceImportHandler,
+  adminIdentifierSourcesListHandler,
+} from './identifier-sources';
+import {
+  adminIdentifierExceptionsImportHandler,
+  adminIdentifierExceptionsListHandler,
+} from './identifier-exceptions';
+import {
+  adminIdentifierStoreImportHandler,
+  adminIdentifierStoresListHandler,
+} from './identifier-stores';
 import {
   adminIdentityMappingCatalogCreateHandler,
   adminIdentityMappingCatalogsListHandler,
@@ -986,24 +1038,17 @@ import {
   adminIdentityMappingDestinationProfileReviewHandler,
   adminIdentityMappingDestinationProfileUpdateHandler,
   adminIdentityMappingDestinationProfilesListHandler,
-  adminIdentityFieldMappingSetsListHandler,
-  adminIdentityFieldMappingSetCreateHandler,
-  adminIdentityFieldMappingSetDeleteHandler,
-  adminIdentityFieldMappingSetRollbackHandler,
-  adminIdentityFieldMappingVersionActivateHandler,
-  adminIdentityFieldMappingVersionCompileHandler,
-  adminIdentityFieldMappingVersionCreateHandler,
-  adminIdentityFieldMappingVersionDeactivateHandler,
-  adminIdentityFieldMappingVersionsListHandler,
-  adminIdentityFieldMappingVersionPublishHandler,
   adminIdentityMappingEntitlementGrantHandler,
   adminIdentityMappingFederationMetadataDocumentCreateHandler,
   adminIdentityMappingFederationMetadataDocumentsListHandler,
   adminIdentityMappingFederationTrustSourceCreateHandler,
   adminIdentityMappingFederationTrustSourceDeleteHandler,
+  adminIdentityMappingFederationTrustSourceGetHandler,
+  adminIdentityMappingFederationTrustSourceEntitiesHandler,
+  adminIdentityMappingFederationTrustSourceEntityKeywordsHandler,
+  adminIdentityMappingFederationTrustSourceRequestedAttributesHandler,
+  adminIdentityMappingFederationTrustSourceRefreshHistoryHandler,
   adminIdentityMappingFederationTrustSourceUpdateHandler,
-  adminIdentityMappingGroupCreateHandler,
-  adminIdentityMappingGroupMembershipCreateHandler,
   adminIdentityMappingKeyAccessRecordHandler,
   adminIdentityMappingKeyRegistriesListHandler,
   adminIdentityMappingKeyRegistryCreateHandler,
@@ -1145,19 +1190,6 @@ import {
   updateDirectoryAuthTenantPolicyHandler,
 } from './routes/directory-auth';
 
-function requireClientManagementPermission() {
-  return async (c: Context<{ Bindings: Env }>, next: Next) => {
-    const method = c.req.method.toUpperCase();
-    const requiredPermissions =
-      method === 'GET'
-        ? [ADMIN_PERMISSIONS.CLIENTS_READ]
-        : method === 'DELETE'
-          ? [ADMIN_PERMISSIONS.CLIENTS_DELETE]
-          : [ADMIN_PERMISSIONS.CLIENTS_WRITE];
-    return requireAdminPermissions(requiredPermissions)(c, next);
-  };
-}
-
 // Create Hono app with Cloudflare Workers types
 export const app = new Hono<{ Bindings: Env }>();
 
@@ -1181,6 +1213,12 @@ app.use('*', logger());
 for (const path of MANAGEMENT_REQUEST_DIAGNOSTIC_PATHS) {
   app.use(path, managementRequestDiagnosticCheckpoint('mg_logger'));
 }
+// Tenant status is answered before the request context: it must work on the host of a tenant that
+// no longer resolves, and it reads nothing but the platform record of a deletion. Its rate limit is
+// keyed by client alone, so trying many host names shares one budget.
+app.use('/api/auth/tenant-status', tenantStatusRateLimit);
+app.get('/api/auth/tenant-status', tenantStatusHandler);
+
 app.use('*', requestContextMiddleware());
 for (const path of MANAGEMENT_REQUEST_DIAGNOSTIC_PATHS) {
   app.use(path, managementRequestDiagnosticCheckpoint('mg_request_context'));
@@ -1192,6 +1230,10 @@ app.use(
 );
 app.use('/api/auth/discovery', authBootstrapPluginContextMiddleware);
 app.use('/api/auth/discovery/*', authBootstrapPluginContextMiddleware);
+
+// Public Login UI images may be shown by other origins (the admin console served apart from the
+// API, vanity domains). Registered before the security headers so it has the last word on CORP.
+app.use('/api/assets/*', publicLoginUiAssetResourcePolicy());
 
 // Enhanced security headers
 app.use(
@@ -1286,9 +1328,11 @@ app.use('*', async (c, next) => {
       'X-Authrim-Log-Consistency',
       'X-Authrim-Log-Pending-Deliveries',
       'X-Authrim-Log-Complete',
+      ...LOG_READ_COST_HEADERS,
       'X-RateLimit-Limit',
       'X-RateLimit-Remaining',
       'X-RateLimit-Reset',
+      'Retry-After',
       'ETag',
       'Location',
     ],
@@ -1424,6 +1468,7 @@ app.use('/api/auth/authentication-methods', async (c, next) => {
 });
 app.use('/api/auth/authentication-methods', managementRequestDiagnosticCheckpoint('mg_rate_limit'));
 app.get('/api/auth/authentication-methods', getAuthenticationMethodsHandler);
+app.get('/api/assets/presets/login-ui/backgrounds/:category/:filename', servePresetAssetHandler);
 app.get('/api/assets/:tenantId/login-ui/:kind/:filename', servePublicAssetHandler);
 app.get('/api/avatars/:filename', serveAvatarHandler);
 app.use('/api/auth/discovery', async (c, next) => {
@@ -1458,7 +1503,7 @@ app.post('/api/auth/discovery/grant/verify', postDiscoveryGrantVerifyHandler);
 
 // Dynamic Client Registration endpoint - RFC 7591
 app.post('/register', registerHandler);
-app.post('/oauth/admin-agent/register', registerHandler);
+app.post('/oauth/admin-agent/register', adminAgentRegisterHandler);
 
 // Client Configuration Endpoint - RFC 7592
 // Rate limit: moderate (sensitive but not auth-critical)
@@ -1543,6 +1588,9 @@ app.post(
 );
 app.get('/api/account/identifier-replacements/:id', getAccountIdentifierReplacementHandler);
 app.get('/api/account/consents', listAccountConsentsHandler);
+app.delete('/api/account/consents/saml-sp', withdrawAccountSamlConsentHandler);
+app.delete('/api/account/consents/oauth-client', withdrawAccountOAuthClientConsentHandler);
+app.delete('/api/account/consents/statements/:statementId', withdrawAccountStatementConsentHandler);
 app.get('/api/account/operations', listAccountOperationsHandler);
 app.get('/api/account/sessions', listAccountSessionsHandler);
 app.delete('/api/account/sessions/:id', deleteAccountSessionHandler);
@@ -1593,12 +1641,18 @@ app.use(
 // Admin API endpoints
 registerDeclaredAdminRouteAccessMiddleware(app);
 registerAdminResourcePermissionMiddleware(app);
+// One bound on Admin API writes per authenticated principal and tenant (rate_limit.admin_write).
+// After authentication and the declared route gate, so refused requests are not counted; the
+// per-route (IP-keyed) limiters below still apply.
+app.use('/api/admin/*', adminWriteRateLimitMiddleware());
 
 app.get('/api/admin/stats', adminStatsHandler);
 app.post('/api/admin/assets/login-ui', adminPublicAssetUploadHandler);
+app.get('/api/admin/assets/login-ui/presets', adminLoginUiPresetsListHandler);
 app.get('/api/admin/users', adminUsersListHandler);
 app.get('/api/admin/users/operations/:operationId', adminUserCreationOperationHandler);
 app.get('/api/admin/users/:id', adminUserGetHandler);
+app.get('/api/admin/users/:id/profile', adminUserProfileHandler);
 app.get(
   '/api/admin/investigations/subjects/:handle/status',
   adminInvestigationSubjectStatusHandler
@@ -1654,10 +1708,16 @@ app.use('/api/admin/clients/:id/regenerate-secret', async (c, next) => {
   })(c, next);
 });
 // Idempotency support for regenerate-secret (prevents duplicate credential regeneration)
-app.use('/api/admin/clients/:id/regenerate-secret', idempotencyMiddleware());
+app.use(
+  '/api/admin/clients/:id/regenerate-secret',
+  idempotencyMiddleware({ reserveBeforeExecution: true })
+);
 app.post('/api/admin/clients/:id/regenerate-secret', adminClientRegenerateSecretHandler);
 app.get('/api/admin/clients/:id/usage', adminClientUsageHandler);
 // Note: Routes with additional path segments (e.g., /usage, /regenerate-secret) must be before :id routes
+app.use('/api/admin/clients/:id/service-flow', requireTenantAdminForChanges());
+app.get('/api/admin/clients/:id/service-flow', adminRpServiceFlowGetHandler);
+app.put('/api/admin/clients/:id/service-flow', adminRpServiceFlowPutHandler);
 app.get('/api/admin/clients/:id', adminClientGetHandler);
 app.put('/api/admin/clients/:id', adminClientUpdateHandler);
 app.delete('/api/admin/clients/:id', adminClientDeleteHandler);
@@ -1769,25 +1829,40 @@ app.delete(
 // - GET    /api/admin/tenants/:id      - Get tenant
 // - PATCH  /api/admin/tenants/:id      - Update tenant
 // - DELETE /api/admin/tenants/:id      - Delete tenant (default not allowed)
+// - POST   /api/admin/tenants/:id/deletion/cancel - Cancel a failed deletion (before its point of no return)
 // - POST   /api/admin/tenants/:id/set-default - Set as default tenant
 // - POST   /api/admin/tenants/:id/clone       - Clone tenant settings
 // Note: /set-default and /clone must be registered BEFORE :id routes to avoid conflicts
 const tenantManagementSystemAdminGuard = requireSystemAdmin();
-app.use('/api/admin/tenants', tenantManagementSystemAdminGuard);
+// The seven provisioning, read, deletion and deletion-cancel routes also admit a machine token with a global scope that
+// holds the route's own permission (`admin:tenants:provision` / `admin:tenants:delete`). Humans and
+// every other route under /api/admin/tenants keep the system-admin guard. The route is told by the
+// router's own path (`c.req.path`) against the declared rule table, never by the raw URL.
+const tenantManagementGuard = async (c: Context<{ Bindings: Env }>, next: Next) => {
+  const permission = tenantProvisioningRoutePermission(c.req.method, c.req.path);
+  if (permission && hasGlobalMachinePermission(getAdminAuth(c), permission)) {
+    return next();
+  }
+  return tenantManagementSystemAdminGuard(c, next);
+};
+app.use('/api/admin/tenants', tenantManagementGuard);
 app.use('/api/admin/tenants/*', async (c, next) => {
-  const pathname = new URL(c.req.url).pathname;
-  if (isTenantScopedAdminPath(pathname)) {
+  // The router's own path, as the route table and the request context read it (not the raw URL).
+  if (isTenantScopedAdminPath(c.req.path)) {
     await next();
     return;
   }
-  return tenantManagementSystemAdminGuard(c, next);
+  return tenantManagementGuard(c, next);
 });
+// After authentication and the guard above, before any route-level middleware (idempotency).
+app.use('/api/admin/tenants/*', tenantAdminOpenDataContext);
 app.use('/api/admin/tenants/:id', requireSupportedTenantParam('id'));
 app.use('/api/admin/tenants/:id/*', requireSupportedTenantParam('id'));
 app.use('/api/admin/tenants/:tenantId', requireSupportedTenantParam('tenantId'));
 app.use('/api/admin/tenants/:tenantId/*', requireSupportedTenantParam('tenantId'));
 app.get('/api/admin/tenants', adminTenantsListHandler);
 app.post('/api/admin/tenants', adminTenantCreateHandler);
+app.get('/api/admin/tenant-flow-presets', adminTenantFlowPresetsHandler);
 app.get('/api/admin/tenants/:id/provisioning', adminTenantProvisioningStatusHandler);
 app.get(
   '/api/admin/tenants/:id/placement-migrations/latest',
@@ -1893,6 +1968,7 @@ app.post(
 app.get('/api/admin/tenants/:id', adminTenantGetHandler);
 app.patch('/api/admin/tenants/:id', adminTenantUpdateHandler);
 app.delete('/api/admin/tenants/:id', adminTenantDeleteHandler);
+app.post('/api/admin/tenants/:id/deletion/cancel', adminTenantDeletionCancelHandler);
 
 // Tenant Invitations API
 // - POST   /api/admin/tenants/:id/invitations          - Create invitation
@@ -2032,37 +2108,37 @@ app.get(
 // Note: /verify and /verify/confirm must be before /:id to avoid route conflicts
 app.get(
   '/api/admin/platform/tenant-domain-mappings',
-  requireSystemAdmin,
+  requireSystemAdmin(),
   listTenantDomainMappingsHandler
 );
 app.post(
   '/api/admin/platform/tenant-domain-mappings',
-  requireSystemAdmin,
+  requireSystemAdmin(),
   createTenantDomainMappingHandler
 );
 app.post(
   '/api/admin/platform/tenant-domain-mappings/verify',
-  requireSystemAdmin,
+  requireSystemAdmin(),
   initiateTenantDomainVerificationHandler
 );
 app.post(
   '/api/admin/platform/tenant-domain-mappings/verify/confirm',
-  requireSystemAdmin,
+  requireSystemAdmin(),
   confirmTenantDomainVerificationHandler
 );
 app.get(
   '/api/admin/platform/tenant-domain-mappings/:id',
-  requireSystemAdmin,
+  requireSystemAdmin(),
   getTenantDomainMappingHandler
 );
 app.put(
   '/api/admin/platform/tenant-domain-mappings/:id',
-  requireSystemAdmin,
+  requireSystemAdmin(),
   updateTenantDomainMappingHandler
 );
 app.delete(
   '/api/admin/platform/tenant-domain-mappings/:id',
-  requireSystemAdmin,
+  requireSystemAdmin(),
   deleteTenantDomainMappingHandler
 );
 
@@ -2174,6 +2250,13 @@ app.route('/api/admin', policyRouter);
 // - GET/POST /api/admin/ip-allowlist - IP restriction list/create
 // - GET/PATCH/DELETE /api/admin/ip-allowlist/:id - IP entry CRUD
 // - GET /api/admin/admin-audit-log - Admin audit log viewing
+// The platform's method and session profiles (every tenant may use them).
+app.route(
+  '/api/admin/platform/authentication-method-profiles',
+  createPlatformProfilesRouter('method')
+);
+app.route('/api/admin/platform/session-profiles', createPlatformProfilesRouter('session'));
+app.route('/api/admin/platform/launchers', createPlatformLaunchersRouter());
 app.route('/api/admin', adminManagementRouter);
 app.route('/api/approval-artifacts', approvalArtifactsRouter);
 app.route('/api/approval-receipts', approvalReceiptsRouter);
@@ -2192,6 +2275,16 @@ app.route('/api/admin/diagnostic-logging', diagnosticLoggingRouter);
 
 // Public API routes:
 // - POST /api/v1/diagnostic-logs/ingest - Ingest logs from SDK (public API with client auth)
+// Anonymous: a public client_id is enough, and each request writes up to 100 KB to R2. Per IP and
+// tenant, on its own counter.
+app.use('/api/v1/diagnostic-logs/ingest', async (c: Context<{ Bindings: Env }>, next: Next) => {
+  const profile = await getRateLimitProfileAsync(c.env, 'moderate');
+  return rateLimitMiddleware({
+    ...profile,
+    endpoints: ['/api/v1/diagnostic-logs/ingest'],
+    endpointClass: 'diagnostic_log_ingest',
+  })(c, next);
+});
 app.route('/api/v1/diagnostic-logs/ingest', diagnosticLogIngestRouter);
 
 // Certification profiles (OpenID certification test plans): predefined protocol settings
@@ -2336,6 +2429,7 @@ app.delete('/api/admin/users/:userId/refresh-tokens', revokeAllUserRefreshTokens
 app.get('/api/admin/signing-keys/status', adminSigningKeysStatusHandler);
 app.post('/api/admin/signing-keys/rotate', adminSigningKeysRotateHandler);
 app.post('/api/admin/signing-keys/emergency-rotate', adminSigningKeysEmergencyRotateHandler);
+app.post('/api/admin/signing-keys/vc/:kid/revoke', adminVcIssuerKeyRevokeHandler);
 
 // Admin SCIM Token Management endpoints
 app.get('/api/admin/scim-tokens', adminScimTokensListHandler);
@@ -2355,6 +2449,22 @@ app.delete('/api/admin/iat-tokens/:tokenHash', requireSystemAdmin(), adminIATRev
 
 // Admin External IdP Provider Management endpoints (proxy to ar-bridge)
 // Enables Admin UI to manage external identity providers (Google, GitHub, etc.)
+// Incoming connection graphs have their own DTO and never enter the release facade.
+app.get('/api/admin/identity-mapping/inbound/op/:id', getConnectionInboundMapping);
+app.put(
+  '/api/admin/identity-mapping/inbound/op/:id',
+  inboundMappingIdempotency,
+  putConnectionInboundMapping
+);
+app.post('/api/admin/identity-mapping/inbound/op/:id/preview', previewConnectionInboundMapping);
+app.get('/api/admin/identity-mapping/inbound/idp/:id', getConnectionInboundMapping);
+app.put(
+  '/api/admin/identity-mapping/inbound/idp/:id',
+  inboundMappingIdempotency,
+  putConnectionInboundMapping
+);
+app.post('/api/admin/identity-mapping/inbound/idp/:id/preview', previewConnectionInboundMapping);
+
 app.get('/api/admin/external-providers', adminExternalProvidersListHandler);
 app.post('/api/admin/external-providers', adminExternalProvidersCreateHandler);
 
@@ -2393,21 +2503,6 @@ app.post('/api/admin/external-token-refresh/run', adminExternalTokenRefreshRunHa
 // Admin RBAC endpoints - Phase 1
 registerAdminRbacPermissionMiddleware(app);
 
-// Organization management
-app.get('/api/admin/organizations', adminOrganizationsListHandler);
-app.get('/api/admin/organizations/:id', adminOrganizationGetHandler);
-app.post('/api/admin/organizations', adminOrganizationCreateHandler);
-app.put('/api/admin/organizations/:id', adminOrganizationUpdateHandler);
-app.delete('/api/admin/organizations/:id', adminOrganizationDeleteHandler);
-
-// Organization membership management
-app.get('/api/admin/organizations/:id/members', adminOrganizationMembersListHandler);
-app.post('/api/admin/organizations/:id/members', adminOrganizationMemberAddHandler);
-app.delete('/api/admin/organizations/:id/members/:subjectId', adminOrganizationMemberRemoveHandler);
-
-// Organization hierarchy
-app.get('/api/admin/organizations/:id/hierarchy', adminOrganizationHierarchyHandler);
-
 // Role management (read-only for system roles, custom roles can be created/edited/deleted)
 app.use('/api/admin/service-groups', async (c, next) =>
   requireAdminPermissions([
@@ -2429,14 +2524,30 @@ app.post('/api/admin/service-groups/subjects/:userId/recover', serviceGroupRecov
 app.put('/api/admin/service-groups/:id', serviceGroupWrite);
 app.delete('/api/admin/service-groups/:id', serviceGroupWrite);
 app.get('/api/admin/service-groups/:id/members', serviceGroupMembers);
-app.put('/api/admin/service-groups/:id/members/:userId', serviceGroupManual);
 
 app.get('/api/admin/roles', adminRolesListHandler);
 app.get('/api/admin/roles/:id', adminRoleGetHandler);
 app.get('/api/admin/roles/:id/assignments', adminRoleAssignmentsListHandler);
+app.get('/api/admin/roles/:id/group-assignments', adminRoleGroupAssignmentsListHandler);
 app.post('/api/admin/roles', adminRoleCreateHandler);
 app.patch('/api/admin/roles/:id', adminRoleUpdateHandler);
 app.delete('/api/admin/roles/:id', adminRoleDeleteHandler);
+
+// End-user groups: definitions, members and the roles granted to a group
+const groupsRead = requireAdminPermissions([ADMIN_PERMISSIONS.GROUPS_READ]);
+const groupsWrite = requireAdminPermissions([ADMIN_PERMISSIONS.GROUPS_WRITE]);
+app.get('/api/admin/groups', groupsRead, adminGroupsListHandler);
+app.post('/api/admin/groups', groupsWrite, adminGroupCreateHandler);
+app.get('/api/admin/groups/:id', groupsRead, adminGroupGetHandler);
+app.put('/api/admin/groups/:id', groupsWrite, adminGroupUpdateHandler);
+app.delete('/api/admin/groups/:id', groupsWrite, adminGroupDeleteHandler);
+app.get('/api/admin/groups/:id/members', groupsRead, adminGroupMembersListHandler);
+app.post('/api/admin/groups/:id/members', groupsWrite, adminGroupMemberAddHandler);
+app.delete('/api/admin/groups/:id/members/:subjectId', groupsWrite, adminGroupMemberRemoveHandler);
+app.get('/api/admin/groups/:id/roles', groupsRead, adminGroupRolesListHandler);
+app.post('/api/admin/groups/:id/roles', groupsWrite, adminGroupRoleAssignHandler);
+app.delete('/api/admin/groups/:id/roles/:roleId', groupsWrite, adminGroupRoleRemoveHandler);
+app.get('/api/admin/users/:id/groups', groupsRead, adminUserGroupsListHandler);
 
 // User role assignment management
 app.get('/api/admin/users/:id/roles', adminUserRolesListHandler);
@@ -2462,6 +2573,18 @@ app.get('/api/admin/users/:id/effective-permissions', adminUserEffectivePermissi
 // higher (the handlers keep every read and write inside the caller's tenant).
 app.use('/api/admin/rebac', requireTenantAdminForChanges());
 app.use('/api/admin/rebac/*', requireTenantAdminForChanges());
+
+// The resource registry of self-contract Check API requests: resource types (an action's
+// relation) are kept here; registered resources are read only (application servers write them
+// through /api/check/resources). Reads need the declared read permission; changes also need
+// ar_tenant_admin or higher.
+app.use('/api/admin/check-resource-types', requireTenantAdminForChanges());
+app.use('/api/admin/check-resource-types/*', requireTenantAdminForChanges());
+app.get('/api/admin/check-resource-types', adminCheckResourceTypesListHandler);
+app.get('/api/admin/check-resource-types/:type', adminCheckResourceTypeGetHandler);
+app.put('/api/admin/check-resource-types/:type', adminCheckResourceTypePutHandler);
+app.delete('/api/admin/check-resource-types/:type', adminCheckResourceTypeDeleteHandler);
+app.get('/api/admin/check-resources', adminCheckResourcesListHandler);
 
 // Relation definitions management
 app.get('/api/admin/rebac/relation-definitions', adminRelationDefinitionsListHandler);
@@ -2545,6 +2668,10 @@ app.post('/api/admin/policies', adminPolicyCreateHandler);
 app.get('/api/admin/policies/condition-types', adminConditionTypesHandler);
 app.get('/api/admin/policies/simulations', adminPolicySimulationsHandler);
 app.post('/api/admin/policies/simulate', adminPolicySimulateHandler);
+
+// "May this user do this?" for administrators: the unified check (server contract, debug),
+// evaluated in-process (admin-access-check.ts). Access: admin:roles:read or admin:groups:read.
+app.post('/api/admin/access-check', adminAccessCheckHandler);
 app.get('/api/admin/policies/:id', adminPolicyGetHandler);
 app.put('/api/admin/policies/:id', adminPolicyUpdateHandler);
 app.delete('/api/admin/policies/:id', adminPolicyDeleteHandler);
@@ -2573,6 +2700,7 @@ app.post('/api/admin/flows/:id/copy', adminFlowCopyHandler);
 app.post('/api/admin/flows/:id/validate', adminFlowValidateHandler);
 app.post('/api/admin/flows/:id/compile', adminFlowCompileHandler);
 app.post('/api/admin/flows/:id/publish', adminFlowPublishHandler);
+app.patch('/api/admin/flows/:id/protection', adminFlowProtectionHandler);
 app.get('/api/admin/flows/:id/versions', adminFlowVersionsHandler);
 app.get('/api/admin/flows/:id/export', adminFlowExportHandler);
 app.get('/api/admin/flow-assignments', adminFlowAssignmentsListHandler);
@@ -2617,6 +2745,11 @@ app.put(
   requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_WRITE]),
   adminLauncherOrderHandler
 );
+app.get(
+  '/api/admin/launchers/:id',
+  requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_READ]),
+  adminLauncherGetHandler
+);
 app.put(
   '/api/admin/launchers/:id',
   requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_WRITE]),
@@ -2626,6 +2759,11 @@ app.delete(
   '/api/admin/launchers/:id',
   requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_WRITE]),
   adminLauncherDeleteHandler
+);
+app.delete(
+  '/api/admin/launchers/:id/customization',
+  requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_WRITE]),
+  adminLauncherCustomizationDeleteHandler
 );
 
 app.get(
@@ -2642,6 +2780,12 @@ app.get(
   '/api/admin/screens/:id',
   requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_READ]),
   adminScreenGetHandler
+);
+// What people answered is their personal data: read with the permission to read users.
+app.get(
+  '/api/admin/screens/:id/responses',
+  requireAdminPermissions([ADMIN_PERMISSIONS.USERS_READ]),
+  adminScreenResponsesHandler
 );
 app.put(
   '/api/admin/screens/:id',
@@ -2703,16 +2847,6 @@ app.get('/api/admin/role-assignment-rules/:id', getRoleAssignmentRule);
 app.put('/api/admin/role-assignment-rules/:id', updateRoleAssignmentRule);
 app.delete('/api/admin/role-assignment-rules/:id', deleteRoleAssignmentRule);
 app.post('/api/admin/role-assignment-rules/:id/test', testRoleAssignmentRule);
-
-// Organization Domain Mappings endpoints
-app.post('/api/admin/org-domain-mappings', createOrgDomainMapping);
-app.get('/api/admin/org-domain-mappings', listOrgDomainMappings);
-app.post('/api/admin/org-domain-mappings/verify', verifyDomainOwnership);
-app.post('/api/admin/org-domain-mappings/verify/confirm', confirmDomainVerification);
-app.get('/api/admin/org-domain-mappings/:id', getOrgDomainMapping);
-app.put('/api/admin/org-domain-mappings/:id', updateOrgDomainMapping);
-app.delete('/api/admin/org-domain-mappings/:id', deleteOrgDomainMapping);
-app.get('/api/admin/organizations/:org_id/domain-mappings', listOrgDomainMappingsByOrg);
 
 // [DEPRECATED] Domain Hash Key Rotation
 // → Migrate to: /api/admin/platform/settings/encryption
@@ -2932,244 +3066,214 @@ app.post(
 // =============================================================================
 // Dry-run only. Does not persist CSV rows or canonical identity values.
 app.post(
-  '/api/admin/field-mapping/preview/csv',
+  '/api/admin/identity-mapping/preview/csv',
   requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_READ]),
   adminCsvDryRunPreviewHandler
 );
 app.post(
-  '/api/admin/field-mapping/preview/saml',
+  '/api/admin/identity-mapping/preview/saml',
   requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_READ]),
   adminSamlReleasePreviewHandler
 );
 app.post(
-  '/api/admin/field-mapping/preview/oidc',
+  '/api/admin/identity-mapping/preview/oidc',
   requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_READ]),
   adminOidcReleasePreviewHandler
 );
 app.get(
-  '/api/admin/field-mapping/oidc-scopes',
+  '/api/admin/identity-mapping/oidc-scopes',
   requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_READ]),
   adminOidcScopesListHandler
 );
 app.post(
-  '/api/admin/field-mapping/oidc-scopes',
+  '/api/admin/identity-mapping/oidc-scopes',
   requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_WRITE]),
   adminOidcScopeCreateHandler
 );
 app.put(
-  '/api/admin/field-mapping/oidc-scopes/:id',
+  '/api/admin/identity-mapping/oidc-scopes/:id',
   requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_WRITE]),
   adminOidcScopeUpdateHandler
 );
 app.delete(
-  '/api/admin/field-mapping/oidc-scopes/:id',
+  '/api/admin/identity-mapping/oidc-scopes/:id',
   requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_WRITE]),
   adminOidcScopeDeleteHandler
 );
 app.get(
-  '/api/admin/field-mapping/persistent-identifier-profiles',
+  '/api/admin/identifiers/stores',
   requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_READ]),
-  adminPersistentIdentifierProfilesListHandler
-);
-app.get(
-  '/api/admin/field-mapping/persistent-identifier-profiles/:profileId',
-  requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_READ]),
-  adminPersistentIdentifierProfileGetHandler
+  adminIdentifierStoresListHandler
 );
 app.post(
-  '/api/admin/field-mapping/persistent-identifier-profiles',
+  '/api/admin/identifiers/stores/:name/import',
   requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_WRITE]),
-  adminPersistentIdentifierProfileCreateHandler
+  adminIdentifierStoreImportHandler
+);
+app.get(
+  '/api/admin/identifiers/sources',
+  requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_READ]),
+  adminIdentifierSourcesListHandler
+);
+app.post(
+  '/api/admin/identifiers/sources/:name/import',
+  requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_WRITE]),
+  adminIdentifierSourceImportHandler
+);
+app.get(
+  '/api/admin/identifiers/exceptions',
+  requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_READ]),
+  adminIdentifierExceptionsListHandler
+);
+app.post(
+  '/api/admin/identifiers/exceptions/:name/import',
+  requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_WRITE]),
+  adminIdentifierExceptionsImportHandler
+);
+app.get(
+  '/api/admin/identifiers/hash-key',
+  requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_READ]),
+  adminMappingHashKeyGetHandler
+);
+app.post(
+  '/api/admin/identifiers/hash-key/rotate',
+  requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_WRITE]),
+  adminMappingHashKeyRotateHandler
+);
+app.get(
+  '/api/admin/identifiers/salts',
+  requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_READ]),
+  adminIdentifierSaltsListHandler
 );
 app.put(
-  '/api/admin/field-mapping/persistent-identifier-profiles/:profileId',
+  '/api/admin/identifiers/salts/:name',
   requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_WRITE]),
-  adminPersistentIdentifierProfileUpdateHandler
-);
-app.delete(
-  '/api/admin/field-mapping/persistent-identifier-profiles/:profileId',
-  requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_WRITE]),
-  adminPersistentIdentifierProfileDeleteHandler
-);
-app.post(
-  '/api/admin/field-mapping/persistent-identifier-profiles/preview',
-  requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_READ]),
-  adminPersistentIdentifierPreviewHandler
+  adminIdentifierSaltPutHandler
 );
 app.get(
-  '/api/admin/field-mapping/catalogs',
+  '/api/admin/identity-mapping/catalogs',
   requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_READ]),
   adminIdentityMappingCatalogsListHandler
 );
 app.post(
-  '/api/admin/field-mapping/catalogs',
+  '/api/admin/identity-mapping/catalogs',
   requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_WRITE]),
   adminIdentityMappingCatalogCreateHandler
 );
 app.get(
-  '/api/admin/field-mapping/protocol-schemas',
+  '/api/admin/identity-mapping/protocol-schemas',
   requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_READ]),
   adminIdentityMappingProtocolSchemasListHandler
 );
 app.post(
-  '/api/admin/field-mapping/protocol-schemas',
+  '/api/admin/identity-mapping/protocol-schemas',
   requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_WRITE]),
   adminIdentityMappingProtocolSchemaCreateHandler
 );
 app.get(
-  '/api/admin/field-mapping/external-schemas',
+  '/api/admin/identity-mapping/external-schemas',
   requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_READ]),
   adminIdentityMappingExternalSchemasListHandler
 );
 app.post(
-  '/api/admin/field-mapping/external-schemas',
+  '/api/admin/identity-mapping/external-schemas',
   requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_WRITE]),
   adminIdentityMappingExternalSchemaImportHandler
 );
 app.get(
-  '/api/admin/field-mapping/source-profiles',
+  '/api/admin/identity-mapping/source-profiles',
   requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_READ]),
   adminIdentityMappingSourceProfilesListHandler
 );
 app.post(
-  '/api/admin/field-mapping/source-profiles/csv/parse',
+  '/api/admin/identity-mapping/source-profiles/csv/parse',
   requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_WRITE]),
   adminIdentityMappingCsvSourceProfileParseHandler
 );
 app.post(
-  '/api/admin/field-mapping/source-profiles',
+  '/api/admin/identity-mapping/source-profiles',
   requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_WRITE]),
   adminIdentityMappingSourceProfileCreateHandler
 );
 app.put(
-  '/api/admin/field-mapping/source-profiles/:sourceProfileId',
+  '/api/admin/identity-mapping/source-profiles/:sourceProfileId',
   requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_WRITE]),
   adminIdentityMappingSourceProfileUpdateHandler
 );
 app.post(
-  '/api/admin/field-mapping/source-profiles/:sourceProfileId/versions/:sourceProfileVersionId/review',
+  '/api/admin/identity-mapping/source-profiles/:sourceProfileId/versions/:sourceProfileVersionId/review',
   requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_WRITE]),
   adminIdentityMappingSourceProfileReviewHandler
 );
 app.post(
-  '/api/admin/field-mapping/source-profiles/:sourceProfileId/versions/:sourceProfileVersionId/activate',
+  '/api/admin/identity-mapping/source-profiles/:sourceProfileId/versions/:sourceProfileVersionId/activate',
   requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_WRITE]),
   adminIdentityMappingSourceProfileActivateHandler
 );
 app.delete(
-  '/api/admin/field-mapping/source-profiles/:sourceProfileId',
+  '/api/admin/identity-mapping/source-profiles/:sourceProfileId',
   requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_WRITE]),
   adminIdentityMappingSourceProfileDeleteHandler
 );
 app.get(
-  '/api/admin/field-mapping/destination-profiles',
+  '/api/admin/identity-mapping/destination-profiles',
   requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_READ]),
   adminIdentityMappingDestinationProfilesListHandler
 );
 app.post(
-  '/api/admin/field-mapping/destination-profiles',
+  '/api/admin/identity-mapping/destination-profiles',
   requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_WRITE]),
   adminIdentityMappingDestinationProfileCreateHandler
 );
 app.put(
-  '/api/admin/field-mapping/destination-profiles/:destinationProfileId',
+  '/api/admin/identity-mapping/destination-profiles/:destinationProfileId',
   requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_WRITE]),
   adminIdentityMappingDestinationProfileUpdateHandler
 );
 app.post(
-  '/api/admin/field-mapping/destination-profiles/:destinationProfileId/versions/:destinationProfileVersionId/review',
+  '/api/admin/identity-mapping/destination-profiles/:destinationProfileId/versions/:destinationProfileVersionId/review',
   requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_WRITE]),
   adminIdentityMappingDestinationProfileReviewHandler
 );
 app.post(
-  '/api/admin/field-mapping/destination-profiles/:destinationProfileId/versions/:destinationProfileVersionId/activate',
+  '/api/admin/identity-mapping/destination-profiles/:destinationProfileId/versions/:destinationProfileVersionId/activate',
   requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_WRITE]),
   adminIdentityMappingDestinationProfileActivateHandler
 );
 app.delete(
-  '/api/admin/field-mapping/destination-profiles/:destinationProfileId',
+  '/api/admin/identity-mapping/destination-profiles/:destinationProfileId',
   requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_WRITE]),
   adminIdentityMappingDestinationProfileDeleteHandler
 );
 app.get(
-  '/api/admin/field-mapping/attribute-groups',
+  '/api/admin/identity-mapping/attribute-groups',
   requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_READ]),
   adminIdentityMappingAttributeGroupsListHandler
 );
 app.post(
-  '/api/admin/field-mapping/attribute-groups',
+  '/api/admin/identity-mapping/attribute-groups',
   requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_WRITE]),
   adminIdentityMappingAttributeGroupCreateHandler
 );
 app.get(
-  '/api/admin/field-mapping/attribute-fields',
+  '/api/admin/identity-mapping/attribute-fields',
   requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_READ]),
   adminIdentityMappingAttributeFieldsListHandler
 );
 app.post(
-  '/api/admin/field-mapping/attribute-fields',
+  '/api/admin/identity-mapping/attribute-fields',
   requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_WRITE]),
   adminIdentityMappingAttributeFieldCreateHandler
 );
 app.get(
-  '/api/admin/field-mapping/templates',
+  '/api/admin/identity-mapping/templates',
   requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_READ]),
   adminIdentityMappingTemplatesListHandler
 );
 app.post(
-  '/api/admin/field-mapping/templates',
+  '/api/admin/identity-mapping/templates',
   requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_WRITE]),
   adminIdentityMappingTemplateCreateHandler
-);
-app.get(
-  '/api/admin/field-mapping/field-mapping-sets',
-  requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_READ]),
-  adminIdentityFieldMappingSetsListHandler
-);
-app.post(
-  '/api/admin/field-mapping/field-mapping-sets',
-  requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_WRITE]),
-  adminIdentityFieldMappingSetCreateHandler
-);
-app.delete(
-  '/api/admin/field-mapping/field-mapping-sets/:fieldMappingSetId',
-  requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_WRITE]),
-  adminIdentityFieldMappingSetDeleteHandler
-);
-app.post(
-  '/api/admin/field-mapping/field-mapping-sets/:fieldMappingSetId/versions',
-  requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_WRITE]),
-  adminIdentityFieldMappingVersionCreateHandler
-);
-app.get(
-  '/api/admin/field-mapping/field-mapping-sets/:fieldMappingSetId/versions',
-  requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_READ]),
-  adminIdentityFieldMappingVersionsListHandler
-);
-app.post(
-  '/api/admin/field-mapping/field-mapping-sets/:fieldMappingSetId/versions/:fieldMappingVersionId/publish',
-  requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_WRITE]),
-  adminIdentityFieldMappingVersionPublishHandler
-);
-app.post(
-  '/api/admin/field-mapping/field-mapping-sets/:fieldMappingSetId/versions/:fieldMappingVersionId/compile',
-  requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_WRITE]),
-  adminIdentityFieldMappingVersionCompileHandler
-);
-app.post(
-  '/api/admin/field-mapping/field-mapping-sets/:fieldMappingSetId/versions/:fieldMappingVersionId/activate',
-  requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_WRITE]),
-  adminIdentityFieldMappingVersionActivateHandler
-);
-app.post(
-  '/api/admin/field-mapping/field-mapping-sets/:fieldMappingSetId/versions/:fieldMappingVersionId/deactivate',
-  requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_WRITE]),
-  adminIdentityFieldMappingVersionDeactivateHandler
-);
-app.post(
-  '/api/admin/field-mapping/field-mapping-sets/:fieldMappingSetId/rollback',
-  requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_WRITE]),
-  adminIdentityFieldMappingSetRollbackHandler
 );
 // The search reads the databases of the tenants (one read each for a platform set), so it is
 // rate limited like the other admin endpoints that fan out (strict profile).
@@ -3365,92 +3469,82 @@ app.delete(
   adminIdentityMappingSetDeleteHandler
 );
 app.get(
-  '/api/admin/field-mapping/source-authority-contracts',
+  '/api/admin/identity-mapping/source-authority-contracts',
   requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_READ]),
   adminIdentityMappingSourceAuthorityContractsListHandler
 );
 app.post(
-  '/api/admin/field-mapping/source-authority-contracts',
+  '/api/admin/identity-mapping/source-authority-contracts',
   requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_WRITE]),
   adminIdentityMappingSourceAuthorityContractCreateHandler
 );
 app.post(
-  '/api/admin/field-mapping/source-authority-contracts/evaluate',
+  '/api/admin/identity-mapping/source-authority-contracts/evaluate',
   requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_WRITE]),
   adminIdentityMappingSourceAuthorityEvaluateHandler
 );
 app.get(
-  '/api/admin/field-mapping/schema-readiness',
+  '/api/admin/identity-mapping/schema-readiness',
   requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_READ]),
   adminIdentityMappingSchemaReadinessHandler
 );
 app.get(
-  '/api/admin/field-mapping/review-tasks',
+  '/api/admin/identity-mapping/review-tasks',
   requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_READ]),
   adminIdentityMappingReviewTasksListHandler
 );
 app.post(
-  '/api/admin/field-mapping/review-tasks',
+  '/api/admin/identity-mapping/review-tasks',
   requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_WRITE]),
   adminIdentityMappingReviewTaskCreateHandler
 );
 app.post(
-  '/api/admin/field-mapping/review-tasks/:reviewTaskId/transition',
+  '/api/admin/identity-mapping/review-tasks/:reviewTaskId/transition',
   requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_WRITE]),
   adminIdentityMappingReviewTaskTransitionHandler
 );
 app.post(
-  '/api/admin/field-mapping/review-task-groups',
+  '/api/admin/identity-mapping/review-task-groups',
   requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_WRITE]),
   adminIdentityMappingReviewTaskGroupCreateHandler
 );
 app.post(
-  '/api/admin/field-mapping/operational-notifications',
+  '/api/admin/identity-mapping/operational-notifications',
   requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_WRITE]),
   adminIdentityMappingOperationalNotificationCreateHandler
 );
 app.post(
-  '/api/admin/field-mapping/operational-notification-states/:stateId/acknowledge',
+  '/api/admin/identity-mapping/operational-notification-states/:stateId/acknowledge',
   requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_WRITE]),
   adminIdentityMappingOperationalNotificationAcknowledgeHandler
 );
 app.post(
-  '/api/admin/field-mapping/operational-notification-states/:stateId/resolve',
+  '/api/admin/identity-mapping/operational-notification-states/:stateId/resolve',
   requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_WRITE]),
   adminIdentityMappingOperationalNotificationResolveHandler
 );
 app.post(
-  '/api/admin/field-mapping/groups',
-  requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_WRITE]),
-  adminIdentityMappingGroupCreateHandler
-);
-app.post(
-  '/api/admin/field-mapping/groups/:groupId/memberships',
-  requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_WRITE]),
-  adminIdentityMappingGroupMembershipCreateHandler
-);
-app.post(
-  '/api/admin/field-mapping/entitlements',
+  '/api/admin/identity-mapping/entitlements',
   requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_WRITE]),
   adminIdentityMappingEntitlementGrantHandler
 );
 app.post(
-  '/api/admin/field-mapping/provisioning-assignment-rules',
+  '/api/admin/identity-mapping/provisioning-assignment-rules',
   requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_WRITE]),
   adminIdentityMappingProvisioningAssignmentRuleCreateHandler
 );
 app.post(
-  '/api/admin/field-mapping/provisioning-assignment-rules/:ruleId/evaluate',
+  '/api/admin/identity-mapping/provisioning-assignment-rules/:ruleId/evaluate',
   requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_WRITE]),
   adminIdentityMappingProvisioningAssignmentRuleEvaluateHandler
 );
 app.post(
-  '/api/admin/field-mapping/lifecycle-signals',
+  '/api/admin/identity-mapping/lifecycle-signals',
   requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_WRITE]),
   adminIdentityMappingLifecycleSignalRecordHandler
 );
 app.post(
-  '/api/admin/field-mapping/key-registries',
+  '/api/admin/identifiers/key-registries',
   requireAdminPermissions([
     ADMIN_PERMISSIONS.SETTINGS_WRITE,
     ADMIN_PERMISSIONS.ADMIN_AUDIT_DETAIL_READ,
@@ -3458,7 +3552,7 @@ app.post(
   adminIdentityMappingKeyRegistryCreateHandler
 );
 app.get(
-  '/api/admin/field-mapping/key-registries',
+  '/api/admin/identifiers/key-registries',
   requireAdminPermissions([
     ADMIN_PERMISSIONS.SETTINGS_READ,
     ADMIN_PERMISSIONS.ADMIN_AUDIT_DETAIL_READ,
@@ -3466,7 +3560,7 @@ app.get(
   adminIdentityMappingKeyRegistriesListHandler
 );
 app.post(
-  '/api/admin/field-mapping/key-registries/:keyRegistryId/rotate',
+  '/api/admin/identifiers/key-registries/:keyRegistryId/rotate',
   requireAdminPermissions([
     ADMIN_PERMISSIONS.SETTINGS_WRITE,
     ADMIN_PERMISSIONS.ADMIN_AUDIT_DETAIL_READ,
@@ -3474,7 +3568,7 @@ app.post(
   adminIdentityMappingKeyRegistryRotateHandler
 );
 app.post(
-  '/api/admin/field-mapping/key-registries/:keyRegistryId/access-events',
+  '/api/admin/identifiers/key-registries/:keyRegistryId/access-events',
   requireAdminPermissions([
     ADMIN_PERMISSIONS.SETTINGS_WRITE,
     ADMIN_PERMISSIONS.ADMIN_AUDIT_DETAIL_READ,
@@ -3482,32 +3576,57 @@ app.post(
   adminIdentityMappingKeyAccessRecordHandler
 );
 app.post(
-  '/api/admin/field-mapping/federation-trust-sources',
+  '/api/admin/federation/trust-sources',
   requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_WRITE]),
   adminIdentityMappingFederationTrustSourceCreateHandler
 );
 app.get(
-  '/api/admin/field-mapping/federation-trust-sources',
+  '/api/admin/federation/trust-sources',
   requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_READ]),
   adminIdentityMappingFederationTrustSourcesListHandler
 );
 app.put(
-  '/api/admin/field-mapping/federation-trust-sources/:trustSourceId',
+  '/api/admin/federation/trust-sources/:trustSourceId',
   requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_WRITE]),
   adminIdentityMappingFederationTrustSourceUpdateHandler
 );
 app.delete(
-  '/api/admin/field-mapping/federation-trust-sources/:trustSourceId',
+  '/api/admin/federation/trust-sources/:trustSourceId',
   requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_WRITE]),
   adminIdentityMappingFederationTrustSourceDeleteHandler
 );
 app.get(
-  '/api/admin/field-mapping/federation-trust-sources/:trustSourceId/metadata-documents',
+  '/api/admin/federation/trust-sources/:trustSourceId/metadata-documents',
   requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_READ]),
   adminIdentityMappingFederationMetadataDocumentsListHandler
 );
+app.get(
+  '/api/admin/federation/trust-sources/:trustSourceId',
+  requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_READ]),
+  adminIdentityMappingFederationTrustSourceGetHandler
+);
+app.get(
+  '/api/admin/federation/trust-sources/:trustSourceId/entities',
+  requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_READ]),
+  adminIdentityMappingFederationTrustSourceEntitiesHandler
+);
+app.get(
+  '/api/admin/federation/trust-sources/:trustSourceId/entity-keywords',
+  requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_READ]),
+  adminIdentityMappingFederationTrustSourceEntityKeywordsHandler
+);
+app.get(
+  '/api/admin/federation/trust-sources/:trustSourceId/requested-attributes',
+  requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_READ]),
+  adminIdentityMappingFederationTrustSourceRequestedAttributesHandler
+);
+app.get(
+  '/api/admin/federation/trust-sources/:trustSourceId/refresh-history',
+  requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_READ]),
+  adminIdentityMappingFederationTrustSourceRefreshHistoryHandler
+);
 app.post(
-  '/api/admin/field-mapping/federation-metadata-documents',
+  '/api/admin/federation/metadata-documents',
   requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_WRITE]),
   adminIdentityMappingFederationMetadataDocumentCreateHandler
 );
@@ -3681,7 +3800,6 @@ app.put('/api/admin/jobs/users/import/upload/:upload_id', adminJobsImportUploadH
 app.post('/api/admin/jobs/users/import', adminJobsUsersImportHandler);
 app.post('/api/admin/jobs/users/bulk-update', adminJobsUsersBulkUpdateHandler);
 app.post('/api/admin/jobs/reports/generate', adminJobsReportsGenerateHandler);
-app.post('/api/admin/jobs/organizations/:id/bulk-members', adminJobsOrgBulkMembersHandler);
 // Job status endpoints
 app.get('/api/admin/jobs/types', adminJobTypesHandler);
 app.get('/api/admin/jobs/schedules', async (c) => c.json(await getR2MaintenanceDashboard(c.env)));
@@ -3901,23 +4019,11 @@ app.use('/api/admin/consent-statements/*', async (c, next) => {
   const profile = await getRateLimitProfileAsync(c.env, 'moderate');
   return rateLimitMiddleware(profile)(c, next);
 });
-app.use('/api/admin/consent-policies/*', async (c, next) => {
-  const profile = await getRateLimitProfileAsync(c.env, 'moderate');
-  return rateLimitMiddleware(profile)(c, next);
-});
 app.use('/api/admin/client-trust-policies/*', async (c, next) => {
   const profile = await getRateLimitProfileAsync(c.env, 'moderate');
   return rateLimitMiddleware(profile)(c, next);
 });
 app.use('/api/admin/sign-in-confirmation-policies/*', async (c, next) => {
-  const profile = await getRateLimitProfileAsync(c.env, 'moderate');
-  return rateLimitMiddleware(profile)(c, next);
-});
-app.use('/api/admin/consent-requirements/*', async (c, next) => {
-  const profile = await getRateLimitProfileAsync(c.env, 'moderate');
-  return rateLimitMiddleware(profile)(c, next);
-});
-app.use('/api/admin/clients/:clientId/consent-overrides/*', async (c, next) => {
   const profile = await getRateLimitProfileAsync(c.env, 'moderate');
   return rateLimitMiddleware(profile)(c, next);
 });
@@ -3930,6 +4036,7 @@ app.use('/api/admin/users/:userId/consent-records/*', async (c, next) => {
 app.get('/api/admin/consent-statements', adminConsentStatementsListHandler);
 app.post('/api/admin/consent-statements', adminConsentStatementCreateHandler);
 app.get('/api/admin/consent-statements/reference-audit', adminConsentReferenceAuditHandler);
+app.get('/api/admin/consent-statements/usage', adminConsentStatementUsageHandler);
 app.get('/api/admin/consent-statements/:id', adminConsentStatementGetHandler);
 app.put('/api/admin/consent-statements/:id', adminConsentStatementUpdateHandler);
 app.delete('/api/admin/consent-statements/:id', adminConsentStatementDeleteHandler);
@@ -3945,13 +4052,9 @@ app.post(
 );
 app.delete('/api/admin/consent-statements/:sid/versions/:vid', adminConsentVersionDeleteHandler);
 
-// Consent policies, client/SP trust, and sign-in confirmation
-app.get('/api/admin/consent-policies', adminConsentPoliciesListHandler);
-app.post('/api/admin/consent-policies', adminConsentPolicyCreateHandler);
-app.get('/api/admin/consent-policies/:id', adminConsentPolicyGetHandler);
-app.put('/api/admin/consent-policies/:id', adminConsentPolicyUpdateHandler);
-app.delete('/api/admin/consent-policies/:id', adminConsentPolicyDeleteHandler);
-app.put('/api/admin/consent-policies/:id/items', adminConsentPolicyItemsReplaceHandler);
+// Client/SP trust and sign-in confirmation
+app.get('/api/admin/wallet-attestation-allowlist', adminWalletAllowlistGetHandler);
+app.put('/api/admin/wallet-attestation-allowlist', adminWalletAllowlistPutHandler);
 app.get('/api/admin/client-trust-policies', adminClientTrustPoliciesListHandler);
 app.put('/api/admin/client-trust-policies', adminClientTrustPolicyUpsertHandler);
 app.get('/api/admin/sign-in-confirmation-policies', adminSignInConfirmationPoliciesListHandler);
@@ -3969,22 +4072,6 @@ app.put(
 app.delete(
   '/api/admin/consent-statements/:sid/versions/:vid/localizations/:lang',
   adminConsentLocalizationDeleteHandler
-);
-
-// Tenant requirements
-app.get('/api/admin/consent-requirements', adminConsentRequirementsListHandler);
-app.put('/api/admin/consent-requirements/:statementId', adminConsentRequirementUpsertHandler);
-app.delete('/api/admin/consent-requirements/:statementId', adminConsentRequirementDeleteHandler);
-
-// Client overrides
-app.get('/api/admin/clients/:clientId/consent-overrides', adminConsentOverridesListHandler);
-app.put(
-  '/api/admin/clients/:clientId/consent-overrides/:statementId',
-  adminConsentOverrideUpsertHandler
-);
-app.delete(
-  '/api/admin/clients/:clientId/consent-overrides/:statementId',
-  adminConsentOverrideDeleteHandler
 );
 
 // User consent records (admin view)
@@ -4080,6 +4167,8 @@ app.post(
   }),
   requireInternalVersionManagerAuthority(ADMIN_PERMISSIONS.CONTROL_PLANE_PROVISION),
   enforceDeclaredAdminRouteAccess(),
+  // The same Admin API write limit, in the tenant-less scope of the principal.
+  adminWriteRateLimitMiddleware(),
   async (c) => {
     const workerName = c.req.param('workerName')!;
 
@@ -4268,9 +4357,13 @@ const TENANT_BACKUP_SCHEDULED_BUDGET_MS = 15_000;
 
 async function handleScheduled(event: ScheduledEvent, env: Env): Promise<void> {
   const log = createLogger().module('SCHEDULED');
+  // Cron work asks for background permits: while a backup export has noticed a tenant, its writes
+  // skip this run and the next run picks them up. The backup operations themselves are not
+  // background work and keep using `env`.
+  const background = withTenantBackupBackgroundMutation(env);
   try {
     if (event.cron === '* * * * *')
-      await runSamlDrCoveredOperation(env, undefined, (covered) =>
+      await runSamlDrCoveredOperation(background, undefined, (covered) =>
         runTrackedMaintenanceTask(
           covered,
           'audit_retention',
@@ -4290,6 +4383,18 @@ async function handleScheduled(event: ScheduledEvent, env: Env): Promise<void> {
     if (backup.keysRemoved > 0) log.info('Expired backup operation keys removed', backup);
   } catch {
     log.warn('Backup operation key maintenance failed', { errorType: 'BackupMaintenanceError' });
+  }
+  try {
+    // The KV copy of the runtime profiles is a projection of D1: a projection that failed when a
+    // profile was written (or deleted) is repaired here, so runtime does not keep the old one.
+    const reconciled = await reconcileProfileRegistryProjection(env);
+    if (reconciled.repaired > 0 || reconciled.failures > 0) {
+      log.info('Runtime profile projection reconciled', reconciled);
+    }
+  } catch {
+    log.warn('Runtime profile projection reconcile failed', {
+      errorType: 'ProfileRegistryReconcileError',
+    });
   }
 
   if (env.TENANT_BACKUP_WRAPPING_KEY && env.EXPORT_ARTIFACTS) {
@@ -4337,15 +4442,18 @@ async function handleScheduled(event: ScheduledEvent, env: Env): Promise<void> {
   }
 
   try {
-    await runSamlDrCoveredOperation(env, undefined, (covered) =>
+    await runSamlDrCoveredOperation(background, undefined, (covered) =>
       runTenantBackupCoveredEffect(covered, { environment: true }, () =>
         handleCoveredScheduled(event, covered, log)
       )
     );
   } catch (error) {
-    log.warn('Scheduled mutations deferred by backup admission', {
-      ...schedulerErrorMeta(error),
-    });
+    if (isTenantBackupMutationDeferred(error))
+      log.debug('Scheduled mutations wait for a tenant backup export');
+    else
+      log.warn('Scheduled mutations deferred by backup admission', {
+        ...schedulerErrorMeta(error),
+      });
   }
 }
 
@@ -4490,6 +4598,8 @@ async function handleCoveredScheduled(
     await processScheduledAgentElevationRecovery(env, log);
     await processScheduledAgentTokenRevocations(env, log);
     await processScheduledAgentPayloadRetention(env, log);
+    // Admin console notices to email and Slack (plans new ones, sends what is due).
+    await processScheduledAdminNoticeDelivery(env, log.module('ADMIN-NOTICE-DELIVERY'));
     try {
       // Relying parties of sessions an admin action ended, not yet told (or to retry).
       await processPendingSessionEndLogoutJobs(env, log);
@@ -4550,6 +4660,12 @@ async function handleCoveredScheduled(
     const maintenanceTenantIds = maintenanceTargets.map((target) => target.tenantId);
 
     await processGuestLifecycleMaintenance(env, maintenanceTargets, log.module('GUEST-LIFECYCLE'));
+    // The accounts of sign-ups never finished, once their time is up (never throws).
+    await processRegistrationPendingCleanup(
+      env,
+      maintenanceTargets,
+      log.module('REGISTRATION-CLEANUP')
+    );
     try {
       await processGuestDeletionAuditOutbox(
         env,
@@ -4628,15 +4744,8 @@ async function handleCoveredScheduled(
     try {
       for (const target of maintenanceTargets) {
         for (const { adapter } of target.adapters) {
-          const expiredResult = await adapter.execute(
-            `UPDATE flow_interactions
-           SET state = 'expired', updated_at = ?
-           WHERE tenant_id = ?
-             AND state IN ('created', 'active')
-             AND expires_at <= ?`,
-            [now, target.tenantId, now]
-          );
-          flowInteractionsExpired += expiredResult.rowsAffected || 0;
+          // Expired with their screen answers removed (they served the steps that never came).
+          flowInteractionsExpired += await expireFlowInteractions(adapter, target.tenantId, now);
 
           const deletedStepsResult = await adapter.execute(
             `DELETE FROM flow_interaction_steps
@@ -4667,6 +4776,14 @@ async function handleCoveredScheduled(
     // Audit logs, Check API decisions and deleted users' tombstones past their retention;
     // each task records its own run and, per tenant, when it last ran.
     await runRetentionMaintenance(env, maintenanceTargets, log.module('RETENTION-MAINTENANCE'));
+    // Handled admin console notices past the platform's retention (every tenant at once).
+    await processScheduledAdminNoticeRetention(env, log.module('ADMIN-NOTICE-RETENTION'));
+    // Notices for SAML provider certificates that expire soon (the tenants of this run).
+    await processScheduledSamlCertificateNotices(
+      env,
+      maintenanceTargets,
+      log.module('SAML-CERTIFICATE-NOTICES')
+    );
 
     log.info('Scheduled maintenance cleanup completed', {
       passwordTokensDeleted,
@@ -4815,8 +4932,8 @@ export function createTrackedExecutionContext(executionContext: ExecutionContext
         const batch = [...pending];
         const results = await Promise.allSettled(batch);
         for (let index = 0; index < batch.length; index += 1) {
-          pending.delete(batch[index]!);
-          const result = results[index]!;
+          pending.delete(batch[index]);
+          const result = results[index];
           if (result.status === 'rejected' && !hasFirstError) {
             firstError = result.reason;
             hasFirstError = true;
@@ -4886,7 +5003,10 @@ export const SAML_DR_COORDINATOR_SURFACES = [
   'test.run-scheduled',
   'fetch.replication-export-control',
 ] as const;
-export const SAML_DR_READ_ONLY_SURFACES = ['GuestUpgradeReadinessEntrypoint.read'] as const;
+export const SAML_DR_READ_ONLY_SURFACES = [
+  'AdminCredentialEligibilityEntrypoint.checkAdminCredentialEligibility',
+  'GuestUpgradeReadinessEntrypoint.read',
+] as const;
 
 // Export control must remain available while the source's business writers are drained.
 // This isolated router authenticates its own narrow, revocable export grant on every request;
@@ -4957,4 +5077,5 @@ export {
 } from './account-directory-producer';
 export { CrossShardAccountListService } from './cross-shard-account-list';
 
+export { AdminCredentialEligibilityEntrypoint } from './admin-credential-eligibility-entrypoint';
 export { GuestUpgradeReadinessEntrypoint } from './guest-upgrade-readiness-entrypoint';

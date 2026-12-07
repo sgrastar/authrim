@@ -21,7 +21,7 @@
 
 <script lang="ts" generics="Row">
 	import type { Snippet } from 'svelte';
-	import { t } from '$lib/i18n/i18n.svelte';
+	import { t } from '#lib/i18n/i18n.svelte.js';
 	import Icon from '../icons/Icon.svelte';
 	import Button from '../primitives/Button.svelte';
 	import Checkbox from '../primitives/Checkbox.svelte';
@@ -55,6 +55,15 @@
 		onrowopen?: (row: Row) => void;
 		/** Accessible name of the row's open button ("Open {name}"). */
 		rowOpenLabel?: (row: Row) => string;
+		/** Rows with less space above and below, for long lists read at a glance. */
+		dense?: boolean;
+		/** Keep wide columns readable and let the table wrapper scroll on narrow screens. */
+		minWidth?: string;
+		/**
+		 * A table with nothing to press in it (no checkbox, no link, no button) still has to be
+		 * reachable by keyboard where it scrolls sideways: the wrapper then takes the keys itself.
+		 */
+		scrollFocusable?: boolean;
 	}
 
 	let {
@@ -72,7 +81,10 @@
 		bulkActions,
 		rowChanged,
 		onrowopen,
-		rowOpenLabel
+		rowOpenLabel,
+		dense = false,
+		minWidth,
+		scrollFocusable = false
 	}: Props = $props();
 
 	const keys = $derived(rows.map(rowKey));
@@ -131,8 +143,19 @@
 	</div>
 {/if}
 
-<div class="table-wrap">
-	<table class="data" class:data--many={columns.length >= 6}>
+<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+<div
+	class="table-wrap"
+	role={scrollFocusable ? 'region' : undefined}
+	aria-label={scrollFocusable ? caption : undefined}
+	tabindex={scrollFocusable ? 0 : undefined}
+>
+	<table
+		class="data"
+		class:data--many={columns.length >= 6}
+		class:data--dense={dense}
+		style:min-width={minWidth}
+	>
 		<caption class="sr-only">{caption}</caption>
 		<colgroup>
 			{#if selectable}<col class="data__select-col" />{/if}
@@ -266,6 +289,15 @@
 		overflow-wrap: anywhere;
 	}
 
+	/* Dense: the same columns, rows closer together. */
+	.data--dense th {
+		padding-block: 6px;
+	}
+
+	.data--dense td {
+		padding-block: 7px;
+	}
+
 	th.data__select,
 	td.data__select {
 		padding-inline: 14px 0;
@@ -348,7 +380,7 @@
 	}
 
 	/* A row with an unsaved change; the changed control inside it carries a ring. */
-	tbody tr.is-changed td {
+	:global(:root[data-change-highlight='on']) tbody tr.is-changed td {
 		background: var(--changed-bg);
 	}
 

@@ -1,4 +1,11 @@
+import { samlAdvancedSettingsProblem } from './advanced-settings-validation';
+import {
+  assertInboundMappingGraph,
+  inboundProfileTargets,
+} from '@authrim/ar-lib-core/services/inbound-identity-mapping';
 import { emitLogIcebergRow } from '@authrim/ar-lib-core/services/log-iceberg-emitter';
+import { resolveSAMLMappingSetOwner } from '../mapping-set-owner';
+import { hasNonSAMLMappingOutput } from './mapping-output-validation';
 /**
  * SAML Provider Admin API
  *
@@ -28,6 +35,7 @@ import type {
   SAMLMetadataRefreshPolicy,
   SAMLAttributePresetId,
   SAMLFederationTrustProfile,
+  SAMLFederationIdPSelection,
   SAMLFederationRuntimeResolutionPolicy,
   SAMLMetadataBatchCreateResult,
   SAMLMetadataBatchStatusResponse,
@@ -50,6 +58,9 @@ import {
   requireAdminDatabaseAdapter,
   requireDedicatedAdminDatabaseAdapter,
   resolveRuntimeIdentityMappingBinding,
+  isVirtualCanonicalCatalogVersion,
+  loadCustomClaimSchemaCatalogEntries,
+  mergeCanonicalCatalogEntries,
   loadDestinationProfileConsentDescriptor,
   createErrorResponse,
   AR_ERROR_CODES,
@@ -63,7 +74,12 @@ import {
   isAAL,
   isIAL,
   samlDestinationPolicyCoversProfile,
+  PLATFORM_MAPPING_TENANT_ID,
   findRenamedOutputAttributes,
+  tenantCapabilityRefusal,
+  carriesMetadataUrl,
+  sameMetadataUrlValue,
+  parseInformationReleaseConsentSetting,
 } from '@authrim/ar-lib-core';
 import {
   parseXml,
@@ -78,7 +94,6 @@ import {
   SAML_BUILTIN_ATTRIBUTE_PRESETS,
   applySAMLAttributePresetToSPConfig,
 } from '../idp/attribute-presets';
-import { normalizeAttributeReleaseConsentPolicy } from '../idp/attribute-release-consent';
 import { SAMLMetadataValidationError } from './errors';
 import { applySAMLSPProfileDefaults, SAML_SP_PROFILE_DEFAULTS } from './profile-defaults';
 import { fillSAMLProviderProvisioningDefaults } from './provisioning-defaults';
@@ -93,13 +108,23 @@ import {
 import {
   AGGREGATE_METADATA_FETCH_LIMIT_BYTES,
   SINGLE_METADATA_FETCH_LIMIT_BYTES,
+  entityDisplayNameFromMetadata,
   extractEntityDescriptorXml,
   extractEntityDescriptorXmls,
   getLogoUrl,
   isAggregateMetadata,
+  unwrapSingleEntityMetadata,
   resolveAggregateSignaturePolicy,
   verifyAggregateMetadata,
+  withoutRequestedAttributes,
 } from './aggregate-metadata';
+import {
+  evaluateFederationRuntimePolicy,
+  isFederationSourceServable,
+  isSAMLAttributePresetId,
+  parseFederationIdPSelection,
+  parseFederationRuntimeResolutionPolicy,
+} from '@authrim/ar-lib-core/utils/saml-federation-policy';
 import {
   getSAMLNextSigningCertificates,
   promoteSAMLNextSigningCertificate,
@@ -113,6 +138,13 @@ import {
   SAMLDRBundleOperationError,
   type SAMLDRBundleFailureStage,
 } from './local-signing-dr-bundle';
+import { requireSAMLTrustStepUp, sha256Digest } from './step-up';
+import {
+  approveSAMLProviderTrust,
+  isMetadataSuspendedSAMLProvider,
+  isUnapprovedSAMLProvider,
+  providerTrustConfigurationDigest,
+} from './provider-trust';
 import { previewTrustCertificate } from './certificate-preview';
 import {
   buildSAMLSigningCertificateSubjectAlternativeNames,
@@ -127,7 +159,9 @@ import {
 import { buildSAMLSigningKeyRef } from '../common/saml-signing-keys';
 import {
   DEFAULT_SAML_SIGNING_CERTIFICATE_SUBJECT,
+  resolveSAMLCertificateValidity,
   rotateSigningKeyWithCertificate,
+  samlCertificateValidityProblem,
   type SAMLSigningCertificateSubject,
 } from '../common/key-utils';
 import {
@@ -138,6 +172,13 @@ import {
 import { resolveSAMLMetadataSigningMode, shouldSignSAMLMetadata } from '../common/metadata-signing';
 
 type AdminSAMLContext = Context<{ Bindings: Env }>;
+
+/** Carries the step-up gate's refusal out of a callback that runs inside a larger operation. */
+class StepUpRefusal extends Error {
+  constructor(readonly response: Response) {
+    super('step_up_refused');
+  }
+}
 const SINGLE_METADATA_REQUEST_LIMIT_BYTES = 2 * 1024 * 1024;
 const AGGREGATE_METADATA_REQUEST_LIMIT_BYTES = 12 * 1024 * 1024;
 type AdminSAMLAuthContext = Context<{
@@ -273,9 +314,19 @@ function normalizeSAMLIdPJitLinkingPolicyConfig(
   if (options.requireIdentityMapping !== false && !config.identityMapping?.fieldMappingSetId) {
     return { field: 'identityMapping.fieldMappingSetId' };
   }
+  // A sign-in-time value of a federation-resolved SP: never stored, on an IdP least of all.
+  const identityMapping =
+    config.identityMapping &&
+    typeof config.identityMapping === 'object' &&
+    !Array.isArray(config.identityMapping)
+      ? (({ federationRequiredAttributes: _federationRequired, ...kept }) => kept)(
+          config.identityMapping
+        )
+      : config.identityMapping;
 
   return {
     ...config,
+    ...(identityMapping !== undefined ? { identityMapping } : {}),
     jitEmailLinkingPolicy: policy,
     allowSyntheticEmailFallback: config.allowSyntheticEmailFallback === true,
     metadataRefreshPolicy: normalizeSAMLMetadataRefreshPolicy(
@@ -353,32 +404,39 @@ function normalizeSAMLSPConfigFields(
   }
   const normalizedIdentityMapping = config.identityMapping
     ? (() => {
-        const { destinationProfileId: _legacyDestinationProfileId, ...identityMapping } =
-          config.identityMapping;
+        // federationRequiredAttributes is a sign-in-time value of a federation-resolved SP.
+        const {
+          destinationProfileId: _legacyDestinationProfileId,
+          federationRequiredAttributes: _federationRequired,
+          ...identityMapping
+        } = config.identityMapping;
         return {
           ...identityMapping,
           ...(destinationFieldPolicies ? { destinationFieldPolicies } : {}),
         };
       })()
     : undefined;
-  if (config.attributeReleaseConsent === undefined) {
-    return {
-      ...signingConfig,
-      ...(normalizedIdentityMapping ? { identityMapping: normalizedIdentityMapping } : {}),
-    };
-  }
-
-  const attributeReleaseConsent = normalizeAttributeReleaseConsentPolicy(
-    config.attributeReleaseConsent
-  );
-  if (!attributeReleaseConsent) {
-    return { field: 'attributeReleaseConsent.mode' };
+  // Settings of the removed SAML release page, and the read-only name, are never stored.
+  const {
+    attributeReleaseConsent: _removedConsent,
+    attributeReleaseConfirmation: _removedConfirmation,
+    displayName: _displayName,
+    ...stored
+  } = signingConfig as SAMLSPConfig & {
+    attributeReleaseConsent?: unknown;
+    attributeReleaseConfirmation?: unknown;
+  };
+  let informationReleaseConsent: SAMLSPConfig['informationReleaseConsent'];
+  if (config.informationReleaseConsent !== undefined) {
+    const parsed = parseInformationReleaseConsentSetting(config.informationReleaseConsent);
+    if (!parsed.ok) return { field: 'informationReleaseConsent' };
+    informationReleaseConsent = parsed.setting;
   }
 
   return {
-    ...signingConfig,
+    ...stored,
     ...(normalizedIdentityMapping ? { identityMapping: normalizedIdentityMapping } : {}),
-    attributeReleaseConsent,
+    ...(informationReleaseConsent ? { informationReleaseConsent } : {}),
   };
 }
 
@@ -424,6 +482,124 @@ function isPersistedSAMLProviderTrustUsable(
   });
 }
 
+async function providerDeletionUnblocksFederation(
+  env: Env,
+  tenantId: string,
+  role: string,
+  config: unknown
+): Promise<boolean> {
+  if (
+    !config ||
+    typeof config !== 'object' ||
+    !('entityId' in config) ||
+    typeof config.entityId !== 'string' ||
+    !config.entityId
+  )
+    return false;
+  if (
+    'trustApproval' in config &&
+    config.trustApproval &&
+    typeof config.trustApproval === 'object' &&
+    'state' in config.trustApproval &&
+    config.trustApproval.state === 'draft'
+  )
+    return false;
+  const admin = requireDedicatedAdminDatabaseAdapter(env, 'saml-federation-runtime-resolution');
+  // Even an inactive or ambiguous candidate may later become resolvable; do not uncover it at L1.
+  const candidates = await admin.query(
+    `SELECT entity_id FROM federation_saml_runtime_entities
+      WHERE tenant_id = ? AND entity_id = ? AND entity_role IN (?, 'ambiguous') LIMIT 1`,
+    [tenantId, config.entityId, role]
+  );
+  return candidates.length > 0;
+}
+
+/** Client snapshots may include these response-only fields; retain only the stored values. */
+function writableSAMLProviderConfig<T extends NonNullable<SAMLProviderUpdateRequest['config']>>(
+  config: T
+): T {
+  const writable = { ...config };
+  delete writable.trustApproval;
+  delete writable.certificateValidation;
+  delete writable.metadataLastFetched;
+  delete writable.metadataHash;
+  delete writable.metadataCriticalFields;
+  delete writable.metadataRefreshStatus;
+  // A sign-in-time mark (resolveFederationRuntimeConfig), never a stored one: a stored provider
+  // that carried it would be given the federation's release policy in place of its own.
+  if (writable.aggregateImport && 'runtimeResolved' in writable.aggregateImport) {
+    const { runtimeResolved: _mark, ...aggregateImport } = writable.aggregateImport;
+    writable.aggregateImport = aggregateImport;
+  }
+  const identityMapping = (writable as { identityMapping?: unknown }).identityMapping;
+  if (
+    identityMapping &&
+    typeof identityMapping === 'object' &&
+    !Array.isArray(identityMapping) &&
+    'federationRequiredAttributes' in identityMapping
+  ) {
+    const { federationRequiredAttributes: _federationRequired, ...rest } =
+      identityMapping as Record<string, unknown>;
+    (writable as { identityMapping?: Record<string, unknown> }).identityMapping = rest;
+  }
+  return writable;
+}
+
+/** Shared by PUT (including enable), import and refresh so entity moves cannot bypass approval. */
+async function classifySAMLProviderTrustTransition(input: {
+  env: Env;
+  tenantId: string;
+  providerType: string;
+  wasEnabled: boolean;
+  requestedEnabled: boolean;
+  explicitlyDisabling?: boolean;
+  previousConfig: SAMLIdPConfig | SAMLSPConfig;
+  nextConfig: SAMLIdPConfig | SAMLSPConfig;
+  configChanges?: SAMLProviderUpdateRequest['config'];
+  metadataOperation?: boolean;
+}): Promise<'L0' | 'L1' | 'L2'> {
+  const {
+    env,
+    tenantId,
+    providerType,
+    wasEnabled,
+    requestedEnabled,
+    explicitlyDisabling,
+    previousConfig,
+    nextConfig,
+    configChanges,
+    metadataOperation,
+  } = input;
+  const entityChanged = previousConfig.entityId !== nextConfig.entityId;
+  const unblocksFederation =
+    entityChanged &&
+    (await providerDeletionUnblocksFederation(env, tenantId, providerType, previousConfig));
+  // All writable config fields may affect authentication or mapping. Treat unknown changes
+  // conservatively as trust changes; metadata re-import is a trust operation even if unchanged.
+  const previousValues = new Map(Object.entries(previousConfig));
+  const trustChanged =
+    metadataOperation ||
+    Object.entries(configChanges ?? {}).some(
+      ([key, value]) => JSON.stringify(previousValues.get(key)) !== JSON.stringify(value)
+    );
+  const suspended = isMetadataSuspendedSAMLProvider(previousConfig);
+  const level =
+    unblocksFederation || (suspended && trustChanged)
+      ? 'L2'
+      : !requestedEnabled
+        ? wasEnabled || (suspended && explicitlyDisabling)
+          ? 'L1'
+          : 'L0'
+        : !wasEnabled || trustChanged
+          ? 'L2'
+          : 'L0';
+  // Unapproved identity changes must not create a new runtime fallback suppression record.
+  if (!previousConfig.entityId || (entityChanged && level === 'L0')) {
+    nextConfig.trustApproval = { state: 'draft' };
+  }
+  return level;
+}
+
 async function hasConflictingSAMLProviderEntityId(
   adapter: DatabaseAdapter,
   tenantId: string,
@@ -431,6 +607,7 @@ async function hasConflictingSAMLProviderEntityId(
   entityId: string,
   excludeProviderId?: string
 ): Promise<boolean> {
+  if (!entityId) return false;
   const rows = await adapter.query<{ id: string; config_json: string }>(
     `SELECT id, config_json
        FROM identity_providers
@@ -491,7 +668,7 @@ async function isFederationLinkedProviderSourceActive(
   }
 }
 
-async function validateSAMLSPMappingConfig(
+export async function validateSAMLSPMappingConfig(
   env: Env,
   tenantId: string,
   config: SAMLSPConfig
@@ -501,8 +678,18 @@ async function validateSAMLSPMappingConfig(
 
   try {
     const adminAdapter = requireAdminDatabaseAdapter(env, 'saml-sp-identity-mapping');
+    const ownerTenantId = await resolveSAMLMappingSetOwner(
+      adminAdapter,
+      tenantId,
+      fieldMappingSetId
+    );
+    if (!ownerTenantId) return { field: 'identityMapping.fieldMappingSetId' };
     const binding = await resolveRuntimeIdentityMappingBinding(adminAdapter, {
       tenantId,
+      ownerTenantId,
+      normalizeCatalogEntryIds: ownerTenantId === PLATFORM_MAPPING_TENANT_ID,
+      resolveCanonicalCatalog: true,
+      includeStoredProfileTargets: true,
       protocol: 'saml',
       role: 'idp',
       fieldMappingSetId,
@@ -510,6 +697,23 @@ async function validateSAMLSPMappingConfig(
       partnerEntityId: config.entityId,
     });
     if (!binding || binding.destinationProfileIds.length !== 1 || !binding.destinationProfileId) {
+      return { field: 'identityMapping.fieldMappingSetId' };
+    }
+    if (isVirtualCanonicalCatalogVersion(binding.catalog?.identity.id ?? '')) {
+      const coreAdapter = await resolveAuthCorePersistenceAdapterFromEnv(
+        env,
+        'saml-sp-canonical-catalog',
+        { tenantId }
+      );
+      binding.catalog = {
+        ...binding.catalog,
+        entries: mergeCanonicalCatalogEntries(
+          binding.catalog.entries,
+          await loadCustomClaimSchemaCatalogEntries(coreAdapter, tenantId)
+        ),
+      };
+    }
+    if (hasNonSAMLMappingOutput(binding)) {
       return { field: 'identityMapping.fieldMappingSetId' };
     }
     // The release policy and the classification check are by Destination Profile field, so an
@@ -527,7 +731,7 @@ async function validateSAMLSPMappingConfig(
     }
     const descriptor = await loadDestinationProfileConsentDescriptor(
       adminAdapter,
-      tenantId,
+      ownerTenantId,
       binding.destinationProfileId
     );
     if (!descriptor || descriptor.destinationType !== 'saml') {
@@ -566,6 +770,22 @@ async function validateSAMLIdPMappingConfig(
       fieldMappingVersionId: config.identityMapping?.fieldMappingVersionId,
       partnerEntityId: config.entityId,
     });
+    if (
+      config.identityMapping?.inboundContract === 'connection-v1' ||
+      binding?.activationScope?.inboundContract === 'connection-v1'
+    ) {
+      if (binding?.activationScope?.inboundContract !== 'connection-v1')
+        return { field: 'identityMapping.fieldMappingSetId' };
+      const core = await resolveAuthCorePersistenceAdapterFromEnv(env, 'saml-inbound-targets', {
+        tenantId,
+      });
+      assertInboundMappingGraph(
+        'saml',
+        binding.graphRules ?? [],
+        binding.catalog,
+        inboundProfileTargets(await loadCustomClaimSchemaCatalogEntries(core, tenantId))
+      );
+    }
     return binding ? null : { field: 'identityMapping.fieldMappingSetId' };
   } catch {
     return { field: 'identityMapping.fieldMappingSetId' };
@@ -706,6 +926,23 @@ async function withProviderCertificateValidation<T extends SAMLIdPConfig | SAMLS
     ...config,
     certificateValidation,
   };
+}
+
+/**
+ * Null while the platform lets the caller use metadata URLs (saml_metadata_url on, or the caller
+ * has global platform authority); else the refusal: 403 `capability_disabled`, or 503 when the
+ * switch cannot be read. Judged by the one rule the Admin API shares (ar-lib-core
+ * `tenantCapabilityRefusal`). It covers only what fetches a URL or stores one for later fetching;
+ * pasted metadata, reads and deletes never ask.
+ */
+async function refuseWhileSamlMetadataUrlOff(c: AdminSAMLContext): Promise<Response | null> {
+  const refusal = await tenantCapabilityRefusal(
+    c.env,
+    (c as unknown as AdminSAMLAuthContext).get('adminAuth'),
+    'saml_metadata_url'
+  );
+  if (!refusal) return null;
+  return c.json(refusal.body, refusal.status, refusal.status === 503 ? { 'Retry-After': '5' } : {});
 }
 
 async function requireSAMLAdminPermission(
@@ -913,6 +1150,27 @@ export async function handleUpdateSAMLSettings(c: AdminSAMLContext): Promise<Res
         ? before.certificateSubjectAlternativeNames
         : normalizeCertificateSubjectAlternativeNames(body.certificateSubjectAlternativeNames);
 
+    // The login URL policy is not about trust; the entity ID style and the subject of the
+    // certificates the tenant issues are.
+    const trustChanged =
+      entityIdStyle !== before.entityIdStyle ||
+      JSON.stringify(certificateSubject) !== JSON.stringify(before.certificateSubject) ||
+      JSON.stringify(certificateSubjectAlternativeNames) !==
+        JSON.stringify(before.certificateSubjectAlternativeNames);
+    if (trustChanged) {
+      const refused = await requireSAMLTrustStepUp(c, {
+        tenantId,
+        targetIds: [tenantId],
+        params: {
+          action: 'settings.update',
+          entityIdStyle,
+          certificateSubject,
+          certificateSubjectAlternativeNames,
+        },
+      });
+      if (refused) return refused;
+    }
+
     await putSAMLPublicSettings(c.env, tenantId, {
       entityIdStyle,
       interactiveLoginUrlPolicy,
@@ -1026,11 +1284,18 @@ export async function handleUpdateSAMLLocalSigning(c: AdminSAMLContext): Promise
     const validTo = normalizeOptionalTimestamp(body.validTo);
     const publicKeyAlgorithm = body.publicKeyAlgorithm === 'RSA' ? 'RSA' : undefined;
     const publicKeySizeBits = normalizeSAMLPublicKeySizeBits(body.publicKeySizeBits);
-    if (validFrom !== undefined && validTo !== undefined && validTo <= validFrom) {
+    // The period the certificate would get, omitted bounds included, is checked here: a key is
+    // generated (and a step-up receipt spent) before the certificate is.
+    if (samlCertificateValidityProblem({ validFrom, validTo }) !== null) {
       return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_INVALID_VALUE, {
         variables: { field: 'validTo' },
       });
     }
+    // Fixed once, here: the certificate gets exactly the period just checked (an omitted
+    // validFrom is not worked out again later, from a later clock). The receipt binds the input.
+    const certificateValidity = resolveSAMLCertificateValidity({ validFrom, validTo });
+    const certificateValidFrom = certificateValidity.notBefore.getTime();
+    const certificateValidTo = certificateValidity.notAfter.getTime();
     const signingKeyPolicies = { ...settings.signingKeyPolicies };
     const currentPolicy = signingKeyPolicies[role] ?? {};
     const baseContext = { tenantId, role };
@@ -1042,8 +1307,30 @@ export async function handleUpdateSAMLLocalSigning(c: AdminSAMLContext): Promise
     );
     let nextPolicy = currentPolicy;
     let generated: { keyRef?: string; kid?: string; certificate?: string } = {};
+    // Called once, before the first change: generating a key is one.
+    const stepUp = () =>
+      requireSAMLTrustStepUp(c, {
+        tenantId,
+        targetIds: [`${tenantId}:${role}`],
+        params: {
+          action: `local_signing.${action}`,
+          role,
+          certificateSubject,
+          certificateSubjectAlternativeNames,
+          targetKid,
+          targetKeyRef,
+          validFrom,
+          validTo,
+          publicKeyAlgorithm,
+          publicKeySizeBits,
+          keepPreviousAsBackup:
+            action === 'promote_next' ? body.keepPreviousAsBackup !== false : undefined,
+        },
+      });
 
     if (action === 'recreate_active') {
+      const refused = await stepUp();
+      if (refused) return refused;
       const keyRef =
         currentPolicy.active?.keyRef ??
         buildSAMLSigningKeyRef({
@@ -1055,8 +1342,8 @@ export async function handleUpdateSAMLLocalSigning(c: AdminSAMLContext): Promise
         keyRef,
         certificateSubject,
         certificateOptions: {
-          validFrom,
-          validTo,
+          validFrom: certificateValidFrom,
+          validTo: certificateValidTo,
           publicKeyAlgorithm,
           publicKeySizeBits,
           subjectAlternativeNames,
@@ -1084,6 +1371,8 @@ export async function handleUpdateSAMLLocalSigning(c: AdminSAMLContext): Promise
           : 'active_only',
       };
     } else if (action === 'publish_next') {
+      const refused = await stepUp();
+      if (refused) return refused;
       const keyRef = `${buildSAMLSigningKeyRef({
         tenantId,
         role,
@@ -1093,8 +1382,8 @@ export async function handleUpdateSAMLLocalSigning(c: AdminSAMLContext): Promise
         keyRef,
         certificateSubject,
         certificateOptions: {
-          validFrom,
-          validTo,
+          validFrom: certificateValidFrom,
+          validTo: certificateValidTo,
           publicKeyAlgorithm,
           publicKeySizeBits,
           subjectAlternativeNames,
@@ -1124,6 +1413,12 @@ export async function handleUpdateSAMLLocalSigning(c: AdminSAMLContext): Promise
       nextPolicy = retireSAMLBackupSigningCertificate(currentPolicy);
     } else {
       nextPolicy = deleteSAMLNextSigningCertificate(currentPolicy, { targetKid, targetKeyRef });
+    }
+    // The branches above that do not generate a key only compute the next policy (and refuse an
+    // invalid one); the ones that do were gated before generating.
+    if (action !== 'recreate_active' && action !== 'publish_next') {
+      const refused = await stepUp();
+      if (refused) return refused;
     }
 
     signingKeyPolicies[role] = nextPolicy;
@@ -1251,7 +1546,19 @@ export async function handleImportSAMLLocalSigningDRBundle(c: AdminSAMLContext):
       c.env,
       tenantId,
       body.bundle,
-      body.passphrase
+      body.passphrase,
+      // Runs once the bundle has decrypted and validated, just before any key is written.
+      async () => {
+        const refused = await requireSAMLTrustStepUp(c, {
+          tenantId,
+          targetIds: [tenantId],
+          params: {
+            action: 'local_signing.dr_bundle.import',
+            bundle_sha256: await sha256Digest(body.bundle),
+          },
+        });
+        if (refused) throw new StepUpRefusal(refused);
+      }
     );
 
     failureStage = 'audit';
@@ -1292,6 +1599,7 @@ export async function handleImportSAMLLocalSigningDRBundle(c: AdminSAMLContext):
       imported: result,
     });
   } catch (error) {
+    if (error instanceof StepUpRefusal) return error.response;
     if (isSAMLDRBundleValidationError(error)) {
       return createSAMLDRBundleAdminErrorResponse(c, {
         operation: 'import',
@@ -1379,7 +1687,13 @@ function sanitizeSAMLDRBundleAdminErrorMessage(error: unknown): string {
   return redacted.slice(0, 280) || 'Unknown error';
 }
 
+export interface SAMLConnectionMetadataImportRequest extends MetadataImportRequest {
+  expectedUpdatedAt: string;
+}
+
 interface SAMLMetadataPreviewRequest extends MetadataImportRequest {
+  /** Role hint for bounded single-connection preview; the detected role is returned. */
+  providerType?: 'saml_idp' | 'saml_sp';
   samlProfile?: SAMLSPProfile;
   attributePresetId?: SAMLAttributePresetId;
 }
@@ -1416,13 +1730,21 @@ export async function handlePreviewMetadata(c: AdminSAMLContext): Promise<Respon
       c,
       AGGREGATE_METADATA_REQUEST_LIMIT_BYTES
     );
+    if (body.providerType !== undefined && !['saml_idp', 'saml_sp'].includes(body.providerType)) {
+      throw new SAMLMetadataValidationError('Invalid expected SAML provider type');
+    }
     const resolvedMetadata = await resolveMetadataImportInput(c, body, {
-      maxResponseSize: AGGREGATE_METADATA_FETCH_LIMIT_BYTES,
+      maxResponseSize: body.providerType
+        ? SINGLE_METADATA_FETCH_LIMIT_BYTES
+        : AGGREGATE_METADATA_FETCH_LIMIT_BYTES,
     });
     if (resolvedMetadata instanceof Response) {
       return resolvedMetadata;
     }
 
+    if (metadataIsAggregateOrThrow(resolvedMetadata.metadataXml) && body.providerType) {
+      resolvedMetadata.metadataXml = unwrapSingleEntityMetadata(resolvedMetadata.metadataXml);
+    }
     if (metadataIsAggregateOrThrow(resolvedMetadata.metadataXml)) {
       const tenantId = resolveSAMLTenantIdFromContext(c);
       const policy = resolveAggregateSignaturePolicy(c.env);
@@ -1439,7 +1761,7 @@ export async function handlePreviewMetadata(c: AdminSAMLContext): Promise<Respon
         tenantId,
         metadataXml: aggregate.metadataXml,
         metadataUrl: resolvedMetadata.metadataUrl,
-        entities: aggregate.entities,
+        entities: aggregate.entities.map(withoutRequestedAttributes),
         verification,
       });
 
@@ -1469,6 +1791,7 @@ export async function handlePreviewMetadata(c: AdminSAMLContext): Promise<Respon
     } catch (error) {
       throw toSAMLMetadataValidationError(error);
     }
+    config = await withProviderCertificateValidation(config);
     const metadataAnalysis = analyzeSAMLMetadata(resolvedMetadata.metadataXml);
 
     return c.json({
@@ -1490,7 +1813,17 @@ export async function handlePreviewMetadata(c: AdminSAMLContext): Promise<Respon
   } catch (error) {
     if (error instanceof SAMLMetadataValidationError) {
       log.warn('Preview metadata validation failed', {}, error);
-      return createSAMLMetadataValidationErrorResponse(c, error);
+      return c.json(
+        {
+          error: 'invalid_request',
+          error_description:
+            error.message === 'metadata_aggregate_requires_federation'
+              ? error.message
+              : 'metadata_invalid_xml',
+          message: error.message,
+        },
+        400
+      );
     }
 
     log.error('Preview metadata error', {}, error as Error);
@@ -1693,10 +2026,16 @@ export async function handleCreateProvider(c: AdminSAMLContext): Promise<Respons
       SINGLE_METADATA_REQUEST_LIMIT_BYTES
     );
 
+    if (body.config) body.config = writableSAMLProviderConfig(body.config);
+
     const hasMetadataInput = Boolean(body.metadataXml || body.metadataUrl);
 
     // Validate request
-    if (!body.name || !body.providerType || (!body.config && !hasMetadataInput)) {
+    if (
+      !body.name ||
+      !body.providerType ||
+      (!body.config && !hasMetadataInput && body.enabled !== false)
+    ) {
       return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_REQUIRED_FIELD, {
         variables: { field: 'name, providerType, config or metadata' },
       });
@@ -1723,9 +2062,7 @@ export async function handleCreateProvider(c: AdminSAMLContext): Promise<Respons
         return resolvedMetadata;
       }
       if (metadataIsAggregateOrThrow(resolvedMetadata.metadataXml)) {
-        throw new SAMLMetadataValidationError(
-          'Aggregate metadata must be previewed first and imported by selecting EntityDescriptor entries.'
-        );
+        resolvedMetadata.metadataXml = unwrapSingleEntityMetadata(resolvedMetadata.metadataXml);
       }
 
       try {
@@ -1762,14 +2099,16 @@ export async function handleCreateProvider(c: AdminSAMLContext): Promise<Respons
       };
     }
 
+    const providedConfig = {
+      ...(metadataDerivedConfig ?? {}),
+      ...(requestedConfig ?? {}),
+      ...(metadataDerivedFields ?? {}),
+    } as SAMLIdPConfig | SAMLSPConfig;
     const config = fillSAMLProviderProvisioningDefaults(
       body.providerType,
-      {
-        ...(metadataDerivedConfig ?? {}),
-        ...(requestedConfig ?? {}),
-        ...(metadataDerivedFields ?? {}),
-      } as SAMLIdPConfig | SAMLSPConfig,
-      provisioningDefaults
+      providedConfig,
+      provisioningDefaults,
+      { deferNameIdFormat: !providerConfigurationReady(body.providerType, providedConfig) }
     );
     if (!hasMetadataInput && config.metadataRefreshPolicy) {
       config.metadataRefreshPolicy = {
@@ -1777,25 +2116,26 @@ export async function handleCreateProvider(c: AdminSAMLContext): Promise<Respons
         intervalSeconds: config.metadataRefreshPolicy.intervalSeconds,
       };
     }
-
-    // Validate config based on type
-    if (body.providerType === 'saml_idp') {
-      const idpConfig = config as SAMLIdPConfig;
-      if (!idpConfig.entityId || !idpConfig.ssoUrl || !idpConfig.certificate) {
-        return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_REQUIRED_FIELD, {
-          variables: { field: 'entityId, ssoUrl, certificate' },
-        });
-      }
-    } else {
-      const spConfig = config as SAMLSPConfig;
-      if (!spConfig.entityId || !spConfig.acsUrl) {
-        return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_REQUIRED_FIELD, {
-          variables: { field: 'entityId, acsUrl' },
-        });
-      }
+    // A new provider that ends up with a stored metadata URL (given in the request config as well
+    // as fetched above) would be refreshed from it by the scheduled poller.
+    if (carriesMetadataUrl(config.metadataUrl)) {
+      const capabilityRefused = await refuseWhileSamlMetadataUrlOff(c);
+      if (capabilityRefused) return capabilityRefused;
     }
 
     const requestedEnabled = body.enabled !== false;
+    if (requestedEnabled && !providerConfigurationReady(body.providerType, config)) {
+      return c.json(
+        {
+          error: 'saml_configuration_required_to_enable',
+          error_description:
+            'Add the entity ID and ACS URL (SP), or entity ID, SSO URL and certificate (IdP), before enabling this provider.',
+        },
+        400
+      );
+    }
+    const emptyDraft = !body.config && !hasMetadataInput && !requestedEnabled;
+    if (!requestedEnabled) config.trustApproval = { state: 'draft' };
     const normalizedConfig =
       body.providerType === 'saml_sp'
         ? normalizeSAMLSPConfig(config as SAMLSPConfig, {
@@ -1809,6 +2149,14 @@ export async function handleCreateProvider(c: AdminSAMLContext): Promise<Respons
         variables: { field: normalizedConfig.field },
       });
     }
+    const advancedProblem = await samlAdvancedSettingsProblem(
+      config,
+      body.providerType === 'saml_sp' && requestedEnabled ? normalizedConfig : undefined
+    );
+    if (advancedProblem)
+      return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_INVALID_VALUE, {
+        variables: { field: advancedProblem },
+      });
     const tenantId = resolveSAMLTenantIdFromContext(c);
     if (requestedEnabled && normalizedConfig.identityMapping?.fieldMappingSetId) {
       const mappingError =
@@ -1839,6 +2187,21 @@ export async function handleCreateProvider(c: AdminSAMLContext): Promise<Respons
     ) {
       return createErrorResponse(c, AR_ERROR_CODES.ADMIN_CONFLICT);
     }
+    const refused = await requireSAMLTrustStepUp(c, {
+      tenantId,
+      level: requestedEnabled ? 'L2' : 'L0',
+      params: {
+        action: 'provider.create',
+        providerType: body.providerType,
+        name: body.name,
+        enabled: requestedEnabled,
+        // Certificates, metadata and the rest of the request, as a digest.
+        request_sha256: await sha256Digest(body),
+        effective_config_sha256: await providerTrustConfigurationDigest(normalizedConfig),
+      },
+    });
+    if (refused) return refused;
+    if (requestedEnabled) await approveSAMLProviderTrust(normalizedConfigWithValidation);
     await coreAdapter.execute(
       `INSERT INTO identity_providers (id, tenant_id, name, provider_type, config_json, enabled, created_at, updated_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -1847,7 +2210,7 @@ export async function handleCreateProvider(c: AdminSAMLContext): Promise<Respons
         tenantId,
         body.name,
         body.providerType,
-        JSON.stringify(normalizedConfigWithValidation),
+        JSON.stringify(emptyDraft ? {} : normalizedConfigWithValidation),
         providerEnabled ? 1 : 0,
         now,
         now,
@@ -1886,7 +2249,7 @@ export async function handleCreateProvider(c: AdminSAMLContext): Promise<Respons
         id,
         name: body.name,
         providerType: body.providerType,
-        config: normalizedConfigWithValidation,
+        config: emptyDraft ? {} : normalizedConfigWithValidation,
         enabled: providerEnabled,
         createdAt: new Date(now).toISOString(),
         updatedAt: new Date(now).toISOString(),
@@ -2010,6 +2373,8 @@ export async function handleUpdateProvider(c: AdminSAMLContext): Promise<Respons
       c,
       SINGLE_METADATA_REQUEST_LIMIT_BYTES
     );
+    if (body.config) body.config = writableSAMLProviderConfig(body.config);
+
     if (!body.expectedUpdatedAt) {
       return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_REQUIRED_FIELD, {
         variables: { field: 'expectedUpdatedAt' },
@@ -2018,19 +2383,37 @@ export async function handleUpdateProvider(c: AdminSAMLContext): Promise<Respons
     if (body.expectedUpdatedAt !== new Date(existing.updated_at).toISOString()) {
       return createErrorResponse(c, AR_ERROR_CODES.ADMIN_CONFLICT);
     }
+    const advancedProblem = await samlAdvancedSettingsProblem(body.config);
+    if (advancedProblem)
+      return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_INVALID_VALUE, {
+        variables: { field: advancedProblem },
+      });
     const existingConfig = JSON.parse(existing.config_json) as SAMLIdPConfig | SAMLSPConfig;
     const requestedEnabled = body.enabled !== undefined ? body.enabled : existing.enabled === 1;
 
-    // Merge config updates
-    const mergedConfig = body.config ? { ...existingConfig, ...body.config } : existingConfig;
+    // Merge config updates without turning an incomplete draft's defaults into explicit choices.
+    const providedConfig = body.config ? { ...existingConfig, ...body.config } : existingConfig;
+    const mergedConfig = fillSAMLProviderProvisioningDefaults(
+      existing.provider_type === 'saml_sp' ? 'saml_sp' : 'saml_idp',
+      providedConfig,
+      await resolveSamlProvisioningDefaults(c.env, tenantId),
+      { deferNameIdFormat: !providerConfigurationReady(existing.provider_type, providedConfig) }
+    );
     if (body.config?.metadataRefreshPolicy !== undefined) {
       mergedConfig.metadataRefreshPolicy =
         body.config.metadataUrl === undefined ||
         body.config.metadataUrl === existingConfig.metadataUrl
           ? {
-              ...existingConfig.metadataRefreshPolicy,
-              mode: body.config.metadataRefreshPolicy.mode,
-              intervalSeconds: body.config.metadataRefreshPolicy.intervalSeconds,
+              ...normalizeSAMLMetadataRefreshPolicy(
+                existingConfig.metadataRefreshPolicy,
+                existingConfig.metadataUrl
+              ),
+              ...(body.config.metadataRefreshPolicy.mode !== undefined
+                ? { mode: body.config.metadataRefreshPolicy.mode }
+                : {}),
+              ...(body.config.metadataRefreshPolicy.intervalSeconds !== undefined
+                ? { intervalSeconds: body.config.metadataRefreshPolicy.intervalSeconds }
+                : {}),
             }
           : {
               mode: body.config.metadataRefreshPolicy.mode,
@@ -2041,6 +2424,25 @@ export async function handleUpdateProvider(c: AdminSAMLContext): Promise<Respons
       body.config.metadataUrl !== existingConfig.metadataUrl
     ) {
       mergedConfig.metadataRefreshPolicy = undefined;
+    }
+    // A new or changed metadata URL would be refreshed by the scheduled poller; keeping the stored
+    // one (whatever else changes) and clearing it stay allowed.
+    if (
+      carriesMetadataUrl(mergedConfig.metadataUrl) &&
+      !sameMetadataUrlValue(mergedConfig.metadataUrl, existingConfig.metadataUrl)
+    ) {
+      const capabilityRefused = await refuseWhileSamlMetadataUrlOff(c);
+      if (capabilityRefused) return capabilityRefused;
+    }
+    if (requestedEnabled && !providerConfigurationReady(existing.provider_type, mergedConfig)) {
+      return c.json(
+        {
+          error: 'saml_configuration_required_to_enable',
+          error_description:
+            'Add the entity ID and ACS URL (SP), or entity ID, SSO URL and certificate (IdP), before enabling this provider.',
+        },
+        400
+      );
     }
     const newConfig =
       existing.provider_type === 'saml_sp'
@@ -2055,6 +2457,13 @@ export async function handleUpdateProvider(c: AdminSAMLContext): Promise<Respons
         variables: { field: newConfig.field },
       });
     }
+    if (existing.provider_type === 'saml_sp' && requestedEnabled) {
+      const encryptionProblem = await samlAdvancedSettingsProblem(undefined, newConfig);
+      if (encryptionProblem)
+        return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_INVALID_VALUE, {
+          variables: { field: encryptionProblem },
+        });
+    }
     if (
       await hasConflictingSAMLProviderEntityId(
         coreAdapter,
@@ -2066,7 +2475,7 @@ export async function handleUpdateProvider(c: AdminSAMLContext): Promise<Respons
     ) {
       return createErrorResponse(c, AR_ERROR_CODES.ADMIN_CONFLICT);
     }
-    if (body.enabled === true && newConfig.metadataRefreshPolicy) {
+    if (body.enabled !== undefined && newConfig.metadataRefreshPolicy) {
       newConfig.metadataRefreshPolicy = {
         ...newConfig.metadataRefreshPolicy,
         suspendedByMetadataSync: undefined,
@@ -2105,6 +2514,34 @@ export async function handleUpdateProvider(c: AdminSAMLContext): Promise<Respons
       existing.provider_type === 'saml_sp' &&
       (existingConfig as SAMLSPConfig).authnContextClassRefMode !==
         (newConfig as SAMLSPConfig).authnContextClassRefMode;
+
+    const level = await classifySAMLProviderTrustTransition({
+      env: c.env,
+      tenantId,
+      providerType: existing.provider_type,
+      wasEnabled: existing.enabled === 1,
+      requestedEnabled,
+      explicitlyDisabling: body.enabled === false,
+      previousConfig: existingConfig,
+      nextConfig: newConfigWithValidation,
+      configChanges: body.config,
+    });
+    const refused = await requireSAMLTrustStepUp(c, {
+      tenantId,
+      level,
+      targetIds: [existing.id],
+      params: {
+        action: 'provider.update',
+        name: body.name,
+        enabled: body.enabled,
+        expectedUpdatedAt: body.expectedUpdatedAt,
+        config_sha256: body.config === undefined ? undefined : await sha256Digest(body.config),
+        // Bind activation to the effective stored configuration, even without config in the PUT.
+        effective_config_sha256: await providerTrustConfigurationDigest(newConfig),
+      },
+    });
+    if (refused) return refused;
+    if (level === 'L2') await approveSAMLProviderTrust(newConfigWithValidation);
 
     const update = await coreAdapter.execute(
       `UPDATE identity_providers
@@ -2199,6 +2636,35 @@ export async function handleDeleteProvider(c: AdminSAMLContext): Promise<Respons
 
     const tenantId = resolveSAMLTenantIdFromContext(c);
     const coreAdapter = createAuthContextFromHono(c, tenantId).coreAdapter;
+    const existing = await coreAdapter.queryOne<{
+      id: string;
+      provider_type: string;
+      config_json: string;
+    }>(
+      `SELECT id, provider_type, config_json FROM identity_providers
+       WHERE id = ? AND tenant_id = ? AND provider_type IN ('saml_idp', 'saml_sp')`,
+      [id, tenantId]
+    );
+    if (!existing) {
+      return createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND);
+    }
+    const deletionConfig: unknown = JSON.parse(existing.config_json ?? '{}');
+    const unblocksFederation = await providerDeletionUnblocksFederation(
+      c.env,
+      tenantId,
+      existing.provider_type,
+      deletionConfig
+    );
+    const refused = await requireSAMLTrustStepUp(c, {
+      tenantId,
+      targetIds: [existing.id],
+      level: unblocksFederation ? 'L2' : 'L1',
+      params: {
+        action: 'provider.delete',
+        ...(unblocksFederation ? { config_sha256: await sha256Digest(deletionConfig) } : {}),
+      },
+    });
+    if (refused) return refused;
     const result = await coreAdapter.execute(
       `DELETE FROM identity_providers
        WHERE id = ? AND tenant_id = ? AND provider_type IN ('saml_idp', 'saml_sp')`,
@@ -2255,8 +2721,9 @@ export async function handleImportMetadata(c: AdminSAMLContext): Promise<Respons
       provider_type: string;
       config_json: string;
       enabled: number;
+      updated_at: number;
     }>(
-      `SELECT id, provider_type, config_json, enabled
+      `SELECT id, provider_type, config_json, enabled, updated_at
        FROM identity_providers
        WHERE id = ? AND tenant_id = ? AND provider_type IN ('saml_idp', 'saml_sp')`,
       [id, tenantId]
@@ -2266,10 +2733,19 @@ export async function handleImportMetadata(c: AdminSAMLContext): Promise<Respons
       return createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND);
     }
 
-    const body = await readSAMLAdminJsonWithLimit<MetadataImportRequest>(
+    const body = await readSAMLAdminJsonWithLimit<SAMLConnectionMetadataImportRequest>(
       c,
       SINGLE_METADATA_REQUEST_LIMIT_BYTES
     );
+
+    if (!body.expectedUpdatedAt) {
+      return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_REQUIRED_FIELD, {
+        variables: { field: 'expectedUpdatedAt' },
+      });
+    }
+    if (body.expectedUpdatedAt !== new Date(existing.updated_at).toISOString()) {
+      return createErrorResponse(c, AR_ERROR_CODES.ADMIN_CONFLICT);
+    }
 
     const resolvedMetadata = await resolveMetadataImportInput(c, body, {
       maxResponseSize: SINGLE_METADATA_FETCH_LIMIT_BYTES,
@@ -2277,14 +2753,17 @@ export async function handleImportMetadata(c: AdminSAMLContext): Promise<Respons
     if (resolvedMetadata instanceof Response) {
       return resolvedMetadata;
     }
-    if (metadataIsAggregateOrThrow(resolvedMetadata.metadataXml)) {
-      throw new SAMLMetadataValidationError(
-        'Aggregate metadata must be previewed first and imported by selecting EntityDescriptor entries.'
-      );
-    }
-
     const metadataUrl = resolvedMetadata.metadataUrl;
     const existingConfig = JSON.parse(existing.config_json) as SAMLIdPConfig | SAMLSPConfig;
+    const wrappedEntity = metadataIsAggregateOrThrow(resolvedMetadata.metadataXml);
+    if (wrappedEntity) {
+      if (existingConfig.aggregateImport) {
+        throw new SAMLMetadataValidationError(
+          'Aggregate metadata must be previewed first and imported by selecting EntityDescriptor entries.'
+        );
+      }
+      resolvedMetadata.metadataXml = unwrapSingleEntityMetadata(resolvedMetadata.metadataXml);
+    }
     const previousAnalysis = buildPreviousMetadataAnalysis(existingConfig);
     let currentAnalysis: SAMLMetadataAnalysis;
     try {
@@ -2292,8 +2771,18 @@ export async function handleImportMetadata(c: AdminSAMLContext): Promise<Respons
     } catch (error) {
       throw toSAMLMetadataValidationError(error);
     }
+    if (
+      wrappedEntity &&
+      existingConfig.entityId &&
+      existingConfig.entityId !== currentAnalysis.criticalFields.entityId
+    ) {
+      throw new SAMLMetadataValidationError(
+        'Metadata entityID changed and requires explicit manual approval.'
+      );
+    }
     const refreshStatus = buildSAMLMetadataRefreshStatus(previousAnalysis, currentAnalysis);
     let newConfig: SAMLIdPConfig | SAMLSPConfig;
+    const provisioningDefaults = await resolveSamlProvisioningDefaults(c.env, tenantId);
 
     try {
       newConfig = buildConfigFromMetadata(
@@ -2301,7 +2790,7 @@ export async function handleImportMetadata(c: AdminSAMLContext): Promise<Respons
         resolvedMetadata.metadataXml,
         body.samlProfile,
         body.attributePresetId,
-        await resolveSamlProvisioningDefaults(c.env, tenantId)
+        defaultsForRequestedBindings(existing.provider_type, existingConfig, provisioningDefaults)
       );
     } catch (error) {
       throw new SAMLMetadataValidationError(
@@ -2310,36 +2799,98 @@ export async function handleImportMetadata(c: AdminSAMLContext): Promise<Respons
     }
 
     // Merge with existing config (preserve custom settings)
-    const mergedConfig = await withProviderCertificateValidation({
-      ...existingConfig,
-      ...newConfig,
-      metadataXml: resolvedMetadata.metadataXml,
-      ...(metadataUrl ? { metadataUrl } : {}),
-      metadataHash: currentAnalysis.hash,
-      metadataCriticalFields: currentAnalysis.criticalFields,
-      metadataRefreshStatus: refreshStatus,
-      metadataRefreshPolicy: metadataUrl
-        ? markSAMLMetadataRefreshSuccess(
-            metadataUrl === existingConfig.metadataUrl
-              ? existingConfig.metadataRefreshPolicy
-              : undefined,
-            metadataUrl
-          )
-        : normalizeSAMLMetadataRefreshPolicy(
-            existingConfig.metadataRefreshPolicy,
-            existingConfig.metadataUrl
-          ),
-      metadataLastFetched: Date.now(),
-    });
+    const mergedConfig = await withProviderCertificateValidation(
+      fillSAMLProviderProvisioningDefaults(
+        existing.provider_type === 'saml_sp' ? 'saml_sp' : 'saml_idp',
+        {
+          ...existingConfig,
+          ...newConfig,
+          // Parsed defaults must not erase the connection's custom mapping or local choices.
+          attributeMapping: existingConfig.attributeMapping ?? newConfig.attributeMapping,
+          ...('logoUrl' in existingConfig && 'logoUrl' in newConfig
+            ? { logoUrl: newConfig.logoUrl ?? existingConfig.logoUrl }
+            : {}),
+          nameIdFormat: body.samlProfile
+            ? newConfig.nameIdFormat
+            : (existingConfig.nameIdFormat ?? newConfig.nameIdFormat),
+          ...(!body.samlProfile &&
+          'authnRequestSignaturePolicy' in existingConfig &&
+          existingConfig.authnRequestSignaturePolicy === 'required'
+            ? { authnRequestSignaturePolicy: existingConfig.authnRequestSignaturePolicy }
+            : {}),
+          ...(!body.samlProfile && 'signResponses' in existingConfig
+            ? { signResponses: existingConfig.signResponses }
+            : {}),
+          ...(!body.samlProfile &&
+          'signAssertions' in existingConfig &&
+          existingConfig.signAssertions
+            ? { signAssertions: true }
+            : {}),
+          metadataXml: resolvedMetadata.metadataXml,
+          ...(metadataUrl ? { metadataUrl } : {}),
+          metadataHash: currentAnalysis.hash,
+          metadataCriticalFields: currentAnalysis.criticalFields,
+          metadataRefreshStatus: refreshStatus,
+          metadataRefreshPolicy: metadataUrl
+            ? markSAMLMetadataRefreshSuccess(
+                metadataUrl === existingConfig.metadataUrl
+                  ? existingConfig.metadataRefreshPolicy
+                  : undefined,
+                metadataUrl
+              )
+            : normalizeSAMLMetadataRefreshPolicy(
+                existingConfig.metadataRefreshPolicy,
+                existingConfig.metadataUrl
+              ),
+          metadataLastFetched: Date.now(),
+        },
+        provisioningDefaults
+      )
+    );
     const nextEnabled =
       existing.enabled === 1 && mergedConfig.certificateValidation?.allExpired !== true;
 
-    const now = Date.now();
+    const now = Math.max(Date.now(), existing.updated_at + 1);
+    const level = await classifySAMLProviderTrustTransition({
+      env: c.env,
+      tenantId,
+      providerType: existing.provider_type,
+      wasEnabled: existing.enabled === 1,
+      requestedEnabled: existing.enabled === 1,
+      previousConfig: existingConfig,
+      nextConfig: mergedConfig,
+      metadataOperation: true,
+    });
 
-    await coreAdapter.execute(
-      'UPDATE identity_providers SET config_json = ?, enabled = ?, updated_at = ? WHERE id = ? AND tenant_id = ?',
-      [JSON.stringify(mergedConfig), nextEnabled ? 1 : 0, now, id, tenantId]
+    const refused = await requireSAMLTrustStepUp(c, {
+      tenantId,
+      targetIds: [existing.id],
+      level,
+      params: {
+        action: 'provider.import_metadata',
+        effective_config_sha256: await providerTrustConfigurationDigest(mergedConfig),
+        expectedUpdatedAt: body.expectedUpdatedAt,
+        // What the request supplied: the XML itself, or the URL to fetch it from. A fetched
+        // document is not bound (it can change between the refused request and its repeat, as
+        // signed and time-stamped metadata does); the URL the admin approved is.
+        ...(typeof body.metadataXml === 'string' && body.metadataXml
+          ? { metadata_sha256: await sha256Digest(body.metadataXml) }
+          : {}),
+        metadataUrl: metadataUrl ?? undefined,
+        samlProfile: body.samlProfile,
+        attributePresetId: body.attributePresetId,
+      },
+    });
+    if (refused) return refused;
+    if (level === 'L2') await approveSAMLProviderTrust(mergedConfig);
+
+    const update = await coreAdapter.execute(
+      'UPDATE identity_providers SET config_json = ?, enabled = ?, updated_at = ? WHERE id = ? AND tenant_id = ? AND updated_at = ?',
+      [JSON.stringify(mergedConfig), nextEnabled ? 1 : 0, now, id, tenantId, existing.updated_at]
     );
+    if (update.rowsAffected !== 1) {
+      return createErrorResponse(c, AR_ERROR_CODES.ADMIN_CONFLICT);
+    }
     await createSAMLAdminAudit(c, {
       tenantId,
       action: 'saml.provider.metadata_imported',
@@ -2362,6 +2913,8 @@ export async function handleImportMetadata(c: AdminSAMLContext): Promise<Respons
 
     return c.json({
       success: true,
+      providerType: existing.provider_type,
+      updatedAt: new Date(now).toISOString(),
       config: mergedConfig,
       enabled: nextEnabled,
       metadataRefreshStatus: refreshStatus,
@@ -2414,6 +2967,9 @@ export async function handleRefreshMetadata(c: AdminSAMLContext): Promise<Respon
     if (!id) {
       return createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND);
     }
+    // Every refresh fetches a metadata URL (the stored one or the one in the request).
+    const capabilityRefused = await refuseWhileSamlMetadataUrlOff(c);
+    if (capabilityRefused) return capabilityRefused;
 
     const tenantId = resolveSAMLTenantIdFromContext(c);
     const coreAdapter = createAuthContextFromHono(c, tenantId).coreAdapter;
@@ -2466,13 +3022,18 @@ export async function handleRefreshMetadata(c: AdminSAMLContext): Promise<Respon
     }
 
     persistRefreshFailure = async (code, state = 'error') => {
+      // A failed refresh from another URL changes nothing: that URL was never adopted, and
+      // recording it would rebuild the refresh policy (turning a manual one automatic) without
+      // the step-up that adopting it needs.
+      if (metadataUrl !== existingConfig.metadataUrl) {
+        refreshFailurePersisted = true;
+        return;
+      }
       const now = Math.max(Date.now(), existing.updated_at + 1);
       const failedConfig = {
         ...existingConfig,
         metadataRefreshPolicy: markSAMLMetadataRefreshFailure(
-          metadataUrl === existingConfig.metadataUrl
-            ? existingConfig.metadataRefreshPolicy
-            : undefined,
+          existingConfig.metadataRefreshPolicy,
           metadataUrl,
           code,
           state,
@@ -2515,7 +3076,9 @@ export async function handleRefreshMetadata(c: AdminSAMLContext): Promise<Respon
         'Aggregate-linked provider refresh requires aggregate metadata.'
       );
     }
-    if (fetchedAggregate) {
+    if (fetchedAggregate && !aggregateImport) {
+      metadataXml = unwrapSingleEntityMetadata(fetchedMetadataXml);
+    } else if (fetchedAggregate) {
       if (!aggregateImport?.aggregateEntityId) {
         throw new SAMLMetadataValidationError(
           'Aggregate metadata refresh requires an aggregate import entity snapshot.'
@@ -2584,6 +3147,15 @@ export async function handleRefreshMetadata(c: AdminSAMLContext): Promise<Respon
     }
 
     if (refreshStatus.diff.expired) {
+      // Expired metadata from another URL changes nothing (as a failed fetch from one does): that
+      // URL was never adopted, and recording it would rebuild the refresh policy without the
+      // step-up that adopting it needs.
+      if (metadataUrl !== existingConfig.metadataUrl) {
+        refreshFailurePersisted = true;
+        return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_INVALID_VALUE, {
+          variables: { field: 'metadataUrl', reason: 'The metadata at this URL has expired' },
+        });
+      }
       const suspendedByMetadataSync =
         existing.enabled === 1 ||
         existingConfig.metadataRefreshPolicy?.suspendedByMetadataSync === true;
@@ -2592,9 +3164,7 @@ export async function handleRefreshMetadata(c: AdminSAMLContext): Promise<Respon
         metadataRefreshStatus: refreshStatus,
         metadataRefreshPolicy: {
           ...markSAMLMetadataRefreshFailure(
-            metadataUrl === existingConfig.metadataUrl
-              ? existingConfig.metadataRefreshPolicy
-              : undefined,
+            existingConfig.metadataRefreshPolicy,
             metadataUrl,
             'metadata_expired',
             'expired',
@@ -2680,6 +3250,31 @@ export async function handleRefreshMetadata(c: AdminSAMLContext): Promise<Respon
     const nextEnabled =
       (existing.enabled === 1 || restoreMetadataSuspension) &&
       mergedConfig.certificateValidation?.allExpired !== true;
+
+    const level = await classifySAMLProviderTrustTransition({
+      env: c.env,
+      tenantId,
+      providerType: existing.provider_type,
+      wasEnabled: existing.enabled === 1,
+      requestedEnabled: existing.enabled === 1 || restoreMetadataSuspension,
+      previousConfig: existingConfig,
+      nextConfig: mergedConfig,
+      metadataOperation: true,
+    });
+    // Bind approval to the effective certificates and endpoints fetched from the URL.
+    const refreshRefused = await requireSAMLTrustStepUp(c, {
+      tenantId,
+      targetIds: [existing.id],
+      level,
+      params: {
+        action: 'provider.refresh_metadata',
+        effective_config_sha256: await providerTrustConfigurationDigest(mergedConfig),
+        metadataUrl,
+        allowEntityIdChange: body.allowEntityIdChange === true,
+      },
+    });
+    if (refreshRefused) return refreshRefused;
+    if (level === 'L2') await approveSAMLProviderTrust(mergedConfig);
 
     const update = await coreAdapter.execute(
       `UPDATE identity_providers
@@ -2770,10 +3365,29 @@ export async function handleRefreshFederationMetadataSource(
     );
     if (forbidden) return forbidden;
     if (!sourceId) return createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND);
+    // A refresh fetches the source's metadata URL.
+    const capabilityRefused = await refuseWhileSamlMetadataUrlOff(c);
+    if (capabilityRefused) return capabilityRefused;
 
     const tenantId = resolveSAMLTenantIdFromContext(c);
     const { refreshFederationMetadataSource } = await import('./metadata-polling');
-    const result = await refreshFederationMetadataSource(c.env, sourceId, tenantId, 'manual');
+    // The refresh replaces the metadata and certificates of the providers linked to the source.
+    // The gate runs once the source exists and has a URL, before anything is fetched or written.
+    const result = await refreshFederationMetadataSource(
+      c.env,
+      sourceId,
+      tenantId,
+      'manual',
+      undefined,
+      async () => {
+        const refused = await requireSAMLTrustStepUp(c, {
+          tenantId,
+          targetIds: [sourceId],
+          params: { action: 'federation_source.refresh_metadata' },
+        });
+        if (refused) throw new StepUpRefusal(refused);
+      }
+    );
     await createSAMLAdminAudit(c, {
       tenantId,
       action: 'saml.federation.metadata_refresh_requested',
@@ -2790,6 +3404,7 @@ export async function handleRefreshFederationMetadataSource(
     });
     return c.json({ success: true, ...result });
   } catch (error) {
+    if (error instanceof StepUpRefusal) return error.response;
     const code = error instanceof Error ? error.message : 'metadata_refresh_failed';
     await recordSAMLAdminFailure(c, {
       action: 'saml.federation.metadata_refresh_requested',
@@ -2817,6 +3432,213 @@ export async function handleRefreshFederationMetadataSource(
   }
 }
 
+interface SAMLFederationMaterializeRequest {
+  entityId?: unknown;
+  providerType?: unknown;
+  fieldMappingSetId?: unknown;
+  attributePresetId?: unknown;
+  name?: unknown;
+}
+
+/**
+ * POST /api/admin/saml-federation-sources/:id/entities/materialize
+ *
+ * Turns one entity of a federation source into an explicit SAML provider of this tenant ("give
+ * it its own settings"). The configuration comes from the source's verified runtime snapshot, so
+ * nothing is fetched. The provider is always created as a draft: enabling it needs the release
+ * policy and the rest of a connection's settings, which the connection page collects, and that
+ * step is the one that asks for a step-up (as for any provider). A draft is not an authoritative
+ * explicit provider (resolution skips unapproved drafts), so until it is enabled the entity keeps
+ * resolving through the federation exactly as before; once enabled the explicit row wins. An
+ * entity on the exception list may be materialised: it is how an excluded entity gets its own
+ * connection. Creating a draft needs only the create permission, like creating any draft.
+ */
+export async function handleMaterializeFederationEntity(c: AdminSAMLContext): Promise<Response> {
+  const sourceId = c.req.param('id');
+  const log = getLogger(c).module('SAML');
+  let entityIdForAudit = 'unknown';
+  try {
+    const forbidden = await requireSAMLAdminPermission(c, ADMIN_PERMISSIONS.SAML_PROVIDERS_CREATE);
+    if (forbidden) return forbidden;
+    if (!sourceId) return createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND);
+    const body = await readSAMLAdminJsonWithLimit<SAMLFederationMaterializeRequest>(
+      c,
+      SINGLE_METADATA_REQUEST_LIMIT_BYTES
+    );
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_REQUIRED_FIELD, {
+        variables: { field: 'entityId, providerType' },
+      });
+    }
+    const entityId = typeof body.entityId === 'string' ? body.entityId.trim() : '';
+    if (!entityId || entityId.length > 1024) {
+      return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_REQUIRED_FIELD, {
+        variables: { field: 'entityId' },
+      });
+    }
+    entityIdForAudit = entityId;
+    if (body.providerType !== 'saml_idp' && body.providerType !== 'saml_sp') {
+      return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_INVALID_VALUE, {
+        variables: { field: 'providerType' },
+      });
+    }
+    const providerType: 'saml_idp' | 'saml_sp' = body.providerType;
+    if (
+      body.fieldMappingSetId !== undefined &&
+      (typeof body.fieldMappingSetId !== 'string' || !body.fieldMappingSetId.trim())
+    ) {
+      return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_INVALID_VALUE, {
+        variables: { field: 'fieldMappingSetId' },
+      });
+    }
+    if (body.attributePresetId !== undefined && !isSAMLAttributePresetId(body.attributePresetId)) {
+      return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_INVALID_VALUE, {
+        variables: { field: 'attributePresetId' },
+      });
+    }
+    if (body.name !== undefined && (typeof body.name !== 'string' || !body.name.trim())) {
+      return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_INVALID_VALUE, {
+        variables: { field: 'name' },
+      });
+    }
+
+    const tenantId = resolveSAMLTenantIdFromContext(c);
+    const admin = requireDedicatedAdminDatabaseAdapter(c.env, 'saml-federation-materialize');
+    const rows = await loadFederationRuntimeEntityRows(
+      admin,
+      tenantId,
+      entityId,
+      providerType,
+      sourceId
+    );
+    const row = rows[0];
+    if (!row) return createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND);
+    const sourcePolicy = parseFederationRuntimeResolutionPolicy(row.protocol_payload_json);
+    const fieldMappingSetId =
+      typeof body.fieldMappingSetId === 'string'
+        ? body.fieldMappingSetId.trim()
+        : providerType === 'saml_idp'
+          ? sourcePolicy?.idpFieldMappingSetId
+          : sourcePolicy?.spFieldMappingSetId;
+    const candidate: FederationRuntimeCandidate = {
+      row,
+      policy: {
+        mode: 'automatic',
+        roles: [providerType],
+        ...(providerType === 'saml_idp'
+          ? { idpFieldMappingSetId: fieldMappingSetId }
+          : { spFieldMappingSetId: fieldMappingSetId }),
+      },
+      ...(isSAMLAttributePresetId(body.attributePresetId)
+        ? { attributePresetId: body.attributePresetId }
+        : sourcePolicy?.defaultAttributePresetId
+          ? { attributePresetId: sourcePolicy.defaultAttributePresetId }
+          : {}),
+    };
+    const built = await buildFederationRuntimeConfig(candidate, entityId, providerType, {
+      allowExpiredCertificates: true,
+    });
+    if (!built) {
+      return c.json(
+        {
+          error: 'saml_federation_entity_unusable',
+          error_description:
+            'The entity cannot be turned into a provider: its metadata does not match the entityID or every certificate has expired.',
+        },
+        409
+      );
+    }
+    // The stored metadata XML is the provider's source; the aggregate's URL stays only as the
+    // provenance in aggregateImport. A provider-level metadataUrl would put the draft under URL
+    // polling, which the metadata-URL capability gates for ordinary creation.
+    const config = { ...built, trustApproval: { state: 'draft' as const } };
+    delete config.metadataUrl;
+    const normalizedConfig =
+      providerType === 'saml_sp'
+        ? normalizeSAMLSPConfig(config as SAMLSPConfig, { requireIdentityMapping: false })
+        : normalizeSAMLIdPJitLinkingPolicyConfig(config as SAMLIdPConfig, {
+            requireIdentityMapping: false,
+          });
+    if (isResponseValidationError(normalizedConfig)) {
+      return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_INVALID_VALUE, {
+        variables: { field: normalizedConfig.field },
+      });
+    }
+    const coreAdapter = createAuthContextFromHono(c, tenantId).coreAdapter;
+    if (await hasConflictingSAMLProviderEntityId(coreAdapter, tenantId, providerType, entityId)) {
+      return c.json(
+        {
+          error: 'saml_explicit_provider_exists',
+          error_description: 'This entityID already has its own connection in this tenant.',
+        },
+        409
+      );
+    }
+    const summary = await admin.queryOne<{ display_name: string | null }>(
+      `SELECT display_name FROM federation_metadata_entity_summaries
+        WHERE tenant_id = ? AND metadata_document_id = ? AND entity_id = ?
+        ORDER BY entity_role ASC LIMIT 1`,
+      [tenantId, row.metadata_document_id, entityId]
+    );
+    const name =
+      typeof body.name === 'string' && body.name.trim()
+        ? body.name.trim()
+        : (summary?.display_name ?? entityId);
+    const id = crypto.randomUUID();
+    const now = Date.now();
+    await coreAdapter.execute(
+      `INSERT INTO identity_providers (id, tenant_id, name, provider_type, config_json, enabled, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      [id, tenantId, name, providerType, JSON.stringify(normalizedConfig), 0, now, now]
+    );
+    await createSAMLAdminAudit(c, {
+      tenantId,
+      action: 'saml.federation.entity_materialized',
+      resource: 'federation_trust_source',
+      resourceId: sourceId,
+      metadata: {
+        entity_id: entityId,
+        provider_type: providerType,
+        provider_id: id,
+        mapping_configuration_pending: !normalizedConfig.identityMapping?.fieldMappingSetId,
+      },
+    });
+    await invalidateAuthenticationMethodsCacheForSAML(
+      c.env,
+      tenantId,
+      'saml.federation.entity_materialized',
+      c
+    );
+    return c.json({ providerId: id, providerType, entityId, name, enabled: false, sourceId }, 201);
+  } catch (error) {
+    if (error instanceof StepUpRefusal) return error.response;
+    if (error instanceof SAMLMetadataValidationError) {
+      return createSAMLMetadataValidationErrorResponse(c, error);
+    }
+    if (isSAMLProviderEntityConflict(error)) {
+      return c.json(
+        {
+          error: 'saml_explicit_provider_exists',
+          error_description: 'This entityID already has its own connection in this tenant.',
+        },
+        409
+      );
+    }
+    await recordSAMLAdminFailure(c, {
+      action: 'saml.federation.entity_materialized',
+      resource: 'federation_trust_source',
+      resourceId: sourceId ?? 'unknown',
+      error,
+    });
+    log.error(
+      'Materialize federation entity error',
+      { entityId: entityIdForAudit },
+      error as Error
+    );
+    return createErrorResponse(c, AR_ERROR_CODES.INTERNAL_ERROR);
+  }
+}
+
 export async function handlePreviewFederationTrustCertificate(
   c: AdminSAMLContext
 ): Promise<Response> {
@@ -2835,6 +3657,8 @@ export async function handlePreviewFederationTrustCertificate(
     }
 
     if (certificateUrl) {
+      const capabilityRefused = await refuseWhileSamlMetadataUrlOff(c);
+      if (capabilityRefused) return capabilityRefused;
       const ssrfError = validateExternalUrl(certificateUrl, {
         requireHttps: true,
         allowLocalhost: false,
@@ -2928,6 +3752,12 @@ export async function handleStartAggregateBatchCreate(c: AdminSAMLContext): Prom
     if (!preview || preview.tenantId !== tenantId) {
       return createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND);
     }
+    // The providers it creates keep the URL the preview was fetched from, which the scheduled
+    // poller then refreshes from.
+    if (carriesMetadataUrl(preview.metadataUrl)) {
+      const capabilityRefused = await refuseWhileSamlMetadataUrlOff(c);
+      if (capabilityRefused) return capabilityRefused;
+    }
 
     const validated = await validateAggregateBatchCreateRequest(c.env, tenantId, preview, {
       ...body,
@@ -2938,6 +3768,22 @@ export async function handleStartAggregateBatchCreate(c: AdminSAMLContext): Prom
         variables: { field: validated.field },
       });
     }
+
+    // Applying a federation snapshot is a trust operation even when its new rows start disabled.
+    const refused = await requireSAMLTrustStepUp(c, {
+      tenantId,
+      targetIds: [previewId],
+      params: {
+        action: 'provider.batch_create',
+        entityIds: [...entityIds].sort(),
+        providerType: body.providerType,
+        samlProfile: body.samlProfile,
+        attributePresetId: body.attributePresetId,
+        identityMapping: body.identityMapping,
+        enabled: body.enabled !== false,
+      },
+    });
+    if (refused) return refused;
 
     const batchId = crypto.randomUUID();
     const status = await startAggregateBatch(c.env, batchId, tenantId, entityIds.length);
@@ -3072,6 +3918,7 @@ export async function handlePublishSigningNext(c: AdminSAMLContext): Promise<Res
       }),
     {
       permission: ADMIN_PERMISSIONS.SAML_PROVIDERS_SIGNING_PUBLISH_NEXT,
+      step: 'publish_next',
       requireCertificate: true,
     }
   );
@@ -3088,7 +3935,7 @@ export async function handlePromoteSigningNext(c: AdminSAMLContext): Promise<Res
         promotedAt: input.body.promotedAt,
         keepPreviousAsBackup: input.body.keepPreviousAsBackup,
       }),
-    { permission: ADMIN_PERMISSIONS.SAML_PROVIDERS_SIGNING_PROMOTE }
+    { permission: ADMIN_PERMISSIONS.SAML_PROVIDERS_SIGNING_PROMOTE, step: 'promote_next' }
   );
 }
 
@@ -3096,7 +3943,7 @@ export async function handleRetireSigningBackup(c: AdminSAMLContext): Promise<Re
   return updateProviderSigningPolicy(
     c,
     (input) => retireSAMLBackupSigningCertificate(input.policy),
-    { permission: ADMIN_PERMISSIONS.SAML_PROVIDERS_SIGNING_RETIRE_BACKUP }
+    { permission: ADMIN_PERMISSIONS.SAML_PROVIDERS_SIGNING_RETIRE_BACKUP, step: 'retire_backup' }
   );
 }
 
@@ -3120,7 +3967,11 @@ async function updateProviderSigningPolicy(
     policy: NonNullable<(SAMLIdPConfig | SAMLSPConfig)['signingKeyPolicy']>;
     body: SigningRolloverRequestBody;
   }) => NonNullable<(SAMLIdPConfig | SAMLSPConfig)['signingKeyPolicy']>,
-  options: { permission: string; requireCertificate?: boolean }
+  options: {
+    permission: string;
+    step: 'publish_next' | 'promote_next' | 'retire_backup';
+    requireCertificate?: boolean;
+  }
 ): Promise<Response> {
   const id = c.req.param('id');
   const log = getLogger(c).module('SAML');
@@ -3140,8 +3991,9 @@ async function updateProviderSigningPolicy(
       id: string;
       provider_type: string;
       config_json: string;
+      updated_at: number;
     }>(
-      `SELECT id, provider_type, config_json
+      `SELECT id, provider_type, config_json, updated_at
        FROM identity_providers
        WHERE id = ? AND tenant_id = ? AND provider_type IN ('saml_idp', 'saml_sp')`,
       [id, tenantId]
@@ -3171,12 +4023,40 @@ async function updateProviderSigningPolicy(
       ...config,
       signingKeyPolicy,
     };
-    const now = Date.now();
+    const now = Math.max(Date.now(), existing.updated_at + 1);
+    const targetKey =
+      options.step === 'publish_next'
+        ? signingKeyPolicy.nextCandidates?.at(-1)
+        : options.step === 'promote_next'
+          ? getSAMLNextSigningCertificates(config.signingKeyPolicy)[0]
+          : config.signingKeyPolicy?.backup;
 
-    await coreAdapter.execute(
-      'UPDATE identity_providers SET config_json = ?, updated_at = ? WHERE id = ? AND tenant_id = ?',
-      [JSON.stringify(updatedConfig), now, id, tenantId]
+    const refused = await requireSAMLTrustStepUp(c, {
+      tenantId,
+      targetIds: [existing.id],
+      params: {
+        action: `provider.signing_rollover.${options.step}`,
+        // Bind the receipt to the stored preimage and selected public key, not only the body.
+        request_sha256: await sha256Digest(body),
+        current_config_sha256: await providerTrustConfigurationDigest(config),
+        target_key_sha256: await sha256Digest({
+          keyRef: targetKey?.keyRef,
+          kid: targetKey?.kid,
+          certificate: targetKey?.certificate,
+        }),
+        expectedUpdatedAt: new Date(existing.updated_at).toISOString(),
+      },
+    });
+    if (refused) return refused;
+    await approveSAMLProviderTrust(updatedConfig);
+
+    const update = await coreAdapter.execute(
+      'UPDATE identity_providers SET config_json = ?, updated_at = ? WHERE id = ? AND tenant_id = ? AND updated_at = ?',
+      [JSON.stringify(updatedConfig), now, id, tenantId, existing.updated_at]
     );
+    if (update.rowsAffected !== 1) {
+      return createErrorResponse(c, AR_ERROR_CODES.ADMIN_CONFLICT);
+    }
     await createSAMLAdminAudit(c, {
       tenantId,
       action: 'saml.signing_policy.updated',
@@ -3498,6 +4378,22 @@ function detectSAMLMetadataProviderType(metadataXml: string): 'saml_idp' | 'saml
   );
 }
 
+function providerConfigurationReady(
+  providerType: string,
+  config: { entityId?: string; acsUrl?: string; ssoUrl?: string; certificate?: string }
+): boolean {
+  return (
+    typeof config.entityId === 'string' &&
+    !!config.entityId.trim() &&
+    (providerType === 'saml_sp'
+      ? typeof config.acsUrl === 'string' && !!config.acsUrl.trim()
+      : typeof config.ssoUrl === 'string' &&
+        !!config.ssoUrl.trim() &&
+        typeof config.certificate === 'string' &&
+        !!config.certificate.trim())
+  );
+}
+
 function createSAMLMetadataValidationErrorResponse(
   c: AdminSAMLContext,
   error: SAMLMetadataValidationError
@@ -3556,9 +4452,27 @@ async function resolveMetadataImportInput(
   if (input.metadataXml) {
     const maxResponseSize = options.maxResponseSize ?? SINGLE_METADATA_FETCH_LIMIT_BYTES;
     if (new TextEncoder().encode(input.metadataXml).byteLength > maxResponseSize) {
-      return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_INVALID_VALUE);
+      return c.json({ error: 'invalid_request', error_description: 'metadata_invalid_xml' }, 400);
     }
-    return { metadataXml: input.metadataXml };
+    if (input.metadataUrl) {
+      const refused = await refuseWhileSamlMetadataUrlOff(c);
+      if (refused) return refused;
+      const problem = validateExternalUrl(input.metadataUrl, {
+        requireHttps: true,
+        allowLocalhost: false,
+        errorType: 'invalid_request',
+        fieldName: 'metadataUrl',
+      });
+      if (problem)
+        return c.json(
+          { error: 'invalid_request', error_description: 'metadata_fetch_failed' },
+          400
+        );
+    }
+    return {
+      metadataXml: input.metadataXml,
+      ...(input.metadataUrl ? { metadataUrl: input.metadataUrl } : {}),
+    };
   }
 
   if (!input.metadataUrl) {
@@ -3567,6 +4481,10 @@ async function resolveMetadataImportInput(
     });
   }
 
+  // Fetching the URL is what the capability governs (preview, create and import all come here).
+  const capabilityRefused = await refuseWhileSamlMetadataUrlOff(c);
+  if (capabilityRefused) return capabilityRefused;
+
   const ssrfError = validateExternalUrl(input.metadataUrl, {
     requireHttps: true,
     allowLocalhost: false,
@@ -3574,7 +4492,7 @@ async function resolveMetadataImportInput(
     fieldName: 'metadataUrl',
   });
   if (ssrfError) {
-    return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_INVALID_VALUE);
+    return c.json({ error: 'invalid_request', error_description: 'metadata_fetch_failed' }, 400);
   }
 
   try {
@@ -3584,7 +4502,7 @@ async function resolveMetadataImportInput(
     });
     return { metadataXml, metadataUrl: input.metadataUrl };
   } catch {
-    return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_INVALID_VALUE);
+    return c.json({ error: 'invalid_request', error_description: 'metadata_fetch_failed' }, 400);
   }
 }
 
@@ -3595,7 +4513,7 @@ async function readSAMLAdminJsonWithLimit<T>(c: AdminSAMLContext, maxBytes: numb
     if (c.req.raw instanceof Request) {
       return await readRequestJsonWithLimit<T>(c.req.raw, maxBytes);
     }
-    return (await c.req.json()) as T;
+    return await c.req.json();
   } catch (error) {
     throw new SAMLMetadataValidationError(
       error instanceof Error && error.message.includes('maximum size')
@@ -4086,7 +5004,7 @@ async function processAggregateBatchCreate(
         const configWithMapping = {
           ...metadataConfig,
           ...(input.identityMapping ? { identityMapping: input.identityMapping } : {}),
-        } as SAMLIdPConfig | SAMLSPConfig;
+        };
         const config =
           providerType === 'saml_sp'
             ? normalizeSAMLSPConfig(configWithMapping as SAMLSPConfig, {
@@ -4126,7 +5044,8 @@ async function processAggregateBatchCreate(
             verification: preview.verification,
             importedAt: now,
           },
-        } as SAMLIdPConfig | SAMLSPConfig);
+        });
+        await approveSAMLProviderTrust(normalizedConfig);
         const providerEnabled =
           input.enabled && normalizedConfig.certificateValidation?.allExpired !== true;
         const name = buildProviderNameFromEntity(entityId, providerType);
@@ -4793,15 +5712,20 @@ export async function getSPConfig(
     return null;
   }
   const coreAdapter = await resolveSAMLProvidersCoreAdapter(env, tenantId);
-  const result = await coreAdapter.query<{ config_json: string; enabled: number }>(
-    `SELECT config_json, enabled FROM identity_providers
+  const result = await coreAdapter.query<{ config_json: string; enabled: number; name?: string }>(
+    `SELECT config_json, enabled, name FROM identity_providers
      WHERE tenant_id = ? AND provider_type = 'saml_sp'`,
     [tenantId]
   );
 
   const matches = result.flatMap((row) => {
     const config = JSON.parse(row.config_json) as SAMLSPConfig;
-    return config.entityId === entityId ? [{ row, config }] : [];
+    return !isUnapprovedSAMLProvider(config) &&
+      config.entityId &&
+      entityId &&
+      config.entityId === entityId
+      ? [{ row, config }]
+      : [];
   });
   if (matches.length > 1) {
     createLogger().module('SAML').warn('Ambiguous explicit SAML provider resolution denied', {
@@ -4821,7 +5745,12 @@ export async function getSPConfig(
     }
     if (!(await isFederationLinkedProviderSourceActive(env, tenantId, match.config))) return null;
     // Also protect configurations persisted before signing flags were normalized on write.
-    return applySafeSAMLSPSigningDefaults(match.config);
+    const config = applySafeSAMLSPSigningDefaults(match.config);
+    // The provider's name (what the consent screen calls it), never a stored config field.
+    delete config.displayName;
+    return typeof match.row.name === 'string' && match.row.name
+      ? { ...config, displayName: match.row.name }
+      : config;
   }
 
   // The AWS DR slice accepts only imported, explicitly configured SPs. Aggregate
@@ -4872,7 +5801,12 @@ export async function getIdPConfigByEntityId(
 
   const matches = result.flatMap((row) => {
     const config = JSON.parse(row.config_json) as SAMLIdPConfig;
-    return config.entityId === entityId ? [{ row, config }] : [];
+    return !isUnapprovedSAMLProvider(config) &&
+      config.entityId &&
+      entityId &&
+      config.entityId === entityId
+      ? [{ row, config }]
+      : [];
   });
   if (matches.length > 1) {
     createLogger().module('SAML').warn('Ambiguous explicit SAML provider resolution denied', {
@@ -4894,6 +5828,259 @@ export async function getIdPConfigByEntityId(
   return resolveFederationRuntimeConfig(env, tenantId, entityId, 'saml_idp');
 }
 
+/** A federation source the login screen may offer as "sign in through this federation". */
+export interface FederationLoginSource {
+  id: string;
+  displayName: string;
+  idpSelection: SAMLFederationIdPSelection;
+  policy: SAMLFederationRuntimeResolutionPolicy;
+}
+
+/**
+ * The source, when it can serve IdPs to this tenant's users right now: active, with a verified
+ * active document, in automatic mode for the IdP role with its mapping set, and not expired.
+ * Null for anything else (and for any read failure: nothing is offered rather than a guess).
+ */
+export async function getFederationSourceForLogin(
+  env: Env,
+  tenantId: string,
+  sourceId: string
+): Promise<FederationLoginSource | null> {
+  try {
+    const admin = requireDedicatedAdminDatabaseAdapter(env, 'saml-federation-login');
+    const row = await admin.queryOne<{
+      display_name: string;
+      protocol_payload_json: string | null;
+    }>(
+      `SELECT s.display_name, s.protocol_payload_json
+         FROM federation_trust_sources s
+         JOIN federation_metadata_documents d
+           ON d.tenant_id = s.tenant_id AND d.id = s.active_metadata_document_id
+          AND d.document_type = 'saml_aggregate_runtime_snapshot'
+          AND d.validation_state = 'valid'
+        WHERE s.tenant_id = ? AND s.id = ? AND s.lifecycle_state = 'active'`,
+      [tenantId, sourceId]
+    );
+    if (!row || !isFederationSourceServable(row.protocol_payload_json, 'saml_idp')) return null;
+    const policy = parseFederationRuntimeResolutionPolicy(row.protocol_payload_json);
+    if (!policy) return null;
+    return {
+      id: sourceId,
+      displayName: row.display_name,
+      idpSelection: parseFederationIdPSelection(row.protocol_payload_json),
+      policy,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** Whether any active source of the tenant sends users to an external Discovery Service. */
+export async function hasExternalDiscoverySource(env: Env, tenantId: string): Promise<boolean> {
+  try {
+    const admin = requireDedicatedAdminDatabaseAdapter(env, 'saml-federation-login');
+    const rows = await admin.query<{ protocol_payload_json: string | null }>(
+      `SELECT s.protocol_payload_json
+         FROM federation_trust_sources s
+         JOIN federation_metadata_documents d
+           ON d.tenant_id = s.tenant_id AND d.id = s.active_metadata_document_id
+          AND d.document_type = 'saml_aggregate_runtime_snapshot'
+          AND d.validation_state = 'valid'
+        WHERE s.tenant_id = ? AND s.lifecycle_state = 'active'
+        LIMIT 50`,
+      [tenantId]
+    );
+    return rows.some(
+      (row) =>
+        isFederationSourceServable(row.protocol_payload_json, 'saml_idp') &&
+        parseFederationIdPSelection(row.protocol_payload_json).mode === 'external_ds'
+    );
+  } catch {
+    return false;
+  }
+}
+
+export type FederationLoginResolution =
+  | { kind: 'explicit'; providerId: string }
+  | { kind: 'federation'; config: SAMLIdPConfig };
+
+/**
+ * The IdP a user picked from one source's inventory. An approved explicit provider with the same
+ * entityID always wins (the start is then the ordinary one, by provider id); otherwise the
+ * entity must be in this source's current verified snapshot and allowed by its policy (the
+ * exception list included). Null for anything else, including an ambiguous explicit match.
+ */
+export async function resolveFederationIdPForLogin(
+  env: Env,
+  tenantId: string,
+  sourceId: string,
+  entityId: string
+): Promise<FederationLoginResolution | null> {
+  const coreAdapter = await resolveSAMLProvidersCoreAdapter(env, tenantId);
+  const explicitRows = await coreAdapter.query<{ id: string; config_json: string }>(
+    `SELECT id, config_json FROM identity_providers
+      WHERE tenant_id = ? AND provider_type = 'saml_idp'`,
+    [tenantId]
+  );
+  const explicit = explicitRows.filter((row) => {
+    const config = JSON.parse(row.config_json) as SAMLIdPConfig;
+    return !isUnapprovedSAMLProvider(config) && config.entityId === entityId;
+  });
+  if (explicit.length > 1) return null;
+  if (explicit.length === 1) return { kind: 'explicit', providerId: explicit[0].id };
+
+  let admin;
+  try {
+    admin = requireDedicatedAdminDatabaseAdapter(env, 'saml-federation-login');
+  } catch {
+    return null;
+  }
+  const rows = await loadFederationRuntimeEntityRows(
+    admin,
+    tenantId,
+    entityId,
+    'saml_idp',
+    sourceId
+  );
+  const row = rows[0];
+  if (!row) return null;
+  const policy = parseFederationRuntimeResolutionPolicy(row.protocol_payload_json);
+  if (
+    !policy ||
+    policy.mode !== 'automatic' ||
+    !policy.roles.includes('saml_idp') ||
+    !policy.idpFieldMappingSetId ||
+    isFederationRuntimeRowExpired(row)
+  ) {
+    return null;
+  }
+  const categories = [...new Set(parseStringArrayJson(row.entity_categories_json))];
+  const evaluation = evaluateFederationRuntimePolicy(
+    policy,
+    categories,
+    row.registration_authority,
+    entityId
+  );
+  if (!evaluation.allowed) return null;
+  try {
+    const config = await buildFederationRuntimeConfig(
+      { row, policy, attributePresetId: evaluation.attributePresetId },
+      entityId,
+      'saml_idp'
+    );
+    if (!config) return null;
+    // The ACS resolves the IdP by entityID across all sources (highest priority wins, a tie is
+    // refused) and checks the answer against the source the user chose. When another source
+    // would be the one resolved, the sign-in could not complete: refuse it here, at the start.
+    const effective = await getIdPConfigByEntityId(env, tenantId, entityId);
+    if (effective?.aggregateImport?.federationTrustProfileId !== sourceId) return null;
+    return { kind: 'federation', config: config as SAMLIdPConfig };
+  } catch {
+    return null;
+  }
+}
+
+export interface FederationIdPSearchItem {
+  entityId: string;
+  displayName: string;
+  logoUrl: string | null;
+}
+
+/**
+ * What the login screen's institution picker shows: IdPs of the source's active document that its
+ * policy lets take part, by name. Only public facts (name, entityID, an https logo) leave here.
+ */
+/** Rows read per step, and the most one search reads, while looking for allowed IdPs. */
+const FEDERATION_SEARCH_BATCH = 150;
+const FEDERATION_SEARCH_MAX_SCANNED = 1500;
+
+export async function searchFederationIdPs(
+  env: Env,
+  tenantId: string,
+  source: FederationLoginSource,
+  query: { q?: string; limit: number }
+): Promise<{ items: FederationIdPSearchItem[]; truncated: boolean } | null> {
+  try {
+    const admin = requireDedicatedAdminDatabaseAdapter(env, 'saml-federation-login');
+    const q = (query.q ?? '').trim().slice(0, 128);
+    const like = `%${q.replace(/[\\%_]/gu, (match) => `\\${match}`)}%`;
+    const items: FederationIdPSearchItem[] = [];
+    let truncated = false;
+    // The policy (exceptions, registration authorities, categories) is applied after the read, so
+    // a page of rows may hold few allowed IdPs: keep reading, in name order, until one more than
+    // the limit is found (that is how a longer list is told from a complete one), the inventory
+    // ends, or the bound on the work is reached (then the list is marked as cut).
+    for (
+      let offset = 0;
+      offset < FEDERATION_SEARCH_MAX_SCANNED;
+      offset += FEDERATION_SEARCH_BATCH
+    ) {
+      const rows = await admin.query<{
+        entity_id: string;
+        display_name: string | null;
+        summary_json: string | null;
+      }>(
+        `SELECT e.entity_id, e.display_name, e.summary_json
+           FROM federation_metadata_entity_summaries e
+           JOIN federation_trust_sources s
+             ON s.tenant_id = e.tenant_id AND s.active_metadata_document_id = e.metadata_document_id
+           JOIN federation_metadata_documents d
+             ON d.tenant_id = s.tenant_id AND d.id = s.active_metadata_document_id
+            AND d.document_type = 'saml_aggregate_runtime_snapshot'
+            AND d.validation_state = 'valid'
+          WHERE e.tenant_id = ? AND s.id = ? AND e.entity_role IN ('saml_idp', 'ambiguous')
+            ${q ? `AND (e.display_name LIKE ? ESCAPE '\\' OR e.entity_id LIKE ? ESCAPE '\\')` : ''}
+          ORDER BY COALESCE(e.display_name, e.entity_id) ASC, e.entity_id ASC
+          LIMIT ? OFFSET ?`,
+        q
+          ? [tenantId, source.id, like, like, FEDERATION_SEARCH_BATCH, offset]
+          : [tenantId, source.id, FEDERATION_SEARCH_BATCH, offset]
+      );
+      for (const row of rows) {
+        let summary: Record<string, unknown> = {};
+        try {
+          summary = row.summary_json
+            ? (JSON.parse(row.summary_json) as Record<string, unknown>)
+            : {};
+        } catch {
+          summary = {};
+        }
+        const categories = Array.isArray(summary.entityCategories)
+          ? summary.entityCategories.filter((item): item is string => typeof item === 'string')
+          : [];
+        const registrationAuthority =
+          typeof summary.registrationAuthority === 'string' ? summary.registrationAuthority : null;
+        if (
+          !evaluateFederationRuntimePolicy(
+            source.policy,
+            categories,
+            registrationAuthority,
+            row.entity_id
+          ).allowed
+        ) {
+          continue;
+        }
+        if (items.length >= query.limit) {
+          return { items, truncated: true };
+        }
+        items.push({
+          entityId: row.entity_id,
+          displayName: row.display_name ?? row.entity_id,
+          logoUrl:
+            typeof summary.logoUrl === 'string' && /^https:\/\//iu.test(summary.logoUrl)
+              ? summary.logoUrl
+              : null,
+        });
+      }
+      if (rows.length < FEDERATION_SEARCH_BATCH) return { items, truncated };
+      truncated = offset + FEDERATION_SEARCH_BATCH >= FEDERATION_SEARCH_MAX_SCANNED;
+    }
+    return { items, truncated };
+  } catch {
+    return null;
+  }
+}
+
 /**
  * The keys a SAML IdP's saved sign-in/sign-up switches
  * (`authentication-methods.external_provider_usage`) are filed under: its provider id and the id
@@ -4905,15 +6092,17 @@ export async function getIdPUsageKeyByEntityId(
   tenantId: string,
   entityId: string
 ): Promise<{ providerId: string; ids: string[] } | null> {
+  if (!entityId) return null;
   const coreAdapter = await resolveSAMLProvidersCoreAdapter(env, tenantId);
   const rows = await coreAdapter.query<{ id: string; config_json: string }>(
     `SELECT id, config_json FROM identity_providers
      WHERE tenant_id = ? AND provider_type = 'saml_idp'`,
     [tenantId]
   );
-  const matches = rows.filter(
-    (row) => (JSON.parse(row.config_json) as SAMLIdPConfig).entityId === entityId
-  );
+  const matches = rows.filter((row) => {
+    const config = JSON.parse(row.config_json) as SAMLIdPConfig;
+    return !isUnapprovedSAMLProvider(config) && config.entityId === entityId;
+  });
   // An ambiguous entity id is refused where the IdP is resolved; no key is guessed here.
   const match = matches.length === 1 ? matches[0] : undefined;
   return match ? { providerId: match.id, ids: [`saml:${match.id}`, match.id] } : null;
@@ -4922,8 +6111,10 @@ export async function getIdPUsageKeyByEntityId(
 interface FederationRuntimeEntityRow {
   trust_source_id: string;
   trust_context_snapshot_hash: string;
+  metadata_document_id: string;
   source_url: string | null;
   protocol_payload_json: string | null;
+  source_display_name: string | null;
   metadata_xml: string;
   entity_categories_json: string | null;
   entity_category_support_json: string | null;
@@ -4936,6 +6127,54 @@ interface FederationRuntimeCandidate {
   row: FederationRuntimeEntityRow;
   policy: SAMLFederationRuntimeResolutionPolicy;
   attributePresetId?: SAMLAttributePresetId;
+}
+
+/**
+ * The verified runtime rows for one entityID and role: only rows of an active source, from its
+ * active and valid aggregate snapshot, under the source's current trust context. `sourceId`
+ * narrows the lookup to one source (login start and materialisation); without it the rows of all
+ * sources come back ordered by the sources' priority, with a bound the caller checks.
+ */
+export async function loadFederationRuntimeEntityRows(
+  admin: DatabaseAdapter,
+  tenantId: string,
+  entityId: string,
+  role: 'saml_idp' | 'saml_sp',
+  sourceId?: string
+): Promise<FederationRuntimeEntityRow[]> {
+  return admin.query<FederationRuntimeEntityRow>(
+    `SELECT r.trust_source_id, r.trust_context_snapshot_hash, r.metadata_document_id,
+            d.source_url, s.protocol_payload_json, s.display_name AS source_display_name,
+            r.metadata_xml, r.entity_categories_json, r.entity_category_support_json,
+            r.registration_authority, r.valid_until, d.validated_at
+       FROM federation_saml_runtime_entities r
+       JOIN federation_metadata_documents d
+         ON d.tenant_id = r.tenant_id AND d.id = r.metadata_document_id
+       JOIN federation_trust_sources s
+         ON s.tenant_id = r.tenant_id AND s.id = r.trust_source_id
+      WHERE r.tenant_id = ? AND r.entity_id = ?
+        AND r.entity_role IN (?, 'ambiguous')
+        ${sourceId ? 'AND r.trust_source_id = ?' : ''}
+        AND s.lifecycle_state = 'active'
+        AND d.document_type = 'saml_aggregate_runtime_snapshot'
+        AND d.validation_state = 'valid'
+        AND r.trust_context_snapshot_hash = (
+          SELECT current.snapshot_hash
+            FROM federation_trust_context_snapshots current
+           WHERE current.tenant_id = r.tenant_id
+             AND current.trust_source_id = r.trust_source_id
+             AND current.lifecycle_state = 'active'
+           ORDER BY current.activated_at DESC, current.created_at DESC, current.id DESC
+           LIMIT 1
+        )
+        AND d.id = s.active_metadata_document_id
+      ORDER BY COALESCE(
+        CAST(json_extract(s.protocol_payload_json, '$.runtimeResolution.priority') AS INTEGER),
+        0
+      ) DESC, s.id ASC
+      LIMIT 101`,
+    sourceId ? [tenantId, entityId, role, sourceId] : [tenantId, entityId, role]
+  );
 }
 
 async function resolveFederationRuntimeConfig(
@@ -4964,38 +6203,7 @@ async function resolveFederationRuntimeConfig(
   }
   let rows: FederationRuntimeEntityRow[];
   try {
-    rows = await admin.query<FederationRuntimeEntityRow>(
-      `SELECT r.trust_source_id, r.trust_context_snapshot_hash,
-            d.source_url, s.protocol_payload_json, r.metadata_xml,
-            r.entity_categories_json, r.entity_category_support_json,
-            r.registration_authority, r.valid_until, d.validated_at
-       FROM federation_saml_runtime_entities r
-       JOIN federation_metadata_documents d
-         ON d.tenant_id = r.tenant_id AND d.id = r.metadata_document_id
-       JOIN federation_trust_sources s
-         ON s.tenant_id = r.tenant_id AND s.id = r.trust_source_id
-      WHERE r.tenant_id = ? AND r.entity_id = ?
-        AND r.entity_role IN (?, 'ambiguous')
-        AND s.lifecycle_state = 'active'
-        AND d.document_type = 'saml_aggregate_runtime_snapshot'
-        AND d.validation_state = 'valid'
-        AND r.trust_context_snapshot_hash = (
-          SELECT current.snapshot_hash
-            FROM federation_trust_context_snapshots current
-           WHERE current.tenant_id = r.tenant_id
-             AND current.trust_source_id = r.trust_source_id
-             AND current.lifecycle_state = 'active'
-           ORDER BY current.activated_at DESC, current.created_at DESC, current.id DESC
-           LIMIT 1
-        )
-        AND d.id = s.active_metadata_document_id
-      ORDER BY COALESCE(
-        CAST(json_extract(s.protocol_payload_json, '$.runtimeResolution.priority') AS INTEGER),
-        0
-      ) DESC, s.id ASC
-      LIMIT 101`,
-      [tenantId, entityId, role]
-    );
+    rows = await loadFederationRuntimeEntityRows(admin, tenantId, entityId, role);
   } catch (error) {
     createLogger()
       .module('SAML')
@@ -5024,7 +6232,8 @@ async function resolveFederationRuntimeConfig(
     const evaluation = evaluateFederationRuntimePolicy(
       policy,
       categories,
-      row.registration_authority
+      row.registration_authority,
+      entityId
     );
     if (!evaluation.allowed) return [];
     const mappingSetId =
@@ -5049,7 +6258,11 @@ async function resolveFederationRuntimeConfig(
     return null;
   }
   try {
-    return await buildFederationRuntimeConfig(highest[0], entityId, role);
+    const config = await buildFederationRuntimeConfig(highest[0], entityId, role);
+    // Resolved for this sign-in only: the mark is what tells it from a stored provider.
+    return config?.aggregateImport
+      ? { ...config, aggregateImport: { ...config.aggregateImport, runtimeResolved: true } }
+      : config;
   } catch (error) {
     createLogger()
       .module('SAML')
@@ -5060,131 +6273,6 @@ async function resolveFederationRuntimeConfig(
       );
     return null;
   }
-}
-
-function parseFederationRuntimeResolutionPolicy(
-  protocolPayloadJson: string | null
-): SAMLFederationRuntimeResolutionPolicy | null {
-  try {
-    const payload = protocolPayloadJson ? (JSON.parse(protocolPayloadJson) as unknown) : null;
-    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null;
-    const payloadRecord = payload as Record<string, unknown>;
-    const polling = payloadRecord.polling;
-    if (
-      polling &&
-      typeof polling === 'object' &&
-      !Array.isArray(polling) &&
-      (polling as Record<string, unknown>).sourceState === 'expired'
-    ) {
-      return null;
-    }
-    if (polling && typeof polling === 'object' && !Array.isArray(polling)) {
-      const acceptedValidUntil = (polling as Record<string, unknown>).acceptedValidUntil;
-      if (acceptedValidUntil !== undefined) {
-        const expiresAt =
-          typeof acceptedValidUntil === 'string' ? Date.parse(acceptedValidUntil) : NaN;
-        if (!Number.isFinite(expiresAt) || expiresAt <= Date.now()) return null;
-      }
-    }
-    const runtimeResolution = payloadRecord.runtimeResolution;
-    if (
-      !runtimeResolution ||
-      typeof runtimeResolution !== 'object' ||
-      Array.isArray(runtimeResolution)
-    ) {
-      return null;
-    }
-    const value = runtimeResolution as Record<string, unknown>;
-    if (
-      !Array.isArray(value.roles) ||
-      value.roles.some((item) => item !== 'saml_idp' && item !== 'saml_sp') ||
-      new Set(value.roles).size !== value.roles.length
-    ) {
-      return null;
-    }
-    const roles = value.roles as Array<'saml_idp' | 'saml_sp'>;
-    const mode = value.mode === 'automatic' ? 'automatic' : 'inventory_only';
-    const entityCategoryPolicy = parseFederationEntityCategoryPolicy(value.entityCategoryPolicy);
-    if (entityCategoryPolicy === null) return null;
-    if (
-      value.registrationAuthorities !== undefined &&
-      (!Array.isArray(value.registrationAuthorities) ||
-        value.registrationAuthorities.some((item) => typeof item !== 'string' || item.length === 0))
-    ) {
-      return null;
-    }
-    return {
-      mode,
-      roles,
-      ...(typeof value.priority === 'number' && Number.isInteger(value.priority)
-        ? { priority: value.priority }
-        : {}),
-      ...(typeof value.idpFieldMappingSetId === 'string' && value.idpFieldMappingSetId
-        ? { idpFieldMappingSetId: value.idpFieldMappingSetId }
-        : {}),
-      ...(typeof value.spFieldMappingSetId === 'string' && value.spFieldMappingSetId
-        ? { spFieldMappingSetId: value.spFieldMappingSetId }
-        : {}),
-      ...(isSAMLAttributePresetId(value.defaultAttributePresetId)
-        ? { defaultAttributePresetId: value.defaultAttributePresetId }
-        : {}),
-      ...(Array.isArray(value.registrationAuthorities)
-        ? {
-            registrationAuthorities: value.registrationAuthorities.filter(
-              (item): item is string => typeof item === 'string' && item.length > 0
-            ),
-          }
-        : {}),
-      ...(entityCategoryPolicy ? { entityCategoryPolicy } : {}),
-    };
-  } catch {
-    return null;
-  }
-}
-
-function parseFederationEntityCategoryPolicy(
-  input: unknown
-): SAMLFederationRuntimeResolutionPolicy['entityCategoryPolicy'] | null | undefined {
-  if (input === undefined) return undefined;
-  if (!input || typeof input !== 'object' || Array.isArray(input)) return null;
-  const value = input as Record<string, unknown>;
-  if (value.defaultDecision !== 'allow' && value.defaultDecision !== 'deny') return null;
-  if (!Array.isArray(value.rules)) return null;
-  const rules: NonNullable<SAMLFederationRuntimeResolutionPolicy['entityCategoryPolicy']>['rules'] =
-    [];
-  const seenCategories = new Set<string>();
-  for (const item of value.rules) {
-    if (!item || typeof item !== 'object' || Array.isArray(item)) return null;
-    const rule = item as Record<string, unknown>;
-    if (
-      typeof rule.entityCategory !== 'string' ||
-      !rule.entityCategory ||
-      (rule.decision !== 'allow' && rule.decision !== 'deny') ||
-      (rule.attributePresetId !== undefined && !isSAMLAttributePresetId(rule.attributePresetId))
-    ) {
-      return null;
-    }
-    if (seenCategories.has(rule.entityCategory)) return null;
-    seenCategories.add(rule.entityCategory);
-    const decision: 'allow' | 'deny' = rule.decision;
-    rules.push({
-      entityCategory: rule.entityCategory,
-      decision,
-      ...(isSAMLAttributePresetId(rule.attributePresetId)
-        ? { attributePresetId: rule.attributePresetId }
-        : {}),
-    });
-  }
-  return { defaultDecision: value.defaultDecision, rules };
-}
-
-function isSAMLAttributePresetId(value: unknown): value is SAMLAttributePresetId {
-  return (
-    value === 'basic.v1' ||
-    value === 'academic_publisher.v1' ||
-    value === 'enterprise_saas.v1' ||
-    value === 'research_federation.v1'
-  );
 }
 
 function parseStringArrayJson(value: string | null): string[] {
@@ -5198,47 +6286,6 @@ function parseStringArrayJson(value: string | null): string[] {
   }
 }
 
-function evaluateFederationRuntimePolicy(
-  policy: SAMLFederationRuntimeResolutionPolicy,
-  categories: string[],
-  registrationAuthority: string | null
-): { allowed: boolean; attributePresetId?: SAMLAttributePresetId } {
-  if (
-    policy.registrationAuthorities?.length &&
-    (!registrationAuthority || !policy.registrationAuthorities.includes(registrationAuthority))
-  ) {
-    return { allowed: false };
-  }
-  const categoryPolicy = policy.entityCategoryPolicy;
-  if (!categoryPolicy) {
-    return {
-      allowed: true,
-      ...(policy.defaultAttributePresetId
-        ? { attributePresetId: policy.defaultAttributePresetId }
-        : {}),
-    };
-  }
-  const matching = categoryPolicy.rules.filter((rule) => categories.includes(rule.entityCategory));
-  if (matching.some((rule) => rule.decision === 'deny')) return { allowed: false };
-  const allow = matching.filter((rule) => rule.decision === 'allow');
-  const effectivePresets = new Set(
-    allow
-      .map((rule) => rule.attributePresetId ?? policy.defaultAttributePresetId)
-      .filter((preset): preset is SAMLAttributePresetId => Boolean(preset))
-  );
-  if (effectivePresets.size > 1) return { allowed: false };
-  const allowed = allow.length > 0 || categoryPolicy.defaultDecision === 'allow';
-  const attributePresetId = effectivePresets.values().next().value;
-  return {
-    allowed,
-    ...(attributePresetId
-      ? { attributePresetId }
-      : policy.defaultAttributePresetId
-        ? { attributePresetId: policy.defaultAttributePresetId }
-        : {}),
-  };
-}
-
 function isFederationRuntimeRowExpired(row: FederationRuntimeEntityRow): boolean {
   if (!row.valid_until) return false;
   const expiresAt = Date.parse(row.valid_until);
@@ -5248,14 +6295,22 @@ function isFederationRuntimeRowExpired(row: FederationRuntimeEntityRow): boolean
 async function buildFederationRuntimeConfig(
   candidate: FederationRuntimeCandidate,
   entityId: string,
-  role: 'saml_idp' | 'saml_sp'
+  role: 'saml_idp' | 'saml_sp',
+  options: { allowExpiredCertificates?: boolean } = {}
 ): Promise<SAMLIdPConfig | SAMLSPConfig | null> {
   const now = Date.now();
   const analysis = analyzeSAMLMetadata(candidate.row.metadata_xml);
   if (analysis.criticalFields.entityId !== entityId) return null;
   let config = buildConfigFromMetadata(role, candidate.row.metadata_xml);
+  // An SP's own name: what the consent screen calls it instead of its entityID (a stored SP has a
+  // name of its own; a federation's entity has only this). An IdP's record name is not here.
+  const displayName =
+    role === 'saml_sp'
+      ? entityDisplayNameFromMetadata(candidate.row.metadata_xml, role)
+      : undefined;
   config = {
     ...config,
+    ...(displayName ? { displayName } : {}),
     metadataXml: candidate.row.metadata_xml,
     ...(candidate.row.source_url ? { metadataUrl: candidate.row.source_url } : {}),
     metadataHash: analysis.hash,
@@ -5283,16 +6338,26 @@ async function buildFederationRuntimeConfig(
   if (role === 'saml_idp') {
     config = {
       ...(config as SAMLIdPConfig),
-      identityMapping: {
-        fieldMappingSetId: candidate.policy.idpFieldMappingSetId!,
-      },
+      ...(candidate.policy.idpFieldMappingSetId
+        ? { identityMapping: { fieldMappingSetId: candidate.policy.idpFieldMappingSetId } }
+        : {}),
     };
   } else {
+    const requiredAttributes = candidate.policy.spRequiredAttributes;
     let spConfig: SAMLSPConfig = {
       ...(config as SAMLSPConfig),
-      identityMapping: {
-        fieldMappingSetId: candidate.policy.spFieldMappingSetId!,
-      },
+      ...(candidate.policy.spFieldMappingSetId
+        ? {
+            identityMapping: {
+              fieldMappingSetId: candidate.policy.spFieldMappingSetId,
+              // Sign-in time only: a stored provider drops it (writableSAMLProviderConfig,
+              // normalizeSAMLSPConfigFields).
+              ...(requiredAttributes?.length
+                ? { federationRequiredAttributes: requiredAttributes }
+                : {}),
+            },
+          }
+        : {}),
     };
     if (candidate.attributePresetId) {
       spConfig = applySAMLAttributePresetToSPConfig(spConfig, candidate.attributePresetId);
@@ -5300,7 +6365,10 @@ async function buildFederationRuntimeConfig(
     config = spConfig;
   }
   const validated = await withProviderCertificateValidation(config);
-  return validated.certificateValidation?.allExpired ? null : validated;
+  if (validated.certificateValidation?.allExpired && !options.allowExpiredCertificates) {
+    return null;
+  }
+  return validated;
 }
 
 /**

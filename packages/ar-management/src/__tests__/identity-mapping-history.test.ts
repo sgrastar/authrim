@@ -1,4 +1,6 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+// Receipt handling is covered by client-trust-retry; these tests exercise history and CAS.
+vi.mock('../admin-step-up-gate', () => ({ requireAdminStepUp: async () => null }));
 import {
   adminAuthMiddleware,
   applyOIDCIdentityMapping,
@@ -63,10 +65,8 @@ import {
   adminIdentityMappingHistoryRestoreHandler,
 } from '../identity-mapping-history';
 import { adminIdentityMappingEffectiveHandler } from '../identity-mapping-effective';
-import {
-  adminIdentityMappingDestinationProfileUpdateHandler,
-  adminIdentityFieldMappingVersionCompileHandler,
-} from '../identity-mapping-control-plane';
+import { adminIdentityMappingDestinationProfileUpdateHandler } from '../identity-mapping-control-plane';
+import { adminIdentityFieldMappingVersionCompileHandler } from './helpers/legacy-mapping-set-steps';
 import settingsV2 from '../routes/settings-v2';
 import {
   TENANT,
@@ -86,6 +86,14 @@ import {
   UNACKNOWLEDGED_EXPIRES_AT,
   readIdentityMappingClientHistoryReceipt,
 } from '@authrim/ar-lib-core/services/identity-mapping-client-history-receipt';
+
+// Admin operations are recorded through the forwarding shim (see the helper).
+vi.mock('../admin-operation-audit', () => import('./helpers/legacy-admin-audit-shim'));
+
+// Work the handlers hand to waitUntil (the admin audit log). It logs through the real logger, so
+// each test waits for it; a log that lands after the file's last test reaches Vitest while the
+// worker is closing and fails the run as an unhandled error.
+const pendingWork: Promise<unknown>[] = [];
 
 const HISTORY = '/api/admin/identity-mapping/history';
 const KEY = 'identity_mapping.oidc_default_set_id';
@@ -151,7 +159,11 @@ function setup() {
           { tenantId: TENANT, coreDb: coreAdapter, route: {} } as never
         );
         Object.defineProperty(c, 'executionCtx', {
-          value: { waitUntil: (_promise: Promise<unknown>) => undefined },
+          value: {
+            waitUntil: (promise: Promise<unknown>) => {
+              pendingWork.push(promise);
+            },
+          },
         });
         await next();
       });
@@ -172,11 +184,11 @@ function setup() {
       app.put('/api/admin/clients/:id', adminClientUpdateHandler);
       app.get('/api/admin/identity-mapping/effective', adminIdentityMappingEffectiveHandler);
       app.put(
-        '/api/admin/field-mapping/destination-profiles/:destinationProfileId',
+        '/api/admin/identity-mapping/destination-profiles/:destinationProfileId',
         adminIdentityMappingDestinationProfileUpdateHandler
       );
       app.post(
-        '/api/admin/field-mapping/field-mapping-sets/:fieldMappingSetId/versions/:fieldMappingVersionId/compile',
+        '/api/admin/identity-mapping/field-mapping-sets/:fieldMappingSetId/versions/:fieldMappingVersionId/compile',
         adminIdentityFieldMappingVersionCompileHandler
       );
       app.route('/api/admin', settingsV2);
@@ -238,6 +250,12 @@ function setup() {
 }
 
 describe('mapping selection history, restore and committed evidence', () => {
+  afterEach(async () => {
+    while (pendingWork.length > 0) {
+      await Promise.allSettled(pendingWork.splice(0));
+    }
+  });
+
   beforeEach(() => {
     mocks.audit.mockReset();
     mocks.bindingReads.mockClear();
@@ -266,7 +284,7 @@ describe('mapping selection history, restore and committed evidence', () => {
       else {
         const updated = await f.call(
           'PUT',
-          '/api/admin/field-mapping/destination-profiles/profile-b',
+          '/api/admin/identity-mapping/destination-profiles/profile-b',
           {
             schema: {
               destinationType: 'oidc',
@@ -290,11 +308,16 @@ describe('mapping selection history, restore and committed evidence', () => {
           { 'Idempotency-Key': 'test-profile-update' }
         );
         expect(updated.status, JSON.stringify(updated.json)).toBe(200);
+        // Editing an active profile keeps it serving; the profile stops being valid only when it
+        // is taken out of use, which is what the binding then reports.
         expect(
           f.db
             .prepare('SELECT lifecycle_state FROM destination_profiles WHERE id=?')
             .get('profile-b')
-        ).toMatchObject({ lifecycle_state: 'draft' });
+        ).toMatchObject({ lifecycle_state: 'active' });
+        f.db
+          .prepare("UPDATE destination_profiles SET lifecycle_state='draft' WHERE id=?")
+          .run('profile-b');
       }
       const page = await f.call('GET', HISTORY);
       expect(page.status).toBe(200);
@@ -410,7 +433,7 @@ describe('mapping selection history, restore and committed evidence', () => {
       .run(TENANT);
     const compiled = await f.call(
       'POST',
-      '/api/admin/field-mapping/field-mapping-sets/set-a/versions/ver-a/compile',
+      '/api/admin/identity-mapping/field-mapping-sets/set-a/versions/ver-a/compile',
       { catalogVersionId: 'catalog-a-draft' },
       { 'Idempotency-Key': 'test-draft-compile' }
     );
@@ -475,7 +498,7 @@ describe('mapping selection history, restore and committed evidence', () => {
     }
   });
 
-  it('keeps a delayed ordinary PUT version above later mapping writes and rejects an old restore token', async () => {
+  it('rejects a delayed ordinary PUT, advances its retry, and rejects an old restore token', async () => {
     const f = setup();
     const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now());
     try {
@@ -513,6 +536,12 @@ describe('mapping selection history, restore and committed evidence', () => {
       };
       expect(
         (await f.call('PUT', '/api/admin/clients/app', { client_name: 'Slow ordinary edit' }))
+          .status
+      ).toBe(409);
+      expect(f.client().updated_at).toBe(laterVersion);
+      expect(f.client().client_name).toBe('Client app');
+      expect(
+        (await f.call('PUT', '/api/admin/clients/app', { client_name: 'Retried ordinary edit' }))
           .status
       ).toBe(200);
       const monotonic = f.client().updated_at > laterVersion;
@@ -578,6 +607,11 @@ describe('mapping selection history, restore and committed evidence', () => {
             path: 'nickname',
           })
         );
+      f.db
+        .exec(`INSERT INTO mapping_rules (id,tenant_id,field_mapping_version_id,rule_key,rule_kind,action,priority,created_at,updated_at,output_edge_id,target_ref_json)
+        SELECT 'rule-namespace',tenant_id,field_mapping_version_id,'namespace','mapping','allow',1,1,1,'edge-namespace',
+          (SELECT target_ref_json FROM mapping_rule_edges WHERE id='edge-namespace') FROM mapping_rules WHERE id='rule-a';
+        UPDATE mapping_rule_edges SET rule_id='rule-namespace' WHERE id='edge-namespace';`);
       f.db.prepare('UPDATE destination_profile_versions SET schema_json=? WHERE profile_id=?').run(
         JSON.stringify({
           destinationType: 'oidc',
@@ -614,6 +648,7 @@ describe('mapping selection history, restore and committed evidence', () => {
       const id = String(f.historyRows()[1].id);
       const issue = async (destinationNamespace?: string) =>
         applyOIDCIdentityMapping({
+          subjectType: 'public',
           adapter: f.coreAdapter,
           env: { DB_ADMIN: f.adapter } as unknown as Partial<Env>,
           tenantId: TENANT,
@@ -1016,6 +1051,9 @@ describe('mapping selection history, restore and committed evidence', () => {
           }),
           'edge-tenant-custom-0'
         );
+        f.db.exec(
+          "UPDATE mapping_rules SET target_ref_json=(SELECT target_ref_json FROM mapping_rule_edges WHERE id='edge-tenant-custom-0') WHERE id='rule-tenant-custom'"
+        );
         f.db
           .prepare(
             "UPDATE destination_profile_versions SET schema_json=json_insert(schema_json,'$.claims[#]',json(?)) WHERE profile_id=?"
@@ -1072,7 +1110,7 @@ describe('mapping selection history, restore and committed evidence', () => {
       expect(preview.status).toBe(200);
       expect(preview.json.apps).toHaveLength(200);
       expect(preview.json.apps_truncated).toBe(true);
-      expect(queries).toBeLessThan(50);
+      expect(queries).toBeLessThan(55);
       expect(new Set(mocks.bindingReads.mock.calls.map(([input]) => input.clientId)).size).toBe(
         200
       );

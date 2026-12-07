@@ -8,8 +8,13 @@
  * union members, `.strict()`, `.nullable().optional()`, `z.record`, `.superRefine`, `.refine`).
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+// These tests are about other behaviour: the step-up gate (tested on its own) lets the request through.
+vi.mock('../../admin-step-up-gate', () => ({
+  requireAdminStepUp: vi.fn(async () => null),
+  refuseAdminFreshAuth: vi.fn(),
+}));
 import { Hono } from 'hono';
-import type { D1Database } from '@cloudflare/workers-types';
 import type { Env } from '@authrim/ar-lib-core';
 import {
   DEFAULT_AUDIT_PROFILE_ID,
@@ -17,6 +22,7 @@ import {
   TENANT_RUNTIME_REGISTRY_EMERGENCY_PURGE_CONFIRMATION,
 } from '@authrim/ar-lib-core';
 import { createSettingsCanonicalD1 } from '../helpers/settings-canonical-d1';
+import { openCoreStore } from '../helpers/core-schema-sqlite';
 
 vi.mock('../../admin-shared', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../admin-shared')>();
@@ -75,7 +81,8 @@ function createApp() {
 
 function createEnv(): Env {
   return {
-    DB: {} as D1Database,
+    // Profile writes go to the core database (conditionally), so it is a real one.
+    DB: openCoreStore().adapter,
     DB_ADMIN: createSettingsCanonicalD1(),
     AUTHRIM_CONFIG: createMockKV(),
     SETTINGS: createMockKV(),
@@ -324,7 +331,8 @@ describe('zod pins: runtime profile audit body (PUT /runtime-profiles/audit/:id)
     expect(await accepted({ type: 'http', url: '', urlRef: 'U' })).toBe(400);
     expect(await accepted({ type: 'http', urlRef: '' })).toBe(400);
     expect(await accepted({ type: 'http', headers: {}, urlRef: 'U' })).toBe(201);
-  });
+    // Nine sequential requests; the 5 s default is too tight on a loaded CI runner.
+  }, 30_000);
 
   it('operational constraints (non-zod) run after zod: pins current ordering', async () => {
     const result = await putAudit({ label: 'None', primary: null });
@@ -396,7 +404,9 @@ describe('zod pins: runtime profile residency body (PUT /runtime-profiles/reside
     expect(await putResidency(body)).toEqual(REJECTED);
   });
 
-  it('accepts empty allowedRegions array and every enum member', async () => {
+  // Twelve sequential PUTs through the real handler: on a loaded CI runner they exceed the
+  // 5 s default, so this one case gets more time (it times out, it does not fail).
+  it('accepts empty allowedRegions array and every enum member', { timeout: 30_000 }, async () => {
     expect((await putResidency({ ...valid, allowedRegions: [] })).status).toBe(201);
     for (const locationHint of ['auto', 'wnam', 'enam', 'weur', 'eeur', 'apac', 'oc']) {
       expect((await putResidency({ ...valid, locationHint })).status).toBe(201);

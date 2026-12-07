@@ -38,12 +38,18 @@ import {
   samlDestinationPolicyCoversProfile,
   findRenamedOutputAttributes,
   sliceOutputGraph,
+  PLATFORM_MAPPING_TENANT_ID,
+  type DestinationFieldReleasePolicies,
+  type DestinationProfileConsentDescriptor,
   type DestinationProfileConsentField,
 } from '@authrim/ar-lib-core';
 import {
   SAMLIdentityMappingRuntimeError,
   type SAMLIdentityMappingReleaseConfig,
 } from './attributes';
+
+import { loadSAMLNameIdProfile } from './nameid-profile';
+import { resolveSAMLMappingSetOwner } from '../mapping-set-owner';
 
 const DEFAULT_DESTINATION_NAMESPACE = 'saml.attribute';
 
@@ -136,8 +142,11 @@ export function assertSAMLImportedSPRelease(
     !Array.isArray(profile.fields) ||
     profile.fields.some((field) => !field.key || !CLASSIFICATIONS.has(field.classification)) ||
     new Set(profile.fields.map((field) => field.key)).size !== profile.fields.length ||
-    binding.transforms.some(
-      (transform) => record(transform)?.operation === 'saml_edu_person_targeted_id'
+    // An imported release has no tenant salt or identifier tables to make identifiers from: no
+    // persistent_identifier step in any graph the binding holds (its own, the NameID's, or any
+    // other separately stored one).
+    bindingGraphs(binding).some((graph) =>
+      graph.some((transform) => record(transform)?.operation === 'persistent_identifier')
     ) ||
     (context.sourceSelector?.fieldMappingSetId !== undefined &&
       context.sourceSelector.fieldMappingSetId !== sourceRef.fieldMappingSetId) ||
@@ -197,7 +206,8 @@ export function destinationCatalogEntries(input: {
   for (const key of new Set(input.policyKeys)) {
     const field = fieldsByKey.get(key);
     const alias = `${input.namespace}:${key}`;
-    const id = `dest.saml.${key}`;
+    const id =
+      input.namespace === SAML_NAMEID_NAMESPACE ? `dest.saml.nameid.${key}` : `dest.saml.${key}`;
     if (!field || known.has(alias) || knownIds.has(id)) continue;
     added.push({
       id,
@@ -215,6 +225,42 @@ export function destinationCatalogEntries(input: {
 }
 
 export { findRenamedAttributeDescriptors };
+
+/** Every list of transform steps the binding holds: its own and those of nested graphs. */
+function bindingGraphs(binding: unknown): unknown[][] {
+  const root = record(binding);
+  if (!root) return [];
+  const graphs: unknown[][] = [];
+  if (Array.isArray(root.transforms)) graphs.push(root.transforms);
+  for (const value of Object.values(root)) {
+    const nested = record(value);
+    if (nested && Array.isArray(nested.transforms)) graphs.push(nested.transforms);
+  }
+  return graphs;
+}
+
+/**
+ * The release policy of an SP the federation resolves at sign-in (`aggregateImport.runtimeResolved`).
+ * Such an SP names only its mapping set (buildFederationRuntimeConfig): nobody set a policy for
+ * it, and with none the runtime adds no destination entry, so every mapped attribute would be
+ * dropped. Its policy is its Destination Profile's own: each field required or optional as the
+ * profile says, the default the console gives an SP it binds itself. The federation may also name
+ * attributes it requires of every SP (`requiredNames`, from its spRelease): those are required
+ * even when the profile reads them optional; names the profile lacks are ignored. A stored
+ * provider, even one made from the federation, keeps the policy the Admin API checked for it.
+ */
+export function federationReleasePolicy(
+  fields: readonly Pick<DestinationProfileConsentField, 'key' | 'required'>[],
+  requiredNames?: readonly string[]
+): DestinationFieldReleasePolicies {
+  const federationRequired = new Set(requiredNames ?? []);
+  return Object.fromEntries(
+    fields.map((field) => [
+      field.key,
+      field.required || federationRequired.has(field.key) ? 'required' : 'optional',
+    ])
+  );
+}
 
 export async function resolveSAMLRuntimeIdentityMapping(
   env: Env,
@@ -235,7 +281,7 @@ export async function resolveSAMLRuntimeIdentityMapping(
     );
   }
   if (configured?.catalog || configured?.defaultBinding || configured?.bindings?.length) {
-    return configured;
+    return withoutMappingOwner(configured);
   }
 
   const adapter = requireAdminDatabaseAdapter(env, 'saml-identity-mapping');
@@ -250,6 +296,43 @@ export async function resolveSAMLRuntimeIdentityMapping(
   return compiled.runtime;
 }
 
+/**
+ * An inline mapping (saved with the SP's config) without any owner it names: only the runtime
+ * compiler records `ownerTenantId`, from the Mapping Set's activation, and a release that reads
+ * the tenant's own fields trusts no other record of it.
+ */
+function withoutMappingOwner(
+  config: SAMLIdentityMappingReleaseConfig
+): SAMLIdentityMappingReleaseConfig {
+  const namesOwner = (binding: object) =>
+    (binding as { ownerTenantId?: string }).ownerTenantId !== undefined;
+  const nameId = config.nameId;
+  if (
+    !namesOwner(config) &&
+    !(config.defaultBinding && namesOwner(config.defaultBinding)) &&
+    !config.bindings?.some(namesOwner) &&
+    !(nameId && namesOwner(nameId))
+  ) {
+    return config;
+  }
+  const { ownerTenantId: _inline, defaultBinding, bindings, nameId: _nameId, ...rest } = config;
+  return {
+    ...rest,
+    ...(defaultBinding ? { defaultBinding: withoutBindingOwner(defaultBinding) } : {}),
+    ...(bindings ? { bindings: bindings.map(withoutBindingOwner) } : {}),
+    // The NameID graph is spread over the binding when the NameID is made (release-items).
+    ...(nameId ? { nameId: withoutBindingOwner(nameId) } : {}),
+  };
+}
+
+function withoutBindingOwner<T extends object>(binding: T): Omit<T, 'ownerTenantId'> {
+  const { ownerTenantId: _inline, ...rest } = binding as T & { ownerTenantId?: string };
+  return rest;
+}
+
+/** Where a mapping writes the persistent NameID it makes. */
+export const SAML_NAMEID_NAMESPACE = 'saml.nameid';
+
 /** Reuses the CF issuance compiler against an isolated, verified Admin snapshot. */
 async function compileSAMLRuntimeIdentityMappingFromAdapters(input: {
   adminAdapter: DatabaseAdapter;
@@ -260,8 +343,18 @@ async function compileSAMLRuntimeIdentityMappingFromAdapters(input: {
 }) {
   const { adminAdapter: adapter, tenantId, idpEntityId, spConfig } = input;
   const configured = spConfig.identityMapping as SAMLIdentityMappingReleaseConfig | undefined;
+  const ownerTenantId = configured?.fieldMappingSetId
+    ? await resolveSAMLMappingSetOwner(adapter, tenantId, configured.fieldMappingSetId)
+    : tenantId;
+  if (!ownerTenantId) {
+    throw new SAMLIdentityMappingRuntimeError([
+      { category: 'policy', code: 'policy.missing_identity_mapping_binding', severity: 'critical' },
+    ]);
+  }
   const binding = await resolveRuntimeIdentityMappingBinding(adapter, {
     tenantId,
+    ownerTenantId,
+    normalizeCatalogEntryIds: ownerTenantId === PLATFORM_MAPPING_TENANT_ID,
     protocol: 'saml',
     role: 'idp',
     fieldMappingSetId: configured?.fieldMappingSetId,
@@ -298,8 +391,18 @@ async function compileSAMLRuntimeIdentityMappingFromAdapters(input: {
   const outputGraph = sliceOutputGraph({
     edges: binding.edges,
     transforms: binding.transforms,
+    graphRules: binding.graphRules,
     validationRules: binding.validationRules,
     destinationNamespace: destinationNamespace ?? DEFAULT_DESTINATION_NAMESPACE,
+  });
+
+  // The persistent NameID, when the mapping makes it: its own cut, never released as an attribute.
+  const nameIdGraph = sliceOutputGraph({
+    edges: binding.edges,
+    transforms: binding.transforms,
+    graphRules: binding.graphRules,
+    validationRules: binding.validationRules,
+    destinationNamespace: SAML_NAMEID_NAMESPACE,
   });
 
   const renamed = findRenamedAttributeDescriptors(
@@ -319,7 +422,24 @@ async function compileSAMLRuntimeIdentityMappingFromAdapters(input: {
     ]);
   }
 
-  const policyKeys = Object.keys(configured?.destinationFieldPolicies ?? {});
+  const destinationProfileId = binding.destinationProfileId;
+  let descriptor: DestinationProfileConsentDescriptor | null | undefined;
+  const loadDescriptor = async () =>
+    (descriptor ??= await loadDestinationProfileConsentDescriptor(
+      adapter,
+      ownerTenantId,
+      destinationProfileId
+    ));
+  let fieldPolicies = configured?.destinationFieldPolicies;
+  if (!fieldPolicies && spConfig.aggregateImport?.runtimeResolved) {
+    const profile = await loadDescriptor();
+    if (profile)
+      fieldPolicies = federationReleasePolicy(
+        profile.fields,
+        configured?.federationRequiredAttributes
+      );
+  }
+  const policyKeys = Object.keys(fieldPolicies ?? {});
   let catalog = binding.catalog;
   if (isVirtualCanonicalCatalogVersion(catalog.identity?.id ?? '')) {
     // The tenant's own fields: where the control plane compiled the snapshot's catalog from.
@@ -333,11 +453,28 @@ async function compileSAMLRuntimeIdentityMappingFromAdapters(input: {
     };
   }
   if (policyKeys.length > 0) {
-    const descriptor = await loadDestinationProfileConsentDescriptor(
-      adapter,
-      tenantId,
-      binding.destinationProfileId
-    );
+    await loadDescriptor();
+    const nameIdFields = nameIdGraph.graphRules?.map((rule) => rule.targetRef.path) ?? [];
+    const nameIdProfile =
+      nameIdFields.length > 0
+        ? await loadSAMLNameIdProfile(adapter, ownerTenantId, binding.destinationProfileId)
+        : null;
+    const nameIdEntries = descriptor
+      ? destinationCatalogEntries({
+          namespace: SAML_NAMEID_NAMESPACE,
+          policyKeys: nameIdFields,
+          profileFields: nameIdProfile
+            ? nameIdFields.map((key) => ({
+                key,
+                classification: nameIdProfile.classification,
+                valueMultiplicity: 'single',
+              }))
+            : descriptor.fields,
+          existing: catalog.entries,
+        })
+      : [];
+    if (nameIdEntries.length > 0)
+      catalog = { ...catalog, entries: [...catalog.entries, ...nameIdEntries] };
     const added = descriptor
       ? destinationCatalogEntries({
           namespace: destinationNamespace ?? DEFAULT_DESTINATION_NAMESPACE,
@@ -354,21 +491,33 @@ async function compileSAMLRuntimeIdentityMappingFromAdapters(input: {
   const runtime: SAMLIdentityMappingReleaseConfig = {
     id: binding.id,
     role: 'idp',
-    tenantId: binding.tenantId,
+    tenantId,
+    ownerTenantId,
     localEntityId: idpEntityId,
     partnerEntityId: spConfig.entityId,
     catalog,
+    graphRules: outputGraph.graphRules,
     edges: outputGraph.edges,
     transforms: outputGraph.transforms,
     validationRules: outputGraph.validationRules,
     fieldMappingSet: binding.fieldMappingSet,
     destinationNamespace,
     attributeDescriptors: configured?.attributeDescriptors,
-    destinationFieldPolicies: configured?.destinationFieldPolicies,
+    destinationFieldPolicies: fieldPolicies,
     fieldMappingSetId: binding.fieldMappingSetId,
     fieldMappingVersionId: binding.fieldMappingVersionId,
     sourceProfileId: configured?.sourceProfileId ?? binding.sourceProfileId,
     destinationProfileId: binding.destinationProfileId ?? configured?.destinationProfileId,
+    ...(nameIdGraph.transforms.length > 0 || nameIdGraph.edges.length > 0
+      ? {
+          nameId: {
+            graphRules: nameIdGraph.graphRules,
+            edges: nameIdGraph.edges,
+            transforms: nameIdGraph.transforms,
+            validationRules: nameIdGraph.validationRules,
+          },
+        }
+      : {}),
   };
   return { runtime, sourceBinding: binding };
 }
@@ -397,7 +546,7 @@ export async function compileSAMLImportedSPRelease(input: {
   if (!profileId) throw new Error('saml_idp_runtime_imported_release_invalid');
   const destinationProfile = await loadDestinationProfileConsentDescriptor(
     input.adminAdapter,
-    tenantId,
+    compiled.sourceBinding.tenantId,
     profileId
   );
   if (!destinationProfile) throw new Error('saml_idp_runtime_imported_release_invalid');

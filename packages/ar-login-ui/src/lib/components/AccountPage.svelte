@@ -17,49 +17,53 @@
 		type AccountPageScreen,
 		type AccountPageScreenField,
 		type AccountTotpCredential
-	} from '$lib/api/account';
-	import AccountLauncherSection from '$lib/components/account/AccountLauncherSection.svelte';
+	} from '#lib/api/account.js';
+	import AccountLauncherSection from '#lib/components/account/AccountLauncherSection.svelte';
 	import AccountReauthDialog, {
 		type AccountReauthMethod
-	} from '$lib/components/account/AccountReauthDialog.svelte';
+	} from '#lib/components/account/AccountReauthDialog.svelte';
 	import AccountScreenBlock, {
 		isAccountScreenStaticBlock
-	} from '$lib/components/account/AccountScreenBlock.svelte';
-	import AccountScreenPlacement from '$lib/components/account/AccountScreenPlacement.svelte';
-	import AccountShell from '$lib/components/account/AccountShell.svelte';
-	import AccountUpgradeSection from '$lib/components/account/AccountUpgradeSection.svelte';
-	import AccountActivityWidget from '$lib/components/account/widgets/AccountActivityWidget.svelte';
-	import AccountConsentWidget from '$lib/components/account/widgets/AccountConsentWidget.svelte';
-	import AccountDevicesWidget from '$lib/components/account/widgets/AccountDevicesWidget.svelte';
-	import AccountPasskeysWidget from '$lib/components/account/widgets/AccountPasskeysWidget.svelte';
-	import AccountProfileWidget from '$lib/components/account/widgets/AccountProfileWidget.svelte';
-	import AccountSessionsWidget from '$lib/components/account/widgets/AccountSessionsWidget.svelte';
-	import AccountSocialAccountsWidget from '$lib/components/account/widgets/AccountSocialAccountsWidget.svelte';
-	import AccountTotpWidget from '$lib/components/account/widgets/AccountTotpWidget.svelte';
-	import AccountWidgetPanel from '$lib/components/account/widgets/AccountWidgetPanel.svelte';
+	} from '#lib/components/account/AccountScreenBlock.svelte';
+	import AccountScreenPlacement from '#lib/components/account/AccountScreenPlacement.svelte';
+	import AccountShell from '#lib/components/account/AccountShell.svelte';
+	import AccountUpgradeSection from '#lib/components/account/AccountUpgradeSection.svelte';
+	import AccountActivityWidget from '#lib/components/account/widgets/AccountActivityWidget.svelte';
+	import AccountConsentWidget from '#lib/components/account/widgets/AccountConsentWidget.svelte';
+	import AccountDevicesWidget from '#lib/components/account/widgets/AccountDevicesWidget.svelte';
+	import AccountPasskeysWidget from '#lib/components/account/widgets/AccountPasskeysWidget.svelte';
+	import AccountProfileWidget from '#lib/components/account/widgets/AccountProfileWidget.svelte';
+	import AccountSessionsWidget from '#lib/components/account/widgets/AccountSessionsWidget.svelte';
+	import AccountSocialAccountsWidget from '#lib/components/account/widgets/AccountSocialAccountsWidget.svelte';
+	import AccountTotpWidget from '#lib/components/account/widgets/AccountTotpWidget.svelte';
+	import AccountWidgetPanel from '#lib/components/account/widgets/AccountWidgetPanel.svelte';
 	import {
 		fetchAuthenticationMethods,
 		type AuthenticationMethods,
 		type AuthenticationMethodsResponse
-	} from '$lib/api/authentication-methods';
-	import { logoutWithGuestWarning } from '$lib/account/guest-logout';
-	import { isPlacementVisibleForRegistrationState } from '$lib/account/account-page-visibility';
-	import { safeAccountScreenHref } from '$lib/account/account-screen-href';
-	import { auth } from '$lib/stores/auth';
+	} from '#lib/api/authentication-methods.js';
+	import { logoutWithGuestWarning } from '#lib/account/guest-logout.js';
+	import { isPlacementVisibleForRegistrationState } from '#lib/account/account-page-visibility.js';
+	import { safeAccountScreenHref } from '#lib/account/account-screen-href.js';
+	import { auth } from '#lib/stores/auth.js';
 	import {
 		signalAllAcceptedCredentials,
 		signalCurrentUserDetails,
 		signalUnknownCredential,
 		shouldSignalUnknownCredentialAfterRegistrationFailure
-	} from '$lib/webauthn/signal';
-	import { classifyPasskeyRegistrationError } from '$lib/webauthn/passkey-registration-error';
-	import { buildTotpDeleteProof } from '$lib/account/totp-proof';
-	import { getAuthConfig } from '$lib/auth';
-	import type { APIError } from '$lib/api/client';
-	import { appendApiSupportReference, messageForCaughtError } from '$lib/errors/display-error';
+	} from '#lib/webauthn/signal.js';
+	import {
+		rememberPasskeyUserOfAssertion,
+		rememberPasskeyUserOfRegistration
+	} from '#lib/webauthn/deleted-tenant.js';
+	import { classifyPasskeyRegistrationError } from '#lib/webauthn/passkey-registration-error.js';
+	import { buildTotpDeleteProof } from '#lib/account/totp-proof.js';
+	import { getAuthConfig } from '#lib/auth.js';
+	import type { APIError } from '#lib/api/client.js';
+	import { appendApiSupportReference, messageForCaughtError } from '#lib/errors/display-error.js';
 	import { LL, getLocale } from '$i18n/i18n-svelte';
 	import type { Locales } from '$i18n/i18n-types';
-	import { useLoginUIStores } from '$lib/stores/login-ui-context';
+	import { useLoginUIStores } from '#lib/stores/login-ui-context.js';
 
 	let {
 		initialCapabilities = null,
@@ -69,7 +73,7 @@
 			multipleSessions: null
 		},
 		initialAuthenticationMethods = null
-	} = $props<{
+	}: {
 		initialCapabilities?: AccountCapabilities | null;
 		initialCapabilitiesResolved?: boolean;
 		initialPlacementConditions?: {
@@ -77,7 +81,7 @@
 			multipleSessions: boolean | null;
 		};
 		initialAuthenticationMethods?: AuthenticationMethodsResponse | null;
-	}>();
+	} = $props();
 	const embeddedCapabilities = untrack(() => initialCapabilities);
 	const embeddedCapabilitiesResolved = untrack(() => initialCapabilitiesResolved);
 	const embeddedAuthenticationMethods = untrack(() => initialAuthenticationMethods);
@@ -111,12 +115,28 @@
 	} | null>(null);
 	let operations = $state<AccountOperation[]>([]);
 	let operationsCursor = $state<string | undefined>();
-	let operationsError = $state('');
+	/**
+	 * A load error as kept: the API error (its sentence is made where it is shown, in the locale of
+	 * that moment, so switching the language translates it) or a sentence already made.
+	 */
+	type ErrorMessage = string | { api: APIError; fallback: 'load' | 'action' };
+	function messageText(message: ErrorMessage | undefined): string {
+		if (!message) return '';
+		if (typeof message === 'string') return message;
+		return localizeApiError(
+			message.api,
+			message.fallback === 'load' ? $LL.account_loadFailed() : $LL.account_actionFailed()
+		);
+	}
+	const loadError = (api: APIError): ErrorMessage => ({ api, fallback: 'load' });
+
+	let operationsErrorRaw = $state<ErrorMessage>('');
+	const operationsError = $derived(messageText(operationsErrorRaw));
 	function receiveOperations(
 		result: Awaited<ReturnType<typeof accountAPI.getOperations>>,
 		append = false
 	) {
-		operationsError = result.error ? localizeApiError(result.error, $LL.account_loadFailed()) : '';
+		operationsErrorRaw = result.error ? loadError(result.error) : '';
 		if (!result.data) return;
 		operations = append
 			? [
@@ -147,9 +167,13 @@
 		embeddedAuthenticationMethods?.methods ?? null
 	);
 	let accountCapabilities = $state<AccountCapabilities | null>(embeddedCapabilities);
-	let accountError = $state('');
+	let accountErrorRaw = $state<ErrorMessage>('');
+	const accountError = $derived(messageText(accountErrorRaw));
 	let profileError = $state('');
-	let consentError = $state('');
+	let consentErrorRaw = $state<ErrorMessage>('');
+	const consentError = $derived(messageText(consentErrorRaw));
+	let consentNotice = $state<{ kind: 'success' | 'error'; message: string } | null>(null);
+	let consentAction = $state('');
 	let profileSaved = $state(false);
 	let profileSaving = $state(false);
 	let emailChangeStage = $state<'idle' | 'challenge' | 'processing' | 'completed'>('idle');
@@ -159,7 +183,7 @@
 	let emailChangeIdempotencyKey = $state('');
 	let emailChangePollGeneration = 0;
 	let consentLoadGeneration = 0;
-	let securityErrors = $state<Partial<Record<SecurityArea, string>>>({});
+	let securityErrors = $state<Partial<Record<SecurityArea, ErrorMessage>>>({});
 	let reauthNeeded = $state(false);
 	let securityRefreshingAreas = $state<SecurityArea[]>([]);
 	const securityRefreshCounts = new SvelteMap<SecurityArea, number>();
@@ -260,7 +284,7 @@
 		}
 	}
 
-	function setSecurityError(area: SecurityArea, message: string) {
+	function setSecurityError(area: SecurityArea, message: ErrorMessage) {
 		if (message) {
 			securityErrors = { ...securityErrors, [area]: message };
 			return;
@@ -275,7 +299,7 @@
 	}
 
 	function securityErrorFor(areas: SecurityArea[]): string {
-		return areas.map((area) => securityErrors[area]).find(Boolean) ?? '';
+		return messageText(areas.map((area) => securityErrors[area]).find(Boolean));
 	}
 
 	function localizedPasskeyRegistrationError(error: unknown): string {
@@ -583,9 +607,9 @@
 	}
 
 	async function loadAccountPage(): Promise<'ok' | 'unauthorized' | 'error'> {
-		accountError = '';
+		accountErrorRaw = '';
 		securityErrors = {};
-		consentError = '';
+		consentErrorRaw = '';
 		reauthNeeded = false;
 		profileLoading = true;
 		devicesLoading = true;
@@ -658,7 +682,7 @@
 			.then((result) => {
 				if (initialConsentGeneration !== consentLoadGeneration) return;
 				consents = result.data?.consents ?? [];
-				consentError = result.error ? localizeApiError(result.error, $LL.account_loadFailed()) : '';
+				consentErrorRaw = result.error ? loadError(result.error) : '';
 			})
 			.finally(() => {
 				if (initialConsentGeneration === consentLoadGeneration) {
@@ -686,7 +710,7 @@
 				return 'unauthorized';
 			}
 			profileLoading = false;
-			accountError = localizeApiError(profileResult.error, $LL.account_loadFailed());
+			accountErrorRaw = loadError(profileResult.error);
 			return 'error';
 		}
 		profileLoading = false;
@@ -702,7 +726,7 @@
 	}
 
 	function recordSecurityLoadError(area: SecurityArea, error: APIError | null | undefined) {
-		setSecurityError(area, error ? localizeApiError(error, $LL.account_loadFailed()) : '');
+		setSecurityError(area, error ? loadError(error) : '');
 	}
 
 	async function refreshLocalizedAccountData(locale: string) {
@@ -712,11 +736,50 @@
 		if (generation !== consentLoadGeneration) return;
 		if (result.data) {
 			consents = result.data.consents;
-			consentError = '';
+			consentErrorRaw = '';
 		} else if (result.error) {
-			consentError = localizeApiError(result.error, $LL.account_loadFailed());
+			consentErrorRaw = loadError(result.error);
 		}
 		consentsLoading = false;
+	}
+
+	/** Withdraws one consent (after the widget's confirmation) and refreshes the list. */
+	async function withdrawConsent(consent: AccountConsent) {
+		if (consentAction) return;
+		consentAction = `consent:${consent.id}`;
+		consentNotice = null;
+		try {
+			const result =
+				consent.kind === 'oauth_client'
+					? await accountAPI.withdrawOAuthClientConsent(consent.clientId)
+					: consent.kind === 'saml_sp'
+						? await accountAPI.withdrawSamlSpConsent(consent.spEntityId)
+						: await accountAPI.withdrawStatementConsent(consent.statementId);
+			// Already gone (another tab or the service): the list is refreshed all the same.
+			const gone = result.error?.error === 'not_found';
+			if (result.error && !gone) {
+				consentNotice = {
+					kind: 'error',
+					message: localizeApiError(result.error, $LL.account_consentWithdrawFailed())
+				};
+				return;
+			}
+			consentNotice = gone
+				? { kind: 'error', message: $LL.account_consentWithdrawGone() }
+				: { kind: 'success', message: $LL.account_consentWithdrawn() };
+			// The newest load ends any loading state, also one a language change started meanwhile.
+			const generation = ++consentLoadGeneration;
+			const refreshed = await accountAPI.getConsents(getLocale());
+			if (generation === consentLoadGeneration) {
+				if (refreshed.data) {
+					consents = refreshed.data.consents;
+					consentErrorRaw = '';
+				}
+				consentsLoading = false;
+			}
+		} finally {
+			consentAction = '';
+		}
 	}
 
 	async function refreshSecurity(areas?: SecurityArea[]) {
@@ -831,6 +894,7 @@
 				reauthError = localizeApiError(completeResult.error, $LL.account_actionFailed());
 				return;
 			}
+			rememberPasskeyUserOfAssertion(credential);
 
 			await finishReauth();
 		} catch (error) {
@@ -1087,6 +1151,7 @@
 				);
 				return;
 			}
+			rememberPasskeyUserOfRegistration(optionsResult.data!.options);
 			await signalAllAcceptedCredentials(completeResult.data?.webauthn_signal);
 			await refreshSecurity();
 		} catch (error) {
@@ -1348,7 +1413,7 @@
 	async function handleLogout(destination = '/') {
 		if (logoutLoading) return;
 		logoutLoading = true;
-		accountError = '';
+		accountErrorRaw = '';
 		try {
 			const current = await accountAPI.getProfile();
 			if (current.error || !current.data?.session) throw new Error('account_session_unavailable');
@@ -1361,7 +1426,7 @@
 			if (loggedOut) window.location.href = destination;
 			else logoutLoading = false;
 		} catch {
-			accountError = $LL.account_actionFailed();
+			accountErrorRaw = $LL.account_actionFailed();
 			logoutLoading = false;
 		}
 	}
@@ -1428,6 +1493,9 @@
 								loading={consentsLoading}
 								title={accountWidgetTitle(field)}
 								error={consentError}
+								actionLoading={consentAction}
+								notice={consentNotice}
+								onWithdraw={withdrawConsent}
 							/>
 						{:else if field.block_type === 'account_activity_widget'}
 							<AccountActivityWidget
@@ -1514,7 +1582,13 @@
 								onUnlink={unlinkSocialAccount}
 							/>
 						{:else if field.block_type === 'account_launcher_widget'}
-							<AccountLauncherSection title={accountWidgetTitle(field)} />
+							<AccountLauncherSection
+								title={accountWidgetTitle(field)}
+								launcherIds={placement.launcher_ids}
+								showTitle={placement.launcher_heading !== false}
+								showSearch={placement.launcher_search === true}
+								showFavorites={placement.launcher_favorites === true}
+							/>
 						{/if}
 					{/snippet}
 				</AccountScreenPlacement>

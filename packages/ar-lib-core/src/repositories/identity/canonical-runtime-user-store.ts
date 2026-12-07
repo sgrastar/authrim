@@ -1,3 +1,4 @@
+import type { AccountRegistrationPendingMark } from '../../services/account-registration-pending-mark';
 import type { AccountRegistrationState } from '../../services/guest-lifecycle';
 import type { DatabaseAdapter } from '../../db/adapter';
 import {
@@ -10,6 +11,7 @@ import {
   CanonicalRuntimeUserProjectionRepository,
   CanonicalSensitiveValueResolver,
   type CanonicalRuntimeUserProjection,
+  type CanonicalRuntimeUserProjectionOptions,
   type CanonicalSensitiveUserField,
 } from './canonical-runtime-user-projection';
 import {
@@ -26,6 +28,8 @@ export interface CanonicalRuntimeUserStoreOptions {
 
 export interface CanonicalRuntimeUserCreateInput {
   userId: string;
+  /** A sign-up's account made before it is proven: marked with it (only when it is created). */
+  registrationPending?: AccountRegistrationPendingMark;
   email?: string | null;
   name?: string | null;
   active?: boolean;
@@ -274,6 +278,7 @@ function toCreateInput(input: CanonicalRuntimeUserCreateInput): CanonicalRuntime
       ...(input.sensitiveValues ?? {}),
     },
     inlineProfileFields: input.inlineProfileFields,
+    registrationPending: input.registrationPending,
   };
 }
 
@@ -300,7 +305,7 @@ export class CanonicalRuntimeUserStore {
 
   async findById(
     userId: string,
-    options?: { includeInactive?: boolean }
+    options?: CanonicalRuntimeUserProjectionOptions
   ): Promise<CanonicalRuntimeUserProjection | null> {
     return this.projection.findByLegacyUserId(userId, options);
   }
@@ -503,6 +508,11 @@ export class CanonicalRuntimeUserStore {
       ...writeInput,
       tenantId: this.options.tenantId,
     });
+  }
+
+  /** Whether an existing user has a profile that `updateProfileFields` can write. */
+  async hasProfile(userId: string): Promise<boolean> {
+    return this.writer.hasProfile(userId);
   }
 
   /** Write only the given profile fields of an existing user (see the writer). */

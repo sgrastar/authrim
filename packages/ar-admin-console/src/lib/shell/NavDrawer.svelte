@@ -1,7 +1,7 @@
 <script lang="ts">
-	import { t } from '$lib/i18n/i18n.svelte';
-	import Icon from '$lib/ui/icons/Icon.svelte';
-	import IconButton from '$lib/ui/primitives/IconButton.svelte';
+	import { t } from '#lib/i18n/i18n.svelte.js';
+	import Icon from '#lib/ui/icons/Icon.svelte';
+	import IconButton from '#lib/ui/primitives/IconButton.svelte';
 	import type { DrawerSection } from './shell-model';
 
 	/**
@@ -65,7 +65,7 @@
 						{#if expanded === section.id}
 							<div class="items">
 								{#each section.rows as row (row.key)}
-									{#if row.type === 'group'}
+									{#if row.type === 'group' || row.type === 'caption'}
 										<p class="group">{row.label}</p>
 									{:else if row.type === 'item'}
 										<a
@@ -75,7 +75,7 @@
 											aria-current={row.active ? 'page' : undefined}
 											onclick={onclose}
 										>
-											<Icon name={row.icon} /><span>{row.label}</span>
+											<span>{row.label}</span>
 										</a>
 									{/if}
 								{/each}
@@ -185,7 +185,6 @@
 		padding-inline: 30px 16px;
 		color: var(--text-secondary);
 		font-size: var(--fs-body);
-		--icon-size: var(--icon-md);
 	}
 
 	.item > span {

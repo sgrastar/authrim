@@ -188,6 +188,64 @@ describe('Router Worker', () => {
 
         expect(mockEnv.OP_DISCOVERY.fetch).toHaveBeenCalledTimes(1);
       });
+
+      describe('/.well-known/passkey-endpoints', () => {
+        const loginUiProxyEnv = (tenantId: string, selfService?: Record<string, unknown>) => ({
+          ...mockEnv,
+          BASE_DOMAIN: 'example.com',
+          DEFAULT_TENANT_ID: tenantId,
+          SETTINGS: createMockKV(
+            selfService
+              ? { [`settings:tenant:${tenantId}:self-service`]: JSON.stringify(selfService) }
+              : {}
+          ),
+          ENABLE_LOGIN_UI_PATH_PROXY: 'true',
+          AR_LOGIN_UI_URL: 'https://ar-login-ui.example.workers.dev',
+        });
+
+        it('routes to OP_DISCOVERY while this host serves the account page', async () => {
+          const res = await app.fetch(
+            new Request('https://pkon.example.com/.well-known/passkey-endpoints'),
+            loginUiProxyEnv('pkon')
+          );
+
+          expect(res.status).toBe(200);
+          expect(mockEnv.OP_DISCOVERY.fetch).toHaveBeenCalledTimes(1);
+        });
+
+        it('returns 404 while the Login UI path proxy is off', async () => {
+          const res = await app.fetch(
+            new Request('https://example.com/.well-known/passkey-endpoints'),
+            mockEnv
+          );
+
+          expect(res.status).toBe(404);
+          expect(res.headers.get('Cache-Control')).toBe('no-store');
+          expect(mockEnv.OP_DISCOVERY.fetch).not.toHaveBeenCalled();
+        });
+
+        it('returns 404 while no Login UI is configured to proxy to', async () => {
+          const res = await app.fetch(
+            new Request('https://pknoui.example.com/.well-known/passkey-endpoints'),
+            { ...loginUiProxyEnv('pknoui'), AR_LOGIN_UI_URL: undefined }
+          );
+
+          expect(res.status).toBe(404);
+          expect(res.headers.get('Cache-Control')).toBe('no-store');
+          expect(mockEnv.OP_DISCOVERY.fetch).not.toHaveBeenCalled();
+        });
+
+        it('returns 404 while the tenant account page is disabled', async () => {
+          const res = await app.fetch(
+            new Request('https://pkoff.example.com/.well-known/passkey-endpoints'),
+            loginUiProxyEnv('pkoff', { 'self-service.account_page_enabled': false })
+          );
+
+          expect(res.status).toBe(404);
+          expect(res.headers.get('Cache-Control')).toBe('no-store');
+          expect(mockEnv.OP_DISCOVERY.fetch).not.toHaveBeenCalled();
+        });
+      });
     });
 
     describe('OP_VC routes', () => {
@@ -197,6 +255,45 @@ describe('Router Worker', () => {
 
         expect(mockEnv.OP_VC.fetch).toHaveBeenCalledTimes(1);
       });
+
+      it('should route /.well-known/jwt-vc-issuer to OP_VC', async () => {
+        const req = new Request('https://example.com/.well-known/jwt-vc-issuer');
+        await app.fetch(req, mockEnv);
+
+        expect(mockEnv.OP_VC.fetch).toHaveBeenCalledTimes(1);
+        expect(mockEnv.OP_DISCOVERY.fetch).not.toHaveBeenCalled();
+      });
+
+      it('should route /.well-known/oauth-authorization-server/vci to OP_VC', async () => {
+        const req = new Request('https://example.com/.well-known/oauth-authorization-server/vci');
+        await app.fetch(req, mockEnv);
+
+        expect(mockEnv.OP_VC.fetch).toHaveBeenCalledTimes(1);
+        expect(mockEnv.OP_DISCOVERY.fetch).not.toHaveBeenCalled();
+      });
+
+      it.each([
+        '/.well-known/oauth-authorization-server',
+        '/.well-known/oauth-authorization-server/oauth/admin-agent',
+      ])('should keep %s on OP_DISCOVERY', async (path) => {
+        await app.fetch(new Request(`https://example.com${path}`), mockEnv);
+
+        expect(mockEnv.OP_DISCOVERY.fetch).toHaveBeenCalledTimes(1);
+        expect(mockEnv.OP_VC.fetch).not.toHaveBeenCalled();
+      });
+
+      it.each(['/.well-known/jwt-vc-issuer', '/.well-known/oauth-authorization-server/vci'])(
+        'should return 404 for %s when OP_VC is not bound',
+        async (path) => {
+          const res = await app.fetch(new Request(`https://example.com${path}`), {
+            ...mockEnv,
+            OP_VC: undefined,
+          });
+
+          expect(res.status).toBe(404);
+          expect(mockEnv.OP_DISCOVERY.fetch).not.toHaveBeenCalled();
+        }
+      );
 
       it('should route /vci/* to OP_VC', async () => {
         const req = new Request('https://example.com/vci/credential', { method: 'POST' });
@@ -328,6 +425,15 @@ describe('Router Worker', () => {
 
       it('should route /api/v1/registration-fields to OP_AUTH', async () => {
         const req = new Request('https://example.com/api/v1/registration-fields');
+        await app.fetch(req, mockEnv);
+
+        expect(mockEnv.OP_AUTH.fetch).toHaveBeenCalledTimes(1);
+      });
+
+      it('should route the public consent statement API to OP_AUTH', async () => {
+        const req = new Request(
+          'https://example.com/api/v1/consent-statements/terms?version=20261113'
+        );
         await app.fetch(req, mockEnv);
 
         expect(mockEnv.OP_AUTH.fetch).toHaveBeenCalledTimes(1);
@@ -659,6 +765,34 @@ describe('Router Worker', () => {
     });
 
     describe('OP_MANAGEMENT routes', () => {
+      it('should route GET /api/auth/tenant-status to OP_MANAGEMENT, not OP_AUTH', async () => {
+        const req = new Request('https://acme.example.com/api/auth/tenant-status');
+        await app.fetch(req, mockEnv);
+
+        expect(mockEnv.OP_MANAGEMENT.fetch).toHaveBeenCalledTimes(1);
+        expect(mockEnv.OP_AUTH.fetch).not.toHaveBeenCalled();
+        const proxied: Request = mockEnv.OP_MANAGEMENT.fetch.mock.calls[0][0];
+        expect(new URL(proxied.url).pathname).toBe('/api/auth/tenant-status');
+        expect(proxied.headers.get('X-Authrim-Forwarded-Host')).toBe('acme.example.com');
+      });
+
+      it('should not answer a tenant-status call relayed by the Login UI', async () => {
+        const req = new Request('https://gone.example.com/api/auth/tenant-status', {
+          headers: {
+            'X-Authrim-Ui-Proxy': 'login-ui',
+            'X-Authrim-Forwarded-Host': 'gone.example.com',
+            'X-Authrim-Original-Host': 'gone.example.com',
+          },
+        });
+        // Only the Login UI's private entrypoint keeps the relay marker; the public one strips it.
+        const res = await createLoginUiBackendEntrypoint(mockEnv).fetch(req);
+
+        expect(res.status).toBe(200);
+        expect(await res.json()).toEqual({ status: 'unavailable' });
+        expect(res.headers.get('Cache-Control')).toBe('no-store');
+        expect(mockEnv.OP_MANAGEMENT.fetch).not.toHaveBeenCalled();
+      });
+
       it('should route POST /register to OP_MANAGEMENT', async () => {
         const req = new Request('https://example.com/register', { method: 'POST' });
         await app.fetch(req, mockEnv);
@@ -1016,6 +1150,20 @@ describe('Router Worker', () => {
         expect(mockEnv.OP_MANAGEMENT.fetch).toHaveBeenCalledTimes(1);
       });
 
+      it('opens public Login UI images to other origins and keeps the rest same-origin', async () => {
+        const asset = await app.fetch(
+          new Request('https://example.com/api/assets/first/login-ui/logo/logo-123.png'),
+          mockEnv
+        );
+        expect(asset.headers.get('cross-origin-resource-policy')).toBe('cross-origin');
+
+        const other = await app.fetch(
+          new Request('https://example.com/api/avatars/u.png'),
+          mockEnv
+        );
+        expect(other.headers.get('cross-origin-resource-policy')).toBe('same-origin');
+      });
+
       it('should route /scim/v2/* to OP_MANAGEMENT', async () => {
         const req = new Request('https://example.com/scim/v2/Users');
         await app.fetch(req, mockEnv);
@@ -1344,6 +1492,35 @@ describe('Router Worker', () => {
       expect(exposeHeaders).toContain('Location');
     });
 
+    it('should expose the log coverage and read-cost headers', async () => {
+      const req = new Request('https://example.com/api/health', {
+        headers: { Origin: 'https://app.example.com' },
+      });
+      const res = await app.fetch(req, mockEnv);
+
+      const exposed = (res.headers.get('Access-Control-Expose-Headers') ?? '')
+        .split(',')
+        .map((h) => h.trim().toLowerCase());
+      for (const name of [
+        'x-authrim-log-consistency',
+        'x-authrim-log-pending-deliveries',
+        'x-authrim-log-complete',
+        'x-authrim-log-read-rounds',
+        'x-authrim-log-read-requests',
+        'x-authrim-log-read-bytes',
+        'x-authrim-log-read-files-total',
+        'x-authrim-log-read-files-read',
+        'x-authrim-log-read-files-skipped',
+        'x-authrim-log-read-files-dictionary-skipped',
+        'x-authrim-log-read-dictionary-fallbacks',
+        'x-authrim-log-read-summary-cache-hits',
+        'x-authrim-log-read-summary-lane-ms',
+        'x-authrim-log-read-dictionary-lane-ms',
+      ]) {
+        expect(exposed).toContain(name);
+      }
+    });
+
     it('should allow exact Admin UI origin with credentials for Admin API preflight', async () => {
       const envWithAdminOrigin = {
         ...mockEnv,
@@ -1446,6 +1623,10 @@ describe('Router Worker', () => {
       '/api/external/oidf/callback',
       '/auth/external/oidf/backchannel-logout',
       '/api/external/oidf/backchannel-logout',
+      '/auth/external/facebook/data-deletion',
+      '/api/external/facebook/data-deletion',
+      '/auth/external/facebook/deauthorize',
+      '/api/external/facebook/deauthorize',
     ])(
       'should allow external provider protocol POST without same-origin CSRF: %s',
       async (path) => {
@@ -1830,6 +2011,225 @@ describe('Router Worker', () => {
       expect(proxiedRequest.headers.get('X-Authrim-Shared-Login-Host')).toBeNull();
     });
 
+    it('passes the Router edge context to the Login UI edge entrypoint when bound', async () => {
+      const loginUiWorker = createMockFetcher('LOGIN_UI_WORKER');
+      const handle = vi.fn(async (_request: Request, _context: unknown) => new Response('edge'));
+      const env = {
+        ...mockEnv,
+        // A sibling origin the Router's own CSRF check allows, but not this request's origin.
+        ALLOWED_ORIGINS: 'https://first.example.com,https://rp.example.com',
+        BASE_DOMAIN: 'example.com',
+        DEFAULT_TENANT_ID: 'first',
+        ENABLE_LOGIN_UI_PROXY: 'true',
+        AR_LOGIN_UI_URL: 'https://phase9-ar-login-ui.example.workers.dev',
+        LOGIN_UI_WORKER: loginUiWorker,
+        LOGIN_UI_EDGE: { handle, ping: async () => 'ok' },
+      };
+      const post = (headers: Record<string, string>) =>
+        app.fetch(
+          new Request('https://first.example.com/login', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/x-www-form-urlencoded',
+              'CF-Connecting-IP': '203.0.113.5',
+              'x-authrim-edge-context': '{"v":1,"originVerified":true}',
+              ...headers,
+            },
+            body: 'a=1',
+          }),
+          env
+        );
+
+      const sameOrigin = await post({ Origin: 'https://first.example.com' });
+      expect(await sameOrigin.text()).toBe('edge');
+      expect(loginUiWorker.fetch).not.toHaveBeenCalled();
+      const [request, context] = handle.mock.calls[0] ?? [];
+      expect(context).toEqual({
+        originVerified: true,
+        clientIp: '203.0.113.5',
+        publicOrigin: 'https://first.example.com',
+      });
+      expect(request?.headers.get('origin')).toBe('https://phase9-ar-login-ui.example.workers.dev');
+      expect(request?.headers.get('x-authrim-edge-context')).toBeNull();
+
+      await post({ Origin: 'https://rp.example.com' });
+      expect(handle.mock.calls[1]?.[1]).toMatchObject({ originVerified: false });
+      expect(handle.mock.calls[1]?.[0].headers.get('origin')).toBe('https://rp.example.com');
+      // Without Origin, a Referer does not count (SvelteKit refuses such a form POST anyway).
+      await post({ Referer: 'https://first.example.com/login?x=1' });
+      expect(handle.mock.calls[2]?.[1]).toMatchObject({ originVerified: false });
+      // An opaque Origin never reaches the Login UI (the Router's own CSRF check refuses it).
+      const opaque = await post({ Origin: 'null', Referer: 'https://first.example.com/login' });
+      expect(opaque.status).toBe(403);
+      expect(handle).toHaveBeenCalledTimes(3);
+
+      await app.fetch(new Request('https://first.example.com/login'), env);
+      expect(handle.mock.calls[3]?.[1]).toMatchObject({ originVerified: null });
+    });
+
+    it('uses the plain Login UI binding while the deployed UI lacks the edge entrypoint', async () => {
+      const loginUiWorker = createMockFetcher('LOGIN_UI_WORKER');
+      const handle = vi.fn(async (_request: Request, _context: unknown) => new Response('edge'));
+      const ping = vi.fn(async () => {
+        throw new Error('no such entrypoint');
+      });
+      const env = {
+        ...mockEnv,
+        ALLOWED_ORIGINS: 'https://first.example.com',
+        BASE_DOMAIN: 'example.com',
+        DEFAULT_TENANT_ID: 'first',
+        ENABLE_LOGIN_UI_PROXY: 'true',
+        AR_LOGIN_UI_URL: 'https://phase9-ar-login-ui.example.workers.dev',
+        LOGIN_UI_WORKER: loginUiWorker,
+        LOGIN_UI_EDGE: { handle, ping },
+      };
+      for (let i = 0; i < 3; i++) {
+        const res = await app.fetch(new Request('https://first.example.com/login'), env);
+        expect(res.status).toBe(200);
+      }
+      expect(handle).not.toHaveBeenCalled();
+      expect(loginUiWorker.fetch).toHaveBeenCalledTimes(3);
+      // Asked once, then remembered for a while.
+      expect(ping).toHaveBeenCalledTimes(1);
+    });
+
+    it('passes a POST from the Login UI origin itself as an opaque origin', async () => {
+      const loginUiWorker = createMockFetcher('LOGIN_UI_WORKER');
+      const env = {
+        ...mockEnv,
+        // The Router's own CSRF check allows the UI origin in this configuration.
+        ALLOWED_ORIGINS: 'https://first.example.com,https://phase9-ar-login-ui.example.workers.dev',
+        BASE_DOMAIN: 'example.com',
+        DEFAULT_TENANT_ID: 'first',
+        ENABLE_LOGIN_UI_PROXY: 'true',
+        AR_LOGIN_UI_URL: 'https://phase9-ar-login-ui.example.workers.dev',
+        LOGIN_UI_WORKER: loginUiWorker,
+      };
+      await app.fetch(
+        new Request('https://first.example.com/login', {
+          method: 'POST',
+          headers: {
+            Origin: 'https://phase9-ar-login-ui.example.workers.dev',
+            'Content-Type': 'application/x-www-form-urlencoded',
+          },
+          body: 'a=1',
+        }),
+        env
+      );
+      expect(loginUiWorker.fetch.mock.calls[0][0].headers.get('origin')).toBe('null');
+    });
+
+    it('asks again after the edge entrypoint fails, sending a GET the plain way', async () => {
+      const loginUiWorker = createMockFetcher('LOGIN_UI_WORKER');
+      const handle = vi.fn(async (_request: Request, _context: unknown): Promise<Response> => {
+        throw new Error('entrypoint gone');
+      });
+      const ping = vi.fn(async () => 'ok');
+      const env = {
+        ...mockEnv,
+        ALLOWED_ORIGINS: 'https://first.example.com',
+        BASE_DOMAIN: 'example.com',
+        DEFAULT_TENANT_ID: 'first',
+        ENABLE_LOGIN_UI_PROXY: 'true',
+        AR_LOGIN_UI_URL: 'https://phase9-ar-login-ui.example.workers.dev',
+        LOGIN_UI_WORKER: loginUiWorker,
+        LOGIN_UI_EDGE: { handle, ping },
+      };
+      const res = await app.fetch(new Request('https://first.example.com/login'), env);
+      expect(res.status).toBe(200);
+      expect(loginUiWorker.fetch).toHaveBeenCalledTimes(1);
+      ping.mockImplementation(async () => {
+        throw new Error('missing');
+      });
+      await app.fetch(new Request('https://first.example.com/login'), env);
+      // The next request asked again, found it missing, and used the plain binding.
+      expect(ping).toHaveBeenCalledTimes(2);
+      expect(handle).toHaveBeenCalledTimes(1);
+      expect(loginUiWorker.fetch).toHaveBeenCalledTimes(2);
+    });
+
+    it('never sends a request other than GET or HEAD again after the edge entrypoint fails', async () => {
+      const loginUiWorker = createMockFetcher('LOGIN_UI_WORKER');
+      const env = {
+        ...mockEnv,
+        ALLOWED_ORIGINS: 'https://first.example.com',
+        BASE_DOMAIN: 'example.com',
+        DEFAULT_TENANT_ID: 'first',
+        ENABLE_LOGIN_UI_PROXY: 'true',
+        AR_LOGIN_UI_URL: 'https://phase9-ar-login-ui.example.workers.dev',
+        LOGIN_UI_WORKER: loginUiWorker,
+      };
+      for (const init of [
+        { method: 'POST' },
+        { method: 'POST', body: 'a=1' },
+        { method: 'DELETE' },
+      ]) {
+        const handle = vi.fn(async (_request: Request, _context: unknown): Promise<Response> => {
+          throw new Error('call failed');
+        });
+        const res = await app.fetch(
+          new Request('https://first.example.com/login', {
+            ...init,
+            headers: {
+              Origin: 'https://first.example.com',
+              'Content-Type': 'application/x-www-form-urlencoded',
+            },
+          }),
+          { ...env, LOGIN_UI_EDGE: { handle, ping: async () => 'ok' } }
+        );
+        expect(res.status).toBeGreaterThanOrEqual(500);
+        expect(handle).toHaveBeenCalledTimes(1);
+      }
+      expect(loginUiWorker.fetch).not.toHaveBeenCalled();
+    });
+
+    it('does not rewrite a cross-origin Origin or Referer to the Login UI origin', async () => {
+      const loginUiWorker = createMockFetcher('LOGIN_UI_WORKER');
+      const env = {
+        ...mockEnv,
+        // A sibling origin the Router's own CSRF check allows, but not this request's origin.
+        ALLOWED_ORIGINS: 'https://first.example.com,https://rp.example.com',
+        BASE_DOMAIN: 'example.com',
+        DEFAULT_TENANT_ID: 'first',
+        ENABLE_LOGIN_UI_PROXY: 'true',
+        AR_LOGIN_UI_URL: 'https://phase9-ar-login-ui.example.workers.dev',
+        LOGIN_UI_WORKER: loginUiWorker,
+      };
+      await app.fetch(
+        new Request('https://first.example.com/login', {
+          method: 'POST',
+          headers: {
+            Origin: 'https://rp.example.com',
+            Referer: 'https://rp.example.com/page',
+            'Content-Type': 'application/x-www-form-urlencoded',
+          },
+          body: 'a=1',
+        }),
+        env
+      );
+      const crossSite = loginUiWorker.fetch.mock.calls[0][0];
+      expect(crossSite.headers.get('origin')).toBe('https://rp.example.com');
+      expect(crossSite.headers.get('referer')).toBe('https://rp.example.com/page');
+
+      await app.fetch(
+        new Request('https://first.example.com/login', {
+          method: 'POST',
+          headers: {
+            Origin: 'https://first.example.com',
+            Referer: 'https://first.example.com/login?x=1',
+            'Content-Type': 'application/x-www-form-urlencoded',
+          },
+          body: 'a=1',
+        }),
+        env
+      );
+      const sameSite = loginUiWorker.fetch.mock.calls[1][0];
+      expect(sameSite.headers.get('origin')).toBe('https://phase9-ar-login-ui.example.workers.dev');
+      expect(sameSite.headers.get('referer')).toBe(
+        'https://phase9-ar-login-ui.example.workers.dev/login?x=1'
+      );
+    });
+
     it('should serve canonical Login UI paths without replacing the API response at the Router root', async () => {
       const loginUiWorker = createMockFetcher('LOGIN_UI_WORKER');
       const envWithIssuerLoginUiPaths = {
@@ -1862,6 +2262,27 @@ describe('Router Worker', () => {
       expect(rootResponse.status).toBe(200);
       expect(await rootResponse.json()).toMatchObject({ name: 'Authrim OIDC Provider' });
       expect(loginUiWorker.fetch).toHaveBeenCalledTimes(2);
+    });
+
+    it('should proxy the public statement page to Login UI on the issuer host', async () => {
+      const loginUiWorker = createMockFetcher('LOGIN_UI_WORKER');
+      const env = {
+        ...mockEnv,
+        ENABLE_LOGIN_UI_PATH_PROXY: 'true',
+        ENABLE_LOGIN_UI_PROXY: 'false',
+        AR_LOGIN_UI_URL: 'https://phase9-ar-login-ui.example.workers.dev',
+        LOGIN_UI_WORKER: loginUiWorker,
+      };
+
+      const response = await app.fetch(
+        new Request('https://test.example.com/statements/terms?version=20261113'),
+        env
+      );
+
+      expect(response.status).toBe(200);
+      expect(loginUiWorker.fetch).toHaveBeenCalledTimes(1);
+      expect(mockEnv.OP_AUTH.fetch).not.toHaveBeenCalled();
+      expect(new URL(loginUiWorker.fetch.mock.calls[0][0].url).pathname).toBe('/statements/terms');
     });
 
     it('should proxy browser requests on the configured Login UI host to Login UI before API routing', async () => {
@@ -2603,6 +3024,136 @@ describe('Router Worker', () => {
       expect(body.path).toBe('/account/security');
       expect(new URL(loginUiWorker.fetch.mock.calls[0][0].url).search).toBe('?tab=passkeys');
       expect(res.headers.get('Content-Security-Policy')).toBeNull();
+    });
+
+    describe('Account Page on a custom domain', () => {
+      const accountPageEnv = (
+        tenantHost: { resolveTenantForHost: ReturnType<typeof vi.fn> } | undefined,
+        defaultTenantId: string
+      ) => ({
+        ...mockEnv,
+        BASE_DOMAIN: 'example.com',
+        DEFAULT_TENANT_ID: defaultTenantId,
+        SETTINGS: createMockKV({
+          'settings:tenant:vanity-acme:self-service': JSON.stringify({
+            'self-service.account_page_enabled': true,
+            'self-service.account_page_path': '/acme-account',
+          }),
+          // The default tenant serves the same prefix, so falling back to it would be visible.
+          [`settings:tenant:${defaultTenantId}:self-service`]: JSON.stringify({
+            'self-service.account_page_enabled': true,
+            'self-service.account_page_path': '/acme-account',
+          }),
+        }),
+        ENABLE_LOGIN_UI_PROXY: 'true',
+        AR_LOGIN_UI_URL: 'https://phase9-ar-login-ui.example.workers.dev',
+        LOGIN_UI_WORKER: createMockFetcher('LOGIN_UI_WORKER'),
+        ...(tenantHost ? { TENANT_HOST: tenantHost } : {}),
+      });
+
+      it('reads the settings of the tenant that owns the custom domain', async () => {
+        const tenantHost = {
+          resolveTenantForHost: vi.fn(async () => ({ tenantId: 'vanity-acme' })),
+        };
+        const env = accountPageEnv(tenantHost, 'vanity-default-1');
+
+        const first = await app.fetch(new Request('https://id.acme.test/acme-account'), env);
+        const second = await app.fetch(new Request('https://id.acme.test/acme-account/x'), env);
+
+        expect(first.status).toBe(200);
+        expect(await first.json()).toMatchObject({ path: '/account' });
+        expect(second.status).toBe(200);
+        // Answered once per isolate, then from the cache.
+        expect(tenantHost.resolveTenantForHost).toHaveBeenCalledTimes(1);
+        expect(tenantHost.resolveTenantForHost).toHaveBeenCalledWith('id.acme.test');
+      });
+
+      it('asks again once a cached answer expires', async () => {
+        const tenantHost = {
+          resolveTenantForHost: vi.fn(async () => ({ tenantId: 'vanity-acme' })),
+        };
+        const env = accountPageEnv(tenantHost, 'vanity-default-6');
+        const now = vi.spyOn(Date, 'now');
+        now.mockReturnValue(1_000_000);
+        await app.fetch(new Request('https://id.ttl.test/acme-account'), env);
+        now.mockReturnValue(1_000_000 + 59_000);
+        await app.fetch(new Request('https://id.ttl.test/acme-account'), env);
+        expect(tenantHost.resolveTenantForHost).toHaveBeenCalledTimes(1);
+        now.mockReturnValue(1_000_000 + 61_000);
+        await app.fetch(new Request('https://id.ttl.test/acme-account'), env);
+        expect(tenantHost.resolveTenantForHost).toHaveBeenCalledTimes(2);
+      });
+
+      it('serves no account page when the lookup fails, without caching it', async () => {
+        const tenantHost = {
+          resolveTenantForHost: vi.fn(async () => {
+            throw new Error('unavailable');
+          }),
+        };
+        const env = accountPageEnv(tenantHost, 'vanity-default-2');
+
+        const first = await app.fetch(new Request('https://id.fail.test/acme-account'), env);
+        await app.fetch(new Request('https://id.fail.test/acme-account'), env);
+
+        expect(first.status).toBe(404);
+        // Once per request (not cached across requests), however many checks ask.
+        expect(tenantHost.resolveTenantForHost).toHaveBeenCalledTimes(2);
+      });
+
+      it('ignores a malformed tenant id from the lookup', async () => {
+        const tenantHost = {
+          resolveTenantForHost: vi.fn(async () => ({ tenantId: '../vanity-acme' })),
+        };
+        const res = await app.fetch(
+          new Request('https://id.malformed.test/acme-account'),
+          accountPageEnv(tenantHost, 'vanity-default-3')
+        );
+
+        expect(res.status).toBe(404);
+      });
+
+      it('does not ask for hosts inside BASE_DOMAIN', async () => {
+        const tenantHost = {
+          resolveTenantForHost: vi.fn(async () => ({ tenantId: 'vanity-acme' })),
+        };
+        await app.fetch(
+          new Request('https://vanity-sub.example.com/acme-account'),
+          accountPageEnv(tenantHost, 'vanity-default-4')
+        );
+
+        expect(tenantHost.resolveTenantForHost).not.toHaveBeenCalled();
+      });
+
+      it('serves no account page on a custom domain no tenant owns', async () => {
+        const tenantHost = { resolveTenantForHost: vi.fn(async () => ({ tenantId: null })) };
+        const res = await app.fetch(
+          new Request('https://id.unowned.test/acme-account'),
+          accountPageEnv(tenantHost, 'vanity-default-7')
+        );
+
+        expect(res.status).toBe(404);
+        expect(tenantHost.resolveTenantForHost).toHaveBeenCalledTimes(1);
+      });
+
+      it('keeps the default tenant on a custom domain while TENANT_HOST is not bound', async () => {
+        const res = await app.fetch(
+          new Request('https://id.unbound.test/acme-account'),
+          accountPageEnv(undefined, 'vanity-default-5')
+        );
+
+        expect(res.status).toBe(200);
+      });
+
+      it('keeps the default tenant on the configured Login UI host without asking', async () => {
+        const tenantHost = { resolveTenantForHost: vi.fn(async () => ({ tenantId: null })) };
+        const res = await app.fetch(new Request('https://login.ui.test/acme-account'), {
+          ...accountPageEnv(tenantHost, 'vanity-default-8'),
+          LOGIN_UI_URL: 'https://login.ui.test',
+        });
+
+        expect(res.status).toBe(200);
+        expect(tenantHost.resolveTenantForHost).not.toHaveBeenCalled();
+      });
     });
 
     it('should leave Account Page prefixes to 404 when self-service is disabled', async () => {

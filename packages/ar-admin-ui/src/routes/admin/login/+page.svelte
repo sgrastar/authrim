@@ -2,15 +2,16 @@
 	import { goto } from '$app/navigation';
 	import { onMount } from 'svelte';
 	import { startAuthentication, WebAuthnAbortService } from '@simplewebauthn/browser';
-	import { adminAuthAPI, getAuthErrorMessage } from '$lib/api/admin-auth';
-	import { AdminLoginTimeoutError, withAdminLoginTimeout } from '$lib/admin/admin-login-timeout';
+	import { adminAuthAPI, getAuthErrorMessage } from '#lib/api/admin-auth.js';
+	import { AdminLoginTimeoutError, withAdminLoginTimeout } from '#lib/admin/admin-login-timeout.js';
 	import {
 		resolveAdminAgentLoginHandoffId,
 		resolveAdminLoginReturnTo
-	} from '$lib/admin/admin-login-return';
-	import { adminAuth } from '$lib/stores/admin-auth.svelte';
-	import { adminBrandStore } from '$lib/stores/admin-brand.svelte';
-	import { themeStore, type ThemeMode } from '$lib/stores/theme.svelte';
+	} from '#lib/admin/admin-login-return.js';
+	import AdminWalletLogin from '#lib/components/admin/AdminWalletLogin.svelte';
+	import { adminAuth } from '#lib/stores/admin-auth.svelte.js';
+	import { adminBrandStore } from '#lib/stores/admin-brand.svelte.js';
+	import { themeStore, type ThemeMode } from '#lib/stores/theme.svelte.js';
 	import { LL, getLocale, setLocale } from '$i18n/i18n-svelte';
 	import { LOCALE_LABELS, SUPPORTED_LOCALES, isSupportedLocale } from '$i18n/locales';
 	import type { Locales } from '$i18n/i18n-types';
@@ -99,6 +100,11 @@
 		}
 	});
 
+	async function handleWalletSignedIn(): Promise<void> {
+		await withAdminLoginTimeout(adminAuth.checkAuth(), ADMIN_API_TIMEOUT_MS);
+		await resumeAfterLogin();
+	}
+
 	async function handlePasskeyLogin() {
 		error = '';
 		loading = true;
@@ -177,6 +183,8 @@
 					<span>{$LL.admin_login_with_passkey()}</span>
 				{/if}
 			</button>
+
+			<AdminWalletLogin onSignedIn={handleWalletSignedIn} disabled={loading} />
 
 			<p class="login-hint">{$LL.admin_login_hint()}</p>
 

@@ -91,8 +91,7 @@ export async function isEnvironmentLocalSystemClientRow(
     return ENVIRONMENT_LOCAL_SYSTEM_CLIENT_DESCRIPTIONS.has(
       portableOptionalText(rowJson, 'description') ?? ''
     );
-  if (!['core.client_consent_overrides', 'core.web_origin_registry'].includes(datasetId))
-    return false;
+  if (datasetId !== 'core.web_origin_registry') return false;
   const row = await database.queryOne<{ description: string }>(
     'SELECT description FROM oauth_clients WHERE tenant_id=? AND client_id=?',
     [portableText(rowJson, 'tenant_id'), portableText(rowJson, 'client_id')]
@@ -369,6 +368,11 @@ export async function createProductionTenantBackupExportAdapter(
           await assertSources();
           await assertIdentityMappingHistoryBoundaryReady(env, currentContext().lease.tenantId);
         },
+        // Unsettled receipts can appear and then settle again, so passing before admission and
+        // after release does not prove the held state. Every writer takes a mutation permit, so
+        // one check inside the hold sees exactly the state the snapshot captures.
+        assertHeldInvariants: async () =>
+          assertIdentityMappingHistoryBoundaryReady(env, currentContext().lease.tenantId),
       },
       // The same scheduler handles both kinds. Each callback remains fail closed when invoked for
       // the wrong operation kind, so an export can never acquire a restore target.
@@ -435,7 +439,7 @@ export async function createProductionTenantBackupExportAdapter(
         },
         assertUnpublishedTarget: async (restoreContext) =>
           restore ? restore.assertUnpublished(restoreContext) : unavailable(),
-      } as Phase8InstalledAdapterPorts['import'],
+      },
       otherStores: (importing
         ? {
             phase4: {

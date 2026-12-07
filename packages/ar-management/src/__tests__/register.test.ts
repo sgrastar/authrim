@@ -54,7 +54,7 @@ vi.mock('../tenant-alias-directory', () => ({
   ensureActiveTenantDiscoveryAliasDirectory: vi.fn(async () => undefined),
 }));
 
-import { registerHandler } from '../register';
+import { adminAgentRegisterHandler, registerHandler } from '../register';
 
 // Helper to create mock D1Database
 function createMockDB() {
@@ -182,10 +182,53 @@ describe('Dynamic Client Registration Handler', () => {
       await next();
     });
     app.post('/register', registerHandler);
-    app.post('/oauth/admin-agent/register', registerHandler);
+    app.post('/oauth/admin-agent/register', adminAgentRegisterHandler);
 
     // Setup mock KV namespaces
     mockEnv.CLIENTS_CACHE = createMockKV();
+  });
+
+  describe('pairwise subject type (OIDC Core 8.1)', () => {
+    const register = (body: Record<string, unknown>) =>
+      app.request(
+        '/register',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        },
+        mockEnv
+      );
+
+    it.each([
+      [
+        'redirect URIs on several hosts without a sector_identifier_uri',
+        {
+          redirect_uris: ['https://a.example/cb', 'https://b.example/cb'],
+          subject_type: 'pairwise',
+        },
+      ],
+      [
+        'a sector_identifier_uri that is not HTTPS',
+        {
+          redirect_uris: ['https://a.example/cb'],
+          subject_type: 'pairwise',
+          sector_identifier_uri: 'http://a.example/sector.json',
+        },
+      ],
+    ])('rejects %s', async (_name, body) => {
+      const res = await register(body);
+      expect(res.status).toBe(400);
+      expect(await res.json()).toMatchObject({ error: 'invalid_client_metadata' });
+    });
+
+    it('does not count the port as another host', async () => {
+      const res = await register({
+        redirect_uris: ['https://a.example/cb', 'https://a.example:8443/cb'],
+        subject_type: 'pairwise',
+      });
+      expect(res.status).toBe(201);
+    });
   });
 
   describe('Successful Registration', () => {
@@ -2475,6 +2518,52 @@ describe('Dynamic Client Registration Handler', () => {
       const json = (await res.json()) as RegistrationResponse;
       expect(json.error).toBe('invalid_client_metadata');
       expect(json.error_description).toContain('Unsupported response_type');
+    });
+  });
+
+  describe('the platform dynamic_client_registration capability', () => {
+    const capabilityKv = (state: boolean | 'down') =>
+      ({
+        get: vi.fn(async (key: string) => {
+          // Only the switch is unreadable: the rest of the settings are as before.
+          if (state === 'down' && key === 'settings:platform:tenant-capabilities')
+            throw new Error('kv down');
+          return key === 'settings:platform:tenant-capabilities' && state !== 'down'
+            ? JSON.stringify({ 'tenant_capabilities.dynamic_client_registration': state })
+            : null;
+        }),
+        put: vi.fn(),
+        delete: vi.fn(),
+        list: vi.fn(),
+        getWithMetadata: vi.fn(),
+      }) as unknown as KVNamespace;
+    const register = () =>
+      app.request(
+        '/register',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ redirect_uris: ['https://example.com/callback'] }),
+        },
+        mockEnv
+      );
+
+    it('refuses with access_denied and creates nothing while it is off', async () => {
+      mockEnv.SETTINGS = capabilityKv(false);
+      const res = await register();
+      expect(res.status).toBe(403);
+      expect(await res.json()).toEqual({
+        error: 'access_denied',
+        error_description: 'Dynamic Client Registration is disabled for this tenant',
+      });
+      expect(getOauthClientInsertPlaceholderCount(mockEnv)).toBe(0);
+    });
+
+    it('registers while it is on, and when the switch cannot be read (the earlier behaviour)', async () => {
+      for (const state of [true, 'down'] as const) {
+        mockEnv.SETTINGS = capabilityKv(state);
+        expect((await register()).status).toBe(201);
+      }
     });
   });
 

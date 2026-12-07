@@ -22,6 +22,23 @@
  */
 
 import { samlDrAll } from '@authrim/ar-lib-core/services/tenant-portability/saml-dr-writer';
+import { isFederationSourceServable } from '@authrim/ar-lib-core/utils/saml-federation-policy';
+import {
+  readLiteModeAuthoritative,
+  readLiteModeState,
+} from '@authrim/ar-lib-core/services/lite-policy';
+import { checkLiteLogoDataUri } from '@authrim/ar-lib-core/utils/lite-logo';
+import {
+  parseLoginUIImageFilters,
+  type LoginUIImageFilter,
+} from '@authrim/ar-lib-core/utils/login-ui-image-filters';
+import {
+  isValidLoginUIThemeColor,
+  LOGIN_UI_THEME_COLOR_NAMES,
+  parseLoginUIDarkColors,
+  type LoginUIThemeColorName,
+  type LoginUIThemeColors,
+} from '@authrim/ar-lib-core/utils/login-ui-theme-colors';
 import type { Context } from 'hono';
 import type {
   Env,
@@ -29,6 +46,10 @@ import type {
   LoginUITextLocalizations,
 } from '@authrim/ar-lib-core';
 import {
+  environmentBannerNotice,
+  readEnvironmentBanner,
+  layerTenantSettingsDocument,
+  isLoginUiPresetAssetPath,
   HUMAN_VERIFICATION_FLOWS,
   humanVerificationConfigValid,
   humanVerificationProviderAvailability,
@@ -37,6 +58,7 @@ import {
   isHumanVerificationRequired,
   readHumanVerificationSelection,
   getRequestHost,
+  createLogger,
   getLogger,
   getTenantIdFromContext,
   resolveGuestSettings,
@@ -47,10 +69,17 @@ import {
   readAuthenticationMethodsCacheRevision,
   resolveSamlEnabled,
   resolveAuthCorePersistenceAdapterFromEnv,
+  requireDedicatedAdminDatabaseAdapter,
   SELF_SERVICE_DEFAULTS,
   VALIDATION_LIMITS,
   validateAccountPagePath,
   validateLoginUICustomCss,
+  DEFAULT_LOGIN_UI_PALETTE,
+  DEFAULT_LOGIN_UI_TEMPLATE,
+  LOGIN_UI_PALETTE_IDS,
+  LOGIN_UI_TEMPLATE_IDS,
+  type LoginUIPaletteId,
+  type LoginUITemplateId,
 } from '@authrim/ar-lib-core';
 import {
   LOGIN_UI_LOCALES,
@@ -182,16 +211,79 @@ interface AuthenticationMethods {
   external: ExternalAuthenticationMethod;
 }
 
+type LoginUITopbarPosition =
+  | 'below_card'
+  | 'in_card'
+  | 'top_right'
+  | 'bottom_left'
+  | 'bottom_center'
+  | 'bottom_right'
+  | 'form_bottom_left'
+  | 'form_bottom_center'
+  | 'form_bottom_right'
+  | 'header_left'
+  | 'header_center'
+  | 'header_right'
+  | 'footer_left'
+  | 'footer_center'
+  | 'footer_right'
+  | 'hidden';
+
+const LOGIN_UI_TOPBAR_POSITIONS: readonly LoginUITopbarPosition[] = [
+  'below_card',
+  'in_card',
+  'top_right',
+  'bottom_left',
+  'bottom_center',
+  'bottom_right',
+  'form_bottom_left',
+  'form_bottom_center',
+  'form_bottom_right',
+  'header_left',
+  'header_center',
+  'header_right',
+  'footer_left',
+  'footer_center',
+  'footer_right',
+  'hidden',
+];
+
+const LOGIN_UI_BAR_ALIGNS = ['left', 'center', 'right'] as const;
+type LoginUIBarAlign = (typeof LOGIN_UI_BAR_ALIGNS)[number];
+
 interface UIConfig {
-  theme: string;
-  themeTemplate: 'classic' | 'meridian' | 'split-brand-panel' | 'fullbleed-glass';
+  /**
+   * The tenant's lite Login UI. `mode` comes from the tenant's LitePolicyStore: `unknown` when the
+   * store could not be read (the Login UI answers 503 then, and this answer is not cached).
+   * `logo` is the lite logo (a checked `data:` URI), sent only while `mode` is `always`.
+   */
+  lite: {
+    mode: 'off' | 'always' | 'unknown';
+    logo: string | null;
+  };
+  /** Tenant default mode: `auto` follows the visitor's device. */
+  theme: 'auto' | 'light' | 'dark';
+  /** With `theme` light/dark: that mode always applies and the Login UI hides its toggle. */
+  themeFixed: boolean;
+  /**
+   * @deprecated Derived from `pageTemplate.palette` / `pageTemplate.template`.
+   * New code reads `pageTemplate.palette` and `.template`.
+   */
+  themeTemplate: 'classic' | 'clean' | 'split-brand-panel' | 'fullbleed-glass';
   branding: {
     logoUrl: string | null;
     faviconUrl: string | null;
     brandName: string;
+    /** Name shown in the header; empty means the brand name. */
+    headerName: string;
   };
   pageTemplate: {
-    layout: 'centered_card' | 'split_panel' | 'fullbleed_card';
+    /** Layout / placement. */
+    template: LoginUITemplateId;
+    /** Built-in colour and shape palette id (see LOGIN_UI_PALETTE_IDS in ar-lib-core). */
+    palette: LoginUIPaletteId;
+    /** @deprecated Derived from `template` (split is split_panel, anything else centered_card). */
+    layout: 'centered_card' | 'split_panel';
     fontFamily: 'system' | 'rounded' | 'serif' | 'mono';
     fontScale: 'compact' | 'comfortable' | 'spacious';
     backgroundColor: string;
@@ -199,33 +291,44 @@ interface UIConfig {
     titleColor: string;
     textColor: string;
     copyColor: string;
+    formAreaColor: string;
+    brandPanelBackgroundColor: string;
+    fieldColor: string;
+    secondaryButtonColor: string;
+    themeToggleBackgroundColor: string;
+    languageSelectBackgroundColor: string;
+    linkColor: string;
+    headerBackgroundColor: string;
+    headerTextColor: string;
+    footerBackgroundColor: string;
+    footerTextColor: string;
+    /** Dark-mode colours by name; a colour not listed follows the palette in dark mode. */
+    darkColors: LoginUIThemeColors;
     logoDisplay: 'auto' | 'image' | 'text' | 'hidden';
+    brandPanelLogoDisplay: 'inherit' | 'auto' | 'image' | 'text' | 'hidden';
     logoLayout: 'stack' | 'row';
     headerEnabled: boolean;
     subtitleEnabled: boolean;
     footerEnabled: boolean;
     poweredByEnabled: boolean;
     authSwitchLinkEnabled: boolean;
-    topbarPosition:
-      | 'below_card'
-      | 'in_card'
-      | 'top_right'
-      | 'bottom_left'
-      | 'bottom_center'
-      | 'bottom_right'
-      | 'hidden';
+    topbarPosition: LoginUITopbarPosition;
     themeToggleEnabled: boolean;
     languageSelectEnabled: boolean;
     languageSwitcherPosition: 'below_card' | 'top_right' | 'hidden';
     headerStyle: 'center' | 'bar';
     footerStyle: 'simple' | 'bar';
+    headerAlign: LoginUIBarAlign;
+    footerAlign: LoginUIBarAlign;
     splitFrame: 'full' | 'card';
+    formFrame: 'full' | 'card';
     splitPanelSide: 'left' | 'right';
     splitPanelWidth: 'narrow' | 'wide';
     splitBackgroundMode: 'shared' | 'brand' | 'panel';
     loginPanelBackgroundColor: string;
     loginPanelBackgroundGradientColor: string;
     loginPanelBackgroundOpacity: number;
+    loginPanelBackgroundGrayscale: boolean;
     brandContentMode: 'logo_copy' | 'logo' | 'none';
     brandPosition: 'top' | 'center' | 'bottom';
     brandAlign: 'left' | 'center' | 'right';
@@ -234,7 +337,26 @@ interface UIConfig {
   };
   appearance: {
     backgroundImageUrl: string | null;
+    /** The dark-mode logo; null (or a null logo) uses the light logo in dark mode too. */
+    darkImages: DarkImageUrls | null;
+    backgroundImageOpacity: number;
+    /** 0–100: how much each picture is darkened in dark mode (page, form area, brand panel). */
+    backgroundImageDarkDim: number;
+    loginPanelBackgroundDarkDim: number;
+    brandPanelImageDarkDim: number;
+    backgroundImageGrayscale: boolean;
+    backgroundImageFilters: LoginUIImageFilter[];
+    /**
+     * Filters on the form-area and brand panel pictures, in order. An older grayscale switch
+     * (pageTemplate.loginPanelBackgroundGrayscale, brandPanelImageGrayscale) is served as a full
+     * grayscale filter first, unless a grayscale filter is set.
+     */
+    loginPanelBackgroundImageFilters: LoginUIImageFilter[];
+    brandPanelImageFilters: LoginUIImageFilter[];
     loginPanelBackgroundImageUrl: string | null;
+    brandPanelImageUrl: string | null;
+    brandPanelImageOpacity: number;
+    brandPanelImageGrayscale: boolean;
     thumbnailUrl: string | null;
     customCss: string | null;
     headerText: string | null;
@@ -259,14 +381,36 @@ interface UIConfig {
   };
 }
 
+/**
+ * The images set apart for dark mode: the logo only. The page and form-area pictures are the same
+ * in both modes, each darkened in dark mode by its own dimming (`backgroundImageDarkDim`…).
+ */
+interface DarkImageUrls {
+  logoUrl: string | null;
+}
+
 interface AuthenticationMethodsMeta {
   cacheTTL: number;
   revision: string;
 }
 
+/**
+ * The platform's environment banner (a notice, not a security control). `text` and
+ * `textLocalizations` are present only while the banner is enabled and has something to say;
+ * `noindex` asks the Login UI to keep itself out of search engines. The whole object is absent
+ * when neither applies.
+ */
+interface EnvironmentBannerAnswer {
+  text?: string;
+  textLocalizations?: Readonly<Record<string, string>>;
+  noindex: boolean;
+}
+
 interface AuthenticationMethodsResponse {
   methods: AuthenticationMethods;
   ui: UIConfig;
+  /** Platform-wide, never tenant-overridable. */
+  environmentBanner?: EnvironmentBannerAnswer;
   meta: AuthenticationMethodsMeta;
 }
 
@@ -372,14 +516,19 @@ const LOGIN_PROVIDER_ICON_NAMES = new Set([
 ]);
 
 const DEFAULT_UI_CONFIG: UIConfig = {
-  theme: 'light',
-  themeTemplate: 'meridian',
+  lite: { mode: 'off', logo: null },
+  theme: 'auto',
+  themeFixed: false,
+  themeTemplate: 'clean',
   branding: {
     logoUrl: null,
     faviconUrl: null,
     brandName: 'Authrim',
+    headerName: '',
   },
   pageTemplate: {
+    template: DEFAULT_LOGIN_UI_TEMPLATE,
+    palette: DEFAULT_LOGIN_UI_PALETTE,
     layout: 'centered_card',
     fontFamily: 'system',
     fontScale: 'comfortable',
@@ -388,7 +537,20 @@ const DEFAULT_UI_CONFIG: UIConfig = {
     titleColor: '',
     textColor: '',
     copyColor: '',
+    formAreaColor: '',
+    brandPanelBackgroundColor: '',
+    fieldColor: '',
+    secondaryButtonColor: '',
+    themeToggleBackgroundColor: '',
+    languageSelectBackgroundColor: '',
+    linkColor: '',
+    headerBackgroundColor: '',
+    headerTextColor: '',
+    footerBackgroundColor: '',
+    footerTextColor: '',
+    darkColors: {},
     logoDisplay: 'auto',
+    brandPanelLogoDisplay: 'inherit',
     logoLayout: 'stack',
     headerEnabled: true,
     subtitleEnabled: true,
@@ -401,13 +563,17 @@ const DEFAULT_UI_CONFIG: UIConfig = {
     languageSwitcherPosition: 'below_card',
     headerStyle: 'center',
     footerStyle: 'simple',
+    headerAlign: 'left',
+    footerAlign: 'center',
     splitFrame: 'full',
+    formFrame: 'full',
     splitPanelSide: 'left',
     splitPanelWidth: 'narrow',
     splitBackgroundMode: 'shared',
     loginPanelBackgroundColor: '',
     loginPanelBackgroundGradientColor: '',
     loginPanelBackgroundOpacity: 70,
+    loginPanelBackgroundGrayscale: false,
     brandContentMode: 'logo_copy',
     brandPosition: 'center',
     brandAlign: 'left',
@@ -416,7 +582,19 @@ const DEFAULT_UI_CONFIG: UIConfig = {
   },
   appearance: {
     backgroundImageUrl: null,
+    darkImages: null,
+    backgroundImageOpacity: 100,
+    backgroundImageDarkDim: 0,
+    loginPanelBackgroundDarkDim: 0,
+    brandPanelImageDarkDim: 0,
+    backgroundImageGrayscale: false,
+    backgroundImageFilters: [],
+    loginPanelBackgroundImageFilters: [],
+    brandPanelImageFilters: [],
     loginPanelBackgroundImageUrl: null,
+    brandPanelImageUrl: null,
+    brandPanelImageOpacity: 100,
+    brandPanelImageGrayscale: false,
     thumbnailUrl: null,
     customCss: null,
     headerText: null,
@@ -465,8 +643,14 @@ const DEFAULT_UI_CONFIG: UIConfig = {
  * Login UI settings stored in AUTHRIM_CONFIG KV (settings-v2 format)
  */
 interface LoginUIKVSettings {
+  'login-ui.lite_logo'?: string;
   'login-ui.theme'?: string;
+  'login-ui.theme_fixed'?: boolean | string;
+  'login-ui.template'?: string;
+  'login-ui.palette'?: string;
+  /** Deprecated: read only to derive `palette` when `login-ui.palette` was never set. */
   'login-ui.theme_template'?: string;
+  /** Deprecated: read only to derive `template` when `login-ui.template` was never set. */
   'login-ui.page_layout'?: string;
   'login-ui.font_family'?: string;
   'login-ui.font_scale'?: string;
@@ -475,12 +659,27 @@ interface LoginUIKVSettings {
   'login-ui.title_color'?: string;
   'login-ui.text_color'?: string;
   'login-ui.copy_color'?: string;
+  'login-ui.form_area_color'?: string;
+  'login-ui.brand_panel_background_color'?: string;
+  'login-ui.field_color'?: string;
+  'login-ui.secondary_button_color'?: string;
+  'login-ui.theme_toggle_background_color'?: string;
+  'login-ui.language_select_background_color'?: string;
+  'login-ui.link_color'?: string;
+  'login-ui.header_background_color'?: string;
+  'login-ui.header_text_color'?: string;
+  'login-ui.footer_background_color'?: string;
+  'login-ui.footer_text_color'?: string;
+  'login-ui.dark_colors'?: string;
+  'login-ui.dark_images'?: string;
   'login-ui.brand_name'?: string;
+  'login-ui.header_name'?: string;
   'login-ui.logo_url'?: string;
   'login-ui.favicon_url'?: string;
   'login-ui.thumbnail_url'?: string;
   'login-ui.logo_display'?: string;
   'login-ui.logo_layout'?: string;
+  'login-ui.brand_panel_logo_display'?: string;
   'login-ui.brand_panel_title'?: string;
   'login-ui.brand_panel_text'?: string;
   'login-ui.supported_locales'?: string;
@@ -488,7 +687,18 @@ interface LoginUIKVSettings {
   'login-ui.primary_locales'?: unknown;
   'login-ui.show_english_language_names'?: boolean | string;
   'login-ui.background_image_url'?: string;
+  'login-ui.background_image_opacity'?: number | string;
+  'login-ui.background_image_dark_dim'?: number | string;
+  'login-ui.login_panel_background_dark_dim'?: number | string;
+  'login-ui.brand_panel_image_dark_dim'?: number | string;
+  'login-ui.background_image_grayscale'?: boolean | string;
+  'login-ui.background_image_filters'?: string;
+  'login-ui.login_panel_background_filters'?: string;
+  'login-ui.brand_panel_image_filters'?: string;
   'login-ui.login_panel_background_image_url'?: string;
+  'login-ui.brand_panel_image_url'?: string;
+  'login-ui.brand_panel_image_opacity'?: number | string;
+  'login-ui.brand_panel_image_grayscale'?: boolean | string;
   'login-ui.custom_css'?: string;
   'login-ui.header_enabled'?: boolean | string;
   'login-ui.subtitle_enabled'?: boolean | string;
@@ -501,13 +711,17 @@ interface LoginUIKVSettings {
   'login-ui.language_switcher_position'?: string;
   'login-ui.header_style'?: string;
   'login-ui.footer_style'?: string;
+  'login-ui.header_align'?: string;
+  'login-ui.footer_align'?: string;
   'login-ui.split_frame'?: string;
+  'login-ui.form_frame'?: string;
   'login-ui.split_panel_side'?: string;
   'login-ui.split_panel_width'?: string;
   'login-ui.split_background_mode'?: string;
   'login-ui.login_panel_background_color'?: string;
   'login-ui.login_panel_background_gradient_color'?: string;
   'login-ui.login_panel_background_opacity'?: number | string;
+  'login-ui.login_panel_background_grayscale'?: boolean | string;
   'login-ui.brand_content_mode'?: string;
   'login-ui.brand_position'?: string;
   'login-ui.brand_align'?: string;
@@ -582,9 +796,12 @@ interface ExternalLoginProviderUsageConfig {
 
 /** The Login UI settings the sign-in page uses. */
 interface LoginUIResolved {
-  theme: string;
-  themeTemplate: UIConfig['themeTemplate'];
-  pageLayout: UIConfig['pageTemplate']['layout'];
+  /** The saved lite logo when it passes the lite logo check, else null. */
+  liteLogo: string | null;
+  theme: UIConfig['theme'];
+  themeFixed: boolean;
+  template: LoginUITemplateId;
+  palette: LoginUIPaletteId;
   fontFamily: UIConfig['pageTemplate']['fontFamily'];
   fontScale: UIConfig['pageTemplate']['fontScale'];
   backgroundColor: string;
@@ -592,11 +809,29 @@ interface LoginUIResolved {
   titleColor: string;
   textColor: string;
   copyColor: string;
+  formAreaColor: string;
+  brandPanelBackgroundColor: string;
+  fieldColor: string;
+  secondaryButtonColor: string;
+  themeToggleBackgroundColor: string;
+  languageSelectBackgroundColor: string;
+  linkColor: string;
+  headerBackgroundColor: string;
+  headerTextColor: string;
+  footerBackgroundColor: string;
+  footerTextColor: string;
+  darkColors: LoginUIThemeColors;
+  /** Whether a scope (platform, tenant or client) wrote the dark set, even an empty one. */
+  darkColorsSet: boolean;
+  darkImages: DarkImageUrls | null;
+  darkImagesSet: boolean;
   brandName: string;
+  headerName: string;
   logoUrl: string | null;
   faviconUrl: string | null;
   thumbnailUrl: string | null;
   logoDisplay: UIConfig['pageTemplate']['logoDisplay'];
+  brandPanelLogoDisplay: UIConfig['pageTemplate']['brandPanelLogoDisplay'];
   logoLayout: UIConfig['pageTemplate']['logoLayout'];
   brandPanelTitle: string | null;
   brandPanelText: string | null;
@@ -605,7 +840,18 @@ interface LoginUIResolved {
   primaryLocales: LoginUILocale[] | null;
   showEnglishLanguageNames: boolean;
   backgroundImageUrl: string | null;
+  backgroundImageOpacity: number;
+  backgroundImageDarkDim: number;
+  loginPanelBackgroundDarkDim: number;
+  brandPanelImageDarkDim: number;
+  backgroundImageGrayscale: boolean;
+  backgroundImageFilters: LoginUIImageFilter[];
+  loginPanelBackgroundFilters: LoginUIImageFilter[];
+  brandPanelImageFilters: LoginUIImageFilter[];
   loginPanelBackgroundImageUrl: string | null;
+  brandPanelImageUrl: string | null;
+  brandPanelImageOpacity: number;
+  brandPanelImageGrayscale: boolean;
   customCss: string | null;
   headerEnabled: boolean;
   subtitleEnabled: boolean;
@@ -618,13 +864,17 @@ interface LoginUIResolved {
   languageSwitcherPosition: UIConfig['pageTemplate']['languageSwitcherPosition'];
   headerStyle: UIConfig['pageTemplate']['headerStyle'];
   footerStyle: UIConfig['pageTemplate']['footerStyle'];
+  headerAlign: UIConfig['pageTemplate']['headerAlign'];
+  footerAlign: UIConfig['pageTemplate']['footerAlign'];
   splitFrame: UIConfig['pageTemplate']['splitFrame'];
+  formFrame: UIConfig['pageTemplate']['formFrame'];
   splitPanelSide: UIConfig['pageTemplate']['splitPanelSide'];
   splitPanelWidth: UIConfig['pageTemplate']['splitPanelWidth'];
   splitBackgroundMode: UIConfig['pageTemplate']['splitBackgroundMode'];
   loginPanelBackgroundColor: string;
   loginPanelBackgroundGradientColor: string;
   loginPanelBackgroundOpacity: number;
+  loginPanelBackgroundGrayscale: boolean;
   brandContentMode: UIConfig['pageTemplate']['brandContentMode'];
   brandPosition: UIConfig['pageTemplate']['brandPosition'];
   brandAlign: UIConfig['pageTemplate']['brandAlign'];
@@ -994,10 +1244,25 @@ function readNonEmptyString(value: unknown, fallback: string | null = null): str
   return trimmed ? trimmed.slice(0, MAX_STRING_LENGTH) : fallback;
 }
 
+/** `#rgb`, `#rrggbb` or `#rrggbbaa` (the last one carries an alpha channel), rgb()/rgba() or a name. */
+function readHeaderName(value: unknown, fallback: string): string {
+  if (typeof value !== 'string') return fallback;
+  return value.trim().slice(0, MAX_STRING_LENGTH);
+}
+
+/** `#rgb`, `#rrggbb` or `#rrggbbaa` (the last carries alpha), rgb()/rgba() or a colour name. */
+/**
+ * A colour of a theme read as the shared module checks it (the same rule for its dark-mode value,
+ * the Login UI and the admin console), so a value one refuses is refused by all.
+ */
+function readThemeColor(name: LoginUIThemeColorName, value: unknown, fallback: string): string {
+  return isValidLoginUIThemeColor(name, value) ? (value as string).trim() : fallback;
+}
+
 function readSafeColor(value: unknown, fallback: string): string {
   if (typeof value !== 'string') return fallback;
   const trimmed = value.trim();
-  if (/^#[0-9a-f]{3}(?:[0-9a-f]{3})?$/iu.test(trimmed)) return trimmed;
+  if (/^#(?:[0-9a-f]{3}|[0-9a-f]{6}|[0-9a-f]{8})$/iu.test(trimmed)) return trimmed;
   if (/^rgb[a]?\(\s*[0-9.,%\s]+\)$/iu.test(trimmed)) return trimmed;
   if (/^[a-z]{3,20}$/iu.test(trimmed)) return trimmed;
   return fallback;
@@ -1019,9 +1284,27 @@ function readAccentColor(value: unknown, fallback: string): string {
   return fallback;
 }
 
+/**
+ * A picture's filters with its older grayscale switch folded in: a full grayscale filter first
+ * (the switch was applied before any filter), unless the filters have a grayscale of their own.
+ */
+function withLegacyGrayscale(
+  filters: readonly LoginUIImageFilter[],
+  grayscale: boolean
+): LoginUIImageFilter[] {
+  return grayscale && !filters.some((filter) => filter.name === 'grayscale')
+    ? [{ name: 'grayscale', value: 100 }, ...filters]
+    : [...filters];
+}
+
 function readBoundedNumber(value: unknown, fallback: number, min: number, max: number): number {
+  // Number('') and Number('  ') are 0, which would read an empty stored value as the minimum.
   const parsed =
-    typeof value === 'number' ? value : typeof value === 'string' ? Number(value) : NaN;
+    typeof value === 'number'
+      ? value
+      : typeof value === 'string' && value.trim() !== ''
+        ? Number(value)
+        : NaN;
   if (!Number.isFinite(parsed)) return fallback;
   return Math.min(max, Math.max(min, parsed));
 }
@@ -1029,6 +1312,111 @@ function readBoundedNumber(value: unknown, fallback: number, min: number, max: n
 function readCustomCss(value: unknown, fallback: string | null): string | null {
   const validation = validateLoginUICustomCss(value);
   return validation.valid ? validation.sanitizedCss : fallback;
+}
+
+/** The palette a deprecated `login-ui.theme_template` value stands for. */
+const LEGACY_THEME_TEMPLATE_PALETTE: Record<string, LoginUIPaletteId> = {
+  classic: 'classic',
+  clean: 'clean',
+  'split-brand-panel': 'clean',
+  // The old Full-bleed glass look is now the Swiss Grid palette; `glass` is a new palette.
+  'fullbleed-glass': 'swiss-grid',
+};
+
+/**
+ * The template: `login-ui.template` when set, else derived from the deprecated
+ * `login-ui.page_layout` (split_panel is split, anything else standard), else the inherited value.
+ */
+function readTemplate(
+  kvSettings: LoginUIKVSettings,
+  fallback: LoginUITemplateId
+): LoginUITemplateId {
+  const configured = readEnum<LoginUITemplateId | ''>(
+    kvSettings['login-ui.template'],
+    LOGIN_UI_TEMPLATE_IDS,
+    ''
+  );
+  if (configured) return configured;
+  const legacyLayout = kvSettings['login-ui.page_layout'];
+  if (typeof legacyLayout === 'string' && legacyLayout) {
+    return legacyLayout === 'split_panel' ? 'split' : 'standard';
+  }
+  return fallback;
+}
+
+/**
+ * The palette: `login-ui.palette` when it names a built-in, else derived from the deprecated
+ * `login-ui.theme_template`, else the inherited value (the default `clean` at the root).
+ */
+function readPalette(kvSettings: LoginUIKVSettings, fallback: LoginUIPaletteId): LoginUIPaletteId {
+  const configured = kvSettings['login-ui.palette'];
+  if (
+    typeof configured === 'string' &&
+    (LOGIN_UI_PALETTE_IDS as readonly string[]).includes(configured)
+  ) {
+    return configured as LoginUIPaletteId;
+  }
+  const legacyTemplate = kvSettings['login-ui.theme_template'];
+  if (
+    typeof legacyTemplate === 'string' &&
+    Object.hasOwn(LEGACY_THEME_TEMPLATE_PALETTE, legacyTemplate)
+  ) {
+    return LEGACY_THEME_TEMPLATE_PALETTE[legacyTemplate];
+  }
+  return fallback;
+}
+
+/**
+ * The dark-mode colours a resolved Login UI serves. A Login UI fixed to dark mode for which no
+ * scope ever wrote a dark set chose its colours for dark mode before there was one: its light
+ * colours (as they are served, by their own rules) are its dark ones, as the admin console opens
+ * such a theme too. Otherwise a dark colour not set follows the palette's dark colour.
+ */
+function servedDarkColors(resolved: LoginUIResolved): LoginUIThemeColors {
+  return resolved.theme === 'dark' && !resolved.darkColorsSet
+    ? lightColorsAsDark(resolved)
+    : { ...resolved.darkColors };
+}
+
+function readDarkImages(value: unknown): DarkImageUrls {
+  const empty: DarkImageUrls = { logoUrl: null };
+  if (typeof value !== 'string' || value.length > 12_288) return empty;
+  try {
+    const parsed: unknown = JSON.parse(value);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return empty;
+    const images = parsed as Record<string, unknown>;
+    const safe = (url: unknown) =>
+      typeof url === 'string' && isValidLoginUIImageUrl(url) ? url : null;
+    // Older themes also named dark page and form-area pictures: those are no longer apart.
+    return { logoUrl: safe(images.logo) };
+  } catch {
+    return empty;
+  }
+}
+
+/** The light colours of a resolved Login UI, as dark-mode colours. */
+function lightColorsAsDark(resolved: LoginUIResolved): LoginUIThemeColors {
+  const light: Record<LoginUIThemeColorName, string> = {
+    background: resolved.backgroundColor,
+    form_area: resolved.formAreaColor,
+    brand_panel_background: resolved.brandPanelBackgroundColor,
+    accent: resolved.accentColor,
+    link: resolved.linkColor,
+    title: resolved.titleColor,
+    text: resolved.textColor,
+    copy: resolved.copyColor,
+    field: resolved.fieldColor,
+    secondary_button: resolved.secondaryButtonColor,
+    theme_toggle_background: resolved.themeToggleBackgroundColor,
+    language_select_background: resolved.languageSelectBackgroundColor,
+    header_background: resolved.headerBackgroundColor,
+    header_text: resolved.headerTextColor,
+    footer_background: resolved.footerBackgroundColor,
+    footer_text: resolved.footerTextColor,
+  };
+  const dark: LoginUIThemeColors = {};
+  for (const name of LOGIN_UI_THEME_COLOR_NAMES) if (light[name]) dark[name] = light[name];
+  return dark;
 }
 
 function resolveLoginUIFromKVSettings(
@@ -1055,18 +1443,11 @@ function resolveLoginUIFromKVSettings(
     ? parseConfiguredPrimaryLoginUILocales(kvSettings['login-ui.primary_locales'])
     : defaults.primaryLocales;
 
-  return {
-    theme: kvSettings['login-ui.theme'] || defaults.theme,
-    themeTemplate: readEnum(
-      kvSettings['login-ui.theme_template'],
-      ['classic', 'meridian', 'split-brand-panel', 'fullbleed-glass'],
-      defaults.themeTemplate
-    ),
-    pageLayout: readEnum(
-      kvSettings['login-ui.page_layout'],
-      ['centered_card', 'split_panel', 'fullbleed_card'],
-      defaults.pageLayout
-    ),
+  const resolved: LoginUIResolved = {
+    theme: readEnum(kvSettings['login-ui.theme'], ['auto', 'light', 'dark'], defaults.theme),
+    themeFixed: readBoolean(kvSettings['login-ui.theme_fixed'], defaults.themeFixed),
+    template: readTemplate(kvSettings, defaults.template),
+    palette: readPalette(kvSettings, defaults.palette),
     fontFamily: readEnum(
       kvSettings['login-ui.font_family'],
       ['system', 'rounded', 'serif', 'mono'],
@@ -1085,7 +1466,63 @@ function resolveLoginUIFromKVSettings(
     titleColor: readSafeColor(kvSettings['login-ui.title_color'], defaults.titleColor),
     textColor: readSafeColor(kvSettings['login-ui.text_color'], defaults.textColor),
     copyColor: readSafeColor(kvSettings['login-ui.copy_color'], defaults.copyColor),
+    formAreaColor: readSafeColor(kvSettings['login-ui.form_area_color'], defaults.formAreaColor),
+    brandPanelBackgroundColor: readThemeColor(
+      'brand_panel_background',
+      kvSettings['login-ui.brand_panel_background_color'],
+      defaults.brandPanelBackgroundColor
+    ),
+    fieldColor: readSafeColor(kvSettings['login-ui.field_color'], defaults.fieldColor),
+    secondaryButtonColor: readSafeColor(
+      kvSettings['login-ui.secondary_button_color'],
+      defaults.secondaryButtonColor
+    ),
+    themeToggleBackgroundColor: readThemeColor(
+      'theme_toggle_background',
+      kvSettings['login-ui.theme_toggle_background_color'],
+      defaults.themeToggleBackgroundColor
+    ),
+    languageSelectBackgroundColor: readThemeColor(
+      'language_select_background',
+      kvSettings['login-ui.language_select_background_color'],
+      defaults.languageSelectBackgroundColor
+    ),
+    linkColor: readThemeColor('link', kvSettings['login-ui.link_color'], defaults.linkColor),
+    headerBackgroundColor: readThemeColor(
+      'header_background',
+      kvSettings['login-ui.header_background_color'],
+      defaults.headerBackgroundColor
+    ),
+    headerTextColor: readThemeColor(
+      'header_text',
+      kvSettings['login-ui.header_text_color'],
+      defaults.headerTextColor
+    ),
+    footerBackgroundColor: readThemeColor(
+      'footer_background',
+      kvSettings['login-ui.footer_background_color'],
+      defaults.footerBackgroundColor
+    ),
+    footerTextColor: readThemeColor(
+      'footer_text',
+      kvSettings['login-ui.footer_text_color'],
+      defaults.footerTextColor
+    ),
+    darkColors:
+      kvSettings['login-ui.dark_colors'] === undefined
+        ? { ...defaults.darkColors }
+        : parseLoginUIDarkColors(kvSettings['login-ui.dark_colors']),
+    darkColorsSet: defaults.darkColorsSet || kvSettings['login-ui.dark_colors'] !== undefined,
+    darkImages:
+      kvSettings['login-ui.dark_images'] === undefined
+        ? defaults.darkImages
+        : readDarkImages(kvSettings['login-ui.dark_images']),
+    darkImagesSet: defaults.darkImagesSet || kvSettings['login-ui.dark_images'] !== undefined,
     brandName: kvSettings['login-ui.brand_name'] || defaults.brandName,
+    headerName: readHeaderName(kvSettings['login-ui.header_name'], defaults.headerName),
+    liteLogo: checkLiteLogoDataUri(kvSettings['login-ui.lite_logo']).ok
+      ? kvSettings['login-ui.lite_logo']!
+      : defaults.liteLogo,
     logoUrl: isValidLoginUIImageUrl(kvSettings['login-ui.logo_url'])
       ? kvSettings['login-ui.logo_url']!
       : defaults.logoUrl,
@@ -1099,6 +1536,11 @@ function resolveLoginUIFromKVSettings(
       kvSettings['login-ui.logo_display'],
       ['auto', 'image', 'text', 'hidden'],
       defaults.logoDisplay
+    ),
+    brandPanelLogoDisplay: readEnum(
+      kvSettings['login-ui.brand_panel_logo_display'],
+      ['inherit', 'auto', 'image', 'text', 'hidden'],
+      defaults.brandPanelLogoDisplay
     ),
     logoLayout: readEnum(kvSettings['login-ui.logo_layout'], ['stack', 'row'], defaults.logoLayout),
     brandPanelTitle: readNonEmptyString(
@@ -1125,11 +1567,64 @@ function resolveLoginUIFromKVSettings(
     backgroundImageUrl: isValidLoginUIImageUrl(kvSettings['login-ui.background_image_url'])
       ? kvSettings['login-ui.background_image_url']!
       : defaults.backgroundImageUrl,
+    backgroundImageOpacity: readBoundedNumber(
+      kvSettings['login-ui.background_image_opacity'],
+      defaults.backgroundImageOpacity,
+      0,
+      100
+    ),
+    backgroundImageDarkDim: readBoundedNumber(
+      kvSettings['login-ui.background_image_dark_dim'],
+      defaults.backgroundImageDarkDim,
+      0,
+      100
+    ),
+    loginPanelBackgroundDarkDim: readBoundedNumber(
+      kvSettings['login-ui.login_panel_background_dark_dim'],
+      defaults.loginPanelBackgroundDarkDim,
+      0,
+      100
+    ),
+    brandPanelImageDarkDim: readBoundedNumber(
+      kvSettings['login-ui.brand_panel_image_dark_dim'],
+      defaults.brandPanelImageDarkDim,
+      0,
+      100
+    ),
+    backgroundImageGrayscale: readBoolean(
+      kvSettings['login-ui.background_image_grayscale'],
+      defaults.backgroundImageGrayscale
+    ),
+    backgroundImageFilters:
+      kvSettings['login-ui.background_image_filters'] === undefined
+        ? defaults.backgroundImageFilters
+        : parseLoginUIImageFilters(kvSettings['login-ui.background_image_filters']),
+    loginPanelBackgroundFilters:
+      kvSettings['login-ui.login_panel_background_filters'] === undefined
+        ? defaults.loginPanelBackgroundFilters
+        : parseLoginUIImageFilters(kvSettings['login-ui.login_panel_background_filters']),
+    brandPanelImageFilters:
+      kvSettings['login-ui.brand_panel_image_filters'] === undefined
+        ? defaults.brandPanelImageFilters
+        : parseLoginUIImageFilters(kvSettings['login-ui.brand_panel_image_filters']),
     loginPanelBackgroundImageUrl: isValidLoginUIImageUrl(
       kvSettings['login-ui.login_panel_background_image_url']
     )
       ? kvSettings['login-ui.login_panel_background_image_url']!
       : defaults.loginPanelBackgroundImageUrl,
+    brandPanelImageUrl: isValidLoginUIImageUrl(kvSettings['login-ui.brand_panel_image_url'])
+      ? kvSettings['login-ui.brand_panel_image_url']!
+      : defaults.brandPanelImageUrl,
+    brandPanelImageOpacity: readBoundedNumber(
+      kvSettings['login-ui.brand_panel_image_opacity'],
+      defaults.brandPanelImageOpacity,
+      0,
+      100
+    ),
+    brandPanelImageGrayscale: readBoolean(
+      kvSettings['login-ui.brand_panel_image_grayscale'],
+      defaults.brandPanelImageGrayscale
+    ),
     customCss: readCustomCss(kvSettings['login-ui.custom_css'], defaults.customCss),
     headerEnabled: readBoolean(kvSettings['login-ui.header_enabled'], defaults.headerEnabled),
     subtitleEnabled: readBoolean(kvSettings['login-ui.subtitle_enabled'], defaults.subtitleEnabled),
@@ -1144,15 +1639,7 @@ function resolveLoginUIFromKVSettings(
     ),
     topbarPosition: readEnum(
       kvSettings['login-ui.topbar_position'],
-      [
-        'below_card',
-        'in_card',
-        'top_right',
-        'bottom_left',
-        'bottom_center',
-        'bottom_right',
-        'hidden',
-      ],
+      LOGIN_UI_TOPBAR_POSITIONS,
       readEnum(
         kvSettings['login-ui.language_switcher_position'],
         ['below_card', 'top_right', 'hidden'],
@@ -1182,7 +1669,18 @@ function resolveLoginUIFromKVSettings(
       ['simple', 'bar'],
       defaults.footerStyle
     ),
+    headerAlign: readEnum(
+      kvSettings['login-ui.header_align'],
+      LOGIN_UI_BAR_ALIGNS,
+      defaults.headerAlign
+    ),
+    footerAlign: readEnum(
+      kvSettings['login-ui.footer_align'],
+      LOGIN_UI_BAR_ALIGNS,
+      defaults.footerAlign
+    ),
     splitFrame: readEnum(kvSettings['login-ui.split_frame'], ['full', 'card'], defaults.splitFrame),
+    formFrame: readEnum(kvSettings['login-ui.form_frame'], ['full', 'card'], defaults.formFrame),
     splitPanelSide: readEnum(
       kvSettings['login-ui.split_panel_side'],
       ['left', 'right'],
@@ -1211,6 +1709,10 @@ function resolveLoginUIFromKVSettings(
       defaults.loginPanelBackgroundOpacity,
       0,
       100
+    ),
+    loginPanelBackgroundGrayscale: readBoolean(
+      kvSettings['login-ui.login_panel_background_grayscale'],
+      defaults.loginPanelBackgroundGrayscale
     ),
     brandContentMode: readEnum(
       kvSettings['login-ui.brand_content_mode'],
@@ -1251,6 +1753,7 @@ function resolveLoginUIFromKVSettings(
             alt?: string;
           }>(kvSettings['login-ui.custom_blocks']),
   };
+  return resolved;
 }
 
 async function applyClientLoginUIOverride(
@@ -1284,9 +1787,11 @@ async function getLoginUISettings(
   clientId?: string | null
 ): Promise<LoginUIResolved> {
   const defaults: LoginUIResolved = {
+    liteLogo: null,
     theme: DEFAULT_UI_CONFIG.theme,
-    themeTemplate: DEFAULT_UI_CONFIG.themeTemplate,
-    pageLayout: DEFAULT_UI_CONFIG.pageTemplate.layout,
+    themeFixed: DEFAULT_UI_CONFIG.themeFixed,
+    template: DEFAULT_UI_CONFIG.pageTemplate.template,
+    palette: DEFAULT_UI_CONFIG.pageTemplate.palette,
     fontFamily: DEFAULT_UI_CONFIG.pageTemplate.fontFamily,
     fontScale: DEFAULT_UI_CONFIG.pageTemplate.fontScale,
     backgroundColor: DEFAULT_UI_CONFIG.pageTemplate.backgroundColor,
@@ -1294,11 +1799,28 @@ async function getLoginUISettings(
     titleColor: DEFAULT_UI_CONFIG.pageTemplate.titleColor,
     textColor: DEFAULT_UI_CONFIG.pageTemplate.textColor,
     copyColor: DEFAULT_UI_CONFIG.pageTemplate.copyColor,
+    formAreaColor: DEFAULT_UI_CONFIG.pageTemplate.formAreaColor,
+    brandPanelBackgroundColor: DEFAULT_UI_CONFIG.pageTemplate.brandPanelBackgroundColor,
+    fieldColor: DEFAULT_UI_CONFIG.pageTemplate.fieldColor,
+    secondaryButtonColor: DEFAULT_UI_CONFIG.pageTemplate.secondaryButtonColor,
+    themeToggleBackgroundColor: DEFAULT_UI_CONFIG.pageTemplate.themeToggleBackgroundColor,
+    languageSelectBackgroundColor: DEFAULT_UI_CONFIG.pageTemplate.languageSelectBackgroundColor,
+    linkColor: DEFAULT_UI_CONFIG.pageTemplate.linkColor,
+    headerBackgroundColor: DEFAULT_UI_CONFIG.pageTemplate.headerBackgroundColor,
+    headerTextColor: DEFAULT_UI_CONFIG.pageTemplate.headerTextColor,
+    footerBackgroundColor: DEFAULT_UI_CONFIG.pageTemplate.footerBackgroundColor,
+    footerTextColor: DEFAULT_UI_CONFIG.pageTemplate.footerTextColor,
+    darkColors: { ...DEFAULT_UI_CONFIG.pageTemplate.darkColors },
+    darkColorsSet: false,
+    darkImages: null,
+    darkImagesSet: false,
     brandName: DEFAULT_UI_CONFIG.branding.brandName,
+    headerName: DEFAULT_UI_CONFIG.branding.headerName,
     logoUrl: DEFAULT_UI_CONFIG.branding.logoUrl,
     faviconUrl: DEFAULT_UI_CONFIG.branding.faviconUrl,
     thumbnailUrl: DEFAULT_UI_CONFIG.appearance.thumbnailUrl,
     logoDisplay: DEFAULT_UI_CONFIG.pageTemplate.logoDisplay,
+    brandPanelLogoDisplay: DEFAULT_UI_CONFIG.pageTemplate.brandPanelLogoDisplay,
     logoLayout: DEFAULT_UI_CONFIG.pageTemplate.logoLayout,
     brandPanelTitle: DEFAULT_UI_CONFIG.pageTemplate.brandPanelTitle,
     brandPanelText: DEFAULT_UI_CONFIG.pageTemplate.brandPanelText,
@@ -1307,7 +1829,18 @@ async function getLoginUISettings(
     primaryLocales: null,
     showEnglishLanguageNames: DEFAULT_UI_CONFIG.showEnglishLanguageNames,
     backgroundImageUrl: DEFAULT_UI_CONFIG.appearance.backgroundImageUrl,
+    backgroundImageOpacity: DEFAULT_UI_CONFIG.appearance.backgroundImageOpacity,
+    backgroundImageDarkDim: DEFAULT_UI_CONFIG.appearance.backgroundImageDarkDim,
+    loginPanelBackgroundDarkDim: DEFAULT_UI_CONFIG.appearance.loginPanelBackgroundDarkDim,
+    brandPanelImageDarkDim: DEFAULT_UI_CONFIG.appearance.brandPanelImageDarkDim,
+    backgroundImageGrayscale: DEFAULT_UI_CONFIG.appearance.backgroundImageGrayscale,
+    backgroundImageFilters: [...DEFAULT_UI_CONFIG.appearance.backgroundImageFilters],
+    loginPanelBackgroundFilters: [...DEFAULT_UI_CONFIG.appearance.loginPanelBackgroundImageFilters],
+    brandPanelImageFilters: [...DEFAULT_UI_CONFIG.appearance.brandPanelImageFilters],
     loginPanelBackgroundImageUrl: DEFAULT_UI_CONFIG.appearance.loginPanelBackgroundImageUrl,
+    brandPanelImageUrl: DEFAULT_UI_CONFIG.appearance.brandPanelImageUrl,
+    brandPanelImageOpacity: DEFAULT_UI_CONFIG.appearance.brandPanelImageOpacity,
+    brandPanelImageGrayscale: DEFAULT_UI_CONFIG.appearance.brandPanelImageGrayscale,
     customCss: DEFAULT_UI_CONFIG.appearance.customCss,
     headerEnabled: DEFAULT_UI_CONFIG.pageTemplate.headerEnabled,
     subtitleEnabled: DEFAULT_UI_CONFIG.pageTemplate.subtitleEnabled,
@@ -1320,7 +1853,10 @@ async function getLoginUISettings(
     languageSwitcherPosition: DEFAULT_UI_CONFIG.pageTemplate.languageSwitcherPosition,
     headerStyle: DEFAULT_UI_CONFIG.pageTemplate.headerStyle,
     footerStyle: DEFAULT_UI_CONFIG.pageTemplate.footerStyle,
+    headerAlign: DEFAULT_UI_CONFIG.pageTemplate.headerAlign,
+    footerAlign: DEFAULT_UI_CONFIG.pageTemplate.footerAlign,
     splitFrame: DEFAULT_UI_CONFIG.pageTemplate.splitFrame,
+    formFrame: DEFAULT_UI_CONFIG.pageTemplate.formFrame,
     splitPanelSide: DEFAULT_UI_CONFIG.pageTemplate.splitPanelSide,
     splitPanelWidth: DEFAULT_UI_CONFIG.pageTemplate.splitPanelWidth,
     splitBackgroundMode: DEFAULT_UI_CONFIG.pageTemplate.splitBackgroundMode,
@@ -1328,6 +1864,7 @@ async function getLoginUISettings(
     loginPanelBackgroundGradientColor:
       DEFAULT_UI_CONFIG.pageTemplate.loginPanelBackgroundGradientColor,
     loginPanelBackgroundOpacity: DEFAULT_UI_CONFIG.pageTemplate.loginPanelBackgroundOpacity,
+    loginPanelBackgroundGrayscale: DEFAULT_UI_CONFIG.pageTemplate.loginPanelBackgroundGrayscale,
     brandContentMode: DEFAULT_UI_CONFIG.pageTemplate.brandContentMode,
     brandPosition: DEFAULT_UI_CONFIG.pageTemplate.brandPosition,
     brandAlign: DEFAULT_UI_CONFIG.pageTemplate.brandAlign,
@@ -1388,6 +1925,7 @@ function isValidHttpsUrl(url: string | undefined): boolean {
 function isValidLoginUIImageUrl(url: string | undefined): boolean {
   if (!url || typeof url !== 'string') return false;
   if (url.length > MAX_URL_LENGTH) return false;
+  if (isLoginUiPresetAssetPath(url)) return true;
   if (url.startsWith('/api/assets/')) {
     return /^\/api\/assets\/[A-Za-z0-9_-]{1,128}\/login-ui\/(?:logo|background|panel-background|favicon|thumbnail)\/[A-Za-z0-9._-]+\.(?:gif|ico|jpe?g|png|webp)$/u.test(
       url
@@ -1652,6 +2190,69 @@ async function fetchSAMLLoginProviders(
   }
 }
 
+/**
+ * "Sign in through this federation": one entry per source that can serve IdPs to this tenant's
+ * users (active, verified, automatic for the IdP role, not expired). The entry starts the SAML
+ * federation hop, which leads to the institution picker or the source's Discovery Service. The
+ * sign-in and sign-up switches are filed under `saml-federation:<sourceId>`, on by default;
+ * re-authentication is not offered (it asks one known IdP for a new login).
+ */
+async function fetchSAMLFederationLoginSources(
+  env: Env,
+  tenantId: string
+): Promise<ExternalLoginProvider[]> {
+  try {
+    const admin = requireDedicatedAdminDatabaseAdapter(
+      env,
+      'authentication-methods-saml-federation'
+    );
+    const rows = await admin.query<{
+      id: string;
+      display_name: string;
+      protocol_payload_json: string | null;
+    }>(
+      `SELECT s.id, s.display_name, s.protocol_payload_json
+         FROM federation_trust_sources s
+         JOIN federation_metadata_documents d
+           ON d.tenant_id = s.tenant_id AND d.id = s.active_metadata_document_id
+          AND d.document_type = 'saml_aggregate_runtime_snapshot'
+          AND d.validation_state = 'valid'
+        WHERE s.tenant_id = ? AND s.lifecycle_state = 'active'
+        ORDER BY s.display_name ASC, s.id ASC
+        LIMIT ?`,
+      [tenantId, MAX_EXTERNAL_LOGIN_PROVIDERS]
+    );
+    return rows
+      .filter(
+        (row) =>
+          row.id &&
+          row.display_name &&
+          isFederationSourceServable(row.protocol_payload_json, 'saml_idp')
+      )
+      .map((row) => ({
+        id: `saml-federation:${truncateString(row.id)}`,
+        stableId: row.id,
+        name: truncateString(row.display_name),
+        type: 'saml',
+        startMode: 'saml_sp',
+        enabled: true,
+        loginEnabled: true,
+        signupEnabled: true,
+        reauthEnabled: false,
+        accountLinkEnabled: true,
+        autoLinkEmail: true,
+        startUrl: buildSAMLFederationStartUrl(row.id),
+      }));
+  } catch {
+    return [];
+  }
+}
+
+function buildSAMLFederationStartUrl(sourceId: string): string {
+  const params = new URLSearchParams({ federation: sourceId });
+  return `/saml/sp/login?${params.toString()}`;
+}
+
 function getSAMLProviderLogoUrl(configJson: string): string | undefined {
   try {
     const config = JSON.parse(configJson) as { logoUrl?: string };
@@ -1743,6 +2344,8 @@ interface HumanVerificationPluginConfig extends Record<string, unknown> {
 }
 
 interface BuiltInMethodsResolved {
+  /** The settings (the tenant's, or the platform's layer) could not be read: defaults stand in. */
+  unreadable?: boolean;
   passkeyLoginEnabled: boolean;
   passkeySignupEnabled: boolean;
   passkeyReauthEnabled: boolean;
@@ -1760,10 +2363,40 @@ interface BuiltInMethodsResolved {
   totpRequirementMode: 'optional' | 'required';
 }
 
-async function resolveBuiltInAuthenticationMethods(
+export async function resolveBuiltInAuthenticationMethods(
   env: Env,
   tenantId: string
 ): Promise<BuiltInMethodsResolved> {
+  try {
+    const kvJson = await env.SETTINGS?.get(`settings:tenant:${tenantId}:authentication-methods`);
+    const stored: unknown = kvJson ? JSON.parse(kvJson) : {};
+    if (!stored || typeof stored !== 'object' || Array.isArray(stored)) {
+      return { ...builtInAuthenticationMethodsFromSettings(null), unreadable: true };
+    }
+    // The platform's Default methods under the tenant's (default-profile-layer.ts).
+    // Read afresh: this answer is cached under the current revision (up to a day), so it must not
+    // be made from a platform document an isolate read before the change that bumped it.
+    const layered = await layerTenantSettingsDocument(
+      env,
+      'authentication-methods',
+      stored as Record<string, unknown>,
+      { fresh: true }
+    );
+    return builtInAuthenticationMethodsFromSettings(layered);
+  } catch {
+    // Read as the defaults, and marked: an answer made from them is not cached.
+    return { ...builtInAuthenticationMethodsFromSettings(null), unreadable: true };
+  }
+}
+
+/**
+ * The built-in methods an authentication-methods document turns on, with the defaults and the
+ * older single switches applied. Takes the document, so a change can be judged before it is
+ * saved (the lite Login UI guard).
+ */
+export function builtInAuthenticationMethodsFromSettings(
+  kvSettings: AuthenticationMethodKVSettings | null
+): BuiltInMethodsResolved {
   // Where the tenant sets none: passkeys on, email codes off.
   const passkeyDefault = true;
   const emailCodeDefault = false;
@@ -1785,11 +2418,8 @@ async function resolveBuiltInAuthenticationMethods(
     totpRequirementMode: 'optional',
   };
 
-  try {
-    const kvJson = await env.SETTINGS?.get(`settings:tenant:${tenantId}:authentication-methods`);
-    if (!kvJson) return defaults;
-
-    const kvSettings = JSON.parse(kvJson) as AuthenticationMethodKVSettings;
+  if (!kvSettings) return defaults;
+  {
     const legacyPasskeyEnabled = kvSettings['authentication-methods.passkey.enabled'];
     const legacyEmailOtpEnabled = kvSettings['authentication-methods.email_otp.enabled'];
     const legacyTotpEnabled = kvSettings['authentication-methods.totp.enabled'];
@@ -1854,8 +2484,6 @@ async function resolveBuiltInAuthenticationMethods(
           : defaults.totpDefaultAcr,
       totpRequirementMode: totpRequirementPolicy.mode,
     };
-  } catch {
-    return defaults;
   }
 }
 
@@ -1874,7 +2502,7 @@ function parseTotpRequirementPolicy(value: unknown): { mode: 'optional' | 'requi
   return { mode: 'optional' };
 }
 
-async function resolveDirectoryPasswordMethod(
+export async function resolveDirectoryPasswordMethod(
   env: Env,
   tenantId: string
 ): Promise<DirectoryPasswordResolved> {
@@ -2201,20 +2829,37 @@ function applyExternalProviderUsage(
     .filter((provider) => provider.enabled);
 }
 
+/** The pre-palette `themeTemplate` value for a palette and template, kept for older Login UI builds. */
+function deriveLegacyThemeTemplate(
+  palette: LoginUIPaletteId,
+  template: LoginUITemplateId
+): UIConfig['themeTemplate'] {
+  if (palette === 'classic') return 'classic';
+  // The theme template accompanies the independent palette and layout settings.
+  if (palette === 'swiss-grid') return 'fullbleed-glass';
+  return template === 'split' ? 'split-brand-panel' : 'clean';
+}
+
 /**
  * Build UI config from resolved Login UI settings
  */
-function buildUIConfig(loginUI: LoginUIResolved): UIConfig {
+function buildUIConfig(loginUI: LoginUIResolved, liteMode: UIConfig['lite']['mode']): UIConfig {
   return {
+    lite: { mode: liteMode, logo: liteMode === 'always' ? loginUI.liteLogo : null },
     theme: loginUI.theme,
-    themeTemplate: loginUI.themeTemplate,
+    // A fixed mode needs a mode to fix: with `auto` the visitor's device decides (see the catalog).
+    themeFixed: loginUI.themeFixed && loginUI.theme !== 'auto',
+    themeTemplate: deriveLegacyThemeTemplate(loginUI.palette, loginUI.template),
     branding: {
       logoUrl: loginUI.logoUrl,
       faviconUrl: loginUI.faviconUrl,
       brandName: loginUI.brandName,
+      headerName: loginUI.headerName,
     },
     pageTemplate: {
-      layout: loginUI.pageLayout,
+      template: loginUI.template,
+      palette: loginUI.palette,
+      layout: loginUI.template === 'split' ? 'split_panel' : 'centered_card',
       fontFamily: loginUI.fontFamily,
       fontScale: loginUI.fontScale,
       backgroundColor: loginUI.backgroundColor,
@@ -2222,7 +2867,20 @@ function buildUIConfig(loginUI: LoginUIResolved): UIConfig {
       titleColor: loginUI.titleColor,
       textColor: loginUI.textColor,
       copyColor: loginUI.copyColor,
+      formAreaColor: loginUI.formAreaColor,
+      brandPanelBackgroundColor: loginUI.brandPanelBackgroundColor,
+      fieldColor: loginUI.fieldColor,
+      secondaryButtonColor: loginUI.secondaryButtonColor,
+      themeToggleBackgroundColor: loginUI.themeToggleBackgroundColor,
+      languageSelectBackgroundColor: loginUI.languageSelectBackgroundColor,
+      linkColor: loginUI.linkColor,
+      headerBackgroundColor: loginUI.headerBackgroundColor,
+      headerTextColor: loginUI.headerTextColor,
+      footerBackgroundColor: loginUI.footerBackgroundColor,
+      footerTextColor: loginUI.footerTextColor,
+      darkColors: servedDarkColors(loginUI),
       logoDisplay: loginUI.logoDisplay,
+      brandPanelLogoDisplay: loginUI.brandPanelLogoDisplay,
       logoLayout: loginUI.logoLayout,
       headerEnabled: loginUI.headerEnabled,
       subtitleEnabled: loginUI.subtitleEnabled,
@@ -2235,13 +2893,17 @@ function buildUIConfig(loginUI: LoginUIResolved): UIConfig {
       languageSwitcherPosition: loginUI.languageSwitcherPosition,
       headerStyle: loginUI.headerStyle,
       footerStyle: loginUI.footerStyle,
+      headerAlign: loginUI.headerAlign,
+      footerAlign: loginUI.footerAlign,
       splitFrame: loginUI.splitFrame,
+      formFrame: loginUI.formFrame,
       splitPanelSide: loginUI.splitPanelSide,
       splitPanelWidth: loginUI.splitPanelWidth,
       splitBackgroundMode: loginUI.splitBackgroundMode,
       loginPanelBackgroundColor: loginUI.loginPanelBackgroundColor,
       loginPanelBackgroundGradientColor: loginUI.loginPanelBackgroundGradientColor,
       loginPanelBackgroundOpacity: loginUI.loginPanelBackgroundOpacity,
+      loginPanelBackgroundGrayscale: loginUI.loginPanelBackgroundGrayscale,
       brandContentMode: loginUI.brandContentMode,
       brandPosition: loginUI.brandPosition,
       brandAlign: loginUI.brandAlign,
@@ -2250,7 +2912,25 @@ function buildUIConfig(loginUI: LoginUIResolved): UIConfig {
     },
     appearance: {
       backgroundImageUrl: loginUI.backgroundImageUrl,
+      darkImages: loginUI.darkImagesSet ? loginUI.darkImages : null,
+      backgroundImageOpacity: loginUI.backgroundImageOpacity,
+      backgroundImageDarkDim: loginUI.backgroundImageDarkDim,
+      loginPanelBackgroundDarkDim: loginUI.loginPanelBackgroundDarkDim,
+      brandPanelImageDarkDim: loginUI.brandPanelImageDarkDim,
+      backgroundImageGrayscale: loginUI.backgroundImageGrayscale,
+      backgroundImageFilters: loginUI.backgroundImageFilters,
+      loginPanelBackgroundImageFilters: withLegacyGrayscale(
+        loginUI.loginPanelBackgroundFilters,
+        loginUI.loginPanelBackgroundGrayscale
+      ),
+      brandPanelImageFilters: withLegacyGrayscale(
+        loginUI.brandPanelImageFilters,
+        loginUI.brandPanelImageGrayscale
+      ),
       loginPanelBackgroundImageUrl: loginUI.loginPanelBackgroundImageUrl,
+      brandPanelImageUrl: loginUI.brandPanelImageUrl,
+      brandPanelImageOpacity: loginUI.brandPanelImageOpacity,
+      brandPanelImageGrayscale: loginUI.brandPanelImageGrayscale,
       thumbnailUrl: loginUI.thumbnailUrl,
       customCss: loginUI.customCss,
       headerText: loginUI.headerText,
@@ -2312,6 +2992,29 @@ async function resolveSelfServiceUIConfig(
  * Resolve cache TTL from KV → env → default
  * Priority: KV (SETTINGS) → env (AUTHENTICATION_METHODS_CACHE_TTL) → DEFAULT_CACHE_TTL
  */
+/**
+ * The tenant's lite Login UI mode for the Login UI's routing. The answer is kept (edge cache, per
+ * revision), so it is read from the store, not from a runtime cache that can be seconds behind a
+ * switch. When the store cannot be read, the runtimes' answer is used (`authoritative: false`) and
+ * the response is not kept: `unknown` when even that cannot tell (the Login UI must not guess
+ * which UI to serve), `off` for a tenant that was never lite.
+ */
+async function readLiteModeForResponse(
+  env: Env,
+  tenantId: string
+): Promise<{ mode: UIConfig['lite']['mode']; authoritative: boolean }> {
+  try {
+    return { mode: await readLiteModeAuthoritative(env, tenantId), authoritative: true };
+  } catch (error) {
+    createLogger()
+      .module('LOGIN-METHODS')
+      .warn('Lite policy unreadable for the authentication methods answer', {
+        errorType: error instanceof Error ? error.name : 'Unknown',
+      });
+    return { mode: await readLiteModeState(env, tenantId), authoritative: false };
+  }
+}
+
 async function resolveCacheTTL(env: Env, tenantId: string): Promise<number> {
   // 1. Try KV (settings-v2) — tenant-aware
   try {
@@ -2354,7 +3057,7 @@ export async function getAuthenticationMethodsHandler(c: Context<{ Bindings: Env
   const timing = createAuthenticationMethodsDiagnosticTiming(c.req.raw);
 
   try {
-    const env = c.env as Env;
+    const env = c.env;
     const tenantId = getTenantIdFromContext(c);
     const requestedClientId = c.req.query('client_id')?.trim() || null;
     const forwardedHost = getRequestHost(c.req.raw);
@@ -2412,6 +3115,7 @@ export async function getAuthenticationMethodsHandler(c: Context<{ Bindings: Env
       samlAvailability,
       bridgeProviders,
       samlProviders,
+      federationProviders,
       configuredProviders,
       directoryPassword,
       humanVerification,
@@ -2423,6 +3127,9 @@ export async function getAuthenticationMethodsHandler(c: Context<{ Bindings: Env
         samlAvailabilityPromise.then(({ enabled }) =>
           enabled ? fetchSAMLLoginProviders(env, tenantId) : []
         ),
+        samlAvailabilityPromise.then(({ enabled }) =>
+          enabled ? fetchSAMLFederationLoginSources(env, tenantId) : []
+        ),
         fetchConfiguredExternalLoginProviders(env, tenantId),
         resolveDirectoryPasswordMethod(env, tenantId),
         resolveHumanVerificationMethod(env, tenantId),
@@ -2432,6 +3139,7 @@ export async function getAuthenticationMethodsHandler(c: Context<{ Bindings: Env
     const mergedProviders = mergeExternalLoginProviders([
       bridgeProviders,
       samlProviders,
+      federationProviders,
       configuredProviders,
     ]);
     const externalProviders = applyExternalProviderUsage(
@@ -2551,26 +3259,41 @@ export async function getAuthenticationMethodsHandler(c: Context<{ Bindings: Env
     };
 
     // Resolve Login UI settings and cache TTL in parallel (tenant-aware)
-    const [loginUISettings, selfServiceUI, cacheTTL] = await measureAuthenticationMethodsTiming(
-      timing,
-      'ui_config',
-      () =>
+    const [loginUISettings, selfServiceUI, cacheTTL, liteRead, banner] =
+      await measureAuthenticationMethodsTiming(timing, 'ui_config', () =>
         samlDrAll([
           getLoginUISettings(env, tenantId, requestedClientId),
           resolveSelfServiceUIConfig(env, tenantId),
           resolveCacheTTL(env, tenantId),
+          readLiteModeForResponse(env, tenantId),
+          // Unreadable settings read as off (a notice must never block sign-in). Read fresh: this
+          // answer is stored under the revision a save just moved, so an isolate's older copy of
+          // the setting must not end up there. Only a cache miss gets here.
+          readEnvironmentBanner(env, { fresh: true }),
         ])
-    );
+      );
+    const bannerNotice = environmentBannerNotice(banner);
+    const environmentBanner: EnvironmentBannerAnswer | undefined =
+      bannerNotice || banner.noindex
+        ? { ...(bannerNotice ?? {}), noindex: banner.noindex }
+        : undefined;
+    const liteMode = liteRead.mode;
     const ui = {
-      ...buildUIConfig(loginUISettings),
+      ...buildUIConfig(loginUISettings, liteMode),
       selfService: selfServiceUI,
     };
+    // An answer that could not read the lite policy is not kept: it would serve 503, or a mode the
+    // store did not say, until it expires.
+    // Nor is one made from method defaults that stood in for settings that could not be read.
+    const uncacheable =
+      samlAvailability.unreadable || !liteRead.authoritative || builtInMethods.unreadable === true;
 
     const response: AuthenticationMethodsResponse = {
       methods,
       ui,
+      ...(environmentBanner ? { environmentBanner } : {}),
       meta: {
-        cacheTTL: samlAvailability.unreadable ? 0 : cacheTTL,
+        cacheTTL: uncacheable ? 0 : cacheTTL,
         revision: new Date().toISOString(),
       },
     };
@@ -2578,18 +3301,18 @@ export async function getAuthenticationMethodsHandler(c: Context<{ Bindings: Env
     const httpResponse = buildAuthenticationMethodsJsonResponse(
       tenantId,
       response,
-      samlAvailability.unreadable ? 0 : cacheTTL,
+      uncacheable ? 0 : cacheTTL,
       edgeCacheTTL,
       edgeCacheRequest ? 'miss' : 'bypass',
-      samlAvailability.unreadable
+      uncacheable
     );
     // An answer made without the SAML switch is not kept: it would hide SAML until the cache expires.
-    if (edgeCache && edgeCacheRequest && edgeCacheTTL > 0 && !samlAvailability.unreadable) {
+    if (edgeCache && edgeCacheRequest && edgeCacheTTL > 0 && !uncacheable) {
       await measureAuthenticationMethodsTiming(timing, 'cache_put', () =>
         putAuthenticationMethodsEdgeCache(
           c,
           edgeCache,
-          edgeCacheRequest as Request,
+          edgeCacheRequest,
           httpResponse.clone(),
           edgeCacheTTL
         )

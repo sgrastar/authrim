@@ -149,7 +149,8 @@ function createMockDB(
             if (throwOnIpAllowlist) throw new Error('IP allowlist query failed');
             return { results: ipAllowlistEntries, success: true };
           }
-          if (sql.includes('admin_role_assignments')) {
+          // An admin's own and group assignments
+          if (sql.includes('admin_effective_role_assignments')) {
             return { results: roles, success: true };
           }
           if (sql.includes('admin_roles')) {
@@ -218,6 +219,69 @@ function createTestApp(
   app.get('/api/admin/me/session', (c) => {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const adminAuth = (c as any).get('adminAuth');
+    return c.json({ success: true, adminAuth });
+  });
+
+  app.post('/api/admin/logout', (c) => {
+    const adminAuth = (c as unknown as { get(key: string): unknown }).get('adminAuth');
+    return c.json({ success: true, adminAuth });
+  });
+
+  app.post('/api/admin/me/reauth/passkey/verify', (c) => {
+    const adminAuth = (c as unknown as { get(key: string): unknown }).get('adminAuth');
+    return c.json({ success: true, adminAuth });
+  });
+
+  app.post('/api/admin/me/step-up/receipts', (c) => {
+    const adminAuth = (c as unknown as { get(key: string): unknown }).get('adminAuth');
+    return c.json({ success: true, adminAuth });
+  });
+
+  app.post('/api/admin/me/reauth/second-factor/verify', (c) => {
+    const adminAuth = (c as unknown as { get(key: string): unknown }).get('adminAuth');
+    return c.json({ success: true, adminAuth });
+  });
+
+  app.post('/api/admin/me/second-factors/webauthn/options', (c) => {
+    const adminAuth = (c as unknown as { get(key: string): unknown }).get('adminAuth');
+    return c.json({ success: true, adminAuth });
+  });
+
+  for (const path of [
+    '/api/admin/me/second-factors/totp/enroll',
+    '/api/admin/me/second-factors/totp/enroll/verify',
+    '/api/admin/me/second-factors/totp/verify',
+  ]) {
+    app.post(path, (c) => {
+      const adminAuth = (c as unknown as { get(key: string): unknown }).get('adminAuth');
+      return c.json({ success: true, adminAuth });
+    });
+  }
+
+  for (const path of [
+    '/api/admin/me/keyring/enroll',
+    '/api/admin/me/keyring/step-up',
+    '/api/admin/me/keyring/enroll/g1:apac:0:vp_x/response',
+    '/api/admin/me/wallet-credentials/haip-offer',
+  ]) {
+    app.post(path, (c) => {
+      const adminAuth = (c as unknown as { get(key: string): unknown }).get('adminAuth');
+      return c.json({ success: true, adminAuth });
+    });
+  }
+
+  app.get('/api/admin/me/passkeys', (c) => {
+    const adminAuth = (c as unknown as { get(key: string): unknown }).get('adminAuth');
+    return c.json({ success: true, adminAuth });
+  });
+
+  app.post('/api/admin/me/second-factor-recovery/complete', (c) => {
+    const adminAuth = (c as unknown as { get(key: string): unknown }).get('adminAuth');
+    return c.json({ success: true, adminAuth });
+  });
+
+  app.get('/api/admin/me/notice-preferences', (c) => {
+    const adminAuth = (c as unknown as { get(key: string): unknown }).get('adminAuth');
     return c.json({ success: true, adminAuth });
   });
 
@@ -781,6 +845,8 @@ describe('adminAuthMiddleware', () => {
         userId: 'admin-user-123',
         authMethod: 'session',
         roles: ['ar_tenant_admin'],
+        // The tenant admin's end-user role delegation ceiling, from its role definition.
+        maxGrantTier: 2,
         tenantId: 'default',
         transportAuth: {
           authMethod: 'machine_access_token',
@@ -1629,6 +1695,84 @@ describe('adminAuthMiddleware', () => {
       );
     });
 
+    it.each([
+      [
+        'the last verified passkey',
+        { created_at: 1_000, mfa_verified_at: 1_000, passkey_verified_at: 5_000 },
+        5_000,
+        'credential-1',
+      ],
+      ['the sign-in time without passkey evidence', { created_at: 1_000 }, 1_000, undefined],
+      [
+        'a later MFA verification without passkey evidence',
+        { created_at: 1_000, mfa_verified_at: 3_000 },
+        3_000,
+        undefined,
+      ],
+    ])(
+      'reports %s as the authentication time',
+      async (_label, timestamps, expectedTime, expectedCredential) => {
+        const userId = 'admin-user-passkey-evidence';
+        const db = createMockDB({
+          session: {
+            ...createValidSession(userId),
+            mfa_verified: 1,
+            ...timestamps,
+            passkey_credential_id: 'passkey_verified_at' in timestamps ? 'credential-1' : null,
+          },
+          adminUser: createValidAdminUser(userId),
+          roles: createAdminRoles(['ar_tenant_admin']),
+        });
+        const app = createTestApp(createMockEnv({ DB: db }));
+
+        const response = await app.fetch(
+          new Request('http://localhost/api/admin/test', {
+            headers: { Cookie: `authrim_admin_session=${VALID_SESSION_ID}` },
+          })
+        );
+
+        expect(response.status).toBe(200);
+        const body = await response.json<{
+          adminAuth: { authenticationTimeMs?: number; passkeyCredentialId?: string };
+        }>();
+        expect(body.adminAuth.authenticationTimeMs).toBe(expectedTime);
+        expect(body.adminAuth.passkeyCredentialId).toBe(expectedCredential);
+      }
+    );
+
+    it.each([
+      [
+        'a verified second factor',
+        { second_factor_id: 'sf-1', second_factor_verified_at: 7_000 },
+        { secondFactorId: 'sf-1', secondFactorVerifiedAtMs: 7_000 },
+      ],
+      ['no second factor', {}, {}],
+      ['a factor without a verification time', { second_factor_id: 'sf-1' }, {}],
+    ])('reports %s from the session', async (_label, columns, expected) => {
+      const userId = 'admin-user-second-factor';
+      const db = createMockDB({
+        session: { ...createValidSession(userId), mfa_verified: 1, ...columns },
+        adminUser: createValidAdminUser(userId),
+        roles: createAdminRoles(['ar_tenant_admin']),
+      });
+      const app = createTestApp(createMockEnv({ DB: db }));
+
+      const response = await app.fetch(
+        new Request('http://localhost/api/admin/test', {
+          headers: { Cookie: `authrim_admin_session=${VALID_SESSION_ID}` },
+        })
+      );
+
+      expect(response.status).toBe(200);
+      const { adminAuth } = await response.json<{
+        adminAuth: { secondFactorId?: string; secondFactorVerifiedAtMs?: number };
+      }>();
+      expect({
+        secondFactorId: adminAuth.secondFactorId,
+        secondFactorVerifiedAtMs: adminAuth.secondFactorVerifiedAtMs,
+      }).toEqual({ secondFactorId: undefined, secondFactorVerifiedAtMs: undefined, ...expected });
+    });
+
     it('should include inherited admin role permissions in the session auth context', async () => {
       const userId = 'admin-user-inherited';
       const roles = [
@@ -2156,7 +2300,10 @@ describe('adminAuthMiddleware', () => {
       expect(data.error).toBe('invalid_request');
     });
 
-    it('should allow session status without a resolved tenant in multi-tenant mode', async () => {
+    it.each([
+      ['GET', '/api/admin/me/session'],
+      ['POST', '/api/admin/logout'],
+    ])('allows %s %s without a resolved tenant in multi-tenant mode', async (method, path) => {
       const userId = 'admin-user-session-status';
       const db = createMockDB({
         session: createValidSession(userId),
@@ -2171,7 +2318,8 @@ describe('adminAuthMiddleware', () => {
       });
       const app = createTestApp(env);
 
-      const request = new Request('https://unknown.example.com/api/admin/me/session', {
+      const request = new Request(`https://unknown.example.com${path}`, {
+        method,
         headers: {
           Host: 'unknown.example.com',
           Cookie: `authrim_admin_session=${VALID_SESSION_ID}`,
@@ -2180,6 +2328,92 @@ describe('adminAuthMiddleware', () => {
 
       const response = await app.fetch(request);
       expect(response.status).toBe(200);
+    });
+
+    it('keeps the session tenant for in-session re-authentication while another tenant is selected', async () => {
+      // An Agent login handoff session: it lives in the admin's tenant and targets another.
+      const userId = 'admin-user-reauth';
+      const db = createMockDB({
+        session: {
+          ...createValidSession(userId),
+          parent_session_id: 'parent-session',
+          derived_target_tenant_id: 'tenant-a',
+        },
+        parentSession: {
+          ...createValidSession(userId),
+          id: 'parent-session',
+          expires_at: Date.now() + 7_200_000,
+        },
+        adminUser: createValidAdminUser(userId),
+        roles: createAdminRoles(['ar_tenant_admin']),
+      });
+      const app = createTestApp(createMockEnv({ DB: db }), {}, 'tenant-a');
+      const call = (method: string, path: string) =>
+        app.fetch(
+          new Request(`http://localhost${path}`, {
+            method,
+            headers: { Cookie: `authrim_admin_session=${VALID_SESSION_ID}` },
+          })
+        );
+
+      type Body = { adminAuth: { tenantId: string; sessionTenantId?: string } };
+      const tenantOperation = await call('GET', '/api/admin/test');
+      const reauth = await call('POST', '/api/admin/me/reauth/passkey/verify');
+      const receipt = await call('POST', '/api/admin/me/step-up/receipts');
+      const secondFactor = await call('POST', '/api/admin/me/reauth/second-factor/verify');
+      const enrollment = await call('POST', '/api/admin/me/second-factors/webauthn/options');
+      const totpEnroll = await call('POST', '/api/admin/me/second-factors/totp/enroll');
+      const totpConfirm = await call('POST', '/api/admin/me/second-factors/totp/enroll/verify');
+      const totpVerify = await call('POST', '/api/admin/me/second-factors/totp/verify');
+      const recovery = await call('POST', '/api/admin/me/second-factor-recovery/complete');
+      const keyringEnroll = await call('POST', '/api/admin/me/keyring/enroll');
+      const keyringStepUp = await call('POST', '/api/admin/me/keyring/step-up');
+      const keyringResponse = await call(
+        'POST',
+        '/api/admin/me/keyring/enroll/g1:apac:0:vp_x/response'
+      );
+      const passkeys = await call('GET', '/api/admin/me/passkeys');
+      const walletOffer = await call('POST', '/api/admin/me/wallet-credentials/haip-offer');
+      const preferences = await call('GET', '/api/admin/me/notice-preferences');
+
+      expect(tenantOperation.status).toBe(200);
+      // A tenant route acts on the selected tenant but still knows where the session lives.
+      expect((await tenantOperation.json<Body>()).adminAuth).toMatchObject({
+        tenantId: 'tenant-a',
+        sessionTenantId: 'default',
+      });
+      expect(reauth.status).toBe(200);
+      expect((await reauth.json<Body>()).adminAuth.tenantId).toBe('default');
+      expect(receipt.status).toBe(200);
+      expect((await receipt.json<Body>()).adminAuth).toMatchObject({
+        tenantId: 'default',
+        sessionTenantId: 'default',
+      });
+      expect(secondFactor.status).toBe(200);
+      expect((await secondFactor.json<Body>()).adminAuth.tenantId).toBe('default');
+      expect(enrollment.status).toBe(200);
+      expect((await enrollment.json<Body>()).adminAuth.tenantId).toBe('default');
+      // The authenticator app routes are the admin's own as well, under the session's tenant.
+      for (const response of [totpEnroll, totpConfirm, totpVerify]) {
+        expect(response.status).toBe(200);
+        expect((await response.json<Body>()).adminAuth.tenantId).toBe('default');
+      }
+      expect(recovery.status).toBe(200);
+      expect((await recovery.json<Body>()).adminAuth.tenantId).toBe('default');
+      // Keyring enrolment and step-up are the admin's own routes too: no 401 on a tenant host.
+      for (const response of [
+        keyringEnroll,
+        keyringStepUp,
+        keyringResponse,
+        walletOffer,
+        passkeys,
+      ]) {
+        expect(response.status).toBe(200);
+        expect((await response.json<Body>()).adminAuth.tenantId).toBe('default');
+      }
+      // Notice email choices belong to the admin, kept under the session's own tenant.
+      expect(preferences.status).toBe(200);
+      expect((await preferences.json<Body>()).adminAuth.tenantId).toBe('default');
     });
 
     it('treats only a bounded central login-handoff approval path as platform-scoped', async () => {

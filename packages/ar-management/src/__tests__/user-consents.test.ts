@@ -71,6 +71,8 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
   return {
     ...actual,
     introspectTokenFromContext: mockIntrospectTokenFromContext,
+    // The token's client (the real read needs a request cache).
+    introspectedTokenClient: async () => ({ subject_type: 'public' }),
     getSessionStoreBySessionId: mockGetSessionStoreBySessionId,
     getTenantIdFromContext: mockGetTenantIdFromContext,
     createAuthContextFromHono: mockCreateAuthContextFromHono,
@@ -108,6 +110,10 @@ function createConsentDatabase() {
       client_id TEXT NOT NULL,
       scope TEXT NOT NULL,
       granted_at INTEGER NOT NULL,
+      updated_at INTEGER,
+      release_approved_json TEXT,
+      release_declined_json TEXT,
+      release_decided_at INTEGER,
       UNIQUE (tenant_id, user_id, client_id)
     );
     CREATE TABLE consent_history (
@@ -118,7 +124,8 @@ function createConsentDatabase() {
       action TEXT NOT NULL,
       scopes_before TEXT,
       scopes_after TEXT,
-      created_at INTEGER NOT NULL
+      created_at INTEGER NOT NULL,
+      metadata_json TEXT
     );
     CREATE TABLE oauth_client_consent_revocations (
       tenant_id TEXT NOT NULL,
@@ -309,6 +316,27 @@ describe('User Consents API', () => {
       expect(mockIntrospectTokenFromContext).toHaveBeenCalled();
     });
 
+    it('acts for the account a pairwise app’s token is for, never the sub it was given', async () => {
+      mockIntrospectTokenFromContext.mockResolvedValue({
+        valid: true,
+        claims: { sub: 'sub-the-app-was-given', authrim_subject_ref: 'sr1.a.b' },
+        accountUserId: 'user-real',
+      });
+      mockCoreAdapter.query.mockResolvedValue([]);
+      const c = createMockContext({
+        headers: { Authorization: 'Bearer valid-token' },
+      }) as never;
+
+      const response = await userConsentsListHandler(c);
+
+      expect(response.status).toBe(200);
+      expect(mockIntrospectTokenFromContext).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({ allowSubjectReference: true })
+      );
+      expect(mockResolveAccountDataContextFromHono).toHaveBeenCalledWith(c, 'user-real');
+    });
+
     it('should authenticate with the authrim_session cookie', async () => {
       const mockSessionStore = {
         getSessionRpc: vi.fn().mockResolvedValue({
@@ -427,6 +455,10 @@ describe('User Consents API', () => {
           privacy_policy_version: 'v1.0.0',
           tos_version: 'v1.5.0',
           consent_version: 2,
+          release_approved_json: JSON.stringify(['email']),
+          release_declined_json: JSON.stringify([]),
+          release_basis: 'user',
+          release_decided_at: 1700000000000,
         },
       ]);
       mockTenantMetadataAdapter.query.mockResolvedValue([
@@ -459,6 +491,12 @@ describe('User Consents API', () => {
           privacyPolicyVersion: 'v1.0.0',
           tosVersion: 'v1.5.0',
           consentVersion: 2,
+        },
+        informationRelease: {
+          basis: 'user',
+          approved: ['email'],
+          declined: [],
+          decidedAt: 1700000000000,
         },
       });
     });
@@ -605,6 +643,40 @@ describe('User Consents API', () => {
           }),
         })
       );
+    });
+
+    it('keeps what the person had approved and declined in the withdrawal history', async () => {
+      const account = createConsentDatabase();
+      account.seedConsent('client-abc');
+      account.db
+        .prepare(
+          `UPDATE oauth_client_consents SET release_approved_json = '["name"]',
+             release_declined_json = '["email"]', release_decided_at = 1`
+        )
+        .run();
+      mockCreateAccountAuthContextFromHono.mockReturnValueOnce({ coreAdapter: account.adapter });
+      mockCreateAuthContextFromHono.mockReturnValue({
+        coreAdapter: createConsentDatabase().adapter,
+      });
+
+      const response = await userConsentRevokeHandler(
+        createMockContext({
+          method: 'DELETE',
+          headers: { Authorization: 'Bearer token', 'Content-Type': 'application/json' },
+          params: { clientId: 'client-abc' },
+          env: { REFRESH_TOKEN_ROTATOR: createRotatorNamespace(vi.fn()).namespace as never },
+        })
+      );
+
+      expect(response.status).toBe(200);
+      const [entry] = account.db
+        .prepare('SELECT metadata_json FROM consent_history')
+        .all() as Array<{
+        metadata_json: string | null;
+      }>;
+      expect(JSON.parse(entry?.metadata_json ?? 'null')).toEqual({
+        release: { approved: ['name'], declined: ['email'] },
+      });
     });
 
     it('changes nothing and fails when the withdrawal cannot be recorded', async () => {

@@ -34,7 +34,10 @@ import { decryptLogIcebergRecord } from './log-iceberg-record';
 import { createLogIcebergKeyResolver } from './log-iceberg-keys';
 import { logIcebergRecordId } from './log-iceberg-store';
 import { listCapturingTenantBackupTenantKeys } from './tenant-portability/r2-generation-retention';
-import { runTenantBackupCoveredEffect } from './tenant-portability/covered-mutation';
+import {
+  isTenantBackupMutationDeferred,
+  runTenantBackupCoveredEffect,
+} from './tenant-portability/covered-mutation';
 
 interface RetryHead {
   id: string;
@@ -210,6 +213,8 @@ export async function cleanupLogIcebergRetryPage(
           else result.retained++;
         });
       } catch (error) {
+        // A backup export asked background work to wait: no error, no later retry time.
+        if (isTenantBackupMutationDeferred(error)) continue;
         await lease.assert();
         const code =
           error instanceof Error && /^[a-z][a-z0-9_]{0,95}$/.test(error.message)

@@ -1,5 +1,5 @@
 <script module lang="ts">
-	import { defineMeta } from '@storybook/addon-svelte-csf';
+	import { defineMeta } from '@storybook/sveltekit';
 	import { expect, userEvent, within } from 'storybook/test';
 	import { sample } from '../stories/sample';
 	import CheckboxRow from './CheckboxRow.svelte';
@@ -126,6 +126,23 @@
 	{/snippet}
 </Story>
 
+<!-- One option can be closed on its own (it does not apply here) while the others stay open. -->
+<Story name="Checkbox row, one option closed">
+	{#snippet template()}
+		<div style="max-width: 720px">
+			<CheckboxRow
+				label="Grant types"
+				selected={['authorization_code']}
+				options={[
+					{ value: 'authorization_code', label: 'Authorization code' },
+					{ value: 'refresh_token', label: 'Refresh token' },
+					{ value: 'client_credentials', label: 'Client credentials', disabled: true }
+				]}
+			/>
+		</div>
+	{/snippet}
+</Story>
+
 <Story
 	name="Check row"
 	play={async ({ canvasElement }) => {
@@ -158,7 +175,7 @@
 <!-- A narrow screen puts the name above the control. -->
 <Story
 	name="Narrow screen"
-	parameters={{ viewport: { defaultViewport: 'mobile1' } }}
+	globals={{ viewport: { value: 'mobile1', isRotated: false } }}
 	play={async ({ canvasElement }) => {
 		const canvas = within(canvasElement);
 		const control = canvas.getByRole('textbox', { name: 'Code' });

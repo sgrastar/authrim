@@ -17,6 +17,8 @@
 		variant?: 'icon' | 'plain';
 		/** Panel width when the content needs more than the default. */
 		width?: string;
+		/** The first-steps guide's mark (`data-guide`) for the trigger button itself. */
+		guide?: string;
 		trigger: Snippet;
 		children: Snippet<[{ close: () => void }]>;
 	}
@@ -27,6 +29,7 @@
 		disabled = false,
 		variant = 'plain',
 		width,
+		guide,
 		trigger,
 		children
 	}: Props = $props();
@@ -75,13 +78,19 @@
 		title={label}
 		aria-expanded={open}
 		aria-controls="{uid}-panel"
+		data-guide={guide}
 		disabled={disabled || busy()}
 		onclick={() => (open = !open)}
 	>
 		{@render trigger()}
 	</button>
 	{#if open}
-		<div class="popover__panel popover__panel--{align}" id="{uid}-panel" style:width>
+		<div
+			class="popover__panel popover__panel--{align}"
+			id="{uid}-panel"
+			style:width
+			style:max-width={width ? 'calc(100vw - 24px)' : undefined}
+		>
 			{@render children({ close: () => close(true) })}
 		</div>
 	{/if}
@@ -126,6 +135,7 @@
 		top: calc(100% + 7px);
 		z-index: var(--z-menu);
 		min-width: 264px;
+		/* A caller's width wins over this cap (the inline max-width then only keeps it on screen). */
 		max-width: min(320px, calc(100vw - 24px));
 		padding: 6px;
 		border: 1px solid var(--border);

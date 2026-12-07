@@ -22,6 +22,7 @@
 </script>
 
 <div class="card {className}" class:hoverable class:no-padding={noPadding} {...restProps}>
+	<span class="card-background-image" aria-hidden="true"></span>
 	{#if header}
 		<div class="card-header">
 			{@render header()}
@@ -43,7 +44,9 @@
 	/* The --card-* and --surface-* properties are unset (so the fallbacks apply) except where a
 	   page asks for flat, still surfaces: the account page (AccountShell) sets them. */
 	.card {
-		background: var(--card-surface, var(--bg-card));
+		/* A page that sets its own surface (the account page) keeps it; otherwise the tenant's form
+		   area colour, then the palette's. */
+		background: var(--card-surface, var(--login-form-area-color, var(--bg-card)));
 		backdrop-filter: var(--surface-backdrop-filter, var(--blur-sm));
 		-webkit-backdrop-filter: var(--surface-backdrop-filter, var(--blur-sm));
 		border-radius: var(--card-radius, var(--radius-xl));
@@ -56,6 +59,10 @@
 	.card.hoverable:hover {
 		box-shadow: var(--card-shadow, var(--shadow-md));
 		transform: var(--surface-hover-transform, translateY(-4px));
+	}
+
+	.card-background-image {
+		display: none;
 	}
 
 	.card-header {

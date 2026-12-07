@@ -319,22 +319,42 @@ class FakeRepository implements ControlRepository {
     now: number
   ): Promise<void> {
     plan.providerCreateState = 'issued';
+    plan.providerCreateIssuedAt = now;
     plan.providerResourceId = null;
     plan.providerIdentityCheckpointedAt = null;
     const stored = this.plans.get(plan.operationId);
     if (stored && stored !== plan) {
       stored.providerCreateState = 'issued';
+      stored.providerCreateIssuedAt = now;
       stored.providerResourceId = null;
       stored.providerIdentityCheckpointedAt = null;
     }
-    void now;
+  }
+
+  freshCheckpoint: {
+    providerCreateState: 'not_started' | 'issued' | 'identified';
+    providerResourceId: string | null;
+    providerCreateIssuedAt: number;
+  } | null = null;
+  releases = 0;
+
+  async readD1CreateCheckpoint(_lease: ProvisioningLease, plan: TenantShardPlan) {
+    return (
+      this.freshCheckpoint ?? {
+        providerCreateState: plan.providerCreateState,
+        providerResourceId: plan.providerResourceId,
+        providerCreateIssuedAt: plan.providerCreateIssuedAt ?? 0,
+      }
+    );
   }
 
   async markD1CreateDefinitelyRejected(
     _lease: ProvisioningLease,
     plan: TenantShardPlan,
-    now: number
+    now: number,
+    _expectedIssuedAt?: number
   ): Promise<void> {
+    this.releases += 1;
     plan.providerCreateState = 'not_started';
     plan.providerResourceId = null;
     plan.providerIdentityCheckpointedAt = null;
@@ -1223,6 +1243,69 @@ describe('ControlService tenant shard provisioning', () => {
     ).rejects.toThrow('control_tenant_shard_assignment_incomplete');
   });
 
+  it('does not choose a region when a tenant has two active residencies', async () => {
+    const repository = new FakeRepository();
+    repository.activeResidencies = [
+      {
+        residency_policy_id: 'residency-default',
+        residency_partition: 'jp',
+        jurisdiction: null,
+        location_hint: 'apac',
+        policy_generation: 1,
+      },
+      {
+        residency_policy_id: 'residency-eu',
+        residency_partition: 'eu',
+        jurisdiction: 'eu',
+        location_hint: null,
+        policy_generation: 2,
+      },
+    ];
+    const readTargets = vi.spyOn(repository, 'listActiveTenantShardTargets');
+    const service = new ControlService({ repository, env: env(), now: () => NOW });
+
+    await expect(
+      service.getTenantRegionShardPolicy({ tenantId: 'tenant-test' }, 'env-test')
+    ).rejects.toThrow('control_tenant_region_shard_residency_missing');
+    expect(readTargets).not.toHaveBeenCalled();
+  });
+
+  it('does not publish a provisioning region without its authoritative residency partition', async () => {
+    const repository = new FakeRepository();
+    repository.tenantPlacementPolicy = {
+      ...required(repository.tenantPlacementPolicy),
+      state: 'provisioning',
+    };
+    repository.partition = null;
+    repository.runtimeRouteTargets = (
+      ['tenant_core/default', 'tenant_core/users', 'tenant_pii'] as const
+    ).map((dataRole, index) => ({
+      shardId: `provisioning-shard-${index}`,
+      dataRole,
+      residencyPolicyId: 'residency-default',
+      residencyPartition: 'jp',
+      routeGeneration: 1,
+      bindingRef: `TDB_PROVISIONING_${index}`,
+      databaseId: `provisioning-database-${index}`,
+      databaseName: `provisioning-database-name-${index}`,
+      allocationScope: 'shared_pool' as const,
+      ownerTenantId: null,
+      assignmentGeneration: 1,
+    }));
+    const service = new ControlService({ repository, env: env(), now: () => NOW });
+
+    await expect(
+      service.getTenantProvisioningRegionShardPolicy(
+        {
+          tenantId: 'tenant-test',
+          residencyPolicyId: 'residency-default',
+          residencyPartition: 'jp',
+        },
+        'env-test'
+      )
+    ).rejects.toThrow('control_tenant_region_shard_residency_missing');
+  });
+
   it('fails closed for incomplete or wrong-owner runtime route targets', async () => {
     const repository = new FakeRepository();
     repository.tenantPlacementPolicy = {
@@ -1384,6 +1467,107 @@ describe('ControlService tenant shard provisioning', () => {
       lookupShards: [],
       tenantShards: [],
     });
+  });
+
+  it('rejects malformed tenant deletion requests before reading Control storage', async () => {
+    const repository = new FakeRepository();
+    const readFinalization = vi.spyOn(repository, 'getTenantDeletionFinalization');
+    const service = new ControlService({ repository, env: env(), now: () => NOW });
+
+    for (const [request, code] of [
+      [[], 'invalid_tenant_deletion_request'],
+      [
+        { tenantId: 'tenant-test', operationId: 'delete-1', unexpected: 'tenant-other' },
+        'invalid_tenant_deletion_request',
+      ],
+      [{ tenantId: 'tenant/other', operationId: 'delete-1' }, 'invalid_tenant_id'],
+      [{ tenantId: 'tenant-test', operationId: 'delete/other' }, 'invalid_operation_id'],
+    ] as const) {
+      await expect(service.getTenantDeletionInventory(request, 'env-test')).rejects.toThrow(
+        new RegExp(`^${code}$`, 'u')
+      );
+    }
+    expect(readFinalization).not.toHaveBeenCalled();
+  });
+
+  it('returns an existing deletion finalization without requiring a remaining tenant policy', async () => {
+    const repository = new FakeRepository();
+    repository.tenantPlacementPolicy = null;
+    repository.deletionFinalization = {
+      environmentId: 'env-test',
+      tenantId: 'tenant-test',
+      operationId: 'delete-1',
+      state: 'finalized',
+      finalizedAt: NOW - 1,
+    };
+    const readPolicy = vi.spyOn(repository, 'getTenantPlacementPolicy');
+    const readLookupShards = vi.spyOn(repository, 'listTenantDeletionLookupShards');
+    const service = new ControlService({ repository, env: env(), now: () => NOW });
+
+    await expect(
+      service.getTenantDeletionInventory(
+        { tenantId: 'tenant-test', operationId: 'delete-1' },
+        'env-test'
+      )
+    ).resolves.toEqual({
+      environmentId: 'env-test',
+      tenantId: 'tenant-test',
+      operationId: 'delete-1',
+      state: 'finalized',
+      lookupShards: [],
+      tenantShards: [],
+    });
+    expect(readPolicy).not.toHaveBeenCalled();
+    expect(readLookupShards).not.toHaveBeenCalled();
+  });
+
+  it('does not finalize deletion when lookup and tenant shard bindings collide', async () => {
+    const repository = new FakeRepository();
+    repository.deletionLookupShards = [
+      { lookupShardId: 'lookup-1', bindingRef: 'TDB_DELETE_0', status: 'active' },
+    ];
+    repository.deletionTenantShards = (
+      ['tenant_core/default', 'tenant_core/users', 'tenant_pii'] as const
+    ).map((dataRole, index) => ({
+      shardId: `delete-shard-${index}`,
+      dataRole,
+      residencyPolicyId: 'residency-default',
+      residencyPartition: 'jp',
+      bindingRef: `TDB_DELETE_${index}`,
+      status: 'active' as const,
+      allocationScope: 'shared_pool' as const,
+      ownerTenantId: null,
+    }));
+    const finalize = vi.spyOn(repository, 'finalizeTenantDeletionControlState');
+    const service = new ControlService({ repository, env: env(), now: () => NOW });
+
+    await expect(
+      service.finalizeTenantDeletionControlState(
+        { tenantId: 'tenant-test', operationId: 'delete-1' },
+        'env-test'
+      )
+    ).rejects.toThrow('control_tenant_deletion_inventory_invalid');
+    expect(finalize).not.toHaveBeenCalled();
+  });
+
+  it('does not list deletion shards after the tenant placement policy is retired', async () => {
+    const repository = new FakeRepository();
+    repository.tenantPlacementPolicy = {
+      ...required(repository.tenantPlacementPolicy),
+      state: 'retired',
+    };
+    const readLookupShards = vi.spyOn(repository, 'listTenantDeletionLookupShards');
+    const readTenantShards = vi.spyOn(repository, 'listTenantDeletionShards');
+    const service = new ControlService({ repository, env: env(), now: () => NOW });
+
+    await expect(
+      service.getTenantDeletionInventory(
+        { tenantId: 'tenant-test', operationId: 'delete-1' },
+        'env-test'
+      )
+    ).rejects.toThrow('control_tenant_deletion_policy_unavailable');
+    expect(readLookupShards).not.toHaveBeenCalled();
+    expect(readTenantShards).not.toHaveBeenCalled();
   });
 
   it('reuses healthy capacity without creating a Control operation', async () => {
@@ -1977,6 +2161,111 @@ describe('ControlService tenant shard provisioning', () => {
       expect.objectContaining({ totalFiles: 2, lastFilename: '002_index.sql' }),
       NOW
     );
+  });
+
+  describe('reconciling an issued create of unknown outcome', () => {
+    async function setup(input: { issuedAgoSeconds: number; existing: boolean }) {
+      const repository = new FakeRepository();
+      const planningService = new ControlService({ repository, env: env(), now: () => NOW });
+      const planned = await planningService.requestTenantShard(request({ dryRun: true }));
+      planned.plan.providerCreateState = 'issued';
+      planned.plan.providerCreateIssuedAt = NOW - input.issuedAgoSeconds;
+      repository.operations.set(planned.plan.operationId, {
+        ...operation(planned.plan),
+        status: 'waiting_retry',
+      });
+      repository.pending = [planned.plan];
+      const createD1Database = vi.fn(async (create: { name: string }) => ({
+        uuid: 'db-recreated',
+        name: create.name,
+        read_replication: { mode: 'disabled' as const },
+      }));
+      const service = new ControlService({
+        repository,
+        env: env(),
+        now: () => NOW,
+        createApiClient: () =>
+          controlApi({
+            listD1Databases: async () =>
+              input.existing ? [{ uuid: 'db-existing', name: planned.plan.databaseName }] : [],
+            createD1Database,
+          }),
+      });
+      return { repository, planned, service, createD1Database };
+    }
+
+    it('recreates once the safety delay has elapsed and the database is absent', async () => {
+      const { repository, planned, service, createD1Database } = await setup({
+        issuedAgoSeconds: 10 * 60,
+        existing: false,
+      });
+      await service.reconcilePending();
+      expect(createD1Database).toHaveBeenCalledTimes(1);
+      expect(planned.plan.providerResourceId).toBe('db-recreated');
+      expect(repository.operations.get(planned.plan.operationId)?.status).not.toBe('blocked');
+    });
+
+    it('keeps waiting before the safety delay and never creates', async () => {
+      const { repository, planned, service, createD1Database } = await setup({
+        issuedAgoSeconds: 60,
+        existing: false,
+      });
+      await service.reconcilePending();
+      expect(createD1Database).not.toHaveBeenCalled();
+      expect(repository.operations.get(planned.plan.operationId)).toMatchObject({
+        status: 'waiting_retry',
+        lastErrorCode: 'cloudflare_d1_create_outcome_pending',
+      });
+    });
+
+    it('judges the checkpoint read under the lease, not the stale listing', async () => {
+      const { repository, planned, service, createD1Database } = await setup({
+        issuedAgoSeconds: 3600,
+        existing: false,
+      });
+      // Another reconcile re-issued the create after the listing was read.
+      repository.freshCheckpoint = {
+        providerCreateState: 'issued',
+        providerResourceId: null,
+        providerCreateIssuedAt: NOW - 5,
+      };
+      await service.reconcilePending();
+      expect(repository.releases).toBe(0);
+      expect(createD1Database).not.toHaveBeenCalled();
+      expect(repository.operations.get(planned.plan.operationId)).toMatchObject({
+        status: 'waiting_retry',
+        lastErrorCode: 'cloudflare_d1_create_outcome_pending',
+      });
+    });
+
+    it('blocks when a database with the deterministic name exists', async () => {
+      const { repository, planned, service, createD1Database } = await setup({
+        issuedAgoSeconds: 10 * 60,
+        existing: true,
+      });
+      await service.reconcilePending();
+      expect(createD1Database).not.toHaveBeenCalled();
+      expect(repository.operations.get(planned.plan.operationId)).toMatchObject({
+        status: 'blocked',
+        lastErrorCode: 'cloudflare_d1_create_outcome_ambiguous',
+      });
+    });
+  });
+
+  it('counts a throwing provisioning plan as failed without aborting the reconcile', async () => {
+    const repository = new FakeRepository();
+    const planningService = new ControlService({ repository, env: env(), now: () => NOW });
+    const planned = await planningService.requestTenantShard(request({ dryRun: true }));
+    repository.pending = [planned.plan];
+    repository.tryStartProvisioning = vi.fn().mockRejectedValue(new Error('lease store down'));
+    const service = new ControlService({ repository, env: env(), now: () => NOW });
+
+    await expect(service.reconcilePending()).resolves.toEqual({
+      attempted: 1,
+      succeeded: 0,
+      failed: 1,
+    });
+    expect(repository.tryStartProvisioning).toHaveBeenCalledTimes(1);
   });
 
   it('blocks a permanently invalid pinned migration artifact without retrying it', async () => {

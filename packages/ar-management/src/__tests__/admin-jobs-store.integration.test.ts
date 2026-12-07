@@ -30,7 +30,7 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
     // As the resolver does: the tenant's Core database for a tenant, DB_ADMIN without one.
     resolveAuthCorePersistenceAdapterFromEnv: vi.fn(
       async (env: Env, partition: string, options?: { tenantId?: string }) =>
-        options?.tenantId ? mocks.core : actual.ensureDatabaseAdapter(env.DB_ADMIN!, partition)
+        options?.tenantId ? mocks.core : actual.ensureDatabaseAdapter(env.DB_ADMIN, partition)
     ),
     // The tenant's metadata (accounts not routed: memberships are kept in the same database).
     resolveTenantMetadataContext: vi.fn(async (_env: Env, tenantId: string) => ({
@@ -53,14 +53,16 @@ import {
   adminJobGetHandler,
   adminJobResultHandler,
   adminJobsListHandler,
-  adminJobsOrgBulkMembersHandler,
   adminJobsReportsGenerateHandler,
   adminJobsUsersBulkUpdateHandler,
   adminJobsUsersImportHandler,
 } from '../admin-jobs';
-import { processPendingGenericAdminJobs } from '../admin-job-executor';
+import { processPendingGenericAdminJobs, processRetiredAdminJobs } from '../admin-job-executor';
 import { buildUserImportUploadKey, processPendingUserImportJobs } from '../user-import-jobs';
 import { ensureDatabaseAdapter } from '@authrim/ar-lib-core';
+
+// Admin operations are recorded through the forwarding shim (see the helper).
+vi.mock('../admin-operation-audit', () => import('./helpers/legacy-admin-audit-shim'));
 
 const REPO_ROOT = resolve(__dirname, '../../../..');
 const USER_A = '11111111-1111-4111-8111-111111111111';
@@ -106,7 +108,6 @@ function createApp() {
   app.post('/api/admin/jobs/users/import', adminJobsUsersImportHandler);
   app.post('/api/admin/jobs/users/bulk-update', adminJobsUsersBulkUpdateHandler);
   app.post('/api/admin/jobs/reports/generate', adminJobsReportsGenerateHandler);
-  app.post('/api/admin/jobs/organizations/:id/bulk-members', adminJobsOrgBulkMembersHandler);
   app.get('/api/admin/jobs', adminJobsListHandler);
   app.get('/api/admin/jobs/:id/result', adminJobResultHandler);
   app.get('/api/admin/jobs/:id', adminJobGetHandler);
@@ -195,6 +196,26 @@ describe('admin jobs created through the admin API', () => {
     app = createApp();
   });
 
+  it('fails the jobs of a retired type left pending or processing', async () => {
+    const insert = admin.prepare(
+      `INSERT INTO admin_jobs (id, tenant_id, job_type, status, created_by, created_at, updated_at)
+       VALUES (?, 'tenant-a', ?, ?, 'admin-1', 1, 1)`
+    );
+    insert.run('job-pending', 'organizations/bulk-members', 'pending');
+    insert.run('job-processing', 'organizations/bulk-members', 'processing');
+    insert.run('job-done', 'organizations/bulk-members', 'completed');
+
+    await processRetiredAdminJobs(env, logger);
+
+    expect(
+      admin.prepare('SELECT id, status, error_code FROM admin_jobs ORDER BY id').all()
+    ).toEqual([
+      { id: 'job-done', status: 'completed', error_code: null },
+      { id: 'job-pending', status: 'failed', error_code: 'job_type_retired' },
+      { id: 'job-processing', status: 'failed', error_code: 'job_type_retired' },
+    ]);
+  });
+
   it('runs a report job and serves its result', async () => {
     const { job_id } = await post('/api/admin/jobs/reports/generate', {
       type: 'user_activity',
@@ -256,35 +277,6 @@ describe('admin jobs created through the admin API', () => {
       { legacy_user_id: USER_A, status: 'suspended' },
       { legacy_user_id: USER_B, status: 'suspended' },
     ]);
-  });
-
-  it('adds organization members in the tenant Core database', async () => {
-    core
-      .prepare(
-        `INSERT INTO organizations (id, tenant_id, name, display_name, created_at, updated_at)
-         VALUES ('org-a', 'tenant-a', 'org-a', 'Org A', 1, 1)`
-      )
-      .run();
-    // The baseline schema (before core migration 028) still has the membership's subject
-    // reference users_core.
-    core
-      .prepare(
-        `INSERT INTO users_core (id, tenant_id, created_at, updated_at)
-         VALUES (?, 'tenant-a', 1, 1)`
-      )
-      .run(USER_A);
-    const { job_id } = await post('/api/admin/jobs/organizations/org-a/bulk-members', {
-      user_ids: [USER_A],
-      action: 'add',
-    });
-
-    await processPendingGenericAdminJobs(env, logger);
-
-    expect((await get(`/api/admin/jobs/${job_id}`)).body.status).toBe('completed');
-    const membership = core
-      .prepare('SELECT subject_id FROM subject_org_membership WHERE org_id = ?')
-      .all('org-a');
-    expect(membership).toEqual([{ subject_id: USER_A }]);
   });
 
   it('lists the job it created', async () => {
@@ -394,6 +386,111 @@ describe('admin jobs created through the admin API', () => {
       error_message: 'tenant_lifecycle_blocked:frozen',
     });
     expect(bucket.delete).toHaveBeenCalledWith(key);
+  });
+
+  describe('creating a bulk job while the platform has bulk_jobs off', () => {
+    const create = (state: boolean | 'down') => {
+      env = {
+        ...env,
+        SETTINGS: {
+          get: vi.fn(async (key: string) => {
+            if (key !== 'settings:platform:tenant-capabilities') return null;
+            if (state === 'down') throw new Error('kv down');
+            return JSON.stringify({ 'tenant_capabilities.bulk_jobs': state });
+          }),
+          put: vi.fn(),
+          delete: vi.fn(),
+          list: vi.fn(),
+          getWithMetadata: vi.fn(),
+        } as unknown as KVNamespace,
+      };
+      return app.request(
+        '/api/admin/jobs/reports/generate',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            type: 'user_activity',
+            format: 'json',
+            from_date: '2026-01-01T00:00:00.000Z',
+            to_date: '2026-01-31T00:00:00.000Z',
+          }),
+        },
+        env
+      );
+    };
+    const jobCount = () =>
+      (admin.prepare('SELECT COUNT(*) AS n FROM admin_jobs').get() as { n: number }).n;
+
+    it('refuses everyone, a platform administrator included, instead of accepting a job that would not run', async () => {
+      const before = jobCount();
+      // The test app is signed in as a global ar_super_admin (exempt at the route gate).
+      const res = await create(false);
+      expect(res.status).toBe(403);
+      expect(await res.json()).toMatchObject({
+        error: 'capability_disabled',
+        capability: 'bulk_jobs',
+      });
+      expect(jobCount()).toBe(before);
+    });
+
+    it.each([true, 'down'] as const)('accepts the job as before when %s', async (state) => {
+      const res = await create(state);
+      expect(res.status).toBe(202);
+    });
+  });
+
+  describe('the platform bulk_jobs capability for a queued user import', () => {
+    const settingsWith = (state: boolean | 'down') =>
+      ({
+        get: vi.fn(async (key: string) => {
+          if (key !== 'settings:platform:tenant-capabilities') return null;
+          if (state === 'down') throw new Error('kv down');
+          return JSON.stringify({ 'tenant_capabilities.bulk_jobs': state });
+        }),
+        put: vi.fn(),
+        delete: vi.fn(),
+        list: vi.fn(),
+        getWithMetadata: vi.fn(),
+      }) as unknown as KVNamespace;
+
+    async function queueImport(state: boolean | 'down') {
+      const key = buildUserImportUploadKey('tenant-a', 'upload-cap', 'users.csv');
+      const bucket = importBucket(key, 'email\nalice@example.com\n');
+      // Queued while the capability was on; the platform turns it off (or it cannot be read) later.
+      env = {
+        ...env,
+        IMPORT_ARTIFACTS: bucket,
+        EXPORT_ARTIFACTS: bucket,
+        SETTINGS: settingsWith(true),
+      } as unknown as Env;
+      const { job_id } = await post('/api/admin/jobs/users/import', {
+        file_key: key,
+        options: { validate_only: true },
+      });
+      env = { ...env, SETTINGS: settingsWith(state) };
+      await processPendingUserImportJobs(env, logger);
+      const row = admin
+        .prepare('SELECT status, started_at, error_message FROM admin_jobs WHERE id = ?')
+        .get(job_id) as { status: string; started_at: number | null; error_message: string | null };
+      return { row, bucket, key };
+    }
+
+    it('ends as blocked without starting, and drops the uploaded input, while off', async () => {
+      const { row, bucket, key } = await queueImport(false);
+      expect(row).toEqual({
+        status: 'partial_failure',
+        started_at: null,
+        error_message: 'tenant_capability_disabled:bulk_jobs',
+      });
+      expect(bucket.delete).toHaveBeenCalledWith(key);
+    });
+
+    it.each([true, 'down'] as const)('runs as before when %s', async (state) => {
+      const { row } = await queueImport(state);
+      expect(row.error_message).not.toBe('tenant_capability_disabled:bulk_jobs');
+      expect(row.started_at).not.toBeNull();
+    });
   });
 
   it('reads a job its workflow keeps in the tenant Core database', async () => {

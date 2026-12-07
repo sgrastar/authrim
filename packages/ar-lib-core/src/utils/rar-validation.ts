@@ -65,6 +65,13 @@ export const DEFAULT_RAR_VALIDATION_OPTIONS: Required<RARValidationOptions> = {
 // Main Validation Function
 // =============================================================================
 
+const textEncoder = new TextEncoder();
+
+/** maxSize is a byte limit: count UTF-8 bytes, not UTF-16 code units. */
+function byteLength(value: string): number {
+  return textEncoder.encode(value).byteLength;
+}
+
 /**
  * Validate authorization_details parameter
  *
@@ -89,7 +96,7 @@ export function validateAuthorizationDetails(
   let parsed: unknown;
   if (typeof input === 'string') {
     // Check size before parsing
-    if (input.length > opts.maxSize) {
+    if (byteLength(input) > opts.maxSize) {
       return {
         valid: false,
         errors: [
@@ -117,6 +124,37 @@ export function validateAuthorizationDetails(
       };
     }
   } else {
+    // An already-parsed value gets the same size cap as the raw string.
+    let serialized: string | undefined;
+    try {
+      serialized = JSON.stringify(input);
+    } catch {
+      serialized = undefined;
+    }
+    if (serialized === undefined) {
+      return {
+        valid: false,
+        errors: [
+          {
+            index: -1,
+            code: 'invalid_json',
+            message: 'authorization_details is not valid JSON',
+          },
+        ],
+      };
+    }
+    if (byteLength(serialized) > opts.maxSize) {
+      return {
+        valid: false,
+        errors: [
+          {
+            index: -1,
+            code: 'size_exceeded',
+            message: `authorization_details exceeds maximum size of ${opts.maxSize} bytes`,
+          },
+        ],
+      };
+    }
     parsed = input;
   }
 
@@ -498,10 +536,10 @@ function validateAIAgentAction(
     };
 
     if (obj.session_context) {
-      sanitized.session_context = obj.session_context as AIAgentActionDetail['session_context'];
+      sanitized.session_context = obj.session_context;
     }
     if (obj.tools) {
-      sanitized.tools = obj.tools as AIAgentActionDetail['tools'];
+      sanitized.tools = obj.tools;
     }
     if (obj.expires_at) {
       sanitized.expires_at = obj.expires_at as string;

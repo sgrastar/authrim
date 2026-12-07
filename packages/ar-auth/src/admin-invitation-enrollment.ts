@@ -13,9 +13,15 @@ import type { Env } from '@authrim/ar-lib-core';
 import {
   ADMIN_UI_BFF_MODE_HEADER,
   ADMIN_UI_FORWARDED_ORIGIN_HEADER,
+  adminSessionAuditDigest,
   adminWebAuthnOriginMatchesRpId,
+  AdminNoticeRepository,
+  adminInvitationGroupJoin,
+  adminInvitationGroupJoinCheck,
+  type DatabaseAdapter,
   generateId,
   getAdminCookieSameSite,
+  getDefaultTenantId,
   getAdminInvitationClientIp,
   getAdminWebAuthnRpIdForOrigin,
   hashAdminInvitationCode,
@@ -29,6 +35,44 @@ import {
 import { resolveSessionTtl } from './session-ttl';
 
 const RP_NAME = 'Authrim Admin';
+
+/**
+ * After enrolment: tell the tenant's administrators about any group the invitation named that the
+ * new admin did not join, because its roles changed after the invitation was made (or it is gone).
+ * Adding them is then a decision for someone who can give those roles now.
+ */
+async function noticeGroupsNotJoined(
+  adapter: DatabaseAdapter,
+  invitation: { id: string; tenant_id: string; admin_user_id: string; email: string }
+): Promise<void> {
+  // The invitation's rows outlive a deleted group, with the name the group had then.
+  const missed = await adapter.query<{ admin_group_id: string; display_name: string }>(
+    `SELECT ig.admin_group_id, COALESCE(grp.display_name, ig.group_display_name) AS display_name
+       FROM admin_invitation_groups ig
+       LEFT JOIN admin_groups grp
+         ON grp.id = ig.admin_group_id AND grp.tenant_id = ig.tenant_id
+       LEFT JOIN admin_group_members m
+         ON m.admin_group_id = ig.admin_group_id AND m.admin_user_id = ?
+      WHERE ig.invitation_id = ? AND m.id IS NULL`,
+    [invitation.admin_user_id, invitation.id]
+  );
+  if (missed.length === 0) return;
+  const groups = missed.map((row) => row.display_name);
+  await new AdminNoticeRepository(adapter).create({
+    scope_type: 'tenant',
+    tenant_id: invitation.tenant_id,
+    severity: 'caution',
+    source: 'system',
+    category: 'admin_group',
+    message_key: 'admin_group_invitation_not_joined',
+    params: { email: invitation.email, groups: groups.join(', ') },
+    title: `${invitation.email} was not added to ${groups.join(', ')}: the group changed after the invitation`,
+    link: `/admin/settings/team-groups`,
+    required_permission: 'admin:admin_users:read',
+    source_ref: invitation.id,
+    deduplication_key: `admin-group-invitation:${invitation.id}`,
+  });
+}
 const ENROLLMENT_TTL_SECONDS = 10 * 60;
 const ENROLLMENT_TTL_MS = ENROLLMENT_TTL_SECONDS * 1000;
 const MAX_EMAIL_LENGTH = 320;
@@ -55,6 +99,8 @@ interface InvitationRow {
   allowed_ip_ranges_json: string;
   expires_at: number;
   created_by: string;
+  /** How the code reached the person invited ('email' when the row has no such column yet). */
+  code_delivery?: 'email' | 'response';
 }
 
 interface RegistrationEnrollmentState {
@@ -535,8 +581,20 @@ adminInvitationEnrollmentApp.post('/api/admin/invitations/activate', async (c) =
     return c.json({ error: 'passkey_authentication_failed' }, 401);
   }
   if (!verification.verified) return c.json({ error: 'passkey_authentication_failed' }, 401);
+  // A step-up second factor never becomes a sign-in passkey.
+  const secondFactor = await checked.adapter.queryOne<{ id: string }>(
+    'SELECT id FROM admin_second_factors WHERE credential_id = ? LIMIT 1',
+    [state.authentication.credentialId]
+  );
+  if (secondFactor) return c.json({ error: 'passkey_authentication_failed' }, 401);
 
   const invitation = checked.invitation;
+  // Placement policy (admin credential design D9): a global assignment may only be held by an
+  // admin homed in the deployment default tenant. An invitation created before the policy, or
+  // for another home, is refused here rather than turned into a new cross-tenant assignment.
+  if (invitation.scope_type === 'global' && invitation.tenant_id !== getDefaultTenantId(c.env)) {
+    return c.json({ error: 'cross_tenant_admin_requires_default_home' }, 409);
+  }
   const now = Date.now();
   const passkeyId = generateId();
   const assignmentId = generateId();
@@ -547,6 +605,35 @@ adminInvitationEnrollmentApp.post('/api/admin/invitations/activate', async (c) =
   const clientIp = checked.clientIp;
   const userAgent = c.req.header('user-agent') || null;
   const enrollmentTokenHash = await hashEnrollmentToken(token);
+
+  // The groups the invitation names, and whether each is joined: one whose grants are still the
+  // version the inviter was judged against is (the batch checks it again when it writes), one
+  // that changed or was deleted is left out. Kept in the enrolment's audit entry.
+  const namedGroups = await checked.adapter.query<{
+    admin_group_id: string;
+    group_display_name: string;
+    group_revision: number;
+    current_revision: number | null;
+  }>(
+    `SELECT ig.admin_group_id, ig.group_display_name, ig.group_revision,
+            grp.revision AS current_revision
+       FROM admin_invitation_groups ig
+       LEFT JOIN admin_groups grp
+         ON grp.id = ig.admin_group_id AND grp.tenant_id = ig.tenant_id
+      WHERE ig.invitation_id = ?
+      ORDER BY ig.admin_group_id`,
+    [invitation.id]
+  );
+  const groupOutcomes = namedGroups.map((group) => ({
+    admin_group_id: group.admin_group_id,
+    name: group.group_display_name,
+    outcome:
+      group.current_revision === null
+        ? 'not_joined_deleted'
+        : Number(group.current_revision) === Number(group.group_revision)
+          ? 'joined'
+          : 'not_joined_changed',
+  }));
 
   const preparedAudit = await prepareLogIcebergRowWrite(c.env, checked.adapter, {
     tenantId: invitation.tenant_id,
@@ -573,17 +660,21 @@ adminInvitationEnrollmentApp.post('/api/admin/invitations/activate', async (c) =
       severity: 'critical',
       ip_address: clientIp,
       user_agent: userAgent,
-      session_id: sessionId,
+      session_id: await adminSessionAuditDigest(sessionId),
       created_at: now,
       metadata_json: JSON.stringify({
         invitation_id: invitation.id,
         role_id: invitation.admin_role_id,
         scope_type: invitation.scope_type,
         ip_restriction_enabled: Boolean(invitation.ip_restriction_enabled),
+        code_delivery: invitation.code_delivery ?? 'email',
+        ...(groupOutcomes.length > 0 ? { admin_groups: groupOutcomes } : {}),
       }),
     },
   });
   try {
+    // The admin's e-mail is verified only when the code was e-mailed to it: a code handed over
+    // through the API (code_delivery = 'response') shows nothing about the address, so it stays 0.
     await checked.adapter.batch([
       {
         sql: `INSERT INTO admin_users (
@@ -592,7 +683,8 @@ adminInvitationEnrollmentApp.post('/api/admin/invitations/activate', async (c) =
                 last_login_at, last_login_ip, failed_login_count, locked_until,
                 created_by, created_at, updated_at, passkey_setup_completed
               )
-              SELECT admin_user_id, tenant_id, email, 1, name, NULL,
+              SELECT admin_user_id, tenant_id, email,
+                     CASE WHEN i.code_delivery = 'response' THEN 0 ELSE 1 END, name, NULL,
                      1, 'active', 1, 'passkey', NULL,
                      ?, ?, 0, NULL, created_by, ?, ?, 1
                 FROM admin_invitations i
@@ -633,11 +725,24 @@ adminInvitationEnrollmentApp.post('/api/admin/invitations/activate', async (c) =
                 FROM admin_invitations WHERE id = ? AND status = 'pending'`,
         params: [assignmentId, now, invitation.id],
       },
+      // The groups the invitation names, each only while its grants are still the version the
+      // inviter was judged against. The audit entry says which are joined; a group that changed
+      // since it was read refuses the whole activation, so the entry stays true.
+      ...[
+        adminInvitationGroupJoinCheck(
+          invitation.id,
+          groupOutcomes
+            .filter((group) => group.outcome === 'joined')
+            .map((group) => group.admin_group_id)
+        ),
+      ].filter((statement): statement is NonNullable<typeof statement> => statement !== null),
+      adminInvitationGroupJoin(invitation.id, now),
       {
         sql: `INSERT INTO admin_sessions (
                 id, tenant_id, admin_user_id, ip_address, user_agent, created_at,
-                expires_at, last_activity_at, mfa_verified, mfa_verified_at
-              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`,
+                expires_at, last_activity_at, mfa_verified, mfa_verified_at,
+                passkey_verified_at, passkey_credential_id
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`,
         params: [
           sessionId,
           invitation.tenant_id,
@@ -648,6 +753,9 @@ adminInvitationEnrollmentApp.post('/api/admin/invitations/activate', async (c) =
           sessionExpiresAt,
           now,
           now,
+          // The enrolment's verified assertion with the new passkey is the session's first one.
+          now,
+          state.authentication.credentialId,
         ],
       },
       {
@@ -671,6 +779,7 @@ adminInvitationEnrollmentApp.post('/api/admin/invitations/activate', async (c) =
   // The atomic batch already retained the delivery pointer. A transport outage
   // is retried by the scanner and must not strand an accepted invitation.
   await preparedAudit.dispatch().catch(() => {});
+  await noticeGroupsNotJoined(checked.adapter, invitation).catch(() => {});
   setCookie(c, 'authrim_admin_session', sessionId, {
     path: '/',
     httpOnly: true,

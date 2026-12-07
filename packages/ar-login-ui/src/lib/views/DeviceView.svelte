@@ -12,10 +12,10 @@
 	 * The device-code page, as the user sees it. The route owns the state and the requests;
 	 * this component only draws what it is given and reports what the user does.
 	 */
-	import { Button, Card, Alert } from '$lib/components';
+	import { Button, Card, Alert } from '#lib/components/index.js';
 	import { LL } from '$i18n/i18n-svelte';
-	import { isValidImageUrl, isValidLinkUrl } from '$lib/utils/url-validation';
-	import { isUserCodeComplete } from '$lib/utils/device-user-code';
+	import { isValidImageUrl, isValidLinkUrl } from '#lib/utils/url-validation.js';
+	import { isUserCodeComplete } from '#lib/utils/device-user-code.js';
 
 	type Props = {
 		step: 'input' | 'verified';
@@ -54,13 +54,6 @@
 </script>
 
 <Card class="mb-6">
-	<!-- Icon -->
-	<div class="auth-icon-badge">
-		<div class="auth-icon-badge__circle">
-			<div class="i-ph-device-mobile h-9 w-9 auth-icon-badge__icon"></div>
-		</div>
-	</div>
-
 	{#if step === 'input'}
 		<!-- Step 1: Enter device code -->
 		<h2 class="auth-section-title text-center">

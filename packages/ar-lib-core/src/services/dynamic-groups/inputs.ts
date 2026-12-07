@@ -1,4 +1,4 @@
-import type { DatabaseAdapter } from '../../db';
+import type { DatabaseAdapter, TransactionContext } from '../../db';
 import { settleGroupInputBoundary } from '../../db/group-input-mutations';
 import { BUILTIN_GROUP_FIELDS, type EvaluationInput, type Field, type GroupPlan } from './model';
 import type { GroupInputReader, InputVersion } from './store';
@@ -12,17 +12,130 @@ interface SchemaRow {
   cardinality: string;
   is_pii: number;
   schema_version: number;
+  show_on_registration?: number | boolean | string | null;
+  registration_required?: number | boolean | string | null;
 }
-export async function loadGroupFields(
-  db: DatabaseAdapter,
-  tenantId: string
-): Promise<Record<string, Field>> {
-  const schemas = await db.query<SchemaRow>(
-    `SELECT id, field_key, field_type, cardinality, is_pii, schema_version FROM custom_claim_schemas WHERE tenant_id = ? AND is_active = 1 AND operation_status = 'active' ORDER BY field_key LIMIT 1000`,
+const flag = (value: unknown) => value === true || Number(value) === 1;
+/**
+ * What a saved plan's field must still be for the plan to evaluate: everything but the
+ * self-writable mark, which is read fresh where it matters (at save and at publication) instead,
+ * so plans saved before the mark existed keep evaluating.
+ */
+function fieldContract(field: Field | undefined): string {
+  if (!field) return '';
+  const { selfWritable: _selfWritable, ...contract } = field;
+  return JSON.stringify(contract);
+}
+/** The input parts of a screen that may save an answer to the profile (screens.ts). */
+const PROFILE_INPUT_BLOCK_TYPES = new Set(['identity_field', 'select', 'radio', 'checkbox']);
+const SCREEN_KEYS_TTL_MS = 30_000;
+const SCREEN_KEYS_MAX_TENANTS = 500;
+/** The attribute keys the screens may save, per tenant, cached briefly per isolate. */
+const screenKeysCache = new Map<string, { keys: Set<string>; at: number }>();
+
+/** As the Login UI's answer path normalises a part's field (runtimeAttributeKey). */
+export function answerKey(field: string): string {
+  const normalized = field.trim().toLowerCase();
+  return normalized.startsWith('field.canonical.')
+    ? normalized.slice('field.canonical.'.length)
+    : normalized;
+}
+
+/**
+ * The attribute keys (normalised) that a screen a login flow may show saves its answers into: an
+ * input part kept on the profile (`store_to_profile` not false) of any active screen of the
+ * tenant, or of the built-in screens a tenant falls back to. Hidden parts count too (a screen's
+ * display rules change without a catalog save), so this is a superset of what flows can write.
+ */
+async function screenWritableKeys(
+  db: Pick<TransactionContext, 'query'>,
+  tenantId: string,
+  cached: boolean
+): Promise<Set<string>> {
+  const entry = cached ? screenKeysCache.get(tenantId) : undefined;
+  if (entry && Date.now() - entry.at < SCREEN_KEYS_TTL_MS) return entry.keys;
+  // fields_json is TEXT on D1 and jsonb on PostgreSQL (read back already parsed).
+  const rows = await db.query<{ fields_json: string | unknown[] | null }>(
+    `SELECT fields_json FROM screens
+      WHERE is_active = TRUE AND (tenant_id = ? OR (tenant_id = 'default' AND is_system = TRUE))`,
     [tenantId],
     primary
   );
-  const fields = { ...BUILTIN_GROUP_FIELDS };
+  const keys = new Set<string>();
+  for (const row of rows) {
+    let fields: unknown;
+    try {
+      fields =
+        typeof row.fields_json === 'string' ? JSON.parse(row.fields_json) : (row.fields_json ?? []);
+    } catch {
+      continue;
+    }
+    for (const key of screenSavedAttributeKeys(fields)) keys.add(key);
+  }
+  screenKeysCache.delete(tenantId);
+  if (screenKeysCache.size >= SCREEN_KEYS_MAX_TENANTS) {
+    const oldest = screenKeysCache.keys().next().value;
+    if (oldest !== undefined) screenKeysCache.delete(oldest);
+  }
+  screenKeysCache.set(tenantId, { keys, at: Date.now() });
+  return keys;
+}
+
+/**
+ * The attribute keys (normalised, answerKey) a screen's parts save answers into: its input parts
+ * kept on the profile (`store_to_profile` not false), hidden ones included.
+ */
+export function screenSavedAttributeKeys(fields: unknown): Set<string> {
+  const keys = new Set<string>();
+  for (const part of Array.isArray(fields) ? (fields as Array<Record<string, unknown>>) : []) {
+    if (!part || typeof part !== 'object' || typeof part.field !== 'string') continue;
+    const blockType = typeof part.block_type === 'string' ? part.block_type : 'identity_field';
+    if (!PROFILE_INPUT_BLOCK_TYPES.has(blockType) || part.store_to_profile === false) continue;
+    keys.add(answerKey(part.field));
+  }
+  return keys;
+}
+
+/** Tests: forget the cached screen attribute keys. */
+export function clearScreenWritableKeysCache(): void {
+  screenKeysCache.clear();
+}
+
+/**
+ * The fields a rule may read. A custom field the person can write themselves is marked
+ * `selfWritable`: one shown on, or required by, the registration form (which saves it through the
+ * validated registration path), or one a login flow's screen saves an answer into (an input part
+ * kept on the profile; screenWritableKeys). Such a field must not decide membership of a group
+ * that carries roles (see role-guard.ts): the save refuses it and publication leaves such groups
+ * out, both reading the mark from the current fields. Values written by SCIM stay trusted:
+ * provisioning is an administrator's integration, not the person's own input.
+ */
+export async function loadGroupFields(
+  db: Pick<TransactionContext, 'query'>,
+  tenantId: string,
+  options: {
+    /**
+     * Use the screens read up to 30 s ago (publication and evaluation, which run often). The
+     * save-time checks leave it off: they read the screens from the primary at every save.
+     */
+    cachedScreens?: boolean;
+  } = {}
+): Promise<Record<string, Field>> {
+  const schemas = await db.query<SchemaRow>(
+    `SELECT id, field_key, field_type, cardinality, is_pii, schema_version, show_on_registration, registration_required FROM custom_claim_schemas WHERE tenant_id = ? AND is_active = TRUE AND operation_status = 'active' ORDER BY field_key LIMIT 1000`,
+    [tenantId],
+    primary
+  );
+  // Built-ins the person edits themselves: `country` (read from address_country, else from the
+  // address the person edits in their profile, address_json.country). email, email_domain,
+  // email_verified and registration_state are not self-editable.
+  const fields: Record<string, Field> = {
+    ...BUILTIN_GROUP_FIELDS,
+    country: { ...BUILTIN_GROUP_FIELDS.country, selfWritable: true },
+  };
+  const fromScreens = schemas.length
+    ? await screenWritableKeys(db, tenantId, options.cachedScreens === true)
+    : new Set<string>();
   for (const row of schemas) {
     if (!['string', 'number', 'boolean', 'enum', 'date'].includes(row.field_type)) continue;
     fields[`custom.${row.field_key}`] = {
@@ -30,6 +143,11 @@ export async function loadGroupFields(
       schemaId: row.id,
       schemaVersion: Number(row.schema_version),
       pii: !!row.is_pii,
+      ...(flag(row.show_on_registration) ||
+      flag(row.registration_required) ||
+      fromScreens.has(answerKey(row.field_key))
+        ? { selfWritable: true }
+        : {}),
     };
   }
   return fields;
@@ -192,9 +310,11 @@ export class SavedGroupInputReader implements GroupInputReader {
     if (!account || account.account_type !== 'user') throw new Error('group_subject_unavailable');
     if (account.lifecycle_state !== 'active' || account.directory_publication_state !== 'active')
       throw new Error('group_subject_not_active');
-    const currentFields = await loadGroupFields(this.metadata, this.tenantId);
+    const currentFields = await loadGroupFields(this.metadata, this.tenantId, {
+      cachedScreens: true,
+    });
     for (const key of Object.keys(plan.attributes)) {
-      if (JSON.stringify(currentFields[key]) !== JSON.stringify(plan.fields[key]))
+      if (fieldContract(currentFields[key]) !== fieldContract(plan.fields[key]))
         throw new Error('group_attribute_schema_changed');
     }
     const attributes: Record<string, unknown> = { registration_state: account.registration_state };
@@ -272,43 +392,76 @@ export class SavedGroupInputReader implements GroupInputReader {
           ? undefined
           : decode(typeof raw === 'string' ? raw : JSON.stringify(raw), plan.fields[key]);
     }
+    // The SCIM link (`scimRoleId`, name kept for saved catalogs) is the id of a SCIM-kind
+    // canonical group (`groups.kind = 'scim'`: since SCIM Groups moved to the canonical tables, a
+    // SCIM Group's id is its `groups.id`). The subject is linked while it has an active SCIM
+    // membership row in that group on its own account database (`assignment_source = 'scim'`;
+    // direct rows only: no ancestors, no row times). An id naming no SCIM group is a broken
+    // reference: unknown; a SCIM group that is not active links nobody (false). Both reads are
+    // versioned by the migration 017 triggers.
+    const scimGroups = new Map<string, boolean>();
+    const scimMembers = new Set<string>();
+    // Manual members: an effective 'manual' membership row of the group (the service group's
+    // canonical group) on the subject's account database, as effective membership is read
+    // everywhere (active, started, not expired, not stale). Versioned by the input triggers
+    // (migrations 017 and 018).
     const manual = new Set<string>();
-    const roles = new Set<string>();
-    const assigned = new Set<string>();
+    const nowSeconds = Math.floor(Date.now() / 1000);
+    let validUntil: number | undefined;
     for (let offset = 0; offset < plan.groups.length; offset += 40) {
       const page = plan.groups.slice(offset, offset + 40);
       const placeholders = page.map(() => '?').join(',');
-      for (const row of await this.metadata.query<{ group_id: string }>(
-        `SELECT group_id FROM service_group_manual WHERE tenant_id = ? AND user_id = ? AND group_id IN (${placeholders})`,
+      for (const row of await this.core.query<{
+        group_id: string;
+        starts_at: number | string | null;
+        expires_at: number | string | null;
+        stale_after: number | string | null;
+      }>(
+        `SELECT group_id, starts_at, expires_at, stale_after FROM group_memberships
+          WHERE tenant_id = ? AND subject_id = ? AND assignment_source = 'manual'
+            AND lifecycle_state = 'active' AND group_id IN (${placeholders})`,
         [this.tenantId, this.userId, ...page.map((g) => g.id)],
         primary
-      ))
-        manual.add(row.group_id);
+      )) {
+        const startsAt = row.starts_at == null ? null : Number(row.starts_at);
+        const expiresAt = row.expires_at == null ? null : Number(row.expires_at);
+        const staleAfter = row.stale_after == null ? null : Number(row.stale_after);
+        const effective =
+          (startsAt === null || startsAt <= nowSeconds) &&
+          (expiresAt === null || expiresAt > nowSeconds) &&
+          (staleAfter === null || staleAfter > nowSeconds);
+        if (effective) manual.add(row.group_id);
+        // The next time this row starts or stops counting.
+        for (const boundary of [startsAt, expiresAt, staleAfter])
+          if (boundary !== null && Number.isFinite(boundary) && boundary > nowSeconds)
+            validUntil = validUntil === undefined ? boundary : Math.min(validUntil, boundary);
+      }
       const ids = [...new Set(page.flatMap((g) => (g.scimRoleId ? [g.scimRoleId] : [])))];
       if (!ids.length) continue;
       const slots = ids.map(() => '?').join(',');
-      for (const row of await this.metadata.query<{ id: string }>(
-        `SELECT id FROM roles WHERE tenant_id = ? AND id IN (${slots})`,
+      for (const row of await this.metadata.query<{ id: string; lifecycle_state: string }>(
+        `SELECT id, lifecycle_state FROM "groups" WHERE tenant_id = ? AND kind = 'scim' AND id IN (${slots})`,
         [this.tenantId, ...ids],
         primary
       ))
-        roles.add(row.id);
-      for (const row of await this.metadata.query<{ role_id: string }>(
-        `SELECT role_id FROM user_roles WHERE tenant_id = ? AND user_id = ? AND role_id IN (${slots})`,
+        scimGroups.set(row.id, row.lifecycle_state === 'active');
+      for (const row of await this.core.query<{ group_id: string }>(
+        `SELECT DISTINCT group_id FROM group_memberships WHERE tenant_id = ? AND subject_id = ?
+          AND assignment_source = 'scim' AND lifecycle_state = 'active' AND group_id IN (${slots})`,
         [this.tenantId, this.userId, ...ids],
         primary
       ))
-        assigned.add(row.role_id);
+        scimMembers.add(row.group_id);
     }
     const sources: EvaluationInput['sources'] = {};
     for (const group of plan.groups) {
       const scim = !group.scimRoleId
         ? false
-        : !roles.has(group.scimRoleId)
+        : !scimGroups.has(group.scimRoleId)
           ? 'unknown'
-          : assigned.has(group.scimRoleId);
+          : scimGroups.get(group.scimRoleId) === true && scimMembers.has(group.scimRoleId);
       sources[group.id] = { manual: manual.has(group.id), scim };
     }
-    return { attributes, sources };
+    return { attributes, sources, ...(validUntil === undefined ? {} : { validUntil }) };
   }
 }

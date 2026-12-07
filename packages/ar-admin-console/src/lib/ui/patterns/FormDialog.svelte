@@ -1,6 +1,6 @@
 <script lang="ts">
 	import type { Snippet } from 'svelte';
-	import { t } from '$lib/i18n/i18n.svelte';
+	import { t } from '#lib/i18n/i18n.svelte.js';
 	import { provideBusy } from '../busy/busy';
 	import Button from '../primitives/Button.svelte';
 	import Callout from './Callout.svelte';
@@ -15,8 +15,11 @@
 		description?: string;
 		submitLabel: string;
 		busy?: boolean;
+		submitDisabled?: boolean;
 		/** Why the last submit failed. Shown inside the dialog, which stays open for a retry. */
 		error?: string;
+		/** `wide`: for a list to choose from, whose rows carry a name, a key and marks side by side. */
+		size?: 'default' | 'wide' | 'xwide';
 		onsubmit: () => void;
 		oncancel: () => void;
 		children: Snippet;
@@ -28,7 +31,9 @@
 		description,
 		submitLabel,
 		busy = false,
+		submitDisabled = false,
 		error,
+		size = 'default',
 		onsubmit,
 		oncancel,
 		children
@@ -50,6 +55,8 @@
 <dialog
 	bind:this={dialog}
 	class="dialog"
+	class:dialog--wide={size === 'wide'}
+	class:dialog--xwide={size === 'xwide'}
 	aria-labelledby="{uid}-title"
 	oncancel={(event) => {
 		event.preventDefault();
@@ -59,7 +66,7 @@
 	<form
 		onsubmit={(event) => {
 			event.preventDefault();
-			if (!busy) onsubmit();
+			if (!busy && !submitDisabled) onsubmit();
 		}}
 	>
 		<h2 id="{uid}-title">{title}</h2>
@@ -70,7 +77,9 @@
 		</div>
 		<div class="dialog__actions">
 			<Button variant="ghost" onclick={oncancel}>{t('common.cancel')}</Button>
-			<Button variant="primary" type="submit" loading={busy}>{submitLabel}</Button>
+			<Button variant="primary" type="submit" loading={busy} disabled={submitDisabled}
+				>{submitLabel}</Button
+			>
 		</div>
 	</form>
 </dialog>
@@ -84,6 +93,14 @@
 		background: var(--bg-card);
 		color: var(--text-primary);
 		box-shadow: var(--shadow-lg);
+	}
+
+	.dialog--wide {
+		width: min(720px, calc(100vw - 32px));
+	}
+
+	.dialog--xwide {
+		width: min(880px, calc(100vw - 32px));
 	}
 
 	.dialog[open] {

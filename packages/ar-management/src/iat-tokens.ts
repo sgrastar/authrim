@@ -14,8 +14,9 @@ import {
   createErrorResponse,
   AR_ERROR_CODES,
   getLogger,
-  createAuditLogFromContext,
+  getTenantIdFromContext,
 } from '@authrim/ar-lib-core';
+import { recordAdminOperationAudit } from './admin-operation-audit';
 
 /**
  * Validation constraints for IAT creation
@@ -32,6 +33,7 @@ const IAT_VALIDATION = {
  * Token metadata stored in KV
  */
 interface IATMetadata {
+  tenantId: string;
   description: string;
   createdAt: string;
   expiresAt: string | null;
@@ -146,6 +148,7 @@ export async function adminIATListHandler(c: Context<{ Bindings: Env }>) {
       const value = await c.env.INITIAL_ACCESS_TOKENS.get(key.name);
       if (value) {
         const tokenData = JSON.parse(value) as IATMetadata;
+        if (tokenData.tenantId !== getTenantIdFromContext(c)) continue;
         tokens.push({
           tokenHash: key.name.replace('iat:', ''),
           description: tokenData.description,
@@ -198,6 +201,7 @@ export async function adminIATCreateHandler(c: Context<{ Bindings: Env }>) {
     const expiresAt = new Date(Date.now() + expiresInDays * 24 * 60 * 60 * 1000).toISOString();
 
     const tokenData: IATMetadata = {
+      tenantId: getTenantIdFromContext(c),
       description,
       createdAt: new Date().toISOString(),
       expiresAt,
@@ -210,10 +214,15 @@ export async function adminIATCreateHandler(c: Context<{ Bindings: Env }>) {
       expirationTtl: expiresInDays * 24 * 60 * 60,
     });
 
-    await createAuditLogFromContext(c, 'iat.token.create', 'iat_token', tokenHash.slice(0, 8), {
-      description,
-      expiresInDays,
-      single_use,
+    await recordAdminOperationAudit(c, {
+      action: 'iat.token.create',
+      resourceType: 'iat_token',
+      resourceId: tokenHash.slice(0, 8),
+      metadata: {
+        description,
+        expiresInDays,
+        single_use,
+      },
     });
 
     return c.json(
@@ -258,20 +267,19 @@ export async function adminIATRevokeHandler(c: Context<{ Bindings: Env }>) {
 
     // Check if token exists
     const existing = await c.env.INITIAL_ACCESS_TOKENS.get(`iat:${tokenHash}`);
-    if (!existing) {
+    if (!existing || (JSON.parse(existing) as IATMetadata).tenantId !== getTenantIdFromContext(c)) {
       return createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND);
     }
 
     await c.env.INITIAL_ACCESS_TOKENS.delete(`iat:${tokenHash}`);
 
-    await createAuditLogFromContext(
-      c,
-      'iat.token.revoke',
-      'iat_token',
-      tokenHash.slice(0, 8),
-      {},
-      'warning'
-    );
+    await recordAdminOperationAudit(c, {
+      action: 'iat.token.revoke',
+      resourceType: 'iat_token',
+      resourceId: tokenHash.slice(0, 8),
+      metadata: {},
+      severity: 'warning',
+    });
 
     return c.json({
       message: 'Token revoked successfully',

@@ -2,7 +2,7 @@ import { Hono } from 'hono';
 import { describe, expect, it, vi } from 'vitest';
 import { getChallengeStoreByChallengeId } from '@authrim/ar-lib-core';
 import { loginChallengeGetHandler } from '../../../packages/ar-auth/src/login-challenge';
-import { load as loginLoad } from '../../../packages/ar-login-ui/src/routes/login/+page.server';
+import { load as loginLoad } from '../../../packages/ar-login-ui/src/routes/(main)/login/+page.server';
 import {
   buildEnvForTopology,
   createTenantSystemApiFetch,
@@ -10,7 +10,10 @@ import {
   seedTenantDataset,
 } from './helpers';
 
-vi.mock('$env/dynamic/public', () => ({ env: {} }));
+vi.mock('$app/env/public', () => ({
+  PUBLIC_API_BASE_URL: '',
+  PUBLIC_AUTHRIM_ISSUER: '',
+}));
 
 describe('multi-tenant OIDC challenge conformance', () => {
   it('OIDC-010 rejects a challenge_id that belongs to a different tenant', async () => {

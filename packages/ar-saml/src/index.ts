@@ -45,25 +45,32 @@ import {
  */
 
 import { Hono } from 'hono';
+import type { Context, Next } from 'hono';
 import { cors } from 'hono/cors';
 import type { Env } from '@authrim/ar-lib-core';
 import {
   adminAuthMiddleware,
+  adminWriteRateLimitMiddleware,
+  rateLimitMiddleware,
+  getRateLimitProfileAsync,
   requestContextMiddleware,
   pluginContextMiddleware,
   diagnosticLoggingMiddleware,
   createErrorResponse,
   AR_ERROR_CODES,
+  SAML_LOGIN_CANCEL_PATH,
   getLogger,
 } from '@authrim/ar-lib-core';
 
 // Import handlers (to be implemented)
 import { handleIdPMetadata } from './idp/metadata';
-import { handleIdPAttributeReleaseConsent, handleIdPSSO } from './idp/sso';
+import { handleIdPSSO } from './idp/sso';
+import { handleIdPLoginCancel } from './idp/login-cancel';
 import { handleIdPInitiated } from './idp/idp-initiated';
 import { handleIdPSLO } from './idp/slo';
 import { handleSPMetadata } from './sp/metadata';
 import { handleSPLogin } from './sp/login';
+import { handleFederationIdPSearch } from './sp/federation-search';
 import { handleSPACS } from './sp/acs';
 import { handleSPSLO } from './sp/slo';
 import {
@@ -84,6 +91,7 @@ import {
   handleImportMetadata,
   handleRefreshMetadata,
   handleRefreshFederationMetadataSource,
+  handleMaterializeFederationEntity,
   handlePreviewFederationTrustCertificate,
   handleListAggregatePreviewEntities,
   handleStartAggregateBatchCreate,
@@ -167,7 +175,12 @@ app.post(GAKUNIN_SHIBBOLETH_SAML2_IDP_SSO_POST_PATH, handleIdPSSO);
  * Attribute release consent callback
  * Handles the user decision for SAML Attribute release before responding to the SP.
  */
-app.post('/saml/idp/attribute-release-consent', handleIdPAttributeReleaseConsent);
+
+/**
+ * A sign-in the person stopped at the Login UI: answers the SP with a failure Response (once, for
+ * the interaction that was cancelled for the request; see idp/login-cancel.ts).
+ */
+app.get(SAML_LOGIN_CANCEL_PATH, handleIdPLoginCancel);
 
 /**
  * IdP-Initiated SSO
@@ -205,6 +218,22 @@ app.get('/saml/sp/metadata', handleSPMetadata);
 app.get('/saml/sp/login', handleSPLogin);
 
 /**
+ * Institution picker search for a federation source (public, rate limited like the other
+ * public reads). The Login UI calls it while the user types.
+ */
+const federationSearchRateLimit = async (c: Context<{ Bindings: Env }>, next: Next) => {
+  const profile = await getRateLimitProfileAsync(c.env, 'publicRead', c.executionCtx);
+  return rateLimitMiddleware({
+    ...profile,
+    endpoints: ['/saml/sp/federation'],
+    endpointClass: 'publicRead',
+    nonBlockingRead: true,
+  })(c, next);
+};
+app.use('/saml/sp/federation/*', federationSearchRateLimit);
+app.get('/saml/sp/federation/:sourceId/idps', handleFederationIdPSearch);
+
+/**
  * Assertion Consumer Service (ACS)
  * Receives and validates SAML Response from IdP
  */
@@ -225,6 +254,9 @@ app.get('/saml/sp/slo', handleSPSLO);
 // ============================================================================
 
 app.use('/api/admin/*', adminAuthMiddleware({ plane: 'tenant' }));
+// The same Admin API write limit (rate_limit.admin_write, per authenticated principal and tenant)
+// ar-management applies: ar-router sends these routes here directly. Same class, same counter.
+app.use('/api/admin/*', adminWriteRateLimitMiddleware());
 
 app.get('/api/admin/saml-settings', handleGetSAMLSettings);
 app.put('/api/admin/saml-settings', handleUpdateSAMLSettings);
@@ -303,6 +335,10 @@ app.post('/api/admin/saml-providers/:id/refresh-metadata', handleRefreshMetadata
 app.post(
   '/api/admin/saml-federation-sources/:id/refresh-metadata',
   handleRefreshFederationMetadataSource
+);
+app.post(
+  '/api/admin/saml-federation-sources/:id/entities/materialize',
+  handleMaterializeFederationEntity
 );
 
 /**

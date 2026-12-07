@@ -8,6 +8,9 @@
  * - GET/POST /api/external/:provider/initiate-login - OIDC third-party initiated login
  * - GET  /api/external/:provider/callback           - Handle OAuth callback
  * - POST /api/external/:provider/backchannel-logout - Handle backchannel logout (OIDC Back-Channel Logout 1.0)
+ * - POST /api/external/:provider/data-deletion      - Facebook Data Deletion Request Callback
+ * - GET  /api/external/:provider/data-deletion/:code - The data deletion request's status
+ * - POST /api/external/:provider/deauthorize        - Facebook Deauthorize Callback
  * - GET  /api/external/link                         - List linked identities (requires session)
  * - POST /api/external/link                         - Start linking flow (requires session)
  * - DELETE /api/external/link/:id                   - Unlink identity (requires session)
@@ -20,6 +23,7 @@
  * - DELETE /api/admin/external-providers/:id - Delete provider
  */
 
+import { WorkerEntrypoint } from 'cloudflare:workers';
 import {
   runSamlDrCoveredFetch,
   runSamlDrCoveredOperation,
@@ -28,7 +32,11 @@ import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import { secureHeaders } from 'hono/secure-headers';
 import { logger } from 'hono/logger';
-import type { Env } from '@authrim/ar-lib-core';
+import type {
+  Env,
+  RevokeUserLinkedIdentityTokensInput,
+  RevokeUserLinkedIdentityTokensResult,
+} from '@authrim/ar-lib-core';
 import {
   rateLimitMiddleware,
   RateLimitProfiles,
@@ -47,9 +55,11 @@ import {
   getLogger,
   createLogger,
   diagnosticLoggingMiddleware,
+  redactingAccessLogPrinter,
 } from '@authrim/ar-lib-core';
 
 // Import handlers
+import { revokeUserLinkedIdentityTokens } from './services/user-token-revocation';
 import { handleListProviders } from './handlers/list';
 import { handleExternalStart } from './handlers/start';
 import { handleThirdPartyInitiatedLogin } from './handlers/initiate-login';
@@ -61,6 +71,11 @@ import {
 } from './handlers/callback';
 import { handleBackchannelLogout } from './handlers/backchannel-logout';
 import { handleFrontchannelLogout } from './handlers/frontchannel-logout';
+import {
+  handleFacebookDataDeletion,
+  handleFacebookDataDeletionStatus,
+  handleFacebookDeauthorize,
+} from './handlers/facebook-data-deletion';
 import {
   handleRpInitiatedLogout,
   handleRpInitiatedLogoutCallback,
@@ -96,7 +111,8 @@ import { refreshExpiringTokensForScheduledTenants } from './services/token-refre
 const app = new Hono<{ Bindings: Env }>();
 
 // Middleware
-app.use('*', logger());
+// Access log without the bearer secrets some paths carry (confirmation codes, offer codes).
+app.use('*', logger(redactingAccessLogPrinter));
 app.use('*', requestContextMiddleware());
 app.use('*', pluginContextMiddleware());
 
@@ -228,6 +244,15 @@ app.get('/auth/external/provisioning/resume', handleExternalProvisioningResume);
 app.post('/api/external/:provider/backchannel-logout', handleBackchannelLogout);
 app.post('/auth/external/:provider/backchannel-logout', handleBackchannelLogout);
 
+// Facebook Login callbacks (signed_request): data deletion, its status, and deauthorize.
+// Unlinks the person's Facebook identity; the Authrim account is kept.
+app.post('/api/external/:provider/data-deletion', handleFacebookDataDeletion);
+app.post('/auth/external/:provider/data-deletion', handleFacebookDataDeletion);
+app.get('/api/external/:provider/data-deletion/:code', handleFacebookDataDeletionStatus);
+app.get('/auth/external/:provider/data-deletion/:code', handleFacebookDataDeletionStatus);
+app.post('/api/external/:provider/deauthorize', handleFacebookDeauthorize);
+app.post('/auth/external/:provider/deauthorize', handleFacebookDeauthorize);
+
 // Upstream OpenID Connect logout endpoints.
 app.get('/api/external/:provider/logout', handleRpInitiatedLogout);
 app.get('/auth/external/:provider/logout', handleRpInitiatedLogout);
@@ -301,7 +326,7 @@ app.notFound((c) => {
 // Error handler
 app.onError((err, c) => {
   const log = getLogger(c).module('EXTERNAL-IDP');
-  log.error('External IdP Worker Error', { err: err.message }, err as Error);
+  log.error('External IdP Worker Error', { err: err.message }, err);
   return createErrorResponse(c, AR_ERROR_CODES.INTERNAL_ERROR);
 });
 
@@ -323,11 +348,16 @@ async function scheduled(
   const log = createLogger().module('EXTERNAL-IDP');
   log.info('Running scheduled maintenance tasks...');
 
+  // 1. Clean up expired and consumed auth states. A failure here is logged and does not stop the
+  // refresh: the tokens would otherwise expire unseen while the cleanup keeps failing.
   try {
-    // 1. Clean up expired and consumed auth states
     const statesDeleted = await cleanupExpiredStates(env);
     log.info('Cleaned up expired/consumed auth states', { statesDeleted });
+  } catch (error) {
+    log.error('Auth state cleanup failed', {}, error as Error);
+  }
 
+  try {
     // 2. Refresh tokens for a bounded batch of active tenants.
     const tokenRefresh = await refreshExpiringTokensForScheduledTenants(env);
     log.info('Refreshed expiring tokens for scheduled tenant batch', {
@@ -344,9 +374,98 @@ async function scheduled(
 }
 
 // Export for Cloudflare Workers
-export const SAML_DR_WRITER_SURFACES = ['fetch', 'scheduled'] as const;
+export const SAML_DR_WRITER_SURFACES = [
+  'fetch',
+  'scheduled',
+  'rpc:ExternalIdpAdminEntrypoint.fetch',
+] as const;
+
+/**
+ * The admin routes are reachable only through the named ExternalIdpAdminEntrypoint, which only
+ * ar-management binds (with step-up enforced there). The public fetch must never serve them, or
+ * a request to the Worker's public URL would skip that gate.
+ */
+const ADMIN_API_PREFIX = '/api/admin/';
+const EXTERNAL_IDP_ADMIN_ALLOWED_PATHS = [
+  '/api/admin/external-providers',
+  '/api/admin/external-token-refresh',
+] as const;
+export const EXTERNAL_IDP_ADMIN_AUDIENCE = 'authrim-external-idp-admin-v1';
+
+/**
+ * Whether a path would reach an admin route. Judged on the path as a router may see it: percent
+ * escapes decoded, repeated slashes collapsed and case folded, so `/api/%61dmin/...` or
+ * `//api/admin/...` is refused too. A path that cannot be decoded is treated as admin (refused).
+ */
+function isAdminApiPath(pathname: string): boolean {
+  let normalized: string;
+  try {
+    normalized = decodeURIComponent(pathname);
+  } catch {
+    return true;
+  }
+  normalized = normalized.replace(/\/{2,}/g, '/').toLowerCase();
+  return normalized === ADMIN_API_PREFIX.slice(0, -1) || normalized.startsWith(ADMIN_API_PREFIX);
+}
+
+function isAllowedExternalIdpAdminPath(pathname: string): boolean {
+  return EXTERNAL_IDP_ADMIN_ALLOWED_PATHS.some(
+    (prefix) => pathname === prefix || pathname.startsWith(`${prefix}/`)
+  );
+}
+
+function notFound(): Response {
+  return Response.json({ error: 'not_found' }, { status: 404 });
+}
+
+export interface ExternalIdpAdminProps {
+  caller: string;
+  audience: string;
+  environmentId: string;
+}
+
+/** Private admin entrypoint bound only by ar-management (authenticated by binding props). */
+export class ExternalIdpAdminEntrypoint extends WorkerEntrypoint<Env, ExternalIdpAdminProps> {
+  private callerAuthorized(): boolean {
+    const props = this.ctx.props;
+    return (
+      props?.caller === 'ar-management' &&
+      props.audience === EXTERNAL_IDP_ADMIN_AUDIENCE &&
+      Boolean(this.env.AUTHRIM_ENVIRONMENT_NAME) &&
+      props.environmentId === this.env.AUTHRIM_ENVIRONMENT_NAME
+    );
+  }
+
+  fetch(request: Request): Promise<Response> {
+    if (!this.callerAuthorized()) {
+      return Promise.resolve(Response.json({ error: 'access_denied' }, { status: 403 }));
+    }
+    if (!isAllowedExternalIdpAdminPath(new URL(request.url).pathname)) {
+      return Promise.resolve(notFound());
+    }
+    return runSamlDrCoveredFetch(this.env, this.ctx, (coveredEnv, coveredContext) =>
+      Promise.resolve(app.fetch(request, coveredEnv, coveredContext))
+    );
+  }
+
+  /**
+   * Revoke the user's stored upstream tokens at their providers, before a PII-only deletion
+   * erases them. Takes the tenant and the user only: the tokens are read and decrypted here and
+   * never cross the binding. Read-only for the stores (DR contract: read-only).
+   */
+  async revokeUserLinkedIdentityTokens(
+    input: RevokeUserLinkedIdentityTokensInput
+  ): Promise<RevokeUserLinkedIdentityTokensResult> {
+    if (!this.callerAuthorized()) throw new Error('access_denied');
+    return revokeUserLinkedIdentityTokens(this.env, input);
+  }
+}
+
 export default {
   fetch(request: Request, env: Env, context: ExecutionContext) {
+    if (isAdminApiPath(new URL(request.url).pathname)) {
+      return Promise.resolve(notFound());
+    }
     return runSamlDrCoveredFetch(env, context, (coveredEnv, coveredContext) =>
       Promise.resolve(app.fetch(request, coveredEnv, coveredContext))
     );

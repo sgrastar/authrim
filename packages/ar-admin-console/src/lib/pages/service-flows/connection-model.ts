@@ -1,5 +1,21 @@
-import { t, type MessageKey } from '$lib/i18n/i18n.svelte';
-import type { WizardStep } from '$lib/ui/patterns/WizardSteps.svelte';
+import { normalizeWebAuthnRelatedOrigins } from '@authrim/ar-lib-core/utils/webauthn-related-origins';
+import {
+	emptyFederationForm,
+	federationSetupProblems,
+	type FederationForm
+} from './federation-model';
+import type { MetadataPreviewDraft } from './metadata-draft';
+import type { OidcDiscovery } from '#lib/api/external-providers.js';
+import { t, type MessageKey } from '#lib/i18n/i18n.svelte.js';
+import type { WizardStep } from '#lib/ui/patterns/WizardSteps.svelte';
+import {
+	emptySettings,
+	SETTINGS_LABELS,
+	SETTINGS_PARTS,
+	settingsFromImport,
+	settingsState,
+	type ConnectionSettings
+} from './connection-settings';
 
 /**
  * What "Add connection" asks, what the connection's detail screen lays out, and when each lets
@@ -17,29 +33,40 @@ import type { WizardStep } from '$lib/ui/patterns/WizardSteps.svelte';
  * - `sp`  a SAML service, which uses Authrim as its IdP (out)
  * - `op`  an OpenID Connect provider that Authrim signs people in through (in)
  * - `idp` a SAML identity provider that Authrim signs people in through (in)
+ * - `federation` a SAML federation (an aggregate of many providers, trusted as a whole), either way
  *
  * The wizard asks only what a connection cannot start without. Everything else is a part of
  * the connection's flow, set on its detail screen, where the parts the wizard did not ask are
  * shown as not set yet.
  */
 export type Direction = 'out' | 'in';
-export type ConnectionKind = 'rp' | 'sp' | 'op' | 'idp';
+export type ConnectionKind = 'rp' | 'sp' | 'op' | 'idp' | 'federation';
 export type AppType = 'web' | 'spa' | 'native';
-export type ImportMode = 'url' | 'file' | 'manual';
+export type ImportMode = 'url' | 'xml' | 'file' | 'manual';
 /** How a person who signs in through an upstream provider is matched to an Authrim account. */
-export type LinkRule = 'verified-email' | 'ask' | 'new';
+/**
+ * How someone not linked yet is matched to an existing account: by a verified email address, or
+ * not automatically (they link the provider from their account page, after signing in).
+ */
+export type LinkRule = 'verified-email' | 'manual';
 
 export const KINDS_OF: Record<Direction, readonly ConnectionKind[]> = {
-	out: ['rp', 'sp'],
-	in: ['op', 'idp']
+	out: ['rp', 'sp', 'federation'],
+	in: ['op', 'idp', 'federation']
 };
 
 /** What reading the other side's details needs, for a SAML partner in either direction. */
 export interface ImportForm {
+	skipped?: boolean;
+	metadataXml?: string;
+	/** Live, server-validated preview state; never prototype metadata. */
+	metadata?: MetadataPreviewDraft;
 	importMode: ImportMode;
 	metadataUrl: string;
 	/** The metadata at the URL has been read (dummy). */
 	fetched: boolean;
+	/** How many times metadata was read (from the address or a file): each read is an event. */
+	reads?: number;
 	fileName: string;
 	entityId: string;
 	/** The partner's sign-in address: the ACS of a service, the SSO address of a provider. */
@@ -47,6 +74,12 @@ export interface ImportForm {
 }
 
 export interface RpForm {
+	relatedOriginsEnabled?: boolean;
+	relatedOrigins?: string[];
+	skipped?: boolean;
+	keySource?: 'uri' | 'inline';
+	jwksUri?: string;
+	publicJwks?: string;
 	name: string;
 	appType: AppType;
 	redirectUris: string[];
@@ -66,6 +99,12 @@ export interface SpForm extends ImportForm {
 }
 
 export interface OpForm {
+	/** Live discovery response, never inferred endpoints. */
+	discovery?: OidcDiscovery;
+	scopes?: string;
+	requireEmailVerified?: boolean;
+	trustEmail?: boolean;
+	jitProvisioning?: boolean;
 	name: string;
 	issuer: string;
 	/** The discovery document at the issuer has been read (dummy). */
@@ -78,6 +117,7 @@ export interface OpForm {
 }
 
 export interface IdpForm extends ImportForm {
+	certificate?: string;
 	name: string;
 	attributePreset: string;
 	link: LinkRule;
@@ -91,12 +131,15 @@ export interface Answers {
 	sp: SpForm;
 	op: OpForm;
 	idp: IdpForm;
+	federation: FederationForm;
 	/** "Activate" was pressed on the detail screen. */
 	active: boolean;
 	/** The optional steps of the flow that were added with its "+" (see FlowGroup.optional). */
 	added: string[];
 	/** The settings of the optional steps. */
 	extras: ExtrasForm;
+	/** How the connection itself behaves (tokens, logout, signing…): see `connection-settings`. */
+	settings: ConnectionSettings;
 }
 
 /** The consent statements the tenant keeps (dummy). */
@@ -141,10 +184,11 @@ export interface ExtrasForm {
 	signupFlow: string;
 }
 
-function emptyImport(): ImportForm {
+export function emptyImport(metadataUrl = ''): ImportForm {
 	return {
 		importMode: 'url',
-		metadataUrl: '',
+		metadataUrl,
+		metadataXml: '',
 		fetched: false,
 		fileName: '',
 		entityId: '',
@@ -152,12 +196,13 @@ function emptyImport(): ImportForm {
 	};
 }
 
-export function emptyAnswers(): Answers {
+export function emptyAnswers(live = false): Answers {
 	return {
 		direction: '',
 		kind: '',
 		active: false,
 		added: [],
+		settings: emptySettings(live),
 		extras: {
 			inputSchema: '',
 			outputSchema: '',
@@ -172,6 +217,8 @@ export function emptyAnswers(): Answers {
 			name: '',
 			appType: 'web',
 			redirectUris: [],
+			relatedOriginsEnabled: false,
+			relatedOrigins: [],
 			authMethod: 'client_secret_basic',
 			pkce: true,
 			scopes: ['openid', 'profile'],
@@ -202,7 +249,8 @@ export function emptyAnswers(): Answers {
 			attributePreset: 'standard',
 			link: 'verified-email',
 			tested: false
-		}
+		},
+		federation: emptyFederationForm()
 	};
 }
 
@@ -229,6 +277,7 @@ const LABELS: Record<string, MessageKey> = {
 	'idp-attrs': 'sf.part.attrsTaken',
 	'idp-link': 'sf.part.link',
 	'idp-test': 'sf.part.test',
+	'federation-source': 'sf.part.federation-source',
 	'mapping-schemas': 'sf.part.mapping-schemas',
 	'mapping-sets': 'sf.part.mapping-sets',
 	additional: 'sf.part.additional',
@@ -250,7 +299,10 @@ const WIZARD: Record<ConnectionKind, readonly string[]> = {
 	rp: ['rp-app', 'rp-signin'],
 	sp: ['sp-import', 'sp-attrs'],
 	op: [],
-	idp: ['idp-import']
+	idp: ['idp-import'],
+	// Only the aggregate and its certificate: the mapping sets are chosen on its own page, where
+	// a missing one can be made (a wizard cannot open the mapping editor).
+	federation: ['federation-source']
 };
 
 /** A step of a connection's flow, and the settings in it. */
@@ -266,26 +318,22 @@ export interface FlowGroup {
 
 /** Every step of a connection's flow, with its settings, in the order the flow draws them. */
 export const FLOW_GROUPS: Record<ConnectionKind, readonly FlowGroup[]> = {
+	// A connection is put into service from its general settings (under its test, if it has one),
+	// so no flow ends in an "activate" step; what the other side receives is the mapping's.
 	rp: [
 		{ id: 'signup', label: 'sf.group.signup', parts: ['signup-flow'], optional: true },
-		{ id: 'receives', label: 'sf.group.receives', parts: ['rp-info'] },
-		{
-			id: 'mapping',
-			label: 'sf.group.mapping',
-			parts: ['mapping-schemas', 'mapping-sets'],
-			optional: true
-		},
+		{ id: 'role', label: 'sf.group.role', parts: ['role'], optional: true },
 		{
 			id: 'consent',
 			label: 'sf.group.consent',
 			parts: ['consent-statements', 'consent-policies'],
 			optional: true
 		},
-		{ id: 'role', label: 'sf.group.role', parts: ['role'], optional: true },
-		{ id: 'live', label: 'sf.group.live', parts: ['activate'] }
+		{ id: 'mapping', label: 'sf.group.mapping', parts: ['mapping-schemas', 'mapping-sets'] }
 	],
+	// The sign-in response is a connection setting and the test a general one (see below).
 	sp: [
-		{ id: 'response', label: 'sf.group.response', parts: ['sp-attrs'] },
+		{ id: 'signup', label: 'sf.group.signup', parts: ['signup-flow'], optional: true },
 		{ id: 'mapping', label: 'sf.group.mapping', parts: ['mapping-schemas', 'mapping-sets'] },
 		{
 			id: 'consent',
@@ -293,19 +341,16 @@ export const FLOW_GROUPS: Record<ConnectionKind, readonly FlowGroup[]> = {
 			parts: ['consent-statements', 'consent-policies'],
 			optional: true
 		},
-		{ id: 'role', label: 'sf.group.role', parts: ['role'], optional: true },
-		{ id: 'check', label: 'sf.group.check', parts: ['sp-test'] },
-		{ id: 'live', label: 'sf.group.live', parts: ['activate'] }
+		{ id: 'role', label: 'sf.group.role', parts: ['role'], optional: true }
 	],
+	// Coming in, in the order a person is handled: what the provider sends is first taken into
+	// Authrim's profile (mapping), then matched, signed up, asked for what is missing, asked to
+	// consent, and given a role last (on settled attributes, never without consent). The test is
+	// a general setting.
 	op: [
-		{ id: 'accounts', label: 'sf.group.accounts', parts: ['op-attrs', 'op-link'] },
+		{ id: 'mapping', label: 'sf.group.mapping', parts: ['mapping-schemas', 'mapping-sets'] },
+		{ id: 'accounts', label: 'sf.group.accounts', parts: ['op-link'] },
 		{ id: 'signup', label: 'sf.group.signup', parts: ['signup-flow'], optional: true },
-		{
-			id: 'mapping',
-			label: 'sf.group.mapping',
-			parts: ['mapping-schemas', 'mapping-sets'],
-			optional: true
-		},
 		{ id: 'additional', label: 'sf.group.additional', parts: ['additional'], optional: true },
 		{
 			id: 'consent',
@@ -313,14 +358,12 @@ export const FLOW_GROUPS: Record<ConnectionKind, readonly FlowGroup[]> = {
 			parts: ['consent-statements', 'consent-policies'],
 			optional: true
 		},
-		{ id: 'role', label: 'sf.group.role', parts: ['role'], optional: true },
-		{ id: 'check', label: 'sf.group.check', parts: ['op-test'] },
-		{ id: 'live', label: 'sf.group.live', parts: ['activate'] }
+		{ id: 'role', label: 'sf.group.role', parts: ['role'], optional: true }
 	],
 	idp: [
-		{ id: 'accounts', label: 'sf.group.accounts', parts: ['idp-attrs', 'idp-link'] },
-		{ id: 'signup', label: 'sf.group.signup', parts: ['signup-flow'], optional: true },
 		{ id: 'mapping', label: 'sf.group.mapping', parts: ['mapping-schemas', 'mapping-sets'] },
+		{ id: 'accounts', label: 'sf.group.accounts', parts: ['idp-link'] },
+		{ id: 'signup', label: 'sf.group.signup', parts: ['signup-flow'], optional: true },
 		{ id: 'additional', label: 'sf.group.additional', parts: ['additional'], optional: true },
 		{
 			id: 'consent',
@@ -328,10 +371,10 @@ export const FLOW_GROUPS: Record<ConnectionKind, readonly FlowGroup[]> = {
 			parts: ['consent-statements', 'consent-policies'],
 			optional: true
 		},
-		{ id: 'role', label: 'sf.group.role', parts: ['role'], optional: true },
-		{ id: 'check', label: 'sf.group.check', parts: ['idp-test'] },
-		{ id: 'live', label: 'sf.group.live', parts: ['activate'] }
-	]
+		{ id: 'role', label: 'sf.group.role', parts: ['role'], optional: true }
+	],
+	// A federation is set on its own page (its roles, exceptions and entities), not as a flow.
+	federation: []
 };
 
 /**
@@ -343,7 +386,8 @@ export const SHARE_PART: Record<ConnectionKind, string> = {
 	rp: 'rp-share',
 	sp: 'sp-share',
 	op: 'op-share',
-	idp: 'idp-share'
+	idp: 'idp-share',
+	federation: 'sp-share'
 };
 
 /**
@@ -355,9 +399,22 @@ export const SHARE_PART: Record<ConnectionKind, string> = {
  */
 export const GENERAL_PARTS: Record<ConnectionKind, readonly string[]> = {
 	rp: ['rp-app', 'rp-redirect', 'rp-signin'],
-	sp: ['sp-import'],
-	op: ['op-details'],
-	idp: ['idp-import']
+	sp: ['sp-import', 'sp-test'],
+	op: ['op-details', 'op-test'],
+	idp: ['idp-import', 'idp-test'],
+	federation: []
+};
+
+/**
+ * Connection settings shown open, at the top of the connection's detailed settings, rather than
+ * folded away in a section of their own.
+ */
+export const OPEN_SETTINGS_PARTS: Record<ConnectionKind, readonly string[]> = {
+	rp: [],
+	sp: ['sp-attrs'],
+	op: [],
+	idp: [],
+	federation: []
 };
 
 /** The name of a step of the flow, in the current language. */
@@ -381,14 +438,16 @@ export const FLOW: Record<ConnectionKind, readonly string[]> = {
 	rp: FLOW_GROUPS.rp.flatMap((group) => group.parts),
 	sp: FLOW_GROUPS.sp.flatMap((group) => group.parts),
 	op: FLOW_GROUPS.op.flatMap((group) => group.parts),
-	idp: FLOW_GROUPS.idp.flatMap((group) => group.parts)
+	idp: FLOW_GROUPS.idp.flatMap((group) => group.parts),
+	federation: []
 };
 
 const KIND_PROTOCOL: Record<ConnectionKind, MessageKey> = {
 	rp: 'sf.protocol.rp',
 	sp: 'sf.protocol.sp',
 	op: 'sf.protocol.op',
-	idp: 'sf.protocol.idp'
+	idp: 'sf.protocol.idp',
+	federation: 'sf.protocol.federation'
 };
 
 /** What a kind is, as protocol and role, for the line above the step count. */
@@ -420,7 +479,8 @@ export function kindRole(kind: ConnectionKind): { badge: string; line: string } 
 		rp: { badge: 'sf.role.out.badge', line: 'sf.role.rp.line' },
 		sp: { badge: 'sf.role.out.badge', line: 'sf.role.sp.line' },
 		op: { badge: 'sf.role.in.badge', line: 'sf.role.in.line' },
-		idp: { badge: 'sf.role.in.badge', line: 'sf.role.in.line' }
+		idp: { badge: 'sf.role.in.badge', line: 'sf.role.in.line' },
+		federation: { badge: 'sf.role.fed.badge', line: 'sf.blurb.federation' }
 	};
 	return { badge: t(keys[kind].badge), line: t(keys[kind].line) };
 }
@@ -430,11 +490,12 @@ export const KIND_MARK: Record<ConnectionKind, string> = {
 	rp: 'RP',
 	sp: 'SP',
 	op: 'OP',
-	idp: 'IdP'
+	idp: 'IdP',
+	federation: 'Fed'
 };
 
 export function labelOf(stepId: string): string {
-	const key = LABELS[stepId];
+	const key = LABELS[stepId] ?? SETTINGS_LABELS[stepId];
 	return key ? t(key) : stepId;
 }
 
@@ -492,13 +553,58 @@ export function dummyMetadata(url: string): {
 export function importReady(form: ImportForm): boolean {
 	if (form.importMode === 'url') return !httpsUrlProblem(form.metadataUrl) && form.fetched;
 	if (form.importMode === 'file') return form.fileName !== '';
+	if (form.importMode === 'xml')
+		return (
+			!!form.metadata?.preview &&
+			!form.metadata.pending &&
+			!form.metadata.error &&
+			form.metadata.sourceXml === form.metadataXml
+		);
 	return !entityIdProblem(form.entityId) && !httpsUrlProblem(form.acsUrl);
 }
 
-function opReady(f: OpForm): boolean {
-	return (
-		!httpsUrlProblem(f.issuer) && f.discovered && f.clientId.trim() !== '' && f.clientSecret !== ''
-	);
+function opReady(a: Answers): boolean {
+	const f = a.op;
+	// With FAPI 2.0 Authrim proves itself with its key (private_key_jwt), not a secret.
+	const credentials = f.clientId.trim() !== '' && (a.settings.op.fapi2 || f.clientSecret !== '');
+	// An OAuth 2.0 provider has no discovery: its own addresses are what Authrim needs, and they
+	// are checked where they are entered (`op-endpoints`).
+	if (a.settings.op.protocol === 'oauth2') return credentials;
+	return !httpsUrlProblem(f.issuer) && f.discovered && credentials;
+}
+
+/** Callback paths do not become origins. Native custom-scheme callbacks have no web origin. */
+export function callbackOrigins(values: string[]): string[] {
+	return [
+		...new Set(
+			values.flatMap((value) => {
+				try {
+					const url = new URL(value);
+					return ['https:', 'http:'].includes(url.protocol)
+						? normalizeWebAuthnRelatedOrigins([url.origin])
+						: [];
+				} catch {
+					return [];
+				}
+			})
+		)
+	];
+}
+export function relatedOriginProblem(value: string): string | undefined {
+	try {
+		normalizeWebAuthnRelatedOrigins([value]);
+		return undefined;
+	} catch {
+		return t('sf.rp.relatedOriginInvalid');
+	}
+}
+export function rpRelatedOriginsReady(form: RpForm): boolean {
+	if (!form.relatedOriginsEnabled) return true;
+	try {
+		return normalizeWebAuthnRelatedOrigins(form.relatedOrigins).length > 0;
+	} catch {
+		return false;
+	}
 }
 
 /** Whether the person may leave this step of the wizard. */
@@ -515,13 +621,15 @@ export function canProceed(stepId: string, a: Answers): boolean {
 		case 'sp-test':
 			return a.sp.tested;
 		case 'op-details':
-			return opReady(a.op);
+			return opReady(a);
 		case 'op-test':
 			return a.op.tested;
 		case 'idp-import':
 			return importReady(a.idp);
 		case 'idp-test':
 			return a.idp.tested;
+		case 'federation-source':
+			return federationSetupProblems(a.federation).length === 0;
 		default:
 			return true;
 	}
@@ -573,8 +681,8 @@ export function validSchema(stored: string, options: readonly SchemaOption[]): s
 	return options.some((option) => option.value === stored) ? stored : '';
 }
 
-/** Kinds whose flow always has a mapping, and cannot be used without a mapping set. */
-const MAPPING_REQUIRED: readonly ConnectionKind[] = ['sp', 'idp'];
+/** Every kind's flow has a mapping and cannot be used without a mapping set: what is sent or taken is the mapping's. */
+const MAPPING_REQUIRED: readonly ConnectionKind[] = ['rp', 'sp', 'op', 'idp'];
 
 /** How far a part of the flow has got, as the detail screen shows it. */
 export type PartState = 'done' | 'required' | 'todo';
@@ -584,7 +692,9 @@ export function partState(stepId: string, a: Answers): PartState {
 		case 'rp-app':
 			return a.rp.name.trim() !== '' ? 'done' : 'required';
 		case 'rp-redirect':
-			return a.rp.redirectUris.length > 0 && a.rp.redirectUris.every((u) => !redirectUriProblem(u))
+			return rpRelatedOriginsReady(a.rp) &&
+				a.rp.redirectUris.length > 0 &&
+				a.rp.redirectUris.every((u) => !redirectUriProblem(u))
 				? 'done'
 				: 'required';
 		case 'rp-info':
@@ -594,7 +704,7 @@ export function partState(stepId: string, a: Answers): PartState {
 		case 'sp-test':
 			return a.sp.tested ? 'done' : 'todo';
 		case 'op-details':
-			return opReady(a.op) ? 'done' : 'required';
+			return opReady(a) ? 'done' : 'required';
 		case 'op-test':
 			return a.op.tested ? 'done' : 'todo';
 		case 'idp-import':
@@ -631,8 +741,9 @@ export function partState(stepId: string, a: Answers): PartState {
 		case 'activate':
 			return a.active ? 'done' : 'todo';
 		default:
-			// sign-in method, attributes, matching: they start with a sensible default.
-			return 'done';
+			// Sign-in method, attributes, matching and the connection settings start with a
+			// sensible default; a setting is required only when a choice in it needs more.
+			return settingsState(stepId, a.settings, a.rp.appType);
 	}
 }
 
@@ -648,6 +759,8 @@ function visibleParts(a: Answers): string[] {
 	const kind = kindOf(a);
 	return [
 		...(kind ? GENERAL_PARTS[kind] : []),
+		...(kind ? OPEN_SETTINGS_PARTS[kind] : []),
+		...(kind ? SETTINGS_PARTS[kind] : []),
 		...visibleGroups(a).flatMap((group) => group.parts)
 	];
 }
@@ -687,7 +800,13 @@ export function missingParts(a: Answers): string[] {
 export function canActivate(a: Answers): boolean {
 	const kind = kindOf(a);
 	if (!kind) return false;
-	const tested = { rp: true, sp: a.sp.tested, op: a.op.tested, idp: a.idp.tested }[kind];
+	const tested = {
+		rp: true,
+		sp: a.sp.tested,
+		op: a.op.tested,
+		idp: a.idp.tested,
+		federation: true
+	}[kind];
 	return missingParts(a).length === 0 && tested;
 }
 
@@ -702,6 +821,8 @@ export function nameOf(a: Answers): string {
 			return a.op.name || t('sf.name.newProvider');
 		case 'idp':
 			return a.idp.name || t('sf.name.newProvider');
+		case 'federation':
+			return a.federation.name || t('sf.name.newFederation');
 		default:
 			return t('sf.name.newConnection');
 	}
@@ -721,8 +842,7 @@ export const APP_TYPES: Record<AppType, MessageKey> = {
 
 const LINKS: Record<LinkRule, MessageKey> = {
 	'verified-email': 'sf.link.verified-email',
-	ask: 'sf.link.ask',
-	new: 'sf.link.new'
+	manual: 'sf.link.manual'
 };
 
 /** The text of a stored choice, in the language on screen; an id with no text stands for itself. */
@@ -764,7 +884,9 @@ function importedFrom(f: ImportForm): string {
 		? f.metadataUrl
 		: f.importMode === 'file'
 			? f.fileName
-			: t('sf.value.byHand');
+			: f.importMode === 'xml'
+				? t('sf.import.mode.xml')
+				: t('sf.value.byHand');
 }
 
 function consentLabel(id: string): string {
@@ -895,7 +1017,20 @@ export function sampleAnswers(
 			metadataUrl: 'https://idp.corp.example/saml/metadata',
 			fetched: true
 		});
+		settingsFromImport(a.settings, a.idp.importMode);
 		a.idp.tested = full;
+	}
+	if (kind === 'federation') {
+		Object.assign(a.federation, {
+			name: 'Test federation',
+			metadataUrl: 'https://metadata.test-federation.example/federation/aggregate.xml',
+			spRole: a.direction === 'out',
+			idpRole: a.direction === 'in'
+		});
+		if (full) {
+			a.federation.spMappingSetId = a.federation.spRole ? 'tenant-default' : '';
+			a.federation.idpMappingSetId = a.federation.idpRole ? 'tenant-default' : '';
+		}
 	}
 	// A mapping set is the one thing a service and a SAML provider cannot do without.
 	if (full) {

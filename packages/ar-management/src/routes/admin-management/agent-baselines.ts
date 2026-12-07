@@ -15,7 +15,6 @@ import {
   type AgentBaselineDefinition,
   type AgentBaselineEnforcement,
   type AgentBaselineMode,
-  type AgentConfigurationTemplateType,
   type JsonObject,
 } from '@authrim/ar-agent-access/core';
 import {
@@ -30,6 +29,10 @@ import {
   hasAdminPermission,
   requireDedicatedAdminDatabaseAdapter,
   type AdminAuthContext,
+  chunkForBoundParameters,
+  sqlPlaceholders,
+  loadMachineExcludedTenants,
+  resolvedMachineExcluded,
 } from '@authrim/ar-lib-core';
 import { isAgentMcpEnabled, type AgentManagementEnv } from '../../agent-downscope-auth';
 import { isFreshAdminHuman } from '../../agent-fresh-auth';
@@ -56,6 +59,10 @@ export const agentBaselinesRouter = new Hono<{
 
 agentTemplatesRouter.use('*', adminAuthMiddleware());
 agentBaselinesRouter.use('*', adminAuthMiddleware());
+agentBaselinesRouter.use('*', async (c, next) => {
+  await loadMachineExcludedTenants(c as never);
+  await next();
+});
 
 function auth(c: BaselineContext): AdminAuthContext {
   return c.get('adminAuth') as AdminAuthContext;
@@ -83,7 +90,13 @@ function tenantScoped(
   tenantIds: readonly string[],
   permission: string
 ): boolean {
-  return actorReachesTenants(auth(c), controlTenant(c), tenantIds, permission);
+  return actorReachesTenants(
+    auth(c),
+    controlTenant(c),
+    tenantIds,
+    permission,
+    resolvedMachineExcluded(c as never)
+  );
 }
 
 function error(c: BaselineContext, status: 400 | 403 | 404 | 409 | 503, code: string) {
@@ -140,11 +153,14 @@ function audit(
 async function activeTenants(c: BaselineContext, tenantIds: readonly string[]): Promise<boolean> {
   if (tenantIds.length === 0 || tenantIds.length > 1000) return false;
   const database = requireDedicatedAdminDatabaseAdapter(c.env, 'agent-template-targets');
-  const rows = await database.query<{ id: string }>(
-    `SELECT id FROM tenants WHERE lifecycle_state = 'active' AND id IN (${tenantIds.map(() => '?').join(', ')})`,
-    [...tenantIds]
-  );
-  const active = new Set(rows.map((row) => row.id));
+  const active = new Set<string>();
+  for (const chunk of chunkForBoundParameters(tenantIds)) {
+    const rows = await database.query<{ id: string }>(
+      `SELECT id FROM tenants WHERE lifecycle_state = 'active' AND id IN (${sqlPlaceholders(chunk.length)})`,
+      chunk
+    );
+    for (const row of rows) active.add(row.id);
+  }
   return tenantIds.every((tenantId) => active.has(tenantId));
 }
 
@@ -224,12 +240,12 @@ agentTemplatesRouter.post('/', async (c) => {
     id,
     version: 1,
     sourceTenantId: controlTenant(c),
-    templateType: templateType as AgentConfigurationTemplateType,
+    templateType: templateType,
     sourceObjectId,
     sourceObjectVersion,
     definition,
     definitionDigest,
-    publishedBy: auth(c).userId!,
+    publishedBy: auth(c).userId,
     publishedAt: now,
     audit: audit(c, 'agent.template.published', 'agent_configuration_template', id, {
       template_type: templateType,
@@ -319,7 +335,7 @@ agentTemplatesRouter.post('/:id/:version/copies', async (c) => {
       targetObjectId,
       bulkPlanId: plan.id,
       bulkPlanVersion: plan.version,
-      copiedBy: auth(c).userId!,
+      copiedBy: auth(c).userId,
       copiedAt: Date.now(),
       audit: audit(c, 'agent.template.copied', 'agent_template_copy', copyId, {
         template_id: template.id,
@@ -385,7 +401,7 @@ agentBaselinesRouter.post('/', async (c) => {
     enforcement,
     definition: resolved.definition,
     definitionDigest: resolved.digest,
-    createdBy: auth(c).userId!,
+    createdBy: auth(c).userId,
     createdAt: now,
     audit: audit(c, 'agent.baseline.created', 'agent_baseline', id, {
       version: 1,
@@ -460,7 +476,7 @@ agentBaselinesRouter.post('/:id/:version/assignments', async (c) => {
     tenantId,
     sourceBulkPlanId: bulkPlanId,
     sourceBulkPlanVersion: bulkPlanVersion,
-    assignedBy: auth(c).userId!,
+    assignedBy: auth(c).userId,
     assignedAt: Date.now(),
     audit: audit(c, 'agent.baseline.assigned', 'agent_baseline_assignment', id, {
       baseline_id: c.req.param('id'),
@@ -629,7 +645,7 @@ agentBaselinesRouter.post('/assignments/:assignmentId/exceptions', async (c) => 
     assignmentId,
     fields: exception.fields,
     reason: exception.reason,
-    approvedBy: auth(c).userId!,
+    approvedBy: auth(c).userId,
     approvedAt: Date.now(),
     expiresAt: exception.expiresAt,
     audit: audit(c, 'agent.baseline.exception_approved', 'agent_baseline_exception', id, {

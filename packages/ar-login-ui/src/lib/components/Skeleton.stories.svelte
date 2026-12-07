@@ -1,6 +1,6 @@
 <script module lang="ts">
-	import { defineMeta } from '@storybook/addon-svelte-csf';
-	import LoginUIFrame from '$lib/storybook/LoginUIFrame.svelte';
+	import { defineMeta } from '@storybook/sveltekit';
+	import LoginUIFrame from '#lib/storybook/LoginUIFrame.svelte';
 	import Skeleton from './Skeleton.svelte';
 
 	const { Story } = defineMeta({

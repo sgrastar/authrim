@@ -200,9 +200,7 @@ export function compileGroups(
       const id = `n${intern.size}`;
       intern.set(key, id);
       plan.nodes[id] = {
-        expression: children.length
-          ? { op: expression.op as 'all' | 'any' | 'not' }
-          : (expression as Exclude<Expression, { op: 'all' | 'any' } | { op: 'not' }>),
+        expression: children.length ? { op: expression.op as 'all' | 'any' | 'not' } : expression,
         children,
       };
       return id;
@@ -248,6 +246,8 @@ function membership(
     manual: false,
     scim: group.scimRoleId ? 'unknown' : false,
   };
+  // A manual member is a member (member(<group>) is true for them), but only the rule's own
+  // result is published (`dynamic`): the manual row already exists.
   const sources = [
     ...(external.manual ? ['manual'] : []),
     ...(external.scim === true ? ['scim'] : []),

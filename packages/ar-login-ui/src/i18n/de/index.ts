@@ -2,6 +2,23 @@ import { createTranslation } from '../create-translation';
 import completion from './completion';
 
 const de = createTranslation({
+	consent_statement_agree: 'Ich stimme {title} zu',
+	consent_statement_read: '{title} lesen',
+	consent_statement_newTab: '(öffnet in einem neuen Tab)',
+	consent_statement_open: 'Öffnen',
+	consent_statement_openLabel: '{title} öffnen',
+	consent_statement_agreeButton: 'Zustimmen',
+	consent_statement_close: 'Schließen',
+	consent_statement_scrollHint: 'Bis zum Ende scrollen, um zuzustimmen.',
+	statement_pageVersion: 'Fassung vom {date}',
+	statement_pageCurrent: 'Aktuelle Fassung',
+	statement_pageOlder: 'Dies ist eine frühere Fassung.',
+	statement_pageShowCurrent: 'Aktuelle Fassung ansehen',
+	statement_pageVersions: 'Veröffentlichte Fassungen',
+	statement_pageExternal: 'Dieses Dokument ist auf einer anderen Website veröffentlicht.',
+	statement_pageNotFound: 'Diese Erklärung wurde nicht gefunden.',
+	statement_pageUnavailable:
+		'Die Erklärung konnte nicht geladen werden. Versuchen Sie es später erneut.',
 	account_guestLogoutWarning:
 		'Nach dem Abmelden können Sie nicht zu diesem Gastkonto zurückkehren. Registrieren Sie sich zuerst, um den Zugriff auf Ihr Konto und Ihre Daten zu behalten. Trotzdem abmelden?',
 	account_guestTitle: 'Konto registrieren',
@@ -14,7 +31,7 @@ const de = createTranslation({
 	account_guestCode: 'Bestätigungscode',
 	account_guestConfirm: 'Registrierung abschließen',
 	account_guestPending:
-		'Die Registrierung wird verarbeitet. Versuchen Sie es erneut, um den Abschluss zu prüfen.',
+		'Die Registrierung läuft noch. Versuchen Sie es erneut, um zu prüfen, ob sie abgeschlossen ist.',
 	account_guestRetry: 'Erneut versuchen',
 	account_guestError:
 		'Die Registrierung konnte nicht abgeschlossen werden. Prüfen Sie den Bestätigungscode oder versuchen Sie es erneut.',
@@ -29,7 +46,7 @@ const de = createTranslation({
 	login_guestNoExpiry: 'Für neue Gastkonten ist keine automatische Löschung geplant.',
 
 	...completion,
-	app_subtitle: 'Identität und Zugriff überall.',
+	app_subtitle: 'Ihr Konto, sicher geschützt.',
 	dialog_cancel: 'Abbrechen',
 	dialog_close: 'Schließen',
 	language_switch: 'Sprache wechseln',
@@ -68,7 +85,7 @@ const de = createTranslation({
 	account_refresh: 'Aktualisieren',
 	account_reauth: 'Erneut authentifizieren',
 	account_reauthRequired:
-		'Eine aktuelle Authentifizierung ist erforderlich. Authentifizieren Sie sich erneut.',
+		'Eine aktuelle Anmeldung ist erforderlich. Bestätigen Sie Ihre Identität und versuchen Sie es erneut.',
 	account_reauthTitle: 'Erneute Authentifizierung',
 	account_reauthDescription:
 		'Bestätigen Sie Ihre Identität, bevor Sie diesen sensiblen Vorgang fortsetzen.',
@@ -166,6 +183,7 @@ const de = createTranslation({
 	account_operationPasskeyCreated: 'Passkey hinzugefügt',
 	account_operationPasskeyUpdated: 'Passkey umbenannt',
 	account_operationPasskeyDeleted: 'Passkey gelöscht',
+	account_operationConsentWithdrawn: 'Einwilligung für einen Dienst widerrufen',
 	account_operationSessionRevoked: 'Sitzung beendet',
 	account_operationGuestCreated: 'Gastkonto erstellt',
 	account_operationGuestUpgradeFailed: 'Gastregistrierung fehlgeschlagen',
@@ -184,7 +202,6 @@ const de = createTranslation({
 	account_operationTotpBackupCodesRegenerated: 'Wiederherstellungscodes neu erstellt',
 	account_operationTotpReauthenticated: 'Mit Authentifizierungs-App erneut authentifiziert',
 	account_launcherTitle: 'Meine Anwendungen',
-	account_launcherDescription: 'Suchen und öffnen Sie die für Sie verfügbaren Anwendungen.',
 	account_launcherLoadFailed: 'Anwendungen konnten nicht geladen werden.',
 	account_launcherEmpty: 'Keine Anwendungen verfügbar.',
 	account_launcherSearch: 'Anwendungen suchen',
@@ -205,6 +222,15 @@ const de = createTranslation({
 	account_consentExpiresAt: 'Läuft ab',
 	account_consentNoExpiry: 'Kein Ablaufdatum',
 	account_consentPolicyVersions: 'Richtlinienversionen',
+	account_consentInformationRelease: 'Weitergegebene Informationen',
+	account_consentInformationRefused: 'Abgelehnt',
+	account_consentInformationDeclined: 'Nicht weitergegeben',
+	account_consentInformationNone: 'Keine',
+	account_consentInformationTrusted: 'Alles, was der Dienst anfordert (vertrauenswürdiger Dienst)',
+	account_consentInformationRequiredOnly: 'Nur erforderliche Angaben (der Dienst fragt nicht nach)',
+	account_consentInformationNotRecorded:
+		'Noch nicht entschieden (Sie werden bei der nächsten Anmeldung gefragt)',
+	account_consentInformationSuperseded: '(geändert: Sie werden bei der nächsten Anmeldung gefragt)',
 	account_consentPrivacyPolicy: 'Datenschutzrichtlinie',
 	account_consentTerms: 'Bedingungen',
 	account_consentVersion: 'Einwilligung',
@@ -218,6 +244,19 @@ const de = createTranslation({
 	account_consentSelectedOnce: 'Nur dieses Mal',
 	account_consentSelectedAlways: 'Immer erlauben',
 	account_consentSelectedNone: 'Nicht erlauben',
+	account_consentWithdraw: 'Einwilligung widerrufen',
+	account_consentWithdrawFor: 'Einwilligung für {name} widerrufen',
+	account_consentWithdrawConfirmService:
+		'Ihre Einwilligung für {name} widerrufen? Der Dienst fragt bei der nächsten Nutzung erneut nach Ihrer Einwilligung, und Sie werden möglicherweise abgemeldet.',
+	account_consentWithdrawConfirmSamlSp:
+		'Ihre Einwilligung für {name} widerrufen? Der Dienst fragt bei der nächsten Anmeldung erneut.',
+	account_consentWithdrawConfirmStatement:
+		'Ihre Zustimmung zu {name} widerrufen? Falls sie erforderlich ist, werden Sie bei der nächsten Anmeldung erneut um Zustimmung gebeten.',
+	account_consentWithdrawn: 'Die Einwilligung wurde widerrufen.',
+	account_consentWithdrawGone:
+		'Diese Einwilligung ist nicht mehr aktiv. Die Liste wurde aktualisiert.',
+	account_consentWithdrawFailed:
+		'Die Einwilligung konnte nicht widerrufen werden. Versuchen Sie es erneut.',
 	login_title: 'Willkommen zurück',
 	login_subtitle: 'Melden Sie sich bei Ihrem Konto an',
 	login_signInWithPasskey: 'Mit Passkey anmelden',
@@ -236,6 +275,10 @@ const de = createTranslation({
 	login_directoryPasswordLabel: 'Passwort',
 	login_directoryPasswordPlaceholder: 'Passwort',
 	login_createAccount: 'Noch kein Konto? Jetzt erstellen',
+	login_accountNotFound: 'Mit dieser Adresse ist kein Konto verknüpft',
+	login_accountNotFoundSignUp: 'Registrieren',
+	login_backToApp: 'Zurück zur App',
+	login_cancelFailed: 'Die Rückkehr zur App ist fehlgeschlagen. Bitte versuchen Sie es erneut.',
 	login_errorEmailRequired: 'E-Mail-Adresse ist erforderlich',
 	login_errorEmailInvalid: 'Geben Sie eine gültige E-Mail-Adresse ein',
 	login_errorDirectoryUsernameRequired: 'Benutzername ist erforderlich',
@@ -250,7 +293,7 @@ const de = createTranslation({
 	login_humanVerificationLoadFailed:
 		'Die Sicherheitsprüfung konnte nicht geladen werden. Laden Sie die Seite neu.',
 	login_humanVerificationUnavailable:
-		'Die Prüfung, ob Sie ein Mensch sind, ist derzeit nicht verfügbar. Wenden Sie sich an den Administrator.',
+		'Die Sicherheitsprüfung ist derzeit nicht verfügbar. Wenden Sie sich an den Administrator.',
 	login_noMethodsAvailable:
 		'Für diesen Mandanten ist keine Authentifizierungsmethode aktiviert. Wenden Sie sich an den Administrator.',
 	login_passkeyPreparing: 'Passkey-Authentifizierung wird vorbereitet.',
@@ -284,13 +327,13 @@ const de = createTranslation({
 	discover_error_manualRequired:
 		'Der Mandant konnte nicht automatisch ermittelt werden. Geben Sie Code oder Kennung ein.',
 	discover_error_invitationUnresolved: 'Die Einladung konnte nicht verarbeitet werden.',
-	discover_error_resolveFailed: 'Mandant konnte nicht ermittelt werden',
+	discover_error_resolveFailed: 'Der Mandant konnte nicht ermittelt werden.',
 	header_signUp: 'Registrieren',
 	header_login: 'Anmelden',
 	header_logout: 'Abmelden',
 	logout_completeTitle: 'Sie sind abgemeldet',
-	logout_completeDescription: 'Ihre Sitzung wurde sicher beendet.',
-	landing_metaDescription: 'Authrim – ein moderner OpenID-Connect-Anbieter auf Cloudflare Workers.',
+	logout_completeDescription: 'Ihre Sitzung wurde beendet.',
+	landing_metaDescription: 'Authrim ist ein OpenID-Connect-Anbieter auf Cloudflare Workers.',
 	landing_providerBadge: 'OpenID-Connect-Anbieter',
 	register_title: 'Konto erstellen',
 	register_subtitle: 'Starten Sie mit Authrim',
@@ -348,9 +391,43 @@ const de = createTranslation({
 		'Bei der Authentifizierung ist ein Fehler aufgetreten. Versuchen Sie es erneut.',
 	login_extError_reauthNotProven_title: 'Anmeldung nicht bestätigt',
 	login_extError_reauthNotProven_message:
-		'Ihr Anmeldeanbieter hat nicht bestätigt, dass Sie sich erneut angemeldet haben. Melden Sie sich erneut an oder wählen Sie eine andere Methode.',
+		'Ihr Identitätsanbieter hat keine erneute Anmeldung bestätigt. Melden Sie sich erneut an oder wählen Sie eine andere Methode.',
 	login_extError_default_title: 'Authentifizierungsfehler',
-	login_extError_default_message: 'Bei der externen Authentifizierung ist ein Fehler aufgetreten.'
+	login_extError_default_message: 'Bei der externen Authentifizierung ist ein Fehler aufgetreten.',
+	lite_javascriptRequired:
+		'Diese Seite führt in Ihrem Browser eine Sicherheitsprüfung durch. Aktivieren Sie JavaScript und laden Sie die Seite dann neu.',
+	lite_passkeyUnsupported:
+		'Dieser Browser kann hier keinen Passkey verwenden. Wählen Sie eine andere Anmeldemethode.',
+	lite_socialStarted:
+		'Die Anmeldung mit einem externen Konto wurde auf dieser Seite gestartet. Um sich anders anzumelden, beginnen Sie von vorn.',
+	lite_passkeyFailed:
+		'Die Anmeldung mit Passkey wurde nicht abgeschlossen. Versuchen Sie es erneut oder wählen Sie eine andere Anmeldemethode.',
+	lite_provisioningWait:
+		'Ihr Konto wird eingerichtet. Warten Sie einen Moment und wählen Sie dann „Weiter“.',
+	lite_provisioningFailed: 'Ihr Konto konnte nicht eingerichtet werden. Beginnen Sie erneut.',
+	lite_reauthSessionEnded:
+		'Die Sitzung, für die diese Seite geöffnet wurde, ist beendet oder hat sich geändert. Melden Sie sich erneut an.',
+	lite_reauthAnotherWay: 'Anderen Weg verwenden',
+	tenantDeleted_title: 'Diese Anmeldeseite ist nicht mehr verfügbar',
+	tenantDeleted_description:
+		'Der Dienst, zu dem diese Seite gehörte, wurde gelöscht. Hier ist keine Anmeldung mehr möglich.',
+	tenantDeleted_autoRemoved:
+		'Wir haben dieses Gerät gebeten, die für diese Seite gespeicherten Passkeys zu entfernen.',
+	tenantDeleted_chooseHint:
+		'Wenn auf diesem Gerät noch ein Passkey für diese Seite gespeichert ist, können Sie ihn auswählen, um ihn entfernen zu lassen.',
+	tenantDeleted_chooseButton: 'Gespeicherten Passkey entfernen',
+	tenantDeleted_chosenRemoved: 'Wir haben dieses Gerät gebeten, diesen Passkey zu entfernen.',
+	tenantDeleted_manualHint:
+		'Passkeys auf einem Sicherheitsschlüssel oder in einer App, die dieser Browser nicht erreicht, müssen in den Einstellungen des Schlüssels oder der App entfernt werden.',
+	federation_picker_pageTitle: 'Choose your institution',
+	federation_picker_title: 'Choose your institution',
+	federation_picker_subtitle: 'Search for the institution you belong to and sign in through it.',
+	federation_picker_searchLabel: 'Institution name',
+	federation_picker_searchPlaceholder: 'Start typing the institution name',
+	federation_picker_noResults: 'No institution matches your search.',
+	federation_picker_loadError: 'The list of institutions could not be loaded. Try again later.',
+	federation_picker_more: 'Showing the first results. Narrow the search to find others.',
+	federation_picker_back: 'Back to sign in'
 });
 
 export default de;

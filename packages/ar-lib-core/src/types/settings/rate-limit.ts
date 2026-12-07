@@ -31,6 +31,9 @@ export interface RateLimitSettings {
   'rate_limit.login_start': number;
   'rate_limit.send_challenge': number;
   'rate_limit.loadtest': number;
+  'rate_limit.admin_write': number;
+  'rate_limit.email_tenant_hourly_max': number;
+  'rate_limit.email_deployment_hourly_max': number;
   'rate_limit.strict_window_seconds': number;
   'rate_limit.moderate_window_seconds': number;
   'rate_limit.lenient_window_seconds': number;
@@ -38,6 +41,7 @@ export interface RateLimitSettings {
   'rate_limit.login_start_window_seconds': number;
   'rate_limit.send_challenge_window_seconds': number;
   'rate_limit.loadtest_window_seconds': number;
+  'rate_limit.admin_write_window_seconds': number;
 }
 
 /**
@@ -103,6 +107,8 @@ export const RATE_LIMIT_SETTINGS_META: Record<keyof RateLimitSettings, SettingMe
     min: 1,
     max: 10,
     integer: true,
+    // Read only through resolveEmailSendLimit (resolved settings), which honours the platform lock.
+    lockable: true,
     visibility: 'admin',
   },
   'rate_limit.email_window': {
@@ -116,6 +122,8 @@ export const RATE_LIMIT_SETTINGS_META: Record<keyof RateLimitSettings, SettingMe
     max: 3600,
     unit: 'seconds',
     integer: true,
+    // Read only through resolveEmailSendLimit (resolved settings), which honours the platform lock.
+    lockable: true,
     visibility: 'admin',
   },
   'rate_limit.totp_max_requests': {
@@ -211,6 +219,48 @@ export const RATE_LIMIT_SETTINGS_META: Record<keyof RateLimitSettings, SettingMe
     visibility: 'admin',
     default: 10000,
   },
+  'rate_limit.admin_write': {
+    key: 'rate_limit.admin_write',
+    type: 'number',
+    label: 'Admin API Write Rate Limit',
+    description:
+      'Requests per window for writes (POST, PUT, PATCH, DELETE) on the Admin API, counted per tenant and authenticated administrator, machine principal or agent, for the whole platform.',
+    min: 1,
+    max: 1000000,
+    integer: true,
+    scopes: ['platform'],
+    visibility: 'admin',
+    default: 600,
+  },
+  'rate_limit.email_tenant_hourly_max': {
+    key: 'rate_limit.email_tenant_hourly_max',
+    type: 'number',
+    default: 2000,
+    envKey: 'EMAIL_TENANT_HOURLY_MAX',
+    label: 'Email Quota per Tenant (hourly)',
+    description:
+      'E-mails one tenant can have sent per hour (security notices and invitations included), for the whole platform. 0 turns the limit off.',
+    min: 0,
+    max: 10000000,
+    integer: true,
+    // A volume cap on what tenants can cause: tenants must not raise it.
+    scopes: ['platform'],
+    visibility: 'admin',
+  },
+  'rate_limit.email_deployment_hourly_max': {
+    key: 'rate_limit.email_deployment_hourly_max',
+    type: 'number',
+    default: 20000,
+    envKey: 'EMAIL_DEPLOYMENT_HOURLY_MAX',
+    label: 'Email Quota per Deployment (hourly)',
+    description:
+      'E-mails the whole deployment can send per hour (platform e-mails included). 0 turns the limit off.',
+    min: 0,
+    max: 100000000,
+    integer: true,
+    scopes: ['platform'],
+    visibility: 'admin',
+  },
   'rate_limit.strict_window_seconds': {
     key: 'rate_limit.strict_window_seconds',
     type: 'number',
@@ -302,6 +352,19 @@ export const RATE_LIMIT_SETTINGS_META: Record<keyof RateLimitSettings, SettingMe
     visibility: 'admin',
     default: 60,
   },
+  'rate_limit.admin_write_window_seconds': {
+    key: 'rate_limit.admin_write_window_seconds',
+    type: 'number',
+    label: 'Admin API Write Window',
+    description: 'Window of the Admin API write limit, for the whole platform',
+    unit: 'seconds',
+    min: 1,
+    max: 86400,
+    integer: true,
+    scopes: ['platform'],
+    visibility: 'admin',
+    default: 60,
+  },
 };
 
 /**
@@ -330,6 +393,9 @@ export const RATE_LIMIT_DEFAULTS: RateLimitSettings = {
   'rate_limit.login_start': 300,
   'rate_limit.send_challenge': 30,
   'rate_limit.loadtest': 10000,
+  'rate_limit.admin_write': 600,
+  'rate_limit.email_tenant_hourly_max': 2000,
+  'rate_limit.email_deployment_hourly_max': 20000,
   'rate_limit.strict_window_seconds': 60,
   'rate_limit.moderate_window_seconds': 60,
   'rate_limit.lenient_window_seconds': 60,
@@ -337,6 +403,7 @@ export const RATE_LIMIT_DEFAULTS: RateLimitSettings = {
   'rate_limit.login_start_window_seconds': 60,
   'rate_limit.send_challenge_window_seconds': 60,
   'rate_limit.loadtest_window_seconds': 60,
+  'rate_limit.admin_write_window_seconds': 60,
 };
 
 /** The rate limiter's profiles, by the name of their Settings API keys. */
@@ -348,6 +415,7 @@ export const RATE_LIMIT_PROFILE_SETTING_NAMES = {
   loginStart: 'login_start',
   sendChallenge: 'send_challenge',
   loadTest: 'loadtest',
+  adminWrite: 'admin_write',
 } as const;
 
 export type RateLimitProfileName = keyof typeof RATE_LIMIT_PROFILE_SETTING_NAMES;

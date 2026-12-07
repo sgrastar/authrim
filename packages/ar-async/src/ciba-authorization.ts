@@ -5,7 +5,7 @@
  */
 
 import type { Context } from 'hono';
-import type { Env, CIBARequestMetadata, ClientMetadata } from '@authrim/ar-lib-core';
+import type { Env, CIBARequestMetadata } from '@authrim/ar-lib-core';
 import {
   generateAuthReqId,
   generateCIBAUserCode,
@@ -16,6 +16,8 @@ import {
   determineDeliveryMode,
   parseLoginHint,
   getClientCached,
+  getClientAllowedScopes,
+  parseScopeList,
   createErrorResponse,
   AR_ERROR_CODES,
   getLogger,
@@ -104,7 +106,7 @@ export async function cibaAuthorizationHandler(c: Context<{ Bindings: Env }>) {
     }
 
     const clientAuthentication = await authenticateConfidentialOAuthClient(
-      clientMetadata as unknown as ClientMetadata,
+      clientMetadata,
       `${requestIssuer}/bc-authorize`,
       clientAuth.credentials,
       {
@@ -120,7 +122,7 @@ export async function cibaAuthorizationHandler(c: Context<{ Bindings: Env }>) {
       return invalidCIBAClientResponse(c);
     }
 
-    let parameters: Record<string, unknown> = body as Record<string, unknown>;
+    let parameters: Record<string, unknown> = body;
     const registeredRequestAlgorithm =
       clientMetadata.backchannel_authentication_request_signing_alg;
     if (registeredRequestAlgorithm) {
@@ -160,7 +162,7 @@ export async function cibaAuthorizationHandler(c: Context<{ Bindings: Env }>) {
           400
         );
       }
-      parameters = requestValidation.payload as Record<string, unknown>;
+      parameters = requestValidation.payload;
     } else if (body.request !== undefined) {
       return c.json(
         { error: 'invalid_request', error_description: 'Signed CIBA requests are not registered' },
@@ -243,8 +245,13 @@ export async function cibaAuthorizationHandler(c: Context<{ Bindings: Env }>) {
       return createErrorResponse(c, AR_ERROR_CODES.CLIENT_NOT_ALLOWED_GRANT);
     }
 
-    // Verify scope includes 'openid'
-    if (!scope?.split(/\s+/u).includes('openid')) {
+    // CIBA may only request scopes registered for this client.
+    const requestedScopes = parseScopeList(scope);
+    const allowedScopes = getClientAllowedScopes(clientMetadata);
+    if (
+      !requestedScopes.includes('openid') ||
+      requestedScopes.some((requested) => !allowedScopes.includes(requested))
+    ) {
       return createErrorResponse(c, AR_ERROR_CODES.CLIENT_NOT_ALLOWED_SCOPE);
     }
 
@@ -292,7 +299,7 @@ export async function cibaAuthorizationHandler(c: Context<{ Bindings: Env }>) {
       const hintAccount = await resolvePresentedTokenAccount(
         c.env,
         tenantId,
-        (idTokenValidation.payload ?? {}) as Record<string, unknown>
+        idTokenValidation.payload ?? {}
       );
       if (!hintAccount.ok) {
         if (hintAccount.reason === 'unavailable') {
@@ -348,7 +355,7 @@ export async function cibaAuthorizationHandler(c: Context<{ Bindings: Env }>) {
       tenant_id: tenantId,
       auth_req_id: authReqId,
       client_id,
-      scope,
+      scope: requestedScopes.join(' '),
       login_hint,
       login_hint_token,
       id_token_hint,
@@ -360,7 +367,7 @@ export async function cibaAuthorizationHandler(c: Context<{ Bindings: Env }>) {
       delivery_mode: deliveryMode,
       client_notification_token,
       client_notification_endpoint:
-        (clientMetadata.backchannel_client_notification_endpoint as string) || undefined,
+        clientMetadata.backchannel_client_notification_endpoint || undefined,
       created_at: now,
       expires_at: now + expiresIn * 1000,
       poll_count: 0,

@@ -45,6 +45,7 @@ import {
   deleteTenantPublicAssets,
   getR2MaintenanceDashboard,
   processR2StorageMaintenance,
+  runTrackedMaintenanceTask,
   scanR2Metrics,
 } from '../r2-storage-maintenance';
 
@@ -146,9 +147,29 @@ describe('R2 scheduled storage maintenance', () => {
     await processR2StorageMaintenance(env, log);
     const dashboard = await getR2MaintenanceDashboard(env);
 
-    expect(dashboard.schedules).toHaveLength(11);
+    expect(dashboard.schedules).toHaveLength(15);
     expect(dashboard.schedules).toEqual(
       expect.arrayContaining([
+        expect.objectContaining({
+          id: 'log_archive_cold_compaction',
+          enabled: false,
+          status: 'disabled',
+        }),
+        expect.objectContaining({
+          id: 'log_archive_hot_manifest_rewrite',
+          enabled: false,
+          status: 'disabled',
+        }),
+        expect.objectContaining({
+          id: 'log_archive_cold_transfer',
+          enabled: false,
+          status: 'disabled',
+        }),
+        expect.objectContaining({
+          id: 'log_archive_cold_reaper',
+          enabled: false,
+          status: 'disabled',
+        }),
         expect.objectContaining({
           id: 'r2_diagnostic_log_retention',
           enabled: false,
@@ -450,5 +471,64 @@ describe('R2 scheduled storage maintenance', () => {
       metrics: [expect.objectContaining({ binding: 'PUBLIC_ASSETS', objectCount: 1 })],
     });
     expect(dashboard.storageMetrics).toEqual([fleetMetric]);
+  });
+
+  describe('cold archive compaction task', () => {
+    const log = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    const baseEnv = () =>
+      ({
+        AUTHRIM_CONFIG: createKv(),
+        AUTHRIM_R2_MAINTENANCE_CRON_ENABLED: 'true',
+        DB_ADMIN: {},
+      }) as never;
+
+    it('stays disabled when no cold archive is configured', async () => {
+      const operation = vi.fn();
+      await runTrackedMaintenanceTask(baseEnv(), 'log_archive_cold_compaction', operation, log);
+      expect(operation).not.toHaveBeenCalled();
+    });
+
+    it('hands the operation a fence that holds only while this run owns the lease', async () => {
+      const env = { ...(baseEnv() as object), AUTHRIM_LOG_ARCHIVE_COLD_BUCKET: 'b' } as never;
+      const adapter = {
+        execute: vi.fn().mockResolvedValue({ success: true, rowsAffected: 1 }),
+        query: vi.fn(),
+      };
+      mockEnsureDatabaseAdapter.mockReturnValue(adapter);
+      let checked: string[] = [];
+      await runTrackedMaintenanceTask(
+        env,
+        'log_archive_cold_compaction',
+        async ({ assertLease }) => {
+          const token = (adapter.execute.mock.calls[0] as unknown[][])[1][1] as string;
+          adapter.query.mockResolvedValueOnce([
+            { lease_token: token, lease_until: Date.now() + 20 * 60_000 },
+          ]);
+          await assertLease();
+          checked.push('held');
+          adapter.query.mockResolvedValueOnce([
+            { lease_token: 'another-run', lease_until: Date.now() + 60_000 },
+          ]);
+          await expect(assertLease()).rejects.toThrow('scheduled_task_lease_lost');
+          checked.push('taken');
+          adapter.query.mockResolvedValueOnce([
+            { lease_token: token, lease_until: Date.now() - 1 },
+          ]);
+          await expect(assertLease()).rejects.toThrow('scheduled_task_lease_lost');
+          checked.push('expired');
+          adapter.query.mockResolvedValueOnce([
+            { lease_token: token, lease_until: Date.now() + 30_000 },
+          ]);
+          await expect(assertLease()).rejects.toThrow('scheduled_task_lease_lost');
+          checked.push('margin');
+          adapter.query.mockResolvedValueOnce([]);
+          await expect(assertLease()).rejects.toThrow('scheduled_task_lease_lost');
+          checked.push('missing');
+          return {};
+        },
+        log
+      );
+      expect(checked).toEqual(['held', 'taken', 'expired', 'margin', 'missing']);
+    });
   });
 });

@@ -127,6 +127,8 @@ export const PHASE8_RESTORE_HOLD_RULES: Readonly<Record<string, HoldRule>> = {
     all: true,
   },
   'admin.admin_invitations': { reason: 'source_invitation', all: true },
+  // The groups a held invitation names are held with it.
+  'admin.admin_invitation_groups': { reason: 'source_invitation', all: true },
   'admin.admin_jobs': { reason: 'source_admin_workflow', all: true },
   'admin.agent_bulk_plans': { reason: 'source_admin_workflow', all: true },
   'admin.agent_bulk_tenant_executions': { reason: 'source_admin_workflow', all: true },
@@ -157,7 +159,6 @@ export const PHASE8_RESTORE_HOLD_RULES: Readonly<Record<string, HoldRule>> = {
   'admin.logging_message_export_builds': { reason: 'source_logging_workflow', all: true },
   'admin.logging_message_jobs': { reason: 'source_logging_workflow', all: true },
   'admin.logging_message_repair_findings': { reason: 'source_logging_workflow', all: true },
-  'admin.logging_rewrap_jobs': { reason: 'source_logging_workflow', all: true },
   'admin.replay_jobs': { reason: 'source_admin_workflow', all: true },
   'admin.review_task_groups': { reason: 'source_approval_workflow', all: true },
   'admin.review_tasks': { reason: 'source_approval_workflow', all: true },

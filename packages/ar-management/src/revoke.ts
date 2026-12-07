@@ -6,6 +6,7 @@ import {
   verifyClientSecretHash,
   deleteRefreshToken,
   getRefreshToken,
+  resolveIssuedTokenAccount,
   revokeToken,
   parseToken,
   verifyToken,
@@ -160,6 +161,11 @@ export async function revokeHandler(c: Context<{ Bindings: Env }>) {
 
   // Cast to ClientMetadata for type safety
   const clientMetadata = clientRecord as unknown as ClientMetadata;
+  // A wallet client is authenticated by its attestation, which this endpoint does not verify: it
+  // is neither a public client nor one with a secret here.
+  if (clientMetadata.token_endpoint_auth_method === 'attest_jwt_client_auth') {
+    return createErrorResponse(c, AR_ERROR_CODES.CLIENT_AUTH_FAILED);
+  }
 
   // =========================================================================
   // Client Authentication (supports multiple methods)
@@ -293,8 +299,8 @@ export async function revokeHandler(c: Context<{ Bindings: Env }>) {
 
   const jti = tokenPayload.jti as string;
   const tokenClientId = tokenPayload.client_id as string;
-  // V2: Extract userId and version for refresh token operations
-  const userId = tokenPayload.sub as string;
+  // V2: Extract the version for refresh token operations (the account is resolved below, after the
+  // signature and the client are verified: a sub may be the one the app was given)
   const version = typeof tokenPayload.rtv === 'number' ? tokenPayload.rtv : 1;
   // Extract audience for signature verification
   const aud = tokenPayload.aud as string;
@@ -324,7 +330,14 @@ export async function revokeHandler(c: Context<{ Bindings: Env }>) {
   }
 
   // Get matching key from KeyManager DO (with hierarchical caching: memory → KV → DO → env)
-  const matchingKey = await getKeyByKid(c.env, getTenantIdFromContext(c), tokenKid);
+  let matchingKey: Awaited<ReturnType<typeof getKeyByKid>>;
+  try {
+    matchingKey = await getKeyByKid(c.env, getTenantIdFromContext(c), tokenKid);
+  } catch (err) {
+    // Answering 200 would tell the client the token is revoked while it was never verified
+    log.error('Signing keys are unavailable for revocation', { action: 'revoke' }, err as Error);
+    return c.json({ error: 'temporarily_unavailable' }, 503);
+  }
   if (matchingKey) {
     try {
       publicKey = (await importJWK(matchingKey, 'RS256')) as CryptoKey;
@@ -364,6 +377,24 @@ export async function revokeHandler(c: Context<{ Bindings: Env }>) {
     // Per RFC 7009: Return success even if client doesn't own the token
     return c.body(null, 200);
   }
+
+  // The account the token is for: its sealed reference opened for its client (verified above), else
+  // its sub.
+  const revokedAccount = await resolveIssuedTokenAccount(
+    c.env,
+    tenantId,
+    tokenClientId,
+    tokenPayload,
+    false
+  );
+  if (!revokedAccount.ok && revokedAccount.reason === 'unavailable') {
+    return c.json({ error: 'temporarily_unavailable' }, 503);
+  }
+  const userId = revokedAccount.ok
+    ? revokedAccount.userId
+    : tokenPayload.authrim_subject_ref === undefined && typeof tokenPayload.sub === 'string'
+      ? tokenPayload.sub
+      : '';
 
   // =========================================================================
   // Token Revocation with Cascade Support (RFC 7009 Section 2.1)
@@ -414,9 +445,22 @@ export async function revokeHandler(c: Context<{ Bindings: Env }>) {
   } else {
     // No hint provided, try both types
     // First, check if it's a refresh token (V2 API)
-    const refreshTokenData = userId
-      ? await getRefreshToken(c.env, userId, version, tokenClientId, jti, tenantId)
-      : null;
+    let refreshTokenData: Awaited<ReturnType<typeof getRefreshToken>> = null;
+    if (userId) {
+      try {
+        refreshTokenData = await getRefreshToken(
+          c.env,
+          userId,
+          version,
+          tokenClientId,
+          jti,
+          tenantId
+        );
+      } catch {
+        // Revoking only the access-token form would leave a live refresh token: retryable 503
+        return c.json({ error: 'temporarily_unavailable' }, 503);
+      }
+    }
     if (refreshTokenData) {
       // It's a refresh token
       await deleteRefreshToken(c.env, jti, tokenClientId, tenantId);
@@ -483,7 +527,10 @@ interface BatchRevokeRequest {
 
 interface BatchRevokeResultItem {
   token_hint: string;
-  status: 'revoked' | 'invalid';
+  // 'invalid': the token cannot be revoked by this request (malformed, not the caller's, bad
+  // signature). 'failed': an operational error (storage/DO/transport); the token may still be
+  // valid and the request can be retried.
+  status: 'revoked' | 'invalid' | 'failed';
 }
 
 interface BatchRevokeResponse {
@@ -492,6 +539,7 @@ interface BatchRevokeResponse {
     total: number;
     revoked: number;
     invalid: number;
+    failed: number;
   };
 }
 
@@ -608,6 +656,10 @@ export async function batchRevokeHandler(c: Context<{ Bindings: Env }>) {
   }
 
   const clientMetadata = clientRecord as unknown as ClientMetadata;
+  // See the single revocation: an attestation client is not authenticated here.
+  if (clientMetadata.token_endpoint_auth_method === 'attest_jwt_client_auth') {
+    return createErrorResponse(c, AR_ERROR_CODES.CLIENT_AUTH_FAILED);
+  }
 
   // Verify client_secret for confidential clients
   if (clientMetadata.client_secret_hash) {
@@ -668,11 +720,19 @@ export async function batchRevokeHandler(c: Context<{ Bindings: Env }>) {
           return { token_hint: tokenHint, status: 'revoked' };
         }
 
-        // Parse token to extract claims
-        const tokenPayload = parseToken(item.token);
+        // Parse token to extract claims (a token that does not parse is invalid, not a failure)
+        let tokenPayload: ReturnType<typeof parseToken>;
+        try {
+          tokenPayload = parseToken(item.token);
+        } catch {
+          return { token_hint: tokenHint, status: 'invalid' };
+        }
+        // A payload that parses to something other than an object (e.g. JSON null) is not a token
+        if (typeof tokenPayload !== 'object' || tokenPayload === null) {
+          return { token_hint: tokenHint, status: 'invalid' };
+        }
         const jti = tokenPayload.jti as string;
         const tokenClientId = tokenPayload.client_id as string;
-        const userId = tokenPayload.sub as string;
         const version = typeof tokenPayload.rtv === 'number' ? tokenPayload.rtv : 1;
         const aud = tokenPayload.aud as string;
         const expiresIn = revocationLifetime(tokenPayload, accessLifetime);
@@ -729,7 +789,24 @@ export async function batchRevokeHandler(c: Context<{ Bindings: Env }>) {
         } else if (item.token_type_hint === 'access_token') {
           await revokeToken(c.env, jti, expiresIn, undefined, tenantId);
         } else {
-          // No hint - check if refresh token first
+          // No hint - check if refresh token first. The family is kept by the account's id: opened
+          // from the token's sealed reference (verified above), else its sub.
+          const batchAccount = await resolveIssuedTokenAccount(
+            c.env,
+            tenantId,
+            tokenClientId,
+            tokenPayload,
+            false
+          );
+          if (!batchAccount.ok && batchAccount.reason === 'unavailable') {
+            // Same condition the single /revoke answers with 503: retryable, not an invalid token
+            return { token_hint: tokenHint, status: 'failed' };
+          }
+          const userId = batchAccount.ok
+            ? batchAccount.userId
+            : tokenPayload.authrim_subject_ref === undefined && typeof tokenPayload.sub === 'string'
+              ? tokenPayload.sub
+              : '';
           const refreshTokenData = userId
             ? await getRefreshToken(c.env, userId, version, tokenClientId, jti, tenantId)
             : null;
@@ -744,8 +821,12 @@ export async function batchRevokeHandler(c: Context<{ Bindings: Env }>) {
         return { token_hint: tokenHint, status: 'revoked' };
       } catch (error) {
         const log = getLogger(c).module('REVOKE');
-        log.warn('Failed to process token in batch revocation', { action: 'batch_revoke' });
-        return { token_hint: tokenHint, status: 'invalid' };
+        log.error(
+          'Failed to process token in batch revocation',
+          { action: 'batch_revoke' },
+          error as Error
+        );
+        return { token_hint: tokenHint, status: 'failed' };
       }
     })
   );
@@ -755,12 +836,13 @@ export async function batchRevokeHandler(c: Context<{ Bindings: Env }>) {
     if (result.status === 'fulfilled') {
       return result.value;
     }
-    // Promise.allSettled rejected - treat as invalid
-    return { token_hint: '***', status: 'invalid' as const };
+    // Promise.allSettled rejected - the outcome is unknown, so report a retryable failure
+    return { token_hint: '***', status: 'failed' as const };
   });
 
   const revokedCount = aggregatedResults.filter((r) => r.status === 'revoked').length;
   const invalidCount = aggregatedResults.filter((r) => r.status === 'invalid').length;
+  const failedCount = aggregatedResults.filter((r) => r.status === 'failed').length;
 
   const response: BatchRevokeResponse = {
     results: aggregatedResults,
@@ -768,6 +850,7 @@ export async function batchRevokeHandler(c: Context<{ Bindings: Env }>) {
       total: body.tokens.length,
       revoked: revokedCount,
       invalid: invalidCount,
+      failed: failedCount,
     },
   };
 
@@ -781,6 +864,7 @@ export async function batchRevokeHandler(c: Context<{ Bindings: Env }>) {
       total: body.tokens.length,
       revoked: revokedCount,
       invalid: invalidCount,
+      failed: failedCount,
     } satisfies BatchRevokeEventData,
   }).catch((err: unknown) => {
     log.error(
@@ -797,7 +881,10 @@ export async function batchRevokeHandler(c: Context<{ Bindings: Env }>) {
     total: body.tokens.length,
     revoked: revokedCount,
     invalid: invalidCount,
+    failed: failedCount,
   });
 
-  return c.json(response, 200);
+  // Revocation is idempotent, so a batch with failed items is answered 503: the client retries it
+  // instead of treating tokens that may still be valid as done.
+  return c.json(response, failedCount > 0 ? 503 : 200);
 }

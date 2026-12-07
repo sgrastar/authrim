@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
-	import { settingsContext } from '$lib/stores/settings-context.svelte';
+	import { settingsContext } from '#lib/stores/settings-context.svelte.js';
 	import {
 		adminPoliciesAPI,
 		type PolicyRule,
@@ -13,16 +13,16 @@
 		createEmptyContext,
 		conditionParamsForSave,
 		initialConditionParams
-	} from '$lib/api/admin-policies';
-	import { adminSettingsAPI } from '$lib/api/admin-settings';
+	} from '#lib/api/admin-policies.js';
+	import { adminSettingsAPI } from '#lib/api/admin-settings.js';
 	import {
 		AdminPageHeader,
 		AdminPageShell,
 		AdminPagination,
 		AdminSection,
 		AdminToolbar
-	} from '$lib/components/admin';
-	import { Modal, ToggleSwitch } from '$lib/components';
+	} from '#lib/components/admin/index.js';
+	import { Modal, ToggleSwitch } from '#lib/components/index.js';
 	import { getLocale, LL } from '$i18n/i18n-svelte';
 
 	// State
@@ -79,6 +79,7 @@
 	}
 
 	let showSimulationDialog = $state(false);
+	let resourceGroupIdsText = $state('');
 	let simulationContext: PolicyContext = $state(createSimulationContext());
 	let simulationResult: SimulationResult | null = $state(null);
 	let simulating = $state(false);
@@ -244,6 +245,7 @@
 	function openSimulateDialog() {
 		showSimulationDialog = true;
 		simulationContext = createSimulationContext();
+		resourceGroupIdsText = '';
 		simulationResult = null;
 		simulationError = '';
 	}
@@ -356,8 +358,6 @@
 				});
 			case 'is_resource_owner':
 				return $LL.admin_policies_condition_is_resource_owner();
-			case 'same_organization':
-				return $LL.admin_policies_condition_same_organization();
 			case 'attribute_equals':
 				return $LL.admin_policies_condition_attribute_equals({
 					attribute: String(params.name ?? ''),
@@ -456,8 +456,6 @@
 				return $LL.admin_policies_type_has_all_roles();
 			case 'is_resource_owner':
 				return $LL.admin_policies_type_is_resource_owner();
-			case 'same_organization':
-				return $LL.admin_policies_type_same_organization();
 			case 'attribute_equals':
 				return $LL.admin_policies_type_attribute_equals();
 			case 'attribute_exists':
@@ -509,8 +507,6 @@
 				return $LL.admin_policies_type_desc_has_all_roles();
 			case 'is_resource_owner':
 				return $LL.admin_policies_type_desc_is_resource_owner();
-			case 'same_organization':
-				return $LL.admin_policies_type_desc_same_organization();
 			case 'attribute_equals':
 				return $LL.admin_policies_type_desc_attribute_equals();
 			case 'attribute_exists':
@@ -609,7 +605,7 @@
 
 		try {
 			const settings = await adminSettingsAPI.getSettings('feature-flags');
-			customRulesEnabled = settings.values['feature.enable_custom_rules'] === true;
+			customRulesEnabled = settings.values['feature.enable_abac'] === true;
 			featureFlagsVersion = settings.version;
 		} catch (err) {
 			customRulesError =
@@ -629,13 +625,13 @@
 			if (!featureFlagsVersion) {
 				const settings = await adminSettingsAPI.getSettings('feature-flags');
 				featureFlagsVersion = settings.version;
-				customRulesEnabled = settings.values['feature.enable_custom_rules'] === true;
+				customRulesEnabled = settings.values['feature.enable_abac'] === true;
 			}
 
 			const newValue = !customRulesEnabled;
 			const result = await adminSettingsAPI.updateSettings('feature-flags', {
 				ifMatch: featureFlagsVersion,
-				set: { 'feature.enable_custom_rules': newValue }
+				set: { 'feature.enable_abac': newValue }
 			});
 			customRulesEnabled = newValue;
 			featureFlagsVersion = result.version;
@@ -1206,18 +1202,6 @@
 					placeholder="user_123"
 				/>
 			</div>
-			<div class="form-group">
-				<label for="sim-subject-org" class="form-label"
-					>{$LL.admin_policies_organization_id()}</label
-				>
-				<input
-					id="sim-subject-org"
-					type="text"
-					class="form-input"
-					bind:value={simulationContext.subject.orgId}
-					placeholder="org_456"
-				/>
-			</div>
 		</div>
 
 		<h3 class="section-subtitle">{$LL.admin_policies_resource()}</h3>
@@ -1244,6 +1228,25 @@
 					class="form-input"
 					bind:value={simulationContext.resource.id}
 					placeholder="doc_789"
+				/>
+			</div>
+			<div class="form-group">
+				<label for="sim-resource-groups" class="form-label"
+					>{$LL.admin_policies_resource_group_ids()}</label
+				>
+				<input
+					id="sim-resource-groups"
+					type="text"
+					class="form-input"
+					value={resourceGroupIdsText}
+					oninput={(event) => {
+						resourceGroupIdsText = event.currentTarget.value;
+						simulationContext.resource.groupIds = resourceGroupIdsText
+							.split(',')
+							.map((id) => id.trim())
+							.filter(Boolean);
+					}}
+					placeholder="group_1, group_2"
 				/>
 			</div>
 		</div>

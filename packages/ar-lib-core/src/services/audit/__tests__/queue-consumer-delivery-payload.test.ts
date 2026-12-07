@@ -167,7 +167,6 @@ describe('logging delivery queue consumer', () => {
       records: [],
       records_object_ref: 'r2://old.json',
     },
-    { payload_type: 'rewrap_chunk', rewrap_job_id: 'old-job', object_catalog_id: 'old-object' },
     {
       payload_type: 'log_chunk_delivery',
       catalog_id: 'old-catalog',
@@ -448,7 +447,7 @@ describe('logging delivery queue consumer', () => {
         DB: coreDb as never,
         DB_PII: {} as D1Database,
         DB_ADMIN: adminDb,
-        LOGGING_INDEX_DB: logIndexDb as never,
+        LOGGING_INDEX_DB: logIndexDb,
         SENSITIVE_DETAILS: bucket,
         OBJECT_ENCRYPTION_ROOT_KEY: ROOT_KEY,
       }

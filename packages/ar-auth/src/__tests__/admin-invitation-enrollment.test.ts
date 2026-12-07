@@ -1,10 +1,13 @@
 import { logProducerFixture } from '../../../../test/helpers/log-iceberg-producer-fixture.mjs';
+import { readRenderedMigrationSql } from '../../../../test/helpers/migration-source.mjs';
+import { createRequire } from 'node:module';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Env } from '@authrim/ar-lib-core';
 
 const { adapter, enrollments, webauthn } = vi.hoisted(() => ({
   adapter: {
     queryOne: vi.fn(),
+    query: vi.fn(async (): Promise<unknown[]> => []),
     execute: vi.fn(),
     batch: vi.fn<(statements: Array<{ sql: string; params?: unknown[] }>) => Promise<unknown[]>>(),
   },
@@ -27,10 +30,29 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
 
 vi.mock('@simplewebauthn/server', () => webauthn);
 
+// Wrap the real emitter so a test can read the audit row before it is encrypted.
+const emitter = vi.hoisted(() => ({
+  rows: [] as Array<{ row: Record<string, unknown> }>,
+}));
+vi.mock('@authrim/ar-lib-core/services/log-iceberg-emitter', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('@authrim/ar-lib-core/services/log-iceberg-emitter')>();
+  return {
+    ...actual,
+    prepareLogIcebergRowWrite: vi.fn(
+      (...args: Parameters<typeof actual.prepareLogIcebergRowWrite>) => {
+        emitter.rows.push({ row: args[2].row });
+        return actual.prepareLogIcebergRowWrite(...args);
+      }
+    ),
+  };
+});
+
 vi.mock('../session-ttl', () => ({
   resolveSessionTtl: vi.fn(async () => ({ seconds: 3600, milliseconds: 3_600_000 })),
 }));
 
+import { adminSessionAuditDigest } from '@authrim/ar-lib-core';
 import { adminInvitationEnrollmentApp } from '../admin-invitation-enrollment';
 
 const invitation = {
@@ -77,8 +99,21 @@ function createEnv() {
   } as unknown as Env;
 }
 
+const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite') as {
+  DatabaseSync: new (path: string) => {
+    exec(sql: string): void;
+    prepare(sql: string): {
+      run(...values: unknown[]): unknown;
+      get(...values: unknown[]): Record<string, unknown> | undefined;
+    };
+    close(): void;
+  };
+};
+
+const secondFactorCredentials = new Set<string>();
 describe('Admin invitation enrollment', () => {
   beforeEach(async () => {
+    emitter.rows.length = 0;
     logging = await logProducerFixture('scheduled');
     logging.db
       .prepare(
@@ -94,12 +129,16 @@ describe('Admin invitation enrollment', () => {
       );
     vi.clearAllMocks();
     enrollments.clear();
+    secondFactorCredentials.clear();
     adapter.queryOne.mockImplementation(async (sql: string, params: unknown[] = []) => {
       if (sql.includes('FROM admin_invitation_enrollments')) {
         const enrollment = enrollments.get(String(params[0]));
         return enrollment && enrollment.expires_at > Number(params[1])
           ? { state_json: enrollment.state_json }
           : null;
+      }
+      if (sql.includes('FROM admin_second_factors')) {
+        return secondFactorCredentials.has(String(params[0])) ? { id: 'second-factor' } : null;
       }
       return invitation;
     });
@@ -481,6 +520,21 @@ describe('Admin invitation enrollment', () => {
 
   it('activates Admin, Passkey, role, session, invitation, and audit in one batch', async () => {
     const env = createEnv();
+    // The invitation names two groups: one unchanged since, one whose roles changed.
+    adapter.query.mockResolvedValueOnce([
+      {
+        admin_group_id: 'group-a',
+        group_display_name: 'A',
+        group_revision: 2,
+        current_revision: 2,
+      },
+      {
+        admin_group_id: 'group-b',
+        group_display_name: 'B',
+        group_revision: 1,
+        current_revision: 3,
+      },
+    ]);
     await seedEnrollment('enrollment-token', {
       invitationId: invitation.id,
       phase: 'authentication',
@@ -529,7 +583,7 @@ describe('Admin invitation enrollment', () => {
     expect(response.status).toBe(200);
     expect(adapter.batch).toHaveBeenCalledOnce();
     const statements = adapter.batch.mock.calls[0][0];
-    expect(statements).toHaveLength(10);
+    expect(statements).toHaveLength(12);
     for (const statement of statements) {
       expect(statement.sql.match(/\?/gu) ?? []).toHaveLength(statement.params?.length ?? 0);
     }
@@ -537,6 +591,9 @@ describe('Admin invitation enrollment', () => {
       expect.stringContaining('INSERT INTO admin_users'),
       expect.stringContaining('INSERT INTO admin_passkeys'),
       expect.stringContaining('INSERT INTO admin_role_assignments'),
+      // The joined group is checked again in the batch, then the groups are joined.
+      expect.stringContaining("'invitation-conflict:'"),
+      expect.stringContaining('INSERT INTO admin_group_members'),
       expect.stringContaining('INSERT INTO admin_sessions'),
       expect.stringContaining('UPDATE admin_invitations'),
       expect.stringContaining('INSERT INTO log_iceberg_retention_jobs'),
@@ -545,7 +602,7 @@ describe('Admin invitation enrollment', () => {
       expect.stringContaining('INSERT INTO log_iceberg_record_parts'),
       expect.stringContaining('DELETE FROM admin_invitation_enrollments'),
     ]);
-    expect(statements[5].params).toEqual([
+    expect(statements[7].params).toEqual([
       expect.stringMatching(/^[a-f0-9]{64}$/u),
       logging.config.tableUuid,
       logging.config.generation,
@@ -553,12 +610,201 @@ describe('Admin invitation enrollment', () => {
       'key-invitation',
       'admin.admin_audit_log',
     ]);
-    expect(statements[5].sql).toContain('ON CONFLICT(id) DO NOTHING');
+    expect(statements[7].sql).toContain('ON CONFLICT(id) DO NOTHING');
     expect(statements[0].sql).toContain('EXISTS');
     expect(statements[0].params).toContain(await hashToken('enrollment-token'));
     expect(enrollments.has(await hashToken('enrollment-token'))).toBe(false);
     expect(response.headers.get('set-cookie')).toContain('authrim_admin_session=');
+    const sessionId = /authrim_admin_session=([^;]+)/u.exec(
+      response.headers.get('set-cookie') ?? ''
+    )?.[1];
+    expect(sessionId).toBeTruthy();
+    expect(statements[5].params).toContain(sessionId);
+    // The audit overview is stored unencrypted, so it may only carry a digest of the session.
+    const [{ row }] = emitter.rows;
+    expect(row.session_id).toBe(await adminSessionAuditDigest(String(sessionId)));
+    expect(
+      (JSON.parse(String(row.metadata_json)) as { admin_groups?: unknown }).admin_groups
+    ).toEqual([
+      { admin_group_id: 'group-a', name: 'A', outcome: 'joined' },
+      { admin_group_id: 'group-b', name: 'B', outcome: 'not_joined_changed' },
+    ]);
+    expect(JSON.stringify(row)).not.toContain(String(sessionId));
   });
+
+  it.each([
+    ['email', 1],
+    ['response', 0],
+  ] as const)(
+    'sets the Admin email_verified for a code delivered by %s',
+    async (codeDelivery, expectedVerified) => {
+      const env = createEnv();
+      Object.assign(invitation, { code_delivery: codeDelivery });
+      try {
+        await seedEnrollment('enrollment-token', {
+          invitationId: invitation.id,
+          phase: 'authentication',
+          clientIp: '203.0.113.42',
+          authentication: {
+            challengeId: 'challenge-id',
+            challenge: 'authentication-challenge',
+            rpID: 'admin.example.com',
+            origin: 'https://admin.example.com',
+            credentialId: 'credential-id',
+            publicKey: 'AQID',
+            counter: 1,
+            transports: ['internal'],
+            aaguid: null,
+          },
+        });
+        const response = await adminInvitationEnrollmentApp.request(
+          '/api/admin/invitations/activate',
+          {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              'cf-connecting-ip': '203.0.113.42',
+              'user-agent': 'test-browser',
+            },
+            body: JSON.stringify({
+              enrollment_token: 'enrollment-token',
+              challenge_id: 'challenge-id',
+              credential: {
+                id: 'credential-id',
+                rawId: 'credential-id',
+                response: {
+                  clientDataJSON: 'client-data',
+                  authenticatorData: 'authenticator-data',
+                  signature: 'signature',
+                },
+                type: 'public-key',
+                clientExtensionResults: {},
+              },
+            }),
+          },
+          env
+        );
+        expect(response.status).toBe(200);
+
+        // The audit entry says how the code was delivered.
+        const [{ row }] = emitter.rows;
+        expect(
+          (JSON.parse(String(row.metadata_json)) as { code_delivery?: string }).code_delivery
+        ).toBe(codeDelivery);
+
+        // Run the activation's own INSERT on the real schema (baseline plus the column's
+        // migration), with the invitation row the way a create would have written it.
+        const statement = adapter.batch.mock.calls[0][0][0];
+        const db = new DatabaseSync(':memory:');
+        try {
+          const migrations = new URL('../../../../migrations/admin/d1/', import.meta.url);
+          db.exec(readRenderedMigrationSql(migrations, '001_0_5_0_admin_baseline.sql'));
+          db.exec(readRenderedMigrationSql(migrations, '016_admin_invitation_code_delivery.sql'));
+          db.prepare(
+            `INSERT INTO admin_invitations (
+               id, tenant_id, admin_user_id, email, pending_email_key, code_hash, status,
+               admin_role_id, admin_role_name, scope_type, expires_at, last_sent_at, created_by,
+               created_at, updated_at, code_delivery
+             ) VALUES (?, ?, ?, ?, ?, 'hash', 'pending', 'r', 'ar_tenant_admin', 'tenant', ?, 1,
+                       'creator', 1, 1, ?)`
+          ).run(
+            invitation.id,
+            invitation.tenant_id,
+            invitation.admin_user_id,
+            invitation.email,
+            invitation.email,
+            Date.now() + 600_000,
+            codeDelivery
+          );
+          db.prepare(
+            `INSERT INTO admin_invitation_enrollments
+               (token_hash, invitation_id, phase, state_json, expires_at, created_at, updated_at)
+             VALUES (?, ?, 'authentication', '{}', ?, 1, 1)`
+          ).run(await hashToken('enrollment-token'), invitation.id, Date.now() + 600_000);
+          db.prepare(statement.sql).run(...(statement.params ?? []));
+          const created = db
+            .prepare('SELECT email_verified FROM admin_users WHERE id = ?')
+            .get(invitation.admin_user_id);
+          expect(created?.email_verified).toBe(expectedVerified);
+        } finally {
+          db.close();
+        }
+      } finally {
+        delete (invitation as { code_delivery?: string }).code_delivery;
+      }
+    }
+  );
+
+  it.each([
+    ['refuses', 'tenant_123', undefined, 409],
+    ['accepts', 'tenant_123', 'tenant_123', 200],
+  ])(
+    '%s a global invitation by the home tenant placement policy',
+    async (_label, tenantId, defaultTenantId, status) => {
+      const original = { tenant_id: invitation.tenant_id, scope_type: invitation.scope_type };
+      Object.assign(invitation, { tenant_id: tenantId, scope_type: 'global' });
+      try {
+        const env = {
+          ...createEnv(),
+          ...(defaultTenantId ? { DEFAULT_TENANT_ID: defaultTenantId } : {}),
+        };
+        await seedEnrollment('enrollment-token', {
+          invitationId: invitation.id,
+          phase: 'authentication',
+          clientIp: '203.0.113.42',
+          authentication: {
+            challengeId: 'challenge-id',
+            challenge: 'authentication-challenge',
+            rpID: 'admin.example.com',
+            origin: 'https://admin.example.com',
+            credentialId: 'credential-id',
+            publicKey: 'AQID',
+            counter: 1,
+            transports: ['internal'],
+            aaguid: null,
+          },
+        });
+
+        const response = await adminInvitationEnrollmentApp.request(
+          '/api/admin/invitations/activate',
+          {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              'cf-connecting-ip': '203.0.113.42',
+              'user-agent': 'test-browser',
+            },
+            body: JSON.stringify({
+              enrollment_token: 'enrollment-token',
+              challenge_id: 'challenge-id',
+              credential: {
+                id: 'credential-id',
+                rawId: 'credential-id',
+                response: {
+                  clientDataJSON: 'client-data',
+                  authenticatorData: 'authenticator-data',
+                  signature: 'signature',
+                },
+                type: 'public-key',
+                clientExtensionResults: {},
+              },
+            }),
+          },
+          env
+        );
+
+        expect(response.status).toBe(status);
+        if (status === 409) {
+          await expect(response.json()).resolves.toEqual({
+            error: 'cross_tenant_admin_requires_default_home',
+          });
+          expect(adapter.batch).not.toHaveBeenCalled();
+        }
+      } finally {
+        Object.assign(invitation, original);
+      }
+    }
+  );
 
   it('does not create a session when the atomic activation batch conflicts', async () => {
     const env = createEnv();
@@ -608,6 +854,59 @@ describe('Admin invitation enrollment', () => {
     );
 
     expect(response.status).toBe(409);
+    expect(response.headers.get('set-cookie')).toBeNull();
+    expect(enrollments.has(await hashToken('enrollment-token'))).toBe(true);
+  });
+
+  it('refuses a Passkey that is registered as a step-up second factor', async () => {
+    const env = createEnv();
+    await seedEnrollment('enrollment-token', {
+      invitationId: invitation.id,
+      phase: 'authentication',
+      clientIp: '203.0.113.42',
+      authentication: {
+        challengeId: 'challenge-id',
+        challenge: 'authentication-challenge',
+        rpID: 'admin.example.com',
+        origin: 'https://admin.example.com',
+        credentialId: 'credential-id',
+        publicKey: 'AQID',
+        counter: 1,
+        transports: ['internal'],
+        aaguid: null,
+      },
+    });
+    secondFactorCredentials.add('credential-id');
+
+    const response = await adminInvitationEnrollmentApp.request(
+      '/api/admin/invitations/activate',
+      {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'cf-connecting-ip': '203.0.113.42',
+        },
+        body: JSON.stringify({
+          enrollment_token: 'enrollment-token',
+          challenge_id: 'challenge-id',
+          credential: {
+            id: 'credential-id',
+            rawId: 'credential-id',
+            response: {
+              clientDataJSON: 'client-data',
+              authenticatorData: 'authenticator-data',
+              signature: 'signature',
+            },
+            type: 'public-key',
+            clientExtensionResults: {},
+          },
+        }),
+      },
+      env
+    );
+
+    expect(response.status).toBe(401);
+    expect(adapter.batch).not.toHaveBeenCalled();
     expect(response.headers.get('set-cookie')).toBeNull();
     expect(enrollments.has(await hashToken('enrollment-token'))).toBe(true);
   });

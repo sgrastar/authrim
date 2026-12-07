@@ -617,6 +617,13 @@ it('prepares both databases before admission and safely repeats an installed tab
         expect(database.prepare('SELECT count(*) n FROM tenant_backup_snapshots').get()?.n).toBe(0);
     }
     expect((await store.get('a', 'op'))?.phase).toBe('admit_snapshot_boundary');
+    // Every SQL owner is checked in one query after the release, not one by one in the hold.
+    const ownerQueries: string[][] = [];
+    const assertCaptureOwners = resources.assertCaptureOwners.bind(resources);
+    resources.assertCaptureOwners = async (ownerLease, owners) => {
+      ownerQueries.push(owners.map(({ resourceId }) => resourceId));
+      return assertCaptureOwners(ownerLease, owners);
+    };
     const control = controlFixture('control');
     controlDatabases.push(control.db);
     for (let attempt = 0; attempt < 2; attempt++) {
@@ -704,6 +711,11 @@ it('prepares both databases before admission and safely repeats an installed tab
       else await executing;
     }
     expect((await store.get('a', 'op'))?.phase).toBe('prepare_export_artifact');
+    // The first attempt released, then lost its checkpoint; the second recovered the release.
+    expect(ownerQueries).toEqual([
+      ['physical-a', 'physical-b'],
+      ['physical-a', 'physical-b'],
+    ]);
     expect(
       control.db.prepare('SELECT count(*) n FROM tenant_backup_boundary_receipts').get()?.n
     ).toBe(2);
@@ -771,6 +783,243 @@ it('connects real SQL snapshot start to durable boundary receipts and preserves 
     sourceDb.exec("UPDATE tenants SET value='after' WHERE id='a'");
     expect(sourceDb.prepare('SELECT count(*) n FROM tenant_backup_preimages').get()?.n).toBe(1);
     expect(await receipts.readReleased(identity, [participant], now)).not.toBeNull();
+  } finally {
+    sourceDb.close();
+  }
+});
+
+async function boundaryRun(
+  input: Awaited<ReturnType<typeof fixture>>['input'],
+  participants: Parameters<typeof startTenantBackupSnapshotBoundary>[0]['participants']
+) {
+  const control = controlFixture('control');
+  controlDatabases.push(control.db);
+  const head = await input.inventory.head();
+  const run = () =>
+    startTenantBackupSnapshotBoundary({
+      identity: {
+        environmentId: 'env',
+        tenantId: 'a',
+        boundaryId: 'boundary',
+        operationId: 'op',
+        inventoryDigest: head.chain_digest,
+      },
+      admission: new TenantBackupMutationAdmission(control.adapter, 'env'),
+      receipts: new TenantBackupBoundaryReceipts(control.adapter),
+      participants,
+      signal: input.context.signal,
+      now: () => now,
+      async assertReady() {},
+    });
+  return { control, run };
+}
+
+it('reads no schema digest inside the hold and accepts DDL undone before release', async () => {
+  const { sourceDb, input } = await fixture();
+  try {
+    const prepared = await sqliteBoundaryParticipant(input);
+    let holding = false;
+    const digestReads: boolean[] = [];
+    const queryOne = input.source.database.queryOne;
+    input.source.database.queryOne = async <T>(sql: string, params: unknown[] = []) => {
+      if (sql.includes('definitions_json')) digestReads.push(holding);
+      return queryOne<T>(sql, params);
+    };
+    const { control, run } = await boundaryRun(input, [
+      {
+        ...prepared,
+        async start(assertHeld, boundaryUnixMs) {
+          holding = true;
+          sourceDb.exec('CREATE TABLE transient(x)');
+          try {
+            await prepared.start(assertHeld, boundaryUnixMs);
+          } finally {
+            sourceDb.exec('DROP TABLE transient');
+            holding = false;
+          }
+        },
+      },
+    ]);
+    expect((await run()).state).toBe('released');
+    // Once before admission and once after release; none while writers are held.
+    expect(digestReads).toEqual([false, false]);
+    expect(
+      control.db.prepare('SELECT state FROM tenant_backup_mutation_boundaries').get()?.state
+    ).toBe('released');
+  } finally {
+    sourceDb.close();
+  }
+});
+
+it('defers the SQL owner check of a boundary start to one query after release', async () => {
+  const { sourceDb, input } = await fixture();
+  try {
+    const ownerChecks: boolean[] = [];
+    let holding = false;
+    const assertCaptureOwner = resources.assertCaptureOwner.bind(resources);
+    resources.assertCaptureOwner = async (...args) => {
+      ownerChecks.push(holding);
+      return assertCaptureOwner(...args);
+    };
+    const deferred = await sqliteBoundaryParticipant(input, { deferOwnerCheck: true });
+    const { run } = await boundaryRun(input, [
+      {
+        ...deferred,
+        async start(assertHeld, boundaryUnixMs) {
+          holding = true;
+          try {
+            await deferred.start(assertHeld, boundaryUnixMs);
+          } finally {
+            holding = false;
+          }
+        },
+      },
+    ]);
+    expect((await run()).state).toBe('released');
+    // Only the check before the hold (preparation); none inside it.
+    expect(ownerChecks).toEqual([false]);
+    expect(
+      sourceDb.prepare("SELECT state FROM tenant_backup_snapshots WHERE id='snapshot-a'").get()
+        ?.state
+    ).toBe('capturing');
+    const owner = { resourceId: 'physical-a', snapshotId: 'snapshot-a' };
+    await resources.assertCaptureOwners(lease, [owner]);
+    await resources.assertCaptureOwners(lease, []);
+    for (const owners of [
+      [{ ...owner, snapshotId: 'other' }],
+      [owner, { resourceId: 'physical-b', snapshotId: 'snapshot-b' }],
+    ])
+      await expect(resources.assertCaptureOwners(lease, owners)).rejects.toThrow(
+        'backup_resource_fenced'
+      );
+    await expect(resources.assertCaptureOwners(lease, [owner, owner])).rejects.toThrow(
+      'backup_resource_identity'
+    );
+    // A cancellation that raced the start is caught after release; the reservation stays.
+    await store.requestCancel('a', 'op', now);
+    await expect(resources.assertCaptureOwners(lease, [owner])).rejects.toThrow(
+      'backup_resource_fenced'
+    );
+    expect(
+      db.prepare('SELECT snapshot_id FROM tenant_backup_snapshot_resources').get()?.snapshot_id
+    ).toBe('snapshot-a');
+  } finally {
+    sourceDb.close();
+  }
+});
+
+it('checks 64 SQL owners in one query within the D1 bound-parameter limit', async () => {
+  const bound: number[] = [];
+  const counted = new TenantBackupSnapshotResources(
+    {
+      queryOne: async (sql, params = []) => {
+        bound.push(params.length);
+        return adapter.queryOne(sql, params);
+      },
+      execute: adapter.execute,
+    },
+    () => now
+  );
+  const owners = Array.from({ length: 64 }, (_, index) => ({
+    resourceId: `physical-${index}`,
+    snapshotId: `snapshot-${index}`,
+  }));
+  for (const owner of owners) await resources.reserve(lease, owner.resourceId, owner.snapshotId);
+  await counted.assertCaptureOwners(lease, owners);
+  expect(bound).toEqual([7]);
+  await expect(
+    counted.assertCaptureOwners(lease, [...owners.slice(1), { ...owners[0], snapshotId: 'x' }])
+  ).rejects.toThrow('backup_resource_fenced');
+});
+
+it('keeps the owner check inside the start when the boundary does not defer it', async () => {
+  const { sourceDb, input } = await fixture();
+  try {
+    const ownerChecks: boolean[] = [];
+    let holding = false;
+    const assertCaptureOwner = resources.assertCaptureOwner.bind(resources);
+    resources.assertCaptureOwner = async (...args) => {
+      ownerChecks.push(holding);
+      return assertCaptureOwner(...args);
+    };
+    const participant = await sqliteBoundaryParticipant(input);
+    const { run } = await boundaryRun(input, [
+      {
+        ...participant,
+        async start(assertHeld, boundaryUnixMs) {
+          holding = true;
+          try {
+            await participant.start(assertHeld, boundaryUnixMs);
+          } finally {
+            holding = false;
+          }
+        },
+      },
+    ]);
+    expect((await run()).state).toBe('released');
+    expect(ownerChecks).toEqual([false, true]);
+  } finally {
+    sourceDb.close();
+  }
+});
+
+it('rejects a schema change before admission without holding writers', async () => {
+  const { sourceDb, input } = await fixture();
+  try {
+    const participant = await sqliteBoundaryParticipant(input);
+    sourceDb.exec('CREATE TABLE changed(x)');
+    const { control, run } = await boundaryRun(input, [participant]);
+    await expect(run()).rejects.toThrow(
+      'backup_snapshot_boundary_failed:backup_schema_changed_during_boundary'
+    );
+    expect(
+      control.db.prepare('SELECT count(*) n FROM tenant_backup_mutation_boundaries').get()?.n
+    ).toBe(0);
+    expect(sourceDb.prepare('SELECT count(*) n FROM tenant_backup_snapshots').get()?.n).toBe(0);
+  } finally {
+    sourceDb.close();
+  }
+});
+
+it('detects a schema change kept across the hold after release, also on recovery', async () => {
+  const { sourceDb, input } = await fixture();
+  try {
+    const prepared = await sqliteBoundaryParticipant(input);
+    const { control, run } = await boundaryRun(input, [
+      {
+        ...prepared,
+        async start(assertHeld, boundaryUnixMs) {
+          await prepared.start(assertHeld, boundaryUnixMs);
+          sourceDb.exec('CREATE TABLE changed(x)');
+        },
+      },
+    ]);
+    await expect(run()).rejects.toThrow(
+      'backup_snapshot_boundary_failed:backup_schema_changed_during_boundary'
+    );
+    expect(
+      control.db.prepare('SELECT state FROM tenant_backup_mutation_boundaries').get()?.state
+    ).toBe('released');
+    await expect(run()).rejects.toThrow('backup_schema_changed_during_boundary');
+  } finally {
+    sourceDb.close();
+  }
+});
+
+it('still rejects a schema change in the direct capture start', async () => {
+  const { sourceDb, input } = await fixture();
+  try {
+    let boundaryChecks = 0;
+    await expect(
+      startTenantBackupSqliteCapture({
+        ...input,
+        async assertBoundary() {
+          // The first check belongs to preparation; change the schema right after it.
+          if (++boundaryChecks === 2) sourceDb.exec('CREATE TABLE changed(x)');
+        },
+      })
+    ).rejects.toThrow('backup_schema_changed_during_boundary');
+    expect(sourceDb.prepare('SELECT count(*) n FROM tenant_backup_snapshots').get()?.n).toBe(0);
   } finally {
     sourceDb.close();
   }

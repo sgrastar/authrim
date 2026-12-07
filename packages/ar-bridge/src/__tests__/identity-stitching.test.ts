@@ -61,7 +61,7 @@ const {
     evaluate: vi.fn().mockResolvedValue({
       matched_rules: [],
       roles_to_assign: [],
-      orgs_to_join: [],
+      groups_to_join: [],
       attributes_to_set: [],
       denied: false,
     }),
@@ -173,6 +173,9 @@ const registrationCheck = vi.hoisted(() => ({
 vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@authrim/ar-lib-core')>();
   return {
+    emailDomainAllowed: actual.emailDomainAllowed,
+    profileAllowsHandle: actual.profileAllowsHandle,
+    readAuthenticationProfile: actual.readAuthenticationProfile,
     checkEmailRegistration: async (...args: Parameters<typeof actual.checkEmailRegistration>) =>
       registrationCheck.override ?? actual.checkEmailRegistration(...args),
     D1Adapter: MockD1Adapter,
@@ -210,9 +213,7 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
     }),
     getDefaultTenantId: vi.fn(() => 'default'),
     createRuleEvaluator: mockCreateRuleEvaluator,
-    resolveOrgByDomainHash: vi.fn().mockResolvedValue(null),
-    resolveAllOrgsByDomainHash: vi.fn().mockResolvedValue([]),
-    joinOrganization: vi.fn().mockResolvedValue({ success: true }),
+    upsertGroupMembership: vi.fn().mockResolvedValue({ success: true }),
     assignRoleToUser: vi.fn().mockResolvedValue(undefined),
     generateEmailDomainHashWithVersion: vi.fn().mockResolvedValue({
       hash: 'mock-domain-hash',
@@ -226,11 +227,7 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
     }),
     DEFAULT_JIT_CONFIG: {
       enabled: true,
-      auto_create_org_on_domain_match: false,
-      join_all_matching_orgs: false,
-      allow_user_without_org: true,
       default_role_id: 'role_end_user',
-      allow_unverified_domain_mappings: false,
     },
     validateCustomClaimWrite: mockValidateCustomClaimWrite,
     persistCustomClaimWrite: mockPersistCustomClaimWrite,
@@ -1001,6 +998,105 @@ describe('Identity Stitching Service', () => {
         expect(result.stitchedFromExisting).toBe(false);
       });
 
+      it('creates no account for a sign-in that may not create one (lite mode)', async () => {
+        const env = createMockEnv();
+        vi.mocked(linkedIdentityStore.findLinkedIdentity).mockResolvedValueOnce(null);
+        mockPiiQueryOne.mockResolvedValueOnce(null);
+
+        await expect(
+          handleIdentity(env as never, {
+            provider: mockProvider,
+            userInfo: mockUserInfo,
+            tokens: mockTokens,
+            tenantId: 'default',
+            accountCreationAllowed: false,
+          })
+        ).rejects.toThrow('Automatic account creation is not available for this sign-in.');
+        expect(linkedIdentityStore.createLinkedIdentity).not.toHaveBeenCalled();
+      });
+
+      describe('the sign-up Flow check of an external address', () => {
+        const create = (
+          overrides: {
+            provider?: Partial<typeof mockProvider>;
+            userInfo?: Partial<UserInfo>;
+            checks?: readonly ('no_email' | 'unverified' | 'low_trust')[] | null;
+          },
+          withLoader = true
+        ) => {
+          const env = createMockEnv();
+          vi.mocked(linkedIdentityStore.findLinkedIdentity).mockResolvedValueOnce(null);
+          mockPiiQueryOne.mockResolvedValueOnce(null);
+          const loader = vi.fn().mockResolvedValue(
+            overrides.checks === null || overrides.checks === undefined
+              ? null
+              : {
+                  policy: {
+                    eligibility: 'open',
+                    allowed_domains: [],
+                    external_email_check: overrides.checks,
+                  },
+                  profileRef: 'default',
+                }
+          );
+          const result = handleIdentity(env as never, {
+            provider: { ...mockProvider, requireEmailVerified: false, ...overrides.provider },
+            userInfo: { ...mockUserInfo, ...overrides.userInfo },
+            tokens: mockTokens,
+            tenantId: 'default',
+            ...(withLoader ? { loadSignUpPolicy: loader } : {}),
+          });
+          return { result, loader };
+        };
+
+        it.each([
+          ['no_email', { email: undefined, email_verified: false }, {}],
+          ['unverified', { email_verified: false }, {}],
+          ['low_trust', {}, { trustEmail: false }],
+        ] as const)('creates no account when %s matches', async (check, userInfo, provider) => {
+          const { result } = create({ userInfo, provider, checks: [check] });
+          await expect(result).rejects.toThrow('verified by email code');
+          expect(linkedIdentityStore.createLinkedIdentity).not.toHaveBeenCalled();
+        });
+
+        it.each([
+          [{ eligibility: 'invite', allowed_domains: [] }],
+          [{ eligibility: 'domain', allowed_domains: ['corp.example'] }],
+        ])('creates no account the sign-up policy does not take (%j)', async (limits) => {
+          const env = createMockEnv();
+          vi.mocked(linkedIdentityStore.findLinkedIdentity).mockResolvedValueOnce(null);
+          mockPiiQueryOne.mockResolvedValueOnce(null);
+          const result = handleIdentity(env as never, {
+            provider: { ...mockProvider, requireEmailVerified: false, trustEmail: true },
+            userInfo: mockUserInfo,
+            tokens: mockTokens,
+            tenantId: 'default',
+            loadSignUpPolicy: vi.fn().mockResolvedValue({
+              policy: { ...limits, external_email_check: [] },
+              profileRef: 'default',
+            }),
+          });
+          await expect(result).rejects.toThrow('not open to this account');
+          expect(linkedIdentityStore.createLinkedIdentity).not.toHaveBeenCalled();
+        });
+
+        it('creates the account when the provider is trusted and the address verified', async () => {
+          const { result } = create({
+            provider: { trustEmail: true },
+            checks: ['no_email', 'unverified', 'low_trust'],
+          });
+          await expect(result).resolves.toMatchObject({ isNewUser: true });
+        });
+
+        it('is unchanged without a Flow policy (no loader, or a null policy)', async () => {
+          const none = create({ provider: { trustEmail: false } }, false);
+          await expect(none.result).resolves.toMatchObject({ isNewUser: true });
+          const nullPolicy = create({ checks: null });
+          await expect(nullPolicy.result).resolves.toMatchObject({ isNewUser: true });
+          expect(nullPolicy.loader).toHaveBeenCalledTimes(1);
+        });
+      });
+
       it('should throw error if JIT disabled and no existing account', async () => {
         const env = createMockEnv();
         vi.mocked(linkedIdentityStore.findLinkedIdentity).mockResolvedValueOnce(null);
@@ -1021,7 +1117,16 @@ describe('Identity Stitching Service', () => {
       });
 
       it('should use placeholder email if not provided', async () => {
-        const env = createMockEnv();
+        // an email is not required of the sign-up here (a required verified email refuses none)
+        const env = createMockEnv({
+          SETTINGS: {
+            get: vi.fn(async (key: string) =>
+              key === 'settings:tenant:default:external-idp'
+                ? JSON.stringify({ 'external_idp.jit_require_verified_email': false })
+                : null
+            ),
+          },
+        });
         vi.mocked(linkedIdentityStore.findLinkedIdentity).mockResolvedValueOnce(null);
         vi.mocked(linkedIdentityStore.createLinkedIdentity).mockResolvedValueOnce('new-linked-id');
 
@@ -1211,10 +1316,7 @@ describe('Identity Stitching Service', () => {
               key === 'jit_provisioning_config'
                 ? JSON.stringify({
                     enabled: true,
-                    join_all_matching_orgs: false,
-                    allow_user_without_org: true,
                     default_role_id: null,
-                    allow_unverified_domain_mappings: false,
                   })
                 : null
             ),
@@ -1257,9 +1359,9 @@ describe('Identity Stitching Service', () => {
           providerUserId: mockUserInfo.sub,
           profileDataEncrypted: await encrypt(
             JSON.stringify({
-              schemaVersion: 1,
+              schemaVersion: 2,
               customClaimValidation: { ok: true },
-              organizationIds: [],
+              groupJoins: [],
               roleAssignments: [],
               defaultRoleId: null,
               matchedRules: [],
@@ -1465,6 +1567,131 @@ describe('Identity Stitching Service', () => {
         ).resolves.toMatchObject({ userId: 'existing-user-789', isNewUser: false });
       });
 
+      describe('sign-in switch for an existing account (a sign-up start that finds one too)', () => {
+        const loginOff = [
+          {
+            id: 'provider-123',
+            providerId: 'provider-123',
+            loginEnabled: false,
+            signupEnabled: true,
+          },
+        ];
+        const existingLink = () => {
+          vi.mocked(linkedIdentityStore.findLinkedIdentity).mockResolvedValueOnce({
+            id: 'existing-linked-id',
+            userId: 'existing-user-789',
+            tenantId: 'default',
+            providerId: 'provider-123',
+            providerUserId: 'google-user-123',
+            emailVerified: true,
+            linkedAt: Date.now() - 86400000,
+            updatedAt: Date.now() - 86400000,
+          });
+        };
+
+        it('does not sign in to an existing linked identity, writing nothing', async () => {
+          const env = usageEnv(loginOff);
+          mockResolveAccountContext.mockResolvedValue({
+            tenantId: 'default',
+            accountId: 'account:existing-user-789',
+            legacyUserId: 'existing-user-789',
+            coreDb: env.DB,
+            piiDb: env.DB_PII,
+          });
+          existingLink();
+
+          await expect(
+            handleIdentity(env as never, {
+              provider: mockProvider,
+              userInfo: mockUserInfo,
+              tokens: mockTokens,
+              tenantId: 'default',
+            })
+          ).rejects.toMatchObject({ code: 'access_denied' });
+
+          expect(linkedIdentityStore.updateLinkedIdentity).not.toHaveBeenCalled();
+          expectNothingCreated();
+        });
+
+        it('does not link an email match, writing nothing', async () => {
+          const env = usageEnv(loginOff);
+          mockResolveAccountContext
+            .mockRejectedValueOnce(new Error('account_data_route_not_found'))
+            .mockResolvedValueOnce({
+              tenantId: 'default',
+              accountId: 'account:existing-user-by-email',
+              legacyUserId: 'existing-user-by-email',
+              coreDb: env.DB,
+              piiDb: env.DB_PII,
+            });
+          vi.mocked(linkedIdentityStore.findLinkedIdentity).mockResolvedValueOnce(null);
+          mockPiiQueryOne.mockResolvedValueOnce({
+            id: 'existing-user-by-email',
+            email: 'test@example.com',
+          });
+          mockCoreQueryOne.mockResolvedValueOnce({
+            id: 'existing-user-by-email',
+            email_verified: 1,
+          });
+
+          await expect(
+            handleIdentity(env as never, {
+              provider: mockProvider,
+              userInfo: mockUserInfo,
+              tokens: mockTokens,
+              tenantId: 'default',
+            })
+          ).rejects.toMatchObject({ code: 'access_denied' });
+
+          expectNothingCreated();
+        });
+
+        it('leaves a re-authentication to its own switch', async () => {
+          const env = usageEnv(loginOff);
+          mockResolveAccountContext.mockResolvedValue({
+            tenantId: 'default',
+            accountId: 'account:existing-user-789',
+            legacyUserId: 'existing-user-789',
+            coreDb: env.DB,
+            piiDb: env.DB_PII,
+          });
+          existingLink();
+
+          await expect(
+            handleIdentity(env as never, {
+              provider: mockProvider,
+              userInfo: mockUserInfo,
+              tokens: mockTokens,
+              tenantId: 'default',
+              reauthentication: true,
+            })
+          ).resolves.toMatchObject({ userId: 'existing-user-789', isNewUser: false });
+        });
+
+        it('answers temporarily unavailable, writing nothing, when the switches cannot be read', async () => {
+          const env = usageEnv('unreadable');
+          mockResolveAccountContext.mockResolvedValue({
+            tenantId: 'default',
+            accountId: 'account:existing-user-789',
+            legacyUserId: 'existing-user-789',
+            coreDb: env.DB,
+            piiDb: env.DB_PII,
+          });
+          existingLink();
+
+          await expect(
+            handleIdentity(env as never, {
+              provider: mockProvider,
+              userInfo: mockUserInfo,
+              tokens: mockTokens,
+              tenantId: 'default',
+            })
+          ).rejects.toMatchObject({ code: 'temporarily_unavailable' });
+
+          expect(linkedIdentityStore.updateLinkedIdentity).not.toHaveBeenCalled();
+        });
+      });
+
       it('does not finish a provisioning an earlier sign-in left pending once sign-up is off', async () => {
         const env = usageEnv(signupOff);
         mockResolveAccountContext.mockResolvedValue({
@@ -1484,6 +1711,32 @@ describe('Identity Stitching Service', () => {
             tenantId: 'default',
           })
         ).rejects.toMatchObject({ code: 'external_signup_disabled' });
+
+        expect(mockFindPendingIdentity).not.toHaveBeenCalled();
+        expect(mockActivatePendingIdentity).not.toHaveBeenCalled();
+        expect(mockPersistCustomClaimWrite).not.toHaveBeenCalled();
+      });
+
+      it('does not finish a provisioning left pending for a sign-in that may not create an account', async () => {
+        const env = createMockEnv();
+        mockResolveAccountContext.mockResolvedValue({
+          tenantId: 'default',
+          accountId: 'account:user-a',
+          legacyUserId: 'user-a',
+          coreDb: env.DB,
+          piiDb: env.DB_PII,
+        });
+        vi.mocked(linkedIdentityStore.findLinkedIdentity).mockResolvedValue(null);
+
+        await expect(
+          handleIdentity(env as never, {
+            provider: mockProvider,
+            userInfo: mockUserInfo,
+            tokens: mockTokens,
+            tenantId: 'default',
+            accountCreationAllowed: false,
+          })
+        ).rejects.toThrow('Automatic account creation is not available for this sign-in.');
 
         expect(mockFindPendingIdentity).not.toHaveBeenCalled();
         expect(mockActivatePendingIdentity).not.toHaveBeenCalled();

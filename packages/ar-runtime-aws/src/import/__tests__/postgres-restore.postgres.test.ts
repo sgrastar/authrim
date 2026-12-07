@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { readFile, readdir } from 'node:fs/promises';
 import { Client, Pool } from 'pg';
 import { freshInstallMigrationFiles } from '../../migrations/fresh-install-files';
@@ -68,7 +68,9 @@ async function withFamilyDatabase<T>(
 
 type Tagged = readonly ['text' | 'integer' | 'null', string | null];
 function row(datasetId: string, values: Record<string, Tagged>): PortableSqliteRow {
-  const spec = POSTGRES_RESTORE_TABLE_CONTRACTS.find((entry) => entry.datasetId === datasetId);
+  const spec = [...POSTGRES_RESTORE_TABLE_CONTRACTS, ...POSTGRES_RESTORE_EXTENSION_CONTRACTS].find(
+    (entry) => entry.datasetId === datasetId
+  );
   if (!spec) throw new Error(`unknown test table ${datasetId}`);
   return Object.fromEntries(
     spec.columns.map((column) => [column, values[column] ?? ['null', null]])
@@ -77,6 +79,17 @@ function row(datasetId: string, values: Record<string, Tagged>): PortableSqliteR
 
 const t = (value: string): Tagged => ['text', value];
 const i = (value: number | string): Tagged => ['integer', String(value)];
+
+function stableJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(stableJson).join(',')}]`;
+  if (!value || typeof value !== 'object') return JSON.stringify(value);
+  const object = value as Record<string, unknown>;
+  return `{${Object.keys(object)
+    .sort()
+    .map((key) => `${JSON.stringify(key)}:${stableJson(object[key])}`)
+    .join(',')}}`;
+}
+const sha256 = (value: string) => createHash('sha256').update(value).digest('hex');
 
 function backup(
   family: 'core' | 'pii',
@@ -254,6 +267,7 @@ function loginUiRow(): PortableSqliteRow {
   return row('core.oauth_clients', {
     tenant_id: t('tenant-a'),
     client_id: t('login-ui'),
+    enabled: i(1),
     client_name: t('Login UI'),
     redirect_uris: t('[]'),
     grant_types: t('["authorization_code"]'),
@@ -401,6 +415,146 @@ run(
     });
   }
 );
+
+run.each([false, true])(
+  'restores Related Origin Requests configuration with legacy=%s',
+  async (legacy) => {
+    await withFamilyDatabase('core', async (connectionString, client) => {
+      const oauthClient = { ...loginUiRow() };
+      const origins = '["https://rp.example.test"]';
+      if (legacy) delete oauthClient.webauthn_related_origins;
+      else oauthClient.webauthn_related_origins = ['text', origins];
+      const targetId = randomUUID();
+      const receipt = await restoreVerifiedPostgresFamily({
+        backup: backup('core', {
+          'core.tenants': [tenantRow()],
+          'core.oauth_clients': [oauthClient],
+        }),
+        family: 'core',
+        tenantId: 'tenant-a',
+        targetId,
+        connectionString,
+      });
+      const restored = await client.query<{ webauthn_related_origins: string | null }>(
+        "SELECT webauthn_related_origins FROM oauth_clients WHERE client_id='login-ui'"
+      );
+      expect(restored.rows[0].webauthn_related_origins).toBe(legacy ? null : origins);
+      expect(await verifyPostgresFamilyStagingRows({ connectionString, targetId })).toEqual(
+        receipt
+      );
+      if (legacy) {
+        // Recreate the receipt stored before migration 023, then apply that migration's NULL.
+        const text = JSON.stringify([
+          JSON.stringify(['tenant-a', 'login-ui']),
+          Object.values(oauthClient).map((cell) => cell[1]),
+        ]);
+        const targetSha256 = sha256(`${new TextEncoder().encode(text).byteLength}:${text}`);
+        const { digestSha256: _digest, ...body } = receipt;
+        body.tables = body.tables.map((table) =>
+          table.datasetId === 'core.oauth_clients' ? { ...table, targetSha256 } : table
+        );
+        const historical = { ...body, digestSha256: sha256(stableJson(body)) };
+        await client.query(
+          'UPDATE authrim_aws_import_staging SET receipt_json=$1 WHERE target_id=$2',
+          [JSON.stringify(historical), targetId]
+        );
+        expect(await verifyPostgresFamilyStagingRows({ connectionString, targetId })).toEqual(
+          historical
+        );
+        // An old receipt cannot conceal a newly enabled related origin or any other edit.
+        await client.query('UPDATE oauth_clients SET webauthn_related_origins=$1', [origins]);
+        await expect(
+          verifyPostgresFamilyStagingRows({ connectionString, targetId })
+        ).rejects.toThrow('aws_postgres_restore_invalid');
+        await client.query(
+          "UPDATE oauth_clients SET webauthn_related_origins=NULL, client_name='changed'"
+        );
+        await expect(
+          verifyPostgresFamilyStagingRows({ connectionString, targetId })
+        ).rejects.toThrow('aws_postgres_restore_invalid');
+      }
+    });
+  }
+);
+
+run.each([false, true])('restores SAML release consent labels with legacy=%s', async (legacy) => {
+  await withFamilyDatabase('core', async (connectionString, client) => {
+    const labels = '{"[\\"attribute\\",\\"mail\\",null]":"Email address"}';
+    const consent = {
+      ...row('core.saml_sp_release_consents', {
+        tenant_id: t('tenant-a'),
+        user_id: t('user-1'),
+        sp_entity_id: t('https://sp.example.test/metadata'),
+        presented_json: t('["[\\"attribute\\",\\"mail\\",null]"]'),
+        approved_json: t('["[\\"attribute\\",\\"mail\\",null]"]'),
+        declined_json: t('[]'),
+        mode: t('once'),
+        basis: t('user'),
+        refused: i(0),
+        decision_revision: i(1),
+        consent_generation: i(0),
+        decided_at: i(now),
+        created_at: i(now),
+        updated_at: i(now),
+        ...(legacy ? {} : { labels_json: t(labels) }),
+      }),
+    };
+    // A backup from before migration 024 has no labels_json cell at all.
+    if (legacy) delete consent.labels_json;
+    const targetId = randomUUID();
+    const receipt = await restoreVerifiedPostgresFamily({
+      // An extension dataset: listed in the manifest beside the base tables.
+      backup: backup(
+        'core',
+        { 'core.tenants': [tenantRow()] },
+        { 'core.saml_sp_release_consents': [consent] }
+      ),
+      family: 'core',
+      tenantId: 'tenant-a',
+      targetId,
+      connectionString,
+    });
+    expect(
+      receipt.tables.find((table) => table.datasetId === 'core.saml_sp_release_consents')
+    ).toMatchObject({ rowCount: 1 });
+    const restored = await client.query<{ labels_json: string | null }>(
+      "SELECT labels_json FROM saml_sp_release_consents WHERE user_id='user-1'"
+    );
+    expect(restored.rows[0].labels_json).toBe(legacy ? null : labels);
+    expect(await verifyPostgresFamilyStagingRows({ connectionString, targetId })).toEqual(receipt);
+    if (legacy) {
+      // Recreate the receipt stored before migration 024, then apply that migration's NULL.
+      const text = JSON.stringify([
+        JSON.stringify(['tenant-a', 'user-1', 'https://sp.example.test/metadata']),
+        Object.values(consent).map((cell) => cell[1]),
+      ]);
+      const targetSha256 = sha256(`${new TextEncoder().encode(text).byteLength}:${text}`);
+      const { digestSha256: _digest, ...body } = receipt;
+      body.tables = body.tables.map((table) =>
+        table.datasetId === 'core.saml_sp_release_consents' ? { ...table, targetSha256 } : table
+      );
+      const historical = { ...body, digestSha256: sha256(stableJson(body)) };
+      await client.query(
+        'UPDATE authrim_aws_import_staging SET receipt_json=$1 WHERE target_id=$2',
+        [JSON.stringify(historical), targetId]
+      );
+      expect(await verifyPostgresFamilyStagingRows({ connectionString, targetId })).toEqual(
+        historical
+      );
+      // An old receipt cannot conceal labels set later, or any other edit.
+      await client.query('UPDATE saml_sp_release_consents SET labels_json=$1', [labels]);
+      await expect(verifyPostgresFamilyStagingRows({ connectionString, targetId })).rejects.toThrow(
+        'aws_postgres_restore_invalid'
+      );
+      await client.query(
+        'UPDATE saml_sp_release_consents SET labels_json=NULL, declined_json=\'["x"]\''
+      );
+      await expect(verifyPostgresFamilyStagingRows({ connectionString, targetId })).rejects.toThrow(
+        'aws_postgres_restore_invalid'
+      );
+    }
+  });
+});
 
 run('rolls back all Core rows and journal on cross-tenant source data', async () => {
   await withFamilyDatabase('core', async (connectionString, client) => {
@@ -625,8 +779,11 @@ async function actualSource(family: 'core' | 'pii', tenantId = 'tenant-a') {
         }
       db.exec(`INSERT INTO legal_holds (id,tenant_id,subject_id,reason_code,created_by,created_at,updated_at)
         VALUES ('hold-a','${tenantId}','account:alice','litigation','operator-a',${now},${now});
-        INSERT INTO roles (id,tenant_id,name,permissions_json,created_at) VALUES ('z-parent','${tenantId}','parent','[]',${now});
-        INSERT INTO roles (id,tenant_id,name,permissions_json,created_at,parent_role_id) VALUES ('a-child','${tenantId}','child','[]',${now},'z-parent');
+        INSERT INTO "groups" (id,tenant_id,group_key,display_name,created_at,updated_at) VALUES ('z-parent','${tenantId}','parent','Parent',${now},${now});
+        INSERT INTO "groups" (id,tenant_id,group_key,display_name,parent_group_id,created_at,updated_at) VALUES ('a-child','${tenantId}','child','Child','z-parent',${now},${now});
+        INSERT INTO group_memberships (id,tenant_id,group_id,subject_id,assignment_source,source_ref,created_at,updated_at)
+          VALUES ('gm-scim','${tenantId}','a-child','alice','scim','scim',${now},${now}),
+                 ('gm-manual','${tenantId}','z-parent','alice','manual','',${now},${now});
         INSERT INTO account_creation_operations
           (operation_id,tenant_id,actor_id,idempotency_key,allocation_idempotency_key,request_hash,user_id,account_id,status,created_at,completed_at,updated_at)
           VALUES ('creation-a','${tenantId}','operator-a','key-a','allocation-a','${'a'.repeat(64)}','alice','account:alice','succeeded',${now},${now},${now});
@@ -699,7 +856,7 @@ async function actualSource(family: 'core' | 'pii', tenantId = 'tenant-a') {
 }
 
 run(
-  'restores real D1 trigger rows, creation bookkeeping and role hierarchy without duplicate effects',
+  'restores real D1 trigger rows, creation bookkeeping and group hierarchy without duplicate effects',
   async () => {
     const source = await actualSource('core');
     await withFamilyDatabase('core', async (connectionString, client) => {
@@ -711,7 +868,7 @@ run(
         targetId,
         connectionString,
       });
-      expect(receipt.projectionVersion).toBe(2);
+      expect(receipt.projectionVersion).toBe(3);
       expectPostgresRestoreReceiptTables(
         receipt,
         source.backup.manifest.datasets.map((dataset) => dataset.id)
@@ -729,10 +886,13 @@ run(
       expect(
         (
           await client.query<Record<string, unknown>>(
-            "SELECT parent_role_id FROM roles WHERE id='a-child'"
+            `SELECT parent_group_id FROM "groups" WHERE id='a-child'`
           )
-        ).rows[0].parent_role_id
+        ).rows[0].parent_group_id
       ).toBe('z-parent');
+      expect(
+        receipt.tables.find((table) => table.datasetId === 'core.group_memberships')?.rowCount
+      ).toBe(2);
       for (const id of [
         'core.account_creation_operations',
         'core.account_lifecycle_event_outbox',
@@ -754,6 +914,13 @@ run(
           `SELECT revision FROM service_group_inputs WHERE user_id='alice'`
         )
       ).rows[0].revision as string;
+      // The SCIM and manual memberships bumped the source's revision; restoring them (with their
+      // input trigger suspended) copies it as it was, without bumping it again.
+      const sourceRevision = (
+        source.extensions['core.service_group_inputs'] ?? source.rows['core.service_group_inputs']
+      )?.find((row) => row.user_id?.[1] === 'alice')?.revision?.[1];
+      expect(sourceRevision).toBeDefined();
+      expect(before).toBe(sourceRevision);
       const outbox = (
         await client.query<Record<string, unknown>>(
           'SELECT count(*)::text AS count FROM account_webhook_outbox'
@@ -839,12 +1006,12 @@ run('replaces only attested fresh reference seeds for the actual default tenant'
   });
 });
 
-run('rolls back imported rows and suspended triggers on a missing role parent', async () => {
+run('rolls back imported rows and suspended triggers on a missing group parent', async () => {
   const source = await actualSource('core');
-  source.extensions['core.roles'][0] = {
-    ...source.extensions['core.roles'][0],
-    parent_role_id: t('missing-parent'),
-  };
+  const groups = source.extensions['core.groups'];
+  const child = groups.findIndex((row) => row.id?.[1] === 'a-child');
+  expect(child).toBeGreaterThanOrEqual(0);
+  groups[child] = { ...groups[child], parent_group_id: t('missing-parent') };
   const input = backup('core', source.rows, source.extensions);
   await withFamilyDatabase('core', async (connectionString, client) => {
     await expect(

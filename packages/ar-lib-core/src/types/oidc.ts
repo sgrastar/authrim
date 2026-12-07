@@ -2,10 +2,10 @@
  * OpenID Connect and OAuth 2.0 Type Definitions
  */
 
-import type { OrganizationType, PlanType, UserType } from './rbac';
+import type { RBACTokenClaims, UserType } from './rbac';
 import type { AuthorizationDetails } from './rar';
 import type { JWKS } from './jwk';
-import type { AttributeReleaseConsentPolicy } from '../services/identity-release-consent';
+import type { InformationReleaseConsentSetting } from '../services/information-release-consent';
 import type { IAL } from './settings/assurance-levels';
 
 /**
@@ -26,6 +26,9 @@ export interface OIDCProviderMetadata {
   scopes_supported: string[];
   claims_supported: string[];
   token_endpoint_auth_methods_supported?: string[];
+  /** Attestation-based client authentication: algorithms of the attestation and of its PoP. */
+  client_attestation_signing_alg_values_supported?: string[];
+  client_attestation_pop_signing_alg_values_supported?: string[];
   token_endpoint_auth_signing_alg_values_supported?: string[];
   code_challenge_methods_supported?: string[];
   registration_endpoint?: string;
@@ -202,14 +205,12 @@ export interface IDTokenClaims {
   // ==========================================================================
   /** User's effective roles */
   authrim_roles?: string[];
+  /** User's effective groups */
+  authrim_groups?: RBACTokenClaims['authrim_groups'];
+  /** Tenant-wide permissions of the user's roles */
+  authrim_permissions?: RBACTokenClaims['authrim_permissions'];
   /** User type classification (for UI/logging purposes) */
   authrim_user_type?: UserType;
-  /** Primary organization ID */
-  authrim_org_id?: string;
-  /** Organization's subscription plan */
-  authrim_plan?: PlanType;
-  /** Organization type */
-  authrim_org_type?: OrganizationType;
 
   // ==========================================================================
   // Anonymous Authentication Claims (architecture-decisions.md §17)
@@ -289,6 +290,7 @@ export interface ClientRegistrationRequest {
     | 'client_secret_post'
     | 'client_secret_jwt'
     | 'private_key_jwt'
+    | 'attest_jwt_client_auth'
     | 'none';
   /** JWS algorithm registered for private_key_jwt/client_secret_jwt authentication. */
   token_endpoint_auth_signing_alg?: string;
@@ -468,6 +470,7 @@ export interface ClientRegistrationResponse {
  * Stored Client Metadata
  */
 export interface ClientMetadata extends ClientRegistrationResponse {
+  enabled: boolean;
   created_at: number;
   updated_at: number;
   /** Admin-only memo/description for operators. Not part of OIDC discovery metadata. */
@@ -486,8 +489,8 @@ export interface ClientMetadata extends ClientRegistrationResponse {
   allow_claims_without_scope?: boolean; // Allow claims parameter to request claims without corresponding scope (default: false)
   claims_parameter_policy?: Record<string, 'scope_required' | 'claims_allowed' | 'forbidden'>;
   identity_mapping?: OIDCIdentityMappingFieldMappingSelector | null;
-  /** User-facing OIDC claim release consent policy. Same shape as SAML attribute release consent. */
-  attribute_release_consent?: AttributeReleaseConsentPolicy | null;
+  /** Information release consent: whether and when the person is asked what the app is given. */
+  information_release_consent?: InformationReleaseConsentSetting | null;
   asc_enabled?: boolean;
   asc_protected_request_required?: boolean;
   asc_sao_enabled?: boolean;
@@ -563,6 +566,8 @@ export interface ClientMetadata extends ClientRegistrationResponse {
    * Note: This is an Authrim extension, not OIDC standard.
    */
   allowed_redirect_origins?: string[];
+  /** Explicit Related Origin Requests opt-in; absent/empty is disabled. Admin-managed only. */
+  webauthn_related_origins?: string[];
 
   /** Client-specific login UI base URL (overrides global UI_URL) */
   login_ui_url?: string | null;
@@ -674,6 +679,10 @@ export interface RefreshTokenData {
   family_created_at?: number;
   /** The consent withdrawal generation the family was granted under; absent for older families. */
   family_consent_generation?: number;
+  /** The claim names the family's information release was approved for. */
+  family_release_approval?: string[];
+  /** The sub the grant's ID token carried; a refresh must give the same one (OIDC Core 12.2). */
+  family_issued_subject?: string;
 }
 
 /**

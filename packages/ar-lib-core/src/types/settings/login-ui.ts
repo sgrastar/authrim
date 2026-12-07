@@ -12,6 +12,38 @@
 
 import type { CategoryMeta, SettingMeta } from '../../utils/settings-manager';
 
+/**
+ * Layout templates (placement only). Colours and shape come from the palette.
+ * - standard: header, a centred card holding the form, footer
+ * - split: brand panel + form side
+ * - minimal: a centred form placed directly on the page, no card box
+ */
+export const LOGIN_UI_TEMPLATE_IDS = ['standard', 'split', 'minimal'] as const;
+export type LoginUITemplateId = (typeof LOGIN_UI_TEMPLATE_IDS)[number];
+export const DEFAULT_LOGIN_UI_TEMPLATE: LoginUITemplateId = 'standard';
+
+/**
+ * Built-in palette ids. The palettes themselves (colours and shape tokens) live in the Login UI's
+ * registry (ar-login-ui src/lib/palettes.ts); this list is the single backend source of truth for
+ * which ids may be stored and returned. Add a palette there first, then add its id here.
+ */
+export const LOGIN_UI_PALETTE_IDS = [
+  'clean',
+  'classic',
+  'swiss-grid',
+  'glass',
+  'clear-glass',
+] as const;
+export type LoginUIPaletteId = (typeof LOGIN_UI_PALETTE_IDS)[number];
+export const DEFAULT_LOGIN_UI_PALETTE: LoginUIPaletteId = 'clean';
+
+/** Unknown or missing palette ids read as the default palette. */
+export function normalizeLoginUIPaletteId(value: unknown): LoginUIPaletteId {
+  return typeof value === 'string' && (LOGIN_UI_PALETTE_IDS as readonly string[]).includes(value)
+    ? (value as LoginUIPaletteId)
+    : DEFAULT_LOGIN_UI_PALETTE;
+}
+
 export type LoginUITextField =
   | 'tagline'
   | 'brandPanelTitle'
@@ -29,11 +61,16 @@ export type LoginUITextLocalizations = Record<string, Partial<Record<LoginUIText
 export interface LoginUISettings {
   // Theme
   'login-ui.theme': string;
+  'login-ui.theme_fixed': boolean;
+  'login-ui.template': string;
+  'login-ui.palette': string;
+  /** @deprecated Replaced by `login-ui.palette`. */
   'login-ui.theme_template': string;
   'login-ui.published_version': number;
   'login-ui.published_at': string;
   'login-ui.published_snapshot': string;
   'login-ui.rollback_snapshot': string;
+  /** @deprecated Replaced by `login-ui.template`. */
   'login-ui.page_layout': string;
   'login-ui.font_family': string;
   'login-ui.font_scale': string;
@@ -42,14 +79,31 @@ export interface LoginUISettings {
   'login-ui.title_color': string;
   'login-ui.text_color': string;
   'login-ui.copy_color': string;
+  'login-ui.form_area_color': string;
+  'login-ui.brand_panel_background_color': string;
+  'login-ui.field_color': string;
+  'login-ui.secondary_button_color': string;
+  'login-ui.theme_toggle_background_color': string;
+  'login-ui.language_select_background_color': string;
+  'login-ui.link_color': string;
+  'login-ui.header_background_color': string;
+  'login-ui.header_text_color': string;
+  'login-ui.footer_background_color': string;
+  'login-ui.footer_text_color': string;
+  /** Dark-mode colours: a JSON object from colour name to colour (utils/login-ui-theme-colors). */
+  'login-ui.dark_colors': string;
+  /** JSON object of the dark-mode logo (`logo`); an empty or absent logo uses the light one. */
+  'login-ui.dark_images': string;
 
   // Branding
   'login-ui.brand_name': string;
+  'login-ui.header_name': string;
   'login-ui.logo_url': string;
   'login-ui.favicon_url': string;
   'login-ui.thumbnail_url': string;
   'login-ui.logo_display': string;
   'login-ui.logo_layout': string;
+  'login-ui.brand_panel_logo_display': string;
   'login-ui.brand_panel_title': string;
   'login-ui.brand_panel_text': string;
 
@@ -61,7 +115,17 @@ export interface LoginUISettings {
 
   // Appearance
   'login-ui.background_image_url': string;
+  'login-ui.background_image_opacity': number;
+  'login-ui.background_image_dark_dim': number;
+  'login-ui.login_panel_background_dark_dim': number;
+  'login-ui.brand_panel_image_dark_dim': number;
+  'login-ui.background_image_grayscale': boolean;
+  'login-ui.background_image_filters': string;
   'login-ui.login_panel_background_image_url': string;
+  'login-ui.brand_panel_image_url': string;
+  'login-ui.brand_panel_image_opacity': number;
+  'login-ui.brand_panel_image_grayscale': boolean;
+  'login-ui.brand_panel_image_filters': string;
   'login-ui.custom_css': string;
   'login-ui.header_enabled': boolean;
   'login-ui.subtitle_enabled': boolean;
@@ -74,13 +138,18 @@ export interface LoginUISettings {
   'login-ui.language_switcher_position': string;
   'login-ui.header_style': string;
   'login-ui.footer_style': string;
+  'login-ui.header_align': string;
+  'login-ui.footer_align': string;
   'login-ui.split_frame': string;
+  'login-ui.form_frame': string;
   'login-ui.split_panel_side': string;
   'login-ui.split_panel_width': string;
   'login-ui.split_background_mode': string;
   'login-ui.login_panel_background_color': string;
   'login-ui.login_panel_background_gradient_color': string;
   'login-ui.login_panel_background_opacity': number;
+  'login-ui.login_panel_background_grayscale': boolean;
+  'login-ui.login_panel_background_filters': string;
   'login-ui.brand_content_mode': string;
   'login-ui.brand_position': string;
   'login-ui.brand_align': string;
@@ -95,6 +164,12 @@ export interface LoginUISettings {
   'login-ui.account_page_published': string;
   'login-ui.account_page_published_version': number;
   'login-ui.account_page_published_at': string;
+  'login-ui.active_theme_id': string;
+  'login-ui.active_theme_version': number;
+
+  // Lite Login UI
+  'login-ui.lite_mode': string;
+  'login-ui.lite_logo': string;
 }
 
 /**
@@ -104,22 +179,57 @@ export const LOGIN_UI_SETTINGS_META: Record<keyof LoginUISettings, SettingMeta> 
   'login-ui.theme': {
     key: 'login-ui.theme',
     type: 'enum',
-    default: 'light',
+    default: 'auto',
     envKey: 'LOGIN_UI_THEME',
     label: 'Theme Mode',
-    description: 'Default theme mode for the Login UI (light or dark)',
-    enum: ['light', 'dark'],
+    description:
+      'Default theme mode for the Login UI. Auto follows the visitor device; light or dark is the tenant default',
+    enum: ['auto', 'light', 'dark'],
+    visibility: 'public',
+  },
+  'login-ui.theme_fixed': {
+    key: 'login-ui.theme_fixed',
+    type: 'boolean',
+    default: false,
+    envKey: 'LOGIN_UI_THEME_FIXED',
+    label: 'Fix Theme Mode',
+    description:
+      'When true and the theme mode is light or dark, that mode is always used: the visitor choice and device setting are ignored and the theme toggle is hidden. Ignored when the theme mode is auto',
+    visibility: 'public',
+  },
+  'login-ui.template': {
+    key: 'login-ui.template',
+    type: 'enum',
+    default: DEFAULT_LOGIN_UI_TEMPLATE,
+    envKey: 'LOGIN_UI_TEMPLATE',
+    label: 'Template',
+    description:
+      'Login UI layout: standard (centred card), split (brand panel and form side) or minimal (centred form without a card)',
+    enum: [...LOGIN_UI_TEMPLATE_IDS],
+    visibility: 'public',
+  },
+  'login-ui.palette': {
+    key: 'login-ui.palette',
+    type: 'enum',
+    default: DEFAULT_LOGIN_UI_PALETTE,
+    envKey: 'LOGIN_UI_PALETTE',
+    label: 'Palette',
+    description:
+      'Built-in colour and shape palette, combined freely with any template. Explicit colour settings override it',
+    enum: [...LOGIN_UI_PALETTE_IDS],
     visibility: 'public',
   },
   'login-ui.theme_template': {
     key: 'login-ui.theme_template',
     type: 'enum',
-    default: 'meridian',
+    default: 'clean',
     envKey: 'LOGIN_UI_THEME_TEMPLATE',
-    label: 'Theme Template',
-    description: 'Built-in Login UI theme template',
-    enum: ['classic', 'meridian', 'split-brand-panel', 'fullbleed-glass'],
+    label: 'Theme Template (deprecated)',
+    description:
+      'Deprecated: replaced by login-ui.palette. Still accepted; the Login UI API derives the palette from it only when login-ui.palette was never set',
+    enum: ['classic', 'clean', 'split-brand-panel', 'fullbleed-glass'],
     visibility: 'public',
+    deprecated: true,
   },
   'login-ui.published_version': {
     key: 'login-ui.published_version',
@@ -167,10 +277,12 @@ export const LOGIN_UI_SETTINGS_META: Record<keyof LoginUISettings, SettingMeta> 
     type: 'enum',
     default: 'centered_card',
     envKey: 'LOGIN_UI_PAGE_LAYOUT',
-    label: 'Page Layout',
-    description: 'Outer page layout for Login UI screens',
+    label: 'Page Layout (deprecated)',
+    description:
+      'Deprecated: replaced by login-ui.template. Still accepted; the Login UI API derives the template from it only when login-ui.template was never set (split_panel is split, anything else is standard)',
     enum: ['centered_card', 'split_panel', 'fullbleed_card'],
     visibility: 'public',
+    deprecated: true,
   },
   'login-ui.font_family': {
     key: 'login-ui.font_family',
@@ -239,6 +351,136 @@ export const LOGIN_UI_SETTINGS_META: Record<keyof LoginUISettings, SettingMeta> 
     description: 'Optional CSS color override for supporting copy, subtitles, and helper text',
     visibility: 'public',
   },
+  'login-ui.field_color': {
+    key: 'login-ui.field_color',
+    type: 'string',
+    default: '',
+    envKey: 'LOGIN_UI_FIELD_COLOR',
+    label: 'Input Field Color',
+    description:
+      'Background colour of the text input fields. #rgb, #rrggbb or #rrggbbaa. Empty follows the palette',
+    visibility: 'public',
+  },
+  'login-ui.secondary_button_color': {
+    key: 'login-ui.secondary_button_color',
+    type: 'string',
+    default: '',
+    envKey: 'LOGIN_UI_SECONDARY_BUTTON_COLOR',
+    label: 'Secondary Button Color',
+    description:
+      'Background colour of the secondary buttons (such as Continue under an input). #rgb, #rrggbb or #rrggbbaa. Empty follows the palette',
+    visibility: 'public',
+  },
+  'login-ui.theme_toggle_background_color': {
+    key: 'login-ui.theme_toggle_background_color',
+    type: 'string',
+    default: '',
+    envKey: 'LOGIN_UI_THEME_TOGGLE_BACKGROUND_COLOR',
+    label: 'Theme Toggle Background Color',
+    description:
+      'Background colour of the light/dark toggle. Empty follows the palette; the icon colour is chosen automatically',
+    visibility: 'public',
+  },
+  'login-ui.language_select_background_color': {
+    key: 'login-ui.language_select_background_color',
+    type: 'string',
+    default: '',
+    envKey: 'LOGIN_UI_LANGUAGE_SELECT_BACKGROUND_COLOR',
+    label: 'Language Selector Background Color',
+    description:
+      'Background colour of the language selector. Empty follows the palette; the text colour is chosen automatically',
+    visibility: 'public',
+  },
+  'login-ui.link_color': {
+    key: 'login-ui.link_color',
+    type: 'string',
+    default: '',
+    envKey: 'LOGIN_UI_LINK_COLOR',
+    label: 'Link Color',
+    description:
+      'Colour of the text links (such as the sign-in / sign-up switch). #rgb, #rrggbb, #rrggbbaa or rgb(). Empty follows the accent',
+    visibility: 'public',
+  },
+  'login-ui.header_background_color': {
+    key: 'login-ui.header_background_color',
+    type: 'string',
+    default: '',
+    envKey: 'LOGIN_UI_HEADER_BACKGROUND_COLOR',
+    label: 'Header Background Color',
+    description:
+      'Background colour of the header bar along the top of the page. #rgb, #rrggbb, #rrggbbaa or rgb(). Empty follows the palette',
+    visibility: 'public',
+  },
+  'login-ui.header_text_color': {
+    key: 'login-ui.header_text_color',
+    type: 'string',
+    default: '',
+    envKey: 'LOGIN_UI_HEADER_TEXT_COLOR',
+    label: 'Header Text Color',
+    description:
+      'Colour of the header bar text (brand name and tagline). #rgb, #rrggbb, #rrggbbaa or rgb(). Empty follows the palette',
+    visibility: 'public',
+  },
+  'login-ui.footer_background_color': {
+    key: 'login-ui.footer_background_color',
+    type: 'string',
+    default: '',
+    envKey: 'LOGIN_UI_FOOTER_BACKGROUND_COLOR',
+    label: 'Footer Background Color',
+    description:
+      'Background colour of the footer bar along the bottom of the page. #rgb, #rrggbb, #rrggbbaa or rgb(). Empty follows the palette',
+    visibility: 'public',
+  },
+  'login-ui.footer_text_color': {
+    key: 'login-ui.footer_text_color',
+    type: 'string',
+    default: '',
+    envKey: 'LOGIN_UI_FOOTER_TEXT_COLOR',
+    label: 'Footer Text Color',
+    description:
+      'Colour of the footer bar text and links. #rgb, #rrggbb, #rrggbbaa or rgb(). Empty follows the palette',
+    visibility: 'public',
+  },
+  'login-ui.dark_colors': {
+    key: 'login-ui.dark_colors',
+    type: 'string',
+    default: '',
+    envKey: 'LOGIN_UI_DARK_COLORS',
+    label: 'Dark Mode Colors',
+    description:
+      'Colours used in dark mode, as a JSON object from colour name (background, form_area, brand_panel_background, accent, link, title, text, copy, field, secondary_button, theme_toggle_background, language_select_background, header_background, header_text, footer_background, footer_text) to colour. A colour not listed follows the palette in dark mode',
+    visibility: 'public',
+  },
+  'login-ui.dark_images': {
+    key: 'login-ui.dark_images',
+    type: 'string',
+    default: '',
+    envKey: 'LOGIN_UI_DARK_IMAGES',
+    label: 'Dark Mode Images',
+    description:
+      'JSON object with the dark-mode logo URL (logo). An empty or absent logo uses the light logo. The pictures are the same in both modes (each darkened in dark mode by its own *_dark_dim); older background and form_area entries are ignored',
+    visibility: 'public',
+  },
+  'login-ui.form_area_color': {
+    key: 'login-ui.form_area_color',
+    type: 'string',
+    default: '',
+    envKey: 'LOGIN_UI_FORM_AREA_COLOR',
+    label: 'Form Area Color',
+    description:
+      'Colour of the form area: the card, or the form side of the split template. #rgb, #rrggbb or #rrggbbaa. Empty follows the palette. In the split template the legacy login panel background colour wins when set',
+    visibility: 'public',
+  },
+  'login-ui.brand_panel_background_color': {
+    key: 'login-ui.brand_panel_background_color',
+    type: 'string',
+    default: '',
+    envKey: 'LOGIN_UI_BRAND_PANEL_BACKGROUND_COLOR',
+    label: 'Brand Panel Background Color',
+    description:
+      'Background tint over the Split brand area, including its image. Supports a transparent colour; empty follows the built-in scrim',
+    visibility: 'public',
+  },
   'login-ui.brand_name': {
     key: 'login-ui.brand_name',
     type: 'string',
@@ -246,6 +488,15 @@ export const LOGIN_UI_SETTINGS_META: Record<keyof LoginUISettings, SettingMeta> 
     envKey: 'LOGIN_UI_BRAND_NAME',
     label: 'Brand Name',
     description: 'Brand name displayed on the Login UI',
+    visibility: 'public',
+  },
+  'login-ui.header_name': {
+    key: 'login-ui.header_name',
+    type: 'string',
+    default: '',
+    envKey: 'LOGIN_UI_HEADER_NAME',
+    label: 'Header Name',
+    description: 'Name shown in the header. Empty uses the brand name',
     visibility: 'public',
   },
   'login-ui.logo_url': {
@@ -265,6 +516,17 @@ export const LOGIN_UI_SETTINGS_META: Record<keyof LoginUISettings, SettingMeta> 
     label: 'Logo Display',
     description: 'Logo rendering priority. Auto uses image first, then brand text fallback',
     enum: ['auto', 'image', 'text', 'hidden'],
+    visibility: 'public',
+  },
+  'login-ui.brand_panel_logo_display': {
+    key: 'login-ui.brand_panel_logo_display',
+    type: 'enum',
+    default: 'inherit',
+    envKey: 'LOGIN_UI_BRAND_PANEL_LOGO_DISPLAY',
+    label: 'Brand Panel Logo Display',
+    description:
+      'How the split brand panel shows the logo and name. Inherit uses the logo display setting (which then applies to both the header and the panel)',
+    enum: ['inherit', 'auto', 'image', 'text', 'hidden'],
     visibility: 'public',
   },
   'login-ui.brand_panel_title': {
@@ -372,6 +634,126 @@ export const LOGIN_UI_SETTINGS_META: Record<keyof LoginUISettings, SettingMeta> 
     description: 'URL to the background image displayed on the Login UI',
     visibility: 'public',
   },
+  'login-ui.background_image_opacity': {
+    key: 'login-ui.background_image_opacity',
+    type: 'number',
+    default: 100,
+    envKey: 'LOGIN_UI_BACKGROUND_IMAGE_OPACITY',
+    label: 'Background Image Opacity',
+    description: 'Opacity of the page background image from transparent to clear',
+    min: 0,
+    max: 100,
+    unit: 'percent',
+    visibility: 'public',
+  },
+  'login-ui.background_image_dark_dim': {
+    key: 'login-ui.background_image_dark_dim',
+    type: 'number',
+    default: 0,
+    envKey: 'LOGIN_UI_BACKGROUND_IMAGE_DARK_DIM',
+    label: 'Background Image Darkening in Dark Mode',
+    description:
+      'How much the page background image is darkened in dark mode, from not at all to black',
+    min: 0,
+    max: 100,
+    unit: 'percent',
+    visibility: 'public',
+  },
+  'login-ui.login_panel_background_dark_dim': {
+    key: 'login-ui.login_panel_background_dark_dim',
+    type: 'number',
+    default: 0,
+    envKey: 'LOGIN_UI_LOGIN_PANEL_BACKGROUND_DARK_DIM',
+    label: 'Form Area Image Darkening in Dark Mode',
+    description:
+      'How much the form-area picture is darkened in dark mode, from not at all to black',
+    min: 0,
+    max: 100,
+    unit: 'percent',
+    visibility: 'public',
+  },
+  'login-ui.brand_panel_image_dark_dim': {
+    key: 'login-ui.brand_panel_image_dark_dim',
+    type: 'number',
+    default: 0,
+    envKey: 'LOGIN_UI_BRAND_PANEL_IMAGE_DARK_DIM',
+    label: 'Brand Panel Image Darkening in Dark Mode',
+    description:
+      'How much the split template brand panel picture is darkened in dark mode, from not at all to black',
+    min: 0,
+    max: 100,
+    unit: 'percent',
+    visibility: 'public',
+  },
+  'login-ui.background_image_grayscale': {
+    key: 'login-ui.background_image_grayscale',
+    type: 'boolean',
+    default: false,
+    envKey: 'LOGIN_UI_BACKGROUND_IMAGE_GRAYSCALE',
+    label: 'Background Image Grayscale',
+    description: 'Show the page background image in grayscale',
+    visibility: 'public',
+  },
+  'login-ui.background_image_filters': {
+    key: 'login-ui.background_image_filters',
+    type: 'string',
+    default: '',
+    envKey: 'LOGIN_UI_BACKGROUND_IMAGE_FILTERS',
+    label: 'Background Image Filters',
+    description:
+      'Filters on the page background image, in order: name:value pairs joined by ";" (for example "hue-rotate:200;blur:4")',
+    visibility: 'public',
+  },
+  'login-ui.login_panel_background_filters': {
+    key: 'login-ui.login_panel_background_filters',
+    type: 'string',
+    default: '',
+    envKey: 'LOGIN_UI_LOGIN_PANEL_BACKGROUND_FILTERS',
+    label: 'Form Area Image Filters',
+    description:
+      'Filters on the form-area picture, in order, as login-ui.background_image_filters (for example "grayscale:100;blur:2")',
+    visibility: 'public',
+  },
+  'login-ui.brand_panel_image_filters': {
+    key: 'login-ui.brand_panel_image_filters',
+    type: 'string',
+    default: '',
+    envKey: 'LOGIN_UI_BRAND_PANEL_IMAGE_FILTERS',
+    label: 'Brand Panel Image Filters',
+    description:
+      'Filters on the split template brand panel picture, in order, as login-ui.background_image_filters',
+    visibility: 'public',
+  },
+  'login-ui.brand_panel_image_url': {
+    key: 'login-ui.brand_panel_image_url',
+    type: 'string',
+    default: '',
+    envKey: 'LOGIN_UI_BRAND_PANEL_IMAGE_URL',
+    label: 'Brand Panel Image URL',
+    description: 'Optional picture laid over the split brand panel fill, under its text',
+    visibility: 'public',
+  },
+  'login-ui.brand_panel_image_opacity': {
+    key: 'login-ui.brand_panel_image_opacity',
+    type: 'number',
+    default: 100,
+    envKey: 'LOGIN_UI_BRAND_PANEL_IMAGE_OPACITY',
+    label: 'Brand Panel Image Opacity',
+    description: 'Opacity of the brand panel picture from transparent to clear',
+    min: 0,
+    max: 100,
+    unit: 'percent',
+    visibility: 'public',
+  },
+  'login-ui.brand_panel_image_grayscale': {
+    key: 'login-ui.brand_panel_image_grayscale',
+    type: 'boolean',
+    default: false,
+    envKey: 'LOGIN_UI_BRAND_PANEL_IMAGE_GRAYSCALE',
+    label: 'Brand Panel Image Grayscale',
+    description: 'Show the brand panel picture in grayscale',
+    visibility: 'public',
+  },
   'login-ui.login_panel_background_image_url': {
     key: 'login-ui.login_panel_background_image_url',
     type: 'string',
@@ -441,7 +823,8 @@ export const LOGIN_UI_SETTINGS_META: Record<keyof LoginUISettings, SettingMeta> 
     default: 'below_card',
     envKey: 'LOGIN_UI_TOPBAR_POSITION',
     label: 'Topbar Position',
-    description: 'Where the theme toggle and language selector are displayed on Login UI pages',
+    description:
+      'Where the theme toggle and language selector are displayed on Login UI pages. The form_bottom_* values place them at the bottom of the split template form side and behave as below_card elsewhere. The header_* and footer_* values place them in the header or footer bar; without that bar they behave as below_card and bottom_* respectively',
     enum: [
       'below_card',
       'in_card',
@@ -449,6 +832,15 @@ export const LOGIN_UI_SETTINGS_META: Record<keyof LoginUISettings, SettingMeta> 
       'bottom_left',
       'bottom_center',
       'bottom_right',
+      'form_bottom_left',
+      'form_bottom_center',
+      'form_bottom_right',
+      'header_left',
+      'header_center',
+      'header_right',
+      'footer_left',
+      'footer_center',
+      'footer_right',
       'hidden',
     ],
     visibility: 'public',
@@ -501,6 +893,27 @@ export const LOGIN_UI_SETTINGS_META: Record<keyof LoginUISettings, SettingMeta> 
     enum: ['simple', 'bar'],
     visibility: 'public',
   },
+  'login-ui.header_align': {
+    key: 'login-ui.header_align',
+    type: 'enum',
+    default: 'left',
+    envKey: 'LOGIN_UI_HEADER_ALIGN',
+    label: 'Header Alignment',
+    description: 'Where the header bar places the brand: at the start, in the middle or at the end',
+    enum: ['left', 'center', 'right'],
+    visibility: 'public',
+  },
+  'login-ui.footer_align': {
+    key: 'login-ui.footer_align',
+    type: 'enum',
+    default: 'center',
+    envKey: 'LOGIN_UI_FOOTER_ALIGN',
+    label: 'Footer Alignment',
+    description:
+      'Where the footer bar places its text and links: at the start, in the middle or at the end',
+    enum: ['left', 'center', 'right'],
+    visibility: 'public',
+  },
   'login-ui.logo_layout': {
     key: 'login-ui.logo_layout',
     type: 'enum',
@@ -518,6 +931,17 @@ export const LOGIN_UI_SETTINGS_META: Record<keyof LoginUISettings, SettingMeta> 
     envKey: 'LOGIN_UI_SPLIT_FRAME',
     label: 'Split Frame',
     description: 'Whether split-panel themes use a full-page or framed card shell',
+    enum: ['full', 'card'],
+    visibility: 'public',
+  },
+  'login-ui.form_frame': {
+    key: 'login-ui.form_frame',
+    type: 'enum',
+    default: 'full',
+    envKey: 'LOGIN_UI_FORM_FRAME',
+    label: 'Form Frame',
+    description:
+      'Split template only. Full: the form side is a full-height panel. Card: the brand panel runs behind the whole stage and the form area floats over it as a card',
     enum: ['full', 'card'],
     visibility: 'public',
   },
@@ -579,6 +1003,15 @@ export const LOGIN_UI_SETTINGS_META: Record<keyof LoginUISettings, SettingMeta> 
     min: 0,
     max: 100,
     unit: 'percent',
+    visibility: 'public',
+  },
+  'login-ui.login_panel_background_grayscale': {
+    key: 'login-ui.login_panel_background_grayscale',
+    type: 'boolean',
+    default: false,
+    envKey: 'LOGIN_UI_LOGIN_PANEL_BACKGROUND_GRAYSCALE',
+    label: 'Login Panel Image Grayscale',
+    description: 'Show the independent login panel image in grayscale',
     visibility: 'public',
   },
   'login-ui.brand_content_mode': {
@@ -719,6 +1152,50 @@ export const LOGIN_UI_SETTINGS_META: Record<keyof LoginUISettings, SettingMeta> 
     visibility: 'internal',
     status: 'in_development',
   },
+  'login-ui.active_theme_id': {
+    key: 'login-ui.active_theme_id',
+    type: 'string',
+    default: '',
+    envKey: 'LOGIN_UI_ACTIVE_THEME_ID',
+    label: 'Active Saved Theme ID',
+    description:
+      'ID of the saved Login UI theme last applied to this tenant. Written by the theme apply operation, not edited by hand',
+    visibility: 'internal',
+  },
+  'login-ui.active_theme_version': {
+    key: 'login-ui.active_theme_version',
+    type: 'number',
+    default: 0,
+    envKey: 'LOGIN_UI_ACTIVE_THEME_VERSION',
+    label: 'Active Saved Theme Version',
+    description:
+      'Version of the saved Login UI theme last applied to this tenant. Written by the theme apply operation, not edited by hand',
+    min: 0,
+    integer: true,
+    visibility: 'internal',
+  },
+  // No envKey: an environment default would switch tenants on without the compatibility guard.
+  'login-ui.lite_mode': {
+    key: 'login-ui.lite_mode',
+    type: 'enum',
+    default: 'off',
+    label: 'Lite Login UI',
+    description:
+      "Whether the tenant uses the lite Login UI (server-rendered, for very poor networks): off or always. Changed only through PUT /api/admin/login-ui/lite-mode, which checks that the lite UI can do everything the tenant uses and publishes the mode to the tenant's policy store. This setting records the mode for the console and backups; the runtimes read the policy store",
+    enum: ['off', 'always'],
+    scopes: ['tenant'],
+    visibility: 'page',
+  },
+  'login-ui.lite_logo': {
+    key: 'login-ui.lite_logo',
+    type: 'string',
+    default: '',
+    label: 'Lite Login UI Logo',
+    description:
+      'The logo the lite Login UI inlines into its pages: a still PNG or WebP image as a data: URI, at most 8 KB and 640x160 pixels. Empty: the brand name is shown as text',
+    scopes: ['tenant'],
+    visibility: 'public',
+  },
 };
 
 /**
@@ -735,8 +1212,11 @@ export const LOGIN_UI_CATEGORY_META: CategoryMeta = {
  * Default Login UI settings values
  */
 export const LOGIN_UI_DEFAULTS: LoginUISettings = {
-  'login-ui.theme': 'light',
-  'login-ui.theme_template': 'meridian',
+  'login-ui.theme': 'auto',
+  'login-ui.theme_fixed': false,
+  'login-ui.template': DEFAULT_LOGIN_UI_TEMPLATE,
+  'login-ui.palette': DEFAULT_LOGIN_UI_PALETTE,
+  'login-ui.theme_template': 'clean',
   'login-ui.published_version': 0,
   'login-ui.published_at': '',
   'login-ui.published_snapshot': '',
@@ -749,12 +1229,27 @@ export const LOGIN_UI_DEFAULTS: LoginUISettings = {
   'login-ui.title_color': '',
   'login-ui.text_color': '',
   'login-ui.copy_color': '',
+  'login-ui.form_area_color': '',
+  'login-ui.brand_panel_background_color': '',
+  'login-ui.field_color': '',
+  'login-ui.secondary_button_color': '',
+  'login-ui.theme_toggle_background_color': '',
+  'login-ui.language_select_background_color': '',
+  'login-ui.link_color': '',
+  'login-ui.header_background_color': '',
+  'login-ui.header_text_color': '',
+  'login-ui.footer_background_color': '',
+  'login-ui.footer_text_color': '',
+  'login-ui.dark_colors': '',
+  'login-ui.dark_images': '',
   'login-ui.brand_name': 'Authrim',
+  'login-ui.header_name': '',
   'login-ui.logo_url': '',
   'login-ui.favicon_url': '',
   'login-ui.thumbnail_url': '',
   'login-ui.logo_display': 'auto',
   'login-ui.logo_layout': 'stack',
+  'login-ui.brand_panel_logo_display': 'inherit',
   'login-ui.brand_panel_title': '',
   'login-ui.brand_panel_text': '',
   'login-ui.supported_locales':
@@ -763,7 +1258,17 @@ export const LOGIN_UI_DEFAULTS: LoginUISettings = {
   'login-ui.primary_locales': null,
   'login-ui.show_english_language_names': false,
   'login-ui.background_image_url': '',
+  'login-ui.background_image_opacity': 100,
+  'login-ui.background_image_dark_dim': 0,
+  'login-ui.login_panel_background_dark_dim': 0,
+  'login-ui.brand_panel_image_dark_dim': 0,
+  'login-ui.background_image_grayscale': false,
+  'login-ui.background_image_filters': '',
   'login-ui.login_panel_background_image_url': '',
+  'login-ui.brand_panel_image_url': '',
+  'login-ui.brand_panel_image_opacity': 100,
+  'login-ui.brand_panel_image_grayscale': false,
+  'login-ui.brand_panel_image_filters': '',
   'login-ui.custom_css': '',
   'login-ui.header_enabled': true,
   'login-ui.subtitle_enabled': true,
@@ -776,13 +1281,18 @@ export const LOGIN_UI_DEFAULTS: LoginUISettings = {
   'login-ui.language_switcher_position': 'below_card',
   'login-ui.header_style': 'center',
   'login-ui.footer_style': 'simple',
+  'login-ui.header_align': 'left',
+  'login-ui.footer_align': 'center',
   'login-ui.split_frame': 'full',
+  'login-ui.form_frame': 'full',
   'login-ui.split_panel_side': 'left',
   'login-ui.split_panel_width': 'narrow',
   'login-ui.split_background_mode': 'shared',
   'login-ui.login_panel_background_color': '',
   'login-ui.login_panel_background_gradient_color': '',
   'login-ui.login_panel_background_opacity': 70,
+  'login-ui.login_panel_background_grayscale': false,
+  'login-ui.login_panel_background_filters': '',
   'login-ui.brand_content_mode': 'logo_copy',
   'login-ui.brand_position': 'center',
   'login-ui.brand_align': 'left',
@@ -797,4 +1307,92 @@ export const LOGIN_UI_DEFAULTS: LoginUISettings = {
   'login-ui.account_page_published': '',
   'login-ui.account_page_published_version': 0,
   'login-ui.account_page_published_at': '',
+  'login-ui.active_theme_id': '',
+  'login-ui.active_theme_version': 0,
+  'login-ui.lite_mode': 'off',
+  'login-ui.lite_logo': '',
 };
+
+/**
+ * The appearance keys a saved Login UI theme may hold. Applying a theme sets each of these to the
+ * theme's value, or clears it when the theme does not hold it, so the live Login UI equals the
+ * theme. Locales and the legacy/deprecated keys are not part of a theme.
+ */
+export const LOGIN_UI_THEME_KEYS = [
+  'login-ui.template',
+  'login-ui.palette',
+  'login-ui.theme',
+  'login-ui.theme_fixed',
+  'login-ui.font_family',
+  'login-ui.font_scale',
+  'login-ui.background_color',
+  'login-ui.accent_color',
+  'login-ui.title_color',
+  'login-ui.text_color',
+  'login-ui.copy_color',
+  'login-ui.form_area_color',
+  'login-ui.brand_panel_background_color',
+  'login-ui.field_color',
+  'login-ui.secondary_button_color',
+  'login-ui.theme_toggle_background_color',
+  'login-ui.language_select_background_color',
+  'login-ui.link_color',
+  'login-ui.header_background_color',
+  'login-ui.header_text_color',
+  'login-ui.footer_background_color',
+  'login-ui.footer_text_color',
+  'login-ui.dark_colors',
+  'login-ui.dark_images',
+  'login-ui.brand_name',
+  'login-ui.header_name',
+  'login-ui.logo_url',
+  'login-ui.favicon_url',
+  'login-ui.logo_display',
+  'login-ui.brand_panel_logo_display',
+  'login-ui.logo_layout',
+  'login-ui.brand_panel_title',
+  'login-ui.brand_panel_text',
+  'login-ui.background_image_url',
+  'login-ui.background_image_opacity',
+  'login-ui.background_image_dark_dim',
+  'login-ui.login_panel_background_dark_dim',
+  'login-ui.brand_panel_image_dark_dim',
+  'login-ui.background_image_grayscale',
+  'login-ui.background_image_filters',
+  'login-ui.login_panel_background_image_url',
+  'login-ui.login_panel_background_opacity',
+  'login-ui.login_panel_background_grayscale',
+  'login-ui.login_panel_background_filters',
+  'login-ui.brand_panel_image_url',
+  'login-ui.brand_panel_image_opacity',
+  'login-ui.brand_panel_image_grayscale',
+  'login-ui.brand_panel_image_filters',
+  'login-ui.custom_css',
+  'login-ui.header_enabled',
+  'login-ui.subtitle_enabled',
+  'login-ui.footer_enabled',
+  'login-ui.powered_by_enabled',
+  'login-ui.auth_switch_link_enabled',
+  'login-ui.theme_toggle_enabled',
+  'login-ui.language_select_enabled',
+  'login-ui.topbar_position',
+  'login-ui.header_style',
+  'login-ui.footer_style',
+  'login-ui.header_align',
+  'login-ui.footer_align',
+  'login-ui.split_frame',
+  'login-ui.form_frame',
+  'login-ui.split_panel_side',
+  'login-ui.split_panel_width',
+  'login-ui.split_background_mode',
+  'login-ui.login_panel_background_color',
+  'login-ui.login_panel_background_gradient_color',
+  'login-ui.brand_content_mode',
+  'login-ui.brand_position',
+  'login-ui.brand_align',
+  'login-ui.header_text',
+  'login-ui.text_localizations',
+  'login-ui.footer_text',
+  'login-ui.footer_links',
+] as const satisfies ReadonlyArray<keyof LoginUISettings>;
+export type LoginUIThemeKey = (typeof LOGIN_UI_THEME_KEYS)[number];

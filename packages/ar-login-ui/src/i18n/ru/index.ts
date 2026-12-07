@@ -2,6 +2,22 @@ import { createTranslation } from '../create-translation';
 import completion from './completion';
 
 const ru = createTranslation({
+	consent_statement_agree: 'Я принимаю «{title}»',
+	consent_statement_read: 'Прочитать «{title}»',
+	consent_statement_newTab: '(откроется в новой вкладке)',
+	consent_statement_open: 'Открыть',
+	consent_statement_openLabel: 'Открыть: {title}',
+	consent_statement_agreeButton: 'Согласен',
+	consent_statement_close: 'Закрыть',
+	consent_statement_scrollHint: 'Прокрутите до конца, чтобы согласиться.',
+	statement_pageVersion: 'Редакция от {date}',
+	statement_pageCurrent: 'Текущая редакция',
+	statement_pageOlder: 'Это одна из прежних редакций.',
+	statement_pageShowCurrent: 'Открыть текущую редакцию',
+	statement_pageVersions: 'Опубликованные редакции',
+	statement_pageExternal: 'Этот документ опубликован на другом сайте.',
+	statement_pageNotFound: 'Этот документ не найден.',
+	statement_pageUnavailable: 'Не удалось загрузить документ. Повторите попытку позже.',
 	account_guestLogoutWarning:
 		'После выхода вы не сможете вернуться в этот гостевой аккаунт. Сначала зарегистрируйтесь, чтобы сохранить доступ к аккаунту и данным. Всё равно выйти?',
 	account_guestTitle: 'Зарегистрируйте аккаунт',
@@ -14,7 +30,7 @@ const ru = createTranslation({
 	account_guestCode: 'Код подтверждения',
 	account_guestConfirm: 'Завершить регистрацию',
 	account_guestPending:
-		'Регистрация выполняется. Повторите попытку, чтобы проверить её завершение.',
+		'Регистрация ещё выполняется. Повторите попытку, чтобы проверить, завершилась ли она.',
 	account_guestRetry: 'Повторить',
 	account_guestError:
 		'Не удалось завершить регистрацию. Проверьте код подтверждения или повторите попытку.',
@@ -29,7 +45,7 @@ const ru = createTranslation({
 	login_guestNoExpiry: 'Автоматическое удаление новых гостевых аккаунтов не запланировано.',
 
 	...completion,
-	app_subtitle: 'Идентификация и доступ повсюду.',
+	app_subtitle: 'Ваша учётная запись под надёжной защитой.',
 	dialog_cancel: 'Отмена',
 	dialog_close: 'Закрыть',
 	language_switch: 'Сменить язык',
@@ -67,7 +83,7 @@ const ru = createTranslation({
 	account_loadFailed: 'Не удалось загрузить данные учётной записи',
 	account_refresh: 'Обновить',
 	account_reauth: 'Пройти проверку снова',
-	account_reauthRequired: 'Требуется недавняя проверка. Пройдите её снова и повторите попытку.',
+	account_reauthRequired: 'Требуется недавний вход. Подтвердите личность и повторите попытку.',
 	account_reauthTitle: 'Повторная проверка',
 	account_reauthDescription: 'Подтвердите личность перед выполнением этой важной операции.',
 	account_reauthWithPasskey: 'Подтвердить с помощью Passkey',
@@ -153,13 +169,14 @@ const ru = createTranslation({
 	account_reauthTotpCodePlaceholder: '6- или 8-значный код',
 	account_actionFailed: 'Не удалось выполнить операцию',
 	account_remainingLoginMethodRequired: 'Добавьте другой способ входа перед удалением этого.',
-	account_activityIncomplete: 'Результаты активности неполные. Повторите попытку позже.',
+	account_activityIncomplete: 'Не удалось загрузить всю активность. Повторите попытку позже.',
 	account_activityLoadMore: 'Загрузить более раннюю активность',
 	account_activityTitle: 'Активность',
 	account_operationNameUpdated: 'Имя изменено',
 	account_operationPasskeyCreated: 'Passkey добавлен',
 	account_operationPasskeyUpdated: 'Passkey переименован',
 	account_operationPasskeyDeleted: 'Passkey удалён',
+	account_operationConsentWithdrawn: 'Согласие для сервиса отозвано',
 	account_operationSessionRevoked: 'Сеанс завершён',
 	account_operationGuestCreated: 'Гостевая учётная запись создана',
 	account_operationGuestUpgradeFailed: 'Не удалось зарегистрировать гостя',
@@ -178,7 +195,6 @@ const ru = createTranslation({
 	account_operationTotpBackupCodesRegenerated: 'Резервные коды созданы заново',
 	account_operationTotpReauthenticated: 'Повторная аутентификация через приложение-аутентификатор',
 	account_launcherTitle: 'Мои приложения',
-	account_launcherDescription: 'Находите и открывайте доступные вам приложения.',
 	account_launcherLoadFailed: 'Не удалось загрузить приложения.',
 	account_launcherEmpty: 'Нет доступных приложений.',
 	account_launcherSearch: 'Поиск приложений',
@@ -198,6 +214,14 @@ const ru = createTranslation({
 	account_consentExpiresAt: 'Срок действия',
 	account_consentNoExpiry: 'Без срока действия',
 	account_consentPolicyVersions: 'Версии политик',
+	account_consentInformationRelease: 'Передаваемая информация',
+	account_consentInformationRefused: 'Отклонено',
+	account_consentInformationDeclined: 'Не передаётся',
+	account_consentInformationNone: 'Нет',
+	account_consentInformationTrusted: 'Всё, что запрашивает сервис (доверенный сервис)',
+	account_consentInformationRequiredOnly: 'Только обязательные пункты (сервис не запрашивает)',
+	account_consentInformationNotRecorded: 'Пока не решено (вас спросят при следующем входе)',
+	account_consentInformationSuperseded: '(изменено: вас спросят при следующем входе)',
 	account_consentPrivacyPolicy: 'Политика конфиденциальности',
 	account_consentTerms: 'Условия',
 	account_consentVersion: 'Согласие',
@@ -211,6 +235,17 @@ const ru = createTranslation({
 	account_consentSelectedOnce: 'Только сейчас',
 	account_consentSelectedAlways: 'Разрешать всегда',
 	account_consentSelectedNone: 'Не разрешать',
+	account_consentWithdraw: 'Отозвать согласие',
+	account_consentWithdrawFor: 'Отозвать согласие для {name}',
+	account_consentWithdrawConfirmService:
+		'Отозвать ваше согласие для {name}? При следующем использовании сервис снова запросит согласие, а вы можете быть выведены из него.',
+	account_consentWithdrawConfirmSamlSp:
+		'Отозвать ваше согласие для {name}? Сервис снова спросит при следующем входе.',
+	account_consentWithdrawConfirmStatement:
+		'Отозвать ваше согласие с «{name}»? Если оно обязательно, при следующем входе вас снова попросят согласиться.',
+	account_consentWithdrawn: 'Согласие отозвано.',
+	account_consentWithdrawGone: 'Это согласие больше не действует. Список обновлён.',
+	account_consentWithdrawFailed: 'Не удалось отозвать согласие. Повторите попытку.',
 	login_title: 'С возвращением',
 	login_subtitle: 'Войдите в свою учётную запись',
 	login_signInWithPasskey: 'Войти с Passkey',
@@ -229,6 +264,10 @@ const ru = createTranslation({
 	login_directoryPasswordLabel: 'Пароль',
 	login_directoryPasswordPlaceholder: 'Пароль',
 	login_createAccount: 'Нет учётной записи? Создать',
+	login_accountNotFound: 'С этим адресом не связана ни одна учётная запись',
+	login_accountNotFoundSignUp: 'Зарегистрироваться',
+	login_backToApp: 'Вернуться в приложение',
+	login_cancelFailed: 'Не удалось вернуться в приложение. Повторите попытку.',
 	login_errorEmailRequired: 'Укажите адрес электронной почты',
 	login_errorEmailInvalid: 'Введите действительный адрес электронной почты',
 	login_errorDirectoryUsernameRequired: 'Укажите имя пользователя',
@@ -241,9 +280,9 @@ const ru = createTranslation({
 	login_continueWith: 'Продолжить через {provider}',
 	login_humanVerificationLoading: 'Загрузка проверки безопасности...',
 	login_humanVerificationLoadFailed:
-		'Не удалось загрузить проверку. Обновите страницу и повторите попытку.',
+		'Не удалось загрузить проверку безопасности. Обновите страницу и повторите попытку.',
 	login_humanVerificationUnavailable:
-		'Проверка на человека сейчас недоступна. Обратитесь к администратору.',
+		'Проверка безопасности сейчас недоступна. Обратитесь к администратору.',
 	login_noMethodsAvailable:
 		'Для этой организации не включён ни один способ аутентификации. Обратитесь к администратору.',
 	login_passkeyPreparing: 'Подготовка проверки с Passkey.',
@@ -276,13 +315,13 @@ const ru = createTranslation({
 	discover_error_manualRequired:
 		'Не удалось определить организацию автоматически. Введите код или идентификатор.',
 	discover_error_invitationUnresolved: 'Не удалось обработать приглашение.',
-	discover_error_resolveFailed: 'Не удалось определить организацию',
+	discover_error_resolveFailed: 'Не удалось определить организацию.',
 	header_signUp: 'Регистрация',
 	header_login: 'Войти',
 	header_logout: 'Выйти',
 	logout_completeTitle: 'Вы вышли из системы',
-	logout_completeDescription: 'Ваш сеанс был безопасно завершён.',
-	landing_metaDescription: 'Authrim — современный провайдер OpenID Connect на Cloudflare Workers.',
+	logout_completeDescription: 'Ваш сеанс завершён.',
+	landing_metaDescription: 'Authrim — провайдер OpenID Connect на Cloudflare Workers.',
 	landing_providerBadge: 'Провайдер OpenID Connect',
 	register_title: 'Создайте учётную запись',
 	register_subtitle: 'Начните работу с Authrim',
@@ -303,12 +342,16 @@ const ru = createTranslation({
 	register_passkeyVerifying: 'Проверка результата регистрации.',
 	consent_privacyPolicy: 'Политика конфиденциальности',
 	consent_termsOfService: 'Условия использования',
+	emailCode_instructions: 'Введите 6-значный код из письма. Срок действия кода указан в письме.',
 	emailCode_errorInvalid: 'Код недействителен или истёк',
 	emailCode_verifyButton: 'Проверить',
 	emailCode_resendButton: 'Отправить код снова',
 	emailCode_resendTimer: 'Повторная отправка через {seconds} с',
 	emailCode_digitLabel: 'Цифра {position} из 6',
 	consent_items_required_title: 'Обязательные согласия',
+	consent_item_version_updated: 'Обновлено с {oldVersion} до {newVersion}',
+	consent_release_hint:
+		'Пункты с отметкой «Обязательно» всегда передаются при продолжении. Снимите отметку с необязательных пунктов, которые вы не хотите передавать.',
 	error_invalid_request: 'Отсутствует обязательный параметр или запрос имеет неверный формат',
 	error_access_denied: 'Вы отклонили запрос авторизации',
 	error_server_error: 'На сервере авторизации произошла непредвиденная ошибка',
@@ -337,9 +380,43 @@ const ru = createTranslation({
 		'Во время аутентификации произошла ошибка. Повторите попытку.',
 	login_extError_reauthNotProven_title: 'Вход не подтверждён',
 	login_extError_reauthNotProven_message:
-		'Ваш поставщик входа не подтвердил, что вы вошли снова. Войдите снова или выберите другой способ.',
+		'Ваш поставщик удостоверений не подтвердил новый вход. Попробуйте войти снова или выберите другой способ.',
 	login_extError_default_title: 'Ошибка аутентификации',
-	login_extError_default_message: 'Во время внешней аутентификации произошла ошибка.'
+	login_extError_default_message: 'Во время внешней аутентификации произошла ошибка.',
+	lite_javascriptRequired:
+		'Эта страница выполняет проверку безопасности в вашем браузере. Включите JavaScript и перезагрузите страницу.',
+	lite_passkeyUnsupported:
+		'Этот браузер не поддерживает Passkey на этой странице. Выберите другой способ входа.',
+	lite_socialStarted:
+		'Вход через внешнюю учётную запись начат с этой страницы. Чтобы войти другим способом, начните заново.',
+	lite_passkeyFailed:
+		'Вход с Passkey не завершён. Попробуйте ещё раз или выберите другой способ входа.',
+	lite_provisioningWait:
+		'Ваша учётная запись настраивается. Подождите немного и выберите «Продолжить».',
+	lite_provisioningFailed: 'Не удалось настроить учётную запись. Начните заново.',
+	lite_reauthSessionEnded:
+		'Сеанс, для которого была открыта эта страница, завершён или изменился. Войдите снова.',
+	lite_reauthAnotherWay: 'Использовать другой способ',
+	tenantDeleted_title: 'Эта страница входа больше недоступна',
+	tenantDeleted_description:
+		'Сервис, которому принадлежала эта страница, был удалён. Войти здесь больше нельзя.',
+	tenantDeleted_autoRemoved:
+		'Мы попросили это устройство удалить Passkey, сохранённые для этой страницы.',
+	tenantDeleted_chooseHint:
+		'Если на этом устройстве ещё сохранён Passkey для этой страницы, вы можете выбрать его, чтобы он был удалён.',
+	tenantDeleted_chooseButton: 'Удалить сохранённый Passkey',
+	tenantDeleted_chosenRemoved: 'Мы попросили это устройство удалить этот Passkey.',
+	tenantDeleted_manualHint:
+		'Passkey, сохранённые на ключе безопасности или в приложении, недоступном этому браузеру, нужно удалить в настройках этого ключа или приложения.',
+	federation_picker_pageTitle: 'Choose your institution',
+	federation_picker_title: 'Choose your institution',
+	federation_picker_subtitle: 'Search for the institution you belong to and sign in through it.',
+	federation_picker_searchLabel: 'Institution name',
+	federation_picker_searchPlaceholder: 'Start typing the institution name',
+	federation_picker_noResults: 'No institution matches your search.',
+	federation_picker_loadError: 'The list of institutions could not be loaded. Try again later.',
+	federation_picker_more: 'Showing the first results. Narrow the search to find others.',
+	federation_picker_back: 'Back to sign in'
 });
 
 export default ru;

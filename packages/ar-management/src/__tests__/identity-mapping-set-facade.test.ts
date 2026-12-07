@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { z } from 'zod';
 import {
   ADMIN_PERMISSIONS,
   adminAuthMiddleware,
@@ -17,7 +18,11 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
     createAuditLogFromContext: vi.fn(async () => undefined),
     // Tenant routing is not set up here: each tenant's Core database is the one the test gives it.
     resolveAuthCorePersistenceAdapterFromEnv: vi.fn(
-      async (env: { TEST_CORES?: Record<string, unknown> }, _partition: string, options) => {
+      async (
+        env: { TEST_CORES?: Record<string, unknown> },
+        _partition: string,
+        options?: { tenantId?: string }
+      ) => {
         const adapter = env.TEST_CORES?.[options?.tenantId ?? ''];
         if (!adapter) throw new Error('tenant_database_unavailable');
         return adapter;
@@ -51,6 +56,9 @@ import {
 } from './helpers/admin-authority-fixture';
 import { insertOAuthClient, insertTenant, openCoreDatabase } from './helpers/core-database';
 import { seedDestinationProfile } from './helpers/identity-mapping-seed';
+
+// Admin operations are recorded through the forwarding shim (see the helper).
+vi.mock('../admin-operation-audit', () => import('./helpers/legacy-admin-audit-shim'));
 
 /**
  * The Mapping Set facade (`/api/admin/identity-mapping/sets`) on the real Admin schema, the real
@@ -180,16 +188,16 @@ function faultyAdapter(inner: DatabaseAdapter, faults: Faults): DatabaseAdapter 
       }
       if (faults.retryAfterApply?.test(statements.map((statement) => statement.sql).join('\n'))) {
         faults.retryAfterApply = null;
-        await inner.batch(statements as never);
-        return inner.batch(statements as never);
+        await inner.batch(statements);
+        return inner.batch(statements);
       }
       if (faults.blindAfterApply?.test(statements.map((statement) => statement.sql).join('\n'))) {
         faults.blindAfterApply = null;
-        await inner.batch(statements as never);
+        await inner.batch(statements);
         faults.blind = true;
         throw new Error('answer lost');
       }
-      const results = await inner.batch(statements as never);
+      const results = await inner.batch(statements);
       statements.forEach((statement) => after(statement.sql));
       return results;
     },
@@ -408,7 +416,7 @@ async function setup(options: { bindToAuthority?: boolean } = {}) {
   });
   const create = async (overrides: Record<string, unknown> = {}, who = tenantAdmin) => {
     const response = await request(who, 'POST', SETS, body(overrides));
-    expect(response.status).toBe(201);
+    expect(response.status, JSON.stringify(response.json)).toBe(201);
     return response.json;
   };
   const count = (sql: string, ...params: Array<string | number>) =>
@@ -418,6 +426,7 @@ async function setup(options: { bindToAuthority?: boolean } = {}) {
     versions: count('SELECT COUNT(*) AS n FROM field_mapping_versions'),
     rules: count('SELECT COUNT(*) AS n FROM mapping_rules'),
     edges: count('SELECT COUNT(*) AS n FROM mapping_rule_edges'),
+    inputs: count('SELECT COUNT(*) AS n FROM mapping_transform_step_inputs'),
     snapshots: count('SELECT COUNT(*) AS n FROM compiled_mapping_snapshots'),
     activations: count('SELECT COUNT(*) AS n FROM field_mapping_activations'),
     graphs: count('SELECT COUNT(*) AS n FROM dependency_graph_snapshots'),
@@ -522,6 +531,115 @@ beforeEach(() => {
 // ---------------------------------------------------------------------------------------------
 
 describe('creating a set with its content', () => {
+  it('previews, persists and reads the console graph with an empty Subject selector and a space between names', async () => {
+    // Exercise the real console codec at runtime without adding its browser/Svelte source tree
+    // to the management Worker's TypeScript build.
+    const patterns = resolve(REPO_ROOT, 'packages/ar-admin-console/src/lib/ui/patterns');
+    const { compileMappingSet, decompileMappingSet } = (await import(
+      `${patterns}/mapping-codec.ts`
+    )) as {
+      compileMappingSet: (
+        base: { catalogVersionId: string; rules: never[] },
+        mappings: unknown[],
+        context: unknown
+      ) => unknown;
+      decompileMappingSet: (content: unknown, context: unknown) => { editable: boolean };
+    };
+    const { newStep } = (await import(`${patterns}/mapping-model.ts`)) as {
+      newStep: (transform: string, id: string) => unknown;
+    };
+    const t = await setup();
+    const createdCatalog = await t.repository.createCatalog(TENANT, {
+      catalogKey: 'console-names',
+      displayName: 'Names',
+      versionLabel: 'v1',
+      entries: ['given_name', 'family_name'].map((path) => ({
+        id: `field.canonical.${path}`,
+        namespace: 'authrim.canonical',
+        path,
+        targetType: 'canonical',
+        valueType: 'string',
+        cardinality: 'single',
+        classification: 'pii',
+      })),
+    });
+    const profile = await t.repository.createDestinationProfile(TENANT, {
+      destinationType: 'oidc',
+      profileKey: 'console-names',
+      displayName: 'Names',
+      ownerScopeType: 'tenant',
+      schema: {
+        destinationType: 'oidc',
+        claims: [
+          {
+            claimName: 'sub',
+            valueType: 'string',
+            required: true,
+            classification: 'internal',
+            surfaces: ['id_token', 'userinfo'],
+          },
+          {
+            claimName: 'name',
+            valueType: 'string',
+            classification: 'pii',
+            surfaces: ['id_token', 'userinfo'],
+            requiredScopes: ['profile'],
+          },
+        ],
+      },
+    });
+    await t.repository.reviewDestinationProfileVersion(TENANT, profile.id, profile.version.id);
+    await t.repository.activateDestinationProfileVersion(TENANT, profile.id, profile.version.id);
+    const context = {
+      protocol: 'oidc',
+      profileId: profile.id,
+      sources: ['given_name', 'family_name'].map((key) => ({
+        key,
+        type: 'string',
+        ref: { side: 'source', namespace: 'authrim.canonical', path: key },
+      })),
+      targets: ['sub', 'name'].map((key) => ({
+        key,
+        type: 'string',
+        ref: { side: 'destination', namespace: 'oidc.claim', path: key, profileId: profile.id },
+      })),
+    };
+    const content = compileMappingSet(
+      { catalogVersionId: createdCatalog.activeVersion.id, rules: [] },
+      [
+        {
+          id: 'subject',
+          target: 'sub',
+          sources: [''],
+          steps: [newStep('persistent_identifier', 'identifier')],
+        },
+        {
+          id: 'full-name',
+          target: 'name',
+          sources: ['given_name', 'family_name'],
+          steps: [newStep('concat', 'concat')],
+        },
+      ],
+      context
+    );
+    const body = t.body({ content });
+    const preview = await t.request(t.tenantAdmin, 'POST', `${SETS}?preview=true`, body);
+    expect(preview.status).toBe(200);
+    expect(preview.json).toMatchObject({ valid: true });
+    const created = await t.request(t.tenantAdmin, 'POST', SETS, body);
+    expect(created.status, JSON.stringify(created.json)).toBe(201);
+    const read = await t.request(t.tenantAdmin, 'GET', `${SETS}/${created.json.id}`);
+    expect(read.status).toBe(200);
+    expect(read.json.content).toMatchObject({
+      rules: [
+        { transforms: [{ operation: 'persistent_identifier', inputs: [] }] },
+        { transforms: [{ operation: 'concat', parameters: { delimiter: ' ' } }] },
+      ],
+    });
+    const stored = read.json.content as { rules: { edges?: unknown[] }[] };
+    expect(stored.rules[0].edges ?? []).toEqual([]);
+    expect(decompileMappingSet(stored, context)).toMatchObject({ editable: true });
+  });
   it('saves, publishes, compiles and activates in one call, with the OIDC scope', async () => {
     const t = await setup();
 
@@ -562,6 +680,7 @@ describe('creating a set with its content', () => {
       for (const destinationSurface of ['id_token', 'userinfo'] as const) {
         results.push(
           await applyOIDCIdentityMapping({
+            subjectType: 'public',
             adapter: core,
             env: { DB_ADMIN: t.adapter, ...env } as never,
             tenantId: TENANT,
@@ -657,7 +776,7 @@ describe('reading a set', () => {
     const rule = emailRule(t.profile, {
       priority: -3,
       metadata: { note: 'kept' },
-      transforms: [{ edgeIndex: 0, operation: 'trim', parameters: {} }],
+      transforms: [{ inputs: [{ edgeIndex: 0 }], operation: 'trim', parameters: {} }],
       validationRules: [
         {
           targetRef: { side: 'destination', namespace: 'oidc.claim', path: 'email' },
@@ -703,7 +822,8 @@ describe('reading a set', () => {
       ruleKey: 'email',
       priority: -3,
       metadata: { note: 'kept' },
-      transforms: [{ edgeIndex: 0, operation: 'trim' }],
+      output: { stepIndex: 0 },
+      transforms: [{ inputs: [{ edgeIndex: 0 }], operation: 'trim' }],
       validationRules: [{ validationKind: 'required', severity: 'warning' }],
       releaseRules: [{ destinationType: 'oidc', releaseAction: 'allow', purpose: 'login' }],
       conflictRules: [{ conflictStrategy: 'prefer_source', sourcePriority: ['a'] }],
@@ -718,6 +838,86 @@ describe('reading a set', () => {
     const reread = await t.request(t.tenantAdmin, 'GET', `${SETS}/${created.id}`);
     expect(reread.json.content).toEqual(readContent);
     expect(reread.json.content_version).not.toBe(read.json.content_version);
+  });
+
+  it('round-trips ordered named multi-input chains and cleans inputs after a failed save', async () => {
+    const t = await setup();
+    const summarySchema = z.object({ id: z.string(), display_name: z.string() });
+    const responseSchema = summarySchema.extend({
+      content: z.object({ rules: z.array(z.unknown()) }).passthrough(),
+    });
+    let chainSetId = '';
+    for (const destinationSurface of ['id_token', 'userinfo']) {
+      const path = `/chain-${destinationSurface}`;
+      t.app.get(path, async (c) => {
+        const result = await applyOIDCIdentityMapping({
+          subjectType: 'public',
+          adapter: sqliteAdapter(t.coreA),
+          env: c.env,
+          tenantId: TENANT,
+          clientId: 'chain-client',
+          selector: { fieldMappingSetId: chainSetId },
+          destinationSurface: destinationSurface === 'id_token' ? 'id_token' : 'userinfo',
+          grantedScopes: ['openid', 'email', 'profile'],
+          claims: { sub: 'chain-user' },
+          sourceAttributes: { email: 'ada@example.test', nickname: 'Ada' },
+        });
+        return c.json(result.claims);
+      });
+    }
+    const first = emailRule(t.profile);
+    const targetRef = first.edges[0].targetRef;
+    const rules = [
+      {
+        ...first,
+        targetRef,
+        edges: [
+          first.edges[0],
+          {
+            ...first.edges[0],
+            sourceRef: { side: 'source', namespace: 'authrim.profile', path: 'nickname' },
+          },
+        ],
+        transforms: [
+          {
+            operation: 'concat',
+            parameters: { delimiter: ':' },
+            inputs: [
+              { edgeIndex: 0, name: 'email' },
+              { edgeIndex: 1, name: 'nickname' },
+            ],
+          },
+          { operation: 'trim', inputs: [{ stepIndex: 0, name: 'joined' }] },
+        ],
+        output: { stepIndex: 1 },
+      },
+      nicknameRule(t.profile),
+    ];
+    const created = summarySchema.parse(await t.create({ content: t.content({ rules }) }));
+    chainSetId = created.id;
+    const read = await t.request(t.tenantAdmin, 'GET', `${SETS}/${created.id}`);
+    const readContent = responseSchema.parse(read.json).content;
+    expect(readContent.rules[0]).toMatchObject(rules[0]);
+    const again = await t.request(t.tenantAdmin, 'PUT', `${SETS}/${created.id}`, {
+      display_name: created.display_name,
+      content: readContent,
+    });
+    expect(again.status).toBe(200);
+    const reread = await t.request(t.tenantAdmin, 'GET', `${SETS}/${created.id}`);
+    expect(responseSchema.parse(reread.json).content).toEqual(readContent);
+    for (const destinationSurface of ['id_token', 'userinfo']) {
+      const path = `/chain-${destinationSurface}`;
+      const issued = await t.request(t.tenantAdmin, 'GET', path);
+      expect(z.object({ email: z.string() }).parse(issued.json).email).toBe('ada@example.test:Ada');
+    }
+    const before = t.rowCounts();
+    t.faults.failOn = /INSERT INTO compiled_mapping_snapshots/;
+    const failed = await t.request(t.tenantAdmin, 'PUT', `${SETS}/${created.id}`, {
+      display_name: created.display_name,
+      content: readContent,
+    });
+    expect(failed.status).toBe(500);
+    expect({ ...t.rowCounts(), idempotency: 0 }).toEqual({ ...before, idempotency: 0 });
   });
 
   it('lists the tenant’s sets and the platform’s with their state, and no other tenant’s', async () => {
@@ -816,7 +1016,7 @@ describe('the headers of an answer', () => {
           },
           ...(body === undefined ? {} : { body: JSON.stringify(body) }),
         },
-        t.envExtras as never
+        t.envExtras
       );
 
     const read = await send('GET');
@@ -916,6 +1116,7 @@ describe('replacing the content of a set', () => {
     const core = sqliteAdapter(openCoreDatabase());
     await expect(
       applyOIDCIdentityMapping({
+        subjectType: 'public',
         adapter: core,
         env: { DB_ADMIN: t.adapter, SETTINGS: { get: async () => null } } as never,
         tenantId: TENANT,
@@ -1586,7 +1787,169 @@ describe('the release safety check', () => {
 });
 
 describe('the kind of Destination Profile', () => {
-  it('refuses a set that releases into a SAML profile, and says to use the activation endpoints', async () => {
+  it('saves and reads a generating graph whose only destination is the rule target', async () => {
+    const t = await setup();
+    const targetRef = {
+      side: 'destination',
+      namespace: 'oidc.claim',
+      path: 'sub',
+      profileId: t.profile,
+    };
+    const created = await t.request(
+      t.tenantAdmin,
+      'POST',
+      SETS,
+      t.body({
+        content: t.content({
+          rules: [
+            {
+              ruleKey: 'subject',
+              ruleKind: 'transform',
+              action: 'allow',
+              targetRef,
+              output: { stepIndex: 0 },
+              transforms: [
+                {
+                  operation: 'persistent_identifier',
+                  inputs: [],
+                  parameters: { input: 'account', format: 'plain', algorithm: 'authrim_sha256' },
+                },
+              ],
+            },
+          ],
+        }),
+      })
+    );
+    expect(created.status).toBe(201);
+    const read = await t.request(t.tenantAdmin, 'GET', `${SETS}/${created.json.id}`);
+    expect(read.status).toBe(200);
+    expect(read.json).toMatchObject({
+      content: {
+        rules: [
+          {
+            output: { stepIndex: 0 },
+            targetRef,
+            transforms: [{ operation: 'persistent_identifier', inputs: [] }],
+          },
+        ],
+      },
+    });
+  });
+
+  it.each([17, 'lower', null, [], true].map((parameters) => ({ parameters })))(
+    'rejects non-object transform parameters $parameters with 400 before saving',
+    async ({ parameters }) => {
+      const t = await setup();
+      const before = t.rowCounts();
+      const refused = await t.request(
+        t.tenantAdmin,
+        'POST',
+        SETS,
+        t.body({
+          content: t.content({
+            rules: [
+              emailRule(t.profile, {
+                transforms: [{ operation: 'case', inputs: [{ edgeIndex: 0 }], parameters }],
+              }),
+            ],
+          }),
+        })
+      );
+      expect(refused.status).toBe(400);
+      expect(refused.json).toMatchObject({ error: 'invalid_request', stage_failed: 'validate' });
+      expect(refused.json.error_description).toContain('parameters must be an object');
+      expect({ ...t.rowCounts(), idempotency: 0 }).toEqual({ ...before, idempotency: 0 });
+    }
+  );
+
+  it('refuses a profile change when a reference arrives while compiling', async () => {
+    const t = await setup();
+    const created = z
+      .object({ id: z.string(), version_id: z.string(), field_mapping_key: z.string() })
+      .parse(await t.create());
+    seedDestinationProfile(t.db, { owner: TENANT, id: 'arriving-profile' });
+    t.faults.afterWrite = {
+      match: /INSERT INTO compiled_mapping_snapshots/,
+      run: () =>
+        insertOAuthClient(t.coreA, {
+          tenantId: TENANT,
+          clientId: 'arriving-client',
+          identityMapping: { fieldMappingSetId: created.id },
+        }),
+    };
+    const refused = await t.request(
+      t.tenantAdmin,
+      'PUT',
+      `${SETS}/${created.id}`,
+      t.body({
+        field_mapping_key: created.field_mapping_key,
+        content: t.content({ profileId: 'arriving-profile' }),
+        confirm_impact: 1,
+      })
+    );
+    expect(refused.status, JSON.stringify(refused.json)).toBe(409);
+    expect(refused.json).toMatchObject({ error: 'conflict', stage_failed: 'activate' });
+    expect(refused.json.references).toMatchObject({ count: 1 });
+    const read = await t.request(t.tenantAdmin, 'GET', `${SETS}/${created.id}`);
+    expect(read.json.content_version).toBe(created.version_id);
+    expect(read.json.destination_profile_id).toBe(t.profile);
+  });
+
+  it('saves a platform SAML release with the shared IdP scope', async () => {
+    const t = await setup();
+    seedDestinationProfile(t.db, {
+      owner: 'platform',
+      id: 'platform-saml',
+      destinationType: 'saml',
+      attributes: ['email'],
+    });
+    t.db
+      .prepare('UPDATE destination_profile_versions SET schema_json = ? WHERE profile_id = ?')
+      .run(
+        JSON.stringify({
+          destinationType: 'saml',
+          attributes: [{ name: 'email', classification: 'pii' }],
+        }),
+        'platform-saml'
+      );
+    const target = {
+      side: 'destination',
+      namespace: 'saml.attribute',
+      path: 'email',
+      profileId: 'platform-saml',
+    };
+    const created = z.object({ id: z.string(), version_id: z.string() }).parse(
+      await t.create(
+        {
+          owner_scope_type: 'platform',
+          content: t.content({
+            catalogVersionId: PLATFORM_CATALOG_VERSION,
+            rules: [
+              {
+                ruleKey: 'mail',
+                ruleKind: 'direct',
+                action: 'allow',
+                targetRef: target,
+                edges: [
+                  {
+                    sourceRef: { side: 'source', namespace: 'authrim.profile', path: 'email' },
+                    targetRef: target,
+                  },
+                ],
+                output: { edgeIndex: 0 },
+              },
+            ],
+          }),
+        },
+        t.platformAdmin
+      )
+    );
+    expect(t.activeVersions(created.id)).toEqual([
+      { version: created.version_id, scope: { protocol: 'saml', role: 'idp' } },
+    ]);
+  });
+
+  it('refuses OIDC targets in a SAML Destination Profile', async () => {
     const t = await setup();
     seedDestinationProfile(t.db, { owner: TENANT, id: 'profile-saml', destinationType: 'saml' });
 
@@ -1599,10 +1962,10 @@ describe('the kind of Destination Profile', () => {
 
     expect(refused.status).toBe(400);
     expect(refused.json).toMatchObject({
-      error: 'unsupported_destination',
+      error: 'invalid_request',
       stage_failed: 'validate',
     });
-    expect(refused.json.error_description).toContain('activation endpoints');
+    expect(refused.json.error_description).toContain('protocol');
     expect(t.rowCounts().sets).toBe(0);
   });
 
@@ -2689,7 +3052,7 @@ describe('the headers kept with a stored answer', () => {
           },
           body: JSON.stringify({ display_name: 'x', content: t.content() }),
         },
-        t.envExtras as never
+        t.envExtras
       );
 
     const first = await send();
@@ -3076,6 +3439,8 @@ describe('what is read is never larger than what was saved', () => {
     // A content of exactly the 4000 nodes a content may hold, most of them in metadata.
     const build = (last: number) =>
       emailRule(t.profile, {
+        targetRef: emailRule(t.profile).edges[0].targetRef,
+        output: { edgeIndex: 0 },
         metadata: { a: numbers(1000), b: numbers(1000), c: numbers(1000), d: numbers(last) },
       });
     const last =
@@ -3111,7 +3476,7 @@ describe('what is read is never larger than what was saved', () => {
       [emailRule(t.profile, { priority: 0, scope: {}, edges: undefined }), nicknameRule(t.profile)],
       [
         emailRule(t.profile, {
-          transforms: [{ edgeIndex: 0, operation: 'trim', parameters: {} }],
+          transforms: [{ inputs: [{ edgeIndex: 0 }], operation: 'trim', parameters: {} }],
           validationRules: [
             {
               targetRef: { side: 'destination', namespace: 'oidc.claim', path: 'email' },
@@ -3154,7 +3519,7 @@ describe('what is read is never larger than what was saved', () => {
       expect(again.status).toBe(200);
       expect(reread.json.content).toEqual(read.json.content);
       expect(JSON.stringify(read.json.content.rules).length).toBeLessThanOrEqual(
-        JSON.stringify(rules).length + 200
+        JSON.stringify(rules).length + 300
       );
     }
   });

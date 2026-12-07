@@ -17,6 +17,16 @@
       "outputs": ["coverage/**"],
       "cache": false
     },
+    "test:mutation": {
+      "dependsOn": ["^build"],
+      "cache": false,
+      "outputs": []
+    },
+    "test:mutation:diff": {
+      "dependsOn": ["^build"],
+      "cache": false,
+      "outputs": []
+    },
     "lint": {
       "dependsOn": ["^build"],
       "outputs": []

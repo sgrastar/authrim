@@ -76,8 +76,9 @@ const KEY = '9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08';
 const KEYRING = JSON.stringify({ current: 1, keys: { '1': 'b'.repeat(43) } });
 const STATE = 'fixture-upstream-state';
 const TENANT = 'default';
-const FLOW = 'flow-default-login-no-consent';
-const VERSION = 'flow-version-default-login-no-consent-v1';
+// This fixture provisions a new account: it explicitly starts Login UI's registration Flow.
+const FLOW = 'flow-default-registration-no-consent';
+const VERSION = 'flow-version-default-registration-no-consent-v1';
 type SqlValue = string | number | bigint | Uint8Array | null;
 interface SqliteDatabase {
   exec(sql: string): void;
@@ -215,7 +216,7 @@ async function fixture(
     tenantId: TENANT,
     slug: 'corp',
     name: 'Fixture IdP',
-    providerType: 'oidc',
+    providerType: 'oauth2',
     enabled: true,
     priority: 0,
     issuer: 'https://idp.example.com',
@@ -262,6 +263,7 @@ async function fixture(
     RP_TOKEN_ENCRYPTION_KEY: KEY,
     PII_ENCRYPTION_KEY: KEY,
     ISSUER_URL: 'https://auth.example.com',
+    AUTH_RUNTIME_PORTS: { authorizationCodes: { store: async () => undefined } },
     SETTINGS: { get: async () => null },
     ...(options.keyring === null
       ? {}

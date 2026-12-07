@@ -30,7 +30,10 @@ import { DISCOVERY_CATEGORY_META } from './discovery';
 import { PLUGIN_CATEGORY_META } from './plugin';
 import { ASSURANCE_LEVELS_CATEGORY_META } from './assurance-levels';
 import { CHECK_API_AUDIT_CATEGORY_META } from './check-api-audit';
+import { CHECK_CATEGORY_META } from './check';
 import { LOG_STORAGE_CATEGORY_META } from './log-storage';
+import { ADMIN_NOTICES_CATEGORY_META } from './admin-notices';
+import { PROFILES_CATEGORY_META } from './profiles';
 import { DCR_CATEGORY_META } from './dcr';
 import { LOGIN_UI_CATEGORY_META } from './login-ui';
 import { ACCOUNT_LIFECYCLE_CATEGORY_META } from './account-lifecycle';
@@ -42,8 +45,14 @@ import { TENANT_DISCOVERY_UI_CATEGORY_META } from './tenant-discovery-ui';
 import { SUPPORT_OPS_CATEGORY_META } from './support-ops';
 import { SELF_SERVICE_CATEGORY_META } from './self-service';
 import { SERVICE_SITE_CATEGORY_META } from './service-site';
+import { GROUPS_CATEGORY_META } from './groups';
 import { IDENTITY_MAPPING_CATEGORY_META } from './identity-mapping';
 import { BULK_APPLY_CATEGORY_META } from './bulk-apply';
+import { TENANT_BACKUP_CATEGORY_META } from './tenant-backup';
+import { TENANT_CAPABILITIES_CATEGORY_META } from './tenant-capabilities';
+import { ADMIN_INVITATIONS_CATEGORY_META } from './admin-invitations';
+import { MACHINE_ACCESS_CATEGORY_META } from './machine-access';
+import { ENVIRONMENT_BANNER_CATEGORY_META } from './environment-banner';
 import { INSTITUTION_CATEGORY_META } from './institution';
 
 /**
@@ -84,8 +93,14 @@ export const ALL_CATEGORY_META = {
   assurance: ASSURANCE_LEVELS_CATEGORY_META,
   // Check API Audit
   'check-api-audit': CHECK_API_AUDIT_CATEGORY_META,
+  // Check API (the audience of end-user access tokens)
+  check: CHECK_CATEGORY_META,
   // Log storage (D1 retention before R2)
   'log-storage': LOG_STORAGE_CATEGORY_META,
+  // Admin console notices (how long handled ones are kept)
+  'admin-notices': ADMIN_NOTICES_CATEGORY_META,
+  // What tenants may do with the platform's method and session profiles
+  profiles: PROFILES_CATEGORY_META,
   // Dynamic Client Registration (RFC 7591)
   dcr: DCR_CATEGORY_META,
   // Login UI Customization
@@ -101,10 +116,22 @@ export const ALL_CATEGORY_META = {
   'support-ops': SUPPORT_OPS_CATEGORY_META,
   'self-service': SELF_SERVICE_CATEGORY_META,
   'service-site': SERVICE_SITE_CATEGORY_META,
+  // End-user groups (dynamic membership freshness)
+  groups: GROUPS_CATEGORY_META,
   // Default Mapping Sets (platform, tenant)
   'identity-mapping': IDENTITY_MAPPING_CATEGORY_META,
   // Limits of the bulk apply (platform)
   'bulk-apply': BULK_APPLY_CATEGORY_META,
+  // How a tenant backup export takes its snapshot (platform)
+  'tenant-backup': TENANT_BACKUP_CATEGORY_META,
+  // Capabilities the platform can turn off for tenants (platform)
+  'tenant-capabilities': TENANT_CAPABILITIES_CATEGORY_META,
+  // Handing an admin invitation's enrollment code over in the API response (platform)
+  'admin-invitations': ADMIN_INVITATIONS_CATEGORY_META,
+  // Tenants an all-tenants machine scope does not include (platform)
+  'machine-access': MACHINE_ACCESS_CATEGORY_META,
+  // The environment notice band and its noindex (platform)
+  'environment-banner': ENVIRONMENT_BANNER_CATEGORY_META,
   // The institution a tenant stands for: its scopes and name (the platform sets them)
   institution: INSTITUTION_CATEGORY_META,
 } as const;
@@ -167,8 +194,20 @@ export const CATEGORY_SCOPE_CONFIG: Record<
     // The Check API reads the platform's audit settings (it audits before a check's tenant is known).
     allowedScopes: ['platform'],
   },
+  check: {
+    // The audience is the tenant's: a token is checked against its own tenant's value.
+    allowedScopes: ['platform', 'tenant'],
+  },
   'log-storage': {
     // One archiver moves the rows of every tenant in the environment.
+    allowedScopes: ['platform'],
+  },
+  'admin-notices': {
+    // One cleanup job removes the handled notices of every tenant.
+    allowedScopes: ['platform'],
+  },
+  profiles: {
+    // Each switch holds for every tenant (what they may do with the platform's profiles).
     allowedScopes: ['platform'],
   },
 
@@ -240,7 +279,8 @@ export const CATEGORY_SCOPE_CONFIG: Record<
     allowedScopes: ['tenant', 'client'],
   },
   'authentication-methods': {
-    allowedScopes: ['tenant'],
+    // The platform holds the Default methods (the keys that allow it); the rest is tenant-only.
+    allowedScopes: ['platform', 'tenant'],
   },
   'account-lifecycle': {
     allowedScopes: ['tenant'],
@@ -262,12 +302,35 @@ export const CATEGORY_SCOPE_CONFIG: Record<
   'service-site': {
     allowedScopes: ['tenant'],
   },
+  groups: {
+    allowedScopes: ['tenant'],
+  },
   // The platform's and each tenant's default Mapping Set; an app's own choice is on the app.
   'identity-mapping': {
     allowedScopes: ['platform', 'tenant'],
   },
   // The bulk apply's limits: the platform's alone.
   'bulk-apply': {
+    allowedScopes: ['platform'],
+  },
+  // The backup snapshot window: the platform's alone.
+  'tenant-backup': {
+    allowedScopes: ['platform'],
+  },
+  // The capability switches: the platform's alone.
+  'tenant-capabilities': {
+    allowedScopes: ['platform'],
+  },
+  // The admin invitation code handoff switch: the platform's alone.
+  'admin-invitations': {
+    allowedScopes: ['platform'],
+  },
+  // The tenants an all-tenants machine scope does not include: the platform's alone.
+  'machine-access': {
+    allowedScopes: ['platform'],
+  },
+  // The environment banner: the platform's alone.
+  'environment-banner': {
     allowedScopes: ['platform'],
   },
 

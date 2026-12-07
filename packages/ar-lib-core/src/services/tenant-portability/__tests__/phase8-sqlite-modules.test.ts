@@ -19,14 +19,19 @@ const selection = {
 
 describe('Phase 8 SQLite modules', () => {
   it('pins the reviewed selectable SQL inventory without duplicates', () => {
-    expect(PHASE8_SQLITE_DATASET_REGISTRATIONS).toHaveLength(195);
-    expect(PHASE8_CUMULATIVE_SQLITE_DATASET_REGISTRATIONS).toHaveLength(319);
+    expect(PHASE8_SQLITE_DATASET_REGISTRATIONS).toHaveLength(203);
+    expect(PHASE8_CUMULATIVE_SQLITE_DATASET_REGISTRATIONS).toHaveLength(328);
+    expect(
+      createHash('sha256')
+        .update(JSON.stringify(PHASE8_CUMULATIVE_SQLITE_DATASET_REGISTRATIONS))
+        .digest('hex')
+    ).toBe('43d49a6ae6ca6fea4e578cea54e2de12853e52bd02e1e91af1bd6403069a2e00');
     expect(
       new Set(PHASE8_CUMULATIVE_SQLITE_DATASET_REGISTRATIONS.map(({ dataset }) => dataset.id)).size
     ).toBe(PHASE8_CUMULATIVE_SQLITE_DATASET_REGISTRATIONS.length);
     expect(
       createHash('sha256').update(JSON.stringify(PHASE8_SQLITE_DATASET_REGISTRATIONS)).digest('hex')
-    ).toBe('f840c28358128b7afc3393b31f22a9321c6f4bc7f1d9d0c6e97761c7d7ca95ba');
+    ).toBe('25c6f623284230b1e7d083d8449706089448d6ffd3edd214ce459805d76f8936');
   });
 
   it('covers every reviewed Phase 8 SQL classification exactly once', () => {

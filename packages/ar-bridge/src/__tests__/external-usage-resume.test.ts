@@ -12,12 +12,25 @@ import { Hono } from 'hono';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Env } from '@authrim/ar-lib-core';
 
+const lite = vi.hoisted((): { mode: 'off' | 'always' | 'unknown' } => ({ mode: 'off' }));
 const mocks = vi.hoisted(() => ({
   getChallengeStore: vi.fn(),
   getSessionStore: vi.fn(),
   completeJit: vi.fn(),
   getProvider: vi.fn(),
   createSession: vi.fn(),
+}));
+
+// The sign-in's Flow (its profiles): the tenant's own, as with no Flow.
+vi.mock('../services/external-email-check', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../services/external-email-check')>()),
+  externalSessionProfile: vi.fn(async () => ({
+    allowed: true,
+    profiled: {
+      ttl: { seconds: 3600, milliseconds: 3_600_000, key: 'session.default_ttl' },
+      snapshot: { session_extension: { enabled: true, max_lifetime_ms: 2_592_000_000 } },
+    },
+  })),
 }));
 
 vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
@@ -43,6 +56,10 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
       piiDb: {},
     }),
     publishEvent: vi.fn().mockResolvedValue(undefined),
+    readLiteModeAuthoritative: vi.fn(async () => {
+      if (lite.mode === 'unknown') throw new Error('policy unavailable');
+      return lite.mode;
+    }),
   };
 });
 
@@ -67,7 +84,12 @@ async function sha256Hex(value: string): Promise<string> {
   return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
 }
 
-async function resume(options: { usage?: unknown; enableSso?: boolean; reauth?: boolean }) {
+async function resume(options: {
+  usage?: unknown;
+  enableSso?: boolean;
+  reauth?: boolean;
+  flowId?: string;
+}) {
   const digest = await sha256Hex(TOKEN);
   const challengeId = `external_idp_provisioning:${digest}`;
   const continuation = {
@@ -81,6 +103,7 @@ async function resume(options: { usage?: unknown; enableSso?: boolean; reauth?: 
       codeChallenge: 'code-challenge-a',
       redirectUri: 'https://login.example.com/callback',
       enableSso: options.enableSso ?? false,
+      ...(options.flowId ? { flowId: options.flowId } : {}),
       ...(options.reauth ? { reauthChallengeId: 'reauth_1', reauthRequestedAt: Date.now() } : {}),
       expiresAt: Date.now() + 60_000,
       createdAt: Date.now(),
@@ -124,6 +147,7 @@ async function resume(options: { usage?: unknown; enableSso?: boolean; reauth?: 
     {
       RP_TOKEN_ENCRYPTION_KEY: ENCRYPTION_KEY,
       ISSUER_URL: 'https://auth.example.com',
+      AUTH_RUNTIME_PORTS: { authorizationCodes: { store: async () => undefined } },
       SETTINGS: {
         get: vi.fn(async (key: string) => {
           if (key !== SETTINGS_KEY || options.usage === undefined) return null;
@@ -157,10 +181,11 @@ function errorOf(response: Response): string | null {
 describe("external provisioning resume: the tenant's sign-in and sign-up switches", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    lite.mode = 'off';
     mocks.completeJit.mockResolvedValue({
       linkedIdentityId: 'external-link-a',
       roles_assigned: [],
-      orgs_joined: [],
+      groups_joined: [],
     });
     mocks.getProvider.mockResolvedValue({
       id: 'provider-a',
@@ -189,8 +214,12 @@ describe("external provisioning resume: the tenant's sign-in and sign-up switche
   });
 
   it.each([
-    ['sign-in', { loginEnabled: false }, 'access_denied'],
     ['sign-up', { signupEnabled: false }, 'external_signup_disabled'],
+    [
+      'sign-in and sign-up',
+      { loginEnabled: false, signupEnabled: false },
+      'external_signup_disabled',
+    ],
   ])(
     'activates nothing and makes no code when the tenant turned %s off since',
     async (_label, fields, error) => {
@@ -207,6 +236,39 @@ describe("external provisioning resume: the tenant's sign-in and sign-up switche
       expect(mocks.createSession).not.toHaveBeenCalled();
     }
   );
+
+  it.each(['always', 'unknown'] as const)(
+    'finishes no account a sign-in begun outside a lite start left pending, when the mode is %s',
+    async (mode) => {
+      lite.mode = mode;
+      const { response, consumeChallengeRpc, storeChallengeRpc } = await resume({
+        flowId: 'flow-before-the-switch',
+      });
+      // The resume answers its failures as one error; nothing is finished.
+      expect(errorOf(response)).toBeTruthy();
+      expect(response.headers.get('location')).not.toContain('code=');
+      expect(mocks.completeJit).not.toHaveBeenCalled();
+      expect(consumeChallengeRpc).not.toHaveBeenCalled();
+      expect(storeChallengeRpc).not.toHaveBeenCalled();
+      expect(mocks.createSession).not.toHaveBeenCalled();
+    }
+  );
+
+  it('finishes the account of a sign-in begun at a lite start', async () => {
+    lite.mode = 'always';
+    const { response } = await resume({ flowId: 'lite:flow-a' });
+    expect(new URL(response.headers.get('location') ?? '').searchParams.get('code')).toBeTruthy();
+    expect(mocks.completeJit).toHaveBeenCalledOnce();
+  });
+
+  it('finishes the account with a provider for sign-up only: finishing it is its creation', async () => {
+    const { response } = await resume({
+      usage: entry({ loginEnabled: false, signupEnabled: true }),
+    });
+
+    expect(new URL(response.headers.get('location') ?? '').searchParams.get('code')).toBeTruthy();
+    expect(mocks.completeJit).toHaveBeenCalledOnce();
+  });
 
   it('answers temporarily_unavailable, activating nothing, when the switches cannot be read', async () => {
     const { response, storeChallengeRpc } = await resume({ usage: 'unreadable' });
@@ -255,6 +317,8 @@ describe("external provisioning resume: the tenant's sign-in and sign-up switche
     expect(handoff?.metadata).toMatchObject({
       aud: 'handoff',
       external_provider_usage_key: { providerId: 'provider-a', ids: ['provider-a', 'corp'] },
+      // The sign-in created the account: redeeming it takes the sign-up switch too.
+      external_provider_usage: 'signup',
     });
   });
 

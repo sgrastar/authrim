@@ -12,7 +12,7 @@ const it = createTranslation({
 	account_guestPasskey: 'Registrati con una passkey',
 	account_guestCode: 'Codice di verifica',
 	account_guestConfirm: 'Conferma registrazione',
-	account_guestPending: 'Registrazione in corso. Puoi riprovare per verificarne il completamento.',
+	account_guestPending: 'Registrazione in corso. Riprova per verificare se è terminata.',
 	account_guestRetry: 'Riprova',
 	account_guestError:
 		'Impossibile completare la registrazione. Controlla il codice di verifica o riprova.',
@@ -27,7 +27,7 @@ const it = createTranslation({
 	login_guestNoExpiry: 'Non è prevista alcuna eliminazione automatica per i nuovi account ospite.',
 
 	app_title: 'Authrim',
-	app_subtitle: 'Identità e accesso ovunque.',
+	app_subtitle: 'Il tuo account, al sicuro.',
 	button_openDialog: 'Apri finestra di dialogo',
 	dialog_title: 'Finestra di dialogo Melt UI',
 	dialog_description:
@@ -82,7 +82,7 @@ const it = createTranslation({
 	account_loadFailed: 'Impossibile caricare i dati dell’account',
 	account_refresh: 'Aggiorna',
 	account_reauth: 'Autenticati di nuovo',
-	account_reauthRequired: 'È necessaria un’autenticazione recente. Autenticati di nuovo e riprova.',
+	account_reauthRequired: 'È richiesto un accesso recente. Verifica la tua identità e riprova.',
 	account_reauthTitle: 'Nuova autenticazione',
 	account_reauthDescription:
 		'Conferma la tua identità prima di proseguire con questa operazione sensibile.',
@@ -168,13 +168,14 @@ const it = createTranslation({
 	account_actionFailed: 'Operazione non riuscita',
 	account_remainingLoginMethodRequired:
 		'Aggiungi un altro metodo di accesso prima di eliminare questo.',
-	account_activityIncomplete: 'I risultati delle attività sono incompleti. Riprova più tardi.',
+	account_activityIncomplete: 'Impossibile caricare tutte le attività. Riprova più tardi.',
 	account_activityLoadMore: 'Carica attività precedenti',
 	account_activityTitle: 'Attività',
 	account_operationNameUpdated: 'Nome modificato',
 	account_operationPasskeyCreated: 'Passkey aggiunta',
 	account_operationPasskeyUpdated: 'Passkey rinominata',
 	account_operationPasskeyDeleted: 'Passkey eliminata',
+	account_operationConsentWithdrawn: 'Consenso a un servizio revocato',
 	account_operationSessionRevoked: 'Sessione terminata',
 	account_operationGuestCreated: 'Account ospite creato',
 	account_operationGuestUpgradeFailed: 'Registrazione ospite non riuscita',
@@ -193,7 +194,6 @@ const it = createTranslation({
 	account_operationTotpBackupCodesRegenerated: 'Codici di recupero rigenerati',
 	account_operationTotpReauthenticated: 'Riautenticazione tramite app di autenticazione',
 	account_launcherTitle: 'Le mie applicazioni',
-	account_launcherDescription: 'Cerca e apri le applicazioni disponibili.',
 	account_launcherLoadFailed: 'Impossibile caricare le applicazioni.',
 	account_launcherEmpty: 'Non ci sono applicazioni disponibili.',
 	account_launcherSearch: 'Cerca applicazioni',
@@ -213,6 +213,14 @@ const it = createTranslation({
 	account_consentExpiresAt: 'Scadenza',
 	account_consentNoExpiry: 'Nessuna scadenza',
 	account_consentPolicyVersions: 'Versioni delle informative',
+	account_consentInformationRelease: 'Informazioni fornite',
+	account_consentInformationRefused: 'Rifiutato',
+	account_consentInformationDeclined: 'Non fornite',
+	account_consentInformationNone: 'Nessuna',
+	account_consentInformationTrusted: 'Tutto ciò che il servizio richiede (servizio attendibile)',
+	account_consentInformationRequiredOnly: 'Solo le voci obbligatorie (il servizio non chiede)',
+	account_consentInformationNotRecorded: 'Non ancora deciso (ti verrà chiesto al prossimo accesso)',
+	account_consentInformationSuperseded: '(modificato: ti verrà chiesto al prossimo accesso)',
 	account_consentPrivacyPolicy: 'Informativa sulla privacy',
 	account_consentTerms: 'Termini',
 	account_consentVersion: 'Consenso',
@@ -226,6 +234,17 @@ const it = createTranslation({
 	account_consentSelectedOnce: 'Solo questa volta',
 	account_consentSelectedAlways: 'Consenti sempre',
 	account_consentSelectedNone: 'Non consentire',
+	account_consentWithdraw: 'Revoca il consenso',
+	account_consentWithdrawFor: 'Revoca il consenso per {name}',
+	account_consentWithdrawConfirmService:
+		'Revocare il tuo consenso per {name}? Il servizio ti chiederà di nuovo il consenso al prossimo utilizzo e potresti essere disconnesso.',
+	account_consentWithdrawConfirmSamlSp:
+		'Revocare il tuo consenso per {name}? Il servizio te lo chiederà di nuovo al prossimo accesso.',
+	account_consentWithdrawConfirmStatement:
+		'Revocare la tua accettazione di {name}? Se è obbligatoria, ti verrà chiesto di accettarla di nuovo al prossimo accesso.',
+	account_consentWithdrawn: 'Il consenso è stato revocato.',
+	account_consentWithdrawGone: 'Questo consenso non è più attivo. L’elenco è stato aggiornato.',
+	account_consentWithdrawFailed: 'Impossibile revocare il consenso. Riprova.',
 	login_title: 'Bentornato',
 	login_subtitle: 'Accedi al tuo account',
 	login_signInWithPasskey: 'Accedi con una passkey',
@@ -244,6 +263,10 @@ const it = createTranslation({
 	login_directoryPasswordLabel: 'Password',
 	login_directoryPasswordPlaceholder: 'Password',
 	login_createAccount: 'Non hai un account? Creane uno',
+	login_accountNotFound: 'Nessun account usa questo indirizzo',
+	login_accountNotFoundSignUp: 'Registrati',
+	login_backToApp: "Torna all'app",
+	login_cancelFailed: "Impossibile tornare all'app. Riprova.",
 	login_errorEmailRequired: 'L’indirizzo email è obbligatorio',
 	login_errorEmailInvalid: 'Inserisci un indirizzo email valido',
 	login_errorDirectoryUsernameRequired: 'Il nome utente è obbligatorio',
@@ -258,7 +281,7 @@ const it = createTranslation({
 	login_humanVerificationLoadFailed:
 		'Impossibile caricare il controllo di sicurezza. Ricarica la pagina e riprova.',
 	login_humanVerificationUnavailable:
-		'La verifica umana non è al momento disponibile. Contatta il tuo amministratore.',
+		'Il controllo di sicurezza non è al momento disponibile. Contatta l’amministratore.',
 	login_noMethodsAvailable:
 		'Nessun metodo di autenticazione è attivo per questa organizzazione. Contatta l’amministratore.',
 	login_passkeyPreparing: 'Preparazione dell’autenticazione con passkey.',
@@ -304,14 +327,13 @@ const it = createTranslation({
 	discover_error_manualRequired:
 		'Impossibile identificare automaticamente la tua organizzazione. Inserisci il codice o l’identificativo.',
 	discover_error_invitationUnresolved: 'Impossibile elaborare l’invito.',
-	discover_error_resolveFailed: 'Impossibile identificare l’organizzazione',
+	discover_error_resolveFailed: 'Impossibile identificare l’organizzazione.',
 	header_signUp: 'Registrati',
 	header_login: 'Accedi',
 	header_logout: 'Esci',
 	logout_completeTitle: 'Hai effettuato la disconnessione',
-	logout_completeDescription: 'La sessione è terminata in modo sicuro.',
-	landing_metaDescription:
-		'Authrim - Un moderno provider OpenID Connect basato su Cloudflare Workers.',
+	logout_completeDescription: 'La sessione è terminata.',
+	landing_metaDescription: 'Authrim è un provider OpenID Connect basato su Cloudflare Workers.',
 	landing_providerBadge: 'Provider OpenID Connect',
 	landing_signedInAs: 'Accesso effettuato come',
 	register_title: 'Crea il tuo account',
@@ -339,7 +361,7 @@ const it = createTranslation({
 	emailCode_title: 'Controlla la tua email',
 	emailCode_subtitle: 'Abbiamo inviato un codice di verifica a',
 	emailCode_instructions:
-		"Inserisci il codice di 6 cifre ricevuto via email. L'email indica per quanto tempo è valido.",
+		'Inserisci il codice di 6 cifre ricevuto via email. Controlla nell’email quando scade.',
 	emailCode_codeLabel: 'Codice di verifica',
 	emailCode_verifyButton: 'Verifica',
 	emailCode_resendButton: 'Invia di nuovo il codice',
@@ -362,9 +384,6 @@ const it = createTranslation({
 	consent_scope_phone: 'Visualizzare il tuo numero di telefono',
 	consent_scope_address: 'Visualizzare il tuo indirizzo',
 	consent_scope_offline_access: 'Accedere al tuo account quando non usi l’applicazione',
-	consent_organizationSelect: 'Seleziona organizzazione',
-	consent_primaryOrg: 'Principale',
-	consent_currentOrganization: 'Organizzazione attuale',
 	consent_actingOnBehalfOf: 'Operi per conto di {name}',
 	consent_delegatedAccess: 'Accesso delegato',
 	consent_delegatedAccessWarning:
@@ -374,11 +393,57 @@ const it = createTranslation({
 	consent_items_required_title: 'Consensi obbligatori',
 	consent_items_optional_title: 'Consensi facoltativi',
 	consent_item_view_document: 'Visualizza documento',
+	consent_statement_agree: 'Accetto {title}',
+	consent_statement_read: 'Leggi {title}',
+	consent_statement_newTab: '(si apre in una nuova scheda)',
+	consent_statement_open: 'Apri',
+	consent_statement_openLabel: 'Apri {title}',
+	consent_statement_agreeButton: 'Accetto',
+	consent_statement_close: 'Chiudi',
+	consent_statement_scrollHint: 'Scorri fino alla fine per accettare.',
+	statement_pageVersion: 'Versione del {date}',
+	statement_pageCurrent: 'Versione attuale',
+	statement_pageOlder: 'Questa è una versione precedente.',
+	statement_pageShowCurrent: 'Vedi la versione attuale',
+	statement_pageVersions: 'Versioni pubblicate',
+	statement_pageExternal: 'Questo documento è pubblicato su un altro sito.',
+	statement_pageNotFound: 'Impossibile trovare questa dichiarazione.',
+	statement_pageUnavailable: 'Impossibile caricare la dichiarazione. Riprova più tardi.',
 	consent_item_version_updated: 'Aggiornato da {oldVersion} a {newVersion}',
 	consent_item_required_badge: 'Obbligatorio',
 	consent_item_optional_badge: 'Facoltativo',
 	consent_item_processing_purpose: 'Finalità del trattamento',
 	consent_item_withdrawal_impact: 'Conseguenze della revoca',
+	consent_release_title: 'Informazioni condivise con {clientName}',
+	consent_release_saml_nameid: 'Il tuo identificativo per questo servizio',
+	consent_release_saml_nameid_email:
+		'Il tuo indirizzo email (come identificativo per questo servizio)',
+	consent_release_hint:
+		'Le voci contrassegnate come Obbligatorio vengono sempre condivise quando continui. Deseleziona le voci facoltative che non vuoi condividere.',
+	consent_release_purpose: 'Finalità',
+	consent_release_deferred: '(generato dopo il consenso)',
+	consent_release_carried_hint:
+		'{count} elementi mantengono la risposta precedente. Qui sono mostrati solo gli elementi che richiedono una risposta ora.',
+	consent_claim_sub: 'Identificativo dell’account',
+	consent_claim_name: 'Nome completo',
+	consent_claim_given_name: 'Nome',
+	consent_claim_family_name: 'Cognome',
+	consent_claim_middle_name: 'Secondo nome',
+	consent_claim_nickname: 'Soprannome',
+	consent_claim_preferred_username: 'Nome utente',
+	consent_claim_profile: 'Pagina del profilo',
+	consent_claim_picture: 'Immagine del profilo',
+	consent_claim_website: 'Sito web',
+	consent_claim_email: 'Indirizzo email',
+	consent_claim_email_verified: 'Indirizzo email verificato',
+	consent_claim_gender: 'Genere',
+	consent_claim_birthdate: 'Data di nascita',
+	consent_claim_zoneinfo: 'Fuso orario',
+	consent_claim_locale: 'Lingua',
+	consent_claim_phone_number: 'Numero di telefono',
+	consent_claim_phone_number_verified: 'Numero di telefono verificato',
+	consent_claim_address: 'Indirizzo postale',
+	consent_claim_updated_at: 'Ultimo aggiornamento del profilo',
 	consent_delete_account_link: 'Richiedi l’eliminazione dell’account',
 	consent_block_message:
 		'Per continuare devi accettare tutti i consensi obbligatori. Se non accetti, puoi richiedere l’eliminazione dell’account.',
@@ -498,13 +563,47 @@ const it = createTranslation({
 		'Si è verificato un errore durante l’autenticazione. Riprova.',
 	login_extError_reauthNotProven_title: 'Accesso non confermato',
 	login_extError_reauthNotProven_message:
-		"Il tuo provider di accesso non ha confermato che hai effettuato di nuovo l'accesso. Accedi di nuovo o scegli un altro metodo.",
+		'Il tuo provider di identità non ha confermato un nuovo accesso. Prova ad accedere di nuovo o scegli un altro metodo.',
 	login_extError_default_title: 'Errore di autenticazione',
 	login_extError_default_message: 'Si è verificato un errore durante l’autenticazione esterna.',
 	login_signingInTo: 'Accesso a',
 	common_contactSupport: 'Contatta l’assistenza',
 	common_dismissAlert: 'Chiudi avviso',
-	emailCode_digitLabel: 'Cifra {position} di 6'
+	emailCode_digitLabel: 'Cifra {position} di 6',
+	lite_javascriptRequired:
+		'Questa pagina esegue un controllo di sicurezza nel browser. Attiva JavaScript, quindi ricarica la pagina.',
+	lite_passkeyUnsupported:
+		'Questo browser non può usare una passkey qui. Scegli un altro modo per accedere.',
+	lite_socialStarted:
+		"L'accesso con un account esterno è stato avviato da questa pagina. Per accedere in un altro modo, ricomincia.",
+	lite_passkeyFailed:
+		"L'accesso con passkey non è stato completato. Riprova o scegli un altro modo per accedere.",
+	lite_provisioningWait:
+		'Il tuo account è in fase di configurazione. Attendi un momento, poi seleziona Continua.',
+	lite_provisioningFailed: 'Non è stato possibile configurare il tuo account. Ricomincia.',
+	lite_reauthSessionEnded:
+		'La sessione per cui è stata aperta questa pagina è terminata o è cambiata. Accedi di nuovo.',
+	lite_reauthAnotherWay: 'Usa un altro metodo',
+	tenantDeleted_title: 'Questa pagina di accesso non è più disponibile',
+	tenantDeleted_description:
+		'Il servizio a cui apparteneva questa pagina è stato eliminato. Non è più possibile accedere da qui.',
+	tenantDeleted_autoRemoved:
+		'Abbiamo chiesto a questo dispositivo di rimuovere le passkey salvate per questa pagina.',
+	tenantDeleted_chooseHint:
+		'Se su questo dispositivo è ancora salvata una passkey di questa pagina, puoi sceglierla per farla rimuovere.',
+	tenantDeleted_chooseButton: 'Rimuovi una passkey salvata',
+	tenantDeleted_chosenRemoved: 'Abbiamo chiesto a questo dispositivo di rimuovere quella passkey.',
+	tenantDeleted_manualHint:
+		'Le passkey salvate su una chiave di sicurezza, o in un’app che questo browser non può raggiungere, vanno rimosse dalle impostazioni di quella chiave o app.',
+	federation_picker_pageTitle: 'Choose your institution',
+	federation_picker_title: 'Choose your institution',
+	federation_picker_subtitle: 'Search for the institution you belong to and sign in through it.',
+	federation_picker_searchLabel: 'Institution name',
+	federation_picker_searchPlaceholder: 'Start typing the institution name',
+	federation_picker_noResults: 'No institution matches your search.',
+	federation_picker_loadError: 'The list of institutions could not be loaded. Try again later.',
+	federation_picker_more: 'Showing the first results. Narrow the search to find others.',
+	federation_picker_back: 'Back to sign in'
 });
 
 export default it;

@@ -12,7 +12,6 @@ import {
   passkeyCredentialLookupSubject,
   type LookupIdentifierRow,
 } from '@authrim/ar-lib-core';
-import type { SAMLRuntimeImportedSPRelease } from '@authrim/ar-lib-core/types/saml-runtime-ports';
 import { generateSelfSignedCertificate } from '../../../ar-saml/src/common/key-utils';
 import { verifyXmlSignatureAndGetReferences } from '../../../ar-saml/src/common/signature';
 import { SAML_NAMESPACES } from '../../../ar-saml/src/common/constants';
@@ -23,13 +22,11 @@ import { createAwsSamlRuntime } from '../http-runtime';
 import { bootstrapFreshAwsRuntimeSchema } from '../import/aws-schema-bootstrap';
 import { createPostgresAuditRuntimePorts } from '../storage/postgres-audit';
 import { PostgresAccountAuthStateStore } from '../storage/postgres-account-auth-state';
-import type { PostgresQueryClient } from '../storage/postgres-transient-state';
+import { importedMailRelease, MAIL_ATTRIBUTE, SP } from './imported-mail-release-fixture';
 
 const databaseUrl = process.env.AUTHRIM_AWS_TEST_DATABASE_URL;
 const useBundledRuntime = process.env.AUTHRIM_AWS_TEST_BUNDLE === 'true';
 const postgresIt = databaseUrl ? it : it.skip;
-const SP = 'https://sp.example.test/entity';
-const MAIL_ATTRIBUTE = 'urn:oid:0.9.2342.19200300.100.1.3';
 const now = () => Date.now();
 const lookupReadKey = { generation: 1, secret: 'lookup-secret-with-at-least-thirty-two-bytes' };
 
@@ -301,113 +298,6 @@ function settingsReader(tenantIds: string[]) {
   return { get: async (key: string) => values.get(key) ?? null };
 }
 
-function importedMailRelease(tenantId: string, origin: string): SAMLRuntimeImportedSPRelease {
-  const fieldMappingSetId = `mapping-set-${tenantId}`;
-  const fieldMappingVersionId = `mapping-version-${tenantId}`;
-  const destinationProfileId = `destination-profile-${tenantId}`;
-  const destinationProfileVersionId = `destination-version-${tenantId}`;
-  const sourceSelector = {
-    fieldMappingSetId,
-    fieldMappingVersionId,
-    destinationProfileId,
-    destinationFieldPolicies: { [MAIL_ATTRIBUTE]: 'required' as const },
-  };
-  return {
-    tenantId,
-    entityId: SP,
-    sourceSelector,
-    sourceBindingRef: {
-      activationId: `activation-${tenantId}`,
-      fieldMappingSetId,
-      fieldMappingVersionId,
-      mappingSnapshotHash: `snapshot-hash-${tenantId}`,
-      destinationProfileId,
-      destinationProfileVersionId,
-    },
-    binding: {
-      id: `activation-${tenantId}`,
-      role: 'idp',
-      tenantId,
-      localEntityId: `${origin}/saml/idp/metadata`,
-      partnerEntityId: SP,
-      fieldMappingSetId,
-      fieldMappingVersionId,
-      mappingSnapshotHash: `snapshot-hash-${tenantId}`,
-      destinationProfileId,
-      destinationProfileIds: [destinationProfileId],
-      destinationFieldPolicies: sourceSelector.destinationFieldPolicies,
-      catalog: {
-        identity: {
-          id: `catalog-${tenantId}`,
-          version: '1',
-          contentHash: `catalog-hash-${tenantId}`,
-          compatibilityRange: '*',
-        },
-        entries: [
-          {
-            id: 'source.email',
-            namespace: 'authrim.profile',
-            path: 'email',
-            valueType: 'string',
-            cardinality: 'single',
-            classification: 'pii',
-            targetType: 'canonical',
-          },
-          {
-            id: 'destination.mail',
-            namespace: 'saml.attribute',
-            path: MAIL_ATTRIBUTE,
-            valueType: 'string',
-            cardinality: 'single',
-            classification: 'pii',
-            targetType: 'destination-only',
-          },
-        ],
-      },
-      edges: [
-        {
-          id: `edge-mail-${tenantId}`,
-          sourceRef: {
-            side: 'source',
-            namespace: 'authrim.profile',
-            path: 'email',
-            catalogEntryId: 'source.email',
-          },
-          targetRef: {
-            side: 'destination',
-            namespace: 'saml.attribute',
-            path: MAIL_ATTRIBUTE,
-            catalogEntryId: 'destination.mail',
-          },
-          edgeKind: 'direct',
-        },
-      ],
-      transforms: [],
-      validationRules: [],
-      fieldMappingSet: { id: fieldMappingVersionId, rules: [] },
-    },
-    destinationProfile: {
-      profileId: destinationProfileId,
-      profileVersionId: destinationProfileVersionId,
-      destinationType: 'saml',
-      fields: [
-        {
-          key: MAIL_ATTRIBUTE,
-          label: 'mail',
-          required: false,
-          nullable: false,
-          classification: 'pii',
-          surfaces: [],
-          requiredScopes: [],
-          valueType: 'string',
-          valueMultiplicity: 'single',
-          allowedValues: [],
-        },
-      ],
-    },
-  };
-}
-
 async function seedMetadata(core: Client, tenantId: string, origin: string): Promise<void> {
   const createdAt = now();
   await core.query(
@@ -418,9 +308,12 @@ async function seedMetadata(core: Client, tenantId: string, origin: string): Pro
   await core.query(
     `INSERT INTO oauth_clients
        (tenant_id, client_id, client_name, redirect_uris, grant_types, response_types,
-        application_type, allowed_channels, created_at, updated_at)
+        application_type, allowed_channels, description, is_trusted,
+        token_endpoint_auth_method, browser_public_client_mode, created_at, updated_at)
      VALUES ($1,'login-ui','Login UI','[]','["authorization_code"]','["code"]',
-             'web','["browser"]',$2,$2)`,
+             'web','["browser"]',
+             'System-managed public OAuth client used by the built-in Authrim Login UI.',
+             1,'none','cookie_fallback',$2,$2)`,
     [tenantId, createdAt]
   );
   await core.query(
@@ -533,17 +426,17 @@ postgresIt(
       piiConnected = true;
       await migrate(core, new URL('../../../../migrations/core/postgresql/', import.meta.url));
       await migrate(pii, new URL('../../../../migrations/pii/postgresql/', import.meta.url));
-      await bootstrapFreshAwsRuntimeSchema(core as unknown as PostgresQueryClient);
+      await bootstrapFreshAwsRuntimeSchema(core);
       const tenants = ['tenant-a', 'tenant-b'];
       const settings = settingsReader(tenants);
       const configuration = { get: async (_key: string) => null };
       const coreAdapter = new PostgresAdapter({
         connectionString: dbUrl(names[0]),
-        clientFactory: () => coreRuntimePool as never,
+        clientFactory: () => coreRuntimePool,
       });
       const piiAdapter = new PostgresAdapter({
         connectionString: dbUrl(names[1]),
-        clientFactory: () => piiRuntimePool as never,
+        clientFactory: () => piiRuntimePool,
       });
       const runtimeTenants = [];
       const passkeys = new Map<string, Awaited<ReturnType<typeof softwarePasskey>>>();
@@ -556,9 +449,7 @@ postgresIt(
         const account = await seedAccount(core, pii, tenantId, passkey, origin);
         const bundle = await signingBundle(tenantId);
         signingCertificates.set(tenantId, bundle.keys[0].certificate);
-        await new PostgresAccountAuthStateStore(
-          coreRuntimePool as unknown as PostgresQueryClient
-        ).initializeAccountStateRpc(
+        await new PostgresAccountAuthStateStore(coreRuntimePool).initializeAccountStateRpc(
           tenantId,
           account.userId,
           account.accountId,
@@ -580,11 +471,8 @@ postgresIt(
               coreAccountRouteGenerations: { [account.accountId]: 1 },
               lookupReadKeys: [lookupReadKey],
             },
-            stateDb: coreRuntimePool as unknown as PostgresQueryClient,
-            auditPorts: createPostgresAuditRuntimePorts(
-              coreRuntimePool as unknown as PostgresQueryClient,
-              tenants
-            ),
+            stateDb: coreRuntimePool,
+            auditPorts: createPostgresAuditRuntimePorts(coreRuntimePool, tenants),
             settings,
             configuration,
             signingBundle: bundle,

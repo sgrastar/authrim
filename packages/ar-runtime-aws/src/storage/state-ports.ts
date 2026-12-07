@@ -1,5 +1,6 @@
 /** Storage-independent contracts used by the AWS SAML runtime. */
 import type {
+  SAMLRequestContext,
   SAMLRequestData,
   AccountAuthenticationLifecycle,
   AccountAuthenticationSnapshot,
@@ -44,6 +45,11 @@ export interface ConsumeChallengeInput {
   type: string;
   /** Omit only when `id` itself is a high-entropy bearer secret. */
   challenge?: string;
+  /**
+   * Names the operation consuming it, kept on the consumed record in the same write, so the
+   * operation can recognise its own consume after a lost answer (`getConsumedChallenge`).
+   */
+  operationId?: string;
 }
 
 export interface TransientChallenge {
@@ -57,18 +63,35 @@ export interface TransientChallenge {
   email?: string;
   redirectUri?: string;
   metadata?: Record<string, unknown>;
+  /** The operation that consumed it (only on what `getConsumedChallenge` returns). */
+  consumedBy?: string;
 }
 
-export interface StoreSamlRequestInput {
+/** The identity of a stored IdP AuthnRequest: tenant, SP and request id. */
+export interface SamlRequestKeyInput {
+  tenantId: string;
+  spEntityId: string;
+  requestId: string;
+}
+
+export interface CreateSamlRequestInput {
   tenantId: string;
   spEntityId: string;
   request: SAMLRequestData;
 }
 
-export interface ConsumeSamlRequestInput {
-  tenantId: string;
-  spEntityId: string;
-  requestId: string;
+export interface UpdateSamlRequestInput extends SamlRequestKeyInput {
+  expectedRevision: number;
+  context: SAMLRequestContext;
+}
+
+export interface CompleteSamlRequestInput extends SamlRequestKeyInput {
+  expectedRevision?: number;
+  /**
+   * Complete only a request stored with this login nonce hash (`context.loginNonceHash`, a login
+   * cancel); any other is left waiting.
+   */
+  loginNonceHash?: string;
 }
 
 export interface PutTransientKeyInput {
@@ -86,6 +109,11 @@ export interface TransientStateStore {
   claimChallenge(input: StoreChallengeInput): Promise<boolean>;
   consumeChallenge(input: ConsumeChallengeInput): Promise<TransientChallenge | null>;
   getChallenge(input: { tenantId: string; id: string }): Promise<TransientChallenge | null>;
+  /**
+   * A challenge that was consumed with an operation id and has not expired, with `consumedBy`;
+   * null for any other (live, expired, absent, or consumed without one).
+   */
+  getConsumedChallenge(input: { tenantId: string; id: string }): Promise<TransientChallenge | null>;
   isChallengeClaimHeld(input: {
     tenantId: string;
     id: string;
@@ -93,8 +121,14 @@ export interface TransientStateStore {
     minRemainingMs: number;
   }): Promise<boolean>;
   deleteChallenge(input: { tenantId: string; id: string }): Promise<boolean>;
-  storeSamlRequest(input: StoreSamlRequestInput): Promise<void>;
-  consumeSamlRequest(input: ConsumeSamlRequestInput): Promise<SAMLRequestData | null>;
+  /** Store a new request at revision 1; false when its id is known in any state (never overwrites). */
+  createSamlRequest(input: CreateSamlRequestInput): Promise<boolean>;
+  /** The request while it is waiting (not completed, not expired), without using it up. */
+  readSamlRequest(input: SamlRequestKeyInput): Promise<SAMLRequestData | null>;
+  /** Replace the context of a waiting request at `expectedRevision`; null otherwise. */
+  updateSamlRequest(input: UpdateSamlRequestInput): Promise<SAMLRequestData | null>;
+  /** Mark a waiting request completed once and return it; null otherwise. */
+  completeSamlRequest(input: CompleteSamlRequestInput): Promise<SAMLRequestData | null>;
   putKey(input: PutTransientKeyInput): Promise<void>;
   getKey(input: { tenantId: string; key: string }): Promise<string | null>;
   deleteKey(input: { tenantId: string; key: string }): Promise<boolean>;
@@ -137,6 +171,19 @@ export interface RateLimitStore {
   ): Promise<{ allowed: boolean; remaining: number; resetAt: number }>;
 }
 
+export interface RecordReplayInput {
+  tenantId: string;
+  /** A namespaced token jti; stored only as a hash. */
+  key: string;
+  ttlSeconds: number;
+}
+
+/** One-time token jti records; `record` is a single conditional write in the store. */
+export interface ReplayGuardStore {
+  record(input: RecordReplayInput): Promise<'recorded' | 'replayed'>;
+  isRecorded(input: { tenantId: string; key: string }): Promise<boolean>;
+}
+
 export interface AuthorizationCodeStore {
   store(request: StoreCodeRequest): Promise<{ success: boolean; expiresAt: number }>;
 }
@@ -151,5 +198,6 @@ export interface AwsStateStores {
   accountAuthentication: AccountAuthStateStore;
   authorizationCodes: AuthorizationCodeStore;
   rateLimit: RateLimitStore;
+  replayGuard: ReplayGuardStore;
   persistentNameIDs: PersistentNameIDStore;
 }

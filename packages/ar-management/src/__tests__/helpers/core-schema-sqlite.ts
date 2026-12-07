@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { readMigrationSource } from '../../../../../test/helpers/migration-source.mjs';
 import type { DatabaseAdapter, PreparedStatement } from '@authrim/ar-lib-core';
 import { renderPortableMigrationSql } from '../../../../ar-lib-core/dist/migrations/sql-portability';
 import { DatabaseSync, type SQLInputValue, type SQLiteDatabase } from '../test-sqlite';
@@ -16,15 +16,31 @@ export function openCoreStore(tenantId = 'tenant-a'): {
   adapter: DatabaseAdapter;
 } {
   const db = new DatabaseSync(':memory:');
-  for (const file of ['001_0_5_0_core_baseline.sql']) {
-    db.exec(
-      renderPortableMigrationSql(readFileSync(new URL(file, CORE_MIGRATIONS), 'utf8'), 'sqlite')
-    );
+  for (const file of [
+    '001_0_5_0_core_baseline.sql',
+    '009_consent_policies_removed.sql',
+    '010_information_release_consent.sql',
+    '012_oauth_client_enabled.sql',
+    '011_saml_sp_release_consent.sql',
+    '015_end_user_groups.sql',
+    '016_invitation_group.sql',
+    '017_service_group_scim_membership_inputs.sql',
+    '018_remove_organizations.sql',
+    '019_dynamic_publication_unknown_groups.sql',
+    '020_relationship_userset_relation.sql',
+    '021_check_resource_registry.sql',
+    '023_client_webauthn_related_origins.sql',
+  ]) {
+    db.exec(renderPortableMigrationSql(readMigrationSource(CORE_MIGRATIONS, file), 'sqlite'));
   }
   db.prepare(
     `INSERT INTO tenants (id, tenant_code, tenant_key, name, created_at, updated_at)
      VALUES (?, ?, ?, ?, 1, 1)`
   ).run(tenantId, `code-${tenantId}`, `key-${tenantId}`, `Tenant ${tenantId}`);
+  return { db, adapter: sqliteAdapterFor(db) };
+}
+
+export function sqliteAdapterFor(db: SQLiteDatabase): DatabaseAdapter {
   const values = (params: unknown[] = []) =>
     params.map((value) => (value === undefined ? null : value) as SQLInputValue);
   const run = (statement: PreparedStatement) => ({
@@ -47,12 +63,10 @@ export function openCoreStore(tenantId = 'tenant-a'): {
         throw error;
       }
     },
-    transaction: async () => {
-      throw new Error('not used');
-    },
+    transaction: async <T>(fn: (tx: DatabaseAdapter) => Promise<T>) => fn(adapter),
     isHealthy: async () => ({ healthy: true, latencyMs: 0 }),
     getType: () => 'sqlite',
     close: async () => undefined,
   } as unknown as DatabaseAdapter;
-  return { db, adapter };
+  return adapter;
 }

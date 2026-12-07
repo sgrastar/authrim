@@ -70,6 +70,9 @@ frozen `Env`, reviewer-approved middleware state, an explicit ledger-backed
 - The DPoP proof validation (token.ts:1763-1785) runs before audience/resource
   resolution (token.ts:1851), which itself runs before the code consume; the independent
   decision table follows that order.
+- The fixture explicitly permits the original and alternative resource. A disallowed target
+  is rejected before the code RPC; a permitted target that differs from the grant is rejected
+  atomically inside that RPC. The RPC call is observable, but a fresh code remains unused.
 - A reused DPoP proof jti is rejected by the JTI store with 400, which the handler maps
   to `use_dpop_nonce` (dpop.ts:361-375), not `invalid_dpop_proof`.
 - A fresh code with a valid verifier and an exact redirect but a replay history reaches

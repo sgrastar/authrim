@@ -1,7 +1,7 @@
 <script module lang="ts">
-	import { defineMeta } from '@storybook/addon-svelte-csf';
+	import { defineMeta } from '@storybook/sveltekit';
 	import { expect, userEvent, within } from 'storybook/test';
-	import LoginUIFrame from '$lib/storybook/LoginUIFrame.svelte';
+	import LoginUIFrame from '#lib/storybook/LoginUIFrame.svelte';
 	import LanguageSwitcher from './LanguageSwitcher.svelte';
 
 	const { Story } = defineMeta({
@@ -34,6 +34,29 @@
 <Story name="Language only">
 	{#snippet template()}
 		<LoginUIFrame><LanguageSwitcher showThemeToggle={false} /></LoginUIFrame>
+	{/snippet}
+</Story>
+
+<Story
+	name="Custom backgrounds and readable ink"
+	play={async ({ canvasElement }) => {
+		const toggle = within(canvasElement).getByRole('button');
+		const language = within(canvasElement).getByRole('combobox');
+		await expect(getComputedStyle(toggle).backgroundColor).toBe('rgb(17, 17, 17)');
+		await expect(getComputedStyle(toggle).color).toBe('rgb(255, 255, 255)');
+		await expect(getComputedStyle(language).backgroundColor).toBe('rgb(238, 238, 238)');
+		await expect(getComputedStyle(language).color).toBe('rgb(0, 0, 0)');
+	}}
+>
+	{#snippet template()}
+		<LoginUIFrame
+			ui={{
+				pageTemplate: {
+					themeToggleBackgroundColor: '#111111',
+					languageSelectBackgroundColor: '#eeeeee'
+				}
+			}}><LanguageSwitcher /></LoginUIFrame
+		>
 	{/snippet}
 </Story>
 

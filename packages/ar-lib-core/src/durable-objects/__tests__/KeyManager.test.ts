@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import {
   decodeJwt,
   decodeProtectedHeader,
@@ -7,8 +7,15 @@ import {
   generateKeyPair,
   importJWK,
   jwtVerify,
+  type JWK,
 } from 'jose';
 import { KeyManager } from '../KeyManager.ts';
+import {
+  base64ToBytes,
+  buildCertificate,
+  bytesToBase64,
+  parseCertificate,
+} from '../../vc/x509-certificate';
 import type { Env } from '../../types/env';
 import type { KeyManagerTenantBackupSnapshot } from '../../services/tenant-portability/key-manager-portability';
 
@@ -193,6 +200,65 @@ describe('KeyManager Durable Object', () => {
     keyManager = new KeyManager(state as unknown as DurableObjectState, env);
   });
 
+  describe('mapping hash key lifecycle', () => {
+    it('leaves a missing key missing on reads and rotation, then enrolls once', async () => {
+      expect(await keyManager.getExistingSecretRpc('field-mapping-hash')).toBeNull();
+      await keyManager.listImportedSecretsRpc();
+      await keyManager.getStatusRpc();
+      expect(await keyManager.getExistingSecretRpc('field-mapping-hash')).toBeNull();
+      await expect(keyManager.rotateMappingHashKeyRpc('missing')).rejects.toThrow(
+        'mapping_hash_key_missing'
+      );
+      expect(await keyManager.getExistingSecretRpc('field-mapping-hash')).toBeNull();
+      const first = await keyManager.provisionMappingHashKeyRpc();
+      const installed = await keyManager.getExistingSecretRpc('field-mapping-hash');
+      expect(installed?.active.value).toHaveLength(43);
+      expect(await keyManager.provisionMappingHashKeyRpc()).toEqual(first);
+      expect(await keyManager.getExistingSecretRpc('field-mapping-hash')).toEqual(installed);
+      await expect(keyManager.getOrCreateSecretRpc('field-mapping-hash')).rejects.toThrow(
+        'Invalid secret reference'
+      );
+      await expect(keyManager.rotateSecretRpc('field-mapping-hash')).rejects.toThrow(
+        'Invalid secret reference'
+      );
+      expect(first).toEqual({ kid: installed?.active.kid });
+    });
+
+    it('rotates with an idempotent kid precondition and preserves both versions in DR', async () => {
+      const snapshot = await createPortableSnapshot();
+      snapshot.rsa.secrets['field-mapping-hash'] = {
+        secretRef: 'field-mapping-hash',
+        active: { kid: 'restored-hash-key', value: 'A'.repeat(43), createdAt: 100 },
+        updatedAt: 100,
+      };
+      await keyManager.importTenantBackupStateRpc(snapshot);
+      expect(await keyManager.getExistingSecretRpc('field-mapping-hash')).toEqual(
+        snapshot.rsa.secrets['field-mapping-hash']
+      );
+      const rotated = await keyManager.rotateMappingHashKeyRpc('restored-hash-key');
+      expect(rotated.kid).not.toBe('restored-hash-key');
+      expect(await keyManager.rotateMappingHashKeyRpc('restored-hash-key')).toEqual(rotated);
+      await expect(keyManager.rotateMappingHashKeyRpc('unrelated-tenant-key')).rejects.toThrow(
+        'mapping_hash_key_conflict'
+      );
+      const exported = await keyManager.exportTenantBackupStateRpc();
+      expect(exported.rsa.secrets['field-mapping-hash']).toMatchObject({
+        active: { kid: rotated.kid },
+        previous: snapshot.rsa.secrets['field-mapping-hash'].active,
+      });
+      expect(await keyManager.verifyTenantBackupStateRpc(exported)).toBe(true);
+    });
+
+    it('rolls back failed enrollment without retaining a generated key in memory', async () => {
+      await keyManager.getExistingSecretRpc('field-mapping-hash');
+      vi.spyOn(state.storage, 'put').mockRejectedValueOnce(new Error('synthetic storage failure'));
+      await expect(keyManager.provisionMappingHashKeyRpc()).rejects.toThrow(
+        'synthetic storage failure'
+      );
+      expect(await keyManager.getExistingSecretRpc('field-mapping-hash')).toBeNull();
+    });
+  });
+
   it('atomically restores a complete tenant backup state only into an empty KeyManager', async () => {
     const snapshot = await createPortableSnapshot();
 
@@ -247,6 +313,235 @@ describe('KeyManager Durable Object', () => {
     await expect(
       keyManager.importTenantBackupStateRpc(snapshot, { replaceBootstrapKey: true })
     ).rejects.toThrow('backup_key_manager_target_not_empty');
+  });
+
+  it('imports a salt under its own refs only, and never replaces one by mistake', async () => {
+    const ref = 'identifier-salt:import:shibboleth';
+    const created = await keyManager.importSecretRpc({ secretRef: ref, value: 'c2FsdC0x' });
+    expect(created.outcome).toBe('created');
+    // The same value again changes nothing.
+    await expect(
+      keyManager.importSecretRpc({ secretRef: ref, value: 'c2FsdC0x' })
+    ).resolves.toMatchObject({ outcome: 'unchanged', fingerprint: created.fingerprint });
+    // Another value needs the current one's fingerprint.
+    await expect(keyManager.importSecretRpc({ secretRef: ref, value: 'c2FsdC0y' })).rejects.toThrow(
+      'imported_secret_replace_mismatch'
+    );
+    await expect(
+      keyManager.importSecretRpc({
+        secretRef: ref,
+        value: 'c2FsdC0y',
+        replaceFingerprint: created.fingerprint,
+      })
+    ).resolves.toMatchObject({ outcome: 'replaced' });
+    // Nothing else can be written through it.
+    await expect(
+      keyManager.importSecretRpc({ secretRef: 'identifier-salt:default', value: 'x' })
+    ).rejects.toThrow('imported_secret_ref_not_allowed');
+    const listed = await keyManager.listImportedSecretsRpc();
+    expect(listed.map((item) => item.secretRef)).toEqual([ref]);
+    expect(JSON.stringify(listed)).not.toContain('c2FsdC0');
+    await expect(keyManager.getExistingSecretRpc(ref)).resolves.toMatchObject({
+      active: { value: 'c2FsdC0y' },
+    });
+  });
+
+  describe('imported salt fingerprints', () => {
+    const FINGERPRINT_KEY = 'identifier-salt:fingerprint-key';
+    const sha256First16 = async (bytes: Uint8Array) =>
+      Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)).slice(0, 8), (b) =>
+        b.toString(16).padStart(2, '0')
+      ).join('');
+
+    it('makes one fingerprint key for imports that begin together', async () => {
+      const results = await Promise.all(
+        ['one', 'two', 'three'].map((name) =>
+          keyManager.importSecretRpc({
+            secretRef: `identifier-salt:import:${name}`,
+            value: btoa(`salt-${name}`),
+          })
+        )
+      );
+      const listed = await keyManager.listImportedSecretsRpc();
+      expect(listed).toHaveLength(3);
+      for (const [index, name] of ['one', 'two', 'three'].entries()) {
+        const entry = listed.find((item) => item.secretRef === `identifier-salt:import:${name}`);
+        expect(entry?.fingerprint).toBe(results[index].fingerprint);
+      }
+    });
+
+    it('is an HMAC under a key of the key manager, not a bare SHA-256 of the salt', async () => {
+      const bytes = new TextEncoder().encode('weak-salt');
+      const value = btoa('weak-salt');
+      const { fingerprint } = await keyManager.importSecretRpc({
+        secretRef: 'identifier-salt:import:weak',
+        value,
+      });
+      expect(fingerprint).toMatch(/^[0-9a-f]{16}$/);
+      // Neither of the bare hashes an attacker could compute from a guessed salt.
+      expect(fingerprint).not.toBe(await sha256First16(bytes));
+      expect(fingerprint).not.toBe(await sha256First16(new TextEncoder().encode(value)));
+      // Stable: the list and a repeated import give the same.
+      const listed = await keyManager.listImportedSecretsRpc();
+      expect(listed[0].fingerprint).toBe(fingerprint);
+      await expect(
+        keyManager.importSecretRpc({ secretRef: 'identifier-salt:import:weak', value })
+      ).resolves.toMatchObject({ outcome: 'unchanged', fingerprint });
+      // Replacing by the fingerprint keeps working.
+      await expect(
+        keyManager.importSecretRpc({
+          secretRef: 'identifier-salt:import:weak',
+          value: btoa('another-salt'),
+          replaceFingerprint: fingerprint,
+        })
+      ).resolves.toMatchObject({ outcome: 'replaced' });
+    });
+
+    it('differs between key managers for the same salt', async () => {
+      const value = btoa('shared-salt');
+      const first = await keyManager.importSecretRpc({
+        secretRef: 'identifier-salt:import:s',
+        value,
+      });
+      const other = new KeyManager(
+        new MockDurableObjectState() as unknown as DurableObjectState,
+        env
+      );
+      const second = await other.importSecretRpc({ secretRef: 'identifier-salt:import:s', value });
+      expect(second.fingerprint).not.toBe(first.fingerprint);
+    });
+
+    it('makes the key with the first import only, never when listing', async () => {
+      await expect(keyManager.listImportedSecretsRpc()).resolves.toEqual([]);
+      await expect(keyManager.getExistingSecretRpc(FINGERPRINT_KEY)).resolves.toBeNull();
+      await keyManager.importSecretRpc({
+        secretRef: 'identifier-salt:import:a',
+        value: btoa('a'),
+      });
+      const key = await keyManager.getExistingSecretRpc(FINGERPRINT_KEY);
+      expect(key?.active.value).toBeTruthy();
+      await keyManager.importSecretRpc({
+        secretRef: 'identifier-salt:import:b',
+        value: btoa('b'),
+      });
+      // The same key stays.
+      await expect(keyManager.getExistingSecretRpc(FINGERPRINT_KEY)).resolves.toEqual(key);
+    });
+  });
+
+  describe('HMACs of retired identifier values', () => {
+    const create = { create: true };
+
+    it('are keyed per key manager, stable, and carry a key id', async () => {
+      const first = await keyManager.identifierValueHmacsRpc(['stored\ns\nAAAA', 'x'], create);
+      expect(first.hmacs).toHaveLength(2);
+      expect(first.hmacs[0]).toMatch(/^[0-9a-f]{64}$/);
+      expect(first.keyId).toMatch(/^[0-9a-f]{16}$/);
+      // Not a bare hash of the value, and stable.
+      const plain = Array.from(
+        new Uint8Array(
+          await crypto.subtle.digest('SHA-256', new TextEncoder().encode('stored\ns\nAAAA'))
+        ),
+        (b) => b.toString(16).padStart(2, '0')
+      ).join('');
+      expect(first.hmacs[0]).not.toBe(plain);
+      await expect(keyManager.identifierValueHmacsRpc(['stored\ns\nAAAA'])).resolves.toEqual({
+        keyId: first.keyId,
+        hmacs: [first.hmacs[0]],
+      });
+      const other = new KeyManager(
+        new MockDurableObjectState() as unknown as DurableObjectState,
+        env
+      );
+      const second = await other.identifierValueHmacsRpc(['stored\ns\nAAAA'], create);
+      expect(second.hmacs[0]).not.toBe(first.hmacs[0]);
+      expect(second.keyId).not.toBe(first.keyId);
+      // The key is a secret of the key manager (carried by a backup), never made by the private path.
+      await expect(
+        keyManager.getExistingSecretRpc('identifier-salt:value-hmac-key')
+      ).resolves.not.toBeNull();
+      await expect(
+        keyManager.getOrCreateSecretRpc('identifier-salt:value-hmac-key')
+      ).rejects.toThrow('Invalid secret');
+      await expect(keyManager.rotateSecretRpc('identifier-salt:value-hmac-key')).rejects.toThrow(
+        'Invalid secret'
+      );
+    });
+
+    it('never makes a key unless asked to: a missing key is refused', async () => {
+      await expect(keyManager.identifierValueHmacsRpc(['x'])).rejects.toThrow(
+        'identifier_value_key_missing'
+      );
+      await expect(
+        keyManager.getExistingSecretRpc('identifier-salt:value-hmac-key')
+      ).resolves.toBeNull();
+    });
+
+    it('refuses input that is not a short list of text', async () => {
+      await expect(keyManager.identifierValueHmacsRpc([1 as never], create)).rejects.toThrow(
+        'identifier_value_hmac_input_invalid'
+      );
+    });
+  });
+
+  describe('refs the private create and rotate paths refuse', () => {
+    const refused = ['identifier-salt:import:shibboleth', 'identifier-salt:fingerprint-key'];
+
+    it('refuses them in the RPC methods, so a made-up secret cannot stand in for a salt', async () => {
+      for (const ref of refused) {
+        await expect(keyManager.getOrCreateSecretRpc(ref)).rejects.toThrow('Invalid secret');
+        await expect(keyManager.rotateSecretRpc(ref)).rejects.toThrow('Invalid secret');
+      }
+      await expect(
+        keyManager.getExistingSecretRpc('identifier-salt:import:shibboleth')
+      ).resolves.toBeNull();
+      // An imported salt is not rotated away by the private path either.
+      await keyManager.importSecretRpc({
+        secretRef: 'identifier-salt:import:kept',
+        value: btoa('kept'),
+      });
+      await expect(keyManager.rotateSecretRpc('identifier-salt:import:kept')).rejects.toThrow(
+        'Invalid secret'
+      );
+      await expect(
+        keyManager.getExistingSecretRpc('identifier-salt:import:kept')
+      ).resolves.toMatchObject({
+        active: { value: btoa('kept') },
+      });
+      // The tenant's own salt is still made on first use.
+      await expect(
+        keyManager.getOrCreateSecretRpc('identifier-salt:default')
+      ).resolves.toMatchObject({
+        secretRef: 'identifier-salt:default',
+      });
+    });
+
+    it('refuses them on the internal HTTP routes', async () => {
+      const call = (path: string, method: string) =>
+        keyManager.fetch(createRequest(path, method, 'test-secret-token'));
+      for (const ref of refused) {
+        const encoded = encodeURIComponent(ref);
+        expect((await call(`/internal/secrets/${encoded}`, 'GET')).status).toBe(400);
+        expect((await call(`/internal/secrets/${encoded}/rotate`, 'POST')).status).toBe(400);
+      }
+      expect((await call('/internal/secrets/identifier-salt%3Adefault', 'GET')).status).toBe(200);
+    });
+  });
+
+  it('keeps at most 32 imported salts', async () => {
+    for (let i = 0; i < 32; i++) {
+      await keyManager.importSecretRpc({
+        secretRef: `identifier-salt:import:s${i}`,
+        value: `v${i}`,
+      });
+    }
+    await expect(
+      keyManager.importSecretRpc({ secretRef: 'identifier-salt:import:s32', value: 'v' })
+    ).rejects.toThrow('imported_secret_limit');
+    // Replacing one that is there is not a new one.
+    await expect(
+      keyManager.importSecretRpc({ secretRef: 'identifier-salt:import:s0', value: 'v0' })
+    ).resolves.toMatchObject({ outcome: 'unchanged' });
   });
 
   it('keeps an operation snapshot stable until explicit release', async () => {
@@ -1137,13 +1432,17 @@ describe('KeyManager Durable Object', () => {
         userId: 'user-a',
         offerId: 'g1:apac:1:co_offer-a',
         credentialConfigurationId: 'UniversityDegreeCredential',
-        issuer: 'did:web:issuer.example.com',
+        issuer: 'https://issuer.example.com/vci',
+        audience: 'https://issuer.example.com',
+        expiresInSeconds: 3600,
       });
       const publicKey = await importJWK(activeKey.publicJWK, 'ES256');
       const verified = await jwtVerify(result.token, publicKey, {
-        issuer: 'did:web:issuer.example.com',
-        audience: 'did:web:issuer.example.com',
+        issuer: 'https://issuer.example.com/vci',
+        audience: 'https://issuer.example.com',
       });
+      // Bearer issuance tokens are capped at five minutes whatever the caller asks for
+      expect((verified.payload.exp ?? 0) - (verified.payload.iat ?? 0)).toBe(300);
 
       expect(verified.payload).toMatchObject({
         sub: 'user-a',
@@ -1163,7 +1462,21 @@ describe('KeyManager Durable Object', () => {
           userId: 'user-a',
           offerId: 'offer-a',
           credentialConfigurationId: 'UniversityDegreeCredential',
-          issuer: 'did:web:issuer.example.com',
+          issuer: 'https://issuer.example.com/vci',
+          audience: 'https://issuer.example.com',
+        })
+      ).rejects.toThrow('invalid_vci_access_token_signing_input');
+    });
+
+    it('requires an explicit audience', async () => {
+      await expect(
+        keyManager.signVCIAccessTokenRpc({
+          tenantId: 'tenant-a',
+          userId: 'user-a',
+          offerId: 'offer-a',
+          credentialConfigurationId: 'UniversityDegreeCredential',
+          issuer: 'https://issuer.example.com/vci',
+          audience: ' ',
         })
       ).rejects.toThrow('invalid_vci_access_token_signing_input');
     });
@@ -1190,6 +1503,27 @@ describe('KeyManager Durable Object', () => {
         typ: 'dc+sd-jwt',
         kid: activeKey.kid,
       });
+    });
+
+    it('creates the VC issuer key on first use and shares it across concurrent signers', async () => {
+      expect((await keyManager.getVcIssuerJwksRpc()).keys).toEqual([]);
+      const now = Math.floor(Date.now() / 1000);
+      const payload = {
+        iss: 'https://issuer.example.com',
+        vct: 'https://issuer.example.com/credentials/admin/v1',
+        iat: now,
+        _sd_alg: 'sha-256',
+      };
+      const [first, second] = await Promise.all([
+        keyManager.signSDJWTIssuerRpc(payload),
+        keyManager.signSDJWTIssuerRpc(payload),
+      ]);
+
+      expect(first.kid).toBe(second.kid);
+      const { keys } = await keyManager.getVcIssuerJwksRpc();
+      expect(keys.map((key) => key.kid)).toEqual([first.kid]);
+      const publicKey = await importJWK(keys[0], 'ES256');
+      await expect(jwtVerify(first.token, publicKey)).resolves.toBeDefined();
     });
 
     it('rejects oversized and structurally invalid VC payloads', async () => {
@@ -1240,6 +1574,980 @@ describe('KeyManager Durable Object', () => {
           vc: { type: ['VerifiableCredential'] },
         })
       ).rejects.toThrow('invalid_status_list_signing_input');
+    });
+  });
+
+  describe('Token Status List signing RPC', () => {
+    const validPayload = () => {
+      const now = Math.floor(Date.now() / 1000);
+      return {
+        iss: 'https://issuer.example.com/t1',
+        sub: 'https://issuer.example.com/t1/vci/status-lists/list-a',
+        iat: now,
+        exp: now + 86400,
+        ttl: 300,
+        status_list: { bits: 2, lst: 'eJzTBwAAAQAB' },
+      };
+    };
+
+    it('signs the draft-14 token shape for an https issuer', async () => {
+      const activeKey = await keyManager.rotateECKeysRpc('ES256');
+      const result = await keyManager.signStatusListCredentialRpc(validPayload());
+      const publicKey = await importJWK(activeKey.publicJWK, 'ES256');
+
+      await expect(jwtVerify(result.token, publicKey)).resolves.toMatchObject({
+        payload: { ttl: 300, status_list: { bits: 2 } },
+      });
+      expect(decodeProtectedHeader(result.token)).toMatchObject({
+        typ: 'statuslist+jwt',
+        kid: activeKey.kid,
+      });
+    });
+
+    it.each([
+      [
+        'a sub on another origin',
+        (p: ReturnType<typeof validPayload>) => ({ ...p, sub: 'https://evil.example.net/x' }),
+      ],
+      [
+        'a non-https issuer',
+        (p: ReturnType<typeof validPayload>) => ({ ...p, iss: 'http://issuer.example.com' }),
+      ],
+      ['a missing ttl', ({ ttl: _ttl, ...p }: ReturnType<typeof validPayload>) => p],
+      ['a zero ttl', (p: ReturnType<typeof validPayload>) => ({ ...p, ttl: 0 })],
+      ['a ttl over a day', (p: ReturnType<typeof validPayload>) => ({ ...p, ttl: 86401 })],
+      [
+        'unsupported bits',
+        (p: ReturnType<typeof validPayload>) => ({ ...p, status_list: { bits: 3, lst: 'x' } }),
+      ],
+      [
+        'a non-string list',
+        (p: ReturnType<typeof validPayload>) => ({ ...p, status_list: { bits: 2, lst: 7 } }),
+      ],
+      [
+        'an expiry beyond 24 hours',
+        (p: ReturnType<typeof validPayload>) => ({ ...p, exp: p.exp + 3600 }),
+      ],
+      ['an extra claim', (p: ReturnType<typeof validPayload>) => ({ ...p, admin: true })],
+      ['an old iat', (p: ReturnType<typeof validPayload>) => ({ ...p, iat: p.iat - 3600 })],
+    ])('rejects %s', async (_label, mutate) => {
+      await expect(keyManager.signStatusListCredentialRpc(mutate(validPayload()))).rejects.toThrow(
+        'invalid_status_list_signing_input'
+      );
+    });
+  });
+
+  describe('VC issuer key certificate chain (x5c)', () => {
+    const HOST = 'issuer.example.com';
+    const HOUR = 60 * 60 * 1000;
+
+    interface CaKey {
+      privateKey: CryptoKey;
+      publicJwk: JWK;
+    }
+
+    async function newCaKey(): Promise<CaKey> {
+      const { publicKey, privateKey } = await generateKeyPair('ES256', { extractable: true });
+      const jwk = await exportJWK(publicKey);
+      return { privateKey, publicJwk: { kty: 'EC', crv: 'P-256', x: jwk.x, y: jwk.y } };
+    }
+
+    const signWith = (key: CaKey) => async (tbs: Uint8Array) =>
+      new Uint8Array(
+        await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, key.privateKey, tbs)
+      );
+
+    async function fingerprint(base64Der: string): Promise<string> {
+      const digest = new Uint8Array(
+        await crypto.subtle.digest('SHA-256', base64ToBytes(base64Der))
+      );
+      return Array.from(digest, (byte) => byte.toString(16).padStart(2, '0')).join('');
+    }
+
+    /**
+     * Issuing CA plus a leaf for `publicKey`. Returns the `x5c` chain (root excluded) and the
+     * root certificate. Unless `trust` is false the environment is told to trust this CA.
+     */
+    async function issueChain(
+      publicKey: JWK,
+      options: {
+        host?: string;
+        extraHost?: string;
+        leafLifetimeMs?: number;
+        caLifetimeMs?: number;
+        trust?: boolean;
+        withRoot?: boolean;
+        caPathLength?: number;
+        leafCommonName?: string;
+        eku?: boolean;
+      } = {}
+    ): Promise<string[]> {
+      const now = Date.now();
+      const root = await newCaKey();
+      const ca = await newCaKey();
+      const rootCert = await buildCertificate(
+        {
+          subject: { commonName: 'Test Root CA', organization: 'Test' },
+          issuer: { commonName: 'Test Root CA', organization: 'Test' },
+          subjectPublicKey: root.publicJwk,
+          issuerPublicKey: root.publicJwk,
+          notBefore: new Date(now - 2000 * HOUR),
+          notAfter: new Date(now + 5000 * HOUR),
+          isCA: true,
+          pathLength: 1,
+        },
+        signWith(root)
+      );
+      const caCert = await buildCertificate(
+        {
+          subject: { commonName: 'Test Issuing CA', organization: 'Test' },
+          issuer: { commonName: 'Test Root CA', organization: 'Test' },
+          subjectPublicKey: ca.publicJwk,
+          issuerPublicKey: root.publicJwk,
+          notBefore: new Date(now - HOUR),
+          notAfter: new Date(now + (options.caLifetimeMs ?? 1000 * HOUR)),
+          isCA: true,
+          pathLength: options.caPathLength ?? 0,
+        },
+        signWith(root)
+      );
+      const host = options.host ?? HOST;
+      const leafCert = await buildCertificate(
+        {
+          subject: { commonName: options.leafCommonName ?? host },
+          issuer: { commonName: 'Test Issuing CA', organization: 'Test' },
+          subjectPublicKey: publicKey,
+          issuerPublicKey: ca.publicJwk,
+          notBefore: new Date(now - 5 * 60_000),
+          notAfter: new Date(now + (options.leafLifetimeMs ?? 48 * HOUR)),
+          dnsNames: [host, ...(options.extraHost ? [options.extraHost] : [])],
+          isCA: false,
+          extraExtensions: options.eku
+            ? [
+                {
+                  oid: '2.5.29.37',
+                  critical: false,
+                  value: Uint8Array.from([
+                    0x30, 0x0a, 0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01,
+                  ]),
+                },
+              ]
+            : undefined,
+        },
+        signWith(ca)
+      );
+      const chain = [bytesToBase64(leafCert), bytesToBase64(caCert)];
+      if (options.trust !== false) env.VC_X5C_ISSUING_CA_SHA256 = await fingerprint(chain[1]);
+      return options.withRoot ? [...chain, bytesToBase64(rootCert)] : chain;
+    }
+
+    const vcPayload = (extra: Record<string, unknown> = {}) => ({
+      iss: 'https://issuer.example.com',
+      vct: 'https://authrim.com/credentials/admin/v1',
+      iat: Math.floor(Date.now() / 1000),
+      exp: Math.floor(Date.now() / 1000) + 3600,
+      _sd_alg: 'sha-256',
+      _sd: ['digest-a'],
+      ...extra,
+    });
+
+    const statusPayload = (iss = 'https://issuer.example.com') => {
+      const now = Math.floor(Date.now() / 1000);
+      return {
+        iss,
+        sub: `${iss}/vci/status-lists/list-a`,
+        iat: now,
+        exp: now + 86400,
+        ttl: 300,
+        status_list: { bits: 2, lst: 'eJzTBwAAAQAB' },
+      };
+    };
+
+    const register = (kid: string, chain: string[], issuerHost = HOST) =>
+      keyManager.setVcIssuerKeyCertificateChainRpc({ kid, chain, issuerHost });
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    describe('HAIP login request objects', () => {
+      const b64url = (bytes: Uint8Array) =>
+        btoa(String.fromCharCode(...bytes))
+          .replace(/\+/gu, '-')
+          .replace(/\//gu, '_')
+          .replace(/=+$/u, '');
+      const clientIdOf = async (chain: string[]) =>
+        `x509_hash:${b64url(new Uint8Array(await crypto.subtle.digest('SHA-256', base64ToBytes(chain[0]))))}`;
+      const loginPayload = async (chain: string[], extra: Record<string, unknown> = {}) => {
+        const now = Math.floor(Date.now() / 1000);
+        const ephemeral = await newCaKey();
+        return {
+          aud: 'https://self-issued.me/v2',
+          client_id: await clientIdOf(chain),
+          response_type: 'vp_token',
+          response_mode: 'direct_post.jwt',
+          response_uri: `https://${HOST}/vp/login/response`,
+          nonce: 'n'.repeat(24),
+          state: 's'.repeat(24),
+          iat: now,
+          exp: now + 300,
+          client_metadata: { jwks: { keys: [{ ...ephemeral.publicJwk, kid: 'req-1' }] } },
+          dcql_query: {
+            credentials: [
+              {
+                id: 'admin',
+                format: 'dc+sd-jwt',
+                meta: { vct_values: ['https://example.com/vct/admin'] },
+                claims: [{ path: ['sub'] }],
+                trusted_authorities: [{ type: 'aki', values: ['AAAA'] }],
+              },
+            ],
+          },
+          ...extra,
+        };
+      };
+
+      it('names the verifier by the leaf of the key chain and its CA, only for a key with a usable chain', async () => {
+        const key = await keyManager.rotateECKeysRpc('ES256');
+        expect(await keyManager.getHaipLoginVerifierRpc()).toBeNull();
+        const chain = await issueChain(key.publicJWK);
+        await register(key.kid, chain);
+        const verifier = await keyManager.getHaipLoginVerifierRpc();
+        expect(verifier).toMatchObject({
+          clientId: await clientIdOf(chain),
+          issuerHost: HOST,
+        });
+        expect(verifier?.issuingCaAki).toBe(
+          b64url(parseCertificate(base64ToBytes(chain[1])).subjectKeyIdentifier as Uint8Array)
+        );
+        // A CA that is no longer trusted ends it.
+        env.VC_X5C_ISSUING_CA_SHA256 = '0'.repeat(64);
+        expect(await keyManager.getHaipLoginVerifierRpc()).toBeNull();
+      });
+
+      it('signs the one login request shape with typ and the x5c chain, verifiable with the leaf key', async () => {
+        const key = await keyManager.rotateECKeysRpc('ES256');
+        const chain = await issueChain(key.publicJWK);
+        await register(key.kid, chain);
+        const payload = await loginPayload(chain);
+        const signed = await keyManager.signHaipLoginRequestRpc(payload);
+        expect(signed.kid).toBe(key.kid);
+        expect(decodeProtectedHeader(signed.token)).toEqual({
+          alg: 'ES256',
+          typ: 'oauth-authz-req+jwt',
+          x5c: chain,
+        });
+        await expect(
+          jwtVerify(signed.token, await importJWK(key.publicJWK, 'ES256'))
+        ).resolves.toBeDefined();
+      });
+
+      it('refuses a client id that is not the hash of its own leaf, another response host and no chain', async () => {
+        const key = await keyManager.rotateECKeysRpc('ES256');
+        // No chain yet.
+        const unchained = await issueChain(key.publicJWK, { trust: false });
+        await expect(
+          keyManager.signHaipLoginRequestRpc(await loginPayload(unchained))
+        ).rejects.toThrow('x5c_required');
+        const chain = await issueChain(key.publicJWK);
+        await register(key.kid, chain);
+        const other = await issueChain((await newCaKey()).publicJwk);
+        await register(key.kid, chain).catch(() => undefined);
+        for (const extra of [
+          { client_id: await clientIdOf(other) },
+          { client_id: 'x509_hash:AAAA' },
+          { response_uri: 'https://evil.example.com/vp/login/response' },
+          // The same host, another path, query or an extra claim is not a login request either.
+          { response_uri: `https://${HOST}/vp/other` },
+          { response_uri: `https://${HOST}/vp/login/response?x=1` },
+          { extra_claim: 'x' },
+          { dcql_query: { credentials: [] } },
+          {
+            dcql_query: {
+              credentials: [{ id: 'a', format: 'dc+sd-jwt', meta: { vct_values: ['a', 'b'] } }],
+            },
+          },
+        ]) {
+          await expect(
+            keyManager.signHaipLoginRequestRpc(await loginPayload(chain, extra))
+          ).rejects.toThrow(/x5c_required|invalid_haip_login_request_signing_input/u);
+        }
+      });
+
+      it('refuses payloads that are not the fixed shape', async () => {
+        const key = await keyManager.rotateECKeysRpc('ES256');
+        const chain = await issueChain(key.publicJWK);
+        await register(key.kid, chain);
+        const now = Math.floor(Date.now() / 1000);
+        for (const extra of [
+          { response_mode: 'direct_post' },
+          { response_type: 'code' },
+          { aud: 'https://other.example.com' },
+          { state: 'short' },
+          { nonce: 'short' },
+          { iat: now - 3600, exp: now - 3000 },
+          { exp: now + 3600 },
+          { client_metadata: { jwks: { keys: [] } } },
+          { client_metadata: { jwks: { keys: [{ kty: 'RSA', kid: 'x' }] } } },
+          { response_uri: 'http://' + HOST + '/vp/login/response' },
+        ]) {
+          await expect(
+            keyManager.signHaipLoginRequestRpc(await loginPayload(chain, extra))
+          ).rejects.toThrow('invalid_haip_login_request_signing_input');
+        }
+        // An expiry past the chain's life is refused as well.
+        const long = await loginPayload(chain);
+        vi.useFakeTimers({ now: Date.now() + 100 * 60 * 60 * 1000 });
+        await expect(
+          keyManager.signHaipLoginRequestRpc({
+            ...long,
+            iat: Math.floor(Date.now() / 1000),
+            exp: Math.floor(Date.now() / 1000) + 300,
+          })
+        ).rejects.toThrow();
+      });
+    });
+
+    it('adds x5c to SD-JWT VCs and status list tokens once a chain is stored', async () => {
+      const key = await keyManager.rotateECKeysRpc('ES256');
+      const chain = await issueChain(key.publicJWK);
+      const stored = await register(key.kid, chain);
+      expect(stored.kid).toBe(key.kid);
+      expect(stored.leafNotAfter).toBeGreaterThan(Date.now());
+      expect(stored.chainNotAfter).toBeLessThanOrEqual(stored.leafNotAfter);
+
+      const publicKey = await importJWK(key.publicJWK, 'ES256');
+      const credential = await keyManager.signSDJWTIssuerRpc(vcPayload());
+      await expect(jwtVerify(credential.token, publicKey)).resolves.toBeDefined();
+      expect(decodeProtectedHeader(credential.token)).toEqual({
+        alg: 'ES256',
+        typ: 'dc+sd-jwt',
+        kid: key.kid,
+        x5c: chain,
+      });
+
+      const list = await keyManager.signStatusListCredentialRpc(statusPayload());
+      await expect(jwtVerify(list.token, publicKey)).resolves.toBeDefined();
+      expect(decodeProtectedHeader(list.token)).toEqual({
+        alg: 'ES256',
+        typ: 'statuslist+jwt',
+        kid: key.kid,
+        x5c: chain,
+      });
+    });
+
+    it('leaves the header unchanged for a key without a chain', async () => {
+      const key = await keyManager.rotateECKeysRpc('ES256');
+      const credential = await keyManager.signSDJWTIssuerRpc(vcPayload());
+      expect(decodeProtectedHeader(credential.token)).toEqual({
+        alg: 'ES256',
+        typ: 'dc+sd-jwt',
+        kid: key.kid,
+      });
+    });
+
+    it('keeps the chain across a restart of the Durable Object', async () => {
+      const key = await keyManager.rotateECKeysRpc('ES256');
+      const chain = await issueChain(key.publicJWK);
+      await register(key.kid, chain);
+
+      const restarted = new KeyManager(state as unknown as DurableObjectState, env);
+      const credential = await restarted.signSDJWTIssuerRpc(vcPayload());
+      expect(decodeProtectedHeader(credential.token).x5c).toEqual(chain);
+    });
+
+    it('does not carry the chain over to a rotated key', async () => {
+      const first = await keyManager.rotateECKeysRpc('ES256');
+      await register(first.kid, await issueChain(first.publicJWK));
+      const second = await keyManager.rotateECKeysRpc('ES256');
+      const credential = await keyManager.signSDJWTIssuerRpc(vcPayload());
+      expect(decodeProtectedHeader(credential.token)).toEqual({
+        alg: 'ES256',
+        typ: 'dc+sd-jwt',
+        kid: second.kid,
+      });
+    });
+
+    it('stops sending x5c once the leaf has expired', async () => {
+      vi.useFakeTimers({ now: Date.UTC(2026, 10, 22) });
+      const key = await keyManager.rotateECKeysRpc('ES256');
+      await register(key.kid, await issueChain(key.publicJWK, { leafLifetimeMs: 2 * HOUR }));
+      expect(
+        decodeProtectedHeader((await keyManager.signSDJWTIssuerRpc(vcPayload())).token).x5c
+      ).toBeDefined();
+
+      vi.setSystemTime(Date.UTC(2026, 10, 22) + 3 * HOUR);
+      const late = await keyManager.signSDJWTIssuerRpc(vcPayload());
+      expect(decodeProtectedHeader(late.token).x5c).toBeUndefined();
+    });
+
+    it('stops sending x5c when the issuing CA expires before the leaf', async () => {
+      vi.useFakeTimers({ now: Date.UTC(2026, 10, 22) });
+      const key = await keyManager.rotateECKeysRpc('ES256');
+      const stored = await register(
+        key.kid,
+        await issueChain(key.publicJWK, { leafLifetimeMs: 100 * HOUR, caLifetimeMs: 2 * HOUR })
+      );
+      expect(stored.chainNotAfter).toBeLessThan(stored.leafNotAfter);
+
+      vi.setSystemTime(Date.UTC(2026, 10, 22) + 3 * HOUR); // CA expired, leaf still valid
+      const late = await keyManager.signSDJWTIssuerRpc(vcPayload());
+      expect(decodeProtectedHeader(late.token).x5c).toBeUndefined();
+      const list = await keyManager.signStatusListCredentialRpc(statusPayload());
+      expect(decodeProtectedHeader(list.token).x5c).toBeUndefined();
+    });
+
+    it('sends x5c only when the chain outlives the credential', async () => {
+      const key = await keyManager.rotateECKeysRpc('ES256');
+      const chain = await issueChain(key.publicJWK, { leafLifetimeMs: 48 * HOUR });
+      await register(key.kid, chain);
+      const nowSeconds = Math.floor(Date.now() / 1000);
+
+      const within = await keyManager.signSDJWTIssuerRpc(vcPayload({ exp: nowSeconds + 3600 }));
+      expect(decodeProtectedHeader(within.token).x5c).toEqual(chain);
+      const beyond = await keyManager.signSDJWTIssuerRpc(
+        vcPayload({ exp: nowSeconds + 30 * 86400 })
+      );
+      expect(decodeProtectedHeader(beyond.token).x5c).toBeUndefined();
+    });
+
+    it('sends x5c only for the issuer host the chain was validated for', async () => {
+      const key = await keyManager.rotateECKeysRpc('ES256');
+      const chain = await issueChain(key.publicJWK);
+      await register(key.kid, chain);
+
+      for (const iss of ['https://other.example.com', 'http://issuer.example.com', 'not a url']) {
+        const token = (await keyManager.signSDJWTIssuerRpc(vcPayload({ iss }))).token;
+        expect(decodeProtectedHeader(token).x5c).toBeUndefined();
+      }
+      const list = await keyManager.signStatusListCredentialRpc(
+        statusPayload('https://other.example.com')
+      );
+      expect(decodeProtectedHeader(list.token).x5c).toBeUndefined();
+
+      const tenantPath = await keyManager.signSDJWTIssuerRpc(
+        vcPayload({ iss: 'https://ISSUER.example.com/t1' })
+      );
+      expect(decodeProtectedHeader(tenantPath.token).x5c).toEqual(chain);
+      const didWeb = await keyManager.signSDJWTIssuerRpc(
+        vcPayload({ iss: 'did:web:issuer.example.com' })
+      );
+      expect(decodeProtectedHeader(didWeb.token).x5c).toEqual(chain);
+    });
+
+    it('refuses a chain whose leaf certifies another key', async () => {
+      const key = await keyManager.rotateECKeysRpc('ES256');
+      const other = await newCaKey();
+      await expect(register(key.kid, await issueChain(other.publicJwk))).rejects.toThrow(
+        'leaf_key_mismatch'
+      );
+    });
+
+    it('refuses another host, a second name, a wrong-name issuer and malformed chains', async () => {
+      const key = await keyManager.rotateECKeysRpc('ES256');
+      await expect(
+        register(key.kid, await issueChain(key.publicJWK, { host: 'other.example.com' }))
+      ).rejects.toThrow('leaf_host_mismatch');
+      await expect(
+        register(key.kid, await issueChain(key.publicJWK, { extraHost: 'www.example.com' }))
+      ).rejects.toThrow('leaf_host_mismatch');
+      await expect(register(key.kid, ['not base64!', 'AAAA'])).rejects.toThrow();
+      await expect(register(key.kid, [])).rejects.toThrow('invalid_certificate_chain');
+      // Nothing was stored by the failed attempts.
+      const credential = await keyManager.signSDJWTIssuerRpc(vcPayload());
+      expect(decodeProtectedHeader(credential.token).x5c).toBeUndefined();
+    });
+
+    it('accepts exactly leaf plus issuing CA: a chain that includes the root is refused', async () => {
+      const key = await keyManager.rotateECKeysRpc('ES256');
+      await expect(
+        register(key.kid, await issueChain(key.publicJWK, { withRoot: true }))
+      ).rejects.toThrow('invalid_certificate_chain');
+    });
+
+    it('refuses a chain that does not end in the configured issuing CA', async () => {
+      const key = await keyManager.rotateECKeysRpc('ES256');
+      const chain = await issueChain(key.publicJWK);
+      // The environment trusts another CA than the one that issued this chain.
+      env.VC_X5C_ISSUING_CA_SHA256 = 'a'.repeat(64);
+      await expect(register(key.kid, chain)).rejects.toThrow('untrusted_issuing_ca');
+      // A structurally valid chain from a different PKI is equally refused.
+      const other = await issueChain(key.publicJWK, { trust: false });
+      await expect(register(key.kid, other)).rejects.toThrow('untrusted_issuing_ca');
+    });
+
+    it('refuses every chain until an issuing CA is configured', async () => {
+      const key = await keyManager.rotateECKeysRpc('ES256');
+      const chain = await issueChain(key.publicJWK, { trust: false });
+      delete env.VC_X5C_ISSUING_CA_SHA256;
+      await expect(register(key.kid, chain)).rejects.toThrow('vc_x5c_trust_anchor_not_configured');
+      env.VC_X5C_ISSUING_CA_SHA256 = 'not-a-fingerprint, ';
+      await expect(register(key.kid, chain)).rejects.toThrow('vc_x5c_trust_anchor_not_configured');
+    });
+
+    it('refuses an unknown key id, a bad key id and a revoked key', async () => {
+      const key = await keyManager.rotateECKeysRpc('ES256');
+      const chain = await issueChain(key.publicJWK);
+      await expect(register('no-such-key', chain)).rejects.toThrow('vc_issuer_key_not_found');
+      await expect(register('  ', chain)).rejects.toThrow('invalid_kid');
+
+      // An emergency rotation revokes the key; a chain can no longer be attached to it.
+      await keyManager.revokeVcIssuerKeyRpc(key.kid, 'key compromise suspected, rotated');
+      await expect(register(key.kid, chain)).rejects.toThrow('vc_issuer_key_not_found');
+    });
+
+    it('does not send x5c for a credential without an exp', async () => {
+      const key = await keyManager.rotateECKeysRpc('ES256');
+      await register(key.kid, await issueChain(key.publicJWK));
+      const without = await keyManager.signSDJWTIssuerRpc(vcPayload({ exp: undefined }));
+      expect(decodeProtectedHeader(without.token).x5c).toBeUndefined();
+      // An exp that is not a finite number is either refused by the JWT library or, if it is
+      // signed, never earns a certificate chain.
+      for (const exp of ['soon', Number.NaN, Number.POSITIVE_INFINITY]) {
+        const signed = await keyManager.signSDJWTIssuerRpc(vcPayload({ exp })).catch(() => null);
+        if (signed) expect(decodeProtectedHeader(signed.token).x5c).toBeUndefined();
+      }
+    });
+
+    it('requires x5c when the caller asks, for both VC and status list signing', async () => {
+      const key = await keyManager.rotateECKeysRpc('ES256');
+      // No chain yet: the default signing falls back, the required signing refuses.
+      await expect(keyManager.signSDJWTIssuerRpc(vcPayload())).resolves.toBeDefined();
+      await expect(
+        keyManager.signSDJWTIssuerRpc(vcPayload(), { requireX5c: true })
+      ).rejects.toThrow('x5c_required');
+      await expect(
+        keyManager.signStatusListCredentialRpc(statusPayload(), { requireX5c: true })
+      ).rejects.toThrow('x5c_required');
+
+      const chain = await issueChain(key.publicJWK);
+      await register(key.kid, chain);
+      const vc = await keyManager.signSDJWTIssuerRpc(vcPayload(), { requireX5c: true });
+      expect(decodeProtectedHeader(vc.token).x5c).toEqual(chain);
+      const list = await keyManager.signStatusListCredentialRpc(statusPayload(), {
+        requireX5c: true,
+      });
+      expect(decodeProtectedHeader(list.token).x5c).toEqual(chain);
+
+      // The chain stops fitting: another host, or a credential that outlives the chain.
+      await expect(
+        keyManager.signSDJWTIssuerRpc(vcPayload({ iss: 'https://other.example.com' }), {
+          requireX5c: true,
+        })
+      ).rejects.toThrow('x5c_required');
+      const beyond = Math.floor(Date.now() / 1000) + 365 * 86400;
+      await expect(
+        keyManager.signSDJWTIssuerRpc(vcPayload({ exp: beyond }), { requireX5c: true })
+      ).rejects.toThrow('x5c_required');
+    });
+
+    it('refuses malformed signing options', async () => {
+      await keyManager.rotateECKeysRpc('ES256');
+      for (const options of [
+        { requireX5c: 'yes' },
+        { other: true },
+        null,
+        'x',
+        [],
+        new Map([['requireX5c', true]]),
+      ]) {
+        await expect(keyManager.signSDJWTIssuerRpc(vcPayload(), options as never)).rejects.toThrow(
+          'invalid_vc_signing_options'
+        );
+      }
+    });
+
+    it('stops sending x5c when the issuing CA leaves the allowlist', async () => {
+      const key = await keyManager.rotateECKeysRpc('ES256');
+      const chain = await issueChain(key.publicJWK);
+      await register(key.kid, chain);
+      expect(
+        decodeProtectedHeader((await keyManager.signSDJWTIssuerRpc(vcPayload())).token).x5c
+      ).toEqual(chain);
+
+      env.VC_X5C_ISSUING_CA_SHA256 = 'b'.repeat(64);
+      const after = await keyManager.signSDJWTIssuerRpc(vcPayload());
+      expect(decodeProtectedHeader(after.token).x5c).toBeUndefined();
+      await expect(
+        keyManager.signSDJWTIssuerRpc(vcPayload(), { requireX5c: true })
+      ).rejects.toThrow('x5c_required');
+    });
+
+    it('refuses chains outside the Authrim profile', async () => {
+      const key = await keyManager.rotateECKeysRpc('ES256');
+      await expect(
+        register(key.kid, await issueChain(key.publicJWK, { leafCommonName: 'other.example.com' }))
+      ).rejects.toThrow('leaf_subject_mismatch');
+      await expect(
+        register(key.kid, await issueChain(key.publicJWK, { caPathLength: 1 }))
+      ).rejects.toThrow('issuing_ca_path_length');
+      await expect(
+        register(key.kid, await issueChain(key.publicJWK, { eku: true }))
+      ).rejects.toThrow('extended_key_usage_not_allowed');
+    });
+
+    it('sends x5c on the Token Status List only, not on the legacy Bitstring Status List', async () => {
+      const key = await keyManager.rotateECKeysRpc('ES256');
+      const chain = await issueChain(key.publicJWK);
+      await register(key.kid, chain);
+      const now = Math.floor(Date.now() / 1000);
+      const legacy = {
+        iss: 'did:web:issuer.example.com',
+        sub: 'https://issuer.example.com/vci/status/list-a',
+        iat: now,
+        exp: now + 3600,
+        vc: {
+          type: ['VerifiableCredential', 'BitstringStatusListCredential'],
+          credentialSubject: {
+            type: 'BitstringStatusList',
+            statusPurpose: 'revocation',
+            encodedList: 'encoded-list',
+          },
+        },
+      };
+      const token = await keyManager.signStatusListCredentialRpc(legacy);
+      expect(decodeProtectedHeader(token.token).x5c).toBeUndefined();
+      await expect(
+        keyManager.signStatusListCredentialRpc(legacy, { requireX5c: true })
+      ).rejects.toThrow('x5c_required');
+      // The Token Status List of the same key still carries it.
+      const list = await keyManager.signStatusListCredentialRpc(statusPayload());
+      expect(decodeProtectedHeader(list.token).x5c).toEqual(chain);
+    });
+
+    it('refuses signing options that are not a plain record', async () => {
+      await keyManager.rotateECKeysRpc('ES256');
+      class Custom {
+        requireX5c = true;
+      }
+      for (const options of [new Custom(), Object.create({ requireX5c: true }) as object]) {
+        await expect(keyManager.signSDJWTIssuerRpc(vcPayload(), options as never)).rejects.toThrow(
+          'invalid_vc_signing_options'
+        );
+      }
+      // A record without a prototype is plain.
+      const bare = Object.assign(Object.create(null) as object, { requireX5c: false });
+      await expect(keyManager.signSDJWTIssuerRpc(vcPayload(), bare)).resolves.toBeDefined();
+    });
+
+    it('tells the certificate issuer which key needs a chain, and what the key already has', async () => {
+      // The key is created on first use; it has no chain yet.
+      const first = await keyManager.getVcSigningCertificateStateRpc();
+      expect(first).toMatchObject({
+        issuerHost: null,
+        caSha256: null,
+        chainNotAfter: null,
+      });
+      expect(first.publicJWK).not.toHaveProperty('d');
+      expect(Object.keys(first.publicJWK).sort()).toEqual(['crv', 'kty', 'x', 'y']);
+
+      const chain = await issueChain(first.publicJWK);
+      const stored = await register(first.kid, chain);
+      const after = await keyManager.getVcSigningCertificateStateRpc();
+      expect(after).toMatchObject({ kid: first.kid, issuerHost: HOST });
+      expect(after.chainNotAfter).toBe(stored.chainNotAfter);
+      expect(after.caSha256).toMatch(/^[0-9a-f]{64}$/u);
+
+      // After a rotation the new key is the one that needs a chain.
+      const second = await keyManager.rotateECKeysRpc('ES256');
+      const rotated = await keyManager.getVcSigningCertificateStateRpc();
+      expect(rotated.kid).toBe(second.kid);
+      expect(rotated.chainNotAfter).toBeNull();
+    });
+
+    it('never makes a revoked key active again, so its chain does not come back', async () => {
+      const first = await keyManager.rotateECKeysRpc('ES256');
+      const chain = await issueChain(first.publicJWK);
+      await register(first.kid, chain);
+      const second = await keyManager.rotateECKeysRpc('ES256'); // the first key is now in overlap
+      await keyManager.revokeVcIssuerKeyRpc(first.kid, 'key compromise suspected, revoked');
+
+      await expect(keyManager.setActiveECKey(first.kid)).rejects.toThrow('EC key not found');
+      const active = await keyManager.getActiveECKeyRpc('ES256');
+      expect(active?.kid).toBe(second.kid);
+      const token = await keyManager.signSDJWTIssuerRpc(vcPayload());
+      expect(decodeProtectedHeader(token.token)).toMatchObject({ kid: second.kid });
+      expect(decodeProtectedHeader(token.token).x5c).toBeUndefined();
+    });
+
+    it('does not sign with a chain whose storage failed, even in the same instance', async () => {
+      const key = await keyManager.rotateECKeysRpc('ES256');
+      const chain = await issueChain(key.publicJWK);
+      vi.spyOn(state.storage, 'put').mockRejectedValueOnce(new Error('synthetic storage failure'));
+      await expect(register(key.kid, chain)).rejects.toThrow('synthetic storage failure');
+
+      const credential = await keyManager.signSDJWTIssuerRpc(vcPayload());
+      expect(decodeProtectedHeader(credential.token).x5c).toBeUndefined();
+      // The same chain registers once storage works again.
+      await expect(register(key.kid, chain)).resolves.toMatchObject({ kid: key.kid });
+    });
+
+    it('lets a chained key be exported and restored, without the chain', async () => {
+      const key = await keyManager.rotateECKeysRpc('ES256');
+      const chain = await issueChain(key.publicJWK);
+      await register(key.kid, chain);
+      await keyManager.getExistingSecretRpc('field-mapping-hash');
+
+      const exported = await keyManager.exportTenantBackupStateRpc();
+      expect(JSON.stringify(exported)).not.toContain('certificateChain');
+      expect(await keyManager.verifyTenantBackupStateRpc(exported)).toBe(true);
+
+      const restoredState = new MockDurableObjectState();
+      const restored = new KeyManager(restoredState as unknown as DurableObjectState, env);
+      await restored.importTenantBackupStateRpc(exported);
+      const credential = await restored.signSDJWTIssuerRpc(vcPayload());
+      expect(decodeProtectedHeader(credential.token)).toMatchObject({ kid: key.kid });
+      expect(decodeProtectedHeader(credential.token).x5c).toBeUndefined();
+    });
+  });
+
+  describe('VC issuer public key retention', () => {
+    const DAY = 24 * 60 * 60 * 1000;
+    const start = Date.UTC(2026, 9, 4);
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it('keeps the public key of a normally retired key after the overlap is cleaned up', async () => {
+      vi.useFakeTimers({ now: start });
+      const first = await keyManager.rotateECKeysRpc('ES256');
+      vi.setSystemTime(start + DAY / 2);
+      const second = await keyManager.rotateECKeysRpc('ES256');
+
+      let jwks = await keyManager.getVcIssuerJwksRpc();
+      expect(jwks.keys.map((k) => k.kid).sort()).toEqual([first.kid, second.kid].sort());
+
+      vi.setSystemTime(start + 3 * DAY);
+      const third = await keyManager.rotateECKeysRpc('ES256');
+      const status = await keyManager.getECStatusRpc();
+      expect(status.keys.map((k) => k.kid)).not.toContain(first.kid);
+
+      jwks = await keyManager.getVcIssuerJwksRpc();
+      expect(jwks.keys.map((k) => k.kid)).toEqual(
+        expect.arrayContaining([first.kid, second.kid, third.kid])
+      );
+      for (const k of jwks.keys) {
+        expect(k).not.toHaveProperty('d');
+        expect(k).toMatchObject({ kty: 'EC', crv: 'P-256', alg: 'ES256', use: 'sig' });
+      }
+      const retired = jwks.keys.find((k) => k.kid === first.kid)!;
+      await expect(importJWK(retired, 'ES256')).resolves.toBeDefined();
+      // Retained keys are never offered for signing.
+      await expect(keyManager.getActiveECKeyRpc('ES256')).resolves.toMatchObject({
+        kid: third.kid,
+      });
+    });
+
+    it('revokes a retained public key by kid so its credentials stop verifying', async () => {
+      vi.useFakeTimers({ now: start });
+      const first = await keyManager.rotateECKeysRpc('ES256');
+      vi.setSystemTime(start + 1000);
+      await keyManager.rotateECKeysRpc('ES256');
+      vi.setSystemTime(start + 2 * DAY);
+      await keyManager.rotateECKeysRpc('ES256');
+      expect((await keyManager.getVcIssuerJwksRpc()).keys.map((k) => k.kid)).toContain(first.kid);
+
+      await expect(
+        keyManager.revokeVcIssuerKeyRpc(first.kid, 'leaked after rotation')
+      ).resolves.toEqual({ revoked: true });
+      expect((await keyManager.getVcIssuerJwksRpc()).keys.map((k) => k.kid)).not.toContain(
+        first.kid
+      );
+      const exported = await keyManager.exportTenantBackupStateRpc();
+      expect(exported.vcEc.retiredPublicKeys?.map((r) => r.kid) ?? []).not.toContain(first.kid);
+    });
+
+    it('revokes an overlap key at once and never retains it', async () => {
+      vi.useFakeTimers({ now: start });
+      const first = await keyManager.rotateECKeysRpc('ES256');
+      vi.setSystemTime(start + 1000);
+      await keyManager.rotateECKeysRpc('ES256');
+
+      await expect(
+        keyManager.revokeVcIssuerKeyRpc(first.kid, 'overlap key compromised')
+      ).resolves.toEqual({ revoked: true });
+      expect((await keyManager.getVcIssuerJwksRpc()).keys.map((k) => k.kid)).not.toContain(
+        first.kid
+      );
+
+      vi.setSystemTime(start + 3 * DAY);
+      await keyManager.rotateECKeysRpc('ES256');
+      expect((await keyManager.getVcIssuerJwksRpc()).keys.map((k) => k.kid)).not.toContain(
+        first.kid
+      );
+    });
+
+    it('replaces an active key through emergency rotation when revoked by kid', async () => {
+      const active = await keyManager.rotateECKeysRpc('ES256');
+      const result = await keyManager.revokeVcIssuerKeyRpc(active.kid, 'active key compromised');
+
+      expect(result.revoked).toBe(true);
+      expect(result.replacedBy).toBeDefined();
+      expect(result.replacedBy).not.toBe(active.kid);
+      await expect(keyManager.getActiveECKeyRpc('ES256')).resolves.toMatchObject({
+        kid: result.replacedBy,
+      });
+      expect((await keyManager.getVcIssuerJwksRpc()).keys.map((k) => k.kid)).not.toContain(
+        active.kid
+      );
+    });
+
+    it('reports unknown kids and refuses revocation without a reason', async () => {
+      const active = await keyManager.rotateECKeysRpc('ES256');
+      await expect(
+        keyManager.revokeVcIssuerKeyRpc('unknown-kid', 'no such key here')
+      ).resolves.toEqual({ revoked: false });
+      await expect(keyManager.revokeVcIssuerKeyRpc(active.kid, 'short')).rejects.toThrow(
+        'invalid_revocation_reason'
+      );
+      await expect(keyManager.getActiveECKeyRpc('ES256')).resolves.toMatchObject({
+        kid: active.kid,
+      });
+    });
+
+    it('refuses revocation reasons the DR backup could not carry', async () => {
+      const active = await keyManager.rotateECKeysRpc('ES256');
+      await expect(keyManager.revokeVcIssuerKeyRpc(active.kid, 'x'.repeat(2049))).rejects.toThrow(
+        'invalid_revocation_reason'
+      );
+      await expect(keyManager.getActiveECKeyRpc('ES256')).resolves.toMatchObject({
+        kid: active.kid,
+      });
+    });
+
+    it('prunes a retained key after retainUntil', async () => {
+      vi.useFakeTimers({ now: start });
+      const first = await keyManager.rotateECKeysRpc('ES256');
+      vi.setSystemTime(start + 1000);
+      await keyManager.rotateECKeysRpc('ES256');
+      vi.setSystemTime(start + 2 * DAY);
+      await keyManager.rotateECKeysRpc('ES256');
+      expect((await keyManager.getVcIssuerJwksRpc()).keys.map((k) => k.kid)).toContain(first.kid);
+
+      // Hidden from the JWKS as soon as retainUntil passes, and removed at the next cleanup.
+      vi.setSystemTime(start + 2 * DAY + 366 * DAY);
+      expect((await keyManager.getVcIssuerJwksRpc()).keys.map((k) => k.kid)).not.toContain(
+        first.kid
+      );
+      await keyManager.rotateECKeysRpc('ES256');
+      const exported = await keyManager.exportTenantBackupStateRpc();
+      expect(exported.vcEc.retiredPublicKeys?.map((r) => r.kid) ?? []).not.toContain(first.kid);
+    });
+
+    it('never retains a key revoked by emergency rotation and drops a retained copy', async () => {
+      vi.useFakeTimers({ now: start });
+      const first = await keyManager.rotateECKeysRpc('ES256');
+      vi.setSystemTime(start + 1000);
+      await keyManager.rotateECKeysRpc('ES256');
+      vi.setSystemTime(start + 2 * DAY);
+      const third = await keyManager.rotateECKeysRpc('ES256');
+      expect((await keyManager.getVcIssuerJwksRpc()).keys.map((k) => k.kid)).toContain(first.kid);
+
+      // Emergency-revoke the active key: it is excluded, and a retained copy would be removed.
+      await keyManager.emergencyRotateECKeysRpc('ES256', 'compromised');
+      let kids = (await keyManager.getVcIssuerJwksRpc()).keys.map((k) => k.kid);
+      expect(kids).not.toContain(third.kid);
+      expect(kids).toContain(first.kid);
+
+      // Revoked keys cleaned up later never enter the retained list.
+      vi.setSystemTime(start + 400 * DAY);
+      await keyManager.rotateECKeysRpc('ES256');
+      kids = (await keyManager.getVcIssuerJwksRpc()).keys.map((k) => k.kid);
+      expect(kids).not.toContain(third.kid);
+
+      // A retained copy with the revoked kid is removed on emergency revocation.
+      const snapshot = await keyManager.exportTenantBackupStateRpc();
+      const active = snapshot.vcEc.keys.find((k) => k.status === 'active')!;
+      const seeded = structuredClone(state.storage.map.get('ecState')) as {
+        retiredPublicKeys?: unknown[];
+      };
+      seeded.retiredPublicKeys = [
+        ...(seeded.retiredPublicKeys ?? []),
+        {
+          kid: active.kid,
+          algorithm: 'ES256',
+          publicJWK: active.publicJWK,
+          retiredAt: Date.now(),
+          retainUntil: Date.now() + 365 * DAY,
+        },
+      ];
+      state.storage.map.set('ecState', seeded);
+      const reloaded = new KeyManager(state as unknown as DurableObjectState, env);
+      await reloaded.emergencyRotateECKeysRpc('ES256', 'compromised again');
+      expect((await reloaded.getVcIssuerJwksRpc()).keys.map((k) => k.kid)).not.toContain(
+        active.kid
+      );
+    });
+
+    it('tolerates stored state without the retained list and exports it consistently', async () => {
+      const snapshot = await createPortableSnapshot();
+      await keyManager.importTenantBackupStateRpc(snapshot);
+      const jwks = await keyManager.getVcIssuerJwksRpc();
+      expect(jwks.keys.map((k) => k.kid)).toEqual(['vc-backup-key']);
+      await expect(keyManager.verifyTenantBackupStateRpc(snapshot)).resolves.toBe(true);
+    });
+
+    it('round-trips retained public keys through backup export, import and verify', async () => {
+      vi.useFakeTimers({ now: start });
+      const first = await keyManager.rotateECKeysRpc('ES256');
+      vi.setSystemTime(start + 1000);
+      await keyManager.rotateECKeysRpc('ES256');
+      vi.setSystemTime(start + 2 * DAY);
+      await keyManager.rotateECKeysRpc('ES256');
+
+      const exported = await keyManager.exportTenantBackupStateRpc();
+      expect(exported.vcEc.retiredPublicKeys?.map((r) => r.kid)).toEqual([first.kid]);
+      expect(JSON.stringify(exported.vcEc.retiredPublicKeys)).not.toContain('"d"');
+      await expect(keyManager.verifyTenantBackupStateRpc(exported)).resolves.toBe(true);
+
+      const target = new KeyManager(
+        new MockDurableObjectState() as unknown as DurableObjectState,
+        env
+      );
+      await target.importTenantBackupStateRpc(exported, { replaceBootstrapKey: true });
+      expect((await target.getVcIssuerJwksRpc()).keys.map((k) => k.kid)).toContain(first.kid);
+    });
+
+    it('refuses a rotation that would push unexpired retained keys past the cap', async () => {
+      vi.useFakeTimers({ now: start });
+      const active = await keyManager.rotateECKeysRpc('ES256');
+      const exported = await keyManager.exportTenantBackupStateRpc();
+      const { kty, crv, x, y } = active.publicJWK;
+      const retained = (count: number) =>
+        Array.from({ length: count }, (_, index) => {
+          const kid = `retired-${index}`;
+          return {
+            kid,
+            algorithm: 'ES256' as const,
+            publicJWK: { kid, kty, crv, x, y, alg: 'ES256', use: 'sig' },
+            retiredAt: start - DAY,
+            retainUntil: start + 300 * DAY,
+          };
+        });
+      const seeded = (count: number) => {
+        const target = new KeyManager(
+          new MockDurableObjectState() as unknown as DurableObjectState,
+          env
+        );
+        return target
+          .importTenantBackupStateRpc(
+            { ...exported, vcEc: { ...exported.vcEc, retiredPublicKeys: retained(count) } },
+            { replaceBootstrapKey: true }
+          )
+          .then(() => target);
+      };
+
+      // One live key plus 1023 retained keys: the next rotation would retain 1024 + 1.
+      const full = await seeded(1023);
+      await expect(full.rotateECKeysRpc('ES256')).rejects.toThrow(
+        'vc_issuer_key_retention_cap_reached'
+      );
+      expect((await full.getVcIssuerJwksRpc()).keys).toHaveLength(1024);
+      await expect(full.getActiveECKeyRpc('ES256')).resolves.toMatchObject({ kid: active.kid });
+
+      const roomy = await seeded(1022);
+      await expect(roomy.rotateECKeysRpc('ES256')).resolves.toMatchObject({ status: 'active' });
     });
   });
 });

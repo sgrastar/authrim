@@ -98,6 +98,21 @@ const mockPIIContext = {
   },
 };
 
+const signUpMocks = vi.hoisted(() => ({
+  checkSignUpScreen: vi.fn(),
+  resolvePasskeyProvisioningResumeUserId: vi.fn(),
+}));
+
+vi.mock('../signup-screen-check', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../signup-screen-check')>()),
+  checkSignUpScreen: signUpMocks.checkSignUpScreen,
+}));
+
+vi.mock('../account-provisioning', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../account-provisioning')>()),
+  resolvePasskeyProvisioningResumeUserId: signUpMocks.resolvePasskeyProvisioningResumeUserId,
+}));
+
 // Mock @simplewebauthn/server
 vi.mock('@simplewebauthn/server', () => mockWebAuthnFunctions);
 
@@ -123,6 +138,12 @@ const registrationCheck = vi.hoisted(() => ({
   override: null as null | 'blocked' | 'unavailable',
 }));
 // Makes the address's account-route lookup fail with this error for one test (null: the real one).
+const adminAuditSpy = vi.hoisted(() => ({ schedule: vi.fn() }));
+// Work the handlers leave running after their response: what they hand to waitUntil and the
+// events they publish without awaiting them. It logs through the real ar-lib-core logger, so each
+// test waits for it; a log that lands after the file's last test reaches Vitest while the worker
+// is closing and fails the run as an unhandled error.
+const backgroundWork = vi.hoisted(() => ({ pending: [] as Promise<unknown>[] }));
 const routeLookup = vi.hoisted(() => ({
   failure: null as null | { message: string; cause?: string },
 }));
@@ -131,6 +152,12 @@ vi.mock('@authrim/ar-lib-core', async () => {
   const actual = await vi.importActual('@authrim/ar-lib-core');
   return {
     ...actual,
+    scheduleAdminAuthenticationAudit: adminAuditSpy.schedule,
+    publishEvent: (...args: Parameters<typeof import('@authrim/ar-lib-core').publishEvent>) => {
+      const delivery = (actual as typeof import('@authrim/ar-lib-core')).publishEvent(...args);
+      backgroundWork.pending.push(delivery);
+      return delivery;
+    },
     resolveAccountDataContextByIdentifierFromHono: async (...args: unknown[]) => {
       if (routeLookup.failure) {
         throw new Error(
@@ -379,6 +406,10 @@ function createMockSessionStore() {
   };
 }
 
+function mockSettingsGet(get: () => Promise<string | null | undefined>): Env['SETTINGS'] {
+  return { get: vi.fn(get) } as unknown as Env['SETTINGS'];
+}
+
 // Helper to create mock context
 function createMockContext(options: {
   method?: string;
@@ -456,7 +487,9 @@ function createMockContext(options: {
     get: vi.fn((key: string) => contextStore.get(key)),
     set: vi.fn((key: string, value: unknown) => contextStore.set(key, value)),
     executionCtx: {
-      waitUntil: vi.fn(),
+      waitUntil: vi.fn((promise: Promise<unknown>) => {
+        backgroundWork.pending.push(promise);
+      }),
       passThroughOnException: vi.fn(),
       props: {},
     },
@@ -464,13 +497,16 @@ function createMockContext(options: {
     _mockDBPII: mockDBPII, // For test assertions
     _challengeStore: challengeStore,
     _sessionStore: sessionStore,
-  } as any;
+  };
 
-  return c;
+  return c as typeof c & Parameters<typeof passkeyRegisterOptionsHandler>[0];
 }
 
 describe('Passkey Handlers', () => {
   beforeEach(() => {
+    signUpMocks.checkSignUpScreen.mockReset();
+    signUpMocks.checkSignUpScreen.mockResolvedValue({ ok: true });
+    signUpMocks.resolvePasskeyProvisioningResumeUserId.mockReset();
     vi.clearAllMocks();
 
     // Setup WebAuthn mock implementations
@@ -623,7 +659,10 @@ describe('Passkey Handlers', () => {
     mockCoreAdapter.execute.mockReset().mockResolvedValue({ rowsAffected: 1 });
   });
 
-  afterEach(() => {
+  afterEach(async () => {
+    while (backgroundWork.pending.length > 0) {
+      await Promise.allSettled(backgroundWork.pending.splice(0));
+    }
     vi.restoreAllMocks();
   });
 
@@ -643,6 +682,20 @@ describe('Passkey Handlers', () => {
           userDisplayName: expect.any(String),
         })
       );
+    });
+
+    it('refuses a passkey signup with an unverified email before creating the account', async () => {
+      const response = await passkeyRegisterOptionsHandler(
+        createMockContext({
+          body: { email: 'victim@example.com' },
+          headers: { origin: 'https://example.com' },
+        })
+      );
+
+      expect(response.status).toBe(403);
+      expect(await response.json()).toMatchObject({ reason: 'signup_email_check_required' });
+      expect(mockUserCoreRepository.createUser).not.toHaveBeenCalled();
+      expect(mockPasskeyRepository.create).not.toHaveBeenCalled();
     });
 
     it('should reject unauthorized origins', async () => {
@@ -673,7 +726,7 @@ describe('Passkey Handlers', () => {
 
     it('should allow same-origin requests even when not listed in allowed origins', async () => {
       const c = createMockContext({
-        body: { email: 'tenant-user@example.com' },
+        body: {},
         headers: {
           host: 'first.multi-tenant.authrim.com',
           origin: 'https://first.multi-tenant.authrim.com',
@@ -700,7 +753,7 @@ describe('Passkey Handlers', () => {
       mockUserPIIRepository.findByTenantAndEmail.mockResolvedValueOnce(null);
 
       const c = createMockContext({
-        body: { email: 'newuser@example.com' },
+        body: {},
         headers: { origin: 'https://example.com' },
       });
 
@@ -722,6 +775,34 @@ describe('Passkey Handlers', () => {
           userId: expect.any(String),
         })
       );
+    });
+
+    it('checks a resumed sign-up against its screen again, refusing changed attributes', async () => {
+      signUpMocks.resolvePasskeyProvisioningResumeUserId.mockResolvedValueOnce('user_first');
+      signUpMocks.checkSignUpScreen.mockResolvedValueOnce({
+        ok: false,
+        reason: 'unknown_field',
+        field: 'role',
+      });
+
+      const context: unknown = createMockContext({
+        body: {
+          email: 'newuser@example.com',
+          custom_fields: { role: 'admin' },
+          provisioning_token: 'A'.repeat(43),
+          resume_user_id: 'user_first',
+        },
+        headers: { origin: 'https://example.com', 'X-Authrim-Interaction-Id': 'fi_1' },
+      });
+      const c = context as Parameters<typeof passkeyRegisterOptionsHandler>[0];
+
+      const response = await passkeyRegisterOptionsHandler(c);
+
+      expect(signUpMocks.checkSignUpScreen).toHaveBeenCalledWith(c, 'default', {
+        customFields: { role: 'admin' },
+      });
+      expect(response.status).toBe(400);
+      expect(mockUserCoreRepository.createUser).not.toHaveBeenCalled();
     });
 
     it('should return missing_required_fields when registration fields are required', async () => {
@@ -785,6 +866,55 @@ describe('Passkey Handlers', () => {
       expect(response.status).toBe(409);
       expect(mockUserCoreRepository.createUser).not.toHaveBeenCalled();
       expect(mockWebAuthnFunctions.generateRegistrationOptions).not.toHaveBeenCalled();
+    });
+
+    it("does not attach a passkey to a resumed sign-up's unverified email account", async () => {
+      const found = () => {
+        mockUserPIIRepository.findByTenantAndEmail.mockResolvedValueOnce({
+          id: 'user_first',
+          email: 'newuser@example.com',
+        });
+        mockUserCoreRepository.findById.mockResolvedValueOnce({
+          id: 'user_first',
+          is_active: true,
+        });
+      };
+      const resumed = (resumeUserId: string) =>
+        passkeyRegisterOptionsHandler(
+          createMockContext({
+            body: {
+              email: 'newuser@example.com',
+              provisioning_token: 'A'.repeat(43),
+              resume_user_id: resumeUserId,
+            },
+            headers: { origin: 'https://example.com' },
+          }) as Parameters<typeof passkeyRegisterOptionsHandler>[0]
+        );
+
+      // Even the account named by a server-issued resume token has not proved its email.
+      found();
+      signUpMocks.resolvePasskeyProvisioningResumeUserId.mockResolvedValueOnce('user_first');
+      expect((await resumed('user_first')).status).toBe(403);
+      expect(mockUserCoreRepository.createUser).not.toHaveBeenCalled();
+      expect(mockPasskeyRepository.findByUserId).toHaveBeenCalledWith('user_first');
+
+      // Another user than the account at the address: in use.
+      found();
+      signUpMocks.resolvePasskeyProvisioningResumeUserId.mockResolvedValueOnce('user_other');
+      expect((await resumed('user_other')).status).toBe(409);
+
+      // An account that already has a passkey: in use.
+      found();
+      signUpMocks.resolvePasskeyProvisioningResumeUserId.mockResolvedValueOnce('user_first');
+      mockPasskeyRepository.findByUserId.mockResolvedValueOnce([
+        { credential_id: 'cred-1', transports: [] },
+      ]);
+      expect((await resumed('user_first')).status).toBe(409);
+
+      // A user no token stands for: refused before anything.
+      signUpMocks.resolvePasskeyProvisioningResumeUserId.mockResolvedValueOnce(null);
+      expect((await resumed('user_first')).status).toBe(400);
+      expect(mockUserCoreRepository.createUser).not.toHaveBeenCalled();
     });
 
     it('refuses a recently deleted address as it refuses an address in use, creating nothing', async () => {
@@ -926,7 +1056,7 @@ describe('Passkey Handlers', () => {
       mockUserPIIRepository.findByTenantAndEmail.mockResolvedValueOnce(null);
 
       const c = createMockContext({
-        body: { email: 'test@example.com' },
+        body: {},
         headers: { origin: 'https://example.com' },
       });
 
@@ -1190,7 +1320,12 @@ describe('Passkey Handlers', () => {
         expect.stringContaining('INSERT INTO user_custom_fields')
       );
       expect(mockUserCoreRepository.updateLastLogin).toHaveBeenCalledWith('user-123');
-      expect(mockCoreAdapter.execute).not.toHaveBeenCalled();
+      // Nothing else of the core is written but the unfinished sign-up's mark, cleared.
+      expect(mockCoreAdapter.execute).toHaveBeenCalledTimes(1);
+      expect(mockCoreAdapter.execute).toHaveBeenCalledWith(
+        'DELETE FROM account_registration_pending WHERE tenant_id = ? AND user_id = ?',
+        [expect.any(String), 'user-123']
+      );
     });
 
     it('rejects a consumed or expired registration challenge before WebAuthn verification', async () => {
@@ -1500,7 +1635,7 @@ describe('Passkey Handlers', () => {
         authenticationMethods: { 'authentication-methods.passkey.login_enabled': false },
       });
       if (status === 503) {
-        context.env.SETTINGS = { get: vi.fn(async () => '{not json') };
+        context.env.SETTINGS = mockSettingsGet(async () => '{not json');
       }
       const response = await passkeyLoginVerifyHandler(context);
 
@@ -1568,7 +1703,7 @@ describe('Passkey Handlers', () => {
         challengeStore,
         sessionStore,
       });
-      context.env.SETTINGS = { get: vi.fn(async () => stored) };
+      context.env.SETTINGS = mockSettingsGet(async () => stored);
 
       const response = await passkeyLoginVerifyHandler(context);
 
@@ -1578,6 +1713,89 @@ describe('Passkey Handlers', () => {
         expect(mockSessionStoreStub.createSessionRpc).not.toHaveBeenCalled();
       } else {
         expect(mockSessionStoreStub.createSessionRpc).toHaveBeenCalled();
+      }
+    });
+
+    it.each([
+      ['an administrator signing in to the console', 'admin', 'https://example.com/admin/login', 1],
+      [
+        'an administrator outside the console (an Admin session is still created)',
+        'admin',
+        'https://example.com/login',
+        1,
+      ],
+      ['an end user', 'end_user', 'https://example.com/admin/login', 0],
+    ])('audits Admin sign-ins only: %s', async (_label, userType, referer, audits) => {
+      const challengeStore = createMockChallengeStore();
+      const sessionStore = createMockSessionStore();
+      challengeStore._challenges.set('passkey_auth:challenge-123', {
+        id: 'passkey_auth:challenge-123',
+        type: 'passkey_authentication',
+        challenge: 'mock-auth-challenge-base64',
+      });
+      mockPasskeyRepository.findByCredentialId.mockResolvedValue({
+        id: 'passkey-1',
+        user_id: 'user-123',
+        credential_id: 'mock-cred-id',
+        public_key: 'YmFzZTY0LXB1YmxpYy1rZXk=',
+        counter: 0,
+        transports: ['internal'],
+      });
+      mockUserCoreRepository.findById.mockResolvedValue({
+        id: 'user-123',
+        user_type: userType,
+        is_active: true,
+        email_verified: true,
+        created_at: Date.now(),
+        updated_at: Date.now(),
+        last_login_at: Date.now(),
+      });
+      mockUserPIIRepository.findById.mockResolvedValue({
+        id: 'user-123',
+        email: 'test@example.com',
+        name: 'Test User',
+      });
+      const context = createMockContext({
+        body: {
+          challengeId: 'challenge-123',
+          credential: {
+            id: 'mock-cred-id',
+            rawId: 'mock-raw-id',
+            type: 'public-key',
+            response: {
+              clientDataJSON: 'mock-client-data',
+              authenticatorData: 'mock-auth-data',
+              signature: 'mock-signature',
+            },
+          },
+        },
+        headers: { origin: 'https://example.com', referer },
+        challengeStore,
+        sessionStore,
+      }) as Parameters<typeof passkeyLoginVerifyHandler>[0];
+      Object.assign(context.env, {
+        DB_ADMIN: {
+          prepare: vi.fn(() => ({
+            bind: vi.fn().mockReturnThis(),
+            first: vi.fn(async () => null),
+            all: vi.fn(async () => ({ results: [] })),
+            run: vi.fn(async () => ({ success: true, meta: { changes: 1 } })),
+          })),
+        },
+      });
+
+      const response = await passkeyLoginVerifyHandler(context);
+
+      expect(response.status).toBe(200);
+      expect(adminAuditSpy.schedule).toHaveBeenCalledTimes(audits);
+      if (audits) {
+        const audit = adminAuditSpy.schedule.mock.calls[0]?.[1] as { sessionId?: unknown };
+        expect(audit).toMatchObject({
+          action: 'admin.login',
+          method: 'passkey',
+          adminUserId: 'user-123',
+        });
+        expect(typeof audit.sessionId).toBe('string');
       }
     });
 
@@ -1835,7 +2053,7 @@ describe('Passkey Handlers', () => {
         body: { email: 'new-user@example.com' },
         headers: { origin: 'https://example.com' },
       });
-      c.env.SETTINGS = { get: vi.fn(async () => '{not json') };
+      c.env.SETTINGS = mockSettingsGet(async () => '{not json');
 
       const response = await passkeyRegisterOptionsHandler(c);
 
@@ -1849,7 +2067,7 @@ describe('Passkey Handlers', () => {
         body: { email: 'new-user@example.com' },
         headers: { origin: 'https://example.com' },
       });
-      c.env.SETTINGS = { get: vi.fn(async () => '') };
+      c.env.SETTINGS = mockSettingsGet(async () => '');
 
       const response = await passkeyRegisterOptionsHandler(c);
 
@@ -1862,11 +2080,9 @@ describe('Passkey Handlers', () => {
         body: { email: 'new-user@example.com' },
         headers: { origin: 'https://example.com' },
       });
-      c.env.SETTINGS = {
-        get: vi.fn(async () => {
-          throw new Error('KV unavailable');
-        }),
-      };
+      c.env.SETTINGS = mockSettingsGet(async () => {
+        throw new Error('KV unavailable');
+      });
 
       const response = await passkeyRegisterOptionsHandler(c);
 
@@ -1915,7 +2131,7 @@ describe('Passkey Handlers', () => {
         body: registrationBody,
         headers: { origin: 'https://example.com' },
       });
-      c.env.SETTINGS = { get: vi.fn(async () => '[1,2]') };
+      c.env.SETTINGS = mockSettingsGet(async () => '[1,2]');
 
       const response = await passkeyRegisterVerifyHandler(c);
 

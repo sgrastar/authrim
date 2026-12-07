@@ -7,6 +7,11 @@ import {
   importPKCS8,
   type JWK,
 } from 'jose';
+import {
+  PORTABLE_KEY_PURPOSES,
+  tombstonePriorStates,
+  type PortableKeyPurpose,
+} from './key-manager-key-transitions';
 
 export type PortableKeyStatus = 'active' | 'overlap' | 'revoked';
 export type PortableECAlgorithm = 'ES256' | 'ES384' | 'ES512';
@@ -38,6 +43,31 @@ export interface PortableEcKey {
   revokedReason?: string;
 }
 
+/** Public half of a normally retired EC key, kept so long-lived credentials keep verifying. */
+export interface PortableRetiredPublicKey {
+  kid: string;
+  algorithm: PortableECAlgorithm;
+  publicJWK: JWK;
+  retiredAt: number;
+  retainUntil: number;
+}
+
+/** States a deleted key can have been in; which ones a purpose allows follows its transitions. */
+export type PortableTombstonePriorState = 'overlap' | 'revoked' | 'retained_public_key';
+
+/**
+ * What is left of a deleted key: enough to tell that the kid existed, under which purpose and
+ * with which public key, so a later snapshot cannot bring the kid back. Holds no key material.
+ */
+export interface PortableKeyTombstone {
+  kid: string;
+  purpose: PortableKeyPurpose;
+  /** RFC 7638 SHA-256 thumbprint of the public JWK, base64url. */
+  jwkThumbprint: string;
+  deletedAt: number;
+  priorState: PortableTombstonePriorState;
+}
+
 interface RotationConfig {
   rotationIntervalDays: number;
   retentionPeriodDays: number;
@@ -59,6 +89,13 @@ interface PortableSecret {
 export interface KeyManagerTenantBackupSnapshot {
   kind: 'authrim.key_manager_tenant_backup.v1';
   version: 1;
+  /**
+   * Grows on every key state change. Absent means 0: the normalized form omits 0 so snapshots
+   * written before revisions keep their exact bytes.
+   */
+  revision?: number;
+  /** Deleted keys of every purpose. Absent means none; the normalized form omits an empty list. */
+  tombstones?: PortableKeyTombstone[];
   rsa: {
     keys: PortableRsaKey[];
     activeKeyId: string | null;
@@ -71,6 +108,8 @@ export interface KeyManagerTenantBackupSnapshot {
     activeKeyIds: Record<PortableECAlgorithm, string | null>;
     config: RotationConfig;
     lastRotation: number | null;
+    /** Absent in snapshots made before public-key retention. */
+    retiredPublicKeys?: PortableRetiredPublicKey[];
   };
   oidcEs256: {
     keys: PortableEcKey[];
@@ -98,8 +137,19 @@ const REQUEST_OBJECT_ENC_ALG = 'RSA-OAEP-256';
 
 const MAX_SNAPSHOT_BYTES = 8 * 1024 * 1024;
 const MAX_KEYS_PER_STATE = 128;
-const MAX_SECRETS = 256;
+/** Public halves retained for 365 days after normal rotation; matches KeyManager's own cap. */
+export const MAX_RETIRED_PUBLIC_KEYS = 1024;
+/** Tombstones are counted per purpose, apart from the keys and retained public keys. */
+export const MAX_TOMBSTONES_PER_PURPOSE = 128;
+export const MAX_PORTABLE_SECRETS = 256;
 const SECRET_REF = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}$/u;
+const JWK_THUMBPRINT = /^[A-Za-z0-9_-]{43}$/u;
+
+export function isPortableSecretRef(secretRef: string): boolean {
+  return (
+    SECRET_REF.test(secretRef) && !['__proto__', 'constructor', 'prototype'].includes(secretRef)
+  );
+}
 
 function invalid(): never {
   throw new Error('backup_key_manager_snapshot_invalid');
@@ -251,6 +301,24 @@ function ecKey(value: unknown, requiredAlgorithm?: PortableECAlgorithm): Portabl
   };
 }
 
+function retiredPublicKey(value: unknown): PortableRetiredPublicKey {
+  const source = object(value);
+  exactKeys(source, ['kid', 'algorithm', 'publicJWK', 'retiredAt', 'retainUntil']);
+  const kid = string(source.kid);
+  const algorithm = source.algorithm as PortableECAlgorithm;
+  if (!Object.hasOwn(curves, algorithm)) invalid();
+  const retiredAt = timestamp(source.retiredAt);
+  const retainUntil = timestamp(source.retainUntil);
+  if (retainUntil < retiredAt) invalid();
+  return {
+    kid,
+    algorithm,
+    publicJWK: jwk(source.publicJWK, kid, algorithm, curves[algorithm]),
+    retiredAt,
+    retainUntil,
+  };
+}
+
 async function verifyPair(key: PortableRsaKey | PortableEcKey, algorithm: string): Promise<void> {
   if (algorithm === REQUEST_OBJECT_ENC_ALG) return verifyEncryptionPair(key);
   try {
@@ -302,8 +370,12 @@ function assertActive(
   return activeKeyId;
 }
 
-function keyArray<T>(value: unknown, read: (item: unknown) => T & { kid: string }): T[] {
-  if (!Array.isArray(value) || value.length > MAX_KEYS_PER_STATE) invalid();
+function keyArray<T>(
+  value: unknown,
+  read: (item: unknown) => T & { kid: string },
+  maxKeys = MAX_KEYS_PER_STATE
+): T[] {
+  if (!Array.isArray(value) || value.length > maxKeys) invalid();
   const keys = value.map(read);
   if (new Set(keys.map(({ kid }) => kid)).size !== keys.length) invalid();
   return keys;
@@ -322,14 +394,10 @@ function secretVersion(value: unknown): PortableSecretVersion {
 function secrets(value: unknown): Record<string, PortableSecret> {
   const source = object(value);
   const entries = Object.entries(source);
-  if (entries.length > MAX_SECRETS) invalid();
+  if (entries.length > MAX_PORTABLE_SECRETS) invalid();
   return Object.fromEntries(
     entries.map(([secretRef, raw]) => {
-      if (
-        !SECRET_REF.test(secretRef) ||
-        ['__proto__', 'constructor', 'prototype'].includes(secretRef)
-      )
-        invalid();
+      if (!isPortableSecretRef(secretRef)) invalid();
       const record = object(raw);
       exactKeys(record, ['secretRef', 'active', 'updatedAt'], ['previous']);
       const active = secretVersion(record.active);
@@ -348,9 +416,76 @@ function secrets(value: unknown): Record<string, PortableSecret> {
   );
 }
 
-/** Validate shape, state invariants and every public/private signing key pair. */
+function tombstone(value: unknown): PortableKeyTombstone {
+  const source = object(value);
+  exactKeys(source, ['kid', 'purpose', 'jwkThumbprint', 'deletedAt', 'priorState']);
+  const purpose = source.purpose as PortableKeyPurpose;
+  if (!PORTABLE_KEY_PURPOSES.includes(purpose)) invalid();
+  const jwkThumbprint = string(source.jwkThumbprint);
+  if (!JWK_THUMBPRINT.test(jwkThumbprint)) invalid();
+  const priorState = source.priorState as PortableTombstonePriorState;
+  if (!(tombstonePriorStates(purpose) as string[]).includes(priorState)) invalid();
+  return {
+    kid: string(source.kid),
+    purpose,
+    jwkThumbprint,
+    deletedAt: timestamp(source.deletedAt),
+    priorState,
+  };
+}
+
+/**
+ * Tombstones: at most MAX_TOMBSTONES_PER_PURPOSE per purpose, one per kid within a purpose, and
+ * never a kid the same purpose still holds as a key or a retained public key.
+ */
+function tombstones(
+  value: unknown,
+  liveKids: Record<PortableKeyPurpose, ReadonlySet<string>>
+): PortableKeyTombstone[] {
+  if (
+    !Array.isArray(value) ||
+    value.length > MAX_TOMBSTONES_PER_PURPOSE * PORTABLE_KEY_PURPOSES.length
+  )
+    invalid();
+  const result = value.map(tombstone);
+  for (const purpose of PORTABLE_KEY_PURPOSES) {
+    const kids = result.filter((item) => item.purpose === purpose).map(({ kid }) => kid);
+    if (
+      kids.length > MAX_TOMBSTONES_PER_PURPOSE ||
+      new Set(kids).size !== kids.length ||
+      kids.some((kid) => liveKids[purpose].has(kid))
+    )
+      invalid();
+  }
+  return result;
+}
+
+/**
+ * Validate shape, state invariants and every public/private signing key pair.
+ *
+ * Accepts only the format without `revision` and `tombstones`, and rejects snapshots that carry
+ * them: the Durable Object import path persists the per-purpose states only, so it would drop
+ * those fields silently. That path switches to the extended entry point once it can persist them.
+ */
 export async function normalizeKeyManagerTenantBackupSnapshot(
   input: unknown
+): Promise<KeyManagerTenantBackupSnapshot> {
+  return normalizeSnapshot(input, false);
+}
+
+/**
+ * Like `normalizeKeyManagerTenantBackupSnapshot`, but also accepts the optional `revision` and
+ * `tombstones`. A snapshot without them normalizes to the same bytes as the base entry point.
+ */
+export async function normalizeExtendedKeyManagerTenantBackupSnapshot(
+  input: unknown
+): Promise<KeyManagerTenantBackupSnapshot> {
+  return normalizeSnapshot(input, true);
+}
+
+async function normalizeSnapshot(
+  input: unknown,
+  extended: boolean
 ): Promise<KeyManagerTenantBackupSnapshot> {
   let encoded: string;
   try {
@@ -363,7 +498,7 @@ export async function normalizeKeyManagerTenantBackupSnapshot(
   exactKeys(
     source,
     ['kind', 'version', 'rsa', 'vcEc', 'oidcEs256', 'oidcPs256'],
-    ['requestObjectEnc']
+    extended ? ['requestObjectEnc', 'revision', 'tombstones'] : ['requestObjectEnc']
   );
   if (source.kind !== 'authrim.key_manager_tenant_backup.v1' || source.version !== 1) invalid();
   const rsaSource = object(source.rsa);
@@ -373,7 +508,7 @@ export async function normalizeKeyManagerTenantBackupSnapshot(
   const requestObjectEncSource =
     source.requestObjectEnc === undefined ? emptyPurposeState() : object(source.requestObjectEnc);
   exactKeys(rsaSource, ['keys', 'activeKeyId', 'config', 'lastRotation', 'secrets']);
-  exactKeys(vcSource, ['keys', 'activeKeyIds', 'config', 'lastRotation']);
+  exactKeys(vcSource, ['keys', 'activeKeyIds', 'config', 'lastRotation'], ['retiredPublicKeys']);
   exactKeys(oidcEsSource, ['keys', 'activeKeyId', 'config', 'lastRotation']);
   exactKeys(oidcPsSource, ['keys', 'activeKeyId', 'config', 'lastRotation']);
   exactKeys(requestObjectEncSource, ['keys', 'activeKeyId', 'config', 'lastRotation']);
@@ -384,6 +519,23 @@ export async function normalizeKeyManagerTenantBackupSnapshot(
   const requestObjectEncKeys = keyArray(requestObjectEncSource.keys, (key) =>
     rsaKey(key, REQUEST_OBJECT_ENC_ALG)
   );
+  const retiredPublicKeys =
+    vcSource.retiredPublicKeys === undefined
+      ? undefined
+      : keyArray(vcSource.retiredPublicKeys, retiredPublicKey, MAX_RETIRED_PUBLIC_KEYS);
+  if (retiredPublicKeys?.some(({ kid }) => vcKeys.some((key) => key.kid === kid))) invalid();
+  const revision = source.revision === undefined ? 0 : timestamp(source.revision);
+  const kidsOf = (keys: readonly { kid: string }[]) => new Set(keys.map(({ kid }) => kid));
+  const tombstoneList =
+    source.tombstones === undefined
+      ? []
+      : tombstones(source.tombstones, {
+          rsa: kidsOf(rsaKeys),
+          vcEc: kidsOf([...vcKeys, ...(retiredPublicKeys ?? [])]),
+          oidcEs256: kidsOf(oidcEsKeys),
+          oidcPs256: kidsOf(oidcPsKeys),
+          requestObjectEnc: kidsOf(requestObjectEncKeys),
+        });
   const vcActiveSource = object(vcSource.activeKeyIds);
   exactKeys(vcActiveSource, ['ES256', 'ES384', 'ES512']);
   const vcActive = Object.fromEntries(
@@ -417,6 +569,7 @@ export async function normalizeKeyManagerTenantBackupSnapshot(
       activeKeyIds: vcActive,
       config: rotationConfig(vcSource.config),
       lastRotation: nullableTimestamp(vcSource.lastRotation),
+      ...(retiredPublicKeys ? { retiredPublicKeys } : {}),
     },
     oidcEs256: {
       keys: oidcEsKeys,
@@ -436,6 +589,9 @@ export async function normalizeKeyManagerTenantBackupSnapshot(
       config: rotationConfig(requestObjectEncSource.config),
       lastRotation: nullableTimestamp(requestObjectEncSource.lastRotation),
     },
+    // Appended only when set, so a snapshot without them keeps its exact JSON bytes.
+    ...(revision > 0 ? { revision } : {}),
+    ...(tombstoneList.length > 0 ? { tombstones: tombstoneList } : {}),
   };
 }
 
@@ -484,6 +640,41 @@ export function keyManagerTenantBackupSnapshotsEqual(
   right: KeyManagerTenantBackupSnapshot
 ): boolean {
   return stableJson(left) === stableJson(right);
+}
+
+/**
+ * SHA-256 (lowercase hex) of the canonical JSON of a normalized snapshot, revision and tombstones
+ * included. Used to detect a concurrent change before replacing a snapshot. A revision of 0 and
+ * an empty tombstone list hash the same as when they are absent.
+ */
+export async function keyManagerTenantBackupSnapshotDigest(
+  snapshot: KeyManagerTenantBackupSnapshot
+): Promise<string> {
+  const canonical = {
+    ...snapshot,
+    revision: snapshot.revision ? snapshot.revision : undefined,
+    tombstones: snapshot.tombstones?.length ? snapshot.tombstones : undefined,
+  };
+  const digest = await crypto.subtle.digest(
+    'SHA-256',
+    new TextEncoder().encode(canonicalSnapshotJson(canonical))
+  );
+  return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
+/**
+ * Canonical JSON for values compared across runtimes (Workers and Node): object keys sorted by
+ * UTF-16 code units, never by locale, and undefined members left out.
+ */
+export function canonicalSnapshotJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalSnapshotJson).join(',')}]`;
+  if (value && typeof value === 'object')
+    return `{${Object.entries(value as Record<string, unknown>)
+      .filter(([, item]) => item !== undefined)
+      .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
+      .map(([key, item]) => `${JSON.stringify(key)}:${canonicalSnapshotJson(item)}`)
+      .join(',')}}`;
+  return JSON.stringify(value);
 }
 
 function stableJson(value: unknown): string {

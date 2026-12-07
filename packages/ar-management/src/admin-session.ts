@@ -13,6 +13,12 @@ import type { Context } from 'hono';
 import { getCookie, setCookie } from 'hono/cookie';
 import type { Env } from '@authrim/ar-lib-core';
 import {
+  AdminGroupRepository,
+  environmentBannerNotice,
+  hasGlobalPlatformAuthority,
+  listDisabledTenantCapabilities,
+  readEnvironmentBanner,
+  type AdminAuthContext,
   getTenantIdFromContext,
   parseAllowedOrigins,
   isAllowedOrigin,
@@ -20,6 +26,7 @@ import {
   type DatabaseAdapter,
   AdminSessionRepository,
   requireDedicatedAdminDatabaseAdapter,
+  scheduleAdminAuthenticationAudit,
   // Event System
   publishEvent,
   USER_EVENTS,
@@ -29,7 +36,9 @@ import {
   // Cookie Configuration
   getAdminCookieSameSite,
   ADMIN_ROLE_GROUPS,
+  adminMaxGrantTier,
 } from '@authrim/ar-lib-core';
+import { grantCeilingOf } from './role-delegation';
 import { getCanonicalTenantBaseUrl } from './request-issuer';
 
 interface AdminSessionRoleRow {
@@ -135,8 +144,9 @@ export async function adminSessionStatusHandler(c: Context<{ Bindings: Env }>) {
       );
     }
 
-    // Check admin role from admin_role_assignments (DB_ADMIN), scoped to the session tenant.
-    const nowSeconds = Math.floor(Date.now() / 1000);
+    // The admin's roles (DB_ADMIN), their own and their groups', scoped to the session tenant.
+    // Assignment expiry is in milliseconds, as the request authorization reads it.
+    const nowMs = Date.now();
 
     const rolesResult = await adminAdapter.query<AdminSessionRoleRow>(
       `SELECT
@@ -146,7 +156,7 @@ export async function adminSessionStatusHandler(c: Context<{ Bindings: Env }>) {
          r.hierarchy_level,
          r.inherits_from,
          MAX(CASE WHEN ra.scope_type = 'global' THEN 1 ELSE 0 END) as has_global_scope
-       FROM admin_role_assignments ra
+       FROM admin_effective_role_assignments ra
        JOIN admin_roles r ON ra.admin_role_id = r.id
        WHERE ra.admin_user_id = ?
          AND ra.tenant_id = ?
@@ -167,7 +177,7 @@ export async function adminSessionStatusHandler(c: Context<{ Bindings: Env }>) {
          AND (ra.expires_at IS NULL OR ra.expires_at > ?)
        GROUP BY r.id, r.name, r.permissions_json, r.hierarchy_level, r.inherits_from
        ORDER BY r.name ASC`,
-      [session.admin_user_id, session.tenant_id, session.tenant_id, session.tenant_id, nowSeconds]
+      [session.admin_user_id, session.tenant_id, session.tenant_id, session.tenant_id, nowMs]
     );
     const allTenantRoles = await adminAdapter.query<AdminSessionRoleRow>(
       `SELECT id, name, permissions_json, hierarchy_level, inherits_from
@@ -246,6 +256,30 @@ export async function adminSessionStatusHandler(c: Context<{ Bindings: Env }>) {
       );
     }
 
+    // The admin groups the admin belongs to, for the console; their roles are already in `roles`.
+    let groups: Array<{ id: string; group_key: string; display_name: string }> = [];
+    try {
+      groups =
+        (await new AdminGroupRepository(adminAdapter, session.tenant_id).groupsOfUser(
+          session.admin_user_id
+        )) ?? [];
+    } catch {
+      log.warn('Failed to read admin groups', { action: 'fetch_admin_groups' });
+    }
+
+    // The capabilities the platform has turned off for tenants. A caller with global platform
+    // authority is exempt (the Admin API lets it through), so its list is empty; the list is also
+    // empty when the switches cannot be read (the Admin API gate answers 503 in that case).
+    const adminAuth = (c as unknown as { get: (key: string) => unknown }).get('adminAuth') as
+      | AdminAuthContext
+      | undefined;
+    const disabledCapabilities = hasGlobalPlatformAuthority(adminAuth, 'admin:*')
+      ? []
+      : ((await listDisabledTenantCapabilities(c.env)) ?? []);
+
+    // The platform's environment banner (a notice; unreadable settings read as off).
+    const bannerNotice = environmentBannerNotice(await readEnvironmentBanner(c.env));
+
     return c.json({
       active: true,
       user_id: session.admin_user_id,
@@ -253,9 +287,16 @@ export async function adminSessionStatusHandler(c: Context<{ Bindings: Env }>) {
       email: userEmail,
       name: userName,
       roles,
+      groups,
       permissions: Array.from(permissions).sort(),
+      // The highest grant tier of an end-user role the admin may grant, revoke or edit.
+      max_grant_tier: adminAuth ? grantCeilingOf(adminAuth) : adminMaxGrantTier(roles),
       admin_scope: isPlatformAdmin ? 'platform' : 'tenant',
       is_platform_admin: isPlatformAdmin,
+      disabled_capabilities: disabledCapabilities,
+      environment_banner: bannerNotice
+        ? { text: bannerNotice.text, text_localizations: bannerNotice.textLocalizations }
+        : null,
       expires_at: session.expires_at,
       created_at: session.created_at,
       last_login_at: lastLoginAt,
@@ -368,6 +409,13 @@ export async function adminLogoutHandler(c: Context<{ Bindings: Env }>) {
         const deleted = await adminSessionRepo.deleteSession(sessionId);
 
         if (deleted && userId) {
+          scheduleAdminAuthenticationAudit(c, {
+            tenantId,
+            action: 'admin.logout',
+            adminUserId: userId,
+            sessionId,
+          });
+
           // Publish user.logout event (non-blocking)
           publishEvent(c, {
             type: USER_EVENTS.LOGOUT,

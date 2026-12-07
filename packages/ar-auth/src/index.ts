@@ -1,3 +1,15 @@
+import {
+  loginRuntimeEmailSendHandler,
+  loginRuntimeEmailVerifyHandler,
+} from './flow-email-verification';
+import { adminWalletLoginApp } from './admin-wallet-login';
+import { adminSignInMethodsApp } from './admin-sign-in-methods';
+import { AUTH_CORS_ALLOW_HEADERS } from './cors-headers';
+import {
+  flowAuthenticationMiddleware,
+  loginRuntimeAuthenticateHandler,
+  FLOW_SESSION_CONTEXT,
+} from './flow-authentication';
 import { runSamlDrCoveredFetch } from '@authrim/ar-lib-core/services/tenant-portability/saml-dr-writer';
 import { Hono, type Context, type Next } from 'hono';
 import { cors } from 'hono/cors';
@@ -27,6 +39,12 @@ import {
   getTenantIdFromContext,
   getTenantSettingsDocument,
   adminAuthMiddleware,
+  isRegisteredClientOrigin,
+  isRpBrowserEndpoint,
+  isWebOrigin,
+  getTenantMetadataContextFromHono,
+  resolveAuthCorePersistenceAdapterFromEnv,
+  ensureDatabaseAdapter,
 } from '@authrim/ar-lib-core';
 import { getRequestIssuer } from './issuer';
 
@@ -79,6 +97,10 @@ import {
   didUnlinkHandler,
 } from './did-link';
 import { guestLoginHandler } from './guest-login';
+import { litePowChallengeHandler, liteTenantBudget, refuseForLiteTenant } from './lite-mode';
+
+/** The atomic budget of endpoints a lite tenant reaches before human verification. */
+const LITE_LEGACY_BUDGET = { perIpPerMinute: 20, perTenantPerMinute: 2000 };
 import { setupApp } from './setup';
 import { adminSetupApiApp } from './admin-setup-api';
 import { adminInvitationEnrollmentApp } from './admin-invitation-enrollment';
@@ -103,10 +125,13 @@ import {
   verifyInvitationEmailCodeHandler,
 } from './invitation-handlers';
 import { registrationFieldsHandler } from './registration-fields';
+import { publicConsentStatementHandler } from './public-consent-statements';
 import {
   loginRuntimeEmailVerificationChallengeHandler,
   loginRuntimeInteractionStartHandler,
   loginRuntimeInteractionSubmitHandler,
+  loginRuntimeInteractionBackHandler,
+  loginRuntimeInteractionCancelHandler,
 } from './login-runtime-flow';
 import { AUTH_REQUEST_DIAGNOSTIC_CONTEXT_KEY } from './request-diagnostics';
 
@@ -379,9 +404,36 @@ for (const path of AUTH_REQUEST_DIAGNOSTIC_PATHS) {
   app.use(path, authRequestDiagnosticCheckpoint('auth_secure_headers'));
 }
 
+const rpOriginChecks = new WeakMap<Request, Map<string, Promise<boolean>>>();
+async function registeredRpOrigin(c: Context<{ Bindings: Env }>, origin: string): Promise<boolean> {
+  if (!isRpBrowserEndpoint(c.req.path) || !isWebOrigin(origin)) return false;
+  let checks = rpOriginChecks.get(c.req.raw);
+  if (!checks) {
+    checks = new Map();
+    rpOriginChecks.set(c.req.raw, checks);
+  }
+  let answer = checks.get(origin);
+  if (!answer) {
+    answer = (async () => {
+      const tenantId = getTenantIdFromContext(c);
+      const existing = getTenantMetadataContextFromHono(c);
+      const adapter =
+        existing?.tenantId === tenantId
+          ? ensureDatabaseAdapter(existing.coreDb, 'client-origin')
+          : await resolveAuthCorePersistenceAdapterFromEnv(c.env, 'client-origin', {
+              tenantId,
+              sideEffects: 'none',
+            });
+      return isRegisteredClientOrigin(adapter, tenantId, origin);
+    })().catch(() => false);
+    checks.set(origin, answer);
+  }
+  return answer;
+}
+
 // CORS configuration with origin validation
 // Priority: env (ALLOWED_ORIGINS) > KV (tenant.allowed_origins) > ISSUER_URL
-app.use('*', async (c, next) => {
+app.use('*', async (c: Context<{ Bindings: Env }>, next: Next) => {
   // Try to get allowed origins from KV (Settings Manager format)
   let allowedOriginsValue: string | undefined;
 
@@ -398,10 +450,12 @@ app.use('*', async (c, next) => {
     allowedOriginsValue = tenantSettings['tenant.allowed_origins'];
   }
 
-  // Environment allowlist is an operator-enforced ceiling; KV can only configure origins
-  // when no env allowlist is set.
+  // Explicit origins remain available alongside live registered RP callback origins.
   const allowedOriginsEnv = c.env.ALLOWED_ORIGINS || allowedOriginsValue || c.env.ISSUER_URL;
   const allowedOrigins = parseAllowedOrigins(allowedOriginsEnv);
+  const origin = c.req.header('Origin') ?? '';
+  const registered =
+    !isAllowedOrigin(origin, allowedOrigins) && (await registeredRpOrigin(c, origin));
 
   const corsMiddleware = cors({
     origin: (origin) => {
@@ -411,7 +465,7 @@ app.use('*', async (c, next) => {
       }
 
       // Validate against allowlist
-      if (isAllowedOrigin(origin, allowedOrigins)) {
+      if (registered || isAllowedOrigin(origin, allowedOrigins)) {
         return origin;
       }
 
@@ -419,7 +473,7 @@ app.use('*', async (c, next) => {
       return '';
     },
     allowMethods: ['GET', 'POST', 'OPTIONS'],
-    allowHeaders: ['Content-Type', 'Authorization', 'X-Session-Id', 'X-Authrim-Interaction-Id'],
+    allowHeaders: [...AUTH_CORS_ALLOW_HEADERS],
     exposeHeaders: ['X-RateLimit-Limit', 'X-RateLimit-Remaining', 'X-RateLimit-Reset'],
     maxAge: 86400,
     credentials: true,
@@ -431,6 +485,8 @@ for (const path of AUTH_REQUEST_DIAGNOSTIC_PATHS) {
   app.use(path, authRequestDiagnosticCheckpoint('auth_cors'));
 }
 
+// Each protocol stage has its own fixed tenant/IP bucket. Sharing the unclassified bucket
+// lets authorization and native-auth traffic exhaust the stricter token/email budget.
 // Rate limiting for sensitive endpoints
 // Configurable via KV (rate_limit_{profile}_max_requests, rate_limit_{profile}_window_seconds)
 // or RATE_LIMIT_PROFILE env var for profile selection
@@ -441,6 +497,9 @@ app.use('/authorize', async (c, next) => {
   return rateLimitMiddleware({
     ...profile,
     endpoints: ['/authorize'],
+    endpointClass: 'oauth_authorize',
+    // Fail closed rather than count in eventually consistent KV.
+    requireAtomic: true,
   })(c, next);
 });
 app.use('/authorize', authRequestDiagnosticCheckpoint('auth_rate_limit'));
@@ -450,6 +509,9 @@ app.use('/par', async (c, next) => {
   return rateLimitMiddleware({
     ...profile,
     endpoints: ['/par'],
+    endpointClass: 'oauth_par',
+    // Fail closed rather than count in eventually consistent KV.
+    requireAtomic: true,
   })(c, next);
 });
 
@@ -458,6 +520,8 @@ app.use('/oauth/admin-agent/par', async (c, next) => {
   return rateLimitMiddleware({
     ...profile,
     endpoints: ['/oauth/admin-agent/par'],
+    // Fail closed rather than count in eventually consistent KV.
+    requireAtomic: true,
   })(c, next);
 });
 
@@ -466,6 +530,8 @@ app.use('/oauth/admin-agent/authorize', async (c, next) => {
   return rateLimitMiddleware({
     ...profile,
     endpoints: ['/oauth/admin-agent/authorize'],
+    // Fail closed rather than count in eventually consistent KV.
+    requireAtomic: true,
   })(c, next);
 });
 
@@ -474,6 +540,8 @@ app.use('/oauth/admin-agent/login-handoff/*', async (c, next) => {
   return rateLimitMiddleware({
     ...profile,
     endpoints: ['/oauth/admin-agent/login-handoff/consume'],
+    // Fail closed rather than count in eventually consistent KV.
+    requireAtomic: true,
   })(c, next);
 });
 
@@ -490,10 +558,75 @@ app.use(
 );
 app.use('/oauth/admin-agent/authorize', csrfProtectionMiddleware());
 
+// The public statement page reads one statement's text: a cheap read, counted on its own.
+app.use('/api/v1/consent-statements/*', async (c: Context<{ Bindings: Env }>, next: Next) => {
+  const profile = await getRateLimitProfileAsync(c.env, 'moderate');
+  return rateLimitMiddleware({
+    ...profile,
+    endpoints: ['/api/v1/consent-statements/*'],
+    endpointClass: 'public_consent_statement',
+    nonBlockingRead: true,
+  })(c, next);
+});
+
 // Rate limiting for browser guest login.
 app.use('/api/auth/guest/login', async (c, next) => {
   const profile = await getRateLimitProfileAsync(c.env, 'strict');
   return rateLimitMiddleware({ ...profile, endpoints: ['/api/auth/guest/login'] })(c, next);
+});
+
+// Rate limiting for the older anonymous entry points that create state before any proof, matching
+// the Direct Auth routes that do the same (/api/v1/auth/direct/*). Each has its own counter
+// (endpointClass), so none spends the budget of another route or of the class-less limiters.
+// The older passkey registration creates an unproven account; Direct Auth's passkey sign-up start
+// is moderate, and that counter is shared with all other Direct Auth traffic, so a dedicated
+// moderate counter here is no looser than what a sign-up through Direct Auth already gets.
+app.use(
+  '/api/auth/passkeys/register/options',
+  async (c: Context<{ Bindings: Env }>, next: Next) => {
+    const profile = await getRateLimitProfileAsync(c.env, 'moderate');
+    return rateLimitMiddleware({
+      ...profile,
+      endpoints: ['/api/auth/passkeys/register/options'],
+      endpointClass: 'legacy_passkey_register_options',
+    })(c, next);
+  }
+);
+// Sends an email and may create an unproven account: strict, like Direct Auth's email-code send.
+// The per-address budget in the handler stays as it is.
+app.use('/api/auth/email-codes/send', async (c: Context<{ Bindings: Env }>, next: Next) => {
+  const profile = await getRateLimitProfileAsync(c.env, 'strict');
+  return rateLimitMiddleware({
+    ...profile,
+    endpoints: ['/api/auth/email-codes/send'],
+    endpointClass: 'legacy_email_code_send',
+  })(c, next);
+});
+// Anonymous: resolves the DID (an outbound request for some methods) and stores a challenge.
+app.use('/api/auth/dids/challenge', async (c: Context<{ Bindings: Env }>, next: Next) => {
+  const profile = await getRateLimitProfileAsync(c.env, 'moderate');
+  return rateLimitMiddleware({
+    ...profile,
+    endpoints: ['/api/auth/dids/challenge'],
+    endpointClass: 'did_auth_challenge',
+  })(c, next);
+});
+app.use('/api/auth/totp/signup/options', async (c: Context<{ Bindings: Env }>, next: Next) => {
+  const profile = await getRateLimitProfileAsync(c.env, 'moderate');
+  return rateLimitMiddleware({
+    ...profile,
+    endpoints: ['/api/auth/totp/signup/options'],
+    endpointClass: 'totp_signup_options',
+  })(c, next);
+});
+// Writes Durable Object state for every call.
+app.use('/api/flow/init', async (c: Context<{ Bindings: Env }>, next: Next) => {
+  const profile = await getRateLimitProfileAsync(c.env, 'moderate');
+  return rateLimitMiddleware({
+    ...profile,
+    endpoints: ['/api/flow/init'],
+    endpointClass: 'flow_init',
+  })(c, next);
 });
 
 // Rate limiting for directory password login. This endpoint reaches an external connector
@@ -556,14 +689,36 @@ app.use('/api/auth/directory-connectors/heartbeat/*', async (c, next) => {
 app.use(
   '/api/auth/*',
   csrfProtectionMiddleware({
+    isAdditionalAllowedOrigin: registeredRpOrigin,
     excludePaths: ['/api/auth/directory-connectors/heartbeat'],
   })
 );
 app.use('/api/auth/email-codes/verify', authRequestDiagnosticCheckpoint('auth_csrf'));
-app.use('/api/sessions/*', csrfProtectionMiddleware());
-app.use('/api/v1/auth/direct/*', csrfProtectionMiddleware());
-app.use('/api/v1/login/interactions/*', csrfProtectionMiddleware());
+app.use(
+  '/api/sessions/*',
+  csrfProtectionMiddleware({ isAdditionalAllowedOrigin: registeredRpOrigin })
+);
+app.use(
+  '/api/v1/auth/direct/*',
+  csrfProtectionMiddleware({ isAdditionalAllowedOrigin: registeredRpOrigin })
+);
+app.use('/api/v1/login/interactions/*', flowAuthenticationMiddleware);
+app.use('/api/v1/login/interactions/*', async (c, next) =>
+  c.get(FLOW_SESSION_CONTEXT)
+    ? next()
+    : csrfProtectionMiddleware({ isAdditionalAllowedOrigin: registeredRpOrigin })(c, next)
+);
 app.use('/api/v1/login/interactions/start', authRequestDiagnosticCheckpoint('auth_csrf'));
+// A lite tenant's Flow interactions and their email verification challenges are written before
+// any human verification: counted atomically.
+app.use(
+  '/api/v1/login/interactions/start',
+  liteTenantBudget('liteFlowStart', { perIpPerMinute: 30, perTenantPerMinute: 3000 })
+);
+app.use(
+  '/api/v1/login/interactions/:interaction_id/email-verification/challenge',
+  liteTenantBudget('liteFlowEmailChallenge', { perIpPerMinute: 30, perTenantPerMinute: 3000 })
+);
 app.use('/auth/consent', csrfProtectionMiddleware());
 app.use('/api/flow/*', csrfProtectionMiddleware());
 app.use('/api/v1/invitations/email-verification/*', csrfProtectionMiddleware());
@@ -600,14 +755,25 @@ app.get('/par', (c) => {
 });
 
 // Passkey/WebAuthn endpoints
-app.post('/api/auth/passkeys/register/options', passkeyRegisterOptionsHandler);
-app.post('/api/auth/passkeys/register/verify', passkeyRegisterVerifyHandler);
-app.post('/api/auth/passkeys/login/options', passkeyLoginOptionsHandler);
+// The older registration and email-code endpoints create accounts without human verification:
+// a tenant in lite mode refuses them (lite-mode.ts). Passkey sign-in stays for the admin console
+// (passkey.ts limits it to administrators there); its challenges are counted atomically.
+app.post(
+  '/api/auth/passkeys/register/options',
+  refuseForLiteTenant(),
+  passkeyRegisterOptionsHandler
+);
+app.post('/api/auth/passkeys/register/verify', refuseForLiteTenant(), passkeyRegisterVerifyHandler);
+app.post(
+  '/api/auth/passkeys/login/options',
+  liteTenantBudget('litePasskeyOptions', LITE_LEGACY_BUDGET),
+  passkeyLoginOptionsHandler
+);
 app.post('/api/auth/passkeys/login/verify', passkeyLoginVerifyHandler);
 
 // Email Code (OTP) endpoints
-app.post('/api/auth/email-codes/send', emailCodeSendHandler);
-app.post('/api/auth/email-codes/verify', emailCodeVerifyHandler);
+app.post('/api/auth/email-codes/send', refuseForLiteTenant(), emailCodeSendHandler);
+app.post('/api/auth/email-codes/verify', refuseForLiteTenant(), emailCodeVerifyHandler);
 
 // TOTP endpoints
 app.post('/api/auth/totp/login/start', totpLoginStartHandler);
@@ -615,7 +781,8 @@ app.post('/api/auth/totp/login/verify', totpLoginVerifyHandler);
 app.post('/api/auth/totp/signup/options', totpSignupOptionsHandler);
 app.post('/api/auth/totp/signup/activate', totpSignupActivateHandler);
 
-// Directory Password endpoint
+// Directory Password endpoint (not in the lite Login UI)
+app.use('/api/auth/directory-password/*', refuseForLiteTenant());
 app.post('/api/auth/directory-password/login', directoryPasswordLoginHandler);
 app.post(
   '/api/auth/directory-password/migration/passkey/options',
@@ -641,8 +808,9 @@ app.get('/api/auth/directory-relay/connect/:tenantId/:connectorId', directoryRel
 
 // DID Authentication endpoints (Phase 9)
 // Challenge-response pattern for DID-based authentication
-app.post('/api/auth/dids/challenge', didAuthChallengeHandler);
-app.post('/api/auth/dids/verify', didAuthVerifyHandler);
+// DID sign-in is not in the lite Login UI.
+app.post('/api/auth/dids/challenge', refuseForLiteTenant(), didAuthChallengeHandler);
+app.post('/api/auth/dids/verify', refuseForLiteTenant(), didAuthVerifyHandler);
 
 // DID Link Management endpoints (Phase 9)
 // Register new DID to existing account (requires authenticated session)
@@ -655,6 +823,9 @@ app.delete('/api/auth/dids/:did', didUnlinkHandler);
 
 // Browser guest login. The private resume credential is stored only in an HttpOnly cookie.
 app.post('/api/auth/guest/login', guestLoginHandler);
+
+// The lite Login UI's proof of work (a tenant in lite mode only; 404 otherwise).
+app.get('/api/auth/human-verification/pow-challenge', litePowChallengeHandler);
 
 // OAuth Consent endpoints (API)
 app.get('/api/auth/consents', consentGetHandler);
@@ -708,6 +879,7 @@ app.use('/api/v1/auth/direct/email-code/send', async (c, next) => {
   return rateLimitMiddleware({
     ...profile,
     endpoints: ['/api/v1/auth/direct/email-code/send'],
+    endpointClass: 'direct_email_code_send',
   })(c, next);
 });
 
@@ -721,6 +893,7 @@ app.use('/api/v1/auth/direct/*', async (c, next) => {
   return rateLimitMiddleware({
     ...profile,
     endpoints: ['/api/v1/auth/direct'],
+    endpointClass: 'direct_auth',
   })(c, next);
 });
 
@@ -753,6 +926,20 @@ app.post(
   loginRuntimeEmailVerificationChallengeHandler
 );
 app.post('/api/v1/login/interactions/:interaction_id/submit', loginRuntimeInteractionSubmitHandler);
+app.post(
+  '/api/v1/login/interactions/:interaction_id/authenticate',
+  loginRuntimeAuthenticateHandler
+);
+app.post(
+  '/api/v1/login/interactions/:interaction_id/email-verification/send',
+  loginRuntimeEmailSendHandler
+);
+app.post(
+  '/api/v1/login/interactions/:interaction_id/email-verification/verify',
+  loginRuntimeEmailVerifyHandler
+);
+app.post('/api/v1/login/interactions/:interaction_id/back', loginRuntimeInteractionBackHandler);
+app.post('/api/v1/login/interactions/:interaction_id/cancel', loginRuntimeInteractionCancelHandler);
 
 // Passkey Login endpoints
 app.post('/api/v1/auth/direct/passkey/login/start', directPasskeyLoginStartHandler);
@@ -794,8 +981,14 @@ app.post('/api/v1/invitations/email-verification/verify', verifyInvitationEmailC
 // - GET /api/v1/registration-fields  - Fields visible on signup form
 app.get('/api/v1/registration-fields', registrationFieldsHandler);
 
+// Consent statement text (public), for the Login UI's statement page
+// - GET /api/v1/consent-statements/:slug[?version=YYYYMMDD&lang=xx]
+app.get('/api/v1/consent-statements/:slug', publicConsentStatementHandler);
+
 // Flow Engine API
 // Track C: Flow-based authentication with UIContract
+// Legacy Flow API: scheduled for removal. Admin Console and current SDKs use
+// /api/v1/login/interactions/* above, backed by published flow_versions/flow_assignments.
 app.route('/api/flow', flowApi);
 
 // Initial Admin Setup routes
@@ -808,6 +1001,8 @@ app.route('/', setupApp);
 // Endpoints: /api/admin/setup-token/*
 app.route('/', adminSetupApiApp);
 app.route('/', adminInvitationEnrollmentApp);
+app.route('/', adminWalletLoginApp);
+app.route('/', adminSignInMethodsApp);
 
 // Logout error page - displayed when logout validation fails
 // Per OIDC RP-Initiated Logout spec, OP SHOULD display an error page when:
@@ -852,3 +1047,4 @@ app.fetch = (request, env, context) =>
 export default app;
 export { DirectoryConnectorRelay } from './directory-connector-relay';
 export { RuntimeSmokeEntrypoint } from '@authrim/ar-lib-core';
+export { LiteTxnEntrypoint } from './lite-txn-entrypoint';

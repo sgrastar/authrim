@@ -4,11 +4,14 @@ import {
   persistAccountEmailMutation,
 } from '../../services/account-webhook-snapshots';
 import type { AccountRegistrationState } from '../../services/guest-lifecycle';
+import type { AccountRegistrationPendingMark } from '../../services/account-registration-pending-mark';
 import type { DatabaseAdapter } from '../../db/adapter';
 import { getCurrentTimestamp } from '../base';
 import { createLogger } from '../../utils/logger';
 import {
+  CanonicalAccountRemovedError,
   CanonicalIdentityRepository,
+  isRemovedLifecycleState,
   type CanonicalIdentityGraph,
   type CreateProfileAttributeValueInput,
   type IdentityLifecycleState,
@@ -38,6 +41,8 @@ export interface CanonicalRuntimeUserWriteInput {
   inlineProfileFields?: Record<string, string | number | boolean | null>;
   addressJson?: string | null;
   customAttributesJson?: string | null;
+  /** A sign-up's account made before it is proven: marked with it (only when it is created). */
+  registrationPending?: AccountRegistrationPendingMark;
 }
 
 export interface CanonicalRuntimeUserWriteResult {
@@ -155,6 +160,9 @@ export class CanonicalRuntimeUserWriter {
           locale: null,
           zoneinfo: null,
         },
+        ...(input.registrationPending
+          ? { registrationPending: { userId: input.userId, mark: input.registrationPending } }
+          : {}),
       },
       directoryPublication
     );
@@ -202,6 +210,10 @@ export class CanonicalRuntimeUserWriter {
     if (!account) {
       return this.createFromRuntimeUserInternal(input);
     }
+    // An account being deleted (or deleted) is not written back to life, nor given PII again.
+    if (isRemovedLifecycleState(account.lifecycle_state)) {
+      throw new CanonicalAccountRemovedError();
+    }
 
     const lifecycleState = toLifecycleState(input.active);
     const accountRuntimeUpdate: {
@@ -216,7 +228,15 @@ export class CanonicalRuntimeUserWriter {
     if (Object.keys(accountMetadata).length > 0) {
       accountRuntimeUpdate.metadata = accountMetadata;
     }
-    await this.repository.updateAccountRuntimeFields(account.id, accountRuntimeUpdate);
+    // Refused once a deletion began since the read above (its lifecycle guard): nothing more is
+    // written, the profile values least of all.
+    if (!(await this.repository.updateAccountRuntimeFields(account.id, accountRuntimeUpdate))) {
+      const now = await this.repository.findAccountById(account.id, { includeInactive: true });
+      // A row gone since the read is no account to write to either.
+      if (!now || isRemovedLifecycleState(now.lifecycle_state)) {
+        throw new CanonicalAccountRemovedError();
+      }
+    }
     if (account.primary_subject_id) {
       await this.repository.updateSubjectRuntimeFields(account.primary_subject_id, {
         lifecycleState,
@@ -250,6 +270,19 @@ export class CanonicalRuntimeUserWriter {
     };
   }
 
+  /** Whether an existing runtime user has a profile that `updateProfileFields` can write. */
+  async hasProfile(userId: string): Promise<boolean> {
+    const account = await this.repository.findAccountByLegacyUserId(userId, {
+      includeInactive: true,
+      consistencyClass: 'primary_required',
+    });
+    if (!account?.primary_subject_id) return false;
+    const profiles = await this.repository.findProfilesForSubject(account.primary_subject_id, {
+      includeInactive: true,
+    });
+    return profiles.length > 0;
+  }
+
   /**
    * Write only the given profile fields of an existing runtime user, leaving its lifecycle,
    * labels, contacts and other attributes as they are. False when the user has no profile.
@@ -266,6 +299,10 @@ export class CanonicalRuntimeUserWriter {
     if (!account?.primary_subject_id) {
       return false;
     }
+    // An account being deleted (or deleted) gets no profile values again.
+    if (isRemovedLifecycleState(account.lifecycle_state)) {
+      throw new CanonicalAccountRemovedError();
+    }
     const profile = (
       await this.repository.findProfilesForSubject(account.primary_subject_id, {
         includeInactive: true,
@@ -273,6 +310,12 @@ export class CanonicalRuntimeUserWriter {
     )[0];
     if (!profile) {
       return false;
+    }
+    // Read again just before the values are written: a deletion that began since the read above
+    // stops it. (The PII database's erasure fence refuses what would still slip between.)
+    const current = await this.repository.findAccountById(account.id, { includeInactive: true });
+    if (!current || isRemovedLifecycleState(current.lifecycle_state)) {
+      throw new CanonicalAccountRemovedError();
     }
     const fields = Object.keys(input.values) as CanonicalSensitiveUserField[];
     await this.upsertPiiProfileAttributeRefs(
@@ -285,6 +328,22 @@ export class CanonicalRuntimeUserWriter {
       },
       profile.id
     );
+    // Email is a contact point, not a profile attribute. A newly supplied address must
+    // remain unverified until the caller has verified ownership of that address.
+    if (input.values.email !== undefined) {
+      await this.upsertContactRefs(
+        {
+          userId: input.userId,
+          tenantId: input.tenantId,
+          active: account.lifecycle_state === 'active',
+          piiFields: { email: true },
+          sensitiveValues: { email: input.values.email },
+          emailVerified: false,
+        },
+        account.primary_subject_id,
+        account.id
+      );
+    }
     return true;
   }
 
@@ -311,7 +370,8 @@ export class CanonicalRuntimeUserWriter {
     );
     if (!accountTransitioned) throw new Error('account_deletion_not_admitted');
     if (account.primary_subject_id) {
-      await this.repository.transitionSubjectLifecycle(account.primary_subject_id, 'deleted');
+      // Kept when another live account shares it (see deleteSubjectWithAccount).
+      await this.repository.deleteSubjectWithAccount(account.primary_subject_id, account.id);
     }
     await this.sensitiveValueAdapter.execute(
       `UPDATE identity_sensitive_values SET lifecycle_state = ?, updated_at = ?

@@ -37,7 +37,7 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
     // As the resolver does: the tenant's Core database for a tenant, DB_ADMIN without one.
     resolveAuthCorePersistenceAdapterFromEnv: vi.fn(
       async (env: Env, partition: string, options?: { tenantId?: string }) => {
-        if (!options?.tenantId) return actual.ensureDatabaseAdapter(env.DB_ADMIN!, partition);
+        if (!options?.tenantId) return actual.ensureDatabaseAdapter(env.DB_ADMIN, partition);
         mocks.beforeTenantResolve?.(partition);
         return mocks.core;
       }
@@ -60,6 +60,7 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
 vi.mock('@authrim/ar-lib-core/services/log-iceberg-read', async (original) => ({
   ...(await original<typeof import('@authrim/ar-lib-core/services/log-iceberg-read')>()),
   readLogIcebergDataset: (_env: Env, input: LogIcebergReadScope) => auditReader.readDataset(input),
+  readLogIcebergNewestFirstPage: async () => null,
 }));
 
 vi.mock('../admin-tenant-access', async (importOriginal) => ({
@@ -82,6 +83,9 @@ import { processPendingGenericAdminJobs } from '../admin-job-executor';
 import { deleteTenantAdminJobs, processPendingTenantDeletionJobs } from '../tenant-deletion-jobs';
 import { processPendingSupportOpsSnapshotJobs } from '../support-ops';
 import { createAuditLogFromContext, ensureDatabaseAdapter } from '@authrim/ar-lib-core';
+
+// Admin operations are recorded through the forwarding shim (see the helper).
+vi.mock('../admin-operation-audit', () => import('./helpers/legacy-admin-audit-shim'));
 
 const REPO_ROOT = resolve(__dirname, '../../../..');
 const logger = { info: vi.fn(), error: vi.fn(), warn: vi.fn() };
@@ -292,7 +296,7 @@ describe('tenant lifecycle validation', () => {
         `INSERT INTO admin_jobs (id, tenant_id, job_type, status, config, error_code, created_by,
            created_at, updated_at)
          VALUES ('legacy-1', 'tenant-a', 'tenants/lifecycle-validation', 'failed', ?, 'admin_job_store_moved',
-           'admin-1', 5, 5)`
+           'admin-1', 10, 10)`
       )
       .run(
         JSON.stringify({

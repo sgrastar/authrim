@@ -1,7 +1,17 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { createLogIcebergReadPort } from '../log-iceberg-read';
+import {
+  normalizeArchiveReadConcurrency,
+  type IcebergObjectStore,
+} from '@authrim/ar-lib-logging/iceberg';
+import {
+  createLogIcebergReadPort,
+  LOG_ICEBERG_READ_WINDOW_MARGIN_MS,
+  logIcebergWindowPruning,
+  resolveLogIcebergReadWindowMargin,
+} from '../log-iceberg-read';
 import { exportLogIcebergBatch } from '../log-iceberg-export';
 import { icebergFixture } from './log-iceberg-test-fixture';
+import { resolvePlatformSettingsWithSources } from '../effective-settings';
 
 describe('authorized new-format staging/Iceberg reader (real SQL/Parquet)', () => {
   let f: Awaited<ReturnType<typeof icebergFixture>>;
@@ -43,6 +53,62 @@ describe('authorized new-format staging/Iceberg reader (real SQL/Parquet)', () =
     expect(after.rows).toEqual(before.rows);
     expect(after.hasArchive).toBe(true);
     expect(f.db.prepare('SELECT COUNT(*) AS n FROM audit_log').get()?.n).toBe(0);
+  });
+  it('passes the configured read concurrency to the archive reader and keeps the rows identical', async () => {
+    await f.staging.put('tenant-a', await f.record());
+    await exportLogIcebergBatch(f.config, f.ports);
+    const peaks: number[] = [];
+    const counting = (readConcurrency?: number) => {
+      let active = 0;
+      let peak = 0;
+      peaks.push(0);
+      const index = peaks.length - 1;
+      return port({
+        ...(readConcurrency === undefined ? {} : { readConcurrency }),
+        store: (table) => {
+          const inner: IcebergObjectStore = f.ports.store(table);
+          const track = async <T>(fn: () => Promise<T>): Promise<T> => {
+            peak = Math.max(peak, ++active);
+            peaks[index] = peak;
+            try {
+              return await fn();
+            } finally {
+              active--;
+            }
+          };
+          const unsupported = () => Promise.reject(new Error('unsupported'));
+          return {
+            ...inner,
+            read: (path, max) => track(() => inner.read(path, max)),
+            ...(inner.size
+              ? { size: (path: string) => track(() => inner.size?.(path) ?? unsupported()) }
+              : {}),
+            ...(inner.readRange
+              ? {
+                  readRange: (path: string, start: number, len: number) =>
+                    track(() => inner.readRange?.(path, start, len) ?? unsupported()),
+                }
+              : {}),
+          };
+        },
+      });
+    };
+    const serial = await counting(1).readDataset(scope());
+    const dflt = await counting().readDataset(scope());
+    expect(dflt.rows).toEqual(serial.rows);
+    expect(peaks[0]).toBe(1);
+  });
+  it('resolves the read concurrency as KV, then env, then 4; the reader clamps what it gets', async () => {
+    const read = async (env: Record<string, unknown>) =>
+      (await resolvePlatformSettingsWithSources(env, 'log-storage', {})).values[
+        'log-storage.archive_read_concurrency'
+      ];
+    expect(await read({})).toBe(4);
+    expect(await read({ AUTHRIM_LOG_ARCHIVE_READ_CONCURRENCY: '6' })).toBe(6);
+    expect(
+      normalizeArchiveReadConcurrency(await read({ AUTHRIM_LOG_ARCHIVE_READ_CONCURRENCY: '99' }))
+    ).toBe(8);
+    expect(await read({ AUTHRIM_LOG_ARCHIVE_READ_CONCURRENCY: 'abc' })).toBe(4);
   });
   it('does not re-stage an already archived logical event with another encryption nonce', async () => {
     const original = await f.record();
@@ -187,5 +253,45 @@ describe('authorized new-format staging/Iceberg reader (real SQL/Parquet)', () =
       }
     );
     await expect(reader.readDataset(scope())).rejects.toThrow('Archive physical mode mismatch');
+  });
+});
+
+describe('Pipeline read window pruning options', () => {
+  const day = 86_400_000;
+  const from = 1_800_000_000_000;
+  const margin = LOG_ICEBERG_READ_WINDOW_MARGIN_MS;
+  const DATASET = 'core.audit_log';
+  it('never prunes datasets whose event_at is supplied by the sender', () => {
+    for (const dataset of ['diagnostic.diagnostic_log', 'pii.pii_log', undefined])
+      expect(logIcebergWindowPruning('pipeline', from, margin, undefined, dataset)).toEqual({});
+    for (const dataset of ['core.audit_log', 'admin.admin_audit_log', 'runtime.system_events'])
+      expect(logIcebergWindowPruning('pipeline', from, margin, undefined, dataset)).not.toEqual({});
+  });
+  it('bounds a pipeline window by fromMs minus the skew margin', () => {
+    expect(logIcebergWindowPruning('pipeline', from, margin, undefined, DATASET)).toEqual({
+      providerIngestedAtFrom: from - margin,
+      dataManifestsAddedFrom: from - margin,
+    });
+    expect(logIcebergWindowPruning('pipeline', from - 7 * day, margin, undefined, DATASET)).toEqual(
+      {
+        providerIngestedAtFrom: from - 7 * day - margin,
+        dataManifestsAddedFrom: from - 7 * day - margin,
+      }
+    );
+  });
+  it('never prunes without a window, for single-event reads, scheduled mode or a disabled margin', () => {
+    expect(logIcebergWindowPruning('pipeline', undefined, margin, undefined, DATASET)).toEqual({});
+    expect(logIcebergWindowPruning('pipeline', from, margin, 'event-1', DATASET)).toEqual({});
+    expect(logIcebergWindowPruning('scheduled', from, margin, undefined, DATASET)).toEqual({});
+    expect(logIcebergWindowPruning('pipeline', from, null, undefined, DATASET)).toEqual({});
+    expect(logIcebergWindowPruning('pipeline', margin, margin, undefined, DATASET)).toEqual({});
+    expect(logIcebergWindowPruning('pipeline', 0, margin, undefined, DATASET)).toEqual({});
+  });
+  it('resolves the margin override safely', () => {
+    expect(resolveLogIcebergReadWindowMargin(undefined)).toBe(margin);
+    expect(resolveLogIcebergReadWindowMargin('3600000')).toBe(3_600_000);
+    expect(resolveLogIcebergReadWindowMargin('off')).toBeNull();
+    for (const bad of ['0', '59999', '-5', '1.5', 'abc', '604800001'])
+      expect(resolveLogIcebergReadWindowMargin(bad)).toBe(margin);
   });
 });

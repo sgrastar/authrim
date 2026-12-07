@@ -1,10 +1,18 @@
+import { storedClientKeySettingsProblem } from './admin-client-advanced';
+import {
+  clientEnableBlockers,
+  requiresClientConfigurationValidation,
+} from './client-configuration';
+import {
+  classifyClientTrustTransition,
+  clientTrustDigest,
+  clientTrustSettings,
+  requireClientTrustStepUp,
+} from './client-trust';
 import { Context } from 'hono';
 import type {
   ClientTrustPolicyTargetType,
-  ConsentPolicyCheckboxMode,
-  ConsentPolicyItemBindingType,
-  ConsentPolicyRequirement,
-  ConsentPolicyVersionMode,
+  PreparedStatement,
   Env,
   SignInConfirmationMode,
 } from '@authrim/ar-lib-core';
@@ -12,25 +20,12 @@ import {
   createAuthContextFromHono,
   getLogger,
   getTenantIdFromContext,
-  validateVersionFormat,
+  invalidateClientCache,
+  getWebOriginRegistry,
 } from '@authrim/ar-lib-core';
 
 type Row = Record<string, unknown>;
-type ExistingTable = 'consent_policies' | 'consent_statements';
 
-const REQUIREMENTS = new Set<ConsentPolicyRequirement>(['required', 'optional', 'hidden']);
-const VERSION_MODES = new Set<ConsentPolicyVersionMode>(['current', 'fixed', 'minimum']);
-const CHECKBOX_MODES = new Set<ConsentPolicyCheckboxMode>(['none', 'required', 'optional']);
-const BINDING_TYPES = new Set<ConsentPolicyItemBindingType>([
-  'subject',
-  'scope',
-  'claim',
-  'saml_attribute',
-  'destination_field_set',
-  'identity_schema',
-  'destination_field_mapping_set',
-  'user_decision',
-]);
 const TRUST_TARGET_TYPES = new Set<ClientTrustPolicyTargetType>(['oidc_client', 'saml_sp']);
 const SIGN_IN_MODES = new Set<SignInConfirmationMode>(['disabled', 'first_time', 'every_time']);
 
@@ -57,11 +52,6 @@ function readBool(value: unknown, fallback = false): boolean {
   if (typeof value === 'boolean') return value;
   if (typeof value === 'number') return value !== 0;
   return fallback;
-}
-
-function readNonNegativeInteger(value: unknown, fallback: number): number {
-  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) return fallback;
-  return value;
 }
 
 function readIntegerInRange(
@@ -104,343 +94,6 @@ async function hasEnabledAppLogin(env: Env, tenantId: string, clientId: string):
     !Array.isArray(parsed) &&
     (parsed as Record<string, unknown>)['client.app_login_enabled'] === true
   );
-}
-
-async function rowExists(
-  c: Context<{ Bindings: Env }>,
-  table: ExistingTable,
-  tenantId: string,
-  id: string
-): Promise<boolean> {
-  const authCtx = createAuthContextFromHono(c, tenantId);
-  const sql =
-    table === 'consent_policies'
-      ? `SELECT id FROM consent_policies WHERE id = ? AND tenant_id = ?`
-      : `SELECT id FROM consent_statements WHERE id = ? AND tenant_id = ?`;
-  const rows = await authCtx.coreAdapter.query(sql, [id, tenantId]);
-  return rows.length > 0;
-}
-
-async function fetchPolicyItems(c: Context<{ Bindings: Env }>, tenantId: string, policyId: string) {
-  const authCtx = createAuthContextFromHono(c, tenantId);
-  return authCtx.coreAdapter.query(
-    `SELECT i.*, s.slug AS statement_slug, s.category AS statement_category
-       FROM consent_policy_items i
-       JOIN consent_statements s ON s.id = i.statement_id AND s.tenant_id = i.tenant_id
-      WHERE i.tenant_id = ? AND i.policy_id = ?
-      ORDER BY i.display_order ASC, i.created_at ASC`,
-    [tenantId, policyId]
-  );
-}
-
-export async function adminConsentPoliciesListHandler(c: Context<{ Bindings: Env }>) {
-  const log = getLogger(c).module('ADMIN_CONSENT_POLICIES');
-  try {
-    const tenantId = getTenantIdFromContext(c);
-    const authCtx = createAuthContextFromHono(c, tenantId);
-    const rows = await authCtx.coreAdapter.query(
-      `SELECT p.*,
-              COUNT(i.id) AS item_count
-         FROM consent_policies p
-         LEFT JOIN consent_policy_items i ON i.policy_id = p.id AND i.tenant_id = p.tenant_id
-        WHERE p.tenant_id = ?
-        GROUP BY p.id
-        ORDER BY p.updated_at DESC`,
-      [tenantId]
-    );
-    return c.json({ policies: rows });
-  } catch (error) {
-    log.error('Failed to list consent policies', { action: 'list' }, error as Error);
-    return c.json(
-      { error: 'server_error', error_description: 'Failed to list consent policies' },
-      500
-    );
-  }
-}
-
-export async function adminConsentPolicyGetHandler(c: Context<{ Bindings: Env }>) {
-  const log = getLogger(c).module('ADMIN_CONSENT_POLICIES');
-  try {
-    const tenantId = getTenantIdFromContext(c);
-    const authCtx = createAuthContextFromHono(c, tenantId);
-    const id = c.req.param('id')!;
-    const rows = await authCtx.coreAdapter.query(
-      `SELECT * FROM consent_policies WHERE id = ? AND tenant_id = ?`,
-      [id, tenantId]
-    );
-    if (rows.length === 0) return notFound(c, 'Consent policy not found');
-
-    const items = await fetchPolicyItems(c, tenantId, id);
-    return c.json({ policy: rows[0], items });
-  } catch (error) {
-    log.error('Failed to get consent policy', { action: 'get' }, error as Error);
-    return c.json(
-      { error: 'server_error', error_description: 'Failed to get consent policy' },
-      500
-    );
-  }
-}
-
-export async function adminConsentPolicyCreateHandler(c: Context<{ Bindings: Env }>) {
-  const log = getLogger(c).module('ADMIN_CONSENT_POLICIES');
-  try {
-    const tenantId = getTenantIdFromContext(c);
-    const authCtx = createAuthContextFromHono(c, tenantId);
-    const body = await c.req.json<Row>();
-    const displayName = readTrimmed(body.display_name);
-    if (!displayName) return invalid(c, 'display_name is required');
-
-    const id = crypto.randomUUID();
-    const name = `policy-${id}`;
-    const now = Date.now();
-    await authCtx.coreAdapter.execute(
-      `INSERT INTO consent_policies
-       (id, tenant_id, name, display_name, description, is_active, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        id,
-        tenantId,
-        name,
-        displayName,
-        readOptionalString(body.description),
-        readBool(body.is_active, true) ? 1 : 0,
-        now,
-        now,
-      ]
-    );
-
-    const rows = await authCtx.coreAdapter.query(
-      `SELECT * FROM consent_policies WHERE id = ? AND tenant_id = ?`,
-      [id, tenantId]
-    );
-    return c.json({ policy: rows[0] }, 201);
-  } catch (error) {
-    log.error('Failed to create consent policy', { action: 'create' }, error as Error);
-    return c.json(
-      { error: 'server_error', error_description: 'Failed to create consent policy' },
-      500
-    );
-  }
-}
-
-export async function adminConsentPolicyUpdateHandler(c: Context<{ Bindings: Env }>) {
-  const log = getLogger(c).module('ADMIN_CONSENT_POLICIES');
-  try {
-    const tenantId = getTenantIdFromContext(c);
-    const authCtx = createAuthContextFromHono(c, tenantId);
-    const id = c.req.param('id')!;
-    const body = await c.req.json<Row>();
-    const existing = await authCtx.coreAdapter.query(
-      `SELECT id FROM consent_policies WHERE id = ? AND tenant_id = ?`,
-      [id, tenantId]
-    );
-    if (existing.length === 0) return notFound(c, 'Consent policy not found');
-
-    const sets: string[] = [];
-    const params: unknown[] = [];
-    const displayName = readTrimmed(body.display_name);
-    if (displayName !== undefined) {
-      sets.push('display_name = ?');
-      params.push(displayName);
-    }
-    if (body.description !== undefined) {
-      sets.push('description = ?');
-      params.push(readOptionalString(body.description));
-    }
-    if (body.is_active !== undefined) {
-      sets.push('is_active = ?');
-      params.push(readBool(body.is_active) ? 1 : 0);
-    }
-    if (sets.length === 0) return invalid(c, 'No fields to update');
-    sets.push('updated_at = ?');
-    params.push(Date.now(), id, tenantId);
-    await authCtx.coreAdapter.execute(
-      `UPDATE consent_policies SET ${sets.join(', ')} WHERE id = ? AND tenant_id = ?`,
-      params
-    );
-    return adminConsentPolicyGetHandler(c);
-  } catch (error) {
-    log.error('Failed to update consent policy', { action: 'update' }, error as Error);
-    return c.json(
-      { error: 'server_error', error_description: 'Failed to update consent policy' },
-      500
-    );
-  }
-}
-
-export async function adminConsentPolicyDeleteHandler(c: Context<{ Bindings: Env }>) {
-  const log = getLogger(c).module('ADMIN_CONSENT_POLICIES');
-  try {
-    const tenantId = getTenantIdFromContext(c);
-    const authCtx = createAuthContextFromHono(c, tenantId);
-    const id = c.req.param('id')!;
-    await authCtx.coreAdapter.execute(
-      `DELETE FROM consent_policies WHERE id = ? AND tenant_id = ?`,
-      [id, tenantId]
-    );
-    return c.json({ success: true });
-  } catch (error) {
-    log.error('Failed to delete consent policy', { action: 'delete' }, error as Error);
-    return c.json(
-      { error: 'server_error', error_description: 'Failed to delete consent policy' },
-      500
-    );
-  }
-}
-
-export async function adminConsentPolicyItemsReplaceHandler(c: Context<{ Bindings: Env }>) {
-  const log = getLogger(c).module('ADMIN_CONSENT_POLICIES');
-  try {
-    const tenantId = getTenantIdFromContext(c);
-    const authCtx = createAuthContextFromHono(c, tenantId);
-    const policyId = c.req.param('id')!;
-    if (!(await rowExists(c, 'consent_policies', tenantId, policyId))) {
-      return notFound(c, 'Consent policy not found');
-    }
-
-    const body = await c.req.json<{ items?: Row[] }>();
-    const items = Array.isArray(body.items) ? body.items : [];
-    const now = Date.now();
-    const normalizedItems: Array<{
-      statementId: string;
-      requirement: string;
-      versionMode: string;
-      versionId: string | null;
-      minVersion: string | null;
-      checkboxMode: string;
-      checkboxDefaultChecked: number;
-      bindingType: string | null;
-      bindingValue: string | null;
-      evidenceProfile: string | null;
-      languageFallback: string | null;
-      displayOrder: number;
-    }> = [];
-    const seenStatementIds = new Set<string>();
-
-    for (const [index, item] of items.entries()) {
-      const statementId = readTrimmed(item.statement_id);
-      if (!statementId) return invalid(c, 'items[].statement_id is required');
-      if (seenStatementIds.has(statementId)) {
-        return invalid(c, `Duplicate consent statement: ${statementId}`);
-      }
-      seenStatementIds.add(statementId);
-      if (!(await rowExists(c, 'consent_statements', tenantId, statementId))) {
-        return invalid(c, `Unknown consent statement: ${statementId}`);
-      }
-
-      const requirement = readTrimmed(item.requirement) ?? 'required';
-      const versionMode = readTrimmed(item.version_mode) ?? 'current';
-      const checkboxMode = readTrimmed(item.checkbox_mode) ?? 'required';
-      if (!REQUIREMENTS.has(requirement as ConsentPolicyRequirement)) {
-        return invalid(c, 'items[].requirement must be required, optional, or hidden');
-      }
-      if (!VERSION_MODES.has(versionMode as ConsentPolicyVersionMode)) {
-        return invalid(c, 'items[].version_mode must be current, fixed, or minimum');
-      }
-      if (!CHECKBOX_MODES.has(checkboxMode as ConsentPolicyCheckboxMode)) {
-        return invalid(c, 'items[].checkbox_mode must be none, required, or optional');
-      }
-
-      const minVersion = readOptionalString(item.min_version);
-      if (minVersion && !validateVersionFormat(minVersion)) {
-        return invalid(c, 'items[].min_version must be YYYYMMDD format');
-      }
-      if (versionMode === 'minimum' && !minVersion) {
-        return invalid(c, 'items[].min_version is required when version_mode is minimum');
-      }
-
-      const versionId = readOptionalString(item.version_id);
-      if (versionMode === 'fixed') {
-        if (!versionId) {
-          return invalid(c, 'items[].version_id is required when version_mode is fixed');
-        }
-        const versionRows = await authCtx.coreAdapter.query(
-          `SELECT id FROM consent_statement_versions
-            WHERE id = ? AND tenant_id = ? AND statement_id = ?`,
-          [versionId, tenantId, statementId]
-        );
-        if (versionRows.length === 0) {
-          return invalid(
-            c,
-            'items[].version_id must reference a version of the selected statement'
-          );
-        }
-      }
-      const bindingType = readOptionalString(item.binding_type);
-      if (bindingType && !BINDING_TYPES.has(bindingType as ConsentPolicyItemBindingType)) {
-        return invalid(
-          c,
-          'items[].binding_type must be subject, scope, claim, saml_attribute, destination_field_set, identity_schema, destination_field_mapping_set, or user_decision'
-        );
-      }
-
-      normalizedItems.push({
-        statementId,
-        requirement,
-        versionMode,
-        versionId: versionMode === 'fixed' ? versionId : null,
-        minVersion: versionMode === 'minimum' ? minVersion : null,
-        checkboxMode,
-        checkboxDefaultChecked: readBool(item.checkbox_default_checked) ? 1 : 0,
-        bindingType,
-        bindingValue: readOptionalString(item.binding_value),
-        evidenceProfile: readOptionalString(item.evidence_profile),
-        languageFallback: readOptionalString(item.language_fallback),
-        displayOrder: readNonNegativeInteger(item.display_order, index),
-      });
-    }
-
-    await authCtx.coreAdapter.execute(
-      `DELETE FROM consent_policy_items WHERE tenant_id = ? AND policy_id = ?`,
-      [tenantId, policyId]
-    );
-
-    for (const item of normalizedItems) {
-      await authCtx.coreAdapter.execute(
-        `INSERT INTO consent_policy_items
-         (id, tenant_id, policy_id, statement_id, requirement, version_mode, version_id,
-          min_version, checkbox_mode, checkbox_default_checked, binding_type, binding_value,
-          evidence_profile, language_fallback, display_order, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [
-          crypto.randomUUID(),
-          tenantId,
-          policyId,
-          item.statementId,
-          item.requirement,
-          item.versionMode,
-          item.versionId,
-          item.minVersion,
-          item.checkboxMode,
-          item.checkboxDefaultChecked,
-          item.bindingType,
-          item.bindingValue,
-          item.evidenceProfile,
-          item.languageFallback,
-          item.displayOrder,
-          now,
-          now,
-        ]
-      );
-    }
-
-    await authCtx.coreAdapter.execute(
-      `UPDATE consent_policies SET updated_at = ? WHERE tenant_id = ? AND id = ?`,
-      [now, tenantId, policyId]
-    );
-
-    return c.json({ items: await fetchPolicyItems(c, tenantId, policyId) });
-  } catch (error) {
-    log.error(
-      'Failed to replace consent policy items',
-      { action: 'replace_items' },
-      error as Error
-    );
-    return c.json(
-      { error: 'server_error', error_description: 'Failed to replace consent policy items' },
-      500
-    );
-  }
 }
 
 export async function adminClientTrustPoliciesListHandler(c: Context<{ Bindings: Env }>) {
@@ -487,58 +140,129 @@ export async function adminClientTrustPolicyUpsertHandler(c: Context<{ Bindings:
         'An active first-party Client Trust Policy is required while App Login is enabled'
       );
     }
+    const client =
+      targetType === 'oidc_client'
+        ? await authCtx.repositories.client.findByClientId(targetId)
+        : null;
+    if (targetType === 'oidc_client' && !client) return notFound(c, 'OIDC client was not found');
     const name = `${targetType}-${targetId}-trust`;
-    const displayName = readTrimmed(body.display_name) ?? name;
-    const now = Date.now();
-    const existing = await authCtx.coreAdapter.query(
-      `SELECT id FROM client_trust_policies
-        WHERE tenant_id = ? AND target_type = ? AND target_id = ?`,
+    const policy = {
+      name,
+      display_name: readTrimmed(body.display_name) ?? name,
+      description: readOptionalString(body.description),
+      first_party: readBool(body.first_party) ? 1 : 0,
+      trusted: readBool(body.trusted) ? 1 : 0,
+      skip_authorization_consent: readBool(body.skip_authorization_consent) ? 1 : 0,
+      is_active: readBool(body.is_active, true) ? 1 : 0,
+    };
+    const previous = await authCtx.coreAdapter.queryOne<Row>(
+      'SELECT * FROM client_trust_policies WHERE tenant_id = ? AND target_type = ? AND target_id = ?',
       [tenantId, targetType, targetId]
     );
-    const values = [
-      name,
-      displayName,
-      readOptionalString(body.description),
-      readBool(body.first_party) ? 1 : 0,
-      readBool(body.trusted) ? 1 : 0,
-      readBool(body.skip_authorization_consent) ? 1 : 0,
-      readBool(body.is_active, true) ? 1 : 0,
-      now,
-      tenantId,
-      targetType,
-      targetId,
-    ];
-    if (existing.length > 0) {
-      await authCtx.coreAdapter.execute(
-        `UPDATE client_trust_policies
-            SET name = ?, display_name = ?, description = ?, first_party = ?, trusted = ?,
-                skip_authorization_consent = ?, is_active = ?, updated_at = ?
-          WHERE tenant_id = ? AND target_type = ? AND target_id = ?`,
-        values
-      );
-    } else {
-      await authCtx.coreAdapter.execute(
-        `INSERT INTO client_trust_policies
-         (id, tenant_id, name, display_name, description, target_type, target_id,
-          first_party, trusted, skip_authorization_consent, is_active, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [
+    if (client) {
+      const trustSettings = (row: Row | null) =>
+        row
+          ? {
+              first_party: readBool(row.first_party),
+              trusted: readBool(row.trusted),
+              skip_authorization_consent: readBool(row.skip_authorization_consent),
+              is_active: readBool(row.is_active, true),
+            }
+          : null;
+      const level = classifyClientTrustTransition({
+        before: { ...client, trust_policy: trustSettings(previous) },
+        after: { ...client, trust_policy: trustSettings(policy) },
+      });
+      if (requiresClientConfigurationValidation(client.enabled, level)) {
+        const missing = clientEnableBlockers(client);
+        if (missing.length)
+          return c.json({ error: 'client_configuration_required_to_enable', missing }, 400);
+        const keyError = await storedClientKeySettingsProblem(
+          client,
+          client.token_endpoint_auth_method,
+          true,
+          true
+        );
+        if (keyError) return c.json({ error: 'invalid_request', error_description: keyError }, 400);
+      }
+    }
+    if (client?.enabled) {
+      const refused = await requireClientTrustStepUp(c, {
+        tenantId,
+        targetIds: [targetId],
+        level: 'L2',
+        resourceVersion: String(client.updated_at),
+        params: {
+          action: 'client.trust_policy.upsert',
+          enabled: true,
+          expected_updated_at: client.updated_at,
+          trust_sha256: await clientTrustDigest(policy),
+          effective_trust_sha256: await clientTrustDigest({
+            ...clientTrustSettings(client),
+            web_origin_registry: await getWebOriginRegistry(
+              c.env,
+              tenantId,
+              targetId,
+              authCtx.coreAdapter,
+              { bypassCache: true }
+            ),
+            trust_policy: { ...previous, ...policy },
+          }),
+        },
+      });
+      if (refused) return refused;
+    }
+    const now = Date.now();
+    const guard = client
+      ? 'EXISTS (SELECT 1 FROM oauth_clients WHERE tenant_id = ? AND client_id = ? AND updated_at = ?)'
+      : '1 = 1';
+    const guardParams = client ? [tenantId, targetId, client.updated_at] : [];
+    const statements: PreparedStatement[] = [];
+    if (client && authCtx.coreAdapter.getType() === 'postgres')
+      statements.push({
+        sql: 'SELECT 1 FROM oauth_clients WHERE tenant_id = ? AND client_id = ? AND updated_at = ? FOR UPDATE',
+        params: guardParams,
+      });
+    if (previous)
+      statements.push({
+        sql: `UPDATE client_trust_policies SET name = ?, display_name = ?, description = ?, first_party = ?, trusted = ?,
+        skip_authorization_consent = ?, is_active = ?, updated_at = ?
+        WHERE tenant_id = ? AND target_type = ? AND target_id = ? AND ${guard}`,
+        params: [...Object.values(policy), now, tenantId, targetType, targetId, ...guardParams],
+      });
+    else
+      statements.push({
+        sql: `INSERT INTO client_trust_policies (id, tenant_id, name, display_name, description, target_type, target_id,
+        first_party, trusted, skip_authorization_consent, is_active, created_at, updated_at)
+        SELECT CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT),
+          CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS INTEGER), CAST(? AS INTEGER), CAST(? AS INTEGER),
+          CAST(? AS INTEGER), CAST(? AS BIGINT), CAST(? AS BIGINT) WHERE ${guard}`,
+        params: [
           crypto.randomUUID(),
           tenantId,
-          name,
-          displayName,
-          readOptionalString(body.description),
+          policy.name,
+          policy.display_name,
+          policy.description,
           targetType,
           targetId,
-          readBool(body.first_party) ? 1 : 0,
-          readBool(body.trusted) ? 1 : 0,
-          readBool(body.skip_authorization_consent) ? 1 : 0,
-          readBool(body.is_active, true) ? 1 : 0,
+          policy.first_party,
+          policy.trusted,
+          policy.skip_authorization_consent,
+          policy.is_active,
           now,
           now,
-        ]
-      );
-    }
+          ...guardParams,
+        ],
+      });
+    if (client)
+      statements.push({
+        sql: 'UPDATE oauth_clients SET updated_at = ? WHERE tenant_id = ? AND client_id = ? AND updated_at = ?',
+        params: [Math.max(now, client.updated_at + 1), ...guardParams],
+      });
+    const results = await authCtx.coreAdapter.batch(statements);
+    if (client && !results[results.length - 1].rowsAffected)
+      return c.json({ error: 'conflict', reason: 'version_conflict' }, 409);
+    if (client) await invalidateClientCache(c.env, targetId, tenantId);
     return adminClientTrustPoliciesListHandler(c);
   } catch (error) {
     log.error('Failed to upsert client trust policy', { action: 'upsert_trust' }, error as Error);

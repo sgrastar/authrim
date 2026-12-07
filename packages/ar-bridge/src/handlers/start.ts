@@ -1,3 +1,5 @@
+import { generateAuthCode } from '../utils/direct-auth-code';
+import { validRequestScope, withClientState } from '../utils/state';
 /**
  * External IdP Start Handler
  * GET /auth/external/:provider/start - Initiate external IdP login
@@ -17,6 +19,7 @@ import { setCookie } from 'hono/cookie';
 import type { AccountSession, Env, Session } from '@authrim/ar-lib-core';
 import {
   getSessionStoreBySessionId,
+  isShardedSessionId,
   isAccountReauthFresh,
   readAccountSession,
   resolveAccountReauthTtlSeconds,
@@ -34,9 +37,21 @@ import {
   readExternalProviderReauthPolicy,
   verifyHumanVerificationWithRunner,
   resolveSignInAttemptInteraction,
+  assertInteractionAnswersChallenge,
+  isInteractionChallengeMismatchError,
 } from '@authrim/ar-lib-core';
 import { getProviderByIdOrSlug } from '../services/provider-store';
-import { assertExternalProviderUsageAllowed } from '../services/external-usage-gate';
+import { clientSsoOverride, signInFlowProfileSso } from '../services/silent-sso';
+import {
+  consumeLiteExternalStart,
+  liteExternalCallbackUrl,
+  liteExternalFlowId,
+} from '../services/lite-start';
+import {
+  assertExternalProviderUsageAllowed,
+  externalStartPurpose,
+  type ExternalProviderUsage,
+} from '../services/external-usage-gate';
 import { ExternalIdPError, ExternalIdPErrorCode } from '../types';
 import { accountPageLinkResultUrl, consumeLinkIntent } from '../services/link-intent';
 import {
@@ -90,12 +105,16 @@ function remoteIp(c: Context<{ Bindings: Env }>): string | undefined {
 
 async function verifyExternalStartHumanVerification(
   c: Context<{ Bindings: Env }>,
-  tenantId: string
+  tenantId: string,
+  usage: ExternalProviderUsage
 ): Promise<Response | null> {
   try {
     const result = await verifyHumanVerificationWithRunner(c.env, {
       tenantId,
-      action: 'login',
+      // The screen the start was asked from: its token was made for it. A sign-up that finds the
+      // account signs in to it, so the sign-in's requirement holds for it too.
+      action: usage,
+      ...(usage === 'signup' ? { alsoRequiredFor: ['login'] as const } : {}),
       responseToken:
         c.req.query('human_verification_response') ?? c.req.query('cf_turnstile_response'),
       remoteIp: remoteIp(c),
@@ -125,6 +144,7 @@ async function verifyExternalStartHumanVerification(
  * - max_age: Optional maximum authentication age in seconds (OIDC)
  * - acr_values: Optional authentication context class reference values (OIDC)
  * - handoff: "true" to enable Session Token Handoff SSO (page-level navigation)
+ * - purpose: "signup" when started from the sign-up screen (anything else is a sign-in)
  */
 export async function handleExternalStart(c: Context<{ Bindings: Env }>): Promise<Response> {
   const log = getLogger(c).module('START');
@@ -153,16 +173,39 @@ export async function handleExternalStart(c: Context<{ Bindings: Env }>): Promis
     if (!providerIdOrName) {
       return c.json({ error: 'invalid_request', error_description: 'Missing provider' }, 400);
     }
-    const requestedRedirectUri = c.req.query('redirect_uri');
-    const linkIntentToken = c.req.query('link_intent');
-    let loginHint = c.req.query('login_hint');
-    const maxAgeParam = c.req.query('max_age');
-    let acrValues = c.req.query('acr_values');
     const tenantId = getTenantIdFromContext(c);
-    const clientId = c.req.query('client_id');
-    const codeChallenge = c.req.query('code_challenge');
-    const codeChallengeMethod = c.req.query('code_challenge_method');
-    const stateParam = c.req.query('state');
+    // A tenant in lite mode starts external sign-in only from the lite Login UI: by the one-time
+    // start grant ar-auth made for this browser's transaction after the page's proof of work. It
+    // is consumed before anything else is done; the start then takes everything from the
+    // transaction and the grant, nothing from its query (no link, invitation, prompt or hint).
+    //
+    // A link from the account page (the SPA's or the lite one's) is no sign-in: it is started by
+    // its one-use intent alone, whatever the tenant's mode, and reads nothing else from its query.
+    // The intent was made by the links API for the session the browser's own cookie names, and is
+    // checked against that cookie again below; it signs no one in and creates no account.
+    const linkStart =
+      c.req.query('link_intent') !== undefined &&
+      c.req.query('lite_txn') === undefined &&
+      c.req.query('lite_grant') === undefined;
+    const lite = linkStart ? null : await consumeLiteExternalStart(c, tenantId, providerIdOrName);
+    if (lite && !lite.ok) return lite.response;
+    if (linkStart) c.header('Cache-Control', 'no-store');
+    const query = (name: string): string | undefined =>
+      lite || linkStart ? undefined : c.req.query(name);
+    const requestedRedirectUri = query('redirect_uri');
+    const linkIntentToken = linkStart ? c.req.query('link_intent') : undefined;
+    let loginHint = query('login_hint');
+    const maxAgeParam = query('max_age');
+    let acrValues = query('acr_values');
+    // A lite start's PKCE pair is the Bridge's own: its handoff is finalized without a verifier,
+    // and the authorization code path (a provider without SSO) is not taken by the lite UI.
+    const clientId = lite ? lite.start.clientId : query('client_id');
+    const codeChallenge = lite ? (await generatePKCE()).codeChallenge : query('code_challenge');
+    const codeChallengeMethod = lite ? 'S256' : query('code_challenge_method');
+    const stateParam = query('state');
+    const rpScope = lite || linkStart ? undefined : query('scope');
+    if (rpScope !== undefined && !validRequestScope(rpScope))
+      return c.json({ error: 'invalid_scope', error_description: 'Invalid Authrim scope' }, 400);
 
     // Linking from the account page: only a one-use intent, issued to this browser's own
     // re-authenticated session, starts it. It replaces the sign-in checks (human verification,
@@ -196,7 +239,11 @@ export async function handleExternalStart(c: Context<{ Bindings: Env }>): Promis
       acrValues = undefined;
     }
     // A sign-in that answers an Authrim re-authentication must be a new login at the provider.
-    const authorizationChallengeId = link ? undefined : c.req.query('authorization_challenge_id');
+    const authorizationChallengeId = link
+      ? undefined
+      : lite
+        ? (lite.txn.bound.challengeId ?? undefined)
+        : query('authorization_challenge_id');
     let reauth: { challengeId: string; requestedAt: number } | null = null;
     if (authorizationChallengeId) {
       const challengeType = await readAuthorizationChallengeKind(
@@ -214,14 +261,40 @@ export async function handleExternalStart(c: Context<{ Bindings: Env }>): Promis
         );
       }
       if (challengeType === 'reauth') {
+        // A lite grant is made only for a sign-in challenge (re-authentication transactions are
+        // not lite yet): its proof was not made for the re-authentication requirement.
+        if (lite) {
+          return c.json(
+            {
+              error: 'lite_mode_endpoint_unavailable',
+              error_description: 'This tenant starts external sign-in from the lite Login UI',
+            },
+            403
+          );
+        }
         reauth = { challengeId: authorizationChallengeId, requestedAt: Date.now() };
       }
     }
     // Linking never answers silently or for a client; a re-authentication always asks again.
-    const prompt = link ? undefined : reauth ? 'login' : c.req.query('prompt');
+    const prompt = link ? undefined : reauth ? 'login' : query('prompt');
+    // What the sign-in is for: a lite start's is its transaction's (server-bound), any other's
+    // the one its screen asked for. A link, a re-authentication and a silent sign-in create no
+    // account. It selects only the switch checked here: the callback checks what the sign-in
+    // turns out to do (sign in to an existing account, create one) against that use's own switch.
+    const requestedPurpose = lite
+      ? externalStartPurpose(lite.txn.bound.purpose)
+      : externalStartPurpose(query('purpose'));
+    const usage: ExternalProviderUsage =
+      requestedPurpose === 'signup' &&
+      !link &&
+      !reauth &&
+      !(prompt ?? '').split(' ').includes('none')
+        ? 'signup'
+        : 'login';
 
-    if (!link) {
-      const turnstileError = await verifyExternalStartHumanVerification(c, tenantId);
+    // A lite start's proof of work was verified (and spent) when its grant was made.
+    if (!link && !lite) {
+      const turnstileError = await verifyExternalStartHumanVerification(c, tenantId, usage);
       if (turnstileError) return turnstileError;
     }
 
@@ -248,6 +321,7 @@ export async function handleExternalStart(c: Context<{ Bindings: Env }>): Promis
         const authCtx = createAuthContextFromHono(c, tenantIdResolved);
         const client = await authCtx.repositories.client.findByClientId(clientId);
 
+        if (client?.enabled === false) return c.json({ error: 'invalid_client' }, 400);
         if (client && client.redirect_uris) {
           // Parse redirect_uris (handle both JSON array and single string)
           if (typeof client.redirect_uris === 'string') {
@@ -270,17 +344,30 @@ export async function handleExternalStart(c: Context<{ Bindings: Env }>): Promis
     // to the account page.
     const redirectUri = link
       ? await accountPageLinkResultUrl(c.env, tenantIdResolved, { linked: true })
-      : await validateRedirectUri(
-          requestedRedirectUri,
-          c.env,
-          tenantIdResolved,
-          clientId,
-          clientRedirectUris
-        );
+      : lite
+        ? liteExternalCallbackUrl(lite.txn, lite.grantId)
+        : await validateRedirectUri(
+            requestedRedirectUri,
+            c.env,
+            tenantIdResolved,
+            clientId,
+            clientRedirectUris
+          );
 
     // 2. Get provider configuration (by slug or ID)
     let provider = await getProviderByIdOrSlug(c.env, providerIdOrName, tenantIdResolved);
 
+    // A lite sign-in returns by a handoff (the lite UI finalizes it). A provider without SSO
+    // answers with an authorization code instead, for a PKCE verifier no one holds here.
+    if (lite && provider && provider.enabled && provider.enableSso === false) {
+      return c.json(
+        {
+          error: 'access_denied',
+          error_description: 'This provider cannot be used to sign in here',
+        },
+        403
+      );
+    }
     if (!provider || !provider.enabled) {
       if (link) {
         return c.redirect(
@@ -333,11 +420,12 @@ export async function handleExternalStart(c: Context<{ Bindings: Env }>): Promis
       }
     }
 
-    // 2. A sign-in (including a silent one) uses only a provider the tenant lets sign people in;
-    // the login screen merely hides the others. A link and a re-authentication have their own switches.
+    // 2. A sign-in (including a silent one) uses only a provider the tenant lets sign people in,
+    // a sign-up only one it lets sign people up; the screens merely hide the others. A link and a
+    // re-authentication have their own switches.
     if (!link && !reauth) {
       try {
-        await assertExternalProviderUsageAllowed(c.env, tenantIdResolved, provider, 'login');
+        await assertExternalProviderUsageAllowed(c.env, tenantIdResolved, provider, usage);
       } catch (error) {
         if (!(error instanceof ExternalIdPError)) throw error;
         if (error.code === ExternalIdPErrorCode.SETTINGS_UNAVAILABLE) {
@@ -356,7 +444,10 @@ export async function handleExternalStart(c: Context<{ Bindings: Env }>): Promis
         return c.json(
           {
             error: 'access_denied',
-            error_description: 'This provider cannot be used to sign in',
+            error_description:
+              usage === 'signup'
+                ? 'This provider cannot be used to sign up'
+                : 'This provider cannot be used to sign in',
           },
           403
         );
@@ -370,7 +461,7 @@ export async function handleExternalStart(c: Context<{ Bindings: Env }>): Promis
       );
     }
     const userId = link?.userId;
-    const sessionId = link?.sessionId;
+    const linkSessionId = link?.sessionId;
 
     // 3. Validate PKCE parameters from client (sign-in only)
     if (!link && !clientId) {
@@ -394,9 +485,11 @@ export async function handleExternalStart(c: Context<{ Bindings: Env }>): Promis
     }
 
     // 4. Generate state, nonce, and flowId
-    const state = generateState();
+    if (stateParam && stateParam.length > 512)
+      return c.json({ error: 'invalid_request', error_description: 'State is too long' }, 400);
+    const state = withClientState(generateState(), stateParam, rpScope);
     const nonce = generateNonce();
-    const flowId = crypto.randomUUID();
+    const flowId = lite ? liteExternalFlowId() : crypto.randomUUID();
     diagnosticFlowId = flowId;
     c.header(DIAGNOSTIC_FLOW_ID_HEADER, flowId);
     c.header('Cache-Control', 'no-store');
@@ -404,7 +497,8 @@ export async function handleExternalStart(c: Context<{ Bindings: Env }>): Promis
     // 4b. A sign-in started from an invitation reserves one use of it now, so the use is there
     // when the callback creates the account. A link, a re-authentication or a silent sign-in
     // creates no account, so it carries no invitation.
-    const inviteToken = c.req.query('invite_token');
+    // A lite start's invitation is the one its sign-up's transaction keeps (its grant carries it).
+    const inviteToken = lite ? (lite.start.inviteToken ?? undefined) : query('invite_token');
     const silent = (prompt ?? '').split(' ').includes('none');
     let signupInvitation: ExternalSignupInvitation | null = null;
     if (inviteToken !== undefined && !link && !reauth && !silent) {
@@ -462,15 +556,59 @@ export async function handleExternalStart(c: Context<{ Bindings: Env }>): Promis
 
     // 7b. The Flow interaction this sign-in belongs to, once checked a live interaction of the
     // tenant: the callback records the sign-in's failures with it. A link is not a sign-in.
-    // Best effort: a check that cannot be made leaves the sign-in unrecorded, never refused.
-    const requestedInteractionId = link ? undefined : c.req.query('runtime_interaction_id');
-    const attemptInteractionId = requestedInteractionId
-      ? await (async () =>
-          resolveSignInAttemptInteraction(
-            createAuthContextFromHono(c, tenantIdResolved).coreAdapter,
-            { tenantId: tenantIdResolved, interactionId: requestedInteractionId }
-          ))().catch(() => null)
-      : null;
+    const requestedInteractionId = link
+      ? undefined
+      : lite
+        ? (lite.start.interactionId ?? undefined)
+        : query('runtime_interaction_id');
+    // Its Flow's profiles also hold the sign-in (methods, session): a check that cannot be made
+    // refuses the start; one that is not a live interaction of the tenant is left out.
+    let attemptInteractionId: string | null = null;
+    if (requestedInteractionId) {
+      try {
+        attemptInteractionId = await resolveSignInAttemptInteraction(
+          createAuthContextFromHono(c, tenantIdResolved).coreAdapter,
+          { tenantId: tenantIdResolved, interactionId: requestedInteractionId }
+        );
+      } catch {
+        return c.json(
+          {
+            error: 'temporarily_unavailable',
+            error_description: 'The sign-in flow is unavailable.',
+          },
+          503
+        );
+      }
+    }
+    // A sign-in that answers an authorization request may only name an interaction started for
+    // it (another request's Flow would lend it its methods and session).
+    if (attemptInteractionId && authorizationChallengeId) {
+      try {
+        await assertInteractionAnswersChallenge(
+          createAuthContextFromHono(c, tenantIdResolved).coreAdapter,
+          tenantIdResolved,
+          attemptInteractionId,
+          authorizationChallengeId
+        );
+      } catch (error) {
+        if (isInteractionChallengeMismatchError(error)) {
+          return c.json(
+            {
+              error: 'authorization_challenge_mismatch',
+              error_description: 'The sign-in was not started for this authorization request.',
+            },
+            403
+          );
+        }
+        return c.json(
+          {
+            error: 'temporarily_unavailable',
+            error_description: 'The sign-in flow is unavailable.',
+          },
+          503
+        );
+      }
+    }
 
     // 8. Store state in D1 (including code_challenge for client-side PKCE)
     await storeAuthState(c.env, {
@@ -484,7 +622,7 @@ export async function handleExternalStart(c: Context<{ Bindings: Env }>): Promis
       flowId,
       redirectUri,
       userId,
-      sessionId,
+      sessionId: linkSessionId,
       maxAge,
       acrValues,
       prompt,
@@ -494,6 +632,7 @@ export async function handleExternalStart(c: Context<{ Bindings: Env }>): Promis
         : {}),
       ...(signupInvitation ?? {}),
       ...(attemptInteractionId ? { attemptInteractionId } : {}),
+      ...(authorizationChallengeId ? { flowChallengeId: authorizationChallengeId } : {}),
       expiresAt: getStateExpiresAt(),
     });
 
@@ -508,6 +647,10 @@ export async function handleExternalStart(c: Context<{ Bindings: Env }>): Promis
     const isSilentAuth = promptValues.includes('none');
 
     if (isSilentAuth) {
+      // The client's own state is what a silent answer returns, as received (RFC 6749 4.1.2);
+      // the state of this Authrim-to-provider request stays internal. A client that sent none
+      // is given the internal one, which the handoff exchange asks it to present again.
+      const returnedState = stateParam ?? state;
       // OIDC spec: prompt=none cannot be combined with other prompt values
       // example: "none login" conflicts (no user interaction vs forced login)
       if (promptValues.length > 1) {
@@ -518,39 +661,24 @@ export async function handleExternalStart(c: Context<{ Bindings: Env }>): Promis
           'error_description',
           'prompt=none cannot be combined with other values'
         );
-        errorRedirectUrl.searchParams.set('state', state);
+        if (stateParam) errorRedirectUrl.searchParams.set('state', stateParam);
 
-        return new Response(null, {
-          status: 302,
-          headers: {
-            Location: errorRedirectUrl.toString(),
-            'Cache-Control': 'no-store',
-          },
+        return c.newResponse(null, 302, {
+          Location: errorRedirectUrl.toString(),
+          'Cache-Control': 'no-store',
         });
       }
 
+      // The browser's own session (its cookie) is what a silent sign-in asks about. The state
+      // keeps no session of its own: only a link names one.
+      const sessionId = readStartSessionId(c);
       log.info('Silent Auth: prompt=none detected', { sessionId });
-
-      // PKCE requirement check (Authrim requires PKCE for all codes)
-      if (!codeChallenge) {
-        log.error('Silent Auth: Missing code_challenge', { clientId });
-        const errorRedirectUrl = new URL(redirectUri);
-        errorRedirectUrl.searchParams.set('error', 'invalid_request');
-        errorRedirectUrl.searchParams.set('error_description', 'code_challenge is required');
-        errorRedirectUrl.searchParams.set('state', state);
-
-        return new Response(null, {
-          status: 302,
-          headers: {
-            Location: errorRedirectUrl.toString(),
-            'Cache-Control': 'no-store',
-          },
-        });
-      }
 
       // Check SSO settings
       // Priority: Client KV > Tenant KV > Client ENV > Tenant ENV > Default (provider.enableSso)
       let ssoEnabled = provider.enableSso !== false; // Default from provider config
+      let clientSet = false;
+      let profileSet: boolean | null = null;
 
       try {
         const [settingsManagerModule, clientSettingsModule, oauthSettingsModule] =
@@ -574,13 +702,17 @@ export async function handleExternalStart(c: Context<{ Bindings: Env }>): Promis
         // 1. Try client-level setting first (highest priority)
         if (clientId) {
           try {
-            const clientSsoSetting = await settingsManager.get('client.sso_enabled', {
+            // Only a value set for the client counts: its category default is no override (as
+            // authorize reads it), so the profile and the tenant are still asked.
+            const clientSettings = await settingsManager.getAll('client', {
               type: 'client',
               id: clientId,
               tenantId,
             });
-            if (typeof clientSsoSetting === 'boolean') {
+            const clientSsoSetting = clientSsoOverride(clientSettings);
+            if (clientSsoSetting !== null) {
               ssoEnabled = clientSsoSetting;
+              clientSet = true;
               log.debug('SSO setting from client config', { clientId, ssoEnabled });
             }
           } catch (error) {
@@ -592,13 +724,27 @@ export async function handleExternalStart(c: Context<{ Bindings: Env }>): Promis
           }
         }
 
-        // 2. If client setting not found, try tenant-level setting
-        if (ssoEnabled === (provider.enableSso !== false)) {
+        // 2. Where the client sets nothing, the session profile of the sign-in Flow the client
+        // uses (as authorize decides it); one that cannot be read turns single sign-on off.
+        if (!clientSet) {
+          profileSet = await signInFlowProfileSso(
+            c.env,
+            createAuthContextFromHono(c, tenantIdResolved).coreAdapter,
+            tenantIdResolved,
+            clientId
+          );
+          if (profileSet !== null) ssoEnabled = profileSet;
+        }
+
+        // 3. If neither set it, try tenant-level setting
+        if (!clientSet && profileSet === null && ssoEnabled === (provider.enableSso !== false)) {
           try {
-            const tenantSsoSetting = await settingsManager.get('oauth.sso_enabled', {
-              type: 'tenant',
-              id: tenantIdResolved,
-            });
+            // The tenant's Default session rules over the platform's (default-profile-layer.ts).
+            const { resolveEffectiveSettings } =
+              await import('@authrim/ar-lib-core/services/effective-settings');
+            const tenantSsoSetting = (
+              await resolveEffectiveSettings(c.env, 'oauth', { tenantId: tenantIdResolved })
+            )['oauth.sso_enabled'];
             if (typeof tenantSsoSetting === 'boolean') {
               ssoEnabled = tenantSsoSetting;
               log.debug('SSO setting from tenant config', {
@@ -607,8 +753,10 @@ export async function handleExternalStart(c: Context<{ Bindings: Env }>): Promis
               });
             }
           } catch (error) {
-            // Tenant setting not found - use provider default
-            log.debug('Tenant SSO setting not found, using provider default', {
+            // Settings that cannot be read turn single sign-on off (as authorize does), rather
+            // than leaving the provider's default where the platform may have locked it off.
+            ssoEnabled = false;
+            log.warn('Tenant SSO setting unreadable, single sign-on off', {
               tenantId: tenantIdResolved,
               error: error instanceof Error ? error.message : String(error),
             });
@@ -628,16 +776,11 @@ export async function handleExternalStart(c: Context<{ Bindings: Env }>): Promis
         const errorRedirectUrl = new URL(redirectUri);
         errorRedirectUrl.searchParams.set('error', 'login_required');
         errorRedirectUrl.searchParams.set('error_description', 'SSO is disabled for this client');
-        if (stateParam) {
-          errorRedirectUrl.searchParams.set('state', stateParam);
-        }
+        if (stateParam) errorRedirectUrl.searchParams.set('state', stateParam);
 
-        return new Response(null, {
-          status: 302,
-          headers: {
-            Location: errorRedirectUrl.toString(),
-            'Cache-Control': 'no-store',
-          },
+        return c.newResponse(null, 302, {
+          Location: errorRedirectUrl.toString(),
+          'Cache-Control': 'no-store',
         });
       }
 
@@ -648,20 +791,17 @@ export async function handleExternalStart(c: Context<{ Bindings: Env }>): Promis
         const errorRedirectUrl = new URL(redirectUri);
         errorRedirectUrl.searchParams.set('error', 'login_required');
         errorRedirectUrl.searchParams.set('error_description', 'Authentication required');
-        errorRedirectUrl.searchParams.set('state', state);
+        if (stateParam) errorRedirectUrl.searchParams.set('state', stateParam);
 
-        return new Response(null, {
-          status: 302,
-          headers: {
-            Location: errorRedirectUrl.toString(),
-            'Cache-Control': 'no-store',
-          },
+        return c.newResponse(null, 302, {
+          Location: errorRedirectUrl.toString(),
+          'Cache-Control': 'no-store',
         });
       }
 
       // Check session validity
       const { stub: sessionStore } = getSessionStoreBySessionId(c.env, sessionId, tenantIdResolved);
-      const session: Session | null = await sessionStore.getSessionRpc(sessionId);
+      const session = (await sessionStore.getSessionRpc(sessionId)) as Session | null;
 
       if (!session) {
         // Invalid session → error=login_required
@@ -669,14 +809,35 @@ export async function handleExternalStart(c: Context<{ Bindings: Env }>): Promis
         const errorRedirectUrl = new URL(redirectUri);
         errorRedirectUrl.searchParams.set('error', 'login_required');
         errorRedirectUrl.searchParams.set('error_description', 'Authentication required');
-        errorRedirectUrl.searchParams.set('state', state);
+        if (stateParam) errorRedirectUrl.searchParams.set('state', stateParam);
 
-        return new Response(null, {
-          status: 302,
-          headers: {
-            Location: errorRedirectUrl.toString(),
-            'Cache-Control': 'no-store',
-          },
+        return c.newResponse(null, 302, {
+          Location: errorRedirectUrl.toString(),
+          'Cache-Control': 'no-store',
+        });
+      }
+
+      // Only a full, current session answers silently, and one no older than max_age (OIDC Core
+      // 3.1.2.1; as the authorize endpoint decides it): anything else needs the user's attention.
+      const nowSeconds = Math.floor(Date.now() / 1000);
+      const sessionAuthTime =
+        typeof session.data?.authTime === 'number'
+          ? session.data.authTime
+          : Math.floor(session.createdAt / 1000);
+      if (
+        session.expiresAt <= Date.now() ||
+        session.data?.is_guest_session === true ||
+        (maxAge !== undefined && (maxAge === 0 || nowSeconds - sessionAuthTime > maxAge))
+      ) {
+        log.info('Silent Auth: session not usable for a silent sign-in', { sessionId });
+        const errorRedirectUrl = new URL(redirectUri);
+        errorRedirectUrl.searchParams.set('error', 'login_required');
+        errorRedirectUrl.searchParams.set('error_description', 'Authentication required');
+        if (stateParam) errorRedirectUrl.searchParams.set('state', stateParam);
+
+        return c.newResponse(null, 302, {
+          Location: errorRedirectUrl.toString(),
+          'Cache-Control': 'no-store',
         });
       }
 
@@ -693,14 +854,11 @@ export async function handleExternalStart(c: Context<{ Bindings: Env }>): Promis
         const errorRedirectUrl = new URL(redirectUri);
         errorRedirectUrl.searchParams.set('error', 'invalid_request');
         errorRedirectUrl.searchParams.set('error_description', 'Authentication request expired');
-        errorRedirectUrl.searchParams.set('state', state);
+        if (stateParam) errorRedirectUrl.searchParams.set('state', stateParam);
 
-        return new Response(null, {
-          status: 302,
-          headers: {
-            Location: errorRedirectUrl.toString(),
-            'Cache-Control': 'no-store',
-          },
+        return c.newResponse(null, 302, {
+          Location: errorRedirectUrl.toString(),
+          'Cache-Control': 'no-store',
         });
       }
 
@@ -730,8 +888,15 @@ export async function handleExternalStart(c: Context<{ Bindings: Env }>): Promis
           ttl: 30, // 30 seconds
           metadata: {
             client_id: clientId,
-            state,
+            state: returnedState,
             aud: 'handoff',
+            ...(rpScope !== undefined ? { scope: rpScope } : {}),
+            provider_id: provider.id,
+            provider_slug: provider.slug,
+            ...(attemptInteractionId ? { attempt_interaction_id: attemptInteractionId } : {}),
+            ...(authorizationChallengeId
+              ? { authorization_challenge_id: authorizationChallengeId }
+              : {}),
             created_at: Date.now(),
           },
         });
@@ -739,15 +904,12 @@ export async function handleExternalStart(c: Context<{ Bindings: Env }>): Promis
         // Redirect to the RP (with handoff token)
         const successRedirectUrl = new URL(redirectUri);
         successRedirectUrl.searchParams.set('handoff_token', handoffToken);
-        successRedirectUrl.searchParams.set('state', state);
+        successRedirectUrl.searchParams.set('state', returnedState);
 
-        return new Response(null, {
-          status: 302,
-          headers: {
-            Location: successRedirectUrl.toString(),
-            'Referrer-Policy': 'no-referrer',
-            'Cache-Control': 'no-store',
-          },
+        return c.newResponse(null, 302, {
+          Location: successRedirectUrl.toString(),
+          'Referrer-Policy': 'no-referrer',
+          'Cache-Control': 'no-store',
         });
       } else {
         // When SSO is disabled: issue an authorization code
@@ -756,9 +918,11 @@ export async function handleExternalStart(c: Context<{ Bindings: Env }>): Promis
           c.env,
           tenantId,
           validSession.userId,
-          codeChallenge,
+          // The sign-in guard above refuses a start without one (a silent start is never a link).
+          codeChallenge as string,
           {
             method: 'silent_auth',
+            ...(rpScope !== undefined ? { scope: rpScope } : {}),
             provider: provider.id,
             provider_id: provider.id,
             provider_slug: provider.slug ?? provider.id,
@@ -770,14 +934,11 @@ export async function handleExternalStart(c: Context<{ Bindings: Env }>): Promis
 
         const successRedirectUrl = new URL(redirectUri);
         successRedirectUrl.searchParams.set('code', authCode);
-        successRedirectUrl.searchParams.set('state', state);
+        successRedirectUrl.searchParams.set('state', returnedState);
 
-        return new Response(null, {
-          status: 302,
-          headers: {
-            Location: successRedirectUrl.toString(),
-            'Cache-Control': 'no-store',
-          },
+        return c.newResponse(null, 302, {
+          Location: successRedirectUrl.toString(),
+          'Cache-Control': 'no-store',
         });
       }
     }
@@ -1130,6 +1291,19 @@ function getClientIp(c: Context<{ Bindings: Env }>): string {
 /**
  * The browser's account session (cookie only), or null when there is none or it cannot be read.
  */
+/** The session id in the browser's `authrim_session` cookie, when it is a sharded session id. */
+function readStartSessionId(c: Context<{ Bindings: Env }>): string | undefined {
+  const raw = c.req.header('Cookie')?.match(/(?:^|;\s*)authrim_session=([^;]+)/)?.[1];
+  if (!raw) return undefined;
+  let sessionId: string;
+  try {
+    sessionId = decodeURIComponent(raw);
+  } catch {
+    return undefined;
+  }
+  return isShardedSessionId(sessionId) ? sessionId : undefined;
+}
+
 async function readStartSession(
   c: Context<{ Bindings: Env }>,
   tenantId: string
@@ -1301,28 +1475,3 @@ async function validateRedirectUri(
  * Generate authorization code for Direct Auth token exchange
  * TTL: 60 seconds, single-use
  */
-async function generateAuthCode(
-  env: Env,
-  tenantId: string,
-  userId: string,
-  codeChallenge: string,
-  metadata?: Record<string, unknown>
-): Promise<string> {
-  const authCode = crypto.randomUUID();
-  const challengeStore = await getChallengeStoreByChallengeId(env, authCode, tenantId);
-
-  await challengeStore.storeChallengeRpc({
-    id: `direct_auth:${authCode}`,
-    tenantId,
-    type: 'direct_auth_code',
-    userId,
-    challenge: codeChallenge, // Store code_challenge for verification
-    ttl: 60, // 60 seconds
-    metadata: {
-      ...metadata,
-      created_at: Date.now(),
-    },
-  });
-
-  return authCode;
-}

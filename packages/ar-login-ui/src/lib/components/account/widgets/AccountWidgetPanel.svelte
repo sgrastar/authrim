@@ -7,13 +7,14 @@
 	 * parent panel that owns the card.
 	 */
 	import type { Snippet } from 'svelte';
-	import { Button, Card } from '$lib/components';
+	import { Button, Card } from '#lib/components/index.js';
 	import { LL } from '$i18n/i18n-svelte';
 	import type { AccountWidgetHeadingLevel } from './types';
 
 	let {
 		title,
 		headingLevel = 2,
+		hideTitle = false,
 		busy = false,
 		refreshing = false,
 		error = '',
@@ -25,6 +26,8 @@
 	}: {
 		title: string;
 		headingLevel?: AccountWidgetHeadingLevel;
+		/** The heading names the region for assistive technology only; the heading row is not drawn. */
+		hideTitle?: boolean;
 		/** First load: aria-busy on the region, and the refresh button waits for it. */
 		busy?: boolean;
 		refreshing?: boolean;
@@ -41,6 +44,25 @@
 	const framed = $derived(headingLevel === 2);
 </script>
 
+{#snippet controls()}
+	{#if headingAside}
+		<span class="widget-heading-aside">{@render headingAside()}</span>
+	{/if}
+	{#if onRefresh}
+		<Button
+			variant="ghost"
+			size="sm"
+			icon
+			loading={busy || refreshing}
+			aria-label={$LL.account_refresh()}
+			title={$LL.account_refresh()}
+			onclick={() => onRefresh()}
+		>
+			{#if !(busy || refreshing)}<i class="i-ph-arrow-clockwise" aria-hidden="true"></i>{/if}
+		</Button>
+	{/if}
+{/snippet}
+
 {#snippet panel()}
 	<section
 		class="widget-panel"
@@ -48,17 +70,21 @@
 		aria-labelledby={headingId}
 		aria-busy={busy || refreshing}
 	>
-		<div class="widget-heading">
-			<svelte:element this={`h${headingLevel}`} id={headingId}>{title}</svelte:element>
-			{#if headingAside}
-				<span class="widget-heading-aside">{@render headingAside()}</span>
+		{#if hideTitle}
+			<svelte:element this={`h${headingLevel}`} id={headingId} class="sr-only"
+				>{title}</svelte:element
+			>
+			{#if headingAside || onRefresh}
+				<div class="widget-heading widget-heading--controls">
+					{@render controls()}
+				</div>
 			{/if}
-			{#if onRefresh}
-				<Button variant="ghost" size="sm" loading={busy || refreshing} onclick={() => onRefresh()}>
-					{$LL.account_refresh()}
-				</Button>
-			{/if}
-		</div>
+		{:else}
+			<div class="widget-heading">
+				<svelte:element this={`h${headingLevel}`} id={headingId}>{title}</svelte:element>
+				{@render controls()}
+			</div>
+		{/if}
 
 		{#if error}
 			<div class="widget-error">
@@ -98,6 +124,10 @@
 		align-items: center;
 		justify-content: space-between;
 		gap: 12px;
+	}
+
+	.widget-heading--controls {
+		justify-content: flex-end;
 	}
 
 	.widget-heading-aside {

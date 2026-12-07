@@ -9,6 +9,7 @@
  * - Self-routing: shard info embedded in ID, no external lookup needed
  */
 
+import { isConfiguredShard } from '../../utils/configured-shard';
 import type { Context } from 'hono';
 import type { Env } from '../../types';
 import { getVPRequestStoreById } from '../../utils/vp-request-sharding';
@@ -19,6 +20,7 @@ import {
   getTenantIdFromContext,
 } from '@authrim/ar-lib-core';
 import { sha256Base64url } from '../../utils/crypto';
+import { extractBearerToken } from '../../utils/bearer';
 
 /**
  * GET /vp/requests/:id
@@ -36,16 +38,19 @@ export async function vpRequestStatusRoute(c: Context<{ Bindings: Env }>): Promi
       });
     }
     const authorization = c.req.header('Authorization');
-    if (!authorization?.startsWith('Bearer ') || authorization.length <= 7) {
+    const statusToken = extractBearerToken(authorization);
+    if (statusToken === null) {
       return createErrorResponse(c, AR_ERROR_CODES.TOKEN_INVALID);
     }
-    const statusTokenHash = await sha256Base64url(authorization.slice(7));
+    const statusTokenHash = await sha256Base64url(statusToken);
 
     // Get DO stub using region-aware sharding (self-routing from ID)
     // Request ID format: g{gen}:{region}:{shard}:vp_{uuid}
-    const { stub } = getVPRequestStoreById(c.env, requestId, getTenantIdFromContext(c));
-
     const tenantId = getTenantIdFromContext(c);
+    const { stub, resolution } = getVPRequestStoreById(c.env, requestId, tenantId);
+    if (!(await isConfiguredShard(c.env, tenantId, resolution))) {
+      return createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND);
+    }
     const response = await stub.fetch(
       new Request('https://internal/status', {
         method: 'POST',

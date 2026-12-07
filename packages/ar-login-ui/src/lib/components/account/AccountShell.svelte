@@ -10,11 +10,11 @@
 	 * --control-*, --button-* and --surface-* properties Card, Button and Input read.
 	 */
 	import type { Snippet } from 'svelte';
-	import { Button } from '$lib/components';
-	import ConfiguredFooter from '$lib/components/ConfiguredFooter.svelte';
-	import LanguageSwitcher from '$lib/components/LanguageSwitcher.svelte';
+	import { Button } from '#lib/components/index.js';
+	import ConfiguredFooter from '#lib/components/ConfiguredFooter.svelte';
+	import LanguageSwitcher from '#lib/components/LanguageSwitcher.svelte';
 	import { LL } from '$i18n/i18n-svelte';
-	import { useLoginUIStores } from '$lib/stores/login-ui-context';
+	import { useLoginUIStores } from '#lib/stores/login-ui-context.js';
 
 	let {
 		brandName = '',
@@ -55,7 +55,7 @@
 </svelte:head>
 
 <div class="account-shell">
-	<div class="account-layout">
+	<main class="account-layout">
 		<header class="account-header">
 			<div>
 				<p class="account-kicker">{brand}</p>
@@ -74,7 +74,7 @@
 		<section class="account-grid" aria-busy={busy}>
 			{@render children()}
 		</section>
-	</div>
+	</main>
 
 	{#if loginUIPageStore.showTopbar}
 		<div class="account-preferences" data-position={loginUIPageStore.topbarPosition}>
@@ -209,14 +209,25 @@
 	/* The switcher's controls are app.css classes (they are shared with the authentication pages'
 	   top bar), so the flat surface is applied to them here rather than through Card or Button. */
 	.account-preferences :global(:is(.theme-toggle, .auth-lang-select)) {
-		background: var(--control-surface);
 		backdrop-filter: var(--surface-backdrop-filter);
 		-webkit-backdrop-filter: var(--surface-backdrop-filter);
 		transition: var(--surface-transition);
 	}
 
-	.account-preferences :global(:is(.theme-toggle, .auth-lang-select):hover) {
-		background: var(--control-hover-surface);
+	.account-preferences :global(.theme-toggle) {
+		background: var(--login-theme-toggle-background-color, var(--control-surface));
+	}
+
+	.account-preferences :global(.auth-lang-select) {
+		background: var(--login-language-select-background-color, var(--control-surface));
+	}
+
+	.account-preferences :global(.theme-toggle:hover) {
+		background: var(--login-theme-toggle-background-color, var(--control-hover-surface));
+	}
+
+	.account-preferences :global(.auth-lang-select:hover) {
+		background: var(--login-language-select-background-color, var(--control-hover-surface));
 	}
 
 	/* ConfiguredFooter is shared with the authentication pages; its placement is the shell's. */

@@ -69,6 +69,7 @@ function context(
     id?: string;
     query?: Record<string, string | undefined>;
     cacheDelete?: ReturnType<typeof vi.fn>;
+    adminAuth?: Record<string, unknown>;
   } = {}
 ) {
   const cacheDelete = options.cacheDelete ?? vi.fn().mockResolvedValue(undefined);
@@ -80,6 +81,15 @@ function context(
       query: vi.fn((name: string) => query[name]),
     },
     env: { SETTINGS: { delete: cacheDelete } },
+    get: vi.fn((key: string) =>
+      key === 'adminAuth'
+        ? (options.adminAuth ?? {
+            hierarchyLevel: 100,
+            maxGrantTier: 3,
+            permissions: ['admin:roles:write'],
+          })
+        : undefined
+    ),
     json: vi.fn((value: unknown, status = 200) => Response.json(value, { status })),
   } as never;
 }
@@ -95,7 +105,18 @@ describe('role assignment rules settings API', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mocks.adapter.queryOne.mockResolvedValue(null);
-    mocks.adapter.query.mockResolvedValue([]);
+    // The tenant's roles (grant tier), read by the delegation check of a rule's roles.
+    mocks.adapter.query.mockImplementation(async (sql: string, params: unknown[] = []) =>
+      sql.includes('FROM roles')
+        ? [
+            { id: 'role-engineer', grant_tier: 1, is_assignable: 1 },
+            { id: 'role-new', grant_tier: 1, is_assignable: 1 },
+            { id: 'role-admin', grant_tier: 3, is_assignable: 1 },
+            { id: 'role-fixed', grant_tier: 1, is_assignable: 0 },
+            { id: 'role-wild', grant_tier: 1, is_assignable: 1, permissions_json: '["*"]' },
+          ].filter((role) => params.includes(role.id))
+        : []
+    );
     mocks.adapter.execute.mockResolvedValue({ success: true, rowsAffected: 1 });
     mocks.getSecret.mockResolvedValue('domain-hash-secret');
     mocks.hashDomain.mockResolvedValue('hashed-domain');
@@ -103,7 +124,7 @@ describe('role assignment rules settings API', () => {
     mocks.evaluate.mockResolvedValue({
       matched_rules: ['rar_rule1'],
       roles_to_assign: ['role-engineer'],
-      orgs_to_join: [],
+      groups_to_join: [],
       attributes_to_set: { department: 'engineering' },
       denied: false,
     });
@@ -164,8 +185,8 @@ describe('role assignment rules settings API', () => {
       const body = {
         ...validInput,
         description: 'Corporate engineering access',
-        scope_type: 'organization',
-        scope_target: 'org-1',
+        scope_type: 'group',
+        scope_target: 'group:grp-1',
         priority: 20,
         is_active: false,
         stop_processing: true,
@@ -178,14 +199,125 @@ describe('role assignment rules settings API', () => {
       expect(response.status).toBe(201);
       await expect(response.json()).resolves.toMatchObject({
         description: 'Corporate engineering access',
-        scope_type: 'organization',
-        scope_target: 'org-1',
+        scope_type: 'group',
+        scope_target: 'group:grp-1',
         priority: 20,
         is_active: false,
         stop_processing: true,
         valid_from: 100,
         valid_until: 200,
       });
+    });
+
+    it('refuses a removed or malformed scope on the rule and on its role actions', async () => {
+      for (const [body, field] of [
+        [{ ...validInput, scope_type: 'org', scope_target: 'org:o1' }, 'scope_type'],
+        [{ ...validInput, scope_type: 'group', scope_target: 'grp-1' }, 'group:<group id>'],
+        [
+          {
+            ...validInput,
+            actions: [{ type: 'assign_role', role_id: 'role-engineer', scope_type: 'org' }],
+          },
+          'actions[0]: scope_type',
+        ],
+      ] as const) {
+        const response = await createRoleAssignmentRule(context({ body }));
+        expect(response.status).toBe(400);
+        const error = await response.json<{ error_description: string }>();
+        expect(error.error_description).toContain(field);
+      }
+      mocks.adapter.queryOne.mockResolvedValue(row());
+      const response = await updateRoleAssignmentRule(
+        context({ body: { scope_type: 'org', scope_target: 'org:o1' } })
+      );
+      expect(response.status).toBe(400);
+      expect(mocks.adapter.execute).not.toHaveBeenCalled();
+    });
+
+    it('refuses a rule granting a role above the administrator grant ceiling', async () => {
+      const adminAuth = { hierarchyLevel: 80, maxGrantTier: 2, permissions: ['admin:roles:write'] };
+      // Through the rule's own role and through one of its actions.
+      for (const body of [
+        { ...validInput, role_id: 'role-admin' },
+        { ...validInput, actions: [{ type: 'assign_role', role_id: 'role-admin' }] },
+      ]) {
+        const response = await createRoleAssignmentRule(context({ body, adminAuth }));
+        expect(response.status).toBe(403);
+        await expect(response.json()).resolves.toMatchObject({ error: 'role_delegation_denied' });
+      }
+      // Without the role-grant permission, even a role within the ceiling.
+      const response = await createRoleAssignmentRule(
+        context({ body: validInput, adminAuth: { ...adminAuth, permissions: [] } })
+      );
+      expect(response.status).toBe(403);
+      expect(mocks.adapter.execute).not.toHaveBeenCalled();
+    });
+
+    it('refuses a rule granting a tier-1 role holding * (below its wildcard grant tier)', async () => {
+      const adminAuth = { maxGrantTier: 3, permissions: ['admin:roles:write'] };
+      for (const body of [
+        { ...validInput, role_id: 'role-wild' },
+        { ...validInput, actions: [{ type: 'assign_role', role_id: 'role-wild' }] },
+      ]) {
+        const response = await createRoleAssignmentRule(context({ body, adminAuth }));
+        expect(response.status).toBe(409);
+        await expect(response.json()).resolves.toMatchObject({
+          error: 'role_grant_tier_below_wildcard',
+        });
+      }
+      expect(mocks.adapter.execute).not.toHaveBeenCalled();
+    });
+
+    it('refuses a rule joining a group the administrator may not add members to', async () => {
+      const adminAuth = { maxGrantTier: 1, permissions: ['admin:roles:write'] };
+      const body = { ...validInput, actions: [{ type: 'join_group', group_id: 'grp-1' }] };
+      // The group is the tenant's and carries a tier 2 role.
+      mocks.adapter.queryOne.mockImplementation(async (sql: string) =>
+        sql.includes('FROM "groups"') ? { id: 'grp-1' } : null
+      );
+      const roles = mocks.adapter.query.getMockImplementation()!;
+      mocks.adapter.query.mockImplementation(async (sql: string, params: unknown[] = []) =>
+        sql.includes('group_role_assignments')
+          ? [{ kind: 'role', grant_tier: 2 }]
+          : ((await roles(sql, params)) as unknown[])
+      );
+      const refused = await createRoleAssignmentRule(context({ body, adminAuth }));
+      expect(refused.status).toBe(403);
+      await expect(refused.json()).resolves.toMatchObject({ error: 'role_delegation_denied' });
+      expect(mocks.adapter.execute).not.toHaveBeenCalled();
+
+      // A group of another tenant (or none): refused before anything is written.
+      mocks.adapter.queryOne.mockResolvedValue(null);
+      const unknown = await createRoleAssignmentRule(context({ body, adminAuth }));
+      expect(unknown.status).toBe(400);
+      expect(mocks.adapter.execute).not.toHaveBeenCalled();
+    });
+
+    it('creates a rule whose roles are within the administrator grant ceiling', async () => {
+      const response = await createRoleAssignmentRule(
+        context({
+          body: validInput,
+          adminAuth: { hierarchyLevel: 80, maxGrantTier: 1, permissions: ['admin:roles:write'] },
+        })
+      );
+      expect(response.status).toBe(201);
+    });
+
+    it('refuses a role that cannot be assigned, as a direct grant does', async () => {
+      const response = await createRoleAssignmentRule(
+        context({ body: { ...validInput, role_id: 'role-fixed' } })
+      );
+      expect(response.status).toBe(403);
+      await expect(response.json()).resolves.toMatchObject({ error: 'role_not_assignable' });
+      expect(mocks.adapter.execute).not.toHaveBeenCalled();
+    });
+
+    it('refuses a role that is not the tenant role', async () => {
+      const response = await createRoleAssignmentRule(
+        context({ body: { ...validInput, role_id: 'role-elsewhere' } })
+      );
+      expect(response.status).toBe(400);
+      expect(mocks.adapter.execute).not.toHaveBeenCalled();
     });
 
     it('returns a stable server error when persistence fails', async () => {
@@ -302,8 +434,8 @@ describe('role assignment rules settings API', () => {
           name: 'Updated',
           description: 'Updated description',
           role_id: 'role-new',
-          scope_type: 'organization',
-          scope_target: 'org-2',
+          scope_type: 'group',
+          scope_target: 'group:grp-2',
           condition: { field: 'email_verified', operator: 'eq', value: true },
           actions: [{ type: 'assign_role', role_id: 'role-new' }],
           priority: 50,
@@ -330,6 +462,52 @@ describe('role assignment rules settings API', () => {
         context({ body: { name: 'Updated' }, cacheDelete: vi.fn().mockRejectedValue('KV down') })
       );
       expect(response.status).toBe(200);
+    });
+
+    it('refuses re-enabling or changing a rule whose role is above the ceiling', async () => {
+      const adminAuth = { hierarchyLevel: 80, maxGrantTier: 2, permissions: ['admin:roles:write'] };
+      mocks.adapter.queryOne.mockResolvedValue(
+        row({
+          role_id: 'role-admin',
+          actions_json: JSON.stringify([{ type: 'assign_role', role_id: 'role-admin' }]),
+          is_active: 0,
+        })
+      );
+      for (const body of [{ is_active: true }, { name: 'Renamed', is_active: true }]) {
+        const response = await updateRoleAssignmentRule(context({ body, adminAuth }));
+        expect(response.status).toBe(403);
+      }
+      // A rule left disabled grants nothing: changing it is not a grant.
+      const disabled = await updateRoleAssignmentRule(
+        context({ body: { name: 'Renamed' }, adminAuth })
+      );
+      expect(disabled.status).toBe(200);
+      // Replacing the role with one within the ceiling and enabling it is allowed.
+      const within = await updateRoleAssignmentRule(
+        context({
+          body: {
+            role_id: 'role-new',
+            actions: [{ type: 'assign_role', role_id: 'role-new' }],
+            is_active: true,
+          },
+          adminAuth,
+        })
+      );
+      expect(within.status).toBe(200);
+      expect(mocks.adapter.execute).toHaveBeenCalledTimes(2);
+    });
+
+    it('answers 409 when the rule changed between its check and its write', async () => {
+      mocks.adapter.queryOne.mockResolvedValue(row());
+      // The conditional write finds no row in the state that was read.
+      mocks.adapter.execute.mockResolvedValueOnce({ success: true, rowsAffected: 0 });
+      const response = await updateRoleAssignmentRule(context({ body: { name: 'Updated' } }));
+      expect(response.status).toBe(409);
+      await expect(response.json()).resolves.toMatchObject({ error: 'conflict' });
+      expect(mocks.adapter.execute).toHaveBeenCalledWith(
+        expect.stringContaining('AND updated_at = ?'),
+        expect.arrayContaining(['Updated', 'rar_rule1', 'tenant-a', 100])
+      );
     });
 
     it('returns server_error for update failures', async () => {
@@ -433,7 +611,7 @@ describe('role assignment rules settings API', () => {
       mocks.evaluate.mockResolvedValueOnce({
         matched_rules: ['deny-rule'],
         roles_to_assign: [],
-        orgs_to_join: [],
+        groups_to_join: [],
         attributes_to_set: {},
         denied: true,
         deny_code: 'account_blocked',
@@ -446,7 +624,7 @@ describe('role assignment rules settings API', () => {
       await expect(response.json()).resolves.toEqual({
         matched_rules: ['deny-rule'],
         final_roles: [],
-        final_orgs: [],
+        final_groups: [],
         attributes_to_set: {},
         denied: true,
         deny_code: 'account_blocked',

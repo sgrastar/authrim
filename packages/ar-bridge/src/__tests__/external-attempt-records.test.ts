@@ -124,7 +124,7 @@ const provider: UpstreamProvider = {
   slug: 'corp',
   tenantId: 'default',
   name: 'Corp IdP',
-  providerType: 'oidc',
+  providerType: 'oauth2',
   enabled: true,
   priority: 0,
   issuer: 'https://idp.example.com',
@@ -217,14 +217,12 @@ describe('external start: the interaction a sign-in is recorded against', () => 
     expect(storedState().attemptInteractionId).toBeUndefined();
   });
 
-  it('starts the sign-in, with no interaction, when the check itself fails', async () => {
+  it('refuses the start when the check itself fails: its Flow holds the sign-in', async () => {
     mocks.resolveInteraction.mockRejectedValue(new Error('database unavailable'));
 
     const response = await start(`${SIGN_IN}&runtime_interaction_id=int-1`);
 
-    expect(response.status).toBe(302);
-    expect(response.headers.get('location')).toBe(IDP_AUTHORIZE);
-    expect(storedState().attemptInteractionId).toBeUndefined();
+    expect(response.status).toBe(503);
   });
 
   it('stores no interaction for a start that carries none', async () => {
@@ -393,7 +391,7 @@ describe('external callback: recording a failed sign-in', () => {
   it('records a provider the tenant turned off after the start as a disabled method', async () => {
     const response = await callback(
       WITH_CODE,
-      envWith([{ id: 'corp', providerId: 'provider-a', loginEnabled: false }])
+      envWith([{ id: 'corp', providerId: 'provider-a', loginEnabled: false, signupEnabled: false }])
     );
 
     expect(errorOf(response)).toBe('access_denied');

@@ -1,3 +1,9 @@
+import { withExplicitMappingGraphs } from '@authrim/ar-lib-field-mapping/test-support';
+
+// These runtime tests supply the binding directly; owner lookup is covered with real Admin rows.
+vi.mock('../../mapping-set-owner', () => ({
+  resolveSAMLMappingSetOwner: vi.fn(async (_adapter: unknown, tenantId: string) => tenantId),
+}));
 /**
  * The identity mapping of an SP as a deployed tenant has it: only the Field Mapping Set is named,
  * and the runtime catalog (the compiled snapshot's virtual canonical catalog) has no entry for the
@@ -26,6 +32,8 @@ import {
   seededCanonicalEntries,
 } from '../__fixtures__/production-shaped-mapping';
 
+const EMAIL_FORMAT = NAMEID_FORMATS.EMAIL;
+
 const mocks = vi.hoisted(() => ({
   binding: null as unknown,
   admin: null as unknown,
@@ -48,10 +56,23 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
 });
 vi.mock('../../common/user-store', () => ({ getSamlUserCoreAdapter: mocks.getAdapter }));
 
-import { filterSamlAttributesByDestinationConsentWithStatus } from '@authrim/ar-lib-core';
 import {
+  filterSamlAttributesByDestinationProfile,
+  RELEASE_APPROVE_ALL,
+  RELEASE_APPROVE_REQUIRED,
+} from '@authrim/ar-lib-core';
+import { NAMEID_FORMATS } from '../../common/constants';
+import {
+  applySAMLReleaseApproval,
+  samlAttributeItemKey,
+  samlNameIdItemKey,
+  type SAMLAttributeRelease,
+} from '../release-items';
+import {
+  buildIdentityMappingSourceValues,
   buildSAMLAttributesForSPWithDiagnostics,
   resolveSAMLIdentityMappingFieldMappingBinding,
+  type SAMLAttributeSubject,
 } from '../attributes';
 import { withSAMLAssuranceAttributes } from '../identity-assurance';
 import {
@@ -90,30 +111,33 @@ function importedRelease(): SAMLRuntimeImportedSPRelease {
       destinationProfileId: 'profile-a',
       destinationProfileVersionId: 'profile-version-a',
     },
-    binding: {
-      id: 'activation-a',
-      role: 'idp',
-      tenantId: 'tenant-a',
-      localEntityId: 'https://tenant-a.example.test/saml/idp/metadata',
-      partnerEntityId: 'https://sp.example.test',
-      fieldMappingSetId: 'set-a',
-      fieldMappingVersionId: 'version-a',
-      mappingSnapshotHash: 'hash-a',
-      destinationProfileId: 'profile-a',
-      destinationProfileIds: ['profile-a'],
-      destinationFieldPolicies: selector.destinationFieldPolicies,
-      catalog: { identity: { id: 'catalog-a', contentHash: 'hash-a' }, entries: [] },
-      edges: [
-        {
-          id: 'edge-a',
-          sourceRef: { side: 'source', namespace: 'authrim.profile', path: 'email' },
-          targetRef: { side: 'destination', namespace: 'saml.attribute', path: field },
-        },
-      ],
-      transforms: [],
-      validationRules: [],
-      fieldMappingSet: { id: 'version-a', rules: [] },
-    },
+    binding: withExplicitMappingGraphs(
+      {
+        id: 'activation-a',
+        role: 'idp',
+        tenantId: 'tenant-a',
+        localEntityId: 'https://tenant-a.example.test/saml/idp/metadata',
+        partnerEntityId: 'https://sp.example.test',
+        fieldMappingSetId: 'set-a',
+        fieldMappingVersionId: 'version-a',
+        mappingSnapshotHash: 'hash-a',
+        destinationProfileId: 'profile-a',
+        destinationProfileIds: ['profile-a'],
+        destinationFieldPolicies: selector.destinationFieldPolicies,
+        catalog: { identity: { id: 'catalog-a', contentHash: 'hash-a' }, entries: [] },
+        edges: [
+          {
+            id: 'edge-a',
+            sourceRef: { side: 'source', namespace: 'authrim.profile', path: 'email' },
+            targetRef: { side: 'destination', namespace: 'saml.attribute', path: field },
+          },
+        ],
+        transforms: [],
+        validationRules: [],
+        fieldMappingSet: { id: 'version-a', rules: [] },
+      },
+      true
+    ),
     destinationProfile: {
       profileId: 'profile-a',
       profileVersionId: 'profile-version-a',
@@ -154,7 +178,10 @@ describe('portable imported SAML release boundary', () => {
 
     const nested = importedRelease();
     (nested.binding as Record<string, unknown>).bindings = [
-      { ...(nested.binding as Record<string, unknown>), edges: [] },
+      withExplicitMappingGraphs(
+        { ...(nested.binding as Record<string, unknown>), edges: [] },
+        true
+      ),
     ];
     expect(() =>
       assertSAMLImportedSPRelease(nested, {
@@ -171,6 +198,28 @@ describe('portable imported SAML release boundary', () => {
         sourceSelector: defaultBinding.sourceSelector ?? undefined,
       })
     ).toThrow('saml_idp_runtime_imported_release_invalid');
+  });
+
+  it('refuses a persistent_identifier step in any graph of an imported release', () => {
+    const step = { id: 's', operation: 'persistent_identifier', inputEdgeIds: [], parameters: {} };
+    for (const place of ['transforms', 'nameId', 'otherGraph']) {
+      const release = importedRelease();
+      const binding = release.binding as Record<string, unknown>;
+      if (place === 'transforms') binding.transforms = [step];
+      else
+        binding[place] = withExplicitMappingGraphs(
+          { edges: [], transforms: [step], validationRules: [] },
+          true
+        );
+      expect(
+        () =>
+          assertSAMLImportedSPRelease(release, {
+            ...context,
+            sourceSelector: release.sourceSelector ?? undefined,
+          }),
+        place
+      ).toThrow('saml_idp_runtime_imported_release_invalid');
+    }
   });
 
   it('rejects incomplete release policy and output attribute renaming', () => {
@@ -323,7 +372,11 @@ describe('the identity mapping of an SP in a deployed tenant', () => {
     mocks.binding = productionBinding();
     mocks.admin = productionAdminAdapter();
     mocks.core = emptyCoreAdapter();
-    mocks.resolveBinding.mockImplementation(async () => mocks.binding);
+    mocks.resolveBinding.mockImplementation(async () => {
+      const value = mocks.binding;
+      if (!value || typeof value !== 'object') return null;
+      return withExplicitMappingGraphs(Object.fromEntries(Object.entries(value)), true);
+    });
     mocks.evidenceAdapter = evidence.adapter;
     mocks.getAdapter.mockImplementation(async () => mocks.evidenceAdapter);
     mocks.assuranceSettings = {
@@ -368,6 +421,10 @@ describe('the identity mapping of an SP in a deployed tenant', () => {
     ).toBe(imported.binding);
   });
 
+  /** The last release the helper below made (its attributes, and which of them the SP requires). */
+  let lastRelease: Awaited<ReturnType<typeof filterSamlAttributesByDestinationProfile>> | null =
+    null;
+
   /** What the SSO endpoints do from the resolved mapping to the attributes released. */
   async function release(
     spConfig = productionSpConfig(),
@@ -399,12 +456,9 @@ describe('the identity mapping of an SP in a deployed tenant', () => {
       localEntityId: 'https://idp.example.test',
       identityMapping,
     } as never);
-    const filtered = await filterSamlAttributesByDestinationConsentWithStatus({
-      coreAdapter: emptyCoreAdapter() as never,
+    const filtered = await filterSamlAttributesByDestinationProfile({
       adminAdapter: mocks.admin as never,
       tenantId: 'tenant-a',
-      subjectId: 'user-a',
-      samlSpId: PRODUCTION_SP_ENTITY_ID,
       profileId: identityMapping!.destinationProfileId!,
       fieldPolicies: identityMapping!.destinationFieldPolicies,
       releaseSafetyBinding: resolveSAMLIdentityMappingFieldMappingBinding(identityMapping!, {
@@ -415,6 +469,7 @@ describe('the identity mapping of an SP in a deployed tenant', () => {
       }),
       attributes: built.attributes,
     });
+    lastRelease = filtered;
     return filtered.attributes;
   }
 
@@ -460,10 +515,34 @@ describe('the identity mapping of an SP in a deployed tenant', () => {
     });
   });
 
-  it('drops an attribute the SP’s policy makes optional when the person has selected nothing, as before', async () => {
+  it('offers an attribute the SP’s policy makes optional as an optional item: required-only approval leaves it out, an approval of everything releases it', async () => {
     evidence.addEvidence('ev-1', 'IAL2');
     const names = (await release()).map((attribute) => attribute.name);
-    expect(names).not.toContain(OID_SURNAME);
+    // The release no longer drops it on its own: the person's (or the SP's trust's) approval does.
+    expect(names).toContain(OID_SURNAME);
+    expect(lastRelease?.required.has(OID_SURNAME)).toBe(false);
+    expect(lastRelease?.required.has(OID_MAIL)).toBe(true);
+
+    const offered: SAMLAttributeRelease = {
+      attributes: (lastRelease?.attributes ?? []) as SAMLAttributeRelease['attributes'],
+      required: lastRelease?.required ?? new Set<string>(),
+      labels: lastRelease?.labels ?? new Map<string, string>(),
+      deferred: new Set<string>(),
+      withheldScopedValues: [],
+      optionalMissingAttributes: [],
+    };
+    const requiredOnly = applySAMLReleaseApproval(
+      offered,
+      [RELEASE_APPROVE_REQUIRED],
+      EMAIL_FORMAT
+    );
+    expect(requiredOnly.ok).toBe(true);
+    const requiredNames = requiredOnly.ok ? requiredOnly.attributes.map((a) => a.name) : [];
+    expect(requiredNames).not.toContain(OID_SURNAME);
+    expect(requiredNames).toContain(OID_MAIL);
+
+    const everything = applySAMLReleaseApproval(offered, [RELEASE_APPROVE_ALL], EMAIL_FORMAT);
+    expect(everything.ok && everything.attributes.map((a) => a.name)).toContain(OID_SURNAME);
   });
 
   it('does not release a hidden attribute, and does not read the evidence for a hidden assurance field', async () => {
@@ -476,7 +555,9 @@ describe('the identity mapping of an SP in a deployed tenant', () => {
         [OID_ENTITLEMENT]: 'optional',
       })
     );
-    expect(attributes).toEqual([]);
+    // Only the optional attribute that has a value is offered; nothing is required.
+    expect(attributes.map((attribute) => attribute.name)).toEqual([OID_SURNAME]);
+    expect(lastRelease?.required.size).toBe(0);
     expect(evidence.evidenceReads()).toBe(0);
   });
 
@@ -503,6 +584,120 @@ describe('the identity mapping of an SP in a deployed tenant', () => {
     const mapping = await resolve(spConfig as never);
     expect(queryOne).not.toHaveBeenCalled();
     expect(mapping?.catalog?.entries).toEqual(seededCanonicalEntries());
+  });
+
+  describe('an SP the federation resolves at sign-in (a mapping set, no release policy)', () => {
+    const federationSpConfig = () => {
+      const spConfig = productionSpConfig(
+        {},
+        {
+          aggregateImport: {
+            aggregateEntityId: PRODUCTION_SP_ENTITY_ID,
+            federationTrustProfileId: 'federation_trust_source_00000000',
+            verification: { status: 'verified', policy: 'strict' },
+            runtimeResolved: true,
+          },
+        }
+      ) as { identityMapping: Record<string, unknown> };
+      delete spConfig.identityMapping.destinationFieldPolicies;
+      return spConfig;
+    };
+
+    it('takes the profile’s own fields as its policy (a SAML profile requires none: all optional)', async () => {
+      const mapping = await resolve(federationSpConfig() as never);
+      expect(mapping?.destinationFieldPolicies).toEqual({
+        [OID_MAIL]: 'optional',
+        [OID_SURNAME]: 'optional',
+        [OID_EDU_PERSON_ASSURANCE]: 'optional',
+        [OID_ENTITLEMENT]: 'optional',
+      });
+      expect(
+        destinationEntries(mapping)
+          .map((entry) => entry.path)
+          .sort()
+      ).toEqual([OID_MAIL, OID_SURNAME, OID_EDU_PERSON_ASSURANCE, OID_ENTITLEMENT].sort());
+    });
+
+    it('offers mail as an optional item, which an SP without a policy would drop: required-only approval sends nothing, choosing it sends it', async () => {
+      const released = await release(federationSpConfig() as never);
+      expect(released.map((attribute) => attribute.name)).toContain(OID_MAIL);
+      expect(lastRelease?.required).toEqual(new Set());
+      const offered: SAMLAttributeRelease = {
+        attributes: released,
+        required: new Set<string>(),
+        labels: lastRelease?.labels ?? new Map<string, string>(),
+        deferred: new Set<string>(),
+        withheldScopedValues: [],
+        optionalMissingAttributes: [],
+      };
+      const requiredOnly = applySAMLReleaseApproval(
+        offered,
+        [RELEASE_APPROVE_REQUIRED],
+        EMAIL_FORMAT
+      );
+      expect(requiredOnly).toEqual({ ok: true, attributes: [] });
+      const chosen = applySAMLReleaseApproval(
+        offered,
+        [samlNameIdItemKey(EMAIL_FORMAT), samlAttributeItemKey({ name: OID_MAIL })],
+        EMAIL_FORMAT
+      );
+      expect(chosen.ok && chosen.attributes.map((attribute) => attribute.name)).toEqual([OID_MAIL]);
+    });
+
+    it('releases the attributes the federation requires as required, and ignores names the profile lacks', async () => {
+      const spConfig = federationSpConfig();
+      spConfig.identityMapping.federationRequiredAttributes = [OID_MAIL, 'urn:oid:not-in-profile'];
+      const mapping = await resolve(spConfig as never);
+      expect(mapping?.destinationFieldPolicies).toEqual({
+        [OID_MAIL]: 'required',
+        [OID_SURNAME]: 'optional',
+        [OID_EDU_PERSON_ASSURANCE]: 'optional',
+        [OID_ENTITLEMENT]: 'optional',
+      });
+      const released = await release(spConfig as never);
+      expect(released.map((attribute) => attribute.name)).toContain(OID_MAIL);
+      expect(lastRelease?.required.has(OID_MAIL)).toBe(true);
+      expect(lastRelease?.required.has(OID_SURNAME)).toBe(false);
+    });
+
+    it('ignores federation-required names on a stored provider (no mark)', async () => {
+      const spConfig = federationSpConfig() as unknown as {
+        aggregateImport: Record<string, unknown>;
+        identityMapping: Record<string, unknown>;
+      };
+      delete spConfig.aggregateImport.runtimeResolved;
+      spConfig.identityMapping.federationRequiredAttributes = [OID_MAIL];
+      const mapping = await resolve(spConfig as never);
+      expect(mapping?.destinationFieldPolicies).toBeUndefined();
+    });
+
+    it('gives nothing to a stored provider made from the federation (no mark), as before', async () => {
+      const spConfig = federationSpConfig() as unknown as {
+        aggregateImport: Record<string, unknown>;
+      };
+      delete spConfig.aggregateImport.runtimeResolved;
+      const mapping = await resolve(spConfig as never);
+      expect(mapping?.destinationFieldPolicies).toBeUndefined();
+      expect(mapping?.catalog?.entries).toEqual(seededCanonicalEntries());
+    });
+
+    it('keeps a policy the SP carries, so a materialized SP is not changed', async () => {
+      const spConfig = productionSpConfig(
+        { [OID_MAIL]: 'hidden' },
+        {
+          aggregateImport: { aggregateEntityId: PRODUCTION_SP_ENTITY_ID },
+        }
+      );
+      const mapping = await resolve(spConfig);
+      expect(mapping?.destinationFieldPolicies).toEqual({ [OID_MAIL]: 'hidden' });
+    });
+
+    it('still adds nothing when the profile cannot be read', async () => {
+      mocks.admin = { ...productionAdminAdapter(), queryOne: async () => null };
+      const mapping = await resolve(federationSpConfig() as never);
+      expect(mapping?.destinationFieldPolicies).toBeUndefined();
+      expect(destinationEntries(mapping)).toEqual([]);
+    });
   });
 
   it('adds nothing when the destination profile cannot be read, leaving the release to fail as before', async () => {
@@ -557,21 +752,24 @@ describe('the identity mapping of an SP in a deployed tenant', () => {
     });
 
     it('still refuses an edge that releases from a source it cannot classify', async () => {
-      mocks.binding = {
-        ...productionBinding({ withInputEdges: true }),
-        edges: [
-          ...PRODUCTION_INPUT_EDGES,
-          {
-            id: 'edge_unlisted',
-            sourceRef: { side: 'source', namespace: 'authrim.claim', path: 'unlisted' },
-            targetRef: {
-              side: 'destination',
-              namespace: 'saml.attribute',
-              path: OID_EDU_PERSON_ASSURANCE,
+      mocks.binding = withExplicitMappingGraphs(
+        {
+          ...productionBinding({ withInputEdges: true }),
+          edges: [
+            ...PRODUCTION_INPUT_EDGES,
+            {
+              id: 'edge_unlisted',
+              sourceRef: { side: 'source', namespace: 'authrim.claim', path: 'unlisted' },
+              targetRef: {
+                side: 'destination',
+                namespace: 'saml.attribute',
+                path: OID_EDU_PERSON_ASSURANCE,
+              },
             },
-          },
-        ],
-      };
+          ],
+        },
+        true
+      );
       await expect(
         release(
           productionSpConfig({
@@ -585,36 +783,39 @@ describe('the identity mapping of an SP in a deployed tenant', () => {
     });
 
     it('still refuses one catalog entry id for two reads among the edges that release', async () => {
-      mocks.binding = {
-        ...productionBinding({ withInputEdges: true }),
-        edges: [
-          ...PRODUCTION_INPUT_EDGES,
-          {
-            id: 'e1',
-            sourceRef: {
-              side: 'source',
-              namespace: 'authrim.profile',
-              path: 'email',
-              catalogEntryId: 'field.canonical.locale',
+      mocks.binding = withExplicitMappingGraphs(
+        {
+          ...productionBinding({ withInputEdges: true }),
+          edges: [
+            ...PRODUCTION_INPUT_EDGES,
+            {
+              id: 'e1',
+              sourceRef: {
+                side: 'source',
+                namespace: 'authrim.profile',
+                path: 'email',
+                catalogEntryId: 'field.canonical.locale',
+              },
+              targetRef: { side: 'destination', namespace: 'saml.attribute', path: 'urn:oid:x' },
             },
-            targetRef: { side: 'destination', namespace: 'saml.attribute', path: 'urn:oid:x' },
-          },
-          {
-            id: 'e2',
-            sourceRef: {
-              side: 'source',
-              namespace: 'authrim.profile',
-              path: 'locale',
-              catalogEntryId: 'field.canonical.locale',
+            {
+              id: 'e2',
+              sourceRef: {
+                side: 'source',
+                namespace: 'authrim.profile',
+                path: 'locale',
+                catalogEntryId: 'field.canonical.locale',
+              },
+              targetRef: {
+                side: 'destination',
+                namespace: 'saml.attribute',
+                path: OID_EDU_PERSON_ASSURANCE,
+              },
             },
-            targetRef: {
-              side: 'destination',
-              namespace: 'saml.attribute',
-              path: OID_EDU_PERSON_ASSURANCE,
-            },
-          },
-        ],
-      };
+          ],
+        },
+        true
+      );
       await expect(
         release(productionSpConfig(), { id: 'user-a', email: 'a@b.c', locale: 'ja' } as never)
       ).rejects.toMatchObject({ name: 'SAMLIdentityMappingRuntimeError' });
@@ -665,10 +866,13 @@ describe('the identity mapping of an SP in a deployed tenant', () => {
 
     it('does not mistake the destination attribute for the source attribute of the same name: the input rule’s validation stays out', async () => {
       evidence.addEvidence('ev-1', 'IAL2');
-      mocks.binding = {
-        ...productionBinding({ validationRules: [PRODUCTION_SAML_INPUT_REQUIRED_RULE] }),
-        edges: [PRODUCTION_SAML_INPUT_EDGE, ...PRODUCTION_EDGES],
-      };
+      mocks.binding = withExplicitMappingGraphs(
+        {
+          ...productionBinding({ validationRules: [PRODUCTION_SAML_INPUT_REQUIRED_RULE] }),
+          edges: [PRODUCTION_SAML_INPUT_EDGE, ...PRODUCTION_EDGES],
+        },
+        true
+      );
       expect((await resolve())?.validationRules).toEqual([]);
       // The subject has the email (and no saml.attribute source): the attribute is released.
       const attributes = await release();
@@ -712,38 +916,41 @@ describe('the identity mapping of an SP in a deployed tenant', () => {
     });
 
     it('as a destination field are named as they are, and are not taken for a renaming', async () => {
-      const identityMapping = {
-        role: 'idp' as const,
-        tenantId: 'tenant-a',
-        localEntityId: 'https://idp.example.test',
-        partnerEntityId: PRODUCTION_SP_ENTITY_ID,
-        catalog: {
-          identity: { id: 'c', version: '1', contentHash: 'h', compatibilityRange: '*' },
-          entries: [
+      const identityMapping = withExplicitMappingGraphs(
+        {
+          role: 'idp' as const,
+          tenantId: 'tenant-a',
+          localEntityId: 'https://idp.example.test',
+          partnerEntityId: PRODUCTION_SP_ENTITY_ID,
+          catalog: {
+            identity: { id: 'c', version: '1', contentHash: 'h', compatibilityRange: '*' },
+            entries: [
+              {
+                id: 'dest.constructor',
+                namespace: 'saml.attribute',
+                path: 'constructor',
+                valueType: 'string',
+                cardinality: 'single' as const,
+                classification: 'internal' as const,
+                targetType: 'destination-only' as const,
+              },
+            ],
+          },
+          edges: [
             {
-              id: 'dest.constructor',
-              namespace: 'saml.attribute',
-              path: 'constructor',
-              valueType: 'string',
-              cardinality: 'single' as const,
-              classification: 'internal' as const,
-              targetType: 'destination-only' as const,
+              id: 'e',
+              sourceRef: { side: 'source' as const, namespace: 'authrim.profile', path: 'email' },
+              targetRef: {
+                side: 'destination' as const,
+                namespace: 'saml.attribute',
+                path: 'constructor',
+              },
             },
           ],
+          attributeDescriptors: { [OID_MAIL]: { friendlyName: 'mail' } },
         },
-        edges: [
-          {
-            id: 'e',
-            sourceRef: { side: 'source' as const, namespace: 'authrim.profile', path: 'email' },
-            targetRef: {
-              side: 'destination' as const,
-              namespace: 'saml.attribute',
-              path: 'constructor',
-            },
-          },
-        ],
-        attributeDescriptors: { [OID_MAIL]: { friendlyName: 'mail' } },
-      };
+        true
+      );
       const { attributes } = buildSAMLAttributesForSPWithDiagnostics(
         { id: 'user-a', email: 'a@b.c' } as never,
         {
@@ -764,14 +971,13 @@ describe('the identity mapping of an SP in a deployed tenant', () => {
 
     it('are not read from the subject’s prototype', async () => {
       const read = (path: string) =>
-        buildSAMLAttributesForSPWithDiagnostics(
-          { id: 'user-a' } as never,
-          {
-            attributeMapping: {},
-            tenantId: 'tenant-a',
-            localEntityId: 'https://idp.example.test',
-            entityId: PRODUCTION_SP_ENTITY_ID,
-            identityMapping: {
+        buildSAMLAttributesForSPWithDiagnostics({ id: 'user-a' }, {
+          attributeMapping: {},
+          tenantId: 'tenant-a',
+          localEntityId: 'https://idp.example.test',
+          entityId: PRODUCTION_SP_ENTITY_ID,
+          identityMapping: withExplicitMappingGraphs(
+            {
               role: 'idp',
               tenantId: 'tenant-a',
               localEntityId: 'https://idp.example.test',
@@ -798,8 +1004,9 @@ describe('the identity mapping of an SP in a deployed tenant', () => {
                 },
               ],
             },
-          } as never
-        ).attributes;
+            true
+          ),
+        } as never).attributes;
       for (const path of ['constructor', '__proto__.polluted', 'toString', 'constructor.name']) {
         expect(read(path)).toEqual([]);
       }
@@ -818,33 +1025,36 @@ describe('the identity mapping of an SP in a deployed tenant', () => {
     });
 
     it('are one place: custom_claims.x under the profile is customClaims.x, and its classification is the stricter entry’s', async () => {
-      mocks.binding = {
-        ...productionBinding(),
-        catalog: {
-          ...productionBinding().catalog,
-          entries: [
-            ...seededCanonicalEntries(),
-            custom('entry.public', 'authrim.profile', 'custom_claims.entitlement', 'public'),
-            custom('entry.secret', 'authrim.custom_claims', 'entitlement', 'secret'),
+      mocks.binding = withExplicitMappingGraphs(
+        {
+          ...productionBinding(),
+          catalog: {
+            ...productionBinding().catalog,
+            entries: [
+              ...seededCanonicalEntries(),
+              custom('entry.public', 'authrim.profile', 'custom_claims.entitlement', 'public'),
+              custom('entry.secret', 'authrim.custom_claims', 'entitlement', 'secret'),
+            ],
+          },
+          edges: [
+            {
+              id: 'e',
+              sourceRef: {
+                side: 'source',
+                namespace: 'authrim.profile',
+                path: 'custom_claims.entitlement',
+                catalogEntryId: 'entry.public',
+              },
+              targetRef: {
+                side: 'destination',
+                namespace: 'saml.attribute',
+                path: OID_EDU_PERSON_ASSURANCE,
+              },
+            },
           ],
         },
-        edges: [
-          {
-            id: 'e',
-            sourceRef: {
-              side: 'source',
-              namespace: 'authrim.profile',
-              path: 'custom_claims.entitlement',
-              catalogEntryId: 'entry.public',
-            },
-            targetRef: {
-              side: 'destination',
-              namespace: 'saml.attribute',
-              path: OID_EDU_PERSON_ASSURANCE,
-            },
-          },
-        ],
-      };
+        true
+      );
       // The value released is customClaims.entitlement (the secret one).
       const user = { id: 'user-a', customClaims: { entitlement: 'confidential' } } as never;
       await expect(
@@ -865,33 +1075,36 @@ describe('the identity mapping of an SP in a deployed tenant', () => {
 
     it('are read as one value: custom_claims.x, customClaims.x and the sub / user_id aliases', async () => {
       const read = async (path: string, user: Record<string, unknown>) => {
-        const identityMapping = {
-          role: 'idp' as const,
-          tenantId: 'tenant-a',
-          localEntityId: 'https://idp.example.test',
-          partnerEntityId: PRODUCTION_SP_ENTITY_ID,
-          catalog: {
-            identity: { id: 'c', version: '1', contentHash: 'h', compatibilityRange: '*' },
-            entries: [
+        const identityMapping = withExplicitMappingGraphs(
+          {
+            role: 'idp' as const,
+            tenantId: 'tenant-a',
+            localEntityId: 'https://idp.example.test',
+            partnerEntityId: PRODUCTION_SP_ENTITY_ID,
+            catalog: {
+              identity: { id: 'c', version: '1', contentHash: 'h', compatibilityRange: '*' },
+              entries: [
+                {
+                  id: 'dest.x',
+                  namespace: 'saml.attribute',
+                  path: 'x',
+                  valueType: 'string',
+                  cardinality: 'single' as const,
+                  classification: 'internal' as const,
+                  targetType: 'destination-only' as const,
+                },
+              ],
+            },
+            edges: [
               {
-                id: 'dest.x',
-                namespace: 'saml.attribute',
-                path: 'x',
-                valueType: 'string',
-                cardinality: 'single' as const,
-                classification: 'internal' as const,
-                targetType: 'destination-only' as const,
+                id: 'e',
+                sourceRef: { side: 'source' as const, namespace: 'authrim.profile', path },
+                targetRef: { side: 'destination' as const, namespace: 'saml.attribute', path: 'x' },
               },
             ],
           },
-          edges: [
-            {
-              id: 'e',
-              sourceRef: { side: 'source' as const, namespace: 'authrim.profile', path },
-              targetRef: { side: 'destination' as const, namespace: 'saml.attribute', path: 'x' },
-            },
-          ],
-        };
+          true
+        );
         return buildSAMLAttributesForSPWithDiagnostics(
           user as never,
           {
@@ -909,6 +1122,261 @@ describe('the identity mapping of an SP in a deployed tenant', () => {
       expect(await read('sub', user)).toEqual([['user-a']]);
       expect(await read('user_id', user)).toEqual([['user-a']]);
     });
+
+    it('read a tenant-defined field from the prepared tenant fields, never from the custom claims', async () => {
+      const read = async (
+        path: string,
+        entryId: string,
+        user: SAMLAttributeSubject,
+        namespace = 'authrim.canonical',
+        byAlias = false,
+        aliased = byAlias
+      ) => {
+        const identityMapping = withExplicitMappingGraphs(
+          {
+            role: 'idp' as const,
+            tenantId: 'tenant-a',
+            localEntityId: 'https://idp.example.test',
+            partnerEntityId: PRODUCTION_SP_ENTITY_ID,
+            catalog: {
+              identity: { id: 'c', version: '1', contentHash: 'h', compatibilityRange: '*' },
+              entries: [
+                {
+                  id: entryId,
+                  namespace: 'authrim.canonical',
+                  path,
+                  ...(aliased ? { aliases: [{ namespace, path }] } : {}),
+                  valueType: 'string',
+                  cardinality: 'single' as const,
+                  classification: 'internal' as const,
+                  targetType: 'canonical' as const,
+                },
+                {
+                  id: 'dest.x',
+                  namespace: 'saml.attribute',
+                  path: 'x',
+                  valueType: 'string',
+                  cardinality: 'single' as const,
+                  classification: 'internal' as const,
+                  targetType: 'destination-only' as const,
+                },
+              ],
+            },
+            edges: [
+              {
+                id: 'e',
+                sourceRef: {
+                  side: 'source' as const,
+                  namespace,
+                  path,
+                  ...(byAlias ? {} : { catalogEntryId: entryId }),
+                },
+                targetRef: { side: 'destination' as const, namespace: 'saml.attribute', path: 'x' },
+              },
+            ],
+          },
+          true
+        );
+        return buildSAMLAttributesForSPWithDiagnostics(user, {
+          attributeMapping: {},
+          ...identityMapping,
+          entityId: PRODUCTION_SP_ENTITY_ID,
+          identityMapping,
+        }).attributes.map((attribute) => attribute.values);
+      };
+      const user: SAMLAttributeSubject = {
+        id: 'user-a',
+        email: 'a@b.c',
+        customClaims: { affiliation: 'shadow', unit: 'shadow' },
+        customFields: { department: 'shadow' },
+        tenantFields: {
+          affiliation: 'student',
+          department: 'library',
+          email: 'shadow@example.test',
+          locale: 'ja',
+          uid: 'u-1',
+          created_at: '2020-01-01',
+        },
+      };
+      // The tenant's fields (entries made from its schemas), from the prepared values.
+      expect(await read('affiliation', 'field.canonical.affiliation', user)).toEqual([['student']]);
+      expect(await read('department', 'field.canonical.department', user)).toEqual([['library']]);
+      // By the alias the catalog gives the field too, when the reference names the entry, and
+      // when it names only the alias (the runtime's entries carry `oidc:<key>`).
+      expect(
+        await read('affiliation', 'field.canonical.affiliation', user, 'oidc', false, true)
+      ).toEqual([['student']]);
+      // The runtime's entries carry no alias: the `oidc:<key>` form is known as the field's.
+      expect(await read('affiliation', 'field.canonical.affiliation', user, 'oidc')).toEqual([
+        ['student'],
+      ]);
+      expect(await read('affiliation', 'field.canonical.affiliation', user, 'oidc', true)).toEqual([
+        ['student'],
+      ]);
+      // A reference into the custom fields that carries the field's id names another place: it
+      // reads nothing by the field's key.
+      expect(
+        await read('affiliation', 'field.canonical.affiliation', user, 'authrim.custom_fields')
+      ).toEqual([]);
+      // The subject's own key wins over a tenant field of the same name.
+      expect(await read('email', 'field.canonical.email', user)).toEqual([['a@b.c']]);
+      // A standard canonical field the subject lacks is not filled from a tenant field, though
+      // the seeded catalog gives it an entry of the same id form.
+      expect(await read('locale', 'field.canonical.locale', user)).toEqual([]);
+      // A tenant's own `uid` field is one; the system's uid (`authrim.system:uid`) reads the id.
+      expect(await read('uid', 'field.canonical.uid', user)).toEqual([['u-1']]);
+      expect(await read('uid', 'field.canonical.uid', user, 'authrim.system')).toEqual([
+        ['user-a'],
+      ]);
+      // A system reference that carries the field's id names another place: it reads nothing,
+      // whatever alias a saved catalog gives the entry.
+      expect(
+        await read('affiliation', 'field.canonical.affiliation', user, 'authrim.system')
+      ).toEqual([]);
+      expect(
+        await read(
+          'affiliation',
+          'field.canonical.affiliation',
+          user,
+          'authrim.system',
+          false,
+          true
+        )
+      ).toEqual([]);
+      // A tenant's own `created_at` is one (the seed has no such canonical entry); the system's
+      // is `authrim.profile:created_at` (`system.identity.created_at`), which reads another place.
+      expect(await read('created_at', 'field.canonical.created_at', user)).toEqual([
+        ['2020-01-01'],
+      ]);
+      expect(
+        await read('created_at', 'system.identity.created_at', user, 'authrim.profile')
+      ).toEqual([]);
+      // One id named both for the tenant field and for a system read is a conflict, in either
+      // order: the values are matched by id.
+      const sameId = (namespace: string) => ({
+        side: 'source' as const,
+        namespace,
+        path: 'affiliation',
+        catalogEntryId: 'field.canonical.affiliation',
+      });
+      const tenantCatalog = {
+        identity: { id: 'c', version: '1', contentHash: 'h', compatibilityRange: '*' },
+        entries: [
+          {
+            id: 'field.canonical.affiliation',
+            namespace: 'authrim.canonical',
+            path: 'affiliation',
+            valueType: 'string',
+            cardinality: 'single' as const,
+            classification: 'internal' as const,
+            targetType: 'canonical' as const,
+          },
+        ],
+      };
+      const target = (path: string) => ({
+        side: 'destination' as const,
+        namespace: 'saml.attribute',
+        path,
+      });
+      for (const order of [
+        ['authrim.canonical', 'authrim.system'],
+        ['authrim.system', 'authrim.canonical'],
+      ]) {
+        expect(() =>
+          buildIdentityMappingSourceValues(
+            user,
+            order.map((namespace, index) => ({
+              id: `e${index}`,
+              sourceRef: sameId(namespace),
+              targetRef: target(`x${index}`),
+            })),
+            tenantCatalog
+          )
+        ).toThrow();
+      }
+      // So is one place (`oidc:affiliation`) named with the tenant field's id and without any
+      // id: a reference without an id is matched to the value by place, in either order.
+      const samePlace = (withId: boolean) => ({
+        side: 'source' as const,
+        namespace: 'oidc',
+        path: 'affiliation',
+        ...(withId ? { catalogEntryId: 'field.canonical.affiliation' } : {}),
+      });
+      const twoEntries = {
+        ...tenantCatalog,
+        entries: [
+          ...tenantCatalog.entries,
+          {
+            id: 'oidc.affiliation',
+            namespace: 'oidc',
+            path: 'affiliation',
+            valueType: 'string',
+            cardinality: 'single' as const,
+            classification: 'internal' as const,
+            targetType: 'canonical' as const,
+          },
+        ],
+      };
+      for (const order of [
+        [true, false],
+        [false, true],
+      ]) {
+        expect(() =>
+          buildIdentityMappingSourceValues(
+            user,
+            order.map((withId, index) => ({
+              id: `p${index}`,
+              sourceRef: samePlace(withId),
+              targetRef: target(`y${index}`),
+            })),
+            twoEntries
+          )
+        ).toThrow();
+      }
+      // Without the tenant's fields (no owner, the platform's mapping, an SP-carried one), or
+      // with none for this field, every reference reads the subject as before: the same edges
+      // are no conflict, and both read nothing.
+      const { tenantFields: _unused, ...withoutFields } = user;
+      for (const subject of [
+        withoutFields,
+        { ...withoutFields, tenantFields: { department: 'x' } },
+      ]) {
+        expect(
+          buildIdentityMappingSourceValues(
+            subject,
+            [true, false].map((withId, index) => ({
+              id: `p${index}`,
+              sourceRef: samePlace(withId),
+              targetRef: target(`y${index}`),
+            })),
+            twoEntries
+          ).map((envelope) => envelope.value)
+        ).toEqual([undefined, undefined]);
+      }
+      // The custom claims and custom fields are never read by a canonical key.
+      expect(await read('unit', 'field.canonical.unit', user)).toEqual([]);
+      // The prepared values are no place of their own: a path into them reads nothing.
+      expect(
+        buildIdentityMappingSourceValues(
+          user,
+          [
+            {
+              id: 'direct',
+              sourceRef: {
+                side: 'source' as const,
+                namespace: 'authrim.profile',
+                path: 'tenantFields.affiliation',
+              },
+              targetRef: { side: 'destination' as const, namespace: 'saml.attribute', path: 'x' },
+            },
+          ],
+          {
+            identity: { id: 'c', version: '1', contentHash: 'h', compatibilityRange: '*' },
+            entries: [],
+          }
+        ).map((envelope) => envelope.value)
+      ).toEqual([undefined]);
+    });
   });
 
   describe('what a mapping may release, and from what', () => {
@@ -918,7 +1386,7 @@ describe('the identity mapping of an SP in a deployed tenant', () => {
       targetRef: { side: 'destination', namespace: 'saml.attribute', path: target },
     });
     const useEdges = (...edges: ReturnType<typeof edgeFrom>[]) => {
-      mocks.binding = { ...productionBinding(), edges };
+      mocks.binding = withExplicitMappingGraphs({ ...productionBinding(), edges }, true);
     };
     const required = (...keys: string[]) =>
       productionSpConfig(
@@ -1057,59 +1525,65 @@ describe('the identity mapping of an SP in a deployed tenant', () => {
       });
 
       it('is not another place’s: the same path under another namespace is judged by the namespace it reads', async () => {
-        mocks.binding = {
-          ...productionBinding(),
-          catalog: {
-            ...productionBinding().catalog,
-            entries: [
-              ...seededCanonicalEntries(),
-              {
-                id: 'entry.profile.entitlement',
-                namespace: 'authrim.profile',
-                path: 'entitlement',
-                valueType: 'string',
-                cardinality: 'single',
-                classification: 'public',
-                targetType: 'canonical',
-              },
-              {
-                id: 'entry.custom.entitlement',
-                namespace: 'authrim.custom_claims',
-                path: 'entitlement',
-                valueType: 'string',
-                cardinality: 'single',
-                classification: 'secret',
-                targetType: 'custom',
-              },
+        mocks.binding = withExplicitMappingGraphs(
+          {
+            ...productionBinding(),
+            catalog: {
+              ...productionBinding().catalog,
+              entries: [
+                ...seededCanonicalEntries(),
+                {
+                  id: 'entry.profile.entitlement',
+                  namespace: 'authrim.profile',
+                  path: 'entitlement',
+                  valueType: 'string',
+                  cardinality: 'single',
+                  classification: 'public',
+                  targetType: 'canonical',
+                },
+                {
+                  id: 'entry.custom.entitlement',
+                  namespace: 'authrim.custom_claims',
+                  path: 'entitlement',
+                  valueType: 'string',
+                  cardinality: 'single',
+                  classification: 'secret',
+                  targetType: 'custom',
+                },
+              ],
+            },
+            edges: [
+              // Reads customClaims.entitlement (secret), names the public profile entitlement entry.
+              edgeFrom(
+                {
+                  namespace: 'authrim.custom_claims',
+                  path: 'entitlement',
+                  catalogEntryId: 'entry.profile.entitlement',
+                },
+                OID_EDU_PERSON_ASSURANCE
+              ),
             ],
           },
-          edges: [
-            // Reads customClaims.entitlement (secret), names the public profile entitlement entry.
-            edgeFrom(
-              {
-                namespace: 'authrim.custom_claims',
-                path: 'entitlement',
-                catalogEntryId: 'entry.profile.entitlement',
-              },
-              OID_EDU_PERSON_ASSURANCE
-            ),
-          ],
-        };
+          true
+        );
         const user = { id: 'user-a', customClaims: { entitlement: 'confidential' } } as never;
         await expect(release(required(OID_EDU_PERSON_ASSURANCE), user)).rejects.toMatchObject(
           unknownSource
         );
 
         // Without the wrong id the secret entry is the one found, and it may not go to a public field.
-        mocks.binding = {
-          ...(mocks.binding as object),
-          edges: [
-            edgeFrom(
-              { namespace: 'authrim.custom_claims', path: 'entitlement' },
-              OID_EDU_PERSON_ASSURANCE
-            ),
-          ],
-        };
+        mocks.binding = withExplicitMappingGraphs(
+          {
+            ...(mocks.binding as object),
+            edges: [
+              edgeFrom(
+                { namespace: 'authrim.custom_claims', path: 'entitlement' },
+                OID_EDU_PERSON_ASSURANCE
+              ),
+            ],
+          },
+          true
+        );
         await expect(release(required(OID_EDU_PERSON_ASSURANCE), user)).rejects.toMatchObject({
           reason: 'classification_lowered',
         });
@@ -1193,34 +1667,37 @@ describe('the identity mapping of an SP in a deployed tenant', () => {
       it.each(['key_material', 'secret', 'credential', 'token', 'regulated'])(
         'keep a %s source from a public or internal attribute',
         async (classification) => {
-          mocks.binding = {
-            ...productionBinding(),
-            catalog: {
-              ...productionBinding().catalog,
-              entries: [
-                ...seededCanonicalEntries(),
-                {
-                  id: 'field.canonical.vault',
-                  namespace: 'authrim.canonical',
-                  path: 'vault',
-                  valueType: 'string',
-                  cardinality: 'single',
-                  classification,
-                  targetType: 'custom',
-                },
+          mocks.binding = withExplicitMappingGraphs(
+            {
+              ...productionBinding(),
+              catalog: {
+                ...productionBinding().catalog,
+                entries: [
+                  ...seededCanonicalEntries(),
+                  {
+                    id: 'field.canonical.vault',
+                    namespace: 'authrim.canonical',
+                    path: 'vault',
+                    valueType: 'string',
+                    cardinality: 'single',
+                    classification,
+                    targetType: 'custom',
+                  },
+                ],
+              },
+              edges: [
+                edgeFrom(
+                  {
+                    namespace: 'authrim.profile',
+                    path: 'vault',
+                    catalogEntryId: 'field.canonical.vault',
+                  },
+                  OID_EDU_PERSON_ASSURANCE
+                ),
               ],
             },
-            edges: [
-              edgeFrom(
-                {
-                  namespace: 'authrim.profile',
-                  path: 'vault',
-                  catalogEntryId: 'field.canonical.vault',
-                },
-                OID_EDU_PERSON_ASSURANCE
-              ),
-            ],
-          };
+            true
+          );
           await expect(
             release(required(OID_EDU_PERSON_ASSURANCE), { id: 'user-a', vault: 'x' } as never)
           ).rejects.toMatchObject({
@@ -1233,12 +1710,39 @@ describe('the identity mapping of an SP in a deployed tenant', () => {
   });
 
   it('returns a catalog an SP carries itself untouched', async () => {
-    const own = {
-      catalog: { identity: { id: 'c' }, entries: [] },
-      edges: [],
-    };
+    const own = withExplicitMappingGraphs(
+      {
+        catalog: { identity: { id: 'c' }, entries: [] },
+        edges: [],
+      },
+      true
+    );
     const spConfig = productionSpConfig(undefined, { identityMapping: own });
     expect(await resolve(spConfig)).toBe(own);
+    expect(mocks.resolveBinding).not.toHaveBeenCalled();
+  });
+
+  it('drops the owner an SP-carried mapping names: only the compiler records one', async () => {
+    const graph = { catalog: { identity: { id: 'c' }, entries: [] }, edges: [] };
+    const own = withExplicitMappingGraphs(
+      {
+        ...graph,
+        ownerTenantId: 'tenant-a',
+        defaultBinding: { ...graph, ownerTenantId: 'tenant-a' },
+        bindings: [
+          { ...graph, partnerEntityId: 'https://sp.example.test', ownerTenantId: 'tenant-a' },
+        ],
+        nameId: { edges: [], transforms: [], ownerTenantId: 'tenant-a' } as never,
+      },
+      true
+    );
+    const resolved = await resolve(productionSpConfig(undefined, { identityMapping: own }));
+    expect(resolved).not.toHaveProperty('ownerTenantId');
+    expect(resolved?.defaultBinding).not.toHaveProperty('ownerTenantId');
+    expect(resolved?.bindings?.[0]).not.toHaveProperty('ownerTenantId');
+    expect(resolved?.nameId).not.toHaveProperty('ownerTenantId');
+    expect(resolved?.nameId).toEqual({ edges: [], transforms: [] });
+    expect(resolved?.bindings?.[0]?.partnerEntityId).toBe('https://sp.example.test');
     expect(mocks.resolveBinding).not.toHaveBeenCalled();
   });
 

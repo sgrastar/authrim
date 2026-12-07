@@ -8,6 +8,7 @@ import {
   deployWorkerGradually,
   loadDeploySecretsFromKeys,
   resolveExistingWorkerComponents,
+  resolveWorkerDeploymentScope,
   updateLockWithDeployments,
   type DeployOptions,
   type DeploymentSummary,
@@ -18,11 +19,7 @@ import {
   loadLockFileAuto,
   saveLockFile,
 } from '../packages/setup/src/core/lock.js';
-import {
-  CORE_WORKER_COMPONENTS,
-  WORKER_DEPLOYMENT_DEPENDENCIES,
-  type WorkerComponent,
-} from '../packages/setup/src/core/naming.js';
+import { CORE_WORKER_COMPONENTS, type WorkerComponent } from '../packages/setup/src/core/naming.js';
 import { findKeysDirectory, getEnvironmentPaths } from '../packages/setup/src/core/paths.js';
 import { ensureSupplementalKeyFiles } from '../packages/setup/src/core/keys.js';
 import { getMissingRequiredDeploySecrets } from '../packages/setup/src/core/secrets.js';
@@ -206,22 +203,6 @@ function parseOptions(argv: string[]): CliOptions {
   };
 }
 
-function getDeploymentScope(selected: readonly WorkerComponent[]): WorkerComponent[] {
-  const scope = new Set<WorkerComponent>(selected);
-  const visit = (component: WorkerComponent): void => {
-    for (const dependency of WORKER_DEPLOYMENT_DEPENDENCIES[component]) {
-      if (!scope.has(dependency)) {
-        scope.add(dependency);
-        visit(dependency);
-      }
-    }
-  };
-  for (const component of selected) {
-    visit(component);
-  }
-  return CORE_WORKER_COMPONENTS.filter((component) => scope.has(component));
-}
-
 async function checkOidcHealth(baseUrl: string): Promise<{ success: boolean; error?: string }> {
   let lastError = 'unknown health error';
   for (let attempt = 1; attempt <= 3; attempt++) {
@@ -363,7 +344,7 @@ async function main(): Promise<void> {
     return;
   }
   const selected = options.component ? [options.component] : [...CORE_WORKER_COMPONENTS];
-  const deploymentScope = getDeploymentScope(selected);
+  const deploymentScope = resolveWorkerDeploymentScope({ rootDir, env: options.env }, selected);
   let workingLock = lock;
   const lockComponents = CORE_WORKER_COMPONENTS.filter(
     (component) => workingLock.workers?.[component] !== undefined
@@ -423,7 +404,10 @@ async function main(): Promise<void> {
     if (keysPath && !options.dryRun && !options.preflight) {
       await ensureSupplementalKeyFiles(keysPath);
     }
-    const secrets = await loadDeploySecretsFromKeys(keysPath, deploymentScope);
+    const secrets = await loadDeploySecretsFromKeys(keysPath, deploymentScope, {
+      rootDir,
+      env: options.env,
+    });
 
     if (!process.env.CLOUDFLARE_API_TOKEN && options.concurrency > 1) {
       console.warn(

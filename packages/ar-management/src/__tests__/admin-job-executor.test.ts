@@ -327,6 +327,76 @@ describe('generic admin job executor', () => {
     );
   });
 
+  describe('the platform bulk_jobs capability', () => {
+    const settingsWith = (state: boolean | 'down') =>
+      ({
+        get: vi.fn(async (key: string) => {
+          if (key !== 'settings:platform:tenant-capabilities') return null;
+          if (state === 'down') throw new Error('kv down');
+          return JSON.stringify({ 'tenant_capabilities.bulk_jobs': state });
+        }),
+        put: vi.fn(),
+        delete: vi.fn(),
+        list: vi.fn(),
+        getWithMetadata: vi.fn(),
+      }) as unknown as KVNamespace;
+    const pending = (jobType: string) => ({
+      id: `job-${jobType}`,
+      tenant_id: 'tenant-a',
+      job_type: jobType,
+      status: 'pending',
+      progress: null,
+      config: '{}',
+      created_at: 1,
+    });
+    const claimedAsProcessing = () =>
+      mockAdapter.execute.mock.calls.some(([sql]) =>
+        String(sql).includes("SET status = 'processing'")
+      );
+    const blockedWith = (message: string) =>
+      mockAdapter.execute.mock.calls.some(
+        ([sql, params]) =>
+          String(sql).includes("SET status = 'partial_failure'") &&
+          (params as unknown[]).includes(message)
+      );
+
+    it.each(['reports/generate', 'users/bulk-update'])(
+      'ends a queued %s job as blocked, without starting it, while off',
+      async (jobType) => {
+        mockAdapter.query.mockResolvedValueOnce([pending(jobType)]);
+        await processPendingGenericAdminJobs({ SETTINGS: settingsWith(false) }, logger);
+        expect(blockedWith('tenant_capability_disabled:bulk_jobs')).toBe(true);
+        expect(claimedAsProcessing()).toBe(false);
+        // The state a lifecycle block leaves, with its own stage.
+        const update = mockAdapter.execute.mock.calls.find(([sql]) =>
+          String(sql).includes("SET status = 'partial_failure'")
+        );
+        expect(JSON.parse((update![1] as string[])[0])).toMatchObject({
+          stage: 'blocked_by_tenant_capability',
+        });
+      }
+    );
+
+    it.each(['tenants/lifecycle-validation', 'tenant-database/export'])(
+      'does not hold the system job type %s while off',
+      async (jobType) => {
+        mockAdapter.execute.mockResolvedValue({ rowsAffected: 0 });
+        mockAdapter.query.mockResolvedValueOnce([pending(jobType)]);
+        await processPendingGenericAdminJobs({ SETTINGS: settingsWith(false) }, logger);
+        expect(blockedWith('tenant_capability_disabled:bulk_jobs')).toBe(false);
+        expect(claimedAsProcessing()).toBe(true);
+      }
+    );
+
+    it.each([true, 'down'] as const)('starts a bulk job as before when %s', async (state) => {
+      mockAdapter.execute.mockResolvedValue({ rowsAffected: 0 });
+      mockAdapter.query.mockResolvedValueOnce([pending('reports/generate')]);
+      await processPendingGenericAdminJobs({ SETTINGS: settingsWith(state) }, logger);
+      expect(blockedWith('tenant_capability_disabled:bulk_jobs')).toBe(false);
+      expect(claimedAsProcessing()).toBe(true);
+    });
+  });
+
   it.each([false, true])(
     'completes lifecycle restore validation after probes (dispatch failure=%s)',
     async (dispatchFails) => {
@@ -366,7 +436,11 @@ describe('generic admin job executor', () => {
         },
       ]);
       mockAdapter.queryOne
-        .mockResolvedValueOnce({ id: 'tenant-a', lifecycle_state: 'restore_validating' })
+        .mockResolvedValueOnce({
+          id: 'tenant-a',
+          lifecycle_state: 'restore_validating',
+          updated_at: 1,
+        })
         .mockResolvedValueOnce({ ok: 1 })
         .mockResolvedValueOnce({ id: 'lifecycle:job-lifecycle-restore', tenant_id: 'tenant-a' })
         .mockResolvedValueOnce({ count: 1 })
@@ -431,7 +505,7 @@ describe('generic admin job executor', () => {
       },
     ]);
     mockAdapter.queryOne
-      .mockResolvedValueOnce({ id: 'tenant-a', lifecycle_state: 'frozen' })
+      .mockResolvedValueOnce({ id: 'tenant-a', lifecycle_state: 'frozen', updated_at: 1 })
       .mockResolvedValueOnce({ ok: 1 })
       .mockResolvedValueOnce({ id: 'lifecycle:job-lifecycle-failure', tenant_id: 'tenant-a' });
 
@@ -1039,20 +1113,20 @@ describe('generic admin job executor', () => {
       operationId: 'bulk-job:job-1:user-1',
       revokeSessions: true,
     });
-    const [statements] = mockAdapter.batch.mock.calls[0]! as [
+    const [statements] = mockAdapter.batch.mock.calls[0] as [
       Array<{ sql: string; params: unknown[] }>,
     ];
-    expect(statements[0]!.sql).toContain('SET lifecycle_state = ?');
+    expect(statements[0].sql).toContain('SET lifecycle_state = ?');
     // An account being deleted, or deleted, is never set otherwise.
-    expect(statements[0]!.sql).toContain("lifecycle_state NOT IN ('deleting', 'deleted')");
-    expect(statements[0]!.sql).toContain("'$.lifecycle_operation_id', ? || legacy_user_id");
-    expect(statements[0]!.params).toEqual(
+    expect(statements[0].sql).toContain("lifecycle_state NOT IN ('deleting', 'deleted')");
+    expect(statements[0].sql).toContain("'$.lifecycle_operation_id', ? || legacy_user_id");
+    expect(statements[0].params).toEqual(
       expect.arrayContaining(['suspended', 1000, 'bulk-job:job-1:', 'tenant-a', 'user-1'])
     );
-    expect(statements[1]!.sql).toContain('UPDATE identity_subjects SET lifecycle_state = ?');
+    expect(statements[1].sql).toContain('UPDATE identity_subjects SET lifecycle_state = ?');
     // A subject being deleted is never set back, and only along with its account's change.
-    expect(statements[1]!.sql).toContain("lifecycle_state NOT IN ('deleting', 'deleted')");
-    expect(statements[1]!.params).toEqual(expect.arrayContaining(['suspended']));
+    expect(statements[1].sql).toContain("lifecycle_state NOT IN ('deleting', 'deleted')");
+    expect(statements[1].params).toEqual(expect.arrayContaining(['suspended']));
     expect(mockAdapter.execute).toHaveBeenLastCalledWith(
       expect.stringContaining('SET status = ?, progress = ?, result = ?'),
       expect.arrayContaining([
@@ -1153,7 +1227,7 @@ describe('generic admin job executor', () => {
 
     await processPendingGenericAdminJobs({} as never, logger);
 
-    const [claimSql] = mockAdapter.execute.mock.calls[0]! as [string];
+    const [claimSql] = mockAdapter.execute.mock.calls[0] as [string];
     expect(claimSql).toContain("SET status = 'processing'");
     expect(claimSql).toContain('next_run_at = NULL');
   });
@@ -1337,14 +1411,14 @@ describe('generic admin job executor', () => {
     await processPendingGenericAdminJobs({} as never, logger);
 
     // The accounts first, with their subjects, then the authentication state.
-    const [statements] = mockAdapter.batch.mock.calls[0]! as [
+    const [statements] = mockAdapter.batch.mock.calls[0] as [
       Array<{ sql: string; params: unknown[] }>,
     ];
-    expect(statements[0]!.params.slice(0, 2)).toEqual(['active', 'active']);
-    expect(statements[0]!.params).toEqual(expect.arrayContaining(['user-1', 'user-2']));
-    expect(statements[1]!.params[0]).toBe('active');
+    expect(statements[0].params.slice(0, 2)).toEqual(['active', 'active']);
+    expect(statements[0].params).toEqual(expect.arrayContaining(['user-1', 'user-2']));
+    expect(statements[1].params[0]).toBe('active');
     expect(mockAdapter.batch.mock.invocationCallOrder[0]).toBeLessThan(
-      mockTransition.mock.invocationCallOrder[0]!
+      mockTransition.mock.invocationCallOrder[0]
     );
     expect(mockTransition).toHaveBeenCalledWith(
       expect.anything(),
@@ -1474,7 +1548,7 @@ describe('generic admin job executor', () => {
     await processPendingGenericAdminJobs({} as never, logger);
 
     // Selected again although it left the filter, as an account this job changed.
-    const [selectSql, selectParams] = mockAdapter.query.mock.calls[1]!;
+    const [selectSql, selectParams] = mockAdapter.query.mock.calls[1];
     expect(selectSql).toContain("json_extract(metadata_json, '$.lifecycle_operation_id') = ?");
     expect(selectParams).toContain('bulk-job:job-1:');
     expect(mockTransition).toHaveBeenCalledWith(
@@ -1510,7 +1584,7 @@ describe('generic admin job executor', () => {
       sourceVersionMs: 2000,
     });
     expect(initialize.mock.invocationCallOrder[0]).toBeLessThan(
-      mockAdapter.batch.mock.invocationCallOrder[0]!
+      mockAdapter.batch.mock.invocationCallOrder[0]
     );
   });
 
@@ -1610,89 +1684,6 @@ describe('generic admin job executor', () => {
         expect.any(String),
       ])
     );
-  });
-
-  it('adds organization memberships with tenant-scoped checks', async () => {
-    mockAdapter.query.mockResolvedValueOnce([
-      {
-        id: 'job-3',
-        tenant_id: 'tenant-a',
-        job_type: 'organizations/bulk-members',
-        status: 'pending',
-        progress: null,
-        config: JSON.stringify({
-          organization_id: 'org-1',
-          organization_name: 'Example Org',
-          action: 'add',
-          role: 'admin',
-          user_ids: ['user-1'],
-        }),
-        created_at: 1,
-      },
-    ]);
-    mockAdapter.queryOne
-      .mockResolvedValueOnce({ id: 'org-1' })
-      .mockResolvedValueOnce({ id: 'user-1' })
-      .mockResolvedValueOnce(null);
-
-    await processPendingGenericAdminJobs({} as never, logger);
-
-    expect(mockAdapter.queryOne).toHaveBeenNthCalledWith(
-      1,
-      'SELECT id FROM organizations WHERE id = ? AND tenant_id = ?',
-      ['org-1', 'tenant-a']
-    );
-    expect(mockAdapter.execute).toHaveBeenNthCalledWith(
-      2,
-      expect.stringContaining('INSERT INTO subject_org_membership'),
-      expect.arrayContaining(['tenant-a', 'user-1', 'org-1', 'admin'])
-    );
-    expect(mockAdapter.execute).toHaveBeenLastCalledWith(
-      expect.stringContaining('SET status = ?, progress = ?, result = ?'),
-      expect.arrayContaining([
-        'completed',
-        expect.any(String),
-        expect.any(String),
-        'job-3',
-        'tenant-a',
-      ])
-    );
-  });
-
-  it('records existing organization memberships as job result errors', async () => {
-    mockAdapter.query.mockResolvedValueOnce([
-      {
-        id: 'job-4',
-        tenant_id: 'tenant-a',
-        job_type: 'organizations/bulk-members',
-        status: 'pending',
-        progress: null,
-        config: JSON.stringify({
-          organization_id: 'org-1',
-          organization_name: 'Example Org',
-          action: 'add',
-          role: 'admin',
-          user_ids: ['user-1'],
-        }),
-        created_at: 1,
-      },
-    ]);
-    mockAdapter.queryOne
-      .mockResolvedValueOnce({ id: 'org-1' })
-      .mockResolvedValueOnce({ id: 'user-1' })
-      .mockResolvedValueOnce({ id: 'membership-1' });
-
-    await processPendingGenericAdminJobs({} as never, logger);
-
-    const finalUpdate = mockAdapter.execute.mock.calls.at(-1);
-    expect(finalUpdate?.[0]).toEqual(
-      expect.stringContaining('SET status = ?, progress = ?, result = ?')
-    );
-    expect(finalUpdate?.[1]).toEqual(expect.arrayContaining(['partial_failure']));
-    const resultJson = (finalUpdate?.[1] as unknown[])[2] as string;
-    expect(JSON.parse(resultJson)).toMatchObject({
-      failures: [{ user_id: 'user-1', error: 'membership_already_exists' }],
-    });
   });
 
   it('schedules retry with backoff when a generic job fails before max attempts', async () => {

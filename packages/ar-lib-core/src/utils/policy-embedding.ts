@@ -20,7 +20,10 @@
 
 import type { KVNamespace } from '@cloudflare/workers-types';
 import type { ScopeType } from '../types/rbac';
+import type { Env } from '../types/env';
+import { cachedRoleData } from './rbac-cache';
 import { createLogger } from './logger';
+import { grantedPermissionCovers, parseConcretePermission } from './permission-grammar';
 import {
   resolveEffectiveSettingsWithSources,
   resolvePlatformSettingsWithSources,
@@ -28,6 +31,7 @@ import {
 } from '../services/effective-settings';
 import {
   resolveSubjectRoles,
+  roleScopeTargetError,
   roleAssignmentHolds,
   rolePermissions,
   type TenantRBACDatabases,
@@ -84,6 +88,8 @@ export interface PolicyEmbeddingOptions {
   cache?: KVNamespace;
   /** Cache TTL in seconds (default: 300 = 5 minutes) */
   cacheTTL?: number;
+  /** Environment bindings: the configured RBAC cache version applies to this cache too */
+  env?: Env;
   /** Tenant ID for multi-tenant isolation */
   tenantId: string;
   /**
@@ -96,7 +102,9 @@ export interface PolicyEmbeddingOptions {
 /**
  * Role-permission mapping cache key prefix
  */
-const PERMISSION_CACHE_PREFIX = 'policy:perms:v2:';
+// v4: organisations removed (no organisation-scoped grants).
+// v6: computed with the permission grammar's matcher and without roles below their wildcard tier.
+const PERMISSION_CACHE_PREFIX = 'policy:perms:v6:';
 
 /**
  * Parse scope string into resource:action pairs
@@ -163,7 +171,7 @@ async function getUserPermissionGrantsFromRoles(
     ({ role, assignment }) => ({
       permissions: rolePermissions(role),
       scope_type: assignment.scope_type as ScopeType | null,
-      scope_target: assignment.scope_target as string | null,
+      scope_target: assignment.scope_target,
     })
   );
 
@@ -186,17 +194,14 @@ async function getUserPermissionGrantsFromRoles(
   return grants;
 }
 
+/**
+ * Whether a role's permission covers a requested scope, by the Check API's matcher
+ * (grantedPermissionCovers): `*` and `*:*` alike, `resource:*`, or the same permission. A scope
+ * that is not one concrete permission (a wildcard, another shape) is matched by nothing.
+ */
 function permissionMatches(grantPermission: string, action: ScopeAction): boolean {
-  if (grantPermission === action.original) {
-    return true;
-  }
-  if (grantPermission === `${action.resource}:*`) {
-    return true;
-  }
-  if (grantPermission === `*:${action.action}`) {
-    return true;
-  }
-  return grantPermission === '*:*';
+  const checked = parseConcretePermission(action.original);
+  return checked ? grantedPermissionCovers(grantPermission, checked) : false;
 }
 
 /** A grant of a global assignment, or of a tenant one in its own tenant (roleAssignmentHolds). */
@@ -253,30 +258,16 @@ export async function evaluatePermissionEmbeddingForScope(
     return { permissions: [], scopedPermissions: [] };
   }
 
-  // Try cache first
+  // Cached under the RBAC generations, so a revoked membership or group role is not re-added here.
   const tenantId = options.tenantId;
-  const cacheKey = options.cache ? `${PERMISSION_CACHE_PREFIX}${tenantId}:${subjectId}` : null;
-  let userGrants: UserPermissionGrant[];
-
-  if (cacheKey && options.cache) {
-    const cached = await options.cache.get(cacheKey);
-    if (cached) {
-      try {
-        userGrants = JSON.parse(cached) as UserPermissionGrant[];
-      } catch {
-        userGrants = await getUserPermissionGrantsFromRoles(dbs, subjectId, tenantId);
-      }
-    } else {
-      userGrants = await getUserPermissionGrantsFromRoles(dbs, subjectId, tenantId);
-      // Cache for next time
-      const ttl = options.cacheTTL ?? 300;
-      await options.cache.put(cacheKey, JSON.stringify(userGrants), {
-        expirationTtl: ttl,
-      });
-    }
-  } else {
-    userGrants = await getUserPermissionGrantsFromRoles(dbs, subjectId, tenantId);
-  }
+  const userGrants = await cachedRoleData(
+    dbs,
+    tenantId,
+    subjectId,
+    `${PERMISSION_CACHE_PREFIX}${tenantId}:${subjectId}`,
+    { cache: options.cache, env: options.env, cacheTTL: options.cacheTTL ?? 300 },
+    () => getUserPermissionGrantsFromRoles(dbs, subjectId, tenantId)
+  );
 
   // Filter requested scopes to only those the user has permission for
   const grantedPermissions: string[] = [];
@@ -298,9 +289,13 @@ export async function evaluatePermissionEmbeddingForScope(
         continue;
       }
 
-      // Only an organisation or resource assignment with its target is a scoped grant; any
-      // other (an unknown scope, or one without its target) grants nothing.
-      if ((grant.scopeType !== 'org' && grant.scopeType !== 'resource') || !grant.scopeTarget) {
+      // Only a group or resource assignment with a target of its scope (`group:<id>`,
+      // `resource:[<type>:]<id>`) is a scoped grant; any other (an unknown scope such as the
+      // removed `org`, or a malformed or missing target) grants nothing.
+      if (
+        (grant.scopeType !== 'resource' && grant.scopeType !== 'group') ||
+        roleScopeTargetError(grant.scopeType, grant.scopeTarget, tenantId)
+      ) {
         continue;
       }
       const scopedPermission: ScopedPolicyPermission = {
@@ -355,20 +350,18 @@ export async function invalidatePermissionCache(
  * Whether policy embedding is on for a tenant: `feature.enable_policy_embedding` as the Settings
  * API resolves it (tenant, else platform, else the older `policy:flags:ENABLE_POLICY_EMBEDDING`,
  * else the ENABLE_POLICY_EMBEDDING environment variable, else off). Without a tenant, the
- * platform's value. Off when the settings cannot be read (tokens then carry no embedded policy).
+ * platform's value. Throws when the settings cannot be read: an unreadable setting is not "off"
+ * (the token then carries the roles' unfiltered permissions), so callers fail closed and treat it
+ * as on with nothing embedded.
  */
 export async function isPolicyEmbeddingEnabled(
   env: EffectiveSettingsEnv,
   tenantId?: string
 ): Promise<boolean> {
-  try {
-    const { values } = tenantId
-      ? await resolveEffectiveSettingsWithSources(env, 'feature-flags', {
-          tenantId,
-        })
-      : await resolvePlatformSettingsWithSources(env, 'feature-flags', {});
-    return values['feature.enable_policy_embedding'] === true;
-  } catch {
-    return false;
-  }
+  const { values } = tenantId
+    ? await resolveEffectiveSettingsWithSources(env, 'feature-flags', {
+        tenantId,
+      })
+    : await resolvePlatformSettingsWithSources(env, 'feature-flags', {});
+  return values['feature.enable_policy_embedding'] === true;
 }

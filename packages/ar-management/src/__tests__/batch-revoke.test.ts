@@ -11,10 +11,11 @@ interface BatchRevokeResponse {
     total: number;
     revoked: number;
     invalid: number;
+    failed: number;
   };
   results?: Array<{
     token_hint: string;
-    status: 'revoked' | 'invalid';
+    status: 'revoked' | 'invalid' | 'failed';
   }>;
 }
 
@@ -310,6 +311,107 @@ describe('Batch Revocation Handler', () => {
     expect(json.summary!.revoked).toBe(0);
   });
 
+  it('finds the family of a refresh token without a hint by the account its sealed reference opens', async () => {
+    const { deleteRefreshToken, getRefreshToken, parseToken, sealSubjectReference } =
+      await import('@authrim/ar-lib-core');
+    const rootKey = 'ab'.repeat(32);
+    const reference = await sealSubjectReference(
+      { OBJECT_ENCRYPTION_ROOT_KEY: rootKey },
+      { tenantId: 'default', clientId: 'test-client-id' },
+      'real-account-id'
+    );
+    (parseToken as Mock).mockReturnValue({
+      jti: 'refresh-jti',
+      client_id: 'test-client-id',
+      sub: 'sub-the-app-was-given',
+      authrim_subject_ref: reference,
+      token_use: 'refresh',
+      aud: 'test-audience',
+      rtv: 1,
+    });
+    (getRefreshToken as Mock).mockClear();
+    (deleteRefreshToken as Mock).mockClear();
+    (getRefreshToken as Mock).mockResolvedValue({ familyId: 'test-family' });
+
+    const res = await app.request(
+      '/revoke/batch',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Basic ' + btoa('test-client-id:test-secret'),
+        },
+        body: JSON.stringify({ tokens: [{ token: 'eyJhbGciOiJSUzI1NiJ9.refresh-token' }] }),
+      },
+      { ...mockEnv, OBJECT_ENCRYPTION_ROOT_KEY: rootKey }
+    );
+
+    expect(res.status).toBe(200);
+    expect((getRefreshToken as Mock).mock.calls[0]?.[1]).toBe('real-account-id');
+    expect(deleteRefreshToken).toHaveBeenCalled();
+  });
+
+  it('reports a no-hint token as failed with 503 when its refresh family cannot be read', async () => {
+    const { deleteRefreshToken, revokeToken, getRefreshToken, parseToken } =
+      await import('@authrim/ar-lib-core');
+    (parseToken as Mock).mockReturnValue({
+      jti: 'refresh-jti',
+      client_id: 'test-client-id',
+      sub: 'test-user-id',
+      aud: 'test-audience',
+      rtv: 1,
+    });
+    (getRefreshToken as Mock).mockRejectedValue(new Error('rotator down'));
+    (deleteRefreshToken as Mock).mockClear();
+    (revokeToken as Mock).mockClear();
+
+    const res = await app.request(
+      '/revoke/batch',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Basic ' + btoa('test-client-id:test-secret'),
+        },
+        body: JSON.stringify({ tokens: [{ token: 'eyJhbGciOiJSUzI1NiJ9.refresh-token' }] }),
+      },
+      mockEnv
+    );
+
+    expect(res.status).toBe(503);
+    const json = await res.json<BatchRevokeResponse>();
+    expect(json.summary).toMatchObject({ revoked: 0, failed: 1 });
+    expect(deleteRefreshToken).not.toHaveBeenCalled();
+    expect(revokeToken).not.toHaveBeenCalled();
+    (getRefreshToken as Mock).mockResolvedValue(null);
+  });
+
+  it('reports a token as failed with 503, not invalid, when the signing keys cannot be read', async () => {
+    const { getKeyByKid, deleteRefreshToken, revokeToken } = await import('@authrim/ar-lib-core');
+    (getKeyByKid as Mock).mockRejectedValueOnce(new Error('keys down'));
+    (deleteRefreshToken as Mock).mockClear();
+    (revokeToken as Mock).mockClear();
+
+    const res = await app.request(
+      '/revoke/batch',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Basic ' + btoa('test-client-id:test-secret'),
+        },
+        body: JSON.stringify({ tokens: [{ token: 'eyJhbGciOiJSUzI1NiJ9.refresh-token' }] }),
+      },
+      mockEnv
+    );
+
+    expect(res.status).toBe(503);
+    const json = await res.json<BatchRevokeResponse>();
+    expect(json.summary).toMatchObject({ invalid: 0, failed: 1, revoked: 0 });
+    expect(deleteRefreshToken).not.toHaveBeenCalled();
+    expect(revokeToken).not.toHaveBeenCalled();
+  });
+
   it('should handle refresh token with cascade revocation', async () => {
     const { deleteRefreshToken, revokeToken, getRefreshToken, parseToken } =
       await import('@authrim/ar-lib-core');
@@ -352,5 +454,65 @@ describe('Batch Revocation Handler', () => {
     // Verify both deleteRefreshToken and revokeToken (cascade) were called
     expect(deleteRefreshToken).toHaveBeenCalled();
     expect(revokeToken).toHaveBeenCalled(); // Cascade revocation
+  });
+
+  it('reports an operational revoke failure as failed with 503, not as invalid', async () => {
+    const { deleteRefreshToken, getRefreshToken, parseToken } =
+      await import('@authrim/ar-lib-core');
+    (parseToken as Mock).mockReturnValue({
+      jti: 'refresh-jti',
+      client_id: 'test-client-id',
+      sub: 'test-user-id',
+      aud: 'test-audience',
+      rtv: 1,
+    });
+    (getRefreshToken as Mock).mockResolvedValue({ familyId: 'test-family' });
+    (deleteRefreshToken as Mock).mockRejectedValueOnce(new Error('DO unavailable'));
+
+    const res = await app.request(
+      '/revoke/batch',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Basic ' + btoa('test-client-id:test-secret'),
+        },
+        body: JSON.stringify({
+          tokens: [
+            {
+              token: 'eyJhbGciOiJSUzI1NiJ9.refresh-token',
+              token_type_hint: 'refresh_token' as const,
+            },
+          ],
+        }),
+      },
+      mockEnv
+    );
+
+    expect(res.status).toBe(503);
+    const json = await res.json<BatchRevokeResponse>();
+    expect(json.results?.[0].status).toBe('failed');
+    expect(json.summary).toMatchObject({ total: 1, revoked: 0, invalid: 0, failed: 1 });
+  });
+
+  it('treats a payload that parses to JSON null as an invalid token, not a failure', async () => {
+    const { parseToken } = await import('@authrim/ar-lib-core');
+    (parseToken as Mock).mockReturnValueOnce(null);
+    const res = await app.request(
+      '/revoke/batch',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Basic ' + btoa('test-client-id:test-secret'),
+        },
+        body: JSON.stringify({ tokens: [{ token: 'eyJhbGciOiJSUzI1NiJ9.bnVsbA.x' }] }),
+      },
+      mockEnv
+    );
+    expect(res.status).toBe(200);
+    const json = await res.json<BatchRevokeResponse>();
+    expect(json.results?.[0].status).toBe('invalid');
+    expect(json.summary).toMatchObject({ invalid: 1, failed: 0 });
   });
 });

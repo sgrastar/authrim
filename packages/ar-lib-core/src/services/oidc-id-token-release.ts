@@ -6,7 +6,8 @@
  *
  *  1. the app's identity mapping (sub, claim mapping, Destination Profile consent filter,
  *     protocol and grant claims left alone, reserved sub refused),
- *  2. the app's attribute release consent for the claims that result,
+ *  2. the information release approval the grant carries (information-release-consent.ts): the
+ *     claims about the person it does not approve are left out, a required one stops the release,
  *  3. the grant claims: the consent generation, and the sealed account reference when the sub is
  *     not the user's id.
  *
@@ -17,15 +18,16 @@ import type { DatabaseAdapter } from '../db/adapter';
 import type { ClientMetadata } from '../types/oidc';
 import type { Env } from '../types/env';
 import type { Logger } from '../utils/logger';
-import { applyOIDCIdentityMapping, OIDCIdentityMappingRuntimeError } from './oidc-identity-mapping';
+import {
+  applyOIDCIdentityMapping,
+  deriveOIDCSubject,
+  OIDCIdentityMappingRuntimeError,
+} from './oidc-identity-mapping';
 import {
   scheduleIdentityMappingFailure,
   type IdentityMappingFailureContext,
 } from './identity-mapping-failures';
-import {
-  enforceOIDCAttributeReleaseConsent,
-  OIDCAttributeReleaseConsentRequiredError,
-} from './oidc-attribute-release-consent';
+import { applyReleaseApproval, RELEASE_APPROVAL_CLAIM } from './information-release-consent';
 import { accessTokenConsentClaims } from './oauth-client-consent-revocation';
 import {
   isSubjectReferenceAvailable,
@@ -40,6 +42,11 @@ export interface IDTokenGrant {
   userId: string;
   /** The consent generation the grant was checked against. */
   consentGeneration: number;
+  /**
+   * The claim names this grant's information release was approved for (null: none, so no
+   * information about the person is released).
+   */
+  releaseApproval: readonly string[] | null;
 }
 
 /** Why an ID token's claims could not be released, as an OAuth error the endpoint answers with. */
@@ -53,10 +60,17 @@ export interface IDTokenReleaseFailure {
   error: 'invalid_client' | 'consent_required' | 'server_error';
   description: string;
   status: 400 | 500;
+  /** An invalid_mapping whose cause is the infrastructure (a salt, key or lookup), not the mapping. */
+  infrastructure?: boolean;
 }
 
 export type IDTokenReleaseResult =
   | { ok: true; claims: Record<string, unknown> }
+  | { ok: false; failure: IDTokenReleaseFailure };
+
+/** A mapped ID token, with the optional fields of the app's Destination Profile among its claims. */
+export type MappedIDTokenResult =
+  | { ok: true; claims: Record<string, unknown>; optional: Set<string> }
   | { ok: false; failure: IDTokenReleaseFailure };
 
 export interface IDTokenReleaseContext {
@@ -117,10 +131,11 @@ export async function mapIDTokenClaims(
   claims: Record<string, unknown>,
   grantedScopes?: string[],
   carries?: IDTokenClaimsCarried
-): Promise<IDTokenReleaseResult> {
+): Promise<MappedIDTokenResult> {
   const { clientId } = ctx;
   const userId = typeof claims.sub === 'string' ? claims.sub : '';
   const failureContext: IdentityMappingFailureContext = {};
+  const optional = new Set<string>();
   try {
     const mapped = await applyOIDCIdentityMapping({
       adapter: ctx.adapter,
@@ -128,7 +143,9 @@ export async function mapIDTokenClaims(
       tenantId: ctx.tenantId,
       clientId,
       failureContext,
+      subjectType: ctx.clientMetadata.subject_type ?? 'public',
       sectorIdentifier: ctx.clientMetadata.sector_identifier_uri,
+      redirectUris: ctx.clientMetadata.redirect_uris,
       selector: ctx.clientMetadata.identity_mapping,
       destinationSurface: 'id_token',
       grantedScopes,
@@ -138,111 +155,110 @@ export async function mapIDTokenClaims(
         : {}),
       ...(carries?.userInfoClaims ? { userInfoClaimsInIdToken: true } : {}),
       claims,
+      releaseOptionalOut: optional,
       ...(userId ? { sourceAttributes: (names) => ctx.loadUserAttributes(userId, names) } : {}),
     });
-    return { ok: true, claims: mapped.claims };
+    return { ok: true, claims: mapped.claims, optional };
   } catch (error) {
-    failureContext.code ??=
-      error instanceof OIDCIdentityMappingRuntimeError ? error.details.code : 'mapping_failed';
-    try {
-      scheduleIdentityMappingFailure({
-        env: ctx.env,
-        tenantId: ctx.tenantId,
-        clientId,
-        failure: failureContext,
-        waitUntil: ctx.waitUntil,
-      });
-    } catch {
-      // Recording a failure must preserve the issuance error even if scheduling itself throws.
-    }
-    ctx.log.error(
-      'Failed to apply OIDC identity mapping for ID token',
-      { clientId },
-      error as Error
-    );
-    if (error instanceof OIDCIdentityMappingRuntimeError) {
-      return {
-        ok: false,
-        failure: {
-          kind: 'invalid_mapping',
-          error: 'invalid_client',
-          description: 'Client identity mapping configuration is invalid',
-          status: 400,
-        },
-      };
-    }
-    return {
-      ok: false,
-      failure: {
-        kind: 'mapping_failed',
-        error: 'server_error',
-        description: 'Failed to apply identity mapping',
-        status: 500,
-      },
-    };
+    return { ok: false, failure: idTokenMappingFailure(ctx, error, failureContext) };
   }
-}
-
-function describeClaimReleaseConsentRequired(
-  error: OIDCAttributeReleaseConsentRequiredError
-): string {
-  if (error.reasonCodes.includes('release.attribute_consent.attribute_set_changed')) {
-    return 'User consent is required because the ID token claim set has changed';
-  }
-  if (error.reasonCodes.includes('release.attribute_consent.every_time')) {
-    return 'User consent is required for this ID token claim release';
-  }
-  return 'User consent is required before releasing ID token claims';
 }
 
 /**
- * Hold an ID token's claims to the app's attribute release consent. The consent is the user's, so
- * it is looked up by `userId`, not by the sub the ID token carries (which a mapping may have made
- * another identifier).
+ * The failure of an identity mapping for an app's tokens: the scalar failure is recorded (once)
+ * and the request answered with the mapping's error (invalid_client for a configuration that
+ * cannot be used, server_error otherwise).
  */
-export async function enforceIDTokenAttributeRelease(
+function idTokenMappingFailure(
   ctx: IDTokenReleaseContext,
-  userId: string,
-  claims: Record<string, unknown>
-): Promise<IDTokenReleaseResult> {
-  if (!userId) return { ok: true, claims };
+  error: unknown,
+  failureContext: IdentityMappingFailureContext
+): IDTokenReleaseFailure {
+  const { clientId } = ctx;
+  failureContext.code ??=
+    error instanceof OIDCIdentityMappingRuntimeError ? error.details.code : 'mapping_failed';
   try {
-    await enforceOIDCAttributeReleaseConsent({
+    scheduleIdentityMappingFailure({
       env: ctx.env,
       tenantId: ctx.tenantId,
-      subjectId: userId,
-      clientMetadata: ctx.clientMetadata,
-      claims,
-      target: 'id_token',
+      clientId,
+      failure: failureContext,
+      waitUntil: ctx.waitUntil,
     });
-    return { ok: true, claims };
-  } catch (error) {
-    ctx.log.warn('OIDC ID token claim release consent required', {
-      clientId: ctx.clientId,
-      reasonCodes:
-        error instanceof OIDCAttributeReleaseConsentRequiredError ? error.reasonCodes : [],
-    });
-    if (error instanceof OIDCAttributeReleaseConsentRequiredError) {
-      return {
-        ok: false,
-        failure: {
-          kind: 'consent_required',
-          error: 'consent_required',
-          description: describeClaimReleaseConsentRequired(error),
-          status: 400,
-        },
-      };
-    }
+  } catch {
+    // Recording a failure must preserve the issuance error even if scheduling itself throws.
+  }
+  ctx.log.error('Failed to apply OIDC identity mapping for ID token', { clientId }, error as Error);
+  if (error instanceof OIDCIdentityMappingRuntimeError) {
     return {
-      ok: false,
-      failure: {
-        kind: 'consent_check_failed',
-        error: 'server_error',
-        description: 'Failed to evaluate claim release consent',
-        status: 500,
-      },
+      kind: 'invalid_mapping',
+      error: 'invalid_client',
+      description: 'Client identity mapping configuration is invalid',
+      status: 400,
+      ...(error.details.infrastructure ? { infrastructure: true } : {}),
     };
   }
+  return {
+    kind: 'mapping_failed',
+    error: 'server_error',
+    description: 'Failed to apply identity mapping',
+    status: 500,
+  };
+}
+
+/**
+ * The sub this app's ID tokens carry for the user (their id, a pairwise sub, or what its identity
+ * mapping issues), for checking a claims parameter's `sub` constraint before the ID token's claims
+ * are made. Throws when it cannot be derived (the caller fails the request).
+ */
+export async function deriveIDTokenSubject(
+  ctx: IDTokenReleaseContext,
+  userId: string,
+  failureContext?: IdentityMappingFailureContext
+): Promise<string> {
+  return deriveOIDCSubject({
+    ...(failureContext ? { failureContext } : {}),
+    adapter: ctx.adapter,
+    env: ctx.env,
+    tenantId: ctx.tenantId,
+    clientId: ctx.clientId,
+    subjectType: ctx.clientMetadata.subject_type ?? 'public',
+    sectorIdentifier: ctx.clientMetadata.sector_identifier_uri,
+    redirectUris: ctx.clientMetadata.redirect_uris,
+    selector: ctx.clientMetadata.identity_mapping,
+    destinationSurface: 'id_token',
+    claims: { sub: userId },
+    sourceAttributes: (names) => ctx.loadUserAttributes(userId, names),
+  });
+}
+
+/**
+ * Hold an ID token's claims to the information release approval its grant carries: claims about
+ * the person it does not approve are left out; a required one it does not approve refuses the ID
+ * token (`consent_required`, so the app asks for authorization again, where the person is asked).
+ * The claims returned are the ones to put in the ID token.
+ */
+export function enforceIDTokenAttributeRelease(
+  ctx: Pick<IDTokenReleaseContext, 'clientId' | 'log'>,
+  approval: readonly string[] | null,
+  claims: Record<string, unknown>,
+  optional: ReadonlySet<string>
+): IDTokenReleaseResult {
+  const held = applyReleaseApproval(claims, optional, approval);
+  if (held.ok) return { ok: true, claims: held.claims };
+  ctx.log.warn('OIDC ID token claim release is not approved', {
+    clientId: ctx.clientId,
+    missing: held.missing.length,
+  });
+  return {
+    ok: false,
+    failure: {
+      kind: 'consent_required',
+      error: 'consent_required',
+      description: 'User consent is required before releasing ID token claims',
+      status: 400,
+    },
+  };
 }
 
 /**
@@ -271,11 +287,15 @@ export async function idTokenGrantClaims(
   claims: Record<string, unknown>,
   grant: IDTokenGrant
 ): Promise<Record<string, unknown>> {
-  const consentClaims = accessTokenConsentClaims({
-    generation: grant.consentGeneration,
-    consentClientId: clientId,
-    tokenClientId: clientId,
-  });
+  const consentClaims = {
+    ...accessTokenConsentClaims({
+      generation: grant.consentGeneration,
+      consentClientId: clientId,
+      tokenClientId: clientId,
+    }),
+    // So a Token Exchange of this ID token by the same app keeps the same approval.
+    [RELEASE_APPROVAL_CLAIM]: [...(grant.releaseApproval ?? [])],
+  };
   if (claims.sub === grant.userId) return { ...consentClaims, [SUBJECT_ACCOUNT_CLAIM]: true };
   if (!isSubjectReferenceAvailable(env)) throw new IDTokenSubjectReferenceUnavailableError();
   return {
@@ -285,6 +305,29 @@ export async function idTokenGrantClaims(
       { tenantId, clientId },
       grant.userId
     ),
+  };
+}
+
+/**
+ * The subject claims of an access or refresh token the app receives: the sub its ID tokens carry
+ * (`issuedSub`: pairwise, or what its identity mapping issues), and, when that is not the user's
+ * id, the sealed reference to the account (the same one an ID token carries) so only this server
+ * can tell which account the token is for. The reference is bound to the tenant and `clientId`
+ * (the client whose consent the token is granted under). `{ sub: userId }` alone when the app is
+ * given the user's id. Throws IDTokenSubjectReferenceUnavailableError when a reference is needed
+ * and cannot be sealed: the token is not issued with the user's id in its place.
+ */
+export async function issuedSubjectClaims(
+  env: Env,
+  binding: { tenantId: string; clientId: string },
+  issuedSub: string,
+  accountUserId: string
+): Promise<{ sub: string; authrim_subject_ref?: string }> {
+  if (issuedSub === accountUserId) return { sub: accountUserId };
+  if (!isSubjectReferenceAvailable(env)) throw new IDTokenSubjectReferenceUnavailableError();
+  return {
+    sub: issuedSub,
+    [SUBJECT_REFERENCE_CLAIM]: await sealSubjectReference(env, binding, accountUserId),
   };
 }
 
@@ -304,7 +347,12 @@ export async function releaseIDTokenClaims(
 ): Promise<IDTokenReleaseResult> {
   const mapped = await mapIDTokenClaims(ctx, input.claims, input.grantedScopes, input.carries);
   if (!mapped.ok) return mapped;
-  const released = await enforceIDTokenAttributeRelease(ctx, input.grant.userId, mapped.claims);
+  const released = enforceIDTokenAttributeRelease(
+    ctx,
+    input.grant.releaseApproval,
+    mapped.claims,
+    mapped.optional
+  );
   if (!released.ok) return released;
   let grantClaims: Record<string, unknown>;
   try {
@@ -331,4 +379,43 @@ export async function releaseIDTokenClaims(
     };
   }
   return { ok: true, claims: { ...released.claims, ...grantClaims } };
+}
+
+/**
+ * The sub the app receives for the user in every token (no openid scope needed), derived once
+ * before any token is signed. A failure is recorded as a mapping failure (once) and answered as
+ * the ID token's mapping failures are; no token carries the user's id in its place.
+ */
+export async function deriveIssuedSubject(
+  ctx: IDTokenReleaseContext,
+  userId: string
+): Promise<{ ok: true; sub: string } | { ok: false; failure: IDTokenReleaseFailure }> {
+  const failureContext: IdentityMappingFailureContext = {};
+  try {
+    return { ok: true, sub: await deriveIDTokenSubject(ctx, userId, failureContext) };
+  } catch (error) {
+    return { ok: false, failure: idTokenMappingFailure(ctx, error, failureContext) };
+  }
+}
+
+type AttributeRead = Promise<Record<string, unknown> | null>;
+const attributeReads = new WeakMap<object, Map<string, AttributeRead>>();
+
+/**
+ * Reads of the user's attributes an identity mapping needs, made once for a request: the sub the
+ * tokens carry is derived before they are signed and the ID token's mapping reads the same
+ * attributes again. `requestKey` is the request object; `scope` tells the apps and users apart.
+ */
+export function readAttributesOncePerRequest(
+  requestKey: object,
+  scope: string,
+  read: () => Promise<Record<string, unknown> | null>
+): Promise<Record<string, unknown> | null> {
+  const reads = attributeReads.get(requestKey) ?? new Map<string, AttributeRead>();
+  attributeReads.set(requestKey, reads);
+  const known = reads.get(scope);
+  if (known) return known;
+  const started = read();
+  reads.set(scope, started);
+  return started;
 }

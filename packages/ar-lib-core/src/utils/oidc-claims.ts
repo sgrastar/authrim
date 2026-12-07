@@ -62,6 +62,26 @@ export interface EvaluateClaimsOptions {
   includeScopeClaims?: boolean;
   requestIntegrityProtected?: boolean;
   applySAO?: boolean;
+  /**
+   * The sub the client will receive (after its identity mapping: a pairwise app's sub). A `sub`
+   * value or values constraint in the claims request is checked against it, never against the
+   * account ID `availableClaims.sub` holds (which stays the account the claims are looked up for).
+   * Unset: the constraint is checked against `availableClaims.sub`.
+   */
+  subjectValue?: string;
+}
+
+/** Whether a claims request puts a value or values constraint on `sub` for the target. */
+export function claimsRequestRestrictsSub(
+  claimsRequest: ParsedClaimsRequest | undefined,
+  target: ClaimsTarget
+): boolean {
+  const request = claimsRequest?.[target]?.sub;
+  if (request && ('value' in request || 'values' in request)) return true;
+  // An ASC SAO rule on /sub compares the sub too.
+  return (claimsRequest?._asc?.sao?.[target] ?? []).some(
+    (rule) => rule.loc === '/sub' || rule.loc.startsWith('/sub/')
+  );
 }
 
 export type ClaimsEvaluationResult =
@@ -428,7 +448,9 @@ export function evaluateClaimsForTarget(options: EvaluateClaimsOptions): ClaimsE
       continue;
     }
 
-    if (!ignoreValueRestrictions && claimRequest && !matchesClaimRequest(value, claimRequest)) {
+    const checked =
+      claimName === 'sub' && options.subjectValue !== undefined ? options.subjectValue : value;
+    if (!ignoreValueRestrictions && claimRequest && !matchesClaimRequest(checked, claimRequest)) {
       if (claimName === 'sub') {
         return {
           ok: false,
@@ -451,8 +473,14 @@ export function evaluateClaimsForTarget(options: EvaluateClaimsOptions): ClaimsE
 
   if (options.applySAO !== false && saoApplies) {
     const sao = options.claimsRequest?._asc?.sao?.[options.target] ?? [];
+    // The rules compare the sub the app receives, while `output` keeps the account's id (which
+    // the identity mapping needs): swap it in for the rules, and back unless a rule removed it.
+    const accountId = output.sub;
+    const swap = options.subjectValue !== undefined && 'sub' in output;
+    if (swap) output.sub = options.subjectValue;
     const saoResult = applySAORules(output, sao);
     if (!saoResult.ok) return saoResult;
+    if (swap && output.sub === options.subjectValue) output.sub = accountId;
   }
 
   return { ok: true, claims: output };
@@ -693,10 +721,63 @@ function booleanFromBirthdate(
   return { exists: true, value: age >= minimumAge };
 }
 
+// ITU-T E.164 calling codes are prefix-free: the first digit(s) fix the code length.
+// Two-digit codes by leading digit; any other code under that leading digit has three digits.
+const TWO_DIGIT_CALLING_CODES = new Set([
+  '20',
+  '27',
+  '30',
+  '31',
+  '32',
+  '33',
+  '34',
+  '36',
+  '39',
+  '40',
+  '41',
+  '43',
+  '44',
+  '45',
+  '46',
+  '47',
+  '48',
+  '49',
+  '51',
+  '52',
+  '53',
+  '54',
+  '55',
+  '56',
+  '57',
+  '58',
+  '60',
+  '61',
+  '62',
+  '63',
+  '64',
+  '65',
+  '66',
+  '81',
+  '82',
+  '84',
+  '86',
+  '90',
+  '91',
+  '92',
+  '93',
+  '94',
+  '95',
+  '98',
+]);
+
 function extractPhoneCountryCode(value: string): string {
-  const normalized = value.trim();
-  const match = /^\+(\d{1,3})/.exec(normalized);
-  return match ? `+${match[1]}` : '';
+  const match = /^\+([1-9]\d{0,2})/.exec(value.trim());
+  if (!match) return '';
+  const digits = match[1];
+  if (digits[0] === '1' || digits[0] === '7') return `+${digits[0]}`;
+  if (digits.length < 2) return '';
+  if (TWO_DIGIT_CALLING_CODES.has(digits.slice(0, 2))) return `+${digits.slice(0, 2)}`;
+  return digits.length === 3 ? `+${digits}` : '';
 }
 
 function applySAORules(claims: Record<string, unknown>, rules: SAORule[]): ClaimsEvaluationResult {

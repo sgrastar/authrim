@@ -4,7 +4,7 @@ import type {
 	PublicKeyCredentialRequestOptionsJSON,
 	RegistrationResponseJSON
 } from '@simplewebauthn/browser';
-import type { MessageKey } from '$lib/i18n/i18n.svelte';
+import type { MessageKey } from '#lib/i18n/i18n.svelte.js';
 
 const API_BASE_URL = import.meta.env.PUBLIC_API_BASE_URL || '';
 
@@ -111,4 +111,38 @@ export function enrollmentErrorKey(cause: unknown): MessageKey {
 		default:
 			return 'join.error.generic';
 	}
+}
+
+/** The longest value read from the address fragment (an e-mail address is at most 320). */
+const FRAGMENT_VALUE_MAX = 320;
+
+/**
+ * What a provisioning service put in the join link's URL fragment (`#code=...&email=...`).
+ * The fragment never reaches a server, and the page removes it from the address bar and history
+ * as soon as it has read it. Only the fragment is read, never the query string. Null when it
+ * carries neither value (the page then leaves the address alone).
+ */
+export function readJoinFragment(hash: string): { code?: string; email?: string } | null {
+	if (!hash.startsWith('#')) return null;
+	const params = new URLSearchParams(hash.slice(1));
+	const clean = (value: string | null) => {
+		const trimmed = value?.trim();
+		return trimmed && trimmed.length <= FRAGMENT_VALUE_MAX ? trimmed : undefined;
+	};
+	const code = clean(params.get('code'));
+	const email = clean(params.get('email'));
+	return code === undefined && email === undefined
+		? null
+		: { ...(code !== undefined ? { code } : {}), ...(email !== undefined ? { email } : {}) };
+}
+
+/**
+ * Whether a join link carried everything the form asks for. Only then are the fields locked: the
+ * person has nothing to type, and typing another address could only fail to match the invitation.
+ * A link with just one of the two values leaves the form open to complete it.
+ */
+export function joinLinkFillsTheForm(
+	link: { code?: string; email?: string } | null
+): link is { code: string; email: string } {
+	return Boolean(link?.code && link.email);
 }

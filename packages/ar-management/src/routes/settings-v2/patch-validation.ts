@@ -5,10 +5,22 @@
 
 import {
   aalMapProblem,
+  adminStepUpOverridesProblem,
+  ADMIN_STEP_UP_OVERRIDES_KEY,
+  ADMIN_SECOND_FACTOR_ALLOWED_KINDS_KEY,
+  adminSecondFactorAllowedKindsProblem,
+  adminSignInMethodsProblem,
+  ADMIN_SIGN_IN_METHODS_KEY,
   ialAssuranceValuesProblem,
   ialMapProblem,
   idaProfileProblem,
+  environmentBannerTextLocalizationsProblem,
+  environmentBannerTextProblem,
+  ENVIRONMENT_BANNER_TEXT_KEY,
+  ENVIRONMENT_BANNER_TEXT_LOCALIZATIONS_KEY,
   institutionDisplayNamesProblem,
+  machineExcludedTenantsProblem,
+  MACHINE_ACCESS_ALL_SCOPE_EXCLUDED_TENANTS_KEY,
   institutionScopesProblem,
   INSTITUTION_DISPLAY_NAMES_KEY,
   INSTITUTION_SCOPES_KEY,
@@ -182,8 +194,9 @@ export function validateExternalIdpPatch(body: SettingsPatchRequest): string | n
 
 /**
  * Security settings whose value must be one runtime can use: the message signing algorithm lists
- * (one or more known algorithms; the authorization response list may also be empty), and the DPoP nonce choices by resource (resource URI to true or
- * false). Returns the problem, or null.
+ * (one or more known algorithms; the authorization response list may also be empty), the DPoP nonce choices by resource (resource URI to true or
+ * false), and the admin step-up levels (known operations, raised only). Returns the problem, or
+ * null.
  */
 export function validateSecurityPatch(body: SettingsPatchRequest): string | null {
   for (const [key, allowed] of [
@@ -213,6 +226,20 @@ export function validateSecurityPatch(body: SettingsPatchRequest): string | null
       ))
   ) {
     return 'security.dpop_nonce_resource_overrides must be an object of resource URI to true or false';
+  }
+  const stepUpOverrides = body.set?.[ADMIN_STEP_UP_OVERRIDES_KEY];
+  if (stepUpOverrides !== undefined) {
+    const problem = adminStepUpOverridesProblem(stepUpOverrides);
+    if (problem) return problem;
+  }
+  const allowedKinds = body.set?.[ADMIN_SECOND_FACTOR_ALLOWED_KINDS_KEY];
+  if (allowedKinds !== undefined) {
+    const problem = adminSecondFactorAllowedKindsProblem(allowedKinds);
+    if (problem) return problem;
+  }
+  const signInMethods = body.set?.[ADMIN_SIGN_IN_METHODS_KEY];
+  if (signInMethods !== undefined) {
+    return adminSignInMethodsProblem(signInMethods);
   }
   return null;
 }
@@ -637,6 +664,46 @@ export function validateInstitutionPatch(body: SettingsPatchRequest): string | n
   return null;
 }
 
+/**
+ * The environment banner category: a plain text of at most 200 characters, and an optional JSON map
+ * of language tag to text (at most 16 languages, none required).
+ */
+export function validateEnvironmentBannerPatch(body: SettingsPatchRequest): string | null {
+  const unknown = validateKnownSettingKeys('environment-banner', 'environment banner', body);
+  if (unknown) return unknown;
+  for (const [key, problemOf] of [
+    [ENVIRONMENT_BANNER_TEXT_KEY, environmentBannerTextProblem],
+    [ENVIRONMENT_BANNER_TEXT_LOCALIZATIONS_KEY, environmentBannerTextLocalizationsProblem],
+  ] as const) {
+    if (body.set && key in body.set) {
+      const problem = problemOf(body.set[key]);
+      if (problem) return `${key} ${problem}`;
+    }
+  }
+  return null;
+}
+
+/**
+ * The machine-access category: the excluded tenants are a comma-separated list of distinct
+ * lowercase tenant IDs (see services/machine-excluded-tenants.ts). The value cannot be disabled:
+ * "none" is a cleared key or an empty list, never a marker the reader would turn into something
+ * else.
+ */
+export function validateMachineAccessPatch(body: SettingsPatchRequest): string | null {
+  const unknown = validateKnownSettingKeys('machine-access', 'machine access', body);
+  if (unknown) return unknown;
+  if ((body.disable ?? []).length > 0) {
+    return 'machine access settings cannot be disabled; clear them to have none';
+  }
+  if (body.set && MACHINE_ACCESS_ALL_SCOPE_EXCLUDED_TENANTS_KEY in body.set) {
+    const problem = machineExcludedTenantsProblem(
+      body.set[MACHINE_ACCESS_ALL_SCOPE_EXCLUDED_TENANTS_KEY]
+    );
+    if (problem) return `${MACHINE_ACCESS_ALL_SCOPE_EXCLUDED_TENANTS_KEY} ${problem}`;
+  }
+  return null;
+}
+
 const OIDC_DEFAULT_SET_KEY = 'identity_mapping.oidc_default_set_id';
 
 /**
@@ -678,6 +745,10 @@ const CATEGORY_VALIDATION_KIND: Readonly<Record<string, ValidationKind>> = {
   plugin: 'value',
   'diagnostic-logging': 'value',
   'bulk-apply': 'value',
+  'tenant-backup': 'value',
+  'tenant-capabilities': 'value',
+  'environment-banner': 'value',
+  'machine-access': 'value',
   institution: 'value',
   assurance: 'value',
   oauth: 'value',
@@ -708,6 +779,14 @@ export function validateCategoryPatch(
       return validateIdentityMappingPatch(body, scope === 'platform' ? 'platform' : 'tenant');
     case 'bulk-apply':
       return validateKnownSettingKeys('bulk-apply', 'bulk apply', body);
+    case 'tenant-backup':
+      return validateKnownSettingKeys('tenant-backup', 'tenant backup', body);
+    case 'tenant-capabilities':
+      return validateKnownSettingKeys('tenant-capabilities', 'tenant capabilities', body);
+    case 'environment-banner':
+      return validateEnvironmentBannerPatch(body);
+    case 'machine-access':
+      return validateMachineAccessPatch(body);
     case 'institution':
       return validateInstitutionPatch(body);
     case 'tenant':

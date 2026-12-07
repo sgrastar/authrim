@@ -5,7 +5,8 @@ import type { DatabaseAdapter } from '../../db/adapter';
 // engine runs for real, so a validation rule really fails a mapping that lacks its source.
 const { resolveBinding } = vi.hoisted(() => ({ resolveBinding: vi.fn() }));
 
-vi.mock('../identity-mapping-runtime-resolver', () => ({
+vi.mock('../identity-mapping-runtime-resolver', async (original) => ({
+  ...(await original<typeof import('../identity-mapping-runtime-resolver')>()),
   resolveRuntimeIdentityMappingBinding: vi.fn(),
   assertRuntimeIdentityMappingReleaseSafety: vi.fn(),
 }));
@@ -96,6 +97,7 @@ describe('a mapping whose only source reference is a validation rule', () => {
     sourceAttributes?: Record<string, unknown> | (() => Promise<Record<string, unknown> | null>)
   ) =>
     applyOIDCIdentityMapping({
+      subjectType: 'public',
       adapter,
       env: { DB_ADMIN: adminAdapter as never },
       tenantId: 'tenant-a',
@@ -132,6 +134,7 @@ describe('a mapping whose only source reference is a validation rule', () => {
   it('derives the subject the same way', async () => {
     await expect(
       deriveOIDCSubject({
+        subjectType: 'public',
         adapter,
         env: { DB_ADMIN: adminAdapter as never },
         tenantId: 'tenant-a',

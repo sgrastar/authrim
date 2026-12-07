@@ -2,6 +2,7 @@ import type {
   Env,
   SAMLFederationTrustProfile,
   SAMLMetadataEntityRole,
+  SAMLMetadataEntityRequestedAttribute,
   SAMLMetadataEntitySummary,
   SAMLMetadataVerificationPolicy,
   SAMLMetadataVerificationSummary,
@@ -117,6 +118,15 @@ export function isAggregateMetadata(xml: string): boolean {
 
 export function parseAggregateMetadata(xml: string): ParsedAggregateMetadata {
   return buildParsedAggregateMetadata(xml, scanAggregateMetadata(xml));
+}
+
+/** Unwrap a bounded connection document without requiring federation signature IDs. */
+export function unwrapSingleEntityMetadata(xml: string): string {
+  const scan = scanAggregateMetadata(xml, undefined, true, false);
+  if (scan.entityCount !== 1) {
+    throw new SAMLMetadataValidationError('metadata_aggregate_requires_federation');
+  }
+  return scan.entityXml[0];
 }
 
 export function extractEntityDescriptorXml(xml: string, entityId: string): string {
@@ -381,7 +391,65 @@ function summarizeEntityDescriptor(entity: Element): SAMLMetadataEntitySummary {
     entityCategories: getEntityAttributeValues(entity, SAML_ENTITY_CATEGORY_ATTRIBUTE),
     entityCategorySupport: getEntityAttributeValues(entity, SAML_ENTITY_CATEGORY_SUPPORT_ATTRIBUTE),
     registrationAuthority: getRegistrationAuthority(entity),
+    ...(spDescriptor
+      ? { requestedAttributes: summarizeRequestedAttributes(spDescriptor as Element) }
+      : {}),
   };
+}
+
+/** The most attributes kept per SP, and the longest a name or label: a hostile file stays small. */
+const MAX_REQUESTED_ATTRIBUTES_PER_ENTITY = 64;
+const MAX_REQUESTED_ATTRIBUTE_TEXT_LENGTH = 256;
+
+/**
+ * What an SP's metadata asks to receive, merged by attribute name: required when any
+ * AttributeConsumingService marks it so. `isRequired` is an xs:boolean, so "1" counts as true.
+ */
+function summarizeRequestedAttributes(
+  spDescriptor: Element
+): SAMLMetadataEntityRequestedAttribute[] {
+  const byName = new Map<string, SAMLMetadataEntityRequestedAttribute>();
+  for (const service of findElements(
+    spDescriptor,
+    SAML_NAMESPACES.MD,
+    'AttributeConsumingService'
+  )) {
+    for (const requested of findElements(service, SAML_NAMESPACES.MD, 'RequestedAttribute')) {
+      const name = getAttribute(requested, 'Name')?.trim();
+      if (!name || name.length > MAX_REQUESTED_ATTRIBUTE_TEXT_LENGTH) continue;
+      const flag = getAttribute(requested, 'isRequired')?.trim();
+      const required = flag === 'true' || flag === '1';
+      const friendlyName = getAttribute(requested, 'FriendlyName')?.trim();
+      const existing = byName.get(name);
+      if (existing) {
+        existing.required ||= required;
+        if (
+          !existing.friendlyName &&
+          friendlyName &&
+          friendlyName.length <= MAX_REQUESTED_ATTRIBUTE_TEXT_LENGTH
+        ) {
+          existing.friendlyName = friendlyName;
+        }
+      } else if (byName.size < MAX_REQUESTED_ATTRIBUTES_PER_ENTITY) {
+        byName.set(name, {
+          name,
+          ...(friendlyName && friendlyName.length <= MAX_REQUESTED_ATTRIBUTE_TEXT_LENGTH
+            ? { friendlyName }
+            : {}),
+          required,
+        });
+      }
+    }
+  }
+  return [...byName.values()];
+}
+
+/** An entity summary as a preview lists it: without what only the stored snapshot counts. */
+export function withoutRequestedAttributes(
+  entity: SAMLMetadataEntitySummary
+): SAMLMetadataEntitySummary {
+  const { requestedAttributes: _requestedAttributes, ...rest } = entity;
+  return rest;
 }
 
 function getEntityAttributeValues(entity: Element, attributeName: string): string[] | undefined {
@@ -773,6 +841,79 @@ function toArrayBuffer(value: Uint8Array): ArrayBuffer {
   return value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength) as ArrayBuffer;
 }
 
+/** The longest name a sign-in screen shows for a provider (the lite consent page's bound). */
+const PROVIDER_DISPLAY_NAME_MAX = 200;
+
+/** The first `max` UTF-16 code units, one fewer when the cut would split a surrogate pair. */
+function cutToCodeUnits(text: string, max: number): string {
+  if (text.length <= max) return text;
+  const last = text.charCodeAt(max - 1);
+  return text.slice(0, last >= 0xd800 && last <= 0xdbff ? max - 1 : max);
+}
+const MDUI_NAMESPACE = 'urn:oasis:names:tc:SAML:metadata:ui';
+
+/**
+ * The text of the element in the preferred language (en, then ja, then the first given), with
+ * its whitespace collapsed; a blank element is not a candidate, so the next source is tried.
+ */
+function pickLocalizedText(elements: readonly Element[]): string | null {
+  const named = elements
+    .map((element) => ({
+      // The primary language subtag, case-insensitively: "en-US" and "EN" are English.
+      lang: (element.getAttribute('xml:lang') ?? '').toLowerCase().split('-')[0],
+      text: (getTextContent(element) ?? '').replace(/\s+/gu, ' ').trim(),
+    }))
+    .filter((candidate) => candidate.text.length > 0);
+  const preferred =
+    named.find((candidate) => candidate.lang === 'en') ||
+    named.find((candidate) => candidate.lang === 'ja') ||
+    named[0];
+  return preferred ? preferred.text : null;
+}
+
+/**
+ * The name an entity gives its role in its metadata: the mdui DisplayName under that role's own
+ * descriptor (an entity that is both IdP and SP names each on its own), else the organisation's
+ * display name or name. Whitespace is collapsed and the name is cut to what the screens show.
+ * Undefined when it gives none or the XML is not an EntityDescriptor.
+ */
+export function entityDisplayNameFromMetadata(
+  entityXml: string,
+  role: 'saml_idp' | 'saml_sp'
+): string | undefined {
+  try {
+    // Walked by exact namespace and parentage: EntityDescriptor > {role}SSODescriptor >
+    // md:Extensions > mdui:UIInfo > mdui:DisplayName, else EntityDescriptor > md:Organization.
+    // A look-alike element in another extension, or the other role's organisation, is not taken.
+    // The XML helpers answer `any`; these two keep the walk typed.
+    const childOf = (parent: Element, namespace: string, name: string): Element | null =>
+      findDirectChildElement(parent, namespace, name) as Element | null;
+    const childrenOf = (parent: Element, namespace: string, name: string): Element[] =>
+      findDirectChildElements(parent, namespace, name) as Element[];
+    const entity = parseEntityDescriptor(entityXml);
+    const descriptor = childOf(
+      entity,
+      SAML_NAMESPACES.MD,
+      role === 'saml_sp' ? 'SPSSODescriptor' : 'IDPSSODescriptor'
+    );
+    const extensions = descriptor ? childOf(descriptor, SAML_NAMESPACES.MD, 'Extensions') : null;
+    const uiInfo = extensions ? childOf(extensions, MDUI_NAMESPACE, 'UIInfo') : null;
+    const organization = childOf(entity, SAML_NAMESPACES.MD, 'Organization');
+    const raw =
+      (uiInfo && pickLocalizedText(childrenOf(uiInfo, MDUI_NAMESPACE, 'DisplayName'))) ||
+      (organization &&
+        pickLocalizedText(
+          childrenOf(organization, SAML_NAMESPACES.MD, 'OrganizationDisplayName')
+        )) ||
+      (organization &&
+        pickLocalizedText(childrenOf(organization, SAML_NAMESPACES.MD, 'OrganizationName'))) ||
+      '';
+    return cutToCodeUnits(raw, PROVIDER_DISPLAY_NAME_MAX) || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function buildParsedAggregateMetadata(
   xml: string,
   scan: ScannedAggregateMetadata
@@ -819,7 +960,8 @@ function parseEntityDescriptor(xml: string): Element {
 function scanAggregateMetadata(
   xml: string,
   requestedEntityIds?: ReadonlySet<string>,
-  captureEntities = true
+  captureEntities = true,
+  requireRootId = true
 ): ScannedAggregateMetadata {
   if (utf8ByteLength(xml) > AGGREGATE_XML_LIMITS.maxBytes) {
     throw new SAMLMetadataValidationError('Aggregate metadata exceeds maximum size');
@@ -901,7 +1043,7 @@ function scanAggregateMetadata(
         );
       }
       rootId = id ?? '';
-      if (!rootId) {
+      if (requireRootId && !rootId) {
         throw new SAMLMetadataValidationError('Invalid aggregate metadata: missing root ID');
       }
       validUntil = getSaxesAttribute(tag, 'validUntil');
@@ -1021,7 +1163,7 @@ function scanAggregateMetadata(
     throw toAggregateValidationError(error);
   }
 
-  if (!rootId) {
+  if (requireRootId && !rootId) {
     throw new SAMLMetadataValidationError('Invalid aggregate metadata: missing EntitiesDescriptor');
   }
   if (entityCount === 0) {

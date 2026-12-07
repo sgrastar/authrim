@@ -1,7 +1,7 @@
 /**
  * Identity Stitching Service
  * Handles automatic linking of external identities to existing users
- * with JIT Provisioning, policy evaluation, and organization auto-join
+ * with JIT Provisioning, policy evaluation, and rule-based group joins
  */
 
 import { externalSignupInvitationEmailCheck } from '@authrim/ar-lib-core/services/external-signup-invitation';
@@ -13,19 +13,14 @@ import {
   type DatabaseSource,
   ensureDatabaseAdapter,
   type JITProvisioningConfig,
-  type RuleEvaluationContext,
   type DenyErrorCode,
   DEFAULT_JIT_CONFIG,
   createRuleEvaluator,
-  resolveOrgByDomainHash,
-  resolveAllOrgsByDomainHash,
-  joinOrganization,
-  singleDatabaseRBAC,
   type TenantRBACDatabases,
   assignScopedRoleToUser,
+  upsertGroupMembership,
   generateEmailDomainHashWithVersion,
   getEmailDomainHashConfig,
-  type ResolvedOrganization,
   validateCustomClaimWrite,
   persistCustomClaimWrite,
   syncUserLifecycleState,
@@ -42,7 +37,12 @@ import {
   resolveEffectiveSettings,
   updateProfileOnLogin,
   checkEmailRegistration,
+  emailDomainAllowed,
+  profileAllowsHandle,
+  readAuthenticationProfile,
+  roleScopeTargetError,
 } from '@authrim/ar-lib-core';
+import { externalEmailCheckNeeded, providerHandle } from './external-email-check';
 import {
   ExternalIdPError,
   ExternalIdPErrorCode,
@@ -122,7 +122,7 @@ async function updateUserProfileFromProvider(
     env,
     tenantId,
     userId,
-    claims: userInfo as unknown as Record<string, unknown>,
+    claims: userInfo,
     providerFields,
     users,
   });
@@ -162,15 +162,64 @@ export async function getJITConfig(env: Env, tenantId: string): Promise<JITProvi
     require_verified_email: values['external_idp.jit_require_verified_email'] === true,
     // Only an empty value allows every provider: one that names none allows none.
     allowed_provider_ids: parseJitAllowedProviderIds(providerList),
-    join_all_matching_orgs: values['external_idp.jit_join_all_matching_orgs'] === true,
-    allow_user_without_org: values['external_idp.jit_allow_user_without_org'] === true,
     // Empty: no default role.
     default_role_id: role,
-    allow_unverified_domain_mappings:
-      values['external_idp.jit_allow_unverified_domain_mappings'] === true,
-    // Not applied by the bridge.
-    auto_create_org_on_domain_match: false,
   };
+}
+
+/**
+ * An account made from an external identity, held to the sign-up policy of its registration Flow
+ * (the one the start named, else the tenant's own): who may sign up (an invitation, the address's
+ * domain), whether the Flow's authentication method profile signs people up with this provider,
+ * and its `external_email_check`. The email check runs in the Login UI runtime (a session with an
+ * email code bound to the interaction), which this callback cannot hold, so a sign-up that needs
+ * it is refused and the person signs up by email code instead.
+ */
+async function assertExternalSignUpAllowed(
+  env: Env,
+  tenantId: string,
+  params: HandleIdentityParams,
+  provider: HandleIdentityParams['provider']
+): Promise<void> {
+  const loaded = params.loadSignUpPolicy ? await params.loadSignUpPolicy() : null;
+  if (!loaded) return;
+  const { policy, profileRef } = loaded;
+  const email = typeof params.userInfo.email === 'string' ? params.userInfo.email : null;
+  const refused =
+    (policy.eligibility === 'invite' && !params.invitation) ||
+    (policy.eligibility === 'domain' &&
+      (!email || !emailDomainAllowed(email, policy.allowed_domains)));
+  if (refused) {
+    throw new ExternalIdPError(
+      ExternalIdPErrorCode.JIT_PROVISIONING_DISABLED,
+      'This sign-up is not open to this account.',
+      { providerName: provider.name }
+    );
+  }
+  if (profileRef !== 'default') {
+    const profile = await readAuthenticationProfile(env, tenantId, profileRef);
+    // The profile may list the provider by its slug or by its stable id: refused by either.
+    const handles = [...new Set([providerHandle(provider), providerHandle({ id: provider.id })])];
+    if (!handles.every((handle) => profileAllowsHandle(profile, handle, 'signup'))) {
+      throw new ExternalIdPError(
+        ExternalIdPErrorCode.JIT_PROVISIONING_DISABLED,
+        'This provider does not sign people up here.',
+        { providerName: provider.name }
+      );
+    }
+  }
+  const needed = externalEmailCheckNeeded(policy.external_email_check, {
+    email,
+    emailVerified: params.userInfo.email_verified,
+    trustEmail: provider.trustEmail,
+  });
+  if (needed) {
+    throw new ExternalIdPError(
+      ExternalIdPErrorCode.EMAIL_NOT_VERIFIED,
+      'The email address needs to be verified by email code before this sign-up can finish.',
+      { providerName: provider.name, emailCheck: needed }
+    );
+  }
 }
 
 /**
@@ -188,7 +237,7 @@ export async function handleIdentity(
   params: HandleIdentityParams
 ): Promise<HandleIdentityResult> {
   const { provider, userInfo, tokens, linkingUserId, tenantId } = params;
-  const tenantD1 = true;
+  const rawClaims = params.upstreamClaims ?? userInfo;
   const defaultUserStoreSources = await resolveTenantUserStoreSourcesFromEnv(env, tenantId);
 
   // 1. Explicit linking to existing account
@@ -202,13 +251,11 @@ export async function handleIdentity(
       );
     }
 
-    const accountContext = tenantD1
-      ? await resolveAccountDataContext(env, {
-          tenantId,
-          accountId: `account:${linkingUserId}`,
-        })
-      : undefined;
-    if (accountContext && accountContext.legacyUserId !== linkingUserId) {
+    const accountContext = await resolveAccountDataContext(env, {
+      tenantId,
+      accountId: `account:${linkingUserId}`,
+    });
+    if (accountContext.legacyUserId !== linkingUserId) {
       throw new Error('external_idp_link_account_mismatch');
     }
     // The external account may already sign in to another account, whose data lives elsewhere:
@@ -238,7 +285,7 @@ export async function handleIdentity(
       tenantId,
       provider.id,
       userInfo.sub,
-      accountContext?.piiDb ?? defaultUserStoreSources.piiDb
+      accountContext.piiDb
     );
     if (existingIdentity && existingIdentity.userId !== linkingUserId) {
       throw new ExternalIdPError(
@@ -254,22 +301,18 @@ export async function handleIdentity(
       providerEmail: userInfo.email,
       emailVerified: userInfo.email_verified,
       tokens,
-      rawClaims: userInfo,
+      rawClaims,
       tenantId,
     };
     const linkedIdentityId =
       existingIdentity?.id ??
-      (accountContext
-        ? await createLinkedIdentity(env, identityInput, accountContext.piiDb)
-        : await createLinkedIdentity(env, identityInput, defaultUserStoreSources.piiDb));
-    if (accountContext) {
-      await publishTenantD1ExternalIdpRoute(env, {
-        accountContext,
-        linkedIdentityId,
-        providerId: provider.id,
-        providerUserId: userInfo.sub,
-      });
-    }
+      (await createLinkedIdentity(env, identityInput, accountContext.piiDb));
+    await publishTenantD1ExternalIdpRoute(env, {
+      accountContext,
+      linkedIdentityId,
+      providerId: provider.id,
+      providerUserId: userInfo.sub,
+    });
 
     // Log audit event
     await logAuditEvent(env, {
@@ -292,17 +335,15 @@ export async function handleIdentity(
 
   // 2. Check for existing linked identity
   let externalRoute: Awaited<ReturnType<typeof resolveAccountDataContextByIdentifier>> | undefined;
-  if (tenantD1) {
-    try {
-      externalRoute = await resolveAccountDataContextByIdentifier(env, {
-        tenantId,
-        indexKind: 'external_subject',
-        identifier: { issuer: provider.id, subject: userInfo.sub },
-      });
-    } catch (routeError) {
-      if (!(routeError instanceof Error && routeError.message === 'account_data_route_not_found')) {
-        throw routeError;
-      }
+  try {
+    externalRoute = await resolveAccountDataContextByIdentifier(env, {
+      tenantId,
+      indexKind: 'external_subject',
+      identifier: { issuer: provider.id, subject: userInfo.sub },
+    });
+  } catch (routeError) {
+    if (!(routeError instanceof Error && routeError.message === 'account_data_route_not_found')) {
+      throw routeError;
     }
   }
   const existingLink = externalRoute
@@ -315,6 +356,11 @@ export async function handleIdentity(
         defaultUserStoreSources.piiDb
       );
   if (existingLink) {
+    // Signing in to an existing account: only with a provider the tenant lets sign people in,
+    // decided before anything is written.
+    if (params.reauthentication !== true) {
+      await assertExternalProviderUsageAllowed(env, tenantId, provider, 'login');
+    }
     // The user's profile from the provider, where the tenant turns that on.
     await updateUserProfileFromProvider(
       env,
@@ -326,7 +372,7 @@ export async function handleIdentity(
     );
 
     // Update tokens and last login
-    const updates = { tokens, lastLoginAt: Date.now(), rawClaims: userInfo };
+    const updates = { tokens, lastLoginAt: Date.now(), rawClaims };
     if (externalRoute) {
       await updateLinkedIdentity(
         env,
@@ -353,9 +399,18 @@ export async function handleIdentity(
       stitchedFromExisting: false,
     };
   }
-  if (tenantD1 && externalRoute) {
+  if (externalRoute) {
     // The account was provisioned by an earlier sign-in that did not finish; finishing it (its
-    // roles, organizations and identity) is still a sign-up, so the tenant's switch holds.
+    // roles, groups and identity) is still a sign-up, so the tenant's switch holds, and a
+    // sign-in that may not create an account (lite mode) does not finish it either.
+    if (params.accountCreationAllowed === false) {
+      throw new ExternalIdPError(
+        ExternalIdPErrorCode.JIT_PROVISIONING_DISABLED,
+        'Automatic account creation is not available for this sign-in.',
+        { providerName: provider.name }
+      );
+    }
+    await assertExternalSignUpAllowed(env, tenantId, params, provider);
     await assertExternalProviderUsageAllowed(env, tenantId, provider, 'signup');
     const completed = await completeTenantD1ExternalIdpJIT(env, {
       tenantId,
@@ -363,9 +418,6 @@ export async function handleIdentity(
       providerId: provider.id,
       providerUserId: userInfo.sub,
     });
-    if (!completed.linkedIdentityId) {
-      throw new Error('external_idp_jit_identity_activation_failed');
-    }
     await updateLinkedIdentity(
       env,
       tenantId,
@@ -373,7 +425,7 @@ export async function handleIdentity(
       {
         tokens,
         lastLoginAt: Date.now(),
-        rawClaims: userInfo,
+        rawClaims,
       },
       externalRoute.piiDb
     );
@@ -381,10 +433,11 @@ export async function handleIdentity(
       status: 'ready',
       userId: externalRoute.legacyUserId,
       isNewUser: false,
+      finishedAccountCreation: true,
       linkedIdentityId: completed.linkedIdentityId,
       stitchedFromExisting: false,
       roles_assigned: completed.roles_assigned,
-      orgs_joined: completed.orgs_joined,
+      groups_joined: completed.groups_joined,
     };
   }
 
@@ -393,7 +446,7 @@ export async function handleIdentity(
 
   // Check if user with this email already exists
   let emailRoute: Awaited<ReturnType<typeof resolveAccountDataContextByIdentifier>> | undefined;
-  if (tenantD1 && userInfo.email) {
+  if (userInfo.email) {
     try {
       emailRoute = await resolveAccountDataContextByIdentifier(env, {
         tenantId,
@@ -411,6 +464,11 @@ export async function handleIdentity(
     : null;
 
   if (existingUser) {
+    // The sign-in is for an existing account (linked now or asked to be linked first): only with
+    // a provider the tenant lets sign people in, decided before anything is written.
+    if (params.reauthentication !== true) {
+      await assertExternalProviderUsageAllowed(env, tenantId, provider, 'login');
+    }
     // User with this email exists - check if we can auto-link
     if (
       stitchingConfig.enabled &&
@@ -441,7 +499,7 @@ export async function handleIdentity(
         providerEmail: userInfo.email,
         emailVerified: userInfo.email_verified,
         tokens,
-        rawClaims: userInfo,
+        rawClaims,
         tenantId,
       };
       const linkedIdentityId =
@@ -490,6 +548,15 @@ export async function handleIdentity(
 
   // 4. No existing user - try JIT Provisioning
   if (provider.jitProvisioning) {
+    // A sign-in that did not prove what a sign-up asks for (lite mode) creates nothing.
+    if (params.accountCreationAllowed === false) {
+      throw new ExternalIdPError(
+        ExternalIdPErrorCode.JIT_PROVISIONING_DISABLED,
+        'Automatic account creation is not available for this sign-in.',
+        { providerName: provider.name }
+      );
+    }
+    await assertExternalSignUpAllowed(env, tenantId, params, provider);
     // Creating an account is a sign-up: only a provider the tenant lets sign people up does it,
     // decided before anything is written. The login screen merely hides the others.
     await assertExternalProviderUsageAllowed(env, tenantId, provider, 'signup');
@@ -532,7 +599,8 @@ export async function handleIdentity(
     }
 
     // Check verified email requirement from JIT config
-    if (jitConfig.require_verified_email && userInfo.email && !userInfo.email_verified) {
+    // A required verified email must be there: no email is not a verified one.
+    if (jitConfig.require_verified_email && (!userInfo.email || !userInfo.email_verified)) {
       throw new ExternalIdPError(
         ExternalIdPErrorCode.EMAIL_NOT_VERIFIED,
         'A verified email is required for automatic account creation.',
@@ -585,17 +653,16 @@ export async function handleIdentity(
       locale: userInfo.locale,
       identityProviderId: provider.id,
       tenantId,
-      rawClaims: userInfo,
+      rawClaims,
       jitConfig,
-      customClaims: extractMappedCustomClaims(userInfo, provider.attributeMapping),
+      customClaims:
+        params.mappedCustomClaims ?? extractMappedCustomClaims(userInfo, provider.attributeMapping),
     };
-    const jitResult = tenantD1
-      ? await createTenantD1UserWithJITProvisioning(env, {
-          ...jitParams,
-          providerUserId: userInfo.sub,
-          tokens,
-        })
-      : await createUserWithJITProvisioning(env, jitParams);
+    const jitResult = await createTenantD1UserWithJITProvisioning(env, {
+      ...jitParams,
+      providerUserId: userInfo.sub,
+      tokens,
+    });
 
     // Check if access was denied by policy
     if (jitResult.denied) {
@@ -623,22 +690,11 @@ export async function handleIdentity(
       };
     }
 
-    const linkedIdentityId =
-      jitResult.linkedIdentityId ??
-      (await createLinkedIdentity(
-        env,
-        {
-          userId: jitResult.userId,
-          providerId: provider.id,
-          providerUserId: userInfo.sub,
-          providerEmail: userInfo.email,
-          emailVerified: userInfo.email_verified,
-          tokens,
-          rawClaims: userInfo,
-          tenantId,
-        },
-        defaultUserStoreSources.piiDb
-      ));
+    // A provisioned account that is not pending always comes with its activated identity.
+    const linkedIdentityId = jitResult.linkedIdentityId;
+    if (!linkedIdentityId) {
+      throw new Error('external_idp_jit_identity_activation_failed');
+    }
 
     // Log audit event for JIT provisioning
     await logAuditEvent(env, {
@@ -650,7 +706,7 @@ export async function handleIdentity(
       metadata: {
         providerId: provider.id,
         roles_assigned: jitResult.roles_assigned,
-        orgs_joined: jitResult.orgs_joined,
+        groups_joined: jitResult.groups_joined,
         matched_rules: jitResult.matched_rules,
       },
     });
@@ -662,7 +718,7 @@ export async function handleIdentity(
       linkedIdentityId,
       stitchedFromExisting: false,
       roles_assigned: jitResult.roles_assigned,
-      orgs_joined: jitResult.orgs_joined,
+      groups_joined: jitResult.groups_joined,
       attributes_set: jitResult.attributes_set,
     };
   }
@@ -931,7 +987,7 @@ interface JITProvisioningResult {
     scope_type: string;
     scope_target: string;
   }>;
-  orgs_joined: string[];
+  groups_joined: string[];
   attributes_set: Array<{
     name: string;
     value: string;
@@ -945,15 +1001,22 @@ interface JITProvisioningResult {
   };
 }
 
+/** What applying a stored plan gives: always the identity it activated (or found active). */
+type AppliedJitPlan = Required<
+  Pick<JITProvisioningResult, 'linkedIdentityId' | 'roles_assigned' | 'groups_joined'>
+>;
+
 interface TenantD1JITProvisioningParams extends JITProvisioningParams {
   providerUserId: string;
   tokens: TokenResponse;
 }
 
 interface TenantD1JITPlan {
-  schemaVersion: 1;
+  /** 2: organisations replaced by the groups the matched rules join. */
+  schemaVersion: 2;
   customClaimValidation: ValidatedCustomClaimWriteResult;
-  organizationIds: string[];
+  /** The groups the matched rules join, each with the rule that joins it. */
+  groupJoins: Array<{ groupId: string; ruleId: string }>;
   roleAssignments: Array<{ roleId: string; scopeType: string; scopeTarget: string }>;
   defaultRoleId: string | null;
   matchedRules: string[];
@@ -961,21 +1024,6 @@ interface TenantD1JITPlan {
 }
 
 type JITRoleAssignment = TenantD1JITPlan['roleAssignments'][number];
-
-/** The role each matched domain mapping gives, scoped to the organisation it joins. */
-function domainMappingRoleAssignments(matches: ResolvedOrganization[]): JITRoleAssignment[] {
-  return matches.flatMap((match) =>
-    match.auto_assign_role_id
-      ? [
-          {
-            roleId: match.auto_assign_role_id,
-            scopeType: 'org',
-            scopeTarget: `org:${match.org_id}`,
-          },
-        ]
-      : []
-  );
-}
 
 function uniqueRoleAssignments(roles: JITRoleAssignment[]): JITRoleAssignment[] {
   const seen = new Set<string>();
@@ -985,13 +1033,6 @@ function uniqueRoleAssignments(roles: JITRoleAssignment[]): JITRoleAssignment[] 
     seen.add(key);
     return true;
   });
-}
-
-/** An organisation role is given only for an organisation the user joined here. */
-function isGrantableRole(role: JITRoleAssignment, orgsJoined: string[]): boolean {
-  return (
-    role.scopeType !== 'org' || orgsJoined.some((orgId) => role.scopeTarget === `org:${orgId}`)
-  );
 }
 
 function canonicalJson(value: unknown): string {
@@ -1059,6 +1100,14 @@ async function publishTenantD1ExternalIdpRoute(
   }
 }
 
+/** The identity a completed JIT hands on: its stored id must be a non-empty string. */
+function assertLinkedIdentityId(id: unknown): string {
+  if (typeof id !== 'string' || id.length === 0) {
+    throw new Error('external_idp_jit_identity_id_invalid');
+  }
+  return id;
+}
+
 async function applyTenantD1JITPlan(
   env: Env,
   input: {
@@ -1068,7 +1117,7 @@ async function applyTenantD1JITPlan(
     providerUserId: string;
     plan: TenantD1JITPlan;
   }
-): Promise<Pick<JITProvisioningResult, 'linkedIdentityId' | 'roles_assigned' | 'orgs_joined'>> {
+): Promise<AppliedJitPlan> {
   const account = await resolveAccountDataContextByIdentifier(env, {
     tenantId: input.tenantId,
     indexKind: 'external_subject',
@@ -1093,12 +1142,18 @@ async function applyTenantD1JITPlan(
       account.piiDb
     );
     if (active?.userId === input.userId) {
-      return { linkedIdentityId: active.id, roles_assigned: [], orgs_joined: [] };
+      return {
+        linkedIdentityId: assertLinkedIdentityId(active.id),
+        roles_assigned: [],
+        groups_joined: [],
+      };
     }
   }
   if (!pending || pending.userId !== input.userId) {
     throw new Error('external_idp_jit_pending_identity_not_found');
   }
+  // Checked before anything is written: the stored id is what the sign-in goes on with.
+  const pendingId = assertLinkedIdentityId(pending.id);
 
   const customClaimSources = await resolveCustomClaimRuntimeSourcesFromEnv(env, input.tenantId);
   await persistCustomClaimWrite({
@@ -1110,21 +1165,54 @@ async function applyTenantD1JITPlan(
     validation: input.plan.customClaimValidation,
   });
 
-  // Organisations and roles are defined in the tenant metadata database; the user's memberships
-  // and assignments go to its account database.
+  // Groups and roles are defined in the tenant metadata database; the user's memberships and
+  // assignments go to its account database.
   const rbac: TenantRBACDatabases = {
     metadata: (await resolveTenantMetadataContext(env, input.tenantId)).coreDb,
     account: account.coreDb,
   };
-  const orgsJoined: string[] = [];
-  for (const orgId of input.plan.organizationIds) {
-    const joined = await joinOrganization(rbac, input.userId, orgId, input.tenantId, 'member');
-    if (joined.success) orgsJoined.push(orgId);
+  const groupsJoined: string[] = [];
+  let refusedGroups = 0;
+  for (const join of input.plan.groupJoins) {
+    try {
+      // A membership the rule owns (assignment_source 'rule'); the user's claims are invalidated.
+      await upsertGroupMembership(
+        rbac,
+        input.tenantId,
+        input.userId,
+        { groupId: join.groupId, source: 'rule', sourceRef: `role_assignment_rule:${join.ruleId}` },
+        env.REBAC_CACHE
+      );
+      groupsJoined.push(join.groupId);
+    } catch (error) {
+      // A group carrying a role below its wildcard tier is not joined (refused, not failed).
+      if (error instanceof Error && error.message === 'role_grant_tier_below_wildcard') {
+        refusedGroups += 1;
+        continue;
+      }
+      // A group deleted since the rule was saved is not joined; the sign-up goes on.
+      if (!(error instanceof Error && error.message === 'group_not_found')) throw error;
+      createLogger()
+        .module('IDENTITY-STITCHING')
+        .warn('JIT rule group not found; not joined', { tenantId: input.tenantId });
+    }
+  }
+
+  if (refusedGroups > 0) {
+    createLogger()
+      .module('IDENTITY-STITCHING')
+      .warn('JIT rule groups refused: they carry a role below its wildcard grant tier', {
+        tenantId: input.tenantId,
+        refusedGroups,
+      });
   }
 
   const rolesAssigned: JITProvisioningResult['roles_assigned'] = [];
+  // The default role is for a sign-up no rule matched. A matched rule decides the sign-up even
+  // when it gives no role (it only joins groups), or its role is refused as not assignable: the
+  // default role is not given in its place.
+  let refusedRoles = 0;
   for (const role of input.plan.roleAssignments) {
-    if (!isGrantableRole(role, orgsJoined)) continue;
     const assigned = await assignScopedRoleToUser(
       rbac,
       input.userId,
@@ -1133,6 +1221,11 @@ async function applyTenantD1JITPlan(
       role.scopeTarget,
       input.tenantId
     );
+    if (
+      assigned.code === 'role_not_assignable' ||
+      assigned.code === 'role_grant_tier_below_wildcard'
+    )
+      refusedRoles += 1;
     if (assigned.success) {
       rolesAssigned.push({
         role_id: role.roleId,
@@ -1141,10 +1234,17 @@ async function applyTenantD1JITPlan(
       });
     }
   }
-  if (rolesAssigned.length === 0 && input.plan.defaultRoleId) {
+  if (rolesAssigned.length === 0 && refusedRoles > 0 && input.plan.defaultRoleId) {
+    createLogger()
+      .module('IDENTITY-STITCHING')
+      .warn('JIT roles refused as not assignable; the default role is not given', {
+        tenantId: input.tenantId,
+        refusedRoles,
+      });
+  } else if (input.plan.matchedRules.length === 0 && input.plan.defaultRoleId) {
     // A global role has an empty target, as the admin API and the role readers expect.
-    const scopeTarget = orgsJoined.length > 0 ? `org:${orgsJoined[0]}` : '';
-    const scopeType = orgsJoined.length > 0 ? 'org' : 'global';
+    const scopeTarget = '';
+    const scopeType = 'global';
     const assigned = await assignScopedRoleToUser(
       rbac,
       input.userId,
@@ -1172,10 +1272,20 @@ async function applyTenantD1JITPlan(
     accountAuthenticationEnv: env,
   });
   await activatePendingLinkedIdentity(env, pending, account.piiDb);
-  return { linkedIdentityId: pending.id, roles_assigned: rolesAssigned, orgs_joined: orgsJoined };
+  return {
+    linkedIdentityId: pendingId,
+    roles_assigned: rolesAssigned,
+    groups_joined: groupsJoined,
+  };
 }
 
-function parseTenantD1JITPlan(value: string): TenantD1JITPlan {
+/**
+ * Reads a stored JIT plan, refusing one outside the limits (at most 64 group joins, 128 role
+ * assignments, 128 matched rules and 128 attributes; roles of a scope and target of this tenant).
+ * The same check runs on the plan built at sign-up, before the account is created, so a plan
+ * outside them is refused there (`external_idp_jit_plan_invalid`) instead of on resume.
+ */
+function parseTenantD1JITPlan(value: string, tenantId: string): TenantD1JITPlan {
   if (new TextEncoder().encode(value).byteLength > 20 * 1024) {
     throw new Error('external_idp_jit_plan_invalid');
   }
@@ -1205,7 +1315,7 @@ function parseTenantD1JITPlan(value: string): TenantD1JITPlan {
       ([key, entry]) => boundedString(key, 128) && boundedString(entry, 16 * 1024)
     );
   if (
-    plan.schemaVersion !== 1 ||
+    plan.schemaVersion !== 2 ||
     Object.keys(plan).length !== 7 ||
     !validation ||
     validation.ok !== true ||
@@ -1223,9 +1333,17 @@ function parseTenantD1JITPlan(value: string): TenantD1JITPlan {
     !boundedStringMap(validation.piiValues) ||
     !boundedStringArray(validation.nonPiiKeysToDelete, 64) ||
     !boundedStringArray(validation.piiKeysToDelete, 64) ||
-    !Array.isArray(plan.organizationIds) ||
-    plan.organizationIds.length > 64 ||
-    !plan.organizationIds.every((entry) => boundedString(entry)) ||
+    !Array.isArray(plan.groupJoins) ||
+    plan.groupJoins.length > 64 ||
+    !(plan.groupJoins as unknown[]).every(
+      (entry) =>
+        entry !== null &&
+        typeof entry === 'object' &&
+        !Array.isArray(entry) &&
+        Object.keys(entry).length === 2 &&
+        boundedString((entry as Record<string, unknown>).groupId) &&
+        boundedString((entry as Record<string, unknown>).ruleId)
+    ) ||
     !Array.isArray(plan.roleAssignments) ||
     plan.roleAssignments.length > 128 ||
     !plan.roleAssignments.every(
@@ -1235,11 +1353,15 @@ function parseTenantD1JITPlan(value: string): TenantD1JITPlan {
         !Array.isArray(value) &&
         Object.keys(value).length === 3 &&
         boundedString((value as Record<string, unknown>).roleId) &&
-        boundedString((value as Record<string, unknown>).scopeType, 64) &&
-        // A global rule role has an empty target.
-        (boundedString((value as Record<string, unknown>).scopeTarget) ||
-          ((value as Record<string, unknown>).scopeType === 'global' &&
-            (value as Record<string, unknown>).scopeTarget === ''))
+        // A scope the readers know, with a target of that scope (a global role has an empty
+        // target); the removed `org` scope is not.
+        typeof (value as Record<string, unknown>).scopeTarget === 'string' &&
+        ((value as Record<string, unknown>).scopeTarget as string).length <= 256 &&
+        roleScopeTargetError(
+          (value as Record<string, unknown>).scopeType,
+          (value as Record<string, unknown>).scopeTarget,
+          tenantId
+        ) === null
     ) ||
     (plan.defaultRoleId !== null && !boundedString(plan.defaultRoleId)) ||
     !boundedStringArray(plan.matchedRules, 128) ||
@@ -1268,7 +1390,7 @@ export async function completeTenantD1ExternalIdpJIT(
     providerId: string;
     providerUserId: string;
   }
-): Promise<Pick<JITProvisioningResult, 'linkedIdentityId' | 'roles_assigned' | 'orgs_joined'>> {
+): Promise<AppliedJitPlan> {
   const account = await resolveAccountDataContextByIdentifier(env, {
     tenantId: input.tenantId,
     indexKind: 'external_subject',
@@ -1293,14 +1415,19 @@ export async function completeTenantD1ExternalIdpJIT(
       account.piiDb
     );
     if (active?.userId === input.userId) {
-      return { linkedIdentityId: active.id, roles_assigned: [], orgs_joined: [] };
+      return {
+        linkedIdentityId: assertLinkedIdentityId(active.id),
+        roles_assigned: [],
+        groups_joined: [],
+      };
     }
   }
   if (!pending || pending.userId !== input.userId) {
     throw new Error('external_idp_jit_pending_identity_not_found');
   }
   const plan = parseTenantD1JITPlan(
-    await decrypt(pending.profileDataEncrypted, getEncryptionKey(env))
+    await decrypt(pending.profileDataEncrypted, getEncryptionKey(env)),
+    input.tenantId
   );
   return applyTenantD1JITPlan(env, { ...input, plan });
 }
@@ -1332,7 +1459,7 @@ async function createTenantD1UserWithJITProvisioning(
     denied: false,
     matched_rules: [],
     roles_assigned: [],
-    orgs_joined: [],
+    groups_joined: [],
     attributes_set: [],
   };
 
@@ -1363,60 +1490,29 @@ async function createTenantD1UserWithJITProvisioning(
     };
   }
 
-  const organizationIds = ruleResult.orgs_to_join.filter((orgId) => orgId !== 'auto');
-  let domainMatches: ResolvedOrganization[] = [];
-  if (emailDomainHash) {
-    const matches = params.jitConfig.join_all_matching_orgs
-      ? await resolveAllOrgsByDomainHash(
-          tenantMetadata.coreDb,
-          emailDomainHash,
-          params.tenantId,
-          params.jitConfig
-        )
-      : [
-          await resolveOrgByDomainHash(
-            tenantMetadata.coreDb,
-            emailDomainHash,
-            params.tenantId,
-            params.jitConfig
-          ),
-        ].filter((value): value is ResolvedOrganization => value !== null);
-    domainMatches = matches;
-    for (const organization of matches) {
-      if (!organizationIds.includes(organization.org_id)) {
-        organizationIds.push(organization.org_id);
-      }
-    }
-  }
-  if (organizationIds.length === 0 && !params.jitConfig.allow_user_without_org) {
-    return {
-      ...result,
-      denied: true,
-      deny_code: 'access_denied',
-      deny_description: 'No organization found for this user and standalone users are not allowed.',
-      matched_rules: ruleResult.matched_rules,
-    };
-  }
+  // Joining a group is the matched rules' (join_group); no entry is refused for want of a group.
+  const groupJoins = ruleResult.groups_to_join.map((join) => ({
+    groupId: join.group_id,
+    ruleId: join.rule_id,
+  }));
 
   const roleAssignments = uniqueRoleAssignments([
     ...ruleResult.roles_to_assign
       .map((role) => ({
         roleId: role.role_id,
         scopeType: role.scope_type,
-        scopeTarget:
-          role.scope_target === 'auto' && organizationIds.length > 0
-            ? `org:${organizationIds[0]}`
-            : role.scope_target,
+        scopeTarget: role.scope_target,
       }))
-      .filter((role) => role.scopeTarget !== 'auto')
-      // Readers treat a scoped role without a target as tenant-wide, so it is never given.
-      .filter((role) => role.scopeType === 'global' || role.scopeTarget.length > 0),
-    ...domainMappingRoleAssignments(domainMatches),
+      // Only a scope the readers know, with a target of that scope: a scoped role without a
+      // target, or of the removed `org` scope, is never given.
+      .filter(
+        (role) => roleScopeTargetError(role.scopeType, role.scopeTarget, params.tenantId) === null
+      ),
   ]);
   const plan: TenantD1JITPlan = {
-    schemaVersion: 1,
+    schemaVersion: 2,
     customClaimValidation,
-    organizationIds,
+    groupJoins,
     roleAssignments,
     // An empty role ID is none.
     defaultRoleId: params.jitConfig.default_role_id || null,
@@ -1427,6 +1523,9 @@ async function createTenantD1UserWithJITProvisioning(
   if (new TextEncoder().encode(planJson).byteLength > 20 * 1024) {
     throw new Error('external_idp_jit_plan_too_large');
   }
+  // The limits the resume reads the plan with, checked before the account is requested: a plan
+  // it would refuse (more than 64 group joins, say) is refused now, not after the account exists.
+  parseTenantD1JITPlan(planJson, params.tenantId);
   const identityDigest = await sha256Hex(
     `${params.tenantId}\u0000${params.identityProviderId}\u0000${params.providerUserId}`
   );
@@ -1517,355 +1616,6 @@ async function createTenantD1UserWithJITProvisioning(
   return { ...result, ...applied };
 }
 
-/**
- * Create user with JIT Provisioning
- *
- * This function:
- * 1. Generates email_domain_hash for the user
- * 2. Creates the user in Core/PII databases
- * 3. Evaluates policy rules
- * 4. Resolves and joins organizations based on domain mapping
- * 5. Assigns roles based on rule evaluation
- *
- * @param env - Environment bindings
- * @param params - User creation parameters with JIT config
- * @returns JIT provisioning result
- */
-async function createUserWithJITProvisioning(
-  env: Env,
-  params: JITProvisioningParams
-): Promise<JITProvisioningResult> {
-  const userStoreSources = await resolveTenantUserStoreSourcesFromEnv(env, params.tenantId);
-  const customClaimSources = {
-    schemaDb: (await resolveTenantMetadataContext(env, params.tenantId)).coreDb,
-    nonPiiDb: userStoreSources.coreDb,
-    piiDb: userStoreSources.piiDb,
-  };
-  const { coreSource, coreAdapter, piiAdapter } = await resolveUserStoreAdapters(
-    env,
-    params.tenantId
-  );
-  if (!piiAdapter) {
-    throw new ExternalIdPError(
-      ExternalIdPErrorCode.ACCOUNT_CREATION_FAILED,
-      'Canonical runtime user creation requires a PII database.'
-    );
-  }
-  const runtimeUsers = new CanonicalRuntimeUserStore({
-    coreAdapter,
-    piiAdapter,
-    tenantId: params.tenantId,
-  });
-  const customClaimValidation = await validateProvisionedCustomClaims(
-    env,
-    params.tenantId,
-    params.customClaims,
-    customClaimSources
-  );
-
-  const result: JITProvisioningResult = {
-    userId: '',
-    denied: false,
-    matched_rules: [],
-    roles_assigned: [],
-    orgs_joined: [],
-    attributes_set: [],
-  };
-
-  const id = crypto.randomUUID();
-  const email = params.email || `${id}@external.authrim.local`;
-
-  // Step 1: Generate email_domain_hash
-  let emailDomainHash: string | undefined;
-  let emailDomainHashVersion: number | undefined;
-
-  if (params.email && params.email.includes('@')) {
-    try {
-      const hashConfig = await getEmailDomainHashConfig(env);
-      const hashResult = await generateEmailDomainHashWithVersion(params.email, hashConfig);
-      emailDomainHash = hashResult.hash;
-      emailDomainHashVersion = hashResult.version;
-    } catch (error) {
-      // If hash generation fails (no secret configured), continue without hash
-      // PII Protection: Don't log full error (may contain email or config details)
-      const log = createLogger().module('IDENTITY-STITCHING');
-      log.warn('Failed to generate email_domain_hash', {
-        action: 'generate_hash',
-        errorName: error instanceof Error ? error.name : 'Unknown error',
-      });
-    }
-  }
-
-  await runtimeUsers.syncUser({
-    userId: id,
-    email: email.toLowerCase(),
-    name: params.name || null,
-    active: true,
-    emailVerified: params.emailVerified,
-    userType: 'end_user',
-    sourceRef: `external-idp:${params.identityProviderId}`,
-    piiFields: {
-      given_name: params.givenName !== undefined,
-      family_name: params.familyName !== undefined,
-      picture: params.picture !== undefined,
-      locale: params.locale !== undefined,
-    },
-    sensitiveValues: {
-      given_name: params.givenName ?? null,
-      family_name: params.familyName ?? null,
-      picture: params.picture ?? null,
-      locale: params.locale ?? null,
-    },
-    inlineProfileFields: {
-      ...(emailDomainHash ? { email_domain_hash: emailDomainHash } : {}),
-      ...(emailDomainHashVersion ? { email_domain_hash_version: emailDomainHashVersion } : {}),
-    },
-  });
-
-  result.userId = id;
-
-  try {
-    await persistCustomClaimWrite({
-      db: customClaimSources.nonPiiDb,
-      dbPii: customClaimSources.piiDb,
-      schemaDb: customClaimSources.schemaDb,
-      tenantId: params.tenantId,
-      userId: id,
-      validation: customClaimValidation,
-    });
-  } catch (persistError) {
-    try {
-      await runtimeUsers.deleteUser(id);
-      await ensureDatabaseAdapter(
-        customClaimSources.nonPiiDb,
-        'identity-stitching-custom-claim-cleanup'
-      ).execute('DELETE FROM user_custom_fields WHERE tenant_id = ? AND user_id = ?', [
-        params.tenantId,
-        id,
-      ]);
-    } catch (cleanupError) {
-      const log = createLogger().module('IDENTITY-STITCHING');
-      log.error(
-        'Failed to cleanup user after custom claim persistence failure',
-        {
-          action: 'cleanup_user',
-          errorName: cleanupError instanceof Error ? cleanupError.name : 'Unknown error',
-        },
-        cleanupError as Error
-      );
-    }
-
-    throw persistError;
-  }
-
-  // Step 4: Evaluate policy rules
-  const ruleEvaluator = createRuleEvaluator(coreSource, env.SETTINGS);
-
-  const evaluationContext: RuleEvaluationContext = {
-    email_domain_hash: emailDomainHash,
-    email_domain_hash_version: emailDomainHashVersion,
-    email_verified: params.emailVerified,
-    idp_claims: params.rawClaims,
-    provider_id: params.identityProviderId,
-    user_type: 'end_user',
-    tenant_id: params.tenantId,
-  };
-
-  const ruleResult = await ruleEvaluator.evaluate(evaluationContext);
-
-  // Check if access was denied
-  if (ruleResult.denied) {
-    result.denied = true;
-    result.deny_code = ruleResult.deny_code;
-    result.deny_description = ruleResult.deny_description;
-    result.matched_rules = ruleResult.matched_rules;
-
-    // Clean up: delete the user we just created
-    try {
-      await runtimeUsers.deleteUser(id);
-      await ensureDatabaseAdapter(
-        customClaimSources.nonPiiDb,
-        'identity-stitching-policy-cleanup'
-      ).execute('DELETE FROM user_custom_fields WHERE tenant_id = ? AND user_id = ?', [
-        params.tenantId,
-        id,
-      ]);
-    } catch (cleanupError) {
-      // PII Protection: Don't log full error (may contain DB details)
-      const log = createLogger().module('IDENTITY-STITCHING');
-      log.error(
-        'Failed to cleanup user after policy denial',
-        {
-          action: 'cleanup_user',
-          errorName: cleanupError instanceof Error ? cleanupError.name : 'Unknown error',
-        },
-        cleanupError as Error
-      );
-    }
-
-    return result;
-  }
-
-  result.matched_rules = ruleResult.matched_rules;
-  result.attributes_set = ruleResult.attributes_to_set;
-
-  // Step 5: Resolve and join organizations
-  const orgsToJoin: string[] = [];
-
-  // Organizations from rule evaluation
-  for (const orgId of ruleResult.orgs_to_join) {
-    if (orgId === 'auto') {
-      // 'auto' means use domain hash mapping
-      continue;
-    }
-    orgsToJoin.push(orgId);
-  }
-
-  // Organizations from domain hash mapping
-  if (emailDomainHash) {
-    if (params.jitConfig.join_all_matching_orgs) {
-      // Join all matching orgs
-      const matchedOrgs = await resolveAllOrgsByDomainHash(
-        coreSource,
-        emailDomainHash,
-        params.tenantId,
-        params.jitConfig
-      );
-      for (const org of matchedOrgs) {
-        if (!orgsToJoin.includes(org.org_id)) {
-          orgsToJoin.push(org.org_id);
-        }
-      }
-    } else {
-      // Join first matching org only
-      const matchedOrg = await resolveOrgByDomainHash(
-        coreSource,
-        emailDomainHash,
-        params.tenantId,
-        params.jitConfig
-      );
-      if (matchedOrg && !orgsToJoin.includes(matchedOrg.org_id)) {
-        orgsToJoin.push(matchedOrg.org_id);
-      }
-    }
-  }
-
-  // Check if user needs org but no org found
-  if (orgsToJoin.length === 0 && !params.jitConfig.allow_user_without_org) {
-    result.denied = true;
-    result.deny_code = 'access_denied';
-    result.deny_description =
-      'No organization found for this user and standalone users are not allowed.';
-
-    // Clean up
-    try {
-      await runtimeUsers.deleteUser(id);
-      await ensureDatabaseAdapter(
-        customClaimSources.nonPiiDb,
-        'identity-stitching-org-cleanup'
-      ).execute('DELETE FROM user_custom_fields WHERE tenant_id = ? AND user_id = ?', [
-        params.tenantId,
-        id,
-      ]);
-    } catch (cleanupError) {
-      // PII Protection: Don't log full error (may contain DB details)
-      const log = createLogger().module('IDENTITY-STITCHING');
-      log.error(
-        'Failed to cleanup user after no-org denial',
-        {
-          action: 'cleanup_user',
-          errorName: cleanupError instanceof Error ? cleanupError.name : 'Unknown error',
-        },
-        cleanupError as Error
-      );
-    }
-
-    return result;
-  }
-
-  // Actually join the organizations
-  for (const orgId of orgsToJoin) {
-    const joinResult = await joinOrganization(
-      singleDatabaseRBAC(coreSource),
-      id,
-      orgId,
-      params.tenantId,
-      'member' // Default membership type
-    );
-    if (joinResult.success) {
-      result.orgs_joined.push(orgId);
-    }
-  }
-
-  // Step 6: Assign roles from rule evaluation
-  for (const roleAssignment of ruleResult.roles_to_assign) {
-    let scopeTarget = roleAssignment.scope_target;
-
-    // Resolve 'auto' scope target to first joined org
-    if (scopeTarget === 'auto' && result.orgs_joined.length > 0) {
-      scopeTarget = `org:${result.orgs_joined[0]}`;
-    }
-
-    // Skip if scope is 'auto' but no org was joined
-    if (scopeTarget === 'auto') {
-      continue;
-    }
-
-    const assignResult = await assignScopedRoleToUser(
-      singleDatabaseRBAC(coreSource),
-      id,
-      roleAssignment.role_id,
-      roleAssignment.scope_type,
-      scopeTarget,
-      params.tenantId
-    );
-
-    if (assignResult.success) {
-      result.roles_assigned.push({
-        role_id: roleAssignment.role_id,
-        scope_type: roleAssignment.scope_type,
-        scope_target: scopeTarget,
-      });
-    }
-  }
-
-  // Step 7: Assign default role if no roles were assigned
-  if (result.roles_assigned.length === 0 && params.jitConfig.default_role_id) {
-    const defaultScopeTarget = result.orgs_joined.length > 0 ? `org:${result.orgs_joined[0]}` : '';
-    const defaultScopeType = result.orgs_joined.length > 0 ? 'org' : 'global';
-
-    const assignResult = await assignScopedRoleToUser(
-      singleDatabaseRBAC(coreSource),
-      id,
-      params.jitConfig.default_role_id,
-      defaultScopeType,
-      defaultScopeTarget,
-      params.tenantId
-    );
-
-    if (assignResult.success) {
-      result.roles_assigned.push({
-        role_id: params.jitConfig.default_role_id,
-        scope_type: defaultScopeType,
-        scope_target: defaultScopeTarget,
-      });
-    }
-  }
-
-  await syncUserLifecycleState({
-    db: customClaimSources.nonPiiDb,
-    dbPii: customClaimSources.piiDb,
-    schemaDb: customClaimSources.schemaDb,
-    stateDb: coreAdapter,
-    tenantId: params.tenantId,
-    userId: id,
-    accountAuthenticationEnv: env,
-  });
-
-  return result;
-}
-
-/**
 /**
  * Map deny_code to ExternalIdPErrorCode
  */

@@ -1,3 +1,4 @@
+import type { Env } from '@authrim/ar-lib-core';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 const mocks = vi.hoisted(() => ({
   adapter: { query: vi.fn(), queryOne: vi.fn(), execute: vi.fn() },
@@ -295,6 +296,29 @@ describe('upstream provider store', () => {
       { tenantId: 'tenant-a' }
     );
   });
+  it('uses the loaded version and refuses stale or concurrent updates without losing provider secrets', async () => {
+    const fixture = await vi.importActual<{ createMockEnv: () => Promise<Env> }>(
+      '@authrim/ar-lib-core/test/fixtures'
+    );
+    const env = await fixture.createMockEnv();
+    mocks.adapter.queryOne.mockResolvedValueOnce(dbRow({ updated_at: 40 }));
+    expect(await updateProvider(env, 'tenant-a', 'provider-1', { priority: 7 }, 39)).toBeNull();
+    expect(mocks.adapter.execute).not.toHaveBeenCalled();
+    mocks.adapter.queryOne.mockResolvedValueOnce(dbRow({ updated_at: 40 }));
+    mocks.adapter.execute.mockResolvedValueOnce({ success: true, rowsAffected: 0 });
+    expect(await updateProvider(env, 'tenant-a', 'provider-1', { priority: 7 }, 40)).toBeNull();
+    expect(mocks.adapter.execute).toHaveBeenLastCalledWith(
+      expect.stringContaining('AND updated_at = ?'),
+      expect.arrayContaining(['provider-1', 'tenant-a', 40])
+    );
+    mocks.adapter.queryOne.mockResolvedValueOnce(dbRow({ updated_at: 40 }));
+    const updated = await updateProvider(env, 'tenant-a', 'provider-1', { priority: 7 }, 40);
+    expect(updated).toMatchObject({
+      priority: 7,
+      clientSecretEncrypted: 'encrypted',
+      attributeMapping: { email: 'email' },
+    });
+  });
   it.each([0, 1])('deletes provider rowsAffected=%s', async (rowsAffected) => {
     mocks.adapter.execute.mockResolvedValueOnce({ success: true, rowsAffected });
     await expect(deleteProvider({} as never, 'tenant-a', 'provider-1')).resolves.toBe(
@@ -332,5 +356,52 @@ describe('upstream provider store', () => {
   it('propagates corrupt stored JSON instead of silently changing provider semantics', async () => {
     mocks.adapter.queryOne.mockResolvedValueOnce(dbRow({ attribute_mapping: '{' }));
     await expect(getProvider({} as never, 'tenant-a', 'provider-1')).rejects.toThrow();
+  });
+});
+
+describe('upstream provider trust_email (kept with the quirks)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mocks.adapter.queryOne.mockReset();
+    mocks.adapter.execute.mockReset();
+    mocks.adapter.execute.mockResolvedValue({ success: true, rowsAffected: 1 });
+    mocks.resolve.mockResolvedValue(mocks.adapter);
+  });
+  // Create binds the id and tenant before the slug, update does not.
+  const storedQuirks = (index = 22) => {
+    const params = mocks.adapter.execute.mock.calls[0][1] as unknown[];
+    return JSON.parse(params[index] as string) as Record<string, unknown>;
+  };
+  it('reads it from the quirks and keeps it out of them', async () => {
+    mocks.adapter.queryOne.mockResolvedValueOnce(
+      dbRow({ provider_quirks: '{"requiresPrompt":true,"trustEmail":true}' })
+    );
+    const read = await getProvider({} as never, 'tenant-a', 'provider-1');
+    expect(read?.trustEmail).toBe(true);
+    expect(read?.providerQuirks).toEqual({ requiresPrompt: true });
+  });
+  it('defaults to off for a provider stored without it', async () => {
+    mocks.adapter.queryOne.mockResolvedValueOnce(dbRow());
+    expect((await getProvider({} as never, 'tenant-a', 'provider-1'))?.trustEmail).toBe(false);
+  });
+  it('stores it only when on, whatever the quirks a caller sent say', async () => {
+    await createProvider(
+      {} as never,
+      provider({ trustEmail: false, providerQuirks: { trustEmail: true } })
+    );
+    expect(storedQuirks()).toEqual({});
+    mocks.adapter.execute.mockClear();
+    await createProvider({} as never, provider({ trustEmail: true }));
+    expect(storedQuirks()).toEqual({ requiresPrompt: true, trustEmail: true });
+  });
+  it('keeps it when an update replaces the quirks, and changes it on request', async () => {
+    mocks.adapter.queryOne.mockResolvedValue(
+      dbRow({ provider_quirks: '{"requiresPrompt":true,"trustEmail":true}' })
+    );
+    await updateProvider({} as never, 'tenant-a', 'provider-1', { providerQuirks: { a: 1 } });
+    expect(storedQuirks(20)).toEqual({ a: 1, trustEmail: true });
+    mocks.adapter.execute.mockClear();
+    await updateProvider({} as never, 'tenant-a', 'provider-1', { trustEmail: false });
+    expect(storedQuirks(20)).toEqual({ requiresPrompt: true });
   });
 });

@@ -71,6 +71,31 @@ export const PHASE8_SQLITE_FOREIGN_KEY_RULES = [
     to: 'admin.admin_machine_principals',
   },
   {
+    from: 'admin.admin_group_members',
+    columns: ['admin_group_id'],
+    to: 'admin.admin_groups',
+  },
+  {
+    from: 'admin.admin_group_members',
+    columns: ['admin_user_id'],
+    to: 'admin.admin_users',
+  },
+  {
+    from: 'admin.admin_group_role_grants',
+    columns: ['admin_group_id'],
+    to: 'admin.admin_groups',
+  },
+  {
+    from: 'admin.admin_group_role_grants',
+    columns: ['admin_role_id'],
+    to: 'admin.admin_roles',
+  },
+  {
+    from: 'admin.admin_invitation_groups',
+    columns: ['invitation_id'],
+    to: 'admin.admin_invitations',
+  },
+  {
     from: 'admin.admin_role_assignments',
     columns: ['admin_role_id'],
     to: 'admin.admin_roles',
@@ -141,11 +166,6 @@ export const PHASE8_SQLITE_FOREIGN_KEY_RULES = [
     to: 'core.identity_accounts',
   },
   {
-    from: 'core.consent_history',
-    columns: ['user_id'],
-    to: 'core.users_core',
-  },
-  {
     from: 'core.contact_points',
     columns: ['account_id'],
     to: 'core.identity_accounts',
@@ -174,11 +194,6 @@ export const PHASE8_SQLITE_FOREIGN_KEY_RULES = [
     from: 'core.external_lifecycle_signal_decisions',
     columns: ['signal_event_id'],
     to: 'core.external_lifecycle_signal_events',
-  },
-  {
-    from: 'core.group_memberships',
-    columns: ['group_id'],
-    to: 'core.groups',
   },
   {
     from: 'core.idempotency_keys',
@@ -289,16 +304,6 @@ export const PHASE8_SQLITE_FOREIGN_KEY_RULES = [
     from: 'core.tenant_invitations',
     columns: ['tenant_id'],
     to: 'core.tenants',
-  },
-  {
-    from: 'core.user_roles',
-    columns: ['role_id'],
-    to: 'core.roles',
-  },
-  {
-    from: 'core.user_roles',
-    columns: ['user_id'],
-    to: 'core.users_core',
   },
   {
     from: 'core.user_verified_attributes',

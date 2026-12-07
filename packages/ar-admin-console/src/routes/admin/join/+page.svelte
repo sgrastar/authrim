@@ -1,17 +1,21 @@
 <script lang="ts">
 	import { startAuthentication, startRegistration } from '@simplewebauthn/browser';
+	import { onMount } from 'svelte';
 	import {
 		adminInvitationEnrollmentAPI,
-		enrollmentErrorKey
-	} from '$lib/api/admin-invitation-enrollment';
-	import { t, type MessageKey } from '$lib/i18n/i18n.svelte';
-	import DisplayMenu from '$lib/shell/DisplayMenu.svelte';
-	import LanguageSwitch from '$lib/shell/LanguageSwitch.svelte';
-	import Button from '$lib/ui/primitives/Button.svelte';
-	import TextField from '$lib/ui/primitives/TextField.svelte';
-	import Callout from '$lib/ui/patterns/Callout.svelte';
-	import Form from '$lib/ui/patterns/Form.svelte';
-	import AuthLayout from '$lib/ui/templates/AuthLayout.svelte';
+		enrollmentErrorKey,
+		joinLinkFillsTheForm,
+		readJoinFragment
+	} from '#lib/api/admin-invitation-enrollment.js';
+	import { rememberPasskeyUserOfRegistration } from '#lib/auth/deleted-tenant.js';
+	import { t, type MessageKey } from '#lib/i18n/i18n.svelte.js';
+	import DisplayMenu from '#lib/shell/DisplayMenu.svelte';
+	import LanguageSwitch from '#lib/shell/LanguageSwitch.svelte';
+	import Button from '#lib/ui/primitives/Button.svelte';
+	import TextField from '#lib/ui/primitives/TextField.svelte';
+	import Callout from '#lib/ui/patterns/Callout.svelte';
+	import Form from '#lib/ui/patterns/Form.svelte';
+	import AuthLayout from '#lib/ui/templates/AuthLayout.svelte';
 
 	type Invitation = {
 		email: string;
@@ -22,12 +26,29 @@
 
 	let email = $state('');
 	let code = $state('');
+	// Set when the link filled both fields: they are then read-only.
+	let filledFromLink = $state(false);
 	let enrollmentToken = $state('');
 	let invitation = $state<Invitation | null>(null);
 	let checking = $state(false);
 	let enrolling = $state(false);
 	let completed = $state(false);
 	let errorKey = $state<MessageKey | null>(null);
+
+	// A provisioning service may link here with `#code=...&email=...`: prefill the form (never
+	// submit it), and take the fragment out of the address bar and the history right away.
+	onMount(() => {
+		const fromLink = readJoinFragment(window.location.hash);
+		if (!fromLink) return;
+		if (fromLink.email) email = fromLink.email;
+		if (fromLink.code) code = fromLink.code;
+		filledFromLink = joinLinkFillsTheForm(fromLink);
+		window.history.replaceState(
+			window.history.state,
+			'',
+			window.location.pathname + window.location.search
+		);
+	});
 
 	async function redeem(event: SubmitEvent) {
 		event.preventDefault();
@@ -68,6 +89,7 @@
 				authentication.challenge_id,
 				credential
 			);
+			rememberPasskeyUserOfRegistration(registration.options);
 			completed = true;
 			enrollmentToken = '';
 		} catch (cause) {
@@ -105,6 +127,8 @@
 				type="email"
 				autocomplete="email"
 				required
+				readonly={filledFromLink}
+				hint={filledFromLink ? t('join.fromLink') : undefined}
 				bind:value={email}
 			/>
 			<TextField
@@ -112,6 +136,7 @@
 				autocomplete="one-time-code"
 				spellcheck="false"
 				required
+				readonly={filledFromLink}
 				bind:value={code}
 			/>
 			<Button variant="primary" type="submit" block loading={checking}>

@@ -1,4 +1,8 @@
-import { ensureDatabaseAdapter, type Env } from '@authrim/ar-lib-core';
+import {
+  ensureDatabaseAdapter,
+  isTenantBackupMutationDeferred,
+  type Env,
+} from '@authrim/ar-lib-core';
 import {
   assertLogIcebergActivated,
   resolveLogIcebergConfig,
@@ -6,6 +10,7 @@ import {
 import { runLogIcebergDelivery } from '@authrim/ar-lib-core/services/log-iceberg-delivery';
 import { runLogIcebergExport } from '@authrim/ar-lib-core/services/log-iceberg-export';
 import { runLogIcebergRetryCleanup } from '@authrim/ar-lib-core/services/log-iceberg-retry-cleanup';
+import { runLogIcebergIntentReclaim } from '@authrim/ar-lib-core/services/log-iceberg-intent-reclaim';
 import {
   runLogIcebergRetention,
   runLogIcebergSnapshotMaintenance,
@@ -50,8 +55,10 @@ export async function runLogIcebergScheduledMaintenance(
         result.failed > 0
       )
         failed = true;
-    } catch {
-      failed = true;
+    } catch (error) {
+      // A tenant backup export asked background work to wait: this scope skips the run, which
+      // is not a failure of the maintenance.
+      if (!isTenantBackupMutationDeferred(error)) failed = true;
     }
   };
   // Prepared publications must be reconciled even when this is not an export tick.
@@ -65,6 +72,8 @@ export async function runLogIcebergScheduledMaintenance(
   if (config.mode === 'pipeline') {
     await attempt(() => runLogIcebergDelivery(env));
     await attempt(() => runLogIcebergRetryCleanup(env));
+    // Intents a dead writer left `preparing` with no publication: resumed or abandoned.
+    await attempt(() => runLogIcebergIntentReclaim(env));
   } else {
     if (config.exportIntervalMinutes === null) throw new Error('log_iceberg_schedule_invalid');
     if (Math.floor(event.scheduledTime / 60000) % config.exportIntervalMinutes === 0)

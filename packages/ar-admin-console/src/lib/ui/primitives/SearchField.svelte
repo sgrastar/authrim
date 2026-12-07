@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { onDestroy } from 'svelte';
-	import { t } from '$lib/i18n/i18n.svelte';
+	import { t } from '#lib/i18n/i18n.svelte.js';
 	import { useBusy } from '../busy/busy';
 	import Icon from '../icons/Icon.svelte';
 
@@ -21,6 +21,8 @@
 		showLabel?: boolean;
 		/** Milliseconds after the last keystroke before `onsearch`. */
 		delay?: number;
+		/** The query is always Latin (an identifier, a code): typed left to right, also in RTL pages. */
+		latinOnly?: boolean;
 		onsearch?: (query: string) => void;
 	}
 
@@ -31,6 +33,7 @@
 		size = 'md',
 		showLabel = false,
 		delay = 250,
+		latinOnly = false,
 		onsearch
 	}: Props = $props();
 
@@ -64,11 +67,13 @@
 			type="search"
 			bind:value
 			{placeholder}
+			dir={latinOnly ? 'ltr' : undefined}
 			autocomplete="off"
 			spellcheck="false"
 			readonly={busy()}
 			oninput={() => search()}
 			onkeydown={(event) => {
+				if (event.isComposing) return;
 				if (event.key === 'Enter') {
 					event.preventDefault();
 					search(true);

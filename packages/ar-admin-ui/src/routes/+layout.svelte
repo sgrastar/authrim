@@ -1,13 +1,13 @@
 <script lang="ts">
 	import 'virtual:uno.css';
 	import '../app.css';
-	import favicon from '$lib/assets/favicon.svg';
+	import favicon from '#lib/assets/favicon.svg';
 	import { setLocale } from '$i18n/i18n-svelte';
 	import { resolveLocale } from '$i18n/locales';
 	import type { LayoutData } from './$types';
 	import type { Snippet } from 'svelte';
 
-	let { children, data } = $props<{ children: Snippet; data: LayoutData }>();
+	let { children, data }: { children: Snippet; data: LayoutData } = $props();
 
 	function setInitialLocale() {
 		setLocale(resolveLocale(data.preferredLanguage));

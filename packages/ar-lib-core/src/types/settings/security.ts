@@ -22,6 +22,14 @@ export interface SecuritySettings {
   'security.dpop_nonce_enabled': boolean;
   'security.dpop_nonce_resource_overrides': Record<string, boolean>;
 
+  // Admin step-up
+  'security.admin_step_up_enforced': boolean;
+  'security.admin_step_up_overrides': Record<string, 'L1' | 'L2'>;
+  'security.admin_second_factor_allowed_kinds': Array<'hardware' | 'totp'>;
+  'security.admin_keyring_dc_api': boolean;
+  'security.admin_sign_in_methods': Array<'passkey' | 'vc'>;
+  'security.admin_last_resort_reenroll_window_seconds': number;
+
   // OAuth Security Requirements
   'security.pkce_required': boolean;
   'security.par_required': boolean;
@@ -112,6 +120,89 @@ export const SECURITY_SETTINGS_META: Record<keyof SecuritySettings, SettingMeta>
     label: 'DPoP Nonce by Resource',
     description:
       'Whether the token endpoint asks for a DPoP nonce, by resource URI (true or false); these go before DPoP Nonce Required',
+    visibility: 'admin',
+  },
+
+  // Admin step-up
+  'security.admin_step_up_enforced': {
+    key: 'security.admin_step_up_enforced',
+    // One switch for the whole deployment: a tenant cannot opt out of the protection.
+    scopes: ['platform'],
+    type: 'boolean',
+    default: true,
+    envKey: 'ADMIN_STEP_UP_ENFORCED',
+    envBoolean: 'unless-exactly-false',
+    label: 'Enforce Admin Step-up',
+    description:
+      'Whether sensitive admin operations require a recent passkey (L1) or a passkey and second factor (L2). Turn off only for a migration; turning it off itself requires L2, and the second-factor operations stay protected',
+    visibility: 'admin',
+  },
+  'security.admin_keyring_dc_api': {
+    key: 'security.admin_keyring_dc_api',
+    // The browsers and the wallet must support it: one switch for the whole deployment.
+    scopes: ['platform'],
+    type: 'boolean',
+    default: false,
+    envKey: 'ADMIN_KEYRING_DC_API',
+    envBoolean: 'exactly-true',
+    label: 'Keyring through the Digital Credentials API',
+    description:
+      'Let admins present their Keyring credential through the browser (Digital Credentials API, OpenID4VP) instead of a QR code, where the browser supports it. The browser binds the answer to the console origin. Off until the wallet supports it',
+    visibility: 'admin',
+  },
+  'security.admin_sign_in_methods': {
+    key: 'security.admin_sign_in_methods',
+    // One list for the whole deployment: the console's sign-in page is the same on every host.
+    scopes: ['platform'],
+    type: 'json',
+    default: ['passkey'],
+    envKey: 'ADMIN_SIGN_IN_METHODS',
+    label: 'Admin Sign-in Methods',
+    description:
+      'Which ways an administrator can sign in to the console: passkey is always there; vc adds signing in by presenting the admin credential from a wallet (the console shows the wallet button and the sign-in endpoints accept it). A value that is not a valid list reads as passkey only',
+    visibility: 'admin',
+  },
+  'security.admin_last_resort_reenroll_window_seconds': {
+    key: 'security.admin_last_resort_reenroll_window_seconds',
+    // Set by whoever runs the platform: the last-resort recovery acts across tenants.
+    scopes: ['platform'],
+    type: 'number',
+    default: 86400,
+    envKey: 'ADMIN_LAST_RESORT_REENROLL_WINDOW_SECONDS',
+    // A malformed or out-of-range value falls back to the default rather than to a long window.
+    envNumber: 'strict-in-range',
+    label: 'Last-resort Re-enrolment Window',
+    description:
+      'After the last-resort recovery (setup tool, Cloudflare authority) revoked an admin’s second factors, how long they may register a first one again with a fresh passkey alone',
+    unit: 'seconds',
+    min: 900,
+    max: 259200,
+    integer: true,
+    visibility: 'admin',
+  },
+  'security.admin_step_up_overrides': {
+    key: 'security.admin_step_up_overrides',
+    // Per tenant: a platform value would be replaced, not added to, by a tenant's own map.
+    scopes: ['tenant'],
+    type: 'json',
+    default: {},
+    label: 'Admin Step-up Levels',
+    description:
+      'Raise the re-authentication an admin operation needs, by operation (L1: a recent passkey; L2: a recent passkey and second factor). An operation cannot be set below its built-in level',
+    visibility: 'admin',
+  },
+  'security.admin_second_factor_allowed_kinds': {
+    key: 'security.admin_second_factor_allowed_kinds',
+    // A tenant sets its own list. The platform's (or the deployment's, from the environment
+    // variable) is the default for every tenant that sets none, so authenticator apps can be
+    // allowed everywhere at once. A tenant's own list replaces it, it is not added to it.
+    scopes: ['platform', 'tenant'],
+    type: 'json',
+    default: ['hardware'],
+    envKey: 'ADMIN_SECOND_FACTOR_ALLOWED_KINDS',
+    label: 'Admin Second Factor Kinds',
+    description:
+      'Which kinds of second factor satisfy L2 for admins: hardware (a security key or Keyring) is always allowed; totp adds authenticator apps, which are weaker because a person can be tricked into typing the code. Set at the platform it applies to every tenant that sets none of its own',
     visibility: 'admin',
   },
 
@@ -327,6 +418,12 @@ export const SECURITY_DEFAULTS: SecuritySettings = {
   'security.dpop_bound_access_tokens': false,
   'security.dpop_nonce_enabled': true,
   'security.dpop_nonce_resource_overrides': {},
+  'security.admin_step_up_enforced': true,
+  'security.admin_step_up_overrides': {},
+  'security.admin_second_factor_allowed_kinds': ['hardware'],
+  'security.admin_keyring_dc_api': false,
+  'security.admin_sign_in_methods': ['passkey'],
+  'security.admin_last_resort_reenroll_window_seconds': 86400,
   // New settings
   'security.pkce_required': false,
   'security.par_required': false,

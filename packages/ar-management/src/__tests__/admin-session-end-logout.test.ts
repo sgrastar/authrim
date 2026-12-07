@@ -41,6 +41,11 @@ const mocks = vi.hoisted(() => ({
   sessionStore: { getSessionRpc: vi.fn(), invalidateSessionRpc: vi.fn() },
 }));
 
+vi.mock('../admin-step-up-gate', () => ({
+  requireAdminStepUp: vi.fn(async () => null),
+  refuseAdminFreshAuth: vi.fn(),
+}));
+
 vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@authrim/ar-lib-core')>();
   return {
@@ -100,6 +105,9 @@ import {
   adminUserRevokeAllSessionsHandler,
 } from '../admin-user-sessions';
 import { processGenericAdminJobNow } from '../admin-job-executor';
+
+// Admin operations are recorded through the forwarding shim (see the helper).
+vi.mock('../admin-operation-audit', () => import('./helpers/legacy-admin-audit-shim'));
 
 // ---------------------------------------------------------------------------
 // Harness
@@ -342,7 +350,7 @@ function captureDownstream(statusFor: (url: string) => number = () => 200) {
     const body = new URLSearchParams(typeof init?.body === 'string' ? init.body : '');
     sent.push({ url, token: body.get('logout_token') ?? '' });
     return new Response(null, { status: statusFor(url) });
-  }) as typeof fetch;
+  });
   return sent;
 }
 
@@ -396,7 +404,7 @@ describe('admin actions that end sessions notify downstream relying parties', ()
     if (!op) {
       const { privateKey, publicKey } = await jose.generateKeyPair('RS256', { extractable: true });
       op = {
-        privateKey: privateKey as CryptoKey,
+        privateKey: privateKey,
         publicJwk: { ...(await jose.exportJWK(publicKey)), kid: 'op-key', alg: 'RS256' },
       };
       opPrivatePem = await jose.exportPKCS8(op.privateKey);
@@ -645,7 +653,7 @@ describe('admin actions that end sessions notify downstream relying parties', ()
     globalThis.fetch = vi.fn(async () => {
       await gate;
       return new Response(null, { status: 200 });
-    }) as typeof fetch;
+    });
     queueAccount('active');
 
     const { c, pending } = context(env);

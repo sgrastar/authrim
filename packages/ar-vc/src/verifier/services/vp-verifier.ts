@@ -10,7 +10,8 @@ import {
   verifySDJWTVC,
   HaipPolicyEvaluator,
   getHaipPolicy,
-  checkCredentialStatus,
+  getCredentialStatusValue,
+  TSL_STATUS_SUSPENDED,
   resolveAuthCorePersistenceAdapterFromEnv,
   TrustedIssuerRepository,
   decodeBase64Url,
@@ -19,9 +20,20 @@ import {
 
 const log = createLogger().module('VC-VP-VERIFIER');
 import type { StatusListKeyResolver } from '@authrim/ar-lib-core';
+import { importJWK } from 'jose';
 import type { Env, VPVerificationResult } from '../../types';
 import { checkIssuerTrust, getIssuerPublicKey } from './issuer-trust';
 import { createVCConfigManager } from '../../utils/vc-config';
+
+/** The `kid` of a compact JWS header, or undefined when absent or unreadable. */
+function headerKid(jwt: string): string | undefined {
+  try {
+    const header = JSON.parse(decodeBase64Url(jwt.split('.')[0] ?? '')) as { kid?: unknown };
+    return typeof header.kid === 'string' && header.kid ? header.kid : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 export interface VPVerifyOptions {
   /** Nonce from the authorization request */
@@ -64,6 +76,8 @@ export async function verifyVPToken(
     const { payload, kbJwt } = parsed;
     const issuerDid = payload.iss;
     const vct = payload.vct;
+    // After a rotation the issuer publishes several keys: the header's kid names the signing one.
+    const issuerKid = headerKid(parsed.issuerJwt);
 
     // 2. Get HAIP policy from config (KV > env > default)
     const configManager = createVCConfigManager(env);
@@ -89,7 +103,7 @@ export async function verifyVPToken(
     // 4. Get issuer public key
     let issuerPublicKey: CryptoKey | null = null;
     try {
-      issuerPublicKey = await getIssuerPublicKey(env, issuerDid, trustResult.jwksUri);
+      issuerPublicKey = await getIssuerPublicKey(env, issuerDid, trustResult.jwksUri, issuerKid);
     } catch (e) {
       errors.push(`Failed to get issuer public key: ${e instanceof Error ? e.message : 'Unknown'}`);
     }
@@ -101,7 +115,10 @@ export async function verifyVPToken(
 
     if (issuerPublicKey) {
       try {
-        const verifyResult = await verifySDJWTVC(vpToken, issuerPublicKey, null, {
+        // The holder key the issuer bound the credential to (`cnf.jwk`): only with it is the
+        // key binding JWT checked, and only then is the presenter shown to hold the credential.
+        const holderKey = await importHolderKey(payload.cnf);
+        const verifyResult = await verifySDJWTVC(vpToken, issuerPublicKey, holderKey, {
           issuer: issuerDid,
           vct,
           nonce: options.nonce,
@@ -116,53 +133,61 @@ export async function verifyVPToken(
       }
     }
 
-    // 6. Check credential status (supports both W3C credentialStatus and IETF status formats)
+    // 6. Check credential status. The credential's signed claim decides the list format
+    // (`status.status_list` -> Token Status List, W3C `credentialStatus` -> Bitstring Status List);
+    // there is no fallback between them.
     // SECURITY: Status List JWT signature is verified to prevent MITM attacks
     let statusValid = true;
     const statusInfo = extractStatusInfo(payload);
     const statusCheckedAt = Date.now();
 
     if (statusInfo) {
-      try {
-        // Create a key resolver that uses the issuer's JWKS or trusted issuer config
-        // SECURITY: Status List issuer MUST match credential issuer to prevent cache poisoning
-        const statusKeyResolver: StatusListKeyResolver = async (statusIssuer, _kid) => {
-          // CRITICAL: Reject status lists from different issuers
-          // This prevents attackers from hosting their own status list that always returns "valid"
-          if (statusIssuer !== issuerDid) {
-            // SECURITY: Do not expose DID values in error message
-            throw new Error(
-              'Status List issuer mismatch: credential and status list have different issuers'
+      // A credential that carries a status claim is rejected on any failure to obtain or validate
+      // its status, whatever `requireStatusCheck` says: that policy only decides whether a
+      // credential WITHOUT a status claim is acceptable.
+      statusValid = false;
+      if ('error' in statusInfo) {
+        errors.push(`Status check failed: ${statusInfo.error}`);
+      } else {
+        try {
+          // Create a key resolver that uses the issuer's JWKS or trusted issuer config
+          // SECURITY: Status List issuer MUST match credential issuer to prevent cache poisoning
+          const statusKeyResolver: StatusListKeyResolver = async (statusIssuer, kid) => {
+            // CRITICAL: Reject status lists from different issuers
+            // This prevents attackers from hosting their own status list that always returns "valid"
+            if (statusIssuer !== issuerDid) {
+              // SECURITY: Do not expose DID values in error message
+              throw new Error(
+                'Status List issuer mismatch: credential and status list have different issuers'
+              );
+            }
+            // The credential's key when the list names no other one (an older credential and a list
+            // signed after a rotation have different keys)
+            if (issuerPublicKey && (kid === undefined || kid === issuerKid)) {
+              return issuerPublicKey;
+            }
+            // Otherwise the issuer's key the list names (same issuer, so this is safe)
+            return getIssuerPublicKey(env, statusIssuer, trustResult.jwksUri, kid);
+          };
+
+          const statusValue = await getCredentialStatusValue(statusInfo.uri, statusInfo.index, {
+            cacheTtlMs: 5 * 60 * 1000, // 5 minute cache (never beyond the token's ttl / exp)
+            verifySignature: true, // SECURITY: Always verify Status List JWT signature
+            keyResolver: statusKeyResolver,
+            format: statusInfo.format,
+            expectedIssuer: issuerDid,
+          });
+          // Only status 0 is valid; 1 (invalid), 2 (suspended) and any other value are refused.
+          statusValid = statusValue === 0;
+          if (!statusValid) {
+            errors.push(
+              statusValue === TSL_STATUS_SUSPENDED || statusInfo.purpose === 'suspension'
+                ? 'Credential has been suspended'
+                : 'Credential has been revoked'
             );
           }
-          // Use the credential issuer's public key
-          if (issuerPublicKey) {
-            return issuerPublicKey;
-          }
-          // Fallback: fetch from JWKS (same issuer, so this is safe)
-          return getIssuerPublicKey(env, statusIssuer, trustResult.jwksUri);
-        };
-
-        statusValid = await checkCredentialStatus(statusInfo.uri, statusInfo.index, {
-          cacheTtlMs: 5 * 60 * 1000, // 5 minute cache
-          verifySignature: true, // SECURITY: Always verify Status List JWT signature
-          keyResolver: statusKeyResolver,
-        });
-        if (!statusValid) {
-          errors.push(
-            `Credential has been ${statusInfo.purpose === 'suspension' ? 'suspended' : 'revoked'}`
-          );
-        }
-      } catch (e) {
-        const errorMessage = `Status check failed: ${e instanceof Error ? e.message : 'Unknown'}`;
-        // HAIP: Status check failure is fatal when requireStatusCheck is true
-        if (policy.requireStatusCheck) {
-          errors.push(errorMessage);
-          statusValid = false;
-        } else {
-          warnings.push(errorMessage);
-          // Non-HAIP: allow continuation on network errors
-          statusValid = true;
+        } catch (e) {
+          errors.push(`Status check failed: ${e instanceof Error ? e.message : 'Unknown'}`);
         }
       }
     } else if (policy.requireStatusCheck) {
@@ -232,6 +257,38 @@ export async function verifyVPToken(
   }
 }
 
+const HOLDER_CURVE_ALGORITHMS: Record<string, string> = {
+  'P-256': 'ES256',
+  'P-384': 'ES384',
+  'P-521': 'ES512',
+};
+
+/**
+ * The public EC holder key of `cnf.jwk`, or null when the credential binds none (or binds a key
+ * that is not a public EC key on a supported curve).
+ */
+async function importHolderKey(cnf: unknown): Promise<CryptoKey | null> {
+  const jwk = (cnf as { jwk?: Record<string, unknown> } | undefined)?.jwk;
+  if (!jwk || jwk.kty !== 'EC' || 'd' in jwk) return null;
+  const alg = HOLDER_CURVE_ALGORITHMS[String(jwk.crv)];
+  if (!alg || typeof jwk.x !== 'string' || typeof jwk.y !== 'string') return null;
+  // The issuer may restrict the key (RFC 7517 section 4): only a signing key may bind.
+  if (jwk.alg !== undefined && jwk.alg !== alg) return null;
+  if (jwk.use !== undefined && jwk.use !== 'sig') return null;
+  if (
+    jwk.key_ops !== undefined &&
+    !(Array.isArray(jwk.key_ops) && (jwk.key_ops as unknown[]).includes('verify'))
+  ) {
+    return null;
+  }
+  try {
+    const key = await importJWK({ kty: 'EC', crv: jwk.crv as string, x: jwk.x, y: jwk.y }, alg);
+    return key instanceof CryptoKey ? key : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Extract the signing algorithm from a VP token (SD-JWT VC)
  */
@@ -260,6 +317,7 @@ function extractAlgorithmFromVPToken(vpToken: string): string {
  * Status info extracted from credential payload
  */
 interface StatusInfo {
+  format: 'w3c_bitstring_v1' | 'ietf_tsl_v1';
   uri: string;
   index: number;
   purpose: 'revocation' | 'suspension';
@@ -268,51 +326,57 @@ interface StatusInfo {
 /**
  * Extract status information from credential payload
  *
- * Supports multiple status claim formats:
- * 1. W3C VC Data Model 2.0 - credentialStatus (BitstringStatusListEntry)
- * 2. IETF Status List - status.status_list
+ * Two claim formats, each bound to its own list format:
+ * 1. IETF Status List (SD-JWT VC profile) - status.status_list -> Token Status List
+ * 2. W3C VC Data Model 2.0 - credentialStatus (BitstringStatusListEntry) -> Bitstring Status List
+ *
+ * A claim that is present but unusable (or both claims at once) is an error, never "no status".
  */
-function extractStatusInfo(payload: Record<string, unknown>): StatusInfo | null {
-  // Format 1: W3C VC credentialStatus (BitstringStatusListEntry)
-  // Used by our credential issuance
-  const credentialStatus = payload.credentialStatus as
-    | {
-        type?: string;
-        statusPurpose?: string;
-        statusListIndex?: number;
-        statusListCredential?: string;
-      }
-    | undefined;
+function extractStatusInfo(
+  payload: Record<string, unknown>
+): StatusInfo | { error: string } | null {
+  const hasStatus = payload.status !== undefined;
+  const hasCredentialStatus = payload.credentialStatus !== undefined;
+  if (!hasStatus && !hasCredentialStatus) return null;
+  if (hasStatus && hasCredentialStatus) return { error: 'Ambiguous status claim' };
 
+  if (hasStatus) {
+    const statusList = (payload.status as { status_list?: { uri?: unknown; idx?: unknown } } | null)
+      ?.status_list;
+    if (
+      typeof statusList?.uri === 'string' &&
+      statusList.uri.length > 0 &&
+      Number.isInteger(statusList.idx) &&
+      (statusList.idx as number) >= 0
+    ) {
+      return {
+        format: 'ietf_tsl_v1',
+        uri: statusList.uri,
+        index: statusList.idx as number,
+        purpose: 'revocation',
+      };
+    }
+    return { error: 'Malformed status claim' };
+  }
+
+  const credentialStatus = payload.credentialStatus as {
+    type?: string;
+    statusPurpose?: string;
+    statusListIndex?: number;
+    statusListCredential?: string;
+  } | null;
   if (
     credentialStatus?.type === 'BitstringStatusListEntry' &&
+    typeof credentialStatus.statusListCredential === 'string' &&
     credentialStatus.statusListCredential &&
     typeof credentialStatus.statusListIndex === 'number'
   ) {
     return {
+      format: 'w3c_bitstring_v1',
       uri: credentialStatus.statusListCredential,
       index: credentialStatus.statusListIndex,
       purpose: credentialStatus.statusPurpose === 'suspension' ? 'suspension' : 'revocation',
     };
   }
-
-  // Format 2: IETF Status List (SD-JWT VC profile)
-  const status = payload.status as
-    | {
-        status_list?: {
-          uri?: string;
-          idx?: number;
-        };
-      }
-    | undefined;
-
-  if (status?.status_list?.uri && typeof status.status_list.idx === 'number') {
-    return {
-      uri: status.status_list.uri,
-      index: status.status_list.idx,
-      purpose: 'revocation', // IETF format doesn't specify purpose in the same way
-    };
-  }
-
-  return null;
+  return { error: 'Malformed credentialStatus claim' };
 }

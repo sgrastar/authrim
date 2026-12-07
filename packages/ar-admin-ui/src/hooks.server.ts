@@ -1,3 +1,5 @@
+import type { RequestEvent } from '@sveltejs/kit';
+
 /**
  * SvelteKit Server Hooks for Safari ITP Compatibility
  *
@@ -14,11 +16,15 @@
  * To disable the proxy (e.g., when using custom domains on the same site):
  *   Set API_BACKEND_URL to an empty or invalid value in the deployment env
  */
+import {
+	PUBLIC_API_PROXY_BACKEND_URL,
+	PUBLIC_API_BASE_URL,
+	PUBLIC_AUTHRIM_ISSUER
+} from '$app/env/public';
 
-import { env as dynamicEnv } from '$env/dynamic/public';
 import { resolveLocale } from '$i18n/locales';
-import type { Handle, RequestEvent } from '@sveltejs/kit';
-import { sequence } from '@sveltejs/kit/hooks';
+import { sequence, type Handle } from '@sveltejs/kit/hooks';
+import { getPlatformEnv } from '#lib/server/platform-env.js';
 
 interface ServiceBinding {
 	fetch(request: Request): Promise<Response>;
@@ -135,7 +141,7 @@ async function handleDevAdminMockIfEnabled(
 	if (!isLoopbackHost(event.url.hostname)) return null;
 	if (!isAdminUiDevMockFlagEnabled(platformEnv)) return null;
 
-	const { handleDevAdminMock } = await import('$lib/server/dev-admin-mock');
+	const { handleDevAdminMock } = await import('#lib/server/dev-admin-mock.js');
 	return handleDevAdminMock(event, platformEnv);
 }
 
@@ -143,7 +149,7 @@ function getBackendUrlCandidates(platformEnv?: Record<string, unknown>): unknown
 	return [
 		platformEnv?.API_BACKEND_URL,
 		platformEnv?.PUBLIC_API_PROXY_BACKEND_URL,
-		dynamicEnv.PUBLIC_API_PROXY_BACKEND_URL,
+		PUBLIC_API_PROXY_BACKEND_URL,
 		import.meta.env.PUBLIC_API_PROXY_BACKEND_URL,
 		typeof process !== 'undefined' ? process.env?.API_BACKEND_URL : undefined,
 		typeof process !== 'undefined' ? process.env?.PUBLIC_API_PROXY_BACKEND_URL : undefined
@@ -217,7 +223,7 @@ function isFixedHttpsBffProxyEnabled(platformEnv?: Record<string, unknown>): boo
 function getConfiguredForwardedHost(platformEnv?: Record<string, unknown>): string | undefined {
 	const candidates = [
 		platformEnv?.PUBLIC_API_BASE_URL,
-		dynamicEnv.PUBLIC_API_BASE_URL,
+		PUBLIC_API_BASE_URL,
 		import.meta.env.PUBLIC_API_BASE_URL,
 		typeof process !== 'undefined' ? process.env?.PUBLIC_API_BASE_URL : undefined
 	];
@@ -241,7 +247,7 @@ function getConfiguredForwardedHost(platformEnv?: Record<string, unknown>): stri
 function getApiPublicUrl(platformEnv?: Record<string, unknown>): string | undefined {
 	const candidates = [
 		platformEnv?.PUBLIC_AUTHRIM_ISSUER,
-		dynamicEnv.PUBLIC_AUTHRIM_ISSUER,
+		PUBLIC_AUTHRIM_ISSUER,
 		import.meta.env.PUBLIC_AUTHRIM_ISSUER
 	];
 	for (const candidate of candidates) {
@@ -435,10 +441,16 @@ function isProxyEnabled(platformEnv?: Record<string, unknown>): boolean {
 	return isLocalAdminProxyEnabled(platformEnv) || isFixedHttpsBffProxyEnabled(platformEnv);
 }
 
+/** Wallet (HAIP) login runs before any session exists, like the passkey login. */
+function isAdminWalletLoginPath(pathname: string): boolean {
+	return pathname.startsWith('/api/admin/auth/wallet-login/');
+}
+
 function isAdminBootstrapProxyPath(pathname: string): boolean {
 	return (
 		pathname === '/api/admin/auth/passkey/options' ||
 		pathname === '/api/admin/auth/passkey/verify' ||
+		isAdminWalletLoginPath(pathname) ||
 		pathname.startsWith('/api/admin/invitations/') ||
 		pathname.startsWith('/api/admin/setup-token/')
 	);
@@ -453,8 +465,9 @@ function buildConnectSrc(platformEnv?: Record<string, unknown>): string {
 	// When proxy is disabled, add the API origin only if PUBLIC_API_BASE_URL is set to a full URL
 	const apiBaseUrl =
 		(platformEnv?.PUBLIC_API_BASE_URL as string | undefined)?.trim() ||
-		dynamicEnv.PUBLIC_API_BASE_URL?.trim() ||
+		PUBLIC_API_BASE_URL?.trim() ||
 		import.meta.env.PUBLIC_API_BASE_URL?.trim();
+
 	if (apiBaseUrl) {
 		try {
 			return `connect-src 'self' ${new URL(apiBaseUrl).origin} ${telemetrySources}`;
@@ -463,10 +476,6 @@ function buildConnectSrc(platformEnv?: Record<string, unknown>): string {
 		}
 	}
 	return `connect-src 'self' ${telemetrySources}`;
-}
-
-function getPlatformEnv(event: RequestEvent): Record<string, unknown> | undefined {
-	return (event.platform as { env?: Record<string, unknown> } | undefined)?.env;
 }
 
 function isAllowedProxyPath(pathname: string): boolean {
@@ -511,17 +520,22 @@ function passesCsrfCheck(event: RequestEvent): boolean {
 	}
 }
 
-function getForwardedAdminCookie(cookieHeader: string | null): string | null {
+function getForwardedAdminCookie(cookieHeader: string | null, pathname = ''): string | null {
 	if (!cookieHeader) {
 		return null;
 	}
 
-	const adminSessionCookie = cookieHeader
+	// The wallet login binds its request to the browser with a short-lived cookie; only the wallet
+	// login routes need it, so it is forwarded to them alone.
+	const forwardedNames = isAdminWalletLoginPath(pathname)
+		? ['authrim_admin_session=', 'authrim_admin_wallet_login=']
+		: ['authrim_admin_session='];
+	const forwarded = cookieHeader
 		.split(';')
 		.map((part) => part.trim())
-		.find((part) => part.startsWith('authrim_admin_session='));
+		.filter((part) => forwardedNames.some((name) => part.startsWith(name)));
 
-	return adminSessionCookie || null;
+	return forwarded.length > 0 ? forwarded.join('; ') : null;
 }
 
 function createProxyRequestId(): string {
@@ -605,7 +619,10 @@ export function buildProxyHeaders(
 
 	headers.set('X-Request-Id', requestId);
 
-	const adminCookie = getForwardedAdminCookie(event.request.headers.get('cookie'));
+	const adminCookie = getForwardedAdminCookie(
+		event.request.headers.get('cookie'),
+		event.url.pathname
+	);
 	if (adminCookie) {
 		headers.set('Cookie', adminCookie);
 	}

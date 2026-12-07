@@ -102,7 +102,7 @@ function decode(row: StoredRow): CanonicalSettingsDocument {
     return invalid();
   }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) invalid();
-  const data = sanitizeObject(parsed as Record<string, unknown>);
+  const data = sanitizeObject(parsed);
   if (generateVersion(data) !== row.version) invalid();
   return { data, version: row.version };
 }
@@ -125,6 +125,33 @@ function toProjection(row: StoredRow): PendingSettingsProjection {
     documentJson: row.document_json,
     storageKey: key.storageKey,
   };
+}
+
+/**
+ * The batch was refused by a constraint of the table on its only try (SQLite / D1 message,
+ * PostgreSQL SQLSTATE class 23): the database rolled it back, nothing of it was saved. A refusal
+ * on a later try of a retried batch proves nothing: an earlier try may have committed before its
+ * answer was lost.
+ */
+function refusedOnItsOnlyTry(error: unknown): boolean {
+  const chain: unknown[] = [];
+  for (let current: unknown = error; current && chain.length < 5; ) {
+    chain.push(current);
+    current = current instanceof Error ? current.cause : undefined;
+  }
+  const field = (value: unknown, key: string): unknown =>
+    value && typeof value === 'object' && key in value
+      ? (value as Record<string, unknown>)[key]
+      : undefined;
+  if (chain.some((item) => Number(field(item, 'attempts')) > 1)) return false;
+  return chain.some((item) => {
+    const code = field(item, 'code');
+    if (typeof code === 'string' && /^23\d{3}$/.test(code)) return true;
+    const message = item instanceof Error ? item.message : '';
+    return /constraint failed|SQLITE_CONSTRAINT|violates not-null constraint|null value in column/i.test(
+      message
+    );
+  });
 }
 
 export class DatabaseSettingsCanonicalStore implements SettingsCanonicalStore {
@@ -383,6 +410,76 @@ export class DatabaseSettingsCanonicalStore implements SettingsCanonicalStore {
       [saved.json, saved.version, this.timestamp(), ...key.params, expectedVersion]
     );
     return result.success && result.rowsAffected === 1;
+  }
+
+  /**
+   * Saves several documents at once: all of them, each only if it is still at the version given,
+   * or none (false). The statements run in one batch (a transaction): each document is set only
+   * from the version given, and a last statement checks that every document now holds what this
+   * save writes. When one does not (another save changed it first), that statement breaks a
+   * constraint of the table on purpose, and the whole batch is rolled back.
+   *
+   * Success means every document holds this save's version, however it got there: a retried batch
+   * whose first try committed, or another save that wrote the very same document, is a success.
+   */
+  async compareAndSetMany(
+    writes: ReadonlyArray<{
+      category: string;
+      scope: SettingScope;
+      expectedVersion: string;
+      document: CanonicalSettingsDocument;
+    }>
+  ): Promise<boolean> {
+    if (!this.database.batch) throw new Error('settings_canonical_batch_required');
+    if (writes.length === 0) return true;
+    const items = writes.map((write) => {
+      if (!/^sha256:[0-9a-f]{16}$/.test(write.expectedVersion)) invalid();
+      return {
+        key: identity(write.category, write.scope),
+        expected: write.expectedVersion,
+        saved: document(write.document),
+      };
+    });
+    const names = items.map((item) => item.key.storageKey);
+    if (new Set(names).size !== names.length) invalid();
+    const now = this.timestamp();
+    const updates = items.map((item) => ({
+      sql: `UPDATE ${item.key.table}
+        SET document_json=?,version=?,revision=revision+1,projection_state='pending',updated_at=?,projected_at=NULL
+        WHERE ${item.key.where} AND version=?`,
+      params: [item.saved.json, item.saved.version, now, ...item.key.params, item.expected],
+    }));
+    const allSaved = items.map((item) => ({
+      sql: `EXISTS (SELECT 1 FROM ${item.key.table} WHERE ${item.key.where} AND version=?)`,
+      params: [...item.key.params, item.saved.version],
+    }));
+    const saved = allSaved.map((part) => part.sql).join(' AND ');
+    const savedParams = allSaved.flatMap((part) => part.params);
+    // A row with no key breaks the table's NOT NULL constraints, whatever rows exist: when not
+    // every document holds this save's version, this fails the batch and rolls all of it back.
+    const check = {
+      sql: `INSERT INTO tenant_settings_documents (tenant_id) SELECT NULL WHERE NOT (${saved})`,
+      params: savedParams,
+    };
+    try {
+      await this.database.batch([...updates, check]);
+    } catch (error) {
+      // What the documents hold decides first: every one at this save's version is saved,
+      // however the batch failed (an answer lost after it committed).
+      const state = await this.database.queryOne<{ saved: number }>(
+        `SELECT CASE WHEN ${saved} THEN 1 ELSE 0 END AS saved`,
+        savedParams,
+        { consistencyClass: 'primary_required' }
+      );
+      if (Number(state?.saved) === 1) return true;
+      // Not all of them: refused (nothing saved) only when a table constraint refused the batch
+      // on its only try. Anything else cannot be told apart from a commit that another save has
+      // changed since, so the failure is passed on, not read as nothing saved.
+      if (refusedOnItsOnlyTry(error)) return false;
+      throw error;
+    }
+    // The check passed inside the batch: every document holds this save's version.
+    return true;
   }
 
   /** Replace a document for a fenced/bootstrap workflow that has no concurrent editor. */

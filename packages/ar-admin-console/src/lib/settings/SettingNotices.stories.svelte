@@ -1,9 +1,9 @@
 <script module lang="ts">
-	import { defineMeta } from '@storybook/addon-svelte-csf';
+	import { defineMeta } from '@storybook/sveltekit';
 	import { expect, within } from 'storybook/test';
-	import { createFakeSettings } from '$lib/api/fake/settings-fake';
-	import { persona } from '$lib/access/personas';
-	import { t } from '$lib/i18n/i18n.svelte';
+	import { createFakeSettings } from '#lib/api/fake/settings-fake.js';
+	import { persona } from '#lib/access/personas.js';
+	import { t } from '#lib/i18n/i18n.svelte.js';
 	import type { SettingsPageDef } from './placement';
 	import SettingsPage from './SettingsPage.svelte';
 
@@ -25,7 +25,7 @@
 	/** A page with the settings the notices are about (they have no built page yet). */
 	const PAGE: SettingsPageDef = {
 		id: 'notices',
-		nav: 'settings/signing-keys',
+		nav: 'authentication/signing-keys',
 		title: 'set.k.oauth.id_token_signing_alg',
 		description: 'set.k.oauth.id_token_signing_alg.desc',
 		sections: [

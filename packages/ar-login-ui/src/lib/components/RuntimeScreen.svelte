@@ -4,18 +4,23 @@
 		FlowRuntimeConsentPolicyContent,
 		FlowRuntimeConsentPolicyOption,
 		FlowRuntimeDestinationFieldConsentContent
-	} from '$lib/api/flow-runtime';
-	import PinCodeInput from '$lib/components/PinCodeInput.svelte';
-	import SanitizedHtml from '$lib/components/SanitizedHtml.svelte';
-	import TurnstileWidget from '$lib/components/TurnstileWidget.svelte';
-	import { sanitizeRuntimeConsentHtml } from '$lib/consent/runtime-consent-html';
-	import { withRequestedTotpCodeInput } from '$lib/authrim/runtime-code-input';
+	} from '#lib/api/flow-runtime.js';
+	import AuthSwitchLink from '#lib/components/AuthSwitchLink.svelte';
+	import PinCodeInput from '#lib/components/PinCodeInput.svelte';
+	import SanitizedHtml from '#lib/components/SanitizedHtml.svelte';
+	import StatementConsentItem from '#lib/components/StatementConsentItem.svelte';
+	import TurnstileWidget from '#lib/components/TurnstileWidget.svelte';
+	import { sanitizeRuntimeConsentHtml } from '#lib/consent/runtime-consent-html.js';
+	import { consentItemSetting } from '#lib/consent/statement-display.js';
+	import { withRequestedTotpCodeInput } from '#lib/authrim/runtime-code-input.js';
 	import {
 		authWidgetMethod as readAuthWidgetMethod,
 		isDisplayConditionMet,
 		shownEntryMethods
-	} from '$lib/runtime-screen-methods';
-	import { localizeRuntimeScreen } from '$lib/i18n/runtime-screen-localization';
+	} from '#lib/runtime-screen-methods.js';
+	import { localizeRuntimeScreen } from '#lib/i18n/runtime-screen-localization.js';
+	import { linkActionOf, safeLinkHref } from '#lib/screen-link.js';
+	import { isValidLinkUrl } from '#lib/utils/url-validation.js';
 
 	type RuntimeField = {
 		field: string;
@@ -34,7 +39,22 @@
 		display_condition?: RuntimeDisplayCondition | null;
 		layout_columns?: number | null;
 		layout_column?: number | null;
+		/** False: the label is read out but not shown. */
+		show_label?: boolean;
+		/** The choices of a select or radio part (their labels in the screen's language). */
+		options?: RuntimeFieldOption[];
+		/** A link part: what it does (`link_action`), its URL, or the exit it leaves by. */
+		href?: string | null;
+		link_action?: string | null;
+		link_exit?: string | null;
+		/** A link part drawn as a button. */
+		link_style?: 'text' | 'button' | null;
+		/** A consent widget: how a statement's text is shown unless the Flow step says otherwise. */
+		consent_display?: 'inline' | 'modal' | null;
+		consent_require_scroll?: boolean | null;
 	};
+
+	type RuntimeFieldOption = { value: string; label: string };
 
 	type RuntimeDisplayCondition = {
 		mode: 'always' | 'feature_enabled' | 'hidden';
@@ -80,6 +100,11 @@
 		guestEnabled?: boolean;
 		guestRetentionDescription?: string;
 		onGuestLogin?: () => void;
+		/**
+		 * Where the `auth_switch_link` part goes: the other sign-in screen (sign up from sign in, and
+		 * back). The page decides; empty draws no link.
+		 */
+		switchLinkHref?: string;
 		fieldValues?: Record<string, string | boolean>;
 		fieldErrors?: Record<string, string>;
 		authMethodMode?: 'login' | 'signup';
@@ -118,6 +143,14 @@
 		onConsentDecisionChange?: (statementId: string, checked: boolean) => void;
 		onDestinationFieldDecisionChange?: (fieldKey: string, checked: boolean) => void;
 		onConsentSelectedValueChange?: (statementId: string, value: string) => void;
+		/** The screens the person can go back to now, nearest first; none: a back link is disabled. */
+		backScreens?: readonly string[];
+		/** A link part that goes back was chosen (the key of the screen before). */
+		onBack?: (screenKey: string) => void;
+		/** A link part that submits the screen (its Continue); absent where it has none. */
+		onNext?: () => void;
+		/** A link part that leaves by an exit was chosen (`skipped`, or the exit's own name). */
+		onExit?: (handle: string) => void;
 	};
 
 	let {
@@ -126,6 +159,7 @@
 		guestEnabled = false,
 		guestRetentionDescription = '',
 		onGuestLogin,
+		switchLinkHref = '',
 		fieldValues = {},
 		fieldErrors = {},
 		authMethodMode = 'login',
@@ -160,7 +194,11 @@
 		onExternalProviderAction,
 		onConsentDecisionChange,
 		onDestinationFieldDecisionChange,
-		onConsentSelectedValueChange
+		onConsentSelectedValueChange,
+		backScreens = [],
+		onBack,
+		onNext,
+		onExit
 	}: Props = $props();
 
 	function isRecord(value: unknown): value is Record<string, unknown> {
@@ -175,26 +213,39 @@
 		return value === true;
 	}
 
+	/** The most columns a row has (as the Admin Console's builder lays them out). */
+	const MAX_LAYOUT_COLUMNS = 3;
+
+	function clampLayoutInteger(value: number): number {
+		return Math.max(1, Math.min(MAX_LAYOUT_COLUMNS, Math.trunc(value)));
+	}
+
 	function readLayoutInteger(value: unknown, fallback = 1): number {
-		if (typeof value === 'number' && Number.isFinite(value)) {
-			return Math.max(1, Math.min(2, Math.trunc(value)));
-		}
+		if (typeof value === 'number' && Number.isFinite(value)) return clampLayoutInteger(value);
 		if (typeof value === 'string') {
 			const parsed = Number(value);
-			if (Number.isFinite(parsed)) return Math.max(1, Math.min(2, Math.trunc(parsed)));
+			if (Number.isFinite(parsed)) return clampLayoutInteger(parsed);
 		}
 		return fallback;
 	}
 
 	function readOptionalLayoutInteger(value: unknown): number | null {
-		if (typeof value === 'number' && Number.isFinite(value)) {
-			return Math.max(1, Math.min(2, Math.trunc(value)));
-		}
+		if (typeof value === 'number' && Number.isFinite(value)) return clampLayoutInteger(value);
 		if (typeof value === 'string' && value.trim()) {
 			const parsed = Number(value);
-			if (Number.isFinite(parsed)) return Math.max(1, Math.min(2, Math.trunc(parsed)));
+			if (Number.isFinite(parsed)) return clampLayoutInteger(parsed);
 		}
 		return null;
+	}
+
+	function readOptions(value: unknown): RuntimeFieldOption[] | undefined {
+		if (!Array.isArray(value)) return undefined;
+		const options: RuntimeFieldOption[] = [];
+		for (const option of value) {
+			if (!isRecord(option) || typeof option.value !== 'string' || !option.value) continue;
+			options.push({ value: option.value, label: readString(option.label) ?? option.value });
+		}
+		return options;
 	}
 
 	function normalizeField(value: unknown): RuntimeField | null {
@@ -202,7 +253,11 @@
 		const field = readString(value.field);
 		const label =
 			readString(value.label) ??
-			(value.block_type === 'guest_login_widget' ? $LL.login_guestContinue() : field);
+			(value.block_type === 'guest_login_widget'
+				? $LL.login_guestContinue()
+				: value.block_type === 'auth_switch_link'
+					? switchLinkLabel(undefined)
+					: field);
 		if (!field || !label) return null;
 		return {
 			field,
@@ -221,7 +276,16 @@
 				value.human_verification_timing === 'submit' ? 'submit' : 'initial',
 			display_condition: normalizeDisplayCondition(value.display_condition),
 			layout_columns: readLayoutInteger(value.layout_columns),
-			layout_column: readOptionalLayoutInteger(value.layout_column)
+			layout_column: readOptionalLayoutInteger(value.layout_column),
+			show_label: value.show_label !== false,
+			options: readOptions(value.options),
+			// A link part's target and style (checked again where it is drawn).
+			href: readString(value.href),
+			link_action: readString(value.link_action),
+			link_exit: readString(value.link_exit),
+			link_style: value.link_style === 'button' ? 'button' : null,
+			consent_display: value.consent_display === 'modal' ? 'modal' : null,
+			consent_require_scroll: value.consent_require_scroll === true ? true : null
 		};
 	}
 
@@ -352,6 +416,7 @@
 		if (!shouldRenderField(field)) return false;
 		const blockType = field.block_type ?? 'identity_field';
 		if (blockType === 'guest_login_widget') return guestEnabled && authMethodMode === 'login';
+		if (blockType === 'auth_switch_link') return Boolean(switchLinkHref);
 		if (blockType === 'auth_widget') {
 			return authMethodAvailable(authWidgetMethod(field));
 		}
@@ -359,6 +424,18 @@
 			return shouldShowSecurityVerification(field) && Boolean(humanVerificationSiteKey);
 		}
 		return true;
+	}
+
+	/** The standard wording of the link part: the label it is saved with, in English. */
+	const standardSwitchLinkLabels = new Set([
+		"Don't have an account? Create one",
+		'Already have an account? Sign in'
+	]);
+	function switchLinkLabel(label: unknown): string {
+		if (typeof label === 'string' && label && !standardSwitchLinkLabels.has(label)) return label;
+		return authMethodMode === 'signup'
+			? $LL.register_alreadyHaveAccount()
+			: $LL.login_createAccount();
 	}
 
 	const defaultAuthWidgetLabels = {
@@ -556,16 +633,32 @@
 		return fieldValues[field.field] === true || fieldValues[field.field] === 'true';
 	}
 
-	function setFieldValue(field: RuntimeField, value: string | boolean) {
-		onFieldValueChange?.(field.field, value);
+	/** A checkbox part, or the legacy yes/no form (an identity field of value type boolean). */
+	function isCheckboxField(field: RuntimeField): boolean {
+		const blockType = field.block_type ?? 'identity_field';
+		return (
+			blockType === 'checkbox' || (blockType === 'identity_field' && field.value_type === 'boolean')
+		);
 	}
 
-	function consentItemHtml(item: FlowRuntimeConsentPolicyContent['items'][number]): string {
-		if (item.inline_content) return sanitizeRuntimeConsentHtml(item.inline_content);
-		const fallback = item.description
-			? `<strong>${item.title}</strong><br>${item.description}`
-			: item.title;
-		return sanitizeRuntimeConsentHtml(fallback);
+	/** The legacy yes/no form's own words on the box, when they differ from its label. */
+	function legacyCheckboxText(field: RuntimeField): string | null {
+		if ((field.block_type ?? 'identity_field') !== 'identity_field') return null;
+		return field.placeholder && field.placeholder !== field.label ? field.placeholder : null;
+	}
+
+	/** A part's id in the page (from its block id or field, safe as an element id). */
+	function fieldDomId(field: RuntimeField): string {
+		return `runtime-field-${fieldKey(field).replace(/[^A-Za-z0-9_-]/gu, '_')}`;
+	}
+
+	function fieldDescriptionId(field: RuntimeField): string | undefined {
+		if (!field.help_text && !fieldError(field)) return undefined;
+		return `${fieldDomId(field)}-notes`;
+	}
+
+	function setFieldValue(field: RuntimeField, value: string | boolean) {
+		onFieldValueChange?.(field.field, value);
 	}
 
 	function consentOptionHtml(option: FlowRuntimeConsentPolicyOption): string {
@@ -789,40 +882,28 @@
 										</label>
 									{/each}
 								</fieldset>
-							{:else if item.checkbox_mode === 'none' || item.content_mode === 'display_only'}
-								<SanitizedHtml
-									tag="div"
-									class="runtime-consent-content"
-									sanitizedHtml={consentItemHtml(item)}
-								/>
+								{#if item.document_url && isValidLinkUrl(item.document_url)}
+									<a
+										class="runtime-consent-link"
+										href={item.document_url}
+										target="_blank"
+										rel="noopener noreferrer"
+									>
+										{$LL.consent_statement_read({ title: item.title })}
+									</a>
+								{/if}
 							{:else}
-								<label class="runtime-consent-choice">
-									<input
-										type="checkbox"
-										checked={consentDecisions[item.statement_id] === true}
-										required={item.is_required || item.checkbox_mode === 'required'}
-										{disabled}
-										onchange={(event) =>
-											onConsentDecisionChange?.(
-												item.statement_id,
-												(event.currentTarget as HTMLInputElement).checked
-											)}
-									/>
-									<SanitizedHtml
-										class="runtime-consent-content"
-										sanitizedHtml={consentItemHtml(item)}
-									/>
-								</label>
-							{/if}
-							{#if item.document_url}
-								<a
-									class="runtime-consent-link"
-									href={item.document_url}
-									target="_blank"
-									rel="noopener noreferrer"
-								>
-									{item.document_url}
-								</a>
+								<StatementConsentItem
+									{item}
+									asks={item.checkbox_mode !== 'none' && item.content_mode !== 'display_only'}
+									checked={consentDecisions[item.statement_id] === true}
+									required={item.is_required || item.checkbox_mode === 'required'}
+									linkDocument={item.content_mode === 'radio'}
+									display={consentItemSetting(item, field).display}
+									requireScroll={consentItemSetting(item, field).requireScroll}
+									{disabled}
+									onchange={(checked) => onConsentDecisionChange?.(item.statement_id, checked)}
+								/>
 							{/if}
 						</div>
 					{/each}
@@ -932,6 +1013,60 @@
 				</button>
 			{/if}
 		</div>
+	{:else if blockType === 'link'}
+		{@const link = linkActionOf(field)}
+		{@const href = link?.action === 'url' ? safeLinkHref(field.href) : null}
+		{@const linkClass =
+			field.link_style === 'button' ? 'runtime-auth-button secondary' : 'runtime-screen-link__text'}
+		{#if link?.action === 'back'}
+			<!-- Back to the screen before: the backend decides whether it may (`/back`). -->
+			{@const backTo = backScreens[0]}
+			<p class="runtime-screen-link">
+				<button
+					type="button"
+					class={linkClass}
+					disabled={disabled || !backTo || !onBack}
+					onclick={() => backTo && onBack?.(backTo)}>{field.label}</button
+				>
+			</p>
+		{:else if link?.action === 'next'}
+			<!-- The screen's own Continue, drawn where the part is. -->
+			<p class="runtime-screen-link">
+				<button
+					type="button"
+					class={linkClass}
+					disabled={disabled || !onNext}
+					onclick={() => onNext?.()}>{field.label}</button
+				>
+			</p>
+		{:else if link?.exit}
+			<!-- Leaves by an exit (a skip, or one of its own name): where it leads is the Flow's. -->
+			{@const exit = link.exit}
+			<p class="runtime-screen-link">
+				<button
+					type="button"
+					class={linkClass}
+					disabled={disabled || !onExit}
+					onclick={() => onExit?.(exit)}>{field.label}</button
+				>
+			</p>
+		{:else if href}
+			<p class="runtime-screen-link">
+				<a {href} class={linkClass}>{field.label}</a>
+			</p>
+		{:else}
+			<p class="runtime-screen-link">{field.label}</p>
+		{/if}
+	{:else if blockType === 'auth_switch_link'}
+		{#if switchLinkHref}
+			<p class="auth-bottom-link auth-bottom-link--in-card">
+				<AuthSwitchLink
+					href={switchLinkHref}
+					label={switchLinkLabel(field.label)}
+					loadingLabel={$LL.common_loading()}
+				/>
+			</p>
+		{/if}
 	{:else if blockType === 'guest_login_widget'}
 		{#if guestEnabled && authMethodMode === 'login'}
 			<div class="runtime-auth-widget">
@@ -1112,44 +1247,129 @@
 				{/if}
 			</div>
 		{/if}
-	{:else}
-		<label class="runtime-screen-field">
-			<span>
-				{field.label}
-				{#if field.required}
-					<strong>*</strong>
-				{/if}
-			</span>
-			{#if field.value_type === 'boolean'}
-				<span class="runtime-checkbox-row">
-					<input
-						{disabled}
-						type="checkbox"
-						checked={fieldBooleanValue(field)}
-						onchange={(event) =>
-							setFieldValue(field, (event.currentTarget as HTMLInputElement).checked)}
-					/>
-					<span>{field.placeholder || field.label}</span>
+	{:else if isCheckboxField(field)}
+		<!-- The legacy yes/no form put its own words on the box (its placeholder) under the label:
+		     both are kept then. Otherwise the label is the box's only text. -->
+		{@const boxText = legacyCheckboxText(field)}
+		<div class="runtime-screen-field">
+			{#if boxText}
+				<span id={`${fieldDomId(field)}-question`} class:sr-only={field.show_label === false}>
+					{field.label}
+					{#if field.required}
+						<strong aria-hidden="true">*</strong>
+					{/if}
 				</span>
-			{:else}
+			{/if}
+			<label class="runtime-checkbox-row">
 				<input
 					{disabled}
-					type={isEmailIdentityField(field) ? 'email' : 'text'}
-					name={isEmailIdentityField(field) ? 'email' : undefined}
-					autocomplete={isEmailIdentityField(field) ? 'email' : undefined}
-					onkeydown={isEmailIdentityField(field) ? onEmailKeydown : undefined}
-					value={fieldStringValue(field)}
-					placeholder={field.placeholder || field.label}
-					oninput={(event) => setFieldValue(field, (event.currentTarget as HTMLInputElement).value)}
+					type="checkbox"
+					checked={fieldBooleanValue(field)}
+					aria-labelledby={boxText
+						? `${fieldDomId(field)}-question ${fieldDomId(field)}-box`
+						: undefined}
+					aria-required={field.required || undefined}
+					aria-describedby={fieldDescriptionId(field)}
+					onchange={(event) =>
+						setFieldValue(field, (event.currentTarget as HTMLInputElement).checked)}
 				/>
-			{/if}
+				{#if boxText}
+					<span id={`${fieldDomId(field)}-box`}>{boxText}</span>
+				{:else}
+					<span class:sr-only={field.show_label === false}>
+						{field.label}
+						{#if field.required}
+							<strong aria-hidden="true">*</strong>
+						{/if}
+					</span>
+				{/if}
+			</label>
+			{@render fieldNotes(field)}
+		</div>
+	{:else if blockType === 'radio'}
+		<fieldset
+			class="runtime-screen-field runtime-choice-group"
+			aria-describedby={fieldDescriptionId(field)}
+		>
+			<legend class:sr-only={field.show_label === false}>
+				{field.label}
+				{#if field.required}
+					<strong aria-hidden="true">*</strong>
+				{/if}
+			</legend>
+			{#each field.options ?? [] as option (option.value)}
+				<label class="runtime-checkbox-row">
+					<input
+						{disabled}
+						type="radio"
+						name={`runtime-field-${fieldKey(field)}`}
+						value={option.value}
+						required={field.required}
+						checked={fieldStringValue(field) === option.value}
+						onchange={() => setFieldValue(field, option.value)}
+					/>
+					<span>{option.label}</span>
+				</label>
+			{/each}
+			{@render fieldNotes(field)}
+		</fieldset>
+	{:else if blockType === 'select'}
+		<label class="runtime-screen-field">
+			<span class:sr-only={field.show_label === false}>
+				{field.label}
+				{#if field.required}
+					<strong aria-hidden="true">*</strong>
+				{/if}
+			</span>
+			<select
+				{disabled}
+				value={fieldStringValue(field)}
+				aria-required={field.required || undefined}
+				aria-describedby={fieldDescriptionId(field)}
+				onchange={(event) => setFieldValue(field, (event.currentTarget as HTMLSelectElement).value)}
+			>
+				<option value="">{field.placeholder ?? ''}</option>
+				{#each field.options ?? [] as option (option.value)}
+					<option value={option.value}>{option.label}</option>
+				{/each}
+			</select>
+			{@render fieldNotes(field)}
+		</label>
+	{:else}
+		<label class="runtime-screen-field">
+			<span class:sr-only={field.show_label === false}>
+				{field.label}
+				{#if field.required}
+					<strong aria-hidden="true">*</strong>
+				{/if}
+			</span>
+			<input
+				{disabled}
+				type={isEmailIdentityField(field) ? 'email' : 'text'}
+				name={isEmailIdentityField(field) ? 'email' : undefined}
+				autocomplete={isEmailIdentityField(field) ? 'email' : undefined}
+				aria-required={field.required || undefined}
+				aria-describedby={fieldDescriptionId(field)}
+				onkeydown={isEmailIdentityField(field) ? onEmailKeydown : undefined}
+				value={fieldStringValue(field)}
+				placeholder={field.placeholder || field.label}
+				oninput={(event) => setFieldValue(field, (event.currentTarget as HTMLInputElement).value)}
+			/>
+			{@render fieldNotes(field)}
+		</label>
+	{/if}
+{/snippet}
+
+{#snippet fieldNotes(field: RuntimeField)}
+	{#if field.help_text || fieldError(field)}
+		<span class="runtime-field-notes" id={fieldDescriptionId(field)}>
 			{#if field.help_text}
 				<small>{field.help_text}</small>
 			{/if}
 			{#if fieldError(field)}
 				<small class="runtime-screen-error">{fieldError(field)}</small>
 			{/if}
-		</label>
+		</span>
 	{/if}
 {/snippet}
 
@@ -1212,7 +1432,7 @@
 	}
 
 	.runtime-screen-field small.runtime-screen-error {
-		color: var(--danger, #ef4444);
+		color: var(--danger-fg, var(--danger, #ef4444));
 	}
 
 	.runtime-screen-heading h2 {
@@ -1242,7 +1462,7 @@
 		border: 1px solid var(--input-border, var(--border));
 		border-radius: var(--input-radius, var(--radius-lg, var(--radius-md)));
 		background: var(--bg-input);
-		color: var(--text-primary);
+		color: var(--field-text, var(--text-primary));
 		font: inherit;
 		font-weight: 500;
 		padding: var(--auth-control-padding-y, 0.875rem) var(--auth-control-padding-x, 1rem);
@@ -1258,6 +1478,38 @@
 
 	.runtime-checkbox-row input {
 		width: auto;
+		min-height: 0;
+		padding: 0;
+	}
+
+	.runtime-screen-field select {
+		width: 100%;
+		min-height: var(--auth-control-height, 0);
+		border: 1px solid var(--input-border, var(--border));
+		border-radius: var(--input-radius, var(--radius-lg, var(--radius-md)));
+		background: var(--bg-input);
+		color: var(--field-text, var(--text-primary));
+		font: inherit;
+		font-weight: 500;
+		padding: var(--auth-control-padding-y, 0.875rem) var(--auth-control-padding-x, 1rem);
+		font-size: var(--auth-control-font-size, 1rem);
+	}
+
+	.runtime-choice-group {
+		margin: 0;
+		border: 0;
+		padding: 0;
+		min-width: 0;
+	}
+
+	.runtime-choice-group legend {
+		margin-bottom: var(--auth-field-gap, 0.5rem);
+		padding: 0;
+	}
+
+	.runtime-field-notes {
+		display: grid;
+		gap: 0.25rem;
 	}
 
 	.runtime-auth-widget {
@@ -1286,7 +1538,7 @@
 	}
 
 	.runtime-code-input-widget > .runtime-screen-error {
-		color: var(--danger, #ef4444);
+		color: var(--danger-fg, var(--danger, #ef4444));
 		font-size: var(--auth-copy-size, 0.875rem);
 	}
 
@@ -1345,6 +1597,31 @@
 		to {
 			transform: rotate(360deg);
 		}
+	}
+
+	.runtime-screen-link {
+		margin: 0;
+		text-align: center;
+	}
+
+	/* A link part drawn as text: a link or a back button that reads as one. */
+	.runtime-screen-link__text {
+		padding: 0;
+		border: 0;
+		background: none;
+		color: var(--login-link-color, var(--primary));
+		font: inherit;
+		text-decoration: underline;
+		cursor: pointer;
+	}
+
+	.runtime-screen-link__text:disabled {
+		opacity: 0.5;
+		cursor: not-allowed;
+	}
+
+	a.runtime-auth-button {
+		text-decoration: none;
 	}
 
 	.runtime-auth-button.secondary {
@@ -1450,9 +1727,13 @@
 	.runtime-screen-divider {
 		display: flex;
 		align-items: center;
-		gap: 0.75rem;
 		color: var(--text-secondary);
 		font-size: var(--auth-copy-size, 0.875rem);
+	}
+
+	/* No label: one unbroken line (a gap would cut it in the middle). */
+	.runtime-screen-divider.has-label {
+		gap: 0.75rem;
 	}
 
 	.runtime-screen-divider::before,

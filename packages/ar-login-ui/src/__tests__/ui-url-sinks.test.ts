@@ -10,12 +10,15 @@ function source(path: string): string {
 }
 
 describe('UI URL sink guards', () => {
-	it('guards consent document and deletion links with link URL validation', () => {
+	it('guards deletion links and draws consent documents only through sanitized descriptions', () => {
 		const consentSource = source('lib/views/ConsentView.svelte');
 
-		expect(consentSource.match(/isValidLinkUrl\(item\.document_url\)/g)).toHaveLength(2);
+		// A statement's document is linked from its description (sanitized HTML) only.
+		expect(consentSource).not.toContain('href={item.document_url}');
+		expect(consentSource).not.toContain('href={release.purpose.document_url}');
+		expect(consentSource).toContain('sanitizeRuntimeConsentHtml(item.description)');
+		expect(consentSource).toContain('sanitizeRuntimeConsentHtml(release.purpose.description)');
 		expect(consentSource).toContain('isValidLinkUrl(i.deletion_url)');
-		expect(consentSource).toContain('href={item.document_url}');
 		expect(consentSource).toContain('href={deletionItem.deletion_url}');
 	});
 
@@ -28,7 +31,7 @@ describe('UI URL sink guards', () => {
 		expect(discoverSource).toContain('class="tenant-option" {href}');
 		expect(discoverSource).not.toContain('href={candidate.login_url}');
 		expect(discoverSource).not.toContain('return candidate.login_url;');
-		expect(source('routes/discover/+page.svelte')).not.toContain('href=');
+		expect(source('routes/(main)/discover/+page.svelte')).not.toContain('href=');
 	});
 
 	it('guards external provider image URLs before using them as img src values', () => {
@@ -43,7 +46,7 @@ describe('UI URL sink guards', () => {
 			expect(componentSource).toContain('src={provider.iconUrl}');
 		}
 		// The routes hand the views (and the runtime screen) only an icon URL that passed the check.
-		for (const page of ['routes/login/+page.svelte', 'routes/signup/+page.svelte']) {
+		for (const page of ['routes/(main)/login/+page.svelte', 'routes/(main)/signup/+page.svelte']) {
 			const pageSource = source(page);
 
 			expect(pageSource).toContain(

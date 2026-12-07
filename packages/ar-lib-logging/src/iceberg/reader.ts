@@ -1,13 +1,53 @@
 import { findSnapshotFile, type ManifestScanPosition } from './manifest-scan.js';
+import {
+  collectNewestFirstFiles,
+  NewestFirstPlan,
+  NewestFirstRows,
+  type NewestFirstFile,
+  type NewestFirstPosition,
+} from './newest-first.js';
 import { splitManifestEntries } from 'icebird/src/manifest.js';
 import { fetchDeleteMaps } from 'icebird/src/fetch.js';
 import { applicablePositionDeletes, deleteFileAppliesToDataEntry } from 'icebird/src/delete.js';
 import { equalityMatch } from 'icebird/src/utils.js';
-import { readFlatFileWindow, type FlatColumnCursor } from './flat-reader.js';
-import { safeReadResolver, type ArchiveParquetFilter } from './read-buffer.js';
+import {
+  FlatTransientBudgetError,
+  readFlatFileWindow,
+  type FlatColumnCursor,
+} from './flat-reader.js';
+import {
+  FILE_SUMMARY_TOTAL_MS,
+  fileSummaryKey,
+  summarizeDataFile,
+  summaryExcludes,
+  validFileSummary,
+  withinMs,
+  type FileSummary,
+  type FileSummaryStore,
+} from './file-summary.js';
+import {
+  DICTIONARY_REQUEST_MAX_BYTES,
+  DICTIONARY_REQUEST_MAX_FILES,
+  DICTIONARY_TOTAL_MS,
+  dictionaryExcludesFile,
+  type DictionaryBudget,
+} from './dictionary-skip.js';
+import {
+  safeReadResolver,
+  WHOLE_OBJECT_READ_BYTES,
+  type ArchiveParquetFilter,
+} from './read-buffer.js';
 import { inspectLogArchiveTable, logArchivePhysicalFingerprint } from './physical-schema.js';
 import { assertLogArchiveTable } from './catalog.js';
-import { assertLogArchiveRecord, LOG_ARCHIVE_FIELDS, type LogArchiveRecord } from './schema.js';
+import { LOG_ARCHIVE_SCHEMA_VERSION } from './capabilities.js';
+import {
+  assertLogArchiveRecord,
+  LOG_ARCHIVE_EQUALS_FIELDS,
+  LOG_ARCHIVE_FIELDS,
+  type LogArchiveEquals,
+  type LogArchiveEqualsField,
+  type LogArchiveRecord,
+} from './schema.js';
 import {
   IcebergBatchCollisionError,
   IcebergBudgetError,
@@ -28,11 +68,21 @@ export interface SnapshotReadOptions {
   nowMs: number;
   eventIds?: readonly string[];
   subjectIds?: readonly string[];
+  /**
+   * Equality filters on plaintext columns (a row must match every listed column). They only
+   * reduce what is read and decrypted: callers keep applying the same filters afterwards, so
+   * results are identical with or without them. Files are never skipped from column statistics.
+   */
+  equals?: LogArchiveEquals;
   eventAtFrom?: number;
   providerIngestedAtFrom?: number;
   providerIngestedAtTo?: number;
+  /** Lower bound (ms) on the commit time of the snapshot that added a data manifest. */
+  dataManifestsAddedFrom?: number;
   eventAtTo?: number;
   watermark?: IcebergReadWatermark;
+  /** Overlapping data-file reads and object-store requests (default 4, 1..8). */
+  concurrency?: number;
   limits?: Partial<{
     maxRows: number;
     maxFiles: number;
@@ -47,13 +97,73 @@ export interface SnapshotReadResult {
   sequenceNumber: number;
   records: LogArchiveRecord[];
 }
-const READ_LIMITS = {
+export const ARCHIVE_READ_CONCURRENCY_DEFAULT = 4;
+export const ARCHIVE_READ_CONCURRENCY_MAX = 8;
+/** Resolves a caller-supplied concurrency: non-integers fall back to the
+ * default, integers are clamped to 1..8 (1 reads exactly like the serial reader). */
+export function normalizeArchiveReadConcurrency(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isInteger(value))
+    return ARCHIVE_READ_CONCURRENCY_DEFAULT;
+  return Math.min(ARCHIVE_READ_CONCURRENCY_MAX, Math.max(1, value));
+}
+/** Ceilings of one snapshot read; callers may lower them, never raise them. */
+export const LOG_ARCHIVE_READ_LIMITS = {
   maxRows: 10_000,
   maxFiles: 128,
   maxBytes: 32 * 1024 * 1024,
   maxFileBytes: 8 * 1024 * 1024,
   deadlineMs: 10_000,
-};
+} as const;
+const READ_LIMITS: {
+  maxRows: number;
+  maxFiles: number;
+  maxBytes: number;
+  maxFileBytes: number;
+  deadlineMs: number;
+} = { ...LOG_ARCHIVE_READ_LIMITS };
+/**
+ * Budgets of a counting scan (`countSnapshotRecords`). It keeps no row, so it may look at many
+ * more candidate rows than a materializing read; bytes, files and time stay as they are.
+ */
+export const LOG_ARCHIVE_COUNT_LIMITS = {
+  maxRows: 500_000,
+  maxFiles: 128,
+  maxBytes: 32 * 1024 * 1024,
+  maxFileBytes: 8 * 1024 * 1024,
+  deadlineMs: 10_000,
+} as const;
+const COUNT_LIMITS: typeof READ_LIMITS = { ...LOG_ARCHIVE_COUNT_LIMITS };
+/** Decoded values a counting scan may charge in all: its pages are let go, so it is a scan bound. */
+const COUNT_RETAINED_BYTES = 64 * 1024 * 1024;
+/**
+ * The columns a counting scan decodes: what the row predicates, the identity, the expiry and the
+ * callers' erasure and publication filters look at. Nothing else of a row is read.
+ */
+const COUNT_PROJECTION = [
+  'tenant_key',
+  'source_dataset',
+  'event_id',
+  'storage_generation',
+  'event_at',
+  'expires_at',
+  'subject_id',
+  'payload_hmac',
+] as const;
+/** Values of the columns a counting scan does not read; `assertLogArchiveRecord` needs them all. */
+const COUNT_PLACEHOLDERS = {
+  schema_version: LOG_ARCHIVE_SCHEMA_VERSION,
+  log_type: 'count-only',
+  ingested_at: 0,
+  action: null,
+  result: null,
+  severity: null,
+  reason_code: null,
+  request_id: null,
+  client_id: null,
+  resource_id: null,
+  detail_ciphertext: 'position-only',
+  detail_key_version: '1',
+} as const;
 
 function rowFromParquet(value: unknown): LogArchiveRecord {
   if (typeof value !== 'object' || value === null || Array.isArray(value))
@@ -175,7 +285,10 @@ export interface SnapshotPageResult extends SnapshotReadResult {
   nextCursor?: SnapshotScanCursor;
 }
 
-function validateRead(options: SnapshotReadOptions) {
+/** Longest equality value; the archive stores `action` and the other plaintext columns up to this. */
+const EQUALS_VALUE_MAX = 512;
+
+function validateRead(options: SnapshotReadOptions, ceiling: typeof READ_LIMITS = READ_LIMITS) {
   assertLogArchiveTable(options.table.metadata);
   if (
     !options.tenantKey ||
@@ -189,6 +302,7 @@ function validateRead(options: SnapshotReadOptions) {
       options.eventAtTo,
       options.providerIngestedAtFrom,
       options.providerIngestedAtTo,
+      options.dataManifestsAddedFrom,
     ].some((value) => value !== undefined && !Number.isSafeInteger(value)) ||
     (options.eventIds !== undefined &&
       (options.eventIds.length < 1 ||
@@ -197,12 +311,25 @@ function validateRead(options: SnapshotReadOptions) {
     (options.subjectIds !== undefined &&
       (options.subjectIds.length < 1 ||
         options.subjectIds.length > 100 ||
-        options.subjectIds.some((id) => !id || id.length > 256)))
+        options.subjectIds.some((id) => !id || id.length > 256))) ||
+    (options.equals !== undefined &&
+      (Object.keys(options.equals).some(
+        (key) => !(LOG_ARCHIVE_EQUALS_FIELDS as readonly string[]).includes(key)
+      ) ||
+        Object.values(options.equals).some(
+          (values) =>
+            !values ||
+            values.length < 1 ||
+            values.length > 100 ||
+            values.some(
+              (value) => typeof value !== 'string' || !value || value.length > EQUALS_VALUE_MAX
+            )
+        )))
   )
     throw new Error('Invalid archive read scope');
-  const limits = { ...READ_LIMITS, ...options.limits };
+  const limits = { ...ceiling, ...options.limits };
   for (const key of Object.keys(READ_LIMITS) as (keyof typeof READ_LIMITS)[])
-    if (!Number.isSafeInteger(limits[key]) || limits[key] < 1 || limits[key] > READ_LIMITS[key])
+    if (!Number.isSafeInteger(limits[key]) || limits[key] < 1 || limits[key] > ceiling[key])
       throw new Error('Invalid archive read budget');
   return limits;
 }
@@ -233,12 +360,18 @@ function snapshotIdentity(options: SnapshotReadOptions, cursor?: SnapshotScanCur
     throw new Error('Archive snapshot is behind the committed source watermark');
   return { id, sequence };
 }
-function newResolver(options: SnapshotReadOptions, limits: typeof READ_LIMITS) {
+function newResolver(
+  options: SnapshotReadOptions,
+  limits: typeof READ_LIMITS,
+  maxRetainedBytes?: number
+) {
   return safeReadResolver({
     store: options.store,
     ...limits,
     deadline: Date.now() + limits.deadlineMs,
+    concurrency: normalizeArchiveReadConcurrency(options.concurrency),
     filters: new Map(),
+    ...(maxRetainedBytes === undefined ? {} : { maxRetainedBytes }),
   });
 }
 async function scopeDigest(
@@ -258,6 +391,11 @@ async function scopeDigest(
     options.subjectIds ? [...options.subjectIds].sort() : null,
     includeExpired,
     includeDeleted,
+    // Appended only when set so cursors issued without the bound keep their digest.
+    ...(options.dataManifestsAddedFrom === undefined ? [] : [options.dataManifestsAddedFrom]),
+    ...(options.equals && Object.keys(options.equals).length
+      ? [LOG_ARCHIVE_EQUALS_FIELDS.map((key) => [key, [...(options.equals?.[key] ?? [])].sort()])]
+      : []),
   ]);
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value));
   return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, '0')).join('');
@@ -274,9 +412,29 @@ async function readPage(
     ) => void;
     planRows?: boolean;
     includeDeletedRows?: boolean;
+    /** Internal: start at this manifest position instead of an authenticated cursor. */
+    startPosition?: ManifestScanPosition;
+    /** Internal: only locate the next candidate data file; read none of it. */
+    locateOnly?: boolean;
+    /** Internal: data manifests to start fetching ahead while locating (complete scans only). */
+    manifestLookahead?: number;
+    /** Internal: read nothing unless the located data file is exactly this entry. */
+    onlyEntry?: { manifest: number; entry: number };
+    /**
+     * Internal (`countSnapshotRecords`): rows are visited and let go, so only the columns the
+     * predicates and the callers' filters need are decoded, under the counting budgets.
+     */
+    countOnly?: boolean;
   }
-): Promise<SnapshotPageResult> {
-  const limits = validateRead(options);
+): Promise<SnapshotPageResult & { located?: ManifestScanPosition }> {
+  if (options.countOnly && (!options.planRows || !options.visitRow || !options.resolver))
+    throw new Error('Archive counting scan requires a row visitor and its own resolver');
+  const limits = validateRead(options, options.countOnly ? COUNT_LIMITS : READ_LIMITS);
+  // The commit-time bound depends on snapshot history, which can expire between public pages
+  // without changing the cursor digest. Only the one-shot scan, which keeps one metadata object
+  // and passes its own resolver, may continue a cursor under that bound.
+  if (options.cursor && options.dataManifestsAddedFrom !== undefined && !options.resolver)
+    throw new Error('Archive manifest commit bound cannot resume a page cursor');
   const size = options.pageSize ?? Math.min(128, limits.maxRows);
   if (!Number.isSafeInteger(size) || size < 1 || size > 128 || size > limits.maxRows)
     throw new Error('Invalid archive page size');
@@ -323,12 +481,55 @@ async function readPage(
     metadata,
     snapshotId: id,
     resolver,
-    position: cursor?.position ?? { manifest: 0, entry: 0, row: 0 },
+    position: cursor?.position ?? options.startPosition ?? { manifest: 0, entry: 0, row: 0 },
     filter: providerFilter,
+    dataManifestsAddedFrom: options.dataManifestsAddedFrom,
+    // Live Pipeline manifests can advertise logical bounds that omit rows present in their
+    // Parquet file (including long event IDs). They cannot prove that a scoped row is absent.
+    // Keep provider partition/commit pruning, read budgets, and the exact row predicates below.
+    // Our scheduled writer owns its metrics, so that profile retains logical-bound pruning.
     mayMatch: (entry) =>
+      profile.mode === 'pipeline' ||
       manifestMayMatch(entry, options, Boolean(options.visitRow), profile.fieldIds),
+    manifestLookahead: options.manifestLookahead,
   });
-  if (!selected.data)
+  // The descriptors findSnapshotFile retained live only inside this page:
+  // their allocation goes back once the page is built (a concurrent page's
+  // reservations are untouched, as only this page's own amount is released).
+  const releaseDescriptors = () => resolver.releaseMetadata(selected.reserved);
+  if (options.locateOnly) {
+    // Planning discards the descriptors it saw; the real read charges again.
+    releaseDescriptors();
+    return {
+      ...base,
+      records: [],
+      complete: !selected.data && !selected.continuation,
+      located: selected.data?.position,
+      ...(selected.continuation
+        ? {
+            nextCursor: {
+              version: 1,
+              tableUuid: base.tableUuid,
+              snapshotId: id,
+              physicalFingerprint,
+              scopeDigest: digest,
+              position: selected.continuation,
+            },
+          }
+        : {}),
+    };
+  }
+  if (
+    options.onlyEntry &&
+    (!selected.data ||
+      selected.data.position.manifest !== options.onlyEntry.manifest ||
+      selected.data.position.entry !== options.onlyEntry.entry)
+  ) {
+    releaseDescriptors();
+    return { ...base, records: [], complete: true };
+  }
+  if (!selected.data) {
+    releaseDescriptors();
     return selected.continuation
       ? {
           ...base,
@@ -344,6 +545,7 @@ async function readPage(
           },
         }
       : { ...base, records: [], complete: true };
+  }
   const { entry, position } = selected.data;
   const count = Number(entry.data_file.record_count);
   if (!Number.isSafeInteger(count) || count < 0 || position.row > count)
@@ -369,13 +571,28 @@ async function readPage(
           ]),
     ],
   };
-  const file = await resolver.openParquet(entry.data_file.file_path);
+  const file = await resolver.openParquet(
+    entry.data_file.file_path,
+    entry.data_file.file_size_in_bytes
+  );
   if (Number(file.metadata.num_rows) !== count)
     throw new Error('Archive file row count differs from manifest');
-  const probes = (options.eventIds ?? options.subjectIds ?? [options.tenantKey]).map((value) =>
-    new TextEncoder().encode(value)
-  );
+  // The column scanned first stays the ids or the tenant (which keeps other tenants' rows out of
+  // every later step). Equality filters are then checked on the rows it matched, before any
+  // ciphertext is read.
   const wanted = options.eventIds ?? options.subjectIds ?? [options.tenantKey];
+  const probes = wanted.map((value) => new TextEncoder().encode(value));
+  const secondaryEquals = LOG_ARCHIVE_EQUALS_FIELDS.filter((field) => options.equals?.[field]);
+  const rowEqualsMatch = (
+    row: Record<string, unknown>,
+    fields: readonly LogArchiveEqualsField[] = LOG_ARCHIVE_EQUALS_FIELDS
+  ) =>
+    fields.every((field) => {
+      const values = options.equals?.[field];
+      if (!values) return true;
+      const value = row[field];
+      return typeof value === 'string' && values.includes(value);
+    });
   const selectedRows = await readFlatFileWindow({
     file,
     profile,
@@ -432,6 +649,21 @@ async function readPage(
           Object.hasOwn(predicate, String(profile.fieldIds.detail_ciphertext))
         )
       ));
+  // A counting scan reads only the count columns, so the columns the equality deletes that apply
+  // to this file compare must be added, or a deleted row would pass as live.
+  const countProjection = options.countOnly
+    ? [
+        ...new Set([
+          ...COUNT_PROJECTION,
+          ...secondaryEquals,
+          ...equalityGroups.flatMap((group) =>
+            group.rows.flatMap((predicate) =>
+              Object.keys(predicate).map((id) => columnNamesById[Number(id)])
+            )
+          ),
+        ]),
+      ].filter((name): name is string => typeof name === 'string')
+    : [];
   const groups: { start: number; end: number }[] = [];
   let nextRow = selectedRows.nextRow;
   for (const physical of selectedRows.rows) {
@@ -448,6 +680,27 @@ async function readPage(
   }
   const records = new Map<string, LogArchiveRecord>();
   for (const group of groups) {
+    if (secondaryEquals.length) {
+      // Read only the filter columns (small, plaintext) first: a run with no passing row is
+      // dropped without reading its ciphertext. A run with any passing row is read as a whole,
+      // exactly like an unfiltered read, so the filter can never make a read cost more or fail.
+      // A probe that outgrows its own cap is skipped rather than failing the read.
+      let anyPass = true;
+      try {
+        const probe = await readFlatFileWindow({
+          file,
+          profile,
+          rowStart: group.start,
+          rowEnd: group.end,
+          projection: secondaryEquals,
+          transient: true,
+        });
+        anyPass = probe.rows.some((candidate) => rowEqualsMatch(candidate.values, secondaryEquals));
+      } catch (error) {
+        if (!(error instanceof FlatTransientBudgetError)) throw error;
+      }
+      if (!anyPass) continue;
+    }
     const window = await readFlatFileWindow({
       file,
       profile,
@@ -457,9 +710,11 @@ async function readPage(
         ? {}
         : {
             projection: [
-              ...LOG_ARCHIVE_FIELDS.filter((field) => field.name !== 'detail_ciphertext').map(
-                (field) => field.name
-              ),
+              ...(options.countOnly
+                ? countProjection
+                : LOG_ARCHIVE_FIELDS.filter((field) => field.name !== 'detail_ciphertext').map(
+                    (field) => field.name
+                  )),
               ...(profile.providerField ? [profile.providerField.name] : []),
             ],
           }),
@@ -476,13 +731,18 @@ async function readPage(
       )
         continue;
       const row = rowFromParquet(
-        needsCiphertext ? raw : { ...raw, detail_ciphertext: 'position-only' }
+        needsCiphertext
+          ? raw
+          : options.countOnly
+            ? { ...COUNT_PLACEHOLDERS, ...raw, detail_ciphertext: 'position-only' }
+            : { ...raw, detail_ciphertext: 'position-only' }
       );
       if (
         row.tenant_key !== options.tenantKey ||
         !options.sourceDatasets.includes(row.source_dataset) ||
         (options.eventIds && !options.eventIds.includes(row.event_id)) ||
         (options.subjectIds && !options.subjectIds.includes(row.subject_id ?? '')) ||
+        !rowEqualsMatch(row as unknown as Record<string, unknown>) ||
         (options.eventAtFrom !== undefined && row.event_at < options.eventAtFrom) ||
         (options.eventAtTo !== undefined && row.event_at >= options.eventAtTo)
       )
@@ -515,6 +775,10 @@ async function readPage(
     nextRow >= count
       ? { manifest: position.manifest, entry: position.entry + 1, row: 0 }
       : { ...position, row: nextRow };
+  releaseDescriptors();
+  // A finished file's footer and indexes are not needed by later pages, which
+  // move on to other files; keep only files a continuation returns to.
+  if (nextRow >= count) resolver.closeParquet(entry.data_file.file_path);
   return {
     ...base,
     records: [...records.values()],
@@ -538,6 +802,118 @@ export function readSnapshotPage(options: SnapshotPageOptions): Promise<Snapshot
   return readPage(options);
 }
 
+/** Complete read that locates every candidate data file first, reads up to
+ * `concurrency` of them at once (budgets are reserved synchronously in
+ * the shared resolver), and merges rows in manifest order. The first failure
+ * stops new work and rejects; budget exhaustion is never a partial result. */
+async function scanFilesConcurrently(
+  options: SnapshotReadOptions,
+  limits: typeof READ_LIMITS,
+  resolver: ReturnType<typeof safeReadResolver>
+): Promise<SnapshotReadResult> {
+  const pageSize = Math.min(128, limits.maxRows);
+  const files: ManifestScanPosition[] = [];
+  let start: ManifestScanPosition = { manifest: 0, entry: 0, row: 0 };
+  let identity: Omit<SnapshotReadResult, 'records'> | undefined;
+  for (let call = 0; ; call++) {
+    if (call >= 128) throw new IcebergBudgetError('Archive complete scan requires a cursor');
+    const located = await readPage({
+      ...options,
+      pageSize,
+      startPosition: start,
+      locateOnly: true,
+      manifestLookahead: normalizeArchiveReadConcurrency(options.concurrency),
+      resolver,
+    });
+    identity = {
+      tableUuid: located.tableUuid,
+      snapshotId: located.snapshotId,
+      sequenceNumber: located.sequenceNumber,
+    };
+    if (located.located) {
+      files.push(located.located);
+      if (files.length > limits.maxFiles)
+        throw new IcebergBudgetError('Archive file read budget exceeded');
+      start = { manifest: located.located.manifest, entry: located.located.entry + 1, row: 0 };
+    } else if (located.nextCursor) start = located.nextCursor.position;
+    else break;
+  }
+  if (!identity) throw new Error('Archive read identity unavailable');
+  const perFile: LogArchiveRecord[][] = files.map(() => []);
+  // One shared logical-ID ledger charges the row budgets synchronously as each
+  // page arrives, exactly as the serial reader's Map does (duplicates are free).
+  const ledger = new Map<string, LogArchiveRecord>();
+  let retained = 0;
+  const admitRows = (rows: readonly LogArchiveRecord[]) => {
+    for (const row of rows) {
+      const key = JSON.stringify([row.tenant_key, row.source_dataset, row.event_id]);
+      const old = ledger.get(key);
+      if (old && !sameLogicalContent(old, row))
+        throw new IcebergBatchCollisionError('Archive event identity collision');
+      if (old) continue;
+      retained += LOG_ARCHIVE_FIELDS.reduce(
+        (n, field) =>
+          n + (typeof row[field.name] === 'string' ? (row[field.name] as string).length * 2 : 16),
+        128
+      );
+      if (ledger.size >= limits.maxRows || retained > 8 * 1024 * 1024)
+        throw new IcebergBudgetError('Archive materialized row budget exceeded');
+      ledger.set(key, row);
+    }
+  };
+  let next = 0;
+  let failed = false;
+  // The serial reader's 128-page ceiling is per read, not per file.
+  let pagesStarted = 0;
+  const worker = async () => {
+    while (!failed && next < files.length) {
+      const index = next++;
+      const home = files[index];
+      let cursor: SnapshotScanCursor | undefined;
+      let startPosition: ManifestScanPosition | undefined = home;
+      try {
+        for (;;) {
+          if (failed) return;
+          if (++pagesStarted > 128)
+            throw new IcebergBudgetError('Archive complete scan requires a cursor');
+          const result = await readPage({
+            ...options,
+            pageSize,
+            cursor,
+            startPosition,
+            resolver,
+          });
+          startPosition = undefined;
+          admitRows(result.records);
+          perFile[index].push(...result.records);
+          const moved =
+            result.complete ||
+            !result.nextCursor ||
+            result.nextCursor.position.manifest !== home.manifest ||
+            result.nextCursor.position.entry !== home.entry;
+          if (moved) break;
+          cursor = result.nextCursor;
+        }
+      } catch (error) {
+        failed = true;
+        throw error;
+      }
+    }
+  };
+  await Promise.all(
+    Array.from(
+      { length: Math.min(normalizeArchiveReadConcurrency(options.concurrency), files.length) },
+      () => worker()
+    )
+  );
+  const records = new Map<string, LogArchiveRecord>();
+  for (const row of perFile.flat()) {
+    const key = JSON.stringify([row.tenant_key, row.source_dataset, row.event_id]);
+    if (!records.has(key)) records.set(key, row);
+  }
+  return { ...identity, records: [...records.values()] };
+}
+
 /** Complete, bounded one-shot read. Budget exhaustion never becomes a partial
  * result. Large scans use the separate fixed-snapshot page API. */
 async function scanSnapshotRecords(
@@ -557,6 +933,10 @@ async function scanSnapshotRecords(
   const records = new Map<string, LogArchiveRecord>();
   let cursor: SnapshotScanCursor | undefined;
   let retained = 0;
+  // Row visitors (TTL/proof planners) observe rows in file order, so only
+  // plain reads fan out across files.
+  if (!options.visitRow && !options.planRows && !options.includeDeletedRows)
+    return scanFilesConcurrently(options, limits, resolver);
   for (let page = 0; page < 128; page++) {
     const result = await readPage({
       ...options,
@@ -593,6 +973,499 @@ async function scanSnapshotRecords(
 }
 export function readSnapshotRecords(options: SnapshotReadOptions): Promise<SnapshotReadResult> {
   return scanSnapshotRecords(options);
+}
+
+export interface SnapshotCountResult {
+  tableUuid: string;
+  snapshotId: string | null;
+  sequenceNumber: number;
+  /** False when `onRecords` stopped the scan; every row before that point was delivered. */
+  complete: boolean;
+}
+/**
+ * Visits the scoped rows of one snapshot without keeping any: a counting read. The candidate data
+ * files are located as they are needed and read `concurrency` at a time (as `readSnapshotRecords` does), a
+ * page (at most 128 rows) at a time, with only the identity, time, expiry, subject and payload
+ * HMAC columns read; the other fields carry placeholders and the detail stays unread. Pages reach
+ * `onRecords` one at a time (never two calls at once) but in no fixed file order. Expired rows ARE
+ * delivered (the caller decides on expiry as it merges), and a row that is present twice (a
+ * restore) is delivered twice. `onRecords` may return false to stop early. Budgets are
+ * `LOG_ARCHIVE_COUNT_LIMITS`; exhaustion throws, never a short count.
+ */
+export async function countSnapshotRecords(
+  options: SnapshotReadOptions & {
+    onRecords: (rows: readonly LogArchiveRecord[]) => Promise<boolean | void> | boolean | void;
+  }
+): Promise<SnapshotCountResult> {
+  const limits = validateRead(options, COUNT_LIMITS);
+  const resolver = newResolver(options, limits, COUNT_RETAINED_BYTES);
+  const concurrency = normalizeArchiveReadConcurrency(options.concurrency);
+  const pageSize = Math.min(128, limits.maxRows);
+  const count = {
+    ...options,
+    limits,
+    pageSize,
+    resolver,
+    planRows: true,
+    countOnly: true,
+  } as const;
+  // Data files are located one at a time, as a worker asks for the next (manifests only; no data
+  // file is opened), so a scan the caller stops early never lists the rest of the table.
+  let start: ManifestScanPosition = { manifest: 0, entry: 0, row: 0 };
+  let identity: Omit<SnapshotCountResult, 'complete'> | undefined;
+  let exhausted = false;
+  let locateCalls = 0;
+  let locatedFiles = 0;
+  let failed = false;
+  let stopped = false;
+  let locating: Promise<unknown> = Promise.resolve();
+  const nextFile = (): Promise<ManifestScanPosition | undefined> => {
+    const found = locating.then(async () => {
+      while (!exhausted && !stopped && !failed) {
+        if (++locateCalls > COUNT_LOCATE_CALLS)
+          throw new IcebergBudgetError('Archive counting scan locate budget exceeded');
+        const located = await readPage({
+          ...count,
+          startPosition: start,
+          locateOnly: true,
+          manifestLookahead: concurrency,
+          visitRow: () => {},
+        });
+        identity = {
+          tableUuid: located.tableUuid,
+          snapshotId: located.snapshotId,
+          sequenceNumber: located.sequenceNumber,
+        };
+        if (located.located) {
+          if (++locatedFiles > limits.maxFiles)
+            throw new IcebergBudgetError('Archive file read budget exceeded');
+          start = { manifest: located.located.manifest, entry: located.located.entry + 1, row: 0 };
+          return located.located;
+        }
+        if (located.nextCursor) start = located.nextCursor.position;
+        else exhausted = true;
+      }
+      return undefined;
+    });
+    // The next request waits for this one, whatever its outcome.
+    locating = found.catch(() => undefined);
+    return found;
+  };
+  // Files are read `concurrency` at a time. Deliveries are chained, so `onRecords` never runs twice
+  // at once, and a worker waits for its own page to be taken before it reads the next one.
+  let pagesStarted = 0;
+  let delivery: Promise<void> = Promise.resolve();
+  const deliver = (batch: LogArchiveRecord[]): Promise<void> => {
+    delivery = delivery.then(async () => {
+      if (stopped || failed) return;
+      if ((await options.onRecords(batch)) === false) stopped = true;
+    });
+    return delivery;
+  };
+  const worker = async () => {
+    try {
+      while (!failed && !stopped) {
+        const home = await nextFile();
+        if (!home) return;
+        let cursor: SnapshotScanCursor | undefined;
+        let startPosition: ManifestScanPosition | undefined = home;
+        for (;;) {
+          if (failed || stopped) return;
+          // Pages are small; the deadline and the row budget bound the scan, this bounds a loop.
+          if (++pagesStarted > COUNT_PAGE_LIMIT)
+            throw new IcebergBudgetError('Archive counting scan page budget exceeded');
+          const batch: LogArchiveRecord[] = [];
+          const result = await readPage({
+            ...count,
+            cursor,
+            startPosition,
+            onlyEntry: { manifest: home.manifest, entry: home.entry },
+            visitRow: (row) => {
+              batch.push(row);
+            },
+          });
+          startPosition = undefined;
+          if (batch.length) await deliver(batch);
+          const moved =
+            result.complete ||
+            !result.nextCursor ||
+            result.nextCursor.position.manifest !== home.manifest ||
+            result.nextCursor.position.entry !== home.entry;
+          if (moved) break;
+          cursor = result.nextCursor;
+        }
+      }
+    } catch (error) {
+      // Once the caller has what it needs, a read still in flight is not needed: its failure (a
+      // deadline, a budget) does not undo the count already delivered.
+      if (stopped) return;
+      failed = true;
+      throw error;
+    }
+  };
+  await Promise.all(Array.from({ length: concurrency }, () => worker()));
+  await delivery;
+  if (!identity) throw new Error('Archive read identity unavailable');
+  return { ...identity, complete: !stopped };
+}
+/** Manifest steps the counting scan may take to locate its files. */
+const COUNT_LOCATE_CALLS = 1024;
+/** Pages the counting scan may read in all. */
+const COUNT_PAGE_LIMIT = 100_000;
+
+export interface NewestFirstReadOptions extends Omit<
+  SnapshotReadOptions,
+  'eventIds' | 'subjectIds' | 'sourceDatasets'
+> {
+  /** Exactly one dataset: order and `after` use `event_at` and event id only. */
+  sourceDataset: string;
+  /** Rows to return; one more settled row is needed to prove `hasMore`. */
+  limit: number;
+  /** Last row of the previous page: only strictly older rows are returned. */
+  after?: NewestFirstPosition;
+  /** Clock difference allowed between the `event_at` stamp and the provider ingest time. */
+  skewMs: number;
+  /**
+   * Optional cache of per-file summaries. Used only on pages that continue a cursor, to skip a
+   * file whose rows are all newer than `after`; results never depend on it.
+   */
+  fileSummaries?: FileSummaryStore;
+  /**
+   * Skip a file whose dictionary pages prove it holds no row matching `equals`. Off by default;
+   * a file the check cannot prove, or one it runs out of allowance on, is simply read.
+   */
+  dictionarySkip?: boolean;
+  /**
+   * Files at or below this size are not checked: they are fetched whole anyway, so a check would
+   * only fetch them twice. Defaults to just above the whole-object read threshold.
+   */
+  dictionaryMinFileBytes?: number;
+}
+/** Measurements of one newest-first read; numbers only, never names or keys. */
+export interface NewestFirstReadMeter {
+  /** Object-store requests the read budget admitted by the time the page was complete, all resolvers together. */
+  requests: number;
+  /** Bytes those requests reserved (failed reads keep their reservation). */
+  bytes: number;
+  /** Cached file summaries that were valid and used. */
+  summaryCacheHits: number;
+  /** Milliseconds the summary and dictionary lanes were spent (a lane that timed out counts its whole allowance). */
+  summaryLaneMs: number;
+  dictionaryLaneMs: number;
+}
+export interface NewestFirstReadResult {
+  tableUuid: string;
+  snapshotId: string | null;
+  sequenceNumber: number;
+  /** At most `limit` rows, newest first, each proven newer than every unread file. */
+  records: LogArchiveRecord[];
+  hasMore: boolean;
+  /** Candidate data files after window pruning, and how many of them were opened. */
+  filesTotal: number;
+  filesRead: number;
+  /** Files proven to add nothing (a cached summary or a dictionary), not counted in `filesRead`. */
+  filesSkipped: number;
+  /** Of those, the files the dictionary check excluded. */
+  filesDictionarySkipped: number;
+  /** Dictionary checks that could not be completed (budget, timeout, odd page) and read normally. */
+  dictionaryFallbacks: number;
+  meter: NewestFirstReadMeter;
+}
+
+/** Reads every page of one data file (a file is read only when its pages leave its own entry). */
+async function readWholeDataFile(
+  options: SnapshotPageOptions & { resolver: ReturnType<typeof safeReadResolver> },
+  file: NewestFirstFile,
+  pageSize: number,
+  budget: { pages: number; maxRows: number; seen: Set<string>; failed: boolean }
+): Promise<LogArchiveRecord[]> {
+  const out: LogArchiveRecord[] = [];
+  let cursor: SnapshotScanCursor | undefined;
+  let startPosition: ManifestScanPosition | undefined = {
+    manifest: file.manifest,
+    entry: file.entry,
+    row: 0,
+  };
+  try {
+    for (;;) {
+      // A failure elsewhere in the batch stops every file from starting another page.
+      if (budget.failed) throw new Error('Archive newest-first read aborted');
+      if (++budget.pages > 128)
+        throw new IcebergBudgetError('Archive complete scan requires a cursor');
+      const result = await readPage({
+        ...options,
+        pageSize,
+        cursor,
+        startPosition,
+        onlyEntry: { manifest: file.manifest, entry: file.entry },
+      });
+      startPosition = undefined;
+      // Charged as each page arrives (synchronously), so parallel files share one row budget.
+      for (const row of result.records) {
+        budget.seen.add(JSON.stringify([row.tenant_key, row.source_dataset, row.event_id]));
+        if (budget.seen.size > budget.maxRows)
+          throw new IcebergBudgetError('Archive materialized row budget exceeded');
+      }
+      out.push(...result.records);
+      const next = result.nextCursor?.position;
+      if (result.complete || !next || next.manifest !== file.manifest || next.entry !== file.entry)
+        return out;
+      cursor = result.nextCursor;
+    }
+  } catch (error) {
+    budget.failed = true;
+    throw error;
+  }
+}
+
+/**
+ * Newest-first page of one fixed snapshot of a Pipeline table, reading only as many data files
+ * as needed: files are opened in descending order of their `event_at` ceiling and reading stops
+ * once `limit + 1` rows are newer than every unread file. Budget exhaustion before that point
+ * throws (never a short page); `snapshotId` pins the snapshot for follow-up pages.
+ */
+export async function readSnapshotNewestFirst(
+  options: NewestFirstReadOptions
+): Promise<NewestFirstReadResult> {
+  const {
+    sourceDataset,
+    limit,
+    after,
+    skewMs,
+    fileSummaries,
+    dictionarySkip,
+    dictionaryMinFileBytes,
+    ...rest
+  } = options;
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 1000)
+    throw new Error('Invalid newest-first limit');
+  const scope: SnapshotReadOptions = {
+    ...rest,
+    sourceDatasets: [sourceDataset],
+    // `after.at + 1` must stay a safe integer; at the very top the rows' own position check decides.
+    ...(after && after.at < Number.MAX_SAFE_INTEGER
+      ? { eventAtTo: Math.min(rest.eventAtTo ?? Number.MAX_SAFE_INTEGER, after.at + 1) }
+      : {}),
+  };
+  const limits = validateRead(scope);
+  const metadata = scope.table.metadata;
+  if (inspectLogArchiveTable(metadata).mode !== 'pipeline')
+    throw new Error('Newest-first reads require a Pipeline table');
+  const { id, sequence } = snapshotIdentity(scope);
+  const base = { tableUuid: metadata['table-uuid'], snapshotId: id, sequenceNumber: sequence };
+  if (id === null)
+    return {
+      ...base,
+      records: [],
+      hasMore: false,
+      filesTotal: 0,
+      filesRead: 0,
+      filesSkipped: 0,
+      filesDictionarySkipped: 0,
+      dictionaryFallbacks: 0,
+      meter: { requests: 0, bytes: 0, summaryCacheHits: 0, summaryLaneMs: 0, dictionaryLaneMs: 0 },
+    };
+  const resolver = newResolver(scope, limits);
+  const plan = new NewestFirstPlan(
+    await collectNewestFirstFiles({
+      metadata,
+      snapshotId: id,
+      resolver,
+      skewMs,
+      eventAtFrom: scope.eventAtFrom,
+      maxFiles: limits.maxFiles,
+      manifestLookahead: normalizeArchiveReadConcurrency(scope.concurrency),
+    })
+  );
+  const rows = new NewestFirstRows(after, limits.maxRows);
+  const pageOptions = { ...scope, snapshotId: id, resolver };
+  const pageSize = Math.min(128, limits.maxRows);
+  const budget = {
+    pages: 0,
+    maxRows: limits.maxRows,
+    seen: new Set<string>(),
+    failed: false,
+  };
+  let filesRead = 0;
+  let filesSkipped = 0;
+  let filesDictionarySkipped = 0;
+  let dictionaryFallbacks = 0;
+  let summaryCacheHits = 0;
+  // Summaries are built on their own resolver: an optimisation that runs out of budget must not
+  // spend the budget the real read needs.
+  let summaryResolver: ReturnType<typeof newResolver> | undefined;
+  const summaryProfile = inspectLogArchiveTable(metadata);
+  const fresh = new Map<string, FileSummary>();
+  // Waiting on the cache or building a summary also runs the real read's clock, so all of that
+  // work shares one small allowance per request; the first timeout (or running dry) switches the
+  // optimisation off for the rest of the request.
+  // Dictionary checks have a lane of their own so a slow one never switches the summaries off.
+  // `active`/`mark` make the lanes count real time: waits that overlap (a batch runs its files in
+  // parallel) are charged once, not once per file.
+  const summaryLane = { left: FILE_SUMMARY_TOTAL_MS, used: 0, active: 0, mark: 0 };
+  const dictionaryLane = { left: DICTIONARY_TOTAL_MS, used: 0, active: 0, mark: 0 };
+  let extended = 0;
+  const cacheStep = async <T>(
+    work: () => Promise<T>,
+    lane = summaryLane
+  ): Promise<T | undefined> => {
+    const began = Date.now();
+    // Time the waits already in flight have used but not yet been charged for.
+    const allowance = lane.left - (lane.active > 0 ? began - lane.mark : 0);
+    if (allowance <= 0) return undefined;
+    if (lane.active === 0) lane.mark = began;
+    lane.active++;
+    const result = await withinMs(allowance, work());
+    lane.active--;
+    const now = Date.now();
+    // Whoever finishes first is charged the time since the last charge; the rest of an overlap
+    // is already paid for.
+    const spent = Math.max(0, now - lane.mark);
+    lane.mark = now;
+    // The read's own clock does not run while it waits on the optional work.
+    const grant = Math.min(spent, FILE_SUMMARY_TOTAL_MS + DICTIONARY_TOTAL_MS - extended);
+    extended += grant;
+    resolver.extendDeadline(grant);
+    lane.left -= spent;
+    // Reported separately from `left`: a timeout zeroes `left` but must not erase earlier waits.
+    lane.used += result === undefined ? Math.max(spent, allowance) : spent;
+    if (result === undefined) lane.left = 0;
+    return result;
+  };
+  // Dictionary checks get their own resolver and byte allowance for the same reason.
+  let dictionaryResolver: ReturnType<typeof newResolver> | undefined;
+  const dictionaryBudget: DictionaryBudget = {
+    bytesLeft: DICTIONARY_REQUEST_MAX_BYTES,
+    filesLeft: DICTIONARY_REQUEST_MAX_FILES,
+  };
+  const dictionaryMin = dictionaryMinFileBytes ?? WHOLE_OBJECT_READ_BYTES;
+  // An empty filter (`{}`) has nothing to prove: no file is opened for it.
+  const equalsFilter = LOG_ARCHIVE_EQUALS_FIELDS.some((field) => scope.equals?.[field]?.length)
+    ? scope.equals
+    : undefined;
+  const dictionaryExcludes = async (file: NewestFirstFile): Promise<boolean> => {
+    if (
+      !dictionarySkip ||
+      !equalsFilter ||
+      // Without range reads a check would fetch the whole file, and so would the real read.
+      typeof scope.store.size !== 'function' ||
+      typeof scope.store.readRange !== 'function' ||
+      file.fileSize <= dictionaryMin ||
+      dictionaryLane.left <= 0 ||
+      dictionaryBudget.bytesLeft <= 0 ||
+      dictionaryBudget.filesLeft <= 0
+    )
+      return false;
+    dictionaryBudget.filesLeft--;
+    const excluded = await cacheStep(async (): Promise<boolean | null> => {
+      try {
+        dictionaryResolver ??= newResolver(scope, limits);
+        const parquet = await dictionaryResolver.openParquet(file.path, file.fileSize);
+        if (Number(parquet.metadata.num_rows) !== file.recordCount) return false;
+        return await dictionaryExcludesFile({
+          file: parquet,
+          profile: summaryProfile,
+          equals: equalsFilter,
+          budget: dictionaryBudget,
+        });
+      } catch {
+        // Any trouble means "not proven": the file is read normally (counted once, below).
+        return null;
+      }
+    }, dictionaryLane);
+    // No answer, a failure or a late answer: the file is read normally.
+    if (excluded === undefined || excluded === null) dictionaryFallbacks++;
+    return excluded === true;
+  };
+  const cachedSummary = async (file: NewestFirstFile): Promise<FileSummary | undefined> => {
+    if (!after || !fileSummaries) return undefined;
+    const key = fileSummaryKey(file, scope.tenantKey, sourceDataset);
+    const stored = await cacheStep(() => fileSummaries.get([key]));
+    const valid = validFileSummary(stored?.get(key), file.recordCount);
+    if (valid) summaryCacheHits++;
+    return valid;
+  };
+  const builtSummary = async (file: NewestFirstFile): Promise<FileSummary | undefined> => {
+    const summary = await cacheStep(async () => {
+      summaryResolver ??= newResolver(scope, limits);
+      return summarizeDataFile({
+        resolver: summaryResolver,
+        profile: summaryProfile,
+        file,
+        tenantKey: scope.tenantKey,
+        sourceDataset,
+      });
+    });
+    if (summary) fresh.set(fileSummaryKey(file, scope.tenantKey, sourceDataset), summary);
+    return summary;
+  };
+  // A cached summary decides first (no file access); then the dictionary; a summary is built last.
+  const canSkip = async (file: NewestFirstFile): Promise<boolean> => {
+    let summary = await cachedSummary(file);
+    if (summary && after && summaryExcludes(summary, after.at)) return true;
+    if (await dictionaryExcludes(file)) {
+      filesDictionarySkipped++;
+      return true;
+    }
+    if (!summary && after && fileSummaries) summary = await builtSummary(file);
+    return summary && after ? summaryExcludes(summary, after.at) : false;
+  };
+  const finish = (page: ReturnType<NewestFirstRows['page']>) =>
+    page.state === 'ready'
+      ? {
+          ...base,
+          records: page.rows,
+          hasMore: page.hasMore,
+          filesTotal: plan.files.length,
+          filesRead,
+          filesSkipped,
+          filesDictionarySkipped,
+          dictionaryFallbacks,
+          meter: {
+            requests:
+              resolver.stats().requests +
+              (summaryResolver?.stats().requests ?? 0) +
+              (dictionaryResolver?.stats().requests ?? 0),
+            bytes:
+              resolver.stats().bytes +
+              (summaryResolver?.stats().bytes ?? 0) +
+              (dictionaryResolver?.stats().bytes ?? 0),
+            summaryCacheHits,
+            summaryLaneMs: Math.min(FILE_SUMMARY_TOTAL_MS, summaryLane.used),
+            dictionaryLaneMs: Math.min(DICTIONARY_TOTAL_MS, dictionaryLane.used),
+          },
+        }
+      : undefined;
+  for (;;) {
+    const ready = finish(rows.page(limit, plan.frontier));
+    if (ready) return ready;
+    const batch = plan.take(normalizeArchiveReadConcurrency(scope.concurrency));
+    if (!batch.length) throw new Error('Newest-first planner exhausted without a page');
+    const results = await Promise.all(
+      batch.map(async ({ file }) =>
+        (await canSkip(file)) ? null : readWholeDataFile(pageOptions, file, pageSize, budget)
+      )
+    );
+    if (fresh.size && fileSummaries) {
+      await cacheStep(async () => {
+        await fileSummaries.put(new Map(fresh));
+        return true;
+      });
+      fresh.clear();
+    }
+    // Rows enter and files complete only after the whole batch read, so a failure above never
+    // leaves a half-read file marked as read.
+    batch.forEach(({ index }, i) => {
+      const read = results[i];
+      if (read) {
+        rows.add(read);
+        filesRead++;
+      } else {
+        filesSkipped++;
+      }
+      plan.markRead(index);
+    });
+  }
 }
 
 /** Source-delete proof is private and includes expired rows, including expiry
@@ -663,8 +1536,9 @@ export interface SnapshotRowDeletePage extends Omit<SnapshotPageResult, 'records
   deletes: SnapshotRowDelete[];
 }
 
-/** Internal position planner. Ciphertext is never read unless an actual
- * equality-delete predicate requires that column. Logical expiry is a filter
+/** Internal position planner. The ciphertext column is never decoded unless
+ * an actual equality-delete predicate requires it (a small file fetched whole
+ * does carry that column's bytes in the resolver's request-local cache). Logical expiry is a filter
  * for TTL plans and never hides an erased subject's expired physical rows. */
 export async function planSnapshotRowDeletePage(
   options: SnapshotPageOptions,

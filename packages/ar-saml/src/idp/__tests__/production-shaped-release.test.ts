@@ -1,3 +1,4 @@
+import { withExplicitMappingGraphs } from '@authrim/ar-lib-field-mapping/test-support';
 /**
  * The SSO endpoints release attributes for an SP whose mapping is in the shape a deployed tenant
  * has it (see __fixtures__/production-shaped-mapping.ts): the real attribute release, identity
@@ -53,7 +54,11 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
     isShardedSessionId: vi.fn(() => true),
     resolveAuthCorePersistenceAdapterFromEnv: vi.fn(async () => mocks.core),
     requireAdminDatabaseAdapter: vi.fn(() => mocks.admin),
-    resolveRuntimeIdentityMappingBinding: vi.fn(async () => mocks.binding),
+    resolveRuntimeIdentityMappingBinding: vi.fn(async () =>
+      mocks.binding && typeof mocks.binding === 'object'
+        ? withExplicitMappingGraphs(Object.fromEntries(Object.entries(mocks.binding)), true)
+        : mocks.binding
+    ),
     resolveEffectiveSettings: vi.fn(async () => mocks.assuranceSettings),
     getLogger: () => ({
       module: () => ({ error: vi.fn(), warn: mocks.warn, info: vi.fn(), debug: vi.fn() }),
@@ -93,10 +98,6 @@ vi.mock('../signing', () => ({
   assertSAMLResponseSigningPolicy: vi.fn(),
 }));
 vi.mock('../assertion', () => ({ buildSAMLResponse: mocks.buildResponse }));
-vi.mock('../attribute-release-consent', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../attribute-release-consent')>();
-  return { ...actual, enforceSAMLAttributeReleaseConsent: vi.fn(async () => undefined) };
-});
 vi.mock('../authn-context', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../authn-context')>();
   return { ...actual, resolveSAMLAuthnContextClassRef: vi.fn(() => 'urn:test:loa:1') };
@@ -126,10 +127,10 @@ vi.mock('../error-response', async (importOriginal) => {
 
 import { handleIdPSSO } from '../sso';
 import { handleIdPInitiated } from '../idp-initiated';
+import { createSamlRequestStoreFake } from './helpers/saml-request-store-fake';
 
 const IAL1_URI = 'https://example.org/assurance/IAL1';
 const IAL2_URI = 'https://example.org/assurance/IAL2';
-const consentTransactionId = '12345678-1234-4234-8234-123456789abc';
 
 function authnRequest() {
   return `<samlp:AuthnRequest xmlns:samlp="${SAML_NAMESPACES.SAML2P}" xmlns:saml="${SAML_NAMESPACES.SAML2}" ID="_request" IssueInstant="${new Date().toISOString()}">
@@ -146,13 +147,15 @@ async function sso() {
   app.post('/sso', handleIdPSSO as never);
   const form = new FormData();
   form.set('SAMLRequest', btoa(authnRequest()));
+  // One store for the request's whole exchange (it is recorded, then used up when answered).
+  const requestStore = createSamlRequestStoreFake();
   return app.fetch(
     new Request('https://tenant.example.test/sso', { method: 'POST', body: form }),
     {
       SETTINGS: { get: vi.fn(async () => null) },
       SAML_REQUEST_STORE: {
         idFromName: vi.fn(() => ({})),
-        get: vi.fn(() => ({ fetch: vi.fn(async () => new Response('{}')) })),
+        get: vi.fn(() => ({ fetch: requestStore.fetch })),
       },
     },
     { waitUntil: vi.fn(), passThroughOnException: vi.fn(), props: {} } as never
@@ -160,16 +163,19 @@ async function sso() {
 }
 
 function idpInitiated() {
+  // The person is signed in: the first request keeps the pending sign-in and goes on at once.
+  const requestStore = createSamlRequestStoreFake();
   return handleIdPInitiated({
-    env: { STATE_STORE: {} },
+    env: {
+      STATE_STORE: {},
+      SETTINGS: { get: vi.fn(async () => null) },
+      SAML_REQUEST_STORE: {
+        idFromName: vi.fn(() => ({})),
+        get: vi.fn(() => ({ fetch: requestStore.fetch })),
+      },
+    },
     req: {
-      query: vi.fn((name: string) =>
-        name === 'sp'
-          ? PRODUCTION_SP_ENTITY_ID
-          : name === 'consent_tx'
-            ? consentTransactionId
-            : undefined
-      ),
+      query: vi.fn((name: string) => (name === 'sp' ? PRODUCTION_SP_ENTITY_ID : undefined)),
       header: vi.fn((name: string) =>
         name.toLowerCase() === 'cookie' ? 'authrim_session=x' : undefined
       ),
@@ -201,6 +207,7 @@ describe('attribute release for an SP with a deployed-tenant mapping', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     evidence.clearEvidence();
+    evidence.clearConsent();
     evidence.resetReads();
     evidence.addEvidence('ev-1', 'IAL2');
     mocks.evidenceAdapter = evidence.adapter;
@@ -227,7 +234,7 @@ describe('attribute release for an SP with a deployed-tenant mapping', () => {
     ['SP-initiated SSO', sso],
     ['IdP-initiated SSO', idpInitiated],
   ] as const)('%s', (_name, run) => {
-    it('releases mail and the multi-valued eduPersonAssurance, and not the optional attribute nobody selected', async () => {
+    it('releases mail and the multi-valued eduPersonAssurance, and not the optional attribute, for an SP that does not ask', async () => {
       const response = await run();
       expect(response.status).toBe(200);
       expect(mocks.buildErrorResponse).not.toHaveBeenCalled();
@@ -235,6 +242,19 @@ describe('attribute release for an SP with a deployed-tenant mapping', () => {
         expect.objectContaining({ name: OID_MAIL, values: ['user@example.test'] }),
         expect.objectContaining({ name: OID_EDU_PERSON_ASSURANCE, values: [IAL1_URI, IAL2_URI] }),
       ]);
+    });
+
+    it('releases the optional attribute too for a trusted SP, even one whose setting asks', async () => {
+      mocks.core = evidence.adapter;
+      evidence.trustSP(PRODUCTION_SP_ENTITY_ID, { trusted: true });
+      mocks.sp = productionSpConfig(undefined, {
+        informationReleaseConsent: { enabled: true, ask: 'every_time' },
+      });
+      const response = await run();
+      expect(response.status).toBe(200);
+      expect(releasedAttributes().map((attribute) => attribute.name)).toEqual(
+        expect.arrayContaining([OID_MAIL, OID_EDU_PERSON_ASSURANCE, OID_SURNAME])
+      );
     });
 
     it('releases neither a hidden attribute nor a hidden assurance field, and reads no evidence for it', async () => {
@@ -304,10 +324,13 @@ describe('attribute release for an SP with a deployed-tenant mapping', () => {
       });
 
     it('issues the assertion when the source profile’s rule asks for the same attribute the destination releases', async () => {
-      mocks.binding = {
-        ...productionBinding({ validationRules: [PRODUCTION_SAML_INPUT_REQUIRED_RULE] }),
-        edges: [PRODUCTION_SAML_INPUT_EDGE, ...PRODUCTION_EDGES],
-      };
+      mocks.binding = withExplicitMappingGraphs(
+        {
+          ...productionBinding({ validationRules: [PRODUCTION_SAML_INPUT_REQUIRED_RULE] }),
+          edges: [PRODUCTION_SAML_INPUT_EDGE, ...PRODUCTION_EDGES],
+        },
+        true
+      );
       const response = await run();
       expect(response.status).toBe(200);
       expect(mocks.buildErrorResponse).not.toHaveBeenCalled();
@@ -318,27 +341,30 @@ describe('attribute release for an SP with a deployed-tenant mapping', () => {
 
     it('does not mix the value of an edge that is not released into one that is (one id for two reads)', async () => {
       mocks.user = { id: 'user-a', email: 'user@example.test', locale: 'ja' };
-      mocks.binding = {
-        ...productionBinding(),
-        edges: [
-          edge(
-            {
-              namespace: 'authrim.profile',
-              path: 'email',
-              catalogEntryId: 'field.canonical.locale',
-            },
-            'urn:oid:intermediate'
-          ),
-          edge(
-            {
-              namespace: 'authrim.profile',
-              path: 'locale',
-              catalogEntryId: 'field.canonical.locale',
-            },
-            OID_EDU_PERSON_ASSURANCE
-          ),
-        ],
-      };
+      mocks.binding = withExplicitMappingGraphs(
+        {
+          ...productionBinding(),
+          edges: [
+            edge(
+              {
+                namespace: 'authrim.profile',
+                path: 'email',
+                catalogEntryId: 'field.canonical.locale',
+              },
+              'urn:oid:intermediate'
+            ),
+            edge(
+              {
+                namespace: 'authrim.profile',
+                path: 'locale',
+                catalogEntryId: 'field.canonical.locale',
+              },
+              OID_EDU_PERSON_ASSURANCE
+            ),
+          ],
+        },
+        true
+      );
       mocks.sp = requireAssuranceOnly();
       await run();
       expect(mocks.buildResponse).not.toHaveBeenCalled();
@@ -347,20 +373,23 @@ describe('attribute release for an SP with a deployed-tenant mapping', () => {
     });
 
     it('does not skip an edge whose source reference says it is a destination', async () => {
-      mocks.binding = {
-        ...productionBinding(),
-        edges: [
-          edge(
-            {
-              side: 'destination',
-              namespace: 'authrim.profile',
-              path: 'email',
-              catalogEntryId: 'field.canonical.locale',
-            },
-            OID_EDU_PERSON_ASSURANCE
-          ),
-        ],
-      };
+      mocks.binding = withExplicitMappingGraphs(
+        {
+          ...productionBinding(),
+          edges: [
+            edge(
+              {
+                side: 'destination',
+                namespace: 'authrim.profile',
+                path: 'email',
+                catalogEntryId: 'field.canonical.locale',
+              },
+              OID_EDU_PERSON_ASSURANCE
+            ),
+          ],
+        },
+        true
+      );
       mocks.sp = requireAssuranceOnly();
       await run();
       expect(mocks.buildResponse).not.toHaveBeenCalled();
@@ -371,20 +400,23 @@ describe('attribute release for an SP with a deployed-tenant mapping', () => {
     });
 
     it('does not release from a source whose classification is unknown, and says so in the audit log', async () => {
-      mocks.binding = {
-        ...productionBinding(),
-        edges: [
-          {
-            id: 'edge_unknown',
-            sourceRef: { side: 'source', namespace: 'authrim.claim', path: 'unlisted' },
-            targetRef: {
-              side: 'destination',
-              namespace: 'saml.attribute',
-              path: OID_EDU_PERSON_ASSURANCE,
+      mocks.binding = withExplicitMappingGraphs(
+        {
+          ...productionBinding(),
+          edges: [
+            {
+              id: 'edge_unknown',
+              sourceRef: { side: 'source', namespace: 'authrim.claim', path: 'unlisted' },
+              targetRef: {
+                side: 'destination',
+                namespace: 'saml.attribute',
+                path: OID_EDU_PERSON_ASSURANCE,
+              },
             },
-          },
-        ],
-      };
+          ],
+        },
+        true
+      );
       mocks.user = { id: 'user-a', email: 'user@example.test', unlisted: 'private-value' };
       mocks.sp = productionSpConfig({
         [OID_MAIL]: 'optional',

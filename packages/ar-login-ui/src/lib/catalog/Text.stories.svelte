@@ -1,9 +1,9 @@
 <script module lang="ts">
-	import { defineMeta } from '@storybook/addon-svelte-csf';
-	import Catalog from '$lib/storybook/Catalog.svelte';
-	import { blocks, screenOf } from '$lib/storybook/fixtures';
-	import RuntimeScreenHarness from '$lib/storybook/RuntimeScreenHarness.svelte';
-	import Specimen from '$lib/storybook/Specimen.svelte';
+	import { defineMeta } from '@storybook/sveltekit';
+	import Catalog from '#lib/storybook/Catalog.svelte';
+	import { blocks, screenOf } from '#lib/storybook/fixtures.js';
+	import RuntimeScreenHarness from '#lib/storybook/RuntimeScreenHarness.svelte';
+	import Specimen from '#lib/storybook/Specimen.svelte';
 
 	const { Story } = defineMeta({
 		title: 'Catalog/Text',
@@ -200,12 +200,12 @@
 			<Specimen
 				name="Info box"
 				source=".auth-info-box__label / __value"
-				where="consent (organisation), device and reauth (client)."
+				where="device and reauth (client)."
 				card
 			>
 				<div class="auth-info-box">
-					<p class="auth-info-box__label">{$LL.consent_currentOrganization()}</p>
-					<p class="auth-info-box__value">Acme Inc.</p>
+					<p class="auth-info-box__label">{$LL.consent_trustedClient()}</p>
+					<p class="auth-info-box__value">Example App</p>
 				</div>
 			</Specimen>
 		</Catalog>

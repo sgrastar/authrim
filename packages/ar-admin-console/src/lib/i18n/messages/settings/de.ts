@@ -1,9 +1,186 @@
 import type { jaSettings } from './ja';
 
 export const deSettings: Record<keyof typeof jaSettings, string> = {
-	'set.page.stayingSignedIn': 'Angemeldet bleiben',
-	'set.page.stayingSignedIn.desc':
-		'Wie lange Personen nach der Anmeldung angemeldet bleiben und wie lange ihre Apps diese Anmeldung behalten.',
+	'set.page.team': 'Administratoren',
+	'set.page.team.desc': 'Wie sich Administratoren bei dieser Konsole anmelden.',
+	'set.page.general': 'Allgemein',
+	'set.page.general.desc': 'Wie der Mandant heißt und welche Adressen er bereitstellt.',
+	'set.section.environmentBanner': 'Umgebungshinweis',
+	'set.section.environmentBanner.desc':
+		'Ein Hinweis zu dieser Umgebung oben auf den Anmeldeseiten und in dieser Konsole. Er gilt für alle Mandanten und kann nur von Plattformadministratoren geändert werden.',
+	'set.k.environment_banner.enabled': 'Umgebungshinweis anzeigen',
+	'set.k.environment_banner.enabled.desc':
+		'Zeigt oben auf den Anmeldeseiten und in der Admin-Konsole einen Hinweis zu dieser Umgebung an.',
+	'set.k.environment_banner.text': 'Text des Hinweises',
+	'set.k.environment_banner.text.desc':
+		'Der Satz, den der Hinweis zeigt: reiner Text mit bis zu 200 Zeichen, ohne HTML (zum Beispiel: Dies ist die Staging-Umgebung.). Wird in jeder Sprache ohne eigenen Text angezeigt.',
+	'set.k.environment_banner.text_localizations': 'Text je Sprache',
+	'set.k.environment_banner.text_localizations.desc':
+		'Der Text in jeder Sprache als JSON-Text (zum Beispiel {"ja": "ステージング環境です。", "en": "This is the staging environment."}). Bis zu 16 Sprachen mit je bis zu 200 Zeichen; keine Sprache ist Pflicht.',
+	'set.k.environment_banner.noindex': 'Anmeldeseiten aus Suchmaschinen heraushalten',
+	'set.k.environment_banner.noindex.desc':
+		'An: bittet Suchmaschinen, die Anmeldeseiten nicht zu indexieren. Wirkt unabhängig davon, ob der Hinweis angezeigt wird.',
+	'set.section.loginEntryPlatform': 'Aufruf der Adresse eines Mandanten',
+	'set.section.loginEntryPlatform.desc':
+		'Ob jemand, der die Adresse eines Mandanten aufruft, zuerst den Mandanten suchen muss. Gilt für alle Mandanten; nur Plattform-Administratoren können es ändern.',
+	'set.k.login-entry.mode': 'Einstieg in die Anmeldeseite',
+	'set.k.login-entry.mode.desc':
+		'„Nur Mandantenadresse“ schaltet die Mandantensuche ab: Jede Mandantenadresse, auch die später angelegter Mandanten, zeigt direkt die eigene Anmeldeseite. Die gemeinsame Anmeldeadresse behält ihre Mandantensuche. Eine Änderung erreicht die Anmeldeseiten innerhalb weniger Minuten.',
+	'set.k.login-entry.mode.tenant_only': 'Nur Mandantenadresse',
+	'set.k.login-entry.mode.discovery_optional': 'Mandantensuche optional',
+	'set.k.login-entry.mode.discovery_required': 'Mandantensuche erforderlich',
+	'set.k.login-entry.require_common_discovery_before_login': 'Zuerst den Mandanten suchen lassen',
+	'set.k.login-entry.require_common_discovery_before_login.desc':
+		'An: Wer die Anmeldeseite eines Mandanten öffnet, wird zuerst zur gemeinsamen Mandantensuche geschickt. Ohne Wirkung bei „Nur Mandantenadresse“.',
+	'set.k.login-entry.redirect_tenant_discover_to_common_entry':
+		'Mandantensuche auf die gemeinsame Seite umleiten',
+	'set.k.login-entry.redirect_tenant_discover_to_common_entry.desc':
+		'An: Die auf der Adresse eines Mandanten geöffnete Mandantensuche wechselt zur gemeinsamen Anmeldeadresse. Ohne Wirkung bei „Nur Mandantenadresse“.',
+	'set.section.tenantFinding': 'Den Mandanten finden',
+	'set.section.tenantFinding.desc':
+		'Wie jemand am gemeinsamen Einstieg seinen Mandanten findet, und was bei einem oder mehreren Kandidaten geschieht. Gilt für alle Mandanten; nur Plattform-Administratoren können es ändern.',
+	'set.section.tenantFinding.advanced':
+		'Die gemeinsame Anmeldeadresse, Überspringen der Suche bei einem Mandanten, Abgleich der E-Mail',
+	'set.section.discoveryScreen': 'Die Mandantensuch-Seite',
+	'set.section.discoveryScreen.desc':
+		'Was die Mandantensuch-Seite des gemeinsamen Einstiegs sagt und wie sie aussieht. Leere Felder übernehmen die Werte der Anmeldeseite oder den eingebauten Text.',
+	'set.section.discoveryScreen.advanced':
+		'Die Zeile über der Überschrift, der Titel des Browser-Tabs',
+	'set.k.login-entry.discovery_methods': 'Wege, den Mandanten zu finden',
+	'set.k.login-entry.discovery_methods.desc':
+		'Was die Mandantensuch-Seite anbietet. Mindestens einer ist nötig.',
+	'set.k.login-entry.selection_policy': 'Wenn Kandidaten gefunden werden',
+	'set.k.login-entry.selection_policy.desc':
+		'Ob nach dem Finden von Kandidaten (etwa über die E-Mail-Adresse) sofort weitergegangen wird oder die Person wählt.',
+	'set.k.login-entry.selection_policy.auto_if_single': 'Weiter, wenn es einen gibt',
+	'set.k.login-entry.selection_policy.always_select': 'Immer wählen lassen',
+	'set.k.login-entry.selection_policy.select_if_multiple': 'Nur bei mehreren wählen lassen',
+	'set.k.login-entry.selection_policy.manual_only':
+		'Nie automatisch entscheiden (eingeben oder wählen)',
+	'set.k.login-entry.allow_manual_tenant_entry': 'Mandanten eingeben lassen',
+	'set.k.login-entry.allow_manual_tenant_entry.desc':
+		'Eingeschaltet kann jemand, dessen Mandant nicht automatisch gefunden wurde, ihn eingeben und weitergehen.',
+	'set.k.login-entry.remember_last_tenant': 'Letzten Mandanten merken',
+	'set.k.login-entry.remember_last_tenant.desc':
+		'Eingeschaltet wird der zuletzt in einem Browser ermittelte Mandant gemerkt und beim nächsten Mal zuerst angeboten.',
+	'set.k.login-entry.redirect_default_login_to_discovery':
+		'Gemeinsame Anmeldeadresse zur Mandantensuche schicken',
+	'set.k.login-entry.redirect_default_login_to_discovery.desc':
+		'Eingeschaltet wird, wer /login des gemeinsamen Einstiegs öffnet, zur Mandantensuche geschickt. Ausgeschaltet wird das gemeinsame /login so angezeigt.',
+	'set.k.login-entry.skip_discovery_if_only_one_tenant': 'Suche bei einem Mandanten überspringen',
+	'set.k.login-entry.skip_discovery_if_only_one_tenant.desc':
+		'Eingeschaltet wird bei genau einem aktiven Mandanten die gemeinsame Mandantensuche übersprungen und dessen Anmeldeseite geöffnet.',
+	'set.k.login-entry.email_resolution_policy': 'Abgleich der E-Mail',
+	'set.k.login-entry.email_resolution_policy.desc':
+		'Wie ein Mandant aus einer E-Mail-Adresse gefunden wird. Gilt nur, solange der E-Mail-Weg eingeschaltet ist.',
+	'set.k.login-entry.email_resolution_policy.exact_email_only': 'Nur die genaue E-Mail-Adresse',
+	'set.k.login-entry.email_resolution_policy.disabled': 'Nicht verwendet',
+	'set.k.login-entry.override_enabled': 'Mandanten-Überschreibung ein',
+	'set.k.login-entry.override_enabled.desc':
+		'Bei einem Mandanten gesetzt nutzt seine eigene Adresse die Werte des Mandanten statt des Verhaltens des gemeinsamen Einstiegs. Auf der Plattform ohne Bedeutung.',
+	'set.k.tenant-discovery-ui.override_enabled': 'Überschreibung der Mandantenseite ein',
+	'set.k.tenant-discovery-ui.override_enabled.desc':
+		'Bei einem Mandanten gesetzt nutzt die für ihn gezeigte Mandantensuch-Seite seinen eigenen Text und sein Aussehen. Auf der Plattform ohne Bedeutung.',
+	'set.k.tenant-discovery-ui.inherit_from_login_ui': 'Aussehen der Anmeldeseite übernehmen',
+	'set.k.tenant-discovery-ui.inherit_from_login_ui.desc':
+		'Eingeschaltet füllt die an der eigenen Adresse eines Mandanten geöffnete Mandantensuche leere Felder aus dessen Anmeldeseite (Thema, Markenname, Logo). Der gemeinsame Eingang hat keine Anmeldeseiten-Einstellungen; leere Felder erhalten dort das eingebaute Aussehen.',
+	'set.k.tenant-discovery-ui.theme': 'Thema',
+	'set.k.tenant-discovery-ui.theme.desc':
+		'Die Farben der Mandantensuch-Seite. Leer: übernommen oder Standard.',
+	'set.k.tenant-discovery-ui.theme.': 'Übernehmen / Standard',
+	'set.k.tenant-discovery-ui.theme.light': 'Hell',
+	'set.k.tenant-discovery-ui.theme.dark': 'Dunkel',
+	'set.k.tenant-discovery-ui.theme.auto': 'Dem Gerät folgen',
+	'set.k.tenant-discovery-ui.brand_name': 'Markenname',
+	'set.k.tenant-discovery-ui.brand_name.desc':
+		'Der auf der Seite gezeigte Dienst- oder Markenname.',
+	'set.k.tenant-discovery-ui.logo_url': 'Logo-URL',
+	'set.k.tenant-discovery-ui.logo_url.desc':
+		'Die Adresse des auf der Seite gezeigten Logos (https).',
+	'set.k.tenant-discovery-ui.page_title': 'Titel des Browser-Tabs',
+	'set.k.tenant-discovery-ui.page_title.desc': 'Der Titel im Browser-Tab und im Verlauf.',
+	'set.k.tenant-discovery-ui.kicker_text': 'Zeile über der Überschrift',
+	'set.k.tenant-discovery-ui.kicker_text.desc':
+		'Eine kurze Zeile in kleiner Schrift über der Überschrift.',
+	'set.k.tenant-discovery-ui.title_text': 'Überschrift',
+	'set.k.tenant-discovery-ui.title_text.desc': 'Die Hauptüberschrift der Mandantensuch-Seite.',
+	'set.k.tenant-discovery-ui.subtitle_text': 'Erläuterung',
+	'set.k.tenant-discovery-ui.subtitle_text.desc': 'Die Erklärung unter der Überschrift.',
+	'settings.notice.discoveryManualOnly.title':
+		'Kein Weg, einen Mandanten einzugeben oder zu wählen',
+	'settings.notice.discoveryManualOnly.body':
+		'„Nie automatisch entscheiden“ wählt keinen Mandanten aus der E-Mail-Adresse. Schalten Sie Mandantencode, Mandanten-Slug oder die Liste ein, sonst erreicht niemand seinen Mandanten.',
+	'set.section.adminSignIn': 'Anmeldung der Administratoren',
+	'set.section.adminSignIn.desc':
+		'Wie lange die Administratoren dieses Mandanten angemeldet bleiben und welche Prüfungen vor einem Vorgang verlangt werden.',
+	'set.section.adminSecondFactorPlatform': 'Zweite Faktoren für Administratoren in allen Tenants',
+	'set.section.adminSecondFactorPlatform.desc':
+		'Welche Arten zweiter Faktoren Administratoren in jedem Tenant nutzen dürfen, der keine eigene Liste hat. Erlaubt man hier Authenticator-Apps (TOTP), stehen sie in allen Tenants zur Verfügung.',
+	'set.section.adminSignInPlatform': 'Anmeldung der Administratoren für alle Mandanten',
+	'set.section.adminSignInPlatform.desc':
+		'Gilt für die Administratoren aller Mandanten. Nur Plattform-Administratoren können es ändern.',
+	'set.section.adminInvitationsPlatform': 'Einladungscodes für Administratoren',
+	'set.section.adminInvitationsPlatform.desc':
+		'Ob der Code einer Administratoreinladung an eine Maschine übergeben statt per E-Mail gesendet wird. Gilt für alle Mandanten. Nur Plattformadministratoren können das ändern.',
+	'set.k.admin_invitations.code_handoff_enabled':
+		'Einladungscode an eine vertrauenswürdige Maschine übergeben',
+	'set.k.admin_invitations.code_handoff_enabled.desc':
+		'Eingeschaltet kann eine Maschinenidentität mit der dafür vorgesehenen Berechtigung eine Administratoreinladung erstellen und ihren Code in der API-Antwort statt per E-Mail erhalten. Die E-Mail-Adresse der eingeladenen Person gilt dann nicht als bestätigt. Einladungen aus dieser Konsole werden weiterhin per E-Mail gesendet. Das Einschalten verlangt eine zusätzliche Identitätsprüfung (Step-up), das Ausschalten nicht.',
+	'set.section.machineAccessPlatform': 'Maschinenzugriff auf geschützte Mandanten',
+	'set.section.machineAccessPlatform.desc':
+		'Mandanten, die eine Maschinenidentität mit Zugriff auf alle Mandanten nicht von sich aus erreicht. Gilt für alle Mandanten. Nur Plattformadministratoren können das ändern.',
+	'set.k.machine_access.all_scope_excluded_tenants':
+		'Mandanten, die eine Maschinenidentität für alle Mandanten nicht erreicht',
+	'set.k.machine_access.all_scope_excluded_tenants.desc':
+		'Mandanten-IDs, durch Kommas getrennt, zum Beispiel der Hauptmandant: default. Eine Maschinenidentität, die alle Mandanten erreicht, wird für diese Mandanten abgewiesen, es sei denn, die Identität nennt den Mandanten selbst ausdrücklich. Das Anlegen oder Löschen anderer Mandanten, das Setup-Werkzeug, diese Konsole und angemeldete Administratoren sind nicht betroffen. Leer (Standard) ändert nichts. Das Entfernen eines Mandanten aus der Liste verlangt eine zusätzliche Identitätsprüfung (Step-up), das Hinzufügen nicht. Sobald ein Mandant aufgeführt ist, wird auch die Verwaltung des Maschinenzugriffs strenger (Plattform-Prinzipale sind für solche Maschinen nicht mehr erreichbar).',
+	'settings.notice.codeHandoff.title': 'Codes werden ohne E-Mail übergeben',
+	'settings.notice.codeHandoff.body':
+		'Eine Maschine mit der Berechtigung erhält den Registrierungscode direkt. Schalten Sie das aus, wenn keine Automatisierung es braucht.',
+	'settings.stepUpCancelled':
+		'Die Identitätsprüfung wurde abgebrochen. Einige Änderungen sind noch nicht gespeichert.',
+	'set.k.session.ttl.admin_passkey': 'Anmeldedauer für Administratoren mit Passkey',
+	'set.k.session.ttl.admin_passkey.desc':
+		'Wie lange nach der Anmeldung mit einem Passkey ein Administrator erneut zur Anmeldung aufgefordert wird.',
+	'set.k.security.admin_step_up_overrides': 'Erhöhte Prüfungen je Vorgang',
+	'set.k.security.admin_step_up_overrides.desc':
+		'Vorgangsnamen mit der verlangten Prüfung (L1: ein Passkey; L2: ein Passkey und ein zweiter Faktor), zum Beispiel {"client.secret.rotate": "L2"}. Eine Stufe kann nicht unter die eingebaute fallen.',
+	'set.k.security.admin_second_factor_allowed_kinds': 'Verwendbare zweite Faktoren',
+	'set.k.security.admin_second_factor_allowed_kinds.desc':
+		'Welche zweiten Faktoren Admins zur Bestätigung sensibler Vorgänge (L2) verwenden können. Sicherheitsschlüssel und Keyring sind immer erlaubt. Erlauben Sie Authenticator-Apps, können auch Admins ohne Schlüssel L2 erfüllen; die Sicherheit sinkt jedoch, weil man dazu gebracht werden kann, den Code einzugeben. Eine Erweiterung erfordert eine zusätzliche Bestätigung.',
+	'set.kind.hardware': 'Sicherheitsschlüssel oder Keyring',
+	'set.kind.hardware.desc': 'Ein an ein Gerät gebundener Schlüssel. Immer erlaubt.',
+	'set.kind.totp': 'Authenticator-App',
+	'set.kind.totp.desc':
+		'Ein 6-stelliger Code. Er ist anfällig für Phishing: Erlauben Sie ihn nur für Admins, die keinen Schlüssel haben können.',
+	'set.section.adminSignInMethods': 'Anmeldeverfahren für Administratoren',
+	'set.section.adminSignInMethods.desc':
+		'Die Verfahren, die die Anmeldeseite der Konsole anbietet. Gilt für alle Mandanten. Nur Plattform-Administratoren können es ändern.',
+	'set.k.security.admin_sign_in_methods': 'Anmeldeverfahren',
+	'set.k.security.admin_sign_in_methods.desc':
+		'Ein Passkey ist immer verfügbar. Mit VC (Wallet) erscheint auf der Anmeldeseite „Wallet auf diesem Gerät öffnen“, sodass sich Administratoren durch Vorlegen ihres Admin-Nachweises anmelden können. Solange es aus ist, bleibt die Schaltfläche verborgen und die API lehnt Wallet-Anmeldungen ebenfalls ab.',
+	'set.method.passkey': 'Passkey',
+	'set.method.passkey.desc': 'Prüft die Person mit einem registrierten Passkey. Immer verfügbar.',
+	'set.method.vc': 'VC (Wallet)',
+	'set.method.vc.desc':
+		'Anmeldung durch Vorlegen des Admin-Nachweises aus einer Wallet. Standardmäßig aus, solange die Funktion im Aufbau ist.',
+	'set.k.security.admin_step_up_enforced':
+		'Zusätzliche Prüfungen vor Verwaltungsvorgängen verlangen',
+	'set.k.security.admin_step_up_enforced.desc':
+		'Aus entfallen die Prüfungen mit Passkey und zweitem Faktor vor sensiblen Verwaltungsvorgängen. Schalten Sie es nur während einer Migration aus; das Ausschalten selbst verlangt eine L2-Prüfung.',
+	'set.k.security.admin_keyring_dc_api': 'Keyring über den Browser vorlegen',
+	'set.k.security.admin_keyring_dc_api.desc':
+		'Wo der Browser es unterstützt, legen Administratoren ihren Keyring-Nachweis über die Digital Credentials API statt per QR-Code vor.',
+	'set.k.security.admin_last_resort_reenroll_window_seconds':
+		'Zeitraum für die Neuregistrierung nach der Notfallwiederherstellung',
+	'set.k.security.admin_last_resort_reenroll_window_seconds.desc':
+		'Wie lange ein Administrator nach der Notfallwiederherstellung, die seine zweiten Faktoren widerrufen hat, allein mit einem Passkey wieder einen ersten registrieren darf.',
+	'settings.json.object': 'Geben Sie ein JSON-Objekt ein (in geschweiften Klammern { }).',
+	'set.page.sessionProfiles': 'Sitzungsprofile',
+	'set.page.sessionProfiles.desc':
+		'Wie lange jemand nach der Anmeldung angemeldet bleibt, und Single Sign-on.',
+	'set.page.logout.desc':
+		'Wie Apps erfahren, dass sich jemand abgemeldet hat. Die Abmeldeadressen jeder App gehören zur App.',
+	'set.page.logout': 'Abmeldung',
 	'set.page.signingKeys': 'Signaturschlüssel',
 	'set.page.signingKeys.desc': 'Wie dieser Mandant seine Tokens signiert.',
 	'set.section.idTokenSigning': 'Signatur von ID-Tokens',
@@ -60,9 +237,9 @@ export const deSettings: Record<keyof typeof jaSettings, string> = {
 	'set.k.security.fapi_enabled': 'FAPI 2.0 anwenden',
 	'set.k.security.fapi_enabled.desc':
 		'Das FAPI-2.0-Sicherheitsprofil auf alle Apps des Mandanten anwenden.',
-	'set.page.appDefaults': 'App-Standards',
-	'set.page.appDefaults.desc':
-		'Diese Regeln gelten für alle Apps des Mandanten; App-Einstellungen dürfen Sicherheitsanforderungen nicht abschwächen.',
+	'set.page.tokens': 'Token und Protokolle',
+	'set.page.tokens.desc':
+		'Wie lange die Token der Apps gelten, was jede App erfüllen muss, und die Protokollvorgaben. Jede App kann sie überschreiben (eine Anforderung lässt sich nicht aufheben).',
 	'set.section.authRequests': 'Autorisierungsanfragen',
 	'set.section.authRequests.desc': 'Was die Anmeldeanfrage einer App enthalten muss.',
 	'set.section.authRequests.advanced': 'Signierte und verschlüsselte Request Objects',
@@ -143,6 +320,12 @@ export const deSettings: Record<keyof typeof jaSettings, string> = {
 	'set.k.rate_limit.email_window': 'Zeitraum, in dem gezählt wird',
 	'set.k.rate_limit.email_window.desc':
 		'Der Zeitraum, in dem die Zahl oben gezählt wird (5 bis 60 Minuten). Danach darf wieder gesendet werden.',
+	'set.section.failedSignIns': 'Fehlgeschlagene Anmeldungen',
+	'set.section.failedSignIns.desc':
+		'Sperrt ein Konto eine Zeit lang, wenn sein Passwort zu oft hintereinander falsch eingegeben wird, damit es nicht erraten werden kann.',
+	'set.k.rate_limit.auth_max_failed_attempts': 'Fehlversuche bis zur Sperre',
+	'set.k.rate_limit.auth_max_failed_attempts.desc':
+		'Falsche Passwörter (Verzeichnis-Anmeldung) innerhalb von 15 Minuten, nach denen das Konto für den Rest dieser 15 Minuten gesperrt wird (3 bis 20).',
 	'set.section.totpAttempts': 'Versuche mit der Authenticator-App',
 	'set.section.totpAttempts.desc':
 		'Begrenzt, wie oft eine Anmeldung mit einer Authenticator-App begonnen werden kann, damit die Codes nicht durch viele Versuche erraten werden.',
@@ -152,6 +335,12 @@ export const deSettings: Record<keyof typeof jaSettings, string> = {
 	'set.k.rate_limit.totp_window': 'Zeitraum, in dem gezählt wird',
 	'set.k.rate_limit.totp_window.desc':
 		'Der Zeitraum, in dem die Zahl oben gezählt wird (1 bis 60 Minuten). Danach sind wieder Versuche erlaubt.',
+	'set.k.rate_limit.email_tenant_hourly_max': 'E-Mails pro Mandant und Stunde',
+	'set.k.rate_limit.email_tenant_hourly_max.desc':
+		'Wie viele E-Mails ein Mandant pro Stunde versenden lassen kann, einschließlich Sicherheitshinweisen und Einladungen. Darüber werden die E-Mails dieses Mandanten bis zur nächsten Stunde abgelehnt. 0 schaltet die Grenze ab. Plattform-Einstellung; Standard ist 2000.',
+	'set.k.rate_limit.email_deployment_hourly_max': 'E-Mails der gesamten Umgebung pro Stunde',
+	'set.k.rate_limit.email_deployment_hourly_max.desc':
+		'Wie viele E-Mails die gesamte Umgebung pro Stunde versenden kann, einschließlich der E-Mails der Plattform selbst. Darüber werden E-Mails bis zur nächsten Stunde abgelehnt. 0 schaltet die Grenze ab. Plattform-Einstellung; Standard ist 20000.',
 	'set.section.introspection': 'Token-Introspektion',
 	'set.section.introspection.desc':
 		'Die Antwort, die ein Resource Server erhält, wenn er fragt, ob ein Token gültig ist.',
@@ -172,6 +361,8 @@ export const deSettings: Record<keyof typeof jaSettings, string> = {
 	'set.k.assurance.scim_max_ial.desc':
 		'Wie hoch ein externes System über SCIM die Identitätsvertrauensstufe einer Person angeben darf: 1 ist IAL1 (keine Identitätsprüfung), 2 ist IAL2, 3 ist IAL3. Eine Anfrage mit höherer Stufe wird abgelehnt und ändert nichts. Der Wert beginnt bei 1; SCIM kann IAL2 oder IAL3 erst angeben, wenn Sie ihn erhöhen. Bereits erfasste Stufen werden beim Senken nicht entfernt. Nicht begrenzt sind die Angaben von Administratoren, die Stufe für von der Organisation angelegte Konten und CSV-Importe.',
 	'set.page.enterprise': 'SAML',
+	'set.saml.tab.general': 'SAML allgemein',
+	'set.saml.tab.tenant': 'SAML dieses Mandanten',
 	'set.page.enterprise.desc':
 		'Legt fest, ob dieser Mandant überhaupt auf SAML antwortet, wie lange SAML-Assertions und -Anfragen gültig bleiben und womit neue SAML-Anbieter beginnen. Anbieter (IdPs und SPs) werden vorerst noch auf der SAML-Seite der bisherigen Verwaltungsoberfläche registriert.',
 	'set.section.samlService': 'SAML-Dienst',
@@ -192,7 +383,7 @@ export const deSettings: Record<keyof typeof jaSettings, string> = {
 	'set.section.samlProviderDefaults': 'Standards für neue Anbieter',
 	'set.section.samlProviderDefaults.desc':
 		'Was ein SAML-Anbieter erhält, wenn er hinzugefügt oder seine Metadaten importiert werden und nichts anderes vorgibt. Bestehende Anbieter ändern sich nicht.',
-	'set.section.samlProviderDefaults.advanced': 'Bindings',
+	'set.section.samlProviderDefaults.advanced': 'Bindungen',
 	'set.k.federation.saml_nameid_format': 'NameID-Format',
 	'set.k.federation.saml_nameid_format.desc':
 		'Das NameID-Format, das ein Anbieter erhält, wenn seine Metadaten keines nennen. Ein Anbieterprofil mit eigenem Format (etwa strict) behält es. Persistent gibt jedem Dienst eine eigene Kennung und schützt so die Privatsphäre.',
@@ -204,16 +395,16 @@ export const deSettings: Record<keyof typeof jaSettings, string> = {
 	'set.k.federation.saml_sso_binding.desc':
 		'Das Binding, über das ein neuer externer Identitätsanbieter angemeldet wird, wenn seine Metadaten beide anbieten oder keines nennen. HTTP-Redirect sendet eine signierte Anfrage, HTTP-POST eine unsignierte.',
 	'set.k.federation.saml_sso_binding.HTTP-POST': 'HTTP-POST',
-	'set.k.federation.saml_sso_binding.HTTP-Redirect': 'HTTP-Redirect',
+	'set.k.federation.saml_sso_binding.HTTP-Redirect': 'HTTP-Weiterleitung',
 	'set.k.federation.saml_slo_binding': 'Binding der Abmeldung',
 	'set.k.federation.saml_slo_binding.desc':
 		'Das Standard-Binding für Abmeldeanfragen, verwendet, wenn die Metadaten beide anbieten oder keines nennen. Ein Anbieterprofil mit eigenem Binding (das Profil legacy) behält es.',
 	'set.k.federation.saml_slo_binding.HTTP-POST': 'HTTP-POST',
-	'set.k.federation.saml_slo_binding.HTTP-Redirect': 'HTTP-Redirect',
+	'set.k.federation.saml_slo_binding.HTTP-Redirect': 'HTTP-Weiterleitung',
 	'set.section.samlInstitution': 'Einrichtung',
 	'set.section.samlInstitution.desc':
 		'Die Einrichtung, für die dieser Mandant steht: die Domains, unter denen seine Kennungen ausgestellt werden, und ihr Name. Nur die Plattform kann sie ändern; Administratoren des Mandanten können sie lesen. Solange nichts gesetzt ist, ändern sich SAML-Assertions und Metadaten nicht.',
-	'set.k.institution.scopes': 'Scopes',
+	'set.k.institution.scopes': 'Bereiche',
 	'set.k.institution.scopes.desc':
 		'Domainnamen, durch Kommas getrennt; der erste ist der Standard (zum Beispiel example.ac.jp,med.example.ac.jp). Kleingeschrieben, ohne Platzhalter, höchstens 20. Sobald gesetzt, enthalten SAML-Assertions eduPersonScopedAffiliation und eduPersonPrincipalName nur unter diesen Domains: Ein Wert unter einer anderen Domain wird weggelassen und im Auditlog festgehalten, ein Wert ohne Domain erhält den Standard. Die Metadaten führen sie auf (shibmd:Scope), und einem Dienstanbieter kann der Standard als schacHomeOrganization mitgegeben werden. Ändern Sie sie nicht, solange Dienstanbieter sich auf die alten verlassen: Sie behalten die Metadaten bis zu einen Tag. OIDC ist nicht betroffen.',
 	'set.k.institution.display_names': 'Namen',
@@ -251,9 +442,9 @@ export const deSettings: Record<keyof typeof jaSettings, string> = {
 	'set.k.session.backchannel_retry_backoff_multiplier':
 		'Faktor, um den die Zeit zwischen Wiederholungen wächst',
 
-	'set.k.identity_mapping.oidc_default_set_id': 'Standard-Mapping-Set (OIDC)',
+	'set.k.identity_mapping.oidc_default_set_id': 'Standard-Mapping (OIDC)',
 	'set.k.identity_mapping.oidc_default_set_id.desc':
-		'Die ID des Mapping-Sets für Apps dieses Bereichs, die kein eigenes gewählt haben. Nicht gesetzt bedeutet: kein Standard, es wird kein Mapping angewendet. Ein Tenant kann none eintragen, um auch den Standard der Plattform nicht zu verwenden. Es kann nur ein aktives Mapping-Set angegeben werden. Apps ohne eigenes Mapping-Set verwenden ihn für ID-Token, UserInfo und Zustimmungsbildschirm; eine App kann mit ihrem eigenen none aussteigen. Ist das genannte Mapping-Set nicht nutzbar (gelöscht, inaktiv, ungültig), können sich diese Apps nicht anmelden, bis es korrigiert oder der Wert gelöscht wird.',
+		'Die ID des Mappings für Apps dieses Bereichs, die kein eigenes gewählt haben. Nicht gesetzt bedeutet: kein Standard, es wird kein Mapping angewendet. Ein Tenant kann none eintragen, um auch den Standard der Plattform nicht zu verwenden. Es kann nur ein aktives Mapping angegeben werden. Apps ohne eigenes Mapping verwenden ihn für ID-Token, UserInfo und Zustimmungsbildschirm; eine App kann mit ihrem eigenen none aussteigen. Ist das genannte Mapping nicht nutzbar (gelöscht, inaktiv, ungültig), können sich diese Apps nicht anmelden, bis es korrigiert oder der Wert gelöscht wird.',
 
 	'set.k.bulk_apply.max_tenants_per_request': 'Sammelanwendung: Tenants pro Anfrage',
 	'set.k.bulk_apply.max_tenants_per_request.desc':
@@ -263,21 +454,89 @@ export const deSettings: Record<keyof typeof jaSettings, string> = {
 	'set.k.bulk_apply.max_keys_per_request.desc':
 		'Die höchste Zahl an Einstellungen (gesetzte oder gelöschte Schlüssel, über alle Kategorien), die eine Sammelanwendung enthalten darf. Wird auf 1 bis 100 begrenzt. Plattformeinstellung; Standard 20.',
 
-	'set.k.identity_mapping.reference_scan_tenant_limit': 'Nutzungssuche des Mapping-Sets: Tenants',
+	'set.k.tenant_backup.boundary_deadline': 'Zeitfenster des Backup-Snapshots',
+	'set.k.tenant_backup.boundary_deadline.desc':
+		'Die längste Zeit, die ein Tenant-Backup die Schreibvorgänge des Tenants anhalten darf, während es seinen Snapshot erstellt. Schreibvorgänge werden nur abgelehnt, bis der Snapshot steht, meist wenige Sekunden; das Zeitfenster zählt, wenn ein Backup mittendrin abbricht, denn dann bleiben Schreibvorgänge bis zu seinem Ende abgelehnt. Wählen Sie ein längeres Fenster, wenn Backups mit backup_boundary_not_held fehlschlagen. Plattformeinstellung; Standard 5 Sekunden.',
+	'set.k.tenant_backup.boundary_deadline.5s': '5 Sekunden',
+	'set.k.tenant_backup.boundary_deadline.15s': '15 Sekunden',
+	'set.k.tenant_backup.boundary_deadline.60s': '60 Sekunden',
+	'set.k.tenant_backup.export_notice_ttl': 'Backup-Ankündigung an Hintergrundarbeit',
+	'set.k.tenant_backup.export_notice_ttl.desc':
+		'Bevor ein Tenant-Backup seinen Snapshot erstellt, bittet es die Hintergrundarbeit (geplante Protokollwartung und andere geplante Aufgaben), ihre Schreibvorgänge auszusetzen, damit der Snapshot nicht auf sie warten muss. Anfragen von Benutzern werden nie angehalten. So lange gilt die Ankündigung, wenn das Backup sie nicht mehr erneuert; die Hintergrundarbeit des Tenants und die der ganzen Umgebung wartet höchstens so lange. Aus sendet keine Ankündigung. Plattformeinstellung; Standard 2 Minuten.',
+	'set.k.tenant_backup.export_notice_ttl.off': 'Aus',
+	'set.k.tenant_backup.export_notice_ttl.1m': '1 Minute',
+	'set.k.tenant_backup.export_notice_ttl.2m': '2 Minuten',
+	'set.k.tenant_backup.export_notice_ttl.5m': '5 Minuten',
+	'set.k.tenant_backup.export_notice_ttl.10m': '10 Minuten',
+	'set.k.tenant_backup.export_notice_max_wait': 'Backup-Wartezeit auf Hintergrundarbeit',
+	'set.k.tenant_backup.export_notice_max_wait.desc':
+		'Wie lange ein Tenant-Backup nach seiner Ankündigung darauf wartet, dass bereits begonnene Schreibvorgänge der Hintergrundarbeit enden. Danach erstellt es seinen Snapshot wie ohne Ankündigung. Plattformeinstellung; Standard 2 Minuten.',
+	'set.k.tenant_backup.export_notice_max_wait.30s': '30 Sekunden',
+	'set.k.tenant_backup.export_notice_max_wait.1m': '1 Minute',
+	'set.k.tenant_backup.export_notice_max_wait.2m': '2 Minuten',
+	'set.k.tenant_backup.export_notice_max_wait.5m': '5 Minuten',
+
+	'set.k.tenant_capabilities.webhooks': 'Tenants dürfen Webhooks nutzen',
+	'set.k.tenant_capabilities.webhooks.desc':
+		'Aus: Tenants können Webhooks nicht über die Admin-API verwalten, und für Tenants wird kein Webhook zugestellt. Ereignisse, die in dieser Zeit auftreten, werden verworfen und nicht nachgeliefert. Fällige Konto-Webhook-Ereignisse in der Warteschlange werden bei der Verarbeitung verworfen und im Systemprotokoll festgehalten (webhook.outbox.dropped); Ereignisse, die beim Wiedereinschalten noch warten, werden zugestellt. Plattformadministratoren sind an der Admin-API ausgenommen. Eine Änderung wirkt nach etwa einer Minute. Standardmäßig an.',
+
+	'set.k.tenant_capabilities.dynamic_client_registration':
+		'Tenants dürfen die dynamische Client-Registrierung nutzen',
+	'set.k.tenant_capabilities.dynamic_client_registration.desc':
+		'Aus: Die öffentliche Registrierung (POST /register), die Client-Konfigurationsendpunkte und Initial Access Tokens werden abgelehnt, und die Discovery veröffentlicht den Registrierungsendpunkt nicht mehr. Tenants können auch ihre Einstellungen zur dynamischen Client-Registrierung nicht ändern. Standardmäßig an.',
+
+	'set.k.tenant_capabilities.external_plugins': 'Tenants dürfen externe Plugins nutzen',
+	'set.k.tenant_capabilities.external_plugins.desc':
+		'Aus: Für Tenants wird nichts aus externen Plugins ausgeführt, und niemand kann ein externes Plugin aktivieren (auch Plattformadministratoren nicht). Tenants können Zugangsdaten und Plugin-Einstellungen nicht ändern; Plattformadministratoren können Zugangsdaten und Einstellungen weiter verwalten, aber für Tenants läuft nichts. Eingebaute Plugins (E-Mail-Benachrichtiger, CAPTCHA, TOTP) sind nicht betroffen. Das Stoppen übernimmt ein periodischer Job Tenant für Tenant und kann bei vielen Tenants mehrere Minuten oder länger dauern. Eine Wiederherstellung aus einem Tenant-Backup stellt externe Plugin-Installationen nicht wieder her. Standardmäßig an.',
+
+	'set.k.tenant_capabilities.bulk_jobs': 'Tenants dürfen Massenjobs ausführen',
+	'set.k.tenant_capabilities.bulk_jobs.desc':
+		'Aus: Weder Tenants noch Plattformadministratoren können Massenjobs anlegen (Benutzerimport, Massenänderung, Berichtserstellung, Massenmitglieder einer Organisation). Wartende Jobs starten nicht, sondern enden als blockiert und müssen nach dem Wiedereinschalten neu angelegt werden. Vorhandene Jobs und ihre Ergebnisse bleiben lesbar. Standardmäßig an.',
+
+	'set.k.tenant_capabilities.admin_sent_email':
+		'Tenant-Administratoren dürfen E-Mail versenden lassen',
+	'set.k.tenant_capabilities.admin_sent_email.desc':
+		'Aus: Ein Administrator eines Tenants kann den Dienst nicht mehr auffordern, E-Mail zu senden: die Aktion „E-Mail senden“ für einen Benutzer, Registrierungseinladungen an eine E-Mail-Adresse, per E-Mail zugestellte Admin-Einladungen (Anlegen und erneut Senden) und die Test-E-Mail eines E-Mail-Provider-Plugins. Admin-Einladungen, deren Code in der API-Antwort übergeben wird (code_delivery response), senden keine E-Mail und sind nicht betroffen; ebenso wenig E-Mails aus Endnutzer-Abläufen (Anmeldecodes, Bestätigung). Plattformadministratoren sind an der Admin-API ausgenommen. Standardmäßig an.',
+
+	'set.k.tenant_capabilities.machine_credentials':
+		'Tenant-Administratoren dürfen Maschinenzugangsdaten ausstellen',
+	'set.k.tenant_capabilities.machine_credentials.desc':
+		'Aus: Tenant-Administratoren können keine neuen langlebigen Maschinenzugangsdaten ausstellen: Anlegen, Rotieren oder Wiederaktivieren von Maschinenzugangs-Principals und -Zugangsdaten (einschließlich Änderungen von Berechtigungen, Tenants oder Gültigkeit), Anlegen von SCIM-Tokens sowie Anlegen oder Rotieren von Check-API-Schlüsseln. Auflisten, Widerrufen, Deaktivieren und Löschen bleiben möglich. Bereits ausgestellte Zugangsdaten gelten weiter, bis sie widerrufen werden oder ablaufen. Plattformadministratoren sind an der Admin-API ausgenommen. Standardmäßig an.',
+
+	'set.k.tenant_capabilities.email_provider_config':
+		'Tenant-Administratoren dürfen den E-Mail-Provider ändern',
+	'set.k.tenant_capabilities.email_provider_config.desc':
+		'Aus: Tenant-Administratoren können nicht ändern, über welchen Provider oder Absender die E-Mail des Tenants läuft: die E-Mail-Einstellungen des Tenants (Provider-Reihenfolge) sowie Konfiguration, Zurücksetzen und Aktivieren der integrierten E-Mail-Notifier-Plugins. Lesen und das Deaktivieren eines Notifier-Plugins bleiben möglich. Plattformadministratoren sind an der Admin-API ausgenommen. Standardmäßig an.',
+
+	'set.k.tenant_capabilities.directory_connectors':
+		'Tenant-Administratoren dürfen Verzeichnis-Connectors konfigurieren',
+	'set.k.tenant_capabilities.directory_connectors.desc':
+		'Aus: Tenant-Administratoren können nicht veranlassen, dass die Plattform einen von ihnen gewählten Verzeichnis-Connector-Endpunkt aufruft: Speichern der Connector-Einstellungen (außer einem Speichern, das nur Connectors entfernt, die Verzeichnis-Anmeldung ausschaltet oder die gespeicherten Connectors unverändert lässt), Ausstellen und Rotieren von Connector-Secrets und die Integritätsprüfung des Connectors. Lesen bleibt möglich. Bereits konfigurierte Connectors funktionieren weiter. Plattformadministratoren sind an der Admin-API ausgenommen. Eine Wiederherstellung aus einem Tenant-Backup stellt die Connector-Einstellungen nicht wieder her, solange die Option aus ist, außer ein Plattformadministrator hat sie angefordert. Standardmäßig an.',
+
+	'set.k.tenant_capabilities.external_identity_providers':
+		'Tenant-Administratoren dürfen externe Identitätsanbieter konfigurieren',
+	'set.k.tenant_capabilities.external_identity_providers.desc':
+		'Aus: Tenant-Administratoren können externe Identitätsanbieter nicht hinzufügen oder ändern (Erstellen, Aktualisieren, OIDC-Discovery und dynamische Client-Registrierung beim Anbieter). Lesen und Löschen bleiben möglich. Bereits konfigurierte Anbieter funktionieren weiter. Plattformadministratoren sind an der Admin-API ausgenommen. Eine Wiederherstellung aus einem Tenant-Backup stellt externe Identitätsanbieter nicht wieder her, solange die Option aus ist, außer ein Plattformadministrator hat sie angefordert. Standardmäßig an.',
+
+	'set.k.tenant_capabilities.saml_metadata_url':
+		'Tenant-Administratoren dürfen SAML-Metadaten von einer URL abrufen',
+	'set.k.tenant_capabilities.saml_metadata_url.desc':
+		'Aus: Tenant-Administratoren können nicht veranlassen, dass die Plattform SAML-Metadaten von einer von ihnen gewählten URL abruft oder eine neue URL für späteres Abrufen speichert: Metadaten-Vorschau, Import, Aktualisierung und Zertifikatsvorschau mit URL sowie das Speichern eines SAML-Anbieters oder einer Föderationsquelle mit neuer oder geänderter Metadaten-URL. Das Einfügen von Metadaten-XML, das Beibehalten oder Löschen einer gespeicherten URL, Lesen und Löschen bleiben möglich. Bereits gespeicherte URLs werden weiter automatisch aktualisiert. Plattformadministratoren sind an der Admin-API ausgenommen. Eine Wiederherstellung aus einem Tenant-Backup stellt Anbieter und Quellen mit Metadaten-URL nicht wieder her, solange die Option aus ist, außer ein Plattformadministrator hat sie angefordert. Standardmäßig an.',
+
+	'set.k.identity_mapping.reference_scan_tenant_limit': 'Nutzungssuche des Mappings: Tenants',
 	'set.k.identity_mapping.reference_scan_tenant_limit.desc':
-		'Die höchste Zahl von Tenants, deren Apps gelesen werden, wenn die Stellen gesucht werden, die ein Mapping-Set der Plattform verwenden. Jeder Tenant ist ein Datenbankzugriff; bei mehr Tenants gilt der Rest als nicht geprüft, und Löschen oder Deaktivieren des Sets wird abgelehnt. Zwischen 1 und 1000. Plattformeinstellung; standardmäßig 200.',
+		'Die höchste Zahl von Tenants, deren Apps gelesen werden, wenn die Stellen gesucht werden, die ein Mapping der Plattform verwenden. Jeder Tenant ist ein Datenbankzugriff; bei mehr Tenants gilt der Rest als nicht geprüft, und Löschen oder Deaktivieren des Sets wird abgelehnt. Zwischen 1 und 1000. Plattformeinstellung; standardmäßig 200.',
 
 	'set.k.identity_mapping.reference_scan_row_limit':
-		'Nutzungssuche des Mapping-Sets: Zeilen pro Stelle',
+		'Nutzungssuche des Mappings: Zeilen pro Stelle',
 	'set.k.identity_mapping.reference_scan_row_limit.desc':
-		'Die höchste Zahl von Zeilen, die aus einer Stelle gelesen werden (Tenant-Standards, Apps eines Tenants, SAML-Anbieter eines Tenants), wenn die Nutzung eines Mapping-Sets gesucht wird. Eine größere Stelle wird abgeschnitten, und die Anzahl gilt als Untergrenze. Zwischen 10 und 5000. Plattformeinstellung; standardmäßig 500.',
+		'Die höchste Zahl von Zeilen, die aus einer Stelle gelesen werden (Tenant-Standards, Apps eines Tenants, SAML-Anbieter eines Tenants), wenn die Nutzung eines Mappings gesucht wird. Eine größere Stelle wird abgeschnitten, und die Anzahl gilt als Untergrenze. Zwischen 10 und 5000. Plattformeinstellung; standardmäßig 500.',
 
-	'set.k.identity_mapping.reference_scan_concurrency':
-		'Nutzungssuche des Mapping-Sets: Parallelität',
+	'set.k.identity_mapping.reference_scan_concurrency': 'Nutzungssuche des Mappings: Parallelität',
 	'set.k.identity_mapping.reference_scan_concurrency.desc':
-		'Wie viele Tenants gleichzeitig gelesen werden, wenn die Nutzung eines Mapping-Sets der Plattform gesucht wird. Zwischen 1 und 16. Plattformeinstellung; standardmäßig 8.',
+		'Wie viele Tenants gleichzeitig gelesen werden, wenn die Nutzung eines Mappings der Plattform gesucht wird. Zwischen 1 und 16. Plattformeinstellung; standardmäßig 8.',
 
-	'set.k.identity_mapping.reference_display_limit': 'Nutzung des Mapping-Sets: angezeigte Verweise',
+	'set.k.identity_mapping.reference_display_limit': 'Nutzung des Mappings: angezeigte Verweise',
 	'set.k.identity_mapping.reference_display_limit.desc':
 		'Wie viele Verweise die Nutzungsantwort und die Ablehnung eines Löschens auflisten; die Anzahl ist immer die gesamte. Zwischen 1 und 100. Plattformeinstellung; standardmäßig 20.',
 
@@ -343,5 +602,43 @@ export const deSettings: Record<keyof typeof jaSettings, string> = {
 	'persona.support': 'Support (eingeschränkt)',
 	'persona.support.desc': 'Hilft nur Benutzern (entsperren, abmelden). Sieht keine Einstellungen.',
 	'persona.viewer': 'Lesezugriff (eingeschränkt)',
-	'persona.viewer.desc': 'Sieht Benutzer, Apps und Einstellungen und ändert nichts.'
+	'persona.viewer.desc': 'Sieht Benutzer, Apps und Einstellungen und ändert nichts.',
+	// The platform's Default methods and the profile switches (platform profile pages).
+	'set.k.authentication-methods.passkey.signup_enabled': 'Passkey: Registrierung',
+	'set.k.authentication-methods.passkey.login_enabled': 'Passkey: Anmeldung',
+	'set.k.authentication-methods.passkey.reauth_enabled': 'Passkey: Erneute Anmeldung',
+	'set.k.authentication-methods.passkey.account_link_enabled': 'Passkey: Kontoverknüpfung',
+	'set.k.authentication-methods.email_otp.signup_enabled': 'Einmalcode per E-Mail: Registrierung',
+	'set.k.authentication-methods.email_otp.login_enabled': 'Einmalcode per E-Mail: Anmeldung',
+	'set.k.authentication-methods.email_otp.reauth_enabled':
+		'Einmalcode per E-Mail: Erneute Anmeldung',
+	'set.k.authentication-methods.email_otp.account_link_enabled':
+		'Einmalcode per E-Mail: Kontoverknüpfung',
+	'set.k.authentication-methods.totp.signup_enabled': 'Authenticator-App (TOTP): Registrierung',
+	'set.k.authentication-methods.totp.login_enabled': 'Authenticator-App (TOTP): Anmeldung',
+	'set.k.authentication-methods.totp.reauth_enabled': 'Authenticator-App (TOTP): Erneute Anmeldung',
+	'set.k.authentication-methods.totp.account_link_enabled':
+		'Authenticator-App (TOTP): Kontoverknüpfung',
+	'set.k.authentication-methods.did.login_enabled': 'DID: Anmeldung',
+	'set.k.authentication-methods.directory_password.enabled': 'Directory Password: Anmeldung',
+	'set.k.authentication-methods.guest.login_enabled': 'Gastanmeldung zulassen',
+	'set.k.authentication-methods.passkey.guest_upgrade_enabled': 'Gastkonto mit Passkey umwandeln',
+	'set.k.authentication-methods.email_otp.guest_upgrade_enabled':
+		'Gastkonto mit E-Mail-Einmalcode umwandeln',
+	'set.k.authentication-methods.totp.preset': 'Voreinstellung der Authenticator-App',
+	'set.k.authentication-methods.totp.preset.compatible': 'Kompatibel',
+	'set.k.authentication-methods.totp.preset.strong': 'Stark',
+	'set.k.authentication-methods.totp.default_acr': 'ACR einer Anmeldung mit Authenticator-App',
+	'set.k.profiles.method.tenant_change_allowed':
+		'Mandanten dürfen Methodenprofile der Plattform ändern',
+	'set.k.profiles.method.tenant_create_allowed':
+		'Mandanten dürfen eigene Methodenprofile erstellen',
+	'set.k.profiles.method.default_locked':
+		'Default-Methoden sperren (Werte der Mandanten gelten nicht)',
+	'set.k.profiles.session.tenant_change_allowed':
+		'Mandanten dürfen Sitzungsprofile der Plattform ändern',
+	'set.k.profiles.session.tenant_create_allowed':
+		'Mandanten dürfen eigene Sitzungsprofile erstellen',
+	'set.k.profiles.session.default_locked':
+		'Default-Sitzungsregeln sperren (Werte der Mandanten gelten nicht)'
 };

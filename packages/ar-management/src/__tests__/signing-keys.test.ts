@@ -8,13 +8,23 @@
  */
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+
+const stepUp = vi.hoisted(() => ({ gate: vi.fn(async (): Promise<Response | null> => null) }));
+vi.mock('../admin-step-up-gate', () => ({
+  requireAdminStepUp: stepUp.gate,
+  refuseAdminFreshAuth: vi.fn(),
+}));
 import { Hono } from 'hono';
 import type { Env, AdminAuthContext } from '@authrim/ar-lib-core';
 import {
   adminSigningKeysStatusHandler,
   adminSigningKeysRotateHandler,
   adminSigningKeysEmergencyRotateHandler,
+  adminVcIssuerKeyRevokeHandler,
 } from '../signing-keys';
+
+// Admin operations are recorded through the forwarding shim (see the helper).
+vi.mock('../admin-operation-audit', () => import('./helpers/legacy-admin-audit-shim'));
 
 const audit = vi.hoisted(() => ({ write: vi.fn(async () => {}) }));
 vi.mock('@authrim/ar-lib-core', async (importOriginal) => ({
@@ -574,5 +584,186 @@ describe('Signing Keys Admin API', () => {
       // Verify KeyManager RPC was called for status
       expect(keyManager.getStatusRpc).toHaveBeenCalled();
     });
+  });
+  describe('admin step-up on rotation', () => {
+    const refusal = () =>
+      new Response(JSON.stringify({ error: 'step_up_required' }), {
+        status: 403,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    const post = (path: string, body: unknown, env: Env) =>
+      createTestApp().fetch(
+        new Request(`http://localhost/api/admin/signing-keys/${path}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        }),
+        env
+      );
+
+    it('rotates only after the gate lets the request through', async () => {
+      const env = createMockEnv();
+      const response = await post('rotate', {}, env);
+
+      expect(response.status).toBe(200);
+      expect(stepUp.gate).toHaveBeenCalledTimes(1);
+      expect(stepUp.gate).toHaveBeenCalledWith(expect.anything(), {
+        operation: 'signing_key.rotate',
+        targetTenantId: 'default',
+        params: { mode: 'normal' },
+      });
+    });
+
+    it('does not rotate when step-up is refused', async () => {
+      stepUp.gate.mockResolvedValueOnce(refusal());
+      const env = createMockEnv();
+      const response = await post('rotate', {}, env);
+
+      expect(response.status).toBe(403);
+      expect(await response.json()).toEqual({ error: 'step_up_required' });
+      expect(env.KEY_MANAGER.get).not.toHaveBeenCalled();
+    });
+
+    it('binds the emergency rotation to its reason', async () => {
+      const env = createMockEnv();
+      const response = await post(
+        'emergency-rotate',
+        { reason: 'Key compromise detected in audit' },
+        env
+      );
+
+      expect(response.status).toBe(200);
+      expect(stepUp.gate).toHaveBeenCalledWith(expect.anything(), {
+        operation: 'signing_key.rotate',
+        targetTenantId: 'default',
+        params: { mode: 'emergency', reason: 'Key compromise detected in audit' },
+      });
+    });
+
+    it('does not run an emergency rotation when step-up is refused', async () => {
+      stepUp.gate.mockResolvedValueOnce(refusal());
+      const env = createMockEnv();
+      const response = await post(
+        'emergency-rotate',
+        { reason: 'Key compromise detected in audit' },
+        env
+      );
+
+      expect(response.status).toBe(403);
+      expect(env.KEY_MANAGER.get).not.toHaveBeenCalled();
+    });
+
+    it('does not spend a receipt on an emergency rotation without a valid reason', async () => {
+      const env = createMockEnv();
+      const response = await post('emergency-rotate', { reason: 'short' }, env);
+
+      expect(response.status).toBeGreaterThanOrEqual(400);
+      expect(response.status).toBeLessThan(500);
+      expect(stepUp.gate).not.toHaveBeenCalled();
+    });
+  });
+});
+
+describe('POST /api/admin/signing-keys/vc/:kid/revoke', () => {
+  function createRevokeApp(result: { revoked: boolean; replacedBy?: string }) {
+    const revokeVcIssuerKeyRpc = vi.fn().mockResolvedValue(result);
+    const env = createMockEnv();
+    (env.KEY_MANAGER.get as ReturnType<typeof vi.fn>).mockReturnValue({ revokeVcIssuerKeyRpc });
+    const app = new Hono<{
+      Bindings: Env;
+      Variables: { adminAuth: AdminAuthContext; tenantId: string };
+    }>();
+    app.use('/api/admin/*', async (c, next) => {
+      c.set('adminAuth', { userId: 'test-admin', authMethod: 'bearer', roles: ['admin'] });
+      c.set('tenantId', 'default');
+      await next();
+    });
+    app.post('/api/admin/signing-keys/vc/:kid/revoke', adminVcIssuerKeyRevokeHandler);
+    return { app, env, revokeVcIssuerKeyRpc };
+  }
+
+  function revokeRequest(kid: string, body: unknown) {
+    return new Request(`http://localhost/api/admin/signing-keys/vc/${kid}/revoke`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+  });
+
+  it('revokes a retired key through the tenant KeyManager', async () => {
+    const { app, env, revokeVcIssuerKeyRpc } = createRevokeApp({ revoked: true });
+    const response = await app.fetch(
+      revokeRequest('vc-key-1', { reason: 'Leaked in a support bundle' }),
+      env
+    );
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ success: true, revokedKeyId: 'vc-key-1' });
+    expect(revokeVcIssuerKeyRpc).toHaveBeenCalledWith('vc-key-1', 'Leaked in a support bundle');
+    expect(env.KEY_MANAGER.idFromName).toHaveBeenCalledWith('default-v3');
+  });
+
+  it('reports the replacement when the active key was revoked', async () => {
+    const { app, env } = createRevokeApp({ revoked: true, replacedBy: 'vc-key-2' });
+    const response = await app.fetch(
+      revokeRequest('vc-key-1', { reason: 'Active key compromised' }),
+      env
+    );
+
+    expect(await response.json()).toMatchObject({ revokedKeyId: 'vc-key-1', newKeyId: 'vc-key-2' });
+  });
+
+  it('returns 404 for an unknown kid', async () => {
+    const { app, env } = createRevokeApp({ revoked: false });
+    const response = await app.fetch(
+      revokeRequest('missing', { reason: 'Leaked in a support bundle' }),
+      env
+    );
+
+    expect(response.status).toBe(404);
+  });
+
+  it('requires a reason of at least 10 characters before touching the KeyManager', async () => {
+    const { app, env, revokeVcIssuerKeyRpc } = createRevokeApp({ revoked: true });
+    const response = await app.fetch(revokeRequest('vc-key-1', { reason: 'short' }), env);
+
+    expect(response.status).toBe(400);
+    expect(revokeVcIssuerKeyRpc).not.toHaveBeenCalled();
+    expect(stepUp.gate).not.toHaveBeenCalled();
+  });
+
+  it('binds the step-up to the kid and the reason', async () => {
+    const { app, env } = createRevokeApp({ revoked: true });
+    await app.fetch(revokeRequest('vc-key-1', { reason: 'Leaked in a support bundle' }), env);
+
+    expect(stepUp.gate).toHaveBeenCalledTimes(1);
+    expect(stepUp.gate).toHaveBeenCalledWith(expect.anything(), {
+      operation: 'signing_key.rotate',
+      targetTenantId: 'default',
+      targetIds: ['vc-key-1'],
+      params: { mode: 'vc_issuer_revoke', reason: 'Leaked in a support bundle' },
+    });
+  });
+
+  it('does not revoke when step-up is refused', async () => {
+    stepUp.gate.mockResolvedValueOnce(
+      new Response(JSON.stringify({ error: 'step_up_required' }), { status: 403 })
+    );
+    const { app, env, revokeVcIssuerKeyRpc } = createRevokeApp({ revoked: true });
+    const response = await app.fetch(
+      revokeRequest('vc-key-1', { reason: 'Leaked in a support bundle' }),
+      env
+    );
+
+    expect(response.status).toBe(403);
+    expect(revokeVcIssuerKeyRpc).not.toHaveBeenCalled();
+    expect(audit.write).not.toHaveBeenCalled();
   });
 });

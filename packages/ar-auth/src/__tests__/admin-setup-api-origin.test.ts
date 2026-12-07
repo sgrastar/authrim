@@ -7,8 +7,13 @@ const mocks = vi.hoisted(() => ({
   verifyAuthenticationResponse: vi.fn(),
   verifyRegistrationResponse: vi.fn(),
 }));
+const auditMocks = vi.hoisted(() => ({ scheduleAdminAuthenticationAudit: vi.fn() }));
 
 vi.mock('@simplewebauthn/server', () => mocks);
+vi.mock('@authrim/ar-lib-core', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@authrim/ar-lib-core')>()),
+  scheduleAdminAuthenticationAudit: auditMocks.scheduleAdminAuthenticationAudit,
+}));
 
 function createMockAdminDb(firstResults: unknown[], allResults: unknown[][] = []) {
   const queue = [...firstResults];
@@ -266,6 +271,78 @@ describe('admin passkey login origin resolution', () => {
         requireUserVerification: true,
       })
     );
+  });
+
+  it('stores the AAGUID of the initial Admin passkey', async () => {
+    mocks.verifyRegistrationResponse.mockResolvedValueOnce({
+      verified: true,
+      registrationInfo: {
+        credentialID: new Uint8Array([1, 2, 3]),
+        credentialPublicKey: new Uint8Array([4, 5, 6]),
+        counter: 0,
+        aaguid: 'fbfc3007-154e-4ecc-8c0b-6e020557d7bd',
+      },
+    });
+    const config = {
+      get: vi.fn().mockResolvedValue(
+        JSON.stringify({
+          challenge: 'admin-registration-challenge',
+          rpID: 'admin.authrim.example',
+          origin: 'https://admin.authrim.example',
+          userId: 'admin-1',
+          token: 'setup-token',
+        })
+      ),
+      delete: vi.fn(),
+    };
+    const db = createMockAdminDb([
+      {
+        id: 'setup-token',
+        admin_user_id: 'admin-1',
+        status: 'pending',
+        expires_at: Date.now() + 60_000,
+      },
+      adminUserRow(),
+    ]);
+
+    const response = await adminSetupApiApp.request(
+      '/api/admin/setup-token/passkey/complete',
+      {
+        method: 'POST',
+        headers: {
+          Origin: 'https://admin.authrim.example',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          token: 'setup-token',
+          challenge_id: 'challenge-1',
+          origin: 'https://admin.authrim.example',
+          passkey_response: {
+            id: 'credential-1',
+            rawId: 'credential-1',
+            type: 'public-key',
+            response: { transports: ['internal'] },
+          },
+        }),
+      },
+      {
+        DB_ADMIN: db,
+        AUTHRIM_CONFIG: config,
+        ISSUER_URL: 'https://authrim.example',
+        ADMIN_UI_URL: 'https://admin.authrim.example',
+      }
+    );
+
+    expect(response.status).toBe(200);
+    const sqls = db.prepare.mock.calls as unknown as [string][];
+    const insertIndex = sqls.findIndex(([sql]) => sql.includes('INSERT INTO admin_passkeys'));
+    expect(insertIndex).toBeGreaterThanOrEqual(0);
+    const statement = db.prepare.mock.results[insertIndex]?.value as {
+      bind: ReturnType<typeof vi.fn>;
+    };
+    // Column order: id, admin_user_id, credential_id, public_key, counter, device_name,
+    // transports_json, attestation_type, aaguid, ...
+    expect(statement.bind.mock.calls[0]?.[8]).toBe('fbfc3007-154e-4ecc-8c0b-6e020557d7bd');
   });
 });
 
@@ -551,6 +628,7 @@ describe('admin setup API rejection matrix', () => {
       expect(response.status).toBe(status);
       await expect(response.json()).resolves.toMatchObject({ error_description: description });
       expect(config.delete).toHaveBeenCalledWith('admin_auth:challenge:c');
+      expect(auditMocks.scheduleAdminAuthenticationAudit).not.toHaveBeenCalled();
     }
   );
 
@@ -580,6 +658,15 @@ describe('admin setup API rejection matrix', () => {
 
     expect(response.status).toBe(401);
     expect(config.delete).toHaveBeenCalledWith('admin_auth:challenge:c');
+    expect(auditMocks.scheduleAdminAuthenticationAudit).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        action: 'admin.login_failed',
+        method: 'passkey',
+        adminUserId: 'admin-1',
+        reason: rejects ? 'passkey_verification_failed' : 'passkey_not_verified',
+      })
+    );
   });
 
   it('creates an admin session only after a verified passkey assertion', async () => {
@@ -622,6 +709,15 @@ describe('admin setup API rejection matrix', () => {
     expect(response.headers.get('Set-Cookie')).toContain('authrim_admin_session=');
     expect(config.delete).toHaveBeenCalledWith('admin_auth:challenge:c');
     expect(db.prepare).toHaveBeenCalledWith(expect.stringContaining('UPDATE admin_passkeys'));
+    const audit = auditMocks.scheduleAdminAuthenticationAudit.mock.calls[0]?.[1] as {
+      sessionId?: unknown;
+    };
+    expect(audit).toMatchObject({
+      action: 'admin.login',
+      method: 'passkey',
+      adminUserId: 'admin-1',
+    });
+    expect(typeof audit.sessionId).toBe('string');
     expect(db.prepare).toHaveBeenCalledWith(expect.stringContaining('INSERT INTO admin_sessions'));
 
     const sessionStatementIndex = db.prepare.mock.calls.findIndex((call) =>
@@ -638,7 +734,10 @@ describe('admin setup API rejection matrix', () => {
       expect.any(Number),
       expect.any(Number),
       1,
-      expect.any(Number)
+      expect.any(Number),
+      // The sign-in passkey is the session's first passkey evidence.
+      expect.any(Number),
+      expect.any(String)
     );
   });
 });

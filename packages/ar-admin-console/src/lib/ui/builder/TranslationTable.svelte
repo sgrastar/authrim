@@ -8,6 +8,10 @@
 	}
 
 	export interface TranslationLocale {
+		/**
+		 * The language's code (BCP 47). For the source it may be empty: texts that are no one
+		 * language (a default for every language) are then not marked with a language.
+		 */
 		code: string;
 		/** Name of the language, in its own language. */
 		name: string;
@@ -18,7 +22,7 @@
 </script>
 
 <script lang="ts">
-	import { t } from '$lib/i18n/i18n.svelte';
+	import { t } from '#lib/i18n/i18n.svelte.js';
 	import { useBusy } from '../busy/busy';
 	import { useChangeMark } from '../save/save-scope';
 
@@ -40,9 +44,22 @@
 		source: TranslationLocale;
 		values?: Translations;
 		field?: string;
+		/** Shown, not edited (no permission to change it). */
+		disabled?: boolean;
+		/** The longest text that can be typed in an entry. */
+		maxLength?: number;
 	}
 
-	let { label, rows, locales, source, values = $bindable({}), field }: Props = $props();
+	let {
+		label,
+		rows,
+		locales,
+		source,
+		values = $bindable({}),
+		field,
+		disabled = false,
+		maxLength
+	}: Props = $props();
 
 	const busy = useBusy();
 	const changes = useChangeMark();
@@ -94,18 +111,18 @@
 					<tr>
 						<th scope="row" class="sticky">
 							<span class="row-role">{row.label}</span>
-							<span class="row-source" lang={source.code}>{row.source}</span>
+							<span class="row-source" lang={source.code || undefined}>{row.source}</span>
 						</th>
 						{#each locales as locale (locale.code)}
 							{@const changed = isChanged(row.id, locale.code)}
-							<td>
+							<td class:is-changed={changed}>
 								<input
-									class:is-changed={changed}
 									value={valueOf(row.id, locale.code)}
 									placeholder={row.source}
 									lang={locale.code}
 									dir="auto"
-									readonly={busy()}
+									readonly={busy() || disabled}
+									maxlength={maxLength}
 									aria-label="{row.label} — {locale.name}{changed
 										? ` (${t('common.changed')})`
 										: ''}"
@@ -155,8 +172,7 @@
 		padding: 10px 12px;
 	}
 
-	tbody th,
-	tbody td {
+	tbody th {
 		padding-block: 6px;
 	}
 
@@ -228,17 +244,21 @@
 	}
 
 	td {
-		min-width: 220px;
+		min-width: 180px;
+		padding: 4px;
+	}
+	:global(:root[data-change-highlight='on']) td.is-changed {
+		background: var(--changed-bg);
 	}
 
 	input {
 		width: 100%;
-		min-width: 200px;
-		height: var(--control-h-dense);
-		padding: 0 9px;
-		border: 1px solid var(--border-strong);
-		border-radius: var(--radius-control);
-		background: var(--bg-input);
+		min-width: 10rem;
+		height: var(--control-h-sm);
+		padding: 0 6px;
+		border: 1px solid transparent;
+		border-radius: var(--radius-xs);
+		background: transparent;
 		color: var(--text-primary);
 		font: inherit;
 		font-size: var(--fs-body);
@@ -249,15 +269,16 @@
 		opacity: 1;
 	}
 
-	input:focus-visible {
-		border-color: var(--focus-ring);
-		outline: 2px solid color-mix(in srgb, var(--focus-ring) 35%, transparent);
-		outline-offset: 0;
+	input:hover {
+		border-color: var(--border);
+		background: var(--bg-input);
 	}
 
-	input.is-changed {
-		border-color: var(--changed-edge);
-		background: linear-gradient(var(--changed-bg), var(--changed-bg)), var(--bg-input);
+	input:focus-visible {
+		border-color: var(--focus-ring);
+		background: var(--bg-input);
+		outline: 2px solid color-mix(in srgb, var(--focus-ring) 35%, transparent);
+		outline-offset: 0;
 	}
 
 	input[readonly] {

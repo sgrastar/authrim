@@ -20,7 +20,7 @@
 
 <script lang="ts" generics="Item extends BrowserItem">
 	import type { Snippet } from 'svelte';
-	import { t } from '$lib/i18n/i18n.svelte';
+	import { t } from '#lib/i18n/i18n.svelte.js';
 	import Icon from '../icons/Icon.svelte';
 	import TypeBadge from '../primitives/TypeBadge.svelte';
 
@@ -185,6 +185,16 @@
 		-webkit-line-clamp: 2;
 		line-clamp: 2;
 		overflow-wrap: anywhere;
+	}
+
+	/* A category's count and arrow stay on its first line, however narrow the column: the name
+	   gives way (and takes its second line) instead. */
+	.browser__col:first-child .browser__row {
+		flex-wrap: nowrap;
+	}
+
+	.browser__col:first-child .browser__text {
+		flex-basis: 0;
 	}
 
 	/* Beside the name while there is room; otherwise on the next line, at the end. */

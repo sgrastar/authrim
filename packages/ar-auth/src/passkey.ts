@@ -1,3 +1,9 @@
+import {
+  eligibilityRefusal,
+  profileAllowsSignUp,
+  registrationRefusalResponse,
+  signUpPolicyFor,
+} from './registration-policy-gate';
 import { samlDrAll } from '@authrim/ar-lib-core/services/tenant-portability/saml-dr-writer';
 /**
  * WebAuthn/Passkey Handler
@@ -7,6 +13,8 @@ import { samlDrAll } from '@authrim/ar-lib-core/services/tenant-portability/saml
 import { Context } from 'hono';
 import { setCookie } from 'hono/cookie';
 import type { Env, Session } from '@authrim/ar-lib-core';
+import { newAccountRegistrationPendingMark } from '@authrim/ar-lib-core';
+import { settleRegistrationPending } from './registration-pending';
 import {
   assertGuestCredentialAuthenticationAllowed,
   isAuthenticationMethodUsageAvailable,
@@ -43,6 +51,7 @@ import {
   // Admin Session Repository
   AdminSessionRepository,
   requireDedicatedAdminDatabaseAdapter,
+  scheduleAdminAuthenticationAudit,
   CanonicalRuntimeUserStore,
   advancePasskeyAuthenticationState,
   isAccountAuthenticationDeniedError,
@@ -54,7 +63,9 @@ import {
   persistRegistrationFieldValuesFromEnv,
   validateRegistrationFieldSubmissionFromEnv,
 } from './registration-field-utils';
+import { checkSignUpScreen, signUpScreenRefusalResponse } from './signup-screen-check';
 import { resolveSessionTtl } from './session-ttl';
+import { sessionTtlForProfile } from './flow-session-profile';
 import {
   isAuthenticationMethodUsageEnabled,
   type AuthenticationMethodUsage,
@@ -80,6 +91,7 @@ import {
 } from '@simplewebauthn/server';
 
 import { isoBase64URL } from '@simplewebauthn/server/helpers';
+import { readLiteMode } from './lite-mode';
 
 import type {
   VerifiedRegistrationResponse,
@@ -256,7 +268,7 @@ function toBase64URLString(input: CredentialIDLike): string {
     return isoBase64URL.fromBuffer(new Uint8Array(input));
   }
 
-  const view = input as ArrayBufferView;
+  const view = input;
   const typedArray = new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
   // @ts-ignore - TypeScript strict buffer type mismatch
   return isoBase64URL.fromBuffer(typedArray);
@@ -343,6 +355,28 @@ export async function passkeyRegisterOptionsHandler(c: Context<{ Bindings: Env }
         return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_INVALID_VALUE);
       }
     }
+    // The attributes against the screen of the Flow step they were entered on (see
+    // signup-screen-check.ts), a resumed provisioning's too: its attributes are sent again.
+    const screenCheck = await checkSignUpScreen(c, tenantId, { customFields: custom_fields });
+    if (!screenCheck.ok) return signUpScreenRefusalResponse(c, screenCheck);
+    // Who may sign up, by the registration Flow's policy (registration-policy-gate.ts). This route
+    // takes no invitation: a Flow that signs up the invited only is refused here.
+    const signUpPolicy = await signUpPolicyFor(c, tenantId);
+    const refusal = eligibilityRefusal(signUpPolicy.policy, {
+      email: normalizedEmail,
+      hasInvitation: false,
+    });
+    if (refusal) return registrationRefusalResponse(c, signUpPolicy.policy, refusal);
+    if (!(await profileAllowsSignUp(c, tenantId, signUpPolicy, 'passkey'))) {
+      return createErrorResponse(c, AR_ERROR_CODES.POLICY_INSUFFICIENT_PERMISSIONS);
+    }
+    // This route cannot hold a sign-up until its address is checked (`email_check: before`):
+    // such a sign-up goes through Direct Auth, which can.
+    if (signUpPolicy.fromFlow && signUpPolicy.policy.email_check === 'before' && normalizedEmail) {
+      return createErrorResponse(c, AR_ERROR_CODES.POLICY_INSUFFICIENT_PERMISSIONS, {
+        extensions: { reason: 'signup_email_check_required' },
+      });
+    }
     const customFieldValidation = await validateRegistrationFieldSubmissionFromEnv(
       c.env,
       tenantId,
@@ -402,8 +436,39 @@ export async function passkeyRegisterOptionsHandler(c: Context<{ Bindings: Env }
     let user: { id: string; email: string | null; name: string | null } | null = null;
 
     const runtimeUser = normalizedEmail ? await runtimeUsers?.findByEmail(normalizedEmail) : null;
-    if (runtimeUser || blocked) {
+    // The account a resumed provisioning made (the user its server-issued token names, never one
+    // the request names alone) is that sign-up's own, while it still has no passkey: it goes on
+    // with it. Any other account at the address, or one already with a passkey, is in use.
+    const resumedAccount =
+      runtimeUser !== null &&
+      runtimeUser !== undefined &&
+      resumedUserId !== null &&
+      runtimeUser.id === resumedUserId &&
+      !blocked &&
+      (
+        await (
+          tenantD1 && accountRoute
+            ? createAccountAuthContextFromHono(c, tenantId)
+            : createAuthContextFromHono(c, tenantId)
+        ).repositories.passkey.findByUserId(runtimeUser.id)
+      ).length === 0;
+    if ((runtimeUser && !resumedAccount) || blocked) {
       return createErrorResponse(c, AR_ERROR_CODES.ADMIN_CONFLICT);
+    }
+    if (runtimeUser && resumedAccount) {
+      user = {
+        id: runtimeUser.id,
+        email: normalizedEmail,
+        name: name || normalizedEmail?.split('@')[0] || runtimeUser.id,
+      };
+    }
+
+    // This route has no mailbox proof. An unverified address must not acquire a passkey that
+    // survives when its real owner later signs in with an email code.
+    if (normalizedEmail) {
+      return createErrorResponse(c, AR_ERROR_CODES.POLICY_INSUFFICIENT_PERMISSIONS, {
+        extensions: { reason: 'signup_email_check_required' },
+      });
     }
 
     // If user doesn't exist, create a new canonical runtime user.
@@ -459,6 +524,11 @@ export async function passkeyRegisterOptionsHandler(c: Context<{ Bindings: Env }
             piiFields: canonicalProfileFields.piiFields,
             sensitiveValues: canonicalProfileFields.sensitiveValues,
             customAttributesJson: provisioningRuntimeUser.customAttributesJson,
+            registrationPending: await newAccountRegistrationPendingMark(
+              c.env,
+              tenantId,
+              'passkey'
+            ),
           });
         }
       } catch (piiError: unknown) {
@@ -511,7 +581,7 @@ export async function passkeyRegisterOptionsHandler(c: Context<{ Bindings: Env }
       rpName: RP_NAME,
       rpID,
       // @ts-ignore - TextEncoder.encode() returns compatible Uint8Array
-      userID: encoder.encode(user.id as string),
+      userID: encoder.encode(user.id),
       userName: normalizedEmail ?? user.id,
       userDisplayName: (user.name as string) || normalizedEmail || user.id,
       excludeCredentials: excludeCredentials,
@@ -527,7 +597,7 @@ export async function passkeyRegisterOptionsHandler(c: Context<{ Bindings: Env }
     // Use userId-based sharding (UUID, no PII in DO instance name)
     const challengeStore = await getChallengeStoreByUserId(
       c.env,
-      user.id as string,
+      user.id,
       getTenantIdFromContext(c)
     );
 
@@ -535,14 +605,20 @@ export async function passkeyRegisterOptionsHandler(c: Context<{ Bindings: Env }
       id: `passkey_reg:${user.id}`,
       tenantId: getTenantIdFromContext(c),
       type: 'passkey_registration',
-      userId: user.id as string,
+      userId: user.id,
       challenge: options.challenge,
       ttl: 300, // 5 minutes
       email: normalizedEmail ?? undefined,
-      metadata:
-        Object.keys(customFieldValidation.values).length > 0
+      metadata: {
+        ...(Object.keys(customFieldValidation.values).length > 0
           ? { custom_fields: customFieldValidation.values }
-          : undefined,
+          : {}),
+        // The registration Flow's session profile, kept with the challenge for the session the
+        // finished registration makes.
+        ...(signUpPolicy.sessionProfileRef !== 'default'
+          ? { session_profile_ref: signUpPolicy.sessionProfileRef }
+          : {}),
+      },
     });
 
     return c.json({
@@ -604,6 +680,7 @@ export async function passkeyRegisterVerifyHandler(c: Context<{ Bindings: Env }>
       challenge: string;
       metadata?: {
         custom_fields?: Record<string, unknown>;
+        session_profile_ref?: string;
       };
     };
     try {
@@ -677,12 +754,30 @@ export async function passkeyRegisterVerifyHandler(c: Context<{ Bindings: Env }>
 
     // Convert credentialPublicKey (Uint8Array) to base64
     const publicKeyBase64 = Buffer.from(credentialPublicKey).toString('base64');
-    const credentialIDBase64URL = toBase64URLString(credentialID as CredentialIDLike);
+    const credentialIDBase64URL = toBase64URLString(credentialID);
 
     const passkeyId = crypto.randomUUID();
     const now = Date.now();
     const tenantId = getTenantIdFromContext(c);
-    const sessionTtl = await resolveSessionTtl(c.env, tenantId, 'passkey_registration');
+    // The registration Flow's session profile (kept with the challenge) sets the session.
+    let profiled: Awaited<ReturnType<typeof sessionTtlForProfile>>;
+    try {
+      profiled = await sessionTtlForProfile(
+        c,
+        tenantId,
+        'passkey_registration',
+        challengeData.metadata?.session_profile_ref
+      );
+    } catch {
+      return c.json(
+        {
+          error: 'temporarily_unavailable',
+          error_description: 'Session settings are unavailable.',
+        },
+        503
+      );
+    }
+    const sessionTtl = profiled.ttl;
 
     if (usesRoutedAccountStorage(c)) {
       await resolveAccountDataContextFromHono(c, userId);
@@ -719,6 +814,7 @@ export async function passkeyRegisterVerifyHandler(c: Context<{ Bindings: Env }>
           // level counts this passkey until it signs in.
           unverified_amr: ['passkey'],
           acr: 'urn:mace:incommon:iap:bronze',
+          ...profiled.snapshot,
         },
         tenantId
       )) as Session;
@@ -763,6 +859,8 @@ export async function passkeyRegisterVerifyHandler(c: Context<{ Bindings: Env }>
         rpId: rpID,
       });
 
+      // Its passkey registered: no longer an unfinished sign-up's account.
+      await settleRegistrationPending(authCtx.coreAdapter, tenantId, userId);
       // Registration creates an authenticated session, so retain it as the user's first login.
       await runtimeUsers.touchLastLogin(userId, now);
 
@@ -1005,13 +1103,13 @@ export async function passkeyLoginVerifyHandler(c: Context<{ Bindings: Env }>) {
     }
 
     // Convert stored public key from base64 to Uint8Array
-    const normalizedCredentialId = normalizeStoredCredentialId(passkey.credential_id as string);
+    const normalizedCredentialId = normalizeStoredCredentialId(passkey.credential_id);
     if (!normalizedCredentialId) {
       // PII Protection: Don't log passkey.id
       log.error('Stored credential ID could not be normalized', { action: 'credential_normalize' });
       return createErrorResponse(c, AR_ERROR_CODES.INTERNAL_ERROR);
     }
-    const publicKey = Uint8Array.from(Buffer.from(passkey.public_key as string, 'base64'));
+    const publicKey = Uint8Array.from(Buffer.from(passkey.public_key, 'base64'));
 
     // Verify authentication response
     let verification: VerifiedAuthenticationResponse;
@@ -1022,9 +1120,9 @@ export async function passkeyLoginVerifyHandler(c: Context<{ Bindings: Env }>) {
         expectedOrigin: origin,
         expectedRPID: rpID,
         credential: {
-          id: normalizedCredentialId as string,
+          id: normalizedCredentialId,
           publicKey: publicKey,
-          counter: passkey.counter as number,
+          counter: passkey.counter,
         },
         // Explicit (the library default): a sign-in without the user-verified flag is refused.
         requireUserVerification: true,
@@ -1173,6 +1271,11 @@ export async function passkeyLoginVerifyHandler(c: Context<{ Bindings: Env }>) {
     const isAdminContext = referer.includes('/admin');
     const isAdminSessionContext =
       isAdminContext && accountAuthenticationRecord.accountType === 'admin';
+    // A tenant in lite mode signs its users in only through the lite Login UI (with its human
+    // verification): here, only an administrator signing in to the admin console is let through.
+    if (!isAdminSessionContext && (await readLiteMode(c.env, tenantId)) !== 'off') {
+      return createErrorResponse(c, AR_ERROR_CODES.AUTH_PASSKEY_FAILED);
+    }
     const sessionTtl = await resolveSessionTtl(
       c.env,
       tenantId,
@@ -1186,7 +1289,7 @@ export async function passkeyLoginVerifyHandler(c: Context<{ Bindings: Env }>) {
     try {
       const createdSession = (await sessionStore.createSessionRpc(
         sessionId,
-        passkey.user_id as string,
+        passkey.user_id,
         sessionTtl.seconds,
         {
           ...getSessionClientMetadata(c.req.raw),
@@ -1243,10 +1346,19 @@ export async function passkeyLoginVerifyHandler(c: Context<{ Bindings: Env }>) {
           user_agent: userAgent || undefined,
           expires_at: Date.now() + sessionTtl.milliseconds,
           mfa_verified: true, // Passkey is MFA
+          passkey_credential_id: passkey.credential_id,
         });
 
         log.info('Admin session created in admin_sessions table', {
           action: 'admin_session_create',
+          sessionId: sessionData.id,
+        });
+
+        scheduleAdminAuthenticationAudit(c, {
+          tenantId,
+          action: 'admin.login',
+          method: 'passkey',
+          adminUserId: passkey.user_id,
           sessionId: sessionData.id,
         });
       } catch (error) {

@@ -26,6 +26,7 @@ import { isAllowedOrigin, parseAllowedOrigins } from '../utils/origin-validator'
 import { createLogger } from '../utils/logger';
 import { getTenantIdFromContext } from './request-context';
 import { getTenantSettingsDocument } from '../utils/tenant-settings';
+import { redactSecretPathSegments } from '../utils/diagnostic-redaction';
 
 const log = createLogger().module('CSRF');
 
@@ -92,7 +93,7 @@ function finishCsrfTiming(
   });
   appendServerTiming(c, spans);
   log.info('CSRF timing', {
-    path: c.req.path,
+    path: redactSecretPathSegments(c.req.path),
     result,
     duration_ms: roundDiagnosticDurationMs(Date.now() - startedAtMs),
     spans_ms: Object.fromEntries(spans.map((span) => [span.name, span.durationMs])),
@@ -130,6 +131,8 @@ export interface CsrfProtectionOptions {
    * If not provided, reads from env.ALLOWED_ORIGINS and env.ISSUER_URL.
    */
   resolveAllowedOrigins?: (c: Context<{ Bindings: Env }>) => Promise<string[]> | string[];
+  /** Additional exact origins, resolved by a protocol Worker from its registered clients. */
+  isAdditionalAllowedOrigin?: (c: Context<{ Bindings: Env }>, origin: string) => Promise<boolean>;
 }
 
 /**
@@ -268,7 +271,10 @@ export function csrfProtectionMiddleware(options: CsrfProtectionOptions = {}) {
     // 5. Validate Origin header (primary check)
     const origin = c.req.header('Origin');
     if (origin) {
-      if (isAllowedOrigin(origin, allowedOrigins)) {
+      if (
+        isAllowedOrigin(origin, allowedOrigins) ||
+        (await options.isAdditionalAllowedOrigin?.(c, origin))
+      ) {
         await next();
         finishCsrfTiming(c, timingSpans, timingStartedAtMs, 'origin_allowed');
         return;
@@ -294,7 +300,10 @@ export function csrfProtectionMiddleware(options: CsrfProtectionOptions = {}) {
     if (referer) {
       try {
         const refererOrigin = new URL(referer).origin;
-        if (isAllowedOrigin(refererOrigin, allowedOrigins)) {
+        if (
+          isAllowedOrigin(refererOrigin, allowedOrigins) ||
+          (await options.isAdditionalAllowedOrigin?.(c, refererOrigin))
+        ) {
           await next();
           finishCsrfTiming(c, timingSpans, timingStartedAtMs, 'referer_allowed');
           return;

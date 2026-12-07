@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
-	import { i18n, t } from '$lib/i18n/i18n.svelte';
+	import { i18n, t } from '#lib/i18n/i18n.svelte.js';
 	import { useBusy } from '../busy/busy';
 	import { formatNumber } from '../format';
 	import Icon from '../icons/Icon.svelte';
@@ -269,8 +269,7 @@
 		transform: translateY(-50%);
 		--icon-size: var(--icon-xs);
 	}
-
-	.is-changed .duration__row {
+	:global(:root[data-change-highlight='on']) .is-changed .duration__row {
 		border-color: var(--changed-edge);
 		background: linear-gradient(var(--changed-bg), var(--changed-bg)), var(--bg-input);
 	}

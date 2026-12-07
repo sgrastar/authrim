@@ -16,6 +16,7 @@ import {
 } from '../core/log-archive-config.js';
 import {
   LogArchiveApi,
+  LogArchiveApiError,
   LOG_ARCHIVE_SCHEMA_DIGEST,
   planLogArchive,
   preflightLogArchive,
@@ -35,6 +36,10 @@ import {
 } from '../core/provisioning-intent.js';
 import type { ProvisioningResourceCheckpoint } from '../core/provisioning-intent.js';
 import { getSecretNamesForWorker } from '../core/secrets.js';
+import {
+  LOG_ARCHIVE_COLD_MAINTENANCE_POLICY_DIGEST,
+  deriveLogArchiveColdPlace,
+} from '../core/log-archive-cold.js';
 import { LOG_ARCHIVE_ICEBERG_SCHEMA } from '@authrim/ar-lib-logging/iceberg/schema';
 import type { IcebergLoadedTable } from '@authrim/ar-lib-logging/iceberg';
 import { deployWorker, deployWorkerGradually } from '../core/deploy.js';
@@ -44,6 +49,7 @@ const accountId = 'a'.repeat(32);
 const tokenRead = 'fake-read-token';
 const tokenWrite = 'fake-write-token';
 const tokenSink = 'fake-sink-token';
+const writeTokenId = 'f'.repeat(32);
 const directories: string[] = [];
 
 beforeEach(() => {
@@ -60,8 +66,16 @@ function fixture(mode: 'pipeline' | 'scheduled') {
   const archive = createLogArchiveConfig('demo', mode);
   const remote = new Map<string, Record<string, unknown>>();
   const calls: Array<{ path: string; method: string; body?: Record<string, unknown> }> = [];
-  const overrides = new Map<string, { status?: number; result?: unknown }>();
+  const overrides = new Map<
+    string,
+    { status?: number; result?: unknown; errors?: unknown; raw?: string }
+  >();
   const loseResponse = new Set<string>();
+  const staleEntries: {
+    namespaces?: Array<{ name: string[]; createdAt: string }>;
+    tables?: Record<string, Array<{ name: string; createdAt: string; updatedAt: string }>>;
+  } = {};
+  const credential: { status: 'absent' | 'present'; token?: string } = { status: 'absent' };
   const permissionGroups = [
     { id: 'catalog-read', name: 'Workers R2 Data Catalog Read' },
     { id: 'sql-read', name: 'Workers R2 SQL Read' },
@@ -77,9 +91,14 @@ function fixture(mode: 'pipeline' | 'scheduled') {
       : undefined;
     calls.push({ path, method, body });
     const override = overrides.get(path);
+    if (override?.raw !== undefined) return new Response(override.raw, { status: override.status });
     if (override)
       return new Response(
-        JSON.stringify({ success: (override.status ?? 200) < 400, result: override.result }),
+        JSON.stringify({
+          success: (override.status ?? 200) < 400,
+          result: override.result,
+          ...(override.errors === undefined ? {} : { errors: override.errors }),
+        }),
         { status: override.status ?? 200 }
       );
     let result: unknown;
@@ -91,11 +110,15 @@ function fixture(mode: 'pipeline' | 'scheduled') {
           new Headers(init?.headers).get('authorization') === `Bearer ${tokenRead}`
             ? 'read-id'
             : new Headers(init?.headers).get('authorization') === `Bearer ${tokenWrite}`
-              ? 'write-id'
+              ? writeTokenId
               : 'sink-id',
         status: 'active',
       };
-    else if (path === 'tokens/read-id' || path === 'tokens/write-id' || path === 'tokens/sink-id')
+    else if (
+      path === 'tokens/read-id' ||
+      path === `tokens/${writeTokenId}` ||
+      path === 'tokens/sink-id'
+    )
       result = {
         policies: [
           {
@@ -109,7 +132,16 @@ function fixture(mode: 'pipeline' | 'scheduled') {
       };
     else if (path.startsWith('basin-catalog/')) {
       const catalogPath = `basin-catalog/${archive.bucketName}`;
-      if (path.endsWith('/maintenance-configs')) {
+      if (path === `${catalogPath}/credential` && method === 'POST') {
+        credential.status = 'present';
+        credential.token = String(body!.token);
+        result = {};
+      } else if (path === `${catalogPath}/maintenance-configs`) {
+        result = {
+          credential_status: credential.status,
+          compaction: { state: 'enabled', target_size_mb: '128' },
+        };
+      } else if (path.endsWith('/maintenance-configs')) {
         if (method === 'POST') {
           result = {
             compaction: body!.compaction,
@@ -131,14 +163,76 @@ function fixture(mode: 'pipeline' | 'scheduled') {
             },
           };
       } else if (method === 'POST' && path.endsWith('/enable')) {
-        result = { id: 'catalog-id', name: `${accountId}_${archive.bucketName}`, status: 'active' };
+        // Re-enabling a disabled catalog brings the same catalog (and its entries) back.
+        const existing = remote.get(catalogPath);
+        result = existing
+          ? Object.assign(existing, { status: 'active' })
+          : { id: 'catalog-id', name: `${accountId}_${archive.bucketName}`, status: 'active' };
         remote.set(catalogPath, result as Record<string, unknown>);
       } else if (method === 'POST' && path.endsWith('/disable')) {
         remote.get(catalogPath)!.status = 'inactive';
-        result = null;
+        result = { ...remote.get(catalogPath)! };
+      } else if (method === 'GET' && path === catalogPath) {
+        // Cloudflare answers 404 for both: 40401 when missing, 40402 when disabled.
+        const existing = remote.get(catalogPath);
+        if (!existing || existing.status === 'inactive')
+          return new Response(
+            JSON.stringify({
+              success: false,
+              result: null,
+              errors: [
+                existing
+                  ? { code: 40402, message: 'Warehouse inactive' }
+                  : { code: 40401, message: 'Warehouse not found' },
+              ],
+            }),
+            { status: 404 }
+          );
+        result = existing;
       } else if (method === 'POST' && path.split('?')[0].endsWith('/delete')) {
         remote.delete(catalogPath);
         result = null;
+      } else if (
+        path.startsWith(`${catalogPath}/namespaces`) &&
+        remote.get(catalogPath)?.status === 'inactive'
+      ) {
+        // Listings answer only while the catalog is active.
+        return new Response(
+          JSON.stringify({
+            success: false,
+            result: null,
+            errors: [{ code: 40402, message: 'Warehouse inactive' }],
+          }),
+          { status: 404 }
+        );
+      } else if (path.split('?')[0] === `${catalogPath}/namespaces`) {
+        const parent = new URL(`https://example.invalid/${path}`).searchParams.get('parent') ?? '';
+        const listed = (staleEntries.namespaces ?? []).filter(
+          (entry) => entry.name.slice(0, -1).join('\u001f') === parent
+        );
+        result = {
+          namespaces: listed.map((entry) => entry.name),
+          details: listed.map((entry) => ({ namespace: entry.name, created_at: entry.createdAt })),
+        };
+      } else if (
+        path.startsWith(`${catalogPath}/namespaces/`) &&
+        path.split('?')[0].endsWith('/tables')
+      ) {
+        const namespace = decodeURIComponent(
+          path.split('?')[0].slice(`${catalogPath}/namespaces/`.length, -'/tables'.length)
+        );
+        const tables = staleEntries.tables?.[namespace] ?? [];
+        result = {
+          identifiers: tables.map((table) => ({
+            namespace: namespace.split('\u001f'),
+            name: table.name,
+          })),
+          details: tables.map((table) => ({
+            identifier: { namespace: namespace.split('\u001f'), name: table.name },
+            created_at: table.createdAt,
+            updated_at: table.updatedAt,
+          })),
+        };
       } else result = remote.get(path);
     } else if (path.startsWith('pipelines/v1/')) {
       if (method === 'POST') {
@@ -212,15 +306,18 @@ function fixture(mode: 'pipeline' | 'scheduled') {
     checkpoints,
     checkpoint,
     assertBucketOwned,
+    bucketCreationDate: '2026-11-08T01:31:19.733Z' as string | undefined,
     prepareScheduledTable,
     loadArchiveTable,
   };
   return {
     archive,
     remote,
+    staleEntries,
     calls,
     fetcher,
     checkpoints,
+    credential,
     options,
     checkpoint,
     prepareScheduledTable,
@@ -413,7 +510,10 @@ describe('log archive setup contract', () => {
     const checkpoints = structuredClone(f.checkpoints);
     expect(checkpoints['sink:LOG_ARCHIVE_SINK'].configurationDigest).toMatch(/^[a-f0-9]{64}$/u);
     const creates = f.calls.filter((call) => call.method === 'POST').length;
-    await expect(provisionLogArchive(f.options)).resolves.toMatchObject({
+    // A resume that knows the recorded Catalog credential neither re-registers nor re-creates.
+    await expect(
+      provisionLogArchive({ ...f.options, maintenanceCredential: result.maintenance.credential })
+    ).resolves.toMatchObject({
       ...result,
       activation: { ...result.activation, checkedAt: expect.any(String) },
     });
@@ -480,30 +580,26 @@ describe('log archive setup contract', () => {
     ).resolves.toBeUndefined();
   });
 
-  it('refuses a missing Paid subscription or insufficient credential permissions without resource mutations', async () => {
+  it('does not judge the plan beforehand, and refuses insufficient credential permissions without resource mutations', async () => {
     implemented.push('pipeline');
-    const free = fixture('pipeline');
-    free.overrides.set('subscriptions', { result: [] });
-    await expect(provisionLogArchive(free.options)).rejects.toThrow('workers_paid_required');
-    expect(free.calls.some((call) => call.method !== 'GET')).toBe(false);
-    const unreadable = fixture('pipeline');
-    unreadable.overrides.set('subscriptions', { status: 403 });
-    const progress: string[] = [];
-    await expect(
-      preflightLogArchive({ ...unreadable.options, onProgress: (m) => progress.push(m) })
-    ).resolves.toBeUndefined();
-    expect(progress.join('\n')).toContain('Workers Paid could not be confirmed');
-    const unauthorized = fixture('pipeline');
-    unauthorized.overrides.set('subscriptions', { status: 401 });
-    await expect(preflightLogArchive(unauthorized.options)).resolves.toBeUndefined();
-    const unavailable = fixture('pipeline');
-    unavailable.overrides.set('subscriptions', { status: 500 });
-    await expect(preflightLogArchive(unavailable.options)).rejects.toThrow('request_failed');
+    // Whatever billing says, or fails to say, setup does not look at it: Cloudflare decides.
+    for (const override of [
+      { result: [] },
+      { result: [{ rate_plan: { id: 'r2_paid' }, state: 'Paid' }] },
+      { status: 403 },
+      { status: 401 },
+      { status: 500 },
+    ]) {
+      const f = fixture('pipeline');
+      f.overrides.set('subscriptions', override);
+      await expect(preflightLogArchive(f.options)).resolves.toBeUndefined();
+      expect(f.calls.some((call) => call.path === 'subscriptions')).toBe(false);
+    }
     const denied = fixture('pipeline');
     denied.overrides.set('tokens/permission_groups?scope=com.cloudflare.api.account', {
       status: 403,
     });
-    await expect(provisionLogArchive(denied.options)).rejects.toThrow('permission_or_subscription');
+    await expect(provisionLogArchive(denied.options)).rejects.toThrow('permission_required');
     expect(denied.calls.some((call) => call.method !== 'GET')).toBe(false);
     const broad = fixture('pipeline');
     broad.overrides.set('tokens/read-id', {
@@ -533,7 +629,7 @@ describe('log archive setup contract', () => {
     ).resolves.toBeUndefined();
     expect(f.calls.map((call) => call.path)).toEqual(['tokens/verify', 'tokens/verify']);
     await expect(f.options.api.verifyCatalogCredentials(tokenRead, tokenWrite)).rejects.toThrow(
-      'permission_or_subscription'
+      'permission_required'
     );
     await expect(
       f.options.api.verifyCatalogCredentials(tokenRead, tokenRead, undefined, {
@@ -542,11 +638,33 @@ describe('log archive setup contract', () => {
     ).rejects.toThrow('distinct_catalog_token_ids');
   });
 
+  it('re-inspects an extra (cold) token unless Setup issued it and says so', async () => {
+    const f = fixture('scheduled');
+    f.overrides.set('tokens/permission_groups?scope=com.cloudflare.api.account', { status: 403 });
+    f.overrides.set('tokens/read-id', { status: 403 });
+    f.overrides.set('tokens/write-id', { status: 403 });
+    await expect(
+      f.options.api.verifyCatalogCredentials(tokenRead, tokenWrite, undefined, {
+        inspectPolicies: false,
+        extraWriteTokens: ['fake-cold-token'],
+      })
+    ).rejects.toThrow('permission_required');
+    f.calls.length = 0;
+    await expect(
+      f.options.api.verifyCatalogCredentials(tokenRead, tokenWrite, undefined, {
+        inspectPolicies: false,
+        extraWriteTokens: ['fake-cold-token'],
+        inspectExtraPolicies: false,
+      })
+    ).resolves.toBeUndefined();
+    expect(f.calls.every((call) => call.path === 'tokens/verify')).toBe(true);
+  });
+
   it('skips the policy read in deploy preflight only for tokens Setup issued for this account', async () => {
     implemented.push('scheduled');
     const f = fixture('scheduled');
     f.overrides.set('tokens/permission_groups?scope=com.cloudflare.api.account', { status: 403 });
-    await expect(preflightLogArchive(f.options)).rejects.toThrow('permission_or_subscription');
+    await expect(preflightLogArchive(f.options)).rejects.toThrow('permission_required');
     await expect(
       preflightLogArchive({ ...f.options, catalogPolicyVerified: true })
     ).resolves.toBeUndefined();
@@ -580,14 +698,403 @@ describe('log archive setup contract', () => {
     expect(await loadIssuedLogArchiveAccountId(directory, 'demo', 'scheduled')).toBeUndefined();
   });
 
-  it('requires an explicitly usable subscription state instead of accepting cancelled or unknown states', async () => {
-    implemented.push('pipeline');
-    for (const state of ['Cancelled', 'Expired', 'Failed', 'AwaitingPayment', 'Trial', undefined]) {
+  describe('a refusal says which step Cloudflare refused and what it said', () => {
+    const refusal = async (
+      path: string,
+      override: { status?: number; errors?: unknown; raw?: string },
+      method = 'GET'
+    ) => {
       const f = fixture('pipeline');
-      f.overrides.set('subscriptions', { result: [{ rate_plan: { id: 'WORKERS_PAID' }, state }] });
-      await expect(provisionLogArchive(f.options)).rejects.toThrow('workers_paid_required');
-      expect(f.calls.some((call) => call.method !== 'GET')).toBe(false);
-    }
+      f.overrides.set(path, { status: 403, ...override });
+      return f.options.api.request(path, method, method === 'GET' ? undefined : {}).then(
+        () => {
+          throw new Error('expected a refusal');
+        },
+        (error: unknown) => error as LogArchiveApiError
+      );
+    };
+
+    it('names the step, the HTTP status and Cloudflare’s code and message', async () => {
+      const error = await refusal(
+        'pipelines/v1/streams',
+        {
+          errors: [{ code: 1234, message: 'Workers Paid plan is required' }],
+        },
+        'POST'
+      );
+      expect(error.code).toBe('log_archive_permission_required');
+      expect(error.status).toBe(403);
+      expect(error.message).toContain('log_archive_permission_required');
+      expect(error.message).toContain('step pipeline_stream');
+      expect(error.message).toContain('HTTP 403');
+      expect(error.message).toContain('code 1234: Workers Paid plan is required');
+    });
+
+    it('tells the steps apart', async () => {
+      const step = async (path: string, method = 'GET') =>
+        (await refusal(path, { errors: [{ code: 10000 }] }, method)).detail?.step;
+      expect(await step('tokens/verify')).toBe('token_verify');
+      expect(await step('tokens/permission_groups?scope=x')).toBe('token_permission_groups');
+      expect(await step('tokens/read-id')).toBe('token_policy_read');
+      expect(await step('basin-catalog/bucket')).toBe('catalog_read');
+      expect(await step('basin-catalog/bucket/enable', 'POST')).toBe('catalog_enable');
+      expect(await step('basin-catalog/bucket/namespaces/n/tables/t/maintenance-configs')).toBe(
+        'table_maintenance'
+      );
+      expect(await step('pipelines/v1/sinks', 'POST')).toBe('pipeline_sink');
+      expect(await step('pipelines/v1/pipelines', 'POST')).toBe('pipeline_pipeline');
+    });
+
+    it('keeps the code but not the text for the step that carries a credential', async () => {
+      const error = await refusal(
+        'pipelines/v1/sinks',
+        {
+          errors: [{ code: 7003, message: `bad token ${tokenWrite}` }],
+        },
+        'POST'
+      );
+      expect(error.message).toContain('code 7003');
+      expect(error.message).not.toContain('bad token');
+      expect(error.message).not.toContain(tokenWrite);
+    });
+
+    it('redacts token-like runs and bounds the text of other steps', async () => {
+      const error = await refusal(
+        'basin-catalog/bucket/enable',
+        {
+          errors: [
+            { code: 1, message: `token ${'A'.repeat(40)} is not allowed\n${'x '.repeat(300)}` },
+          ],
+        },
+        'POST'
+      );
+      expect(error.message).toContain('[redacted]');
+      expect(error.message).not.toContain('A'.repeat(24));
+      expect(error.message).not.toContain('\n');
+      expect(error.message.length).toBeLessThan(400);
+    });
+
+    it('removes the request’s own credentials whatever their length or alphabet', async () => {
+      // Short, and base64 with `+ / =`: neither looks like the long runs the patterns catch.
+      const f = fixture('pipeline');
+      const short = 'abc123';
+      const base64ish = 'Abc+/0123=';
+      const api = new LogArchiveApi(accountId, short, f.fetcher);
+      f.overrides.set('pipelines/v1/streams', {
+        status: 403,
+        errors: [{ code: 1, message: `rejected ${short} and ${base64ish} for a${short}b` }],
+      });
+      const error = await api
+        .request('pipelines/v1/streams', 'POST', { config: { token: base64ish } })
+        .catch((reason: unknown) => reason as LogArchiveApiError);
+      expect(error.message).toContain('[redacted]');
+      expect(error.message).not.toContain(short);
+      expect(error.message).not.toContain(base64ish);
+    });
+
+    it('drops the message when a credential is split by whitespace, and keeps one that is whole', async () => {
+      const f = fixture('pipeline');
+      const secret = 'abc123XYZ789';
+      const api = new LogArchiveApi(accountId, secret, f.fetcher);
+      const refuse = async (message: string) => {
+        f.overrides.set('basin-catalog/bucket', { status: 403, errors: [{ code: 5, message }] });
+        return (await api.request('basin-catalog/bucket').catch((e: unknown) => e)) as Error;
+      };
+      for (const message of [
+        `bad ${secret.slice(0, 6)}\n${secret.slice(6)}`,
+        `bad ${secret.slice(0, 6)}  ${secret.slice(6)}`,
+      ]) {
+        const error = await refuse(message);
+        expect(error.message).toContain('code 5');
+        expect(error.message).not.toContain('bad');
+        expect(error.message).not.toContain('abc123');
+        expect(error.message).not.toContain('XYZ789');
+      }
+      const whole = await refuse(`bad ${secret} here`);
+      expect(whole.message).toContain('bad [redacted] here');
+    });
+
+    it('finds a split credential even when a shorter credential sits inside it', async () => {
+      const f = fixture('pipeline');
+      const api = new LogArchiveApi(accountId, 'abc123', f.fetcher);
+      f.overrides.set('tokens/verify', {
+        status: 403,
+        errors: [{ code: 5, message: 'bad abc123\nXYZ789 here' }],
+      });
+      const error = (await api
+        .request('tokens/verify', 'GET', undefined, 'abc123XYZ789')
+        .catch((e: unknown) => e)) as Error;
+      expect(error.message).toContain('code 5');
+      expect(error.message).not.toContain('XYZ789');
+      expect(error.message).not.toContain('bad');
+      // The same with a one-character credential inside the longer one.
+      const tiny = new LogArchiveApi(accountId, 'a', f.fetcher);
+      const other = (await tiny
+        .request('tokens/verify', 'GET', undefined, 'abc123XYZ789')
+        .catch((e: unknown) => e)) as Error;
+      expect(other.message).not.toContain('XYZ789');
+    });
+
+    it('drops the message when any copy of a credential is split, even if another is whole', async () => {
+      const secret = 'abc123XYZ789';
+      const f = fixture('pipeline');
+      const api = new LogArchiveApi(accountId, secret, f.fetcher);
+      const refuse = async (message: string) => {
+        f.overrides.set('basin-catalog/bucket', { status: 403, errors: [{ code: 5, message }] });
+        return (await api.request('basin-catalog/bucket').catch((e: unknown) => e)) as Error;
+      };
+      const mixed = await refuse(`first ${secret} then abc123\nXYZ789 again`);
+      expect(mixed.message).toContain('code 5');
+      expect(mixed.message).not.toContain('first');
+      expect(mixed.message).not.toContain('XYZ789');
+      // Separators other than whitespace, and zero-width or control characters.
+      for (const message of [
+        'bad abc123-.-XYZ789',
+        'bad abc123, XYZ789',
+        'bad abc123\u200bXYZ789',
+        'bad abc123\u0000XYZ789',
+        'bad abc\u200b123XYZ789',
+      ]) {
+        const error = await refuse(message);
+        expect(error.message).toContain('code 5');
+        expect(error.message).not.toContain('bad');
+        expect(error.message).not.toContain('XYZ789');
+      }
+      // A whole copy alone is redacted, and the rest of the message is kept.
+      expect((await refuse(`ok ${secret} and ${secret}`)).message).toContain(
+        'ok [redacted] and [redacted]'
+      );
+    });
+
+    it('drops a message that carries control or zero-width characters even with no credential', async () => {
+      const error = await refusal('basin-catalog/bucket', {
+        errors: [{ code: 6, message: 'looks\u200bfine' }],
+      });
+      expect(error.message).toContain('code 6');
+      expect(error.message).not.toContain('looks');
+    });
+
+    it('finds split credentials that have no letters or digits', async () => {
+      const f = fixture('pipeline');
+      const refuse = async (credential: string, message: string) => {
+        const api = new LogArchiveApi(accountId, credential, f.fetcher);
+        f.overrides.set('basin-catalog/bucket', { status: 403, errors: [{ code: 5, message }] });
+        return (await api.request('basin-catalog/bucket').catch((e: unknown) => e)) as Error;
+      };
+      for (const [credential, message] of [
+        ['+/=+/=', 'bad +/ =+ /='],
+        ['秘密鍵', 'bad 秘 密 鍵'],
+        ['秘密鍵', 'bad 秘\n密鍵'],
+      ]) {
+        const error = await refuse(credential, message);
+        expect(error.message).toContain('code 5');
+        expect(error.message).not.toContain('bad');
+      }
+      // Whole, they are replaced and the rest of the message is kept.
+      expect((await refuse('秘密鍵', 'bad 秘密鍵 here')).message).toContain('bad [redacted] here');
+      expect((await refuse('+/=+/=', 'bad +/=+/= here')).message).toContain('bad [redacted] here');
+    });
+
+    it('drops the message when a replacement would join its neighbours into a credential', async () => {
+      const f = fixture('pipeline');
+      const api = new LogArchiveApi(accountId, 'abc123', f.fetcher);
+      f.overrides.set('tokens/verify', {
+        status: 403,
+        errors: [{ code: 5, message: 'bad prefixabc123suffix here' }],
+      });
+      // `prefix[redacted]suffix` is not a credential, but with the sink-style token below it would
+      // be: the second credential is what the joined text spells once the first is replaced.
+      const error = (await api
+        .request('tokens/verify', 'GET', undefined, 'prefix[redacted]suffix')
+        .catch((e: unknown) => e)) as Error;
+      expect(error.message).toContain('code 5');
+      expect(error.message).not.toContain('prefix');
+      expect(error.message).not.toContain('bad');
+    });
+
+    it('shows Cloudflare’s text only for steps that are listed as safe', async () => {
+      // A step that is not recognised shows codes only, as does the sink.
+      const unknown = await refusal('some/new/endpoint', {
+        errors: [{ code: 9, message: 'detail' }],
+      });
+      expect(unknown.message).toContain('step cloudflare_api');
+      expect(unknown.message).toContain('code 9');
+      expect(unknown.message).not.toContain('detail');
+      const listed = await refusal('basin-catalog/bucket', {
+        errors: [{ code: 9, message: 'detail' }],
+      });
+      expect(listed.message).toContain('code 9: detail');
+    });
+
+    it('removes bearer values and JWT-shaped values, however short their segments', async () => {
+      const error = await refusal('tokens/verify', {
+        errors: [{ code: 1, message: 'bad Authorization: Bearer s3cret and eyJh.eyJz.sig' }],
+      });
+      expect(error.message).not.toContain('s3cret');
+      expect(error.message).not.toContain('eyJh.eyJz.sig');
+      expect(error.message).toContain('Bearer [redacted]');
+    });
+
+    it('drops a very long message whole, quickly, and keeps the code', async () => {
+      const started = performance.now();
+      const error = await refusal(
+        'pipelines/v1/streams',
+        {
+          errors: [{ code: 77, message: 'X'.repeat(200_000) }],
+        },
+        'POST'
+      );
+      expect(performance.now() - started).toBeLessThan(1000);
+      expect(error.message).toContain('code 77');
+      expect(error.message).not.toContain('XXXX');
+      // A message at the limit is still read and redacted.
+      const bounded = await refusal(
+        'pipelines/v1/streams',
+        {
+          errors: [{ code: 78, message: `denied ${'Y'.repeat(30)}` }],
+        },
+        'POST'
+      );
+      expect(bounded.message).toContain('denied [redacted]');
+    });
+
+    it('treats a body that is not an object as a refusal with no details', async () => {
+      for (const raw of ['null', '"nope"', '7', '[]']) {
+        const error = await refusal('pipelines/v1/streams', { raw }, 'POST');
+        expect(error).toBeInstanceOf(LogArchiveApiError);
+        expect(error.code).toBe('log_archive_permission_required');
+        expect(error.message).toContain('step pipeline_stream, HTTP 403');
+      }
+    });
+
+    it('still names the step when Cloudflare sent no usable body or errors', async () => {
+      const noErrors = await refusal('pipelines/v1/streams', {}, 'POST');
+      expect(noErrors.message).toContain('step pipeline_stream, HTTP 403');
+      expect(noErrors.message).not.toContain('Cloudflare:');
+      const garbage = await refusal('pipelines/v1/streams', { raw: '<html>', status: 502 }, 'POST');
+      expect(garbage.code).toBe('log_archive_cloudflare_response_invalid');
+      expect(garbage.message).toContain('step pipeline_stream');
+      const malformed = await refusal(
+        'pipelines/v1/streams',
+        {
+          errors: [null, 'x', { code: 'nope', message: 5 }],
+        },
+        'POST'
+      );
+      expect(malformed.message).toContain('step pipeline_stream, HTTP 403');
+    });
+
+    it('fetches the current login once after a 401 on its own credential and retries', async () => {
+      const seen: string[] = [];
+      const fetcher = vi.fn(
+        async (_url: string | URL | Request, init?: Parameters<typeof fetch>[1]) => {
+          const bearer = new Headers(init?.headers).get('authorization') ?? '';
+          seen.push(bearer);
+          return bearer === 'Bearer fresh-token'
+            ? new Response(JSON.stringify({ success: true, result: { ok: true } }), { status: 200 })
+            : new Response(
+                JSON.stringify({
+                  success: false,
+                  errors: [{ code: 10000, message: 'Authentication error' }],
+                }),
+                { status: 401 }
+              );
+        }
+      ) as unknown as typeof fetch;
+      const refresh = vi.fn(async () => 'fresh-token');
+      const api = new LogArchiveApi(accountId, 'expired-token', fetcher, refresh);
+      await expect(api.request('basin-catalog/bucket')).resolves.toEqual({ ok: true });
+      expect(seen).toEqual(['Bearer expired-token', 'Bearer fresh-token']);
+      // The refreshed login is kept for the calls that follow.
+      await api.request('basin-catalog/bucket');
+      expect(refresh).toHaveBeenCalledTimes(1);
+      expect(seen.at(-1)).toBe('Bearer fresh-token');
+    });
+
+    it('reports a 401 as an authentication failure when no newer login exists', async () => {
+      const fetcher = vi.fn(
+        async () =>
+          new Response(
+            JSON.stringify({
+              success: false,
+              errors: [{ code: 10000, message: 'Authentication error' }],
+            }),
+            { status: 401 }
+          )
+      ) as unknown as typeof fetch;
+      const api = new LogArchiveApi(accountId, 'same-token', fetcher, async () => 'same-token');
+      await expect(api.request('basin-catalog/bucket')).rejects.toMatchObject({
+        status: 401,
+        code: 'log_archive_cloudflare_authentication_failed',
+      });
+      expect(fetcher).toHaveBeenCalledTimes(1);
+      // A call made with an explicit token (a Catalog token) never swaps in the login.
+      const refresh = vi.fn(async () => 'fresh-token');
+      const explicit = new LogArchiveApi(accountId, 'login', fetcher, refresh);
+      await expect(
+        explicit.request('tokens/verify', 'GET', undefined, 'catalog-token')
+      ).rejects.toMatchObject({ code: 'log_archive_cloudflare_authentication_failed' });
+      expect(refresh).not.toHaveBeenCalled();
+    });
+
+    it('retries a 401 at most once and never on 403 or a failed refresh', async () => {
+      const answer = (status: number) =>
+        vi.fn(
+          async () =>
+            new Response(
+              JSON.stringify({ success: false, errors: [{ code: 10000, message: 'denied' }] }),
+              { status }
+            )
+        ) as unknown as typeof fetch & ReturnType<typeof vi.fn>;
+      // Cloudflare echoes both credentials back: neither may reach the error text.
+      const stillRefused = vi.fn(
+        async () =>
+          new Response(
+            JSON.stringify({
+              success: false,
+              errors: [{ code: 10000, message: 'rejected Qx7old and Qx7new' }],
+            }),
+            { status: 401 }
+          )
+      ) as unknown as typeof fetch & ReturnType<typeof vi.fn>;
+      const refresh = vi.fn(async () => 'Qx7new');
+      const api = new LogArchiveApi(accountId, 'Qx7old', stillRefused, refresh);
+      const error = await api.request('basin-catalog/bucket', 'POST', {}).catch((e) => e);
+      expect(error).toMatchObject({ code: 'log_archive_cloudflare_authentication_failed' });
+      expect(stillRefused).toHaveBeenCalledTimes(2);
+      expect(refresh).toHaveBeenCalledTimes(1);
+      expect(String(error.message)).toContain('code 10000');
+      expect(String(error.message)).not.toContain('Qx7old');
+      expect(String(error.message)).not.toContain('Qx7new');
+      const forbidden = answer(403);
+      const unused = vi.fn(async () => 'fresh');
+      await expect(
+        new LogArchiveApi(accountId, 'login', forbidden, unused).request('basin-catalog/bucket')
+      ).rejects.toMatchObject({ code: 'log_archive_permission_required' });
+      expect(unused).not.toHaveBeenCalled();
+      expect(forbidden).toHaveBeenCalledTimes(1);
+      for (const failing of [
+        async () => null,
+        async () => '  ',
+        async () => Promise.reject(new Error('x')),
+      ]) {
+        const refused = answer(401);
+        await expect(
+          new LogArchiveApi(accountId, 'login', refused, failing).request('basin-catalog/bucket')
+        ).rejects.toMatchObject({ code: 'log_archive_cloudflare_authentication_failed' });
+        expect(refused).toHaveBeenCalledTimes(1);
+      }
+    });
+
+    it('keeps a 404 as the plain resource-not-found signal that callers branch on', async () => {
+      const f = fixture('pipeline');
+      f.overrides.set('basin-catalog/bucket', { status: 404 });
+      await expect(f.options.api.request('basin-catalog/bucket')).rejects.toMatchObject({
+        status: 404,
+        code: 'log_archive_resource_not_found',
+        message: 'log_archive_resource_not_found',
+      });
+    });
   });
 
   it('records a definite Catalog rejection so permission repair can resume the same owned plan', async () => {
@@ -595,14 +1102,353 @@ describe('log archive setup contract', () => {
     const f = fixture('scheduled');
     const path = `basin-catalog/${f.archive.bucketName}/enable`;
     f.overrides.set(path, { status: 403 });
-    await expect(provisionLogArchive(f.options)).rejects.toThrow('permission_or_subscription');
+    await expect(provisionLogArchive(f.options)).rejects.toThrow('permission_required');
     expect(f.checkpoints['catalog:LOG_ARCHIVE_CATALOG'].state).toBe('create_rejected');
     f.overrides.delete(path);
     await expect(provisionLogArchive(f.options)).resolves.toMatchObject({ mode: 'scheduled' });
   });
 
+  it('removes a Catalog left by an earlier bucket of the same name and enables a new one', async () => {
+    implemented.push('scheduled');
+    const f = fixture('scheduled');
+    const catalogPath = `basin-catalog/${f.archive.bucketName}`;
+    f.remote.set(catalogPath, {
+      id: 'old-catalog-id',
+      name: `${accountId}_${f.archive.bucketName}`,
+      status: 'active',
+    });
+    f.staleEntries.namespaces = [
+      { name: ['authrim'], createdAt: '2026-10-31T11:59:19.573666+00:00' },
+      { name: ['authrim', 'nested'], createdAt: '2026-10-31T12:00:00+00:00' },
+    ];
+    f.staleEntries.tables = {
+      authrim: [
+        {
+          name: 'logs_v1_old',
+          createdAt: '2026-10-31T11:59:20.254561+00:00',
+          updatedAt: '2026-10-31T16:41:58.433576+00:00',
+        },
+      ],
+    };
+    await expect(provisionLogArchive(f.options)).resolves.toMatchObject({
+      mode: 'scheduled',
+      catalog: { id: 'catalog-id' },
+    });
+    const posts = f.calls
+      .filter((call) => call.method === 'POST' && call.path.startsWith(catalogPath))
+      .map((call) => call.path.slice(catalogPath.length));
+    expect(posts.slice(0, 3)).toEqual(['/disable', '/delete?force=true', '/enable']);
+    expect(
+      f.calls.some((call) => call.path.startsWith(`${catalogPath}/namespaces/authrim%1Fnested/`))
+    ).toBe(true);
+    expect(f.checkpoints['catalog:LOG_ARCHIVE_CATALOG']).toMatchObject({
+      id: 'catalog-id',
+      state: 'created',
+    });
+  });
+
+  it('leaves an unrecorded Catalog untouched unless every entry predates the owned bucket', async () => {
+    implemented.push('scheduled');
+    const cases: Array<(f: ReturnType<typeof fixture>) => void> = [
+      (f) => {
+        f.staleEntries.namespaces = [{ name: ['authrim'], createdAt: '2026-11-08T02:00:00Z' }];
+      },
+      (f) => {
+        f.staleEntries.namespaces = [{ name: ['authrim'], createdAt: '2026-10-31T00:00:00Z' }];
+        f.staleEntries.tables = {
+          authrim: [
+            { name: 't', createdAt: '2026-10-31T00:00:00Z', updatedAt: '2026-11-08T02:00:00Z' },
+          ],
+        };
+      },
+      (f) => {
+        f.options.bucketCreationDate = undefined;
+      },
+      (f) => {
+        f.staleEntries.namespaces = [{ name: ['authrim'], createdAt: '0' }];
+      },
+      (f) => {
+        f.staleEntries.namespaces = [{ name: ['authrim'], createdAt: '2026-10-31T00:00:00Z' }];
+        f.overrides.set(
+          `basin-catalog/${f.archive.bucketName}/namespaces/authrim/tables?page_size=1000&return_details=true`,
+          {
+            result: {
+              identifiers: [{ namespace: ['authrim'], name: 'new_table' }],
+              details: [
+                {
+                  identifier: { namespace: ['authrim'], name: 'old_table' },
+                  created_at: '2026-10-31T00:00:00Z',
+                  updated_at: '2026-10-31T00:00:00Z',
+                },
+              ],
+            },
+          }
+        );
+      },
+      (f) => {
+        f.overrides.set(
+          `basin-catalog/${f.archive.bucketName}/namespaces?page_size=1000&return_details=true`,
+          { result: { namespaces: [['authrim']] } }
+        );
+      },
+    ];
+    for (const prepare of cases) {
+      const f = fixture('scheduled');
+      f.remote.set(`basin-catalog/${f.archive.bucketName}`, {
+        id: 'foreign',
+        name: `${accountId}_${f.archive.bucketName}`,
+        status: 'active',
+      });
+      prepare(f);
+      await expect(provisionLogArchive(f.options)).rejects.toThrow(
+        'log_archive_catalog_ownership_unproven'
+      );
+      expect(f.calls.some((call) => call.method === 'POST')).toBe(false);
+    }
+  });
+
+  it('re-enables a disabled leftover Catalog only to inventory it, then removes it', async () => {
+    implemented.push('scheduled');
+    const f = fixture('scheduled');
+    const catalogPath = `basin-catalog/${f.archive.bucketName}`;
+    f.remote.set(catalogPath, {
+      id: 'old-catalog-id',
+      name: `${accountId}_${f.archive.bucketName}`,
+      status: 'inactive',
+    });
+    f.staleEntries.namespaces = [{ name: ['authrim'], createdAt: '2026-10-31T00:00:00Z' }];
+    await expect(provisionLogArchive(f.options)).resolves.toMatchObject({
+      catalog: { id: 'catalog-id' },
+    });
+    const posts = f.calls
+      .filter((call) => call.method === 'POST' && call.path.startsWith(catalogPath))
+      .map((call) => call.path.slice(catalogPath.length));
+    expect(posts.slice(0, 4)).toEqual(['/enable', '/disable', '/delete?force=true', '/enable']);
+  });
+
+  it('treats a 200 answer with status inactive like a 40402 disabled Catalog', async () => {
+    implemented.push('scheduled');
+    const f = fixture('scheduled');
+    const catalogPath = `basin-catalog/${f.archive.bucketName}`;
+    f.remote.set(catalogPath, {
+      id: 'old-catalog-id',
+      name: `${accountId}_${f.archive.bucketName}`,
+      status: 'inactive',
+    });
+    f.staleEntries.namespaces = [{ name: ['authrim'], createdAt: '2026-10-31T00:00:00Z' }];
+    f.overrides.set(catalogPath, { result: { ...f.remote.get(catalogPath)! } });
+    const enable = f.fetcher.getMockImplementation()!;
+    f.fetcher.mockImplementation(async (url, init) => {
+      // Only the first read sees the 200 + inactive form; later reads follow the remote state.
+      if (String(url).endsWith(`/${catalogPath}/enable`)) f.overrides.delete(catalogPath);
+      return enable(url, init);
+    });
+    await expect(provisionLogArchive(f.options)).resolves.toMatchObject({
+      catalog: { id: 'catalog-id' },
+    });
+    const posts = f.calls
+      .filter((call) => call.method === 'POST' && call.path.startsWith(catalogPath))
+      .map((call) => call.path.slice(catalogPath.length));
+    expect(posts.slice(0, 4)).toEqual(['/enable', '/disable', '/delete?force=true', '/enable']);
+    expect(
+      f.calls.findIndex((call) => call.path.startsWith(`${catalogPath}/namespaces`))
+    ).toBeGreaterThan(f.calls.findIndex((call) => call.path === `${catalogPath}/enable`));
+  });
+
+  it('accepts a 204 disable answer only once the catalog reads back named, inactive and the same', async () => {
+    implemented.push('scheduled');
+    const seed = (f: ReturnType<typeof fixture>) => {
+      f.remote.set(`basin-catalog/${f.archive.bucketName}`, {
+        id: 'old-catalog-id',
+        name: `${accountId}_${f.archive.bucketName}`,
+        status: 'active',
+      });
+      f.staleEntries.namespaces = [{ name: ['authrim'], createdAt: '2026-10-31T00:00:00Z' }];
+      const original = f.fetcher.getMockImplementation()!;
+      f.fetcher.mockImplementation(async (url, init) => {
+        const response = await original(url, init);
+        // Cloudflare may answer the disable with 204 and no body.
+        return String(url).endsWith('/disable') ? new Response(null, { status: 204 }) : response;
+      });
+      return original;
+    };
+    const namedReadBack = (f: ReturnType<typeof fixture>) => {
+      const original = f.fetcher.getMockImplementation()!;
+      const catalogPath = `basin-catalog/${f.archive.bucketName}`;
+      f.fetcher.mockImplementation(async (url, init) => {
+        const response = await original(url, init);
+        const remote = f.remote.get(catalogPath);
+        // The 200 form of an inactive catalog, which still names it.
+        if (
+          String(url).endsWith(`/${catalogPath}`) &&
+          (init?.method ?? 'GET') === 'GET' &&
+          remote?.status === 'inactive'
+        )
+          return new Response(JSON.stringify({ success: true, result: { ...remote } }), {
+            status: 200,
+          });
+        return response;
+      });
+    };
+    const ok = fixture('scheduled');
+    seed(ok);
+    namedReadBack(ok);
+    await expect(provisionLogArchive(ok.options)).resolves.toMatchObject({
+      catalog: { id: 'catalog-id' },
+    });
+    expect(ok.calls.some((call) => call.path.endsWith('/delete?force=true'))).toBe(true);
+    // The 40402 read-back names no catalog: it proves nothing, so nothing is deleted.
+    const unnamed = fixture('scheduled');
+    seed(unnamed);
+    await expect(provisionLogArchive(unnamed.options)).rejects.toThrow(
+      'log_archive_catalog_ownership_unproven'
+    );
+    expect(unnamed.calls.some((call) => call.path.includes('/delete'))).toBe(false);
+    const swapped = fixture('scheduled');
+    const original = seed(swapped);
+    const catalogPath = `basin-catalog/${swapped.archive.bucketName}`;
+    let disabledOnce = false;
+    swapped.fetcher.mockImplementation(async (url, init) => {
+      if (
+        disabledOnce &&
+        String(url).endsWith(`/${catalogPath}`) &&
+        (init?.method ?? 'GET') === 'GET'
+      )
+        // The 200 form of an inactive catalog, now naming a different catalog.
+        return new Response(
+          JSON.stringify({
+            success: true,
+            result: { ...swapped.remote.get(catalogPath)!, id: 'someone-else' },
+          }),
+          { status: 200 }
+        );
+      const response = await original(url, init);
+      if (!String(url).endsWith('/disable')) return response;
+      disabledOnce = true;
+      return new Response(null, { status: 204 });
+    });
+    await expect(provisionLogArchive(swapped.options)).rejects.toThrow(
+      'log_archive_catalog_ownership_unproven'
+    );
+    expect(swapped.calls.some((call) => call.path.includes('/delete'))).toBe(false);
+  });
+
+  it('puts a disabled unrecorded Catalog back when its entries are not all older', async () => {
+    implemented.push('scheduled');
+    const f = fixture('scheduled');
+    const catalogPath = `basin-catalog/${f.archive.bucketName}`;
+    f.remote.set(catalogPath, {
+      id: 'foreign',
+      name: `${accountId}_${f.archive.bucketName}`,
+      status: 'inactive',
+    });
+    f.staleEntries.namespaces = [{ name: ['authrim'], createdAt: '2026-11-08T02:00:00Z' }];
+    await expect(provisionLogArchive(f.options)).rejects.toThrow(
+      'log_archive_catalog_ownership_unproven'
+    );
+    expect(f.remote.get(catalogPath)).toMatchObject({ id: 'foreign', status: 'inactive' });
+    expect(f.calls.some((call) => call.path.includes('/delete'))).toBe(false);
+    expect(f.checkpoints['catalog:LOG_ARCHIVE_CATALOG']).toBeUndefined();
+  });
+
+  it('puts a disabled leftover back when the inventory enable answer is lost', async () => {
+    implemented.push('scheduled');
+    const f = fixture('scheduled');
+    const catalogPath = `basin-catalog/${f.archive.bucketName}`;
+    f.remote.set(catalogPath, {
+      id: 'foreign',
+      name: `${accountId}_${f.archive.bucketName}`,
+      status: 'inactive',
+    });
+    f.loseResponse.add(`${catalogPath}/enable`);
+    await expect(provisionLogArchive(f.options)).rejects.toThrow('response loss');
+    expect(f.remote.get(catalogPath)).toMatchObject({ id: 'foreign', status: 'inactive' });
+    expect(f.calls.some((call) => call.path.includes('/delete'))).toBe(false);
+    f.loseResponse.clear();
+    f.staleEntries.namespaces = [{ name: ['authrim'], createdAt: '2026-11-08T02:00:00Z' }];
+    f.overrides.set(`${catalogPath}/disable`, { status: 503 });
+    await expect(provisionLogArchive(f.options)).rejects.toThrow(
+      'log_archive_catalog_restore_failed_disable_it_manually'
+    );
+    expect(f.calls.some((call) => call.path.includes('/delete'))).toBe(false);
+  });
+
+  it('never force-deletes without a matching disable answer or a known catalog state', async () => {
+    implemented.push('scheduled');
+    const seed = (f: ReturnType<typeof fixture>) =>
+      f.remote.set(`basin-catalog/${f.archive.bucketName}`, {
+        id: 'old',
+        name: `${accountId}_${f.archive.bucketName}`,
+        status: 'active',
+      });
+    const noId = fixture('scheduled');
+    seed(noId);
+    noId.overrides.set(`basin-catalog/${noId.archive.bucketName}/disable`, { result: {} });
+    await expect(provisionLogArchive(noId.options)).rejects.toThrow(
+      'log_archive_catalog_ownership_unproven'
+    );
+    expect(noId.calls.some((call) => call.path.includes('/delete'))).toBe(false);
+    const unknown = fixture('scheduled');
+    unknown.overrides.set(`basin-catalog/${unknown.archive.bucketName}`, {
+      status: 404,
+      errors: [{ code: 40499 }],
+    });
+    await expect(provisionLogArchive(unknown.options)).rejects.toThrow(
+      'log_archive_catalog_state_unknown'
+    );
+    expect(unknown.calls.some((call) => call.method === 'POST')).toBe(false);
+    const calendar = fixture('scheduled');
+    seed(calendar);
+    calendar.staleEntries.namespaces = [{ name: ['authrim'], createdAt: '2026-02-30T00:00:00Z' }];
+    await expect(provisionLogArchive(calendar.options)).rejects.toThrow(
+      'log_archive_catalog_ownership_unproven'
+    );
+    expect(calendar.calls.some((call) => call.method === 'POST')).toBe(false);
+  });
+
+  it('replaces an empty unrecorded Catalog, which holds no table to lose', async () => {
+    implemented.push('scheduled');
+    const f = fixture('scheduled');
+    f.remote.set(`basin-catalog/${f.archive.bucketName}`, {
+      id: 'empty',
+      name: `${accountId}_${f.archive.bucketName}`,
+      status: 'active',
+    });
+    await expect(provisionLogArchive(f.options)).resolves.toMatchObject({
+      catalog: { id: 'catalog-id' },
+    });
+  });
+
+  it('still refuses a recorded Catalog that changed, and a lost enable response', async () => {
+    implemented.push('scheduled');
+    const disabled = fixture('scheduled');
+    await provisionLogArchive(disabled.options);
+    disabled.remote.get(`basin-catalog/${disabled.archive.bucketName}`)!.status = 'inactive';
+    const posts = disabled.calls.filter((call) => call.method === 'POST').length;
+    await expect(provisionLogArchive(disabled.options)).rejects.toThrow(
+      'log_archive_recorded_catalog_inactive'
+    );
+    expect(disabled.calls.filter((call) => call.method === 'POST')).toHaveLength(posts);
+    const lost = fixture('scheduled');
+    const identity = planLogArchive('demo', lost.archive).resources.find(
+      (resource) => resource.kind === 'catalog'
+    )!;
+    lost.checkpoints['catalog:LOG_ARCHIVE_CATALOG'] = { ...identity, state: 'create_issued' };
+    lost.remote.set(`basin-catalog/${lost.archive.bucketName}`, {
+      id: 'catalog-id',
+      name: `${accountId}_${lost.archive.bucketName}`,
+      status: 'active',
+    });
+    await expect(provisionLogArchive(lost.options)).rejects.toThrow(
+      'log_archive_catalog_ownership_unproven'
+    );
+    expect(lost.calls.some((call) => call.method === 'POST')).toBe(false);
+  });
+
   it('keeps draft secret recipients minimal until the archive path is selected', () => {
-    expect(getSecretNamesForWorker('ar-policy')).not.toContain('OBJECT_ENCRYPTION_ROOT_KEY');
+    // ar-policy holds OBJECT_ENCRYPTION_ROOT_KEY regardless: the Check API opens pairwise tokens'
+    // sealed account references with it. The archive-only secrets still wait for the archive.
+    expect(getSecretNamesForWorker('ar-policy')).toContain('OBJECT_ENCRYPTION_ROOT_KEY');
     expect(getSecretNamesForWorker('ar-policy')).not.toContain('LOG_ARCHIVE_CONTENT_HMAC_KEY');
     expect(getSecretNamesForWorker('ar-policy', { logArchive: true })).toEqual(
       expect.arrayContaining(['OBJECT_ENCRYPTION_ROOT_KEY', 'LOG_ARCHIVE_CONTENT_HMAC_KEY'])
@@ -674,6 +1520,53 @@ describe('log archive setup contract', () => {
     expect(f.calls.some((call) => call.path.startsWith('pipelines/'))).toBe(false);
   });
 
+  it('registers the Catalog maintenance credential before the table policy and records its id in the lock', async () => {
+    implemented.push('scheduled');
+    const f = fixture('scheduled');
+    const locked = await provisionLogArchive(f.options);
+    const credentialPost = f.calls.findIndex(
+      (call) =>
+        call.method === 'POST' && call.path === `basin-catalog/${f.archive.bucketName}/credential`
+    );
+    const tablePolicy = f.calls.findIndex(
+      (call) => call.method === 'POST' && call.path.includes('/tables/')
+    );
+    expect(credentialPost).toBeGreaterThanOrEqual(0);
+    expect(credentialPost).toBeLessThan(tablePolicy);
+    expect(f.credential).toEqual({ status: 'present', token: tokenWrite });
+    expect(locked.maintenance.credential).toMatchObject({
+      tokenId: writeTokenId,
+      source: 'catalog_write_token',
+      status: 'present',
+    });
+    expect(JSON.stringify(locked)).not.toContain(tokenWrite);
+  });
+
+  it('does not activate while the table still reports no maintenance credential after registration', async () => {
+    implemented.push('scheduled');
+    const f = fixture('scheduled');
+    f.overrides.set(
+      `basin-catalog/${f.archive.bucketName}/namespaces/${f.archive.namespace}/tables/${f.archive.tableName}/maintenance-configs`,
+      {
+        result: {
+          maintenance_config: {
+            compaction: {
+              state: 'enabled',
+              target_size_mb: '64',
+              next_eligible_at: null,
+              next_eligible_reason: 'no_credential',
+            },
+            snapshot_expiration: { state: 'disabled', next_eligible_at: null },
+          },
+        },
+      }
+    );
+    await expect(provisionLogArchive(f.options)).rejects.toThrow(
+      'log_archive_provider_compaction_credential_missing'
+    );
+    expect(f.credential.status).toBe('present');
+  });
+
   it('does not activate when the provider ignores the owned table compaction policy', async () => {
     implemented.push('scheduled');
     const f = fixture('scheduled');
@@ -689,6 +1582,67 @@ describe('log archive setup contract', () => {
       }
     );
     await expect(provisionLogArchive(f.options)).rejects.toThrow('compaction_not_enabled');
+  });
+
+  it('gives only ar-management the cold bucket binding and place, and only for a matching R2 record', async () => {
+    implemented.push('scheduled');
+    const f = fixture('scheduled');
+    const locked = await provisionLogArchive(f.options);
+    const config = createDefaultConfig('demo');
+    config.logging = { archive: f.archive };
+    config.cloudflare.accountId = accountId;
+    config.components.adminUi = false;
+    const place = deriveLogArchiveColdPlace(f.archive);
+    const cold = {
+      ...place,
+      storageGeneration: f.archive.storageGeneration,
+      accountId,
+      catalogUri: `https://catalog.cloudflarestorage.com/${accountId}/${place.bucketName}`,
+      warehouse: `${accountId}_${place.bucketName}`,
+      catalog: { id: 'c', name: `${accountId}_${place.bucketName}` },
+      maintenance: {
+        policyDigest: LOG_ARCHIVE_COLD_MAINTENANCE_POLICY_DIGEST,
+        snapshotExpiration: { state: 'enabled', maxSnapshotAge: '2d', minSnapshotsToKeep: 5 },
+        providerCompaction: 'disabled',
+        credential: {
+          tokenId: 'f'.repeat(32),
+          source: 'catalog_write_token',
+          status: 'present',
+          registeredAt: '2026-12-03T00:00:00.000Z',
+        },
+      },
+      activation: {
+        basis: 'new_owned_empty_table',
+        tableUuid: 'cc2d8f7a-861e-4b6e-9df1-48faea8ae806',
+        schemaId: 0,
+        specId: 0,
+        physicalFingerprint: 'e'.repeat(64),
+        metadataLocation: 's3://x/y',
+        checkedAt: '2026-12-03T00:00:00.000Z',
+      },
+    } as never;
+    const ids = {
+      d1: { DB_ADMIN: { id: 'admin-id', name: 'demo-authrim-admin-db' } },
+      kv: {},
+      logArchive: locked,
+      logArchiveCold: cold,
+      r2: { LOG_ARCHIVE_COLD: { name: place.bucketName } },
+    };
+    const management = generateWranglerConfig('ar-management', config, ids);
+    expect(management.r2_buckets).toContainEqual({
+      binding: 'LOG_ARCHIVE_COLD',
+      bucket_name: place.bucketName,
+    });
+    expect(management.vars.AUTHRIM_LOG_ARCHIVE_COLD_BUCKET).toBe(place.bucketName);
+    const policy = generateWranglerConfig('ar-policy', config, ids);
+    expect(policy.vars.AUTHRIM_LOG_ARCHIVE_COLD_BUCKET).toBeUndefined();
+    expect(policy.r2_buckets?.some((b) => b.binding === 'LOG_ARCHIVE_COLD')).not.toBe(true);
+    expect(() =>
+      generateWranglerConfig('ar-management', config, {
+        ...ids,
+        r2: { LOG_ARCHIVE_COLD: { name: 'someone-elses-bucket' } },
+      })
+    ).toThrow('log_archive_cold_bucket_binding_mismatch');
   });
 
   it('binds internal staging to lib-core without distributing Admin DB to policy', async () => {
@@ -822,5 +1776,40 @@ describe('log archive setup contract', () => {
     expect(
       (await stat(join(directory, '.authrim/demo/pending-log-archive-secrets.json'))).mode & 0o777
     ).toBe(0o600);
+  });
+
+  it('publishes the cold write token as its own 0600 key file and refuses one equal to a hot token', async () => {
+    const directory = await mkdtemp(join(process.cwd(), '.test-log-setup-'));
+    directories.push(directory);
+    const keys = join(directory, 'keys');
+    await mkdir(keys, { recursive: true, mode: 0o700 });
+    await writeFile(join(keys, 'object_encryption_root_key.txt'), 'ab'.repeat(32), { mode: 0o600 });
+    const cold = 'fake-cold-write-token';
+    await expect(
+      stageLogArchiveSecrets(directory, 'demo', {
+        readToken: tokenRead,
+        writeToken: tokenWrite,
+        sinkToken: tokenSink,
+        coldWriteToken: tokenWrite,
+      })
+    ).rejects.toThrow('log_archive_cold_token_must_differ_from_hot');
+    await stageLogArchiveSecrets(directory, 'demo', {
+      readToken: tokenRead,
+      writeToken: tokenWrite,
+      sinkToken: tokenSink,
+      coldWriteToken: cold,
+    });
+    await publishLogArchiveSecrets(directory, 'demo', keys, 'pipeline');
+    const file = join(keys, 'log_archive_cold_catalog_write_token.txt');
+    expect(await readFile(file, 'utf8')).toBe(`${cold}\n`);
+    expect((await stat(file)).mode & 0o777).toBe(0o600);
+    expect(await readFile(join(keys, 'log_archive_catalog_write_token.txt'), 'utf8')).toBe(
+      `${tokenWrite}\n`
+    );
+    expect((await loadLogArchiveSecrets(directory, 'demo', keys)).coldWriteToken).toBe(cold);
+    // A key file the operator put there afterwards is kept, not overwritten by the staged one.
+    await writeFile(file, 'operator-cold-token\n', { mode: 0o600 });
+    await publishLogArchiveSecrets(directory, 'demo', keys, 'pipeline');
+    expect(await readFile(file, 'utf8')).toBe('operator-cold-token\n');
   });
 });

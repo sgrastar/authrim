@@ -177,6 +177,218 @@ time, so the limits keep one request inside what a Worker invocation can do; a l
 in several requests. See the OpenAPI description of the endpoint for what the bulk apply gives and
 refuses.
 
+### Tenant backup
+
+| Variable                               | Type | Default | Description                                                                                          |
+| -------------------------------------- | ---- | ------- | ---------------------------------------------------------------------------------------------------- |
+| `TENANT_BACKUP_BOUNDARY_DEADLINE`      | enum | `5s`    | Longest a backup export may refuse a tenant's writes for its snapshot (`5s`, `15s`, `60s`)           |
+| `TENANT_BACKUP_EXPORT_NOTICE_TTL`      | enum | `2m`    | How long an export's notice pauses background writes if not renewed (`off`, `1m`, `2m`, `5m`, `10m`) |
+| `TENANT_BACKUP_EXPORT_NOTICE_MAX_WAIT` | enum | `2m`    | Longest an export waits for running background writes after its notice (`30s`, `1m`, `2m`, `5m`)     |
+
+The deployment default of the platform setting `tenant_backup.boundary_deadline` (Settings API,
+`tenant-backup` category, platform scope; a value saved there overrides the variable). Writes are
+refused only until the snapshot is taken, usually a few seconds; the window bounds how long they
+stay refused when an export stops partway. Any other value reads as `5s`. Set by the management
+worker, which asks Control for a boundary of that window.
+
+`TENANT_BACKUP_EXPORT_NOTICE_TTL` and `TENANT_BACKUP_EXPORT_NOTICE_MAX_WAIT` are the deployment
+defaults of `tenant_backup.export_notice_ttl` and `tenant_backup.export_notice_max_wait` (same
+category and scope). Before it admits its snapshot, an export writes a notice to Control: while it
+lasts, scheduled background work (log maintenance and the other management cron jobs) skips its
+writes for that tenant, and its environment-wide writes, until a later run. User requests are never
+paused. The export renews the notice on each attempt and removes it when its snapshot is released
+or it is cancelled; the lifetime bounds the pause if it stops. The export waits for background
+writes that started before the notice, at most the max wait, then admits as it would without a
+notice. `off` sends no notice; any other unknown value reads as the default.
+
+### Admin invitations
+
+| Variable                                 | Type    | Default | Description                                                                                                                                                                                                                                                                                                                |
+| ---------------------------------------- | ------- | ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ADMIN_INVITATIONS_CODE_HANDOFF_ENABLED` | boolean | `false` | Deployment default of `admin_invitations.code_handoff_enabled`: hand an admin invitation's code over in the API response to a global machine principal holding `admin:admin_invitations:code_handoff` (see `docs/access-control.md`). A saved platform setting overrides it; turning the setting on needs a human step-up. |
+
+### Machine access
+
+| Variable                                    | Type   | Default | Description                                                                                                                                                                                                                                                                                                                                                                                          |
+| ------------------------------------------- | ------ | ------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `MACHINE_ACCESS_ALL_SCOPE_EXCLUDED_TENANTS` | string | empty   | Deployment default of `machine_access.all_scope_excluded_tenants`: comma-separated tenant IDs (for example `default`) that a machine principal's all-tenants scope does not include; it is accepted there only when its principal and credential name the tenant (see `docs/access-control.md`). A saved platform setting overrides it; removing a tenant from the saved list needs a human step-up. |
+
+### Environment Banner
+
+| Variable                                | Type    | Default | Description                                                                                       |
+| --------------------------------------- | ------- | ------- | ------------------------------------------------------------------------------------------------- |
+| `ENVIRONMENT_BANNER_ENABLED`            | boolean | `false` | Show a notice band at the top of the Login UI and the Admin Console                               |
+| `ENVIRONMENT_BANNER_TEXT`               | string  | empty   | The notice, plain text of at most 200 characters (for example `This is the staging environment.`) |
+| `ENVIRONMENT_BANNER_TEXT_LOCALIZATIONS` | string  | `{}`    | JSON text mapping a language tag to the notice in that language (at most 16 languages)            |
+| `ENVIRONMENT_BANNER_NOINDEX`            | boolean | `false` | Ask search engines not to index the Login UI (robots meta tag and `X-Robots-Tag` header)          |
+
+These are the deployment defaults of the platform settings `environment_banner.enabled`,
+`environment_banner.text`, `environment_banner.text_localizations` and `environment_banner.noindex`
+(Settings API, `environment-banner` category, platform scope only; a value saved there overrides the
+variable). The band is a notice, not a security control: tenant custom CSS can hide it, and pages
+produced directly by the protocol workers (authorization errors, SAML forms) do not carry it.
+Nothing is shown while the text is empty; an unreadable setting reads as off.
+
+On the plain sign-in entry (`/login` without a session or protocol context, which skips the tenant lookup for speed) the server only uses an answer that is already cached, so the noindex header is not guaranteed on the first request after a cold start (the page then adds the robots meta tag and the band after it loads). For a hard guarantee, add a Cloudflare or edge rule for `X-Robots-Tag` or a `robots.txt`.
+
+### Login Entry (tenant discovery)
+
+| Variable                                               | Type    | Default              | Description                                                                                                                   |
+| ------------------------------------------------------ | ------- | -------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| `LOGIN_ENTRY_MODE`                                     | enum    | `discovery_optional` | `tenant_only`, `discovery_optional` or `discovery_required`. `tenant_only` switches tenant discovery off on every tenant host |
+| `LOGIN_ENTRY_REQUIRE_COMMON_DISCOVERY_BEFORE_LOGIN`    | boolean | `true`               | A tenant host's `/login` first goes through the common tenant finder (not applied when the mode is `tenant_only`)             |
+| `LOGIN_ENTRY_REDIRECT_TENANT_DISCOVER_TO_COMMON_ENTRY` | boolean | `true`               | A tenant host's `/discover` moves to the common entry's `/discover` (not applied when the mode is `tenant_only`)              |
+| `LOGIN_ENTRY_REDIRECT_DEFAULT_LOGIN_TO_DISCOVERY`      | boolean | `true`               | Reserved: read into the discovery answer, not used by the Login UI yet                                                        |
+
+These are the deployment defaults of the platform settings `login-entry.mode`,
+`login-entry.require_common_discovery_before_login`,
+`login-entry.redirect_tenant_discover_to_common_entry` and
+`login-entry.redirect_default_login_to_discovery` (Settings API, `login-entry` category). They are read by
+ar-management (the discovery answer the Login UI asks for). A value saved in the admin console
+(Settings → General, platform administrators) or through the Settings API overrides the variable. A
+tenant without a tenant-level override (`login-entry.override_enabled`) uses the platform value, tenants
+created later included. In `tenant_only` the common entry host (for example `login.example.com`) still
+shows its tenant finder; only tenant hosts skip discovery. With `@authrim/setup`, set `tenant.loginEntryMode`
+in `.authrim/{env}/config.json` to write `LOGIN_ENTRY_MODE` into ar-management's `wrangler.toml` on the next
+`setup update`.
+
+### Login UI client of tenants made through the Admin API
+
+| Variable             | Type   | Default                                               | Description                                                                                                 |
+| -------------------- | ------ | ----------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| `LOGIN_UI_CLIENT_ID` | string | the initial tenant's Login UI client, else `login-ui` | The client id the deployed Login UI sends (`PUBLIC_LOGIN_UI_CLIENT_ID` at its build). Read by ar-management |
+
+`@authrim/setup` registers the Login UI client for the initial tenant, and the server generates its
+id. A tenant created through the Admin API gets its own Login UI client under the same id, with
+redirect URIs and web origins that are exactly that tenant's host (`https://<tenant>.<BASE_DOMAIN>`),
+so its own sign-in page works. Resolution order: the variable; else the one `Login UI` client of the
+initial tenant; else `login-ui`, only when that lookup worked and found none. It fails (provisioning and
+clone stop and are retried) rather than guess: an invalid variable (`login_ui_client_id_invalid`), an
+initial tenant store that cannot be read (`login_ui_client_id_lookup_failed`), and two or more `Login UI`
+clients in the initial tenant (`login_ui_client_id_ambiguous`; set the variable). Set the variable when
+the Login UI was built with a `PUBLIC_LOGIN_UI_CLIENT_ID`, which is the safest choice. There is no
+platform setting for it. A deployment without `BASE_DOMAIN` has no tenant hosts, and no client is
+created. A tenant whose host is the common Login UI (`UI_URL`), the Admin UI (`ADMIN_UI_URL`) or the
+issuer host is refused (`tenant_login_ui_host_reserved`). If the tenant already has a client with that
+id that differs from the definition, provisioning stops with `tenant_login_ui_client_conflict` and
+nothing is overwritten. A cloned tenant never receives the source's Login UI client; it gets its own.
+
+### Tenant Capabilities
+
+| Variable                                          | Type    | Default | Description                                                            |
+| ------------------------------------------------- | ------- | ------- | ---------------------------------------------------------------------- |
+| `TENANT_CAPABILITIES_WEBHOOKS`                    | boolean | `true`  | Tenants may use webhooks                                               |
+| `TENANT_CAPABILITIES_DYNAMIC_CLIENT_REGISTRATION` | boolean | `true`  | Tenants may use dynamic client registration                            |
+| `TENANT_CAPABILITIES_EXTERNAL_PLUGINS`            | boolean | `true`  | Tenants may use external plugins                                       |
+| `TENANT_CAPABILITIES_BULK_JOBS`                   | boolean | `true`  | Tenants may create bulk jobs and run queued ones                       |
+| `TENANT_CAPABILITIES_ADMIN_SENT_EMAIL`            | boolean | `true`  | Tenant administrators may have the deployment send e-mail on request   |
+| `TENANT_CAPABILITIES_MACHINE_CREDENTIALS`         | boolean | `true`  | Tenant administrators may issue new machine credentials                |
+| `TENANT_CAPABILITIES_EMAIL_PROVIDER_CONFIG`       | boolean | `true`  | Tenant administrators may change the tenant e-mail provider and sender |
+| `TENANT_CAPABILITIES_DIRECTORY_CONNECTORS`        | boolean | `true`  | Tenant administrators may configure directory connectors               |
+| `TENANT_CAPABILITIES_EXTERNAL_IDENTITY_PROVIDERS` | boolean | `true`  | Tenant administrators may configure external identity providers        |
+| `TENANT_CAPABILITIES_SAML_METADATA_URL`           | boolean | `true`  | Tenant administrators may fetch SAML metadata from a URL               |
+
+These are the deployment defaults of the platform settings `tenant_capabilities.webhooks`,
+`tenant_capabilities.dynamic_client_registration`, `tenant_capabilities.external_plugins` and
+`tenant_capabilities.bulk_jobs`, `tenant_capabilities.admin_sent_email`,
+`tenant_capabilities.machine_credentials`, `tenant_capabilities.email_provider_config`,
+`tenant_capabilities.directory_connectors`, `tenant_capabilities.external_identity_providers` and
+`tenant_capabilities.saml_metadata_url` (Settings API, `tenant-capabilities` category, platform scope only:
+a tenant can neither see nor change them, and they never travel in a tenant backup). A value saved
+through the Settings API overrides the variable; setting a variable to `false` turns the capability
+off for every tenant of the deployment from the start. Every capability is on by default, so a
+deployment that never turns one off behaves as before.
+
+What a capability that is off stops, for tenants:
+
+| Capability                    | Admin API (403 `capability_disabled` for callers without global platform authority)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | Runtime (closed for every caller)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `webhooks`                    | Everything under `/api/admin/webhooks` (register, update, delete, test, deliveries, replay)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               | No webhook is delivered (event dispatcher; inline deliveries are skipped and nothing is queued for later). Account webhook outbox rows that become due are discarded as they are processed (deleted without delivery, up to 90 per shard per run) and are not replayed: events during an "off" period are discarded, not delivered later. Rows still pending at the moment the capability is turned back on (beyond that batch, or kept because their audit record could not be written) are delivered then. Every drop is recorded in the audit log first (action `webhook.outbox.dropped`, one entry per tenant per run: counts per event type and the oldest and newest event time, no personal data); if the record cannot be written the rows are kept and retried. Inline deliveries skipped while it is off are logged (at most once a minute per Worker instance, with the count). Back-channel logout is a different feature, not affected |
+| `dynamic_client_registration` | Writes of the tenant `dcr` settings (the PATCH route and the bulk apply alike)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | `POST /register`, the RFC 7592 client configuration endpoints and the initial access token check answer 403 `access_denied`; discovery leaves out `registration_endpoint`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| `external_plugins`            | Writes of the tenant `plugin` settings; credentials of an external plugin; enabling one is refused for everyone, platform administrators included (403 `capability_disabled`). Disabling, uninstalling and reading stay open. Built-in plugins are not affected                                                                                                                                                                                                                                                                                                                                                           | The external plugin execution gate reports "not allowed" and the plugin runner's per-tenant gate is closed. An enable that was requested before the capability was turned off is held as it is (not enabled, not cancelled, not counted as failed) and completes after the capability is back on                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| `bulk_jobs`                   | Every create under `/api/admin/jobs` (user import with its upload, bulk update, report generation, bulk organization members); reading jobs and results stays open                                                                                                                                                                                                                                                                                                                                                                                                                                                        | Creating one is refused for everyone, platform administrators included, because the job would not run. A queued or running job of those four types ends as `partial_failure` with `error_message` `tenant_capability_disabled:bulk_jobs` and is not retried; system job types are never held                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| `admin_sent_email`            | `POST /api/admin/users/:id/send-email`; `POST /api/admin/tenants/:tenantId/invitations` when `invited_email` is given (an invitation without an address stays possible); `POST /api/admin/admin-invitations` with `code_delivery` `email` (the default) and every resend of an e-mailed admin invitation; `POST /api/admin/plugins/:id/test-email` (and the platform plugin route). The check runs before anything is written or queued. Admin invitations with `code_delivery` `response` (the code handoff) send no e-mail and are NOT affected. E-mail of end-user flows (sign-in codes, verification) is NOT affected | None (these are requests of an administrator; nothing already queued is withdrawn)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `machine_credentials`         | Issuance only: creating a machine access principal or credential, rotating a credential, re-enabling a disabled principal or credential, a PATCH of a principal or credential that changes permissions, tenant scopes or a credential's validity window or reactivates it (a PATCH that only changes the name or description, or revokes, stays open), `POST /api/admin/scim-tokens`, `POST /api/admin/check-api-keys` and its `rotate`. Every GET, DELETE, revoke, disable and emergency revoke stays open                                                                                                               | None, deliberately: credentials already issued keep being accepted until they are revoked or expire (the authentication middleware and SCIM bearer authentication do not look at the switch)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| `email_provider_config`       | `PATCH /api/admin/tenants/:tenantId/email-settings`; configuration, reset and enabling of the built-in `notifier-*` plugins (`PUT`/`DELETE` config, `PUT` enable, tenant and platform routes alike). Reading, and disabling a notifier plugin, stay open; other built-in plugins are not affected                                                                                                                                                                                                                                                                                                                         | None (mail already configured keeps being sent through the provider it uses)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| `directory_connectors`        | Issuing and rotating a connector secret (`POST .../directory-connectors/:connectorId/secret`, `.../secret/rotate`), the connector health check (`POST .../:connectorId/health`, which calls the tenant's endpoint), and saving the connector settings (`PUT /api/admin/tenants/:tenantId/directory-connectors`) unless the save only removes connectors, switches sign-in or automatic provisioning off, or picks another default among connectors kept exactly as stored (decided by the handler; every save answers 503 while the switch cannot be read). Reading, pending users and the fleet stay open                | None, deliberately: connectors already configured keep being called at runtime (sign-in, heartbeat, relay). A tenant backup restore refuses the `directory-connectors` settings document to a requester without global platform authority while the capability is off or unreadable (marker `directory-connectors`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `external_identity_providers` | `POST /api/admin/external-providers` (create), `PUT .../:id` (update), `POST .../:id/register` (dynamic client registration at the provider) and `POST .../discover-oidc` (fetches the tenant-chosen issuer). `GET` and `DELETE` stay open. The bridge's admin routes are reachable only through ar-management (a private entrypoint only it binds), so this gate is the only way in                                                                                                                                                                                                                                      | None, deliberately: providers already configured keep working for sign-in, token refresh and logout. A tenant backup restore refuses the external provider rows (dataset `core.upstream_providers`, marker `dataset-core-upstream-providers`) to a requester without global platform authority while the capability is off or unreadable                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| `saml_metadata_url`           | What fetches a URL, or stores one for later fetching: in the SAML routes (`/api/admin/saml-*`) metadata preview, provider create and metadata import with a `metadataUrl`, `refresh-metadata` of a provider or a federation source, certificate preview with a `certificateUrl`, batch create from a URL preview, and a provider create or update that ends with a new or changed `metadataUrl`; in ar-management the federation trust source create and update (`/api/admin/federation/trust-sources`) that adds a metadata URL. Pasted XML, keeping or clearing a stored URL, reads and deletes stay open               | None, deliberately: URLs already stored keep being refreshed by the scheduled poller. A tenant backup restore refuses SAML provider rows (`core.identity_providers`) and federation source rows (`admin.federation_trust_sources`) that carry a metadata URL, to a requester without global platform authority while the capability is off or unreadable; rows without a URL restore as usual                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+
+Platform administrators and tenant administrators, while a capability is off:
+
+| Capability                    | Tenant administrator                                                          | Platform administrator (global `ar_super_admin`, or a global token with `admin:*`)                                          |
+| ----------------------------- | ----------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| `webhooks`                    | cannot manage; nothing executes                                               | can manage (register, update, delete); nothing is delivered, and a test or replay sends nothing (403 `capability_disabled`) |
+| `dynamic_client_registration` | cannot change the `dcr` settings                                              | can change the settings; `/register` and the client configuration endpoints refuse and discovery omits the endpoint         |
+| `external_plugins`            | cannot enable or configure external ones                                      | can configure credentials; cannot enable (nothing can execute for tenants); disable and uninstall stay open                 |
+| `bulk_jobs`                   | cannot create; queued ones end as blocked                                     | cannot create either (the job would not run); can read jobs and results                                                     |
+| `admin_sent_email`            | cannot send e-mail on request (code-handoff admin invitations are unaffected) | can send                                                                                                                    |
+| `machine_credentials`         | cannot issue; can list, revoke, disable, delete                               | can issue                                                                                                                   |
+| `email_provider_config`       | cannot change provider order or notifier plugin configuration                 | can change                                                                                                                  |
+| `directory_connectors`        | cannot add or change connectors, issue secrets or check health                | can configure and save connectors                                                                                           |
+| `external_identity_providers` | cannot create or update providers, discover or register                       | can create, update, discover and register; reading and deleting stay open for everyone                                      |
+| `saml_metadata_url`           | cannot fetch or newly store a metadata URL; pasted XML works                  | can fetch and store metadata URLs                                                                                           |
+
+The rule, precisely: management operations of a disabled capability are refused for tenant-scoped
+callers (403 `capability_disabled`) and allowed for callers with global platform authority;
+tenant-scoped machine tokens and agents are not exempt. Operations that would make something run
+for a tenant are refused for everyone while the capability is off: webhook test and replay,
+enabling an external plugin, creating a bulk job, and restoring external plugin installations from
+a tenant backup. An external plugin enable requested before the capability was turned off is left
+as it is while it is off (nothing is enabled, cancelled or counted as a failed attempt; the runner
+gate stays closed) and completes after the capability is turned back on. The capability is judged
+before the permission, so a caller learns the real reason. The signed-in administrator's list is
+in `disabled_capabilities` of `GET /api/admin/me/session` (empty for callers with global platform
+authority), and the console leaves out what needs a disabled capability.
+
+The route gate decides on the path the router dispatches on (percent-escapes of ordinary
+characters decoded; an escaped `%2F` stays inside its segment for both, and `%25` stays `%25`, so an
+identifier that itself contains escaped text is allowed). A path with a malformed escape (a `%` not
+followed by two hex digits) is refused with 400 `invalid_request`.
+
+A tenant backup restore follows the same line. While `dynamic_client_registration`,
+`external_plugins`, `machine_credentials` or `email_provider_config` is off (or its switch cannot be
+read), a restore requested by someone without global platform authority is refused for the rows the
+capability covers: the `dcr` and `plugin` settings rows, the `email-settings` settings row
+(`email_provider_config`), the Check API key rows (dataset `core.check_api_keys`,
+`machine_credentials`) and the configuration records of the built-in `notifier-*` e-mail notifier
+plugins (dataset `integrations.plugin_runner_configuration`, `email_provider_config`; their
+configuration and enabled state), at bundle validation and again before the restore writes. A
+requester with global platform authority may restore them. A restore request recorded before the
+notifier rule existed carries no authority for it, so it is refused while the switch is off or
+unreadable and must be requested again. These checks apply to importing and restoring only:
+exporting a backup and verifying an export are never refused by a capability. External plugin
+installations (credentials and enabled state) are never restored while `external_plugins` is off,
+whoever asks. Other built-in plugins are restored as usual.
+`directory_connectors`, `external_identity_providers` and `saml_metadata_url` hold a restore the same
+way (see their rows above): the `directory-connectors` settings document, the
+`core.upstream_providers` rows, and the `core.identity_providers` and
+`admin.federation_trust_sources` rows that carry a metadata URL are refused to a requester without
+global platform authority while the switch is off or unreadable. The client rows of the
+`dynamic_client_registration` capability are held the same way: while it is off, a restore refuses
+the `core.oauth_clients` rows with a non-empty `jwks_uri`, `backchannel_logout_uri`,
+`backchannel_client_notification_endpoint` or `logout_webhook_uri` (fields only dynamic client
+registration can set), and restores the other client rows as usual. Each of these rows has its own
+marker in the recorded authority of the requester with global platform authority, so a request
+recorded before they existed is refused for them while the switch is off.
+Machine access principals and credentials are not part of a tenant backup (environment-owned
+datasets), and SCIM tokens are not either (their store is not exported), so those need no restore
+guard. Tenant clone is a platform-administrator operation and is not affected.
+
+When the switch cannot be read (the settings store is unavailable), the Admin API answers 503
+`temporarily_unavailable` for the routes of a capability to callers who would otherwise be allowed;
+it never treats "unknown" as enabled. The runtime entry points keep their earlier behaviour (the
+capability counts as on) and log a warning, so that sign-in, webhook delivery and the other running
+parts of a deployment that never turned anything off do not depend on the settings read. The
+external plugin gate is the exception that fails closed, as before.
+
+A change reaches a running Worker within about a minute (the per-isolate settings cache), and
+discovery within its own cache time. Closing the plugin runner's per-tenant gates after
+`external_plugins` is turned off is done by the periodic gate sweep (every two minutes, 50 tenants
+per run, starting with the open gates), so with many tenants it takes up to
+ceil(open gates / 50) x 2 minutes; the early check in the management Worker already refuses
+enabling and reports "not allowed" within the minute.
+
 ### Introspection Settings
 
 | Variable                                 | Type    | Default | Description                         |
@@ -223,6 +435,101 @@ profiles: `TOTP_RATE_LIMIT_MAX_REQUESTS` (1-100, default `10`) per `TOTP_RATE_LI
 seconds (60-3600, default `900`). The Settings API values (`rate_limit.totp_max_requests`,
 `rate_limit.totp_window`, platform or tenant) take precedence; a value that is not a whole number
 in range keeps the default.
+
+#### E-mail send quota
+
+| Variable                      | Type   | Default | Description                                           |
+| ----------------------------- | ------ | ------- | ----------------------------------------------------- |
+| `EMAIL_TENANT_HOURLY_MAX`     | number | `2000`  | E-mails one tenant can have sent per hour (0 = off)   |
+| `EMAIL_DEPLOYMENT_HOURLY_MAX` | number | `20000` | E-mails the whole deployment sends per hour (0 = off) |
+
+These are the deployment defaults of the platform settings `rate_limit.email_tenant_hourly_max` and
+`rate_limit.email_deployment_hourly_max` (Settings API, `rate-limit` category, platform scope only:
+a tenant can neither set nor see them). A value saved through the Settings API overrides the
+variable; a value that is not a whole number in range (0 to 10,000,000 per tenant, 0 to
+100,000,000 per deployment) keeps the default.
+
+Every e-mail accepted for sending counts once, security notices and invitations included, over a
+fixed one-hour window: against the tenant's counter (when a tenant owns the e-mail) and against the
+deployment's counter (platform e-mail included). A retry of a stored delivery by the plugin runner
+is not counted again. Over a limit the e-mail is refused before anything is stored: callers see the
+same failure as an unavailable provider, and the two explicit admin sends (send e-mail to a user,
+plugin test e-mail) answer 429 `email_quota_exceeded` with the `scope` and `Retry-After`. If the
+counter cannot be reached the e-mail is sent anyway and an error is logged (the quota is a volume
+cap, not an authorization check). `0` turns that counter off.
+
+#### Profiles (platform Settings API, category `rate-limit`)
+
+Each profile has `rate_limit.<name>` (requests per window) and `rate_limit.<name>_window_seconds`
+(seconds), set for the whole platform. Counters are kept per client IP address and tenant.
+
+| Profile         | Setting name     | Default per 60 s | Used for                                                       |
+| --------------- | ---------------- | ---------------- | -------------------------------------------------------------- |
+| `strict`        | `strict`         | 10               | Token, registration, e-mail code sends                         |
+| `moderate`      | `moderate`       | 60               | Standard API routes, anonymous routes that store state         |
+| `lenient`       | `lenient`        | 300              | Public metadata and protocol reads                             |
+| `publicRead`    | `public_read`    | 600              | Public bootstrap reads                                         |
+| `loginStart`    | `login_start`    | 300              | Starting a login interaction                                   |
+| `sendChallenge` | `send_challenge` | 30               | Challenge sending                                              |
+| `loadTest`      | `loadtest`       | 10000            | Load-test override (always expires)                            |
+| `adminWrite`    | `admin_write`    | 600              | Writes (POST, PUT, PATCH, DELETE) on the Admin API (see below) |
+
+A limiter on a route family keeps its own counter only where it names an endpoint class; limiters
+without a class share one counter per tenant and IP. The limiters listed below each have a class of
+their own.
+
+#### Admin API write limit
+
+Every write (POST, PUT, PATCH, DELETE) under `/api/admin` that passed administrator authentication
+and the route access check is counted per tenant and per authenticated principal, on the
+`adminWrite` counter, in addition to the per-route limits that already exist (those stay keyed by
+client IP address). Reads, unauthenticated requests and requests refused by the access check are not
+counted, and a request with no administrator context is never counted by IP.
+
+The principal is the administrator (`admin:<user id>`), also when the request comes through the
+Admin Console's server (the console's own transport credential is never the key); a machine
+principal (`machine:<principal id>`, the same across credential rotation); or an agent
+(`agent:<agent identity>`). Nobody can spend another administrator's budget, however many
+administrators share an IP address or proxy, and the same administrator has one budget across IP
+addresses. The principal id is hashed in full into the counter key, so long or similar ids never
+share a counter.
+
+Scope: a tenant-scoped Admin API path (`/api/admin/...`, the tenant checked and known to exist) is
+counted per tenant, so a global administrator working in several tenants has a budget in each. Every
+other path is counted in one tenant-less scope per principal: platform (`/api/admin/platform/...`),
+tenant inventory (`/api/admin/tenants...`), `/api/internal/*`, and the ReBAC write routes of the
+policy worker (`/api/rebac/write`, `DELETE /api/rebac/tuples`, `/api/rebac/invalidate`, which sit
+behind administrator authentication). The request host is not validated on those paths, so it can
+never create counters.
+
+Not covered, on purpose: calls authenticated only by a shared secret or a replication grant (no
+administrator principal; for example the policy worker's service endpoints and the replication
+machine routes), which are not counted, and routes that already have their own limits (administrator
+sign-in, setup-token and invitation enrolment).
+
+Over the limit the answer is `429 rate_limit_exceeded` with `Retry-After`. The default is 600 per
+60 seconds (`rate_limit.admin_write`, `rate_limit.admin_write_window_seconds`); a platform that
+wants a tight bound lowers it. ar-management and the SAML administration routes use the same
+counter once the SAML worker has the optional `RATE_LIMITER` binding (setup adds it for new and
+updated environments); until then the SAML worker counts in its KV fallback and the budget is not
+shared with ar-management. Administrator sign-in, setup-token and invitation enrolment routes are
+not counted (unauthenticated ceremonies with their own limits). Automation that writes faster than
+the default (a load test creating users, for example) should raise the limit for the duration, or
+use the `loadTest` profile override, which also applies to this limit.
+
+#### Anonymous routes limited by IP address and tenant
+
+Each route has a counter of its own (endpoint class):
+
+| Route                                      | Profile  | Class                             |
+| ------------------------------------------ | -------- | --------------------------------- |
+| `POST /api/auth/passkeys/register/options` | moderate | `legacy_passkey_register_options` |
+| `POST /api/auth/email-codes/send`          | strict   | `legacy_email_code_send`          |
+| `POST /api/auth/totp/signup/options`       | moderate | `totp_signup_options`             |
+| `POST /api/auth/dids/challenge`            | moderate | `did_auth_challenge`              |
+| `POST /api/flow/init`                      | moderate | `flow_init`                       |
+| `POST /bc-authorize`                       | moderate | `ciba_authorization` (atomic)     |
+| `POST /api/v1/diagnostic-logs/ingest`      | moderate | `diagnostic_log_ingest`           |
 
 ### SCIM Configuration
 
@@ -510,3 +817,8 @@ Or edit `.authrim/{env}/ui.env` and redeploy:
 ```bash
 authrim-setup deploy --env {env}
 ```
+
+Not limited by these budgets, on purpose: sign-in starts and callbacks (SAML, upstream IdP
+`/auth/external/*` and `/handoff/*`, legacy passkey login options). Many users share one address
+(a campus NAT), so a per-IP cap would lock out whole classes; they are left to platform-level
+protection.

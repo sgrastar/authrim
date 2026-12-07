@@ -3,12 +3,7 @@
   "packageName": "@authrim/ar-lib-core",
   "worker": "ar-lib-core",
   "lookupBlindIndex": true,
-  "requiredDataRoles": [
-    "tenant_core/default",
-    "tenant_core/users",
-    "tenant_pii",
-    "lookup"
-  ],
+  "requiredDataRoles": ["tenant_core/default", "tenant_core/users", "tenant_pii", "lookup"],
   "bindings": [
     {
       "name": "DB",
@@ -140,6 +135,16 @@
       "required": true
     },
     {
+      "name": "LITE_POLICY_STORE",
+      "kind": "durable_object_namespace",
+      "required": true
+    },
+    {
+      "name": "LITE_TXN_STORE",
+      "kind": "durable_object_namespace",
+      "required": true
+    },
+    {
       "name": "CONTROL_SMOKE_VERSION",
       "kind": "version_metadata",
       "required": true
@@ -194,6 +199,11 @@
       "name": "CONTROL_SMOKE_VERIFYING_PUBLIC_JWKS",
       "capability": "control_smoke.verify",
       "required": true
+    },
+    {
+      "name": "VC_X5C_ISSUING_CA_SHA256",
+      "capability": "vc_issuer_certificate.trust",
+      "required": false
     },
     {
       "name": "LOG_ARCHIVE_CONTENT_HMAC_KEY",

@@ -27,6 +27,12 @@ const packageSpecs = [
           adminSetupApiApp: '',
         },
       },
+      {
+        file: 'packages/ar-auth/src/admin-sign-in-methods.ts',
+        receiverPrefixes: {
+          adminSignInMethodsApp: '',
+        },
+      },
     ],
     openapiFiles: ['packages/ar-auth/openapi/auth.openapi.yaml'],
   },
@@ -57,6 +63,31 @@ const packageSpecs = [
       { method: 'DELETE', path: '/mcp' },
     ],
     openapiFiles: ['packages/ar-agent-access/openapi/agent-access.openapi.yaml'],
+  },
+  {
+    // The bridge's OpenAPI covers the routes outside callers depend on (browser continuations and
+    // identity provider callbacks), not its whole surface: those routes are declared here.
+    name: 'ar-bridge',
+    sourceFiles: [],
+    declaredRoutes: [
+      { method: 'GET', path: '/auth/external/{provider}/start' },
+      { method: 'GET', path: '/api/external/{provider}/start' },
+      { method: 'GET', path: '/api/external/links' },
+      { method: 'POST', path: '/api/external/links' },
+      { method: 'DELETE', path: '/api/external/links/{id}' },
+      { method: 'POST', path: '/api/external/provisioning/status' },
+      { method: 'GET', path: '/auth/external/provisioning/resume' },
+      { method: 'POST', path: '/handoff/verify' },
+      { method: 'POST', path: '/auth/external/handoff/verify' },
+      { method: 'POST', path: '/api/external/handoff/verify' },
+      { method: 'POST', path: '/auth/external/{provider}/data-deletion' },
+      { method: 'POST', path: '/api/external/{provider}/data-deletion' },
+      { method: 'GET', path: '/auth/external/{provider}/data-deletion/{code}' },
+      { method: 'GET', path: '/api/external/{provider}/data-deletion/{code}' },
+      { method: 'POST', path: '/auth/external/{provider}/deauthorize' },
+      { method: 'POST', path: '/api/external/{provider}/deauthorize' },
+    ],
+    openapiFiles: ['packages/ar-bridge/openapi/external.openapi.yaml'],
   },
   {
     name: 'ar-userinfo',
@@ -98,6 +129,12 @@ const packageSpecs = [
         },
       },
       {
+        file: 'packages/ar-policy/src/routes/check-resources.ts',
+        receiverPrefixes: {
+          checkResourceRoutes: '/api/check',
+        },
+      },
+      {
         file: 'packages/ar-policy/src/routes/subscribe.ts',
         receiverPrefixes: {
           subscribeRoutes: '/api/check',
@@ -114,6 +151,12 @@ const packageSpecs = [
         file: 'packages/ar-management/src/scim.ts',
         receiverPrefixes: {
           app: '/scim/v2',
+        },
+      },
+      {
+        file: 'packages/ar-management/src/routes/platform-launchers.ts',
+        receiverPrefixes: {
+          router: '/api/admin/platform/launchers',
         },
       },
       {
@@ -178,6 +221,18 @@ const packageSpecs = [
         },
       },
       {
+        file: 'packages/ar-management/src/routes/admin-management/admin-invitations.ts',
+        receiverPrefixes: {
+          adminInvitationsRouter: '/api/admin/admin-invitations',
+        },
+      },
+      {
+        file: 'packages/ar-management/src/routes/admin-management/admin-groups.ts',
+        receiverPrefixes: {
+          adminGroupsRouter: '/api/admin/admin-groups',
+        },
+      },
+      {
         file: 'packages/ar-management/src/routes/admin-management/admin-approvals.ts',
         receiverPrefixes: {
           adminApprovalsRouter: '/api/admin/approvals',
@@ -187,6 +242,12 @@ const packageSpecs = [
         file: 'packages/ar-management/src/routes/admin-management/database-connections.ts',
         receiverPrefixes: {
           databaseConnectionsRouter: '/api/admin/database-connections',
+        },
+      },
+      {
+        file: 'packages/ar-management/src/routes/admin-management/service-site.ts',
+        receiverPrefixes: {
+          serviceSiteRouter: '/api/admin/platform/service-site',
         },
       },
       {
@@ -217,9 +278,100 @@ const packageSpecs = [
         },
       },
       {
+        file: 'packages/ar-management/src/routes/admin-management/my-wallet-credentials.ts',
+        receiverPrefixes: {
+          myWalletCredentialsRouter: '/api/admin/me/wallet-credentials',
+        },
+      },
+      {
+        file: 'packages/ar-management/src/routes/admin-management/my-reauth.ts',
+        receiverPrefixes: {
+          myReauthRouter: '/api/admin/me/reauth',
+        },
+      },
+      {
+        file: 'packages/ar-management/src/routes/admin-management/my-step-up.ts',
+        receiverPrefixes: {
+          myStepUpRouter: '/api/admin/me/step-up',
+        },
+      },
+      {
+        file: 'packages/ar-management/src/routes/admin-management/my-second-factors.ts',
+        receiverPrefixes: {
+          mySecondFactorsRouter: '/api/admin/me/second-factors',
+        },
+      },
+      {
+        file: 'packages/ar-management/src/routes/admin-management/my-keyring-factor.ts',
+        receiverPrefixes: {
+          myKeyringFactorRouter: '/api/admin/me/keyring',
+        },
+      },
+      {
+        file: 'packages/ar-management/src/routes/admin-management/my-second-factor-recovery.ts',
+        receiverPrefixes: {
+          mySecondFactorRecoveryRouter: '/api/admin/me/second-factor-recovery',
+        },
+      },
+      {
+        file: 'packages/ar-management/src/routes/admin-management/admin-last-resort-recovery.ts',
+        receiverPrefixes: {
+          adminLastResortRecoveryRouter: '/api/admin/platform/last-resort-recovery',
+        },
+      },
+      {
+        file: 'packages/ar-management/src/routes/admin-management/admin-second-factor-recoveries.ts',
+        receiverPrefixes: {
+          adminSecondFactorRecoveriesRouter: '/api/admin/admin-second-factor-recoveries',
+        },
+      },
+      {
+        file: 'packages/ar-management/src/routes/admin-management/admin-notice-delivery.ts',
+        receiverPrefixes: {
+          myNoticePreferencesRouter: '/api/admin/me/notice-preferences',
+          adminNoticeChannelsRouter: '/api/admin/notice-channels',
+        },
+      },
+      {
+        file: 'packages/ar-management/src/routes/admin-management/login-ui-themes.ts',
+        receiverPrefixes: {
+          loginUIThemesRouter: '/api/admin/login-ui/themes',
+        },
+      },
+      {
+        file: 'packages/ar-management/src/routes/admin-management/login-ui-lite-mode.ts',
+        receiverPrefixes: {
+          loginUILiteModeRouter: '/api/admin/login-ui/lite-mode',
+        },
+      },
+      {
+        file: 'packages/ar-management/src/routes/admin-management/admin-second-factors.ts',
+        receiverPrefixes: {
+          adminSecondFactorsRouter: '/api/admin/admins/:id/second-factors',
+        },
+      },
+      {
+        file: 'packages/ar-management/src/routes/admin-management/my-onboarding.ts',
+        receiverPrefixes: {
+          myOnboardingRouter: '/api/admin/me/onboarding',
+        },
+      },
+      {
+        file: 'packages/ar-management/src/routes/admin-management/admin-notices.ts',
+        receiverPrefixes: {
+          adminNoticesRouter: '/api/admin/notices',
+        },
+      },
+      {
         file: 'packages/ar-management/src/routes/admin-management/operational-logs.ts',
         receiverPrefixes: {
           operationalLogsRouter: '/api/admin/operational-logs',
+        },
+      },
+      {
+        file: 'packages/ar-management/src/routes/admin-management/system-logs.ts',
+        receiverPrefixes: {
+          systemLogsRouter: '/api/admin/system-logs',
         },
       },
       {

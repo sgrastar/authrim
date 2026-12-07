@@ -59,6 +59,9 @@ import { insertOAuthClient, insertTenant, openCoreDatabase } from './helpers/cor
 import { d1OverSqlite } from './helpers/d1-over-sqlite';
 import { seedDestinationProfile, seedMapping } from './helpers/identity-mapping-seed';
 
+// Admin operations are recorded through the forwarding shim (see the helper).
+vi.mock('../admin-operation-audit', () => import('./helpers/legacy-admin-audit-shim'));
+
 /**
  * The bulk apply of settings (POST /api/admin/settings/bulk-apply) on the real Admin schema, the
  * real admin authentication and route access, and the real Settings API: who may use it, that a
@@ -683,6 +686,52 @@ describe('a preview', () => {
       action: 'would_skip',
       reason: 'not_overridden',
     });
+  });
+
+  it('clears a tenant value that a platform lock has set aside, so it does not return on unlock', async () => {
+    const MAX = 'rate_limit.email_max_requests';
+    interface View {
+      values: Record<string, unknown>;
+      sources: Record<string, string>;
+      setAside: string[];
+      version: string;
+    }
+    const t = await setup();
+    const changeOf = (json: unknown) =>
+      (resultFor(json as Record<string, unknown>, 'tenant-b') as { changes: unknown[] }).changes[0];
+    const view = async (tenantId: string): Promise<View> =>
+      (await t.doc(tenantId, 'rate-limit')) as View;
+    const platformView = async (): Promise<View> =>
+      (await t.call(t.admin, 'GET', url)).json as View;
+    const url = '/api/admin/platform/settings/rate-limit';
+    await t.seed('tenant-b', 'rate-limit', { [MAX]: 9 });
+    const locked = await t.call(t.admin, 'PATCH', url, {
+      ifMatch: (await platformView()).version,
+      set: { [MAX]: 5 },
+      lock: [MAX],
+    });
+    expect(locked.status).toBe(200);
+    const before = await view('tenant-b');
+    expect(before.values[MAX]).toBe(5);
+    expect(before.sources[MAX]).toBe('platform');
+    expect(before.setAside).toEqual([MAX]);
+
+    const clear = request({
+      tenant_ids: ['tenant-b'],
+      changes: [{ category: 'rate-limit', clear: [MAX] }],
+      on_existing_override: 'overwrite',
+    });
+    const preview = await t.bulk(t.admin, { ...clear, mode: 'preview' });
+    expect(changeOf(preview.json)).toMatchObject({ action: 'would_clear' });
+    const applied = await t.bulk(t.admin, clear);
+    expect(changeOf(applied.json)).toMatchObject({ status: 'cleared' });
+    expect((await view('tenant-b')).setAside).toEqual([]);
+
+    // Unlocked, the old tenant value does not come back.
+    await t.call(t.admin, 'PATCH', url, { ifMatch: (await platformView()).version, unlock: [MAX] });
+    const after = await view('tenant-b');
+    expect(after.values[MAX]).toBe(5);
+    expect(after.sources[MAX]).toBe('platform');
   });
 
   it('runs the checks an apply runs, the Admin database reference check included', async () => {
@@ -1517,7 +1566,7 @@ describe('an apply', () => {
         const before = t.snapshot();
         const response = await t.bulk(
           t.admin,
-          request({ changes: [{ category, set: { [key as string]: value } }] })
+          request({ changes: [{ category, set: { [key]: value } }] })
         );
         expect(response.status).toBe(200);
         for (const id of ['tenant-a', 'tenant-b']) {
@@ -1534,6 +1583,16 @@ describe('an apply', () => {
       ['a platform-only category', 'infrastructure', 'category_not_at_tenant_scope'],
       ['an app-only category', 'client', 'category_not_at_tenant_scope'],
       ['the limits of this very feature', 'bulk-apply', 'category_not_at_tenant_scope'],
+      [
+        'the admin invitation code handoff switch',
+        'admin-invitations',
+        'category_not_at_tenant_scope',
+      ],
+      [
+        'the tenants an all-tenants machine scope does not include',
+        'machine-access',
+        'category_not_at_tenant_scope',
+      ],
     ])('rejects %s', async (_name, category, reason) => {
       const t = await setup();
       const response = await t.bulk(
@@ -2907,4 +2966,136 @@ describe('how long the replay record lasts', () => {
     expect(ids(t)).toEqual([]);
     // The first import of the whole worker entry is slow on a loaded CI runner.
   }, 60_000);
+});
+
+describe('the platform capability switches in the bulk apply', () => {
+  const CAPABILITIES = 'settings:platform:tenant-capabilities';
+  const turnOff = (t: Awaited<ReturnType<typeof setup>>, capability: string) =>
+    t.settings.store.set(
+      CAPABILITIES,
+      JSON.stringify({ [`tenant_capabilities.${capability}`]: false })
+    );
+  type Outcome = { action?: string; status?: string; reason?: string };
+  const firstChange = (json: Record<string, unknown>, tenantId: string): Outcome =>
+    (resultFor(json, tenantId).changes as Outcome[])[0];
+  const dcrChange = { category: 'dcr', set: { 'dcr.enabled': true } };
+  const pluginChange = { category: 'plugin', set: { 'plugin.enabled': true } };
+
+  it.each([
+    ['dcr', 'dynamic_client_registration', dcrChange],
+    ['plugin', 'external_plugins', pluginChange],
+  ] as const)(
+    'refuses %s for a global token without admin:*, in a preview and an apply, and writes nothing',
+    async (_category, capability, change) => {
+      const t = await setup();
+      turnOff(t, capability);
+      const token = await t.principal(['admin:settings:write'], 'all');
+      await t.versions();
+      const before = t.snapshot();
+      for (const mode of ['preview', 'apply']) {
+        const response = await t.bulkAsToken(
+          token,
+          request({ mode, tenant_ids: ['tenant-a'], changes: [change] })
+        );
+        expect(response.status, mode).toBe(200);
+        const entry = firstChange(response.json, 'tenant-a');
+        if (mode === 'preview') {
+          expect(entry.action).toBe('would_reject');
+          expect(entry.reason).toBe('capability_disabled');
+        } else {
+          expect(entry.status).toBe('rejected');
+          expect(entry.reason).toBe('capability_disabled');
+        }
+      }
+      expect(t.snapshot()).toEqual(before);
+    }
+  );
+
+  it('lets a global token with admin:* and a global ar_super_admin change them while off', async () => {
+    const t = await setup();
+    turnOff(t, 'dynamic_client_registration');
+    const star = await t.principal(['admin:*'], 'all');
+    const byToken = await t.bulkAsToken(
+      star,
+      request({ tenant_ids: ['tenant-a'], changes: [dcrChange] })
+    );
+    expect(firstChange(byToken.json, 'tenant-a').status).toBe('applied');
+    const byAdmin = await t.bulk(
+      t.admin,
+      request({
+        tenant_ids: ['tenant-b'],
+        changes: [{ category: 'dcr', set: { 'dcr.enabled': true } }],
+      })
+    );
+    expect(firstChange(byAdmin.json, 'tenant-b').status).toBe('applied');
+  });
+
+  it('is unchanged for a category that belongs to no capability', async () => {
+    const t = await setup();
+    turnOff(t, 'dynamic_client_registration');
+    const token = await t.principal(['admin:settings:write'], 'all');
+    const response = await t.bulkAsToken(token, request());
+    expect(resultFor(response.json, 'tenant-a').status).toBe('applied');
+  });
+});
+
+describe('the tenants an all-tenants machine scope does not include, in the bulk apply', () => {
+  const MACHINE_ACCESS = 'settings:platform:machine-access';
+  const KEY = 'machine_access.all_scope_excluded_tenants';
+  const exclude = (t: Awaited<ReturnType<typeof setup>>, value: string) =>
+    t.settings.store.set(MACHINE_ACCESS, JSON.stringify({ [KEY]: value }));
+
+  it('refuses a request that names a listed target tenant for a token for every tenant, and writes nothing', async () => {
+    const t = await setup();
+    exclude(t, 'tenant-b');
+    const token = await t.principal(['admin:settings:write'], 'all');
+    await t.versions();
+    // The authentication reads the tenants the body names: the whole request is refused.
+    for (const mode of ['preview', 'apply']) {
+      const response = await t.bulkAsToken(token, request({ mode }));
+      expect(response.status, mode).toBe(403);
+      expect(response.json.error, mode).toBe('access_denied');
+    }
+    expect(await t.own('tenant-b', 'session', TTL)).toBeUndefined();
+    expect(await t.own('tenant-a', 'session', TTL)).toBeUndefined();
+    // A request that names only tenants that are not listed is as before.
+    const ok = await t.bulkAsToken(token, request({ tenant_ids: ['tenant-a'] }));
+    expect(ok.status).toBe(200);
+    expect(await t.own('tenant-a', 'session', TTL)).toBe(7200000);
+  });
+
+  it('accepts the listed tenant when the principal names it next to the all scope', async () => {
+    const t = await setup();
+    exclude(t, 'tenant-b');
+    const token = await t.principal(['admin:settings:write'], 'all');
+    t.db
+      .prepare(
+        `INSERT INTO admin_machine_principal_tenant_scopes (principal_id, scope_mode, tenant_id, created_at)
+         SELECT id, 'allow', 'tenant-b', ? FROM admin_machine_principals`
+      )
+      .run(Date.now());
+    const response = await t.bulkAsToken(token, request());
+    expect(response.status).toBe(200);
+    expect(resultFor(response.json, 'tenant-b').status).toBe('applied');
+    expect(await t.own('tenant-b', 'session', TTL)).toBe(7200000);
+  });
+
+  it('refuses such a token everywhere while the saved value is not valid (fails closed)', async () => {
+    const t = await setup();
+    exclude(t, 'NOT A TENANT');
+    const token = await t.principal(['admin:settings:write'], 'all');
+    // The Admin API authentication already refuses it, on the tenant the request arrived on.
+    const response = await t.bulkAsToken(token, request());
+    expect(response.status).toBe(403);
+    expect(await t.own('tenant-a', 'session', TTL)).toBeUndefined();
+    expect(await t.own('tenant-b', 'session', TTL)).toBeUndefined();
+  });
+
+  it('does not change what a signed-in platform admin may do', async () => {
+    const t = await setup();
+    exclude(t, 'tenant-b');
+    const response = await t.bulk(t.admin, request());
+    expect(response.status).toBe(200);
+    expect(resultFor(response.json, 'tenant-b').status).toBe('applied');
+  });
 });

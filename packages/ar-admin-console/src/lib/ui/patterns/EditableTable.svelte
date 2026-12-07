@@ -15,12 +15,15 @@
 		/** No two rows may share a value in this column. */
 		unique?: boolean;
 		validate?: (value: string, row: Record<string, unknown>) => string | undefined;
+		/** Advisory after a text value; does not make the cell invalid or prevent saving. */
+		warning?: (value: string, row: Record<string, unknown>) => string | undefined;
 	}
 </script>
 
 <script lang="ts" generics="T extends Record<string, unknown>">
 	import { tick } from 'svelte';
-	import { t } from '$lib/i18n/i18n.svelte';
+	import Icon from '../icons/Icon.svelte';
+	import { t } from '#lib/i18n/i18n.svelte.js';
 	import { useBusy } from '../busy/busy';
 	import Button from '../primitives/Button.svelte';
 	import Checkbox from '../primitives/Checkbox.svelte';
@@ -160,7 +163,16 @@
 </script>
 
 <div class="etable">
-	<div class="etable__scroll" role="region" aria-label={label} aria-describedby="{uid}-hint">
+	<!-- With no rows there is no cell to focus: the region itself takes the keys so that a wide
+	     header can still be scrolled to. -->
+	<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+	<div
+		class="etable__scroll"
+		role="region"
+		aria-label={label}
+		aria-describedby="{uid}-hint"
+		tabindex={rows.length === 0 ? 0 : undefined}
+	>
 		<table bind:this={table}>
 			<caption class="sr-only">{label}</caption>
 			<thead>
@@ -189,23 +201,38 @@
 								class:is-changed={cellChanged(r, column.key)}
 							>
 								{#if column.kind === 'text'}
-									<input
-										data-cell="{r}:{c}"
-										class:is-mono={column.mono}
-										dir={column.mono ? 'ltr' : undefined}
-										class:has-error={!!problem}
-										value={String(row[column.key] ?? '')}
-										placeholder={column.placeholder}
-										aria-label={cellName}
-										aria-invalid={problem ? 'true' : undefined}
-										aria-describedby={problem ? `${uid}-p-${r}-${c}` : undefined}
-										spellcheck="false"
-										autocomplete="off"
-										readonly={busy()}
-										oninput={(event) => set(r, column.key, event.currentTarget.value)}
-										onkeydown={(event) => keydown(event, r, c)}
-										onpaste={(event) => paste(event, r, c)}
-									/>
+									{@const warning = column.warning?.(String(row[column.key] ?? ''), row)}
+									<div class="etable__text" class:has-warning={!!warning}>
+										<input
+											data-cell="{r}:{c}"
+											class:is-mono={column.mono}
+											style:width={warning
+												? `calc(${String(row[column.key] ?? '').length}ch + 14px)`
+												: undefined}
+											dir={column.mono ? 'ltr' : undefined}
+											class:has-error={!!problem}
+											value={String(row[column.key] ?? '')}
+											placeholder={column.placeholder}
+											aria-label={cellName}
+											aria-invalid={problem ? 'true' : undefined}
+											aria-describedby={[
+												problem ? `${uid}-p-${r}-${c}` : '',
+												warning ? `${uid}-w-${r}-${c}` : ''
+											]
+												.filter(Boolean)
+												.join(' ') || undefined}
+											spellcheck="false"
+											autocomplete="off"
+											readonly={busy()}
+											oninput={(event) => set(r, column.key, event.currentTarget.value)}
+											onkeydown={(event) => keydown(event, r, c)}
+											onpaste={(event) => paste(event, r, c)}
+										/>
+										{#if warning}<span class="etable__warning" title={warning}>
+												<Icon name="warning" />
+												<span class="sr-only" id="{uid}-w-{r}-{c}">{warning}</span>
+											</span>{/if}
+									</div>
 									{#if problem}<p class="etable__problem" id="{uid}-p-{r}-{c}">{problem}</p>{/if}
 								{:else if column.kind === 'select'}
 									<select
@@ -307,8 +334,8 @@
 	}
 
 	/* New rows and changed cells take the change colour. */
-	tr.is-new td,
-	td.is-changed {
+	:global(:root[data-change-highlight='on']) tr.is-new td,
+	:global(:root[data-change-highlight='on']) td.is-changed {
 		background: var(--changed-bg);
 	}
 
@@ -324,6 +351,23 @@
 		color: var(--text-primary);
 		font: inherit;
 		font-size: var(--fs-body);
+	}
+
+	.etable__text {
+		display: flex;
+		align-items: center;
+		gap: 2px;
+	}
+
+	.etable__text.has-warning input {
+		min-width: 0;
+		max-width: calc(100% - 1.5em);
+	}
+
+	.etable__warning {
+		display: inline-flex;
+		flex-shrink: 0;
+		color: var(--warning-text);
 	}
 
 	/* A cell looks like a cell until it is used: the box appears on hover and focus. */

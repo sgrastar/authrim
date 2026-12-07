@@ -1,3 +1,8 @@
+import {
+  restoreMappingSnapshotRow,
+  restoreMappingVersionRow,
+} from '../mapping-snapshot-equivalence.js';
+import { SqliteDatasetShapeRefusal } from './sqlite-dataset-inspector.js';
 import type { SqliteDatasetInspectionPolicy } from './sqlite-dataset-inspector.js';
 import type { PlannedInstalledSqliteDataset } from './installed-sqlite-datasets.js';
 import type { TenantPortabilityModuleId } from './module-contract.js';
@@ -67,13 +72,9 @@ const tenantReferences = PHASE3_SQLITE_DATASET_REGISTRATIONS.filter(
  */
 export const PHASE3_SQLITE_REFERENCE_RULES: readonly Phase3SqliteReferenceRule[] = [
   ...tenantReferences,
-  relation('core', 'client_consent_overrides', ['tenant_id', 'client_id'], 'core', 'oauth_clients'),
-  relation('core', 'client_consent_overrides', ['statement_id'], 'core', 'consent_statements'),
-  relation('core', 'consent_policy_items', ['policy_id'], 'core', 'consent_policies'),
-  relation('core', 'consent_policy_items', ['statement_id'], 'core', 'consent_statements'),
-  relation('core', 'consent_policy_items', ['version_id'], 'core', 'consent_statement_versions', {
-    nullable: true,
-  }),
+  relation('core', 'groups', ['parent_group_id'], 'core', 'groups', { nullable: true }),
+  relation('core', 'group_role_assignments', ['group_id'], 'core', 'groups'),
+  relation('core', 'group_role_assignments', ['role_id'], 'core', 'roles'),
   relation(
     'core',
     'consent_statement_localizations',
@@ -82,22 +83,13 @@ export const PHASE3_SQLITE_REFERENCE_RULES: readonly Phase3SqliteReferenceRule[]
     'consent_statement_versions'
   ),
   relation('core', 'consent_statement_versions', ['statement_id'], 'core', 'consent_statements'),
-  relation('core', 'organizations', ['parent_org_id'], 'core', 'organizations', {
-    nullable: true,
-  }),
-  relation('core', 'roles', ['parent_role_id'], 'core', 'roles', { nullable: true }),
-  relation('core', 'tenant_consent_requirements', ['statement_id'], 'core', 'consent_statements'),
   relation('core', 'web_origin_registry', ['tenant_id', 'client_id'], 'core', 'oauth_clients'),
-  relation('core', 'org_domain_mappings', ['org_id'], 'core', 'organizations'),
-  relation('core', 'org_domain_mappings', ['auto_assign_role_id'], 'core', 'roles', {
-    nullable: true,
-  }),
   relation('core', 'role_assignment_rules', ['role_id'], 'core', 'roles'),
   relation('core', 'resource_permissions', ['subject_id'], 'core', 'roles', {
     when: { column: 'subject_type', equals: 'role' },
   }),
-  relation('core', 'resource_permissions', ['subject_id'], 'core', 'organizations', {
-    when: { column: 'subject_type', equals: 'org' },
+  relation('core', 'resource_permissions', ['subject_id'], 'core', 'groups', {
+    when: { column: 'subject_type', equals: 'group' },
   }),
   relation(
     'admin',
@@ -189,7 +181,32 @@ export const PHASE3_SQLITE_REFERENCE_RULES: readonly Phase3SqliteReferenceRule[]
     'admin',
     'field_mapping_versions'
   ),
-  relation('admin', 'mapping_transform_steps', ['edge_id'], 'admin', 'mapping_rule_edges'),
+  relation('admin', 'mapping_rules', ['output_edge_id'], 'admin', 'mapping_rule_edges', {
+    nullable: true,
+    restoreOrdering: 'validation-only',
+  }),
+  relation('admin', 'mapping_rules', ['output_step_id'], 'admin', 'mapping_transform_steps', {
+    nullable: true,
+    restoreOrdering: 'validation-only',
+  }),
+  relation(
+    'admin',
+    'mapping_transform_step_inputs',
+    ['step_id'],
+    'admin',
+    'mapping_transform_steps'
+  ),
+  relation('admin', 'mapping_transform_step_inputs', ['edge_id'], 'admin', 'mapping_rule_edges', {
+    nullable: true,
+  }),
+  relation(
+    'admin',
+    'mapping_transform_step_inputs',
+    ['input_step_id'],
+    'admin',
+    'mapping_transform_steps',
+    { nullable: true }
+  ),
   relation('admin', 'mapping_transform_steps', ['rule_id'], 'admin', 'mapping_rules'),
   relation('admin', 'mapping_validation_rules', ['rule_id'], 'admin', 'mapping_rules'),
   relation('admin', 'source_profile_versions', ['profile_id'], 'admin', 'source_profiles'),
@@ -231,6 +248,27 @@ function jsonObject(row: PortableSqliteRow, column: string): Readonly<Record<str
   } catch {
     throw new Error('backup_phase3_structured_json');
   }
+}
+
+/** The groups a launcher's audience names (`visibility.group_ids`), as dependencies. */
+function launcherGroupDependencies(
+  visibility: unknown,
+  identity: TenantPortableRecordIdentity
+): TenantPortableDependency[] {
+  if (visibility === undefined) return [];
+  if (!visibility || typeof visibility !== 'object' || Array.isArray(visibility))
+    throw new Error('backup_phase3_structured_reference');
+  const groupIds = (visibility as Record<string, unknown>).group_ids;
+  if (groupIds === undefined) return [];
+  if (
+    !Array.isArray(groupIds) ||
+    groupIds.length > 500 ||
+    groupIds.some((groupId) => typeof groupId !== 'string' || !groupId || groupId.length > 200)
+  )
+    throw new Error('backup_phase3_structured_reference');
+  return [...new Set(groupIds as string[])].map((groupId) =>
+    installedIdDependency(identity, 'core', 'groups', groupId)
+  );
 }
 
 function optionalJsonObject(
@@ -398,6 +436,16 @@ function inspectStructuredReferences(
     return dependencies;
   }
 
+  if (datasetId === 'core.shared_launcher_states') {
+    // A tenant's copy of a platform launcher is a link: what it names of the tenant is only the
+    // groups it may be narrowed to. (The platform launcher itself is the environment's.)
+    const copy = optionalJsonObject(row, 'copy_json');
+    if (!copy) return [];
+    if (copy.application_type !== 'standalone')
+      throw new Error('backup_phase3_structured_reference');
+    return launcherGroupDependencies(copy.visibility, identity);
+  }
+
   if (datasetId === 'core.application_launchers') {
     const config = jsonObject(row, 'config_json');
     const id = requiredTextValue(row, 'id');
@@ -423,24 +471,7 @@ function inspectStructuredReferences(
         })
       );
     }
-    const visibility = config.visibility;
-    if (visibility !== undefined) {
-      if (!visibility || typeof visibility !== 'object' || Array.isArray(visibility))
-        throw new Error('backup_phase3_structured_reference');
-      const groupIds = (visibility as Record<string, unknown>).group_ids;
-      if (groupIds !== undefined) {
-        if (
-          !Array.isArray(groupIds) ||
-          groupIds.length > 500 ||
-          groupIds.some(
-            (groupId) => typeof groupId !== 'string' || !groupId || groupId.length > 200
-          )
-        )
-          throw new Error('backup_phase3_structured_reference');
-        for (const groupId of new Set(groupIds as string[]))
-          dependencies.push(installedIdDependency(identity, 'core', 'groups', groupId));
-      }
-    }
+    dependencies.push(...launcherGroupDependencies(config.visibility, identity));
     return dependencies;
   }
 
@@ -449,12 +480,7 @@ function inspectStructuredReferences(
     return [];
   }
 
-  if (datasetId === 'admin.persistent_identifier_profiles') {
-    optionalJsonObject(row, 'source_ref_json');
-    stringArray(row, 'usage_json', { maxItems: 64 });
-    jsonObject(row, 'format_json');
-    return [];
-  }
+  assertMappingGraphBackupShape(datasetId, row);
 
   const columns =
     datasetId === 'admin.mapping_rule_edges'
@@ -464,7 +490,7 @@ function inspectStructuredReferences(
         : datasetId === 'admin.mapping_conflict_rules' ||
             datasetId === 'admin.mapping_validation_rules'
           ? ['target_ref_json']
-          : datasetId === 'admin.mapping_transform_steps'
+          : datasetId === 'admin.mapping_rules'
             ? textValue(row, 'target_ref_json', { nullable: true }) === null
               ? []
               : ['target_ref_json']
@@ -475,6 +501,25 @@ function inspectStructuredReferences(
     const reference = profileReference(identity, jsonObject(row, column));
     return reference ? [reference] : [];
   });
+}
+
+export function assertMappingGraphBackupShape(datasetId: string, row: PortableSqliteRow): void {
+  if (
+    datasetId === 'admin.mapping_transform_steps' &&
+    ('edge_id' in row || 'target_ref_json' in row)
+  ) {
+    throw new SqliteDatasetShapeRefusal(
+      'backup_mapping_graph_legacy_shape: restore with the old release, run migration 023, then export again'
+    );
+  }
+  if (
+    datasetId === 'admin.mapping_rules' &&
+    (!('output_edge_id' in row) || !('output_step_id' in row) || !('target_ref_json' in row))
+  ) {
+    throw new SqliteDatasetShapeRefusal(
+      'backup_mapping_graph_legacy_shape: mapping rule outputs are required; run migration 023 before export'
+    );
+  }
 }
 
 function referenceId(row: PortableSqliteRow, rule: Phase3SqliteReferenceRule): string | null {
@@ -569,41 +614,23 @@ export function phase3SqliteVerificationIgnoredColumns(datasetId: string): reado
   return datasetId === 'core.oauth_clients' ? ['logout_webhook_secret_encrypted'] : [];
 }
 
-/**
- * Organisation types the Admin API wrote before core migration 024, renamed as that migration
- * renames them, so a bundle captured before it restores the core types.
- */
-const LEGACY_ORGANIZATION_TYPES: Readonly<Record<string, string>> = {
-  team: 'department',
-  partner: 'distributor',
-  personal: 'enterprise',
-};
-
-const ORGANIZATION_TYPE_RESTORE_TRANSFORM: NonNullable<
-  SqliteDatasetInspectionPolicy['restoreTransform']
-> = {
-  id: 'phase3-organization-type-v1',
-  async transform(_context, rowJson) {
-    const parsed = JSON.parse(rowJson) as Record<string, unknown>;
-    const orgType = parsed.org_type;
-    if (!Array.isArray(orgType) || orgType[0] !== 'text' || typeof orgType[1] !== 'string')
-      return rowJson;
-    const renamed = Object.hasOwn(LEGACY_ORGANIZATION_TYPES, orgType[1])
-      ? LEGACY_ORGANIZATION_TYPES[orgType[1]]
-      : undefined;
-    if (!renamed) return rowJson;
-    parsed.org_type = ['text', renamed];
-    return JSON.stringify(parsed);
-  },
-};
-
 /** Installed rewrite of a source row before it is written and verified. */
 export function phase3SqliteRestoreTransform(
   datasetId: string
 ): SqliteDatasetInspectionPolicy['restoreTransform'] {
   if (!PHASE3_SQLITE_DATASET_REGISTRATIONS.some(({ dataset }) => dataset.id === datasetId))
     throw new Error('backup_phase3_reference_dataset');
-  return datasetId === 'core.organizations' ? ORGANIZATION_TYPE_RESTORE_TRANSFORM : undefined;
+  return datasetId === 'admin.compiled_mapping_snapshots'
+    ? {
+        id: 'mapping-snapshot-local-authority-v2',
+        transform: restoreMappingSnapshotRow,
+      }
+    : datasetId === 'admin.field_mapping_versions'
+      ? {
+          id: 'mapping-version-local-restore-id-v1',
+          transform: restoreMappingVersionRow,
+        }
+      : undefined;
 }
 
 /** Build import inspectors only from the sealed SQL plan and the installed Phase 3 registry. */
@@ -645,6 +672,15 @@ export function createPhase3SqliteInspectionPolicies(
       ...(verificationIgnoredColumns.length ? { verificationIgnoredColumns } : {}),
       ...(restoreTransform ? { restoreTransform } : {}),
       ...(entry.partitions ? { partitions: [...entry.partitions] } : {}),
+      ...(['admin.mapping_rules', 'admin.mapping_transform_steps'].includes(entry.dataset.id)
+        ? {
+            rowShape: {
+              id: 'mapping-graph-023',
+              assert: (row: PortableSqliteRow) =>
+                assertMappingGraphBackupShape(entry.dataset.id, row),
+            },
+          }
+        : {}),
       inspectRow: async (row, identity) =>
         inspectPhase3SqliteReferences(entry.dataset.id, row, identity),
     };

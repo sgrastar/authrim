@@ -53,7 +53,6 @@ import {
   createLogger,
   // Security
   sanitizeObject,
-  createAuditLogFromContext,
   // Admin Auth
   type AdminAuthContext,
   ensureDatabaseAdapter,
@@ -65,6 +64,11 @@ import {
   getTenantMetadataContextFromHono,
   ADMIN_ROLES,
   requireSystemAdmin,
+  DEFAULT_LAYER_KEYS,
+  defaultProfileLayerFrom,
+  isDefaultLayerCategory,
+  layerResolvedSettings,
+  withLegacyMethodSwitches,
 } from '@authrim/ar-lib-core';
 import {
   categoryPatchNeedsState,
@@ -80,14 +84,21 @@ import { identityMappingReferenceProblem } from './identity-mapping-reference';
 import { readPlatformIdentityMappingRelations } from '../../identity-mapping-platform-followers';
 import { parsePlatformSettingsPatch } from './platform-patch-guards';
 import { applyTenantSettingsChange } from './tenant-settings-apply';
+import {
+  gateStepUpSettingsPatch,
+  runStepUpSettingsAfterSave,
+  verifyProfileSwitch,
+  type StepUpSettingsPending,
+} from './step-up-settings';
+import type { ProfileSwitchGuard } from '../../profile-switch-verify';
 import { bulkApplyHandler, requireBulkApplyAuthority } from './bulk-apply';
 import { bulkApplyIdempotency } from './bulk-apply-idempotency';
 import {
   canAccessTenant,
-  checkRolePermission,
   hasClientSettingsPermission,
   hasGlobalPlatformSettingsEdit,
   hasPlatformAuthorityForTenantEdit,
+  hasPlatformSettingsView,
   hasTenantSettingsPermission,
   isCategoryAllowedAtScope,
   isCategoryWritableAtScope,
@@ -116,9 +127,7 @@ export { getSettingsManager };
 
 function settingValue(body: JsonObject, key: string): JsonValue | undefined {
   const set = body.set;
-  return set && typeof set === 'object' && !Array.isArray(set)
-    ? (set as JsonObject)[key]
-    : undefined;
+  return set && typeof set === 'object' && !Array.isArray(set) ? set[key] : undefined;
 }
 
 function definedEntries(
@@ -368,7 +377,7 @@ settingsV2.use('*', async (c, next) => {
 
 // Tenant settings - lenient for GET, moderate for PATCH
 settingsV2.use('/tenants/:tenantId/settings/:category', async (c, next) => {
-  const blocked = await ensureSupportedTenantId(c, c.req.param('tenantId')!, 'tenantId');
+  const blocked = await ensureSupportedTenantId(c, c.req.param('tenantId'), 'tenantId');
   if (blocked) {
     return blocked;
   }
@@ -425,8 +434,8 @@ settingsV2.use('/settings/meta/:category', async (c, next) => {
  * Get all settings for a tenant and category
  */
 settingsV2.get('/tenants/:tenantId/settings/:category', async (c) => {
-  const tenantId = c.req.param('tenantId')!;
-  const category = c.req.param('category')! as CategoryName;
+  const tenantId = c.req.param('tenantId');
+  const category = c.req.param('category') as CategoryName;
 
   // Security Check 1: Validate category exists
   if (!ALL_CATEGORY_META[category]) {
@@ -461,7 +470,32 @@ settingsV2.get('/tenants/:tenantId/settings/:category', async (c) => {
     const result = await manager.getAll(category, scope, {
       parents: settingsParentScopes(category, scope),
     });
-    return c.json(result);
+    if (!isDefaultLayerCategory(category)) return c.json(result);
+    // The settings of a Default profile: whether the tenant's own values apply (the platform may
+    // set them aside), and what holds for each of them (default-profile-layer.ts).
+    const [profiles, platform] = await Promise.all([
+      manager.getAll('profiles', { type: 'platform' }),
+      manager.getAll(category, { type: 'platform' }),
+    ]);
+    const layer = defaultProfileLayerFrom(category, platform, profiles);
+    const effective = layerResolvedSettings(
+      category === 'authentication-methods' ? withLegacyMethodSwitches(result) : result,
+      layer,
+      'tenant'
+    );
+    return c.json({
+      ...result,
+      default_profile: {
+        keys: DEFAULT_LAYER_KEYS[category],
+        tenant_set_aside: layer.tenantSetAside,
+        effective: Object.fromEntries(
+          DEFAULT_LAYER_KEYS[category].map((key) => [
+            key,
+            { value: effective.values[key], source: effective.sources[key] },
+          ])
+        ),
+      },
+    });
   } catch (error) {
     if (error instanceof Error && error.message.includes('Unknown category')) {
       return errorResponse(c, 'not_found', `Category "${category}" not found`, 404);
@@ -496,7 +530,7 @@ settingsV2.patch(
  * Get all settings for a client (default 'client' category)
  */
 settingsV2.get('/clients/:clientId/settings', async (c) => {
-  const clientId = c.req.param('clientId')!;
+  const clientId = c.req.param('clientId');
   const category: CategoryName = 'client';
 
   // Security Check 1: Validate user has permission for client settings
@@ -544,8 +578,8 @@ settingsV2.get('/clients/:clientId/settings', async (c) => {
  * Get category-specific settings for a client (for categories that allow client-level override)
  */
 settingsV2.get('/clients/:clientId/settings/:category', async (c) => {
-  const clientId = c.req.param('clientId')!;
-  const category = c.req.param('category')! as CategoryName;
+  const clientId = c.req.param('clientId');
+  const category = c.req.param('category') as CategoryName;
 
   // Security Check 1: Check if category exists
   if (!ALL_CATEGORY_META[category]) {
@@ -606,7 +640,7 @@ settingsV2.get('/clients/:clientId/settings/:category', async (c) => {
  * Partial update settings for a client (default 'client' category)
  */
 settingsV2.patch('/clients/:clientId/settings', async (c) => {
-  const clientId = c.req.param('clientId')!;
+  const clientId = c.req.param('clientId');
   const category: CategoryName = 'client';
 
   // Security Check 1: Validate user has EDIT permission for client settings
@@ -760,8 +794,8 @@ settingsV2.patch('/clients/:clientId/settings', async (c) => {
  * Partial update category-specific settings for a client
  */
 settingsV2.patch('/clients/:clientId/settings/:category', async (c) => {
-  const clientId = c.req.param('clientId')!;
-  const category = c.req.param('category')! as CategoryName;
+  const clientId = c.req.param('clientId');
+  const category = c.req.param('category') as CategoryName;
 
   // Security Check 1: Check if category exists
   if (!ALL_CATEGORY_META[category]) {
@@ -984,7 +1018,7 @@ settingsV2.route('/', legacyImportRouter);
  * Get platform settings
  */
 settingsV2.get('/platform/settings/:category', async (c) => {
-  const category = c.req.param('category')! as CategoryName;
+  const category = c.req.param('category') as CategoryName;
 
   // Security Check 1: Validate category exists
   if (!ALL_CATEGORY_META[category]) {
@@ -1003,9 +1037,8 @@ settingsV2.get('/platform/settings/:category', async (c) => {
 
   // Security Check 3: Validate user has permission for this category at platform scope
   const adminAuth = c.get('adminAuth');
-  const userRoles = adminAuth?.roles || [];
 
-  if (!checkRolePermission(userRoles, category, 'platform', 'view')) {
+  if (!hasPlatformSettingsView(adminAuth, category)) {
     return errorResponse(c, 'forbidden', 'Insufficient permissions to view platform settings', 403);
   }
 
@@ -1031,7 +1064,7 @@ settingsV2.get('/platform/settings/:category', async (c) => {
  */
 settingsV2.patch('/platform/settings/:category', (c) => {
   return (async () => {
-    const category = c.req.param('category')! as CategoryName;
+    const category = c.req.param('category') as CategoryName;
 
     if (!ALL_CATEGORY_META[category]) {
       return errorResponse(c, 'not_found', `Category "${category}" not found`, 404);
@@ -1083,6 +1116,22 @@ settingsV2.patch('/platform/settings/:category', (c) => {
             return errorResponse(c, 'bad_request', parsed.message, 400);
           }
           const body = parsed.body;
+
+          // A lock is stored in the platform document and held by tenants: a category tenants
+          // cannot set has nothing to lock.
+          if ((body.lock?.length ?? 0) > 0 && !isCategoryAllowedAtScope(category, 'tenant')) {
+            await recordSettingsAuditFailure(c, {
+              category,
+              scope,
+              reason: 'lock_category_not_tenant_scoped',
+            });
+            return errorResponse(
+              c,
+              'bad_request',
+              `Category "${category}" is not available at tenant scope, so none of its settings can be locked`,
+              400
+            );
+          }
 
           if (!body.ifMatch) {
             await recordSettingsAuditFailure(c, { category, scope, reason: 'if_match_required' });
@@ -1182,12 +1231,52 @@ settingsV2.patch('/platform/settings/:category', (c) => {
           }
 
           const actor = adminAuth?.userId ?? 'unknown';
+          const switchGuard: ProfileSwitchGuard = { compared: [] };
+          const stepUpPending: StepUpSettingsPending = {};
+          const refused = await gateStepUpSettingsPatch({
+            c,
+            manager,
+            category,
+            scope,
+            targetTenantId: getTenantIdFromContext(c),
+            body,
+            actor,
+            guard: switchGuard,
+            pending: stepUpPending,
+          });
+          if (refused) return refused;
           const result = await manager.patch(category, scope, body, actor, {
             parents: settingsParentScopes(category, scope),
           });
+          // A profile compared for a profile switch changed after the decision: put back.
+          if (
+            !(await verifyProfileSwitch({
+              env: c.env,
+              manager,
+              category,
+              scope,
+              guard: switchGuard,
+              result,
+              actor,
+            }))
+          ) {
+            return errorResponse(
+              c,
+              'conflict',
+              'A runtime profile changed while this request was being decided; repeat the step-up and retry',
+              409
+            );
+          }
+          await runStepUpSettingsAfterSave(stepUpPending);
           const hasRejections = Object.keys(result.rejected).length > 0;
+          // A lock change takes effect like a value change: a category with a cached revision
+          // bumps it, the others are read by runtime within its settings cache (60 seconds).
           const hasApplied =
-            result.applied.length > 0 || result.cleared.length > 0 || result.disabled.length > 0;
+            result.applied.length > 0 ||
+            result.cleared.length > 0 ||
+            result.disabled.length > 0 ||
+            (result.locked?.length ?? 0) > 0 ||
+            (result.unlocked?.length ?? 0) > 0;
 
           if (!hasApplied && hasRejections) {
             await recordSettingsAuditFailure(c, {
@@ -1270,7 +1359,7 @@ settingsV2.delete('/platform/settings/:category', (c) => {
  * Get settings metadata for a category
  */
 settingsV2.get('/settings/meta/:category', async (c) => {
-  const category = c.req.param('category')!;
+  const category = c.req.param('category');
 
   const manager = getSettingsManager(c.env, c);
   const meta = manager.getMeta(category);
@@ -1312,7 +1401,7 @@ settingsV2.get('/settings/meta', (c) => {
  * to prevent information disclosure about the permission structure.
  */
 settingsV2.get('/settings/meta/:category/scope', async (c) => {
-  const category = c.req.param('category')! as CategoryName;
+  const category = c.req.param('category') as CategoryName;
 
   // Check if category exists
   if (!ALL_CATEGORY_META[category]) {

@@ -3,11 +3,16 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ApplicationLauncher } from '@authrim/ar-lib-core';
 
 const mocked = vi.hoisted(() => {
+  // A whole DatabaseAdapter, as the shared membership reader (resolveSubjectGroups) takes one.
   const createAdapter = () => ({
     query: vi.fn(),
     queryOne: vi.fn(),
     execute: vi.fn(),
     batch: vi.fn(),
+    transaction: vi.fn(),
+    isHealthy: vi.fn(),
+    getType: vi.fn(() => 'd1'),
+    close: vi.fn(),
   });
   const adapter = createAdapter();
   const accountAdapter = createAdapter();
@@ -61,6 +66,7 @@ import {
   accountLauncher,
   adminLauncherCreateHandler,
   adminLauncherDeleteHandler,
+  adminLauncherGetHandler,
   adminLauncherOrderHandler,
   adminLauncherUpdateHandler,
   buildLaunchTarget,
@@ -69,6 +75,9 @@ import {
   launcherVisibleToAccount,
   setAccountLauncherFavoriteHandler,
 } from '../launchers';
+
+// Admin operations are recorded through the forwarding shim (see the helper).
+vi.mock('../admin-operation-audit', () => import('./helpers/legacy-admin-audit-shim'));
 
 function launcher(
   visibility: ApplicationLauncher['visibility'],
@@ -89,6 +98,10 @@ function launcher(
     icon_value: 'book-open',
     icon_color: '#ffffff',
     background_color: '#2563eb',
+    tile_background_color: null,
+    background_image_url: null,
+    hide_icon: false,
+    hide_name: false,
     grid_width: 2,
     sort_order: 10,
     enabled: true,
@@ -136,6 +149,7 @@ function adminApp(): Hono {
   const app = new Hono();
   app.post('/launchers', adminLauncherCreateHandler);
   app.put('/launchers/order', adminLauncherOrderHandler);
+  app.get('/launchers/:id', adminLauncherGetHandler);
   app.put('/launchers/:id', adminLauncherUpdateHandler);
   app.delete('/launchers/:id', adminLauncherDeleteHandler);
   return app;
@@ -147,6 +161,18 @@ function accountApp(): Hono {
   app.get('/launchers/:id/launch', launchAccountLauncherHandler);
   app.put('/launchers/:id/favorite', setAccountLauncherFavoriteHandler);
   return app;
+}
+
+/** The tenant's launcher rows, as the collection read returns them. */
+function storeRows(...values: ApplicationLauncher[]) {
+  mocked.adapter.query.mockImplementation(async (sql: string) =>
+    sql.includes('FROM application_launchers') ? values.map(launcherRow) : []
+  );
+  mocked.adapter.queryOne.mockImplementation(async (sql: string, params: unknown[] = []) => {
+    if (!sql.includes('FROM application_launchers')) return null;
+    const found = values.find((value) => value.id === params[1]);
+    return found ? launcherRow(found) : null;
+  });
 }
 
 function launcherRow(value: ApplicationLauncher) {
@@ -162,7 +188,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   mocked.adapter.query.mockResolvedValue([]);
   mocked.adapter.queryOne.mockResolvedValue(null);
-  mocked.adapter.execute.mockResolvedValue({ changes: 1 });
+  mocked.adapter.execute.mockResolvedValue({ changes: 1, rowsAffected: 1, success: true });
   mocked.adapter.batch.mockResolvedValue([]);
   mocked.accountAdapter.query.mockResolvedValue([]);
   mocked.accountAdapter.queryOne.mockResolvedValue(null);
@@ -271,11 +297,15 @@ describe('launcher visibility', () => {
 describe('account launcher representation', () => {
   it('omits target, application, and audience configuration', () => {
     const result = accountLauncher(
-      launcher({ ...baseVisibility, mode: 'users', user_ids: ['user-1'] }),
+      launcher(
+        { ...baseVisibility, mode: 'users', user_ids: ['user-1'] },
+        { tile_background_color: '#fde68a' }
+      ),
       true
     );
     expect(result).toMatchObject({
       id: 'launcher-1',
+      tile_background_color: '#fde68a',
       favorite: true,
       launch_href: '/api/account/launchers/launcher-1/launch',
     });
@@ -457,7 +487,7 @@ describe('admin launcher persistence', () => {
 
   it('updates an existing launcher and preserves its identity timestamps', async () => {
     const existing = launcher(baseVisibility);
-    mocked.adapter.queryOne.mockResolvedValue(launcherRow(existing));
+    storeRows(existing);
 
     const response = await adminApp().request(`/launchers/${existing.id}`, {
       method: 'PUT',
@@ -484,7 +514,7 @@ describe('admin launcher persistence', () => {
       application_type: 'oidc_client',
       application_id: 'client-1',
     });
-    mocked.adapter.queryOne.mockResolvedValue(launcherRow(existing));
+    storeRows(existing);
 
     const response = await adminApp().request(`/launchers/${existing.id}`, {
       method: 'PUT',
@@ -505,9 +535,62 @@ describe('admin launcher persistence', () => {
     });
   });
 
+  it('stores a tile background colour and rejects one that is not #rrggbb', async () => {
+    const stored = await adminApp().request('/launchers', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(createBody({ tile_background_color: '#FDE68A' })),
+    });
+    expect(stored.status).toBe(201);
+    await expect(stored.json()).resolves.toMatchObject({
+      launcher: { tile_background_color: '#fde68a' },
+    });
+
+    const refused = await adminApp().request('/launchers', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(createBody({ tile_background_color: 'yellow' })),
+    });
+    expect(refused.status).toBe(400);
+  });
+
+  it('keeps the tile colour and place when an update leaves them out', async () => {
+    const existing = launcher(baseVisibility, { tile_background_color: '#fde68a', sort_order: 40 });
+    storeRows(existing);
+    const { sort_order: _sort, tile_background_color: _tile, ...body } = createBody();
+
+    const response = await adminApp().request(`/launchers/${existing.id}`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toMatchObject({
+      launcher: { tile_background_color: '#fde68a', sort_order: 40 },
+    });
+  });
+
+  it('reads one launcher definition of the tenant', async () => {
+    const existing = launcher(baseVisibility, { name: 'Payroll' });
+    storeRows(existing);
+
+    const response = await adminApp().request(`/launchers/${existing.id}`);
+
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toEqual({ launcher: { ...existing, shared: null } });
+  });
+
+  it('answers 404 for a launcher the tenant does not have', async () => {
+    const response = await adminApp().request('/launchers/missing');
+
+    expect(response.status).toBe(404);
+    await expect(response.json()).resolves.toMatchObject({ error: 'not_found' });
+  });
+
   it('deletes an existing launcher definition', async () => {
     const existing = launcher(baseVisibility);
-    mocked.adapter.queryOne.mockResolvedValue(launcherRow(existing));
+    storeRows(existing);
 
     const response = await adminApp().request(`/launchers/${existing.id}`, {
       method: 'DELETE',
@@ -740,6 +823,92 @@ describe('account launcher handlers', () => {
       launchers: [{ id: visible.id }],
     });
     expect(mocked.customClaimsResolve).toHaveBeenCalledWith('tenant-a', 'user-1', ['department']);
+  });
+
+  it('shows group launchers only for groups still active in the metadata database', async () => {
+    const forActive = launcher(
+      { ...baseVisibility, mode: 'groups', group_ids: ['group-active'] },
+      { id: 'launcher-active' }
+    );
+    const forStopped = launcher(
+      { ...baseVisibility, mode: 'groups', group_ids: ['group-stopped'] },
+      { id: 'launcher-stopped' }
+    );
+    mocked.adapter.query.mockImplementation(async (sql: string, params: unknown[] = []) => {
+      if (sql.includes('FROM application_launchers'))
+        return [launcherRow(forActive), launcherRow(forStopped)];
+      // Group definitions: only group-active is active (group-stopped is stopped or deleted).
+      if (sql.includes('FROM "groups"'))
+        return [
+          { id: 'group-active', parent_group_id: null, lifecycle_state: 'active' },
+          { id: 'group-stopped', parent_group_id: null, lifecycle_state: 'suspended' },
+        ].filter((row) => params.includes(row.id));
+      return [];
+    });
+    mocked.accountAdapter.query.mockImplementation(async (sql: string) =>
+      sql.includes('FROM group_memberships')
+        ? [{ group_id: 'group-active' }, { group_id: 'group-stopped' }]
+        : []
+    );
+
+    const response = await accountApp().request('/launchers');
+
+    expect(response.status).toBe(200);
+    const body = await response.json<{ launchers: { id: string }[] }>();
+    expect(body.launchers.map((item) => item.id)).toEqual(['launcher-active']);
+    const groupRead = mocked.adapter.query.mock.calls.find(
+      ([sql]) => String(sql).includes('FROM "groups"') && String(sql).includes(' IN (')
+    );
+    expect(groupRead?.[1]).toEqual(['tenant-a', 'group-active', 'group-stopped']);
+  });
+
+  it('hides a group launcher behind a dynamic membership that is not of the current publication', async () => {
+    const forDynamic = launcher(
+      { ...baseVisibility, mode: 'groups', group_ids: ['group-dynamic'] },
+      { id: 'launcher-dynamic' }
+    );
+    const forManual = launcher(
+      { ...baseVisibility, mode: 'groups', group_ids: ['group-manual'] },
+      { id: 'launcher-manual' }
+    );
+    mocked.adapter.query.mockImplementation(async (sql: string, params: unknown[] = []) => {
+      if (sql.includes('FROM application_launchers'))
+        return [launcherRow(forDynamic), launcherRow(forManual)];
+      if (sql.includes('FROM "groups"'))
+        return ['group-dynamic', 'group-manual']
+          .filter((id) => params.includes(id))
+          .map((id) => ({ id, parent_group_id: null, lifecycle_state: 'active' }));
+      return [];
+    });
+    mocked.adapter.queryOne.mockImplementation(async (sql: string) =>
+      sql.includes('service_group_catalog') ? { revision: 2 } : null
+    );
+    // The dynamic row is of rules revision 1, the catalog is at 2: its group is unknown.
+    mocked.accountAdapter.query.mockImplementation(async (sql: string) =>
+      sql.includes('FROM group_memberships')
+        ? [
+            { group_id: 'group-manual', assignment_source: 'manual', source_ref: '' },
+            {
+              group_id: 'group-dynamic',
+              assignment_source: 'dynamic',
+              source_ref: '0000000000000001:1',
+            },
+            // The publication record (read in the same statement); its revision's plan is not
+            // on record, so the service groups are unknown.
+            {
+              group_id: null,
+              assignment_source: 'publication_record',
+              source_ref: '0000000000000001:1',
+            },
+          ]
+        : []
+    );
+
+    const response = await accountApp().request('/launchers');
+
+    expect(response.status).toBe(200);
+    const body = await response.json<{ launchers: { id: string }[] }>();
+    expect(body.launchers.map((item) => item.id)).toEqual(['launcher-manual']);
   });
 
   it('does not allow a launcher with favorites disabled to be favorited', async () => {

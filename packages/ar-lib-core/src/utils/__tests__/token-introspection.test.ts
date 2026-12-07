@@ -3,9 +3,10 @@
  */
 
 import { describe, it, expect, beforeAll } from 'vitest';
-import { introspectToken } from '../token-introspection';
+import { introspectToken, resolveIntrospectedAccountUserId } from '../token-introspection';
 import { createAccessToken } from '../jwt';
-import { SignJWT, generateKeyPair, exportJWK } from 'jose';
+import { calculateAccessTokenHash } from '../dpop';
+import { SignJWT, generateKeyPair, exportJWK, calculateJwkThumbprint, base64url } from 'jose';
 import type { Env } from '../../types/env';
 
 const TEST_TENANT_ID = 'tenant_test';
@@ -59,12 +60,7 @@ describe('Token Introspection Utility', () => {
         client_id: 'test-client',
       };
 
-      const tokenResult = await createAccessToken(
-        claims,
-        privateKey as unknown as Parameters<typeof createAccessToken>[1],
-        mockEnv.KEY_ID!,
-        3600
-      );
+      const tokenResult = await createAccessToken(claims, privateKey, mockEnv.KEY_ID!, 3600);
 
       const headers = new Headers();
       headers.set('Authorization', `Bearer ${tokenResult.token}`);
@@ -94,7 +90,7 @@ describe('Token Introspection Utility', () => {
           scope: 'fapi',
           client_id: 'test-client',
         },
-        privateKey as unknown as Parameters<typeof createAccessToken>[1],
+        privateKey,
         mockEnv.KEY_ID!,
         3600
       );
@@ -124,9 +120,9 @@ describe('Token Introspection Utility', () => {
     it('requires the Cloudflare-presented certificate for an mTLS-bound Bearer token', async () => {
       const certificateBytes = new TextEncoder().encode('resource-client-certificate');
       const certificate = btoa(String.fromCharCode(...certificateBytes));
-      const thumbprint = Buffer.from(
-        await crypto.subtle.digest('SHA-256', certificateBytes)
-      ).toString('base64url');
+      const thumbprint = base64url.encode(
+        new Uint8Array(await crypto.subtle.digest('SHA-256', certificateBytes))
+      );
       const tokenResult = await createAccessToken(
         {
           iss: mockEnv.ISSUER_URL,
@@ -136,7 +132,7 @@ describe('Token Introspection Utility', () => {
           client_id: 'test-client',
           cnf: { 'x5t#S256': thumbprint },
         },
-        privateKey as unknown as Parameters<typeof createAccessToken>[1],
+        privateKey,
         mockEnv.KEY_ID!,
         3600
       );
@@ -250,6 +246,129 @@ describe('Token Introspection Utility', () => {
   });
 
   describe('DPoP Token Validation', () => {
+    it('requires both proofs for an access token bound to DPoP and mTLS', async () => {
+      const dpopKeys = await generateKeyPair('ES256');
+      const publicJwk = await exportJWK(dpopKeys.publicKey);
+      const jkt = await calculateJwkThumbprint(publicJwk);
+      const certificateBytes = new TextEncoder().encode('dual-bound-certificate');
+      const certificate = btoa(String.fromCharCode(...certificateBytes));
+      const thumbprint = base64url.encode(
+        new Uint8Array(await crypto.subtle.digest('SHA-256', certificateBytes))
+      );
+      const token = (
+        await createAccessToken(
+          {
+            iss: mockEnv.ISSUER_URL,
+            sub: 'user123',
+            aud: mockEnv.ISSUER_URL,
+            scope: 'openid',
+            client_id: 'test-client',
+            cnf: { jkt, 'x5t#S256': thumbprint },
+          },
+          privateKey,
+          mockEnv.KEY_ID!,
+          3600
+        )
+      ).token;
+      const env = {
+        ...mockEnv,
+        AUTH_RUNTIME_PORTS: { replayGuard: { record: async () => 'recorded' } },
+      } as unknown as Env;
+      const makeRequest = async (jti: string, cert: string | undefined) => {
+        const proof = await new SignJWT({
+          jti,
+          htm: 'GET',
+          htu: 'https://test.example.com/userinfo',
+          iat: Math.floor(Date.now() / 1000),
+          ath: await calculateAccessTokenHash(token),
+        })
+          .setProtectedHeader({ typ: 'dpop+jwt', alg: 'ES256', jwk: publicJwk })
+          .sign(dpopKeys.privateKey);
+        const rawRequest = new Request('https://test.example.com/userinfo', {
+          headers: { Authorization: `DPoP ${token}`, DPoP: proof },
+        });
+        if (cert)
+          Object.defineProperty(rawRequest, 'cf', {
+            value: {
+              tlsClientAuth: {
+                certPresented: '1',
+                certRFC9440: `:${cert}:`,
+                certRFC9440TooLarge: '0',
+              },
+            },
+          });
+        return introspectToken({
+          method: 'GET',
+          url: rawRequest.url,
+          headers: rawRequest.headers,
+          rawRequest,
+          env,
+          tenantId: TEST_TENANT_ID,
+        });
+      };
+
+      expect((await makeRequest('dual-missing', undefined)).error?.error).toBe('invalid_token');
+      expect((await makeRequest('dual-wrong', btoa('wrong-certificate'))).error?.error).toBe(
+        'invalid_token'
+      );
+      expect((await makeRequest('dual-correct', certificate)).valid).toBe(true);
+    });
+    it('answers 503 when the DPoP replay store is unavailable, 401 for a replayed proof', async () => {
+      const dpopKeys = await generateKeyPair('ES256');
+      const publicJwk = await exportJWK(dpopKeys.publicKey);
+      const jkt = await calculateJwkThumbprint(publicJwk);
+      const token = (
+        await createAccessToken(
+          {
+            iss: mockEnv.ISSUER_URL,
+            sub: 'user123',
+            aud: mockEnv.ISSUER_URL,
+            scope: 'openid',
+            client_id: 'test-client',
+            cnf: { jkt },
+          },
+          privateKey,
+          mockEnv.KEY_ID!,
+          3600
+        )
+      ).token;
+      const introspectWith = async (record: () => Promise<string>) => {
+        const proof = await new SignJWT({
+          jti: `jti-${Math.random()}`,
+          htm: 'GET',
+          htu: 'https://test.example.com/userinfo',
+          iat: Math.floor(Date.now() / 1000),
+          ath: await calculateAccessTokenHash(token),
+        })
+          .setProtectedHeader({ typ: 'dpop+jwt', alg: 'ES256', jwk: publicJwk })
+          .sign(dpopKeys.privateKey);
+        const rawRequest = new Request('https://test.example.com/userinfo', {
+          headers: { Authorization: `DPoP ${token}`, DPoP: proof },
+        });
+        return introspectToken({
+          method: 'GET',
+          url: rawRequest.url,
+          headers: rawRequest.headers,
+          rawRequest,
+          env: {
+            ...mockEnv,
+            AUTH_RUNTIME_PORTS: { replayGuard: { record } },
+          } as unknown as Env,
+          tenantId: TEST_TENANT_ID,
+        });
+      };
+
+      const unavailable = await introspectWith(async () => {
+        throw new Error('replay store down');
+      });
+      expect(unavailable.valid).toBe(false);
+      expect(unavailable.error?.statusCode).toBe(503);
+
+      const replayed = await introspectWith(async () => 'replayed');
+      expect(replayed.valid).toBe(false);
+      expect(replayed.error?.statusCode).toBe(401);
+    });
+
     it('should return error when DPoP token is used without DPoP proof', async () => {
       const claims = {
         iss: mockEnv.ISSUER_URL,
@@ -259,12 +378,7 @@ describe('Token Introspection Utility', () => {
         client_id: 'test-client',
       };
 
-      const tokenResult = await createAccessToken(
-        claims,
-        privateKey as unknown as Parameters<typeof createAccessToken>[1],
-        mockEnv.KEY_ID!,
-        3600
-      );
+      const tokenResult = await createAccessToken(claims, privateKey, mockEnv.KEY_ID!, 3600);
 
       const headers = new Headers();
       headers.set('Authorization', `DPoP ${tokenResult.token}`);
@@ -375,7 +489,7 @@ describe('Token Introspection Utility', () => {
         method: 'GET',
         url: 'https://test.example.com/userinfo',
         headers,
-        env: invalidEnv as Env,
+        env: invalidEnv,
         tenantId: TEST_TENANT_ID,
       });
 
@@ -551,7 +665,7 @@ describe('Token Introspection Utility', () => {
             client_id: 'test-client',
             authrim_subject_ref: 'sr1.iv.ciphertext',
           } as Parameters<typeof createAccessToken>[0],
-          privateKey as unknown as Parameters<typeof createAccessToken>[1],
+          privateKey,
           mockEnv.KEY_ID!,
           3600
         );
@@ -591,5 +705,51 @@ describe('Token Introspection Utility', () => {
       expect(result.valid).toBe(true);
       expect(result.claims?.sub).toBe('user-1');
     });
+  });
+});
+
+describe('resolveIntrospectedAccountUserId', () => {
+  const valid = (claims: Record<string, unknown>, accountUserId?: string) => ({
+    valid: true,
+    claims,
+    ...(accountUserId ? { accountUserId } : {}),
+  });
+  const token = { sub: 'user-1', token_use: 'access', jti: 'jti-1', client_id: 'app' };
+
+  it('is the account the sealed reference opened, never the sub the app was given', () => {
+    expect(
+      resolveIntrospectedAccountUserId(
+        valid({ ...token, sub: 'given-sub', authrim_subject_ref: 'sr1.a.b' }, 'user-real'),
+        { subject_type: 'pairwise' }
+      )
+    ).toBe('user-real');
+  });
+
+  it('is the sub of a token without a reference (the user’s id)', () => {
+    expect(resolveIntrospectedAccountUserId(valid(token), { subject_type: 'public' })).toBe(
+      'user-1'
+    );
+  });
+
+  it('refuses a token with no reference whose client could not be read (never trusted as the user’s id)', () => {
+    expect(resolveIntrospectedAccountUserId(valid(token), null)).toBeNull();
+    expect(resolveIntrospectedAccountUserId(valid(token))).toBeNull();
+  });
+
+  it.each([
+    ['access', 'access'],
+    ['refresh', 'refresh'],
+    ['no token_use (an older token)', undefined],
+  ])('refuses a pairwise app’s %s token with no reference', (_name, tokenUse) => {
+    expect(
+      resolveIntrospectedAccountUserId(valid({ ...token, token_use: tokenUse }), {
+        subject_type: 'pairwise',
+      })
+    ).toBeNull();
+  });
+
+  it('is none for a token that is not valid or has no sub', () => {
+    expect(resolveIntrospectedAccountUserId({ valid: false }, null)).toBeNull();
+    expect(resolveIntrospectedAccountUserId(valid({ ...token, sub: '' }), null)).toBeNull();
   });
 });

@@ -23,7 +23,24 @@ import { buildIssuerUrl } from './issuer';
 import { createLogger } from './logger';
 import { getTenantIdFromContext } from '../middleware/request-context';
 import { getPresentedClientCertificateThumbprint } from './mtls';
-import { tokenSubjectAccountSource } from '../services/subject-reference';
+import {
+  pairwiseTokenLacksReference,
+  resolveIssuedTokenAccount,
+  tokenRecordsUserGrant,
+  tokenSubjectAccountSource,
+} from '../services/subject-reference';
+import { getClientCached } from './request-cache';
+import { createAccountAuthContextFromHono } from '../context/hono-context';
+import {
+  resolveAccountCoreDataContext,
+  resolveAccountDataContextFromHono,
+} from '../services/runtime-data-context';
+import { ensureDatabaseAdapter } from '../db';
+import {
+  accessTokenConsentGrant,
+  findOAuthClientConsentRevocation,
+  isAccessTokenConsentWithdrawn,
+} from '../services/oauth-client-consent-revocation';
 
 const log = createLogger().module('TOKEN_INTROSPECTION');
 
@@ -35,6 +52,11 @@ export interface TokenIntrospectionResult {
   valid: boolean;
   /** Token claims (if valid) */
   claims?: JWTPayload;
+  /**
+   * The account a token with a sealed subject reference is for (only when the caller allowed one):
+   * its sub is the one the app was given, never to be read as a user's id.
+   */
+  accountUserId?: string;
   /** Error information (if invalid) */
   error?: {
     /** OAuth 2.0 error code */
@@ -72,11 +94,33 @@ export interface TokenValidationRequest {
    * Defaults to the issuer URL for backwards compatibility with issuer-scoped endpoints.
    */
   audience?: string | string[];
+  /**
+   * Accept a token whose sub is the one its app was given (it carries the sealed account
+   * reference): the account is opened from the reference after the signature, issuer, audience and
+   * client checks and returned as `accountUserId`. Unset, such a token is refused (this resource
+   * acts on the account its token's sub names, and that sub is not one).
+   */
+  allowSubjectReference?: boolean;
+  /**
+   * The issuer the token must carry, as the token endpoint used it for the request's host (a
+   * registered custom domain included; the caller derives it from the verified host). Unset: the
+   * tenant's canonical issuer (`buildIssuerUrl`).
+   */
+  issuer?: string;
 }
 
 export interface TokenIntrospectionContextOptions {
   /** Expected access-token audience for this protected resource. */
   audience?: string | string[];
+  /** See TokenValidationRequest.allowSubjectReference. */
+  allowSubjectReference?: boolean;
+  /** See TokenValidationRequest.issuer. */
+  issuer?: string;
+  /**
+   * Read the consent withdrawal from the account's Core database alone (no PII context is
+   * resolved): for a resource that has no PII binding (the Check API).
+   */
+  consentFromAccountCoreOnly?: boolean;
 }
 
 // ===== Key Caching for Performance Optimization =====
@@ -184,7 +228,7 @@ async function getKeysFromKeyManager(
     if (keys && keys.length > 0) {
       // Update per-tenant cache
       cachedKeyManagerKeysMap.set(tenantId, {
-        keys: keys as Array<JWK & { kid?: string }>,
+        keys: keys,
         timestamp: now,
         version: currentVersion,
       });
@@ -225,7 +269,7 @@ function extractAccessToken(authHeader: string): {
 }
 
 function getValidationIssuerUrl(request: TokenValidationRequest): string {
-  return buildIssuerUrl(request.env, request.tenantId);
+  return request.issuer ?? buildIssuerUrl(request.env, request.tenantId);
 }
 
 /**
@@ -492,9 +536,34 @@ export async function introspectToken(
   // persistent sub (a token carrying the sealed account reference, which only the authorization
   // server can open) is not that account's id, nor is the sub of an ID token that does not show
   // it is the user's id: either may equal another user's id.
+  let referencedAccountUserId: string | undefined;
   if (
+    request.allowSubjectReference === true &&
     typeof tokenClaims.sub === 'string' &&
-    tokenSubjectAccountSource(tokenClaims as Record<string, unknown>) !== 'sub'
+    tokenSubjectAccountSource(tokenClaims) === 'reference'
+  ) {
+    const clientId = typeof tokenClaims.client_id === 'string' ? tokenClaims.client_id : '';
+    const account = clientId
+      ? await resolveIssuedTokenAccount(request.env, tenantId, clientId, tokenClaims, false)
+      : ({ ok: false, reason: 'invalid' } as const);
+    if (!account.ok) {
+      return {
+        valid: false,
+        error: {
+          error: account.reason === 'unavailable' ? 'temporarily_unavailable' : 'invalid_token',
+          error_description:
+            account.reason === 'unavailable'
+              ? 'Account data is unavailable'
+              : 'Invalid or expired token',
+          wwwAuthenticate: isDPoP ? 'DPoP error="invalid_token"' : 'Bearer error="invalid_token"',
+          statusCode: account.reason === 'unavailable' ? 503 : 401,
+        },
+      };
+    }
+    referencedAccountUserId = account.userId;
+  } else if (
+    typeof tokenClaims.sub === 'string' &&
+    tokenSubjectAccountSource(tokenClaims) !== 'sub'
   ) {
     log.warn('Token subject is not an account id this resource can act on');
     return {
@@ -541,13 +610,16 @@ export async function introspectToken(
     );
 
     if (!dpopValidation.valid) {
+      // The replay store unavailable (server_error) is an infrastructure failure: 503, so a
+      // caller does not read it as an invalid proof. Every other failure is the proof's: 401.
+      const storeUnavailable = dpopValidation.error === 'server_error';
       return {
         valid: false,
         error: {
           error: dpopValidation.error || 'invalid_dpop_proof',
           error_description: dpopValidation.error_description || 'DPoP proof validation failed',
           wwwAuthenticate: 'DPoP error="invalid_dpop_proof"',
-          statusCode: 401,
+          statusCode: storeUnavailable ? 503 : 401,
         },
       };
     }
@@ -592,23 +664,24 @@ export async function introspectToken(
         },
       };
     }
+  }
 
-    const mtlsConfirmation = tokenClaims.cnf as { 'x5t#S256'?: string } | undefined;
-    if (mtlsConfirmation?.['x5t#S256']) {
-      const presentedThumbprint = request.rawRequest
-        ? await getPresentedClientCertificateThumbprint(request.rawRequest)
-        : undefined;
-      if (!presentedThumbprint || presentedThumbprint !== mtlsConfirmation['x5t#S256']) {
-        return {
-          valid: false,
-          error: {
-            error: 'invalid_token',
-            error_description: 'Client certificate does not match access token binding',
-            wwwAuthenticate: 'Bearer error="invalid_token"',
-            statusCode: 401,
-          },
-        };
-      }
+  // A token can carry both DPoP and mTLS constraints; each presented sender must satisfy both.
+  const mtlsConfirmation = tokenClaims.cnf as { 'x5t#S256'?: string } | undefined;
+  if (mtlsConfirmation?.['x5t#S256']) {
+    const presentedThumbprint = request.rawRequest
+      ? await getPresentedClientCertificateThumbprint(request.rawRequest)
+      : undefined;
+    if (!presentedThumbprint || presentedThumbprint !== mtlsConfirmation['x5t#S256']) {
+      return {
+        valid: false,
+        error: {
+          error: 'invalid_token',
+          error_description: 'Client certificate does not match access token binding',
+          wwwAuthenticate: isDPoP ? 'DPoP error="invalid_token"' : 'Bearer error="invalid_token"',
+          statusCode: 401,
+        },
+      };
     }
   }
 
@@ -634,6 +707,7 @@ export async function introspectToken(
   return {
     valid: true,
     claims: tokenClaims,
+    ...(referencedAccountUserId !== undefined && { accountUserId: referencedAccountUserId }),
   };
 }
 
@@ -678,14 +752,129 @@ export async function introspectTokenFromContext(
     }
   }
 
-  return await introspectToken({
+  const tenantId = getTenantIdFromContext(c);
+  const result = await introspectToken({
     method: c.req.method,
     url: c.req.url,
     headers: c.req.raw.headers,
     rawRequest: c.req.raw,
     env: c.env,
     body,
-    tenantId: getTenantIdFromContext(c),
+    tenantId,
     audience: options.audience,
+    allowSubjectReference: options.allowSubjectReference,
+    ...(options.issuer !== undefined && { issuer: options.issuer }),
   });
+  if (result.valid && result.claims) {
+    const clientId = result.claims.client_id ?? result.claims.azp;
+    const client =
+      typeof clientId === 'string'
+        ? await getClientCached(c, c.env, clientId, { includeDisabled: true })
+        : null;
+    // JWT bearer issuers need not have an OAuth client registration.
+    if (typeof clientId !== 'string' || client?.enabled === false) {
+      return {
+        valid: false,
+        error: {
+          error: 'invalid_token',
+          error_description: 'The access token is invalid',
+          wwwAuthenticate: 'Bearer error="invalid_token"',
+          statusCode: 401,
+        },
+      };
+    }
+  }
+  if (!result.valid || !result.claims || !tokenRecordsUserGrant(result.claims)) return result;
+
+  const userId = result.accountUserId ?? result.claims.sub;
+  const consentClientId = accessTokenConsentGrant(result.claims).clientId;
+  if (!userId || !consentClientId) {
+    return {
+      valid: false,
+      error: {
+        error: 'invalid_token',
+        error_description: 'The access token is invalid',
+        wwwAuthenticate: 'Bearer error="invalid_token"',
+        statusCode: 401,
+      },
+    };
+  }
+  try {
+    let accountCore;
+    if (options.consentFromAccountCoreOnly) {
+      // The account's Core database only (the withdrawal is there): no PII context.
+      const core = await resolveAccountCoreDataContext(c.env, { tenantId, accountId: userId });
+      accountCore = ensureDatabaseAdapter(core.coreDb, 'token-introspection-consent');
+    } else {
+      await resolveAccountDataContextFromHono(c, userId);
+      accountCore = createAccountAuthContextFromHono(c, tenantId).coreAdapter;
+    }
+    const withdrawal = await findOAuthClientConsentRevocation(accountCore, {
+      tenantId,
+      userId,
+      clientId: consentClientId,
+    });
+    if (!isAccessTokenConsentWithdrawn(withdrawal, result.claims)) return result;
+  } catch (error) {
+    log.error('Failed to read access-token consent withdrawal', {}, error as Error);
+    return {
+      valid: false,
+      error: {
+        error: 'temporarily_unavailable',
+        error_description: 'Consent state is unavailable',
+        wwwAuthenticate: 'Bearer error="invalid_token"',
+        statusCode: 503,
+      },
+    };
+  }
+  return {
+    valid: false,
+    error: {
+      error: 'invalid_token',
+      error_description: 'The access token is invalid',
+      wwwAuthenticate: 'Bearer error="invalid_token"',
+      statusCode: 401,
+    },
+  };
+}
+
+/**
+ * The account an introspected access token is for, for a resource that acts on the user (call
+ * `introspectTokenFromContext` with `allowSubjectReference: true`): the account its sealed
+ * reference opens, else its sub (the user's id). null for a token that is not valid, has no sub, or
+ * is a token without the reference whose client is not known to be given the user's id (a pairwise
+ * app's token issued before its tokens carried one, or a client that cannot be read): pass the
+ * token's client (read when the result carries no reference). The token's own sub is the one the
+ * app was given: never to be used as the account, nor returned as if it were.
+ */
+export function resolveIntrospectedAccountUserId(
+  result: TokenIntrospectionResult,
+  client?: { subject_type?: string } | null
+): string | null {
+  const claims = result.claims;
+  if (!result.valid || !claims) return null;
+  const sub = claims.sub;
+  if (typeof sub !== 'string' || sub.length === 0) return null;
+  if (result.accountUserId) return result.accountUserId;
+  // A reference that was not opened is not an account: its sub is never the user's id.
+  if (claims.authrim_subject_ref !== undefined) return null;
+  // A token with no reference names the user by its sub only for an app that is known not to be
+  // given pairwise subjects: a client that could not be read (deleted, unknown) is not trusted.
+  if (!client || pairwiseTokenLacksReference(claims, client)) return null;
+  return sub;
+}
+
+/**
+ * The client of an introspected token, to judge it by (resolveIntrospectedAccountUserId): only read
+ * for a token that carries no reference (a pairwise app's token that does is judged by the reference).
+ */
+export async function introspectedTokenClient(
+  c: Context<{ Bindings: Env }>,
+  result: TokenIntrospectionResult
+): Promise<{ subject_type?: string } | null> {
+  const clientId = result.claims?.client_id;
+  if (!result.valid || result.accountUserId || typeof clientId !== 'string' || !clientId) {
+    return null;
+  }
+  return getClientCached(c, c.env, clientId);
 }

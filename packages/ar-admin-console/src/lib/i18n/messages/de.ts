@@ -1,20 +1,93 @@
+import { deIdentifierStep } from './identifier-step/de';
 import type { Messages } from './ja';
 import { deSettings } from './settings/de';
 import { deCompliance } from './compliance/de';
 import { deMappingConsole } from './mapping-console/de';
 import { deServiceFlows } from './service-flows/de';
+import { deConnectionSettings } from './connection-settings/de';
 import { deAccountFlows } from './account-flows/de';
 import { deSchemaSetting } from './schema-setting/de';
 import { deTenantGeneral } from './tenant-general/de';
+import { deOnboarding } from './onboarding/de';
+import { deSecurityKeys } from './security-keys/de';
+import { deKeyringPresentation } from './keyring-presentation/de';
+import { deNotices } from './notices/de';
+import { deCustomization } from './customization/de';
+import { deScreens } from './screens/de';
+import { deStatements } from './statements/de';
+import { deStepUp } from './step-up/de';
+import { deAdminAudit } from './admin-audit/de';
+import { deUserAudit } from './user-audit/de';
+import { deSystemLog } from './system-log/de';
+import { deEmailDeliveries } from './email-deliveries/de';
+import { deLogPlatform } from './log-platform/de';
+import { deStorageTopology } from './storage-topology/de';
+import { deTeam } from './team/de';
+import { deAuthz } from './authz/de';
+import { deIpAllowlist } from './ip-allowlist/de';
+import { deAccountPages } from './account-pages/de';
+import { deMachineAccess } from './machine-access/de';
+import { deTenants } from './tenants/de';
+import { deTenantDiscovery } from './tenant-discovery/de';
+import { deAuthMethods } from './auth-methods/de';
+import { deSessionProfiles } from './session-profiles/de';
+import { deProfileLayer } from './profile-layer/de';
+import { dePlatformProfiles } from './platform-profiles/de';
+import { deLaunchers } from './launchers/de';
+import { deUsers } from './users/de';
+import { deSamlLocal } from './saml-local/de';
 
 export const de = {
+	'highlight.title': 'Änderungen hervorheben',
+	'highlight.description':
+		'Bearbeitete Felder farbig markieren. Hinweise auf ungespeicherte Änderungen bleiben sichtbar.',
+	'highlight.color': 'Farbe der Hervorhebung',
+	'highlight.default': 'Standard (Designfarbe)',
+	'highlight.blue': 'Blau',
+	'highlight.cyan': 'Türkis',
+	'highlight.green': 'Grün',
+	'highlight.purple': 'Violett',
+	'highlight.pink': 'Rosa',
+	'highlight.orange': 'Orange',
+	'highlight.custom': 'Benutzerdefiniert',
+	'highlight.customColor': 'Eigene Farbe',
 	...deSettings,
 	...deCompliance,
 	...deMappingConsole,
+	...deIdentifierStep,
 	...deServiceFlows,
+	...deConnectionSettings,
 	...deAccountFlows,
 	...deSchemaSetting,
 	...deTenantGeneral,
+	...deOnboarding,
+	...deSecurityKeys,
+	...deKeyringPresentation,
+	...deNotices,
+	...deCustomization,
+	...deScreens,
+	...deStatements,
+	...deStepUp,
+	...deAdminAudit,
+	...deUserAudit,
+	...deSystemLog,
+	...deEmailDeliveries,
+	...deLogPlatform,
+	...deStorageTopology,
+	...deTeam,
+	...deAuthz,
+	...deIpAllowlist,
+	...deAccountPages,
+	...deMachineAccess,
+	...deTenants,
+	...deTenantDiscovery,
+	...deAuthMethods,
+	...deSessionProfiles,
+	...deProfileLayer,
+	...dePlatformProfiles,
+	...deLaunchers,
+	...deUsers,
+	...deSamlLocal,
 	'app.adminLabel': 'Verwaltungskonsole',
 	'app.env.dev': 'Entwicklung',
 	'app.env.prod': 'Produktion',
@@ -23,7 +96,8 @@ export const de = {
 	'nav.cluster.configure': 'Konfigurieren',
 	'nav.cluster.operate': 'Betrieb',
 	'nav.cluster.platform': 'Plattform',
-	'nav.overview': 'Übersicht',
+	'nav.overview': 'Start',
+	'nav.wip': 'In Arbeit',
 	'nav.users': 'Benutzer',
 	'nav.access': 'Zugriffssteuerung',
 	'nav.applications': 'Serviceabläufe',
@@ -36,30 +110,27 @@ export const de = {
 	'nav.platform': 'Plattform',
 	'nav.users.all': 'Alle Benutzer',
 	'nav.users.agents': 'Agenten',
-	'nav.users.orgs': 'Organisationen',
-	'nav.users.serviceGroups': 'Servicegruppen',
+	'nav.users.groups': 'Gruppen',
 	'nav.users.lifecycle': 'Kontoaufbewahrung',
 	'nav.users.sessions': 'Sitzungen',
 	'nav.users.invitations': 'Einladungen',
 	'nav.users.support': 'Supportaktionen',
-	'nav.access.roles': 'Rollen',
-	'nav.access.attributes': 'Attribute',
+	'nav.access.roles': 'Rollen (RBAC)',
 	'nav.access.relationships': 'Beziehungen (ReBAC)',
-	'nav.access.policies': 'Richtlinien',
-	'nav.access.simulator': 'Zugriffssimulator',
+	'nav.access.policies': 'Richtlinien (ABAC)',
+	'nav.access.accessCheck': 'Zugriffsprüfung',
 	'nav.apps.all': 'Serviceabläufe',
-	'nav.apps.defaults': 'App-Standards',
+	'nav.auth.tokens': 'Token und Protokolle',
 	'nav.apps.apis': 'APIs / Ressourcen',
 	'nav.apps.keys': 'Initiale Zugriffstoken',
 	'nav.apps.webhooks': 'Webhooks',
-	'nav.auth.methods': 'Anmeldeverfahren',
+	'nav.auth.methods': 'Anmeldeverfahren-Profile',
 	'nav.auth.social': 'Soziale Verbindungen',
 	'nav.auth.enterprise': 'SAML',
 	'nav.auth.directory': 'Verzeichnisauthentifizierung',
 	'nav.auth.protection': 'Angriffsschutz',
 	'nav.custom.branding': 'Designs',
 	'nav.custom.screens': 'Bildschirme',
-	'nav.custom.consent': 'Einwilligungsrichtlinien',
 	'nav.custom.emails': 'E-Mail-Einstellungen',
 	'nav.data.schema': 'Attributschema',
 	'nav.data.mapping': 'Zuordnungsübersicht',
@@ -68,8 +139,7 @@ export const de = {
 	'nav.mon.audit': 'Auditprotokolle',
 	'nav.mon.adminActivity': 'Administratoraktivität',
 	'nav.mon.system': 'Systemprotokolle',
-	'nav.mon.deliveries': 'Zustellungen',
-	'nav.mon.settings': 'Protokollierungsrichtlinien',
+	'nav.mon.deliveries': 'E-Mail-Zustellungen',
 	'nav.int.agents': 'KI-Agenten',
 	'nav.int.plugins': 'Plug-ins',
 	'nav.int.notifications': 'Benachrichtigungen',
@@ -77,32 +147,43 @@ export const de = {
 	'nav.set.domains': 'Eigene Domains',
 	'nav.set.compliance': 'Compliance',
 	'nav.set.team': 'Administratoren',
-	'nav.set.teamRoles': 'Rollenzuweisung',
+	'nav.set.teamGroups': 'Administratorgruppen',
+	'nav.set.teamRoles': 'Administratorrollen',
+	'nav.set.teamIpAllowlist': 'IP-Beschränkung für Administratoren',
+	'nav.set.authorization': 'Autorisierung',
 	'nav.plat.tenants': 'Mandanten',
 	'nav.plat.releases': 'Steuerungsebene',
 	'nav.plat.scale': 'Skalierung',
 	'nav.plat.backup': 'Sicherung / Notfall',
 	'nav.plat.jobs': 'Aufträge',
 	'nav.plat.approvals': 'Genehmigungen',
-	'nav.users.resolution': 'Klärungszentrum',
+	'nav.access.protectedResources': 'Geschützte Ressourcen (APIs)',
+	'nav.access.group.protected': 'Schutzobjekte',
+	'nav.access.group.grants': 'Rechtevergabe',
+	'nav.access.group.attributes': 'Attribute und Zuordnungen',
+	'nav.group.people': 'Benutzer und Gruppen',
+	'nav.group.lifecycle': 'Lebenszyklus',
+	'nav.group.handling': 'Status und Support',
+	'nav.group.signin': 'Anmeldemethoden',
+	'nav.group.sessionToken': 'Sitzungen und Token',
+	'nav.group.look': 'Darstellung',
+	'nav.group.docs': 'Einstiegspunkte und Dokumente',
+	'nav.group.basics': 'Grundlagen',
+	'nav.group.admins': 'Administratoren',
 	'nav.access.roleRules': 'Zuweisungsregeln',
 	'nav.apps.machine': 'Maschinenzugriff',
 	'nav.auth.tokenRefresh': 'Externe Tokenerneuerung',
 	'nav.auth.discovery': 'Mandantenerkennung',
-	'nav.auth.ipAllowlist': 'IP-Zulassungsliste',
-	'nav.auth.stayingSignedIn': 'Angemeldet bleiben',
+	'nav.auth.sessionProfiles': 'Sitzungsprofile',
+	'nav.auth.logout': 'Abmeldung',
 	'nav.custom.loginUi': 'Anmeldeoberfläche',
 	'nav.custom.accountPage': 'Kontoseite',
 	'nav.custom.launchers': 'Einstiegspunkte',
 	'nav.custom.statements': 'Einwilligungstexte',
 	'nav.data.profiles': 'Quelle / Ziel',
-	'nav.data.mappingSets': 'Zuordnungssätze',
-	'nav.data.identifiers': 'Dauerhafte Kennungen',
-	'nav.data.federationTrust': 'Föderationsvertrauen',
+	'nav.data.mappingSets': 'Zuordnungen',
 	'nav.data.readiness': 'Schemabereitschaft',
-	'nav.mon.adminLogging': 'Administratorprotokollierung',
-	'nav.mon.diagnostics': 'Diagnoseprotokolle',
-	'nav.mon.destinations': 'Protokollziele',
+	'nav.mon.logPlatform': 'Protokollplattform',
 	'nav.int.agentGrants': 'Agentenberechtigungen',
 	'nav.int.agentPlans': 'Konfigurationspläne',
 	'nav.int.agentPolicies': 'Agentenrichtlinien',
@@ -110,23 +191,6 @@ export const de = {
 	'nav.set.signingKeys': 'Signaturschlüssel',
 	'nav.set.runtime': 'Laufzeit / Zwischenspeicher',
 	'nav.plat.storage': 'Speichertopologie',
-	'retire.org.title': 'Geht in Servicegruppen auf',
-	'retire.org.desc':
-		'Servicegruppen übernehmen diesen Bereich. Aus der Navigation entfernen wir ihn, sobald die vier Punkte unten geklärt sind.',
-	'retire.org.1.t': 'Rollen-Geltungsbereich',
-	'retire.org.1.d':
-		'ScopeType enthält org, „nur innerhalb dieser Organisation Administrator“ ist also im Typ abbildbar. Ein Geltungsbereich für Gruppen fehlt.',
-	'retire.org.2.t': 'Primäre Zugehörigkeit',
-	'retire.org.2.d':
-		'Die Mitgliedschaft trägt is_primary. Eine Bedingung liefert alle passenden Gruppen, also muss etwas die primäre bestimmen.',
-	'retire.org.3.t': 'Standard-Claims im Access Token',
-	'retire.org.3.d':
-		'org_id und org_type stehen in DEFAULT_ACCESS_TOKEN_CLAIMS. Gegenstellen lesen sie womöglich bereits, daher braucht es einen Migrationsweg.',
-	'retire.org.4.t': 'Attribute an der Organisation',
-	'retire.org.4.d':
-		'org_type (distributor / enterprise / department) und der Tarif hängen an der Organisation. Gruppen brauchen Attribute, oder das wandert woanders hin.',
-	'retire.org.foot':
-		'Domain-Zuordnung, Hierarchie und Rollenvergabe decken Servicegruppen bereits ab: Bedingungen (normalize: domain), Verschachtelung (op: member) und scimRoleId.',
 	'theme.system': 'Darstellung: dem System folgen',
 	'theme.light': 'Darstellung: hell',
 	'theme.dark': 'Darstellung: dunkel',
@@ -135,17 +199,17 @@ export const de = {
 	'app.language': 'Sprache',
 	'plat.inherit.title': 'Einstellungen hier gelten als Vorgabe für alle Mandanten',
 	'plat.inherit.body':
-		'Eine Änderung erreicht jeden Mandanten, der diese Einstellung nicht überschrieben hat. Jeder Mandant kann sie im eigenen Wirkungsbereich überschreiben (das Überschreiben lässt sich auch sperren).',
+		'Änderungen gelten für jeden Mandanten, der diese Einstellung nicht überschrieben hat. Jeder Mandant kann sie im eigenen Wirkungsbereich überschreiben (das Überschreiben kann auch untersagt werden).',
 	'plat.inherit.pill': 'Vorgabe für alle Mandanten',
 	'plat.inherit.tag': '',
 	'plat.lookup.title': 'Über alle Mandanten hinweg suchen',
 	'plat.lookup.body':
-		'Hier wird nachgeschlagen, nicht konfiguriert. Eine Kennung wie eine E-Mail-Adresse führt zu Mandant und Konto, und von dort geht es in diesen Mandanten weiter. Grundlage ist das Kontoverzeichnis mit blind indizierten Kennungen.',
+		'Dieser Bereich dient der Suche, nicht der Konfiguration. Suchen Sie über das Kontoverzeichnis anhand einer Kennung wie einer E-Mail-Adresse nach Mandant und Konto und öffnen Sie diesen Mandanten.',
 	'plat.lookup.pill': 'Mandantenübergreifende Suche',
 	'plat.lookup.tag': 'Suche',
 	'plat.tenant.title': 'Hier nicht einstellbar',
 	'plat.tenant.body':
-		'Der Wert unterscheidet sich je Mandant, deshalb gibt es keine plattformweite Vorgabe. Wechseln Sie in den Wirkungsbereich eines Mandanten.',
+		'Diese Einstellung unterscheidet sich je Mandant, daher gibt es keine plattformweite Vorgabe. Wechseln Sie in den Wirkungsbereich eines Mandanten, um sie zu konfigurieren.',
 	'plat.tenant.pill': 'Nur im Mandanten',
 	'plat.tenant.tag': 'Mandant',
 	'plat.template.title': 'Geteilt wird nur die Verbindungsdefinition',
@@ -155,27 +219,28 @@ export const de = {
 	'plat.template.tag': 'Geteilt',
 	'scope.switch.title': 'Wirkungsbereich',
 	'notify.label': 'Benachrichtigungen',
+	'notify.empty': 'Keine Benachrichtigungen',
 	'notify.open': 'Benachrichtigungen',
 	'notify.close': 'Schließen',
 	'notify.severity.critical': 'Kritisch',
 	'notify.severity.high': 'Hoch',
 	'notify.severity.caution': 'Achtung',
-	'notify.severity.info': 'Info',
-	'notify.short.critical': 'Critical',
-	'notify.short.high': 'High',
-	'notify.short.caution': 'Caution',
+	'notify.severity.info': 'Infos',
+	'notify.short.critical': 'Kritisch',
+	'notify.short.high': 'Wichtig',
+	'notify.short.caution': 'Warnung',
 	'notify.short.info': 'Info.',
 	'notify.dismiss': 'Entfernen',
 	'notify.hint.critical': 'Eine Störung liegt vor',
-	'notify.hint.high': 'Eine Störung droht, wenn nichts geschieht',
-	'notify.hint.caution': 'Keine Störung, aber ein Problem',
+	'notify.hint.high': 'Führt wahrscheinlich zu einer Störung, wenn nichts unternommen wird',
+	'notify.hint.caution': 'Erfordert Aufmerksamkeit, auch wenn keine Störung vorliegt',
 	'notify.hint.info': 'Alles andere',
 	'scope.platform.name': 'Alle Mandanten (Plattform)',
 	'scope.meta.tenant': 'Mandant',
 	'scope.meta.platform': 'Alle Mandanten',
-	'scope.hint.tenant': 'Änderungen bleiben innerhalb dieses Mandanten.',
 	'scope.hint.platform':
 		'Änderungen betreffen die Administratoren und die Infrastruktur aller Mandanten.',
+	'scope.tenantList': 'Mandantenliste',
 	'scope.badge.platform': 'Plattform',
 	'nav.platArea.overview': 'Übersicht',
 	'nav.platArea.tenants': 'Mandanten',
@@ -183,11 +248,11 @@ export const de = {
 	'nav.platArea.infra': 'Infrastruktur',
 	'nav.platArea.approvals': 'Genehmigungen',
 	'nav.pt.list': 'Alle Mandanten',
-	'nav.pt.provisioning': 'Anlegen / Klonen',
 	'nav.pt.domains': 'Eigene Domains',
 	'nav.pt.invitations': 'Mandanteneinladungen',
 	'nav.pa.users': 'Administratorbenutzer',
 	'nav.pa.roles': 'Administratorrollen',
+	'nav.pa.signIn': 'Anmeldung der Administratoren',
 	'nav.pa.attributes': 'Administratorattribute',
 	'nav.pa.relationships': 'Administratorbeziehungen',
 	'nav.pa.policies': 'Administratorrichtlinien',
@@ -213,6 +278,7 @@ export const de = {
 	'wizard.stepCurrent': 'Aktueller Schritt',
 
 	/* --- console --- */
+	'env.banner.label': 'Hinweis zur Umgebung',
 	'app.skip': 'Zum Inhalt springen',
 	'app.brand': 'Authrim',
 	'theme.mode': 'Darstellung',
@@ -222,16 +288,14 @@ export const de = {
 	'theme.look': 'Design',
 	'theme.look.standard': 'Standard',
 	'theme.look.swissGrid': 'Swiss Grid',
-	'theme.look.frosted': 'Frosted',
+	'theme.look.frosted': 'Mattiert',
 	'theme.settings': 'Anzeigeeinstellungen',
 	'account.menu': 'Konto',
 	'account.signedInAs': 'Angemeldet als',
 	'account.signOut': 'Abmelden',
 	'placeholder.title': 'Diese Seite ist noch nicht in der neuen Konsole',
 	'placeholder.body':
-		'Funktionen werden einzeln neu aufgebaut, sobald ihr Informationsdesign steht. Dieser Eintrag übernimmt diese Seiten der aktuellen Admin-UI.',
-	'placeholder.legacy': 'Übernommene aktuelle Seiten',
-	'placeholder.new': 'Neue Funktion (keine aktuelle Seite)',
+		'Funktionen werden einzeln neu aufgebaut, sobald ihr Informationsdesign steht.',
 	'error.notFound.title': 'Seite nicht gefunden',
 	'error.notFound.body': 'Die URL hat sich eventuell geändert oder die Seite existiert noch nicht.',
 	'error.generic.title': 'Etwas ist schiefgelaufen',
@@ -243,13 +307,20 @@ export const de = {
 	'common.saving': 'Wird gespeichert…',
 	'common.saveFailed':
 		'Die Änderungen konnten nicht gespeichert werden. Bitte versuchen Sie es erneut.',
+	'common.rateLimited': 'Zu viele Anfragen. Warten Sie einen Moment und versuchen Sie es erneut.',
+	'common.rateLimitedRetryIn':
+		'Zu viele Anfragen. Warten Sie etwa {seconds} Sekunden und versuchen Sie es erneut.',
+	'common.serviceUnavailable':
+		'Der Server ist vorübergehend nicht erreichbar. Warten Sie einen Moment und versuchen Sie es erneut.',
+	'common.releasePaused':
+		'Diese Umgebung wird gerade aktualisiert. Bis die Aktualisierung abgeschlossen ist, können keine Änderungen gespeichert werden. Warten Sie einen Moment und versuchen Sie es erneut.',
 	'common.moreInfo': 'Weitere Informationen',
 	'common.fixErrors':
 		'Einige Werte können nicht gespeichert werden. Korrigieren Sie die Felder mit Fehlern.',
 	'common.changed': 'Geändert',
 	'common.required': 'Pflicht',
 	'unsaved.leaveBody':
-		'Wenn Sie diese Seite verlassen, gehen die nicht gespeicherten Änderungen verloren.',
+		'Wenn Sie diese Seite verlassen, gehen Ihre ungespeicherten Änderungen verloren.',
 	'unsaved.leave': 'Verwerfen und verlassen',
 	'unsaved.stay': 'Auf dieser Seite bleiben',
 	'builder.parts': 'Bausteine',
@@ -303,10 +374,21 @@ export const de = {
 	'login.error.security':
 		'Stellen Sie sicher, dass die Seite über eine sichere (HTTPS-)Verbindung geöffnet ist.',
 	'login.error.generic': 'Ein unerwarteter Fehler ist aufgetreten.',
+	'login.wallet.divider': 'oder',
+	'login.wallet.sameDevice': 'Wallet auf diesem Gerät öffnen',
+	'login.wallet.completing': 'Anmeldung wird abgeschlossen…',
+	'login.wallet.back': 'Zurück zur Anmeldung',
+	'login.error.walletFailed':
+		'Die Anmeldung per Wallet war nicht erfolgreich. Bitte versuchen Sie es erneut.',
+	'login.error.walletExpired': 'Die Anmeldung per Wallet ist abgelaufen. Bitte starten Sie neu.',
+	'login.error.walletNotAllowed': 'Dieser Administrator darf sich nicht per Wallet anmelden.',
+	'login.error.walletUnavailable':
+		'Die Anmeldung per Wallet ist für diesen Tenant nicht verfügbar.',
 	'join.title': 'Als Administrator beitreten',
 	'join.subtitle': 'Geben Sie die E-Mail-Adresse und den Einladungscode aus Ihrer Einladung ein.',
 	'join.email': 'E-Mail-Adresse',
 	'join.code': 'Einladungscode',
+	'join.fromLink': 'Aus Ihrem Einladungslink übernommen.',
 	'join.check': 'Einladung prüfen',
 	'join.checking': 'Wird geprüft…',
 	'join.invitedAs': '{email} ist als „{role}“ eingeladen.',
@@ -346,6 +428,7 @@ export const de = {
 		'Der Passkey konnte nicht geprüft werden. Bitte versuchen Sie es erneut.',
 	'setup.error.generic': 'Die Registrierung konnte nicht abgeschlossen werden.',
 	'nav.primaryLabel': 'Hauptmenü',
+	'nav.menuOf': 'Seiten in {name}',
 
 	/* --- parts --- */
 	'json.valid': 'Gültiges JSON',
@@ -431,7 +514,7 @@ export const de = {
 	'me.zoneDesc': 'In welcher Zeitzone Zeitangaben erscheinen.',
 	'me.secondaryDesc': 'Zeigt die andere Zone neben jeder Zeitangabe.',
 	'me.storedLocally': 'Diese Einstellungen werden für Sie in diesem Browser gespeichert.',
-	'me.passkeys': 'Passkeys',
+	'me.passkeys': 'Passschlüssel',
 	'me.passkeysDesc':
 		'Passkeys für die Anmeldung an dieser Admin-Konsole. Registrieren Sie mindestens zwei, falls ein Gerät verloren geht.',
 	'me.passkey.add': 'Passkey hinzufügen',
@@ -461,7 +544,7 @@ export const de = {
 	'me.passkey.error': 'Der Passkey konnte nicht geändert werden.',
 	'me.passkey.loadFailed': 'Passkeys konnten nicht geladen werden.',
 	'me.session': 'Anmeldung',
-	'me.signOutDesc': 'Beendet Ihre Anmeldung in diesem Browser.',
+	'me.signOutDesc': 'Beendet Ihre Sitzung in diesem Browser.',
 	'theme.look.standardDesc': 'Warme, ruhige Farben',
 	'theme.look.swissGridDesc': 'Flach, eckig, kontrastreich',
 	'theme.look.frostedDesc': 'Durchscheinend wie Milchglas',
@@ -469,6 +552,14 @@ export const de = {
 	'filter.clearSearch': 'Suche löschen',
 	'filter.clearAll': 'Filter zurücksetzen',
 	'filter.results': '{n} Ergebnisse',
+	'filter.search': 'Suchen',
+	'filter.unapplied': 'Filter geändert – „Suchen“ drücken, um sie anzuwenden',
+	'tag.remove': '{name} entfernen',
+	'tag.clear': 'Alle entfernen: {label}',
+	'tag.toggle': 'Auswahl anzeigen: {label}',
+	'tag.selected': 'Gewählt: {label}',
+	'tag.none': 'Keine Treffer',
+	'tag.max': 'Höchstens {n} wählbar',
 	'number.invalid': 'Geben Sie eine Zahl ein.',
 	'number.whole': 'Geben Sie eine ganze Zahl ein.',
 	'number.range': 'Geben Sie einen Wert von {min} bis {max} ein.',
@@ -499,7 +590,7 @@ export const de = {
 	'secret.show': '{name} anzeigen',
 	'secret.hide': '{name} verbergen',
 	'secret.once':
-		'Dieser Wert wird nur jetzt angezeigt. Kopieren Sie ihn und bewahren Sie ihn sicher auf, bevor Sie schließen.',
+		'Dieser Wert wird nur einmal angezeigt. Kopieren Sie ihn und bewahren Sie ihn an einem sicheren Ort auf, bevor Sie schließen.',
 	'secret.stored': 'Festgelegt (der gespeicherte Wert kann nicht angezeigt werden)',
 	'secret.notSet': 'Nicht festgelegt',
 	'secret.replace': 'Ersetzen',
@@ -550,7 +641,9 @@ export const de = {
 	'cond.problem.noValue': 'Geben Sie einen Wert ein.',
 	'cond.problem.notNumber': 'Geben Sie eine Zahl ein.',
 	'cond.problem.badPattern': 'Kein gültiger regulärer Ausdruck.',
+	'cond.problem.invalidValue': 'Dieser Wert ist hier nicht möglich.',
 	'color.pick': '{name} auswählen',
+	'color.opacity': 'Deckkraft von {name}',
 	'color.invalid': 'Geben Sie eine Farbe als #RRGGBB ein.',
 	'color.contrast': 'Kontrast zu {against}: {ratio}:1',
 	'color.pass': 'Erfüllt die Lesbarkeitsstufe AA',
@@ -660,8 +753,6 @@ export const de = {
 	'map.c.identifier': 'Kennungen',
 	'map.c.json': 'JSON',
 	'map.t.normalize': 'Leerzeichen oder Zeichen vereinheitlichen',
-	'map.t.oidc_pairwise_sub': 'OIDC-Pairwise-ID',
-	'map.t.saml_edu_person_targeted_id': 'SAML eduPersonTargetedID',
 	'map.t.json_build': 'JSON erstellen',
 	'map.t.json_extract_text': 'Text aus JSON',
 	'map.t.json_extract_boolean': 'true/false aus JSON',
@@ -679,8 +770,6 @@ export const de = {
 	'map.d.first': 'Verwendet nur den ersten von mehreren Werten.',
 	'map.d.concat': 'Verbindet die Werte mehrerer Attribute zu einem Text.',
 	'map.d.fallback': 'Verwendet von oben das erste Attribut mit einem Wert.',
-	'map.d.oidc_pairwise_sub': 'Verwendet die Pairwise-Kennung (sub) für diese App.',
-	'map.d.saml_edu_person_targeted_id': 'Erstellt die eduPersonTargetedID für diesen SP.',
 	'map.d.json_build':
 		'Fasst Attributwerte zu einem JSON-Objekt zusammen oder liest einen Wert, der JSON-Text ist.',
 	'map.d.json_extract_text': 'Liest einen Wert aus JSON als Text.',
@@ -692,8 +781,6 @@ export const de = {
 	'map.p.omitEmpty': 'Leere Werte weglassen',
 	'map.p.unique': 'Doppelte weglassen',
 	'map.p.nullValues': 'Werte, die als kein Wert gelten',
-	'map.p.persistentIdentifierProfileId': 'Kennungsprofil',
-	'map.p.profileHint': 'Leer: Standard des Mandanten.',
 	'map.p.keyMap': 'Schlüsselnamen',
 	'map.p.keyMapHint': 'Als JSON, z. B. {"mail": "email"}',
 	'map.p.nullHandling': 'Attribute ohne Wert',
@@ -703,6 +790,8 @@ export const de = {
 	'map.p.pathHint': 'z. B. address.city, groups[0]',
 	'map.s.whitespace': 'Leerzeichen vereinheitlichen',
 	'map.s.unicode': 'Zeichen vereinheitlichen',
+	'map.required.col': 'Pflicht',
+	'map.required.label': '{name} als Pflicht markieren',
 	'map.x.requiredUnset': 'Pflichtfeld, aber noch nichts zugeordnet.',
 	'map.c.generate': 'Wert erzeugen',
 	'map.t.constant_text': 'Fester Text',
@@ -712,8 +801,8 @@ export const de = {
 	'map.d.constant_boolean': 'Immer true oder immer false, unabhängig von der Quelle.',
 	'map.d.constant_number': 'Immer dieselbe Zahl, unabhängig von der Quelle.',
 	'map.p.value': 'Wert',
-	'map.p.true': 'true',
-	'map.p.false': 'false',
+	'map.p.true': 'wahr',
+	'map.p.false': 'falsch',
 	'map.x.notNumber': 'Schritt {n}: Geben Sie eine Zahl ein.',
 	'map.rowNameMade': '{target}: {how}',
 	'map.s.fixed': 'Immer {value}',
@@ -728,7 +817,7 @@ export const de = {
 	'map.pickStep': 'Schritt wählen',
 	'map.t.normalize_empty': 'Leere Werte vereinheitlichen',
 	'map.d.normalize_empty':
-		'Macht aus keinem Wert, leerem Text und Text nur aus Leerzeichen (voll- oder halbbreit) eines: kein Wert, leerer Text oder ein fester Text.',
+		'Wandelt fehlende, leere oder nur aus Leerzeichen (voll- oder halbbreit) bestehende Werte in keinen Wert, leeren Text oder einen festen Wert um.',
 	'map.p.spaces': 'Text nur aus Leerzeichen als leer werten (voll- und halbbreit)',
 	'map.p.emptyAs': 'Leere Werte werden',
 	'map.p.empty': 'Leerer Text',
@@ -743,7 +832,7 @@ export const de = {
 	'map.p.invert': 'true, wenn kein Wert vorhanden ist',
 	'map.p.valueType': 'Werttyp',
 	'map.p.as_text': 'Text',
-	'map.p.as_boolean': 'true / false',
+	'map.p.as_boolean': 'wahr / falsch',
 	'map.p.as_number': 'Zahl',
 	'map.p.thenBool': 'Wert, wenn sie zutrifft',
 	'map.p.elseBool': 'Wert, wenn sie nicht zutrifft',
@@ -773,7 +862,7 @@ export const de = {
 	'picker.groups': 'Gruppen',
 	'map.c.convert': 'Werte umwandeln',
 	'map.t.replace_text': 'Text ersetzen',
-	'map.d.replace_text': 'Ersetzt den angegebenen Text durch anderen.',
+	'map.d.replace_text': 'Ersetzt übereinstimmenden Text durch einen anderen Wert.',
 	'map.t.to_halfwidth': 'Vollbreite zu Halbbreite',
 	'map.d.to_halfwidth':
 		'Macht vollbreite Buchstaben, Ziffern, Zeichen und Leerzeichen halbbreit; Katakana auf Wunsch.',
@@ -792,7 +881,7 @@ export const de = {
 		'Behält (oder entfernt) passende Werte, z. B. Gruppen, die mit „app-“ beginnen.',
 	'map.t.hash': 'Hash (HMAC-SHA-256)',
 	'map.d.hash':
-		'Hash mit dem geheimen Schlüssel des Mandanten: eine pseudonyme ID, die sich nicht zurückführen lässt.',
+		'Hasht den Wert mit dem geheimen Schlüssel des Mandanten, um eine nicht umkehrbare pseudonyme ID zu erzeugen.',
 	'map.t.default_if_empty': 'Standardwert, wenn leer',
 	'map.d.default_if_empty': 'Setzt einen festen Wert nur, wenn keiner vorhanden ist.',
 	'map.p.find': 'Suchen',
@@ -852,11 +941,93 @@ export const de = {
 	'map.sample.in': 'Ein',
 	'map.sample.out': 'Aus',
 	'map.sample.none': 'Kein Wert',
+	'map.sample.failed': 'Transformation fehlgeschlagen',
+	'map.sample.suppressed': 'Ausgabe unterdrückt',
+	'map.sample.absent': 'Fehlender Wert',
+	'map.sample.null': 'Nullwert',
 	'map.sample.empty': '(leerer Text)',
+	'map.sample.illustrative': 'Beispiel',
+	'map.sample.illustrativeHint':
+		'Ein erfundener Wert, der nur die Form zeigt. Der echte Wert entsteht erst bei der Ausführung.',
+	'map.targetSample': 'Beispiel: {values}',
 	'map.sample.atSignIn': 'Wird zur Laufzeit bestimmt',
 	'map.fix.first': 'Ersten Wert verwenden',
 	'map.fix.join': 'Mit Kommas verbinden',
 	'map.fix.bool': 'In true/false umwandeln',
 	'map.unusedList': '{source} nicht verwendet: {list}',
-	'map.nothing': 'Keine passenden Attribute'
+	'map.nothing': 'Keine passenden Attribute',
+	'me.keyring': 'Administrator-Berechtigungen',
+	'me.keyring.issue': 'Administrator-Berechtigung ausstellen',
+	'me.keyringDesc':
+		'Ihre Administrator-Berechtigungen. Sie können damit unter anderem die Anmeldung durchführen.',
+	'keyring.page.title': 'Administrator-Berechtigung ausstellen',
+	'keyring.page.desc':
+		'Stellen Sie Ihre Administrator-Berechtigung für Authrim Keyring aus. Der QR-Code ist nur kurz gültig und kann nur einmal verwendet werden.',
+	'keyring.back': 'Zurück zum Konto',
+	'keyring.start.title': 'Berechtigung ausstellen',
+	'keyring.start.body':
+		'Mit der Schaltfläche zeigen Sie einen QR-Code an, den Sie mit Authrim Keyring auf Ihrem iPhone scannen. Der Bestätigungscode erscheint, nachdem Keyring den QR-Code gescannt hat.',
+	'keyring.start.button': 'Zu Keyring hinzufügen',
+	'keyring.creating': 'QR-Code wird erstellt…',
+	'keyring.step1.title': 'Schritt 1: QR-Code scannen',
+	'keyring.step1.body':
+		'Öffnen Sie Authrim Keyring auf Ihrem iPhone und scannen Sie diesen QR-Code. Zeigen Sie diesen Bildschirm niemandem und lassen Sie ihn nicht fotografieren.',
+	'keyring.qr.alt': 'QR-Code zum Hinzufügen Ihrer Administrator-Berechtigung zu Authrim Keyring',
+	'keyring.expiresIn': 'Läuft ab in {time}',
+	'keyring.step2.title': 'Schritt 2: Code in Keyring eingeben',
+	'keyring.step2.body':
+		'Keyring hat den QR-Code gescannt. Geben Sie diesen 6-stelligen Code in Keyring ein.',
+	'keyring.code.label': 'Transaktionscode (6 Ziffern)',
+	'keyring.issued.title': 'Berechtigung ausgestellt',
+	'keyring.issued.body':
+		'Prüfen Sie den Schlüssel der Berechtigung, die zu Keyring hinzugefügt wurde.',
+	'keyring.confirm.label': 'Schlüssel-Bestätigungscode',
+	'keyring.confirm.check':
+		'Prüfen Sie, ob der in Keyring angezeigte Schlüssel-Bestätigungscode mit dem hier angezeigten Code übereinstimmt.',
+	'keyring.confirm.mismatch':
+		'Weichen die Codes ab oder hat Keyring keine Berechtigung erhalten, hat möglicherweise jemand anderes den QR-Code verwendet. Widerrufen Sie die Berechtigung unten und erstellen Sie einen neuen Code.',
+	'keyring.ended.failed': 'Ausstellung fehlgeschlagen',
+	'keyring.ended.failedBody':
+		'Die Berechtigung konnte nicht ausgestellt werden. Erstellen Sie einen neuen Code und versuchen Sie es erneut.',
+	'keyring.ended.expired': 'Der Code ist abgelaufen',
+	'keyring.ended.expiredBody': 'Der QR-Code ist abgelaufen. Erstellen Sie einen neuen Code.',
+	'keyring.ended.locked': 'Der Code ist gesperrt',
+	'keyring.ended.lockedBody':
+		'Es wurden zu oft falsche Codes eingegeben, daher kann dieser QR-Code nicht mehr verwendet werden. Erstellen Sie einen neuen Code.',
+	'keyring.again': 'Neuen Code erstellen',
+	'keyring.reauth.button': 'Erneut anmelden',
+	'keyring.error.freshAuth':
+		'Dafür ist eine aktuelle Anmeldung nötig. Melden Sie sich erneut an und versuchen Sie es dann noch einmal.',
+	'keyring.error.notEligible':
+		'Mit diesem Konto kann keine Berechtigung zu Authrim Keyring hinzugefügt werden.',
+	'keyring.error.unavailable':
+		'Das Ausstellen von Berechtigungen ist in dieser Umgebung nicht aktiviert.',
+	'keyring.error.generic':
+		'Die Aktion konnte nicht abgeschlossen werden. Versuchen Sie es gleich noch einmal.',
+	'keyring.error.polling':
+		'Der Status konnte nicht geprüft werden. Erstellen Sie einen neuen Code und versuchen Sie es erneut.',
+	'keyring.credentials.title': 'Ihre Berechtigungen',
+	'keyring.credentials.desc':
+		'Für Authrim Keyring an Sie ausgestellte Berechtigungen. Widerrufen Sie eine Berechtigung, die Sie nicht mehr nutzen oder nicht kennen.',
+	'keyring.credentials.empty': 'Es wurde noch keine Berechtigung ausgestellt.',
+	'keyring.credentials.loadFailed': 'Die Berechtigungen konnten nicht geladen werden.',
+	'keyring.credentials.noCode': 'Kein Schlüsselcode',
+	'keyring.credentials.status.active': 'Aktiv',
+	'keyring.credentials.status.suspended': 'Ausgesetzt',
+	'keyring.credentials.status.revoked': 'Widerrufen',
+	'keyring.credentials.issued': 'Ausgestellt',
+	'keyring.credentials.expires': 'Läuft ab',
+	'keyring.credentials.noExpiry': 'Nicht festgelegt',
+	'keyring.credentials.revoke': 'Widerrufen',
+	'keyring.credentials.revokeTitle': 'Berechtigung {code} widerrufen?',
+	'keyring.issued.factorNote':
+		'Hat Keyring Ihren Nachweis erneuert, bleibt der Bestätigungscode des Schlüssels gleich und Ihr zweiter Faktor funktioniert weiter. Hat sich der Code geändert, ist dies ein neuer Schlüssel: Fügen Sie Keyring unter „Mein Konto“ als zweiten Faktor hinzu.',
+	'keyring.credentials.secondFactor': 'Zweiter Faktor',
+	'keyring.credentials.revokeRemovesFactor':
+		'Der Schlüssel dieses Nachweises ist als zweiter Faktor registriert. Wenn Sie ihn widerrufen, wird dieser zweite Faktor für alle Nachweise mit demselben Schlüssel entfernt (auch erneuerte). Ein alter Nachweis wird mit seinem Ablauf ungültig, auch wenn Sie ihn nicht widerrufen.',
+	'keyring.credentials.revokeBody':
+		'Die Berechtigung funktioniert sofort nicht mehr und kann nicht wiederhergestellt werden. Um Keyring wieder zu nutzen, fügen Sie eine neue Berechtigung hinzu.',
+	'keyring.credentials.revoked': 'Berechtigung widerrufen.',
+	'keyring.credentials.error.busy':
+		'Die Berechtigung wird gerade durch eine andere Anfrage geändert. Versuchen Sie es gleich noch einmal.'
 } satisfies Messages;

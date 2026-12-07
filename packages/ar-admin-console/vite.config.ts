@@ -1,3 +1,5 @@
+import adapter from '@sveltejs/adapter-cloudflare';
+import { vitePreprocess } from '@sveltejs/vite-plugin-svelte';
 import { sveltekit } from '@sveltejs/kit/vite';
 import { storybookTest } from '@storybook/addon-vitest/vitest-plugin';
 import { playwright } from '@vitest/browser-playwright';
@@ -7,7 +9,28 @@ import { defineConfig } from 'vite';
 const dirname = fileURLToPath(new URL('.', import.meta.url));
 
 export default defineConfig({
-	plugins: [sveltekit()],
+	resolve: {
+		alias: process.env.VITEST
+			? {
+					'cloudflare:workers': fileURLToPath(
+						new URL('./src/test/cloudflare-workers-stub.ts', import.meta.url)
+					)
+				}
+			: {}
+	},
+	plugins: [
+		sveltekit({
+			preprocess: vitePreprocess(),
+			// The console replaces the legacy Admin UI in the same deployment slot. ar-router forwards
+			// `/_authrim_admin/*` to the Admin UI Worker when the UI shares the API origin, so the
+			// asset directory must stay identical.
+			appDir: '_authrim_admin',
+			// Unit and story tests use the existing cloudflare:workers stub, without a local Worker.
+			adapter: process.env.VITEST
+				? undefined
+				: adapter({ routes: { include: ['/*'], exclude: ['<all>'] } })
+		})
+	],
 	logLevel: process.env.CI ? 'warn' : 'info',
 	envPrefix: ['VITE_', 'PUBLIC_'],
 	build: {
@@ -19,6 +42,8 @@ export default defineConfig({
 		projects: [
 			{
 				extends: true,
+				// DOM unit tests mount client-compiled Svelte components in jsdom.
+				resolve: { conditions: ['browser'] },
 				test: {
 					name: 'unit',
 					environment: 'jsdom',
@@ -33,10 +58,16 @@ export default defineConfig({
 				plugins: [storybookTest({ configDir: `${dirname}.storybook` })],
 				test: {
 					name: 'storybook',
+					// A zero-length transition is the last guard: a colour that is still changing would
+					// be measured half-way by the contrast check.
+					setupFiles: ['./.storybook/vitest.setup.ts'],
 					browser: {
 						enabled: true,
 						headless: true,
-						provider: playwright(),
+						// Check each story in its settled state. With reduced motion the console skips
+						// its entry reveal, toast fly-in and theme wash, so the accessibility check
+						// never reads a colour part-way through a fade on a slow machine.
+						provider: playwright({ contextOptions: { reducedMotion: 'reduce' } }),
 						instances: [{ browser: 'chromium' }]
 					}
 				}

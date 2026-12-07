@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { goto } from '$app/navigation';
-	import { page } from '$app/stores';
+	import { page } from '$app/state';
 	import { LL } from '$i18n/i18n-svelte';
 	import {
 		getFlowDestinationLabel,
@@ -8,23 +8,23 @@
 		getLocalizedContractSummary,
 		getLocalizedFlowNodes,
 		getSavedFlowDescription
-	} from '$lib/admin/flow-i18n';
+	} from '#lib/admin/flow-i18n.js';
 	import {
 		adminFlowsAPI,
 		type AdminFlow,
 		type AdminFlowStatus,
 		type FlowAssignment,
 		type FlowVersion
-	} from '$lib/api/admin-flows';
-	import { AdminPageHeader, AdminPageShell, AdminSection } from '$lib/components/admin';
-	import { Modal } from '$lib/components';
+	} from '#lib/api/admin-flows.js';
+	import { AdminPageHeader, AdminPageShell, AdminSection } from '#lib/components/admin/index.js';
+	import { Modal } from '#lib/components/index.js';
 	import {
 		formatLoginUiRuntimeContractPreview,
 		getNewFlowTemplate
-	} from '$lib/admin/new-flow-templates';
+	} from '#lib/admin/new-flow-templates.js';
 	import { onMount } from 'svelte';
 
-	const flowId = $derived($page.params.id ?? '');
+	const flowId = $derived(page.params.id ?? '');
 	const flow = $derived(getNewFlowTemplate(flowId));
 	const flowText = $derived(flow ? getFlowTemplateText($LL, flow) : null);
 	const flowStatusLabel = $derived(
@@ -58,6 +58,7 @@
 	let assignmentEnabled = $state(true);
 	let deleteModalOpen = $state(false);
 	let actionError = $state('');
+	let publishWarnings = $state<string[]>([]);
 	let copiedContractJson = $state<'saved' | 'template' | ''>('');
 	const assignmentTargetIdMissing = $derived(
 		assignmentTargetType !== 'tenant' && assignmentTargetId.trim().length === 0
@@ -135,8 +136,11 @@
 		if (!savedFlow) return;
 		publishing = true;
 		actionError = '';
+		publishWarnings = [];
 		try {
-			await adminFlowsAPI.publish(savedFlow.id);
+			const published = await adminFlowsAPI.publish(savedFlow.id);
+			// Published, with the warnings the publisher should know about.
+			publishWarnings = (published.validation?.warnings ?? []).map((issue) => issue.message);
 			await loadSavedFlow();
 		} catch (error) {
 			actionError = error instanceof Error ? error.message : $LL.admin_flows_publish_failed();
@@ -291,6 +295,15 @@
 
 		{#if actionError}
 			<div class="page-alert" role="alert">{actionError}</div>
+		{/if}
+		{#if publishWarnings.length > 0}
+			<div class="page-alert" role="status">
+				<ul>
+					{#each publishWarnings as warning (warning)}
+						<li>{warning}</li>
+					{/each}
+				</ul>
+			</div>
 		{/if}
 
 		<AdminSection
@@ -481,10 +494,6 @@
 					<strong>{flowText.mappingSet}</strong>
 				</div>
 				<div class="detail-item">
-					<span>{$LL.admin_flows_detail_consent_policy()}</span>
-					<strong>{flowText.consentPolicy}</strong>
-				</div>
-				<div class="detail-item">
 					<span>{$LL.admin_flows_detail_consent_statement()}</span>
 					<strong>{flowText.consentStatement}</strong>
 				</div>
@@ -500,25 +509,11 @@
 			description={$LL.admin_flows_configuration_links_description()}
 		>
 			<div class="link-grid">
-				<a href="/admin/field-mapping/field-mapping-sets" class="link-card">
-					<i class="i-ph-graph" aria-hidden="true"></i>
-					<div>
-						<strong>{$LL.admin_flows_link_field_mapping_set_title()}</strong>
-						<span>{$LL.admin_flows_link_field_mapping_set_description()}</span>
-					</div>
-				</a>
 				<a href="/admin/consent-statements" class="link-card">
 					<i class="i-ph-list-checks" aria-hidden="true"></i>
 					<div>
 						<strong>{$LL.admin_flows_link_consent_statement_title()}</strong>
 						<span>{$LL.admin_flows_link_consent_statement_description()}</span>
-					</div>
-				</a>
-				<a href="/admin/consent-policies" class="link-card">
-					<i class="i-ph-clipboard-text" aria-hidden="true"></i>
-					<div>
-						<strong>{$LL.admin_flows_link_consent_policy_title()}</strong>
-						<span>{$LL.admin_flows_link_consent_policy_description()}</span>
 					</div>
 				</a>
 			</div>
@@ -614,9 +609,10 @@
 	</p>
 
 	{#snippet footer()}
-		<button type="button" class="btn btn-secondary" onclick={closeDeleteModal} disabled={deleting}>
-			{$LL.admin_flows_cancel()}
-		</button>
+		<button type="button" class="btn btn-secondary" onclick={closeDeleteModal} disabled={deleting}
+			>{$LL.admin_flows_cancel()}</button
+		>
+
 		<button type="button" class="btn btn-danger" onclick={deleteFlow} disabled={deleting}>
 			{deleting ? $LL.admin_flows_deleting() : $LL.admin_flows_delete_flow()}
 		</button>

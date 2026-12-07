@@ -25,7 +25,6 @@ import {
   validateAccountRegistrationStates,
   type AccountWebhookField,
   validateEventPattern,
-  createAuditLogFromContext,
   createAuthContextFromHono,
   getTenantIdFromContext,
   encryptValue,
@@ -39,6 +38,7 @@ import {
   emitRuntimeLogRecords,
   type WebhookConfigWithScope,
   type Env,
+  isTenantCapabilityEnabledAtRuntime,
 } from '@authrim/ar-lib-core';
 import {
   getObjectCatalogObjectRecordByPublicArtifactId,
@@ -53,7 +53,10 @@ import {
   auditAdminSensitiveRead,
   requireAdminPermissionOrElevationGrant,
 } from '../../admin-elevation-access';
+import { requireAdminStepUp } from '../../admin-step-up-gate';
+import { sha256Hex } from '../../admin-step-up-digest';
 import { createLoggingTenantKeyResolver } from '../../logging-tenant-key';
+import { recordAdminOperationAudit } from '../../admin-operation-audit';
 
 /**
  * Webhook retry policy configuration (matching types/events/webhook.ts)
@@ -356,7 +359,7 @@ async function loadWebhookDeliveryPayload(
       parsed.requestHeaders &&
       typeof parsed.requestHeaders === 'object' &&
       !Array.isArray(parsed.requestHeaders)
-        ? (parsed.requestHeaders as Record<string, string>)
+        ? parsed.requestHeaders
         : null,
     requestBody: typeof parsed.requestBody === 'string' ? parsed.requestBody : null,
     responseBody: typeof parsed.responseBody === 'string' ? parsed.responseBody : null,
@@ -366,6 +369,36 @@ async function loadWebhookDeliveryPayload(
 /**
  * Create WebhookRegistry from context
  */
+/** Delivery headers as stable text (names lower-cased and sorted), for comparing and digests. */
+function canonicalHeaders(headers: Record<string, string> | null | undefined): string {
+  if (!headers) return '{}';
+  const entries = Object.entries(headers)
+    .map(([name, value]) => [name.toLowerCase(), String(value)] as const)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return JSON.stringify(entries);
+}
+
+/** A 400 for an input the registry would refuse, or null when it passes its checks. */
+function invalidWebhookInput(
+  c: Context<{ Bindings: Env }>,
+  registry: ReturnType<typeof createRegistry>,
+  input: Parameters<ReturnType<typeof createRegistry>['validateInput']>[0],
+  scope: Parameters<ReturnType<typeof createRegistry>['validateInput']>[1]
+): Response | null {
+  try {
+    registry.validateInput(input, scope);
+    return null;
+  } catch (error) {
+    return c.json(
+      {
+        error: 'invalid_request',
+        error_description: error instanceof Error ? error.message : 'Invalid webhook',
+      },
+      400
+    );
+  }
+}
+
 function createRegistry(c: Context<{ Bindings: Env }>) {
   const log = getLogger(c).module('WebhookAPI');
   const adapter = getCoreAdapter(c);
@@ -574,16 +607,42 @@ export async function createWebhook(c: Context<{ Bindings: Env }>) {
       };
     }
 
+    // The registry's own checks (SSRF-safe URL, event patterns) run before the step-up, so a
+    // receipt is never spent on a request the registry would refuse.
+    const invalid = invalidWebhookInput(c, registry, input, body.clientId ? 'client' : 'tenant');
+    if (invalid) return invalid;
+
+    const refused = await requireAdminStepUp(
+      c as unknown as Parameters<typeof requireAdminStepUp>[0],
+      {
+        operation: 'webhook.destination.update',
+        targetTenantId: tenantId,
+        params: {
+          kind: 'webhook.create',
+          client_id: body.clientId ?? null,
+          url_sha256: await sha256Hex(body.url),
+          secret_sha256: body.secret ? await sha256Hex(body.secret) : null,
+          headers_sha256: body.headers ? await sha256Hex(canonicalHeaders(body.headers)) : null,
+        },
+      }
+    );
+    if (refused) return refused;
+
     const webhookId = await registry.register(tenantId, input);
 
     // Audit log
-    await createAuditLogFromContext(c, 'webhook.created', 'webhook', webhookId, {
-      name: body.name,
-      url: body.url,
-      events: body.events,
-      payloadFields: body.payloadFields,
-      registrationStates: body.registrationStates,
-      scope: body.clientId ? 'client' : 'tenant',
+    await recordAdminOperationAudit(c, {
+      action: 'webhook.created',
+      resourceType: 'webhook',
+      resourceId: webhookId,
+      metadata: {
+        name: body.name,
+        url: body.url,
+        events: body.events,
+        payloadFields: body.payloadFields,
+        registrationStates: body.registrationStates,
+        scope: body.clientId ? 'client' : 'tenant',
+      },
     });
 
     // Fetch created webhook for response
@@ -751,11 +810,48 @@ export async function updateWebhook(c: Context<{ Bindings: Env }>) {
       };
     }
 
+    const invalid = invalidWebhookInput(c, registry, input, existing.scope);
+    if (invalid) return invalid;
+
+    // Only a changed destination is gated: the URL, a (new) signing secret, or the delivery
+    // headers (a shared endpoint may route on Authorization or a tenant header).
+    const urlChanged = body.url !== undefined && body.url !== existing.url;
+    const secretChanged = body.secret !== undefined;
+    const headersChanged =
+      body.headers !== undefined &&
+      canonicalHeaders(body.headers) !== canonicalHeaders(existing.headers);
+    // A destination field judged unchanged is not written: written back, it could undo a change
+    // another request made (with its step-up) in between.
+    if (!urlChanged) input.url = undefined;
+    if (!headersChanged) input.headers = undefined;
+    if (urlChanged || secretChanged || headersChanged) {
+      const refused = await requireAdminStepUp(
+        c as unknown as Parameters<typeof requireAdminStepUp>[0],
+        {
+          operation: 'webhook.destination.update',
+          targetTenantId: tenantId,
+          targetIds: [webhookId],
+          params: {
+            kind: 'webhook.update',
+            url_sha256: urlChanged ? await sha256Hex(String(body.url)) : null,
+            secret_sha256: secretChanged ? await sha256Hex(String(body.secret ?? '')) : null,
+            headers_sha256: headersChanged ? await sha256Hex(canonicalHeaders(body.headers)) : null,
+          },
+        }
+      );
+      if (refused) return refused;
+    }
+
     await registry.update(tenantId, webhookId, input);
 
     // Audit log
-    await createAuditLogFromContext(c, 'webhook.updated', 'webhook', webhookId, {
-      updated_fields: Object.keys(body),
+    await recordAdminOperationAudit(c, {
+      action: 'webhook.updated',
+      resourceType: 'webhook',
+      resourceId: webhookId,
+      metadata: {
+        updated_fields: Object.keys(body),
+      },
     });
 
     // Fetch updated webhook
@@ -793,23 +889,41 @@ export async function deleteWebhook(c: Context<{ Bindings: Env }>) {
     await registry.remove(tenantId, webhookId);
 
     // Audit log (warning level for deletion)
-    await createAuditLogFromContext(
-      c,
-      'webhook.deleted',
-      'webhook',
-      webhookId,
-      {
+    await recordAdminOperationAudit(c, {
+      action: 'webhook.deleted',
+      resourceType: 'webhook',
+      resourceId: webhookId,
+      metadata: {
         name: existing.name,
         url: existing.url,
       },
-      'warning'
-    );
+      severity: 'warning',
+    });
 
     return c.json({ success: true, deleted: webhookId });
   } catch (error) {
     log.error('Delete error', {}, error as Error);
     return c.json({ error: 'server_error', error_description: 'Failed to delete webhook' }, 500);
   }
+}
+
+/**
+ * Sending a test or a replay is execution for a tenant: it is closed for everyone, a caller with
+ * global platform authority included, while the platform has `webhooks` off. Managing webhooks
+ * (register, update, delete, read) stays possible for exempt callers. An unreadable switch keeps
+ * the earlier behaviour (the send goes ahead), as every runtime entry point does.
+ */
+async function refuseSendWhileWebhooksOff(c: Context<{ Bindings: Env }>): Promise<Response | null> {
+  if (await isTenantCapabilityEnabledAtRuntime(c.env, 'webhooks')) return null;
+  return c.json(
+    {
+      error: 'capability_disabled',
+      error_description:
+        'Webhooks are turned off for tenants by the platform, so nothing was sent.',
+      capability: 'webhooks',
+    },
+    403
+  );
 }
 
 /**
@@ -827,6 +941,9 @@ export async function testWebhook(c: Context<{ Bindings: Env }>) {
   if (!webhookId) {
     return c.json({ error: 'invalid_request', error_description: 'Webhook ID is required' }, 400);
   }
+
+  const sendRefused = await refuseSendWhileWebhooksOff(c);
+  if (sendRefused) return sendRefused;
 
   try {
     const registry = createRegistry(c);
@@ -913,9 +1030,14 @@ export async function testWebhook(c: Context<{ Bindings: Env }>) {
       error = err instanceof Error ? err.message : 'Unknown error';
 
       // Audit log for failed test
-      await createAuditLogFromContext(c, 'webhook.test_failed', 'webhook', webhookId, {
-        error,
-        duration_ms: endTime - startTime,
+      await recordAdminOperationAudit(c, {
+        action: 'webhook.test_failed',
+        resourceType: 'webhook',
+        resourceId: webhookId,
+        metadata: {
+          error,
+          duration_ms: endTime - startTime,
+        },
       });
 
       return c.json({
@@ -933,10 +1055,15 @@ export async function testWebhook(c: Context<{ Bindings: Env }>) {
     const isSuccess = response.status >= 200 && response.status < 300;
 
     // Audit log
-    await createAuditLogFromContext(c, 'webhook.test', 'webhook', webhookId, {
-      status_code: response.status,
-      duration_ms: durationMs,
-      success: isSuccess,
+    await recordAdminOperationAudit(c, {
+      action: 'webhook.test',
+      resourceType: 'webhook',
+      resourceId: webhookId,
+      metadata: {
+        status_code: response.status,
+        duration_ms: durationMs,
+        success: isSuccess,
+      },
     });
 
     return c.json({
@@ -1392,6 +1519,9 @@ export async function replayWebhookDelivery(c: Context<{ Bindings: Env }>) {
     return permissionError;
   }
 
+  const sendRefused = await refuseSendWhileWebhooksOff(c);
+  if (sendRefused) return sendRefused;
+
   // Parse request body
   let body: { delivery_id?: string };
   try {
@@ -1614,11 +1744,16 @@ export async function replayWebhookDelivery(c: Context<{ Bindings: Env }>) {
       });
 
       // Audit log for failed replay
-      await createAuditLogFromContext(c, 'webhook.replay_failed', 'webhook', webhookId, {
-        original_delivery_id: deliveryId,
-        new_delivery_id: newDeliveryId,
-        error,
-        duration_ms: endTime - startTime,
+      await recordAdminOperationAudit(c, {
+        action: 'webhook.replay_failed',
+        resourceType: 'webhook',
+        resourceId: webhookId,
+        metadata: {
+          original_delivery_id: deliveryId,
+          new_delivery_id: newDeliveryId,
+          error,
+          duration_ms: endTime - startTime,
+        },
       });
 
       return c.json({
@@ -1708,12 +1843,17 @@ export async function replayWebhookDelivery(c: Context<{ Bindings: Env }>) {
     });
 
     // Audit log
-    await createAuditLogFromContext(c, 'webhook.replay', 'webhook', webhookId, {
-      original_delivery_id: deliveryId,
-      new_delivery_id: newDeliveryId,
-      status_code: response.status,
-      success: isSuccess,
-      duration_ms: durationMs,
+    await recordAdminOperationAudit(c, {
+      action: 'webhook.replay',
+      resourceType: 'webhook',
+      resourceId: webhookId,
+      metadata: {
+        original_delivery_id: deliveryId,
+        new_delivery_id: newDeliveryId,
+        status_code: response.status,
+        success: isSuccess,
+        duration_ms: durationMs,
+      },
     });
 
     return c.json({

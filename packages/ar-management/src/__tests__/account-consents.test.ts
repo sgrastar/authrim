@@ -96,6 +96,11 @@ interface Data {
   /** OAuth client consents (account database) and their clients (metadata). */
   oauthConsents: Row[];
   clients: Row[];
+  /** Active client trust policies (metadata) that skip the consent screen. */
+  trustPolicies: Row[];
+  /** SAML SP information release decisions (account database) and SAML SPs (metadata). */
+  samlConsents: Row[];
+  providers: Row[];
 }
 
 function record(overrides: Row): Row {
@@ -133,11 +138,15 @@ function serve(data: Partial<Data>) {
     flow: [],
     oauthConsents: [],
     clients: [],
+    trustPolicies: [],
+    samlConsents: [],
+    providers: [],
     ...data,
   };
   mockAccountCoreAdapter.query.mockReset().mockImplementation(async (sql: string) => {
     if (sql.includes('FROM user_consent_records')) return all.records;
     if (sql.includes('FROM oauth_client_consents')) return all.oauthConsents;
+    if (sql.includes('FROM saml_sp_release_consents')) return all.samlConsents;
     throw new Error(`account database asked for a table it does not own: ${sql}`);
   });
   mockCoreAdapter.query.mockReset().mockImplementation(async (sql: string) => {
@@ -145,6 +154,9 @@ function serve(data: Partial<Data>) {
     if (sql.includes('FROM consent_statement_localizations')) return all.localizations;
     if (sql.includes('FROM consent_records cr')) return all.flow;
     if (sql.includes('FROM oauth_clients')) return all.clients;
+    if (sql.includes('FROM client_trust_policies')) return all.trustPolicies;
+    if (sql.includes('FROM sign_in_confirmation_policies')) return [];
+    if (sql.includes('FROM identity_providers')) return all.providers;
     throw new Error(`metadata database asked for a table it does not own: ${sql}`);
   });
 }
@@ -186,7 +198,14 @@ describe('Account Page consents API', () => {
           updated_at: 1_777_100_000,
         }),
       ],
-      statements: [{ id: 'privacy-policy', slug: 'privacy', category: 'privacy_policy' }],
+      statements: [
+        {
+          id: 'privacy-policy',
+          slug: 'privacy',
+          category: 'privacy_policy',
+          withdrawal_allowed: 1,
+        },
+      ],
       localizations: [
         {
           version_id: 'version-1',
@@ -226,6 +245,11 @@ describe('Account Page consents API', () => {
           privacy_policy_version: 'privacy-v1',
           tos_version: 'tos-v1',
           consent_version: 2,
+          // The information release decision recorded with the consent; markers are not shown.
+          release_approved_json: JSON.stringify(['email', 'name']),
+          release_declined_json: JSON.stringify(['picture']),
+          release_basis: 'user',
+          release_decided_at: 1_777_200_000_000,
         },
       ],
       clients: [
@@ -314,6 +338,7 @@ describe('Account Page consents API', () => {
           clientId: 'client-abc',
           receiptId: 'receipt-1',
           updatedAt: 1_777_100_000,
+          withdrawable: true,
         },
         {
           kind: 'oauth_client',
@@ -329,10 +354,95 @@ describe('Account Page consents API', () => {
             tosVersion: 'tos-v1',
             consentVersion: 2,
           },
+          informationRelease: {
+            basis: 'user',
+            approved: ['email', 'name'],
+            declined: ['picture'],
+            decidedAt: 1_777_200_000_000,
+          },
         },
       ],
       total: 3,
     });
+  });
+
+  it('lists a SAML SP the person decided for, with its name and the items by key', async () => {
+    const mail = '["attribute","mail",null]';
+    serve({
+      samlConsents: [
+        {
+          sp_entity_id: 'https://sp.example.edu/sp',
+          approved_json: JSON.stringify([mail]),
+          declined_json: '[]',
+          basis: 'user',
+          refused: 0,
+          decided_at: 1_777_200_000_000,
+          created_at: 1_777_200_000_000,
+        },
+      ],
+      providers: [
+        { name: 'Library', config_json: JSON.stringify({ entityId: 'https://sp.example.edu/sp' }) },
+      ],
+    });
+    const saml = (
+      await bodyOf(await listAccountConsentsHandler(createMockContext(COOKIE)))
+    ).consents.find((entry) => entry.kind === 'saml_sp');
+    expect(saml).toEqual({
+      kind: 'saml_sp',
+      id: 'https://sp.example.edu/sp',
+      spEntityId: 'https://sp.example.edu/sp',
+      spName: 'Library',
+      decidedAt: 1_777_200_000_000,
+      informationRelease: {
+        basis: 'user',
+        approved: [mail],
+        declined: [],
+        decidedAt: 1_777_200_000_000,
+      },
+    });
+  });
+
+  it('shows how a service is approved today when its policy decides, not the earlier choice', async () => {
+    const consent = {
+      id: 'consent-1',
+      client_id: 'client-abc',
+      scope: 'openid email',
+      selected_scopes: null,
+      granted_at: 1_777_200_000,
+      expires_at: null,
+      privacy_policy_version: null,
+      tos_version: null,
+      consent_version: 1,
+      release_approved_json: JSON.stringify(['email']),
+      release_declined_json: JSON.stringify(['name']),
+      release_basis: 'user',
+      release_decided_at: 1_777_200_000_000,
+    };
+    const client = { client_id: 'client-abc', client_name: 'Example App', logo_uri: null };
+    const releaseOf = async () =>
+      (await bodyOf(await listAccountConsentsHandler(createMockContext(COOKIE)))).consents.find(
+        (entry) => entry.kind === 'oauth_client'
+      )?.informationRelease;
+
+    // Made trusted after the choice: a new authorization gets everything.
+    serve({
+      oauthConsents: [consent],
+      clients: [client],
+      trustPolicies: [{ target_id: 'client-abc' }],
+    });
+    await expect(releaseOf()).resolves.toEqual({
+      basis: 'trust',
+      approved: [],
+      declined: [],
+      decidedAt: 1_777_200_000_000,
+    });
+
+    // The service stopped asking: its required items only.
+    serve({
+      oauthConsents: [consent],
+      clients: [{ ...client, information_release_consent: JSON.stringify({ enabled: false }) }],
+    });
+    await expect(releaseOf()).resolves.toMatchObject({ basis: 'not_asked', approved: [] });
   });
 
   it.each([
@@ -388,8 +498,30 @@ describe('Account Page consents API', () => {
         statementId: 'statement-deleted',
         versionId: 'version-deleted',
         title: 'statement-deleted',
+        // Gone statements no longer forbid it: the withdrawal API allows it too.
+        withdrawable: true,
       }),
     ]);
+  });
+
+  it('offers withdrawal only for a granted record whose statement allows it', async () => {
+    serve({
+      records: [
+        record({ id: 'r-allowed', statement_id: 'news' }),
+        record({ id: 'r-forbidden', statement_id: 'tos' }),
+        record({ id: 'r-withdrawn', statement_id: 'news2', status: 'withdrawn' }),
+      ],
+      statements: [
+        { id: 'news', slug: 'news', category: 'custom', withdrawal_allowed: 1 },
+        { id: 'tos', slug: 'tos', category: 'terms_of_service', withdrawal_allowed: 0 },
+        { id: 'news2', slug: 'news2', category: 'custom', withdrawal_allowed: 1 },
+      ],
+    });
+    const body = await bodyOf(await listAccountConsentsHandler(createMockContext(COOKIE)));
+    const byId: Record<string, unknown> = Object.fromEntries(
+      body.consents.map((item) => [String(item.id), item.withdrawable])
+    );
+    expect(byId).toEqual({ 'r-allowed': true, 'r-forbidden': false, 'r-withdrawn': false });
   });
 
   it('does not answer from the metadata database when the account database cannot be read', async () => {

@@ -1,8 +1,8 @@
 <script module lang="ts">
-	import { defineMeta } from '@storybook/addon-svelte-csf';
-	import LogoutCompletePage from '$lib/components/LogoutCompletePage.svelte';
-	import LoginUIFrame from '$lib/storybook/LoginUIFrame.svelte';
-	import ErrorPage from '../../routes/error/+page.svelte';
+	import { defineMeta } from '@storybook/sveltekit';
+	import LogoutCompletePage from '#lib/components/LogoutCompletePage.svelte';
+	import LoginUIFrame from '#lib/storybook/LoginUIFrame.svelte';
+	import ErrorPage from '../../routes/(main)/error/+page.svelte';
 
 	const { Story } = defineMeta({
 		title: 'Screens/Pages',

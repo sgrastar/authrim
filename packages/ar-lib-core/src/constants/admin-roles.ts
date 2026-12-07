@@ -71,8 +71,17 @@ export interface AdminRoleDefinition {
   description: string;
   /** Delegation order: a caller can only give a role of a lower level than any of its own. */
   hierarchyLevel: number;
+  /**
+   * The highest end-user role `grant_tier` an administrator holding this role may grant, revoke
+   * or edit (the only delegation guard for end-user roles). A custom admin role has
+   * DEFAULT_ADMIN_MAX_GRANT_TIER.
+   */
+  maxGrantTier: number;
   permissions: readonly string[];
 }
+
+/** The end-user role tier a custom (non-standard) admin role may delegate. */
+export const DEFAULT_ADMIN_MAX_GRANT_TIER = 1;
 
 /** Read access that all of the lower roles share. */
 const READ_USERS_AND_SESSIONS = [
@@ -88,8 +97,9 @@ const READ_USERS_AND_SESSIONS = [
  * The tenant admin holds namespaces one by one and never `admin:*`: `admin:*` is what marks a
  * platform administrator. Left out on purpose, as they take effect across tenants: the control
  * plane, database connections and routing, tenants and their domains, runtime profiles, platform
- * settings and plugins, storage destinations, backups, platform logging, the DR key bundle of SAML
- * signing keys, job schedules and the break-glass operations.
+ * settings and plugins, storage destinations, backups, platform logging, job schedules and the
+ * break-glass operations. The DR bundle of the tenant's own SAML signing keys is the tenant's: it
+ * holds only that tenant's keys and imports only into the tenant it was made for.
  */
 const TENANT_ADMIN_PERMISSIONS = [
   // People and sessions
@@ -102,6 +112,7 @@ const TENANT_ADMIN_PERMISSIONS = [
   'admin:clients:*',
   'admin:scopes:*',
   'admin:roles:*',
+  'admin:groups:*',
   'admin:settings:read',
   'admin:settings:write',
   'admin:policy:simulate',
@@ -126,6 +137,8 @@ const TENANT_ADMIN_PERMISSIONS = [
   'admin:saml_providers:signing:publish_next',
   'admin:saml_providers:signing:promote',
   'admin:saml_providers:signing:retire_backup',
+  'admin:saml_providers:signing:dr_bundle:export',
+  'admin:saml_providers:signing:dr_bundle:import',
   'admin:webhooks:*',
   'admin:vc:*',
   'admin:auth_config_plans:*',
@@ -147,6 +160,7 @@ const TENANT_ADMIN_PERMISSIONS = [
   'admin:audit:*',
   'admin:admin_audit:*',
   'admin:operational_logs:*',
+  'admin:system_logs:*',
   'admin:logging:overview:read',
   'admin:logging:delivery_events:read',
   'admin:logging:exports:create',
@@ -189,6 +203,7 @@ const SUPPORT_PERMISSIONS = [
   'admin:clients:read',
   'admin:audit:read',
   'admin:operational_logs:read',
+  'admin:system_logs:read',
   // Support operations: can ask, cannot approve or run
   'admin:support_ops:registry:read',
   'admin:support_ops:aggregate:read',
@@ -205,6 +220,7 @@ const VIEWER_PERMISSIONS = [
   'admin:clients:read',
   'admin:scopes:read',
   'admin:roles:read',
+  'admin:groups:read',
   'admin:settings:read',
   'admin:security:read',
   'admin:ip_allowlist:read',
@@ -227,6 +243,7 @@ const VIEWER_PERMISSIONS = [
   'admin:audit:read',
   'admin:admin_audit:read',
   'admin:operational_logs:read',
+  'admin:system_logs:read',
   'admin:logging:overview:read',
   'admin:logging:delivery_events:read',
   'admin:admin_logging:overview:read',
@@ -245,6 +262,7 @@ export const ADMIN_ROLE_DEFINITIONS: readonly AdminRoleDefinition[] = [
     displayName: 'Super Administrator',
     description: 'Every tenant and the platform: all permissions',
     hierarchyLevel: 100,
+    maxGrantTier: 3,
     permissions: ['*'],
   },
   {
@@ -253,6 +271,7 @@ export const ADMIN_ROLE_DEFINITIONS: readonly AdminRoleDefinition[] = [
     displayName: 'Tenant Administrator',
     description: 'One tenant: settings, apps, users, support operations, and its admins and roles',
     hierarchyLevel: 80,
+    maxGrantTier: 2,
     permissions: TENANT_ADMIN_PERMISSIONS,
   },
   {
@@ -261,6 +280,7 @@ export const ADMIN_ROLE_DEFINITIONS: readonly AdminRoleDefinition[] = [
     displayName: 'Support',
     description: 'Looks up users, unlocks accounts, ends sessions and asks for support operations',
     hierarchyLevel: 40,
+    maxGrantTier: 1,
     permissions: SUPPORT_PERMISSIONS,
   },
   {
@@ -269,9 +289,24 @@ export const ADMIN_ROLE_DEFINITIONS: readonly AdminRoleDefinition[] = [
     displayName: 'Viewer',
     description: 'Read-only access to the Admin console, without secrets',
     hierarchyLevel: 20,
+    maxGrantTier: 1,
     permissions: VIEWER_PERMISSIONS,
   },
 ];
+
+/**
+ * The highest end-user role tier an administrator holding `roleNames` may delegate: the highest
+ * `maxGrantTier` of its standard roles, DEFAULT_ADMIN_MAX_GRANT_TIER for a custom one, 0 without
+ * any role.
+ */
+export function adminMaxGrantTier(roleNames: readonly string[]): number {
+  let tier = 0;
+  for (const name of roleNames) {
+    const standard = ADMIN_ROLE_DEFINITIONS.find((definition) => definition.name === name);
+    tier = Math.max(tier, standard ? standard.maxGrantTier : DEFAULT_ADMIN_MAX_GRANT_TIER);
+  }
+  return tier;
+}
 
 /** Whether `name` is one of the standard Admin roles. */
 export function isStandardAdminRole(name: string): name is AdminRoleName {

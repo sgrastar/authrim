@@ -1,3 +1,12 @@
+import { assertColdTokenShape } from './log-archive-secrets.js';
+
+/** Archive tokens taken from the environment or a private key file, shape-checked, never echoed. */
+const CHECKED_LOG_ARCHIVE_TOKENS: ReadonlySet<string> = new Set([
+  'LOG_ARCHIVE_COLD_CATALOG_WRITE_TOKEN',
+  'LOG_ARCHIVE_R2_SQL_READ_TOKEN',
+  'LOG_ARCHIVE_COLD_R2_SQL_READ_TOKEN',
+]);
+import { assertLogArchiveColdLockMatches, logArchiveColdRuntimeVars } from './log-archive-cold.js';
 import {
   assertLogArchiveImplemented,
   assertLogArchiveLockMatches,
@@ -16,7 +25,7 @@ import {
 import { execa, type ExecaError } from 'execa';
 import { createHash } from 'node:crypto';
 import { join, resolve } from 'node:path';
-import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, readdirSync } from 'node:fs';
 import { chmod, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import {
@@ -46,6 +55,7 @@ import {
   generateUiWorkersWranglerConfig,
   parseWranglerMigrationTags,
   parseWranglerToml,
+  parseGeneratedLogArchiveCold,
   parseGeneratedLogArchiveMode,
   parseGeneratedLogArchiveVars,
 } from './wrangler.js';
@@ -79,7 +89,15 @@ import {
   hasManagedWorkerDeployGuard,
 } from './managed-worker-deploy.js';
 import { checkWranglerStatus } from './wrangler-sync.js';
-import { writePrivateFileAtomically } from './atomic-file.js';
+import { readPrivateFileSecurely, writePrivateFileAtomically } from './atomic-file.js';
+import { assertVcCaFilesConsistent } from './vc-issuing-ca.js';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import {
+  beginPhase,
+  beginWorkerTiming,
+  formatDuration,
+  setWorkerTimingResult,
+} from './phase-timings.js';
 import {
   prepareManagedWorkerScriptOwnership,
   type WorkerScriptOwnershipGuard,
@@ -298,6 +316,8 @@ export interface DeployOptions {
   workerDeploymentDependencies?: Record<WorkerComponent, readonly WorkerComponent[]>;
   /** Internal per-worker secret validation context. */
   logArchiveComponents?: readonly WorkerComponent[];
+  /** Internal: producers whose generated config carries the cold archive place. */
+  logArchiveColdComponents?: readonly WorkerComponent[];
   env: string;
   rootDir: string;
   configFile?: string;
@@ -413,6 +433,8 @@ export interface DeploymentSummary {
   startedAt: string;
   completedAt: string;
   duration: number;
+  /** Each Worker's own time in its steps (not waiting for others), when it was measured. */
+  workerWorkMs?: Partial<Record<WorkerComponent, number>>;
 }
 
 async function ensureWorkerScriptOwnershipGuard(
@@ -551,11 +573,24 @@ const LOOKUP_HMAC_SECRET_NAME = /^LOOKUP_HMAC_KEY_SLOT_[AB]$/u;
  * `lookup_hmac`: the Lookup HMAC key slots the runtime resolves account routes with (see
  * requiredWorkerSecretNames).
  */
+/**
+ * A kind of secret a Worker cannot serve without: the Lookup HMAC slots in use, or one fixed
+ * secret by name.
+ */
+export type RequiredWorkerSecretKind = 'lookup_hmac' | { secret: SecretName };
+
 export const REQUIRED_WORKER_SECRET_KINDS: Readonly<
-  Partial<Record<WorkerComponent, readonly 'lookup_hmac'[]>>
+  Partial<Record<WorkerComponent, readonly RequiredWorkerSecretKind[]>>
 > = {
   // Device and CIBA approvals resolve the browser session's account through the lookup directory.
   'ar-async': ['lookup_hmac'],
+  // The Check API's self contract: the token's account through the lookup directory, a pairwise
+  // token's sealed reference (OBJECT_ENCRYPTION_ROOT_KEY) and the verification key fallback.
+  'ar-policy': [
+    'lookup_hmac',
+    { secret: 'OBJECT_ENCRYPTION_ROOT_KEY' },
+    { secret: 'PUBLIC_JWK_JSON' },
+  ],
 };
 
 /**
@@ -567,13 +602,15 @@ export const REQUIRED_WORKER_SECRET_KINDS: Readonly<
 export function requiredWorkerSecretNames(
   component: WorkerComponent,
   lookupHmacSlots: readonly LookupHmacSlot[] | undefined,
-  options: { logArchive?: boolean; replicationWriter?: boolean } = {}
+  options: { logArchive?: boolean; logArchiveCold?: boolean; replicationWriter?: boolean } = {}
 ): { all: SecretName[]; anyOf: SecretName[][] } {
   const all: SecretName[] = [];
   if (options.replicationWriter) all.push('AUTHRIM_REPLICATION_WRITER_SECRET');
   const anyOf: SecretName[][] = [];
   for (const kind of REQUIRED_WORKER_SECRET_KINDS[component] ?? []) {
-    if (kind === 'lookup_hmac') {
+    if (typeof kind === 'object') {
+      all.push(kind.secret);
+    } else if (kind === 'lookup_hmac') {
       if (lookupHmacSlots && lookupHmacSlots.length > 0) {
         all.push(...lookupHmacSlots.map((slot) => `LOOKUP_HMAC_KEY_SLOT_${slot}` as SecretName));
       } else {
@@ -581,7 +618,8 @@ export function requiredWorkerSecretNames(
       }
     }
   }
-  if (options.logArchive) all.push(...getLogArchiveSecretNamesForWorker(component));
+  if (options.logArchive)
+    all.push(...getLogArchiveSecretNamesForWorker(component, { cold: options.logArchiveCold }));
   return { all: [...new Set(all)], anyOf };
 }
 
@@ -669,6 +707,7 @@ export async function findMissingRequiredWorkerSecrets(
     | 'existingComponents'
     | 'lookupHmacSlots'
     | 'logArchiveComponents'
+    | 'logArchiveColdComponents'
     | 'replicationWriter'
   >,
   components: readonly WorkerComponent[],
@@ -680,6 +719,7 @@ export async function findMissingRequiredWorkerSecrets(
   for (const component of components) {
     const required = requiredWorkerSecretNames(component, options.lookupHmacSlots, {
       logArchive: options.logArchiveComponents?.includes(component),
+      logArchiveCold: options.logArchiveColdComponents?.includes(component),
       replicationWriter: options.replicationWriter,
     });
     if (required.anyOf.length > 0 && existing.has(component)) {
@@ -718,6 +758,7 @@ export function assertDistributedSecretValues(
     components.flatMap((component) =>
       getSecretNamesForWorker(component, {
         logArchive: Boolean(generatedWorkerLogArchiveMode(component, options)),
+        logArchiveCold: generatedWorkerLogArchiveCold(component, options),
         replicationWriter: options.replicationWriter,
       })
     )
@@ -812,6 +853,18 @@ async function assertLogArchiveDeploymentState(
     throw new Error('log_archive_bucket_ownership_incomplete');
   if (locked.schemaDigest !== LOG_ARCHIVE_SCHEMA_DIGEST)
     throw new Error('log_archive_schema_digest_mismatch');
+  const coldLock = lock?.logArchiveCold;
+  if (coldLock) {
+    // The cold place needs the same proof as the hot one: lock, R2 ownership and generated vars.
+    assertLogArchiveColdLockMatches(archive!, coldLock, config.cloudflare.accountId);
+    const coldBucket = lock?.r2?.LOG_ARCHIVE_COLD;
+    if (
+      !coldBucket ||
+      coldBucket.name !== coldLock.bucketName ||
+      !hasExactR2BucketOwnership(coldBucket)
+    )
+      throw new Error('log_archive_cold_bucket_ownership_incomplete');
+  }
   const expected = logArchiveRuntimeVars(archive!, locked);
   for (const component of producers) {
     const content = await readFile(
@@ -821,6 +874,26 @@ async function assertLogArchiveDeploymentState(
     const vars = parseGeneratedLogArchiveVars(content, options.env);
     if (Object.entries(expected).some(([name, value]) => vars[name] !== value))
       throw new Error('log_archive_generated_identity_mismatch');
+    // Both directions: a generated cold place with no cold lock is stale and must not get a
+    // secret (the secret list follows the generated config), and a lock must reach its worker.
+    if (!coldLock && vars.AUTHRIM_LOG_ARCHIVE_COLD_BUCKET !== undefined)
+      throw new Error('log_archive_cold_generated_without_lock');
+    // A stored binding is access to a bucket: only the management worker of a proven cold lock
+    // may hold one, and only to the locked bucket.
+    const storedColdBinding = parseWranglerToml(content, options.env).r2.LOG_ARCHIVE_COLD;
+    if (
+      storedColdBinding !== undefined &&
+      !(coldLock && component === 'ar-management' && storedColdBinding === coldLock.bucketName)
+    )
+      throw new Error('log_archive_cold_binding_mismatch');
+    if (component === 'ar-management' && coldLock) {
+      const coldExpected = logArchiveColdRuntimeVars(archive!, coldLock, locked.accountId);
+      if (Object.entries(coldExpected).some(([name, value]) => vars[name] !== value))
+        throw new Error('log_archive_cold_generated_identity_mismatch');
+      // The binding is what the Worker really uses: it must name the locked cold bucket.
+      if (storedColdBinding !== coldLock.bucketName)
+        throw new Error('log_archive_cold_binding_mismatch');
+    }
   }
 }
 
@@ -843,7 +916,13 @@ export async function assertRequiredWorkerSecrets(
   )
     throw new Error('log_archive_verified_worker_inventory_required');
   const missing = await findMissingRequiredWorkerSecrets(
-    { ...options, logArchiveComponents },
+    {
+      ...options,
+      logArchiveComponents,
+      logArchiveColdComponents: components.filter((component) =>
+        generatedWorkerLogArchiveCold(component, options)
+      ),
+    },
     components,
     list
   );
@@ -1231,6 +1310,48 @@ interface DeploymentThrottle {
   transientFailures: number;
 }
 
+/**
+ * Each Worker's own time in one `deployAll`: the time while at least one of its own steps
+ * (upload, deploy, trigger, traffic read or change, authorisation) was running, whichever
+ * Worker's turn ran it, so neither waiting for others nor nested steps count twice.
+ */
+interface WorkerWorkClock {
+  totals: Map<WorkerComponent, number>;
+  running: Map<WorkerComponent, { depth: number; since: number }>;
+}
+
+const workerWorkClock = new AsyncLocalStorage<WorkerWorkClock>();
+
+/** A Worker step, counted in the Worker's own time when a `deployAll` is timing. */
+function workerStep<A extends [WorkerDeploymentContext, ...unknown[]], R>(
+  step: (...args: A) => Promise<R>
+): (...args: A) => Promise<R> {
+  return async (...args: A) => {
+    const clock = workerWorkClock.getStore();
+    if (!clock) return step(...args);
+    const component = args[0].component;
+    const entry = clock.running.get(component) ?? { depth: 0, since: 0 };
+    if (entry.depth === 0) entry.since = performance.now();
+    entry.depth++;
+    clock.running.set(component, entry);
+    // The command's report counts the step too, up to its end or to when the command stops.
+    const reported = beginWorkerTiming(component);
+    try {
+      return await step(...args);
+    } finally {
+      reported.end();
+      entry.depth--;
+      if (entry.depth === 0) {
+        clock.running.delete(component);
+        clock.totals.set(
+          component,
+          (clock.totals.get(component) ?? 0) + (performance.now() - entry.since)
+        );
+      }
+    }
+  };
+}
+
 interface WorkerDeploymentContext {
   component: WorkerComponent;
   workerName: string;
@@ -1374,6 +1495,41 @@ function initialBridgeBootstrapConfig(
   return path;
 }
 
+function initialVcBootstrapConfig(
+  options: DeployOptions,
+  components: readonly WorkerComponent[],
+  strategy: 'direct' | 'staged'
+): string | undefined {
+  if (!components.includes('ar-vc') || options.existingComponents?.includes('ar-management')) {
+    return undefined;
+  }
+  const fullConfigPath = options.configFile
+    ? options.configFile
+    : join(options.rootDir, 'packages', 'ar-vc', 'wrangler.toml');
+  if (
+    !existsSync(fullConfigPath) ||
+    !readFileSync(fullConfigPath, 'utf-8').includes('binding = "ADMIN_CREDENTIAL_ELIGIBILITY"')
+  ) {
+    return undefined;
+  }
+  // The full VC config binds Management, which Cloudflare requires to exist at upload time.
+  // A VC-only deploy without Management (known to be absent) would be rejected; say why up front.
+  if (!components.includes('ar-management')) {
+    if (options.existingComponents !== undefined) {
+      throw new Error('vc_deploy_requires_management');
+    }
+    return undefined;
+  }
+  if (strategy !== 'direct') {
+    return undefined;
+  }
+  const path = join(options.rootDir, 'packages', 'ar-vc', AUTH_BOOTSTRAP_CONFIG_FILE);
+  if (!options.dryRun && !existsSync(path)) {
+    throw new Error('initial_vc_bootstrap_config_missing');
+  }
+  return path;
+}
+
 function clampConcurrency(value: number | undefined): number {
   return Math.min(4, Math.max(1, Math.floor(value ?? DEFAULT_DEPLOY_CONCURRENCY)));
 }
@@ -1455,6 +1611,37 @@ export function isLocalDiskExhaustionError(error: unknown): boolean {
 
 function isPartialWorkerTriggerDeploymentFailure(error: unknown): boolean {
   return /some triggers failed to deploy for\s+[^:\n]+:/i.test(getErrorText(error));
+}
+
+function escapeRegExpLiteral(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Wrangler printed `Uploaded <worker> (N sec)` and then a Cloudflare read of that same Worker
+ * answered "This Worker does not exist on your account" (code 10007, or its 10090/10092
+ * variants). The upload already committed; a freshly created Worker is simply not yet visible
+ * to the follow-up read. Wrangler aborts before it applies routes, custom domains, or cron
+ * triggers, so the recovery is the same as a partial trigger deployment.
+ */
+function isPostUploadWorkerReadbackNotFound(error: unknown, workerName: string): boolean {
+  const text = getErrorText(error);
+  const uploaded = new RegExp(`^Uploaded ${escapeRegExpLiteral(workerName)} \\(`, 'm');
+  return (
+    uploaded.test(text) &&
+    /does not exist on your account\.?\s*\[code:\s*(?:10007|10090|10092)\]/i.test(text)
+  );
+}
+
+/**
+ * A read of a Worker whose upload just committed answered as if it were not there yet: the
+ * Worker itself is not found, or it is found but its deployment list is still empty. Both are the
+ * same propagation lag seen at different stages.
+ */
+function isFreshWorkerNotYetVisibleError(error: unknown): boolean {
+  return /does not exist on your account|\[code:\s*(?:10007|10090|10092)\]|No active baseline deployment found for/i.test(
+    getErrorText(error)
+  );
 }
 
 function classifyRetry(error: unknown): RetryKind {
@@ -1545,7 +1732,10 @@ async function runWithAdaptiveRetry<T>(
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     throwIfDeploymentAborted(options);
     await waitForThrottle(throttle, options);
-    options.onProgress?.(`[${attempt}/${maxAttempts}] ${label}...`);
+    // The first try is just the step; only a retry says which attempt it is.
+    options.onProgress?.(
+      attempt === 1 ? `${label}...` : `${label}... (attempt ${attempt} of ${maxAttempts})`
+    );
 
     try {
       return await operation();
@@ -1592,7 +1782,24 @@ function getVarArgs(component: WorkerComponent, options: DeployOptions): string[
   if (!vars) {
     return [];
   }
+  // The cold place was verified against the lock; a CLI override would replace it afterwards.
+  if (Object.keys(vars).some((name) => name.startsWith('AUTHRIM_LOG_ARCHIVE_COLD_')))
+    throw new Error('log_archive_cold_identity_var_override_refused');
   return Object.entries(vars).flatMap(([name, value]) => ['--var', `${name}:${value}`]);
+}
+
+function generatedWorkerLogArchiveCold(
+  component: WorkerComponent,
+  options: Partial<Pick<DeployOptions, 'rootDir' | 'env' | 'configFile'>>
+): boolean {
+  if (!options.rootDir || !options.env) return false;
+  const path = resolve(
+    options.rootDir,
+    'packages',
+    component,
+    options.configFile ?? 'wrangler.toml'
+  );
+  return existsSync(path) && parseGeneratedLogArchiveCold(readFileSync(path, 'utf8'), options.env);
 }
 
 function generatedWorkerLogArchiveMode(
@@ -1628,6 +1835,22 @@ function effectiveWorkerDependencies(
   return graph;
 }
 
+/** Include generated binding dependencies when verifying the existing deployment inventory. */
+export function resolveWorkerDeploymentScope(
+  options: Pick<DeployOptions, 'rootDir' | 'env'>,
+  selected: readonly WorkerComponent[]
+): WorkerComponent[] {
+  const dependencies = effectiveWorkerDependencies(options);
+  const scope = new Set<WorkerComponent>();
+  const visit = (component: WorkerComponent): void => {
+    if (scope.has(component)) return;
+    scope.add(component);
+    for (const dependency of dependencies[component]) visit(dependency);
+  };
+  for (const component of selected) visit(component);
+  return CORE_WORKER_COMPONENTS.filter((component) => scope.has(component));
+}
+
 function getSecretsForWorker(
   component: WorkerComponent,
   secrets: Readonly<Record<string, string>> | undefined,
@@ -1639,6 +1862,7 @@ function getSecretsForWorker(
   return Object.fromEntries(
     getSecretNamesForWorker(component, {
       logArchive: Boolean(generatedWorkerLogArchiveMode(component, options)),
+      logArchiveCold: generatedWorkerLogArchiveCold(component, options),
       replicationWriter: options.replicationWriter,
     })
       // A blank value is never sent: it would replace a working secret with nothing.
@@ -1890,7 +2114,9 @@ function deploymentFailure(context: WorkerDeploymentContext, error: unknown): De
   };
 }
 
-async function deployWorkerDirect(
+const deployWorkerDirect = workerStep(deployWorkerDirectUntimed);
+
+async function deployWorkerDirectUntimed(
   context: WorkerDeploymentContext,
   options: DeployOptions,
   throttle: DeploymentThrottle
@@ -1936,6 +2162,9 @@ async function deployWorkerDirect(
                     env: {
                       ...managedEnv,
                       WRANGLER_OUTPUT_FILE_DIRECTORY: outputDirectory,
+                      // Post-upload recovery reads Wrangler's `Uploaded <worker>` line, which a
+                      // parent WRANGLER_LOG=warn would suppress.
+                      WRANGLER_LOG: 'log',
                     },
                   }
                 );
@@ -1976,10 +2205,17 @@ async function deployWorkerDirect(
             return { stdout: '', adoptedVersionId: structuredVersionId };
           }
 
-          if (isPartialWorkerTriggerDeploymentFailure(error)) {
+          const readbackNotFound = isPostUploadWorkerReadbackNotFound(error, context.workerName);
+          if (isPartialWorkerTriggerDeploymentFailure(error) || readbackNotFound) {
             deploymentMayBeLive = true;
             try {
-              const snapshot = await readWorkerTrafficSnapshot(context, options, throttle);
+              const whileVisible = <T>(operation: () => Promise<T>) =>
+                readbackNotFound
+                  ? retryWhileFreshWorkerInvisible(context.workerName, options, operation)
+                  : operation();
+              const snapshot = await whileVisible(() =>
+                readWorkerTrafficSnapshot(context, options, throttle)
+              );
               const activeVersionId = sourceVersionFromSnapshot(context.workerName, snapshot);
               // Wrangler uploads and activates the Worker before it applies routes, custom
               // domains, or cron triggers. A trigger-only failure therefore turns a fresh
@@ -1995,7 +2231,7 @@ async function deployWorkerDirect(
               options.onProgress?.(
                 `  ⏳ ${context.workerName} code is active; retrying only its failed triggers...`
               );
-              await applyWorkerTriggers(context, options, throttle);
+              await whileVisible(() => applyWorkerTriggers(context, options, throttle));
               options.onProgress?.(
                 `  ✓ ${context.workerName} triggers reconciled without replaying the Worker upload`
               );
@@ -2108,7 +2344,9 @@ async function readVersionIdFromStructuredOutput(
   return undefined;
 }
 
-async function uploadWorkerVersion(
+const uploadWorkerVersion = workerStep(uploadWorkerVersionUntimed);
+
+async function uploadWorkerVersionUntimed(
   context: WorkerDeploymentContext,
   options: DeployOptions,
   throttle: DeploymentThrottle
@@ -2187,7 +2425,9 @@ async function uploadWorkerVersion(
   }
 }
 
-async function validateWorkerTriggers(
+const validateWorkerTriggers = workerStep(validateWorkerTriggersUntimed);
+
+async function validateWorkerTriggersUntimed(
   context: WorkerDeploymentContext,
   options: DeployOptions,
   throttle: DeploymentThrottle
@@ -2215,7 +2455,9 @@ async function validateWorkerTriggers(
   );
 }
 
-async function applyWorkerTriggers(
+const applyWorkerTriggers = workerStep(applyWorkerTriggersUntimed);
+
+async function applyWorkerTriggersUntimed(
   context: WorkerDeploymentContext,
   options: DeployOptions,
   throttle: DeploymentThrottle
@@ -2318,7 +2560,9 @@ export async function reconcileWorkerCronTriggers(
   }
 }
 
-async function deployWorkerTraffic(
+const deployWorkerTraffic = workerStep(deployWorkerTrafficUntimed);
+
+async function deployWorkerTrafficUntimed(
   context: WorkerDeploymentContext,
   trafficSpecs: readonly string[],
   options: DeployOptions,
@@ -2382,7 +2626,9 @@ async function deployWorkerTraffic(
   }
 }
 
-async function promoteWorkerVersion(
+const promoteWorkerVersion = workerStep(promoteWorkerVersionUntimed);
+
+async function promoteWorkerVersionUntimed(
   context: WorkerDeploymentContext,
   cloudflareVersionId: string,
   options: DeployOptions,
@@ -2820,9 +3066,7 @@ async function deployWorkerWithoutLease(
   const strategy = resolveDeploymentStrategy(options, [component]);
   if (options.dryRun) {
     const effectiveStrategy = context.requiresDirectDeployment ? 'direct' : strategy;
-    options.onProgress?.(
-      `[1/${Math.max(1, options.maxRetries ?? 3)}] Deploying ${context.workerName}...`
-    );
+    options.onProgress?.(`Deploying ${context.workerName}...`);
     options.onProgress?.(
       `  [DRY RUN] Would ${effectiveStrategy === 'staged' ? 'upload and promote' : 'deploy'} ${component} with --env ${options.env}`
     );
@@ -2939,7 +3183,9 @@ function getTrafficVersionIds(specs: readonly string[]): Set<string> {
   return new Set(specs.map((spec) => spec.split('@')[0]));
 }
 
-async function assertWorkerTrafficUnchanged(
+const assertWorkerTrafficUnchanged = workerStep(assertWorkerTrafficUnchangedUntimed);
+
+async function assertWorkerTrafficUnchangedUntimed(
   context: WorkerDeploymentContext,
   expected: WorkerTrafficSnapshot,
   options: DeployOptions,
@@ -2953,7 +3199,9 @@ async function assertWorkerTrafficUnchanged(
   }
 }
 
-async function assertWorkerTrafficOwnedForRollback(
+const assertWorkerTrafficOwnedForRollback = workerStep(assertWorkerTrafficOwnedForRollbackUntimed);
+
+async function assertWorkerTrafficOwnedForRollbackUntimed(
   context: WorkerDeploymentContext,
   baseline: WorkerTrafficSnapshot,
   newVersionId: string,
@@ -2972,7 +3220,9 @@ async function assertWorkerTrafficOwnedForRollback(
   }
 }
 
-async function readWorkerTrafficSnapshot(
+const readWorkerTrafficSnapshot = workerStep(readWorkerTrafficSnapshotUntimed);
+
+async function readWorkerTrafficSnapshotUntimed(
   context: WorkerDeploymentContext,
   options: DeployOptions,
   throttle: DeploymentThrottle
@@ -3028,6 +3278,76 @@ async function readWorkerTrafficSnapshot(
     deploymentId: activeDeployment?.id,
     specs: activeVersions.map((version) => `${version.version_id}@${version.percentage}%`),
   };
+}
+
+/**
+ * Run a Cloudflare read or trigger mutation against a Worker whose upload just committed but whose
+ * readback still answered "does not exist". The same propagation lag can hit `deployments list`
+ * and `triggers deploy` (both read the Worker first), so a not-found answer is waited out with a
+ * bounded backoff instead of failing the recovery. Any other error propagates unchanged.
+ */
+/** How long a freshly uploaded Worker may take to become readable before recovery gives up. */
+const FRESH_WORKER_VISIBILITY_BUDGET_MS = 90_000;
+const FRESH_WORKER_VISIBILITY_MAX_WAIT_MS = 15_000;
+
+async function retryWhileFreshWorkerInvisible<T>(
+  workerName: string,
+  options: DeployOptions,
+  operation: () => Promise<T>
+): Promise<T> {
+  // The wait is bounded by time, not by the deployment retry count: a 1 s retry budget sized for
+  // transient command failures is far too short for Cloudflare to publish a brand-new Worker.
+  const baseDelayMs = Math.max(1000, options.retryDelayMs ?? 1000);
+  const startedAt = Date.now();
+  let waitedMs = 0;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await operation();
+    } catch (error) {
+      if (!isFreshWorkerNotYetVisibleError(error)) {
+        throw error;
+      }
+      const delayMs = Math.min(
+        FRESH_WORKER_VISIBILITY_MAX_WAIT_MS,
+        baseDelayMs * 2 ** (attempt - 1)
+      );
+      // The budget covers wall-clock time: the reads themselves (with their own retries) count,
+      // not only the sleeps between them. The sleep total also counts on its own so that a test
+      // with an instant sleep still ends.
+      const spentMs = Math.max(waitedMs, Date.now() - startedAt);
+      if (spentMs + delayMs > FRESH_WORKER_VISIBILITY_BUDGET_MS) {
+        throw error;
+      }
+      waitedMs += delayMs;
+      options.onProgress?.(
+        `  ⏳ ${workerName} is uploaded but not yet visible; waiting ${(delayMs / 1000).toFixed(1)}s...`
+      );
+      await sleepForDeployment(options, delayMs);
+    }
+  }
+}
+
+/** The single active Version at 100% from `wrangler deployments list --json` output. */
+function parseActiveVersionFromDeploymentList(workerName: string, stdout: string): string {
+  const deployments = JSON.parse(stdout) as WranglerDeploymentListItem[];
+  const activeDeployment = deployments.at(-1);
+  const activeVersions = (activeDeployment?.versions ?? []).filter(
+    (version) =>
+      typeof version.version_id === 'string' &&
+      typeof version.percentage === 'number' &&
+      version.percentage > 0
+  );
+  if (activeVersions.length === 0) {
+    throw new Error(`No active baseline deployment found for ${workerName}`);
+  }
+  if (activeVersions.length !== 1 || Math.abs((activeVersions[0].percentage ?? 0) - 100) > 0.001) {
+    throw new Error(
+      `Deployment lease for ${workerName} requires one active source version at 100%; found ${activeVersions
+        .map((version) => `${version.version_id}@${version.percentage}%`)
+        .join(', ')}`
+    );
+  }
+  return activeVersions[0].version_id as string;
 }
 
 function sourceVersionFromSnapshot(workerName: string, snapshot: WorkerTrafficSnapshot): string {
@@ -3143,7 +3463,9 @@ async function closeWorkerDeploymentLeaseSession(
   return takenOver;
 }
 
-async function authorizeWorkerMutation(
+const authorizeWorkerMutation = workerStep(authorizeWorkerMutationUntimed);
+
+async function authorizeWorkerMutationUntimed(
   context: WorkerDeploymentContext,
   options: DeployOptions,
   throttle: DeploymentThrottle
@@ -3490,8 +3812,58 @@ export async function deployParallel(
   return (await deployAll(options, components)).results;
 }
 
-/** Deploy all selected workers with a bounded dependency DAG. */
+/**
+ * The step name of one `deployAll` call. `update` deploys ar-control first and the rest after it,
+ * so a call for a single Worker is named after that Worker to keep the two apart.
+ */
+export function deployAllPhaseName(
+  options: Pick<DeployOptions, 'dryRun'>,
+  enabledComponents?: readonly WorkerComponent[]
+): string {
+  const only = enabledComponents?.length === 1 ? enabledComponents[0] : undefined;
+  if (options.dryRun) {
+    return only ? `Planning ${only} deployment (dry run)` : 'Planning Worker deployment (dry run)';
+  }
+  return only ? `Deploying ${only}` : 'Deploying API Workers';
+}
+
+/**
+ * Deploy all selected workers with a bounded dependency DAG. Timed as one step of the running
+ * command, with each Worker's own time (see `phase-timings.ts`).
+ */
 export async function deployAll(
+  options: DeployOptions,
+  enabledComponents?: WorkerComponent[]
+): Promise<DeploymentSummary> {
+  const phase = beginPhase(deployAllPhaseName(options, enabledComponents));
+  const clock: WorkerWorkClock = { totals: new Map(), running: new Map() };
+  try {
+    const summary = await workerWorkClock.run(clock, () =>
+      deployAllUntimed(options, enabledComponents)
+    );
+    summary.workerWorkMs = Object.fromEntries(clock.totals);
+    const timed = summary.results
+      .map((result) => ({ result, ms: clock.totals.get(result.component) }))
+      .filter((entry): entry is { result: DeployResult; ms: number } => entry.ms !== undefined)
+      .sort((a, b) => b.ms - a.ms);
+    if (timed.length > 0) {
+      options.onProgress?.('Time per Worker, its own steps (slowest first):');
+      for (const { result, ms } of timed) {
+        options.onProgress?.(
+          `  ${result.component}: ${formatDuration(ms)}${result.success ? '' : ' (failed)'}`
+        );
+      }
+    }
+    for (const result of summary.results) setWorkerTimingResult(result.component, result.success);
+    phase.end(summary.failedCount > 0 ? 'failed' : 'ok');
+    return summary;
+  } catch (error) {
+    phase.end('failed');
+    throw error;
+  }
+}
+
+async function deployAllUntimed(
   options: DeployOptions,
   enabledComponents?: WorkerComponent[]
 ): Promise<DeploymentSummary> {
@@ -3553,6 +3925,7 @@ export async function deployAll(
   }
   const authBootstrapConfig = initialAuthBootstrapConfig(options, components, strategy);
   const bridgeBootstrapConfig = initialBridgeBootstrapConfig(options, components, strategy);
+  const vcBootstrapConfig = initialVcBootstrapConfig(options, components, strategy);
   const throttle = makeThrottle(options);
 
   options.onProgress?.('Starting Authrim deployment...\n');
@@ -3626,6 +3999,11 @@ export async function deployAll(
         if (component === 'ar-management' && bridgeBootstrapConfig) {
           options.onProgress?.(
             '  [DRY RUN] Would redeploy ar-bridge with EXTERNAL_IDP_ACCOUNT_PROVISIONER after ar-management'
+          );
+        }
+        if (component === 'ar-management' && vcBootstrapConfig) {
+          options.onProgress?.(
+            '  [DRY RUN] Would redeploy ar-vc with ADMIN_CREDENTIAL_ELIGIBILITY after ar-management'
           );
         }
         return {
@@ -3932,6 +4310,8 @@ export async function deployAll(
       let fullAuthResult: DeployResult | undefined;
       let bootstrapBridgeResult: DeployResult | undefined;
       let fullBridgeResult: DeployResult | undefined;
+      let bootstrapVcResult: DeployResult | undefined;
+      let fullVcResult: DeployResult | undefined;
       resultMap = await runDependencyScheduler(components, options, throttle, async (component) => {
         const failure = validationFailures.get(component);
         if (failure) {
@@ -3970,10 +4350,21 @@ export async function deployAll(
           );
           return bootstrapBridgeResult;
         }
+        if (component === 'ar-vc' && vcBootstrapConfig) {
+          options.onProgress?.(
+            'Deploying initial ar-vc bootstrap without ADMIN_CREDENTIAL_ELIGIBILITY...'
+          );
+          bootstrapVcResult = await deployWorkerDirect(
+            contexts.get(component)!,
+            { ...options, configFile: vcBootstrapConfig },
+            throttle
+          );
+          return bootstrapVcResult;
+        }
         const result = await deployWorkerDirect(contexts.get(component)!, options, throttle);
         if (
           component !== 'ar-management' ||
-          (!authBootstrapConfig && !bridgeBootstrapConfig) ||
+          (!authBootstrapConfig && !bridgeBootstrapConfig && !vcBootstrapConfig) ||
           !result.success
         ) {
           return result;
@@ -4026,6 +4417,29 @@ export async function deployAll(
               success: false,
               trafficCommitted: true,
               error: `Management deployed, but full Auth redeploy failed: ${promoted.error || 'unknown error'}`,
+            };
+          }
+        }
+        if (vcBootstrapConfig) {
+          options.onProgress?.(
+            'Redeploying ar-vc with the ADMIN_CREDENTIAL_ELIGIBILITY binding...'
+          );
+          const promotedVc = await deployWorkerDirect(contexts.get('ar-vc')!, options, throttle);
+          if (promotedVc.success) {
+            fullVcResult = promotedVc;
+          } else {
+            fullVcResult = {
+              ...promotedVc,
+              success: false,
+              trafficCommitted: true,
+              deployedAt: bootstrapVcResult?.deployedAt,
+              error: `Initial VC bootstrap is still active; full VC redeploy failed: ${promotedVc.error || 'unknown error'}`,
+            };
+            return {
+              ...result,
+              success: false,
+              trafficCommitted: true,
+              error: `Management deployed, but full VC redeploy failed: ${promotedVc.error || 'unknown error'}`,
             };
           }
         }
@@ -4128,6 +4542,27 @@ export async function deployAll(
             error:
               bootstrapBridgeResult?.error ||
               'Initial Bridge bootstrap remains active because Management or full Bridge deployment did not complete',
+          }
+        );
+      }
+      if (vcBootstrapConfig) {
+        resultMap.set(
+          'ar-vc',
+          fullVcResult ?? {
+            ...(bootstrapVcResult ??
+              makeSkippedResult(
+                'ar-vc',
+                options,
+                'Initial VC bootstrap did not complete',
+                contexts.get('ar-vc')
+              )),
+            success: false,
+            trafficCommitted:
+              bootstrapVcResult?.success === true || bootstrapVcResult?.trafficCommitted === true,
+            error:
+              bootstrapVcResult?.success === true
+                ? 'Initial VC bootstrap is active, but Management did not complete the full VC redeploy'
+                : bootstrapVcResult?.error || 'Initial VC bootstrap did not complete',
           }
         );
       }
@@ -4284,6 +4719,7 @@ export async function loadDeploySecretsFromKeys(
     targetWorkers.flatMap((worker) =>
       getSecretNamesForWorker(worker, {
         logArchive: Boolean(context && generatedWorkerLogArchiveMode(worker, context)),
+        logArchiveCold: Boolean(context && generatedWorkerLogArchiveCold(worker, context)),
         replicationWriter: options.replicationWriter,
       })
     )
@@ -4314,26 +4750,62 @@ export async function loadDeploySecretsFromKeys(
       }
       continue;
     }
+    if (CHECKED_LOG_ARCHIVE_TOKENS.has(secretName)) {
+      // Same precedence as provisioning: the environment override wins over the key file.
+      const fromEnvironment = process.env[secretName]?.trim();
+      if (fromEnvironment) {
+        secrets[secretName] = assertColdTokenShape(fromEnvironment);
+        continue;
+      }
+    }
     const fileName = SECRET_KEY_FILES[secretName];
     if (!fileName) {
       continue;
     }
     const filePath = keysDir ? join(keysDir, fileName) : undefined;
-    if (filePath && existsSync(filePath)) {
-      const value = await readFile(filePath, 'utf-8');
+    if (
+      filePath &&
+      (existsSync(filePath) ||
+        // A dangling link is a misconfigured file, not an absent one.
+        (CHECKED_LOG_ARCHIVE_TOKENS.has(secretName) &&
+          lstatSync(filePath, { throwIfNoEntry: false }) !== undefined))
+    ) {
+      // The cold token takes the same private-file checks (no symlink, owner-only) as provisioning.
+      const value = CHECKED_LOG_ARCHIVE_TOKENS.has(secretName)
+        ? ((await readPrivateFileSecurely(filePath, {
+            maxBytes: 16 * 1024,
+            invalidError: 'log_archive_secret_file_invalid',
+            permissionsError: 'log_archive_secret_file_permissions_invalid',
+          })) ?? '')
+        : await readFile(filePath, 'utf-8');
       if (!value.trim()) {
         // An explicit but blank key file is a mistake, never "leave the Worker's secret as is".
         throw new Error(`deploy_secret_file_blank:${fileName}`);
       }
+      // A cold token with a line break would fail only at runtime, and must never reach an error text.
+      if (CHECKED_LOG_ARCHIVE_TOKENS.has(secretName)) assertColdTokenShape(value.trim());
       // A Lookup HMAC key file may end in a newline (editors and `echo` add one). Control's
       // fingerprint covers the key without surrounding whitespace, and the runtime hashes the
       // secret exactly as delivered, so the trimmed key is what must be distributed.
       secrets[secretName] =
         LOOKUP_HMAC_SECRET_NAME.test(secretName) ||
-        secretName === 'AUTHRIM_REPLICATION_WRITER_SECRET'
+        secretName === 'AUTHRIM_REPLICATION_WRITER_SECRET' ||
+        CHECKED_LOG_ARCHIVE_TOKENS.has(secretName)
           ? value.trim()
           : value;
     }
+  }
+  if (keysDir) {
+    // The HAIP x5c CA files are all-or-nothing and must be one generation.
+    const read = async (name: string): Promise<string | undefined> => {
+      const path = join(keysDir, name);
+      return existsSync(path) ? readFile(path, 'utf-8') : undefined;
+    };
+    assertVcCaFilesConsistent({
+      privateKeyPem: await read('vc_issuing_ca_private.pem'),
+      certificateBase64: await read('vc_issuing_ca_certificate.b64.txt'),
+      fingerprints: await read('vc_x5c_issuing_ca_sha256.txt'),
+    });
   }
   return secrets;
 }
@@ -4458,6 +4930,80 @@ export const UI_WORKER_COMPONENTS: UiWorkerComponent[] = ['ar-admin-ui', 'ar-log
 export interface UiWorkerBindingTargets {
   loginUi: boolean;
   adminUi: boolean;
+}
+
+/**
+ * A UI Worker's `wrangler deploy` committed its upload but the post-upload readback said the
+ * Worker does not exist (fresh-Worker propagation lag). Wrangler stopped before applying routes
+ * and custom domains. Adopt the live Version, journal ownership, then apply only the triggers.
+ * Failures here are not retryable: the upload is live and a replay could not be proven safe.
+ */
+async function recoverUiWorkerAfterReadbackNotFound(
+  uiWorkerName: string,
+  uiDir: string,
+  options: DeployOptions,
+  throttle: DeploymentThrottle,
+  onActiveVersion: (versionId: string) => void
+): Promise<string> {
+  try {
+    const activeVersionId = await retryWhileFreshWorkerInvisible(
+      uiWorkerName,
+      options,
+      async () => {
+        const listed = await runWithAdaptiveRetry(
+          `Reading current deployment for ${uiWorkerName}`,
+          options,
+          throttle,
+          () =>
+            execa(
+              'pnpm',
+              ['exec', 'wrangler', 'deployments', 'list', '--json', '--config', 'wrangler.toml'],
+              {
+                cwd: uiDir,
+                reject: true,
+                cancelSignal: options.signal,
+                env: { WRANGLER_LOG: 'log' },
+              }
+            )
+        );
+        return parseActiveVersionFromDeploymentList(uiWorkerName, String(listed.stdout));
+      }
+    );
+    onActiveVersion(activeVersionId);
+    await options.workerScriptOwnership?.checkpointCommittedVersion(uiWorkerName, activeVersionId);
+    await options.workerScriptOwnership?.captureAfterMutation(uiWorkerName);
+    options.onProgress?.(
+      `  ⏳ ${uiWorkerName} code is active; retrying only its failed triggers...`
+    );
+    await retryWhileFreshWorkerInvisible(uiWorkerName, options, () =>
+      runWithAdaptiveRetry(
+        `Applying UI Worker triggers ${uiWorkerName}`,
+        options,
+        throttle,
+        async () => {
+          await assertDeployConfigLockProof(options);
+          await options.workerScriptOwnership?.assertBeforeMutation(uiWorkerName);
+          const result = await execa(
+            'pnpm',
+            ['exec', 'wrangler', 'triggers', 'deploy', '--config', 'wrangler.toml'],
+            { cwd: uiDir, reject: true, cancelSignal: options.signal }
+          );
+          await assertDeployConfigLockProofAfterMutation(options);
+          return result;
+        }
+      )
+    );
+    options.onProgress?.(
+      `  ✓ ${uiWorkerName} triggers reconciled without replaying the Worker upload`
+    );
+    return activeVersionId;
+  } catch (recoveryError) {
+    throw new NonRetryableDeploymentError(
+      `Partial trigger deployment recovery failed for ${uiWorkerName}: ${sanitizeDeploymentErrorMessage(
+        getErrorText(recoveryError)
+      )}`
+    );
+  }
 }
 
 async function cloudflareWorkerHasActiveDeployment(
@@ -4620,6 +5166,11 @@ export interface UiWorkerDeployResult {
 
 /** Options for deploying a single UI Worker component */
 export interface UiWorkerDeployOptions extends DeployOptions {
+  /**
+   * Time this deployment as its own step (default). Pass false when the caller already times the
+   * whole UI Worker step, so the timings do not list it twice. Per-Worker time is kept either way.
+   */
+  timePhase?: boolean;
   /** Reuse an existing UI build output. Wrangler config is still regenerated. */
   skipBuild?: boolean;
   /** UI Worker name (defaults to {env}-{component}) */
@@ -4708,7 +5259,30 @@ export function assertLoginUiBuildClientId(uiDir: string, expectedClientId: stri
  *
  * Deploys AdminUI/LoginUI as Workers static assets.
  */
+/** Deploy one UI Worker, timed as one step of the running command (see `phase-timings.ts`). */
 export async function deployUiWorkerComponent(
+  component: UiWorkerComponent,
+  options: UiWorkerDeployOptions
+): Promise<UiWorkerDeployResult> {
+  const phase =
+    options.timePhase === false
+      ? null
+      : beginPhase(`${options.dryRun ? 'Planning' : 'Deploying'} ${component}`);
+  // Counted as running from the start, so a command stopped part way still reports it.
+  const reported = beginWorkerTiming(component);
+  let success = false;
+  try {
+    const result = await deployUiWorkerComponentUntimed(component, options);
+    success = result.success;
+    return result;
+  } finally {
+    reported.end();
+    setWorkerTimingResult(component, success);
+    phase?.end(success ? 'ok' : 'failed');
+  }
+}
+
+async function deployUiWorkerComponentUntimed(
   component: UiWorkerComponent,
   options: UiWorkerDeployOptions
 ): Promise<UiWorkerDeployResult> {
@@ -4934,7 +5508,7 @@ export async function deployUiWorkerComponent(
                   cwd: uiDir,
                   reject: false,
                   cancelSignal: options.signal,
-                  env: { WRANGLER_OUTPUT_FILE_DIRECTORY: outputDirectory },
+                  env: { WRANGLER_OUTPUT_FILE_DIRECTORY: outputDirectory, WRANGLER_LOG: 'log' },
                 }
               );
             } catch (error) {
@@ -4953,6 +5527,21 @@ export async function deployUiWorkerComponent(
                   `  ✓ Adopted committed ${uiWorkerName} deployment ${structuredVersionId} after response loss`
                 );
                 return { stdout: '', adoptedVersionId: structuredVersionId };
+              }
+              if (isPostUploadWorkerReadbackNotFound(error, uiWorkerName)) {
+                // The upload committed before the readback failed: report it as live even if
+                // the recovery below cannot finish, so nothing replays it.
+                uiTrafficCommitted = true;
+                const adoptedVersionId = await recoverUiWorkerAfterReadbackNotFound(
+                  uiWorkerName,
+                  uiDir,
+                  uiDeployOptions,
+                  throttle,
+                  (versionId) => {
+                    uiCommittedVersionId = versionId;
+                  }
+                );
+                return { stdout: '', adoptedVersionId };
               }
               if (isProvenPreMutationDeploymentFailure(error) || classifyRetry(error) === 'fatal') {
                 throw error;
@@ -4982,6 +5571,19 @@ export async function deployUiWorkerComponent(
                   `  ✓ Adopted committed ${uiWorkerName} deployment ${structuredVersionId} after response loss`
                 );
                 return { stdout: '', adoptedVersionId: structuredVersionId };
+              }
+              if (isPostUploadWorkerReadbackNotFound(commandError, uiWorkerName)) {
+                uiTrafficCommitted = true;
+                const adoptedVersionId = await recoverUiWorkerAfterReadbackNotFound(
+                  uiWorkerName,
+                  uiDir,
+                  uiDeployOptions,
+                  throttle,
+                  (versionId) => {
+                    uiCommittedVersionId = versionId;
+                  }
+                );
+                return { stdout: '', adoptedVersionId };
               }
               if (
                 isProvenPreMutationDeploymentFailure(commandError) ||

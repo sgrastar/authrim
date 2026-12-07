@@ -39,7 +39,12 @@ export interface DraftEntry {
 export const DRAFT_PAGES: readonly DraftPage[] = [
 	{ id: 'authentication/methods', scope: 'tenant', note: 'A method × use matrix (dedicated UI).' },
 	{
-		id: 'authentication/staying-signed-in',
+		id: 'authentication/session-profiles',
+		scope: 'tenant',
+		note: 'A profile list (dedicated UI): Default is these settings of the tenant.'
+	},
+	{
+		id: 'authentication/logout',
 		scope: 'tenant',
 		note: 'A built page: these are its settings not yet applied (still read from the older logout settings).'
 	},
@@ -50,22 +55,19 @@ export const DRAFT_PAGES: readonly DraftPage[] = [
 		note: 'A built page: these are its settings not placed on it yet (the Artifact binding is not built).'
 	},
 	{ id: 'authentication/directory', scope: 'tenant' },
-	{ id: 'authentication/federation-trust', scope: 'tenant' },
 	{ id: 'authentication/protection', scope: 'tenant' },
-	{ id: 'authentication/ip-allowlist', scope: 'tenant' },
 	{
-		id: 'applications/defaults',
+		id: 'authentication/tokens',
 		title: 'App defaults',
 		proposed: true,
 		scope: 'tenant',
-		note: 'What every app of the tenant gets unless the app overrides it (oauth and security are tenant + app categories). Its own item under Applications, beside the service flows.'
+		note: 'What every app of the tenant gets unless the app overrides it (oauth and security are tenant + app categories). Under Authentication as Tokens and protocols, beside the profiles.'
 	},
 	{
 		id: 'applications/all',
 		scope: 'client',
 		note: 'One app’s own settings, in the app (RP) step of its service flow. Its defaults come from App defaults.'
 	},
-	{ id: 'access/attributes', scope: 'tenant' },
 	{ id: 'access/relationships', scope: 'tenant' },
 	{ id: 'access/policies', scope: 'tenant' },
 	{ id: 'access/roles', scope: 'tenant' },
@@ -73,28 +75,52 @@ export const DRAFT_PAGES: readonly DraftPage[] = [
 	{
 		id: 'access/mapping-sets',
 		scope: 'tenant',
-		note: 'The default Mapping Set is also set by the platform (Settings API, platform scope); a tenant value none refuses it.'
+		note: 'The default Mapping is also set by the platform (Settings API, platform scope); a tenant value none refuses it.'
 	},
 	{ id: 'users/lifecycle', scope: 'tenant' },
 	{ id: 'users/support', scope: 'tenant' },
-	{ id: 'customization/branding', scope: 'tenant' },
+	{
+		id: 'customization/branding',
+		scope: 'tenant',
+		note: 'A built page (the theme editor, with a live preview): the look of the sign-in screens is set by applying a theme, so its values are not offered as fields.'
+	},
 	{
 		id: 'customization/login-ui',
 		scope: 'tenant',
-		note: 'The theme editor (dedicated UI with a live preview).'
+		note: 'A built page (dedicated UI: the languages as choice grids, the lite Login UI with its own route, and the custom content blocks).'
 	},
 	{ id: 'customization/screens', scope: 'tenant' },
 	{ id: 'customization/account-page', scope: 'tenant' },
-	{ id: 'monitoring/diagnostics', scope: 'tenant' },
-	{ id: 'monitoring/log-settings', scope: 'tenant' },
-	{ id: 'monitoring/destinations', scope: 'tenant' },
+	{
+		id: 'monitoring/diagnostics',
+		scope: 'tenant',
+		proposed: true,
+		note: 'Not in the navigation until the page exists: diagnostic logging is a tenant setting with an export and a storage test, used for support and conformance testing.'
+	},
+	{
+		id: 'monitoring/log-settings',
+		scope: 'tenant',
+		proposed: true,
+		note: 'Not in the navigation until the page exists: logging policies route log types to destinations with lanes and fallbacks, which only matters once external destinations are in use.'
+	},
+	{
+		id: 'monitoring/destinations',
+		scope: 'tenant',
+		proposed: true,
+		note: 'Not in the navigation until the page exists: the destination registry (R2, S3, HTTP sinks, collectors) that logging policies refer to; built together with them.'
+	},
 	{ id: 'integrations/plugins', scope: 'tenant' },
 	{ id: 'settings/general', scope: 'tenant' },
 	{ id: 'settings/domains', scope: 'tenant' },
-	{ id: 'settings/signing-keys', scope: 'tenant' },
+	{ id: 'authentication/signing-keys', scope: 'tenant' },
 	{ id: 'settings/compliance', scope: 'tenant' },
-	{ id: 'settings/runtime', scope: 'tenant' },
-	{ id: 'settings/team', scope: 'tenant' },
+	{ id: 'monitoring/runtime', scope: 'tenant' },
+	{
+		id: 'settings/team',
+		scope: 'tenant',
+		note: 'A built page (Admin sign-in); the list of administrators is not built yet.'
+	},
+	{ id: 'settings/team-ip-allowlist', scope: 'tenant' },
 	{ id: 'plat-tenants/discovery', scope: 'platform' },
 	{
 		id: 'plat-tenants/bulk-apply',
@@ -102,6 +128,13 @@ export const DRAFT_PAGES: readonly DraftPage[] = [
 		proposed: true,
 		scope: 'platform',
 		note: 'Gives the same settings to several tenants: choose the settings and tenants, preview what changes, apply, and see the result for each tenant (POST /api/admin/settings/bulk-apply). The screen is built later; these are its limits.'
+	},
+	{
+		id: 'plat-tenants/capabilities',
+		title: 'Tenant capabilities',
+		proposed: true,
+		scope: 'platform',
+		note: 'Switches that turn a capability off for tenants (webhooks, dynamic client registration, external plugins, bulk jobs). Shown to platform administrators, who are exempt from them at the Admin API.'
 	},
 	{
 		id: 'plat-infra/scale',
@@ -133,6 +166,19 @@ function place(
 // ---------------------------------------------------------------------------------------------
 // Authentication
 
+place('authentication/session-profiles', 'Session profile', {
+	primary: ['session.default_ttl', 'session.refresh_default', 'oauth.sso_enabled'],
+	advanced: [
+		'session.ttl.passkey',
+		'session.ttl.email_code',
+		'session.ttl.directory_password',
+		'session.ttl.direct_auth',
+		'session.ttl.did',
+		'session.ttl.guest',
+		'session.ttl.passkey_registration',
+		'session.max_ttl'
+	]
+});
 place('authentication/methods', 'Sign-in methods', {
 	primary: [
 		'authentication-methods.passkey.login_enabled',
@@ -164,6 +210,9 @@ place('authentication/methods', 'Guests', {
 });
 place('authentication/methods', 'Invitations', {
 	primary: ['authentication-methods.invitation.email_verification']
+});
+place('authentication/methods', 'Sign-up', {
+	primary: ['authentication-methods.signup.flow_required']
 });
 place('authentication/methods', 'Authenticator app (TOTP)', {
 	advanced: [
@@ -215,11 +264,14 @@ place('authentication/social', 'Creating users on first sign-in', {
 		'external_idp.jit_update_fields',
 		'external_idp.jit_require_verified_email',
 		'external_idp.jit_allowed_provider_ids',
-		'external_idp.jit_default_role_id',
-		'external_idp.jit_join_all_matching_orgs',
-		'external_idp.jit_allow_user_without_org',
-		'external_idp.jit_allow_unverified_domain_mappings'
+		'external_idp.jit_default_role_id'
 	]
+});
+place('authentication/social', 'Provider callbacks', {
+	advanced: ['external_idp.signed_request_max_age_seconds']
+});
+place('authentication/social', 'Token revocation', {
+	advanced: ['external_idp.token_revocation_timeout_ms']
 });
 
 place('authentication/enterprise', 'SAML', {
@@ -231,9 +283,6 @@ place('authentication/directory', 'Directory password', {
 	primary: ['authentication-methods.directory_password.enabled']
 });
 
-place('authentication/protection', 'Failed sign-ins', {
-	primary: ['rate_limit.auth_max_failed_attempts']
-});
 place('authentication/protection', 'Bot protection', {
 	primary: [
 		'authentication-methods.human_verification.login_enabled',
@@ -244,6 +293,25 @@ place('authentication/protection', 'Bot protection', {
 		'authentication-methods.human_verification.provider'
 	]
 });
+place(
+	'authentication/protection',
+	'Lite Login UI proof of work',
+	{
+		advanced: [
+			'authentication-methods.human_verification.pow_max_number',
+			'authentication-methods.human_verification.pow_challenge_ttl',
+			'authentication-methods.human_verification.pow_issue_per_ip_per_minute',
+			'authentication-methods.human_verification.pow_issue_per_tenant_per_minute',
+			'authentication-methods.human_verification.lite_txn_per_ip_per_minute',
+			'authentication-methods.human_verification.lite_txn_per_tenant_per_minute',
+			'authentication-methods.human_verification.lite_txn_per_browser'
+		]
+	},
+	{
+		'authentication-methods.human_verification.pow_max_number':
+			'Used only while the tenant is in lite mode; provisional until measured on low-end phones.'
+	}
+);
 place('authentication/protection', 'API rate limits', {
 	advanced: [
 		'rate_limit.strict',
@@ -251,7 +319,10 @@ place('authentication/protection', 'API rate limits', {
 		'rate_limit.lenient',
 		'rate_limit.public_read',
 		'rate_limit.login_start',
-		'rate_limit.send_challenge'
+		'rate_limit.send_challenge',
+		'rate_limit.admin_write',
+		'rate_limit.email_tenant_hourly_max',
+		'rate_limit.email_deployment_hourly_max'
 	],
 	search: [
 		'rate_limit.strict_window_seconds',
@@ -261,14 +332,15 @@ place('authentication/protection', 'API rate limits', {
 		'rate_limit.login_start_window_seconds',
 		'rate_limit.send_challenge_window_seconds',
 		'rate_limit.loadtest',
-		'rate_limit.loadtest_window_seconds'
+		'rate_limit.loadtest_window_seconds',
+		'rate_limit.admin_write_window_seconds'
 	]
 });
 
 // ---------------------------------------------------------------------------------------------
 // Applications: the tenant's defaults for every app, and one app's own settings
 
-place('applications/defaults', 'Authorization requests', {
+place('authentication/tokens', 'Authorization requests', {
 	advanced: ['oauth.response_types_supported'],
 	search: [
 		'oauth.auth_code_ttl',
@@ -279,14 +351,14 @@ place('applications/defaults', 'Authorization requests', {
 		'oauth.par_fapi_ttl'
 	]
 });
-place('applications/defaults', 'Request objects by reference (request_uri)', {
+place('authentication/tokens', 'Request objects by reference (request_uri)', {
 	advanced: ['oauth.https_request_uri_enabled', 'oauth.https_request_uri_allowed_domains'],
 	search: ['oauth.https_request_uri_max_size', 'oauth.https_request_uri_timeout_ms']
 });
-place('applications/defaults', 'Sender-constrained tokens', {
+place('authentication/tokens', 'Sender-constrained tokens', {
 	advanced: ['security.dpop_nonce_resource_overrides']
 });
-place('applications/defaults', 'FAPI', {
+place('authentication/tokens', 'FAPI', {
 	advanced: ['security.fapi_client_assertion_audience', 'security.fapi_message_signing_enabled'],
 	search: [
 		'security.request_object_signing_algs',
@@ -297,13 +369,13 @@ place('applications/defaults', 'FAPI', {
 		'security.request_object_clock_skew_seconds'
 	]
 });
-place('applications/defaults', 'Rich authorization requests', {
+place('authentication/tokens', 'Rich authorization requests', {
 	advanced: ['feature.enable_rar']
 });
-place('applications/defaults', 'Machine-to-machine (client credentials)', {
+place('authentication/tokens', 'Machine-to-machine (client credentials)', {
 	primary: ['feature.enable_client_credentials']
 });
-place('applications/defaults', 'Token exchange', {
+place('authentication/tokens', 'Token exchange', {
 	advanced: [
 		'tokens.exchange_allowed_subject_token_types',
 		'feature.enable_id_jag',
@@ -317,19 +389,19 @@ place('applications/defaults', 'Token exchange', {
 		'tokens.id_jag_require_confidential_client'
 	]
 });
-place('applications/defaults', 'Tokens', {
+place('authentication/tokens', 'Tokens', {
 	advanced: ['oauth.userinfo_require_openid']
 });
-place('applications/defaults', 'Browser apps', {
+place('authentication/tokens', 'Browser apps', {
 	advanced: ['tenant.browser_public_client_mode']
 });
-place('applications/defaults', 'Token introspection', {
+place('authentication/tokens', 'Token introspection', {
 	advanced: ['tokens.introspection_strict_validation', 'tokens.introspection_expected_audience']
 });
-place('applications/defaults', 'Error responses', {
+place('authentication/tokens', 'Error responses', {
 	advanced: ['oauth.error_response_format', 'oauth.error_id_mode', 'oauth.error_locale']
 });
-place('applications/defaults', 'Device sign-in (Device Flow)', {
+place('authentication/tokens', 'Device sign-in (Device Flow)', {
 	advanced: [
 		'device_flow.expires_in',
 		'device_flow.user_code_charset',
@@ -345,7 +417,7 @@ place('applications/defaults', 'Device sign-in (Device Flow)', {
 		'device_flow.max_interval'
 	]
 });
-place('applications/defaults', 'Backchannel sign-in (CIBA)', {
+place('authentication/tokens', 'Backchannel sign-in (CIBA)', {
 	advanced: ['ciba.expires_in', 'ciba.binding_message_required', 'ciba.user_code_enabled'],
 	search: [
 		'ciba.poll_interval',
@@ -360,7 +432,7 @@ place('applications/defaults', 'Backchannel sign-in (CIBA)', {
 		'ciba.push_notification_timeout_ms'
 	]
 });
-place('applications/defaults', 'Dynamic client registration', {
+place('authentication/tokens', 'Dynamic client registration', {
 	primary: ['dcr.enabled'],
 	advanced: [
 		'dcr.require_initial_access_token',
@@ -370,7 +442,7 @@ place('applications/defaults', 'Dynamic client registration', {
 		'dcr.default_resource'
 	]
 });
-place('applications/defaults', 'Discovery document', {
+place('authentication/tokens', 'Discovery document', {
 	search: [
 		'discovery.claims_supported',
 		'discovery.acr_values_supported',
@@ -406,30 +478,18 @@ place(
 // ---------------------------------------------------------------------------------------------
 // Access control
 
-place('access/attributes', 'Attribute-based access (ABAC)', {
-	primary: ['feature.enable_abac'],
-	advanced: ['feature.enable_verified_attributes']
-});
-place('access/relationships', 'Relationship-based access (ReBAC)', {
-	primary: ['feature.enable_rebac']
-});
+// The ABAC and ReBAC switches, the verified-attributes switch, the Check API's audience and switch,
+// the dynamic group freshness, the RBAC claims and the per-resource (ID-level) permissions switch
+// are on Settings → Authorization (placement.ts, AUTHORIZATION). `feature.enable_abac` alone turns
+// the tenant's policy rules on (there is no separate custom-rules switch).
 place('access/policies', 'Policies', {
-	primary: ['feature.enable_custom_rules'],
-	advanced: [
-		'feature.enable_policy_logging',
-		'feature.enable_policy_embedding',
-		'feature.enable_id_level_permissions',
-		'feature.enable_check_api'
-	],
+	advanced: ['feature.enable_policy_logging', 'feature.enable_policy_embedding'],
 	search: [
 		'limits.max_embedded_permissions',
 		'limits.max_resource_permissions',
 		'limits.check_api_batch_size',
 		'feature.enable_ai_ephemeral_auth'
 	]
-});
-place('access/roles', 'Roles in tokens', {
-	advanced: ['tokens.rbac_id_token_claims', 'tokens.rbac_access_token_claims']
 });
 place('access/schema-setting', 'Custom claims', {
 	advanced: [
@@ -451,6 +511,16 @@ place('users/lifecycle', 'Guest accounts', {
 		'account-lifecycle.guest.upgrade_hold_minutes'
 	]
 });
+place('users/lifecycle', 'Unfinished sign-ups', {
+	primary: [
+		'account-lifecycle.registration.cleanup_enabled',
+		'account-lifecycle.registration.pending_ttl_hours'
+	],
+	advanced: [
+		'account-lifecycle.registration.cleanup_max_per_run',
+		'account-lifecycle.registration.cleanup_time_budget_seconds'
+	]
+});
 place('users/lifecycle', 'Deleted accounts', {
 	primary: [
 		'account-lifecycle.deletion.tombstone_retention_days',
@@ -468,79 +538,167 @@ place('customization/branding', 'Brand', {
 	primary: [
 		'tenant.logo_uri',
 		'login-ui.brand_name',
+		'login-ui.header_name',
 		'login-ui.logo_url',
 		'login-ui.logo_display',
 		'login-ui.favicon_url'
 	],
 	advanced: ['login-ui.brand_panel_title', 'login-ui.brand_panel_text']
 });
-place('customization/login-ui', 'Theme', {
-	primary: [
+// The look of the sign-in screens is a theme's: the theme editor (Branding) edits these values
+// and applying a theme writes them (LOGIN_UI_THEME_KEYS; a key the theme has no value for is
+// cleared). They are not offered as plain fields anywhere else.
+place(
+	'customization/branding',
+	'Theme values',
+	{
+		hidden: [
+			'login-ui.auth_switch_link_enabled',
+			'login-ui.theme_fixed',
+			'login-ui.powered_by_enabled',
+			'login-ui.logo_layout',
+			'login-ui.split_background_mode',
+			'login-ui.login_panel_background_color',
+			'login-ui.login_panel_background_gradient_color'
+		]
+	},
+	{
+		'login-ui.auth_switch_link_enabled':
+			'A theme key, set in the theme editor (Look → Layout: offer the sign-in / sign-up switch).',
+		'login-ui.theme_fixed':
+			'A theme key, set in the theme editor (Look → Layout: keep this mode, with a fixed mode).',
+		'login-ui.powered_by_enabled':
+			'A theme key, set in the theme editor (Content → Footer: show the footer text).',
+		'login-ui.logo_layout':
+			'A theme key the editor has no control for: it lays out the in-card header only (header_style other than bar), and the editor always writes the bar header.',
+		'login-ui.split_background_mode':
+			'A theme key, set in the theme editor (Layout → Split panel: background picture; "panel" is an older value the screens show as "shared").',
+		'login-ui.login_panel_background_color':
+			'A theme key, set in the theme editor (Layout → Split panel: form side colour, with "brand side only").',
+		'login-ui.login_panel_background_gradient_color':
+			'A theme key, set in the theme editor (Layout → Split panel: gradient end colour, with "brand side only").'
+	}
+);
+place('customization/branding', 'Theme values', {
+	hidden: [
 		'login-ui.theme',
-		'login-ui.theme_template',
-		'login-ui.page_layout',
+		'login-ui.template',
+		'login-ui.palette',
 		'login-ui.font_family',
-		'login-ui.font_scale'
-	],
-	search: ['login-ui.thumbnail_url']
-});
-place('customization/login-ui', 'Colours', {
-	advanced: [
+		'login-ui.font_scale',
 		'login-ui.background_color',
 		'login-ui.accent_color',
 		'login-ui.title_color',
 		'login-ui.text_color',
-		'login-ui.copy_color'
-	]
-});
-place('customization/login-ui', 'Layout', {
-	advanced: [
+		'login-ui.copy_color',
+		'login-ui.form_area_color',
+		'login-ui.brand_panel_background_color',
+		'login-ui.field_color',
+		'login-ui.secondary_button_color',
+		'login-ui.theme_toggle_background_color',
+		'login-ui.language_select_background_color',
+		'login-ui.link_color',
+		'login-ui.header_background_color',
+		'login-ui.header_text_color',
+		'login-ui.footer_background_color',
+		'login-ui.footer_text_color',
+		'login-ui.dark_colors',
+		'login-ui.dark_images',
 		'login-ui.header_enabled',
 		'login-ui.subtitle_enabled',
 		'login-ui.footer_enabled',
-		'login-ui.powered_by_enabled',
-		'login-ui.auth_switch_link_enabled',
 		'login-ui.topbar_position',
 		'login-ui.theme_toggle_enabled',
 		'login-ui.language_select_enabled',
-		'login-ui.language_switcher_position',
 		'login-ui.header_style',
 		'login-ui.footer_style',
-		'login-ui.logo_layout',
-		'login-ui.background_image_url'
-	]
-});
-place('customization/login-ui', 'Split layout', {
-	advanced: [
+		'login-ui.header_align',
+		'login-ui.footer_align',
+		'login-ui.form_frame',
+		'login-ui.background_image_url',
+		'login-ui.background_image_opacity',
+		'login-ui.background_image_dark_dim',
+		'login-ui.background_image_grayscale',
+		'login-ui.background_image_filters',
 		'login-ui.split_frame',
 		'login-ui.split_panel_side',
 		'login-ui.split_panel_width',
-		'login-ui.split_background_mode',
-		'login-ui.login_panel_background_color',
-		'login-ui.login_panel_background_gradient_color',
 		'login-ui.login_panel_background_opacity',
+		'login-ui.login_panel_background_dark_dim',
+		'login-ui.login_panel_background_grayscale',
+		'login-ui.login_panel_background_filters',
 		'login-ui.login_panel_background_image_url',
 		'login-ui.brand_content_mode',
 		'login-ui.brand_position',
-		'login-ui.brand_align'
-	]
-});
-place('customization/login-ui', 'Text', {
-	advanced: [
+		'login-ui.brand_align',
+		'login-ui.brand_panel_logo_display',
+		'login-ui.brand_panel_image_url',
+		'login-ui.brand_panel_image_opacity',
+		'login-ui.brand_panel_image_dark_dim',
+		'login-ui.brand_panel_image_grayscale',
+		'login-ui.brand_panel_image_filters',
 		'login-ui.header_text',
 		'login-ui.text_localizations',
 		'login-ui.footer_text',
 		'login-ui.footer_links',
-		'login-ui.custom_blocks'
+		'login-ui.custom_css'
 	]
 });
-place('customization/login-ui', 'Languages', {
-	primary: ['login-ui.supported_locales', 'login-ui.default_locale'],
-	advanced: ['login-ui.primary_locales', 'login-ui.show_english_language_names']
-});
-place('customization/login-ui', 'Custom CSS and themes', {
-	advanced: ['login-ui.custom_css', 'login-ui.custom_themes']
-});
+// The Login UI page (a dedicated UI: choice grids, with the default language locked on).
+place(
+	'customization/login-ui',
+	'Languages',
+	{
+		primary: ['login-ui.supported_locales', 'login-ui.default_locale'],
+		advanced: ['login-ui.primary_locales', 'login-ui.show_english_language_names']
+	},
+	{
+		'login-ui.primary_locales':
+			'A JSON array; null means the most spoken of the languages shown. Offered from 11 languages shown, up to 6.'
+	}
+);
+place(
+	'hidden',
+	'Login UI (no longer read)',
+	{
+		hidden: [
+			'login-ui.language_switcher_position',
+			'login-ui.thumbnail_url',
+			'login-ui.theme_template',
+			'login-ui.page_layout',
+			'login-ui.custom_themes'
+		]
+	},
+	{
+		'login-ui.language_switcher_position':
+			'Fallback for topbar_position, which every theme writes: no effect once a theme is applied.',
+		'login-ui.thumbnail_url': 'The previous Admin UI’s theme preview image; the console has none.',
+		'login-ui.theme_template': 'Deprecated: replaced by palette.',
+		'login-ui.page_layout': 'Deprecated: replaced by template.',
+		'login-ui.custom_themes':
+			'The previous Admin UI’s store of duplicated themes; saved themes have their own API.'
+	}
+);
+place(
+	'customization/login-ui',
+	'Custom content',
+	{ primary: ['login-ui.custom_blocks'] },
+	{
+		'login-ui.custom_blocks':
+			'A JSON array edited as rows on the page (place, kind, text or address); the Login UI draws the blocks around the form, header and footer.'
+	}
+);
+place(
+	'customization/login-ui',
+	'Lite Login UI',
+	{ primary: ['login-ui.lite_mode', 'login-ui.lite_logo'] },
+	{
+		'login-ui.lite_mode':
+			'Switched with PUT /api/admin/login-ui/lite-mode (a compatibility check, then the policy); the settings PATCH refuses it. The page shows the readiness issues from the GET of that route.',
+		'login-ui.lite_logo':
+			'A still PNG or WebP of at most 8 KB and 640x160 px, saved as a data: URI with the page’s other settings.'
+	}
+);
 place('customization/screens', 'Screen flows', {
 	primary: ['feature.enable_flow_engine'],
 	advanced: [
@@ -571,6 +729,8 @@ place(
 			'login-entry.app_login_redirect_uri',
 			'login-entry.app_login_final_return_to',
 			'login-entry.app_login_scope',
+			'login-entry.saml_login_sp_entity_id',
+			'login-entry.saml_login_relay_state',
 			'security.trusted_redirect_origins'
 		]
 	},
@@ -613,8 +773,20 @@ place('monitoring/log-settings', 'Permission check logs', {
 	],
 	search: ['audit.check_api_mode']
 });
-place('monitoring/log-settings', 'Log storage', {
-	primary: ['log-storage.d1_retention_days']
+place('monitoring/log-settings', 'Console notices', {
+	advanced: ['admin-notices.retention_days']
+});
+// What tenants may do with the platform's profiles (its own page comes with the platform
+// profile screens).
+place('authentication/methods', 'Platform profiles', {
+	advanced: [
+		'profiles.method.tenant_change_allowed',
+		'profiles.method.tenant_create_allowed',
+		'profiles.session.tenant_change_allowed',
+		'profiles.session.tenant_create_allowed',
+		'profiles.method.default_locked',
+		'profiles.session.default_locked'
+	]
 });
 place(
 	'monitoring/destinations',
@@ -637,11 +809,11 @@ place(
 
 place(
 	'access/mapping-sets',
-	'Default Mapping Set',
+	'Default Mapping',
 	{ primary: ['identity_mapping.oidc_default_set_id'] },
 	{
 		'identity_mapping.oidc_default_set_id':
-			'Applied to apps that name no Mapping Set of their own (ID token, UserInfo and the consent screen). Unset means no mapping applies; a tenant value none means: do not use the platform default either. A value that cannot be used stops those apps from signing in. Should become a picker of active Mapping Sets, with the apps it would affect.'
+			'Applied to apps that name no Mapping of their own (ID token, UserInfo and the consent screen). Unset means no mapping applies; a tenant value none means: do not use the platform default either. A value that cannot be used stops those apps from signing in. Should become a picker of active Mappings, with the apps it would affect.'
 	}
 );
 
@@ -665,7 +837,7 @@ place('settings/compliance', 'Audit and data residency', {
 	]
 });
 place(
-	'settings/runtime',
+	'monitoring/runtime',
 	'Conformance testing',
 	{ advanced: ['feature.conformance_enabled'] },
 	{
@@ -673,7 +845,7 @@ place(
 			'OpenID certification runs only; should it be a platform-only switch?'
 	}
 );
-place('authentication/staying-signed-in', 'Logout channels and webhook', {
+place('authentication/logout', 'Logout channels and webhook', {
 	advanced: [
 		'session.backchannel_enabled',
 		'session.frontchannel_enabled',
@@ -688,37 +860,41 @@ place('authentication/staying-signed-in', 'Logout channels and webhook', {
 		'session.logout_webhook_include_sid'
 	]
 });
-place('settings/team', 'Admin sign-in', {
-	advanced: ['session.ttl.admin_passkey']
-});
 
 // ---------------------------------------------------------------------------------------------
 // Platform
 
-place('plat-tenants/discovery', 'Finding the tenant', {
-	primary: ['login-entry.mode', 'login-entry.discovery_methods', 'login-entry.selection_policy'],
-	advanced: [
-		'login-entry.override_enabled',
-		'login-entry.email_resolution_policy',
-		'login-entry.allow_manual_tenant_entry',
-		'login-entry.remember_last_tenant',
-		'login-entry.redirect_default_login_to_discovery',
-		'login-entry.require_common_discovery_before_login',
-		'login-entry.skip_discovery_if_only_one_tenant',
-		'login-entry.redirect_tenant_discover_to_common_entry'
-	]
-});
-place('plat-tenants/discovery', 'Discovery screen', {
-	primary: ['tenant-discovery-ui.inherit_from_login_ui'],
-	advanced: [
-		'tenant-discovery-ui.override_enabled',
-		'tenant-discovery-ui.theme',
-		'tenant-discovery-ui.brand_name',
-		'tenant-discovery-ui.logo_url',
-		'tenant-discovery-ui.page_title',
-		'tenant-discovery-ui.kicker_text',
-		'tenant-discovery-ui.title_text',
-		'tenant-discovery-ui.subtitle_text'
+// `plat-tenants/discovery` is built: `TENANT_DISCOVERY` in placement.ts (`login-entry.mode` and
+// its two companions stay on Settings → General, platform part). Two switches the login UI does
+// not read yet stay out of the page until it does (see NOT_APPLIED in effect.ts).
+place(
+	'plat-tenants/discovery',
+	'Finding the tenant',
+	{
+		advanced: [
+			'login-entry.allow_manual_tenant_entry',
+			'login-entry.redirect_default_login_to_discovery'
+		]
+	},
+	{
+		'login-entry.allow_manual_tenant_entry':
+			'The tenant-finding page offers typing a code or slug by the discovery methods alone; this switch is stored but not read. Offered once the login UI reads it.',
+		'login-entry.redirect_default_login_to_discovery':
+			"The common entry's /login always sends a fresh visit on to tenant finding; this switch is stored but not read. Offered once the login UI reads it."
+	}
+);
+place('plat-tenants/capabilities', 'What tenants may use', {
+	primary: [
+		'tenant_capabilities.webhooks',
+		'tenant_capabilities.dynamic_client_registration',
+		'tenant_capabilities.external_plugins',
+		'tenant_capabilities.bulk_jobs',
+		'tenant_capabilities.admin_sent_email',
+		'tenant_capabilities.machine_credentials',
+		'tenant_capabilities.email_provider_config',
+		'tenant_capabilities.directory_connectors',
+		'tenant_capabilities.external_identity_providers',
+		'tenant_capabilities.saml_metadata_url'
 	]
 });
 place(
@@ -737,7 +913,7 @@ place(
 
 place(
 	'plat-infra/scale',
-	'Mapping Set usage search',
+	'Mapping usage search',
 	{
 		search: [
 			'identity_mapping.reference_scan_tenant_limit',
@@ -748,7 +924,7 @@ place(
 	},
 	{
 		'identity_mapping.reference_scan_tenant_limit':
-			'Platform setting only. How many tenants are read when looking for what uses a platform Mapping Set; more tenants than this and a deletion or switch-off is refused.',
+			'Platform setting only. How many tenants are read when looking for what uses a platform Mapping; more tenants than this and a deletion or switch-off is refused.',
 		'identity_mapping.reference_scan_row_limit':
 			'Platform setting only. Rows read from one place before it is cut off and the count is given as a lower bound.',
 		'identity_mapping.reference_scan_concurrency':
@@ -758,11 +934,46 @@ place(
 	}
 );
 
+place(
+	'plat-infra/scale',
+	'Backups',
+	{
+		advanced: [
+			'tenant_backup.boundary_deadline',
+			'tenant_backup.export_notice_ttl',
+			'tenant_backup.export_notice_max_wait'
+		]
+	},
+	{
+		'tenant_backup.boundary_deadline':
+			'Platform setting only. Writes stop only until the snapshot is taken; the window is how long they may stay stopped if a backup stops partway.',
+		'tenant_backup.export_notice_ttl':
+			'Platform setting only. Only scheduled background work pauses; requests from users are never paused.',
+		'tenant_backup.export_notice_max_wait':
+			'Platform setting only. After this wait the backup takes its snapshot as it would without a notice.'
+	}
+);
+
 // ---------------------------------------------------------------------------------------------
 // Not shown: deploy-time, in development, and duplicates
 
 place('hidden', 'Deploy-time or internal', {
-	hidden: ['tenant.user_id_format']
+	// Turned on through the Admin API once the cold transfer is on and late rows are re-copied.
+	hidden: [
+		'tenant.user_id_format',
+		'log-storage.archive_cold_read',
+		'log-storage.archive_cold_transfer'
+	]
+});
+place('hidden', 'Kept by the profile screens', {
+	hidden: [
+		'authentication-methods.default_profile.base_version',
+		'session.default_profile.base_version',
+		// The older single switch of each method: removed by "back to the platform's".
+		'authentication-methods.passkey.enabled',
+		'authentication-methods.email_otp.enabled',
+		'authentication-methods.totp.enabled'
+	]
 });
 place('hidden', 'Kept by the theme and account page editors', {
 	hidden: [
@@ -774,7 +985,9 @@ place('hidden', 'Kept by the theme and account page editors', {
 		'login-ui.account_page_draft',
 		'login-ui.account_page_published',
 		'login-ui.account_page_published_version',
-		'login-ui.account_page_published_at'
+		'login-ui.account_page_published_at',
+		'login-ui.active_theme_id',
+		'login-ui.active_theme_version'
 	]
 });
 

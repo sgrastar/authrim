@@ -38,6 +38,8 @@ import {
   getLogger,
   createLogger,
   produceNotificationDelivery,
+  NotificationQuotaExceededError,
+  emailQuotaExceededResponse,
   getTenantEmailSettings,
   putTenantEmailSettings,
   invalidatePluginRuntimeCaches,
@@ -45,6 +47,8 @@ import {
   EXTERNAL_PLUGIN_EXECUTION_NOT_ALLOWED,
   isExternalPluginExecutionAllowed,
   humanVerificationConfigValid,
+  getTenantCapabilityState,
+  refuseMachineOnExcludedTenant,
 } from '@authrim/ar-lib-core';
 import {
   maskSensitiveFieldsRecursive,
@@ -81,6 +85,13 @@ import {
   humanVerificationSettingsRequiring,
 } from '../../human-verification-guards';
 import { writeAdminAuditLog } from '../../admin-shared';
+import {
+  capabilityDisabledRefusal,
+  capabilityRefusal,
+  capabilityUnavailableRefusal,
+  isBuiltinNotifierPlugin,
+  refuseWhileCapabilityOff,
+} from '../../capability-authorization';
 import { ExternalPluginGateUnavailableError } from '../../external-plugin-gate-sync';
 import {
   listProviderReprojectionStatus,
@@ -306,6 +317,33 @@ export interface ResolvedPluginConfigState {
 /**
  * Get admin auth context from request
  */
+/**
+ * The platform's `external_plugins` capability for the Admin API: null when the caller may manage
+ * external plugins now (capability on, or the caller has global platform authority), else the
+ * refusal (403 capability_disabled, or 503 when the switch cannot be read). Built-in plugins never
+ * ask. Managing is not executing: the runtime gate stays closed for tenants while it is off.
+ */
+async function externalPluginCapabilityRefusal(
+  c: Context<{ Bindings: Env }>
+): Promise<Response | null> {
+  const refusal = await capabilityRefusal(c.env, getAdminAuth(c) ?? undefined, 'external_plugins');
+  return refusal ? c.json(refusal.body, refusal.status) : null;
+}
+
+/**
+ * The platform's `email_provider_config` capability for the Admin API: null when the plugin is not
+ * a built-in notifier, or when the caller may change the tenant's mail provider now (capability on,
+ * or global platform authority); else the refusal. Called before anything is written.
+ */
+async function notifierConfigCapabilityRefusal(
+  c: Context<{ Bindings: Env }>,
+  pluginId: string,
+  entry: { backendKind?: string }
+): Promise<Response | null> {
+  if (!isBuiltinNotifierPlugin(pluginId, entry)) return null;
+  return refuseWhileCapabilityOff(c, 'email_provider_config');
+}
+
 function getAdminAuth(c: Context<{ Bindings: Env }>): AdminAuthContext | null {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   return (c as any).get('adminAuth') as AdminAuthContext | null;
@@ -765,9 +803,7 @@ async function decryptConfigIfNeeded(
   }
 
   try {
-    const key = await getPluginEncryptionKey(
-      env as { PLUGIN_ENCRYPTION_KEY?: string; PLUGIN_ENCRYPTION_SALT?: string }
-    );
+    const key = await getPluginEncryptionKey(env);
     return await decryptSecretFields(encryptedConfig, key);
   } catch {
     const encryptedFields = new Set(encryptedConfig._encrypted);
@@ -822,8 +858,7 @@ function getMissingRequiredFields(
   }
 
   return required.filter(
-    (field): field is string =>
-      typeof field === 'string' && !hasConfiguredValue(config[field as keyof typeof config])
+    (field): field is string => typeof field === 'string' && !hasConfiguredValue(config[field])
   );
 }
 
@@ -847,27 +882,135 @@ function getBuiltinBootstrapConfig(env: Env, pluginId: string): Record<string, u
   return resolveBuiltinPluginBootstrapConfig(env, pluginId);
 }
 
-function isMaskedSecretReplacement(value: unknown): value is string {
-  return typeof value === 'string' && value.includes('****');
+/** The marker the masker puts where it refused to descend past its depth limit. */
+const MASKED_DEPTH_PLACEHOLDER = '[MAX_DEPTH_EXCEEDED]';
+
+/** Raised when a saved configuration carries a mask that has no stored secret to restore. */
+export class UnrestorableMaskedValueError extends Error {
+  constructor() {
+    super('A masked placeholder was sent where no stored value exists to restore');
+    this.name = 'UnrestorableMaskedValueError';
+  }
 }
 
-function mergeConfigPreservingSecrets(
+/**
+ * The mask a read returns for a stored secret, produced by the masker itself (a secret-named key
+ * puts the value through its string masker), so the two cannot drift apart.
+ */
+function maskedFormOf(stored: unknown): string | undefined {
+  if (typeof stored !== 'string' && typeof stored !== 'number' && typeof stored !== 'bigint') {
+    return undefined;
+  }
+  const masked = maskSensitiveFieldsRecursive(
+    { password: String(stored) },
+    { usePatternMatching: true }
+  ).password;
+  return typeof masked === 'string' ? masked : undefined;
+}
+
+/** Whether the value has the shape of a mask the masker makes (any stored secret's mask). */
+function looksLikeMaskOutput(value: unknown): boolean {
+  if (typeof value !== 'string') {
+    return false;
+  }
+  return (
+    value === maskedFormOf('x') ||
+    (/^.{4}\*\*\*\*.{4}$/su.test(value) &&
+      value === maskedFormOf(`${value.slice(0, 4)}${'x'.repeat(8)}${value.slice(-4)}`))
+  );
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+/** Keys that identify an element of an array of settings (a provider, an entry), in priority order. */
+const ARRAY_ELEMENT_ID_KEYS = ['id', 'name', 'key', 'provider'] as const;
+
+/**
+ * The stored array element an incoming element stands for. Elements carrying a stable identifier
+ * are matched by it (so a reorder or a deletion cannot hand one element another's secret); without
+ * one, the element at the same index counts only when the array kept its length.
+ */
+function storedArrayElement(
+  stored: unknown[],
+  incomingLength: number,
+  item: unknown,
+  index: number
+): unknown {
+  if (isPlainRecord(item)) {
+    for (const idKey of ARRAY_ELEMENT_ID_KEYS) {
+      const id = item[idKey];
+      if (typeof id !== 'string' && typeof id !== 'number') {
+        continue;
+      }
+      const matches = stored.filter((entry) => isPlainRecord(entry) && entry[idKey] === id);
+      if (matches.length === 1) {
+        return matches[0];
+      }
+      if (matches.length > 1 || stored.some((entry) => isPlainRecord(entry) && idKey in entry)) {
+        return undefined;
+      }
+    }
+  }
+  return stored.length === incomingLength ? stored[index] : undefined;
+}
+
+/**
+ * Merges one incoming value over the stored one. A value is restored only when it is exactly what a
+ * read returns for the stored value (the mask the masker makes of it, or the depth placeholder
+ * standing for a stored object or array); anything else, asterisks included, is a real new value.
+ * A mask with nothing stored to restore is refused instead of being saved as a credential.
+ */
+function restoreMaskedValues(existing: unknown, incoming: unknown, inSecret: boolean): unknown {
+  if (incoming === MASKED_DEPTH_PLACEHOLDER) {
+    if (existing !== null && typeof existing === 'object') {
+      return existing;
+    }
+    if (existing === undefined) {
+      throw new UnrestorableMaskedValueError();
+    }
+    return incoming;
+  }
+  if (existing === undefined && inSecret && looksLikeMaskOutput(incoming)) {
+    throw new UnrestorableMaskedValueError();
+  }
+  if (inSecret && typeof incoming === 'string' && incoming === maskedFormOf(existing)) {
+    return existing;
+  }
+  if (Array.isArray(incoming)) {
+    const stored = Array.isArray(existing) ? existing : undefined;
+    return incoming.map((item, index) =>
+      restoreMaskedValues(
+        stored && storedArrayElement(stored, incoming.length, item, index),
+        item,
+        inSecret
+      )
+    );
+  }
+  if (isPlainRecord(incoming)) {
+    const stored = isPlainRecord(existing) ? existing : undefined;
+    const restored: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(incoming)) {
+      restored[key] = restoreMaskedValues(
+        stored?.[key],
+        value,
+        inSecret || matchesSecretPattern(key)
+      );
+    }
+    return restored;
+  }
+  return incoming;
+}
+
+export function mergeConfigPreservingSecrets(
   existingConfig: Record<string, unknown>,
   patch: Record<string, unknown>
 ): Record<string, unknown> {
   const merged = { ...existingConfig };
 
   for (const [key, value] of Object.entries(patch)) {
-    if (
-      matchesSecretPattern(key) &&
-      isMaskedSecretReplacement(value) &&
-      typeof existingConfig[key] === 'string'
-    ) {
-      merged[key] = existingConfig[key];
-      continue;
-    }
-
-    merged[key] = value;
+    merged[key] = restoreMaskedValues(existingConfig[key], value, matchesSecretPattern(key));
   }
 
   return merged;
@@ -1012,6 +1155,10 @@ export async function listPluginsHandler(c: Context<{ Bindings: Env }>) {
     return createErrorResponse(c, AR_ERROR_CODES.INTERNAL_ERROR);
   }
   const tenantId = getRequestTenantId(c);
+  {
+    const refused = await refuseMachineOnExcludedTenant(c as never, tenantId);
+    if (refused) return refused;
+  }
 
   // Lazy initialization: Ensure builtin plugins are registered
   // This runs once per Worker isolate and is a no-op if already registered
@@ -1098,6 +1245,10 @@ export async function getPluginHandler(c: Context<{ Bindings: Env }>) {
   const pluginId = c.req.param('id')!;
   const kv = getPluginKV(c.env);
   const tenantId = getRequestTenantId(c);
+  {
+    const refused = await refuseMachineOnExcludedTenant(c as never, tenantId);
+    if (refused) return refused;
+  }
 
   if (!kv) {
     return createErrorResponse(c, AR_ERROR_CODES.INTERNAL_ERROR);
@@ -1182,6 +1333,10 @@ export async function getPluginHandler(c: Context<{ Bindings: Env }>) {
 export async function getPluginConfigHandler(c: Context<{ Bindings: Env }>) {
   const pluginId = c.req.param('id')!;
   const tenantId = getRequestTenantId(c);
+  {
+    const refused = await refuseMachineOnExcludedTenant(c as never, tenantId);
+    if (refused) return refused;
+  }
   const kv = getPluginKV(c.env);
 
   if (!kv) {
@@ -1234,6 +1389,10 @@ export async function resetPluginConfigHandler(c: Context<{ Bindings: Env }>) {
   const log = getLogger(c).module('PluginAdminAPI');
   const pluginId = c.req.param('id')!;
   const tenantId = getRequestTenantId(c);
+  {
+    const refused = await refuseMachineOnExcludedTenant(c as never, tenantId);
+    if (refused) return refused;
+  }
   const kv = getPluginKV(c.env);
 
   if (!kv || !tenantId) {
@@ -1249,6 +1408,8 @@ export async function resetPluginConfigHandler(c: Context<{ Bindings: Env }>) {
       variables: { field: 'dynamic plugin credential reset' },
     });
   }
+  const notifierRefused = await notifierConfigCapabilityRefusal(c, pluginId, entry);
+  if (notifierRefused) return notifierRefused;
 
   const overrideKey = `plugins:config:${pluginId}:tenant:${tenantId}`;
   if ((await kv.get(overrideKey)) !== null) {
@@ -1311,6 +1472,9 @@ export async function updatePluginConfigHandler(c: Context<{ Bindings: Env }>) {
     return createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND);
   }
 
+  const notifierRefused = await notifierConfigCapabilityRefusal(c, pluginId, registry[pluginId]);
+  if (notifierRefused) return notifierRefused;
+
   const body = await c.req.json<{
     config: Record<string, unknown>;
     tenant_id?: string;
@@ -1324,8 +1488,14 @@ export async function updatePluginConfigHandler(c: Context<{ Bindings: Env }>) {
 
   // Get existing config for audit logging
   const tenantId = getRequestTenantId(c, body.tenant_id);
+  {
+    const refused = await refuseMachineOnExcludedTenant(c as never, tenantId);
+    if (refused) return refused;
+  }
   const entry = registry[pluginId];
   if (entry.backendKind === 'dynamic_worker') {
+    const capabilityRefused = await externalPluginCapabilityRefusal(c);
+    if (capabilityRefused) return capabilityRefused;
     if (!tenantId || Array.isArray(body.config)) {
       return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_INVALID_VALUE);
     }
@@ -1368,7 +1538,18 @@ export async function updatePluginConfigHandler(c: Context<{ Bindings: Env }>) {
     : `plugins:config:${pluginId}`;
 
   // Merge with existing config
-  const newConfig = mergeConfigPreservingSecrets(existingConfig, body.config);
+  let newConfig: Record<string, unknown>;
+  try {
+    newConfig = mergeConfigPreservingSecrets(existingConfig, body.config);
+  } catch (error) {
+    if (error instanceof UnrestorableMaskedValueError) {
+      // A mask with no stored secret behind it is not a credential: ask for the real value.
+      return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_INVALID_VALUE, {
+        variables: { field: 'plugin configuration' },
+      });
+    }
+    throw error;
+  }
   const builtinEmailPlugin = getBuiltinEmailPluginById(pluginId);
   if (builtinEmailPlugin && !builtinEmailPlugin.configSchema.safeParse(newConfig).success) {
     return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_INVALID_VALUE, {
@@ -1412,9 +1593,7 @@ export async function updatePluginConfigHandler(c: Context<{ Bindings: Env }>) {
   let configToStore: Record<string, unknown> = newConfig;
   if (secretFields.length > 0) {
     try {
-      const encryptionKey = await getPluginEncryptionKey(
-        c.env as { PLUGIN_ENCRYPTION_KEY?: string; PLUGIN_ENCRYPTION_SALT?: string }
-      );
+      const encryptionKey = await getPluginEncryptionKey(c.env);
       configToStore = await encryptSecretFields(newConfig, secretFields, encryptionKey);
     } catch (error) {
       log.error(
@@ -1500,6 +1679,9 @@ export async function enablePluginHandler(c: Context<{ Bindings: Env }>) {
     return createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND);
   }
 
+  const notifierRefused = await notifierConfigCapabilityRefusal(c, pluginId, registry[pluginId]);
+  if (notifierRefused) return notifierRefused;
+
   let enableInput: ReturnType<typeof parsePluginEnableBody>;
   try {
     enableInput = parsePluginEnableBody(await c.req.json<unknown>());
@@ -1511,9 +1693,31 @@ export async function enablePluginHandler(c: Context<{ Bindings: Env }>) {
     enableInput = { tenantId: undefined, resourceSelections: [] };
   }
   const tenantId = getRequestTenantId(c, enableInput.tenantId);
+  {
+    const refused = await refuseMachineOnExcludedTenant(c as never, tenantId);
+    if (refused) return refused;
+  }
 
   const entry = registry[pluginId];
   if (entry.backendKind === 'dynamic_worker') {
+    // Enabling is execution for a tenant, so it is closed for everyone, a caller with global
+    // platform authority included, while the platform has external_plugins off. (Configuring
+    // credentials stays possible for such a caller.) An unreadable switch refuses with 503.
+    const capabilityState = await getTenantCapabilityState(c.env, 'external_plugins');
+    if (capabilityState === 'off') {
+      return c.json(
+        {
+          ...capabilityDisabledRefusal('external_plugins').body,
+          error_description:
+            'External plugins are turned off for tenants by the platform, so the plugin was not enabled: nothing can execute for tenants while the capability is off.',
+        },
+        403
+      );
+    }
+    if (capabilityState === 'unknown') {
+      const unavailable = capabilityUnavailableRefusal('external_plugins');
+      return c.json(unavailable.body, unavailable.status);
+    }
     if (!tenantId) return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_INVALID_VALUE);
     let installation;
     try {
@@ -1703,6 +1907,10 @@ export async function disablePluginHandler(c: Context<{ Bindings: Env }>) {
     tenantId = getRequestTenantId(c, body.tenant_id);
   } catch {
     tenantId = getRequestTenantId(c);
+  }
+  {
+    const refused = await refuseMachineOnExcludedTenant(c as never, tenantId);
+    if (refused) return refused;
   }
 
   const entry = registry[pluginId];
@@ -1944,6 +2152,10 @@ export async function uninstallPluginHandler(c: Context<{ Bindings: Env }>) {
     c,
     typeof body.tenant_id === 'string' ? body.tenant_id : undefined
   );
+  {
+    const refused = await refuseMachineOnExcludedTenant(c as never, tenantId);
+    if (refused) return refused;
+  }
   if (!tenantId) return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_INVALID_VALUE);
 
   const preparation = await getDynamicPluginResourcePreparationForDisable(c.env, {
@@ -1991,6 +2203,9 @@ export async function uninstallPluginHandler(c: Context<{ Bindings: Env }>) {
  * Send a test email using the selected plugin's current configuration.
  */
 export async function sendPluginTestEmailHandler(c: Context<{ Bindings: Env }>) {
+  // A test e-mail makes the deployment send mail to an address the administrator names.
+  const mailRefused = await refuseWhileCapabilityOff(c, 'admin_sent_email');
+  if (mailRefused) return mailRefused;
   const pluginId = c.req.param('id')!;
   const kv = getPluginKV(c.env);
   const logger = getLogger(c).module('PluginAdminAPI');
@@ -2045,6 +2260,10 @@ export async function sendPluginTestEmailHandler(c: Context<{ Bindings: Env }>) 
   }
 
   const tenantId = getRequestTenantId(c, body?.tenant_id);
+  {
+    const refused = await refuseMachineOnExcludedTenant(c as never, tenantId);
+    if (refused) return refused;
+  }
   const enabled = await isPluginEnabled(kv, pluginId, tenantId);
   if (!enabled) {
     return c.json(
@@ -2125,6 +2344,10 @@ export async function sendPluginTestEmailHandler(c: Context<{ Bindings: Env }>) 
       delivery.delivery === 'pending' ? 202 : 200
     );
   } catch (error) {
+    if (error instanceof NotificationQuotaExceededError) {
+      const refused = emailQuotaExceededResponse(error);
+      return c.json(refused.body, 429, refused.headers);
+    }
     logger.warn('Plugin test email failed', {
       pluginId,
       tenantId,

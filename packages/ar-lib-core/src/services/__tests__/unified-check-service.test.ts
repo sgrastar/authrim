@@ -65,6 +65,8 @@ function mockSubjectRoles(
           id: `role_${index}`,
           name,
           permissions_json,
+          // The tier a role's wildcards need (a lower one is ignored when read).
+          grant_tier: 3,
         })),
       };
     }
@@ -101,14 +103,31 @@ describe('Permission Parser', () => {
       expect(result.original).toBe('documents:doc_123:read');
     });
 
-    it('should accept URL-safe characters in components', () => {
-      const result = parsePermission('my-resource:item_123-abc:read_write');
+    it('should accept any id without whitespace or colon', () => {
+      const result = parsePermission('my_resource2:Item-123.abc@x:read_write');
 
       expect(result.type).toBe('id_level');
-      expect(result.resource).toBe('my-resource');
-      expect(result.id).toBe('item_123-abc');
+      expect(result.resource).toBe('my_resource2');
+      expect(result.id).toBe('Item-123.abc@x');
       expect(result.action).toBe('read_write');
     });
+
+    it.each([
+      'my-resource:read',
+      'Documents:read',
+      'documents:Read',
+      '2docs:read',
+      'docs:read-all',
+    ])('should reject the resource or action name in %s', (permission) => {
+      expect(() => parsePermission(permission)).toThrow(/Invalid permission format/);
+    });
+
+    it.each(['documents:*', '*:*', '*', 'documents:doc_1:*'])(
+      'should reject the wildcard %s as a checked permission',
+      (permission) => {
+        expect(() => parsePermission(permission)).toThrow(/Invalid permission format/);
+      }
+    );
 
     it('should reject permission with too few colons', () => {
       expect(() => parsePermission('documents')).toThrow(/Invalid permission format/);
@@ -119,19 +138,20 @@ describe('Permission Parser', () => {
     });
 
     it('should reject empty resource', () => {
-      expect(() => parsePermission(':read')).toThrow(/resource cannot be empty/);
+      expect(() => parsePermission(':read')).toThrow(/Invalid permission format/);
     });
 
     it('should reject empty action', () => {
-      expect(() => parsePermission('documents:')).toThrow(/action cannot be empty/);
+      expect(() => parsePermission('documents:')).toThrow(/Invalid permission format/);
     });
 
     it('should reject empty ID in ID-level permission', () => {
-      expect(() => parsePermission('documents::read')).toThrow(/id cannot be empty/);
+      expect(() => parsePermission('documents::read')).toThrow(/Invalid permission format/);
     });
 
-    it('should reject non-URL-safe characters in resource', () => {
-      expect(() => parsePermission('docu ments:read')).toThrow(/must be URL-safe/);
+    it('should reject whitespace in resource or id', () => {
+      expect(() => parsePermission('docu ments:read')).toThrow(/Invalid permission format/);
+      expect(() => parsePermission('documents:doc 1:read')).toThrow(/Invalid permission format/);
     });
 
     it('should parse ambiguous colon as ID-level permission', () => {
@@ -170,16 +190,14 @@ describe('Permission Parser', () => {
       expect(result.action).toBe('read');
     });
 
-    it('should treat empty id as type-level', () => {
-      const result = parsePermission({
-        resource: 'documents',
-        id: '',
-        action: 'read',
-      });
-
-      expect(result.type).toBe('type_level');
-      expect(result.id).toBeUndefined();
-    });
+    it.each(['', null, 'doc\u00001', 'doc\u00071'])(
+      'should reject the id %j in the object form (not "no id")',
+      (id) => {
+        expect(() =>
+          parsePermission({ resource: 'documents', id: id as string, action: 'read' })
+        ).toThrow(/id must be non-empty/);
+      }
+    );
 
     it('should reject empty resource in object', () => {
       expect(() =>
@@ -187,7 +205,7 @@ describe('Permission Parser', () => {
           resource: '',
           action: 'read',
         })
-      ).toThrow(/resource cannot be empty/);
+      ).toThrow(/resource must match/);
     });
 
     it('should reject empty action in object', () => {
@@ -196,16 +214,23 @@ describe('Permission Parser', () => {
           resource: 'documents',
           action: '',
         })
-      ).toThrow(/action cannot be empty/);
+      ).toThrow(/action must match/);
     });
 
-    it('should reject non-URL-safe resource in object', () => {
+    it('should reject an invalid resource or id in object', () => {
       expect(() =>
         parsePermission({
           resource: 'docu ments',
           action: 'read',
         })
-      ).toThrow(/must be URL-safe/);
+      ).toThrow(/resource must match/);
+      expect(() =>
+        parsePermission({
+          resource: 'documents',
+          id: 'doc:1',
+          action: 'read',
+        })
+      ).toThrow(/id must be non-empty/);
     });
   });
 
@@ -297,7 +322,7 @@ describe('UnifiedCheckService', () => {
       expect(result.reason).toContain('evaluation_error');
     });
 
-    it('should use cache when available', async () => {
+    it('ignores a previously cached allow', async () => {
       const cachedResponse = {
         allowed: true,
         resolved_via: ['role'],
@@ -314,12 +339,12 @@ describe('UnifiedCheckService', () => {
 
       const result = await service.check(request);
 
-      expect(result.allowed).toBe(true);
-      expect(result.resolved_via).toEqual(['role']);
-      expect(mockD1.prepare).not.toHaveBeenCalled(); // DB should not be queried
+      expect(result.allowed).toBe(false);
+      expect(result.cache_ttl).toBe(0);
+      expect(mockD1.prepare).toHaveBeenCalled();
     });
 
-    it('should cache result after evaluation', async () => {
+    it('does not share decisions after evaluation', async () => {
       const request: CheckApiRequest = {
         subject_id: 'user_123',
         permission: 'documents:read',
@@ -328,7 +353,7 @@ describe('UnifiedCheckService', () => {
 
       await service.check(request);
 
-      expect(mockKV.put).toHaveBeenCalled();
+      expect(mockKV.put).not.toHaveBeenCalled();
     });
 
     it('does not let resource context poison the cache for a later request', async () => {
@@ -373,14 +398,15 @@ describe('UnifiedCheckService', () => {
         }),
       };
       const rebacService = {
-        check: vi.fn(async (request: { context?: { contextual_tuples?: unknown[] } }) => ({
-          allowed: Boolean(request.context?.contextual_tuples?.length),
+        checkResolved: vi.fn(async (request: { contextualTuples?: unknown[] }) => ({
+          allowed: Boolean(request.contextualTuples?.length),
         })),
       };
       const cacheService = createUnifiedCheckService({
         db: mockD1 as unknown as D1Database,
         cache: cache as unknown as KVNamespace,
         rebacService: rebacService as never,
+        enableRebac: true,
       });
 
       const allowed = await cacheService.check({
@@ -405,7 +431,7 @@ describe('UnifiedCheckService', () => {
       expect(allowed.allowed).toBe(true);
       expect(allowed.cache_ttl).toBe(0);
       expect(denied.allowed).toBe(false);
-      expect(rebacService.check).toHaveBeenCalledTimes(2);
+      expect(rebacService.checkResolved).toHaveBeenCalledTimes(2);
       expect(cache.get).not.toHaveBeenCalled();
       expect(cache.put).not.toHaveBeenCalled();
     });
@@ -453,6 +479,57 @@ describe('UnifiedCheckService', () => {
       expect(result.resolved_via).toContain('role');
     });
 
+    it('grants an ID-qualified role permission for that resource only', async () => {
+      mockSubjectRoles([
+        { name: 'doc42_reader', permissions_json: JSON.stringify(['documents:doc_42:read']) },
+      ]);
+      const check = (permission: string) =>
+        service.check({ subject_id: 'user_123', permission, tenant_id: 'default' });
+
+      const allowed = await check('documents:doc_42:read');
+      expect(allowed.allowed).toBe(true);
+      expect(allowed.resolved_via).toContain('role');
+      expect((await check('documents:doc_43:read')).allowed).toBe(false);
+      expect((await check('documents:read')).allowed).toBe(false);
+      expect((await check('documents:doc_42:write')).allowed).toBe(false);
+    });
+
+    it('denies an ID-qualified permission of a resource-scoped role for another resource', async () => {
+      const check = (permission: string) =>
+        service.check({ subject_id: 'user_123', permission, tenant_id: 'default' });
+      mockSubjectRoles([
+        {
+          name: 'doc_reader',
+          permissions_json: JSON.stringify(['documents:doc_2:read']),
+          scope_type: 'resource',
+          scope_target: 'resource:documents:doc_1',
+        },
+      ]);
+      // The permission names doc_2, the assignment doc_1: neither resource is granted.
+      expect((await check('documents:doc_2:read')).allowed).toBe(false);
+      expect((await check('documents:doc_1:read')).allowed).toBe(false);
+
+      mockSubjectRoles([
+        {
+          name: 'doc_reader',
+          permissions_json: JSON.stringify(['documents:doc_1:read']),
+          scope_type: 'resource',
+          scope_target: 'resource:documents:doc_1',
+        },
+      ]);
+      expect((await check('documents:doc_1:read')).allowed).toBe(true);
+    });
+
+    it('grants every action and resource of a type through a resource wildcard', async () => {
+      mockSubjectRoles([{ name: 'docs_admin', permissions_json: JSON.stringify(['documents:*']) }]);
+      const check = (permission: string) =>
+        service.check({ subject_id: 'user_123', permission, tenant_id: 'default' });
+
+      expect((await check('documents:read')).allowed).toBe(true);
+      expect((await check('documents:doc_42:read')).allowed).toBe(true);
+      expect((await check('reports:read')).allowed).toBe(false);
+    });
+
     it('should allow when role has global wildcard', async () => {
       mockSubjectRoles([
         {
@@ -475,6 +552,13 @@ describe('UnifiedCheckService', () => {
     it('grants a scoped role only where it is assigned', async () => {
       mockSubjectRoles([
         {
+          name: 'group_editor',
+          permissions_json: JSON.stringify(['documents:read']),
+          scope_type: 'group',
+          scope_target: 'group:grp_a',
+        },
+        {
+          // The organisation scope is gone: an assignment still naming it grants nothing.
           name: 'org_editor',
           permissions_json: JSON.stringify(['documents:read']),
           scope_type: 'org',
@@ -487,16 +571,17 @@ describe('UnifiedCheckService', () => {
           scope_target: 'resource:reports:rep_1',
         },
       ]);
-      const check = (permission: string, orgId?: string) =>
+      const check = (permission: string, groupId?: string) =>
         service.check({
           subject_id: 'user_123',
           permission,
           tenant_id: 'default',
-          ...(orgId ? { resource_context: { org_id: orgId } } : {}),
+          ...(groupId ? { resource_context: { group_id: groupId } } : {}),
         });
 
-      expect((await check('documents:read', 'org_a')).resolved_via).toContain('role');
-      expect((await check('documents:read', 'org_b')).allowed).toBe(false);
+      expect((await check('documents:read', 'grp_a')).resolved_via).toContain('role');
+      expect((await check('documents:read', 'grp_b')).allowed).toBe(false);
+      expect((await check('documents:read', 'org_a')).allowed).toBe(false);
       expect((await check('documents:read')).allowed).toBe(false);
       expect((await check('reports:rep_1:write')).resolved_via).toContain('role');
       expect((await check('reports:rep_2:write')).allowed).toBe(false);
@@ -619,13 +704,13 @@ describe('UnifiedCheckService', () => {
       expect(result.resolved_via).toContain('computed');
     });
 
-    it('grants nothing for membership of the resource organization alone', async () => {
-      // The subject's membership (account database) of an active organisation (metadata)
+    it('grants nothing for membership of the resource group alone', async () => {
+      // The subject's membership (account database) of an active group (metadata)
       mockD1.all.mockImplementation(async (sql: string) => ({
-        results: sql.includes('FROM subject_org_membership')
-          ? [{ id: 'membership_1', org_id: 'org_456', membership_type: 'member', is_primary: 0 }]
-          : sql.includes('FROM organizations')
-            ? [{ id: 'org_456', name: 'Org', org_type: 'enterprise', is_active: 1 }]
+        results: sql.includes('FROM group_memberships')
+          ? [{ group_id: 'grp_456' }]
+          : sql.includes('FROM "groups"')
+            ? [{ id: 'grp_456', parent_group_id: null, lifecycle_state: 'active' }]
             : [],
       }));
 
@@ -634,7 +719,7 @@ describe('UnifiedCheckService', () => {
         permission: 'documents:read',
         tenant_id: 'default',
         resource_context: {
-          org_id: 'org_456',
+          group_id: 'grp_456',
         },
       };
 
@@ -764,6 +849,270 @@ describe('UnifiedCheckService', () => {
       expect((await healthy.check(request)).allowed).toBe(true);
     });
 
+    it("gives the rules the subject's effective groups (direct and ancestors)", async () => {
+      mockD1.all.mockImplementation(async (sql: string) => {
+        if (sql.includes('FROM group_memberships')) return { results: [{ group_id: 'grp_team' }] };
+        if (sql.includes('FROM "groups"')) {
+          return {
+            results: [
+              { id: 'grp_team', parent_group_id: 'grp_dept', lifecycle_state: 'active' },
+              { id: 'grp_dept', parent_group_id: null, lifecycle_state: 'active' },
+            ],
+          };
+        }
+        return { results: [] };
+      });
+      const inDept = {
+        usesSubjectGroups: true,
+        evaluate: vi.fn((context: { subjectGroupIds?: string[] }) =>
+          context.subjectGroupIds?.includes('grp_dept')
+            ? { allowed: true, decidedBy: 'rule_dept' }
+            : { allowed: false }
+        ),
+      };
+      const withGroups = createUnifiedCheckService({
+        db: mockD1 as unknown as D1Database,
+        tenantPolicy: async () => ({
+          abac: true,
+          verifiedAttributes: false,
+          logDecisions: false,
+          evaluator: inDept,
+        }),
+      });
+
+      expect((await withGroups.check(request)).allowed).toBe(true);
+      const [evaluated] = inDept.evaluate.mock.calls[0] ?? [];
+      expect([...(evaluated?.subjectGroupIds ?? [])].sort()).toEqual(['grp_dept', 'grp_team']);
+    });
+
+    it('does not evaluate rules with group conditions when the groups cannot be read', async () => {
+      mockD1.all.mockImplementation(async (sql: string) => {
+        if (sql.includes('FROM group_memberships')) throw new Error('memberships unavailable');
+        return { results: [] };
+      });
+      const grantAll = {
+        usesSubjectGroups: true,
+        evaluate: vi.fn(() => ({ allowed: true, decidedBy: 'rule_any' })),
+      };
+      const groupsDown = createUnifiedCheckService({
+        db: mockD1 as unknown as D1Database,
+        tenantPolicy: async () => ({
+          abac: true,
+          verifiedAttributes: false,
+          logDecisions: false,
+          evaluator: grantAll,
+        }),
+      });
+
+      expect((await groupsDown.check(request)).allowed).toBe(false);
+      expect(grantAll.evaluate).not.toHaveBeenCalled();
+    });
+
+    it('evaluates no rule while memberships are unknown, and still grants through known roles', async () => {
+      // A dynamic row whose publication cannot be checked (the catalog read fails), next to a
+      // direct role assignment.
+      mockD1.all.mockImplementation(async (sql: string) => {
+        if (sql.includes('FROM group_memberships')) {
+          return {
+            results: [
+              {
+                group_id: 'grp_dyn',
+                assignment_source: 'dynamic',
+                source_ref: '0000000000000001:1',
+              },
+              // The publication record (read in the same statement).
+              {
+                group_id: null,
+                assignment_source: 'publication_record',
+                source_ref: '0000000000000001:1',
+              },
+            ],
+          };
+        }
+        // The unknown group carries a role grant: the roles are incomplete.
+        if (sql.includes('FROM group_role_assignments')) {
+          return {
+            results: [
+              {
+                id: 'gra',
+                group_id: 'grp_dyn',
+                role_id: 'role_x',
+                scope_type: 'global',
+                scope_target: '',
+                expires_at: null,
+                assigned_by: null,
+                created_at: 0,
+              },
+            ],
+          };
+        }
+        if (sql.includes('FROM role_assignments')) {
+          return {
+            results: [
+              {
+                id: 'ra',
+                role_id: 'role_0',
+                scope_type: 'global',
+                scope_target: '',
+                expires_at: null,
+                created_at: 0,
+              },
+            ],
+          };
+        }
+        if (sql.includes('FROM roles')) {
+          return {
+            results: [{ id: 'role_0', name: 'writer', permissions_json: '["notes:write"]' }],
+          };
+        }
+        return { results: [] };
+      });
+      mockD1.first.mockImplementation(async (sql: string) => {
+        if (sql.includes('service_group_catalog')) throw new Error('catalog unavailable');
+        return null;
+      });
+      const grantAll = {
+        usesSubjectGroups: true,
+        evaluate: vi.fn(() => ({ allowed: true, decidedBy: 'rule_any' })),
+      };
+      // Rules that read no group are not evaluated either: the roles through the unknown
+      // memberships are unknown too, and a rule may deny on a role the subject lacks.
+      const noGroupRules = { evaluate: vi.fn(() => ({ allowed: true, decidedBy: 'rule_roles' })) };
+      const service = (evaluator: typeof grantAll | typeof noGroupRules) =>
+        createUnifiedCheckService({
+          db: mockD1 as unknown as D1Database,
+          tenantPolicy: async () => ({
+            abac: true,
+            verifiedAttributes: false,
+            logDecisions: false,
+            evaluator,
+          }),
+        });
+
+      expect((await service(grantAll).check(request)).allowed).toBe(false);
+      expect((await service(noGroupRules).check(request)).allowed).toBe(false);
+      expect(grantAll.evaluate).not.toHaveBeenCalled();
+      expect(noGroupRules.evaluate).not.toHaveBeenCalled();
+      // The direct role is known: it still grants what it grants.
+      const direct = await service(noGroupRules).check({ ...request, permission: 'notes:write' });
+      expect(direct).toMatchObject({ allowed: true, resolved_via: ['role'] });
+    });
+
+    it('denies an account:-prefixed subject on its attribute before a group allow', async () => {
+      const accountDb = {
+        prepare: (sql: string) => {
+          const statement = {
+            bind: () => statement,
+            all: async () =>
+              sql.includes('FROM group_memberships')
+                ? { results: [{ group_id: 'grp_staff', assignment_source: 'manual' }] }
+                : { results: [] },
+            first: async () => null,
+          };
+          return statement;
+        },
+      };
+      mockD1.all.mockImplementation(async (sql: string) =>
+        sql.includes('FROM "groups"')
+          ? { results: [{ id: 'grp_staff', parent_group_id: null, lifecycle_state: 'active' }] }
+          : { results: [] }
+      );
+      // The attribute is stored under the canonical id only.
+      const blockedAttributes = {
+        getValidAttributesForUser: vi.fn(async (_tenant: string, subject: string) =>
+          subject === 'user_123' ? { blocked: 'true' } : {}
+        ),
+      };
+      // As a tenant's rules: deny on the attribute first, then allow members of the group.
+      const rules = {
+        usesSubjectGroups: true,
+        evaluate: vi.fn(
+          (context: {
+            subjectGroupIds?: string[];
+            verifiedAttributes: Array<{ name: string; value: string | null }>;
+          }) =>
+            context.verifiedAttributes.some((a) => a.name === 'blocked' && a.value === 'true')
+              ? { allowed: false, decidedBy: 'deny_blocked' }
+              : context.subjectGroupIds?.includes('grp_staff')
+                ? { allowed: true, decidedBy: 'allow_staff' }
+                : { allowed: false }
+        ),
+      };
+      const service = createUnifiedCheckService({
+        db: mockD1 as unknown as D1Database,
+        attributeRepository: blockedAttributes,
+        subjectAccount: async () => ({
+          db: accountDb as unknown as D1Database,
+          subjectId: 'user_123',
+        }),
+        tenantPolicy: async () => ({
+          abac: true,
+          verifiedAttributes: true,
+          logDecisions: false,
+          evaluator: rules,
+        }),
+      });
+
+      const result = await service.check({ ...request, subject_id: 'account:user_123' });
+      expect(result.allowed).toBe(false);
+      expect(blockedAttributes.getValidAttributesForUser).toHaveBeenCalledWith('acme', 'user_123');
+      expect(rules.evaluate).toHaveBeenCalledWith(
+        expect.objectContaining({ subjectId: 'user_123' })
+      );
+    });
+
+    it("reads the subject's rows under the account router's canonical id", async () => {
+      const binds: Array<{ sql: string; params: unknown[] }> = [];
+      const accountDb = {
+        prepare: (sql: string) => {
+          const statement = {
+            bind: (...params: unknown[]) => {
+              binds.push({ sql, params });
+              return statement;
+            },
+            all: async () =>
+              sql.includes('FROM role_assignments')
+                ? {
+                    results: [
+                      {
+                        id: 'ra',
+                        role_id: 'role_0',
+                        scope_type: 'global',
+                        scope_target: '',
+                        expires_at: null,
+                        created_at: 0,
+                      },
+                    ],
+                  }
+                : { results: [] },
+            first: async () => null,
+          };
+          return statement;
+        },
+      };
+      mockSubjectRoles([{ name: 'reader', permissions_json: '["reports:read"]' }]);
+      const subjectAccount = vi.fn(async () => ({
+        db: accountDb as unknown as D1Database,
+        subjectId: 'user_123',
+      }));
+      const canonical = createUnifiedCheckService({
+        db: mockD1 as unknown as D1Database,
+        subjectAccount,
+      });
+
+      const result = await canonical.check({ ...request, subject_id: ' account:user_123' });
+      expect(result.allowed).toBe(true);
+      expect(subjectAccount).toHaveBeenCalledWith('acme', ' account:user_123');
+      const reads = binds.filter(
+        ({ sql }) => sql.includes('FROM role_assignments') || sql.includes('FROM group_memberships')
+      );
+      expect(reads.length).toBeGreaterThan(0);
+      for (const { params } of reads) {
+        expect(params).toContain('user_123');
+        expect(params).not.toContain(' account:user_123');
+      }
+    });
+
     it('keeps results out of the shared cache while tenant rules apply or cannot be read', async () => {
       const cache = { get: vi.fn(async () => null), put: vi.fn(async () => undefined) };
       const withPolicy = (policy: Record<string, unknown>) =>
@@ -793,10 +1142,10 @@ describe('UnifiedCheckService', () => {
       expect(cache.get).not.toHaveBeenCalled();
       expect(cache.put).not.toHaveBeenCalled();
 
-      // Without tenant rules, results are cached as before.
+      // Decisions without tenant rules use the same authoritative read.
       await withPolicy({}).check(request);
-      expect(cache.get).toHaveBeenCalled();
-      expect(cache.put).toHaveBeenCalled();
+      expect(cache.get).not.toHaveBeenCalled();
+      expect(cache.put).not.toHaveBeenCalled();
     });
 
     it('resolves the settings of each check tenant once', async () => {

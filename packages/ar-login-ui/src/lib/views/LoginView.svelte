@@ -21,6 +21,11 @@
 		 */
 		humanVerificationUnavailable?: boolean;
 		runtimeFlow?: string;
+		/**
+		 * The address has no account (a sign-in Flow that says so). `signUpHref`: where the Sign up
+		 * link goes, or null when no sign-up is offered (the Flow has none, or the page hides it).
+		 */
+		accountNotFound?: { signUpHref: string | null } | null;
 		/** The runtime step needs a screen the tenant has not configured. */
 		runtimeScreenMissing?: boolean;
 		passkeyProgress?: string;
@@ -64,16 +69,17 @@
 
 <script lang="ts">
 	/**
-	 * The sign-in page, as the person sees it inside the page shell. The route (`src/routes/login`)
+	 * The sign-in page, as the person sees it inside the page shell. The route (`src/routes/(main)/login`)
 	 * owns the state, the requests, WebAuthn and the redirects; this view only draws what it is
 	 * given and reports what the person does.
 	 */
-	import { Button, Input, Card, Alert } from '$lib/components';
-	import AuthSwitchLink from '$lib/components/AuthSwitchLink.svelte';
-	import RuntimeScreen from '$lib/components/RuntimeScreen.svelte';
+	import { Button, Input, Card, Alert } from '#lib/components/index.js';
+	import AuthSwitchLink from '#lib/components/AuthSwitchLink.svelte';
+	import { screenHasPart } from '#lib/authrim/screen-parts.js';
+	import RuntimeScreen from '#lib/components/RuntimeScreen.svelte';
 	import { LL } from '$i18n/i18n-svelte';
-	import type { RuntimeAuthMethod } from '$lib/authrim/runtime-auth-handles';
-	import { isValidImageUrl, isValidLinkUrl } from '$lib/utils/url-validation';
+	import type { RuntimeAuthMethod } from '#lib/authrim/runtime-auth-handles.js';
+	import { isValidImageUrl, isValidLinkUrl } from '#lib/utils/url-validation.js';
 	import type {
 		EmailVerificationView,
 		ExternalProviderButton,
@@ -120,6 +126,8 @@
 		showTurnstileFor?: (target: string) => boolean;
 		/** The "Create account" link, or null when the tenant hides it. */
 		signupHref?: string | null;
+		/** The "Back to the app" action: offered when the Flow allows leaving the sign-in. */
+		cancel?: { available: boolean; loading: boolean };
 		email?: string;
 		directoryUsername?: string;
 		directoryPassword?: string;
@@ -134,6 +142,10 @@
 		onDismissRuntimeFlowError?: () => void;
 		onRuntimeFieldValueChange?: (field: string, value: string | boolean) => void;
 		onRuntimeAuthAction?: (method: RuntimeAuthMethod, action?: RuntimeAuthAction) => void;
+		/** A link part that goes back to a screen of the Flow was chosen (its key). */
+		onRuntimeBack?: (screenKey: string) => void;
+		/** A link part that leaves the screen by an exit was chosen (the handle it submits with). */
+		onRuntimeExit?: (handle: string) => void;
 		onRuntimeEmailKeydown?: (event: KeyboardEvent) => void;
 		runtimeShownAuthMethods?: { emailCode: boolean; totp: boolean } | null;
 		onConsentDecisionChange?: (statementId: string, checked: boolean) => void;
@@ -156,6 +168,8 @@
 		onTotpKeyPress?: (event: KeyboardEvent) => void;
 		/** Leave the authenticator-code entry for the identifier again. */
 		onTotpBack?: () => void;
+		/** "Back to the app" was chosen. */
+		onCancel?: () => void;
 		onExternalProvider?: (providerId: string) => void;
 		onMigrationPasskey?: () => void;
 		onMigrationEmailSend?: () => void;
@@ -193,6 +207,7 @@
 		humanVerification,
 		showTurnstileFor = () => false,
 		signupHref = null,
+		cancel = { available: false, loading: false },
 		email = $bindable(''),
 		directoryUsername = $bindable(''),
 		directoryPassword = $bindable(''),
@@ -207,6 +222,8 @@
 		onDismissRuntimeFlowError,
 		onRuntimeFieldValueChange,
 		onRuntimeAuthAction,
+		onRuntimeBack,
+		onRuntimeExit,
 		onRuntimeEmailKeydown,
 		runtimeShownAuthMethods = $bindable(null),
 		onConsentDecisionChange,
@@ -225,6 +242,7 @@
 		onTotpVerify,
 		onTotpKeyPress,
 		onTotpBack,
+		onCancel,
 		onExternalProvider,
 		onMigrationPasskey,
 		onMigrationEmailSend,
@@ -234,6 +252,37 @@
 	const emailVerificationTokenAutocomplete = 'email-verification-token' as never;
 	const externalIdpBusy = $derived(loading.externalIdp != null);
 </script>
+
+<!-- Create Account Link: the last line of the card, for a screen that has no link part of its own
+     (and always on the error card, which shows no screen) -->
+{#snippet createAccountLink(always: boolean)}
+	{#if signupHref && (always || !screenHasPart(runtimeStep?.screen, 'auth_switch_link'))}
+		<p class="auth-bottom-link auth-bottom-link--in-card">
+			<AuthSwitchLink
+				href={signupHref}
+				label={$LL.login_createAccount()}
+				loadingLabel={$LL.common_loading()}
+			/>
+		</p>
+	{/if}
+{/snippet}
+
+<!-- Back to the app: leaves the sign-in for the application (a real button, not a submit) -->
+{#snippet backToApp()}
+	{#if cancel.available}
+		<Button
+			variant="ghost"
+			size="sm"
+			class="w-full mt-2"
+			type="button"
+			loading={cancel.loading}
+			disabled={cancel.loading || busy}
+			onclick={() => onCancel?.()}
+		>
+			{$LL.login_backToApp()}
+		</Button>
+	{/if}
+{/snippet}
 
 <!-- Client Info Section (OIDC Dynamic OP) -->
 {#if client.loading}
@@ -317,6 +366,8 @@
 		<Alert variant="error" class="mb-0">
 			{methodsError}
 		</Alert>
+		{@render backToApp()}
+		{@render createAccountLink(true)}
 	</Card>
 {:else}
 	<!-- Login Card -->
@@ -385,6 +436,22 @@
 				</Alert>
 			{/if}
 
+			{#if alerts.accountNotFound}
+				<!-- A sign-in Flow that guides an address with no account: said here, the address kept. -->
+				<Alert variant="warning" class="mb-4" data-testid="account-not-found">
+					<p>{$LL.login_accountNotFound()}</p>
+					{#if alerts.accountNotFound.signUpHref}
+						<p class="mt-1">
+							<AuthSwitchLink
+								href={alerts.accountNotFound.signUpHref}
+								label={$LL.login_accountNotFoundSignUp()}
+								loadingLabel={$LL.common_loading()}
+							/>
+						</p>
+					{/if}
+				</Alert>
+			{/if}
+
 			{#if alerts.runtimeScreenMissing}
 				<Alert variant="error" class="mb-4">
 					{$LL.runtime_screenUnavailable()}
@@ -410,6 +477,7 @@
 					<div class="runtime-screen-step mb-4">
 						<RuntimeScreen
 							screen={runtimeStep.screen}
+							switchLinkHref={signupHref ?? ''}
 							guestEnabled={guest.enabled}
 							guestRetentionDescription={guest.retentionDescription}
 							{onGuestLogin}
@@ -442,6 +510,12 @@
 							verifyCodeOnEnter
 							onFieldValueChange={onRuntimeFieldValueChange}
 							onAuthAction={onRuntimeAuthAction}
+							backScreens={runtime.backScreens ?? []}
+							onBack={onRuntimeBack}
+							onNext={runtimeStep.isAuthStep || !runtime.consentReady
+								? undefined
+								: () => onRuntimeContinue?.()}
+							onExit={onRuntimeExit}
 							onEmailKeydown={onRuntimeEmailKeydown}
 							bind:shownAuthMethods={runtimeShownAuthMethods}
 							onExternalProviderAction={onExternalProvider}
@@ -743,17 +817,9 @@
 					onSelect={onExternalProvider}
 				/>
 			{/if}
+
+			{@render backToApp()}
+			{@render createAccountLink(false)}
 		</Card>
 	</form>
-{/if}
-
-<!-- Create Account Link -->
-{#if signupHref}
-	<p class="auth-bottom-link">
-		<AuthSwitchLink
-			href={signupHref}
-			label={$LL.login_createAccount()}
-			loadingLabel={$LL.common_loading()}
-		/>
-	</p>
 {/if}

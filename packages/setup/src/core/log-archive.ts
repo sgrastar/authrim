@@ -15,6 +15,7 @@ import {
   LOG_ARCHIVE_MAINTENANCE_POLICY_DIGEST,
   type LogArchiveConfig,
   type LogArchiveLock,
+  type LogArchiveMaintenanceCredential,
 } from './log-archive-config.js';
 import type {
   ProvisioningResourceCheckpoint,
@@ -22,6 +23,9 @@ import type {
 } from './provisioning-intent.js';
 
 /** Shared name contract for manual verification and automatic issuance. */
+/** How often the Pipeline sink commits a file to the Iceberg table (rows are readable after it). */
+export const LOG_ARCHIVE_SINK_ROLL_INTERVAL_SECONDS = 300;
+
 export const LOG_ARCHIVE_CATALOG_PERMISSION_PATTERNS = {
   catalogRead: /catalog.*read/iu,
   sqlRead: /sql.*read/iu,
@@ -81,7 +85,10 @@ export function planLogArchive(environment: string, archive: LogArchiveConfig): 
         bucket: archive.bucketName,
         namespace: archive.namespace,
         table_name: archive.tableName,
-        rolling_policy: { file_size_bytes: 100 * 1024 * 1024, interval_seconds: 300 },
+        rolling_policy: {
+          file_size_bytes: 100 * 1024 * 1024,
+          interval_seconds: LOG_ARCHIVE_SINK_ROLL_INTERVAL_SECONDS,
+        },
       },
     },
     pipelineBody: { name: pipeline, sql: `INSERT INTO ${sink} SELECT * FROM ${stream}` },
@@ -127,44 +134,242 @@ export function hasCompleteLogArchiveState(input: {
   return true;
 }
 
+/** What Cloudflare said about a refused request. Only fixed labels, numbers and a redacted text. */
+export interface LogArchiveFailureDetail {
+  /** Which call failed, as a fixed label (never a path: paths hold resource ids). */
+  step: string;
+  /** Cloudflare's error codes and, when safe to show, their redacted messages. */
+  cloudflare: Array<{ code?: number; message?: string }>;
+}
+
+/**
+ * The fixed label of the call a path belongs to, so a refusal says which step Cloudflare refused
+ * (a token check, enabling the Catalog, creating the stream, ...) instead of one code for all.
+ */
+export function logArchiveStepLabel(path: string): string {
+  const bare = path.split('?')[0];
+  if (bare === 'tokens/verify') return 'token_verify';
+  if (bare === 'tokens/permission_groups') return 'token_permission_groups';
+  if (bare.startsWith('tokens/')) return 'token_policy_read';
+  if (bare.startsWith('basin-catalog/')) {
+    if (bare.endsWith('/enable')) return 'catalog_enable';
+    if (bare.endsWith('/disable')) return 'catalog_disable';
+    // The credential upsert carries a token in its body: codes only, never Cloudflare's text.
+    if (bare.endsWith('/credential')) return 'catalog_credential';
+    if (!bare.includes('/maintenance-configs')) return 'catalog_read';
+    return bare.includes('/namespaces/') ? 'table_maintenance' : 'catalog_maintenance';
+  }
+  const pipeline = /^pipelines\/v1\/(streams|sinks|pipelines)(?:\/|$)/u.exec(bare);
+  if (pipeline) return `pipeline_${pipeline[1].slice(0, -1)}`;
+  return 'cloudflare_api';
+}
+
+/**
+ * Everything but letters and digits is removed on both sides of the comparison, so a credential
+ * that something (a space, a dash, a dot) was put inside of is still found.
+ */
+const TEXT_SEPARATORS = /[^A-Za-z0-9]/gu;
+const TEXT_WHITESPACE = /\s+/gu;
+
+/**
+ * Whether a copy of the credential is in the text split by separators: more copies once the
+ * separators are ignored than copies that are whole. A credential with no letters or digits
+ * (symbols, another script) is compared with only its whitespace ignored.
+ */
+function hasSplitCopy(text: string, credential: string): boolean {
+  const strip = credential.replace(TEXT_SEPARATORS, '') ? TEXT_SEPARATORS : TEXT_WHITESPACE;
+  const bare = credential.replace(strip, '');
+  if (!bare) return false;
+  return text.replace(strip, '').split(bare).length > text.split(credential).length;
+}
+
+/** Longest Cloudflare message that is read at all; a longer one is dropped, the code is kept. */
+const MAX_CLOUDFLARE_TEXT_TO_SCAN = 1000;
+
+/**
+ * The steps whose Cloudflare text may be shown. Anything not listed here (the Pipeline sink, which
+ * carries a credential, and any step added later or not recognised) shows codes only: showing
+ * text is opted into, never the default.
+ */
+const STEPS_WITH_CLOUDFLARE_TEXT = new Set([
+  'token_verify',
+  'token_permission_groups',
+  'token_policy_read',
+  'catalog_read',
+  'catalog_enable',
+  'catalog_disable',
+  'catalog_maintenance',
+  'table_maintenance',
+  'pipeline_stream',
+  'pipeline_pipeline',
+]);
+
+/**
+ * The credential values a request carries: its tokens and any secret-looking field of its body.
+ * Cloudflare's text is stripped of exactly these first, so a value is removed whatever its length
+ * or alphabet, then pattern redaction catches what the request did not carry.
+ */
+function credentialValues(tokens: readonly string[], body: unknown): string[] {
+  const values = new Set(tokens.filter((value) => value.length > 0));
+  const visit = (value: unknown, depth: number) => {
+    if (depth > 4 || typeof value !== 'object' || value === null) return;
+    for (const [key, child] of Object.entries(value)) {
+      if (typeof child === 'string' && /token|secret|password|credential|key/iu.test(key)) {
+        if (child.length > 0) values.add(child);
+      } else visit(child, depth + 1);
+    }
+  };
+  visit(body, 0);
+  return [...values].sort((left, right) => right.length - left.length);
+}
+
+/**
+ * A message Cloudflare returned, made safe to print: the request's own credentials, bearer
+ * values, JWT-shaped and token-like runs removed; one line; short.
+ */
+function redactCloudflareText(value: unknown, credentials: readonly string[]): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  // A text this long is not a diagnosis. It is left out whole rather than cut first (a cut could
+  // leave part of a credential) or scanned (the patterns below are quadratic on long runs).
+  if (value.length > MAX_CLOUDFLARE_TEXT_TO_SCAN) return undefined;
+  // Whitespace is collapsed first, so every later step reads the text as it will be printed. A
+  // message with control or format characters (zero-width ones included) is never a diagnosis.
+  const oneLine = value.replace(/\s+/gu, ' ').trim();
+  if (/[\p{Cc}\p{Cf}]/u.test(oneLine)) return undefined;
+  // A credential split by whitespace or any other separator would slip past an exact match. Each
+  // credential is checked on its own, before anything is replaced (a short credential replaced
+  // inside a longer one would hide the longer one); a split copy drops the message whole, even
+  // when another copy is whole.
+  if (credentials.some((credential) => hasSplitCopy(oneLine, credential))) return undefined;
+  let text = oneLine;
+  for (const credential of credentials) text = text.split(credential).join('[redacted]');
+  text = text
+    .replace(/\bBearer\s+\S+/giu, 'Bearer [redacted]')
+    .replace(/[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/gu, '[redacted]')
+    .replace(/[A-Za-z0-9+/=_-]{24,}/gu, '[redacted]');
+  // What is printed is checked once more: a replacement puts `[redacted]` between its neighbours,
+  // which can join them into a credential that was not in the text (`prefix` + `abc` + `suffix`
+  // around a short credential). Nothing that is left may contain one, whole or split.
+  if (credentials.some((credential) => text.includes(credential) || hasSplitCopy(text, credential)))
+    return undefined;
+  text = text.slice(0, 200).trim();
+  return text || undefined;
+}
+
+function cloudflareErrorsFrom(
+  step: string,
+  errors: unknown,
+  credentials: readonly string[]
+): LogArchiveFailureDetail['cloudflare'] {
+  if (!Array.isArray(errors)) return [];
+  const showText = STEPS_WITH_CLOUDFLARE_TEXT.has(step);
+  return errors.slice(0, 3).flatMap((entry) => {
+    if (typeof entry !== 'object' || entry === null) return [];
+    const { code, message } = entry as { code?: unknown; message?: unknown };
+    const text = showText ? redactCloudflareText(message, credentials) : undefined;
+    const safe = {
+      ...(typeof code === 'number' && Number.isFinite(code) ? { code } : {}),
+      ...(text ? { message: text } : {}),
+    };
+    return Object.keys(safe).length ? [safe] : [];
+  });
+}
+
+/** One line for logs and the CLI: which step, which HTTP status, what Cloudflare said. */
+export function formatLogArchiveFailure(status: number, detail: LogArchiveFailureDetail): string {
+  const said = detail.cloudflare
+    .map((entry) =>
+      [entry.code === undefined ? '' : `code ${entry.code}`, entry.message ?? '']
+        .filter(Boolean)
+        .join(': ')
+    )
+    .filter(Boolean)
+    .join('; ');
+  return `step ${detail.step}, HTTP ${status}${said ? `, Cloudflare: ${said}` : ''}`;
+}
+
 export class LogArchiveApiError extends Error {
+  /** The stable code; `message` also carries the detail, so match on `code`. */
+  readonly code: string;
   constructor(
     readonly status: number,
-    readonly code: string
+    code: string,
+    readonly detail?: LogArchiveFailureDetail,
+    /** Cloudflare's numeric error codes of a 404 (e.g. 40402: the catalog exists but is inactive). */
+    readonly providerCodes: readonly number[] = []
   ) {
-    super(code);
+    super(detail ? `${code} (${formatLogArchiveFailure(status, detail)})` : code);
+    this.code = code;
   }
 }
 
-/** Does not retry mutations after an ambiguous response. The provisioning WAL owns recovery. */
+/**
+ * Does not retry mutations after an ambiguous response. The provisioning WAL owns recovery.
+ * The one retry it makes is after a 401 on its own credential, which Cloudflare refused before
+ * acting: a Wrangler OAuth token lasts an hour and can expire in the middle of a long run, so
+ * `refreshToken` (when given) is asked for the current one and the call is sent once more.
+ */
 export class LogArchiveApi {
   constructor(
     readonly accountId: string,
-    private readonly token: string,
-    private readonly fetcher: typeof fetch = fetch
+    private token: string,
+    private readonly fetcher: typeof fetch = fetch,
+    private readonly refreshToken?: () => Promise<string | null | undefined>
   ) {
     if (!ACCOUNT_ID.test(accountId) || !token.trim())
       throw new Error('log_archive_cloudflare_credentials_invalid');
   }
 
-  async request<T>(path: string, method = 'GET', body?: unknown, token = this.token): Promise<T> {
-    const response = await this.fetcher(
-      `https://api.cloudflare.com/client/v4/accounts/${this.accountId}/${path}`,
-      {
+  async request<T>(
+    path: string,
+    method = 'GET',
+    body?: unknown,
+    explicitToken?: string
+  ): Promise<T> {
+    const send = (bearer: string) =>
+      this.fetcher(`https://api.cloudflare.com/client/v4/accounts/${this.accountId}/${path}`, {
         method,
-        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        headers: { Authorization: `Bearer ${bearer}`, 'Content-Type': 'application/json' },
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
         signal: AbortSignal.timeout(30_000),
+      });
+    const staleToken = this.token;
+    let token = explicitToken ?? this.token;
+    let response = await send(token);
+    if (response.status === 401 && explicitToken === undefined && this.refreshToken) {
+      const fresh = (await this.refreshToken().catch(() => null))?.trim();
+      if (fresh && fresh !== token) {
+        this.token = fresh;
+        token = fresh;
+        response = await send(token);
       }
-    );
-    if (response.status === 404)
-      throw new LogArchiveApiError(404, 'log_archive_resource_not_found');
+    }
+    if (response.status === 404) {
+      // Only numeric codes are kept: they tell an inactive catalog (40402) from a missing one.
+      let providerCodes: number[] = [];
+      try {
+        const errors = object(await response.json()).errors;
+        if (Array.isArray(errors))
+          providerCodes = errors
+            .map((entry) => object(entry).code)
+            .filter((code): code is number => typeof code === 'number');
+      } catch {
+        // A 404 without a JSON body is still a plain not-found.
+      }
+      throw new LogArchiveApiError(404, 'log_archive_resource_not_found', undefined, providerCodes);
+    }
     if (response.status === 204 && response.ok) return undefined as T;
-    let payload: { success?: boolean; result?: T };
+    const step = logArchiveStepLabel(path);
+    let payload: { success?: boolean; result?: T; errors?: unknown };
     try {
-      payload = (await response.json()) as { success?: boolean; result?: T };
+      // A body that is not an object (`null`, a string) is an answer that proves nothing.
+      const parsed: unknown = await response.json();
+      payload = (typeof parsed === 'object' && parsed !== null ? parsed : {}) as typeof payload;
     } catch {
-      throw new LogArchiveApiError(response.status, 'log_archive_cloudflare_response_invalid');
+      throw new LogArchiveApiError(response.status, 'log_archive_cloudflare_response_invalid', {
+        step,
+        cloudflare: [],
+      });
     }
     if (
       !response.ok ||
@@ -172,14 +377,26 @@ export class LogArchiveApi {
       (payload.result === undefined &&
         method !== 'DELETE' &&
         !path.split('?')[0].endsWith('/disable') &&
-        !path.split('?')[0].endsWith('/delete'))
+        !path.split('?')[0].endsWith('/delete') &&
+        !path.split('?')[0].endsWith('/credential'))
     ) {
-      // Never interpolate the provider response: Sink errors can contain credentials.
+      // The provider's text is never passed on as it is: Sink errors can contain credentials. Only
+      // numeric codes and a redacted, short message of steps that carry no credential are kept.
       throw new LogArchiveApiError(
         response.status,
-        response.status === 401 || response.status === 403
-          ? 'log_archive_permission_or_subscription_required'
-          : 'log_archive_cloudflare_request_failed'
+        response.status === 401
+          ? 'log_archive_cloudflare_authentication_failed'
+          : response.status === 403
+            ? 'log_archive_permission_required'
+            : 'log_archive_cloudflare_request_failed',
+        {
+          step,
+          cloudflare: cloudflareErrorsFrom(
+            step,
+            payload.errors,
+            credentialValues([staleToken, this.token, token], body)
+          ),
+        }
       );
     }
     return payload.result as T;
@@ -197,9 +414,17 @@ export class LogArchiveApi {
     readToken: string,
     writeToken: string,
     sinkToken?: string,
-    options: { inspectPolicies?: boolean } = {}
+    options: {
+      inspectPolicies?: boolean;
+      /** Write credentials Setup did not issue (e.g. the cold archive's): always policy-inspected. */
+      extraWriteTokens?: readonly string[];
+      /** false: also skip policy inspection of the extra tokens (issued by Setup, already verified). */
+      inspectExtraPolicies?: boolean;
+    } = {}
   ): Promise<void> {
-    const inspectPolicies = options.inspectPolicies !== false;
+    const extra = options.extraWriteTokens ?? [];
+    const inspectExtra = extra.length > 0 && options.inspectExtraPolicies !== false;
+    const inspectPolicies = options.inspectPolicies !== false || inspectExtra;
     const groups = inspectPolicies
       ? await this.request<Array<{ id: string; name: string }>>(
           'tokens/permission_groups?scope=com.cloudflare.api.account'
@@ -211,6 +436,7 @@ export class LogArchiveApi {
       ['read', readToken],
       ['write', writeToken],
       ...(sinkToken ? [['write', sinkToken] as const] : []),
+      ...extra.map((token) => ['write', token] as const),
     ] as const) {
       const verified = await this.request<{ id: string; status: string }>(
         'tokens/verify',
@@ -223,7 +449,8 @@ export class LogArchiveApi {
       if (tokenIds.has(verified.id))
         throw new Error('log_archive_distinct_catalog_token_ids_required');
       tokenIds.add(verified.id);
-      if (!inspectPolicies) continue;
+      // Tokens Setup issued itself were inspected at issuance; only the extra ones always are.
+      if (options.inspectPolicies === false && (!extra.includes(token) || !inspectExtra)) continue;
       const record = await this.request<{
         policies: Array<{
           effect: string;
@@ -265,39 +492,6 @@ export class LogArchiveApi {
         throw new Error('log_archive_catalog_write_token_permission_missing');
     }
   }
-
-  /**
-   * Billing is not readable with an OAuth login (401/403). That is reported as `unverifiable`
-   * rather than a refusal: Pipeline creation itself is rejected by Cloudflare without the plan,
-   * and the rejection is recorded so setup can resume.
-   */
-  async requireWorkersPaid(): Promise<'confirmed' | 'unverifiable'> {
-    let subscriptions: Array<{ rate_plan?: { id?: string }; state?: string }>;
-    try {
-      subscriptions = await this.request('subscriptions');
-    } catch (error) {
-      if (error instanceof LogArchiveApiError && (error.status === 401 || error.status === 403))
-        return 'unverifiable';
-      throw error;
-    }
-    const accepted = new Set([
-      'WORKERS_PAID',
-      'PARTNERS_WORKERS_ENT',
-      'PARTNERS_WORKERS_SS',
-      'PARTNERS_WORKERS_BASIC',
-    ]);
-    if (
-      !Array.isArray(subscriptions) ||
-      !subscriptions.some(
-        (subscription) =>
-          accepted.has(subscription.rate_plan?.id?.toUpperCase() ?? '') &&
-          ['paid', 'provisioned'].includes(subscription.state?.toLowerCase() ?? '')
-      )
-    ) {
-      throw new Error('log_archive_workers_paid_required');
-    }
-    return 'confirmed';
-  }
 }
 
 type RemoteResource = { id: string; name: string; [key: string]: unknown };
@@ -310,10 +504,14 @@ export interface LogArchiveProvisionOptions {
   catalogSinkToken?: string;
   /** The tokens' exact policies were verified when Setup issued them; see `verifyCatalogCredentials`. */
   catalogPolicyVerified?: boolean;
+  /** The Catalog maintenance credential a previous run recorded; lets a re-run skip the upsert. */
+  maintenanceCredential?: LogArchiveMaintenanceCredential;
   checkpoints: Readonly<Record<string, ProvisioningResourceCheckpoint>>;
   checkpoint: (resource: ProvisioningResourceCheckpoint) => Promise<void>;
   /** R2 ownership must be verified with the existing marker + creation_date implementation. */
   assertBucketOwned: () => Promise<void>;
+  /** The owned bucket's creation_date; catalog entries older than it belong to an earlier bucket. */
+  bucketCreationDate?: string;
   /** The scheduled writer creates the table through the same Iceberg schema/client as runtime. */
   prepareScheduledTable: (catalog: { catalogUri: string; warehouse: string }) => Promise<void>;
   loadArchiveTable: () => Promise<IcebergLoadedTable>;
@@ -460,10 +658,6 @@ export async function preflightLogArchive(
       options.catalogSinkToken === options.catalogWriteToken
     )
       throw new Error('log_archive_distinct_sink_credential_required');
-    if ((await options.api.requireWorkersPaid()) === 'unverifiable')
-      options.onProgress?.(
-        'Workers Paid could not be confirmed with this login. Pipeline creation will fail if the account is not on Workers Paid.'
-      );
   }
   await options.api.verifyCatalogCredentials(
     options.catalogReadToken,
@@ -473,10 +667,91 @@ export async function preflightLogArchive(
   );
 }
 
+export interface LogArchiveCatalogCredentialOptions {
+  api: LogArchiveApi;
+  bucketName: string;
+  /** Registered as the Catalog's maintenance service credential (Catalog Write + Storage Write). */
+  catalogWriteToken: string;
+  recorded?: LogArchiveMaintenanceCredential;
+  onProgress?: (message: string) => void;
+}
+
+/**
+ * Provider compaction is a Catalog-level service that runs with a credential the account hands
+ * over; without one every table reports `next_eligible_reason: no_credential` and nothing is
+ * compacted, whatever the table policy says. Wrangler sets it through
+ * `POST basin-catalog/{bucket}/credential {token}` (an upsert), which is what this does.
+ * Setup reuses the issued Catalog write token: it carries exactly the required permission
+ * groups, it is the only write-capable token kept after bootstrap, and re-registering it after a
+ * rotation keeps the provider's copy current. Only the token's ID is recorded; the value never is.
+ */
+export async function ensureLogArchiveCatalogCredential(
+  options: LogArchiveCatalogCredentialOptions
+): Promise<LogArchiveMaintenanceCredential> {
+  if (!options.catalogWriteToken.trim())
+    throw new Error('log_archive_distinct_catalog_credentials_required');
+  const catalogPath = `basin-catalog/${encodeURIComponent(options.bucketName)}`;
+  const configsPath = `${catalogPath}/maintenance-configs`;
+  const status = async (): Promise<string | undefined> => {
+    const current = await options.api.request<Record<string, unknown>>(configsPath);
+    const value = object(current).credential_status;
+    return typeof value === 'string' ? value : undefined;
+  };
+  const verified = await options.api.request<{ id?: string; status?: string }>(
+    'tokens/verify',
+    'GET',
+    undefined,
+    options.catalogWriteToken
+  );
+  if (verified.status !== 'active' || !verified.id || !/^[a-f0-9]{32}$/u.test(verified.id))
+    throw new Error('log_archive_catalog_token_inactive');
+  const before = await status();
+  if (before === 'present' && options.recorded?.tokenId === verified.id) return options.recorded;
+  options.onProgress?.(
+    before === 'present'
+      ? 'Re-registering the Catalog maintenance credential with the current write token...'
+      : 'Registering the Catalog maintenance credential so provider compaction can run...'
+  );
+  await options.api.request(`${catalogPath}/credential`, 'POST', {
+    token: options.catalogWriteToken,
+  });
+  if ((await status()) !== 'present')
+    throw new Error('log_archive_catalog_maintenance_credential_absent');
+  return {
+    tokenId: verified.id,
+    source: 'catalog_write_token',
+    status: 'present',
+    registeredAt: new Date().toISOString(),
+  };
+}
+
+/**
+ * The table's view of the Catalog credential. A table that still says `no_credential` after the
+ * Catalog reported the credential present will never be compacted, so it is a failure, not a wait.
+ */
+export async function assertTableCompactionHasCredential(
+  api: LogArchiveApi,
+  table: { bucketName: string; namespace: string; tableName: string }
+): Promise<void> {
+  const path = `basin-catalog/${encodeURIComponent(table.bucketName)}/namespaces/${encodeURIComponent(table.namespace)}/tables/${encodeURIComponent(table.tableName)}/maintenance-configs`;
+  const current = await api.request<{ maintenance_config?: Record<string, unknown> }>(path);
+  const compaction = object(object(current.maintenance_config).compaction);
+  if (compaction.next_eligible_reason === 'no_credential')
+    throw new Error('log_archive_provider_compaction_credential_missing');
+}
+
 async function configureOwnedTableMaintenance(
   options: LogArchiveProvisionOptions
 ): Promise<LogArchiveLock['maintenance']> {
   const archive = options.archive;
+  // Catalog-level first: the table policy below is inert until the service has a credential.
+  const credential = await ensureLogArchiveCatalogCredential({
+    api: options.api,
+    bucketName: archive.bucketName,
+    catalogWriteToken: options.catalogWriteToken,
+    recorded: options.maintenanceCredential,
+    onProgress: options.onProgress,
+  });
   const path = `basin-catalog/${encodeURIComponent(archive.bucketName)}/namespaces/${encodeURIComponent(archive.namespace)}/tables/${encodeURIComponent(archive.tableName)}/maintenance-configs`;
   const deadline = Date.now() + (options.readinessTimeoutMs ?? 5 * 60_000);
   let lastProgressAt: number | undefined;
@@ -522,6 +797,9 @@ async function configureOwnedTableMaintenance(
   const compaction = object(after.maintenance_config.compaction);
   if (compaction.state !== 'enabled' || compaction.target_size_mb !== '64')
     throw new Error('log_archive_provider_compaction_not_enabled');
+  // The credential was just confirmed present at the Catalog level; the table must agree.
+  if (compaction.next_eligible_reason === 'no_credential')
+    throw new Error('log_archive_provider_compaction_credential_missing');
   if (
     compaction.next_eligible_at !== undefined &&
     compaction.next_eligible_at !== null &&
@@ -541,6 +819,7 @@ async function configureOwnedTableMaintenance(
       : {}),
     nextEligibleAt: null,
     inFlightJobs: 'unverified',
+    credential,
   };
 }
 
@@ -572,21 +851,262 @@ async function probeOwnedEmptyTable(
   };
 }
 
-export async function provisionLogArchive(
-  options: LogArchiveProvisionOptions
-): Promise<LogArchiveLock> {
-  await preflightLogArchive(options);
-  await options.assertBucketOwned();
-  const plan = planLogArchive(options.environment, options.archive);
-  const identity = plan.resources.find((resource) => resource.kind === 'catalog')!;
-  const path = `basin-catalog/${encodeURIComponent(options.archive.bucketName)}`;
-  const prior = options.checkpoints['catalog:LOG_ARCHIVE_CATALOG'];
-  let catalog: RemoteResource | undefined;
+interface CatalogEntryPage {
+  namespaces?: unknown;
+  identifiers?: unknown;
+  details?: unknown;
+  next_page_token?: unknown;
+}
+
+const STALE_CATALOG_ENTRY_LIMIT = 1000;
+/** Cloudflare's 404 code for a catalog that exists but is disabled ("Warehouse inactive"). */
+const CATALOG_INACTIVE_CODE = 40402;
+/** Cloudflare's 404 code for a bucket that never had a catalog ("Warehouse not found"). */
+const CATALOG_MISSING_CODE = 40401;
+const CATALOG_TIMESTAMP =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:Z|[+-](\d{2}):(\d{2}))$/u;
+
+/** An RFC 3339 instant with a zone whose date and time exist on the calendar, else NaN. */
+function catalogTimestamp(value: unknown): number {
+  if (typeof value !== 'string') return Number.NaN;
+  const match = CATALOG_TIMESTAMP.exec(value);
+  if (!match) return Number.NaN;
+  const [year, month, day, hour, minute, second, offsetHour, offsetMinute] = match
+    .slice(1)
+    .map((part) => (part === undefined ? 0 : Number(part)));
+  const calendar = new Date(Date.UTC(year, month - 1, day));
+  if (
+    calendar.getUTCFullYear() !== year ||
+    calendar.getUTCMonth() !== month - 1 ||
+    calendar.getUTCDate() !== day ||
+    hour > 23 ||
+    minute > 59 ||
+    second > 59 ||
+    offsetHour > 23 ||
+    offsetMinute > 59
+  )
+    return Number.NaN;
+  return Date.parse(value);
+}
+
+/**
+ * Classifies a catalog read: present (active), inactive or missing; anything else throws.
+ * Cloudflare reports a disabled catalog either as 200 with status "inactive" or as 404 code
+ * 40402, and a bucket that never had one as 404 code 40401.
+ */
+async function readCatalogState(
+  options: CatalogEnsureOptions,
+  path: string
+): Promise<
+  | { state: 'present'; catalog: RemoteResource }
+  | { state: 'inactive'; catalog?: RemoteResource }
+  | { state: 'missing' }
+> {
   try {
-    catalog = await options.api.request<RemoteResource>(path);
+    const catalog = await options.api.request<RemoteResource>(path);
+    const status = object(catalog).status;
+    // The 200 form still names the catalog; the 40402 form does not.
+    if (status === 'inactive') return { state: 'inactive', catalog };
+    if (status !== 'active') throw new Error('log_archive_catalog_state_unknown');
+    return { state: 'present', catalog };
   } catch (error) {
+    if (error instanceof Error && error.message === 'log_archive_catalog_state_unknown')
+      throw error;
     if (!(error instanceof LogArchiveApiError) || error.status !== 404) throw error;
+    const codes = error.providerCodes;
+    if (codes.length === 1 && codes[0] === CATALOG_INACTIVE_CODE) return { state: 'inactive' };
+    if (codes.length === 1 && codes[0] === CATALOG_MISSING_CODE) return { state: 'missing' };
+    throw new Error('log_archive_catalog_state_unknown');
   }
+}
+
+/**
+ * Proves every namespace and table of the (active) catalog was created, and every table last
+ * updated, before the owned bucket was created. Anything newer, malformed or past the inventory
+ * limit is refused. An empty catalog holds no table to lose and is accepted.
+ */
+async function assertCatalogPredatesBucket(
+  options: CatalogEnsureOptions,
+  path: string,
+  bucketCreatedAt: number
+): Promise<void> {
+  const unproven = () => new Error('log_archive_catalog_ownership_unproven');
+  const predates = (value: unknown) => catalogTimestamp(value) < bucketCreatedAt;
+  const isName = (value: unknown, length: number): value is string[] =>
+    Array.isArray(value) &&
+    value.length === length &&
+    value.every((part) => typeof part === 'string' && part.length > 0);
+  let entries = 0;
+  const count = () => {
+    if (++entries > STALE_CATALOG_ENTRY_LIMIT) throw unproven();
+  };
+  const list = async (base: string, query: Record<string, string>): Promise<CatalogEntryPage[]> => {
+    const pages: CatalogEntryPage[] = [];
+    let token: string | undefined;
+    do {
+      const params = new URLSearchParams({ ...query, page_size: '1000', return_details: 'true' });
+      if (token) params.set('page_token', token);
+      const page = object(await options.api.request<CatalogEntryPage>(`${base}?${params}`));
+      pages.push(page);
+      const next = page.next_page_token;
+      if (next !== undefined && next !== null && typeof next !== 'string') throw unproven();
+      token = next || undefined;
+      if (pages.length > STALE_CATALOG_ENTRY_LIMIT) throw unproven();
+    } while (token);
+    return pages;
+  };
+  const pending: string[][] = [[]];
+  while (pending.length > 0) {
+    const parent = pending.pop()!;
+    const query: Record<string, string> =
+      parent.length > 0 ? { parent: parent.join('\u001f') } : {};
+    const seen = new Set<string>();
+    for (const page of await list(`${path}/namespaces`, query)) {
+      const { namespaces: names, details } = page;
+      if (!Array.isArray(names) || !Array.isArray(details) || names.length !== details.length)
+        throw unproven();
+      for (const name of names) {
+        if (!isName(name, parent.length + 1) || !sameJson(name.slice(0, -1), parent))
+          throw unproven();
+        const key = JSON.stringify(name);
+        if (seen.has(key)) throw unproven();
+        seen.add(key);
+        const matches = details.map(object).filter((entry) => sameJson(entry.namespace, name));
+        if (matches.length !== 1 || !predates(matches[0].created_at)) throw unproven();
+        count();
+        pending.push(name);
+        const tablesPath = `${path}/namespaces/${encodeURIComponent(name.join('\u001f'))}/tables`;
+        const tableNames = new Set<string>();
+        const detailed = new Set<string>();
+        for (const tables of await list(tablesPath, {})) {
+          const { identifiers, details: tableDetails } = tables;
+          if (
+            !Array.isArray(identifiers) ||
+            !Array.isArray(tableDetails) ||
+            identifiers.length !== tableDetails.length
+          )
+            throw unproven();
+          const pageNames = new Set<string>();
+          for (const identifier of identifiers.map(object)) {
+            if (
+              typeof identifier.name !== 'string' ||
+              !identifier.name ||
+              !sameJson(identifier.namespace, name) ||
+              tableNames.has(identifier.name)
+            )
+              throw unproven();
+            tableNames.add(identifier.name);
+            pageNames.add(identifier.name);
+          }
+          for (const table of tableDetails.map(object)) {
+            const identifier = object(table.identifier);
+            if (
+              typeof identifier.name !== 'string' ||
+              !pageNames.has(identifier.name) ||
+              detailed.has(identifier.name) ||
+              !sameJson(identifier.namespace, name) ||
+              !predates(table.created_at) ||
+              !predates(table.updated_at)
+            )
+              throw unproven();
+            detailed.add(identifier.name);
+            count();
+          }
+        }
+      }
+    }
+  }
+}
+
+/**
+ * Removes a catalog left by an earlier bucket of the same name: a catalog outlives its bucket,
+ * so deleting a bucket and creating one with the same name brings the old catalog and its table
+ * entries back, while their data went with the old bucket. Called only when Setup holds no
+ * record of enabling it. An inactive catalog cannot be listed, so it is enabled for the
+ * inventory and disabled again when its entries are not all older than the owned bucket.
+ *
+ * Known limits: Cloudflare offers no conditional delete and lists only active catalogs, so this
+ * assumes nothing writes to the catalog from the start of the inventory to the disable (an entry
+ * updated after it was listed is not seen), and a process killed after the inventory enable
+ * leaves a formerly inactive catalog active.
+ */
+async function removeStaleCatalog(
+  options: CatalogEnsureOptions,
+  path: string,
+  catalog: RemoteResource | undefined
+): Promise<void> {
+  const bucketCreatedAt = catalogTimestamp(options.bucketCreationDate);
+  if (!Number.isFinite(bucketCreatedAt)) throw new Error('log_archive_catalog_ownership_unproven');
+  const warehouse = `${options.api.accountId}_${options.archive.bucketName}`;
+  const reenabled = !catalog;
+  try {
+    if (!catalog) catalog = await options.api.request<RemoteResource>(`${path}/enable`, 'POST');
+    if (!catalog.id || catalog.name !== warehouse)
+      throw new Error('log_archive_catalog_response_invalid');
+    await assertCatalogPredatesBucket(options, path, bucketCreatedAt);
+  } catch (error) {
+    // Put an inactive catalog back as it was found, also when the enable's answer was lost;
+    // an active one was never changed.
+    if (reenabled) {
+      try {
+        await options.api.request(`${path}/disable`, 'POST');
+      } catch {
+        // A rerun sees an active catalog and cannot tell it was inactive: say so and stop.
+        throw new Error('log_archive_catalog_restore_failed_disable_it_manually', {
+          cause: error,
+        });
+      }
+    }
+    throw error;
+  }
+  options.onProgress?.(
+    `  Removing a Catalog left by an earlier bucket named ${options.archive.bucketName}...`
+  );
+  // Cloudflare answers the disable either with the catalog or with 204 and no body. Without an id
+  // in the answer, the catalog is read again and must be the same one, inactive. The 40402 form
+  // names no catalog, so it proves nothing and stops before the force delete.
+  const disabled = object(await options.api.request<RemoteResource>(`${path}/disable`, 'POST'));
+  let disabledId = disabled.id;
+  if (disabledId === undefined) {
+    const after = await readCatalogState(options, path);
+    if (after.state !== 'inactive' || after.catalog === undefined)
+      throw new Error('log_archive_catalog_ownership_unproven');
+    const seen = object(after.catalog);
+    if (seen.name !== warehouse) throw new Error('log_archive_catalog_ownership_unproven');
+    disabledId = seen.id;
+  }
+  if (disabledId !== catalog.id) throw new Error('log_archive_catalog_ownership_unproven');
+  await options.api.request(`${path}/delete?force=true`, 'POST');
+  if ((await readCatalogState(options, path)).state !== 'missing')
+    throw new Error('log_archive_stale_catalog_deletion_unconfirmed');
+}
+
+/** What the catalog ownership helpers need; a full provision option set satisfies it. */
+export type CatalogEnsureOptions = Pick<
+  LogArchiveProvisionOptions,
+  'api' | 'checkpoints' | 'checkpoint' | 'bucketCreationDate' | 'onProgress'
+> & { archive: { bucketName: string } };
+
+/**
+ * Enables the bucket's Data Catalog, or proves an existing one is the recorded one, removing a
+ * catalog left by an earlier bucket of the same name. Used for the hot archive and the cold one.
+ */
+export async function ensureOwnedCatalog(
+  options: CatalogEnsureOptions,
+  identity: ProvisioningResourceIdentity
+): Promise<{ catalog: RemoteResource; warehouse: string; catalogUri: string }> {
+  const path = `basin-catalog/${encodeURIComponent(options.archive.bucketName)}`;
+  const prior = options.checkpoints[`${identity.kind}:${identity.binding}`];
+  const read = await readCatalogState(options, path);
+  let catalog = read.state === 'present' ? read.catalog : undefined;
+  let inactive = read.state === 'inactive';
+  if ((catalog || inactive) && !prior?.id && prior?.state !== 'create_issued') {
+    await removeStaleCatalog(options, path, catalog);
+    catalog = undefined;
+    inactive = false;
+  }
+  // A recorded catalog that is now disabled must not be silently re-enabled with its contents.
+  if (inactive && prior?.id) throw new Error('log_archive_recorded_catalog_inactive');
   if (catalog) {
     if (
       !prior?.id ||
@@ -616,6 +1136,17 @@ export async function provisionLogArchive(
   if (catalog.name !== warehouse) throw new Error('log_archive_catalog_warehouse_mismatch');
   await options.checkpoint({ ...identity, id: catalog.id, state: 'created' });
   const catalogUri = `https://catalog.cloudflarestorage.com/${options.api.accountId}/${options.archive.bucketName}`;
+  return { catalog, warehouse, catalogUri };
+}
+
+export async function provisionLogArchive(
+  options: LogArchiveProvisionOptions
+): Promise<LogArchiveLock> {
+  await preflightLogArchive(options);
+  await options.assertBucketOwned();
+  const plan = planLogArchive(options.environment, options.archive);
+  const identity = plan.resources.find((resource) => resource.kind === 'catalog')!;
+  const { catalog, warehouse, catalogUri } = await ensureOwnedCatalog(options, identity);
   const base: Omit<LogArchiveLock, 'maintenance' | 'activation'> = {
     mode: options.archive.mode,
     storageGeneration: options.archive.storageGeneration,

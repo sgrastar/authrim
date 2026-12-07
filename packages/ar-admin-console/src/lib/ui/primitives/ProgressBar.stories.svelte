@@ -1,5 +1,5 @@
 <script module lang="ts">
-	import { defineMeta } from '@storybook/addon-svelte-csf';
+	import { defineMeta } from '@storybook/sveltekit';
 	import ProgressDemo from '../stories/ProgressDemo.svelte';
 	import { sample } from '../stories/sample';
 	import ProgressBar from './ProgressBar.svelte';

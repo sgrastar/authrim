@@ -1,16 +1,16 @@
 <script lang="ts">
 	import { goto } from '$app/navigation';
 	import { LL } from '$i18n/i18n-svelte';
-	import { getFlowKindLabel, getSavedFlowDescription } from '$lib/admin/flow-i18n';
+	import { getFlowKindLabel, getSavedFlowDescription } from '#lib/admin/flow-i18n.js';
 	import {
 		adminFlowsAPI,
 		type AdminFlow,
 		type AdminFlowStatus,
 		type FlowRuntimeContractPackage,
 		type FlowValidationIssue
-	} from '$lib/api/admin-flows';
-	import { Modal } from '$lib/components';
-	import { AdminPageHeader, AdminPageShell, AdminSection } from '$lib/components/admin';
+	} from '#lib/api/admin-flows.js';
+	import { Modal } from '#lib/components/index.js';
+	import { AdminPageHeader, AdminPageShell, AdminSection } from '#lib/components/admin/index.js';
 	import { onMount } from 'svelte';
 
 	const MAX_IMPORT_JSON_BYTES = 512 * 1024;
@@ -163,14 +163,6 @@
 <AdminPageShell>
 	<AdminPageHeader title={$LL.admin_flows_title()} description={$LL.admin_flows_description()}>
 		{#snippet actions()}
-			<a href="/admin/consent-policies" class="btn btn-secondary">
-				<i class="i-ph-clipboard-text" aria-hidden="true"></i>
-				{$LL.admin_flows_consent_policies()}
-			</a>
-			<a href="/admin/field-mapping/field-mapping-sets" class="btn btn-secondary">
-				<i class="i-ph-graph" aria-hidden="true"></i>
-				{$LL.admin_flows_field_mapping()}
-			</a>
 			<button type="button" class="btn btn-secondary" onclick={openImportModal}>
 				<i class="i-ph-upload-simple" aria-hidden="true"></i>
 				{$LL.admin_flows_import_json()}

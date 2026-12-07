@@ -21,7 +21,7 @@
 </script>
 
 <script lang="ts">
-	import { t } from '$lib/i18n/i18n.svelte';
+	import { t } from '#lib/i18n/i18n.svelte.js';
 	import { useBusy } from '../busy/busy';
 	import Icon from '../icons/Icon.svelte';
 	import InfoTip from '../primitives/InfoTip.svelte';
@@ -35,10 +35,11 @@
 		label?: string;
 		entries: readonly PaletteEntry[];
 		groups?: readonly PaletteGroup[];
+		showIcons?: boolean;
 		onadd: (kind: string) => void;
 	}
 
-	let { label = t('builder.parts'), entries, groups, onadd }: Props = $props();
+	let { label = t('builder.parts'), entries, groups, showIcons = true, onadd }: Props = $props();
 
 	const uid = $props.id();
 	const busy = useBusy();
@@ -72,7 +73,8 @@
 			}}
 			onclick={() => onadd(entry.kind)}
 		>
-			{#if entry.icon}<span class="palette__icon"><Icon name={entry.icon} /></span>{/if}
+			{#if showIcons && entry.icon}<span class="palette__icon"><Icon name={entry.icon} /></span
+				>{/if}
 			<span class="palette__name">{entry.label}</span>
 			<span class="palette__add" aria-hidden="true"><Icon name="plus" /></span>
 		</button>
@@ -89,7 +91,7 @@
 <div class="palette" role="group" aria-label={label}>
 	{#each sections as section (section.group?.id ?? 'all')}
 		{#if section.group}<p class="palette__group" aria-hidden="true">{section.group.label}</p>{/if}
-		<ul aria-label={section.group?.label ?? label}>
+		<ul aria-label={section.group?.label ?? label} data-palette-group={section.group?.id}>
 			{#each section.entries as entry (entry.kind)}{@render entryItem(entry)}{/each}
 		</ul>
 	{/each}

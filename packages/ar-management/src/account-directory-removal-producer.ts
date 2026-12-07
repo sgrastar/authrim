@@ -1,11 +1,15 @@
 import {
   createLookupBlindIndexes,
+  LOOKUP_PASSKEY_ISSUER_PREFIX,
+  LOOKUP_PASSKEY_SUBJECT_MAX_BYTES,
   guestDirectoryRemovalOperationPrefix,
   CanonicalIdentityRepository,
   captureAccountDeletionSnapshot,
   deleteAnonymizationMappingStatement,
   forgetCachedAnonymizedUserId,
+  DIRECTORY_REMOVAL_ACCOUNT_HELD,
   insertPreparedAccountDirectoryRemovals,
+  insertPreparedUnpublishedAccountRemovals,
   markAccountDirectoryRemovalReady,
   validateAccountDirectoryPublication,
   validateAccountDirectoryRemovalPublication,
@@ -144,17 +148,18 @@ async function existingRemovals(
   );
 }
 
-export async function prepareAccountDirectoryRemoval(
+/**
+ * The account's directory removals: its account_id indexes with each chunk of the identifiers it
+ * holds now (its address, linked identities, passkeys, guest resume credentials), plus
+ * `extraIndexes` (what an unpublished creation reserved), on the given route.
+ */
+async function accountRemovalPublications(
   env: Env,
   input: PrepareAccountDirectoryRemovalInput,
-  now = Math.floor(Date.now() / 1000)
+  routeProjection: AccountDirectoryRemovalPublication['routeProjection'],
+  extraIndexes: readonly LookupBlindIndex[]
 ): Promise<AccountDirectoryRemovalPublication[]> {
-  if (!Number.isSafeInteger(now) || now < 1) throw new Error('invalid_directory_removal_time');
   const accountId = `account:${input.userId}`;
-  const existing = await existingRemovals(input.core, input.tenantId, accountId);
-  if (existing.length > 0) return existing;
-
-  const route = await activeRoute(input.core, input.tenantId, accountId);
   const [emailRow, externalSubjects, passkeySubjects, guestResumeCredentials, runtimeKeys] =
     await Promise.all([
       input.pii.queryOne<EmailRow>(
@@ -183,12 +188,16 @@ export async function prepareAccountDirectoryRemoval(
       loadLookupHmacRuntimeKeys(env),
     ]);
   const email = parseEmail(emailRow);
-  const accountIndexes = await createLookupBlindIndexes(
-    'account_id',
-    accountId,
-    runtimeKeys.readKeys
+  const accountIndexes = Array.from(
+    new Map(
+      [
+        ...extraIndexes.filter((index) => index.indexKind === 'account_id'),
+        ...(await createLookupBlindIndexes('account_id', accountId, runtimeKeys.readKeys)),
+      ].map((index) => [indexIdentity(index), index])
+    ).values()
   );
   const removable = [
+    ...extraIndexes.filter((index) => index.indexKind !== 'account_id'),
     ...(email ? await createLookupBlindIndexes('email_exact', email, runtimeKeys.readKeys) : []),
     ...(
       await Promise.all(
@@ -222,13 +231,37 @@ export async function prepareAccountDirectoryRemoval(
         tenantId: input.tenantId,
         accountId,
         idempotencyKey: `${prefix}:${index + 1}`,
-        routeProjection: route.routeProjection,
+        routeProjection,
         scope: 'account',
         indexes: [...accountIndexes, ...chunk],
       })
     )
   );
-  await insertPreparedAccountDirectoryRemovals(input.core, publications, now);
+  return publications;
+}
+
+export async function prepareAccountDirectoryRemoval(
+  env: Env,
+  input: PrepareAccountDirectoryRemovalInput,
+  now = Math.floor(Date.now() / 1000)
+): Promise<AccountDirectoryRemovalPublication[]> {
+  if (!Number.isSafeInteger(now) || now < 1) throw new Error('invalid_directory_removal_time');
+  const accountId = `account:${input.userId}`;
+  const existing = await existingRemovals(input.core, input.tenantId, accountId);
+  if (existing.length > 0) return existing;
+
+  const route = await activeRoute(input.core, input.tenantId, accountId);
+  const publications = await accountRemovalPublications(env, input, route.routeProjection, []);
+  try {
+    // Refused while a legal hold stands on the account, in the same write that moves it to
+    // `deleting` (after which no hold can be placed): a held account is left as it was.
+    await insertPreparedAccountDirectoryRemovals(input.core, publications, now);
+  } catch (error) {
+    if (error instanceof Error && error.message === DIRECTORY_REMOVAL_ACCOUNT_HELD) {
+      throw new AccountDeletionHeldError();
+    }
+    throw error;
+  }
   return publications;
 }
 
@@ -239,6 +272,129 @@ export async function markAccountDirectoryRemovalsReady(
 ): Promise<void> {
   for (const publication of publications) {
     await markAccountDirectoryRemovalReady(core, publication.operationId, now);
+  }
+}
+
+/** A legal hold stands on the account a deletion was about to erase. */
+export class AccountDeletionHeldError extends Error {
+  constructor() {
+    super('account_deletion_legal_hold');
+    this.name = 'AccountDeletionHeldError';
+  }
+}
+
+/**
+ * The directory removal of an account whose route was never published (an unfinished sign-up's
+ * creation that stopped): on its creation's route, with what the creation reserved and what the
+ * account holds now, prepared with the account's move to `deleting` and its creation's
+ * publication blocked (insertPreparedUnpublishedAccountRemovals). A retry adopts the removals an
+ * earlier attempt prepared. A legal hold refuses it (AccountDeletionHeldError).
+ */
+export async function prepareUnpublishedAccountDirectoryRemoval(
+  env: Env,
+  input: PrepareAccountDirectoryRemovalInput & { creation: AccountDirectoryPublication },
+  now = Math.floor(Date.now() / 1000)
+): Promise<AccountDirectoryRemovalPublication[]> {
+  if (!Number.isSafeInteger(now) || now < 1) throw new Error('invalid_directory_removal_time');
+  const accountId = `account:${input.userId}`;
+  const existing = await existingRemovals(input.core, input.tenantId, accountId);
+  if (existing.length > 0) return existing;
+  const creation = await validateAccountDirectoryPublication(input.creation);
+  if (creation.tenantId !== input.tenantId || creation.accountId !== accountId) {
+    throw new Error('account_directory_removal_route_mismatch');
+  }
+  const publications = await accountRemovalPublications(
+    env,
+    input,
+    creation.routeProjection,
+    creation.indexes
+  );
+  try {
+    await insertPreparedUnpublishedAccountRemovals(input.core, publications, now);
+  } catch (error) {
+    if (error instanceof Error && error.message === DIRECTORY_REMOVAL_ACCOUNT_HELD) {
+      throw new AccountDeletionHeldError();
+    }
+    throw error;
+  }
+  return publications;
+}
+
+/**
+ * Confirms the account is `deleting` with no legal hold before any of its PII is erased (holds are
+ * refused for an account being deleted); a hold refuses the move: then nothing is erased
+ * (AccountDeletionHeldError). Called after the directory removal is prepared, which already moved
+ * the account to `deleting` under the same hold check (a retried deletion that adopts a prepared
+ * removal comes here with no new check). An account already deleted, or none at all (rows from
+ * before canonical accounts), has nothing to fence.
+ */
+export async function fenceAccountDeletion(
+  core: DatabaseAdapter,
+  input: { tenantId: string; userId: string }
+): Promise<void> {
+  const repository = new CanonicalIdentityRepository(core, input.tenantId);
+  const account = await repository.findAccountByLegacyUserId(input.userId, {
+    includeInactive: true,
+    consistencyClass: 'primary_required',
+  });
+  if (!account || account.lifecycle_state === 'deleted') return;
+  if (!(await repository.transitionAccountLifecycle(account.id, 'deleting'))) {
+    throw new AccountDeletionHeldError();
+  }
+}
+
+/**
+ * Whether a deletion of the account stopped part way: its directory removal is still only
+ * prepared (it becomes pending at the end of the deletion), so a retried deletion goes on with it
+ * even after the user can no longer be read.
+ */
+export async function hasUnfinishedAccountDeletion(
+  core: DatabaseAdapter,
+  input: { tenantId: string; userId: string }
+): Promise<boolean> {
+  const row = await core.queryOne<{ found: number }>(
+    `SELECT 1 AS found FROM account_routing_outbox
+      WHERE tenant_id = ? AND account_id = ? AND event_kind = 'account_deleted'
+        AND status = 'prepared'
+      LIMIT 1`,
+    [input.tenantId, `account:${input.userId}`]
+  );
+  return row !== null;
+}
+
+/** How many times an erasure batch PostgreSQL broke a deadlock with runs, in all. */
+const ERASURE_DEADLOCK_ATTEMPTS = 3;
+
+function isPostgresDeadlock(error: unknown): boolean {
+  for (let current: unknown = error, depth = 0; current && depth < 3; depth++) {
+    if (typeof current === 'object' && (current as { code?: unknown }).code === '40P01')
+      return true;
+    current = typeof current === 'object' ? (current as { cause?: unknown }).cause : undefined;
+  }
+  return false;
+}
+
+/**
+ * Runs the erasure batch, again when PostgreSQL broke a deadlock with it (the batch takes the
+ * epoch before the rows, a write the row before the epoch). The batch is rolled back whole and
+ * does the same again (the marker is inserted once, the rest erases).
+ */
+async function runErasureBatch(
+  pii: DatabaseAdapter,
+  statements: Parameters<DatabaseAdapter['batch']>[0]
+): Promise<Awaited<ReturnType<DatabaseAdapter['batch']>>> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await pii.batch(statements);
+    } catch (error) {
+      if (
+        attempt >= ERASURE_DEADLOCK_ATTEMPTS ||
+        pii.getType() !== 'postgres' ||
+        !isPostgresDeadlock(error)
+      ) {
+        throw error;
+      }
+    }
   }
 }
 
@@ -257,7 +413,17 @@ export async function eraseAccountPiiAfterDirectoryRemovalPrepared(
   });
   if (account) await captureAccountDeletionSnapshot(pii, account);
   const accountId = `account:${input.userId}`;
+  // The identifier change tables name the account by its user id (self-service, SCIM) or by its
+  // account id: both are matched.
+  const accountIds = [input.userId, accountId];
   const statements = [
+    {
+      // The fence, in the batch that erases: from here no write puts a value back for the account
+      // (the PII database's triggers refuse it; see 004_account_pii_erasure_markers.sql).
+      sql: `INSERT INTO account_pii_erasure_markers (tenant_id, user_id, created_at)
+        VALUES (?, ?, ?) ON CONFLICT (tenant_id, user_id) DO NOTHING`,
+      params: [input.tenantId, input.userId, now],
+    },
     {
       sql: `UPDATE guest_upgrade_operations SET state = CASE WHEN state = 'completed' THEN state ELSE 'canceled' END, proof_payload_json = NULL, reservation_publication_json = NULL, challenge_verifier = NULL, lease_owner = NULL, lease_expires_at = NULL, updated_at = ? WHERE tenant_id = ? AND user_id = ?`,
       params: [now, input.tenantId, input.userId],
@@ -266,38 +432,38 @@ export async function eraseAccountPiiAfterDirectoryRemovalPrepared(
       sql: `UPDATE identity_identifier_replacement_operations
           SET state = 'canceled', error_code = 'account_deleted', lease_owner = NULL,
               lease_expires_at = NULL, next_attempt_at = NULL, updated_at = ?
-        WHERE tenant_id = ? AND account_id = ? AND state NOT IN ('completed', 'canceled')`,
-      params: [now, input.tenantId, accountId],
+        WHERE tenant_id = ? AND account_id IN (?, ?) AND state NOT IN ('completed', 'canceled')`,
+      params: [now, input.tenantId, ...accountIds],
     },
     {
       sql: `UPDATE identity_identifier_replacement_outbox
           SET status = 'blocked', error_code = 'account_deleted', lease_owner = NULL,
               lease_expires_at = NULL, next_attempt_at = NULL, updated_at = ?
-        WHERE tenant_id = ? AND account_id = ? AND status IN ('pending', 'leased', 'retry')`,
-      params: [now, input.tenantId, accountId],
+        WHERE tenant_id = ? AND account_id IN (?, ?) AND status IN ('pending', 'leased', 'retry')`,
+      params: [now, input.tenantId, ...accountIds],
     },
     {
       sql: `UPDATE identity_identifier_replacement_history
           SET old_value_json = NULL, new_value_json = NULL, raw_values_erased_at = ?
         WHERE raw_values_erased_at IS NULL AND operation_id IN (
           SELECT operation_id FROM identity_identifier_replacement_operations
-           WHERE tenant_id = ? AND account_id = ? AND state IN ('completed', 'canceled')
+           WHERE tenant_id = ? AND account_id IN (?, ?) AND state IN ('completed', 'canceled')
         )`,
-      params: [now, input.tenantId, accountId],
+      params: [now, input.tenantId, ...accountIds],
     },
     {
       sql: `UPDATE identity_identifier_replacement_challenges
           SET normalized_value_json = 'null', raw_value_erased_at = ?, updated_at = ?
-        WHERE tenant_id = ? AND account_id = ? AND raw_value_erased_at IS NULL`,
-      params: [now, now, input.tenantId, accountId],
+        WHERE tenant_id = ? AND account_id IN (?, ?) AND raw_value_erased_at IS NULL`,
+      params: [now, now, input.tenantId, ...accountIds],
     },
     {
       sql: `UPDATE external_identifier_unlink_operations
           SET state = 'blocked', issuer_json = NULL, subject_json = NULL,
               raw_values_erased_at = ?, error_code = 'account_deleted',
               lease_owner = NULL, lease_expires_at = NULL, next_attempt_at = NULL, updated_at = ?
-        WHERE tenant_id = ? AND account_id = ? AND state <> 'completed'`,
-      params: [now, now, input.tenantId, accountId],
+        WHERE tenant_id = ? AND account_id IN (?, ?) AND state <> 'completed'`,
+      params: [now, now, input.tenantId, ...accountIds],
     },
     {
       sql: `UPDATE identity_sensitive_values
@@ -307,6 +473,11 @@ export async function eraseAccountPiiAfterDirectoryRemovalPrepared(
     },
     {
       sql: 'DELETE FROM linked_identities WHERE tenant_id = ? AND user_id = ?',
+      params: [input.tenantId, input.userId],
+    },
+    {
+      // What the person answered to login screens (their response records).
+      sql: 'DELETE FROM screen_responses WHERE tenant_id = ? AND user_id = ?',
       params: [input.tenantId, input.userId],
     },
     {
@@ -328,11 +499,28 @@ export async function eraseAccountPiiAfterDirectoryRemovalPrepared(
     // late audit write does not create the mapping again.
     deleteAnonymizationMappingStatement(input.tenantId, input.userId),
   ];
-  const results = await pii.batch(statements);
+  // On PostgreSQL the batch first takes the PII mutation epoch exclusively: a write under way
+  // finishes before it (and is erased), and one after it sees the marker (the fence's triggers
+  // share the epoch). The epoch only moves forward (its guard allows +1 alone), as a guest
+  // erasure moves it. D1 runs the batch with no other write in between.
+  if (pii.getType() === 'postgres') {
+    statements.unshift({
+      sql: 'UPDATE guest_pii_mutation_epoch SET revision = revision + 1 WHERE id = 1',
+      params: [],
+    });
+  }
+  const results = await runErasureBatch(pii, statements);
   if (results.length !== statements.length || results.some((result) => !result.success)) {
     throw new Error('account_pii_erasure_batch_failed');
   }
   forgetCachedAnonymizedUserId(input.tenantId, input.userId);
+  // The account's custom attributes, in its core database. No trigger guards them there (it would
+  // break restoring a backup taken mid-deletion): upsertUserCustomFieldValue refuses an account
+  // being deleted, whose lifecycle never goes back. Re-run whole when a deletion is retried.
+  await input.core.execute('DELETE FROM user_custom_fields WHERE tenant_id = ? AND user_id = ?', [
+    input.tenantId,
+    input.userId,
+  ]);
 }
 
 export async function attemptImmediateAccountDirectoryRemovals(
@@ -460,8 +648,8 @@ export async function captureGuestDirectoryPage(input: {
   } else if (kind === 'capture_passkeys') {
     source = core;
     table = 'passkeys';
-    columns =
-      "id,CASE WHEN rp_id IS NULL OR rp_id='' THEN 0 ELSE 1 END AS directory_eligible,CASE WHEN length(rp_id)<=253 THEN rp_id ELSE NULL END AS issuer,CASE WHEN length(credential_id)<=1024 THEN credential_id ELSE NULL END AS subject";
+    // The lookup directory limits passkey subjects in UTF-8 bytes, so compare bytes, not characters.
+    columns = `id,CASE WHEN rp_id IS NULL OR rp_id='' THEN 0 ELSE 1 END AS directory_eligible,CASE WHEN length(rp_id)<=253 THEN rp_id ELSE NULL END AS issuer,CASE WHEN ${guestSourceBytes(core, 'credential_id')}<=${LOOKUP_PASSKEY_SUBJECT_MAX_BYTES} THEN credential_id ELSE NULL END AS subject`;
     predicate = 'tenant_id=? AND user_id=?';
   } else if (kind === 'capture_resume') {
     source = core;
@@ -502,7 +690,9 @@ export async function captureGuestDirectoryPage(input: {
     if (kind === 'capture_passkeys' && row.directory_eligible === 0) continue;
     if (!row.issuer || !row.subject) throw new Error('guest_directory_subject_invalid');
     const issuer =
-      kind === 'capture_passkeys' ? `urn:authrim:passkey:${row.issuer.toLowerCase()}` : row.issuer;
+      kind === 'capture_passkeys'
+        ? `${LOOKUP_PASSKEY_ISSUER_PREFIX}${row.issuer.toLowerCase()}`
+        : row.issuer;
     bytes += new TextEncoder().encode(row.id + issuer + row.subject).length;
     if (bytes > 32768) throw new Error('guest_directory_capture_budget_exceeded');
     publications.push(

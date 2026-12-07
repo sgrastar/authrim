@@ -11,6 +11,11 @@ const mocks = vi.hoisted(() => ({
   adapter: { queryOne: vi.fn(), execute: vi.fn(), batch: vi.fn() },
 }));
 
+vi.mock('../../admin-step-up-gate', () => ({
+  requireAdminStepUp: vi.fn(async () => null),
+  refuseAdminFreshAuth: vi.fn(),
+}));
+
 vi.mock('../../admin-tenant-access', () => ({
   getAdminAuth: vi.fn(() => ({ userId: 'admin-a' })),
 }));
@@ -36,6 +41,9 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
 });
 
 import { updateCategoryRetention } from '../../routes/settings/data-retention';
+
+// Admin operations are recorded through the forwarding shim (see the helper).
+vi.mock('../../admin-operation-audit', () => import('../helpers/legacy-admin-audit-shim'));
 
 function context(body: unknown, bodyError = false) {
   return {

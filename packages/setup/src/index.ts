@@ -15,6 +15,7 @@
  *   pnpm setup:info              # Display resource information
  */
 
+import { timedCommand } from './cli/timed-command.js';
 import { Command } from 'commander';
 import { createRequire } from 'node:module';
 import type { AuthrimConfig } from './core/config.js';
@@ -30,6 +31,8 @@ import {
   rotateSmokeRpcSigningKeyCommand,
 } from './cli/commands/signing-key-rotate.js';
 import { rotateLookupHmacKeyCommand } from './cli/commands/lookup-hmac-rotate.js';
+import { vcCaInitCommand } from './cli/commands/vc-ca-init.js';
+import { adminRecoverSecondFactorCommand } from './cli/commands/admin-recover-second-factor.js';
 import { controlProvisionCommand } from './cli/commands/control-provision.js';
 import { registerLocalCommands } from './cli/commands/local.js';
 import { registerAwsCommands } from './cli/commands/aws.js';
@@ -97,8 +100,9 @@ program
     '--tenant-placement <mode>',
     'Initial tenant placement policy (tenant_exclusive or shared_pool)'
   )
+  .option('--no-cold-archive', 'Do not enable the cold log archive for a new Pipelines environment')
   .option('--lang <code>', 'Language (en, ja, zh-CN, etc.)')
-  .action(initCommand);
+  .action(timedCommand('init', initCommand));
 
 program
   .command('deploy')
@@ -135,7 +139,7 @@ program
     'Recover exact Worker ownership after an interrupted initial deployment'
   )
   .option('-y, --yes', 'Skip confirmation prompts')
-  .action(deployCommand);
+  .action(timedCommand('deploy', deployCommand));
 
 program
   .command('recover-initial-d1')
@@ -169,7 +173,7 @@ program
     'Confirm required external database migrations were applied with operator-managed tooling'
   )
   .option('-y, --yes', 'Skip confirmation prompts')
-  .action(updateCommand);
+  .action(timedCommand('update', updateCommand));
 
 program
   .command('control-provision')
@@ -185,7 +189,7 @@ program
   .option('--keys-dir <path>', 'Setup machine key directory')
   .option('--dry-run', 'Show the server-owned operation without claiming it')
   .option('-y, --yes', 'Skip confirmation prompts')
-  .action(controlProvisionCommand);
+  .action(timedCommand('control-provision', controlProvisionCommand));
 
 program
   .command('r2-provision')
@@ -231,6 +235,42 @@ program
   .option('--dry-run', 'Validate the environment without changing key state')
   .option('-y, --yes', 'Skip confirmation prompts')
   .action(rotateLookupHmacKeyCommand);
+
+program
+  .command('vc-ca-init')
+  .description(
+    'Create the Authrim CA for HAIP x5c: a root CA (keep offline) and an issuing CA for the credential issuer'
+  )
+  .option('--env <name>', 'Environment name', 'prod')
+  .option('--keys-dir <path>', 'Keys directory')
+  .option('--root-key <file>', 'Issue a new issuing CA under this existing root private key (PEM)')
+  .option(
+    '--root-certificate <file>',
+    'Certificate of that root (default: vc_root_ca_certificate.pem in the keys directory)'
+  )
+  .option('--root-key-out <file>', 'Where to write a newly created root private key')
+  .option('--organization <name>', 'Organization name in the CA certificates', 'Authrim')
+  .option('--root-ca-years <n>', 'Root CA lifetime in years (default 20)')
+  .option('--issuing-ca-years <n>', 'Issuing CA lifetime in years (default 5)')
+  .option('--force', 'Replace an existing issuing CA (old files are kept as .bak)')
+  .option('--dry-run', 'Show what would be written without writing')
+  .option('-y, --yes', 'Skip the confirmation prompt')
+  .action(vcCaInitCommand);
+
+const adminProgram = program.command('admin').description('Administrator account operations');
+
+adminProgram
+  .command('recover-second-factor')
+  .description(
+    'Last-resort recovery: revoke an admin’s step-up second factors with Cloudflare access and open a short re-enrolment window'
+  )
+  .requiredOption('--env <name>', 'Environment name')
+  .requiredOption('--admin <email>', 'Email of the admin whose second factors are reset')
+  .option('--tenant <id>', 'The admin’s tenant, when admins of several tenants share the email')
+  .option('--reason <text>', 'Reason recorded in the audit log')
+  .option('--keys-dir <path>', 'Keys directory')
+  .option('-y, --yes', 'Skip the confirmation prompt')
+  .action(adminRecoverSecondFactorCommand);
 
 program
   .command('upgrade')

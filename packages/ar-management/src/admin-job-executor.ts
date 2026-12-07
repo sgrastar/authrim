@@ -1,3 +1,8 @@
+import {
+  activeTenantDeleteJobGuard,
+  tenantDeleteAcceptedSinceGuard,
+} from './tenant-deletion-job-predicate';
+import { failedTenantDeletionNeedsCancel } from './tenant-deletion-reactivation-guard';
 import { prepareLogIcebergRowWrite } from '@authrim/ar-lib-core/services/log-iceberg-emitter';
 import {
   adminAuditReceiptStatement,
@@ -30,10 +35,12 @@ import {
   readAccountAuthenticationState,
   getTenantSettingsDocument,
   SUBJECT_UPDATED_AT_FORWARD_SQL,
-  createAuditLog,
-  createLogger,
   ADMIN_ROLES,
+  chunkForBoundParameters,
+  sqlPlaceholders,
+  isTenantCapabilityEnabledAtRuntime,
 } from '@authrim/ar-lib-core';
+import { isBulkJobType } from './admin-job-types';
 import {
   initializeFromAccount,
   isLifecycleTransitionRefused,
@@ -52,8 +59,7 @@ import {
   type EndedSession,
 } from './session-end-logout';
 import { createLoggingTenantKeyResolver } from './logging-tenant-key';
-import { accessSummaryRows, applyOrganizationBulkMembers, jobRBACStores } from './admin-job-rbac';
-import { removeOrganizationMembership } from './access-revocation';
+import { accessSummaryRows, jobRBACStores } from './admin-job-rbac';
 import { listScimTokens } from '@authrim/ar-lib-scim';
 
 type AdminJobStatus = 'processing' | 'completed' | 'partial_failure';
@@ -87,7 +93,6 @@ const TENANT_BACKUP_CORE_TABLES = [
   'sessions',
   'passkeys',
   'roles',
-  'user_roles',
 ] as const;
 const TENANT_BACKUP_PII_TABLES = [
   'identity_sensitive_values',
@@ -210,7 +215,6 @@ const GENERIC_ADMIN_JOB_TYPES = [
   'tenant-database/purge-backup',
   'users/bulk-update',
   'reports/generate',
-  'organizations/bulk-members',
   SESSION_END_LOGOUT_JOB_TYPE,
   SESSION_REVOKE_LOGOUT_JOB_TYPE,
   SUPPORT_OPS_LOGOUT_JOB_TYPE,
@@ -237,6 +241,20 @@ export async function readAdminJobTenantLifecycleState(
   } catch {
     return 'route_unavailable';
   }
+}
+
+/** What a job that was held by the `bulk_jobs` capability is left with (see isBulkJobBlocked). */
+export const BULK_JOBS_CAPABILITY_BLOCKED_ERROR = 'tenant_capability_disabled:bulk_jobs';
+export const BULK_JOBS_CAPABILITY_BLOCKED_STAGE = 'blocked_by_tenant_capability';
+
+/**
+ * Whether a job must not start (or go on) because the platform turned bulk jobs off for tenants.
+ * Only the bulk job types are held; system job types never are. A switch that cannot be read does
+ * not hold anything (the earlier behaviour), and a warning is logged.
+ */
+export async function isBulkJobBlocked(env: Env, jobType: string): Promise<boolean> {
+  if (!isBulkJobType(jobType)) return false;
+  return !(await isTenantCapabilityEnabledAtRuntime(env, 'bulk_jobs'));
 }
 
 export function isAdminJobAllowedForTenantLifecycle(
@@ -279,6 +297,8 @@ interface TenantLifecycleValidationConfig {
   target_state: 'active';
   reason: string;
   idempotency_key: string;
+  /** Wall-clock seconds at acceptance (absent on jobs accepted before it was recorded). */
+  accepted_at?: number;
   actor_id?: string | null;
 }
 
@@ -355,6 +375,29 @@ export async function writeTenantLifecycleJobAudit(
   // The scanner owns transport recovery after the pointer/row commit. A queue
   // outage must not retry an already completed tenant lifecycle transition.
   await prepared.dispatch().catch(() => {});
+}
+
+/**
+ * The end of a validation job whose reactivation was superseded (the tenant's state changed, or a
+ * deletion was accepted after the command, even one that failed since): terminal, nothing activated, no cache
+ * enabled. A retry could never succeed (the version it was accepted at is gone), so it is not
+ * retried; the operator sends a new command if the tenant should still be reactivated.
+ */
+function supersededLifecycleValidation(reason: string): AdminJobProcessorResult {
+  return {
+    status: 'partial_failure',
+    progress: {
+      stage: 'tenant_lifecycle_validation_superseded',
+      processed: 0,
+      failed: 1,
+      reason,
+    },
+    result: {
+      summary: { total: 1, succeeded: 0, failed: 1 },
+      error: 'tenant_lifecycle_validation_superseded',
+      reason,
+    },
+  };
 }
 
 async function processTenantLifecycleValidationJob(
@@ -491,11 +534,47 @@ async function processTenantLifecycleValidationJob(
     Math.floor(Date.now() / 1000),
     Number(currentVersion?.updated_at ?? 0) + 1
   );
+  // The reactivating statement: only from the accepted state, never while the tenant has an
+  // active deletion job, and never after a deletion was accepted at or after this command (even
+  // one that failed since: a failed deletion leaves the tenant suspended, which an old resume
+  // would match again). An active deletion wins; reactivation yields. When it matches no row
+  // nothing is activated, no cache is enabled, and the job ends superseded.
+  const activeDeletion = activeTenantDeleteJobGuard(job.tenant_id);
+  // Both sides are wall-clock acceptance seconds. `job.created_at` is the tenant's version
+  // (`max(clock, version + 1)`), which can run ahead of the clock, so it is not used. A job
+  // accepted before `accepted_at` was recorded falls back to `created_at - 1`: weaker (the version
+  // may have run further ahead), but `0` would supersede such a job for any tenant that ever had
+  // an older failed deletion.
+  const acceptedAt =
+    typeof config.accepted_at === 'number' &&
+    Number.isInteger(config.accepted_at) &&
+    config.accepted_at > 0
+      ? config.accepted_at
+      : Number(job.created_at) - 1;
+  const deletedSince = tenantDeleteAcceptedSinceGuard(job.tenant_id, acceptedAt);
+  // A failed deletion that left the route quarantined or disabled is cancelled, not resumed: this
+  // activation would not touch the route (kept in DB_ADMIN, so it cannot be part of the UPDATE
+  // below). A route that cannot be read throws: the job fails and is retried, nothing activated.
+  if (await failedTenantDeletionNeedsCancel(adapter, stores.jobs, job.tenant_id)) {
+    return supersededLifecycleValidation('tenant_deletion_failed_use_cancel');
+  }
   const update = await adapter.execute(
-    'UPDATE tenants SET lifecycle_state = ?, updated_at = ? WHERE id = ? AND lifecycle_state = ?',
-    [config.target_state, nowTs, job.tenant_id, allowedState]
+    `UPDATE tenants SET lifecycle_state = ?, updated_at = ?
+      WHERE id = ? AND lifecycle_state = ?
+        AND NOT EXISTS (${activeDeletion.sql})
+        AND NOT EXISTS (${deletedSince.sql})`,
+    [
+      config.target_state,
+      nowTs,
+      job.tenant_id,
+      allowedState,
+      ...activeDeletion.params,
+      ...deletedSince.params,
+    ]
   );
-  if (update.rowsAffected === 0) throw new Error('tenant_lifecycle_validation_activation_conflict');
+  if (update.rowsAffected === 0) {
+    return supersededLifecycleValidation('tenant_changed_or_deletion_accepted');
+  }
   if (config.target_state === 'active') {
     await putTenantExistsCache(env.AUTHRIM_CONFIG, job.tenant_id);
   } else {
@@ -639,15 +718,6 @@ export interface ReportGenerateConfig {
   to_date: string;
   format?: 'json' | 'csv';
   filters?: Record<string, unknown>;
-  result_delivery?: AdminJobResultDelivery;
-}
-
-export interface OrganizationBulkMembersConfig {
-  organization_id: string;
-  organization_name?: string;
-  action: 'add' | 'remove';
-  role?: string;
-  user_ids: string[];
   result_delivery?: AdminJobResultDelivery;
 }
 
@@ -1890,8 +1960,15 @@ async function processBulkUserUpdateJob(
   const operationOf = `json_extract(metadata_json, '$.lifecycle_operation_id')`;
   /** The accounts (and their subjects) take it while no newer transition did, or it is this one. */
   const accounts = async (userIds: string[]) => {
-    if (userIds.length === 0) return;
-    const idPlaceholders = userIds.map(() => '?').join(', ');
+    // The account UPDATE binds the most besides the ids: chunked by it, both statements fit D1's
+    // bound-parameter limit.
+    const fixedParameters = 9 + Object.keys(target.metadataPatch).length;
+    for (const chunk of chunkForBoundParameters(userIds, fixedParameters)) {
+      await accountsChunk(chunk);
+    }
+  };
+  const accountsChunk = async (userIds: string[]) => {
+    const idPlaceholders = sqlPlaceholders(userIds.length);
     await adapter.batch([
       {
         sql: `UPDATE identity_accounts
@@ -1941,13 +2018,18 @@ async function processBulkUserUpdateJob(
   };
   /** The accounts holding this job's transition, with the version each took it under. */
   const accountsTaken = async (userIds: string[]) => {
-    if (userIds.length === 0) return [];
-    return adapter.query<{ id: string; version: number }>(
-      `SELECT legacy_user_id AS id, ${versionOf} AS version FROM identity_accounts
-        WHERE tenant_id = ? AND legacy_user_id IN (${userIds.map(() => '?').join(', ')})
-          AND ${operationOf} = ? || legacy_user_id`,
-      [job.tenant_id, ...userIds, operationPrefix]
-    );
+    const rows: { id: string; version: number }[] = [];
+    for (const chunk of chunkForBoundParameters(userIds, 2)) {
+      rows.push(
+        ...(await adapter.query<{ id: string; version: number }>(
+          `SELECT legacy_user_id AS id, ${versionOf} AS version FROM identity_accounts
+            WHERE tenant_id = ? AND legacy_user_id IN (${sqlPlaceholders(chunk.length)})
+              AND ${operationOf} = ? || legacy_user_id`,
+          [job.tenant_id, ...chunk, operationPrefix]
+        ))
+      );
+    }
+    return rows;
   };
   const settle = async (
     userIds: string[],
@@ -1956,8 +2038,8 @@ async function processBulkUserUpdateJob(
     const accepted: string[] = [];
     const refused: string[] = [];
     for (const [index, outcome] of outcomes.entries()) {
-      if (outcome.status === 'fulfilled') accepted.push(userIds[index]!);
-      else if (isLifecycleTransitionRefused(outcome.reason)) refused.push(userIds[index]!);
+      if (outcome.status === 'fulfilled') accepted.push(userIds[index]);
+      else if (isLifecycleTransitionRefused(outcome.reason)) refused.push(userIds[index]);
       else throw outcome.reason;
     }
     return { accepted, refused };
@@ -2178,78 +2260,6 @@ async function processReportGenerateJob(
   };
 }
 
-function normalizeMembershipType(role: string | undefined): 'member' | 'admin' | 'owner' {
-  if (role === undefined || role === '') return 'member';
-  if (role === 'member' || role === 'admin' || role === 'owner') return role;
-  throw new Error('Invalid organization membership role');
-}
-
-async function processOrganizationBulkMembersJob(
-  env: Env,
-  _stores: AdminJobStores,
-  job: AdminJobRow
-): Promise<AdminJobProcessorResult> {
-  // Organisations are read in the tenant metadata database, memberships in each member's.
-  const config = parseJsonConfig<OrganizationBulkMembersConfig>(job);
-  const membershipType = normalizeMembershipType(config.role);
-  const nowSeconds = Math.floor(Date.now() / 1000);
-  const { succeeded, skipped, failures } = await applyOrganizationBulkMembers(
-    await jobRBACStores(env, job.tenant_id),
-    {
-      tenantId: job.tenant_id,
-      orgId: config.organization_id,
-      action: config.action,
-      membershipType,
-      userIds: config.user_ids,
-      nowSeconds,
-    },
-    // As the Admin API removes one: the member's cached claims are dropped and it is audited,
-    // once for this job and member however often the job runs.
-    (account, userId) =>
-      removeOrganizationMembership(
-        {
-          env,
-          tenantId: job.tenant_id,
-          adapter: account,
-          log: createLogger().module('ADMIN-JOBS'),
-          audit: (action, resource, resourceId, details, stable) =>
-            createAuditLog(env, {
-              tenantId: job.tenant_id,
-              userId: 'admin_job',
-              action,
-              resource,
-              resourceId,
-              ipAddress: 'internal',
-              userAgent: `admin-job:${job.job_type}`,
-              metadata: JSON.stringify({ ...details, admin_job_id: job.id }),
-              severity: 'info',
-              ...(stable ? { id: stable.id, createdAt: stable.at } : {}),
-            }),
-          onCacheFailure: 'warn',
-        },
-        {
-          userId,
-          orgId: config.organization_id,
-          // The job's own time, the same on every run of it.
-          audit: { id: `${job.id}:org-member-removed:${userId}`, at: job.created_at * 1000 },
-        }
-      ).then(() => undefined)
-  );
-
-  const total = config.user_ids.length;
-  const failed = failures.length;
-  return {
-    status: failed > 0 ? 'partial_failure' : 'completed',
-    progress: { total, processed: total, succeeded, failed, skipped, stage: 'completed' },
-    result: {
-      summary: { total, processed: total, succeeded, failed, skipped, action: config.action },
-      organization_id: config.organization_id,
-      organization_name: config.organization_name,
-      failures,
-    },
-  };
-}
-
 const ADMIN_JOB_PROCESSORS: Record<GenericAdminJobType, AdminJobProcessor> = {
   'tenants/lifecycle-validation': processTenantLifecycleValidationJob,
   'tenant-database/export': processTenantDatabaseExportJob,
@@ -2260,7 +2270,6 @@ const ADMIN_JOB_PROCESSORS: Record<GenericAdminJobType, AdminJobProcessor> = {
   [SESSION_REVOKE_LOGOUT_JOB_TYPE]: processSessionEndLogoutJob,
   [SUPPORT_OPS_LOGOUT_JOB_TYPE]: processSessionEndLogoutJob,
   'reports/generate': processReportGenerateJob,
-  'organizations/bulk-members': processOrganizationBulkMembersJob,
 };
 
 function getJobResultDelivery(job: AdminJobRow): AdminJobResultDelivery {
@@ -2414,6 +2423,43 @@ const SCHEDULED_GENERIC_ADMIN_JOB_TYPES = GENERIC_ADMIN_JOB_TYPES.filter(
     jobType !== SUPPORT_OPS_LOGOUT_JOB_TYPE
 );
 
+/**
+ * Job types that no longer exist (their handlers were removed with the feature): a job of one
+ * left `pending` or `processing` would never run nor finish, so the scheduled scan fails it.
+ */
+export const RETIRED_ADMIN_JOB_TYPES: readonly string[] = ['organizations/bulk-members'];
+
+/**
+ * Moves `pending` and `processing` jobs of a retired type to `failed` (`job_type_retired`),
+ * finished and dead-lettered now. Returns how many were moved.
+ */
+export async function failRetiredAdminJobs(adapter: DatabaseAdapter): Promise<number> {
+  const nowTs = Math.floor(Date.now() / 1000);
+  const placeholders = RETIRED_ADMIN_JOB_TYPES.map(() => '?').join(', ');
+  const result = await adapter.execute(
+    `UPDATE admin_jobs
+        SET status = 'failed', error_code = 'job_type_retired',
+            error_message = 'The job type no longer exists', next_run_at = NULL,
+            dead_lettered_at = ?, completed_at = ?, updated_at = ?
+      WHERE job_type IN (${placeholders}) AND status IN ('pending', 'processing')`,
+    [nowTs, nowTs, nowTs, ...RETIRED_ADMIN_JOB_TYPES]
+  );
+  return result.rowsAffected ?? 0;
+}
+
+/** The scheduled scan's step for retired job types (failRetiredAdminJobs), on DB_ADMIN. */
+export async function processRetiredAdminJobs(env: Env, logger: AdminJobLogger): Promise<void> {
+  if (!env.DB_ADMIN) throw new Error('management_admin_jobs_database_unavailable');
+  const retired = await failRetiredAdminJobs(
+    ensureDatabaseAdapter(env.DB_ADMIN, 'management-generic-jobs')
+  );
+  if (retired > 0)
+    logger.info('Admin jobs of a retired type failed', {
+      count: retired,
+      reason: 'job_type_retired',
+    });
+}
+
 export async function processPendingGenericAdminJobs(
   env: Env,
   logger: AdminJobLogger,
@@ -2526,6 +2572,27 @@ async function processGenericAdminJob(
       [
         JSON.stringify({ stage: 'blocked_by_tenant_lifecycle', processed: 0, failed: 1 }),
         `tenant_lifecycle_blocked:${job.tenant_lifecycle_state}`,
+        blockedAt,
+        blockedAt,
+        job.id,
+        job.tenant_id,
+      ]
+    );
+    return;
+  }
+
+  // The platform turned bulk jobs off for tenants: the job ends here as blocked (the same terminal
+  // state a lifecycle block leaves), is not retried, and the tenant starts a new one once the
+  // capability is back.
+  if (await isBulkJobBlocked(env, job.job_type)) {
+    const blockedAt = Math.floor(Date.now() / 1000);
+    await adapter.execute(
+      `UPDATE admin_jobs
+          SET status = 'partial_failure', progress = ?, error_message = ?, completed_at = ?, updated_at = ?
+        WHERE id = ? AND tenant_id = ? AND status IN ('pending', 'processing')`,
+      [
+        JSON.stringify({ stage: BULK_JOBS_CAPABILITY_BLOCKED_STAGE, processed: 0, failed: 1 }),
+        BULK_JOBS_CAPABILITY_BLOCKED_ERROR,
         blockedAt,
         blockedAt,
         job.id,

@@ -67,7 +67,11 @@ export async function runPreparedSnapshotBoundaryStep(input: {
   ): Promise<void>;
   /** Hold routing/DDL exclusion and check operation-owned resource availability across the call. */
   assertReady(): Promise<void>;
+  /** Non-monotonic source checks that must observe the held state; run once inside the hold. */
+  assertHeldInvariants?(): Promise<void>;
   now(): number;
+  /** Admission window of a new boundary; omitted means the default. */
+  deadlineMs?: number;
 }): Promise<TenantBackupStepResult> {
   const { operation, lease, signal } = input.context;
   signal.throwIfAborted();
@@ -117,6 +121,7 @@ export async function runPreparedSnapshotBoundaryStep(input: {
   };
   await assertReady();
   const participants: TenantBackupBoundaryStart[] = [];
+  const sqlOwners: { resourceId: string; snapshotId: string }[] = [];
   for (const resource of cursor.discovery.resources) {
     if (resource.captureCount === 0) continue;
     if (!resource.boundarySchemaDigest)
@@ -130,23 +135,28 @@ export async function runPreparedSnapshotBoundaryStep(input: {
       boundaryId,
       resource.resourceId,
     ]);
+    sqlOwners.push({ resourceId: resource.resourceId, snapshotId });
     participants.push(
-      await sqliteBoundaryParticipant({
-        context: input.context,
-        inventory: input.inventory,
-        resources: input.resources,
-        resourceId: resource.resourceId,
-        family: resource.family,
-        firstOrdinal: resource.firstOrdinal,
-        tableCount: resource.tableCount,
-        captureCount: resource.captureCount,
-        expectedBoundarySchemaDigest: resource.boundarySchemaDigest,
-        selection: input.selection,
-        tenantKey: input.tenantKey,
-        source,
-        snapshotId,
-        assertBoundary: assertReady,
-      })
+      await sqliteBoundaryParticipant(
+        {
+          context: input.context,
+          inventory: input.inventory,
+          resources: input.resources,
+          resourceId: resource.resourceId,
+          family: resource.family,
+          firstOrdinal: resource.firstOrdinal,
+          tableCount: resource.tableCount,
+          captureCount: resource.captureCount,
+          expectedBoundarySchemaDigest: resource.boundarySchemaDigest,
+          selection: input.selection,
+          tenantKey: input.tenantKey,
+          source,
+          snapshotId,
+          assertBoundary: assertReady,
+        },
+        // The owner check guards cleanup only; one query for every SQL resource after release.
+        { deferOwnerCheck: true }
+      )
     );
   }
   for (const participant of input.additionalParticipants)
@@ -154,6 +164,7 @@ export async function runPreparedSnapshotBoundaryStep(input: {
       resourceId: participant.resourceId,
       snapshotId: participant.snapshotId,
       start: participant.start.bind(participant),
+      verifySchema: participant.verifySchema?.bind(participant),
     });
   // The callback can inspect identities, but cannot silently remove a required SQL resource.
   const frozenParticipants = Object.freeze(
@@ -191,7 +202,15 @@ export async function runPreparedSnapshotBoundaryStep(input: {
     signal,
     now: () => input.now(),
     assertReady,
+    ...(input.assertHeldInvariants
+      ? { assertHeldInvariants: input.assertHeldInvariants.bind(input) }
+      : {}),
+    ...(input.deadlineMs === undefined ? {} : { deadlineMs: input.deadlineMs }),
   });
+  // A cancellation that raced a deferred snapshot start fails here; its reservation stays for
+  // cleanup. A released boundary is recovered (never started again) on the next attempt.
+  signal.throwIfAborted();
+  await input.resources.assertCaptureOwners(lease, sqlOwners);
   await assertReady();
   return {
     phase: 'prepare_export_artifact',

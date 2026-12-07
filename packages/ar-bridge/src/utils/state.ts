@@ -20,6 +20,49 @@ const log = createLogger().module('EXTERNAL-IDP');
 
 const STATE_TTL_SECONDS = 600; // 10 minutes
 
+/** Keep the RP's state in the opaque upstream state, which is stored and cookie-bound as a whole.
+ * The random upstream prefix remains server-generated; no new database column is needed. */
+function encodeStatePart(value: string): string {
+  return btoa(String.fromCharCode(...new TextEncoder().encode(value)))
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+    .replace(/=+$/, '');
+}
+function decodeStatePart(value: string): string | undefined {
+  if (!/^[A-Za-z0-9_-]*$/.test(value)) return undefined;
+  try {
+    return new TextDecoder('utf-8', { fatal: true, ignoreBOM: false }).decode(
+      Uint8Array.from(atob(value.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0))
+    );
+  } catch {
+    return undefined;
+  }
+}
+export function validRequestScope(scope: string): boolean {
+  return (
+    scope.length <= 2048 && /^[\x21\x23-\x5B\x5D-\x7E]+(?: [\x21\x23-\x5B\x5D-\x7E]+)*$/.test(scope)
+  );
+}
+/** Scope travels with the stored, cookie-bound upstream state, never an unbound callback input. */
+export function withClientState(randomState: string, clientState?: string, scope?: string): string {
+  if (clientState && clientState.length > 512) throw new Error('Client state is too long');
+  if (scope !== undefined && !validRequestScope(scope)) throw new Error('Invalid RP scope');
+  if (!clientState && scope === undefined) return randomState;
+  return `${randomState}.${encodeStatePart(clientState ?? '')}${scope !== undefined ? `.${encodeStatePart(scope)}` : ''}`;
+}
+export function clientStateOf(state: string): string | undefined {
+  const parts = state.split('.');
+  if (parts.length !== 2 && parts.length !== 3) return undefined;
+  const value = decodeStatePart(parts[1]);
+  return value && value.length <= 512 ? value : undefined;
+}
+export function requestScopeOf(state: string): string | undefined {
+  const parts = state.split('.');
+  if (parts.length !== 3) return undefined;
+  const scope = decodeStatePart(parts[2]);
+  return scope !== undefined && validRequestScope(scope) ? scope : undefined;
+}
+
 export async function getAuthStateCookieName(state: string): Promise<string> {
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(state));
   const suffix = Array.from(new Uint8Array(digest), (byte) =>
@@ -52,13 +95,19 @@ export async function storeAuthState(
     'bridge-auth-state:store',
     { tenantId: state.tenantId }
   );
+  // The challenge column (core migration 008) is written only when there is one, so a state
+  // without it is stored as before the column existed.
+  const challengeColumn = state.flowChallengeId ? ', flow_challenge_id' : '';
   await coreAdapter.execute(
     `INSERT INTO external_idp_auth_states (
       id, tenant_id, client_id, provider_id, state, nonce, code_verifier, code_challenge, flow_id,
       redirect_uri, user_id, session_id, original_auth_request,
       max_age, acr_values, prompt, enable_sso, reauth_challenge_id, reauth_requested_at,
-      invite_id, invite_reservation_id, attempt_interaction_id, expires_at, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      invite_id, invite_reservation_id, attempt_interaction_id${challengeColumn}, expires_at,
+      created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?${
+      challengeColumn ? ', ?' : ''
+    }, ?, ?)`,
     [
       id,
       state.tenantId,
@@ -82,6 +131,7 @@ export async function storeAuthState(
       state.inviteId || null,
       state.inviteReservationId || null,
       state.attemptInteractionId || null,
+      ...(challengeColumn ? [state.flowChallengeId] : []),
       state.expiresAt,
       now,
     ]
@@ -162,6 +212,7 @@ interface DbAuthState {
   invite_id?: string | null;
   invite_reservation_id?: string | null;
   attempt_interaction_id?: string | null;
+  flow_challenge_id?: string | null;
   expires_at: number;
   created_at: number;
   consumed_at: number | null;
@@ -178,6 +229,30 @@ interface DbAuthState {
  *
  * @returns The auth state if valid and not already consumed, null otherwise
  */
+/**
+ * Whether `state` names a sign-in of `providerId` that is still waiting for its answer (stored,
+ * unexpired, not consumed). Reads only: the state is consumed where the answer is handled.
+ */
+export async function isPendingAuthState(
+  env: Env,
+  tenantId: string,
+  providerId: string,
+  state: string
+): Promise<boolean> {
+  const coreAdapter: DatabaseAdapter = await resolveAuthCorePersistenceAdapterFromEnv(
+    env,
+    'bridge-auth-state:peek',
+    { tenantId }
+  );
+  const row = await coreAdapter.queryOne<{ found: number }>(
+    `SELECT 1 AS found FROM external_idp_auth_states
+     WHERE tenant_id = ? AND provider_id = ? AND state = ? AND expires_at > ? AND consumed_at IS NULL
+     LIMIT 1`,
+    [tenantId, providerId, state, Date.now()]
+  );
+  return row !== null && row !== undefined;
+}
+
 export async function consumeAuthState(
   env: Env,
   tenantId: string,
@@ -251,6 +326,7 @@ function mapDbToAuthState(db: DbAuthState): ExternalIdpAuthState {
     inviteId: db.invite_id || undefined,
     inviteReservationId: db.invite_reservation_id || undefined,
     attemptInteractionId: db.attempt_interaction_id || undefined,
+    flowChallengeId: db.flow_challenge_id || undefined,
     expiresAt: db.expires_at,
     createdAt: db.created_at,
   };

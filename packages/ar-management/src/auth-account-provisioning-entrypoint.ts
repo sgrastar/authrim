@@ -35,6 +35,8 @@ import {
   type ExternalIdpPiiSourceShardListInput,
   type DatabaseAdapter,
   type Env,
+  isAccountRegistrationPendingFlow,
+  newAccountRegistrationPendingMark,
 } from '@authrim/ar-lib-core';
 import {
   AccountCreationOperationRepository,
@@ -739,7 +741,9 @@ const REMOVAL_LEASE_OWNER = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0
 function validateExternalIdpRouteRemovalInput(value: unknown): ExternalIdpRouteRemovalInput {
   boundedJson(value);
   const keys = jsonObject(value)
-    ? Object.keys(value).filter((key) => key !== 'removalLeaseOwner')
+    ? Object.keys(value).filter(
+        (key) => key !== 'removalLeaseOwner' && key !== 'restrictedAccountAllowed'
+      )
     : [];
   if (
     !jsonObject(value) ||
@@ -748,6 +752,7 @@ function validateExternalIdpRouteRemovalInput(value: unknown): ExternalIdpRouteR
     (value.removalLeaseOwner !== undefined &&
       (typeof value.removalLeaseOwner !== 'string' ||
         !REMOVAL_LEASE_OWNER.test(value.removalLeaseOwner))) ||
+    (value.restrictedAccountAllowed !== undefined && value.restrictedAccountAllowed !== true) ||
     value.schemaVersion !== 1 ||
     typeof value.operationId !== 'string' ||
     !SAFE_ID.test(value.operationId) ||
@@ -773,10 +778,14 @@ function validateExternalIdpRouteRemovalStatusInput(
   value: unknown
 ): ExternalIdpRouteRemovalStatusInput {
   boundedJson(value);
+  const keys = jsonObject(value)
+    ? Object.keys(value).filter((key) => key !== 'restrictedAccountAllowed')
+    : [];
   if (
     !jsonObject(value) ||
-    Object.keys(value).length !== EXTERNAL_IDP_ROUTE_REMOVAL_STATUS_KEYS.size ||
-    Object.keys(value).some((key) => !EXTERNAL_IDP_ROUTE_REMOVAL_STATUS_KEYS.has(key)) ||
+    keys.length !== EXTERNAL_IDP_ROUTE_REMOVAL_STATUS_KEYS.size ||
+    keys.some((key) => !EXTERNAL_IDP_ROUTE_REMOVAL_STATUS_KEYS.has(key)) ||
+    (value.restrictedAccountAllowed !== undefined && value.restrictedAccountAllowed !== true) ||
     value.schemaVersion !== 1 ||
     typeof value.tenantId !== 'string' ||
     !SAFE_ID.test(value.tenantId) ||
@@ -956,6 +965,14 @@ async function provisionValidatedAccount(
   validated: AuthAccountProvisioningInput
 ): Promise<AuthAccountProvisioningResult> {
   return runTenantBackupCoveredEffect(env, { tenantId: validated.tenantId }, async () => {
+    // An email code's or a passkey's account is a sign-up's made before it is proven (those flows
+    // come only from the sign-up starts): marked for the clean-up, for the tenant's lifetime now,
+    // with the account in its batch. Implied by the flow, never asked by the caller, so neither
+    // the request's key nor its hash changes and no request of the same key goes unmarked; a
+    // resumed write of an account already made keeps the mark it was made with.
+    const registrationPending = isAccountRegistrationPendingFlow(validated.flow)
+      ? await newAccountRegistrationPendingMark(env, validated.tenantId, validated.flow)
+      : undefined;
     const operationAdapter = await resolveAuthCorePersistenceAdapterFromEnv(
       env,
       'auth-account-provisioning-operation',
@@ -989,6 +1006,10 @@ async function provisionValidatedAccount(
         externalSubject: validated.externalSubject,
         residencyPolicyId: env.DEFAULT_RESIDENCY_PROFILE_ID ?? 'builtin:residency:default',
         residencyPartition: 'default',
+        // The key is fixed by the request: the same sign-up after its account was deleted makes a
+        // new one. A guest's is refused instead: its key is the browser's resume credential, whose
+        // device row the deletion leaves (a new account could not take it over).
+        onDeletedAccount: validated.flow === 'guest' ? 'refuse' : 'renew',
       },
       {
         operationRepository: new AccountCreationOperationRepository(operationAdapter),
@@ -997,7 +1018,9 @@ async function provisionValidatedAccount(
             publication: writeContext.publication,
             tenantCoreUsers: writeContext.tenantCoreUsers,
             tenantPii: writeContext.tenantPii,
-            runtimeUser: validated.runtimeUser,
+            runtimeUser: registrationPending
+              ? { ...validated.runtimeUser, registrationPending }
+              : validated.runtimeUser,
           });
           const userId = writeContext.publication.accountId.slice('account:'.length);
           if (validated.flow === 'guest' && validated.guestResumeCredential) {
@@ -1084,6 +1107,7 @@ export class AuthAccountProvisioningEntrypoint extends WorkerEntrypoint<
       const context = await resolveAccountDataContext(env, {
         tenantId: validated.tenantId,
         accountId: validated.accountId,
+        ...(validated.restrictedAccountAllowed ? { acceptLifecycle: 'restricted' as const } : {}),
       });
       if (context.accountId !== validated.accountId || context.legacyUserId !== validated.userId) {
         throw new Error('external_idp_route_removal_status_account_mismatch');
@@ -1145,6 +1169,7 @@ export class AuthAccountProvisioningEntrypoint extends WorkerEntrypoint<
         const context = await resolveAccountDataContext(env, {
           tenantId: validated.tenantId,
           accountId: validated.accountId,
+          ...(validated.restrictedAccountAllowed ? { acceptLifecycle: 'restricted' as const } : {}),
         });
         if (
           context.accountId !== validated.accountId ||
@@ -1370,10 +1395,7 @@ export class AuthAccountProvisioningEntrypoint extends WorkerEntrypoint<
         },
         {
           tenantCoreUsers,
-          directory: internalDirectoryBinding(
-            this.ctx as unknown as { exports?: Partial<ManagementInternalExports> },
-            environmentId
-          ),
+          directory: internalDirectoryBinding(this.ctx, environmentId),
         }
       );
       return {
@@ -1461,10 +1483,7 @@ export class AuthAccountProvisioningEntrypoint extends WorkerEntrypoint<
         },
         {
           tenantCoreUsers,
-          directory: internalDirectoryBinding(
-            this.ctx as unknown as { exports?: Partial<ManagementInternalExports> },
-            environmentId
-          ),
+          directory: internalDirectoryBinding(this.ctx, environmentId),
         }
       );
       return {
@@ -1534,10 +1553,7 @@ export class AuthAccountProvisioningEntrypoint extends WorkerEntrypoint<
         },
         {
           tenantCoreUsers,
-          directory: internalDirectoryBinding(
-            this.ctx as unknown as { exports?: Partial<ManagementInternalExports> },
-            environmentId
-          ),
+          directory: internalDirectoryBinding(this.ctx, environmentId),
         }
       );
       return {
@@ -1620,10 +1636,7 @@ export class AuthAccountProvisioningEntrypoint extends WorkerEntrypoint<
         },
         {
           tenantCoreUsers,
-          directory: internalDirectoryBinding(
-            this.ctx as unknown as { exports?: Partial<ManagementInternalExports> },
-            environmentId
-          ),
+          directory: internalDirectoryBinding(this.ctx, environmentId),
         }
       );
       return {
@@ -1710,18 +1723,13 @@ export class AuthAccountProvisioningEntrypoint extends WorkerEntrypoint<
       if (validated.externalIdentity !== undefined && validated.externalIdentity !== null) {
         throw new Error('auth_account_provisioning_input_invalid');
       }
-      return await provisionValidatedAccount(
-        env,
-        this.ctx as unknown as { exports?: Partial<ManagementInternalExports> },
-        environmentId,
-        validated
-      );
+      return await provisionValidatedAccount(env, this.ctx, environmentId, validated);
     } catch (error) {
       logProvisioningFailure(error);
       rethrowBackupMutationUnavailable(error);
       if (
         error instanceof Error &&
-        /^(auth_account_provisioning_(rpc_caller_unauthorized|input_invalid|input_too_large|runtime_user_invalid|directory_unavailable)|account_creation_operation_(blocked|canceled))$/u.test(
+        /^(auth_account_provisioning_(rpc_caller_unauthorized|input_invalid|input_too_large|runtime_user_invalid|directory_unavailable)|account_creation_operation_(blocked|canceled)|account_creation_(previous_account_deleting|generations_exhausted))$/u.test(
           error.message
         )
       ) {
@@ -1747,12 +1755,7 @@ export class AuthAccountProvisioningEntrypoint extends WorkerEntrypoint<
       if (validated.flow !== 'external_idp' || !validated.externalIdentity) {
         throw new Error('external_idp_account_provisioning_input_invalid');
       }
-      return await provisionValidatedAccount(
-        env,
-        this.ctx as unknown as { exports?: Partial<ManagementInternalExports> },
-        environmentId,
-        validated
-      );
+      return await provisionValidatedAccount(env, this.ctx, environmentId, validated);
     } catch (error) {
       // Keep external-IdP JIT failures diagnosable without exposing request payloads or secrets.
       // The public RPC error remains intentionally generic below.
@@ -1760,7 +1763,7 @@ export class AuthAccountProvisioningEntrypoint extends WorkerEntrypoint<
       rethrowBackupMutationUnavailable(error);
       if (
         error instanceof Error &&
-        /^(external_idp_account_provisioning_(rpc_caller_unauthorized|input_invalid)|auth_account_provisioning_(input_invalid|input_too_large|runtime_user_invalid|directory_unavailable)|account_creation_operation_(blocked|canceled)|external_idp_identity_authority_conflict)$/u.test(
+        /^(external_idp_account_provisioning_(rpc_caller_unauthorized|input_invalid)|auth_account_provisioning_(input_invalid|input_too_large|runtime_user_invalid|directory_unavailable)|account_creation_operation_(blocked|canceled)|account_creation_(previous_account_deleting|generations_exhausted)|external_idp_identity_authority_conflict)$/u.test(
           error.message
         )
       ) {

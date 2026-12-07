@@ -1,7 +1,9 @@
 import {
   prepareLogArchiveReadinessAttempt,
+  startLogArchiveReadiness,
   waitForLogArchiveReadiness,
 } from '../../core/log-archive-readiness.js';
+import { repairLogArchiveCatalogCredential } from '../../core/log-archive-catalog-credential.js';
 /**
  * Update Command
  *
@@ -10,7 +12,8 @@ import {
  */
 
 import chalk from 'chalk';
-import ora from 'ora';
+import ora from '../timed-ora.js';
+import { setPhaseTimingTarget, timePhase } from '../../core/phase-timings.js';
 import { confirm } from '@inquirer/prompts';
 import { resolve, join } from 'node:path';
 import { existsSync } from 'node:fs';
@@ -27,6 +30,7 @@ import {
   saveLockFile,
   type AuthrimLock,
   type DeployConfigLockProof,
+  withR2SetupObjectKeys,
 } from '../../core/lock.js';
 import {
   deployAll,
@@ -58,6 +62,7 @@ import {
   listR2Buckets,
   assertR2BucketOwnershipIdentity,
   assertR2BucketOwnershipForUse,
+  readD1AppliedMigrationHistory,
 } from '../../core/cloudflare.js';
 import { runEphemeralSetupMachineAccess } from '../../core/setup-machine-access-lifecycle.js';
 import { CORE_WORKER_COMPONENTS, getWorkerName, type WorkerComponent } from '../../core/naming.js';
@@ -99,6 +104,7 @@ import {
   registerExternalCapabilities,
 } from '../../core/external-capability-registration.js';
 import { publishDynamicPluginWorkerBundles } from '../../core/dynamic-plugin-publication.js';
+import { publishLoginUiPresetsToEnvironment } from '../../core/login-ui-preset-publication.js';
 import {
   publishAndActivateMigrationRelease,
   type MigrationReleaseArtifactPlan,
@@ -131,6 +137,7 @@ import {
   verifyDraftAppendDatabaseEvidence,
 } from '../../core/release-draft-append-evidence.js';
 import { resolveSameVersionDraftAppend } from '../../core/release-draft-append.js';
+import { adoptControlGeneratedSchemaTargets } from '../../core/control-generated-schema-adoption.js';
 import {
   applyReleaseSchemaUpdatePlan,
   buildReleaseSchemaUpdatePlan,
@@ -906,117 +913,129 @@ async function deployReleaseUiWorkers(input: {
 
   let workingLock = input.lock;
   for (const component of input.components) {
-    let loginUiClientId: string | undefined;
-    if (component === 'ar-login-ui') {
-      loginUiClientId = await runEphemeralSetupMachineAccess({
-        env: input.env,
-        config: input.config,
-        keysDir: keysDirectory.path,
-        databaseIdentifier: adminDatabaseIdentifier,
-        action: async () => {
-          const client = await ensureLoginUiClient({
-            apiBaseUrl,
-            loginUiUrl: resolveLoginUiExecutionOrigin(input.config, { env: input.env }),
-            keysDir: keysDirectory.path,
-            tenantId: input.config.tenant.name,
-          });
-          if (!client.success || !client.clientId) {
-            throw new Error(`Login UI client update failed: ${client.error ?? 'unknown error'}`);
-          }
-          return client.clientId;
-        },
-      });
-    }
-
-    const settings = resolveUiDeploymentSettings({
-      component,
-      config: input.config,
-      apiBaseUrl,
-      loginUiClientId,
-    });
-    if (component === 'ar-login-ui' && loginUiClientId) {
-      await mergeAndSaveUiEnv(
-        getEnvironmentPaths({ baseDir: input.baseDir, env: input.env }).uiEnv,
-        settings.uiEnv
-      );
-    }
-    const adminUiBffSecrets =
-      component === 'ar-admin-ui'
-        ? await prepareAdminUiBffDeployment({
-            env: input.env,
-            config: input.config,
-            keysDir: keysDirectory.path,
-            databaseIdentifier: adminDatabaseIdentifier,
-          })
-        : undefined;
-    const result = await deployUiWorkerComponent(component, {
-      env: input.env,
-      rootDir: input.baseDir,
-      apiBaseUrl: settings.apiBaseUrl,
-      runtimeApiBackendUrl: settings.runtimeApiBackendUrl,
-      uiEnvConfig: settings.uiEnv,
-      serviceBindingName: settings.serviceBindingName,
-      workersDev: settings.workersDev,
-      routes: settings.routes,
-      sourcePackage: settings.sourcePackage,
-      adminUiBffSecrets,
-      skipBuild: input.skipBuild,
-      deployConfigLockProof: input.deployConfigLockProof,
-      workerScriptOwnership: input.workerScriptOwnership,
-    });
-    if (
-      !result.success ||
-      !result.deployedAt ||
-      !result.cloudflareVersionId ||
-      !result.cloudflareScriptTag
-    ) {
-      throw new Error(`${component} release deployment failed: ${result.error ?? 'unknown error'}`);
-    }
-    const visibility = await waitForWorkerDeploymentsReady({
-      targets: [
-        {
-          workerName: result.projectName,
-          deployedAt: result.deployedAt,
-          expectedVersionId: result.cloudflareVersionId,
-        },
-      ],
-    });
-    if (!visibility.ready) {
-      throw new Error(
-        `${component} release deployment did not become visible: ${visibility.error ?? 'unknown verification error'}`
-      );
-    }
-    const workersSubdomain = await getWorkersSubdomain();
-    const entryUrl =
-      component === 'ar-login-ui'
-        ? resolveLoginUiEntryUrl(input.config, { env: input.env, workersSubdomain })
-        : resolveAdminUiEntryUrl(input.config, { env: input.env, workersSubdomain });
-    const httpReadiness = await waitForWorkerHttpReady({
-      targets: [{ workerName: result.projectName, url: entryUrl, allowRedirectResponse: true }],
-    });
-    if (!httpReadiness.ready) {
-      throw new Error(
-        `${component} release deployment is not reachable: ${httpReadiness.error ?? entryUrl}`
-      );
-    }
-    workingLock = clearProvisionalWorkerScriptOwnership(
-      {
-        ...workingLock,
-        workers: {
-          ...workingLock.workers,
-          [component]: {
-            name: result.projectName,
-            deployedAt: result.deployedAt,
-            version: input.productVersion,
-            cloudflareVersionId: result.cloudflareVersionId,
-            cloudflareScriptTag: result.cloudflareScriptTag,
+    // Each UI Worker is said and timed: they deploy in about a minute each, with no other output.
+    const uiSpinner = ora(`Deploying ${component} (UI Worker)...`).start();
+    try {
+      let loginUiClientId: string | undefined;
+      if (component === 'ar-login-ui') {
+        loginUiClientId = await runEphemeralSetupMachineAccess({
+          env: input.env,
+          config: input.config,
+          keysDir: keysDirectory.path,
+          databaseIdentifier: adminDatabaseIdentifier,
+          action: async () => {
+            const client = await ensureLoginUiClient({
+              apiBaseUrl,
+              loginUiUrl: resolveLoginUiExecutionOrigin(input.config, { env: input.env }),
+              keysDir: keysDirectory.path,
+              tenantId: input.config.tenant.name,
+            });
+            if (!client.success || !client.clientId) {
+              throw new Error(`Login UI client update failed: ${client.error ?? 'unknown error'}`);
+            }
+            return client.clientId;
           },
+        });
+      }
+
+      const settings = resolveUiDeploymentSettings({
+        component,
+        config: input.config,
+        apiBaseUrl,
+        loginUiClientId,
+      });
+      if (component === 'ar-login-ui' && loginUiClientId) {
+        await mergeAndSaveUiEnv(
+          getEnvironmentPaths({ baseDir: input.baseDir, env: input.env }).uiEnv,
+          settings.uiEnv
+        );
+      }
+      const adminUiBffSecrets =
+        component === 'ar-admin-ui'
+          ? await prepareAdminUiBffDeployment({
+              env: input.env,
+              config: input.config,
+              keysDir: keysDirectory.path,
+              databaseIdentifier: adminDatabaseIdentifier,
+            })
+          : undefined;
+      const result = await deployUiWorkerComponent(component, {
+        env: input.env,
+        rootDir: input.baseDir,
+        apiBaseUrl: settings.apiBaseUrl,
+        runtimeApiBackendUrl: settings.runtimeApiBackendUrl,
+        uiEnvConfig: settings.uiEnv,
+        serviceBindingName: settings.serviceBindingName,
+        workersDev: settings.workersDev,
+        routes: settings.routes,
+        sourcePackage: settings.sourcePackage,
+        adminUiBffSecrets,
+        skipBuild: input.skipBuild,
+        deployConfigLockProof: input.deployConfigLockProof,
+        workerScriptOwnership: input.workerScriptOwnership,
+        // The spinner above times the whole UI Worker step, preparation and checks included.
+        timePhase: false,
+      });
+      if (
+        !result.success ||
+        !result.deployedAt ||
+        !result.cloudflareVersionId ||
+        !result.cloudflareScriptTag
+      ) {
+        throw new Error(
+          `${component} release deployment failed: ${result.error ?? 'unknown error'}`
+        );
+      }
+      const visibility = await waitForWorkerDeploymentsReady({
+        targets: [
+          {
+            workerName: result.projectName,
+            deployedAt: result.deployedAt,
+            expectedVersionId: result.cloudflareVersionId,
+          },
+        ],
+      });
+      if (!visibility.ready) {
+        throw new Error(
+          `${component} release deployment did not become visible: ${visibility.error ?? 'unknown verification error'}`
+        );
+      }
+      const workersSubdomain = await getWorkersSubdomain();
+      const entryUrl =
+        component === 'ar-login-ui'
+          ? resolveLoginUiEntryUrl(input.config, { env: input.env, workersSubdomain })
+          : resolveAdminUiEntryUrl(input.config, { env: input.env, workersSubdomain });
+      const httpReadiness = await waitForWorkerHttpReady({
+        targets: [{ workerName: result.projectName, url: entryUrl, allowRedirectResponse: true }],
+      });
+      if (!httpReadiness.ready) {
+        throw new Error(
+          `${component} release deployment is not reachable: ${httpReadiness.error ?? entryUrl}`
+        );
+      }
+      workingLock = clearProvisionalWorkerScriptOwnership(
+        {
+          ...workingLock,
+          workers: {
+            ...workingLock.workers,
+            [component]: {
+              name: result.projectName,
+              deployedAt: result.deployedAt,
+              version: input.productVersion,
+              cloudflareVersionId: result.cloudflareVersionId,
+              cloudflareScriptTag: result.cloudflareScriptTag,
+            },
+          },
+          updatedAt: new Date().toISOString(),
         },
-        updatedAt: new Date().toISOString(),
-      },
-      [component]
-    );
-    await saveLockFile(workingLock, input.lockPath);
+        [component]
+      );
+      await saveLockFile(workingLock, input.lockPath);
+      uiSpinner.succeed(`${component} deployed`);
+    } catch (error) {
+      uiSpinner.fail(`${component} deployment failed`);
+      throw error;
+    }
   }
   const controlDatabaseId = workingLock.d1.CONTROL_DB?.id;
   if (!controlDatabaseId) {
@@ -1058,6 +1077,7 @@ export async function updateCommand(options: UpdateCommandOptions): Promise<void
     console.log('  authrim-setup update --env prod --dry-run  # Preview changes');
     process.exit(1);
   }
+  setPhaseTimingTarget({ env, baseDir });
 
   // Check prerequisites
   const spinner = ora('Checking prerequisites...').start();
@@ -1245,6 +1265,23 @@ export async function updateCommand(options: UpdateCommandOptions): Promise<void
   }
   const manifestChecksum = calculateReleaseManifestChecksum(targetManifestResult.manifest);
   const physicalTargets = resolveReleaseMigrationTargets({ lock: workingLock, config });
+  // Databases Control created after the last schema plan reach the lock without schema evidence.
+  // Adopt their own recorded history (in memory only; the lock is saved later in the normal flow).
+  const controlGeneratedAdoption = await adoptControlGeneratedSchemaTargets({
+    lock: workingLock,
+    targets: physicalTargets,
+    manifest: targetManifestResult.manifest,
+    manifestChecksum,
+    readHistory: readD1AppliedMigrationHistory,
+  });
+  if (controlGeneratedAdoption.adopted.length > 0) {
+    workingLock = controlGeneratedAdoption.lock;
+    console.log(
+      chalk.gray(
+        `  Recorded migration evidence from ${controlGeneratedAdoption.adopted.length} Control-created database(s): ${controlGeneratedAdoption.adopted.map((entry) => `${entry.binding} (${entry.fileCount} files)`).join(', ')}`
+      )
+    );
+  }
   try {
     assertReleaseDatabaseCompatibility({
       manifest: targetManifestResult.manifest,
@@ -1655,14 +1692,29 @@ export async function updateCommand(options: UpdateCommandOptions): Promise<void
       throw new Error('release_manifest_changed_while_waiting_for_update_lock');
     }
 
-    const verifyUpdatedLogArchive = async () => {
-      if (options.databaseOnly || options.dryRun) return;
+    // The log archive check waits for the Pipeline to commit the probe row (up to ~5 min). It is
+    // started before the UI Workers deploy and waited for after them, so the two overlap.
+    let startedLogArchiveCheck: {
+      attempt: ReturnType<typeof prepareLogArchiveReadinessAttempt>;
+      sentAt: number;
+      proof: Awaited<ReturnType<typeof startLogArchiveReadiness>>;
+    } | null = null;
+    const logArchiveReadinessInput = async () => {
       const archive = lockedConfig.logging?.archive,
-        owned = workingLock.logArchive,
         signing = workingLock.controlKeyState?.smokeRpc;
+      let owned = workingLock.logArchive;
       const keys = findKeysDirectory({ env, sourceDir: baseDir, keysBaseDir: process.cwd() });
       if (!archive || !owned || !signing || !keys)
         throw new Error('log_archive_readiness_identity_required');
+      // Archives set up before the Catalog maintenance credential existed get it here, before
+      // readiness (which refuses a lock without it) is attempted.
+      owned = await repairLogArchiveCatalogCredential({
+        baseDir,
+        environment: env,
+        keysDir: keys.path,
+        owned,
+        onProgress: (message: string) => console.log(chalk.gray(message)),
+      });
       const attempt = prepareLogArchiveReadinessAttempt(archive, owned, workingLock.workers);
       const pending = {
         ...owned,
@@ -1671,29 +1723,74 @@ export async function updateCommand(options: UpdateCommandOptions): Promise<void
       workingLock = { ...workingLock, logArchive: pending };
       await saveLockFile(workingLock, lockPath);
       const workersSubdomain = await getWorkersSubdomain();
-      const proof = await waitForLogArchiveReadiness({
-        apiBaseUrl: resolveIssuerUrl(lockedConfig, { env, workersSubdomain }),
-        environmentId: env,
-        keysDir: keys.path,
-        activeSlot: signing.activeSlot,
-        activeKeyId: signing.activeKeyId,
-        archive,
-        owned: pending,
+      return {
         attempt,
-        onProgress: (message) => console.log(chalk.gray(message)),
-      });
-      workingLock = {
-        ...workingLock,
-        logArchive: {
-          ...pending,
-          activation: {
-            ...pending.activation,
-            pendingRuntimeProbe: undefined,
-            runtimeProof: proof,
-          },
+        pending,
+        input: {
+          apiBaseUrl: resolveIssuerUrl(lockedConfig, { env, workersSubdomain }),
+          environmentId: env,
+          keysDir: keys.path,
+          activeSlot: signing.activeSlot,
+          activeKeyId: signing.activeKeyId,
+          archive,
+          owned: pending,
+          attempt,
+          onProgress: (message: string) => console.log(chalk.gray(message)),
         },
       };
-      await saveLockFile(workingLock, lockPath);
+    };
+    const startUpdatedLogArchiveCheck = async () => {
+      if (options.databaseOnly || options.dryRun) return;
+      // The check after the UI Workers decides (it prepares and saves the attempt again); starting
+      // early only saves time, so nothing here may stop the UI deployment.
+      try {
+        const { attempt, input } = await logArchiveReadinessInput();
+        const sentAt = Date.now();
+        startedLogArchiveCheck = {
+          attempt,
+          sentAt,
+          proof: await timePhase('Starting the log archive check', () =>
+            startLogArchiveReadiness(input)
+          ),
+        };
+      } catch (error) {
+        startedLogArchiveCheck = null;
+        console.log(
+          chalk.gray(
+            `Log archive check could not start early (${error instanceof Error ? error.message : String(error)}); it runs after the UI Workers.`
+          )
+        );
+      }
+    };
+    const verifyUpdatedLogArchive = async () => {
+      if (options.databaseOnly || options.dryRun) return;
+      // Timed as one step, so its wait (up to ~5 min) is not left outside the timed steps.
+      await timePhase('Waiting for the log archive check', async () => {
+        const { attempt, pending, input } = await logArchiveReadinessInput();
+        const started =
+          startedLogArchiveCheck?.attempt.attemptId === attempt.attemptId
+            ? startedLogArchiveCheck
+            : null;
+        startedLogArchiveCheck = null;
+        const proof =
+          started?.proof ??
+          (await waitForLogArchiveReadiness({
+            ...input,
+            ...(started ? { probeSentAt: started.sentAt } : {}),
+          }));
+        workingLock = {
+          ...workingLock,
+          logArchive: {
+            ...pending,
+            activation: {
+              ...pending.activation,
+              pendingRuntimeProbe: undefined,
+              runtimeProof: proof,
+            },
+          },
+        };
+        await saveLockFile(workingLock, lockPath);
+      });
     };
 
     // The migration plan addresses D1 targets by name, while the lock retains their immutable
@@ -1830,6 +1927,17 @@ export async function updateCommand(options: UpdateCommandOptions): Promise<void
       }
       if (recorded.recordedTargetIds.length === 0) return;
       workingLock = recorded.lock;
+      // The append records Control's databases against the pending-only manifest. A database the
+      // lock had no evidence for would get a pending-only (or empty) list; replace it with its own
+      // recorded history, checked against the full stream.
+      const repaired = await adoptControlGeneratedSchemaTargets({
+        lock: workingLock,
+        targets: physicalTargets,
+        manifest: targetManifestResult.manifest,
+        manifestChecksum,
+        readHistory: readD1AppliedMigrationHistory,
+      });
+      workingLock = repaired.lock;
       await saveLockFile(workingLock, lockPath);
     };
     const baseAppliedTargetIds = [
@@ -2246,6 +2354,34 @@ export async function updateCommand(options: UpdateCommandOptions): Promise<void
 
     const workerOwnership = await ensureWorkerOwnership();
 
+    // The background presets are put again on every update, Workers or not, so one that failed
+    // last time (a passing R2 error) is filled in by simply running update again.
+    if (!options.databaseOnly) {
+      const presetSpinner = ora('Publishing Login UI background presets...').start();
+      const presets = await publishLoginUiPresetsToEnvironment({
+        baseDir,
+        environment: env,
+        bucket: workingLock.r2?.PUBLIC_ASSETS,
+        recordObjectKeys: async (keys) => {
+          workingLock = withR2SetupObjectKeys(workingLock, 'PUBLIC_ASSETS', keys);
+          await saveLockFile(workingLock, lockPath);
+        },
+        onProgress: (message) => {
+          presetSpinner.text = message;
+        },
+        onWarning: (message) => presetSpinner.warn(message),
+      });
+      if (presets?.published.length) {
+        presetSpinner.succeed(`Published ${presets.published.length} Login UI background presets`);
+      } else if (presets) {
+        presetSpinner.info(
+          presets.skipped === 'no_bucket'
+            ? 'Login UI background presets skipped (no PUBLIC_ASSETS bucket)'
+            : 'No Login UI background presets to publish'
+        );
+      }
+    }
+
     if (componentsToUpdate.length === 0) {
       if (controlManagedStreamIds.length > 0) {
         if (!controlDatabase || !migrationReleaseArtifact) {
@@ -2330,6 +2466,7 @@ export async function updateCommand(options: UpdateCommandOptions): Promise<void
         }
       }
       verificationSpinner.succeed('Existing Worker deployments are healthy');
+      await startUpdatedLogArchiveCheck();
       try {
         workingLock = await deployReleaseUiWorkers({
           env,
@@ -2393,6 +2530,13 @@ export async function updateCommand(options: UpdateCommandOptions): Promise<void
       workingLock = projected.lock;
       await saveLockFile(workingLock, lockPath);
       wranglerSpinner.text = `Loaded Control DB bindings (+${projected.added.length} ~${projected.changed.length} -${projected.removed.length})`;
+      if (projected.pending.length > 0) {
+        console.warn(
+          chalk.yellow(
+            `  Skipped ${projected.pending.length} shard database(s) still being created: ${projected.pending.join(', ')}`
+          )
+        );
+      }
     } catch (error) {
       wranglerSpinner.fail('Control DB generated-state projection failed');
       console.error(chalk.red(`  ${error instanceof Error ? error.message : String(error)}`));
@@ -2715,6 +2859,7 @@ export async function updateCommand(options: UpdateCommandOptions): Promise<void
       console.log(
         chalk.gray(`\n  Lock file updated after identity and health checks: ${lockPath}`)
       );
+      await startUpdatedLogArchiveCheck();
       try {
         workingLock = await deployReleaseUiWorkers({
           env,
@@ -2765,7 +2910,11 @@ export async function updateCommand(options: UpdateCommandOptions): Promise<void
     console.log(chalk.bold('  Update Summary'));
     console.log(chalk.bold('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n'));
 
-    console.log(chalk.green(`  ✅ ${summary.successCount} worker(s) updated successfully!`));
+    console.log(
+      chalk.green(
+        `  ✅ ${summary.successCount} API and ${uiComponentsToUpdate.length} UI worker(s) updated successfully!`
+      )
+    );
 
     console.log('');
   } finally {

@@ -1,3 +1,10 @@
+import {
+  evaluateInboundMapping,
+  inboundProfileTargets,
+  samlInboundAttributeValue,
+} from '@authrim/ar-lib-core/services/inbound-identity-mapping';
+import { loadCustomClaimSchemaCatalogEntries } from '@authrim/ar-lib-core/services/identity-mapping-runtime-resolver';
+import { executeTenantMapping } from '@authrim/ar-lib-core/services/mapping-hash';
 /**
  * SAML SP Assertion Consumer Service (ACS) Endpoint
  *
@@ -43,8 +50,13 @@ import {
   updateProfileOnLogin,
   readExternalProviderReauthPolicy,
   readExternalProviderUsagePolicy,
-  resolveSessionTtl,
+  resolveSignInFlowProfileRefs,
+  normalizeMethodHandle,
+  profileAllowsHandle,
+  readAuthenticationProfile,
+  resolveProfiledSessionTtl,
   checkEmailRegistration,
+  readLiteModeAuthoritative,
 } from '@authrim/ar-lib-core';
 import {
   applyExternalSignupInvitation,
@@ -53,7 +65,7 @@ import {
   releaseExternalSignupInvitation,
   type ExternalSignupInvitationRequirement,
 } from '@authrim/ar-lib-core/services/external-signup-invitation';
-import { executeRuntimeMapping } from '@authrim/ar-lib-field-mapping/runtime';
+import { lastWriterMappingValues } from '@authrim/ar-lib-field-mapping/runtime';
 import type { SourceValueEnvelope } from '@authrim/ar-lib-field-mapping/contract';
 import { resolveSAMLTenantIdFromContext } from '../common/tenant';
 import {
@@ -73,8 +85,13 @@ import {
   hasSignature,
   type VerifiedXmlReference,
 } from '../common/signature';
-import { getIdPConfigByEntityId, getIdPUsageKeyByEntityId } from '../admin/providers';
+import {
+  getIdPConfigByEntityId,
+  getIdPUsageKeyByEntityId,
+  resolveFederationIdPForLogin,
+} from '../admin/providers';
 import { samlUsageUnavailableResponse } from './usage-gate';
+import { liteSamlErrorRedirect, samlSignInMayCreateAccount } from './lite-start';
 import { getSAMLLocalEntityIds } from '../common/entity-id';
 import { assertSAMLRelayStateSize, SAMLRelayStateTooLargeError } from '../common/relay-state';
 import {
@@ -97,6 +114,75 @@ const NO_STORE_HEADERS = {
  * Handle ACS request (receive SAML Response from IdP)
  */
 export async function handleSPACS(c: Context<{ Bindings: Env }>): Promise<Response> {
+  // A sign-in begun at a lite start reports its failures to its lite callback page (which clears
+  // the start for its transaction), not as an error page: known once its request is consumed.
+  const lite: LiteAcsState = { returnUrl: null, failureXml: null };
+  const response = await handleSPACSFor(c, lite);
+  if (response.status < 400) return response;
+  if (lite.returnUrl) return liteSamlErrorRedirect(lite.returnUrl, response.status);
+  // Refused before its request was consumed (an IdP's answer that is not a success carries no
+  // assertion to verify), in a tenant in lite mode (read from the store now): the request this
+  // browser started, named by the answer and proven by the browser's binding cookie for it, says
+  // where a lite sign-in goes. Only a lite start's request is consumed (the sign-in is over either
+  // way); any other (one made before the switch, another tenant's) is left as it is.
+  const failure = lite.failureXml ? unverifiedResponseOrigin(lite.failureXml) : null;
+  if (failure && hasSAMLRequestBrowserBinding(c.req.header('Cookie'), failure.inResponseTo)) {
+    const tenantId = resolveSAMLTenantIdFromContext(c);
+    const mode = await readLiteModeAuthoritative(c.env, tenantId).catch(() => 'unknown' as const);
+    if (mode !== 'off') {
+      const request = await consumeInResponseTo(
+        c.env,
+        tenantId,
+        failure.inResponseTo,
+        failure.issuer,
+        { onlyLite: true }
+      ).catch(() => null);
+      const liteReturn = request?.context?.liteReturn;
+      if (liteReturn) return liteSamlErrorRedirect(liteReturn, response.status);
+    }
+  }
+  return response;
+}
+
+/** What the ACS learns of a lite sign-in for its failures (see handleSPACS). */
+interface LiteAcsState {
+  /** The lite return of the consumed request, once it is consumed. */
+  returnUrl: string | null;
+  /** The answer as decoded, before it is verified (only to route its failure). */
+  failureXml: string | null;
+}
+
+/**
+ * The request and the IdP an answer names, read without verifying it (only to route a failure),
+ * by the SAML XML parser and its size and complexity limits; null when it names none.
+ */
+function unverifiedResponseOrigin(xml: string): { inResponseTo: string; issuer: string } | null {
+  try {
+    const root = parseSAMLXml(xml).documentElement;
+    if (!root || root.namespaceURI !== SAML_NAMESPACES.SAML2P || root.localName !== 'Response') {
+      return null;
+    }
+    const inResponseTo = getAttribute(root, 'InResponseTo');
+    let issuer: string | null = null;
+    for (let node = root.firstChild; node; node = node.nextSibling) {
+      const element = node as Element;
+      if (element.nodeType === 1 && element.localName === 'Issuer') {
+        issuer = element.textContent?.trim() ?? null;
+        break;
+      }
+    }
+    return inResponseTo && inResponseTo.length <= 256 && issuer && issuer.length <= 1024
+      ? { inResponseTo, issuer }
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+async function handleSPACSFor(
+  c: Context<{ Bindings: Env }>,
+  lite: LiteAcsState
+): Promise<Response> {
   const env = c.env;
   const log = getLogger(c).module('SAML-SP');
   const tenantId = resolveSAMLTenantIdFromContext(c);
@@ -108,6 +194,8 @@ export async function handleSPACS(c: Context<{ Bindings: Env }>): Promise<Respon
   // The Flow interaction the sign-in's start checked (known once the request is consumed), and the
   // account once found: a failed sign-in is recorded with them after the response.
   let attemptInteractionId: string | null = null;
+  // The authorization request the SP-initiated sign-in answers, as its start kept it.
+  let flowChallengeId: string | null = null;
   let attemptRequestId: string | null = null;
   let attemptUserId: string | null = null;
   const recordFailure = <T>(response: T, reasonCode: SignInAttemptReasonCode): T => {
@@ -140,6 +228,15 @@ export async function handleSPACS(c: Context<{ Bindings: Env }>): Promise<Respon
     const formData = await parsePostBindingFormDataWithLimit(c.req);
     const samlResponse = formData.get('SAMLResponse') as string;
     const relayState = formData.get('RelayState') as string | null;
+    // Kept first: a refusal of anything below (the RelayState included) still finds a lite
+    // sign-in's return from the answer (handleSPACS).
+    if (samlResponse) {
+      try {
+        lite.failureXml = decodePostBindingMessage(samlResponse, 'SAML Response');
+      } catch {
+        lite.failureXml = null;
+      }
+    }
     assertSAMLRelayStateSize(relayState);
 
     if (!samlResponse) {
@@ -149,7 +246,7 @@ export async function handleSPACS(c: Context<{ Bindings: Env }>): Promise<Respon
     }
 
     // Decode SAML Response
-    const responseXml = decodePostBindingMessage(samlResponse, 'SAML Response');
+    const responseXml = lite.failureXml ?? decodePostBindingMessage(samlResponse, 'SAML Response');
 
     // Parse and validate Response
     const preliminaryResponse = parseAndValidateResponse(responseXml, issuerUrl, spEntityId);
@@ -199,8 +296,38 @@ export async function handleSPACS(c: Context<{ Bindings: Env }>): Promise<Respon
       }
       unsettledInvitation = validatedRequest.context?.invitation ?? null;
       attemptInteractionId = validatedRequest.context?.attemptInteractionId ?? null;
+      flowChallengeId = validatedRequest.context?.flowChallengeId ?? null;
+      lite.returnUrl = validatedRequest.context?.liteReturn ?? null;
       attemptRequestId = validatedRequest.requestId;
-    } else if (await getStrictInResponseToSetting(env)) {
+      // An IdP picked from a federation source must still be one of that source's, and the
+      // signature was checked with that source's own configuration of it: another source (or a
+      // source stopped since the start) holding the same entityID is not the one the user chose.
+      const startedThrough = validatedRequest.context?.federationSourceId;
+      if (startedThrough) {
+        const stillOffered = await resolveFederationIdPForLogin(
+          env,
+          tenantId,
+          startedThrough,
+          issuer
+        ).catch(() => null);
+        const verifiedWithThatSource =
+          stillOffered?.kind === 'explicit' ||
+          idpConfig.aggregateImport?.federationTrustProfileId === startedThrough;
+        if (!stillOffered || !verifiedWithThatSource) {
+          log.error('SAML Response for a federation start no longer matches its source', {
+            inResponseTo,
+          });
+          return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_INVALID_VALUE);
+        }
+      }
+    } else if (
+      (await getStrictInResponseToSetting(env)) ||
+      // A tenant in lite mode takes no unsolicited response, whatever the global setting says:
+      // its sign-ins start from the lite Login UI, behind human verification.
+      // (Read from the store now: a runtime cache can still say `off` just after a switch; a
+      // mode that cannot be read is taken as lite.)
+      (await readLiteModeAuthoritative(env, tenantId).catch(() => 'unknown' as const)) !== 'off'
+    ) {
       log.error('SAML Response missing InResponseTo while strict mode is enabled', {});
       return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_INVALID_VALUE);
     }
@@ -214,6 +341,19 @@ export async function handleSPACS(c: Context<{ Bindings: Env }>): Promise<Respon
     try {
       // Finding the IdP's record is part of reading its switches: failing is "unavailable" too.
       usageKey = await getIdPUsageKeyByEntityId(env, tenantId, issuer);
+      // An IdP picked from a federation source has no record of its own: a start through the
+      // source files its switches under the source, as the start checked them.
+      // A response nobody asked for (IdP-initiated) has no start; an IdP built from a federation
+      // source still answers to that source's switches.
+      const federationSourceId =
+        validatedRequest?.context?.federationSourceId ??
+        idpConfig.aggregateImport?.federationTrustProfileId;
+      if (!usageKey && federationSourceId) {
+        usageKey = {
+          providerId: federationSourceId,
+          ids: [`saml-federation:${federationSourceId}`, federationSourceId],
+        };
+      }
       usagePolicy = usageKey
         ? await readExternalProviderUsagePolicy(env, tenantId, usageKey)
         : { loginEnabled: true, signupEnabled: true };
@@ -225,12 +365,69 @@ export async function handleSPACS(c: Context<{ Bindings: Env }>): Promise<Respon
       );
       return recordFailure(samlUsageUnavailableResponse(c), 'service_unavailable');
     }
-    if (!reauthentication && !usagePolicy.loginEnabled) {
+    // A response to a start of ours was checked at the start against the switch for what it was
+    // for (sign-in or sign-up); here either still on lets it go on, and what it then does (sign in
+    // to an existing account, create one) is checked against that use's own switch. A response
+    // nobody asked for (IdP-initiated) is a sign-in.
+    if (
+      !reauthentication &&
+      !usagePolicy.loginEnabled &&
+      !(validatedRequest && usagePolicy.signupEnabled)
+    ) {
       log.warn('SAML sign-in refused: the tenant turned sign-in off for this IdP', { issuer });
       return recordFailure(
         createErrorResponse(c, AR_ERROR_CODES.POLICY_FEATURE_DISABLED),
         'method_disabled'
       );
+    }
+
+    // The Flow the start checked: its authentication method profile takes this IdP (as the
+    // switches above, for sign-in or, for a start of ours, sign-up), and its session profile sets
+    // the session made below. One no longer there or live is as a sign-in that names none (its
+    // stale settings are not used); one that cannot be read refuses the sign-in.
+    // A start that answers an authorization request with no usable interaction takes the
+    // sign-in Flow of that request's app (the start checked an interaction it named answers it).
+    let flowRefs: { methodProfileRef: string; sessionProfileRef: string } | null = null;
+    // The live interaction whose Flow holds the sign-in: the session is recorded as made in it.
+    let flowInteractionId: string | null = null;
+    // A re-authentication keeps its own policy for which IdP may prove it (checked above), but its
+    // session still follows the Flow it ran in, and is recorded as made in it.
+    if (attemptInteractionId || flowChallengeId) {
+      try {
+        const resolved = await resolveSignInFlowProfileRefs(
+          env,
+          await resolveAuthCorePersistenceAdapterFromEnv(env, 'saml-flow-profiles', { tenantId }),
+          tenantId,
+          { interactionId: attemptInteractionId, challengeId: flowChallengeId }
+        );
+        flowRefs = resolved.refs;
+        flowInteractionId = resolved.interactionId;
+        if (!reauthentication && flowRefs.methodProfileRef !== 'default' && usageKey) {
+          const profile = await readAuthenticationProfile(env, tenantId, flowRefs.methodProfileRef);
+          // The id the login screen lists this IdP under (`saml:<id>`, or `saml-federation:<id>`
+          // for one picked from a federation source), which is what a method profile names.
+          const handle = normalizeMethodHandle(usageKey.ids[0] ?? `saml:${usageKey.providerId}`);
+          // Each use as the Flow takes it, on top of the tenant's switches: what the sign-in then
+          // does (sign in to an existing account, create one) is held to both.
+          usagePolicy = {
+            loginEnabled: usagePolicy.loginEnabled && profileAllowsHandle(profile, handle, 'login'),
+            signupEnabled:
+              usagePolicy.signupEnabled && profileAllowsHandle(profile, handle, 'signup'),
+          };
+          const allowed =
+            usagePolicy.loginEnabled || (validatedRequest !== null && usagePolicy.signupEnabled);
+          if (!allowed) {
+            log.warn('SAML sign-in refused: the sign-in Flow does not take this IdP', { issuer });
+            return recordFailure(
+              createErrorResponse(c, AR_ERROR_CODES.POLICY_FEATURE_DISABLED),
+              'method_disabled'
+            );
+          }
+        }
+      } catch (error) {
+        log.warn('SAML sign-in Flow could not be read; refusing the sign-in', {}, error as Error);
+        return recordFailure(samlUsageUnavailableResponse(c), 'service_unavailable');
+      }
     }
 
     const assertionUse = await checkAndRecordBearerAssertionUse(
@@ -276,13 +473,22 @@ export async function handleSPACS(c: Context<{ Bindings: Env }>): Promise<Respon
           }
         )
       : null;
+    // A tenant in lite mode (or whose mode cannot be read) creates an account only for a sign-in
+    // begun at a lite start: its grant was made after a proof that also met the sign-up
+    // requirement. A sign-in begun before the tenant switched creates none.
+    const signupAllowed =
+      usagePolicy.signupEnabled &&
+      (await samlSignInMayCreateAccount(env, tenantId, lite.returnUrl));
     const identityResolution = await findOrCreateUser(
       env,
       userInfo,
       idpConfig,
       tenantId,
-      usagePolicy.signupEnabled,
-      invitationRequirement
+      signupAllowed,
+      invitationRequirement,
+      // A re-authentication has its own switch; any other sign-in to an existing account needs
+      // the sign-in one.
+      reauthentication !== undefined || usagePolicy.loginEnabled
     );
     const userId = identityResolution.userId;
     attemptUserId = userId;
@@ -325,15 +531,27 @@ export async function handleSPACS(c: Context<{ Bindings: Env }>): Promise<Respon
       reauthProvenAt = proven;
     }
 
-    // Create session (session.default_ttl: SAML sign-in has no lifetime setting of its own)
-    const sessionTtl = await resolveSessionTtl(env, tenantId, 'default');
+    // Create session (session.default_ttl: SAML sign-in has no lifetime setting of its own), as
+    // the session profile of the Flow the start checked sets it.
+    const profiled = await resolveProfiledSessionTtl(
+      env,
+      tenantId,
+      'default',
+      flowRefs?.sessionProfileRef ?? 'default'
+    );
+    const sessionTtl = profiled.ttl;
     const sessionId = await createSession(
       env,
       userId,
       tenantId,
       sessionTtl.seconds,
       authnContextClassRef,
-      reauthProvenAt
+      reauthProvenAt,
+      {
+        // The Flow interaction it was made in (see ar-auth login-runtime-flow).
+        ...(flowInteractionId ? { runtime_interaction_id: flowInteractionId } : {}),
+        ...profiled.snapshot,
+      }
     );
 
     // Publish SAML authentication success event (non-blocking)
@@ -406,9 +624,18 @@ export async function handleSPACS(c: Context<{ Bindings: Env }>): Promise<Respon
       sessionId,
       userId,
       returnUrl,
-      // Redeeming a sign-in's artifact checks the IdP's sign-in switch again.
-      reauthentication ? null : usageKey
+      // Redeeming a sign-in's artifact checks the IdP's sign-in switch again (either switch for
+      // an account this sign-in created).
+      reauthentication ? null : usageKey,
+      identityResolution.action === 'jit_create',
+      lite.returnUrl,
+      validatedRequest?.context?.liteClientId ?? null
     );
+    // A lite sign-in returns only by its handoff (the lite callback finalizes it): never by a
+    // session cookie set here.
+    if (lite.returnUrl && !handoffResponse) {
+      return createErrorResponse(c, AR_ERROR_CODES.INTERNAL_ERROR);
+    }
     if (handoffResponse) {
       if (inResponseTo) {
         handoffResponse.headers.append(
@@ -469,6 +696,13 @@ export async function handleSPACS(c: Context<{ Bindings: Env }>): Promise<Respon
       return createErrorResponse(c, AR_ERROR_CODES.POLICY_FEATURE_DISABLED);
     }
 
+    if (error instanceof SamlLoginDisabledError) {
+      log.warn('SAML sign-in refused: the tenant turned sign-in off for this IdP', {
+        issuer: auditProviderId,
+      });
+      return createErrorResponse(c, AR_ERROR_CODES.POLICY_FEATURE_DISABLED);
+    }
+
     if (error instanceof SamlAttributeMappingError) {
       return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_INVALID_FORMAT, {
         variables: {
@@ -514,6 +748,7 @@ function samlSignInAttemptReason(error: unknown): SignInAttemptReasonCode {
   if (error instanceof SamlRegistrationBlockedError || error instanceof SamlSignupDisabledError) {
     return 'signup_disabled';
   }
+  if (error instanceof SamlLoginDisabledError) return 'method_disabled';
   if (error instanceof SamlProvisioningError || error instanceof SamlAttributeMappingError) {
     return 'provisioning_failed';
   }
@@ -579,16 +814,26 @@ async function createSessionHandoffResponse(
   sessionId: string,
   userId: string,
   returnUrl: string,
-  usageKey: { providerId: string; ids: string[] } | null
+  usageKey: { providerId: string; ids: string[] } | null,
+  /** Whether the sign-in created the account (a sign-up): its redemption takes either switch. */
+  createdAccount: boolean,
+  /** A lite sign-in's return: the handoff goes there, the same origin or not. */
+  liteReturn: string | null = null,
+  /** A lite sign-in's client (its grant's): its handoff is finalized only for it. */
+  liteClientId: string | null = null
 ): Promise<Response | null> {
   const env = c.env;
-  if (!shouldUseSessionHandoff(env, getRequestUrl(c), returnUrl)) {
+  if (liteReturn) {
+    returnUrl = liteReturn;
+  } else if (!shouldUseSessionHandoff(env, getRequestUrl(c), returnUrl)) {
     return null;
   }
 
   const token = createHandoffToken();
   const state = createHandoffToken();
-  const clientId = resolveLoginUiClientId(env);
+  // A lite handoff names its grant's client, always (finalizing checks it); none, nothing.
+  if (liteReturn && !liteClientId) return null;
+  const clientId = liteReturn ? liteClientId : resolveLoginUiClientId(env);
   const returnOrigin = getUrlOrigin(returnUrl);
 
   try {
@@ -606,6 +851,7 @@ async function createSessionHandoffResponse(
     }
     if (usageKey) {
       metadata.external_provider_usage_key = usageKey;
+      if (createdAccount) metadata.external_provider_usage = 'signup';
     }
 
     await handoffStore.storeChallengeRpc({
@@ -624,10 +870,11 @@ async function createSessionHandoffResponse(
     return null;
   }
 
-  const callbackUrl = new URL('/callback', returnUrl);
+  // A lite return is the lite callback itself (its transaction and grant in its query).
+  const callbackUrl = liteReturn ? new URL(liteReturn) : new URL('/callback', returnUrl);
   callbackUrl.searchParams.set('handoff_token', token);
   callbackUrl.searchParams.set('state', state);
-  callbackUrl.searchParams.set('return_url', returnUrl);
+  if (!liteReturn) callbackUrl.searchParams.set('return_url', returnUrl);
 
   return new Response(null, {
     status: 302,
@@ -1243,7 +1490,9 @@ async function consumeInResponseTo(
   env: Env,
   tenantId: string,
   inResponseTo: string,
-  issuer: string
+  issuer: string,
+  /** Only a lite start's request (any other is left unconsumed). */
+  options: { onlyLite?: boolean } = {}
 ): Promise<SAMLRequestData | null> {
   try {
     const samlRequestStoreId = env.SAML_REQUEST_STORE.idFromName(
@@ -1252,7 +1501,7 @@ async function consumeInResponseTo(
     const samlRequestStore = env.SAML_REQUEST_STORE.get(samlRequestStoreId);
 
     const response = await samlRequestStore.fetch(
-      `https://saml-request-store/consume/${inResponseTo}`,
+      `https://saml-request-store/consume/${inResponseTo}${options.onlyLite ? '?only=lite' : ''}`,
       {
         method: 'POST',
       }
@@ -1372,20 +1621,30 @@ function validateAuthnContextPolicy(
   idpConfig: SAMLIdPConfig,
   authnContextClassRef: string | undefined
 ): Error | null {
-  const policy = idpConfig.authnContextPolicy;
-  if (!policy || policy.mode === 'observe') {
+  const rawPolicy: unknown = idpConfig.authnContextPolicy;
+  if (rawPolicy === undefined || rawPolicy === null) {
+    return null; // No policy configured
+  }
+  // Fail closed: a stored policy of the wrong shape must not let authentication succeed.
+  if (typeof rawPolicy !== 'object' || Array.isArray(rawPolicy)) {
+    return new Error('AuthnContext policy is malformed');
+  }
+  const policy = rawPolicy as { mode?: unknown; allowedClassRefs?: unknown };
+  if (policy.mode === 'observe') {
     return null;
   }
-
   if (policy.mode !== 'require_any') {
-    return null;
+    return new Error('AuthnContext policy has an unknown mode');
   }
 
-  const allowedClassRefs = (policy.allowedClassRefs || [])
-    .map((value: string) => value.trim())
-    .filter(Boolean);
+  const rawRefs = policy.allowedClassRefs ?? [];
+  if (!Array.isArray(rawRefs) || rawRefs.some((value) => typeof value !== 'string')) {
+    return new Error('AuthnContext policy allowedClassRefs is malformed');
+  }
+  const allowedClassRefs = (rawRefs as string[]).map((value) => value.trim()).filter(Boolean);
   if (allowedClassRefs.length === 0) {
-    return null;
+    // Fail closed: require_any with nothing allowed is a misconfiguration, not "allow all".
+    return new Error('AuthnContext policy requires a class reference but allows none');
   }
 
   if (!authnContextClassRef || !allowedClassRefs.includes(authnContextClassRef)) {
@@ -1491,6 +1750,17 @@ class SamlSignupDisabledError extends Error {
   }
 }
 
+/**
+ * The tenant turned sign-in off for the IdP, so a sign-in (a sign-up's included) that finds an
+ * existing account cannot sign in to it.
+ */
+class SamlLoginDisabledError extends Error {
+  constructor() {
+    super('SAML sign-in is turned off for this IdP');
+    this.name = 'SamlLoginDisabledError';
+  }
+}
+
 class SamlAttributeMappingError extends Error {
   constructor(message: string) {
     super(message);
@@ -1501,7 +1771,7 @@ class SamlAttributeMappingError extends Error {
 /**
  * Extract user information from assertion using the configured Field Mapping Set.
  */
-async function extractUserInfo(
+export async function extractUserInfo(
   env: Env,
   tenantId: string,
   spEntityId: string,
@@ -1545,12 +1815,44 @@ async function extractUserInfo(
     throw new SamlAttributeMappingError('SAML IdP Field Mapping Set is not active');
   }
 
-  const runtimeResult = executeRuntimeMapping({
+  if (
+    configured.inboundContract === 'connection-v1' ||
+    binding.activationScope?.inboundContract === 'connection-v1'
+  ) {
+    if (binding.activationScope?.inboundContract !== 'connection-v1')
+      throw new SamlAttributeMappingError('SAML IdP incoming mapping contract is invalid');
+    const core = await resolveAuthCorePersistenceAdapterFromEnv(env, 'saml-inbound-targets', {
+      tenantId,
+    });
+    const result = await evaluateInboundMapping({
+      env,
+      tenantId,
+      protocol: 'saml',
+      binding,
+      sources: buildSAMLInboundSourceValues(assertion),
+      targets: inboundProfileTargets(await loadCustomClaimSchemaCatalogEntries(core, tenantId)),
+    });
+    userInfo.email = result.profile.email;
+    userInfo.name = result.profile.name;
+    userInfo.profile = result.profile;
+    userInfo.customClaims = result.customClaims;
+    return userInfo;
+  }
+
+  const runtimeResult = await executeTenantMapping(env, tenantId, {
     catalog: binding.catalog,
+    graphRules: binding.graphRules,
     sourceValues: buildSAMLInboundSourceValues(assertion),
     edges: binding.edges,
     transforms: binding.transforms,
     validationRules: binding.validationRules,
+    resolveValidationValues: (values) =>
+      lastWriterMappingValues(
+        values.flatMap((value) => {
+          const scalar = firstMappedScalar(value.value);
+          return scalar === undefined ? [] : [{ ...value, value: scalar }];
+        })
+      ),
     fieldMappingSet: binding.fieldMappingSet,
     runtimeContext: {
       tenantId,
@@ -1586,7 +1888,7 @@ function buildSAMLInboundSourceValues(assertion: SAMLAssertion): SourceValueEnve
   ];
 
   for (const attribute of assertion.attributeStatement ?? []) {
-    const value = attribute.values.length === 1 ? attribute.values[0] : attribute.values;
+    const value = samlInboundAttributeValue(attribute.values);
     values.push({
       value,
       sourceRef: { side: 'source', namespace: 'saml.attribute', path: attribute.name },
@@ -1679,7 +1981,8 @@ async function findOrCreateUser(
   idpConfig: SAMLIdPConfig,
   tenantId: string,
   signupEnabled: boolean,
-  invitation?: ExternalSignupInvitationRequirement | null
+  invitation: ExternalSignupInvitationRequirement | null | undefined,
+  loginEnabled: boolean
 ): Promise<SAMLIdentityResolution> {
   const providerId = idpConfig.entityId;
   const providerUserKey = buildSAMLProviderUserKey(userInfo);
@@ -1742,6 +2045,9 @@ async function findOrCreateUser(
       allowSyntheticEmailFallback: idpConfig.allowSyntheticEmailFallback === true,
     });
   }
+  // From here the sign-in is for an existing account (by its subject or its email): only with an
+  // IdP the tenant lets sign people in, decided before anything is written.
+  if (!loginEnabled) throw new SamlLoginDisabledError();
   const coreAdapter: DatabaseAdapter = ensureDatabaseAdapter(account.coreDb, 'saml-acs-core');
   const piiAdapter = ensureDatabaseAdapter(account.piiDb, 'saml-acs-pii');
   const runtimeUsers = new CanonicalRuntimeUserStore({
@@ -2286,7 +2592,9 @@ async function createSession(
   tenantId: string,
   ttlSeconds: number,
   authnContextClassRef?: string,
-  reauthProvenAt?: number
+  reauthProvenAt?: number,
+  /** What the session keeps of its session profile. */
+  profileData: Record<string, unknown> = {}
 ): Promise<string> {
   const { stub: sessionStore, sessionId } = await getSessionStoreForNewSession(env, tenantId);
 
@@ -2311,6 +2619,7 @@ async function createSession(
         ...(reauthProvenAt !== undefined
           ? { reauth_proven_amr: ['saml'], reauth_proven_at: reauthProvenAt }
           : {}),
+        ...profileData,
       },
     }),
   });

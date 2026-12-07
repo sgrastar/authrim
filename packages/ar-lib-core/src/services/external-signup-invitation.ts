@@ -6,10 +6,12 @@
  * account for another email than the invitation names, and the use is applied only to an account
  * that handler created; a sign-in that finds an existing account, or fails, gives it back.
  *
- * Invitations and reservations live in the tenant metadata database (`db`); role and
- * organisation assignments in the account's database, where token issuance reads them.
+ * Invitations and reservations live in the tenant metadata database (`db`); role
+ * assignments and group memberships in the account's database, where token
+ * issuance reads them.
  */
 
+import type { KVNamespace } from '@cloudflare/workers-types';
 import type { DatabaseSource } from '../db';
 import { resolveEffectiveSettings, type EffectiveSettingsEnv } from './effective-settings';
 import {
@@ -99,13 +101,15 @@ export function externalSignupInvitationEmailCheck(
 
 /**
  * Applies the reserved use to the account the sign-in created and assigns the invitation's role
- * and organisation there. The sign-in has succeeded, so a failure is logged, not thrown.
+ * and group there (the group membership on the account's database, `accountDb`;
+ * `cache`, the RBAC claims cache, has the account's cached claims dropped). The sign-in has
+ * succeeded, so a failure is logged, not thrown.
  */
 export async function applyExternalSignupInvitation(
   db: () => Promise<DatabaseSource> | DatabaseSource,
   accountDb: DatabaseSource,
   log: InvitationLogger,
-  input: ExternalSignupInvitation & { tenantId: string; userId: string }
+  input: ExternalSignupInvitation & { tenantId: string; userId: string; cache?: KVNamespace }
 ): Promise<boolean> {
   const { tenantId, inviteId, inviteReservationId, userId } = input;
   try {
@@ -140,7 +144,9 @@ export async function applyExternalSignupInvitation(
         userId,
         tenantId,
         roleId: invitation.role_id,
-        orgId: invitation.org_id,
+        groupId: invitation.group_id,
+        invitationId: invitation.id,
+        cache: input.cache,
       }
     );
     if (invitation.role_id && !assignments.roleAssignment?.success) {
@@ -150,11 +156,11 @@ export async function applyExternalSignupInvitation(
         error: assignments.roleAssignment?.error,
       });
     }
-    if (invitation.org_id && !assignments.orgMembership?.success) {
-      log.warn('Failed to assign organization from invitation', {
+    if (invitation.group_id && !assignments.groupMembership?.success) {
+      log.warn('Failed to join the group from invitation', {
         invite_id: inviteId,
         tenant_id: tenantId,
-        error: assignments.orgMembership?.error,
+        error: assignments.groupMembership?.error,
       });
     }
     return true;

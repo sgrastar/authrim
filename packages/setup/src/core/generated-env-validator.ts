@@ -1,3 +1,4 @@
+import { logArchiveColdRuntimeVars } from './log-archive-cold.js';
 import {
   assertLogArchiveImplemented,
   assertLogArchiveLockMatches,
@@ -871,12 +872,16 @@ async function validateLoggingSecretMaterial(
 
 const NON_SECRET_KEY_FILES = new Set([
   'public.jwk.json',
+  // HAIP x5c CA: public certificates and fingerprints (the private keys are not listed here).
+  'vc_issuing_ca_certificate.b64.txt',
+  'vc_x5c_issuing_ca_sha256.txt',
   'tenant_runtime_registry_signing_key_id.txt',
   'tenant_runtime_registry_verify.jwks.json',
   'downstream_grant_introspection_client_id.txt',
 ]);
 
 const ADDITIONAL_PRIVATE_KEY_FILES = [
+  'vc_root_ca_private.pem',
   'setup_token.txt',
   'setup_machine_private.pem',
   'admin_ui_bff_private.pem',
@@ -1065,6 +1070,29 @@ async function validateDeployWranglers(
       )) {
         if (actual[name] !== value)
           pushDetail(check, 'fail', `${component}: ${name} does not match the owned archive`);
+      }
+      if (component === 'ar-management' && lock.logArchiveCold) {
+        try {
+          for (const [name, value] of Object.entries(
+            logArchiveColdRuntimeVars(
+              config.logging.archive,
+              lock.logArchiveCold,
+              lock.logArchive.accountId
+            )
+          ))
+            if (actual[name] !== value)
+              pushDetail(
+                check,
+                'fail',
+                `${component}: ${name} does not match the owned cold archive`
+              );
+        } catch {
+          pushDetail(
+            check,
+            'fail',
+            `${component}: the recorded cold archive does not match the config`
+          );
+        }
       }
       if (
         (component === 'ar-lib-core' || component === 'ar-management') &&

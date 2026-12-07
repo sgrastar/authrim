@@ -1,3 +1,4 @@
+import { foreignKeyGroups } from './foreign-key-groups';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { inventoryBackupSchemas } from '../../../../../../scripts/tenant-backup/schema-inventory';
@@ -8,7 +9,6 @@ import {
   phase3SqliteDeferredColumns,
   phase3SqliteRestoreOverrides,
   phase3SqliteRestoreDependencies,
-  phase3SqliteRestoreTransform,
   phase3SqliteVerificationIgnoredColumns,
   PHASE3_SQLITE_REFERENCE_RULES,
 } from '../phase3-sqlite-references';
@@ -40,37 +40,6 @@ function streamFor(family: 'core' | 'admin') {
   return inventory.inspectedStreams.find((candidate) => candidate.id === contract?.id);
 }
 
-describe('Phase 3 organisation type restore', () => {
-  const transform = phase3SqliteRestoreTransform('core.organizations')!;
-  const organization = (orgType: string | null) =>
-    JSON.stringify(row({ id: 'org-1', tenant_id: 'tenant-a', name: 'acme', org_type: orgType }));
-  const restored = async (rowJson: string) =>
-    (JSON.parse(await transform.transform({} as never, rowJson, 'write')) as PortableSqliteRow)
-      .org_type;
-
-  it('restores the Admin API types of an older bundle as migration 024 renamed them', async () => {
-    expect(await restored(organization('team'))).toEqual(['text', 'department']);
-    expect(await restored(organization('partner'))).toEqual(['text', 'distributor']);
-    expect(await restored(organization('personal'))).toEqual(['text', 'enterprise']);
-  });
-
-  it('verifies against the same renamed row it wrote', async () => {
-    const source = organization('team');
-    expect(await transform.transform({} as never, source, 'verify')).toBe(
-      await transform.transform({} as never, source, 'write')
-    );
-  });
-
-  it('keeps core types, other values and other datasets as they are', async () => {
-    for (const orgType of ['department', 'distributor', 'enterprise', 'constructor', null]) {
-      const source = organization(orgType);
-      expect(await transform.transform({} as never, source, 'write')).toBe(source);
-    }
-    expect(phase3SqliteRestoreTransform('core.roles')).toBeUndefined();
-    expect(() => phase3SqliteRestoreTransform('core.unknown')).toThrow();
-  });
-});
-
 describe('Phase 3 installed SQL reference graph', () => {
   it('covers every declared foreign key between registered Phase 3 datasets', () => {
     for (const family of ['core', 'admin'] as const) {
@@ -79,12 +48,23 @@ describe('Phase 3 installed SQL reference graph', () => {
       for (const table of stream.tables) {
         const from = registrations.get(`${family}:${table.name}`);
         if (!from) continue;
-        const grouped = Map.groupBy(table.foreignKeys, (foreignKey) => foreignKey.id);
-        for (const foreignKeys of grouped.values()) {
+        for (const foreignKeys of foreignKeyGroups(table.foreignKeys)) {
           const target = registrations.get(`${family}:${foreignKeys[0].parentTable}`);
           if (!target) continue;
+          const parent = stream.tables.find(
+            (candidate) => candidate.name === foreignKeys[0].parentTable
+          );
+          // Tenant ownership is validated separately. A redundant tenant column on an id-keyed
+          // parent does not become part of that dataset's record identity.
+          const tenantIsIdentity = parent?.columns.some(
+            (column) => column.name === 'tenant_id' && column.primaryKeyPosition > 0
+          );
           const localColumns = [...foreignKeys]
             .sort((left, right) => left.position - right.position)
+            .filter(
+              (key) =>
+                key.parentColumn !== 'tenant_id' || tenantIsIdentity || foreignKeys.length === 1
+            )
             .map((foreignKey) => foreignKey.column);
           expect(
             PHASE3_SQLITE_REFERENCE_RULES.some(
@@ -145,14 +125,14 @@ describe('Phase 3 installed SQL reference graph', () => {
   it('skips a nullable empty reference and rejects a missing required identity part', () => {
     const identity = {
       module: 'authorization',
-      collection: 'core.organizations',
-      id: 'org',
+      collection: 'core.groups',
+      id: 'group',
       tenantId: 'tenant-a',
     };
     expect(
       inspectPhase3SqliteReferences(
         identity.collection,
-        row({ tenant_id: 'tenant-a', parent_org_id: null }),
+        row({ tenant_id: 'tenant-a', parent_group_id: null }),
         identity
       ).map(({ to }) => to.collection)
     ).toEqual(['core.tenants']);
@@ -163,6 +143,35 @@ describe('Phase 3 installed SQL reference graph', () => {
         { ...identity, collection: 'core.web_origin_registry' }
       )
     ).toThrow('backup_phase3_reference_null');
+  });
+
+  it('validates graph inputs and refuses legacy step columns', () => {
+    const identity = {
+      module: 'identity-mapping',
+      collection: 'admin.mapping_transform_step_inputs',
+      id: 'input',
+      tenantId: 'tenant-a',
+    };
+    const dependencies = inspectPhase3SqliteReferences(
+      identity.collection,
+      row({
+        tenant_id: 'tenant-a',
+        step_id: 'step',
+        edge_id: 'edge',
+        input_step_id: null,
+        name: null,
+      }),
+      identity
+    );
+    expect(dependencies.map(({ to }) => to.collection)).toContain('admin.mapping_rule_edges');
+    expect(dependencies.map(({ to }) => to.collection)).toContain('admin.mapping_transform_steps');
+    expect(() =>
+      inspectPhase3SqliteReferences(
+        'admin.mapping_transform_steps',
+        row({ tenant_id: 'tenant-a', rule_id: 'rule', edge_id: null }),
+        { ...identity, collection: 'admin.mapping_transform_steps' }
+      )
+    ).toThrow('backup_mapping_graph_legacy_shape');
   });
 
   it('accepts only the bundle-only form of an OAuth client environment secret', () => {
@@ -341,6 +350,44 @@ describe('Phase 3 installed SQL reference graph', () => {
     ).toThrow('backup_phase3_structured_reference');
   });
 
+  it('requires the groups a tenant’s copy of a shared launcher is narrowed to', () => {
+    const identity = {
+      module: 'applications' as const,
+      collection: 'core.shared_launcher_states',
+      id: 'state',
+      tenantId: 'tenant-a',
+    };
+    const state = (copy: unknown) =>
+      row({
+        tenant_id: 'tenant-a',
+        launcher_id: 'plc_00000000-0000-4000-8000-000000000001',
+        hidden: 0,
+        sort_order: null,
+        copy_json: copy === null ? null : JSON.stringify(copy),
+        copy_from_version: copy === null ? null : 1,
+        created_at: 1,
+        updated_at: 1,
+      });
+    const references = inspectPhase3SqliteReferences(
+      identity.collection,
+      state({ application_type: 'standalone', visibility: { group_ids: ['group-a'] } }),
+      identity
+    );
+    expect(references.map(({ to }) => [to.collection, to.id])).toEqual([
+      ['core.groups', '[["text","group-a"]]'],
+      ['core.tenants', '[["text","tenant-a"]]'],
+    ]);
+    const plain = inspectPhase3SqliteReferences(identity.collection, state(null), identity);
+    expect(plain.map(({ to }) => to.collection)).toEqual(['core.tenants']);
+    expect(() =>
+      inspectPhase3SqliteReferences(
+        identity.collection,
+        state({ application_type: 'oidc_client', application_id: 'client-a' }),
+        identity
+      )
+    ).toThrow('backup_phase3_structured_reference');
+  });
+
   it('blocks import when a structured reference is absent from the decoded bundles', () => {
     const source = {
       tenantId: 'tenant-a',
@@ -422,7 +469,7 @@ describe('Phase 3 installed SQL reference graph', () => {
     ).toThrow('backup_phase3_structured_json');
   });
 
-  it('validates logical-key and persistent-identifier JSON without inventing record IDs', () => {
+  it('validates logical-key JSON without inventing record IDs', () => {
     const groupIdentity = {
       module: 'mapping' as const,
       collection: 'admin.attribute_group_registry',
@@ -443,23 +490,6 @@ describe('Phase 3 installed SQL reference graph', () => {
         groupIdentity
       )
     ).toThrow('backup_phase3_structured_json');
-
-    const profileIdentity = {
-      ...groupIdentity,
-      collection: 'admin.persistent_identifier_profiles',
-    };
-    expect(() =>
-      inspectPhase3SqliteReferences(
-        profileIdentity.collection,
-        row({
-          tenant_id: 'tenant-a',
-          source_ref_json: '[]',
-          usage_json: '[]',
-          format_json: '{}',
-        }),
-        profileIdentity
-      )
-    ).toThrow('backup_phase3_structured_json');
   });
 
   it('contains no duplicate installed rules', () => {
@@ -476,9 +506,8 @@ describe('Phase 3 installed SQL reference graph', () => {
   });
 
   it('orders storage parents before children without creating profile activation cycles', () => {
-    expect(phase3SqliteRestoreDependencies('core.client_consent_overrides')).toEqual([
+    expect(phase3SqliteRestoreDependencies('core.consent_statement_versions')).toEqual([
       'core.consent_statements',
-      'core.oauth_clients',
       'core.tenants',
     ]);
     expect(phase3SqliteRestoreDependencies('admin.destination_profile_versions')).toContain(
@@ -488,8 +517,9 @@ describe('Phase 3 installed SQL reference graph', () => {
       'admin.destination_profile_versions'
     );
     expect(phase3SqliteRestoreDependencies('core.roles')).toEqual(['core.tenants']);
-    expect(phase3SqliteDeferredColumns('core.roles')).toEqual(['parent_role_id']);
-    expect(phase3SqliteDeferredColumns('core.organizations')).toEqual(['parent_org_id']);
+    // Roles do not inherit: nothing of a role waits for another role.
+    expect(phase3SqliteDeferredColumns('core.roles')).toEqual([]);
+    expect(phase3SqliteDeferredColumns('core.groups')).toEqual(['parent_group_id']);
     expect(phase3SqliteDeferredColumns('admin.destination_profiles')).toEqual(['base_profile_id']);
     expect(phase3SqliteDeferredColumns('admin.source_profiles')).toEqual([]);
     expect(phase3SqliteRestoreOverrides('admin.tenant_settings_documents')).toEqual({
@@ -570,9 +600,7 @@ describe('Phase 3 installed SQL reference graph', () => {
         ).toBe(true);
       }
       if (rule.restoreOrdering === 'validation-only') {
-        const matchingForeignKey = [
-          ...Map.groupBy(sourceTable?.foreignKeys ?? [], (foreignKey) => foreignKey.id).values(),
-        ].some(
+        const matchingForeignKey = foreignKeyGroups(sourceTable?.foreignKeys ?? []).some(
           (foreignKeys) =>
             foreignKeys[0]?.parentTable === targetTable?.name &&
             JSON.stringify(

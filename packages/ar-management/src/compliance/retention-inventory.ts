@@ -12,7 +12,7 @@ import {
   resolveAccountTombstonePolicy,
   resolveEffectiveSettings,
   resolvePlatformSettingsWithSources,
-  resolveTenantRuntimeProfilesFromEnv,
+  resolveTenantAuditProfileFromEnv,
   type AuditProfile,
   resolveTenantAuditRetentionFromEnv,
   readTenantSessionSettingsStrict,
@@ -256,8 +256,7 @@ export async function buildRetentionInventory(
   const withCounts = input.withCounts !== false;
   // One strict read of the profile for the retention and the counts, so they agree.
   const auditProfile =
-    input.auditProfile ??
-    (await resolveTenantRuntimeProfilesFromEnv(env, tenantId, { strict: true })).auditProfile;
+    input.auditProfile ?? (await resolveTenantAuditProfileFromEnv(env, tenantId, { strict: true }));
 
   const [audit, checkAudit, diagnostic, oauth, sessionSettings, lookup, tenantProfile, tombstones] =
     await Promise.all([
@@ -290,7 +289,7 @@ export async function buildRetentionInventory(
   ) {
     throw new Error('retention_inventory_invalid_diagnostic_retention_days');
   }
-  const diagnosticDays = diagnosticRetentionDays(rawDiagnosticDays as number | null | undefined);
+  const diagnosticDays = diagnosticRetentionDays(rawDiagnosticDays);
 
   const tenantRuns = await readTenantRetentionRuns(env, tenantId);
   const [auditTask, checkAuditTask, tombstoneTask, diagnosticTask, reportTask] = await Promise.all([

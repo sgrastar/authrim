@@ -21,6 +21,9 @@ import {
 import settingsV2 from '../routes/settings-v2';
 import { createSettingsCanonicalD1 } from './helpers/settings-canonical-d1';
 
+// Admin operations are recorded through the forwarding shim (see the helper).
+vi.mock('../admin-operation-audit', () => import('./helpers/legacy-direct-audit-shim'));
+
 function kv(data: Record<string, unknown> = {}, failing: string[] = []) {
   const store = new Map<string, string>(
     Object.entries(data).map(([key, value]) => [
@@ -141,13 +144,37 @@ describe('runLegacySettingsImport', () => {
     expect(settings).toEqual(before);
     // Not even a canonical document is created from what was read.
     const count = async (table: string) =>
-      (
-        await (env.DB_ADMIN as D1Database)
-          .prepare(`SELECT count(*) AS n FROM ${table}`)
-          .first<{ n: number }>()
-      )?.n;
+      (await env.DB_ADMIN.prepare(`SELECT count(*) AS n FROM ${table}`).first<{ n: number }>())?.n;
     await expect(count('tenant_settings_documents')).resolves.toBe(0);
     await expect(count('platform_settings_documents')).resolves.toBe(0);
+  });
+
+  it('refuses to import a value for a setting the platform has locked, in a preview and a run', async () => {
+    const locked = 'oauth.https_request_uri_enabled';
+    const open = 'oauth.https_request_uri_timeout_ms';
+    const source = {
+      'settings:platform:oauth': { [locked]: false, __locked__: [locked] },
+      'settings:tenant:acme:certification-profile': {
+        oidc: { httpsRequestUri: { enabled: true, timeoutMs: 8000 } },
+      },
+    };
+    const { env, settings } = environment(source);
+
+    const report = await preview(env);
+    const oauth = documentOf(report, 'acme', 'oauth');
+    expect(oauth?.rejected[locked]).toMatch(/^locked_by_platform/);
+    // An unlocked setting of the same document is still imported.
+    expect(oauth?.applied).toContain(open);
+    expect(oauth?.applied).not.toContain(locked);
+
+    const run = documentOf(await runStep(env), 'acme', 'oauth');
+    expect(run?.rejected[locked]).toMatch(/^locked_by_platform/);
+    const stored = JSON.parse(settings.get('settings:tenant:acme:oauth') ?? '{}') as Record<
+      string,
+      unknown
+    >;
+    expect(stored[locked]).toBeUndefined();
+    expect(stored[open]).toBe(8000);
   });
 
   it('refuses an older value no setting carries as runtime read it, instead of changing it', async () => {
@@ -230,11 +257,9 @@ describe('runLegacySettingsImport', () => {
     expect((await runStep(env)).status).toBe('completed');
 
     // As if completed before the per-profile rate limits were imported.
-    await (env.DB_ADMIN as unknown as D1Database)
-      .prepare(
-        "UPDATE settings_legacy_import_state SET state_json=json_remove(state_json,'$.contract')"
-      )
-      .run();
+    await env.DB_ADMIN.prepare(
+      "UPDATE settings_legacy_import_state SET state_json=json_remove(state_json,'$.contract')"
+    ).run();
     const configKV = env.AUTHRIM_CONFIG as unknown as { put: (k: string, v: string) => unknown };
     await configKV.put('rate_limit_public_read_max_requests', '900');
     // Saved in the Settings API since: kept.
@@ -375,9 +400,9 @@ describe('runLegacySettingsImport', () => {
     const list = vi.mocked(env.SETTINGS!.list);
     const original = list.getMockImplementation()!;
     list.mockImplementationOnce(async (options) => {
-      await (env.DB_ADMIN as D1Database)
-        .prepare('UPDATE settings_legacy_import_state SET revision=revision+1 WHERE id=1')
-        .run();
+      await env.DB_ADMIN.prepare(
+        'UPDATE settings_legacy_import_state SET revision=revision+1 WHERE id=1'
+      ).run();
       return original(options);
     });
 

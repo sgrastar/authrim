@@ -26,6 +26,10 @@ const mocks = vi.hoisted(() => {
       (issuerUrl: string, nonce: string) =>
         `<html><script nonce="${nonce}">window.issuer=${JSON.stringify(issuerUrl)}</script></html>`
     ),
+    createAuthContextFromHono: vi.fn(() => ({ coreAdapter: {} })),
+    loadTenantLoginFlowCompletion: vi.fn(),
+    resolveRegistrationCompletionRedirectUrl: vi.fn(),
+    resolvePostLoginRedirectUrl: vi.fn(),
     warn: vi.fn(),
     error: vi.fn(),
   };
@@ -45,6 +49,10 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
     isShardedSessionId: mocks.isShardedSessionId,
     getTenantIdFromContext: mocks.getTenantIdFromContext,
     hasPIIDatabase: mocks.hasPIIDatabase,
+    createAuthContextFromHono: mocks.createAuthContextFromHono,
+    loadTenantLoginFlowCompletion: mocks.loadTenantLoginFlowCompletion,
+    resolveRegistrationCompletionRedirectUrl: mocks.resolveRegistrationCompletionRedirectUrl,
+    resolvePostLoginRedirectUrl: mocks.resolvePostLoginRedirectUrl,
     createPIIContextFromHono: mocks.createPIIContextFromHono,
     generateCheckSessionIframeHtml: mocks.generateCheckSessionIframeHtml,
     getLogger: vi.fn(() => ({
@@ -155,6 +163,107 @@ describe('session status OIDC assurance metadata', () => {
     expect(body).not.toHaveProperty('name');
     expect(mocks.createPIIContextFromHono).not.toHaveBeenCalled();
     expect(mocks.warn).not.toHaveBeenCalled();
+  });
+
+  describe('post sign-in destination (include=post_login)', () => {
+    const activeSession = {
+      id: '0_session_123',
+      userId: 'user_123',
+      createdAt: 1700000000000,
+      expiresAt: Date.now() + 60_000,
+      data: { authTime: 1700000123 },
+    };
+    const statusUrl = 'https://issuer.example.com/session/status?include=basic,post_login';
+
+    async function statusOf(url: string) {
+      const { sessionStatusHandler } = await import('../session-management');
+      return sessionStatusHandler(createContext({ url }) as never);
+    }
+
+    beforeEach(() => {
+      mocks.sessionStore.getSessionRpc.mockResolvedValue(activeSession);
+      mocks.loadTenantLoginFlowCompletion.mockReset();
+      mocks.resolveRegistrationCompletionRedirectUrl.mockReset();
+      mocks.resolvePostLoginRedirectUrl.mockReset();
+    });
+
+    it("returns the sign-in Flow's own destination", async () => {
+      mocks.loadTenantLoginFlowCompletion.mockResolvedValue({ behavior: 'account' });
+      mocks.resolveRegistrationCompletionRedirectUrl.mockResolvedValue({
+        redirectUrl: '/account',
+        behavior: 'account',
+      });
+      const response = await statusOf(statusUrl);
+      const body: Record<string, unknown> = await response.json();
+
+      expect(body.post_login_redirect).toBe('/account');
+      expect(mocks.resolvePostLoginRedirectUrl).not.toHaveBeenCalled();
+    });
+
+    it("falls back to the tenant's destination when the Flow sets none", async () => {
+      mocks.loadTenantLoginFlowCompletion.mockResolvedValue(null);
+      mocks.resolvePostLoginRedirectUrl.mockResolvedValue({ redirectUrl: '/', behavior: 'home' });
+      const response = await statusOf(statusUrl);
+      const body: Record<string, unknown> = await response.json();
+
+      expect(body.post_login_redirect).toBe('/');
+    });
+
+    it('is not resolved unless asked for', async () => {
+      const response = await statusOf('https://issuer.example.com/session/status?include=basic');
+      const body: Record<string, unknown> = await response.json();
+
+      expect(body).not.toHaveProperty('post_login_redirect');
+      expect(mocks.loadTenantLoginFlowCompletion).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['an expired session', { ...activeSession, expiresAt: Date.now() - 1 }],
+      ['a session that is gone', null],
+    ])('answers no destination for %s', async (_label, stored) => {
+      mocks.sessionStore.getSessionRpc.mockResolvedValue(stored);
+      mocks.loadTenantLoginFlowCompletion.mockResolvedValue({ behavior: 'account' });
+      const response = await statusOf(statusUrl);
+      const body: Record<string, unknown> = await response.json();
+
+      expect(body).toMatchObject({ active: false });
+      expect(body).not.toHaveProperty('post_login_redirect');
+      expect(mocks.loadTenantLoginFlowCompletion).not.toHaveBeenCalled();
+    });
+
+    it('answers no destination for a session id of the wrong form, or none', async () => {
+      for (const cookie of ['not-a-sharded-id', undefined]) {
+        mocks.getCookie.mockReturnValue(cookie);
+        const response = await statusOf(statusUrl);
+        const body: Record<string, unknown> = await response.json();
+        expect(body).toMatchObject({ active: false });
+        expect(body).not.toHaveProperty('post_login_redirect');
+      }
+      expect(mocks.loadTenantLoginFlowCompletion).not.toHaveBeenCalled();
+    });
+
+    it('adds no header of its own: the CORS of the route stays the app middleware', async () => {
+      // The handler never sets or reads CORS or cookies, with the destination or without it, so
+      // asking for the destination changes nothing for a cross-origin caller (the app-level
+      // middleware in index.ts answers for both).
+      mocks.loadTenantLoginFlowCompletion.mockResolvedValue(null);
+      mocks.resolvePostLoginRedirectUrl.mockResolvedValue({ redirectUrl: '/', behavior: 'home' });
+      const headersOf = async (url: string) => [...(await statusOf(url)).headers.entries()].sort();
+
+      expect(await headersOf(statusUrl)).toEqual(
+        await headersOf('https://issuer.example.com/session/status?include=basic')
+      );
+      expect(mocks.setCookie).not.toHaveBeenCalled();
+    });
+
+    it('still reports the session when the destination cannot be resolved', async () => {
+      mocks.loadTenantLoginFlowCompletion.mockRejectedValue(new Error('db down'));
+      const response = await statusOf(statusUrl);
+      const body: Record<string, unknown> = await response.json();
+
+      expect(body).toMatchObject({ active: true, user_id: 'user_123' });
+      expect(body).not.toHaveProperty('post_login_redirect');
+    });
   });
 
   it('returns inactive no_session without touching the session store when the cookie is absent', async () => {
@@ -285,8 +394,8 @@ describe('ITP session token lifecycle', () => {
     expect(response.status).toBe(200);
     expect(body).toMatchObject({
       expires_in: 300,
-      session_id: '0_session_123',
     });
+    expect(body).not.toHaveProperty('session_id');
     expect(typeof body.token).toBe('string');
     expect(mocks.challengeStore.storeChallengeRpc).toHaveBeenCalledWith({
       id: `session_token:${body.token}`,
@@ -488,7 +597,39 @@ describe('ITP session token lifecycle', () => {
     expect(mocks.sessionStore.createSessionRpc).not.toHaveBeenCalled();
   });
 
+  it('never returns the OP session when RP session creation fails', async () => {
+    const context = createContext();
+    context.req.json = vi.fn(async () => ({
+      token: 'session-token-123',
+      rp_origin: 'https://rp.example.com',
+    }));
+    mocks.challengeStore.consumeChallengeRpc.mockResolvedValue({
+      challenge: 'session-token-123',
+      userId: 'user_123',
+      metadata: { sessionId: '0_session_123', rpOrigin: 'https://rp.example.com' },
+    });
+    mocks.sessionStore.getSessionRpc.mockResolvedValue({
+      id: '0_session_123',
+      userId: 'user_123',
+      expiresAt: 1700003600000,
+      data: {},
+    });
+    mocks.sessionStore.createSessionRpc.mockRejectedValue(new Error('storage unavailable'));
+    const { verifySessionTokenHandler } = await import('../session-management');
+
+    const response = await verifySessionTokenHandler(context as never);
+    expect(response.status).toBe(500);
+    expect(await response.json()).not.toHaveProperty('session_id');
+  });
+
   it('refreshes a cookie session with the requested active TTL extension', async () => {
+    mocks.sessionStore.getSessionRpc.mockResolvedValue({
+      id: '0_session_123',
+      userId: 'user_123',
+      createdAt: 1700000000000,
+      expiresAt: 1700003600000,
+      data: {},
+    });
     const context = createContext();
     context.req.json = vi.fn(async () => ({ extend_seconds: 120 }));
     mocks.sessionStore.extendSessionRpc.mockResolvedValue({
@@ -522,6 +663,13 @@ describe('ITP session token lifecycle', () => {
   it('gives the session cookies the extended lifetime when the cookie names the session', async () => {
     vi.useFakeTimers({ now: 1700000000000 });
     try {
+      mocks.sessionStore.getSessionRpc.mockResolvedValue({
+        id: '0_session_123',
+        userId: 'user_123',
+        createdAt: 1700000000000,
+        expiresAt: 1700003600000,
+        data: {},
+      });
       mocks.getCookie.mockReturnValue('0_session_123');
       mocks.setCookie.mockClear();
       // Plain http (local development) as well: Secure, as at sign-in.
@@ -555,6 +703,13 @@ describe('ITP session token lifecycle', () => {
   });
 
   it('extends within the tenant’s session.max_ttl, and not at all when refresh is off', async () => {
+    mocks.sessionStore.getSessionRpc.mockResolvedValue({
+      id: '0_session_123',
+      userId: 'user_123',
+      createdAt: 1700000000000,
+      expiresAt: 1700003600000,
+      data: {},
+    });
     const { refreshSessionHandler } = await import('../session-management');
     const withSettings = (settings: Record<string, unknown>) => {
       const context = createContext();
@@ -598,6 +753,92 @@ describe('ITP session token lifecycle', () => {
       withSettings({ 'session.refresh_default': '__DISABLED__' }) as never
     );
     expect(disabled.status).toBe(403);
+    expect(mocks.sessionStore.extendSessionRpc).not.toHaveBeenCalled();
+  });
+
+  it('extends a session as the profile it was made with says, not the tenant', async () => {
+    const { refreshSessionHandler } = await import('../session-management');
+    const context = createContext();
+    context.req.json = vi.fn(async () => ({ extend_seconds: 120 }));
+    // The tenant would allow 30 days and extension; the session's profile does not.
+    (context as { env: unknown }).env = {
+      SETTINGS: { get: vi.fn(async () => JSON.stringify({ 'session.refresh_default': true })) },
+    };
+    const kept = (extension: Record<string, unknown>) =>
+      mocks.sessionStore.getSessionRpc.mockResolvedValue({
+        id: '0_session_123',
+        userId: 'user_123',
+        createdAt: 1700000000000,
+        expiresAt: 1700003600000,
+        data: { session_profile_id: 'short', session_extension: extension },
+      });
+    mocks.sessionStore.extendSessionRpc.mockResolvedValue({
+      id: '0_session_123',
+      userId: 'user_123',
+      createdAt: 1700000000000,
+      expiresAt: 1700003720000,
+      data: {},
+    });
+
+    kept({ enabled: true, max_lifetime_ms: 86400 * 1000 });
+    expect((await refreshSessionHandler(context as never)).status).toBe(200);
+    expect(mocks.sessionStore.extendSessionRpc).toHaveBeenLastCalledWith(
+      '0_session_123',
+      120,
+      86400 * 1000
+    );
+
+    mocks.sessionStore.extendSessionRpc.mockClear();
+    kept({ enabled: false, max_lifetime_ms: 86400 * 1000 });
+    expect((await refreshSessionHandler(context as never)).status).toBe(403);
+    expect(mocks.sessionStore.extendSessionRpc).not.toHaveBeenCalled();
+  });
+
+  it('extends a Default session as the tenant says now, so its switch still stops it', async () => {
+    const { refreshSessionHandler } = await import('../session-management');
+    const context = createContext();
+    context.req.json = vi.fn(async () => ({ extend_seconds: 120 }));
+    (context as { env: unknown }).env = {
+      SETTINGS: { get: vi.fn(async () => JSON.stringify({ 'session.refresh_default': false })) },
+    };
+    // Made under Default while extension was on: the tenant has turned it off since.
+    mocks.sessionStore.getSessionRpc.mockResolvedValue({
+      id: '0_session_123',
+      userId: 'user_123',
+      createdAt: 1700000000000,
+      expiresAt: 1700003600000,
+      data: { session_extension: { enabled: true, max_lifetime_ms: 86400 * 1000 } },
+    });
+    mocks.sessionStore.extendSessionRpc.mockClear();
+    expect((await refreshSessionHandler(context as never)).status).toBe(403);
+    expect(mocks.sessionStore.extendSessionRpc).not.toHaveBeenCalled();
+  });
+
+  it('does not extend a Default session when the tenant settings cannot be read', async () => {
+    const { refreshSessionHandler } = await import('../session-management');
+    const context = createContext();
+    context.req.json = vi.fn(async () => ({ extend_seconds: 120 }));
+    (context as { env: unknown }).env = {
+      SETTINGS: { get: vi.fn(async () => '{not json') },
+    };
+    mocks.sessionStore.getSessionRpc.mockResolvedValue({
+      id: '0_session_123',
+      userId: 'user_123',
+      createdAt: 1700000000000,
+      expiresAt: 1700003600000,
+      data: {},
+    });
+    mocks.sessionStore.extendSessionRpc.mockClear();
+    expect((await refreshSessionHandler(context as never)).status).toBe(503);
+    expect(mocks.sessionStore.extendSessionRpc).not.toHaveBeenCalled();
+  });
+
+  it('answers a refresh of a session that is gone as not found', async () => {
+    const { refreshSessionHandler } = await import('../session-management');
+    const context = createContext();
+    context.req.json = vi.fn(async () => ({ extend_seconds: 120 }));
+    mocks.sessionStore.getSessionRpc.mockResolvedValue(null);
+    expect((await refreshSessionHandler(context as never)).status).toBe(404);
     expect(mocks.sessionStore.extendSessionRpc).not.toHaveBeenCalled();
   });
 

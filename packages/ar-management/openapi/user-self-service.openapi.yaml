@@ -1,7 +1,7 @@
 openapi: 3.2.0
 info:
   title: Authrim User Self-Service API
-  version: 0.5.0
+  version: 0.5.1
   summary: Authenticated user consent and data export endpoints.
   description: >
     OpenAPI contract for user-facing self-service endpoints owned by the management Worker.
@@ -637,6 +637,8 @@ paths:
           $ref: '#/components/responses/Error'
         '500':
           $ref: '#/components/responses/Error'
+        '410':
+          $ref: '#/components/responses/LogCursorExpired'
         '503':
           $ref: '#/components/responses/LogQueryIncomplete'
       parameters:
@@ -661,14 +663,130 @@ paths:
       operationId: getApiAccountConsents
       summary: List current user's consent confirmations for the Account Page.
       description:
-        Returns OAuth consent records granted by the authenticated Account Page user using the
-        `authrim_session` cookie.
+        Returns the consent records of the authenticated Account Page user (statements, OAuth
+        clients and SAML service providers) using the `authrim_session` cookie.
       responses:
         '200':
           $ref: '#/components/responses/AccountConsents'
         '401':
           $ref: '#/components/responses/Error'
         '500':
+          $ref: '#/components/responses/Error'
+      security: *accountSession
+  /api/account/consents/saml-sp:
+    delete:
+      tags:
+        - Account Page
+      operationId: deleteApiAccountConsentsSamlSp
+      summary: Withdraw the current user's information release decision on a SAML SP.
+      description:
+        Deletes the decision and moves the withdrawal generation on, so a sign-in in flight issues
+        nothing under it and the next sign-in to the SP asks again. Uses the `authrim_session`
+        cookie.
+      parameters:
+        - name: sp_entity_id
+          in: query
+          required: true
+          schema:
+            type: string
+            maxLength: 2048
+      responses:
+        '200':
+          description: Withdrawn.
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - withdrawn
+                properties:
+                  withdrawn:
+                    type: boolean
+                    enum:
+                      - true
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+      security: *accountSession
+  /api/account/consents/oauth-client:
+    delete:
+      tags:
+        - Account Page
+      operationId: deleteApiAccountConsentsOauthClient
+      summary: Withdraw the current user's consent to an OIDC service.
+      description:
+        Ends the tokens issued under the consent (refresh token families included) and deletes
+        it, so the next authorization asks again. A failure leaves the consent in place so that a
+        retry can complete the withdrawal. Uses the `authrim_session` cookie.
+      parameters:
+        - name: client_id
+          in: query
+          required: true
+          schema:
+            type: string
+            maxLength: 256
+      responses:
+        '200':
+          description: Withdrawn.
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - withdrawn
+                properties:
+                  withdrawn:
+                    type: boolean
+                    enum:
+                      - true
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+      security: *accountSession
+  /api/account/consents/statements/{statementId}:
+    delete:
+      tags:
+        - Account Page
+      operationId: deleteApiAccountConsentsStatement
+      summary: Withdraw the current user's agreement to a consent statement.
+      description:
+        Withdraws a granted agreement to a statement that allows withdrawal (`withdrawable` in the
+        consent list). A required statement is asked again at the next sign-in or single sign-on.
+        Uses the `authrim_session` cookie.
+      parameters:
+        - name: statementId
+          in: path
+          required: true
+          schema:
+            type: string
+            maxLength: 128
+      responses:
+        '200':
+          description: Withdrawn.
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - withdrawn
+                properties:
+                  withdrawn:
+                    type: boolean
+                    enum:
+                      - true
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
           $ref: '#/components/responses/Error'
       security: *accountSession
   /api/account/return:
@@ -1504,6 +1622,25 @@ components:
               - consents
             format: json
   responses:
+    LogCursorExpired:
+      description:
+        The cursor's pinned archive snapshot is no longer readable. The server never silently
+        continues on a different snapshot, because rows could be skipped or repeated. Request
+        the list again without a cursor.
+      content:
+        application/json:
+          schema:
+            type: object
+            additionalProperties: false
+            required:
+              - error
+              - error_description
+            properties:
+              error:
+                type: string
+                const: cursor_expired
+              error_description:
+                type: string
     LogQueryIncomplete:
       description:
         The retained log query is incomplete. No partial entries or statistics are returned as
@@ -1613,7 +1750,15 @@ components:
                   - openid
                   - profile
                 grantedAt: 1770000000000
-            total: 1
+                informationRelease:
+                  basis: user
+                  approved:
+                    - email
+                    - name
+                  declined:
+                    - phone_number
+                  decidedAt: 1770000000000
+            total: 2
     AccountReturnCreate:
       description: Account Page return transaction creation response.
       content:
@@ -1902,6 +2047,10 @@ components:
         - icon_value
         - icon_color
         - background_color
+        - tile_background_color
+        - background_image_url
+        - hide_icon
+        - hide_name
         - grid_width
         - sort_order
         - enabled
@@ -1925,6 +2074,20 @@ components:
         icon_value: { type: string }
         icon_color: { type: string }
         background_color: { type: string }
+        tile_background_color:
+          type: [string, 'null']
+          description: The whole tile's background; null keeps the theme's card colour.
+        background_image_url:
+          type: [string, 'null']
+          description: >-
+            An image to draw across the tile's width (its height follows the image): an HTTPS URL
+            or a path of this origin. Null: none.
+        hide_icon:
+          type: boolean
+          description: Do not draw the icon.
+        hide_name:
+          type: boolean
+          description: Do not draw the name and description (keep the name as the accessible name).
         grid_width: { type: integer, minimum: 1, maximum: 8 }
         sort_order: { type: integer, minimum: 0 }
         enabled: { type: boolean }
@@ -2384,6 +2547,11 @@ components:
           type: string
         updatedAt:
           type: integer
+        withdrawable:
+          type: boolean
+          description: >-
+            The agreement can be withdrawn on the account page (granted, and the statement allows
+            withdrawal): DELETE /api/account/consents/statements/{statementId}.
     AccountOAuthClientConsent:
       allOf:
         - $ref: '#/components/schemas/UserConsent'
@@ -2395,6 +2563,63 @@ components:
               type: string
               enum:
                 - oauth_client
+    AccountSamlSpConsent:
+      type: object
+      description:
+        A SAML service provider the person decided the information release for. Item names are
+        release item keys (a JSON array string, `["attribute", name, nameFormat]` or
+        `["nameid", format]`), never values.
+      required:
+        - kind
+        - id
+        - spEntityId
+        - decidedAt
+      properties:
+        kind:
+          type: string
+          enum:
+            - saml_sp
+        id:
+          type: string
+        spEntityId:
+          type: string
+        spName:
+          type: string
+        decidedAt:
+          type: integer
+        informationRelease:
+          type: object
+          required:
+            - basis
+            - approved
+            - declined
+            - decidedAt
+          properties:
+            basis:
+              type: string
+              enum:
+                - user
+                - trust
+                - not_asked
+            approved:
+              type: array
+              items:
+                type: string
+            declined:
+              type: array
+              items:
+                type: string
+            decidedAt:
+              type: integer
+            refused:
+              type: boolean
+            labels:
+              type: object
+              description:
+                What each item was called on the consent screen, by item key. Returned for a
+                decision the person made (basis `user`) that recorded them; absent otherwise.
+              additionalProperties:
+                type: string
     AccountConsentsResponse:
       type: object
       required:
@@ -2407,6 +2632,7 @@ components:
             oneOf:
               - $ref: '#/components/schemas/AccountStatementConsent'
               - $ref: '#/components/schemas/AccountOAuthClientConsent'
+              - $ref: '#/components/schemas/AccountSamlSpConsent'
         total:
           type: integer
     AccountDevice:
@@ -3549,6 +3775,47 @@ components:
               type: string
             consentVersion:
               type: integer
+        informationRelease:
+          $ref: '#/components/schemas/AccountInformationRelease'
+    AccountInformationRelease:
+      type: object
+      description: >-
+        The information release decision recorded with the consent. Absent when none was
+        recorded (the person is asked at the next authorization).
+      required:
+        - basis
+        - approved
+        - declined
+        - decidedAt
+      properties:
+        basis:
+          type: string
+          enum:
+            - user
+            - trust
+            - not_asked
+          description: >-
+            user: the person chose the items; trust: the service is trusted and receives
+            everything it asks for; not_asked: the service does not ask and receives its
+            required items only.
+        approved:
+          type: array
+          description: Claims the person approved (basis user).
+          items:
+            type: string
+        declined:
+          type: array
+          description: Optional claims the person declined (basis user).
+          items:
+            type: string
+        decidedAt:
+          type: integer
+          description: When it was decided (milliseconds since the epoch).
+        superseded:
+          type: boolean
+          description: >-
+            The service's policy made this decision (basis trust or not_asked) and no longer
+            decides. What was already issued keeps it; the next sign-in asks the person.
     UserConsentsResponse:
       type: object
       required:
@@ -3584,14 +3851,18 @@ components:
       properties:
         sections:
           type: array
+          description: >-
+            The sections to export (all when omitted; unknown values are ignored). screen_responses
+            is what the person answered to login screens that keep response records.
           items:
             type: string
             enum:
               - profile
               - consents
               - sessions
-              - auth_history
-              - custom_claims
+              - audit_log
+              - passkeys
+              - screen_responses
         format:
           type: string
           enum:

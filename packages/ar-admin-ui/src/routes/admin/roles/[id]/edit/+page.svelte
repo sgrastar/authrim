@@ -1,23 +1,23 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { goto } from '$app/navigation';
-	import { page } from '$app/stores';
+	import { page } from '$app/state';
 	import { SvelteSet } from 'svelte/reactivity';
 	import { LL } from '$i18n/i18n-svelte';
-	import { settingsContext } from '$lib/stores/settings-context.svelte';
+	import { settingsContext } from '#lib/stores/settings-context.svelte.js';
 	import {
 		adminRolesAPI,
 		type RoleDetail,
 		type UpdateRoleRequest,
 		PERMISSION_DEFINITIONS,
 		canEditRole
-	} from '$lib/api/admin-roles';
+	} from '#lib/api/admin-roles.js';
 	import {
 		formatPermissionCategory,
 		formatPermissionDescription,
 		formatPermissionLabel
-	} from '$lib/admin/roles-i18n';
-	import { AdminPageHeader, AdminPageShell, AdminSection } from '$lib/components/admin';
+	} from '#lib/admin/roles-i18n.js';
+	import { AdminPageHeader, AdminPageShell, AdminSection } from '#lib/components/admin/index.js';
 
 	// Role data
 	let role: RoleDetail | null = $state(null);
@@ -54,7 +54,7 @@
 	let isValid = $derived(selectedPermissions.size > 0);
 
 	async function loadRole() {
-		const roleId = $page.params.id;
+		const roleId = page.params.id;
 		if (!roleId) {
 			loadError = $LL.admin_roles_role_id_required();
 			loading = false;

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { createFakeSchemaSetting } from '$lib/api/fake/schema-setting-fake';
-import type { Schema } from '$lib/api/schema-setting';
+import { createFakeSchemaSetting } from '#lib/api/fake/schema-setting-fake.js';
+import type { Schema } from '#lib/api/schema-setting.js';
 import { changeOf, formOf, problemsOf } from './edit-model';
 
 async function load(id: string): Promise<Schema> {
@@ -24,6 +24,33 @@ describe('the change Save sends', () => {
 		const form = formOf(reordered);
 		form.label = 'Staff ID';
 		expect(changeOf(reordered, form)).toEqual({ label: 'Staff ID' });
+	});
+
+	it('does not send enum rules the form only tidies, when they were not edited', async () => {
+		const schema = await load('s-department');
+		const untidy = { ...schema, validation: { enum_values: [' Engineering', 'Sales '] } };
+		const form = formOf(untidy);
+		form.description = 'Where the person works';
+		expect(changeOf(untidy, form)).toEqual({ description: 'Where the person works' });
+	});
+
+	it('sends a choice whose spaces the admin removed', async () => {
+		const schema = await load('s-department');
+		const untidy = { ...schema, validation: { enum_values: [' Engineering', 'Sales'] } };
+		const form = formOf(untidy);
+		form.rules.enumOptions[0].value = 'Engineering';
+		expect(changeOf(untidy, form).validation).toEqual({ enum_values: ['Engineering', 'Sales'] });
+	});
+
+	it('sends the choices with their labels once a label is added', async () => {
+		const schema = await load('s-department');
+		const form = formOf(schema);
+		const first = form.rules.enumOptions[0];
+		form.rules.enumLabels[first.key!] = { ja: 'エンジニアリング' };
+		expect(changeOf(schema, form).validation?.enum_options?.[0]).toEqual({
+			value: 'Engineering',
+			labels: { ja: 'エンジニアリング' }
+		});
 	});
 
 	it('has only what differs', async () => {

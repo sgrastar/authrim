@@ -59,6 +59,7 @@ export interface PARRequestData {
   cancel_uri?: string;
   /** RFC 8707 target resource, when the journey requires an exact resource binding. */
   resource?: string;
+  audience?: string;
   /** The pushed request carried a request object the client signed (verified at the PAR endpoint). */
   request_object_signed?: boolean;
   /** The pushed request carried a request object encrypted to this tenant (decrypted at PAR). */

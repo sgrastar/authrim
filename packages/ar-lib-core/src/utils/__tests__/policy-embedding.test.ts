@@ -84,10 +84,10 @@ function grantsDatabases(
       description: null,
       permissions_json: row.permissions_json,
       role_type: 'custom',
-      hierarchy_level: null,
+      // The tier a role's wildcards need (a lower one is ignored when read).
+      grant_tier: 3,
       is_assignable: 1,
       is_system: 0,
-      parent_role_id: null,
     })),
   });
   const account = new PolicyEmbeddingAdapter({
@@ -239,25 +239,51 @@ describe('isPolicyEmbeddingEnabled', () => {
     expect(result).toBe(true);
   });
 
-  it('is off when the settings cannot be read, even if env enables it', async () => {
+  it('throws when the settings cannot be read (unreadable is not off; callers fail closed)', async () => {
     (mockSettings.get as ReturnType<typeof vi.fn>).mockRejectedValue(new Error('KV error'));
 
-    const result = await isPolicyEmbeddingEnabled({
-      SETTINGS: mockSettings as KVNamespace,
-      ENABLE_POLICY_EMBEDDING: 'true',
-    });
-
-    expect(result).toBe(false);
+    await expect(
+      isPolicyEmbeddingEnabled({
+        SETTINGS: mockSettings as KVNamespace,
+        ENABLE_POLICY_EMBEDDING: 'true',
+      })
+    ).rejects.toThrow();
   });
 });
 
 describe('evaluatePermissionEmbeddingForScope', () => {
+  it.each(['*', '*:*'])(
+    'matches %s like the Check API: every concrete scope, no wildcard scope',
+    async (held) => {
+      const dbs = grantsDatabases([
+        { permissions_json: JSON.stringify([held]), scope_type: 'global', scope_target: '' },
+      ]);
+      const embedding = await evaluatePermissionEmbeddingForScope(
+        dbs,
+        'user_123',
+        'openid documents:read documents:doc_1:read *:read *:* Bad-Name:read',
+        { tenantId: 'tenant-a' }
+      );
+      expect(embedding.permissions).toEqual(['documents:read', 'documents:doc_1:read']);
+    }
+  );
+
+  it('no longer matches a *:action grant (not in the permission grammar)', async () => {
+    const dbs = grantsDatabases([
+      { permissions_json: JSON.stringify(['*:read']), scope_type: 'global', scope_target: '' },
+    ]);
+    const embedding = await evaluatePermissionEmbeddingForScope(dbs, 'user_123', 'documents:read', {
+      tenantId: 'tenant-a',
+    });
+    expect(embedding.permissions).toEqual([]);
+  });
+
   it('keeps resource-scoped permissions out of tenant-wide authrim_permissions', async () => {
     const dbs = grantsDatabases([
       {
         permissions_json: JSON.stringify(['documents:read']),
         scope_type: 'resource',
-        scope_target: 'document:doc_123',
+        scope_target: 'resource:document:doc_123',
       },
     ]);
 
@@ -273,7 +299,7 @@ describe('evaluatePermissionEmbeddingForScope', () => {
       {
         permission: 'documents:read',
         scope_type: 'resource',
-        scope_target: 'document:doc_123',
+        scope_target: 'resource:document:doc_123',
       },
     ]);
   });
@@ -288,7 +314,7 @@ describe('evaluatePermissionEmbeddingForScope', () => {
       {
         permissions_json: JSON.stringify(['reports:read']),
         scope_type: 'resource',
-        scope_target: 'report:r1',
+        scope_target: 'resource:report:r1',
       },
     ]);
     const scope = 'documents:read documents:write reports:read';
@@ -322,10 +348,13 @@ describe('evaluatePermissionEmbeddingForScope', () => {
       tenantId: 'tenant-a',
     });
 
-    expect(dbs.account.queries).toHaveLength(1);
+    expect(dbs.account.queries).toHaveLength(2);
+    expect(dbs.account.queries[1]).toContain('FROM group_memberships');
     expect(dbs.account.queries[0]).toContain('FROM role_assignments');
-    expect(dbs.metadata.queries).toHaveLength(1);
-    expect(dbs.metadata.queries[0]).toContain('FROM roles');
+    // The roles, and (no service-group publication on record) the tenant's service groups.
+    expect(dbs.metadata.queries).toHaveLength(2);
+    expect(dbs.metadata.queries.some((sql) => sql.includes('FROM roles'))).toBe(true);
+    expect(dbs.metadata.queries.some((sql) => sql.includes("kind = 'dynamic'"))).toBe(true);
   });
 
   it('continues returning tenant-wide permissions through the legacy helper', async () => {

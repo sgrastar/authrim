@@ -9,6 +9,8 @@ export default defineConfig({
     environment: 'node',
     setupFiles: ['./test/setup.ts'],
     include: [
+      'test/integration/admin-relogin-real-sql.test.ts',
+      'test/integration/oidc-consent-mapping-real-sql.test.ts',
       'test/integration/fapi-2-0.test.ts',
       'test/integration/login-ui-approval-routes-contract.test.ts',
       'test/integration/async-approval-account-session.test.ts',
@@ -45,8 +47,7 @@ export default defineConfig({
     alias: {
       '@authrim/ar-lib-core': path.resolve(__dirname, 'packages/ar-lib-core/src'),
       'cloudflare:workers': path.resolve(__dirname, 'test/mocks/cloudflare-workers.ts'),
-      $lib: path.resolve(__dirname, 'packages/ar-login-ui/src/lib'),
-      '$env/dynamic/public': path.resolve(__dirname, 'test/mocks/svelte-public-env.ts'),
+      '$app/env/public': path.resolve(__dirname, 'test/mocks/svelte-public-env.ts'),
     },
   },
 });

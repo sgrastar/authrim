@@ -20,6 +20,7 @@ import {
   assertLoginUiBuildClientId,
   cleanupLegacyStaticSecrets,
   deployAll as deployAllCore,
+  deployAllPhaseName,
   deployUiWorkerComponent as deployUiWorkerComponentCore,
   deployUiWorkerBindingTargets as deployUiWorkerBindingTargetsCore,
   deployWorker as deployWorkerCore,
@@ -31,6 +32,7 @@ import {
   nodeVersionSatisfiesEngine,
   reconcileWorkerCronTriggers,
   resolveExistingWorkerComponents,
+  resolveWorkerDeploymentScope,
   resolveMissingUiWorkerBindingTargets,
   updateLockWithDeployments,
   type DeployOptions,
@@ -394,6 +396,18 @@ describe('buildUiWorkerBuildEnv', () => {
   });
 });
 
+describe('deployAllPhaseName', () => {
+  it('names a single-Worker call after that Worker, so update lists ar-control apart', () => {
+    expect(deployAllPhaseName({}, ['ar-control'])).toBe('Deploying ar-control');
+    expect(deployAllPhaseName({}, ['ar-auth', 'ar-token'])).toBe('Deploying API Workers');
+    expect(deployAllPhaseName({})).toBe('Deploying API Workers');
+    expect(deployAllPhaseName({ dryRun: true }, ['ar-control'])).toBe(
+      'Planning ar-control deployment (dry run)'
+    );
+    expect(deployAllPhaseName({ dryRun: true })).toBe('Planning Worker deployment (dry run)');
+  });
+});
+
 describe('hasBlockingDeploymentFailures', () => {
   const successfulState = {
     workerFailedCount: 0,
@@ -614,7 +628,7 @@ describe('deployWorker', () => {
 
     expect(result.success).toBe(true);
     expect(result.version).toBe('9.9.9');
-    expect(progressMessages).toContain('[1/3] Deploying test-ar-auth...');
+    expect(progressMessages).toContain('Deploying test-ar-auth...');
     expect(progressMessages).toContain('  [DRY RUN] Would deploy ar-auth with --env test');
   });
 
@@ -962,6 +976,325 @@ describe('deployWorker', () => {
     expect(deployAttempts).toBe(1);
     expect(triggerAttempts).toBe(2);
     expect(sleep).toHaveBeenCalledTimes(1);
+  });
+
+  it('adopts a freshly uploaded Worker whose post-upload readback said it does not exist', async () => {
+    const rootDir = createTempRoot();
+    createWorkerPackage(rootDir, 'ar-discovery', '1.0.0');
+    const activeVersionId = 'discovery-version-after-readback-lag';
+    const sleep = vi.fn(async () => undefined);
+    let deployAttempts = 0;
+    let listAttempts = 0;
+    let triggerAttempts = 0;
+    const notFound =
+      '✘ [ERROR] A request to the Cloudflare API (/accounts/account/workers/workers/test-ar-discovery) failed.\n' +
+      '\n' +
+      '  This Worker does not exist on your account. [code: 10007]\n';
+
+    vi.mocked(execa).mockImplementation(async (_command, args) => {
+      const commandArgs = [...(args ?? [])];
+      if (commandArgs.includes('deployments') && commandArgs.includes('list')) {
+        listAttempts++;
+        if (listAttempts === 1) {
+          // The same propagation lag can hit the deployments read right after the upload.
+          throw commandError(notFound);
+        }
+        return {
+          ...successfulCommandResult(),
+          stdout: JSON.stringify([
+            {
+              id: 'discovery-deployment',
+              versions: [{ version_id: activeVersionId, percentage: 100 }],
+            },
+          ]),
+        } as Awaited<ReturnType<typeof execa>>;
+      }
+      if (commandArgs.includes('triggers') && commandArgs.includes('deploy')) {
+        triggerAttempts++;
+        return successfulCommandResult();
+      }
+      if (commandArgs.includes('deploy')) {
+        deployAttempts++;
+        throw Object.assign(new Error(notFound), {
+          exitCode: 1,
+          stderr: notFound,
+          stdout:
+            'Total Upload: 1628.46 KiB / gzip: 458.50 KiB\nUploaded test-ar-discovery (3.04 sec)\n',
+        });
+      }
+      return successfulCommandResult();
+    });
+
+    const result = await deployWorker('ar-discovery', {
+      env: 'test',
+      rootDir,
+      deploymentStrategy: 'direct',
+      maxRetries: 3,
+      retryDelayMs: 2,
+      random: () => 0.5,
+      sleep,
+    });
+
+    expect(result).toEqual(
+      expect.objectContaining({ success: true, cloudflareVersionId: activeVersionId })
+    );
+    expect(deployAttempts).toBe(1);
+    expect(listAttempts).toBe(2);
+    expect(triggerAttempts).toBe(1);
+    expect(sleep).toHaveBeenCalledTimes(1);
+  });
+
+  it('waits out a not-yet-visible Worker when the trigger retry itself reports it missing', async () => {
+    const rootDir = createTempRoot();
+    createWorkerPackage(rootDir, 'ar-discovery', '1.0.0');
+    const activeVersionId = 'discovery-version-after-trigger-lag';
+    const sleep = vi.fn(async () => undefined);
+    let deployAttempts = 0;
+    let triggerAttempts = 0;
+    const notFound = 'This Worker does not exist on your account. [code: 10007]';
+
+    vi.mocked(execa).mockImplementation(async (_command, args) => {
+      const commandArgs = [...(args ?? [])];
+      if (commandArgs.includes('deployments') && commandArgs.includes('list')) {
+        return {
+          ...successfulCommandResult(),
+          stdout: JSON.stringify([
+            {
+              id: 'discovery-deployment',
+              versions: [{ version_id: activeVersionId, percentage: 100 }],
+            },
+          ]),
+        } as Awaited<ReturnType<typeof execa>>;
+      }
+      if (commandArgs.includes('triggers') && commandArgs.includes('deploy')) {
+        if (commandArgs.includes('--dry-run')) return successfulCommandResult();
+        triggerAttempts++;
+        if (triggerAttempts === 1) throw commandError(notFound);
+        return successfulCommandResult();
+      }
+      if (commandArgs.includes('deploy')) {
+        deployAttempts++;
+        throw Object.assign(new Error(notFound), {
+          exitCode: 1,
+          stderr: notFound,
+          stdout: 'Uploaded test-ar-discovery (3.04 sec)\n',
+        });
+      }
+      return successfulCommandResult();
+    });
+
+    const result = await deployWorker('ar-discovery', {
+      env: 'test',
+      rootDir,
+      deploymentStrategy: 'direct',
+      maxRetries: 3,
+      retryDelayMs: 2,
+      random: () => 0.5,
+      sleep,
+    });
+
+    expect(result).toEqual(
+      expect.objectContaining({ success: true, cloudflareVersionId: activeVersionId })
+    );
+    expect(deployAttempts).toBe(1);
+    expect(triggerAttempts).toBe(2);
+    expect(sleep).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the Uploaded line visible to recovery when the parent lowers WRANGLER_LOG', async () => {
+    const rootDir = createTempRoot();
+    createWorkerPackage(rootDir, 'ar-discovery', '1.0.0');
+    const previous = process.env.WRANGLER_LOG;
+    process.env.WRANGLER_LOG = 'warn';
+    try {
+      const envs: Array<Record<string, string> | undefined> = [];
+      vi.mocked(execa).mockImplementation(async (_command, args, options) => {
+        const commandArgs = [...(args ?? [])];
+        if (commandArgs.includes('deploy') && !commandArgs.includes('triggers')) {
+          envs.push((options as { env?: Record<string, string> } | undefined)?.env);
+        }
+        return successfulCommandResult();
+      });
+
+      const result = await deployWorker('ar-discovery', {
+        env: 'test',
+        rootDir,
+        deploymentStrategy: 'direct',
+      });
+
+      expect(result.success).toBe(true);
+      expect(envs).toHaveLength(1);
+      expect(envs[0]).toEqual(expect.objectContaining({ WRANGLER_LOG: 'log' }));
+    } finally {
+      if (previous === undefined) delete process.env.WRANGLER_LOG;
+      else process.env.WRANGLER_LOG = previous;
+    }
+  });
+
+  it('waits out an empty deployment list on a freshly uploaded Worker', async () => {
+    const rootDir = createTempRoot();
+    createWorkerPackage(rootDir, 'ar-discovery', '1.0.0');
+    const activeVersionId = 'discovery-version-after-empty-list';
+    const sleep = vi.fn(async () => undefined);
+    let listAttempts = 0;
+    const notFound = 'This Worker does not exist on your account. [code: 10007]';
+
+    vi.mocked(execa).mockImplementation(async (_command, args) => {
+      const commandArgs = [...(args ?? [])];
+      if (commandArgs.includes('deployments') && commandArgs.includes('list')) {
+        listAttempts++;
+        // The Worker is visible now, but its deployment list has not caught up yet.
+        if (listAttempts <= 2) return { ...successfulCommandResult(), stdout: '[]' };
+        return {
+          ...successfulCommandResult(),
+          stdout: JSON.stringify([
+            {
+              id: 'discovery-deployment',
+              versions: [{ version_id: activeVersionId, percentage: 100 }],
+            },
+          ]),
+        } as Awaited<ReturnType<typeof execa>>;
+      }
+      if (commandArgs.includes('triggers') && commandArgs.includes('deploy')) {
+        return successfulCommandResult();
+      }
+      if (commandArgs.includes('deploy')) {
+        throw Object.assign(new Error(notFound), {
+          exitCode: 1,
+          stderr: notFound,
+          stdout: 'Uploaded test-ar-discovery (3.04 sec)\n',
+        });
+      }
+      return successfulCommandResult();
+    });
+
+    const result = await deployWorker('ar-discovery', {
+      env: 'test',
+      rootDir,
+      deploymentStrategy: 'direct',
+      maxRetries: 1,
+      retryDelayMs: 2,
+      random: () => 0.5,
+      sleep,
+    });
+
+    expect(result).toEqual(
+      expect.objectContaining({ success: true, cloudflareVersionId: activeVersionId })
+    );
+    expect(listAttempts).toBe(3);
+    // 1 s then 2 s: the wait is a time budget, not the deployment retry count (1 here).
+    expect(sleep.mock.calls.map(([ms]) => ms)).toEqual([1000, 2000]);
+  });
+
+  it('gives up on a freshly uploaded Worker that never becomes visible', async () => {
+    const rootDir = createTempRoot();
+    createWorkerPackage(rootDir, 'ar-discovery', '1.0.0');
+    const sleep = vi.fn(async () => undefined);
+    let deployAttempts = 0;
+    const notFound = 'This Worker does not exist on your account. [code: 10007]';
+
+    vi.mocked(execa).mockImplementation(async (_command, args) => {
+      const commandArgs = [...(args ?? [])];
+      if (commandArgs.includes('deployments') && commandArgs.includes('list')) {
+        throw commandError(notFound);
+      }
+      if (commandArgs.includes('deploy')) {
+        deployAttempts++;
+        throw Object.assign(new Error(notFound), {
+          exitCode: 1,
+          stderr: notFound,
+          stdout: 'Uploaded test-ar-discovery (3.04 sec)\n',
+        });
+      }
+      return successfulCommandResult();
+    });
+
+    const result = await deployWorker('ar-discovery', {
+      env: 'test',
+      rootDir,
+      deploymentStrategy: 'direct',
+      maxRetries: 3,
+      retryDelayMs: 2,
+      random: () => 0.5,
+      sleep,
+    });
+
+    expect(result.success).toBe(false);
+    expect(result.error).toContain('Partial trigger deployment recovery failed');
+    // The upload is live, so the Worker upload is never replayed.
+    expect(deployAttempts).toBe(1);
+    const waited = sleep.mock.calls.reduce((total, [ms]) => total + (ms as number), 0);
+    expect(waited).toBeLessThanOrEqual(90_000);
+    expect(waited).toBeGreaterThan(60_000);
+  });
+
+  it('counts slow reads against the visibility budget, not only the sleeps', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-11-19T12:00:00.000Z'));
+    const rootDir = createTempRoot();
+    createWorkerPackage(rootDir, 'ar-discovery', '1.0.0');
+    const sleep = vi.fn(async (ms: number) => {
+      vi.advanceTimersByTime(ms);
+    });
+    const notFound = 'This Worker does not exist on your account. [code: 10007]';
+
+    vi.mocked(execa).mockImplementation(async (_command, args) => {
+      const commandArgs = [...(args ?? [])];
+      if (commandArgs.includes('deployments') && commandArgs.includes('list')) {
+        // Each read of the not-yet-visible Worker takes 20 s of wall-clock time.
+        vi.advanceTimersByTime(20_000);
+        throw commandError(notFound);
+      }
+      if (commandArgs.includes('deploy')) {
+        throw Object.assign(new Error(notFound), {
+          exitCode: 1,
+          stderr: notFound,
+          stdout: 'Uploaded test-ar-discovery (3.04 sec)\n',
+        });
+      }
+      return successfulCommandResult();
+    });
+
+    const result = await deployWorker('ar-discovery', {
+      env: 'test',
+      rootDir,
+      deploymentStrategy: 'direct',
+      maxRetries: 1,
+      retryDelayMs: 1000,
+      random: () => 0.5,
+      sleep,
+    });
+
+    expect(result.success).toBe(false);
+    // Reads of 20 s + sleeps of 1, 2, 4 s: the fourth read ends at 87 s, and the next 8 s wait
+    // would pass the 90 s budget, so recovery stops there.
+    expect(sleep.mock.calls.map(([ms]) => ms)).toEqual([1000, 2000, 4000]);
+  });
+
+  it('still fails closed when a Worker is reported missing before any upload', async () => {
+    const rootDir = createTempRoot();
+    createWorkerPackage(rootDir, 'ar-discovery', '1.0.0');
+    let deployAttempts = 0;
+    vi.mocked(execa).mockImplementation(async (_command, args) => {
+      const commandArgs = [...(args ?? [])];
+      if (commandArgs.includes('deploy')) {
+        deployAttempts++;
+        throw commandError('This Worker does not exist on your account. [code: 10007]');
+      }
+      return successfulCommandResult();
+    });
+
+    const result = await deployWorker('ar-discovery', {
+      env: 'test',
+      rootDir,
+      deploymentStrategy: 'direct',
+      maxRetries: 3,
+      retryDelayMs: 1,
+      sleep: async () => undefined,
+    });
+
+    expect(result.success).toBe(false);
+    expect(deployAttempts).toBe(1);
   });
 
   it('checkpoints fresh ownership before retrying triggers after a partial deployment', async () => {
@@ -2636,6 +2969,137 @@ describe('deployUiWorkerComponent', () => {
     expect(directDeployCalls).toBe(1);
   });
 
+  it('adopts a freshly uploaded UI Worker whose post-upload readback said it does not exist', async () => {
+    const rootDir = createTempRoot();
+    createUiPackage(rootDir, 'ar-login-ui');
+    const activeVersionId = 'login-ui-version-after-readback-lag';
+    const sleep = vi.fn(async () => undefined);
+    let directDeployCalls = 0;
+    let listAttempts = 0;
+    let triggerCalls = 0;
+    const notFound =
+      '✘ [ERROR] A request to the Cloudflare API (/accounts/account/workers/workers/test-ar-login-ui) failed.\n' +
+      '  This Worker does not exist on your account. [code: 10007]\n';
+    vi.mocked(execa).mockImplementation(async (_command, args) => {
+      const commandArgs = [...(args ?? [])];
+      if (commandArgs.includes('deployments') && commandArgs.includes('list')) {
+        if (commandArgs.includes('--name')) {
+          // Pre-deploy existence check: the Worker is genuinely absent before the upload.
+          return {
+            exitCode: 1,
+            stdout: '',
+            stderr: notFound,
+          } as Awaited<ReturnType<typeof execa>>;
+        }
+        listAttempts++;
+        if (listAttempts === 1) throw commandError(notFound);
+        return {
+          ...successfulCommandResult(),
+          stdout: JSON.stringify([
+            {
+              id: 'login-ui-deployment',
+              versions: [{ version_id: activeVersionId, percentage: 100 }],
+            },
+          ]),
+        } as Awaited<ReturnType<typeof execa>>;
+      }
+      if (commandArgs.includes('triggers') && commandArgs.includes('deploy')) {
+        triggerCalls++;
+        return successfulCommandResult();
+      }
+      if (
+        commandArgs[0] === 'exec' &&
+        commandArgs[1] === 'wrangler' &&
+        commandArgs[2] === 'deploy'
+      ) {
+        directDeployCalls++;
+        return {
+          exitCode: 1,
+          stdout: 'Uploaded test-ar-login-ui (2.10 sec)\n',
+          stderr: notFound,
+        } as Awaited<ReturnType<typeof execa>>;
+      }
+      return successfulCommandResult();
+    });
+
+    const result = await deployUiWorkerComponent('ar-login-ui', {
+      env: 'test',
+      rootDir,
+      skipBuild: true,
+      maxRetries: 3,
+      retryDelayMs: 2,
+      sleep,
+    });
+
+    expect(result).toEqual(
+      expect.objectContaining({ success: true, cloudflareVersionId: activeVersionId })
+    );
+    expect(directDeployCalls).toBe(1);
+    expect(listAttempts).toBe(2);
+    expect(triggerCalls).toBe(1);
+    expect(sleep).toHaveBeenCalledTimes(1);
+  });
+
+  it('reports the live UI upload and its version when post-readback recovery fails', async () => {
+    const rootDir = createTempRoot();
+    createUiPackage(rootDir, 'ar-login-ui');
+    const activeVersionId = 'login-ui-version-recovery-fails';
+    let directDeployCalls = 0;
+    const notFound = 'This Worker does not exist on your account. [code: 10007]';
+    vi.mocked(execa).mockImplementation(async (_command, args) => {
+      const commandArgs = [...(args ?? [])];
+      if (commandArgs.includes('deployments') && commandArgs.includes('list')) {
+        if (commandArgs.includes('--name')) {
+          return { exitCode: 1, stdout: '', stderr: notFound } as Awaited<ReturnType<typeof execa>>;
+        }
+        return {
+          ...successfulCommandResult(),
+          stdout: JSON.stringify([
+            {
+              id: 'login-ui-deployment',
+              versions: [{ version_id: activeVersionId, percentage: 100 }],
+            },
+          ]),
+        } as Awaited<ReturnType<typeof execa>>;
+      }
+      if (commandArgs.includes('triggers') && commandArgs.includes('deploy')) {
+        throw commandError('Route pattern conflicts with an existing route [code: 10020]');
+      }
+      if (
+        commandArgs[0] === 'exec' &&
+        commandArgs[1] === 'wrangler' &&
+        commandArgs[2] === 'deploy'
+      ) {
+        directDeployCalls++;
+        return {
+          exitCode: 1,
+          stdout: 'Uploaded test-ar-login-ui (2.10 sec)\n',
+          stderr: notFound,
+        } as Awaited<ReturnType<typeof execa>>;
+      }
+      return successfulCommandResult();
+    });
+
+    const result = await deployUiWorkerComponent('ar-login-ui', {
+      env: 'test',
+      rootDir,
+      skipBuild: true,
+      maxRetries: 3,
+      retryDelayMs: 1,
+      sleep: async () => undefined,
+    });
+
+    expect(result).toEqual(
+      expect.objectContaining({
+        success: false,
+        trafficCommitted: true,
+        cloudflareVersionId: activeVersionId,
+      })
+    );
+    expect(result.error).toContain('Partial trigger deployment recovery failed');
+    expect(directDeployCalls).toBe(1);
+  });
+
   it('does not replay an ambiguous fresh UI deploy without a structured version ID', async () => {
     const rootDir = createTempRoot();
     createUiPackage(rootDir, 'ar-login-ui');
@@ -3015,6 +3479,31 @@ describe('reconcileWorkerCronTriggers', () => {
     ).rejects.toThrow('worker_cron_reconciliation_failed:ar-management');
     expect(readWorkerCronTriggers).toHaveBeenCalledTimes(5);
     expect(vi.mocked(execa)).toHaveBeenCalledOnce();
+  });
+});
+
+describe('resolveWorkerDeploymentScope', () => {
+  it.each(['pipeline', 'scheduled'])(
+    'checks existing Control for %s archive dependencies',
+    (mode) => {
+      const rootDir = createTempRoot();
+      createWorkerPackage(rootDir, 'ar-lib-core', '1.0.0');
+      writeFileSync(
+        join(rootDir, 'packages/ar-lib-core/wrangler.toml'),
+        `[env.test.vars]\nAUTHRIM_LOG_ARCHIVE_MODE = "${mode}"\n`
+      );
+      const scope = resolveWorkerDeploymentScope({ rootDir, env: 'test' }, ['ar-discovery']);
+      expect(scope).toEqual(expect.arrayContaining(['ar-discovery', 'ar-lib-core', 'ar-control']));
+      expect(scope).toHaveLength(3);
+    }
+  );
+
+  it('retains the static dependency scope without generated archive configuration', () => {
+    const scope = resolveWorkerDeploymentScope({ rootDir: createTempRoot(), env: 'test' }, [
+      'ar-discovery',
+    ]);
+    expect(scope).toEqual(expect.arrayContaining(['ar-discovery', 'ar-lib-core']));
+    expect(scope).toHaveLength(2);
   });
 });
 
@@ -3452,6 +3941,7 @@ describe('deployAll', () => {
     const rootDir = createTempRoot();
     createWorkerPackage(rootDir, 'ar-plugin-runner', '1.0.0');
     createWorkerPackage(rootDir, 'ar-bridge', '1.0.0');
+    createWorkerPackage(rootDir, 'ar-vc', '1.0.0');
     createWorkerPackage(rootDir, 'ar-auth', '1.0.0');
     const started: string[] = [];
     vi.mocked(execa).mockImplementation(async (_command, _args, options) => {
@@ -3469,13 +3959,18 @@ describe('deployAll', () => {
       ['ar-auth']
     );
 
-    expect(summary.successCount).toBe(3);
-    expect(summary.results.map((result) => result.component)).toEqual([
-      'ar-plugin-runner',
-      'ar-bridge',
+    // ar-vc is a dependency too: ar-auth binds VC_ISSUER for the wallet sign-in.
+    expect(summary.successCount).toBe(4);
+    expect(summary.results.map((result) => result.component).sort()).toEqual([
       'ar-auth',
+      'ar-bridge',
+      'ar-plugin-runner',
+      'ar-vc',
     ]);
-    expect(started).toEqual(['ar-plugin-runner', 'ar-bridge', 'ar-auth']);
+    expect(started.at(-1)).toBe('ar-auth');
+    expect(new Set(started)).toEqual(
+      new Set(['ar-plugin-runner', 'ar-bridge', 'ar-vc', 'ar-auth'])
+    );
   });
 
   it('runs the first-deploy dependency DAG with a maximum concurrency of two', async () => {
@@ -3557,7 +4052,7 @@ describe('deployAll', () => {
     expect(started.at(-1)).toBe('ar-router');
   });
 
-  it('bootstraps Auth and Bridge, deploys Management, then restores full bindings', async () => {
+  it('bootstraps Auth, Bridge and VC, deploys Management, then restores full bindings', async () => {
     const rootDir = createTempRoot();
     const selected = [
       'ar-lib-core',
@@ -3585,10 +4080,17 @@ describe('deployAll', () => {
       'name = "test-ar-bridge"\n\n[[services]]\nbinding = "EXTERNAL_IDP_ACCOUNT_PROVISIONER"\nservice = "test-ar-management"\n'
     );
     writeFileSync(bridgeBootstrapPath, 'name = "test-ar-bridge"\n');
+    const vcDirectory = join(rootDir, 'packages', 'ar-vc');
+    const vcBootstrapPath = join(vcDirectory, 'wrangler.bootstrap.toml');
+    writeFileSync(
+      join(vcDirectory, 'wrangler.toml'),
+      'name = "test-ar-vc"\n\n[[services]]\nbinding = "ADMIN_CREDENTIAL_ELIGIBILITY"\nservice = "test-ar-management"\n'
+    );
+    writeFileSync(vcBootstrapPath, 'name = "test-ar-vc"\n');
 
     const mutations: Array<{
       component: string;
-      bootstrap: 'auth' | 'bridge' | false;
+      bootstrap: 'auth' | 'bridge' | 'vc' | false;
       args: string[];
     }> = [];
     vi.mocked(execa).mockImplementation(async (_command, args, options) => {
@@ -3599,7 +4101,9 @@ describe('deployAll', () => {
           ? 'auth'
           : commandArgs.includes(bridgeBootstrapPath)
             ? 'bridge'
-            : false,
+            : commandArgs.includes(vcBootstrapPath)
+              ? 'vc'
+              : false,
         args: commandArgs,
       });
       return successfulCommandResult();
@@ -3654,6 +4158,77 @@ describe('deployAll', () => {
     expect(managementIndex).toBeLessThan(
       mutations.findIndex(({ component, bootstrap }) => component === 'ar-bridge' && !bootstrap)
     );
+    const vcMutations = mutations.filter(({ component }) => component === 'ar-vc');
+    expect(vcMutations.map(({ component, bootstrap }) => ({ component, bootstrap }))).toEqual([
+      { component: 'ar-vc', bootstrap: 'vc' },
+      { component: 'ar-vc', bootstrap: false },
+    ]);
+    expect(managementIndex).toBeGreaterThan(
+      mutations.findIndex(({ component, bootstrap }) => component === 'ar-vc' && bootstrap === 'vc')
+    );
+    expect(managementIndex).toBeLessThan(
+      mutations.findIndex(({ component, bootstrap }) => component === 'ar-vc' && !bootstrap)
+    );
+  });
+
+  it('refuses a VC-only deployment while Management is known to be absent', async () => {
+    const rootDir = createTempRoot();
+    createWorkerPackage(rootDir, 'ar-vc', '1.0.0');
+    writeFileSync(
+      join(rootDir, 'packages', 'ar-vc', 'wrangler.toml'),
+      'name = "test-ar-vc"\n\n[[services]]\nbinding = "ADMIN_CREDENTIAL_ELIGIBILITY"\nservice = "test-ar-management"\n'
+    );
+
+    await expect(
+      deployAll(
+        { env: 'test', rootDir, deploymentStrategy: 'direct', existingComponents: ['ar-lib-core'] },
+        ['ar-vc']
+      )
+    ).rejects.toThrow('vc_deploy_requires_management');
+    expect(execa).not.toHaveBeenCalled();
+  });
+
+  it('deploys VC with full bindings when Management already exists', async () => {
+    const rootDir = createTempRoot();
+    const selected = [
+      'ar-lib-core',
+      'ar-control',
+      'ar-plugin-runner',
+      'ar-bridge',
+      'ar-auth',
+      'ar-management',
+      'ar-vc',
+    ] as const;
+    for (const component of selected) {
+      createWorkerPackage(rootDir, component, '1.0.0');
+    }
+    const vcDirectory = join(rootDir, 'packages', 'ar-vc');
+    const vcBootstrapPath = join(vcDirectory, 'wrangler.bootstrap.toml');
+    writeFileSync(
+      join(vcDirectory, 'wrangler.toml'),
+      'name = "test-ar-vc"\n\n[[services]]\nbinding = "ADMIN_CREDENTIAL_ELIGIBILITY"\nservice = "test-ar-management"\n'
+    );
+    writeFileSync(vcBootstrapPath, 'name = "test-ar-vc"\n');
+    const vcArgs: string[][] = [];
+    vi.mocked(execa).mockImplementation(async (_command, args, options) => {
+      if (basename(String(options?.cwd)) === 'ar-vc') vcArgs.push([...(args ?? [])]);
+      return successfulCommandResult();
+    });
+
+    const summary = await deployAll(
+      {
+        env: 'test',
+        rootDir,
+        deploymentStrategy: 'direct',
+        concurrency: 2,
+        existingComponents: [...selected],
+      },
+      [...selected]
+    );
+
+    expect(summary.failedCount).toBe(0);
+    expect(vcArgs).toHaveLength(1);
+    expect(vcArgs[0]).not.toContain(vcBootstrapPath);
   });
 
   it('bootstraps Control on an initial deployment, then restores bindings', async () => {
@@ -3694,6 +4269,9 @@ describe('deployAll', () => {
           SMOKE_RPC_SIGNING_JWK_SLOT_A: '{"kty":"OKP"}',
           // Every Worker deploys here, so the Lookup HMAC key its consumers require is distributed.
           LOOKUP_HMAC_KEY_SLOT_A: 'lookup-key-a',
+          // ... and the token keys the policy service requires.
+          OBJECT_ENCRYPTION_ROOT_KEY: 'c'.repeat(64),
+          PUBLIC_JWK_JSON: '{"kty":"RSA"}',
         },
       },
       selected
@@ -3896,6 +4474,9 @@ describe('deployAll', () => {
           SMOKE_RPC_SIGNING_JWK_SLOT_A: '{"kty":"OKP"}',
           // Every Worker deploys here, so the Lookup HMAC key its consumers require is distributed.
           LOOKUP_HMAC_KEY_SLOT_A: 'lookup-key-a',
+          // ... and the token keys the policy service requires.
+          OBJECT_ENCRYPTION_ROOT_KEY: 'c'.repeat(64),
+          PUBLIC_JWK_JSON: '{"kty":"RSA"}',
         },
       },
       selected
@@ -3979,13 +4560,17 @@ describe('deployAll', () => {
       expect(new Set(started.slice(1))).toEqual(new Set(['ar-bridge', 'ar-vc']));
     });
 
+    // ar-auth binds VC_ISSUER (the wallet sign-in), so it waits for ar-vc as well as ar-bridge.
     releases.get('ar-bridge')!.resolve(successfulCommandResult());
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(started).not.toContain('ar-auth');
+
+    releases.get('ar-vc')!.resolve(successfulCommandResult());
     await vi.waitFor(() => expect(started).toContain('ar-auth'));
-    releases.get('ar-auth')!.resolve(successfulCommandResult());
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(started).not.toContain('ar-management');
 
-    releases.get('ar-vc')!.resolve(successfulCommandResult());
+    releases.get('ar-auth')!.resolve(successfulCommandResult());
     await vi.waitFor(() => expect(started.at(-1)).toBe('ar-management'));
     releases.get('ar-management')!.resolve(successfulCommandResult());
 
@@ -4137,7 +4722,7 @@ describe('deployAll', () => {
         env: 'test',
         rootDir,
         deploymentStrategy: 'staged',
-        existingComponents: ['ar-lib-core', 'ar-plugin-runner', 'ar-bridge', ...selected],
+        existingComponents: ['ar-lib-core', 'ar-plugin-runner', 'ar-bridge', 'ar-vc', ...selected],
         concurrency: 2,
       },
       [...selected]

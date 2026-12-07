@@ -1,11 +1,11 @@
 <script module lang="ts">
-	import { defineMeta } from '@storybook/addon-svelte-csf';
+	import { defineMeta } from '@storybook/sveltekit';
 	import { get } from 'svelte/store';
 	import { LL } from '$i18n/i18n-svelte';
 	import { expect, fn, userEvent, within } from 'storybook/test';
-	import type { FlowRuntimeConsentPolicyContent } from '$lib/api/flow-runtime';
-	import AuthPageShell from '$lib/components/AuthPageShell.svelte';
-	import LoginUIFrame from '$lib/storybook/LoginUIFrame.svelte';
+	import type { FlowRuntimeConsentPolicyContent } from '#lib/api/flow-runtime.js';
+	import AuthPageShell from '#lib/components/AuthPageShell.svelte';
+	import LoginUIFrame from '#lib/storybook/LoginUIFrame.svelte';
 	import {
 		blocks,
 		consentPolicy,
@@ -14,7 +14,7 @@
 		externalProviders as sampleProviders,
 		screenOf,
 		type SampleScreen
-	} from '$lib/storybook/fixtures';
+	} from '#lib/storybook/fixtures.js';
 	import type {
 		ExternalProviderButton,
 		HumanVerificationView,
@@ -152,6 +152,7 @@
 			onTotpVerify: fn(),
 			onTotpKeyPress: fn(),
 			onTotpBack: fn(),
+			onCancel: fn(),
 			onExternalProvider: fn(),
 			onMigrationPasskey: fn(),
 			onMigrationEmailSend: fn(),
@@ -162,7 +163,7 @@
 			docs: {
 				description: {
 					component:
-						'The sign-in page. With an Admin console screen for the current flow step it draws that screen; without one it falls back to the classic layout (passkey, directory password, email code, authenticator app, external providers). The route (`src/routes/login`) loads the methods and the flow, runs WebAuthn and the requests, and redirects; this view draws what it is given.'
+						'The sign-in page. With an Admin console screen for the current flow step it draws that screen; without one it falls back to the classic layout (passkey, directory password, email code, authenticator app, external providers). The route (`src/routes/(main)/login`) loads the methods and the flow, runs WebAuthn and the requests, and redirects; this view draws what it is given.'
 				}
 			}
 		}
@@ -356,10 +357,7 @@
 
 <Story
 	name="Too many authenticator app attempts"
-	args={{
-		methods: { totp: true, any: true },
-		alerts: { error: get(LL).error_rateLimitedRetryAfter({ minutes: 15 }) }
-	}}
+	args={{ methods: { totp: true, any: true } }}
 	play={async ({ canvasElement }) => {
 		const canvas = within(canvasElement);
 		await expect(
@@ -367,7 +365,11 @@
 		).toBeVisible();
 	}}
 >
-	{#snippet template(args)}{@render page(args)}{/snippet}
+	<!-- The message is built when the story renders: the toolbar locale is applied after this file loads, so a message built in `args` would stay in the load-time language. -->
+	{#snippet template(args)}{@render page({
+			...args,
+			alerts: { error: get(LL).error_rateLimitedRetryAfter({ minutes: 15 }) }
+		})}{/snippet}
 </Story>
 
 <Story
@@ -427,4 +429,123 @@
 
 <Story name="No methods available" args={{ methods: { any: false } }}>
 	{#snippet template(args)}{@render page(args)}{/snippet}
+</Story>
+
+<Story
+	name="Address with no account"
+	args={{ alerts: { accountNotFound: { signUpHref: '/signup' } }, email: 'nobody@example.com' }}
+	play={async ({ canvasElement }) => {
+		const canvas = within(canvasElement);
+		// The message is an alert, the address stays, and the sign-up link goes to the page's link.
+		const alert = await canvas.findByTestId('account-not-found');
+		await expect(alert).toHaveAttribute('role', 'alert');
+		await expect(alert).toHaveTextContent(get(LL).login_accountNotFound());
+		await expect(
+			within(alert).getByRole('link', { name: get(LL).login_accountNotFoundSignUp() })
+		).toHaveAttribute('href', '/signup');
+		await expect(canvas.getByRole('textbox', { name: get(LL).common_email() })).toHaveValue(
+			'nobody@example.com'
+		);
+	}}
+>
+	{#snippet template(args)}{@render page(args)}{/snippet}
+</Story>
+
+<Story
+	name="Address with no account, no sign-up"
+	args={{
+		alerts: { accountNotFound: { signUpHref: null } },
+		signupHref: null,
+		email: 'nobody@example.com'
+	}}
+	play={async ({ canvasElement }) => {
+		const canvas = within(canvasElement);
+		const alert = await canvas.findByTestId('account-not-found');
+		await expect(alert).toHaveTextContent(get(LL).login_accountNotFound());
+		// Nothing to sign up with: only the message.
+		await expect(within(alert).queryByRole('link')).toBeNull();
+	}}
+>
+	{#snippet template(args)}{@render page(args)}{/snippet}
+</Story>
+
+<Story
+	name="Back to the app"
+	args={{ cancel: { available: true, loading: false } }}
+	play={async ({ args, canvasElement }) => {
+		const canvas = within(canvasElement);
+		await userEvent.click(canvas.getByRole('button', { name: get(LL).login_backToApp() }));
+		await expect(args.onCancel).toHaveBeenCalled();
+	}}
+>
+	{#snippet template(args)}{@render page(args)}{/snippet}
+</Story>
+
+<Story
+	name="Back to the app, on a runtime screen"
+	args={{
+		legacyHeading: false,
+		legacyMethods: false,
+		runtimeStep: screenStep(defaultLoginScreen),
+		runtime: runtime(),
+		cancel: { available: true, loading: false }
+	}}
+	play={async ({ args, canvasElement }) => {
+		const canvas = within(canvasElement);
+		await userEvent.click(canvas.getByRole('button', { name: get(LL).login_backToApp() }));
+		await expect(args.onCancel).toHaveBeenCalled();
+	}}
+>
+	{#snippet template(args)}{@render page(args)}{/snippet}
+</Story>
+
+<Story
+	name="Back to the app, going back"
+	args={{ cancel: { available: true, loading: true } }}
+	play={async ({ args, canvasElement }) => {
+		const canvas = within(canvasElement);
+		// One request at a time: the button is busy and does not send again.
+		const button = canvas.getByRole('button', { name: get(LL).login_backToApp() });
+		await expect(button).toBeDisabled();
+		await expect(args.onCancel).not.toHaveBeenCalled();
+	}}
+>
+	{#snippet template(args)}{@render page(args)}{/snippet}
+</Story>
+
+<Story
+	name="Back to the app, after an error that cannot be recovered"
+	args={{
+		legacyHeading: false,
+		legacyMethods: false,
+		cancel: { available: true, loading: false }
+	}}
+	play={async ({ args, canvasElement }) => {
+		const canvas = within(canvasElement);
+		// The sign-in cannot go on: the way out is still there, and a refused one says so.
+		await expect(await canvas.findByRole('alert')).toBeVisible();
+		await userEvent.click(canvas.getByRole('button', { name: get(LL).login_backToApp() }));
+		await expect(args.onCancel).toHaveBeenCalled();
+	}}
+>
+	<!-- The message is built when the story renders (see "Too many authenticator app attempts"). -->
+	{#snippet template(args)}{@render page({
+			...args,
+			alerts: { runtimeFlow: get(LL).error_authorizationRequestExpired() }
+		})}{/snippet}
+</Story>
+
+<Story
+	name="Back to the app refused"
+	args={{ cancel: { available: true, loading: false } }}
+	play={async ({ canvasElement }) => {
+		const canvas = within(canvasElement);
+		await expect(await canvas.findByText(get(LL).login_cancelFailed())).toBeVisible();
+		await expect(canvas.getByRole('button', { name: get(LL).login_backToApp() })).toBeEnabled();
+	}}
+>
+	{#snippet template(args)}{@render page({
+			...args,
+			alerts: { error: get(LL).login_cancelFailed() }
+		})}{/snippet}
 </Story>

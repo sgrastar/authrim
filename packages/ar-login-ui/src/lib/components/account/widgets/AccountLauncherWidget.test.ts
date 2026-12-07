@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { setLocale } from '$i18n/i18n-svelte';
 import AccountLauncherWidget from './AccountLauncherWidget.svelte';
 import { launcher, launchers } from './fixtures';
-import { HYDRATION_MARKERS } from '$lib/testing/ssr-html';
+import { HYDRATION_MARKERS } from '#lib/testing/ssr-html.js';
 
 function renderLauncher(props: Partial<Parameters<typeof AccountLauncherWidget>[1]> = {}) {
 	return render(AccountLauncherWidget, {
@@ -24,7 +24,7 @@ describe('AccountLauncherWidget', () => {
 
 	it('names each favourite toggle after its launcher and reports its state', () => {
 		setLocale('en');
-		const body = renderLauncher({ launchers: launchers() });
+		const body = renderLauncher({ launchers: launchers(), showFavorites: true });
 
 		expect(body).toMatch(/aria-pressed="true"[^>]*aria-label="Team calendar: Favorites"/);
 		expect(body).toMatch(/aria-pressed="false"[^>]*aria-label="Expenses: Favorites"/);
@@ -48,7 +48,8 @@ describe('AccountLauncherWidget', () => {
 		setLocale('en');
 		const body = renderLauncher({
 			launchers: [launcher()],
-			favoriteLoading: ['launcher-calendar']
+			favoriteLoading: ['launcher-calendar'],
+			showFavorites: true
 		});
 
 		expect(body).toMatch(/<button[^>]*disabled[^>]*aria-label="Team calendar: Favorites"/);
@@ -61,6 +62,25 @@ describe('AccountLauncherWidget', () => {
 		expect(failed).toContain('Refresh');
 
 		expect(renderLauncher()).toContain('No applications are available.');
+	});
+
+	it('shows no search, favourites or stars unless the slot asks, and hides the heading on request', () => {
+		setLocale('en');
+		const plain = renderLauncher({ launchers: launchers() });
+		expect(plain).not.toContain('type="search"');
+		expect(plain).not.toContain('type="checkbox"');
+		expect(plain).not.toContain('aria-pressed');
+		expect(plain).toMatch(/<h2[^>]*>My applications<\/h2>/);
+		expect(plain).toMatch(/class="count[^"]*">4</);
+
+		const searching = renderLauncher({ launchers: launchers(), showSearch: true });
+		expect(searching).toContain('type="search"');
+		expect(searching).toContain('<select');
+		expect(searching).not.toContain('type="checkbox"');
+
+		const hidden = renderLauncher({ launchers: launchers(), showTitle: false });
+		expect(hidden).toMatch(/<h2[^>]*class="sr-only[^"]*"[^>]*>My applications<\/h2>/);
+		expect(hidden).not.toMatch(/class="count/);
 	});
 
 	it('is a card with an h2 on its own and an h3 inside a parent panel', () => {

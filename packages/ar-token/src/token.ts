@@ -1,4 +1,5 @@
 import { samlDrAll } from '@authrim/ar-lib-core/services/tenant-portability/saml-dr-writer';
+import { directAuthFlowAllowsMethod } from '@authrim/ar-lib-core/services/direct-auth-flow-policy';
 import type { Context } from 'hono';
 import type {
   DatabaseAdapter,
@@ -77,11 +78,14 @@ import {
   updateRefreshTokenFamilyIndexExpiry,
   // Request-level caching (P0 KV Cache Optimization)
   getClientCached,
+  getClientAllowedScopes,
+  parseScopeList,
   loadTenantProfileCached,
   getProtocolSettingsCached,
   requireDedicatedAdminDatabaseAdapter,
   resolveElevationGrantSubjectToken,
   ELEVATION_GRANT_SUBJECT_TOKEN_TYPE,
+  ELEVATION_GRANT_SUBJECT_TOKEN_USE,
   getTenantSettingsDocument,
   TENANT_DEFAULTS,
   getDeviceSecretInstallationId,
@@ -89,6 +93,13 @@ import {
   hasAdminPermission,
   parseClaimsRequest,
   evaluateClaimsForTarget,
+  claimsRequestRestrictsSub,
+  deriveIDTokenSubject,
+  readAttributesOncePerRequest,
+  deriveIssuedSubject as deriveIssuedSubjectCore,
+  issuedSubjectClaims,
+  IDTokenSubjectReferenceUnavailableError,
+  resolveIssuedTokenAccount,
   buildStandardUserClaims,
   standardUserAttributeNames,
   canonicalProjectionToOIDCClaimsUser,
@@ -98,12 +109,19 @@ import {
   mapIDTokenClaims,
   enforceIDTokenAttributeRelease,
   idTokenGrantClaims,
+  readInformationReleaseConsentSetting,
+  resolveClientTrustPolicy,
+  findReleaseConsentRecord,
+  releaseApprovalWithoutScreen,
+  readReleaseApproval,
+  RELEASE_APPROVAL_CLAIM,
   type IDTokenGrant,
   type IDTokenReleaseContext,
   type IDTokenReleaseFailure,
   type IDTokenClaimsCarried,
   FAPI2_MESSAGE_SIGNING_ALGS,
   validateClientCertificateBinding,
+  getPresentedClientCertificateThumbprint,
   setBoundedMapEntry,
   resolveAccountDataContextFromHono,
   recordDeviceSecretRouteHint,
@@ -147,11 +165,18 @@ import {
   validateJWTBearerAssertion,
   validateClientAssertion,
   parseOAuthClientAuthenticationParams,
+  authenticateWalletClient,
+  hasWalletAttestationHeaders,
+  isWalletClient,
+  walletScopeAllowed,
+  WALLET_ONLY_SCOPE,
   authenticateConfidentialOAuthClient,
   isDeviceCodePublicClient,
   validateRegisteredClientAuthenticationMethod,
   parseTrustedIssuers,
   getIDTokenRBACClaims,
+  resolveDisclosedServerClaims,
+  RESERVED_CLAIMS,
   getAccessTokenRBACClaims,
   evaluatePermissionEmbeddingForScope,
   isPolicyEmbeddingEnabled,
@@ -186,9 +211,11 @@ import {
   extractDPoPProof,
   validateDPoPProof,
   isDPoPRequiredForRequest,
+  hasMalformedPercentEscape,
   type DPoPMode,
 } from '@authrim/ar-lib-core';
 import { parseDeviceCodeId, getDeviceCodeStoreById } from '@authrim/ar-lib-core';
+import { isReplayJtiRecorded, recordReplayJti } from '@authrim/ar-lib-core';
 import { parseCIBARequestId, getCIBARequestStoreById } from '@authrim/ar-lib-core';
 import { timeTokenRequestDiagnosticOperation } from './request-diagnostics';
 // Custom Claim Schema Resolver
@@ -612,6 +639,23 @@ function getMTLSCertificateThumbprintFromCnfClaim(
   return typeof thumbprint === 'string' && thumbprint.length > 0 ? thumbprint : undefined;
 }
 
+function tokenExchangeSenderBindingMatches(
+  payload: Record<string, unknown>,
+  dpopJkt: string | undefined,
+  certificateThumbprint: string | undefined
+): boolean {
+  if (payload.cnf === undefined) return true;
+  if (!payload.cnf || typeof payload.cnf !== 'object' || Array.isArray(payload.cnf)) return false;
+  const cnf = payload.cnf as Record<string, unknown>;
+  const jkt = getDPoPJktFromCnfClaim(payload);
+  const mtls = getMTLSCertificateThumbprintFromCnfClaim(payload);
+  if (('jkt' in cnf && !jkt) || ('x5t#S256' in cnf && !mtls)) return false;
+  if ((!jkt && !mtls) || Object.keys(cnf).some((key) => key !== 'jkt' && key !== 'x5t#S256')) {
+    return false;
+  }
+  return (!jkt || jkt === dpopJkt) && (!mtls || mtls === certificateThumbprint);
+}
+
 async function resolveBrowserPublicClientMode(
   c: Context<{ Bindings: Env }>,
   tenantId: string,
@@ -848,6 +892,78 @@ function tokenRBACDatabases(
   };
 }
 
+/**
+ * The embedded permissions of a user's access token. While policy embedding applies, the claim is
+ * the computed list only: an empty (or failed) evaluation removes the `authrim_permissions` the
+ * RBAC claims put there (a role's own `*`, say) rather than leaving it in place.
+ */
+function applyEmbeddedPermissions(
+  claims: {
+    authrim_permissions?: string[];
+    authrim_scoped_permissions?: unknown;
+    [key: string]: unknown;
+  },
+  applies: boolean,
+  permissions: string[],
+  scopedPermissions: AccessTokenScopedPermission[]
+): void {
+  if (applies) {
+    if (permissions.length > 0) claims.authrim_permissions = permissions;
+    else delete claims.authrim_permissions;
+    if (scopedPermissions.length > 0) claims.authrim_scoped_permissions = scopedPermissions;
+    else delete claims.authrim_scoped_permissions;
+    return;
+  }
+  if (permissions.length > 0) claims.authrim_permissions = permissions;
+  if (scopedPermissions.length > 0) claims.authrim_scoped_permissions = scopedPermissions;
+}
+
+/**
+ * The ID-level resource permissions a user's access token carries (`authrim_resource_permissions`)
+ * when `feature.enable_id_level_permissions` is on: at most `limits.max_resource_permissions` of
+ * them. Every grant that issues a user's access token (code, refresh, device, CIBA) reads them the
+ * same way, from the database (no cache), so a refreshed token carries the grants as they are now.
+ * None when the feature is off or they cannot be read (they are optional claims; the Check API is
+ * the decision).
+ */
+async function embeddedResourcePermissions(
+  c: Context<{ Bindings: Env }>,
+  authCtx: { tenantId: string; coreAdapter: DatabaseAdapter },
+  subject: string,
+  grant: string,
+  enabled?: boolean
+): Promise<string[]> {
+  const log = getLogger(c).module('TOKEN');
+  try {
+    const tenantId = authCtx.tenantId;
+    if (!(enabled ?? (await isIdLevelPermissionsEnabled(c.env, tenantId)))) return [];
+    const limits = await getEmbeddingLimits(c.env, tenantId);
+    // Read from the database, never the cache: a grant revoked while the cache generation could
+    // not be bumped must not come back in a new token (one query per issued token).
+    const permissions = await evaluateIdLevelPermissions(
+      tokenRBACDatabases(c, authCtx),
+      subject,
+      tenantId,
+      { env: c.env }
+    );
+    // Apply limits to prevent token bloat
+    if (permissions.length > limits.max_resource_permissions) {
+      log.warn('ID-level permissions truncated', {
+        original: permissions.length,
+        truncated: limits.max_resource_permissions,
+        grant,
+        action: 'TOKEN_BLOAT',
+      });
+      return permissions.slice(0, limits.max_resource_permissions);
+    }
+    return permissions;
+  } catch (error) {
+    // Log but don't fail - ID-level permissions are optional
+    log.error('Failed to evaluate ID-level permissions', { grant }, error as Error);
+    return [];
+  }
+}
+
 async function resolveTrustedSubjectAccountRoute(
   c: Context<{ Bindings: Env }>,
   subject: string
@@ -972,16 +1088,22 @@ function idTokenReleaseContext(
     loadUserAttributes: async (userId, names) => {
       const claimNames = standardUserAttributeNames(names);
       if (claimNames.length === 0) return null;
-      const user = await loadOIDCClaimsUser(
-        c,
-        tenantId,
-        userId,
-        createPIIContextFromHono(c, tenantId),
-        claimNames
+      return readAttributesOncePerRequest(
+        c.req.raw,
+        `${tenantId}\u0000${userId}\u0000${claimNames.join(',')}`,
+        async () => {
+          const user = await loadOIDCClaimsUser(
+            c,
+            tenantId,
+            userId,
+            createPIIContextFromHono(c, tenantId),
+            claimNames
+          );
+          if (!user) return null;
+          const claims = buildStandardUserClaims(user);
+          return Object.fromEntries(claimNames.map((name) => [name, claims[name]]));
+        }
       );
-      if (!user) return null;
-      const claims = buildStandardUserClaims(user);
-      return Object.fromEntries(claimNames.map((name) => [name, claims[name]]));
     },
     log: getLogger(c).module('TOKEN'),
   };
@@ -994,6 +1116,136 @@ function idTokenReleaseFailureResponse(
   return oauthError(c, failure.error, failure.description, failure.status);
 }
 
+/**
+ * The answer to a refresh whose identity mapping failed: a mapping that now refuses to issue the
+ * sub (a block, a setting, a mismatch) ends the grant (the user authenticates again), while a
+ * failure of the infrastructure (a salt, key or lookup) stays the server's. Any other failure is
+ * answered as it is.
+ */
+function refreshMappingFailureResponse(
+  c: Context<{ Bindings: Env }>,
+  failure: IDTokenReleaseFailure,
+  response: Response
+): Response {
+  if (failure.kind !== 'invalid_mapping') return response;
+  return failure.infrastructure
+    ? oauthError(c, 'server_error', 'The subject of the tokens could not be derived', 500)
+    : oauthError(
+        c,
+        'invalid_grant',
+        'The subject of the tokens can no longer be issued; the user must authenticate again',
+        400
+      );
+}
+
+/**
+ * The sub the app receives for the user in its ID, access and refresh tokens (a pairwise app's, or
+ * what its identity mapping issues), with no openid scope needed. A failure (no sector, no salt,
+ * an unusable mapping) is the server's: no token is issued with the user's id in its place.
+ */
+async function deriveIssuedSubject(
+  c: Context<{ Bindings: Env }>,
+  tenantId: string,
+  clientId: string,
+  clientMetadata: ClientMetadata,
+  accountUserId: string
+): Promise<
+  { ok: true; sub: string } | { ok: false; response: Response; failure: IDTokenReleaseFailure }
+> {
+  const derived = await deriveIssuedSubjectCore(
+    idTokenReleaseContext(c, tenantId, clientId, clientMetadata),
+    accountUserId
+  );
+  return derived.ok
+    ? derived
+    : {
+        ok: false,
+        response: idTokenReleaseFailureResponse(c, derived.failure),
+        failure: derived.failure,
+      };
+}
+
+/**
+ * Whether a user token (a subject or actor token of a Token Exchange) is refused for the requesting
+ * app, because exchanging it would hand over an identifier the requester must not have:
+ * - a token issued to a pairwise app carries the sealed account reference, and one without (issued
+ *   before it did) has the user's id as its sub: refused, whoever presents it;
+ * - a token issued to another app is that app's identifier for the user (when it carries the
+ *   reference), or the user's id: refused when the requester is pairwise, when the token carries
+ *   a reference, or when the requester would be given a sub other than the user's id.
+ * A token issued to another app that cannot be read (deleted) is refused: whether its tokens carried
+ * a reference is not known.
+ */
+async function userTokenRefusedForRequester(
+  c: Context<{ Bindings: Env }>,
+  input: {
+    requester: ClientMetadata;
+    requesterId: string;
+    issuerClientId: string | undefined;
+    hasReference: boolean;
+    accountUserId: string;
+  }
+): Promise<boolean> {
+  const { requester, requesterId, hasReference, accountUserId } = input;
+  const issuerClientId = input.issuerClientId ?? requesterId;
+  const sameApp = issuerClientId === requesterId;
+  const issuer = sameApp ? requester : await getClientCached(c, c.env, issuerClientId);
+  // Another app that cannot be read (deleted): whether its tokens carry a reference is unknown.
+  if (!issuer) return true;
+  if (!hasReference && issuer.subject_type === 'pairwise') return true;
+  if (sameApp) return false;
+  if (hasReference || requester.subject_type === 'pairwise') return true;
+  const requesterSub = await deriveIssuedSubject(
+    c,
+    getTenantIdFromContext(c),
+    requesterId,
+    requester,
+    accountUserId
+  );
+  return !requesterSub.ok || requesterSub.sub !== accountUserId;
+}
+
+/**
+ * The sub and sealed account reference an access or refresh token carries (issuedSubjectClaims).
+ * The reference is bound to `consentClientId`, the client whose consent the token is granted under.
+ */
+async function sealedTokenSubject(
+  c: Context<{ Bindings: Env }>,
+  tenantId: string,
+  consentClientId: string,
+  issuedSub: string,
+  accountUserId: string
+): Promise<
+  | { ok: true; claims: { sub: string; authrim_subject_ref?: string } }
+  | { ok: false; response: Response }
+> {
+  try {
+    return {
+      ok: true,
+      claims: await issuedSubjectClaims(
+        c.env,
+        { tenantId, clientId: consentClientId },
+        issuedSub,
+        accountUserId
+      ),
+    };
+  } catch (error) {
+    getLogger(c)
+      .module('TOKEN')
+      .error(
+        error instanceof IDTokenSubjectReferenceUnavailableError
+          ? 'The token subject is not the user id but its account reference cannot be sealed'
+          : 'Failed to seal the token subject reference',
+        { clientId: consentClientId },
+        error as Error
+      );
+    return {
+      ok: false,
+      response: oauthError(c, 'server_error', 'Failed to issue the token', 500),
+    };
+  }
+}
+
 async function applyOIDCIdentityMappingToIDTokenClaims(
   c: Context<{ Bindings: Env }>,
   tenantId: string,
@@ -1002,7 +1254,10 @@ async function applyOIDCIdentityMappingToIDTokenClaims(
   claims: Record<string, unknown>,
   grantedScopes?: string[],
   carries?: IDTokenClaimsCarried
-): Promise<{ ok: true; claims: Record<string, unknown> } | { ok: false; response: Response }> {
+): Promise<
+  | { ok: true; claims: Record<string, unknown>; optional: Set<string> }
+  | { ok: false; response: Response; failure: IDTokenReleaseFailure }
+> {
   const mapped = await mapIDTokenClaims(
     idTokenReleaseContext(c, tenantId, clientId, clientMetadata),
     claims,
@@ -1010,26 +1265,68 @@ async function applyOIDCIdentityMappingToIDTokenClaims(
     carries
   );
   return mapped.ok
-    ? { ok: true, claims: mapped.claims }
-    : { ok: false, response: idTokenReleaseFailureResponse(c, mapped.failure) };
+    ? { ok: true, claims: mapped.claims, optional: mapped.optional }
+    : {
+        ok: false,
+        response: idTokenReleaseFailureResponse(c, mapped.failure),
+        failure: mapped.failure,
+      };
 }
 
-/** The ID token's claim release consent is the user's (`userId`), whatever sub the token carries. */
-async function enforceOIDCAttributeReleaseConsentForIDTokenClaims(
+/**
+ * Hold an ID token's claims to the information release approval its grant carries
+ * (information-release-consent.ts). The claims returned are the ones to sign.
+ */
+function enforceOIDCAttributeReleaseConsentForIDTokenClaims(
   c: Context<{ Bindings: Env }>,
-  tenantId: string,
   clientMetadata: ClientMetadata,
-  userId: string,
-  claims: Record<string, unknown>
-): Promise<{ ok: true } | { ok: false; response: Response }> {
-  const released = await enforceIDTokenAttributeRelease(
-    idTokenReleaseContext(c, tenantId, clientMetadata.client_id, clientMetadata),
-    userId,
-    claims
+  approval: readonly string[] | null,
+  claims: Record<string, unknown>,
+  optional: ReadonlySet<string>
+): { ok: true; claims: Record<string, unknown> } | { ok: false; response: Response } {
+  const released = enforceIDTokenAttributeRelease(
+    { clientId: clientMetadata.client_id, log: getLogger(c).module('TOKEN') },
+    approval,
+    claims,
+    optional
   );
   return released.ok
-    ? { ok: true }
+    ? { ok: true, claims: released.claims }
     : { ok: false, response: idTokenReleaseFailureResponse(c, released.failure) };
+}
+
+/**
+ * The information release a grant that does not go through the consent screen carries (device
+ * flow, CIBA, native SSO): the automatic approval (a trusted app, or one that does not ask), else
+ * the person's last decision on the app unless it asks every time (information-release-consent.ts).
+ * Throws when it cannot be read.
+ */
+async function releaseApprovalForGrantWithoutScreen(
+  c: Context<{ Bindings: Env }>,
+  account: DatabaseAdapter,
+  clientMetadata: ClientMetadata,
+  userId: string,
+  consentGeneration: number
+): Promise<string[] | null> {
+  const tenantId = getTenantIdFromContext(c);
+  const setting = readInformationReleaseConsentSetting(clientMetadata.information_release_consent);
+  const trust = await resolveClientTrustPolicy(
+    createAuthContextFromHono(c, tenantId).coreAdapter,
+    tenantId,
+    'oidc_client',
+    clientMetadata.client_id
+  );
+  const trusted = trust !== null && (trust.trusted || trust.skip_authorization_consent);
+  const record =
+    trusted || !setting.enabled
+      ? null
+      : await findReleaseConsentRecord(account, {
+          tenantId,
+          userId,
+          clientId: clientMetadata.client_id,
+          consentGeneration,
+        });
+  return releaseApprovalWithoutScreen(setting, record, trusted);
 }
 
 type DPoPValidationResult = Awaited<ReturnType<typeof validateDPoPProof>>;
@@ -1148,7 +1445,16 @@ async function dpopValidationErrorResponse(
   return response;
 }
 
-async function isDPoPRequiredForTokenRequest(
+/**
+ * The path DPoP `critical_only` is judged on: the one the router dispatched on, so an escaped
+ * spelling (`/%74oken`) cannot look uncritical. A malformed percent escape is not repaired into a
+ * path (see hasMalformedPercentEscape): it is judged as the token endpoint, the strictest case.
+ */
+function dpopRequestPath(c: Context<{ Bindings: Env }>): string {
+  return hasMalformedPercentEscape(c.req.url) ? '/token' : c.req.path;
+}
+
+export async function isDPoPRequiredForTokenRequest(
   c: Context<{ Bindings: Env }>,
   clientMetadata: ClientMetadata
 ): Promise<boolean> {
@@ -1176,7 +1482,7 @@ async function isDPoPRequiredForTokenRequest(
     throw new SecurityProfileSettingsUnavailableError();
   }
 
-  const requestPath = new URL(c.req.url).pathname;
+  const requestPath = dpopRequestPath(c);
   const clientRequiresDpop = isDPoPRequiredForRequest(
     (clientMetadata.dpop_mode as DPoPMode) || 'disabled',
     requestPath,
@@ -1213,6 +1519,36 @@ async function resolveClientAssertionValidationOptions(
   };
 }
 
+/**
+ * A wallet's client attestation at the token endpoint (HAIP, attest_jwt_client_auth). When the
+ * request carries attestation headers they are verified against the tenant's wallet allowlist for
+ * the client the request names; otherwise nothing is presented and the client's registered method
+ * decides (a wallet client then fails it, since only an attestation authenticates one).
+ */
+async function authenticateTokenWallet(
+  c: Context<{ Bindings: Env }>,
+  clientMetadata: ClientMetadata
+): Promise<{ presented: false } | { presented: true; response?: Response }> {
+  const headers = { get: (name: string) => c.req.header(name) ?? null };
+  if (!hasWalletAttestationHeaders(headers)) return { presented: false };
+  const wallet = await authenticateWalletClient({
+    env: c.env,
+    tenantId: getTenantIdFromContext(c),
+    headers,
+    issuer: getRequestIssuer(c),
+    clientId: clientMetadata.client_id,
+  });
+  if (wallet.ok) return { presented: true };
+  moduleLogger.warn('Wallet attestation refused', { reason: wallet.error });
+  return {
+    presented: true,
+    response:
+      wallet.error === 'wallet_allowlist_unavailable'
+        ? oauthError(c, 'temporarily_unavailable', 'Client authentication is unavailable', 503)
+        : oauthError(c, 'invalid_client', 'Client authentication failed', 401),
+  };
+}
+
 async function resolveTokenClientAuthenticationPolicy(
   c: Context<{ Bindings: Env }>,
   clientMetadata: ClientMetadata,
@@ -1221,6 +1557,7 @@ async function resolveTokenClientAuthenticationPolicy(
   presentation: {
     basic: boolean;
     clientSecretPost: boolean;
+    attestation?: boolean;
   }
 ): Promise<
   | { ok: true; assertionOptions: ClientAssertionValidationOptions | undefined }
@@ -1290,7 +1627,7 @@ const moduleLogger = createLogger().module('TOKEN');
 
 type AccessTokenScopedPermission = {
   permission: string;
-  scope_type: 'org' | 'resource';
+  scope_type: 'tenant' | 'group' | 'resource';
   scope_target: string;
 };
 
@@ -1530,6 +1867,7 @@ interface AuthCodeStoreResponse {
   state?: string;
   createdAt?: number;
   consentGeneration?: number; // The user's consent withdrawal generation when the code was granted
+  releaseApproval?: unknown; // The claim names its information release was approved for
   claims?: string; // JSON string of claims parameter
   claimsRequestProtected?: boolean;
   authTime?: number;
@@ -1910,6 +2248,48 @@ async function handleDirectAuthFinishGrant(
     return oauthError(c, 'invalid_grant', 'Direct Auth artifact PKCE verification failed', 400);
   }
 
+  if (metadata.flow_final_artifact !== true)
+    return oauthError(
+      c,
+      'access_denied',
+      'Complete the service Flow before exchanging its final credential',
+      403
+    );
+
+  try {
+    const tenantId = getTenantIdFromContext(c);
+    if (
+      !(await directAuthFlowAllowsMethod(
+        c.env,
+        createAuthContextFromHono(c, tenantId).coreAdapter,
+        tenantId,
+        client_id,
+        metadata,
+        {
+          requireCompleted: true,
+          completedSession: {
+            id: typeof metadata.flow_session_id === 'string' ? metadata.flow_session_id : '',
+            userId: artifactData.userId,
+          },
+        }
+      ))
+    ) {
+      return oauthError(
+        c,
+        'access_denied',
+        'The service Flow does not allow this authentication method',
+        403
+      );
+    }
+  } catch {
+    return oauthError(
+      c,
+      'temporarily_unavailable',
+      'Authentication Flow settings are unavailable',
+      503
+    );
+  }
+
   return await handleAuthorizationCodeGrant(
     c,
     {
@@ -1939,6 +2319,15 @@ async function handleAuthorizationCodeGrant(
   const code = formData.code;
   const redirect_uri = formData.redirect_uri;
   const code_verifier = formData.code_verifier;
+  // Direct Auth's artifact/provider/Flow checks must precede code consumption. The internal
+  // finish call supplies the assurance settings it read before spending that artifact.
+  if (redirect_uri === DIRECT_AUTH_GRANT_REDIRECT_URI && !readAssuranceSettings)
+    return oauthError(
+      c,
+      'invalid_grant',
+      'Direct Auth codes require the direct-auth-finish grant',
+      400
+    );
 
   // Extract client credentials from either form data or Authorization header
   // Supports client_secret_post, client_secret_basic, client_secret_jwt, and private_key_jwt
@@ -2071,7 +2460,7 @@ async function handleAuthorizationCodeGrant(
   // Client-level DPoP mode (disabled | critical_only | all)
   const clientDpopMode = (clientMetadata.dpop_mode as DPoPMode) || 'disabled';
   const clientDpopBoundTokens = Boolean(clientMetadata.dpop_bound_access_tokens);
-  const requestPath = new URL(c.req.url).pathname;
+  const requestPath = dpopRequestPath(c);
 
   // Determine if DPoP is required for this specific request
   const clientRequiresDpop = isDPoPRequiredForRequest(
@@ -2160,18 +2549,23 @@ async function handleAuthorizationCodeGrant(
 
   // Authenticate the client before atomically consuming the authorization code. Otherwise an
   // attacker with a leaked code could invalidate it using deliberately bad client credentials.
+  const walletAuthentication = await authenticateTokenWallet(c, clientMetadata);
+  if (walletAuthentication.presented && walletAuthentication.response) {
+    return walletAuthentication.response;
+  }
   const clientAuthenticationPolicy = await timeTokenRequestDiagnosticOperation(
     c,
     'token_client_auth_policy',
     () =>
       resolveTokenClientAuthenticationPolicy(
         c,
-        clientMetadata as unknown as ClientMetadata,
+        clientMetadata,
         client_assertion,
         client_assertion_type,
         {
           basic: basicAuth.success,
           clientSecretPost: typeof formData.client_secret === 'string',
+          attestation: walletAuthentication.presented,
         }
       )
   );
@@ -2185,7 +2579,7 @@ async function handleAuthorizationCodeGrant(
     const assertionValidation = await validateClientAssertion(
       client_assertion,
       `${getRequestIssuer(c)}/token`,
-      clientMetadata as unknown as ClientMetadata,
+      clientMetadata,
       {
         ...clientAuthenticationPolicy.assertionOptions,
         replayProtection: { env: c.env, tenantId: getTenantIdFromContext(c) },
@@ -2220,23 +2614,43 @@ async function handleAuthorizationCodeGrant(
     return oauthError(c, 'invalid_client', 'Client authentication configuration is invalid', 401);
   }
 
-  // Authorization-code grants are created for the client's configured default target. A token
-  // request may repeat that target, but it must not retarget the user's grant to another resource.
+  let authorizationCodeMTLSThumbprint: string | undefined;
+  if (clientMetadata.tls_client_certificate_bound_access_tokens === true) {
+    const certificateBinding = await validateClientCertificateBinding(c.req.raw, clientMetadata);
+    if (!certificateBinding.valid || !certificateBinding.thumbprint) {
+      return oauthError(c, 'invalid_client', 'Client certificate authentication failed', 401);
+    }
+    authorizationCodeMTLSThumbprint = certificateBinding.thumbprint;
+  }
+
+  // A hosted authorization grant pins its target in the code, not the client's mutable defaults.
+  // The code store checks that target atomically before consuming it. Direct Auth is validated
+  // separately against its completed Flow and the client's permitted token targets.
+  const walletClient = isWalletClient(clientMetadata);
+  const walletResource = walletClient ? getRequestIssuer(c) : undefined;
+  if (
+    walletClient &&
+    ((formData.resource !== undefined && formData.resource !== walletResource) ||
+      formData.audience !== undefined)
+  ) {
+    return oauthError(
+      c,
+      'invalid_target',
+      'Requested resource does not match the authorization grant',
+      400
+    );
+  }
   const audienceResolution = resolveAccessTokenAudience(c, clientMetadata, {
-    resource: formData.resource,
-    audience: formData.audience,
+    resource: walletResource ?? formData.resource,
+    audience: walletClient ? undefined : formData.audience,
     rejectResourceAudienceMismatch: true,
   });
   if (!audienceResolution.ok) {
     return oauthError(c, 'invalid_target', audienceResolution.description, 400);
   }
-  const authorizationGrantResource = getClientDefaultResource(clientMetadata).value;
+  const authorizationGrantResource = audienceResolution.targets[0];
   const requestedGrantResources = [...new Set(audienceResolution.targets)];
-  if (
-    !authorizationGrantResource ||
-    requestedGrantResources.length !== 1 ||
-    requestedGrantResources[0] !== authorizationGrantResource
-  ) {
+  if (!authorizationGrantResource || requestedGrantResources.length !== 1) {
     return oauthError(
       c,
       'invalid_target',
@@ -2440,6 +2854,8 @@ async function handleAuthorizationCodeGrant(
       authorizationDetails: consumedData.authorizationDetails, // RFC 9396: Rich Authorization Requests
       created_at: consumedData.createdAt, // When the code was issued (ms)
       consent_generation: consumedData.consentGeneration, // Its consent withdrawal generation
+      // The claim names its information release was approved for.
+      release_approval: readReleaseApproval(consumedData.releaseApproval),
     };
   } catch (error) {
     // RPC throws error for invalid codes (not found, already consumed, PKCE mismatch, client mismatch)
@@ -2465,6 +2881,15 @@ async function handleAuthorizationCodeGrant(
         c,
         'invalid_grant',
         'The provided authorization grant is invalid, expired, or revoked',
+        400
+      );
+    }
+
+    if (errorMessage.includes('Resource mismatch')) {
+      return oauthError(
+        c,
+        'invalid_target',
+        'Requested resource does not match the authorization grant',
         400
       );
     }
@@ -2507,6 +2932,32 @@ async function handleAuthorizationCodeGrant(
       'redirect_uri does not match the one used in authorization request',
       400
     );
+  }
+
+  // A Direct Auth code bypasses /authorize; enforce the same client scope ceiling at redemption.
+  if (
+    redirect_uri === DIRECT_AUTH_GRANT_REDIRECT_URI &&
+    parseScopeList(authCodeData.scope).some(
+      (requested) => !getClientAllowedScopes(clientMetadata).includes(requested)
+    )
+  ) {
+    return oauthError(c, 'invalid_scope', 'Authorization grant scope is not allowed', 400);
+  }
+
+  // The credential scope is the wallets' alone, whatever else a stored client is registered for.
+  if (!walletClient && parseScopeList(authCodeData.scope).includes(WALLET_ONLY_SCOPE)) {
+    return oauthError(c, 'invalid_scope', 'Authorization grant scope is not allowed', 400);
+  }
+
+  // A wallet (attestation-authenticated client) only redeems a code from the pushed, DPoP-bound
+  // code flow for credential scopes: never one from Direct Auth or one without a key binding.
+  if (
+    walletClient &&
+    (redirect_uri === DIRECT_AUTH_GRANT_REDIRECT_URI ||
+      !authCodeData.dpopJkt ||
+      !walletScopeAllowed(authCodeData.scope))
+  ) {
+    return oauthError(c, 'invalid_grant', 'Authorization code is not valid for this client', 400);
   }
 
   // DPoP Authorization Code Binding verification (RFC 9449)
@@ -2557,6 +3008,7 @@ async function handleAuthorizationCodeGrant(
   const browserRefreshTokenPolicy = getBrowserRefreshTokenPolicy(clientMetadata);
   const lifetimes = tokenLifetimes(c, tenantId, client_id);
   const shouldIssueRefreshToken =
+    !walletClient &&
     (!isBrowserPublicClientRequest ||
       (browserRefreshTokenPolicy === 'dpop_bound' && tokenType === 'DPoP' && Boolean(dpopJkt))) &&
     (await lifetimes.issuesRefreshTokenFor(authCodeData.scope));
@@ -2565,7 +3017,8 @@ async function handleAuthorizationCodeGrant(
     'token_optional_features',
     () =>
       Promise.all([
-        isPolicyEmbeddingEnabled(c.env, getTenantIdFromContext(c)),
+        // Unreadable is null, not off: the claim is then the (empty) computed list (fail closed).
+        isPolicyEmbeddingEnabled(c.env, getTenantIdFromContext(c)).catch(() => null),
         isIdLevelPermissionsEnabled(c.env, getTenantIdFromContext(c)),
         isCustomClaimsEnabled(c.env, getTenantIdFromContext(c)),
         isNativeSSOEnabled(c.env),
@@ -2603,7 +3056,13 @@ async function handleAuthorizationCodeGrant(
   const baseExpiresIn = accessTtlResult.value;
   // Apply Profile-based TTL limit (Human Auth / AI Ephemeral Auth two-layer model)
   // RFC 6749 §4.2.2: Access token lifetime is controlled by the authorization server
-  const expiresIn = Math.min(baseExpiresIn, tenantProfile.max_token_ttl_seconds);
+  // A wallet grant's token is short-lived: it is used once, at the credential endpoint, and its
+  // revocation record (kept for an hour) must outlast it.
+  const expiresIn = Math.min(
+    baseExpiresIn,
+    tenantProfile.max_token_ttl_seconds,
+    isWalletClient(clientMetadata) ? 600 : Number.MAX_SAFE_INTEGER
+  );
 
   if (accountRouteResult.status === 'rejected') {
     log.error(
@@ -2696,7 +3155,7 @@ async function handleAuthorizationCodeGrant(
     tenantId,
     userId: authCodeData.sub,
     scope: authCodeData.scope,
-    clientMetadata: clientMetadata as { minimum_ial?: IAL },
+    clientMetadata: clientMetadata,
     assuranceSettings: assurance.settings,
     clientId: client_id,
     refusal: { error: 'invalid_grant', status: 400 },
@@ -2790,11 +3249,13 @@ async function handleAuthorizationCodeGrant(
         Promise.all([
           getAccessTokenRBACClaims(tokenRBACDatabases(c, authCtx), authCodeData.sub, {
             cache: c.env.REBAC_CACHE,
+            env: c.env,
             claimsConfig: tenantRBACClaimsConfig.accessToken,
             tenantId,
           }),
           getIDTokenRBACClaims(tokenRBACDatabases(c, authCtx), authCodeData.sub, {
             cache: c.env.REBAC_CACHE,
+            env: c.env,
             claimsConfig: tenantRBACClaimsConfig.idToken,
             tenantId,
           }),
@@ -2816,6 +3277,7 @@ async function handleAuthorizationCodeGrant(
         authCodeData.scope,
         {
           cache: c.env.REBAC_CACHE,
+          env: c.env,
           tenantId,
           maxPermissions: (await getEmbeddingLimits(c.env, tenantId)).max_embedded_permissions,
         }
@@ -2829,32 +3291,25 @@ async function handleAuthorizationCodeGrant(
   }
 
   // Phase 8.2: ID-level Resource Permissions
-  let idLevelPermissions: string[] = [];
-  try {
-    if (idLevelPermissionsEnabled) {
-      const limits = await getEmbeddingLimits(c.env, getTenantIdFromContext(c));
-      const allIdPerms = await evaluateIdLevelPermissions(
-        tokenRBACDatabases(c, authCtx),
-        authCodeData.sub,
-        tenantId,
-        { cache: c.env.REBAC_CACHE }
-      );
-      // Apply limits to prevent token bloat
-      if (allIdPerms.length > limits.max_resource_permissions) {
-        log.warn('ID-level permissions truncated', {
-          original: allIdPerms.length,
-          truncated: limits.max_resource_permissions,
-          action: 'TOKEN_BLOAT',
-        });
-        idLevelPermissions = allIdPerms.slice(0, limits.max_resource_permissions);
-      } else {
-        idLevelPermissions = allIdPerms;
-      }
-    }
-  } catch (idLevelError) {
-    // Log but don't fail - ID-level permissions are optional
-    log.error('Failed to evaluate ID-level permissions', {}, idLevelError as Error);
-  }
+  const idLevelPermissions = await embeddedResourcePermissions(
+    c,
+    authCtx,
+    authCodeData.sub,
+    'authorization_code',
+    idLevelPermissionsEnabled
+  );
+
+  // The sub the app receives in every token of this grant (an access token needs no openid scope
+  // for it), derived before the access token is signed: the ID token below needs its at_hash.
+  const issuedSubject = await deriveIssuedSubject(
+    c,
+    tenantId,
+    client_id,
+    clientMetadata,
+    authCodeData.sub
+  );
+  if (!issuedSubject.ok) return issuedSubject.response;
+  const issuedSub = issuedSubject.sub;
 
   // Phase 8.2: Custom Claims Evaluation
   let customClaims: Record<string, unknown> = {};
@@ -2873,17 +3328,23 @@ async function handleAuthorizationCodeGrant(
       const claimContext: TokenClaimEvaluationContext = {
         tenant_id: getTenantIdFromContext(c),
         subject_id: authCodeData.sub,
+        // A template that outputs the subject gives the app's, never the account's id.
+        issued_subject_id: issuedSub,
         client_id: client_id,
         scope: authCodeData.scope || '',
         roles: accessTokenRBACClaims.authrim_roles || [],
         permissions: policyEmbeddingPermissions,
-        org_id: accessTokenRBACClaims.authrim_org_id,
-        org_type: accessTokenRBACClaims.authrim_org_type,
       };
 
       // Evaluate for access token
       const result = await evaluator.evaluate(claimContext, 'access');
-      customClaims = result.claims_to_add;
+      // The evaluator already refuses reserved names; filter again so a rule can never carry a
+      // server-computed authorization claim (authrim_roles, authrim_groups, ...) into the token.
+      customClaims = Object.fromEntries(
+        Object.entries(result.claims_to_add).filter(
+          ([name]) => !(RESERVED_CLAIMS as readonly string[]).includes(name)
+        )
+      );
 
       // Log overrides for audit
       if (result.claim_overrides.length > 0) {
@@ -2908,11 +3369,9 @@ async function handleAuthorizationCodeGrant(
     client_id: string;
     claims?: string;
     claims_request_protected?: boolean;
-    cnf?: { jkt: string };
+    cnf?: { jkt?: string; 'x5t#S256'?: string };
     // Phase 1 RBAC claims
     authrim_roles?: string[];
-    authrim_org_id?: string;
-    authrim_org_type?: string;
     // Phase 2 Policy Embedding (type-level permissions)
     authrim_permissions?: string[];
     authrim_scoped_permissions?: AccessTokenScopedPermission[];
@@ -2921,10 +3380,11 @@ async function handleAuthorizationCodeGrant(
     // Phase 8.2: Custom Claims (dynamic via [key: string]: unknown)
     [key: string]: unknown;
   } = {
-    // Phase 1 RBAC: Add RBAC claims to access token
-    ...accessTokenRBACClaims,
     // Phase 8.2: Add custom claims from rule evaluation
     ...customClaims,
+    // Phase 1 RBAC: the server-computed authorization claims are assigned after the custom claims,
+    // so no rule can replace authrim_roles / authrim_groups / authrim_scoped_*.
+    ...accessTokenRBACClaims,
     // Protocol claims are assigned last so no evaluated or derived claim can replace the grant.
     iss: getRequestIssuer(c),
     sub: authCodeData.sub,
@@ -2939,15 +3399,17 @@ async function handleAuthorizationCodeGrant(
       consentClientId: client_id,
       tokenClientId: client_id,
     }),
+    // The information release the authorization was approved for (UserInfo holds to it).
+    [RELEASE_APPROVAL_CLAIM]: authCodeData.release_approval ?? [],
   };
 
   // Phase 2 Policy Embedding: Add evaluated permissions
-  if (policyEmbeddingPermissions.length > 0) {
-    accessTokenClaims.authrim_permissions = policyEmbeddingPermissions;
-  }
-  if (policyEmbeddingScopedPermissions.length > 0) {
-    accessTokenClaims.authrim_scoped_permissions = policyEmbeddingScopedPermissions;
-  }
+  applyEmbeddedPermissions(
+    accessTokenClaims,
+    policyEmbeddingEnabled !== false,
+    policyEmbeddingPermissions,
+    policyEmbeddingScopedPermissions
+  );
 
   // Phase 8.2: Add ID-level resource permissions
   if (idLevelPermissions.length > 0) {
@@ -2960,9 +3422,18 @@ async function handleAuthorizationCodeGrant(
     accessTokenClaims.claims_request_protected = authCodeData.claimsRequestProtected === true;
   }
 
+  // A token of a wallet that authenticated with its client attestation says so; the credential
+  // endpoint accepts no other grant (a stored client of the same id gets no such token).
+  // Set for a wallet and for nobody else, whatever a claim rule produced.
+  if (walletClient) accessTokenClaims.attestation_authenticated = true;
+  else delete accessTokenClaims.attestation_authenticated;
+
   // Add DPoP confirmation (cnf) claim if DPoP is used
-  if (dpopJkt) {
-    accessTokenClaims.cnf = { jkt: dpopJkt };
+  if (dpopJkt || authorizationCodeMTLSThumbprint) {
+    accessTokenClaims.cnf = {
+      ...(dpopJkt ? { jkt: dpopJkt } : {}),
+      ...(authorizationCodeMTLSThumbprint ? { 'x5t#S256': authorizationCodeMTLSThumbprint } : {}),
+    };
   }
 
   // Assurance (include_in_access_token): how the user authenticated, as RFC 9068 carries it.
@@ -2987,6 +3458,18 @@ async function handleAuthorizationCodeGrant(
       log.warn('Failed to parse authorization_details for access token', { action: 'RAR' });
     }
   }
+
+  const accessTokenSubject = await sealedTokenSubject(
+    c,
+    tenantId,
+    client_id,
+    issuedSub,
+    authCodeData.sub
+  );
+  if (!accessTokenSubject.ok) return accessTokenSubject.response;
+  // After every other claim: the sub the app receives and, when it is not the user's id, the sealed
+  // account reference (accessTokenConsentClaims leaves it unset).
+  Object.assign(accessTokenClaims, accessTokenSubject.claims);
 
   let accessToken: string;
   let tokenJti: string;
@@ -3237,10 +3720,37 @@ async function handleAuthorizationCodeGrant(
         getAdapter: () => piiCtx.coreAdapter,
         onError: (message, error) => log.error(message, { clientId: client_id }, error as Error),
       });
+      // A `sub` value the claims request names is the sub the app receives (a pairwise app's),
+      // never the account's id.
+      const subjectValue = claimsRequestRestrictsSub(parsedClaimsRequest.request, 'id_token')
+        ? await deriveIDTokenSubject(
+            idTokenReleaseContext(c, tenantId, client_id, clientMetadata),
+            authCodeData.sub
+          )
+        : undefined;
+      // Only the server-computed claims the app's Destination Profile discloses for the ID token
+      // (and the granted scopes allow) are handed to the SAO rules, as deep copies: an abort or an
+      // omit cannot tell the app what its profile does not release. The others are left out of
+      // this evaluation; the release below applies the profile to the claims as before.
+      const saoInitialClaims: Record<string, unknown> = { ...idTokenClaims };
+      for (const name of Object.keys(idTokenRBACClaims)) delete saoInitialClaims[name];
+      Object.assign(
+        saoInitialClaims,
+        await resolveDisclosedServerClaims({
+          env: c.env,
+          tenantId,
+          clientId: client_id,
+          selector: clientMetadata.identity_mapping,
+          surface: 'id_token',
+          grantedScopes: grantedIdTokenScopes,
+          claims: idTokenRBACClaims,
+        })
+      );
       const requestedIdTokenClaims = evaluateClaimsForTarget({
         target: 'id_token',
+        ...(subjectValue !== undefined ? { subjectValue } : {}),
         claimsRequest: parsedClaimsRequest.request,
-        initialClaims: idTokenClaims,
+        initialClaims: saoInitialClaims,
         availableClaims: {
           ...availableClaims,
           ...(assuranceClaims.eduperson_assurance
@@ -3294,128 +3804,136 @@ async function handleAuthorizationCodeGrant(
     c,
     'token_attribute_consent',
     () =>
-      enforceOIDCAttributeReleaseConsentForIDTokenClaims(
-        c,
-        tenantId,
-        clientMetadata,
-        authCodeData.sub,
-        idTokenClaims
+      Promise.resolve(
+        enforceOIDCAttributeReleaseConsentForIDTokenClaims(
+          c,
+          clientMetadata,
+          authCodeData.release_approval,
+          idTokenClaims,
+          mappedIdTokenClaims.optional
+        )
       )
   );
   if (!idTokenConsent.ok) {
     return idTokenConsent.response;
   }
+  idTokenClaims = idTokenConsent.claims;
 
-  let idToken: string;
-  try {
-    // Check if client requests SD-JWT ID Token (RFC 9901)
-    // SD-JWT for a client that requests it, where the tenant enables it (feature.enable_sd_jwt).
-    const useSDJWT =
-      clientMetadata.id_token_signed_response_type === 'sd-jwt' &&
-      (await resolvePolicyFlags(c.env, getTenantIdFromContext(c))).sdJwt;
+  // A wallet asks for credentials, not an OIDC login: it gets no ID token.
+  let idToken: string | undefined;
+  if (!walletClient) {
+    try {
+      // Check if client requests SD-JWT ID Token (RFC 9901)
+      // SD-JWT for a client that requests it, where the tenant enables it (feature.enable_sd_jwt).
+      const useSDJWT =
+        clientMetadata.id_token_signed_response_type === 'sd-jwt' &&
+        (await resolvePolicyFlags(c.env, getTenantIdFromContext(c))).sdJwt;
 
-    if (useSDJWT) {
-      // Create SD-JWT ID Token with selective disclosure
-      const rawSelectiveClaims = clientMetadata.sd_jwt_selective_claims;
-      const selectiveClaims: string[] = Array.isArray(rawSelectiveClaims)
-        ? rawSelectiveClaims
-        : ['email', 'phone_number', 'address', 'birthdate'];
-      idToken = await createClientSDJWTIDToken(
-        c.env,
-        tenantId,
-        clientMetadata,
-        idTokenClaims as Omit<IDTokenClaims, 'iat' | 'exp'>,
-        await lifetimes.idToken(),
-        selectiveClaims,
-        {
-          userId: authCodeData.sub,
-          consentGeneration: authCodeData.consent_generation ?? consentWithdrawal.generation,
-        }
-      );
-      log.debug('Created SD-JWT ID Token', { clientId: client_id, action: 'SD-JWT' });
-    } else {
-      // For Authorization Code Flow, ID token should only contain standard claims
-      // Scope-based claims (profile, email) are returned from UserInfo endpoint
-      const idTokenExpiresIn = await lifetimes.idToken();
-      idToken = await timeTokenRequestDiagnosticOperation(c, 'token_id_create', () =>
-        createClientIDToken(
+      if (useSDJWT) {
+        // Create SD-JWT ID Token with selective disclosure
+        const rawSelectiveClaims = clientMetadata.sd_jwt_selective_claims;
+        const selectiveClaims: string[] = Array.isArray(rawSelectiveClaims)
+          ? rawSelectiveClaims
+          : ['email', 'phone_number', 'address', 'birthdate'];
+        idToken = await createClientSDJWTIDToken(
           c.env,
           tenantId,
           clientMetadata,
           idTokenClaims as Omit<IDTokenClaims, 'iat' | 'exp'>,
-          idTokenExpiresIn,
+          await lifetimes.idToken(),
+          selectiveClaims,
           {
             userId: authCodeData.sub,
             consentGeneration: authCodeData.consent_generation ?? consentWithdrawal.generation,
+            releaseApproval: authCodeData.release_approval,
           }
-        )
+        );
+        log.debug('Created SD-JWT ID Token', { clientId: client_id, action: 'SD-JWT' });
+      } else {
+        // For Authorization Code Flow, ID token should only contain standard claims
+        // Scope-based claims (profile, email) are returned from UserInfo endpoint
+        const idTokenExpiresIn = await lifetimes.idToken();
+        idToken = await timeTokenRequestDiagnosticOperation(c, 'token_id_create', () =>
+          createClientIDToken(
+            c.env,
+            tenantId,
+            clientMetadata,
+            idTokenClaims as Omit<IDTokenClaims, 'iat' | 'exp'>,
+            idTokenExpiresIn,
+            {
+              userId: authCodeData.sub,
+              consentGeneration: authCodeData.consent_generation ?? consentWithdrawal.generation,
+              releaseApproval: authCodeData.release_approval,
+            }
+          )
+        );
+      }
+
+      // JWE: Check if client requires ID token encryption (RFC 7516)
+      // Note: SD-JWT can also be encrypted (nested: SD-JWT inside JWE)
+      // Note: clientMetadata was already fetched during client authentication above
+      if (isIDTokenEncryptionRequired(clientMetadata)) {
+        const alg = clientMetadata.id_token_encrypted_response_alg as string;
+        const enc = clientMetadata.id_token_encrypted_response_enc as string;
+
+        // Validate encryption algorithms
+        try {
+          validateJWEOptions(alg, enc);
+        } catch (validationError) {
+          // Security: Log internal details but return generic message to prevent information leakage
+          log.error('Invalid JWE options', { validationError });
+          return c.json(
+            {
+              error: 'invalid_client_metadata',
+              error_description: 'Client encryption configuration is invalid',
+            },
+            400
+          );
+        }
+
+        // Get client's public key for encryption
+        const publicKey = await getClientPublicKey(clientMetadata, undefined, alg as JWEAlgorithm);
+        if (!publicKey) {
+          log.error('Client requires encryption but no public key available', {});
+          return c.json(
+            {
+              error: 'invalid_client_metadata',
+              error_description:
+                'Client requires ID token encryption but no public key (jwks or jwks_uri) is configured',
+            },
+            400
+          );
+        }
+
+        // Encrypt the signed ID token (nested JWT: JWS inside JWE)
+        try {
+          idToken = await encryptJWT(idToken, publicKey, {
+            alg: alg as JWEAlgorithm,
+            enc: enc as JWEEncryption,
+            cty: 'JWT', // Content type is JWT (the signed ID token)
+            kid: publicKey.kid,
+          });
+        } catch (encryptError) {
+          log.error('Failed to encrypt ID token', {}, encryptError as Error);
+          return c.json(
+            {
+              error: 'server_error',
+              error_description: 'Failed to encrypt ID token',
+            },
+            500
+          );
+        }
+      }
+    } catch (error) {
+      log.error('Failed to create ID token', {}, error as Error);
+      return c.json(
+        {
+          error: 'server_error',
+          error_description: 'Failed to create ID token',
+        },
+        500
       );
     }
-
-    // JWE: Check if client requires ID token encryption (RFC 7516)
-    // Note: SD-JWT can also be encrypted (nested: SD-JWT inside JWE)
-    // Note: clientMetadata was already fetched during client authentication above
-    if (isIDTokenEncryptionRequired(clientMetadata)) {
-      const alg = clientMetadata.id_token_encrypted_response_alg as string;
-      const enc = clientMetadata.id_token_encrypted_response_enc as string;
-
-      // Validate encryption algorithms
-      try {
-        validateJWEOptions(alg, enc);
-      } catch (validationError) {
-        // Security: Log internal details but return generic message to prevent information leakage
-        log.error('Invalid JWE options', { validationError });
-        return c.json(
-          {
-            error: 'invalid_client_metadata',
-            error_description: 'Client encryption configuration is invalid',
-          },
-          400
-        );
-      }
-
-      // Get client's public key for encryption
-      const publicKey = await getClientPublicKey(clientMetadata, undefined, alg as JWEAlgorithm);
-      if (!publicKey) {
-        log.error('Client requires encryption but no public key available', {});
-        return c.json(
-          {
-            error: 'invalid_client_metadata',
-            error_description:
-              'Client requires ID token encryption but no public key (jwks or jwks_uri) is configured',
-          },
-          400
-        );
-      }
-
-      // Encrypt the signed ID token (nested JWT: JWS inside JWE)
-      try {
-        idToken = await encryptJWT(idToken, publicKey, {
-          alg: alg as JWEAlgorithm,
-          enc: enc as JWEEncryption,
-          cty: 'JWT', // Content type is JWT (the signed ID token)
-          kid: publicKey.kid,
-        });
-      } catch (encryptError) {
-        log.error('Failed to encrypt ID token', {}, encryptError as Error);
-        return c.json(
-          {
-            error: 'server_error',
-            error_description: 'Failed to encrypt ID token',
-          },
-          500
-        );
-      }
-    }
-  } catch (error) {
-    log.error('Failed to create ID token', {}, error as Error);
-    return c.json(
-      {
-        error: 'server_error',
-        error_description: 'Failed to create ID token',
-      },
-      500
-    );
   }
 
   // Generate Refresh Token
@@ -3429,15 +3947,34 @@ async function handleAuthorizationCodeGrant(
       return oauthError(c, 'server_error', 'Failed to load token configuration', 500);
     }
     const refreshTokenTtl = refreshTokenExpiresIn;
+    const refreshTokenSubject = await sealedTokenSubject(
+      c,
+      tenantId,
+      client_id,
+      issuedSub,
+      authCodeData.sub
+    );
+    if (!refreshTokenSubject.ok) return refreshTokenSubject.response;
     try {
       const refreshTokenClaims = {
         iss: getRequestIssuer(c),
-        sub: authCodeData.sub,
+        // The sub the app receives and the sealed account reference (the rotator below keeps the
+        // account's id).
+        ...refreshTokenSubject.claims,
         aud: client_id,
         scope: authCodeData.scope,
         client_id: client_id,
         resource_aud: audienceResolution.audience,
-        ...(dpopJkt ? { cnf: { jkt: dpopJkt } } : {}),
+        ...(dpopJkt || authorizationCodeMTLSThumbprint
+          ? {
+              cnf: {
+                ...(dpopJkt ? { jkt: dpopJkt } : {}),
+                ...(authorizationCodeMTLSThumbprint
+                  ? { 'x5t#S256': authorizationCodeMTLSThumbprint }
+                  : {}),
+              },
+            }
+          : {}),
       };
 
       // V2/V3: Register with RefreshTokenRotator first to get version
@@ -3488,6 +4025,10 @@ async function handleAuthorizationCodeGrant(
                 ...(authCodeData.pushed_signed_request ? { pushed_signed_request: true } : {}),
               },
               consentGeneration: consentWithdrawal.generation,
+              // Kept by the family, so its refreshes release what the authorization approved.
+              releaseApproval: authCodeData.release_approval ?? [],
+              // The sub the ID token carries for this app, which every refresh must give again.
+              issuedSubject: issuedSub,
             })
           );
           refreshTokenJti = familyResult.jti;
@@ -3714,7 +4255,7 @@ async function handleAuthorizationCodeGrant(
     access_token: accessToken,
     token_type: tokenType, // 'Bearer' or 'DPoP' depending on DPoP usage
     expires_in: expiresIn,
-    id_token: idToken,
+    ...(idToken !== undefined && { id_token: idToken }),
     ...(refreshToken && { refresh_token: refreshToken }),
     ...refreshTokenExpiryMetadata,
     scope: authCodeData.scope, // OAuth 2.0 spec: include scope for clarity
@@ -3873,7 +4414,7 @@ async function handleRefreshTokenGrant(
   }
 
   // Cast to ClientMetadata for type safety
-  const typedClient = clientMetadata as unknown as ClientMetadata;
+  const typedClient = clientMetadata;
   const dpopProof = extractDPoPProof(c.req.raw.headers);
   // A refresh token continues its family's grant: whether that met FAL3 is recorded on the family,
   // checked once it is read (below).
@@ -4036,23 +4577,40 @@ async function handleRefreshTokenGrant(
     return oauthError(c, 'invalid_grant', 'Refresh token missing JTI', 400);
   }
 
-  // V2: Extract userId (sub) and version (rtv) from the verified JWT for validation
-  const userId = refreshTokenPayload.sub as string;
+  // V2: Extract the account (from the verified JWT's sub, or its sealed account reference when the
+  // sub is the one the app receives) and the version (rtv) for validation. The reference is opened
+  // only now, after the signature, issuer, audience and client checks above; a pairwise app's
+  // refresh token without one (issued before it carried one) is refused.
+  const presentedSubject = await resolveIssuedTokenAccount(
+    c.env,
+    getTenantIdFromContext(c),
+    client_id,
+    refreshTokenPayload,
+    typedClient.subject_type === 'pairwise'
+  );
+  if (!presentedSubject.ok) {
+    return presentedSubject.reason === 'unavailable'
+      ? oauthError(c, 'temporarily_unavailable', 'Account data is unavailable', 503)
+      : oauthError(c, 'invalid_grant', 'Refresh token is invalid or expired', 400);
+  }
+  const userId = presentedSubject.userId;
   const version = typeof refreshTokenPayload.rtv === 'number' ? refreshTokenPayload.rtv : 1;
 
-  if (!userId) {
-    return oauthError(c, 'invalid_grant', 'Refresh token missing subject', 400);
-  }
-
   // Retrieve refresh token metadata from RefreshTokenRotator DO (V2) only after verification.
-  const refreshTokenData = await getRefreshToken(
-    c.env,
-    userId,
-    version,
-    client_id,
-    jti,
-    getTenantIdFromContext(c)
-  );
+  let refreshTokenData: Awaited<ReturnType<typeof getRefreshToken>>;
+  try {
+    refreshTokenData = await getRefreshToken(
+      c.env,
+      userId,
+      version,
+      client_id,
+      jti,
+      getTenantIdFromContext(c)
+    );
+  } catch {
+    // The family could not be read: retryable, not proof the token is invalid
+    return oauthError(c, 'temporarily_unavailable', 'Refresh token store is unavailable', 503);
+  }
   if (!refreshTokenData) {
     return oauthError(c, 'invalid_grant', 'Refresh token is invalid or expired', 400);
   }
@@ -4158,6 +4716,47 @@ async function handleRefreshTokenGrant(
   });
   if (refreshIalError) return refreshIalError;
 
+  // The sub the app receives: the one the family recorded at the original authentication (OIDC
+  // Core 12.2), which must still be the one the app's configuration derives (a pairwise app whose
+  // sector changed is not served: the user authenticates again). A pairwise app's family without
+  // one (issued before it was recorded) is refused.
+  const storedIssuedSub = refreshTokenData.family_issued_subject;
+  if (typedClient.subject_type === 'pairwise' && storedIssuedSub === undefined) {
+    return oauthError(c, 'invalid_grant', 'Refresh token is invalid or expired', 400);
+  }
+  const issuedSub = storedIssuedSub ?? refreshTokenData.sub;
+  {
+    // Always derived now (whatever the scope, and whether or not an ID token is issued): a mapping
+    // bound since the family began, or an identifier an exception now suppresses, stops the refresh
+    // rather than a new access token naming the user by their id.
+    const derived = await deriveIssuedSubject(
+      c,
+      tenantId,
+      client_id,
+      typedClient,
+      refreshTokenData.sub
+    );
+    if (!derived.ok) {
+      return refreshMappingFailureResponse(c, derived.failure, derived.response);
+    }
+    if (derived.sub !== issuedSub) {
+      return oauthError(
+        c,
+        'invalid_grant',
+        'The subject of the tokens changed; the user must authenticate again',
+        400
+      );
+    }
+  }
+  const refreshedTokenSubject = await sealedTokenSubject(
+    c,
+    tenantId,
+    client_id,
+    issuedSub,
+    refreshTokenData.sub
+  );
+  if (!refreshedTokenSubject.ok) return refreshedTokenSubject.response;
+
   // Phase 2 RBAC: Fetch fresh RBAC claims for token refresh
   // User's roles/organization may have changed since the original token was issued
   let accessTokenRBACClaims: Awaited<ReturnType<typeof getAccessTokenRBACClaims>> = {};
@@ -4167,11 +4766,13 @@ async function handleRefreshTokenGrant(
     [accessTokenRBACClaims, idTokenRBACClaims] = await Promise.all([
       getAccessTokenRBACClaims(tokenRBACDatabases(c, authCtx), refreshTokenData.sub, {
         cache: c.env.REBAC_CACHE,
+        env: c.env,
         claimsConfig: tenantRBACClaimsConfig.accessToken,
         tenantId,
       }),
       getIDTokenRBACClaims(tokenRBACDatabases(c, authCtx), refreshTokenData.sub, {
         cache: c.env.REBAC_CACHE,
+        env: c.env,
         claimsConfig: tenantRBACClaimsConfig.idToken,
         tenantId,
       }),
@@ -4184,8 +4785,11 @@ async function handleRefreshTokenGrant(
   // Phase 2 Policy Embedding: Evaluate permissions from scope if enabled
   let policyEmbeddingPermissions: string[] = [];
   let policyEmbeddingScopedPermissions: AccessTokenScopedPermission[] = [];
+  // Fail closed: until the flag reads off, the claim is the computed list only.
+  let policyEmbeddingApplies = true;
   try {
     const policyEmbeddingEnabled = await isPolicyEmbeddingEnabled(c.env, getTenantIdFromContext(c));
+    policyEmbeddingApplies = policyEmbeddingEnabled;
     if (policyEmbeddingEnabled && grantedScope) {
       const policyEmbedding = await evaluatePermissionEmbeddingForScope(
         tokenRBACDatabases(c, authCtx),
@@ -4193,6 +4797,7 @@ async function handleRefreshTokenGrant(
         grantedScope,
         {
           cache: c.env.REBAC_CACHE,
+          env: c.env,
           tenantId: authCtx.tenantId,
           maxPermissions: (await getEmbeddingLimits(c.env, authCtx.tenantId))
             .max_embedded_permissions,
@@ -4205,6 +4810,14 @@ async function handleRefreshTokenGrant(
     // Log but don't fail - policy embedding is optional
     log.error('Failed to evaluate policy permissions for refresh token', {}, policyError as Error);
   }
+
+  // Phase 8.2: ID-level Resource Permissions, read again as at the code exchange
+  const idLevelPermissions = await embeddedResourcePermissions(
+    c,
+    authCtx,
+    refreshTokenData.sub,
+    'refresh_token'
+  );
 
   // Revalidate guest authorization on refresh independently of public claim classification.
   try {
@@ -4333,6 +4946,7 @@ async function handleRefreshTokenGrant(
       cnf?: { jkt: string } | { 'x5t#S256': string };
       authrim_permissions?: string[];
       authrim_scoped_permissions?: AccessTokenScopedPermission[];
+      authrim_resource_permissions?: string[];
       [key: string]: unknown;
     } = {
       iss: getRequestIssuer(c),
@@ -4350,14 +4964,19 @@ async function handleRefreshTokenGrant(
         consentClientId: client_id,
         tokenClientId: client_id,
       }),
+      // The information release the family's authorization was approved for.
+      [RELEASE_APPROVAL_CLAIM]: refreshTokenData.family_release_approval ?? [],
     };
 
     // Phase 2 Policy Embedding: Add evaluated permissions
-    if (policyEmbeddingPermissions.length > 0) {
-      accessTokenClaims.authrim_permissions = policyEmbeddingPermissions;
-    }
-    if (policyEmbeddingScopedPermissions.length > 0) {
-      accessTokenClaims.authrim_scoped_permissions = policyEmbeddingScopedPermissions;
+    applyEmbeddedPermissions(
+      accessTokenClaims,
+      policyEmbeddingApplies,
+      policyEmbeddingPermissions,
+      policyEmbeddingScopedPermissions
+    );
+    if (idLevelPermissions.length > 0) {
+      accessTokenClaims.authrim_resource_permissions = idLevelPermissions;
     }
 
     // Add DPoP confirmation (cnf) claim if DPoP is used
@@ -4387,6 +5006,9 @@ async function handleRefreshTokenGrant(
         }
       }
     }
+
+    // The sub the app receives, and the sealed account reference when it is not the user's id.
+    Object.assign(accessTokenClaims, refreshedTokenSubject.claims);
 
     // Generate region-aware JTI for token revocation sharding
     const { jti: regionAwareJti } = await generateRegionAwareJti(c.env, getTenantIdFromContext(c));
@@ -4437,20 +5059,43 @@ async function handleRefreshTokenGrant(
         splitScope(grantedScope)
       );
       if (!mappedIdTokenClaims.ok) {
-        return mappedIdTokenClaims.response;
+        return refreshMappingFailureResponse(
+          c,
+          mappedIdTokenClaims.failure,
+          mappedIdTokenClaims.response
+        );
       }
       idTokenClaims = mappedIdTokenClaims.claims;
 
-      const idTokenConsent = await enforceOIDCAttributeReleaseConsentForIDTokenClaims(
+      // OIDC Core 12.2: the refreshed ID token names the same End-User as the first one: the sub
+      // the grant's ID token carried. A sub the app's configuration now derives differently (a
+      // pairwise app whose sector changed) is not issued: the user authenticates again. A pairwise
+      // app's family must carry it.
+      const storedSubject = refreshTokenData.family_issued_subject;
+      if (
+        storedSubject !== undefined
+          ? idTokenClaims.sub !== storedSubject
+          : clientMetadata.subject_type === 'pairwise'
+      ) {
+        return oauthError(
+          c,
+          'invalid_grant',
+          'The subject of the ID token changed; the user must authenticate again',
+          400
+        );
+      }
+
+      const idTokenConsent = enforceOIDCAttributeReleaseConsentForIDTokenClaims(
         c,
-        tenantId,
         clientMetadata,
-        refreshTokenData.sub,
-        idTokenClaims
+        refreshTokenData.family_release_approval ?? null,
+        idTokenClaims,
+        mappedIdTokenClaims.optional
       );
       if (!idTokenConsent.ok) {
         return idTokenConsent.response;
       }
+      idTokenClaims = idTokenConsent.claims;
 
       // Check if client requests SD-JWT ID Token (RFC 9901)
       // SD-JWT for a client that requests it, where the tenant enables it (feature.enable_sd_jwt).
@@ -4474,6 +5119,7 @@ async function handleRefreshTokenGrant(
             userId: refreshTokenData.sub,
             consentGeneration:
               refreshTokenData.family_consent_generation ?? familyConsentState.generation,
+            releaseApproval: refreshTokenData.family_release_approval ?? null,
           }
         );
       } else {
@@ -4487,6 +5133,7 @@ async function handleRefreshTokenGrant(
             userId: refreshTokenData.sub,
             consentGeneration:
               refreshTokenData.family_consent_generation ?? familyConsentState.generation,
+            releaseApproval: refreshTokenData.family_release_approval ?? null,
           }
         );
       }
@@ -4568,7 +5215,7 @@ async function handleRefreshTokenGrant(
       // Create JWT with new version (rtv claim)
       const refreshTokenClaims = {
         iss: getRequestIssuer(c),
-        sub: refreshTokenData.sub,
+        ...refreshedTokenSubject.claims,
         aud: client_id,
         scope: grantedScope,
         client_id: client_id,
@@ -4806,8 +5453,16 @@ async function handleJWTBearerGrant(
 
   const claims = validation.claims;
 
-  // Determine scope: use requested scope or scope from assertion
-  let grantedScope = scope || claims.scope || 'openid';
+  // The signed assertion is the authority; request parameters may only narrow it.
+  const assertionScopes = parseScopeList(claims.scope);
+  const requestedScopes = parseScopeList(scope);
+  if (
+    assertionScopes.length === 0 ||
+    requestedScopes.some((requested) => !assertionScopes.includes(requested))
+  ) {
+    return oauthError(c, 'invalid_scope', 'Requested scope exceeds the JWT assertion', 400);
+  }
+  let grantedScope = requestedScopes.length ? requestedScopes.join(' ') : assertionScopes.join(' ');
 
   // Validate scope against allowed scopes for the issuer
   const trustedIssuer = trustedIssuers.get(claims.iss);
@@ -4844,6 +5499,19 @@ async function handleJWTBearerGrant(
     default_audience?: string;
     allowed_resources?: string[];
   };
+
+  const assertionResources =
+    typeof claims.resource === 'string'
+      ? [claims.resource]
+      : Array.isArray(claims.resource)
+        ? claims.resource
+        : [];
+  if (
+    (requestedResource && !assertionResources.includes(requestedResource)) ||
+    (requestedAudience && !assertionResources.includes(requestedAudience))
+  ) {
+    return oauthError(c, 'invalid_target', 'Requested target exceeds the JWT assertion', 400);
+  }
 
   if (trustedIssuer?.allowed_scopes) {
     const requestedScopes = grantedScope.split(' ');
@@ -5118,7 +5786,7 @@ async function handleDeviceCodeGrant(
 
   if (isDeviceCodePublicClient(clientMetadata)) {
     const methodValidation = validateRegisteredClientAuthenticationMethod(
-      clientMetadata as unknown as ClientMetadata,
+      clientMetadata,
       clientAuth.credentials.presentation
     );
     if (!methodValidation.valid) {
@@ -5126,7 +5794,7 @@ async function handleDeviceCodeGrant(
     }
   } else {
     const authenticated = await authenticateConfidentialOAuthClient(
-      clientMetadata as unknown as ClientMetadata,
+      clientMetadata,
       `${getRequestIssuer(c)}/token`,
       clientAuth.credentials,
       { replayProtection: { env: c.env, tenantId: getTenantIdFromContext(c) } }
@@ -5134,6 +5802,15 @@ async function handleDeviceCodeGrant(
     if (!authenticated.ok) {
       return oauthError(c, authenticated.error, authenticated.errorDescription, 401);
     }
+  }
+
+  let deviceMTLSThumbprint: string | undefined;
+  if (clientMetadata.tls_client_certificate_bound_access_tokens === true) {
+    const certificateBinding = await validateClientCertificateBinding(c.req.raw, clientMetadata);
+    if (!certificateBinding.valid || !certificateBinding.thumbprint) {
+      return oauthError(c, 'invalid_client', 'Client certificate authentication failed', 401);
+    }
+    deviceMTLSThumbprint = certificateBinding.thumbprint;
   }
 
   // Get device code metadata from DeviceCodeStore
@@ -5263,10 +5940,7 @@ async function handleDeviceCodeGrant(
     fromPushedSignedRequest: false,
   });
   if ('error' in assurance) return assurance.error;
-  if (
-    (await isDPoPRequiredForTokenRequest(c, clientMetadata as unknown as ClientMetadata)) &&
-    !dpopProof
-  ) {
+  if ((await isDPoPRequiredForTokenRequest(c, clientMetadata)) && !dpopProof) {
     return oauthError(c, 'invalid_request', 'DPoP proof is required for this request', 400);
   }
 
@@ -5331,7 +6005,7 @@ async function handleDeviceCodeGrant(
     tenantId,
     userId: metadata.sub,
     scope: metadata.scope,
-    clientMetadata: clientMetadata as { minimum_ial?: IAL },
+    clientMetadata: clientMetadata,
     assuranceSettings: assurance.settings,
     clientId: client_id,
     refusal: { error: 'access_denied', status: 403 },
@@ -5388,11 +6062,13 @@ async function handleDeviceCodeGrant(
     [accessTokenRBACClaims, idTokenRBACClaims] = await Promise.all([
       getAccessTokenRBACClaims(tokenRBACDatabases(c, authCtx), metadata.sub, {
         cache: c.env.REBAC_CACHE,
+        env: c.env,
         claimsConfig: tenantRBACClaimsConfig.accessToken,
         tenantId: authCtx.tenantId,
       }),
       getIDTokenRBACClaims(tokenRBACDatabases(c, authCtx), metadata.sub, {
         cache: c.env.REBAC_CACHE,
+        env: c.env,
         claimsConfig: tenantRBACClaimsConfig.idToken,
         tenantId: authCtx.tenantId,
       }),
@@ -5405,8 +6081,11 @@ async function handleDeviceCodeGrant(
   // Phase 2 Policy Embedding: Evaluate permissions from scope if enabled
   let policyEmbeddingPermissions: string[] = [];
   let policyEmbeddingScopedPermissions: AccessTokenScopedPermission[] = [];
+  // Fail closed: until the flag reads off, the claim is the computed list only.
+  let policyEmbeddingApplies = true;
   try {
     const policyEmbeddingEnabled = await isPolicyEmbeddingEnabled(c.env, getTenantIdFromContext(c));
+    policyEmbeddingApplies = policyEmbeddingEnabled;
     if (policyEmbeddingEnabled && metadata.scope && metadata.sub) {
       const policyEmbedding = await evaluatePermissionEmbeddingForScope(
         tokenRBACDatabases(c, authCtx),
@@ -5414,6 +6093,7 @@ async function handleDeviceCodeGrant(
         metadata.scope,
         {
           cache: c.env.REBAC_CACHE,
+          env: c.env,
           tenantId: authCtx.tenantId,
           maxPermissions: (await getEmbeddingLimits(c.env, authCtx.tenantId))
             .max_embedded_permissions,
@@ -5426,6 +6106,37 @@ async function handleDeviceCodeGrant(
     // Log but don't fail - policy embedding is optional
     log.error('Failed to evaluate policy permissions for device flow', {}, policyError as Error);
   }
+
+  // Phase 8.2: ID-level Resource Permissions, as at the code exchange
+  const idLevelPermissions = metadata.sub
+    ? await embeddedResourcePermissions(c, authCtx, metadata.sub, 'device_code')
+    : [];
+
+  // The information release the device grant carries (it does not go through the consent screen).
+  let deviceReleaseApproval: string[] | null;
+  try {
+    deviceReleaseApproval = await releaseApprovalForGrantWithoutScreen(
+      c,
+      authCtx.coreAdapter,
+      clientMetadata,
+      metadata.sub,
+      metadata.consent_generation ?? deviceConsentWithdrawal.generation
+    );
+  } catch (error) {
+    log.error('Failed to read the information release consent', {}, error as Error);
+    return oauthError(c, 'temporarily_unavailable', 'Consent state is unavailable', 503);
+  }
+
+  // The sub the app receives in every token of this grant (no openid scope needed).
+  const issuedSubject = await deriveIssuedSubject(
+    c,
+    getTenantIdFromContext(c),
+    client_id,
+    clientMetadata,
+    metadata.sub
+  );
+  if (!issuedSubject.ok) return issuedSubject.response;
+  const issuedSub = issuedSubject.sub;
 
   // Generate ID Token
   const deviceAuthTime = Math.floor(Date.now() / 1000);
@@ -5452,16 +6163,17 @@ async function handleDeviceCodeGrant(
   }
   idTokenClaims = mappedIdTokenClaims.claims;
 
-  const idTokenConsent = await enforceOIDCAttributeReleaseConsentForIDTokenClaims(
+  const idTokenConsent = enforceOIDCAttributeReleaseConsentForIDTokenClaims(
     c,
-    getTenantIdFromContext(c),
     clientMetadata,
-    metadata.sub,
-    idTokenClaims
+    deviceReleaseApproval,
+    idTokenClaims,
+    mappedIdTokenClaims.optional
   );
   if (!idTokenConsent.ok) {
     return idTokenConsent.response;
   }
+  idTokenClaims = idTokenConsent.claims;
 
   let idToken: string;
   try {
@@ -5474,6 +6186,7 @@ async function handleDeviceCodeGrant(
       {
         userId: metadata.sub,
         consentGeneration: metadata.consent_generation ?? deviceConsentWithdrawal.generation,
+        releaseApproval: deviceReleaseApproval,
       }
     );
   } catch (error) {
@@ -5496,6 +6209,7 @@ async function handleDeviceCodeGrant(
     client_id: string;
     authrim_permissions?: string[];
     authrim_scoped_permissions?: AccessTokenScopedPermission[];
+    authrim_resource_permissions?: string[];
     [key: string]: unknown;
   } = {
     iss: getRequestIssuer(c),
@@ -5505,21 +6219,42 @@ async function handleDeviceCodeGrant(
     client_id,
     // Phase 2 RBAC: Add RBAC claims to access token
     ...accessTokenRBACClaims,
-    ...(dpopJkt ? { cnf: { jkt: dpopJkt } } : {}),
+    ...(dpopJkt || deviceMTLSThumbprint
+      ? {
+          cnf: {
+            ...(dpopJkt ? { jkt: dpopJkt } : {}),
+            ...(deviceMTLSThumbprint ? { 'x5t#S256': deviceMTLSThumbprint } : {}),
+          },
+        }
+      : {}),
     // The consent generation the device approval was granted under (checked current above).
     ...accessTokenConsentClaims({
       generation: metadata.consent_generation ?? deviceConsentWithdrawal.generation,
       consentClientId: client_id,
       tokenClientId: client_id,
     }),
+    [RELEASE_APPROVAL_CLAIM]: deviceReleaseApproval ?? [],
   };
+  // The sub the app receives, and the sealed account reference when it is not the user's id.
+  const accessTokenSubject = await sealedTokenSubject(
+    c,
+    getTenantIdFromContext(c),
+    client_id,
+    issuedSub,
+    metadata.sub
+  );
+  if (!accessTokenSubject.ok) return accessTokenSubject.response;
+  Object.assign(accessTokenClaims, accessTokenSubject.claims);
 
   // Phase 2 Policy Embedding: Add evaluated permissions
-  if (policyEmbeddingPermissions.length > 0) {
-    accessTokenClaims.authrim_permissions = policyEmbeddingPermissions;
-  }
-  if (policyEmbeddingScopedPermissions.length > 0) {
-    accessTokenClaims.authrim_scoped_permissions = policyEmbeddingScopedPermissions;
+  applyEmbeddedPermissions(
+    accessTokenClaims,
+    policyEmbeddingApplies,
+    policyEmbeddingPermissions,
+    policyEmbeddingScopedPermissions
+  );
+  if (idLevelPermissions.length > 0) {
+    accessTokenClaims.authrim_resource_permissions = idLevelPermissions;
   }
 
   let accessToken: string;
@@ -5565,6 +6300,8 @@ async function handleDeviceCodeGrant(
           // As the first ID token had it; no pushed request (a refresh is refused at FAL3).
           authContext: { auth_time: deviceAuthTime },
           consentGeneration: deviceConsentWithdrawal.generation,
+          releaseApproval: deviceReleaseApproval ?? [],
+          issuedSubject: issuedSub,
         });
         refreshJti = familyResult.jti;
         const familyWithdrawn = familyConsentGenerationError(
@@ -5593,11 +6330,29 @@ async function handleDeviceCodeGrant(
         refreshJti = `rt_${crypto.randomUUID()}`;
       }
 
+      const refreshTokenSubject = await sealedTokenSubject(
+        c,
+        getTenantIdFromContext(c),
+        client_id,
+        issuedSub,
+        metadata.sub
+      );
+      if (!refreshTokenSubject.ok) return refreshTokenSubject.response;
+      // iss and aud as every other grant's refresh token has them: a refresh verifies both.
       const refreshTokenClaims = {
-        sub: metadata.sub,
+        iss: getRequestIssuer(c),
+        ...refreshTokenSubject.claims,
+        aud: client_id,
         scope: metadata.scope,
         client_id,
-        ...(dpopJkt ? { cnf: { jkt: dpopJkt } } : {}),
+        ...(dpopJkt || deviceMTLSThumbprint
+          ? {
+              cnf: {
+                ...(dpopJkt ? { jkt: dpopJkt } : {}),
+                ...(deviceMTLSThumbprint ? { 'x5t#S256': deviceMTLSThumbprint } : {}),
+              },
+            }
+          : {}),
       };
       const result = await createRefreshToken(
         refreshTokenClaims,
@@ -5766,7 +6521,7 @@ async function handleCIBAGrant(c: Context<{ Bindings: Env }>, formData: Record<s
   }
 
   const clientAuthentication = await authenticateConfidentialOAuthClient(
-    clientMetadata as unknown as ClientMetadata,
+    clientMetadata,
     `${getRequestIssuer(c)}/token`,
     clientAuth.credentials,
     { replayProtection: { env: c.env, tenantId: getTenantIdFromContext(c) } }
@@ -5778,10 +6533,7 @@ async function handleCIBAGrant(c: Context<{ Bindings: Env }>, formData: Record<s
 
   let mtlsThumbprint: string | undefined;
   if (clientMetadata.tls_client_certificate_bound_access_tokens === true) {
-    const certificateBinding = await validateClientCertificateBinding(
-      c.req.raw,
-      clientMetadata as unknown as ClientMetadata
-    );
+    const certificateBinding = await validateClientCertificateBinding(c.req.raw, clientMetadata);
     if (!certificateBinding.valid || !certificateBinding.thumbprint) {
       log.warn('CIBA client certificate binding failed', {
         reason: certificateBinding.error ?? 'missing_thumbprint',
@@ -5936,7 +6688,7 @@ async function handleCIBAGrant(c: Context<{ Bindings: Env }>, formData: Record<s
   if ('error' in assurance) return assurance.error;
   if (
     clientMetadata.tls_client_certificate_bound_access_tokens !== true &&
-    (await isDPoPRequiredForTokenRequest(c, clientMetadata as unknown as ClientMetadata)) &&
+    (await isDPoPRequiredForTokenRequest(c, clientMetadata)) &&
     !dpopProof
   ) {
     return oauthError(c, 'invalid_request', 'DPoP proof is required for this request', 400);
@@ -5987,6 +6739,21 @@ async function handleCIBAGrant(c: Context<{ Bindings: Env }>, formData: Record<s
     log.error('Failed to read the consent withdrawal for a CIBA request', {}, error as Error);
     return oauthError(c, 'temporarily_unavailable', 'Consent state is unavailable', 503);
   }
+
+  // The information release the CIBA grant carries (it does not go through the consent screen).
+  let cibaReleaseApproval: string[] | null;
+  try {
+    cibaReleaseApproval = await releaseApprovalForGrantWithoutScreen(
+      c,
+      authCtx.coreAdapter,
+      clientMetadata,
+      metadata.sub,
+      metadata.consent_generation ?? cibaConsentWithdrawal.generation
+    );
+  } catch (error) {
+    log.error('Failed to read the information release consent', {}, error as Error);
+    return oauthError(c, 'temporarily_unavailable', 'Consent state is unavailable', 503);
+  }
   if (
     predatesOAuthClientConsentRevocation(metadata.created_at, cibaConsentWithdrawal.revokedAt) ||
     isOAuthClientConsentGrantWithdrawn(cibaConsentWithdrawal, {
@@ -6004,7 +6771,7 @@ async function handleCIBAGrant(c: Context<{ Bindings: Env }>, formData: Record<s
     tenantId,
     userId: metadata.sub,
     scope: metadata.scope,
-    clientMetadata: clientMetadata as { minimum_ial?: IAL },
+    clientMetadata: clientMetadata,
     assuranceSettings: assurance.settings,
     clientId: client_id,
     refusal: { error: 'access_denied', status: 400 },
@@ -6072,11 +6839,13 @@ async function handleCIBAGrant(c: Context<{ Bindings: Env }>, formData: Record<s
     [accessTokenRBACClaims, idTokenRBACClaims] = await Promise.all([
       getAccessTokenRBACClaims(tokenRBACDatabases(c, authCtx), metadata.sub, {
         cache: c.env.REBAC_CACHE,
+        env: c.env,
         claimsConfig: tenantRBACClaimsConfig.accessToken,
         tenantId: authCtx.tenantId,
       }),
       getIDTokenRBACClaims(tokenRBACDatabases(c, authCtx), metadata.sub, {
         cache: c.env.REBAC_CACHE,
+        env: c.env,
         claimsConfig: tenantRBACClaimsConfig.idToken,
         tenantId: authCtx.tenantId,
       }),
@@ -6089,8 +6858,11 @@ async function handleCIBAGrant(c: Context<{ Bindings: Env }>, formData: Record<s
   // Phase 2 Policy Embedding: Evaluate permissions from scope if enabled
   let policyEmbeddingPermissions: string[] = [];
   let policyEmbeddingScopedPermissions: AccessTokenScopedPermission[] = [];
+  // Fail closed: until the flag reads off, the claim is the computed list only.
+  let policyEmbeddingApplies = true;
   try {
     const policyEmbeddingEnabled = await isPolicyEmbeddingEnabled(c.env, getTenantIdFromContext(c));
+    policyEmbeddingApplies = policyEmbeddingEnabled;
     if (policyEmbeddingEnabled && metadata.scope && metadata.sub) {
       const policyEmbedding = await evaluatePermissionEmbeddingForScope(
         tokenRBACDatabases(c, authCtx),
@@ -6098,6 +6870,7 @@ async function handleCIBAGrant(c: Context<{ Bindings: Env }>, formData: Record<s
         metadata.scope,
         {
           cache: c.env.REBAC_CACHE,
+          env: c.env,
           tenantId: authCtx.tenantId,
           maxPermissions: (await getEmbeddingLimits(c.env, authCtx.tenantId))
             .max_embedded_permissions,
@@ -6111,6 +6884,22 @@ async function handleCIBAGrant(c: Context<{ Bindings: Env }>, formData: Record<s
     log.error('Failed to evaluate policy permissions for CIBA flow', {}, policyError as Error);
   }
 
+  // Phase 8.2: ID-level Resource Permissions, as at the code exchange
+  const idLevelPermissions = metadata.sub
+    ? await embeddedResourcePermissions(c, authCtx, metadata.sub, 'ciba')
+    : [];
+
+  // The sub the app receives in every token of this grant (no openid scope needed).
+  const issuedSubject = await deriveIssuedSubject(
+    c,
+    tenantId,
+    client_id,
+    clientMetadata,
+    metadata.sub
+  );
+  if (!issuedSubject.ok) return issuedSubject.response;
+  const issuedSub = issuedSubject.sub;
+
   // Create Access Token FIRST (needed for at_hash in ID token)
   const accessTokenClaims: {
     iss: string;
@@ -6121,6 +6910,7 @@ async function handleCIBAGrant(c: Context<{ Bindings: Env }>, formData: Record<s
     cnf?: { jkt: string } | { 'x5t#S256': string };
     authrim_permissions?: string[];
     authrim_scoped_permissions?: AccessTokenScopedPermission[];
+    authrim_resource_permissions?: string[];
     [key: string]: unknown;
   } = {
     iss: getRequestIssuer(c),
@@ -6141,14 +6931,28 @@ async function handleCIBAGrant(c: Context<{ Bindings: Env }>, formData: Record<s
       consentClientId: client_id,
       tokenClientId: metadata.client_id,
     }),
+    [RELEASE_APPROVAL_CLAIM]: cibaReleaseApproval ?? [],
   };
+  // The sub the app receives, and the sealed account reference when it is not the user's id.
+  const accessTokenSubject = await sealedTokenSubject(
+    c,
+    tenantId,
+    client_id,
+    issuedSub,
+    metadata.sub
+  );
+  if (!accessTokenSubject.ok) return accessTokenSubject.response;
+  Object.assign(accessTokenClaims, accessTokenSubject.claims);
 
   // Phase 2 Policy Embedding: Add evaluated permissions
-  if (policyEmbeddingPermissions.length > 0) {
-    accessTokenClaims.authrim_permissions = policyEmbeddingPermissions;
-  }
-  if (policyEmbeddingScopedPermissions.length > 0) {
-    accessTokenClaims.authrim_scoped_permissions = policyEmbeddingScopedPermissions;
+  applyEmbeddedPermissions(
+    accessTokenClaims,
+    policyEmbeddingApplies,
+    policyEmbeddingPermissions,
+    policyEmbeddingScopedPermissions
+  );
+  if (idLevelPermissions.length > 0) {
+    accessTokenClaims.authrim_resource_permissions = idLevelPermissions;
   }
 
   // Generate region-aware JTI for token revocation sharding
@@ -6189,16 +6993,17 @@ async function handleCIBAGrant(c: Context<{ Bindings: Env }>, formData: Record<s
   }
   idTokenClaims = mappedIdTokenClaims.claims;
 
-  const idTokenConsent = await enforceOIDCAttributeReleaseConsentForIDTokenClaims(
+  const idTokenConsent = enforceOIDCAttributeReleaseConsentForIDTokenClaims(
     c,
-    getTenantIdFromContext(c),
     clientMetadata,
-    metadata.sub,
-    idTokenClaims
+    cibaReleaseApproval,
+    idTokenClaims,
+    mappedIdTokenClaims.optional
   );
   if (!idTokenConsent.ok) {
     return idTokenConsent.response;
   }
+  idTokenClaims = idTokenConsent.claims;
 
   let idToken: string;
   try {
@@ -6211,6 +7016,7 @@ async function handleCIBAGrant(c: Context<{ Bindings: Env }>, formData: Record<s
       {
         userId: metadata.sub,
         consentGeneration: metadata.consent_generation ?? cibaConsentWithdrawal.generation,
+        releaseApproval: cibaReleaseApproval,
       }
     );
   } catch (error) {
@@ -6270,6 +7076,8 @@ async function handleCIBAGrant(c: Context<{ Bindings: Env }>, formData: Record<s
         // As the first ID token had it; no pushed request (a refresh is refused at FAL3).
         ...(metadata.authenticated_acr ? { authContext: { acr: metadata.authenticated_acr } } : {}),
         consentGeneration: cibaConsentWithdrawal.generation,
+        releaseApproval: cibaReleaseApproval ?? [],
+        issuedSubject: issuedSub,
       });
       refreshTokenJti = cibaFamilyResult.jti;
       const familyWithdrawn = familyConsentGenerationError(
@@ -6298,9 +7106,17 @@ async function handleCIBAGrant(c: Context<{ Bindings: Env }>, formData: Record<s
       refreshTokenJti = `rt_${crypto.randomUUID()}`;
     }
 
+    const refreshTokenSubject = await sealedTokenSubject(
+      c,
+      tenantId,
+      client_id,
+      issuedSub,
+      metadata.sub
+    );
+    if (!refreshTokenSubject.ok) return refreshTokenSubject.response;
     const refreshTokenClaims = {
       iss: getRequestIssuer(c),
-      sub: metadata.sub,
+      ...refreshTokenSubject.claims,
       aud: metadata.client_id,
       client_id: metadata.client_id,
       scope: metadata.scope,
@@ -6584,6 +7400,7 @@ async function handleTokenExchangeGrant(
   const subject_token = formData.subject_token;
   const subject_token_type = formData.subject_token_type as
     | TokenTypeURN
+    | 'urn:ietf:params:oauth:token-type:jwt'
     | typeof ELEVATION_GRANT_SUBJECT_TOKEN_TYPE
     | undefined;
   const actor_token = formData.actor_token;
@@ -6762,7 +7579,7 @@ async function handleTokenExchangeGrant(
   }
 
   // Cast to ClientMetadata for type safety
-  const typedClient = clientMetadata as unknown as ClientMetadata;
+  const typedClient = clientMetadata;
   const dpopProof = extractDPoPProof(c.req.raw.headers);
   const assurance = await tokenAssurance(c, getTenantIdFromContext(c), {
     hasDpopProof: Boolean(dpopProof),
@@ -6890,6 +7707,38 @@ async function handleTokenExchangeGrant(
     return oauthError(c, 'unauthorized_client', 'Client is not authorized for Token Exchange', 403);
   }
 
+  let exchangeMTLSThumbprint: string | undefined;
+  if (typedClient.tls_client_certificate_bound_access_tokens === true) {
+    const certificateBinding = await validateClientCertificateBinding(c.req.raw, typedClient);
+    if (!certificateBinding.valid || !certificateBinding.thumbprint) {
+      return oauthError(c, 'invalid_client', 'Client certificate authentication failed', 401);
+    }
+    exchangeMTLSThumbprint = certificateBinding.thumbprint;
+  }
+
+  let dpopJkt: string | undefined;
+  if (dpopProof && !isNativeSSORequest) {
+    const dpopValidation = await validateDPoPProof(
+      dpopProof,
+      c.req.method,
+      c.req.url,
+      undefined,
+      c.env,
+      client_id,
+      tenantId
+    );
+    if (!dpopValidation.valid) {
+      return dpopValidationErrorResponse(c, dpopValidation, {
+        fallbackDescription: 'DPoP validation failed',
+        clientMetadata: typedClient,
+        resources,
+      });
+    }
+    dpopJkt = dpopValidation.jkt;
+  }
+  const presentedCertificateThumbprint =
+    exchangeMTLSThumbprint ?? (await getPresentedClientCertificateThumbprint(c.req.raw));
+
   // Check delegation_mode. The tenant's ceiling comes first: an app's delegation_mode cannot
   // grant what the tenant has not allowed. (Native SSO swaps an ID token and a device secret,
   // issues no act claim and is not delegation or impersonation, so the ceilings do not apply.)
@@ -6955,6 +7804,18 @@ async function handleTokenExchangeGrant(
 
   // ID-JAG specific validations (draft-ietf-oauth-identity-assertion-authz-grant)
   if (isIdJagTokenRequest) {
+    // The assertion's sub is chosen for the resource authorization server it is for, not for the
+    // requesting app: a pairwise app's sub cannot be made from an external subject, so the input
+    // cannot be bound to an Authrim account for it and is refused (deriving the target's sub is
+    // for a later change).
+    if (typedClient.subject_type === 'pairwise') {
+      return oauthError(
+        c,
+        'invalid_request',
+        'ID-JAG is not available to a client that uses pairwise subject identifiers',
+        400
+      );
+    }
     // §3.1: subject_token_type MUST be id_token, jwt, or saml2
     if (!isValidIdJagSubjectTokenType(subject_token_type)) {
       return oauthError(
@@ -7048,11 +7909,11 @@ async function handleTokenExchangeGrant(
 
     const externalAudiences = [client_id, ...(typedClient.allowed_subject_token_clients || [])];
     try {
-      subjectTokenPayload = (await verifyExternalIdJagSubjectToken({
+      subjectTokenPayload = await verifyExternalIdJagSubjectToken({
         token: subject_token,
         issuer: subjectIssuer,
         audiences: [...new Set(externalAudiences)],
-      })) as Record<string, unknown>;
+      });
       log.info('ID-JAG: Verified external IdP subject token', {
         subjectIssuer,
         subjectTokenKid,
@@ -7136,6 +7997,50 @@ async function handleTokenExchangeGrant(
     );
   }
 
+  if (
+    !tokenExchangeSenderBindingMatches(subjectTokenPayload, dpopJkt, presentedCertificateThumbprint)
+  ) {
+    return oauthError(c, 'invalid_grant', 'Subject token sender binding does not match', 400);
+  }
+  let inheritedMTLSThumbprint = getMTLSCertificateThumbprintFromCnfClaim(subjectTokenPayload);
+
+  // The declared type must match the signed token purpose. Legacy access tokens without an
+  // explicit purpose are accepted only when they carry an access scope and no ID-token markers.
+  const legacyAccessToken =
+    subjectTokenPayload.token_use === undefined &&
+    typeof subjectTokenPayload.scope === 'string' &&
+    subjectTokenPayload.scope.length > 0 &&
+    subjectTokenPayload.nonce === undefined &&
+    subjectTokenPayload.at_hash === undefined &&
+    !(typeof subjectTokenPayload.jti === 'string' && subjectTokenPayload.jti.startsWith('rt_')) &&
+    subjectTokenPayload.authrim_subject_principal !== 'id_token';
+  if (
+    !isIdJagTokenRequest &&
+    subjectTokenPayload.token_use !== ELEVATION_GRANT_SUBJECT_TOKEN_USE &&
+    (((subject_token_type === 'urn:ietf:params:oauth:token-type:access_token' ||
+      subject_token_type === 'urn:ietf:params:oauth:token-type:jwt') &&
+      subjectTokenPayload.token_use !== 'access' &&
+      !legacyAccessToken) ||
+      subjectTokenPayload.token_use === 'refresh' ||
+      typeof subjectTokenPayload.rtv === 'number')
+  ) {
+    return oauthError(c, 'invalid_grant', 'Subject token type does not match token purpose', 400);
+  }
+
+  // An elevation grant subject token is exchanged only as one. Declared as another type it would
+  // skip the grant checks below and be honoured as the target user's own token.
+  if (
+    subjectTokenPayload.token_use === ELEVATION_GRANT_SUBJECT_TOKEN_USE &&
+    !isElevationGrantSubjectTokenRequest
+  ) {
+    return oauthError(
+      c,
+      'invalid_grant',
+      'Elevation grant subject tokens must be exchanged as elevation grant tokens',
+      400
+    );
+  }
+
   let elevationGrantContext: Awaited<ReturnType<typeof resolveElevationGrantSubjectToken>> | null =
     null;
   if (isElevationGrantSubjectTokenRequest) {
@@ -7162,6 +8067,16 @@ async function handleTokenExchangeGrant(
 
   // 7. Audience validation (Cross-tenant escalation prevention)
   // This is CRITICAL for security - prevents stealing tokens meant for other clients
+  if (!isIdJagTokenRequest && subjectTokenPayload.token_use !== ELEVATION_GRANT_SUBJECT_TOKEN_USE) {
+    const recipient = subjectTokenPayload.client_id ?? subjectTokenPayload.azp;
+    const recipientClient =
+      typeof recipient === 'string'
+        ? await getClientCached(c, c.env, recipient, { includeDisabled: true })
+        : null;
+    // JWT bearer issuers need not have an OAuth client registration.
+    if (typeof recipient !== 'string' || recipientClient?.enabled === false)
+      return oauthError(c, 'invalid_grant', 'Subject token is invalid or revoked', 400);
+  }
   const subjectAud = subjectTokenPayload.aud as string | string[] | undefined;
   const subjectClientId =
     (subjectTokenPayload.client_id as string | undefined) ??
@@ -7253,6 +8168,25 @@ async function handleTokenExchangeGrant(
       return oauthError(c, 'invalid_grant', 'Subject token is invalid or revoked', 400);
     }
     const accountUserId = presentedAccount.userId;
+    // The sub an app is given is its own (pairwise, or what its identity mapping issues), so a user
+    // token is exchanged only by the app it was issued to: another app would be handed this
+    // app's identifier for the user, or the user's id for a pairwise one. An app that is
+    // given a pairwise sub never accepts a user token without the reference its tokens carry.
+    if (
+      !subjectExternalIssuer &&
+      (await userTokenRefusedForRequester(c, {
+        requester: typedClient,
+        requesterId: client_id,
+        issuerClientId: subjectConsent.clientId,
+        hasReference: typeof subjectReference === 'string',
+        accountUserId,
+      }))
+    ) {
+      log.warn('Token exchange of a user token across apps is refused', {
+        action: 'TokenExchange',
+      });
+      return oauthError(c, 'invalid_grant', 'Subject token is invalid or revoked', 400);
+    }
     let subjectHasAccount = true;
     try {
       await resolveAccountDataContextFromHono(c, accountUserId);
@@ -7314,6 +8248,12 @@ async function handleTokenExchangeGrant(
           consentClientId: subjectConsent.clientId,
           tokenClientId: client_id,
         }),
+        // The subject token's information release approval goes on only to the app it was
+        // approved for; another app is given no information about the person this way.
+        [RELEASE_APPROVAL_CLAIM]:
+          subjectConsent.clientId === client_id
+            ? (readReleaseApproval(subjectTokenPayload[RELEASE_APPROVAL_CLAIM]) ?? [])
+            : [],
         // Bound to the consented client, which the exchanged token records.
         ...(typeof subjectReference === 'string' && {
           [SUBJECT_REFERENCE_CLAIM]: subjectReference,
@@ -7334,7 +8274,11 @@ async function handleTokenExchangeGrant(
     : subjectScopes.length > 0
       ? subjectScopes
       : ['openid'];
-  const allowedScopes = typedClient.allowed_scopes || [];
+  const hasExplicitScopePolicy =
+    Boolean(typedClient.requestable_scopes?.length) ||
+    Boolean(typedClient.allowed_scopes?.length) ||
+    Boolean(typedClient.scope);
+  const allowedScopes = hasExplicitScopePolicy ? getClientAllowedScopes(typedClient) : [];
 
   // Intersection: requested ∩ subject ∩ client.allowed_scopes
   // This ensures scope can only be downgraded, never escalated
@@ -7348,7 +8292,12 @@ async function handleTokenExchangeGrant(
 
   // An absent subject scope can be constrained by explicit client policy, but when both policy
   // bounds are absent there is no authority from which to grant caller-controlled scopes.
-  if ((subjectScopes.length === 0 && allowedScopes.length === 0) || grantedScopes.length === 0) {
+  if (
+    (subjectScopes.length === 0 &&
+      (subject_token_type === 'urn:ietf:params:oauth:token-type:id_token' ||
+        (allowedScopes.length === 0 && !isElevationGrantSubjectTokenRequest))) ||
+    grantedScopes.length === 0
+  ) {
     return c.json(
       {
         error: 'invalid_scope',
@@ -7551,6 +8500,28 @@ async function handleTokenExchangeGrant(
       }
 
       // Check actor_token expiration
+      if (
+        !tokenExchangeSenderBindingMatches(
+          actorTokenPayload,
+          dpopJkt,
+          presentedCertificateThumbprint
+        )
+      ) {
+        return oauthError(c, 'invalid_grant', 'Actor token sender binding does not match', 400);
+      }
+      if (actorTokenPayload.iss === getRequestIssuer(c)) {
+        const recipient = actorTokenPayload.client_id ?? actorTokenPayload.azp;
+        const recipientClient =
+          typeof recipient === 'string'
+            ? await getClientCached(c, c.env, recipient, { includeDisabled: true })
+            : null;
+        if (typeof recipient !== 'string' || recipientClient?.enabled === false)
+          return oauthError(c, 'invalid_grant', 'Actor token is invalid or revoked', 400);
+      }
+      inheritedMTLSThumbprint ??= getMTLSCertificateThumbprintFromCnfClaim(actorTokenPayload);
+      if (actorTokenPayload.token_use !== undefined && actorTokenPayload.token_use !== 'access') {
+        return oauthError(c, 'invalid_grant', 'Actor token is not an access token', 400);
+      }
       const actorExp = actorTokenPayload.exp as number | undefined;
       if (actorExp && actorExp < now) {
         return c.json(
@@ -7607,6 +8578,36 @@ async function handleTokenExchangeGrant(
         );
       }
 
+      // An actor token that is a user's token names the user by the sub its own app was given
+      // (never the same for another app): it is the requesting app's, with the reference its
+      // tokens carry when it is not the user's id. Another app's would put that app's identifier
+      // for the user (or the user's id) in act.sub.
+      if (
+        tokenNamesAccountSubject(actorTokenPayload) &&
+        nonAccountPrincipalKind(actorTokenPayload) === null &&
+        externalSubjectIssuer(actorTokenPayload) === undefined
+      ) {
+        const actorConsent = accessTokenConsentGrant(actorTokenPayload);
+        const actorReference = actorTokenPayload[SUBJECT_REFERENCE_CLAIM];
+        // The account is needed only for a token without a reference (its sub is the user's id);
+        // one with a reference is refused across apps without opening it.
+        const actorAccountUserId =
+          typeof actorTokenPayload.sub === 'string' ? actorTokenPayload.sub : undefined;
+        if (
+          !actorConsent.clientId ||
+          !actorAccountUserId ||
+          (await userTokenRefusedForRequester(c, {
+            requester: typedClient,
+            requesterId: client_id,
+            issuerClientId: actorConsent.clientId,
+            hasReference: actorReference !== undefined,
+            accountUserId: actorAccountUserId,
+          }))
+        ) {
+          return oauthError(c, 'invalid_grant', 'Actor token is invalid or revoked', 400);
+        }
+      }
+
       // Build act claim with potential nesting (max 2 levels)
       const existingAct = subjectTokenPayload.act as ActClaim | undefined;
 
@@ -7651,28 +8652,6 @@ async function handleTokenExchangeGrant(
   // Capped by the tenant profile's max_token_ttl_seconds (tokenLifetimes).
   const expiresIn = await lifetimes.access();
 
-  // DPoP support
-  let dpopJkt: string | undefined;
-  if (dpopProof) {
-    const dpopValidation = await validateDPoPProof(
-      dpopProof,
-      c.req.method,
-      c.req.url,
-      undefined,
-      c.env, // Pass full Env for region-aware sharding
-      client_id,
-      getTenantIdFromContext(c)
-    );
-    if (!dpopValidation.valid) {
-      return dpopValidationErrorResponse(c, dpopValidation, {
-        fallbackDescription: 'DPoP validation failed',
-        clientMetadata: typedClient,
-        resources,
-      });
-    }
-    dpopJkt = dpopValidation.jkt;
-  }
-
   // Build access token claims
   const subjectSub = subjectTokenPayload.sub as string;
   // RFC 8693: aud can be a single string or array of strings
@@ -7714,7 +8693,16 @@ async function handleTokenExchangeGrant(
       ? { resource: resources.length === 1 ? resources[0] : resources }
       : {}),
     // Add DPoP confirmation
-    ...(dpopJkt ? { cnf: { jkt: dpopJkt } } : {}),
+    ...(dpopJkt || exchangeMTLSThumbprint || inheritedMTLSThumbprint
+      ? {
+          cnf: {
+            ...(dpopJkt ? { jkt: dpopJkt } : {}),
+            ...(exchangeMTLSThumbprint || inheritedMTLSThumbprint
+              ? { 'x5t#S256': exchangeMTLSThumbprint || inheritedMTLSThumbprint }
+              : {}),
+          },
+        }
+      : {}),
     // ID-JAG specific claims (draft-ietf-oauth-identity-assertion-authz-grant)
     // original_issuer: The IdP that originally issued the subject_token
     ...(isIdJagTokenRequest && originalIssuer ? { original_issuer: originalIssuer } : {}),
@@ -7736,7 +8724,7 @@ async function handleTokenExchangeGrant(
     // Generate region-aware JTI for token revocation sharding
     const { jti: regionAwareJti } = await generateRegionAwareJti(c.env, getTenantIdFromContext(c));
     const result = await createAccessToken(
-      accessTokenClaims as Parameters<typeof createAccessToken>[0],
+      accessTokenClaims,
       privateKey,
       keyId,
       effectiveExpiresIn,
@@ -7769,6 +8757,8 @@ async function handleTokenExchangeGrant(
     clientId: client_id,
     subjectTokenType: tokenTypeShortName[subject_token_type] || subject_token_type,
     subjectSub,
+    // The account the subject token names (internal; never the sub an app was given).
+    accountUserId: subjectAccountUserId ?? undefined,
     delegationMode,
     hasActorToken: !!actor_token,
     actorSub: actClaim?.sub,
@@ -7799,7 +8789,8 @@ async function handleTokenExchangeGrant(
       data: {
         jti: accessTokenJti,
         clientId: client_id,
-        userId: subjectSub,
+        // The account (opened from the token's reference), never the sub an app was given.
+        userId: subjectAccountUserId ?? subjectSub,
         scopes: grantedScope.split(' '),
         expiresAt: nowEpoch + effectiveExpiresIn,
         grantType: 'urn:ietf:params:oauth:grant-type:token-exchange',
@@ -7975,87 +8966,74 @@ async function handleNativeSSOTokenExchange(
   }
 
   // 3b. Rate limiting for brute-force protection (checked BEFORE validation)
-  // Use client_id + IP as key since we don't know user_id until validation
-  if (c.env.AUTHRIM_CONFIG) {
+  // Use client_id + IP as key since we don't know user_id until validation. Counted in the
+  // RateLimiter Durable Object (a KV read-modify-write lets parallel attempts read the same
+  // count); without it the exchange is refused rather than left unlimited.
+  {
     const clientIP =
       c.req.header('CF-Connecting-IP') || c.req.header('X-Forwarded-For') || 'unknown';
-    const rateLimitKey = `native-sso:ratelimit:${clientId}:${clientIP}`;
+    const rateLimitKey = `native-sso:${tenantId}:${clientId}:${clientIP}`;
+    const blockKey = `${rateLimitKey}:blocked`;
+    const { maxAttemptsPerMinute, blockDurationMinutes } = nativeSSOConfig.rateLimit;
 
+    let blockedForSeconds = 0;
     try {
-      const rateLimitData = await c.env.AUTHRIM_CONFIG.get(rateLimitKey);
-      const { maxAttemptsPerMinute, blockDurationMinutes } = nativeSSOConfig.rateLimit;
-
-      if (rateLimitData) {
-        const { count, blockedUntil } = JSON.parse(rateLimitData) as {
-          count: number;
-          blockedUntil?: number;
-        };
-
-        // Check if currently blocked
-        if (blockedUntil && Date.now() < blockedUntil) {
-          const remainingSeconds = Math.ceil((blockedUntil - Date.now()) / 1000);
-          log.warn('Rate limit blocked', {
-            clientId,
-            clientIP,
-            remainingSeconds,
-            action: 'NativeSSO',
-          });
-          return exchangeError(
-            'slow_down',
-            `Too many attempts. Please wait ${remainingSeconds} seconds.`,
-            'native_sso_rate_limited',
-            429,
-            'retry',
-            {
-              retryable: true,
-              severity: 'warning',
-              retryAfterSeconds: remainingSeconds,
-            }
-          );
-        }
-
-        // Check if approaching limit
-        if (count >= maxAttemptsPerMinute) {
+      const limiter = c.env.RATE_LIMITER.get(c.env.RATE_LIMITER.idFromName(rateLimitKey));
+      const nowSeconds = Math.floor(Date.now() / 1000);
+      const block = await limiter.getStatusRpc(blockKey);
+      if (block && block.resetAt > nowSeconds) {
+        blockedForSeconds = block.resetAt - nowSeconds;
+      } else {
+        const attempt = await limiter.incrementRpc(rateLimitKey, {
+          windowSeconds: 60,
+          maxRequests: maxAttemptsPerMinute,
+        });
+        if (!attempt.allowed) {
           // Block for the configured duration
-          const blockedUntilTime = Date.now() + blockDurationMinutes * 60 * 1000;
-          await c.env.AUTHRIM_CONFIG.put(
-            rateLimitKey,
-            JSON.stringify({ count: count + 1, blockedUntil: blockedUntilTime }),
-            { expirationTtl: blockDurationMinutes * 60 + 60 }
-          );
+          await limiter.incrementRpc(blockKey, {
+            windowSeconds: blockDurationMinutes * 60,
+            maxRequests: 1,
+          });
+          blockedForSeconds = blockDurationMinutes * 60;
           log.warn('Rate limit triggered', {
             clientId,
             clientIP,
             blockDurationMinutes,
             action: 'NativeSSO',
           });
-          return exchangeError(
-            'slow_down',
-            `Too many attempts. Please wait ${blockDurationMinutes} minutes.`,
-            'native_sso_rate_limited',
-            429,
-            'retry',
-            {
-              retryable: true,
-              severity: 'warning',
-              retryAfterSeconds: blockDurationMinutes * 60,
-            }
-          );
         }
-
-        // Increment counter
-        await c.env.AUTHRIM_CONFIG.put(rateLimitKey, JSON.stringify({ count: count + 1 }), {
-          expirationTtl: 60,
-        });
-      } else {
-        // First attempt in this window
-        await c.env.AUTHRIM_CONFIG.put(rateLimitKey, JSON.stringify({ count: 1 }), {
-          expirationTtl: 60,
-        });
       }
     } catch (error) {
-      // Log but don't block on rate limit errors (fail-open for availability)
       log.error('Rate limit check error', { action: 'NativeSSO' }, error as Error);
+      return exchangeError(
+        'temporarily_unavailable',
+        'The service is temporarily unavailable. Please try again later.',
+        'native_sso_server_error',
+        503,
+        'retry',
+        { retryable: true, severity: 'error' }
+      );
+    }
+
+    if (blockedForSeconds > 0) {
+      log.warn('Rate limit blocked', {
+        clientId,
+        clientIP,
+        remainingSeconds: blockedForSeconds,
+        action: 'NativeSSO',
+      });
+      return exchangeError(
+        'slow_down',
+        `Too many attempts. Please wait ${blockedForSeconds} seconds.`,
+        'native_sso_rate_limited',
+        429,
+        'retry',
+        {
+          retryable: true,
+          severity: 'warning',
+          retryAfterSeconds: blockedForSeconds,
+        }
+      );
     }
   }
 
@@ -8123,6 +9101,28 @@ async function handleNativeSSOTokenExchange(
     }
   } catch (error) {
     log.error('Failed to read the consent withdrawal for Native SSO', {}, error as Error);
+    return exchangeError(
+      'temporarily_unavailable',
+      'Consent state is unavailable',
+      'native_sso_server_error',
+      503,
+      'retry',
+      { retryable: true, severity: 'warning' }
+    );
+  }
+  // The information release this app's tokens carry: its own approval (the device secret's app
+  // may be another, whose approval is not this one's).
+  let nativeSSOReleaseApproval: string[] | null;
+  try {
+    nativeSSOReleaseApproval = await releaseApprovalForGrantWithoutScreen(
+      c,
+      authCtx.coreAdapter,
+      clientMetadata,
+      deviceSecretOwnerId,
+      nativeSSOConsentWithdrawal.generation
+    );
+  } catch (error) {
+    log.error('Failed to read the information release consent', {}, error as Error);
     return exchangeError(
       'temporarily_unavailable',
       'Consent state is unavailable',
@@ -8232,13 +9232,32 @@ async function handleNativeSSOTokenExchange(
   // 5b. ID Token jti replay attack prevention
   // The jti is looked up here and recorded once the device secret's use is consumed below, so an
   // exchange refused before that leaves both the ID token and the secret's use count untouched.
+  // The record is an atomic check-and-store: of two concurrent exchanges with one ID token, only
+  // the first records it (a KV get and put would let both pass).
   const idTokenJti = idTokenPayload.jti as string | undefined;
-  if (idTokenJti && c.env.AUTHRIM_CONFIG) {
-    const existingJti = await c.env.AUTHRIM_CONFIG.get(`native-sso:jti:${idTokenJti}`);
+  const replayJti = idTokenJti
+    ? // Placed by the jti itself, so every client presenting the token reaches the same record.
+      { tenantId, shardKey: idTokenJti, jti: `native-sso-id-token:${idTokenJti}` }
+    : null;
+  if (replayJti) {
+    let recorded: boolean;
+    try {
+      recorded = await isReplayJtiRecorded(c.env, replayJti);
+    } catch (error) {
+      log.error('ID token replay check failed', { action: 'NativeSSO' }, error as Error);
+      return exchangeError(
+        'temporarily_unavailable',
+        'The service is temporarily unavailable. Please try again later.',
+        'native_sso_server_error',
+        503,
+        'retry',
+        { retryable: true, severity: 'error' }
+      );
+    }
 
-    if (existingJti) {
+    if (recorded) {
       log.warn('ID Token replay detected', {
-        jtiPrefix: idTokenJti.substring(0, 8),
+        jtiPrefix: (idTokenJti ?? '').substring(0, 8),
         action: 'NativeSSO',
       });
       return exchangeInvalidGrant('ID token has already been used', 'id_token_replayed');
@@ -8291,13 +9310,31 @@ async function handleNativeSSOTokenExchange(
   if (deviceSecretUserId !== idTokenUserId) {
     return exchangeInvalidGrant('Device secret validation failed', 'device_secret_binding_failed');
   }
-  if (idTokenJti && c.env.AUTHRIM_CONFIG) {
-    // Store jti with expiration = remaining ID token lifetime + 60s buffer
-    // This prevents replay but doesn't waste storage after token expires
+  if (replayJti) {
+    // Kept for the ID token's remaining lifetime + 60s buffer: replay is refused while the token
+    // could still be presented, and nothing is stored after it expires.
     const ttlSeconds = idTokenExp ? Math.max(60, idTokenExp - now + 60) : 3600;
-    await c.env.AUTHRIM_CONFIG.put(`native-sso:jti:${idTokenJti}`, '1', {
-      expirationTtl: ttlSeconds,
-    });
+    let outcome: 'recorded' | 'replayed';
+    try {
+      outcome = await recordReplayJti(c.env, { ...replayJti, issuedAt: now, ttlSeconds });
+    } catch (error) {
+      log.error('ID token replay record failed', { action: 'NativeSSO' }, error as Error);
+      return exchangeError(
+        'temporarily_unavailable',
+        'The service is temporarily unavailable. Please try again later.',
+        'native_sso_server_error',
+        503,
+        'retry',
+        { retryable: true, severity: 'error' }
+      );
+    }
+    if (outcome === 'replayed') {
+      log.warn('ID Token replay detected', {
+        jtiPrefix: (idTokenJti ?? '').substring(0, 8),
+        action: 'NativeSSO',
+      });
+      return exchangeInvalidGrant('ID token has already been used', 'id_token_replayed');
+    }
   }
 
   // A device secret issued before the user withdrew this client's consent, or the consent of the
@@ -8474,6 +9511,26 @@ async function handleNativeSSOTokenExchange(
   const expiresIn = await lifetimes.access();
   const refreshTokenExpiresIn = await lifetimes.refresh();
 
+  // The sub the requesting app receives in every token of this exchange (derived for this app: the
+  // presented ID token's own sub is another app's, or the user's id).
+  const issuedSubject = await deriveIssuedSubject(
+    c,
+    tenantId,
+    clientId,
+    clientMetadata,
+    idTokenUserId
+  );
+  if (!issuedSubject.ok) return issuedSubject.response;
+  const issuedSub = issuedSubject.sub;
+  const accessTokenSubject = await sealedTokenSubject(
+    c,
+    tenantId,
+    clientId,
+    issuedSub,
+    idTokenUserId
+  );
+  if (!accessTokenSubject.ok) return accessTokenSubject.response;
+
   // Build access token claims
   const accessTokenClaims: Record<string, unknown> = {
     iss: getRequestIssuer(c),
@@ -8493,14 +9550,17 @@ async function handleNativeSSOTokenExchange(
       consentClientId: clientId,
       tokenClientId: clientId,
     }),
+    [RELEASE_APPROVAL_CLAIM]: nativeSSOReleaseApproval ?? [],
   };
+  // The sub the app receives, and the sealed account reference when it is not the user's id.
+  Object.assign(accessTokenClaims, accessTokenSubject.claims);
 
   let accessToken: string;
   let accessTokenJti: string;
   try {
     const { jti: regionAwareJti } = await generateRegionAwareJti(c.env, getTenantIdFromContext(c));
     const result = await createAccessToken(
-      accessTokenClaims as Parameters<typeof createAccessToken>[0],
+      accessTokenClaims,
       privateKey,
       keyId,
       expiresIn,
@@ -8579,10 +9639,11 @@ async function handleNativeSSOTokenExchange(
   });
   Object.assign(newIdTokenClaims, mapped.claims);
 
-  const released = await enforceIDTokenAttributeRelease(
+  const released = enforceIDTokenAttributeRelease(
     releaseContext,
-    idTokenUserId,
-    newIdTokenClaims
+    nativeSSOReleaseApproval,
+    newIdTokenClaims,
+    mapped.optional
   );
   if (!released.ok) {
     return exchangeError(
@@ -8594,6 +9655,10 @@ async function handleNativeSSOTokenExchange(
       { retryable: false }
     );
   }
+  Object.keys(newIdTokenClaims).forEach((key) => {
+    delete newIdTokenClaims[key];
+  });
+  Object.assign(newIdTokenClaims, released.claims);
 
   let newIdToken: string;
   try {
@@ -8603,7 +9668,11 @@ async function handleNativeSSOTokenExchange(
       clientMetadata,
       newIdTokenClaims as Omit<IDTokenClaims, 'iat' | 'exp'>,
       await lifetimes.idToken(),
-      { userId: deviceSecretUserId, consentGeneration: nativeSSOConsentWithdrawal.generation }
+      {
+        userId: deviceSecretUserId,
+        consentGeneration: nativeSSOConsentWithdrawal.generation,
+        releaseApproval: nativeSSOReleaseApproval,
+      }
     );
   } catch (error) {
     log.error('Failed to create ID token', { action: 'NativeSSO' }, error as Error);
@@ -8629,7 +9698,7 @@ async function handleNativeSSOTokenExchange(
     if (tenantProfile.allows_refresh_token !== false) {
       const refreshTokenClaims = {
         iss: getRequestIssuer(c),
-        sub: idTokenUserId,
+        ...accessTokenSubject.claims,
         aud: clientId,
         scope: grantedScope,
         client_id: clientId,
@@ -8654,6 +9723,8 @@ async function handleNativeSSOTokenExchange(
             ...(typeof acr === 'string' ? { acr } : {}),
           },
           consentGeneration: nativeSSOConsentWithdrawal.generation,
+          releaseApproval: nativeSSOReleaseApproval ?? [],
+          issuedSubject: issuedSub,
         });
         refreshTokenJti = familyResult.jti;
         rtv = familyResult.family.version;
@@ -8957,7 +10028,7 @@ async function handleClientCredentialsGrant(
   }
 
   // Cast to ClientMetadata for type safety
-  const typedClient = clientMetadata as unknown as ClientMetadata;
+  const typedClient = clientMetadata;
   const dpopProof = extractDPoPProof(c.req.raw.headers);
   if ((await isDPoPRequiredForTokenRequest(c, typedClient)) && !dpopProof) {
     return oauthError(c, 'invalid_request', 'DPoP proof is required for this request', 400);
@@ -9034,14 +10105,27 @@ async function handleClientCredentialsGrant(
     );
   }
 
+  let clientCredentialsMTLSThumbprint: string | undefined;
+  if (typedClient.tls_client_certificate_bound_access_tokens === true) {
+    const certificateBinding = await validateClientCertificateBinding(c.req.raw, typedClient);
+    if (!certificateBinding.valid || !certificateBinding.thumbprint) {
+      return oauthError(c, 'invalid_client', 'Client certificate authentication failed', 401);
+    }
+    clientCredentialsMTLSThumbprint = certificateBinding.thumbprint;
+  }
+
   // 4. Scope validation
   const defaultScope = typedClient.default_scope || 'openid';
   const scopes = requestedScope ? requestedScope.split(' ') : defaultScope.split(' ');
-  const allowedScopes = typedClient.allowed_scopes || [];
+  const hasScopePolicy =
+    Boolean(typedClient.requestable_scopes?.length) ||
+    Boolean(typedClient.allowed_scopes?.length) ||
+    Boolean(typedClient.scope);
 
-  // If allowed_scopes is defined, filter requested scopes
+  // Apply the client's explicit registration ceiling, if it has one.
   let grantedScopes = scopes;
-  if (allowedScopes.length > 0) {
+  if (hasScopePolicy) {
+    const allowedScopes = getClientAllowedScopes(typedClient);
     grantedScopes = scopes.filter((s) => allowedScopes.includes(s));
     if (grantedScopes.length === 0) {
       return oauthError(
@@ -9114,7 +10198,16 @@ async function handleClientCredentialsGrant(
     scope: grantedScope,
     client_id: client_id,
     // Add DPoP confirmation
-    ...(dpopJkt ? { cnf: { jkt: dpopJkt } } : {}),
+    ...(dpopJkt || clientCredentialsMTLSThumbprint
+      ? {
+          cnf: {
+            ...(dpopJkt ? { jkt: dpopJkt } : {}),
+            ...(clientCredentialsMTLSThumbprint
+              ? { 'x5t#S256': clientCredentialsMTLSThumbprint }
+              : {}),
+          },
+        }
+      : {}),
   };
 
   let accessToken: string;
@@ -9123,7 +10216,7 @@ async function handleClientCredentialsGrant(
     // Generate region-aware JTI for token revocation sharding
     const { jti: regionAwareJti } = await generateRegionAwareJti(c.env, getTenantIdFromContext(c));
     const result = await createAccessToken(
-      accessTokenClaims as Parameters<typeof createAccessToken>[0],
+      accessTokenClaims,
       privateKey,
       keyId,
       expiresIn,
@@ -9192,7 +10285,7 @@ async function handleAdminMachineClientCredentialsGrant(
 
   let assertionPayload: Record<string, unknown>;
   try {
-    assertionPayload = parseToken(clientAssertion) as Record<string, unknown>;
+    assertionPayload = parseToken(clientAssertion);
   } catch {
     return oauthError(c, 'invalid_client', 'Invalid client_assertion format', 401);
   }
@@ -9419,7 +10512,7 @@ async function handleAdminMachineClientCredentialsGrant(
       expiresIn = Math.min(expiresIn, remainingCredentialLifetimeSeconds);
     }
     const result = await createAccessToken(
-      accessTokenClaims as Parameters<typeof createAccessToken>[0],
+      accessTokenClaims,
       privateKey,
       keyId,
       expiresIn,

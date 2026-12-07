@@ -10,11 +10,11 @@ import type {
 	ReportStatus,
 	RetentionCategory,
 	ReviewStatus
-} from '$lib/api/compliance';
-import { hasMessage, i18n, t } from '$lib/i18n/i18n.svelte';
-import { formatNumber } from '$lib/ui/format';
-import { formatTime } from '$lib/ui/time/format-time';
-import { timePreference } from '$lib/ui/time/time-preference.svelte';
+} from '#lib/api/compliance.js';
+import { hasMessage, i18n, t } from '#lib/i18n/i18n.svelte.js';
+import { formatNumber } from '#lib/ui/format.js';
+import { formatTime } from '#lib/ui/time/format-time.js';
+import { timePreference } from '#lib/ui/time/time-preference.svelte.js';
 
 type Tone = 'neutral' | 'success' | 'warning' | 'danger' | 'info';
 
@@ -96,8 +96,15 @@ export function checkFacts(check: ComplianceCheck): string {
 		}
 		case 'audit_logging':
 			return facts.hot_query_status === 'supported'
-				? t('cmp.fact.audit', { entries: count(facts.entries_last_30_days) })
-				: t('cmp.fact.auditNotQueryable', { status: String(facts.hot_query_status) });
+				? t(
+						facts.entries_last_30_days_at_least === true
+							? 'cmp.fact.auditAtLeast'
+							: 'cmp.fact.audit',
+						{ entries: count(facts.entries_last_30_days) }
+					)
+				: facts.hot_query_status === 'read_incomplete'
+					? t('cmp.fact.auditReadIncomplete')
+					: t('cmp.fact.auditNotQueryable', { status: String(facts.hot_query_status) });
 		case 'admin_mfa':
 			return t('cmp.fact.adminMfa', {
 				with: count(facts.with_passkey),

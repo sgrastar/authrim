@@ -10,8 +10,8 @@ import type {
 	LevelValue,
 	MappingTier,
 	SetFacts
-} from '$lib/api/identity-mapping';
-import { hasMessage, t } from '$lib/i18n/i18n.svelte';
+} from '#lib/api/identity-mapping.js';
+import { hasMessage, t } from '#lib/i18n/i18n.svelte.js';
 
 /** The message for `key`, or the raw value when there is none (a code the API adds later). */
 export function label(prefix: string, value: string): string {
@@ -74,4 +74,13 @@ export function changeText(change: ClaimChange): string {
 		from: change.previous_claim ?? change.type_before ?? '',
 		to: change.type_after ?? ''
 	});
+}
+
+/** Why a change does not reach an app or a service provider, in words. */
+export function heldBackText(held: { claim: string; scope: string; reason?: string }): string {
+	if (held.reason === 'pinned_version') return t('mc.ch.heldBack.pinned', { claim: held.claim });
+	if (held.reason === 'hidden_or_not_listed' || (!held.scope && !held.reason))
+		return t('mc.ch.heldBack.notListed', { claim: held.claim });
+	if (held.reason) return t('mc.ch.heldBack.reason', { claim: held.claim, reason: held.reason });
+	return t('mc.ch.heldBack', { claim: held.claim, scope: held.scope });
 }

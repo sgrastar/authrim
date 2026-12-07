@@ -349,6 +349,23 @@ function canTransitionRuntimeRegistryRouteState(
   );
 }
 
+/**
+ * The snapshot publisher and the runtime resolver require every published store's runtime
+ * generation to equal the snapshot generation, which is max(pointer generations, cache generation).
+ * A route-state change bumps only the cache generation, so the active pointers must follow it.
+ * This lives in the transition functions (not in their callers) so no caller can forget it, and it
+ * runs on the no-op (retry) branches too so a partially applied earlier attempt converges.
+ * It is monotonic and idempotent and never lowers a pointer generation.
+ */
+async function alignActivePointersWithRouteStateGeneration(
+  repository: TenantDatabaseRegistryRepository,
+  tenantId: string,
+  runtimeGeneration: number,
+  actorId: string
+): Promise<void> {
+  await repository.raiseActivePointerRuntimeGeneration(tenantId, runtimeGeneration, actorId);
+}
+
 export async function transitionTenantRuntimeRegistryRouteState(
   repository: TenantDatabaseRegistryRepository,
   options: TransitionTenantRuntimeRegistryRouteStateOptions
@@ -372,9 +389,16 @@ export async function transitionTenantRuntimeRegistryRouteState(
       if (currentMetadata.route_state_operation_id !== options.operationId) {
         throw new Error('runtime_registry_route_state_operation_conflict');
       }
+      const unchangedGeneration = currentRow?.generation ?? 1;
+      await alignActivePointersWithRouteStateGeneration(
+        repository,
+        options.tenantId,
+        unchangedGeneration,
+        options.actorId
+      );
       return {
         ...currentState,
-        runtimeGeneration: currentRow?.generation ?? 1,
+        runtimeGeneration: unchangedGeneration,
         changed: false,
       };
     }
@@ -399,6 +423,12 @@ export async function transitionTenantRuntimeRegistryRouteState(
       currentRow
     );
     if (committed) {
+      await alignActivePointersWithRouteStateGeneration(
+        repository,
+        options.tenantId,
+        runtimeGeneration,
+        options.actorId
+      );
       return {
         routeStatus: options.routeStatus,
         quarantineDenyGeneration,
@@ -441,10 +471,17 @@ export async function reactivateTenantRuntimeRegistryRouteState(
       currentMetadata.route_state_operation_id === options.operationId &&
       typeof currentMetadata.route_state_reactivated_at === 'string'
     ) {
+      const unchangedGeneration = currentRow?.generation ?? 1;
+      await alignActivePointersWithRouteStateGeneration(
+        repository,
+        options.tenantId,
+        unchangedGeneration,
+        options.actorId
+      );
       return {
         routeStatus: 'active',
         quarantineDenyGeneration: currentState.quarantineDenyGeneration,
-        runtimeGeneration: currentRow?.generation ?? 1,
+        runtimeGeneration: unchangedGeneration,
         changed: false,
       };
     }
@@ -474,6 +511,12 @@ export async function reactivateTenantRuntimeRegistryRouteState(
       currentRow
     );
     if (committed) {
+      await alignActivePointersWithRouteStateGeneration(
+        repository,
+        options.tenantId,
+        runtimeGeneration,
+        options.actorId
+      );
       return {
         routeStatus: 'active',
         quarantineDenyGeneration: currentState.quarantineDenyGeneration,
@@ -625,10 +668,7 @@ export async function signRuntimeRegistrySnapshotPayloadJws(input: {
   if (getJwkKeyId(privateJwk) && getJwkKeyId(privateJwk) !== keyId) {
     throw new Error('runtime_registry_snapshot_signing_key_id_mismatch');
   }
-  const key = await importJWK(
-    { ...(privateJwk as JWK), kid: keyId, alg: 'EdDSA', use: 'sig' },
-    'EdDSA'
-  );
+  const key = await importJWK({ ...privateJwk, kid: keyId, alg: 'EdDSA', use: 'sig' }, 'EdDSA');
   return new CompactSign(input.payload)
     .setProtectedHeader({
       alg: RUNTIME_REGISTRY_SNAPSHOT_SIGNATURE_ALGORITHM,
@@ -656,7 +696,7 @@ export async function verifyRuntimeRegistrySnapshotPayloadJws(input: {
     if (!isEd25519Jwk(key.publicJwk) || typeof key.publicJwk.x !== 'string') continue;
     try {
       const verificationKey = await importJWK(
-        { ...(key.publicJwk as JWK), d: undefined, alg: 'EdDSA', use: 'sig' },
+        { ...key.publicJwk, d: undefined, alg: 'EdDSA', use: 'sig' },
         'EdDSA'
       );
       const verified = await compactVerify(input.token, verificationKey, {
@@ -807,7 +847,8 @@ export async function verifyTenantRuntimeRegistrySnapshotSignature(
 function getHealthStatus(
   row: TenantDatabaseRegistryRow
 ): TenantRuntimeRegistryStoreSnapshot['healthStatus'] {
-  if (row.status === 'degraded_pending_snapshot') return 'degraded_pending_snapshot';
+  // `degraded_pending_snapshot` only records that the previous publish failed. The snapshot
+  // being built is the successful re-publish, after which the row is marked `active`.
   if (row.status === 'degraded') return 'degraded';
   return 'active';
 }
@@ -922,7 +963,7 @@ function toStoreSnapshot(
     bindingRef: row.binding_ref,
     connectionRef: row.connection_ref,
     deploymentTarget: row.deployment_target,
-    status: row.status,
+    status: row.status === 'degraded_pending_snapshot' ? 'active' : row.status,
     healthStatus: getHealthStatus(row),
     databaseId: row.database_id,
     databaseName: row.database_name,

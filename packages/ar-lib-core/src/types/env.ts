@@ -10,6 +10,8 @@ import type { RateLimiterCounter } from '../durable-objects/RateLimiterCounter';
 import type { PARRequestStore } from '../durable-objects/PARRequestStore';
 import type { ChallengeStore } from '../durable-objects/ChallengeStore';
 import type { SAMLAggregateMetadataStore } from '../durable-objects/SAMLAggregateMetadataStore';
+import type { LitePolicyStore } from '../durable-objects/LitePolicyStore';
+import type { LiteTxnStore } from '../durable-objects/LiteTxnStore';
 import type { JWK } from 'jose';
 import type { LogIcebergSettingsEnv } from '../services/log-iceberg-config';
 import type { SAMLRuntimePorts } from './saml-runtime-ports';
@@ -17,13 +19,18 @@ import type { AuthRuntimePorts } from './auth-runtime-ports';
 import type { RuntimeDataPorts } from './runtime-data-ports';
 import type { AuditRuntimePorts } from './audit-runtime-ports';
 import type { EventRuntimePorts } from './event-runtime-ports';
-import type { VCIssuerServiceBinding } from './vc-service';
+import type { VcRuntimePorts } from './vc-runtime-ports';
+import type {
+  AdminCredentialEligibilityServiceBinding,
+  VCIssuerServiceBinding,
+} from './vc-service';
 import type { ControlServiceBinding } from '../services/control-plane/control-plane-contracts';
 import type { AccountDirectoryServiceBinding } from '../services/lookup-directory/publication';
 import type {
   AuthAccountProvisioningServiceBinding,
   ExternalIdpAccountProvisioningServiceBinding,
 } from '../services/account-provisioning';
+import type { ExternalIdpAdminServiceBinding } from '../services/external-idp-token-revocation';
 
 export interface KeyManagerPublicServiceBinding {
   getAllPublicKeys(tenantId: string): Promise<JWK[]>;
@@ -434,6 +441,27 @@ export interface Env extends LogIcebergSettingsEnv {
   LOG_ARCHIVE_STREAM?: import('cloudflare:pipelines').Pipeline;
   LOG_ARCHIVE_CATALOG_READ_TOKEN?: string;
   LOG_ARCHIVE_CATALOG_WRITE_TOKEN?: string;
+  /** R2 SQL read token for the log screens (only when the archive query engine is r2_sql). */
+  LOG_ARCHIVE_R2_SQL_READ_TOKEN?: string;
+  /** R2 SQL read token for the cold bucket; when absent the hot bucket's token is tried instead. */
+  LOG_ARCHIVE_COLD_R2_SQL_READ_TOKEN?: string;
+  /** Separate cold archive (ar-management only); see log-archive-cold-compaction.ts. */
+  LOG_ARCHIVE_COLD?: R2Bucket;
+  LOG_ARCHIVE_COLD_CATALOG_WRITE_TOKEN?: string;
+  AUTHRIM_LOG_ARCHIVE_COLD_ACCOUNT_ID?: string;
+  AUTHRIM_LOG_ARCHIVE_COLD_BUCKET?: string;
+  AUTHRIM_LOG_ARCHIVE_COLD_CATALOG_URI?: string;
+  AUTHRIM_LOG_ARCHIVE_COLD_WAREHOUSE?: string;
+  AUTHRIM_LOG_ARCHIVE_COLD_NAMESPACE?: string;
+  AUTHRIM_LOG_ARCHIVE_COLD_TABLE?: string;
+  AUTHRIM_LOG_ARCHIVE_COLD_TABLE_UUID?: string;
+  AUTHRIM_LOG_ARCHIVE_COLD_PHYSICAL_FINGERPRINT?: string;
+  /** `on` lets the maintenance copy closed days from the hot to the cold log archive (default off). */
+  AUTHRIM_LOG_ARCHIVE_COLD_TRANSFER?: string;
+  /** `on` makes the admin log screens read days the cold transfer completed from the cold archive (default off). */
+  AUTHRIM_LOG_ARCHIVE_COLD_READ?: string;
+  /** Hours a replaced cold snapshot is kept before the reaper expires it (default 24, 1 to 2160). */
+  AUTHRIM_LOG_ARCHIVE_COLD_SNAPSHOT_RETENTION_HOURS?: string;
   LOG_ARCHIVE_CONTENT_HMAC_KEY?: string;
   /** Private log-only master history; never expose in config or API responses. */
   LOG_ARCHIVE_ROOT_KEYRING?: string;
@@ -446,6 +474,8 @@ export interface Env extends LogIcebergSettingsEnv {
   SAML_RUNTIME_PORTS?: SAMLRuntimePorts;
   /** Optional tenant-scoped sign-in state ports for non-Worker runtimes. */
   AUTH_RUNTIME_PORTS?: AuthRuntimePorts;
+  /** Optional HAIP / administrator-credential ports for non-Worker runtimes (absent on Cloudflare). */
+  VC_RUNTIME_PORTS?: VcRuntimePorts;
   /** Setup-generated binding identity metadata; not a user-configurable backup option. */
   AUTHRIM_FIXED_DATABASE_IDS?: string;
   // D1 Databases
@@ -491,6 +521,10 @@ export interface Env extends LogIcebergSettingsEnv {
   CHALLENGE_STORE: DurableObjectNamespace<ChallengeStore>;
   RATE_LIMITER: DurableObjectNamespace<RateLimiterCounter>; // #6: Atomic rate limiting
   USER_CODE_RATE_LIMITER: DurableObjectNamespace; // Device flow user code rate limiting
+  /** Per-tenant lite Login UI policy (LitePolicyStore). Absent: no tenant can be in lite mode. */
+  LITE_POLICY_STORE?: DurableObjectNamespace<LitePolicyStore>;
+  /** The lite Login UI's transactions (LiteTxnStore, one instance per tenant and browser). */
+  LITE_TXN_STORE?: DurableObjectNamespace<LiteTxnStore>;
   PAR_REQUEST_STORE: DurableObjectNamespace<PARRequestStore>; // #11: PAR request_uri single-use
   DPOP_JTI_STORE: DurableObjectNamespace; // #12: DPoP JTI replay protection
   TOKEN_REVOCATION_STORE: DurableObjectNamespace; // Token revocation list
@@ -506,7 +540,13 @@ export interface Env extends LogIcebergSettingsEnv {
 
   // Service Bindings (Worker-to-Worker communication)
   KEY_MANAGER_PUBLIC?: KeyManagerPublicServiceBinding; // Public-key-only KeyManager RPC facade
-  EXTERNAL_IDP?: Fetcher; // External IdP worker (ar-bridge) for social login and enterprise IdP
+  EXTERNAL_IDP?: Fetcher; // External IdP worker (ar-bridge) for social login and enterprise IdP (public routes only)
+  /**
+   * ar-bridge's admin API, reached only through the named ExternalIdpAdminEntrypoint (props-authenticated).
+   * ar-bridge's public fetch refuses /api/admin/*, so the management step-up gate cannot be bypassed.
+   * Its one RPC revokes a user's upstream tokens before a PII-only deletion erases them.
+   */
+  EXTERNAL_IDP_ADMIN?: ExternalIdpAdminServiceBinding;
   CONTROL?: ControlServiceBinding; // Narrow Control Worker RPC facade for ar-management
   ACCOUNT_DIRECTORY?: AccountDirectoryServiceBinding; // Named ar-management directory coordinator RPC
   GUEST_UPGRADE_READINESS?: {
@@ -518,6 +558,7 @@ export interface Env extends LogIcebergSettingsEnv {
   EXTERNAL_IDP_ACCOUNT_PROVISIONER?: ExternalIdpAccountProvisioningServiceBinding;
   PLUGIN_RUNNER?: PluginRunnerServiceBinding; // Narrow Plugin Runner RPC facade
   VC_ISSUER?: VCIssuerServiceBinding; // Least-privilege credential-offer creation facade
+  ADMIN_CREDENTIAL_ELIGIBILITY?: AdminCredentialEligibilityServiceBinding; // ar-vc → ar-management issuance-time admin eligibility re-check
   VC_PROFILE_CONTRACT_HMAC_SECRET?: string;
   VC_ATTRIBUTE_ELEVATION_AUDIENCE?: string;
   EMAIL?: EmailServiceBinding; // Cloudflare Email Service send_email binding
@@ -614,6 +655,11 @@ export interface Env extends LogIcebergSettingsEnv {
   RP_TOKEN_ENCRYPTION_KEY?: string; // Encryption key for external IdP tokens (32-byte hex string)
   /** Experimental source capture remains unavailable until all writers can be verified. */
   ENABLE_SAML_DR_EXPORT?: string;
+  /**
+   * Comma-separated lower-case hex SHA-256 fingerprints of the Authrim issuing CA certificates a
+   * VC signing key's `x5c` chain may end in. Unset or empty: no chain can be attached to a key.
+   */
+  VC_X5C_ISSUING_CA_SHA256?: string;
   /** Opt-in cross-provider writer authority. Partial configuration fails closed. */
   AUTHRIM_REPLICATION_WRITER?: string;
   AUTHRIM_REPLICATION_WRITER_SECRET?: string;
@@ -685,6 +731,8 @@ export interface Env extends LogIcebergSettingsEnv {
   DEFAULT_IAL?: string; // Default Identity Assurance Level (IAL1-3)
   // Deleted accounts (settings account-lifecycle.deletion.*; KV takes precedence)
   TOMBSTONE_HMAC_KEYRING?: string; // Secret: deleted emails' fingerprint keys (JSON keyring)
+  /** Secret (ar-auth): the lite Login UI's proof-of-work keys (JSON keyring, 32-byte keys). */
+  HUMAN_VERIFICATION_POW_HMAC_KEYRING?: string;
   INVESTIGATION_SUBJECT_HMAC_KEYRING?: string; // Secret: failed sign-in attempts' subject hash keys (JSON keyring)
   ACCOUNT_TOMBSTONE_RETENTION_DAYS?: string; // Days a deletion record is kept (1-3650, default 90)
   ACCOUNT_TOMBSTONE_BLOCK_REREGISTRATION?: string; // 'true' blocks sign-up with a deleted address
@@ -725,13 +773,12 @@ export interface Env extends LogIcebergSettingsEnv {
   // ============================================================
   // RBAC Configuration
   // ============================================================
-  RBAC_ID_TOKEN_CLAIMS?: string; // Default: "roles,user_type,org_id,plan,org_type", "none" to skip
-  RBAC_ACCESS_TOKEN_CLAIMS?: string; // Default: "roles,org_id,org_type", "none" to skip
+  RBAC_ID_TOKEN_CLAIMS?: string; // Default: "roles,groups,permissions,user_type", "none" to skip
+  RBAC_ACCESS_TOKEN_CLAIMS?: string; // Default: "roles,groups", "none" to skip
   RBAC_CACHE_TTL?: string; // Cache TTL in seconds (default: 600)
   RBAC_CACHE_VERSION?: string; // Cache version for invalidation (default: 1)
 
   // RBAC Consent Screen Configuration
-  ENABLE_RBAC_CONSENT_ORG_SELECTOR?: string; // "true" to show organization selector for multi-org users
   ENABLE_RBAC_CONSENT_ACTING_AS?: string; // "true" to enable acting-as (delegation) feature
   ENABLE_RBAC_CONSENT_SHOW_ROLES?: string; // "true" to display user's roles on consent screen
 

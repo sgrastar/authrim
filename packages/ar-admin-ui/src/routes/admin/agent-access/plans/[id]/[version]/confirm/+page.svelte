@@ -1,11 +1,11 @@
 <script lang="ts">
-	import { page } from '$app/stores';
+	import { page } from '$app/state';
 	import { onMount } from 'svelte';
 	import {
 		adminAgentAccessAPI,
 		type AgentConfigurationPlanRecord
-	} from '$lib/api/admin-agent-access';
-	import { AdminPageHeader, AdminPageShell, AdminSection } from '$lib/components/admin';
+	} from '#lib/api/admin-agent-access.js';
+	import { AdminPageHeader, AdminPageShell, AdminSection } from '#lib/components/admin/index.js';
 	import { LL } from '$i18n/i18n-svelte';
 
 	let item: AgentConfigurationPlanRecord | null = $state(null);
@@ -16,7 +16,7 @@
 	let error = $state('');
 
 	onMount(async () => {
-		confirmationId = $page.url.searchParams.get('confirmation_id') ?? '';
+		confirmationId = page.url.searchParams.get('confirmation_id') ?? '';
 		if (!confirmationId) {
 			error = $LL.admin_agent_access_plan_confirmation_invalid();
 			loading = false;
@@ -24,8 +24,8 @@
 		}
 		try {
 			item = await adminAgentAccessAPI.getConfigurationPlan(
-				$page.params.id ?? '',
-				Number($page.params.version)
+				page.params.id ?? '',
+				Number(page.params.version)
 			);
 		} catch (caught) {
 			error = caught instanceof Error ? caught.message : $LL.admin_agent_access_load_error();

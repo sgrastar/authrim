@@ -272,7 +272,6 @@ export const POLICY_FLAG_KEYS: Record<string, string> = {
   'policy:flags:ENABLE_REBAC': 'feature.enable_rebac',
   'policy:flags:ENABLE_POLICY_LOGGING': 'feature.enable_policy_logging',
   'policy:flags:ENABLE_VERIFIED_ATTRIBUTES': 'feature.enable_verified_attributes',
-  'policy:flags:ENABLE_CUSTOM_RULES': 'feature.enable_custom_rules',
   'policy:flags:ENABLE_SD_JWT': 'feature.enable_sd_jwt',
   'policy:flags:ENABLE_POLICY_EMBEDDING': 'feature.enable_policy_embedding',
   // The token-embedding API's switches, read by token issuance from SETTINGS.
@@ -345,9 +344,6 @@ function readRateLimitConfig(kv: KVNamespace | undefined) {
 /** The on/off fields of the older JIT document the bridge tested for truth, by Settings API key. */
 const JIT_SWITCHES: Record<string, string> = {
   require_verified_email: 'external_idp.jit_require_verified_email',
-  join_all_matching_orgs: 'external_idp.jit_join_all_matching_orgs',
-  allow_user_without_org: 'external_idp.jit_allow_user_without_org',
-  allow_unverified_domain_mappings: 'external_idp.jit_allow_unverified_domain_mappings',
 };
 
 /** Every Settings API key the older JIT document holds. */

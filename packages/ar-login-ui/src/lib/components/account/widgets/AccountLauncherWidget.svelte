@@ -1,12 +1,14 @@
 <script lang="ts">
 	/**
-	 * The applications the account can open, as a grid of tiles with search, a category filter and
-	 * favourites. The filters are the widget's own state; loading the list and saving a favourite
-	 * belong to the caller.
+	 * The applications the account can open, as a grid of tiles. The page's launcher slot says
+	 * whether the heading, the search (with the category filter) and the favourites (the stars and
+	 * their filter) are shown. The filters are the widget's own state; loading the list and saving
+	 * a favourite belong to the caller.
 	 */
 	import { LL, getLocale } from '$i18n/i18n-svelte';
-	import type { AccountLauncher } from '$lib/api/account';
-	import { launcherMatchesSearch } from '../account-launcher-filter';
+	import type { AccountLauncher } from '#lib/api/account.js';
+	import { launcherMatchesSearch, launcherPicture } from '../account-launcher-filter';
+	import { accentTextColor, normalizeAccentColor } from '#lib/utils/accent-text.js';
 	import AccountWidgetPanel from './AccountWidgetPanel.svelte';
 	import type { AccountWidgetHeadingLevel } from './types';
 
@@ -18,6 +20,9 @@
 		favoriteLoading = [],
 		title = '',
 		headingLevel = 2,
+		showTitle = true,
+		showSearch = false,
+		showFavorites = false,
 		onRetry,
 		onToggleFavorite
 	}: {
@@ -32,6 +37,12 @@
 		favoriteLoading?: string[];
 		title?: string;
 		headingLevel?: AccountWidgetHeadingLevel;
+		/** The heading and the count; hidden, the heading still names the region for assistive technology. */
+		showTitle?: boolean;
+		/** The search box and the category filter. */
+		showSearch?: boolean;
+		/** The stars on the tiles and the favourites filter. */
+		showFavorites?: boolean;
 		onRetry: () => void;
 		onToggleFavorite: (launcher: AccountLauncher) => void;
 	} = $props();
@@ -48,20 +59,25 @@
 	);
 	const filteredLaunchers = $derived(
 		launchers.filter((launcher) => {
-			if (favoritesOnly && !launcher.favorite) return false;
+			if (showFavorites && favoritesOnly && !launcher.favorite) return false;
+			if (!showSearch) return true;
 			if (category && launcher.category !== category) return false;
 			return launcherMatchesSearch(launcher, query, getLocale());
 		})
 	);
 </script>
 
-<AccountWidgetPanel title={title || $LL.account_launcherTitle()} {headingLevel} busy={loading}>
-	{#snippet headingAside()}
-		{#if !loading && launchers.length > 0}<span class="count">{launchers.length}</span>{/if}
-	{/snippet}
+{#snippet count()}
+	{#if !loading && launchers.length > 0}<span class="count">{launchers.length}</span>{/if}
+{/snippet}
 
-	<p class="description">{$LL.account_launcherDescription()}</p>
-
+<AccountWidgetPanel
+	title={title || $LL.account_launcherTitle()}
+	{headingLevel}
+	hideTitle={!showTitle}
+	busy={loading}
+	headingAside={showTitle ? count : undefined}
+>
 	{#if loading}
 		<div class="launcher-grid" role="status">
 			<span class="sr-only">{$LL.common_loading()}</span>
@@ -72,72 +88,106 @@
 	{:else if error}
 		<div class="state-message">
 			<p role="alert">{error}</p>
-			<button type="button" onclick={() => onRetry()}>{$LL.account_refresh()}</button>
+			<button
+				type="button"
+				class="retry"
+				aria-label={$LL.account_refresh()}
+				title={$LL.account_refresh()}
+				onclick={() => onRetry()}
+			>
+				<span class="i-ph-arrow-clockwise" aria-hidden="true"></span>
+			</button>
 		</div>
 	{:else if launchers.length === 0}
 		<p class="state-message">{$LL.account_launcherEmpty()}</p>
 	{:else}
 		{#if favoriteError}<p class="favorite-error" role="alert">{favoriteError}</p>{/if}
-		<div class="launcher-filters">
-			<div class="search-field">
-				<span class="i-ph-magnifying-glass" aria-hidden="true"></span>
-				<label class="sr-only" for={`${uid}-search`}>{$LL.account_launcherSearch()}</label>
-				<input
-					id={`${uid}-search`}
-					bind:value={query}
-					type="search"
-					placeholder={$LL.account_launcherSearch()}
-				/>
-			</div>
-			{#if categories.length > 0}
-				<div class="category-field">
-					<label class="sr-only" for={`${uid}-category`}>
-						{$LL.account_launcherAllCategories()}
+		{#if showSearch || showFavorites}
+			<div class="launcher-filters">
+				{#if showSearch}
+					<div class="search-field">
+						<span class="i-ph-magnifying-glass" aria-hidden="true"></span>
+						<label class="sr-only" for={`${uid}-search`}>{$LL.account_launcherSearch()}</label>
+						<input
+							id={`${uid}-search`}
+							bind:value={query}
+							type="search"
+							placeholder={$LL.account_launcherSearch()}
+						/>
+					</div>
+					{#if categories.length > 0}
+						<div class="category-field">
+							<label class="sr-only" for={`${uid}-category`}>
+								{$LL.account_launcherAllCategories()}
+							</label>
+							<select id={`${uid}-category`} bind:value={category}>
+								<option value="">{$LL.account_launcherAllCategories()}</option>
+								{#each categories as item (item)}<option value={item}>{item}</option>{/each}
+							</select>
+						</div>
+					{/if}
+				{/if}
+				{#if showFavorites}
+					<label class="favorite-filter">
+						<input bind:checked={favoritesOnly} type="checkbox" />
+						<span>{$LL.account_launcherFavorites()}</span>
 					</label>
-					<select id={`${uid}-category`} bind:value={category}>
-						<option value="">{$LL.account_launcherAllCategories()}</option>
-						{#each categories as item (item)}<option value={item}>{item}</option>{/each}
-					</select>
-				</div>
-			{/if}
-			<label class="favorite-filter">
-				<input bind:checked={favoritesOnly} type="checkbox" />
-				<span>{$LL.account_launcherFavorites()}</span>
-			</label>
-		</div>
+				{/if}
+			</div>
+		{/if}
 
 		{#if filteredLaunchers.length === 0}
 			<p class="state-message">{$LL.account_launcherNoMatches()}</p>
 		{:else}
 			<ul class="launcher-grid">
 				{#each filteredLaunchers as launcher (launcher.id)}
-					<li class="launcher-tile" data-width={launcher.grid_width}>
+					{@const tileBackground = normalizeAccentColor(launcher.tile_background_color)}
+					{@const picture = launcherPicture(launcher.background_image_url)}
+					<li
+						class="launcher-tile"
+						class:launcher-tile--colored={tileBackground !== null}
+						class:launcher-tile--picture={picture !== null}
+						data-width={launcher.grid_width}
+						style:--tile-bg={tileBackground}
+						style:--tile-fg={accentTextColor(tileBackground)}
+					>
 						<a
 							class="launcher-link"
 							href={launcher.launch_href}
 							target={launcher.open_in_new_tab ? '_blank' : undefined}
 							rel={launcher.open_in_new_tab ? 'noopener noreferrer' : undefined}
 						>
-							<span class="launcher-tile__top">
-								<span
-									class="launcher-icon"
-									style:--launcher-bg={launcher.background_color}
-									style:--launcher-color={launcher.icon_color}
-								>
-									{#if launcher.icon_type === 'image'}
-										<img
-											src={launcher.icon_value}
-											alt=""
-											loading="lazy"
-											referrerpolicy="no-referrer"
-										/>
-									{:else}
-										<span class={`i-ph-${launcher.icon_value}`} aria-hidden="true"></span>
-									{/if}
+							{#if picture}
+								<img
+									class="launcher-picture"
+									src={picture}
+									alt=""
+									loading="lazy"
+									referrerpolicy="no-referrer"
+								/>
+							{/if}
+							{#if !launcher.hide_icon}
+								<span class="launcher-tile__top">
+									<span
+										class="launcher-icon"
+										style:--launcher-bg={launcher.background_color}
+										style:--launcher-color={launcher.icon_color}
+									>
+										{#if launcher.icon_type === 'image'}
+											<img
+												src={launcher.icon_value}
+												alt=""
+												loading="lazy"
+												referrerpolicy="no-referrer"
+											/>
+										{:else}
+											<span class={`i-ph-${launcher.icon_value}`} aria-hidden="true"></span>
+										{/if}
+									</span>
 								</span>
-							</span>
-							<span class="launcher-name">{launcher.name}</span>
-							{#if launcher.description}
+							{/if}
+							<span class="launcher-name" class:sr-only={launcher.hide_name}>{launcher.name}</span>
+							{#if launcher.description && !launcher.hide_name}
 								<span class="launcher-description">{launcher.description}</span>
 							{/if}
 							<span class="launcher-meta">
@@ -151,7 +201,7 @@
 								></span>
 							</span>
 						</a>
-						{#if launcher.allow_favorite}
+						{#if showFavorites && launcher.allow_favorite}
 							<button
 								type="button"
 								class="favorite-button"
@@ -176,11 +226,6 @@
 </AccountWidgetPanel>
 
 <style>
-	.description {
-		margin: 0;
-		color: var(--text-muted);
-		font-size: 0.8125rem;
-	}
 	.count {
 		min-width: 28px;
 		padding: 3px 8px;
@@ -283,6 +328,26 @@
 	.launcher-tile[data-width='8'] {
 		grid-column: span 8;
 	}
+	/* A tile in the admin's own colour: its text in black or white, whichever reads on it. */
+	.launcher-tile--colored {
+		border-color: var(--tile-bg);
+		background: var(--tile-bg);
+		color: var(--tile-fg);
+	}
+	/* Secondary text and the star take the same black or white: a lighter mix would fall below
+	   4.5:1 on mid-tone tiles, and the theme's star colour could match the tile. The filled star
+	   still tells a favourite apart. */
+	.launcher-tile--colored .launcher-description,
+	.launcher-tile--colored .launcher-meta,
+	.launcher-tile--colored .favorite-button,
+	.launcher-tile--colored .favorite-button.active {
+		color: var(--tile-fg);
+	}
+	/* Its hover face is made from the tile's colour too, so the black or white star stays readable. */
+	.launcher-tile--colored .favorite-button:hover:not(:disabled) {
+		background: color-mix(in srgb, var(--tile-fg) 14%, var(--tile-bg));
+		color: var(--tile-fg);
+	}
 	.launcher-tile:hover {
 		border-color: color-mix(in srgb, var(--primary) 45%, var(--border));
 		box-shadow: 0 4px 12px rgb(15 23 42 / 0.08);
@@ -338,6 +403,19 @@
 	.favorite-button:disabled {
 		opacity: 0.5;
 		cursor: wait;
+	}
+	/* The picture spans the tile's whole width, its height following the picture. */
+	.launcher-picture {
+		display: block;
+		width: calc(100% + 28px);
+		max-width: none;
+		height: auto;
+		margin: -14px -14px 2px;
+		border-radius: 9px 9px 0 0;
+	}
+	/* Over a picture the star keeps a face of its own, so it reads on any picture. */
+	.launcher-tile--picture .favorite-button {
+		background: color-mix(in srgb, var(--bg-card) 88%, transparent);
 	}
 	.launcher-link {
 		display: grid;
@@ -404,9 +482,13 @@
 		margin: 0 0 10px;
 	}
 	.state-message button {
+		display: inline-grid;
+		place-items: center;
+		width: 36px;
+		height: 36px;
 		border: 1px solid var(--border);
 		border-radius: 7px;
-		padding: 7px 12px;
+		padding: 0;
 		background: var(--bg-card);
 		color: var(--text-primary);
 		font: inherit;

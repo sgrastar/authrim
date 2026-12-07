@@ -1,6 +1,6 @@
 import type { AccountRegistrationState } from '@authrim/ar-lib-core';
-import { buildDiagnosticHeaders, type APIError } from '$lib/api/client';
-import { authrimFetch } from '$lib/authrim/fetch';
+import { buildDiagnosticHeaders, type APIError } from '#lib/api/client.js';
+import { authrimFetch } from '#lib/authrim/fetch.js';
 import type {
 	AuthenticationResponseJSON,
 	PublicKeyCredentialCreationOptionsJSON,
@@ -120,6 +120,14 @@ export type AccountLauncher = {
 	icon_value: string;
 	icon_color: string;
 	background_color: string;
+	/** The whole tile's background; null keeps the theme's card colour. */
+	tile_background_color?: string | null;
+	/** A picture across the tile's width (an HTTPS URL or a path of this origin); null: none. */
+	background_image_url?: string | null;
+	/** Do not draw the icon. */
+	hide_icon?: boolean;
+	/** Do not draw the name and description (the name stays the link's accessible name). */
+	hide_name?: boolean;
 	grid_width: number;
 	sort_order: number;
 	enabled: boolean;
@@ -163,6 +171,15 @@ export type AccountOAuthClientConsent = {
 		tosVersion?: string;
 		consentVersion?: number;
 	};
+	/** The information release decision recorded with the consent (absent: none recorded). */
+	informationRelease?: {
+		basis: 'user' | 'trust' | 'not_asked';
+		approved: string[];
+		declined: string[];
+		decidedAt: number;
+		/** Made by the service's policy, which no longer decides: the next sign-in asks. */
+		superseded?: boolean;
+	};
 };
 
 export type AccountStatementConsent = {
@@ -183,9 +200,34 @@ export type AccountStatementConsent = {
 	receiptId?: string;
 	updatedAt: number;
 	selectedValue?: string;
+	/** A granted agreement whose statement allows withdrawal (older flow records never have it). */
+	withdrawable?: boolean;
 };
 
-export type AccountConsent = AccountOAuthClientConsent | AccountStatementConsent;
+/** A SAML service provider the person decided the information release for. */
+export type AccountSamlSpConsent = {
+	kind: 'saml_sp';
+	id: string;
+	spEntityId: string;
+	spName?: string;
+	decidedAt: number;
+	/** Item names are the SP's item keys (attribute name and format, or the NameID format). */
+	informationRelease?: {
+		basis: 'user' | 'trust' | 'not_asked';
+		approved: string[];
+		declined: string[];
+		decidedAt: number;
+		/** The person refused the SP on the consent screen. */
+		refused?: boolean;
+		/** What the items were called on the consent screen (item key → label), when recorded. */
+		labels?: Record<string, string>;
+	};
+};
+
+export type AccountConsent =
+	| AccountOAuthClientConsent
+	| AccountStatementConsent
+	| AccountSamlSpConsent;
 
 export type AccountPageScreenField = {
 	field: string;
@@ -254,6 +296,12 @@ export type AccountPageDefinition = {
 			| 'consent_records_available'
 			| 'multiple_sessions';
 		show_for_guests: boolean;
+		/** A launcher slot's launchers by id; absent: every launcher. */
+		launcher_ids?: string[];
+		/** A launcher slot's heading (absent: shown), search and favourites (absent: hidden). */
+		launcher_heading?: boolean;
+		launcher_search?: boolean;
+		launcher_favorites?: boolean;
 	}>;
 };
 
@@ -629,6 +677,25 @@ export const accountAPI = {
 		accountFetch<{ consents: AccountConsent[]; total: number }>('/api/account/consents', {
 			headers: locale ? { 'Accept-Language': locale.replace('_', '-') } : undefined
 		}),
+
+	/** Withdraws the consent to an OIDC service (ends the tokens issued under it). */
+	withdrawOAuthClientConsent: (clientId: string) =>
+		accountFetch<{ withdrawn: true }>(
+			`/api/account/consents/oauth-client?client_id=${encodeURIComponent(clientId)}`,
+			{ method: 'DELETE' }
+		),
+
+	withdrawSamlSpConsent: (spEntityId: string) =>
+		accountFetch<{ withdrawn: true }>(
+			`/api/account/consents/saml-sp?sp_entity_id=${encodeURIComponent(spEntityId)}`,
+			{ method: 'DELETE' }
+		),
+
+	withdrawStatementConsent: (statementId: string) =>
+		accountFetch<{ withdrawn: true }>(
+			`/api/account/consents/statements/${encodeURIComponent(statementId)}`,
+			{ method: 'DELETE' }
+		),
 
 	// Linked external accounts (served by the external identity bridge).
 	getLinkedIdentities: () =>

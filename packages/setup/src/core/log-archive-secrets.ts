@@ -8,17 +8,22 @@ import { readPrivateFileSecurely, writePrivateFileAtomically } from './atomic-fi
 import { loadLockFileAuto } from './lock.js';
 import { loadProvisioningIntent } from './provisioning-intent.js';
 import { getEnvironmentPaths } from './paths.js';
+import { deriveLogArchiveColdPlace } from './log-archive-cold.js';
+import type { LogArchiveConfig } from './log-archive-config.js';
 import { ensureLogArchiveRootKeyring } from './log-archive-root-keyring.js';
 
 export interface LogArchiveCatalogSecrets {
   readToken: string;
   writeToken: string;
   sinkToken?: string;
+  /** The cold bucket's own Catalog + Storage write token; present only when Setup issued it. */
+  coldWriteToken?: string;
 }
 export interface LogArchiveIssuedTokenIds {
   readTokenId: string;
   writeTokenId: string;
   sinkTokenId?: string;
+  coldWriteTokenId?: string;
 }
 
 export interface LogArchiveStageBinding {
@@ -41,6 +46,7 @@ export interface LogArchiveStagedEvidence extends LogArchiveStageBinding {
 const FILES = {
   readToken: 'log_archive_catalog_read_token.txt',
   writeToken: 'log_archive_catalog_write_token.txt',
+  coldWriteToken: 'log_archive_cold_catalog_write_token.txt',
 } as const;
 
 function pendingPath(baseDir: string, environment: string): string {
@@ -69,10 +75,18 @@ function validate(value: unknown): LogArchiveCatalogSecrets {
     (!sinkToken || sinkToken === input.readToken.trim() || sinkToken === input.writeToken.trim())
   )
     throw new Error('log_archive_distinct_sink_credential_required');
+  const coldWriteToken = input.coldWriteToken?.trim();
+  if (
+    coldWriteToken !== undefined &&
+    (!coldWriteToken ||
+      [input.readToken.trim(), input.writeToken.trim(), sinkToken].includes(coldWriteToken))
+  )
+    throw new Error('log_archive_cold_token_must_differ_from_hot');
   return {
     readToken: input.readToken.trim(),
     writeToken: input.writeToken.trim(),
     ...(sinkToken ? { sinkToken } : {}),
+    ...(coldWriteToken ? { coldWriteToken: assertColdTokenShape(coldWriteToken) } : {}),
   };
 }
 
@@ -158,9 +172,43 @@ export async function loadLogArchiveSecrets(
       invalidError: 'log_archive_secret_file_invalid',
       permissionsError: 'log_archive_secret_file_permissions_invalid',
     });
-    return validate({ readToken, writeToken });
+    // The cold file joins the secrets (and so the fingerprint) only for a round Setup issued with
+    // one, and is read only then: a cold file beside a hot-only issuance must not change that
+    // round's fingerprint, and an unrelated unreadable cold file must not block the hot tokens.
+    const coldIssued = Boolean(
+      (await loadStagedLogArchiveEvidence(baseDir, environment))?.issuance?.coldWriteTokenId
+    );
+    const coldWriteToken = coldIssued
+      ? (
+          await readPrivateFileSecurely(join(keysDir, FILES.coldWriteToken), {
+            maxBytes: 16 * 1024,
+            invalidError: 'log_archive_secret_file_invalid',
+            permissionsError: 'log_archive_secret_file_permissions_invalid',
+          })
+        )?.trim()
+      : undefined;
+    return validate({ readToken, writeToken, ...(coldWriteToken ? { coldWriteToken } : {}) });
   }
   throw new Error('log_archive_catalog_credentials_required');
+}
+
+/**
+ * The write token as deployed: the explicit environment override, else the published key file.
+ * The staged pending file is deliberately not consulted, so a rotation of the key file (or of the
+ * environment variable) is what later deploys act on, not a copy staged before it.
+ */
+export async function loadPublishedLogArchiveWriteToken(keysDir: string): Promise<string> {
+  const fromEnvironment = process.env.LOG_ARCHIVE_CATALOG_WRITE_TOKEN?.trim();
+  if (fromEnvironment) return fromEnvironment;
+  const writeToken = (
+    await readPrivateFileSecurely(join(keysDir, FILES.writeToken), {
+      maxBytes: 16 * 1024,
+      invalidError: 'log_archive_secret_file_invalid',
+      permissionsError: 'log_archive_secret_file_permissions_invalid',
+    })
+  )?.trim();
+  if (!writeToken) throw new Error('log_archive_catalog_credentials_required');
+  return writeToken;
 }
 
 export async function publishLogArchiveSecrets(
@@ -200,6 +248,23 @@ export async function publishLogArchiveSecrets(
   const publishedKeys = ['readToken', 'writeToken'] as const;
   for (const key of publishedKeys)
     await writePrivateFileAtomically(join(keysDir, FILES[key]), `${secrets[key]}\n`);
+  // Issued by Setup in the same round as the others: deploy and provisioning read it from this
+  // file, exactly as they read one the operator supplied.
+  // An existing key file is the operator's and is kept (it takes precedence over the staged one).
+  if (
+    secrets.coldWriteToken &&
+    !(
+      await readPrivateFileSecurely(join(keysDir, FILES.coldWriteToken), {
+        maxBytes: 16 * 1024,
+        invalidError: 'log_archive_secret_file_invalid',
+        permissionsError: 'log_archive_secret_file_permissions_invalid',
+      })
+    )?.trim()
+  )
+    await writePrivateFileAtomically(
+      join(keysDir, FILES.coldWriteToken),
+      `${secrets.coldWriteToken}\n`
+    );
   // Pipeline's third credential belongs to the Sink, never to a Worker secret upload plan.
   if (mode === 'scheduled' && !pending)
     await unlink(pendingPath(baseDir, environment)).catch((error: NodeJS.ErrnoException) => {
@@ -290,6 +355,7 @@ export async function loadStagedLogArchiveEvidence(
                 'readTokenId',
                 'writeTokenId',
                 'sinkTokenId',
+                'coldWriteTokenId',
                 'bootstrapTokenId',
                 'bootstrapTokenFingerprint',
                 'consumedBootstrapFingerprints',
@@ -300,13 +366,18 @@ export async function loadStagedLogArchiveEvidence(
             ids.writeTokenId,
             ids.bootstrapTokenId,
             ...(ids.sinkTokenId ? [ids.sinkTokenId] : []),
+            ...(ids.coldWriteTokenId ? [ids.coldWriteTokenId] : []),
           ].every((id) => typeof id === 'string' && /^[a-f0-9]{32}$/u.test(id)) ||
           new Set([
             ids.readTokenId,
             ids.writeTokenId,
             ids.bootstrapTokenId,
             ...(ids.sinkTokenId ? [ids.sinkTokenId] : []),
-          ]).size !== (ids.sinkTokenId ? 4 : 3) ||
+            ...(ids.coldWriteTokenId ? [ids.coldWriteTokenId] : []),
+          ]).size !==
+            3 + (ids.sinkTokenId ? 1 : 0) + (ids.coldWriteTokenId ? 1 : 0) ||
+          // The cold token exists only next to the Pipelines sink: cold needs the Pipelines mode.
+          (ids.coldWriteTokenId !== undefined && !ids.sinkTokenId) ||
           (ids.sinkTokenId !== undefined &&
             (typeof ids.sinkTokenId !== 'string' || !/^[a-f0-9]{32}$/u.test(ids.sinkTokenId))) ||
           (evidence.mode === 'pipeline') !== Boolean(ids.sinkTokenId) ||
@@ -400,4 +471,96 @@ export async function markStagedLogArchiveBootstrapRevoked(
     }),
     0o600
   );
+}
+
+/**
+ * True when the operator already supplies the cold write token (environment override or a key
+ * file in keysDir). Setup then does not issue a cold child; the supplied token takes precedence.
+ */
+export async function isColdWriteTokenSupplied(keysDir?: string): Promise<boolean> {
+  if (process.env.LOG_ARCHIVE_COLD_CATALOG_WRITE_TOKEN?.trim()) return true;
+  if (!keysDir) return false;
+  // An unreadable or wrongly-permissioned file is an error, not "absent": it must not be replaced.
+  return Boolean(
+    (
+      await readPrivateFileSecurely(join(keysDir, FILES.coldWriteToken), {
+        maxBytes: 16 * 1024,
+        invalidError: 'log_archive_secret_file_invalid',
+        permissionsError: 'log_archive_secret_file_permissions_invalid',
+      })
+    )?.trim()
+  );
+}
+
+/** True when the cold token in use is the one Setup issued (no environment override replaces it). */
+export async function isColdWriteTokenIssuedBySetup(
+  baseDir: string,
+  environment: string,
+  keysDir: string
+): Promise<boolean> {
+  if (process.env.LOG_ARCHIVE_COLD_CATALOG_WRITE_TOKEN?.trim()) return false;
+  const evidence = await loadStagedLogArchiveEvidence(baseDir, environment, keysDir);
+  if (!evidence?.issuance?.coldWriteTokenId) return false;
+  // Only when the token in use is still the issued one (the operator may have replaced the file).
+  const staged = await loadStagedLogArchiveSecrets(baseDir, environment).catch(() => null);
+  const inUse = (
+    await readPrivateFileSecurely(join(keysDir, FILES.coldWriteToken), {
+      maxBytes: 16 * 1024,
+      invalidError: 'log_archive_secret_file_invalid',
+      permissionsError: 'log_archive_secret_file_permissions_invalid',
+    })
+  )?.trim();
+  return Boolean(staged?.coldWriteToken && inUse === staged.coldWriteToken);
+}
+
+/** The cold bucket's write token: the explicit environment override, else the published key file. */
+export async function loadLogArchiveColdWriteToken(keysDir: string): Promise<string> {
+  const fromEnvironment = process.env.LOG_ARCHIVE_COLD_CATALOG_WRITE_TOKEN?.trim();
+  if (fromEnvironment) return assertColdTokenShape(fromEnvironment);
+  const token = (
+    await readPrivateFileSecurely(join(keysDir, FILES.coldWriteToken), {
+      maxBytes: 16 * 1024,
+      invalidError: 'log_archive_secret_file_invalid',
+      permissionsError: 'log_archive_secret_file_permissions_invalid',
+    })
+  )?.trim();
+  if (!token) throw new Error('log_archive_cold_write_token_missing');
+  return assertColdTokenShape(token);
+}
+
+/**
+ * provisionResources options for the cold archive: empty unless the config opts in, so a hot-only
+ * environment never reads a cold token. The bucket name is derived, never taken from input.
+ */
+export async function logArchiveColdProvisionOptions(
+  logging: { archive: LogArchiveConfig; cold?: { enabled: true } } | undefined,
+  keysDir: string,
+  issued?: { baseDir: string; environment: string }
+): Promise<{
+  logArchiveColdBucketName?: string;
+  logArchiveColdWriteToken?: string;
+  logArchiveColdIssuedBySetup?: boolean;
+}> {
+  if (!logging?.cold?.enabled) return {};
+  return {
+    logArchiveColdBucketName: deriveLogArchiveColdPlace(logging.archive).bucketName,
+    logArchiveColdWriteToken: await loadLogArchiveColdWriteToken(keysDir),
+    ...(issued && (await isColdWriteTokenIssuedBySetup(issued.baseDir, issued.environment, keysDir))
+      ? { logArchiveColdIssuedBySetup: true }
+      : {}),
+  };
+}
+
+/** A header value: no whitespace or control characters, so a bad value can never reach an error text. */
+export function assertColdTokenShape(token: string): string {
+  if (!/^[\x21-\x7e]{1,4096}$/u.test(token))
+    throw new Error('log_archive_cold_write_token_invalid');
+  return token;
+}
+
+/** The derived cold bucket name when the config opts in, else undefined (no token is read). */
+export function logArchiveColdBucketNameOf(
+  logging: { archive: LogArchiveConfig; cold?: { enabled: true } } | undefined
+): string | undefined {
+  return logging?.cold?.enabled ? deriveLogArchiveColdPlace(logging.archive).bucketName : undefined;
 }

@@ -44,6 +44,7 @@ import {
   readSetFactsForTenants,
 } from './identity-mapping-effective';
 import { OIDC_CLAIM_NAME_PATTERN } from './identity-mapping-control-plane';
+import { explainSAMLRelease } from './identity-mapping-saml-explain';
 import { findTestUser, type TestUser } from './identity-mapping-test-users';
 
 type ExplainContext = Context<{ Bindings: Env }>;
@@ -317,6 +318,7 @@ export async function adminIdentityMappingExplainHandler(c: ExplainContext) {
   } catch {
     return c.json({ error: 'invalid_request', error_description: 'Invalid JSON body' }, 400);
   }
+  if (isRecord(body) && Object.hasOwn(body, 'sp_entity_id')) return explainSAMLRelease(c, body);
   const request = parseRequest(body);
   if (typeof request === 'string') {
     return c.json({ error: 'invalid_request', error_description: request }, 400);
@@ -334,7 +336,9 @@ export async function adminIdentityMappingExplainHandler(c: ExplainContext) {
   try {
     const { coreAdapter } = createAuthContextFromHono(c, tenantId);
     // The app as the issuing endpoints read it: the tenant's row alone.
-    const client = await getClient(c.env, tenantId, request.clientId, coreAdapter);
+    const client = await getClient(c.env, tenantId, request.clientId, coreAdapter, {
+      includeDisabled: true,
+    });
     if (!client) {
       return c.json({ error: 'not_found', error_description: 'client not found' }, 404);
     }
@@ -380,11 +384,7 @@ export async function adminIdentityMappingExplainHandler(c: ExplainContext) {
     // The test user's attributes are named as the field catalog names them; the standard claims
     // are built from them as the endpoints build them from an account's.
     const userData = {
-      ...buildStandardUserClaims(
-        withStandardUserAttributeNames(testUser.attributes) as Parameters<
-          typeof buildStandardUserClaims
-        >[0]
-      ),
+      ...buildStandardUserClaims(withStandardUserAttributeNames(testUser.attributes)),
       sub,
     };
     const evaluated = evaluateClaimsForTarget({
@@ -411,7 +411,9 @@ export async function adminIdentityMappingExplainHandler(c: ExplainContext) {
         env: c.env,
         tenantId,
         clientId: request.clientId,
+        subjectType: client.subject_type ?? 'public',
         sectorIdentifier: client.sector_identifier_uri,
+        redirectUris: client.redirect_uris,
         selector: client.identity_mapping,
         destinationSurface: request.surface,
         grantedScopes: scopes,

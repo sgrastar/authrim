@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
-	import { page } from '$app/stores';
+	import { page } from '$app/state';
 	import { goto } from '$app/navigation';
 	import { SvelteSet } from 'svelte/reactivity';
 	import {
@@ -12,8 +12,8 @@
 		canEditAdminRole,
 		canDeleteAdminRole,
 		getRoleTypeBadgeClass
-	} from '$lib/api/admin-admin-roles';
-	import { adminAdminsAPI, type AdminUser } from '$lib/api/admin-admins';
+	} from '#lib/api/admin-admin-roles.js';
+	import { adminAdminsAPI, type AdminUser } from '#lib/api/admin-admins.js';
 	import { LL } from '$i18n/i18n-svelte';
 	import {
 		formatAdminPermissionCategory,
@@ -21,16 +21,16 @@
 		formatAdminRoleAssignmentStatus,
 		formatAdminRoleScope,
 		formatAdminRoleType
-	} from '$lib/admin/admin-admin-rbac-i18n';
-	import { Modal } from '$lib/components';
+	} from '#lib/admin/admin-admin-rbac-i18n.js';
+	import { Modal } from '#lib/components/index.js';
 	import {
 		AdminDataTable,
 		AdminPageHeader,
 		AdminPageShell,
 		AdminSection
-	} from '$lib/components/admin';
+	} from '#lib/components/admin/index.js';
 
-	const roleId = $derived($page.params.id);
+	const roleId = $derived(page.params.id);
 
 	let role: AdminRoleDetail | null = $state(null);
 	let loading = $state(true);
@@ -647,9 +647,10 @@
 	</div>
 
 	{#snippet footer()}
-		<button class="btn btn-secondary" onclick={closeEditDialog} disabled={saving}>
-			{$LL.admin_admin_rbac_cancel()}
-		</button>
+		<button class="btn btn-secondary" onclick={closeEditDialog} disabled={saving}
+			>{$LL.admin_admin_rbac_cancel()}</button
+		>
+
 		<button class="btn btn-primary" onclick={handleSave} disabled={saving}>
 			{saving ? $LL.admin_admin_rbac_saving() : $LL.admin_admin_rbac_save()}
 		</button>
@@ -798,9 +799,10 @@
 	</div>
 
 	{#snippet footer()}
-		<button class="btn btn-secondary" onclick={closeAssignDialog} disabled={assigning}>
-			{$LL.admin_admin_rbac_cancel()}
-		</button>
+		<button class="btn btn-secondary" onclick={closeAssignDialog} disabled={assigning}
+			>{$LL.admin_admin_rbac_cancel()}</button
+		>
+
 		<button class="btn btn-primary" onclick={handleAssign} disabled={assigning}>
 			{assigning ? $LL.admin_admin_rbac_assigning() : $LL.admin_admin_rbac_assign_role()}
 		</button>

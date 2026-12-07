@@ -26,7 +26,8 @@ const {
   assertReleaseSafety: vi.fn(),
 }));
 
-vi.mock('../identity-mapping-runtime-resolver', () => ({
+vi.mock('../identity-mapping-runtime-resolver', async (original) => ({
+  ...(await original<typeof import('../identity-mapping-runtime-resolver')>()),
   resolveRuntimeIdentityMappingBinding: vi.fn(),
   assertRuntimeIdentityMappingReleaseSafety: assertReleaseSafety,
 }));
@@ -69,7 +70,8 @@ vi.mock('../identity-mapping-resolution', () => ({
   },
 }));
 
-vi.mock('@authrim/ar-lib-field-mapping/runtime', () => ({
+vi.mock('@authrim/ar-lib-field-mapping/runtime', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@authrim/ar-lib-field-mapping/runtime')>()),
   executeRuntimeMapping: executeMapping,
 }));
 
@@ -145,6 +147,7 @@ describe('applyOIDCIdentityMapping fail-closed behavior', () => {
 
     await expect(
       applyOIDCIdentityMapping({
+        subjectType: 'public',
         adapter,
         tenantId: 'tenant-a',
         clientId: 'client-a',
@@ -165,6 +168,7 @@ describe('applyOIDCIdentityMapping fail-closed behavior', () => {
     const selector = { fieldMappingSetId: 'set-1' };
 
     await applyOIDCIdentityMapping({
+      subjectType: 'public',
       adapter,
       tenantId: 'tenant-a',
       clientId: 'client-a',
@@ -187,6 +191,7 @@ describe('applyOIDCIdentityMapping fail-closed behavior', () => {
     } as unknown as DatabaseAdapter;
 
     await applyOIDCIdentityMapping({
+      subjectType: 'public',
       adapter: core,
       tenantId: 'tenant-a',
       clientId: 'client-a',
@@ -203,6 +208,7 @@ describe('applyOIDCIdentityMapping fail-closed behavior', () => {
 
     await expect(
       applyOIDCIdentityMapping({
+        subjectType: 'public',
         adapter,
         tenantId: 'tenant-a',
         clientId: 'client-a',
@@ -212,7 +218,20 @@ describe('applyOIDCIdentityMapping fail-closed behavior', () => {
   });
 
   it('exposes neutral display and picture aliases only to the mapping runtime', async () => {
+    resolveBinding.mockResolvedValue({
+      ...binding,
+      edges: ['display_name', 'picture_url'].map((path) => ({
+        id: path,
+        sourceRef: { side: 'source', namespace: 'authrim.canonical', path },
+        targetRef: {
+          side: 'destination',
+          namespace: 'oidc.claim',
+          path: path === 'display_name' ? 'name' : 'picture',
+        },
+      })),
+    });
     await applyOIDCIdentityMapping({
+      subjectType: 'public',
       adapter,
       tenantId: 'tenant-a',
       clientId: 'client-a',
@@ -252,6 +271,7 @@ describe('applyOIDCIdentityMapping fail-closed behavior', () => {
 
     await expect(
       applyOIDCIdentityMapping({
+        subjectType: 'public',
         adapter,
         tenantId: 'tenant-a',
         clientId: 'client-a',
@@ -273,6 +293,7 @@ describe('applyOIDCIdentityMapping fail-closed behavior', () => {
 
     await expect(
       applyOIDCIdentityMapping({
+        subjectType: 'public',
         adapter,
         tenantId: 'tenant-a',
         clientId: 'client-a',
@@ -282,6 +303,7 @@ describe('applyOIDCIdentityMapping fail-closed behavior', () => {
 
     await expect(
       applyOIDCIdentityMapping({
+        subjectType: 'public',
         adapter,
         tenantId: 'tenant-a',
         clientId: 'client-a',
@@ -308,6 +330,7 @@ describe('applyOIDCIdentityMapping fail-closed behavior', () => {
     });
 
     const result = await applyOIDCIdentityMapping({
+      subjectType: 'public',
       adapter,
       tenantId: 'tenant-a',
       clientId: 'client-a',
@@ -319,7 +342,10 @@ describe('applyOIDCIdentityMapping fail-closed behavior', () => {
     expect(executeMapping).toHaveBeenCalledWith(
       expect.objectContaining({
         runtimeContext: {
-          oidc: expect.objectContaining({ clientId: 'client-a', pairwiseSubject: 'user-1' }),
+          oidc: expect.objectContaining({ clientId: 'client-a' }),
+          // No persistent_identifier step: nothing was made.
+          identifiers: {},
+          suppressedIdentifiers: {},
         },
       })
     );
@@ -361,6 +387,7 @@ describe('applyOIDCIdentityMapping fail-closed behavior', () => {
     });
 
     const result = await applyOIDCIdentityMapping({
+      subjectType: 'public',
       adapter,
       tenantId: 'tenant-a',
       clientId: 'client-a',
@@ -411,6 +438,7 @@ describe('applyOIDCIdentityMapping fail-closed behavior', () => {
     });
 
     const result = await applyOIDCIdentityMapping({
+      subjectType: 'public',
       adapter,
       tenantId: 'tenant-a',
       clientId: 'client-a',
@@ -435,6 +463,7 @@ describe('applyOIDCIdentityMapping fail-closed behavior', () => {
 
     await expect(
       applyOIDCIdentityMapping({
+        subjectType: 'public',
         adapter,
         tenantId: 'tenant-a',
         clientId: 'client-a',
@@ -481,6 +510,7 @@ describe('applyOIDCIdentityMapping source attributes', () => {
     }));
 
     await applyOIDCIdentityMapping({
+      subjectType: 'public',
       adapter,
       tenantId: 'tenant-a',
       clientId: 'client-a',
@@ -498,17 +528,14 @@ describe('applyOIDCIdentityMapping source attributes', () => {
       })
     );
     // Only what the mapping reads is taken: nothing else of the user's is a source.
-    expect(sources.map((source) => source.sourceRef.path).sort()).toEqual([
-      'nonce',
-      'preferred_username',
-      'sub',
-    ]);
+    expect(sources.map((source) => source.sourceRef.path).sort()).toEqual(['preferred_username']);
   });
 
   it('derives the same mapping input whether or not the claims carry the attribute', async () => {
     const attributes = { preferred_username: 'alice' };
 
     await applyOIDCIdentityMapping({
+      subjectType: 'public',
       adapter,
       tenantId: 'tenant-a',
       clientId: 'client-a',
@@ -519,6 +546,7 @@ describe('applyOIDCIdentityMapping source attributes', () => {
       (source) => source.sourceRef.path === 'preferred_username'
     );
     await applyOIDCIdentityMapping({
+      subjectType: 'public',
       adapter,
       tenantId: 'tenant-a',
       clientId: 'client-a',
@@ -537,6 +565,7 @@ describe('applyOIDCIdentityMapping source attributes', () => {
     const sourceAttributes = vi.fn(async () => ({ preferred_username: 'other' }));
 
     await applyOIDCIdentityMapping({
+      subjectType: 'public',
       adapter,
       tenantId: 'tenant-a',
       clientId: 'client-a',
@@ -558,6 +587,7 @@ describe('applyOIDCIdentityMapping source attributes', () => {
     resolveBinding.mockResolvedValue({ ...binding, edges: [] });
 
     await applyOIDCIdentityMapping({
+      subjectType: 'public',
       adapter,
       tenantId: 'tenant-a',
       clientId: 'client-a',
@@ -566,6 +596,7 @@ describe('applyOIDCIdentityMapping source attributes', () => {
     });
     resolveBinding.mockResolvedValue(null);
     await applyOIDCIdentityMapping({
+      subjectType: 'public',
       adapter,
       tenantId: 'tenant-a',
       clientId: 'client-a',
@@ -578,6 +609,7 @@ describe('applyOIDCIdentityMapping source attributes', () => {
 
   it('never copies a source attribute into the output unless the mapping maps it', async () => {
     const result = await applyOIDCIdentityMapping({
+      subjectType: 'public',
       adapter,
       tenantId: 'tenant-a',
       clientId: 'client-a',
@@ -603,6 +635,7 @@ describe('applyOIDCIdentityMapping source attributes', () => {
 
     await expect(
       deriveOIDCSubject({
+        subjectType: 'public',
         adapter,
         tenantId: 'tenant-a',
         clientId: 'client-a',
@@ -675,6 +708,7 @@ describe('applyOIDCIdentityMapping validation-rule sources', () => {
     }));
 
     await applyOIDCIdentityMapping({
+      subjectType: 'public',
       adapter,
       tenantId: 'tenant-a',
       clientId: 'client-a',
@@ -743,6 +777,7 @@ describe('deriveOIDCSubject', () => {
 
     await expect(
       deriveOIDCSubject({
+        subjectType: 'public',
         adapter,
         tenantId: 'tenant-a',
         clientId: 'client-a',
@@ -767,6 +802,7 @@ describe('deriveOIDCSubject', () => {
       ],
     });
     const issued = await applyOIDCIdentityMapping({
+      subjectType: 'public',
       adapter,
       tenantId: 'tenant-a',
       clientId: 'client-a',
@@ -774,6 +810,7 @@ describe('deriveOIDCSubject', () => {
     });
     await expect(
       deriveOIDCSubject({
+        subjectType: 'public',
         adapter,
         tenantId: 'tenant-a',
         clientId: 'client-a',
@@ -784,8 +821,19 @@ describe('deriveOIDCSubject', () => {
   });
 
   it("maps from the user's claims it is given, as issuance does", async () => {
+    resolveBinding.mockResolvedValue({
+      ...binding,
+      edges: [
+        {
+          id: 'username',
+          sourceRef: { side: 'source', namespace: 'authrim.canonical', path: 'preferred_username' },
+          targetRef: { side: 'destination', namespace: 'oidc.claim', path: 'sub' },
+        },
+      ],
+    });
     executeMapping.mockReturnValue({ status: 'success', values: [] });
     await deriveOIDCSubject({
+      subjectType: 'public',
       adapter,
       tenantId: 'tenant-a',
       clientId: 'client-a',
@@ -802,6 +850,7 @@ describe('deriveOIDCSubject', () => {
     executeMapping.mockReturnValue({ status: 'success', values: [] });
     await expect(
       deriveOIDCSubject({
+        subjectType: 'public',
         adapter,
         tenantId: 'tenant-a',
         clientId: 'client-a',
@@ -812,6 +861,7 @@ describe('deriveOIDCSubject', () => {
     resolveBinding.mockResolvedValue(null);
     await expect(
       deriveOIDCSubject({
+        subjectType: 'public',
         adapter,
         tenantId: 'tenant-a',
         clientId: 'client-a',
@@ -829,6 +879,7 @@ describe('when the identity mapping cannot be resolved', () => {
 
   const apply = (selector?: { fieldMappingSetId: string }) =>
     applyOIDCIdentityMapping({
+      subjectType: 'public',
       adapter,
       tenantId: 'tenant-a',
       clientId: 'client-a',
@@ -858,6 +909,7 @@ describe('when the identity mapping cannot be resolved', () => {
 
     await expect(
       deriveOIDCSubject({
+        subjectType: 'public',
         adapter,
         tenantId: 'tenant-a',
         clientId: 'client-a',

@@ -1,6 +1,6 @@
 {
   "name": "@authrim/ar-auth",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "type": "module",
   "private": true,
   "exports": {
@@ -16,6 +16,8 @@
     "lint": "eslint src --pass-on-unpruned-suppressions",
     "lint:prune-suppressions": "eslint src --prune-suppressions",
     "test": "pnpm exec vitest run",
+    "test:mutation": "mutator",
+    "test:mutation:diff": "mutator --since origin/develop --include-test-changes",
     "test:unit": "pnpm exec vitest run",
     "test:integration": "pnpm exec vitest run --config vitest.integration.config.ts",
     "test:passkey": "pnpm exec vitest run --config vitest.passkey.config.ts",
@@ -26,14 +28,14 @@
     "@authrim/ar-lib-core": "workspace:*",
     "@authrim/ar-lib-plugin": "workspace:*",
     "@simplewebauthn/server": "^14.0.2",
-    "hono": "4.13.2",
+    "hono": "4.13.18",
     "jose": "^6.2.13",
     "resend": "^6.5.2",
     "tslib": "^2.8.1"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20260903.1",
-    "typescript": "^5.9.3",
+    "typescript": "^6.0.3",
     "vitest": "^4.1.12",
     "wrangler": "^4.152.0",
     "yaml": "2.9.1"

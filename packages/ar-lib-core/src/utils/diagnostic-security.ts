@@ -56,6 +56,7 @@ export const SENSITIVE_HEADERS = [
   'set-cookie',
   'x-api-key',
   'x-auth-token',
+  'x-authrim-flow-authorization',
   'proxy-authorization',
   'www-authenticate',
   'authentication',

@@ -11,6 +11,14 @@ import type { CategoryMeta, SettingMeta } from '../../utils/settings-manager';
 export interface LogStorageSettings {
   /** Days log rows stay in D1 before they move to R2; 0 keeps them in D1 */
   'log-storage.d1_retention_days': number;
+  /** Data files of the log archive read at once by the admin log screens (1 reads one at a time) */
+  'log-storage.archive_read_concurrency': number;
+  /** Which engine reads the log archive for the admin log screens */
+  'log-storage.archive_query_engine': string;
+  /** Whether the admin log screens also read the cold archive table (days the cold transfer completed) */
+  'log-storage.archive_cold_read': string;
+  /** Whether the maintenance copies closed days of the hot archive table into the cold one */
+  'log-storage.archive_cold_transfer': string;
 }
 
 export const LOG_STORAGE_SETTINGS_META: Record<keyof LogStorageSettings, SettingMeta> = {
@@ -28,6 +36,52 @@ export const LOG_STORAGE_SETTINGS_META: Record<keyof LogStorageSettings, Setting
     max: 3650,
     integer: true,
   },
+  'log-storage.archive_read_concurrency': {
+    key: 'log-storage.archive_read_concurrency',
+    type: 'number',
+    default: 4,
+    envKey: 'AUTHRIM_LOG_ARCHIVE_READ_CONCURRENCY',
+    label: 'Archive read concurrency',
+    description:
+      'How many data files of the log archive in R2 the admin log screens read at the same time. Higher values answer faster when many files are involved; 1 reads one at a time. The read limits for rows, bytes and time do not change.',
+    visibility: 'admin',
+    min: 1,
+    max: 8,
+    integer: true,
+  },
+  'log-storage.archive_query_engine': {
+    key: 'log-storage.archive_query_engine',
+    type: 'enum',
+    enum: ['current', 'r2_sql'],
+    default: 'current',
+    envKey: 'AUTHRIM_LOG_ARCHIVE_QUERY_ENGINE',
+    label: 'Archive query engine',
+    description:
+      'How the admin log screens read the log archive in R2. Only the remote pipeline mode honours r2_sql; the scheduled mode and local staging always use current. current opens the data files in the Worker. r2_sql asks the R2 SQL service instead: it needs the R2 SQL read token on the deployment, always reads the latest data (a listing is eventually consistent), and has no 128-file limit. Without the token, r2_sql reads fail until the setting is changed back.',
+    visibility: 'admin',
+  },
+  'log-storage.archive_cold_read': {
+    key: 'log-storage.archive_cold_read',
+    type: 'enum',
+    enum: ['off', 'on'],
+    default: 'off',
+    envKey: 'AUTHRIM_LOG_ARCHIVE_COLD_READ',
+    label: 'Read the cold archive',
+    description:
+      'When on, a day the cold transfer has completed is read from the cold archive table instead of the hot one (a day is read from one table only). Both query engines honour it (r2_sql reads the cold bucket through its own R2 SQL client, with LOG_ARCHIVE_COLD_R2_SQL_READ_TOKEN or else the hot bucket token). Leave it off until the cold transfer is on and late-arriving rows are re-copied: a row that reaches the hot table after its day was copied is not shown while this is on.',
+    visibility: 'admin',
+  },
+  'log-storage.archive_cold_transfer': {
+    key: 'log-storage.archive_cold_transfer',
+    type: 'enum',
+    enum: ['off', 'on'],
+    default: 'off',
+    envKey: 'AUTHRIM_LOG_ARCHIVE_COLD_TRANSFER',
+    label: 'Copy closed days to the cold archive',
+    description:
+      'When on, the maintenance copies each closed UTC day of the hot log archive table into the cold archive table, and later copies rows that reach the hot table after their day was copied. It needs the Pipelines mode and a configured cold archive, and the cold archive reclamation (which deletes unreferenced cold files) only runs while it is on. It does not change what the log screens read: that is the setting to read the cold archive.',
+    visibility: 'admin',
+  },
 };
 
 export const LOG_STORAGE_CATEGORY_META: CategoryMeta = {
@@ -39,4 +93,8 @@ export const LOG_STORAGE_CATEGORY_META: CategoryMeta = {
 
 export const LOG_STORAGE_DEFAULTS: LogStorageSettings = {
   'log-storage.d1_retention_days': 0,
+  'log-storage.archive_read_concurrency': 4,
+  'log-storage.archive_query_engine': 'current',
+  'log-storage.archive_cold_read': 'off',
+  'log-storage.archive_cold_transfer': 'off',
 };

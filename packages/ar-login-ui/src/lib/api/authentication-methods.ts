@@ -5,8 +5,8 @@
  * Used to dynamically render authentication options on the login page.
  */
 
-import { buildDiagnosticHeaders } from '$lib/api/client';
-import { authrimFetch } from '$lib/authrim/fetch';
+import { buildDiagnosticHeaders } from '#lib/api/client.js';
+import { authrimFetch } from '#lib/authrim/fetch.js';
 
 // =============================================================================
 // Types
@@ -139,14 +139,51 @@ export interface AuthenticationMethods {
 }
 
 export interface LoginUIConfig {
+	/**
+	 * The tenant's lite Login UI. `unknown`: the server could not read the tenant's lite policy
+	 * (the Login UI answers 503 then). Absent on older servers (read as `off`).
+	 */
+	lite?: { mode: 'off' | 'always' | 'unknown'; logo: string | null };
+	/** `auto` follows the visitor's system setting; `light` and `dark` are the tenant's default. */
 	theme: string;
-	themeTemplate?: 'classic' | 'meridian' | 'split-brand-panel' | 'fullbleed-glass';
+	/** When true the visitor cannot change the colour mode. Absent on older servers. */
+	themeFixed?: boolean;
+	/** @deprecated Derived server-side from `pageTemplate.palette` and `.template`. */
+	themeTemplate?: 'classic' | 'clean' | 'split-brand-panel' | 'fullbleed-glass';
 	branding: {
 		logoUrl: string | null;
 		faviconUrl?: string | null;
 		brandName: string;
+		/** Name shown in the page header; empty when none is set. */
+		headerName?: string;
 	};
 	pageTemplate?: {
+		/** Page structure. Absent on older servers, which send only `layout`. */
+		template?: 'standard' | 'split' | 'minimal';
+		/** Built-in colour and shape set. Absent on older servers. */
+		palette?: 'clean' | 'classic' | 'swiss-grid' | 'glass' | 'clear-glass';
+		formFrame?: 'card' | 'full';
+		/** Hex colour with an optional alpha channel; empty when none is set. */
+		formAreaColor?: string;
+		/** Optional tint over the Split brand area and its image. */
+		brandPanelBackgroundColor?: string;
+		/** Text input background: hex with an optional alpha channel; empty when none is set. */
+		fieldColor?: string;
+		/** Secondary button background: hex with an optional alpha channel; empty when none is set. */
+		secondaryButtonColor?: string;
+		/** Light/dark toggle background; its icon colour is selected automatically. */
+		themeToggleBackgroundColor?: string;
+		/** Language selector background; its text colour is selected automatically. */
+		languageSelectBackgroundColor?: string;
+		linkColor?: string;
+		headerBackgroundColor?: string;
+		headerTextColor?: string;
+		footerBackgroundColor?: string;
+		footerTextColor?: string;
+		/** Dark-mode colours by name (see @authrim/ar-lib-core/utils/login-ui-theme-colors). */
+		darkColors?: Record<string, string>;
+		brandPanelLogoDisplay?: 'inherit' | 'auto' | 'image' | 'text' | 'hidden';
+		/** @deprecated Derived from `template`. */
 		layout: 'centered_card' | 'split_panel' | 'fullbleed_card';
 		fontFamily: 'system' | 'rounded' | 'serif' | 'mono';
 		fontScale: 'compact' | 'comfortable' | 'spacious';
@@ -169,12 +206,23 @@ export interface LoginUIConfig {
 			| 'bottom_left'
 			| 'bottom_center'
 			| 'bottom_right'
+			| 'form_bottom_left'
+			| 'form_bottom_center'
+			| 'form_bottom_right'
+			| 'header_left'
+			| 'header_center'
+			| 'header_right'
+			| 'footer_left'
+			| 'footer_center'
+			| 'footer_right'
 			| 'hidden';
 		themeToggleEnabled?: boolean;
 		languageSelectEnabled?: boolean;
 		languageSwitcherPosition: 'below_card' | 'top_right' | 'hidden';
 		headerStyle?: 'center' | 'bar';
 		footerStyle?: 'simple' | 'bar';
+		headerAlign?: 'left' | 'center' | 'right';
+		footerAlign?: 'left' | 'center' | 'right';
 		splitFrame?: 'full' | 'card';
 		splitPanelSide?: 'left' | 'right';
 		splitPanelWidth?: 'narrow' | 'wide';
@@ -182,6 +230,7 @@ export interface LoginUIConfig {
 		loginPanelBackgroundColor?: string;
 		loginPanelBackgroundGradientColor?: string;
 		loginPanelBackgroundOpacity?: number;
+		loginPanelBackgroundGrayscale?: boolean;
 		brandContentMode?: 'logo_copy' | 'logo' | 'none';
 		brandPosition?: 'top' | 'center' | 'bottom';
 		brandAlign?: 'left' | 'center' | 'right';
@@ -190,7 +239,25 @@ export interface LoginUIConfig {
 	};
 	appearance?: {
 		backgroundImageUrl: string | null;
+		/** The dark-mode logo; null (or a null logo) uses the light logo in dark mode too. */
+		darkImages?: { logoUrl: string | null } | null;
+		/** Percentage, 0-100. */
+		backgroundImageOpacity?: number;
+		/** Percentages, 0-100: how much each picture darkens in dark mode. */
+		backgroundImageDarkDim?: number;
+		loginPanelBackgroundDarkDim?: number;
+		brandPanelImageDarkDim?: number;
+		backgroundImageGrayscale?: boolean;
+		/** Filters on the page picture, in the order they apply (each at most once). */
+		backgroundImageFilters?: { name: string; value: number }[];
+		/** Filters on the form-area and brand panel pictures, in order (older servers send none). */
+		loginPanelBackgroundImageFilters?: { name: string; value: number }[];
+		brandPanelImageFilters?: { name: string; value: number }[];
 		loginPanelBackgroundImageUrl?: string | null;
+		brandPanelImageUrl?: string | null;
+		/** Percentage, 0-100. */
+		brandPanelImageOpacity?: number;
+		brandPanelImageGrayscale?: boolean;
 		thumbnailUrl?: string | null;
 		customCss: string | null;
 		headerText: string | null;
@@ -220,9 +287,21 @@ export interface AuthenticationMethodsMeta {
 	revision: string;
 }
 
+/**
+ * The platform's environment banner (a notice, not a security control). `text` and
+ * `textLocalizations` are there only while it is enabled; `noindex` asks to keep the Login UI out
+ * of search engines. Absent when neither applies.
+ */
+export interface EnvironmentBannerAnswer {
+	text?: string;
+	textLocalizations?: Record<string, string>;
+	noindex: boolean;
+}
+
 export interface AuthenticationMethodsResponse {
 	methods: AuthenticationMethods;
 	ui: LoginUIConfig;
+	environmentBanner?: EnvironmentBannerAnswer;
 	meta: AuthenticationMethodsMeta;
 }
 

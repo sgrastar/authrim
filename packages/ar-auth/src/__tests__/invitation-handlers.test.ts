@@ -20,6 +20,18 @@ const mocks = vi.hoisted(() => ({
   incrementRpc: vi.fn(),
   warn: vi.fn(),
   error: vi.fn(),
+  readLiteMode: vi.fn(),
+  verifyHumanVerification: vi.fn(),
+  tenantFromContext: vi.fn(),
+}));
+
+vi.mock('../lite-mode', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../lite-mode')>()),
+  readLiteMode: mocks.readLiteMode,
+}));
+vi.mock('../human-verification', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../human-verification')>()),
+  verifyHumanVerificationForAction: mocks.verifyHumanVerification,
 }));
 
 vi.mock('@authrim/ar-lib-core', async () => {
@@ -35,6 +47,7 @@ vi.mock('@authrim/ar-lib-core', async () => {
     getLogger: vi.fn(() => ({
       module: () => ({ warn: mocks.warn, error: mocks.error }),
     })),
+    getTenantIdFromContext: mocks.tenantFromContext,
   };
 });
 
@@ -116,6 +129,9 @@ describe('public invitation handlers', () => {
     mocks.store.deleteChallengeRpc.mockResolvedValue(undefined);
     mocks.produceNotificationDelivery.mockResolvedValue({ delivery: 'delivered' });
     mocks.incrementRpc.mockResolvedValue({ allowed: true });
+    mocks.readLiteMode.mockResolvedValue('off');
+    mocks.verifyHumanVerification.mockResolvedValue(null);
+    mocks.tenantFromContext.mockReturnValue('tenant-1');
   });
 
   describe('GET /validate', () => {
@@ -140,7 +156,7 @@ describe('public invitation handlers', () => {
         tenant_id: 'tenant-1',
         tenant_name: 'Tenant One',
         invited_email: 'Invited@Example.com',
-        email_verification_required: false,
+        email_verification_required: true,
         expires_at: 2_000_000_000,
       });
       expect(mocks.findActiveInvitationByToken).toHaveBeenCalledWith(
@@ -152,7 +168,7 @@ describe('public invitation handlers', () => {
 
     it.each([
       ['required', 'Invited@Example.com', true],
-      ['optional', 'Invited@Example.com', false],
+      ['optional', 'Invited@Example.com', true],
       ['required', null, false],
     ])(
       'says whether the invited email must be proved (policy %s, invited email %s)',
@@ -168,13 +184,7 @@ describe('public invitation handlers', () => {
         const response = await createApp().request(`/validate?token=${token}`, undefined, env);
 
         expect(await response.json()).toMatchObject({ email_verification_required: required });
-        if (invitedEmail) {
-          expect(mocks.resolveEffectiveSettings).toHaveBeenCalledWith(
-            env,
-            'authentication-methods',
-            { tenantId: 'tenant-1' }
-          );
-        }
+        expect(mocks.resolveEffectiveSettings).not.toHaveBeenCalled();
       }
     );
 
@@ -265,6 +275,33 @@ describe('public invitation handlers', () => {
       expect(mocks.produceNotificationDelivery).not.toHaveBeenCalled();
     });
 
+    it("sends a lite tenant's code only behind a sign-up's proof of work, for its own tenant", async () => {
+      mocks.readLiteMode.mockResolvedValue('always');
+      mocks.verifyHumanVerification.mockResolvedValue(new Response(null, { status: 403 }));
+      expect((await post('/email-verification/send', { token })).status).toBe(403);
+      expect(mocks.verifyHumanVerification).toHaveBeenCalledWith(
+        expect.anything(),
+        'signup',
+        undefined
+      );
+      mocks.tenantFromContext.mockReturnValue('other-tenant');
+      mocks.verifyHumanVerification.mockResolvedValue(null);
+      expect((await post('/email-verification/send', { token })).status).not.toBe(200);
+      expect(mocks.produceNotificationDelivery).not.toHaveBeenCalled();
+      mocks.tenantFromContext.mockReturnValue('tenant-1');
+      const response = await post('/email-verification/send', {
+        token,
+        human_verification_response: 'proof',
+      });
+      expect(response.status).toBe(200);
+      expect(mocks.verifyHumanVerification).toHaveBeenLastCalledWith(
+        expect.anything(),
+        'signup',
+        'proof'
+      );
+      expect(mocks.produceNotificationDelivery).toHaveBeenCalledTimes(1);
+    });
+
     it('stops sending once the invitation reaches its send limit', async () => {
       mocks.incrementRpc.mockResolvedValue({ allowed: false, retryAfter: 60 });
 
@@ -297,6 +334,22 @@ describe('public invitation handlers', () => {
         ...overrides,
       };
     }
+
+    it("proves a lite tenant's invitation only for a request of its own tenant", async () => {
+      mocks.readLiteMode.mockResolvedValue('always');
+      mocks.store.getChallengeRpc.mockResolvedValue(await storedCode());
+      const body = { token, verification_id: verificationId, code: '123456' };
+      mocks.tenantFromContext.mockReturnValue('other-tenant');
+      const refused = await post('/email-verification/verify', body);
+      expect(refused.status).toBe(403);
+      // Refused before any attempt is counted or the code read.
+      expect(mocks.incrementRpc).not.toHaveBeenCalled();
+      expect(mocks.store.getChallengeRpc).not.toHaveBeenCalled();
+      // The invitation's own tenant: proved.
+      mocks.tenantFromContext.mockReturnValue('tenant-1');
+      const proved = await post('/email-verification/verify', body);
+      expect(proved.status).toBe(200);
+    });
 
     it('exchanges the right code for a proof bound to the invitation and its email', async () => {
       mocks.store.getChallengeRpc.mockResolvedValue(await storedCode());

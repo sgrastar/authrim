@@ -254,7 +254,7 @@ export class BuiltinPolicyInfra implements IPolicyInfra {
     const result: RuleEvaluationResult = {
       matched_rules: [],
       roles_to_assign: [],
-      orgs_to_join: [],
+      groups_to_join: [],
       attributes_to_set: [],
       denied: false,
     };
@@ -277,8 +277,8 @@ export class BuiltinPolicyInfra implements IPolicyInfra {
           result.roles_to_assign.push(...rule.roles_to_assign);
         }
 
-        if (rule.orgs_to_join) {
-          result.orgs_to_join.push(...rule.orgs_to_join);
+        if (rule.groups_to_join) {
+          result.groups_to_join.push(...rule.groups_to_join);
         }
 
         if (rule.attributes_to_set) {
@@ -383,40 +383,26 @@ export class BuiltinPolicyInfra implements IPolicyInfra {
   }
 
   private async checkInheritedRelationship(
-    subjectType: string,
+    _subjectType: string,
     subjectId: string,
     relation: string,
     objectType: string,
     objectId: string
   ): Promise<boolean> {
-    // Use recursive CTE to traverse role hierarchy
+    // Roles do not inherit (no role hierarchy): the subject's direct role assignments only
     const result = await this.getStorage().adapter.queryOne<{ found: number }>(
       `
-      WITH RECURSIVE role_chain AS (
-        -- Base case: direct role assignments
-        SELECT ra.role_id, r.parent_role_id, 1 as depth
-        FROM role_assignments ra
-        JOIN roles r ON ra.role_id = r.id
-        WHERE ra.subject_id = ?
-        AND (ra.expires_at IS NULL OR ra.expires_at > ?)
-
-        UNION ALL
-
-        -- Recursive case: parent roles
-        SELECT r.id, r.parent_role_id, rc.depth + 1
-        FROM roles r
-        JOIN role_chain rc ON r.id = rc.parent_role_id
-        WHERE rc.depth < 10  -- Prevent infinite loops
-      )
-      SELECT 1 as found FROM role_chain rc
+      SELECT 1 as found FROM role_assignments ra
       JOIN relationships rel ON (
-        rel.from_type = 'role' AND rel.from_id = rc.role_id
+        rel.from_type = 'role' AND rel.from_id = ra.role_id
         AND rel.relationship_type = ?
         AND rel.to_type = ? AND rel.to_id = ?
       )
+      WHERE ra.subject_id = ?
+      AND (ra.expires_at IS NULL OR ra.expires_at > ?)
       LIMIT 1
     `,
-      [subjectId, Date.now(), relation, objectType, objectId]
+      [relation, objectType, objectId, subjectId, Date.now()]
     );
 
     return result !== null;
@@ -428,7 +414,10 @@ export class BuiltinPolicyInfra implements IPolicyInfra {
       const cached = await this.cache.get(`rules:${tenantId}`);
       if (cached) {
         try {
-          return JSON.parse(cached) as Rule[];
+          const parsed = JSON.parse(cached) as unknown;
+          if (Array.isArray(parsed) && parsed.every(isCachedRule)) {
+            return parsed;
+          }
         } catch {
           // Ignore parse errors
         }
@@ -445,7 +434,12 @@ export class BuiltinPolicyInfra implements IPolicyInfra {
       [tenantId, Date.now(), Date.now()]
     );
 
-    const parsedRules = rules.map((row) => this.parseRule(row));
+    // An allow rule whose conditions cannot be read is dropped (it must not match everyone); a deny
+    // rule whose conditions cannot be read denies everyone (fail closed), see parseRule.
+    const parsedRules = rules.flatMap((row) => {
+      const rule = this.parseRule(row);
+      return rule ? [rule] : [];
+    });
 
     // Cache rules
     if (this.cache) {
@@ -461,16 +455,34 @@ export class BuiltinPolicyInfra implements IPolicyInfra {
     return parsedRules;
   }
 
-  private parseRule(row: RuleRow): Rule {
+  private parseRule(row: RuleRow): Rule | null {
+    // No conditions at all (null or empty) is a rule that applies to everyone, as designed;
+    // conditions that are there but cannot be read mean the rule's scope is unknown.
+    const conditions = parseJsonArray(row.conditions, isRuleCondition);
+    if (conditions === null) {
+      if (row.action === 'allow') return null;
+      // A deny whose scope is unknown cannot be skipped: it applies to everyone (no conditions).
+      return {
+        id: row.id,
+        tenant_id: row.tenant_id,
+        priority: row.priority,
+        conditions: [],
+        action: 'deny',
+        roles_to_assign: [],
+        groups_to_join: [],
+        attributes_to_set: [],
+        deny_reason: row.deny_reason ?? undefined,
+      };
+    }
     return {
       id: row.id,
       tenant_id: row.tenant_id,
       priority: row.priority,
-      conditions: parseJsonArray(row.conditions, isRuleCondition),
+      conditions,
       action: row.action === 'allow' ? 'allow' : 'deny',
-      roles_to_assign: parseJsonArray(row.roles_to_assign, isString),
-      orgs_to_join: parseJsonArray(row.orgs_to_join, isString),
-      attributes_to_set: parseJsonArray(row.attributes_to_set, isAttributeAssignment),
+      roles_to_assign: parseJsonArray(row.roles_to_assign, isString) ?? [],
+      groups_to_join: parseJsonArray(row.groups_to_join, isString) ?? [],
+      attributes_to_set: parseJsonArray(row.attributes_to_set, isAttributeAssignment) ?? [],
       deny_reason: row.deny_reason ?? undefined,
     };
   }
@@ -611,7 +623,7 @@ interface RuleRow {
   conditions: string | null;
   action: string;
   roles_to_assign: string | null;
-  orgs_to_join: string | null;
+  groups_to_join: string | null;
   attributes_to_set: string | null;
   deny_reason: string | null;
 }
@@ -623,7 +635,7 @@ interface Rule {
   conditions: RuleCondition[];
   action: 'allow' | 'deny';
   roles_to_assign: string[];
-  orgs_to_join: string[];
+  groups_to_join: string[];
   attributes_to_set: Array<{ key: string; value: unknown }>;
   deny_reason?: string;
 }
@@ -634,13 +646,14 @@ interface RuleCondition {
   value: unknown;
 }
 
-function parseJsonArray<T>(value: string | null, isItem: (item: unknown) => item is T): T[] {
+/** The items of a JSON array column: [] when it is empty, null when it cannot be read. */
+function parseJsonArray<T>(value: string | null, isItem: (item: unknown) => item is T): T[] | null {
   if (!value) return [];
   try {
     const parsed = JSON.parse(value) as unknown;
-    return Array.isArray(parsed) && parsed.every(isItem) ? parsed : [];
+    return Array.isArray(parsed) && parsed.every(isItem) ? parsed : null;
   } catch {
-    return [];
+    return null;
   }
 }
 
@@ -656,8 +669,45 @@ function isRuleCondition(value: unknown): value is RuleCondition {
   if (!isRecord(value) || typeof value.field !== 'string' || typeof value.operator !== 'string') {
     return false;
   }
-  return ['eq', 'neq', 'contains', 'starts_with', 'ends_with', 'matches', 'in', 'exists'].includes(
-    value.operator
+  switch (value.operator) {
+    case 'starts_with':
+    case 'ends_with':
+    case 'matches':
+      // Compared to a string only: any other value can never match.
+      return typeof value.value === 'string';
+    case 'in':
+      return Array.isArray(value.value);
+    case 'eq':
+    case 'neq':
+    case 'contains':
+      return 'value' in value;
+    case 'exists':
+      return true;
+    default:
+      return false;
+  }
+}
+
+/**
+ * The cached rules are written by parseRule, so this is the shape it produces. A cache entry that
+ * does not match (written by an older build, or damaged) is ignored and the rules are reloaded.
+ * The cache key itself stays as it is: it is an external contract.
+ */
+function isCachedRule(value: unknown): value is Rule {
+  return (
+    isRecord(value) &&
+    typeof value.id === 'string' &&
+    typeof value.tenant_id === 'string' &&
+    typeof value.priority === 'number' &&
+    (value.action === 'allow' || value.action === 'deny') &&
+    Array.isArray(value.conditions) &&
+    value.conditions.every(isRuleCondition) &&
+    Array.isArray(value.roles_to_assign) &&
+    value.roles_to_assign.every(isString) &&
+    Array.isArray(value.groups_to_join) &&
+    value.groups_to_join.every(isString) &&
+    Array.isArray(value.attributes_to_set) &&
+    value.attributes_to_set.every(isAttributeAssignment)
   );
 }
 

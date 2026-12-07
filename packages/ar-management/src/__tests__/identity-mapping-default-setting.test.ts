@@ -31,6 +31,9 @@ import {
 import { seedDestinationProfile, seedMapping } from './helpers/identity-mapping-seed';
 import { insertTenant, openCoreDatabase } from './helpers/core-database';
 
+// Admin operations are recorded through the forwarding shim (see the helper).
+vi.mock('../admin-operation-audit', () => import('./helpers/legacy-admin-audit-shim'));
+
 /**
  * The default Mapping Set of the platform and of a tenant (`identity_mapping.oidc_default_set_id`),
  * saved through the real Settings API routes on the real Admin schema: what may be named, what is
@@ -141,11 +144,10 @@ function setup(options: { agent?: boolean } = {}) {
   const get = async (cookie: string, url: string) =>
     (await context.call(cookie, 'GET', url)).json as unknown as SettingsGetResult;
   const effective = (tenantId: string) =>
-    resolveEffectiveSettingsWithSources(
-      { SETTINGS: settings.namespace } as never,
-      'identity-mapping',
-      { tenantId, fresh: true }
-    );
+    resolveEffectiveSettingsWithSources({ SETTINGS: settings.namespace }, 'identity-mapping', {
+      tenantId,
+      fresh: true,
+    });
   return { ...context, directory, directoryHooks, settings, admin, version, patch, get, effective };
 }
 

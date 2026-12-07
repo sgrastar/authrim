@@ -1,10 +1,10 @@
 <script module lang="ts">
-	import { defineMeta } from '@storybook/addon-svelte-csf';
+	import { defineMeta } from '@storybook/sveltekit';
 	import { get } from 'svelte/store';
 	import { LL } from '$i18n/i18n-svelte';
 	import { expect, fn, userEvent, within } from 'storybook/test';
-	import AuthPageShell from '$lib/components/AuthPageShell.svelte';
-	import LoginUIFrame from '$lib/storybook/LoginUIFrame.svelte';
+	import AuthPageShell from '#lib/components/AuthPageShell.svelte';
+	import LoginUIFrame from '#lib/storybook/LoginUIFrame.svelte';
 	import DeviceView from './DeviceView.svelte';
 
 	const { Story } = defineMeta({
@@ -26,7 +26,7 @@
 			docs: {
 				description: {
 					component:
-						'Where a person types the code shown on a TV or command line, then approves or denies the device. The route (`src/routes/device`) owns the requests; this view draws the step it is given.'
+						'Where a person types the code shown on a TV or command line, then approves or denies the device. The route (`src/routes/(main)/device`) owns the requests; this view draws the step it is given.'
 				}
 			}
 		}

@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { i18n, t } from '$lib/i18n/i18n.svelte';
+	import { i18n, t } from '#lib/i18n/i18n.svelte.js';
 	import { useBusy } from '../busy/busy';
 	import { formatNumber } from '../format';
 	import { useChangeMark, useInvalidReport } from '../save/save-scope';
@@ -100,6 +100,8 @@
 	function step(event: KeyboardEvent) {
 		if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return;
 		event.preventDefault();
+		// Read only while the form is busy, and when disabled: the keys change nothing either.
+		if (busy() || disabled) return;
 		const by = (event.shiftKey ? 10 : 1) * (event.key === 'ArrowUp' ? 1 : -1);
 		let next = (value ?? min ?? 0) + by;
 		if (min !== undefined) next = Math.max(min, next);
@@ -239,8 +241,7 @@
 		padding-inline: 8px;
 		font-size: var(--fs-label);
 	}
-
-	.is-changed .number__box {
+	:global(:root[data-change-highlight='on']) .is-changed .number__box {
 		border-color: var(--changed-edge);
 		background: linear-gradient(var(--changed-bg), var(--changed-bg)), var(--bg-input);
 	}

@@ -23,6 +23,7 @@ const mocks = vi.hoisted(() => ({
     }),
   }),
   mockGetClientCached: vi.fn(),
+  derivedSubject: { value: undefined as string | undefined },
   mockLoadTenantProfileCached: vi.fn(),
   mockGetProtocolSettingsCached: vi.fn().mockResolvedValue(null),
   mockResolveEffectiveSettings: vi.fn(),
@@ -58,6 +59,11 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
     getLogger: mocks.mockGetLogger,
     createLogger: mocks.mockCreateLogger,
     getClientCached: mocks.mockGetClientCached,
+    // The sub a client would be given, as its mapping derives it (the real derivation unless a test says).
+    deriveIssuedSubject: (...args: Parameters<typeof actual.deriveIssuedSubject>) =>
+      mocks.derivedSubject.value
+        ? Promise.resolve({ ok: true as const, sub: mocks.derivedSubject.value })
+        : actual.deriveIssuedSubject(...args),
     loadTenantProfileCached: mocks.mockLoadTenantProfileCached,
     getProtocolSettingsCached: async (...args: unknown[]) => ({
       fapi: {},
@@ -135,6 +141,7 @@ describe('downstream elevation grant token exchange', () => {
       allows_token_exchange: true,
       max_token_ttl_seconds: 3600,
     });
+    mocks.derivedSubject.value = undefined;
     mocks.mockGetClientCached.mockResolvedValue({
       client_id: 'service-client-1',
       tenant_id: 'tenant-a',
@@ -267,6 +274,114 @@ describe('downstream elevation grant token exchange', () => {
         PUBLIC_JWK_JSON: JSON.stringify(keySet.publicJWK),
       };
     }
+
+    it('refuses an existing first-party subject token after its client is disabled', async () => {
+      const env = await createVerificationEnv();
+      mocks.mockParseToken.mockReturnValue({
+        client_id: 'disabled-app',
+        sub: 'user-1',
+        token_use: 'access',
+        jti: 'subject-jti-1',
+        aud: 'service-client-1',
+        scope: 'openid',
+      });
+      const requester: unknown = await mocks.mockGetClientCached();
+      mocks.mockGetClientCached.mockImplementation(
+        async (_c: unknown, _env: unknown, id: string) =>
+          id === 'disabled-app' ? { client_id: id, enabled: false } : requester
+      );
+      await expectOAuthError(
+        request({}, env),
+        400,
+        'invalid_grant',
+        'Subject token is invalid or revoked'
+      );
+      expect(mocks.mockCreateAccessToken).not.toHaveBeenCalled();
+    });
+
+    it.each([false, true])(
+      'accepts an unregistered JWT bearer issuer as actor=%s',
+      async (actor) => {
+        const env = await createVerificationEnv();
+        const issuer = 'https://trusted.example';
+        const requester: unknown = await mocks.mockGetClientCached();
+        mocks.mockGetClientCached.mockImplementation(
+          async (_c: unknown, _env: unknown, id: string) => (id === issuer ? null : requester)
+        );
+        const subject = {
+          iss: 'https://auth.example.com',
+          sub: 'external-subject',
+          client_id: actor ? 'service-client-1' : issuer,
+          authrim_subject_issuer: issuer,
+          aud: ['service-client-1'],
+          token_use: 'access',
+          scope: 'openid',
+          jti: 'subject-jti-1',
+        };
+        mocks.mockParseToken.mockReturnValueOnce(subject);
+        if (actor)
+          mocks.mockParseToken.mockReturnValueOnce({
+            ...subject,
+            sub: 'external-actor',
+            client_id: issuer,
+            jti: 'actor-jti',
+          });
+        const response = await request(
+          actor
+            ? {
+                actor_token: 'actor-token',
+                actor_token_type: 'urn:ietf:params:oauth:token-type:access_token',
+              }
+            : {},
+          env
+        );
+        expect(response.status).toBe(200);
+        expect(mocks.mockCreateAccessToken).toHaveBeenCalled();
+        expect(mocks.mockGetClientCached).toHaveBeenCalledWith(
+          expect.anything(),
+          expect.anything(),
+          issuer,
+          { includeDisabled: true }
+        );
+      }
+    );
+
+    it('refuses an actor token from an explicitly disabled client', async () => {
+      const env = await createVerificationEnv();
+      const requester: unknown = await mocks.mockGetClientCached();
+      mocks.mockGetClientCached.mockImplementation(
+        async (_c: unknown, _env: unknown, id: string) =>
+          id === 'disabled-app' ? { client_id: id, enabled: false } : requester
+      );
+      const subject = {
+        iss: 'https://auth.example.com',
+        client_id: 'service-client-1',
+        sub: 'user-1',
+        aud: ['service-client-1'],
+        token_use: 'access',
+        scope: 'openid',
+        jti: 'subject-jti-1',
+      };
+      mocks.mockParseToken.mockReturnValueOnce(subject).mockReturnValueOnce({
+        ...subject,
+        client_id: 'disabled-app',
+        sub: 'actor-1',
+        jti: 'actor-jti',
+      });
+      await expectOAuthError(
+        request(
+          {
+            actor_token: 'actor-token',
+            actor_token_type: 'urn:ietf:params:oauth:token-type:access_token',
+          },
+          env
+        ),
+        400,
+        'invalid_grant',
+        'Actor token is invalid or revoked'
+      );
+      expect(mocks.mockCreateAccessToken).not.toHaveBeenCalled();
+    });
 
     it('rejects token exchange when both environment and settings disable it', async () => {
       await expectOAuthError(
@@ -516,6 +631,7 @@ describe('downstream elevation grant token exchange', () => {
         const env = await createVerificationEnv();
         mocks.mockGetClientCached.mockResolvedValue(clientWithMode(mode));
         mocks.mockParseToken.mockReturnValue({
+          client_id: 'service-client-1',
           sub: 'user-1',
           token_use: 'access',
           jti: 'subject-jti-1',
@@ -622,6 +738,7 @@ describe('downstream elevation grant token exchange', () => {
       await expectOAuthError(request(), 400, 'invalid_request', 'Invalid subject_token format');
 
       mocks.mockParseToken.mockReturnValueOnce({
+        client_id: 'service-client-1',
         sub: 'user-1',
         aud: 'service-client-1',
         token_use: 'access',
@@ -639,6 +756,7 @@ describe('downstream elevation grant token exchange', () => {
     it('rejects expired, revoked, and cross-audience subject tokens', async () => {
       const env = await createVerificationEnv();
       mocks.mockParseToken.mockReturnValueOnce({
+        client_id: 'service-client-1',
         sub: 'user-1',
         token_use: 'access',
         jti: 'subject-jti-1',
@@ -688,6 +806,7 @@ describe('downstream elevation grant token exchange', () => {
     ])('rejects invalid resource parameter %s', async (resource, description) => {
       const env = await createVerificationEnv();
       mocks.mockParseToken.mockReturnValue({
+        client_id: 'service-client-1',
         sub: 'user-1',
         aud: 'service-client-1',
         token_use: 'access',
@@ -704,6 +823,7 @@ describe('downstream elevation grant token exchange', () => {
     it('rejects allowed-resource violations after subject authorization', async () => {
       const env = await createVerificationEnv();
       mocks.mockParseToken.mockReturnValue({
+        client_id: 'service-client-1',
         sub: 'user-1',
         aud: 'service-client-1',
         token_use: 'access',
@@ -720,6 +840,7 @@ describe('downstream elevation grant token exchange', () => {
     it('requires actor_token_type and supports only access tokens as actors', async () => {
       const env = await createVerificationEnv();
       mocks.mockParseToken.mockReturnValue({
+        client_id: 'service-client-1',
         sub: 'user-1',
         aud: 'service-client-1',
         token_use: 'access',
@@ -748,6 +869,7 @@ describe('downstream elevation grant token exchange', () => {
     it('rejects malformed actors and actors without kid or audience', async () => {
       const env = await createVerificationEnv();
       const subject = {
+        client_id: 'service-client-1',
         sub: 'user-1',
         aud: 'service-client-1',
         token_use: 'access',
@@ -818,6 +940,7 @@ describe('downstream elevation grant token exchange', () => {
       });
       mocks.mockParseToken
         .mockReturnValueOnce({
+          client_id: 'service-client-1',
           sub: 'user-1',
           token_use: 'access',
           jti: 'subject-jti-1',
@@ -864,6 +987,214 @@ describe('downstream elevation grant token exchange', () => {
         expect.any(Number),
         'region-jti-1'
       );
+    });
+
+    describe('user tokens and actors across apps (the sub an app is given is its own)', () => {
+      const requesterClient = (overrides: Record<string, unknown> = {}) => ({
+        client_id: 'service-client-1',
+        tenant_id: 'tenant-a',
+        client_secret_hash: 'hashed-secret',
+        token_exchange_allowed: true,
+        delegation_mode: 'delegation',
+        allowed_scopes: ['openid', 'profile_export'],
+        allowed_token_exchange_resources: ['https://service.example.com'],
+        ...overrides,
+      });
+      const userToken = (overrides: Record<string, unknown> = {}) => ({
+        sub: 'user-1',
+        token_use: 'access',
+        jti: 'subject-jti-1',
+        aud: ['service-client-1'],
+        client_id: 'service-client-1',
+        scope: 'openid',
+        iat: Math.floor(Date.now() / 1000) - 10,
+        authrim_consent_generation: 0,
+        ...overrides,
+      });
+
+      it('refuses a public app’s user token for a pairwise requester (the user’s id would be its sub)', async () => {
+        const env = await createVerificationEnv();
+        mocks.mockGetClientCached.mockResolvedValue(requesterClient({ subject_type: 'pairwise' }));
+        mocks.mockParseToken.mockReturnValue(userToken({ client_id: 'public-app' }));
+
+        await expectOAuthError(
+          request({}, env),
+          400,
+          'invalid_grant',
+          'Subject token is invalid or revoked'
+        );
+        expect(mocks.mockCreateAccessToken).not.toHaveBeenCalled();
+      });
+
+      it('refuses a ref-less user token issued to a pairwise app when a public requester presents it', async () => {
+        const env = await createVerificationEnv();
+        mocks.mockGetClientCached.mockImplementation(
+          async (_c: unknown, _e: unknown, id: string) =>
+            id === 'old-pairwise-app'
+              ? { client_id: id, subject_type: 'pairwise' }
+              : requesterClient()
+        );
+        mocks.mockParseToken.mockReturnValue(userToken({ client_id: 'old-pairwise-app' }));
+
+        await expectOAuthError(
+          request({}, env),
+          400,
+          'invalid_grant',
+          'Subject token is invalid or revoked'
+        );
+        expect(mocks.mockCreateAccessToken).not.toHaveBeenCalled();
+      });
+
+      it('refuses a user token issued to an app that no longer exists', async () => {
+        const env = await createVerificationEnv();
+        mocks.mockGetClientCached.mockImplementation(
+          async (_c: unknown, _e: unknown, id: string) =>
+            id === 'deleted-app' ? null : requesterClient()
+        );
+        mocks.mockParseToken.mockReturnValue(userToken({ client_id: 'deleted-app' }));
+
+        await expectOAuthError(
+          request({}, env),
+          400,
+          'invalid_grant',
+          'Subject token is invalid or revoked'
+        );
+        expect(mocks.mockCreateAccessToken).not.toHaveBeenCalled();
+      });
+
+      it('refuses an actor token issued to an app that no longer exists', async () => {
+        const env = await createVerificationEnv();
+        mocks.mockGetClientCached.mockImplementation(
+          async (_c: unknown, _e: unknown, id: string) =>
+            id === 'deleted-app' ? null : requesterClient()
+        );
+        mocks.mockParseToken.mockReturnValueOnce(userToken()).mockReturnValueOnce({
+          sub: 'user-1',
+          token_use: 'access',
+          jti: 'actor-jti-1',
+          client_id: 'deleted-app',
+          aud: ['service-client-1'],
+          authrim_consent_generation: 0,
+        });
+        mocks.mockParseTokenHeader.mockReturnValue({ kid: 'subject-kid-matrix' });
+
+        await expectOAuthError(
+          request(
+            {
+              actor_token: 'actor-token',
+              actor_token_type: 'urn:ietf:params:oauth:token-type:access_token',
+            },
+            env
+          ),
+          400,
+          'invalid_grant',
+          'Actor token is invalid or revoked'
+        );
+        expect(mocks.mockCreateAccessToken).not.toHaveBeenCalled();
+      });
+
+      it('refuses an actor token another app was given when the requester’s own sub (its mapping) differs from the user’s id', async () => {
+        const env = await createVerificationEnv();
+        mocks.derivedSubject.value = 'sub-the-requester-would-be-given';
+        mocks.mockGetClientCached.mockResolvedValue(requesterClient());
+        mocks.mockParseToken.mockReturnValueOnce(userToken()).mockReturnValueOnce({
+          sub: 'user-1',
+          token_use: 'access',
+          jti: 'actor-jti-1',
+          client_id: 'other-public-app',
+          aud: ['service-client-1'],
+          authrim_consent_generation: 0,
+        });
+        mocks.mockParseTokenHeader.mockReturnValue({ kid: 'subject-kid-matrix' });
+
+        await expectOAuthError(
+          request(
+            {
+              actor_token: 'actor-token',
+              actor_token_type: 'urn:ietf:params:oauth:token-type:access_token',
+            },
+            env
+          ),
+          400,
+          'invalid_grant',
+          'Actor token is invalid or revoked'
+        );
+        expect(mocks.mockCreateAccessToken).not.toHaveBeenCalled();
+      });
+
+      it('refuses a pairwise requester’s own user token that carries no account reference', async () => {
+        const env = await createVerificationEnv();
+        mocks.mockGetClientCached.mockResolvedValue(requesterClient({ subject_type: 'pairwise' }));
+        mocks.mockParseToken.mockReturnValue(userToken());
+
+        await expectOAuthError(
+          request({}, env),
+          400,
+          'invalid_grant',
+          'Subject token is invalid or revoked'
+        );
+        expect(mocks.mockCreateAccessToken).not.toHaveBeenCalled();
+      });
+
+      it('refuses an actor token that is another app’s user token carrying a reference', async () => {
+        const actorExtra = { authrim_subject_ref: 'sr1.x.y' };
+        const clientExtra = {};
+        const env = await createVerificationEnv();
+        mocks.mockGetClientCached.mockResolvedValueOnce(requesterClient(clientExtra));
+        mocks.mockParseToken
+          .mockReturnValueOnce(
+            userToken({ client_id: 'service-client-1', authrim_subject_ref: undefined })
+          )
+          .mockReturnValueOnce({
+            sub: 'actor-sub-of-another-app',
+            token_use: 'access',
+            jti: 'actor-jti-1',
+            client_id: 'actor-client',
+            aud: ['service-client-1'],
+            authrim_consent_generation: 0,
+            ...actorExtra,
+          });
+        mocks.mockParseTokenHeader.mockReturnValue({ kid: 'subject-kid-matrix' });
+
+        await expectOAuthError(
+          request(
+            {
+              actor_token: 'actor-token',
+              actor_token_type: 'urn:ietf:params:oauth:token-type:access_token',
+            },
+            env
+          ),
+          400,
+          'invalid_grant',
+          'Actor token is invalid or revoked'
+        );
+        expect(mocks.mockCreateAccessToken).not.toHaveBeenCalled();
+      });
+    });
+
+    it('refuses ID-JAG for a client that is given pairwise subjects', async () => {
+      setSystemSettings({
+        oidc: {
+          tokenExchange: {
+            enabled: true,
+            allowedSubjectTokenTypes: ['id_token'],
+            idJag: { enabled: true, allowedIssuers: ['https://idp.example.com'] },
+          },
+        },
+      });
+      mocks.mockGetClientCached.mockResolvedValue({
+        client_id: 'service-client-1',
+        tenant_id: 'tenant-a',
+        client_secret_hash: 'hashed-secret',
+        token_exchange_allowed: true,
+        subject_type: 'pairwise',
+      });
+      const response = await request({
+        requested_token_type: 'urn:ietf:params:oauth:token-type:id-jag',
+        subject_token_type: 'urn:ietf:params:oauth:token-type:id_token',
+      });
+      expect(response.status).toBe(400);
+      expect(mocks.mockCreateAccessToken).not.toHaveBeenCalled();
     });
 
     it('requires ID-JAG to be enabled before accepting its requested token type', async () => {
@@ -1052,6 +1383,7 @@ describe('downstream elevation grant token exchange', () => {
         actor_token_type: 'urn:ietf:params:oauth:token-type:access_token',
       };
       const subject = {
+        client_id: 'service-client-1',
         sub: 'user-1',
         aud: 'service-client-1',
         token_use: 'access',
@@ -1112,6 +1444,7 @@ describe('downstream elevation grant token exchange', () => {
     it('fails closed when exchanged access token creation fails', async () => {
       const env = await createVerificationEnv();
       mocks.mockParseToken.mockReturnValue({
+        client_id: 'service-client-1',
         sub: 'user-1',
         aud: 'service-client-1',
         token_use: 'access',
@@ -1129,6 +1462,7 @@ describe('downstream elevation grant token exchange', () => {
     it('rejects invalid DPoP and binds valid DPoP to the exchanged token', async () => {
       const env = await createVerificationEnv();
       mocks.mockParseToken.mockReturnValue({
+        client_id: 'service-client-1',
         sub: 'user-1',
         aud: 'service-client-1',
         token_use: 'access',
@@ -1155,6 +1489,29 @@ describe('downstream elevation grant token exchange', () => {
         expect.any(Number),
         'region-jti-1'
       );
+    });
+
+    it('requires the subject token DPoP key during exchange', async () => {
+      const env = await createVerificationEnv();
+      mocks.mockParseToken.mockReturnValue({
+        client_id: 'service-client-1',
+        sub: 'user-1',
+        token_use: 'access',
+        jti: 'subject-jti-1',
+        aud: 'service-client-1',
+        scope: 'openid',
+        cnf: { jkt: 'subject-key' },
+      });
+      mocks.mockExtractDPoPProof.mockReturnValue('dpop-proof');
+      mocks.mockValidateDPoPProof.mockResolvedValue({ valid: true, jkt: 'different-key' });
+
+      await expectOAuthError(
+        request({}, env),
+        400,
+        'invalid_grant',
+        'Subject token sender binding does not match'
+      );
+      expect(mocks.mockCreateAccessToken).not.toHaveBeenCalled();
     });
 
     it.each([
@@ -1186,6 +1543,7 @@ describe('downstream elevation grant token exchange', () => {
           allowed_subject_token_clients: [],
         });
         mocks.mockParseToken.mockReturnValue({
+          client_id: 'service-client-1',
           sub: 'user-1',
           token_use: 'access',
           jti: 'subject-jti-1',
@@ -1203,6 +1561,55 @@ describe('downstream elevation grant token exchange', () => {
       }
     );
 
+    it('rejects a refresh token declared as an access token', async () => {
+      const env = await createVerificationEnv();
+      mocks.mockParseToken.mockReturnValue({
+        sub: 'user-1',
+        aud: 'service-client-1',
+        client_id: 'service-client-1',
+        scope: 'openid',
+        token_use: 'refresh',
+        rtv: 2,
+        jti: 'rt_family-1',
+      });
+
+      await expectOAuthError(
+        request({}, env),
+        400,
+        'invalid_grant',
+        'Subject token type does not match token purpose'
+      );
+      expect(mocks.mockCreateAccessToken).not.toHaveBeenCalled();
+    });
+
+    it('does not create access scopes from a scopeless ID token', async () => {
+      const env = await createVerificationEnv();
+      setSystemSettings({
+        oidc: { tokenExchange: { enabled: true, allowedSubjectTokenTypes: ['id_token'] } },
+      });
+      mocks.mockParseToken.mockReturnValue({
+        sub: 'user-1',
+        aud: 'service-client-1',
+        client_id: 'service-client-1',
+        token_use: 'id',
+        jti: 'id-1',
+      });
+
+      await expectOAuthError(
+        request(
+          {
+            subject_token_type: 'urn:ietf:params:oauth:token-type:id_token',
+            scope: 'openid profile_export',
+          },
+          env
+        ),
+        400,
+        'invalid_scope',
+        'Requested scope is not permitted for this token exchange'
+      );
+      expect(mocks.mockCreateAccessToken).not.toHaveBeenCalled();
+    });
+
     it('uses the subject scope as the ceiling when the client has no scope policy', async () => {
       const env = await createVerificationEnv();
       mocks.mockGetClientCached.mockResolvedValue({
@@ -1217,6 +1624,7 @@ describe('downstream elevation grant token exchange', () => {
         allowed_subject_token_clients: [],
       });
       mocks.mockParseToken.mockReturnValue({
+        client_id: 'service-client-1',
         sub: 'user-1',
         token_use: 'access',
         jti: 'subject-jti-1',
@@ -1253,6 +1661,7 @@ describe('downstream elevation grant token exchange', () => {
         ],
       });
       mocks.mockParseToken.mockReturnValue({
+        client_id: 'service-client-1',
         sub: 'user-1',
         token_use: 'access',
         jti: 'subject-jti-1',
@@ -1764,13 +2173,13 @@ describe('downstream elevation grant token exchange', () => {
         expect(mocks.mockCreateAccessToken).not.toHaveBeenCalled();
       });
 
-      it('finds the account of a pairwise ID token through its sealed subject reference', async () => {
+      it('finds the account of a pairwise ID token through its sealed subject reference, for the app it was issued to', async () => {
         const actual =
           await vi.importActual<typeof import('@authrim/ar-lib-core')>('@authrim/ar-lib-core');
         const rootKey = 'ab'.repeat(32);
         const reference = await actual.sealSubjectReference(
           { OBJECT_ENCRYPTION_ROOT_KEY: rootKey },
-          { tenantId: 'tenant-a', clientId: 'app-client' },
+          { tenantId: 'tenant-a', clientId: 'service-client-1' },
           'user-1'
         );
         const env = { ...(await createVerificationEnv()), OBJECT_ENCRYPTION_ROOT_KEY: rootKey };
@@ -1785,7 +2194,7 @@ describe('downstream elevation grant token exchange', () => {
         mocks.mockParseToken.mockReturnValue({
           sub: 'pairwise-subject-abc',
           aud: 'service-client-1',
-          azp: 'app-client',
+          azp: 'service-client-1',
           scope: 'openid',
           iat: Math.floor(Date.now() / 1000) - 10,
           authrim_consent_generation: 2,
@@ -1797,13 +2206,12 @@ describe('downstream elevation grant token exchange', () => {
         expect(mocks.mockFindOAuthClientConsentRevocation).toHaveBeenCalledWith(expect.anything(), {
           tenantId: 'tenant-a',
           userId: 'user-1',
-          clientId: 'app-client',
+          clientId: 'service-client-1',
         });
         expect(mocks.mockCreateAccessToken).toHaveBeenCalledWith(
           expect.objectContaining({
             sub: 'pairwise-subject-abc',
             authrim_consent_generation: 2,
-            authrim_consent_client_id: 'app-client',
             authrim_subject_ref: reference,
           }),
           expect.anything(),
@@ -1811,6 +2219,37 @@ describe('downstream elevation grant token exchange', () => {
           expect.any(Number),
           'region-jti-1'
         );
+      });
+
+      it('refuses a pairwise ID token issued to another app: its sub is that app’s identifier for the user', async () => {
+        const actual =
+          await vi.importActual<typeof import('@authrim/ar-lib-core')>('@authrim/ar-lib-core');
+        const rootKey = 'ab'.repeat(32);
+        const reference = await actual.sealSubjectReference(
+          { OBJECT_ENCRYPTION_ROOT_KEY: rootKey },
+          { tenantId: 'tenant-a', clientId: 'app-client' },
+          'user-1'
+        );
+        const env = { ...(await createVerificationEnv()), OBJECT_ENCRYPTION_ROOT_KEY: rootKey };
+        mocks.mockResolveAccountDataContextFromHono.mockResolvedValue({});
+        mocks.mockFindOAuthClientConsentRevocation.mockResolvedValue({ generation: 2, revokedAt });
+        mocks.mockParseToken.mockReturnValue({
+          sub: 'pairwise-subject-abc',
+          aud: 'service-client-1',
+          azp: 'app-client',
+          scope: 'openid',
+          iat: Math.floor(Date.now() / 1000) - 10,
+          authrim_consent_generation: 2,
+          authrim_subject_ref: reference,
+        });
+
+        await expectOAuthError(
+          request({}, env),
+          400,
+          'invalid_grant',
+          'Subject token is invalid or revoked'
+        );
+        expect(mocks.mockCreateAccessToken).not.toHaveBeenCalled();
       });
 
       describe.each(['delegation', 'impersonation'])(
@@ -1862,8 +2301,11 @@ describe('downstream elevation grant token exchange', () => {
           });
 
           securityRegressionIt(
-            'is exchanged for the user its sealed reference names, keeping the reference',
+            'is refused across apps even with its sealed reference, and never taken for that user',
             async () => {
+              // The reference names user-1, but the token is app-client's: exchanging it for
+              // service-client-1 would hand that app's identifier for the user to another app,
+              // so a user token carrying a reference is exchanged only by the app it was issued to.
               const actual =
                 await vi.importActual<typeof import('@authrim/ar-lib-core')>(
                   '@authrim/ar-lib-core'
@@ -1884,30 +2326,17 @@ describe('downstream elevation grant token exchange', () => {
                 authrim_subject_ref: reference,
               });
 
-              const response = await request({}, env);
-
-              expect(response.status).toBe(200);
-              expect(mocks.mockResolveAccountDataContextFromHono).toHaveBeenCalledWith(
-                expect.anything(),
-                'user-1'
+              await expectOAuthError(
+                request({}, env),
+                400,
+                'invalid_grant',
+                'Subject token is invalid or revoked'
               );
               expect(mocks.mockResolveAccountDataContextFromHono).not.toHaveBeenCalledWith(
                 expect.anything(),
                 'user-2'
               );
-              expect(mocks.mockFindOAuthClientConsentRevocation).toHaveBeenCalledWith(
-                expect.anything(),
-                { tenantId: 'tenant-a', userId: 'user-1', clientId: 'app-client' }
-              );
-              // The exchanged token keeps the public sub and the reference, so a resource that
-              // keys on sub cannot take it for user-2.
-              expect(mocks.mockCreateAccessToken).toHaveBeenCalledWith(
-                expect.objectContaining({ sub: 'user-2', authrim_subject_ref: reference }),
-                expect.anything(),
-                expect.any(String),
-                expect.any(Number),
-                'region-jti-1'
-              );
+              expect(mocks.mockCreateAccessToken).not.toHaveBeenCalled();
             }
           );
 
@@ -1958,7 +2387,7 @@ describe('downstream elevation grant token exchange', () => {
                 request({}, { ...env, ...modeEnv }),
                 400,
                 'invalid_grant',
-                'Subject token is invalid or revoked'
+                'Subject token type does not match token purpose'
               );
               expect(mocks.mockResolveAccountDataContextFromHono).not.toHaveBeenCalled();
               expect(mocks.mockCreateAccessToken).not.toHaveBeenCalled();
@@ -2018,6 +2447,50 @@ describe('downstream elevation grant token exchange', () => {
         );
       });
     });
+  });
+
+  it('refuses an elevation grant subject token declared as an access token', async () => {
+    // Exchanged as an access token it would skip the grant checks and stand for the target user.
+    const actual =
+      await vi.importActual<typeof import('@authrim/ar-lib-core')>('@authrim/ar-lib-core');
+    const keySet = await actual.generateKeySet('subject-kid-1');
+    mocks.mockParseTokenHeader.mockReturnValue({ alg: 'RS256', kid: 'subject-kid-1' });
+
+    const ctx = createMockContext({
+      method: 'POST',
+      body: {
+        grant_type: 'urn:ietf:params:oauth:grant-type:token-exchange',
+        subject_token: 'subject-token',
+        subject_token_type: 'urn:ietf:params:oauth:token-type:access_token',
+        client_id: 'service-client-1',
+        client_secret: 'top-secret',
+        audience: 'https://service.example.com',
+      },
+      env: {
+        KEY_MANAGER: createMockDurableObjectNamespace({
+          rpcMethods: {
+            getActiveKeyWithPrivateRpc: vi.fn().mockResolvedValue({
+              kid: 'subject-kid-1',
+              privatePEM: keySet.privatePEM,
+            }),
+            getAllPublicKeysRpc: vi.fn().mockResolvedValue([keySet.publicJWK]),
+          },
+        }),
+        ENABLE_TOKEN_EXCHANGE: 'true',
+        ENABLE_TOKEN_EXCHANGE_DELEGATION: 'true',
+        ENABLE_TOKEN_EXCHANGE_IMPERSONATION: 'true',
+        PUBLIC_JWK_JSON: JSON.stringify(keySet.publicJWK),
+      },
+    });
+
+    const response = await tokenHandler(ctx);
+    const body = await parseJsonResponse<{ error: string; error_description: string }>(response);
+
+    expect(response.status).toBe(400);
+    expect(body.error).toBe('invalid_grant');
+    expect(body.error_description).toMatch(/exchanged as elevation grant tokens/);
+    expect(mocks.mockResolveElevationGrantSubjectToken).not.toHaveBeenCalled();
+    expect(mocks.mockCreateAccessToken).not.toHaveBeenCalled();
   });
 
   it('mints downstream access tokens with approval authorization details', async () => {

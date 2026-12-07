@@ -3,15 +3,15 @@
  * Handles communication with the backend API
  */
 
-import { browser } from '$app/environment';
-import { getAuthConfig } from '$lib/auth';
-import { getDiagnosticSessionId as getLoggerSessionId } from '$lib/stores/diagnostic';
-import { authrimFetch } from '$lib/authrim/fetch';
+import { browser } from '$app/env';
+import { getAuthConfig } from '#lib/auth.js';
+import { getDiagnosticSessionId as getLoggerSessionId } from '#lib/stores/diagnostic.js';
+import { authrimFetch } from '#lib/authrim/fetch.js';
 import { APPROVAL_ENDPOINTS, approvalEndpointPath } from './approval-endpoints';
 import {
 	LOGIN_UI_LEGACY_SESSION_STORAGE_KEYS,
 	LOGIN_UI_SESSION_STORAGE_KEYS
-} from '$lib/authrim/storage-keys';
+} from '#lib/authrim/storage-keys.js';
 import {
 	AuthrimError,
 	base64urlEncode,
@@ -231,6 +231,7 @@ const DEFAULT_API_TIMEOUT = 30000; // 30 seconds
 function isTenantPlacementWriteFenceResponse(value: unknown): value is APIError {
 	if (!value || typeof value !== 'object') return false;
 	const error = value as APIError;
+
 	return (
 		error.error === 'temporarily_unavailable' &&
 		error.extensions?.reason === 'tenant_placement_write_fence' &&
@@ -434,6 +435,7 @@ interface AccountProvisioningAccepted {
 function isAccountProvisioningAccepted(value: unknown): value is AccountProvisioningAccepted {
 	if (!value || typeof value !== 'object') return false;
 	const candidate = value as Record<string, unknown>;
+
 	return (
 		candidate.status === 'provisioning' &&
 		typeof candidate.provisioning_token === 'string' &&
@@ -491,7 +493,7 @@ async function provisioningDelay(milliseconds: number, signal: AbortSignal): Pro
 }
 
 const loginUiDirectAuthHttp: HttpClient = {
-	async fetch<T = unknown>(url: string, options: HttpOptions = {}): Promise<HttpResponse<T>> {
+	async fetch<T>(url: string, options: HttpOptions = {}): Promise<HttpResponse<T>> {
 		const controller = new AbortController();
 		let timeoutId =
 			options.timeout && options.timeout > 0
@@ -531,10 +533,12 @@ const loginUiDirectAuthHttp: HttpClient = {
 							body: JSON.stringify({ provisioning_token: accepted.provisioning_token }),
 							signal: controller.signal
 						});
+
 						const statusPayload = (await statusResponse.json().catch(() => ({}))) as Record<
 							string,
 							unknown
 						>;
+
 						if (!statusResponse.ok) {
 							response = statusResponse;
 							payload = statusPayload as T;
@@ -569,7 +573,7 @@ const loginUiDirectAuthHttp: HttpClient = {
 				status: response.status,
 				statusText: response.statusText,
 				headers: Object.fromEntries(response.headers.entries()),
-				data: payload,
+				data: response.ok ? payload : keepSignUpAvailable(payload),
 				ok: response.ok
 			};
 		} finally {
@@ -602,7 +606,7 @@ function withSignupInvitation(invitation: {
 		fields.invitation_email_proof = invitation.invitationEmailProof;
 	}
 	return {
-		async fetch<T = unknown>(url: string, options: HttpOptions = {}): Promise<HttpResponse<T>> {
+		async fetch<T>(url: string, options: HttpOptions = {}): Promise<HttpResponse<T>> {
 			if (!INVITATION_SIGNUP_START_PATHS.some((path) => url.includes(path))) {
 				return loginUiDirectAuthHttp.fetch<T>(url, options);
 			}
@@ -650,7 +654,8 @@ function createDirectAuthClient(
 
 /**
  * Names the Flow interaction a sign-in attempt belongs to, at its start step, so the server can
- * record the attempt's failures with it (it checks the interaction before keeping it).
+ * record the attempt's failures with it (it checks the interaction before keeping it), and the one
+ * a sign-up belongs to, so the server checks its attributes against the screen of that step.
  */
 function signInAttemptInteractionHeaders(
 	interactionId: string | undefined
@@ -682,6 +687,21 @@ async function withDirectAuthResult<T>(
 	}
 }
 
+/**
+ * `sign_up_available` on an `account_not_found` answer (a sign-in Flow that guides an address with
+ * no account): the SDK keeps only an error's `error_details`, so the flag is copied there.
+ */
+function keepSignUpAvailable<T>(payload: T): T {
+	if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return payload;
+	const body = payload as Record<string, unknown>;
+	if (typeof body.sign_up_available !== 'boolean') return payload;
+	const details =
+		typeof body.error_details === 'object' && body.error_details !== null
+			? (body.error_details as Record<string, unknown>)
+			: {};
+	return { ...body, error_details: { ...details, sign_up_available: body.sign_up_available } } as T;
+}
+
 function apiErrorFromDirectAuthError(error: unknown): APIError {
 	if (error instanceof AuthrimError) {
 		const originalError =
@@ -690,16 +710,24 @@ function apiErrorFromDirectAuthError(error: unknown): APIError {
 			error.code === 'invalid_state' && /state is missing or expired/i.test(error.message)
 				? 'missing_pkce_state'
 				: (originalError ?? error.code);
+
 		// The seconds until another attempt, which rate-limit errors carry in error_details.
 		const errorDetails = error.details?.errorDetails;
 		const retryAfter =
 			errorDetails && typeof errorDetails === 'object'
 				? (errorDetails as { retry_after?: unknown }).retry_after
 				: undefined;
+		const signUpAvailable =
+			errorDetails && typeof errorDetails === 'object'
+				? (errorDetails as { sign_up_available?: unknown }).sign_up_available
+				: undefined;
 		return {
 			error: code,
 			error_description: error.message,
-			...(typeof retryAfter === 'number' ? { retry_after: retryAfter } : {})
+			...(typeof retryAfter === 'number' ? { retry_after: retryAfter } : {}),
+			...(typeof signUpAvailable === 'boolean'
+				? { error_details: { sign_up_available: signUpAvailable } }
+				: {})
 		};
 	}
 	return {
@@ -718,6 +746,7 @@ function requireBrowserCrypto(): Crypto {
 function readLegacyDirectEmailCodeState(coreKey: string): string | null {
 	const email = parseCoreDirectEmailCodeKey(coreKey);
 	if (!email) return null;
+
 	return (
 		sessionStorage.getItem(`${LOGIN_UI_SESSION_STORAGE_KEYS.directEmailCodeStatePrefix}${email}`) ??
 		sessionStorage.getItem(
@@ -1119,6 +1148,8 @@ export const passkeyAPI = {
 		inviteToken?: string;
 		/** Proof of the invited email, when the tenant requires one. */
 		invitationEmailProof?: string;
+		/** The Flow interaction this sign-up belongs to (the server checks it against its screen). */
+		runtimeInteractionId?: string;
 	}) {
 		const response = await withDirectAuthResult(() =>
 			createDirectAuthClient(signupInvitationHttp(data)).startPasskeySignup(
@@ -1129,7 +1160,7 @@ export const passkeyAPI = {
 					authorizationChallengeId: data.authorizationChallengeId,
 					humanVerificationResponse: data.human_verification_response
 				},
-				directAuthRequestOptions()
+				directAuthRequestOptions(signInAttemptInteractionHeaders(data.runtimeInteractionId))
 			)
 		);
 		if (response.data) {
@@ -1449,6 +1480,8 @@ export const totpAPI = {
 		inviteToken?: string;
 		/** Proof of the invited email, when the tenant requires one. */
 		invitationEmailProof?: string;
+		/** The Flow interaction this sign-up belongs to (the server checks it against its screen). */
+		runtimeInteractionId?: string;
 	}) {
 		return withDirectAuthResult(() =>
 			createDirectAuthClient(signupInvitationHttp(data)).createTotpSignupOptions(
@@ -1460,7 +1493,7 @@ export const totpAPI = {
 					authorizationChallengeId: data.authorizationChallengeId,
 					humanVerificationResponse: data.human_verification_response
 				},
-				directAuthRequestOptions()
+				directAuthRequestOptions(signInAttemptInteractionHeaders(data.runtimeInteractionId))
 			)
 		);
 	},
@@ -2030,7 +2063,12 @@ export const externalIdpAPI = {
 		/** The invitation a sign-up started from; applied only to an account the sign-in creates. */
 		inviteToken?: string,
 		/** The Flow interaction this sign-in belongs to (the server checks it), when a Flow runs. */
-		runtimeInteractionId?: string
+		runtimeInteractionId?: string,
+		/**
+		 * What the start is for: `signup` from the sign-up screen, whose providers are the ones the
+		 * tenant lets sign people up (the start checks that switch instead of the sign-in one).
+		 */
+		purpose: 'login' | 'signup' = 'login'
 	): Promise<{
 		url: string;
 	}> {
@@ -2048,6 +2086,9 @@ export const externalIdpAPI = {
 		}
 		if (runtimeInteractionId) {
 			targetUrl.searchParams.set('runtime_interaction_id', runtimeInteractionId);
+		}
+		if (purpose === 'signup') {
+			targetUrl.searchParams.set('purpose', 'signup');
 		}
 
 		if (startMode === 'saml_sp') {
@@ -2313,14 +2354,6 @@ interface ConsentUserInfo {
 	picture?: string;
 }
 
-interface ConsentOrgInfo {
-	id: string;
-	name: string;
-	type: string;
-	is_primary: boolean;
-	plan?: string;
-}
-
 interface ConsentActingAsInfo {
 	id: string;
 	name?: string;
@@ -2330,9 +2363,47 @@ interface ConsentActingAsInfo {
 }
 
 interface ConsentFeatureFlags {
-	org_selector_enabled: boolean;
 	acting_as_enabled: boolean;
 	show_roles: boolean;
+}
+
+/** One piece of information (an OIDC claim) the app would be given. */
+export interface ConsentInformationReleaseItem {
+	/** An OIDC claim's name; for a SAML SP, the item's key (sent back as is). */
+	name: string;
+	/** A SAML SP's item: what it is called, and whether it is an attribute or the NameID. */
+	label?: string;
+	kind?: 'attribute' | 'nameid';
+	/** A SAML SP's item whose value is made only once approved (none shown). */
+	deferred?: boolean;
+	/** Always released when the user allows. Optional items can be left out. */
+	required: boolean;
+	/** Whether the user approved it last time (shown on the account page; every optional item starts checked). */
+	previously_approved?: boolean;
+	/** The value released; present only when the app's setting shows values. */
+	value?: unknown;
+}
+
+/** The "information shared with the app" part of the consent screen. */
+export interface ConsentInformationRelease {
+	items: ConsentInformationReleaseItem[];
+	show_values: boolean;
+	/** Echoed back on approval: the answer is taken only for what was shown. */
+	presentation_key: string;
+	/**
+	 * Present when `items` are only the ones not answered before: how many earlier answers are
+	 * carried into this decision.
+	 */
+	carried_over?: { approved: number; declined: number };
+	/** Why the app is given the information (shown, not agreed to). */
+	purpose?: {
+		statement_id: string;
+		version: string;
+		title: string;
+		description?: string;
+		document_url?: string | null;
+		inline_content?: string | null;
+	};
 }
 
 interface ConsentScreenData {
@@ -2340,21 +2411,22 @@ interface ConsentScreenData {
 	client: ConsentClientInfo;
 	scopes: ConsentScopeInfo[];
 	user: ConsentUserInfo;
-	organizations: ConsentOrgInfo[];
-	primary_org: ConsentOrgInfo | null;
 	roles: string[];
 	acting_as: ConsentActingAsInfo | null;
-	target_org_id: string | null;
 	features: ConsentFeatureFlags;
+	information_release?: ConsentInformationRelease;
 }
 
 export interface ConsentSubmission {
 	challenge_id: string;
 	approved: boolean;
-	selected_org_id?: string;
 	acting_as_user_id?: string;
 	consent_item_decisions?: Record<string, 'granted' | 'denied'>;
 	consent_item_versions?: Record<string, { version_id: string; content_hash: string | null }>;
+	/** The optional information items the user kept checked (required ones go with approval). */
+	release_selected?: string[];
+	/** `information_release.presentation_key` of the screen that was shown. */
+	release_presentation_key?: string;
 }
 
 /**

@@ -5,8 +5,8 @@
  * Enabled only when PUBLIC_DIAGNOSTIC_LOGGING_ENABLED=true.
  */
 
-import { browser } from '$app/environment';
-import { DiagnosticLogger } from '$lib/diagnostic/diagnostic-logger';
+import { browser } from '$app/env';
+import { DiagnosticLogger } from '#lib/diagnostic/diagnostic-logger.js';
 
 let _logger: DiagnosticLogger | null = null;
 

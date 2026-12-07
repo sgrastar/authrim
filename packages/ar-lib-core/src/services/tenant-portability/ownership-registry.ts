@@ -48,11 +48,6 @@ export const TENANT_BACKUP_OWNERSHIP_RULES: ReadonlyArray<{
     table,
     ownership: parent('admin_destinations', 'destination_id', 'id', tenantScope),
   })),
-  ...['logging_key_versions', 'logging_rewrap_jobs'].map((table) => ({
-    family: 'admin' as const,
-    table,
-    ownership: parent('logging_key_registry', 'key_registry_id', 'id', byTenantKey),
-  })),
   {
     family: 'core',
     table: 'tenants',
@@ -106,13 +101,27 @@ export const TENANT_BACKUP_OWNERSHIP_RULES: ReadonlyArray<{
     table,
     ownership: tenantScope,
   })),
+  {
+    family: 'admin',
+    table: 'login_ui_themes',
+    ownership: byTenantId,
+  },
+  {
+    family: 'admin',
+    table: 'authentication_method_profiles',
+    ownership: byTenantId,
+  },
+  {
+    family: 'admin',
+    table: 'session_profiles',
+    ownership: byTenantId,
+  },
   ...[
     'logging_delivery_event_aggregates',
     'logging_delivery_events',
     'logging_dlq_items',
     'logging_export_jobs',
     'logging_key_material_bodies',
-    'logging_key_registry',
   ].map((table) => ({
     family: 'admin' as const,
     table,
@@ -121,6 +130,11 @@ export const TENANT_BACKUP_OWNERSHIP_RULES: ReadonlyArray<{
   // Parent joins verified against the owning repositories and migration foreign keys.
   ...[
     ['admin_passkeys', 'admin_users', 'admin_user_id'],
+    ['admin_second_factors', 'admin_users', 'admin_user_id'],
+    ['admin_second_factor_recoveries', 'admin_users', 'admin_user_id'],
+    ['admin_notice_dismissals', 'admin_users', 'admin_user_id'],
+    ['admin_notice_preferences', 'admin_users', 'admin_user_id'],
+    ['admin_onboarding_progress', 'admin_users', 'admin_user_id'],
     ['agent_baseline_exceptions', 'agent_baseline_assignments', 'assignment_id'],
     ['agent_task_set_versions', 'agent_task_sets', 'task_set_id'],
     ['agent_scope_policy_versions', 'agent_scope_policies', 'scope_policy_id'],

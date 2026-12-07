@@ -20,10 +20,17 @@ import {
 import { planLogArchive, hasCompleteLogArchiveState } from '../../core/log-archive.js';
 import {
   publishLogArchiveSecrets,
+  isColdWriteTokenSupplied,
+  logArchiveColdProvisionOptions,
+  logArchiveColdBucketNameOf,
   loadIssuedLogArchiveAccountId,
   stageLogArchiveSecrets,
   assertLogArchiveManualEntryAllowed,
 } from '../../core/log-archive-secrets.js';
+import {
+  hasCompleteLogArchiveColdState,
+  withLogArchiveColdPlan,
+} from '../../core/log-archive-cold.js';
 /**
  * Init Command - Setup wizard for Authrim
  *
@@ -32,7 +39,8 @@ import {
 
 import { input, select, confirm as inquirerConfirm, password } from '@inquirer/prompts';
 import chalk from 'chalk';
-import ora from 'ora';
+import ora from '../timed-ora.js';
+import { cancelPhaseTimings, setPhaseTimingTarget } from '../../core/phase-timings.js';
 import {
   initI18n,
   t,
@@ -287,9 +295,15 @@ export function buildProvisioningResourceSpec(config: AuthrimConfig): Provisioni
         r2: getRequiredR2Buckets(environment, {
           includeFeatureBuckets: config.features.r2?.enabled === true,
           logArchiveBucketName: config.logging?.archive.bucketName,
+          logArchiveColdBucketName: logArchiveColdBucketNameOf(config.logging),
         }),
         ...(config.logging?.archive
-          ? { logArchive: planLogArchive(environment, config.logging.archive) }
+          ? {
+              logArchive: withLogArchiveColdPlan(
+                planLogArchive(environment, config.logging.archive),
+                config.logging
+              ),
+            }
           : {}),
         workers: Array.from(getEnabledComponents(config.components)).map((component) => ({
           binding: component,
@@ -329,6 +343,11 @@ async function hasCompleteProvisioningArtifacts(input: {
       archive: input.config.logging?.archive,
       resource: input.lock.logArchive,
       checkpoints: input.intent?.resources,
+    }) ||
+    !hasCompleteLogArchiveColdState({
+      logging: input.config.logging,
+      lock: input.lock,
+      checkpoints: input.intent?.resources,
     })
   )
     return false;
@@ -364,6 +383,7 @@ async function hasCompleteProvisioningArtifacts(input: {
     ...getRequiredR2Buckets(input.environment, {
       includeFeatureBuckets: input.config.features.r2?.enabled === true,
       logArchiveBucketName: input.config.logging?.archive.bucketName,
+      logArchiveColdBucketName: logArchiveColdBucketNameOf(input.config.logging),
     }).map((resource) => ({
       kind: 'r2' as const,
       ...resource,
@@ -759,6 +779,8 @@ interface InitOptions {
   env?: string;
   lang?: string;
   tenantPlacement?: 'tenant_exclusive' | 'shared_pool';
+  /** Commander's --no-cold-archive: false opts a new Pipelines environment out of the cold archive. */
+  coldArchive?: boolean;
 }
 
 export function resolveInitialTenantPlacement(
@@ -1266,6 +1288,10 @@ export async function initCommand(options: InitOptions): Promise<void> {
     const config = parseConfig(JSON.parse(await readFile(resolve(options.config), 'utf-8')));
     if (options.env && options.env !== 'prod' && options.env !== config.environment.prefix)
       throw new Error('setup_config_environment_mismatch');
+    setPhaseTimingTarget({
+      env: config.environment.prefix,
+      baseDir: resolve(options.keep || '.'),
+    });
     if (options.dryRun) {
       console.log(
         JSON.stringify(
@@ -1408,6 +1434,8 @@ export async function initCommand(options: InitOptions): Promise<void> {
     console.log(chalk.cyan(`🌐 ${t('webUi.starting')}`));
     console.log('');
 
+    // The Web UI outlives this command: its setup is not timed as the command's steps.
+    cancelPhaseTimings();
     const { startWebServer } = await import('../../web/server.js');
     await startWebServer({ openBrowser: true, lang: getLocale() });
   }
@@ -1991,7 +2019,7 @@ async function runQuickSetup(options: InitOptions): Promise<void> {
 
   // Create configuration
   const config = createDefaultConfig(envPrefix);
-  const logArchiveSecrets = await promptLogArchive(config);
+  const logArchiveSecrets = await promptLogArchive(config, options.coldArchive !== false);
   config.tenant = {
     ...config.tenant,
     placementPolicy: resolveInitialTenantPlacement(options.tenantPlacement),
@@ -2524,7 +2552,7 @@ async function runNormalSetup(options: InitOptions): Promise<void> {
 
   // Create configuration
   const config = createDefaultConfig(envPrefix);
-  const logArchiveSecrets = await promptLogArchive(config);
+  const logArchiveSecrets = await promptLogArchive(config, options.coldArchive !== false);
   config.controlPlane = { automaticProvisioning };
   config.database = {
     core: parseDbLocationNormal(coreDbLocation),
@@ -2745,6 +2773,7 @@ async function executeSetup(
   const outputDir = resolve(keepPath || '.');
   assertLogArchiveImplemented(config.logging?.archive);
   const env = config.environment.prefix;
+  setPhaseTimingTarget({ env, baseDir: outputDir });
   let secrets: ReturnType<typeof generateAllSecrets> | null = null;
 
   console.log('');
@@ -2866,16 +2895,31 @@ async function executeSetup(
       const archive = config.logging?.archive;
       if (!archive || !archiveTokenInput) return;
       if ('bootstrapToken' in archiveTokenInput) {
-        const result = await withLogArchiveCliErrors(getLocale(), () =>
-          ensureLogArchiveTokens({
-            baseDir: outputDir,
-            environment: env,
-            accountId,
-            mode: archive.mode,
-            bootstrapToken: archiveTokenInput.bootstrapToken,
-            keysDir: getExternalKeysDir(env, keysBaseDir),
-          })
+        // A cold token supplied by the operator (environment or key file) takes precedence:
+        // no cold child is created then.
+        const coldWanted = config.logging?.cold?.enabled === true;
+        const coldSupplied =
+          coldWanted && (await isColdWriteTokenSupplied(getExternalKeysDir(env, keysBaseDir)));
+        const issueCold = coldWanted && !coldSupplied;
+        const result = await withLogArchiveCliErrors(
+          getLocale(),
+          () =>
+            ensureLogArchiveTokens({
+              baseDir: outputDir,
+              environment: env,
+              accountId,
+              mode: archive.mode,
+              bootstrapToken: archiveTokenInput.bootstrapToken,
+              keysDir: getExternalKeysDir(env, keysBaseDir),
+              ...(issueCold ? { cold: true } : {}),
+            }),
+          { cold: issueCold, cliFlag: true }
         );
+        if (issueCold && !result.coldWriteTokenId)
+          // Issued earlier without cold: it is not added automatically.
+          throw new Error(
+            logArchiveErrorMessage('log_archive_cold_write_token_missing', getLocale())
+          );
         if (result.reused)
           console.log(
             getLocale() === 'ja'
@@ -2889,6 +2933,14 @@ async function executeSetup(
           ...archiveTokenInput,
         });
         if (error) throw new Error(logArchiveErrorMessage(error, getLocale()));
+        // Checked before restaging, so a refusal keeps secrets and evidence issued earlier.
+        if (
+          config.logging?.cold?.enabled &&
+          !(await isColdWriteTokenSupplied(getExternalKeysDir(env, keysBaseDir)))
+        )
+          throw new Error(
+            logArchiveErrorMessage('log_archive_cold_write_token_missing', getLocale())
+          );
         await withLogArchiveCliErrors(getLocale(), () =>
           stageLogArchiveSecrets(outputDir, env, archiveTokenInput)
         );
@@ -3126,6 +3178,10 @@ async function executeSetup(
               ),
             }
           : {}),
+        ...(await logArchiveColdProvisionOptions(config.logging, externalKeysDir, {
+          baseDir: outputDir,
+          environment: env,
+        })),
         provisioningIntentResources: provisioningAttempt.intent.resources,
         databaseConfig: config.database,
         onProgress: (msg) => console.log(`  ${msg}`),
@@ -3163,6 +3219,13 @@ async function executeSetup(
       console.error(error);
       throw new Error(t('deploy.initialProvisioningFailed'), { cause: error });
     }
+
+    if (config.logging?.cold?.enabled)
+      console.log(
+        getLocale() === 'ja'
+          ? '任意: cold の検索を速くするには、R2 SQL の読み取りトークンを keys ディレクトリの log_archive_cold_r2_sql_read_token.txt に置きます（無ければ log_archive_r2_sql_read_token.txt が代わりに使われます）。'
+          : 'Optional: to speed up cold searches, place an R2 SQL read token in log_archive_cold_r2_sql_read_token.txt in the keys directory (log_archive_r2_sql_read_token.txt is used as the fallback).'
+      );
 
     // Keep the final lock in memory until every required local deployment artifact is durable.
     // If setup stops before then, a retry can safely rediscover the deterministic remote names.
@@ -4041,7 +4104,7 @@ async function editFeatures(config: AuthrimConfig): Promise<boolean> {
       ? true
       : await confirm({
           message:
-            'Enable Cloudflare Queues? Disabled by default. Free plan capacity is roughly 3,000 delivered messages/day; Authrim queues async audit fan-out, logging delivery retries, export build jobs, and rewrap retry jobs.',
+            'Enable Cloudflare Queues? Disabled by default. Free plan capacity is roughly 3,000 delivered messages/day; Authrim queues async audit fan-out, logging delivery retries, and export build jobs.',
           default: config.features.queue?.enabled || false,
         });
 
@@ -4464,7 +4527,8 @@ export function resolveInitialLogStorageFeatures(
 }
 
 async function promptLogArchive(
-  config: AuthrimConfig
+  config: AuthrimConfig,
+  coldArchive = true
 ): Promise<ReturnType<typeof resolveLogArchiveTokenInput>> {
   const modes = implementedLogArchiveModes();
   if (modes.length === 0 || config.logging?.archive) return undefined;
@@ -4507,6 +4571,9 @@ async function promptLogArchive(
       : undefined;
   config.logging = {
     archive: createLogArchiveConfig(config.environment.prefix, mode, { dbRetentionDays }),
+    // A new Pipelines environment starts with the cold archive; saved configs are never changed.
+    // The cold transfer needs Pipelines, so scheduled mode never gets it.
+    ...(mode === 'pipeline' && coldArchive ? { cold: { enabled: true as const } } : {}),
   };
   config.features.r2.enabled = true;
   if (mode === 'pipeline') {

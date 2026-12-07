@@ -73,17 +73,8 @@ describe('settings that replace older stores default to runtime behaviour', () =
     );
     expect(DEFAULT_JIT_CONFIG.allowed_provider_ids).toBeNull();
     expect(EXTERNAL_IDP_DEFAULTS['external_idp.jit_allowed_provider_ids']).toBe('');
-    expect(EXTERNAL_IDP_DEFAULTS['external_idp.jit_join_all_matching_orgs']).toBe(
-      DEFAULT_JIT_CONFIG.join_all_matching_orgs
-    );
-    expect(EXTERNAL_IDP_DEFAULTS['external_idp.jit_allow_user_without_org']).toBe(
-      DEFAULT_JIT_CONFIG.allow_user_without_org
-    );
     expect(EXTERNAL_IDP_DEFAULTS['external_idp.jit_default_role_id']).toBe(
       DEFAULT_JIT_CONFIG.default_role_id
-    );
-    expect(EXTERNAL_IDP_DEFAULTS['external_idp.jit_allow_unverified_domain_mappings']).toBe(
-      DEFAULT_JIT_CONFIG.allow_unverified_domain_mappings
     );
   });
 
@@ -108,6 +99,9 @@ describe('settings that replace older stores default to runtime behaviour', () =
       RateLimitProfiles.sendChallenge.maxRequests
     );
     expect(RATE_LIMIT_DEFAULTS['rate_limit.loadtest']).toBe(RateLimitProfiles.loadTest.maxRequests);
+    expect(RATE_LIMIT_DEFAULTS['rate_limit.admin_write']).toBe(
+      RateLimitProfiles.adminWrite.maxRequests
+    );
     const windows = {
       strict: RateLimitProfiles.strict,
       moderate: RateLimitProfiles.moderate,
@@ -116,6 +110,7 @@ describe('settings that replace older stores default to runtime behaviour', () =
       login_start: RateLimitProfiles.loginStart,
       send_challenge: RateLimitProfiles.sendChallenge,
       loadtest: RateLimitProfiles.loadTest,
+      admin_write: RateLimitProfiles.adminWrite,
     };
     for (const [name, profile] of Object.entries(windows)) {
       expect(

@@ -5,7 +5,12 @@ import type { SamlDrWriterEnv } from '@authrim/ar-lib-core/services/tenant-porta
  * Type definitions for the unified VC worker (VP + VCI + DID).
  */
 
-import type { PresentationDefinition, DCQLQuery } from '@authrim/ar-lib-core';
+import type {
+  Env as CoreEnv,
+  AdminCredentialEligibilityServiceBinding,
+  PresentationDefinition,
+  DCQLQuery,
+} from '@authrim/ar-lib-core';
 
 // =============================================================================
 // Environment Bindings
@@ -26,9 +31,22 @@ export interface Env extends SamlDrWriterEnv {
   CREDENTIAL_OFFER_STORE: DurableObjectNamespace;
   KEY_MANAGER: DurableObjectNamespace;
   RATE_LIMITER?: DurableObjectNamespace;
+  /** DPoP proof and OP access token replay records (HAIP credential endpoint). */
+  DPOP_JTI_STORE?: DurableObjectNamespace;
+  /** Revocation of OP access tokens (HAIP credential endpoint). */
+  TOKEN_REVOCATION_STORE?: DurableObjectNamespace;
 
   // Service Bindings
   POLICY_SERVICE: Fetcher;
+  /**
+   * ar-management RPC (`AdminCredentialEligibilityEntrypoint`): re-checks an administrator's
+   * eligibility right before an admin credential is signed. Optional: without it admin
+   * credentials are never issued.
+   */
+  ADMIN_CREDENTIAL_ELIGIBILITY?: AdminCredentialEligibilityServiceBinding;
+  /** Ports of a runtime other than Cloudflare (absent on Cloudflare). */
+  VC_RUNTIME_PORTS?: CoreEnv['VC_RUNTIME_PORTS'];
+  AUTH_RUNTIME_PORTS?: CoreEnv['AUTH_RUNTIME_PORTS'];
 
   // Verifier Environment Variables
   VERIFIER_IDENTIFIER: string;
@@ -44,6 +62,18 @@ export interface Env extends SamlDrWriterEnv {
   VC_TRANSACTION_CODE_HMAC_SECRET?: string;
   VC_EVIDENCE_HMAC_SECRET?: string;
   VC_PROFILE_CONTRACT_HMAC_SECRET?: string;
+  /**
+   * The Authrim issuing CA (HAIP `x5c`). All three must be set for certificates to be issued:
+   * the PKCS#8 PEM of its private key (a Worker secret), its certificate (base64 DER) and the
+   * fingerprint list that `KeyManager` pins chains to.
+   */
+  VC_ISSUING_CA_PRIVATE_KEY_PEM?: string;
+  VC_ISSUING_CA_CERTIFICATE?: string;
+  VC_X5C_ISSUING_CA_SHA256?: string;
+  /** Leaf certificate lifetime in days (8 to 825), default 400. */
+  VC_X5C_LEAF_LIFETIME_DAYS?: string;
+  /** Optional comma-separated issuer hosts (or `*.domain`) that may receive a certificate. */
+  VC_X5C_ALLOWED_ISSUER_HOSTS?: string;
   RATE_LIMIT_PROFILE?: string;
 }
 

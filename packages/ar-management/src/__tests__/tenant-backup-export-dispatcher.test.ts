@@ -1,4 +1,4 @@
-import { beforeEach, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Env } from '@authrim/ar-lib-core';
 import type { TenantBackupStepContext } from '@authrim/ar-lib-core/services/tenant-portability/operation-executor';
 import type { TenantBackupInstalledExportAdapter } from '../tenant-backup-export-dispatcher';
@@ -14,6 +14,8 @@ const mocks = vi.hoisted(() => ({
   boundaryStep: vi.fn<(...args: unknown[]) => Promise<unknown>>(),
   head: vi.fn<(...args: unknown[]) => Promise<unknown>>(),
   releaseSnapshots: vi.fn<(...args: unknown[]) => Promise<unknown>>(),
+  platformSettings: vi.fn<(...args: unknown[]) => Promise<unknown>>(async () => ({ values: {} })),
+  clearNotice: vi.fn<(...args: unknown[]) => Promise<void>>(async () => {}),
   database: {},
   source: {},
 }));
@@ -53,8 +55,12 @@ vi.mock('../tenant-backup-execution', () => ({
   runTenantBackupArtifactExecution: (...args: unknown[]) => mocks.artifact(...args),
   runTenantBackupExportPreparation: (...args: unknown[]) => mocks.prepare(...args),
 }));
+vi.mock('@authrim/ar-lib-core/services/effective-settings', () => ({
+  resolvePlatformSettingsWithSources: (...args: unknown[]) => mocks.platformSettings(...args),
+}));
 vi.mock('../tenant-backup-services', () => ({
   getTenantBackupBoundaryClient: () => ({ admission: {}, receipts: {} }),
+  clearTenantBackupExportNotice: (...args: unknown[]) => mocks.clearNotice(...args),
 }));
 
 const selection = {
@@ -268,6 +274,47 @@ it('requires exact SQL resource coverage before accepting non-SQL participants',
   ).rejects.toThrow('backup_export_dispatch_invalid');
 });
 
+it('passes the installed held-state check to the boundary step only when there is one', async () => {
+  const seen: Array<(() => Promise<void>) | undefined> = [];
+  mocks.boundaryStep.mockImplementation(async (raw) => {
+    seen.push((raw as { assertHeldInvariants?: () => Promise<void> }).assertHeldInvariants);
+  });
+  await runTenantBackupExportOperationStep(env, phase('admit_snapshot_boundary'), installed());
+  const assertHeldInvariants = vi.fn(async () => {});
+  const adapter = { ...installed(), assertHeldInvariants };
+  await runTenantBackupExportOperationStep(env, phase('admit_snapshot_boundary'), adapter);
+  expect(seen[0]).toBeUndefined();
+  expect(assertHeldInvariants).not.toHaveBeenCalled();
+  await seen[1]?.();
+  expect(assertHeldInvariants).toHaveBeenCalledTimes(1);
+  // The held check is its own call; the readiness check is not run in its place.
+  expect(adapter.assertBoundaryReady).not.toHaveBeenCalled();
+  mocks.boundaryStep.mockReset();
+});
+
+it('asks for the platform snapshot window, and for 5 s when it cannot be read', async () => {
+  const adapter = installed();
+  const windows: unknown[] = [];
+  mocks.boundaryStep.mockImplementation(async (raw) => {
+    windows.push((raw as { deadlineMs?: number }).deadlineMs);
+  });
+  for (const answer of [
+    async () => ({ values: { 'tenant_backup.boundary_deadline': '15s' } }),
+    async () => ({ values: { 'tenant_backup.boundary_deadline': '60s' } }),
+    async () => ({ values: {} }),
+    async () => ({ values: { 'tenant_backup.boundary_deadline': '30s' } }),
+    async () => {
+      throw new Error('settings unavailable');
+    },
+  ]) {
+    mocks.platformSettings.mockImplementationOnce(answer);
+    await runTenantBackupExportOperationStep(env, phase('admit_snapshot_boundary'), adapter);
+  }
+  expect(windows).toEqual([15_000, 60_000, 5_000, 5_000, 5_000]);
+  expect(mocks.platformSettings).toHaveBeenCalledWith(env, 'tenant-backup', { fresh: true });
+  mocks.boundaryStep.mockReset();
+});
+
 it('forwards installed readers and final coverage to artifact execution', async () => {
   const adapter = installed();
   mocks.artifact.mockImplementationOnce(async (_env, _context, raw) => {
@@ -343,4 +390,102 @@ it('rejects an incomplete installed adapter before planning physical sources', a
     })
   ).rejects.toThrow('backup_export_dispatch_invalid');
   expect(mocks.prepare).not.toHaveBeenCalled();
+});
+
+describe('export notice to background work', () => {
+  function noticeEnv(answer: (request: unknown) => Promise<unknown>) {
+    const requests: unknown[] = [];
+    const noticed = {
+      ...env,
+      CONTROL: {
+        async tenantBackupExportNotice(request: unknown) {
+          requests.push(request);
+          return answer(request);
+        },
+      },
+    } as unknown as Env;
+    return { noticed, requests };
+  }
+
+  it('writes the notice first and waits a round, without admission, while background writes run', async () => {
+    const adapter = installed();
+    const { noticed, requests } = noticeEnv(async () => ({ ready: false }));
+    await expect(
+      runTenantBackupExportOperationStep(noticed, phase('admit_snapshot_boundary'), adapter)
+    ).rejects.toThrow('backup_export_notice_pending');
+    expect(requests).toEqual([
+      {
+        action: 'arm',
+        tenantId: 'tenant',
+        operationId: 'operation',
+        ttlMs: 120_000,
+        maxWaitMs: 120_000,
+      },
+    ]);
+    expect(mocks.boundaryStep).not.toHaveBeenCalled();
+    expect(adapter.additionalParticipants).not.toHaveBeenCalled();
+    expect(mocks.clearNotice).not.toHaveBeenCalled();
+  });
+
+  it('admits once background writes have finished and removes the notice after release', async () => {
+    const adapter = installed();
+    const { noticed, requests } = noticeEnv(async () => ({ ready: true }));
+    const order: string[] = [];
+    mocks.boundaryStep.mockImplementationOnce(async () => {
+      order.push('boundary');
+      return { phase: 'prepare_export_artifact', cursor: '{}', disposition: 'continue' };
+    });
+    mocks.clearNotice.mockImplementationOnce(async () => {
+      order.push('clear');
+    });
+    mocks.platformSettings.mockImplementationOnce(async () => ({
+      values: {
+        'tenant_backup.export_notice_ttl': '5m',
+        'tenant_backup.export_notice_max_wait': '30s',
+      },
+    }));
+    await expect(
+      runTenantBackupExportOperationStep(noticed, phase('admit_snapshot_boundary'), adapter)
+    ).resolves.toEqual({ phase: 'prepare_export_artifact', cursor: '{}', disposition: 'continue' });
+    expect(requests).toEqual([expect.objectContaining({ ttlMs: 300_000, maxWaitMs: 30_000 })]);
+    expect(order).toEqual(['boundary', 'clear']);
+    expect(mocks.clearNotice).toHaveBeenCalledWith(
+      noticed,
+      expect.objectContaining({ lease: context.lease })
+    );
+  });
+
+  it('keeps the notice when admission fails, so the retry renews it', async () => {
+    const adapter = installed();
+    const { noticed } = noticeEnv(async () => ({ ready: true }));
+    mocks.boundaryStep.mockRejectedValueOnce(new Error('backup_boundary_writers_pending'));
+    await expect(
+      runTenantBackupExportOperationStep(noticed, phase('admit_snapshot_boundary'), adapter)
+    ).rejects.toThrow('backup_boundary_writers_pending');
+    expect(mocks.clearNotice).not.toHaveBeenCalled();
+  });
+
+  it('admits as before when the notice is off, or Control cannot answer it', async () => {
+    const adapter = installed();
+    const off = noticeEnv(async () => ({ ready: false }));
+    mocks.platformSettings.mockImplementationOnce(async () => ({
+      values: { 'tenant_backup.export_notice_ttl': 'off' },
+    }));
+    await runTenantBackupExportOperationStep(
+      off.noticed,
+      phase('admit_snapshot_boundary'),
+      adapter
+    );
+    expect(off.requests).toEqual([]);
+    const failing = noticeEnv(async () => {
+      throw new Error('control_internal_error');
+    });
+    await runTenantBackupExportOperationStep(
+      failing.noticed,
+      phase('admit_snapshot_boundary'),
+      adapter
+    );
+    expect(failing.requests).toHaveLength(1);
+    expect(mocks.boundaryStep).toHaveBeenCalledTimes(2);
+  });
 });

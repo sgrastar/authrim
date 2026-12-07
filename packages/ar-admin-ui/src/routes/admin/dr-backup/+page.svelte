@@ -1,17 +1,17 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
-	import Alert from '$lib/components/Alert.svelte';
+	import Alert from '#lib/components/Alert.svelte';
 	import {
 		AdminDataTable,
 		AdminPageHeader,
 		AdminPageShell,
 		AdminSection
-	} from '$lib/components/admin';
-	import { adminSettingsAPI, type CategorySettings } from '$lib/api/admin-settings';
+	} from '#lib/components/admin/index.js';
+	import { adminSettingsAPI, type CategorySettings } from '#lib/api/admin-settings.js';
 	import {
 		adminStorageDestinationsAPI,
 		type StorageDestination
-	} from '$lib/api/admin-storage-destinations';
+	} from '#lib/api/admin-storage-destinations.js';
 	import {
 		adminTenantBackupsAPI,
 		saveTenantBackupResponse,
@@ -19,16 +19,21 @@
 		type TenantBackupOperation,
 		type TenantBackupOperationSummary,
 		type TenantBackupSelection
-	} from '$lib/api/admin-tenant-backups';
+	} from '#lib/api/admin-tenant-backups.js';
 	import {
 		adminSAMLAPI,
 		type SAMLSettings,
 		type SAMLSigningKeyPolicy,
 		type SAMLSigningKeyReference,
 		type SAMLTrustCertificatePreview
-	} from '$lib/api/admin-saml';
-	import { settingsContext } from '$lib/stores/settings-context.svelte';
+	} from '#lib/api/admin-saml.js';
+	import { settingsContext } from '#lib/stores/settings-context.svelte.js';
 	import { LL } from '$i18n/i18n-svelte';
+	import {
+		RESTORE_PROFILE_WARNING_LIMIT,
+		restorePlatformProfileCheckIncomplete,
+		restorePlatformProfileWarnings
+	} from '#lib/admin/restore-preview-warnings.js';
 
 	type MetadataRole = 'idp' | 'sp';
 	type CertificateSlot = 'active' | 'next' | 'backup';
@@ -922,6 +927,35 @@
 												<li>{restoreBlockerLabel(blocker)}</li>
 											{/each}
 										</ul>
+									</div>
+								</div>
+							{/if}
+							{#if restorePlatformProfileWarnings(selectedTenantBackup.preview.prerequisites).length > 0 || restorePlatformProfileCheckIncomplete(selectedTenantBackup.preview.prerequisites)}
+								<div class="warning-box" data-testid="tenant-backup-profile-warning">
+									<i class="i-ph-warning-circle"></i>
+									<div>
+										{#if restorePlatformProfileWarnings(selectedTenantBackup.preview.prerequisites).length > 0}
+											<span>{$LL.admin_dr_backup_tenant_preview_profile_warning()}</span>
+											<ul>
+												{#each restorePlatformProfileWarnings(selectedTenantBackup.preview.prerequisites) as warning (warning.id)}
+													<li>
+														{warning.kind === 'method'
+															? $LL.admin_dr_backup_tenant_preview_profile_method({
+																	id: warning.id
+																})
+															: $LL.admin_dr_backup_tenant_preview_profile_session({
+																	id: warning.id
+																})}
+													</li>
+												{/each}
+											</ul>
+										{/if}
+										{#if restorePlatformProfileCheckIncomplete(selectedTenantBackup.preview.prerequisites)}
+											<span>{$LL.admin_dr_backup_tenant_preview_profile_incomplete()}</span>
+										{/if}
+										{#if restorePlatformProfileWarnings(selectedTenantBackup.preview.prerequisites).length >= RESTORE_PROFILE_WARNING_LIMIT}
+											<span>{$LL.admin_dr_backup_tenant_preview_profile_truncated()}</span>
+										{/if}
 									</div>
 								</div>
 							{/if}

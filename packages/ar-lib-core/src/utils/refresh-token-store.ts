@@ -69,6 +69,8 @@ export async function storeRefreshToken(
  * Retrieve refresh token metadata through RefreshTokenRotator DO.
  *
  * Note: current model validates by userId/version/clientId/jti, not by a flat KV key.
+ *
+ * Resolves to null when the token is not valid for this family; rejects when the store cannot be read.
  */
 export async function getRefreshToken(
   env: Env,
@@ -117,13 +119,22 @@ export async function getRefreshToken(
       ...(typeof result.family.consent_generation === 'number' && {
         family_consent_generation: result.family.consent_generation,
       }),
+      ...(Array.isArray(result.family.release_approval) && {
+        family_release_approval: result.family.release_approval,
+      }),
+      ...(typeof result.family.issued_subject === 'string' && {
+        family_issued_subject: result.family.issued_subject,
+      }),
       iat: Math.floor(Date.now() / 1000),
       exp: Math.floor((result.family.expires_at || Date.now()) / 1000),
       familyId: `${userId}:${clientId}`,
     };
   } catch (error) {
+    // A read failure (DO/transport/storage) is not "no such token": callers must tell an invalid
+    // token (null) from an unavailable store, or they would treat a live token as unknown (revoke
+    // only its access-token form, reject a valid grant as invalid, report it inactive).
     log.error('Failed to get refresh token', {}, error as Error);
-    return null;
+    throw error;
   }
 }
 
@@ -153,9 +164,8 @@ export async function deleteRefreshToken(
   const id = env.REFRESH_TOKEN_ROTATOR.idFromName(instanceName);
   const stub = env.REFRESH_TOKEN_ROTATOR.get(id);
 
-  try {
-    await stub.revokeByJtiRpc(jti, 'Token revocation requested');
-  } catch {
-    log.debug('Token revocation completed (may already be revoked)');
-  }
+  // An already-revoked or unknown jti is not an error (revokeByJti resolves to false), so any
+  // exception here is a real failure (DO/transport/storage) and must reach the caller: swallowing
+  // it would report success while the token stays valid.
+  await stub.revokeByJtiRpc(jti, 'Token revocation requested');
 }

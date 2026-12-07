@@ -3,7 +3,7 @@ import { render } from 'svelte/server';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { setLocale } from '$i18n/i18n-svelte';
 import AccountReauthDialog from './AccountReauthDialog.svelte';
-import { HYDRATION_MARKERS } from '$lib/testing/ssr-html';
+import { HYDRATION_MARKERS } from '#lib/testing/ssr-html.js';
 
 const source = readFileSync(new URL('./AccountReauthDialog.svelte', import.meta.url), 'utf8');
 
@@ -57,12 +57,12 @@ describe('AccountReauthDialog', () => {
 
 	it('offers each available method', () => {
 		const body = renderDialog(all);
-		expect(body).toContain('Re-authenticate with Passkey');
+		expect(body).toContain('Re-authenticate with passkey');
 		expect(body).toContain('Re-authenticate with email code');
 		expect(body).toContain('Re-authenticate with authenticator app');
 
 		const passkeyOnly = renderDialog({ passkeyAvailable: true });
-		expect(passkeyOnly).toContain('Re-authenticate with Passkey');
+		expect(passkeyOnly).toContain('Re-authenticate with passkey');
 		expect(passkeyOnly).not.toContain('email code');
 		expect(passkeyOnly).not.toContain('authenticator app');
 		expect(passkeyOnly).not.toContain('role="alert"');
@@ -111,7 +111,7 @@ describe('AccountReauthDialog', () => {
 		const body = renderDialog({ ...all, pending: 'email' });
 
 		expect(button(body, 'Re-authenticate with email code')).toContain('aria-busy="true"');
-		expect(button(body, 'Re-authenticate with Passkey')).toMatch(/disabled[^>]*aria-busy="false"/);
+		expect(button(body, 'Re-authenticate with passkey')).toMatch(/disabled[^>]*aria-busy="false"/);
 		expect(button(body, 'Cancel')).not.toContain('disabled');
 	});
 

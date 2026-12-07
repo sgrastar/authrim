@@ -62,27 +62,6 @@ const identity = {
 };
 
 describe('Phase 8 SQL references', () => {
-  it('restores the organisation types of a bundle captured before core migration 024', async () => {
-    const policy = createPhase8SqliteInspectionPolicies(planned(), {
-      tenantKey: 'tenant-key-a',
-      validateAdminEnvelope: vi.fn(),
-      validatePhase8Envelope: vi.fn(),
-      resolveAdminReference: vi.fn(async (_context, source) => `target-${source}`),
-      resolvePluginReference: vi.fn(async (_context, _source, plugin) => `target-${plugin}`),
-      restoreHold: restoreHold(),
-    }).find(({ dataset }) => dataset.id === 'core.organizations');
-    expect(policy?.restoreTransform?.id).toBe('phase3-organization-type-v1');
-    const source = JSON.stringify({
-      id: text('org-a'),
-      tenant_id: text('tenant-a'),
-      org_type: text('team'),
-    });
-    for (const mode of ['write', 'defer', 'verify'] as const)
-      expect(
-        JSON.parse(await policy!.restoreTransform!.transform({} as never, source, mode)).org_type
-      ).toEqual(text('department'));
-  });
-
   it('builds an exact cumulative plan and preserves the physical restore graph', () => {
     const policies = createPhase8SqliteInspectionPolicies(planned(), {
       tenantKey: 'tenant-key-a',
@@ -93,6 +72,14 @@ describe('Phase 8 SQL references', () => {
       restoreHold: restoreHold(),
     });
     expect(policies).toHaveLength(PHASE8_CUMULATIVE_SQLITE_DATASET_REGISTRATIONS.length);
+    expect(phase8SqliteRestoreDependencies('core.group_memberships')).toContain('core.groups');
+    expect(
+      inspectPhase8SqliteReferences(
+        'core.group_memberships',
+        { group_id: text('staff') },
+        { ...identity, collection: 'core.group_memberships' }
+      )
+    ).toMatchObject([{ to: { collection: 'core.groups' } }]);
     expect(
       policies.find(({ dataset }) => dataset.id === 'core.contact_points')?.restoreAfter
     ).toEqual(['core.identity_accounts', 'core.identity_subjects']);
@@ -161,22 +148,24 @@ describe('Phase 8 SQL references', () => {
 
   it('pins the target tenant key for datasets owned through a parent table', () => {
     const plan = planned();
-    const registry = plan.find(({ dataset }) => dataset.id === 'admin.logging_key_registry')!;
+    const registry = plan.find(({ dataset }) => dataset.id === 'admin.logging_export_jobs')!;
     registry.capture = {
-      table: 'logging_key_registry',
+      table: 'logging_export_jobs',
       columns: ['id', 'tenant_key'],
       primaryKey: ['id'],
       uniqueKeys: [],
       tenantColumn: 'tenant_key',
       tenantIdentity: 'tenantKey',
     };
-    const versions = plan.find(({ dataset }) => dataset.id === 'admin.logging_key_versions')!;
+    const versions = plan.find(
+      ({ dataset }) => dataset.id === 'admin.logging_message_export_builds'
+    )!;
     versions.capture = {
-      table: 'logging_key_versions',
-      columns: ['key_registry_id', 'version'],
-      primaryKey: ['key_registry_id', 'version'],
+      table: 'logging_message_export_builds',
+      columns: ['export_job_id', 'version'],
+      primaryKey: ['export_job_id', 'version'],
       uniqueKeys: [],
-      parent: { childColumns: ['key_registry_id'], schema: structuredClone(registry.capture) },
+      parent: { childColumns: ['export_job_id'], schema: structuredClone(registry.capture) },
     };
     const policy = createPhase8SqliteInspectionPolicies(plan, {
       tenantKey: 'tenant-key-a',
@@ -185,7 +174,7 @@ describe('Phase 8 SQL references', () => {
       resolveAdminReference: vi.fn(async (_context, source) => `target-${source}`),
       resolvePluginReference: vi.fn(async (_context, _source, plugin) => `target-${plugin}`),
       restoreHold: restoreHold(),
-    }).find(({ dataset }) => dataset.id === 'admin.logging_key_versions');
+    }).find(({ dataset }) => dataset.id === 'admin.logging_message_export_builds');
     expect(policy).toMatchObject({
       tenantKey: PORTABLE_TENANT_KEY,
       restoreTenantKey: 'tenant-key-a',

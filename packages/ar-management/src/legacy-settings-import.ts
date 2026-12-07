@@ -25,11 +25,12 @@
 
 import {
   ALL_CATEGORY_META,
-  createAuditLog,
   createLogger,
   createSettingsManager,
   DEFAULT_TENANT_ID,
   isCategoryAvailableAtScope,
+  isDefaultLayerCategory,
+  isDefaultLayerKey,
   isStoredLegacyValue,
   listCertificationProfileTenants,
   LEGACY_IMPORT_CONTRACT,
@@ -38,7 +39,6 @@ import {
   readGlobalSystemSettings,
   requireDedicatedAdminDatabaseAdapter,
   sanitizeObject,
-  type CategoryMeta,
   type CategoryName,
   type Env,
   type LegacyImportEnv,
@@ -48,6 +48,7 @@ import {
 } from '@authrim/ar-lib-core';
 import { DatabaseSettingsCanonicalStore } from '@authrim/ar-lib-core/services/settings-canonical-store';
 import { validateSettingValue } from './routes/settings-v2/patch-validation';
+import { recordAdminOperationAuditFromEnv } from './admin-operation-audit';
 
 const log = createLogger().module('LEGACY_SETTINGS_IMPORT');
 
@@ -218,20 +219,18 @@ function managerFor(env: Env, actor: string, dryRun: boolean): SettingsManager {
     cacheTTL: 0,
     auditCallback: async (event) => {
       try {
-        await createAuditLog(env, {
+        await recordAdminOperationAuditFromEnv(env, {
           tenantId: event.scope === 'tenant' ? event.scopeId : DEFAULT_TENANT_ID,
-          userId: actor,
+          actorId: actor,
           action: 'settings.legacy_import',
-          resource: 'settings',
+          resourceType: 'settings',
           resourceId: `${event.scope}:${event.scopeId}:${event.category}`,
-          ipAddress: '',
-          userAgent: '',
-          metadata: JSON.stringify({
+          metadata: {
             scope: event.scope,
             scope_id: event.scopeId,
             category: event.category,
             diff: sanitizeObject(event.diff),
-          }),
+          },
           severity: 'info',
         });
       } catch {
@@ -243,7 +242,7 @@ function managerFor(env: Env, actor: string, dryRun: boolean): SettingsManager {
     },
   });
   for (const meta of Object.values(ALL_CATEGORY_META)) {
-    manager.registerCategory(meta as CategoryMeta);
+    manager.registerCategory(meta);
   }
   return manager;
 }
@@ -285,7 +284,7 @@ async function applyWrites(
   const results: LegacyImportDocumentResult[] = [];
   for (const document of groupByDocument(writes)) {
     const { scope, category } = document;
-    const meta = ALL_CATEGORY_META[category] as CategoryMeta;
+    const meta = ALL_CATEGORY_META[category];
     const current = await manager.getAll(category, scope);
     const result: LegacyImportDocumentResult = {
       scope: scope.type,
@@ -303,7 +302,12 @@ async function applyWrites(
         result.rejected[key] = 'Unknown setting key';
       } else if (
         !isCategoryAvailableAtScope(category, scope.type) ||
-        (settingMeta.scopes && !settingMeta.scopes.includes(scope.type))
+        (settingMeta.scopes && !settingMeta.scopes.includes(scope.type)) ||
+        // The older global sign-in defaults were set per tenant: carried to the platform's
+        // Default, they would change every tenant's methods and sessions at once.
+        (scope.type === 'platform' &&
+          isDefaultLayerCategory(category) &&
+          isDefaultLayerKey(category, key))
       ) {
         result.rejected[key] = `Not settable at ${scope.type} scope`;
       } else if (current.sources[key] === 'kv') {
@@ -320,10 +324,17 @@ async function applyWrites(
     }
 
     if (dryRun) {
-      for (const [key, value] of Object.entries(set)) {
-        const validation = manager.validate(category, { [key]: value });
-        if (validation.valid) result.applied.push(key);
-        else result.rejected[key] = validation.errors[0]?.reason ?? 'Validation failed';
+      // Decided as the save decides it (validation, and the platform's locks), saving nothing.
+      if (Object.keys(set).length > 0) {
+        const decided = await manager.patch(
+          category,
+          scope,
+          { ifMatch: current.version, set },
+          actor,
+          { skipDependencyCheck: true, dryRun: true }
+        );
+        result.applied = decided.applied;
+        Object.assign(result.rejected, decided.rejected);
       }
     } else if (Object.keys(set).length > 0) {
       // A conflicting save throws: the step stops, and the next one repeats this page.
@@ -491,20 +502,18 @@ async function acceptRejections(env: Env, actor: string): Promise<LegacyImportRe
   const { state, revision } = stored;
   // Recorded before the state changes: when the record cannot be written, nothing is accepted.
   // (A conflicting change after it leaves a record of the request, and nothing accepted.)
-  await createAuditLog(env, {
+  await recordAdminOperationAuditFromEnv(env, {
     tenantId: DEFAULT_TENANT_ID,
-    userId: actor,
+    actorId: actor,
     action: 'settings.legacy_import.rejections_accepted',
-    resource: 'settings',
+    resourceType: 'settings',
     resourceId: `legacy-import:${revision}`,
-    ipAddress: '',
-    userAgent: '',
-    metadata: JSON.stringify({
+    metadata: {
       revision,
       started_at: state.startedAt,
       rejected_count: state.rejectedCount,
       rejected: sanitizeObject({ items: state.rejected }).items,
-    }),
+    },
     severity: 'warning',
   });
   state.status = 'completed';

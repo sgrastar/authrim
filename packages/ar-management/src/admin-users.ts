@@ -1,6 +1,19 @@
 import { Context } from 'hono';
 import type { DatabaseAdapter, Env } from '@authrim/ar-lib-core';
 import {
+  eraseRetainedAccountPii,
+  findPiiOnlyErasureBlocker,
+  redactEarlierWebhookEmailSnapshots,
+  reevaluateDynamicMembershipsAfterErasure,
+  stopDynamicMembershipsForErasure,
+  type PiiOnlyErasureBlocker,
+} from './account-pii-only-erasure';
+import {
+  mergeUpstreamTokenRevocationSummaries,
+  revokeUpstreamTokensBeforeErasure,
+} from './pii-only-upstream-token-revocation';
+import {
+  SchemaLoader,
   CanonicalIdentityRepository,
   CanonicalRuntimeUserProjectionRepository,
   CanonicalRuntimeUserWriter,
@@ -21,7 +34,6 @@ import {
   createTenantPlacementWriteFenceResponse,
   AR_ERROR_CODES,
   escapeLikePattern,
-  createAuditLogFromContext,
   getLogger,
   publishEvent,
   USER_EVENTS,
@@ -49,12 +61,19 @@ import {
   ADMIN_USER_UPDATE_RESERVED_FIELDS,
   VALID_USER_LIFECYCLE_STATES,
   extractCustomClaimInput,
-  scheduleAdminAuditLog,
   logSanitizedError,
   getErrorDetailsForResponse,
   toMilliseconds,
 } from './admin-shared';
 import { getAdminAuth } from './admin-tenant-access';
+import {
+  readAdminUserProfile,
+  normalizeProfileInput,
+  canonicalProfileValues,
+  profileStorageKey,
+  PROFILE_STRING_FIELDS,
+} from './admin-user-profile';
+import { changeAdminUserEmail } from './admin-user-email';
 import {
   AccountCreationOperationRepository,
   hashAccountCreationRequest,
@@ -69,16 +88,17 @@ import {
 } from './account-directory-errors';
 import { writeCanonicalAccountAuthoritative } from './account-authoritative-write';
 import {
-  attemptImmediateAccountDirectoryRemovals,
   eraseAccountPiiAfterDirectoryRemovalPrepared,
-  markAccountDirectoryRemovalsReady,
-  prepareAccountDirectoryRemoval,
+  fenceAccountDeletion,
+  AccountDeletionHeldError,
 } from './account-directory-removal-producer';
 import {
   CrossShardAccountExactSearchService,
   CrossShardAccountListService,
   type CrossShardAccountListItem,
 } from './cross-shard-account-list';
+import { deleteAccount, deleteAccountAuthorizationRows } from './account-deletion';
+import { eraseAccountIdentifierValues } from './account-identifier-erasure';
 import { findActiveAccountLegalHold } from './account-legal-hold-guard';
 import { isInactiveAccountRouteError } from './account-route-errors';
 import {
@@ -97,6 +117,7 @@ import {
 import { usesRoutedAccountStorage } from './tenant-routed-storage';
 import { adminActorIdFromContext, withAdminSessionEndLogout } from './admin-session-end';
 import { transitionEndingSessions } from './session-end-logout';
+import { recordAdminOperationAudit } from './admin-operation-audit';
 
 type AdminRuntimeUserCore = {
   email_verified: boolean | number;
@@ -336,6 +357,8 @@ async function formatCanonicalAdminUser(
     given_name: projection.given_name,
     family_name: projection.family_name,
     nickname: projection.nickname,
+    middle_name: projection.middle_name,
+    profile: projection.profile,
     preferred_username: projection.preferred_username,
     picture: projection.picture,
     phone_number: projection.phone_number,
@@ -474,9 +497,11 @@ async function crossShardAdminUsersList(
         items: await new CrossShardAccountExactSearchService(c.env).find({
           tenantId: input.tenantId,
           identifier: search,
-          // A user id is found whatever its state, so a suspended or locked user can be restored.
-          // Email search goes through the active-only Lookup index.
-          ...(search.includes('@') ? {} : { purpose: 'admin_view' as const }),
+          // A user is found whatever its state, so a suspended or locked user can be restored. An
+          // email goes through the Lookup index like any other search: restricting an account
+          // leaves its Lookup route in place, and the destination check below the route is what
+          // decides which states count, so `admin_view` is all it takes.
+          purpose: 'admin_view' as const,
         }),
         nextCursor: null,
       }
@@ -496,8 +521,7 @@ async function crossShardAdminUsersList(
         ({ user }) =>
           (input.verified === undefined ||
             Boolean(user.email_verified) === (input.verified === 'true')) &&
-          (input.piiStatus === undefined ||
-            input.piiStatus === (user.is_active ? 'active' : 'deleted')) &&
+          (input.piiStatus === undefined || input.piiStatus === user.pii_status) &&
           (input.lifecycleState === undefined || user.lifecycle_state === input.lifecycleState)
       )
     : projected;
@@ -1225,6 +1249,61 @@ export async function adminUserGetHandler(c: Context<{ Bindings: Env }>) {
   }
 }
 
+/** Schema and current values for a user editor; guarded by admin:users:write. */
+export async function adminUserProfileHandler(c: Context<{ Bindings: Env }>) {
+  c.header('Cache-Control', 'no-store');
+  try {
+    const tenantId = getTenantIdFromContext(c);
+    const userId = c.req.param('id')!;
+    const sources = await resolveCustomClaimRuntimeSourcesFromEnv(c.env, tenantId, {
+      accountId: userId,
+    });
+    if (!sources.nonPiiDb || !sources.piiDb) throw new Error('admin_user_profile_sources_required');
+    const core = ensureDatabaseAdapter(sources.nonPiiDb, 'admin-profile-core');
+    const pii = ensureDatabaseAdapter(sources.piiDb, 'admin-profile-pii');
+    const projection = await new CanonicalRuntimeUserProjectionRepository(
+      core,
+      tenantId,
+      new CanonicalSensitiveValueResolver(pii)
+    ).findByLegacyUserId(userId, { includeInactive: true });
+    if (!projection)
+      return c.json({ error: 'not_found', error_description: 'User was not found' }, 404);
+    if (projection.status === 'deleted') {
+      return c.json(
+        { error: 'access_denied', error_description: 'Personal data has been deleted' },
+        403
+      );
+    }
+    const user = await formatCanonicalAdminUser(core, projection);
+    const profile = await readAdminUserProfile({
+      schemaDb: sources.schemaDb,
+      core,
+      pii,
+      tenantId,
+      userId,
+      user,
+    });
+    const accessLog = createAdminPiiAccessLog(c, tenantId, 'admin.users.profile');
+    noteAdminPiiRead(
+      accessLog,
+      requestPiiStore(c, pii),
+      userId,
+      Object.fromEntries(profile.fields.map((field) => [field.field_key, field.value])),
+      profile.fields.filter((field) => field.is_pii).map((field) => field.field_key)
+    );
+    scheduleAdminPiiAccessLog(c, accessLog, tenantId);
+    return c.json(profile);
+  } catch (error) {
+    const notFound = accountRouteNotFoundResponse(c, error);
+    if (notFound) return notFound;
+    logSanitizedError('Admin user profile read failed', error);
+    return c.json(
+      { error: 'server_error', error_description: 'Failed to retrieve the profile schema' },
+      500
+    );
+  }
+}
+
 /**
  * Reset user TOTP credentials.
  * POST /admin/users/:id/totp/reset
@@ -1259,14 +1338,14 @@ export async function adminUserTotpResetHandler(c: Context<{ Bindings: Env }>) {
     }
 
     const deleted = await authCtx.repositories.totp.deleteByUserId(userId);
-    await createAuditLogFromContext(
-      c,
-      'admin.user.totp.reset',
-      'user',
-      userId,
-      { deleted },
-      'warning'
-    );
+    await recordAdminOperationAudit(c, {
+      action: 'admin.user.totp.reset',
+      resourceType: 'user',
+      resourceId: userId,
+      metadata: { deleted },
+      severity: 'warning',
+      endUser: { userId: userId },
+    });
 
     return c.json({ ok: true, deleted });
   } catch (error) {
@@ -1525,8 +1604,14 @@ export async function adminUserCreateHandler(c: Context<{ Bindings: Env }>) {
     );
 
     if (result.delivery.status === 202) {
-      await createAuditLogFromContext(c, 'user.creation.pending', 'user', result.operation.userId, {
-        operation_id: result.operation.operationId,
+      await recordAdminOperationAudit(c, {
+        action: 'user.creation.pending',
+        resourceType: 'user',
+        resourceId: result.operation.userId,
+        metadata: {
+          operation_id: result.operation.operationId,
+        },
+        endUser: { userId: result.operation.userId },
       });
       return c.json(
         {
@@ -1560,12 +1645,15 @@ export async function adminUserCreateHandler(c: Context<{ Bindings: Env }>) {
       : null;
     if (!createdUser) throw new Error('account_creation_active_projection_missing');
 
-    await createAuditLogFromContext(c, 'user.created', 'user', result.operation.userId, {
-      user_type,
-      ...(initialAssurance ? { initial_ial: initialAssurance.level } : {}),
-    });
-    scheduleAdminAuditLog(c, 'user.created', result.operation.userId, 'success', {
-      user_type,
+    await recordAdminOperationAudit(c, {
+      action: 'user.created',
+      resourceType: 'user',
+      resourceId: result.operation.userId,
+      metadata: {
+        user_type,
+        ...(initialAssurance ? { initial_ial: initialAssurance.level } : {}),
+      },
+      endUser: { userId: result.operation.userId },
     });
 
     return c.json(
@@ -1706,20 +1794,51 @@ export async function adminUserUpdateHandler(c: Context<{ Bindings: Env }>) {
     if (!customClaimSources.nonPiiDb || !customClaimSources.piiDb) {
       throw new Error('admin_user_custom_claim_sources_required');
     }
-    const body = await c.req.json<{
-      email?: string;
-      name?: string;
-      given_name?: string;
-      family_name?: string;
-      nickname?: string;
-      preferred_username?: string;
-      email_verified?: boolean;
-      phone_number?: string;
-      phone_number_verified?: boolean;
-      picture?: string;
-      user_type?: string;
-      [key: string]: string | boolean | number | null | undefined;
-    }>();
+    const input = await c.req.json<unknown>();
+    if (!input || typeof input !== 'object' || Array.isArray(input)) {
+      return c.json(
+        { error: 'invalid_request', error_description: 'A profile object is required' },
+        400
+      );
+    }
+    const body = normalizeProfileInput(input as Record<string, unknown>);
+    for (const value of Object.values(body)) {
+      if (
+        value !== null &&
+        typeof value === 'object' &&
+        (!Array.isArray(value) || value.some((item) => item !== null && typeof item === 'object'))
+      ) {
+        return c.json(
+          {
+            error: 'invalid_request',
+            error_description: 'Profile attributes must be scalar values or flat arrays',
+          },
+          400
+        );
+      }
+    }
+    for (const key of PROFILE_STRING_FIELDS) {
+      if (body[key] !== undefined && body[key] !== null && typeof body[key] !== 'string') {
+        return c.json(
+          { error: 'invalid_request', error_description: `${key} must be a string` },
+          400
+        );
+      }
+    }
+    for (const key of ['email_verified', 'phone_number_verified']) {
+      if (body[key] !== undefined && typeof body[key] !== 'boolean') {
+        return c.json(
+          { error: 'invalid_request', error_description: `${key} must be a boolean` },
+          400
+        );
+      }
+    }
+    if (body.email !== undefined) {
+      const email = normalizeAdminEmailInput(body.email);
+      if (!email.ok)
+        return c.json({ error: 'invalid_request', error_description: email.error }, 400);
+      body.email = email.value.toLowerCase();
+    }
     if (body.registration_state !== undefined) {
       return c.json(
         {
@@ -1729,7 +1848,10 @@ export async function adminUserUpdateHandler(c: Context<{ Bindings: Env }>) {
         400
       );
     }
-    const customFieldInput = extractCustomClaimInput(body, ADMIN_USER_UPDATE_RESERVED_FIELDS);
+    const customFieldInput = extractCustomClaimInput(
+      body,
+      new Set([...ADMIN_USER_UPDATE_RESERVED_FIELDS, ...PROFILE_STRING_FIELDS])
+    );
     const changedFields = Object.keys(body)
       .filter((key) => body[key] !== undefined)
       .sort();
@@ -1743,7 +1865,7 @@ export async function adminUserUpdateHandler(c: Context<{ Bindings: Env }>) {
     if (!projectionRepository) {
       return createErrorResponse(c, AR_ERROR_CODES.INTERNAL_ERROR);
     }
-    const existingProjection = await projectionRepository.findByLegacyUserId(userId, {
+    let existingProjection = await projectionRepository.findByLegacyUserId(userId, {
       includeInactive: true,
     });
 
@@ -1772,22 +1894,49 @@ export async function adminUserUpdateHandler(c: Context<{ Bindings: Env }>) {
       );
     }
 
-    const customFieldValidation = await validateCustomClaimWrite({
+    if (existingProjection.status === 'deleted') {
+      return c.json(
+        { error: 'access_denied', error_description: 'Personal data has been deleted' },
+        403
+      );
+    }
+    const savedUser = await formatCanonicalAdminUser(accountCore, existingProjection);
+    const profileSchemas = await new SchemaLoader(
+      customClaimSources.schemaDb,
+      null
+    ).loadActiveSchemas(tenantId);
+    for (const [key, value] of Object.entries(customFieldInput)) {
+      const schema = profileSchemas.find((candidate) => candidate.field_key === key);
+      if (schema && Array.isArray(value) && schema.cardinality !== 'multi') {
+        return c.json(
+          {
+            error: 'invalid_request',
+            error_description: `${schema.display_label || key} is single-valued`,
+          },
+          400
+        );
+      }
+    }
+    const submittedProfile = {
+      ...customFieldInput,
+      ...canonicalProfileValues(profileSchemas, savedUser, body),
+    };
+    const profileValidation = await validateCustomClaimWrite({
       db: customClaimSources.nonPiiDb,
       dbPii: customClaimSources.piiDb,
       schemaDb: customClaimSources.schemaDb,
       tenantId,
       userId,
-      submitted: customFieldInput,
+      submitted: submittedProfile,
       requireCompleteRecord: true,
     });
 
-    if (!customFieldValidation.ok) {
+    if (!profileValidation.ok) {
       return c.json(
         {
           error: 'invalid_request',
-          error_description: customFieldValidation.error,
-          missing_required_fields: customFieldValidation.missingRequiredFields?.map((field) => ({
+          error_description: profileValidation.error,
+          missing_required_fields: profileValidation.missingRequiredFields?.map((field) => ({
             field_key: field.fieldKey,
             label: field.label,
             field_type: field.fieldType,
@@ -1797,6 +1946,20 @@ export async function adminUserUpdateHandler(c: Context<{ Bindings: Env }>) {
       );
     }
 
+    // The schema-managed attribute values are a profile projection consumed by required-field
+    // checks and neutral claim mappings. Keep them aligned with the canonical profile.
+    const customFieldValidation = profileValidation;
+    const hasSubmittedCustomChanges = Object.keys(customFieldInput).some((key) =>
+      profileValidation.schemas.some((schema) => schema.field_key === key)
+    );
+    const additionalProfile = Object.fromEntries(
+      PROFILE_STRING_FIELDS.filter(
+        (key) =>
+          !(key in ADMIN_RUNTIME_PII_FIELDS) &&
+          body[key] !== undefined &&
+          profileSchemas.some((schema) => profileStorageKey(schema.field_key) === key)
+      ).map((key) => [key, body[key] === null ? '' : (body[key] as string)])
+    );
     const hasCustomFieldChanges =
       Object.keys(customFieldValidation.nonPiiValues).length > 0 ||
       Object.keys(customFieldValidation.piiValues).length > 0 ||
@@ -1804,6 +1967,8 @@ export async function adminUserUpdateHandler(c: Context<{ Bindings: Env }>) {
       customFieldValidation.piiKeysToDelete.length > 0;
 
     if (
+      body.email === undefined &&
+      Object.keys(additionalProfile).length === 0 &&
       body.email_verified === undefined &&
       body.phone_number_verified === undefined &&
       body.user_type === undefined &&
@@ -1814,7 +1979,7 @@ export async function adminUserUpdateHandler(c: Context<{ Bindings: Env }>) {
       body.preferred_username === undefined &&
       body.phone_number === undefined &&
       body.picture === undefined &&
-      !hasCustomFieldChanges
+      !hasSubmittedCustomChanges
     ) {
       return c.json(
         {
@@ -1825,6 +1990,41 @@ export async function adminUserUpdateHandler(c: Context<{ Bindings: Env }>) {
       );
     }
 
+    if (typeof body.email === 'string') {
+      const adminAuth = getAdminAuth(c);
+      const actorId = adminAuth?.actorId ?? adminAuth?.userId;
+      if (!actorId)
+        return c.json(
+          { error: 'access_denied', error_description: 'Administrator context is required' },
+          403
+        );
+      const changed = await changeAdminUserEmail(c, {
+        tenantId,
+        userId,
+        actorId,
+        pii: accountPii,
+        oldEmail: existingProjection.email,
+        newEmail: body.email,
+      });
+      if (changed) {
+        body.email_verified = false;
+        existingProjection = await projectionRepository.findByLegacyUserId(userId, {
+          includeInactive: true,
+        });
+        if (!existingProjection) throw new Error('admin_profile_write_not_found');
+      }
+    }
+    if (body.phone_number !== undefined && body.phone_number !== existingProjection.phone_number) {
+      body.phone_number_verified = false;
+    }
+    for (const key of ['email_verified', 'phone_number_verified']) {
+      if (typeof body[key] !== 'boolean') continue;
+      const value = body[key] ? 'true' : 'false';
+      if (key in customFieldValidation.nonPiiValues)
+        customFieldValidation.nonPiiValues[key] = value;
+      if (key in customFieldValidation.piiValues) customFieldValidation.piiValues[key] = value;
+    }
+    const currentProjection = existingProjection;
     await withGroupInputWrite(accountCore, tenantId, userId, 'admin:user-update', async () => {
       if (hasCustomFieldChanges) {
         await persistCustomClaimWrite({
@@ -1852,27 +2052,59 @@ export async function adminUserUpdateHandler(c: Context<{ Bindings: Env }>) {
         tenantId,
         userId,
         {
-          email_verified: body.email_verified ?? Boolean(existingProjection.email_verified),
+          email_verified:
+            typeof body.email_verified === 'boolean'
+              ? body.email_verified
+              : Boolean(currentProjection.email_verified),
           phone_number_verified:
-            body.phone_number_verified ?? Boolean(existingProjection.phone_number_verified),
+            typeof body.phone_number_verified === 'boolean'
+              ? body.phone_number_verified
+              : Boolean(currentProjection.phone_number_verified),
           user_type:
             typeof body.user_type === 'string'
               ? body.user_type
-              : userTypeFromAccountType(existingProjection.account_type),
-          is_active: Boolean(existingProjection.active),
+              : userTypeFromAccountType(currentProjection.account_type),
+          is_active: Boolean(currentProjection.active),
         },
         {
-          email: existingProjection.email ?? '',
-          phone_number: body.phone_number ?? existingProjection.phone_number,
-          name: body.name ?? existingProjection.name,
-          given_name: body.given_name ?? existingProjection.given_name,
-          family_name: body.family_name ?? existingProjection.family_name,
-          nickname: body.nickname ?? existingProjection.nickname,
-          preferred_username: body.preferred_username ?? existingProjection.preferred_username,
-          picture: body.picture ?? existingProjection.picture,
+          email: typeof body.email === 'string' ? body.email : (currentProjection.email ?? ''),
+          phone_number:
+            body.phone_number === undefined
+              ? currentProjection.phone_number
+              : (body.phone_number as string | null),
+          name: body.name === undefined ? currentProjection.name : (body.name as string | null),
+          given_name:
+            body.given_name === undefined
+              ? currentProjection.given_name
+              : (body.given_name as string | null),
+          family_name:
+            body.family_name === undefined
+              ? currentProjection.family_name
+              : (body.family_name as string | null),
+          nickname:
+            body.nickname === undefined
+              ? currentProjection.nickname
+              : (body.nickname as string | null),
+          preferred_username:
+            body.preferred_username === undefined
+              ? currentProjection.preferred_username
+              : (body.preferred_username as string | null),
+          picture:
+            body.picture === undefined
+              ? currentProjection.picture
+              : (body.picture as string | null),
         },
         accountPii
       );
+      if (Object.keys(additionalProfile).length > 0) {
+        const saved = await createCanonicalRuntimeUserWriter(
+          c,
+          accountCore,
+          tenantId,
+          accountPii
+        ).updateProfileFields({ userId, tenantId, values: additionalProfile });
+        if (!saved) throw new Error('admin_profile_write_not_found');
+      }
     });
 
     await invalidateUserCache(c.env, tenantId, userId);
@@ -1894,21 +2126,71 @@ export async function adminUserUpdateHandler(c: Context<{ Bindings: Env }>) {
       log.error('Failed to publish user.updated event', { action: 'publish_event' }, err as Error);
     });
 
-    await createAuditLogFromContext(c, 'user.updated', 'user', userId, {
-      user_type: updatedUser?.user_type,
-      registration_state: existingProjection.registration_state,
-      changed_fields: changedFields,
-    });
-    scheduleAdminAuditLog(c, 'user.updated', userId, 'success', {
-      user_type: updatedUser?.user_type,
-      registration_state: existingProjection.registration_state,
-      changed_fields: changedFields,
+    await recordAdminOperationAudit(c, {
+      action: 'user.updated',
+      resourceType: 'user',
+      resourceId: userId,
+      metadata: {
+        user_type: updatedUser?.user_type,
+        registration_state: existingProjection.registration_state,
+        changed_fields: changedFields,
+      },
+      endUser: { userId: userId },
     });
 
     return c.json({
       user: updatedUser,
     });
   } catch (error) {
+    const code = error instanceof Error ? error.message : '';
+    if (code === 'profile_alias_conflict' || code === 'admin_email_idempotency_required') {
+      return c.json(
+        {
+          error: 'invalid_request',
+          error_description:
+            code === 'profile_alias_conflict'
+              ? 'Conflicting profile aliases'
+              : 'A valid Idempotency-Key is required to change email',
+        },
+        400
+      );
+    }
+    if (
+      code === 'admin_email_change_conflict' ||
+      code === 'directory_identifier_reservation_conflict' ||
+      code === 'identifier_replacement_reservation_conflict' ||
+      code === 'identifier_replacement_operation_active' ||
+      code === 'identifier_replacement_idempotency_conflict' ||
+      code === 'account_identifier_addition_outbox_conflict'
+    ) {
+      return c.json(
+        {
+          error: 'conflict',
+          error_description: 'Email address is already in use or a change is in progress',
+        },
+        409
+      );
+    }
+    if (code === 'admin_email_change_recovery_required') {
+      return c.json(
+        {
+          error: 'identifier_replacement_forward_repair',
+          error_description:
+            'The email change requires administrator recovery before it can continue',
+        },
+        409
+      );
+    }
+    if (code === 'admin_email_change_pending') {
+      c.header('Retry-After', '5');
+      return c.json(
+        {
+          error: 'temporarily_unavailable',
+          error_description: 'The email change is being completed; retry shortly',
+        },
+        503
+      );
+    }
     const notFoundResponse = accountRouteNotFoundResponse(c, error);
     if (notFoundResponse) return notFoundResponse;
     logSanitizedError('Admin user update error', error);
@@ -1966,81 +2248,53 @@ export async function adminUserDeleteHandler(c: Context<{ Bindings: Env }>) {
       ) {
         throw new Error('admin_user_route_projection_invalid');
       }
-      const legalHold = await findActiveAccountLegalHold(core, tenantId, userId);
-      if (legalHold) {
+      // The shared saga (account-deletion.ts). A retry after the projection was erased has no
+      // address left; its tombstone, if any, was written by the first attempt.
+      const deleted = await deleteAccount(c.env, {
+        tenantId,
+        userId,
+        core,
+        pii,
+        email: projection?.email,
+        tombstone: {
+          deletedBy: 'admin',
+          reason: 'admin_action',
+          metadata: { source: 'admin_api' },
+        },
+        endSessions: (operationId, work) =>
+          withAdminSessionEndLogout(
+            c,
+            {
+              tenantId,
+              trigger: {
+                action: 'user.deleted',
+                operationId,
+                actorId: adminActorIdFromContext(c),
+              },
+            },
+            work
+          ),
+      });
+      if (deleted.status === 'held') {
         return c.json(
           {
             error: 'legal_hold_active',
             error_description: 'User is under legal hold and cannot be deleted',
-            hold_id: legalHold.holdId,
+            hold_id: deleted.holdId,
           },
           409
         );
       }
-      // A retry after the projection was erased has no address left; its tombstone, if any, was
-      // written by the first attempt.
-      const tombstoneInput = await prepareAccountTombstone(c.env, {
-        tenantId,
-        email: projection?.email,
-      });
-      // The sessions the deletion ends: their relying parties are told after the response (each
-      // logout token carries the sub recorded with its session-client, not one read from the
-      // account being removed), also when a later step fails.
-      const deletingOperationId = crypto.randomUUID();
-      await withAdminSessionEndLogout(
-        c,
-        {
-          tenantId,
-          trigger: {
-            action: 'user.deleted',
-            operationId: deletingOperationId,
-            actorId: adminActorIdFromContext(c),
-          },
-        },
-        async (ended) => {
-          const deletingVersionMs = Date.now();
-          await transitionEndingSessions(c.env, ended, {
-            tenantId,
-            userId,
-            lifecycle: 'deleting',
-            sourceVersionMs: deletingVersionMs,
-            operationId: deletingOperationId,
-          });
-          const removals = await prepareAccountDirectoryRemoval(c.env, {
-            tenantId,
-            userId,
-            core,
-            pii,
-          });
-          await writeAccountTombstone(pii, {
-            tenantId,
-            userId,
-            prepared: tombstoneInput,
-            deletedBy: 'admin',
-            reason: 'admin_action',
-            metadata: { source: 'admin_api' },
-          });
-          await eraseAccountPiiAfterDirectoryRemovalPrepared(pii, { tenantId, userId, core });
-          await new CanonicalRuntimeUserWriter(
-            new CanonicalIdentityRepository(core, tenantId),
-            pii
-          ).deleteRuntimeUser(userId);
-          await transitionEndingSessions(c.env, ended, {
-            tenantId,
-            userId,
-            lifecycle: 'deleted',
-            sourceVersionMs: Math.max(Date.now(), deletingVersionMs + 1),
-            operationId: crypto.randomUUID(),
-          });
-          await markAccountDirectoryRemovalsReady(core, removals);
-          await attemptImmediateAccountDirectoryRemovals(c.env.ACCOUNT_DIRECTORY, removals);
-        }
-      );
       await invalidateUserCache(c.env, tenantId, userId);
-      await createAuditLogFromContext(c, 'user.deleted', 'user', userId, {
-        registration_state: projection?.registration_state,
+      await recordAdminOperationAudit(c, {
+        action: 'user.deleted',
+        resourceType: 'user',
+        resourceId: userId,
+        metadata: {
+          registration_state: projection?.registration_state,
+        },
+        endUser: { userId: userId },
       });
-      scheduleAdminAuditLog(c, 'user.deleted', userId, 'success');
       return c.json({
         success: true,
         message: 'User deleted successfully',
@@ -2107,6 +2361,8 @@ export async function adminUserDeleteHandler(c: Context<{ Bindings: Env }>) {
           operationId: deletingOperationId,
         });
 
+        // Holds fenced off before anything is erased (see fenceAccountDeletion).
+        await fenceAccountDeletion(authCtx.coreAdapter, { tenantId, userId });
         const piiAdapter = resolveAdminPiiAdapter(c, tenantId);
         if (piiAdapter) {
           await writeAccountTombstone(piiAdapter, {
@@ -2120,13 +2376,31 @@ export async function adminUserDeleteHandler(c: Context<{ Bindings: Env }>) {
               timestamp: new Date().toISOString(),
             },
           });
+          // The account's PII, as the routed deletion erases it (linked identities, response
+          // records, subject identifiers, ...): there is no Lookup directory to remove routes from
+          // here, but the PII is the person's all the same.
+          await eraseAccountPiiAfterDirectoryRemovalPrepared(piiAdapter, {
+            tenantId,
+            userId,
+            core: authCtx.coreAdapter,
+          });
           // The audit pseudonym, after the tombstone: a late audit write does not create it again.
           const pseudonym = deleteAnonymizationMappingStatement(tenantId, userId);
           await piiAdapter.execute(pseudonym.sql, pseudonym.params);
           forgetCachedAnonymizedUserId(tenantId, userId);
         }
 
+        // The identifier material imported for the account (stored identifiers, identifier
+        // sources), as the routed deletion erases it.
+        await eraseAccountIdentifierValues(c.env, { tenantId, userId });
         await maybeDeleteCanonicalRuntimeUserForAdmin(c, authCtx.coreAdapter, tenantId, userId);
+        // Its direct role assignments and every group membership row, in its account database
+        // (the tenant's own database here, as for the routed deletion's account database).
+        await deleteAccountAuthorizationRows(
+          authCtx.coreAdapter,
+          { tenantId, userId },
+          c.env.REBAC_CACHE
+        );
         await transitionEndingSessions(c.env, ended, {
           tenantId,
           userId,
@@ -2149,16 +2423,31 @@ export async function adminUserDeleteHandler(c: Context<{ Bindings: Env }>) {
       log.error('Failed to publish user.deleted event', { action: 'publish_event' }, err as Error);
     });
 
-    await createAuditLogFromContext(c, 'user.deleted', 'user', userId, {
-      registration_state: projection?.registration_state,
+    await recordAdminOperationAudit(c, {
+      action: 'user.deleted',
+      resourceType: 'user',
+      resourceId: userId,
+      metadata: {
+        registration_state: projection?.registration_state,
+      },
+      endUser: { userId: userId },
     });
-    scheduleAdminAuditLog(c, 'user.deleted', userId, 'success');
 
     return c.json({
       success: true,
       message: 'User deleted successfully',
     });
   } catch (error) {
+    // A hold placed after the check above: the deletion stopped before anything was erased.
+    if (error instanceof AccountDeletionHeldError) {
+      return c.json(
+        {
+          error: 'legal_hold_active',
+          error_description: 'User is under legal hold and cannot be deleted',
+        },
+        409
+      );
+    }
     logSanitizedError('Admin user delete error', error);
     const writeFenceResponse = createTenantPlacementWriteFenceResponse(c, error);
     if (writeFenceResponse) return writeFenceResponse;
@@ -2344,6 +2633,17 @@ export async function adminUserRetryPiiHandler(c: Context<{ Bindings: Env }>) {
  * Delete user's PII data only.
  * DELETE /admin/users/:id/pii
  */
+const PII_ONLY_ERASURE_BLOCKER_DESCRIPTIONS: Record<PiiOnlyErasureBlocker, string> = {
+  identifier_change_in_progress:
+    'An identifier change of the user is in progress; retry once it has finished',
+  external_unlink_in_progress:
+    'An external identifier of the user is being unlinked; retry once it has finished',
+  guest_upgrade_in_progress:
+    'A guest registration of the user is in progress; retry once it has finished',
+  account_provisioning_pending:
+    'An account creation by an identity provider is pending; retry once it has finished',
+};
+
 export async function adminUserDeletePiiHandler(c: Context<{ Bindings: Env }>) {
   try {
     const userId = c.req.param('id')!;
@@ -2389,6 +2689,19 @@ export async function adminUserDeletePiiHandler(c: Context<{ Bindings: Env }>) {
       );
     }
 
+    // An identifier change under way, or an identity provider's account creation pending, still
+    // needs the values: the deletion waits for it (nothing is erased).
+    const blocker = await findPiiOnlyErasureBlocker(accountPii, { tenantId, userId });
+    if (blocker) {
+      return c.json(
+        {
+          error: blocker,
+          error_description: PII_ONLY_ERASURE_BLOCKER_DESCRIPTIONS[blocker],
+        },
+        409
+      );
+    }
+
     let body: { reason?: string; retention_days?: number } = {};
     try {
       body = await c.req.json();
@@ -2429,51 +2742,147 @@ export async function adminUserDeletePiiHandler(c: Context<{ Bindings: Env }>) {
       },
     });
 
-    await createCanonicalRuntimeUserWriter(
-      c,
+    // The whole erasure is one group input write: while it runs, the subject's service-group
+    // inputs read as unsettled, so no evaluation publishes a result taken mid-erasure (a failure
+    // leaves the boundary failed, as for any writer: fail closed until it is retried or accepted).
+    const { firstRevocation, secondRevocation, startedSince } = await withGroupInputWrite(
       accountCore,
       tenantId,
-      accountPii
-    ).syncFromRuntimeUser({
       userId,
-      tenantId,
-      active: Boolean(projection.active),
-      emailVerified: false,
-      phoneNumberVerified: false,
-      userType: userTypeFromAccountType(projection.account_type),
-      displayName: null,
-      sourceRef: 'admin:/users/pii',
-      piiFields: {
-        email: true,
-        phone_number: true,
-        name: true,
-        given_name: true,
-        family_name: true,
-        middle_name: true,
-        nickname: true,
-        preferred_username: true,
-        profile: true,
-        picture: true,
-        website: true,
-        gender: true,
-        birthdate: true,
-        zoneinfo: true,
-        locale: true,
-      },
-      sensitiveValues: buildCanonicalPiiDeletionPatch(),
-      addressJson: null,
-      customAttributesJson: null,
-    });
+      'pii_only_erasure',
+      async () => {
+        // Dynamic group memberships derived from the values being erased stop counting now.
+        await stopDynamicMembershipsForErasure(
+          accountCore,
+          { tenantId, userId },
+          c.env.REBAC_CACHE
+        );
+
+        // The addresses earlier webhook events kept, redacted (before the profile changes: the
+        // deletion's own notice that the address was removed is still delivered).
+        await redactEarlierWebhookEmailSnapshots(accountPii, { tenantId, userId });
+
+        await createCanonicalRuntimeUserWriter(
+          c,
+          accountCore,
+          tenantId,
+          accountPii
+        ).syncFromRuntimeUser({
+          userId,
+          tenantId,
+          active: Boolean(projection.active),
+          emailVerified: false,
+          phoneNumberVerified: false,
+          userType: userTypeFromAccountType(projection.account_type),
+          displayName: null,
+          sourceRef: 'admin:/users/pii',
+          piiFields: {
+            email: true,
+            phone_number: true,
+            name: true,
+            given_name: true,
+            family_name: true,
+            middle_name: true,
+            nickname: true,
+            preferred_username: true,
+            profile: true,
+            picture: true,
+            website: true,
+            gender: true,
+            birthdate: true,
+            zoneinfo: true,
+            locale: true,
+          },
+          sensitiveValues: buildCanonicalPiiDeletionPatch(),
+          addressJson: null,
+          customAttributesJson: null,
+        });
+        // The erasure below nulls the linked identities' stored provider tokens, after which their
+        // grants can no longer be revoked: ar-bridge revokes them first. Best-effort and time-limited:
+        // a revocation that fails or is slow never stops the deletion (its audit entry records it).
+        // A token a sign-in stores between that read and the erasure is erased unrevoked (no lock is
+        // shared with sign-ins; the window lasts at most the time limit).
+        const revocationLog = getLogger(c).module('ADMIN-USER');
+        const firstRevocation = await revokeUpstreamTokensBeforeErasure(
+          c.env,
+          accountPii,
+          { tenantId, userId },
+          revocationLog
+        );
+        // The values the writer only marked deleted, the linked identities' provider profile and
+        // tokens, the custom attributes and the screen response records (the tombstone written above
+        // keeps a later screen from recording new ones). The sign-in identifiers stay.
+        await eraseRetainedAccountPii(accountPii, accountCore, { tenantId, userId });
+        // The identifiers and identifier-source values imported for the account (the account stays;
+        // a step that needs one then has none).
+        await eraseAccountIdentifierValues(c.env, { tenantId, userId });
+        // An operation started since the check above keeps its values until it has finished: the
+        // deletion is not reported done (running it again then erases them). One that finished in
+        // the meantime is erased by a second pass (the erasure is idempotent).
+        const startedSince = await findPiiOnlyErasureBlocker(accountPii, { tenantId, userId });
+        let secondRevocation: typeof firstRevocation | null = null;
+        if (!startedSince) {
+          // A change finished in the meantime also kept its addresses in a webhook snapshot (the
+          // deletion's own removal notice stays, as above).
+          await redactEarlierWebhookEmailSnapshots(accountPii, { tenantId, userId });
+          // Tokens stored since the first pass (an identity provider's account creation finished,
+          // or a sign-in through a provider): revoked too. Without any, no call is made.
+          secondRevocation = await revokeUpstreamTokensBeforeErasure(
+            c.env,
+            accountPii,
+            { tenantId, userId },
+            revocationLog
+          );
+          await eraseRetainedAccountPii(accountPii, accountCore, { tenantId, userId });
+          await eraseAccountIdentifierValues(c.env, { tenantId, userId });
+        }
+        // Again after the erasure (a publication racing it is made stale too), then the subject's
+        // service groups are evaluated on what is left; until that publishes, none counts.
+        await stopDynamicMembershipsForErasure(
+          accountCore,
+          { tenantId, userId },
+          c.env.REBAC_CACHE
+        );
+        return { firstRevocation, secondRevocation, startedSince };
+      }
+    );
+    // After the boundary has settled (an evaluation inside it would only find it unsettled).
+    await reevaluateDynamicMembershipsAfterErasure(c.env, { tenantId, userId });
+    const upstreamTokenRevocation = mergeUpstreamTokenRevocationSummaries(
+      firstRevocation,
+      secondRevocation
+    );
 
     await invalidateUserCache(c.env, tenantId, userId);
-    await createAuditLogFromContext(c, 'user.pii_deleted', 'user', userId, {
+    // Recorded also when an operation holds part of it: the PII was erased.
+    const auditDetails = {
       reason: deletionReason,
       retention_days: retentionDays,
+      upstream_token_revocation: upstreamTokenRevocation,
+      ...(startedSince ? { retry_required: true, waiting_for: startedSince } : {}),
+    };
+    // A grant left valid at a provider (not revoked) is worth an administrator's look.
+    const revocationSettled =
+      upstreamTokenRevocation.status === 'no_tokens' ||
+      upstreamTokenRevocation.status === 'completed';
+    await recordAdminOperationAudit(c, {
+      action: 'user.pii_deleted',
+      resourceType: 'user',
+      resourceId: userId,
+      metadata: auditDetails,
+      severity: revocationSettled ? 'info' : 'warning',
+      endUser: { userId: userId },
     });
-    scheduleAdminAuditLog(c, 'user.pii_deleted', userId, 'success', {
-      reason: deletionReason,
-      retention_days: retentionDays,
-    });
+
+    if (startedSince) {
+      return c.json(
+        {
+          error: startedSince,
+          error_description: `${PII_ONLY_ERASURE_BLOCKER_DESCRIPTIONS[startedSince]} (PII was erased; run the deletion again then)`,
+        },
+        409
+      );
+    }
 
     return c.json({
       success: true,

@@ -1,19 +1,36 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { Hono } from 'hono';
 import type { Env } from '@authrim/ar-lib-core';
-const mocks = vi.hoisted(() => ({ read: vi.fn(), detail: vi.fn() }));
+const mocks = vi.hoisted(() => {
+  class SnapshotExpired extends Error {}
+  class OrderMismatch extends Error {}
+  return {
+    read: vi.fn(),
+    detail: vi.fn(),
+    newest: vi.fn(),
+    SnapshotExpired,
+    OrderMismatch,
+  };
+});
 vi.mock('@authrim/ar-lib-core/services/log-iceberg-read', () => ({
   readLogIcebergDataset: mocks.read,
+  readLogIcebergNewestFirstPage: mocks.newest,
+  LogIcebergSnapshotExpiredError: mocks.SnapshotExpired,
+  LogIcebergOrderMismatchError: mocks.OrderMismatch,
   loadLogIcebergProtectedDetail: mocks.detail,
 }));
 import {
   createLogReadAdapter,
   cursorText,
+  archiveEquals,
+  LOG_READ_COST_HEADERS,
   logCoverageHeaders,
+  logReadCostHeaders,
   logDetailWindow,
   readLogProtectedDetail,
 } from '../log-read-adapter';
 import {
+  LogQueryCursorExpiredError,
   LogQueryIncompleteError,
   LogQueryInvalidRequestError,
   logQueryErrorResponse,
@@ -51,6 +68,8 @@ const rows = [
 ];
 beforeEach(() => {
   vi.clearAllMocks();
+  // Newest-first is unavailable unless a test turns it on: the window is read instead.
+  mocks.newest.mockResolvedValue(null);
   mocks.read.mockResolvedValue({
     rows,
     hasArchive: true,
@@ -311,6 +330,71 @@ describe('Iceberg read adapter integration', () => {
     app.get('/', (c) => logQueryErrorResponse(c, new LogQueryIncompleteError())!);
     expect((await app.request('/')).status).toBe(503);
   });
+  it('keeps the failure reason as a code for the Worker log, never for the client', async () => {
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const loggedText = () => logged.mock.calls.map((call) => call.map(String).join(' ')).join('\n');
+    const read = () =>
+      createLogReadAdapter({ env, tenantId: 't', dataset: 'core.event_log' }).adapter;
+    // Core names its failure with a code; the code is the reason.
+    mocks.read.mockRejectedValueOnce(new Error('log_iceberg_read_watermark_lineage_incomplete'));
+    await expect(read().query('SELECT id FROM event_log')).rejects.toMatchObject({
+      reason: 'log_iceberg_read_watermark_lineage_incomplete',
+      message: 'Log results are incomplete. Narrow the time range or retry later.',
+    });
+    // Plain words are kept, with the cause chain; a URL, a quote or a long token is not.
+    mocks.read.mockRejectedValueOnce(
+      new Error('Iceberg catalog read failed', {
+        cause: new Error('D1_ERROR: no such table: log_iceberg_outbox: SQLITE_ERROR'),
+      })
+    );
+    await expect(read().query('SELECT id FROM event_log')).rejects.toMatchObject({
+      reason:
+        'Iceberg catalog read failed <- D1_ERROR: no such table: log_iceberg_outbox: SQLITE_ERROR',
+    });
+    mocks.read.mockRejectedValueOnce(new TypeError('fetch failed: https://catalog/secret-token'));
+    await expect(read().query('SELECT id FROM event_log')).rejects.toMatchObject({
+      reason: 'TypeError(redacted)',
+    });
+    mocks.read.mockRejectedValueOnce(new Error(`token ${'A'.repeat(24)} rejected`));
+    await expect(read().query('SELECT id FROM event_log')).rejects.toMatchObject({
+      reason: 'Error(redacted)',
+    });
+    mocks.read.mockRejectedValueOnce(new Error("value 'x' is unexpected"));
+    await expect(read().query('SELECT id FROM event_log')).rejects.toMatchObject({
+      reason: 'Error(redacted)',
+    });
+    // Our own checks name theirs.
+    mocks.read.mockResolvedValueOnce({
+      rows: [{ id: 'x', tenant_id: 'other' }],
+      hasArchive: false,
+      consistency: 'snapshot',
+      pendingDeliveries: 0,
+    });
+    await expect(read().query('SELECT id FROM event_log')).rejects.toMatchObject({
+      reason: 'row_tenant_or_id',
+    });
+    expect(logged).not.toHaveBeenCalled();
+    // The response mapper logs the code with the path; the body stays generic.
+    const app = new Hono();
+    app.get(
+      '/api/admin/audit-logs',
+      (c) =>
+        logQueryErrorResponse(c, new LogQueryIncompleteError('log_iceberg_catalog_unavailable')) ??
+        c.text('unmapped', 500)
+    );
+    const response = await app.request('/api/admin/audit-logs?start_date=2026-01-01');
+    expect(response.status).toBe(503);
+    expect(await response.json()).toEqual({
+      error: 'log_query_incomplete',
+      error_description: 'Log results are incomplete. Narrow the time range or retry later.',
+      complete: false,
+    });
+    expect(logged).toHaveBeenCalledTimes(1);
+    expect(loggedText()).toContain('log_iceberg_catalog_unavailable');
+    expect(loggedText()).toContain('/api/admin/audit-logs');
+    expect(loggedText()).not.toContain('start_date');
+    logged.mockRestore();
+  });
   it('loads protected detail only through the explicit separate API and sanitizes failures', async () => {
     const read = createLogReadAdapter({ env, tenantId: 't', dataset: 'core.event_log' });
     await read.adapter.query('SELECT id FROM event_log');
@@ -330,5 +414,348 @@ describe('Iceberg read adapter integration', () => {
         eventId: 'x',
       })
     ).rejects.toThrow('Log results are incomplete');
+  });
+});
+
+describe('newest-first listing pages', () => {
+  const sql =
+    'SELECT id,created_at FROM event_log WHERE tenant_id=? ORDER BY created_at DESC LIMIT ? OFFSET ?';
+  const chunk = (
+    rowsIn: typeof rows,
+    over: Partial<{
+      hasMore: boolean;
+      snapshotId: string | null;
+      filesRead: number;
+      filesTotal: number;
+      filesSkipped: number;
+      filesDictionarySkipped: number;
+      dictionaryFallbacks: number;
+    }> = {}
+  ) => ({
+    rows: rowsIn,
+    hasMore: false,
+    last: { at: 2000, id: 'a' },
+    snapshotId: '7',
+    consistency: 'eventual',
+    pendingDeliveries: 0,
+    filesRead: 1,
+    filesTotal: 3,
+    filesSkipped: 1,
+    filesDictionarySkipped: 1,
+    dictionaryFallbacks: 0,
+    meter: { requests: 4, bytes: 1000, summaryCacheHits: 2, summaryLaneMs: 5, dictionaryLaneMs: 7 },
+    ...over,
+  });
+  const make = (cursor?: string) =>
+    createLogReadAdapter({
+      env,
+      tenantId: 't',
+      dataset: 'core.event_log',
+      page: { limit: 1, scope: 'scope', ...(cursor ? { cursor } : {}) },
+    });
+
+  it('reads only the newest chunk and pins the snapshot in the next cursor', async () => {
+    mocks.newest.mockResolvedValue(chunk(rows.slice(0, 2), { hasMore: true }));
+    const view = make();
+    expect(await view.adapter.query(sql, ['t', 1, 0])).toEqual([{ id: 'c', created_at: 3000 }]);
+    expect(mocks.read).not.toHaveBeenCalled();
+    expect(mocks.newest.mock.calls[0][1]).toMatchObject({ limit: 2, tenantId: 't' });
+    expect(view.pagination()).toMatchObject({
+      has_more: true,
+      next_cursor: cursorText({ v: 2, scope: 'scope', at: 3000, id: 'c', snapshotId: '7' }),
+    });
+  });
+
+  it('hands the equality filters to the archive read, in both the newest-first and window paths', async () => {
+    mocks.newest.mockResolvedValue(chunk(rows.slice(0, 2)));
+    const equals = { subject_id: ['u1'], action: ['signin'] };
+    const view = createLogReadAdapter({
+      env,
+      tenantId: 't',
+      dataset: 'core.event_log',
+      page: { limit: 1, scope: 'scope' },
+      equals,
+    });
+    await view.adapter.query(sql, ['t', 1, 0]);
+    expect(mocks.newest.mock.calls[0][1]).toMatchObject({ equals });
+    // A v1 cursor reads by window; the window read carries the same filters.
+    const v1 = createLogReadAdapter({
+      env,
+      tenantId: 't',
+      dataset: 'core.event_log',
+      page: {
+        limit: 1,
+        scope: 'scope',
+        cursor: cursorText({ v: 1, scope: 'scope', at: 3000, id: 'c' }),
+      },
+      equals,
+    });
+    await v1.adapter.query(sql, ['t', 1, 0]);
+    expect(mocks.read.mock.calls.at(-1)?.[1]).toMatchObject({ equals });
+  });
+
+  it('sends no filter key when none is given', async () => {
+    mocks.newest.mockResolvedValue(chunk(rows.slice(0, 2)));
+    await make().adapter.query(sql, ['t', 1, 0]);
+    expect(mocks.newest.mock.calls[0][1]).not.toHaveProperty('equals');
+  });
+
+  it('builds filters from the values that are present only', () => {
+    expect(archiveEquals({ subject_id: ['u'], action: undefined, result: [] })).toEqual({
+      subject_id: ['u'],
+    });
+    expect(archiveEquals({ action: undefined })).toBeUndefined();
+    // Values the reader would refuse stay with the SQL filter.
+    expect(archiveEquals({ action: ['x'.repeat(513)], subject_id: ['u'], result: [''] })).toEqual({
+      subject_id: ['u'],
+    });
+    expect(
+      archiveEquals({ action: Array.from({ length: 101 }, (_, i) => `a${i}`) })
+    ).toBeUndefined();
+  });
+
+  it('continues from the cursor position and the pinned snapshot; v1 cursors continue by window', async () => {
+    mocks.newest.mockResolvedValue(chunk([rows[1], rows[2]]));
+    const v2 = make(cursorText({ v: 2, scope: 'scope', at: 3000, id: 'c', snapshotId: '7' }));
+    await v2.adapter.query(sql, ['t', 1, 0]);
+    expect(mocks.newest.mock.calls[0][1]).toMatchObject({
+      after: { at: 3000, id: 'c' },
+      snapshotId: '7',
+    });
+    // A v1 cursor continues by window: its position may not be an archive event_at.
+    const v1 = make(cursorText({ v: 1, scope: 'scope', at: 3000, id: 'c' }));
+    await v1.adapter.query(sql, ['t', 1, 0]);
+    expect(mocks.newest).toHaveBeenCalledTimes(1);
+    expect(mocks.read).toHaveBeenCalledTimes(1);
+  });
+
+  it('asks for more rows while the view filters leave too few, then stops', async () => {
+    mocks.newest
+      .mockResolvedValueOnce(chunk([rows[0]], { hasMore: true }))
+      .mockResolvedValueOnce(chunk([rows[1], rows[2]]));
+    const view = createLogReadAdapter({
+      env,
+      tenantId: 't',
+      dataset: 'core.event_log',
+      page: { limit: 1, scope: 'scope' },
+    });
+    const filtered =
+      "SELECT id,created_at FROM event_log WHERE tenant_id=? AND id<>'c' ORDER BY created_at DESC LIMIT ? OFFSET ?";
+    expect(await view.adapter.query(filtered, ['t', 1, 0])).toEqual([
+      { id: 'b', created_at: 3000 },
+    ]);
+    expect(mocks.newest).toHaveBeenCalledTimes(2);
+    expect(mocks.newest.mock.calls[1][1]).toMatchObject({
+      after: { at: 2000, id: 'a' },
+      snapshotId: '7',
+      limit: 4,
+    });
+  });
+
+  it('sums the archive read cost over its rounds and sets numeric response headers', async () => {
+    mocks.newest
+      .mockResolvedValueOnce(
+        chunk([rows[0]], {
+          hasMore: true,
+          filesRead: 1,
+          filesSkipped: 2,
+          filesDictionarySkipped: 3,
+          dictionaryFallbacks: 4,
+          filesTotal: 10,
+        })
+      )
+      .mockResolvedValueOnce(
+        chunk([rows[1], rows[2]], {
+          filesRead: 20,
+          filesSkipped: 30,
+          filesDictionarySkipped: 40,
+          dictionaryFallbacks: 50,
+          filesTotal: 100,
+        })
+      );
+    const headers = new Map<string, string>();
+    const view = createLogReadAdapter({
+      env,
+      tenantId: 't',
+      dataset: 'core.event_log',
+      page: { limit: 1, scope: 'scope' },
+      onReadCost: logReadCostHeaders({
+        header: (name: string, value: string) => headers.set(name, value),
+      } as never),
+    });
+    const filtered =
+      "SELECT id,created_at FROM event_log WHERE tenant_id=? AND id<>'c' ORDER BY created_at DESC LIMIT ? OFFSET ?";
+    await view.adapter.query(filtered, ['t', 1, 0]);
+    expect([...headers.keys()].sort()).toEqual([...LOG_READ_COST_HEADERS].sort());
+    expect(Object.fromEntries(headers)).toMatchObject({
+      'X-Authrim-Log-Read-Rounds': '2',
+      'X-Authrim-Log-Read-Requests': '8',
+      'X-Authrim-Log-Read-Bytes': '2000',
+      'X-Authrim-Log-Read-Files-Total': '110',
+      'X-Authrim-Log-Read-Files-Read': '21',
+      'X-Authrim-Log-Read-Files-Skipped': '32',
+      'X-Authrim-Log-Read-Files-Dictionary-Skipped': '43',
+      'X-Authrim-Log-Read-Dictionary-Fallbacks': '54',
+      'X-Authrim-Log-Read-Summary-Cache-Hits': '4',
+      'X-Authrim-Log-Read-Summary-Lane-Ms': '10',
+      'X-Authrim-Log-Read-Dictionary-Lane-Ms': '14',
+    });
+    for (const [name, value] of headers)
+      if (name.startsWith('X-Authrim-Log-Read-')) expect(value).toMatch(/^\d+$/);
+  });
+
+  it('sets no read-cost headers for a window read', async () => {
+    const headers = new Map<string, string>();
+    mocks.read.mockResolvedValue({
+      rows: rows.slice(0, 2),
+      hasArchive: true,
+      consistency: 'eventual',
+      pendingDeliveries: 0,
+    });
+    const v1 = createLogReadAdapter({
+      env,
+      tenantId: 't',
+      dataset: 'core.event_log',
+      page: {
+        limit: 1,
+        scope: 'scope',
+        cursor: cursorText({ v: 1, scope: 'scope', at: 3000, id: 'c' }),
+      },
+      onReadCost: logReadCostHeaders({
+        header: (name: string, value: string) => headers.set(name, value),
+      } as never),
+    });
+    expect(await v1.adapter.query(sql, ['t', 1, 0])).toHaveLength(1);
+    expect([...headers.keys()]).toEqual([]);
+  });
+
+  it('keeps the read cost out of the coverage and reports it only for a finished page', async () => {
+    mocks.newest.mockResolvedValue(chunk(rows.slice(0, 2)));
+    const view = createLogReadAdapter({
+      env,
+      tenantId: 't',
+      dataset: 'core.event_log',
+      page: { limit: 1, scope: 'scope' },
+    });
+    await view.adapter.query(sql, ['t', 1, 0]);
+    expect(Object.keys(view.coverage() ?? {}).sort()).toEqual([
+      'complete',
+      'consistency',
+      'pending_deliveries',
+    ]);
+    // A later round that fails reports no cost: the earlier round alone would understate it.
+    mocks.newest
+      .mockReset()
+      .mockResolvedValueOnce(chunk([rows[0]], { hasMore: true }))
+      .mockRejectedValueOnce(new Error('budget'));
+    const costs: unknown[] = [];
+    const failing = createLogReadAdapter({
+      env,
+      tenantId: 't',
+      dataset: 'core.event_log',
+      page: { limit: 1, scope: 'scope' },
+      onReadCost: (meter) => costs.push(meter),
+    });
+    const filtered =
+      "SELECT id,created_at FROM event_log WHERE tenant_id=? AND id<>'c' ORDER BY created_at DESC LIMIT ? OFFSET ?";
+    await expect(failing.adapter.query(filtered, ['t', 1, 0])).rejects.toBeTruthy();
+    expect(costs).toEqual([]);
+  });
+
+  it('maps an expired snapshot to a 410 and never falls back to another snapshot', async () => {
+    mocks.newest.mockRejectedValue(new mocks.SnapshotExpired('gone'));
+    const view = make(cursorText({ v: 2, scope: 'scope', at: 3000, id: 'c', snapshotId: '7' }));
+    await expect(view.adapter.query(sql, ['t', 1, 0])).rejects.toBeInstanceOf(
+      LogQueryCursorExpiredError
+    );
+    expect(mocks.read).not.toHaveBeenCalled();
+    const app = new Hono();
+    app.get('/', (c) => logQueryErrorResponse(c, new LogQueryCursorExpiredError()) as Response);
+    const response = await app.request('/');
+    expect(response.status).toBe(410);
+    expect(await response.json()).toMatchObject({ error: 'cursor_expired' });
+  });
+
+  it('does not expire a pinned cursor for queries that are not listing pages (COUNT)', async () => {
+    const pinned = cursorText({ v: 2, scope: 'scope', at: 3000, id: 'c', snapshotId: '7' });
+    const view = make(pinned);
+    expect(
+      await view.adapter.query('SELECT COUNT(*) AS n FROM event_log WHERE tenant_id=?', ['t'])
+    ).toEqual([{ n: 3 }]);
+    expect(mocks.newest).not.toHaveBeenCalled();
+  });
+
+  it('falls back to the window when filters exhaust the newest-first rounds on a first page', async () => {
+    mocks.newest.mockImplementation(async () => chunk([rows[0]], { hasMore: true }));
+    const filtered =
+      "SELECT id,created_at FROM event_log WHERE tenant_id=? AND id='zz' ORDER BY created_at DESC LIMIT ? OFFSET ?";
+    const view = make();
+    mocks.read.mockResolvedValue({
+      rows: [],
+      hasArchive: false,
+      consistency: 'snapshot',
+      pendingDeliveries: 0,
+    });
+    expect(await view.adapter.query(filtered, ['t', 1, 0])).toEqual([]);
+    expect(mocks.newest).toHaveBeenCalledTimes(12);
+    // The abandoned attempt's rows are not credited to the archive; the window read had none.
+    expect(view.hasArchive()).toBe(false);
+    expect(mocks.read).toHaveBeenCalledTimes(1);
+    const pinned = cursorText({ v: 2, scope: 'scope', at: 3000, id: 'c', snapshotId: '7' });
+    await expect(make(pinned).adapter.query(filtered, ['t', 1, 0])).rejects.toBeInstanceOf(
+      LogQueryIncompleteError
+    );
+  });
+
+  it('never reads another snapshot when a pinned cursor cannot be read newest first', async () => {
+    const pinned = cursorText({ v: 2, scope: 'scope', at: 3000, id: 'c', snapshotId: '7' });
+    mocks.newest.mockResolvedValue(null);
+    await expect(make(pinned).adapter.query(sql, ['t', 1, 0])).rejects.toBeInstanceOf(
+      LogQueryCursorExpiredError
+    );
+    mocks.newest.mockRejectedValue(new mocks.OrderMismatch('mismatch'));
+    await expect(make(pinned).adapter.query(sql, ['t', 1, 0])).rejects.toBeInstanceOf(
+      LogQueryCursorExpiredError
+    );
+    expect(mocks.read).not.toHaveBeenCalled();
+  });
+
+  it('reads the whole window when the view and the archive order rows by different instants', async () => {
+    mocks.newest.mockRejectedValue(new mocks.OrderMismatch('mismatch'));
+    const view = make();
+    expect(await view.adapter.query(sql, ['t', 1, 0])).toEqual([{ id: 'c', created_at: 3000 }]);
+    expect(mocks.read).toHaveBeenCalledTimes(1);
+    expect(view.pagination()?.next_cursor).toBe(
+      cursorText({ v: 1, scope: 'scope', at: 3000, id: 'c' })
+    );
+  });
+
+  it('accepts a composite pin of the hot and cold snapshots, and nothing like it', () => {
+    const pin = (snapshotId: string) =>
+      make(cursorText({ v: 2, scope: 'scope', at: 3000, id: 'c', snapshotId }));
+    expect(() => pin('c1.7.55.1a2b')).not.toThrow();
+    expect(() => pin('c1.-.-.zz')).not.toThrow();
+    // The R2 SQL composite pin carries the completed-day digest alone.
+    expect(() => pin('r2sql.1a2b')).not.toThrow();
+    for (const bad of ['r2sql.', 'r2sql.ZZ', 'r2sql.123456789', 'r2sql.1a.2b'])
+      expect(() => pin(bad)).toThrow(LogQueryInvalidRequestError);
+    for (const bad of [
+      'c1.7.55',
+      'c1.7.55.',
+      'c1.x.55.zz',
+      'c2.7.55.zz',
+      'c1.7.55.ZZ',
+      'c1.7.55.123456789',
+    ])
+      expect(() => pin(bad)).toThrow(LogQueryInvalidRequestError);
+  });
+
+  it('rejects a malformed snapshot pin', () => {
+    expect(() =>
+      make(cursorText({ v: 2, scope: 'scope', at: 3000, id: 'c', snapshotId: '../x' }))
+    ).toThrow(LogQueryInvalidRequestError);
+    expect(() =>
+      make(cursorText({ v: 1, scope: 'scope', at: 3000, id: 'c', snapshotId: '7' }))
+    ).toThrow(LogQueryInvalidRequestError);
   });
 });

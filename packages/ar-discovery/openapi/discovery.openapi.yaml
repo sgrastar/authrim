@@ -1,7 +1,7 @@
 openapi: 3.2.0
 info:
   title: Authrim Discovery API
-  version: 0.5.0
+  version: 0.5.1
   summary: OIDC/OAuth metadata and JWKS endpoints.
   description: >
     Initial OpenAPI contract for `@authrim/ar-discovery`.
@@ -44,6 +44,49 @@ paths:
       responses:
         '200':
           $ref: '#/components/responses/ProbeHealth'
+  /.well-known/webauthn:
+    get:
+      tags:
+        - Discovery
+      operationId: getWebauthnRelatedOrigins
+      summary: Return explicitly configured WebAuthn related origins.
+      description: >-
+        Publishes the sorted, deduplicated union of origins explicitly opted in by enabled
+        RP clients in this tenant. New and existing clients default to off. The hostname
+        serving this document is the shared WebAuthn RP ID. Responses use Cache-Control:
+        no-store. This document does not grant OAuth access or share login sessions.
+      responses:
+        '200':
+          description: Explicitly trusted related origins.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [origins]
+                properties:
+                  origins:
+                    type: array
+                    items:
+                      type: string
+                      format: uri
+        '404':
+          description: No enabled RP has opted in.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    const: not_found
+        '503':
+          description: Related origins could not be loaded safely.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    const: temporarily_unavailable
   /.well-known/openid-configuration:
     get:
       tags:
@@ -115,6 +158,22 @@ paths:
       responses:
         '200':
           $ref: '#/components/responses/JWKS'
+  /.well-known/passkey-endpoints:
+    get:
+      tags:
+        - Discovery
+      summary: Return the W3C passkey endpoints for this origin.
+      description: >-
+        W3C A Well-Known URL for Passkey Endpoints. Both URLs point at the placement of the
+        published account page that shows the passkey list, on the request host. Published only
+        while the tenant allows passkey sign-in, the account page is enabled and shows the passkey
+        list to everyone, and the Router serves the account page on the host (Login UI path proxy
+        on); otherwise 404.
+      responses:
+        '200':
+          $ref: '#/components/responses/PasskeyEndpoints'
+        '404':
+          $ref: '#/components/responses/PasskeyEndpointsNotFound'
 components:
   responses:
     SettingsUnavailable:
@@ -217,6 +276,33 @@ components:
             links:
               - rel: http://openid.net/specs/connect/1.0/issuer
                 href: https://auth.example.com
+    PasskeyEndpoints:
+      description: Where to create and manage passkeys for this origin.
+      headers:
+        Cache-Control:
+          schema:
+            type: string
+          example: public, max-age=300
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/PasskeyEndpointsResponse'
+          example:
+            enroll: https://auth.example.com/account#passkeys
+            manage: https://auth.example.com/account#passkeys
+    PasskeyEndpointsNotFound:
+      description: Passkey sign-in or the account page is disabled for the tenant.
+      content:
+        application/json:
+          schema:
+            type: object
+            required:
+              - error
+            properties:
+              error:
+                type: string
+              message:
+                type: string
     JWKS:
       description: Successful JSON response.
       content:
@@ -577,6 +663,18 @@ components:
               href:
                 type: string
                 format: uri
+    PasskeyEndpointsResponse:
+      type: object
+      required:
+        - enroll
+        - manage
+      properties:
+        enroll:
+          type: string
+          format: uri
+        manage:
+          type: string
+          format: uri
     JwksResponse:
       type: object
       required:

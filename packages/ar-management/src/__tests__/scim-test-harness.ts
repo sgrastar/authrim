@@ -17,6 +17,28 @@ import { Hono } from 'hono';
 import type { Env } from '@authrim/ar-lib-core/types/env';
 import scimApp from '../scim';
 import { installGroupBoundaryFixture } from './helpers/group-boundary-fixture';
+import {
+  installCanonicalGroupFixture,
+  type CanonicalGroupFixture,
+} from './helpers/canonical-group-fixture';
+
+/** A mock user's account lifecycle: deactivated is deprovisioned (as the writer makes it), deleted only once deleted. */
+function mockAccountLifecycle(user: { active?: number; lifecycle_state?: string }): string {
+  if (user.lifecycle_state === 'deleted') return 'deleted';
+  return user.active === 0 ? 'deprovisioned' : 'active';
+}
+
+// SCIM audit logs the routes start without awaiting them (logScimAudit; the requests carry no
+// executionCtx for waitUntil). They log through the real ar-lib-core logger, so each test waits for
+// them; a log that lands after the file's last test reaches Vitest while the worker is closing and
+// fails the run as an unhandled error.
+const backgroundAudit = vi.hoisted(() => ({ pending: [] as Promise<unknown>[] }));
+
+async function settleBackgroundAudit(): Promise<void> {
+  while (backgroundAudit.pending.length > 0) {
+    await Promise.allSettled(backgroundAudit.pending.splice(0));
+  }
+}
 
 const canonicalRuntimeState = vi.hoisted(() => ({
   users: new Map<string, any>(),
@@ -132,6 +154,8 @@ const accountRemovalState = vi.hoisted(() => ({
   ready: vi.fn(),
   attempt: vi.fn(),
   erase: vi.fn(),
+  fence: vi.fn(async () => undefined),
+  unfinished: vi.fn(async () => false),
 }));
 
 vi.mock('../cross-shard-account-list', () => ({
@@ -247,6 +271,9 @@ vi.mock('../account-directory-removal-producer', () => ({
   markAccountDirectoryRemovalsReady: accountRemovalState.ready,
   attemptImmediateAccountDirectoryRemovals: accountRemovalState.attempt,
   eraseAccountPiiAfterDirectoryRemovalPrepared: accountRemovalState.erase,
+  fenceAccountDeletion: accountRemovalState.fence,
+  hasUnfinishedAccountDeletion: accountRemovalState.unfinished,
+  AccountDeletionHeldError: class AccountDeletionHeldError extends Error {},
 }));
 
 vi.mock('../scim-identifier-replacement', () => ({
@@ -582,6 +609,11 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
   const applyRuntimeUserInput = (input: any) => canonicalRuntimeState.apply(input);
   return {
     ...actual,
+    createAuditLog: (...args: Parameters<typeof actual.createAuditLog>) => {
+      const write = actual.createAuditLog(...args);
+      backgroundAudit.pending.push(write);
+      return write;
+    },
     invalidateUserCache: vi.fn().mockResolvedValue(undefined),
     getTenantIdFromContext: vi.fn(() => tenantState.tenantId),
     createAuthContextFromHono: vi.fn((c: any, tenantId = 'default') => ({
@@ -706,8 +738,10 @@ export interface ScimTestHarness {
   readonly app: Hono;
   readonly env: Partial<Env>;
   readonly users: Map<string, any>;
+  /** The canonical `groups` rows by id (read at each access), `name` being the display name. */
   readonly groups: Map<string, any>;
-  readonly userRoles: Map<string, any[]>;
+  /** The canonical group tables (SQLite) the routes read and write. */
+  readonly canonicalGroups: CanonicalGroupFixture;
   readonly customClaimSchemas: Array<Record<string, unknown>>;
   readonly sessionRevocationStates: Map<
     string,
@@ -736,8 +770,6 @@ export function describeScimTestHarness(
     let app: Hono;
     let mockEnv: Partial<Env>;
     let mockUsers: Map<string, any>;
-    let mockGroups: Map<string, any>;
-    let mockUserRoles: Map<string, any[]>;
     let mockCustomClaimSchemas: Array<Record<string, unknown>>;
     let sessionRevocationStates: Map<
       string,
@@ -779,7 +811,12 @@ export function describeScimTestHarness(
     }
 
     let groupBoundaries: ReturnType<typeof installGroupBoundaryFixture>;
-    afterEach(() => groupBoundaries?.close());
+    let canonicalGroups: CanonicalGroupFixture;
+    afterEach(async () => {
+      await settleBackgroundAudit();
+      groupBoundaries?.close();
+      canonicalGroups?.close();
+    });
 
     beforeEach(() => {
       vi.clearAllMocks();
@@ -815,8 +852,6 @@ export function describeScimTestHarness(
       tenantState.tenantId = 'default';
       mockUsers = new Map();
       canonicalRuntimeState.users = mockUsers;
-      mockGroups = new Map();
-      mockUserRoles = new Map();
       mockCustomClaimSchemas = [];
       sessionRevocationStates = new Map();
       endedSessionsOnTransition = [];
@@ -854,14 +889,6 @@ export function describeScimTestHarness(
         updated_at: jan16,
       });
 
-      mockGroups.set('group-001', {
-        id: 'group-001',
-        name: 'Administrators',
-        description: 'Admin group',
-        external_id: 'ext-grp-001',
-        created_at: jan10,
-      });
-
       // Mock database
       mockEnv = {
         DB: {
@@ -874,15 +901,21 @@ export function describeScimTestHarness(
                 return {
                   first: vi.fn().mockImplementation(async () => {
                     if (sql.includes('FROM identity_accounts')) {
-                      const userId = sql.includes('legacy_user_id = ?') ? args[0] : args[0];
+                      const userId = sql.includes('legacy_user_id = ?')
+                        ? args[0]
+                        : String(args[0]).replace(/^account:/, '');
                       const user = mockUsers.get(userId);
                       if (!user) return null;
                       return {
                         id: `account:${user.id}`,
                         tenant_id: user.tenant_id || 'default',
                         account_type: 'user',
-                        lifecycle_state: user.active === 0 ? 'deleted' : 'active',
-                        subject_lifecycle_state: user.active === 0 ? 'deleted' : 'active',
+                        lifecycle_state: mockAccountLifecycle(
+                          user as { active?: number; lifecycle_state?: string }
+                        ),
+                        subject_lifecycle_state: mockAccountLifecycle(
+                          user as { active?: number; lifecycle_state?: string }
+                        ),
                         directory_publication_state: 'active',
                         legacy_user_id: user.id,
                         primary_subject_id: `subject:${user.id}`,
@@ -918,16 +951,6 @@ export function describeScimTestHarness(
                     if (sql.includes('SELECT COUNT(*) as total')) {
                       if (sql.includes('users') || sql.includes('users_core'))
                         return { total: mockUsers.size };
-                      if (sql.includes('roles')) return { total: mockGroups.size };
-                    }
-                    if (sql.includes('SELECT * FROM roles WHERE id = ?')) {
-                      return mockGroups.get(args[0]) || null;
-                    }
-                    if (sql.includes('SELECT id FROM roles WHERE name = ?')) {
-                      for (const group of mockGroups.values()) {
-                        if (group.name === args[0]) return { id: group.id };
-                      }
-                      return null;
                     }
                     return null;
                   }),
@@ -941,7 +964,9 @@ export function describeScimTestHarness(
                           id: `account:${user.id}`,
                           tenant_id: user.tenant_id || 'default',
                           account_type: 'user',
-                          lifecycle_state: user.active === 0 ? 'deleted' : 'active',
+                          lifecycle_state: mockAccountLifecycle(
+                            user as { active?: number; lifecycle_state?: string }
+                          ),
                           legacy_user_id: user.id,
                           primary_subject_id: `subject:${user.id}`,
                           display_label: null,
@@ -989,23 +1014,6 @@ export function describeScimTestHarness(
                           field_value,
                         }));
                       return { results };
-                    }
-                    if (sql.includes('FROM user_roles ur')) {
-                      const userId = args[1];
-                      const results = [...mockUserRoles.entries()].flatMap(([roleId, members]) => {
-                        if (!members.some((member) => member.user_id === userId)) return [];
-                        const role = mockGroups.get(roleId);
-                        return role ? [{ id: role.id, name: role.name }] : [];
-                      });
-                      return { results };
-                    }
-                    if (sql.includes('SELECT * FROM roles')) {
-                      return { results: Array.from(mockGroups.values()) };
-                    }
-                    if (sql.includes('SELECT ur.user_id')) {
-                      const roleId = args[0];
-                      const members = mockUserRoles.get(roleId) || [];
-                      return { results: members };
                     }
                     return { results: [] };
                   }),
@@ -1076,45 +1084,6 @@ export function describeScimTestHarness(
                       if (user?.custom_fields) {
                         delete user.custom_fields[args[2]];
                       }
-                      return { success: true };
-                    }
-                    if (sql.includes('INSERT INTO roles')) {
-                      const groupId = args[0];
-                      mockGroups.set(groupId, {
-                        id: groupId,
-                        tenant_id: args[1],
-                        name: args[2],
-                        description: args[3],
-                        external_id: args[5],
-                        created_at: args[6],
-                      });
-                      return { success: true };
-                    }
-                    if (sql.includes('UPDATE roles SET')) {
-                      const groupId = sql.includes('tenant_id = ?')
-                        ? args[args.length - 2]
-                        : args[args.length - 1];
-                      const group = mockGroups.get(groupId);
-                      if (group) {
-                        group.name = args[0];
-                        group.description = args[1];
-                      }
-                      return { success: true };
-                    }
-                    if (sql.includes('DELETE FROM roles')) {
-                      mockGroups.delete(args[0]);
-                      return { success: true };
-                    }
-                    if (sql.includes('DELETE FROM user_roles')) {
-                      mockUserRoles.delete(args[0]);
-                      return { success: true };
-                    }
-                    if (sql.includes('INSERT INTO user_roles')) {
-                      const userId = args[0];
-                      const roleId = args[1];
-                      const members = mockUserRoles.get(roleId) || [];
-                      members.push({ user_id: userId, email: mockUsers.get(userId)?.email });
-                      mockUserRoles.set(roleId, members);
                       return { success: true };
                     }
                     return { success: true };
@@ -1349,6 +1318,13 @@ export function describeScimTestHarness(
 
       if (!mockEnv.DB) throw new Error('scim_core_fixture_missing');
       groupBoundaries = installGroupBoundaryFixture(mockEnv.DB);
+      canonicalGroups = installCanonicalGroupFixture(mockEnv.DB);
+      canonicalGroups.seedGroup({
+        id: 'group-001',
+        displayName: 'Administrators',
+        externalId: 'ext-grp-001',
+        createdAt: jan10 * 1000,
+      });
 
       // Create Hono app with mock environment binding
       app = new Hono();
@@ -1381,10 +1357,10 @@ export function describeScimTestHarness(
         return mockUsers;
       },
       get groups() {
-        return mockGroups;
+        return canonicalGroups.groups();
       },
-      get userRoles() {
-        return mockUserRoles;
+      get canonicalGroups() {
+        return canonicalGroups;
       },
       get customClaimSchemas() {
         return mockCustomClaimSchemas;

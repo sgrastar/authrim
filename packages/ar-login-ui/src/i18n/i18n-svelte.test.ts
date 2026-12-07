@@ -2,7 +2,7 @@ import { get } from 'svelte/store';
 import { afterEach, describe, expect, it } from 'vitest';
 import { LL, setLocale } from './i18n-svelte';
 import type { Locales } from './i18n-types';
-import { LOGIN_UI_LOCALES } from '$lib/i18n/locales';
+import { LOGIN_UI_LOCALES } from '#lib/i18n/locales.js';
 
 const persistentSurfaceKeys = [
 	'app_subtitle',
@@ -20,7 +20,6 @@ const persistentSurfaceKeys = [
 	'login_createAccount',
 	'register_alreadyHaveAccount',
 	'account_launcherTitle',
-	'account_launcherDescription',
 	'account_launcherLoadFailed',
 	'account_launcherEmpty',
 	'account_launcherSearch',
@@ -49,9 +48,9 @@ describe('i18n-svelte locale registration', () => {
 
 	it('uses the Authrim tagline without styling-dependent markup', () => {
 		setLocale('en');
-		expect(get(LL).app_subtitle()).toBe('Identity & Access at the edge of everywhere.');
+		expect(get(LL).app_subtitle()).toBe('Your account, kept safe.');
 
 		setLocale('ja');
-		expect(get(LL).app_subtitle()).toBe('アイデンティティ＆アクセスをあらゆる場所で');
+		expect(get(LL).app_subtitle()).toBe('あなたのアカウントを、安全に。');
 	});
 });

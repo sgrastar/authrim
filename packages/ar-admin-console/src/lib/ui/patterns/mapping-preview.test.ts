@@ -79,7 +79,10 @@ describe('previewMapping (run by the runtime engine)', () => {
 			value: ['sles', 'dmins']
 		});
 		expect(
-			out([...mail, step('regex_replace', { pattern: '^(.+)@.+$', replacement: '$1' })])
+			out([
+				...mail,
+				step('regex_replace', { pattern: '^(.+)@[Ee]xample[.]com$', replacement: '$1' })
+			])
 		).toEqual({ known: true, value: 'John' });
 		expect(
 			out([
@@ -143,7 +146,8 @@ describe('previewMapping (run by the runtime engine)', () => {
 		});
 		expect(out(['profile'], [step('json_extract_array', { path: 'user.name' })])).toEqual({
 			known: true,
-			value: null
+			value: undefined,
+			state: 'absent'
 		});
 		expect(
 			out(
@@ -250,7 +254,7 @@ describe('previewMapping (run by the runtime engine)', () => {
 	});
 
 	it('leaves identifiers to sign-in, and shows nothing without sample data', () => {
-		const pairwise = previewMapping(map(['mail'], [step('oidc_pairwise_sub')]), sources);
+		const pairwise = previewMapping(map(['mail'], [step('hash')]), sources);
 		expect(pairwise?.output).toEqual({ known: false });
 		expect(previewMapping(map(['plain'], [step('trim')]), sources)).toBeNull();
 	});

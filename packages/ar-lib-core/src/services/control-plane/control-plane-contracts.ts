@@ -3,6 +3,10 @@ import type {
   TenantBackupBoundaryRequest,
   TenantBackupBoundaryResponse,
 } from '../tenant-portability/boundary-rpc-contract';
+import type {
+  TenantBackupExportNoticeRequest,
+  TenantBackupExportNoticeResponse,
+} from '../tenant-portability/export-notice-contract';
 export type ControlOperationStatus =
   | 'queued'
   | 'running'
@@ -1297,6 +1301,39 @@ export interface ControlReadReplicationStartRequest {
   requestedById: string;
 }
 
+export type ControlServiceSiteDesiredState = 'attached' | 'detached';
+export type ControlServiceSiteBindingState =
+  | 'none'
+  | 'pending'
+  | 'settings_patched'
+  | 'rollback_required'
+  | 'succeeded'
+  | 'rolled_back'
+  | 'blocked';
+
+/** The router service binding Control keeps in line with the requested service site Worker. */
+export interface ControlServiceSiteBindingStatusView {
+  environmentId: string;
+  /** The router binding name, or null while no change was ever requested. */
+  bindingName: string | null;
+  desiredState: ControlServiceSiteDesiredState;
+  desiredWorkerName: string | null;
+  /** The Worker the router binding was last verified to point at. */
+  attachedWorkerName: string | null;
+  state: ControlServiceSiteBindingState;
+  operationId: string | null;
+  lastErrorCode: string | null;
+  updatedAt: number | null;
+}
+
+export interface ControlServiceSiteBindingRequest {
+  desiredState: ControlServiceSiteDesiredState;
+  /** Required for `attached`, ignored for `detached`. */
+  workerName: string | null;
+  idempotencyKey: string;
+  requestedById: string;
+}
+
 export interface ControlRuntimeRegistrySignerMetadata {
   keyId: string;
   algorithm: 'EdDSA';
@@ -1440,18 +1477,28 @@ export interface ControlServiceBinding {
   tenantBackupSnapshotBoundary?(
     input: TenantBackupBoundaryRequest
   ): Promise<TenantBackupBoundaryResponse>;
+  /** The export's notice to background work before its snapshot boundary (ar-management only). */
+  tenantBackupExportNotice?(
+    input: TenantBackupExportNoticeRequest
+  ): Promise<TenantBackupExportNoticeResponse>;
   reportR2BucketMetrics?(
     request: ControlR2BucketMetricReportRequest
   ): Promise<ControlR2BucketMetricInventory>;
   getR2BucketMetrics?(): Promise<ControlR2BucketMetricInventory>;
-  /** Internal logical-writer admission; only trusted service-binding callers may invoke these. */
+  /**
+   * Internal logical-writer admission; only trusted service-binding callers may invoke these.
+   * `background: true` marks cron work that can skip a round: it is also refused while a backup
+   * export notice is in force. Omitted, the permit behaves as it always has.
+   */
   acquireTenantBackupMutationPermit?(input: {
     tenantId: string;
     permitId: string;
+    background?: true;
   }): Promise<{ admitted: boolean }>;
   completeTenantBackupMutationPermit?(input: { tenantId: string; permitId: string }): Promise<void>;
   acquireEnvironmentBackupMutationPermit?(input: {
     permitId: string;
+    background?: true;
   }): Promise<{ admitted: boolean }>;
   completeEnvironmentBackupMutationPermit?(input: { permitId: string }): Promise<void>;
   getReleaseMigrationRolloutStatus?(): Promise<ControlReleaseRolloutStatus>;
@@ -1728,6 +1775,10 @@ export interface ControlServiceBinding {
   startReadReplicationRollout?(
     input: ControlReadReplicationStartRequest
   ): Promise<ControlReadReplicationStatusView>;
+  getServiceSiteBindingStatus?(): Promise<ControlServiceSiteBindingStatusView>;
+  requestServiceSiteBinding?(
+    input: ControlServiceSiteBindingRequest
+  ): Promise<ControlServiceSiteBindingStatusView>;
   listPendingWorkerInventoryDriftFindings(): Promise<ControlWorkerInventoryDriftNotification[]>;
   acknowledgeWorkerInventoryDriftNotifications(findingIds: string[]): Promise<void>;
   listWorkerInventoryDriftFindings?(): Promise<ControlWorkerInventoryDriftFinding[]>;

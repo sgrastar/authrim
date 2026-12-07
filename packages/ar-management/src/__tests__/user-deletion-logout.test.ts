@@ -201,6 +201,9 @@ vi.mock('../account-directory-removal-producer', () => ({
   eraseAccountPiiAfterDirectoryRemovalPrepared: vi.fn(async () => undefined),
   markAccountDirectoryRemovalsReady: vi.fn(async () => undefined),
   attemptImmediateAccountDirectoryRemovals: vi.fn(async () => undefined),
+  fenceAccountDeletion: vi.fn(async () => undefined),
+  hasUnfinishedAccountDeletion: vi.fn(async () => false),
+  AccountDeletionHeldError: class AccountDeletionHeldError extends Error {},
 }));
 
 vi.mock('../tenant-routed-storage', () => ({
@@ -246,6 +249,9 @@ import {
 import { SessionClientStore } from '@authrim/ar-lib-core/durable-objects/SessionClientStore';
 import { adminUserAnonymizeHandler } from '../admin';
 import { adminUserDeleteHandler } from '../admin-users';
+
+// Admin operations are recorded through the forwarding shim (see the helper).
+vi.mock('../admin-operation-audit', () => import('./helpers/legacy-admin-audit-shim'));
 
 // ---------------------------------------------------------------------------
 // Harness
@@ -462,7 +468,7 @@ function captureDownstream() {
       userPresent: mocks.users.has('user-1'),
     });
     return new Response(null, { status: 200 });
-  }) as typeof fetch;
+  });
   return sent;
 }
 
@@ -526,7 +532,7 @@ describe('deleting or anonymizing a user notifies downstream relying parties', (
     if (!op) {
       const { privateKey, publicKey } = await jose.generateKeyPair('RS256', { extractable: true });
       op = {
-        privateKey: privateKey as CryptoKey,
+        privateKey: privateKey,
         publicJwk: { ...(await jose.exportJWK(publicKey)), kid: 'op-key', alg: 'RS256' },
       };
       opPrivatePem = await jose.exportPKCS8(op.privateKey);
@@ -701,13 +707,14 @@ describe('deleting or anonymizing a user notifies downstream relying parties', (
     expect(adminAudits).toHaveLength(1);
     expect(JSON.stringify(adminAudits[0].slice(1))).not.toContain('user-1');
 
-    // The anonymization's own audits too: the tombstone (keyed by the user id) by the same hash.
-    expect(mocks.contextAudit).toHaveBeenCalledWith(
+    // The anonymization's own audit too: the tombstone (keyed by the user id) by the same hash.
+    // It names no user any more, so it is an admin record only, not part of a user's history.
+    expect(mocks.contextAudit).not.toHaveBeenCalledWith(
       expect.anything(),
       'user.anonymized',
-      'user',
-      hash,
-      expect.objectContaining({ tombstone_id: hash })
+      expect.anything(),
+      expect.anything(),
+      expect.anything()
     );
     expect(mocks.scheduleAdminAudit).toHaveBeenCalledWith(
       expect.anything(),
@@ -764,21 +771,41 @@ describe('deleting or anonymizing a user notifies downstream relying parties', (
 
     expect(sent).toEqual([]);
   });
+  /** What ran on the account's core database, one statement at a time or in a batch. */
+  const coreStatements = () => [
+    ...mocks.coreAdapter.execute.mock.calls.map(([sql]) => String(sql)),
+    ...mocks.coreAdapter.batch.mock.calls.flatMap(([statements]) =>
+      (statements as Array<{ sql: string }>).map((statement) => statement.sql)
+    ),
+  ];
+  it("deleting a user (not routed) removes its roles and memberships in the tenant's database", async () => {
+    const env = createEnv();
+    const { c } = context(env);
+    expect((await adminUserDeleteHandler(c)).status).toBe(200);
+    const statements = coreStatements();
+    expect(statements).toContain(
+      'DELETE FROM role_assignments WHERE tenant_id = ? AND subject_id = ?'
+    );
+    expect(statements).toContain(
+      'DELETE FROM group_memberships WHERE tenant_id = ? AND subject_id = ?'
+    );
+  });
   it("anonymizing a routed user removes its roles and memberships in the account's database", async () => {
     mocks.routed = true;
     const env = createEnv();
     const { c } = context(env);
     expect((await adminUserAnonymizeHandler(c)).status).toBe(200);
-    const statements = mocks.coreAdapter.execute.mock.calls.map(([sql]) => String(sql));
+    const statements = coreStatements();
     expect(statements).toContain(
       'DELETE FROM role_assignments WHERE tenant_id = ? AND subject_id = ?'
     );
+    // Every group membership row of the subject too.
     expect(statements).toContain(
-      'DELETE FROM subject_org_membership WHERE tenant_id = ? AND subject_id = ?'
+      'DELETE FROM group_memberships WHERE tenant_id = ? AND subject_id = ?'
     );
-    // Its SCIM roles, in the account's database and in the metadata database SCIM keeps them in.
-    expect(statements).toContain('DELETE FROM user_roles WHERE tenant_id = ? AND user_id = ?');
-    expect(mocks.metadataRoleRemoval).toHaveBeenCalledWith('user-1');
+    // Organisations and the SCIM user_roles are gone: nothing is deleted from them.
+    expect(statements.some((sql) => /subject_org_membership|user_roles/.test(sql))).toBe(false);
+    expect(mocks.metadataRoleRemoval).not.toHaveBeenCalled();
   });
 
   it('finishes anonymizing a routed account a failed anonymization left deleting', async () => {
@@ -789,7 +816,7 @@ describe('deleting or anonymizing a user notifies downstream relying parties', (
     const { c } = context(env);
     expect((await adminUserAnonymizeHandler(c)).status).toBe(200);
     expect(mocks.users.has('user-1')).toBe(false);
-    const statements = mocks.coreAdapter.execute.mock.calls.map(([sql]) => String(sql));
+    const statements = coreStatements();
     expect(statements).toContain(
       'DELETE FROM role_assignments WHERE tenant_id = ? AND subject_id = ?'
     );

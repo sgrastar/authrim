@@ -8,11 +8,20 @@ import { cors } from 'hono/cors';
 import { secureHeaders } from 'hono/secure-headers';
 import { logger } from 'hono/logger';
 import {
+  buildLoginUiEdgeContext,
+  headerOrigin,
+  forgetLoginUiEdge,
+  LOGIN_UI_EDGE_CONTEXT_HEADER,
+  loginUiEdgeAvailable,
+  type LoginUiEdgeBinding,
+} from './login-ui-edge';
+import {
   createLogger,
   isAllowedOrigin,
   parseAllowedOrigins,
   csrfProtectionMiddleware,
   validateHostHeader,
+  isValidTenantIdentifier,
   getDefaultTenantId,
   AUTHENTICATION_METHODS_RESPONSE_SHAPE_VERSION,
   readAuthenticationMethodsCacheRevision,
@@ -20,6 +29,11 @@ import {
   validateAccountPagePath,
   BodyLimitExceededError,
   readRequestBytesWithLimit,
+  redactSecretPathSegments,
+  redactingAccessLogPrinter,
+  publicLoginUiAssetResourcePolicy,
+  isRpBrowserEndpoint,
+  isWebOrigin,
 } from '@authrim/ar-lib-core';
 
 // Module-level logger for router (no Hono context available in error handler)
@@ -42,6 +56,7 @@ interface Env extends SamlDrWriterEnv {
   OP_ASYNC?: Fetcher;
   OP_SAML?: Fetcher;
   EXTERNAL_IDP: Fetcher; // External IdP (social login, enterprise IdP)
+  POLICY_SERVICE?: Fetcher; // ar-policy: the public Check API (/api/check)
   // KV Namespace for configuration (optional)
   // Used for dynamic configuration from Admin UI without redeployment
   AUTHRIM_CONFIG?: KVNamespace;
@@ -70,6 +85,17 @@ interface Env extends SamlDrWriterEnv {
   LOGIN_UI_HOST_MODE?: 'dedicated' | 'shared';
   /** Login UI Worker service binding */
   LOGIN_UI_WORKER?: Fetcher;
+  /**
+   * The Login UI's edge entrypoint (`LoginUiEdgeEntrypoint`): when bound, Login UI requests go
+   * through it with the Router's Origin and IP checks as RPC arguments (login-ui-edge.ts).
+   */
+  LOGIN_UI_EDGE?: LoginUiEdgeBinding;
+  /**
+   * ar-discovery's `TenantHostEntrypoint`: which tenant a custom domain belongs to. The Router
+   * has no tenant database, so without it settings on a custom domain read as the default
+   * tenant's.
+   */
+  TENANT_HOST?: TenantHostBinding;
   /** Admin UI Worker service binding */
   ADMIN_UI_WORKER?: Fetcher;
   /** User-owned service site Worker service binding */
@@ -135,6 +161,7 @@ const LOGIN_UI_PATHS = [
   '/logout-complete',
   '/api/set-language',
   '/callback',
+  '/statements',
 ];
 
 const BEARER_TOKEN_TRANSPORT_UNSUPPORTED = 'bearer_token_transport_unsupported';
@@ -151,9 +178,12 @@ const DEFAULT_ROUTER_FORM_BODY_MAX_BYTES = 256 * 1024;
 const MIN_ROUTER_FORM_BODY_MAX_BYTES = 4 * 1024;
 const MAX_ROUTER_FORM_BODY_MAX_BYTES = 1024 * 1024;
 // Paths whose form body is legitimately larger. Keep in step with the downstream
-// bodyLimit (ar-management: 5 MiB for the Login UI public asset upload).
+// bodyLimit (ar-management: a 5 MiB picture, plus room for the multipart form around it, for the
+// Login UI public asset upload and the platform launchers' background upload).
+const IMAGE_UPLOAD_BODY_MAX_BYTES = 5 * 1024 * 1024 + 64 * 1024;
 const ROUTER_FORM_BODY_UPLOAD_PATH_MAX_BYTES: Readonly<Record<string, number>> = {
-  '/api/admin/assets/login-ui': 5 * 1024 * 1024,
+  '/api/admin/assets/login-ui': IMAGE_UPLOAD_BODY_MAX_BYTES,
+  '/api/admin/platform/launchers/assets': IMAGE_UPLOAD_BODY_MAX_BYTES,
 };
 
 const accountPageSettingsCache = new Map<
@@ -185,6 +215,7 @@ const BEARER_TOKEN_CANONICAL_PATHS = [
   '/api/sessions',
   '/api/user',
   '/api/protected',
+  '/api/check',
   '/mcp',
   '/vci',
   '/vp',
@@ -769,9 +800,115 @@ function getConfiguredUrlHostname(value: string | undefined): string | null {
   }
 }
 
-function getRequestTenantId(c: Context<{ Bindings: Env }>): string {
-  const hostResult = validateHostHeader(c.req.header('Host'), c.env);
-  return hostResult.valid && hostResult.tenantId ? hostResult.tenantId : getDefaultTenantId(c.env);
+interface TenantHostBinding {
+  resolveTenantForHost(host: string): Promise<{ tenantId: string | null }>;
+  isRegisteredClientOrigin?: (tenantId: string, origin: string) => Promise<boolean>;
+}
+
+const rpOriginChecks = new WeakMap<Request, Map<string, Promise<boolean>>>();
+async function registeredRpOrigin(c: Context<{ Bindings: Env }>, origin: string): Promise<boolean> {
+  const binding = c.env.TENANT_HOST;
+  if (
+    !isRpBrowserEndpoint(c.req.path) ||
+    !isWebOrigin(origin) ||
+    !binding?.isRegisteredClientOrigin
+  )
+    return false;
+  let checks = rpOriginChecks.get(c.req.raw);
+  if (!checks) {
+    checks = new Map();
+    rpOriginChecks.set(c.req.raw, checks);
+  }
+  let answer = checks.get(origin);
+  if (!answer) {
+    answer = (async () => {
+      const tenantId = await getRequestTenantId(c);
+      if (!tenantId) return false;
+      return (await binding.isRegisteredClientOrigin?.(tenantId, origin)) === true;
+    })().catch(() => false);
+    checks.set(origin, answer);
+  }
+  return answer;
+}
+
+/** Custom domain -> tenant answers from TENANT_HOST, per isolate. */
+const vanityHostTenantCache = new Map<string, { tenantId: string | null; expiresAt: number }>();
+const VANITY_HOST_TENANT_CACHE_TTL_MS = 60_000;
+const VANITY_HOST_NO_TENANT_CACHE_TTL_MS = 30_000;
+const VANITY_HOST_TENANT_CACHE_MAX_ENTRIES = 1_000;
+
+/**
+ * The tenant whose settings apply to this request: from the host name (tenant subdomain or the
+ * primary tenant), or, in multi-tenant mode on a host outside BASE_DOMAIN, the tenant that owns
+ * that custom domain (asked of ar-discovery).
+ *
+ * Null for a custom domain no tenant owns, or one that could not be resolved: host-scoped
+ * features then stay off instead of applying another tenant's settings. The configured UI hosts
+ * and deployments without TENANT_HOST keep the default tenant, as before.
+ */
+/** One answer per request: the account page and service site checks both ask. */
+const requestTenantIds = new WeakMap<Request, Promise<string | null>>();
+
+function getRequestTenantId(c: Context<{ Bindings: Env }>): Promise<string | null> {
+  let tenantId = requestTenantIds.get(c.req.raw);
+  if (!tenantId) {
+    tenantId = resolveRequestTenantId(c);
+    requestTenantIds.set(c.req.raw, tenantId);
+  }
+  return tenantId;
+}
+
+async function resolveRequestTenantId(c: Context<{ Bindings: Env }>): Promise<string | null> {
+  const host = c.req.header('Host');
+  const hostResult = validateHostHeader(host, c.env);
+  if (hostResult.valid && hostResult.tenantId) return hostResult.tenantId;
+
+  const defaultTenantId = getDefaultTenantId(c.env);
+  const baseDomain = c.env.BASE_DOMAIN?.toLowerCase();
+  const hostname = (host ?? new URL(c.req.url).host).split(':')[0]?.trim().toLowerCase();
+  if (
+    !baseDomain ||
+    !hostname ||
+    hostname === baseDomain ||
+    hostname.endsWith(`.${baseDomain}`) ||
+    !c.env.TENANT_HOST ||
+    isConfiguredUiHostname(c.env, hostname)
+  ) {
+    return defaultTenantId;
+  }
+
+  const now = Date.now();
+  const cached = vanityHostTenantCache.get(hostname);
+  if (cached && cached.expiresAt > now) return cached.tenantId;
+
+  let tenantId: string | null;
+  try {
+    const result = await c.env.TENANT_HOST.resolveTenantForHost(hostname);
+    tenantId =
+      typeof result?.tenantId === 'string' && isValidTenantIdentifier(result.tenantId)
+        ? result.tenantId
+        : null;
+  } catch (error) {
+    // Not cached: the next request asks again.
+    log.warn('Failed to resolve tenant for custom domain', { hostname, error: String(error) });
+    return null;
+  }
+  if (vanityHostTenantCache.size >= VANITY_HOST_TENANT_CACHE_MAX_ENTRIES) {
+    vanityHostTenantCache.clear();
+  }
+  vanityHostTenantCache.set(hostname, {
+    tenantId,
+    expiresAt:
+      now + (tenantId ? VANITY_HOST_TENANT_CACHE_TTL_MS : VANITY_HOST_NO_TENANT_CACHE_TTL_MS),
+  });
+  return tenantId;
+}
+
+/** The configured public Login UI / Admin UI hosts, which belong to the deployment. */
+function isConfiguredUiHostname(env: Env, hostname: string): boolean {
+  return [env.LOGIN_UI_URL, env.ADMIN_UI_URL].some(
+    (url) => getConfiguredUrlHostname(url) === hostname
+  );
 }
 
 function hasCookie(request: Request, cookieName: string): boolean {
@@ -816,7 +953,15 @@ function parseSettingsRecord(raw: string | null): Record<string, unknown> {
 }
 
 async function resolveAccountPageSettings(c: Context<{ Bindings: Env }>) {
-  const tenantId = getRequestTenantId(c);
+  const tenantId = await getRequestTenantId(c);
+  if (tenantId === null) {
+    // A custom domain no tenant owns (or that could not be resolved): no account page here.
+    return {
+      enabled: false,
+      path: SELF_SERVICE_DEFAULTS['self-service.account_page_path'],
+      expiresAt: 0,
+    };
+  }
   const cached = accountPageSettingsCache.get(tenantId);
   if (cached && cached.expiresAt > Date.now()) {
     return cached;
@@ -829,7 +974,7 @@ async function resolveAccountPageSettings(c: Context<{ Bindings: Env }>) {
   const record = parseSettingsRecord(raw);
   const configuredPath = record['self-service.account_page_path'];
   const accountPath = validateAccountPagePath(configuredPath)
-    ? configuredPath
+    ? configuredPath.trim() // validateAccountPagePath trims before validating; store the same value
     : SELF_SERVICE_DEFAULTS['self-service.account_page_path'];
   const settings = {
     enabled:
@@ -844,7 +989,8 @@ async function resolveAccountPageSettings(c: Context<{ Bindings: Env }>) {
 }
 
 async function resolveServiceSiteFallbackSettings(c: Context<{ Bindings: Env }>) {
-  const tenantId = getRequestTenantId(c);
+  const tenantId = await getRequestTenantId(c);
+  if (tenantId === null) return { enabled: false, expiresAt: 0 };
   const cached = serviceSiteSettingsCache.get(tenantId);
   if (cached && cached.expiresAt > Date.now()) {
     return cached;
@@ -874,16 +1020,17 @@ function getAccountPageInternalPath(requestPath: string, accountPagePath: string
 /**
  * Proxy request to a UI Worker.
  * Maintains all headers, query params, and body.
- * Rewrites Origin/Referer headers to match the UI Worker target so that
+ * Rewrites a same-origin Origin/Referer to match the UI Worker target so that
  * SvelteKit CSRF protection (which compares Origin vs event.url.origin)
- * does not reject proxied state-changing requests.
+ * does not reject proxied state-changing requests; cross-origin ones stay as sent.
  */
 async function proxyToUiWorker(
   request: Request,
   baseUrl: string,
   path: string,
   serviceBinding?: Fetcher,
-  sharedLoginHost = false
+  sharedLoginHost = false,
+  loginUiEdge?: LoginUiEdgeBinding
 ): Promise<Response> {
   if (!/^\/(?!\/)[a-zA-Z0-9._~!$&'()*+,;=:@%/-]*$/u.test(path)) {
     return Response.json(
@@ -903,22 +1050,28 @@ async function proxyToUiWorker(
   const headers = new Headers(request.headers);
   headers.set('X-Authrim-Original-Host', new URL(request.url).host);
   headers.delete('X-Authrim-Shared-Login-Host');
+  headers.delete(LOGIN_UI_EDGE_CONTEXT_HEADER);
   if (sharedLoginHost) headers.set('X-Authrim-Shared-Login-Host', 'true');
   const targetOrigin = targetUrl.origin;
 
-  // Rewrite Origin/Referer so SvelteKit CSRF check passes
-  if (headers.has('origin')) {
+  // Rewrite a same-origin Origin/Referer to the UI's origin so the UI's same-origin checks see
+  // what the browser saw. A cross-origin one is passed unchanged: rewriting it would turn a
+  // cross-site request into a same-origin one for the UI (and for the backends it calls).
+  const publicOrigin = new URL(request.url).origin;
+  const browserOrigin = headerOrigin(headers.get('origin'));
+  if (headers.has('origin') && browserOrigin === publicOrigin) {
     headers.set('origin', targetOrigin);
+  } else if (browserOrigin !== null && browserOrigin === targetOrigin) {
+    // A page on the UI's own origin posting through the Router is cross-origin here, but would
+    // look same-origin to the UI: pass it as an opaque origin instead.
+    headers.set('origin', 'null');
   }
-  if (headers.has('referer')) {
-    try {
-      const referer = new URL(headers.get('referer')!);
-      referer.host = targetUrl.host;
-      referer.protocol = targetUrl.protocol;
-      headers.set('referer', referer.toString());
-    } catch {
-      // Keep original if malformed
-    }
+  const refererValue = headers.get('referer');
+  if (refererValue !== null && headerOrigin(refererValue) === publicOrigin) {
+    const referer = new URL(refererValue);
+    referer.host = targetUrl.host;
+    referer.protocol = targetUrl.protocol;
+    headers.set('referer', referer.toString());
   }
 
   const hasBody = request.method !== 'GET' && request.method !== 'HEAD' && request.body !== null;
@@ -931,14 +1084,56 @@ async function proxyToUiWorker(
     redirect: 'manual',
   });
 
+  // The edge context is computed from the request as the browser sent it, before the rewrite.
+  if (loginUiEdge && (await loginUiEdgeAvailable(loginUiEdge))) {
+    try {
+      return await loginUiEdge.handle(proxyRequest, buildLoginUiEdgeContext(request));
+    } catch (error) {
+      // The entrypoint failed (a rollback to a Login UI without it, or a failed call): ask again
+      // on the next request. Only a GET or HEAD is sent again, the plain way: any other request
+      // may have been carried out before the call failed.
+      forgetLoginUiEdge(loginUiEdge);
+      if (request.method !== 'GET' && request.method !== 'HEAD') throw error;
+      const retry = new Request(targetUrl.toString(), {
+        method: request.method,
+        headers,
+        redirect: 'manual',
+      });
+      return serviceBinding ? serviceBinding.fetch(retry) : fetch(retry);
+    }
+  }
   return serviceBinding ? serviceBinding.fetch(proxyRequest) : fetch(proxyRequest);
+}
+
+/** Proxy a request to the Login UI, through its edge entrypoint when that is bound. */
+function proxyToLoginUi(
+  env: Env,
+  request: Request,
+  baseUrl: string,
+  path: string,
+  sharedLoginHost = false
+): Promise<Response> {
+  return proxyToUiWorker(
+    request,
+    baseUrl,
+    path,
+    env.LOGIN_UI_WORKER,
+    sharedLoginHost,
+    env.LOGIN_UI_EDGE
+  );
 }
 
 // Create Hono app with Cloudflare Workers types
 const app = new Hono<{ Bindings: Env }>();
 
 function isLoopbackHost(hostname: string): boolean {
-  return hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1';
+  // URL.hostname keeps the brackets of an IPv6 literal ('[::1]'); accept both spellings.
+  return (
+    hostname === 'localhost' ||
+    hostname === '127.0.0.1' ||
+    hostname === '::1' ||
+    hostname === '[::1]'
+  );
 }
 
 function requestUsesHttp(c: Context<{ Bindings: Env }>): boolean {
@@ -972,7 +1167,8 @@ function notFoundResponse(): Response {
 
 // Middleware
 app.use('*', redirectExternalHttpToHttps);
-app.use('*', logger());
+// Access log without the bearer secrets some paths carry (confirmation codes, offer codes).
+app.use('*', logger(redactingAccessLogPrinter));
 
 app.use('*', async (c, next) => {
   const loginUiHost = getConfiguredUrlHostname(c.env.LOGIN_UI_URL);
@@ -985,23 +1181,21 @@ app.use('*', async (c, next) => {
     requestHost === loginUiHost &&
     !isLoginUiBackendProxyRequest(c.req.raw)
   ) {
-    return proxyToUiWorker(
-      c.req.raw,
-      c.env.AR_LOGIN_UI_URL,
-      c.req.path,
-      c.env.LOGIN_UI_WORKER,
-      true
-    );
+    return proxyToLoginUi(c.env, c.req.raw, c.env.AR_LOGIN_UI_URL, c.req.path, true);
   }
 
   return next();
 });
 
+// Public Login UI images may be shown by other origins (the admin console served apart from the
+// API, vanity domains). Registered before the security headers so it has the last word on CORP.
+app.use('/api/assets/*', publicLoginUiAssetResourcePolicy());
+
 // Enhanced security headers
 // Skip for /authorize endpoint to allow form_post response mode with nonce-based CSP
 // Skip for /session/check to allow iframe embedding (OIDC Session Management)
 // Skip for /logout to allow frontchannel logout iframes (OIDC Front-Channel Logout 1.0)
-app.use('*', async (c, next) => {
+app.use('*', async (c: Context<{ Bindings: Env }>, next: Next) => {
   // Skip secure headers for /authorize (handled by op-auth worker with nonce-based CSP)
   // Skip for /session/check endpoint (OIDC Session Management iframe needs custom headers)
   // Skip for /logout endpoint (OIDC Front-Channel Logout needs to embed iframes)
@@ -1038,6 +1232,7 @@ app.use('*', async (c, next) => {
     path.startsWith('/error') ||
     path.startsWith('/api/set-language') ||
     path.startsWith('/callback') ||
+    path.startsWith('/statements/') ||
     path.startsWith(`${LOGIN_UI_ASSET_PREFIX}/`) || // Login UI SvelteKit static assets
     path.startsWith(`${ADMIN_UI_ASSET_PREFIX}/`) || // Admin UI SvelteKit static assets
     path === '/' // Root path for Login UI (external auth callbacks)
@@ -1088,7 +1283,7 @@ app.use('*', async (c, next) => {
  * - If not set, uses '*' with credentials disabled (safe default for public APIs)
  * - Supports wildcards (e.g., https://*.example.com)
  */
-app.use('*', async (c, next) => {
+app.use('*', async (c: Context<{ Bindings: Env }>, next: Next) => {
   // MCP Streamable HTTP owns its stricter Origin/CORS contract in ar-agent-access.
   if (c.req.path === '/mcp') return next();
   let allowedOriginsStr: string | null = null;
@@ -1129,10 +1324,15 @@ app.use('*', async (c, next) => {
 
   // Determine if credentials should be allowed
   // Only allow credentials when specific origins are configured
-  const allowCredentials = !!allowedOrigins && allowedOrigins.length > 0;
+  const origin = c.req.header('Origin') ?? '';
+  const registered =
+    !(allowedOrigins && isAllowedOrigin(origin, allowedOrigins)) &&
+    (await registeredRpOrigin(c, origin));
+  const allowCredentials = registered || (!!allowedOrigins && allowedOrigins.length > 0);
 
   // Origin validation function (supports wildcards)
   const validateOrigin = (origin: string): string | undefined | null => {
+    if (registered) return origin;
     if (!allowedOrigins || allowedOrigins.length === 0) {
       // No whitelist configured: allow all origins but without credentials
       return origin;
@@ -1159,6 +1359,7 @@ app.use('*', async (c, next) => {
       'X-Authrim-Human-Verification-Action',
       // The Flow interaction a sign-in attempt belongs to (its failures are recorded with it).
       'X-Authrim-Interaction-Id',
+      'X-Authrim-Flow-Authorization',
       'Idempotency-Key',
       'Authrim-Step-Up-Receipt',
     ],
@@ -1166,8 +1367,25 @@ app.use('*', async (c, next) => {
       'X-RateLimit-Limit',
       'X-RateLimit-Remaining',
       'X-RateLimit-Reset',
+      'Retry-After',
       'ETag',
       'Location',
+      // Log list coverage and read-cost headers (ar-management). Without these the
+      // Admin UI cannot read them from a cross-origin response.
+      'X-Authrim-Log-Consistency',
+      'X-Authrim-Log-Pending-Deliveries',
+      'X-Authrim-Log-Complete',
+      'X-Authrim-Log-Read-Rounds',
+      'X-Authrim-Log-Read-Requests',
+      'X-Authrim-Log-Read-Bytes',
+      'X-Authrim-Log-Read-Files-Total',
+      'X-Authrim-Log-Read-Files-Read',
+      'X-Authrim-Log-Read-Files-Skipped',
+      'X-Authrim-Log-Read-Files-Dictionary-Skipped',
+      'X-Authrim-Log-Read-Dictionary-Fallbacks',
+      'X-Authrim-Log-Read-Summary-Cache-Hits',
+      'X-Authrim-Log-Read-Summary-Lane-Ms',
+      'X-Authrim-Log-Read-Dictionary-Lane-Ms',
     ],
     maxAge: 86400,
     credentials: allowCredentials,
@@ -1176,7 +1394,17 @@ app.use('*', async (c, next) => {
   // Backend Workers may return their own credentialed CORS header. When this
   // router has no explicit origin allowlist, strip it after downstream handling
   // so reflecting a public Origin can never become credentialed CORS.
-  if (!allowCredentials) {
+  if (registered || (allowedOrigins && allowedOrigins.length > 0)) {
+    const origin = c.req.header('Origin');
+    const accepted = origin && validateOrigin(origin);
+    if (accepted) {
+      c.res.headers.set('Access-Control-Allow-Origin', accepted);
+      c.res.headers.set('Access-Control-Allow-Credentials', 'true');
+    } else {
+      c.res.headers.delete('Access-Control-Allow-Origin');
+      c.res.headers.delete('Access-Control-Allow-Credentials');
+    }
+  } else if (!allowCredentials) {
     c.res.headers.delete('Access-Control-Allow-Credentials');
   }
   return result;
@@ -1191,6 +1419,11 @@ app.use('*', async (c, next) => {
   // Query/form token transport is deferred to explicit outbound legacy adapters, not inbound APIs.
   const url = new URL(c.req.url);
   if (url.searchParams.has('access_token')) {
+    return bearerTokenTransportError();
+  }
+  // The Check API (its WebSocket subscription included) takes credentials in the Authorization
+  // header only: the older `?token=` form would put a credential in URLs and logs.
+  if (matchesPathGroup(c.req.path, '/api/check') && url.searchParams.has('token')) {
     return bearerTokenTransportError();
   }
 
@@ -1210,7 +1443,9 @@ app.use('*', async (c, next) => {
 
 function isExternalProviderProtocolPost(method: string, pathname: string): boolean {
   if (method !== 'POST') return false;
-  return /^\/(?:api|auth)\/external\/[^/]+\/(?:callback|backchannel-logout)$/.test(pathname);
+  return /^\/(?:api|auth)\/external\/[^/]+\/(?:callback|backchannel-logout|data-deletion|deauthorize)$/.test(
+    pathname
+  );
 }
 
 // CSRF protection (defense-in-depth at the router level)
@@ -1221,6 +1456,8 @@ function isExternalProviderProtocolPost(method: string, pathname: string): boole
 app.use(
   '*',
   csrfProtectionMiddleware({
+    isAdditionalAllowedOrigin: (c, origin) =>
+      registeredRpOrigin(c as unknown as Context<{ Bindings: Env }>, origin),
     excludePaths: [
       '/authorize', // OAuth authorization endpoint (form_post from login UI or RP redirects)
       '/token', // OAuth token endpoint (client_secret auth)
@@ -1234,6 +1471,7 @@ app.use(
       '/register', // Dynamic Client Registration (initial access token)
       '/clients', // RFC 7592 client configuration endpoints (registration_access_token)
       '/userinfo', // UserInfo endpoint (Bearer token auth, not cookies)
+      '/api/check', // Check API (Bearer API key or access token, never cookies)
       '/logout/backchannel', // Back-channel logout (RP server-to-server)
       '/device_authorization', // Device flow (client auth)
       '/device', // Device verification page (form submission, CSRF handled by device code)
@@ -1319,12 +1557,56 @@ app.get('/.well-known/openid-credential-verifier', async (c) => {
   return c.env.OP_VC.fetch(request);
 });
 
+/**
+ * SD-JWT VC issuer key metadata and the RFC 8414 metadata of the VCI authorization server
+ * (issuer `<origin>/vci`, so the well-known suffix is `/vci`). Registered before the
+ * `/.well-known/*` catch-all so the suffixless oauth-authorization-server stays on OP_DISCOVERY.
+ */
+app.get('/.well-known/jwt-vc-issuer', async (c) => {
+  if (!c.env.OP_VC) {
+    return notFoundResponse();
+  }
+  const request = createServiceBindingRequest(c.req.raw);
+  return c.env.OP_VC.fetch(request);
+});
+
+app.get('/.well-known/oauth-authorization-server/vci', async (c) => {
+  if (!c.env.OP_VC) {
+    return notFoundResponse();
+  }
+  const request = createServiceBindingRequest(c.req.raw);
+  return c.env.OP_VC.fetch(request);
+});
+
 app.get('/.well-known/did.json', async (c) => {
   if (!c.env.OP_VC) {
     return notFoundResponse();
   }
   const request = createServiceBindingRequest(c.req.raw);
   return c.env.OP_VC.fetch(request);
+});
+
+/**
+ * W3C passkey endpoints: OP_DISCOVERY builds the response, but both URLs point at the account
+ * page, which only this Worker serves. Not published (404) unless the account page is served on
+ * this host: the Login UI path proxy is on and the tenant's account page is enabled.
+ */
+app.get('/.well-known/passkey-endpoints', async (c) => {
+  // Not cached: a 404 here must not outlive turning the account page or the proxy on.
+  const notPublished = () => {
+    const response = notFoundResponse();
+    response.headers.set('Cache-Control', 'no-store');
+    return response;
+  };
+  if (!isLoginUiPathProxyEnabled(c.env) || !c.env.AR_LOGIN_UI_URL) {
+    return notPublished();
+  }
+  const accountPage = await resolveAccountPageSettings(c);
+  if (!accountPage.enabled) {
+    return notPublished();
+  }
+  const request = createServiceBindingRequest(c.req.raw);
+  return c.env.OP_DISCOVERY.fetch(request);
 });
 
 /**
@@ -1455,6 +1737,49 @@ app.all('/api/protected/customer-profiles/*', async (c) => {
 });
 
 /**
+ * Check API - Route to POLICY_SERVICE (ar-policy)
+ * - POST /api/check, POST /api/check/batch: permission checks (server contract with a chk_ API
+ *   key, self contract with an end-user access token; ar-policy decides which)
+ * - GET /api/check/subscribe: permission-change WebSocket (server credentials, in the
+ *   Authorization header; `?token=` is refused here)
+ * - PUT / DELETE /api/check/resources/:type/:id, POST /api/check/resources/batch: the resource
+ *   registry self-contract checks resolve from (a chk_ API key allowed `resources`)
+ *
+ * Bearer-authenticated, never cookie-authenticated: excluded from the router's CSRF check, and the
+ * token is accepted only in the Authorization header (no access_token query or form field). The
+ * public URL is the tenant's issuer host: ar-policy binds an access token to that host's tenant.
+ */
+async function forwardToPolicyService(c: Context<{ Bindings: Env }>): Promise<Response> {
+  if (!c.env.POLICY_SERVICE) return notFoundResponse();
+  const response = await c.env.POLICY_SERVICE.fetch(createServiceBindingRequest(c.req.raw));
+  // Service Binding responses can carry an immutable header guard, and the router's security
+  // header middleware sets headers after the route returns: copy the metadata onto a mutable
+  // Response (keeping a WebSocket upgrade's socket).
+  const webSocket = response.webSocket;
+  if (response.status === 101 && webSocket) {
+    return new Response(null, {
+      status: 101,
+      statusText: response.statusText,
+      headers: new Headers(response.headers),
+      webSocket,
+    });
+  }
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers: new Headers(response.headers),
+  });
+}
+
+app.post('/api/check', (c) => forwardToPolicyService(c));
+app.post('/api/check/batch', (c) => forwardToPolicyService(c));
+app.get('/api/check/subscribe', (c) => forwardToPolicyService(c));
+// The resource registry of self-contract checks (a chk_ API key with the `resources` operation)
+app.put('/api/check/resources/:type/:id', (c) => forwardToPolicyService(c));
+app.delete('/api/check/resources/:type/:id', (c) => forwardToPolicyService(c));
+app.post('/api/check/resources/batch', (c) => forwardToPolicyService(c));
+
+/**
  * Direct Authentication API v1 - Route to OP_AUTH worker
  * BetterAuth-style API for custom login pages
  * - /api/v1/auth/direct/passkey/login/start - Start passkey login
@@ -1501,6 +1826,11 @@ app.get('/api/v1/registration-fields', async (c) => {
   return c.env.OP_AUTH.fetch(request);
 });
 
+app.get('/api/v1/consent-statements/:slug', async (c) => {
+  const request = createServiceBindingRequest(c.req.raw);
+  return c.env.OP_AUTH.fetch(request);
+});
+
 /**
  * Diagnostic Logs API v1 - Route to OP_MANAGEMENT worker
  * - /api/v1/diagnostic-logs/ingest
@@ -1517,6 +1847,18 @@ app.post('/api/v1/diagnostic-logs/ingest', async (c) => {
  */
 app.get('/api/auth/authentication-methods', async (c) => {
   return fetchAuthenticationMethodsWithRouterCache(c);
+});
+// Tenant status (whether this host's tenant was deleted) is answered by OP_MANAGEMENT.
+// Registered before /api/auth/* to take priority.
+// A call relayed by the Login UI is never answered: on a shared login host the Login UI picks the
+// tenant from a parameter or a cookie, so the answer would not be about the browser's own host.
+app.get('/api/auth/tenant-status', async (c) => {
+  if (isLoginUiBackendProxyRequest(c.req.raw)) {
+    c.header('Cache-Control', 'no-store');
+    return c.json({ status: 'unavailable' });
+  }
+  const request = createServiceBindingRequest(c.req.raw);
+  return c.env.OP_MANAGEMENT.fetch(request);
 });
 app.all('/api/auth/discovery', async (c) => {
   const request = createServiceBindingRequest(c.req.raw);
@@ -1603,7 +1945,7 @@ app.post('/logout/backchannel', async (c) => {
 
 app.get('/logged-out', async (c) => {
   if (isLoginUiPathProxyEnabled(c.env) && c.env.AR_LOGIN_UI_URL) {
-    return proxyToUiWorker(c.req.raw, c.env.AR_LOGIN_UI_URL, c.req.path, c.env.LOGIN_UI_WORKER);
+    return proxyToLoginUi(c.env, c.req.raw, c.env.AR_LOGIN_UI_URL, c.req.path);
   }
   const request = createServiceBindingRequest(c.req.raw);
   return c.env.OP_AUTH.fetch(request);
@@ -2026,7 +2368,7 @@ for (const uiPath of LOGIN_UI_PATHS) {
   // Handle exact path
   app.all(uiPath, async (c) => {
     if (isLoginUiPathProxyEnabled(c.env) && c.env.AR_LOGIN_UI_URL) {
-      return proxyToUiWorker(c.req.raw, c.env.AR_LOGIN_UI_URL, c.req.path, c.env.LOGIN_UI_WORKER);
+      return proxyToLoginUi(c.env, c.req.raw, c.env.AR_LOGIN_UI_URL, c.req.path);
     }
     return c.json(
       {
@@ -2041,7 +2383,7 @@ for (const uiPath of LOGIN_UI_PATHS) {
   // Handle paths with trailing content (e.g., /login/*, /signup/*)
   app.all(`${uiPath}/*`, async (c) => {
     if (isLoginUiPathProxyEnabled(c.env) && c.env.AR_LOGIN_UI_URL) {
-      return proxyToUiWorker(c.req.raw, c.env.AR_LOGIN_UI_URL, c.req.path, c.env.LOGIN_UI_WORKER);
+      return proxyToLoginUi(c.env, c.req.raw, c.env.AR_LOGIN_UI_URL, c.req.path);
     }
     return c.json(
       {
@@ -2064,7 +2406,7 @@ app.get('/geo/*', async (c) => {
 // Login UI SvelteKit static assets use a dedicated namespace to avoid /_app collisions.
 app.all(`${LOGIN_UI_ASSET_PREFIX}/*`, async (c) => {
   if (isLoginUiPathProxyEnabled(c.env) && c.env.AR_LOGIN_UI_URL) {
-    return proxyToUiWorker(c.req.raw, c.env.AR_LOGIN_UI_URL, c.req.path, c.env.LOGIN_UI_WORKER);
+    return proxyToLoginUi(c.env, c.req.raw, c.env.AR_LOGIN_UI_URL, c.req.path);
   }
   return c.json({ error: 'not_found', message: 'Login UI proxy is not enabled' }, 404);
 });
@@ -2113,7 +2455,7 @@ app.get('/', async (c) => {
     ) {
       return c.redirect('/login', 303);
     }
-    return proxyToUiWorker(c.req.raw, c.env.AR_LOGIN_UI_URL!, '/', c.env.LOGIN_UI_WORKER);
+    return proxyToLoginUi(c.env, c.req.raw, c.env.AR_LOGIN_UI_URL!, '/');
   }
 
   // Return basic API info when Login UI proxy is not enabled.
@@ -2142,7 +2484,7 @@ app.all('*', async (c, next) => {
   }
 
   if (isLoginUiPathProxyEnabled(c.env) && c.env.AR_LOGIN_UI_URL) {
-    return proxyToUiWorker(c.req.raw, c.env.AR_LOGIN_UI_URL, internalPath, c.env.LOGIN_UI_WORKER);
+    return proxyToLoginUi(c.env, c.req.raw, c.env.AR_LOGIN_UI_URL, internalPath);
   }
   return c.json({ error: 'not_found', message: 'Login UI proxy is not enabled' }, 404);
 });
@@ -2175,7 +2517,11 @@ app.notFound((c) => {
 
 // Error handler
 app.onError((err, c) => {
-  log.error('Router error occurred', { path: c.req.path, method: c.req.method }, err);
+  log.error(
+    'Router error occurred',
+    { path: redactSecretPathSegments(c.req.path), method: c.req.method },
+    err
+  );
   return c.json(
     {
       error: 'server_error',

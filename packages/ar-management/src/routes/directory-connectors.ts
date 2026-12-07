@@ -1,3 +1,4 @@
+import { runLiteGuardedWrite } from '../lite-mode-guard';
 import { z } from '../zod';
 import type { Context } from 'hono';
 import type { DatabaseAdapter, Env } from '@authrim/ar-lib-core';
@@ -6,7 +7,6 @@ import {
   acknowledgeDirectoryConnectorEpisode,
   applyDirectoryConnectorFleetPolicy,
   createAuthContextFromHono,
-  createAuditLogFromContext,
   createErrorResponse,
   listDirectoryConnectorEpisodes,
   listDirectoryConnectorInstances,
@@ -15,6 +15,7 @@ import {
   readResponseTextWithLimit,
   reactivateDirectoryConnectorInstance,
   safeFetch,
+  validateExternalUrl,
   getLogger,
   bumpAuthenticationMethodsCacheRevision,
   directoryIdentityLookupSubject,
@@ -24,7 +25,9 @@ import {
   type DirectoryConnectorStatusEpisodeRow,
 } from '@authrim/ar-lib-core';
 import { requireTenantResourceAccess } from '../admin-tenant-access';
+import { capabilityRefusal } from '../capability-authorization';
 import { publishAccountExternalSubjectAddition } from '../account-identifier-addition';
+import { recordAdminOperationAudit } from '../admin-operation-audit';
 
 const CATEGORY = 'directory-connectors';
 const CONNECTOR_KEY_PATTERN = /^[a-zA-Z0-9_-]{1,64}$/;
@@ -396,32 +399,29 @@ function validateUniqueConnectorIds(connectors: DirectoryConnectorConfig[]): str
   return null;
 }
 
-function isLocalhostHostname(hostname: string): boolean {
-  return hostname === 'localhost';
-}
-
-function allowsLocalhostHTTP(rawURL: string): boolean {
-  try {
-    const parsed = new URL(rawURL);
-    return parsed.protocol === 'http:' && isLocalhostHostname(parsed.hostname);
-  } catch {
-    return false;
+/**
+ * Validate a direct-connector endpoint. Same convention as webhooks: https only, internal /
+ * private / loopback / link-local / metadata destinations are rejected, and http://localhost is
+ * accepted only when ENVIRONMENT=development.
+ */
+function validateEndpointURL(rawURL: string, allowLocalhost: boolean): string | null {
+  const error = validateExternalUrl(rawURL, {
+    requireHttps: true,
+    allowLocalhost,
+    fieldName: 'endpoint_url',
+  });
+  if (!error) return null;
+  // Keep the pre-existing protocol message (API contract); internal targets get the SSRF message.
+  if (error.error_description.endsWith('must use HTTPS')) {
+    return 'endpoint_url must use https:// except http://localhost for local development';
   }
+  return error.error_description;
 }
 
-function validateEndpointURL(rawURL: string): string | null {
-  let parsed: URL;
-  try {
-    parsed = new URL(rawURL);
-  } catch {
-    return 'endpoint_url must be a valid URL';
-  }
-  if (parsed.protocol === 'https:') return null;
-  if (parsed.protocol === 'http:' && isLocalhostHostname(parsed.hostname)) return null;
-  return 'endpoint_url must use https:// except http://localhost for local development';
-}
-
-function validateConnectors(config: DirectoryConnectorsConfig): string | null {
+function validateConnectors(
+  config: DirectoryConnectorsConfig,
+  allowLocalhost: boolean
+): string | null {
   const duplicateId = validateUniqueConnectorIds(config.connectors);
   if (duplicateId) {
     return `duplicate connector id: ${duplicateId}`;
@@ -435,7 +435,7 @@ function validateConnectors(config: DirectoryConnectorsConfig): string | null {
   }
   for (const connector of config.connectors) {
     if (connector.transport === 'direct') {
-      const endpointError = validateEndpointURL(connector.endpoint_url);
+      const endpointError = validateEndpointURL(connector.endpoint_url, allowLocalhost);
       if (endpointError) {
         return `${connector.id}: ${endpointError}`;
       }
@@ -593,7 +593,7 @@ export async function getDirectoryConnectorsHandler(c: Context<{ Bindings: Env }
   });
 }
 
-export async function updateDirectoryConnectorsHandler(c: Context<{ Bindings: Env }>) {
+async function updateDirectoryConnectorsUnguarded(c: Context<{ Bindings: Env }>) {
   const tenantId = c.req.param('tenantId')!;
   const accessError = await requireTenantResourceAccess(c, tenantId);
   if (accessError) return accessError;
@@ -605,7 +605,7 @@ export async function updateDirectoryConnectorsHandler(c: Context<{ Bindings: En
   }
 
   const config = normalizeConfig(parsed.data);
-  const configError = validateConnectors(config);
+  const configError = validateConnectors(config, c.env.ENVIRONMENT === 'development');
   if (configError) {
     return c.json(
       {
@@ -628,16 +628,15 @@ export async function updateDirectoryConnectorsHandler(c: Context<{ Bindings: En
   }
 
   try {
-    await createAuditLogFromContext(
-      c as unknown as Parameters<typeof createAuditLogFromContext>[0],
-      'directory_connector.updated',
-      'directory_connector',
-      tenantId,
-      {
+    await recordAdminOperationAudit(c, {
+      action: 'directory_connector.updated',
+      resourceType: 'directory_connector',
+      resourceId: tenantId,
+      metadata: {
         tenant_id: tenantId,
         config: redactForAudit(config),
-      }
-    );
+      },
+    });
   } catch {
     // Settings were saved successfully. Audit mirroring is best effort here.
   }
@@ -747,14 +746,16 @@ export async function updateDirectoryPendingUserHandler(c: Context<{ Bindings: E
         409
       );
     }
-    await createAuditLogFromContext(
-      c as unknown as Parameters<typeof createAuditLogFromContext>[0],
-      'directory_jit_pending_user.rejected',
-      'directory_jit_pending_user',
-      pendingId,
+    await recordAdminOperationAudit(
+      c as unknown as Parameters<typeof recordAdminOperationAudit>[0],
       {
-        tenant_id: tenantId,
-        connector_id: pending.connector_id,
+        action: 'directory_jit_pending_user.rejected',
+        resourceType: 'directory_jit_pending_user',
+        resourceId: pendingId,
+        metadata: {
+          tenant_id: tenantId,
+          connector_id: pending.connector_id,
+        },
       }
     ).catch(() => undefined);
     return c.json({ ok: true, id: pendingId, status: 'rejected' });
@@ -780,14 +781,16 @@ export async function updateDirectoryPendingUserHandler(c: Context<{ Bindings: E
         409
       );
     }
-    await createAuditLogFromContext(
-      c as unknown as Parameters<typeof createAuditLogFromContext>[0],
-      'directory_jit_pending_user.approved',
-      'directory_jit_pending_user',
-      pendingId,
+    await recordAdminOperationAudit(
+      c as unknown as Parameters<typeof recordAdminOperationAudit>[0],
       {
-        tenant_id: tenantId,
-        connector_id: pending.connector_id,
+        action: 'directory_jit_pending_user.approved',
+        resourceType: 'directory_jit_pending_user',
+        resourceId: pendingId,
+        metadata: {
+          tenant_id: tenantId,
+          connector_id: pending.connector_id,
+        },
       }
     ).catch(() => undefined);
     return c.json({ ok: true, id: pendingId, status: 'approved' });
@@ -912,17 +915,17 @@ export async function updateDirectoryPendingUserHandler(c: Context<{ Bindings: E
     throw error;
   }
 
-  await createAuditLogFromContext(
-    c as unknown as Parameters<typeof createAuditLogFromContext>[0],
-    'directory_jit_pending_user.linked',
-    'directory_jit_pending_user',
-    pendingId,
-    {
+  await recordAdminOperationAudit(c as unknown as Parameters<typeof recordAdminOperationAudit>[0], {
+    action: 'directory_jit_pending_user.linked',
+    resourceType: 'directory_jit_pending_user',
+    resourceId: pendingId,
+    metadata: {
       tenant_id: tenantId,
       connector_id: pending.connector_id,
       user_id: userId,
-    }
-  ).catch(() => undefined);
+    },
+    endUser: { userId: userId },
+  }).catch(() => undefined);
 
   return c.json({ ok: true, id: pendingId, status: 'linked', linked_user_id: userId });
 }
@@ -1059,16 +1062,15 @@ export async function updateDirectoryConnectorFleetInstanceHandler(c: Context<{ 
     return c.json({ error: 'directory_connector_instance_not_found' }, 404);
   }
 
-  await createAuditLogFromContext(
-    c as unknown as Parameters<typeof createAuditLogFromContext>[0],
-    `directory_connector_instance.${parsed.data.action}`,
-    'directory_connector_instance',
-    instanceId,
-    {
+  await recordAdminOperationAudit(c as unknown as Parameters<typeof recordAdminOperationAudit>[0], {
+    action: `directory_connector_instance.${parsed.data.action}`,
+    resourceType: 'directory_connector_instance',
+    resourceId: instanceId,
+    metadata: {
       tenant_id: tenantId,
       connector_id: parsed.data.connector_id,
-    }
-  ).catch(() => undefined);
+    },
+  }).catch(() => undefined);
 
   return c.json({
     ok: true,
@@ -1123,17 +1125,16 @@ export async function issueDirectoryConnectorSecretHandler(c: Context<{ Bindings
   }
 
   try {
-    await createAuditLogFromContext(
-      c as unknown as Parameters<typeof createAuditLogFromContext>[0],
-      'directory_connector.secret.issued',
-      'directory_connector',
-      connector.id,
-      {
+    await recordAdminOperationAudit(c, {
+      action: 'directory_connector.secret.issued',
+      resourceType: 'directory_connector',
+      resourceId: connector.id,
+      metadata: {
         tenant_id: tenantId,
         connector_id: connector.id,
         key_id: keyId,
-      }
-    );
+      },
+    });
   } catch {
     // Secret was issued successfully. Audit mirroring is best effort here.
   }
@@ -1204,18 +1205,17 @@ export async function rotateDirectoryConnectorSecretHandler(c: Context<{ Binding
   }
 
   try {
-    await createAuditLogFromContext(
-      c as unknown as Parameters<typeof createAuditLogFromContext>[0],
-      'directory_connector.secret.rotated',
-      'directory_connector',
-      connector.id,
-      {
+    await recordAdminOperationAudit(c, {
+      action: 'directory_connector.secret.rotated',
+      resourceType: 'directory_connector',
+      resourceId: connector.id,
+      metadata: {
         tenant_id: tenantId,
         connector_id: connector.id,
         key_id: keyId,
         previous_retire_after: current?.active ? retireAfter : null,
-      }
-    );
+      },
+    });
   } catch {
     // Secret was rotated successfully. Audit mirroring is best effort here.
   }
@@ -1284,7 +1284,8 @@ export async function checkDirectoryConnectorHealthHandler(c: Context<{ Bindings
     }
   }
 
-  const endpointError = validateEndpointURL(connector.endpoint_url);
+  const allowLocalhost = c.env.ENVIRONMENT === 'development';
+  const endpointError = validateEndpointURL(connector.endpoint_url, allowLocalhost);
   if (endpointError) {
     return c.json(
       {
@@ -1301,8 +1302,8 @@ export async function checkDirectoryConnectorHealthHandler(c: Context<{ Bindings
     const healthURL = new URL('/healthz', connector.endpoint_url).toString();
     const response = await safeFetch(healthURL, {
       method: 'GET',
-      requireHttps: !allowsLocalhostHTTP(healthURL),
-      allowLocalhost: allowsLocalhostHTTP(healthURL),
+      requireHttps: true,
+      allowLocalhost,
       timeoutMs: connector.timeouts.request_ms,
       maxResponseSize: 16 * 1024,
       headers: {
@@ -1387,4 +1388,70 @@ export async function listDirectoryConnectorRelayEventsHandler(c: Context<{ Bind
       502
     );
   }
+}
+
+/**
+ * Whether `next` only takes something away from `stored`: every connector it keeps is exactly as
+ * stored (same endpoint, key and settings), and it neither switches directory sign-in on nor turns
+ * automatic provisioning on. Choosing another default among the kept connectors is allowed.
+ * Both configs are normalized.
+ */
+export function onlyReducesDirectoryConnectors(
+  stored: DirectoryConnectorsConfig,
+  next: DirectoryConnectorsConfig
+): boolean {
+  if (next.enabled && !stored.enabled) return false;
+  if (next.auto_provision && !stored.auto_provision) return false;
+  const storedById = new Map(
+    stored.connectors.map((connector) => [connector.id, JSON.stringify(connector)])
+  );
+  return next.connectors.every(
+    (connector) => storedById.get(connector.id) === JSON.stringify(connector)
+  );
+}
+
+async function refuseDirectoryConnectorsWrite(
+  c: Context<{ Bindings: Env }>,
+  tenantId: string,
+  next: DirectoryConnectorsConfig | null
+): Promise<Response | null> {
+  const refusal = await capabilityRefusal(
+    c.env,
+    c.get('adminAuth' as never) as Parameters<typeof capabilityRefusal>[1],
+    'directory_connectors'
+  );
+  if (!refusal) return null;
+  if (refusal.status === 403 && next) {
+    const stored = normalizeConfig(await readConfig(c.env, tenantId));
+    if (onlyReducesDirectoryConnectors(stored, next)) return null;
+  }
+  return c.json(refusal.body, refusal.status, refusal.status === 503 ? { 'Retry-After': '5' } : {});
+}
+
+/**
+ * The directory password is not in the lite Login UI: switching the directory sign-in on is
+ * refused for a tenant in lite mode (lite-mode-guard.ts). Access is checked first, so a caller
+ * without it learns nothing about the tenant.
+ */
+export async function updateDirectoryConnectorsHandler(c: Context<{ Bindings: Env }>) {
+  const tenantId = c.req.param('tenantId')!;
+  const accessError = await requireTenantResourceAccess(c, tenantId);
+  if (accessError) return accessError;
+  const parsed = DirectoryConnectorsUpdateSchema.safeParse(await c.req.json().catch(() => null));
+  // While the platform has the directory_connectors capability off, a save may only take
+  // connectors away or switch sign-in off (see onlyReducesDirectoryConnectors); an unreadable
+  // switch refuses every save.
+  const capabilityError = await refuseDirectoryConnectorsWrite(
+    c,
+    tenantId,
+    parsed.success ? normalizeConfig(parsed.data) : null
+  );
+  if (capabilityError) return capabilityError;
+  if (!parsed.success || normalizeConfig(parsed.data).enabled !== true) {
+    return updateDirectoryConnectorsUnguarded(c);
+  }
+  return runLiteGuardedWrite(c, tenantId, {
+    check: async () => [{ code: 'method_unsupported', subject: 'directory_password' }],
+    write: () => updateDirectoryConnectorsUnguarded(c),
+  });
 }

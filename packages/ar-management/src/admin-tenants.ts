@@ -12,16 +12,23 @@
  * @packageDocumentation
  */
 
+import {
+  TenantServiceFlowsSchema,
+  installTenantFlows,
+  snapshotTenantFlowSelection,
+  type TenantFlowSnapshot,
+  type TenantServiceFlows,
+} from './tenant-service-flow-presets';
 import { samlDrAll } from '@authrim/ar-lib-core/services/tenant-portability/saml-dr-writer';
 import type { Context } from 'hono';
 import type { Env } from '@authrim/ar-lib-core';
 import {
+  seedDefaultConsentStatements,
   createD1Adapter,
   type DatabaseAdapter,
   createErrorResponse,
   AR_ERROR_CODES,
-  createAuditLog,
-  createAuditLogFromContext,
+  getDefaultTenantId,
   getLogger,
   getPrimaryTenantId,
   getTenantIdFromContext,
@@ -50,14 +57,28 @@ import {
   generateVersion,
   requireDedicatedAdminDatabaseAdapter,
   runTenantBackupCoveredEffect,
+  isDatabaseSource,
+  readTenantDatabaseAppliedSchemaVersion,
 } from '@authrim/ar-lib-core';
 import { DatabaseSettingsCanonicalStore } from '@authrim/ar-lib-core/services/settings-canonical-store';
+import { requireAdminStepUp } from './admin-step-up-gate';
+import {
+  activeTenantDeleteJobGuard,
+  TENANT_DELETION_CANCELLED_ERROR,
+} from './tenant-deletion-job-predicate';
+import { resolveTenantDeletionChainOperationId } from './tenant-deletion-chain';
+import { failedTenantDeletionNeedsCancel } from './tenant-deletion-reactivation-guard';
+import { cancelTenantDeletion } from './tenant-deletion-cancel';
+import { getAdminActorAuditMetadata } from './admin-shared';
 import { createOpaqueTenantKey } from './logging-tenant-key';
+import { ensureTenantLoginUiClient } from './tenant-login-ui-client';
 import { materializeDisabledTenantEmailProviderOrder } from './notification-provider-projection';
 import {
   activateTenantAliasDirectory,
   disableTenantAliasDirectory,
   prepareTenantAliasDirectory,
+  ensureActiveTenantDiscoveryAliasDirectory,
+  resolveTenantDiscoveryAliasDirectoryInput,
 } from './tenant-alias-directory';
 import {
   TenantProvisioningOperationRepository,
@@ -103,7 +124,11 @@ import {
   getTenantInventoryScope,
   hasPlatformTenantManagementAuthority,
   requirePlatformTenantManagementAuthority,
+  requireTenantProvisioningAuthority,
+  requireTenantReadAuthority,
 } from './admin-tenant-access';
+import { recordAdminOperationAudit } from './admin-operation-audit';
+import { recordAdminOperationAuditFromEnv } from './admin-operation-audit';
 
 // =============================================================================
 // Constants
@@ -137,23 +162,22 @@ export const TENANT_TABLES_TO_DELETE = [
   'ciba_requests',
   'device_codes',
   'external_idp_auth_states',
+  'external_idp_data_deletion_requests',
   'flows',
   'password_reset_tokens',
   // Consents
-  'client_consent_overrides',
   'client_trust_policies',
   'consent_history',
   'consent_item_history',
-  'consent_policies',
-  'consent_policy_items',
-  'consent_policy_versions',
   'consent_records',
   'consent_statement_localizations',
   'consent_statement_versions',
   'consent_statements',
+  'oauth_client_consent_revocations',
   'oauth_client_consents',
+  'saml_sp_release_consent_revocations',
+  'saml_sp_release_consents',
   'sign_in_confirmation_policies',
-  'tenant_consent_requirements',
   'user_consent_records',
   // Flow runtime resources
   'screens',
@@ -174,23 +198,25 @@ export const TENANT_TABLES_TO_DELETE = [
   'upstream_providers',
   // Clients
   'oauth_clients',
-  // Organizations
-  'org_domain_mappings',
-  'subject_org_membership',
-  'organizations',
   // Policies
   'permission_change_audit',
   'permission_check_audit',
   'policy_rules',
+  'policy_rules_version',
   'policy_simulations',
+  'check_resources',
+  'check_resource_types',
   'relation_definitions',
   'relationship_closure',
   'relationships',
   'resource_permissions',
   'role_assignment_rules',
+  // Groups (memberships and group grants before the groups they name)
+  'group_memberships',
+  'group_role_assignments',
+  'groups',
   // Roles
   'role_assignments',
-  'user_roles',
   'roles',
   // Security
   'security_threats',
@@ -280,6 +306,7 @@ export interface TenantControlPlaneProvisioningInput {
   operationKind?: 'create' | 'clone';
   sourceTenantId?: string | null;
   preparationPayload?: Record<string, unknown> | null;
+  serviceFlows?: TenantServiceFlows;
 }
 
 // =============================================================================
@@ -340,13 +367,18 @@ function formatTenant(row: TenantRow) {
   };
 }
 
+/**
+ * The caller recorded as the actor of a tenant operation: the Admin user's id, or the machine
+ * principal's id (`actorId`, as the other Admin handlers record it); the actor type goes in the
+ * audit metadata (`getAdminActorAuditMetadata`).
+ */
 function getAdminActorId(c: Context<{ Bindings: Env }>): string {
-  const adminContext = c as unknown as Context<{
-    Bindings: Env;
-    Variables: { adminAuth?: { adminId?: string } | null };
-  }>;
-  const adminAuth = adminContext.get('adminAuth');
-  return adminAuth?.adminId ?? 'admin-ui';
+  const adminAuth = getAdminAuth(c);
+  return adminAuth?.actorId ?? adminAuth?.userId ?? 'unknown';
+}
+
+function adminActorAuditMetadata(c: Context<{ Bindings: Env }>): Record<string, unknown> {
+  return getAdminActorAuditMetadata(getAdminAuth(c));
 }
 
 function requiredPathParam(c: Context<{ Bindings: Env }>, name: string): string {
@@ -385,6 +417,7 @@ const CreateTenantSchema = z.object({
     .optional(),
   description: z.string().max(500).optional(),
   isolation_policy: z.enum(['shared_pool', 'tenant_exclusive']).default('tenant_exclusive'),
+  service_flows: TenantServiceFlowsSchema.default({ mode: 'none' }),
 });
 
 const UpdateTenantSchema = z
@@ -796,6 +829,30 @@ async function publishProvisionedTenantRegistry(
   if (placement.isolationPolicy !== operation.isolationPolicy) {
     throw new Error('tenant_provisioning_runtime_placement_mismatch');
   }
+  // The registry must carry the schema version the database is actually migrated to; a stale
+  // version makes the deep health check mark the store degraded.
+  const appliedSchemaVersions = new Map<string, number>();
+  for (const bindingRef of new Set(targets.map((target) => target.bindingRef))) {
+    const source = (env as unknown as Record<string, unknown>)[bindingRef];
+    if (!isDatabaseSource(source)) {
+      throw new Error('tenant_provisioning_schema_version_unavailable');
+    }
+    let version: number;
+    try {
+      version = await readTenantDatabaseAppliedSchemaVersion(source);
+    } catch {
+      throw new Error('tenant_provisioning_schema_version_unavailable');
+    }
+    if (!Number.isSafeInteger(version) || version < 1) {
+      throw new Error('tenant_provisioning_schema_version_unavailable');
+    }
+    appliedSchemaVersions.set(bindingRef, version);
+  }
+  const appliedSchemaVersion = (bindingRef: string): number => {
+    const version = appliedSchemaVersions.get(bindingRef);
+    if (version === undefined) throw new Error('tenant_provisioning_schema_version_unavailable');
+    return version;
+  };
   for (const target of targets) {
     const role = target.dataRole === 'tenant_pii' ? 'tenant_pii' : 'tenant_core';
     const shardGroup = target.dataRole === 'tenant_core/users' ? 'users' : 'default';
@@ -807,7 +864,7 @@ async function publishProvisionedTenantRegistry(
       database_id: target.databaseId,
       database_name: target.databaseName,
       binding_ref: target.bindingRef,
-      schema_version: 1,
+      schema_version: appliedSchemaVersion(target.bindingRef),
       status: 'active',
       shard_group: shardGroup,
       shard_index: 0,
@@ -990,6 +1047,33 @@ function tenantProvisioningDependencies(
       );
       await seedTenantDefaultSettings(env, operation.tenantId);
       await initTenantKeyManager(env.KEY_MANAGER, operation.tenantId);
+      // Seed screens, then install only the explicitly selected published service-flow snapshots.
+      const [{ ensureDefaultScreensIn }, { seedDefaultRegistrationFlow }] = await Promise.all([
+        import('./admin-screens'),
+        import('./admin-flows'),
+      ]);
+      await ensureDefaultScreensIn(tenantAdapter, operation.tenantId);
+      const selection = operation.serviceFlows?.selection;
+      if (selection) {
+        const snapshot = operation.serviceFlows?.snapshot as TenantFlowSnapshot | undefined;
+        if (!snapshot) throw new Error('tenant_provisioning_service_flow_snapshot_missing');
+        await installTenantFlows(
+          tenantAdapter,
+          adminAdapter,
+          operation.tenantId,
+          snapshot,
+          operation.createdBy,
+          now,
+          env
+        );
+      } else {
+        // Resume operations accepted before explicit service-flow selection was introduced.
+        await seedDefaultRegistrationFlow(tenantAdapter, operation.tenantId, now);
+      }
+      // Its terms of service and privacy policy, published, for its flows to ask.
+      await seedDefaultConsentStatements(tenantAdapter, operation.tenantId);
+      // The client the Login UI signs people in with, so the tenant's own sign-in page works.
+      await ensureTenantLoginUiClient(env, tenantAdapter, operation.tenantId);
     },
     publishRegistry(operation, route) {
       return publishProvisionedTenantRegistry(env, adminAdapter, operation, route);
@@ -1041,21 +1125,28 @@ function tenantProvisioningDependencies(
         tenantId: operation.tenantId,
         now,
       });
+      const copied = operation.serviceFlows?.snapshot as TenantFlowSnapshot | undefined;
+      for (const client of copied?.rps?.clients ?? []) {
+        const alias = await resolveTenantDiscoveryAliasDirectoryInput(env, {
+          tenantId: operation.tenantId,
+          aliasKind: 'client_id',
+          aliasValue: client.clientId,
+        });
+        await ensureActiveTenantDiscoveryAliasDirectory(env, alias);
+      }
       await syncTenantExistsCache(env.AUTHRIM_CONFIG, operation.tenantId, 'active');
       if (operation.operationKind === 'clone') {
-        await createAuditLog(env, {
+        await recordAdminOperationAuditFromEnv(env, {
           tenantId: operation.tenantId,
-          userId: operation.createdBy,
+          actorId: operation.createdBy,
           action: 'tenant.cloned',
-          resource: 'tenant',
+          resourceType: 'tenant',
           resourceId: operation.tenantId,
-          ipAddress: 'internal',
-          userAgent: 'tenant-provisioning-saga',
-          metadata: JSON.stringify({
+          metadata: {
             operation_id: operation.operationId,
             source_tenant_id: operation.sourceTenantId,
             ...(operation.preparationResult ?? {}),
-          }),
+          },
           severity: 'info',
         });
       }
@@ -1184,6 +1275,7 @@ export async function beginTenantProvisioning(
       operationKind: input.operationKind ?? 'create',
       sourceTenantId: input.sourceTenantId ?? null,
       preparationPayload: input.preparationPayload ?? null,
+      ...(input.serviceFlows?.mode === 'copy' ? { serviceFlows: input.serviceFlows } : {}),
       residencyPolicyId: c.env.DEFAULT_RESIDENCY_PROFILE_ID ?? 'builtin:residency:default',
       residencyPartition: 'default',
       isolationPolicy: input.isolationPolicy,
@@ -1204,7 +1296,7 @@ export async function beginTenantProvisioning(
       [input.id]
     );
     if (!tenant) {
-      await upsertTenantRow(platformAdapter, {
+      await insertTenantDraftIfAbsent(platformAdapter, {
         id: existingOperation.tenantId,
         tenantCode: existingOperation.tenantCode,
         name: existingOperation.tenantName,
@@ -1219,6 +1311,9 @@ export async function beginTenantProvisioning(
       );
     }
     if (!tenant) throw new Error('tenant_provisioning_draft_missing');
+    // No comparison of the mutable `tenant_code` here: the operation is keyed by tenant id and
+    // environment and its request hash matched, so the row with this id belongs to it, and an
+    // administrator may since have changed the code (a replay must still return the tenant).
     if (
       existingOperation.status === 'queued' ||
       existingOperation.status === 'running' ||
@@ -1262,6 +1357,22 @@ export async function beginTenantProvisioning(
     });
   }
 
+  let serviceFlows: Record<string, unknown> | null = null;
+  if (input.serviceFlows) {
+    const selection = TenantServiceFlowsSchema.parse(input.serviceFlows);
+    try {
+      serviceFlows = { selection, snapshot: await snapshotTenantFlowSelection(c.env, selection) };
+    } catch (error) {
+      return c.json(
+        {
+          error: 'invalid_request',
+          error_description:
+            error instanceof Error ? error.message : 'Service flows could not be copied',
+        },
+        400
+      );
+    }
+  }
   let operation: TenantProvisioningOperationView;
   try {
     operation = await repository.create({
@@ -1274,6 +1385,7 @@ export async function beginTenantProvisioning(
       operationKind,
       sourceTenantId: input.sourceTenantId ?? null,
       preparationPayload: input.preparationPayload ?? null,
+      serviceFlows,
       residencyPolicyId: c.env.DEFAULT_RESIDENCY_PROFILE_ID ?? 'builtin:residency:default',
       residencyPartition: 'default',
       isolationPolicy: input.isolationPolicy,
@@ -1295,7 +1407,7 @@ export async function beginTenantProvisioning(
     }
     operation = concurrent;
   }
-  await upsertTenantRow(platformAdapter, {
+  await insertTenantDraftIfAbsent(platformAdapter, {
     id: operation.tenantId,
     tenantCode: operation.tenantCode,
     name: operation.tenantName,
@@ -1309,6 +1421,9 @@ export async function beginTenantProvisioning(
     [input.id]
   );
   if (!tenant) throw new Error('tenant_provisioning_draft_missing');
+  if (tenant.tenant_code !== operation.tenantCode) {
+    return tenantDraftConflict(c);
+  }
   c.executionCtx?.waitUntil(
     runTenantBackupCoveredEffect(c.env, { tenantId: input.id }, () =>
       processNextTenantProvisioning(c.env)
@@ -1346,6 +1461,56 @@ async function upsertTenantRow(
       input.id,
       input.tenantCode,
       tenantKey,
+      input.name,
+      input.description,
+      input.isolationPolicy,
+      input.lifecycleState,
+      getDefaultTenantGuard(false),
+      input.nowTs,
+      input.nowTs,
+    ]
+  );
+}
+
+/**
+ * Inserts the draft tenant row when there is none, and never touches an existing one: a row that
+ * already exists belongs to the saga (it may have become `active`, or the default, since this
+ * request read the operation), so its lifecycle is left alone. The caller then reads the row and
+ * checks it is this request's (`tenant_code`), see `tenantDraftConflict`, where a row of this id
+ * was written by someone else between the existence check and this insert.
+ */
+function tenantDraftConflict(c: Context<{ Bindings: Env }>): Promise<Response> {
+  return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_INVALID_VALUE, {
+    variables: {
+      field: 'id',
+      reason: 'Tenant provisioning request conflicts with existing operation',
+    },
+  });
+}
+
+async function insertTenantDraftIfAbsent(
+  adapter: DatabaseAdapter,
+  input: {
+    id: string;
+    tenantCode: string;
+    name: string;
+    description: string | null;
+    isolationPolicy: 'shared_pool' | 'tenant_exclusive';
+    lifecycleState: TenantLifecycleState;
+    nowTs: number;
+  }
+): Promise<void> {
+  await adapter.execute(
+    `INSERT INTO tenants (
+       id, tenant_code, tenant_key, name, description, isolation_policy, lifecycle_state, is_default,
+       default_tenant_guard, created_at, updated_at
+     )
+     VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
+     ON CONFLICT(id) DO NOTHING`,
+    [
+      input.id,
+      input.tenantCode,
+      createOpaqueTenantKey(),
       input.name,
       input.description,
       input.isolationPolicy,
@@ -1405,8 +1570,9 @@ export async function adminTenantsListHandler(c: Context<{ Bindings: Env }>) {
       tenantFilters.push('id = ?');
       tenantParams.push(getSingleTenantId(c.env));
     } else if (!hasPlatformAuthority) {
-      tenantFilters.push(`id IN (${scopedTenantIds.map(() => '?').join(', ')})`);
-      tenantParams.push(...scopedTenantIds);
+      // One JSON parameter, however many tenants the token is scoped to (D1 binds at most 100).
+      tenantFilters.push('id IN (SELECT value FROM json_each(?))');
+      tenantParams.push(JSON.stringify(scopedTenantIds));
     }
 
     const query = [
@@ -1437,7 +1603,10 @@ export async function adminTenantsListHandler(c: Context<{ Bindings: Env }>) {
  * Create a new tenant
  */
 export async function adminTenantCreateHandler(c: Context<{ Bindings: Env }>) {
-  const platformError = await requirePlatformTenantManagementAuthority(c);
+  const platformError = await requireTenantProvisioningAuthority(
+    c,
+    ADMIN_PERMISSIONS.TENANT_PROVISION
+  );
   if (platformError) {
     return platformError;
   }
@@ -1467,12 +1636,19 @@ export async function adminTenantCreateHandler(c: Context<{ Bindings: Env }>) {
       name,
       description: description ?? null,
       isolationPolicy: isolation_policy,
+      serviceFlows: parseResult.data.service_flows,
     });
     if (started instanceof Response) return started;
-    await createAuditLogFromContext(c, 'tenant.provisioning_requested', 'tenant', id, {
-      operation_id: started.operation.operationId,
-      tenant_code: tenantCode,
-      isolation_policy,
+    await recordAdminOperationAudit(c, {
+      action: 'tenant.provisioning_requested',
+      resourceType: 'tenant',
+      resourceId: id,
+      metadata: {
+        operation_id: started.operation.operationId,
+        tenant_code: tenantCode,
+        isolation_policy,
+        ...adminActorAuditMetadata(c),
+      },
     });
     return c.json(
       {
@@ -1493,7 +1669,10 @@ export async function adminTenantCreateHandler(c: Context<{ Bindings: Env }>) {
 
 /** GET /api/admin/tenants/:id/provisioning */
 export async function adminTenantProvisioningStatusHandler(c: Context<{ Bindings: Env }>) {
-  const platformError = await requirePlatformTenantManagementAuthority(c);
+  const platformError = await requireTenantProvisioningAuthority(
+    c,
+    ADMIN_PERMISSIONS.TENANT_PROVISION
+  );
   if (platformError) return platformError;
   const tenantId = requiredPathParam(c, 'id');
   const environmentId = c.env.AUTHRIM_ENVIRONMENT_NAME;
@@ -1517,10 +1696,11 @@ export async function adminTenantProvisioningStatusHandler(c: Context<{ Bindings
 
 /**
  * GET /api/admin/tenants/:id
- * Get a single tenant
+ * Get a single tenant (id, code, name, description, isolation policy, lifecycle state).
+ * Also open to a global machine token holding `admin:tenants:provision`.
  */
 export async function adminTenantGetHandler(c: Context<{ Bindings: Env }>) {
-  const platformError = await requirePlatformTenantManagementAuthority(c);
+  const platformError = await requireTenantReadAuthority(c);
   if (platformError) {
     return platformError;
   }
@@ -1640,8 +1820,13 @@ export async function adminTenantUpdateHandler(c: Context<{ Bindings: Env }>) {
       [id]
     );
 
-    await createAuditLogFromContext(c, 'tenant.updated', 'tenant', id, {
-      changes: updates,
+    await recordAdminOperationAudit(c, {
+      action: 'tenant.updated',
+      resourceType: 'tenant',
+      resourceId: id,
+      metadata: {
+        changes: updates,
+      },
     });
 
     if (!updated) throw new Error('tenant_update_reflection_failed');
@@ -1776,6 +1961,19 @@ async function executeTenantLifecycleCommand(
     );
   }
 
+  // The deployment default tenant is the home of every cross-tenant admin (admin credential
+  // design D9) and its id is a deployment setting, so it is protected whichever tenant carries
+  // the movable is_default label.
+  if (tenant.id === getDefaultTenantId(c.env) && (command === 'suspend' || command === 'freeze')) {
+    return c.json(
+      {
+        error: 'default_tenant_protected',
+        error_description: 'The deployment default tenant cannot be suspended or frozen',
+      },
+      409
+    );
+  }
+
   let transition: { targetState: TenantLifecycleState; async: boolean };
   try {
     transition = validateTenantLifecycleTransition(
@@ -1790,7 +1988,10 @@ async function executeTenantLifecycleCommand(
     );
   }
 
-  const nowTs = Math.max(Math.floor(Date.now() / 1000), tenant.updated_at + 1);
+  const wallClockSeconds = Math.floor(Date.now() / 1000);
+  // `nowTs` is the tenant's version (it can run ahead of the clock); `accepted_at` is the pure wall
+  // clock, comparable with the acceptance time of a deletion job.
+  const nowTs = Math.max(wallClockSeconds, tenant.updated_at + 1);
   const jobId = crypto.randomUUID();
   const validationKind = command === 'restore-validate' ? 'restore' : command;
   const config = {
@@ -1802,6 +2003,7 @@ async function executeTenantLifecycleCommand(
     break_glass: parsed.data.break_glass,
     idempotency_key: idempotencyKey,
     expected_updated_at: parsed.data.expected_updated_at,
+    accepted_at: wallClockSeconds,
     actor_id: adminAuth?.actorId ?? adminAuth?.userId ?? null,
   };
   const nextState =
@@ -1818,11 +2020,76 @@ async function executeTenantLifecycleCommand(
   // The tenant moves first, then its job is kept in DB_ADMIN (another database: no transaction
   // spans both). A job not kept moves the tenant back, so the same request can be sent again;
   // the validation never runs for a move that did not happen, as its job is kept only after it.
+  // The commands that bring a tenant back (or toward service) refuse, in the statement itself,
+  // while the tenant has an active deletion job: that job is working it out of service.
+  const reactivates =
+    command === 'resume' || command === 'unfreeze' || command === 'restore-validate';
+  if (reactivates) {
+    // A tenant left suspended by a failed deletion whose route is still quarantined or disabled
+    // is brought back by cancelling that deletion (it reactivates the route; resume would not).
+    // The jobs and the route are in different databases, so this is a code check; a route that
+    // cannot be read refuses.
+    let needsCancel: boolean;
+    try {
+      needsCancel = await failedTenantDeletionNeedsCancel(
+        adapter,
+        requireDedicatedAdminDatabaseAdapter(c.env, 'tenant-deletion-chain'),
+        id
+      );
+    } catch (error) {
+      getLogger(c)
+        .module('ADMIN-TENANTS')
+        .error('Tenant route state unreadable for a reactivation', { id, command }, error as Error);
+      return c.json(
+        {
+          error: 'tenant_route_state_unavailable',
+          error_description: 'The tenant route state could not be read; nothing was changed',
+        },
+        503
+      );
+    }
+    if (needsCancel) {
+      return c.json(
+        {
+          error: 'tenant_deletion_failed_use_cancel',
+          error_description:
+            'The last deletion of this tenant failed and left its route out of service; cancel it with POST /api/admin/tenants/{id}/deletion/cancel before reactivating the tenant',
+        },
+        409
+      );
+    }
+  }
+  const activeDeletion = activeTenantDeleteJobGuard(id, nowTs);
   const update = await adapter.execute(
-    'UPDATE tenants SET lifecycle_state = ?, updated_at = ? WHERE id = ? AND lifecycle_state = ? AND updated_at = ?',
-    [nextState, nowTs, id, tenant.lifecycle_state, tenant.updated_at]
+    `UPDATE tenants SET lifecycle_state = ?, updated_at = ? WHERE id = ? AND lifecycle_state = ? AND updated_at = ?${
+      reactivates ? ` AND NOT EXISTS (${activeDeletion.sql})` : ''
+    }`,
+    [
+      nextState,
+      nowTs,
+      id,
+      tenant.lifecycle_state,
+      tenant.updated_at,
+      ...(reactivates ? activeDeletion.params : []),
+    ]
   );
   if (update.rowsAffected === 0) {
+    if (reactivates) {
+      const deleting = await adapter.queryOne(
+        `SELECT 1 AS found WHERE EXISTS (${activeDeletion.sql})`,
+        activeDeletion.params
+      );
+      if (deleting) {
+        return c.json(
+          {
+            error: 'tenant_deletion_in_progress',
+            error_description:
+              'The tenant has a deletion in progress; wait for it to finish or fail before reactivating it',
+          },
+          409
+        );
+      }
+    }
     return c.json(
       { error: 'lifecycle_conflict', error_description: 'Tenant lifecycle changed concurrently' },
       409
@@ -1889,29 +2156,39 @@ async function executeTenantLifecycleCommand(
           ? syncTenantExistsCache(c.env.AUTHRIM_CONFIG, id, nextState)
           : deleteTenantExistsCache(c.env.AUTHRIM_CONFIG, id)
       ).catch(() => undefined);
-      await createAuditLogFromContext(c, `tenant.lifecycle.${command}`, 'tenant', id, {
-        job_id: null,
-        job_kept: false,
-        move_stands: moveStands,
-        source_state: tenant.lifecycle_state,
-        target_state: nextState,
-        observed_state: current?.lifecycle_state ?? null,
-        reason: parsed.data.reason,
-        break_glass: parsed.data.break_glass,
-        idempotency_key: idempotencyKey,
+      await recordAdminOperationAudit(c, {
+        action: `tenant.lifecycle.${command}`,
+        resourceType: 'tenant',
+        resourceId: id,
+        metadata: {
+          job_id: null,
+          job_kept: false,
+          move_stands: moveStands,
+          source_state: tenant.lifecycle_state,
+          target_state: nextState,
+          observed_state: current?.lifecycle_state ?? null,
+          reason: parsed.data.reason,
+          break_glass: parsed.data.break_glass,
+          idempotency_key: idempotencyKey,
+        },
       }).catch(() => undefined);
     }
     throw error;
   }
 
   await syncTenantExistsCache(c.env.AUTHRIM_CONFIG, id, nextState);
-  await createAuditLogFromContext(c, `tenant.lifecycle.${command}`, 'tenant', id, {
-    job_id: jobId,
-    source_state: tenant.lifecycle_state,
-    target_state: nextState,
-    reason: parsed.data.reason,
-    break_glass: parsed.data.break_glass,
-    idempotency_key: idempotencyKey,
+  await recordAdminOperationAudit(c, {
+    action: `tenant.lifecycle.${command}`,
+    resourceType: 'tenant',
+    resourceId: id,
+    metadata: {
+      job_id: jobId,
+      source_state: tenant.lifecycle_state,
+      target_state: nextState,
+      reason: parsed.data.reason,
+      break_glass: parsed.data.break_glass,
+      idempotency_key: idempotencyKey,
+    },
   });
 
   return c.json(
@@ -2044,10 +2321,15 @@ export async function adminTenantLifecycleJobRetryHandler(c: Context<{ Bindings:
       [retryProgress, nowTs, nowTs, jobId, id]
     );
   }
-  await createAuditLogFromContext(c, 'tenant.lifecycle.validation_retry_requested', 'tenant', id, {
-    job_id: jobId,
-    prior_status: job.status,
-    config: job.config ? JSON.parse(job.config) : null,
+  await recordAdminOperationAudit(c, {
+    action: 'tenant.lifecycle.validation_retry_requested',
+    resourceType: 'tenant',
+    resourceId: id,
+    metadata: {
+      job_id: jobId,
+      prior_status: job.status,
+      config: job.config ? JSON.parse(job.config) : null,
+    },
   });
   const config = job.config
     ? (JSON.parse(job.config) as { source_state?: TenantLifecycleState })
@@ -2069,7 +2351,10 @@ export async function adminTenantLifecycleJobRetryHandler(c: Context<{ Bindings:
  * Retry a blocked Control Plane tenant provisioning operation.
  */
 export async function adminTenantProvisioningRetryHandler(c: Context<{ Bindings: Env }>) {
-  const platformError = await requirePlatformTenantManagementAuthority(c);
+  const platformError = await requireTenantProvisioningAuthority(
+    c,
+    ADMIN_PERMISSIONS.TENANT_PROVISION
+  );
   if (platformError) {
     return platformError;
   }
@@ -2109,8 +2394,14 @@ export async function adminTenantProvisioningRetryHandler(c: Context<{ Bindings:
           processNextTenantProvisioning(c.env)
         )
       );
-      await createAuditLogFromContext(c, 'tenant.provisioning_retry.requested', 'tenant', id, {
-        operation_id: retried.operationId,
+      await recordAdminOperationAudit(c, {
+        action: 'tenant.provisioning_retry.requested',
+        resourceType: 'tenant',
+        resourceId: id,
+        metadata: {
+          operation_id: retried.operationId,
+          ...adminActorAuditMetadata(c),
+        },
       });
       return c.json(formatTenantProvisioningOperation(retried), 202);
     }
@@ -2133,7 +2424,10 @@ export async function adminTenantProvisioningRetryHandler(c: Context<{ Bindings:
  * Remove a failed tenant draft and release any uncommitted Control allocation.
  */
 export async function adminTenantProvisioningCleanupHandler(c: Context<{ Bindings: Env }>) {
-  const platformError = await requirePlatformTenantManagementAuthority(c);
+  const platformError = await requireTenantProvisioningAuthority(
+    c,
+    ADMIN_PERMISSIONS.TENANT_PROVISION
+  );
   if (platformError) {
     return platformError;
   }
@@ -2176,12 +2470,27 @@ export async function adminTenantProvisioningCleanupHandler(c: Context<{ Binding
         );
       }
       if (controlOperation.status !== 'canceled') {
+        // One conditional statement: still pre-activation at the step read above, and not held
+        // by a worker. When it does not apply (a worker moved the operation, or activation began
+        // since the read), nothing below runs: every destructive step relies on this cancel.
         const canceled = await controlRepository.cancel(
           controlOperation.operationId,
           environmentId,
-          Math.floor(Date.now() / 1000)
+          Math.floor(Date.now() / 1000),
+          controlOperation.currentStep
         );
-        if (!canceled) throw new Error('tenant_provisioning_cleanup_conflict');
+        if (!canceled) {
+          const current = await controlRepository.getByTenant(id, environmentId);
+          return c.json(
+            {
+              error: 'tenant_provisioning_cleanup_conflict',
+              message:
+                'Tenant provisioning changed while cleanup was starting; nothing was removed. Retry provisioning or check its status.',
+              ...(current ? { provisioning: formatTenantProvisioningOperation(current) } : {}),
+            },
+            409
+          );
+        }
         controlOperation = canceled;
       }
 
@@ -2202,13 +2511,24 @@ export async function adminTenantProvisioningCleanupHandler(c: Context<{ Binding
         }
       }
       await cleanupTenantProvisioningArtifacts(c, adminAdapter, id, true);
-      if (controlOperation.operationKind === 'clone') {
+      if (
+        controlOperation.operationKind === 'clone' ||
+        (controlOperation.serviceFlows?.snapshot as TenantFlowSnapshot | undefined)?.rps
+      ) {
         await cleanupTenantCloneKvArtifacts(c.env, id);
       }
       if (route) {
         const tenantAdapter = createD1Adapter(
           tenantDefaultDatabase(c.env, route),
           `tenant-provisioning-cleanup:${id}`
+        );
+        // The Login UI client the seed step made (its web origins go with it); the tenant row
+        // still says provisioning, so only a draft's own client is removed.
+        await tenantAdapter.execute(
+          `DELETE FROM oauth_clients
+            WHERE tenant_id = ?
+              AND EXISTS (SELECT 1 FROM tenants WHERE id = ? AND lifecycle_state = 'provisioning')`,
+          [id, id]
         );
         await tenantAdapter.execute(
           "DELETE FROM tenants WHERE id = ? AND lifecycle_state = 'provisioning'",
@@ -2233,8 +2553,14 @@ export async function adminTenantProvisioningCleanupHandler(c: Context<{ Binding
         }
         await c.env.CONTROL.releaseTenantDefaultRoute({ allocationId: route.allocationId });
       }
-      await createAuditLogFromContext(c, 'tenant.provisioning_cleanup.succeeded', 'tenant', id, {
-        operation_id: controlOperation.operationId,
+      await recordAdminOperationAudit(c, {
+        action: 'tenant.provisioning_cleanup.succeeded',
+        resourceType: 'tenant',
+        resourceId: id,
+        metadata: {
+          operation_id: controlOperation.operationId,
+          ...adminActorAuditMetadata(c),
+        },
       });
       return c.json({
         status: 'cleaned',
@@ -2264,7 +2590,10 @@ export async function adminTenantProvisioningCleanupHandler(c: Context<{ Binding
  * The primary tenant cannot be deleted.
  */
 export async function adminTenantDeleteHandler(c: Context<{ Bindings: Env }>) {
-  const platformError = await requirePlatformTenantManagementAuthority(c);
+  const platformError = await requireTenantProvisioningAuthority(
+    c,
+    ADMIN_PERMISSIONS.TENANT_DELETE
+  );
   if (platformError) {
     return platformError;
   }
@@ -2280,6 +2609,16 @@ export async function adminTenantDeleteHandler(c: Context<{ Bindings: Env }>) {
     return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_INVALID_VALUE, {
       variables: { field: 'id', reason: 'Cannot delete the primary tenant' },
     });
+  }
+
+  if (id === getDefaultTenantId(c.env)) {
+    return c.json(
+      {
+        error: 'default_tenant_protected',
+        error_description: 'The deployment default tenant cannot be deleted',
+      },
+      409
+    );
   }
 
   try {
@@ -2318,49 +2657,128 @@ export async function adminTenantDeleteHandler(c: Context<{ Bindings: Env }>) {
       });
     }
 
-    // Get admin identity for job attribution
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any, @typescript-eslint/no-unsafe-call, @typescript-eslint/no-unsafe-member-access
-    const adminAuth = (c as any).get('adminAuth') as { adminId?: string } | null;
-    const createdBy = adminAuth?.adminId ?? 'unknown';
+    // Every check has passed; the receipt is spent here, right before the tenant is deactivated.
+    const stepUpRefused = await requireAdminStepUp(c as never, {
+      operation: 'tenant.delete',
+      targetTenantId: id,
+      targetIds: [id],
+    });
+    if (stepUpRefused) return stepUpRefused;
+
+    // The job records who asked for the deletion (an Admin user or a machine principal).
+    const createdBy = getAdminActorId(c);
 
     const nowTs = Math.floor(Date.now() / 1000);
     const jobId = crypto.randomUUID();
     // Estimate completion: max 1 hour (next hourly cron tick)
     const estimatedCompletion = nowTs + 3600;
 
-    await adapter.transaction(async (tx) => {
-      // Immediately move the tenant out of the runtime-active lifecycle to block new requests.
-      await tx.execute(
-        "UPDATE tenants SET lifecycle_state = 'deleting', updated_at = ? WHERE id = ?",
-        [nowTs, id]
+    // One atomic batch (D1 runs `batch` as a single transaction; the PostgreSQL adapter runs it
+    // between BEGIN and COMMIT, in order, so the second statement sees the first one's effect):
+    //  1. the guarded UPDATE is the one place the decision is made: it applies only to a tenant
+    //     that is still not the default, still in an operator-mutable state, and has no pending or
+    //     running deletion job, so a `set-default` or another deletion that ran since the read
+    //     above wins and nothing is changed;
+    //  2. the job row is inserted only for a tenant now `deleting` without such a job, which
+    //     statement 1 having matched guarantees. Either both happen or neither: no compensation.
+    const activeJob = activeTenantDeleteJobGuard(id, nowTs);
+    // Server-decided only: continues a failed deletion's route state, Control state and backup.
+    let chainOperationId: string | null = null;
+    try {
+      chainOperationId = await resolveTenantDeletionChainOperationId(
+        adapter,
+        requireDedicatedAdminDatabaseAdapter(c.env, 'tenant-deletion-chain'),
+        id
       );
-
-      await tx.execute(
-        `INSERT INTO admin_jobs (
-          id, tenant_id, job_type, status, progress, config,
-          created_by, created_at, updated_at, estimated_completion
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [
+    } catch {
+      chainOperationId = null;
+    }
+    // The adoption was read above, before this batch. Re-verified inside it: a failed deletion job
+    // of this tenant that is NOT cancel-marked must still own the adopted id, so a cancel that
+    // marked it meanwhile makes this batch not apply (409 below). And a cancel in progress (job
+    // marked `cancelling`, route not yet confirmed active) refuses a new deletion outright: the
+    // cancel is completed by repeating it. Both serialise with the cancel on this database.
+    const adoptionGuardSql = chainOperationId
+      ? `AND EXISTS (SELECT 1 FROM admin_jobs
+                      WHERE job_type = 'tenants/delete' AND status = 'failed'
+                        AND (error_message IS NULL OR error_message <> ?)
+                        AND json_extract(config, '$.tenant_id') = ?
+                        AND (id = ? OR json_extract(config, '$.operation_id') = ?))`
+      : '';
+    const adoptionGuardParams = chainOperationId
+      ? [TENANT_DELETION_CANCELLED_ERROR, id, chainOperationId, chainOperationId]
+      : [];
+    const cancellingJobSql = `SELECT 1 FROM admin_jobs
+                      WHERE job_type = 'tenants/delete' AND error_message = ?
+                        AND json_extract(config, '$.tenant_id') = ?
+                        AND (json_extract(progress, '$.stage') IS NULL
+                             OR json_extract(progress, '$.stage') <> 'cancelled')`;
+    const cancellingJobParams = [TENANT_DELETION_CANCELLED_ERROR, id];
+    const [started, queued] = await adapter.batch([
+      {
+        sql: `UPDATE tenants SET lifecycle_state = 'deleting', updated_at = ?
+               WHERE id = ? AND is_default = 0 AND default_tenant_guard IS NULL
+                 AND lifecycle_state IN (${TENANT_OPERATOR_MUTABLE_LIFECYCLE_STATES.map((state) => `'${state}'`).join(', ')})
+                 AND NOT EXISTS (${activeJob.sql})
+                 ${adoptionGuardSql}
+                 AND NOT EXISTS (${cancellingJobSql})`,
+        params: [nowTs, id, ...activeJob.params, ...adoptionGuardParams, ...cancellingJobParams],
+      },
+      {
+        sql: `INSERT INTO admin_jobs (
+                id, tenant_id, job_type, status, progress, config,
+                created_by, created_at, updated_at, estimated_completion
+              )
+              SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+               WHERE EXISTS (SELECT 1 FROM tenants WHERE id = ? AND lifecycle_state = 'deleting')
+                 AND NOT EXISTS (${activeJob.sql})`,
+        params: [
           jobId,
           getTenantIdFromContext(c),
           'tenants/delete',
           'pending',
           JSON.stringify({ stage: 'queued' }),
-          JSON.stringify({ tenant_id: id }),
+          JSON.stringify(
+            chainOperationId
+              ? { tenant_id: id, operation_id: chainOperationId, marker_aware: true }
+              : { tenant_id: id, marker_aware: true }
+          ),
           createdBy,
           nowTs,
           nowTs,
           estimatedCompletion,
-        ]
+          id,
+          ...activeJob.params,
+        ],
+      },
+    ]);
+    if (started?.rowsAffected !== 1) {
+      return c.json(
+        {
+          error: 'tenant_state_changed',
+          error_description:
+            'The tenant became the default, changed state, or already has a deletion queued; deletion was not started',
+        },
+        409
       );
-    });
+    }
+    if (queued?.rowsAffected !== 1) {
+      // Unreachable while the batch is atomic (statement 1 matching implies statement 2 does).
+      throw new Error('tenant_deletion_job_not_queued');
+    }
 
     // Invalidate cache so subsequent requests to this tenant return 404 immediately.
     await syncTenantExistsCache(c.env.AUTHRIM_CONFIG, id, 'deleting');
 
-    await createAuditLogFromContext(c, 'tenant.delete_queued', 'tenant', id, {
-      tenant_id: id,
-      job_id: jobId,
+    await recordAdminOperationAudit(c, {
+      action: 'tenant.delete_queued',
+      resourceType: 'tenant',
+      resourceId: id,
+      metadata: {
+        tenant_id: id,
+        job_id: jobId,
+        ...adminActorAuditMetadata(c),
+      },
     });
 
     return c.json(
@@ -2377,6 +2795,13 @@ export async function adminTenantDeleteHandler(c: Context<{ Bindings: Env }>) {
     return createErrorResponse(c, AR_ERROR_CODES.INTERNAL_ERROR);
   }
 }
+
+/**
+ * POST /api/admin/tenants/:id/deletion/cancel
+ * Cancel a failed deletion that has not passed its point of no return (see tenant-deletion-cancel).
+ */
+export const adminTenantDeletionCancelHandler = (c: Context<{ Bindings: Env }>) =>
+  cancelTenantDeletion(c);
 
 /**
  * POST /api/admin/tenants/:id/set-default
@@ -2420,23 +2845,58 @@ export async function adminTenantSetDefaultHandler(c: Context<{ Bindings: Env }>
 
     const nowTs = Math.floor(Date.now() / 1000);
 
-    await adapter.transaction(async (tx) => {
-      await tx.execute(
-        'UPDATE tenants SET is_default = 0, default_tenant_guard = NULL, updated_at = ? WHERE is_default = 1',
-        [nowTs]
+    // One all-or-nothing batch whose statements both depend on the target still being active, so a
+    // deletion (or lifecycle change) that ran since the read above wins: nothing changes and the
+    // old default stays. A deletion that starts after this batch sees `is_default = 1` and refuses.
+    // Neither while the tenant has an active deletion job: that job must not find it the default.
+    const activeJob = activeTenantDeleteJobGuard(id, nowTs);
+    const results = await adapter.batch([
+      {
+        sql: `UPDATE tenants SET is_default = 0, default_tenant_guard = NULL, updated_at = ?
+               WHERE is_default = 1
+                 AND EXISTS (SELECT 1 FROM tenants WHERE id = ? AND lifecycle_state = 'active')
+                 AND NOT EXISTS (${activeJob.sql})`,
+        params: [nowTs, id, ...activeJob.params],
+      },
+      {
+        sql: `UPDATE tenants SET is_default = 1, default_tenant_guard = ?, updated_at = ?
+               WHERE id = ? AND lifecycle_state = 'active'
+                 AND NOT EXISTS (${activeJob.sql})`,
+        params: [getDefaultTenantGuard(true), nowTs, id, ...activeJob.params],
+      },
+    ]);
+    if (results[1]?.rowsAffected !== 1) {
+      const deleting = await adapter.queryOne(
+        `SELECT 1 AS found WHERE EXISTS (${activeJob.sql})`,
+        activeJob.params
       );
-      await tx.execute(
-        'UPDATE tenants SET is_default = 1, default_tenant_guard = ?, updated_at = ? WHERE id = ?',
-        [getDefaultTenantGuard(true), nowTs, id]
+      return c.json(
+        deleting
+          ? {
+              error: 'tenant_deletion_in_progress',
+              error_description:
+                'The tenant has a deletion in progress; it cannot become the default',
+            }
+          : {
+              error: 'tenant_state_changed',
+              error_description:
+                'The tenant is no longer active; the default tenant was not changed',
+            },
+        409
       );
-    });
+    }
 
     const updated = await adapter.queryOne<TenantRow>(
       'SELECT id, tenant_code, name, description, isolation_policy, lifecycle_state, is_default, created_at, updated_at FROM tenants WHERE id = ?',
       [id]
     );
 
-    await createAuditLogFromContext(c, 'tenant.set_default', 'tenant', id, { tenant_id: id });
+    await recordAdminOperationAudit(c, {
+      action: 'tenant.set_default',
+      resourceType: 'tenant',
+      resourceId: id,
+      metadata: { tenant_id: id },
+    });
 
     if (!updated) throw new Error('tenant_default_reflection_failed');
     return c.json(formatTenant(updated));

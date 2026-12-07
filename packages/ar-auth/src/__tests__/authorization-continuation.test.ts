@@ -12,6 +12,20 @@ const request = {
 };
 
 describe('authorization request continuation', () => {
+  it('preserves resource and audience through login and consent continuations', () => {
+    const first = createAuthorizationRequestContinuation({
+      ...request,
+      resource: 'https://issuer.example.com',
+      audience: 'https://issuer.example.com',
+    });
+    const restored = parseAuthorizationRequestContinuation(first)!;
+    const second = createAuthorizationRequestContinuation({ ...restored });
+    expect(parseAuthorizationRequestContinuation(second)).toMatchObject({
+      resource: 'https://issuer.example.com',
+      audience: 'https://issuer.example.com',
+    });
+  });
+
   it('carries that the request came in a signed request object', () => {
     const continuation = createAuthorizationRequestContinuation({
       ...request,

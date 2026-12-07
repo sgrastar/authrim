@@ -1,7 +1,7 @@
 openapi: 3.2.0
 info:
   title: Authrim Verifiable Credentials API
-  version: 0.5.0
+  version: 0.5.1
   summary: OpenID4VP, OpenID4VCI, status list, and DID endpoints.
   description: >
     Initial OpenAPI contract for `@authrim/ar-vc`.
@@ -89,6 +89,188 @@ paths:
           $ref: '#/components/responses/Error'
         '500':
           $ref: '#/components/responses/Error'
+  /vp/pd/{id}:
+    get:
+      tags: [OpenID4VP]
+      operationId: getVPPresentationDefinition
+      summary: Return a pending request's Presentation Exchange definition.
+      description: >-
+        Public wallet-facing target of presentation_definition_uri. Returns the stored definition
+        itself, without an envelope, only while this tenant's request is pending and unexpired.
+        Unknown, completed or expired requests, requests on an unconfigured shard and requests
+        without a presentation definition (including DCQL-only requests) return 404.
+        Storage failures return 500 so the wallet may retry.
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      responses:
+        '200':
+          description: The requested Presentation Exchange definition.
+          headers:
+            Cache-Control:
+              schema: { type: string, const: no-store }
+            Pragma:
+              schema: { type: string, const: no-cache }
+          content:
+            application/json:
+              schema:
+                type: object
+                description: The Presentation Exchange definition stored with the request.
+                additionalProperties: true
+        '404':
+          $ref: '#/components/responses/Error'
+        '429':
+          $ref: '#/components/responses/Error'
+        '500':
+          $ref: '#/components/responses/Error'
+  /vp/login/request/{id}:
+    get:
+      tags: [OpenID4VP]
+      operationId: getHaipLoginRequestObject
+      summary: Return the signed request object for a HAIP wallet login.
+      description: >-
+        Public wallet-facing request_uri target. Returns an ES256-signed JWT with an x5c
+        certificate chain and an x509_hash client identifier. The request asks for an SD-JWT VC
+        using DCQL, response_type vp_token and response_mode direct_post.jwt, and supplies the
+        public key for encrypting the response. It is served only while the request is pending
+        and unexpired in this tenant; otherwise 404 invalid_request_uri. Infrastructure failures
+        return 503 temporarily_unavailable. Responses are not cached.
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      responses:
+        '200':
+          description: The signed authorization request JWT.
+          headers:
+            Cache-Control:
+              schema: { type: string, const: no-store }
+          content:
+            application/oauth-authz-req+jwt:
+              schema: { type: string }
+        '404':
+          $ref: '#/components/responses/OAuthError'
+        '429':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/OAuthError'
+  /vp/login/response:
+    post:
+      tags: [OpenID4VP]
+      operationId: acceptHaipLoginWalletResponse
+      summary: Receive an encrypted HAIP wallet login response.
+      description: >-
+        Public wallet-facing direct_post.jwt endpoint. The response form field carries the
+        encrypted authorization response (compact JWE). Its protected-header kid identifies the
+        pending request. The complete URL-encoded request body must not exceed 80 KiB (81,920
+        bytes); other content types, invalid UTF-8, missing response and oversized bodies are
+        rejected with 400 invalid_request. Each accepted presentation is processed once. A refused
+        presentation returns 400 access_denied without disclosing the failed check; unknown or
+        replayed responses return 400 invalid_request. Infrastructure failures return 503
+        temporarily_unavailable and permit a retry. Responses are not cached.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              required: [response]
+              properties:
+                response:
+                  type: string
+                  minLength: 1
+                  description: Compact JWE containing the wallet's authorization response.
+      responses:
+        '200':
+          description: Verified; same-device responses contain redirect_uri, cross-device responses contain an empty JSON object.
+          headers:
+            Cache-Control:
+              schema: { type: string, const: no-store }
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  redirect_uri:
+                    type: string
+                    format: uri
+                    description: The address the same-device wallet opens next.
+        '400':
+          $ref: '#/components/responses/OAuthError'
+        '429':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/OAuthError'
+  /vp/admin/request/{id}:
+    get:
+      tags:
+        - OpenID4VP
+      summary: Return the signed request object of an administrator presentation.
+      description: >-
+        Wallet-facing request object of an administrator presentation (second factor of an admin
+        step-up, or its enrolment). A JAR signed with the tenant's VC issuer key under the
+        decentralized_identifier Client Identifier Prefix (did:web of the tenant host): one DCQL
+        query for the admin credential, one transaction_data entry, response_mode direct_post.
+        Served only while the request is pending; 404 invalid_request_uri otherwise.
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      responses:
+        '200':
+          description: The signed request object.
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                enum:
+                  - no-store
+          content:
+            application/oauth-authz-req+jwt:
+              schema:
+                type: string
+        '404':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+  /vp/admin/response:
+    post:
+      tags:
+        - OpenID4VP
+      summary: Receive the wallet response of an administrator presentation.
+      description: >-
+        direct_post response of an administrator presentation. vp_token is a JSON object with
+        exactly one presentation under the query id "admin": the admin credential (SD-JWT VC)
+        with a KB-JWT signed by its holder key over the request nonce, the client_id audience,
+        sd_hash (RFC 9901), transaction_data_hashes and the authrim_match_code claim (the two
+        digits shown in the console). A refused presentation fails the request for good (400
+        access_denied with the reason as error_description); an infrastructure error leaves it
+        open for another post (503).
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              required:
+                - vp_token
+                - state
+              properties:
+                vp_token:
+                  type: string
+                  maxLength: 32768
+                state:
+                  type: string
+                  description: The request id.
+      responses:
+        '200':
+          description: Verified.
+          content:
+            application/json:
+              schema:
+                type: object
+        '400':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
   /vp/requests/{id}:
     get:
       tags:
@@ -117,6 +299,45 @@ paths:
           $ref: '#/components/responses/Error'
         '500':
           $ref: '#/components/responses/Error'
+  /.well-known/oauth-authorization-server/vci:
+    get:
+      tags:
+        - OpenID4VCI
+      summary: Return RFC 8414 metadata of the pre-authorized Authorization Server.
+      description: >-
+        The Credential Issuer lists `<issuer>/vci` in `authorization_servers`. This AS only supports
+        the pre-authorized code grant, so it has no authorization endpoint and omits
+        `response_types_supported`.
+      responses:
+        '200':
+          description: Authorization Server metadata.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VCIAuthorizationServerMetadata'
+  /.well-known/jwt-vc-issuer:
+    get:
+      tags:
+        - OpenID4VCI
+      summary: Return SD-JWT VC issuer metadata (issuer signing keys).
+      description: >-
+        Active and overlap keys, plus public keys kept for up to 365 days after normal rotation so
+        that unexpired credentials still verify. Keys revoked by emergency rotation or by
+        `POST /api/admin/signing-keys/vc/{kid}/revoke` are never listed.
+      responses:
+        '200':
+          description: JWT VC Issuer Metadata.
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+              description: public, max-age=300
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JwtVcIssuerMetadata'
+        '500':
+          $ref: '#/components/responses/OAuthError'
   /vci/token:
     post:
       tags:
@@ -127,17 +348,22 @@ paths:
         assurance enabled, a default FAL of FAL2 or above with fal2_requires_dpop, or FAL3 with
         fal3_requires_par, refuses the grant with unauthorized_client before the offer is
         reserved. Assurance settings that cannot be read return 503 temporarily_unavailable.
+        Errors use OAuth codes: invalid_request (including a missing tx_code the offer requires,
+        or a tx_code the offer does not expect), invalid_grant (unknown, used or expired code, or a
+        wrong tx_code), unsupported_grant_type, and invalid_authorization_details
+        (authorization_details is not supported). The token lives at most 300 seconds and no
+        authorization_details are returned, so the wallet requests by credential_configuration_id.
       requestBody:
         $ref: '#/components/requestBodies/VCIToken'
       responses:
         '200':
           $ref: '#/components/responses/VCIToken'
         '400':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/OAuthError'
         '500':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/OAuthError'
         '503':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/OAuthError'
   /vci/nonce:
     post:
       tags:
@@ -159,29 +385,46 @@ paths:
       tags:
         - OpenID4VCI
       summary: Get a credential offer.
+      description: >-
+        Referenced by `openid-credential-offer://?credential_offer_uri=...`. Unknown, expired and
+        already used offers all return 404 not_found. The path segment is a bearer secret and is
+        redacted in logs.
       parameters:
         - $ref: '#/components/parameters/Id'
       responses:
         '200':
           $ref: '#/components/responses/CredentialOffer'
-        '400':
-          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/OAuthError'
         '500':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/OAuthError'
   /vci/credential:
     post:
       tags:
         - OpenID4VCI
       summary: Issue a credential.
+      description: >-
+        Errors: 401 invalid_token with `WWW-Authenticate: Bearer error="invalid_token"`; 400
+        invalid_credential_request, unknown_credential_configuration, invalid_proof or
+        invalid_nonce. `credential_identifier` and the pre-Final `proof` parameter are rejected.
+        Each offer yields at most one credential: the first request that passes validation claims
+        the issuance, and every other or later request with the same offer (even with the same
+        access token) gets 400 invalid_credential_request, as does a request whose issuance
+        cannot be completed (for an administrator credential: the administrator is no longer
+        eligible). A failed or interrupted issuance ends the offer; a new offer is needed.
+        Administrator credentials (`AuthrimAdminCredential`) are issued only for offers created
+        through the dedicated admin path and always require a holder key.
       requestBody:
         $ref: '#/components/requestBodies/CredentialRequest'
       responses:
         '200':
           $ref: '#/components/responses/Credential'
         '400':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/OAuthError'
+        '401':
+          $ref: '#/components/responses/OAuthError'
         '500':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/OAuthError'
       security:
         - credentialBearer: []
   /vci/deferred:
@@ -194,10 +437,27 @@ paths:
       responses:
         '200':
           $ref: '#/components/responses/Credential'
+        '202':
+          description: Still pending; poll again after `interval` seconds.
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - transaction_id
+                  - interval
+                properties:
+                  transaction_id:
+                    type: string
+                  interval:
+                    type: integer
+                    example: 5
         '400':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/OAuthError'
+        '401':
+          $ref: '#/components/responses/OAuthError'
         '500':
-          $ref: '#/components/responses/Error'
+          $ref: '#/components/responses/OAuthError'
       security:
         - credentialBearer: []
   /vci/status-lists/{listId}:
@@ -214,6 +474,19 @@ paths:
           $ref: '#/components/responses/Error'
         '500':
           $ref: '#/components/responses/Error'
+        '503':
+          description: >-
+            The wallet allowlist could not be read, so the list was not signed. The body is
+            `{"error":"temporarily_unavailable"}` with `Cache-Control: no-store`; retry later.
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                example: no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
   /.well-known/did.json:
     get:
       tags:
@@ -445,6 +718,17 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/VPAuthorizationRequestObject'
+    OAuthError:
+      description: OAuth 2.0 / OpenID4VCI error.
+      headers:
+        Cache-Control:
+          schema:
+            type: string
+          description: Always no-store.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/OAuthErrorResponse'
     IssuerMetadata:
       description: OpenID4VCI issuer metadata.
       content:
@@ -813,6 +1097,13 @@ components:
           type: string
           format: uri
           example: https://auth.example.com
+        authorization_servers:
+          type: array
+          items:
+            type: string
+            format: uri
+          example:
+            - https://auth.example.com/vci
         credential_endpoint:
           type: string
           format: uri
@@ -832,13 +1123,26 @@ components:
           example:
             AuthrimIdentityCredential:
               format: dc+sd-jwt
+              scope: authrim_identity_credential
               vct: https://authrim.com/credentials/identity/v1
               cryptographic_binding_methods_supported:
                 - jwk
               credential_signing_alg_values_supported:
                 - ES256
-                - ES384
-                - ES512
+              proof_types_supported:
+                jwt:
+                  proof_signing_alg_values_supported:
+                    - ES256
+              credential_metadata:
+                display:
+                  - name: Authrim Identity Credential
+                    locale: en
+                claims:
+                  - path:
+                      - given_name
+                    display:
+                      - name: Given Name
+                        locale: en
         display:
           type: array
           items:
@@ -847,10 +1151,15 @@ components:
       type: object
       required:
         - format
+        - scope
+        - vct
       properties:
         format:
           type: string
           example: dc+sd-jwt
+        scope:
+          type: string
+          example: authrim_identity_credential
         vct:
           type: string
           example: https://authrim.com/credentials/identity/v1
@@ -866,8 +1175,6 @@ components:
             type: string
           example:
             - ES256
-            - ES384
-            - ES512
         proof_types_supported:
           type: object
           additionalProperties:
@@ -877,14 +1184,42 @@ components:
                 type: array
                 items:
                   type: string
-        claims:
+        credential_metadata:
           type: object
-          additionalProperties:
-            type: object
+          properties:
+            display:
+              type: array
+              items:
+                $ref: '#/components/schemas/DisplayProperties'
+            claims:
+              type: array
+              items:
+                $ref: '#/components/schemas/ClaimDescriptor'
+    ClaimDescriptor:
+      type: object
+      required:
+        - path
+      properties:
+        path:
+          type: array
+          items:
+            type: string
+          example:
+            - given_name
+        mandatory:
+          type: boolean
         display:
           type: array
           items:
-            $ref: '#/components/schemas/DisplayProperties'
+            type: object
+            required:
+              - name
+              - locale
+            properties:
+              name:
+                type: string
+              locale:
+                type: string
     DisplayProperties:
       type: object
       required:
@@ -931,7 +1266,6 @@ components:
         - access_token
         - token_type
         - expires_in
-        - authorization_details
       properties:
         access_token:
           type: string
@@ -943,23 +1277,8 @@ components:
           example: Bearer
         expires_in:
           type: integer
-          example: 3600
-        authorization_details:
-          type: array
-          items:
-            $ref: '#/components/schemas/AuthorizationDetail'
-    AuthorizationDetail:
-      type: object
-      required:
-        - type
-        - credential_configuration_id
-      properties:
-        type:
-          type: string
-          example: openid_credential
-        credential_configuration_id:
-          type: string
-          example: AuthrimIdentityCredential
+          maximum: 300
+          example: 300
     CredentialOffer:
       type: object
       required:
@@ -1040,8 +1359,14 @@ components:
           type: array
           minItems: 1
           items:
-            type: string
-          description: Issued SD-JWT VC compact serializations.
+            type: object
+            required:
+              - credential
+            properties:
+              credential:
+                type: string
+                description: Issued SD-JWT VC compact serialization.
+          description: Issued credentials (OpenID4VCI 1.0 Final §8.3).
         transaction_id:
           type: string
           description: Present only when issuance is deferred.
@@ -1050,6 +1375,66 @@ components:
             - credentials
         - required:
             - transaction_id
+    VCIAuthorizationServerMetadata:
+      type: object
+      required:
+        - issuer
+        - token_endpoint
+        - grant_types_supported
+      properties:
+        issuer:
+          type: string
+          format: uri
+          example: https://auth.example.com/vci
+        token_endpoint:
+          type: string
+          format: uri
+          example: https://auth.example.com/vci/token
+        grant_types_supported:
+          type: array
+          items:
+            type: string
+          example:
+            - urn:ietf:params:oauth:grant-type:pre-authorized_code
+        token_endpoint_auth_methods_supported:
+          type: array
+          items:
+            type: string
+          example:
+            - none
+        pre-authorized_grant_anonymous_access_supported:
+          type: boolean
+          example: true
+    JwtVcIssuerMetadata:
+      type: object
+      required:
+        - issuer
+        - jwks
+      properties:
+        issuer:
+          type: string
+          format: uri
+          example: https://auth.example.com
+        jwks:
+          type: object
+          required:
+            - keys
+          properties:
+            keys:
+              type: array
+              items:
+                type: object
+                description: EC public JWK with `kid`; never private members.
+    OAuthErrorResponse:
+      type: object
+      required:
+        - error
+      properties:
+        error:
+          type: string
+          example: invalid_proof
+        error_description:
+          type: string
     NonceResponse:
       type: object
       required:

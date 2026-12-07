@@ -210,6 +210,17 @@ export interface AdminRoleAssignment {
 }
 
 /**
+ * An assignment as authorization reads it: the admin's own (`direct`), or one that comes through
+ * an admin group (`group`, whose `id` is `group:<membership id>:<grant id>` and cannot be edited
+ * as an assignment; change the group's members or grants instead).
+ */
+export interface AdminEffectiveRoleAssignment extends AdminRoleAssignment {
+  source: 'direct' | 'group';
+  admin_group_id: string | null;
+  admin_group_name: string | null;
+}
+
+/**
  * Admin role assignment creation input
  */
 export interface AdminRoleAssignmentCreateInput {
@@ -251,6 +262,10 @@ export interface AdminSession {
   mfa_verified: boolean;
   /** When MFA was verified (Unix milliseconds) */
   mfa_verified_at: number | null;
+  /** When the session last verified a passkey with user verification (Unix milliseconds) */
+  passkey_verified_at: number | null;
+  /** Credential ID (base64url) of that passkey */
+  passkey_credential_id: string | null;
 }
 
 /**
@@ -265,6 +280,8 @@ export interface AdminSessionCreateInput {
   user_agent?: string;
   expires_at: number;
   mfa_verified?: boolean;
+  /** The passkey verified at sign-in, recorded as the session's first passkey verification */
+  passkey_credential_id?: string;
 }
 
 // =============================================================================
@@ -500,6 +517,11 @@ export const ADMIN_PERMISSIONS = {
   ADMIN_USERS_DELETE: 'admin:admin_users:delete',
   ADMIN_USERS_ALL: 'admin:admin_users:*',
 
+  // Hands an admin invitation's enrollment code back in the API response instead of e-mailing it.
+  // Held by exact name only (no wildcard carries it), by a global machine principal only, and in
+  // no built-in role. It also needs the platform switch `admin-invitations.code_handoff_enabled`.
+  ADMIN_INVITATION_CODE_HANDOFF: 'admin:admin_invitations:code_handoff',
+
   // End user management
   USERS_READ: 'admin:users:read',
   // An account's status alone (lifecycle, lock, credential kinds, session counts), read from Core
@@ -547,6 +569,11 @@ export const ADMIN_PERMISSIONS = {
   ROLES_DELETE: 'admin:roles:delete',
   ROLES_ALL: 'admin:roles:*',
 
+  // End-user groups (definitions, memberships and the roles granted to a group)
+  GROUPS_READ: 'admin:groups:read',
+  GROUPS_WRITE: 'admin:groups:write',
+  GROUPS_ALL: 'admin:groups:*',
+
   // Admin role management (Admin roles in DB_ADMIN)
   ADMIN_ROLES_READ: 'admin:admin_roles:read',
   ADMIN_ROLES_WRITE: 'admin:admin_roles:write',
@@ -580,6 +607,12 @@ export const ADMIN_PERMISSIONS = {
   TENANT_LIFECYCLE_STANDARD: 'admin:tenants:lifecycle:standard',
   TENANT_LIFECYCLE_RECOVERY: 'admin:tenants:lifecycle:recovery',
   TENANT_LIFECYCLE_BREAK_GLASS: 'admin:tenants:lifecycle:break_glass',
+
+  // Tenant provisioning and deletion, for an automation machine principal with a global tenant
+  // scope. Ordinary permissions (`*`, `admin:*` and `admin:tenants:*` carry them), held by no
+  // built-in role. A human still needs the global `ar_super_admin` role for the same routes.
+  TENANT_PROVISION: 'admin:tenants:provision',
+  TENANT_DELETE: 'admin:tenants:delete',
 
   // Audit log (EndUser audit)
   AUDIT_READ: 'admin:audit:read',
@@ -751,6 +784,9 @@ export const ADMIN_PERMISSIONS = {
   ADMIN_MACHINE_ACCESS_WRITE: 'admin:machine_access:write',
   ADMIN_MACHINE_ACCESS_DELETE: 'admin:machine_access:delete',
   ADMIN_MACHINE_ACCESS_ALL: 'admin:machine_access:*',
+  // Last-resort second-factor recovery (the setup tool under Cloudflare authority). Exact name
+  // only: no wildcard carries it, and handing it to a machine principal needs L2.
+  ADMIN_LAST_RESORT_RECOVERY: 'admin:last_resort_recovery',
 
   // Environment control plane
   CONTROL_PLANE_READ: 'admin:control_plane:read',
@@ -762,6 +798,10 @@ export const ADMIN_PERMISSIONS = {
   OPERATIONAL_LOGS_READ: 'admin:operational_logs:read',
   OPERATIONAL_LOGS_DETAIL_READ: 'admin:operational_logs:detail:read',
   OPERATIONAL_LOGS_ALL: 'admin:operational_logs:*',
+
+  // System logs (events of the platform itself: cron, outbox, delivery; no admin, no end user)
+  SYSTEM_LOGS_READ: 'admin:system_logs:read',
+  SYSTEM_LOGS_ALL: 'admin:system_logs:*',
 
   // Privacy-preserving support operations
   SUPPORT_OPS_REGISTRY_READ: 'admin:support_ops:registry:read',
@@ -813,8 +853,26 @@ export const ADMIN_PERMISSIONS = {
  */
 export type AdminPermission = (typeof ADMIN_PERMISSIONS)[keyof typeof ADMIN_PERMISSIONS] | string;
 
-/** Permissions under these prefixes are never granted by a wildcard, only by their exact name. */
-const EXACT_MATCH_ONLY_PERMISSION_PREFIXES: readonly string[] = ['admin:support_ops:break_glass:'];
+/**
+ * Permissions under these prefixes are never granted by a wildcard, only by their exact name:
+ * break-glass access, a machine principal's exemption from an operation's admin step-up, and the
+ * last-resort second-factor recovery (listed by its full name), and the admin invitation code
+ * handoff.
+ */
+const EXACT_MATCH_ONLY_PERMISSION_PREFIXES: readonly string[] = [
+  'admin:support_ops:break_glass:',
+  'admin:step_up_exempt:',
+  'admin:last_resort_recovery',
+  'admin:admin_invitations:code_handoff',
+];
+
+/**
+ * Whether a permission is held by its exact name only (no wildcard carries it). Handing one of
+ * these to a machine principal is treated like a step-up exemption: it needs L2.
+ */
+export function isExactMatchOnlyAdminPermission(permission: string): boolean {
+  return EXACT_MATCH_ONLY_PERMISSION_PREFIXES.some((prefix) => permission.startsWith(prefix));
+}
 
 /**
  * Check if a set of permissions includes a specific permission
@@ -824,9 +882,10 @@ const EXACT_MATCH_ONLY_PERMISSION_PREFIXES: readonly string[] = ['admin:support_
  * - "admin:users:*" matches "admin:users:read", "admin:users:write", etc.
  */
 export function hasAdminPermission(permissions: string[], required: string): boolean {
-  // Break-glass permissions are held by name only. `*`, `admin:*` and `admin:support_ops:*`
-  // do not carry them: emergency access is not something a broad role picks up as a side effect.
-  if (EXACT_MATCH_ONLY_PERMISSION_PREFIXES.some((prefix) => required.startsWith(prefix))) {
+  // Break-glass and step-up exemption permissions are held by name only. `*`, `admin:*` and
+  // the like do not carry them: neither is something a broad role picks up as a side effect, and
+  // a token cannot be issued with them from a wildcard grant either (scopes are intersected here).
+  if (isExactMatchOnlyAdminPermission(required)) {
     return permissions.includes(required);
   }
 

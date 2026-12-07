@@ -17,6 +17,9 @@ import {
   adminIdentityMappingDestinationProfileDeleteHandler,
   adminIdentityMappingDestinationProfileReviewHandler,
   adminIdentityMappingDestinationProfileUpdateHandler,
+  IdentityMappingControlPlaneRepository,
+} from '../identity-mapping-control-plane';
+import {
   adminIdentityFieldMappingSetCreateHandler,
   adminIdentityFieldMappingSetDeleteHandler,
   adminIdentityFieldMappingSetRollbackHandler,
@@ -27,8 +30,7 @@ import {
   adminIdentityFieldMappingVersionDeactivateHandler,
   adminIdentityFieldMappingVersionPublishHandler,
   adminIdentityFieldMappingVersionsListHandler,
-  IdentityMappingControlPlaneRepository,
-} from '../identity-mapping-control-plane';
+} from './helpers/legacy-mapping-set-steps';
 import { DatabaseSync, type SQLiteDatabase, type SQLInputValue } from './test-sqlite';
 import { insertTenant, openCoreDatabase } from './helpers/core-database';
 
@@ -55,12 +57,14 @@ const PLATFORM_CATALOG_VERSION = 'platform_default_canonical_catalog_v1';
 
 function openAdminDatabase(): SQLiteDatabase {
   const db = new DatabaseSync(':memory:');
-  db.exec(
-    readRenderedMigrationSql(
-      resolve(REPO_ROOT, 'migrations/admin/d1/'),
-      '001_0_5_0_admin_baseline.sql'
-    )
-  );
+  for (const file of [
+    '001_0_5_0_admin_baseline.sql',
+    '012_admin_groups.sql',
+    '021_mapping_transform_step_target.sql',
+    '023_mapping_rule_graph.sql',
+  ]) {
+    db.exec(readRenderedMigrationSql(resolve(REPO_ROOT, 'migrations/admin/d1/'), file));
+  }
 
   // The settings documents the reference search reads (the default Mapping Set lives there).
 
@@ -150,7 +154,8 @@ function createApp(adapter: DatabaseAdapter, useSessionAuth = false) {
         ...core,
         // Only the apps are read from it; there are no custom claim schemas in this test.
         query: async (sql: string, params?: unknown[]) => {
-          if (/oauth_clients|identity_providers/.test(sql)) return core.query(sql, params);
+          if (/oauth_clients|identity_providers|upstream_providers/.test(sql))
+            return core.query(sql, params);
           throw new Error('no custom claim schemas in this test');
         },
       },
@@ -162,7 +167,7 @@ function createApp(adapter: DatabaseAdapter, useSessionAuth = false) {
   // With `useSessionAuth` the real middleware reads the session and the assignments from the
   // Admin database, and adds the roles of all of them up as it does in production.
   if (useSessionAuth) app.use('/api/admin/*', adminAuthMiddleware({ plane: 'tenant' }));
-  const base = '/api/admin/field-mapping/field-mapping-sets';
+  const base = '/api/admin/identity-mapping/field-mapping-sets';
   app.get(base, adminIdentityFieldMappingSetsListHandler);
   app.post(base, adminIdentityFieldMappingSetCreateHandler);
   app.delete(`${base}/:fieldMappingSetId`, adminIdentityFieldMappingSetDeleteHandler);
@@ -186,7 +191,7 @@ function createApp(adapter: DatabaseAdapter, useSessionAuth = false) {
   );
   app.post(`${base}/:fieldMappingSetId/rollback`, adminIdentityFieldMappingSetRollbackHandler);
 
-  const profiles = '/api/admin/field-mapping/destination-profiles';
+  const profiles = '/api/admin/identity-mapping/destination-profiles';
   app.post(profiles, adminIdentityMappingDestinationProfileCreateHandler);
   app.put(`${profiles}/:destinationProfileId`, adminIdentityMappingDestinationProfileUpdateHandler);
   app.delete(
@@ -750,10 +755,14 @@ describe('platform-owned Mapping Sets through the Admin API', () => {
     });
 
     it.each([
-      ['an oidc_pairwise_sub transform', { operation: 'oidc_pairwise_sub', parameters: {} }],
       [
-        'a transform naming a persistent identifier profile',
-        { operation: 'copy', parameters: { persistentIdentifierProfileId: 'pip-1' } },
+        'a persistent_identifier transform',
+        {
+          operation: 'persistent_identifier',
+          // It takes no input edge, and names where its value goes.
+          targetRef: { side: 'destination', namespace: 'oidc.claim', path: 'sub' },
+          parameters: { input: 'account', format: 'plain', algorithm: 'authrim_sha256' },
+        },
       ],
     ])('rejects %s', async (_name, transform) => {
       const { api, platformProfile, createPlatformSet } = await setup();
@@ -761,7 +770,7 @@ describe('platform-owned Mapping Sets through the Admin API', () => {
 
       const response = await api.call(PLATFORM_ADMIN, 'POST', `/${setId}/versions`, {
         versionLabel: 'v1',
-        rules: [emailRule(platformProfile, { transforms: [{ edgeIndex: 0, ...transform }] })],
+        rules: [emailRule(platformProfile, { transforms: [transform] })],
       });
 
       expect(response.status).toBe(400);
@@ -1398,7 +1407,7 @@ describe('platform-owned Mapping Sets through the Admin API', () => {
         const version = db
           .prepare('SELECT id FROM destination_profile_versions WHERE profile_id = ?')
           .get(profileId) as { id: string };
-        const profiles = '/api/admin/field-mapping/destination-profiles';
+        const profiles = '/api/admin/identity-mapping/destination-profiles';
         const actor = actorOf(auth);
         const snapshot = () =>
           JSON.stringify([
@@ -1830,6 +1839,7 @@ describe('platform-owned Mapping Sets through the Admin API', () => {
         } as never;
         for (const destinationSurface of ['id_token', 'userinfo'] as const) {
           const result = await applyOIDCIdentityMapping({
+            subjectType: 'public',
             adapter: core,
             env,
             tenantId: 'tenant-b',

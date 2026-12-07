@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { Hono } from 'hono';
+import { TRANSFORM_LIMITS, executeTransformStep } from '@authrim/ar-lib-field-mapping/authoring';
 import type {
   DatabaseAdapter,
   ExecuteResult,
@@ -13,15 +14,40 @@ import {
   adminIdentityMappingAttributeGroupCreateHandler,
   adminIdentityMappingDestinationProfileCreateHandler,
   adminIdentityMappingProtocolSchemasListHandler,
-  adminIdentityFieldMappingSetsListHandler,
-  adminIdentityFieldMappingSetCreateHandler,
   adminIdentityMappingFederationMetadataDocumentsListHandler,
+  adminIdentityMappingFederationTrustSourceEntitiesHandler,
+  adminIdentityMappingFederationTrustSourceGetHandler,
+  groupFederationEntityKeywords,
+  adminIdentityMappingFederationTrustSourceRefreshHistoryHandler,
+  adminIdentityMappingFederationTrustSourceUpdateHandler,
   adminIdentityMappingReviewTasksListHandler,
   adminIdentityMappingSchemaReadinessHandler,
   IdentityMappingControlPlaneRepository as BaseRepository,
 } from '../identity-mapping-control-plane';
+import {
+  adminIdentityFieldMappingSetsListHandler,
+  adminIdentityFieldMappingSetCreateHandler,
+} from './helpers/legacy-mapping-set-steps';
+
+// Admin operations are recorded through the forwarding shim (see the helper).
+vi.mock('../admin-operation-audit', () => import('./helpers/legacy-admin-audit-shim'));
 
 const logCalls = vi.hoisted(() => ({ emit: vi.fn(), prepare: vi.fn(), publication: vi.fn() }));
+const federationSideEffects = vi.hoisted(() => ({
+  bump: vi.fn(async () => {}),
+  audit: vi.fn(async () => {}),
+}));
+vi.mock('@authrim/ar-lib-core', async (original) => ({
+  ...(await original<typeof import('@authrim/ar-lib-core')>()),
+  bumpAuthenticationMethodsCacheRevision: (...args: unknown[]) =>
+    federationSideEffects.bump(...(args as [])),
+  createAuditLogFromContext: (...args: unknown[]) => federationSideEffects.audit(...(args as [])),
+}));
+// The step-up gate has its own tests; here it lets the federation write through.
+vi.mock('../admin-step-up-gate', async (original) => ({
+  ...(await original<typeof import('../admin-step-up-gate')>()),
+  requireAdminStepUp: async () => null,
+}));
 vi.mock('@authrim/ar-lib-core/services/log-iceberg-emitter', () => ({
   emitLogIcebergRow: logCalls.emit,
   prepareLogIcebergRowWrite: async (...args: unknown[]) => {
@@ -64,7 +90,16 @@ class IdentityMappingControlPlaneRepository extends BaseRepository {
         shardId: 'default',
         shardGroup: 'default',
         shardIndex: 0,
-      }
+      },
+      args[6],
+      // Unless a test says otherwise, every subject's memberships are in the metadata database.
+      args[7] ??
+        (async (_tenantId, id) => {
+          const subjectId = id.subjectId ?? id.accountId?.replace(/^account:/u, '');
+          return subjectId
+            ? { subjectId, accountId: `account:${subjectId}`, account: args[2] ?? args[0] }
+            : null;
+        })
     );
   }
 }
@@ -85,10 +120,21 @@ interface RecordedQuery {
   params: unknown[];
 }
 
+// Vitest types asymmetric matcher results as any; expected values can remain opaque.
+function stringContaining(value: string): unknown {
+  return expect.stringContaining(value);
+}
+
+function objectContaining(value: Record<string, unknown>): unknown {
+  return expect.objectContaining(value);
+}
+
 function createAdapter(options: {
   queryRows?: Record<string, unknown>[];
   queryRowSets?: Record<string, unknown>[][];
   queryOneRows?: Array<Record<string, unknown> | null>;
+  /** Rows each write reports (1 unless said otherwise). */
+  rowsAffected?: number;
 }): DatabaseAdapter & {
   executes: RecordedExecute[];
   queries: RecordedQuery[];
@@ -100,7 +146,7 @@ function createAdapter(options: {
   const queryRows = [...(options.queryRows ?? [])];
   const queryRowSets = [...(options.queryRowSets ?? [])];
   const queryOneRows = [...(options.queryOneRows ?? [])];
-  const executeResult: ExecuteResult = { rowsAffected: 1, success: true };
+  const executeResult: ExecuteResult = { rowsAffected: options.rowsAffected ?? 1, success: true };
   return {
     executes,
     queries,
@@ -509,6 +555,7 @@ describe('IdentityMappingControlPlaneRepository catalog operations', () => {
       deleted: true,
     });
     expect(adapter.executes.map((item) => item.sql)).toEqual([
+      expect.stringContaining('DELETE FROM mapping_transform_step_inputs'),
       expect.stringContaining('DELETE FROM mapping_transform_steps'),
       expect.stringContaining('DELETE FROM mapping_rule_edges'),
       expect.stringContaining('DELETE FROM mapping_validation_rules'),
@@ -753,7 +800,7 @@ describe('IdentityMappingControlPlaneRepository source profiles', () => {
     ).rejects.toMatchObject({
       status: 400,
       code: 'invalid_request',
-      message: expect.stringContaining('mappingRequired must be boolean'),
+      message: stringContaining('mappingRequired must be boolean'),
     });
     expect(adapter.executes).toHaveLength(0);
   });
@@ -809,6 +856,8 @@ describe('IdentityMappingControlPlaneRepository source profiles', () => {
           source_type: 'csv',
           profile_key: 'workday_csv',
           display_name: 'Workday CSV',
+          lifecycle_state: 'draft',
+          active_version_id: null,
         },
         null,
       ],
@@ -851,6 +900,8 @@ describe('IdentityMappingControlPlaneRepository source profiles', () => {
       1000,
       'tenant_a',
       'source_profile_1',
+      'draft',
+      '',
     ]);
   });
 
@@ -1194,7 +1245,7 @@ describe('IdentityMappingControlPlaneRepository destination profiles', () => {
     ).rejects.toMatchObject({
       status: 400,
       code: 'invalid_request',
-      message: expect.stringContaining('email must require at least one scope'),
+      message: stringContaining('email must require at least one scope'),
     });
     expect(adapter.executes).toHaveLength(0);
   });
@@ -1223,7 +1274,7 @@ describe('IdentityMappingControlPlaneRepository destination profiles', () => {
     ).rejects.toMatchObject({
       status: 409,
       code: 'conflict',
-      message: expect.stringContaining('already owns this client'),
+      message: stringContaining('already owns this client'),
     });
     expect(adapter.executes).toHaveLength(0);
   });
@@ -1572,6 +1623,8 @@ describe('IdentityMappingControlPlaneRepository destination profiles', () => {
           owner_scope_type: 'tenant',
           owner_scope_id: null,
           base_profile_id: null,
+          lifecycle_state: 'draft',
+          active_version_id: null,
         },
         null,
       ],
@@ -1631,6 +1684,8 @@ describe('IdentityMappingControlPlaneRepository destination profiles', () => {
       1000,
       'tenant_a',
       'destination_profile_1',
+      'draft',
+      '',
     ]);
   });
 
@@ -1769,6 +1824,9 @@ describe('IdentityMappingControlPlaneRepository policy activation', () => {
             scope_json: JSON.stringify({ tenant: 'tenant_a' }),
             condition_json: JSON.stringify({ when: 'present' }),
             metadata_json: JSON.stringify({ source: 'test' }),
+            output_edge_id: 'edge_1',
+            output_step_id: null,
+            rule_target_ref_json: JSON.stringify({ nodeId: 'canonical-email' }),
             edge_id: 'edge_1',
             source_ref_json: JSON.stringify({
               profileId: 'source-profile-source_profile_workforce',
@@ -1787,6 +1845,11 @@ describe('IdentityMappingControlPlaneRepository policy activation', () => {
             scope_json: '{}',
             condition_json: '{}',
             metadata_json: JSON.stringify({ source: 'test' }),
+            output_edge_id: null,
+            output_step_id: 'transform_1',
+            rule_target_ref_json: JSON.stringify({
+              profileId: 'destination-profile-destination_profile_oidc',
+            }),
             edge_id: 'edge_2',
             source_ref_json: JSON.stringify({ nodeId: 'canonical-email' }),
             target_ref_json: JSON.stringify({
@@ -1804,7 +1867,16 @@ describe('IdentityMappingControlPlaneRepository policy activation', () => {
             edge_id: 'edge_2',
             step_order: 0,
             operation: 'trim',
-            parameters_json: JSON.stringify({ mode: 'whitespace' }),
+            parameters_json: JSON.stringify({}),
+          },
+        ],
+        [
+          {
+            step_id: 'transform_1',
+            position: 0,
+            edge_id: 'edge_2',
+            input_step_id: null,
+            name: null,
           },
         ],
         [
@@ -1893,7 +1965,7 @@ describe('IdentityMappingControlPlaneRepository policy activation', () => {
               expect.objectContaining({
                 id: 'transform_1',
                 operation: 'trim',
-                parameters: { mode: 'whitespace' },
+                parameters: {},
               }),
             ],
           }),
@@ -1915,7 +1987,7 @@ describe('IdentityMappingControlPlaneRepository policy activation', () => {
             condition: { when: 'different' },
           }),
         ],
-        latestSnapshot: expect.objectContaining({
+        latestSnapshot: objectContaining({
           id: 'snapshot_1',
           catalogVersionId: 'catalog_version_1',
           lifecycleState: 'draft',
@@ -1965,6 +2037,7 @@ describe('IdentityMappingControlPlaneRepository policy activation', () => {
     ]);
     const snapshotMetadata = String(adapter.executes[1].params[11]);
     expect(snapshotMetadata).toContain('"loadTimeHashVerified":true');
+    expect(snapshotMetadata).toContain('"snapshotPinState":"compiled"');
     expect(snapshotMetadata).toContain('"dependencyGraphId"');
   });
 
@@ -2128,7 +2201,7 @@ describe('IdentityMappingControlPlaneRepository policy activation', () => {
     ).rejects.toMatchObject({
       status: 400,
       code: 'invalid_request',
-      message: expect.stringContaining('cannot lower classification'),
+      message: stringContaining('cannot lower classification'),
     });
     expect(adapter.executes).toHaveLength(0);
   });
@@ -2309,7 +2382,7 @@ describe('IdentityMappingControlPlaneRepository policy activation', () => {
     ).rejects.toMatchObject({
       status: 400,
       code: 'invalid_request',
-      message: expect.stringContaining('mapping source field is missing from compiled catalog'),
+      message: stringContaining('mapping source field is missing from compiled catalog'),
     });
     expect(adapter.executes).toHaveLength(0);
   });
@@ -2427,7 +2500,7 @@ describe('IdentityMappingControlPlaneRepository policy activation', () => {
       });
       await expect(activate(repository)).rejects.toMatchObject({
         status: 400,
-        message: expect.stringContaining('cannot lower classification'),
+        message: stringContaining('cannot lower classification'),
       });
     }
   );
@@ -2453,7 +2526,7 @@ describe('IdentityMappingControlPlaneRepository policy activation', () => {
     });
     await expect(activate(repository)).rejects.toMatchObject({
       status: 400,
-      message: expect.stringContaining('mapping source classification is unknown'),
+      message: stringContaining('mapping source classification is unknown'),
     });
   });
 
@@ -2485,7 +2558,7 @@ describe('IdentityMappingControlPlaneRepository policy activation', () => {
     });
     await expect(activate(repository)).rejects.toMatchObject({
       status: 400,
-      message: expect.stringContaining('must be a source and a destination'),
+      message: stringContaining('must be a source and a destination'),
     });
   });
 
@@ -2499,7 +2572,7 @@ describe('IdentityMappingControlPlaneRepository policy activation', () => {
     });
     await expect(activate(repository)).rejects.toMatchObject({
       status: 400,
-      message: expect.stringContaining('missing from compiled catalog'),
+      message: stringContaining('missing from compiled catalog'),
     });
   });
 
@@ -2514,7 +2587,7 @@ describe('IdentityMappingControlPlaneRepository policy activation', () => {
     });
     await expect(activate(repository)).rejects.toMatchObject({
       status: 400,
-      message: expect.stringContaining('different sources'),
+      message: stringContaining('different sources'),
     });
   });
 
@@ -2547,7 +2620,7 @@ describe('IdentityMappingControlPlaneRepository policy activation', () => {
     });
     await expect(activate(repository)).rejects.toMatchObject({
       status: 400,
-      message: expect.stringContaining('cannot lower classification'),
+      message: stringContaining('cannot lower classification'),
     });
   });
 
@@ -2601,7 +2674,7 @@ describe('IdentityMappingControlPlaneRepository policy activation', () => {
     });
     await expect(activate(repository)).rejects.toMatchObject({
       status: 400,
-      message: expect.stringContaining('cannot lower classification'),
+      message: stringContaining('cannot lower classification'),
     });
   });
 
@@ -2615,7 +2688,7 @@ describe('IdentityMappingControlPlaneRepository policy activation', () => {
     });
     await expect(activate(repository)).rejects.toMatchObject({
       status: 400,
-      message: expect.stringContaining('cannot lower classification'),
+      message: stringContaining('cannot lower classification'),
     });
   });
 
@@ -2988,6 +3061,217 @@ describe('IdentityMappingControlPlaneRepository policy activation', () => {
     ).toBe(true);
   });
 
+  it('provisions a dedicated hash key only after complete authored-version validation', async () => {
+    const provision = vi.fn(async () => ({ kid: 'synthetic-hash-key' }));
+    const read = vi.fn();
+    const idFromName = vi.fn();
+    const environment = {
+      KEY_MANAGER: {
+        idFromName,
+        get: () => ({ provisionMappingHashKeyRpc: provision, getExistingSecretRpc: read }),
+      },
+    };
+    const targetRef = { side: 'destination', namespace: 'oidc.claim', path: 'name' };
+    const rules = [
+      {
+        ruleKey: 'hash',
+        ruleKind: 'mapping',
+        action: 'allow',
+        targetRef,
+        edges: [{ sourceRef: { side: 'source', namespace: 'csv', path: 'name' }, targetRef }],
+        transforms: [
+          { operation: 'hash', parameters: { encoding: 'hex' }, inputs: [{ edgeIndex: 0 }] },
+        ],
+        output: { stepIndex: 0 },
+      },
+    ];
+    for (const valid of [false, true]) {
+      const adapter = createAdapter({
+        queryOneRows: [
+          {
+            id: 'policy_1',
+            tenant_id: 'tenant_a',
+            field_mapping_key: 'default',
+            display_name: 'Default',
+            description: null,
+            lifecycle_state: 'draft',
+          },
+        ],
+      });
+      const app = new Hono<{ Bindings: Env }>();
+      app.post('/save', async (c) => {
+        const repository = new BaseRepository(adapter, () => 1000, undefined, undefined, c.env);
+        try {
+          return c.json(
+            await repository.createFieldMappingVersion('tenant_a', 'policy_1', {
+              versionLabel: 'v1',
+              rules: rules.map((rule) => ({
+                ...rule,
+                transforms: rule.transforms.map((step) => ({
+                  ...step,
+                  parameters: valid ? step.parameters : { encoding: 'plain-sha' },
+                })),
+              })),
+            })
+          );
+        } catch (error) {
+          return c.json({ error: error instanceof Error ? error.message : 'refused' }, 400);
+        }
+      });
+      const response = await app.request('/save', { method: 'POST' }, environment);
+      expect(response.status, await response.text()).toBe(valid ? 200 : 400);
+      expect(provision).toHaveBeenCalledTimes(valid ? 1 : 0);
+      expect(
+        adapter.executes.some((entry) => entry.sql.includes('INSERT INTO field_mapping_versions'))
+      ).toBe(valid);
+    }
+    expect(idFromName).toHaveBeenCalledWith('tenant_a-v3');
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  describe('value_map table persistence bounds', () => {
+    const save = (
+      entries: string,
+      extraParameters: Record<string, unknown> = {},
+      metadata?: Record<string, unknown>
+    ) => {
+      const adapter = createAdapter({
+        queryOneRows: [
+          {
+            id: 'policy_1',
+            tenant_id: 'tenant_a',
+            field_mapping_key: 'default',
+            display_name: 'Default',
+            description: null,
+            lifecycle_state: 'draft',
+          },
+          null,
+        ],
+      });
+      const repository = new IdentityMappingControlPlaneRepository(adapter, () => 1000);
+      const targetRef = { side: 'destination', namespace: 'oidc.claim', path: 'name' };
+      return {
+        adapter,
+        result: repository.createFieldMappingVersion('tenant_a', 'policy_1', {
+          versionLabel: 'v1',
+          rules: [
+            {
+              metadata,
+              ruleKey: 'mapped-name',
+              ruleKind: 'mapping',
+              action: 'allow',
+              targetRef,
+              edges: [{ sourceRef: { side: 'source', namespace: 'csv', path: 'name' }, targetRef }],
+              transforms: [
+                {
+                  operation: 'value_map',
+                  parameters: { entries, otherwise: 'as_is', ...extraParameters },
+                  inputs: [{ edgeIndex: 0 }],
+                },
+              ],
+              output: { stepIndex: 0 },
+            },
+          ],
+        }),
+      };
+    };
+    const table = (bytes: number, character = 'x') => {
+      const framing = JSON.stringify([['a', '']]).length;
+      return JSON.stringify([
+        ['a', character.repeat((bytes - framing) / new TextEncoder().encode(character).byteLength)],
+      ]);
+    };
+
+    it('persists the reproduced 80-row, 5111-byte table through the complete save path', async () => {
+      const pairs = Array.from({ length: 80 }, (_, i) => [String(i), 'x'.repeat(50)]);
+      pairs[0][1] += 'x'.repeat(5111 - JSON.stringify(pairs).length);
+      const entries = JSON.stringify(pairs);
+      expect(new TextEncoder().encode(entries).byteLength).toBe(5111);
+      const { result, adapter } = save(entries);
+      await expect(result).resolves.toMatchObject({ fieldMappingSetId: 'policy_1' });
+      const written = adapter.executes.find((item) =>
+        item.sql.includes('INSERT INTO mapping_transform_steps')
+      );
+      expect(written?.params[5]).toBe(JSON.stringify({ entries, otherwise: 'as_is' }));
+    });
+
+    it.each(['x', 'é'])('persists the exact shared UTF-8 byte limit (%s)', async (character) => {
+      const entries = table(TRANSFORM_LIMITS.tableBytes, character);
+      expect(new TextEncoder().encode(entries).byteLength).toBe(TRANSFORM_LIMITS.tableBytes);
+      const sourceRef = {
+        side: 'source',
+        namespace: 'csv',
+        path: 'name',
+      } satisfies import('@authrim/ar-lib-field-mapping/contract').FieldRef;
+      expect(
+        executeTransformStep({
+          step: {
+            id: 'map',
+            operation: 'value_map',
+            inputEdgeIds: ['in'],
+            outputTargetRef: sourceRef,
+            parameters: { entries, otherwise: 'as_is' },
+          },
+          edgeValues: new Map([['in', { sourceRef, value: 'a' }]]),
+        }).value
+      ).toBeDefined();
+      const { result, adapter } = save(entries);
+      await expect(result).resolves.toMatchObject({ fieldMappingSetId: 'policy_1' });
+      expect(
+        adapter.executes.some((item) => item.sql.includes('INSERT INTO mapping_transform_steps'))
+      ).toBe(true);
+    });
+
+    it('rejects one byte over the shared limit before persistence', async () => {
+      const { result, adapter } = save(table(TRANSFORM_LIMITS.tableBytes) + ' ');
+      await expect(result).rejects.toMatchObject({
+        status: 400,
+        message: stringContaining('16384 bytes'),
+      });
+      expect(adapter.executes).toHaveLength(0);
+    });
+
+    it('enforces the shared row limit through the complete save path', async () => {
+      for (const rows of [TRANSFORM_LIMITS.tableRows, TRANSFORM_LIMITS.tableRows + 1]) {
+        const entries = JSON.stringify(Array.from({ length: rows }, (_, i) => [String(i), 'x']));
+        const { result, adapter } = save(entries);
+        if (rows === TRANSFORM_LIMITS.tableRows) await expect(result).resolves.toBeDefined();
+        else {
+          await expect(result).rejects.toMatchObject({ status: 400 });
+          expect(adapter.executes).toHaveLength(0);
+        }
+      }
+    });
+
+    it('does not grant the table budget to table-shaped policy metadata', async () => {
+      const { result, adapter } = save(
+        '[]',
+        {},
+        {
+          operation: 'value_map',
+          parameters: { entries: table(TRANSFORM_LIMITS.tableBytes) },
+        }
+      );
+      await expect(result).rejects.toMatchObject({
+        status: 400,
+        message: stringContaining('4096 characters'),
+      });
+      expect(adapter.executes).toHaveLength(0);
+    });
+
+    it('keeps the ordinary 4096-character limit for other transform settings', async () => {
+      const { result, adapter } = save('[]', {
+        fallbackValue: 'x'.repeat(4097),
+        otherwise: 'fixed',
+      });
+      await expect(result).rejects.toMatchObject({
+        status: 400,
+        message: stringContaining('4096 characters'),
+      });
+      expect(adapter.executes).toHaveLength(0);
+    });
+  });
+
   it('saves a destination-only mapping without validating an unrelated SCIM source profile', async () => {
     const adapter = createAdapter({
       queryOneRows: [
@@ -3134,7 +3418,7 @@ describe('IdentityMappingControlPlaneRepository policy activation', () => {
             ],
             transforms: [
               {
-                edgeIndex: 0,
+                inputs: [{ edgeIndex: 0 }],
                 operation: 'custom_script',
                 parameters: {},
               },
@@ -3146,6 +3430,215 @@ describe('IdentityMappingControlPlaneRepository policy activation', () => {
       status: 400,
       code: 'invalid_request',
     });
+    expect(adapter.executes).toHaveLength(0);
+  });
+
+  it.each(['oidc_pairwise_sub', 'saml_edu_person_targeted_id'])(
+    'refuses to save a version that uses the removed operation %s',
+    async (operation) => {
+      const adapter = createAdapter({});
+      const repository = new IdentityMappingControlPlaneRepository(adapter, () => 1000);
+
+      await expect(
+        repository.createFieldMappingVersion('tenant_a', 'policy_1', {
+          versionLabel: 'v1',
+          rules: [
+            {
+              ruleKey: 'removed-operation',
+              ruleKind: 'mapping',
+              action: 'allow',
+              edges: [
+                {
+                  sourceRef: { namespace: 'csv', path: 'email' },
+                  targetRef: { namespace: 'authrim.profile', path: 'email' },
+                },
+              ],
+              transforms: [{ inputs: [{ edgeIndex: 0 }], operation, parameters: {} }],
+            },
+          ],
+        })
+      ).rejects.toMatchObject({ status: 400, code: 'invalid_request' });
+      expect(adapter.executes).toHaveLength(0);
+    }
+  );
+
+  it('accepts a persistent identifier only with no input edge, its own target and valid settings', async () => {
+    const target = { side: 'destination', namespace: 'oidc.claim', path: 'sub' };
+    const base = { input: 'account', format: 'plain', algorithm: 'authrim_sha256' };
+    const attempt = (
+      transform: Record<string, unknown>,
+      edges: Array<Record<string, unknown>> = []
+    ) => {
+      const adapter = createAdapter({});
+      const repository = new IdentityMappingControlPlaneRepository(adapter, () => 1000);
+      return {
+        adapter,
+        saved: repository.createFieldMappingVersion('tenant_a', 'policy_1', {
+          versionLabel: 'v1',
+          rules: [
+            {
+              ruleKey: 'pairwise',
+              ruleKind: 'mapping',
+              action: 'allow',
+              edges: edges as never,
+              transforms: [{ operation: 'persistent_identifier', ...transform }],
+            },
+          ],
+        }),
+      };
+    };
+    const email = {
+      sourceRef: { namespace: 'oidc.claim', path: 'email' },
+      targetRef: { side: 'destination', namespace: 'oidc.claim', path: 'email' },
+    };
+    for (const [transform, edges] of [
+      // An input edge (the old form).
+      [{ edgeIndex: 0, targetRef: target, parameters: base }, [email]],
+      // A target that is not a destination, not OIDC / SAML, or a reserved claim.
+      [{ targetRef: { ...target, side: 'source' }, parameters: base }, []],
+      [{ targetRef: { ...target, namespace: 'authrim.profile' }, parameters: base }, []],
+      [{ targetRef: { ...target, path: 'iss' }, parameters: base }, []],
+      // What it is made from: missing, another value, a source without a name.
+      [{ targetRef: target, parameters: { format: 'plain', algorithm: 'authrim_sha256' } }, []],
+      [{ targetRef: target, parameters: { ...base, input: 'email' } }, []],
+      [{ targetRef: target, parameters: { ...base, input: 'source' } }, []],
+      [{ targetRef: target, parameters: { ...base, input: 'source', source: 'Bad Name' } }, []],
+      [{ targetRef: target, parameters: { ...base, source: 'staff' } }, []],
+      // An algorithm that does not exist, a missing format, a setting it does not have.
+      [{ targetRef: target, parameters: { ...base, algorithm: 'md5' } }, []],
+      [{ targetRef: target, parameters: { input: 'account', algorithm: 'shibboleth' } }, []],
+      [{ targetRef: target, parameters: { ...base, algorithm: 'shibboleth', secret: 'x' } }, []],
+      // Settings that pass one by one but not together.
+      [{ targetRef: target, parameters: { ...base, salt: 'Bad Name' } }, []],
+      [{ targetRef: target, parameters: { ...base, format: 'saml_pairwise_id' } }, []],
+      [{ targetRef: target, parameters: { ...base, encoding: 'base32' } }, []],
+      // Settings for SAML on an OIDC claim.
+      [{ targetRef: target, parameters: { ...base, format: 'saml_targeted_id' } }, []],
+      [{ targetRef: target, parameters: { ...base, audience: 'sp_entity_id' } }, []],
+      [{ targetRef: target, parameters: { ...base, algorithm: 'simplesamlphp_targeted_id' } }, []],
+    ] as Array<[Record<string, unknown>, Array<Record<string, unknown>>]>) {
+      const { adapter, saved } = attempt(transform, edges);
+      await expect(saved, JSON.stringify(transform)).rejects.toMatchObject({
+        status: 400,
+        code: 'invalid_request',
+      });
+      expect(adapter.executes).toHaveLength(0);
+    }
+    // A targetRef on any other step.
+    const other = attempt({ operation: 'trim', inputs: [{ edgeIndex: 0 }], targetRef: target }, [
+      email,
+    ]);
+    await expect(other.saved).rejects.toMatchObject({ status: 400 });
+    // Two identifier steps into one target.
+    const twice = createAdapter({});
+    await expect(
+      new IdentityMappingControlPlaneRepository(twice, () => 1000).createFieldMappingVersion(
+        'tenant_a',
+        'policy_1',
+        {
+          versionLabel: 'v1',
+          rules: [
+            {
+              ruleKey: 'pairwise',
+              ruleKind: 'mapping',
+              action: 'allow',
+              transforms: [
+                { operation: 'persistent_identifier', targetRef: target, parameters: base },
+                { operation: 'persistent_identifier', targetRef: target, parameters: base },
+              ],
+            },
+          ],
+        }
+      )
+    ).rejects.toMatchObject({ status: 400 });
+    expect(twice.executes).toHaveLength(0);
+    // Two identifier steps into one target in different rules (one suppressed by an exception
+    // must not leave the other's value there), or another rule's edge writing it.
+    for (const other of [
+      {
+        ruleKey: 'second',
+        ruleKind: 'mapping',
+        action: 'allow',
+        transforms: [{ operation: 'persistent_identifier', targetRef: target, parameters: base }],
+      },
+      {
+        ruleKey: 'second',
+        ruleKind: 'mapping',
+        action: 'allow',
+        edges: [{ sourceRef: { namespace: 'oidc.claim', path: 'email' }, targetRef: target }],
+      },
+    ]) {
+      const crossRule = createAdapter({});
+      await expect(
+        new IdentityMappingControlPlaneRepository(crossRule, () => 1000).createFieldMappingVersion(
+          'tenant_a',
+          'policy_1',
+          {
+            versionLabel: 'v1',
+            rules: [
+              {
+                ruleKey: 'pairwise',
+                ruleKind: 'mapping',
+                action: 'allow',
+                transforms: [
+                  { operation: 'persistent_identifier', targetRef: target, parameters: base },
+                ],
+              },
+              other as never,
+            ],
+          }
+        )
+      ).rejects.toMatchObject({ status: 400, code: 'invalid_request' });
+      expect(crossRule.executes).toHaveLength(0);
+    }
+    for (const parameters of [
+      { ...base, algorithm: 'keycloak_sha256', audience: 'sector' },
+      { ...base, input: 'source', source: 'staff' },
+    ]) {
+      const { saved } = attempt({ targetRef: target, parameters });
+      // Past the checks: what stops it now is only that this test has no set to add it to.
+      await expect(saved).rejects.toMatchObject({ status: 404, code: 'not_found' });
+    }
+  });
+
+  it('refuses duplicate outputs and accepts multi-input graphs before looking up the set', async () => {
+    const adapter = createAdapter({});
+    const repository = new IdentityMappingControlPlaneRepository(adapter, () => 1000);
+    const edge = {
+      sourceRef: { side: 'source', namespace: 'csv', path: 'email' },
+      targetRef: { side: 'destination', namespace: 'oidc.claim', path: 'email' },
+    };
+    const rule = {
+      ruleKey: 'a',
+      ruleKind: 'mapping',
+      action: 'allow',
+      edges: [edge],
+      output: { edgeIndex: 0 },
+    };
+    await expect(
+      repository.createFieldMappingVersion('tenant_a', 'policy_1', {
+        versionLabel: 'v1',
+        rules: [rule, structuredClone({ ...rule, ruleKey: 'b' })],
+      })
+    ).rejects.toMatchObject({ status: 400, code: 'duplicate_target' });
+    await expect(
+      repository.createFieldMappingVersion('tenant_a', 'policy_1', {
+        versionLabel: 'v1',
+        rules: [
+          {
+            ...rule,
+            edges: [edge, structuredClone(edge)],
+            output: { stepIndex: 0 },
+            transforms: [
+              {
+                operation: 'concat',
+                inputs: [{ edgeIndex: 0 }, { edgeIndex: 1 }],
+              },
+            ],
+          },
+        ],
+      })
+    ).rejects.toMatchObject({ status: 404, code: 'not_found' });
     expect(adapter.executes).toHaveLength(0);
   });
 
@@ -3408,13 +3901,13 @@ describe('IdentityMappingControlPlaneRepository review and notification operatio
         status: 'open',
         priority: 30,
         assignedTo: 'admin-1',
-        payload: expect.objectContaining({
+        payload: objectContaining({
           title: 'Department conflict needs review',
         }),
       }),
     ]);
     expect(adapter.queries[0]).toEqual({
-      sql: expect.stringContaining('FROM review_tasks'),
+      sql: stringContaining('FROM review_tasks'),
       params: ['tenant_a', 'open', 'mapping_conflict', 'admin-1', 200],
     });
   });
@@ -3491,8 +3984,13 @@ describe('IdentityMappingControlPlaneRepository review and notification operatio
     expect(adapter.executes.map((item) => item.sql)).toEqual([
       expect.stringContaining('INSERT INTO internal_notification_events'),
       expect.stringContaining('INSERT INTO operational_notification_states'),
+      // Its notice in the admin console, written only while the event is open.
+      expect.stringContaining('INSERT INTO admin_notices'),
     ]);
     expect(adapter.executes[0].params[6]).toBe('tenant_a:review-task-1:manual-review');
+    expect(adapter.executes[2].params).toEqual(
+      expect.arrayContaining(['tenant', 'tenant_a', 'high', 'identity_mapping_manual_review'])
+    );
   });
 
   it('returns an existing operational notification state for duplicate deduplication keys', async () => {
@@ -3502,6 +4000,9 @@ describe('IdentityMappingControlPlaneRepository review and notification operatio
           id: 'notification-state-1',
           notification_event_id: 'notification-event-1',
           state: 'open',
+          category: 'identity_mapping_signal',
+          event_type: 'identity_mapping.signal',
+          severity: 'medium',
         },
       ],
     });
@@ -3525,6 +4026,38 @@ describe('IdentityMappingControlPlaneRepository review and notification operatio
       notificationEventId: 'notification-event-1',
       idempotent: true,
     });
+    // Only its console notice, made from the stored event (a no-op if it already has one).
+    expect(adapter.executes.map((item) => item.sql)).toEqual([
+      expect.stringContaining('INSERT INTO admin_notices'),
+    ]);
+    expect(adapter.executes[0].params).toEqual(
+      expect.arrayContaining(['caution', 'identity_mapping_signal', 'notification-event-1'])
+    );
+  });
+
+  it('raises no notice again for a duplicate of a resolved operational notification', async () => {
+    const adapter = createAdapter({
+      queryOneRows: [
+        {
+          id: 'notification-state-1',
+          notification_event_id: 'notification-event-1',
+          state: 'resolved',
+          category: 'identity_mapping_signal',
+          event_type: 'identity_mapping.signal',
+          severity: 'medium',
+        },
+      ],
+    });
+    const repository = new IdentityMappingControlPlaneRepository(adapter, () => 1000);
+    await repository.enqueueOperationalNotification('tenant_a', {
+      category: 'identity_mapping_signal',
+      eventType: 'identity_mapping.signal',
+      severity: 'medium',
+      subjectType: 'review_task',
+      subjectId: 'review-task-1',
+      deduplicationKey: 'review-task-1:signal',
+      payload: {},
+    });
     expect(adapter.executes).toHaveLength(0);
   });
 
@@ -3534,10 +4067,12 @@ describe('IdentityMappingControlPlaneRepository review and notification operatio
         {
           id: 'notification-state-1',
           state: 'open',
+          notification_event_id: 'notification-event-1',
         },
         {
           id: 'notification-state-1',
           state: 'resolved',
+          notification_event_id: 'notification-event-1',
         },
       ],
     });
@@ -3561,8 +4096,37 @@ describe('IdentityMappingControlPlaneRepository review and notification operatio
       state: 'resolved',
       idempotent: true,
     });
-    expect(adapter.executes).toHaveLength(1);
-    expect(adapter.executes[0].sql).toContain('UPDATE operational_notification_states');
+    // The state and its console notice together, then the retry closes a notice left open.
+    expect(
+      adapter.batches.map((batch) => batch.map((item) => item.sql.trim().slice(0, 40)))
+    ).toEqual([
+      [
+        expect.stringContaining('UPDATE operational_notification_states'),
+        expect.stringContaining('UPDATE admin_notices'),
+      ],
+      [expect.stringContaining('UPDATE admin_notices')],
+    ]);
+    expect(adapter.batches[1][0].params).toEqual([1000, 'notification-event-1', 'tenant_a']);
+  });
+
+  it('does not acknowledge a state that was resolved meanwhile', async () => {
+    const adapter = createAdapter({
+      queryOneRows: [
+        {
+          id: 'notification-state-1',
+          state: 'open',
+          notification_event_id: 'notification-event-1',
+        },
+      ],
+      rowsAffected: 0,
+    });
+    const repository = new IdentityMappingControlPlaneRepository(adapter, () => 1000);
+    await expect(
+      repository.transitionOperationalNotificationState('tenant_a', 'notification-state-1', {
+        state: 'acknowledged',
+      })
+    ).resolves.toEqual({ id: 'notification-state-1', state: 'resolved', idempotent: true });
+    expect(adapter.executes[0].sql).toContain("state <> 'resolved'");
   });
 
   it('rejects raw values in review and notification payloads', async () => {
@@ -3637,9 +4201,12 @@ describe('IdentityMappingControlPlaneRepository review and notification operatio
 });
 
 describe('IdentityMappingControlPlaneRepository provisioning assignment operations', () => {
-  it('creates groups, memberships, entitlements, and ownership records', async () => {
+  // Memberships, written on the subject's account database, are covered with real databases in
+  // identity-mapping-group-membership-shards.test.ts.
+  it('creates groups, entitlements, and ownership records', async () => {
     const adapter = createAdapter({
       queryOneRows: [
+        null,
         {
           id: 'group-1',
           group_key: 'faculty',
@@ -3661,13 +4228,6 @@ describe('IdentityMappingControlPlaneRepository provisioning assignment operatio
       id: 'group-1',
       groupKey: 'faculty',
     });
-    await repository.createGroupMembership('tenant_a', {
-      groupId: 'group-1',
-      subjectId: 'subject-1',
-      assignmentSource: 'rule:assignment-rule-1',
-      ownershipPolicy: 'source_owned',
-      revokePolicy: 'review',
-    });
     await repository.grantEntitlement('tenant_a', {
       subjectId: 'subject-1',
       entitlementType: 'permission',
@@ -3678,20 +4238,14 @@ describe('IdentityMappingControlPlaneRepository provisioning assignment operatio
 
     expect(adapter.executes.map((item) => item.sql)).toEqual([
       expect.stringContaining('INSERT INTO "groups"'),
-      expect.stringContaining('INSERT INTO group_memberships'),
-      expect.stringContaining('INSERT INTO provisioning_assignment_ownership'),
       expect.stringContaining('INSERT INTO entitlements'),
       expect.stringContaining('INSERT INTO provisioning_assignment_ownership'),
     ]);
   });
 
-  it('updates existing subject-only assignments before inserting duplicates', async () => {
+  it('updates existing subject-only entitlements before inserting duplicates', async () => {
     const adapter = createAdapter({
       queryOneRows: [
-        {
-          id: 'existing-membership',
-        },
-        null,
         {
           id: 'existing-entitlement',
         },
@@ -3700,15 +4254,6 @@ describe('IdentityMappingControlPlaneRepository provisioning assignment operatio
     });
     const repository = new IdentityMappingControlPlaneRepository(adapter, () => 1000);
 
-    await expect(
-      repository.createGroupMembership('tenant_a', {
-        groupId: 'group-1',
-        subjectId: 'subject-1',
-        assignmentSource: 'rule:assignment-rule-1',
-      })
-    ).resolves.toMatchObject({
-      id: 'existing-membership',
-    });
     await expect(
       repository.grantEntitlement('tenant_a', {
         subjectId: 'subject-1',
@@ -3720,8 +4265,6 @@ describe('IdentityMappingControlPlaneRepository provisioning assignment operatio
     });
 
     expect(adapter.executes.map((item) => item.sql)).toEqual([
-      expect.stringContaining('UPDATE group_memberships'),
-      expect.stringContaining('INSERT INTO provisioning_assignment_ownership'),
       expect.stringContaining('UPDATE entitlements'),
       expect.stringContaining('INSERT INTO provisioning_assignment_ownership'),
     ]);
@@ -3741,6 +4284,14 @@ describe('IdentityMappingControlPlaneRepository provisioning assignment operatio
           }),
           priority: 10,
         },
+        null,
+      ],
+      // The group definition, the roles it carries (none below their wildcard tier), then the
+      // membership the INSERT ... RETURNING made.
+      queryRowSets: [
+        [{ id: 'group-1', parent_group_id: null, lifecycle_state: 'active' }],
+        [],
+        [{ id: 'membership-1', updated_at: 1 }],
       ],
     });
     const repository = new IdentityMappingControlPlaneRepository(adapter, () => 1000);
@@ -3767,8 +4318,15 @@ describe('IdentityMappingControlPlaneRepository provisioning assignment operatio
       targetType: 'group',
       targetId: 'group-1',
     });
+    // The membership write (account database, RETURNING), then the guarded ownership batch.
+    expect(adapter.queries.map((item) => item.sql)).toContainEqual(
+      expect.stringContaining('INSERT INTO group_memberships')
+    );
     expect(adapter.executes.map((item) => item.sql)).toEqual([
-      expect.stringContaining('INSERT INTO group_memberships'),
+      expect.stringContaining('INSERT INTO provisioning_assignment_ownership'),
+    ]);
+    expect(adapter.batches).toHaveLength(1);
+    expect(adapter.batches[0]?.map((item) => item.sql)).toEqual([
       expect.stringContaining('INSERT INTO provisioning_assignment_ownership'),
     ]);
   });
@@ -3870,6 +4428,37 @@ describe('IdentityMappingControlPlaneRepository provisioning assignment operatio
     expect(adapter.executes).toHaveLength(0);
   });
 
+  it('answers 409 (not 500) when the shared writer refuses a rule membership for an under-tier role', async () => {
+    const adapter = createAdapter({
+      queryOneRows: [
+        {
+          id: 'assignment-rule-1',
+          target_type: 'group',
+          target_id: 'group-1',
+          condition_json: JSON.stringify({ eventTypes: ['jit'] }),
+          priority: 10,
+        },
+        null,
+      ],
+      // The group definition, then a role it carries: tier 1 holding `*` (below its tier).
+      queryRowSets: [
+        [{ id: 'group-1', parent_group_id: null, lifecycle_state: 'active' }],
+        [{ grant_tier: 1, permissions_json: '["*"]' }],
+      ],
+    });
+    const repository = new IdentityMappingControlPlaneRepository(adapter, () => 1000);
+
+    await expect(
+      repository.evaluateProvisioningAssignmentRule('tenant_a', 'assignment-rule-1', {
+        eventType: 'jit',
+        subjectId: 'subject-1',
+      })
+    ).rejects.toMatchObject({ status: 409, code: 'role_grant_tier_below_wildcard' });
+    expect(adapter.queries.map((item) => item.sql)).not.toContainEqual(
+      expect.stringContaining('INSERT INTO group_memberships')
+    );
+  });
+
   it('creates domain group rules that can match later source contexts by domain hash', async () => {
     const adapter = createAdapter({
       queryOneRows: [
@@ -3884,6 +4473,14 @@ describe('IdentityMappingControlPlaneRepository provisioning assignment operatio
           }),
           priority: 10,
         },
+        null,
+      ],
+      // The group definition, the roles it carries (none below their wildcard tier), then the
+      // membership the INSERT ... RETURNING made.
+      queryRowSets: [
+        [{ id: 'group-1', parent_group_id: null, lifecycle_state: 'active' }],
+        [],
+        [{ id: 'membership-1', updated_at: 1 }],
       ],
     });
     const repository = new IdentityMappingControlPlaneRepository(adapter, () => 1000);
@@ -4289,6 +4886,79 @@ describe('IdentityMappingControlPlaneRepository federation trust and key lifecyc
     expect(adapter.executes[0]?.sql).toContain('refresh_operation_expires_at');
   });
 
+  it('runs the step-up hook after validation and writes nothing when it refuses', async () => {
+    const refusing = vi.fn(async () => {
+      throw new Error('refused');
+    });
+
+    // Update: validated and checked against the stored revision, then the hook, then the write.
+    const updateAdapter = createAdapter({
+      queryOneRows: [{ updated_at: 999, snapshot_hash: 'old-snapshot' }],
+    });
+    await expect(
+      new IdentityMappingControlPlaneRepository(
+        updateAdapter,
+        () => 1000
+      ).updateFederationTrustSource(
+        'tenant_a',
+        'trust-source-1',
+        {
+          expectedUpdatedAt: 999,
+          sourceType: 'saml_aggregate',
+          sourceKey: 'research-federation',
+          displayName: 'Research Federation',
+          lifecycleState: 'active',
+          anchors: [],
+          scopeBindings: [],
+        },
+        refusing
+      )
+    ).rejects.toThrow('refused');
+    expect(updateAdapter.executes).toHaveLength(0);
+
+    // Delete: the source must exist before the hook runs.
+    const deleteAdapter = createAdapter({ queryOneRows: [{ id: 'trust-source-1' }] });
+    await expect(
+      new IdentityMappingControlPlaneRepository(
+        deleteAdapter,
+        () => 1000
+      ).deleteFederationTrustSource('tenant_a', 'trust-source-1', refusing)
+    ).rejects.toThrow('refused');
+    expect(deleteAdapter.executes).toHaveLength(0);
+
+    // An invalid request never reaches the hook.
+    refusing.mockClear();
+    await expect(
+      new IdentityMappingControlPlaneRepository(
+        createAdapter({}),
+        () => 1000
+      ).createFederationTrustSource(
+        'tenant_a',
+        { sourceType: 'unsupported', sourceKey: 'x', displayName: 'X' } as never,
+        refusing
+      )
+    ).rejects.toMatchObject({ status: 400 });
+    // Nor does one whose anchors or scope bindings are incomplete.
+    for (const extra of [{ anchors: [{}] }, { scopeBindings: [{}] }]) {
+      await expect(
+        new IdentityMappingControlPlaneRepository(
+          createAdapter({}),
+          () => 1000
+        ).createFederationTrustSource(
+          'tenant_a',
+          {
+            sourceType: 'saml_aggregate',
+            sourceKey: 'research-federation',
+            displayName: 'Research Federation',
+            ...extra,
+          } as never,
+          refusing
+        )
+      ).rejects.toMatchObject({ status: 400 });
+    }
+    expect(refusing).not.toHaveBeenCalled();
+  });
+
   it('invalidates aggregate runtime entities when the trust context changes', async () => {
     const adapter = createAdapter({
       queryOneRows: [{ updated_at: 999, snapshot_hash: 'old-snapshot' }],
@@ -4664,6 +5334,13 @@ describe('IdentityMappingControlPlaneRepository federation trust and key lifecyc
         protocolPayload: { policy: 'strict' },
         createdAt: 1000,
         updatedAt: 1100,
+        status: expect.objectContaining({
+          sourceState: 'unknown',
+          entityCount: 0,
+          excludedCount: 0,
+          idpSelection: { mode: 'authrim_search' },
+          lastVerification: null,
+        }),
       },
     ]);
   });
@@ -4948,12 +5625,12 @@ describe('identity mapping control plane Admin API handlers', () => {
     });
     const app = createIdentityMappingApiApp(adapter);
     app.get(
-      '/api/admin/field-mapping/field-mapping-sets',
+      '/api/admin/identity-mapping/field-mapping-sets',
       adminIdentityFieldMappingSetsListHandler
     );
 
     const response = await app.request(
-      '/api/admin/field-mapping/field-mapping-sets',
+      '/api/admin/identity-mapping/field-mapping-sets',
       { headers: { 'X-Tenant-Id': 'tenant_a' } },
       { DB_ADMIN: adapter } as unknown as Env
     );
@@ -4994,12 +5671,12 @@ describe('identity mapping control plane Admin API handlers', () => {
     });
     const app = createIdentityMappingApiApp(adapter);
     app.get(
-      '/api/admin/field-mapping/protocol-schemas',
+      '/api/admin/identity-mapping/protocol-schemas',
       adminIdentityMappingProtocolSchemasListHandler
     );
 
     const response = await app.request(
-      '/api/admin/field-mapping/protocol-schemas',
+      '/api/admin/identity-mapping/protocol-schemas',
       { headers: { 'X-Tenant-Id': 'tenant_a' } },
       { DB_ADMIN: adapter } as unknown as Env
     );
@@ -5031,12 +5708,12 @@ describe('identity mapping control plane Admin API handlers', () => {
       await next();
     });
     app.post(
-      '/api/admin/field-mapping/destination-profiles',
+      '/api/admin/identity-mapping/destination-profiles',
       adminIdentityMappingDestinationProfileCreateHandler
     );
 
     const response = await app.request(
-      '/api/admin/field-mapping/destination-profiles',
+      '/api/admin/identity-mapping/destination-profiles',
       {
         method: 'POST',
         headers: {
@@ -5076,16 +5753,16 @@ describe('identity mapping control plane Admin API handlers', () => {
       await next();
     });
     app.post(
-      '/api/admin/field-mapping/attribute-groups',
+      '/api/admin/identity-mapping/attribute-groups',
       adminIdentityMappingAttributeGroupCreateHandler
     );
     app.post(
-      '/api/admin/field-mapping/attribute-fields',
+      '/api/admin/identity-mapping/attribute-fields',
       adminIdentityMappingAttributeFieldCreateHandler
     );
 
     const groupResponse = await app.request(
-      '/api/admin/field-mapping/attribute-groups',
+      '/api/admin/identity-mapping/attribute-groups',
       {
         method: 'POST',
         headers: {
@@ -5105,7 +5782,7 @@ describe('identity mapping control plane Admin API handlers', () => {
       { DB_ADMIN: adapter } as unknown as Env
     );
     const fieldResponse = await app.request(
-      '/api/admin/field-mapping/attribute-fields',
+      '/api/admin/identity-mapping/attribute-fields',
       {
         method: 'POST',
         headers: {
@@ -5160,10 +5837,10 @@ describe('identity mapping control plane Admin API handlers', () => {
       (c as unknown as { set(key: string, value: string): void }).set('tenantId', 'tenant_a');
       await next();
     });
-    app.get('/api/admin/field-mapping/review-tasks', adminIdentityMappingReviewTasksListHandler);
+    app.get('/api/admin/identity-mapping/review-tasks', adminIdentityMappingReviewTasksListHandler);
 
     const response = await app.request(
-      '/api/admin/field-mapping/review-tasks?status=open&limit=5',
+      '/api/admin/identity-mapping/review-tasks?status=open&limit=5',
       { headers: { 'X-Tenant-Id': 'tenant_a' } },
       { DB_ADMIN: adapter } as unknown as Env
     );
@@ -5210,12 +5887,12 @@ describe('identity mapping control plane Admin API handlers', () => {
       await next();
     });
     app.get(
-      '/api/admin/field-mapping/schema-readiness',
+      '/api/admin/identity-mapping/schema-readiness',
       adminIdentityMappingSchemaReadinessHandler
     );
 
     const response = await app.request(
-      '/api/admin/field-mapping/schema-readiness',
+      '/api/admin/identity-mapping/schema-readiness',
       { headers: { 'X-Tenant-Id': 'tenant_a' } },
       { DB_ADMIN: adapter } as unknown as Env
     );
@@ -5286,12 +5963,12 @@ describe('identity mapping control plane Admin API handlers', () => {
       await next();
     });
     app.get(
-      '/api/admin/field-mapping/federation-trust-sources/:trustSourceId/metadata-documents',
+      '/api/admin/federation/trust-sources/:trustSourceId/metadata-documents',
       adminIdentityMappingFederationMetadataDocumentsListHandler
     );
 
     const response = await app.request(
-      '/api/admin/field-mapping/federation-trust-sources/trust-source-1/metadata-documents',
+      '/api/admin/federation/trust-sources/trust-source-1/metadata-documents',
       {},
       { DB_ADMIN: adapter } as unknown as Env
     );
@@ -5321,12 +5998,12 @@ describe('identity mapping control plane Admin API handlers', () => {
     const adapter = createAdapter({});
     const app = createIdentityMappingApiApp(adapter);
     app.post(
-      '/api/admin/field-mapping/field-mapping-sets',
+      '/api/admin/identity-mapping/field-mapping-sets',
       adminIdentityFieldMappingSetCreateHandler
     );
 
     const response = await app.request(
-      '/api/admin/field-mapping/field-mapping-sets',
+      '/api/admin/identity-mapping/field-mapping-sets',
       {
         method: 'POST',
         headers: {
@@ -5347,5 +6024,1095 @@ describe('identity mapping control plane Admin API handlers', () => {
       error_description: 'Idempotency-Key header is required',
     });
     expect(adapter.executes).toHaveLength(0);
+  });
+});
+
+describe('federation trust source exceptions, IdP selection and inventory reads', () => {
+  const baseInput = {
+    sourceType: 'saml_aggregate' as const,
+    sourceKey: 'research-federation',
+    displayName: 'Research Federation',
+    lifecycleState: 'active' as const,
+    anchors: [],
+    scopeBindings: [],
+  };
+  const basePayload = {
+    metadataUrl: 'https://metadata.example.test/federation.xml',
+    polling: { mode: 'automatic', intervalSeconds: 21_600 },
+    runtimeResolution: {
+      mode: 'automatic',
+      roles: ['saml_sp'],
+      spFieldMappingSetId: 'set-sp',
+    },
+  };
+
+  beforeEach(() => {
+    federationSideEffects.bump.mockClear();
+    federationSideEffects.audit.mockClear();
+  });
+
+  it('validates the exception list and the IdP selection', async () => {
+    const repository = new IdentityMappingControlPlaneRepository(createAdapter({}), () => 1000);
+    const attempt = (protocolPayload: Record<string, unknown>) =>
+      repository.createFederationTrustSource('tenant_a', { ...baseInput, protocolPayload });
+
+    await expect(
+      attempt({ ...basePayload, exceptions: { excludedEntityIds: 'https://sp.example.test' } })
+    ).rejects.toMatchObject({ status: 400 });
+    await expect(
+      attempt({ ...basePayload, exceptions: { excludedEntityIds: ['https://a', ' https://a '] } })
+    ).rejects.toMatchObject({ status: 400 });
+    await expect(
+      attempt({ ...basePayload, exceptions: { excludedEntityIds: ['https://a', '   '] } })
+    ).rejects.toMatchObject({ status: 400 });
+    await expect(
+      attempt({
+        ...basePayload,
+        exceptions: {
+          excludedEntityIds: Array.from({ length: 501 }, (_, i) => `https://sp${i}.example.test`),
+        },
+      })
+    ).rejects.toMatchObject({ status: 400 });
+    await expect(
+      attempt({ ...basePayload, idpSelection: { mode: 'external_ds' } })
+    ).rejects.toMatchObject({ status: 400 });
+    await expect(
+      attempt({
+        ...basePayload,
+        idpSelection: { mode: 'external_ds', discoveryServiceUrl: 'http://ds.example.test/WAYF' },
+      })
+    ).rejects.toMatchObject({ status: 400 });
+    await expect(
+      attempt({
+        ...basePayload,
+        idpSelection: { mode: 'authrim_search', discoveryServiceUrl: 'https://ds.example.test' },
+      })
+    ).rejects.toMatchObject({ status: 400 });
+    await expect(attempt({ ...basePayload, idpSelection: { mode: 'wayf' } })).rejects.toMatchObject(
+      { status: 400 }
+    );
+  });
+
+  it('validates the federation-wide required attributes (spRelease)', async () => {
+    const repository = new IdentityMappingControlPlaneRepository(createAdapter({}), () => 1000);
+    const attempt = (protocolPayload: Record<string, unknown>) =>
+      repository.createFederationTrustSource('tenant_a', { ...baseInput, protocolPayload });
+
+    await expect(attempt({ ...basePayload, spRelease: [] })).rejects.toMatchObject({
+      status: 400,
+    });
+    await expect(
+      attempt({ ...basePayload, spRelease: { requiredAttributes: 'urn:oid:1' } })
+    ).rejects.toMatchObject({ status: 400 });
+    await expect(
+      attempt({ ...basePayload, spRelease: { requiredAttributes: ['urn:oid:1', 7] } })
+    ).rejects.toMatchObject({ status: 400 });
+    await expect(
+      attempt({ ...basePayload, spRelease: { requiredAttributes: ['urn:oid:1', ' urn:oid:1 '] } })
+    ).rejects.toMatchObject({ status: 400 });
+    await expect(
+      attempt({ ...basePayload, spRelease: { requiredAttributes: ['urn:oid:1', '  '] } })
+    ).rejects.toMatchObject({ status: 400 });
+    await expect(
+      attempt({ ...basePayload, spRelease: { requiredAttributes: ['x'.repeat(257)] } })
+    ).rejects.toMatchObject({ status: 400 });
+    await expect(
+      attempt({
+        ...basePayload,
+        spRelease: { requiredAttributes: Array.from({ length: 65 }, (_, i) => `urn:oid:${i}`) },
+      })
+    ).rejects.toMatchObject({ status: 400 });
+    await expect(
+      attempt({ ...basePayload, spRelease: { requiredAttributes: ['urn:oid:1', 'urn:oid:2'] } })
+    ).resolves.toBeDefined();
+  });
+
+  it('stores spRelease trimmed, with its other keys, outside the trust context', async () => {
+    const adapter = createAdapter({});
+    const repository = new IdentityMappingControlPlaneRepository(adapter, () => 1000);
+    const plain = await repository.createFederationTrustSource('tenant_a', {
+      ...baseInput,
+      protocolPayload: basePayload,
+    });
+    const withRelease = await repository.createFederationTrustSource('tenant_a', {
+      ...baseInput,
+      protocolPayload: {
+        ...basePayload,
+        spRelease: { requiredAttributes: [' urn:oid:2 ', 'urn:oid:1'], note: 'kept' },
+      },
+    });
+    // Same trust context: which attributes every SP must receive is not a trust anchor.
+    expect(withRelease.snapshotHash).toBe(plain.snapshotHash);
+    const inserted = adapter.executes.filter((item) =>
+      item.sql.includes('INSERT INTO federation_trust_sources')
+    );
+    const stored = JSON.parse(inserted[1]?.params[6] as string) as Record<string, unknown>;
+    expect(stored.spRelease).toEqual({
+      requiredAttributes: ['urn:oid:2', 'urn:oid:1'],
+      note: 'kept',
+    });
+    expect(stored.runtimeResolution).not.toHaveProperty('spRequiredAttributes');
+
+    // An empty list beside other keys stays (so the stored value can be written back as is).
+    const keptEmpty = await repository.createFederationTrustSource('tenant_a', {
+      ...baseInput,
+      protocolPayload: { ...basePayload, spRelease: { requiredAttributes: [], note: 'kept' } },
+    });
+    expect(keptEmpty.snapshotHash).toBe(plain.snapshotHash);
+    const storedKept = JSON.parse(
+      adapter.executes.filter((item) =>
+        item.sql.includes('INSERT INTO federation_trust_sources')
+      )[2]?.params[6] as string
+    ) as Record<string, unknown>;
+    expect(storedKept.spRelease).toEqual({ requiredAttributes: [], note: 'kept' });
+
+    // An empty list alone removes the object.
+    const emptied = await repository.createFederationTrustSource('tenant_a', {
+      ...baseInput,
+      protocolPayload: { ...basePayload, spRelease: { requiredAttributes: [] } },
+    });
+    expect(emptied.snapshotHash).toBe(plain.snapshotHash);
+    const storedEmpty = JSON.parse(
+      adapter.executes.filter((item) =>
+        item.sql.includes('INSERT INTO federation_trust_sources')
+      )[3]?.params[6] as string
+    ) as Record<string, unknown>;
+    expect(storedEmpty).not.toHaveProperty('spRelease');
+  });
+
+  it('stores exceptions trimmed and de-duplicated, outside the trust context', async () => {
+    const adapter = createAdapter({});
+    const repository = new IdentityMappingControlPlaneRepository(adapter, () => 1000);
+    const plain = await repository.createFederationTrustSource('tenant_a', {
+      ...baseInput,
+      protocolPayload: basePayload,
+    });
+    const withExceptions = await repository.createFederationTrustSource('tenant_a', {
+      ...baseInput,
+      protocolPayload: {
+        ...basePayload,
+        exceptions: { excludedEntityIds: [' https://b.example.test ', 'https://a.example.test'] },
+        idpSelection: { mode: 'external_ds', discoveryServiceUrl: 'https://ds.example.test/WAYF' },
+      },
+    });
+    // Same trust context: exceptions and IdP selection are not trust anchors.
+    expect(withExceptions.snapshotHash).toBe(plain.snapshotHash);
+    const inserted = adapter.executes.filter((item) =>
+      item.sql.includes('INSERT INTO federation_trust_sources')
+    );
+    const stored = JSON.parse(inserted[1]?.params[6] as string) as Record<string, unknown>;
+    expect(stored.exceptions).toEqual({
+      excludedEntityIds: ['https://b.example.test', 'https://a.example.test'],
+    });
+    expect(stored.idpSelection).toEqual({
+      mode: 'external_ds',
+      discoveryServiceUrl: 'https://ds.example.test/WAYF',
+    });
+  });
+
+  it('keeps the runtime directory and fetch history when only exceptions change', async () => {
+    const seed = new IdentityMappingControlPlaneRepository(createAdapter({}), () => 1000);
+    const created = await seed.createFederationTrustSource('tenant_a', {
+      ...baseInput,
+      protocolPayload: basePayload,
+    });
+    const storedPayload = {
+      ...basePayload,
+      polling: {
+        ...basePayload.polling,
+        lastSuccessAt: 900,
+        nextRefreshAt: 22_500,
+        sourceState: 'healthy',
+        acceptedValidUntil: '2099-01-01T00:00:00Z',
+      },
+      exceptions: { excludedEntityIds: ['https://old.example.test'] },
+    };
+    const adapter = createAdapter({
+      queryOneRows: [
+        {
+          updated_at: 999,
+          snapshot_hash: created.snapshotHash,
+          protocol_payload_json: JSON.stringify(storedPayload),
+        },
+      ],
+    });
+    const repository = new IdentityMappingControlPlaneRepository(adapter, () => 1000);
+
+    const result = await repository.updateFederationTrustSource('tenant_a', 'trust-source-1', {
+      ...baseInput,
+      expectedUpdatedAt: 999,
+      protocolPayload: {
+        ...basePayload,
+        exceptions: {
+          excludedEntityIds: ['https://old.example.test', 'https://new.example.test'],
+        },
+      },
+    });
+
+    expect(result.trustContextChanged).toBe(false);
+    expect(result.exceptionsChange).toEqual({ added: ['https://new.example.test'], removed: [] });
+    expect(result.idpSelectionChanged).toBe(false);
+    expect(
+      adapter.executes.some((item) =>
+        item.sql.includes('DELETE FROM federation_saml_runtime_entities')
+      )
+    ).toBe(false);
+    const update = adapter.executes.find((item) =>
+      item.sql.includes('UPDATE federation_trust_sources')
+    );
+    // active_metadata_document_id is kept (the CASE flag is 0) and the polling history survives.
+    expect(update?.params[5]).toBe(0);
+    const written = JSON.parse(update?.params[4] as string) as {
+      polling: Record<string, unknown>;
+    };
+    expect(written.polling).toMatchObject({
+      mode: 'automatic',
+      intervalSeconds: 21_600,
+      lastSuccessAt: 900,
+      sourceState: 'healthy',
+      acceptedValidUntil: '2099-01-01T00:00:00Z',
+    });
+  });
+
+  it('reschedules the next fetch when the polling interval or mode changes', async () => {
+    const seed = new IdentityMappingControlPlaneRepository(createAdapter({}), () => 1000);
+    const created = await seed.createFederationTrustSource('tenant_a', {
+      ...baseInput,
+      protocolPayload: basePayload,
+    });
+    const stored = {
+      ...basePayload,
+      polling: {
+        mode: 'automatic',
+        intervalSeconds: 604_800,
+        lastSuccessAt: 900,
+        nextRefreshAt: 604_800_000,
+        sourceState: 'healthy',
+      },
+    };
+    const write = async (polling: Record<string, unknown>) => {
+      const adapter = createAdapter({
+        queryOneRows: [
+          {
+            updated_at: 999,
+            snapshot_hash: created.snapshotHash,
+            protocol_payload_json: JSON.stringify(stored),
+          },
+        ],
+      });
+      await new IdentityMappingControlPlaneRepository(
+        adapter,
+        () => 1000
+      ).updateFederationTrustSource('tenant_a', 'trust-source-1', {
+        ...baseInput,
+        expectedUpdatedAt: 999,
+        protocolPayload: { ...basePayload, polling },
+      });
+      const update = adapter.executes.find((item) =>
+        item.sql.includes('UPDATE federation_trust_sources')
+      );
+      return (JSON.parse(update?.params[4] as string) as { polling: Record<string, unknown> })
+        .polling;
+    };
+
+    // Unchanged schedule: the next fetch time and history are kept.
+    expect(await write({ mode: 'automatic', intervalSeconds: 604_800 })).toMatchObject({
+      nextRefreshAt: 604_800_000,
+      lastSuccessAt: 900,
+    });
+    // A shorter interval must not wait out the old one; the history is still kept.
+    const shortened = await write({ mode: 'automatic', intervalSeconds: 900 });
+    expect(shortened.nextRefreshAt).toBeUndefined();
+    expect(shortened).toMatchObject({ intervalSeconds: 900, lastSuccessAt: 900 });
+    // Manual to automatic is a schedule change too.
+    expect(
+      (await write({ mode: 'manual', intervalSeconds: 604_800 })).nextRefreshAt
+    ).toBeUndefined();
+  });
+
+  it('still retires the runtime directory when the runtime policy itself changes', async () => {
+    const seed = new IdentityMappingControlPlaneRepository(createAdapter({}), () => 1000);
+    const created = await seed.createFederationTrustSource('tenant_a', {
+      ...baseInput,
+      protocolPayload: basePayload,
+    });
+    const adapter = createAdapter({
+      queryOneRows: [
+        {
+          updated_at: 999,
+          snapshot_hash: created.snapshotHash,
+          protocol_payload_json: JSON.stringify({
+            ...basePayload,
+            polling: { ...basePayload.polling, lastSuccessAt: 900 },
+          }),
+        },
+      ],
+    });
+    const repository = new IdentityMappingControlPlaneRepository(adapter, () => 1000);
+    const result = await repository.updateFederationTrustSource('tenant_a', 'trust-source-1', {
+      ...baseInput,
+      expectedUpdatedAt: 999,
+      protocolPayload: {
+        ...basePayload,
+        runtimeResolution: { ...basePayload.runtimeResolution, priority: 5 },
+        exceptions: { excludedEntityIds: ['https://new.example.test'] },
+      },
+    });
+    expect(result.trustContextChanged).toBe(true);
+    expect(
+      adapter.executes.some((item) =>
+        item.sql.includes('DELETE FROM federation_saml_runtime_entities')
+      )
+    ).toBe(true);
+    const update = adapter.executes.find((item) =>
+      item.sql.includes('UPDATE federation_trust_sources')
+    );
+    const written = JSON.parse(update?.params[4] as string) as {
+      polling: Record<string, unknown>;
+    };
+    expect(written.polling.lastSuccessAt).toBeUndefined();
+    expect(written.polling.sourceState).toBe('stale');
+  });
+
+  const sourceRow = {
+    id: 'trust-source-1',
+    source_type: 'saml_aggregate',
+    source_key: 'research-federation',
+    display_name: 'Research Federation',
+    lifecycle_state: 'active',
+    protocol_payload_json: JSON.stringify({
+      ...basePayload,
+      polling: {
+        ...basePayload.polling,
+        lastSuccessAt: 900,
+        nextRefreshAt: 22_500,
+        sourceState: 'healthy',
+        acceptedValidUntil: '2099-01-01T00:00:00Z',
+      },
+      runtimeResolution: {
+        ...basePayload.runtimeResolution,
+        registrationAuthorities: ['https://ra.example.test'],
+      },
+      exceptions: { excludedEntityIds: ['https://excluded.example.test/sp'] },
+    }),
+    active_metadata_document_id: 'doc-1',
+    created_at: 1000,
+    updated_at: 1100,
+  };
+
+  it('reads one source with its status from the active document and last completed job', async () => {
+    const adapter = createAdapter({
+      queryOneRows: [sourceRow],
+      queryRowSets: [
+        [sourceRow],
+        [{ trust_source_id: 'trust-source-1', total: 42 }],
+        [
+          {
+            id: 'job-2',
+            trust_source_id: 'trust-source-1',
+            status: 'completed',
+            refresh_mode: 'automatic',
+            cursor_json: JSON.stringify({ entityCount: 42, verificationStatus: 'verified' }),
+            created_at: 5000,
+            updated_at: 5100,
+          },
+        ],
+      ],
+    });
+    const repository = new IdentityMappingControlPlaneRepository(adapter, () => 1000);
+    const read = await repository.getFederationTrustSource('tenant_a', 'trust-source-1');
+    expect(read.federationTrustSource).toMatchObject({ id: 'trust-source-1' });
+    expect(read.status).toEqual({
+      sourceState: 'healthy',
+      lastAttemptAt: null,
+      lastSuccessAt: 900,
+      nextRefreshAt: 22_500,
+      consecutiveFailures: 0,
+      lastErrorCode: null,
+      acceptedValidUntil: '2099-01-01T00:00:00Z',
+      activeMetadataDocumentId: 'doc-1',
+      entityCount: 42,
+      excludedCount: 1,
+      idpSelection: { mode: 'authrim_search' },
+      lastVerification: { status: 'verified', at: 5100 },
+    });
+
+    const missing = new IdentityMappingControlPlaneRepository(
+      createAdapter({ queryOneRows: [null] }),
+      () => 1000
+    );
+    await expect(
+      missing.getFederationTrustSource('tenant_b', 'trust-source-1')
+    ).rejects.toMatchObject({ status: 404 });
+  });
+
+  it('pages and searches the entities of the active document with exclusion and explicit flags', async () => {
+    const summaries = [
+      {
+        entity_id: 'https://a.example.test/sp',
+        entity_role: 'saml_sp',
+        display_name: 'Alpha SP',
+        summary_json: JSON.stringify({
+          registrationAuthority: 'https://ra.example.test',
+          logoUrl: 'https://a.example.test/logo.png',
+          validUntil: '2099-01-01T00:00:00Z',
+        }),
+      },
+      {
+        entity_id: 'https://excluded.example.test/sp',
+        entity_role: 'saml_sp',
+        display_name: 'Excluded SP',
+        summary_json: JSON.stringify({ registrationAuthority: 'https://ra.example.test' }),
+      },
+      {
+        entity_id: 'https://other.example.test/sp',
+        entity_role: 'ambiguous',
+        display_name: null,
+        summary_json: JSON.stringify({ registrationAuthority: 'https://elsewhere.example.test' }),
+      },
+    ];
+    const admin = createAdapter({
+      queryOneRows: [sourceRow, { total: 3 }],
+      queryRowSets: [summaries],
+    });
+    const core = createAdapter({
+      queryRows: [
+        {
+          id: 'provider-1',
+          provider_type: 'saml_sp',
+          config_json: JSON.stringify({ entityId: 'https://a.example.test/sp' }),
+        },
+      ],
+    });
+    const repository = new IdentityMappingControlPlaneRepository(admin, () => 1000, core);
+
+    const page = await repository.listFederationTrustSourceEntities('tenant_a', 'trust-source-1', {
+      q: 'a%b_',
+      role: 'saml_sp',
+      limit: 2,
+    });
+    expect(page.total).toBe(3);
+    expect(page.explicitLookupAvailable).toBe(true);
+    expect(page.items).toEqual([
+      {
+        entityId: 'https://a.example.test/sp',
+        role: 'saml_sp',
+        displayName: 'Alpha SP',
+        logoUrl: 'https://a.example.test/logo.png',
+        registrationAuthority: 'https://ra.example.test',
+        entityCategories: [],
+        validUntil: '2099-01-01T00:00:00Z',
+        excluded: false,
+        policyAllowed: true,
+        explicitProviderId: 'provider-1',
+        explicitProviderType: 'saml_sp',
+      },
+      {
+        entityId: 'https://excluded.example.test/sp',
+        role: 'saml_sp',
+        displayName: 'Excluded SP',
+        logoUrl: null,
+        registrationAuthority: 'https://ra.example.test',
+        entityCategories: [],
+        validUntil: null,
+        excluded: true,
+        policyAllowed: true,
+        explicitProviderId: null,
+        explicitProviderType: null,
+      },
+    ]);
+    // A third row means another page; the cursor carries the last row's sort key and entityID.
+    expect(page.nextCursor).not.toBeNull();
+    const pageQuery = admin.queries.find((item) => item.sql.includes('ORDER BY COALESCE'));
+    expect(pageQuery?.sql).toContain("ESCAPE '\\'");
+    expect(pageQuery?.params[2]).toBe('%a\\%b\\_%');
+    expect(pageQuery?.params[4]).toBe('saml_sp');
+    expect(pageQuery?.params.at(-1)).toBe(3);
+
+    await expect(
+      repository.listFederationTrustSourceEntities('tenant_a', 'trust-source-1', { role: 'idp' })
+    ).rejects.toMatchObject({ status: 400 });
+    await expect(
+      repository.listFederationTrustSourceEntities('tenant_a', 'trust-source-1', {
+        cursor: 'not-base64!',
+      })
+    ).rejects.toMatchObject({ status: 400 });
+
+    const stateFilter = createAdapter({
+      queryOneRows: [sourceRow, { total: 1 }],
+      queryRowSets: [[]],
+    });
+    await new IdentityMappingControlPlaneRepository(
+      stateFilter,
+      () => 1000
+    ).listFederationTrustSourceEntities('tenant_a', 'trust-source-1', { state: 'excluded' });
+    const excludedQuery = stateFilter.queries.find((item) => item.sql.includes('json_each'));
+    expect(excludedQuery?.params).toContain(JSON.stringify(['https://excluded.example.test/sp']));
+
+    await expect(
+      new IdentityMappingControlPlaneRepository(
+        createAdapter({ queryOneRows: [null] }),
+        () => 1000
+      ).listFederationTrustSourceEntities('tenant_b', 'trust-source-1', {})
+    ).rejects.toMatchObject({ status: 404 });
+  });
+
+  it('orders the entities by name or entityID, either way, and pages in that order', async () => {
+    const run = async (query: Record<string, string>, cursor?: string) => {
+      const admin = createAdapter({
+        queryOneRows: [sourceRow, { total: 3 }],
+        queryRowSets: [
+          [
+            {
+              entity_id: 'https://b.example.test/sp',
+              entity_role: 'saml_sp',
+              display_name: 'B',
+              summary_json: '{}',
+            },
+            {
+              entity_id: 'https://a.example.test/sp',
+              entity_role: 'saml_sp',
+              display_name: null,
+              summary_json: '{}',
+            },
+          ],
+        ],
+      });
+      const page = await new IdentityMappingControlPlaneRepository(
+        admin,
+        () => 1000,
+        createAdapter({ queryRows: [] })
+      ).listFederationTrustSourceEntities('tenant_a', 'trust-source-1', {
+        ...query,
+        cursor,
+        limit: 1,
+      });
+      return { admin, page };
+    };
+    const byName = await run({});
+    expect(byName.admin.queries.find((item) => item.sql.includes('ORDER BY'))?.sql).toContain(
+      'ORDER BY COALESCE(e.display_name, e.entity_id) ASC, e.entity_id ASC'
+    );
+    const byIdDesc = await run({ sort: 'entityId', direction: 'desc' });
+    const idQuery = byIdDesc.admin.queries.find((item) => item.sql.includes('ORDER BY'));
+    expect(idQuery?.sql).toContain('ORDER BY e.entity_id DESC, e.entity_id DESC');
+    // The cursor of an entityID order is the last entityID, and the next page goes the other way round.
+    const next = byIdDesc.page.nextCursor!;
+    const follow = await run({ sort: 'entityId', direction: 'desc' }, next);
+    const followQuery = follow.admin.queries.find((item) => item.sql.includes('ORDER BY'));
+    expect(followQuery?.sql).toContain(
+      '(e.entity_id < ? OR (e.entity_id = ? AND e.entity_id < ?))'
+    );
+    expect(followQuery?.params.slice(-4, -1)).toEqual([
+      'https://b.example.test/sp',
+      'https://b.example.test/sp',
+      'https://b.example.test/sp',
+    ]);
+    await expect(run({ sort: 'size' })).rejects.toMatchObject({ status: 400 });
+    await expect(run({ direction: 'up' })).rejects.toMatchObject({ status: 400 });
+  });
+
+  it('narrows the entities by keyword and refuses too many or too long ones', async () => {
+    const admin = createAdapter({
+      queryOneRows: [sourceRow, { total: 1 }],
+      queryRowSets: [[]],
+    });
+    const repository = new IdentityMappingControlPlaneRepository(admin, () => 1000);
+    await repository.listFederationTrustSourceEntities('tenant_a', 'trust-source-1', {
+      keywords: ['category:location:kanto', ' category:location:kanto ', 'category:location:kinki'],
+    });
+    const keywordQuery = admin.queries.find((item) => item.sql.includes("'$.keywords'"));
+    expect(keywordQuery?.params).toContain(
+      JSON.stringify(['category:location:kanto', 'category:location:kinki'])
+    );
+    await expect(
+      repository.listFederationTrustSourceEntities('tenant_a', 'trust-source-1', {
+        keywords: Array.from({ length: 21 }, (_, index) => `category:x:${index}`),
+      })
+    ).rejects.toMatchObject({ status: 400 });
+    await expect(
+      repository.listFederationTrustSourceEntities('tenant_a', 'trust-source-1', {
+        keywords: ['x'.repeat(257)],
+      })
+    ).rejects.toMatchObject({ status: 400 });
+  });
+
+  it('lists the keywords of the active document grouped by kind, narrowed by role', async () => {
+    const admin = createAdapter({
+      queryOneRows: [{ active_metadata_document_id: 'doc-1' }],
+      queryRowSets: [
+        [
+          { keyword: 'category:location:kanto', count: '194' },
+          { keyword: 'category:location:kinki', count: 67 },
+        ],
+      ],
+    });
+    const result = await new IdentityMappingControlPlaneRepository(
+      admin,
+      () => 1000
+    ).listFederationTrustSourceEntityKeywords('tenant_a', 'trust-source-1', { role: 'saml_idp' });
+    expect(result.categories).toEqual([
+      {
+        type: 'location',
+        values: [
+          { value: 'category:location:kanto', label: 'kanto', count: 194 },
+          { value: 'category:location:kinki', label: 'kinki', count: 67 },
+        ],
+      },
+    ]);
+    const query = admin.queries.find((item) => item.sql.includes("'$.keywords'"));
+    expect(query?.sql).toContain("e.entity_role IN (?, 'ambiguous')");
+    expect(query?.params.slice(0, 3)).toEqual(['tenant_a', 'doc-1', 'saml_idp']);
+
+    await expect(
+      new IdentityMappingControlPlaneRepository(
+        createAdapter({ queryOneRows: [null] }),
+        () => 1000
+      ).listFederationTrustSourceEntityKeywords('tenant_b', 'trust-source-1', {})
+    ).rejects.toMatchObject({ status: 404 });
+    await expect(
+      new IdentityMappingControlPlaneRepository(
+        createAdapter({ queryOneRows: [{ active_metadata_document_id: null }] }),
+        () => 1000
+      ).listFederationTrustSourceEntityKeywords('tenant_a', 'trust-source-1', {})
+    ).resolves.toEqual({ categories: [] });
+  });
+
+  it('counts what the service providers of the active document ask for, and how many require it', async () => {
+    const admin = createAdapter({
+      queryOneRows: [{ active_metadata_document_id: 'doc-1' }, { sp_total: '500', sp_read: '480' }],
+      queryRowSets: [
+        [
+          {
+            name: 'urn:oid:1.3.6.1.4.1.5923.1.1.1.6',
+            friendly_name: 'eduPersonPrincipalName',
+            requested_by: '412',
+            required_by: '390',
+          },
+          {
+            name: 'urn:oid:0.9.2342.19200300.100.1.3',
+            friendly_name: null,
+            requested_by: 301,
+            required_by: 0,
+          },
+        ],
+      ],
+    });
+    const result = await new IdentityMappingControlPlaneRepository(
+      admin,
+      () => 1000
+    ).listFederationTrustSourceRequestedAttributes('tenant_a', 'trust-source-1');
+    expect(result).toEqual({
+      attributes: [
+        {
+          name: 'urn:oid:1.3.6.1.4.1.5923.1.1.1.6',
+          friendlyName: 'eduPersonPrincipalName',
+          requestedBy: 412,
+          requiredBy: 390,
+        },
+        {
+          name: 'urn:oid:0.9.2342.19200300.100.1.3',
+          friendlyName: null,
+          requestedBy: 301,
+          requiredBy: 0,
+        },
+      ],
+      spTotal: 500,
+      // A snapshot taken before the lists were kept would read fewer than it has.
+      spRead: 480,
+    });
+    const query = admin.queries.find((item) => item.sql.includes("'$.requestedAttributes'"));
+    expect(query?.sql).toContain("e.entity_role IN ('saml_sp', 'ambiguous')");
+    expect(query?.params.slice(0, 2)).toEqual(['tenant_a', 'doc-1']);
+
+    await expect(
+      new IdentityMappingControlPlaneRepository(
+        createAdapter({ queryOneRows: [null] }),
+        () => 1000
+      ).listFederationTrustSourceRequestedAttributes('tenant_b', 'trust-source-1')
+    ).rejects.toMatchObject({ status: 404 });
+    await expect(
+      new IdentityMappingControlPlaneRepository(
+        createAdapter({ queryOneRows: [{ active_metadata_document_id: null }] }),
+        () => 1000
+      ).listFederationTrustSourceRequestedAttributes('tenant_a', 'trust-source-1')
+    ).resolves.toEqual({ attributes: [], spTotal: 0, spRead: 0 });
+  });
+
+  it('groups keyword tokens by kind and leaves out what is not a category', () => {
+    expect(
+      groupFederationEntityKeywords([
+        { keyword: 'category:organization_type:university', count: 3 },
+        { keyword: 'category:location:kanto', count: 5 },
+        { keyword: 'category:location:kinki', count: 5 },
+        { keyword: 'category:location:', count: 1 },
+        { keyword: 'plainword', count: 9 },
+        { keyword: 'sector:health', count: 2 },
+      ])
+    ).toEqual([
+      {
+        type: 'location',
+        values: [
+          { value: 'category:location:kanto', label: 'kanto', count: 5 },
+          { value: 'category:location:kinki', label: 'kinki', count: 5 },
+        ],
+      },
+      {
+        type: 'organization_type',
+        values: [{ value: 'category:organization_type:university', label: 'university', count: 3 }],
+      },
+      { type: 'sector', values: [{ value: 'sector:health', label: 'health', count: 2 }] },
+    ]);
+  });
+
+  it('keeps IdP and SP connections apart when they share an entityID', async () => {
+    const shared = 'https://both.example.test/entity';
+    const summaries = [
+      { entity_id: shared, entity_role: 'saml_sp', display_name: 'Both (SP)', summary_json: '{}' },
+      {
+        entity_id: shared,
+        entity_role: 'saml_idp',
+        display_name: 'Both (IdP)',
+        summary_json: '{}',
+      },
+      {
+        entity_id: 'https://idp-only.example.test',
+        entity_role: 'saml_sp',
+        display_name: 'X',
+        summary_json: '{}',
+      },
+    ];
+    const core = createAdapter({
+      queryRows: [
+        {
+          id: 'idp-1',
+          provider_type: 'saml_idp',
+          config_json: JSON.stringify({ entityId: shared }),
+        },
+        {
+          id: 'idp-2',
+          provider_type: 'saml_idp',
+          config_json: JSON.stringify({ entityId: 'https://idp-only.example.test' }),
+        },
+      ],
+    });
+    const repository = new IdentityMappingControlPlaneRepository(
+      createAdapter({ queryOneRows: [sourceRow, { total: 3 }], queryRowSets: [summaries] }),
+      () => 1000,
+      core
+    );
+    const page = await repository.listFederationTrustSourceEntities(
+      'tenant_a',
+      'trust-source-1',
+      {}
+    );
+    const bySignature = page.items.map((item) => [item.displayName, item.explicitProviderId]);
+    // The SP row has no SP connection (only an IdP one exists), the IdP row has its own.
+    expect(bySignature).toEqual([
+      ['Both (SP)', null],
+      ['Both (IdP)', 'idp-1'],
+      ['X', null],
+    ]);
+
+    // state=explicit is evaluated per role in SQL: one json_each list per role.
+    const stateAdapter = createAdapter({
+      queryOneRows: [sourceRow, { total: 0 }],
+      queryRowSets: [[]],
+    });
+    await new IdentityMappingControlPlaneRepository(
+      stateAdapter,
+      () => 1000,
+      core
+    ).listFederationTrustSourceEntities('tenant_a', 'trust-source-1', { state: 'explicit' });
+    const explicitQuery = stateAdapter.queries.find((item) => item.sql.includes('json_each'));
+    expect(explicitQuery?.params).toEqual(
+      expect.arrayContaining([JSON.stringify([shared, 'https://idp-only.example.test']), '[]'])
+    );
+  });
+
+  it('applies the role filter to explicit connections of an entity with both roles', async () => {
+    const shared = 'https://both.example.test/entity';
+    const ambiguous = [
+      { entity_id: shared, entity_role: 'ambiguous', display_name: 'Both', summary_json: '{}' },
+    ];
+    const connections = [
+      { id: 'idp-1', provider_type: 'saml_idp', config_json: JSON.stringify({ entityId: shared }) },
+      { id: 'sp-1', provider_type: 'saml_sp', config_json: JSON.stringify({ entityId: shared }) },
+    ];
+    const read = async (role: string | undefined, providers = connections) => {
+      const admin = createAdapter({
+        queryOneRows: [sourceRow, { total: 1 }],
+        queryRowSets: [ambiguous],
+      });
+      const page = await new IdentityMappingControlPlaneRepository(
+        admin,
+        () => 1000,
+        createAdapter({ queryRows: providers })
+      ).listFederationTrustSourceEntities('tenant_a', 'trust-source-1', {
+        role,
+        state: 'explicit',
+      });
+      const lists = admin.queries
+        .find((item) => item.sql.includes('json_each'))
+        ?.params.filter((param) => typeof param === 'string' && param.startsWith('['));
+      return { id: page.items[0]?.explicitProviderId, lists };
+    };
+    const both = JSON.stringify([shared]);
+    // No filter: the IdP first. With a role filter: that role's connection, and only its ids.
+    expect(await read(undefined)).toEqual({ id: 'idp-1', lists: [both, both] });
+    expect(await read('saml_sp')).toEqual({ id: 'sp-1', lists: ['[]', both] });
+    expect(await read('saml_idp')).toEqual({ id: 'idp-1', lists: [both, '[]'] });
+    // An IdP-only tenant: asking for the SP side finds no explicit connection.
+    expect(await read('saml_sp', [connections[0]])).toEqual({ id: null, lists: ['[]', '[]'] });
+  });
+
+  it('keeps the last verification result across a 304 and reports it as unchanged', async () => {
+    // The status query picks the latest completed job that recorded a verification.
+    const adapter = createAdapter({
+      queryOneRows: [sourceRow],
+      queryRowSets: [[sourceRow], [], []],
+    });
+    await new IdentityMappingControlPlaneRepository(adapter, () => 1000).getFederationTrustSource(
+      'tenant_a',
+      'trust-source-1'
+    );
+    const lastJobQuery = adapter.queries.find((item) => item.sql.includes('$.verificationStatus'));
+    expect(lastJobQuery?.sql).toContain(
+      "json_extract(k.cursor_json, '$.verificationStatus') IS NOT NULL"
+    );
+
+    // A not-modified job shows as completed with changed=false.
+    const history = new IdentityMappingControlPlaneRepository(
+      createAdapter({
+        queryOneRows: [{ id: 'trust-source-1' }],
+        queryRows: [
+          {
+            id: 'job-2',
+            status: 'completed',
+            refresh_mode: 'automatic',
+            cursor_json: JSON.stringify({ notModified: true }),
+            created_at: 6000,
+            updated_at: 6001,
+          },
+        ],
+      }),
+      () => 1000
+    );
+    const [item] = await history.listFederationRefreshHistory('tenant_a', 'trust-source-1');
+    expect(item).toMatchObject({ status: 'completed', changed: false, entityCount: null });
+  });
+
+  it('lists refresh history newest first with the entity-count change per completed job', async () => {
+    const adapter = createAdapter({
+      queryOneRows: [{ id: 'trust-source-1' }],
+      queryRows: [
+        {
+          id: 'job-3',
+          status: 'failed',
+          refresh_mode: 'manual',
+          cursor_json: JSON.stringify({ errorCode: 'metadata_fetch_failed' }),
+          created_at: 7000,
+          updated_at: 7001,
+        },
+        {
+          id: 'job-2',
+          status: 'completed',
+          refresh_mode: 'automatic',
+          cursor_json: JSON.stringify({
+            documentId: 'doc-2',
+            changed: true,
+            entityCount: 45,
+            verificationStatus: 'verified',
+          }),
+          created_at: 6000,
+          updated_at: 6050,
+        },
+        {
+          id: 'job-1',
+          status: 'completed',
+          refresh_mode: 'automatic',
+          cursor_json: JSON.stringify({ documentId: 'doc-1', changed: true, entityCount: 42 }),
+          created_at: 5000,
+          updated_at: 5050,
+        },
+      ],
+    });
+    const repository = new IdentityMappingControlPlaneRepository(adapter, () => 1000);
+    await expect(
+      repository.listFederationRefreshHistory('tenant_a', 'trust-source-1', 10)
+    ).resolves.toEqual([
+      {
+        jobId: 'job-3',
+        trigger: 'manual',
+        status: 'failed',
+        startedAt: 7000,
+        finishedAt: 7001,
+        changed: null,
+        entityCount: null,
+        entityCountDelta: null,
+        verificationStatus: null,
+        errorCode: 'metadata_fetch_failed',
+        documentId: null,
+      },
+      {
+        jobId: 'job-2',
+        trigger: 'automatic',
+        status: 'completed',
+        startedAt: 6000,
+        finishedAt: 6050,
+        changed: true,
+        entityCount: 45,
+        entityCountDelta: 3,
+        verificationStatus: 'verified',
+        errorCode: null,
+        documentId: 'doc-2',
+      },
+      {
+        jobId: 'job-1',
+        trigger: 'automatic',
+        status: 'completed',
+        startedAt: 5000,
+        finishedAt: 5050,
+        changed: true,
+        entityCount: 42,
+        entityCountDelta: null,
+        verificationStatus: null,
+        errorCode: null,
+        documentId: 'doc-1',
+      },
+    ]);
+    expect(adapter.queries.at(-1)?.params).toEqual(['tenant_a', 'trust-source-1', 10]);
+  });
+
+  it('serves the reads through the Admin API and bumps the login cache and audits on update', async () => {
+    const adapter = createAdapter({
+      queryOneRows: [sourceRow, sourceRow, { total: 0 }, { id: 'trust-source-1' }],
+      queryRowSets: [[sourceRow], [], [], [], []],
+    });
+    const app = createIdentityMappingApiApp(adapter);
+    app.get(
+      '/api/admin/federation/trust-sources/:trustSourceId',
+      adminIdentityMappingFederationTrustSourceGetHandler
+    );
+    app.get(
+      '/api/admin/federation/trust-sources/:trustSourceId/entities',
+      adminIdentityMappingFederationTrustSourceEntitiesHandler
+    );
+    app.get(
+      '/api/admin/federation/trust-sources/:trustSourceId/refresh-history',
+      adminIdentityMappingFederationTrustSourceRefreshHistoryHandler
+    );
+    const env = { DB_ADMIN: adapter } as unknown as Env;
+    const headers = { 'X-Tenant-Id': 'tenant_a' };
+
+    const single = await app.request(
+      '/api/admin/federation/trust-sources/trust-source-1',
+      { headers },
+      env
+    );
+    expect(single.status).toBe(200);
+    await expect(single.json()).resolves.toMatchObject({
+      federationTrustSource: { id: 'trust-source-1' },
+      status: { excludedCount: 1 },
+    });
+
+    const entities = await app.request(
+      '/api/admin/federation/trust-sources/trust-source-1/entities?q=alpha&limit=5',
+      { headers },
+      env
+    );
+    expect(entities.status).toBe(200);
+    await expect(entities.json()).resolves.toEqual({
+      items: [],
+      nextCursor: null,
+      total: 0,
+      explicitLookupAvailable: true,
+    });
+
+    const history = await app.request(
+      '/api/admin/federation/trust-sources/trust-source-1/refresh-history?limit=3',
+      { headers },
+      env
+    );
+    expect(history.status).toBe(200);
+    await expect(history.json()).resolves.toEqual({ refreshHistory: [] });
+
+    // Update through the API: the cache bump and the exceptions audit entry follow the write.
+    const seed = new IdentityMappingControlPlaneRepository(createAdapter({}), () => 1000);
+    const created = await seed.createFederationTrustSource('tenant_a', {
+      ...baseInput,
+      protocolPayload: basePayload,
+    });
+    const writeAdapter = createAdapter({
+      // The idempotency lookup first (no earlier request), then the stored source.
+      queryOneRows: [
+        null,
+        {
+          updated_at: 999,
+          snapshot_hash: created.snapshotHash,
+          protocol_payload_json: JSON.stringify(basePayload),
+        },
+      ],
+    });
+    const writeApp = createIdentityMappingApiApp(writeAdapter);
+    writeApp.use('*', async (c, next) => {
+      c.set('adminAuth' as never, { userId: 'admin-1', permissions: ['admin:*'] } as never);
+      await next();
+    });
+    writeApp.put(
+      '/api/admin/federation/trust-sources/:trustSourceId',
+      adminIdentityMappingFederationTrustSourceUpdateHandler
+    );
+    const update = await writeApp.request(
+      '/api/admin/federation/trust-sources/trust-source-1',
+      {
+        method: 'PUT',
+        headers: {
+          ...headers,
+          'Content-Type': 'application/json',
+          'Idempotency-Key': 'federation-update-1',
+        },
+        body: JSON.stringify({
+          ...baseInput,
+          expectedUpdatedAt: 999,
+          protocolPayload: {
+            ...basePayload,
+            exceptions: { excludedEntityIds: ['https://new.example.test'] },
+            idpSelection: {
+              mode: 'external_ds',
+              discoveryServiceUrl: 'https://ds.example.test/WAYF',
+            },
+          },
+        }),
+      },
+      { DB_ADMIN: writeAdapter }
+    );
+    expect(update.status).toBe(200);
+    const updated = (await update.json()) as { result: Record<string, unknown> };
+    expect(Object.keys(updated.result).sort()).toEqual([
+      'id',
+      'lifecycleState',
+      'snapshotHash',
+      'sourceKey',
+      'sourceType',
+      'tenantId',
+      'updatedAt',
+    ]);
+    expect(federationSideEffects.bump).toHaveBeenCalledWith(expect.anything(), 'tenant_a');
+    expect(federationSideEffects.audit).toHaveBeenCalledWith(
+      expect.anything(),
+      'saml.federation.exceptions_updated',
+      'federation_trust_source',
+      'trust-source-1',
+      { added_entity_ids: ['https://new.example.test'], removed_entity_ids: [] },
+      'warning'
+    );
+    expect(federationSideEffects.audit).toHaveBeenCalledWith(
+      expect.anything(),
+      'saml.federation.idp_selection_updated',
+      'federation_trust_source',
+      'trust-source-1',
+      {}
+    );
   });
 });

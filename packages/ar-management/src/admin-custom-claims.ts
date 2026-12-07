@@ -23,7 +23,6 @@ import {
   AR_ERROR_CODES,
   generateId,
   getLogger,
-  createAuditLogFromContext,
   SchemaLoader,
   CustomClaimSchemaHistoryManager,
   listCustomClaimSchemas,
@@ -38,15 +37,23 @@ import {
   listNonPiiFieldUsage,
   countUsersWithNonPiiFieldData,
   countUsersWithPiiFieldData,
+  findHeldNonPiiValuesOutside,
+  normalizeEnumRules,
+  enumValuesOf,
   deleteStoredCustomClaimData,
   renameStoredCustomClaimData,
   resolveCustomClaimRuntimeSourcesFromEnv,
   resolveTenantAssignedDatabaseSourcesFromRegistry,
   CanonicalRuntimeUserStore,
   BUILTIN_PROFILE_CLAIM_KEYS,
+  chunkForBoundParameters,
+  sqlPlaceholders,
+  layerTenantSettingsDocument,
+  fieldDecidesPolicyRuleGroup,
 } from '@authrim/ar-lib-core';
 import { CUSTOM_CLAIM_PRESETS, type CustomClaimPresetField } from './custom-claim-presets';
 import { ASSURANCE_IMPORT_COLUMNS } from './admin-shared';
+import { recordAdminOperationAudit } from './admin-operation-audit';
 
 /**
  * Hono context type with admin auth variable
@@ -204,6 +211,9 @@ async function countPiiFieldAcrossStores(
 /** Reserved OIDC claim names that cannot be used as field_key */
 const RESERVED_CLAIM_NAMES = new Set([
   ...BUILTIN_PROFILE_CLAIM_KEYS,
+  // The account's ID, which the runtime supplies to the persistent_identifier step itself: a
+  // custom field of this name must never stand in for it.
+  'account_id',
   'sub',
   'iss',
   'aud',
@@ -341,12 +351,115 @@ function isSafeRegex(pattern: string): boolean {
 }
 
 /**
- * Validate validation_rules based on field_type
+ * Stored validation_rules: an object, or null when there are none or they cannot be read. D1
+ * keeps them as JSON text; PostgreSQL (jsonb) answers the object itself.
+ */
+function parseStoredRules(value: unknown): unknown {
+  if (value && typeof value === 'object' && !Array.isArray(value)) return value;
+  if (typeof value !== 'string' || !value.trim()) return null;
+  try {
+    return JSON.parse(value) as unknown;
+  } catch {
+    return null;
+  }
+}
+
+/** The bytes of the JSON as stored (UTF-8), which is what the size limit is about. */
+const jsonBytes = (json: string) => new TextEncoder().encode(json).length;
+
+/**
+ * The 409 refusing enum rules that leave out values users hold, or null when every held value is
+ * still allowed. A non-PII attribute is read by value; an encrypted (PII) one only as a whole, so
+ * any holder of it refuses narrower rules.
+ */
+async function enumValuesInUse(
+  c: AdminContext,
+  tenantId: string,
+  fieldKey: string,
+  allowed: string[],
+  cardinality: 'single' | 'multi',
+  isPii: boolean
+): Promise<Response | null> {
+  const sources = await resolveCustomClaimStorageSources(c, tenantId);
+  if (isPii) {
+    const holders = Number(await countPiiFieldAcrossStores(sources, tenantId, fieldKey)) || 0;
+    if (holders === 0) return null;
+    return c.json(
+      {
+        error: 'enum_value_in_use',
+        error_description:
+          'The attribute is encrypted, so its users cannot be counted by value; narrow its choices only while no user holds the attribute.',
+        reason: 'encrypted',
+        values: [],
+        holders,
+      },
+      409
+    );
+  }
+  // The values to report (some from each store), then how many hold each of them in every store:
+  // a store that listed other values first must still count these.
+  const found = await mapWithConcurrency(sources.nonPiiDbs, 4, (db) =>
+    findHeldNonPiiValuesOutside(db, tenantId, fieldKey, allowed, cardinality, { limit: 20 })
+  );
+  // A store too large to read in full cannot show that no held value is left out: refused.
+  const unverifiable = () =>
+    c.json(
+      {
+        error: 'enum_value_in_use',
+        error_description:
+          'The attribute has too many users to check its values; the choices were not narrowed.',
+        reason: 'unverifiable',
+        values: [],
+      },
+      409
+    );
+  if (found.some((result) => !result.complete)) return unverifiable();
+  const reported = [...new Set(found.flatMap((result) => [...result.counts.keys()]))].slice(0, 20);
+  if (reported.length === 0) return null;
+  const totals = new Map<string, number>(reported.map((value) => [value, 0]));
+  const counts =
+    sources.nonPiiDbs.length > 1
+      ? await mapWithConcurrency(sources.nonPiiDbs, 4, (db) =>
+          findHeldNonPiiValuesOutside(db, tenantId, fieldKey, allowed, cardinality, {
+            only: reported,
+          })
+        )
+      : found;
+  if (counts.some((result) => !result.complete)) return unverifiable();
+  for (const result of counts) {
+    for (const [value, count] of result.counts) {
+      if (totals.has(value)) totals.set(value, (totals.get(value) ?? 0) + count);
+    }
+  }
+  const held = [...totals].filter(([, users]) => users > 0);
+  if (held.length === 0) return null;
+  return c.json(
+    {
+      error: 'enum_value_in_use',
+      error_description: 'Users hold values that the new choices do not allow.',
+      reason: 'held',
+      values: held.map(([value, users]) => ({ value, users })),
+    },
+    409
+  );
+}
+
+/**
+ * The largest validation_rules JSON: enum rules carry each choice's labels in every Login UI
+ * language (100 choices), the others a few numbers or a pattern.
+ */
+function rulesSizeLimit(fieldType: string): number {
+  return fieldType === 'enum' ? 64 * 1024 : 4096;
+}
+
+/**
+ * Validate validation_rules based on field_type. `rules` is what is stored when valid: the input,
+ * or for an enum its normalized form (enum_values derived from enum_options, labels trimmed).
  */
 function validateValidationRules(
   fieldType: FieldType,
   rules: unknown
-): { valid: boolean; error?: string } {
+): { valid: boolean; error?: string; rules?: unknown } {
   if (rules === null || rules === undefined) return { valid: true };
   if (typeof rules !== 'object' || Array.isArray(rules)) {
     return { valid: false, error: 'validation_rules must be an object' };
@@ -364,11 +477,7 @@ function validateValidationRules(
         return { valid: false, error: 'min_length must be a non-negative number' };
       if (r.max_length !== undefined && (typeof r.max_length !== 'number' || r.max_length < 1))
         return { valid: false, error: 'max_length must be a positive number' };
-      if (
-        r.min_length !== undefined &&
-        r.max_length !== undefined &&
-        (r.min_length as number) > (r.max_length as number)
-      )
+      if (r.min_length !== undefined && r.max_length !== undefined && r.min_length > r.max_length)
         return { valid: false, error: 'min_length cannot exceed max_length' };
       if (r.pattern !== undefined) {
         if (typeof r.pattern !== 'string')
@@ -392,23 +501,15 @@ function validateValidationRules(
         return { valid: false, error: 'min must be a number' };
       if (r.max !== undefined && typeof r.max !== 'number')
         return { valid: false, error: 'max must be a number' };
-      if (r.min !== undefined && r.max !== undefined && (r.min as number) > (r.max as number))
+      if (r.min !== undefined && r.max !== undefined && r.min > r.max)
         return { valid: false, error: 'min cannot exceed max' };
       return { valid: true };
     }
     case 'enum': {
-      const allowed = new Set(['enum_values']);
-      for (const key of Object.keys(r)) {
-        if (!allowed.has(key))
-          return { valid: false, error: `Unknown enum validation key: ${key}` };
-      }
-      if (!Array.isArray(r.enum_values) || r.enum_values.length === 0)
-        return { valid: false, error: 'enum_values must be a non-empty array' };
-      if (r.enum_values.length > 100)
-        return { valid: false, error: 'enum_values must have at most 100 items' };
-      if (!r.enum_values.every((v: unknown) => typeof v === 'string'))
-        return { valid: false, error: 'enum_values must contain only strings' };
-      return { valid: true };
+      const normalized = normalizeEnumRules(r);
+      return normalized.ok
+        ? { valid: true, rules: normalized.rules }
+        : { valid: false, error: normalized.error };
     }
     case 'date': {
       const allowed = new Set(['min_date', 'max_date']);
@@ -454,8 +555,14 @@ async function resolveAuthenticationMethodsSettings(
 
   try {
     const raw = await env.SETTINGS?.get(`settings:tenant:${tenantId}:authentication-methods`);
-    if (!raw) return defaults;
-    const settings = JSON.parse(raw) as Record<string, unknown>;
+    const stored: unknown = raw ? JSON.parse(raw) : {};
+    if (!stored || typeof stored !== 'object' || Array.isArray(stored)) return defaults;
+    // The platform's Default methods under the tenant's (default-profile-layer.ts).
+    const settings = await layerTenantSettingsDocument(
+      env,
+      'authentication-methods',
+      stored as Record<string, unknown>
+    );
     const legacyPasskeyEnabled = settings['authentication-methods.passkey.enabled'];
     const legacyEmailOtpEnabled = settings['authentication-methods.email_otp.enabled'];
     return {
@@ -582,19 +689,18 @@ function parseUsageMetadata(value: string | null | undefined): Record<string, un
   return null;
 }
 
+/** SQLite's default (BINARY) text order. */
+function compareSqlText(left: string, right: string): number {
+  return left < right ? -1 : left > right ? 1 : 0;
+}
+
 async function listStoredFieldUsageBindings(
   adapter: DatabaseAdapter,
   tenantId: string,
   fieldKeys?: string[]
 ): Promise<FieldUsageBindingView[]> {
   try {
-    const params: unknown[] = [tenantId];
-    let fieldFilter = '';
-    if (fieldKeys && fieldKeys.length > 0) {
-      fieldFilter = ` AND field_key IN (${fieldKeys.map(() => '?').join(', ')})`;
-      params.push(...fieldKeys);
-    }
-    const rows = await adapter.query<{
+    type UsageRow = {
       id: string;
       field_key: string;
       binding_type: string;
@@ -606,14 +712,31 @@ async function listStoredFieldUsageBindings(
       is_active: number;
       created_at: number;
       updated_at: number;
-    }>(
-      `SELECT id, field_key, binding_type, binding_id, protection, reason, source,
-              metadata_json, is_active, created_at, updated_at
-         FROM field_usage_bindings
-        WHERE tenant_id = ? AND is_active = TRUE${fieldFilter}
-        ORDER BY binding_type ASC, binding_id ASC`,
-      params
-    );
+    };
+    // The keys go in chunks (D1 binds at most 100 parameters), merged in one order.
+    const keyChunks: (string[] | null)[] =
+      fieldKeys && fieldKeys.length > 0 ? chunkForBoundParameters(fieldKeys, 1) : [null];
+    const rows: UsageRow[] = [];
+    for (const keys of keyChunks) {
+      const fieldFilter = keys ? ` AND field_key IN (${sqlPlaceholders(keys.length)})` : '';
+      rows.push(
+        ...(await adapter.query<UsageRow>(
+          `SELECT id, field_key, binding_type, binding_id, protection, reason, source,
+                  metadata_json, is_active, created_at, updated_at
+             FROM field_usage_bindings
+            WHERE tenant_id = ? AND is_active = TRUE${fieldFilter}
+            ORDER BY binding_type ASC, binding_id ASC`,
+          [tenantId, ...(keys ?? [])]
+        ))
+      );
+    }
+    if (keyChunks.length > 1) {
+      rows.sort(
+        (left, right) =>
+          compareSqlText(left.binding_type, right.binding_type) ||
+          compareSqlText(left.binding_id, right.binding_id)
+      );
+    }
     return rows.map((row) => ({
       id: row.id,
       field_key: row.field_key,
@@ -1083,18 +1206,17 @@ export async function adminCustomClaimPresetApplyHandler(c: AdminContext) {
     await invalidateStatsCache(c, tenantId);
     await invalidateSchemaCache(c, tenantId);
 
-    await createAuditLogFromContext(
-      asBaseContext(c),
-      'custom_claim.preset_applied',
-      'custom_claim_schema',
-      preset.id,
-      {
+    await recordAdminOperationAudit(asBaseContext(c), {
+      action: 'custom_claim.preset_applied',
+      resourceType: 'custom_claim_schema',
+      resourceId: preset.id,
+      metadata: {
         preset_id: preset.id,
         requested_field_keys: selectedFields.map((field) => field.field_key),
         created_field_keys: createFields.map((field) => field.field_key),
         skipped_field_keys: skippedFieldKeys,
-      }
-    );
+      },
+    });
 
     return c.json({
       preset_id: preset.id,
@@ -1207,19 +1329,21 @@ export async function adminCustomClaimCreateHandler(c: AdminContext) {
     // Validate validation_rules (pre-serialize for size check + reuse)
     let validationRulesJson: string | null = null;
     if (body.validation_rules !== undefined && body.validation_rules !== null) {
-      validationRulesJson = JSON.stringify(body.validation_rules);
-      if (validationRulesJson.length > 4096) {
-        return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_INVALID_FORMAT, {
-          variables: {
-            field: 'validation_rules',
-            reason: 'validation_rules JSON must be at most 4KB',
-          },
-        });
-      }
       const rulesCheck = validateValidationRules(field_type, body.validation_rules);
       if (!rulesCheck.valid) {
         return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_INVALID_FORMAT, {
           variables: { field: 'validation_rules', reason: rulesCheck.error! },
+        });
+      }
+      // Measured as stored: normalized, in UTF-8 bytes.
+      validationRulesJson = JSON.stringify(rulesCheck.rules ?? body.validation_rules);
+      const limit = rulesSizeLimit(String(field_type));
+      if (jsonBytes(validationRulesJson) > limit) {
+        return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_INVALID_FORMAT, {
+          variables: {
+            field: 'validation_rules',
+            reason: `validation_rules JSON must be at most ${limit / 1024}KB`,
+          },
         });
       }
     }
@@ -1333,10 +1457,15 @@ export async function adminCustomClaimCreateHandler(c: AdminContext) {
     // Fetch created schema
     const created = await getCustomClaimSchemaById(adapter, tenantId, id);
 
-    await createAuditLogFromContext(asBaseContext(c), 'create', 'custom_claim_schema', id, {
-      field_key,
-      field_type,
-      is_pii: body.is_pii ? 1 : 0,
+    await recordAdminOperationAudit(asBaseContext(c), {
+      action: 'create',
+      resourceType: 'custom_claim_schema',
+      resourceId: id,
+      metadata: {
+        field_key,
+        field_type,
+        is_pii: body.is_pii ? 1 : 0,
+      },
     });
 
     // Record history
@@ -1720,6 +1849,30 @@ export async function adminCustomClaimUpdateHandler(c: AdminContext) {
       }
     }
 
+    // Making the attribute one users write themselves (on the registration screen) is refused
+    // while it decides, through a service group, a group an enabled policy rule names: users
+    // would then decide what the rule grants or denies them (as a rule naming such a group is
+    // refused on save).
+    const isSet = (value: unknown) => value === 1 || value === true || value === '1';
+    const requested = body as { show_on_registration?: unknown; registration_required?: unknown };
+    const becomesSelfWritable =
+      !isSet(schema.show_on_registration) &&
+      !isSet(schema.registration_required) &&
+      (!!requested.show_on_registration || !!requested.registration_required);
+    if (
+      becomesSelfWritable &&
+      (await fieldDecidesPolicyRuleGroup(adapter, tenantId, `custom.${String(schema.field_key)}`))
+    ) {
+      return c.json(
+        {
+          error: 'attribute_decides_policy_rule_group',
+          error_description:
+            'The attribute decides a service group that carries authorization (a role, a resource permission or a policy rule): it cannot be shown on the registration screen',
+        },
+        409
+      );
+    }
+
     // Block changing is_system via admin API
     if (body.is_system !== undefined) {
       return c.json(
@@ -1808,24 +1961,65 @@ export async function adminCustomClaimUpdateHandler(c: AdminContext) {
     // Validate validation_rules (pre-serialize for size check + reuse)
     const validationRules = body.validation_rules !== undefined ? body.validation_rules : undefined;
     let validationRulesJson: string | null | undefined;
+    // The rules as they will be stored (normalized), when this update sets them.
+    let nextRules: unknown;
     if (validationRules !== undefined && validationRules !== null) {
-      validationRulesJson = JSON.stringify(validationRules);
-      if (validationRulesJson.length > 4096) {
-        return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_INVALID_FORMAT, {
-          variables: {
-            field: 'validation_rules',
-            reason: 'validation_rules JSON must be at most 4KB',
-          },
-        });
-      }
       const rulesCheck = validateValidationRules(fieldType as FieldType, validationRules);
       if (!rulesCheck.valid) {
         return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_INVALID_FORMAT, {
           variables: { field: 'validation_rules', reason: rulesCheck.error! },
         });
       }
+      nextRules = rulesCheck.rules ?? validationRules;
+      // Measured as stored: normalized, in UTF-8 bytes.
+      validationRulesJson = JSON.stringify(nextRules);
+      const limit = rulesSizeLimit(String(fieldType));
+      if (jsonBytes(validationRulesJson) > limit) {
+        return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_INVALID_FORMAT, {
+          variables: {
+            field: 'validation_rules',
+            reason: `validation_rules JSON must be at most ${limit / 1024}KB`,
+          },
+        });
+      }
     } else if (validationRules === null) {
       validationRulesJson = null;
+      nextRules = null;
+    } else if (fieldType !== schema.field_type) {
+      // A new type with the stored rules: they must suit it, as rules given with it would.
+      const stored = parseStoredRules(schema.validation_rules);
+      const rulesCheck = validateValidationRules(fieldType as FieldType, stored);
+      if (!rulesCheck.valid) {
+        return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_INVALID_FORMAT, {
+          variables: { field: 'validation_rules', reason: rulesCheck.error! },
+        });
+      }
+    }
+
+    // An enum's choices cannot leave out values users hold: those values would no longer be
+    // allowed. This covers removing a choice, constraining an enum that allowed any value, and
+    // making an attribute an enum. Encrypted values cannot be read by value, so any holder of the
+    // attribute refuses narrower choices.
+    const typeChanging = fieldType !== schema.field_type;
+    if (fieldType === 'enum' && (validationRules !== undefined || typeChanging)) {
+      const storedRules = parseStoredRules(schema.validation_rules);
+      const allowed = enumValuesOf(validationRules !== undefined ? nextRules : storedRules);
+      const before = schema.field_type === 'enum' ? enumValuesOf(storedRules) : [];
+      const kept = new Set(allowed);
+      // No values means any value; narrower is "some value allowed before is not now".
+      const narrower =
+        allowed.length > 0 && (before.length === 0 || before.some((value) => !kept.has(value)));
+      if (narrower) {
+        const refusal = await enumValuesInUse(
+          c,
+          tenantId,
+          String(schema.field_key),
+          allowed,
+          existingCardinality,
+          schema.is_pii === 1 || schema.is_pii === true
+        );
+        if (refusal) return refusal;
+      }
     }
 
     // Validate required_scopes (pre-serialize for reuse)
@@ -2037,8 +2231,13 @@ export async function adminCustomClaimUpdateHandler(c: AdminContext) {
     // Fetch updated schema
     const updated = await getCustomClaimSchemaById(adapter, tenantId, id);
 
-    await createAuditLogFromContext(asBaseContext(c), 'update', 'custom_claim_schema', id, {
-      changes: Object.keys(body).filter((k) => k !== 'is_pii' && k !== 'field_key'),
+    await recordAdminOperationAudit(asBaseContext(c), {
+      action: 'update',
+      resourceType: 'custom_claim_schema',
+      resourceId: id,
+      metadata: {
+        changes: Object.keys(body).filter((k) => k !== 'is_pii' && k !== 'field_key'),
+      },
     });
 
     // Record history
@@ -2215,9 +2414,14 @@ export async function adminCustomClaimDeleteHandler(c: AdminContext) {
       // Phase 3: Delete schema record (only reached on full success)
       await deleteCustomClaimSchemaById(adapter, tenantId, id);
 
-      await createAuditLogFromContext(asBaseContext(c), 'delete', 'custom_claim_schema', id, {
-        field_key: fieldKey,
-        is_pii: isPii,
+      await recordAdminOperationAudit(asBaseContext(c), {
+        action: 'delete',
+        resourceType: 'custom_claim_schema',
+        resourceId: id,
+        metadata: {
+          field_key: fieldKey,
+          is_pii: isPii,
+        },
       });
 
       // Record history
@@ -2228,7 +2432,7 @@ export async function adminCustomClaimDeleteHandler(c: AdminContext) {
           schemaId: id,
           tenantId,
           operation: 'delete',
-          previousSnapshot: schema as Record<string, unknown>,
+          previousSnapshot: schema,
           newSnapshot: { deleted: true, field_key: fieldKey },
           actorId: adminAuth?.userId,
           actorType: 'admin',
@@ -2450,11 +2654,16 @@ export async function adminCustomClaimRenameHandler(c: AdminContext) {
         incrementSchemaVersion: true,
       });
 
-      await createAuditLogFromContext(asBaseContext(c), 'update', 'custom_claim_schema', id, {
-        action: 'rename',
-        old_key: oldKey,
-        new_key: newKey,
-        affected_users: affectedUsers,
+      await recordAdminOperationAudit(asBaseContext(c), {
+        action: 'update',
+        resourceType: 'custom_claim_schema',
+        resourceId: id,
+        metadata: {
+          action: 'rename',
+          old_key: oldKey,
+          new_key: newKey,
+          affected_users: affectedUsers,
+        },
       });
 
       await invalidateStatsCache(c, tenantId);
@@ -2471,7 +2680,7 @@ export async function adminCustomClaimRenameHandler(c: AdminContext) {
           schemaId: id,
           tenantId,
           operation: 'rename',
-          previousSnapshot: schema as Record<string, unknown>,
+          previousSnapshot: schema,
           newSnapshot: updated as Record<string, unknown>,
           actorId: adminAuth?.userId,
           actorType: 'admin',
@@ -2580,9 +2789,14 @@ export async function adminCustomClaimRetryHandler(c: AdminContext) {
         },
       });
 
-      await createAuditLogFromContext(asBaseContext(c), 'update', 'custom_claim_schema', id, {
-        action: 'retry_reset',
-        original_operation: 'delete',
+      await recordAdminOperationAudit(asBaseContext(c), {
+        action: 'update',
+        resourceType: 'custom_claim_schema',
+        resourceId: id,
+        metadata: {
+          action: 'retry_reset',
+          original_operation: 'delete',
+        },
       });
       await invalidateStatsCache(c, tenantId);
       await invalidateSchemaCache(c, tenantId);
@@ -2717,11 +2931,16 @@ export async function adminCustomClaimRetryHandler(c: AdminContext) {
           incrementSchemaVersion: true,
         });
 
-        await createAuditLogFromContext(asBaseContext(c), 'update', 'custom_claim_schema', id, {
-          action: 'retry_rename_success',
-          old_key: oldKey,
-          new_key: newKey,
-          affected_users: affectedUsers,
+        await recordAdminOperationAudit(asBaseContext(c), {
+          action: 'update',
+          resourceType: 'custom_claim_schema',
+          resourceId: id,
+          metadata: {
+            action: 'retry_rename_success',
+            old_key: oldKey,
+            new_key: newKey,
+            affected_users: affectedUsers,
+          },
         });
 
         await invalidateStatsCache(c, tenantId);
@@ -2736,7 +2955,7 @@ export async function adminCustomClaimRetryHandler(c: AdminContext) {
             schemaId: id,
             tenantId,
             operation: 'rename',
-            previousSnapshot: schema as Record<string, unknown>,
+            previousSnapshot: schema,
             newSnapshot: updated as Record<string, unknown>,
             actorId: adminAuth?.userId,
             actorType: 'admin',

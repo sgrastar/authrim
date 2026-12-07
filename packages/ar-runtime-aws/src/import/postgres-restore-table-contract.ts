@@ -85,6 +85,7 @@ export const POSTGRES_RESTORE_TABLE_CONTRACTS: readonly PostgresRestoreTableCont
       'userinfo_signed_response_alg',
       'post_logout_redirect_uris',
       'allowed_redirect_origins',
+      'webauthn_related_origins',
       'backchannel_logout_uri',
       'backchannel_logout_session_required',
       'frontchannel_logout_uri',
@@ -114,7 +115,8 @@ export const POSTGRES_RESTORE_TABLE_CONTRACTS: readonly PostgresRestoreTableCont
       'device_secret_introspection_enabled',
       'device_secret_introspection_trust_groups',
       'identity_mapping',
-      'attribute_release_consent',
+      'information_release_consent',
+      'enabled',
       'authorization_signed_response_alg',
       'authorization_encrypted_response_alg',
       'authorization_encrypted_response_enc',
@@ -130,6 +132,7 @@ export const POSTGRES_RESTORE_TABLE_CONTRACTS: readonly PostgresRestoreTableCont
       'minimum_ial',
     ],
     sqliteIntegerColumns: [
+      'enabled',
       'token_exchange_allowed',
       'client_credentials_allowed',
       'created_at',
@@ -349,6 +352,7 @@ export const POSTGRES_RESTORE_TABLE_CONTRACTS: readonly PostgresRestoreTableCont
       'definition_generation',
       'closed_generation',
       'retired_at',
+      'required_consent_version',
     ],
     sqliteIntegerColumns: [
       'display_order',

@@ -1,3 +1,28 @@
+import { canManageGroupMembership, type MembershipChange } from './group-role-management';
+import { SCIM_SOURCE_REF } from './scim-groups';
+import { accountStoreHolding } from './rbac-account-stores';
+import { isInactiveAccountRouteError } from './account-route-errors';
+import {
+  bumpTenantRBACCacheVersion,
+  invalidateSubjectRBACCache,
+} from '@authrim/ar-lib-core/utils/rbac-cache';
+import { getAdminAuth } from './admin-tenant-access';
+import {
+  groupParentCondition,
+  lockGroupCatalog,
+} from '@authrim/ar-lib-core/services/group-catalog';
+import { provisionMappingHashKey } from '@authrim/ar-lib-core/services/mapping-hash';
+import { mappingGraphMaterialSql } from '@authrim/ar-lib-core/services/mapping-graph-snapshot';
+import { readMappingReference } from '@authrim/ar-lib-field-mapping/authoring';
+import {
+  canonicalMappingRule,
+  ruleOutput,
+  ruleTarget,
+  transformInputs,
+  assertMappingGraphContract,
+  MappingGraphContractError,
+} from './identity-mapping-graph-contract';
+import type { MappingValueReference } from '@authrim/ar-lib-field-mapping/contract';
 import {
   emitLogIcebergRow,
   prepareLogIcebergRowWrite,
@@ -10,13 +35,21 @@ import {
   type CoreLogPublicationSource,
 } from '@authrim/ar-lib-core/services/log-iceberg-core-publication';
 import type { Context } from 'hono';
+import { requireAdminStepUp } from './admin-step-up-gate';
+import { capabilityRefusal } from './capability-authorization';
 import type {
   Env,
+  AdminAuthContext,
+  TransactionContext,
   DatabaseAdapter,
+  InternalNotificationEventCategory,
+  InternalNotificationEventSeverity,
   PlatformStoredMapping,
   PreparedStatement,
 } from '@authrim/ar-lib-core';
 import {
+  carriesMetadataUrl,
+  raiseInternalEventConsoleNotice,
   ensureDatabaseAdapter,
   getTenantMetadataContextFromHono,
   findConflictingSourceIds,
@@ -24,6 +57,7 @@ import {
   findPlatformMappingVersionViolation,
   getTenantIdFromContext,
   isOutputGraphTarget,
+  loadRuntimeMappingGraph,
   mappingReferencePath,
   mappingReferenceProfileId,
   normalizePlatformActivationScope,
@@ -35,10 +69,35 @@ import {
   requireDedicatedAdminDatabaseAdapter,
   resolveSourceClassification,
   sensitiveClassificationRank,
+  sliceOutputGraph,
   toMappingSourceReference,
   validateExternalUrl,
   ADMIN_ROLES,
+  bumpAuthenticationMethodsCacheRevision,
+  getLogger,
+  createLogger,
+  resolveAccountDataContext,
+  writeGroupMembership,
+  RoleTierBelowWildcardError,
+  ROLE_TIER_BELOW_WILDCARD,
+  SAML_FEDERATION_MAX_ENTITY_ID_LENGTH,
+  SAML_FEDERATION_MAX_EXCLUDED_ENTITY_IDS,
+  type MembershipSource,
 } from '@authrim/ar-lib-core';
+import type {
+  SAMLFederationIdPSelection,
+  SAMLMetadataSourceState,
+  SAMLMetadataVerificationStatus,
+} from '@authrim/ar-lib-core';
+import {
+  evaluateFederationRuntimePolicy,
+  parseFederationExceptions,
+  parseFederationSpRelease,
+  SAML_FEDERATION_MAX_SP_REQUIRED_ATTRIBUTES,
+  SAML_FEDERATION_MAX_SP_REQUIRED_ATTRIBUTE_LENGTH,
+  parseFederationIdPSelection,
+  parseFederationRuntimeResolutionPolicy,
+} from '@authrim/ar-lib-core/utils/saml-federation-policy';
 import {
   isProtectedIdentityMappingDestinationClaim,
   OIDC_PROTOCOL_ENVELOPE_CLAIMS,
@@ -57,16 +116,18 @@ import {
   evaluateProvisioningAssignmentRule,
 } from './identity-provisioning-assignment';
 import {
+  TRANSFORM_LIMITS,
+  TRANSFORM_OPERATION_SCHEMAS,
   parseCsvSourceProfile,
+  persistentIdentifierSettingsProblem,
   validateCatalogBundle,
+  validateTransformStep,
 } from '@authrim/ar-lib-field-mapping/authoring';
 import type { CsvSourceProfileParserOptions } from '@authrim/ar-lib-field-mapping/authoring';
 import type { FieldCatalogEntry } from '@authrim/ar-lib-field-mapping/contract';
 import {
   checkDestinationProfileUnreferenced,
-  checkMappingSetUnreferenced,
-  checkMappingVersionDeactivation,
-  checkMappingVersionSwap,
+  checkSourceProfileUnreferenced,
   type MappingSetConflict,
 } from './identity-mapping-set-reference-guard';
 
@@ -76,6 +137,7 @@ import {
   LifecycleSignalInputError,
   type AccountSuspensionSignalService,
 } from './identity-mapping-lifecycle-signal';
+import { recordAdminOperationAudit } from './admin-operation-audit';
 
 export type AdminContext = Context<{ Bindings: Env }>;
 
@@ -103,22 +165,9 @@ const POLICY_SYMBOL_MAX_CHARS = 128;
 const POLICY_SYMBOL_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.:\-]{0,127}$/;
 const SAML_METADATA_POLLING_MIN_INTERVAL_SECONDS = 15 * 60;
 const SAML_METADATA_POLLING_MAX_INTERVAL_SECONDS = 7 * 24 * 60 * 60;
-const SUPPORTED_POLICY_TRANSFORM_OPERATIONS = new Set([
-  'copy',
-  'concat',
-  'fallback',
-  'normalize',
-  'case',
-  'trim',
-  'affix_text',
-  'oidc_pairwise_sub',
-  'saml_edu_person_targeted_id',
-  'text_to_boolean',
-  'json_build',
-  'json_extract_text',
-  'json_extract_boolean',
-  'json_extract_integer',
-]);
+const SUPPORTED_POLICY_TRANSFORM_OPERATIONS = new Set<string>(
+  TRANSFORM_OPERATION_SCHEMAS.map((schema) => schema.operation)
+);
 const DEFAULT_CANONICAL_CATALOG_ID = 'system_default_canonical_catalog';
 const DEFAULT_CANONICAL_CATALOG_KEY = 'authrim.default_canonical';
 const DEFAULT_CANONICAL_CATALOG_DISPLAY_NAME = 'Authrim Default Canonical Catalog';
@@ -369,17 +418,6 @@ const SCHEMA_READINESS_INVENTORY: SchemaReadinessInventoryDefinition[] = [
     gate: 'legal basis gate service + tests; live protocol challenge UI later',
   },
   {
-    id: 'UIM-SCH-088',
-    objectName: 'attribute_release_consents',
-    area: 'Destination-specific released attribute set consent',
-    introducedPr: 'schema baseline PR',
-    expectedConnectionPr: 'PR9 consent / review',
-    runtimePath: 'SAML / federation release consent',
-    status: 'repo_connected',
-    gate: 'repository + release challenge tests; user-facing challenge UI later',
-    schemaObject: 'attribute_release_consents',
-  },
-  {
     id: 'UIM-SCH-089',
     objectName: 'source_profiles',
     area: 'Source and destination profile registration',
@@ -478,6 +516,7 @@ interface FieldMappingVersionRow {
   version_label: string;
   lifecycle_state: LifecycleState;
   field_mapping_hash: string;
+  restore_id: string | null;
   compatibility_range: string | null;
   author_id: string | null;
   published_at: number | null;
@@ -502,6 +541,9 @@ interface FieldMappingRuleSummaryRow {
   scope_json: string | null;
   condition_json: string | null;
   metadata_json: string | null;
+  output_edge_id: string | null;
+  output_step_id: string | null;
+  rule_target_ref_json: string | null;
   edge_id: string | null;
   source_ref_json: string | null;
   target_ref_json: string | null;
@@ -513,10 +555,10 @@ interface FieldMappingTransformSummaryRow {
   field_mapping_version_id: string;
   rule_id: string;
   transform_id: string;
-  edge_id: string | null;
   step_order: number;
   operation: string;
   parameters_json: string | null;
+  target_ref_json: string | null;
 }
 
 interface FieldMappingValidationSummaryRow {
@@ -552,6 +594,7 @@ interface FieldMappingConflictSummaryRow {
 }
 
 interface SensitiveReleaseMappingEdgeRow {
+  id: string;
   source_ref_json: string;
   target_ref_json: string;
 }
@@ -935,6 +978,8 @@ interface CreateAttributeFieldRequest {
 }
 
 export interface FieldMappingVersionRuleInput {
+  targetRef?: Record<string, unknown>;
+  output?: MappingValueReference;
   ruleKey: string;
   ruleKind: string;
   action: string;
@@ -948,7 +993,12 @@ export interface FieldMappingVersionRuleInput {
     edgeKind?: string;
   }>;
   transforms?: Array<{
-    edgeIndex?: number;
+    inputs?: MappingValueReference[];
+    /**
+     * Where a step that takes no input edge (the persistent_identifier step) writes its value;
+     * every other step writes where its edge does.
+     */
+    targetRef?: Record<string, unknown>;
     operation: string;
     parameters?: Record<string, unknown>;
   }>;
@@ -1136,9 +1186,61 @@ interface CreateGroupMembershipRequest {
   accountId?: string;
   membershipType?: string;
   assignmentSource?: string;
+  sourceRef?: string;
   ownershipPolicy?: 'source_owned' | 'manual' | 'protected';
   revokePolicy?: 'auto' | 'review' | 'keep';
   protectedUntil?: number | null;
+}
+
+/** The canonical subject an account or subject id names, and the database its memberships are in. */
+export interface MembershipAccount {
+  /** The canonical subject (the account's legacy user id). */
+  subjectId: string;
+  /** The canonical account id (`identity_accounts.id`). */
+  accountId: string;
+  /** The subject's account database (group_memberships rows are there). */
+  account: DatabaseAdapter;
+}
+
+/**
+ * Finds the subject's account database. `inactive`: also an account its route refuses
+ * (suspended, locked), for taking a membership away. Null when the tenant has no such account.
+ */
+export type MembershipAccountResolver = (
+  tenantId: string,
+  id: { subjectId?: string | null; accountId?: string | null },
+  options: { inactive: boolean }
+) => Promise<MembershipAccount | null>;
+
+/** The membership a lifecycle signal revokes, on its subject's account database. */
+interface LifecycleMembershipTarget extends MembershipAccount {
+  membershipId: string;
+  membership: { group_id: string };
+  /** The row's updated_at when the decision was made: only that row state is revoked. */
+  observedUpdatedAt: number;
+}
+
+/** What revoking a decided membership found on the subject's account database. */
+type DecidedRevocation = 'revoked' | 'already_revoked' | 'membership_changed';
+
+/** Whether a guarded core batch committed; `unknown` when its publication could not be read. */
+type CoreCommitState = 'committed' | 'not_committed' | 'unknown';
+
+const MEMBERSHIP_SOURCES: readonly string[] = ['manual', 'scim', 'rule', 'dynamic', 'invitation'];
+function isMembershipSource(value: string): value is MembershipSource {
+  return MEMBERSHIP_SOURCES.includes(value);
+}
+
+/** A membership row written on the subject's account database. */
+interface WrittenMembership extends MembershipAccount {
+  id: string;
+  groupId: string;
+  source: MembershipSource;
+  sourceRef: string;
+  /** The row's updated_at after this write: compensation revokes the row only in that state. */
+  stamp: number;
+  /** Whether this request made the row or made it active again (from the write itself). */
+  changed: boolean;
 }
 
 interface GrantEntitlementRequest {
@@ -1447,7 +1549,7 @@ interface SqlExecutor {
   execute(sql: string, params?: unknown[]): Promise<unknown>;
 }
 
-interface SqlQueryExecutor extends SqlExecutor {
+interface SqlQueryExecutor extends SqlExecutor, Pick<TransactionContext, 'query'> {
   queryOne<T>(sql: string, params?: unknown[]): Promise<T | null>;
 }
 
@@ -1546,6 +1648,188 @@ function validateSAMLFederationProtocolPayload(payload: Record<string, unknown>)
     metadataUrl,
     exactPatternUrls
   );
+  validateSAMLFederationExceptionsPayload(payload.exceptions);
+  validateSAMLFederationSpReleasePayload(payload.spRelease);
+  validateSAMLFederationIdPSelectionPayload(payload.idpSelection);
+}
+
+/**
+ * `protocolPayload.exceptions`: the entityIDs this source never resolves. A sibling of
+ * `runtimeResolution` on purpose: the runtime policy is hashed into the trust context, and a
+ * changed hash drops the verified runtime directory until the next refresh. Editing an exception
+ * must take effect at once without that.
+ */
+function validateSAMLFederationExceptionsPayload(input: unknown): void {
+  if (input === undefined) return;
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    throw badRequest('protocolPayload.exceptions must be an object');
+  }
+  const value = input as Record<string, unknown>;
+  const ids = value.excludedEntityIds;
+  if (!Array.isArray(ids)) {
+    throw badRequest('protocolPayload.exceptions.excludedEntityIds must be an array');
+  }
+  if (ids.length > SAML_FEDERATION_MAX_EXCLUDED_ENTITY_IDS) {
+    throw badRequest(
+      `protocolPayload.exceptions.excludedEntityIds holds more than ${SAML_FEDERATION_MAX_EXCLUDED_ENTITY_IDS} entries`
+    );
+  }
+  const seen = new Set<string>();
+  for (const item of ids) {
+    if (typeof item !== 'string') {
+      throw badRequest('protocolPayload.exceptions.excludedEntityIds must contain strings');
+    }
+    const entityId = item.trim();
+    if (!entityId || entityId.length > SAML_FEDERATION_MAX_ENTITY_ID_LENGTH) {
+      throw badRequest('protocolPayload.exceptions.excludedEntityIds contains an invalid entityID');
+    }
+    if (seen.has(entityId)) {
+      throw badRequest('protocolPayload.exceptions.excludedEntityIds must be unique');
+    }
+    seen.add(entityId);
+  }
+}
+
+/**
+ * `protocolPayload.spRelease`: attributes required of every SP this source resolves (SP side).
+ * A sibling of `runtimeResolution` like `exceptions`, so editing it never changes the trust-context
+ * hash (see buildSAMLFederationTrustContext, which leaves it out).
+ */
+function validateSAMLFederationSpReleasePayload(input: unknown): void {
+  if (input === undefined) return;
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    throw badRequest('protocolPayload.spRelease must be an object');
+  }
+  const names = (input as Record<string, unknown>).requiredAttributes;
+  if (!Array.isArray(names)) {
+    throw badRequest('protocolPayload.spRelease.requiredAttributes must be an array');
+  }
+  if (names.length > SAML_FEDERATION_MAX_SP_REQUIRED_ATTRIBUTES) {
+    throw badRequest(
+      `protocolPayload.spRelease.requiredAttributes holds more than ${SAML_FEDERATION_MAX_SP_REQUIRED_ATTRIBUTES} entries`
+    );
+  }
+  const seen = new Set<string>();
+  for (const item of names) {
+    if (typeof item !== 'string') {
+      throw badRequest('protocolPayload.spRelease.requiredAttributes must contain strings');
+    }
+    const name = item.trim();
+    if (!name || name.length > SAML_FEDERATION_MAX_SP_REQUIRED_ATTRIBUTE_LENGTH) {
+      throw badRequest('protocolPayload.spRelease.requiredAttributes contains an invalid name');
+    }
+    if (seen.has(name)) {
+      throw badRequest('protocolPayload.spRelease.requiredAttributes must be unique');
+    }
+    seen.add(name);
+  }
+}
+
+/** `protocolPayload.idpSelection`: how a user picks one of this source's IdPs (SP side). */
+function validateSAMLFederationIdPSelectionPayload(input: unknown): void {
+  if (input === undefined) return;
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    throw badRequest('protocolPayload.idpSelection must be an object');
+  }
+  const value = input as Record<string, unknown>;
+  if (value.mode !== 'authrim_search' && value.mode !== 'external_ds') {
+    throw badRequest('protocolPayload.idpSelection.mode is not supported');
+  }
+  const url = value.discoveryServiceUrl;
+  if (value.mode === 'external_ds') {
+    if (typeof url !== 'string' || validateExternalUrl(url)) {
+      throw badRequest(
+        'protocolPayload.idpSelection.discoveryServiceUrl must be an external HTTPS URL'
+      );
+    }
+  } else if (url !== undefined && url !== null) {
+    // A stale address left behind after switching back would be a surprise later.
+    throw badRequest(
+      'protocolPayload.idpSelection.discoveryServiceUrl is only allowed with external_ds'
+    );
+  }
+}
+
+/** The stored shape of exceptions and IdP selection: trimmed, de-duplicated, minimal. */
+function normalizeSAMLFederationProtocolPayload(
+  payload: Record<string, unknown>
+): Record<string, unknown> {
+  const normalized = { ...payload };
+  if (payload.exceptions !== undefined) {
+    const { excludedEntityIds } = parseFederationExceptions(payload);
+    if (excludedEntityIds.length > 0) normalized.exceptions = { excludedEntityIds };
+    else delete normalized.exceptions;
+  }
+  if (payload.spRelease !== undefined) {
+    // Only requiredAttributes is normalised; the object's other keys are kept as written.
+    const { requiredAttributes } = parseFederationSpRelease(payload);
+    const { requiredAttributes: _raw, ...rest } = isRecord(payload.spRelease)
+      ? payload.spRelease
+      : {};
+    // An empty list stays beside other keys (what is stored must pass validation again).
+    const spRelease =
+      requiredAttributes.length > 0 || Object.keys(rest).length > 0
+        ? { ...rest, requiredAttributes }
+        : null;
+    if (spRelease) normalized.spRelease = spRelease;
+    else delete normalized.spRelease;
+  }
+  if (payload.idpSelection !== undefined) {
+    const selection = parseFederationIdPSelection(payload);
+    if (selection.mode === 'external_ds') normalized.idpSelection = selection;
+    else delete normalized.idpSelection;
+  }
+  return normalized;
+}
+
+/** Polling fields that describe what happened, as opposed to what the admin asked for. */
+const FEDERATION_POLLING_RUNTIME_FIELDS = [
+  'nextRefreshAt',
+  'lastAttemptAt',
+  'lastSuccessAt',
+  'consecutiveFailures',
+  'sourceState',
+  'lastErrorCode',
+  'etag',
+  'lastModified',
+  'validatorSourceUrl',
+  'acceptedValidUntil',
+] as const;
+
+/**
+ * Keep the polling runtime state of the stored payload when a save does not touch the trust
+ * context: an exception or display change must not make the source look never fetched.
+ */
+function carrySAMLFederationPollingRuntimeState(
+  next: Record<string, unknown>,
+  previousJson: string | null
+): Record<string, unknown> {
+  const previous = previousJson ? parseJsonObject(previousJson, {}) : {};
+  const previousPolling = previous.polling;
+  const nextPolling = next.polling;
+  if (
+    !previousPolling ||
+    typeof previousPolling !== 'object' ||
+    Array.isArray(previousPolling) ||
+    !nextPolling ||
+    typeof nextPolling !== 'object' ||
+    Array.isArray(nextPolling)
+  ) {
+    return next;
+  }
+  const carried: Record<string, unknown> = { ...(nextPolling as Record<string, unknown>) };
+  const previousRecord = previousPolling as Record<string, unknown>;
+  // The next fetch time follows the schedule the admin asked for: a changed mode or interval
+  // must not wait out the old one (7 days to 15 minutes would otherwise fetch a week late).
+  const scheduleUnchanged =
+    previousRecord.mode === carried.mode &&
+    previousRecord.intervalSeconds === carried.intervalSeconds;
+  for (const field of FEDERATION_POLLING_RUNTIME_FIELDS) {
+    if (field === 'nextRefreshAt' && !scheduleUnchanged) continue;
+    const value = previousRecord[field];
+    if (value !== undefined) carried[field] = value;
+  }
+  return { ...next, polling: carried };
 }
 
 function resetSAMLFederationPollingRuntimeState(
@@ -1574,6 +1858,11 @@ function buildSAMLFederationTrustContext(
   delete trustPayload.description;
   delete trustPayload.polling;
   delete trustPayload.certificates;
+  // Enforcement and UI knobs, not trust anchors: changing them must not retire the verified
+  // runtime directory (see validateSAMLFederationExceptionsPayload).
+  delete trustPayload.exceptions;
+  delete trustPayload.spRelease;
+  delete trustPayload.idpSelection;
   const trustCertificates = Array.isArray(certificates)
     ? certificates
         .flatMap((entry) => {
@@ -1740,6 +2029,324 @@ function validateSAMLFederationRuntimeResolutionPayload(
   }
 }
 
+interface FederationTrustSourceRow {
+  id: string;
+  source_type: string;
+  source_key: string;
+  display_name: string;
+  lifecycle_state: string;
+  protocol_payload_json: string | null;
+  active_metadata_document_id: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+interface FederationEntitySummaryRow {
+  entity_id: string;
+  entity_role: string;
+  display_name: string | null;
+  summary_json: string | null;
+}
+
+interface FederationRefreshJobRow {
+  id: string;
+  status: string;
+  refresh_mode: string;
+  cursor_json: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+/** What the console shows at a glance for a federation source. */
+export interface FederationTrustSourceStatus {
+  sourceState: SAMLMetadataSourceState | 'unknown';
+  lastAttemptAt: number | null;
+  lastSuccessAt: number | null;
+  nextRefreshAt: number | null;
+  consecutiveFailures: number;
+  lastErrorCode: string | null;
+  acceptedValidUntil: string | null;
+  activeMetadataDocumentId: string | null;
+  /** Entities of the active document. */
+  entityCount: number;
+  excludedCount: number;
+  idpSelection: SAMLFederationIdPSelection;
+  lastVerification: { status: SAMLMetadataVerificationStatus; at: number | null } | null;
+}
+
+export interface FederationTrustSourceEntityView {
+  entityId: string;
+  role: 'saml_idp' | 'saml_sp' | 'ambiguous';
+  displayName: string | null;
+  logoUrl: string | null;
+  registrationAuthority: string | null;
+  entityCategories: string[];
+  validUntil: string | null;
+  /** On the source's exception list. */
+  excluded: boolean;
+  /** Allowed by the registration-authority and entity-category rules (the exception list aside). */
+  policyAllowed: boolean;
+  /** An explicit connection of this tenant with the same entityID, which always wins. */
+  explicitProviderId: string | null;
+  explicitProviderType: 'saml_idp' | 'saml_sp' | null;
+}
+
+export interface FederationTrustSourceEntitiesQuery {
+  q?: string;
+  role?: string;
+  state?: string;
+  /** Keyword tokens (mdui:Keywords) an entity must carry at least one of. */
+  keywords?: string[];
+  /** What the page is ordered by (name by default) and which way. */
+  sort?: string;
+  direction?: string;
+  limit?: number;
+  cursor?: string;
+}
+
+/** One keyword of a federation's entities, with how many entities carry it. */
+export interface FederationEntityKeywordValue {
+  /** The keyword token as it is in the metadata and as the entities filter takes it. */
+  value: string;
+  /** What is shown for it: the token without its category prefix. */
+  label: string;
+  count: number;
+}
+
+/** The keywords of one kind (a location, an organization type), as a federation groups them. */
+export interface FederationEntityKeywordCategory {
+  type: string;
+  values: FederationEntityKeywordValue[];
+}
+
+export interface FederationTrustSourceEntitiesPage {
+  items: FederationTrustSourceEntityView[];
+  nextCursor: string | null;
+  total: number;
+  /** False when explicit connections could not be looked up (no tenant core database here). */
+  explicitLookupAvailable: boolean;
+}
+
+export interface FederationRefreshHistoryItem {
+  jobId: string;
+  trigger: 'automatic' | 'manual';
+  status: 'completed' | 'failed' | 'running';
+  startedAt: number;
+  finishedAt: number | null;
+  changed: boolean | null;
+  entityCount: number | null;
+  /** Against the previous completed job in the retained history; null for the oldest. */
+  entityCountDelta: number | null;
+  verificationStatus: SAMLMetadataVerificationStatus | null;
+  errorCode: string | null;
+  documentId: string | null;
+}
+
+const FEDERATION_ENTITY_PAGE_MAX = 200;
+const FEDERATION_ENTITY_SEARCH_MAX_LENGTH = 128;
+const FEDERATION_ENTITY_ROLE_FILTERS = new Set(['saml_idp', 'saml_sp', 'ambiguous']);
+const FEDERATION_ENTITY_STATE_FILTERS = new Set(['participating', 'excluded', 'explicit']);
+const FEDERATION_ENTITY_SORTS = new Set(['name', 'entityId']);
+const FEDERATION_ENTITY_DIRECTIONS = new Set(['asc', 'desc']);
+const FEDERATION_ENTITY_KEYWORDS_MAX = 20;
+const FEDERATION_ENTITY_KEYWORD_MAX_LENGTH = 256;
+const FEDERATION_ENTITY_KEYWORD_FACET_MAX = 2000;
+/** The most distinct attributes listed: a federation's SPs together ask for a few dozen. */
+const FEDERATION_REQUESTED_ATTRIBUTES_MAX = 200;
+
+/** One attribute the service providers of a federation ask for, counted over them. */
+export interface FederationRequestedAttribute {
+  /** The SAML Attribute Name (an OID URN, typically). */
+  name: string;
+  friendlyName: string | null;
+  /** How many service providers ask for it. */
+  requestedBy: number;
+  /** How many of those mark it required. */
+  requiredBy: number;
+}
+
+/**
+ * What the service providers of a federation's current metadata ask to receive. `spTotal` counts
+ * the SPs; `spRead` how many of them carry the list: a snapshot imported before the lists were
+ * kept has none until the next refresh, and then `spRead` is lower than `spTotal`.
+ */
+export interface FederationRequestedAttributes {
+  attributes: FederationRequestedAttribute[];
+  spTotal: number;
+  spRead: number;
+}
+
+/**
+ * Groups keyword tokens by kind. A federation writes them as `category:<kind>:<value>`
+ * (GakuNin: category:location:kanto); any other `a:b…` token is grouped by its first part, and a
+ * token with no colon is not a category and is left out.
+ */
+export function groupFederationEntityKeywords(
+  rows: ReadonlyArray<{ keyword: string; count: number }>
+): FederationEntityKeywordCategory[] {
+  const groups = new Map<string, FederationEntityKeywordValue[]>();
+  for (const { keyword, count } of rows) {
+    const parts = keyword.split(':');
+    if (parts.length < 2 || parts.some((part, index) => index > 0 && part === '')) continue;
+    const prefixed = parts[0] === 'category' && parts.length >= 3;
+    const type = prefixed ? parts[1] : parts[0];
+    const label = (prefixed ? parts.slice(2) : parts.slice(1)).join(':');
+    if (!type || !label) continue;
+    const values = groups.get(type) ?? [];
+    values.push({ value: keyword, label, count });
+    groups.set(type, values);
+  }
+  return [...groups.entries()]
+    .map(([type, values]) => ({
+      type,
+      values: values.sort((a, b) => b.count - a.count || a.label.localeCompare(b.label)),
+    }))
+    .sort((a, b) => a.type.localeCompare(b.type));
+}
+const SAML_METADATA_SOURCE_STATES = new Set<SAMLMetadataSourceState>([
+  'healthy',
+  'stale',
+  'error',
+  'expired',
+  'missing',
+  'identity_change_pending',
+]);
+const SAML_METADATA_VERIFICATION_STATUSES = new Set<SAMLMetadataVerificationStatus>([
+  'verified',
+  'unverified',
+  'skipped',
+  'failed',
+]);
+
+function escapeLike(value: string): string {
+  return value.replace(/[\\%_]/gu, (match) => `\\${match}`);
+}
+
+function mapFederationTrustSourceRow(tenantId: string, row: FederationTrustSourceRow) {
+  return {
+    id: row.id,
+    tenantId,
+    sourceType: row.source_type,
+    sourceKey: row.source_key,
+    displayName: row.display_name,
+    lifecycleState: row.lifecycle_state,
+    protocolPayload: row.protocol_payload_json
+      ? parseJsonObject(row.protocol_payload_json, {})
+      : null,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function federationTrustSourceStatus(
+  row: FederationTrustSourceRow,
+  lastCompletedJob: FederationRefreshJobRow | null,
+  entityCount: number
+): FederationTrustSourceStatus {
+  const payload = row.protocol_payload_json ? parseJsonObject(row.protocol_payload_json, {}) : {};
+  const polling =
+    payload.polling && typeof payload.polling === 'object' && !Array.isArray(payload.polling)
+      ? (payload.polling as Record<string, unknown>)
+      : {};
+  const numberOrNull = (value: unknown) =>
+    typeof value === 'number' && Number.isFinite(value) ? value : null;
+  const stringOrNull = (value: unknown) => (typeof value === 'string' ? value : null);
+  const sourceState = SAML_METADATA_SOURCE_STATES.has(
+    polling.sourceState as SAMLMetadataSourceState
+  )
+    ? (polling.sourceState as SAMLMetadataSourceState)
+    : 'unknown';
+  const lastJob = lastCompletedJob ? mapFederationRefreshJobRow(lastCompletedJob) : null;
+  return {
+    sourceState,
+    lastAttemptAt: numberOrNull(polling.lastAttemptAt),
+    lastSuccessAt: numberOrNull(polling.lastSuccessAt),
+    nextRefreshAt: numberOrNull(polling.nextRefreshAt),
+    consecutiveFailures: numberOrNull(polling.consecutiveFailures) ?? 0,
+    lastErrorCode: stringOrNull(polling.lastErrorCode),
+    acceptedValidUntil: stringOrNull(polling.acceptedValidUntil),
+    activeMetadataDocumentId: row.active_metadata_document_id ?? null,
+    entityCount,
+    excludedCount: parseFederationExceptions(payload).excludedEntityIds.length,
+    idpSelection: parseFederationIdPSelection(payload),
+    lastVerification:
+      lastJob?.verificationStatus !== null && lastJob?.verificationStatus !== undefined
+        ? { status: lastJob.verificationStatus, at: lastJob.finishedAt }
+        : null,
+  };
+}
+
+function mapFederationRefreshJobRow(row: FederationRefreshJobRow): FederationRefreshHistoryItem {
+  const cursor = row.cursor_json ? parseJsonObject(row.cursor_json, {}) : {};
+  const status: FederationRefreshHistoryItem['status'] =
+    row.status === 'completed' || row.status === 'failed' ? row.status : 'running';
+  const verification = cursor.verificationStatus;
+  return {
+    jobId: row.id,
+    trigger: row.refresh_mode === 'automatic' ? 'automatic' : 'manual',
+    status,
+    startedAt: row.created_at,
+    finishedAt: status === 'running' ? null : row.updated_at,
+    changed:
+      typeof cursor.changed === 'boolean'
+        ? cursor.changed
+        : cursor.notModified === true
+          ? false
+          : null,
+    entityCount:
+      typeof cursor.entityCount === 'number' && Number.isFinite(cursor.entityCount)
+        ? cursor.entityCount
+        : null,
+    entityCountDelta: null,
+    verificationStatus: SAML_METADATA_VERIFICATION_STATUSES.has(
+      verification as SAMLMetadataVerificationStatus
+    )
+      ? (verification as SAMLMetadataVerificationStatus)
+      : null,
+    errorCode: typeof cursor.errorCode === 'string' ? cursor.errorCode : null,
+    documentId: typeof cursor.documentId === 'string' ? cursor.documentId : null,
+  };
+}
+
+function normalizeFederationEntityRole(value: string): 'saml_idp' | 'saml_sp' | 'ambiguous' {
+  return value === 'saml_idp' || value === 'saml_sp' ? value : 'ambiguous';
+}
+
+function encodeFederationEntityCursor(cursor: { sortKey: string; entityId: string }): string {
+  return btoa(unescape(encodeURIComponent(JSON.stringify([cursor.sortKey, cursor.entityId]))));
+}
+
+function normalizeFederationEntityKeywords(value: string[] | undefined): string[] {
+  const keywords = [...new Set((value ?? []).map((keyword) => keyword.trim()).filter(Boolean))];
+  if (
+    keywords.length > FEDERATION_ENTITY_KEYWORDS_MAX ||
+    keywords.some((keyword) => keyword.length > FEDERATION_ENTITY_KEYWORD_MAX_LENGTH)
+  ) {
+    throw badRequest('keyword is invalid');
+  }
+  return keywords;
+}
+
+function decodeFederationEntityCursor(
+  value: string | undefined
+): { sortKey: string; entityId: string } | null {
+  if (!value) return null;
+  try {
+    const parsed = JSON.parse(decodeURIComponent(escape(atob(value)))) as unknown;
+    if (
+      Array.isArray(parsed) &&
+      parsed.length === 2 &&
+      typeof parsed[0] === 'string' &&
+      typeof parsed[1] === 'string'
+    ) {
+      return { sortKey: parsed[0], entityId: parsed[1] };
+    }
+  } catch {
+    // fall through
+  }
+  throw badRequest('cursor is invalid');
+}
+
 export class IdentityMappingControlPlaneRepository {
   constructor(
     private readonly adapter: DatabaseAdapter,
@@ -1749,7 +2356,9 @@ export class IdentityMappingControlPlaneRepository {
     private readonly logEnvironment?: Env,
     private readonly corePublicationSource?:
       | CoreLogPublicationSource
-      | (() => CoreLogPublicationSource)
+      | (() => CoreLogPublicationSource),
+    private readonly adminAuth: AdminAuthContext | null = null,
+    private readonly membershipAccounts?: MembershipAccountResolver
   ) {}
 
   private requireLogEnvironment(): Env {
@@ -1776,20 +2385,44 @@ export class IdentityMappingControlPlaneRepository {
   private async finishCoreEvent(
     prepared: Awaited<ReturnType<IdentityMappingControlPlaneRepository['prepareCoreEvent']>>
   ) {
+    if (!(await this.coreEventCommitted(prepared)))
+      throw conflict('business state changed before log publication');
+    await prepared.dispatch();
+  }
+  /**
+   * Whether the guarded batch of the event committed, from its publication row, read twice at
+   * most: `unknown` when neither read answered (the batch may have committed).
+   */
+  private async coreEventState(
+    prepared: Awaited<ReturnType<IdentityMappingControlPlaneRepository['prepareCoreEvent']>>
+  ): Promise<CoreCommitState> {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        return (await this.coreEventCommitted(prepared)) ? 'committed' : 'not_committed';
+      } catch {
+        // Read once more below.
+      }
+    }
+    return 'unknown';
+  }
+  /** Whether the guarded batch of the event committed (its publication row says so). */
+  private async coreEventCommitted(
+    prepared: Awaited<ReturnType<IdentityMappingControlPlaneRepository['prepareCoreEvent']>>
+  ) {
     const state = await this.requireCore().queryOne<{ state: string }>(
       'SELECT state FROM log_iceberg_core_publications WHERE id=?',
       [prepared.publicationId],
       { consistencyClass: 'primary_required' }
     );
-    if (!state || !['committed', 'published'].includes(state.state))
-      throw conflict('business state changed before log publication');
-    await prepared.dispatch();
+    return !!state && ['committed', 'published'].includes(state.state);
   }
   private corePlan(): { statements: PreparedStatement[]; executor: SqlQueryExecutor } {
     const statements: PreparedStatement[] = [];
     return {
       statements,
       executor: {
+        query: <T>(sql: string, params?: unknown[]) =>
+          this.requireCore().query<T>(sql, params, { consistencyClass: 'primary_required' }),
         queryOne: <T>(sql: string, params?: unknown[]) =>
           this.requireCore().queryOne<T>(sql, params, { consistencyClass: 'primary_required' }),
         execute: async (sql, params) => {
@@ -2492,8 +3125,10 @@ export class IdentityMappingControlPlaneRepository {
       source_type: string;
       profile_key: string;
       display_name: string;
+      lifecycle_state: string;
+      active_version_id: string | null;
     }>(
-      `SELECT id, source_type, profile_key, display_name
+      `SELECT id, source_type, profile_key, display_name, lifecycle_state, active_version_id
          FROM source_profiles
         WHERE tenant_id = ? AND id = ?`,
       [tenantId, profileId]
@@ -2501,6 +3136,9 @@ export class IdentityMappingControlPlaneRepository {
     if (!existing) {
       throw notFound('source profile not found');
     }
+    // An active profile keeps serving its active version until the edit is reviewed and activated.
+    const keepsActiveVersion =
+      existing.lifecycle_state === 'active' && existing.active_version_id !== null;
     const sourceType =
       input.sourceType ?? (existing.source_type as CreateSourceProfileRequest['sourceType']);
     if (!SOURCE_PROFILE_TYPES.has(sourceType)) {
@@ -2510,6 +3148,12 @@ export class IdentityMappingControlPlaneRepository {
     const displayName = input.displayName ?? existing.display_name;
     validateRequiredString(profileKey, 'profileKey');
     validateRequiredString(displayName, 'displayName');
+    if (
+      keepsActiveVersion &&
+      (sourceType !== existing.source_type || profileKey !== existing.profile_key)
+    ) {
+      throw conflict('source type and profile key cannot be changed while the profile is active');
+    }
     const duplicate = await this.adapter.queryOne<{ id: string }>(
       `SELECT id
          FROM source_profiles
@@ -2557,15 +3201,36 @@ export class IdentityMappingControlPlaneRepository {
       parseDraftId: input.parseDraftId ?? null,
       rawContentPersisted: false,
     };
-    const versionLabel = input.versionLabel ?? 'draft';
+    const versionLabel =
+      input.versionLabel ??
+      (await this.nextProfileVersionLabel(
+        'source_profile_versions',
+        tenantId,
+        profileId,
+        versionId
+      ));
 
     await this.adapter.transaction(async (tx) => {
-      await tx.execute(
+      const updatedRow = await tx.execute(
         `UPDATE source_profiles
             SET source_type = ?, profile_key = ?, display_name = ?, lifecycle_state = ?, updated_at = ?
-          WHERE tenant_id = ? AND id = ?`,
-        [sourceType, profileKey, displayName, 'draft', now, tenantId, profileId]
+          WHERE tenant_id = ? AND id = ?
+            AND lifecycle_state = ? AND COALESCE(active_version_id, '') = ?`,
+        [
+          sourceType,
+          profileKey,
+          displayName,
+          keepsActiveVersion ? existing.lifecycle_state : 'draft',
+          now,
+          tenantId,
+          profileId,
+          existing.lifecycle_state,
+          existing.active_version_id ?? '',
+        ]
       );
+      if (updatedRow.rowsAffected === 0) {
+        throw conflict('source profile changed while it was being edited; retry');
+      }
       await tx.execute(
         `INSERT INTO source_profile_versions (
           id, tenant_id, profile_id, version_label, lifecycle_state, schema_hash, schema_json,
@@ -2594,7 +3259,8 @@ export class IdentityMappingControlPlaneRepository {
       sourceType,
       profileKey,
       displayName,
-      lifecycleState: 'draft',
+      lifecycleState: keepsActiveVersion ? existing.lifecycle_state : 'draft',
+      activeVersionId: keepsActiveVersion ? existing.active_version_id : null,
       version: {
         id: versionId,
         versionLabel,
@@ -2622,6 +3288,9 @@ export class IdentityMappingControlPlaneRepository {
     if (!SOURCE_PROFILE_VERSION_STATES.has(row.lifecycle_state)) {
       throw badRequest('source profile version lifecycle state is invalid');
     }
+    if (row.lifecycle_state === 'active') {
+      throw conflict('an active source profile version cannot be reviewed again');
+    }
     const warningSummary = row.warning_summary_json
       ? (JSON.parse(row.warning_summary_json) as Record<string, unknown>)
       : {};
@@ -2631,12 +3300,15 @@ export class IdentityMappingControlPlaneRepository {
       throw badRequest('PII and regulated candidates must be confirmed before review');
     }
     const now = this.now();
-    await this.adapter.execute(
+    const reviewed = await this.adapter.execute(
       `UPDATE source_profile_versions
           SET lifecycle_state = ?, reviewed_at = ?, updated_at = ?
-        WHERE tenant_id = ? AND profile_id = ? AND id = ?`,
+        WHERE tenant_id = ? AND profile_id = ? AND id = ? AND lifecycle_state <> 'active'`,
       ['reviewed', now, now, tenantId, profileId, versionId]
     );
+    if (reviewed.rowsAffected === 0) {
+      throw conflict('an active source profile version cannot be reviewed again');
+    }
     return { id: versionId, lifecycleState: 'reviewed', reviewedAt: now };
   }
 
@@ -2972,7 +3644,18 @@ export class IdentityMappingControlPlaneRepository {
   }
 
   async listDestinationProfiles(tenantId: string) {
-    const rows = await this.adapter.query<DestinationProfileRow>(
+    const rows = await this.adapter.query<
+      DestinationProfileRow & {
+        av_id: string | null;
+        av_version_label: string | null;
+        av_lifecycle_state: string | null;
+        av_schema_hash: string | null;
+        av_schema_json: string | null;
+        av_validation_summary_json: string | null;
+        av_warning_summary_json: string | null;
+        av_release_impact_json: string | null;
+      }
+    >(
       `SELECT p.*,
               v.id AS version_id,
               v.version_label,
@@ -2981,7 +3664,15 @@ export class IdentityMappingControlPlaneRepository {
               v.schema_json,
               v.validation_summary_json,
               v.warning_summary_json,
-              v.release_impact_json
+              v.release_impact_json,
+              av.id AS av_id,
+              av.version_label AS av_version_label,
+              av.lifecycle_state AS av_lifecycle_state,
+              av.schema_hash AS av_schema_hash,
+              av.schema_json AS av_schema_json,
+              av.validation_summary_json AS av_validation_summary_json,
+              av.warning_summary_json AS av_warning_summary_json,
+              av.release_impact_json AS av_release_impact_json
          FROM destination_profiles p
          LEFT JOIN destination_profile_versions v
            ON v.id = COALESCE(
@@ -2995,10 +3686,16 @@ export class IdentityMappingControlPlaneRepository {
              ),
              p.active_version_id
            )
+         LEFT JOIN destination_profile_versions av
+           ON av.id = p.active_version_id
+          AND av.tenant_id = p.tenant_id
+          AND av.profile_id = p.id
         WHERE p.tenant_id IN (?, ?)
         ORDER BY p.owner_scope_type ASC, p.updated_at DESC`,
       [tenantId, 'platform']
     );
+    const json = (value: string | null) =>
+      value ? (JSON.parse(value) as Record<string, unknown>) : {};
     return rows.map((row) => ({
       id: row.id,
       tenantId: row.tenant_id,
@@ -3010,25 +3707,56 @@ export class IdentityMappingControlPlaneRepository {
       baseProfileId: row.base_profile_id,
       lifecycleState: row.lifecycle_state,
       activeVersionId: row.active_version_id,
+      // The version changed last: the one an editor works on. For an active profile with a pending edit
+      // this is the draft, while the version that is serving is `activeVersion`.
       version: row.version_id
         ? {
             id: row.version_id,
             versionLabel: row.version_label,
             lifecycleState: row.version_lifecycle_state,
             schemaHash: row.schema_hash,
-            schema: row.schema_json ? (JSON.parse(row.schema_json) as Record<string, unknown>) : {},
-            validationSummary: row.validation_summary_json
-              ? (JSON.parse(row.validation_summary_json) as Record<string, unknown>)
-              : {},
-            warningSummary: row.warning_summary_json
-              ? (JSON.parse(row.warning_summary_json) as Record<string, unknown>)
-              : {},
-            releaseImpact: row.release_impact_json
-              ? (JSON.parse(row.release_impact_json) as Record<string, unknown>)
-              : {},
+            schema: json(row.schema_json),
+            validationSummary: json(row.validation_summary_json),
+            warningSummary: json(row.warning_summary_json),
+            releaseImpact: json(row.release_impact_json),
+          }
+        : null,
+      // The version that serves what uses the profile (null while the profile has none).
+      activeVersion: row.av_id
+        ? {
+            id: row.av_id,
+            versionLabel: row.av_version_label,
+            lifecycleState: row.av_lifecycle_state,
+            schemaHash: row.av_schema_hash,
+            schema: json(row.av_schema_json),
+            validationSummary: json(row.av_validation_summary_json),
+            warningSummary: json(row.av_warning_summary_json),
+            releaseImpact: json(row.av_release_impact_json),
           }
         : null,
     }));
+  }
+
+  /**
+   * The label of a version that an edit adds when the caller names none. Labels are unique within
+   * a profile, so a fixed one would make the second edit of any profile fail on the constraint.
+   */
+  private async nextProfileVersionLabel(
+    table: 'source_profile_versions' | 'destination_profile_versions',
+    tenantId: string,
+    profileId: string,
+    versionId: string
+  ): Promise<string> {
+    const counted = await this.adapter.queryOne<{ n: number }>(
+      `SELECT COUNT(*) AS n FROM ${table} WHERE tenant_id = ? AND profile_id = ?`,
+      [tenantId, profileId]
+    );
+    const label = `v${Number(counted?.n ?? 0) + 1}`;
+    const taken = await this.adapter.queryOne<{ id: string }>(
+      `SELECT id FROM ${table} WHERE tenant_id = ? AND profile_id = ? AND version_label = ?`,
+      [tenantId, profileId, label]
+    );
+    return taken ? `${label}-${versionId.slice(-6)}` : label;
   }
 
   async updateDestinationProfile(
@@ -3047,9 +3775,12 @@ export class IdentityMappingControlPlaneRepository {
       owner_scope_type: string;
       owner_scope_id: string | null;
       base_profile_id: string | null;
+      lifecycle_state: string;
+      active_version_id: string | null;
     }>(
       `SELECT id, tenant_id, destination_type, profile_key, display_name,
-              owner_scope_type, owner_scope_id, base_profile_id
+              owner_scope_type, owner_scope_id, base_profile_id,
+              lifecycle_state, active_version_id
          FROM destination_profiles
         WHERE id = ?
           AND (tenant_id = ? OR (? = 1 AND tenant_id = ?))`,
@@ -3058,6 +3789,10 @@ export class IdentityMappingControlPlaneRepository {
     if (!existing) {
       throw notFound('destination profile not found');
     }
+    // An active profile keeps serving its active version while the edit waits for review and
+    // activation: only a new draft version is added, and the row itself is left as it is.
+    const keepsActiveVersion =
+      existing.lifecycle_state === 'active' && existing.active_version_id !== null;
 
     const destinationType =
       input.destinationType ??
@@ -3074,7 +3809,7 @@ export class IdentityMappingControlPlaneRepository {
 
     const owner = normalizeProfileOwner(
       tenantId,
-      input.ownerScopeType ?? (existing.owner_scope_type as 'platform' | 'tenant' | 'client'),
+      input.ownerScopeType ?? existing.owner_scope_type,
       input.ownerScopeId === undefined ? existing.owner_scope_id : input.ownerScopeId
     );
     assertDestinationProfileOwner(destinationType, owner);
@@ -3088,6 +3823,17 @@ export class IdentityMappingControlPlaneRepository {
     const displayName = input.displayName ?? existing.display_name;
     validateRequiredString(profileKey, 'profileKey');
     validateRequiredString(displayName, 'displayName');
+    if (
+      keepsActiveVersion &&
+      (destinationType !== existing.destination_type ||
+        owner.ownerScopeType !== existing.owner_scope_type ||
+        owner.ownerScopeId !== existing.owner_scope_id ||
+        profileKey !== existing.profile_key)
+    ) {
+      throw conflict(
+        'destination type, owner scope and profile key cannot be changed while the profile is active'
+      );
+    }
     const duplicate = await this.adapter.queryOne<{ id: string }>(
       `SELECT id
          FROM destination_profiles
@@ -3129,16 +3875,24 @@ export class IdentityMappingControlPlaneRepository {
     };
     const now = this.now();
     const versionId = createId('destination_profile_version');
-    const versionLabel = input.versionLabel ?? 'draft';
+    const versionLabel =
+      input.versionLabel ??
+      (await this.nextProfileVersionLabel(
+        'destination_profile_versions',
+        existing.tenant_id,
+        profileId,
+        versionId
+      ));
     const schemaHash = await hashStableJson(input.schema);
 
     await this.adapter.transaction(async (tx) => {
-      await tx.execute(
+      const updatedRow = await tx.execute(
         `UPDATE destination_profiles
             SET tenant_id = ?, destination_type = ?, profile_key = ?, display_name = ?,
                 owner_scope_type = ?, owner_scope_id = ?, base_profile_id = ?,
                 lifecycle_state = ?, updated_at = ?
-          WHERE tenant_id = ? AND id = ?`,
+          WHERE tenant_id = ? AND id = ?
+            AND lifecycle_state = ? AND COALESCE(active_version_id, '') = ?`,
         [
           owner.tenantId,
           destinationType,
@@ -3147,12 +3901,19 @@ export class IdentityMappingControlPlaneRepository {
           owner.ownerScopeType,
           owner.ownerScopeId,
           input.baseProfileId === undefined ? existing.base_profile_id : input.baseProfileId,
-          'draft',
+          keepsActiveVersion ? existing.lifecycle_state : 'draft',
           now,
           existing.tenant_id,
           profileId,
+          existing.lifecycle_state,
+          existing.active_version_id ?? '',
         ]
       );
+      // The state this edit was decided on changed meanwhile (an activation finished): nothing is
+      // written, so the row cannot be put back to a draft under a version that is serving.
+      if (updatedRow.rowsAffected === 0) {
+        throw conflict('destination profile changed while it was being edited; retry');
+      }
       await tx.execute(
         `INSERT INTO destination_profile_versions (
           id, tenant_id, profile_id, version_label, lifecycle_state, schema_hash, schema_json,
@@ -3185,7 +3946,8 @@ export class IdentityMappingControlPlaneRepository {
       ownerScopeId: owner.ownerScopeId,
       baseProfileId:
         input.baseProfileId === undefined ? existing.base_profile_id : input.baseProfileId,
-      lifecycleState: 'draft',
+      lifecycleState: keepsActiveVersion ? existing.lifecycle_state : 'draft',
+      activeVersionId: keepsActiveVersion ? existing.active_version_id : null,
       version: {
         id: versionId,
         versionLabel,
@@ -3224,6 +3986,10 @@ export class IdentityMappingControlPlaneRepository {
     if (!DESTINATION_PROFILE_VERSION_STATES.has(row.lifecycle_state)) {
       throw badRequest('destination profile version lifecycle state is invalid');
     }
+    // Reviewing would demote the version that is serving; only a pending version is reviewed.
+    if (row.lifecycle_state === 'active') {
+      throw conflict('an active destination profile version cannot be reviewed again');
+    }
     const validationSummary = JSON.parse(row.validation_summary_json) as Record<string, unknown>;
     const warningSummary = JSON.parse(row.warning_summary_json) as Record<string, unknown>;
     const releaseImpact = JSON.parse(row.release_impact_json) as Record<string, unknown>;
@@ -3239,12 +4005,16 @@ export class IdentityMappingControlPlaneRepository {
       throw badRequest('blocking destination release warnings must be confirmed before review');
     }
     const now = this.now();
-    await this.adapter.execute(
+    const reviewed = await this.adapter.execute(
       `UPDATE destination_profile_versions
           SET lifecycle_state = ?, reviewed_at = ?, updated_at = ?
-        WHERE tenant_id = ? AND profile_id = ? AND id = ?`,
+        WHERE tenant_id = ? AND profile_id = ? AND id = ? AND lifecycle_state <> 'active'`,
       ['reviewed', now, now, row.tenant_id, profileId, versionId]
     );
+    // An activation finished after the state was read: the serving version is left as it is.
+    if (reviewed.rowsAffected === 0) {
+      throw conflict('an active destination profile version cannot be reviewed again');
+    }
     return { id: versionId, lifecycleState: 'reviewed', reviewedAt: now };
   }
 
@@ -3809,6 +4579,11 @@ export class IdentityMappingControlPlaneRepository {
       : [tenantId, fieldMappingSetId];
     const ruleIds = `SELECT id FROM mapping_rules WHERE tenant_id = ? AND field_mapping_version_id IN (${versionIds})`;
     const statements: Array<{ sql: string; params: unknown[] }> = [];
+    statements.push({
+      sql: `DELETE FROM mapping_transform_step_inputs WHERE tenant_id = ? AND step_id IN (
+        SELECT id FROM mapping_transform_steps WHERE tenant_id = ? AND rule_id IN (${ruleIds}))`,
+      params: [tenantId, tenantId, tenantId, ...versionParams],
+    });
     for (const table of [
       'mapping_transform_steps',
       'mapping_rule_edges',
@@ -3954,6 +4729,7 @@ export class IdentityMappingControlPlaneRepository {
               r.scope_json,
               r.condition_json,
               r.metadata_json,
+              r.output_edge_id, r.output_step_id, r.target_ref_json AS rule_target_ref_json,
               e.id AS edge_id,
               e.source_ref_json,
               e.target_ref_json,
@@ -3974,10 +4750,10 @@ export class IdentityMappingControlPlaneRepository {
       `SELECT v.id AS field_mapping_version_id,
               r.id AS rule_id,
               t.id AS transform_id,
-              t.edge_id,
               t.step_order,
               t.operation,
-              t.parameters_json
+              t.parameters_json,
+              r.target_ref_json
          FROM field_mapping_versions v
          JOIN mapping_rules r
            ON r.tenant_id = v.tenant_id
@@ -3987,6 +4763,21 @@ export class IdentityMappingControlPlaneRepository {
           AND t.rule_id = r.id
         WHERE v.tenant_id = ? AND v.field_mapping_set_id = ?${versionFilter}
         ORDER BY v.id, r.priority ASC, r.rowid ASC, t.step_order ASC`,
+      versionParams
+    );
+    const inputRows = await this.adapter.query<{
+      step_id: string;
+      position: number;
+      edge_id: string | null;
+      input_step_id: string | null;
+      name: string | null;
+    }>(
+      `SELECT i.* FROM mapping_transform_step_inputs i
+        JOIN mapping_transform_steps t ON t.tenant_id = i.tenant_id AND t.id = i.step_id
+        JOIN mapping_rules r ON r.tenant_id = t.tenant_id AND r.id = t.rule_id
+        JOIN field_mapping_versions v ON v.tenant_id = r.tenant_id AND v.id = r.field_mapping_version_id
+        WHERE v.tenant_id = ? AND v.field_mapping_set_id = ?${versionFilter}
+        ORDER BY i.step_id, i.position`,
       versionParams
     );
     const validationRows = await this.adapter.query<FieldMappingValidationSummaryRow>(
@@ -4056,6 +4847,10 @@ export class IdentityMappingControlPlaneRepository {
         rules: Map<
           string,
           {
+            output?: MappingValueReference;
+            targetRef?: Record<string, unknown>;
+            outputEdgeId: string | null;
+            outputStepId: string | null;
             id: string;
             ruleKey: string;
             ruleKind: string;
@@ -4072,8 +4867,10 @@ export class IdentityMappingControlPlaneRepository {
               displayOrder: number;
             }>;
             transforms: Array<{
+              inputs: MappingValueReference[];
               id: string;
-              edgeId: string | null;
+              /** The step's own output target (a step with no input edge), else null. */
+              targetRef: Record<string, unknown> | null;
               stepOrder: number;
               operation: string;
               parameters: Record<string, unknown>;
@@ -4144,6 +4941,11 @@ export class IdentityMappingControlPlaneRepository {
       }
       const rule = summary.rules.get(row.rule_id) ?? {
         id: row.rule_id,
+        targetRef: row.rule_target_ref_json
+          ? parseJsonObject(row.rule_target_ref_json, {})
+          : undefined,
+        outputEdgeId: row.output_edge_id,
+        outputStepId: row.output_step_id,
         ruleKey: row.rule_key,
         ruleKind: row.rule_kind,
         action: row.action,
@@ -4171,9 +4973,20 @@ export class IdentityMappingControlPlaneRepository {
       const summary = summariesByVersion.get(row.field_mapping_version_id);
       const rule = summary?.rules.get(row.rule_id);
       if (!summary || !rule) continue;
+      // A step with no input edge names its own output target, and so the profile it releases into.
+      for (const profileId of profileIdsFromFieldMappingRefs(null, row.target_ref_json ?? null)) {
+        if (
+          profileId.startsWith('destination-profile-') ||
+          profileId.startsWith('destination_profile_') ||
+          profileId.startsWith('protocol-destination-')
+        ) {
+          summary.destinationProfileIds.add(normalizeDestinationProfileReference(profileId));
+        }
+      }
       rule.transforms.push({
         id: row.transform_id,
-        edgeId: row.edge_id,
+        inputs: [],
+        targetRef: row.target_ref_json ? parseJsonObject(row.target_ref_json, {}) : null,
         stepOrder: row.step_order,
         operation: row.operation,
         parameters: parseJsonObject(row.parameters_json ?? '{}', {}),
@@ -4221,6 +5034,49 @@ export class IdentityMappingControlPlaneRepository {
         sourcePriority: parseJsonUnknownArray(row.source_priority_json),
         condition: parseJsonObject(row.condition_json ?? '{}', {}),
       });
+    }
+    for (const summary of summariesByVersion.values()) {
+      for (const rule of summary.rules.values()) {
+        const edgeIds = rule.edges.map((edge) => edge.id);
+        const stepIds = rule.transforms.map((step) => step.id);
+        if (rule.outputEdgeId !== null || rule.outputStepId !== null) {
+          rule.output = readMappingReference(
+            { edge_id: rule.outputEdgeId, input_step_id: rule.outputStepId },
+            edgeIds,
+            stepIds
+          );
+        } else if (edgeIds.length || stepIds.length) {
+          throw badRequest('invalid_reference: stored rule output is missing');
+        }
+        rule.transforms.forEach((step, index) => {
+          const refs = inputRows.filter((row) => row.step_id === step.id);
+          step.inputs = refs.map((ref, position) => {
+            if (ref.position !== position)
+              throw badRequest('invalid_reference: input positions must be contiguous');
+            return readMappingReference(ref, edgeIds, stepIds, index);
+          });
+        });
+        try {
+          assertMappingGraphContract(
+            {
+              ruleKey: rule.ruleKey,
+              ruleKind: rule.ruleKind,
+              action: rule.action,
+              targetRef: rule.targetRef,
+              edges: rule.edges,
+              transforms: rule.transforms.map(({ operation, parameters, inputs }) => ({
+                operation,
+                parameters,
+                inputs,
+              })),
+              output: rule.output,
+            },
+            'stored_rule'
+          );
+        } catch {
+          throw badRequest('invalid_transform: stored graph is invalid');
+        }
+      }
     }
     return rows.map((row) => ({
       id: row.id,
@@ -4278,6 +5134,9 @@ export class IdentityMappingControlPlaneRepository {
       throw conflict('field mapping version label already exists');
     }
 
+    if (input.rules.some((rule) => rule.transforms?.some((step) => step.operation === 'hash'))) {
+      await provisionMappingHashKey(this.requireLogEnvironment(), tenantId, input.rules);
+    }
     const now = this.now();
     const versionId = options.versionId ?? createId('field_mapping_version');
     const fieldMappingHash = await hashStableJson({
@@ -4348,7 +5207,7 @@ export class IdentityMappingControlPlaneRepository {
     if (tenantId === PLATFORM_MAPPING_TENANT_ID) {
       const violation = findPlatformMappingVersionViolation(input.rules, input.sourceProfileIds);
       if (violation) throw badRequest(violation);
-      await this.assertPlatformOidcDestinationProfile(
+      await this.assertPlatformReleaseDestinationProfile(
         tenantId,
         input.rules.flatMap((rule) => (rule.edges ?? []).map((edge) => edge.targetRef)),
         false
@@ -4470,10 +5329,12 @@ export class IdentityMappingControlPlaneRepository {
     input: CompileFieldMappingRequest
   ) {
     validateRequiredString(input.catalogVersionId, 'catalogVersionId');
-    const version = await this.getFieldMappingVersion(
-      tenantId,
-      fieldMappingSetId,
-      fieldMappingVersionId
+    // Read destination-owned restore provenance from the primary, never from uploaded snapshots.
+    const version = await this.adapter.queryOne<FieldMappingVersionRow>(
+      `SELECT * FROM field_mapping_versions
+        WHERE tenant_id = ? AND field_mapping_set_id = ? AND id = ?`,
+      [tenantId, fieldMappingSetId, fieldMappingVersionId],
+      { consistencyClass: 'primary_required' }
     );
     if (!version) {
       throw notFound('field mapping version not found');
@@ -4492,7 +5353,20 @@ export class IdentityMappingControlPlaneRepository {
     }
 
     const now = this.now();
+    const material = await this.adapter.queryOne<{ graph_json: string }>(
+      `${mappingGraphMaterialSql()} WHERE v.tenant_id = ? AND v.id = ?`,
+      [tenantId, fieldMappingVersionId]
+    );
+    const mappingGraph: unknown = JSON.parse(material?.graph_json ?? '[]');
+    // Imported authoring/catalog hashes cannot prove the original policy. Keep the restore
+    // boundary permanent for this version and issue a fresh pin on every subsequent compile.
+    const snapshotId = createId('mapping_snapshot');
+    const graphId = createId('dependency_graph');
     const dependencyGraph = {
+      ...(version.restore_id
+        ? { restoreId: version.restore_id, restoredCompilationId: snapshotId }
+        : {}),
+      mappingGraph,
       fieldMappingVersionId,
       fieldMappingHash: version.field_mapping_hash,
       catalogVersionId: catalogVersion.id,
@@ -4508,9 +5382,6 @@ export class IdentityMappingControlPlaneRepository {
         version.compatibility_range ??
         catalogVersion.compatibility_range,
     });
-    const snapshotId = createId('mapping_snapshot');
-    const graphId = createId('dependency_graph');
-
     await this.adapter.execute(
       `INSERT INTO dependency_graph_snapshots (
         id, tenant_id, field_mapping_version_id, snapshot_hash, graph_json, created_at
@@ -4540,6 +5411,7 @@ export class IdentityMappingControlPlaneRepository {
           ...(input.metadata ?? {}),
           dependencyGraphId: graphId,
           loadTimeHashVerified: true,
+          snapshotPinState: 'compiled',
         }),
       ]
     );
@@ -4711,8 +5583,15 @@ export class IdentityMappingControlPlaneRepository {
   ) {
     validateRequiredString(input.snapshotId, 'snapshotId');
     let activationScope = input.activationScope;
-    if (tenantId === PLATFORM_MAPPING_TENANT_ID) {
-      // Written empty, so it applies to every calling tenant (see normalizePlatformActivationScope).
+    const sharedSamlFacadeScope =
+      options.expectedActiveVersionId !== undefined &&
+      isRecord(activationScope) &&
+      Object.keys(activationScope).length === 2 &&
+      activationScope.protocol === 'saml' &&
+      activationScope.role === 'idp';
+    if (tenantId === PLATFORM_MAPPING_TENANT_ID && !sharedSamlFacadeScope) {
+      // Legacy platform OIDC activations stay empty. The facade's SAML scope still applies to
+      // every tenant and SP; only the protocol and release role are constrained.
       const normalized = normalizePlatformActivationScope(input.activationScope, tenantId);
       if ('violation' in normalized) throw badRequest(normalized.violation);
       activationScope = normalized.scope;
@@ -5654,8 +6533,11 @@ export class IdentityMappingControlPlaneRepository {
         id: string;
         notification_event_id: string;
         state: string;
+        category: string;
+        event_type: string;
+        severity: string;
       }>(
-        `SELECT s.id, s.notification_event_id, s.state
+        `SELECT s.id, s.notification_event_id, s.state, e.category, e.event_type, e.severity
            FROM operational_notification_states s
            JOIN internal_notification_events e ON e.id = s.notification_event_id
           WHERE e.tenant_id = ? AND e.deduplication_key = ?
@@ -5663,6 +6545,21 @@ export class IdentityMappingControlPlaneRepository {
         [tenantId, deduplicationKey]
       );
       if (existing) {
+        // An event raised before notices existed (or whose notice was not written) gets one now,
+        // from what was stored; a resolved one stays closed.
+        if (existing.state !== 'resolved') {
+          await raiseInternalEventConsoleNotice(
+            this.adapter,
+            {
+              id: existing.notification_event_id,
+              tenant_id: tenantId,
+              category: existing.category as InternalNotificationEventCategory,
+              event_type: existing.event_type,
+              severity: existing.severity as InternalNotificationEventSeverity,
+            },
+            'tenant'
+          );
+        }
         return {
           id: existing.id,
           tenantId,
@@ -5715,6 +6612,17 @@ export class IdentityMappingControlPlaneRepository {
         now,
       ]
     );
+    await raiseInternalEventConsoleNotice(
+      this.adapter,
+      {
+        id: notificationEventId,
+        tenant_id: tenantId,
+        category: input.category as InternalNotificationEventCategory,
+        event_type: input.eventType,
+        severity: input.severity as InternalNotificationEventSeverity,
+      },
+      'tenant'
+    );
     return {
       id: stateId,
       tenantId,
@@ -5737,14 +6645,27 @@ export class IdentityMappingControlPlaneRepository {
     const existing = await this.adapter.queryOne<{
       id: string;
       state: string;
-    }>('SELECT id, state FROM operational_notification_states WHERE tenant_id = ? AND id = ?', [
-      tenantId,
-      stateId,
-    ]);
+      notification_event_id: string;
+    }>(
+      `SELECT id, state, notification_event_id FROM operational_notification_states
+        WHERE tenant_id = ? AND id = ?`,
+      [tenantId, stateId]
+    );
     if (!existing) {
       throw notFound('notification state not found');
     }
+    const now = this.now();
+    // A resolved state takes its console notice with it, in the same batch.
+    const closeNotice = {
+      // Only this tenant's notice of the event, whatever the event row says.
+      sql: `UPDATE admin_notices SET resolved_at = ?, resolved_by = 'system'
+             WHERE source_ref = ? AND resolved_at IS NULL
+               AND scope_type = 'tenant' AND tenant_id = ?`,
+      params: [now, existing.notification_event_id, tenantId],
+    };
     if (existing.state === input.state) {
+      // A retry of a resolve also closes a notice that was left open.
+      if (input.state === 'resolved') await this.adapter.batch([closeNotice]);
       return {
         id: stateId,
         state: input.state,
@@ -5752,16 +6673,15 @@ export class IdentityMappingControlPlaneRepository {
       };
     }
 
-    const now = this.now();
-    await this.adapter.execute(
-      `UPDATE operational_notification_states
+    const update = {
+      sql: `UPDATE operational_notification_states
           SET state = ?,
               assigned_to = ?,
               acknowledged_at = CASE WHEN ? = 'acknowledged' THEN ? ELSE acknowledged_at END,
               resolved_at = CASE WHEN ? = 'resolved' THEN ? ELSE resolved_at END,
               updated_at = ?
-        WHERE tenant_id = ? AND id = ?`,
-      [
+        WHERE tenant_id = ? AND id = ? AND state <> 'resolved'`,
+      params: [
         input.state,
         input.assignedTo ?? null,
         input.state,
@@ -5771,8 +6691,17 @@ export class IdentityMappingControlPlaneRepository {
         now,
         tenantId,
         stateId,
-      ]
-    );
+      ],
+    };
+    // Resolved is final: an acknowledgement that read the state before it was resolved changes
+    // nothing (the console's resolve, or another request, got there first).
+    const updated =
+      input.state === 'resolved'
+        ? (await this.adapter.batch([update, closeNotice]))[0]
+        : await this.adapter.execute(update.sql, update.params);
+    if ((updated?.rowsAffected ?? 0) === 0) {
+      return { id: stateId, state: 'resolved', idempotent: true };
+    }
     return {
       id: stateId,
       previousState: existing.state,
@@ -5787,25 +6716,50 @@ export class IdentityMappingControlPlaneRepository {
     if (input.metadata) {
       assertNoSensitiveMetadata(input.metadata, 'metadata');
     }
-    return this.requireCore().transaction((tx) => this.upsertGroup(tenantId, input, tx));
+    const group = await this.requireCore().transaction((tx) =>
+      this.upsertGroup(tenantId, input, tx)
+    );
+    // The upsert may have rewritten an existing group's parent (on D1 the statements of this
+    // transaction run one by one, so even a concurrent change can have been overwritten): the
+    // tenant's cached claims are invalidated after every committed group write.
+    await this.bumpTenantClaims(tenantId);
+    return group;
   }
 
   private async upsertGroup(
     tenantId: string,
     input: CreateGroupRequest,
-    executor: SqlQueryExecutor
+    executor: TransactionContext
   ) {
     const now = this.now();
     const id = createId('group');
-    await executor.execute(
+    await lockGroupCatalog(executor, tenantId, this.requireCore().getType());
+    const current = await executor.queryOne<{ id: string; parent_group_id: string | null }>(
+      'SELECT id, parent_group_id FROM "groups" WHERE tenant_id=? AND group_key=?',
+      [tenantId, input.groupKey]
+    );
+    const parentChanged = (current?.parent_group_id ?? null) !== (input.parentGroupId ?? null);
+    if (parentChanged) {
+      if (current) await this.requireGroupDelegation(tenantId, current.id, executor, 'remove');
+      if (input.parentGroupId)
+        await this.requireGroupDelegation(tenantId, input.parentGroupId, executor);
+    }
+    const parent = groupParentCondition(tenantId, input.parentGroupId ?? null, {
+      key: input.groupKey,
+    });
+    const saved = await executor.execute(
       `INSERT INTO "groups" (
         id, tenant_id, group_key, display_name, description, parent_group_id,
         lifecycle_state, metadata_json, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE ${parent.sql}
       ON CONFLICT(tenant_id, group_key) DO UPDATE SET
         display_name = excluded.display_name,
         description = excluded.description,
-        parent_group_id = excluded.parent_group_id,
+        ${
+          // Only a request that passed the delegation check above may move the group; an
+          // "unchanged" parent is left alone so a concurrent detach is not written back.
+          parentChanged ? 'parent_group_id = excluded.parent_group_id,' : ''
+        }
         metadata_json = excluded.metadata_json,
         updated_at = excluded.updated_at`,
       [
@@ -5819,8 +6773,10 @@ export class IdentityMappingControlPlaneRepository {
         input.metadata ? stableJson(input.metadata) : null,
         now,
         now,
+        ...parent.params,
       ]
     );
+    if (!saved.rowsAffected) throw badRequest('invalid parent group');
     const group = await executor.queryOne<{
       id: string;
       group_key: string;
@@ -5837,90 +6793,207 @@ export class IdentityMappingControlPlaneRepository {
     };
   }
 
+  private async requireGroupDelegation(
+    tenantId: string,
+    groupId: string,
+    executor: Pick<TransactionContext, 'query'> = this.requireCore(),
+    change: MembershipChange = 'add'
+  ) {
+    if (!(await canManageGroupMembership(executor, tenantId, this.adminAuth, groupId, change)))
+      throw forbidden('role delegation denied');
+  }
+
+  /** Cached RBAC claims of the subject are left behind by a membership change. */
+  private async invalidateSubjectClaims(tenantId: string, subjectId: string) {
+    const cache = this.logEnvironment?.REBAC_CACHE;
+    if (cache) await invalidateSubjectRBACCache(cache, tenantId, subjectId);
+  }
+
+  /** Cached RBAC claims of every member change when a group's place in the tree changes. */
+  private async bumpTenantClaims(tenantId: string) {
+    const cache = this.logEnvironment?.REBAC_CACHE;
+    if (cache) await bumpTenantRBACCacheVersion(cache, tenantId);
+  }
+
   async createGroupMembership(tenantId: string, input: CreateGroupMembershipRequest) {
     validateRequiredString(input.groupId, 'groupId');
     if (!input.subjectId && !input.accountId) {
       throw badRequest('subjectId or accountId is required');
     }
-    return this.requireCore().transaction((tx) => this.upsertGroupMembership(tenantId, input, tx));
-  }
-
-  private async upsertGroupMembership(
-    tenantId: string,
-    input: CreateGroupMembershipRequest,
-    executor: SqlQueryExecutor
-  ) {
-    const now = this.now();
-    const id = createId('group_membership');
-    const existing = await executor.queryOne<{ id: string }>(
-      `SELECT id
-         FROM group_memberships
-        WHERE tenant_id = ?
-          AND group_id = ?
-          AND subject_id IS ?
-          AND account_id IS ?
-          AND membership_type = ?
-        LIMIT 1`,
-      [
-        tenantId,
-        input.groupId,
-        input.subjectId ?? null,
-        input.accountId ?? null,
-        input.membershipType ?? 'member',
-      ]
-    );
-    if (existing) {
-      await executor.execute(
-        `UPDATE group_memberships
-            SET assignment_source = ?,
-                lifecycle_state = ?,
-                updated_at = ?
-          WHERE tenant_id = ? AND id = ?`,
-        [input.assignmentSource ?? 'manual', 'active', now, tenantId, existing.id]
-      );
-    } else {
-      await executor.execute(
-        `INSERT INTO group_memberships (
-          id, tenant_id, group_id, subject_id, account_id, membership_type,
-          assignment_source, lifecycle_state, starts_at, expires_at, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [
-          id,
-          tenantId,
-          input.groupId,
-          input.subjectId ?? null,
-          input.accountId ?? null,
-          input.membershipType ?? 'member',
-          input.assignmentSource ?? 'manual',
-          'active',
-          null,
-          null,
-          now,
-          now,
-        ]
-      );
-    }
-    const assignmentId = existing?.id ?? id;
-    await this.recordAssignmentOwnership(
-      tenantId,
-      {
+    // The admin adding a member must be allowed to delegate every role the group carries. A
+    // provisioning rule writes memberships without an admin; its author passed this check when
+    // the rule was created (createProvisioningAssignmentRule).
+    await this.requireGroupDelegation(tenantId, input.groupId);
+    // The membership is on the subject's account database and its ownership on the tenant
+    // metadata database: the row first (an idempotent upsert on its unique key), then the
+    // ownership record, so a retry after a failed second step finds the same row.
+    const membership = await this.writeSubjectMembership(tenantId, input);
+    try {
+      await this.recordAssignmentOwnership(tenantId, {
         assignmentType: 'group_membership',
-        assignmentId,
+        assignmentId: membership.id,
         sourceId: input.assignmentSource ?? 'manual',
         ownershipPolicy: input.ownershipPolicy ?? 'manual',
         revokePolicy: input.revokePolicy ?? 'review',
         protectedUntil: input.protectedUntil ?? null,
-      },
-      executor
-    );
+      });
+    } catch (error) {
+      await this.undoSubjectMembership(tenantId, membership);
+      throw error;
+    }
     return {
-      id: assignmentId,
+      id: membership.id,
       tenantId,
       groupId: input.groupId,
-      subjectId: input.subjectId ?? null,
+      subjectId: membership.subjectId,
       accountId: input.accountId ?? null,
       lifecycleState: 'active',
     };
+  }
+
+  /**
+   * The subject an account or subject id names, with its account database: from its account
+   * route (the Lookup directory), or, for `inactive`, from the tenant's user stores when the
+   * route refuses the account (suspended, locked). With both ids, the account decides and its
+   * subject must be `subjectId` (400 otherwise); a subject id alone must be the route's own user.
+   */
+  private async membershipAccount(
+    tenantId: string,
+    id: { subjectId?: string | null; accountId?: string | null },
+    options: { inactive: boolean } = { inactive: false }
+  ): Promise<MembershipAccount | null> {
+    const found = this.membershipAccounts
+      ? await this.membershipAccounts(tenantId, id, options)
+      : await this.routedMembershipAccount(tenantId, id, options);
+    if (found && id.subjectId && found.subjectId !== id.subjectId) {
+      if (id.accountId) throw badRequest('subjectId does not match accountId');
+      return null;
+    }
+    return found;
+  }
+
+  private async routedMembershipAccount(
+    tenantId: string,
+    id: { subjectId?: string | null; accountId?: string | null },
+    options: { inactive: boolean }
+  ): Promise<MembershipAccount | null> {
+    const env = this.requireLogEnvironment();
+    const value = id.accountId ?? id.subjectId;
+    if (!value) return null;
+    try {
+      const route = await resolveAccountDataContext(env, { tenantId, accountId: value });
+      return {
+        subjectId: route.legacyUserId,
+        accountId: route.accountId,
+        account: ensureDatabaseAdapter(route.coreDb, 'identity-mapping-membership-account'),
+      };
+    } catch (error) {
+      if (options.inactive && isInactiveAccountRouteError(error)) {
+        // The account decides when given; its subject is compared with subjectId afterwards (400).
+        const userId = id.accountId ? id.accountId.replace(/^account:/u, '') : value;
+        const account = await accountStoreHolding(env, tenantId, userId);
+        const row = account
+          ? await account.queryOne<{ id: string }>(
+              `SELECT id FROM identity_accounts WHERE tenant_id = ? AND legacy_user_id = ?
+                AND lifecycle_state <> 'deleted' LIMIT 1`,
+              [tenantId, userId]
+            )
+          : null;
+        if (!account || !row) return null;
+        if (id.accountId && row.id !== id.accountId && row.id !== `account:${id.accountId}`)
+          return null;
+        return { subjectId: userId, accountId: row.id, account };
+      }
+      if (
+        error instanceof Error &&
+        [
+          'account_data_route_not_found',
+          'account_data_account_id_invalid',
+          'lookup_destination_revalidation_failed',
+        ].includes(error.message)
+      )
+        return null;
+      throw error;
+    }
+  }
+
+  /**
+   * Writes (or reactivates) the membership row on the subject's account database, where every
+   * reader (resolveSubjectGroups, launchers, claims) looks, and drops the subject's cached RBAC
+   * claims. The upsert is keyed on (tenant, group, subject, source, source_ref), so writing it
+   * again finds the same row and id. The group must exist in the tenant metadata database.
+   */
+  private async writeSubjectMembership(
+    tenantId: string,
+    input: CreateGroupMembershipRequest
+  ): Promise<WrittenMembership> {
+    const target = await this.membershipAccount(tenantId, input);
+    if (!target) throw badRequest('account has no routable subject');
+    const { subjectId, account } = target;
+    if (this.adminAuth?.userId === subjectId)
+      throw forbidden('an administrator cannot add themself to a group');
+    const sourceId = input.assignmentSource ?? 'manual';
+    const separator = sourceId.indexOf(':');
+    const source = separator < 0 ? sourceId : sourceId.slice(0, separator);
+    // A SCIM membership with no reference is the tenant's shared SCIM provisioning domain, the
+    // rows SCIM /Groups reads and writes (scim-groups.ts), not a row of its own.
+    const sourceRef =
+      input.sourceRef ??
+      (separator >= 0 ? sourceId.slice(separator + 1) : source === 'scim' ? SCIM_SOURCE_REF : '');
+    if (!isMembershipSource(source)) throw badRequest('invalid membership source');
+    let written: { id: string; updatedAt: number; changed: boolean };
+    try {
+      written = await writeGroupMembership(
+        { metadata: this.requireCore(), account },
+        tenantId,
+        subjectId,
+        { groupId: input.groupId, source, sourceRef }
+      );
+    } catch (error) {
+      if (error instanceof Error && error.message === 'group_not_found')
+        throw notFound('group not found');
+      // The shared writer refused: the group hands out a role below its wildcard tier.
+      if (isRoleTierBelowWildcardError(error)) throw roleTierBelowWildcard();
+      throw error;
+    }
+    // From here the row this request wrote is revocable: a failure of anything after the upsert
+    // takes it back (undoSubjectMembership).
+    const membership: WrittenMembership = {
+      ...target,
+      id: written.id,
+      groupId: input.groupId,
+      source,
+      sourceRef,
+      stamp: written.updatedAt,
+      changed: written.changed,
+    };
+    try {
+      await this.invalidateSubjectClaims(tenantId, subjectId);
+    } catch (error) {
+      await this.undoSubjectMembership(tenantId, membership);
+      throw error;
+    }
+    return membership;
+  }
+
+  /**
+   * Takes back a membership this request made or reactivated whose ownership step did not commit
+   * (the rule changed meanwhile, or a step failed): only while the row is still in the state this
+   * request stamped (`updated_at`), so a later successful write of it is never revoked, and not a
+   * row that was active before. Best effort; a retry of the request writes it again.
+   */
+  private async undoSubjectMembership(tenantId: string, membership: WrittenMembership) {
+    if (!membership.changed) return;
+    try {
+      await membership.account.execute(
+        `UPDATE group_memberships SET lifecycle_state='revoked', updated_at=?
+          WHERE tenant_id=? AND id=? AND updated_at=? AND lifecycle_state='active'`,
+        [Math.floor(this.now() / 1000), tenantId, membership.id, membership.stamp]
+      );
+      await this.invalidateSubjectClaims(tenantId, membership.subjectId);
+    } catch {
+      // The request fails anyway; the row stays for its retry.
+    }
   }
 
   async grantEntitlement(tenantId: string, input: GrantEntitlementRequest) {
@@ -6033,6 +7106,7 @@ export class IdentityMappingControlPlaneRepository {
       throw badRequest('condition must be an object');
     }
     assertNoReviewPayloadRawIdentifiers(input.condition, 'condition');
+    if (input.targetType === 'group') await this.requireGroupDelegation(tenantId, input.targetId);
     return this.insertProvisioningAssignmentRule(tenantId, input, this.requireCore());
   }
 
@@ -6112,6 +7186,17 @@ export class IdentityMappingControlPlaneRepository {
       traceRef: input.dryRun ? `dry-run:${ruleId}` : `rule:${ruleId}`,
     });
     if (evaluation.matched && !input.dryRun) {
+      // The author of the rule passed this check when creating it; an admin applying it by hand
+      // must pass it too (an internal run has no admin and relies on the author's check).
+      if (rule.target_type === 'group' && this.adminAuth)
+        await this.requireGroupDelegation(tenantId, rule.target_id);
+      // A group rule writes in two databases, in this order:
+      //   (a) the membership row on the subject's account database (applyProvisioningAssignment,
+      //       an upsert on its unique key, which also drops the subject's cached claims);
+      //   (b) the ownership record and the audit event on the tenant metadata database, in one
+      //       batch guarded by the rule still being what was evaluated.
+      // A retry after a failure in (b) upserts the same row in (a) and completes (b). When (b)
+      // does not commit, a row (a) newly made or reactivated is revoked again (best effort).
       const plan = this.corePlan();
       const assignment = await this.applyProvisioningAssignment(
         tenantId,
@@ -6119,7 +7204,7 @@ export class IdentityMappingControlPlaneRepository {
         input,
         plan.executor
       );
-      const targetTable = rule.target_type === 'group' ? 'group_memberships' : 'entitlements';
+      const membership = 'membership' in assignment ? assignment.membership : null;
       const assignmentType = rule.target_type === 'group' ? 'group_membership' : rule.target_type;
       const sourceId = rule.target_type === 'group' ? `rule:${rule.id}` : rule.id;
       const ruleGuard: LogIcebergSqlGuard = {
@@ -6133,11 +7218,21 @@ export class IdentityMappingControlPlaneRepository {
           rule.priority,
         ],
       };
-      const targetGuard: LogIcebergSqlGuard = {
-        where: `EXISTS(SELECT 1 FROM ${targetTable} WHERE tenant_id=? AND id=? AND lifecycle_state='active')`,
-        params: [tenantId, assignment.id],
-      };
-      const prepared = await this.prepareCoreEvent(tenantId, event);
+      // The membership row is on the account database, out of reach of this batch's guard; an
+      // entitlement is in the metadata database and must still be active.
+      const targetGuard: LogIcebergSqlGuard = membership
+        ? { where: '1=1', params: [] }
+        : {
+            where: `EXISTS(SELECT 1 FROM entitlements WHERE tenant_id=? AND id=? AND lifecycle_state='active')`,
+            params: [tenantId, assignment.id],
+          };
+      let prepared: Awaited<ReturnType<IdentityMappingControlPlaneRepository['prepareCoreEvent']>>;
+      try {
+        prepared = await this.prepareCoreEvent(tenantId, event);
+      } catch (error) {
+        if (membership) await this.undoSubjectMembership(tenantId, membership);
+        throw error;
+      }
       if (prepared.state === 'committed' || prepared.state === 'published') {
         await prepared.dispatch();
       } else {
@@ -6163,8 +7258,35 @@ export class IdentityMappingControlPlaneRepository {
             sourceId,
           ],
         };
-        await this.requireCore().batch(prepared.wrapBusinessBatch(statements, predicate));
-        await this.finishCoreEvent(prepared);
+        let batchError: Error | null = null;
+        try {
+          await this.requireCore().batch(prepared.wrapBusinessBatch(statements, predicate));
+        } catch (error) {
+          // The batch may still have committed (a lost response): its publication tells.
+          batchError = error instanceof Error ? error : new Error(String(error));
+        }
+        const state = await this.coreEventState(prepared);
+        if (state === 'unknown') {
+          // Neither committed nor not: the membership is left for the retry to settle.
+          createLogger({ tenantId })
+            .module('IDENTITY-MAPPING')
+            .warn('Provisioning assignment commit outcome unknown', {
+              ruleId: rule.id,
+              publicationId: prepared.publicationId,
+              membershipId: membership?.id,
+            });
+          throw new IdentityMappingControlPlaneError(
+            'the assignment commit outcome is unknown; retry the request',
+            500,
+            'commit_outcome_unknown'
+          );
+        }
+        if (state === 'not_committed') {
+          if (membership) await this.undoSubjectMembership(tenantId, membership);
+          if (batchError) throw batchError;
+          throw conflict('business state changed before log publication');
+        }
+        await prepared.dispatch();
       }
     } else {
       await emitLogIcebergRow(this.requireLogEnvironment(), { tenantId, ...event });
@@ -6233,8 +7355,11 @@ export class IdentityMappingControlPlaneRepository {
       const existingDecision = await this.requireCore().queryOne<{
         decision: string;
         reason_codes_json: string | null;
+        subject_id: string | null;
+        account_id: string | null;
+        propagation_targets_json: string | null;
       }>(
-        `SELECT decision, reason_codes_json
+        `SELECT decision, reason_codes_json, subject_id, account_id, propagation_targets_json
            FROM external_lifecycle_signal_decisions
           WHERE tenant_id = ? AND signal_event_id = ?
           ORDER BY created_at DESC
@@ -6242,11 +7367,19 @@ export class IdentityMappingControlPlaneRepository {
         [tenantId, existingEvent.id]
       );
       if (existingDecision) {
+        // The first attempt may have stopped after the decision committed and before the row on
+        // the account database was revoked or the cache invalidated: the decision names the
+        // account and subject and the row state it saw, so the revocation is completed here.
+        const revocation =
+          existingDecision.decision === 'revoke' && input.targetType === 'group_membership'
+            ? await this.completeDecidedRevocation(tenantId, input.targetId, existingDecision)
+            : null;
         return {
           signalEventId: existingEvent.id,
           decision: existingDecision.decision,
           reasonCodes: parseJsonArray(existingDecision.reason_codes_json),
           idempotent: true,
+          ...(revocation === 'membership_changed' ? { notes: ['membership_changed'] } : {}),
         };
       }
     }
@@ -6269,6 +7402,15 @@ export class IdentityMappingControlPlaneRepository {
       params: [tenantId, signalEventId, now, ...ownershipGuard.params],
     };
     const decisionId = createId('external_lifecycle_signal_decision');
+    // Revoking a membership writes in two databases, in this order: (a) the event and the
+    // decision, which names the subject, on the metadata database in one guarded batch (refused,
+    // with nothing revoked, when the ownership changed meanwhile); then (b) the row on the
+    // subject's account database is revoked and the subject's cached claims dropped. A retry
+    // after a failure in (b) finds the decision and completes (b).
+    const membershipTarget =
+      decision.decision === 'revoke' && input.targetType === 'group_membership'
+        ? await this.lifecycleMembershipTarget(tenantId, input)
+        : null;
     const plan = this.corePlan();
     await plan.executor.execute(
       `INSERT INTO external_lifecycle_signal_events (id,tenant_id,source_type,source_id,source_event_id,source_timestamp,observed_at,binding_version,payload_ref,signal_type,dedupe_key,processing_state,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
@@ -6295,15 +7437,30 @@ export class IdentityMappingControlPlaneRepository {
         decisionId,
         tenantId,
         signalEventId,
-        input.subjectId ?? null,
-        input.accountId ?? null,
+        membershipTarget?.subjectId ?? input.subjectId ?? null,
+        membershipTarget?.accountId ?? input.accountId ?? null,
         decision.decision,
-        stableJson([{ targetType: input.targetType, targetId: input.targetId }]),
+        stableJson([
+          {
+            targetType: input.targetType,
+            targetId: input.targetId,
+            ...(membershipTarget
+              ? { membershipUpdatedAt: membershipTarget.observedUpdatedAt }
+              : {}),
+          },
+        ]),
         stableJson(decision.reasonCodes),
         now,
       ]
     );
-    await this.applyLifecycleSignalDecision(tenantId, input, decision, plan.executor, now);
+    await this.applyLifecycleSignalDecision(
+      tenantId,
+      input,
+      decision,
+      plan.executor,
+      now,
+      membershipTarget
+    );
     await plan.executor.execute(
       `UPDATE external_lifecycle_signal_events SET processing_state=?,updated_at=? WHERE tenant_id=? AND id=?`,
       ['processed', now, tenantId, signalEventId]
@@ -6331,8 +7488,13 @@ export class IdentityMappingControlPlaneRepository {
         created_at: now,
       },
     });
-    if (prepared.state === 'committed' || prepared.state === 'published') await prepared.dispatch();
-    else {
+    let revocation: DecidedRevocation | null = null;
+    if (prepared.state === 'committed' || prepared.state === 'published') {
+      // Already committed by an earlier attempt: (b) may still be owed.
+      if (membershipTarget)
+        revocation = await this.revokeDecidedMembership(tenantId, membershipTarget);
+      await prepared.dispatch();
+    } else {
       const firstGuard = {
         where: `(${ownershipGuard.where}) AND NOT EXISTS(SELECT 1 FROM external_lifecycle_signal_events WHERE tenant_id=? AND source_type=? AND source_id=? AND dedupe_key=?)`,
         params: [...ownershipGuard.params, tenantId, input.sourceType, input.sourceId, dedupeKey],
@@ -6355,9 +7517,20 @@ export class IdentityMappingControlPlaneRepository {
           }
         )
       );
-      await this.finishCoreEvent(prepared);
+      if (!(await this.coreEventCommitted(prepared)))
+        throw conflict('business state changed before log publication');
+      // (b), after the commit and before the log dispatch, whose failure must not leave the
+      // membership or its cached roles in place.
+      if (membershipTarget)
+        revocation = await this.revokeDecidedMembership(tenantId, membershipTarget);
+      await prepared.dispatch();
     }
-    return { signalEventId, decision: decision.decision, reasonCodes: decision.reasonCodes };
+    return {
+      signalEventId,
+      decision: decision.decision,
+      reasonCodes: decision.reasonCodes,
+      ...(revocation === 'membership_changed' ? { notes: ['membership_changed'] } : {}),
+    };
   }
 
   async createKeyRegistry(tenantId: string, input: CreateKeyRegistryRequest) {
@@ -6629,7 +7802,11 @@ export class IdentityMappingControlPlaneRepository {
     return { keyRegistryId, recorded: true };
   }
 
-  async createFederationTrustSource(tenantId: string, input: CreateFederationTrustSourceRequest) {
+  async createFederationTrustSource(
+    tenantId: string,
+    input: CreateFederationTrustSourceRequest,
+    beforeWrite?: () => Promise<void>
+  ) {
     validateRequiredString(input.sourceType, 'sourceType');
     validateRequiredString(input.sourceKey, 'sourceKey');
     validateRequiredString(input.displayName, 'displayName');
@@ -6645,7 +7822,9 @@ export class IdentityMappingControlPlaneRepository {
       validateSAMLFederationProtocolPayload(input.protocolPayload);
     }
     const protocolPayload = input.protocolPayload
-      ? resetSAMLFederationPollingRuntimeState(input.protocolPayload)
+      ? resetSAMLFederationPollingRuntimeState(
+          normalizeSAMLFederationProtocolPayload(input.protocolPayload)
+        )
       : undefined;
     if (input.anchors !== undefined && !Array.isArray(input.anchors)) {
       throw badRequest('anchors must be an array');
@@ -6653,10 +7832,18 @@ export class IdentityMappingControlPlaneRepository {
     if (input.scopeBindings !== undefined && !Array.isArray(input.scopeBindings)) {
       throw badRequest('scopeBindings must be an array');
     }
+    for (const anchor of input.anchors ?? []) {
+      validateRequiredString(anchor.anchorType, 'anchor.anchorType');
+      validateRequiredString(anchor.anchorHash, 'anchor.anchorHash');
+    }
+    for (const binding of input.scopeBindings ?? []) {
+      validateRequiredString(binding.scopeType, 'scopeBinding.scopeType');
+    }
     const now = this.now();
     const sourceId = createId('federation_trust_source');
     const trustContext = buildSAMLFederationTrustContext(input, protocolPayload);
     const snapshotHash = await hashStableJson(trustContext);
+    await beforeWrite?.();
     await this.adapter.transaction(async (tx) => {
       await tx.execute(
         `INSERT INTO federation_trust_sources (
@@ -6748,7 +7935,8 @@ export class IdentityMappingControlPlaneRepository {
   async updateFederationTrustSource(
     tenantId: string,
     trustSourceId: string,
-    input: UpdateFederationTrustSourceRequest
+    input: UpdateFederationTrustSourceRequest,
+    beforeWrite?: () => Promise<void>
   ) {
     validateRequiredString(trustSourceId, 'trustSourceId');
     validateRequiredString(input.sourceType, 'sourceType');
@@ -6765,8 +7953,10 @@ export class IdentityMappingControlPlaneRepository {
       assertNoSensitiveMetadata(input.protocolPayload, 'protocolPayload');
       validateSAMLFederationProtocolPayload(input.protocolPayload);
     }
-    const protocolPayload = input.protocolPayload
-      ? resetSAMLFederationPollingRuntimeState(input.protocolPayload)
+    const requestedPayload = input.protocolPayload
+      ? resetSAMLFederationPollingRuntimeState(
+          normalizeSAMLFederationProtocolPayload(input.protocolPayload)
+        )
       : undefined;
     if (input.anchors !== undefined && !Array.isArray(input.anchors)) {
       throw badRequest('anchors must be an array');
@@ -6786,13 +7976,15 @@ export class IdentityMappingControlPlaneRepository {
     }
 
     const now = this.now();
-    const trustContext = buildSAMLFederationTrustContext(input, protocolPayload);
+    const trustContext = buildSAMLFederationTrustContext(input, requestedPayload);
     const snapshotHash = await hashStableJson(trustContext);
     const current = await this.adapter.queryOne<{
       updated_at: number;
+      protocol_payload_json: string | null;
       snapshot_hash: string | null;
     }>(
       `SELECT source.updated_at,
+              source.protocol_payload_json,
               (
                 SELECT snapshot.snapshot_hash
                   FROM federation_trust_context_snapshots snapshot
@@ -6810,7 +8002,28 @@ export class IdentityMappingControlPlaneRepository {
       throw conflict('federation trust source was modified by another operation');
     }
     const trustContextChanged = current.snapshot_hash !== snapshotHash;
+    // The same trust context keeps its fetch history; a new one starts stale, as on create.
+    const protocolPayload =
+      requestedPayload && !trustContextChanged
+        ? carrySAMLFederationPollingRuntimeState(requestedPayload, current.protocol_payload_json)
+        : requestedPayload;
+    const previousExceptions = parseFederationExceptions(current.protocol_payload_json);
+    const nextExceptions = parseFederationExceptions(protocolPayload ?? null);
+    const exceptionsChange = {
+      added: nextExceptions.excludedEntityIds.filter(
+        (entityId) => !previousExceptions.excludedEntityIds.includes(entityId)
+      ),
+      removed: previousExceptions.excludedEntityIds.filter(
+        (entityId) => !nextExceptions.excludedEntityIds.includes(entityId)
+      ),
+    };
+    const previousSelection = parseFederationIdPSelection(current.protocol_payload_json);
+    const nextSelection = parseFederationIdPSelection(protocolPayload ?? null);
+    const idpSelectionChanged =
+      previousSelection.mode !== nextSelection.mode ||
+      previousSelection.discoveryServiceUrl !== nextSelection.discoveryServiceUrl;
     const writeTime = Math.max(now, input.expectedUpdatedAt + 1);
+    await beforeWrite?.();
     await this.adapter.transaction(async (tx) => {
       const sourceUpdate = await tx.execute(
         `UPDATE federation_trust_sources
@@ -6930,12 +8143,20 @@ export class IdentityMappingControlPlaneRepository {
       lifecycleState,
       snapshotHash,
       updatedAt: writeTime,
+      trustContextChanged,
+      exceptionsChange,
+      idpSelectionChanged,
     };
   }
 
-  async deleteFederationTrustSource(tenantId: string, trustSourceId: string) {
+  async deleteFederationTrustSource(
+    tenantId: string,
+    trustSourceId: string,
+    beforeWrite?: () => Promise<void>
+  ) {
     validateRequiredString(trustSourceId, 'trustSourceId');
     await this.ensureFederationTrustSource(tenantId, trustSourceId);
+    await beforeWrite?.();
     const now = this.now();
     await this.adapter.transaction(async (tx) => {
       const retirement = await tx.execute(
@@ -7003,36 +8224,438 @@ export class IdentityMappingControlPlaneRepository {
   }
 
   async listFederationTrustSources(tenantId: string) {
-    const rows = await this.adapter.query<{
-      id: string;
-      source_type: string;
-      source_key: string;
-      display_name: string;
-      lifecycle_state: string;
-      protocol_payload_json: string | null;
-      created_at: number;
-      updated_at: number;
-    }>(
+    const rows = await this.adapter.query<FederationTrustSourceRow>(
       `SELECT id, source_type, source_key, display_name, lifecycle_state,
-              protocol_payload_json, created_at, updated_at
+              protocol_payload_json, active_metadata_document_id, created_at, updated_at
          FROM federation_trust_sources
         WHERE tenant_id = ?
         ORDER BY updated_at DESC`,
       [tenantId]
     );
-    return rows.map((row) => ({
-      id: row.id,
+    const statuses = await this.federationTrustSourceStatuses(
       tenantId,
-      sourceType: row.source_type,
-      sourceKey: row.source_key,
-      displayName: row.display_name,
-      lifecycleState: row.lifecycle_state,
-      protocolPayload: row.protocol_payload_json
-        ? parseJsonObject(row.protocol_payload_json, {})
-        : null,
-      createdAt: row.created_at,
-      updatedAt: row.updated_at,
+      rows.map((row) => row.id)
+    );
+    return rows.map((row) => ({
+      ...mapFederationTrustSourceRow(tenantId, row),
+      status: statuses.get(row.id) ?? federationTrustSourceStatus(row, null, 0),
     }));
+  }
+
+  /** One source with its status, or 404. */
+  async getFederationTrustSource(tenantId: string, trustSourceId: string) {
+    validateRequiredString(trustSourceId, 'trustSourceId');
+    const row = await this.adapter.queryOne<FederationTrustSourceRow>(
+      `SELECT id, source_type, source_key, display_name, lifecycle_state,
+              protocol_payload_json, active_metadata_document_id, created_at, updated_at
+         FROM federation_trust_sources
+        WHERE tenant_id = ? AND id = ?`,
+      [tenantId, trustSourceId]
+    );
+    if (!row) throw notFound('federation trust source not found');
+    const statuses = await this.federationTrustSourceStatuses(tenantId, [row.id]);
+    return {
+      federationTrustSource: mapFederationTrustSourceRow(tenantId, row),
+      status: statuses.get(row.id) ?? federationTrustSourceStatus(row, null, 0),
+    };
+  }
+
+  /**
+   * The entities of a source's active (verified) document, one page at a time. Search is a
+   * substring match on the display name and entityID; the page is keyed by name then entityID so
+   * a page never repeats or skips a row while the inventory stays the same.
+   */
+  async listFederationTrustSourceEntities(
+    tenantId: string,
+    trustSourceId: string,
+    query: FederationTrustSourceEntitiesQuery
+  ): Promise<FederationTrustSourceEntitiesPage> {
+    validateRequiredString(trustSourceId, 'trustSourceId');
+    const limit = Math.min(
+      Math.max(Number.isInteger(query.limit) ? (query.limit as number) : 50, 1),
+      FEDERATION_ENTITY_PAGE_MAX
+    );
+    const q = (query.q ?? '').trim().slice(0, FEDERATION_ENTITY_SEARCH_MAX_LENGTH);
+    if (query.role !== undefined && !FEDERATION_ENTITY_ROLE_FILTERS.has(query.role)) {
+      throw badRequest('role must be saml_idp, saml_sp or ambiguous');
+    }
+    if (query.state !== undefined && !FEDERATION_ENTITY_STATE_FILTERS.has(query.state)) {
+      throw badRequest('state must be participating, excluded or explicit');
+    }
+    if (query.sort !== undefined && !FEDERATION_ENTITY_SORTS.has(query.sort)) {
+      throw badRequest('sort must be name or entityId');
+    }
+    if (query.direction !== undefined && !FEDERATION_ENTITY_DIRECTIONS.has(query.direction)) {
+      throw badRequest('direction must be asc or desc');
+    }
+    const keywords = normalizeFederationEntityKeywords(query.keywords);
+    const sortByEntityId = query.sort === 'entityId';
+    const descending = query.direction === 'desc';
+    const cursor = decodeFederationEntityCursor(query.cursor);
+    const source = await this.adapter.queryOne<FederationTrustSourceRow>(
+      `SELECT id, source_type, source_key, display_name, lifecycle_state,
+              protocol_payload_json, active_metadata_document_id, created_at, updated_at
+         FROM federation_trust_sources
+        WHERE tenant_id = ? AND id = ?`,
+      [tenantId, trustSourceId]
+    );
+    if (!source) throw notFound('federation trust source not found');
+    const { excludedEntityIds } = parseFederationExceptions(source.protocol_payload_json);
+    const policy = parseFederationRuntimeResolutionPolicy(source.protocol_payload_json);
+    const explicit = await this.explicitSamlProvidersByEntityId(tenantId);
+    if (!source.active_metadata_document_id) {
+      return { items: [], nextCursor: null, total: 0, explicitLookupAvailable: explicit !== null };
+    }
+
+    const where: string[] = ['e.tenant_id = ?', 'e.metadata_document_id = ?'];
+    const params: unknown[] = [tenantId, source.active_metadata_document_id];
+    if (q) {
+      const like = `%${escapeLike(q)}%`;
+      where.push(`(e.display_name LIKE ? ESCAPE '\\' OR e.entity_id LIKE ? ESCAPE '\\')`);
+      params.push(like, like);
+    }
+    if (query.role === 'ambiguous') {
+      where.push(`e.entity_role = 'ambiguous'`);
+    } else if (query.role) {
+      where.push(`e.entity_role IN (?, 'ambiguous')`);
+      params.push(query.role);
+    }
+    if (keywords.length > 0) {
+      where.push(
+        `EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(e.summary_json) THEN e.summary_json ELSE '{}' END, '$.keywords') k
+                  WHERE k.value IN (SELECT value FROM json_each(?)))`
+      );
+      params.push(JSON.stringify(keywords));
+    }
+    if (query.state === 'excluded') {
+      where.push(`e.entity_id IN (SELECT value FROM json_each(?))`);
+      params.push(JSON.stringify(excludedEntityIds));
+    } else if (query.state === 'participating') {
+      where.push(`e.entity_id NOT IN (SELECT value FROM json_each(?))`);
+      params.push(JSON.stringify(excludedEntityIds));
+    } else if (query.state === 'explicit') {
+      // An entity counts as explicit in a role when a provider of that role has its entityID;
+      // a role filter narrows that to the role asked for.
+      const idpIds = query.role === 'saml_sp' || !explicit ? [] : [...explicit.idp.keys()];
+      const spIds = query.role === 'saml_idp' || !explicit ? [] : [...explicit.sp.keys()];
+      where.push(
+        `((e.entity_role IN ('saml_idp', 'ambiguous') AND e.entity_id IN (SELECT value FROM json_each(?)))
+          OR (e.entity_role IN ('saml_sp', 'ambiguous') AND e.entity_id IN (SELECT value FROM json_each(?))))`
+      );
+      params.push(JSON.stringify(idpIds), JSON.stringify(spIds));
+    }
+    const baseWhere = where.join(' AND ');
+    const totalRow = await this.adapter.queryOne<{ total: number | string }>(
+      `SELECT COUNT(*) AS total FROM federation_metadata_entity_summaries e WHERE ${baseWhere}`,
+      params
+    );
+    const sortExpression = sortByEntityId ? 'e.entity_id' : 'COALESCE(e.display_name, e.entity_id)';
+    const comparison = descending ? '<' : '>';
+    const direction = descending ? 'DESC' : 'ASC';
+    const pageWhere = cursor
+      ? `${baseWhere} AND (${sortExpression} ${comparison} ? OR (${sortExpression} = ? AND e.entity_id ${comparison} ?))`
+      : baseWhere;
+    const pageParams = cursor
+      ? [...params, cursor.sortKey, cursor.sortKey, cursor.entityId]
+      : params;
+    const rows = await this.adapter.query<FederationEntitySummaryRow>(
+      `SELECT e.entity_id, e.entity_role, e.display_name, e.summary_json
+         FROM federation_metadata_entity_summaries e
+        WHERE ${pageWhere}
+        ORDER BY ${sortExpression} ${direction}, e.entity_id ${direction}
+        LIMIT ?`,
+      [...pageParams, limit + 1]
+    );
+    const page = rows.slice(0, limit);
+    const last = page.at(-1);
+    const items = page.map((row) => {
+      const summary = row.summary_json ? parseJsonObject(row.summary_json, {}) : {};
+      const categories = Array.isArray(summary.entityCategories)
+        ? summary.entityCategories.filter((item): item is string => typeof item === 'string')
+        : [];
+      const registrationAuthority =
+        typeof summary.registrationAuthority === 'string' ? summary.registrationAuthority : null;
+      const policyAllowed = policy
+        ? evaluateFederationRuntimePolicy(
+            { ...policy, excludedEntityIds: [] },
+            categories,
+            registrationAuthority,
+            row.entity_id
+          ).allowed
+        : false;
+      const role = normalizeFederationEntityRole(row.entity_role);
+      // A row of one role shows that role's provider. An ambiguous row shows the provider of the
+      // role filter when there is one, else the IdP's, else the SP's.
+      const wantsIdp = role !== 'saml_sp' && query.role !== 'saml_sp';
+      const wantsSp = role !== 'saml_idp' && query.role !== 'saml_idp';
+      const explicitIdp = wantsIdp ? (explicit?.idp.get(row.entity_id) ?? null) : null;
+      const explicitSp = wantsSp ? (explicit?.sp.get(row.entity_id) ?? null) : null;
+      const explicitProvider = explicitIdp
+        ? { id: explicitIdp, providerType: 'saml_idp' as const }
+        : explicitSp
+          ? { id: explicitSp, providerType: 'saml_sp' as const }
+          : null;
+      return {
+        entityId: row.entity_id,
+        role,
+        displayName: row.display_name,
+        logoUrl: typeof summary.logoUrl === 'string' ? summary.logoUrl : null,
+        registrationAuthority,
+        entityCategories: categories,
+        validUntil: typeof summary.validUntil === 'string' ? summary.validUntil : null,
+        excluded: excludedEntityIds.includes(row.entity_id),
+        policyAllowed,
+        explicitProviderId: explicitProvider?.id ?? null,
+        explicitProviderType: explicitProvider?.providerType ?? null,
+      } satisfies FederationTrustSourceEntityView;
+    });
+    return {
+      items,
+      nextCursor:
+        rows.length > limit && last
+          ? encodeFederationEntityCursor({
+              sortKey: sortByEntityId ? last.entity_id : (last.display_name ?? last.entity_id),
+              entityId: last.entity_id,
+            })
+          : null,
+      total: Number(totalRow?.total ?? 0),
+      explicitLookupAvailable: explicit !== null,
+    };
+  }
+
+  /**
+   * The keywords the entities of a source's active document carry, grouped by kind with how many
+   * entities carry each: what the entity list can be narrowed by. A role narrows it as it does the
+   * list (an entity of both roles counts under either).
+   */
+  async listFederationTrustSourceEntityKeywords(
+    tenantId: string,
+    trustSourceId: string,
+    query: { role?: string }
+  ): Promise<{ categories: FederationEntityKeywordCategory[] }> {
+    validateRequiredString(trustSourceId, 'trustSourceId');
+    if (query.role !== undefined && !FEDERATION_ENTITY_ROLE_FILTERS.has(query.role)) {
+      throw badRequest('role must be saml_idp, saml_sp or ambiguous');
+    }
+    const source = await this.adapter.queryOne<{ active_metadata_document_id: string | null }>(
+      `SELECT active_metadata_document_id
+         FROM federation_trust_sources
+        WHERE tenant_id = ? AND id = ?`,
+      [tenantId, trustSourceId]
+    );
+    if (!source) throw notFound('federation trust source not found');
+    if (!source.active_metadata_document_id) return { categories: [] };
+    const params: unknown[] = [tenantId, source.active_metadata_document_id];
+    let roleWhere = '';
+    if (query.role === 'ambiguous') {
+      roleWhere = ` AND e.entity_role = 'ambiguous'`;
+    } else if (query.role) {
+      roleWhere = ` AND e.entity_role IN (?, 'ambiguous')`;
+      params.push(query.role);
+    }
+    const rows = await this.adapter.query<{ keyword: string; count: number | string }>(
+      `SELECT k.value AS keyword, COUNT(*) AS count
+         FROM federation_metadata_entity_summaries e,
+              json_each(CASE WHEN json_valid(e.summary_json) THEN e.summary_json ELSE '{}' END, '$.keywords') k
+        WHERE e.tenant_id = ? AND e.metadata_document_id = ?${roleWhere}
+          AND typeof(k.value) = 'text'
+        GROUP BY k.value
+        ORDER BY count DESC, k.value ASC
+        LIMIT ?`,
+      [...params, FEDERATION_ENTITY_KEYWORD_FACET_MAX]
+    );
+    return {
+      categories: groupFederationEntityKeywords(
+        rows.map((row) => ({ keyword: row.keyword, count: Number(row.count) }))
+      ),
+    };
+  }
+
+  /**
+   * The attributes the service providers of a source's active document ask for, each with how many
+   * SPs ask for it and how many mark it required (an entity of both roles counts as an SP). The
+   * counts come from the lists kept with each entity summary at import.
+   */
+  async listFederationTrustSourceRequestedAttributes(
+    tenantId: string,
+    trustSourceId: string
+  ): Promise<FederationRequestedAttributes> {
+    validateRequiredString(trustSourceId, 'trustSourceId');
+    const source = await this.adapter.queryOne<{ active_metadata_document_id: string | null }>(
+      `SELECT active_metadata_document_id
+         FROM federation_trust_sources
+        WHERE tenant_id = ? AND id = ?`,
+      [tenantId, trustSourceId]
+    );
+    if (!source) throw notFound('federation trust source not found');
+    if (!source.active_metadata_document_id) return { attributes: [], spTotal: 0, spRead: 0 };
+    const documentId = source.active_metadata_document_id;
+    const [counts, rows] = await Promise.all([
+      this.adapter.queryOne<{ sp_total: number | string; sp_read: number | string | null }>(
+        `SELECT COUNT(*) AS sp_total,
+                SUM(CASE WHEN json_valid(summary_json)
+                          AND json_type(summary_json, '$.requestedAttributes') = 'array'
+                         THEN 1 ELSE 0 END) AS sp_read
+           FROM federation_metadata_entity_summaries
+          WHERE tenant_id = ? AND metadata_document_id = ?
+            AND entity_role IN ('saml_sp', 'ambiguous')`,
+        [tenantId, documentId]
+      ),
+      this.adapter.query<{
+        name: string;
+        friendly_name: string | null;
+        requested_by: number | string;
+        required_by: number | string;
+      }>(
+        `SELECT json_extract(a.value, '$.name') AS name,
+                MAX(json_extract(a.value, '$.friendlyName')) AS friendly_name,
+                COUNT(*) AS requested_by,
+                SUM(CASE WHEN json_extract(a.value, '$.required') IN (1, 'true') THEN 1 ELSE 0 END) AS required_by
+           FROM federation_metadata_entity_summaries e,
+                json_each(CASE WHEN json_valid(e.summary_json) THEN e.summary_json ELSE '{}' END, '$.requestedAttributes') a
+          WHERE e.tenant_id = ? AND e.metadata_document_id = ?
+            AND e.entity_role IN ('saml_sp', 'ambiguous')
+            AND typeof(json_extract(a.value, '$.name')) = 'text'
+          GROUP BY name
+          ORDER BY required_by DESC, requested_by DESC, name ASC
+          LIMIT ?`,
+        [tenantId, documentId, FEDERATION_REQUESTED_ATTRIBUTES_MAX]
+      ),
+    ]);
+    return {
+      attributes: rows.map((row) => ({
+        name: row.name,
+        friendlyName: row.friendly_name ?? null,
+        requestedBy: Number(row.requested_by),
+        requiredBy: Number(row.required_by),
+      })),
+      spTotal: Number(counts?.sp_total ?? 0),
+      spRead: Number(counts?.sp_read ?? 0),
+    };
+  }
+
+  /** The most recent refresh jobs of a source, newest first, with the entity-count change. */
+  async listFederationRefreshHistory(
+    tenantId: string,
+    trustSourceId: string,
+    limit?: number
+  ): Promise<FederationRefreshHistoryItem[]> {
+    validateRequiredString(trustSourceId, 'trustSourceId');
+    await this.ensureFederationTrustSource(tenantId, trustSourceId);
+    const bounded = Math.min(Math.max(Number.isInteger(limit) ? (limit as number) : 20, 1), 100);
+    const rows = await this.adapter.query<FederationRefreshJobRow>(
+      `SELECT id, status, refresh_mode, cursor_json, created_at, updated_at
+         FROM federation_metadata_refresh_jobs
+        WHERE tenant_id = ? AND trust_source_id = ?
+        ORDER BY created_at DESC, id DESC
+        LIMIT ?`,
+      [tenantId, trustSourceId, bounded]
+    );
+    const items = rows.map(mapFederationRefreshJobRow);
+    // Walk oldest to newest so each completed job compares with the completed one before it.
+    let previousCount: number | null = null;
+    for (let index = items.length - 1; index >= 0; index -= 1) {
+      const item = items[index];
+      if (item.status === 'completed' && item.entityCount !== null) {
+        item.entityCountDelta = previousCount === null ? null : item.entityCount - previousCount;
+        previousCount = item.entityCount;
+      }
+    }
+    return items;
+  }
+
+  private async federationTrustSourceStatuses(
+    tenantId: string,
+    sourceIds: string[]
+  ): Promise<Map<string, FederationTrustSourceStatus>> {
+    const statuses = new Map<string, FederationTrustSourceStatus>();
+    if (sourceIds.length === 0) return statuses;
+    const sources = await this.adapter.query<FederationTrustSourceRow>(
+      `SELECT id, source_type, source_key, display_name, lifecycle_state,
+              protocol_payload_json, active_metadata_document_id, created_at, updated_at
+         FROM federation_trust_sources
+        WHERE tenant_id = ? AND id IN (SELECT value FROM json_each(?))`,
+      [tenantId, JSON.stringify(sourceIds)]
+    );
+    const counts = await this.adapter.query<{ trust_source_id: string; total: number | string }>(
+      `SELECT s.id AS trust_source_id, COUNT(e.id) AS total
+         FROM federation_trust_sources s
+         JOIN federation_metadata_entity_summaries e
+           ON e.tenant_id = s.tenant_id AND e.metadata_document_id = s.active_metadata_document_id
+        WHERE s.tenant_id = ? AND s.id IN (SELECT value FROM json_each(?))
+        GROUP BY s.id`,
+      [tenantId, JSON.stringify(sourceIds)]
+    );
+    const lastJobs = await this.adapter.query<
+      FederationRefreshJobRow & { trust_source_id: string }
+    >(
+      `SELECT j.id, j.trust_source_id, j.status, j.refresh_mode, j.cursor_json, j.created_at, j.updated_at
+         FROM federation_metadata_refresh_jobs j
+        WHERE j.tenant_id = ? AND j.trust_source_id IN (SELECT value FROM json_each(?))
+          AND j.status = 'completed'
+          AND j.id = (
+            -- A 304 (not modified) job records no verification; the last one that did is still
+            -- the source's current verification result.
+            SELECT k.id FROM federation_metadata_refresh_jobs k
+             WHERE k.tenant_id = j.tenant_id AND k.trust_source_id = j.trust_source_id
+               AND k.status = 'completed'
+               AND json_extract(k.cursor_json, '$.verificationStatus') IS NOT NULL
+             ORDER BY k.created_at DESC, k.id DESC
+             LIMIT 1
+          )`,
+      [tenantId, JSON.stringify(sourceIds)]
+    );
+    const countBySource = new Map<string, number>();
+    for (const row of counts) {
+      if (typeof row.trust_source_id === 'string') {
+        countBySource.set(row.trust_source_id, Number(row.total ?? 0));
+      }
+    }
+    const lastJobBySource = new Map<string, FederationRefreshJobRow>();
+    for (const row of lastJobs) {
+      if (typeof row.trust_source_id === 'string') lastJobBySource.set(row.trust_source_id, row);
+    }
+    for (const row of sources) {
+      if (typeof row.id !== 'string') continue;
+      statuses.set(
+        row.id,
+        federationTrustSourceStatus(
+          row,
+          lastJobBySource.get(row.id) ?? null,
+          countBySource.get(row.id) ?? 0
+        )
+      );
+    }
+    return statuses;
+  }
+
+  /**
+   * Explicit SAML providers of the tenant by entityID (from the core database), so an inventory
+   * row can say "this one has its own connection". null when this repository has no core adapter.
+   */
+  private async explicitSamlProvidersByEntityId(
+    tenantId: string
+  ): Promise<{ idp: Map<string, string>; sp: Map<string, string> } | null> {
+    if (!this.coreAdapter) return null;
+    const rows = await this.coreAdapter.query<{
+      id: string;
+      provider_type: string;
+      config_json: string;
+    }>(
+      `SELECT id, provider_type, config_json
+         FROM identity_providers
+        WHERE tenant_id = ? AND provider_type IN ('saml_idp', 'saml_sp')`,
+      [tenantId]
+    );
+    // Resolution looks providers up per role, so an IdP and an SP may share an entityID.
+    const byRole = { idp: new Map<string, string>(), sp: new Map<string, string>() };
+    for (const row of rows) {
+      if (row.provider_type !== 'saml_idp' && row.provider_type !== 'saml_sp') continue;
+      const config = parseJsonObject(row.config_json, {});
+      if (typeof config.entityId !== 'string' || !config.entityId) continue;
+      byRole[row.provider_type === 'saml_idp' ? 'idp' : 'sp'].set(config.entityId, row.id);
+    }
+    return byRole;
   }
 
   async registerFederationMetadataDocument(
@@ -7295,6 +8918,25 @@ export class IdentityMappingControlPlaneRepository {
     }
   }
 
+  /** The metadata URLs a stored federation trust source holds (none when it does not exist). */
+  async federationTrustSourceMetadataUrls(
+    tenantId: string,
+    trustSourceId: string
+  ): Promise<string[]> {
+    const row = await this.adapter.queryOne<{ protocol_payload_json: string | null }>(
+      `SELECT protocol_payload_json
+         FROM federation_trust_sources
+        WHERE tenant_id = ? AND id = ?`,
+      [tenantId, trustSourceId]
+    );
+    if (!row?.protocol_payload_json) return [];
+    try {
+      return federationSourceMetadataUrls(JSON.parse(row.protocol_payload_json));
+    } catch {
+      return [];
+    }
+  }
+
   private async applyProvisioningAssignment(
     tenantId: string,
     rule: ProvisioningAssignmentRuleRow,
@@ -7302,19 +8944,31 @@ export class IdentityMappingControlPlaneRepository {
     executor: SqlQueryExecutor
   ) {
     if (rule.target_type === 'group') {
-      return this.upsertGroupMembership(
-        tenantId,
-        {
-          groupId: rule.target_id,
-          subjectId: input.subjectId,
-          accountId: input.accountId,
-          membershipType: 'member',
-          assignmentSource: `rule:${rule.id}`,
-          ownershipPolicy: 'source_owned',
-          revokePolicy: 'review',
-        },
-        executor
-      );
+      // (a) on the subject's account database now; (b) the ownership record in the plan.
+      const membership = await this.writeSubjectMembership(tenantId, {
+        groupId: rule.target_id,
+        subjectId: input.subjectId,
+        accountId: input.accountId,
+        assignmentSource: `rule:${rule.id}`,
+      });
+      try {
+        await this.recordAssignmentOwnership(
+          tenantId,
+          {
+            assignmentType: 'group_membership',
+            assignmentId: membership.id,
+            sourceId: `rule:${rule.id}`,
+            ownershipPolicy: 'source_owned',
+            revokePolicy: 'review',
+            protectedUntil: null,
+          },
+          executor
+        );
+      } catch (error) {
+        await this.undoSubjectMembership(tenantId, membership);
+        throw error;
+      }
+      return { id: membership.id, subjectId: membership.subjectId, membership };
     }
     return this.upsertEntitlementGrant(
       tenantId,
@@ -7502,17 +9156,159 @@ export class IdentityMappingControlPlaneRepository {
     input: RecordLifecycleSignalRequest,
     decision: { decision: string; reasonCodes: string[] },
     executor: SqlExecutor,
-    at: number
-  ) {
+    at: number,
+    membershipTarget: LifecycleMembershipTarget | null
+  ): Promise<void> {
     if (decision.decision === 'suspend_account')
       throw new Error('lifecycle_signal_account_service_required');
-    if (decision.decision === 'revoke') {
-      const table = input.targetType === 'group_membership' ? 'group_memberships' : 'entitlements';
-      await executor.execute(
-        `UPDATE ${table} SET lifecycle_state=?,updated_at=? WHERE tenant_id=? AND id=?`,
-        ['revoked', at, tenantId, input.targetId]
-      );
+    if (decision.decision !== 'revoke') return;
+    if (input.targetType === 'group_membership') {
+      if (!membershipTarget) throw new Error('lifecycle_signal_membership_target_required');
+      // An admin revoking by hand needs the delegation the membership's group requires. The row
+      // itself is revoked once the decision has committed (revokeDecidedMembership).
+      if (this.adminAuth)
+        await this.requireGroupDelegation(
+          tenantId,
+          membershipTarget.membership.group_id,
+          undefined,
+          'remove'
+        );
+      return;
     }
+    await executor.execute(
+      `UPDATE entitlements SET lifecycle_state=?,updated_at=? WHERE tenant_id=? AND id=?`,
+      ['revoked', at, tenantId, input.targetId]
+    );
+  }
+
+  /**
+   * The membership a lifecycle signal revokes, read on its subject's account database: the
+   * signal must name the subject (subjectId or accountId), whose route (or, for a suspended or
+   * locked account, the user store holding it) gives the database. Its updated_at is recorded
+   * with the decision.
+   */
+  private async lifecycleMembershipTarget(
+    tenantId: string,
+    input: RecordLifecycleSignalRequest
+  ): Promise<LifecycleMembershipTarget> {
+    if (!input.subjectId && !input.accountId)
+      throw badRequest('subjectId or accountId is required to revoke a group membership');
+    const target = await this.membershipAccount(tenantId, input, { inactive: true });
+    if (!target) throw notFound('group membership not found');
+    const membership = await target.account.queryOne<{
+      group_id: string;
+      updated_at: number | string;
+    }>(
+      `SELECT group_id, updated_at FROM group_memberships
+        WHERE tenant_id=? AND id=? AND subject_id=?`,
+      [tenantId, input.targetId, target.subjectId]
+    );
+    if (!membership) throw notFound('group membership not found');
+    return {
+      ...target,
+      membershipId: input.targetId,
+      membership: { group_id: membership.group_id },
+      observedUpdatedAt: Number(membership.updated_at),
+    };
+  }
+
+  /**
+   * Completes, for a retried signal, the revocation its committed decision recorded: the account
+   * is resolved again from the decision's account id and must still be the decision's subject.
+   * An account that cannot be resolved, or resolves to another subject, is an error (409), never
+   * an idempotent success.
+   */
+  private async completeDecidedRevocation(
+    tenantId: string,
+    membershipId: string,
+    decision: {
+      subject_id: string | null;
+      account_id: string | null;
+      propagation_targets_json: string | null;
+    }
+  ): Promise<DecidedRevocation> {
+    let targets: unknown = null;
+    try {
+      targets = JSON.parse(decision.propagation_targets_json ?? 'null');
+    } catch {
+      // Recorded below as incomplete.
+    }
+    const recorded = (Array.isArray(targets) ? (targets as unknown[]) : []).find(
+      (target): target is { targetId: string; membershipUpdatedAt: number } =>
+        isRecord(target) &&
+        target.targetId === membershipId &&
+        typeof target.membershipUpdatedAt === 'number'
+    );
+    if (!decision.subject_id || !decision.account_id || !recorded)
+      throw new IdentityMappingControlPlaneError(
+        'the revocation decision does not record the membership it revoked',
+        409,
+        'lifecycle_decision_incomplete'
+      );
+    let target: MembershipAccount | null;
+    try {
+      target = await this.membershipAccount(
+        tenantId,
+        { subjectId: decision.subject_id, accountId: decision.account_id },
+        { inactive: true }
+      );
+    } catch (error) {
+      if (error instanceof IdentityMappingControlPlaneError && error.status === 400)
+        throw new IdentityMappingControlPlaneError(
+          'the account of the revocation decision now names another subject',
+          409,
+          'membership_account_changed'
+        );
+      throw error;
+    }
+    if (!target)
+      throw new IdentityMappingControlPlaneError(
+        'the account of the revocation decision cannot be reached',
+        409,
+        'membership_account_unreachable'
+      );
+    return this.revokeDecidedMembership(tenantId, {
+      ...target,
+      membershipId,
+      observedUpdatedAt: recorded.membershipUpdatedAt,
+    });
+  }
+
+  /**
+   * Revokes, on the subject's account database, the membership a committed decision revoked,
+   * only in the state the decision saw (`updated_at` exactly as observed), and drops the
+   * subject's cached claims. A row changed since (given again, even within the same second of
+   * the decision's own revocation stamp) is left alone: `membership_changed`, logged. A query
+   * that cannot reach the database fails the request.
+   */
+  private async revokeDecidedMembership(
+    tenantId: string,
+    target: Pick<LifecycleMembershipTarget, 'account' | 'subjectId' | 'membershipId'> & {
+      observedUpdatedAt: number;
+    }
+  ): Promise<DecidedRevocation> {
+    const now = Math.floor(this.now() / 1000);
+    const updated = await target.account.execute(
+      `UPDATE group_memberships SET lifecycle_state='revoked', updated_at=?
+        WHERE tenant_id=? AND id=? AND subject_id=? AND lifecycle_state='active' AND updated_at=?`,
+      [now, tenantId, target.membershipId, target.subjectId, target.observedUpdatedAt]
+    );
+    let outcome: DecidedRevocation = 'revoked';
+    if (!updated.rowsAffected) {
+      const row = await target.account.queryOne<{ lifecycle_state: string }>(
+        'SELECT lifecycle_state FROM group_memberships WHERE tenant_id=? AND id=? AND subject_id=?',
+        [tenantId, target.membershipId, target.subjectId]
+      );
+      outcome = row?.lifecycle_state === 'active' ? 'membership_changed' : 'already_revoked';
+      if (outcome === 'membership_changed')
+        createLogger({ tenantId })
+          .module('IDENTITY-MAPPING')
+          .warn('Decided membership revocation skipped: the membership changed', {
+            membershipId: target.membershipId,
+          });
+    }
+    await this.invalidateSubjectClaims(tenantId, target.subjectId);
+    return outcome;
   }
 
   async runIdempotent<T>(
@@ -7719,7 +9515,7 @@ export class IdentityMappingControlPlaneRepository {
     catalogVersionId: string | null
   ): Promise<void> {
     const edgeRows = await this.adapter.query<SensitiveReleaseMappingEdgeRow>(
-      `SELECT e.source_ref_json, e.target_ref_json
+      `SELECT e.id, e.source_ref_json, e.target_ref_json
          FROM mapping_rules r
          JOIN mapping_rule_edges e
            ON e.tenant_id = r.tenant_id
@@ -7728,12 +9524,38 @@ export class IdentityMappingControlPlaneRepository {
           AND r.field_mapping_version_id = ?`,
       [tenantId, fieldMappingVersionId]
     );
+    const edges = edgeRows.map((row) => ({
+      id: row.id,
+      sourceRef: parseJsonObject(row.source_ref_json, {}),
+      targetRef: parseJsonObject(row.target_ref_json, {}),
+    }));
+    const needsSamlGraph =
+      tenantId !== PLATFORM_MAPPING_TENANT_ID &&
+      edges.some(
+        ({ targetRef }) =>
+          (targetRef.namespace === 'saml.attribute' || targetRef.namespace === 'saml.nameid') &&
+          !isOutputGraphTarget({ profileId: mappingReferenceProfileId(targetRef) })
+      );
+    const samlOutputEdgeIds = new Set<string>();
+    if (needsSamlGraph) {
+      // Read path/fieldKey/nodeId and catalog-entry aliases through the runtime resolver, then
+      // use its output cut. An edge in a rule for another destination is not a SAML release.
+      const graph = await loadRuntimeMappingGraph(this.adapter, tenantId, fieldMappingVersionId);
+      for (const destinationNamespace of ['saml.attribute', 'saml.nameid']) {
+        for (const edge of sliceOutputGraph({ ...graph, destinationNamespace }).edges) {
+          samlOutputEdgeIds.add(edge.id);
+        }
+      }
+    }
     await this.assertSensitiveEdgesReleaseSafety(
       tenantId,
-      edgeRows.map((row) => ({
-        sourceRef: parseJsonObject(row.source_ref_json, {}),
-        targetRef: parseJsonObject(row.target_ref_json, {}),
-      })),
+      edges.filter(
+        ({ id, targetRef }) =>
+          !needsSamlGraph ||
+          (targetRef.namespace !== 'saml.attribute' && targetRef.namespace !== 'saml.nameid') ||
+          isOutputGraphTarget({ profileId: mappingReferenceProfileId(targetRef) }) ||
+          samlOutputEdgeIds.has(id)
+      ),
       catalogVersionId
     );
   }
@@ -7751,17 +9573,20 @@ export class IdentityMappingControlPlaneRepository {
     }>,
     catalogVersionId: string | null
   ): Promise<void> {
-    const releaseEdges = edges.filter(({ targetRef }) =>
-      // The edges that release to a destination (the cut the SAML IdP runs); the rules that
-      // bring a source profile's fields into the canonical ones are not judged here.
-      isOutputGraphTarget({
-        namespace: readStringValue(targetRef.namespace) ?? undefined,
-        profileId: mappingReferenceProfileId(targetRef),
-      })
+    const releaseEdges = edges.filter(
+      ({ targetRef }) =>
+        // The edges that release to a destination (the cut the SAML IdP runs); the rules that
+        // bring a source profile's fields into the canonical ones are not judged here.
+        isOutputGraphTarget({
+          namespace: readStringValue(targetRef.namespace) ?? undefined,
+          profileId: mappingReferenceProfileId(targetRef),
+        }) ||
+        targetRef.namespace === 'saml.attribute' ||
+        targetRef.namespace === 'saml.nameid'
     );
     if (tenantId === PLATFORM_MAPPING_TENANT_ID) {
       // The runtime counts the profile of every edge, not only the ones judged below.
-      await this.assertPlatformOidcDestinationProfile(
+      await this.assertPlatformReleaseDestinationProfile(
         tenantId,
         edges.map((edge) => edge.targetRef),
         true
@@ -7865,7 +9690,8 @@ export class IdentityMappingControlPlaneRepository {
       const targetField = findDestinationProfileField(
         profile.destination_type,
         parseJsonObject(profile.schema_json, {}),
-        targetPath
+        targetPath,
+        readStringValue(targetRef.namespace) ?? undefined
       );
       if (!targetField) {
         throw badRequest(`sensitive destination profile field is unavailable: ${targetPath}`);
@@ -7894,7 +9720,7 @@ export class IdentityMappingControlPlaneRepository {
    * `profileId` or `profile_id`). While a version is being written the profile may not be active
    * yet; at activation it must be.
    */
-  private async assertPlatformOidcDestinationProfile(
+  private async assertPlatformReleaseDestinationProfile(
     platformTenantId: string,
     targetRefs: Array<Record<string, unknown>>,
     requireActive: boolean
@@ -7923,9 +9749,9 @@ export class IdentityMappingControlPlaneRepository {
         `platform mapping must reference ${requireActive ? 'an active ' : 'a '}platform-owned Destination Profile: ${profileRef}`
       );
     }
-    if (destinationType !== 'oidc') {
+    if (destinationType !== 'oidc' && destinationType !== 'saml') {
       throw badRequest(
-        `platform mapping must reference an OIDC Destination Profile: ${profileRef}`
+        `platform mapping must reference an OIDC or SAML Destination Profile: ${profileRef}`
       );
     }
   }
@@ -8001,7 +9827,7 @@ export class IdentityMappingControlPlaneRepository {
       }))
     );
     if (violation) throw badRequest(violation);
-    await this.assertPlatformOidcDestinationProfile(
+    await this.assertPlatformReleaseDestinationProfile(
       platformTenantId,
       mapping.edges.map((edge) => edge.targetRef),
       false
@@ -8109,11 +9935,16 @@ export class IdentityMappingControlPlaneRepository {
     validateRequiredString(rule.ruleKind, 'ruleKind');
     validateRequiredString(rule.action, 'action');
     const ruleId = createId('mapping_rule');
+    const edgeIds = (rule.edges ?? []).map(() => createId('mapping_edge'));
+    const stepIds = (rule.transforms ?? []).map(() => createId('mapping_transform'));
+    const output = ruleOutput(rule);
+    const target =
+      rule.targetRef ?? rule.edges?.[0]?.targetRef ?? rule.transforms?.at(-1)?.targetRef;
     await executor.execute(
       `INSERT INTO mapping_rules (
         id, tenant_id, field_mapping_version_id, rule_key, rule_kind, action, priority, scope_json,
-        condition_json, metadata_json, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        condition_json, metadata_json, created_at, updated_at, output_edge_id, output_step_id, target_ref_json
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         ruleId,
         tenantId,
@@ -8127,13 +9958,14 @@ export class IdentityMappingControlPlaneRepository {
         stableJson(rule.metadata ?? {}),
         now,
         now,
+        output && 'edgeIndex' in output ? edgeIds[output.edgeIndex] : null,
+        output && 'stepIndex' in output ? stepIds[output.stepIndex] : null,
+        target ? stableJson(target) : null,
       ]
     );
 
-    const edgeIds: string[] = [];
     for (const [index, edge] of (rule.edges ?? []).entries()) {
-      const edgeId = createId('mapping_edge');
-      edgeIds.push(edgeId);
+      const edgeId = edgeIds[index];
       await executor.execute(
         `INSERT INTO mapping_rule_edges (
           id, tenant_id, rule_id, source_ref_json, target_ref_json, edge_kind,
@@ -8156,13 +9988,12 @@ export class IdentityMappingControlPlaneRepository {
     for (const [index, transform] of (rule.transforms ?? []).entries()) {
       await executor.execute(
         `INSERT INTO mapping_transform_steps (
-          id, tenant_id, rule_id, edge_id, step_order, operation, parameters_json, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          id, tenant_id, rule_id, step_order, operation, parameters_json, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
         [
-          createId('mapping_transform'),
+          stepIds[index],
           tenantId,
           ruleId,
-          transform.edgeIndex === undefined ? null : (edgeIds[transform.edgeIndex] ?? null),
           index,
           transform.operation,
           stableJson(transform.parameters ?? {}),
@@ -8170,6 +10001,20 @@ export class IdentityMappingControlPlaneRepository {
           now,
         ]
       );
+      for (const [position, ref] of transformInputs(transform).entries()) {
+        await executor.execute(
+          `INSERT INTO mapping_transform_step_inputs
+          (tenant_id, step_id, position, edge_id, input_step_id, name) VALUES (?, ?, ?, ?, ?, ?)`,
+          [
+            tenantId,
+            stepIds[index],
+            position,
+            'edgeIndex' in ref ? edgeIds[ref.edgeIndex] : null,
+            'stepIndex' in ref ? stepIds[ref.stepIndex] : null,
+            ref.name ?? null,
+          ]
+        );
+      }
     }
 
     for (const validationRule of rule.validationRules ?? []) {
@@ -8463,9 +10308,12 @@ export async function adminIdentityMappingSourceProfileActivateHandler(c: AdminC
 }
 
 export async function adminIdentityMappingSourceProfileDeleteHandler(c: AdminContext) {
-  return handleMutation(c, 'source-profile.delete', async (repository, tenantId) =>
-    repository.deleteSourceProfile(tenantId, requiredParam(c, 'sourceProfileId'))
-  );
+  return handleMutation(c, 'source-profile.delete', async (repository, tenantId) => {
+    const profileId = requiredParam(c, 'sourceProfileId');
+    // A profile that a Mapping Set version or an app still reads from cannot go.
+    refuseIfInUse(await checkSourceProfileUnreferenced(c, { profileId }));
+    return repository.deleteSourceProfile(tenantId, profileId);
+  });
 }
 
 export async function adminIdentityMappingDestinationProfilesListHandler(c: AdminContext) {
@@ -8573,204 +10421,6 @@ export async function adminIdentityMappingTemplateCreateHandler(c: AdminContext)
   });
 }
 
-export async function adminIdentityFieldMappingSetsListHandler(c: AdminContext) {
-  return handleControlPlane(c, async (repository, tenantId) => ({
-    fieldMappingSets: await repository.listFieldMappingSets(tenantId),
-  }));
-}
-
-export async function adminIdentityFieldMappingVersionsListHandler(c: AdminContext) {
-  return handleControlPlane(c, async (repository, tenantId) => {
-    const fieldMappingSetId = requiredParam(c, 'fieldMappingSetId');
-    const ownerTenantId = await resolveFieldMappingSetOwner(
-      c,
-      repository,
-      tenantId,
-      fieldMappingSetId,
-      'read'
-    );
-    return {
-      fieldMappingVersions: await repository.listFieldMappingVersions(
-        ownerTenantId,
-        fieldMappingSetId
-      ),
-    };
-  });
-}
-
-export async function adminIdentityFieldMappingSetCreateHandler(c: AdminContext) {
-  return handleMutation(c, 'field_mapping.create', async (repository, tenantId, body) => {
-    // The set is created in the platform's namespace, or in the caller's. The owner scope in the
-    // body only picks between the two, and the platform's needs platform authority.
-    assertPlatformOwnerScopeAllowed(c, body);
-    const ownerTenantId =
-      isRecord(body) && body.ownerScopeType === 'platform' ? PLATFORM_MAPPING_TENANT_ID : tenantId;
-    return repository.createFieldMappingSet(ownerTenantId, body as CreateFieldMappingSetRequest);
-  });
-}
-
-export async function adminIdentityFieldMappingSetDeleteHandler(c: AdminContext) {
-  return handleMutation(c, 'field_mapping.delete', async (repository, tenantId) => {
-    const fieldMappingSetId = requiredParam(c, 'fieldMappingSetId');
-    const ownerTenantId = await resolveFieldMappingSetOwner(
-      c,
-      repository,
-      tenantId,
-      fieldMappingSetId,
-      'write'
-    );
-    // A set that is still named (a default, an app, a credential profile) cannot be deleted.
-    refuseIfInUse(
-      await checkMappingSetUnreferenced(c, {
-        setId: fieldMappingSetId,
-        ownerTenantId,
-        action: 'deleted',
-      })
-    );
-    return repository.deleteFieldMappingSet(ownerTenantId, fieldMappingSetId);
-  });
-}
-
-export async function adminIdentityFieldMappingVersionCreateHandler(c: AdminContext) {
-  return handleMutation(c, 'field_mapping.version.create', async (repository, tenantId, body) => {
-    const request = body as CreateFieldMappingVersionRequest;
-    const adminAuth = (
-      c as unknown as { get: (key: string) => { userId?: string } | undefined }
-    ).get('adminAuth');
-    const fieldMappingSetId = requiredParam(c, 'fieldMappingSetId');
-    const ownerTenantId = await resolveFieldMappingSetOwner(
-      c,
-      repository,
-      tenantId,
-      fieldMappingSetId,
-      'write'
-    );
-    return repository.createFieldMappingVersion(ownerTenantId, fieldMappingSetId, {
-      ...request,
-      authorId: request.authorId ?? adminAuth?.userId,
-    });
-  });
-}
-
-export async function adminIdentityFieldMappingVersionPublishHandler(c: AdminContext) {
-  return handleMutation(c, 'field_mapping.version.publish', async (repository, tenantId) => {
-    const fieldMappingSetId = requiredParam(c, 'fieldMappingSetId');
-    const ownerTenantId = await resolveFieldMappingSetOwner(
-      c,
-      repository,
-      tenantId,
-      fieldMappingSetId,
-      'write'
-    );
-    return repository.publishFieldMappingVersion(
-      ownerTenantId,
-      fieldMappingSetId,
-      requiredParam(c, 'fieldMappingVersionId')
-    );
-  });
-}
-
-export async function adminIdentityFieldMappingVersionCompileHandler(c: AdminContext) {
-  return handleMutation(c, 'field_mapping.version.compile', async (repository, tenantId, body) => {
-    const fieldMappingSetId = requiredParam(c, 'fieldMappingSetId');
-    const ownerTenantId = await resolveFieldMappingSetOwner(
-      c,
-      repository,
-      tenantId,
-      fieldMappingSetId,
-      'write'
-    );
-    return repository.compileFieldMappingVersion(
-      ownerTenantId,
-      fieldMappingSetId,
-      requiredParam(c, 'fieldMappingVersionId'),
-      body as CompileFieldMappingRequest
-    );
-  });
-}
-
-export async function adminIdentityFieldMappingVersionActivateHandler(c: AdminContext) {
-  return handleMutation(c, 'field_mapping.version.activate', async (repository, tenantId, body) => {
-    const fieldMappingSetId = requiredParam(c, 'fieldMappingSetId');
-    const ownerTenantId = await resolveFieldMappingSetOwner(
-      c,
-      repository,
-      tenantId,
-      fieldMappingSetId,
-      'write'
-    );
-    const fieldMappingVersionId = requiredParam(c, 'fieldMappingVersionId');
-    // Replacing the version in use must not break what names the set.
-    const snapshotId = isRecord(body) ? body.snapshotId : undefined;
-    if (typeof snapshotId === 'string' && snapshotId) {
-      refuseIfInUse(
-        await checkMappingVersionSwap(c, {
-          mode: 'activate',
-          setId: fieldMappingSetId,
-          ownerTenantId,
-          versionId: fieldMappingVersionId,
-          snapshotId,
-          activationScope: isRecord(body) ? body.activationScope : undefined,
-        })
-      );
-    }
-    return repository.activateFieldMappingVersion(
-      ownerTenantId,
-      fieldMappingSetId,
-      fieldMappingVersionId,
-      body as ActivateFieldMappingRequest
-    );
-  });
-}
-
-export async function adminIdentityFieldMappingVersionDeactivateHandler(c: AdminContext) {
-  return handleMutation(c, 'field_mapping.version.deactivate', async (repository, tenantId) => {
-    const fieldMappingSetId = requiredParam(c, 'fieldMappingSetId');
-    const ownerTenantId = await resolveFieldMappingSetOwner(
-      c,
-      repository,
-      tenantId,
-      fieldMappingSetId,
-      'write'
-    );
-    const fieldMappingVersionId = requiredParam(c, 'fieldMappingVersionId');
-    // Switching off the version in use leaves what names the set without a mapping.
-    refuseIfInUse(
-      await checkMappingVersionDeactivation(c, {
-        setId: fieldMappingSetId,
-        ownerTenantId,
-        versionId: fieldMappingVersionId,
-      })
-    );
-    return repository.deactivateFieldMappingVersion(
-      ownerTenantId,
-      fieldMappingSetId,
-      fieldMappingVersionId
-    );
-  });
-}
-
-export async function adminIdentityFieldMappingSetRollbackHandler(c: AdminContext) {
-  return handleMutation(c, 'field_mapping.rollback', async (repository, tenantId) => {
-    const fieldMappingSetId = requiredParam(c, 'fieldMappingSetId');
-    const ownerTenantId = await resolveFieldMappingSetOwner(
-      c,
-      repository,
-      tenantId,
-      fieldMappingSetId,
-      'write'
-    );
-    refuseIfInUse(
-      await checkMappingVersionSwap(c, {
-        mode: 'rollback',
-        setId: fieldMappingSetId,
-        ownerTenantId,
-      })
-    );
-    return repository.rollbackFieldMappingSet(ownerTenantId, fieldMappingSetId);
-  });
-}
-
 export async function adminIdentityMappingSourceAuthorityContractsListHandler(c: AdminContext) {
   return handleControlPlane(c, async (repository, tenantId) => ({
     sourceAuthorityContracts: await repository.listSourceAuthorityContracts(tenantId),
@@ -8863,21 +10513,6 @@ export async function adminIdentityMappingOperationalNotificationResolveHandler(
   );
 }
 
-export async function adminIdentityMappingGroupCreateHandler(c: AdminContext) {
-  return handleMutation(c, 'group.create', async (repository, tenantId, body) =>
-    repository.createGroup(tenantId, body as CreateGroupRequest)
-  );
-}
-
-export async function adminIdentityMappingGroupMembershipCreateHandler(c: AdminContext) {
-  return handleMutation(c, 'group-membership.create', async (repository, tenantId, body) =>
-    repository.createGroupMembership(tenantId, {
-      ...(body as Omit<CreateGroupMembershipRequest, 'groupId'>),
-      groupId: requiredParam(c, 'groupId'),
-    })
-  );
-}
-
 export async function adminIdentityMappingEntitlementGrantHandler(c: AdminContext) {
   return handleMutation(c, 'entitlement.grant', async (repository, tenantId, body) =>
     repository.grantEntitlement(tenantId, body as GrantEntitlementRequest)
@@ -8949,10 +10584,135 @@ export async function adminIdentityMappingKeyAccessRecordHandler(c: AdminContext
   );
 }
 
-export async function adminIdentityMappingFederationTrustSourceCreateHandler(c: AdminContext) {
-  return handleMutation(c, 'federation-trust-source.create', async (repository, tenantId, body) =>
-    repository.createFederationTrustSource(tenantId, body as CreateFederationTrustSourceRequest)
+/** A step-up refusal raised inside a repository write, answered with its own response. */
+class AdminStepUpRefusal extends Error {
+  constructor(readonly response: Response) {
+    super('admin_step_up_refused');
+  }
+}
+
+/**
+ * The metadata URLs a federation source's protocol payload names that the scheduled poller would
+ * fetch: its metadata URL and its exact (no wildcard) URL patterns.
+ */
+function federationSourceMetadataUrls(payload: unknown): string[] {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return [];
+  const { metadataUrl, metadataUrlPatterns } = payload as Record<string, unknown>;
+  // A value that is not a string (or a pattern list that is not an array of strings) is kept as its
+  // JSON so that it compares by value and always counts as a URL.
+  const asUrl = (value: unknown): string =>
+    typeof value === 'string' ? value.trim() : (JSON.stringify(value) ?? 'unserializable');
+  const urls: string[] = [];
+  if (carriesMetadataUrl(metadataUrl)) urls.push(asUrl(metadataUrl));
+  if (metadataUrlPatterns !== undefined && metadataUrlPatterns !== null) {
+    if (!Array.isArray(metadataUrlPatterns)) {
+      urls.push(asUrl(metadataUrlPatterns));
+    } else {
+      for (const pattern of metadataUrlPatterns) {
+        if (typeof pattern !== 'string') urls.push(asUrl(pattern));
+        else if (pattern.trim() && !pattern.includes('*')) urls.push(pattern.trim());
+      }
+    }
+  }
+  return urls;
+}
+
+/**
+ * While the platform has `saml_metadata_url` off, a federation source write may not add a metadata
+ * URL the source does not already hold (the scheduled poller would fetch it). Keeping or clearing
+ * the stored URLs stays allowed, and a source without any URL is not judged. Throws the refusal.
+ */
+async function requireFederationSourceUrlCapability(
+  c: AdminContext,
+  tenantId: string,
+  trustSourceId: string | null,
+  body: unknown
+): Promise<void> {
+  const payload =
+    body && typeof body === 'object'
+      ? (body as { protocolPayload?: unknown }).protocolPayload
+      : null;
+  const requested = federationSourceMetadataUrls(payload);
+  if (!requested.length) return;
+  const stored = trustSourceId
+    ? await createRepository(c).federationTrustSourceMetadataUrls(tenantId, trustSourceId)
+    : [];
+  if (requested.every((url) => stored.includes(url))) return;
+  const refusal = await capabilityRefusal(
+    c.env,
+    (c as unknown as { get: (key: string) => unknown }).get('adminAuth') as
+      | Parameters<typeof capabilityRefusal>[1]
+      | undefined,
+    'saml_metadata_url'
   );
+  if (!refusal) return;
+  throw new AdminStepUpRefusal(
+    c.json(refusal.body, refusal.status, refusal.status === 503 ? { 'Retry-After': '5' } : {})
+  );
+}
+
+/**
+ * The step-up for a federation trust source write (`federation.trust.update`): the repository
+ * calls it after validating the request, just before its first write. The request is bound as a
+ * digest of its stable JSON (it carries certificates and trust policy).
+ */
+function federationTrustStepUp(
+  c: AdminContext,
+  tenantId: string,
+  action: 'create' | 'update' | 'delete',
+  trustSourceId: string | null,
+  body: unknown
+): () => Promise<void> {
+  return async () => {
+    // Judged before the step-up: a write the platform refuses is not worth a prompt.
+    if (action !== 'delete') {
+      await requireFederationSourceUrlCapability(c, tenantId, trustSourceId, body);
+    }
+    const refused = await requireAdminStepUp(c as never, {
+      operation: 'federation.trust.update',
+      targetTenantId: tenantId,
+      targetIds: trustSourceId ? [trustSourceId] : [],
+      params: {
+        kind: `federation_trust_source.${action}`,
+        trust_source_id: trustSourceId,
+        body_sha256: action === 'delete' ? null : await hashStableJson(body),
+      },
+    });
+    if (refused) throw new AdminStepUpRefusal(refused);
+  };
+}
+
+/**
+ * A federation source can appear on the login screen (as the SP-side "sign in through this
+ * federation" entry), so every write invalidates the authentication-methods cache. A failed bump
+ * is logged, not raised: the write itself succeeded and the cache expires on its own.
+ */
+async function bumpAuthenticationMethodsAfterFederationWrite(
+  c: AdminContext,
+  tenantId: string
+): Promise<void> {
+  try {
+    await bumpAuthenticationMethodsCacheRevision(c.env, tenantId);
+  } catch (error) {
+    getLogger(c)
+      .module('IDENTITY-MAPPING')
+      .warn('Failed to bump authentication methods cache after federation write', {
+        tenantId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+  }
+}
+
+export async function adminIdentityMappingFederationTrustSourceCreateHandler(c: AdminContext) {
+  return handleMutation(c, 'federation-trust-source.create', async (repository, tenantId, body) => {
+    const result = await repository.createFederationTrustSource(
+      tenantId,
+      body as CreateFederationTrustSourceRequest,
+      federationTrustStepUp(c, tenantId, 'create', null, body)
+    );
+    await bumpAuthenticationMethodsAfterFederationWrite(c, tenantId);
+    return result;
+  });
 }
 
 export async function adminIdentityMappingFederationTrustSourcesListHandler(c: AdminContext) {
@@ -8961,20 +10721,121 @@ export async function adminIdentityMappingFederationTrustSourcesListHandler(c: A
   }));
 }
 
-export async function adminIdentityMappingFederationTrustSourceUpdateHandler(c: AdminContext) {
-  return handleMutation(c, 'federation-trust-source.update', async (repository, tenantId, body) =>
-    repository.updateFederationTrustSource(
+export async function adminIdentityMappingFederationTrustSourceGetHandler(c: AdminContext) {
+  return handleControlPlane(c, async (repository, tenantId) =>
+    repository.getFederationTrustSource(tenantId, requiredParam(c, 'trustSourceId'))
+  );
+}
+
+export async function adminIdentityMappingFederationTrustSourceEntitiesHandler(c: AdminContext) {
+  return handleControlPlane(c, async (repository, tenantId) => {
+    const limitParam = c.req.query('limit');
+    return repository.listFederationTrustSourceEntities(
       tenantId,
       requiredParam(c, 'trustSourceId'),
-      body as UpdateFederationTrustSourceRequest
+      {
+        q: c.req.query('q') ?? undefined,
+        role: c.req.query('role') ?? undefined,
+        state: c.req.query('state') ?? undefined,
+        keywords: c.req.queries('keyword') ?? undefined,
+        sort: c.req.query('sort') ?? undefined,
+        direction: c.req.query('direction') ?? undefined,
+        limit: limitParam === undefined ? undefined : Number(limitParam),
+        cursor: c.req.query('cursor') ?? undefined,
+      }
+    );
+  });
+}
+
+export async function adminIdentityMappingFederationTrustSourceEntityKeywordsHandler(
+  c: AdminContext
+) {
+  return handleControlPlane(c, async (repository, tenantId) =>
+    repository.listFederationTrustSourceEntityKeywords(
+      tenantId,
+      requiredParam(c, 'trustSourceId'),
+      {
+        role: c.req.query('role') ?? undefined,
+      }
     )
   );
 }
 
-export async function adminIdentityMappingFederationTrustSourceDeleteHandler(c: AdminContext) {
-  return handleMutation(c, 'federation-trust-source.delete', async (repository, tenantId) =>
-    repository.deleteFederationTrustSource(tenantId, requiredParam(c, 'trustSourceId'))
+export async function adminIdentityMappingFederationTrustSourceRequestedAttributesHandler(
+  c: AdminContext
+) {
+  return handleControlPlane(c, async (repository, tenantId) =>
+    repository.listFederationTrustSourceRequestedAttributes(
+      tenantId,
+      requiredParam(c, 'trustSourceId')
+    )
   );
+}
+
+export async function adminIdentityMappingFederationTrustSourceRefreshHistoryHandler(
+  c: AdminContext
+) {
+  return handleControlPlane(c, async (repository, tenantId) => {
+    const limitParam = c.req.query('limit');
+    return {
+      refreshHistory: await repository.listFederationRefreshHistory(
+        tenantId,
+        requiredParam(c, 'trustSourceId'),
+        limitParam === undefined ? undefined : Number(limitParam)
+      ),
+    };
+  });
+}
+
+export async function adminIdentityMappingFederationTrustSourceUpdateHandler(c: AdminContext) {
+  return handleMutation(c, 'federation-trust-source.update', async (repository, tenantId, body) => {
+    const trustSourceId = requiredParam(c, 'trustSourceId');
+    const result = await repository.updateFederationTrustSource(
+      tenantId,
+      trustSourceId,
+      body as UpdateFederationTrustSourceRequest,
+      federationTrustStepUp(c, tenantId, 'update', trustSourceId, body)
+    );
+    await bumpAuthenticationMethodsAfterFederationWrite(c, tenantId);
+    // The trust-context flag is internal; the response keeps the documented fields only.
+    const { exceptionsChange, idpSelectionChanged, trustContextChanged, ...response } = result;
+    void trustContextChanged;
+    if (exceptionsChange.added.length > 0 || exceptionsChange.removed.length > 0) {
+      // An exception changes who may authenticate without a trust-context change, so it gets
+      // its own, searchable audit entry.
+      await recordAdminOperationAudit(c, {
+        action: 'saml.federation.exceptions_updated',
+        resourceType: 'federation_trust_source',
+        resourceId: trustSourceId,
+        metadata: {
+          added_entity_ids: exceptionsChange.added,
+          removed_entity_ids: exceptionsChange.removed,
+        },
+        severity: 'warning',
+      });
+    }
+    if (idpSelectionChanged) {
+      await recordAdminOperationAudit(c, {
+        action: 'saml.federation.idp_selection_updated',
+        resourceType: 'federation_trust_source',
+        resourceId: trustSourceId,
+        metadata: {},
+      });
+    }
+    return response;
+  });
+}
+
+export async function adminIdentityMappingFederationTrustSourceDeleteHandler(c: AdminContext) {
+  return handleMutation(c, 'federation-trust-source.delete', async (repository, tenantId) => {
+    const result = await repository.deleteFederationTrustSource(
+      tenantId,
+      requiredParam(c, 'trustSourceId'),
+      federationTrustStepUp(c, tenantId, 'delete', requiredParam(c, 'trustSourceId'), null)
+    );
+    await bumpAuthenticationMethodsAfterFederationWrite(c, tenantId);
+    return result;
+  });
 }
 
 export async function adminIdentityMappingFederationMetadataDocumentsListHandler(c: AdminContext) {
@@ -8998,7 +10859,7 @@ export async function adminIdentityMappingFederationMetadataDocumentCreateHandle
   );
 }
 
-async function handleControlPlane<T>(
+export async function handleControlPlane<T>(
   c: AdminContext,
   operation: (repository: IdentityMappingControlPlaneRepository, tenantId: string) => Promise<T>
 ): Promise<Response> {
@@ -9011,7 +10872,7 @@ async function handleControlPlane<T>(
   }
 }
 
-async function handleMutation<T>(
+export async function handleMutation<T>(
   c: AdminContext,
   operationKey: string,
   operation: (
@@ -9034,6 +10895,7 @@ async function handleMutation<T>(
     );
     return c.json({ result });
   } catch (error) {
+    if (error instanceof AdminStepUpRefusal) return error.response;
     return controlPlaneErrorResponse(c, error);
   }
 }
@@ -9052,7 +10914,8 @@ export function createRepository(c: AdminContext): IdentityMappingControlPlaneRe
     coreAdapter,
     createAccountSuspensionSignalService(c, coreAdapter),
     c.env,
-    metadata ? () => coreLogPublicationSource(c.env, metadata.route) : undefined
+    metadata ? () => coreLogPublicationSource(c.env, metadata.route) : undefined,
+    getAdminAuth(c) ?? null
   );
 }
 
@@ -9111,12 +10974,14 @@ export function hasPlatformOwnerScopeAuthority(c: AdminContext): boolean {
         globalRoles?: string[];
         globalPermissions?: string[];
         tenantScope?: string[];
+        tenantExclusionActive?: boolean;
       }
     | undefined;
   const globalRoles = auth?.globalRoles ?? [];
   const globalPermissions = auth?.globalPermissions ?? [];
   const hasPlatformRole =
-    globalRoles.includes(ADMIN_ROLES.SUPER_ADMIN) || globalPermissions.includes('*');
+    globalRoles.includes(ADMIN_ROLES.SUPER_ADMIN) ||
+    (globalPermissions.includes('*') && auth?.tenantExclusionActive !== true);
   const hasGlobalScope = Array.isArray(auth?.tenantScope) && auth.tenantScope.includes('*');
   return hasPlatformRole && hasGlobalScope;
 }
@@ -9141,6 +11006,8 @@ async function readJsonBody(c: AdminContext): Promise<unknown> {
 }
 
 export function controlPlaneErrorResponse(c: AdminContext, error: unknown): Response {
+  // A refusal of the shared membership writer that reached here unmapped is still a 409.
+  if (isRoleTierBelowWildcardError(error)) error = roleTierBelowWildcard();
   if (error instanceof IdentityMappingControlPlaneError) {
     return c.json(
       {
@@ -9150,6 +11017,16 @@ export function controlPlaneErrorResponse(c: AdminContext, error: unknown): Resp
       },
       error.status as 400 | 404 | 409 | 500
     );
+  }
+  // The answer says nothing of the cause: it is kept in the log (the message, never the request).
+  try {
+    getLogger(c)
+      .module('IDENTITY-MAPPING')
+      .error('Identity mapping control plane operation failed', {
+        error: error instanceof Error ? error.message : String(error),
+      });
+  } catch {
+    // Logging must not turn an answer into another failure.
   }
   return c.json(
     {
@@ -9952,8 +11829,12 @@ function normalizeDestinationProfileReference(profileId: string): string {
 function findDestinationProfileField(
   destinationType: string,
   schema: Record<string, unknown>,
-  path: string
+  path: string,
+  namespace?: string
 ): Record<string, unknown> | null {
+  if (destinationType === 'saml' && namespace === 'saml.nameid' && isRecord(schema.nameId)) {
+    return schema.nameId;
+  }
   const definitions =
     destinationType === 'saml'
       ? schema.attributes
@@ -9982,11 +11863,23 @@ function readStringArrayValue(value: unknown): string[] {
     : [];
 }
 
-function assertProfileSchemaBudget(value: unknown, path: string): void {
+function assertProfileSchemaBudget(value: unknown, path: string, allowMappingTables = false): void {
   const seen = new WeakSet<object>();
   let nodeCount = 0;
 
-  const visit = (item: unknown, currentPath: string, depth: number): void => {
+  const visit = (
+    item: unknown,
+    currentPath: string,
+    depth: number,
+    context?:
+      | 'mappingVersion'
+      | 'rules'
+      | 'rule'
+      | 'transforms'
+      | 'transform'
+      | 'valueMapParameters'
+      | 'valueMapEntries'
+  ): void => {
     nodeCount += 1;
     if (nodeCount > PROFILE_SCHEMA_MAX_NODES) {
       throw badRequest(`${path} must contain at most ${PROFILE_SCHEMA_MAX_NODES} JSON nodes`);
@@ -9994,7 +11887,14 @@ function assertProfileSchemaBudget(value: unknown, path: string): void {
     if (depth > PROFILE_SCHEMA_MAX_DEPTH) {
       throw badRequest(`${currentPath} exceeds maximum depth ${PROFILE_SCHEMA_MAX_DEPTH}`);
     }
-    if (typeof item === 'string' && item.length > PROFILE_SCHEMA_MAX_STRING_CHARS) {
+    if (typeof item === 'string' && context === 'valueMapEntries') {
+      if (
+        item.length > TRANSFORM_LIMITS.tableBytes ||
+        new TextEncoder().encode(item).byteLength > TRANSFORM_LIMITS.tableBytes
+      ) {
+        throw badRequest(`${currentPath} must be at most ${TRANSFORM_LIMITS.tableBytes} bytes`);
+      }
+    } else if (typeof item === 'string' && item.length > PROFILE_SCHEMA_MAX_STRING_CHARS) {
       throw badRequest(
         `${currentPath} string value must be at most ${PROFILE_SCHEMA_MAX_STRING_CHARS} characters`
       );
@@ -10013,7 +11913,11 @@ function assertProfileSchemaBudget(value: unknown, path: string): void {
           `${currentPath} array must contain at most ${PROFILE_SCHEMA_MAX_ARRAY_ITEMS} items`
         );
       }
-      item.forEach((child, index) => visit(child, `${currentPath}[${index}]`, depth + 1));
+      const childContext =
+        context === 'rules' ? 'rule' : context === 'transforms' ? 'transform' : undefined;
+      item.forEach((child, index) =>
+        visit(child, `${currentPath}[${index}]`, depth + 1, childContext)
+      );
       return;
     }
 
@@ -10023,10 +11927,24 @@ function assertProfileSchemaBudget(value: unknown, path: string): void {
         `${currentPath} object must contain at most ${PROFILE_SCHEMA_MAX_OBJECT_KEYS} keys`
       );
     }
-    entries.forEach(([key, child]) => visit(child, `${currentPath}.${key}`, depth + 1));
+    entries.forEach(([key, child]) => {
+      const childContext =
+        context === 'mappingVersion' && key === 'rules'
+          ? 'rules'
+          : context === 'rule' && key === 'transforms'
+            ? 'transforms'
+            : context === 'transform' &&
+                key === 'parameters' &&
+                ['value_map', 'conditional'].includes(String(Reflect.get(item, 'operation')))
+              ? 'valueMapParameters'
+              : context === 'valueMapParameters' && (key === 'entries' || key === 'condition')
+                ? 'valueMapEntries'
+                : undefined;
+      visit(child, `${currentPath}.${key}`, depth + 1, childContext);
+    });
   };
 
-  visit(value, path, 0);
+  visit(value, path, 0, allowMappingTables ? 'mappingVersion' : undefined);
   const bytes = new TextEncoder().encode(JSON.stringify(value)).length;
   if (bytes > PROFILE_SCHEMA_MAX_JSON_BYTES) {
     throw badRequest(`${path} JSON must be at most ${PROFILE_SCHEMA_MAX_JSON_BYTES} bytes`);
@@ -10034,7 +11952,11 @@ function assertProfileSchemaBudget(value: unknown, path: string): void {
 }
 
 function assertFieldMappingVersionRequestSafe(input: CreateFieldMappingVersionRequest): void {
-  assertProfileSchemaBudget(input, 'fieldMappingVersion');
+  assertProfileSchemaBudget(
+    { ...input, rules: input.rules.map(canonicalMappingRule) },
+    'fieldMappingVersion',
+    true
+  );
   assertNoSensitiveMetadata(input, 'fieldMappingVersion');
   if (input.rules.length > POLICY_VERSION_MAX_RULES) {
     throw badRequest(`rules must contain at most ${POLICY_VERSION_MAX_RULES} items`);
@@ -10047,9 +11969,94 @@ function assertFieldMappingVersionRequestSafe(input: CreateFieldMappingVersionRe
     }
     ruleKeys.add(rule.ruleKey);
   });
+  // A persistent identifier's target is written by that step alone, across the rules of the set as
+  // well: another rule writing it would put a second value there, which goes out when the
+  // identifier is suppressed, or stands next to it.
+  const key = (target: Record<string, unknown> | undefined) =>
+    `${String(target?.namespace)}\u0000${target ? mappingReferencePath(target) : ''}`;
+  const writers = new Map<string, number>();
+  input.rules.forEach((rule) => {
+    const target = ruleTarget(rule);
+    if (target && ruleOutput(rule)) writers.set(key(target), (writers.get(key(target)) ?? 0) + 1);
+  });
+  input.rules.forEach((rule, ruleIndex) => {
+    rule.transforms?.forEach((transform, index) => {
+      if (
+        transform.operation === 'persistent_identifier' &&
+        (writers.get(key(ruleTarget(rule))) ?? 0) > 1
+      ) {
+        throw badRequest(
+          `rules[${ruleIndex}].transforms[${index}] output is also written by another edge or step of the set`
+        );
+      }
+    });
+  });
+  // Explicit conflict policies preserve ordered writers across separate rule outputs.
+  const targetOwners = new Map<string, number>();
+  for (const [index, rule] of input.rules.entries()) {
+    const targetRef = ruleTarget(rule);
+    const refs = targetRef && ruleOutput(rule) ? [targetRef] : [];
+    for (const ref of refs) {
+      const target = key(ref);
+      const owner = targetOwners.get(target);
+      if (
+        owner !== undefined &&
+        owner !== index &&
+        !input.rules.some((candidate) =>
+          candidate.conflictRules?.some((conflict) => key(conflict.targetRef) === target)
+        )
+      ) {
+        throw new IdentityMappingControlPlaneError(
+          'Several rules write one target',
+          400,
+          'duplicate_target'
+        );
+      }
+      targetOwners.set(target, index);
+    }
+  }
 }
 
 function assertFieldMappingRuleSafe(rule: FieldMappingVersionRuleInput, path: string): void {
+  try {
+    assertMappingGraphContract(rule, path);
+  } catch (error) {
+    if (error instanceof MappingGraphContractError) {
+      if (error.reason === 'identifier_post_transform_not_allowed') {
+        throw new IdentityMappingControlPlaneError(error.message, 400, error.reason);
+      }
+      throw badRequest(error.message);
+    }
+    throw error;
+  }
+  const outputTarget = ruleTarget(rule);
+  if (outputTarget) {
+    assertNonEmptyRecord(outputTarget, `${path}.targetRef`);
+    const namespace = readStringValue(outputTarget.namespace) ?? 'unknown';
+    if (
+      [outputTarget.path, outputTarget.fieldKey, outputTarget.nodeId].some(
+        (name) =>
+          typeof name === 'string' && isProtectedIdentityMappingDestinationClaim(namespace, name)
+      )
+    ) {
+      throw badRequest(`${path}.targetRef targets a claim reserved by the protocol envelope`);
+    }
+  }
+  if (outputTarget?.namespace === 'saml.nameid') {
+    const output = ruleOutput(rule);
+    const plainCopy = output && 'edgeIndex' in output && (rule.transforms?.length ?? 0) === 0;
+    const identifier =
+      output &&
+      'stepIndex' in output &&
+      rule.transforms?.length === 1 &&
+      rule.transforms[output.stepIndex]?.operation === 'persistent_identifier' &&
+      rule.transforms[output.stepIndex]?.parameters?.format === 'plain';
+    if (!plainCopy && !identifier) {
+      throw badRequest(
+        `${path}: saml.nameid requires a plain copy or a plain persistent identifier`
+      );
+    }
+  }
   validatePolicySymbol(rule.ruleKey, `${path}.ruleKey`);
   validatePolicySymbol(rule.ruleKind, `${path}.ruleKind`);
   validatePolicySymbol(rule.action, `${path}.action`);
@@ -10093,11 +12100,70 @@ function assertFieldMappingRuleSafe(rule: FieldMappingVersionRuleInput, path: st
     if (!SUPPORTED_POLICY_TRANSFORM_OPERATIONS.has(transform.operation)) {
       throw badRequest(`${path}.transforms[${index}].operation is not supported`);
     }
-    if (
-      transform.edgeIndex !== undefined &&
-      (!Number.isInteger(transform.edgeIndex) || transform.edgeIndex < 0)
-    ) {
-      throw badRequest(`${path}.transforms[${index}].edgeIndex must be a non-negative integer`);
+    if (transform.operation !== 'persistent_identifier' && transform.targetRef !== undefined) {
+      throw badRequest(`${path}.transforms[${index}].targetRef is only for persistent_identifier`);
+    }
+    if (transform.operation === 'persistent_identifier') {
+      // Takes no input edge: it is made from the account's ID or an identifier source, which the
+      // runtime reads. It says itself where its value goes, and its settings are checked as the
+      // runtime checks them, so a set that could never make an identifier is not saved.
+      if (transformInputs(transform).length > 0) {
+        throw badRequest(`${path}.transforms[${index}] takes no input edge`);
+      }
+      const target = ruleTarget(rule);
+      if (!target || typeof target !== 'object' || Array.isArray(target)) {
+        throw badRequest(`${path}.transforms[${index}].targetRef is required`);
+      }
+      assertNonEmptyRecord(target, `${path}.transforms[${index}].targetRef`);
+      const targetNamespace = readStringValue(target.namespace) ?? 'unknown';
+      const targetNames = [target.path, target.fieldKey, target.nodeId].flatMap(
+        (name) => readStringValue(name) ?? []
+      );
+      if (
+        targetNames.some((name) =>
+          isProtectedIdentityMappingDestinationClaim(targetNamespace, name)
+        )
+      ) {
+        throw badRequest(
+          `${path}.transforms[${index}].targetRef targets a claim reserved by the protocol envelope`
+        );
+      }
+      const checked = validateTransformStep({
+        id: `${path}.transforms[${index}]`,
+        operation: 'persistent_identifier',
+        inputEdgeIds: [],
+        parameters: transform.parameters ?? undefined,
+        outputTargetRef: { side: 'destination', namespace: 'check', path: 'check' },
+      });
+      if (
+        checked.reasons.length > 0 ||
+        persistentIdentifierSettingsProblem(transform.parameters ?? undefined) !== null
+      ) {
+        throw badRequest(`${path}.transforms[${index}].parameters are not valid`);
+      }
+      const namespace = typeof target.namespace === 'string' ? target.namespace : '';
+      const parameters = transform.parameters ?? {};
+      // The output must say it is a destination: without a side the runtime reads a source.
+      if (target.side !== 'destination') {
+        throw badRequest(`${path}.transforms[${index}] output must be a destination field`);
+      }
+      const oidc = namespace.startsWith('oidc.');
+      const saml = namespace.startsWith('saml.');
+      if (
+        (!oidc && !saml) ||
+        (oidc &&
+          (parameters.format !== 'plain' ||
+            parameters.audience === 'sp_entity_id' ||
+            // SimpleSAMLphp's identifiers are SAML ones (made with the IdP's entity ID).
+            String(parameters.algorithm).startsWith('simplesamlphp_'))) ||
+        (saml && parameters.audience === 'sector') ||
+        // The NameID is the identifier itself, framed by the assertion.
+        (namespace === 'saml.nameid' && parameters.format !== 'plain')
+      ) {
+        throw badRequest(
+          `${path}.transforms[${index}].parameters do not fit where the identifier goes`
+        );
+      }
     }
   });
 
@@ -10280,7 +12346,7 @@ function parseProvisioningAssignmentCondition(value: string): ProvisioningAssign
     if (!isRecord(parsed)) {
       throw badRequest('provisioning assignment rule condition must be an object');
     }
-    return parsed as unknown as ProvisioningAssignmentCondition;
+    return parsed;
   } catch (error) {
     if (error instanceof IdentityMappingControlPlaneError) {
       throw error;
@@ -10440,6 +12506,23 @@ export function forbidden(message: string): IdentityMappingControlPlaneError {
 
 export function conflict(message: string): IdentityMappingControlPlaneError {
   return new IdentityMappingControlPlaneError(message, 409, 'conflict');
+}
+
+/** The shared membership writer's refusal (RoleTierBelowWildcardError), however it is thrown. */
+function isRoleTierBelowWildcardError(error: unknown): boolean {
+  return (
+    error instanceof RoleTierBelowWildcardError ||
+    (error instanceof Error && error.message === ROLE_TIER_BELOW_WILDCARD)
+  );
+}
+
+/** 409, as the groups API answers it: the group hands out a role below its wildcard tier. */
+function roleTierBelowWildcard(): IdentityMappingControlPlaneError {
+  return new IdentityMappingControlPlaneError(
+    'The group (or a group above it) carries a role whose grant_tier is below what its wildcard permissions need: no member can be added',
+    409,
+    ROLE_TIER_BELOW_WILDCARD
+  );
 }
 
 /** Refuses the change when the reference check found a reason to (see the reference guard). */

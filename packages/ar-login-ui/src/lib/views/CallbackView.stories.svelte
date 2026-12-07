@@ -1,10 +1,10 @@
 <script module lang="ts">
-	import { defineMeta } from '@storybook/addon-svelte-csf';
+	import { defineMeta } from '@storybook/sveltekit';
 	import { get } from 'svelte/store';
 	import { LL } from '$i18n/i18n-svelte';
 	import { expect, fn, userEvent, within } from 'storybook/test';
-	import AuthPageShell from '$lib/components/AuthPageShell.svelte';
-	import LoginUIFrame from '$lib/storybook/LoginUIFrame.svelte';
+	import AuthPageShell from '#lib/components/AuthPageShell.svelte';
+	import LoginUIFrame from '#lib/storybook/LoginUIFrame.svelte';
 	import CallbackView from './CallbackView.svelte';
 
 	const { Story } = defineMeta({
@@ -17,7 +17,7 @@
 			docs: {
 				description: {
 					component:
-						'Where a sign-in through another service (single sign-on, an external IdP) comes back. The route (`src/routes/callback`) finishes the handoff and any provisioning; this view draws its status.'
+						'Where a sign-in through another service (single sign-on, an external IdP) comes back. The route (`src/routes/(main)/callback`) finishes the handoff and any provisioning; this view draws its status.'
 				}
 			}
 		}

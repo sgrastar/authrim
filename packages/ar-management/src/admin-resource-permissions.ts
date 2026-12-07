@@ -14,7 +14,7 @@ type AdminPermissionMiddleware = (
 ) => Promise<Response | void>;
 
 function isUserRbacSubresource(path: string): boolean {
-  return /^\/api\/admin\/users\/[^/]+\/(roles|relationships|effective-permissions)(?:\/|$)/.test(
+  return /^\/api\/admin\/users\/[^/]+\/(roles|relationships|effective-permissions|groups)(?:\/|$)/.test(
     path
   );
 }
@@ -38,7 +38,7 @@ function isUserAnonymizePath(path: string): boolean {
 
 function requireUserManagementPermission(): AdminPermissionMiddleware {
   return async (c, next) => {
-    const path = new URL(c.req.url).pathname;
+    const path = c.req.path;
     if (
       isUserRbacSubresource(path) ||
       isUserSessionSubresource(path) ||
@@ -74,7 +74,7 @@ function requireSessionManagementPermission(): AdminPermissionMiddleware {
 function requireSettingsManagementPermission(): AdminPermissionMiddleware {
   return async (c, next) => {
     const method = c.req.method.toUpperCase();
-    const path = new URL(c.req.url).pathname;
+    const path = c.req.path;
     const permission =
       path === '/api/admin/settings/agent'
         ? method === 'GET'
@@ -112,7 +112,7 @@ function requireSecurityCredentialPermission(): AdminPermissionMiddleware {
         .module('ADMIN-RESOURCE-PERMISSIONS')
         .warn('Security resource access denied', {
           method,
-          path: new URL(c.req.url).pathname,
+          path: c.req.path,
           authMethod: authContext?.authMethod,
           requiredPermissions: [permission],
           actualPermissions: authContext?.permissions ?? [],
@@ -149,7 +149,7 @@ function requireExternalProviderPermission(): AdminPermissionMiddleware {
 
 function requireExternalTokenRefreshPermission(): AdminPermissionMiddleware {
   return async (c, next) => {
-    const path = new URL(c.req.url).pathname;
+    const path = c.req.path;
     const method = c.req.method.toUpperCase();
     const permission =
       method === 'GET'
@@ -172,7 +172,7 @@ export function registerAdminResourcePermissionMiddleware(app: Hono<any, any, an
   const externalProviderPermission = requireExternalProviderPermission();
   const externalTokenRefreshPermission = requireExternalTokenRefreshPermission();
   const vcProfilePermission: AdminPermissionMiddleware = async (c, next) => {
-    const path = new URL(c.req.url).pathname;
+    const path = c.req.path;
     const permission = path.endsWith('/offers')
       ? ADMIN_PERMISSIONS.VC_CREDENTIAL_OFFERS_CREATE
       : path.endsWith('/publish')
@@ -205,8 +205,6 @@ export function registerAdminResourcePermissionMiddleware(app: Hono<any, any, an
   app.use('/api/admin/custom-claims/*', settingsPermission);
   app.use('/api/admin/token-claim-rules', settingsPermission);
   app.use('/api/admin/token-claim-rules/*', settingsPermission);
-  app.use('/api/admin/org-domain-mappings', settingsPermission);
-  app.use('/api/admin/org-domain-mappings/*', settingsPermission);
   app.use('/api/admin/signing-keys', securityCredentialPermission);
   app.use('/api/admin/signing-keys/*', securityCredentialPermission);
   app.use('/api/admin/scim-tokens', securityCredentialPermission);
@@ -222,4 +220,17 @@ export function registerAdminResourcePermissionMiddleware(app: Hono<any, any, an
   app.use('/api/admin/external-token-refresh/*', externalTokenRefreshPermission);
   app.use('/api/admin/credential-profiles', vcProfilePermission);
   app.use('/api/admin/credential-profiles/*', vcProfilePermission);
+}
+
+export function requireClientManagementPermission() {
+  return async (c: Context<{ Bindings: Env }>, next: Next) => {
+    const method = c.req.method.toUpperCase();
+    const requiredPermissions =
+      method === 'GET'
+        ? [ADMIN_PERMISSIONS.CLIENTS_READ]
+        : method === 'DELETE'
+          ? [ADMIN_PERMISSIONS.CLIENTS_DELETE]
+          : [ADMIN_PERMISSIONS.CLIENTS_WRITE];
+    return requireAdminPermissions(requiredPermissions)(c, next);
+  };
 }

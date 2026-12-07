@@ -17,6 +17,7 @@ interface LoginClient {
   application_type: string | null;
   allowed_channels: string | null;
   client_secret_hash: string | null;
+  enabled: number;
 }
 
 function record(value: unknown): RecordValue | null {
@@ -88,7 +89,11 @@ export function assertPasskeyOnlySamlRuntimeProfile(value: unknown): void {
   const handles = authConfig?.output_handles;
   if (
     !authConfig ||
-    Object.keys(authConfig).some((key) => key !== 'output_handles') ||
+    Object.keys(authConfig).some((key) => key !== 'output_handles' && key !== 'on_cancel') ||
+    // "Back to the app" (the embedded page offers it when the interaction says it is available).
+    (authConfig.on_cancel !== undefined &&
+      authConfig.on_cancel !== 'stay' &&
+      authConfig.on_cancel !== 'error') ||
     !Array.isArray(handles) ||
     handles.length !== 1 ||
     handles[0] !== 'passkey'
@@ -215,12 +220,13 @@ export async function assertPasskeyOnlySamlFlowReady(
   }
 
   const client = await db.queryOne<LoginClient>(
-    `SELECT client_id, application_type, allowed_channels, client_secret_hash FROM oauth_clients
+    `SELECT client_id, application_type, allowed_channels, client_secret_hash, enabled FROM oauth_clients
      WHERE tenant_id = ? AND client_id = ?`,
     [tenantId, clientId]
   );
   if (
     !client ||
+    client.enabled === 0 ||
     client.client_id !== clientId ||
     client.application_type !== 'web' ||
     client.client_secret_hash !== null

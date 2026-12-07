@@ -160,11 +160,19 @@ export async function checkGlobalHumanVerificationDisable(
       const limit = Math.min(TENANT_PAGE_SIZE, remaining + 1);
       const page = await listEnvironmentTenantDefaultStores(env, {
         limit,
+        // A tenant that cannot be checked must not count as "not using it".
+        unservableTenants: 'throw',
+        // Suspended / frozen tenants can be reactivated, so they are still checked (see below).
+        includeInactive: true,
         ...(after ? { afterTenantId: after } : {}),
       });
       if (page.length > remaining) return { outcome: 'scope_too_large' };
-      for (const { tenantId } of page) {
+      for (const { tenantId, lifecycleState } of page) {
         checked += 1;
+        // Only `deleted` is final. A failed deletion job moves `deleting` back to `suspended`
+        // (suspendTenantAfterDeletionFailure), which an operator can resume, so `deleting` is still
+        // checked.
+        if (lifecycleState === 'deleted') continue;
         if ((await kv.get(`plugins:enabled:${pluginId}:tenant:${tenantId}`)) !== null) continue;
         const settings = await humanVerificationSettingsRequiring(env, tenantId, pluginId);
         if (settings.length > 0) using.push({ tenantId, settings });
@@ -237,4 +245,24 @@ export async function humanVerificationDocumentRefusal(
     reason: availability.reason,
     settings: newlyRequired.map(humanVerificationSettingKey),
   };
+}
+
+/**
+ * The actions the tenant's settings require human verification for, judged on both the canonical
+ * document and the KV copy (either requiring an action counts: a pending projection must not
+ * make the lite UI's policy weaker than what was saved). Throws
+ * {@link HumanVerificationGuardUnavailableError} when a read fails.
+ */
+export async function requiredHumanVerificationActions(
+  env: Env,
+  tenantId: string
+): Promise<Record<(typeof HUMAN_VERIFICATION_FLOWS)[number], boolean>> {
+  const required = { login: false, signup: false, reauth: false };
+  for (const document of await readRequirementDocuments(env, tenantId)) {
+    const selection = humanVerificationSelectionFromSettings(document);
+    for (const flow of HUMAN_VERIFICATION_FLOWS) {
+      if (selection.required[flow]) required[flow] = true;
+    }
+  }
+  return required;
 }

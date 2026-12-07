@@ -10,12 +10,14 @@
  * - Token revocation
  */
 
+import type { RuntimeIdentityMappingBinding } from '@authrim/ar-lib-core/services/identity-mapping-runtime-resolver';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { Hono } from 'hono';
 import { exportPKCS8, generateKeyPair } from 'jose';
 import {
-  OIDCAttributeReleaseConsentRequiredError,
+  computeIdentifier,
   openSubjectReference,
+  sealSubjectReference,
   type DatabaseAdapter,
 } from '@authrim/ar-lib-core';
 import {
@@ -123,6 +125,9 @@ const mocks = vi.hoisted(() => ({
   // DPoP
   mockExtractDPoPProof: vi.fn().mockReturnValue(null),
   mockValidateDPoPProof: vi.fn().mockResolvedValue({ valid: true, jkt: 'test-jkt' }),
+  mockValidateClientCertificateBinding: vi
+    .fn()
+    .mockResolvedValue({ valid: false, error: 'certificate_required' }),
 
   // Sharding
   mockParseShardedAuthCode: vi.fn().mockReturnValue(null),
@@ -214,9 +219,7 @@ const mocks = vi.hoisted(() => ({
 // replaces them (see "ID token claim release consent under identity mapping").
 const identityRelease = vi.hoisted(() => ({
   apply: vi.fn<(input: unknown) => unknown>(),
-  enforce: vi.fn<(input: unknown) => unknown>(),
   actualApply: undefined as undefined | ((input: unknown) => unknown),
-  actualEnforce: undefined as undefined | ((input: unknown) => unknown),
 }));
 vi.mock('@authrim/ar-lib-core/services/oidc-identity-mapping', async () => {
   const actual = await vi.importActual<Record<string, unknown>>(
@@ -226,17 +229,6 @@ vi.mock('@authrim/ar-lib-core/services/oidc-identity-mapping', async () => {
   identityRelease.apply.mockImplementation(identityRelease.actualApply);
   return { ...actual, applyOIDCIdentityMapping: identityRelease.apply };
 });
-vi.mock('@authrim/ar-lib-core/services/oidc-attribute-release-consent', async () => {
-  const actual = await vi.importActual<Record<string, unknown>>(
-    '@authrim/ar-lib-core/services/oidc-attribute-release-consent'
-  );
-  identityRelease.actualEnforce = actual.enforceOIDCAttributeReleaseConsent as (
-    input: unknown
-  ) => unknown;
-  identityRelease.enforce.mockImplementation(identityRelease.actualEnforce);
-  return { ...actual, enforceOIDCAttributeReleaseConsent: identityRelease.enforce };
-});
-
 // The database boundary of a real identity mapping (the Mapping Set the app is bound to, and the
 // Destination Profile consent filter). Unset, each is the real implementation; the mapping itself
 // runs for real. The selection and the reading of the set are tested in ar-lib-core: a binding
@@ -323,6 +315,7 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
     // DPoP
     extractDPoPProof: mocks.mockExtractDPoPProof,
     validateDPoPProof: mocks.mockValidateDPoPProof,
+    validateClientCertificateBinding: mocks.mockValidateClientCertificateBinding,
     // Sharding
     parseShardedAuthCode: mocks.mockParseShardedAuthCode,
     getShardCount: mocks.mockGetShardCount,
@@ -468,6 +461,9 @@ function resetAllMocks() {
   // Reset DPoP mocks
   mocks.mockExtractDPoPProof.mockReset().mockReturnValue(null);
   mocks.mockValidateDPoPProof.mockReset().mockResolvedValue({ valid: true, jkt: 'test-jkt' });
+  mocks.mockValidateClientCertificateBinding
+    .mockReset()
+    .mockResolvedValue({ valid: false, error: 'certificate_required' });
 
   // Reset sharding mocks
   mocks.mockParseShardedAuthCode.mockReset().mockReturnValue(null);
@@ -1083,6 +1079,7 @@ describe('Security-Critical Tests', () => {
       mocks.mockGetClientCached.mockResolvedValue(client);
       mocks.mockParseToken.mockReturnValue(refreshTokenPayload);
       mocks.mockGetRefreshToken.mockResolvedValue({
+        family_release_approval: ['*'],
         sub: refreshTokenPayload.sub,
         scope: refreshTokenPayload.scope,
         client_id: refreshTokenPayload.client_id,
@@ -1159,58 +1156,66 @@ describe('Security-Critical Tests', () => {
       pairwise: 'pairwise-sub-for-client',
       persistent: 'persistent-id-for-client',
     } as const;
-    let consentedUsers: Set<string>;
-    let releaseChecks: Array<{ subjectId: string; claims: Record<string, unknown> }>;
+    // The approval the grant carries (the code's `releaseApproval`, the refresh family's
+    // `family_release_approval`), and what the mapping puts in the ID token: an optional claim
+    // and a required one, as the app's Destination Profile would classify them.
+    let grantApproval: string[] | null;
+    // Extra metadata of the app the grant is for (a pairwise app, ...).
+    let clientOverrides: Record<string, unknown>;
+    // The claims parameter the authorization request carried (JSON), if any.
+    let codeClaims: string | undefined;
+    // The sub the family recorded at the original authentication, if any.
+    let familyIssuedSubject: string | undefined;
+    // A pairwise app's refresh token presented without the sealed reference (issued before it).
+    let refreshWithoutReference: boolean;
+    let mappedExtraClaims: Record<string, unknown>;
     let releaseRequestContext: ReturnType<typeof createMockContext>;
 
     function mapSubTo(sub: string) {
       identityRelease.apply.mockImplementation((input) => {
-        const { claims } = input as { claims: Record<string, unknown> };
-        return Promise.resolve({ claims: { ...claims, sub }, binding: null });
+        const { claims, releaseOptionalOut } = input as {
+          claims: Record<string, unknown>;
+          releaseOptionalOut?: Set<string>;
+        };
+        // The Destination Profile lists `nickname` as optional; `email` is required.
+        releaseOptionalOut?.add('nickname');
+        return Promise.resolve({ claims: { ...claims, ...mappedExtraClaims, sub }, binding: null });
       });
     }
 
     beforeEach(() => {
-      consentedUsers = new Set([USER_ID]);
-      releaseChecks = [];
-      identityRelease.enforce.mockImplementation((input) => {
-        const { subjectId, claims } = input as {
-          subjectId: string;
-          claims: Record<string, unknown>;
-        };
-        releaseChecks.push({ subjectId, claims });
-        if (!consentedUsers.has(subjectId)) {
-          return Promise.reject(
-            new OIDCAttributeReleaseConsentRequiredError({
-              claimSetHash: 'sha256:claims',
-              reasonCodes: ['release.attribute_consent.not_granted'],
-              consentMode: 'once',
-              claimNames: ['sub'],
-            })
-          );
-        }
-        return Promise.resolve({ action: 'release', claimSetHash: null, reasonCodes: [] });
-      });
+      grantApproval = ['*'];
+      clientOverrides = {};
+      codeClaims = undefined;
+      familyIssuedSubject = undefined;
+      refreshWithoutReference = false;
+      mappedExtraClaims = {};
       (mockEnv as unknown as Record<string, unknown>).OBJECT_ENCRYPTION_ROOT_KEY = ROOT_KEY;
     });
 
     afterEach(() => {
       identityRelease.apply.mockImplementation(identityRelease.actualApply!);
-      identityRelease.enforce.mockImplementation(identityRelease.actualEnforce!);
     });
 
     function consentRequiringClient() {
       const client = createConfidentialClient({ require_pkce: false });
       mocks.mockGetClientCached.mockResolvedValue({
         ...client,
-        attribute_release_consent: { enabled: true, mode: 'once' },
+        information_release_consent: { enabled: true, ask: 'once' },
+        ...clientOverrides,
       });
       return client;
     }
 
     async function exchangeCodeForUser(scope = 'openid profile') {
       const client = consentRequiringClient();
-      const authCodeData = createAuthCodeData({ userId: USER_ID, scope });
+      const authCodeData = createAuthCodeData({
+        userId: USER_ID,
+        scope,
+        releaseApproval: grantApproval ?? undefined,
+        ...(codeClaims ? { claims: codeClaims } : {}),
+      });
+      if (grantApproval === null) delete authCodeData.releaseApproval;
       mockEnv.AUTH_CODE_STORE.get = vi.fn().mockReturnValue({
         consumeCodeRpc: vi.fn().mockResolvedValue(authCodeData),
         registerIssuedTokensRpc: vi.fn().mockResolvedValue(undefined),
@@ -1236,8 +1241,22 @@ describe('Security-Critical Tests', () => {
         sub: USER_ID,
         scope,
       });
+      // A pairwise app's refresh token carries the sub the app was given and the sealed account
+      // reference (the family is kept by the account's id).
+      if (clientOverrides.subject_type === 'pairwise' && !refreshWithoutReference) {
+        Object.assign(refreshTokenPayload, {
+          sub: 'sub-the-app-was-given',
+          authrim_subject_ref: await sealSubjectReference(
+            mockEnv as unknown as { OBJECT_ENCRYPTION_ROOT_KEY: string },
+            { tenantId: 'default', clientId: client.client_id },
+            USER_ID
+          ),
+        });
+      }
       mocks.mockParseToken.mockReturnValue(refreshTokenPayload);
       mocks.mockGetRefreshToken.mockResolvedValue({
+        family_release_approval: grantApproval,
+        ...(familyIssuedSubject ? { family_issued_subject: familyIssuedSubject } : {}),
         sub: USER_ID,
         scope: refreshTokenPayload.scope,
         client_id: refreshTokenPayload.client_id,
@@ -1283,6 +1302,151 @@ describe('Security-Critical Tests', () => {
         (mockEnv as unknown as { DB_ADMIN: unknown }).DB_ADMIN = createMockD1();
       });
 
+      describe('the sub of a refresh of a pairwise app (OIDC Core 12.2)', () => {
+        const SALT = 'tenant-pairwise-salt';
+        const subFor = (audience: string) =>
+          computeIdentifier({
+            algorithm: 'authrim_sha256',
+            value: USER_ID,
+            audience,
+            salt: new TextEncoder().encode(SALT),
+          });
+        beforeEach(() => {
+          clientOverrides = { subject_type: 'pairwise' };
+          const keyManagerStub = mockEnv.KEY_MANAGER.get(
+            mockEnv.KEY_MANAGER.idFromName('default-v3')
+          ) as unknown as Record<string, unknown>;
+          Object.assign(keyManagerStub, {
+            getOrCreateSecretRpc: vi.fn().mockResolvedValue({ active: { value: SALT } }),
+          });
+        });
+
+        it('records the sub the ID token carried on the family the code grant begins', async () => {
+          const createFamilyRpc = vi.fn().mockResolvedValue({
+            version: 1,
+            newJti: 'mock-refresh-jti',
+            expiresIn: 2592000,
+            allowedScope: 'openid offline_access',
+          });
+          mockEnv.REFRESH_TOKEN_ROTATOR.get = vi.fn().mockReturnValue({ createFamilyRpc });
+
+          const response = await exchangeCodeForUser('openid offline_access');
+
+          expect(response.status).toBe(200);
+          expect(createFamilyRpc).toHaveBeenCalledWith(
+            expect.objectContaining({ issuedSubject: await subFor('app.example.com') })
+          );
+        });
+
+        it('gives the sub the family recorded when the client is unchanged', async () => {
+          familyIssuedSubject = await subFor('app.example.com');
+          const response = await refreshForUser('openid');
+          expect(response.status).toBe(200);
+          expect(mocks.mockCreateIDToken.mock.calls.at(-1)?.[0]).toMatchObject({
+            sub: familyIssuedSubject,
+          });
+        });
+
+        it('refuses with invalid_grant when the sector changed since the original authentication', async () => {
+          familyIssuedSubject = await subFor('app.example.com');
+          clientOverrides = {
+            subject_type: 'pairwise',
+            redirect_uris: ['https://other.example.org/callback'],
+          };
+          mocks.mockCreateIDToken.mockClear();
+          const response = await refreshForUser('openid');
+          expect(response.status).toBe(400);
+          expect(await parseJsonResponse(response)).toMatchObject({ error: 'invalid_grant' });
+          expect(mocks.mockCreateIDToken).not.toHaveBeenCalled();
+        });
+
+        it('refuses a pairwise refresh token without the account reference, before the family is read', async () => {
+          familyIssuedSubject = await subFor('app.example.com');
+          refreshWithoutReference = true;
+          mocks.mockGetRefreshToken.mockClear();
+          const response = await refreshForUser('openid');
+          expect(response.status).toBe(400);
+          expect(await parseJsonResponse(response)).toMatchObject({ error: 'invalid_grant' });
+          expect(mocks.mockGetRefreshToken).not.toHaveBeenCalled();
+        });
+
+        it('opens the account from the reference: the family is read by the account id, never the presented sub', async () => {
+          familyIssuedSubject = await subFor('app.example.com');
+          const response = await refreshForUser('openid');
+          expect(response.status).toBe(200);
+          expect(mocks.mockGetRefreshToken.mock.calls.at(-1)?.[1]).toBe(USER_ID);
+          // The new access and refresh tokens carry the recorded sub and the reference.
+          const access = mocks.mockCreateAccessToken.mock.calls.at(-1)?.[0] as Record<
+            string,
+            unknown
+          >;
+          expect(access.sub).toBe(familyIssuedSubject);
+          expect(JSON.stringify(access)).not.toContain(USER_ID);
+          await expect(
+            openSubjectReference(
+              mockEnv as unknown as { OBJECT_ENCRYPTION_ROOT_KEY: string },
+              { tenantId: 'default', clientId: 'confidential-client-001' },
+              access.authrim_subject_ref as string
+            )
+          ).resolves.toBe(USER_ID);
+          const refresh = mocks.mockCreateRefreshToken.mock.calls.at(-1)?.[0] as Record<
+            string,
+            unknown
+          >;
+          expect(refresh.sub).toBe(familyIssuedSubject);
+          expect(JSON.stringify(refresh)).not.toContain(USER_ID);
+        });
+
+        it('refuses a pairwise family that recorded no sub', async () => {
+          mocks.mockCreateIDToken.mockClear();
+          const response = await refreshForUser('openid');
+          expect(response.status).toBe(400);
+          expect(await parseJsonResponse(response)).toMatchObject({ error: 'invalid_grant' });
+        });
+      });
+
+      describe('a claims parameter sub value on the code grant of a pairwise app', () => {
+        const SALT = 'tenant-pairwise-salt';
+        const claimsWith = (sub: unknown) =>
+          JSON.stringify({
+            id_token: { sub: Array.isArray(sub) ? { values: sub } : { value: sub } },
+          });
+        async function expectedSub() {
+          return computeIdentifier({
+            algorithm: 'authrim_sha256',
+            value: USER_ID,
+            audience: 'app.example.com',
+            salt: new TextEncoder().encode(SALT),
+          });
+        }
+        beforeEach(() => {
+          clientOverrides = { subject_type: 'pairwise' };
+          const keyManagerStub = mockEnv.KEY_MANAGER.get(
+            mockEnv.KEY_MANAGER.idFromName('default-v3')
+          ) as unknown as Record<string, unknown>;
+          Object.assign(keyManagerStub, {
+            getOrCreateSecretRpc: vi.fn().mockResolvedValue({ active: { value: SALT } }),
+          });
+        });
+
+        it.each([['value'], ['values']])('accepts the issued pairwise sub (%s)', async (kind) => {
+          const sub = await expectedSub();
+          codeClaims = claimsWith(kind === 'values' ? [sub] : sub);
+          const response = await exchangeCodeForUser();
+          expect(response.status).toBe(200);
+          expect(mocks.mockCreateIDToken.mock.calls.at(-1)?.[0]).toMatchObject({ sub });
+        });
+
+        it.each([['value'], ['values']])('refuses the raw account id (%s)', async (kind) => {
+          codeClaims = claimsWith(kind === 'values' ? [USER_ID] : USER_ID);
+          mocks.mockCreateIDToken.mockClear();
+          const response = await exchangeCodeForUser();
+          expect(response.status).toBe(400);
+          expect(await parseJsonResponse(response)).toMatchObject({ error: 'invalid_request' });
+          expect(mocks.mockCreateIDToken).not.toHaveBeenCalled();
+        });
+      });
+
       describe.each(flows)('on the %s grant', (_grant, exchange) => {
         it('records one scalar failure on the real dedicated Admin database', async () => {
           const store = issuanceFailureDatabase();
@@ -1326,6 +1490,70 @@ describe('Security-Critical Tests', () => {
           }
         });
 
+        it('issues a pairwise app the built-in pairwise sub with no Mapping Set, never the user id', async () => {
+          clientOverrides = { subject_type: 'pairwise' };
+          const salt = 'tenant-pairwise-salt';
+          const keyManagerStub = mockEnv.KEY_MANAGER.get(
+            mockEnv.KEY_MANAGER.idFromName('default-v3')
+          ) as unknown as Record<string, unknown>;
+          Object.assign(keyManagerStub, {
+            getOrCreateSecretRpc: vi.fn().mockResolvedValue({ active: { value: salt } }),
+          });
+          // What a persistent_identifier step (authrim_sha256, the sector, the account) makes.
+          const expected = await computeIdentifier({
+            algorithm: 'authrim_sha256',
+            value: USER_ID,
+            audience: 'app.example.com',
+            salt: new TextEncoder().encode(salt),
+          });
+
+          // The sub the family recorded at the original authentication (read on a refresh).
+          familyIssuedSubject = expected;
+
+          const response = await exchange();
+
+          expect(response.status).toBe(200);
+          const idClaims = mocks.mockCreateIDToken.mock.calls.at(-1)?.[0] as Record<
+            string,
+            unknown
+          >;
+          expect(idClaims.sub).toBe(expected);
+          expect(idClaims.sub).not.toBe(USER_ID);
+          await expect(
+            openSubjectReference(
+              mockEnv as unknown as { OBJECT_ENCRYPTION_ROOT_KEY: string },
+              { tenantId: 'default', clientId: 'confidential-client-001' },
+              idClaims.authrim_subject_ref as string
+            )
+          ).resolves.toBe(USER_ID);
+          // The access token carries the same sub and the sealed account reference, never the id.
+          const accessClaims = mocks.mockCreateAccessToken.mock.calls.at(-1)?.[0] as Record<
+            string,
+            unknown
+          >;
+          expect(accessClaims.sub).toBe(expected);
+          await expect(
+            openSubjectReference(
+              mockEnv as unknown as { OBJECT_ENCRYPTION_ROOT_KEY: string },
+              { tenantId: 'default', clientId: 'confidential-client-001' },
+              accessClaims.authrim_subject_ref as string
+            )
+          ).resolves.toBe(USER_ID);
+          expect(JSON.stringify(accessClaims)).not.toContain(USER_ID);
+        });
+
+        it('refuses to issue a pairwise app any ID token when its sector or salt is unavailable', async () => {
+          clientOverrides = {
+            subject_type: 'pairwise',
+            redirect_uris: ['https://a.example/cb', 'https://b.example/cb'],
+          };
+          // (A refresh of a family that recorded the sub it began with.)
+          familyIssuedSubject = 'recorded-sub';
+          const response = await exchange();
+          expect(response.status).toBe(500);
+          expect(mocks.mockCreateIDToken).not.toHaveBeenCalled();
+        });
+
         it.each([
           ['a tenant default naming a Mapping Set that does not exist', 'set-gone'],
           ['a tenant default that is not a Mapping Set ID', 'not a set id'],
@@ -1336,8 +1564,10 @@ describe('Security-Critical Tests', () => {
           const response = await exchange();
 
           expect(response.status).toBe(400);
+          // A refresh whose mapping cannot be applied ends the grant (the user authenticates
+          // again); the code grant says the app's configuration is invalid.
           expect(await parseJsonResponse<{ error: string }>(response)).toMatchObject({
-            error: 'invalid_client',
+            error: _grant === 'refresh_token' ? 'invalid_grant' : 'invalid_client',
           });
           expect(mocks.mockCreateIDToken).not.toHaveBeenCalled();
         });
@@ -1357,16 +1587,12 @@ describe('Security-Critical Tests', () => {
 
     describe.each(Object.entries(MAPPED_SUBS))('with a %s sub', (_kind, mappedSub) => {
       describe.each(flows)('on the %s grant', (_grant, exchange) => {
-        it("finds the user's consent and issues the ID token with the mapped sub", async () => {
+        it('issues the ID token with the mapped sub under the approval the grant carries', async () => {
           mapSubTo(mappedSub);
 
           const response = await exchange();
 
           expect(response.status).toBe(200);
-          // The consent is looked up by the user, not by the sub the ID token carries.
-          expect(releaseChecks).toHaveLength(1);
-          expect(releaseChecks[0].subjectId).toBe(USER_ID);
-          expect(releaseChecks[0].claims.sub).toBe(mappedSub);
           const idClaims = mocks.mockCreateIDToken.mock.calls.at(-1)?.[0] as Record<
             string,
             unknown
@@ -1385,9 +1611,39 @@ describe('Security-Critical Tests', () => {
           });
         });
 
-        it('asks for consent, and issues nothing, when the user has not consented', async () => {
+        it('puts the approval the grant carries on the access token it issues', async () => {
           mapSubTo(mappedSub);
-          consentedUsers.clear();
+          grantApproval = ['email', 'nickname'];
+
+          const response = await exchange();
+
+          expect(response.status).toBe(200);
+          expect(mocks.mockCreateAccessToken.mock.calls.at(-1)?.[0]).toMatchObject({
+            authrim_release: ['email', 'nickname'],
+          });
+        });
+
+        it('releases an approved claim, and drops an optional one the grant does not approve', async () => {
+          mapSubTo(mappedSub);
+          mappedExtraClaims = { email: 'a@example.com', nickname: 'Al' };
+          grantApproval = ['email'];
+
+          const response = await exchange();
+
+          expect(response.status).toBe(200);
+          const idClaims = mocks.mockCreateIDToken.mock.calls.at(-1)?.[0] as Record<
+            string,
+            unknown
+          >;
+          expect(idClaims.sub).toBe(mappedSub);
+          expect(idClaims.email).toBe('a@example.com');
+          expect(idClaims).not.toHaveProperty('nickname');
+        });
+
+        it('asks for consent, and issues nothing, when a required claim is not approved', async () => {
+          mapSubTo(mappedSub);
+          mappedExtraClaims = { email: 'a@example.com' };
+          grantApproval = ['nickname'];
 
           const response = await exchange();
 
@@ -1395,20 +1651,39 @@ describe('Security-Critical Tests', () => {
           expect((await parseJsonResponse<{ error: string }>(response)).error).toBe(
             'consent_required'
           );
-          expect(releaseChecks[0].subjectId).toBe(USER_ID);
           expect(mocks.mockCreateIDToken).not.toHaveBeenCalled();
         });
 
-        it('is not satisfied by a consent recorded under the mapped sub', async () => {
+        it('releases only the protocol claims for a grant that carries no approval', async () => {
           mapSubTo(mappedSub);
-          consentedUsers = new Set([mappedSub]);
+          mappedExtraClaims = { nickname: 'Al' };
+          grantApproval = null;
 
           const response = await exchange();
 
-          expect(response.status).toBe(400);
-          expect((await parseJsonResponse<{ error: string }>(response)).error).toBe(
-            'consent_required'
-          );
+          expect(response.status).toBe(200);
+          const idClaims = mocks.mockCreateIDToken.mock.calls.at(-1)?.[0] as Record<
+            string,
+            unknown
+          >;
+          expect(idClaims.sub).toBe(mappedSub);
+          expect(idClaims).not.toHaveProperty('nickname');
+        });
+
+        it('releases the required claims only when the app does not ask (@required)', async () => {
+          mapSubTo(mappedSub);
+          mappedExtraClaims = { email: 'a@example.com', nickname: 'Al' };
+          grantApproval = ['@required'];
+
+          const response = await exchange();
+
+          expect(response.status).toBe(200);
+          const idClaims = mocks.mockCreateIDToken.mock.calls.at(-1)?.[0] as Record<
+            string,
+            unknown
+          >;
+          expect(idClaims.email).toBe('a@example.com');
+          expect(idClaims).not.toHaveProperty('nickname');
         });
       });
     });
@@ -1425,6 +1700,8 @@ describe('Security-Critical Tests', () => {
       });
 
       beforeEach(() => {
+        // A refresh of a family that recorded the sub the mapping issued at the original grant.
+        familyIssuedSubject = 'alice';
         // The Admin database: the Mapping Set the app is bound to is read from it.
         (mockEnv as unknown as { DB_ADMIN: unknown }).DB_ADMIN = createMockD1();
         mocks.mockFindCanonicalRuntimeUserProjection.mockImplementation(async (userId: string) => ({
@@ -1460,6 +1737,21 @@ describe('Security-Critical Tests', () => {
           created_at: '2026-01-01T00:00:00.000Z',
           updated_at: '2026-01-01T00:00:00.000Z',
         }));
+        const edge: RuntimeIdentityMappingBinding['edges'][number] = {
+          id: 'edge-preferred-username-to-sub',
+          sourceRef: {
+            side: 'source',
+            namespace: 'oidc.claim',
+            path: 'preferred_username',
+            catalogEntryId: 'field.oidc.preferred_username',
+          },
+          targetRef: {
+            side: 'destination',
+            namespace: 'oidc.claim',
+            path: 'sub',
+            catalogEntryId: 'field.oidc.sub',
+          },
+        };
         mappingFixture.binding = {
           id: 'binding-1',
           tenantId: 'default',
@@ -1478,21 +1770,14 @@ describe('Security-Critical Tests', () => {
               field('field.oidc.sub', 'sub'),
             ],
           },
-          edges: [
+          edges: [edge],
+          graphRules: [
             {
-              id: 'edge-preferred-username-to-sub',
-              sourceRef: {
-                side: 'source',
-                namespace: 'oidc.claim',
-                path: 'preferred_username',
-                catalogEntryId: 'field.oidc.preferred_username',
-              },
-              targetRef: {
-                side: 'destination',
-                namespace: 'oidc.claim',
-                path: 'sub',
-                catalogEntryId: 'field.oidc.sub',
-              },
+              id: 'rule-preferred-username-to-sub',
+              targetRef: edge.targetRef,
+              edges: [edge],
+              transforms: [],
+              output: { edgeIndex: 0 },
             },
           ],
           transforms: [],
@@ -1508,6 +1793,182 @@ describe('Security-Critical Tests', () => {
       afterEach(() => {
         mappingFixture.binding = null;
       });
+
+      function subStep(parameters: Record<string, unknown>) {
+        const binding = mappingFixture.binding;
+        if (typeof binding !== 'object' || binding === null) throw new Error('binding missing');
+        const graph: NonNullable<RuntimeIdentityMappingBinding['graphRules']>[number] = {
+          id: 'rule-sub',
+          targetRef: { side: 'destination', namespace: 'oidc.claim', path: 'sub' },
+          edges: [],
+          transforms: [
+            {
+              id: 'step-sub',
+              operation: 'persistent_identifier',
+              inputs: [],
+              parameters: { input: 'account', format: 'plain', ...parameters },
+            },
+          ],
+          output: { stepIndex: 0 },
+        };
+        Object.assign(binding, {
+          edges: graph.edges,
+          graphRules: [graph],
+          transforms: graph.transforms.map((step) => ({
+            ...step,
+            inputEdgeIds: [],
+            outputTargetRef: graph.targetRef,
+          })),
+        });
+      }
+
+      it('answers invalid_grant (not invalid_client) when the mapping now cannot issue the sub', async () => {
+        familyIssuedSubject = 'alice';
+        // A setting no identifier is made from: a fault of the mapping, which ends the grant.
+        subStep({ algorithm: 'no_such_algorithm' });
+        mocks.mockCreateAccessToken.mockClear();
+
+        const response = await refreshForUser('profile');
+
+        expect(response.status).toBe(400);
+        expect(await parseJsonResponse(response)).toMatchObject({ error: 'invalid_grant' });
+        expect(mocks.mockCreateAccessToken).not.toHaveBeenCalled();
+      });
+
+      describe('when the infrastructure fails under the real derivation', () => {
+        const failures: Array<[string, () => void, Record<string, unknown>]> = [
+          [
+            'the salt cannot be read (key manager RPC fails)',
+            () => {
+              const stub = mockEnv.KEY_MANAGER.get(
+                mockEnv.KEY_MANAGER.idFromName('default-v3')
+              ) as unknown as Record<string, unknown>;
+              Object.assign(stub, {
+                getOrCreateSecretRpc: vi.fn().mockRejectedValue(new Error('key manager down')),
+              });
+            },
+            { algorithm: 'authrim_sha256' },
+          ],
+          [
+            'the exceptions cannot be read (database read fails)',
+            () => {
+              const stub = mockEnv.KEY_MANAGER.get(
+                mockEnv.KEY_MANAGER.idFromName('default-v3')
+              ) as unknown as Record<string, unknown>;
+              Object.assign(stub, {
+                getOrCreateSecretRpc: vi.fn().mockResolvedValue({ active: { value: 'salt' } }),
+              });
+              // Only the read of the exception list fails; the rest of the database answers.
+              const healthy = createMockD1();
+              const prepare = healthy.prepare.bind(healthy);
+              healthy.prepare = ((query: string) => {
+                if (query.includes('mapped_identifier_exceptions')) {
+                  throw new Error('d1 down');
+                }
+                return prepare(query);
+              }) as typeof healthy.prepare;
+              (mockEnv as unknown as { DB_ADMIN: unknown }).DB_ADMIN = healthy;
+            },
+            { algorithm: 'authrim_sha256', exceptions: 'blocked-apps' },
+          ],
+        ];
+
+        it.each(failures)('answers server_error on a refresh when %s', async (_n, inject, step) => {
+          familyIssuedSubject = 'alice';
+          subStep(step);
+          inject();
+          mocks.mockCreateAccessToken.mockClear();
+
+          const response = await refreshForUser('profile');
+
+          expect(response.status).toBe(500);
+          expect(await parseJsonResponse(response)).toMatchObject({ error: 'server_error' });
+          expect(mocks.mockCreateAccessToken).not.toHaveBeenCalled();
+        });
+
+        describe('on the second evaluation of a refresh with openid (the ID token reissue)', () => {
+          const SALT = 'second-evaluation-salt';
+          function keyManagerStub() {
+            return mockEnv.KEY_MANAGER.get(
+              mockEnv.KEY_MANAGER.idFromName('default-v3')
+            ) as unknown as Record<string, unknown>;
+          }
+          async function arrange(second: () => unknown) {
+            // The family recorded what the first evaluation derives (the app's own ID).
+            familyIssuedSubject = await computeIdentifier({
+              algorithm: 'authrim_sha256',
+              value: USER_ID,
+              audience: 'confidential-client-001',
+              salt: new TextEncoder().encode(SALT),
+            });
+            subStep({ algorithm: 'authrim_sha256' });
+            let calls = 0;
+            Object.assign(keyManagerStub(), {
+              getOrCreateSecretRpc: vi.fn().mockImplementation(async () => {
+                calls += 1;
+                if (calls === 1) return { active: { value: SALT } };
+                return second();
+              }),
+            });
+            mocks.mockCreateAccessToken.mockClear();
+            mocks.mockCreateIDToken.mockClear();
+          }
+
+          it('answers server_error when the salt cannot be read the second time', async () => {
+            await arrange(() => {
+              throw new Error('key manager down');
+            });
+
+            const response = await refreshForUser('openid profile');
+
+            expect(response.status).toBe(500);
+            expect(await parseJsonResponse(response)).toMatchObject({ error: 'server_error' });
+            expect(mocks.mockCreateIDToken).not.toHaveBeenCalled();
+          });
+
+          it('answers invalid_grant when the mapping fails for a reason of its own the second time', async () => {
+            await arrange(() => {
+              // The mapping no longer makes an identifier from these settings.
+              subStep({ algorithm: 'no_such_algorithm' });
+              return { active: { value: SALT } };
+            });
+
+            const response = await refreshForUser('openid profile');
+
+            expect(response.status).toBe(400);
+            expect(await parseJsonResponse(response)).toMatchObject({ error: 'invalid_grant' });
+            expect(mocks.mockCreateIDToken).not.toHaveBeenCalled();
+          });
+        });
+
+        it.each(failures)('keeps the code grant answer when %s', async (_n, inject, step) => {
+          subStep(step);
+          inject();
+
+          const response = await exchangeCodeForUser('profile');
+
+          // As before: the app's mapping could not be applied (unchanged by the refresh rule).
+          expect(response.status).toBe(400);
+          expect(await parseJsonResponse(response)).toMatchObject({ error: 'invalid_client' });
+        });
+      });
+
+      it.each([['profile'], ['api:read offline_access'], ['openid profile']])(
+        'refuses a refresh of a family that began before this mapping, with no ID token or any (%s)',
+        async (scope) => {
+          // The family recorded the user's id (no mapping then); the app's mapping now issues
+          // another sub, so the refresh is refused whatever it asks for: no access token names
+          // the user by their id in its place.
+          familyIssuedSubject = undefined;
+          mocks.mockCreateAccessToken.mockClear();
+
+          const response = await refreshForUser(scope);
+
+          expect(response.status).toBe(400);
+          expect(await parseJsonResponse(response)).toMatchObject({ error: 'invalid_grant' });
+          expect(mocks.mockCreateAccessToken).not.toHaveBeenCalled();
+        }
+      );
 
       describe.each(flows)('on the %s grant', (_grant, exchange) => {
         it.each(['openid', 'openid profile'])(
@@ -1529,8 +1990,9 @@ describe('Security-Critical Tests', () => {
             expect(idClaims).not.toHaveProperty('preferred_username');
             expect(idClaims).not.toHaveProperty('email');
             expect(idClaims).not.toHaveProperty('phone_number');
+            // The access token carries the sub the mapping derives and the account reference.
             expect(mocks.mockCreateAccessToken.mock.calls.at(-1)?.[0]).toMatchObject({
-              sub: USER_ID,
+              sub: 'alice',
             });
             await expect(
               openSubjectReference(
@@ -1550,7 +2012,9 @@ describe('Security-Critical Tests', () => {
                 edges: unknown[];
                 validationRules: unknown[];
               };
-              binding.edges = [];
+              Object.assign(binding, { edges: [], graphRules: [] });
+              // This mapping issues no sub: the family recorded the user's id.
+              familyIssuedSubject = undefined;
               binding.validationRules = [
                 {
                   id: 'rule-username-required',
@@ -1589,6 +2053,8 @@ describe('Security-Critical Tests', () => {
           'on the %s grant with a mapping that reads only a custom attribute',
           (_grant, exchange) => {
             it('looks up no profile or contact value for it', async () => {
+              // The sub is not the mapping's here (its attribute is not available): the user's id.
+              familyIssuedSubject = undefined;
               const binding = mappingFixture.binding as {
                 catalog: { entries: Array<{ id: string; path: string }> };
                 edges: Array<{ sourceRef: { path: string } }>;
@@ -1611,11 +2077,10 @@ describe('Security-Critical Tests', () => {
       });
     });
 
-    it('still checks the consent by the user id when the app has no identity mapping', async () => {
+    it('issues the ID token for the user id when the app has no identity mapping', async () => {
       const response = await exchangeCodeForUser();
 
       expect(response.status).toBe(200);
-      expect(releaseChecks[0].subjectId).toBe(USER_ID);
       expect(mocks.mockCreateIDToken.mock.calls.at(-1)?.[0]).toMatchObject({ sub: USER_ID });
     });
   });
@@ -1929,6 +2394,140 @@ describe('Security-Critical Tests', () => {
         expect(response.status).toBe(400);
         expect(body.error).toBe('invalid_request');
         expect(body.error_description).toContain('DPoP proof is required');
+        expect(mocks.mockCreateAccessToken).not.toHaveBeenCalled();
+      });
+
+      it('requires the registered mTLS certificate for client credentials and binds the token', async () => {
+        const client = createM2MClient({
+          tls_client_certificate_bound_access_tokens: true,
+          token_endpoint_auth_method: 'client_secret_post',
+        });
+        mocks.mockLoadTenantProfileCached.mockResolvedValue({
+          tenant_id: 'default',
+          allows_client_credentials: true,
+          max_token_ttl_seconds: 3600,
+        });
+        mocks.mockGetClientCached.mockResolvedValue(client);
+        mocks.mockGetProtocolSettingsCached.mockResolvedValue({
+          feature_client_credentials_enabled: true,
+        });
+        const request = () =>
+          createMockContext({
+            method: 'POST',
+            body: {
+              grant_type: 'client_credentials',
+              client_id: client.client_id,
+              client_secret: 'valid-secret',
+              scope: 'api:read',
+            },
+            env: { ...mockEnv, ENABLE_CLIENT_CREDENTIALS: 'true' },
+          });
+
+        expect((await tokenHandler(request())).status).toBe(401);
+        expect(mocks.mockCreateAccessToken).not.toHaveBeenCalled();
+
+        mocks.mockValidateClientCertificateBinding.mockResolvedValue({
+          valid: true,
+          thumbprint: 'cert-thumbprint',
+        });
+        expect((await tokenHandler(request())).status).toBe(200);
+        expect(mocks.mockCreateAccessToken.mock.calls.at(-1)?.[0]).toMatchObject({
+          cnf: { 'x5t#S256': 'cert-thumbprint' },
+        });
+      });
+
+      it('does not consume an authorization code without the registered mTLS certificate', async () => {
+        const client = createConfidentialClient({
+          require_pkce: false,
+          tls_client_certificate_bound_access_tokens: true,
+        });
+        const authCodeData = createAuthCodeData();
+        const consumeCodeRpc = vi.fn().mockResolvedValue(authCodeData);
+        mocks.mockGetClientCached.mockResolvedValue(client);
+        mockEnv.AUTH_CODE_STORE.get = vi.fn().mockReturnValue({ consumeCodeRpc });
+
+        const response = await tokenHandler(
+          createMockContext({
+            method: 'POST',
+            body: {
+              grant_type: 'authorization_code',
+              code: 'valid-auth-code',
+              redirect_uri: authCodeData.redirectUri,
+              client_id: client.client_id,
+              client_secret: 'valid-secret',
+            },
+            env: mockEnv,
+          })
+        );
+
+        expect(response.status).toBe(401);
+        expect(consumeCodeRpc).not.toHaveBeenCalled();
+      });
+
+      it('rejects ordinary authorization-code redemption of Direct Auth codes before scope checks', async () => {
+        const client = createConfidentialClient({
+          require_pkce: false,
+          requestable_scopes: ['openid'],
+        });
+        const redirectUri = 'https://authrim.local/direct-auth/callback';
+        const authCodeData = createAuthCodeData({ redirectUri, scope: 'openid admin:all' });
+        mocks.mockGetClientCached.mockResolvedValue(client);
+        const consumeCodeRpc = vi.fn().mockResolvedValue(authCodeData);
+        mockEnv.AUTH_CODE_STORE.get = vi.fn().mockReturnValue({ consumeCodeRpc });
+
+        const response = await tokenHandler(
+          createMockContext({
+            method: 'POST',
+            body: {
+              grant_type: 'authorization_code',
+              code: 'valid-auth-code',
+              redirect_uri: redirectUri,
+              client_id: client.client_id,
+              client_secret: 'valid-secret',
+            },
+            env: mockEnv,
+          })
+        );
+
+        expect(response.status).toBe(400);
+        expect(await parseJsonResponse(response)).toMatchObject({
+          error: 'invalid_grant',
+          error_description: 'Direct Auth codes require the direct-auth-finish grant',
+        });
+        expect(consumeCodeRpc).not.toHaveBeenCalled();
+        expect(mocks.mockCreateAccessToken).not.toHaveBeenCalled();
+      });
+
+      it('limits client credentials to requestable_scopes', async () => {
+        const client = createM2MClient({
+          requestable_scopes: ['api:read'],
+          allowed_scopes: ['api:read', 'admin:all'],
+          token_endpoint_auth_method: 'client_secret_post',
+        });
+        mocks.mockLoadTenantProfileCached.mockResolvedValue({
+          tenant_id: 'default',
+          allows_client_credentials: true,
+          max_token_ttl_seconds: 3600,
+        });
+        mocks.mockGetClientCached.mockResolvedValue(client);
+        mocks.mockGetProtocolSettingsCached.mockResolvedValue({
+          feature_client_credentials_enabled: true,
+        });
+        const response = await tokenHandler(
+          createMockContext({
+            method: 'POST',
+            body: {
+              grant_type: 'client_credentials',
+              client_id: client.client_id,
+              client_secret: 'valid-secret',
+              scope: 'admin:all',
+            },
+            env: { ...mockEnv, ENABLE_CLIENT_CREDENTIALS: 'true' },
+          })
+        );
+
+        expect(response.status).toBe(400);
+        expect(await parseJsonResponse(response)).toMatchObject({ error: 'invalid_scope' });
         expect(mocks.mockCreateAccessToken).not.toHaveBeenCalled();
       });
 
@@ -2853,6 +3452,7 @@ describe('Security-Critical Tests', () => {
       mocks.mockExtractDPoPProof.mockReturnValue('valid-dpop-proof');
       mocks.mockValidateDPoPProof.mockResolvedValue({ valid: true, jkt: 'dpop-jkt' });
       mocks.mockGetRefreshToken.mockResolvedValue({
+        family_release_approval: ['*'],
         sub: refreshTokenPayload.sub,
         scope: refreshTokenPayload.scope,
         client_id: refreshTokenPayload.client_id,
@@ -3313,6 +3913,7 @@ describe('Security-Critical Tests', () => {
           mocks.mockGetClientCached.mockResolvedValue(client);
           mocks.mockParseToken.mockReturnValue(payload);
           mocks.mockGetRefreshToken.mockResolvedValue({
+            family_release_approval: ['*'],
             sub: payload.sub,
             scope: payload.scope,
             client_id: payload.client_id,
@@ -3547,6 +4148,7 @@ describe('Security-Critical Tests', () => {
       mocks.mockParseToken.mockReturnValue(refreshTokenPayload);
       mocks.mockVerifyToken.mockRejectedValue(new Error('bad signature'));
       mocks.mockGetRefreshToken.mockResolvedValue({
+        family_release_approval: ['*'],
         sub: refreshTokenPayload.sub,
         scope: refreshTokenPayload.scope,
         client_id: refreshTokenPayload.client_id,
@@ -3579,6 +4181,7 @@ describe('Security-Critical Tests', () => {
         mocks.mockGetClientCached.mockResolvedValue(client);
         mocks.mockParseToken.mockReturnValue(payload);
         mocks.mockGetRefreshToken.mockResolvedValue({
+          family_release_approval: ['*'],
           sub: payload.sub,
           scope: payload.scope,
           client_id: payload.client_id,
@@ -3653,6 +4256,7 @@ describe('Security-Critical Tests', () => {
         mocks.mockGetClientCached.mockResolvedValue(client);
         mocks.mockParseToken.mockReturnValue(refreshTokenPayload);
         mocks.mockGetRefreshToken.mockResolvedValue({
+          family_release_approval: ['*'],
           sub: refreshTokenPayload.sub,
           scope: refreshTokenPayload.scope,
           client_id: refreshTokenPayload.client_id,
@@ -3708,6 +4312,7 @@ describe('Security-Critical Tests', () => {
         mocks.mockGetClientCached.mockResolvedValue(client);
         mocks.mockParseToken.mockReturnValue(refreshTokenPayload);
         mocks.mockGetRefreshToken.mockResolvedValue({
+          family_release_approval: ['*'],
           sub: refreshTokenPayload.sub,
           scope: refreshTokenPayload.scope,
           client_id: refreshTokenPayload.client_id,
@@ -3757,6 +4362,7 @@ describe('Security-Critical Tests', () => {
           mocks.mockGetClientCached.mockResolvedValue(client);
           mocks.mockParseToken.mockReturnValue(refreshTokenPayload);
           mocks.mockGetRefreshToken.mockResolvedValue({
+            family_release_approval: ['*'],
             sub: refreshTokenPayload.sub,
             scope: refreshTokenPayload.scope,
             client_id: refreshTokenPayload.client_id,
@@ -3941,6 +4547,7 @@ describe('Security-Critical Tests', () => {
         mocks.mockGetClientCached.mockResolvedValue(client);
         mocks.mockParseToken.mockReturnValue(refreshTokenPayload);
         mocks.mockGetRefreshToken.mockResolvedValue({
+          family_release_approval: ['*'],
           sub: refreshTokenPayload.sub,
           scope: refreshTokenPayload.scope,
           client_id: refreshTokenPayload.client_id,
@@ -3983,6 +4590,7 @@ describe('Security-Critical Tests', () => {
         mocks.mockGetClientCached.mockResolvedValue(client);
         mocks.mockParseToken.mockReturnValue(refreshTokenPayload);
         mocks.mockGetRefreshToken.mockResolvedValue({
+          family_release_approval: ['*'],
           sub: refreshTokenPayload.sub,
           scope: refreshTokenPayload.scope,
           client_id: refreshTokenPayload.client_id,
@@ -4032,6 +4640,7 @@ describe('Security-Critical Tests', () => {
         mocks.mockExtractDPoPProof.mockReturnValue('dpop-proof');
         mocks.mockValidateDPoPProof.mockResolvedValue({ valid: true, jkt: 'browser-jkt' });
         mocks.mockGetRefreshToken.mockResolvedValue({
+          family_release_approval: ['*'],
           sub: refreshTokenPayload.sub,
           scope: refreshTokenPayload.scope,
           client_id: refreshTokenPayload.client_id,
@@ -4096,6 +4705,7 @@ describe('Security-Critical Tests', () => {
         mocks.mockExtractDPoPProof.mockReturnValue('dpop-proof');
         mocks.mockValidateDPoPProof.mockResolvedValue({ valid: true, jkt: 'other-jkt' });
         mocks.mockGetRefreshToken.mockResolvedValue({
+          family_release_approval: ['*'],
           sub: refreshTokenPayload.sub,
           scope: refreshTokenPayload.scope,
           client_id: refreshTokenPayload.client_id,
@@ -4143,6 +4753,7 @@ describe('Security-Critical Tests', () => {
         mocks.mockGetClientCached.mockResolvedValue(client);
         mocks.mockParseToken.mockReturnValue(refreshTokenPayload);
         mocks.mockGetRefreshToken.mockResolvedValue({
+          family_release_approval: ['*'],
           sub: refreshTokenPayload.sub,
           scope: refreshTokenPayload.scope,
           client_id: refreshTokenPayload.client_id,
@@ -4196,6 +4807,7 @@ describe('Security-Critical Tests', () => {
         mocks.mockGetClientCached.mockResolvedValue(client);
         mocks.mockParseToken.mockReturnValue(refreshTokenPayload);
         mocks.mockGetRefreshToken.mockResolvedValue({
+          family_release_approval: ['*'],
           sub: refreshTokenPayload.sub,
           scope: refreshTokenPayload.scope,
           client_id: refreshTokenPayload.client_id,
@@ -4248,6 +4860,7 @@ describe('Security-Critical Tests', () => {
         mocks.mockGetClientCached.mockResolvedValue(client);
         mocks.mockParseToken.mockReturnValue(refreshTokenPayload);
         mocks.mockGetRefreshToken.mockResolvedValue({
+          family_release_approval: ['*'],
           sub: refreshTokenPayload.sub,
           scope: 'openid profile', // Original scope
           client_id: refreshTokenPayload.client_id,
@@ -4289,6 +4902,7 @@ describe('Security-Critical Tests', () => {
         mocks.mockGetClientCached.mockResolvedValue(client);
         mocks.mockParseToken.mockReturnValue(refreshTokenPayload);
         mocks.mockGetRefreshToken.mockResolvedValue({
+          family_release_approval: ['*'],
           sub: refreshTokenPayload.sub,
           scope: 'openid profile email',
           client_id: refreshTokenPayload.client_id,
@@ -4345,6 +4959,7 @@ describe('Security-Critical Tests', () => {
         mocks.mockGetClientCached.mockResolvedValue(client);
         mocks.mockParseToken.mockReturnValue(refreshTokenPayload);
         mocks.mockGetRefreshToken.mockResolvedValue({
+          family_release_approval: ['*'],
           sub: refreshTokenPayload.sub,
           scope: refreshTokenPayload.scope,
           client_id: refreshTokenPayload.client_id,
@@ -4405,6 +5020,7 @@ describe('Security-Critical Tests', () => {
         mocks.mockGetClientCached.mockResolvedValue(client);
         mocks.mockParseToken.mockReturnValue(refreshTokenPayload);
         mocks.mockGetRefreshToken.mockResolvedValue({
+          family_release_approval: ['*'],
           sub: refreshTokenPayload.sub,
           scope: refreshTokenPayload.scope,
           client_id: refreshTokenPayload.client_id,
@@ -4444,6 +5060,7 @@ describe('Security-Critical Tests', () => {
         mocks.mockGetClientCached.mockResolvedValue(client);
         mocks.mockParseToken.mockReturnValue(refreshTokenPayload);
         mocks.mockGetRefreshToken.mockResolvedValue({
+          family_release_approval: ['*'],
           sub: refreshTokenPayload.sub,
           scope: refreshTokenPayload.scope,
           client_id: 'client-b', // Token was issued to different client

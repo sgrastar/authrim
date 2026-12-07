@@ -2,7 +2,8 @@
  * Status List Route Tests
  */
 
-import { describe, it, expect, vi, beforeEach, beforeAll } from 'vitest';
+import { buildCertificate, bytesToBase64 } from '@authrim/ar-lib-core';
+import { describe, it, expect, vi, beforeEach, beforeAll, afterEach } from 'vitest';
 import { Hono } from 'hono';
 import { statusListRoute, statusListJsonRoute } from '../status-list';
 import type { Env } from '../../../types';
@@ -35,6 +36,18 @@ const mockListData = {
   purpose: 'revocation' as const,
   encoded_list: 'H4sIAAAAAAAAA2NgGAUjHQAAAfQB9A',
   updated_at: '2024-01-01T00:00:00.000Z',
+  format: 'w3c_bitstring_v1',
+  bits: 1,
+  version: 0,
+};
+
+const mockTslListData = {
+  ...mockListData,
+  id: 'sl_r_tenant1_tsl',
+  encoded_list: 'eJzTBwAAAQAB',
+  format: 'ietf_tsl_v1',
+  bits: 2,
+  version: 7,
 };
 
 // Will be populated in beforeAll
@@ -254,6 +267,253 @@ describe('Status List Routes', () => {
       );
 
       expect(res.headers.get('Cache-Control')).toBe('public, max-age=300');
+    });
+  });
+
+  describe('Token Status List (ietf_tsl_v1)', () => {
+    const T0 = Date.UTC(2026, 10, 3, 12, 2, 30); // inside the 12:00 window
+    const WINDOW_START = Math.floor(T0 / 1000 / 300) * 300;
+    const request = (env: Env, headers: Record<string, string> = {}) =>
+      app.request(
+        '/vci/status-lists/sl_r_tenant1_tsl',
+        { headers: { host: 'tenant1.issuer.example.com', ...headers } },
+        env
+      );
+
+    beforeEach(() => {
+      vi.useFakeTimers({ now: T0, toFake: ['Date'] });
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it('publishes a statuslist+jwt with the draft-14 payload', async () => {
+      const res = await request(createMockEnv(mockTslListData));
+
+      expect(res.status).toBe(200);
+      expect(res.headers.get('Content-Type')).toBe('application/statuslist+jwt');
+      expect(res.headers.get('Cache-Control')).toBe('public, max-age=300');
+      const jwt = await res.text();
+      expect(decodeProtectedHeader(jwt)).toMatchObject({ typ: 'statuslist+jwt', alg: 'ES256' });
+      expect(decodeJwt(jwt)).toEqual({
+        iss: 'https://tenant1.issuer.example.com',
+        sub: 'https://tenant1.issuer.example.com/vci/status-lists/sl_r_tenant1_tsl',
+        iat: WINDOW_START,
+        exp: WINDOW_START + 86400,
+        ttl: 300,
+        status_list: { bits: 2, lst: mockTslListData.encoded_list },
+      });
+    });
+
+    it('requires an x5c chain for a tenant that serves HAIP wallets, and only then', async () => {
+      const { privateKey, publicKey } = await generateKeyPair('ES256', { extractable: true });
+      const jwk = await exportJWK(publicKey);
+      const publicJwk = { kty: 'EC', crv: 'P-256', x: jwk.x, y: jwk.y };
+      const name = { commonName: 'Wallet Root', organization: 'Wallet Co' };
+      const der = await buildCertificate(
+        {
+          subject: name,
+          issuer: name,
+          subjectPublicKey: publicJwk,
+          issuerPublicKey: publicJwk,
+          notBefore: new Date(Date.now() - 3600_000),
+          notAfter: new Date(Date.now() + 365 * 24 * 3600_000),
+          isCA: true,
+          pathLength: 1,
+        },
+        async (tbs) =>
+          new Uint8Array(
+            await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, privateKey, tbs)
+          )
+      );
+      const sha256 = [...new Uint8Array(await crypto.subtle.digest('SHA-256', der))]
+        .map((byte) => byte.toString(16).padStart(2, '0'))
+        .join('');
+      const root = { certificate: bytesToBase64(der), sha256 };
+      const withWallet = (env: Env, keyRoots: unknown[]): Env => {
+        (env as unknown as { SETTINGS: KVNamespace }).SETTINGS = {
+          get: vi.fn(async (key: string) =>
+            key.endsWith(':wallet-attestation-allowlist')
+              ? JSON.stringify({
+                  version: 1,
+                  updatedAt: 1,
+                  revision: 1,
+                  entries: [
+                    {
+                      clientId: 'keyring-wallet',
+                      label: 'Keyring',
+                      enabled: true,
+                      attestationRoots: [root],
+                      keyAttestationRoots: keyRoots,
+                      redirectUris: ['https://wallet.example.com/cb'],
+                    },
+                  ],
+                })
+              : null
+          ),
+        } as unknown as KVNamespace;
+        return env;
+      };
+      const signRpc = (env: Env) =>
+        (
+          env.KEY_MANAGER as unknown as {
+            get: () => { signStatusListCredentialRpc: ReturnType<typeof vi.fn> };
+          }
+        ).get().signStatusListCredentialRpc;
+
+      // No HAIP wallet: signed as before, without the option.
+      const plain = createMockEnv(mockTslListData);
+      expect((await request(plain)).status).toBe(200);
+      expect(signRpc(plain).mock.calls[0]).toHaveLength(1);
+      // A wallet without key attestation roots cannot obtain HAIP credentials: the same.
+      const noRoots = withWallet(createMockEnv(mockTslListData), []);
+      expect((await request(noRoots)).status).toBe(200);
+      expect(signRpc(noRoots).mock.calls[0]).toHaveLength(1);
+      // A HAIP tenant: the chain is required, and without it the list is not served below the
+      // standard (retry later, answered below 500 as nothing was signed).
+      const haip = withWallet(createMockEnv(mockTslListData), [root]);
+      expect((await request(haip)).status).toBe(200);
+      expect(signRpc(haip).mock.calls[0][1]).toEqual({ requireX5c: true });
+      const refused = withWallet(createMockEnv(mockTslListData), [root]);
+      signRpc(refused).mockRejectedValue(new Error('x5c_required'));
+      const response = await request(refused);
+      expect(response.status).toBe(424);
+      expect(await response.json()).toEqual({ error: 'temporarily_unavailable' });
+    });
+
+    it('serves HAIP wallets when ANY enabled entry has key attestation roots, and an enabled flag is needed', async () => {
+      const { privateKey, publicKey } = await generateKeyPair('ES256', { extractable: true });
+      const jwk = await exportJWK(publicKey);
+      const publicJwk = { kty: 'EC', crv: 'P-256', x: jwk.x, y: jwk.y };
+      const name = { commonName: 'Wallet Root', organization: 'Wallet Co' };
+      const der = await buildCertificate(
+        {
+          subject: name,
+          issuer: name,
+          subjectPublicKey: publicJwk,
+          issuerPublicKey: publicJwk,
+          notBefore: new Date(Date.now() - 3600_000),
+          notAfter: new Date(Date.now() + 365 * 24 * 3600_000),
+          isCA: true,
+          pathLength: 1,
+        },
+        async (tbs) =>
+          new Uint8Array(
+            await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, privateKey, tbs)
+          )
+      );
+      const sha256 = [...new Uint8Array(await crypto.subtle.digest('SHA-256', der))]
+        .map((byte) => byte.toString(16).padStart(2, '0'))
+        .join('');
+      const root = { certificate: bytesToBase64(der), sha256 };
+      const entry = (clientId: string, enabled: boolean, keyAttestationRoots: unknown[]) => ({
+        clientId,
+        label: clientId,
+        enabled,
+        attestationRoots: [root],
+        keyAttestationRoots,
+        redirectUris: ['https://wallet.example.com/cb'],
+      });
+      const optionFor = async (entries: unknown[]) => {
+        const env = createMockEnv(mockTslListData);
+        (env as unknown as { SETTINGS: unknown }).SETTINGS = {
+          get: vi.fn(async (key: string) =>
+            // Only the tenant of the list has an allowlist: another tenant's key would find none.
+            key === 'settings:tenant:tenant1:wallet-attestation-allowlist'
+              ? JSON.stringify({ version: 1, updatedAt: 1, revision: 1, entries })
+              : null
+          ),
+        };
+        expect((await request(env)).status).toBe(200);
+        const rpc = (
+          env.KEY_MANAGER as unknown as {
+            get: () => { signStatusListCredentialRpc: ReturnType<typeof vi.fn> };
+          }
+        ).get().signStatusListCredentialRpc;
+        return (rpc.mock.calls[0] as unknown[]).slice(1);
+      };
+
+      // Disabled, although it has roots: not a HAIP wallet.
+      expect(await optionFor([entry('disabled', false, [root])])).toEqual([]);
+      // Enabled but without roots, and disabled with roots, in the same list: neither is a HAIP wallet.
+      expect(
+        await optionFor([
+          entry('enabled-no-roots', true, []),
+          entry('disabled-roots', false, [root]),
+        ])
+      ).toEqual([]);
+      // The first entry does not count, the second one does.
+      expect(await optionFor([entry('first', true, []), entry('second', true, [root])])).toEqual([
+        { requireX5c: true },
+      ]);
+    });
+
+    // An unreadable allowlist leaves it unknown whether HAIP applies: it used to sign without the
+    // x5c requirement (a chain-less list for a HAIP credential); it now refuses with 503.
+    it('answers 503 and signs nothing when the allowlist cannot be read', async () => {
+      const signRpc = (env: Env) =>
+        (
+          env.KEY_MANAGER as unknown as {
+            get: () => { signStatusListCredentialRpc: ReturnType<typeof vi.fn> };
+          }
+        ).get().signStatusListCredentialRpc;
+      for (const settings of [
+        {
+          get: vi.fn(async () => {
+            throw new Error('kv down');
+          }),
+        },
+        { get: vi.fn(async () => '{"version":9}') },
+        { get: vi.fn(async () => 'not json') },
+      ]) {
+        const env = createMockEnv(mockTslListData);
+        (env as unknown as { SETTINGS: unknown }).SETTINGS = settings;
+        const res = await request(env);
+        expect(res.status).toBe(503);
+        expect(await res.json()).toEqual({ error: 'temporarily_unavailable' });
+        expect(signRpc(env)).not.toHaveBeenCalled();
+      }
+    });
+
+    it('answers 304 within a window and a fresh token once the window and ETag change', async () => {
+      const first = await request(createMockEnv(mockTslListData));
+      const etag = first.headers.get('ETag');
+      if (!etag) throw new Error('Expected ETag');
+
+      vi.setSystemTime(T0 + 60_000); // same window
+      const same = await request(createMockEnv(mockTslListData), { 'If-None-Match': etag });
+      expect(same.status).toBe(304);
+      expect(same.headers.get('Cache-Control')).toBe('public, max-age=300');
+
+      vi.setSystemTime(WINDOW_START * 1000 + 300_000 + 1000); // next window
+      const next = await request(createMockEnv(mockTslListData), { 'If-None-Match': etag });
+      expect(next.status).toBe(200);
+      expect(next.headers.get('ETag')).not.toBe(etag);
+      expect(decodeJwt(await next.text()).iat).toBe(WINDOW_START + 300);
+    });
+
+    it('changes the ETag when the list version changes', async () => {
+      const a = await request(createMockEnv(mockTslListData));
+      const b = await request(createMockEnv({ ...mockTslListData, version: 8 }));
+      expect(a.headers.get('ETag')).not.toBe(b.headers.get('ETag'));
+    });
+
+    it('keeps serving legacy lists as Bitstring Status List credentials', async () => {
+      const res = await app.request(
+        '/vci/status-lists/sl_r_tenant1_abc123',
+        { headers: { host: 'tenant1.issuer.example.com' } },
+        createMockEnv(mockListData)
+      );
+      expect(decodeJwt(await res.text())).toHaveProperty('vc');
+    });
+
+    it('exposes format, bits and version on the debug route', async () => {
+      const res = await app.request(
+        '/vci/status-lists/sl_r_tenant1_tsl/json',
+        { headers: { host: 'tenant1.issuer.example.com' } },
+        createMockEnv(mockTslListData)
+      );
+      expect(await res.json()).toMatchObject({ format: 'ietf_tsl_v1', bits: 2, version: 7 });
     });
   });
 

@@ -1,4 +1,4 @@
-import type { AuthenticationMethodsResponse } from '$lib/api/authentication-methods';
+import type { AuthenticationMethodsResponse } from '#lib/api/authentication-methods.js';
 
 export type HumanVerificationProvider = 'turnstile' | 'hcaptcha' | 'recaptcha';
 
@@ -22,6 +22,18 @@ function getCacheTtlMs(data: AuthenticationMethodsResponse): number {
 	return ttlSeconds * 1000;
 }
 
+/**
+ * The cached answer of a key if it is still fresh, else null. Never loads: for a path that must
+ * not wait for or make a request (the plain sign-in entry's environment banner).
+ */
+export function peekCachedAuthenticationMethods(
+	cacheKey: string,
+	now = Date.now()
+): AuthenticationMethodsResponse | null {
+	const cached = cache.get(cacheKey);
+	return cached && cached.expiresAt > now ? cached.data : null;
+}
+
 export async function getCachedAuthenticationMethods(
 	cacheKey: string,
 	loader: Loader,
@@ -33,7 +45,9 @@ export async function getCachedAuthenticationMethods(
 	}
 
 	const data = await loader();
-	if (data) {
+	// An answer the server marks as not to be kept (cacheTTL 0: a setting it could not read) is
+	// used for this request only, or it would be served until a default lifetime runs out.
+	if (data && Number(data.meta?.cacheTTL) !== 0) {
 		cache.set(cacheKey, {
 			data,
 			expiresAt: Date.now() + getCacheTtlMs(data)

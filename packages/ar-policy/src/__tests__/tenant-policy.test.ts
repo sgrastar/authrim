@@ -29,8 +29,16 @@ const context = {
   timestamp: Date.now(),
 };
 
-function db(rows: unknown[]): DatabaseAdapter {
-  return { query: vi.fn(async () => rows) } as unknown as DatabaseAdapter;
+/** The tenant's rules, and its rules version (`policy_rules_version`; none: no row). */
+function db(rows: unknown[], version: { value?: number } = {}): DatabaseAdapter {
+  return {
+    query: vi.fn(async () => rows),
+    queryOne: vi.fn(async (sql: string) =>
+      sql.includes('FROM policy_rules_version') && version.value !== undefined
+        ? { version: version.value }
+        : null
+    ),
+  } as unknown as DatabaseAdapter;
 }
 
 describe('tenant custom rules', () => {
@@ -92,47 +100,61 @@ describe('tenant custom rules', () => {
     expect(evaluator.evaluate({ ...context, subjectRoles: [role('viewer')] }).allowed).toBe(false);
   });
 
-  it('does not match a role limited to another organization, or one that ended', () => {
+  it('does not match a role limited to another group, or one that ended', () => {
     const evaluator = createTenantRuleEvaluator([
       toTenantPolicyRule({
         ...baseRow,
         conditions: JSON.stringify([
-          { type: 'has_role', params: { role: 'auditor', scope: 'org', scopeTarget: 'org:b' } },
+          { type: 'has_role', params: { role: 'auditor', scope: 'group', scopeTarget: 'group:b' } },
         ]),
       })!,
     ]);
     const auditor = (scopeTarget: string, expiresAt?: number) => ({
       name: 'auditor',
-      scope: 'org' as const,
+      scope: 'group' as const,
       scopeTarget,
       expiresAt,
     });
-    const inOrgB = { ...context, resourceOrgId: 'b' };
-    expect(evaluator.evaluate({ ...inOrgB, subjectRoles: [auditor('org:b')] }).allowed).toBe(true);
-    expect(evaluator.evaluate({ ...inOrgB, subjectRoles: [auditor('org:a')] }).allowed).toBe(false);
+    const inGroupB = { ...context, resourceGroupIds: ['b'] };
+    expect(evaluator.evaluate({ ...inGroupB, subjectRoles: [auditor('group:b')] }).allowed).toBe(
+      true
+    );
+    expect(evaluator.evaluate({ ...inGroupB, subjectRoles: [auditor('group:a')] }).allowed).toBe(
+      false
+    );
     expect(
-      evaluator.evaluate({ ...inOrgB, subjectRoles: [auditor('org:b', Date.now() - 1000)] }).allowed
+      evaluator.evaluate({ ...inGroupB, subjectRoles: [auditor('group:b', Date.now() - 1000)] })
+        .allowed
     ).toBe(false);
   });
 
-  it('counts a scoped role only for its own organization or resource', () => {
+  it('counts a scoped role only for its own group or resource', () => {
     // The rule names no target: the assignment must hold for the checked resource itself.
-    const byOrg = createTenantRuleEvaluator([
+    const byGroup = createTenantRuleEvaluator([
+      toTenantPolicyRule({
+        ...baseRow,
+        conditions: JSON.stringify([
+          { type: 'has_role', params: { role: 'auditor', scope: 'group' } },
+        ]),
+      })!,
+    ]);
+    const groupA = [{ name: 'auditor', scope: 'group' as const, scopeTarget: 'group:a' }];
+    expect(
+      byGroup.evaluate({ ...context, resourceGroupIds: ['a'], subjectRoles: groupA }).allowed
+    ).toBe(true);
+    expect(
+      byGroup.evaluate({ ...context, resourceGroupIds: ['b'], subjectRoles: groupA }).allowed
+    ).toBe(false);
+    expect(byGroup.evaluate({ ...context, subjectRoles: groupA }).allowed).toBe(false);
+    // A rule naming the removed organisation scope is not a rule any more.
+    expect(
       toTenantPolicyRule({
         ...baseRow,
         conditions: JSON.stringify([
           { type: 'has_role', params: { role: 'auditor', scope: 'org' } },
         ]),
-      })!,
-    ]);
-    const orgA = [{ name: 'auditor', scope: 'org' as const, scopeTarget: 'org:a' }];
-    expect(byOrg.evaluate({ ...context, resourceOrgId: 'a', subjectRoles: orgA }).allowed).toBe(
-      true
-    );
-    expect(byOrg.evaluate({ ...context, resourceOrgId: 'b', subjectRoles: orgA }).allowed).toBe(
-      false
-    );
-    expect(byOrg.evaluate({ ...context, subjectRoles: orgA }).allowed).toBe(false);
+      })
+    ).toBeNull();
 
     const byResource = createTenantRuleEvaluator([
       toTenantPolicyRule({
@@ -157,17 +179,17 @@ describe('tenant custom rules', () => {
     const evaluator = createTenantRuleEvaluator([
       toTenantPolicyRule({
         ...baseRow,
-        id: 'deny_org_auditors',
+        id: 'deny_group_auditors',
         priority: 1000,
         effect: 'deny',
         conditions: JSON.stringify([
-          { type: 'has_role', params: { role: 'auditor', scope: 'org' } },
+          { type: 'has_role', params: { role: 'auditor', scope: 'group' } },
         ]),
       })!,
       toTenantPolicyRule({ ...baseRow, conditions: '[]' })!,
     ]);
     expect(evaluator.evaluate(context).allowed).toBe(false);
-    expect(evaluator.evaluate({ ...context, resourceOrgId: 'a' }).allowed).toBe(true);
+    expect(evaluator.evaluate({ ...context, resourceGroupIds: ['a'] }).allowed).toBe(true);
   });
 
   it('grants nothing when a deny on the owner meets a check without one', () => {
@@ -194,6 +216,27 @@ describe('tenant custom rules', () => {
     await loadTenantPolicyRules(database, 'acme');
     expect(database.query).toHaveBeenCalledTimes(1);
   });
+
+  it('reloads the cached rules once the rules version changed (any isolate saw an edit)', async () => {
+    const version: { value?: number } = {};
+    const database = db([baseRow], version);
+    await loadTenantPolicyRules(database, 'acme');
+    await loadTenantPolicyRules(database, 'acme');
+    expect(database.query).toHaveBeenCalledTimes(1);
+    // A rule change raises the version in its own batch: the next check reads the rules again.
+    version.value = 1;
+    await loadTenantPolicyRules(database, 'acme');
+    expect(database.query).toHaveBeenCalledTimes(2);
+    await loadTenantPolicyRules(database, 'acme');
+    expect(database.query).toHaveBeenCalledTimes(2);
+    expect(database.queryOne).toHaveBeenCalledWith(
+      'SELECT version FROM policy_rules_version WHERE tenant_id = ?',
+      ['acme']
+    );
+    // The version cannot be read: the check fails (no rules served on a guess).
+    vi.mocked(database.queryOne).mockRejectedValueOnce(new Error('db down'));
+    await expect(loadTenantPolicyRules(database, 'acme')).rejects.toThrow('db down');
+  });
 });
 
 describe('resolveTenantPolicy', () => {
@@ -210,11 +253,18 @@ describe('resolveTenantPolicy', () => {
     await expect(resolveTenantPolicy(settings({}), db([baseRow]), 'acme')).resolves.toEqual({
       abac: false,
       verifiedAttributes: false,
+      rebac: false,
       logDecisions: false,
     });
   });
 
-  it("uses the tenant's rules when attribute-based policy and custom rules are on", async () => {
+  it("turns the Check API's relationship check on with feature.enable_rebac", async () => {
+    await expect(
+      resolveTenantPolicy(settings({ 'feature.enable_rebac': true }), db([baseRow]), 'acme')
+    ).resolves.toMatchObject({ abac: false, rebac: true });
+  });
+
+  it("uses the tenant's rules when attribute-based policy is on", async () => {
     const policy = await resolveTenantPolicy(
       settings({
         'feature.enable_abac': true,
@@ -227,12 +277,42 @@ describe('resolveTenantPolicy', () => {
     expect(policy).toMatchObject({ abac: true, verifiedAttributes: true, logDecisions: true });
     expect(policy.evaluator?.evaluate(context).allowed).toBe(true);
 
-    const withoutRules = await resolveTenantPolicy(
+    // feature.enable_abac alone turns the rules on: a value stored under the removed
+    // feature.enable_custom_rules is ignored.
+    clearTenantPolicyRulesCache();
+    const withStaleSwitch = await resolveTenantPolicy(
       settings({ 'feature.enable_abac': true, 'feature.enable_custom_rules': false }),
       db([baseRow]),
       'acme'
     );
+    expect(withStaleSwitch.evaluator).toBeDefined();
+
+    const withoutRules = await resolveTenantPolicy(
+      settings({ 'feature.enable_abac': false }),
+      db([baseRow]),
+      'acme'
+    );
     expect(withoutRules.evaluator).toBeUndefined();
+  });
+
+  it("evaluates group conditions against the subject's groups, and says the rules read them", async () => {
+    const policy = await resolveTenantPolicy(
+      settings({ 'feature.enable_abac': true }),
+      db([
+        {
+          ...baseRow,
+          id: 'rule_staff',
+          conditions: JSON.stringify([{ type: 'in_group', params: { group_id: 'grp_staff' } }]),
+        },
+      ]),
+      'acme'
+    );
+    expect(policy.evaluator?.usesSubjectGroups).toBe(true);
+    expect(
+      policy.evaluator?.evaluate({ ...context, subjectGroupIds: ['grp_staff'] })
+    ).toMatchObject({ allowed: true, decidedBy: 'rule_staff' });
+    expect(policy.evaluator?.evaluate({ ...context, subjectGroupIds: [] }).allowed).toBe(false);
+    expect(policy.evaluator?.evaluate(context).allowed).toBe(false);
   });
 
   it('grants nothing from the rules while one of them cannot be evaluated', async () => {

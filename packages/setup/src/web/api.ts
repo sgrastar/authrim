@@ -9,6 +9,7 @@ import {
   waitForLogArchiveReadiness,
   prepareLogArchiveReadinessAttempt,
 } from '../core/log-archive-readiness.js';
+import { repairLogArchiveCatalogCredential } from '../core/log-archive-catalog-credential.js';
 import {
   assertLogArchiveImplemented,
   createLogArchiveConfig,
@@ -19,9 +20,13 @@ import {
   hasCompleteLogArchiveState,
   LogArchiveApi,
   LogArchiveApiError,
+  formatLogArchiveFailure,
 } from '../core/log-archive.js';
 import {
   publishLogArchiveSecrets,
+  logArchiveColdProvisionOptions,
+  isColdWriteTokenSupplied,
+  logArchiveColdBucketNameOf,
   loadIssuedLogArchiveAccountId,
   stageLogArchiveSecrets,
   assertLogArchiveManualEntryAllowed,
@@ -30,6 +35,10 @@ import {
   loadStagedLogArchiveSecrets,
   requireStagedLogArchiveEvidence,
 } from '../core/log-archive-secrets.js';
+import {
+  hasCompleteLogArchiveColdState,
+  withLogArchiveColdPlan,
+} from '../core/log-archive-cold.js';
 /**
  * API Routes for Authrim Setup Web UI
  *
@@ -133,6 +142,7 @@ import {
   withDnsOwnershipEntry,
   type AuthrimLock,
   type DeployConfigLockProof,
+  withR2SetupObjectKeys,
 } from '../core/lock.js';
 import {
   getEnvironmentPaths,
@@ -179,7 +189,7 @@ import {
   recoverLegacyPreBundleEmailSecrets,
   stagePendingEmailSecrets,
 } from '../core/pending-email-secrets.js';
-import { generateWranglerConfig, toToml } from '../core/wrangler.js';
+import { bootstrapWranglerOptions, generateWranglerConfig, toToml } from '../core/wrangler.js';
 import {
   checkWranglerStatus,
   saveMasterWranglerConfigs,
@@ -245,6 +255,7 @@ import {
   registerExternalCapabilities,
 } from '../core/external-capability-registration.js';
 import { publishDynamicPluginWorkerBundles } from '../core/dynamic-plugin-publication.js';
+import { publishLoginUiPresetsToEnvironment } from '../core/login-ui-preset-publication.js';
 import { publishAndActivateMigrationRelease } from '../core/migration-release-publication.js';
 import { ensureInitialNotificationProviderConfiguration } from '../core/notification-provider-bootstrap.js';
 import {
@@ -408,6 +419,11 @@ import {
   createDownstreamIntrospectionFailure,
   resolveDownstreamIntrospectionKeysDir,
 } from '../core/downstream-introspection-deploy.js';
+import {
+  AdminSecondFactorRecoveryError,
+  normalizeRecoveryRequest,
+  recoverAdminSecondFactor,
+} from '../core/admin-second-factor-recovery.js';
 import { appendFile, writeFile, mkdir } from 'node:fs/promises';
 import { join, dirname } from 'node:path';
 
@@ -868,9 +884,15 @@ export function buildWebProvisioningResourceSpec(config: AuthrimConfig): Provisi
         r2: getRequiredR2Buckets(environment, {
           includeFeatureBuckets: config.features.r2?.enabled === true,
           logArchiveBucketName: config.logging?.archive.bucketName,
+          logArchiveColdBucketName: logArchiveColdBucketNameOf(config.logging),
         }),
         ...(config.logging?.archive
-          ? { logArchive: planLogArchive(environment, config.logging.archive) }
+          ? {
+              logArchive: withLogArchiveColdPlan(
+                planLogArchive(environment, config.logging.archive),
+                config.logging
+              ),
+            }
           : {}),
         workers: Array.from(getEnabledComponents(config.components)).map((component) => ({
           binding: component,
@@ -895,6 +917,7 @@ async function assertLockedCloudflareResourcesForWebMutation(input: {
       ...getRequiredR2Buckets(input.environment, {
         includeFeatureBuckets: input.config.features.r2?.enabled === true,
         logArchiveBucketName: input.config.logging?.archive.bucketName,
+        logArchiveColdBucketName: logArchiveColdBucketNameOf(input.config.logging),
       }).map((bucket) => bucket.name),
     ]),
   ];
@@ -1012,6 +1035,11 @@ async function hasCompleteProvisioningArtifacts(input: {
       archive: input.config.logging?.archive,
       resource: input.lock.logArchive,
       checkpoints: input.intent?.resources,
+    }) ||
+    !hasCompleteLogArchiveColdState({
+      logging: input.config.logging,
+      lock: input.lock,
+      checkpoints: input.intent?.resources,
     })
   )
     return false;
@@ -1047,6 +1075,7 @@ async function hasCompleteProvisioningArtifacts(input: {
     ...getRequiredR2Buckets(input.environment, {
       includeFeatureBuckets: input.config.features.r2?.enabled === true,
       logArchiveBucketName: input.config.logging?.archive.bucketName,
+      logArchiveColdBucketName: logArchiveColdBucketNameOf(input.config.logging),
     }).map((resource) => ({
       kind: 'r2' as const,
       ...resource,
@@ -2419,7 +2448,12 @@ export function createApiRoutes(): Hono {
     });
   });
 
-  function logArchiveFailure(c: Context, error: unknown, bootstrapCleanupRequired = false) {
+  function logArchiveFailure(
+    c: Context,
+    error: unknown,
+    bootstrapCleanupRequired = false,
+    coldIssuing = false
+  ) {
     if (error instanceof z.ZodError)
       return c.json(
         {
@@ -2447,6 +2481,12 @@ export function createApiRoutes(): Hono {
       {
         success: false,
         error: code,
+        // The cold token was part of this round: the UI adds the guidance text.
+        ...(coldIssuing ? { coldIssuance: true } : {}),
+        // Which step Cloudflare refused and what it said (redacted), so the cause is visible.
+        ...(error instanceof LogArchiveApiError && error.detail
+          ? { detail: formatLogArchiveFailure(error.status, error.detail) }
+          : {}),
         ...(error instanceof LogArchiveTokenIssuanceError
           ? {
               cleanupRequired: error.cleanupRequired,
@@ -2491,6 +2531,7 @@ export function createApiRoutes(): Hono {
         | undefined;
       let bootstrapSubmitted = false;
       let issuanceStarted = false;
+      let coldIssuing = false;
       try {
         const request = z
           .object({
@@ -2536,15 +2577,28 @@ export function createApiRoutes(): Hono {
           (config.cloudflare?.accountId && config.cloudflare.accountId !== accountId)
         )
           throw new LogArchiveApiError(409, 'log_archive_cloudflare_credentials_invalid');
+        const coldIssue =
+          request.mode === 'pipeline' &&
+          !(await isColdWriteTokenSupplied(
+            resolveWebDeploymentKeysDir(baseDir, request.environment, config)
+          ));
+        coldIssuing = coldIssue;
         issuanceStarted = true;
         const {
           warning,
           reused: _reused,
           ...issued
-        } = await ensureLogArchiveTokens({ baseDir, accountId, ...request });
+        } = await ensureLogArchiveTokens({
+          baseDir,
+          accountId,
+          ...request,
+          // Pipelines environments get the cold archive by default; an operator-supplied cold
+          // token (environment variable) takes precedence and no cold child is issued then.
+          ...(coldIssue ? { cold: true } : {}),
+        });
         return c.json({ success: true, issued, ...(warning ? { warning } : {}) });
       } catch (error) {
-        return logArchiveFailure(c, error, bootstrapSubmitted && !issuanceStarted);
+        return logArchiveFailure(c, error, bootstrapSubmitted && !issuanceStarted, coldIssuing);
       } finally {
         await operation?.release();
       }
@@ -2676,10 +2730,13 @@ export function createApiRoutes(): Hono {
           createLogArchiveConfig(request.environment, request.mode, {
             dbRetentionDays: request.dbRetentionDays,
           });
+        // A new Pipelines environment starts with the cold archive; an existing one is untouched.
+        const cold =
+          !current && request.mode === 'pipeline' ? { cold: { enabled: true as const } } : {};
         assertLogArchiveImplemented(archive);
         const committed = AuthrimConfigSchema.parse({
           ...source,
-          logging: { archive },
+          logging: { ...source.logging, archive, ...cold },
           features: {
             ...source.features,
             r2: { enabled: true },
@@ -2739,6 +2796,18 @@ export function createApiRoutes(): Hono {
         }
         if (source.cloudflare?.accountId && source.cloudflare.accountId !== accountId)
           throw new Error('log_archive_cloudflare_credentials_invalid');
+        // A cold archive needs a cold write token: issued in the same round as the others, or
+        // supplied. Environments issued without one are not given it automatically. Checked
+        // before anything is restaged, so a refusal keeps the issued secrets and evidence.
+        if (committed.logging?.cold?.enabled) {
+          const keysDir = resolveWebDeploymentKeysDir(baseDir, request.environment, committed);
+          const issuedCold =
+            !('readToken' in request) &&
+            (await loadStagedLogArchiveEvidence(baseDir, request.environment))?.issuance
+              ?.coldWriteTokenId;
+          if (!issuedCold && !(await isColdWriteTokenSupplied(keysDir)))
+            throw new LogArchiveApiError(409, 'log_archive_cold_write_token_missing');
+        }
         await new LogArchiveApi(accountId, credential.token).verifyCatalogCredentials(
           secrets.readToken,
           secrets.writeToken,
@@ -2752,7 +2821,7 @@ export function createApiRoutes(): Hono {
           });
         await saveEnvironmentConfig(envPaths, committed);
         state.config = committed;
-        return c.json({ success: true, archive });
+        return c.json({ success: true, archive, logging: committed.logging });
       } catch (error) {
         return logArchiveFailure(c, error);
       } finally {
@@ -4360,6 +4429,10 @@ export function createApiRoutes(): Hono {
                 ),
               }
             : {}),
+          ...(await logArchiveColdProvisionOptions(config.logging, provisioningKeysDir, {
+            baseDir: rootDir,
+            environment: env,
+          })),
           provisioningIntentResources: provisioningAttempt.intent.resources,
           onProgress: addProgress,
           databaseConfig: config.database,
@@ -4601,17 +4674,18 @@ export function createApiRoutes(): Hono {
           if (!existsSync(componentDir)) {
             continue;
           }
-          if (component === 'ar-control' || component === 'ar-auth' || component === 'ar-bridge') {
+          if (
+            component === 'ar-control' ||
+            component === 'ar-auth' ||
+            component === 'ar-bridge' ||
+            component === 'ar-vc'
+          ) {
             const bootstrapConfig = generateWranglerConfig(
               component,
               config,
               resourceIds,
               workersSubdomain ?? undefined,
-              component === 'ar-control'
-                ? { includeControlSmokeBindings: false, includeControlCronTriggers: false }
-                : component === 'ar-auth'
-                  ? { includeAuthAccountProvisioner: false }
-                  : { includeExternalIdpAccountProvisioner: false }
+              bootstrapWranglerOptions(component)
             );
             await writePrivateFileAtomically(
               join(componentDir, 'wrangler.bootstrap.toml'),
@@ -4750,6 +4824,12 @@ export function createApiRoutes(): Hono {
           !existingDeploymentLock.productVersion &&
           existingDeploymentLock.releaseUpdate !== undefined &&
           existingDeploymentLock.releaseUpdate.phase !== 'verified';
+        // The Workers of the interrupted release were uploaded after this release started. A
+        // draft whose manifest changed since is re-stamped with a new start when its migrations
+        // run below, so the adoption evidence is judged against the start recorded now.
+        const interruptedInitialReleaseStartedAt = interruptedInitialRelease
+          ? existingDeploymentLock.releaseUpdate?.startedAt
+          : undefined;
         if (
           existingDeploymentLock.productVersion ||
           (Object.keys(existingDeploymentLock.workers ?? {}).length > 0 &&
@@ -5076,19 +5156,18 @@ export function createApiRoutes(): Hono {
             expectedPackageVersion: productVersion,
           })),
         ];
-        if (recoverWorkerOwnership) {
-          if (!interruptedInitialRelease || !initialLockPath) {
-            return c.json(
-              { success: false, error: 'Worker ownership recovery is not available.' },
-              409
-            );
-          }
+        // Adopt the Workers this interrupted initial release left on Cloudflare without an
+        // ownership record, under the same evidence checks whichever way the need was detected.
+        const recoverInterruptedInitialWorkerOwnership = async (
+          lock: AuthrimLock,
+          lockPath: string
+        ): Promise<AuthrimLock> => {
           const authenticatedAccountId = await getAccountId();
           if (!authenticatedAccountId) {
             throw new Error('cloudflare_account_verification_unavailable');
           }
           const recovery = await adoptLegacyWorkerDeployments({
-            lock: existingDeploymentLock,
+            lock,
             environment: env,
             authenticatedAccountId,
             configuredAccountId: releaseConfig.cloudflare?.accountId,
@@ -5097,20 +5176,40 @@ export function createApiRoutes(): Hono {
             requireAllTargets: false,
             allowNoop: true,
           });
-          if (recovery.adopted.length > 0) {
-            assertInterruptedInitialWorkerDeploymentEvidence({
-              lock: existingDeploymentLock,
-              evidence: recovery.adopted,
-            });
-            await saveLockFile(recovery.lock, initialLockPath);
-            const persisted = (await loadLockFileAuto(resolvedRootDir, env)).lock;
-            assertLegacyWorkerDeploymentAdoptionPersisted(persisted, env, recovery.adopted);
-            if (!persisted) throw new Error('worker_ownership_recovery_checkpoint_missing');
-            existingDeploymentLock = persisted;
-            addProgress(
-              `Recovered exact Worker ownership for ${recovery.adopted.map((item) => item.component).join(', ')}; all enabled Workers will be redeployed and verified.`
+          if (recovery.adopted.length === 0) return lock;
+          assertInterruptedInitialWorkerDeploymentEvidence({
+            lock:
+              lock.releaseUpdate && interruptedInitialReleaseStartedAt
+                ? {
+                    ...lock,
+                    releaseUpdate: {
+                      ...lock.releaseUpdate,
+                      startedAt: interruptedInitialReleaseStartedAt,
+                    },
+                  }
+                : lock,
+            evidence: recovery.adopted,
+          });
+          await saveLockFile(recovery.lock, lockPath);
+          const persisted = (await loadLockFileAuto(resolvedRootDir, env)).lock;
+          assertLegacyWorkerDeploymentAdoptionPersisted(persisted, env, recovery.adopted);
+          if (!persisted) throw new Error('worker_ownership_recovery_checkpoint_missing');
+          addProgress(
+            `Recovered exact Worker ownership for ${recovery.adopted.map((item) => item.component).join(', ')}; all enabled Workers will be redeployed and verified.`
+          );
+          return persisted;
+        };
+        if (recoverWorkerOwnership) {
+          if (!interruptedInitialRelease || !initialLockPath) {
+            return c.json(
+              { success: false, error: 'Worker ownership recovery is not available.' },
+              409
             );
           }
+          existingDeploymentLock = await recoverInterruptedInitialWorkerOwnership(
+            existingDeploymentLock,
+            initialLockPath
+          );
         }
         if (requestedComponents !== undefined) {
           if (
@@ -5551,18 +5650,15 @@ export function createApiRoutes(): Hono {
               if (
                 component === 'ar-control' ||
                 component === 'ar-auth' ||
-                component === 'ar-bridge'
+                component === 'ar-bridge' ||
+                component === 'ar-vc'
               ) {
                 const bootstrapConfig = generateWranglerConfig(
                   component,
                   config,
                   lockResourceIds,
                   workersSubdomain ?? undefined,
-                  component === 'ar-control'
-                    ? { includeControlSmokeBindings: false, includeControlCronTriggers: false }
-                    : component === 'ar-auth'
-                      ? { includeAuthAccountProvisioner: false }
-                      : { includeExternalIdpAccountProvisioner: false }
+                  bootstrapWranglerOptions(component)
                 );
                 await writePrivateFileAtomically(
                   join(componentDir, 'wrangler.bootstrap.toml'),
@@ -5635,6 +5731,18 @@ export function createApiRoutes(): Hono {
               pluginRunnerDatabaseId: lock.d1?.PLUGIN_RUNNER_DB?.id,
               verifyBucketOwnership: verifyPluginBundleOwnership,
               onProgress: addProgress,
+            });
+            await publishLoginUiPresetsToEnvironment({
+              baseDir: resolvedRootDir,
+              environment: env,
+              bucket: lock.r2?.PUBLIC_ASSETS,
+              recordObjectKeys: async (keys) => {
+                if (!lock || !lockPath) throw new Error('lock_file_required_for_login_ui_presets');
+                lock = withR2SetupObjectKeys(lock, 'PUBLIC_ASSETS', keys);
+                await saveLockFile(lock, lockPath);
+              },
+              onProgress: addProgress,
+              onWarning: addProgress,
             });
             await registerExternalCapabilities({
               controlDatabaseName: controlDatabase.id,
@@ -5715,21 +5823,51 @@ export function createApiRoutes(): Hono {
           if (!ownershipLockState.lock || !ownershipLockState.path) {
             throw new Error('worker_script_ownership_lock_unavailable');
           }
-          const ownership = await prepareManagedWorkerScriptOwnership({
-            lock: ownershipLockState.lock,
-            lockPath: ownershipLockState.path,
-            targets: [
-              ...enabledComponents.map((component) => ({
-                component,
-                workerName: getWorkerName(env, component),
-              })),
-              ...UI_WORKER_COMPONENTS.filter((component) =>
-                component === 'ar-login-ui'
-                  ? cfg?.components?.loginUi !== false
-                  : cfg?.components?.adminUi !== false
-              ).map((component) => ({ component, workerName: `${env}-${component}` })),
-            ],
-          });
+          const ownershipTargets = [
+            ...enabledComponents.map((component) => ({
+              component,
+              workerName: getWorkerName(env, component),
+            })),
+            ...UI_WORKER_COMPONENTS.filter((component) =>
+              component === 'ar-login-ui'
+                ? cfg?.components?.loginUi !== false
+                : cfg?.components?.adminUi !== false
+            ).map((component) => ({ component, workerName: `${env}-${component}` })),
+          ];
+          let ownershipLock = ownershipLockState.lock;
+          let ownership: Awaited<ReturnType<typeof prepareManagedWorkerScriptOwnership>>;
+          try {
+            ownership = await prepareManagedWorkerScriptOwnership({
+              lock: ownershipLock,
+              lockPath: ownershipLockState.path,
+              targets: ownershipTargets,
+            });
+          } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            if (
+              !interruptedInitialRelease ||
+              !message.startsWith('worker_script_fresh_name_conflict:')
+            ) {
+              throw error;
+            }
+            // The recovery status the UI read earlier can miss a Worker that Cloudflare had not
+            // published yet: a fresh Worker takes seconds to appear in the inventory. By now it
+            // has. A live Worker of this interrupted release without an ownership record is ours
+            // to recover (under the same evidence checks as the explicit recovery), not a
+            // same-name race to refuse. Anything the adoption rejects fails as before.
+            addProgress(
+              `Found ${message.slice('worker_script_fresh_name_conflict:'.length)} from the interrupted initial deployment without an ownership record; recovering exact Worker ownership before deploying.`
+            );
+            ownershipLock = await recoverInterruptedInitialWorkerOwnership(
+              ownershipLock,
+              ownershipLockState.path
+            );
+            ownership = await prepareManagedWorkerScriptOwnership({
+              lock: ownershipLock,
+              lockPath: ownershipLockState.path,
+              targets: ownershipTargets,
+            });
+          }
           if (ownership.changed) {
             await saveLockFile(ownership.lock, ownershipLockState.path);
           }
@@ -6593,6 +6731,13 @@ export function createApiRoutes(): Hono {
           const signing = archiveLock?.controlKeyState?.smokeRpc;
           if (!archiveConfig || !archiveLock || !owned || !signing)
             throw new Error('log_archive_readiness_identity_required');
+          owned = await repairLogArchiveCatalogCredential({
+            baseDir: rootDir,
+            environment: env,
+            keysDir,
+            owned,
+            onProgress: addProgress,
+          });
           const attempt = prepareLogArchiveReadinessAttempt(
             archiveConfig,
             owned,
@@ -7209,6 +7354,93 @@ export function createApiRoutes(): Hono {
       keysDir: resolveWebDeploymentKeysDir(planned.baseDir, environmentId, config),
     };
   }
+
+  // Last-resort recovery of an admin's step-up second factors (Cloudflare authority). The body
+  // repeats the email as the confirmation the operator typed.
+  api.post('/admin/recover-second-factor', async (c) => {
+    return withLock(async () => {
+      if (!isSameLoopbackOrigin(c.req.url, c.req.header('Origin'))) {
+        return c.json({ success: false, error: 'Invalid setup origin' }, 403);
+      }
+      const parsed = z
+        .object({
+          env: EnvNameSchema,
+          email: z.string().min(3).max(320),
+          confirmEmail: z.string().max(320),
+          tenantId: z.string().max(63).optional(),
+          reason: z.string().max(200).optional(),
+        })
+        .strict()
+        .safeParse(await c.req.json().catch(() => null));
+      if (!parsed.success) {
+        return c.json({ success: false, error: 'Invalid recovery request' }, 400);
+      }
+      let request;
+      try {
+        request = normalizeRecoveryRequest({
+          email: parsed.data.email,
+          ...(parsed.data.tenantId ? { tenantId: parsed.data.tenantId } : {}),
+          ...(parsed.data.reason ? { reason: parsed.data.reason } : {}),
+        });
+      } catch (error) {
+        return c.json({ success: false, error: sanitizeError(error) }, 400);
+      }
+      if (parsed.data.confirmEmail.trim().toLowerCase() !== request.email) {
+        return c.json(
+          {
+            success: false,
+            error: 'The confirmation does not match the email',
+            errorCode: 'confirmation_mismatch',
+          },
+          400
+        );
+      }
+      try {
+        const baseDir = findAuthrimBaseDir(process.cwd());
+        const env = parsed.data.env;
+        const envPaths = getEnvironmentPaths({ baseDir, env });
+        if (!existsSync(envPaths.config)) {
+          return c.json({ success: false, error: 'environment_config_not_found' }, 404);
+        }
+        const config = AuthrimConfigSchema.parse(
+          JSON.parse(await readFile(envPaths.config, 'utf8'))
+        );
+        const result = await recoverAdminSecondFactor({
+          baseDir,
+          env,
+          keysDir: resolveWebDeploymentKeysDir(baseDir, env, config),
+          ...request,
+        });
+        return c.json({ success: true, result });
+      } catch (error) {
+        if (error instanceof AdminSecondFactorRecoveryError) {
+          return c.json(
+            {
+              success: false,
+              error: error.message,
+              errorCode: error.code,
+              ...(Array.isArray(error.detail.tenant_ids)
+                ? { tenantIds: error.detail.tenant_ids }
+                : {}),
+            },
+            error.status === 404 ? 404 : 409
+          );
+        }
+        const message = sanitizeError(error);
+        const noLock =
+          message.startsWith('environment_not_found:') ||
+          message.startsWith('environment_lock_not_found:');
+        return c.json(
+          {
+            success: false,
+            error: message,
+            ...(noLock ? { errorCode: 'environment_lock_not_found' } : {}),
+          },
+          noLock ? 409 : 500
+        );
+      }
+    });
+  });
 
   api.get('/control/capacity/tenants', async (c) => {
     if (!sessionToken || c.req.header('X-Session-Token') !== sessionToken) {
@@ -8228,6 +8460,7 @@ export function createApiRoutes(): Hono {
       });
       const status = buildR2BucketProvisioningStatus(env, lock?.r2, cloudflareBuckets, {
         logArchiveBucketName: lock?.logArchive?.bucketName,
+        logArchiveColdBucketName: lock?.logArchiveCold?.bucketName,
       });
       const legacyOwnershipBuckets = status.buckets.filter(
         (bucket) => bucket.recorded && !bucket.exactOwnership

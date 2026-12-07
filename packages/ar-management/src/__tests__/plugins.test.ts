@@ -98,6 +98,7 @@ import {
   updatePluginHealth,
 } from '../routes/settings/plugins';
 import { getPluginEncryptionKey } from '@authrim/ar-lib-plugin';
+import { NotificationQuotaExceededError, produceNotificationDelivery } from '@authrim/ar-lib-core';
 import { writeAdminAuditLog } from '../admin-shared';
 
 // =============================================================================
@@ -107,6 +108,7 @@ import { writeAdminAuditLog } from '../admin-shared';
 function createMockKV(options: {
   getValues?: Record<string, string | null>;
   putCallback?: (key: string, value: string) => void;
+  failingKeys?: string[];
 }): KVNamespace {
   const storage = new Map<string, string>(
     Object.entries(options.getValues ?? {}).filter(([, v]) => v !== null) as [string, string][]
@@ -114,6 +116,7 @@ function createMockKV(options: {
 
   return {
     get: vi.fn().mockImplementation(async (key: string) => {
+      if (options.failingKeys?.includes(key)) throw new Error('kv down');
       return storage.get(key) ?? null;
     }),
     put: vi.fn().mockImplementation(async (key: string, value: string) => {
@@ -136,7 +139,7 @@ function createMockContext(options: {
   kv?: KVNamespace;
   headers?: Record<string, string>;
   envOverrides?: Record<string, unknown>;
-  adminAuth?: { userId?: string; authMethod?: string };
+  adminAuth?: Record<string, unknown>;
   tenantId?: string;
   pluginTenantScope?: 'tenant' | 'platform';
 }) {
@@ -450,7 +453,7 @@ describe('Plugin Admin API - List Plugins', () => {
 
       await listPluginsHandler(c);
 
-      const response = (c.json as any).mock.calls[0][0];
+      const response = c.json.mock.calls[0][0];
       expect(response.plugins[0].meta.name).toBe('Alpha Plugin');
       expect(response.plugins[1].meta.name).toBe('Zebra Plugin');
     });
@@ -557,7 +560,7 @@ describe('Plugin Admin API - Get Plugin', () => {
 
       await getPluginHandler(c);
 
-      const response = (c.json as any).mock.calls[0][0];
+      const response = c.json.mock.calls[0][0];
       expect(response.config.apiKey).toContain('****');
       expect(response.config.endpoint).toBe('https://api.example.com');
     });
@@ -753,7 +756,7 @@ describe('Plugin Admin API - Get Plugin Config', () => {
 
       await getPluginConfigHandler(c);
 
-      const response = (c.json as any).mock.calls[0][0];
+      const response = c.json.mock.calls[0][0];
       expect(response.config.apiKey).toContain('****');
       expect(response.config.password).toContain('****');
       expect(response.config.endpoint).toBe('https://api.example.com');
@@ -888,7 +891,7 @@ describe('Plugin Admin API - Update Plugin Config', () => {
         kv,
       });
 
-      const response = (await updatePluginConfigHandler(c)) as Response;
+      const response = await updatePluginConfigHandler(c);
       const { body } = await getResponseData(response);
 
       expect(body.config.apiKey).toContain('****');
@@ -1144,7 +1147,7 @@ describe('Plugin Admin API - Update Plugin Config', () => {
       await updatePluginConfigHandler(c);
 
       // Verify merged config is returned (apiKey preserved, timeout updated)
-      const response = (c.json as any).mock.calls[0][0];
+      const response = c.json.mock.calls[0][0];
       expect(response.config.timeout).toBe(3000);
     });
 
@@ -1245,7 +1248,7 @@ describe('Plugin Admin API - Update Plugin Config', () => {
         kv,
       });
 
-      const response = (await updatePluginConfigHandler(c)) as Response;
+      const response = await updatePluginConfigHandler(c);
       const { status } = await getResponseData(response);
 
       expect(status).toBe(500);
@@ -1311,7 +1314,7 @@ describe('Plugin Admin API - Reset Plugin Config', () => {
       kv,
     });
 
-    const response = (await resetPluginConfigHandler(c)) as Response;
+    const response = await resetPluginConfigHandler(c);
 
     expect((await getResponseData(response)).status).toBe(404);
     expect(kv.delete).not.toHaveBeenCalled();
@@ -1358,6 +1361,46 @@ describe('Plugin Admin API - Enable/Disable', () => {
       );
 
       expect(kv.put).toHaveBeenCalledWith('plugins:enabled:test-plugin', 'true');
+    });
+
+    it('still enables and configures a built-in plugin while the platform has external_plugins off', async () => {
+      const registry = { 'test-plugin': createPluginEntry({ id: 'test-plugin' }) };
+      const stored: Record<string, string> = {};
+      const kv = createMockKV({
+        getValues: {
+          'plugins:registry': JSON.stringify(registry),
+          'settings:platform:tenant-capabilities': JSON.stringify({
+            'tenant_capabilities.external_plugins': false,
+          }),
+        },
+        putCallback: (key, value) => {
+          stored[key] = value;
+        },
+      });
+
+      const enable: unknown = createMockContext({
+        method: 'PUT',
+        params: { id: 'test-plugin' },
+        pluginTenantScope: 'platform',
+        body: {},
+        kv,
+      });
+      await enablePluginHandler(enable as Parameters<typeof enablePluginHandler>[0]);
+      expect((enable as { json: unknown }).json).toHaveBeenCalledWith(
+        expect.objectContaining({ success: true, pluginId: 'test-plugin', enabled: true })
+      );
+      expect(stored['plugins:enabled:test-plugin']).toBe('true');
+
+      const configure: unknown = createMockContext({
+        method: 'PUT',
+        params: { id: 'test-plugin' },
+        body: { config: { endpoint: 'https://new-api.example.com', timeout: 3000 } },
+        kv,
+      });
+      await updatePluginConfigHandler(configure as Parameters<typeof updatePluginConfigHandler>[0]);
+      expect((configure as { json: unknown }).json).toHaveBeenCalledWith(
+        expect.objectContaining({ success: true })
+      );
     });
 
     it('should return 404 for non-existent plugin', async () => {
@@ -2082,7 +2125,7 @@ describe('Plugin Admin API - Test Email', () => {
         },
       });
 
-      const response = (await sendPluginTestEmailHandler(c)) as Response;
+      const response = await sendPluginTestEmailHandler(c);
       const { body, status } = await getResponseData(response);
 
       expect(status).toBe(200);
@@ -2128,7 +2171,7 @@ describe('Plugin Admin API - Test Email', () => {
         envOverrides: { EMAIL: { send: emailSend } },
       });
 
-      const response = (await sendPluginTestEmailHandler(c)) as Response;
+      const response = await sendPluginTestEmailHandler(c);
       const { body, status } = await getResponseData(response);
 
       expect(status).toBe(202);
@@ -2138,6 +2181,45 @@ describe('Plugin Admin API - Test Email', () => {
         messageId: expect.stringMatching(/^admin-test-email:/u),
       });
       expect(JSON.stringify(body)).not.toContain('secret provider response');
+    });
+
+    it('answers 429 with the quota scope and Retry-After when the e-mail quota is used up', async () => {
+      vi.mocked(produceNotificationDelivery).mockRejectedValueOnce(
+        new NotificationQuotaExceededError('deployment', 600)
+      );
+      const registry = {
+        'notifier-cloudflare': createPluginEntry({ id: 'notifier-cloudflare' }),
+      };
+      const kv = createMockKV({
+        getValues: {
+          'plugins:registry': JSON.stringify(registry),
+          'plugins:schema:notifier-cloudflare': JSON.stringify({
+            type: 'object',
+            required: ['defaultFrom'],
+          }),
+          'plugins:config:notifier-cloudflare': JSON.stringify({
+            defaultFrom: 'noreply@example.com',
+          }),
+          'plugins:enabled:notifier-cloudflare': 'true',
+        },
+      });
+      const c = createMockContext({
+        method: 'POST',
+        params: { id: 'notifier-cloudflare' },
+        kv,
+        body: { to: 'user@example.com' },
+        envOverrides: { EMAIL: { send: vi.fn() } },
+      }) as unknown as Parameters<typeof sendPluginTestEmailHandler>[0];
+
+      const response = await sendPluginTestEmailHandler(c);
+
+      expect(response.status).toBe(429);
+      // The mock context drops the headers argument, so it is checked on the call.
+      expect(c.json).toHaveBeenCalledWith(
+        { error: 'email_quota_exceeded', scope: 'deployment' },
+        429,
+        { 'Retry-After': '600' }
+      );
     });
   });
 });
@@ -2896,7 +2978,7 @@ describe('Plugin Admin API - Traceability', () => {
       await updatePluginConfigHandler(c);
 
       // Get the response
-      const jsonCalls = (c.json as any).mock.calls;
+      const jsonCalls = c.json.mock.calls;
       const responseStr = JSON.stringify(jsonCalls);
 
       // Response should not contain raw secrets
@@ -3041,7 +3123,7 @@ describe('Plugin Admin API - Security', () => {
 
       await getPluginHandler(c);
 
-      const response = (c.json as any).mock.calls[0][0];
+      const response = c.json.mock.calls[0][0];
       // Undecryptable encrypted fields are omitted rather than exposing ciphertext.
       expect(response.config).not.toHaveProperty('apiKey');
       expect(JSON.stringify(response.config)).not.toContain('enc:v1:');
@@ -3126,7 +3208,7 @@ describe('Plugin Admin API - Pagination and Filtering', () => {
         })
       );
 
-      const response = (c.json as any).mock.calls[0][0];
+      const response = c.json.mock.calls[0][0];
       expect(response.plugins.length).toBe(50);
     });
 
@@ -3156,8 +3238,8 @@ describe('Plugin Admin API - Pagination and Filtering', () => {
       await listPluginsHandler(c1);
       await listPluginsHandler(c2);
 
-      const response1 = (c1.json as any).mock.calls[0][0];
-      const response2 = (c2.json as any).mock.calls[0][0];
+      const response1 = c1.json.mock.calls[0][0];
+      const response2 = c2.json.mock.calls[0][0];
 
       // Order should be consistent
       expect(response1.plugins.map((p: any) => p.id)).toEqual(
@@ -3493,7 +3575,7 @@ describe('Plugin Admin API - Tenant Isolation', () => {
 
       await getPluginConfigHandler(cA);
 
-      const responseA = (cA.json as any).mock.calls[0][0];
+      const responseA = cA.json.mock.calls[0][0];
       expect(responseA.config).not.toHaveProperty('secretKey', 'tenant-B-secret');
     });
 
@@ -3516,7 +3598,7 @@ describe('Plugin Admin API - Tenant Isolation', () => {
 
       await getPluginConfigHandler(cGlobal);
 
-      const globalResponse = (cGlobal.json as any).mock.calls[0][0];
+      const globalResponse = cGlobal.json.mock.calls[0][0];
       expect(globalResponse.config.globalSetting).toBe('global');
       expect(globalResponse.config).not.toHaveProperty('tenantSetting');
     });
@@ -3818,7 +3900,7 @@ describe('Plugin Admin API - Approved Dynamic Workers', () => {
       envOverrides: { PLUGIN_RUNNER: service },
     });
 
-    const response = (await updatePluginConfigHandler(c)) as Response;
+    const response = await updatePluginConfigHandler(c);
     const { body } = await getResponseData(response);
 
     expect(service.replaceDynamicPluginCredentials).toHaveBeenCalledWith(
@@ -3832,6 +3914,188 @@ describe('Plugin Admin API - Approved Dynamic Workers', () => {
     expect(kv.put).not.toHaveBeenCalled();
     expect(JSON.stringify(body)).not.toContain('provider-secret-value');
     expect(body).toMatchObject({ config: {}, encryptedFields: ['apiKey'] });
+  });
+
+  describe('the platform external_plugins capability for the per-plugin routes', () => {
+    const CAPABILITIES = 'settings:platform:tenant-capabilities';
+    const OFF = JSON.stringify({ 'tenant_capabilities.external_plugins': false });
+    const tenantAdmin = { userId: 'admin-t', authMethod: 'session', tenantScope: ['tenant-a'] };
+    const platformAdmin = {
+      userId: 'admin-p',
+      authMethod: 'session',
+      roles: ['ar_super_admin'],
+      globalRoles: ['ar_super_admin'],
+      tenantScope: ['*'],
+    };
+    type Handler = (c: Parameters<typeof enablePluginHandler>[0]) => Promise<Response | void>;
+    /** Runs a handler on a context built from `createMockContext` (untyped) and says how it answered. */
+    const call = async (
+      handler: Handler,
+      options: Parameters<typeof createMockContext>[0]
+    ): Promise<Response | void> => {
+      const context: unknown = createMockContext(options);
+      return handler(context as Parameters<Handler>[0]);
+    };
+    const refusalOf = async (response: Response | void) => {
+      const result = await getResponseData(response);
+      const body: unknown = result.body;
+      const error =
+        typeof body === 'object' && body !== null && 'error' in body
+          ? String(body.error)
+          : undefined;
+      return { status: result.status, error };
+    };
+
+    function fixtureFor(switchState: 'on' | 'off' | 'down') {
+      const service = runner();
+      const controlService = control();
+      const kv = createMockKV({
+        getValues: {
+          'plugins:registry': '{}',
+          ...(switchState === 'off' ? { [CAPABILITIES]: OFF } : {}),
+        },
+        failingKeys: switchState === 'down' ? [CAPABILITIES] : [],
+      });
+      const common = {
+        params: { id: 'custom-a' },
+        tenantId: 'tenant-a',
+        kv,
+        envOverrides: {
+          PLUGIN_RUNNER: service,
+          CONTROL: controlService,
+          ...EXTERNAL_PLUGINS_ALLOWED,
+        },
+      };
+      return { service, common };
+    }
+
+    it('refuses a tenant admin credentials and enabling an external plugin while off', async () => {
+      const { service, common } = fixtureFor('off');
+      const put = await call(updatePluginConfigHandler, {
+        method: 'PUT',
+        ...common,
+        body: { config: { apiKey: 'v' } },
+        adminAuth: tenantAdmin,
+      });
+      expect(await refusalOf(put)).toEqual({ status: 403, error: 'capability_disabled' });
+      const enable = await call(enablePluginHandler, {
+        method: 'PUT',
+        ...common,
+        body: {},
+        adminAuth: tenantAdmin,
+      });
+      expect(await refusalOf(enable)).toEqual({ status: 403, error: 'capability_disabled' });
+      expect(service.replaceDynamicPluginCredentials).not.toHaveBeenCalled();
+      expect(service.configureDynamicPluginInstallation).not.toHaveBeenCalled();
+      expect(service.setTenantExternalGate).not.toHaveBeenCalled();
+    });
+
+    it('refuses with 503 (never as if on) when the switch cannot be read', async () => {
+      const { service, common } = fixtureFor('down');
+      const put = await call(updatePluginConfigHandler, {
+        method: 'PUT',
+        ...common,
+        body: { config: { apiKey: 'v' } },
+        adminAuth: tenantAdmin,
+      });
+      expect(await refusalOf(put)).toEqual({ status: 503, error: 'temporarily_unavailable' });
+      expect(service.replaceDynamicPluginCredentials).not.toHaveBeenCalled();
+    });
+
+    it('lets a caller with global platform authority configure credentials, but not enable, while off', async () => {
+      const { service, common } = fixtureFor('off');
+      const put = await call(updatePluginConfigHandler, {
+        method: 'PUT',
+        ...common,
+        body: { config: { apiKey: 'v' } },
+        adminAuth: platformAdmin,
+      });
+      expect((await getResponseData(put)).status).toBe(200);
+      expect(service.replaceDynamicPluginCredentials).toHaveBeenCalledTimes(1);
+
+      // Enabling is execution for a tenant: closed for everyone while the capability is off.
+      const enable = await call(enablePluginHandler, {
+        method: 'PUT',
+        ...common,
+        body: {},
+        adminAuth: platformAdmin,
+      });
+      const refused = await getResponseData(enable);
+      expect(refused.status).toBe(403);
+      expect(JSON.stringify(refused.body)).toContain('capability_disabled');
+      expect(JSON.stringify(refused.body)).toContain('nothing can execute for tenants');
+      expect(service.configureDynamicPluginInstallation).not.toHaveBeenCalled();
+      expect(service.setTenantExternalGate).not.toHaveBeenCalled();
+    });
+
+    it('refuses enabling with 503 for everyone when the switch cannot be read', async () => {
+      const { service, common } = fixtureFor('down');
+      const enable = await call(enablePluginHandler, {
+        method: 'PUT',
+        ...common,
+        body: {},
+        adminAuth: platformAdmin,
+      });
+      expect(await refusalOf(enable)).toEqual({ status: 503, error: 'temporarily_unavailable' });
+      expect(service.configureDynamicPluginInstallation).not.toHaveBeenCalled();
+    });
+
+    it('still lets anyone who could disable do so while off', async () => {
+      const { service, common } = fixtureFor('off');
+      const disable = await call(disablePluginHandler, {
+        method: 'PUT',
+        ...common,
+        body: {},
+        adminAuth: tenantAdmin,
+      });
+      expect((await getResponseData(disable)).status).toBe(200);
+      expect(service.configureDynamicPluginInstallation).toHaveBeenCalledWith({
+        tenantId: 'tenant-a',
+        pluginId: 'custom-a',
+        enabled: false,
+      });
+    });
+
+    it('is unchanged while on', async () => {
+      const { service, common } = fixtureFor('on');
+      const put = await call(updatePluginConfigHandler, {
+        method: 'PUT',
+        ...common,
+        body: { config: { apiKey: 'v' } },
+        adminAuth: tenantAdmin,
+      });
+      expect((await getResponseData(put)).status).toBe(200);
+      expect(service.replaceDynamicPluginCredentials).toHaveBeenCalledTimes(1);
+    });
+
+    it('never asks for a built-in plugin: its config and enable work for a tenant admin while off', async () => {
+      const registry = { 'test-plugin': createPluginEntry({ id: 'test-plugin' }) };
+      const kv = createMockKV({
+        getValues: { 'plugins:registry': JSON.stringify(registry), [CAPABILITIES]: OFF },
+        failingKeys: [],
+      });
+      const response = await call(enablePluginHandler, {
+        method: 'PUT',
+        params: { id: 'test-plugin' },
+        pluginTenantScope: 'platform',
+        body: {},
+        kv,
+        adminAuth: tenantAdmin,
+      });
+      expect(await refusalOf(response)).toEqual({ status: 200, error: undefined });
+      const down = createMockKV({
+        getValues: { 'plugins:registry': JSON.stringify(registry) },
+        failingKeys: [CAPABILITIES],
+      });
+      const configure = await call(updatePluginConfigHandler, {
+        method: 'PUT',
+        params: { id: 'test-plugin' },
+        body: { config: { endpoint: 'https://new-api.example.com', timeout: 3000 } },
+        kv: down,
+        adminAuth: tenantAdmin,
+      });
+      expect((await getResponseData(configure)).status).toBe(200);
+    });
   });
 
   it('enables and disables through Runner without writing a KV enable flag', async () => {
@@ -4569,6 +4833,231 @@ describe('Plugin Admin API - Approved Dynamic Workers', () => {
       expect(configureHumanVerificationInstallation).toHaveBeenCalledWith(
         expect.objectContaining({ pluginId, enabled: false })
       );
+    });
+  });
+});
+
+// =============================================================================
+// The platform's e-mail capabilities on the per-plugin routes
+// =============================================================================
+
+describe('the platform e-mail capabilities for the per-plugin routes', () => {
+  const CAPABILITIES = 'settings:platform:tenant-capabilities';
+  const tenantAdmin = { userId: 'admin-t', authMethod: 'session', tenantScope: ['tenant-a'] };
+  const platformAdmin = {
+    userId: 'admin-p',
+    authMethod: 'session',
+    roles: ['ar_super_admin'],
+    globalRoles: ['ar_super_admin'],
+    tenantScope: ['*'],
+  };
+  type Handler = (c: Parameters<typeof enablePluginHandler>[0]) => Promise<Response | void>;
+  const call = async (
+    handler: Handler,
+    options: Parameters<typeof createMockContext>[0]
+  ): Promise<{ status: number; error?: string }> => {
+    const context: unknown = createMockContext(options);
+    const result = await getResponseData(await handler(context as Parameters<Handler>[0]));
+    const body: unknown = result.body;
+    return {
+      status: result.status,
+      error:
+        typeof body === 'object' && body !== null && 'error' in body
+          ? String(body.error)
+          : undefined,
+    };
+  };
+
+  function fixture(
+    capability: 'email_provider_config' | 'admin_sent_email',
+    state: 'on' | 'off' | 'down'
+  ) {
+    const emailSend = vi.fn().mockResolvedValue({ messageId: 'msg-1' });
+    const kv = createMockKV({
+      getValues: {
+        'plugins:registry': JSON.stringify({
+          'notifier-cloudflare': createPluginEntry({ id: 'notifier-cloudflare' }),
+          'notifier-resend': createPluginEntry({ id: 'notifier-resend' }),
+          'test-plugin': createPluginEntry({ id: 'test-plugin', capabilities: ['notifier.sms'] }),
+          'plugins:schema:notifier-cloudflare': '',
+        }),
+        'plugins:config:notifier-cloudflare': JSON.stringify({
+          defaultFrom: 'noreply@example.com',
+        }),
+        'plugins:enabled:notifier-cloudflare': 'true',
+        ...(state === 'off'
+          ? { [CAPABILITIES]: JSON.stringify({ [`tenant_capabilities.${capability}`]: false }) }
+          : {}),
+      },
+      failingKeys: state === 'down' ? [CAPABILITIES] : [],
+    });
+    const runnerStub = {
+      configureNotificationInstallation: vi.fn().mockResolvedValue({ configVersion: 'v1' }),
+      replacePluginCredentials: vi.fn().mockResolvedValue(undefined),
+      replaceNotificationProviderOrder: vi.fn().mockResolvedValue(undefined),
+      resolveNotificationProviderOrder: vi
+        .fn()
+        .mockRejectedValue(new Error('plugin_notification_provider_order_unavailable')),
+    };
+    const base = {
+      kv,
+      tenantId: 'tenant-a',
+      envOverrides: { EMAIL: { send: emailSend }, PLUGIN_RUNNER: runnerStub },
+    };
+    return { kv, emailSend, base, runnerStub };
+  }
+  const configWrites = (kv: KVNamespace) =>
+    (kv.put as ReturnType<typeof vi.fn>).mock.calls.filter(([key]) =>
+      String(key).startsWith('plugins:')
+    );
+
+  describe('email_provider_config', () => {
+    it.each([
+      ['configuring', updatePluginConfigHandler, { config: { defaultFrom: 'a@example.com' } }],
+      ['enabling', enablePluginHandler, {}],
+      ['resetting the configuration of', resetPluginConfigHandler, {}],
+    ] as const)(
+      'refuses a tenant admin %s a built-in notifier while off, writing nothing',
+      async (_n, handler, body) => {
+        for (const id of ['notifier-cloudflare', 'notifier-resend']) {
+          const { kv, base } = fixture('email_provider_config', 'off');
+          const result = await call(handler as Handler, {
+            method: 'PUT',
+            ...base,
+            params: { id },
+            body,
+            adminAuth: tenantAdmin,
+          });
+          expect(result, `${_n} ${id}`).toEqual({ status: 403, error: 'capability_disabled' });
+          expect(configWrites(kv)).toEqual([]);
+          expect(kv.delete).not.toHaveBeenCalled();
+        }
+      }
+    );
+
+    it('answers 503 (never as if on) when the switch cannot be read, writing nothing', async () => {
+      const { kv, base } = fixture('email_provider_config', 'down');
+      const result = await call(updatePluginConfigHandler, {
+        method: 'PUT',
+        ...base,
+        params: { id: 'notifier-cloudflare' },
+        body: { config: { defaultFrom: 'a@example.com' } },
+        adminAuth: tenantAdmin,
+      });
+      expect(result).toEqual({ status: 503, error: 'temporarily_unavailable' });
+      expect(configWrites(kv)).toEqual([]);
+    });
+
+    it('configures and enables a notifier while on', async () => {
+      const { base } = fixture('email_provider_config', 'on');
+      const put = await call(updatePluginConfigHandler, {
+        method: 'PUT',
+        ...base,
+        params: { id: 'notifier-cloudflare' },
+        body: { config: { defaultFrom: 'a@example.com' } },
+        adminAuth: tenantAdmin,
+      });
+      expect(put.status).toBe(200);
+    });
+
+    it('lets a caller with global platform authority configure a notifier while off', async () => {
+      const { kv, base } = fixture('email_provider_config', 'off');
+      const put = await call(updatePluginConfigHandler, {
+        method: 'PUT',
+        ...base,
+        params: { id: 'notifier-cloudflare' },
+        body: { config: { defaultFrom: 'a@example.com' } },
+        adminAuth: platformAdmin,
+      });
+      expect(put.status).toBe(200);
+      expect(configWrites(kv).length).toBeGreaterThan(0);
+    });
+
+    it('does not touch a built-in plugin that is not a notifier, and still disables and reads a notifier', async () => {
+      const { base } = fixture('email_provider_config', 'off');
+      const other = await call(updatePluginConfigHandler, {
+        method: 'PUT',
+        ...base,
+        params: { id: 'test-plugin' },
+        body: { config: { endpoint: 'https://api.example.com' } },
+        adminAuth: tenantAdmin,
+      });
+      expect(other.status).toBe(200);
+      const disable = await call(disablePluginHandler, {
+        method: 'PUT',
+        ...base,
+        params: { id: 'notifier-cloudflare' },
+        body: {},
+        adminAuth: tenantAdmin,
+      });
+      expect(disable.status).toBe(200);
+      const read = await call(getPluginConfigHandler, {
+        method: 'GET',
+        ...base,
+        params: { id: 'notifier-cloudflare' },
+        adminAuth: tenantAdmin,
+      });
+      expect(read.status).toBe(200);
+    });
+
+    it('is not what stops the test e-mail (admin_sent_email is)', async () => {
+      const { base, emailSend } = fixture('email_provider_config', 'off');
+      const result = await call(sendPluginTestEmailHandler, {
+        method: 'POST',
+        ...base,
+        params: { id: 'notifier-cloudflare' },
+        body: { to: 'user@example.com' },
+        adminAuth: tenantAdmin,
+      });
+      expect(result.status).toBe(200);
+      expect(emailSend).toHaveBeenCalledOnce();
+    });
+  });
+
+  describe('admin_sent_email', () => {
+    const send = (base: ReturnType<typeof fixture>['base'], adminAuth: Record<string, unknown>) =>
+      call(sendPluginTestEmailHandler, {
+        method: 'POST',
+        ...base,
+        params: { id: 'notifier-cloudflare' },
+        body: { to: 'user@example.com' },
+        adminAuth,
+      });
+
+    it('refuses the test e-mail for a tenant admin while off; nothing is sent', async () => {
+      const { base, emailSend } = fixture('admin_sent_email', 'off');
+      expect(await send(base, tenantAdmin)).toEqual({ status: 403, error: 'capability_disabled' });
+      expect(emailSend).not.toHaveBeenCalled();
+    });
+
+    it('answers 503 when the switch cannot be read; nothing is sent', async () => {
+      const { base, emailSend } = fixture('admin_sent_email', 'down');
+      expect(await send(base, tenantAdmin)).toEqual({
+        status: 503,
+        error: 'temporarily_unavailable',
+      });
+      expect(emailSend).not.toHaveBeenCalled();
+    });
+
+    it('sends while on, and for a caller with global platform authority while off', async () => {
+      const on = fixture('admin_sent_email', 'on');
+      expect((await send(on.base, tenantAdmin)).status).toBe(200);
+      expect(on.emailSend).toHaveBeenCalledOnce();
+      const off = fixture('admin_sent_email', 'off');
+      expect((await send(off.base, platformAdmin)).status).toBe(200);
+      expect(off.emailSend).toHaveBeenCalledOnce();
+    });
+
+    it('does not stop configuring a notifier', async () => {
+      const { base } = fixture('admin_sent_email', 'off');
+      const put = await call(updatePluginConfigHandler, {
+        method: 'PUT',
+        ...base,
+        params: { id: 'notifier-cloudflare' },
+        body: { config: { defaultFrom: 'a@example.com' } },
+        adminAuth: tenantAdmin,
+      });
+      expect(put.status).toBe(200);
     });
   });
 });

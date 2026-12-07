@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { useChangeMark } from '../save/save-scope';
-	import { t } from '$lib/i18n/i18n.svelte';
+	import { t } from '#lib/i18n/i18n.svelte.js';
 	import type { Snippet } from 'svelte';
 	import type { HTMLTextareaAttributes } from 'svelte/elements';
 	import { useBusy } from '../busy/busy';
@@ -182,7 +182,7 @@
 	}
 
 	/* Changed, not saved yet: the box takes the change colour. */
-	.is-changed .field__input {
+	:global(:root[data-change-highlight='on']) .is-changed .field__input {
 		border-color: var(--changed-edge);
 		background: linear-gradient(var(--changed-bg), var(--changed-bg)), var(--bg-input);
 	}

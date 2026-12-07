@@ -13,9 +13,17 @@
  * - Constant-time response (prevents user enumeration via timing)
  */
 
+import {
+  eligibilityRefusal,
+  profileAllowsSignUp,
+  signUpCodeTtlSeconds,
+  signUpPolicyFor,
+} from './registration-policy-gate';
 import { Context } from 'hono';
 import { setCookie, getCookie } from 'hono/cookie';
 import type { Env } from '@authrim/ar-lib-core';
+import { newAccountRegistrationPendingMark } from '@authrim/ar-lib-core';
+import { settleRegistrationPending } from './registration-pending';
 import {
   assertGuestCredentialAuthenticationAllowed,
   getSessionStoreForNewSession,
@@ -73,7 +81,8 @@ import {
   persistRegistrationFieldValuesFromEnv,
   validateRegistrationFieldSubmissionFromEnv,
 } from './registration-field-utils';
-import { resolveSessionTtl } from './session-ttl';
+import { checkSignUpScreen } from './signup-screen-check';
+import { sessionTtlForProfile } from './flow-session-profile';
 import { provisionTenantD1EmailAccount, usesRoutedAccountStorage } from './account-provisioning';
 import { isAuthenticationMethodUsageEnabled } from './authentication-method-settings';
 import { timeAuthRequestDiagnosticOperation } from './request-diagnostics';
@@ -144,14 +153,19 @@ async function constantTimeWrapper<T>(operation: () => Promise<T>): Promise<T> {
  * failure while sending), so what comes back never tells whether the address has an account.
  * Failures are for the logs, not for the caller.
  */
-async function suppressedSendResponse(c: Context<{ Bindings: Env }>, tenantId: string) {
+async function suppressedSendResponse(
+  c: Context<{ Bindings: Env }>,
+  tenantId: string,
+  /** The lifetime a sent code would have had (a sign-up policy's, else the tenant's). */
+  ttlSeconds?: number
+) {
   const otpSessionId = crypto.randomUUID();
   setCookie(c, OTP_SESSION_COOKIE, otpSessionId, {
     path: '/',
     httpOnly: true,
     secure: true,
     sameSite: 'Lax',
-    maxAge: await resolveEmailCodeTtlSeconds(c.env, tenantId),
+    maxAge: ttlSeconds ?? (await resolveEmailCodeTtlSeconds(c.env, tenantId)),
   });
   return c.json({
     success: true,
@@ -235,6 +249,17 @@ export async function emailCodeSendHandler(c: Context<{ Bindings: Env }>) {
       }
 
       const tenantId = getTenantIdFromContext(c);
+      // The tenant's sign-up policy (its registration Flow's, registration-policy-gate.ts): who
+      // may sign up, and one code lifetime for every send of it, an address with an account or
+      // not (the reply's cookie states it).
+      const signUpPolicy = await signUpPolicyFor(c, tenantId);
+      // Whether this send signs a new address up (its session then follows the registration
+      // Flow's session profile).
+      let signedUpHere = false;
+      const codeTtlSeconds = signUpCodeTtlSeconds(
+        signUpPolicy.policy,
+        await resolveEmailCodeTtlSeconds(c.env, tenantId)
+      );
 
       // Rate limiting check per email via RPC: the tenant's email send limit
       // (rate_limit.email_max_requests per rate_limit.email_window; 3 per 15 minutes by default)
@@ -263,7 +288,7 @@ export async function emailCodeSendHandler(c: Context<{ Bindings: Env }>) {
         log.warn('Suppressing email-code send because email OTP login is disabled', {
           action: 'email_code_send_suppressed',
         });
-        return suppressedSendResponse(c, tenantId);
+        return suppressedSendResponse(c, tenantId, codeTtlSeconds);
       }
 
       const hmacSecret = c.env.OTP_HMAC_SECRET;
@@ -272,7 +297,7 @@ export async function emailCodeSendHandler(c: Context<{ Bindings: Env }>) {
           action: 'email_code_send',
         });
         await auditHiddenSendFailure(c, tenantId, { reason: 'otp_secret_missing', email });
-        return suppressedSendResponse(c, tenantId);
+        return suppressedSendResponse(c, tenantId, codeTtlSeconds);
       }
 
       // From here on, what the caller sees must not depend on whether the address has an account:
@@ -327,7 +352,7 @@ export async function emailCodeSendHandler(c: Context<{ Bindings: Env }>) {
           log.warn('Suppressing email-code send because email OTP signup is disabled', {
             action: 'email_code_send_suppressed',
           });
-          return suppressedSendResponse(c, tenantId);
+          return suppressedSendResponse(c, tenantId, codeTtlSeconds);
         }
 
         // The address of an account deleted within the retention period, where the tenant blocks
@@ -340,10 +365,43 @@ export async function emailCodeSendHandler(c: Context<{ Bindings: Env }>) {
           log.warn('Suppressing email-code send because re-registration is not allowed', {
             action: 'email_code_send_suppressed',
           });
-          return suppressedSendResponse(c, tenantId);
+          return suppressedSendResponse(c, tenantId, codeTtlSeconds);
         }
 
         if (!user) {
+          // The attributes against the screen of the Flow step they were entered on (see
+          // signup-screen-check.ts). A refusal sends nothing and answers as usual, so it does not
+          // tell that the address has no account.
+          const screenCheck = await checkSignUpScreen(c, tenantId, {
+            customFields: custom_fields,
+          });
+          if (!screenCheck.ok) {
+            log.warn(
+              'Suppressing email-code send because the sign-up does not fit its Flow screen',
+              {
+                action: 'email_code_send_suppressed',
+                reason: 'signup_screen',
+                refusal: screenCheck.reason,
+              }
+            );
+            return suppressedSendResponse(c, tenantId, codeTtlSeconds);
+          }
+          // Who may sign up, by the registration Flow's policy (registration-policy-gate.ts): a
+          // new address it does not take gets nothing, answered as usual. This route takes no
+          // invitation.
+          if (
+            eligibilityRefusal(signUpPolicy.policy, {
+              email: normalizedEmail,
+              hasInvitation: false,
+            }) ||
+            !(await profileAllowsSignUp(c, tenantId, signUpPolicy, 'mail_otp'))
+          ) {
+            log.warn('Suppressing email-code send because the registration policy refuses it', {
+              action: 'email_code_send_suppressed',
+              reason: 'signup_policy',
+            });
+            return suppressedSendResponse(c, tenantId, codeTtlSeconds);
+          }
           const customFieldValidation = await validateRegistrationFieldSubmissionFromEnv(
             c.env,
             tenantId,
@@ -427,6 +485,11 @@ export async function emailCodeSendHandler(c: Context<{ Bindings: Env }>) {
                 piiFields: canonicalProfileFields.piiFields,
                 sensitiveValues: canonicalProfileFields.sensitiveValues,
                 customAttributesJson: runtimeUser.customAttributesJson,
+                registrationPending: await newAccountRegistrationPendingMark(
+                  c.env,
+                  tenantId,
+                  'email_code'
+                ),
               });
             }
           } catch (piiError: unknown) {
@@ -438,9 +501,10 @@ export async function emailCodeSendHandler(c: Context<{ Bindings: Env }>) {
             );
             // The reply must not tell a new address from one that has an account.
             await auditHiddenSendFailure(c, tenantId, { reason: 'account_create_failed', email });
-            return suppressedSendResponse(c, tenantId);
+            return suppressedSendResponse(c, tenantId, codeTtlSeconds);
           }
 
+          signedUpHere = true;
           user ??= {
             id: userId,
             email: normalizedEmail,
@@ -449,7 +513,7 @@ export async function emailCodeSendHandler(c: Context<{ Bindings: Env }>) {
         }
 
         // The account the code is for (found or just created); fixed here for the closures below.
-        const account = user as { id: string; email: string; name: string | null };
+        const account = user;
 
         // Generate OTP session ID for session binding
         const otpSessionId = crypto.randomUUID();
@@ -464,7 +528,7 @@ export async function emailCodeSendHandler(c: Context<{ Bindings: Env }>) {
           hashEmailCode(code, email.toLowerCase(), otpSessionId, issuedAt, hmacSecret),
           hashEmail(email.toLowerCase()),
           getChallengeStoreByChallengeId(c.env, otpSessionId, getTenantIdFromContext(c)),
-          resolveEmailCodeTtlSeconds(c.env, getTenantIdFromContext(c)),
+          Promise.resolve(codeTtlSeconds),
         ]);
 
         await challengeStore.storeChallengeRpc({
@@ -480,6 +544,9 @@ export async function emailCodeSendHandler(c: Context<{ Bindings: Env }>) {
             otp_session_id: otpSessionId,
             issued_at: issuedAt,
             purpose: 'login',
+            ...(signedUpHere && signUpPolicy.sessionProfileRef !== 'default'
+              ? { session_profile_ref: signUpPolicy.sessionProfileRef }
+              : {}),
             ...(Object.keys(customFieldValues).length > 0
               ? { custom_fields: customFieldValues }
               : {}),
@@ -580,7 +647,7 @@ export async function emailCodeSendHandler(c: Context<{ Bindings: Env }>) {
           errorType: error instanceof Error ? error.name : 'Unknown',
         });
         await auditHiddenSendFailure(c, tenantId, { reason: 'send_failed', email });
-        return suppressedSendResponse(c, tenantId);
+        return suppressedSendResponse(c, tenantId, codeTtlSeconds);
       }
     } catch (error) {
       const writeFenceResponse = createTenantPlacementWriteFenceResponse(c, error);
@@ -647,6 +714,7 @@ export async function emailCodeVerifyHandler(c: Context<{ Bindings: Env }>) {
           issued_at: number;
           purpose: string;
           custom_fields?: Record<string, unknown>;
+          session_profile_ref?: string;
         };
       };
 
@@ -715,9 +783,12 @@ export async function emailCodeVerifyHandler(c: Context<{ Bindings: Env }>) {
         });
         return createErrorResponse(c, AR_ERROR_CODES.CONFIG_MISSING_SECRET);
       }
+      // A sign-up's session follows its registration Flow's session profile (kept with the code).
       const sessionTtlPromise = timeAuthRequestDiagnosticOperation(c, 'auth_otp_session_ttl', () =>
-        resolveSessionTtl(c.env, tenantId, 'email_code')
+        sessionTtlForProfile(c, tenantId, 'email_code', challengeData.metadata?.session_profile_ref)
       );
+      // Read once below; a failure is answered there, not left unhandled meanwhile.
+      sessionTtlPromise.catch(() => undefined);
       let runtimeUsers: CanonicalRuntimeUserStore | null = null;
       let userLookupPromise: Promise<
         | { kind: 'tenant_d1'; context: OtpAccountCoreDataContext }
@@ -849,6 +920,8 @@ export async function emailCodeVerifyHandler(c: Context<{ Bindings: Env }>) {
         }
         return createErrorResponse(c, AR_ERROR_CODES.USER_INVALID_CREDENTIALS);
       }
+      // The account is proven now: no longer an unfinished sign-up's.
+      await settleRegistrationPending(accountCoreAdapter, tenantId, user.id);
       const customFields = challengeData.metadata?.custom_fields;
       const groupedRegistrationWrite = Boolean(customFields);
       if (customFields) {
@@ -891,7 +964,19 @@ export async function emailCodeVerifyHandler(c: Context<{ Bindings: Env }>) {
         });
       }
 
-      const sessionTtl = await sessionTtlPromise;
+      let profiled: Awaited<typeof sessionTtlPromise>;
+      try {
+        profiled = await sessionTtlPromise;
+      } catch {
+        return c.json(
+          {
+            error: 'temporarily_unavailable',
+            error_description: 'Session settings are unavailable.',
+          },
+          503
+        );
+      }
+      const sessionTtl = profiled.ttl;
       let sessionId: string;
       try {
         const { stub: sessionStore, sessionId: newSessionId } =
@@ -903,7 +988,7 @@ export async function emailCodeVerifyHandler(c: Context<{ Bindings: Env }>) {
         await timeAuthRequestDiagnosticOperation(c, 'auth_otp_session_create', () =>
           sessionStore.createSessionRpc(
             newSessionId,
-            user.id as string,
+            user.id,
             sessionTtl.seconds,
             {
               ...getSessionClientMetadata(c.req.raw),
@@ -914,6 +999,7 @@ export async function emailCodeVerifyHandler(c: Context<{ Bindings: Env }>) {
               authTime,
               // When the code was verified (milliseconds), for assurance step-ups.
               proven_at: now,
+              ...profiled.snapshot,
             },
             tenantId
           )
@@ -982,7 +1068,7 @@ export async function emailCodeVerifyHandler(c: Context<{ Bindings: Env }>) {
         type: AUTH_EVENTS.EMAIL_CODE_SUCCEEDED,
         tenantId,
         data: {
-          userId: user.id as string,
+          userId: user.id,
           method: 'email_code',
           clientId: 'email-auth', // Direct email auth has no OAuth client
           sessionId,
@@ -1001,7 +1087,7 @@ export async function emailCodeVerifyHandler(c: Context<{ Bindings: Env }>) {
         tenantId,
         data: {
           sessionId,
-          userId: user.id as string,
+          userId: user.id,
           ttlSeconds: sessionTtl.seconds,
         } satisfies SessionEventData,
       }).catch((err) => {
@@ -1023,7 +1109,7 @@ export async function emailCodeVerifyHandler(c: Context<{ Bindings: Env }>) {
       // Schedule audit log with waitUntil to ensure it completes after response
       const auditPromise = createAuditLog(c.env, {
         tenantId,
-        userId: user.id as string,
+        userId: user.id,
         action: 'user.login',
         resource: 'session',
         resourceId: sessionId,
@@ -1047,7 +1133,7 @@ export async function emailCodeVerifyHandler(c: Context<{ Bindings: Env }>) {
       return c.json({
         success: true,
         sessionId,
-        userId: user.id as string,
+        userId: user.id,
         user: {
           id: user.id,
           email: user.email,

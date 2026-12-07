@@ -1,13 +1,26 @@
+import { withExplicitMappingGraphs } from '@authrim/ar-lib-field-mapping/test-support';
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Hono } from 'hono';
 import { BINDING_URIS, SAML_NAMESPACES } from '../../common/constants';
 import { createEvidenceDb, type EvidenceDb } from './helpers/evidence-db';
+import { createSamlRequestStoreFake } from './helpers/saml-request-store-fake';
+import { createChallengeStoreFake } from './helpers/challenge-store-fake';
+import { completeStoredAuthnRequest } from '../sso-stored-request';
+import { createHmac } from 'node:crypto';
+import { MAPPING_HASH_SECRET_REF } from '@authrim/ar-lib-core/services/mapping-hash';
+import type { MappingRuleGraph } from '@authrim/ar-lib-field-mapping/contract';
+
+const store = createSamlRequestStoreFake();
+const challenges = createChallengeStoreFake();
 
 const mocks = vi.hoisted(() => ({
   sp: null as Record<string, unknown> | null,
   ui: undefined as { baseUrl: string; paths?: { login?: string } } | undefined,
-  loginPolicy: 'ui_base_url' as 'ui_base_url' | 'tenant_host',
-  storeFetch: vi.fn(async (_url?: string) => new Response('{}', { status: 200 })),
+  loginPolicy: 'ui_base_url',
+  storeFetch: vi.fn(
+    async (_url?: string, _init?: { body?: string }) => new Response('{}', { status: 200 })
+  ),
+  /** The challenges stored for the Login UI and the consent screen (see the challenge fake). */
   storeChallenge: vi.fn(async (_request?: unknown) => ({ success: true })),
   audit: vi.fn(),
   sessionId: undefined as string | undefined,
@@ -16,21 +29,31 @@ const mocks = vi.hoisted(() => ({
   sessionThrows: false,
   user: null as Record<string, unknown> | null,
   attributeError: null as Error | null,
-  consentError: null as Error | null,
-  destinationConsentApplied: false,
+  realAttributes: false,
+  hashReader: vi.fn(),
+  hashProvision: vi.fn(),
+  hashTenant: vi.fn(),
+  /** The attributes the mapping would release, and the ones the Destination Profile requires. */
+  attributes: [{ name: 'mail', values: ['user@example.test'] }] as Array<{
+    name: string;
+    values: string[];
+  }>,
+  requiredNames: null as string[] | null,
   authnContextError: null as Error | null,
   nameIdError: null as Error | null,
-  consentGrant: vi.fn(async () => undefined),
   pairwiseSecret: 'pairwise-secret' as string | undefined,
   pairwiseSecretForRef: 'referenced-secret' as string | undefined,
-  persistentProfileRows: [] as Array<Record<string, unknown>>,
-  targetedIdOptions: null as Record<string, unknown> | null,
-  buildResponse: vi.fn(() => '<saml-success-response/>'),
+  /** The runtime contexts the attribute releases were given, in order. */
+  runtimeContexts: [] as Array<Record<string, unknown> | undefined>,
+  exceptionRows: [] as Array<Record<string, unknown>>,
+  buildResponse: vi.fn((..._args: unknown[]) => '<saml-success-response/>'),
   buildErrorResponse: vi.fn((_options?: unknown) => '<saml-error-response/>'),
   federationSettings: null as Record<string, unknown> | null,
   assuranceSettings: null as Record<string, unknown> | null,
   runtimeEdges: [] as unknown[],
   evidenceAdapter: null as unknown,
+  /** The tenant's metadata database (trust policies, Flow assignments, statement versions). */
+  metadataAdapter: null as unknown,
   coreAdapterError: null as Error | null,
   getCoreAdapter: vi.fn(async () => {
     if (mocks.coreAdapterError) throw mocks.coreAdapterError;
@@ -57,42 +80,47 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
       },
     })),
     isShardedSessionId: vi.fn(() => mocks.shardedSession),
-    resolveAuthCorePersistenceAdapterFromEnv: vi.fn(async () => ({})),
+    resolveAuthCorePersistenceAdapterFromEnv: vi.fn(async () => mocks.metadataAdapter),
     requireAdminDatabaseAdapter: vi.fn(() => ({
-      query: vi.fn(async () => mocks.persistentProfileRows),
+      query: vi.fn(async (sql: string) =>
+        sql.includes('mapped_identifier_exceptions') ? mocks.exceptionRows : []
+      ),
     })),
-    resolveRuntimeIdentityMappingBinding: vi.fn(async () => ({
-      id: 'binding',
-      tenantId: 'tenant-a',
-      catalog: { entries: [] },
-      edges: mocks.runtimeEdges,
-      transforms: [],
-      validationRules: [],
-      fieldMappingSet: {},
-      fieldMappingSetId: 'set',
-      fieldMappingVersionId: 'version',
-      destinationNamespace: 'saml',
-      destinationProfileId: 'destination-profile-saml',
-      destinationProfileIds: ['destination-profile-saml'],
-    })),
-    filterSamlAttributesByDestinationConsentWithStatus: vi.fn(async (input) => ({
-      attributes: input.attributes,
-      consentApplied: mocks.destinationConsentApplied,
-      ...(mocks.destinationConsentApplied
-        ? {
-            consentRecordId: 'destination-consent-1',
-            consentEvidence: { saml_request_id: '_request' },
-          }
-        : {}),
-    })),
+    resolveRuntimeIdentityMappingBinding: vi.fn(async () =>
+      withExplicitMappingGraphs(
+        {
+          id: 'binding',
+          tenantId: 'tenant-a',
+          catalog: { entries: [] },
+          edges: mocks.runtimeEdges,
+          transforms: [],
+          validationRules: [],
+          fieldMappingSet: {},
+          fieldMappingSetId: 'set',
+          fieldMappingVersionId: 'version',
+          destinationNamespace: 'saml',
+          destinationProfileId: 'destination-profile-saml',
+          destinationProfileIds: ['destination-profile-saml'],
+        },
+        true
+      )
+    ),
+    // The Destination Profile offers every attribute, and requires the ones the test names
+    // (all of them by default).
+    filterSamlAttributesByDestinationProfile: vi.fn(
+      async (input: { attributes: Array<{ name: string }> }) => ({
+        attributes: input.attributes,
+        required: new Set(
+          mocks.requiredNames ?? input.attributes.map((attribute) => attribute.name)
+        ),
+        labels: new Map<string, string>(),
+      })
+    ),
     getLocalization: vi.fn(async () => ({ locale: 'en', t: (key: string) => key })),
     getLogger: () => ({
       module: () => ({ error: vi.fn(), warn: vi.fn(), info: vi.fn(), debug: vi.fn() }),
     }),
     createAuditLog: mocks.audit,
-    AttributeReleaseConsentRepository: class {
-      grant = mocks.consentGrant;
-    },
   };
 });
 
@@ -141,24 +169,40 @@ vi.mock('../attributes', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../attributes')>();
   return {
     ...actual,
-    buildSAMLAttributesForSPWithDiagnostics: vi.fn(() => {
-      if (mocks.attributeError) throw mocks.attributeError;
-      return {
-        attributes: [{ name: 'mail', values: ['user@example.test'] }],
-        optionalMissingAttributes: [],
-      };
-    }),
-  };
-});
-
-vi.mock('../attribute-release-consent', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../attribute-release-consent')>();
-  return {
-    ...actual,
-    enforceSAMLAttributeReleaseConsent: vi.fn(
-      async (input: { destinationFieldConsentConfirmed?: unknown }) => {
-        if (input.destinationFieldConsentConfirmed) return;
-        if (mocks.consentError) throw mocks.consentError;
+    buildSAMLAttributesForSPWithDiagnostics: vi.fn(
+      (
+        subject: Parameters<typeof actual.buildSAMLAttributesForSPWithDiagnostics>[0],
+        config: Parameters<typeof actual.buildSAMLAttributesForSPWithDiagnostics>[1]
+      ) => {
+        if (mocks.realAttributes)
+          return actual.buildSAMLAttributesForSPWithDiagnostics(subject, config);
+        if (mocks.attributeError) throw mocks.attributeError;
+        const prepared = config.identityMapping?.runtimeContext?.mappingPreparedSteps;
+        const deferred =
+          prepared instanceof Map &&
+          [...prepared.values()].some(
+            (value: unknown) =>
+              value !== null &&
+              typeof value === 'object' &&
+              Reflect.get(value, 'kind') === 'deferred'
+          );
+        mocks.runtimeContexts.push(
+          (config?.identityMapping as { runtimeContext?: Record<string, unknown> } | undefined)
+            ?.runtimeContext
+        );
+        return {
+          attributes: [
+            ...mocks.attributes.map((attribute) => ({ ...attribute })),
+            ...(deferred ? [{ name: 'pairwise-id', values: [] }] : []),
+            // A persistent_identifier step's value goes out the same way.
+            ...Object.values(
+              ((config?.identityMapping as { runtimeContext?: { identifiers?: object } })
+                ?.runtimeContext?.identifiers ?? {}) as Record<string, string>
+            ).map((value) => ({ name: 'pairwise-id', values: [value] })),
+          ],
+          optionalMissingAttributes: [],
+          ...(deferred ? { deferredAttributes: ['pairwise-id'] } : {}),
+        };
       }
     ),
   };
@@ -185,12 +229,6 @@ vi.mock('../subject', async (importOriginal) => {
       return 'urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress';
     }),
     resolveSAMLNameIDValue: vi.fn(async () => 'user@example.test'),
-    resolveSAMLEduPersonTargetedIDOpaque: vi.fn(
-      async (_user: unknown, options: Record<string, unknown>) => {
-        mocks.targetedIdOptions = options;
-        return 'targeted-id';
-      }
-    ),
     resolveSAMLPairwiseSecret: vi.fn(async () => mocks.pairwiseSecret),
     resolveSAMLPairwiseSecretForRef: vi.fn(async () => mocks.pairwiseSecretForRef),
     resolveSAMLPersistentNameIDRegistryStore: vi.fn(() => undefined),
@@ -212,19 +250,25 @@ vi.mock('../error-response', async (importOriginal) => {
   };
 });
 
-import { handleIdPAttributeReleaseConsent, handleIdPSSO } from '../sso';
+import { handleIdPSSO } from '../sso';
+import { samlAttributeItemKey, samlNameIdItemKey } from '../release-items';
+import { applySAMLErrorResponseOverride } from '../error-response';
 import {
   buildSAMLAttributesForSPWithDiagnostics,
   MissingRequiredSAMLAttributeError,
   SAMLIdentityMappingRuntimeError,
 } from '../attributes';
-import {
-  enforceSAMLAttributeReleaseConsent,
-  SAMLAttributeReleaseConsentRequiredError,
-} from '../attribute-release-consent';
 import { SAMLAuthnContextPolicyError } from '../authn-context';
-import { createSAMLSessionIndex, resolveSAMLNameIDValue, SAMLNameIDPolicyError } from '../subject';
+import {
+  createSAMLSessionIndex,
+  resolveSAMLNameIDValue,
+  resolveSAMLPersistentNameIDRegistryStore,
+  resolveSAMLTransientNameIDStore,
+  SAMLNameIDPolicyError,
+  resolveSAMLPairwiseSecretForRef,
+} from '../subject';
 import { getSamlUserInfoById } from '../../common/user-store';
+import { computeIdentifier } from '@authrim/ar-lib-core';
 
 function sp(overrides: Record<string, unknown> = {}) {
   return {
@@ -235,6 +279,8 @@ function sp(overrides: Record<string, unknown> = {}) {
     authnRequestSignaturePolicy: 'optional',
     signResponses: true,
     signAssertions: false,
+    // The SP does not ask the person unless a test says so (see the consent tests below).
+    informationReleaseConsent: { enabled: false },
     ...overrides,
   };
 }
@@ -246,12 +292,18 @@ function app() {
     await next();
   });
   route.all('/sso', handleIdPSSO as never);
-  route.post('/consent', handleIdPAttributeReleaseConsent as never);
   return route;
 }
 
 function environment() {
   return {
+    KEY_MANAGER: {
+      idFromName: mocks.hashTenant,
+      get: vi.fn(() => ({
+        getExistingSecretRpc: mocks.hashReader,
+        provisionMappingHashKeyRpc: mocks.hashProvision,
+      })),
+    },
     SETTINGS: {
       get: vi.fn(async (key: string) =>
         key === 'settings:tenant:tenant-a:federation' && mocks.federationSettings
@@ -267,7 +319,7 @@ function environment() {
     },
     CHALLENGE_STORE: {
       idFromName: vi.fn((name: string) => ({ name })),
-      get: vi.fn(() => ({ storeChallengeRpc: mocks.storeChallenge })),
+      get: vi.fn(() => ({ ...challenges.stub, storeChallengeRpc: mocks.storeChallenge })),
     },
   };
 }
@@ -306,9 +358,36 @@ async function post(xml?: string, relayState?: string) {
   return app().fetch(
     new Request('https://tenant.example.test/sso', { method: 'POST', body: form }),
     environment(),
-    { waitUntil: vi.fn(), passThroughOnException: vi.fn(), props: {} } as never
+    { waitUntil: vi.fn(), passThroughOnException: vi.fn(), props: {} }
   );
 }
+
+// The tenant's databases: one real SQLite with the core schema serves as the account database
+// (release decisions and withdrawal generations, assurance evidence) and the metadata database
+// (trust policies, Flow assignments, consent statement versions).
+let consentDb: EvidenceDb;
+
+beforeAll(async () => {
+  consentDb = await createEvidenceDb('user-a');
+});
+
+beforeEach(() => {
+  mocks.realAttributes = false;
+  mocks.hashReader.mockReset();
+  mocks.hashProvision.mockReset();
+  mocks.hashTenant.mockReset();
+  consentDb.clearConsent();
+  consentDb.failEvidenceReads(null);
+  mocks.evidenceAdapter = consentDb.adapter;
+  mocks.metadataAdapter = consentDb.adapter;
+  mocks.coreAdapterError = null;
+  mocks.attributes = [{ name: 'mail', values: ['user@example.test'] }];
+  mocks.requiredNames = null;
+  mocks.ui = undefined;
+  // What the tests store and read back (the consent screen's challenges) is forgotten.
+  challenges.reset();
+  mocks.storeChallenge.mockImplementation(challenges.stub.storeChallengeRpc as never);
+});
 
 describe('IdP SSO handler policy boundaries', () => {
   beforeEach(() => {
@@ -316,21 +395,19 @@ describe('IdP SSO handler policy boundaries', () => {
     mocks.sp = sp();
     mocks.ui = undefined;
     mocks.loginPolicy = 'ui_base_url';
-    mocks.storeFetch.mockResolvedValue(new Response('{}', { status: 200 }));
+    store.reset();
+    mocks.storeFetch.mockReset();
+    mocks.storeFetch.mockImplementation(store.fetch);
     mocks.sessionId = undefined;
     mocks.shardedSession = true;
     mocks.sessionResponse = new Response(null, { status: 404 });
     mocks.sessionThrows = false;
     mocks.user = null;
     mocks.attributeError = null;
-    mocks.consentError = null;
-    mocks.destinationConsentApplied = false;
     mocks.authnContextError = null;
     mocks.nameIdError = null;
     mocks.pairwiseSecret = 'pairwise-secret';
     mocks.pairwiseSecretForRef = 'referenced-secret';
-    mocks.persistentProfileRows = [];
-    mocks.targetedIdOptions = null;
     mocks.federationSettings = null;
     mocks.assuranceSettings = null;
     mocks.runtimeEdges = [];
@@ -390,7 +467,9 @@ describe('IdP SSO handler policy boundaries', () => {
   it('handles passive authentication without starting an interactive login', async () => {
     const response = await post(authnRequest({ isPassive: true }));
     expect(response.status).toBe(200);
-    expect(mocks.storeFetch).not.toHaveBeenCalled();
+    // Answered at once (NoPassive): the request is only recorded and used up, never kept waiting.
+    expect(store.calls).toEqual(['create', 'complete']);
+    expect(store.waiting.size).toBe(0);
   });
 
   it('stores the request before the UI login and preserves force-authn intent', async () => {
@@ -401,12 +480,31 @@ describe('IdP SSO handler policy boundaries', () => {
     expect(location).toContain('https://ui.example.test/login');
     expect(location).toContain('force_authn=true');
     expect(mocks.storeFetch).toHaveBeenCalledWith(
-      'https://saml-request-store/store',
+      'https://saml-request-store/authn/create',
       expect.objectContaining({ method: 'POST' })
     );
+    // Recorded as it arrived (revision 1), then kept for the sign-in (revision 2).
+    expect(store.calls).toEqual(['create', 'update']);
+    expect(store.waiting.get('_request')).toMatchObject({ revision: 2, relayState: 'relay-state' });
     // Nobody is signed in: they have to sign in anyway, so there is no challenge to answer.
     expect(mocks.storeChallenge).not.toHaveBeenCalled();
     expect(new URL(location).searchParams.has('challenge_id')).toBe(false);
+  });
+
+  it('puts a login nonce on the login URL and keeps only its hash in the stored request', async () => {
+    mocks.ui = { baseUrl: 'https://ui.example.test' };
+    const response = await post(authnRequest(), 'relay-state');
+    const nonce = new URL(response.headers.get('location') ?? '').searchParams.get(
+      'saml_login_nonce'
+    );
+    expect(nonce).toMatch(/^[A-Za-z0-9_-]{43}$/u);
+    const context = store.waiting.get('_request')?.context as { loginNonceHash?: string };
+    const body = mocks.storeFetch.mock.calls.map(([, init]) => String(init?.body)).join('\n');
+    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(nonce ?? ''));
+    expect(context.loginNonceHash).toBe(
+      Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('')
+    );
+    expect(body).not.toContain(nonce);
   });
 
   it('fails safely after storing when interactive UI is not configured', async () => {
@@ -533,167 +631,124 @@ describe('IdP SSO handler policy boundaries', () => {
     expect(mocks.buildResponse).not.toHaveBeenCalled();
   });
 
-  it('renders an attribute consent challenge and stores its binding', async () => {
-    authenticateSession();
-    mocks.user = { id: 'user-a', email: 'user@example.test' };
-    mocks.consentError = new SAMLAttributeReleaseConsentRequiredError({
-      attributeSetHash: 'hash',
-      reasonCodes: ['consent.required'],
-      consentMode: 'once',
-      attributes: [{ name: 'mail', values: ['user@example.test'] }],
-    });
-    const response = await post(authnRequest());
-    expect(response.status).toBe(200);
-    expect(await response.text()).toContain('name="challenge_id"');
-    expect(mocks.storeFetch).toHaveBeenCalledTimes(1);
-    const storeCall = mocks.storeFetch.mock.calls[0] as unknown as [string, { body?: unknown }];
-    const storedBody = storeCall[1].body;
-    expect(typeof storedBody).toBe('string');
-    if (typeof storedBody !== 'string') throw new Error('Expected serialized request state');
-    const stored = JSON.parse(storedBody) as {
-      context: { attributeReleaseConsentChallenge: Record<string, unknown> };
-    };
-    expect(stored.context.attributeReleaseConsentChallenge).toMatchObject({
-      subjectId: 'user-a',
-      destinationType: 'saml_sp',
-      destinationId: 'https://sp.example.test/entity',
-      attributeSetHash: 'hash',
-      consentMode: 'once',
-    });
-  });
-
-  it('does not render the legacy confirmation after generic destination consent', async () => {
-    authenticateSession();
-    mocks.user = { id: 'user-a', email: 'user@example.test' };
-    mocks.destinationConsentApplied = true;
-    mocks.consentError = new SAMLAttributeReleaseConsentRequiredError({
-      attributeSetHash: 'hash',
-      reasonCodes: ['consent.required'],
-      consentMode: 'once',
-      attributes: [{ name: 'mail', values: ['user@example.test'] }],
-    });
-
-    const response = await post(authnRequest());
-
-    expect(response.status).toBe(200);
-    expect(await response.text()).toContain('SAMLResponse');
-    expect(mocks.buildResponse).toHaveBeenCalled();
-  });
-
   it('rejects GET redirect binding without a SAMLRequest', async () => {
     const response = await app().fetch(
       new Request('https://tenant.example.test/sso'),
       environment(),
-      { waitUntil: vi.fn(), passThroughOnException: vi.fn(), props: {} } as never
+      { waitUntil: vi.fn(), passThroughOnException: vi.fn(), props: {} }
     );
     expect(response.status).toBe(400);
   });
 
-  it('builds eduPersonTargetedID runtime context from the tenant pairwise secret', async () => {
+  it('makes a persistent_identifier step from the account ID with the tenant salt', async () => {
     authenticateSession();
     mocks.user = { id: 'user-a', email: 'user@example.test' };
+    mocks.pairwiseSecretForRef = 'tenant-identifier-salt';
+    mocks.runtimeContexts = [];
+    const target = {
+      side: 'destination',
+      namespace: 'saml.attribute',
+      path: 'urn:oasis:names:tc:SAML:attribute:pairwise-id',
+    };
     mocks.sp = sp({
-      identityMapping: targetedIdMapping(),
+      identityMapping: withExplicitMappingGraphs(
+        {
+          catalog: { entries: [] },
+          // The step takes no input edge: it is made from the account ID.
+          edges: [],
+          transforms: [
+            {
+              id: 'step-pairwise',
+              operation: 'persistent_identifier',
+              inputEdgeIds: [],
+              parameters: {
+                input: 'account',
+                format: 'saml_pairwise_id',
+                algorithm: 'shibboleth',
+                encoding: 'base32',
+                scope: 'example.test',
+              },
+              outputTargetRef: target,
+            },
+          ],
+        },
+        true
+      ),
     });
     expect((await post(authnRequest())).status).toBe(200);
-    expect(mocks.targetedIdOptions).toMatchObject({
-      tenantId: 'tenant-a',
-      spEntityId: 'https://sp.example.test/entity',
-      pairwiseSalt: 'pairwise-secret',
+    const made = await computeIdentifier({
+      algorithm: 'shibboleth',
+      value: 'user-a',
+      audience: 'https://sp.example.test/entity',
+      salt: new TextEncoder().encode('tenant-identifier-salt'),
+      encoding: 'base32',
     });
+    const identifiers = mocks.runtimeContexts.map((context) => context?.identifiers);
+    // Before consent a placeholder stands for it; the assertion carries the identifier made.
+    expect(identifiers).toContainEqual({ 'step-pairwise': `${made}@example.test` });
+    expect(JSON.stringify(identifiers)).not.toContain('user-a');
+    expect(resolveSAMLPairwiseSecretForRef).toHaveBeenCalledWith(
+      expect.anything(),
+      'tenant-a',
+      'identifier-salt:default'
+    );
   });
-
-  it.each([
-    [[], 'policy.persistent_identifier_profile_not_found'],
-    [
-      [{ id: 'profile-a', mode: 'stored', protocol_scope: 'saml', algorithm: 'sha256' }],
-      'policy.persistent_identifier_profile_unsupported_mode',
-    ],
-    [
-      [{ id: 'profile-a', mode: 'computed', protocol_scope: 'oidc', algorithm: 'sha256' }],
-      'policy.persistent_identifier_profile_unsupported_mode',
-    ],
-  ])('fails closed for unusable persistent identifier profile %#', async (rows) => {
+  it('hands the runtime the steps an exception suppressed, and no identifier for them', async () => {
     authenticateSession();
     mocks.user = { id: 'user-a', email: 'user@example.test' };
-    mocks.sp = sp({ identityMapping: targetedIdMapping('profile-a') });
-    mocks.persistentProfileRows = rows;
-    const response = await post(authnRequest());
-    expect(response.status).toBe(200);
-    expect(await response.text()).toContain('SAMLResponse');
-    expect(mocks.targetedIdOptions).toBeNull();
-    expect(mocks.buildErrorResponse).toHaveBeenCalled();
-    expect(mocks.buildResponse).not.toHaveBeenCalled();
-  });
-
-  it.each([
-    [targetedIdMapping(), undefined, [], undefined],
-    [
-      targetedIdMapping('profile-a'),
-      'pairwise-secret',
-      [
-        {
-          id: 'profile-a',
-          mode: 'computed',
-          protocol_scope: 'saml',
-          algorithm: 'sha256',
-          secret_ref: 'secret-ref',
-        },
-      ],
-      undefined,
-    ],
-  ])(
-    'fails closed when targeted identifier secret is unavailable %#',
-    async (identityMapping, baseSecret, rows, refSecret) => {
-      authenticateSession();
-      mocks.user = { id: 'user-a', email: 'user@example.test' };
-      mocks.sp = sp({ identityMapping });
-      mocks.pairwiseSecret = baseSecret;
-      mocks.pairwiseSecretForRef = refSecret;
-      mocks.persistentProfileRows = rows;
-      expect((await post(authnRequest())).status).toBe(200);
-      expect(mocks.targetedIdOptions).toBeNull();
-      expect(mocks.buildErrorResponse).toHaveBeenCalled();
-      expect(mocks.buildResponse).not.toHaveBeenCalled();
-    }
-  );
-
-  it('applies a complete computed persistent identifier profile', async () => {
-    authenticateSession();
-    mocks.user = { id: 'user-a', email: 'user@example.test' };
-    mocks.sp = sp({ identityMapping: targetedIdMapping('profile-a') });
-    mocks.persistentProfileRows = [
+    mocks.pairwiseSecretForRef = 'tenant-identifier-salt';
+    mocks.runtimeContexts = [];
+    mocks.exceptionRows = [
       {
-        id: 'profile-a',
-        mode: 'computed',
-        protocol_scope: 'generic',
-        algorithm: 'shibboleth_sha1_base64',
-        secret_ref: 'secret-ref',
-        issuer_entity_id: 'https://persistent.example.test/idp',
-        audience_mode: 'saml_sp_entity_id',
+        account_id: 'user-a',
+        audience: 'https://sp.example.test/entity',
+        action: 'block',
+        salt_name: null,
       },
     ];
+    const mapping = pairwiseIdMapping();
+    mapping.graphRules[0].transforms[0].parameters = {
+      ...mapping.graphRules[0].transforms[0].parameters,
+      exceptions: 'list-a',
+    };
+    mocks.sp = sp({ identityMapping: mapping });
+
     expect((await post(authnRequest())).status).toBe(200);
-    expect(mocks.targetedIdOptions).toMatchObject({
-      pairwiseSalt: 'referenced-secret',
-      pairwiseAlgorithm: 'shibboleth_sha1_base64',
-      pairwiseAudienceMode: 'saml_sp_entity_id',
-      persistentProfileId: 'profile-a',
-    });
+
+    // The pass that makes identifiers (the first only stands a placeholder in, before consent).
+    const made = mocks.runtimeContexts.at(-1);
+    expect(made?.suppressedIdentifiers).toEqual({ 'step-pairwise': true });
+    expect(made?.identifiers).toEqual({});
+    mocks.exceptionRows = [];
   });
 });
 
-function targetedIdMapping(profileId?: string) {
-  return {
-    catalog: { entries: [] },
-    edges: [],
-    transforms: [
-      {
-        operation: 'saml_edu_person_targeted_id',
-        parameters: profileId ? { persistentIdentifierProfileId: profileId } : {},
-      },
-    ],
+function pairwiseIdMapping() {
+  const target = {
+    side: 'destination',
+    namespace: 'saml.attribute',
+    path: 'pairwise-id',
   };
+  return withExplicitMappingGraphs(
+    {
+      catalog: { entries: [] },
+      edges: [],
+      transforms: [
+        {
+          id: 'step-pairwise',
+          operation: 'persistent_identifier',
+          inputEdgeIds: [],
+          parameters: {
+            input: 'account',
+            format: 'plain',
+            algorithm: 'shibboleth',
+          } as Record<string, unknown>,
+          outputTargetRef: target,
+        },
+      ],
+    },
+    true
+  );
 }
 
 function authenticateSession(data: Record<string, unknown> = {}) {
@@ -705,7 +760,7 @@ function authenticateSession(data: Record<string, unknown> = {}) {
   });
 }
 
-function storedConsentRequest(overrides: Record<string, unknown> = {}) {
+function storedRequest(context: Record<string, unknown> = {}) {
   return {
     type: 'authn_request',
     issuer: 'https://sp.example.test/entity',
@@ -718,179 +773,90 @@ function storedConsentRequest(overrides: Record<string, unknown> = {}) {
       issuer: 'https://sp.example.test/entity',
       assertionConsumerServiceURL: 'https://sp.example.test/acs',
     },
-    context: {
-      attributeReleaseConsentChallenge: {
-        challengeId: 'challenge-a',
-        subjectId: 'user-a',
-        destinationType: 'saml_sp',
-        destinationId: 'https://sp.example.test/entity',
-        attributeSetHash: 'hash-a',
-        createdAt: Date.now(),
-        consentMode: 'once',
-        attributeSummaries: [{ name: 'mail', valueCount: 1 }],
-        ...overrides,
-      },
-    },
+    context,
   };
 }
 
-async function postConsent(fields: Record<string, string> = {}) {
-  const form = new FormData();
-  for (const [key, value] of Object.entries(fields)) form.set(key, value);
-  return app().fetch(
-    new Request('https://tenant.example.test/consent', { method: 'POST', body: form }),
-    environment(),
-    { waitUntil: vi.fn(), passThroughOnException: vi.fn(), props: {} } as never
-  );
-}
-
-function validConsentFields(overrides: Record<string, string> = {}) {
-  return {
-    saml_request_id: '_request',
-    saml_sp_entity_id: 'https://sp.example.test/entity',
-    challenge_id: 'challenge-a',
-    attribute_set_hash: 'hash-a',
-    decision: 'approve_once',
-    ...overrides,
-  } as Record<string, string>;
-}
-
-describe('IdP attribute-release consent callback', () => {
+describe('resuming a stored request after the Login UI', () => {
+  const NONCE = 'r'.repeat(43);
+  const sha = async (value: string) =>
+    Array.from(
+      new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value))),
+      (b) => b.toString(16).padStart(2, '0')
+    ).join('');
+  const resume = (nonce?: string) =>
+    app().request(
+      `https://tenant.example.test/sso?saml_request_id=_request&saml_sp_entity_id=${encodeURIComponent(
+        'https://sp.example.test/entity'
+      )}&return_to=saml_sso${nonce ? `&saml_login_nonce=${nonce}` : ''}`,
+      undefined,
+      environment()
+    );
+  // What the resume updated the stored request's context to (an update of a resume).
+  const storedBody = () => {
+    const call = mocks.storeFetch.mock.calls.find(
+      ([url]) => url === 'https://saml-request-store/authn/update'
+    );
+    return JSON.parse(String(call?.[1]?.body)) as {
+      expectedRevision: number;
+      context: { loginNonceHash?: string };
+    };
+  };
+  const serveStored = (context: Record<string, unknown>) => {
+    store.seed({ ...storedRequest(), context } as never);
+  };
   beforeEach(() => {
     vi.clearAllMocks();
+    store.reset();
+    mocks.storeFetch.mockReset();
+    mocks.storeFetch.mockImplementation(store.fetch);
     mocks.sp = sp();
+    mocks.ui = { baseUrl: 'https://ui.example.test' };
     mocks.sessionId = undefined;
-    mocks.shardedSession = true;
-    mocks.sessionResponse = new Response(null, { status: 404 });
     mocks.federationSettings = null;
-    mocks.storeFetch.mockImplementation(async (url?: string) =>
-      url?.includes('/consume/')
-        ? new Response(JSON.stringify(storedConsentRequest()), {
-            status: 200,
-            headers: { 'Content-Type': 'application/json' },
-          })
-        : new Response('{}', { status: 200 })
-    );
   });
 
-  it('requires an authenticated session', async () => {
-    expect((await postConsent(validConsentFields())).status).toBe(400);
-    expect(mocks.storeFetch).not.toHaveBeenCalled();
-  });
-
-  it.each([
-    {},
-    { saml_request_id: '_request' },
-    { saml_request_id: '_request', saml_sp_entity_id: 'https://sp.example.test/entity' },
-    {
-      saml_request_id: '_request',
-      saml_sp_entity_id: 'https://sp.example.test/entity',
-      challenge_id: 'challenge-a',
-    },
-    {
-      saml_request_id: '_request',
-      saml_sp_entity_id: 'https://sp.example.test/entity',
-      challenge_id: 'challenge-a',
-      attribute_set_hash: 'hash-a',
-    },
-  ])('rejects incomplete consent callback fields', async (fields) => {
-    authenticateSession();
-    expect((await postConsent(fields as Record<string, string>)).status).toBe(400);
-  });
-
-  it.each(['approve-later', '', 'APPROVE'])('rejects invalid decision %s', async (decision) => {
-    authenticateSession();
-    expect((await postConsent(validConsentFields({ decision }))).status).toBe(400);
-  });
-
-  it.each([
-    ['challengeId', 'other'],
-    ['subjectId', 'user-b'],
-    ['destinationType', 'oidc_client'],
-    ['destinationId', 'https://other-sp.example/entity'],
-    ['attributeSetHash', 'other-hash'],
-    ['createdAt', 0],
-  ])('rejects mismatched or expired challenge field %s', async (key, value) => {
-    authenticateSession();
-    mocks.storeFetch.mockImplementation(async (url?: string) =>
-      url?.includes('/consume/')
-        ? new Response(JSON.stringify(storedConsentRequest({ [key]: value })), {
-            status: 200,
-            headers: { 'Content-Type': 'application/json' },
-          })
-        : new Response('{}', { status: 200 })
-    );
-    expect((await postConsent(validConsentFields())).status).toBe(400);
-  });
-
-  it('rejects a consumed request without a consent challenge or configured SP', async () => {
-    authenticateSession();
-    mocks.storeFetch.mockResolvedValueOnce(
-      new Response(JSON.stringify({ ...storedConsentRequest(), context: {} }), {
-        status: 200,
-        headers: { 'Content-Type': 'application/json' },
-      })
-    );
-    expect((await postConsent(validConsentFields())).status).toBe(400);
-
-    mocks.sp = null;
-    expect((await postConsent(validConsentFields())).status).toBe(400);
-  });
-
-  it('returns a protocol denial response without persisting consent', async () => {
-    authenticateSession();
-    const response = await postConsent(validConsentFields({ decision: 'deny' }));
-    expect(response.status).toBe(200);
-    expect(await response.text()).toContain('SAMLResponse');
-    expect(mocks.consentGrant).not.toHaveBeenCalled();
-  });
-
-  it.each([
-    ['approve_once', undefined, false],
-    ['approve', 'once', false],
-    ['approve', 'remember', true],
-    ['approve_remember', undefined, true],
-  ])('handles %s with scope %s', async (decision, releaseScope, persists) => {
-    authenticateSession();
-    const fields = validConsentFields({ decision });
-    if (releaseScope) fields.release_scope = releaseScope;
-    const response = await postConsent(fields);
+  it('resumes without a nonce as ever, keeping the original hash and issuing no nonce', async () => {
+    serveStored({ loginNonceHash: await sha(NONCE) });
+    const response = await resume();
     expect(response.status).toBe(302);
-    expect(response.headers.get('location')).toContain('saml_request_id=_request');
-    expect(mocks.consentGrant).toHaveBeenCalledTimes(persists ? 1 : 0);
+    const location = new URL(response.headers.get('location') ?? '');
+    expect(location.searchParams.has('saml_login_nonce')).toBe(false);
+    expect(storedBody().context.loginNonceHash).toBe(await sha(NONCE));
   });
 
-  it('fails closed when consumed state cannot be read', async () => {
-    authenticateSession();
-    mocks.storeFetch.mockRejectedValue(new Error('state unavailable'));
-    expect((await postConsent(validConsentFields())).status).toBe(400);
+  it('puts no nonce on the login URL for a wrong one either, and keeps the original hash', async () => {
+    serveStored({ loginNonceHash: await sha(NONCE) });
+    const response = await resume('w'.repeat(43));
+    expect(response.status).toBe(302);
+    expect(
+      new URL(response.headers.get('location') ?? '').searchParams.has('saml_login_nonce')
+    ).toBe(false);
+    expect(storedBody().context.loginNonceHash).toBe(await sha(NONCE));
   });
 
-  describe('challenge age against the tenant request lifetime', () => {
-    function storeChallengeCreatedMinutesAgo(minutes: number) {
-      mocks.storeFetch.mockImplementation(async (url?: string) =>
-        url?.includes('/consume/')
-          ? new Response(
-              JSON.stringify(storedConsentRequest({ createdAt: Date.now() - minutes * 60_000 })),
-              { status: 200, headers: { 'Content-Type': 'application/json' } }
-            )
-          : new Response('{}', { status: 200 })
-      );
-    }
+  it('refuses a resume the store will not release, sending nobody to sign in', async () => {
+    // Nothing is waiting under that id: the store answers 404 to the read.
+    const response = await resume('w'.repeat(43));
+    expect(response.status).toBe(400);
+    expect(store.calls).toEqual(['read']);
+  });
 
-    it('accepts a challenge older than five minutes when the tenant allows ten', async () => {
-      authenticateSession();
-      mocks.federationSettings = { 'federation.saml_request_ttl': 600 };
-      storeChallengeCreatedMinutesAgo(8);
-      expect((await postConsent(validConsentFields())).status).toBe(302);
-    });
+  it('keeps the matched nonce when it sends the person to sign in again', async () => {
+    serveStored({ loginNonceHash: await sha(NONCE) });
+    const response = await resume(NONCE);
+    const location = new URL(response.headers.get('location') ?? '');
+    expect(location.searchParams.get('saml_login_nonce')).toBe(NONCE);
+    expect(storedBody().context.loginNonceHash).toBe(await sha(NONCE));
+  });
 
-    it('rejects a challenge older than the tenant request lifetime', async () => {
-      authenticateSession();
-      mocks.federationSettings = { 'federation.saml_request_ttl': 60 };
-      storeChallengeCreatedMinutesAgo(2);
-      expect((await postConsent(validConsentFields())).status).toBe(400);
-    });
+  it('resumes a request stored before nonces as it was, and gives it none', async () => {
+    serveStored({ sentToSignInAt: 1 });
+    const response = await resume();
+    expect(response.status).toBe(302);
+    const location = new URL(response.headers.get('location') ?? '');
+    expect(location.searchParams.has('saml_login_nonce')).toBe(false);
+    expect(storedBody().context.loginNonceHash).toBeUndefined();
   });
 });
 
@@ -900,7 +866,9 @@ describe('IdP SSO lifetimes from the tenant settings', () => {
     mocks.sp = sp();
     mocks.ui = { baseUrl: 'https://ui.example.test' };
     mocks.loginPolicy = 'ui_base_url';
-    mocks.storeFetch.mockResolvedValue(new Response('{}', { status: 200 }));
+    store.reset();
+    mocks.storeFetch.mockReset();
+    mocks.storeFetch.mockImplementation(store.fetch);
     mocks.sessionId = undefined;
     mocks.user = null;
     mocks.federationSettings = null;
@@ -909,8 +877,7 @@ describe('IdP SSO lifetimes from the tenant settings', () => {
   const minutesAgo = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString();
 
   async function storedLifetimeSeconds(): Promise<number> {
-    const init = (mocks.storeFetch.mock.calls.at(-1) as unknown as [string, { body: string }])[1];
-    const stored = JSON.parse(init.body) as { expiresAt: number };
+    const stored = store.waiting.get('_request') as { expiresAt: number };
     return Math.round((stored.expiresAt - Date.now()) / 1000);
   }
 
@@ -980,6 +947,8 @@ describe('SP minimum identity assurance (SP-initiated)', () => {
   });
 
   beforeEach(() => {
+    // Each test sends the request anew (the store refuses an id it knows, as a replay).
+    store.reset();
     vi.clearAllMocks();
     evidence.clearEvidence();
     evidence.resetReads();
@@ -988,14 +957,14 @@ describe('SP minimum identity assurance (SP-initiated)', () => {
     mocks.sp = sp({ minimumIal: 'IAL2' });
     mocks.ui = { baseUrl: 'https://ui.example.test' };
     mocks.loginPolicy = 'ui_base_url';
-    mocks.storeFetch.mockResolvedValue(new Response('{}', { status: 200 }));
+    store.reset();
+    mocks.storeFetch.mockReset();
+    mocks.storeFetch.mockImplementation(store.fetch);
     mocks.shardedSession = true;
     mocks.sessionThrows = false;
     mocks.user = { id: 'user-a', email: 'user@example.test', name: 'User A' };
     mocks.attributeError = null;
-    mocks.consentError = null;
     mocks.federationSettings = null;
-    mocks.targetedIdOptions = null;
     authenticateSession();
   });
 
@@ -1037,23 +1006,19 @@ describe('SP minimum identity assurance (SP-initiated)', () => {
   });
 
   it('refuses before the NameID, the attributes, the session index and the consent screen', async () => {
-    mocks.consentError = new SAMLAttributeReleaseConsentRequiredError({
-      attributeSetHash: 'hash',
-      reasonCodes: ['consent.required'],
-      consentMode: 'once',
-      attributes: [{ name: 'mail', values: ['user@example.test'] }],
-    });
+    // An SP that would ask the person: no screen is shown to someone who may not be answered.
+    mocks.sp = sp({ minimumIal: 'IAL2', informationReleaseConsent: { enabled: true } });
     const response = await post(authnRequest());
 
-    expect(await response.text()).not.toContain('challenge_id');
+    expect(response.headers.get('location')).toBeNull();
     expect(mocks.buildResponse).not.toHaveBeenCalled();
     expect(getSamlUserInfoById).not.toHaveBeenCalled();
     expect(resolveSAMLNameIDValue).not.toHaveBeenCalled();
     expect(createSAMLSessionIndex).not.toHaveBeenCalled();
-    expect(enforceSAMLAttributeReleaseConsent).not.toHaveBeenCalled();
-    // No consent challenge was stored.
-    expect(mocks.storeFetch).not.toHaveBeenCalled();
-    expect(mocks.consentGrant).not.toHaveBeenCalled();
+    // No consent challenge was stored: the request was only recorded and used up by the refusal.
+    expect(challenges.consentChallenges()).toHaveLength(0);
+    expect(store.calls).toEqual(['create', 'complete']);
+    expect(store.waiting.size).toBe(0);
   });
 
   it('issues the assertion to a person at the minimum', async () => {
@@ -1111,7 +1076,6 @@ describe('SP minimum identity assurance (SP-initiated)', () => {
     const response = await post(authnRequest(), 'relay-state');
     expect(response.status).toBe(200);
     expect(mocks.buildResponse).toHaveBeenCalledOnce();
-    expect(mocks.getCoreAdapter).not.toHaveBeenCalled();
     expect(evidence.evidenceReads()).toBe(0);
     expect(mocks.audit).not.toHaveBeenCalled();
   });
@@ -1162,20 +1126,13 @@ describe('SP minimum identity assurance (SP-initiated)', () => {
 
   it('judges the request that comes back from sign-in (stored request) too', async () => {
     evidence.addEvidence('ev-1', 'IAL1');
-    mocks.storeFetch.mockImplementation(async (url?: string) =>
-      url?.includes('/consume/')
-        ? new Response(JSON.stringify(storedConsentRequest()), {
-            status: 200,
-            headers: { 'Content-Type': 'application/json' },
-          })
-        : new Response('{}', { status: 200 })
-    );
+    store.seed(storedRequest() as never);
     const response = await app().fetch(
       new Request(
         'https://tenant.example.test/sso?saml_request_id=_request&saml_sp_entity_id=https%3A%2F%2Fsp.example.test%2Fentity&return_to=saml_sso'
       ),
       environment(),
-      { waitUntil: vi.fn(), passThroughOnException: vi.fn(), props: {} } as never
+      { waitUntil: vi.fn(), passThroughOnException: vi.fn(), props: {} }
     );
     expect(response.status).toBe(200);
     expect(await response.text()).toContain('SAMLResponse');
@@ -1211,9 +1168,12 @@ describe('assurance attributes in the SP-initiated assertion', () => {
   });
 
   beforeEach(() => {
+    // Each test sends the request anew (the store refuses an id it knows, as a replay).
+    store.reset();
     vi.clearAllMocks();
     evidence.clearEvidence();
     evidence.resetReads();
+    evidence.failEvidenceReads(null);
     mocks.evidenceAdapter = evidence.adapter;
     mocks.coreAdapterError = null;
     mocks.sp = sp();
@@ -1221,7 +1181,6 @@ describe('assurance attributes in the SP-initiated assertion', () => {
     mocks.sessionThrows = false;
     mocks.user = { id: 'user-a', email: 'user@example.test', name: 'User A' };
     mocks.attributeError = null;
-    mocks.consentError = null;
     mocks.federationSettings = null;
     mocks.assuranceSettings = {
       'assurance.enabled': true,
@@ -1284,7 +1243,6 @@ describe('assurance attributes in the SP-initiated assertion', () => {
     expect(mocks.buildResponse).toHaveBeenCalledOnce();
     expect(subjectGivenToAttributeRelease()).not.toHaveProperty('edu_person_assurance');
     expect(evidence.evidenceReads()).toBe(0);
-    expect(mocks.getCoreAdapter).not.toHaveBeenCalled();
   });
 
   it('reads nothing when the mapping releases no assurance source', async () => {
@@ -1296,10 +1254,764 @@ describe('assurance attributes in the SP-initiated assertion', () => {
   });
 
   it('issues the assertion without the attribute, and reports it, when the evidence cannot be read', async () => {
-    mocks.coreAdapterError = new Error('account_data_route_not_found');
+    // Only the evidence cannot be read (the rest of the account database answers).
+    evidence.failEvidenceReads(new Error('account_data_route_not_found'));
     const response = await post(authnRequest());
     expect(response.status).toBe(200);
     expect(mocks.buildResponse).toHaveBeenCalledOnce();
     expect(subjectGivenToAttributeRelease()).not.toHaveProperty('edu_person_assurance');
+  });
+});
+
+describe('the stored AuthnRequest lifecycle', () => {
+  const SP = 'https://sp.example.test/entity';
+  const RESUME_URL = `https://tenant.example.test/sso?saml_request_id=_request&saml_sp_entity_id=${encodeURIComponent(
+    SP
+  )}&return_to=saml_sso`;
+  const sha = async (value: string) =>
+    Array.from(
+      new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value))),
+      (b) => b.toString(16).padStart(2, '0')
+    ).join('');
+  const resume = (extra = '', ctx?: Record<string, unknown>) =>
+    app().request(RESUME_URL + extra, undefined, environment(), ctx as never);
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    store.reset();
+    mocks.storeFetch.mockReset();
+    mocks.storeFetch.mockImplementation(store.fetch);
+    mocks.sp = sp();
+    mocks.ui = { baseUrl: 'https://ui.example.test' };
+    mocks.loginPolicy = 'ui_base_url';
+    mocks.shardedSession = true;
+    mocks.sessionThrows = false;
+    mocks.sessionId = undefined;
+    mocks.sessionResponse = new Response(null, { status: 404 });
+    mocks.attributeError = null;
+    mocks.federationSettings = null;
+    mocks.user = { id: 'user-a', email: 'user@example.test' };
+    store.seed({ ...storedRequest(), context: {} } as never);
+    authenticateSession();
+  });
+
+  it('never resumes a request recorded as refused on arrival, even if it was left waiting', async () => {
+    store.reset();
+    store.seed({ ...storedRequest(), context: { refusedOnArrival: true } } as never);
+    const response = await resume();
+    expect(await response.text()).not.toContain('SAMLResponse');
+    expect(mocks.buildResponse).not.toHaveBeenCalled();
+    expect(store.calls).toEqual(['read']);
+  });
+
+  it('records a request answered as it arrives, so the same AuthnRequest sent again is refused', async () => {
+    store.reset();
+    const first = await post(authnRequest());
+    expect(first.status).toBe(200);
+    expect(await first.text()).toContain('SAMLResponse');
+    expect(store.calls).toEqual(['create', 'complete']);
+    expect(store.waiting.size).toBe(0);
+
+    mocks.buildResponse.mockClear();
+    vi.mocked(getSamlUserInfoById).mockClear();
+    const again = await post(authnRequest());
+    expect(await again.text()).not.toContain('SAMLResponse');
+    // Refused before anything is done for it.
+    expect(getSamlUserInfoById).not.toHaveBeenCalled();
+    expect(store.calls).toEqual(['create', 'complete', 'create']);
+  });
+
+  it('reads a resumed request without using it up, so a failure before answering leaves it waiting', async () => {
+    mocks.user = null; // the session's user is gone: the answer cannot be built
+    const response = await resume();
+    expect(response.status).toBe(400);
+    expect(store.calls).toEqual(['read']);
+    expect(store.waiting.get('_request')).toMatchObject({ revision: 1 });
+    expect(mocks.buildResponse).not.toHaveBeenCalled();
+  });
+
+  it('completes the request right before answering, and answers it only once', async () => {
+    const first = await resume();
+    expect(first.status).toBe(200);
+    expect(await first.text()).toContain('SAMLResponse');
+    expect(store.calls).toEqual(['read', 'complete']);
+    expect(store.waiting.size).toBe(0);
+    const complete = mocks.storeFetch.mock.calls.find(
+      ([url]) => url === 'https://saml-request-store/authn/complete'
+    );
+    expect(JSON.parse(String(complete?.[1]?.body))).toMatchObject({
+      spEntityId: SP,
+      requestId: '_request',
+      expectedRevision: 1,
+    });
+
+    // The same resume again finds nothing waiting: it is not found, and nothing is answered.
+    const second = await resume();
+    expect(second.status).toBe(400);
+    expect(mocks.buildResponse).toHaveBeenCalledOnce();
+    expect(store.calls).toEqual(['read', 'complete', 'read']);
+  });
+
+  it('does not answer a request another tab changed after it was read', async () => {
+    mocks.buildResponse.mockImplementationOnce(() => {
+      // Another tab updates the stored request while this one builds its answer.
+      (store.waiting.get('_request') as { revision: number }).revision = 2;
+      return '<saml-success-response/>';
+    });
+    const response = await resume();
+    // The SP is not answered (an error page, not a SAML Response).
+    expect(response.status).toBeGreaterThanOrEqual(400);
+    expect(await response.text()).not.toContain('SAMLResponse');
+    expect(store.calls).toEqual(['read', 'complete']);
+    // The stale completion changed nothing: the request still waits at its new revision.
+    expect(store.waiting.get('_request')).toMatchObject({ revision: 2 });
+  });
+
+  it('refuses the same AuthnRequest arriving again once it was stored', async () => {
+    store.reset();
+    mocks.sessionId = undefined;
+    mocks.sessionResponse = new Response(null, { status: 404 });
+    const first = await post(authnRequest(), 'relay-state');
+    expect(first.status).toBe(302);
+    // Recorded as it arrived, then kept for the sign-in.
+    expect(store.waiting.get('_request')).toMatchObject({ revision: 2 });
+
+    const again = await post(authnRequest(), 'relay-state');
+    expect(again.status).toBe(400);
+    expect(again.headers.get('location')).toBeNull();
+    expect(store.calls).toEqual(['create', 'update', 'create']);
+    expect(store.waiting.size).toBe(1);
+
+    // Nor does answering it make it acceptable again.
+    await completeStoredAuthnRequest(environment() as never, 'tenant-a', '_request', SP);
+    expect(store.waiting.size).toBe(0);
+    expect((await post(authnRequest(), 'relay-state')).status).toBe(400);
+    expect(store.waiting.size).toBe(0);
+  });
+
+  it('keeps the login nonce hash through the consent page, so a login cancel can still complete it', async () => {
+    store.reset();
+    // An SP that asks the person.
+    mocks.sp = sp({ informationReleaseConsent: { enabled: true, ask: 'once' } });
+    // 1. Nobody is signed in: the request is stored and the person is sent to sign in.
+    mocks.sessionId = undefined;
+    mocks.sessionResponse = new Response(null, { status: 404 });
+    const sent = await post(authnRequest(), 'relay-state');
+    const nonce = new URL(sent.headers.get('location') ?? '').searchParams.get('saml_login_nonce');
+    expect(nonce).toBeTruthy();
+    const hash = await sha(nonce ?? '');
+
+    // 2. They come back signed in and are sent to the consent screen: the stored request is
+    // updated and waits for that challenge.
+    authenticateSession();
+    // (The sign-in Flow check of a returning session is not under test here.)
+    delete (store.waiting.get('_request')?.context as { sentToSignInAt?: number }).sentToSignInAt;
+    const page = await resume(`&saml_login_nonce=${nonce}`, {
+      waitUntil: vi.fn(),
+      passThroughOnException: vi.fn(),
+      props: {},
+    });
+    expect(page.status).toBe(302);
+    expect(new URL(page.headers.get('location') ?? '').pathname).toBe('/consent');
+    expect(store.calls).toEqual(['create', 'update', 'read', 'update']);
+    const challenged = store.waiting.get('_request');
+    expect(challenged).toMatchObject({ revision: 3, context: { loginNonceHash: hash } });
+    const first = (challenged?.context as { releaseConsent?: { challengeId: string } })
+      .releaseConsent?.challengeId;
+    expect(first).toBeTruthy();
+
+    // 3. They come back without having answered: asked again with a new challenge, the request
+    // updated again, still holding the hash.
+    const again = await resume();
+    expect(again.status).toBe(302);
+    const waiting = store.waiting.get('_request');
+    expect(waiting).toMatchObject({ revision: 4, context: { loginNonceHash: hash } });
+    const second = (waiting?.context as { releaseConsent?: { challengeId: string } }).releaseConsent
+      ?.challengeId;
+    expect(second).toBeTruthy();
+    expect(second).not.toBe(first);
+
+    // 4. A login cancel (complete on the nonce hash) still finds it, and only with that hash.
+    const env = environment() as never;
+    await expect(
+      completeStoredAuthnRequest(env, 'tenant-a', '_request', SP, {
+        loginNonceHash: await sha('another-nonce'),
+      })
+    ).rejects.toThrow('not found or already used');
+    expect(store.waiting.size).toBe(1);
+    await expect(
+      completeStoredAuthnRequest(env, 'tenant-a', '_request', SP, { loginNonceHash: hash })
+    ).resolves.toMatchObject({ requestId: '_request' });
+    expect(store.waiting.size).toBe(0);
+  });
+});
+
+describe('information release consent on the shared consent screen (SP-initiated)', () => {
+  const SP = 'https://sp.example.test/entity';
+  const EMAIL_FORMAT = 'urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress';
+  const NAMEID_KEY = samlNameIdItemKey(EMAIL_FORMAT);
+  const MAIL_KEY = samlAttributeItemKey({ name: 'mail' });
+  const NAME_KEY = samlAttributeItemKey({ name: 'displayName' });
+  const RESUME_URL = `https://tenant.example.test/sso?saml_request_id=_request&saml_sp_entity_id=${encodeURIComponent(
+    SP
+  )}&return_to=saml_sso`;
+  const asks = { enabled: true, ask: 'once', show_values: false };
+
+  const resume = () =>
+    app().request(RESUME_URL, undefined, environment(), {
+      waitUntil: vi.fn(),
+      passThroughOnException: vi.fn(),
+      props: {},
+    });
+  const errorOptions = () =>
+    mocks.buildErrorResponse.mock.calls.at(-1)?.[0] as Record<string, unknown>;
+  const auditedKinds = () =>
+    mocks.audit.mock.calls.map(
+      ([, entry]) =>
+        (JSON.parse(String((entry as { metadata: string }).metadata)) as { failure_kind: string })
+          .failure_kind
+    );
+  const releasedNames = () =>
+    (
+      mocks.buildResponse.mock.calls.at(-1)?.[0] as { attributes: Array<{ name: string }> }
+    ).attributes.map((attribute) => attribute.name);
+  const storedChallengeId = () =>
+    (store.waiting.get('_request')?.context as { releaseConsent?: { challengeId: string } })
+      ?.releaseConsent?.challengeId;
+  /** The consent screen answered: the decision on the challenge, and the record it wrote. */
+  const answer = (
+    challengeId: string,
+    approvedItems: string[],
+    declinedItems: string[],
+    options: { revision?: number; record?: boolean } = {}
+  ) => {
+    const revision = options.revision ?? 1;
+    // The record the answer was written as (the screen writes it with the answer).
+    if (options.record !== false) {
+      consentDb.saveReleaseDecision({
+        spEntityId: SP,
+        presented: [NAMEID_KEY, MAIL_KEY, NAME_KEY],
+        approved: approvedItems,
+        declined: declinedItems,
+        revision,
+      });
+    }
+    challenges.decide(challengeId, {
+      approved: true,
+      approved_items: approvedItems,
+      declined_items: declinedItems,
+      decision_revision: revision,
+      decided_at: Date.now(),
+    });
+  };
+  const nothingMade = () => {
+    expect(resolveSAMLNameIDValue).not.toHaveBeenCalled();
+    expect(createSAMLSessionIndex).not.toHaveBeenCalled();
+    expect(resolveSAMLPersistentNameIDRegistryStore).not.toHaveBeenCalled();
+    expect(resolveSAMLTransientNameIDStore).not.toHaveBeenCalled();
+  };
+  /** The person is signed in and the SP asks: sent to the consent screen, with its challenge. */
+  async function sentToTheScreen() {
+    const response = await post(authnRequest(), 'relay-state');
+    expect(response.status).toBe(302);
+    const challengeId = storedChallengeId() as string;
+    expect(challengeId).toBeTruthy();
+    return { response, challengeId, challenge: challenges.challenges.get(challengeId) };
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    store.reset();
+    mocks.storeFetch.mockReset();
+    mocks.storeFetch.mockImplementation(store.fetch);
+    mocks.sp = sp({ informationReleaseConsent: asks });
+    mocks.ui = { baseUrl: 'https://ui.example.test' };
+    mocks.loginPolicy = 'ui_base_url';
+    mocks.shardedSession = true;
+    mocks.sessionThrows = false;
+    mocks.user = { id: 'user-a', email: 'user@example.test', name: 'User A' };
+    mocks.attributeError = null;
+    mocks.federationSettings = null;
+    mocks.attributes = [
+      { name: 'mail', values: ['user@example.test'] },
+      { name: 'displayName', values: ['User A'] },
+    ];
+    mocks.requiredNames = ['mail'];
+    authenticateSession();
+  });
+
+  it('sends a person nobody has asked to the consent screen, and makes no NameID or session index', async () => {
+    const { response, challengeId, challenge } = await sentToTheScreen();
+
+    const location = new URL(response.headers.get('location') ?? '');
+    expect(location.origin + location.pathname).toBe('https://ui.example.test/consent');
+    expect(location.searchParams.get('challenge_id')).toBe(challengeId);
+    expect(location.searchParams.get('tenant_hint')).toBe('tenant-a');
+
+    // The challenge is the SAML consent one, with the items the SP would be given.
+    expect(challenge).toMatchObject({
+      type: 'consent',
+      tenantId: 'tenant-a',
+      userId: 'user-a',
+      consumed: false,
+      metadata: {
+        protocol: 'saml',
+        purpose: 'saml_release_consent',
+        session_id: 'session-id',
+        saml_request_id: '_request',
+        saml_sp_entity_id: SP,
+        idp_initiated: false,
+        resume_path: `/saml/idp/sso?saml_request_id=_request&saml_sp_entity_id=${encodeURIComponent(
+          SP
+        )}&return_to=saml_sso`,
+        release: { ask: 'once', show_values: false, consent_generation: 0 },
+      },
+    });
+    const release = (
+      challenge?.metadata as {
+        release: {
+          items: Array<{ key: string; required: boolean; values?: string[] }>;
+          presentation_key: string;
+        };
+      }
+    ).release;
+    expect(release.items.map((item) => [item.key, item.required])).toEqual([
+      [samlNameIdItemKey(EMAIL_FORMAT), true],
+      [MAIL_KEY, true],
+      [NAME_KEY, false],
+    ]);
+    expect(release.presentation_key).toEqual(expect.any(String));
+    // The SP shows no values: none is put on the challenge.
+    expect(release.items.every((item) => item.values === undefined)).toBe(true);
+
+    // The request waits for that challenge, and nothing was made for the answer.
+    expect(store.calls).toEqual(['create', 'update']);
+    expect(store.waiting.get('_request')).toMatchObject({
+      revision: 2,
+      context: { releaseConsent: { challengeId } },
+    });
+    expect(mocks.buildResponse).not.toHaveBeenCalled();
+    expect(mocks.buildErrorResponse).not.toHaveBeenCalled();
+    nothingMade();
+    // The challenge never lives past the request itself.
+    expect(challenge?.notAfterMs).toBeLessThanOrEqual(Date.now() + 300_000);
+  });
+
+  it('ends the screen when the request ends, at the tenant request lifetime', async () => {
+    mocks.federationSettings = { 'federation.saml_request_ttl': 120 };
+    const { challenge } = await sentToTheScreen();
+    expect(challenge?.notAfterMs).toBeGreaterThan(Date.now());
+    expect(challenge?.notAfterMs).toBeLessThanOrEqual(Date.now() + 120_000);
+  });
+
+  it('shows the values only when the SP says so', async () => {
+    mocks.sp = sp({ informationReleaseConsent: { ...asks, show_values: true } });
+    const { challenge } = await sentToTheScreen();
+    const items = (
+      challenge?.metadata as { release: { items: Array<{ key: string; values?: string[] }> } }
+    ).release.items;
+    expect(items.find((item) => item.key === MAIL_KEY)?.values).toEqual(['user@example.test']);
+  });
+
+  it('answers IsPassive with NoPassive when the person would have to be asked', async () => {
+    const response = await post(authnRequest({ isPassive: true }), 'relay-state');
+    expect(response.status).toBe(200);
+    expect(await response.text()).toContain('SAMLResponse');
+    expect(mocks.buildResponse).not.toHaveBeenCalled();
+    expect(errorOptions()).toMatchObject({
+      statusCode: 'urn:oasis:names:tc:SAML:2.0:status:Responder',
+      secondLevelStatusCode: 'urn:oasis:names:tc:SAML:2.0:status:NoPassive',
+    });
+    expect(auditedKinds()).toEqual(['release_consent_no_passive']);
+    expect(challenges.consentChallenges()).toHaveLength(0);
+    expect(store.calls).toEqual(['create', 'complete']);
+    expect(store.waiting.size).toBe(0);
+    nothingMade();
+  });
+
+  it('answers IsPassive with the assertion when nothing has to be asked', async () => {
+    mocks.sp = sp({ informationReleaseConsent: { enabled: false } });
+    const response = await post(authnRequest({ isPassive: true }), 'relay-state');
+    expect(response.status).toBe(200);
+    expect(mocks.buildResponse).toHaveBeenCalledOnce();
+    expect(mocks.buildErrorResponse).not.toHaveBeenCalled();
+  });
+
+  it('answers with only the approved items when the person comes back with an approved decision', async () => {
+    const { challengeId } = await sentToTheScreen();
+    // The person approves the NameID and the mail, and declines the display name.
+    answer(challengeId, [NAMEID_KEY, MAIL_KEY], [NAME_KEY]);
+
+    const response = await resume();
+    expect(response.status).toBe(200);
+    expect(await response.text()).toContain('SAMLResponse');
+    expect(mocks.buildResponse).toHaveBeenCalledOnce();
+    expect(releasedNames()).toEqual(['mail']);
+    // The challenge is used up (and only a decided one), the request completed.
+    expect(challenges.stub.consumeChallengeRpc).toHaveBeenCalledWith(
+      expect.objectContaining({
+        id: challengeId,
+        tenantId: 'tenant-a',
+        type: 'consent',
+        requireDecided: true,
+      })
+    );
+    expect(challenges.challenges.get(challengeId)?.consumed).toBe(true);
+    expect(store.waiting.size).toBe(0);
+    // The NameID and the session index are made now, once.
+    expect(resolveSAMLNameIDValue).toHaveBeenCalledOnce();
+    expect(createSAMLSessionIndex).toHaveBeenCalledOnce();
+  });
+
+  it('answers RequestDenied and ends the request when the person refused', async () => {
+    const { challengeId } = await sentToTheScreen();
+    challenges.decide(challengeId, {
+      approved: false,
+      approved_items: [],
+      declined_items: [],
+      decided_at: Date.now(),
+    });
+
+    const response = await resume();
+    expect(response.status).toBe(200);
+    expect(await response.text()).toContain('SAMLResponse');
+    expect(mocks.buildResponse).not.toHaveBeenCalled();
+    expect(errorOptions()).toMatchObject({
+      statusCode: 'urn:oasis:names:tc:SAML:2.0:status:Responder',
+      secondLevelStatusCode: 'urn:oasis:names:tc:SAML:2.0:status:RequestDenied',
+    });
+    expect(auditedKinds()).toEqual(['release_consent_refused']);
+    expect(challenges.challenges.get(challengeId)?.consumed).toBe(true);
+    expect(store.waiting.size).toBe(0);
+    nothingMade();
+
+    // The same resume again has nothing to answer.
+    expect((await resume()).status).toBe(400);
+    expect(mocks.buildErrorResponse).toHaveBeenCalledOnce();
+  });
+
+  it('asks again, with a new challenge, when the decision is not the current record', async () => {
+    const { challengeId } = await sentToTheScreen();
+    answer(challengeId, [NAMEID_KEY, MAIL_KEY, NAME_KEY], [], { revision: 1 });
+    // The person then refused in another tab: a later decision (revision 2) replaced the one this
+    // answer was written as (revision 1), and a refusal answers nothing.
+    consentDb.db.exec('DELETE FROM saml_sp_release_consents');
+    consentDb.saveReleaseDecision({
+      spEntityId: SP,
+      presented: [NAMEID_KEY, MAIL_KEY, NAME_KEY],
+      approved: [],
+      declined: [NAMEID_KEY, MAIL_KEY, NAME_KEY],
+      refused: true,
+      revision: 2,
+    });
+
+    const response = await resume();
+    expect(response.status).toBe(302);
+    expect(new URL(response.headers.get('location') ?? '').pathname).toBe('/consent');
+    const next = storedChallengeId();
+    expect(next).toBeTruthy();
+    expect(next).not.toBe(challengeId);
+    expect(mocks.buildResponse).not.toHaveBeenCalled();
+    // The challenge that was answered for another decision is not used up here.
+    expect(challenges.challenges.get(challengeId)?.consumed).toBe(false);
+    expect(challenges.consentChallenges()).toHaveLength(2);
+    nothingMade();
+  });
+
+  it('asks again when the answered challenge is not for this request', async () => {
+    const { challengeId } = await sentToTheScreen();
+    answer(challengeId, [NAMEID_KEY, MAIL_KEY, NAME_KEY], [], { record: false });
+    (
+      challenges.challenges.get(challengeId)?.metadata as { saml_request_id: string }
+    ).saml_request_id = '_another_request';
+
+    const response = await resume();
+    expect(response.status).toBe(302);
+    expect(storedChallengeId()).not.toBe(challengeId);
+    expect(mocks.buildResponse).not.toHaveBeenCalled();
+  });
+
+  it('asks again, and does not answer, when the items changed since the person answered', async () => {
+    const { challengeId } = await sentToTheScreen();
+    answer(challengeId, [NAMEID_KEY, MAIL_KEY, NAME_KEY], []);
+    // The SP is now given one more attribute than the screen showed.
+    mocks.attributes = [...mocks.attributes, { name: 'affiliation', values: ['staff'] }];
+
+    const response = await resume();
+    expect(response.status).toBe(302);
+    expect(storedChallengeId()).not.toBe(challengeId);
+    expect(mocks.buildResponse).not.toHaveBeenCalled();
+  });
+
+  it('issues nothing when the person withdrew between their decision and the answer', async () => {
+    const { challengeId } = await sentToTheScreen();
+    answer(challengeId, [NAMEID_KEY, MAIL_KEY, NAME_KEY], []);
+    // The withdrawal lands after the generation was read for this request, before it is answered.
+    const account = consentDb.adapter;
+    let reads = 0;
+    mocks.evidenceAdapter = {
+      ...account,
+      queryOne: async (sql: string, params?: unknown[], options?: unknown) => {
+        const row = await (account.queryOne as (...args: unknown[]) => Promise<unknown>)(
+          sql,
+          params,
+          options
+        );
+        if (sql.includes('saml_sp_release_consent_revocations') && (reads += 1) === 1) {
+          consentDb.setReleaseGeneration(SP, 1);
+        }
+        return row;
+      },
+    };
+
+    const response = await resume();
+    expect(response.status).toBe(200);
+    expect(await response.text()).toContain('SAMLResponse');
+    // Built (the check is the last one, just before the answer) but not sent: the error response.
+    expect(errorOptions()).toMatchObject({
+      secondLevelStatusCode: 'urn:oasis:names:tc:SAML:2.0:status:RequestDenied',
+    });
+    // The answer to the SP carries the failure kind (what a tenant's error override keys on).
+    expect(applySAMLErrorResponseOverride).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ failureKind: 'release_consent_withdrawn' })
+    );
+    expect(reads).toBeGreaterThanOrEqual(2);
+    expect(store.waiting.size).toBe(0);
+    // The NameID was made for the approval the person gave (the response is built before the
+    // last check); what was built is not sent.
+  });
+
+  it('does not use a decision made before a withdrawal', async () => {
+    consentDb.saveReleaseDecision({
+      spEntityId: SP,
+      presented: [NAMEID_KEY, MAIL_KEY, NAME_KEY],
+      approved: [NAMEID_KEY, MAIL_KEY, NAME_KEY],
+      generation: 0,
+    });
+    consentDb.setReleaseGeneration(SP, 1);
+    const response = await post(authnRequest(), 'relay-state');
+    expect(response.status).toBe(302);
+    expect(challenges.consentChallenges()).toHaveLength(1);
+    expect(mocks.buildResponse).not.toHaveBeenCalled();
+  });
+
+  it('answers without asking when the person’s earlier decision still answers today’s items', async () => {
+    consentDb.saveReleaseDecision({
+      spEntityId: SP,
+      presented: [NAMEID_KEY, MAIL_KEY, NAME_KEY],
+      approved: [NAMEID_KEY, MAIL_KEY],
+      declined: [NAME_KEY],
+    });
+    const response = await post(authnRequest(), 'relay-state');
+    expect(response.status).toBe(200);
+    expect(challenges.consentChallenges()).toHaveLength(0);
+    expect(releasedNames()).toEqual(['mail']);
+  });
+
+  it.each([
+    ['asks every time', { ...asks, ask: 'every_time' }, {}],
+    ['refused it', asks, { refused: true }],
+  ])(
+    'asks again though the person decided before when the SP %s',
+    async (_name, setting, extra) => {
+      mocks.sp = sp({ informationReleaseConsent: setting });
+      consentDb.saveReleaseDecision({
+        spEntityId: SP,
+        presented: [NAMEID_KEY, MAIL_KEY, NAME_KEY],
+        approved: [NAMEID_KEY, MAIL_KEY, NAME_KEY],
+        ...extra,
+      });
+      const response = await post(authnRequest(), 'relay-state');
+      expect(response.status).toBe(302);
+      expect(mocks.buildResponse).not.toHaveBeenCalled();
+    }
+  );
+
+  it('releases only what the SP requires, without asking, when the SP does not ask', async () => {
+    mocks.sp = sp({ informationReleaseConsent: { enabled: false } });
+    const response = await post(authnRequest(), 'relay-state');
+    expect(response.status).toBe(200);
+    expect(challenges.consentChallenges()).toHaveLength(0);
+    expect(releasedNames()).toEqual(['mail']);
+  });
+
+  it('releases everything, without asking, to a trusted SP even if its setting asks', async () => {
+    consentDb.trustSP(SP, { trusted: true });
+    const response = await post(authnRequest(), 'relay-state');
+    expect(response.status).toBe(200);
+    expect(challenges.consentChallenges()).toHaveLength(0);
+    expect(releasedNames()).toEqual(['mail', 'displayName']);
+  });
+
+  it('refuses to release an attribute the SP requires when it was not approved', async () => {
+    const { challengeId } = await sentToTheScreen();
+    // The (altered) answer leaves the required mail out.
+    answer(challengeId, [NAMEID_KEY, NAME_KEY], [MAIL_KEY]);
+    const response = await resume();
+    expect(response.status).toBe(200);
+    expect(mocks.buildResponse).not.toHaveBeenCalled();
+    expect(errorOptions()).toMatchObject({
+      secondLevelStatusCode: 'urn:oasis:names:tc:SAML:2.0:status:InvalidAttrNameOrValue',
+    });
+  });
+
+  it('shows a pairwise identifier as an item without making it, until it is approved', async () => {
+    mocks.sp = sp({ informationReleaseConsent: asks, identityMapping: pairwiseIdMapping() });
+    mocks.requiredNames = ['mail', 'pairwise-id'];
+    mocks.pairwiseSecretForRef = 'tenant-identifier-salt';
+    const { challengeId, challenge } = await sentToTheScreen();
+    const items = (
+      challenge?.metadata as { release: { items: Array<{ key: string; deferred?: boolean }> } }
+    ).release.items;
+    const pairwiseKey = samlAttributeItemKey({ name: 'pairwise-id' });
+    expect(items.find((item) => item.key === pairwiseKey)).toMatchObject({ deferred: true });
+    // Nothing was made for it while the person is asked.
+    nothingMade();
+
+    answer(challengeId, [NAMEID_KEY, MAIL_KEY, NAME_KEY, pairwiseKey], []);
+    expect((await resume()).status).toBe(200);
+    // Approved: made, and released with its real value.
+    expect(releasedNames()).toContain('pairwise-id');
+    expect(
+      (
+        mocks.buildResponse.mock.calls.at(-1)?.[0] as { attributes: Array<{ values: string[] }> }
+      ).attributes.flatMap((attribute) => attribute.values)
+    ).not.toContain('authrim-deferred-identifier');
+  });
+
+  it.each([true, false])(
+    'computes an approved hash after the real consent challenge (key installed: %s)',
+    async (installed) => {
+      mocks.realAttributes = true;
+      const bytes = new Uint8Array(32).fill(1);
+      mocks.hashReader.mockResolvedValue(
+        installed
+          ? {
+              secretRef: MAPPING_HASH_SECRET_REF,
+              active: { value: btoa(String.fromCharCode(...bytes)).replace(/=+$/u, '') },
+            }
+          : null
+      );
+      const rule: MappingRuleGraph = {
+        id: 'hash-consent',
+        targetRef: { side: 'destination', namespace: 'saml.attribute', path: 'syntheticDigest' },
+        edges: [
+          {
+            id: 'synthetic-input',
+            sourceRef: { side: 'source', namespace: 'authrim.custom_claims', path: 'synthetic' },
+            targetRef: {
+              side: 'destination',
+              namespace: 'saml.attribute',
+              path: 'syntheticDigest',
+            },
+          },
+        ],
+        transforms: [
+          {
+            id: 'hash',
+            operation: 'hash',
+            parameters: { encoding: 'hex' },
+            inputs: [{ edgeIndex: 0 }],
+          },
+          {
+            id: 'upper',
+            operation: 'case',
+            parameters: { mode: 'upper' },
+            inputs: [{ stepIndex: 0 }],
+          },
+        ],
+        output: { stepIndex: 1 },
+      };
+      mocks.sp = sp({
+        informationReleaseConsent: { ...asks, show_values: true },
+        identityMapping: {
+          catalog: {
+            identity: {
+              id: 'synthetic',
+              version: '1',
+              contentHash: 'synthetic',
+              compatibilityRange: '*',
+            },
+            entries: [
+              {
+                id: 'digest',
+                namespace: 'saml.attribute',
+                path: 'syntheticDigest',
+                valueType: 'string',
+                cardinality: 'single',
+                classification: 'public',
+              },
+            ],
+          },
+          edges: rule.edges,
+          graphRules: [rule],
+          destinationFieldPolicies: { syntheticDigest: 'required' },
+        },
+      });
+      mocks.user = {
+        id: 'user-a',
+        email: 'synthetic@example.test',
+        customClaims: { synthetic: 'synthetic' },
+      };
+      const { challengeId, challenge } = await sentToTheScreen();
+      const hashKey = samlAttributeItemKey({ name: 'syntheticDigest' });
+      expect(challenge).toHaveProperty(
+        'metadata.release.items',
+        expect.arrayContaining([
+          expect.objectContaining({ key: hashKey, required: true, deferred: true }),
+        ])
+      );
+      const presented: unknown = challenge?.metadata?.release;
+      expect(presented).not.toHaveProperty('items.1.values');
+      expect(mocks.hashTenant).not.toHaveBeenCalled();
+      expect(mocks.hashReader).not.toHaveBeenCalled();
+      expect(mocks.hashProvision).not.toHaveBeenCalled();
+      nothingMade();
+
+      const approved = [NAMEID_KEY, hashKey];
+      consentDb.saveReleaseDecision({
+        spEntityId: SP,
+        presented: approved,
+        approved,
+        declined: [],
+        revision: 1,
+      });
+      challenges.decide(challengeId, {
+        approved: true,
+        approved_items: approved,
+        declined_items: [],
+        decision_revision: 1,
+        decided_at: Date.now(),
+      });
+      expect((await resume()).status).toBe(200);
+      expect(challenges.challenges.get(challengeId)?.consumed).toBe(true);
+      expect(mocks.hashTenant).toHaveBeenCalledExactlyOnceWith('tenant-a-v3');
+      expect(mocks.hashReader).toHaveBeenCalledExactlyOnceWith(MAPPING_HASH_SECRET_REF);
+      expect(mocks.hashProvision).not.toHaveBeenCalled();
+      if (installed) {
+        const digest = createHmac('sha256', bytes).update('synthetic').digest('hex').toUpperCase();
+        expect(mocks.buildResponse).toHaveBeenCalledOnce();
+        expect(mocks.buildResponse.mock.calls.at(-1)?.[0]).toHaveProperty('attributes', [
+          expect.objectContaining({ name: 'syntheticDigest', values: [digest] }),
+        ]);
+      } else {
+        expect(mocks.buildResponse).not.toHaveBeenCalled();
+        expect(mocks.buildErrorResponse).toHaveBeenCalledOnce();
+        expect(applySAMLErrorResponseOverride).toHaveBeenCalledWith(
+          expect.anything(),
+          expect.objectContaining({ failureKind: 'identity_mapping_failed' })
+        );
+      }
+    }
+  );
+
+  it('answers nothing when the consent state cannot be read', async () => {
+    mocks.coreAdapterError = new Error('account_data_route_not_found');
+    const response = await post(authnRequest(), 'relay-state');
+    expect(response.status).toBeGreaterThanOrEqual(400);
+    expect(mocks.buildResponse).not.toHaveBeenCalled();
+    expect(challenges.consentChallenges()).toHaveLength(0);
+    nothingMade();
   });
 });

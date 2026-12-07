@@ -2,7 +2,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { logProducerFixture } from '../../../../test/helpers/log-iceberg-producer-fixture.mjs';
 import {
   adminAuthMiddleware,
+  ADMIN_PERMISSIONS,
   PLATFORM_MAPPING_TENANT_ID,
+  requireAdminPermissions,
   resolveAuthCorePersistenceAdapterFromEnv,
 } from '@authrim/ar-lib-core';
 
@@ -24,12 +26,15 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
 
 import { enforceDeclaredAdminRouteAccess } from '../admin-route-access';
 import {
-  adminIdentityFieldMappingSetDeleteHandler,
+  adminIdentityMappingDestinationProfileDeleteHandler,
+  adminIdentityMappingSourceProfileDeleteHandler,
+} from '../identity-mapping-control-plane';
+import {
   adminIdentityFieldMappingSetRollbackHandler,
   adminIdentityFieldMappingVersionActivateHandler,
   adminIdentityFieldMappingVersionDeactivateHandler,
-  adminIdentityMappingDestinationProfileDeleteHandler,
-} from '../identity-mapping-control-plane';
+} from './helpers/legacy-mapping-set-steps';
+import { adminIdentityMappingSetDeleteHandler } from '../identity-mapping-set-facade';
 import { adminIdentityMappingUsageHandler } from '../identity-mapping-usage';
 import settingsV2 from '../routes/settings-v2';
 import {
@@ -55,6 +60,9 @@ import {
 } from './helpers/identity-mapping-seed';
 import type { SQLiteDatabase } from './test-sqlite';
 
+// Admin operations are recorded through the forwarding shim (see the helper).
+vi.mock('../admin-operation-audit', () => import('./helpers/legacy-admin-audit-shim'));
+
 /**
  * What stops a Mapping Set being deleted, switched off or swapped while something names it, and
  * the usage API that shows the same. Real Admin schema and Core `oauth_clients` /
@@ -63,7 +71,10 @@ import type { SQLiteDatabase } from './test-sqlite';
  */
 
 const KEY = 'identity_mapping.oidc_default_set_id';
-const SETS = '/api/admin/field-mapping/field-mapping-sets';
+/** The step-by-step switch routes that are not routed any more (test-only mounts). */
+const SETS = '/api/admin/identity-mapping/field-mapping-sets';
+/** The live set routes. */
+const LIVE_SETS = '/api/admin/identity-mapping/sets';
 const USAGE = '/api/admin/identity-mapping/usage';
 const TENANT_SETTINGS = `/api/admin/tenants/${TENANT}/settings/identity-mapping`;
 const PLATFORM_SETTINGS = '/api/admin/platform/settings/identity-mapping';
@@ -118,24 +129,38 @@ function setup() {
         });
         await next();
       });
-      app.use(
-        '/api/admin/*',
-        adminAuthMiddleware({ plane: 'tenant' }),
-        enforceDeclaredAdminRouteAccess()
+      // The step-by-step switch routes are no longer routed (and have no declared access rule), so
+      // those handlers are mounted here on a test path, behind the settings write permission the
+      // declared rule gave them; every other path, the live DELETE of a set included, runs the real
+      // declared gate.
+      const declaredGate = enforceDeclaredAdminRouteAccess();
+      app.use('/api/admin/*', adminAuthMiddleware({ plane: 'tenant' }), (c, next) =>
+        c.req.path.startsWith(`${SETS}/`) ? next() : declaredGate(c, next)
       );
-      app.delete(`${SETS}/:fieldMappingSetId`, adminIdentityFieldMappingSetDeleteHandler);
+      const settingsWrite = requireAdminPermissions([ADMIN_PERMISSIONS.SETTINGS_WRITE]);
       app.post(
         `${SETS}/:fieldMappingSetId/versions/:fieldMappingVersionId/activate`,
+        settingsWrite,
         adminIdentityFieldMappingVersionActivateHandler
       );
       app.post(
         `${SETS}/:fieldMappingSetId/versions/:fieldMappingVersionId/deactivate`,
+        settingsWrite,
         adminIdentityFieldMappingVersionDeactivateHandler
       );
-      app.post(`${SETS}/:fieldMappingSetId/rollback`, adminIdentityFieldMappingSetRollbackHandler);
+      app.post(
+        `${SETS}/:fieldMappingSetId/rollback`,
+        settingsWrite,
+        adminIdentityFieldMappingSetRollbackHandler
+      );
+      app.delete(`${LIVE_SETS}/:id`, adminIdentityMappingSetDeleteHandler);
       app.delete(
-        '/api/admin/field-mapping/destination-profiles/:destinationProfileId',
+        '/api/admin/identity-mapping/destination-profiles/:destinationProfileId',
         adminIdentityMappingDestinationProfileDeleteHandler
+      );
+      app.delete(
+        '/api/admin/identity-mapping/source-profiles/:sourceProfileId',
+        adminIdentityMappingSourceProfileDeleteHandler
       );
       app.get(USAGE, adminIdentityMappingUsageHandler);
       app.route('/api/admin', settingsV2);
@@ -177,7 +202,7 @@ function setup() {
   };
   const deactivate = (who: string, setId: string, versionId: string) =>
     mutate(who, 'POST', `${SETS}/${setId}/versions/${versionId}/deactivate`);
-  const remove = (who: string, setId: string) => mutate(who, 'DELETE', `${SETS}/${setId}`);
+  const remove = (who: string, setId: string) => mutate(who, 'DELETE', `${LIVE_SETS}/${setId}`);
   const usage = (who: string, setId: string) =>
     context.call(who, 'GET', `${USAGE}?set_id=${encodeURIComponent(setId)}`);
   const count = (sql: string) => (context.db.prepare(sql).get() as { n: number }).n;
@@ -285,16 +310,9 @@ beforeEach(async () => {
 });
 
 describe('a set nobody names', () => {
-  it('is deleted as before: not while its activation is active, then yes', async () => {
+  it('is deleted once switched off', async () => {
     const t = setup();
     const admin = t.cookie();
-
-    const early = await t.remove(admin, 'set-a');
-    expect(early.status).toBe(409);
-    expect(early.json.error_description).toBe(
-      'active field mapping set must be deactivated before deletion'
-    );
-    expect(early.json.references).toBeUndefined();
 
     expect((await t.deactivate(admin, 'set-a', 'ver-a')).status).toBe(200);
     expect(activeActivations(t, 'set-a')).toBe(0);
@@ -590,7 +608,7 @@ describe('putting another version in use', () => {
       id: 'plat2',
     });
     t.db.exec(
-      "INSERT INTO mapping_transform_steps (id, tenant_id, rule_id, edge_id, step_order, operation, parameters_json, created_at, updated_at) VALUES ('t1', 'platform', 'rule-plat2', 'edge-plat2-0', 0, 'oidc_pairwise_sub', '{}', 1, 1)"
+      "INSERT INTO mapping_transform_steps (id, tenant_id, rule_id, step_order, operation, parameters_json, created_at, updated_at) VALUES ('t1', 'platform', 'rule-plat2', 0, 'persistent_identifier', '{}', 1, 1)"
     );
     t.refs.client(t.coreA, 'set-plat');
     const refused = await t.mutate(
@@ -657,7 +675,7 @@ describe('putting another version in use', () => {
 
 describe('deleting a Destination Profile', () => {
   const del = (t: ReturnType<typeof setup>, who: string, profileId: string) =>
-    t.mutate(who, 'DELETE', `/api/admin/field-mapping/destination-profiles/${profileId}`);
+    t.mutate(who, 'DELETE', `/api/admin/identity-mapping/destination-profiles/${profileId}`);
 
   it('is refused while a set that releases into it is named, and says which set', async () => {
     const t = setup();
@@ -1075,7 +1093,7 @@ describe('what counts as in use for a Destination Profile', () => {
     const refused = await t.mutate(
       t.cookie(),
       'DELETE',
-      '/api/admin/field-mapping/destination-profiles/profile-a'
+      '/api/admin/identity-mapping/destination-profiles/profile-a'
     );
     expect(refused.status).toBe(409);
     expect(refused.json.references.items[0]).toMatchObject({ viaMappingSetId: 'set-a' });
@@ -1091,7 +1109,7 @@ describe('what counts as in use for a Destination Profile', () => {
         await t.mutate(
           t.cookie(),
           'DELETE',
-          '/api/admin/field-mapping/destination-profiles/profile-a'
+          '/api/admin/identity-mapping/destination-profiles/profile-a'
         )
       ).status
     ).toBe(200);
@@ -1444,7 +1462,7 @@ describe('what a SAML service provider saved about its Destination Profile', () 
 
 describe('a Destination Profile an activation scope names', () => {
   const del = (t: ReturnType<typeof setup>, profileId: string, who = t.cookie()) =>
-    t.mutate(who, 'DELETE', `/api/admin/field-mapping/destination-profiles/${profileId}`);
+    t.mutate(who, 'DELETE', `/api/admin/identity-mapping/destination-profiles/${profileId}`);
   const profileExists = (t: ReturnType<typeof setup>, id: string) =>
     t.count(`SELECT COUNT(*) AS n FROM destination_profiles WHERE id = '${id}'`) === 1;
 
@@ -1555,5 +1573,122 @@ describe('a Destination Profile an activation scope names', () => {
     expect(refused.json.references.items).toEqual([
       expect.objectContaining({ tenantId: 'tenant-b', clientId: 'b-app' }),
     ]);
+  });
+});
+
+describe('deleting a Source Profile', () => {
+  const del = (t: ReturnType<typeof setup>, profileId: string, who = t.cookie()) =>
+    t.mutate(who, 'DELETE', `/api/admin/identity-mapping/source-profiles/${profileId}`);
+  const exists = (t: ReturnType<typeof setup>, id: string) =>
+    t.count(`SELECT COUNT(*) AS n FROM source_profiles WHERE id = '${id}'`) === 1;
+  const seedSource = (t: ReturnType<typeof setup>, id: string, tenant = TENANT) => {
+    t.db
+      .prepare(
+        `INSERT INTO source_profiles (id, tenant_id, source_type, profile_key, display_name, lifecycle_state, active_version_id, created_at, updated_at)
+         VALUES (?, ?, 'json_schema', ?, ?, 'active', ?, 1, 1)`
+      )
+      .run(id, tenant, `key-${id}`, `Source ${id}`, `${id}-v1`);
+    t.db
+      .prepare(
+        `INSERT INTO source_profile_versions (id, tenant_id, profile_id, version_label, lifecycle_state, schema_hash, schema_json, created_at, updated_at)
+         VALUES (?, ?, ?, 'v1', 'active', 'hash', '{}', 1, 1)`
+      )
+      .run(`${id}-v1`, tenant, id);
+  };
+  /** Points the seeded edge of set `a` at the source profile, as authors write it. */
+  const nameInEdge = (t: ReturnType<typeof setup>, ref: string) =>
+    t.db
+      .prepare('UPDATE mapping_rule_edges SET source_ref_json = ? WHERE id = ?')
+      .run(JSON.stringify({ side: 'source', profileId: ref, path: 'email' }), 'edge-a-0');
+
+  it('deletes a profile nothing reads from, with its versions', async () => {
+    const t = setup();
+    seedSource(t, 'sp-free');
+    expect((await del(t, 'sp-free')).status).toBe(200);
+    expect(exists(t, 'sp-free')).toBe(false);
+    expect(
+      t.count("SELECT COUNT(*) AS n FROM source_profile_versions WHERE profile_id = 'sp-free'")
+    ).toBe(0);
+  });
+
+  it.each([['sp-used'], ['source-profile-sp-used']])(
+    'is refused while a set version names it in an edge (%s), draft versions included',
+    async (ref) => {
+      const t = setup();
+      seedSource(t, 'sp-used');
+      nameInEdge(t, ref);
+      t.db.exec("UPDATE field_mapping_versions SET lifecycle_state = 'draft' WHERE id = 'ver-a'");
+      const refused = await del(t, 'sp-used');
+      expect(refused.status).toBe(409);
+      expect(refused.json).toMatchObject({
+        error: 'conflict',
+        reason: 'referenced',
+        references: {
+          items: [
+            expect.objectContaining({
+              kind: 'mapping_set',
+              viaMappingSetId: 'set-a',
+              versionId: 'ver-a',
+              versionLifecycleState: 'draft',
+            }),
+          ],
+        },
+      });
+      expect(exists(t, 'sp-used')).toBe(true);
+    }
+  );
+
+  it('is refused while an activation scope names it', async () => {
+    const t = setup();
+    seedSource(t, 'sp-used');
+    t.db.exec(
+      `UPDATE field_mapping_activations SET activation_scope_json = '{"sourceProfileId":"sp-used"}' WHERE id = 'act-a'`
+    );
+    expect((await del(t, 'sp-used')).status).toBe(409);
+    expect(exists(t, 'sp-used')).toBe(true);
+  });
+
+  it('is refused while an app’s mapping selector names it', async () => {
+    const t = setup();
+    seedSource(t, 'sp-used');
+    insertOAuthClient(t.coreA, {
+      tenantId: TENANT,
+      clientId: 'app-1',
+      identityMapping: { fieldMappingSetId: 'set-a', sourceProfileId: 'sp-used' },
+    });
+    const refused = await del(t, 'sp-used');
+    expect(refused.status).toBe(409);
+    expect(refused.json).toMatchObject({
+      references: { items: [{ kind: 'client', clientId: 'app-1' }] },
+    });
+    expect(exists(t, 'sp-used')).toBe(true);
+  });
+
+  it('is refused while a SAML provider’s selector names it, even with stray spaces', async () => {
+    const t = setup();
+    seedSource(t, 'sp-used');
+    insertSamlProvider(t.coreA, {
+      tenantId: TENANT,
+      id: 'saml-1',
+      config: { identityMapping: { fieldMappingSetId: 'set-a', sourceProfileId: ' sp-used ' } },
+    });
+    const refused = await del(t, 'sp-used');
+    expect(refused.status).toBe(409);
+    expect(refused.json).toMatchObject({
+      references: { items: [{ kind: 'saml_provider', providerId: 'saml-1' }] },
+    });
+    expect(exists(t, 'sp-used')).toBe(true);
+  });
+
+  it('is not held by another tenant’s set, and answers 404 for a missing profile', async () => {
+    const t = setup();
+    seedSource(t, 'sp-free');
+    t.db.exec("UPDATE field_mapping_sets SET tenant_id = 'other' WHERE id = 'set-a'");
+    t.db.exec("UPDATE field_mapping_versions SET tenant_id = 'other' WHERE id = 'ver-a'");
+    t.db.exec("UPDATE mapping_rules SET tenant_id = 'other' WHERE id = 'rule-a'");
+    t.db.exec("UPDATE mapping_rule_edges SET tenant_id = 'other' WHERE id = 'edge-a-0'");
+    nameInEdge(t, 'sp-free');
+    expect((await del(t, 'sp-free')).status).toBe(200);
+    expect((await del(t, 'sp-missing')).status).toBe(404);
   });
 });

@@ -1,10 +1,10 @@
 <script module lang="ts">
-	import { defineMeta } from '@storybook/addon-svelte-csf';
+	import { defineMeta } from '@storybook/sveltekit';
 	import { get } from 'svelte/store';
 	import { LL } from '$i18n/i18n-svelte';
 	import { expect, fn, userEvent, within } from 'storybook/test';
-	import AuthPageShell from '$lib/components/AuthPageShell.svelte';
-	import LoginUIFrame from '$lib/storybook/LoginUIFrame.svelte';
+	import AuthPageShell from '#lib/components/AuthPageShell.svelte';
+	import LoginUIFrame from '#lib/storybook/LoginUIFrame.svelte';
 	import CibaView, { type CibaRequest } from './CibaView.svelte';
 
 	const NOW = 1_800_000_000;
@@ -27,7 +27,7 @@
 			docs: {
 				description: {
 					component:
-						'Backchannel (CIBA) requests an application made on the person’s behalf, each to approve or deny. The route (`src/routes/ciba`) loads the requests and ticks the clock; this view draws them in theme colours.'
+						'Backchannel (CIBA) requests an application made on the person’s behalf, each to approve or deny. The route (`src/routes/(main)/ciba`) loads the requests and ticks the clock; this view draws them in theme colours.'
 				}
 			}
 		}

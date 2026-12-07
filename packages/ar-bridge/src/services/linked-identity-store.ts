@@ -343,6 +343,12 @@ export async function updateLinkedIdentity(
     clearTokens?: boolean;
     lastLoginAt?: number;
     rawClaims?: Record<string, unknown>;
+    /**
+     * Write only while the link still holds this refresh token (as read before a refresh): a
+     * refresh that waited on the provider while the tokens were erased (a PII deletion) or
+     * replaced puts none back.
+     */
+    expectedRefreshTokenEncrypted?: string;
   },
   piiSource: DatabaseSource
 ): Promise<boolean> {
@@ -372,9 +378,13 @@ export async function updateLinkedIdentity(
       const refreshToken = await encrypt(updates.tokens.refresh_token, encryptionKey);
       params.push(refreshToken);
     }
+    // A new access token has its own lifetime: one the provider did not state is unknown (NULL,
+    // so not scheduled for refresh), never the previous token's expiry.
     if (tokenExpiresAt) {
       setClauses.push('token_expires_at = ?');
       params.push(tokenExpiresAt);
+    } else {
+      setClauses.push('token_expires_at = NULL');
     }
   }
 
@@ -394,9 +404,12 @@ export async function updateLinkedIdentity(
     'linked-identity:update',
     piiSource
   );
+  const expected = updates.expectedRefreshTokenEncrypted;
   const result = await adapter.execute(
-    `UPDATE linked_identities SET ${setClauses.join(', ')} WHERE tenant_id = ? AND id = ?`,
-    [...params, tenantId, id]
+    `UPDATE linked_identities SET ${setClauses.join(', ')} WHERE tenant_id = ? AND id = ?${
+      expected !== undefined ? ' AND refresh_token_encrypted = ?' : ''
+    }`,
+    [...params, tenantId, id, ...(expected !== undefined ? [expected] : [])]
   );
 
   return result.rowsAffected > 0;

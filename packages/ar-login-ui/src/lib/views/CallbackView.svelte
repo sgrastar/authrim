@@ -3,7 +3,7 @@
 	 * The sign-in callback page, as the person sees it: finishing the sign-in, done, or what went
 	 * wrong. The route owns the handoff and provisioning; this view only draws the status it is given.
 	 */
-	import { Alert, Button, Card } from '$lib/components';
+	import { Alert, Button, Card } from '#lib/components/index.js';
 	import { LL } from '$i18n/i18n-svelte';
 
 	type Props = {
@@ -29,11 +29,6 @@
 		</div>
 	{:else if status === 'success'}
 		<div class="py-8" role="status">
-			<div class="auth-icon-badge">
-				<div class="auth-icon-badge__circle">
-					<span class="i-ph-check-circle h-9 w-9 auth-icon-badge__icon"></span>
-				</div>
-			</div>
 			<h2 class="auth-section-title text-center">
 				{$LL.callback_success()}
 			</h2>
@@ -42,12 +37,6 @@
 			</p>
 		</div>
 	{:else}
-		<div class="auth-icon-badge">
-			<div class="auth-icon-badge__circle auth-icon-badge__circle--danger">
-				<span class="i-ph-warning-circle h-9 w-9 auth-icon-badge__icon"></span>
-			</div>
-		</div>
-
 		<h2 class="auth-section-title text-center">
 			{$LL.callback_errorTitle()}
 		</h2>

@@ -8,8 +8,22 @@ import {
   type ControlR2BucketMetricView,
   type ControlR2BucketBinding,
   CONTROL_R2_BUCKET_BINDINGS,
+  chunkForBoundParameters,
+  sqlPlaceholders,
 } from '@authrim/ar-lib-core';
 import { cleanupOrphanedUserImportUploads } from './user-import-jobs';
+import { coldArchiveTouched, runColdArchiveCompaction } from './log-archive-cold-compaction';
+import { coldReaperSkipReason, runColdArchiveReaper } from './log-archive-cold-reaper';
+import { coldTransferSkipReason, runColdArchiveTransfer } from './log-archive-cold-transfer';
+import {
+  coldSweepSkipReason,
+  readColdSweepClock,
+  runColdArchiveSweeps,
+} from './log-archive-cold-sweep';
+import {
+  hotManifestRewriteSkipReason,
+  runHotArchiveManifestRewrite,
+} from './log-archive-hot-manifest-rewrite';
 
 export const R2_STORAGE_MAINTENANCE_CRON = '0 */6 * * *';
 const SCHEDULE_STATE_PREFIX = 'jobs:scheduled-task-state:v1:';
@@ -21,6 +35,8 @@ const PUBLIC_ASSET_ORPHAN_GRACE_MS = 24 * 60 * 60 * 1000;
 const AUDIT_TRANSIENT_ORPHAN_GRACE_MS = 30 * 24 * 60 * 60 * 1000;
 const OBJECT_SCAN_BATCH_SIZE = 500;
 const SCHEDULED_TASK_LEASE_MS = 30 * 60 * 1000;
+/** A write is not started with less lease than this left (it is a margin, not a completion guarantee). */
+const SCHEDULED_TASK_LEASE_MARGIN_MS = 2 * 60 * 1000;
 
 type ScheduleStatus = 'never_run' | 'running' | 'succeeded' | 'failed' | 'disabled';
 
@@ -91,6 +107,13 @@ const TASKS = [
   { id: 'r2_audit_transient_orphan_cleanup', name: 'Audit transient orphan cleanup' },
   { id: 'r2_bucket_metrics_scan', name: 'R2 bucket metrics scan' },
   { id: 'logging_storage_maintenance', name: 'Logging storage maintenance' },
+  { id: 'log_archive_cold_compaction', name: 'Cold log archive compaction' },
+  { id: 'log_archive_hot_manifest_rewrite', name: 'Hot log archive manifest rewrite' },
+  { id: 'log_archive_cold_transfer', name: 'Hot to cold log archive transfer and cold clean-up' },
+  {
+    id: 'log_archive_cold_reaper',
+    name: 'Cold log archive snapshot expiry and object reclamation',
+  },
   { id: 'object_artifact_cleanup', name: 'Object artifact cleanup' },
   { id: 'audit_retention', name: 'Log retention and delivery' },
   { id: 'check_api_audit_retention', name: 'Check API audit retention' },
@@ -242,7 +265,10 @@ async function recordTaskStart(
   }
 }
 
-function taskAvailability(env: Env, id: TaskId): { enabled: boolean; reason: string | null } {
+async function taskAvailability(
+  env: Env,
+  id: TaskId
+): Promise<{ enabled: boolean; reason: string | null }> {
   if (!env.AUTHRIM_CONFIG) {
     return { enabled: false, reason: 'AUTHRIM_CONFIG is not configured' };
   }
@@ -271,6 +297,38 @@ function taskAvailability(env: Env, id: TaskId): { enabled: boolean; reason: str
     return env.AUDIT_ARCHIVE
       ? { enabled: true, reason: null }
       : { enabled: false, reason: 'AUDIT_ARCHIVE is not configured' };
+  }
+  if (id === 'log_archive_cold_compaction') {
+    // Optional: a deployment without a cold archive simply has nothing to compact.
+    if (!coldArchiveTouched(env)) {
+      return { enabled: false, reason: 'No cold log archive is configured' };
+    }
+    return { enabled: true, reason: null };
+  }
+  if (id === 'log_archive_hot_manifest_rewrite') {
+    const skipped = hotManifestRewriteSkipReason(env);
+    return skipped
+      ? { enabled: false, reason: `Hot log archive manifest rewrite does not apply (${skipped})` }
+      : { enabled: true, reason: null };
+  }
+  if (id === 'log_archive_cold_transfer') {
+    // One task (one lease) for the transfer and the cold clean-up, so a transfer can never be
+    // committing while a sweep decides it is finished. The clean-up applies whenever a cold archive
+    // exists, even with the transfer switched off.
+    const skipped = await coldTransferSkipReason(env);
+    const sweepSkipped = coldSweepSkipReason(env);
+    return skipped && sweepSkipped
+      ? {
+          enabled: false,
+          reason: `Hot to cold log archive transfer and cold clean-up do not apply (${skipped}; ${sweepSkipped})`,
+        }
+      : { enabled: true, reason: null };
+  }
+  if (id === 'log_archive_cold_reaper') {
+    const skipped = await coldReaperSkipReason(env);
+    return skipped
+      ? { enabled: false, reason: `Cold log archive reclamation does not apply (${skipped})` }
+      : { enabled: true, reason: null };
   }
   if (id === 'object_artifact_cleanup') {
     return env.EXPORT_ARTIFACTS && env.IMPORT_ARTIFACTS && env.SENSITIVE_DETAILS
@@ -324,6 +382,28 @@ async function acquireTaskLease(
   return (result.rowsAffected ?? 0) > 0;
 }
 
+/** Throws unless this run still holds its lease; used as a write fence by long operations. */
+async function assertTaskLease(env: Env, id: TaskId, token: string): Promise<void> {
+  if (!env.DB_ADMIN) throw new Error('scheduled_task_lease_lost');
+  const adapter = ensureDatabaseAdapter(env.DB_ADMIN, `scheduled-task-lease-check:${id}`);
+  const rows = await adapter.query<{ lease_token: string; lease_until: number }>(
+    'SELECT lease_token, lease_until FROM scheduled_task_leases WHERE task_id = ?',
+    [id]
+  );
+  const row = rows[0];
+  if (
+    !row ||
+    row.lease_token !== token ||
+    row.lease_until <= Date.now() + SCHEDULED_TASK_LEASE_MARGIN_MS
+  )
+    throw new Error('scheduled_task_lease_lost');
+}
+
+export interface MaintenanceTaskContext {
+  /** Rejects once the task's lease has expired or been taken by another run. */
+  assertLease: () => Promise<void>;
+}
+
 async function releaseTaskLease(env: Env, id: TaskId, token: string): Promise<void> {
   if (!env.DB_ADMIN) return;
   const adapter = ensureDatabaseAdapter(env.DB_ADMIN, `scheduled-task-lease-release:${id}`);
@@ -337,10 +417,10 @@ async function releaseTaskLease(env: Env, id: TaskId, token: string): Promise<vo
 export async function runTrackedMaintenanceTask(
   env: Env,
   id: TaskId,
-  operation: () => Promise<Record<string, unknown>>,
+  operation: (context: MaintenanceTaskContext) => Promise<Record<string, unknown>>,
   log: MaintenanceLogger
 ): Promise<void> {
-  const availability = taskAvailability(env, id);
+  const availability = await taskAvailability(env, id);
   if (!availability.enabled) {
     const previous = await readTaskState(env, id);
     await writeTaskState(
@@ -379,7 +459,7 @@ export async function runTrackedMaintenanceTask(
   }
   await recordTaskStart(env, id, startedAt, log);
   try {
-    const result = await operation();
+    const result = await operation({ assertLease: () => assertTaskLease(env, id, leaseToken) });
     await writeTaskState(
       env,
       {
@@ -639,15 +719,17 @@ export async function cleanupOrphanedAuditTransientPayloads(
       .filter((object) => object.uploaded instanceof Date && object.uploaded.getTime() <= cutoff)
       .map((object) => object.key);
     if (prefixes[cursor.prefixIndex] === 'message-jobs/' && expiredKeys.length > 0) {
-      const placeholders = expiredKeys.map(() => '?').join(', ');
-      const activeRows = await admin.query<{ payload_object_ref: string }>(
-        `SELECT payload_object_ref
-         FROM logging_message_jobs
-         WHERE payload_object_ref IN (${placeholders})
-           AND status IN ('queued', 'claimed', 'running', 'retrying', 'blocked')`,
-        expiredKeys
-      );
-      const activeRefs = new Set(activeRows.map((row) => row.payload_object_ref));
+      const activeRefs = new Set<string>();
+      for (const chunk of chunkForBoundParameters(expiredKeys)) {
+        const activeRows = await admin.query<{ payload_object_ref: string }>(
+          `SELECT payload_object_ref
+           FROM logging_message_jobs
+           WHERE payload_object_ref IN (${sqlPlaceholders(chunk.length)})
+             AND status IN ('queued', 'claimed', 'running', 'retrying', 'blocked')`,
+          chunk
+        );
+        for (const row of activeRows) activeRefs.add(row.payload_object_ref);
+      }
       retainedActive += activeRefs.size;
       expiredKeys = expiredKeys.filter((key) => !activeRefs.has(key));
     }
@@ -824,6 +906,54 @@ export async function processR2StorageMaintenance(env: Env, log: MaintenanceLogg
     log
   );
   await runTrackedMaintenanceTask(env, 'r2_bucket_metrics_scan', () => scanR2Metrics(env), log);
+  // Environments without a cold archive (the common case) skip the task entirely; a partial
+  // configuration still runs so that it surfaces as a failure rather than as "disabled".
+  if (coldArchiveTouched(env))
+    await runTrackedMaintenanceTask(
+      env,
+      'log_archive_cold_compaction',
+      ({ assertLease }) => runColdArchiveCompaction(env, { assertLease }),
+      log
+    );
+  // Skipped (not failed) where the table or its credentials are absent, so the job can ship
+  // before the deployment has what it needs.
+  if (!hotManifestRewriteSkipReason(env))
+    await runTrackedMaintenanceTask(
+      env,
+      'log_archive_hot_manifest_rewrite',
+      ({ assertLease }) => runHotArchiveManifestRewrite(env, { assertLease }),
+      log
+    );
+  // Off unless the deployment opts in; compaction above runs first so the cold table is tidy.
+  if (!(await coldTransferSkipReason(env)) || !coldSweepSkipReason(env))
+    await runTrackedMaintenanceTask(
+      env,
+      'log_archive_cold_transfer',
+      async ({ assertLease }) => {
+        // A failing transfer must not hold back the erasure clean-up (and the other way round).
+        let failure: Error | undefined;
+        // Taken before the transfer: an erasure pass counts only if this whole run began after the deny.
+        const runStartedAt = coldSweepSkipReason(env) ? undefined : await readColdSweepClock(env);
+        let transfer: Record<string, unknown> | undefined;
+        try {
+          transfer = await runColdArchiveTransfer(env, { assertLease });
+        } catch (error) {
+          failure = error instanceof Error ? error : new Error(String(error));
+        }
+        const sweep = await runColdArchiveSweeps(env, { assertLease, runStartedAt });
+        if (failure) throw failure;
+        return { transfer, sweep };
+      },
+      log
+    );
+  // Last: it deletes what the compaction, the rewrites and the sweeps above left unreferenced.
+  if (!(await coldReaperSkipReason(env)))
+    await runTrackedMaintenanceTask(
+      env,
+      'log_archive_cold_reaper',
+      ({ assertLease }) => runColdArchiveReaper(env, { assertLease }),
+      log
+    );
 }
 
 export async function deleteTenantPublicAssets(env: Env, tenantId: string): Promise<number> {
@@ -853,7 +983,7 @@ export async function getScheduledMaintenanceTaskView(
   now = Date.now()
 ): Promise<R2MaintenanceScheduleView> {
   const task = TASKS.find((candidate) => candidate.id === id)!;
-  const availability = taskAvailability(env, task.id);
+  const availability = await taskAvailability(env, task.id);
   const state = await readTaskState(env, task.id);
   return {
     id: task.id,

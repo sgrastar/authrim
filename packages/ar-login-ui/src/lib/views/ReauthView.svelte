@@ -25,9 +25,9 @@
 	 * The re-authentication page, as the user sees it. The route owns the state and the requests;
 	 * this component only draws what it is given and reports what the user does.
 	 */
-	import { Button, Card, Alert, Input, TurnstileWidget } from '$lib/components';
+	import { Button, Card, Alert, Input, TurnstileWidget } from '#lib/components/index.js';
 	import { LL } from '$i18n/i18n-svelte';
-	import { isValidImageUrl } from '$lib/utils/url-validation';
+	import { isValidImageUrl } from '#lib/utils/url-validation.js';
 
 	type HumanVerificationProvider = 'turnstile' | 'hcaptcha' | 'recaptcha' | 'custom';
 	type HumanVerificationMode = 'managed' | 'checkbox' | 'invisible' | 'score';
@@ -110,13 +110,6 @@
 	</Card>
 {:else}
 	<Card class="mb-6">
-		<!-- Icon -->
-		<div class="auth-icon-badge">
-			<div class="auth-icon-badge__circle auth-icon-badge__circle--warning">
-				<div class="i-ph-shield-warning h-9 w-9 auth-icon-badge__icon"></div>
-			</div>
-		</div>
-
 		<h2 class="auth-section-title text-center">
 			{$LL.reauth_title()}
 		</h2>

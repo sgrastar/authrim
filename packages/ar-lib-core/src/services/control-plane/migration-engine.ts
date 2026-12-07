@@ -1,3 +1,4 @@
+import { mappingGraphMigrationPlan } from '../mapping-graph-migration-plan';
 import {
   AUTHRIM_MIGRATIONS_TABLE_SQL,
   TENANT_DATABASE_MIGRATION_STATE_TABLE_SQL,
@@ -318,9 +319,22 @@ export class ApiMigrationEngine {
         skippedFiles += 1;
         continue;
       }
+      const plan =
+        input.pin.streamId === 'admin-d1' && !adoptFromSupersededHistory.has(file.path)
+          ? await mappingGraphMigrationPlan(file.path, file.sql, async (sql) =>
+              resultRows<Record<string, unknown>>(await this.d1.queryD1(input.databaseId, sql))
+            )
+          : null;
+      // The 023 recompilation statements run right after the 023 SQL, in the file's batch.
       const statements = adoptFromSupersededHistory.has(file.path)
         ? []
-        : splitMigrationSql(file.sql).map((sql) => ({ sql }));
+        : plan
+          ? [
+              ...splitMigrationSql(`${plan.before}${plan.section}`),
+              ...plan.statements.flatMap((statement) => splitMigrationSql(statement)),
+              ...(plan.after.trim() ? splitMigrationSql(plan.after) : []),
+            ].map((sql) => ({ sql }))
+          : splitMigrationSql(file.sql).map((sql) => ({ sql }));
       const batch = [
         ...statements,
         recordMigrationQuery({

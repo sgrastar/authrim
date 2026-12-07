@@ -8,7 +8,8 @@
  * Admin/EndUser Separation:
  * - Admin users are stored in DB_ADMIN (separate from EndUsers in DB_CORE)
  * - Admin sessions are stored in admin_sessions table (not Durable Objects)
- * - Admin roles/permissions are from admin_role_assignments + admin_roles
+ * - Admin roles/permissions are from admin_effective_role_assignments (own and group
+ *   assignments) + admin_roles
  *
  * Security features:
  * - Admin role verification for session auth
@@ -24,17 +25,38 @@ import type { DatabaseAdapter } from '../db/adapter';
 import { requireAdminDatabaseAdapter } from '../services/admin-database-adapter';
 import { createLogger } from '../utils/logger';
 import { hasAdminPermission } from '../types/admin-user';
-import { ADMIN_ROLE_GROUPS } from '../constants/admin-roles';
+import { ADMIN_ROLE_GROUPS, adminMaxGrantTier } from '../constants/admin-roles';
 import { buildRequestIssuerUrl, getDefaultTenantId } from '../utils/issuer';
 import { resolveTenantFromRequest } from '../utils/tenant-context';
 import { parseTokenHeader, verifyToken } from '../utils/jwt';
 import { AdminMachineAccessRepository } from '../repositories/admin/admin-machine-access';
 import {
   intersectMachinePermissionSets,
+  isPlatformMachinePrincipal,
+  PLATFORM_MACHINE_PRINCIPAL_TYPES,
+  resolveMachineExplicitTenantScope,
   resolveMachineTenantScope,
 } from '../repositories/admin/admin-machine-grant';
+import {
+  classifyTenantRequestPath,
+  resolveAdminPathTargetTenant,
+} from '../utils/tenant-request-policy';
+import {
+  allScopeExcludesTenant,
+  isAllScopeNonPlatformMachine,
+  machineExcludedTenantsOf,
+  machineTenantRefusal,
+  type MachineExclusionContext,
+} from '../services/machine-excluded-tenants';
 
-export { intersectMachinePermissionSets, resolveMachineTenantScope };
+export {
+  intersectMachinePermissionSets,
+  isPlatformMachinePrincipal,
+  PLATFORM_MACHINE_PRINCIPAL_TYPES,
+  resolveMachineExplicitTenantScope,
+  resolveMachineTenantScope,
+};
+import { adminIpMatchesRange, getAdminRequestClientIp } from '../utils/admin-ip-match';
 import { importJWK, type CryptoKey, type JWK, type JWTPayload } from 'jose';
 
 const log = createLogger().module('ADMIN-AUTH');
@@ -190,16 +212,50 @@ export function adminAuthContextHasTenantScope(
 }
 
 /**
+ * Whether `permission` is an exact name (no pattern) in the caller's CURRENT STORED grant, as
+ * authentication read it: the principal's permissions narrowed by the credential's own. Not what
+ * the token's scope says: asked for a name a stored wildcard covers, the token endpoint puts that
+ * exact name in the scope. A caller with no stored set (anything that is not a machine token read
+ * from a stored grant) holds nothing by exact name.
+ */
+export function holdsStoredExactPermission(
+  authContext: AdminAuthContext | undefined,
+  permission: string
+): boolean {
+  return (
+    authContext !== undefined &&
+    !permission.includes('*') &&
+    (authContext.storedExactPermissions ?? []).includes(permission)
+  );
+}
+
+/**
  * Whether the caller holds `permission` for every tenant: a global tenant scope, and the
  * permission among what the global assignments (or a global token) give. `authContext.permissions`
  * adds up every assignment that applies to the request, so a permission held only for this tenant
  * is in it too; an operation that takes effect across tenants (granting a global role, say) must
  * not be allowed on that sum.
+ *
+ * While the platform excludes tenants from an all-tenants machine scope
+ * (`machine_access.all_scope_excluded_tenants`) and the caller is a non-platform all-tenants
+ * machine (`tenantExclusionActive`, set by `adminAuthMiddleware`), a wildcard (`*`, `admin:*`,
+ * `x:*`) does not count here: only the permission held by its exact name. This is the one place
+ * every platform-authority check goes through (`hasGlobalMachinePermission`,
+ * `hasGlobalPlatformAuthority`, `hasSystemAdminAuthority`, the handlers' own wrappers).
  */
 export function hasGlobalAdminPermission(
   authContext: AdminAuthContext | undefined,
   permission: string
 ): boolean {
+  if (authContext?.tenantExclusionActive === true) {
+    // While tenants are excluded from an all-tenants machine scope, such a caller gets no
+    // cross-tenant authority from a wildcard: only a permission it holds by its exact name.
+    return (
+      (authContext.tenantScope ?? []).includes('*') &&
+      holdsStoredExactPermission(authContext, permission) &&
+      (authContext.globalPermissions ?? []).includes(permission)
+    );
+  }
   return (
     authContext !== undefined &&
     (authContext.tenantScope ?? []).includes('*') &&
@@ -416,6 +472,10 @@ async function authenticateMachineAccessToken(
         payload.credential_strength === 'asymmetric_key' ? 'asymmetric_key' : undefined,
       senderConstrained: payload.sender_constrained === true,
       tenantScope,
+      // Read from the stored grant on every use, not from the token: a tenant named (or no longer
+      // named) after the token was issued counts from the next request.
+      tenantScopeExplicit: tenantScope.includes('*') ? snapshot.explicitTenantScope : tenantScope,
+      storedExactPermissions: snapshot.permissions.filter((entry) => !entry.includes('*')),
     };
   } catch (error) {
     log.debug('Admin machine access token authentication failed', {
@@ -432,7 +492,7 @@ export const DEFAULT_ADMIN_SIGN_IN_ROLES: readonly string[] = ADMIN_ROLE_GROUPS.
  * Authenticate using session cookie
  *
  * Validates session from DB_ADMIN and checks for admin roles.
- * Uses admin_sessions and admin_role_assignments tables.
+ * Uses admin_sessions and admin_effective_role_assignments (own and group assignments).
  *
  * @param c - Hono context
  * @param sessionId - Session ID from cookie
@@ -457,6 +517,10 @@ export async function authenticateAdminSessionForTenant(
       expires_at: number;
       mfa_verified: number;
       mfa_verified_at: number | null;
+      passkey_verified_at?: number | null;
+      passkey_credential_id?: string | null;
+      second_factor_id?: string | null;
+      second_factor_verified_at?: number | null;
       created_at: number;
       parent_session_id?: string | null;
       derived_target_tenant_id?: string | null;
@@ -527,7 +591,8 @@ export async function authenticateAdminSessionForTenant(
     const effectiveTargetTenantId =
       targetTenantId || session.derived_target_tenant_id || session.tenant_id;
 
-    // Fetch effective roles for this Admin user. Global assignments are platform-wide.
+    // Fetch effective roles for this Admin user: their own assignments and their groups'.
+    // Global assignments are platform-wide (a group gives tenant roles only).
     // Tenant assignments only apply to the requested tenant; legacy NULL scope_id only
     // applies to the assignment tenant for backward compatibility.
     const rolesResult = await adminAdapter.query<AdminAuthRoleRow>(
@@ -538,7 +603,7 @@ export async function authenticateAdminSessionForTenant(
          r.hierarchy_level,
          r.inherits_from,
          MAX(CASE WHEN ra.scope_type = 'global' THEN 1 ELSE 0 END) as has_global_scope
-       FROM admin_role_assignments ra
+       FROM admin_effective_role_assignments ra
        JOIN admin_roles r ON ra.admin_role_id = r.id
        WHERE ra.admin_user_id = ?
          AND ra.tenant_id = ?
@@ -635,14 +700,27 @@ export async function authenticateAdminSessionForTenant(
       globalPermissions: Array.from(globalPermissions),
       globalHierarchyLevel,
       tenantId: session.tenant_id,
+      sessionTenantId: session.tenant_id,
       email: adminUser.email,
       permissions: Array.from(allPermissions),
       hierarchyLevel: maxHierarchyLevel,
+      maxGrantTier: adminMaxGrantTier(roles),
       mfaVerified: Boolean(session.mfa_verified),
+      // The last verified passkey (sign-in or in-session re-authentication). A session created
+      // before passkey evidence was recorded falls back to its sign-in time.
       authenticationTimeMs:
-        session.mfa_verified_at && session.mfa_verified_at > session.created_at
+        session.passkey_verified_at ??
+        (session.mfa_verified_at && session.mfa_verified_at > session.created_at
           ? session.mfa_verified_at
-          : session.created_at,
+          : session.created_at),
+      passkeyCredentialId: session.passkey_credential_id ?? undefined,
+      // Only the second-factor verification path writes these; revoking the factor clears them.
+      ...(session.second_factor_id && typeof session.second_factor_verified_at === 'number'
+        ? {
+            secondFactorId: session.second_factor_id,
+            secondFactorVerifiedAtMs: session.second_factor_verified_at,
+          }
+        : {}),
       sessionId: session.id,
       sessionExpiresAt: session.expires_at,
       tenantScope: hasGlobalScope ? ['*'] : [session.derived_target_tenant_id ?? session.tenant_id],
@@ -681,8 +759,7 @@ export async function isAdminRequestIpAllowedForTenant(
     }
 
     // Get client IP from Cloudflare header after determining that an allowlist is active.
-    const clientIp =
-      c.req.header('CF-Connecting-IP') || c.req.header('X-Forwarded-For')?.split(',')[0]?.trim();
+    const clientIp = getAdminRequestClientIp((name) => c.req.header(name));
 
     if (!clientIp) {
       log.warn('Could not determine client IP for active allowlist check');
@@ -691,7 +768,7 @@ export async function isAdminRequestIpAllowedForTenant(
 
     // Check if client IP matches any entry
     for (const entry of entries) {
-      if (ipMatches(clientIp, entry.ip_range)) {
+      if (adminIpMatchesRange(clientIp, entry.ip_range)) {
         return true;
       }
     }
@@ -702,112 +779,6 @@ export async function isAdminRequestIpAllowedForTenant(
     log.error('IP allowlist check failed', {}, error as Error);
     return false;
   }
-}
-
-/**
- * Check if an IP matches a range (single IP or CIDR)
- */
-function ipMatches(ip: string, range: string): boolean {
-  // Exact match
-  if (ip === range) {
-    return true;
-  }
-
-  // CIDR match
-  if (range.includes('/')) {
-    return ipMatchesCidr(ip, range);
-  }
-
-  return false;
-}
-
-/**
- * Check if an IP matches an IPv4 or IPv6 CIDR range.
- */
-function ipMatchesCidr(ip: string, cidr: string): boolean {
-  const cidrParts = cidr.split('/');
-  if (cidrParts.length !== 2 || !/^\d+$/.test(cidrParts[1])) {
-    return false;
-  }
-  const [rangeIp, prefixLengthStr] = cidrParts;
-  const prefixLength = Number(prefixLengthStr);
-
-  // IPv4 handling
-  if (!ip.includes(':') && !rangeIp.includes(':')) {
-    const ipNum = ipv4ToNumber(ip);
-    const rangeNum = ipv4ToNumber(rangeIp);
-
-    if (ipNum === null || rangeNum === null || prefixLength < 0 || prefixLength > 32) {
-      return false;
-    }
-
-    const mask = prefixLength === 0 ? 0 : (-1 << (32 - prefixLength)) >>> 0;
-    return (ipNum & mask) === (rangeNum & mask);
-  }
-
-  // IPv6 handling. Parse both compressed and full notation and compare prefix bits.
-  if (ip.includes(':') && rangeIp.includes(':')) {
-    const ipNum = ipv6ToBigInt(ip);
-    const rangeNum = ipv6ToBigInt(rangeIp);
-    if (ipNum === null || rangeNum === null || prefixLength < 0 || prefixLength > 128) {
-      return false;
-    }
-    const hostBits = BigInt(128 - prefixLength);
-    return ipNum >> hostBits === rangeNum >> hostBits;
-  }
-
-  return false;
-}
-
-/**
- * Convert IPv4 address to 32-bit number
- */
-function ipv4ToNumber(ip: string): number | null {
-  const parts = ip.split('.');
-  if (parts.length !== 4) {
-    return null;
-  }
-
-  let result = 0;
-  for (const part of parts) {
-    if (!/^\d{1,3}$/.test(part)) {
-      return null;
-    }
-    const num = Number(part);
-    if (num > 255) {
-      return null;
-    }
-    result = (result << 8) | num;
-  }
-
-  return result >>> 0;
-}
-
-function ipv6ToBigInt(ip: string): bigint | null {
-  if (ip.includes('.') || ip.includes(':::') || (ip.match(/::/g) ?? []).length > 1) {
-    return null;
-  }
-
-  const compressed = ip.includes('::');
-  const [leftText, rightText = ''] = compressed ? ip.split('::') : [ip, ''];
-  const left = leftText ? leftText.split(':') : [];
-  const right = rightText ? rightText.split(':') : [];
-  if ((!compressed && left.length !== 8) || (compressed && left.length + right.length >= 8)) {
-    return null;
-  }
-
-  const groups = compressed
-    ? [...left, ...Array(8 - left.length - right.length).fill('0'), ...right]
-    : left;
-  if (groups.length !== 8 || groups.some((group) => !/^[0-9a-fA-F]{1,4}$/.test(group))) {
-    return null;
-  }
-
-  let result = 0n;
-  for (const group of groups) {
-    result = (result << 16n) | BigInt(`0x${group}`);
-  }
-  return result;
 }
 
 function resolveAdminRequestTenantId(c: Context<{ Bindings: Env }>): string | null {
@@ -829,8 +800,199 @@ function isPlatformAdminSessionPath(path: string): boolean {
   return (
     path === '/api/admin/me/session' ||
     path === '/api/admin/me/session/' ||
+    // Logout revokes the current session in its home tenant, regardless of tenant selection.
+    path === '/api/admin/logout' ||
+    path === '/api/admin/logout/' ||
+    // Re-authentication records on the session row, and step-up requirements, receipts and
+    // second-factor enrollment challenges are kept, under the session's own tenant.
+    /^\/api\/admin\/me\/reauth\/(?:passkey|second-factor)\/(?:options|verify)\/?$/u.test(path) ||
+    /^\/api\/admin\/me\/step-up\/receipts\/?$/u.test(path) ||
+    /^\/api\/admin\/me\/second-factors(?:\/webauthn\/(?:options|verify)|\/totp\/(?:enroll(?:\/verify)?|verify)|\/[^/]+)?\/?$/u.test(
+      path
+    ) ||
+    /^\/api\/admin\/me\/second-factor-recovery(?:\/(?:complete|cancel))?\/?$/u.test(path) ||
+    // Keyring as a second factor or for recovery: the same admin-own routes, under the session's tenant.
+    /^\/api\/admin\/me\/keyring\/(?:step-up|enroll)(?:\/[^/]+(?:\/response)?)?\/?$/u.test(path) ||
+    // The admin's own passkeys and administrator credentials (wallet): kept under the session's tenant.
+    /^\/api\/admin\/me\/passkeys(?:\/[^/]+)?\/?$/u.test(path) ||
+    /^\/api\/admin\/me\/wallet-credentials(?:\/(?:offers(?:\/[^/]+)?|haip-offer|[^/]+\/revoke))?\/?$/u.test(
+      path
+    ) ||
+    // Each admin's notice email choices, under the session's own tenant.
+    /^\/api\/admin\/me\/notice-preferences\/?$/u.test(path) ||
     /^\/api\/admin\/agent-login-handoffs\/alh_[A-Za-z0-9_-]{32}\/approve\/?$/u.test(path)
   );
+}
+
+/**
+ * Refuses an all-tenants machine token on a tenant the platform excludes from that scope
+ * (`machine_access.all_scope_excluded_tenants`), unless the principal and credential name the
+ * tenant in their own allow-lists. Two tenants are judged, by the router's own path
+ * (`c.req.path`, never the raw URL):
+ * - the tenant a tenant-scoped Admin API route runs in (its `X-Tenant-Id`), so every route
+ *   that works on a tenant's data, an admin invitation and its code hand-off included, is covered;
+ * - the tenant a path names as its target (`/api/admin/tenants/{id}/...`), whatever the class of
+ *   the route, so a tenant inventory operation (delete, provisioning clean-up, lifecycle) on a
+ *   protected tenant is refused too. Inventory and platform operations that name no excluded
+ *   tenant (creating a tenant, reading another one, platform settings) are not affected.
+ * The refusal is the one a tenant scope that does not include the tenant gives, so it says nothing
+ * more than that. A human session, an agent token, a token limited to named tenants and the
+ * platform principal types (setup tool, Admin console relay, internal service) never get here.
+ */
+async function refuseExcludedAllScopeMachine(
+  c: Context<{ Bindings: Env }>,
+  authContext: AdminAuthContext,
+  requestTenantId: string | null
+): Promise<Response | null> {
+  if (!isAllScopeNonPlatformMachine(authContext)) return null;
+  // The decision is made on the context, so the handlers that call the shared helper afterwards
+  // reuse this read (one per request).
+  const ctx = c as unknown as MachineExclusionContext;
+  if (!ctx.get('adminAuth')) ctx.set('adminAuth', authContext);
+  const excluded = await machineExcludedTenantsOf(ctx);
+  if (excluded.kind === 'none') return null;
+  // From here the exclusion is in force for this caller (see `hasGlobalAdminPermission`).
+  authContext.tenantExclusionActive = true;
+
+  const path = c.req.path;
+  const requestClass = classifyTenantRequestPath(path);
+  const target = resolveAdminPathTargetTenant(path);
+  const judged: Array<string | null> = [];
+  if (target.kind === 'tenant') judged.push(target.tenantId);
+  if (target.kind === 'unresolvable') judged.push(null);
+  // The request tenant is judged wherever the request runs in a tenant. Platform and tenant
+  // inventory operations run on the host's tenant without being about it (creating a tenant,
+  // reading another tenant's provisioning, platform settings): they are judged on what they
+  // name, below.
+  if (requestClass === 'tenant_scoped_admin' || requestClass === 'public_protocol_or_rest') {
+    judged.push(requestTenantId ?? authContext.tenantId ?? null);
+  }
+  // A platform route may take its tenant from the X-Tenant-Id header (plugin configuration does).
+  if (requestClass === 'platform_admin') {
+    const header = c.req.header('X-Tenant-Id')?.trim();
+    if (header) judged.push(header);
+  }
+  // Tenants the request names in its query string or its JSON body, whatever its class.
+  const named = await namedTenantsOfRequest(c);
+  if (named === 'unreadable') judged.push(null);
+  else judged.push(...named);
+
+  if (!judged.some((tenantId) => allScopeExcludesTenant(authContext, excluded, tenantId))) {
+    return null;
+  }
+  log.warn('Admin all-tenants machine token refused: tenant excluded from the all-tenants scope', {
+    actorId: authContext.actorId,
+    credentialId: authContext.credentialId,
+    method: c.req.method,
+    requestTenantId,
+    unreadableSetting: excluded.kind === 'all',
+  });
+  return machineTenantRefusal(ctx);
+}
+
+/**
+ * Reads a clone of the request body as text, counting BYTES, and stops as soon as the limit is
+ * passed (the rest is never read or buffered here; the original body is untouched, so the handler
+ * still reads all of it when it is within the limit). `too_large` when the limit was passed, null
+ * when there is no body or it cannot be read.
+ */
+async function readBodyUpTo(
+  request: Request,
+  limit: number
+): Promise<{ text: string } | 'too_large' | null> {
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+  try {
+    reader = request.clone().body?.getReader();
+  } catch {
+    return null;
+  }
+  if (!reader) return null;
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > limit) {
+        // Not awaited: the cancel of one branch of a cloned body settles only when the other
+        // branch is cancelled too.
+        void reader.cancel().catch(() => undefined);
+        return 'too_large';
+      }
+      chunks.push(value);
+    }
+  } catch {
+    return null;
+  }
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { text: new TextDecoder().decode(bytes) };
+}
+
+const QUERY_TENANT_KEYS = ['tenant_id', 'tenantId', 'filter[tenant_id]', 'tenant'] as const;
+const BODY_TENANT_KEYS = ['tenant_id', 'tenantId'] as const;
+const BODY_TENANT_LIST_KEYS = ['tenant_ids', 'tenantIds'] as const;
+/** The most of a JSON body read to find the tenants it names. A larger one is not read: refused. */
+const MAX_PEEKED_BODY_BYTES = 1024 * 1024;
+
+/** Splits query values that are lists ("a,b") into tenant IDs. */
+function splitTenantValues(values: string[]): string[] {
+  return values.flatMap((value) => value.split(',')).map((value) => value.trim());
+}
+
+/**
+ * The tenant IDs a request names outside its path: well-known query keys, and top-level
+ * `tenant_id` / `tenantId` / `tenant_ids` / `tenantIds` of a JSON body. `unreadable` when a body
+ * that would have to be read is too large (a padded body must not hide a tenant). Only called for
+ * the callers the exclusion applies to.
+ */
+async function namedTenantsOfRequest(
+  c: Context<{ Bindings: Env }>
+): Promise<string[] | 'unreadable'> {
+  const tenants: string[] = [];
+  let params: URLSearchParams;
+  try {
+    params = new URL(c.req.url).searchParams;
+  } catch {
+    return 'unreadable';
+  }
+  for (const key of QUERY_TENANT_KEYS) tenants.push(...splitTenantValues(params.getAll(key)));
+
+  const method = c.req.method.toUpperCase();
+  // Whatever the Content-Type says: a handler's `c.req.json()` parses any body as JSON.
+  if (method === 'GET' || method === 'HEAD') {
+    return tenants.filter((tenant) => tenant !== '');
+  }
+  const declared = Number(c.req.header('Content-Length') ?? '0');
+  if (Number.isFinite(declared) && declared > MAX_PEEKED_BODY_BYTES) return 'unreadable';
+  const read = await readBodyUpTo(c.req.raw, MAX_PEEKED_BODY_BYTES);
+  if (read === 'too_large') return 'unreadable';
+  if (read === null) return tenants.filter((tenant) => tenant !== '');
+  const text = read.text;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return tenants.filter((tenant) => tenant !== '');
+  }
+  if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+    const body = parsed as Record<string, unknown>;
+    for (const key of BODY_TENANT_KEYS) {
+      if (typeof body[key] === 'string') tenants.push(body[key]);
+    }
+    for (const key of BODY_TENANT_LIST_KEYS) {
+      const list = body[key];
+      if (Array.isArray(list)) {
+        for (const item of list) if (typeof item === 'string') tenants.push(item);
+      }
+    }
+  }
+  return tenants.map((tenant) => tenant.trim()).filter((tenant) => tenant !== '');
 }
 
 /**
@@ -1077,6 +1239,15 @@ export function adminAuthMiddleware(options: AdminAuthOptions = {}) {
         );
       }
     }
+
+    // Platform setting `machine_access.all_scope_excluded_tenants`: a machine token whose scope is
+    // all tenants does not reach the listed tenants unless its principal and credential name them.
+    const exclusionRefusal = await refuseExcludedAllScopeMachine(
+      c,
+      authContext,
+      requestTenantIdForSession ?? resolveAdminRequestTenantId(c)
+    );
+    if (exclusionRefusal) return exclusionRefusal;
 
     // Check IP allowlist (unless skipped)
     if (!options.skipIpCheck && authContext.authMethod === 'session') {

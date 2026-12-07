@@ -4,20 +4,20 @@
 		scopedSettingsAPI,
 		SettingsConflictError,
 		type CategorySettings
-	} from '$lib/api/admin-settings';
-	import { ToggleSwitch } from '$lib/components';
-	import AdminPageHeader from '$lib/components/admin/AdminPageHeader.svelte';
-	import AdminPageShell from '$lib/components/admin/AdminPageShell.svelte';
-	import { getTenantInfo } from '$lib/api/admin-info';
-	import { settingsContext } from '$lib/stores/settings-context.svelte';
-	import { tenantStore } from '$lib/stores/tenants.svelte';
-	import { adminAuth } from '$lib/stores/admin-auth.svelte';
+	} from '#lib/api/admin-settings.js';
+	import { ToggleSwitch } from '#lib/components/index.js';
+	import AdminPageHeader from '#lib/components/admin/AdminPageHeader.svelte';
+	import AdminPageShell from '#lib/components/admin/AdminPageShell.svelte';
+	import { getTenantInfo } from '#lib/api/admin-info.js';
+	import { settingsContext } from '#lib/stores/settings-context.svelte.js';
+	import { tenantStore } from '#lib/stores/tenants.svelte.js';
+	import { adminAuth } from '#lib/stores/admin-auth.svelte.js';
 	import {
 		buildDiscoveryMethodsValue,
 		getMethodToggles,
 		resolveEmailResolutionPolicy,
 		type EmailResolutionPolicy
-	} from '$lib/admin/tenant-discovery-settings';
+	} from '#lib/admin/tenant-discovery-settings.js';
 	import { LL } from '$i18n/i18n-svelte';
 
 	interface LoginEntryForm {
@@ -40,7 +40,7 @@
 	interface DiscoveryUiForm {
 		overrideEnabled: boolean;
 		inheritFromLoginUi: boolean;
-		theme: '' | 'light' | 'dark';
+		theme: '' | 'light' | 'dark' | 'auto';
 		brandName: string;
 		logoUrl: string;
 		pageTitle: string;
@@ -59,7 +59,7 @@
 	const LOGIN_UI_CATEGORY = 'login-ui';
 	const DISCOVERY_UI_CATEGORY = 'tenant-discovery-ui';
 	const DISCOVERY_UI_RUNTIME_DEFAULTS = {
-		theme: 'light',
+		theme: 'auto',
 		brandName: 'Authrim',
 		pageTitle: 'Tenant Discovery',
 		kickerText: 'Tenant discovery',
@@ -1353,6 +1353,7 @@
 								<option value="">{$LL.admin_tenant_discovery_inherit_default()}</option>
 								<option value="light">{$LL.admin_tenant_discovery_light()}</option>
 								<option value="dark">{$LL.admin_tenant_discovery_dark()}</option>
+								<option value="auto">{$LL.admin_tenant_discovery_auto()}</option>
 							</select>
 						</div>
 						<div class="form-group">
@@ -1494,6 +1495,7 @@
 								<option value="">{$LL.admin_tenant_discovery_inherit_default()}</option>
 								<option value="light">{$LL.admin_tenant_discovery_light()}</option>
 								<option value="dark">{$LL.admin_tenant_discovery_dark()}</option>
+								<option value="auto">{$LL.admin_tenant_discovery_auto()}</option>
 							</select>
 						</div>
 						<div class="form-group">

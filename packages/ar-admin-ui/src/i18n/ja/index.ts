@@ -2,6 +2,7 @@ import type { Translation } from '../i18n-types';
 import core from './core';
 import auth from './auth';
 import adminShell from './admin-shell';
+import adminSigninConfirmation from './admin-signin-confirmation';
 import adminDashboard from './admin-dashboard';
 import adminAccount from './admin-account';
 import adminUsers from './admin-users';
@@ -13,7 +14,6 @@ import adminDrBackup from './admin-dr-backup';
 import adminScale from './admin-scale';
 import adminSessions from './admin-sessions';
 import adminAuditLogs from './admin-audit-logs';
-import adminOrganizations from './admin-organizations';
 import adminRoles from './admin-roles';
 import adminAccessControl from './admin-access-control';
 import adminAccessTrace from './admin-access-trace';
@@ -52,7 +52,6 @@ import adminExternalTokenRefresh from './admin-external-token-refresh';
 import adminIatTokens from './admin-iat-tokens';
 import adminPlugins from './admin-plugins';
 import adminIdentityMapping from './admin-identity-mapping';
-import adminConsentPolicies from './admin-consent-policies';
 import adminFlows from './admin-flows';
 import adminScreens from './admin-screens';
 import adminOther from './admin-other';
@@ -61,6 +60,7 @@ import adminControlPlane from './admin-control-plane';
 const ja: Translation = {
 	...core,
 	...auth,
+	...adminSigninConfirmation,
 	...adminShell,
 	...adminDashboard,
 	...adminAccount,
@@ -73,7 +73,6 @@ const ja: Translation = {
 	...adminScale,
 	...adminSessions,
 	...adminAuditLogs,
-	...adminOrganizations,
 	...adminRoles,
 	...adminAccessControl,
 	...adminAccessTrace,
@@ -112,7 +111,6 @@ const ja: Translation = {
 	...adminIatTokens,
 	...adminPlugins,
 	...adminIdentityMapping,
-	...adminConsentPolicies,
 	...adminFlows,
 	...adminScreens,
 	...adminControlPlane,

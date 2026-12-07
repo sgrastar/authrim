@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  ADMIN_PERMISSIONS,
   adminAuthMiddleware,
   requireSystemAdmin,
   type AdminAuthContext,
@@ -10,6 +11,8 @@ import { actorReachesTenants } from '../routes/admin-management/tenant-reach';
 import {
   canAccessTenantResource,
   hasPlatformTenantManagementAuthority,
+  hasTenantProvisioningAuthority,
+  hasTenantReadAuthority,
 } from '../admin-tenant-access';
 import { requireInternalVersionManagerAuthority } from '../internal-version-access';
 import { enforceDeclaredAdminRouteAccess } from '../admin-route-access';
@@ -283,5 +286,135 @@ describe('acting on tenants other than the request tenant', () => {
     expect(
       actorReachesTenants(global, 'tenant-a', ['tenant-a', 'tenant-b'], 'admin:bulk_plans:create')
     ).toBe(true);
+  });
+});
+
+describe('tenant provisioning authority (the seven routes an automation machine runs on its own permission)', () => {
+  const machine = (permissions: string[], tenantScope = ['*']): AdminAuthContext => ({
+    userId: 'machine',
+    authMethod: 'machine_access_token',
+    roles: [],
+    tenantScope,
+    permissions,
+    globalPermissions: tenantScope.includes('*') ? permissions : [],
+  });
+
+  it('asks a global machine for the named permission instead of admitting any of them', () => {
+    // The permission-agnostic helper still admits this machine; the five routes do not.
+    const settingsOnly = machine(['admin:settings:write']);
+    expect(hasPlatformTenantManagementAuthority(settingsOnly)).toBe(true);
+    expect(hasTenantProvisioningAuthority(settingsOnly, 'admin:tenants:provision')).toBe(false);
+    expect(hasTenantProvisioningAuthority(machine([]), 'admin:tenants:provision')).toBe(false);
+    expect(
+      hasTenantProvisioningAuthority(
+        machine(['admin:tenants:provision']),
+        'admin:tenants:provision'
+      )
+    ).toBe(true);
+    expect(hasTenantProvisioningAuthority(machine(['admin:*']), 'admin:tenants:delete')).toBe(true);
+    expect(
+      hasTenantProvisioningAuthority(
+        machine(['admin:tenants:provision'], ['tenant-a']),
+        'admin:tenants:provision'
+      )
+    ).toBe(false);
+    expect(hasTenantProvisioningAuthority(undefined, 'admin:tenants:provision')).toBe(false);
+  });
+
+  it('cancelling a failed deletion is on the deletion permission: the lifecycle permissions and a tenant scope do not open it', () => {
+    // The handler asks the same helper as deletion does, with the deletion permission.
+    const del = 'admin:tenants:delete';
+    expect(hasTenantProvisioningAuthority(machine([del]), del)).toBe(true);
+    expect(hasTenantProvisioningAuthority(machine(['admin:*']), del)).toBe(true);
+    expect(
+      hasTenantProvisioningAuthority(
+        machine([
+          ADMIN_PERMISSIONS.TENANT_LIFECYCLE_STANDARD,
+          ADMIN_PERMISSIONS.TENANT_LIFECYCLE_RECOVERY,
+        ]),
+        del
+      )
+    ).toBe(false);
+    expect(hasTenantProvisioningAuthority(machine(['admin:tenants:provision']), del)).toBe(false);
+    expect(hasTenantProvisioningAuthority(machine([del], ['tenant-a']), del)).toBe(false);
+    // A tenant-scoped human admin (no global platform role) is refused.
+    expect(
+      hasTenantProvisioningAuthority(
+        {
+          userId: 'human',
+          authMethod: 'session',
+          roles: ['ar_tenant_admin'],
+          tenantScope: ['tenant-a'],
+          permissions: [del],
+        },
+        del
+      )
+    ).toBe(false);
+  });
+
+  it('tenant read: a global machine needs the provision permission; everyone else is as before', () => {
+    expect(hasTenantReadAuthority(machine(['admin:tenants:provision']))).toBe(true);
+    expect(hasTenantReadAuthority(machine(['admin:*']))).toBe(true);
+    expect(hasTenantReadAuthority(machine(['*']))).toBe(true);
+    // Refused: only the settings read, only delete, nothing, or a token limited to some tenants.
+    expect(hasTenantReadAuthority(machine(['admin:settings:read']))).toBe(false);
+    expect(hasTenantReadAuthority(machine(['admin:tenants:delete']))).toBe(false);
+    expect(hasTenantReadAuthority(machine([]))).toBe(false);
+    expect(hasTenantReadAuthority(machine(['admin:tenants:provision'], ['tenant-a']))).toBe(false);
+    expect(hasTenantReadAuthority(undefined)).toBe(false);
+    // Humans keep exactly what the permission-agnostic helper admits.
+    const human = (overrides: Partial<AdminAuthContext>): AdminAuthContext => ({
+      userId: 'human',
+      authMethod: 'session',
+      roles: [],
+      tenantScope: ['*'],
+      ...overrides,
+    });
+    for (const auth of [
+      human({ roles: ['ar_super_admin'], globalRoles: ['ar_super_admin'] }),
+      human({ roles: ['ar_super_admin'], tenantScope: ['tenant-a'] }),
+      human({ roles: ['custom'], globalRoles: ['custom'], globalPermissions: ['*'] }),
+      human({
+        roles: ['custom'],
+        globalRoles: ['custom'],
+        globalPermissions: ['admin:tenants:provision'],
+      }),
+      human({ roles: ['ar_tenant_admin'], tenantScope: ['tenant-a'] }),
+    ]) {
+      expect(hasTenantReadAuthority(auth)).toBe(hasPlatformTenantManagementAuthority(auth));
+    }
+  });
+
+  it('gives a human nothing for the permission, only for the global platform role', () => {
+    const human = (overrides: Partial<AdminAuthContext>): AdminAuthContext => ({
+      userId: 'human',
+      authMethod: 'session',
+      roles: [],
+      tenantScope: ['*'],
+      ...overrides,
+    });
+    expect(
+      hasTenantProvisioningAuthority(
+        human({
+          roles: ['custom'],
+          globalRoles: ['custom'],
+          permissions: ['*', 'admin:tenants:provision'],
+          globalPermissions: ['*', 'admin:tenants:provision'],
+        }),
+        'admin:tenants:provision'
+      )
+    ).toBe(false);
+    expect(
+      hasTenantProvisioningAuthority(
+        human({ roles: ['ar_super_admin'], globalRoles: ['ar_super_admin'] }),
+        'admin:tenants:provision'
+      )
+    ).toBe(true);
+    expect(
+      hasTenantProvisioningAuthority(
+        human({ roles: ['ar_super_admin'], tenantScope: ['tenant-a'] }),
+        'admin:tenants:provision'
+      )
+    ).toBe(false);
   });
 });

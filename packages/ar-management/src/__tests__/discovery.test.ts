@@ -1,9 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { Hono } from 'hono';
 import type { Env } from '@authrim/ar-lib-core';
+import { LOGIN_ENTRY_DEFAULTS, TenantDatabaseResolverError } from '@authrim/ar-lib-core';
 
 const mocked = vi.hoisted(() => {
   const state = {
+    failPresentationFor: null as string | null,
     tenants: [
       { id: 'default', tenant_code: 'default', name: 'Default Tenant', lifecycle_state: 'active' },
       { id: 'acme', tenant_code: 'acme', name: 'Acme Tenant', lifecycle_state: 'active' },
@@ -153,6 +155,12 @@ vi.mock('@authrim/ar-lib-core', async () => {
         return mocked.tenantAliasesResolveManyMock(input);
       }
     },
+    getTenantSettingsDocument: (...args: unknown[]) => {
+      if (mocked.state.failPresentationFor === args[1]) {
+        throw new Error('presentation_unavailable');
+      }
+      return (actual.getTenantSettingsDocument as (...a: unknown[]) => unknown)(...args);
+    },
     resolveTenantDatabaseSourceFromRegistry: mocked.tenantStoreResolveMock,
     resolveTenantCandidatesFromEmailDomain: mocked.discoveryCandidatesMock,
     CanonicalRuntimeUserStore: class {
@@ -183,6 +191,7 @@ import {
   postDiscoveryGrantHandler,
   postDiscoveryGrantVerifyHandler,
   postDiscoveryHandler,
+  normalizeDiscoveryMethods,
 } from '../discovery';
 
 function createMockKV(data: Record<string, string> = {}): KVNamespace {
@@ -493,6 +502,32 @@ describe('discovery API', () => {
     expect(body.ui.title_text).toBe('Find your workspace');
   });
 
+  it('serves a tenant discovery theme of auto over a platform theme', async () => {
+    const kv = createMockKV({
+      'settings:platform:tenant-discovery-ui': JSON.stringify({
+        'tenant-discovery-ui.theme': 'dark',
+      }),
+      'settings:tenant:acme:tenant-discovery-ui': JSON.stringify({
+        'tenant-discovery-ui.override_enabled': true,
+        'tenant-discovery-ui.theme': 'auto',
+      }),
+    });
+    const { app, env } = createDiscoveryApp({ SETTINGS: kv });
+
+    const response = await app.request(
+      'https://acme.auth.example.com/api/auth/discovery',
+      {
+        method: 'GET',
+        headers: { 'X-Forwarded-Host': 'acme.auth.example.com' },
+      },
+      env
+    );
+
+    expect(response.status).toBe(200);
+    const body = await response.json<{ ui: { theme: string } }>();
+    expect(body.ui.theme).toBe('auto');
+  });
+
   it('resolves tenant codes through Lookup and revalidates the runtime route', async () => {
     const tenantAdapter = createMockAdapter({
       queryOne: (sql, params) =>
@@ -656,6 +691,115 @@ describe('discovery API', () => {
     expect(body.config.selection_policy).toBe('manual_only');
   });
 
+  describe('login entry mode on a tenant host', () => {
+    async function tenantConfig(
+      envOverrides: Partial<Env>,
+      host = 'acme.auth.example.com'
+    ): Promise<{ is_common_entry_host: boolean; config: Record<string, unknown> }> {
+      const { app, env } = createDiscoveryApp(envOverrides);
+      const response = await app.request(
+        `https://${host}/api/auth/discovery`,
+        { method: 'GET', headers: { 'X-Forwarded-Host': host } },
+        env
+      );
+      expect(response.status).toBe(200);
+      return response.json();
+    }
+
+    it('keeps today’s defaults when nothing is set', async () => {
+      const body = await tenantConfig({});
+      expect(body.is_common_entry_host).toBe(false);
+      expect(body.config.mode).toBe('discovery_optional');
+      expect(body.config.require_common_discovery_before_login).toBe(true);
+    });
+
+    it('gives a tenant without an override the platform value, a tenant created later too', async () => {
+      const SETTINGS = createMockKV({
+        'settings:platform:login-entry': JSON.stringify({ 'login-entry.mode': 'tenant_only' }),
+        // The empty record a new tenant is seeded with.
+        'settings:tenant:acme:login-entry': JSON.stringify({}),
+      });
+      expect((await tenantConfig({ SETTINGS })).config.mode).toBe('tenant_only');
+      expect((await tenantConfig({ SETTINGS }, 'beta.auth.example.com')).config.mode).toBe(
+        'tenant_only'
+      );
+    });
+
+    it('falls back to the environment variables, and a stored platform value overrides them', async () => {
+      const fromEnv = await tenantConfig({
+        LOGIN_ENTRY_MODE: 'tenant_only',
+        LOGIN_ENTRY_REQUIRE_COMMON_DISCOVERY_BEFORE_LOGIN: 'false',
+      } as Partial<Env>);
+      expect(fromEnv.config.mode).toBe('tenant_only');
+      expect(fromEnv.config.require_common_discovery_before_login).toBe(false);
+
+      const overridden = await tenantConfig({
+        LOGIN_ENTRY_MODE: 'tenant_only',
+        SETTINGS: createMockKV({
+          'settings:platform:login-entry': JSON.stringify({
+            'login-entry.mode': 'discovery_optional',
+          }),
+        }),
+      } as Partial<Env>);
+      expect(overridden.config.mode).toBe('discovery_optional');
+    });
+
+    it('reads the boolean environment variables strictly: only true/1/false/0, else the default', async () => {
+      const cases: [string, boolean][] = [
+        ['treu', true],
+        ['yes', true],
+        ['', true],
+        ['FALSE', false],
+        [' 1 ', true],
+        [' 0 ', false],
+        ['TRUE', true],
+      ];
+      for (const [value, expected] of cases) {
+        for (const [envKey, field] of [
+          [
+            'LOGIN_ENTRY_REQUIRE_COMMON_DISCOVERY_BEFORE_LOGIN',
+            'require_common_discovery_before_login',
+          ],
+          [
+            'LOGIN_ENTRY_REDIRECT_TENANT_DISCOVER_TO_COMMON_ENTRY',
+            'redirect_tenant_discover_to_common_entry',
+          ],
+          [
+            'LOGIN_ENTRY_REDIRECT_DEFAULT_LOGIN_TO_DISCOVERY',
+            'redirect_default_login_to_discovery',
+          ],
+        ] as const) {
+          const body = await tenantConfig(Object.fromEntries([[envKey, value]]));
+          expect(body.config[field], `${envKey}=${JSON.stringify(value)}`).toBe(expected);
+        }
+      }
+    });
+
+    it('lets a tenant with override_enabled use its own record; keys it does not set follow the environment', async () => {
+      const SETTINGS = createMockKV({
+        'settings:platform:login-entry': JSON.stringify({ 'login-entry.mode': 'tenant_only' }),
+        'settings:tenant:acme:login-entry': JSON.stringify({
+          'login-entry.override_enabled': true,
+          'login-entry.mode': 'discovery_optional',
+        }),
+      });
+      const body = await tenantConfig({
+        SETTINGS,
+        LOGIN_ENTRY_MODE: 'tenant_only',
+        LOGIN_ENTRY_REQUIRE_COMMON_DISCOVERY_BEFORE_LOGIN: 'false',
+      } as Partial<Env>);
+      // The tenant's own mode wins over both the platform value and the variable...
+      expect(body.config.mode).toBe('discovery_optional');
+      // ...and a key it leaves unset falls to the variable (the platform record is not consulted).
+      expect(body.config.require_common_discovery_before_login).toBe(false);
+    });
+
+    it('ignores an invalid environment value', async () => {
+      const body = await tenantConfig({ LOGIN_ENTRY_MODE: 'everything' } as Partial<Env>);
+      expect(body.config.mode).toBe('discovery_optional');
+    });
+  });
+
   it('returns active tenant candidates when WAYF is enabled', async () => {
     const kv = createMockKV({
       'settings:platform:login-entry': JSON.stringify({
@@ -690,6 +834,212 @@ describe('discovery API', () => {
       tenant_id: 'acme',
       display_name: 'Acme Tenant',
       source: 'wayf',
+    });
+  });
+
+  describe('common entry with tenants that cannot be resolved', () => {
+    function failStoreFor(tenantIds: string[], quarantined = false) {
+      const healthy = mocked.tenantStoreResolveMock.getMockImplementation() as (
+        env: Env,
+        input: { tenantId: string }
+      ) => Promise<unknown>;
+      mocked.tenantStoreResolveMock.mockImplementation(
+        async (env: Env, input: { tenantId: string }) => {
+          if (tenantIds.includes(input.tenantId)) {
+            throw quarantined
+              ? new TenantDatabaseResolverError('quarantined_route', 'tenant is quarantined')
+              : new Error('tenant_store_unavailable');
+          }
+          return healthy(env, input);
+        }
+      );
+    }
+    function storeLookups(): string[] {
+      const calls = mocked.tenantStoreResolveMock.mock.calls as unknown as Array<
+        Array<{ tenantId: string }>
+      >;
+      return calls.map(([, input]) => input.tenantId);
+    }
+    const WAYF = {
+      'settings:platform:login-entry': JSON.stringify({
+        'login-entry.discovery_methods': '["wayf"]',
+      }),
+    };
+    async function commonConfig(settings: Record<string, string> = WAYF) {
+      const { app, env } = createDiscoveryApp({ SETTINGS: createMockKV(settings) });
+      const response = await app.request(
+        'https://login.example.com/api/auth/discovery',
+        { method: 'GET', headers: { 'X-Forwarded-Host': 'login.example.com' } },
+        env
+      );
+      const body: {
+        is_common_entry_host: boolean;
+        wayf_candidates?: Array<{ tenant_id: string }>;
+        single_active_tenant_candidate?: { tenant_id: string };
+      } = await response.json();
+      return { status: response.status, body };
+    }
+
+    it('skips an unresolvable tenant in the WAYF list instead of failing the page', async () => {
+      failStoreFor(['beta']);
+      const { status, body } = await commonConfig();
+      expect(status).toBe(200);
+      expect(body.is_common_entry_host).toBe(true);
+      expect(body.wayf_candidates?.map((candidate) => candidate.tenant_id)).toEqual([
+        'acme',
+        'default',
+      ]);
+    });
+
+    it('counts only tenants that resolved as active for "exactly one tenant"', async () => {
+      mocked.tenantAliasesResolveManyMock.mockResolvedValue([
+        { tenantId: 'acme', routeProjection: discoveryRouteProjection('acme') },
+        { tenantId: 'beta', routeProjection: discoveryRouteProjection('beta') },
+      ]);
+      // acme is simply not an active row: only beta counts, and nothing is unknown.
+      const all = mocked.state.tenants;
+      mocked.state.tenants = all.filter((tenant) => tenant.id !== 'acme');
+      try {
+        const one = await commonConfig();
+        expect(one.status).toBe(200);
+        expect(one.body.single_active_tenant_candidate?.tenant_id).toBe('beta');
+      } finally {
+        mocked.state.tenants = all;
+      }
+
+      failStoreFor(['acme', 'beta']);
+      const none = await commonConfig();
+      expect(none.status).toBe(200);
+      expect(none.body.single_active_tenant_candidate).toBeUndefined();
+    });
+
+    it('a quarantined tenant is unknown, not absent: no single-tenant shortcut, page stays up', async () => {
+      mocked.tenantAliasesResolveManyMock.mockResolvedValue([
+        { tenantId: 'acme', routeProjection: discoveryRouteProjection('acme') },
+        { tenantId: 'beta', routeProjection: discoveryRouteProjection('beta') },
+      ]);
+      failStoreFor(['acme'], true);
+      const { status, body } = await commonConfig();
+      expect(status).toBe(200);
+      expect(body.single_active_tenant_candidate).toBeUndefined();
+      expect(body.wayf_candidates?.map((candidate) => candidate.tenant_id)).toEqual(['beta']);
+    });
+
+    it('an alias route that is ahead of the store is left out, incomplete, no shortcut', async () => {
+      const ahead = discoveryRouteProjection('acme');
+      mocked.tenantAliasesResolveManyMock.mockResolvedValue([
+        {
+          tenantId: 'acme',
+          routeProjection: { ...ahead, tenantRouteGeneration: 9 },
+        },
+        { tenantId: 'beta', routeProjection: discoveryRouteProjection('beta') },
+      ]);
+      const { status, body } = await commonConfig();
+      expect(status).toBe(200);
+      expect(body.single_active_tenant_candidate).toBeUndefined();
+      expect(body.wayf_candidates?.map((candidate) => candidate.tenant_id)).toEqual(['beta']);
+    });
+
+    it('any other failure keeps the page up but never offers "the only tenant"', async () => {
+      mocked.tenantAliasesResolveManyMock.mockResolvedValue([
+        { tenantId: 'acme', routeProjection: discoveryRouteProjection('acme') },
+        { tenantId: 'beta', routeProjection: discoveryRouteProjection('beta') },
+      ]);
+      failStoreFor(['acme']);
+      const { status, body } = await commonConfig();
+      expect(status).toBe(200);
+      expect(body.single_active_tenant_candidate).toBeUndefined();
+      expect(body.wayf_candidates?.map((candidate) => candidate.tenant_id)).toEqual(['beta']);
+    });
+
+    it('treats a tenant whose row is gone as not active (its lookup still runs)', async () => {
+      // beta stays in the alias list; only its database row is gone.
+      const all = mocked.state.tenants;
+      mocked.state.tenants = all.filter((tenant) => tenant.id !== 'beta');
+      mocked.tenantAliasesResolveManyMock.mockResolvedValue(
+        ['acme', 'beta', 'default'].map((tenantId) => ({
+          tenantId,
+          routeProjection: discoveryRouteProjection(tenantId),
+        }))
+      );
+      try {
+        const { status, body } = await commonConfig();
+        expect(status).toBe(200);
+        expect(storeLookups()).toContain('beta');
+        expect(body.wayf_candidates?.map((candidate) => candidate.tenant_id)).toEqual([
+          'acme',
+          'default',
+        ]);
+      } finally {
+        mocked.state.tenants = all;
+      }
+    });
+
+    it('quarantine warnings never crowd out a later error log', async () => {
+      const lines: string[] = [];
+      const spy = vi.spyOn(console, 'log').mockImplementation((line: unknown) => {
+        lines.push(String(line));
+      });
+      const spyErr = vi.spyOn(console, 'error').mockImplementation((line: unknown) => {
+        lines.push(String(line));
+      });
+      const spyWarn = vi.spyOn(console, 'warn').mockImplementation((line: unknown) => {
+        lines.push(String(line));
+      });
+      try {
+        const ids = Array.from({ length: 300 }, (_, index) => `gone-${index}`);
+        mocked.tenantAliasesResolveManyMock.mockResolvedValue([
+          ...ids.map((tenantId) => ({
+            tenantId,
+            routeProjection: discoveryRouteProjection(tenantId),
+          })),
+          { tenantId: 'fresh-broken', routeProjection: discoveryRouteProjection('fresh-broken') },
+        ]);
+        failStoreFor(ids, true);
+        await commonConfig();
+
+        failStoreFor(['fresh-broken']);
+        const { status } = await commonConfig();
+        expect(status).toBe(200);
+        expect(
+          lines.some((line) => line.includes('"level":"error"') && line.includes('fresh-broken'))
+        ).toBe(true);
+      } finally {
+        spy.mockRestore();
+        spyErr.mockRestore();
+        spyWarn.mockRestore();
+      }
+    });
+
+    it('reads the environment once per request and shares it between the shortcut and the list', async () => {
+      mocked.tenantAliasesResolveManyMock.mockResolvedValue([
+        { tenantId: 'beta', routeProjection: discoveryRouteProjection('beta') },
+      ]);
+      const { body } = await commonConfig();
+      expect(body.single_active_tenant_candidate?.tenant_id).toBe('beta');
+      expect(body.wayf_candidates?.map((candidate) => candidate.tenant_id)).toEqual(['beta']);
+      const aliasCalls = mocked.tenantAliasesResolveManyMock.mock.calls as unknown as Array<
+        Array<{ index?: { aliasKind?: string } }>
+      >;
+      expect(
+        aliasCalls.filter(([input]) => input?.index?.aliasKind === 'environment_tenant')
+      ).toHaveLength(1);
+      expect(storeLookups().filter((id) => id === 'beta')).toHaveLength(1);
+    });
+
+    it('a tenant dropped while building the list removes the single-tenant shortcut', async () => {
+      mocked.tenantAliasesResolveManyMock.mockResolvedValue([
+        { tenantId: 'acme', routeProjection: discoveryRouteProjection('acme') },
+      ]);
+      mocked.state.failPresentationFor = 'acme';
+      try {
+        const { status, body } = await commonConfig();
+        expect(status).toBe(200);
+        expect(body.wayf_candidates).toEqual([]);
+        expect(body.single_active_tenant_candidate).toBeUndefined();
+      } finally {
+        mocked.state.failPresentationFor = null;
+      }
     });
   });
 
@@ -1292,5 +1642,66 @@ describe('discovery API', () => {
     expect(body.valid).toBe(true);
     expect(body.tenant_id).toBe('acme');
     expect(body.target_url).toBe('https://login.acme.example.com/login');
+  });
+
+  it('verifies a grant when the Login UI added the visitor’s language to the address', async () => {
+    const { app, env } = createDiscoveryApp();
+    const createResponse = await app.request(
+      'https://auth.example.com/api/auth/discovery/grant',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Forwarded-Host': 'auth.example.com' },
+        body: JSON.stringify({
+          tenant_id: 'acme',
+          expected_tenant_id: 'acme',
+          return_to: 'https://login.acme.example.com/login',
+        }),
+      },
+      env
+    );
+    const created: { grant: string } = await createResponse.json();
+
+    const verify = (currentUrl: string) =>
+      app.request(
+        'https://login.acme.example.com/api/auth/discovery/grant/verify',
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Authrim-Original-Host': 'login.acme.example.com',
+          },
+          body: JSON.stringify({ grant: created.grant, current_url: currentUrl }),
+        },
+        env
+      );
+
+    expect((await verify('https://login.acme.example.com/login?lang=ja')).status).toBe(200);
+    // Duplicated and percent-encoded `lang` are ignored too; everything else must match exactly.
+    expect((await verify('https://login.acme.example.com/login?lang=ja&lang=fr')).status).toBe(200);
+    expect((await verify('https://login.acme.example.com/login?%6Cang=ja')).status).toBe(200);
+    expect((await verify('https://login.acme.example.com/login?lang=ja&x=1')).status).toBe(400);
+    expect((await verify('https://login.acme.example.com/login?lang%3Dja&x=1')).status).toBe(400);
+    // Any other change of the address is still refused.
+    expect((await verify('https://login.acme.example.com/login?x=1')).status).toBe(400);
+  });
+});
+
+describe('the default discovery methods', () => {
+  it('are the catalog default, so the inherited value the Settings API shows is what runs', () => {
+    const catalog = JSON.parse(LOGIN_ENTRY_DEFAULTS['login-entry.discovery_methods']) as string[];
+    expect(normalizeDiscoveryMethods(undefined)).toEqual(catalog);
+    expect(normalizeDiscoveryMethods('')).toEqual(catalog);
+    expect(normalizeDiscoveryMethods('not json')).toEqual(catalog);
+    expect(normalizeDiscoveryMethods('{"a":1}')).toEqual(catalog);
+    // The chooser is not on by default.
+    expect(catalog).not.toContain('wayf');
+  });
+
+  it('keep what a stored list names, dropping names that are not methods', () => {
+    expect(normalizeDiscoveryMethods('["wayf","bogus","email_exact"]')).toEqual([
+      'wayf',
+      'email_exact',
+    ]);
+    expect(normalizeDiscoveryMethods('[]')).toEqual([]);
   });
 });

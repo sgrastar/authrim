@@ -70,8 +70,8 @@ export interface ResourceContext {
   type?: string;
   /** Resource owner ID */
   owner_id?: string;
-  /** Organization ID */
-  org_id?: string;
+  /** The group the resource belongs to (a group-scoped role assignment holds for it) */
+  group_id?: string;
   /** Additional attributes for ABAC */
   attributes?: Record<string, unknown>;
 }
@@ -120,6 +120,71 @@ export interface CheckApiRequest {
 }
 
 /**
+ * The two Check API contracts.
+ *
+ * - `server`: a server credential (a `chk_` API key or the policy service secret). It may ask
+ *   about any subject of its tenant and pass the evaluation material itself (`resource_context`,
+ *   `rebac`): the caller is a trusted backend that owns that material.
+ * - `self`: an end-user access token. The subject is the token's own account (bound by the policy
+ *   service, never taken from the body), and the request carries only `permission` (the resource
+ *   type, optional id and action). The resource's owner, group and attributes are resolved by the
+ *   service (see ResourceContextResolver); nothing the caller writes can grant it access.
+ */
+export type CheckContract = 'server' | 'self';
+
+/**
+ * What a resource context resolver is asked: the resource of a self-contract check.
+ */
+export interface ResourceContextLookup {
+  tenantId: string;
+  /** The resource type of the permission (`documents` in `documents:doc_1:read`) */
+  resourceType: string;
+  /** The resource id, for an ID-level permission */
+  resourceId?: string;
+  /**
+   * The action asked for (`read` in `documents:doc_1:read`): a resolver may name a different
+   * relation per action, or none for an action no relation grants.
+   */
+  action: string;
+  /** The subject the check is for (the token's account) */
+  subjectId: string;
+  /** The client the access token was issued to, when known */
+  clientId?: string;
+}
+
+/**
+ * The material a resolver found for a resource (each field optional; none found is `null`).
+ */
+export interface ResolvedResourceContext {
+  /**
+   * The resource's owner. For a self-contract check it never grants by itself (no owner
+   * shortcut): it is material for the tenant's attribute-based rules, which decide per action.
+   */
+  owner_id?: string;
+  group_id?: string;
+  attributes?: Record<string, unknown>;
+  /**
+   * The relationship that would grant this permission on this resource, for a tenant that turns
+   * ReBAC on: the ReBAC service decides it for the bound subject as for any check, with the
+   * tenant's relation definitions (computed relations, declared tuple-to-userset paths,
+   * exclusion) and group usersets; a membership it cannot confirm denies, uncached.
+   */
+  rebac?: { relation: string; object_type: string; object_id: string };
+}
+
+/**
+ * Resolves the owner, group and attributes of a resource for self-contract checks, server-side.
+ *
+ * It returns `null` when it knows nothing about the resource: the check then runs without a
+ * resource context (no ownership grant, no group-scoped role match, no resource attributes), so
+ * no allow can come from material that could not be resolved. A resolver that throws is treated
+ * the same way.
+ */
+export interface ResourceContextResolver {
+  resolve(lookup: ResourceContextLookup): Promise<ResolvedResourceContext | null>;
+}
+
+/**
  * Batch check request
  */
 export interface BatchCheckRequest {
@@ -136,7 +201,7 @@ export interface BatchCheckRequest {
 /**
  * Resolution method - how the permission was resolved
  */
-export type ResolvedVia = 'direct' | 'role' | 'rebac' | 'id_level' | 'computed';
+export type ResolvedVia = 'direct' | 'role' | 'group_role' | 'rebac' | 'id_level' | 'computed';
 
 /**
  * Final decision
@@ -325,9 +390,10 @@ export type WSServerMessage =
 // =============================================================================
 
 /**
- * Allowed operations for API key
+ * Allowed operations for API key. `resources` registers resources for self-contract checks
+ * (/api/check/resources); it is never in the default set.
  */
-export type CheckApiOperation = 'check' | 'batch' | 'subscribe';
+export type CheckApiOperation = 'check' | 'batch' | 'subscribe' | 'resources';
 
 /**
  * Rate limit tier
@@ -471,9 +537,9 @@ export interface AttributeRepository {
 /** A role assignment as attribute-based rules see it. */
 export interface PolicySubjectRole {
   name: string;
-  /** Where the assignment applies: everywhere, one organization, or one resource. */
-  scope: 'global' | 'org' | 'resource';
-  /** The organization or resource of a scoped assignment (e.g. 'org:org_123'). */
+  /** Where the assignment applies: everywhere, the tenant, one group's resources, or one resource. */
+  scope: 'global' | 'tenant' | 'group' | 'resource';
+  /** The group or resource of a scoped assignment (e.g. 'group:grp_123'). */
   scopeTarget?: string;
   /** When the assignment ends (UNIX milliseconds). */
   expiresAt?: number;
@@ -484,6 +550,16 @@ export interface PolicyEvaluationContext {
   subjectId: string;
   /** The subject's active role assignments in the tenant, with their scope (for role conditions) */
   subjectRoles?: PolicySubjectRole[];
+  /**
+   * Ids of the subject's effective groups (direct memberships and their ancestors), for group
+   * conditions. Undefined: the memberships are unknown (not "none"), so no group condition is met.
+   */
+  subjectGroupIds?: string[];
+  /**
+   * Groups whose membership is not known (neither in `subjectGroupIds` nor known not to be): a
+   * group condition naming one is not met, and rules that name one are not used.
+   */
+  subjectUnknownGroupIds?: string[];
   /** Subject's verified attributes */
   verifiedAttributes: VerifiedAttributeForCheck[];
   /** Resource type */
@@ -492,8 +568,8 @@ export interface PolicyEvaluationContext {
   resourceId?: string;
   /** Resource owner ID (optional) */
   resourceOwnerId?: string;
-  /** Resource organization ID (optional) */
-  resourceOrgId?: string;
+  /** The groups the resource belongs to (optional) */
+  resourceGroupIds?: string[];
   /** Resource attributes (optional) */
   resourceAttributes?: Record<string, unknown>;
   /** Action being performed */
@@ -528,11 +604,22 @@ export interface PolicyEvaluationResult {
 export interface PolicyEvaluator {
   /** Evaluate policy for the given context */
   evaluate(context: PolicyEvaluationContext): PolicyEvaluationResult;
+  /**
+   * The rules read the subject's groups (a group condition): they are not evaluated when the
+   * subject's groups could not be read.
+   */
+  usesSubjectGroups?: boolean;
 }
 
 /**
+ * How long the policy service may keep evaluating a tenant's rules as it read them (its per-isolate
+ * rule cache): a rule disabled less than this ago may still decide checks.
+ */
+export const TENANT_POLICY_RULES_CACHE_TTL_MS = 60_000;
+
+/**
  * How a tenant's permission checks use attribute-based policy, as its settings decide
- * (`feature.enable_abac`, `enable_verified_attributes`, `enable_custom_rules`,
+ * (`feature.enable_abac` turns the tenant's custom rules on; `enable_verified_attributes`,
  * `enable_policy_logging`).
  */
 export interface TenantPolicySettings {
@@ -540,6 +627,11 @@ export interface TenantPolicySettings {
   abac: boolean;
   /** Load the subject's verified attributes for the evaluator */
   verifiedAttributes: boolean;
+  /**
+   * Evaluate a request's relationship check (`feature.enable_rebac`). Unset is off: a request's
+   * `rebac` is then not evaluated.
+   */
+  rebac?: boolean;
   /** Log each decision */
   logDecisions: boolean;
   /** The tenant's rules (its custom rules), when attribute-based policy is on */

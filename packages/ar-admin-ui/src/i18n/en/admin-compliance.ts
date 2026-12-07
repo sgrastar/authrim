@@ -47,9 +47,6 @@ const adminCompliance = {
 	admin_compliance_fact_user_mfa:
 		'{with:number} of {total:number} users ({percent:number}%) have a passkey or TOTP',
 	admin_compliance_fact_rbac: '{roles:number} roles · {users:number} users with a role',
-
-	// MFA
-	admin_compliance_mfa: 'Multi-factor authentication',
 	admin_compliance_mfa_admins: 'Admins with a passkey',
 	admin_compliance_mfa_users: 'Users with MFA',
 	admin_compliance_mfa_passkey: 'Passkey',
@@ -58,7 +55,6 @@ const adminCompliance = {
 	admin_compliance_mfa_enforcement: 'Required at sign-in',
 	admin_compliance_mfa_enforced_yes: 'Yes',
 	admin_compliance_mfa_enforced_no: 'No',
-	admin_compliance_audit_log: 'Audit log',
 	admin_compliance_audit_event_retention: 'Event log retention',
 	admin_compliance_audit_pii_retention: 'PII log retention',
 	admin_compliance_access_control: 'Access control',
@@ -72,10 +68,10 @@ const adminCompliance = {
 	admin_compliance_review_scope: 'Who is reviewed',
 	admin_compliance_scope_all_users: 'Every active user',
 	admin_compliance_scope_role: 'Holders of a role',
-	admin_compliance_scope_organization: 'Members of an organization',
+	admin_compliance_scope_group: 'Members of a group',
 	admin_compliance_scope_inactive_users: 'Users who have not signed in',
 	admin_compliance_scope_value_role: 'Role ID',
-	admin_compliance_scope_value_organization: 'Organization ID',
+	admin_compliance_scope_value_group: 'Group ID',
 	admin_compliance_inactive_days: 'Not signed in for (days)',
 	admin_compliance_due_date: 'Due date',
 	admin_compliance_review_status_pending: 'Pending',
@@ -102,7 +98,7 @@ const adminCompliance = {
 	admin_compliance_item_decision: 'Decision',
 	admin_compliance_item_applied: 'Applied',
 	admin_compliance_access_role: 'Role {value:string}',
-	admin_compliance_access_organization: 'Organization {value:string}',
+	admin_compliance_access_group: 'Group {value:string}',
 	admin_compliance_access_account: 'Account',
 	admin_compliance_decision_approved: 'Keep',
 	admin_compliance_decision_revoked: 'Revoke',
@@ -245,8 +241,7 @@ const adminCompliance = {
 	admin_compliance_category_access_tokens: 'Access tokens',
 
 	admin_compliance_cancel: 'Cancel',
-	admin_compliance_save: 'Save',
-	admin_compliance_close: 'Close'
+	admin_compliance_save: 'Save'
 } as const;
 
 export default adminCompliance;

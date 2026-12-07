@@ -1,7 +1,15 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-vi.mock('$env/dynamic/public', () => ({ env: {} }));
-vi.mock('$env/dynamic/private', () => ({ env: {} }));
+vi.mock('$app/env/public', () => ({
+	PUBLIC_API_PROXY_BACKEND_URL: '',
+	PUBLIC_API_BASE_URL: '',
+	PUBLIC_AUTHRIM_ISSUER: '',
+	PUBLIC_HUMAN_VERIFICATION_PROVIDER: ''
+}));
+vi.mock('$app/env/private', () => ({
+	EMAIL_VERIFICATION_ORIGIN_TRIAL_TOKENS: undefined,
+	EMAIL_VERIFICATION_ORIGIN_TRIAL_TOKEN: undefined
+}));
 
 function createAuthenticationMethodsResponse(
 	provider: 'turnstile' | 'hcaptcha' | 'recaptcha' = 'turnstile',
@@ -90,7 +98,7 @@ async function runAuthPageRequest(options: {
 describe('Login UI proxy hooks', () => {
 	beforeEach(async () => {
 		const { clearAuthenticationMethodsServerCache } =
-			await import('$lib/server/authentication-methods-cache');
+			await import('#lib/server/authentication-methods-cache.js');
 		clearAuthenticationMethodsServerCache();
 		vi.clearAllMocks();
 	});
@@ -118,7 +126,7 @@ describe('Login UI proxy hooks', () => {
 				authenticationMethods: {
 					ui: {
 						theme: 'dark',
-						pageTemplate: { backgroundColor: '#112233' }
+						pageTemplate: { darkColors: { background: '#112233' } }
 					}
 				}
 			},
@@ -195,6 +203,26 @@ describe('Login UI proxy hooks', () => {
 		});
 
 		expect(event.locals).toMatchObject({ locale: 'de' });
+	});
+
+	it('picks ja for a Japanese browser header that also lists en and fr', async () => {
+		const { localeHandle } = await import('../hooks.server');
+		for (const header of ['ja', 'ja,en-US;q=0.9,fr;q=0.1', 'ja-JP,ja;q=0.9,fr;q=0.8']) {
+			const url = new URL('https://t1.example.com/error?error=invalid_request');
+			const event = {
+				request: new Request(url, { headers: { 'Accept-Language': header } }),
+				url,
+				locals: {},
+				cookies: { get: () => undefined, set: vi.fn() }
+			};
+
+			await localeHandle({
+				event: event as never,
+				resolve: async () => new Response('ok')
+			});
+
+			expect(event.locals, header).toMatchObject({ locale: 'ja' });
+		}
 	});
 
 	it('does not read the removed legacy lang cookie', async () => {
@@ -534,7 +562,7 @@ describe('Login UI proxy hooks', () => {
 
 	it('redirects direct Account Page requests on the Login UI host to the public API origin', async () => {
 		const { getAccountPageCanonicalRedirectUrl } =
-			await import('$lib/server/account-canonical-url');
+			await import('#lib/server/account-canonical-url.js');
 		const request = new Request('https://login.example.com/account/security?tab=passkeys');
 		const event = {
 			request,
@@ -550,7 +578,7 @@ describe('Login UI proxy hooks', () => {
 
 	it('uses the request Host header when the runtime URL has already been normalized', async () => {
 		const { getAccountPageCanonicalRedirectUrl } =
-			await import('$lib/server/account-canonical-url');
+			await import('#lib/server/account-canonical-url.js');
 		const request = new Request('https://first.example.com/account/security', {
 			headers: {
 				host: 'login.example.com'
@@ -570,7 +598,7 @@ describe('Login UI proxy hooks', () => {
 
 	it('keeps router-proxied Account Page requests on their original tenant host', async () => {
 		const { getAccountPageCanonicalRedirectUrl } =
-			await import('$lib/server/account-canonical-url');
+			await import('#lib/server/account-canonical-url.js');
 		const request = new Request('https://phase9-ar-login-ui.example.workers.dev/account/security', {
 			headers: {
 				'x-authrim-original-host': 'second.example.com'
@@ -590,7 +618,7 @@ describe('Login UI proxy hooks', () => {
 
 	it('redirects direct Account Page requests even when the original host header repeats the request host', async () => {
 		const { getAccountPageCanonicalRedirectUrl } =
-			await import('$lib/server/account-canonical-url');
+			await import('#lib/server/account-canonical-url.js');
 		const request = new Request('https://login.example.com/account/security', {
 			headers: {
 				'x-authrim-original-host': 'login.example.com'
@@ -610,7 +638,7 @@ describe('Login UI proxy hooks', () => {
 
 	it('keeps Account Page requests already on the public API origin', async () => {
 		const { getAccountPageCanonicalRedirectUrl } =
-			await import('$lib/server/account-canonical-url');
+			await import('#lib/server/account-canonical-url.js');
 		const request = new Request('https://first.example.com/account');
 		const event = {
 			request,
@@ -641,7 +669,7 @@ describe('Login UI proxy hooks', () => {
 
 	it('uses the short-lived login tenant cookie for proxied auth requests', async () => {
 		const { getForwardedHost } = await import('../hooks.server');
-		const { LOGIN_TENANT_HOST_COOKIE } = await import('$lib/discovery-session');
+		const { LOGIN_TENANT_HOST_COOKIE } = await import('#lib/discovery-session.js');
 		const event = {
 			request: new Request('https://login.example.com/api/auth/authentication-methods'),
 			url: new URL('https://login.example.com/api/auth/authentication-methods'),
@@ -660,7 +688,7 @@ describe('Login UI proxy hooks', () => {
 
 	it('uses the login tenant cookie before a router-provided Login UI original host', async () => {
 		const { getForwardedHost } = await import('../hooks.server');
-		const { LOGIN_TENANT_HOST_COOKIE } = await import('$lib/discovery-session');
+		const { LOGIN_TENANT_HOST_COOKIE } = await import('#lib/discovery-session.js');
 		const event = {
 			request: new Request('https://login.example.com/api/auth/authentication-methods', {
 				headers: { 'x-authrim-original-host': 'login.example.com' }
@@ -681,7 +709,7 @@ describe('Login UI proxy hooks', () => {
 
 	it('keeps the router-selected tenant host despite a stale shared-login cookie', async () => {
 		const { getForwardedHost } = await import('../hooks.server');
-		const { LOGIN_TENANT_HOST_COOKIE } = await import('$lib/discovery-session');
+		const { LOGIN_TENANT_HOST_COOKIE } = await import('#lib/discovery-session.js');
 		const event = {
 			request: new Request('https://login.example.com/login', {
 				headers: { 'x-authrim-original-host': 'first.test.authrim.com' }
@@ -702,7 +730,7 @@ describe('Login UI proxy hooks', () => {
 
 	it('preserves tenant selection on a shared login host proxied to an internal Worker host', async () => {
 		const { getForwardedHost } = await import('../hooks.server');
-		const { LOGIN_TENANT_HOST_COOKIE } = await import('$lib/discovery-session');
+		const { LOGIN_TENANT_HOST_COOKIE } = await import('#lib/discovery-session.js');
 		const event = {
 			request: new Request(
 				'https://login-worker.example.workers.dev/api/auth/authentication-methods',
@@ -864,22 +892,36 @@ describe('Login UI proxy hooks', () => {
 		expect(shouldResolveLoginChallengeThemeTarget('/login')).toBe(true);
 		expect(shouldResolveLoginChallengeThemeTarget('/signup')).toBe(true);
 		expect(shouldResolveLoginChallengeThemeTarget('/account')).toBe(false);
+		// Dark mode opens on the background set for dark mode; the light one is not used there.
 		expect(
 			resolveInitialLoginUIAppearance({
 				ui: {
 					theme: 'dark',
-					pageTemplate: { backgroundColor: '#112233' }
+					pageTemplate: { backgroundColor: '#112233', darkColors: { background: '#223344' } }
 				}
 			} as never)
-		).toEqual({ background: '#112233', colorScheme: 'dark' });
+		).toEqual({ background: '#223344', colorScheme: 'dark' });
+		expect(
+			resolveInitialLoginUIAppearance({
+				ui: { theme: 'dark', pageTemplate: { backgroundColor: '#112233' } }
+			} as never)
+		).toEqual({ background: '#0a0a0b', colorScheme: 'dark' });
+		expect(
+			resolveInitialLoginUIAppearance({
+				ui: {
+					theme: 'auto',
+					pageTemplate: { backgroundColor: '#112233', darkColors: { background: '#223344' } }
+				}
+			} as never)
+		).toEqual({ background: '#112233', colorScheme: 'light dark', darkBackground: '#223344' });
 		// Without a configured colour: the page background of the theme template in the mode
-		// (Meridian when none is set), as app.css paints it.
+		// (Clean when none is set), as app.css paints it.
 		expect(resolveInitialLoginUIAppearance(null)).toEqual({
-			background: '#eef1f6',
+			background: '#ffffff',
 			colorScheme: 'light'
 		});
 		expect(resolveInitialLoginUIAppearance(null, { theme: 'dark' })).toEqual({
-			background: '#0b0e16',
+			background: '#0a0a0b',
 			colorScheme: 'dark'
 		});
 		expect(
@@ -889,7 +931,99 @@ describe('Login UI proxy hooks', () => {
 			resolveInitialLoginUIAppearance({
 				ui: { theme: 'dark', themeTemplate: 'fullbleed-glass' }
 			} as never)
-		).toEqual({ background: '#0d0908', colorScheme: 'dark' });
+		).toEqual({ background: '#121210', colorScheme: 'dark' });
+	});
+
+	it('opens an auto tenant in the visitor’s last mode', async () => {
+		const { resolveInitialLoginUIAppearance } = await import('../hooks.server');
+		const auto = { ui: { theme: 'auto', pageTemplate: { palette: 'clean' } } } as never;
+
+		expect(resolveInitialLoginUIAppearance(auto, { theme: 'dark' })).toEqual({
+			background: '#0a0a0b',
+			colorScheme: 'dark'
+		});
+		expect(resolveInitialLoginUIAppearance(auto, { theme: 'light' })).toEqual({
+			background: '#ffffff',
+			colorScheme: 'light'
+		});
+		// No usable hint: light, and the system's colour scheme takes over. The dark first-frame
+		// colour is given for the script that settles the mode before the first paint.
+		for (const hint of [undefined, { theme: null }, { theme: 'sepia' }]) {
+			expect(resolveInitialLoginUIAppearance(auto, hint)).toEqual({
+				background: '#ffffff',
+				colorScheme: 'light dark',
+				darkBackground: '#0a0a0b'
+			});
+		}
+		// A hint (or any tenant that names a mode) needs no script.
+		expect(resolveInitialLoginUIAppearance(auto, { theme: 'dark' })).not.toHaveProperty(
+			'darkBackground'
+		);
+		// `auto` cannot be fixed: a stored themeFixed changes nothing, the hint is still used.
+		expect(
+			resolveInitialLoginUIAppearance(
+				{ ui: { theme: 'auto', themeFixed: true, pageTemplate: { palette: 'clean' } } } as never,
+				{ theme: 'dark' }
+			)
+		).toEqual({ background: '#0a0a0b', colorScheme: 'dark' });
+	});
+
+	it('adds the first-paint script only for an auto tenant without a hint', async () => {
+		const { localeHandle } = await import('../hooks.server');
+		const render = async (theme: string, hint?: string) => {
+			const url = new URL('https://login.example.com/login');
+			const event = {
+				request: new Request(url),
+				url,
+				locals: { authenticationMethods: { ui: { theme, pageTemplate: { palette: 'clean' } } } },
+				cookies: {
+					get: (name: string) => (name === 'authrim_theme_hint' ? hint : undefined),
+					set: vi.fn()
+				}
+			};
+			let html = '';
+			await localeHandle({
+				event: event as never,
+				resolve: async (_event, options) => {
+					html =
+						(await options?.transformPageChunk?.({
+							html: '<body>__AUTHRIM_THEME_FIRST_PAINT__</body>',
+							done: true
+						})) ?? '';
+					return new Response(html, { headers: { 'Content-Type': 'text/html' } });
+				}
+			});
+			return html;
+		};
+
+		const first = await render('auto');
+		expect(first).toContain('<script>');
+		expect(first).toContain('"#0a0a0b"');
+		expect(first).not.toContain('__AUTHRIM_');
+		for (const html of [
+			await render('auto', 'dark'),
+			await render('auto', 'light'),
+			await render('light'),
+			await render('dark')
+		]) {
+			expect(html).toBe('<body></body>');
+		}
+	});
+
+	it('paints the first frame with the palette, and falls back as the page does', async () => {
+		const { resolveInitialLoginUIAppearance } = await import('../hooks.server');
+		const light = (ui: object) =>
+			resolveInitialLoginUIAppearance({ ui: { theme: 'light', ...ui } } as never).background;
+
+		expect(light({ pageTemplate: { palette: 'clean' } })).toBe('#ffffff');
+		expect(light({ pageTemplate: { palette: 'swiss-grid' } })).toBe('#f6f5f1');
+		expect(light({ pageTemplate: { palette: 'glass' } })).toBe('#e9ecf2');
+		expect(light({ pageTemplate: { palette: 'clear-glass' } })).toBe('#dce3e9');
+		// An unknown palette is read through the pre-palette name, as the page store reads it.
+		expect(light({ pageTemplate: { palette: 'unknown' }, themeTemplate: 'classic' })).toBe(
+			'#eeeae3'
+		);
+		expect(light({ pageTemplate: { palette: '' }, themeTemplate: 'classic' })).toBe('#eeeae3');
 	});
 
 	it('skips server-side theme bootstrap for same-origin plain /login', async () => {
@@ -1081,7 +1215,7 @@ describe('Login UI proxy hooks', () => {
 
 	it('does not share a never-settling authentication methods loader across requests', async () => {
 		const { getCachedAuthenticationMethods } =
-			await import('$lib/server/authentication-methods-cache');
+			await import('#lib/server/authentication-methods-cache.js');
 		let callCount = 0;
 		let resolveFirstLoaderStarted: (() => void) | undefined;
 		let resolveFirstLoader:
@@ -1127,7 +1261,7 @@ describe('Login UI proxy hooks', () => {
 
 	it('does not use the login tenant cookie for common discovery config requests', async () => {
 		const { getForwardedHost } = await import('../hooks.server');
-		const { LOGIN_TENANT_HOST_COOKIE } = await import('$lib/discovery-session');
+		const { LOGIN_TENANT_HOST_COOKIE } = await import('#lib/discovery-session.js');
 		const event = {
 			request: new Request('https://login.example.com/api/auth/discovery'),
 			url: new URL('https://login.example.com/api/auth/discovery'),
@@ -1156,7 +1290,9 @@ describe('Login UI proxy hooks', () => {
 			"script-src 'self' 'unsafe-inline' https://static.cloudflareinsights.com https://challenges.cloudflare.com"
 		);
 		expect(enabled).toContain('https://static.cloudflareinsights.com');
-		expect(enabled).toContain('frame-src https://challenges.cloudflare.com');
+		expect(enabled).toContain("frame-src 'self' https://challenges.cloudflare.com");
+		// The statement text framed on the consent step is from this origin.
+		expect(disabled).toContain("frame-src 'self'");
 	});
 
 	it('adds hCaptcha and reCAPTCHA CSP origins only for the selected provider', async () => {
@@ -1465,10 +1601,10 @@ describe('Login UI proxy hooks', () => {
 	});
 
 	it('exposes the hook decision through root layout data', async () => {
-		const { load } = await import('../routes/+layout.server');
+		const { load } = await import('../routes/(main)/+layout.server');
 		const data = await load({
 			cookies: { get: () => undefined },
-			route: { id: '/login' },
+			route: { id: '/(main)/login' },
 			locals: {
 				emailVerificationProtocolEnabled: true,
 				authenticationMethods: null
@@ -1482,12 +1618,12 @@ describe('Login UI proxy hooks', () => {
 	});
 
 	it('does not persist an OIDC transaction locale from root layout data', async () => {
-		const { load } = await import('../routes/+layout.server');
+		const { load } = await import('../routes/(main)/+layout.server');
 		const setCookie = vi.fn();
 		const data = await load({
 			url: new URL('https://login.example.com/login?ui_locales=zh-Hant-TW%20en'),
 			cookies: { get: () => undefined, set: setCookie },
-			route: { id: '/login' },
+			route: { id: '/(main)/login' },
 			locals: {
 				locale: 'zh-TW',
 				emailVerificationProtocolEnabled: false,
@@ -1517,5 +1653,100 @@ describe('guest authentication methods client selection', () => {
 				'login-ui'
 			)
 		).toBe(expected);
+	});
+});
+
+describe('environment banner noindex header', () => {
+	async function run(
+		environmentBanner: { noindex: boolean } | undefined,
+		contentType = 'text/html; charset=utf-8'
+	) {
+		const { securityHeadersHandle } = await import('../hooks.server');
+		const url = new URL('/login', 'https://login.example.com');
+		const event = {
+			request: new Request(url),
+			url,
+			locals: { authenticationMethods: { environmentBanner } } as never,
+			platform: { env: {} }
+		};
+		return securityHeadersHandle({
+			event: event as never,
+			resolve: async () => new Response('x', { headers: { 'Content-Type': contentType } })
+		});
+	}
+
+	it('sets X-Robots-Tag on an HTML response when the platform asks for noindex', async () => {
+		const response = await run({ noindex: true });
+		expect(response.headers.get('X-Robots-Tag')).toBe('noindex, nofollow');
+	});
+
+	it('does not set it when noindex is off or absent, or for a non-HTML response', async () => {
+		expect((await run({ noindex: false })).headers.get('X-Robots-Tag')).toBeNull();
+		expect((await run(undefined)).headers.get('X-Robots-Tag')).toBeNull();
+		expect(
+			(await run({ noindex: true }, 'application/json')).headers.get('X-Robots-Tag')
+		).toBeNull();
+	});
+});
+
+describe('statement text framed on the consent step', () => {
+	async function headersOf(path: string) {
+		const { securityHeadersHandle } = await import('../hooks.server');
+		const url = new URL(path, 'https://login.example.com');
+		const event = { request: new Request(url), url, locals: {} as never, platform: { env: {} } };
+		const response = await securityHeadersHandle({
+			event: event as never,
+			resolve: async () => new Response('x', { headers: { 'Content-Type': 'text/html' } })
+		});
+		return response.headers;
+	}
+
+	it('lets only this origin frame the statement text', async () => {
+		const embed = await headersOf('/statements/terms/embed');
+		expect(embed.get('X-Frame-Options')).toBe('SAMEORIGIN');
+		expect(embed.get('Content-Security-Policy')).toContain("frame-ancestors 'self'");
+		expect(embed.get('Content-Security-Policy')).not.toContain("frame-ancestors 'none'");
+	});
+
+	it('keeps every other page, the statement page itself included, out of frames', async () => {
+		for (const path of ['/statements/terms', '/login', '/statements/terms/embed/x']) {
+			const headers = await headersOf(path);
+			expect(headers.get('X-Frame-Options'), path).toBe('DENY');
+			expect(headers.get('Content-Security-Policy'), path).toContain("frame-ancestors 'none'");
+		}
+	});
+});
+
+describe('fetchPublicApiForPageRequest', () => {
+	it('reads for the tenant chosen on the shared Login UI, without credentials', async () => {
+		const { fetchPublicApiForPageRequest } = await import('../hooks.server');
+		const seen: Request[] = [];
+		const binding = {
+			fetch: async (input: string, init: RequestInit) => {
+				seen.push(new Request(input, init));
+				return Response.json({ ok: true });
+			}
+		};
+		const url = new URL(
+			'https://login.example.com/statements/terms/embed?tenant_host=acme.example.com'
+		);
+		const event = {
+			request: new Request(url, {
+				headers: { cookie: 'session=secret', authorization: 'Bearer x' }
+			}),
+			url,
+			locals: {},
+			platform: { env: { AR_ROUTER: binding, PUBLIC_API_BASE_URL: 'https://api.example.com' } },
+			getClientAddress: () => '203.0.113.1'
+		};
+		const answer = await fetchPublicApiForPageRequest(
+			event as never,
+			'/api/v1/consent-statements/terms'
+		);
+		expect(answer).toEqual({ status: 200, json: { ok: true } });
+		expect(seen[0].headers.get('X-Authrim-Forwarded-Host')).toBe('acme.example.com');
+		expect(seen[0].headers.get('cookie')).toBeNull();
+		expect(seen[0].headers.get('authorization')).toBeNull();
+		expect(await fetchPublicApiForPageRequest(event as never, '//evil.example/x')).toBeNull();
 	});
 });

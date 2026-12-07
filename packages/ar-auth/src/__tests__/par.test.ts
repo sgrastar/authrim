@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { Context } from 'hono';
 import type { Env } from '@authrim/ar-lib-core';
 
 const securityRegressionIt =
@@ -126,27 +127,17 @@ function createMockContext(options: {
     ...options.env,
   } as Env;
 
-  const c = {
-    req: {
-      method: options.method ?? 'POST',
-      header: (name: string) => headers[name.toLowerCase()],
-      parseBody: vi.fn().mockResolvedValue(options.body ?? {}),
-    },
-    env,
-    json: vi.fn(
-      (body: unknown, status = 200) =>
-        new Response(JSON.stringify(body), {
-          status,
-          headers: { 'Content-Type': 'application/json' },
-        })
-    ),
-    get: vi.fn().mockImplementation((key: string) => {
-      if (key === 'tenantId') return 'default';
-      return undefined;
-    }),
-  } as any;
-
-  return c;
+  const c = new Context<{ Bindings: Env }>(
+    new Request('https://op.example.com/par', { method: options.method ?? 'POST', headers }),
+    { env }
+  );
+  vi.spyOn(c, 'get').mockImplementation((key) =>
+    String(key) === 'tenantId' ? 'default' : undefined
+  );
+  const parseBody = vi
+    .spyOn(c.req, 'parseBody')
+    .mockResolvedValue((options.body ?? {}) as Awaited<ReturnType<typeof c.req.parseBody>>);
+  return Object.assign(c, { parseBody });
 }
 
 describe('PAR Handler', () => {
@@ -191,6 +182,51 @@ describe('PAR Handler', () => {
       },
     });
     mockCreateRemoteJWKSet.mockReturnValue(vi.fn());
+  });
+
+  it.each([
+    [{ resource: 'https://issuer.example.com' }, { resource: 'https://issuer.example.com' }],
+    [{ audience: 'service-api' }, { audience: 'service-api' }],
+    [
+      { resource: ['https://issuer.example.com', 'https://issuer.example.com'] },
+      { resource: 'https://issuer.example.com' },
+    ],
+  ])('stores the authorization target %j', async (target, expected) => {
+    const c = createMockContext({
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: {
+        client_id: 'client-123',
+        response_type: 'code',
+        redirect_uri: 'https://client.example.com/callback',
+        scope: 'openid',
+        ...target,
+      },
+    });
+    expect((await parHandler(c)).status).toBe(201);
+    expect(mockStoreRequestRpc).toHaveBeenCalledWith(
+      expect.objectContaining({ data: expect.objectContaining(expected) as unknown })
+    );
+  });
+
+  it.each([
+    { resource: 'relative/path' },
+    { resource: ['https://one.example.com', 'https://two.example.com'] },
+    { resource: 'https://issuer.example.com', audience: 'another-service' },
+  ])('rejects invalid targets before storing a PAR request: %j', async (target) => {
+    const c = createMockContext({
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: {
+        client_id: 'client-123',
+        response_type: 'code',
+        redirect_uri: 'https://client.example.com/callback',
+        scope: 'openid',
+        ...target,
+      },
+    });
+    const response = await parHandler(c);
+    expect(response.status).toBe(400);
+    await expect(response.json()).resolves.toMatchObject({ error: 'invalid_target' });
+    expect(mockStoreRequestRpc).not.toHaveBeenCalled();
   });
 
   it('rejects non form-encoded requests before processing the payload', async () => {
@@ -485,7 +521,7 @@ describe('PAR Handler', () => {
     expect(mockValidateClientAssertion).toHaveBeenCalled();
     expect(mockStoreRequestRpc).toHaveBeenCalledWith(
       expect.objectContaining({
-        data: expect.objectContaining({ client_id: 'client-123' }),
+        data: expect.objectContaining({ client_id: 'client-123' }) as unknown,
       })
     );
   });
@@ -641,7 +677,7 @@ describe('PAR Handler', () => {
           data: expect.objectContaining({
             request_object_encrypted: true,
             request_object_signed: true,
-          }),
+          }) as unknown,
         })
       );
     });
@@ -854,7 +890,7 @@ describe('PAR Handler', () => {
       expect(response.status).toBe(201);
       expect(mockStoreRequestRpc).toHaveBeenCalledWith(
         expect.objectContaining({
-          data: expect.objectContaining({ request_object_signed: true }),
+          data: expect.objectContaining({ request_object_signed: true }) as unknown,
         })
       );
     });
@@ -1168,7 +1204,7 @@ describe('PAR Handler', () => {
     expect(response.status).toBe(400);
     await expect(response.json()).resolves.toMatchObject({
       error: 'invalid_request_object',
-      error_description: expect.stringContaining('exp claim is required'),
+      error_description: expect.stringContaining('exp claim is required') as unknown,
     });
     expect(mockStoreRequestRpc).not.toHaveBeenCalled();
   });
@@ -1301,7 +1337,7 @@ describe('PAR Handler', () => {
       requestUri: 'urn:ietf:params:oauth:request_uri:par_test',
       data: expect.objectContaining({
         authorization_details: JSON.stringify([{ type: 'payment_initiation' }]),
-      }),
+      }) as unknown,
       ttl: 600,
     });
   });
@@ -1364,7 +1400,7 @@ describe('PAR Handler', () => {
     expect(response.status).toBe(400);
     await expect(response.json()).resolves.toMatchObject({
       error: 'invalid_request',
-      error_description: expect.stringContaining('error_uri'),
+      error_description: expect.stringContaining('error_uri') as unknown,
     });
     expect(mockStoreRequestRpc).not.toHaveBeenCalled();
   });
@@ -1450,7 +1486,7 @@ describe('PAR Handler', () => {
     expect(unsupportedResponseTypeResponse.status).toBe(400);
     await expect(unsupportedResponseTypeResponse.json()).resolves.toMatchObject({
       error: 'unsupported_response_type',
-      error_description: expect.stringContaining('Unsupported response_type'),
+      error_description: expect.stringContaining('Unsupported response_type') as unknown,
     });
     expect(mockStoreRequestRpc).not.toHaveBeenCalled();
   });
@@ -1628,7 +1664,7 @@ describe('PAR Handler', () => {
       data: expect.objectContaining({
         client_id: 'client-123',
         state: 'state-123',
-      }),
+      }) as unknown,
       ttl: 60,
     });
   });
@@ -1689,7 +1725,7 @@ describe('PAR Handler', () => {
       data: expect.objectContaining({
         client_id: 'client-123',
         dpop_jkt: 'thumbprint',
-      }),
+      }) as unknown,
       ttl: 600,
     });
   });
@@ -1714,7 +1750,7 @@ describe('PAR Handler', () => {
     expect(response.status).toBe(201);
     expect(mockValidateDPoPProof).not.toHaveBeenCalled();
     expect(mockStoreRequestRpc).toHaveBeenCalledWith(
-      expect.objectContaining({ data: expect.objectContaining({ dpop_jkt: dpopJkt }) })
+      expect.objectContaining({ data: expect.objectContaining({ dpop_jkt: dpopJkt }) as unknown })
     );
   });
 
@@ -1839,7 +1875,7 @@ describe('PAR Handler', () => {
         'content-type': 'application/x-www-form-urlencoded',
       },
     });
-    c.req.parseBody.mockRejectedValueOnce(new Error('malformed form body'));
+    c.parseBody.mockRejectedValueOnce(new Error('malformed form body'));
 
     const response = await parHandler(c);
 
@@ -1965,7 +2001,7 @@ describe('PAR Handler', () => {
 
     expect(response.status).toBe(201);
     expect(mockStoreRequestRpc).toHaveBeenCalledWith(
-      expect.objectContaining({ data: expect.objectContaining({ max_age: 0 }) })
+      expect.objectContaining({ data: expect.objectContaining({ max_age: 0 }) as unknown })
     );
   });
 
@@ -1997,7 +2033,7 @@ describe('PAR Handler', () => {
     expect(response.status).toBe(400);
     await expect(response.json()).resolves.toMatchObject({
       error: 'invalid_request_object',
-      error_description: expect.stringContaining(message),
+      error_description: expect.stringContaining(message) as unknown,
     });
     expect(mockStoreRequestRpc).not.toHaveBeenCalled();
   });
@@ -2066,7 +2102,7 @@ describe('PAR Handler', () => {
         claims: JSON.stringify({ id_token: { email: null } }),
         error_uri: 'https://client.example.com/error',
         cancel_uri: 'https://client.example.com/cancel',
-      }),
+      }) as unknown,
     });
     const storedData = mockStoreRequestRpc.mock.calls[0]?.[0]?.data;
     expect(storedData).not.toHaveProperty('custom_extension');
@@ -2112,7 +2148,7 @@ describe('PAR Handler', () => {
       expect(response.status).toBe(400);
       await expect(response.json()).resolves.toMatchObject({
         error: 'invalid_request_object',
-        error_description: expect.stringContaining(message),
+        error_description: expect.stringContaining(message) as unknown,
       });
     }
   );

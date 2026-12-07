@@ -1,8 +1,8 @@
 /**
- * The user-relationship and organisation-hierarchy handlers against the real core schema
+ * The user-relationship handlers against the real core schema
  * (every core migration, in order), so a column the schema does not have fails here.
  */
-import { readFileSync } from 'node:fs';
+import { readMigrationSource } from '../../../../test/helpers/migration-source.mjs';
 import { fileURLToPath } from 'node:url';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -56,8 +56,6 @@ vi.mock('@authrim/ar-lib-core', async () => {
 });
 
 import {
-  adminOrganizationCreateHandler,
-  adminOrganizationHierarchyHandler,
   adminUserRelationshipCreateHandler,
   adminUserRelationshipDeleteHandler,
   adminUserRelationshipsListHandler,
@@ -78,8 +76,17 @@ function renderSqliteMigration(sql: string): string {
 function coreDatabase(): SQLiteDatabase {
   const db = new DatabaseSync(':memory:');
   const directory = `${REPO_ROOT}migrations/core/d1`;
-  for (const file of ['001_0_5_0_core_baseline.sql']) {
-    db.exec(renderSqliteMigration(readFileSync(`${directory}/${file}`, 'utf8')));
+  for (const file of [
+    '001_0_5_0_core_baseline.sql',
+    '015_end_user_groups.sql',
+    '016_invitation_group.sql',
+    '017_service_group_scim_membership_inputs.sql',
+    '018_remove_organizations.sql',
+    '019_dynamic_publication_unknown_groups.sql',
+    '020_relationship_userset_relation.sql',
+    '021_check_resource_registry.sql',
+  ]) {
+    db.exec(renderSqliteMigration(readMigrationSource(directory, file)));
   }
   // Users live in users_core / PII; the rows here stand alone.
   db.exec('PRAGMA foreign_keys = OFF');
@@ -109,6 +116,9 @@ function sqliteAdapter(db: SQLiteDatabase): DatabaseAdapter {
   } as unknown as DatabaseAdapter;
 }
 
+/** REBAC_CACHE: where the tenant's ReBAC version is kept. */
+const versions = { get: vi.fn(async () => null), put: vi.fn(async () => undefined) };
+
 function context(input: {
   params?: Record<string, string>;
   query?: Record<string, string>;
@@ -121,7 +131,7 @@ function context(input: {
       query: vi.fn((name: string) => input.query?.[name]),
       json: vi.fn(async () => input.body ?? {}),
     },
-    env: { DB: {} },
+    env: { DB: {}, REBAC_CACHE: versions },
     json: vi.fn((body: unknown, status?: number) => Response.json(body, { status: status ?? 200 })),
     get: vi.fn((key: string) => store.get(key)),
     set: vi.fn((key: string, value: unknown) => store.set(key, value)),
@@ -130,8 +140,6 @@ function context(input: {
 
 type Body = Record<string, unknown>;
 type Relationship = { id: string; expires_at: number | null };
-type Organization = { id: string; parent_org_id: string | null };
-type Tree = { organization: { children: unknown[] } };
 
 const json = async <T = Body>(response: Response) => (await response.json()) as T;
 
@@ -162,16 +170,6 @@ function insertRelationship(
     row.toId,
     row.expiresAt ?? null
   );
-}
-
-function insertOrganization(
-  db: SQLiteDatabase,
-  row: { id: string; name: string; parentId?: string | null; tenantId?: string }
-) {
-  db.prepare(
-    `INSERT INTO organizations (id, tenant_id, name, display_name, parent_org_id, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, 100, 100)`
-  ).run(row.id, row.tenantId ?? 'tenant-a', row.name, row.name, row.parentId ?? null);
 }
 
 describe('admin user relationships on the core schema', () => {
@@ -328,6 +326,26 @@ describe('admin user relationships on the core schema', () => {
     }
   });
 
+  it('bumps the tenant ReBAC version on create and delete', async () => {
+    versions.put.mockClear();
+    const created = await adminUserRelationshipCreateHandler(
+      context({
+        params: { id: 'parent-1' },
+        body: { related_subject_id: 'child-1', relationship_type: 'guardian' },
+      })
+    );
+    expect(created.status).toBe(201);
+    const { relationship } = await json<{ relationship: Relationship }>(created);
+    const removed = await adminUserRelationshipDeleteHandler(
+      context({ params: { id: 'parent-1', relationshipId: relationship.id } })
+    );
+    expect(removed.status).toBe(200);
+    expect(versions.put.mock.calls.map((call) => (call as unknown[])[0])).toEqual([
+      'rebac:v2:tenant-version:tenant-a',
+      'rebac:v2:tenant-version:tenant-a',
+    ]);
+  });
+
   it('refuses the same relationship twice', async () => {
     insertRelationship(db, { id: 'rel-1', type: 'guardian', fromId: 'parent-1', toId: 'child-1' });
     const response = await adminUserRelationshipCreateHandler(
@@ -463,88 +481,5 @@ describe('admin user relationships on the core schema', () => {
       { id: 'rel-2' },
       { id: 'rel-org' },
     ]);
-  });
-});
-
-describe('admin organisation hierarchy on the core schema', () => {
-  let db: SQLiteDatabase;
-
-  beforeEach(() => {
-    db = coreDatabase();
-    mocked.defaultAdapter = sqliteAdapter(db);
-  });
-
-  it('builds the tree from parent_org_id within the tenant', async () => {
-    insertOrganization(db, { id: 'org-root', name: 'Root' });
-    insertOrganization(db, { id: 'org-child', name: 'Child', parentId: 'org-root' });
-    insertOrganization(db, { id: 'org-grandchild', name: 'Grandchild', parentId: 'org-child' });
-    insertOrganization(db, {
-      id: 'org-foreign',
-      name: 'Foreign',
-      parentId: 'org-root',
-      tenantId: 'tenant-b',
-    });
-
-    const response = await adminOrganizationHierarchyHandler(
-      context({ params: { id: 'org-root' } })
-    );
-
-    expect(response.status).toBe(200);
-    const body = await json(response);
-    expect(body.summary).toEqual({ total_organizations: 3, total_members: 0, max_depth: 2 });
-    expect(body.organization).toMatchObject({
-      id: 'org-root',
-      parent_id: null,
-      depth: 0,
-      children: [
-        {
-          id: 'org-child',
-          parent_id: 'org-root',
-          depth: 1,
-          children: [{ id: 'org-grandchild', parent_id: 'org-child', depth: 2, children: [] }],
-        },
-      ],
-    });
-  });
-
-  it('creates an organisation under a parent of the same tenant', async () => {
-    insertOrganization(db, { id: 'org-root', name: 'Root' });
-
-    const created = await adminOrganizationCreateHandler(
-      context({ body: { name: 'Child', parent_org_id: 'org-root' } })
-    );
-
-    expect(created.status).toBe(201);
-    const { organization } = await json<{ organization: Organization }>(created);
-    expect(organization.parent_org_id).toBe('org-root');
-
-    const tree = await json<Tree>(
-      await adminOrganizationHierarchyHandler(context({ params: { id: 'org-root' } }))
-    );
-    expect(tree.organization.children).toEqual([
-      expect.objectContaining({ id: organization.id, parent_id: 'org-root' }),
-    ]);
-  });
-
-  it('creates a root organisation when no parent is given', async () => {
-    const created = await adminOrganizationCreateHandler(context({ body: { name: 'Root' } }));
-    expect(created.status).toBe(201);
-    expect(
-      (await json<{ organization: Organization }>(created)).organization.parent_org_id
-    ).toBeNull();
-  });
-
-  it('refuses a parent that is missing or belongs to another tenant', async () => {
-    insertOrganization(db, { id: 'org-foreign', name: 'Foreign', tenantId: 'tenant-b' });
-
-    for (const parent_org_id of ['org-missing', 'org-foreign']) {
-      const response = await adminOrganizationCreateHandler(
-        context({ body: { name: `Child of ${parent_org_id}`, parent_org_id } })
-      );
-      expect(response.status).toBe(400);
-    }
-    expect(
-      db.prepare("SELECT COUNT(*) AS n FROM organizations WHERE tenant_id = 'tenant-a'").get()
-    ).toEqual({ n: 0 });
   });
 });

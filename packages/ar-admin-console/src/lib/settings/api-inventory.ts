@@ -107,18 +107,20 @@ export const API_GROUPS: readonly ApiGroup[] = [
 		paths: [`${A}/jobs/users`]
 	},
 	{
-		id: 'organizations',
-		name: 'Organizations',
+		id: 'service-groups',
+		name: 'Dynamic group rules (service-group catalog)',
 		kind: 'records',
-		page: 'users/organizations',
-		paths: [`${A}/organizations`, `${A}/org-domain-mappings`, `${A}/jobs/organizations`]
+		page: 'users/groups',
+		paths: [`${A}/service-groups`],
+		note: 'A dynamic group’s rule and evaluation status, on the group’s Dynamic rule tab.'
 	},
 	{
-		id: 'service-groups',
-		name: 'Service groups',
+		id: 'groups',
+		name: 'Groups',
 		kind: 'records',
-		page: 'users/service-groups',
-		paths: [`${A}/service-groups`]
+		page: 'users/groups',
+		paths: [`${A}/groups`],
+		note: 'End-user groups: members and the roles granted to a group. One user’s groups: /users/{id}/groups.'
 	},
 	{
 		id: 'guests',
@@ -148,14 +150,15 @@ export const API_GROUPS: readonly ApiGroup[] = [
 		name: 'Support operations',
 		kind: 'actions',
 		page: 'users/support',
-		paths: [`${A}/support-ops`]
+		paths: [`${A}/support-ops`, `${A}/investigations`]
 	},
 	{
 		id: 'review-tasks',
 		name: 'Review tasks (resolution center)',
 		kind: 'records',
-		page: 'users/resolution',
-		paths: [`${A}/field-mapping/review-tasks`, `${A}/field-mapping/review-task-groups`]
+		page: 'outside',
+		paths: [`${A}/identity-mapping/review-tasks`, `${A}/identity-mapping/review-task-groups`],
+		note: 'No console page: the Resolution center was removed from the navigation (nothing creates review tasks yet).'
 	},
 
 	// -------------------------------------------------------------------------------------------
@@ -164,8 +167,16 @@ export const API_GROUPS: readonly ApiGroup[] = [
 		id: 'check-api-keys',
 		name: 'Check API keys',
 		kind: 'records',
-		page: 'access/apis',
-		paths: [`${A}/check-api-keys`]
+		page: 'access/authorization',
+		paths: [`${A}/check-api-keys`],
+		note: 'Created, listed and revoked on Settings → Authorization.'
+	},
+	{
+		id: 'access-check',
+		name: 'Access check (administrators)',
+		kind: 'actions',
+		page: 'access/access-check',
+		paths: [`${A}/access-check`]
 	},
 	{ id: 'roles', name: 'Roles', kind: 'records', page: 'access/roles', paths: [`${A}/roles`] },
 	{
@@ -179,15 +190,17 @@ export const API_GROUPS: readonly ApiGroup[] = [
 		id: 'user-attributes',
 		name: 'User attributes (verified)',
 		kind: 'records',
-		page: 'access/attributes',
-		paths: [`${A}/attributes`]
+		page: 'access/authorization',
+		paths: [`${A}/attributes`],
+		note: 'No console page manages these records yet: only the switch (feature.enable_verified_attributes) is on Settings → Authorization.'
 	},
 	{
 		id: 'rebac',
 		name: 'Relationships (definitions and tuples)',
 		kind: 'records',
 		page: 'access/relationships',
-		paths: [`${A}/rebac`]
+		paths: [`${A}/rebac`],
+		note: 'Tuples, definitions (builder with a JSON fallback; unusable stored ones are marked) and a check, under /api/admin/rebac. Reading takes admin:roles:read; creating, changing and checking admin:roles:write; deleting admin:roles:delete. Relationships count while feature.enable_rebac is on (Settings → Authorization). Members-of-group subjects are shown as the group, not expanded.'
 	},
 	{
 		id: 'policy-rules',
@@ -195,7 +208,7 @@ export const API_GROUPS: readonly ApiGroup[] = [
 		kind: 'records',
 		page: 'access/policies',
 		paths: [`${A}/policies`],
-		note: 'The tenant’s custom rules the Check API evaluates with feature.enable_abac and feature.enable_custom_rules.'
+		note: 'The tenant’s custom rules the Check API evaluates when feature.enable_abac is on.'
 	},
 	{
 		id: 'resource-permissions',
@@ -223,14 +236,14 @@ export const API_GROUPS: readonly ApiGroup[] = [
 		name: 'OIDC scopes',
 		kind: 'records',
 		page: 'access/schema-setting',
-		paths: [`${A}/field-mapping/oidc-scopes`]
+		paths: [`${A}/identity-mapping/oidc-scopes`]
 	},
 	{
 		id: 'attribute-dictionary',
 		name: 'Attribute fields and groups',
 		kind: 'records',
 		page: 'access/schema-setting',
-		paths: [`${A}/field-mapping/attribute-fields`, `${A}/field-mapping/attribute-groups`]
+		paths: [`${A}/identity-mapping/attribute-fields`, `${A}/identity-mapping/attribute-groups`]
 	},
 	{
 		id: 'mapping-profiles',
@@ -238,12 +251,12 @@ export const API_GROUPS: readonly ApiGroup[] = [
 		kind: 'records',
 		page: 'access/profiles',
 		paths: [
-			`${A}/field-mapping/source-profiles`,
-			`${A}/field-mapping/destination-profiles`,
-			`${A}/field-mapping/catalogs`,
-			`${A}/field-mapping/external-schemas`,
-			`${A}/field-mapping/protocol-schemas`,
-			`${A}/field-mapping/schema-readiness`
+			`${A}/identity-mapping/source-profiles`,
+			`${A}/identity-mapping/destination-profiles`,
+			`${A}/identity-mapping/catalogs`,
+			`${A}/identity-mapping/external-schemas`,
+			`${A}/identity-mapping/protocol-schemas`,
+			`${A}/identity-mapping/schema-readiness`
 		]
 	},
 	{
@@ -252,12 +265,10 @@ export const API_GROUPS: readonly ApiGroup[] = [
 		kind: 'records',
 		page: 'access/mapping-sets',
 		paths: [
-			`${A}/field-mapping/field-mapping-sets`,
-			`${A}/identity-mapping/usage`,
-			`${A}/identity-mapping/effective`,
-			`${A}/identity-mapping/sets`,
-			`${A}/field-mapping/templates`,
-			`${A}/field-mapping/preview`
+			`${A}/identity-mapping`,
+			`${A}/platform/identity-mapping`,
+			`${A}/identity-mapping/templates`,
+			`${A}/identity-mapping/preview`
 		]
 	},
 	{
@@ -266,29 +277,33 @@ export const API_GROUPS: readonly ApiGroup[] = [
 		kind: 'records',
 		page: 'access/mapping-sets',
 		paths: [
-			`${A}/field-mapping/groups`,
-			`${A}/field-mapping/entitlements`,
-			`${A}/field-mapping/provisioning-assignment-rules`,
-			`${A}/field-mapping/source-authority-contracts`,
-			`${A}/field-mapping/lifecycle-signals`
+			`${A}/identity-mapping/entitlements`,
+			`${A}/identity-mapping/provisioning-assignment-rules`,
+			`${A}/identity-mapping/source-authority-contracts`,
+			`${A}/identity-mapping/lifecycle-signals`
 		],
 		note: 'No legacy page; placement to decide.'
 	},
 	{
 		id: 'persistent-identifiers',
-		name: 'Persistent identifiers and their keys',
+		name: 'Persistent identifier keys and imports',
 		kind: 'records',
-		page: 'access/identifiers',
+		page: 'access/mapping-sets',
 		paths: [
-			`${A}/field-mapping/persistent-identifier-profiles`,
-			`${A}/field-mapping/key-registries`
-		]
+			`${A}/identifiers/key-registries`,
+			`${A}/identifiers/hash-key`,
+			`${A}/identifiers/salts`,
+			`${A}/identifiers/sources`,
+			`${A}/identifiers/stores`,
+			`${A}/identifiers/exceptions`
+		],
+		note: 'No page of its own: persistent identifiers are set up in a mapping step.'
 	},
 	{
 		id: 'access-trace',
 		name: 'Access trace',
 		kind: 'monitoring',
-		page: 'access/simulator',
+		page: 'access/access-check',
 		paths: [`${A}/access-trace`]
 	},
 
@@ -300,7 +315,7 @@ export const API_GROUPS: readonly ApiGroup[] = [
 		kind: 'records',
 		page: 'applications/all',
 		paths: [`${A}/clients`, `${A}/effective-policy`],
-		note: 'One app’s tabs: profile, consent overrides, cache mode, usage, secret; its settings are the Settings API.'
+		note: 'Connection General edits public profile, grants, logout, public RP keys and exchange policy via tenant-scoped Admin client PUT with expected_updated_at. Mapping has its own node. Token lifetimes, refresh and security use client Settings API categories with ifMatch. Private keys are never registered; secrets use their separate lifecycle.'
 	},
 	{
 		id: 'client-presets',
@@ -349,7 +364,7 @@ export const API_GROUPS: readonly ApiGroup[] = [
 		id: 'tenant-policy',
 		name: 'Tenant policy profile',
 		kind: 'settings',
-		page: 'applications/defaults',
+		page: 'authentication/tokens',
 		paths: [`${A}/tenant-policy`],
 		note: 'Token lifetime caps and PKCE/PAR requirements; overlaps the security.* and oauth.* defaults to be built.'
 	},
@@ -357,26 +372,40 @@ export const API_GROUPS: readonly ApiGroup[] = [
 		id: 'certification-profiles',
 		name: 'Certification profiles',
 		kind: 'actions',
-		page: 'applications/defaults',
+		page: 'authentication/tokens',
 		paths: [`${A}/certification-profiles`]
 	},
 	{
 		id: 'native-sso',
 		name: 'Native SSO',
 		kind: 'settings',
-		page: 'applications/defaults',
+		page: 'authentication/tokens',
 		paths: [`${A}/settings/native-sso`]
 	},
 	{
 		id: 'logout-failures',
 		name: 'Failed logout notifications',
 		kind: 'monitoring',
-		page: 'authentication/staying-signed-in',
+		page: 'authentication/session-profiles',
 		paths: [`${A}/logout-failures`]
 	},
 
 	// -------------------------------------------------------------------------------------------
 	// Authentication
+	{
+		id: 'method-profiles',
+		name: 'Authentication method profiles',
+		kind: 'records',
+		page: 'authentication/methods',
+		paths: [`${A}/authentication-method-profiles`, `${A}/platform/authentication-method-profiles`]
+	},
+	{
+		id: 'session-profiles',
+		name: 'Session profiles',
+		kind: 'records',
+		page: 'authentication/session-profiles',
+		paths: [`${A}/session-profiles`, `${A}/platform/session-profiles`]
+	},
 	{
 		id: 'external-providers',
 		name: 'Social and OIDC providers',
@@ -394,6 +423,7 @@ export const API_GROUPS: readonly ApiGroup[] = [
 	{
 		id: 'saml-providers',
 		name: 'SAML providers and metadata',
+		note: 'Single connections also use applications/all: preview requires provider-create, import requires metadata-import and trust step-up; import uses the loaded expectedUpdatedAt and returns 409 on conflict. Preview never saves a provider.',
 		kind: 'records',
 		page: 'authentication/enterprise',
 		paths: [
@@ -425,11 +455,8 @@ export const API_GROUPS: readonly ApiGroup[] = [
 		id: 'federation-trust',
 		name: 'Federation trust sources',
 		kind: 'records',
-		page: 'authentication/federation-trust',
-		paths: [
-			`${A}/field-mapping/federation-trust-sources`,
-			`${A}/field-mapping/federation-metadata-documents`
-		]
+		page: 'applications/all',
+		paths: [`${A}/federation/trust-sources`, `${A}/federation/metadata-documents`]
 	},
 	{
 		id: 'security-alerts',
@@ -449,13 +476,29 @@ export const API_GROUPS: readonly ApiGroup[] = [
 		id: 'admin-ip-allowlist',
 		name: 'Admin IP allowlist',
 		kind: 'records',
-		page: 'authentication/ip-allowlist',
+		page: 'settings/team-ip-allowlist',
 		paths: [`${A}/ip-allowlist`],
 		note: 'Restricts admin access, not end users’ sign-in.'
 	},
 
 	// -------------------------------------------------------------------------------------------
 	// Customization
+	{
+		id: 'login-ui-themes',
+		name: 'Login UI themes',
+		kind: 'records',
+		page: 'customization/branding',
+		paths: [`${A}/login-ui/themes`],
+		note: 'Saved themes; applying one writes its values to the login-ui settings.'
+	},
+	{
+		id: 'login-ui-lite-mode',
+		name: 'Lite Login UI switch',
+		kind: 'actions',
+		page: 'customization/login-ui',
+		paths: [`${A}/login-ui/lite-mode`],
+		note: 'Publishes the mode to the policy store after a readiness check; the settings PATCH refuses login-ui.lite_mode.'
+	},
 	{
 		id: 'login-ui-assets',
 		name: 'Login UI images',
@@ -475,18 +518,15 @@ export const API_GROUPS: readonly ApiGroup[] = [
 		name: 'App launchers',
 		kind: 'records',
 		page: 'customization/launchers',
-		paths: [`${A}/launchers`]
+		paths: [`${A}/launchers`, `${A}/platform/launchers`]
 	},
 	{
-		id: 'consent-policies',
-		name: 'Consent policies and requirements',
+		id: 'sign-in-confirmation',
+		name: 'Sign-in confirmation',
 		kind: 'records',
-		page: 'customization/consent',
-		paths: [
-			`${A}/consent-policies`,
-			`${A}/consent-requirements`,
-			`${A}/sign-in-confirmation-policies`
-		]
+		page: 'customization/statements',
+		paths: [`${A}/sign-in-confirmation-policies`],
+		note: 'The consent policies page was dropped from the navigation (consent redesign); the API stays with the consent statements until it is removed.'
 	},
 	{
 		id: 'consent-statements',
@@ -521,16 +561,23 @@ export const API_GROUPS: readonly ApiGroup[] = [
 	},
 	{
 		id: 'admin-logging',
-		name: 'Admin logging (coverage, policies, key rewrap)',
-		kind: 'settings',
-		page: 'monitoring/admin-logging',
+		name: 'Log platform (status, coverage, policies, sensitive-detail repair)',
+		kind: 'monitoring',
+		page: 'monitoring/log-platform',
 		paths: [`${A}/admin-logging`]
 	},
 	{
-		id: 'operational-logs',
+		id: 'system-logs',
 		name: 'System logs',
 		kind: 'monitoring',
 		page: 'monitoring/system',
+		paths: [`${A}/system-logs`]
+	},
+	{
+		id: 'operational-logs',
+		name: 'Operational logs (reasons recorded with user status changes)',
+		kind: 'monitoring',
+		page: 'users/all',
 		paths: [`${A}/operational-logs`]
 	},
 	{
@@ -594,14 +641,30 @@ export const API_GROUPS: readonly ApiGroup[] = [
 		note: 'Platform plugins (…/platform/plugins) are the same page in platform scope.'
 	},
 	{
+		id: 'notices',
+		name: 'Header notices and announcements',
+		kind: 'records',
+		page: 'integrations/notifications',
+		paths: [`${A}/notices`],
+		note: 'What the header’s notification area reads: open notices for the signed-in admin, dismissed (information) or resolved (the rest), and announcements admins publish.'
+	},
+	{
+		id: 'notice-channels',
+		name: 'Slack channels for notices',
+		kind: 'records',
+		page: 'integrations/notifications',
+		paths: [`${A}/notice-channels`],
+		note: 'Incoming Webhook channels that receive notices; the webhook URL is write-only and never returned.'
+	},
+	{
 		id: 'notifications',
 		name: 'Notification center and delivery routes',
 		kind: 'records',
 		page: 'integrations/notifications',
 		paths: [
 			`${A}/notifications`,
-			`${A}/field-mapping/operational-notifications`,
-			`${A}/field-mapping/operational-notification-states`
+			`${A}/identity-mapping/operational-notifications`,
+			`${A}/identity-mapping/operational-notification-states`
 		]
 	},
 
@@ -618,14 +681,14 @@ export const API_GROUPS: readonly ApiGroup[] = [
 		id: 'signing-keys',
 		name: 'Signing key rotation',
 		kind: 'actions',
-		page: 'settings/signing-keys',
+		page: 'authentication/signing-keys',
 		paths: [`${A}/signing-keys`]
 	},
 	{
 		id: 'runtime-profiles',
 		name: 'Runtime profiles and cache mode',
 		kind: 'settings',
-		page: 'settings/runtime',
+		page: 'monitoring/runtime',
 		paths: [
 			`${A}/runtime-profiles`,
 			`${A}/tenants/{id}/runtime-profiles`,
@@ -637,7 +700,7 @@ export const API_GROUPS: readonly ApiGroup[] = [
 		id: 'sharding',
 		name: 'Sharding',
 		kind: 'settings',
-		page: 'settings/runtime',
+		page: 'monitoring/runtime',
 		paths: [
 			`${A}/settings/challenge-shards`,
 			`${A}/settings/code-shards`,
@@ -675,6 +738,13 @@ export const API_GROUPS: readonly ApiGroup[] = [
 		kind: 'records',
 		page: 'settings/team',
 		paths: [`${A}/admin-invitations`]
+	},
+	{
+		id: 'admin-second-factor-recoveries',
+		name: 'Admin security key recoveries',
+		kind: 'records',
+		page: 'settings/team',
+		paths: [`${A}/admin-second-factor-recoveries`]
 	},
 
 	// -------------------------------------------------------------------------------------------
@@ -725,7 +795,7 @@ export const API_GROUPS: readonly ApiGroup[] = [
 		id: 'tenant-provisioning',
 		name: 'Provisioning, cloning and placement migration',
 		kind: 'actions',
-		page: 'plat-tenants/provisioning',
+		page: 'plat-tenants/list',
 		paths: [
 			`${A}/tenants/{id}/provisioning`,
 			`${A}/tenants/{id}/clone`,
@@ -772,7 +842,7 @@ export const API_GROUPS: readonly ApiGroup[] = [
 		name: 'Admin roles and assignments',
 		kind: 'records',
 		page: 'plat-admins/roles',
-		paths: [`${A}/admin-roles`]
+		paths: [`${A}/admin-roles`, `${A}/admin-groups`]
 	},
 	{
 		id: 'admin-attributes',
@@ -868,7 +938,10 @@ export const API_GROUPS: readonly ApiGroup[] = [
 		page: 'plat-infra/backup',
 		paths: [
 			`${A}/tenant-backups`,
+			`${A}/replication-backups`,
+			`/api/replication-backups`,
 			`${A}/platform/control-plane/tenant-recovery`,
+			`${A}/platform/last-resort-recovery`,
 			`${A}/tenants/{id}/runtime-registry`
 		]
 	},
@@ -924,7 +997,7 @@ export const API_GROUPS: readonly ApiGroup[] = [
 		name: 'Health, avatars and API root',
 		kind: 'outside',
 		page: 'outside',
-		paths: ['/health', '/api/health', '/api/avatars', '/api/v1']
+		paths: ['/health', '/api/health', '/api/avatars', '/api/v1', `${A}/platform/service-site`]
 	}
 ];
 

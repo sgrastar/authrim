@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
+import { readMigrationSource } from '../../../../test/helpers/migration-source.mjs';
 import { resolve } from 'node:path';
-// @ts-expect-error node:sqlite is available in the required runtime but this package omits Node types.
-import { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync } from './test-sqlite';
 import { fileURLToPath } from 'node:url';
 import { resolveRuntimeIdentityMappingBinding, type DatabaseAdapter } from '@authrim/ar-lib-core';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -29,10 +29,17 @@ function runbook(name: string): string {
   return match[1];
 }
 
-function baseline(path: string): InstanceType<typeof DatabaseSync> {
+function baseline(...paths: string[]): InstanceType<typeof DatabaseSync> {
   const db = new DatabaseSync(':memory:');
   db.exec(
-    readFileSync(resolve(REPO_ROOT, path), 'utf8')
+    paths
+      .map((path) =>
+        readMigrationSource(
+          resolve(REPO_ROOT, path.slice(0, path.lastIndexOf('/'))),
+          path.slice(path.lastIndexOf('/') + 1)
+        )
+      )
+      .join('\n')
       .replaceAll('__AUTHRIM_NOW_EPOCH_MILLISECONDS__', '(unixepoch() * 1000)')
       .replaceAll('__AUTHRIM_NOW_EPOCH_SECONDS__', 'unixepoch()')
   );
@@ -81,7 +88,12 @@ describe('identity mapping implicit-application runbook SQL', () => {
   let core: InstanceType<typeof DatabaseSync>;
 
   beforeEach(() => {
-    admin = baseline('migrations/admin/d1/001_0_4_0_admin_baseline.sql');
+    // With the step's own output target, which the resolver reads.
+    admin = baseline(
+      'migrations/admin/d1/001_0_4_0_admin_baseline.sql',
+      'migrations/admin/d1/021_mapping_transform_step_target.sql',
+      'migrations/admin/d1/023_mapping_rule_graph.sql'
+    );
     core = baseline('migrations/core/d1/001_0_4_0_core_baseline.sql');
   });
 
@@ -228,12 +240,31 @@ describe('identity mapping implicit-application runbook SQL', () => {
             path: 'email',
           })
         );
+      admin
+        .prepare(
+          `UPDATE mapping_rules SET output_edge_id =
+      (SELECT id FROM mapping_rule_edges WHERE rule_id=mapping_rules.id AND tenant_id=mapping_rules.tenant_id LIMIT 1),
+      target_ref_json=(SELECT target_ref_json FROM mapping_rule_edges WHERE rule_id=mapping_rules.id AND tenant_id=mapping_rules.tenant_id LIMIT 1)
+      WHERE tenant_id=? AND field_mapping_version_id=?`
+        )
+        .run(tenant, `ver-${id}`);
     }
   }
 
   /** The real resolver, on the same database: which activation does an app with no choice get? */
   async function runtimeWinner(clientId: string, tenant = 'tenant-a'): Promise<string | null> {
-    const bind = (params: unknown[] = []) => params.map((value) => value ?? null);
+    const bind = (params: unknown[] = []) =>
+      params.map((value) => {
+        if (value === undefined || value === null) return null;
+        if (
+          typeof value === 'string' ||
+          typeof value === 'number' ||
+          typeof value === 'bigint' ||
+          value instanceof Uint8Array
+        )
+          return value;
+        throw new Error('Unsupported SQLite input');
+      });
     const adapter = {
       query: async (sql: string, params?: unknown[]) => admin.prepare(sql).all(...bind(params)),
       queryOne: async (sql: string, params?: unknown[]) =>

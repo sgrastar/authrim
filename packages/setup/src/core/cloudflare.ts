@@ -1,4 +1,9 @@
-import { IcebergRestCatalog, prepareScheduledTable } from '@authrim/ar-lib-logging/iceberg';
+import { mappingGraphMigrationPlan } from './mapping-graph-migration.js';
+import {
+  IcebergRestCatalog,
+  prepareColdTable,
+  prepareScheduledTable,
+} from '@authrim/ar-lib-logging/iceberg';
 import {
   assertLogArchiveImplemented,
   type LogArchiveConfig,
@@ -11,6 +16,12 @@ import {
   prepareLogArchiveDeletion,
   LOG_ARCHIVE_SCHEMA_DIGEST,
 } from './log-archive.js';
+import {
+  LOG_ARCHIVE_COLD_SCHEMA_DIGEST,
+  deriveLogArchiveColdPlace,
+  provisionLogArchiveCold,
+  type LogArchiveColdLock,
+} from './log-archive-cold.js';
 /**
  * Cloudflare API Integration Module
  *
@@ -97,7 +108,13 @@ export function getRequiredQueues(env: string): Array<{ binding: string; name: s
 export function getProvisioningResourceCount(
   options: Pick<
     ProvisionOptions,
-    'env' | 'createD1' | 'createKV' | 'createQueues' | 'createR2' | 'logArchive'
+    | 'env'
+    | 'createD1'
+    | 'createKV'
+    | 'createQueues'
+    | 'createR2'
+    | 'logArchive'
+    | 'logArchiveColdBucketName'
   >
 ): number {
   validateEnvName(options.env);
@@ -108,8 +125,11 @@ export function getProvisioningResourceCount(
     getRequiredR2Buckets(options.env, {
       includeFeatureBuckets: options.createR2 !== false,
       logArchiveBucketName: options.logArchive?.bucketName,
+      logArchiveColdBucketName: options.logArchiveColdBucketName,
     }).length +
-    (options.logArchive ? (options.logArchive.mode === 'pipeline' ? 4 : 1) : 0)
+    (options.logArchive ? (options.logArchive.mode === 'pipeline' ? 4 : 1) : 0) +
+    // The cold archive's own Data Catalog (its bucket is counted above).
+    (options.logArchiveColdBucketName ? 1 : 0)
   );
 }
 const QUEUE_CONSUMER_DETACH_PROPAGATION_DELAY_MS = 15_000;
@@ -421,6 +441,7 @@ export interface ProvisionedResources {
   queues: QueueInfo[];
   r2: R2BucketInfo[];
   logArchive?: LogArchiveLock;
+  logArchiveCold?: LogArchiveColdLock;
 }
 
 /** Options for creating a D1 database with location/jurisdiction */
@@ -440,6 +461,12 @@ export interface DatabaseProvisionConfig {
 
 export interface ProvisionOptions {
   logArchive?: LogArchiveConfig;
+  /** Cold archive bucket (separate bucket + catalog); provisioned only when given. */
+  logArchiveColdBucketName?: string;
+  /** Catalog Write + Storage Write token scoped to the cold bucket only (never the hot one). */
+  logArchiveColdWriteToken?: string;
+  /** The cold token was issued by Setup (policy verified then): skip re-inspection under OAuth. */
+  logArchiveColdIssuedBySetup?: boolean;
   logArchiveCatalogSecrets?: { readToken: string; writeToken: string; sinkToken?: string };
   /** Account the staged tokens were issued for by Setup; tokens bound to it skip policy re-inspection. */
   logArchiveIssuedForAccountId?: string;
@@ -600,7 +627,11 @@ export function getR2BucketName(env: string, binding: R2BucketBinding): string {
 
 export function getRequiredR2Buckets(
   env: string,
-  options: { includeFeatureBuckets?: boolean; logArchiveBucketName?: string } = {}
+  options: {
+    includeFeatureBuckets?: boolean;
+    logArchiveBucketName?: string;
+    logArchiveColdBucketName?: string;
+  } = {}
 ): R2BucketInfo[] {
   const includeFeatureBuckets = options.includeFeatureBuckets ?? true;
   return [
@@ -611,6 +642,9 @@ export function getRequiredR2Buckets(
     ...(options.logArchiveBucketName
       ? [{ binding: 'LOG_ARCHIVE', name: options.logArchiveBucketName }]
       : []),
+    ...(options.logArchiveColdBucketName
+      ? [{ binding: 'LOG_ARCHIVE_COLD', name: options.logArchiveColdBucketName }]
+      : []),
   ];
 }
 
@@ -618,7 +652,7 @@ export function buildR2BucketProvisioningStatus(
   env: string,
   recordedBuckets: Record<string, Omit<R2BucketInfo, 'binding'>> | null | undefined,
   cloudflareBuckets: Iterable<R2BucketProviderIdentity>,
-  options: { logArchiveBucketName?: string } = {}
+  options: { logArchiveBucketName?: string; logArchiveColdBucketName?: string } = {}
 ): {
   env: string;
   enabled: boolean;
@@ -4339,15 +4373,30 @@ export async function executeD1Migration(
     transactionSuffixSql?: string;
     verifyCommitted?: () => Promise<boolean>;
     target?: LocalWranglerTarget;
+    /**
+     * Skip the 023 mapping-graph recompilation. Only for a script that also creates the schema
+     * (a fresh local stream): there are no stored mapping sets to convert, and the step's pre-read
+     * would run before the baseline in the same script has created the tables.
+     */
+    skipMappingGraphStep?: boolean;
   } = {}
 ): Promise<{ success: boolean; error?: string }> {
   try {
     onProgress?.(`  Executing migration: ${sqlFilePath}`);
     const { readFileSync } = await import('node:fs');
     const renderedSql = renderPortableMigrationSql(readFileSync(sqlFilePath, 'utf-8'), 'sqlite');
+    // The 023 recompilation statements run right after the 023 SQL, also inside a 0.5.1+ delta.
+    const graphPlan = options.skipMappingGraphStep
+      ? null
+      : await mappingGraphMigrationPlan(basename(sqlFilePath), renderedSql, (sql: string) =>
+          queryD1Rows(dbName, sql, { target: options.target })
+        );
+    const migrationSql = graphPlan
+      ? `${graphPlan.before}${graphPlan.section}\n${graphPlan.statements.join('\n')}\n${graphPlan.after}`
+      : `${renderedSql}\n`;
     const transactionSql = options.transactionSuffixSql
-      ? `${renderedSql.trimEnd()}\n\n${options.transactionSuffixSql}\n`
-      : renderedSql;
+      ? `${migrationSql.trimEnd()}\n\n${options.transactionSuffixSql}\n`
+      : migrationSql;
     if (options.target) {
       const target = options.target;
       return await withPrivateTemporaryTextFile(transactionSql, async (tempSqlPath) => {
@@ -5095,6 +5144,14 @@ export function findUnsatisfiedRequiredMigrationFiles(
     .map((file) => file.path);
 }
 
+/** Read a database's migration history with SELECT only (no table is created or repaired). */
+export async function readD1AppliedMigrationHistory(
+  dbName: string
+): Promise<Array<{ filename: string; checksum: string | null }>> {
+  const rows = await readAppliedMigrationRows(dbName);
+  return rows.map((row) => ({ filename: row.filename, checksum: row.checksum ?? null }));
+}
+
 /**
  * Verify, without changing anything, that a database records every given migration with the
  * expected checksum. Only SELECTs are issued, so it is safe in a dry run and before any lock is
@@ -5782,6 +5839,94 @@ WHERE tenant_id = 'default'
   AND EXISTS (SELECT 1 FROM tenants WHERE id = ${tenantIdSql})
   AND NOT EXISTS (SELECT 1 FROM tenants WHERE id = 'default');
 
+-- Core migration 013 gives the fresh baseline's 'default' tenant its terms of service and privacy
+-- policy; they move with a renamed initial tenant. One the destination already has (an
+-- idempotent setup resume) is kept and the 'default' copy dropped (its version and texts with it).
+DELETE FROM statement_consent_projection_jobs
+WHERE tenant_id = 'default'
+  AND ${tenantIdSql} <> 'default'
+  AND EXISTS (SELECT 1 FROM tenants WHERE id = ${tenantIdSql})
+  AND NOT EXISTS (SELECT 1 FROM tenants WHERE id = 'default')
+  AND statement_id IN (
+    SELECT d.id FROM consent_statements d
+    WHERE d.tenant_id = 'default'
+      AND EXISTS (
+        SELECT 1 FROM consent_statements target
+        WHERE target.tenant_id = ${tenantIdSql}
+          AND (target.slug = d.slug OR target.category = d.category)
+      )
+  );
+
+DELETE FROM consent_statement_localizations
+WHERE tenant_id = 'default'
+  AND ${tenantIdSql} <> 'default'
+  AND EXISTS (SELECT 1 FROM tenants WHERE id = ${tenantIdSql})
+  AND NOT EXISTS (SELECT 1 FROM tenants WHERE id = 'default')
+  AND version_id IN (
+    SELECT v.id FROM consent_statement_versions v
+    JOIN consent_statements d ON d.tenant_id = v.tenant_id AND d.id = v.statement_id
+    WHERE v.tenant_id = 'default'
+      AND EXISTS (
+        SELECT 1 FROM consent_statements target
+        WHERE target.tenant_id = ${tenantIdSql}
+          AND (target.slug = d.slug OR target.category = d.category)
+      )
+  );
+
+DELETE FROM consent_statement_versions
+WHERE tenant_id = 'default'
+  AND ${tenantIdSql} <> 'default'
+  AND EXISTS (SELECT 1 FROM tenants WHERE id = ${tenantIdSql})
+  AND NOT EXISTS (SELECT 1 FROM tenants WHERE id = 'default')
+  AND statement_id IN (
+    SELECT d.id FROM consent_statements d
+    WHERE d.tenant_id = 'default'
+      AND EXISTS (
+        SELECT 1 FROM consent_statements target
+        WHERE target.tenant_id = ${tenantIdSql}
+          AND (target.slug = d.slug OR target.category = d.category)
+      )
+  );
+
+DELETE FROM consent_statements
+WHERE tenant_id = 'default'
+  AND ${tenantIdSql} <> 'default'
+  AND EXISTS (SELECT 1 FROM tenants WHERE id = ${tenantIdSql})
+  AND NOT EXISTS (SELECT 1 FROM tenants WHERE id = 'default')
+  AND EXISTS (
+    SELECT 1 FROM consent_statements target
+    WHERE target.tenant_id = ${tenantIdSql}
+      AND (target.slug = consent_statements.slug OR target.category = consent_statements.category)
+  );
+
+UPDATE consent_statements
+SET tenant_id = ${tenantIdSql}
+WHERE tenant_id = 'default'
+  AND ${tenantIdSql} <> 'default'
+  AND EXISTS (SELECT 1 FROM tenants WHERE id = ${tenantIdSql})
+  AND NOT EXISTS (SELECT 1 FROM tenants WHERE id = 'default');
+
+UPDATE consent_statement_versions
+SET tenant_id = ${tenantIdSql}
+WHERE tenant_id = 'default'
+  AND ${tenantIdSql} <> 'default'
+  AND EXISTS (SELECT 1 FROM tenants WHERE id = ${tenantIdSql})
+  AND NOT EXISTS (SELECT 1 FROM tenants WHERE id = 'default');
+
+UPDATE consent_statement_localizations
+SET tenant_id = ${tenantIdSql}
+WHERE tenant_id = 'default'
+  AND ${tenantIdSql} <> 'default'
+  AND EXISTS (SELECT 1 FROM tenants WHERE id = ${tenantIdSql})
+  AND NOT EXISTS (SELECT 1 FROM tenants WHERE id = 'default');
+
+UPDATE statement_consent_projection_jobs
+SET tenant_id = ${tenantIdSql}
+WHERE tenant_id = 'default'
+  AND ${tenantIdSql} <> 'default'
+  AND EXISTS (SELECT 1 FROM tenants WHERE id = ${tenantIdSql})
+  AND NOT EXISTS (SELECT 1 FROM tenants WHERE id = 'default');
+
 INSERT INTO tenants (
   id, tenant_code, tenant_key, name, description, lifecycle_state, is_default,
   default_tenant_guard, created_at, updated_at, isolation_policy
@@ -6117,14 +6262,24 @@ export async function ensureSetupMachineAccessInD1(
   config: AuthrimConfig,
   keysDir: string,
   onProgress?: (message: string) => void,
-  options: { databaseIdentifier?: string; target?: LocalWranglerTarget } = {}
+  options: {
+    databaseIdentifier?: string;
+    target?: LocalWranglerTarget;
+    /** The principal's permissions instead of the default setup scopes (least privilege). */
+    permissions?: readonly string[];
+    /** Reach every tenant (a platform-wide operation checked at the global scope). */
+    allTenants?: boolean;
+  } = {}
 ): Promise<SetupMachineAccessBootstrapResult> {
   const dbName = options.databaseIdentifier?.trim() || getD1DatabaseName(env, 'admin-db');
 
   try {
     await ensureSetupMachineKeyFiles(keysDir);
     const publicJwk = await loadSetupMachinePublicJwk(keysDir);
-    const sql = buildSetupMachineAccessBootstrapSql(config, publicJwk);
+    const sql = buildSetupMachineAccessBootstrapSql(config, publicJwk, {
+      ...(options.permissions ? { permissions: options.permissions } : {}),
+      ...(options.allTenants ? { allTenants: true } : {}),
+    });
 
     onProgress?.(`🔧 Ensuring setup machine access exists in ${dbName}...`);
     const { stdout, stderr } = await executeD1Command(dbName, sql, {
@@ -6824,26 +6979,31 @@ export async function seedRuntimeProfiles(
   const backend = config.profiles?.registry?.backend ?? 'kv';
 
   try {
+    // D1 (`profile_registry`) is the source of truth for every backend: the Admin API writes it
+    // conditionally and, for the KV backend, projects it to KV (and a scheduled job repairs KV from
+    // it). Seeding only KV would be rolled back by that job. So the seed is written to D1 first,
+    // unconditionally: it replaces whatever the row holds, a tombstone left by an Admin API delete
+    // included (an explicit seed is the operator's intent), and KV is projected from it below.
+    const dbName = options.databaseIdentifier?.trim() || getD1DatabaseName(env, 'core-db');
+    const sql = buildRuntimeProfileSeedSql(config);
+    if (!sql) {
+      return { success: true, seededCount: 0, backend };
+    }
+
+    onProgress?.(`🔧 Seeding ${seeded.length} runtime profile(s) into ${dbName}...`);
+    const { stdout, stderr } = await executeD1Command(dbName, sql, {
+      onProgress,
+      target: options.target,
+    });
+
+    const combined = (stdout + '\n' + stderr).toLowerCase();
+    if (combined.includes('[error]') || combined.includes('✘ [error]')) {
+      const errorDetail = stderr || stdout;
+      onProgress?.(`  ❌ Runtime profile seed failed: ${errorDetail}`);
+      return { success: false, seededCount: 0, backend, error: errorDetail };
+    }
+
     if (backend === 'database') {
-      const dbName = options.databaseIdentifier?.trim() || getD1DatabaseName(env, 'core-db');
-      const sql = buildRuntimeProfileSeedSql(config);
-      if (!sql) {
-        return { success: true, seededCount: 0, backend };
-      }
-
-      onProgress?.(`🔧 Seeding ${seeded.length} runtime profile(s) into ${dbName}...`);
-      const { stdout, stderr } = await executeD1Command(dbName, sql, {
-        onProgress,
-        target: options.target,
-      });
-
-      const combined = (stdout + '\n' + stderr).toLowerCase();
-      if (combined.includes('[error]') || combined.includes('✘ [error]')) {
-        const errorDetail = stderr || stdout;
-        onProgress?.(`  ❌ Runtime profile seed failed: ${errorDetail}`);
-        return { success: false, seededCount: 0, backend, error: errorDetail };
-      }
-
       onProgress?.(`  ✅ Seeded ${seeded.length} runtime profile(s)`);
       return { success: true, seededCount: seeded.length, backend };
     }
@@ -8228,7 +8388,7 @@ export async function putR2Object(input: {
   bucketName: string;
   objectKey: string;
   bytes: Uint8Array;
-  contentType: 'application/json' | 'application/sql';
+  contentType: 'application/json' | 'application/sql' | 'image/webp' | 'image/jpeg' | 'image/png';
 }): Promise<void> {
   if (!R2_BUCKET_NAME_PATTERN.test(input.bucketName)) throw new Error('invalid_r2_bucket_name');
   assertSafeR2ObjectKey(input.objectKey);
@@ -8858,6 +9018,7 @@ export async function provisionR2Buckets(
     > | null;
     includeFeatureBuckets?: boolean;
     logArchiveBucketName?: string;
+    logArchiveColdBucketName?: string;
     onProgress?: (message: string) => void;
     onResourceProvisioned?: (resource: ProvisioningResourceCheckpoint) => Promise<void>;
     onResourceIdentified?: (resource: ProvisioningResourceCheckpoint) => Promise<void>;
@@ -8872,7 +9033,11 @@ export async function provisionR2Buckets(
   const requiredBuckets = getRequiredR2Buckets(env, {
     includeFeatureBuckets: options.includeFeatureBuckets,
     logArchiveBucketName: options.logArchiveBucketName,
+    logArchiveColdBucketName: options.logArchiveColdBucketName,
   });
+  // Two bindings must never resolve to one bucket (the hot and cold archives are separate by design).
+  if (new Set(requiredBuckets.map((bucket) => bucket.name)).size !== requiredBuckets.length)
+    throw new Error('r2_bucket_names_must_be_distinct');
   const provisioned: Array<R2BucketInfo | undefined> = new Array(requiredBuckets.length);
   const bucketsByName = new Map(
     (await listR2BucketIdentitiesStrict()).map((candidate) => [candidate.name, candidate])
@@ -9158,7 +9323,13 @@ export async function provisionResources(options: ProvisionOptions): Promise<Pro
     const accountId = await getAccountId();
     const credential = await getCloudflareApiToken();
     if (!accountId || !credential) throw new Error('log_archive_cloudflare_credentials_required');
-    logArchiveApi = new LogArchiveApi(accountId, credential.token);
+    // The Wrangler OAuth token can expire during the run; the API asks for the current one on 401.
+    logArchiveApi = new LogArchiveApi(
+      accountId,
+      credential.token,
+      fetch,
+      async () => (await getCloudflareApiToken())?.token
+    );
     logArchivePolicyVerified = options.logArchiveIssuedForAccountId === accountId;
     await preflightLogArchive({
       catalogPolicyVerified: logArchivePolicyVerified,
@@ -9169,6 +9340,35 @@ export async function provisionResources(options: ProvisionOptions): Promise<Pro
       catalogSinkToken: options.logArchiveCatalogSecrets?.sinkToken,
       onProgress,
     });
+  }
+  if (options.logArchiveColdBucketName) {
+    // Everything cold-related is checked before any bucket exists, so a bad request leaves nothing.
+    if (!options.logArchive) throw new Error('log_archive_cold_requires_hot_archive');
+    if (
+      options.logArchiveColdBucketName !== deriveLogArchiveColdPlace(options.logArchive).bucketName
+    )
+      throw new Error('log_archive_cold_bucket_name_not_derived');
+    const coldToken = options.logArchiveColdWriteToken?.trim();
+    if (!coldToken) throw new Error('log_archive_cold_write_token_missing');
+    const hot = options.logArchiveCatalogSecrets;
+    // One token for both buckets would let a cold-side leak reach hot data.
+    if (hot && [hot.readToken, hot.writeToken, hot.sinkToken].some((token) => token === coldToken))
+      throw new Error('log_archive_cold_token_must_differ_from_hot');
+    // Before any resource exists: the token must be active, a different token (by id) from every
+    // hot one, and carry Catalog + Storage write. Cloudflare's permission model cannot bind a
+    // token to one bucket for Catalog writes, so isolation is by token identity, not by scope.
+    await logArchiveApi!.verifyCatalogCredentials(
+      hot?.readToken ?? '',
+      hot?.writeToken ?? '',
+      hot?.sinkToken,
+      {
+        inspectPolicies: logArchivePolicyVerified ? false : undefined,
+        extraWriteTokens: [coldToken],
+        ...(options.logArchiveColdIssuedBySetup && logArchivePolicyVerified
+          ? { inspectExtraPolicies: false }
+          : {}),
+      }
+    );
   }
   // Security: Validate environment name
   validateEnvName(env);
@@ -9329,6 +9529,8 @@ export async function provisionResources(options: ProvisionOptions): Promise<Pro
         onProgress,
         includeFeatureBuckets: options.createR2 !== false,
         logArchiveBucketName: options.logArchive?.bucketName,
+        // Opt-in: creating the cold bucket changes billing, so it is never implied by the hot config.
+        logArchiveColdBucketName: options.logArchiveColdBucketName,
         onResourceProvisioned: options.onResourceProvisioned,
         onResourceIdentified: options.onResourceIdentified,
         provisioningIntentResources: options.provisioningIntentResources,
@@ -9362,6 +9564,7 @@ export async function provisionResources(options: ProvisionOptions): Promise<Pro
         else if (resource.state === 'identified') await options.onResourceIdentified(resource);
         else await options.onResourceProvisioned(resource);
       },
+      bucketCreationDate: bucket.creationDate,
       assertBucketOwned: async () => {
         if (!bucket.creationDate || !bucket.ownershipId || !bucket.ownershipMarkerKey)
           throw new Error('log_archive_bucket_ownership_incomplete');
@@ -9399,6 +9602,65 @@ export async function provisionResources(options: ProvisionOptions): Promise<Pro
     });
   }
 
+  if (options.logArchive && logArchiveApi && options.logArchiveColdBucketName) {
+    const coldBucket = resources.r2.find((resource) => resource.binding === 'LOG_ARCHIVE_COLD');
+    if (!coldBucket) throw new Error('log_archive_cold_owned_bucket_missing');
+    const archive = options.logArchive;
+    const place = deriveLogArchiveColdPlace(archive);
+    const coldToken = options.logArchiveColdWriteToken!.trim();
+    resources.logArchiveCold = await provisionLogArchiveCold({
+      place,
+      storageGeneration: archive.storageGeneration,
+      hotBucketName: archive.bucketName,
+      api: logArchiveApi,
+      catalogWriteToken: coldToken,
+      onProgress,
+      checkpoints: options.provisioningIntentResources ?? {},
+      checkpoint: async (resource) => {
+        if (resource.state === 'create_issued') await options.onResourceCreateIssued?.(resource);
+        else if (resource.state === 'create_rejected')
+          await options.onResourceCreateRejected?.(resource);
+        else if (resource.state === 'identified') await options.onResourceIdentified?.(resource);
+        else await options.onResourceProvisioned?.(resource);
+      },
+      bucketCreationDate: coldBucket.creationDate,
+      assertBucketOwned: async () => {
+        if (!coldBucket.creationDate || !coldBucket.ownershipId || !coldBucket.ownershipMarkerKey)
+          throw new Error('log_archive_cold_bucket_ownership_incomplete');
+        // Also pins the bucket generation: a same-name replacement with a restored marker fails.
+        await assertR2BucketOwnershipForUse({
+          name: coldBucket.name,
+          creationDate: coldBucket.creationDate,
+          ownershipMarkerKey: coldBucket.ownershipMarkerKey,
+          ownershipId: coldBucket.ownershipId,
+          environment: env,
+          binding: 'LOG_ARCHIVE_COLD',
+        });
+      },
+      prepareColdTable: async (catalog) =>
+        prepareColdTable({
+          uri: catalog.catalogUri,
+          warehouse: catalog.warehouse,
+          namespace: [place.namespace],
+          table: place.tableName,
+          bucketName: place.bucketName,
+          token: coldToken,
+          storageGeneration: archive.storageGeneration,
+          schemaDigest: LOG_ARCHIVE_COLD_SCHEMA_DIGEST,
+        }),
+      loadColdTable: () =>
+        new IcebergRestCatalog({
+          uri: `https://catalog.cloudflarestorage.com/${logArchiveApi.accountId}/${place.bucketName}`,
+          warehouse: `${logArchiveApi.accountId}_${place.bucketName}`,
+          namespace: [place.namespace],
+          table: place.tableName,
+          bucketName: place.bucketName,
+          token: coldToken,
+          tableKind: 'cold',
+        }).loadTable(),
+    });
+  }
+
   // Summary
   onProgress('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
   onProgress('✅ Provisioning complete!');
@@ -9414,6 +9676,7 @@ export async function provisionResources(options: ProvisionOptions): Promise<Pro
  */
 export function toResourceIds(resources: ProvisionedResources): {
   logArchive?: LogArchiveLock;
+  logArchiveCold?: LogArchiveColdLock;
   d1: Record<string, { id: string; name: string }>;
   kv: Record<string, { id: string; name: string }>;
   queues?: Record<string, { id: string; name: string }>;
@@ -9431,6 +9694,7 @@ export function toResourceIds(resources: ProvisionedResources): {
     d1: {},
     kv: {},
     ...(resources.logArchive ? { logArchive: resources.logArchive } : {}),
+    ...(resources.logArchiveCold ? { logArchiveCold: resources.logArchiveCold } : {}),
   };
 
   for (const db of resources.d1) {
@@ -9480,7 +9744,7 @@ const AUTHRIM_PATTERNS = {
     /^([a-z][a-z0-9-]*)-(audit-queue|logging-delivery-critical-queue|logging-delivery-queue|logging-delivery-bulk-queue)$/,
   // Keep the retired authrim-avatars suffix discoverable so environment deletion can clean up
   // buckets created by pre-consolidation installations.
-  r2: /^([a-z][a-z0-9-]*)-(migration-releases|plugin-bundles|public-assets|authrim-avatars|diagnostic-logs|audit-archive|import-artifacts|export-artifacts|sensitive-details|log-archive)$/,
+  r2: /^([a-z][a-z0-9-]*)-(migration-releases|plugin-bundles|public-assets|authrim-avatars|diagnostic-logs|audit-archive|import-artifacts|export-artifacts|sensitive-details|log-archive-cold|log-archive)$/,
   // Legacy Pages projects kept only for cleanup of older installations.
   pages: /^([a-z][a-z0-9-]*)-(ar-admin-ui|ar-login-ui)$/,
 };
@@ -9515,6 +9779,34 @@ export interface DeletionR2Identity {
   ownershipId?: string;
   environment?: string;
   binding?: string;
+  /** Objects the setup tool put into the bucket itself, as the lock records them. */
+  setupObjectKeys?: readonly string[];
+}
+
+/**
+ * The known objects of each bucket with the ones the setup tool put there itself (recorded in the
+ * lock) added, for buckets emptied without the R2 API. Only the buckets being deleted count.
+ */
+export function withSetupR2ObjectKeys(
+  known: ReadonlyMap<string, readonly string[]>,
+  buckets: ReadonlyArray<{ name: string }>,
+  recorded: ReadonlyArray<Pick<DeletionR2Identity, 'name' | 'setupObjectKeys'>>
+): Map<string, string[]> {
+  const targets = new Set(buckets.map((bucket) => bucket.name));
+  const result = new Map([...known].map(([name, keys]) => [name, [...keys]]));
+  for (const bucket of recorded) {
+    if (!targets.has(bucket.name) || !bucket.setupObjectKeys?.length) continue;
+    const keys = bucket.setupObjectKeys.filter((key) => {
+      try {
+        assertSafeR2ObjectKey(key);
+        return true;
+      } catch {
+        return false;
+      }
+    });
+    result.set(bucket.name, [...new Set([...(result.get(bucket.name) ?? []), ...keys])]);
+  }
+  return result;
 }
 
 export type ExactDeletionR2Identity = DeletionR2Identity &
@@ -11447,6 +11739,7 @@ export async function deleteQueue(queueId: string): Promise<boolean> {
 const OBJECT_CATALOG_R2_BUCKET_SUFFIX_BY_BINDING: Record<string, string> = Object.fromEntries([
   ...R2_BUCKETS.map((bucket) => [bucket.binding, bucket.suffix]),
   ['LOG_ARCHIVE', 'log-archive'],
+  ['LOG_ARCHIVE_COLD', 'log-archive-cold'],
 ]);
 
 interface ObjectCatalogR2Row {
@@ -12882,7 +13175,12 @@ export async function deleteEnvironment(options: DeleteOptions): Promise<{
       if (!accountId || !credential) throw new Error('log_archive_deletion_credentials_required');
       deleteLogArchiveResources = await prepareLogArchiveDeletion(
         knownLogArchiveResource,
-        new LogArchiveApi(accountId, credential.token)
+        new LogArchiveApi(
+          accountId,
+          credential.token,
+          fetch,
+          async () => (await getCloudflareApiToken())?.token
+        )
       );
     } catch (error) {
       errors.push(`Log archive ownership preflight failed: ${sanitizeError(error)}`);
@@ -13139,7 +13437,11 @@ export async function deleteEnvironment(options: DeleteOptions): Promise<{
     const r2ApiCredentials = await getR2ApiCredentials();
     const knownR2ObjectsByBucket = r2ApiCredentials
       ? new Map<string, string[]>()
-      : await collectKnownR2ObjectsByBucket(env, envInfo.r2, onProgress);
+      : withSetupR2ObjectKeys(
+          await collectKnownR2ObjectsByBucket(env, envInfo.r2, onProgress),
+          envInfo.r2,
+          options.knownR2Resources ?? []
+        );
     onProgress(`📁 Deleting R2 Buckets (${envInfo.r2.length})...`);
     for (const bucket of envInfo.r2) {
       onProgress(`  ⏳ Deleting: ${bucket.name}...`);

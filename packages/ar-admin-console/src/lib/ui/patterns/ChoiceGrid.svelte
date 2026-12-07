@@ -16,7 +16,7 @@
 </script>
 
 <script lang="ts">
-	import { t } from '$lib/i18n/i18n.svelte';
+	import { t } from '#lib/i18n/i18n.svelte.js';
 	import Button from '../primitives/Button.svelte';
 	import Checkbox from '../primitives/Checkbox.svelte';
 	import { useChangeMark } from '../save/save-scope';
@@ -182,7 +182,7 @@
 	}
 
 	/* Changed cell: the cell itself takes the wash (not the option inside it again). */
-	.grid-choice__cell.is-changed {
+	:global(:root[data-change-highlight='on']) .grid-choice__cell.is-changed {
 		background: var(--changed-bg);
 	}
 

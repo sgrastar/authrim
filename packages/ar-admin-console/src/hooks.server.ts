@@ -20,11 +20,16 @@
  * To disable the proxy (e.g., when using custom domains on the same site):
  *   Set API_BACKEND_URL to an empty or invalid value in the deployment env
  */
+import {
+	PUBLIC_API_PROXY_BACKEND_URL,
+	PUBLIC_API_BASE_URL,
+	PUBLIC_AUTHRIM_ISSUER
+} from '$app/env/public';
 
-import { env as dynamicEnv } from '$env/dynamic/public';
-import { localeDir, LOCALE_COOKIE, resolveLocale } from '$lib/i18n/locales';
-import type { Handle, RequestEvent } from '@sveltejs/kit';
-import { sequence } from '@sveltejs/kit/hooks';
+import { localeDir, LOCALE_COOKIE, resolveLocale } from '#lib/i18n/locales.js';
+import type { RequestEvent } from '@sveltejs/kit';
+import { sequence, type Handle } from '@sveltejs/kit/hooks';
+import { getPlatformEnv } from '#lib/server/platform-env.js';
 
 interface ServiceBinding {
 	fetch(request: Request): Promise<Response>;
@@ -141,7 +146,7 @@ async function handleDevAdminMockIfEnabled(
 	if (!isLoopbackHost(event.url.hostname)) return null;
 	if (!isAdminUiDevMockFlagEnabled(platformEnv)) return null;
 
-	const { handleDevAdminMock } = await import('$lib/server/dev-console-mock');
+	const { handleDevAdminMock } = await import('#lib/server/dev-console-mock.js');
 	return handleDevAdminMock(event, platformEnv);
 }
 
@@ -149,7 +154,7 @@ function getBackendUrlCandidates(platformEnv?: Record<string, unknown>): unknown
 	return [
 		platformEnv?.API_BACKEND_URL,
 		platformEnv?.PUBLIC_API_PROXY_BACKEND_URL,
-		dynamicEnv.PUBLIC_API_PROXY_BACKEND_URL,
+		PUBLIC_API_PROXY_BACKEND_URL,
 		import.meta.env.PUBLIC_API_PROXY_BACKEND_URL,
 		typeof process !== 'undefined' ? process.env?.API_BACKEND_URL : undefined,
 		typeof process !== 'undefined' ? process.env?.PUBLIC_API_PROXY_BACKEND_URL : undefined
@@ -223,7 +228,7 @@ function isFixedHttpsBffProxyEnabled(platformEnv?: Record<string, unknown>): boo
 function getConfiguredForwardedHost(platformEnv?: Record<string, unknown>): string | undefined {
 	const candidates = [
 		platformEnv?.PUBLIC_API_BASE_URL,
-		dynamicEnv.PUBLIC_API_BASE_URL,
+		PUBLIC_API_BASE_URL,
 		import.meta.env.PUBLIC_API_BASE_URL,
 		typeof process !== 'undefined' ? process.env?.PUBLIC_API_BASE_URL : undefined
 	];
@@ -247,7 +252,7 @@ function getConfiguredForwardedHost(platformEnv?: Record<string, unknown>): stri
 function getApiPublicUrl(platformEnv?: Record<string, unknown>): string | undefined {
 	const candidates = [
 		platformEnv?.PUBLIC_AUTHRIM_ISSUER,
-		dynamicEnv.PUBLIC_AUTHRIM_ISSUER,
+		PUBLIC_AUTHRIM_ISSUER,
 		import.meta.env.PUBLIC_AUTHRIM_ISSUER
 	];
 	for (const candidate of candidates) {
@@ -441,13 +446,42 @@ function isProxyEnabled(platformEnv?: Record<string, unknown>): boolean {
 	return isLocalAdminProxyEnabled(platformEnv) || isFixedHttpsBffProxyEnabled(platformEnv);
 }
 
+/** Wallet (HAIP) login runs before any session exists, like the passkey login. */
+function isAdminWalletLoginPath(pathname: string): boolean {
+	return pathname.startsWith('/api/admin/auth/wallet-login/');
+}
+
 function isAdminBootstrapProxyPath(pathname: string): boolean {
 	return (
+		// Which methods the sign-in page offers: read before anyone is signed in.
+		pathname === '/api/admin/auth/methods' ||
 		pathname === '/api/admin/auth/passkey/options' ||
 		pathname === '/api/admin/auth/passkey/verify' ||
+		isAdminWalletLoginPath(pathname) ||
 		pathname.startsWith('/api/admin/invitations/') ||
 		pathname.startsWith('/api/admin/setup-token/')
 	);
+}
+
+/**
+ * img-src: HTTPS, data: and blob: (local previews), and the API's origin when the proxy is off
+ * and the API is plain HTTP (local development): stored Login UI images are paths on the API,
+ * which the console loads from the API's origin (see apiAssetUrl).
+ */
+function buildImgSrc(platformEnv?: Record<string, unknown>): string {
+	const base = "img-src 'self' https: data: blob:";
+	if (isProxyEnabled(platformEnv)) return base;
+	const apiBaseUrl =
+		(platformEnv?.PUBLIC_API_BASE_URL as string | undefined)?.trim() ||
+		PUBLIC_API_BASE_URL?.trim() ||
+		import.meta.env.PUBLIC_API_BASE_URL?.trim();
+	if (!apiBaseUrl) return base;
+	try {
+		const api = new URL(apiBaseUrl);
+		return api.protocol === 'http:' ? `${base} ${api.origin}` : base;
+	} catch {
+		return base;
+	}
 }
 
 function buildConnectSrc(platformEnv?: Record<string, unknown>): string {
@@ -459,8 +493,9 @@ function buildConnectSrc(platformEnv?: Record<string, unknown>): string {
 	// When proxy is disabled, add the API origin only if PUBLIC_API_BASE_URL is set to a full URL
 	const apiBaseUrl =
 		(platformEnv?.PUBLIC_API_BASE_URL as string | undefined)?.trim() ||
-		dynamicEnv.PUBLIC_API_BASE_URL?.trim() ||
+		PUBLIC_API_BASE_URL?.trim() ||
 		import.meta.env.PUBLIC_API_BASE_URL?.trim();
+
 	if (apiBaseUrl) {
 		try {
 			return `connect-src 'self' ${new URL(apiBaseUrl).origin} ${telemetrySources}`;
@@ -469,10 +504,6 @@ function buildConnectSrc(platformEnv?: Record<string, unknown>): string {
 		}
 	}
 	return `connect-src 'self' ${telemetrySources}`;
-}
-
-function getPlatformEnv(event: RequestEvent): Record<string, unknown> | undefined {
-	return (event.platform as { env?: Record<string, unknown> } | undefined)?.env;
 }
 
 function isAllowedProxyPath(pathname: string): boolean {
@@ -517,17 +548,22 @@ function passesCsrfCheck(event: RequestEvent): boolean {
 	}
 }
 
-function getForwardedAdminCookie(cookieHeader: string | null): string | null {
+function getForwardedAdminCookie(cookieHeader: string | null, pathname = ''): string | null {
 	if (!cookieHeader) {
 		return null;
 	}
 
-	const adminSessionCookie = cookieHeader
+	// The wallet login binds its request to the browser with a short-lived cookie; only the wallet
+	// login routes need it, so it is forwarded to them alone.
+	const forwardedNames = isAdminWalletLoginPath(pathname)
+		? ['authrim_admin_session=', 'authrim_admin_wallet_login=']
+		: ['authrim_admin_session='];
+	const forwarded = cookieHeader
 		.split(';')
 		.map((part) => part.trim())
-		.find((part) => part.startsWith('authrim_admin_session='));
+		.filter((part) => forwardedNames.some((name) => part.startsWith(name)));
 
-	return adminSessionCookie || null;
+	return forwarded.length > 0 ? forwarded.join('; ') : null;
 }
 
 function createProxyRequestId(): string {
@@ -598,6 +634,8 @@ export function buildProxyHeaders(
 		'x-tenant-id',
 		'x-diagnostic-session-id',
 		'idempotency-key',
+		'if-match',
+		'if-none-match',
 		'authrim-step-up-receipt'
 	];
 
@@ -611,7 +649,10 @@ export function buildProxyHeaders(
 
 	headers.set('X-Request-Id', requestId);
 
-	const adminCookie = getForwardedAdminCookie(event.request.headers.get('cookie'));
+	const adminCookie = getForwardedAdminCookie(
+		event.request.headers.get('cookie'),
+		event.url.pathname
+	);
 	if (adminCookie) {
 		headers.set('Cookie', adminCookie);
 	}
@@ -1011,14 +1052,15 @@ export const securityHeaders: Handle = async ({ event, resolve }) => {
 	// Content Security Policy
 	// - 'unsafe-inline' required for SvelteKit style injection and inline scripts
 	// - connect-src includes API origin for cross-origin API calls
-	// - img-src allows HTTPS, data: URIs, and blob: URLs for local image previews
+	// - img-src allows HTTPS, data: URIs, and blob: URLs for local image previews (and a plain
+	//   HTTP API origin in local development, for the stored Login UI images)
 	response.headers.set(
 		'Content-Security-Policy',
 		[
 			"default-src 'self'",
 			"script-src 'self' 'unsafe-inline' https://static.cloudflareinsights.com",
 			"style-src 'self' 'unsafe-inline'",
-			"img-src 'self' https: data: blob:",
+			buildImgSrc(platformEnv),
 			buildConnectSrc(platformEnv),
 			"font-src 'self'",
 			"frame-ancestors 'none'",
@@ -1100,11 +1142,15 @@ function isMockRequest(event: RequestEvent): boolean {
 	} catch {
 		// A malformed escape never matches a route.
 	}
+
+	// Widened from the generated route-id union: the mock tree is a catch-all, so `/mock` itself
+	// is not one of the literal ids.
+	const routeId: string = event.route?.id ?? '';
 	return (
 		path === '/mock' ||
 		path.startsWith('/mock/') ||
-		(event.route?.id ?? '') === '/mock' ||
-		(event.route?.id ?? '').startsWith('/mock/')
+		routeId === '/mock' ||
+		routeId.startsWith('/mock/')
 	);
 }
 

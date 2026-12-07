@@ -1,17 +1,29 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
-	import { t } from '$lib/i18n/i18n.svelte';
-	import Callout from '$lib/ui/patterns/Callout.svelte';
-	import ChoiceCards from '$lib/ui/patterns/ChoiceCards.svelte';
-	import FieldRow from '$lib/ui/patterns/FieldRow.svelte';
-	import DetailItem from '$lib/ui/patterns/DetailItem.svelte';
-	import DetailList from '$lib/ui/patterns/DetailList.svelte';
-	import Button from '$lib/ui/primitives/Button.svelte';
-	import SecretField from '$lib/ui/primitives/SecretField.svelte';
-	import SelectRow from '$lib/ui/patterns/SelectRow.svelte';
-	import TextRow from '$lib/ui/patterns/TextRow.svelte';
+	import type { SamlMetadataClient } from '#lib/api/saml-providers.js';
+	import type { OidcDiscovery } from '#lib/api/external-providers.js';
+	import Disclosure from '#lib/ui/patterns/Disclosure.svelte';
+	import TextArea from '#lib/ui/primitives/TextArea.svelte';
+	import { t } from '#lib/i18n/i18n.svelte.js';
+	import Callout from '#lib/ui/patterns/Callout.svelte';
+	import ChoiceCards from '#lib/ui/patterns/ChoiceCards.svelte';
+	import FieldRow from '#lib/ui/patterns/FieldRow.svelte';
+	import DetailItem from '#lib/ui/patterns/DetailItem.svelte';
+	import DetailList from '#lib/ui/patterns/DetailList.svelte';
+	import Button from '#lib/ui/primitives/Button.svelte';
+	import SecretField from '#lib/ui/primitives/SecretField.svelte';
+	import SelectRow from '#lib/ui/patterns/SelectRow.svelte';
+	import TextRow from '#lib/ui/patterns/TextRow.svelte';
+	import ToggleRow from '#lib/ui/patterns/ToggleRow.svelte';
 	import ConnectionTest from './ConnectionTest.svelte';
-	import { httpsUrlProblem, type IdpForm, type LinkRule, type OpForm } from './connection-model';
+	import {
+		entityIdProblem,
+		httpsUrlProblem,
+		type IdpForm,
+		type LinkRule,
+		type OpForm
+	} from './connection-model';
+	import type { OpSettings } from './connection-settings';
 	import MetadataImport from './MetadataImport.svelte';
 	import OurDetails from './OurDetails.svelte';
 
@@ -23,26 +35,71 @@
 	 */
 	interface Props {
 		step: string;
+		live?: boolean;
+		editing?: boolean;
+		previewMetadata?: SamlMetadataClient['preview'];
+		hasSecret?: boolean;
+		discovering?: boolean;
+		discoverOidc?: (issuer: string, signal?: AbortSignal) => Promise<OidcDiscovery>;
 		op: OpForm;
 		idp: IdpForm;
+		/** What the test runs against (see `testBasis`). */
+		basis?: string;
+		/** The provider's connection settings: matching by email says whose "verified" counts. */
+		opSettings?: OpSettings;
 	}
 
-	let { step, op = $bindable(), idp = $bindable() }: Props = $props();
+	let {
+		step,
+		live = false,
+		editing = false,
+		previewMetadata,
+		hasSecret = false,
+		discovering = $bindable(false),
+		discoverOidc,
+		op = $bindable(),
+		idp = $bindable(),
+		basis,
+		opSettings = $bindable()
+	}: Props = $props();
 
-	let reading = $state(false);
+	let discoveryError = $state('');
+	let controller: AbortController | undefined;
 
 	/** Which read is the current one: a read for an issuer that has since changed is dropped. */
 	let reads = 0;
 	let timer: ReturnType<typeof setTimeout> | undefined;
-	function discover() {
+	async function discover() {
+		if (discovering) return;
 		const read = ++reads;
 		const issuer = op.issuer;
-		reading = true;
+		discovering = true;
 		clearTimeout(timer);
+		discoveryError = '';
+		if (live) {
+			op.discovered = false;
+			op.discovery = undefined;
+			controller?.abort();
+			controller = new AbortController();
+			try {
+				if (!discoverOidc) throw new Error(t('sf.create.unavailable'));
+				const result = await discoverOidc(issuer.trim(), controller.signal);
+				if (read !== reads || op.issuer !== issuer) return;
+				if (result.issuer !== issuer.trim()) throw new Error(t('sf.live.issuerMismatch'));
+				op.discovery = result;
+				op.discovered = true;
+			} catch (error) {
+				if (read === reads && op.issuer === issuer)
+					discoveryError = error instanceof Error ? error.message : t('sf.live.discoveryFailed');
+			} finally {
+				if (read === reads) discovering = false;
+			}
+			return;
+		}
 		timer = setTimeout(() => {
 			if (read !== reads || op.issuer !== issuer) return;
 			op.discovered = true;
-			reading = false;
+			discovering = false;
 		}, 500);
 	}
 
@@ -56,12 +113,19 @@
 		// Whatever was being read belongs to the old issuer.
 		reads++;
 		clearTimeout(timer);
-		reading = false;
+		controller?.abort();
+		discoveryError = '';
+		op.discovery = undefined;
+		discovering = false;
 		op.discovered = false;
 	});
 
 	// A read that is still waiting when this goes away is dropped with it.
-	$effect(() => () => clearTimeout(timer));
+	$effect(() => () => {
+		reads++;
+		controller?.abort();
+		clearTimeout(timer);
+	});
 
 	// The test passed for this provider and these credentials: others need a new one.
 	let lastCredentials = untrack(() => credentials());
@@ -83,14 +147,9 @@
 			description: t('sf.link.option.verified-email.desc')
 		},
 		{
-			value: 'ask',
-			label: t('sf.link.option.ask'),
-			description: t('sf.link.option.ask.desc')
-		},
-		{
-			value: 'new',
-			label: t('sf.link.option.new'),
-			description: t('sf.link.option.new.desc')
+			value: 'manual',
+			label: t('sf.link.option.manual'),
+			description: t('sf.link.option.manual.desc')
 		}
 	]);
 
@@ -115,9 +174,10 @@
 </script>
 
 {#snippet matching(value: LinkRule, change: (rule: LinkRule) => void)}
+	<p class="lead">{t('sf.link.lead')}</p>
 	<ChoiceCards
 		label={t('sf.link.label')}
-		columns={3}
+		columns={2}
 		{value}
 		onchange={(rule) => change(rule as LinkRule)}
 		options={linkOptions}
@@ -127,12 +187,14 @@
 {#if step === 'op-details'}
 	<TextRow
 		label={t('sf.row.name')}
+		required={live}
 		hint={t('sf.in.nameHint')}
 		placeholder="Acme Directory"
 		bind:value={op.name}
 	/>
 	<TextRow
 		label={t('sf.in.issuer')}
+		required={live}
 		placeholder="https://login.provider.example"
 		hint={t('sf.in.issuerHint')}
 		error={op.issuer ? httpsUrlProblem(op.issuer) : undefined}
@@ -141,29 +203,68 @@
 	<div>
 		<Button
 			variant="secondary"
-			disabled={!op.issuer || !!httpsUrlProblem(op.issuer)}
-			loading={reading}
+			disabled={discovering || !op.issuer || !!httpsUrlProblem(op.issuer)}
+			loading={discovering}
 			onclick={discover}>{t('sf.in.readConfig')}</Button
 		>
 	</div>
-	{#if op.discovered}
+	{#if discoveryError}<Callout tone="danger" live>{discoveryError}</Callout>{/if}
+	{#if op.discovered && (!live || op.discovery)}
 		<Callout tone="info" title={t('sf.import.found')}>
 			<DetailList columns={1} size="sm">
-				<DetailItem label={t('sf.ours.authorizeUrl')}>{op.issuer}/authorize</DetailItem>
-				<DetailItem label={t('sf.ours.tokenUrl')}>{op.issuer}/token</DetailItem>
-				<DetailItem label={t('sf.ours.keys')}>{op.issuer}/jwks</DetailItem>
+				<DetailItem label={t('sf.ours.authorizeUrl')}
+					>{live ? op.discovery?.authorization_endpoint : `${op.issuer}/authorize`}</DetailItem
+				>
+				<DetailItem label={t('sf.ours.tokenUrl')}
+					>{live ? op.discovery?.token_endpoint : `${op.issuer}/token`}</DetailItem
+				>
+				<DetailItem label={t('sf.ours.keys')}
+					>{live ? op.discovery?.jwks_uri : `${op.issuer}/jwks`}</DetailItem
+				>
 			</DetailList>
 		</Callout>
 	{/if}
-	<TextRow label={t('sf.row.clientId')} hint={t('sf.in.clientIdHint')} bind:value={op.clientId} />
+	<TextRow
+		required={live}
+		label={t('sf.row.clientId')}
+		hint={t('sf.in.clientIdHint')}
+		bind:value={op.clientId}
+	/>
 	<FieldRow label={t('sf.in.clientSecret')} plain>
 		<SecretField
 			label={t('sf.in.clientSecret')}
 			mode="enter"
+			stored={live && hasSecret}
+			required={live && !hasSecret}
 			hideLabel
 			bind:value={op.clientSecret}
 		/>
 	</FieldRow>
+	{#if live}
+		<Disclosure title={t('sf.live.accountOptions')}>
+			<TextRow label={t('sf.row.scopes')} required bind:value={op.scopes} />
+			<SelectRow
+				label={t('sf.link.label')}
+				value={op.link}
+				onchange={(value) => {
+					if (value === 'manual' || value === 'verified-email') op.link = value;
+				}}
+				options={linkOptions}
+			/>
+			<ToggleRow label={t('sf.live.requireVerified')} bind:checked={op.requireEmailVerified} />
+			<ToggleRow
+				label={t('cs.row.trustEmail')}
+				description={t('cs.desc.trustEmail')}
+				bind:checked={op.trustEmail}
+			/>
+			{#if op.trustEmail}<Callout tone="warning">{t('sf.link.trustWarn')}</Callout>{/if}
+			<ToggleRow
+				label={t('cs.row.jit')}
+				description={t('cs.desc.jit')}
+				bind:checked={op.jitProvisioning}
+			/>
+		</Disclosure>
+	{/if}
 {:else if step === 'op-share'}
 	<OurDetails items={opOurs} partner="provider" />
 {:else if step === 'op-attrs'}
@@ -176,12 +277,46 @@
 	/>
 {:else if step === 'op-link'}
 	{@render matching(op.link, (rule) => (op.link = rule))}
+	{#if op.link === 'verified-email' && opSettings}
+		<!-- Whose word "verified" is: only here, where it decides which account someone reaches. -->
+		<ToggleRow
+			label={t('cs.row.trustEmail')}
+			description={t('cs.desc.trustEmail')}
+			bind:checked={opSettings.trustEmail}
+		/>
+		{#if opSettings.trustEmail}
+			<Callout tone="warning" live>{t('sf.link.trustWarn')}</Callout>
+		{/if}
+	{/if}
 {:else if step === 'op-test'}
 	<ConnectionTest
 		lead={t('sf.in.testLead')}
 		checks={[t('sf.op.check.config'), t('sf.op.check.answered'), t('sf.op.check.token')]}
+		{basis}
 		bind:tested={op.tested}
 	/>
+{:else if step === 'idp-import' && live}
+	<TextRow label={t('sf.row.name')} required bind:value={idp.name} />
+	{#if editing}
+		<TextRow
+			label={t('sf.row.entityId')}
+			error={idp.entityId ? entityIdProblem(idp.entityId) : undefined}
+			bind:value={idp.entityId}
+		/>
+		<TextRow
+			label={t('sf.ours.ssoUrl')}
+			error={idp.acsUrl ? httpsUrlProblem(idp.acsUrl) : undefined}
+			bind:value={idp.acsUrl}
+		/>
+	{:else}
+		<MetadataImport bind:form={idp} partner="provider" live preview={previewMetadata} />
+	{/if}
+	{#if editing || idp.importMode === 'manual'}<TextArea
+			label={t('sf.ours.signingCert')}
+			required
+			mono
+			bind:value={idp.certificate}
+		/>{/if}
 {:else if step === 'idp-import'}
 	<TextRow
 		label={t('sf.row.name')}
@@ -202,11 +337,22 @@
 	/>
 {:else if step === 'idp-link'}
 	{@render matching(idp.link, (rule) => (idp.link = rule))}
+	{#if idp.link === 'verified-email'}
+		<p class="lead">{t('sf.link.idpSource')}</p>
+	{/if}
 {:else if step === 'idp-test'}
 	<ConnectionTest
 		lead={t('sf.in.testLead')}
 		checks={[t('sf.test.metadataRead'), t('sf.idp.check.response'), t('sf.idp.check.matched')]}
 		note={t('sf.idp.certNote', { days: 12 })}
+		{basis}
 		bind:tested={idp.tested}
 	/>
 {/if}
+
+<style>
+	.lead {
+		margin: 0;
+		color: var(--text-secondary);
+	}
+</style>

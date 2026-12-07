@@ -4,13 +4,13 @@
 		adminGuestRetentionAPI,
 		type GuestRetentionPreview,
 		type GuestRetentionResult
-	} from '$lib/api/admin-guest-retention';
+	} from '#lib/api/admin-guest-retention.js';
 	import AdminSection from './AdminSection.svelte';
 	let {
 		tenantId,
 		policyVersion,
 		disabled = false
-	} = $props<{ tenantId: string; policyVersion: string; disabled?: boolean }>();
+	}: { tenantId: string; policyVersion: string; disabled?: boolean } = $props();
 	let preview = $state<GuestRetentionPreview | null>(null);
 	let result = $state<GuestRetentionResult | null>(null);
 	let busy = $state(false);

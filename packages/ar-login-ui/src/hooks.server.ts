@@ -1,3 +1,5 @@
+import type { RequestEvent } from '@sveltejs/kit';
+
 /**
  * SvelteKit Server Hooks
  *
@@ -7,44 +9,59 @@
  * - CSRF protection via Origin/Referer header validation
  * - Accept-Language based locale detection
  */
+import {
+	PUBLIC_API_PROXY_BACKEND_URL,
+	PUBLIC_API_BASE_URL,
+	PUBLIC_AUTHRIM_ISSUER,
+	PUBLIC_HUMAN_VERIFICATION_PROVIDER
+} from '$app/env/public';
 
-import { env as dynamicEnv } from '$env/dynamic/public';
-import { env as privateEnv } from '$env/dynamic/private';
-import type { Handle, RequestEvent } from '@sveltejs/kit';
-import { sequence } from '@sveltejs/kit/hooks';
+import {
+	EMAIL_VERIFICATION_ORIGIN_TRIAL_TOKENS,
+	EMAIL_VERIFICATION_ORIGIN_TRIAL_TOKEN
+} from '$app/env/private';
+import { sequence, type Handle } from '@sveltejs/kit/hooks';
+
 import {
 	LOGIN_TENANT_HOST_COOKIE,
 	REMEMBERED_TENANT_COOKIE,
 	getLoginTenantHost,
 	getRememberedTenantHost,
 	normalizeTenantHost
-} from '$lib/discovery-session';
-import { getAuthConfig } from '$lib/auth';
-import type { AuthenticationMethodsResponse } from '$lib/api/authentication-methods';
+} from '#lib/discovery-session.js';
+import { getAuthConfig } from '#lib/auth.js';
+import type { AuthenticationMethodsResponse } from '#lib/api/authentication-methods.js';
 import {
 	getCachedAuthenticationMethods,
+	peekCachedAuthenticationMethods,
 	resolveHumanVerificationProviderFromAuthenticationMethods,
 	type HumanVerificationProvider
-} from '$lib/server/authentication-methods-cache';
-import { getAccountPageCanonicalRedirectUrl } from '$lib/server/account-canonical-url';
-import { toDocumentDirection, toDocumentLanguage, type LoginUILocale } from '$lib/i18n/locales';
+} from '#lib/server/authentication-methods-cache.js';
+import { getAccountPageCanonicalRedirectUrl } from '#lib/server/account-canonical-url.js';
+import { toDocumentDirection, toDocumentLanguage, type LoginUILocale } from '#lib/i18n/locales.js';
 import {
 	getLoginUILanguageConfig,
 	resolveEnabledLoginUILocale,
 	resolveEnabledLoginUILocalePreferenceList
-} from '$lib/i18n/config';
-import { shouldUseFastPlainLoginShell } from '$lib/server/login-entry-fast-path';
+} from '#lib/i18n/config.js';
+import { shouldUseFastPlainLoginShell } from '#lib/server/login-entry-fast-path.js';
 import {
 	loadAccountPageInitialData,
 	type AccountPageInitialData
-} from '$lib/server/account-page-initial-data';
-import { sanitizeColor } from '$lib/utils/url-validation';
+} from '#lib/server/account-page-initial-data.js';
+import { sanitizeColor } from '#lib/utils/url-validation.js';
+import { getPlatformEnv } from '#lib/server/platform-env.js';
+import { createLiteHandleFetch, isLiteRoute, liteGuardHandle } from '#lib/server/lite/guard.js';
+import { liteTransformPageChunk } from '#lib/server/lite/document.js';
+import { isLiteModeAnswer, type LiteModeAnswer } from '#lib/lite/routing.js';
 import {
+	buildFirstPaintThemeScript,
 	LOGIN_UI_THEME_HINT_COOKIE,
 	LOGIN_UI_THEME_HINT_MAX_AGE_SECONDS,
 	normalizeLoginUIThemeMode,
 	resolveLoginUIThemeBackground
-} from '$lib/theme-bootstrap';
+} from '#lib/theme-bootstrap.js';
+import { readPalette } from '#lib/palettes.js';
 
 type ContentSecurityPolicyHumanVerificationProvider = HumanVerificationProvider | 'all';
 
@@ -102,7 +119,7 @@ function getExplicitProxyBackendUrl(platformEnv?: Record<string, unknown>): stri
 	const candidates = [
 		platformEnv?.API_BACKEND_URL,
 		platformEnv?.PUBLIC_API_PROXY_BACKEND_URL,
-		dynamicEnv.PUBLIC_API_PROXY_BACKEND_URL,
+		PUBLIC_API_PROXY_BACKEND_URL,
 		import.meta.env.PUBLIC_API_PROXY_BACKEND_URL,
 		typeof process !== 'undefined' ? process.env?.API_BACKEND_URL : undefined,
 		typeof process !== 'undefined' ? process.env?.PUBLIC_API_PROXY_BACKEND_URL : undefined
@@ -128,10 +145,10 @@ export function getConfiguredApiBackendUrl(
 
 	const candidates = [
 		platformEnv?.PUBLIC_API_BASE_URL,
-		dynamicEnv.PUBLIC_API_BASE_URL,
+		PUBLIC_API_BASE_URL,
 		import.meta.env.PUBLIC_API_BASE_URL,
 		platformEnv?.PUBLIC_AUTHRIM_ISSUER,
-		dynamicEnv.PUBLIC_AUTHRIM_ISSUER,
+		PUBLIC_AUTHRIM_ISSUER,
 		import.meta.env.PUBLIC_AUTHRIM_ISSUER,
 		typeof process !== 'undefined' ? process.env?.PUBLIC_API_BASE_URL : undefined,
 		typeof process !== 'undefined' ? process.env?.PUBLIC_AUTHRIM_ISSUER : undefined
@@ -150,13 +167,13 @@ export function getConfiguredApiBackendUrl(
 function getConfiguredForwardedHost(platformEnv?: Record<string, unknown>): string | undefined {
 	const candidates = [
 		platformEnv?.PUBLIC_AUTHRIM_ISSUER,
-		dynamicEnv.PUBLIC_AUTHRIM_ISSUER,
+		PUBLIC_AUTHRIM_ISSUER,
 		import.meta.env.PUBLIC_AUTHRIM_ISSUER,
 		platformEnv?.PUBLIC_API_BASE_URL,
-		dynamicEnv.PUBLIC_API_BASE_URL,
+		PUBLIC_API_BASE_URL,
 		import.meta.env.PUBLIC_API_BASE_URL,
 		platformEnv?.PUBLIC_API_PROXY_BACKEND_URL,
-		dynamicEnv.PUBLIC_API_PROXY_BACKEND_URL,
+		PUBLIC_API_PROXY_BACKEND_URL,
 		import.meta.env.PUBLIC_API_PROXY_BACKEND_URL,
 		platformEnv?.API_BACKEND_URL,
 		typeof process !== 'undefined' ? process.env?.PUBLIC_AUTHRIM_ISSUER : undefined,
@@ -184,7 +201,7 @@ function getConfiguredForwardedHost(platformEnv?: Record<string, unknown>): stri
 function shouldUseRequestHostAsForwardedHost(platformEnv?: Record<string, unknown>): boolean {
 	const candidates = [
 		platformEnv?.PUBLIC_API_BASE_URL,
-		dynamicEnv.PUBLIC_API_BASE_URL,
+		PUBLIC_API_BASE_URL,
 		import.meta.env.PUBLIC_API_BASE_URL,
 		typeof process !== 'undefined' ? process.env?.PUBLIC_API_BASE_URL : undefined
 	];
@@ -259,8 +276,9 @@ function buildConnectSrc(platformEnv?: Record<string, unknown>): string {
 	// When proxy is disabled, add the API origin only if PUBLIC_API_BASE_URL is set to a full URL
 	const apiBaseUrl =
 		(platformEnv?.PUBLIC_API_BASE_URL as string | undefined)?.trim() ||
-		dynamicEnv.PUBLIC_API_BASE_URL?.trim() ||
+		PUBLIC_API_BASE_URL?.trim() ||
 		import.meta.env.PUBLIC_API_BASE_URL?.trim();
+
 	if (apiBaseUrl) {
 		try {
 			return `connect-src 'self' ${new URL(apiBaseUrl).origin}`;
@@ -303,7 +321,10 @@ export function buildContentSecurityPolicy(
 	const uniqueConnectOrigins = [...new Set(connectOrigins)];
 	const uniqueStyleOrigins = [...new Set(styleOrigins)];
 	const scriptSrc = `script-src 'self' 'unsafe-inline'${uniqueScriptOrigins.length ? ` ${uniqueScriptOrigins.join(' ')}` : ''}`;
-	const frameSrc = uniqueFrameOrigins.length ? [`frame-src ${uniqueFrameOrigins.join(' ')}`] : [];
+	// 'self': the statement text framed on the consent step (`/statements/<slug>/embed`).
+	const frameSrc = [
+		`frame-src 'self'${uniqueFrameOrigins.length ? ` ${uniqueFrameOrigins.join(' ')}` : ''}`
+	];
 	const styleSrc = `style-src 'self' 'unsafe-inline' https://fonts.googleapis.com${uniqueStyleOrigins.length ? ` ${uniqueStyleOrigins.join(' ')}` : ''}`;
 	const connectSrc = `${buildConnectSrc(platformEnv)}${uniqueConnectOrigins.length ? ` ${uniqueConnectOrigins.join(' ')}` : ''}`;
 
@@ -317,6 +338,14 @@ export function buildContentSecurityPolicy(
 		...frameSrc,
 		"frame-ancestors 'none'"
 	].join('; ');
+}
+
+/**
+ * The text of a statement for the frame on the consent step (`/statements/<slug>/embed`): the only
+ * page this origin may frame, and only this origin.
+ */
+export function isStatementEmbedPath(pathname: string): boolean {
+	return /^\/statements\/[^/]+\/embed\/?$/u.test(pathname);
 }
 
 function getCacheKeyOrigin(apiBackendUrl: string): string {
@@ -357,6 +386,7 @@ async function fetchAuthenticationMethodsForRequest(
 			(platformEnv?.AR_ROUTER as ServiceBinding | undefined) ??
 			(platformEnv?.API_SERVICE as ServiceBinding | undefined) ??
 			null;
+
 		const upstreamBaseUrl = apiBinding
 			? getForwardedHostApiBackendUrl(apiBackendUrl, forwardedHost)
 			: apiBackendUrl;
@@ -373,6 +403,41 @@ async function fetchAuthenticationMethodsForRequest(
 		if (!response.ok) return null;
 
 		return (await response.json()) as AuthenticationMethodsResponse;
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * A public, read-only backend API for a page drawn on the server (the statement page): sent for
+ * the tenant the request is for, chosen as the API proxy chooses it (`getForwardedHost`: the
+ * tenant host of the URL or of the shared Login UI's tenant cookie, else the original host), so a
+ * page on the shared Login UI reads the chosen tenant's data. No credential is sent with it.
+ */
+export async function fetchPublicApiForPageRequest(
+	event: RequestEvent,
+	path: string
+): Promise<{ status: number; json: unknown } | null> {
+	if (!path.startsWith('/') || path.startsWith('//')) return null;
+	const platformEnv = getPlatformEnv(event);
+	const apiBackendUrl = getApiBackendUrl(platformEnv);
+	const forwardedHost = getForwardedHost(event, platformEnv);
+	const apiBinding =
+		(platformEnv?.AR_ROUTER as ServiceBinding | undefined) ??
+		(platformEnv?.API_SERVICE as ServiceBinding | undefined) ??
+		null;
+	try {
+		const base = apiBinding
+			? getForwardedHostApiBackendUrl(apiBackendUrl, forwardedHost)
+			: apiBackendUrl;
+		const url = new URL(path, base);
+		const headers = buildProxyHeaders(event, platformEnv, forwardedHost);
+		for (const name of ['cookie', 'authorization', 'dpop']) headers.delete(name);
+		headers.set('Accept', 'application/json');
+		const response = apiBinding
+			? await apiBinding.fetch(url.toString(), { headers })
+			: await fetch(new Request(url.toString(), { headers }));
+		return { status: response.status, json: await response.json().catch(() => null) };
 	} catch {
 		return null;
 	}
@@ -414,6 +479,7 @@ export function createAccountPageBootstrapFetch(
 		(platformEnv?.AR_ROUTER as ServiceBinding | undefined) ??
 		(platformEnv?.API_SERVICE as ServiceBinding | undefined) ??
 		null;
+
 	const upstreamBaseUrl = apiBinding
 		? getForwardedHostApiBackendUrl(apiBackendUrl, forwardedHost)
 		: apiBackendUrl;
@@ -463,6 +529,7 @@ export async function fetchLoginChallengeThemeTargetForPageRequest(
 			(platformEnv?.AR_ROUTER as ServiceBinding | undefined) ??
 			(platformEnv?.API_SERVICE as ServiceBinding | undefined) ??
 			null;
+
 		const upstreamBaseUrl = apiBinding
 			? getForwardedHostApiBackendUrl(apiBackendUrl, forwardedHost)
 			: apiBackendUrl;
@@ -476,10 +543,12 @@ export async function fetchLoginChallengeThemeTargetForPageRequest(
 		if (!response.ok) {
 			return { challengeId, valid: false, clientId: null };
 		}
+
 		const data = (await response.json()) as {
 			protocol?: unknown;
 			client?: { client_id?: unknown };
 		};
+
 		// The challenge of a SAML request is valid and names no client: the default methods apply.
 		if (data.protocol === 'saml' && data.client === undefined) {
 			return { challengeId, valid: true, clientId: null };
@@ -504,6 +573,22 @@ export async function getCachedAuthenticationMethodsForRequest(
 
 	return getCachedAuthenticationMethods(cacheKey, () =>
 		fetchAuthenticationMethodsForRequest(event, platformEnv, apiBackendUrl, forwardedHost)
+	);
+}
+
+/**
+ * Cache-only read of the request's authentication methods answer: never fetches, so a miss is
+ * null. For the plain sign-in entry, which skips the bootstrap for speed.
+ */
+export function peekCachedAuthenticationMethodsForRequest(
+	event: RequestEvent,
+	platformEnv: Record<string, unknown> | undefined
+): AuthenticationMethodsResponse | null {
+	return peekCachedAuthenticationMethods(
+		buildAuthenticationMethodsCacheKey(
+			getApiBackendUrl(platformEnv),
+			getForwardedHost(event, platformEnv)
+		)
 	);
 }
 
@@ -581,27 +666,49 @@ export function shouldBootstrapLoginUIThemeForRequest(
 export function resolveInitialLoginUIAppearance(
 	authenticationMethods: AuthenticationMethodsResponse | null | undefined,
 	themeHint?: { theme?: string | null }
-): { background: string; colorScheme: 'light' | 'dark' | 'light dark' } {
+): {
+	background: string;
+	colorScheme: 'light' | 'dark' | 'light dark';
+	/** Set when the mode is not known yet (`auto`, no hint): the dark first-frame colour for the script. */
+	darkBackground?: string;
+} {
 	const ui = authenticationMethods?.ui;
-	const configuredBackground = sanitizeColor(ui?.pageTemplate?.backgroundColor);
+	// The tenant's background of each mode: its light one, or the one set for dark mode (none set:
+	// the palette's own, not the light one).
+	const lightBackground = sanitizeColor(ui?.pageTemplate?.backgroundColor);
+	const darkColors = ui?.pageTemplate?.darkColors;
+	const darkBackground = sanitizeColor(darkColors?.background);
+	const configured = (mode: 'light' | 'dark') =>
+		mode === 'dark' ? darkBackground : lightBackground;
 	// The page background of the theme template in the mode the page opens in.
-	const template = ui?.themeTemplate;
+	// The palette names the colours; `themeTemplate` is its pre-palette name, kept for old servers.
+	const template = readPalette(ui?.pageTemplate?.palette) ?? ui?.themeTemplate;
 	const theme = ui?.theme?.trim().toLowerCase();
 	if (theme === 'dark') {
 		return {
-			background: resolveLoginUIThemeBackground('dark', template, configuredBackground),
+			background: resolveLoginUIThemeBackground('dark', template, configured('dark')),
 			colorScheme: 'dark'
 		};
 	}
 	if (theme === 'auto') {
-		return {
-			background: resolveLoginUIThemeBackground('light', template, configuredBackground),
-			colorScheme: 'light dark'
-		};
+		// A tenant that names no mode opens in the mode the visitor's last page resolved to (`auto`
+		// cannot be fixed, so the hint is always the visitor's to give). With no hint the page
+		// opens light and takes the system's colour scheme.
+		const hinted = normalizeLoginUIThemeMode(themeHint?.theme);
+		return hinted
+			? {
+					background: resolveLoginUIThemeBackground(hinted, template, configured(hinted)),
+					colorScheme: hinted
+				}
+			: {
+					background: resolveLoginUIThemeBackground('light', template, configured('light')),
+					colorScheme: 'light dark',
+					darkBackground: resolveLoginUIThemeBackground('dark', template, configured('dark'))
+				};
 	}
 	if (theme === 'light') {
 		return {
-			background: resolveLoginUIThemeBackground('light', template, configuredBackground),
+			background: resolveLoginUIThemeBackground('light', template, configured('light')),
 			colorScheme: 'light'
 		};
 	}
@@ -615,7 +722,7 @@ export function resolveInitialLoginUIAppearance(
 	}
 
 	return {
-		background: resolveLoginUIThemeBackground('light', template, configuredBackground),
+		background: resolveLoginUIThemeBackground('light', template, configured('light')),
 		colorScheme: 'light'
 	};
 }
@@ -666,7 +773,7 @@ function resolveHumanVerificationProviderForCsp(
 	const configured = [
 		platformEnv?.LOGIN_UI_CSP_HUMAN_VERIFICATION_PROVIDER,
 		platformEnv?.PUBLIC_HUMAN_VERIFICATION_PROVIDER,
-		dynamicEnv.PUBLIC_HUMAN_VERIFICATION_PROVIDER,
+		PUBLIC_HUMAN_VERIFICATION_PROVIDER,
 		import.meta.env.PUBLIC_HUMAN_VERIFICATION_PROVIDER
 	];
 	for (const value of configured) {
@@ -690,9 +797,11 @@ export function shouldProxyPath(pathname: string): boolean {
 	);
 }
 
-function getPlatformEnv(event: RequestEvent): Record<string, unknown> | undefined {
-	return (event.platform as { env?: Record<string, unknown> } | undefined)?.env;
-}
+/** The server-only variables declared in src/env.ts, by name. */
+const SERVER_ENV_VARIABLES: Readonly<Record<string, string | undefined>> = {
+	EMAIL_VERIFICATION_ORIGIN_TRIAL_TOKENS,
+	EMAIL_VERIFICATION_ORIGIN_TRIAL_TOKEN
+};
 
 function getServerEnvironmentValue(
 	platformEnv: Record<string, unknown> | undefined,
@@ -701,8 +810,9 @@ function getServerEnvironmentValue(
 	if (platformEnv && Object.prototype.hasOwnProperty.call(platformEnv, name)) {
 		return platformEnv[name];
 	}
-	if (Object.prototype.hasOwnProperty.call(privateEnv, name)) {
-		return privateEnv[name];
+	const privateValue = SERVER_ENV_VARIABLES[name];
+	if (privateValue !== undefined) {
+		return privateValue;
 	}
 
 	return typeof process !== 'undefined' ? process.env?.[name] : undefined;
@@ -714,6 +824,7 @@ function normalizeEmailVerificationOriginTrialToken(value: unknown): string | nu
 	}
 
 	const token = value.trim();
+
 	if (
 		token.length < EMAIL_VERIFICATION_ORIGIN_TRIAL_TOKEN_MIN_LENGTH ||
 		token.length > EMAIL_VERIFICATION_ORIGIN_TRIAL_TOKEN_MAX_LENGTH ||
@@ -1051,6 +1162,7 @@ export const apiProxyHandle: Handle = async ({ event, resolve }) => {
 		(platformEnv?.AR_ROUTER as ServiceBinding | undefined) ??
 		(platformEnv?.API_SERVICE as ServiceBinding | undefined) ??
 		null;
+
 	const upstreamBaseUrl = apiBinding
 		? getForwardedHostApiBackendUrl(apiBackendUrl, forwardedHost)
 		: apiBackendUrl;
@@ -1105,7 +1217,7 @@ const accountCanonicalHostHandle: Handle = async ({ event, resolve }) => {
 	return resolve(event);
 };
 
-const securityHeadersHandle: Handle = async ({ event, resolve }) => {
+export const securityHeadersHandle: Handle = async ({ event, resolve }) => {
 	const platformEnv = getPlatformEnv(event);
 	const response = await resolve(event);
 	const humanVerificationProvider = resolveHumanVerificationProviderForCsp(
@@ -1113,15 +1225,27 @@ const securityHeadersHandle: Handle = async ({ event, resolve }) => {
 		platformEnv
 	);
 	const csp = buildContentSecurityPolicy(platformEnv, humanVerificationProvider);
+	const framedBySelf = isStatementEmbedPath(event.url.pathname);
 
-	response.headers.set('Content-Security-Policy', csp);
+	response.headers.set(
+		'Content-Security-Policy',
+		framedBySelf ? csp.replace("frame-ancestors 'none'", "frame-ancestors 'self'") : csp
+	);
 	response.headers.set('Referrer-Policy', 'strict-origin-when-cross-origin');
 	response.headers.set('X-Content-Type-Options', 'nosniff');
-	response.headers.set('X-Frame-Options', 'DENY');
+	response.headers.set('X-Frame-Options', framedBySelf ? 'SAMEORIGIN' : 'DENY');
 	response.headers.set('Cross-Origin-Opener-Policy', 'same-origin');
 	response.headers.set('Cross-Origin-Resource-Policy', 'same-origin');
 	response.headers.set('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
 	response.headers.set('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+	// The platform's noindex request (an environment that must stay out of search engines).
+	if (
+		(event.locals.authenticationMethods ?? event.locals.peekedAuthenticationMethods)
+			?.environmentBanner?.noindex === true &&
+		isHtmlDocumentResponse(response)
+	) {
+		response.headers.set('X-Robots-Tag', 'noindex, nofollow');
+	}
 	return response;
 };
 
@@ -1180,7 +1304,7 @@ export function resolveAuthenticationMethodsClientId(
 		: null;
 }
 
-const loginUIThemeBootstrapHandle: Handle = async ({ event, resolve }) => {
+export const loginUIThemeBootstrapHandle: Handle = async ({ event, resolve }) => {
 	const platformEnv = getPlatformEnv(event);
 	if (shouldBootstrapLoginUIThemeForRequest(event, platformEnv)) {
 		const challengeTarget = shouldResolveLoginChallengeThemeTarget(event.url.pathname)
@@ -1205,6 +1329,13 @@ const loginUIThemeBootstrapHandle: Handle = async ({ event, resolve }) => {
 		if (accountPageInitial) {
 			event.locals.accountPageInitial = accountPageInitial;
 		}
+	} else if (shouldBootstrapLoginUITheme(event.url.pathname)) {
+		// The plain sign-in entry skips the bootstrap: only a cached answer can tell the banner
+		// (a miss shows none on the server; the page asks for itself after load).
+		event.locals.peekedAuthenticationMethods = peekCachedAuthenticationMethodsForRequest(
+			event,
+			platformEnv
+		);
 	}
 
 	return resolve(event);
@@ -1237,6 +1368,15 @@ export const localeHandle: Handle = async ({ event, resolve }) => {
 			getInitialLoginUIThemeHint(event)
 		);
 		setInitialLoginUIThemeHint(event, event.locals.authenticationMethods);
+		if (isLiteRoute(event)) {
+			return resolve(event, {
+				transformPageChunk: ({ html }) =>
+					liteTransformPageChunk(html, {
+						language: toDocumentLanguage(locale),
+						direction: toDocumentDirection(locale)
+					})
+			});
+		}
 		return resolve(event, {
 			transformPageChunk: ({ html }) =>
 				html
@@ -1244,6 +1384,12 @@ export const localeHandle: Handle = async ({ event, resolve }) => {
 					.replace('__AUTHRIM_DOCUMENT_DIRECTION__', toDocumentDirection(locale))
 					.replaceAll('__AUTHRIM_INITIAL_BACKGROUND__', initialAppearance.background)
 					.replaceAll('__AUTHRIM_INITIAL_COLOR_SCHEME__', initialAppearance.colorScheme)
+					.replace(
+						'__AUTHRIM_THEME_FIRST_PAINT__',
+						initialAppearance.darkBackground !== undefined
+							? buildFirstPaintThemeScript(initialAppearance.darkBackground)
+							: ''
+					)
 		});
 	};
 
@@ -1304,8 +1450,18 @@ export const localeHandle: Handle = async ({ event, resolve }) => {
 	return resolveWithLocale(languageConfig.defaultLocale);
 };
 
+/** The request's lite Login UI mode, from the tenant's authentication methods answer. */
+async function readLiteModeForRequest(event: RequestEvent): Promise<LiteModeAnswer> {
+	const methods = await getCachedAuthenticationMethodsForRequest(event, getPlatformEnv(event));
+	const mode = methods?.ui.lite?.mode;
+	return isLiteModeAnswer(mode) ? mode : 'off';
+}
+
+export const handleFetch = createLiteHandleFetch(readLiteModeForRequest);
+
 export const handle = sequence(
 	httpsRedirectHandle,
+	liteGuardHandle,
 	loginTenantHostCookieHandle,
 	accountCanonicalHostHandle,
 	apiProxyHandle,

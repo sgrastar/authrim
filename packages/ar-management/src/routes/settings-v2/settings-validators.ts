@@ -3,6 +3,7 @@
  * UI locales, the post login and App Login settings). Shared by the tenant, app and platform
  * routes and by the bulk apply.
  */
+import { checkLiteLogoDataUri } from '@authrim/ar-lib-core/utils/lite-logo';
 import type { CategoryName, Env, SettingsPatchRequest, DatabaseSource } from '@authrim/ar-lib-core';
 import {
   dcrReservedTargetProblem,
@@ -13,6 +14,8 @@ import {
   validateAccountPagePath,
   validateLoginUICustomCss,
   validatePostLoginRedirectUrl,
+  validateSamlLoginRelayState,
+  validateSamlLoginSpEntityId,
   validateTenantUIBaseUrlAsync,
   validateTrustedRedirectOrigins,
 } from '@authrim/ar-lib-core';
@@ -86,6 +89,19 @@ export function validateLoginUIPatch(body: SettingsPatchRequest): {
   message?: string;
   details?: Record<string, unknown>;
 } {
+  const liteLogo = body.set?.['login-ui.lite_logo'];
+  if (liteLogo !== undefined && liteLogo !== '') {
+    const check = checkLiteLogoDataUri(liteLogo);
+    if (!check.ok) {
+      return {
+        ok: false,
+        message:
+          'login-ui.lite_logo must be a still PNG or WebP image as a data: URI, at most 8 KB and 640x160 pixels',
+        details: { reason: check.reason },
+      };
+    }
+  }
+
   const supportedLocales = body.set?.['login-ui.supported_locales'];
   const defaultLocale = body.set?.['login-ui.default_locale'];
   const primaryLocales = body.set?.['login-ui.primary_locales'];
@@ -266,6 +282,28 @@ export function validateLoginUIPatch(body: SettingsPatchRequest): {
             ) {
               throw new Error('Account page show_for_guests must be boolean');
             }
+            for (const key of [
+              'launcher_heading',
+              'launcher_search',
+              'launcher_favorites',
+            ] as const) {
+              if (placement[key] !== undefined && typeof placement[key] !== 'boolean') {
+                throw new Error(`Account page ${key} must be boolean`);
+              }
+            }
+            if (placement.launcher_ids !== undefined) {
+              const ids = placement.launcher_ids;
+              if (
+                !Array.isArray(ids) ||
+                ids.length > 100 ||
+                new Set(ids).size !== ids.length ||
+                ids.some((item) => typeof item !== 'string' || !/^[A-Za-z0-9_-]{1,96}$/u.test(item))
+              ) {
+                throw new Error(
+                  'Account page launcher_ids must be a list of up to 100 unique launcher IDs'
+                );
+              }
+            }
             if (placement.enabled !== false && snapshots !== undefined) {
               if (!snapshots || typeof snapshots !== 'object' || Array.isArray(snapshots))
                 throw new Error('Published definitions require screen snapshots');
@@ -289,6 +327,7 @@ export function validateLoginUIPatch(body: SettingsPatchRequest): {
                     'text',
                     'link',
                     'divider',
+                    'account_upgrade_widget',
                     'account_profile_widget',
                     'account_device_list_widget',
                     'account_session_widget',
@@ -528,6 +567,74 @@ export async function validateAppLoginTarget(
   return { ok: true };
 }
 
+/**
+ * The SAML service provider a direct Login UI sign-in goes on to (IdP-initiated SSO): one of the
+ * tenant's enabled `saml_sp` providers, named by its entity ID, with a RelayState of at most 80
+ * bytes.
+ */
+export async function validateSamlLoginTarget(
+  env: Env,
+  tenantId: string,
+  input: { entityId: unknown; relayState: unknown },
+  sideEffects?: 'none'
+): Promise<{ ok: true } | { ok: false; status: number; error: string; message: string }> {
+  if (!validateSamlLoginSpEntityId(input.entityId)) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'bad_request',
+      message: 'login-entry.saml_login_sp_entity_id is required when SAML login is selected',
+    };
+  }
+  if (input.relayState !== undefined && !validateSamlLoginRelayState(input.relayState)) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'bad_request',
+      message:
+        'login-entry.saml_login_relay_state must be at most 80 bytes, without control characters',
+    };
+  }
+  const entityId = input.entityId.trim();
+  const adapter = await resolveAuthCorePersistenceAdapterFromEnv(env, 'settings-v2-saml-login', {
+    tenantId,
+    ...(sideEffects ? { sideEffects } : {}),
+  });
+  const rows = await adapter.query<{ config_json: string | null; enabled: number | boolean }>(
+    `SELECT config_json, enabled FROM identity_providers
+      WHERE tenant_id = ? AND provider_type = 'saml_sp'`,
+    [tenantId]
+  );
+  const matches = rows.filter((row) => {
+    try {
+      const config = JSON.parse(String(row.config_json ?? '{}')) as { entityId?: unknown };
+      return config.entityId === entityId;
+    } catch {
+      return false;
+    }
+  });
+  if (matches.length !== 1) {
+    return {
+      ok: false,
+      status: matches.length === 0 ? 404 : 409,
+      error: matches.length === 0 ? 'not_found' : 'conflict',
+      message:
+        matches.length === 0
+          ? `SAML service provider "${entityId}" was not found in this tenant`
+          : `More than one SAML service provider has the entity ID "${entityId}"`,
+    };
+  }
+  if (matches[0].enabled !== 1 && matches[0].enabled !== true) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'bad_request',
+      message: `SAML service provider "${entityId}" is disabled`,
+    };
+  }
+  return { ok: true };
+}
+
 export async function validateClientAppLoginPatch(
   env: Env,
   tenantId: string,
@@ -723,6 +830,27 @@ export async function validatePostLoginRelatedPatch(
             loginEntry['login-entry.app_login_scope'] ??
             'openid profile email',
           trustedOrigins,
+        },
+        sideEffects
+      );
+      if (!validation.ok) {
+        return validation;
+      }
+    }
+
+    if (effectiveBehavior === 'saml_login') {
+      const validation = await validateSamlLoginTarget(
+        env,
+        tenantId,
+        {
+          entityId:
+            set['login-entry.saml_login_sp_entity_id'] ??
+            loginEntry['login-entry.saml_login_sp_entity_id'] ??
+            '',
+          relayState:
+            set['login-entry.saml_login_relay_state'] ??
+            loginEntry['login-entry.saml_login_relay_state'] ??
+            '',
         },
         sideEffects
       );

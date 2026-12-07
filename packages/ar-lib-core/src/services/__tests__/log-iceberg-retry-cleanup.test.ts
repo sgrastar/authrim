@@ -13,6 +13,7 @@ import { readLogIcebergRetryPayload } from '../log-iceberg-runtime';
 import { decryptLogIcebergRecord } from '../log-iceberg-record';
 import { logIcebergDigest, logIcebergRecordId } from '../log-iceberg-store';
 import { isLogIcebergRetryErasureMarker } from '../log-iceberg-retry-marker';
+import { TenantBackupMutationDeferredError } from '../tenant-portability/covered-mutation';
 
 describe('bounded retry body cleanup', () => {
   let f: Awaited<ReturnType<typeof icebergFixture>>;
@@ -238,6 +239,18 @@ describe('bounded retry body cleanup', () => {
       .prepare('UPDATE log_iceberg_outbox SET expires_at=0,payload_digest=?,payload_bytes=?')
       .run(digest, body.length);
     expect((await run()).failed).toBe(1);
+    expect(objects.get(key)?.bytes.length).toBeGreaterThan(0);
+  });
+  it('skips a tenant a backup export asked to wait: no failure, error code or later retry time', async () => {
+    const record = await f.record('zero', { expiresAt: 0 });
+    const { id, key } = await stage(record);
+    const read = () => f.db.prepare('SELECT * FROM log_iceberg_outbox WHERE id=?').get(id);
+    const before = read();
+    ports.coverTenant = async () => {
+      throw new TenantBackupMutationDeferredError();
+    };
+    expect(await run()).toEqual({ leased: true, retired: 0, retained: 0, failed: 0 });
+    expect(read()).toEqual(before);
     expect(objects.get(key)?.bytes.length).toBeGreaterThan(0);
   });
   it('keeps capturing backup preimages and fails before a stale lease can mark an object', async () => {

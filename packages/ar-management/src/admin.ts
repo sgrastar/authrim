@@ -1,4 +1,14 @@
-import { logCoverageHeaders, logDetailWindow, logPageRequest } from './log-read-adapter';
+import {
+  archiveEquals,
+  logCoverageHeaders,
+  logReadCostHeaders,
+  logDetailWindow,
+  logPageRequest,
+  blankFilter,
+  inClause,
+  MAX_FILTER_VALUES,
+  queryValues,
+} from './log-read-adapter';
 import { logQueryErrorResponse } from './log-archive-query';
 /**
  * Admin API Endpoints
@@ -33,7 +43,6 @@ import {
   createErrorResponse,
   AR_ERROR_CODES,
   validateAllowedOrigins,
-  createAuditLogFromContext,
   getLogger,
   // Crypto utilities
   hashClientSecret,
@@ -57,7 +66,6 @@ import {
   isDatabaseSource,
   LinkedIdentityRepository,
   PasskeyRepository,
-  RoleRepository,
   SubjectIdentifierRepository,
   getTenantMetadataContextFromHono,
   resolveTenantAssignedDatabaseSourcesFromRegistry,
@@ -67,6 +75,8 @@ import {
   transitionAccountAuthenticationState,
   readAccountAuthenticationState,
   produceNotificationDelivery,
+  NotificationQuotaExceededError,
+  emailQuotaExceededResponse,
   SESSION_MAX_TTL_DEFINITION,
   type CanonicalOtpLoginUser,
 } from '@authrim/ar-lib-core';
@@ -75,7 +85,6 @@ import {
   parseClientStringArray,
   isCharArrayLike,
   getErrorDetailsForResponse,
-  scheduleAdminAuditLog,
   toMilliseconds,
   toSeconds,
 } from './admin-shared';
@@ -87,19 +96,24 @@ import {
   getAuditTimeRange,
   type AuditHotQueryContext,
 } from './audit-hot-query';
+import { isAdminOperationCoreEventRow } from './admin-operation-core-events';
 import { getAuditJsonTextExpr } from './audit-sql-dialect';
 import {
   attemptImmediateAccountDirectoryRemovals,
   eraseAccountPiiAfterDirectoryRemovalPrepared,
+  fenceAccountDeletion,
+  AccountDeletionHeldError,
   markAccountDirectoryRemovalsReady,
   prepareAccountDirectoryRemoval,
 } from './account-directory-removal-producer';
 import { timeManagementRequestDiagnosticOperation } from './request-diagnostics';
 import { findActiveAccountLegalHold } from './account-legal-hold-guard';
+import { deleteAccountAuthorizationRows } from './account-deletion';
 import { prepareAccountTombstone, writeAccountTombstone } from './account-tombstone-write';
 import { usesRoutedAccountStorage } from './tenant-routed-storage';
 import { isInactiveAccountRouteError } from './account-route-errors';
 import { CrossShardAccountExactSearchService } from './cross-shard-account-list';
+import { recordAdminOperationAudit } from './admin-operation-audit';
 
 const TOKEN_REGISTRATION_ERROR_BODY_MAX_BYTES = 64 * 1024;
 
@@ -152,6 +166,7 @@ export {
   adminStatsHandler,
   adminUsersListHandler,
   adminUserGetHandler,
+  adminUserProfileHandler,
   adminUserCreateHandler,
   adminUserCreationOperationHandler,
   adminUserUpdateHandler,
@@ -487,13 +502,19 @@ export async function adminUserSuspendHandler(c: Context<{ Bindings: Env }>) {
     const revokedTokens = body.revoke_tokens !== false ? -1 : 0; // -1 indicates implicit revocation via status
     const revokedSessions = body.revoke_sessions !== false ? -1 : 0;
 
-    // Write audit log (reason_code only, not reason_detail for privacy)
-    await createAuditLogFromContext(c, 'user.suspend', 'user', userId, {
-      reason_code: body.reason_code,
-      previous_status: previousStatus,
-      duration_hours: body.duration_hours,
-      revoked_tokens: revokedTokens,
-      revoked_sessions: revokedSessions,
+    // Audit: the admin record, and the user's history (reason_code only, not reason_detail).
+    await recordAdminOperationAudit(c, {
+      action: 'user.suspended',
+      resourceType: 'user',
+      resourceId: userId,
+      metadata: {
+        reason_code: body.reason_code,
+        previous_status: previousStatus,
+        duration_hours: body.duration_hours,
+        revoked_tokens: revokedTokens,
+        revoked_sessions: revokedSessions,
+      },
+      endUser: { userId: userId, action: 'user.suspend' },
     });
 
     // Store reason_detail to operational_logs if provided (encrypted, short retention)
@@ -505,7 +526,11 @@ export async function adminUserSuspendHandler(c: Context<{ Bindings: Env }>) {
         const requestId = c.req.header('X-Request-ID');
 
         // Get retention days from tenant config (default: 90)
-        const retentionDays = await getOperationalLogRetentionDays(c.env.AUTHRIM_CONFIG, tenantId);
+        const retentionDays = await getOperationalLogRetentionDays(
+          c.env.AUTHRIM_CONFIG,
+          tenantId,
+          c.env.SETTINGS
+        );
 
         await storeOperationalLog(c.env, {
           tenantId,
@@ -530,13 +555,6 @@ export async function adminUserSuspendHandler(c: Context<{ Bindings: Env }>) {
       previousStatus,
       revokedTokens,
       revokedSessions,
-    });
-
-    // Admin Audit Log (non-blocking)
-    scheduleAdminAuditLog(c, 'user.suspended', userId, 'success', {
-      reason_code: body.reason_code,
-      previous_status: previousStatus,
-      duration_hours: body.duration_hours,
     });
 
     return c.json({
@@ -676,13 +694,19 @@ export async function adminUserLockHandler(c: Context<{ Bindings: Env }>) {
     const revokedTokens = body.revoke_tokens !== false ? -1 : 0; // -1 indicates implicit revocation via status
     const revokedSessions = body.revoke_sessions !== false ? -1 : 0;
 
-    // Write audit log (reason_code only, not reason_detail for privacy)
-    await createAuditLogFromContext(c, 'user.lock', 'user', userId, {
-      reason_code: body.reason_code,
-      previous_status: previousStatus,
-      unlock_at: body.unlock_at,
-      revoked_tokens: revokedTokens,
-      revoked_sessions: revokedSessions,
+    // Audit: the admin record, and the user's history (reason_code only, not reason_detail).
+    await recordAdminOperationAudit(c, {
+      action: 'user.locked',
+      resourceType: 'user',
+      resourceId: userId,
+      metadata: {
+        reason_code: body.reason_code,
+        previous_status: previousStatus,
+        unlock_at: body.unlock_at,
+        revoked_tokens: revokedTokens,
+        revoked_sessions: revokedSessions,
+      },
+      endUser: { userId: userId, action: 'user.lock' },
     });
 
     // Store reason_detail to operational_logs if provided (encrypted, short retention)
@@ -694,7 +718,11 @@ export async function adminUserLockHandler(c: Context<{ Bindings: Env }>) {
         const requestId = c.req.header('X-Request-ID');
 
         // Get retention days from tenant config (default: 90)
-        const retentionDays = await getOperationalLogRetentionDays(c.env.AUTHRIM_CONFIG, tenantId);
+        const retentionDays = await getOperationalLogRetentionDays(
+          c.env.AUTHRIM_CONFIG,
+          tenantId,
+          c.env.SETTINGS
+        );
 
         await storeOperationalLog(c.env, {
           tenantId,
@@ -719,12 +747,6 @@ export async function adminUserLockHandler(c: Context<{ Bindings: Env }>) {
       previousStatus,
       revokedTokens,
       revokedSessions,
-    });
-
-    // Admin Audit Log (non-blocking)
-    scheduleAdminAuditLog(c, 'user.locked', userId, 'success', {
-      reason_code: body.reason_code,
-      previous_status: previousStatus,
     });
 
     return c.json({
@@ -887,10 +909,16 @@ export async function adminUserActivateHandler(c: Context<{ Bindings: Env }>) {
       );
     }
 
-    // Write audit log (reason_code only, not reason_detail for privacy)
-    await createAuditLogFromContext(c, 'user.activate', 'user', userId, {
-      reason_code: body.reason_code,
-      previous_status: previousStatus,
+    // Audit: the admin record, and the user's history (reason_code only, not reason_detail).
+    await recordAdminOperationAudit(c, {
+      action: 'user.activated',
+      resourceType: 'user',
+      resourceId: userId,
+      metadata: {
+        reason_code: body.reason_code,
+        previous_status: previousStatus,
+      },
+      endUser: { userId: userId, action: 'user.activate' },
     });
 
     // Store reason_detail to operational_logs if provided (encrypted, short retention)
@@ -902,7 +930,11 @@ export async function adminUserActivateHandler(c: Context<{ Bindings: Env }>) {
         const requestId = c.req.header('X-Request-ID');
 
         // Get retention days from tenant config (default: 90)
-        const retentionDays = await getOperationalLogRetentionDays(c.env.AUTHRIM_CONFIG, tenantId);
+        const retentionDays = await getOperationalLogRetentionDays(
+          c.env.AUTHRIM_CONFIG,
+          tenantId,
+          c.env.SETTINGS
+        );
 
         await storeOperationalLog(c.env, {
           tenantId,
@@ -925,12 +957,6 @@ export async function adminUserActivateHandler(c: Context<{ Bindings: Env }>) {
       userId,
       reasonCode: body.reason_code,
       previousStatus,
-    });
-
-    // Admin Audit Log (non-blocking)
-    scheduleAdminAuditLog(c, 'user.activated', userId, 'success', {
-      reason_code: body.reason_code,
-      previous_status: previousStatus,
     });
 
     return c.json({
@@ -1006,7 +1032,7 @@ async function anonymizationTarget(
     purpose: 'account_delete_retry',
   });
   if (routes.length === 0) return 'not_active';
-  if (routes.length !== 1 || routes[0]!.legacyUserId !== userId) {
+  if (routes.length !== 1 || routes[0].legacyUserId !== userId) {
     throw new Error('admin_anonymize_account_route_invalid');
   }
   const binding = (bindingRef: string) => {
@@ -1015,8 +1041,8 @@ async function anonymizationTarget(
     return source;
   };
   return {
-    core: ensureDatabaseAdapter(binding(routes[0]!.coreBindingRef), 'admin-anonymize-core'),
-    pii: ensureDatabaseAdapter(binding(routes[0]!.piiBindingRef), 'admin-anonymize-pii'),
+    core: ensureDatabaseAdapter(binding(routes[0].coreBindingRef), 'admin-anonymize-core'),
+    pii: ensureDatabaseAdapter(binding(routes[0].piiBindingRef), 'admin-anonymize-pii'),
     routed: true,
   };
 }
@@ -1175,6 +1201,8 @@ export async function adminUserAnonymizeHandler(c: Context<{ Bindings: Env }>) {
           core: target.core,
           pii: target.pii,
         });
+        // Holds fenced off before anything is erased (see fenceAccountDeletion).
+        await fenceAccountDeletion(target.core, { tenantId, userId });
 
         {
           const tombstone = await writeAccountTombstone(target.pii, {
@@ -1227,22 +1255,8 @@ export async function adminUserAnonymizeHandler(c: Context<{ Bindings: Env }>) {
             userId,
           ]),
           new PasskeyRepository(target.core, tenantId).deleteByUserId(userId),
-          // The user's roles and memberships, in its account database; and the roles SCIM gave
-          // it, which SCIM keeps in the tenant metadata database.
-          new RoleRepository(target.core, tenantId).removeAllRolesFromUser(userId),
-          target.routed
-            ? createAuthContextFromHono(c, tenantId).repositories.role.removeAllRolesFromUser(
-                userId
-              )
-            : null,
-          target.core.execute(
-            'DELETE FROM role_assignments WHERE tenant_id = ? AND subject_id = ?',
-            [tenantId, userId]
-          ),
-          target.core.execute(
-            'DELETE FROM subject_org_membership WHERE tenant_id = ? AND subject_id = ?',
-            [tenantId, userId]
-          ),
+          // Direct role assignments and every group membership row of the subject.
+          deleteAccountAuthorizationRows(target.core, { tenantId, userId }, c.env.REBAC_CACHE),
         ]);
 
         await runtimeUsers.deleteUser(userId);
@@ -1261,11 +1275,16 @@ export async function adminUserAnonymizeHandler(c: Context<{ Bindings: Env }>) {
     // The tombstone is keyed by the user id: the audits and the log name it by the same hash.
     const tombstoneIdHash = tombstoneId === null ? null : await anonymizedRef(tombstoneId);
 
-    // Step 6: Write audit log (user_id_hash only, no original ID)
-    await createAuditLogFromContext(c, 'user.anonymized', 'user', userIdHash, {
-      reason_code: body.reason_code,
-      tombstone_id: tombstoneIdHash,
-      retention_until: new Date(retentionUntil).toISOString(),
+    // Step 6: Admin audit record only, by user_id_hash: no user is named any more.
+    await recordAdminOperationAudit(c, {
+      action: 'user.anonymized',
+      resourceType: 'user',
+      resourceId: userIdHash,
+      metadata: {
+        reason_code: body.reason_code,
+        tombstone_id: tombstoneIdHash,
+        retention_until: new Date(retentionUntil).toISOString(),
+      },
     });
 
     log.info('User anonymized', {
@@ -1273,12 +1292,6 @@ export async function adminUserAnonymizeHandler(c: Context<{ Bindings: Env }>) {
       userIdHash,
       reasonCode: body.reason_code,
       tombstoneIdHash,
-    });
-
-    // Admin Audit Log (use user_id_hash to preserve anonymization)
-    scheduleAdminAuditLog(c, 'user.anonymized', userIdHash, 'success', {
-      reason_code: body.reason_code,
-      tombstone_id: tombstoneIdHash,
     });
 
     return c.json({
@@ -1291,6 +1304,16 @@ export async function adminUserAnonymizeHandler(c: Context<{ Bindings: Env }>) {
       message: 'User data has been permanently deleted',
     });
   } catch (error) {
+    // A hold placed after the check above: the anonymization stopped before anything was erased.
+    if (error instanceof AccountDeletionHeldError) {
+      return c.json(
+        {
+          error: 'legal_hold_active',
+          error_description: 'User is under legal hold and cannot be anonymized',
+        },
+        409
+      );
+    }
     const incomplete = logQueryErrorResponse(c, error);
     if (incomplete) return incomplete;
     logSanitizedError('Admin anonymize user error', error);
@@ -1302,6 +1325,10 @@ export async function adminUserAnonymizeHandler(c: Context<{ Bindings: Env }>) {
  * GET /api/admin/audit-log
  * List audit log entries with filtering and pagination
  */
+const AUDIT_LOG_RESULTS = ['success', 'failure', 'partial'];
+const AUDIT_LOG_SEVERITIES = ['debug', 'info', 'warn', 'error', 'critical'];
+const AUDIT_LOG_CLIENT_ID_PATTERN = /^[A-Za-z0-9._~:/@+=-]{1,256}$/;
+
 export async function adminAuditLogListHandler(c: Context<{ Bindings: Env }>) {
   try {
     const tenantId = getTenantIdFromContext(c);
@@ -1310,18 +1337,93 @@ export async function adminAuditLogListHandler(c: Context<{ Bindings: Env }>) {
     const page = parseInt(c.req.query('page') || '1', 10);
     const limit = Math.min(parseInt(c.req.query('limit') || '20', 10), 100);
     const offset = (page - 1) * limit;
-    const hotQuery = await getAuditHotQuerySupport(c.env, tenantId, {
-      onCoverage: logCoverageHeaders(c),
-      page: logPageRequest(c, tenantId, limit),
-    });
-
     // Filters
     const userId = c.req.query('user_id');
-    const action = c.req.query('action');
+    // action, result and severity take several values (repeated or comma-separated): OR within
+    // the field, AND across fields.
+    const actions = queryValues(c, 'action');
+    const resultFilters = queryValues(c, 'result');
+    const severityFilters = queryValues(c, 'severity');
     const resourceType = c.req.query('resource_type');
     const resourceId = c.req.query('resource_id');
+    const clientIdFilter = c.req.query('client_id');
     const startDate = c.req.query('start_date'); // ISO 8601 format
     const endDate = c.req.query('end_date'); // ISO 8601 format
+
+    if (['action', 'result', 'severity'].some((name) => blankFilter(c, name))) {
+      return c.json(
+        {
+          error: 'invalid_request',
+          error_description: 'Invalid action, result or severity filter.',
+        },
+        400
+      );
+    }
+    if (
+      actions.length > MAX_FILTER_VALUES ||
+      resultFilters.length > MAX_FILTER_VALUES ||
+      severityFilters.length > MAX_FILTER_VALUES
+    ) {
+      return c.json(
+        { error: 'invalid_request', error_description: 'too many values in a filter' },
+        400
+      );
+    }
+    if (resultFilters.some((value) => !AUDIT_LOG_RESULTS.includes(value))) {
+      return c.json(
+        {
+          error: 'invalid_request',
+          error_description: 'result must be success, failure or partial',
+        },
+        400
+      );
+    }
+    if (severityFilters.some((value) => !AUDIT_LOG_SEVERITIES.includes(value))) {
+      return c.json(
+        {
+          error: 'invalid_request',
+          error_description: 'severity must be one of debug, info, warn, error, critical',
+        },
+        400
+      );
+    }
+    if (clientIdFilter && !AUDIT_LOG_CLIENT_ID_PATTERN.test(clientIdFilter)) {
+      return c.json(
+        { error: 'invalid_request', error_description: 'client_id is not a valid client id' },
+        400
+      );
+    }
+
+    // The log is unified (event_log): a user is matched by their anonymized id, which is also the
+    // archive's plaintext `subject_id`, so the lookup comes before the read is built.
+    let anonymizedUserId: string | null = null;
+    if (userId) {
+      anonymizedUserId = await resolveAuditUserAnonymizedId(c, tenantId, userId);
+      if (!anonymizedUserId) {
+        // Still validates the page and cursor (building the read refuses a bad one) before the
+        // empty answer, as a list with a known user does.
+        await getAuditHotQuerySupport(c.env, tenantId, {
+          page: logPageRequest(c, tenantId, limit),
+        });
+        return c.json(emptyAuditLogListResponse(page, limit));
+      }
+    }
+
+    const hotQuery = await getAuditHotQuerySupport(c.env, tenantId, {
+      onCoverage: logCoverageHeaders(c),
+      onReadCost: logReadCostHeaders(c),
+      page: logPageRequest(c, tenantId, limit),
+      // Admin configuration changes that older releases wrote here belong to the admin audit log.
+      excludeRow: isAdminOperationCoreEventRow,
+      // Each of these is also a SQL condition below; the archive read only decodes fewer rows.
+      equals: archiveEquals({
+        subject_id: anonymizedUserId ? [anonymizedUserId] : undefined,
+        action: actions.length ? actions : undefined,
+        result: resultFilters.length ? resultFilters : undefined,
+        severity: severityFilters.length ? severityFilters : undefined,
+        client_id: clientIdFilter ? [clientIdFilter] : undefined,
+      }),
+    });
 
     if (!hotQuery.supported || !hotQuery.context) {
       return createAuditHotQueryUnsupportedResponse(c, hotQuery);
@@ -1339,19 +1441,27 @@ export async function adminAuditLogListHandler(c: Context<{ Bindings: Env }>) {
         conditions.push('user_id = ?');
         params.push(userId);
       } else {
-        const anonymizedUserId = await resolveAuditUserAnonymizedId(c, tenantId, userId);
-        if (!anonymizedUserId) {
-          return c.json(emptyAuditLogListResponse(page, limit));
-        }
         conditions.push('anonymized_user_id = ?');
-        params.push(anonymizedUserId);
+        params.push(anonymizedUserId as string);
       }
     }
 
-    if (action) {
-      conditions.push(`${actionColumn} = ?`);
-      params.push(action);
+    const anyOf = (column: string, values: string[]) => {
+      if (values.length === 0) return;
+      const [clause, bound] = inClause(column, values);
+      conditions.push(clause);
+      params.push(...bound);
+    };
+    anyOf(actionColumn, actions);
+
+    if (context.mode === 'unified') {
+      anyOf('result', resultFilters);
+      if (clientIdFilter) {
+        conditions.push('client_id = ?');
+        params.push(clientIdFilter);
+      }
     }
+    anyOf('severity', severityFilters);
 
     const resourceFilter = buildAuditResourceFilter(context, resourceType, resourceId);
     if (resourceFilter.clause) {
@@ -1389,12 +1499,14 @@ export async function adminAuditLogListHandler(c: Context<{ Bindings: Env }>) {
 
     const whereClause = `WHERE ${conditions.join(' AND ')}`;
 
-    // Get total count
-    const countQuery = `SELECT COUNT(*) as total FROM ${tableName} ${whereClause}`;
-    const countResult = await context.adapter.queryOne<{ total: number }>(countQuery, params);
-
-    const total = countResult?.total || 0;
-    const totalPages = Math.ceil(total / limit);
+    // An archive listing is paged by cursor and shows no total, and counting it would read the
+    // whole window, so the count waits until a response without a cursor needs it.
+    const countTotal = async () => {
+      const countQuery = `SELECT COUNT(*) as total FROM ${tableName} ${whereClause}`;
+      const countResult = await context.adapter.queryOne<{ total: number }>(countQuery, params);
+      return countResult?.total || 0;
+    };
+    const total = context.archiveRead ? 0 : await countTotal();
 
     // Get audit log entries
     let entries: Array<Record<string, unknown>> = [];
@@ -1541,13 +1653,14 @@ export async function adminAuditLogListHandler(c: Context<{ Bindings: Env }>) {
         pagination: archivePage,
         coverage: context.archiveRead?.coverage(),
       });
+    const shownTotal = context.archiveRead ? await countTotal() : total;
     return c.json({
       entries,
       pagination: {
         page,
         limit,
-        total,
-        totalPages,
+        total: shownTotal,
+        totalPages: Math.ceil(shownTotal / limit),
       },
     });
   } catch (error) {
@@ -2373,7 +2486,7 @@ export async function adminTestEmailCodeHandler(c: Context<{ Bindings: Env }>) {
         id: `email_code:${otpSessionId}`,
         tenantId: getTenantIdFromContext(c),
         type: 'email_code',
-        userId: userId as string,
+        userId: userId,
         challenge: codeHash,
         ttl: EMAIL_CODE_TTL,
         email: email.toLowerCase(),
@@ -2602,13 +2715,15 @@ export async function adminUserConsentRevokeHandler(c: Context<{ Bindings: Env }
       refreshTokenFamilies: familyCount,
     });
 
-    await createAuditLogFromContext(c, 'consent.revoked', 'user', userId, {
-      client_id: clientId,
-      scopes: previousScopes,
-    });
-    scheduleAdminAuditLog(c, 'user.consent_revoked', userId, 'success', {
-      client_id: clientId,
-      scopes: previousScopes,
+    await recordAdminOperationAudit(c, {
+      action: 'user.consent_revoked',
+      resourceType: 'user',
+      resourceId: userId,
+      metadata: {
+        client_id: clientId,
+        scopes: previousScopes,
+      },
+      endUser: { userId: userId, action: 'consent.revoked' },
     });
 
     return c.json({
@@ -2688,7 +2803,9 @@ export async function adminClientUsageHandler(c: Context<{ Bindings: Env }>) {
         : [clientId, clientId, clientId, clientId];
 
     // Verify client exists and belongs to tenant using KV cache (with D1 fallback)
-    const client = await getClient(c.env, tenantId, clientId, coreAdapter);
+    const client = await getClient(c.env, tenantId, clientId, coreAdapter, {
+      includeDisabled: true,
+    });
 
     if (!client || client.tenant_id !== tenantId) {
       return createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND, {
@@ -2828,6 +2945,8 @@ export async function adminUserActivityLogHandler(c: Context<{ Bindings: Env }>)
       onCoverage: logCoverageHeaders(c),
       page: { limit: limit + 1, scope: JSON.stringify([tenantId, c.req.path, userId]) },
       storedCursorTime: activityCursor?.created_at,
+      // An admin who is also a user of this tenant would otherwise see their own console changes.
+      excludeRow: isAdminOperationCoreEventRow,
     });
     if (!hotQuery.supported || !hotQuery.context) {
       return createAuditHotQueryUnsupportedResponse(c, hotQuery);
@@ -3111,10 +3230,16 @@ export async function adminUserSendEmailHandler(c: Context<{ Bindings: Env }>) {
     });
 
     if (delivery.delivery === 'permanent_failure') {
-      await createAuditLogFromContext(c, 'email.delivery_failed', 'user', userId, {
-        template: body.template,
-        email_job_id: emailJobId,
-        delivery_intent_id: delivery.reference.intentId,
+      await recordAdminOperationAudit(c, {
+        action: 'email.delivery_failed',
+        resourceType: 'user',
+        resourceId: userId,
+        metadata: {
+          template: body.template,
+          email_job_id: emailJobId,
+          delivery_intent_id: delivery.reference.intentId,
+        },
+        endUser: { userId: userId },
       });
       return c.json(
         {
@@ -3129,11 +3254,17 @@ export async function adminUserSendEmailHandler(c: Context<{ Bindings: Env }>) {
     const deliveryStatus = delivery.delivery === 'delivered' ? 'provider_accepted' : 'queued';
 
     // Write audit log
-    await createAuditLogFromContext(c, 'email.queued', 'user', userId, {
-      template: body.template,
-      email_job_id: emailJobId,
-      delivery_intent_id: delivery.reference.intentId,
-      delivery_status: deliveryStatus,
+    await recordAdminOperationAudit(c, {
+      action: 'email.queued',
+      resourceType: 'user',
+      resourceId: userId,
+      metadata: {
+        template: body.template,
+        email_job_id: emailJobId,
+        delivery_intent_id: delivery.reference.intentId,
+        delivery_status: deliveryStatus,
+      },
+      endUser: { userId: userId },
     });
 
     return c.json({
@@ -3145,6 +3276,10 @@ export async function adminUserSendEmailHandler(c: Context<{ Bindings: Env }>) {
       created_at: new Date(nowTs * 1000).toISOString(),
     });
   } catch (error) {
+    if (error instanceof NotificationQuotaExceededError) {
+      const refused = emailQuotaExceededResponse(error);
+      return c.json(refused.body, 429, refused.headers);
+    }
     const incomplete = logQueryErrorResponse(c, error);
     if (incomplete) return incomplete;
     const log = getLogger(c).module('ADMIN');

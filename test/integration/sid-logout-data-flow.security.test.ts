@@ -33,14 +33,43 @@ const testState = vi.hoisted(() => {
 
   const adapter = {
     query: vi.fn(async () => []),
-    queryOne: vi.fn(async () => null),
+    queryOne: vi.fn(
+      async (sql: string, params?: unknown[]): Promise<Record<string, unknown> | null> =>
+        sql.includes('FROM flow_assignments') &&
+        sql.includes("a.target_type = 'tenant'") &&
+        sql.includes("a.flow_kind = 'login'") &&
+        params?.[0] === 'default'
+          ? {
+              runtime_snapshot_json: JSON.stringify({
+                flow_kind: 'login',
+                ui: {
+                  steps: [
+                    {
+                      component: 'authentication_method_selector',
+                      config: {
+                        authentication_profile_ref: 'default',
+                        session_profile_ref: 'default',
+                      },
+                    },
+                  ],
+                },
+              }),
+            }
+          : null
+    ),
     // The consent write is conditional on the consent generation and checks it wrote a row.
     execute: vi.fn(async (sql: string) => ({
       success: true,
       rowsAffected: sql.includes('oauth_client_consents') ? 1 : 0,
     })),
     transaction: vi.fn(async (callback: (value: unknown) => unknown) => callback(adapter)),
-    batch: vi.fn(async () => []),
+    // The consent write and its history run as one batch; the write's row count is checked.
+    batch: vi.fn(async (statements: Array<{ sql: string }>) =>
+      statements.map((statement) => ({
+        success: true,
+        rowsAffected: statement.sql.includes('oauth_client_consents') ? 1 : 0,
+      }))
+    ),
     isHealthy: vi.fn(async () => ({ healthy: true, latencyMs: 0, type: 'mock' })),
     getType: vi.fn(() => 'mock'),
     close: vi.fn(async () => undefined),

@@ -1,3 +1,4 @@
+import { withExplicitMappingGraphs } from '@authrim/ar-lib-field-mapping/test-support';
 /**
  * The SSO endpoints for a tenant that has registered the institution it stands for: the scoped
  * attributes are released only under its scopes (checked in the assertion XML the SP would
@@ -63,7 +64,11 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
     isShardedSessionId: vi.fn(() => true),
     resolveAuthCorePersistenceAdapterFromEnv: vi.fn(async () => mocks.core),
     requireAdminDatabaseAdapter: vi.fn(() => mocks.admin),
-    resolveRuntimeIdentityMappingBinding: vi.fn(async () => mocks.binding),
+    resolveRuntimeIdentityMappingBinding: vi.fn(async () =>
+      mocks.binding && typeof mocks.binding === 'object'
+        ? withExplicitMappingGraphs(Object.fromEntries(Object.entries(mocks.binding)), true)
+        : mocks.binding
+    ),
     resolveEffectiveSettings: vi.fn(async (_env: unknown, category: string) => {
       mocks.requestedSettings.push(category);
       if (mocks.settingsError) throw mocks.settingsError;
@@ -118,10 +123,6 @@ vi.mock('../assertion', async () => {
     },
   };
 });
-vi.mock('../attribute-release-consent', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../attribute-release-consent')>();
-  return { ...actual, enforceSAMLAttributeReleaseConsent: vi.fn(async () => undefined) };
-});
 vi.mock('../authn-context', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../authn-context')>();
   return { ...actual, resolveSAMLAuthnContextClassRef: vi.fn(() => 'urn:test:loa:1') };
@@ -151,8 +152,7 @@ vi.mock('../error-response', async (importOriginal) => {
 
 import { handleIdPSSO } from '../sso';
 import { handleIdPInitiated } from '../idp-initiated';
-
-const consentTransactionId = '12345678-1234-4234-8234-123456789abc';
+import { createSamlRequestStoreFake } from './helpers/saml-request-store-fake';
 
 function authnRequest() {
   return `<samlp:AuthnRequest xmlns:samlp="${SAML_NAMESPACES.SAML2P}" xmlns:saml="${SAML_NAMESPACES.SAML2}" ID="_request" IssueInstant="${new Date().toISOString()}">
@@ -169,13 +169,15 @@ async function sso() {
   app.post('/sso', handleIdPSSO as never);
   const form = new FormData();
   form.set('SAMLRequest', btoa(authnRequest()));
+  // One store for the request's whole exchange (it is recorded, then used up when answered).
+  const requestStore = createSamlRequestStoreFake();
   return app.fetch(
     new Request('https://tenant.example.test/sso', { method: 'POST', body: form }),
     {
       SETTINGS: { get: vi.fn(async () => null) },
       SAML_REQUEST_STORE: {
         idFromName: vi.fn(() => ({})),
-        get: vi.fn(() => ({ fetch: vi.fn(async () => new Response('{}')) })),
+        get: vi.fn(() => ({ fetch: requestStore.fetch })),
       },
     },
     { waitUntil: vi.fn(), passThroughOnException: vi.fn(), props: {} } as never
@@ -183,16 +185,19 @@ async function sso() {
 }
 
 function idpInitiated() {
+  // The person is signed in: the first request keeps the pending sign-in and goes on at once.
+  const requestStore = createSamlRequestStoreFake();
   return handleIdPInitiated({
-    env: { STATE_STORE: {} },
+    env: {
+      STATE_STORE: {},
+      SETTINGS: { get: vi.fn(async () => null) },
+      SAML_REQUEST_STORE: {
+        idFromName: vi.fn(() => ({})),
+        get: vi.fn(() => ({ fetch: requestStore.fetch })),
+      },
+    },
     req: {
-      query: vi.fn((name: string) =>
-        name === 'sp'
-          ? PRODUCTION_SP_ENTITY_ID
-          : name === 'consent_tx'
-            ? consentTransactionId
-            : undefined
-      ),
+      query: vi.fn((name: string) => (name === 'sp' ? PRODUCTION_SP_ENTITY_ID : undefined)),
       header: vi.fn((name: string) =>
         name.toLowerCase() === 'cookie' ? 'authrim_session=x' : undefined
       ),

@@ -47,15 +47,14 @@ vi.mock('@authrim/ar-lib-core', async () => {
 
 import {
   adminRoleCreateHandler,
-  adminOrganizationHierarchyHandler,
-  adminOrganizationMemberAddHandler,
-  adminOrganizationMemberRemoveHandler,
-  adminOrganizationMembersListHandler,
   adminUserEffectivePermissionsHandler,
   adminUserRoleAssignHandler,
   adminUserRolesListHandler,
   adminUserRoleRemoveHandler,
 } from '../admin-rbac';
+
+// Admin operations are recorded through the forwarding shim (see the helper).
+vi.mock('../admin-operation-audit', () => import('./helpers/legacy-admin-audit-shim'));
 
 function createMockAdapter(
   options: {
@@ -144,76 +143,8 @@ describe('admin-rbac schema alignment', () => {
       '_WdnkLInMNDz8yJNZUlzA'
     );
     expect(mocked.resolveAccountDataContextFromHono.mock.invocationCallOrder[0]).toBeLessThan(
-      mocked.createPIIContextFromHono.mock.invocationCallOrder[0]!
+      mocked.createPIIContextFromHono.mock.invocationCallOrder[0]
     );
-  });
-
-  it('uses subject_org_membership for organization hierarchy member counts', async () => {
-    const coreAdapter = createMockAdapter({
-      queryOne: (sql, params) => {
-        if (sql.includes('FROM organizations WHERE id = ? AND tenant_id = ?')) {
-          expect(params).toEqual(['org-root', 'default']);
-          return {
-            id: 'org-root',
-            name: 'Root',
-            display_name: 'Root Org',
-            parent_id: null,
-            is_active: 1,
-          };
-        }
-        return null;
-      },
-      query: (sql, params) => {
-        if (sql.includes('WITH RECURSIVE org_tree')) {
-          return [
-            {
-              id: 'org-root',
-              name: 'Root',
-              display_name: 'Root Org',
-              parent_id: null,
-              is_active: 1,
-              depth: 0,
-            },
-            {
-              id: 'org-child',
-              name: 'Child',
-              display_name: 'Child Org',
-              parent_id: 'org-root',
-              is_active: 1,
-              depth: 1,
-            },
-          ];
-        }
-
-        if (sql.includes('FROM subject_org_membership')) {
-          expect(sql).not.toContain('organization_members');
-          expect(params).toEqual(['default', 'org-root', 'org-child']);
-          return [
-            { key: 'org-root', count: 2 },
-            { key: 'org-child', count: 1 },
-          ];
-        }
-
-        return [];
-      },
-    });
-
-    mocked.createAuthContextFromHono.mockReturnValue({ coreAdapter });
-
-    const c = createMockContext({
-      params: { id: 'org-root' },
-    });
-
-    const res = await adminOrganizationHierarchyHandler(c);
-    expect(res.status).toBe(200);
-
-    const body = (await res.json()) as {
-      summary: { total_members: number; total_organizations: number };
-    };
-    expect(body.summary).toMatchObject({
-      total_members: 3,
-      total_organizations: 2,
-    });
   });
 
   it('derives effective permissions from tenant-wide role assignments, as tokens do', async () => {
@@ -233,8 +164,8 @@ describe('admin-rbac schema alignment', () => {
             {
               id: 'ra-2',
               role_id: 'role-editor',
-              scope_type: 'org',
-              scope_target: 'org:org-1',
+              scope_type: 'group',
+              scope_target: 'group:grp-1',
               expires_at: null,
               assigned_by: null,
               created_at: 1700000001,
@@ -243,23 +174,9 @@ describe('admin-rbac schema alignment', () => {
         }
         if (sql.includes('FROM roles')) {
           return [
-            { id: 'role-admin', name: 'admin', permissions_json: '["org:manage"]' },
+            { id: 'role-admin', name: 'admin', permissions_json: '["users:manage"]' },
             { id: 'role-editor', name: 'editor', permissions_json: '["doc:write"]' },
           ];
-        }
-        if (sql.includes('FROM subject_org_membership')) {
-          return [
-            {
-              id: 'm-1',
-              org_id: 'org-1',
-              membership_type: 'admin',
-              is_primary: 1,
-              created_at: 1700000000,
-            },
-          ];
-        }
-        if (sql.includes('FROM organizations')) {
-          return [{ id: 'org-1', name: 'Acme Org', org_type: 'enterprise', is_active: 1 }];
         }
         return [];
       },
@@ -280,192 +197,16 @@ describe('admin-rbac schema alignment', () => {
     const body = (await res.json()) as {
       permissions: Array<{ permission: string; source: string; source_name: string }>;
       roles: Array<{ role_name: string; scope: string }>;
-      organizations: Array<{ organization_name: string; role_name: string }>;
     };
-    // The organisation-scoped role holds in its organisation only: not a tenant-wide permission.
+    // The group-scoped role holds for its group's resources only: not a tenant-wide permission.
     expect(body.permissions).toEqual([
-      expect.objectContaining({ permission: 'org:manage', source: 'role', source_name: 'admin' }),
+      expect.objectContaining({ permission: 'users:manage', source: 'role', source_name: 'admin' }),
     ]);
     expect(body.roles).toEqual([
       expect.objectContaining({ role_name: 'admin', scope: 'global' }),
-      expect.objectContaining({ role_name: 'editor', scope: 'org' }),
+      expect.objectContaining({ role_name: 'editor', scope: 'group' }),
     ]);
-    expect(body.organizations).toEqual([
-      expect.objectContaining({ organization_name: 'Acme Org', role_name: 'admin' }),
-    ]);
-  });
-
-  it('lists organization members with membership_type and tenant-scoped pii lookup', async () => {
-    const piiAdapter = createMockAdapter({
-      query: (sql, params) => {
-        if (sql.includes('FROM users_pii WHERE tenant_id = ? AND id IN')) {
-          expect(params).toEqual(['default', 'user-1']);
-          return [{ id: 'user-1', email: 'member@example.com', name: 'Member User' }];
-        }
-        return [];
-      },
-    });
-
-    const coreAdapter = createMockAdapter({
-      queryOne: (sql, params) => {
-        if (sql.includes('COUNT(*) AS count FROM subject_org_membership')) {
-          expect(params).toEqual(['default', 'org-1']);
-          return { count: 1 };
-        }
-        return null;
-      },
-      query: (sql, params) => {
-        if (sql.includes('FROM organizations') && sql.includes('id IN')) {
-          expect(params).toEqual(['default', 'org-1']);
-          return [{ id: 'org-1', name: 'Org One' }];
-        }
-        if (sql.includes('FROM subject_org_membership')) {
-          expect(params).toEqual(['default', 'org-1', 20, 0]);
-          return [
-            {
-              subject_id: 'user-1',
-              org_id: 'org-1',
-              membership_type: 'owner',
-              is_primary: 1,
-              created_at: 1700000000,
-            },
-          ];
-        }
-        return [];
-      },
-    });
-
-    mocked.hasPIIDatabase.mockReturnValue(true);
-    mocked.createAuthContextFromHono.mockReturnValue({ coreAdapter });
-    mocked.createPIIContextFromHono.mockReturnValue({ defaultPiiAdapter: piiAdapter });
-
-    const c = createMockContext({
-      params: { id: 'org-1' },
-      query: { page: '1', limit: '20' },
-    });
-
-    const res = await adminOrganizationMembersListHandler(c);
-    expect(res.status).toBe(200);
-
-    const body = (await res.json()) as {
-      members: Array<{ subject_id: string; membership_type: string; user_email: string | null }>;
-    };
-    expect(body.members).toEqual([
-      expect.objectContaining({
-        subject_id: 'user-1',
-        membership_type: 'owner',
-        user_email: 'member@example.com',
-      }),
-    ]);
-  });
-
-  it('adds organization members with membership_type and tenant-scoped guards', async () => {
-    const coreAdapter = createMockAdapter({
-      query: (sql, params) => {
-        if (sql.includes('FROM organizations') && sql.includes('id IN (?)')) {
-          expect(params).toEqual(['default', 'org-1']);
-          return [{ id: 'org-1' }];
-        }
-        return [];
-      },
-      queryOne: (sql, params) => {
-        if (sql.includes('SELECT subject_id FROM subject_org_membership')) {
-          expect(params).toEqual(['default', 'org-1', 'user-1']);
-          return null;
-        }
-        return null;
-      },
-    });
-
-    mocked.createAuthContextFromHono.mockReturnValue({ coreAdapter });
-    mocked.hasPIIDatabase.mockReturnValue(true);
-    mocked.createPIIContextFromHono.mockReturnValue({ defaultPiiAdapter: createMockAdapter() });
-
-    const c = createMockContext({
-      params: { id: 'org-1' },
-      body: {
-        subject_id: 'user-1',
-        membership_type: 'admin',
-        is_primary: true,
-      },
-    });
-
-    const res = await adminOrganizationMemberAddHandler(c);
-    expect(res.status).toBe(201);
-    // The membership is written in the member's account database.
-    expect(mocked.resolveAccountDataContextFromHono).toHaveBeenCalledWith(c, 'user-1');
-
-    const executeCalls = (coreAdapter.execute as any).mock.calls as Array<[string, unknown[]]>;
-    expect(executeCalls).toContainEqual([
-      expect.stringContaining('UPDATE subject_org_membership'),
-      [expect.any(Number), 'default', 'user-1'],
-    ]);
-    expect(executeCalls).toContainEqual([
-      expect.stringContaining('INSERT INTO subject_org_membership'),
-      [
-        expect.any(String),
-        'default',
-        'user-1',
-        'org-1',
-        'admin',
-        1,
-        expect.any(Number),
-        expect.any(Number),
-      ],
-    ]);
-
-    const body = (await res.json()) as {
-      membership: { tenant_id: string; membership_type: string; subject_id: string };
-    };
-    expect(body.membership).toMatchObject({
-      tenant_id: 'default',
-      membership_type: 'admin',
-      subject_id: 'user-1',
-    });
-  });
-
-  it('removes organization members with tenant-scoped checks and delete', async () => {
-    const coreAdapter = createMockAdapter({
-      queryOne: (sql, params) => {
-        if (sql.includes('SELECT subject_id FROM subject_org_membership')) {
-          expect(params).toEqual(['default', 'org-1', 'user-1']);
-          return { subject_id: 'user-1' };
-        }
-        return null;
-      },
-    });
-
-    mocked.createAuthContextFromHono.mockReturnValue({ coreAdapter });
-
-    const c = createMockContext({
-      params: { id: 'org-1', subjectId: 'user-1' },
-    });
-
-    const res = await adminOrganizationMemberRemoveHandler(c);
-    expect(res.status).toBe(200);
-    expect(coreAdapter.execute).toHaveBeenCalledWith(
-      'DELETE FROM subject_org_membership WHERE tenant_id = ? AND org_id = ? AND subject_id = ?',
-      ['default', 'org-1', 'user-1']
-    ); // Removing access is audited and drops the member's cached claims.
-    expect(mocked.createAuditLogFromContext).toHaveBeenCalledWith(
-      c,
-      'organization_membership.removed',
-      'organization',
-      'org-1',
-      { user_id: 'user-1' },
-      'info',
-      undefined,
-      undefined
-    );
-    // An Admin API removal only warns about caches (they expire on their own).
-    expect(mocked.invalidateUserCache).toHaveBeenCalledWith(
-      expect.anything(),
-      'default',
-      'user-1',
-      {
-        throwOnFailure: false,
-      }
-    );
+    expect(body).not.toHaveProperty('organizations');
   });
 
   it('removes a role assignment of the user only, audits it and drops cached claims', async () => {
@@ -474,7 +215,7 @@ describe('admin-rbac schema alignment', () => {
         sql.includes('FROM role_assignments')
           ? { id: 'ra-1', role_id: 'role-1' }
           : sql.includes('FROM roles WHERE tenant_id = ? AND id = ?')
-            ? { id: 'role-1', hierarchy_level: 10 }
+            ? { id: 'role-1', grant_tier: 1 }
             : null,
     });
     mocked.createAuthContextFromHono.mockReturnValue({ coreAdapter });
@@ -483,7 +224,7 @@ describe('admin-rbac schema alignment', () => {
       params: { id: 'user-1', assignmentId: 'ra-1' },
       env: { REBAC_CACHE: rebacCache as never },
     });
-    c.set('adminAuth', { userId: 'admin-1', hierarchyLevel: 50 });
+    c.set('adminAuth', { userId: 'admin-1', maxGrantTier: 1 });
 
     const res = await adminUserRoleRemoveHandler(c);
     expect(res.status).toBe(200);
@@ -522,7 +263,7 @@ describe('admin-rbac schema alignment', () => {
     );
   });
 
-  it("removes a suspended user's membership and role assignment from its account database", async () => {
+  it("removes a suspended user's role assignment from its account database", async () => {
     // Account routes refuse a suspended account (of any type, with or without personal data);
     // it is found in the user store that holds it.
     mocked.resolveAccountDataContextFromHono.mockRejectedValue(
@@ -534,11 +275,9 @@ describe('admin-rbac schema alignment', () => {
       queryOne: (sql) =>
         sql.includes('FROM identity_accounts')
           ? { id: 'account:user-1' }
-          : sql.includes('FROM subject_org_membership')
-            ? { subject_id: 'user-1' }
-            : sql.includes('FROM role_assignments')
-              ? { id: 'ra-1', role_id: 'role-deleted' }
-              : null,
+          : sql.includes('FROM role_assignments')
+            ? { id: 'ra-1', role_id: 'role-deleted' }
+            : null,
     });
     mocked.tenantCoreStores.mockResolvedValue([
       { bindingRef: 'DB_USERS_0', adapter: otherStore },
@@ -547,8 +286,6 @@ describe('admin-rbac schema alignment', () => {
     mocked.createAuthContextFromHono.mockReturnValue({ coreAdapter: metadata });
     const env = {} as never;
 
-    const member = createMockContext({ params: { id: 'org-1', subjectId: 'user-1' }, env });
-    expect((await adminOrganizationMemberRemoveHandler(member)).status).toBe(200);
     const role = createMockContext({ params: { id: 'user-1', assignmentId: 'ra-1' }, env });
     role.set('adminAuth', { userId: 'admin-1', hierarchyLevel: 1 });
     expect((await adminUserRoleRemoveHandler(role)).status).toBe(200);
@@ -557,10 +294,6 @@ describe('admin-rbac schema alignment', () => {
       expect.anything(),
       'default',
       expect.objectContaining({ accountsOfRoutedTenant: true })
-    );
-    expect(account.execute).toHaveBeenCalledWith(
-      'DELETE FROM subject_org_membership WHERE tenant_id = ? AND org_id = ? AND subject_id = ?',
-      ['default', 'org-1', 'user-1']
     );
     expect(account.execute).toHaveBeenCalledWith(
       'DELETE FROM role_assignments WHERE tenant_id = ? AND id = ? AND subject_id = ?',
@@ -581,7 +314,7 @@ describe('admin-rbac schema alignment', () => {
     expect(mocked.tenantCoreStores).not.toHaveBeenCalled();
   });
 
-  it('rejects assigning a role at the caller hierarchy level', async () => {
+  it('rejects assigning a role above the caller grant tier, whatever its hierarchy level', async () => {
     const coreAdapter = createMockAdapter({
       queryOne: (sql, params) => {
         if (sql.includes('FROM roles WHERE tenant_id = ? AND id = ?')) {
@@ -589,7 +322,7 @@ describe('admin-rbac schema alignment', () => {
           return {
             id: 'role-peer',
             name: 'peer',
-            hierarchy_level: 50,
+            grant_tier: 3,
             is_assignable: 1,
           };
         }
@@ -610,7 +343,8 @@ describe('admin-rbac schema alignment', () => {
       authMethod: 'session',
       roles: ['admin'],
       permissions: ['admin:roles:write'],
-      hierarchyLevel: 50,
+      hierarchyLevel: 100,
+      maxGrantTier: 2,
     });
 
     const res = await adminUserRoleAssignHandler(c);
@@ -623,7 +357,7 @@ describe('admin-rbac schema alignment', () => {
     const coreAdapter = createMockAdapter({
       queryOne: (sql) =>
         sql.includes('FROM roles WHERE tenant_id = ? AND id = ?')
-          ? { id: 'role-fixed', name: 'fixed', hierarchy_level: 10, is_assignable: flag }
+          ? { id: 'role-fixed', name: 'fixed', grant_tier: 1, is_assignable: flag }
           : null,
     });
 
@@ -640,7 +374,8 @@ describe('admin-rbac schema alignment', () => {
       authMethod: 'session',
       roles: ['admin'],
       permissions: ['admin:roles:write'],
-      hierarchyLevel: 50,
+      hierarchyLevel: 100,
+      maxGrantTier: 2,
     });
 
     const res = await adminUserRoleAssignHandler(c);
@@ -649,15 +384,19 @@ describe('admin-rbac schema alignment', () => {
     expect(coreAdapter.execute).not.toHaveBeenCalled();
   });
 
-  it('allows assigning a lower hierarchy role', async () => {
+  it.each([
+    [1, 201],
+    [2, 201],
+    [3, 403],
+  ])('checks grant tier %i against the caller ceiling (2)', async (tier, status) => {
     const coreAdapter = createMockAdapter({
       queryOne: (sql, params) => {
         if (sql.includes('FROM roles WHERE tenant_id = ? AND id = ?')) {
           expect(params).toEqual(['default', 'role-lower']);
           return {
             id: 'role-lower',
+            grant_tier: tier,
             name: 'lower',
-            hierarchy_level: 10,
             is_assignable: 1,
           };
         }
@@ -681,19 +420,217 @@ describe('admin-rbac schema alignment', () => {
       authMethod: 'session',
       roles: ['admin'],
       permissions: ['admin:roles:write'],
-      hierarchyLevel: 50,
+      hierarchyLevel: 100,
+      maxGrantTier: 2,
     });
 
     const res = await adminUserRoleAssignHandler(c);
 
-    expect(res.status).toBe(201);
+    expect(res.status).toBe(status);
+    if (status === 403) {
+      expect(coreAdapter.execute).not.toHaveBeenCalled();
+      return;
+    }
     expect(coreAdapter.execute).toHaveBeenCalledWith(
       expect.stringContaining('INSERT INTO role_assignments'),
       expect.arrayContaining(['default', 'user-1', 'role-lower'])
     );
   });
 
-  it('rejects creating a role at the caller hierarchy level', async () => {
+  it.each([
+    [{ scope: 'global', scope_target: 'x' }, 400],
+    [{ scope: 'org', scope_target: 'org:o1' }, 400],
+    [{ scope: 'group', scope_target: 'grp-1' }, 400],
+    [{ scope: 'group', scope_target: 'group:grp-missing' }, 400],
+    [{ scope: 'tenant', scope_target: 'other-tenant' }, 400],
+    [{ scope: 'resource', scope_target: 'resource:doc:1' }, 201],
+    [{ scope: 'group', scope_target: 'group:grp-1' }, 201],
+  ])('checks the scope and target of a direct grant %j', async (scope, status) => {
+    const coreAdapter = createMockAdapter({
+      queryOne: (sql, params) => {
+        if (sql.includes('FROM roles WHERE tenant_id = ? AND id = ?'))
+          return { id: 'role-lower', grant_tier: 1, name: 'lower', is_assignable: 1 };
+        if (sql.includes('FROM "groups"')) return params[1] === 'grp-1' ? { id: 'grp-1' } : null;
+        return null;
+      },
+    });
+    mocked.createAuthContextFromHono.mockReturnValue({ coreAdapter });
+    mocked.hasPIIDatabase.mockReturnValue(true);
+    mocked.createPIIContextFromHono.mockReturnValue({ defaultPiiAdapter: createMockAdapter() });
+    const c = createMockContext({
+      params: { id: 'user-1' },
+      body: { role_id: 'role-lower', ...scope },
+    });
+    (c as { set: (key: string, value: unknown) => void }).set('adminAuth', {
+      userId: 'admin-1',
+      authMethod: 'session',
+      roles: ['admin'],
+      permissions: ['admin:roles:write'],
+      maxGrantTier: 2,
+    });
+    const res = await adminUserRoleAssignHandler(c);
+    expect(res.status).toBe(status);
+    if (status === 400) expect(coreAdapter.execute).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['milliseconds', () => Date.now() + 3_600_000, 400],
+    ['a past time', () => Math.floor(Date.now() / 1000) - 60, 400],
+    ['a fraction', () => Math.floor(Date.now() / 1000) + 60.5, 400],
+    ['a string', () => String(Math.floor(Date.now() / 1000) + 60), 400],
+    ['seconds', () => Math.floor(Date.now() / 1000) + 3600, 201],
+  ])('takes expires_at of a direct grant in Unix seconds (%s)', async (_, value, status) => {
+    const expiresAt = value();
+    const coreAdapter = createMockAdapter({
+      queryOne: (sql) =>
+        sql.includes('FROM roles WHERE tenant_id = ? AND id = ?')
+          ? { id: 'role-lower', grant_tier: 1, name: 'lower', is_assignable: 1 }
+          : null,
+    });
+    mocked.createAuthContextFromHono.mockReturnValue({ coreAdapter });
+    mocked.hasPIIDatabase.mockReturnValue(true);
+    mocked.createPIIContextFromHono.mockReturnValue({ defaultPiiAdapter: createMockAdapter() });
+    const c = createMockContext({
+      params: { id: 'user-1' },
+      body: { role_id: 'role-lower', expires_at: expiresAt },
+    });
+    (c as { set: (key: string, value: unknown) => void }).set('adminAuth', {
+      userId: 'admin-1',
+      authMethod: 'session',
+      roles: ['admin'],
+      permissions: ['admin:roles:write'],
+      maxGrantTier: 2,
+    });
+    const res = await adminUserRoleAssignHandler(c);
+    expect(res.status).toBe(status);
+    if (status === 400) {
+      expect(coreAdapter.execute).not.toHaveBeenCalled();
+      return;
+    }
+    // Stored and answered as sent: seconds.
+    expect(coreAdapter.execute).toHaveBeenCalledWith(
+      expect.stringContaining('INSERT INTO role_assignments'),
+      expect.arrayContaining([expiresAt])
+    );
+    const body = (await res.json()) as { assignment: { expires_at: number } };
+    expect(body.assignment.expires_at).toBe(expiresAt);
+  });
+
+  it('lists direct role assignments with expires_at in Unix seconds', async () => {
+    const coreAdapter = createMockAdapter({
+      query: (sql) => {
+        if (sql.includes('FROM role_assignments')) {
+          return [
+            {
+              id: 'ra-1',
+              role_id: 'role-admin',
+              scope_type: 'global',
+              scope_target: '',
+              expires_at: '1900000000',
+              assigned_by: null,
+              created_at: 1700000000,
+            },
+          ];
+        }
+        if (sql.includes('FROM roles')) {
+          return [{ id: 'role-admin', name: 'admin', permissions_json: '["users:manage"]' }];
+        }
+        return [];
+      },
+    });
+    mocked.hasPIIDatabase.mockReturnValue(true);
+    mocked.createAuthContextFromHono.mockReturnValue({ coreAdapter });
+    mocked.createAccountAuthContextFromHono.mockReturnValue({ coreAdapter });
+    mocked.createPIIContextFromHono.mockReturnValue({ defaultPiiAdapter: createMockAdapter() });
+    const res = await adminUserRolesListHandler(createMockContext({ params: { id: 'user-1' } }));
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      roles: Array<{ expires_at: number | null; created_at: number }>;
+    };
+    expect(body.roles[0]).toMatchObject({ expires_at: 1900000000, created_at: 1700000000000 });
+  });
+
+  it.each([
+    ['["*"]', 2, 409],
+    ['["*:*"]', 1, 409],
+    ['["docs:*"]', 1, 409],
+    ['["docs:*"]', 2, 201],
+    ['["*"]', 3, 201],
+  ])(
+    'checks a stored %s role of grant tier %i against its wildcard floor at assignment',
+    async (permissionsJson, tier, status) => {
+      const coreAdapter = createMockAdapter({
+        queryOne: (sql) =>
+          sql.includes('FROM roles WHERE tenant_id = ? AND id = ?')
+            ? {
+                id: 'role-wild',
+                grant_tier: tier,
+                name: 'wild',
+                is_assignable: 1,
+                permissions_json: permissionsJson,
+              }
+            : null,
+      });
+      mocked.createAuthContextFromHono.mockReturnValue({ coreAdapter });
+      mocked.hasPIIDatabase.mockReturnValue(true);
+      mocked.createPIIContextFromHono.mockReturnValue({ defaultPiiAdapter: createMockAdapter() });
+      const c = createMockContext({ params: { id: 'user-1' }, body: { role_id: 'role-wild' } });
+      (c as { set: (key: string, value: unknown) => void }).set('adminAuth', {
+        userId: 'admin-1',
+        authMethod: 'session',
+        roles: ['admin'],
+        permissions: ['admin:roles:write'],
+        maxGrantTier: 3,
+      });
+      const res = await adminUserRoleAssignHandler(c);
+      expect(res.status).toBe(status);
+      if (status === 409) {
+        await expect(res.json()).resolves.toMatchObject({
+          error: 'role_grant_tier_below_wildcard',
+        });
+        expect(coreAdapter.execute).not.toHaveBeenCalled();
+      }
+    }
+  );
+
+  it('lists effective permissions with expires_at in Unix seconds', async () => {
+    const coreAdapter = createMockAdapter({
+      query: (sql) => {
+        if (sql.includes('FROM role_assignments')) {
+          return [
+            {
+              id: 'ra-1',
+              role_id: 'role-admin',
+              scope_type: 'global',
+              scope_target: '',
+              expires_at: 1900000000,
+              assigned_by: null,
+              created_at: 1700000000,
+            },
+          ];
+        }
+        if (sql.includes('FROM roles')) {
+          return [{ id: 'role-admin', name: 'admin', permissions_json: '["users:manage"]' }];
+        }
+        return [];
+      },
+    });
+    mocked.createAuthContextFromHono.mockReturnValue({ coreAdapter });
+    mocked.hasPIIDatabase.mockReturnValue(true);
+    mocked.createPIIContextFromHono.mockReturnValue({ defaultPiiAdapter: createMockAdapter() });
+    const res = await adminUserEffectivePermissionsHandler(
+      createMockContext({ params: { id: 'user-1' } })
+    );
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      permissions: Array<{ expires_at: number | null }>;
+      roles: Array<{ expires_at: number | null; granted_at: number }>;
+    };
+    expect(body.permissions[0].expires_at).toBe(1900000000);
+    expect(body.roles[0]).toMatchObject({ expires_at: 1900000000, granted_at: 1700000000000 });
+  });
+
+  it('rejects creating a role without a grant tier ceiling', async () => {
     const coreAdapter = createMockAdapter();
     mocked.createAuthContextFromHono.mockReturnValue({ coreAdapter });
 
@@ -701,7 +638,6 @@ describe('admin-rbac schema alignment', () => {
       body: {
         name: 'peer_role',
         permissions: ['documents:read'],
-        hierarchy_level: 50,
       },
     });
     c.set('adminAuth', {
@@ -709,7 +645,8 @@ describe('admin-rbac schema alignment', () => {
       authMethod: 'session',
       roles: ['admin'],
       permissions: ['admin:roles:write'],
-      hierarchyLevel: 50,
+      hierarchyLevel: 100,
+      maxGrantTier: 0,
     });
 
     const res = await adminRoleCreateHandler(c);

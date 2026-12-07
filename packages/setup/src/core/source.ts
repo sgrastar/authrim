@@ -53,6 +53,9 @@ const DEFAULT_REPOSITORY = 'sgrastar/authrim';
 const DEFAULT_BRANCH = 'main';
 const GITHUB_API_BASE = 'https://api.github.com';
 const MAX_SOURCE_TARBALL_BYTES = 250 * 1024 * 1024;
+/** fetchWithTimeout stops timing once the headers arrive, so the body needs its own bounds. */
+export const SOURCE_DOWNLOAD_IDLE_TIMEOUT_MS = 60_000;
+export const SOURCE_DOWNLOAD_TOTAL_TIMEOUT_MS = 15 * 60_000;
 const MAX_SOURCE_EXTRACTED_BYTES = 1024 * 1024 * 1024;
 const MAX_SOURCE_ARCHIVE_ENTRIES = 100_000;
 
@@ -310,12 +313,52 @@ async function extractTarball(
     );
     let entryCount = 0;
 
-    await pipeline(
+    // tar 8 takes the archive as an async iterable and stops reading once the archive's end
+    // marker has passed. Whatever follows (the gzip trailer, more data, a dropped connection,
+    // a size limit) must still be checked, so the chain is read to its end after extraction
+    // and its own completion is awaited. The iterator is driven by hand because returning
+    // from a `for await` early would destroy the stream.
+    let idleTimer: NodeJS.Timeout | undefined;
+    const abortDownload = (reason: string) => nodeReadable.destroy(new Error(reason));
+    const armIdleTimer = () => {
+      clearTimeout(idleTimer);
+      idleTimer = setTimeout(
+        () => abortDownload('Source tarball download stalled: no data received'),
+        SOURCE_DOWNLOAD_IDLE_TIMEOUT_MS
+      );
+    };
+    const totalTimer = setTimeout(
+      () => abortDownload('Source tarball download exceeded the maximum duration'),
+      SOURCE_DOWNLOAD_TOTAL_TIMEOUT_MS
+    );
+    const progressWatch = new Transform({
+      transform(chunk, _encoding, callback) {
+        armIdleTimer();
+        callback(null, chunk);
+      },
+    });
+    armIdleTimer();
+    const chain = pipeline(
       nodeReadable,
+      progressWatch,
       compressedLimit,
       createGunzip(),
-      extractedLimit,
-      extract({
+      extractedLimit
+    );
+    // Awaited below; this keeps an early failure from counting as unhandled meanwhile.
+    chain.catch(() => {});
+    const chunks = extractedLimit[Symbol.asyncIterator]();
+    async function* archiveChunks(): AsyncGenerator<Uint8Array> {
+      for (;;) {
+        const next = await chunks.next();
+        if (next.done) return;
+        yield next.value as Uint8Array;
+      }
+    }
+
+    try {
+      await extract({
+        input: archiveChunks(),
         cwd: tempDir,
         strict: true,
         preservePaths: false,
@@ -328,8 +371,19 @@ async function extractTarball(
           }
           return true;
         },
-      })
-    );
+      });
+      while (!(await chunks.next()).done) {
+        // drain what follows the archive, within the same size limits
+      }
+      await chain;
+    } catch (error) {
+      nodeReadable.destroy();
+      extractedLimit.destroy();
+      throw error;
+    } finally {
+      clearTimeout(idleTimer);
+      clearTimeout(totalTimer);
+    }
 
     // Find the extracted directory (GitHub archives have a single root directory)
     const entries = await readdir(tempDir);

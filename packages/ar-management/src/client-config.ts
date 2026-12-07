@@ -1,3 +1,9 @@
+import {
+  clientEnableBlockers,
+  requiresClientConfigurationValidation,
+} from './client-configuration';
+import { classifyClientTrustTransition } from './client-trust';
+import { clientKeySettingsProblem } from './admin-client-advanced';
 /**
  * RFC 7592 - OAuth 2.0 Dynamic Client Registration Management Protocol
  * https://www.rfc-editor.org/rfc/rfc7592.html
@@ -12,9 +18,11 @@
  * - DELETE /clients/:client_id - Delete client registration
  */
 
+import { validatePairwiseClientMetadata } from './pairwise-client-validation';
+import { runLiteGuardedWrite } from './lite-mode-guard';
 import type { Context } from 'hono';
-import type { Env } from '@authrim/ar-lib-core';
-import type { ClientRegistrationResponse, ClientMetadata, JWKS } from '@authrim/ar-lib-core';
+import { dynamicClientRegistrationRefusal, type Env } from '@authrim/ar-lib-core';
+import type { ClientRegistrationResponse, ClientMetadata } from '@authrim/ar-lib-core';
 import {
   getClientCached,
   timingSafeEqual,
@@ -140,8 +148,8 @@ function validateOutboundCallbackUri(uri: string, fieldName: string): string | n
  * @returns Error message if invalid, null if valid
  */
 function validateRedirectUris(uris: unknown): string | null {
-  if (!Array.isArray(uris) || uris.length === 0) {
-    return 'redirect_uris must be a non-empty array';
+  if (!Array.isArray(uris)) {
+    return 'redirect_uris must be an array';
   }
 
   for (const uri of uris) {
@@ -451,7 +459,7 @@ async function validateRegistrationAccessToken(
   }
 
   // Fetch client from D1/cache
-  const client = await getClientCached(c, c.env, clientId);
+  const client = await getClientCached(c, c.env, clientId, { includeDisabled: true });
   if (!client) {
     return null;
   }
@@ -494,38 +502,35 @@ function buildClientResponse(
   idTokenSigning: IDTokenSigningPolicy
 ): Partial<ClientRegistrationResponse> {
   const response: Partial<ClientRegistrationResponse> = {
-    client_id: client.client_id as string,
+    client_id: client.client_id,
     // registration_client_uri is dynamically generated
     registration_client_uri: `${issuerUrl}/clients/${client.client_id}`,
   };
 
   // Add optional fields if present
-  if (client.client_name) response.client_name = client.client_name as string;
-  if (client.redirect_uris) response.redirect_uris = client.redirect_uris as string[];
-  if (client.grant_types) response.grant_types = client.grant_types as string[];
-  if (client.response_types) response.response_types = client.response_types as string[];
+  if (client.client_name) response.client_name = client.client_name;
+  if (client.redirect_uris) response.redirect_uris = client.redirect_uris;
+  if (client.grant_types) response.grant_types = client.grant_types;
+  if (client.response_types) response.response_types = client.response_types;
   if (client.token_endpoint_auth_method)
-    response.token_endpoint_auth_method = client.token_endpoint_auth_method as string;
+    response.token_endpoint_auth_method = client.token_endpoint_auth_method;
   if (client.token_endpoint_auth_signing_alg)
     response.token_endpoint_auth_signing_alg = client.token_endpoint_auth_signing_alg;
-  if (client.scope) response.scope = client.scope as string;
-  if (client.contacts) response.contacts = client.contacts as string[];
-  if (client.logo_uri) response.logo_uri = client.logo_uri as string;
-  if (client.client_uri) response.client_uri = client.client_uri as string;
-  if (client.policy_uri) response.policy_uri = client.policy_uri as string;
-  if (client.tos_uri) response.tos_uri = client.tos_uri as string;
-  if (client.jwks_uri) response.jwks_uri = client.jwks_uri as string;
-  if (client.jwks) response.jwks = client.jwks as JWKS;
-  if (client.subject_type) response.subject_type = client.subject_type as 'public' | 'pairwise';
-  if (client.sector_identifier_uri)
-    response.sector_identifier_uri = client.sector_identifier_uri as string;
+  if (client.scope) response.scope = client.scope;
+  if (client.contacts) response.contacts = client.contacts;
+  if (client.logo_uri) response.logo_uri = client.logo_uri;
+  if (client.client_uri) response.client_uri = client.client_uri;
+  if (client.policy_uri) response.policy_uri = client.policy_uri;
+  if (client.tos_uri) response.tos_uri = client.tos_uri;
+  if (client.jwks_uri) response.jwks_uri = client.jwks_uri;
+  if (client.jwks) response.jwks = client.jwks;
+  if (client.subject_type) response.subject_type = client.subject_type;
+  if (client.sector_identifier_uri) response.sector_identifier_uri = client.sector_identifier_uri;
   if (client.userinfo_signed_response_alg)
-    response.userinfo_signed_response_alg = client.userinfo_signed_response_alg as string;
+    response.userinfo_signed_response_alg = client.userinfo_signed_response_alg;
   // The algorithm the app's ID tokens are actually signed with: its own, or the tenant's (named
   // when it is not RS256, which an omitted value means).
-  let idTokenAlgorithm: string | undefined = client.id_token_signed_response_alg as
-    | string
-    | undefined;
+  let idTokenAlgorithm: string | undefined = client.id_token_signed_response_alg;
   try {
     idTokenAlgorithm = resolveIDTokenSigningAlgorithm(client, idTokenSigning);
   } catch {
@@ -534,7 +539,7 @@ function buildClientResponse(
   if (idTokenAlgorithm && (client.id_token_signed_response_alg || idTokenAlgorithm !== 'RS256'))
     response.id_token_signed_response_alg = idTokenAlgorithm;
   if (client.request_object_signing_alg)
-    response.request_object_signing_alg = client.request_object_signing_alg as string;
+    response.request_object_signing_alg = client.request_object_signing_alg;
   if (client.authorization_signed_response_alg)
     response.authorization_signed_response_alg = client.authorization_signed_response_alg;
   if (client.authorization_encrypted_response_alg)
@@ -542,27 +547,25 @@ function buildClientResponse(
   if (client.authorization_encrypted_response_enc)
     response.authorization_encrypted_response_enc = client.authorization_encrypted_response_enc;
   if (client.post_logout_redirect_uris)
-    response.post_logout_redirect_uris = client.post_logout_redirect_uris as string[];
+    response.post_logout_redirect_uris = client.post_logout_redirect_uris;
   if (client.backchannel_logout_uri)
-    response.backchannel_logout_uri = client.backchannel_logout_uri as string;
+    response.backchannel_logout_uri = client.backchannel_logout_uri;
   if (client.backchannel_logout_session_required !== undefined)
-    response.backchannel_logout_session_required =
-      client.backchannel_logout_session_required as boolean;
+    response.backchannel_logout_session_required = client.backchannel_logout_session_required;
   if (client.frontchannel_logout_uri)
-    response.frontchannel_logout_uri = client.frontchannel_logout_uri as string;
+    response.frontchannel_logout_uri = client.frontchannel_logout_uri;
   if (client.frontchannel_logout_session_required !== undefined)
-    response.frontchannel_logout_session_required =
-      client.frontchannel_logout_session_required as boolean;
+    response.frontchannel_logout_session_required = client.frontchannel_logout_session_required;
   // OIDC 3rd Party Initiated Login
-  if (client.initiate_login_uri) response.initiate_login_uri = client.initiate_login_uri as string;
+  if (client.initiate_login_uri) response.initiate_login_uri = client.initiate_login_uri;
 
   // Timestamps
   if (client.created_at) {
     // Convert to Unix timestamp if stored in milliseconds
     const createdAt =
       typeof client.created_at === 'number' && client.created_at > 1e12
-        ? Math.floor((client.created_at as number) / 1000)
-        : (client.created_at as number);
+        ? Math.floor(client.created_at / 1000)
+        : client.created_at;
     response.client_id_issued_at = createdAt;
   }
 
@@ -570,13 +573,6 @@ function buildClientResponse(
   response.client_secret_expires_at = 0;
 
   return response;
-}
-
-function coalesceNullable<T>(
-  newValue: T | undefined,
-  existingValue: T | null | undefined
-): T | null {
-  return newValue ?? existingValue ?? null;
 }
 
 /**
@@ -588,6 +584,9 @@ function coalesceNullable<T>(
  * Requires valid registration_access_token in Authorization header.
  */
 export async function clientConfigGetHandler(c: Context<{ Bindings: Env }>): Promise<Response> {
+  // The platform can turn dynamic client registration off for tenants.
+  const capabilityRefusal = await dynamicClientRegistrationRefusal(c.env);
+  if (capabilityRefusal) return c.json(capabilityRefusal, 403);
   try {
     const tenantId = getTenantIdFromContext(c);
     const issuerUrl = getRequestAwareIssuerUrl(c, tenantId);
@@ -606,7 +605,7 @@ export async function clientConfigGetHandler(c: Context<{ Bindings: Env }>): Pro
     }
 
     // Fetch client data
-    const client = await getClientCached(c, c.env, clientId);
+    const client = await getClientCached(c, c.env, clientId, { includeDisabled: true });
     if (!client) {
       // Should not happen if validateRegistrationAccessToken passed
       return c.json(
@@ -655,7 +654,7 @@ export async function clientConfigGetHandler(c: Context<{ Bindings: Env }>): Pro
  * The request body contains the complete updated client metadata.
  * Requires valid registration_access_token in Authorization header.
  */
-export async function clientConfigUpdateHandler(c: Context<{ Bindings: Env }>): Promise<Response> {
+async function clientConfigUpdateUnguarded(c: Context<{ Bindings: Env }>): Promise<Response> {
   try {
     const tenantId = getTenantIdFromContext(c);
     const issuerUrl = getRequestAwareIssuerUrl(c, tenantId);
@@ -748,7 +747,15 @@ export async function clientConfigUpdateHandler(c: Context<{ Bindings: Env }>): 
     }
 
     // Fetch existing client
-    const existingClient = await getClientCached(c, c.env, clientId);
+    if (Object.prototype.hasOwnProperty.call(body, 'enabled'))
+      return c.json(
+        {
+          error: 'invalid_client_metadata',
+          error_description: 'enabled can only be changed by an administrator',
+        },
+        400
+      );
+    const existingClient = await getClientCached(c, c.env, clientId, { includeDisabled: true });
     if (!existingClient) {
       return c.json(
         {
@@ -758,12 +765,92 @@ export async function clientConfigUpdateHandler(c: Context<{ Bindings: Env }>): 
         404
       );
     }
+    // Match the SQL writer: scalar null retains its value; JSON null clears it.
+    const jsonFields = new Set([
+      'redirect_uris',
+      'grant_types',
+      'response_types',
+      'contacts',
+      'jwks',
+      'post_logout_redirect_uris',
+    ]);
+    const scalarFields = new Set([
+      'client_name',
+      'scope',
+      'logo_uri',
+      'client_uri',
+      'policy_uri',
+      'tos_uri',
+      'jwks_uri',
+      'subject_type',
+      'sector_identifier_uri',
+      'token_endpoint_auth_signing_alg',
+      'id_token_signed_response_alg',
+      'userinfo_signed_response_alg',
+      'request_object_signing_alg',
+      'authorization_signed_response_alg',
+      'authorization_encrypted_response_alg',
+      'authorization_encrypted_response_enc',
+      'backchannel_logout_uri',
+      'frontchannel_logout_uri',
+      'initiate_login_uri',
+      'login_ui_url',
+    ]);
+    const booleanFields = new Set([
+      'backchannel_logout_session_required',
+      'frontchannel_logout_session_required',
+    ]);
+    const previousClient: Record<string, unknown> = { ...existingClient };
+    // Compare the persisted representation so omitted legacy fields do not become trust edits.
+    for (const field of [...jsonFields, ...scalarFields]) {
+      previousClient[field] ??= null;
+    }
+    for (const field of booleanFields) previousClient[field] = Boolean(previousClient[field]);
+    const effectiveClient = { ...previousClient };
+    const updates = body as Record<string, unknown>;
+    for (const field of jsonFields) {
+      effectiveClient[field] =
+        updates[field] !== undefined ? updates[field] || null : (effectiveClient[field] ?? null);
+    }
+    for (const field of scalarFields) {
+      effectiveClient[field] = updates[field] ?? effectiveClient[field] ?? null;
+    }
+    for (const field of booleanFields) {
+      effectiveClient[field] = Boolean(
+        updates[field] !== undefined ? updates[field] : effectiveClient[field]
+      );
+    }
+    // OIDC Core 8.1, as at registration: the pairwise configuration the client would have after
+    // this update (what the body leaves out is what it has now).
+    {
+      const effectiveRedirectUris = Array.isArray(body.redirect_uris)
+        ? body.redirect_uris
+        : Array.isArray(existingClient.redirect_uris)
+          ? existingClient.redirect_uris
+          : [];
+      // As the update stores them: a value the body leaves out or sets to null stays as it is.
+      const effectiveSectorUri =
+        body.sector_identifier_uri ?? existingClient.sector_identifier_uri ?? null;
+      const pairwiseError = await validatePairwiseClientMetadata({
+        subjectType: body.subject_type ?? existingClient.subject_type ?? 'public',
+        allowIncomplete: true,
+        redirectUris: effectiveRedirectUris,
+        sectorIdentifierUri: effectiveSectorUri,
+        // Whenever the subject type, the sector URI or the redirect URIs are in the update, the
+        // sector document is fetched and checked against the effective values.
+        checkSectorContent:
+          body.subject_type !== undefined ||
+          body.sector_identifier_uri != null ||
+          Array.isArray(body.redirect_uris),
+      });
+      if (pairwiseError) return c.json(pairwiseError, 400);
+    }
     // The tenant's redirect URI policy, as at registration and authorize.
     if (Array.isArray(body.redirect_uris)) {
       let refusedRedirectUri: string | null;
       try {
         refusedRedirectUri = await redirectUriRefusedByPolicy(c.env, tenantId, {
-          redirectUris: body.redirect_uris as string[],
+          redirectUris: body.redirect_uris,
           applicationType: existingClient.application_type ?? 'web',
           clientId,
         });
@@ -795,25 +882,42 @@ export async function clientConfigUpdateHandler(c: Context<{ Bindings: Env }>): 
       );
     }
 
-    // Update client in D1
-    const coreAdapter: DatabaseAdapter = createAuthContextFromHono(c, tenantId).coreAdapter;
-    const now = Date.now();
-
-    // Helper function to serialize array/object fields
-    const serializeField = (newValue: unknown, existingValue: unknown): string | null => {
-      if (newValue !== undefined) {
-        return newValue ? JSON.stringify(newValue) : null;
-      }
-      if (existingValue !== undefined && existingValue !== null) {
-        // existingClient already has parsed values from getClient
-        return JSON.stringify(existingValue);
-      }
-      return null;
-    };
+    const level = classifyClientTrustTransition({
+      before: previousClient,
+      after: effectiveClient,
+    });
+    const validateConfiguration = requiresClientConfigurationValidation(
+      existingClient.enabled,
+      level
+    );
+    if (validateConfiguration) {
+      const missing = clientEnableBlockers(effectiveClient);
+      if (missing.length)
+        return c.json({ error: 'client_configuration_required_to_enable', missing }, 400);
+    }
+    if (
+      validateConfiguration ||
+      body.jwks !== undefined ||
+      body.jwks_uri !== undefined ||
+      body.token_endpoint_auth_signing_alg !== undefined
+    ) {
+      const keyError = await clientKeySettingsProblem(
+        effectiveClient,
+        typeof effectiveClient.token_endpoint_auth_method === 'string'
+          ? effectiveClient.token_endpoint_auth_method
+          : 'client_secret_basic',
+        true,
+        false
+      );
+      if (keyError)
+        return c.json({ error: 'invalid_client_metadata', error_description: keyError }, 400);
+    }
 
     // Build complete update SQL with all updatable fields
+    const coreAdapter: DatabaseAdapter = createAuthContextFromHono(c, tenantId).coreAdapter;
+    const now = Math.max(Date.now(), (existingClient.updated_at ?? 0) + 1);
     try {
-      await coreAdapter.execute(
+      const updated = await coreAdapter.execute(
         `
         UPDATE oauth_clients SET
           client_name = ?,
@@ -845,105 +949,55 @@ export async function clientConfigUpdateHandler(c: Context<{ Bindings: Env }>): 
           initiate_login_uri = ?,
           login_ui_url = ?,
           updated_at = ?
-        WHERE tenant_id = ? AND client_id = ?
+        WHERE tenant_id = ? AND client_id = ? AND updated_at = ?
         `,
         [
-          // Basic client info
-          coalesceNullable(
-            body.client_name,
-            existingClient.client_name as string | null | undefined
-          ),
-          serializeField(body.redirect_uris, existingClient.redirect_uris),
-          serializeField(body.grant_types, existingClient.grant_types),
-          serializeField(body.response_types, existingClient.response_types),
-          coalesceNullable(body.scope, existingClient.scope as string | null | undefined),
-          serializeField(body.contacts, existingClient.contacts),
-          // URIs
-          coalesceNullable(body.logo_uri, existingClient.logo_uri as string | null | undefined),
-          coalesceNullable(body.client_uri, existingClient.client_uri as string | null | undefined),
-          coalesceNullable(body.policy_uri, existingClient.policy_uri as string | null | undefined),
-          coalesceNullable(body.tos_uri, existingClient.tos_uri as string | null | undefined),
-          coalesceNullable(body.jwks_uri, existingClient.jwks_uri as string | null | undefined),
-          // JWKS
-          serializeField(body.jwks, existingClient.jwks),
-          // Subject type
-          coalesceNullable(
-            body.subject_type,
-            existingClient.subject_type as string | null | undefined
-          ),
-          coalesceNullable(
-            body.sector_identifier_uri,
-            existingClient.sector_identifier_uri as string | null | undefined
-          ),
-          // Algorithm preferences
-          coalesceNullable(
-            body.token_endpoint_auth_signing_alg,
-            existingClient.token_endpoint_auth_signing_alg
-          ),
-          coalesceNullable(
-            body.id_token_signed_response_alg,
-            existingClient.id_token_signed_response_alg as string | null | undefined
-          ),
-          coalesceNullable(
-            body.userinfo_signed_response_alg,
-            existingClient.userinfo_signed_response_alg as string | null | undefined
-          ),
-          coalesceNullable(
-            body.request_object_signing_alg,
-            existingClient.request_object_signing_alg as string | null | undefined
-          ),
-          coalesceNullable(
-            body.authorization_signed_response_alg,
-            existingClient.authorization_signed_response_alg
-          ),
-          coalesceNullable(
-            body.authorization_encrypted_response_alg,
-            existingClient.authorization_encrypted_response_alg
-          ),
-          coalesceNullable(
-            body.authorization_encrypted_response_enc,
-            existingClient.authorization_encrypted_response_enc
-          ),
-          // Logout URIs
-          serializeField(body.post_logout_redirect_uris, existingClient.post_logout_redirect_uris),
-          coalesceNullable(
-            body.backchannel_logout_uri,
-            existingClient.backchannel_logout_uri as string | null | undefined
-          ),
-          body.backchannel_logout_session_required !== undefined
-            ? body.backchannel_logout_session_required
-              ? 1
-              : 0
-            : existingClient.backchannel_logout_session_required
-              ? 1
-              : 0,
-          coalesceNullable(
-            body.frontchannel_logout_uri,
-            existingClient.frontchannel_logout_uri as string | null | undefined
-          ),
-          body.frontchannel_logout_session_required !== undefined
-            ? body.frontchannel_logout_session_required
-              ? 1
-              : 0
-            : existingClient.frontchannel_logout_session_required
-              ? 1
-              : 0,
-          // OIDC 3rd Party Initiated Login
-          coalesceNullable(
-            body.initiate_login_uri,
-            existingClient.initiate_login_uri as string | null | undefined
-          ),
-          coalesceNullable(
-            body.login_ui_url,
-            existingClient.login_ui_url as string | null | undefined
-          ),
+          // Persist the same effective settings that passed validation.
+          ...[
+            'client_name',
+            'redirect_uris',
+            'grant_types',
+            'response_types',
+            'scope',
+            'contacts',
+            'logo_uri',
+            'client_uri',
+            'policy_uri',
+            'tos_uri',
+            'jwks_uri',
+            'jwks',
+            'subject_type',
+            'sector_identifier_uri',
+            'token_endpoint_auth_signing_alg',
+            'id_token_signed_response_alg',
+            'userinfo_signed_response_alg',
+            'request_object_signing_alg',
+            'authorization_signed_response_alg',
+            'authorization_encrypted_response_alg',
+            'authorization_encrypted_response_enc',
+            'post_logout_redirect_uris',
+            'backchannel_logout_uri',
+            'backchannel_logout_session_required',
+            'frontchannel_logout_uri',
+            'frontchannel_logout_session_required',
+            'initiate_login_uri',
+            'login_ui_url',
+          ].map((field) => {
+            const value = effectiveClient[field];
+            if (jsonFields.has(field)) return value === null ? null : JSON.stringify(value);
+            if (booleanFields.has(field)) return value ? 1 : 0;
+            return value;
+          }),
           // Timestamp
           now,
           // WHERE clause
           tenantId,
           clientId,
+          existingClient.updated_at,
         ]
       );
+      if (!updated.rowsAffected)
+        return c.json({ error: 'conflict', reason: 'version_conflict' }, 409);
     } catch (updateError) {
       const log = getLogger(c).module('RFC7592');
       log.error('D1 UPDATE error', { action: 'config_update', clientId }, updateError as Error);
@@ -956,10 +1010,11 @@ export async function clientConfigUpdateHandler(c: Context<{ Bindings: Env }>): 
     await c.env.CLIENTS_CACHE.delete(cacheKey).catch(() => {
       log.warn('Failed to invalidate client cache', { action: 'config_update', clientId });
     });
-    getRequestCache(c).clients.delete(clientId);
+    getRequestCache(c).clients.delete(`${tenantId}:${clientId}:include-disabled`);
+    getRequestCache(c).clients.delete(`${tenantId}:${clientId}`);
 
     // Fetch updated client and return response
-    const updatedClient = await getClientCached(c, c.env, clientId);
+    const updatedClient = await getClientCached(c, c.env, clientId, { includeDisabled: true });
     if (!updatedClient) {
       return createErrorResponse(c, AR_ERROR_CODES.INTERNAL_ERROR);
     }
@@ -1015,6 +1070,9 @@ export async function clientConfigUpdateHandler(c: Context<{ Bindings: Env }>): 
  * Requires valid registration_access_token in Authorization header.
  */
 export async function clientConfigDeleteHandler(c: Context<{ Bindings: Env }>): Promise<Response> {
+  // The platform can turn dynamic client registration off for tenants.
+  const capabilityRefusal = await dynamicClientRegistrationRefusal(c.env);
+  if (capabilityRefusal) return c.json(capabilityRefusal, 403);
   try {
     const tenantId = getTenantIdFromContext(c);
 
@@ -1086,4 +1144,26 @@ export async function clientConfigDeleteHandler(c: Context<{ Bindings: Env }>): 
     log.error('Client config DELETE error', { action: 'config_delete' }, error as Error);
     return createErrorResponse(c, AR_ERROR_CODES.INTERNAL_ERROR);
   }
+}
+
+/**
+ * RFC 7592 client update. Setting `login_ui_url` (the application's own Login UI) is refused for a
+ * tenant in lite mode (lite-mode-guard.ts); the registration access token is checked first, so a
+ * caller without it learns nothing about the tenant.
+ */
+export async function clientConfigUpdateHandler(c: Context<{ Bindings: Env }>): Promise<Response> {
+  // The platform can turn dynamic client registration off for tenants.
+  const capabilityRefusal = await dynamicClientRegistrationRefusal(c.env);
+  if (capabilityRefusal) return c.json(capabilityRefusal, 403);
+  const body = (await c.req.json().catch(() => null)) as { login_ui_url?: unknown } | null;
+  const loginUiUrl = body?.login_ui_url;
+  if (typeof loginUiUrl !== 'string' || loginUiUrl.trim() === '') {
+    return clientConfigUpdateUnguarded(c);
+  }
+  const clientId = await validateRegistrationAccessToken(c).catch(() => null);
+  if (!clientId) return clientConfigUpdateUnguarded(c);
+  return runLiteGuardedWrite(c, getTenantIdFromContext(c), {
+    check: async () => [{ code: 'client_login_ui_url', subject: clientId }],
+    write: () => clientConfigUpdateUnguarded(c),
+  });
 }

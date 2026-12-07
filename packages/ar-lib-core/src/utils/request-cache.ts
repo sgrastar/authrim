@@ -23,6 +23,7 @@ import { getClient } from './kv';
 import { loadTenantContract, loadClientContract } from './contract-loader';
 import { getTenantProfile } from '../types/contracts/tenant-profile';
 import { buildClientCacheModeKey, buildVersionedKey, getCacheTTL } from './cache-config';
+import { kvTtlSeconds } from './kv-ttl';
 import { buildKVKey } from './tenant-context';
 import { getTenantSettingsDocument } from './tenant-settings';
 import {
@@ -184,11 +185,12 @@ export function getRequestCacheStats(c: Context<{ Bindings: Env }>): RequestCach
 export async function getClientCached(
   c: Context<{ Bindings: Env }>,
   env: Env,
-  clientId: string
+  clientId: string,
+  options: { includeDisabled?: boolean; storedOnly?: boolean } = {}
 ): Promise<ClientMetadata | null> {
   const cache = getRequestCache(c);
   const authCtx = createAuthContextFromHono(c, getTenantIdFromRequestCacheContext(c));
-  const cacheKey = `${authCtx.tenantId}:${clientId}`;
+  const cacheKey = `${authCtx.tenantId}:${clientId}${options.includeDisabled ? ':include-disabled' : ''}${options.storedOnly ? ':stored-only' : ''}`;
 
   // Check request-level cache
   if (cache.clients.has(cacheKey)) {
@@ -198,7 +200,10 @@ export async function getClientCached(
 
   // Cache miss - fetch from KV/D1
   cache.stats.clientMiss++;
-  const clientMetadata = await getClient(env, authCtx.tenantId, clientId, authCtx.coreAdapter);
+  const clientMetadata =
+    options.includeDisabled || options.storedOnly
+      ? await getClient(env, authCtx.tenantId, clientId, authCtx.coreAdapter, options)
+      : await getClient(env, authCtx.tenantId, clientId, authCtx.coreAdapter);
 
   // Store in request cache (including null for not-found)
   cache.clients.set(cacheKey, clientMetadata);
@@ -472,14 +477,16 @@ async function loadTenantProfileWithKVCache(
   }
 
   const cacheKey = buildVersionedKey('tenant-profile', tenantId);
-  const ttl = await getCacheTTL(env, 'tenant');
+  const ttl = kvTtlSeconds(await getCacheTTL(env, 'tenant'));
 
   try {
-    // Try to get from KV cache with edge memory cache
-    const cached = await kv.get(cacheKey, {
-      type: 'json',
-      cacheTtl: ttl, // Edge memory cache
-    });
+    // Try to get from KV cache with edge memory cache; an unreadable cache is a miss.
+    const cached = await kv
+      .get(cacheKey, {
+        type: 'json',
+        cacheTtl: ttl, // Edge memory cache
+      })
+      .catch(() => null);
 
     if (cached) {
       return cached as TenantProfile;

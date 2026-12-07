@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { tick } from 'svelte';
-	import { t } from '$lib/i18n/i18n.svelte';
+	import { t } from '#lib/i18n/i18n.svelte.js';
 	import { useBusy } from '../busy/busy';
 	import Callout from '../patterns/Callout.svelte';
 	import { useChangeMark } from '../save/save-scope';
@@ -20,7 +20,8 @@
 	 * replace it, and "Keep the current value" undoes that. `value` stays empty unless a new
 	 * secret is typed, so saving without touching the field keeps the old one.
 	 *
-	 * The hidden form is a fixed row of dots, so it does not reveal the secret's length.
+	 * The hidden form is a fixed row of dots, so it does not reveal the secret's length. A shown
+	 * value wraps over as many lines as it needs, never cut short.
 	 */
 	interface Props {
 		label: string;
@@ -40,6 +41,8 @@
 		disabled?: boolean;
 		field?: string;
 		changed?: boolean;
+		/** show: the value reached the clipboard. */
+		oncopied?: () => void;
 	}
 
 	let {
@@ -55,7 +58,8 @@
 		required = false,
 		disabled = false,
 		field,
-		changed
+		changed,
+		oncopied
 	}: Props = $props();
 
 	const uid = $props.id();
@@ -108,15 +112,18 @@
 	{#if mode === 'show'}
 		{#if once}<Callout tone="warning">{t('secret.once')}</Callout>{/if}
 		<div class="secret__row">
-			<output class="secret__value" id="{uid}-input" aria-labelledby="{uid}-label"
-				>{visible ? value : MASK}</output
+			<output
+				class="secret__value"
+				class:is-open={visible}
+				id="{uid}-input"
+				aria-labelledby="{uid}-label">{visible ? value : MASK}</output
 			>
 			<IconButton
 				icon={visible ? 'eyeSlash' : 'eye'}
 				label={t(visible ? 'secret.hide' : 'secret.show', { name: label })}
 				onclick={() => (visible = !visible)}
 			/>
-			<CopyButton text={() => value} {label} />
+			<CopyButton text={() => value} {label} {oncopied} />
 		</div>
 	{:else if editing}
 		<div class="secret__row">
@@ -200,6 +207,14 @@
 		user-select: all;
 	}
 
+	/* Once shown, the whole value is on screen: it is copied or typed into another app, so it
+	   wraps instead of ending in an ellipsis. */
+	.secret__value.is-open {
+		overflow-wrap: anywhere;
+		text-overflow: clip;
+		white-space: normal;
+	}
+
 	.secret__box {
 		display: flex;
 		flex: 1 1 16rem;
@@ -229,8 +244,7 @@
 		font-size: var(--fs-body);
 		outline: none;
 	}
-
-	.is-changed .secret__box {
+	:global(:root[data-change-highlight='on']) .is-changed .secret__box {
 		border-color: var(--changed-edge);
 		background: linear-gradient(var(--changed-bg), var(--changed-bg)), var(--bg-input);
 	}

@@ -1,16 +1,22 @@
 <script lang="ts">
 	import type { SettingMeta } from '@authrim/ar-lib-core/utils/settings-manager';
-	import { t } from '$lib/i18n/i18n.svelte';
-	import Icon from '$lib/ui/icons/Icon.svelte';
-	import FieldRow from '$lib/ui/patterns/FieldRow.svelte';
-	import OnOff from '$lib/ui/primitives/OnOff.svelte';
-	import Checkbox from '$lib/ui/primitives/Checkbox.svelte';
-	import DurationField from '$lib/ui/primitives/DurationField.svelte';
-	import NumberField from '$lib/ui/primitives/NumberField.svelte';
-	import { DURATION_UNITS } from '$lib/ui/primitives/number-input';
-	import Select from '$lib/ui/primitives/Select.svelte';
-	import TextField from '$lib/ui/primitives/TextField.svelte';
-	import { useChangeMark } from '$lib/ui/save/save-scope';
+	import { t } from '#lib/i18n/i18n.svelte.js';
+	import Icon from '#lib/ui/icons/Icon.svelte';
+	import FieldRow from '#lib/ui/patterns/FieldRow.svelte';
+	import OnOff from '#lib/ui/primitives/OnOff.svelte';
+	import Checkbox from '#lib/ui/primitives/Checkbox.svelte';
+	import DurationField from '#lib/ui/primitives/DurationField.svelte';
+	import NumberField from '#lib/ui/primitives/NumberField.svelte';
+	import { DURATION_UNITS } from '#lib/ui/primitives/number-input.js';
+	import Select from '#lib/ui/primitives/Select.svelte';
+	import TextField from '#lib/ui/primitives/TextField.svelte';
+	import { useChangeMark } from '#lib/ui/save/save-scope.js';
+	import AllowedKindsField from './AllowedKindsField.svelte';
+	import ClaimListField from './ClaimListField.svelte';
+	import { RBAC_CLAIMS } from './claim-list';
+	import SignInMethodsField from './SignInMethodsField.svelte';
+	import DiscoveryMethodsField from './DiscoveryMethodsField.svelte';
+	import JsonSettingField from './JsonSettingField.svelte';
 	import { formatSetting } from './setting-format';
 	import { settingText } from './setting-text';
 	import { fieldOf, type Entry, type FallbackSource } from './settings-model';
@@ -41,11 +47,22 @@
 		level: 'platform' | 'tenant' | 'client';
 		/** Why the API refused the value last saved. */
 		error?: string;
+		/** The value on screen of another setting of the page (a field that checks several). */
+		peek?: (key: string) => unknown;
 		/** Allow decimals in a number. */
 		decimal?: boolean;
 	}
 
-	let { key, meta, entry = $bindable(), fallback, level, error, decimal = false }: Props = $props();
+	let {
+		key,
+		meta,
+		entry = $bindable(),
+		fallback,
+		level,
+		error,
+		decimal = false,
+		peek
+	}: Props = $props();
 
 	const field = $derived(fieldOf(key));
 	const text = $derived(settingText(key));
@@ -116,7 +133,7 @@
 				>
 				<span class="setting__default">{fallbackText}</span>
 			</div>
-			<div class="setting__control">
+			<div class="setting__control" class:setting__control--wide={meta.type === 'json'}>
 				{#if meta.type === 'boolean'}
 					<Select
 						{label}
@@ -159,6 +176,46 @@
 						min={meta.min}
 						max={meta.max}
 						bind:value={() => numberOf(entry.v), (next) => (entry.v = next)}
+					/>
+				{:else if key === 'security.admin_second_factor_allowed_kinds'}
+					<AllowedKindsField
+						{changed}
+						disabled={inherited}
+						value={entry.v}
+						onvalue={(next) => (entry.v = next)}
+					/>
+				{:else if key in RBAC_CLAIMS}
+					<ClaimListField
+						{key}
+						{changed}
+						disabled={inherited}
+						value={entry.v}
+						onvalue={(next) => (entry.v = next)}
+					/>
+				{:else if key === 'login-entry.discovery_methods'}
+					<DiscoveryMethodsField
+						{changed}
+						disabled={inherited}
+						value={entry.v}
+						emailResolutionPolicy={peek?.('login-entry.email_resolution_policy')}
+						selectionPolicy={peek?.('login-entry.selection_policy')}
+						onvalue={(next) => (entry.v = next)}
+					/>
+				{:else if key === 'security.admin_sign_in_methods'}
+					<SignInMethodsField
+						{changed}
+						disabled={inherited}
+						value={entry.v}
+						onvalue={(next) => (entry.v = next)}
+					/>
+				{:else if meta.type === 'json'}
+					<JsonSettingField
+						{label}
+						{error}
+						{changed}
+						disabled={inherited}
+						value={entry.v}
+						onvalue={(next) => (entry.v = next)}
 					/>
 				{:else if meta.type === 'enum'}
 					<Select
@@ -234,5 +291,10 @@
 	/* Lists and text as wide as a duration field, not the whole column. */
 	.setting__control {
 		width: min(16rem, 100%);
+	}
+
+	/* JSON is long text: it takes the column. */
+	.setting__control--wide {
+		width: 100%;
 	}
 </style>

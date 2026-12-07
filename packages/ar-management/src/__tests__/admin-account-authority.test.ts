@@ -1,4 +1,10 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+
+// These tests are about other behaviour: the step-up gate (tested on its own) lets the request through.
+vi.mock('../admin-step-up-gate', () => ({
+  requireAdminStepUp: vi.fn(async () => null),
+  refuseAdminFreshAuth: vi.fn(),
+}));
 import type { AdminAuthContext } from '@authrim/ar-lib-core';
 import { adminInvitationsRouter } from '../routes/admin-management/admin-invitations';
 import { adminRolesRouter } from '../routes/admin-management/admin-roles';
@@ -375,8 +381,9 @@ describe('revoking an invitation', () => {
     const context = setup();
     const globalActor = signIn(context.db, GLOBAL_SUPER_ADMIN);
     const tenantActor = signIn(context.db, GLOBAL_VIEWER_TENANT_SUPER_ADMIN);
-    const globalInvitation = invite(context, 'global', 'viewer');
-    const tenantInvitation = invite(context, 'tenant', 'viewer');
+    // The built-in viewer role, so the revoke measures a role that exists.
+    const globalInvitation = invite(context, 'global', 'ar_viewer');
+    const tenantInvitation = invite(context, 'tenant', 'ar_viewer');
 
     const first = await context.call(
       globalActor.cookie,

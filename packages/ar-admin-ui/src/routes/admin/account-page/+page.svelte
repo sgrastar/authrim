@@ -2,10 +2,10 @@
 	import { onMount } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { getLocale } from '$i18n/i18n-svelte';
-	import { adminScreensAPI, type Screen, type ScreenField } from '$lib/api/admin-screens';
-	import { adminSettingsAPI, type CategorySettings } from '$lib/api/admin-settings';
-	import { AdminPageHeader, AdminPageShell } from '$lib/components/admin';
-	import { LOGIN_UI_LOCALE_OPTIONS, type LoginUILocale } from '$lib/login-ui/locales';
+	import { adminScreensAPI, type Screen, type ScreenField } from '#lib/api/admin-screens.js';
+	import { adminSettingsAPI, type CategorySettings } from '#lib/api/admin-settings.js';
+	import { AdminPageHeader, AdminPageShell } from '#lib/components/admin/index.js';
+	import { LOGIN_UI_LOCALE_OPTIONS, type LoginUILocale } from '#lib/login-ui/locales.js';
 
 	type PlacementWidth = 'full' | 'half';
 	type VisibilityCondition =
@@ -23,6 +23,11 @@
 		enabled: boolean;
 		condition: VisibilityCondition;
 		show_for_guests: boolean;
+		/** The launcher slot's settings (edited in the admin console); kept as they are here. */
+		launcher_ids?: string[];
+		launcher_heading?: boolean;
+		launcher_search?: boolean;
+		launcher_favorites?: boolean;
 	};
 	type PageLocalization = { title?: string; description?: string };
 	type AccountPageDefinition = {
@@ -216,7 +221,20 @@
 					'multiple_sessions'
 				].includes(String(item.condition))
 					? (item.condition as VisibilityCondition)
-					: 'always'
+					: 'always',
+				// The launcher slot's settings are the console's; this page carries them through.
+				...(Array.isArray(item.launcher_ids)
+					? { launcher_ids: item.launcher_ids.filter((id) => typeof id === 'string') }
+					: {}),
+				...(typeof item.launcher_heading === 'boolean'
+					? { launcher_heading: item.launcher_heading }
+					: {}),
+				...(typeof item.launcher_search === 'boolean'
+					? { launcher_search: item.launcher_search }
+					: {}),
+				...(typeof item.launcher_favorites === 'boolean'
+					? { launcher_favorites: item.launcher_favorites }
+					: {})
 			});
 		}
 		return {

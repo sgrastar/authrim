@@ -5,7 +5,7 @@
  * Includes types for both IdP (Identity Provider) and SP (Service Provider) roles.
  */
 
-import type { AttributeReleaseConsentPolicy } from '../services/identity-release-consent';
+import type { InformationReleaseConsentSetting } from '../services/information-release-consent';
 import type { AAL, IAL } from './settings/assurance-levels';
 
 /**
@@ -327,12 +327,48 @@ export interface SAMLFederationTrustProfile {
   policy?: SAMLMetadataVerificationPolicy;
   polling?: SAMLMetadataRefreshPolicy;
   runtimeResolution?: SAMLFederationRuntimeResolutionPolicy;
+  /** Entities of this source that never take part, whatever the rest of the policy says. */
+  exceptions?: SAMLFederationExceptions;
+  /** How a user picks one of this source's IdPs when this tenant acts as the SP. */
+  idpSelection?: SAMLFederationIdPSelection;
   /** Immutable hash of the currently active trust context used to verify metadata. */
   trustContextSnapshotHash?: string;
   enabled: boolean;
   createdAt: number;
   updatedAt: number;
 }
+
+/**
+ * Per-entity exceptions of a federation source. Stored at `protocolPayload.exceptions`, beside
+ * `runtimeResolution` rather than inside it: the runtime policy is part of the trust-context hash,
+ * and changing that hash takes the source's verified runtime directory offline until the next
+ * refresh. An exception is an enforcement knob, not a trust anchor, so it must not do that.
+ */
+export interface SAMLFederationExceptions {
+  /** entityIDs never resolved from this source (deny wins over every allow rule). */
+  excludedEntityIds: string[];
+}
+
+export const SAML_FEDERATION_MAX_EXCLUDED_ENTITY_IDS = 500;
+export const SAML_FEDERATION_MAX_ENTITY_ID_LENGTH = 1024;
+
+export type SAMLFederationIdPSelectionMode = 'authrim_search' | 'external_ds';
+
+/**
+ * How the tenant, acting as a SAML SP, lets a user choose one of the source's IdPs. Stored at
+ * `protocolPayload.idpSelection` (outside the trust-context hash, like `exceptions`).
+ * `authrim_search` is the login UI's own search over the verified inventory; `external_ds` sends
+ * the user to a SAML IdP Discovery Service (for example a federation's WAYF).
+ */
+export interface SAMLFederationIdPSelection {
+  mode: SAMLFederationIdPSelectionMode;
+  /** Required for `external_ds`: the Discovery Service address (external HTTPS). */
+  discoveryServiceUrl?: string;
+}
+
+export const SAML_FEDERATION_DEFAULT_IDP_SELECTION: Readonly<SAMLFederationIdPSelection> = {
+  mode: 'authrim_search',
+};
 
 export type SAMLFederationRuntimeResolutionMode = 'inventory_only' | 'automatic';
 export type SAMLFederationRuntimeRole = 'saml_idp' | 'saml_sp';
@@ -361,6 +397,17 @@ export interface SAMLFederationRuntimeResolutionPolicy {
     defaultDecision: SAMLFederationEntityCategoryDecision;
     rules: SAMLFederationEntityCategoryRule[];
   };
+  /**
+   * Merged in when the policy is parsed from `protocolPayload.exceptions.excludedEntityIds`; it is
+   * not stored under `runtimeResolution` (see SAMLFederationExceptions).
+   */
+  excludedEntityIds?: string[];
+  /**
+   * Federation-wide required SAML attributes for the SP role, merged in from
+   * `protocolPayload.spRelease.requiredAttributes` (a sibling of `runtimeResolution`, outside the
+   * trust-context hash).
+   */
+  spRequiredAttributes?: string[];
 }
 
 export interface SAMLMetadataVerificationSummary {
@@ -383,6 +430,12 @@ export interface SAMLMetadataAggregateImportSnapshot {
   federationTrustProfileId?: string;
   verification: SAMLMetadataVerificationSummary;
   importedAt: number;
+  /**
+   * Set only on a configuration the federation resolves at sign-in, never on a stored provider
+   * (a materialized one is built the same way but saved without it). The SAML runtime gives such
+   * an SP the release policy of its Destination Profile, since nobody could set one for it.
+   */
+  runtimeResolved?: true;
 }
 
 export interface SAMLErrorResponseOverride {
@@ -552,11 +605,13 @@ export interface SAMLLogoutResponse {
 // Configuration Types
 // ============================================================================
 
-/**
- * SAML SP Configuration (stored in identity_providers table)
- * Used when Authrim acts as IdP
- */
+/** Server-managed approval of a provider's local trust configuration; never accepted in requests. */
+export type SAMLProviderTrustApproval = { state: 'draft' } | { state: 'approved'; digest: string };
+
+/** SAML SP configuration (identity_providers): used when Authrim acts as IdP. */
 export interface SAMLSPConfig {
+  /** Unapproved drafts do not shadow federation runtime entries. */
+  trustApproval?: SAMLProviderTrustApproval;
   /** Operator note shown in Admin UI */
   description?: string;
   /** Logo URL shown on Login UI provider buttons */
@@ -565,6 +620,8 @@ export interface SAMLSPConfig {
   iconName?: string;
   /** SP Entity ID */
   entityId: string;
+  /** The provider's name, from its record when it is read for a sign-in (never stored here). */
+  displayName?: string;
   /** Assertion Consumer Service URL */
   acsUrl: string;
   /** Additional allowed Assertion Consumer Service URLs from metadata */
@@ -629,10 +686,12 @@ export interface SAMLSPConfig {
   attributeMapping: Record<string, string>;
   /** Policy-based SAML attribute release rules */
   attributeReleasePolicy?: SAMLAttributeReleasePolicy;
-  /** User-facing attribute release consent policy. Protocol-neutral shape for OIDC reuse. */
-  attributeReleaseConsent?: AttributeReleaseConsentPolicy;
-  /** User-facing presentation settings for SAML attribute release confirmation screens. */
-  attributeReleaseConfirmation?: SAMLAttributeReleaseConfirmationSettings;
+  /**
+   * Information release consent (the same setting as an OIDC service's): whether the person is
+   * asked on the consent screen before attributes are released, when they are asked again, and
+   * whether the screen shows values. Absent: the default (asked once, values shown).
+   */
+  informationReleaseConsent?: InformationReleaseConsentSetting;
   /** Runtime identity mapping policy selector for SAML attribute release */
   identityMapping?: SAMLIdentityMappingFieldMappingSelector;
   /** Built-in attribute preset used as the clone/edit source for the current release policy */
@@ -688,19 +747,6 @@ export interface SAMLSPConfig {
   aggregateImport?: SAMLMetadataAggregateImportSnapshot;
 }
 
-export type SAMLAttributeReleaseConfirmationCompatibility = 'uapprove' | 'custom';
-export type SAMLAttributeReleaseConfirmationValueDisplay =
-  | 'names'
-  | 'masked_values'
-  | 'full_values';
-
-export interface SAMLAttributeReleaseConfirmationSettings {
-  compatibilityMode?: SAMLAttributeReleaseConfirmationCompatibility;
-  valueDisplay?: SAMLAttributeReleaseConfirmationValueDisplay;
-  templateStatementId?: string;
-  buttonLabel?: string;
-}
-
 export interface SAMLIdentityMappingAttributeDescriptor {
   name?: string;
   nameFormat?: string;
@@ -712,6 +758,8 @@ export interface SAMLIdentityMappingAttributeDescriptor {
 export type SAMLDestinationFieldReleaseMode = 'required' | 'optional' | 'hidden';
 
 export interface SAMLIdentityMappingFieldMappingSelector {
+  /** Strict incoming connection contract; retained across partial provider updates. */
+  inboundContract?: 'connection-v1';
   /** Active mapping policy set selected for this SP override. Empty falls back to tenant activation scope. */
   fieldMappingSetId?: string;
   /** Optional pinned policy version. Runtime still requires an active activation for the version. */
@@ -722,6 +770,11 @@ export interface SAMLIdentityMappingFieldMappingSelector {
   attributeDescriptors?: Record<string, SAMLIdentityMappingAttributeDescriptor>;
   /** Per-SP release policy keyed by the destination SAML attribute name. */
   destinationFieldPolicies?: Record<string, SAMLDestinationFieldReleaseMode>;
+  /**
+   * Set at sign-in for a federation-resolved SP from the federation's `spRelease`; never stored on
+   * a provider. Destination attribute names released as required.
+   */
+  federationRequiredAttributes?: string[];
 }
 
 export interface SAMLAssertionConsumerService {
@@ -736,6 +789,8 @@ export interface SAMLAssertionConsumerService {
  * Used when Authrim acts as SP
  */
 export interface SAMLIdPConfig {
+  /** Server-managed local trust approval; a draft never shadows a federation runtime entry. */
+  trustApproval?: SAMLProviderTrustApproval;
   /** Operator note shown in Admin UI */
   description?: string;
   /** SP display name sent as AuthnRequest ProviderName when Authrim acts as SP */
@@ -851,9 +906,25 @@ export interface SAMLRequestData {
   data?: SAMLAuthnRequest | SAMLLogoutRequest;
   /** Server-side continuation context for interactive protocol gates. */
   context?: SAMLRequestContext;
+  /**
+   * A stored IdP AuthnRequest's revision: 1 when it is created, raised by each update of its
+   * context. An update or completion that names a revision applies only to that revision.
+   */
+  revision?: number;
+  /**
+   * Until when (milliseconds) a completed, refused or expired IdP AuthnRequest's id is kept, so
+   * that the same request cannot be stored again while it could still be accepted
+   * (IssueInstant + the request lifetime + the clock skew).
+   */
+  retainUntil?: number;
 }
 
 export interface SAMLRequestContext {
+  /**
+   * The request was refused as it arrived (its signature, ACS or binding failed) and is recorded
+   * only so that it is not accepted again: it is never resumed.
+   */
+  refusedOnArrival?: true;
   /**
    * The IdP sent the person to sign in again because the request has ForceAuthn: when (milliseconds).
    * A session counts as that sign-in only when it was proven at or after this time, so the request
@@ -890,6 +961,45 @@ export interface SAMLRequestContext {
    * interaction of the tenant: the ACS records the sign-in's failures with it.
    */
   attemptInteractionId?: string;
+  /**
+   * The authorization request (challenge id) this SP-initiated sign-in answers: the ACS holds it
+   * to that request's app (the interaction must have been started for it; with none, the app's
+   * own sign-in Flow sets the methods and the session).
+   */
+  flowChallengeId?: string;
+  /**
+   * The federation source this SP-initiated sign-in was started through (the IdP was picked from
+   * its verified inventory, not from an explicit provider record): the ACS files the sign-in/
+   * sign-up switches under the source, as the IdP has no record of its own.
+   */
+  federationSourceId?: string;
+  /**
+   * A federation start that went out to an external Discovery Service and is waiting for it to
+   * answer: what the user's screen sent (return target, purpose, invitation, interaction), kept
+   * here so none of it, and not the human-verification token, travels to the Discovery Service.
+   * The start was verified when it was stored. Used up once by the start the Discovery Service
+   * returns the user to, from the browser it was stored for.
+   */
+  federationStart?: { params: Record<string, string> };
+  /**
+   * When the IdP sent the person to sign in for this request (milliseconds). A session made since
+   * answers it only if it was made in an interaction started for it (`sessionAnswersSAMLRequest`).
+   */
+  sentToSignInAt?: number;
+  /**
+   * SHA-256 (hex) of the nonce the IdP put on the login URL (`saml_login_nonce`) when it last sent
+   * the person to sign in. The Login UI start keeps the hash of the nonce it is given; the stored
+   * request is used up for a login cancel only if the two are equal (saml-login-cancel.ts).
+   */
+  loginNonceHash?: string;
+  /**
+   * A sign-in begun at a lite Login UI start: the lite `/callback` of its transaction and grant
+   * (made by the start, never from a request). The ACS answers with a handoff to it, sends its
+   * failures there, and lets it create an account in a lite tenant.
+   */
+  liteReturn?: string;
+  /** For a lite sign-in: the Login UI's own client its handoff is finalized for (the grant's). */
+  liteClientId?: string;
   spReauthentication?: {
     authorizationChallengeId: string;
     requestedAt: number;
@@ -897,22 +1007,16 @@ export interface SAMLRequestContext {
     providerId: string;
     providerIds: string[];
   };
-  attributeReleaseConsentChallenge?: {
-    challengeId: string;
-    subjectId: string;
-    destinationType: 'saml_sp' | string;
-    destinationId: string;
-    attributeSetHash: string;
-    consentMode: AttributeReleaseConsentPolicy['mode'];
-    createdAt: number;
-  };
-  attributeReleaseConsentConfirmed?: {
-    subjectId: string;
-    destinationType: 'saml_sp' | string;
-    destinationId: string;
-    attributeSetHash: string;
-    confirmedAt: number;
-  };
+  /**
+   * The information release consent this request waits for: the consent challenge it sent the
+   * person to (only that one is taken when the request resumes; asking again replaces it).
+   */
+  releaseConsent?: { challengeId: string };
+  /**
+   * A pending IdP-initiated sign-in (idp-initiated.ts), never an SP's AuthnRequest: resumed only
+   * at the IdP-initiated endpoint.
+   */
+  idpInitiated?: true;
 }
 
 /**
@@ -1087,6 +1191,21 @@ export interface SAMLMetadataEntitySummary {
   entityCategorySupport?: string[];
   /** Registration authority declared by mdrpi:RegistrationInfo. */
   registrationAuthority?: string;
+  /**
+   * The attributes a service provider's metadata asks for (RequestedAttribute), one entry per
+   * attribute name. Kept for the entity summaries of a federation's stored snapshot, where they
+   * are counted per attribute; an empty list means the entity was read and asks for none. Left
+   * out of previews, which only list entities.
+   */
+  requestedAttributes?: SAMLMetadataEntityRequestedAttribute[];
+}
+
+/** One attribute an SP asks for, merged over its AttributeConsumingServices. */
+export interface SAMLMetadataEntityRequestedAttribute {
+  name: string;
+  friendlyName?: string;
+  /** Whether any AttributeConsumingService of the SP marks it isRequired. */
+  required: boolean;
 }
 
 export interface SAMLMetadataKeywordFacetValue {

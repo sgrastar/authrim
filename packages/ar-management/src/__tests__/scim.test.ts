@@ -17,6 +17,28 @@ import { Hono } from 'hono';
 import type { Env } from '@authrim/ar-lib-core/types/env';
 import scimApp from '../scim';
 import { installGroupBoundaryFixture } from './helpers/group-boundary-fixture';
+import {
+  installCanonicalGroupFixture,
+  type CanonicalGroupFixture,
+} from './helpers/canonical-group-fixture';
+
+/** A mock user's account lifecycle: deactivated is deprovisioned (as the writer makes it), deleted only once deleted. */
+function mockAccountLifecycle(user: { active?: number; lifecycle_state?: string }): string {
+  if (user.lifecycle_state === 'deleted') return 'deleted';
+  return user.active === 0 ? 'deprovisioned' : 'active';
+}
+
+// SCIM audit logs the routes start without awaiting them (logScimAudit; the requests carry no
+// executionCtx for waitUntil). They log through the real ar-lib-core logger, so each test waits for
+// them; a log that lands after the file's last test reaches Vitest while the worker is closing and
+// fails the run as an unhandled error.
+const backgroundAudit = vi.hoisted(() => ({ pending: [] as Promise<unknown>[] }));
+
+async function settleBackgroundAudit(): Promise<void> {
+  while (backgroundAudit.pending.length > 0) {
+    await Promise.allSettled(backgroundAudit.pending.splice(0));
+  }
+}
 
 const SCIM_TOMBSTONE_KEY = { generation: 2, secret: 's'.repeat(32) };
 const scimTombstoneInserts: unknown[][] = [];
@@ -89,6 +111,8 @@ const accountCreationState = vi.hoisted(() => ({
   capacityUnavailable: false,
   registryGenerationPropagating: false,
   bindingUnavailable: false,
+  /** An error the account creation throws ('' for none). */
+  failWith: '',
   calls: [] as Array<Record<string, unknown>>,
   pause: null as null | (() => Promise<void>),
   inFlight: 0,
@@ -120,6 +144,8 @@ const accountRemovalState = vi.hoisted(() => ({
   ready: vi.fn(),
   attempt: vi.fn(),
   erase: vi.fn(),
+  fence: vi.fn(async () => undefined),
+  unfinished: vi.fn(async () => false),
 }));
 
 vi.mock('../cross-shard-account-list', () => ({
@@ -209,11 +235,19 @@ vi.mock('../cross-shard-account-list', () => ({
   },
 }));
 
+// The Admin database is not part of these tests: the identifier material it holds is erased
+// through this one call, asserted in account-deletion.test.ts.
+vi.mock('../account-identifier-erasure', () => ({
+  eraseAccountIdentifierValues: vi.fn(async () => undefined),
+}));
 vi.mock('../account-directory-removal-producer', () => ({
   prepareAccountDirectoryRemoval: accountRemovalState.prepare,
   markAccountDirectoryRemovalsReady: accountRemovalState.ready,
   attemptImmediateAccountDirectoryRemovals: accountRemovalState.attempt,
   eraseAccountPiiAfterDirectoryRemovalPrepared: accountRemovalState.erase,
+  fenceAccountDeletion: accountRemovalState.fence,
+  hasUnfinishedAccountDeletion: accountRemovalState.unfinished,
+  AccountDeletionHeldError: class AccountDeletionHeldError extends Error {},
 }));
 
 vi.mock('../account-creation-operation', async (importOriginal) => {
@@ -264,6 +298,7 @@ vi.mock('../account-directory-producer', () => ({
       if (accountCreationState.capacityUnavailable) {
         throw new Error('control_account_allocation_capacity_unavailable');
       }
+      if (accountCreationState.failWith) throw new Error(accountCreationState.failWith);
       if (accountCreationState.registryGenerationPropagating) {
         throw new Error('lookup_registry_generation_mismatch');
       }
@@ -344,6 +379,8 @@ vi.mock('@authrim/ar-lib-scim', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@authrim/ar-lib-scim')>();
   return {
     ...actual,
+    // The audit as it is written, watched (which deletion completes is recorded).
+    logScimAudit: vi.fn(actual.logScimAudit),
     scimAuthMiddleware: vi.fn().mockImplementation(async (c: any, next: () => Promise<void>) => {
       // Allow all requests by default; specific tests override this
       const authHeader = c.req.header('Authorization');
@@ -504,6 +541,11 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
   const applyRuntimeUserInput = (input: any) => canonicalRuntimeState.apply(input);
   return {
     ...actual,
+    createAuditLog: (...args: Parameters<typeof actual.createAuditLog>) => {
+      const write = actual.createAuditLog(...args);
+      backgroundAudit.pending.push(write);
+      return write;
+    },
     invalidateUserCache: vi.fn().mockResolvedValue(undefined),
     getTenantIdFromContext: vi.fn().mockReturnValue('default'),
     createAuthContextFromHono: vi.fn((c: any, tenantId = 'default') => ({
@@ -604,8 +646,6 @@ describe('SCIM 2.0 Endpoints', () => {
   let app: Hono;
   let mockEnv: Partial<Env>;
   let mockUsers: Map<string, any>;
-  let mockGroups: Map<string, any>;
-  let mockUserRoles: Map<string, any[]>;
   let mockCustomClaimSchemas: Array<Record<string, unknown>>;
   let activeLegalHolds: Map<string, string>;
   let sessionRevocationStates: Map<
@@ -648,7 +688,12 @@ describe('SCIM 2.0 Endpoints', () => {
   }
 
   let groupBoundaries: ReturnType<typeof installGroupBoundaryFixture>;
-  afterEach(() => groupBoundaries?.close());
+  let canonicalGroups: CanonicalGroupFixture;
+  afterEach(async () => {
+    await settleBackgroundAudit();
+    groupBoundaries?.close();
+    canonicalGroups?.close();
+  });
 
   beforeEach(() => {
     vi.clearAllMocks();
@@ -656,6 +701,7 @@ describe('SCIM 2.0 Endpoints', () => {
     accountCreationState.capacityUnavailable = false;
     accountCreationState.registryGenerationPropagating = false;
     accountCreationState.bindingUnavailable = false;
+    accountCreationState.failWith = '';
     accountCreationState.calls = [];
     accountCreationState.pause = null;
     accountCreationState.inFlight = 0;
@@ -667,8 +713,6 @@ describe('SCIM 2.0 Endpoints', () => {
     customClaimRoutingState.rejectAccountLookup = false;
     mockUsers = new Map();
     canonicalRuntimeState.users = mockUsers;
-    mockGroups = new Map();
-    mockUserRoles = new Map();
     mockCustomClaimSchemas = [];
     activeLegalHolds = new Map();
     sessionRevocationStates = new Map();
@@ -707,14 +751,6 @@ describe('SCIM 2.0 Endpoints', () => {
       updated_at: jan16,
     });
 
-    mockGroups.set('group-001', {
-      id: 'group-001',
-      name: 'Administrators',
-      description: 'Admin group',
-      external_id: 'ext-grp-001',
-      created_at: jan10,
-    });
-
     // Mock database
     mockEnv = {
       DB: {
@@ -731,15 +767,21 @@ describe('SCIM 2.0 Endpoints', () => {
                     return holdId ? { hold_id: holdId, reason_code: 'litigation' } : null;
                   }
                   if (sql.includes('FROM identity_accounts')) {
-                    const userId = sql.includes('legacy_user_id = ?') ? args[0] : args[0];
+                    const userId = sql.includes('legacy_user_id = ?')
+                      ? args[0]
+                      : String(args[0]).replace(/^account:/, '');
                     const user = mockUsers.get(userId);
                     if (!user) return null;
                     return {
                       id: `account:${user.id}`,
                       tenant_id: user.tenant_id || 'default',
                       account_type: 'user',
-                      lifecycle_state: user.active === 0 ? 'deleted' : 'active',
-                      subject_lifecycle_state: user.active === 0 ? 'deleted' : 'active',
+                      lifecycle_state: mockAccountLifecycle(
+                        user as { active?: number; lifecycle_state?: string }
+                      ),
+                      subject_lifecycle_state: mockAccountLifecycle(
+                        user as { active?: number; lifecycle_state?: string }
+                      ),
                       directory_publication_state: 'active',
                       legacy_user_id: user.id,
                       primary_subject_id: `subject:${user.id}`,
@@ -775,16 +817,6 @@ describe('SCIM 2.0 Endpoints', () => {
                   if (sql.includes('SELECT COUNT(*) as total')) {
                     if (sql.includes('users') || sql.includes('users_core'))
                       return { total: mockUsers.size };
-                    if (sql.includes('roles')) return { total: mockGroups.size };
-                  }
-                  if (sql.includes('SELECT * FROM roles WHERE id = ?')) {
-                    return mockGroups.get(args[0]) || null;
-                  }
-                  if (sql.includes('SELECT id FROM roles WHERE name = ?')) {
-                    for (const group of mockGroups.values()) {
-                      if (group.name === args[0]) return { id: group.id };
-                    }
-                    return null;
                   }
                   return null;
                 }),
@@ -798,7 +830,9 @@ describe('SCIM 2.0 Endpoints', () => {
                         id: `account:${user.id}`,
                         tenant_id: user.tenant_id || 'default',
                         account_type: 'user',
-                        lifecycle_state: user.active === 0 ? 'deleted' : 'active',
+                        lifecycle_state: mockAccountLifecycle(
+                          user as { active?: number; lifecycle_state?: string }
+                        ),
                         legacy_user_id: user.id,
                         primary_subject_id: `subject:${user.id}`,
                         display_label: null,
@@ -846,23 +880,6 @@ describe('SCIM 2.0 Endpoints', () => {
                         field_value,
                       }));
                     return { results };
-                  }
-                  if (sql.includes('FROM user_roles ur')) {
-                    const userId = args[1];
-                    const results = [...mockUserRoles.entries()].flatMap(([roleId, members]) => {
-                      if (!members.some((member) => member.user_id === userId)) return [];
-                      const role = mockGroups.get(roleId);
-                      return role ? [{ id: role.id, name: role.name }] : [];
-                    });
-                    return { results };
-                  }
-                  if (sql.includes('SELECT * FROM roles')) {
-                    return { results: Array.from(mockGroups.values()) };
-                  }
-                  if (sql.includes('SELECT ur.user_id')) {
-                    const roleId = args[0];
-                    const members = mockUserRoles.get(roleId) || [];
-                    return { results: members };
                   }
                   return { results: [] };
                 }),
@@ -933,45 +950,6 @@ describe('SCIM 2.0 Endpoints', () => {
                     if (user?.custom_fields) {
                       delete user.custom_fields[args[2]];
                     }
-                    return { success: true };
-                  }
-                  if (sql.includes('INSERT INTO roles')) {
-                    const groupId = args[0];
-                    mockGroups.set(groupId, {
-                      id: groupId,
-                      tenant_id: args[1],
-                      name: args[2],
-                      description: args[3],
-                      external_id: args[5],
-                      created_at: args[6],
-                    });
-                    return { success: true };
-                  }
-                  if (sql.includes('UPDATE roles SET')) {
-                    const groupId = sql.includes('tenant_id = ?')
-                      ? args[args.length - 2]
-                      : args[args.length - 1];
-                    const group = mockGroups.get(groupId);
-                    if (group) {
-                      group.name = args[0];
-                      group.description = args[1];
-                    }
-                    return { success: true };
-                  }
-                  if (sql.includes('DELETE FROM roles')) {
-                    mockGroups.delete(args[0]);
-                    return { success: true };
-                  }
-                  if (sql.includes('DELETE FROM user_roles')) {
-                    mockUserRoles.delete(args[0]);
-                    return { success: true };
-                  }
-                  if (sql.includes('INSERT INTO user_roles')) {
-                    const userId = args[0];
-                    const roleId = args[1];
-                    const members = mockUserRoles.get(roleId) || [];
-                    members.push({ user_id: userId, email: mockUsers.get(userId)?.email });
-                    mockUserRoles.set(roleId, members);
                     return { success: true };
                   }
                   return { success: true };
@@ -1213,6 +1191,13 @@ describe('SCIM 2.0 Endpoints', () => {
 
     if (!mockEnv.DB) throw new Error('scim_core_fixture_missing');
     groupBoundaries = installGroupBoundaryFixture(mockEnv.DB);
+    canonicalGroups = installCanonicalGroupFixture(mockEnv.DB);
+    canonicalGroups.seedGroup({
+      id: 'group-001',
+      displayName: 'Administrators',
+      externalId: 'ext-grp-001',
+      createdAt: jan10 * 1000,
+    });
 
     // Create Hono app with mock environment binding
     app = new Hono();
@@ -1237,7 +1222,7 @@ describe('SCIM 2.0 Endpoints', () => {
   describe('Authentication', () => {
     it('should advertise that SCIM password changes are not supported', async () => {
       const req = new Request('http://localhost/scim/v2/ServiceProviderConfig');
-      const res = await app.fetch(req, mockEnv as Env);
+      const res = await app.fetch(req, mockEnv);
 
       expect(res.status).toBe(200);
       const body = (await res.json()) as any;
@@ -1248,7 +1233,7 @@ describe('SCIM 2.0 Endpoints', () => {
       const req = new Request('http://localhost/scim/v2/Users', {
         headers: { 'Content-Type': 'application/json' },
       });
-      const res = await app.fetch(req, mockEnv as Env);
+      const res = await app.fetch(req, mockEnv);
 
       expect(res.status).toBe(401);
       const body = (await res.json()) as any;
@@ -1257,10 +1242,7 @@ describe('SCIM 2.0 Endpoints', () => {
 
     it('does not treat reserved-looking user IDs as discovery routes', async () => {
       for (const id of ['Schemas', 'ResourceTypes', 'ServiceProviderConfig']) {
-        const res = await app.fetch(
-          new Request(`http://localhost/scim/v2/Users/${id}`),
-          mockEnv as Env
-        );
+        const res = await app.fetch(new Request(`http://localhost/scim/v2/Users/${id}`), mockEnv);
         expect(res.status).toBe(401);
       }
     });
@@ -1268,7 +1250,7 @@ describe('SCIM 2.0 Endpoints', () => {
     it('only exempts GET requests to SCIM discovery routes', async () => {
       const res = await app.fetch(
         new Request('http://localhost/scim/v2/Schemas', { method: 'DELETE' }),
-        mockEnv as Env
+        mockEnv
       );
       expect(res.status).toBe(401);
     });
@@ -1280,7 +1262,7 @@ describe('SCIM 2.0 Endpoints', () => {
           'Content-Type': 'application/json',
         },
       });
-      const res = await app.fetch(req, mockEnv as Env);
+      const res = await app.fetch(req, mockEnv);
 
       expect(res.status).toBe(401);
       const body = (await res.json()) as any;
@@ -1294,7 +1276,7 @@ describe('SCIM 2.0 Endpoints', () => {
           'Content-Type': 'application/json',
         },
       });
-      const res = await app.fetch(req, mockEnv as Env);
+      const res = await app.fetch(req, mockEnv);
 
       expect(res.status).toBe(401);
       const body = (await res.json()) as any;
@@ -1308,7 +1290,7 @@ describe('SCIM 2.0 Endpoints', () => {
           'Content-Type': 'application/json',
         },
       });
-      const res = await app.fetch(req, mockEnv as Env);
+      const res = await app.fetch(req, mockEnv);
 
       expect(res.status).toBe(401);
       const body = (await res.json()) as any;
@@ -1317,7 +1299,7 @@ describe('SCIM 2.0 Endpoints', () => {
 
     it('should accept valid SCIM token', async () => {
       const req = createRequest('/scim/v2/Users');
-      const res = await app.fetch(req, mockEnv as Env);
+      const res = await app.fetch(req, mockEnv);
 
       // Should not be 401/403
       expect(res.status).not.toBe(401);
@@ -1337,7 +1319,7 @@ describe('SCIM 2.0 Endpoints', () => {
   describe('GET /scim/v2/Users - List Users', () => {
     it('should return list of users with pagination', async () => {
       const req = createRequest('/scim/v2/Users');
-      const res = await app.fetch(req, mockEnv as Env);
+      const res = await app.fetch(req, mockEnv);
 
       expect(res.status).toBe(200);
       const body = (await res.json()) as any;
@@ -1350,7 +1332,7 @@ describe('SCIM 2.0 Endpoints', () => {
 
     it('should support startIndex and count pagination parameters', async () => {
       const req = createRequest('/scim/v2/Users?startIndex=1&count=10');
-      const res = await app.fetch(req, mockEnv as Env);
+      const res = await app.fetch(req, mockEnv);
 
       expect(res.status).toBe(200);
       const body = (await res.json()) as any;
@@ -1359,7 +1341,7 @@ describe('SCIM 2.0 Endpoints', () => {
     });
 
     it('returns no resources for count=0 while preserving totalResults', async () => {
-      const res = await app.fetch(createRequest('/scim/v2/Users?count=0'), mockEnv as Env);
+      const res = await app.fetch(createRequest('/scim/v2/Users?count=0'), mockEnv);
 
       expect(res.status).toBe(200);
       await expect(res.json()).resolves.toMatchObject({
@@ -1372,14 +1354,14 @@ describe('SCIM 2.0 Endpoints', () => {
     it.each(['startIndex=0', 'count=-1', 'count=1x', 'sortOrder=sideways'])(
       'rejects invalid pagination parameter %s',
       async (query) => {
-        const res = await app.fetch(createRequest(`/scim/v2/Users?${query}`), mockEnv as Env);
+        const res = await app.fetch(createRequest(`/scim/v2/Users?${query}`), mockEnv);
         expect(res.status).toBe(400);
       }
     );
 
     it('should limit count to maximum allowed', async () => {
       const req = createRequest('/scim/v2/Users?count=5000');
-      const res = await app.fetch(req, mockEnv as Env);
+      const res = await app.fetch(req, mockEnv);
 
       expect(res.status).toBe(200);
       const body = (await res.json()) as any;
@@ -1389,7 +1371,7 @@ describe('SCIM 2.0 Endpoints', () => {
 
     it('should support filter parameter', async () => {
       const req = createRequest('/scim/v2/Users?filter=userName%20eq%20%22johndoe%22');
-      const res = await app.fetch(req, mockEnv as Env);
+      const res = await app.fetch(req, mockEnv);
 
       // Filter parsing might fail or succeed depending on implementation
       // Important: should not return 500
@@ -1398,7 +1380,7 @@ describe('SCIM 2.0 Endpoints', () => {
 
     it('should reject invalid filter syntax', async () => {
       const req = createRequest('/scim/v2/Users?filter=invalid_syntax!!!');
-      const res = await app.fetch(req, mockEnv as Env);
+      const res = await app.fetch(req, mockEnv);
 
       expect(res.status).toBe(400);
       const body = (await res.json()) as any;
@@ -1409,7 +1391,7 @@ describe('SCIM 2.0 Endpoints', () => {
       'unknownAttribute%20eq%20%22value%22',
       'emails%5Btype%20eq%20%22work%22%5D.value%20eq%20%22john.doe%40example.com%22',
     ])('rejects unsupported filter %s consistently', async (filter) => {
-      const res = await app.fetch(createRequest(`/scim/v2/Users?filter=${filter}`), mockEnv as Env);
+      const res = await app.fetch(createRequest(`/scim/v2/Users?filter=${filter}`), mockEnv);
 
       expect(res.status).toBe(400);
       await expect(res.json()).resolves.toMatchObject({ scimType: 'invalidFilter' });
@@ -1418,7 +1400,7 @@ describe('SCIM 2.0 Endpoints', () => {
     it('fails closed when a routed account PII binding is unavailable', async () => {
       delete (mockEnv as Partial<Record<keyof Env, unknown>>).DB_PII;
 
-      const res = await app.fetch(createRequest('/scim/v2/Users'), mockEnv as Env);
+      const res = await app.fetch(createRequest('/scim/v2/Users'), mockEnv);
 
       expect(res.status).toBe(500);
       await expect(res.json()).resolves.toMatchObject({
@@ -1430,7 +1412,7 @@ describe('SCIM 2.0 Endpoints', () => {
   describe('GET /scim/v2/Users/:id - Get User', () => {
     it('should return user by ID', async () => {
       const req = createRequest('/scim/v2/Users/user-001');
-      const res = await app.fetch(req, mockEnv as Env);
+      const res = await app.fetch(req, mockEnv);
 
       expect(res.status).toBe(200);
       const body = (await res.json()) as any;
@@ -1444,7 +1426,7 @@ describe('SCIM 2.0 Endpoints', () => {
       mockUsers.get('user-001').active = 0;
       mockUsers.get('user-001').lifecycle_state = 'deprovisioned';
 
-      const res = await app.fetch(createRequest('/scim/v2/Users/user-001'), mockEnv as Env);
+      const res = await app.fetch(createRequest('/scim/v2/Users/user-001'), mockEnv);
 
       expect(res.status).toBe(200);
       await expect(res.json()).resolves.toMatchObject({ id: 'user-001', active: false });
@@ -1456,7 +1438,7 @@ describe('SCIM 2.0 Endpoints', () => {
       });
 
       const req = createRequest('/scim/v2/Users/user-001');
-      const res = await app.fetch(req, mockEnv as Env);
+      const res = await app.fetch(req, mockEnv);
 
       expect(res.status).toBe(200);
       const body = (await res.json()) as any;
@@ -1467,9 +1449,9 @@ describe('SCIM 2.0 Endpoints', () => {
     });
 
     it('returns direct group memberships for the user', async () => {
-      mockUserRoles.set('group-001', [{ user_id: 'user-001', email: 'john.doe@example.com' }]);
+      canonicalGroups.seedMembership({ groupId: 'group-001', subjectId: 'user-001' });
 
-      const res = await app.fetch(createRequest('/scim/v2/Users/user-001'), mockEnv as Env);
+      const res = await app.fetch(createRequest('/scim/v2/Users/user-001'), mockEnv);
 
       expect(res.status).toBe(200);
       await expect(res.json()).resolves.toMatchObject({
@@ -1487,7 +1469,7 @@ describe('SCIM 2.0 Endpoints', () => {
     it('projects requested attributes while preserving always-returned fields', async () => {
       const res = await app.fetch(
         createRequest('/scim/v2/Users/user-001?attributes=userName,name.givenName'),
-        mockEnv as Env
+        mockEnv
       );
 
       expect(res.status).toBe(200);
@@ -1506,7 +1488,7 @@ describe('SCIM 2.0 Endpoints', () => {
     it('rejects attributes together with excludedAttributes', async () => {
       const res = await app.fetch(
         createRequest('/scim/v2/Users/user-001?attributes=userName&excludedAttributes=emails'),
-        mockEnv as Env
+        mockEnv
       );
 
       expect(res.status).toBe(400);
@@ -1516,7 +1498,7 @@ describe('SCIM 2.0 Endpoints', () => {
     it('preserves always-returned fields when excludedAttributes requests them', async () => {
       const res = await app.fetch(
         createRequest('/scim/v2/Users/user-001?excludedAttributes=id,schemas,meta,emails'),
-        mockEnv as Env
+        mockEnv
       );
 
       expect(res.status).toBe(200);
@@ -1531,7 +1513,7 @@ describe('SCIM 2.0 Endpoints', () => {
 
     it('should return 404 for non-existent user', async () => {
       const req = createRequest('/scim/v2/Users/non-existent-user');
-      const res = await app.fetch(req, mockEnv as Env);
+      const res = await app.fetch(req, mockEnv);
 
       expect(res.status).toBe(404);
       const body = (await res.json()) as any;
@@ -1541,7 +1523,7 @@ describe('SCIM 2.0 Endpoints', () => {
     it('fails closed on stale account routing without using tenant metadata fallback', async () => {
       accountRoutingState.error = new Error('account_data_binding_generation_stale');
 
-      const res = await app.fetch(createRequest('/scim/v2/Users/user-001'), mockEnv as Env);
+      const res = await app.fetch(createRequest('/scim/v2/Users/user-001'), mockEnv);
 
       expect(res.status).toBe(500);
       expect(accountRoutingState.calls).toEqual(['user-001']);
@@ -1551,7 +1533,7 @@ describe('SCIM 2.0 Endpoints', () => {
     it('should return 304 Not Modified when ETag matches', async () => {
       // First get the user to obtain ETag
       const req1 = createRequest('/scim/v2/Users/user-001');
-      const res1 = await app.fetch(req1, mockEnv as Env);
+      const res1 = await app.fetch(req1, mockEnv);
       const etag = res1.headers.get('ETag');
 
       if (etag) {
@@ -1562,7 +1544,7 @@ describe('SCIM 2.0 Endpoints', () => {
             'If-None-Match': etag,
           },
         });
-        const res2 = await app.fetch(req2, mockEnv as Env);
+        const res2 = await app.fetch(req2, mockEnv);
 
         expect(res2.status).toBe(304);
       }
@@ -1586,7 +1568,7 @@ describe('SCIM 2.0 Endpoints', () => {
         method: 'POST',
         body: JSON.stringify(newUser),
       });
-      const res = await app.fetch(req, mockEnv as Env);
+      const res = await app.fetch(req, mockEnv);
 
       expect(res.status).toBe(201);
       const body = (await res.json()) as any;
@@ -1603,6 +1585,31 @@ describe('SCIM 2.0 Endpoints', () => {
       });
       expect(accountCreationState.calls[0]?.actorId).toMatch(/^scim-token:[a-f0-9]{64}$/u);
       expect(accountCreationState.calls[0]?.actorId).not.toContain('valid-scim-token');
+      // Its key is the payload's: the same user created again after a deletion is a new account.
+      expect(accountCreationState.calls[0]?.idempotencyKey).toMatch(/^scim-create:[a-f0-9]{64}$/u);
+      expect(accountCreationState.calls[0]?.onDeletedAccount).toBe('renew');
+    });
+
+    it.each([
+      ['account_creation_previous_account_deleting', 503, undefined],
+      ['account_creation_generations_exhausted', 409, 'uniqueness'],
+    ])('answers %s with %i', async (code, status, scimType) => {
+      accountCreationState.failWith = code;
+      const req = createRequest('/scim/v2/Users', {
+        method: 'POST',
+        body: JSON.stringify({
+          schemas: ['urn:ietf:params:scim:schemas:core:2.0:User'],
+          userName: 'recreated-user',
+          emails: [{ value: 'recreated.user@example.com', primary: true }],
+        }),
+      });
+
+      const res = await app.fetch(req, mockEnv);
+
+      expect(res.status).toBe(status);
+      const body = await res.json<{ scimType?: string; detail: string }>();
+      expect(body.scimType).toBe(scimType);
+      expect(body.detail).not.toContain('recreated.user@example.com');
     });
 
     it('returns an operation resource when directory publication continues asynchronously', async () => {
@@ -1618,7 +1625,7 @@ describe('SCIM 2.0 Endpoints', () => {
         }),
       });
 
-      const res = await app.fetch(req, mockEnv as Env);
+      const res = await app.fetch(req, mockEnv);
 
       expect(res.status).toBe(202);
       const body = (await res.json()) as any;
@@ -1631,6 +1638,24 @@ describe('SCIM 2.0 Endpoints', () => {
         `http://localhost/scim/v2/Operations/${body.operationId}`
       );
       expect(accountCreationState.calls[0]?.idempotencyKey).toBe('scim-create-pending-1');
+      expect(accountCreationState.calls[0]?.onDeletedAccount).toBeUndefined();
+    });
+
+    it("keeps the derived keys' namespace from an explicit idempotency key", async () => {
+      const req = createRequest('/scim/v2/Users', {
+        method: 'POST',
+        headers: { 'Idempotency-Key': `scim-create:${'a'.repeat(64)}:g31` },
+        body: JSON.stringify({
+          schemas: ['urn:ietf:params:scim:schemas:core:2.0:User'],
+          userName: 'namespace-user',
+          emails: [{ value: 'namespace.user@example.com', primary: true }],
+        }),
+      });
+
+      const res = await app.fetch(req, mockEnv);
+
+      expect(res.status).toBe(400);
+      expect(accountCreationState.calls).toHaveLength(0);
     });
 
     it('rejects an unsafe explicit idempotency key before provisioning', async () => {
@@ -1644,7 +1669,7 @@ describe('SCIM 2.0 Endpoints', () => {
         }),
       });
 
-      const res = await app.fetch(req, mockEnv as Env);
+      const res = await app.fetch(req, mockEnv);
 
       expect(res.status).toBe(400);
       expect(accountCreationState.calls).toHaveLength(0);
@@ -1661,7 +1686,7 @@ describe('SCIM 2.0 Endpoints', () => {
         }),
       });
 
-      const res = await app.fetch(req, mockEnv as Env);
+      const res = await app.fetch(req, mockEnv);
 
       expect(res.status).toBe(503);
       const body = (await res.json()) as any;
@@ -1680,7 +1705,7 @@ describe('SCIM 2.0 Endpoints', () => {
         }),
       });
 
-      const res = await app.fetch(req, mockEnv as Env);
+      const res = await app.fetch(req, mockEnv);
 
       expect(res.status).toBe(503);
       expect(res.headers.get('Retry-After')).toBe('1');
@@ -1701,7 +1726,7 @@ describe('SCIM 2.0 Endpoints', () => {
         }),
       });
 
-      const res = await app.fetch(req, mockEnv as Env);
+      const res = await app.fetch(req, mockEnv);
 
       expect(res.status).toBe(503);
       expect(res.headers.get('Retry-After')).toBe('1');
@@ -1722,7 +1747,7 @@ describe('SCIM 2.0 Endpoints', () => {
         }),
       });
 
-      const res = await app.fetch(req, mockEnv as Env);
+      const res = await app.fetch(req, mockEnv);
 
       expect(res.status).toBe(201);
       expect(accountCreationState.calls[0]?.externalSubject).toEqual({
@@ -1743,7 +1768,7 @@ describe('SCIM 2.0 Endpoints', () => {
               emails: [{ value: `${userName.toLowerCase()}-duplicate@example.com`, primary: true }],
             }),
           }),
-          mockEnv as Env
+          mockEnv
         );
 
         expect(res.status).toBe(409);
@@ -1763,7 +1788,7 @@ describe('SCIM 2.0 Endpoints', () => {
             emails: [{ value: 'external.id.not.unique@example.com', primary: true }],
           }),
         }),
-        mockEnv as Env
+        mockEnv
       );
 
       expect(res.status).toBe(201);
@@ -1791,7 +1816,7 @@ describe('SCIM 2.0 Endpoints', () => {
     ])('rejects invalid user input with a SCIM 400 error', async (body, detail) => {
       const res = await app.fetch(
         createRequest('/scim/v2/Users', { method: 'POST', body: JSON.stringify(body) }),
-        mockEnv as Env
+        mockEnv
       );
 
       expect(res.status).toBe(400);
@@ -1804,7 +1829,7 @@ describe('SCIM 2.0 Endpoints', () => {
     it('rejects malformed JSON with invalidSyntax instead of returning 500', async () => {
       const res = await app.fetch(
         createRequest('/scim/v2/Users', { method: 'POST', body: '{"schemas":[' }),
-        mockEnv as Env
+        mockEnv
       );
 
       expect(res.status).toBe(400);
@@ -1824,7 +1849,7 @@ describe('SCIM 2.0 Endpoints', () => {
         method: 'POST',
         body: JSON.stringify(newUser),
       });
-      const res = await app.fetch(req, mockEnv as Env);
+      const res = await app.fetch(req, mockEnv);
 
       expect(res.status).toBe(400);
       const body = (await res.json()) as any;
@@ -1847,7 +1872,7 @@ describe('SCIM 2.0 Endpoints', () => {
         method: 'POST',
         body: JSON.stringify(newUser),
       });
-      const res = await app.fetch(req, mockEnv as Env);
+      const res = await app.fetch(req, mockEnv);
 
       expect(res.status).toBe(409);
       const body = (await res.json()) as any;
@@ -1864,7 +1889,7 @@ describe('SCIM 2.0 Endpoints', () => {
         method: 'POST',
         body: JSON.stringify(invalidUser),
       });
-      const res = await app.fetch(req, mockEnv as Env);
+      const res = await app.fetch(req, mockEnv);
 
       expect(res.status).toBe(400);
       const body = (await res.json()) as any;
@@ -1885,7 +1910,7 @@ describe('SCIM 2.0 Endpoints', () => {
         method: 'POST',
         body: JSON.stringify(newUser),
       });
-      const res = await app.fetch(req, mockEnv as Env);
+      const res = await app.fetch(req, mockEnv);
 
       expect(res.status).toBe(400);
       const body = (await res.json()) as any;
@@ -1920,7 +1945,7 @@ describe('SCIM 2.0 Endpoints', () => {
         method: 'POST',
         body: JSON.stringify(newUser),
       });
-      const res = await app.fetch(req, mockEnv as Env);
+      const res = await app.fetch(req, mockEnv);
 
       expect(res.status).toBe(201);
       const body = (await res.json()) as any;
@@ -1949,7 +1974,7 @@ describe('SCIM 2.0 Endpoints', () => {
         method: 'POST',
         body: JSON.stringify(newUser),
       });
-      const res = await app.fetch(req, mockEnv as Env);
+      const res = await app.fetch(req, mockEnv);
 
       expect(res.status).toBe(201);
       const body = (await res.json()) as any;
@@ -1969,7 +1994,7 @@ describe('SCIM 2.0 Endpoints', () => {
 
       const res = await app.fetch(
         createRequest('/scim/v2/Operations/operation-account-a'),
-        mockEnv as Env
+        mockEnv
       );
 
       expect(res.status).toBe(200);
@@ -1980,10 +2005,7 @@ describe('SCIM 2.0 Endpoints', () => {
     });
 
     it('does not disclose an unavailable operation', async () => {
-      const res = await app.fetch(
-        createRequest('/scim/v2/Operations/operation-unknown'),
-        mockEnv as Env
-      );
+      const res = await app.fetch(createRequest('/scim/v2/Operations/operation-unknown'), mockEnv);
 
       expect(res.status).toBe(404);
       const body = (await res.json()) as any;
@@ -1995,7 +2017,7 @@ describe('SCIM 2.0 Endpoints', () => {
 
       const res = await app.fetch(
         createRequest('/scim/v2/Operations/operation-account-a'),
-        mockEnv as Env
+        mockEnv
       );
 
       expect(res.status).toBe(500);
@@ -2021,7 +2043,7 @@ describe('SCIM 2.0 Endpoints', () => {
         method: 'PUT',
         body: JSON.stringify(updatedUser),
       });
-      const res = await app.fetch(req, mockEnv as Env);
+      const res = await app.fetch(req, mockEnv);
 
       expect(res.status).toBe(200);
       const body = (await res.json()) as any;
@@ -2045,7 +2067,7 @@ describe('SCIM 2.0 Endpoints', () => {
             active: true,
           }),
         }),
-        mockEnv as Env
+        mockEnv
       );
 
       expect(res.status).toBe(200);
@@ -2066,7 +2088,7 @@ describe('SCIM 2.0 Endpoints', () => {
         method: 'PUT',
         body: JSON.stringify(updatedUser),
       });
-      const res = await app.fetch(req, mockEnv as Env);
+      const res = await app.fetch(req, mockEnv);
 
       expect(res.status).toBe(400);
       const body = (await res.json()) as any;
@@ -2083,7 +2105,7 @@ describe('SCIM 2.0 Endpoints', () => {
           emails: [{ value: 'test@example.com', primary: true }],
         }),
       });
-      const res = await app.fetch(req, mockEnv as Env);
+      const res = await app.fetch(req, mockEnv);
 
       expect(res.status).toBe(404);
     });
@@ -2091,7 +2113,7 @@ describe('SCIM 2.0 Endpoints', () => {
     it('should enforce ETag with If-Match header', async () => {
       // Get user to obtain current ETag
       const req1 = createRequest('/scim/v2/Users/user-001');
-      const res1 = await app.fetch(req1, mockEnv as Env);
+      const res1 = await app.fetch(req1, mockEnv);
       const body1 = await res1.json();
 
       // Use mismatched ETag
@@ -2107,7 +2129,7 @@ describe('SCIM 2.0 Endpoints', () => {
           emails: [{ value: 'test@example.com', primary: true }],
         }),
       });
-      const res2 = await app.fetch(req2, mockEnv as Env);
+      const res2 = await app.fetch(req2, mockEnv);
 
       expect(res2.status).toBe(412);
       const body2 = (await res2.json()) as any;
@@ -2131,7 +2153,7 @@ describe('SCIM 2.0 Endpoints', () => {
         method: 'PUT',
         body: JSON.stringify(updatedUser),
       });
-      const res = await app.fetch(req, mockEnv as Env);
+      const res = await app.fetch(req, mockEnv);
 
       expect(res.status).toBe(400);
       const body = (await res.json()) as any;
@@ -2158,7 +2180,7 @@ describe('SCIM 2.0 Endpoints', () => {
         method: 'PATCH',
         body: JSON.stringify(patchOp),
       });
-      const res = await app.fetch(req, mockEnv as Env);
+      const res = await app.fetch(req, mockEnv);
 
       expect(res.status).toBe(200);
       const body = (await res.json()) as any;
@@ -2185,7 +2207,7 @@ describe('SCIM 2.0 Endpoints', () => {
             Operations: [{ op: 'replace', path: 'active', value: true }],
           }),
         }),
-        mockEnv as Env
+        mockEnv
       );
 
       expect(res.status).toBe(200);
@@ -2206,7 +2228,7 @@ describe('SCIM 2.0 Endpoints', () => {
           method: 'PATCH',
           body: JSON.stringify(patchOp),
         }),
-        mockEnv as Env
+        mockEnv
       );
 
       expect(res.status).toBe(400);
@@ -2224,7 +2246,7 @@ describe('SCIM 2.0 Endpoints', () => {
         method: 'PATCH',
         body: JSON.stringify(patchOp),
       });
-      const res = await app.fetch(req, mockEnv as Env);
+      const res = await app.fetch(req, mockEnv);
 
       expect(res.status).toBe(400);
       const body = (await res.json()) as any;
@@ -2247,7 +2269,7 @@ describe('SCIM 2.0 Endpoints', () => {
         method: 'PATCH',
         body: JSON.stringify(patchOp),
       });
-      const res = await app.fetch(req, mockEnv as Env);
+      const res = await app.fetch(req, mockEnv);
 
       expect(res.status).toBe(200);
       const body = (await res.json()) as any;
@@ -2266,7 +2288,7 @@ describe('SCIM 2.0 Endpoints', () => {
         method: 'PATCH',
         body: JSON.stringify(patchOp),
       });
-      const res = await app.fetch(req, mockEnv as Env);
+      const res = await app.fetch(req, mockEnv);
 
       expect(res.status).toBe(404);
     });
@@ -2277,7 +2299,7 @@ describe('SCIM 2.0 Endpoints', () => {
       activeLegalHolds.set('user-001', 'legal-hold:scim-held');
       const res = await app.fetch(
         createRequest('/scim/v2/Users/user-001', { method: 'DELETE' }),
-        mockEnv as Env
+        mockEnv
       );
 
       expect(res.status).toBe(409);
@@ -2289,12 +2311,67 @@ describe('SCIM 2.0 Endpoints', () => {
       expect(mockUsers.get('user-001')).toMatchObject({ active: 1 });
     });
 
+    it('stops before erasing anything when a hold is placed during the deletion', async () => {
+      const { AccountDeletionHeldError } = await import('../account-directory-removal-producer');
+      scimTombstoneInserts.length = 0;
+      accountRemovalState.fence.mockRejectedValueOnce(new AccountDeletionHeldError());
+
+      const res = await app.fetch(
+        createRequest('/scim/v2/Users/user-001', { method: 'DELETE' }),
+        mockEnv
+      );
+
+      expect(res.status).toBe(409);
+      expect(accountRemovalState.fence).toHaveBeenCalledWith(expect.anything(), {
+        tenantId: 'default',
+        userId: 'user-001',
+      });
+      expect(scimTombstoneInserts).toHaveLength(0);
+      expect(accountRemovalState.erase).not.toHaveBeenCalled();
+      expect(accountRemovalState.ready).not.toHaveBeenCalled();
+    });
+
+    it('finishes a deletion that stopped after the user could no longer be read', async () => {
+      // The runtime user was deleted (it no longer reads) while its removal is still prepared.
+      (
+        canonicalRuntimeState.users.get('user-001') as { lifecycle_state?: string }
+      ).lifecycle_state = 'deleted';
+      accountRemovalState.unfinished.mockResolvedValueOnce(true);
+
+      const res = await app.fetch(
+        createRequest('/scim/v2/Users/user-001', { method: 'DELETE' }),
+        mockEnv
+      );
+
+      expect(res.status).toBe(204);
+      expect(accountRemovalState.unfinished).toHaveBeenCalledWith(expect.anything(), {
+        tenantId: 'default',
+        userId: 'user-001',
+      });
+      // The deletion is recorded as completed (the first attempt stopped before its audit).
+      const { logScimAudit } = await import('@authrim/ar-lib-scim');
+      expect(vi.mocked(logScimAudit)).toHaveBeenCalledWith(
+        expect.anything(),
+        'scim.user.delete',
+        'scim_user',
+        'user-001',
+        { resumed: true },
+        'warning'
+      );
+      expect(accountRemovalState.erase).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({ userId: 'user-001' }),
+        expect.any(Number)
+      );
+      expect(accountRemovalState.ready).toHaveBeenCalled();
+    });
+
     it('should delete user', async () => {
       scimTombstoneInserts.length = 0;
       const req = createRequest('/scim/v2/Users/user-001', {
         method: 'DELETE',
       });
-      const res = await app.fetch(req, mockEnv as Env);
+      const res = await app.fetch(req, mockEnv);
 
       expect(res.status).toBe(204);
       // The deletion record keeps the address only as its keyed index, for the default 90 days.
@@ -2315,10 +2392,7 @@ describe('SCIM 2.0 Endpoints', () => {
         )
       ).toEqual(['deleting', 'deleted']);
 
-      const getAfterDelete = await app.fetch(
-        createRequest('/scim/v2/Users/user-001'),
-        mockEnv as Env
-      );
+      const getAfterDelete = await app.fetch(createRequest('/scim/v2/Users/user-001'), mockEnv);
       expect(getAfterDelete.status).toBe(404);
     });
 
@@ -2329,7 +2403,7 @@ describe('SCIM 2.0 Endpoints', () => {
 
       const res = await app.fetch(
         createRequest('/scim/v2/Users/user-001', { method: 'DELETE' }),
-        mockEnv as Env
+        mockEnv
       );
 
       expect(res.status).toBe(204);
@@ -2365,7 +2439,7 @@ describe('SCIM 2.0 Endpoints', () => {
             Operations: [{ op: 'replace', path: 'active', value: false }],
           }),
         }),
-        mockEnv as Env
+        mockEnv
       );
 
       expect(res.status).toBe(200);
@@ -2404,7 +2478,7 @@ describe('SCIM 2.0 Endpoints', () => {
       const req = createRequest('/scim/v2/Users/non-existent', {
         method: 'DELETE',
       });
-      const res = await app.fetch(req, mockEnv as Env);
+      const res = await app.fetch(req, mockEnv);
 
       expect(res.status).toBe(404);
     });
@@ -2417,7 +2491,7 @@ describe('SCIM 2.0 Endpoints', () => {
           'If-Match': '"wrong-etag"',
         },
       });
-      const res = await app.fetch(req, mockEnv as Env);
+      const res = await app.fetch(req, mockEnv);
 
       expect(res.status).toBe(412);
     });
@@ -2426,7 +2500,7 @@ describe('SCIM 2.0 Endpoints', () => {
   describe('GET /scim/v2/Groups - List Groups', () => {
     it('should return list of groups', async () => {
       const req = createRequest('/scim/v2/Groups');
-      const res = await app.fetch(req, mockEnv as Env);
+      const res = await app.fetch(req, mockEnv);
 
       expect(res.status).toBe(200);
       const body = (await res.json()) as any;
@@ -2436,14 +2510,11 @@ describe('SCIM 2.0 Endpoints', () => {
     });
 
     it('supports count=0 and validates pagination like the Users endpoint', async () => {
-      const zero = await app.fetch(createRequest('/scim/v2/Groups?count=0'), mockEnv as Env);
+      const zero = await app.fetch(createRequest('/scim/v2/Groups?count=0'), mockEnv);
       expect(zero.status).toBe(200);
       await expect(zero.json()).resolves.toMatchObject({ itemsPerPage: 0, Resources: [] });
 
-      const invalid = await app.fetch(
-        createRequest('/scim/v2/Groups?startIndex=0'),
-        mockEnv as Env
-      );
+      const invalid = await app.fetch(createRequest('/scim/v2/Groups?startIndex=0'), mockEnv);
       expect(invalid.status).toBe(400);
     });
   });
@@ -2460,7 +2531,7 @@ describe('SCIM 2.0 Endpoints', () => {
         method: 'POST',
         body: JSON.stringify(newGroup),
       });
-      const res = await app.fetch(req, mockEnv as Env);
+      const res = await app.fetch(req, mockEnv);
 
       expect(res.status).toBe(201);
       const body = (await res.json()) as any;
@@ -2477,7 +2548,7 @@ describe('SCIM 2.0 Endpoints', () => {
         method: 'POST',
         body: JSON.stringify(newGroup),
       });
-      const res = await app.fetch(req, mockEnv as Env);
+      const res = await app.fetch(req, mockEnv);
 
       expect(res.status).toBe(409);
       const body = (await res.json()) as any;
@@ -2488,7 +2559,7 @@ describe('SCIM 2.0 Endpoints', () => {
   describe('SCIM Error Response Format', () => {
     it('should return RFC 7644 compliant error response', async () => {
       const req = createRequest('/scim/v2/Users/non-existent');
-      const res = await app.fetch(req, mockEnv as Env);
+      const res = await app.fetch(req, mockEnv);
 
       expect(res.status).toBe(404);
       const body = (await res.json()) as any;
@@ -2510,7 +2581,7 @@ describe('SCIM 2.0 Endpoints', () => {
             Operations: [{ method: 'DELETE', path: '/Users/user-001' }],
           }),
         }),
-        mockEnv as Env
+        mockEnv
       );
 
       expect(res.status).toBe(200);
@@ -2552,7 +2623,7 @@ describe('SCIM 2.0 Endpoints', () => {
             Operations: operations,
           }),
         }),
-        mockEnv as Env
+        mockEnv
       );
 
       expect(res.status).toBe(200);
@@ -2591,7 +2662,7 @@ describe('SCIM 2.0 Endpoints', () => {
             ],
           }),
         }),
-        mockEnv as Env
+        mockEnv
       );
 
       expect(res.status).toBe(200);
@@ -2623,7 +2694,7 @@ describe('SCIM 2.0 Endpoints', () => {
         method: 'POST',
         body: JSON.stringify(bulkRequest),
       });
-      const res = await app.fetch(req, mockEnv as Env);
+      const res = await app.fetch(req, mockEnv);
 
       expect(res.status).toBe(200);
       const body = (await res.json()) as any;
@@ -2657,7 +2728,7 @@ describe('SCIM 2.0 Endpoints', () => {
             ],
           }),
         }),
-        mockEnv as Env
+        mockEnv
       );
 
       expect(res.status).toBe(200);
@@ -2696,7 +2767,7 @@ describe('SCIM 2.0 Endpoints', () => {
             ],
           }),
         }),
-        mockEnv as Env
+        mockEnv
       );
 
       expect(res.status).toBe(200);
@@ -2730,7 +2801,7 @@ describe('SCIM 2.0 Endpoints', () => {
             ],
           }),
         }),
-        mockEnv as Env
+        mockEnv
       );
 
       expect(res.status).toBe(200);
@@ -2757,7 +2828,7 @@ describe('SCIM 2.0 Endpoints', () => {
             ],
           }),
         }),
-        mockEnv as Env
+        mockEnv
       );
 
       expect(res.status).toBe(200);
@@ -2787,7 +2858,7 @@ describe('SCIM 2.0 Endpoints', () => {
         }),
       });
 
-      const res = await app.fetch(req, mockEnv as Env);
+      const res = await app.fetch(req, mockEnv);
 
       expect(res.status).toBe(200);
       const body = (await res.json()) as any;
@@ -2818,7 +2889,7 @@ describe('SCIM 2.0 Endpoints', () => {
         }),
       });
 
-      const res = await app.fetch(req, mockEnv as Env);
+      const res = await app.fetch(req, mockEnv);
 
       expect(res.status).toBe(200);
       const body = (await res.json()) as any;
@@ -2851,7 +2922,7 @@ describe('SCIM 2.0 Endpoints', () => {
         method: 'POST',
         body: JSON.stringify(bulkRequest),
       });
-      const res = await app.fetch(req, mockEnv as Env);
+      const res = await app.fetch(req, mockEnv);
 
       expect(res.status).toBe(200);
       const body = (await res.json()) as any;
@@ -2889,7 +2960,7 @@ describe('SCIM 2.0 Endpoints', () => {
         method: 'POST',
         body: JSON.stringify(bulkRequest),
       });
-      const res = await app.fetch(req, mockEnv as Env);
+      const res = await app.fetch(req, mockEnv);
 
       expect(res.status).toBe(200);
       const body = (await res.json()) as any;
@@ -2935,7 +3006,7 @@ describe('SCIM 2.0 Endpoints', () => {
         method: 'POST',
         body: JSON.stringify(bulkRequest),
       });
-      const res = await app.fetch(req, mockEnv as Env);
+      const res = await app.fetch(req, mockEnv);
 
       expect(res.status).toBe(200);
       const body = (await res.json()) as any;
@@ -2975,7 +3046,7 @@ describe('SCIM 2.0 Endpoints', () => {
         method: 'POST',
         body: JSON.stringify(bulkRequest),
       });
-      const res = await app.fetch(req, mockEnv as Env);
+      const res = await app.fetch(req, mockEnv);
 
       expect(res.status).toBe(200);
       const body = (await res.json()) as any;
@@ -3015,7 +3086,7 @@ describe('SCIM 2.0 Endpoints', () => {
         method: 'POST',
         body: JSON.stringify(bulkRequest),
       });
-      const res = await app.fetch(req, mockEnv as Env);
+      const res = await app.fetch(req, mockEnv);
 
       expect(res.status).toBe(200);
       const body = (await res.json()) as any;
@@ -3048,7 +3119,7 @@ describe('SCIM 2.0 Endpoints', () => {
         method: 'POST',
         body: JSON.stringify(bulkRequest),
       });
-      const res = await app.fetch(req, mockEnv as Env);
+      const res = await app.fetch(req, mockEnv);
 
       expect(res.status).toBe(413);
       const body = (await res.json()) as any;
@@ -3065,7 +3136,7 @@ describe('SCIM 2.0 Endpoints', () => {
         method: 'POST',
         body: JSON.stringify(bulkRequest),
       });
-      const res = await app.fetch(req, mockEnv as Env);
+      const res = await app.fetch(req, mockEnv);
 
       expect(res.status).toBe(400);
       const body = (await res.json()) as any;
@@ -3087,13 +3158,111 @@ describe('SCIM 2.0 Endpoints', () => {
         method: 'POST',
         body: JSON.stringify(bulkRequest),
       });
-      const res = await app.fetch(req, mockEnv as Env);
+      const res = await app.fetch(req, mockEnv);
 
       expect(res.status).toBe(200);
       const body = (await res.json()) as any;
 
       expect(body.Operations.length).toBe(1);
       expect(body.Operations[0].status).toBe('204');
+      // The whole deletion, as DELETE /Users/:id does: the account's PII and its directory routes
+      // too, not only the runtime user.
+      expect(accountRemovalState.prepare).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({ userId: 'user-001' })
+      );
+      expect(accountRemovalState.erase).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({ userId: 'user-001' }),
+        expect.any(Number)
+      );
+      expect(accountRemovalState.ready).toHaveBeenCalled();
+      expect(accountRemovalState.attempt).toHaveBeenCalled();
+      expect(accountRemovalState.prepare.mock.invocationCallOrder[0]).toBeLessThan(
+        accountRemovalState.erase.mock.invocationCallOrder[0]
+      );
+      // Holds are fenced off after the removal is prepared and before anything is erased.
+      expect(accountRemovalState.prepare.mock.invocationCallOrder[0]).toBeLessThan(
+        accountRemovalState.fence.mock.invocationCallOrder[0]
+      );
+      expect(accountRemovalState.fence.mock.invocationCallOrder[0]).toBeLessThan(
+        accountRemovalState.erase.mock.invocationCallOrder[0]
+      );
+    });
+
+    it('answers 409 for a bulk deletion a hold reaches during it, erasing nothing', async () => {
+      const { AccountDeletionHeldError } = await import('../account-directory-removal-producer');
+      accountRemovalState.fence.mockRejectedValueOnce(new AccountDeletionHeldError());
+      const res = await app.fetch(
+        createRequest('/scim/v2/Bulk', {
+          method: 'POST',
+          body: JSON.stringify({
+            schemas: ['urn:ietf:params:scim:api:messages:2.0:BulkRequest'],
+            Operations: [{ method: 'DELETE', path: '/Users/user-001' }],
+          }),
+        }),
+        mockEnv
+      );
+      const body = await res.json<{ Operations: Array<{ status: string }> }>();
+
+      expect(res.status).toBe(200);
+      expect(body.Operations[0].status).toBe('409');
+      expect(accountRemovalState.erase).not.toHaveBeenCalled();
+    });
+
+    it('does not resume a deletion a legal hold now stands on', async () => {
+      (
+        canonicalRuntimeState.users.get('user-001') as { lifecycle_state?: string }
+      ).lifecycle_state = 'deleted';
+      activeLegalHolds.set('user-001', 'legal-hold:scim-resume-held');
+      accountRemovalState.unfinished.mockResolvedValue(true);
+      try {
+        const single = await app.fetch(
+          createRequest('/scim/v2/Users/user-001', { method: 'DELETE' }),
+          mockEnv
+        );
+        expect(single.status).toBe(409);
+        const bulk = await app.fetch(
+          createRequest('/scim/v2/Bulk', {
+            method: 'POST',
+            body: JSON.stringify({
+              schemas: ['urn:ietf:params:scim:api:messages:2.0:BulkRequest'],
+              Operations: [{ method: 'DELETE', path: '/Users/user-001' }],
+            }),
+          }),
+          mockEnv
+        );
+        const body = await bulk.json<{ Operations: Array<{ status: string }> }>();
+        expect(body.Operations[0].status).toBe('409');
+        expect(accountRemovalState.erase).not.toHaveBeenCalled();
+      } finally {
+        accountRemovalState.unfinished.mockResolvedValue(false);
+      }
+    });
+
+    it('finishes a bulk deletion that stopped after the user could no longer be read', async () => {
+      (
+        canonicalRuntimeState.users.get('user-001') as { lifecycle_state?: string }
+      ).lifecycle_state = 'deleted';
+      accountRemovalState.unfinished.mockResolvedValueOnce(true);
+      const res = await app.fetch(
+        createRequest('/scim/v2/Bulk', {
+          method: 'POST',
+          body: JSON.stringify({
+            schemas: ['urn:ietf:params:scim:api:messages:2.0:BulkRequest'],
+            Operations: [{ method: 'DELETE', path: '/Users/user-001' }],
+          }),
+        }),
+        mockEnv
+      );
+      const body = await res.json<{ Operations: Array<{ status: string }> }>();
+
+      expect(body.Operations[0].status).toBe('204');
+      expect(accountRemovalState.erase).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({ userId: 'user-001' }),
+        expect.any(Number)
+      );
     });
 
     it('should return 404 for non-existent resources', async () => {
@@ -3111,7 +3280,7 @@ describe('SCIM 2.0 Endpoints', () => {
         method: 'POST',
         body: JSON.stringify(bulkRequest),
       });
-      const res = await app.fetch(req, mockEnv as Env);
+      const res = await app.fetch(req, mockEnv);
 
       expect(res.status).toBe(200);
       const body = (await res.json()) as any;
@@ -3129,7 +3298,7 @@ describe('SCIM 2.0 Endpoints', () => {
         method: 'POST',
         body: JSON.stringify(bulkRequest),
       });
-      const res = await app.fetch(req, mockEnv as Env);
+      const res = await app.fetch(req, mockEnv);
 
       expect(res.headers.get('Content-Type')).toContain('application/scim+json');
     });
@@ -3154,7 +3323,7 @@ describe('SCIM 2.0 Endpoints', () => {
         method: 'POST',
         body: JSON.stringify(bulkRequest),
       });
-      const res = await app.fetch(req, mockEnv as Env);
+      const res = await app.fetch(req, mockEnv);
 
       expect(res.status).toBe(200);
       const body = (await res.json()) as any;
@@ -3179,7 +3348,7 @@ describe('SCIM 2.0 Endpoints', () => {
         method: 'POST',
         body: JSON.stringify(bulkRequest),
       });
-      const res = await app.fetch(req, mockEnv as Env);
+      const res = await app.fetch(req, mockEnv);
 
       expect(res.status).toBe(200);
       const body = (await res.json()) as any;

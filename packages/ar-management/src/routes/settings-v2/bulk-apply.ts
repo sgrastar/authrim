@@ -16,11 +16,14 @@ import {
   ADMIN_PERMISSIONS,
   bulkApplyCategoryVerdict,
   bulkApplyKeyVerdict,
-  createAuditLogFromContext,
   createLogger,
   ensureDatabaseAdapter,
+  allScopeExcludesTenant,
   hasGlobalMachinePermission,
+  isAllScopeNonPlatformMachine,
+  machineExcludedTenantsOf,
   type AdminAuthContext,
+  type MachineExcludedTenants,
   type CategoryName,
   type Env,
   type SettingScope,
@@ -46,6 +49,7 @@ import {
 } from './settings-authorization';
 import { getSettingsManager } from './settings-support';
 import { applyTenantSettingsChange, type ValidationRefusal } from './tenant-settings-apply';
+import { recordAdminOperationAudit } from '../../admin-operation-audit';
 
 const log = createLogger().module('SETTINGS_BULK_APPLY');
 
@@ -69,12 +73,41 @@ export function hasGlobalBulkApplyAuthority(adminAuth: AdminAuthContext | undefi
   return hasGlobalPlatformSettingsEdit(adminAuth, 'bulk-apply');
 }
 
+/** Where the handler keeps what the platform excludes from an all-tenants machine scope. */
+const MACHINE_EXCLUDED_TENANTS = 'bulkMachineExcludedTenants';
+
+/**
+ * Reads, once per request, the tenants the platform excludes from an all-tenants machine scope
+ * (`machine_access.all_scope_excluded_tenants`), for the caller it can apply to. The bulk apply
+ * names its target tenants in the body, so the Admin API authentication (which judges the request
+ * tenant and the path) cannot see them: each target is judged here, by `canReachTenant`.
+ */
+async function loadMachineExcludedTenants(c: BulkContext): Promise<void> {
+  if (!isAllScopeNonPlatformMachine(c.get('adminAuth'))) return;
+  (c as unknown as { set(name: string, value: unknown): void }).set(
+    MACHINE_EXCLUDED_TENANTS,
+    await machineExcludedTenantsOf(c)
+  );
+}
+
 /**
  * The tenant access check of a bulk write. The caller already holds the platform's authority, so
  * a machine token for every tenant reaches tenants other than the one the request arrived on
  * (`canAccessTenant` ties a machine to the request's tenant); a person is judged as on a PATCH.
+ * A tenant the platform excludes from an all-tenants machine scope is not reached that way, and
+ * an exclusion that was not read for a caller it applies to refuses (fail closed).
  */
-function canReachTenant(adminAuth: AdminAuthContext | undefined, tenantId: string): boolean {
+function canReachTenant(
+  adminAuth: AdminAuthContext | undefined,
+  tenantId: string,
+  c: BulkContext
+): boolean {
+  if (adminAuth && isAllScopeNonPlatformMachine(adminAuth)) {
+    const excluded = (c as unknown as { get(name: string): unknown }).get(
+      MACHINE_EXCLUDED_TENANTS
+    ) as MachineExcludedTenants | undefined;
+    if (!excluded || allScopeExcludesTenant(adminAuth, excluded, tenantId)) return false;
+  }
   if (canAccessTenant(adminAuth, tenantId)) return true;
   return (
     adminAuth?.authMethod === 'machine_access_token' &&
@@ -173,10 +206,13 @@ function reject(entry: PlannedEntry, reason: string): void {
 }
 
 function currentOf(state: SettingsGetResult, key: string): CurrentView {
-  const overridden = state.sources[key] === 'kv';
+  // A locked key's stored value is set aside (the platform's applies): the tenant still holds it,
+  // and a clear removes it, so it counts as the tenant's own although `sources` says otherwise.
+  const applied = state.sources[key] === 'kv';
+  const overridden = applied || state.setAside.includes(key);
   return {
     overridden,
-    own: overridden ? state.values[key] : null,
+    own: applied ? state.values[key] : null,
     effective: state.values[key],
     source: state.sources[key] ?? 'default',
   };
@@ -217,7 +253,7 @@ async function planCategory(
   // The caller's own authority over this tenant's category, as the PATCH route would judge it.
   if (
     !hasTenantSettingsPermission(adminAuth, change.category as CategoryName, 'edit', tenantId) ||
-    !canReachTenant(adminAuth, tenantId)
+    !canReachTenant(adminAuth, tenantId, c)
   ) {
     for (const entry of eligible) reject(entry, 'forbidden');
     return plan;
@@ -310,7 +346,7 @@ async function runSharedSave(
         ...(Object.keys(input.set).length > 0 ? { set: input.set } : {}),
         ...(input.clear.length > 0 ? { clear: input.clear } : {}),
       }),
-      canAccess: canReachTenant,
+      canAccess: (auth, tenantId) => canReachTenant(auth, tenantId, c),
       // The request arrived on another tenant's database: route by this tenant instead.
       tenantCoreDb: null,
       ...(input.bulkId
@@ -327,6 +363,8 @@ async function runSharedSave(
             identityMappingHistory: { via: 'bulk_apply', bulkId: input.bulkId },
           }
         : {}),
+      // One request cannot carry a step-up receipt for each item, nor stop halfway safely.
+      refuseStepUp: true,
       dryRun: input.dryRun,
     });
     let json: Record<string, unknown> = {};
@@ -462,7 +500,9 @@ async function validatePending(
   const code = refusal
     ? 'validation_failed'
     : answer.status === 403
-      ? 'forbidden'
+      ? answer.json.error === 'capability_disabled'
+        ? 'capability_disabled'
+        : 'forbidden'
       : answer.status === 409
         ? 'version_changed'
         : failureCode(answer);
@@ -662,7 +702,13 @@ async function applyCategory(
           })
         );
       } else if (answer.status === 403) {
-        results.set(entry.key, settle(entry, 'rejected', { reason: 'forbidden' }));
+        results.set(
+          entry.key,
+          settle(entry, 'rejected', {
+            reason:
+              answer.json.error === 'capability_disabled' ? 'capability_disabled' : 'forbidden',
+          })
+        );
       } else if (answer.status === 409) {
         results.set(entry.key, settle(entry, 'conflict', { reason: 'version_changed' }));
       } else {
@@ -769,6 +815,7 @@ export async function bulkApplyHandler(c: BulkContext): Promise<Response> {
     );
   }
   const { request } = parsed;
+  await loadMachineExcludedTenants(c);
 
   let directory: TenantDirectory;
   try {
@@ -819,20 +866,25 @@ export async function bulkApplyHandler(c: BulkContext): Promise<Response> {
     // One record for the whole request: how many, with what result, which categories and keys.
     // Never a value: a setting can be sensitive. The per-tenant records carry the bulk ID.
     try {
-      await createAuditLogFromContext(
-        c as unknown as Parameters<typeof createAuditLogFromContext>[0],
-        'settings.bulk_apply',
-        'settings',
-        bulkId,
+      await recordAdminOperationAudit(
+        c as unknown as Parameters<typeof recordAdminOperationAudit>[0],
         {
-          bulk_id: bulkId,
-          mode: request.mode,
-          on_existing_override: request.onExistingOverride,
-          tenant_count: request.tenantIds.length,
-          tenant_results: tenantStatuses,
-          change_results: countBy(changeStatuses, (status) => status),
-          categories: request.changes.map((change) => change.category),
-          keys: request.changes.flatMap((change) => [...Object.keys(change.set), ...change.clear]),
+          action: 'settings.bulk_apply',
+          resourceType: 'settings',
+          resourceId: bulkId,
+          metadata: {
+            bulk_id: bulkId,
+            mode: request.mode,
+            on_existing_override: request.onExistingOverride,
+            tenant_count: request.tenantIds.length,
+            tenant_results: tenantStatuses,
+            change_results: countBy(changeStatuses, (status) => status),
+            categories: request.changes.map((change) => change.category),
+            keys: request.changes.flatMap((change) => [
+              ...Object.keys(change.set),
+              ...change.clear,
+            ]),
+          },
         }
       );
     } catch {

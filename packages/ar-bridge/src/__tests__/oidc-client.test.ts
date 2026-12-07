@@ -570,7 +570,7 @@ describe('OIDCRPClient', () => {
           'https://example.com/request-object'
         );
         expect(signedUrl.searchParams.has('request')).toBe(false);
-        expect(publishSigned.mock.calls[0]![0].split('.')).toHaveLength(3);
+        expect(publishSigned.mock.calls[0][0].split('.')).toHaveLength(3);
 
         const publishUnsigned = vi.fn(async (_requestObject: string): Promise<void> => undefined);
         const unsignedClient = new OIDCRPClient({
@@ -586,7 +586,7 @@ describe('OIDCRPClient', () => {
           requestUri: 'https://example.com/request-object',
           publishRequestObject: publishUnsigned,
         });
-        const unsigned = publishUnsigned.mock.calls[0]![0];
+        const unsigned = publishUnsigned.mock.calls[0][0];
         expect(unsigned.endsWith('.')).toBe(true);
         expect(
           JSON.parse(Buffer.from(unsigned.split('.')[0], 'base64url').toString())
@@ -1720,7 +1720,7 @@ describe('OIDCRPClient', () => {
           ).rejects.toThrow('ID token azp does not match expected client_id');
         });
 
-        it('should accept multiple audiences with valid azp', async () => {
+        it('should accept multiple audiences with valid azp when the extra one is trusted', async () => {
           mockFetch.mockResolvedValueOnce({
             ok: true,
             json: async () => mockJwks,
@@ -1739,7 +1739,7 @@ describe('OIDCRPClient', () => {
           });
           mockCreateLocalJWKSet.mockReturnValueOnce(() => {});
 
-          const client = new OIDCRPClient(mockConfig);
+          const client = new OIDCRPClient({ ...mockConfig, trustedAudiences: ['other-audience'] });
           const userInfo = await client.validateIdToken('mock-id-token', { nonce: 'test-nonce' });
           expect(userInfo.sub).toBe('user-123');
         });

@@ -1,6 +1,6 @@
 import { logProducerFixture } from '../../../../test/helpers/log-iceberg-producer-fixture.mjs';
 import { DatabaseSync, type SQLiteDatabase, type SQLInputValue } from './test-sqlite';
-import { readFileSync } from 'node:fs';
+import { readMigrationSource } from '../../../../test/helpers/migration-source.mjs';
 import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
@@ -85,8 +85,48 @@ function renderSqliteMigration(sql: string): string {
 function freshDatabase(family: Family) {
   const database = new DatabaseSync(':memory:');
   const directory = `${root}migrations/${family}/d1`;
-  for (const file of [`001_0_5_0_${family}_baseline.sql`])
-    database.exec(renderSqliteMigration(readFileSync(`${directory}/${file}`, 'utf8')));
+  // The 0.5.0 baseline, and the later admin tables the backup registry requires.
+  for (const file of [
+    `001_0_5_0_${family}_baseline.sql`,
+    ...(family === 'core' ? ['012_oauth_client_enabled.sql'] : []),
+    ...(family === 'admin'
+      ? [
+          '009_login_ui_themes.sql',
+          '012_admin_groups.sql',
+          '013_authentication_method_profiles.sql',
+          '014_session_profiles.sql',
+          '015_platform_profiles.sql',
+          '017_mapped_identifier_values.sql',
+          '018_drop_persistent_identifier_profiles.sql',
+          '019_mapped_identifier_values_account_binding.sql',
+          '020_identifier_source_values.sql',
+          '021_mapping_transform_step_target.sql',
+          '022_mapped_identifier_exceptions.sql',
+          '023_mapping_rule_graph.sql',
+          '026_platform_launchers.sql',
+          '029_drop_logging_key_registry.sql',
+        ]
+      : []),
+    ...(family === 'core'
+      ? [
+          '007_account_registration_pending.sql',
+          '009_consent_policies_removed.sql',
+          '011_saml_sp_release_consent.sql',
+          '014_shared_launcher_states.sql',
+          '015_end_user_groups.sql',
+          '016_invitation_group.sql',
+          '017_service_group_scim_membership_inputs.sql',
+          '018_remove_organizations.sql',
+          '019_dynamic_publication_unknown_groups.sql',
+          '020_relationship_userset_relation.sql',
+          '021_check_resource_registry.sql',
+        ]
+      : []),
+    ...(family === 'pii'
+      ? ['003_screen_responses.sql', '004_account_pii_erasure_markers.sql']
+      : []),
+  ])
+    database.exec(renderSqliteMigration(readMigrationSource(directory, file)));
   database.exec('PRAGMA foreign_keys = ON');
   return database;
 }
@@ -356,6 +396,8 @@ describe('Phase 8 empty-environment SQL roundtrip', () => {
       source.core.exec(`
         INSERT INTO tenants(id,tenant_code,tenant_key,name,created_at,updated_at)
         VALUES('tenant-a','TENANTA','${sourceTenantKey}','Tenant A',1,1);
+        INSERT INTO oauth_clients(tenant_id,client_id,client_name,redirect_uris,grant_types,response_types,enabled,created_at,updated_at)
+        VALUES('tenant-a','draft-client','Draft','[]','["authorization_code"]','["code"]',0,1,1);
         INSERT INTO users_core(
           id,tenant_id,email_verified,password_hash,is_active,user_type,pii_partition,pii_status,
           created_at,updated_at,status,lifecycle_state
@@ -406,6 +448,25 @@ describe('Phase 8 empty-environment SQL roundtrip', () => {
         ) VALUES(
           'assignment-global','tenant-a','source-admin','role_ar_tenant_admin','global',NULL,'source-admin',1
         );
+        INSERT INTO admin_groups(id,tenant_id,group_key,display_name,revision,created_at,updated_at)
+        VALUES('group-a','tenant-a','operators','Operators',2,1,1);
+        INSERT INTO admin_group_members(id,tenant_id,admin_group_id,admin_user_id,created_at)
+        VALUES('member-a','tenant-a','group-a','source-admin',1);
+        INSERT INTO admin_group_role_grants(
+          id,tenant_id,admin_group_id,admin_role_id,scope_type,scope_id,created_at,updated_at
+        ) VALUES('grant-a','tenant-a','group-a','role_ar_support','tenant','tenant-a',1,1);
+        INSERT INTO admin_invitations(
+          id,tenant_id,admin_user_id,email,code_hash,status,admin_role_id,admin_role_name,
+          scope_type,scope_id,expires_at,last_sent_at,created_by,created_at,updated_at,
+          pending_email_key
+        ) VALUES(
+          'invitation-a','tenant-a','invited-admin','invited@example.test','hash','pending',
+          'role-a','tenant_operator','tenant','tenant-a',9999999999999,1,'source-admin',1,1,
+          'invited@example.test'
+        );
+        INSERT INTO admin_invitation_groups(
+          id,tenant_id,invitation_id,admin_group_id,group_display_name,group_revision,created_at
+        ) VALUES('invitation-group-a','tenant-a','invitation-a','group-a','Operators',2,1);
         INSERT INTO tenant_settings_documents(
           tenant_id,scope_type,scope_id,category,document_json,version,revision,projection_state,
           updated_at,projected_at
@@ -660,6 +721,11 @@ describe('Phase 8 empty-environment SQL roundtrip', () => {
         }
       }
 
+      expect(
+        target.core
+          .prepare("SELECT enabled FROM oauth_clients WHERE client_id='draft-client'")
+          .get()
+      ).toMatchObject({ enabled: 0 });
       const portableTotp = portableTotpSecret(
         JSON.parse(restored.get('core.totp_credentials')![0])
       );
@@ -769,6 +835,25 @@ describe('Phase 8 empty-environment SQL roundtrip', () => {
           )
           .get()
       ).toEqual({ admin_user_id: 'target-admin', scope_type: 'global' });
+      // The group comes back with its grant, and its member is mapped to the target admin, who
+      // holds the group's role through the view.
+      expect(
+        target.admin
+          .prepare("SELECT admin_user_id FROM admin_group_members WHERE id='member-a'")
+          .get()
+      ).toEqual({ admin_user_id: 'target-admin' });
+      expect(
+        target.admin
+          .prepare(
+            `SELECT admin_role_id,source,admin_group_id FROM admin_effective_role_assignments
+              WHERE admin_user_id='target-admin' AND source='group'`
+          )
+          .all()
+      ).toEqual([{ admin_role_id: 'role_ar_support', source: 'group', admin_group_id: 'group-a' }]);
+      // The invitation is held, and the group it names with it.
+      expect(
+        target.admin.prepare('SELECT count(*) total FROM admin_invitation_groups').get()
+      ).toEqual({ total: 0 });
       for (const database of Object.values(target))
         expect(database.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
     } finally {

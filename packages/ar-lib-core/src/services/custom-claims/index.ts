@@ -46,6 +46,8 @@ export {
   listNonPiiFieldUsage,
   countUsersWithNonPiiFieldData,
   countUsersWithPiiFieldData,
+  findHeldNonPiiValuesOutside,
+  type HeldValuesResult,
   deleteStoredCustomClaimData,
   renameStoredCustomClaimData,
   type NonPiiFieldUsageRow,
@@ -54,6 +56,18 @@ export {
   type StoredCustomClaimMutationResult,
 } from './storage-admin';
 export {
+  MAX_ENUM_LABEL_LENGTH,
+  MAX_ENUM_OPTIONS,
+  MAX_ENUM_VALUE_LENGTH,
+  enumOptionLabel,
+  enumOptionsOf,
+  normalizeEnumRules,
+  enumValuesOf,
+  type EnumOption,
+  type EnumRulesResult,
+} from './enum-options';
+export {
+  CustomFieldAccountRemovedError,
   upsertUserCustomFieldValue,
   type UpsertUserCustomFieldValueParams,
 } from './non-pii-storage';

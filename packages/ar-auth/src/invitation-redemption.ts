@@ -2,7 +2,7 @@
  * Sign-up invitations
  *
  * An invitation is used only by the sign-up that creates an account, never by an existing one,
- * and its role and organisation go only to that account:
+ * and its role and group go only to that account:
  *
  * - When the sign-up starts (before the account exists), the invitation is checked and one use is
  *   reserved for the sign-up (counted at once, so a concurrent sign-up cannot take the last use
@@ -11,20 +11,20 @@
  *   request names the user.
  *
  * With routed account storage the two live apart: invitations and reservations in the tenant
- * metadata database (where the Admin API creates invitations), role and organisation assignments
- * in the account's database (where token issuance reads them).
+ * metadata database (where the Admin API creates invitations), role assignments and group
+ * memberships in the account's database (where token issuance reads them).
  *
  * @packageDocumentation
  */
 
 import type { Context } from 'hono';
+import type { KVNamespace } from '@cloudflare/workers-types';
 import type { DatabaseAdapter, Env } from '@authrim/ar-lib-core';
 import {
   AR_ERROR_CODES,
   createAuthContextFromHono,
   createErrorResponse,
   getChallengeStoreByChallengeId,
-  resolveEffectiveSettings,
 } from '@authrim/ar-lib-core';
 import {
   applyInvitationAssignments,
@@ -32,7 +32,6 @@ import {
   claimInvitationReservation,
   findActiveInvitationByToken,
   findInvitationById,
-  invitationEmailVerificationPolicy,
   releaseInvitationReservation,
   reserveInvitationUse,
   type TenantInvitationRecord,
@@ -143,9 +142,8 @@ async function emailProofMatches(
  * - The invitation must be active and of `tenantId`; another tenant's reads as not found, so the
  *   token reveals nothing about it.
  * - When it names an email, the sign-up must give that email. When the tenant requires the email
- *   to be verified (`authentication-methods.invitation.email_verification`), the sign-up must also
- *   prove it: either the method verifies it itself (`methodVerifiesEmail`, an email code) or the
- *   sign-up brings a proof from the invitation email-code step.
+ *   to be verified: either the method verifies it itself (an email code) or the sign-up brings
+ *   a proof from the invitation email-code step.
  * - `holder` names the sign-up, so one that restarts keeps its one use instead of taking another.
  *
  * Throws when settings or storage cannot be read: the caller fails closed.
@@ -183,16 +181,7 @@ export async function startSignupInvitation(
           invitationId: invitation.id,
           email: invitation.invited_email,
         })));
-    if (!emailVerified) {
-      const policy = invitationEmailVerificationPolicy(
-        await resolveEffectiveSettings(c.env, 'authentication-methods', {
-          tenantId: input.tenantId,
-        })
-      );
-      if (policy === 'required') {
-        return { ok: false, reason: 'email_verification_required' };
-      }
-    }
+    if (!emailVerified) return { ok: false, reason: 'email_verification_required' };
   }
 
   const reserved = await reserveInvitationUse(db, {
@@ -228,7 +217,7 @@ export function signupInvitationFromMetadata(
 
 /**
  * Applies the use a sign-up reserved to the account it created, and gives that account the
- * invitation's role and organisation. `userId` must be the user the sign-up challenge is bound
+ * invitation's role and group. `userId` must be the user the sign-up challenge is bound
  * to, never a value from the request. The reservation already counted the use, so this cannot
  * lose it to another sign-up; it only finds nothing to apply when the reservation was released
  * (it expired unapplied) or the invitation was deleted.
@@ -240,6 +229,8 @@ export async function completeSignupInvitation(
     /** Resolved inside the guarded block, so a store that cannot be reached is only logged. */
     invitations: () => DatabaseAdapter;
     assignments: DatabaseAdapter;
+    /** The RBAC claims cache (REBAC_CACHE): the account's cached claims are dropped. */
+    cache?: KVNamespace;
   },
   log: InvitationLogger,
   input: {
@@ -281,14 +272,17 @@ export async function completeSignupInvitation(
       return false;
     }
 
-    // The role and organisation are defined in the metadata database, with the invitation.
+    // The role and group are defined in the metadata database, with the
+    // invitation; the assignment and the group membership are the account's data.
     const assignments = await applyInvitationAssignments(
       { metadata: invitationDb, account: db.assignments },
       {
         userId,
         tenantId,
         roleId: invitation.role_id,
-        orgId: invitation.org_id,
+        groupId: invitation.group_id,
+        invitationId: invitation.id,
+        cache: db.cache,
       }
     );
     if (invitation.role_id && !assignments.roleAssignment?.success) {
@@ -298,11 +292,11 @@ export async function completeSignupInvitation(
         error: assignments.roleAssignment?.error,
       });
     }
-    if (invitation.org_id && !assignments.orgMembership?.success) {
-      log.warn('Failed to assign organization from invitation', {
+    if (invitation.group_id && !assignments.groupMembership?.success) {
+      log.warn('Failed to join the group from invitation', {
         invite_id: inviteId,
         tenant_id: tenantId,
-        error: assignments.orgMembership?.error,
+        error: assignments.groupMembership?.error,
       });
     }
     return true;

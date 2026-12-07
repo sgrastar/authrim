@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  entityDisplayNameFromMetadata,
   AGGREGATE_METADATA_FETCH_LIMIT_BYTES,
   extractEntityDescriptorXml,
   extractEntityDescriptorXmls,
@@ -8,6 +9,7 @@ import {
   parseAggregateMetadata,
   verifyAggregateMetadata,
   verifyAggregateMetadataSignature,
+  withoutRequestedAttributes,
 } from '../aggregate-metadata';
 import { signXml } from '../../common/signature';
 
@@ -138,6 +140,42 @@ const aggregateXml = `<?xml version="1.0" encoding="UTF-8"?>
 </md:EntitiesDescriptor>`;
 
 const signableAggregateXml = `<md:EntitiesDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata" ID="_signed_aggregate"><md:EntityDescriptor entityID="https://sp.example.test/sp"><md:SPSSODescriptor protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol"><md:AssertionConsumerService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST" Location="https://sp.example.test/acs" index="0" isDefault="true"/></md:SPSSODescriptor></md:EntityDescriptor></md:EntitiesDescriptor>`;
+
+const requestedAttributesXml = `<md:EntitiesDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata" ID="_requested"><md:EntityDescriptor entityID="https://sp.example.test/sp"><md:SPSSODescriptor protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol"><md:AttributeConsumingService index="0"><md:ServiceName xml:lang="en">One</md:ServiceName><md:RequestedAttribute Name="urn:oid:1.3.6.1.4.1.5923.1.1.1.6" FriendlyName="eduPersonPrincipalName" isRequired="true"/><md:RequestedAttribute Name="urn:oid:0.9.2342.19200300.100.1.3" FriendlyName="mail"/></md:AttributeConsumingService><md:AttributeConsumingService index="1"><md:ServiceName xml:lang="en">Two</md:ServiceName><md:RequestedAttribute Name="urn:oid:0.9.2342.19200300.100.1.3" isRequired="1"/><md:RequestedAttribute Name="" isRequired="true"/></md:AttributeConsumingService><md:AssertionConsumerService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST" Location="https://sp.example.test/acs" index="0"/></md:SPSSODescriptor></md:EntityDescriptor><md:EntityDescriptor entityID="https://plain.example.test/sp"><md:SPSSODescriptor protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol"><md:AssertionConsumerService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST" Location="https://plain.example.test/acs" index="0"/></md:SPSSODescriptor></md:EntityDescriptor><md:EntityDescriptor entityID="https://idp.example.test/idp"><md:IDPSSODescriptor protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol"><md:SingleSignOnService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect" Location="https://idp.example.test/sso"/></md:IDPSSODescriptor></md:EntityDescriptor></md:EntitiesDescriptor>`;
+
+describe('requested attributes of service providers', () => {
+  it('merges what an SP asks for by name, and counts it required if any service says so', () => {
+    const [sp, plain, idp] = parseAggregateMetadata(requestedAttributesXml).entities;
+    expect(sp.requestedAttributes).toEqual([
+      {
+        name: 'urn:oid:1.3.6.1.4.1.5923.1.1.1.6',
+        friendlyName: 'eduPersonPrincipalName',
+        required: true,
+      },
+      // Optional in one service, required (xs:boolean "1") in the other; the name is kept.
+      { name: 'urn:oid:0.9.2342.19200300.100.1.3', friendlyName: 'mail', required: true },
+    ]);
+    // An SP that asks for nothing still carries an empty list: it was read.
+    expect(plain.requestedAttributes).toEqual([]);
+    // Only an SP has the list.
+    expect(idp.requestedAttributes).toBeUndefined();
+  });
+
+  it('keeps a label within its limit when a later service repeats the attribute', () => {
+    // A label repeated by a second service must obey the same limit, or one hostile entity could
+    // make the stored summary too large for the whole federation to refresh.
+    const long = 'x'.repeat(600);
+    const xml = `<md:EntitiesDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata" ID="_long"><md:EntityDescriptor entityID="https://sp.example.test/sp"><md:SPSSODescriptor protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol"><md:AttributeConsumingService index="0"><md:RequestedAttribute Name="urn:a"/></md:AttributeConsumingService><md:AttributeConsumingService index="1"><md:RequestedAttribute Name="urn:a" FriendlyName="${long}"/></md:AttributeConsumingService></md:SPSSODescriptor></md:EntityDescriptor></md:EntitiesDescriptor>`;
+    const [sp] = parseAggregateMetadata(xml).entities;
+    expect(sp.requestedAttributes).toEqual([{ name: 'urn:a', required: false }]);
+  });
+
+  it('is left out of a preview', () => {
+    const [sp] = parseAggregateMetadata(requestedAttributesXml).entities;
+    expect('requestedAttributes' in withoutRequestedAttributes(sp)).toBe(false);
+    expect(withoutRequestedAttributes(sp).entityId).toBe('https://sp.example.test/sp');
+  });
+});
 
 describe('SAML aggregate metadata', () => {
   it('detects and summarizes aggregate metadata including nested entity descriptors', () => {
@@ -734,5 +772,81 @@ describe('SAML aggregate metadata', () => {
     await expect(fingerprintCertificateSha256('not a certificate')).rejects.toThrow(
       'Invalid trust certificate PEM'
     );
+  });
+});
+
+describe('the name an entity gives its role', () => {
+  const uiInfo = (name: string) =>
+    `<md:Extensions><mdui:UIInfo><mdui:DisplayName xml:lang="en">${name}</mdui:DisplayName></mdui:UIInfo></md:Extensions>`;
+  const entity = (spExtensions: string, idpExtensions = '', organization = '') =>
+    `<md:EntityDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata" xmlns:mdui="urn:oasis:names:tc:SAML:metadata:ui" entityID="https://sp.example.edu/shibboleth">
+      ${
+        idpExtensions
+          ? `<md:IDPSSODescriptor protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol">${idpExtensions}<md:SingleSignOnService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect" Location="https://idp.example.edu/sso"/></md:IDPSSODescriptor>`
+          : ''
+      }
+      <md:SPSSODescriptor protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol">
+        ${spExtensions}
+        <md:AssertionConsumerService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST" Location="https://sp.example.edu/Shibboleth.sso/SAML2/POST" index="1"/>
+      </md:SPSSODescriptor>
+      ${organization}
+    </md:EntityDescriptor>`;
+
+  it('is the mdui DisplayName under the role’s own descriptor, not the other role’s', () => {
+    const both = entity(uiInfo('Library portal'), uiInfo('Campus IdP'));
+    expect(entityDisplayNameFromMetadata(both, 'saml_sp')).toBe('Library portal');
+    expect(entityDisplayNameFromMetadata(both, 'saml_idp')).toBe('Campus IdP');
+  });
+
+  it('falls back to the organisation’s name, collapsed and cut to what the screens show', () => {
+    const organization =
+      '<md:Organization><md:OrganizationName xml:lang="en">Example  University\n  Library</md:OrganizationName></md:Organization>';
+    expect(entityDisplayNameFromMetadata(entity('', '', organization), 'saml_sp')).toBe(
+      'Example University Library'
+    );
+    expect(entityDisplayNameFromMetadata(entity(uiInfo('x'.repeat(250))), 'saml_sp')).toHaveLength(
+      200
+    );
+    // A cut never leaves half of a surrogate pair behind.
+    expect(entityDisplayNameFromMetadata(entity(uiInfo('x'.repeat(199) + '𠮷𠮷')), 'saml_sp')).toBe(
+      'x'.repeat(199)
+    );
+  });
+
+  it('skips a blank name and takes the next source, or the next language', () => {
+    const blankThenOrganization = entity(
+      uiInfo('   '),
+      '',
+      '<md:Organization><md:OrganizationDisplayName xml:lang="en">Example University</md:OrganizationDisplayName></md:Organization>'
+    );
+    expect(entityDisplayNameFromMetadata(blankThenOrganization, 'saml_sp')).toBe(
+      'Example University'
+    );
+    const blankEnglish = entity(
+      '<md:Extensions><mdui:UIInfo><mdui:DisplayName xml:lang="en"> </mdui:DisplayName><mdui:DisplayName xml:lang="ja">図書館ポータル</mdui:DisplayName></mdui:UIInfo></md:Extensions>'
+    );
+    expect(entityDisplayNameFromMetadata(blankEnglish, 'saml_sp')).toBe('図書館ポータル');
+    // A regional or upper-case tag still counts as its language.
+    const regional = entity(
+      '<md:Extensions><mdui:UIInfo><mdui:DisplayName xml:lang="ja">図書館ポータル</mdui:DisplayName><mdui:DisplayName xml:lang="en-US">Library portal</mdui:DisplayName></mdui:UIInfo></md:Extensions>'
+    );
+    expect(entityDisplayNameFromMetadata(regional, 'saml_sp')).toBe('Library portal');
+  });
+
+  it('takes no look-alike from another extension and no organisation nested in a role', () => {
+    const otherExtension =
+      '<md:Extensions><x:Thing xmlns:x="urn:example:x"><x:DisplayName>Not the name</x:DisplayName></x:Thing></md:Extensions>';
+    expect(entityDisplayNameFromMetadata(entity(otherExtension), 'saml_sp')).toBeUndefined();
+    const idpWithOrganization =
+      uiInfo('Campus IdP') +
+      '<md:Organization><md:OrganizationName xml:lang="en">IdP org</md:OrganizationName></md:Organization>';
+    expect(
+      entityDisplayNameFromMetadata(entity('', idpWithOrganization), 'saml_sp')
+    ).toBeUndefined();
+  });
+
+  it('is undefined when the metadata names nothing, and for text that is no entity', () => {
+    expect(entityDisplayNameFromMetadata(entity(''), 'saml_sp')).toBeUndefined();
+    expect(entityDisplayNameFromMetadata('<not-xml', 'saml_sp')).toBeUndefined();
   });
 });
