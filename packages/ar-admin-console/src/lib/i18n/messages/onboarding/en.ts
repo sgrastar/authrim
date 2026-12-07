@@ -63,7 +63,7 @@ export const enOnboarding: Record<keyof typeof jaOnboarding, string> = {
 	'ob.theme.s4.body': 'Here you change the background picture and the logo.',
 	'ob.theme.s4.action': 'Open this tab.',
 	'ob.theme.s5.title': 'Choose a background',
-	'ob.theme.s5.body': 'As a try, pick a background picture you like from the presets.',
+	'ob.theme.s5.body': 'To try it out, pick a background picture you like from the presets.',
 	'ob.theme.s5.action': 'Open the presets with this button and choose a picture.',
 	'ob.theme.s5.fallback': 'The background picture is set under the light tab. Open this tab.',
 	'ob.theme.name.title': 'Name the theme',
@@ -73,7 +73,7 @@ export const enOnboarding: Record<keyof typeof jaOnboarding, string> = {
 	'ob.theme.name.fallback': 'This button lets you change the name. To keep it, just press Next.',
 	'ob.theme.s6.title': 'Save',
 	'ob.theme.s6.body':
-		'Change anything else you like. What you change shows in the preview at once.',
+		'Change anything else you like. What you change shows in the preview immediately.',
 	'ob.theme.s6.action': 'Press Save when you are done.',
 	'ob.theme.apply.title': 'Apply it to the sign-in screen',
 	'ob.theme.apply.body':
@@ -142,9 +142,9 @@ export const enOnboarding: Record<keyof typeof jaOnboarding, string> = {
 	'ob.secondFactor.keys.bodyBlocked':
 		'Besides signing in with a passkey, important operations such as rotating a key or changing an administrator’s role ask for one more way to prove who you are. You manage it in this box. Right now nothing new can be registered from it (the period for registering has passed, or a recovery is pending).',
 	'ob.secondFactor.add.bodyBlocked':
-		'This box shows no registration button right now, so you cannot practise registering a second factor here.',
+		'This box shows no registration button right now, so you cannot practice registering a second factor here.',
 	'ob.secondFactor.add.actionBlocked':
-		'Close the guide. You can mark this item as done by hand from the list.',
+		'Close the guide. You can mark this item as done manually from the list.',
 
 	'ob.steps.label': 'Steps of {name}',
 	'ob.steps.progress': 'Progress of {name}',

@@ -81,7 +81,7 @@ export const enCompliance: Record<keyof typeof jaCompliance, string> = {
 	'cmp.review.status.pending': 'Pending',
 	'cmp.review.status.in_progress': 'In progress',
 	'cmp.review.status.completed': 'Completed',
-	'cmp.review.status.cancelled': 'Cancelled',
+	'cmp.review.status.cancelled': 'Canceled',
 	'cmp.review.overdue': 'Overdue',
 	'cmp.review.decided': 'Decided',
 	'cmp.review.started': 'Started',
@@ -124,7 +124,7 @@ export const enCompliance: Record<keyof typeof jaCompliance, string> = {
 	'cmp.loadMore': 'Load more',
 	'cmp.complete': 'Complete and apply revocations',
 	'cmp.complete.desc':
-		'Revoked access is removed now (role, group membership or the account). Each revocation is applied once, and one that stops part way is finished when you complete again.',
+		'Revoked access is removed now (role, group membership or the account). Each revocation is applied once, and one that stops partway is finished when you complete again.',
 	'cmp.complete.confirm': 'Apply the revocations and complete this review?',
 	'cmp.complete.undecided': 'Decide every item first ({count} left).',
 	'cmp.completed': 'Review completed. Revocations applied: {applied}.',
@@ -135,8 +135,8 @@ export const enCompliance: Record<keyof typeof jaCompliance, string> = {
 	'cmp.cancelReview.confirm':
 		'Cancel this review? Its decisions are kept, and nothing more is revoked.',
 	'cmp.cancelReview.blocked':
-		'This review cannot be cancelled: some revocations have started or been applied.',
-	'cmp.cancelled': 'Review cancelled.',
+		'This review cannot be canceled: some revocations have started or been applied.',
+	'cmp.cancelled': 'Review canceled.',
 	'cmp.cancelFailed': 'Could not cancel the review.',
 	'cmp.keepGoing': 'Keep the review',
 

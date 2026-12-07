@@ -13,7 +13,7 @@ const translation = {
 	account_guestCode: 'Doğrulama kodu',
 	account_guestConfirm: 'Kaydı tamamla',
 	account_guestPending:
-		'Kayıt işleniyor. Tamamlanıp tamamlanmadığını kontrol etmek için yeniden deneyebilirsiniz.',
+		'Kayıt devam ediyor. Tamamlanıp tamamlanmadığını kontrol etmek için tekrar deneyin.',
 	account_guestRetry: 'Yeniden dene',
 	account_guestError: 'Kayıt tamamlanamadı. Doğrulama kodunu kontrol edin veya tekrar deneyin.',
 	account_guestCollision:
@@ -82,11 +82,12 @@ const translation = {
 	account_loadFailed: 'Hesap verileri yüklenemedi',
 	account_refresh: 'Yenile',
 	account_reauth: 'Yeniden doğrulama',
-	account_reauthRequired: 'Son bir doğrulama gereklidir. Yeniden doğrulayın ve tekrar deneyin.',
+	account_reauthRequired:
+		'Yakın zamanda oturum açmış olmanız gerekiyor. Kimliğinizi doğrulayın ve tekrar deneyin.',
 	account_reauthTitle: 'Yeniden doğrulama',
 	account_reauthDescription:
 		'Güvenlik açısından hassas olan bu operasyonla devam etmeden önce kimliğinizi doğrulayın.',
-	account_reauthWithPasskey: 'Passkey ile yeniden doğrulama',
+	account_reauthWithPasskey: 'Geçiş anahtarıyla yeniden doğrula',
 	account_reauthWithEmailCode: 'E-posta kodu ile yeniden doğrulama',
 	account_reauthEmailCodeSent: 'Doğrulama kodu {email} adresine gönderildi.',
 	account_reauthEmailCodePlaceholder: '6 basamaklı kod',
@@ -136,16 +137,17 @@ const translation = {
 	account_operationSocialUnlinked: 'Harici hesap bağlantısı kaldırıldı',
 	account_passkeyUnsupported: 'Bu tarayıcı geçiş anahtarı kaydını desteklemiyor.',
 	account_passkeyRegistrationCancelled:
-		'Passkey kayıtları iptal edildi veya sona erdi. Lütfen tekrar deneyin.',
+		'Geçiş anahtarı kaydı iptal edildi veya zaman aşımına uğradı. Lütfen tekrar deneyin.',
 	account_passkeyAlreadyRegistered: 'Bu kimlik zaten bu hesap için kayıtlı.',
-	account_passkeyRegistrationInterrupted: 'Passkey kayıtları kesildi. Lütfen tekrar deneyin.',
+	account_passkeyRegistrationInterrupted:
+		'Geçiş anahtarı kaydı kesintiye uğradı. Lütfen tekrar deneyin.',
 	account_passkeyAuthenticatorUnsupported:
 		'Bu kimlik doğrulayıcı geçiş anahtarı gereksinimlerini karşılamıyor. Başka bir kimlik doğrulayıcı deneyin.',
 	account_passkeyAuthenticatorUnavailable:
-		'Kimlik doğrulayıcısı Passkey kayıtlarını tamamlayamadı. Tekrar deneyin ya da başka bir doğrulama cihazı kullanın.',
+		'Kimlik doğrulayıcı, geçiş anahtarı kaydını tamamlayamadı. Tekrar deneyin veya başka bir kimlik doğrulayıcı kullanın.',
 	account_passkeyConfigurationError:
-		'Bu site için Passkey kayıtları mevcut değil. Sorun devam ederse destekle iletişime geçin.',
-	account_passkeyRegistrationFailed: 'Passkey kayıt başarısız oldu. Lütfen tekrar deneyin.',
+		'Bu site için geçiş anahtarı kaydı kullanılamıyor. Sorun devam ederse destekle iletişime geçin.',
+	account_passkeyRegistrationFailed: 'Geçiş anahtarı kaydı başarısız oldu. Lütfen tekrar deneyin.',
 	account_totp: 'Doğrulama uygulamaları',
 	account_totpName: 'Kimlik doğrulama uygulamasının adı',
 	account_totpDefaultName: 'Doğrulama uygulaması',
@@ -167,7 +169,7 @@ const translation = {
 	account_reauthTotpCodePlaceholder: '6 veya 8 rakamlı kod',
 	account_actionFailed: 'Operasyon başarısız oldu.',
 	account_remainingLoginMethodRequired: 'Bu yöntemi silmeden önce başka bir giriş yöntemi ekleyin.',
-	account_activityIncomplete: 'Etkinlik sonuçları eksik. Lütfen daha sonra tekrar deneyin.',
+	account_activityIncomplete: 'Tüm etkinlikler yüklenemedi. Lütfen daha sonra tekrar deneyin.',
 	account_activityLoadMore: 'Önceki etkinlikleri yükle',
 	account_activityTitle: 'Etkinlik',
 	account_operationNameUpdated: 'Ad güncellendi',
@@ -243,7 +245,7 @@ const translation = {
 	account_consentWithdrawConfirmStatement:
 		'{name} için kabulünüzü geri çekmek istiyor musunuz? Zorunluysa bir sonraki girişinizde yeniden kabul etmeniz istenecek.',
 	account_consentWithdrawn: 'Onay geri çekildi.',
-	account_consentWithdrawGone: 'Bu onay artık yok. Liste yenilendi.',
+	account_consentWithdrawGone: 'Bu onay artık etkin değil. Liste yenilendi.',
 	account_consentWithdrawFailed: 'Onay geri çekilemedi. Tekrar deneyin.',
 	login_title: 'Tekrar hoş geldiniz',
 	login_subtitle: 'Hesabınıza giriş yapın',
@@ -276,12 +278,12 @@ const translation = {
 	login_errorDirectoryUnmapped: 'Bu dizin hesabı bir Authrim kullanıcısı ile bağlantılı değildir',
 	login_errorDirectoryFailed: 'Dizine giriş başarısız oldu',
 	login_orContinueWith: 'Ya da devam et',
-	login_continueWith: '{provider} ile devam edin.',
+	login_continueWith: '{provider} ile devam et',
 	login_humanVerificationLoading: 'Güvenlik kontrolü yükleniyor...',
 	login_humanVerificationLoadFailed:
-		'Güvenlik kontrolü yüklenemedi. Sayfayı yeniden yükle ve tekrar dene.',
+		'Güvenlik kontrolü yüklenemedi. Sayfayı yenileyin ve tekrar deneyin.',
 	login_humanVerificationUnavailable:
-		'İnsan doğrulaması şu anda kullanılamıyor. Lütfen yöneticinizle iletişime geçin.',
+		'Güvenlik kontrolü şu anda kullanılamıyor. Yöneticinizle iletişime geçin.',
 	login_noMethodsAvailable:
 		'Bu kuruluş için hiçbir kimlik doğrulama yöntemi etkinleştirilmemiş. Yöneticinizle iletişime geçin.',
 	login_passkeyPreparing: 'Geçiş anahtarıyla kimlik doğrulama hazırlanıyor…',
@@ -296,7 +298,7 @@ const translation = {
 	login_directoryVerificationCodeSent: 'Doğrulama kodu {email} adresine gönderildi.',
 	login_directoryMigrationPasskeyName: 'Dizin geçiş anahtarı',
 	login_metaDescription:
-		'Kullanılabilir bir anahtar, e-posta kodu veya başka bir yöntemle giriş yapın.',
+		'Geçiş anahtarı, e-posta kodu veya kullanılabilir başka bir yöntemle giriş yapın.',
 	runtime_screenUnavailable:
 		'Bu adım için hiçbir ekran yapılandırılmamış. Yöneticinizle iletişime geçin.',
 	discover_pageTitle: 'Kuruluşunuzu seçin',
@@ -332,14 +334,14 @@ const translation = {
 	header_login: 'Giriş yap',
 	header_logout: 'Çıkış yap',
 	logout_completeTitle: 'Çıkış yaptınız',
-	logout_completeDescription: 'Oturumunuz güvenli bir şekilde sona erdi.',
+	logout_completeDescription: 'Oturumunuz sona erdi.',
 	landing_metaDescription:
-		'Authrim — Cloudflare Workers ile geliştirilmiş modern bir OpenID Connect sağlayıcısı.',
+		'Authrim, Cloudflare Workers üzerine kurulmuş bir OpenID Connect sağlayıcısıdır.',
 	landing_providerBadge: 'OpenID Connect sağlayıcısı',
 	landing_signedInAs: 'Giriş yapılan hesap:',
 	register_title: 'Hesabınızı oluşturun',
-	register_subtitle: 'Authrim ile başla.',
-	register_createWithPasskey: 'Passkey ile hesap oluştur',
+	register_subtitle: 'Authrim ile başlayın',
+	register_createWithPasskey: 'Geçiş anahtarıyla hesap oluştur',
 	register_sendCode: 'E-posta ile kod gönder',
 	register_createWithTotp: 'Kimlik doğrulama uygulaması ile kaydolun',
 	register_totpSetupTitle: 'Kimlik doğrulama uygulamasını kur',
@@ -362,7 +364,7 @@ const translation = {
 	emailCode_title: 'E-postanızı kontrol edin',
 	emailCode_subtitle: 'Şu adrese doğrulama kodu gönderdik:',
 	emailCode_instructions:
-		'E-posta adresinden 6 rakamlı kodu girin. Kodun ne kadar geçerli olduğu e-postada yazıyor.',
+		'E-postanızdaki 6 haneli kodu girin. Kodun ne zaman sona ereceğini e-postadan kontrol edin.',
 	emailCode_codeLabel: 'Doğrulama kodu',
 	emailCode_verifyButton: 'Doğrula',
 	emailCode_resendButton: 'Kodu yeniden gönder',
@@ -410,7 +412,7 @@ const translation = {
 	statement_pageExternal: 'Bu belge başka bir sitede yayımlanmıştır.',
 	statement_pageNotFound: 'Bu metin bulunamadı.',
 	statement_pageUnavailable: 'Metin yüklenemedi. Daha sonra tekrar deneyin.',
-	consent_item_version_updated: '{oldVersion} → {newVersion} olarak güncellendi',
+	consent_item_version_updated: '{oldVersion} sürümünden {newVersion} sürümüne güncellendi',
 	consent_item_required_badge: 'Gerekli',
 	consent_item_optional_badge: 'İsteğe bağlı',
 	consent_item_processing_purpose: 'İşleme amacı',
@@ -419,7 +421,7 @@ const translation = {
 	consent_release_saml_nameid: 'Bu hizmet için tanımlayıcınız',
 	consent_release_saml_nameid_email: 'E-posta adresiniz (bu hizmetteki tanımlayıcınız olarak)',
 	consent_release_hint:
-		'Zorunlu olarak işaretlenen öğeler, izin verirseniz her zaman paylaşılır. Paylaşmak istemediğiniz isteğe bağlı öğelerin işaretini kaldırın.',
+		'Gerekli olarak işaretlenen öğeler devam ettiğinizde her zaman paylaşılır. Paylaşmak istemediğiniz isteğe bağlı öğelerin işaretini kaldırın.',
 	consent_release_purpose: 'Amaç',
 	consent_release_deferred: '(onaydan sonra oluşturulur)',
 	consent_release_carried_hint:
@@ -447,7 +449,7 @@ const translation = {
 	consent_delete_account_link: 'Hesap silinmesini talep edin',
 	consent_block_message:
 		'Devam etmek için gerekli tüm onay maddelerini kabul etmelisiniz. Kabul etmiyorsanız hesabınızın silinmesini isteyebilirsiniz.',
-	error_title: 'Hay aksi! Bir şeyler ters gitti.',
+	error_title: 'Bir şeyler ters gitti',
 	error_subtitle: 'İsteğiniz işlenirken bir hata oluştu.',
 	error_contactSupport: 'Bu sorun devam ederse, lütfen destekle iletişime geçin.',
 	error_errorCode: 'Hata kodu',
@@ -524,7 +526,7 @@ const translation = {
 	ciba_errorNoLongerWaiting: 'Yanıtın doğrulanamadı, ancak bu istek artık beklemiyor.',
 	reauth_title: 'Kimliğinizi doğrulayın',
 	reauth_subtitle: 'Güvenliğiniz için devam etmeden önce kimliğinizi yeniden doğrulayın.',
-	reauth_verifyWithPasskey: 'Passkey ile doğrulama',
+	reauth_verifyWithPasskey: 'Geçiş anahtarıyla doğrula',
 	reauth_verifyWithEmailCode: 'E-posta koduyla doğrula',
 	reauth_verifyWithTotp: 'Doğrulama uygulaması ile doğrulama',
 	callback_title: 'Giriş yapılıyor',
@@ -559,7 +561,7 @@ const translation = {
 		'Doğrulama sırasında bir hata oluştu. Lütfen tekrar deneyin.',
 	login_extError_reauthNotProven_title: 'Oturum açma doğrulanmadı',
 	login_extError_reauthNotProven_message:
-		'Oturum açma sağlayıcınız yeniden oturum açtığınızı doğrulamadı. Yeniden oturum açın veya başka bir yöntem seçin.',
+		'Kimlik sağlayıcınız yeni bir oturum açma işlemini doğrulamadı. Tekrar giriş yapmayı deneyin veya başka bir yöntem seçin.',
 	login_extError_default_title: 'Doğrulama hatası',
 	login_extError_default_message: 'Dış doğrulama sırasında bir hata oluştu.',
 	login_signingInTo: 'Giriş yapılan uygulama:',

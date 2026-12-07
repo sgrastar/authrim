@@ -50,7 +50,7 @@ const completion = {
 	emailCode_title: 'Consultez votre messagerie',
 	emailCode_subtitle: 'Nous avons envoyé un code de vérification à',
 	emailCode_instructions:
-		"Saisissez le code à 6 chiffres reçu par e-mail. L'e-mail indique sa durée de validité.",
+		'Saisissez le code à 6 chiffres reçu par e-mail. Consultez l’e-mail pour savoir quand le code expire.',
 	emailCode_codeLabel: 'Code de vérification',
 	emailCode_resendSuccess: 'Code envoyé',
 	emailCode_success: 'Vérification terminée. Redirection en cours...',
@@ -75,7 +75,7 @@ const completion = {
 	consent_trustedClient: 'Application approuvée',
 	consent_items_optional_title: 'Consentements facultatifs',
 	consent_item_view_document: 'Afficher le document',
-	consent_item_version_updated: 'Version mise à jour : {oldVersion} → {newVersion}',
+	consent_item_version_updated: 'Mis à jour de {oldVersion} à {newVersion}',
 	consent_item_required_badge: 'Obligatoire',
 	consent_item_optional_badge: 'Facultatif',
 	consent_item_processing_purpose: 'Finalité du traitement',
@@ -84,7 +84,7 @@ const completion = {
 	consent_release_saml_nameid: 'Votre identifiant pour ce service',
 	consent_release_saml_nameid_email: 'Votre adresse e-mail (comme identifiant pour ce service)',
 	consent_release_hint:
-		'Les éléments marqués comme obligatoires sont toujours partagés si vous autorisez. Décochez les éléments facultatifs que vous ne souhaitez pas partager.',
+		'Les éléments marqués Obligatoire sont toujours partagés lorsque vous continuez. Décochez les éléments facultatifs que vous ne souhaitez pas partager.',
 	consent_release_purpose: 'Finalité',
 	consent_release_deferred: '(généré après votre accord)',
 	consent_release_carried_hint:
@@ -112,7 +112,7 @@ const completion = {
 	consent_delete_account_link: 'Demander la suppression du compte',
 	consent_block_message:
 		'Vous devez accepter tous les consentements obligatoires pour continuer. Si vous refusez, vous pouvez demander la suppression de votre compte.',
-	error_title: 'Oups ! Une erreur s’est produite',
+	error_title: 'Une erreur s’est produite',
 	error_subtitle: 'Une erreur est survenue lors du traitement de votre demande',
 	error_contactSupport: 'Si le problème persiste, contactez le support',
 	error_errorCode: 'Code d’erreur',

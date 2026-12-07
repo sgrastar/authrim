@@ -44,7 +44,7 @@ export const enPlatformProfiles: { [K in keyof typeof jaPlatformProfiles]: strin
 	'pp.page.saveFailed': 'Could not save',
 	'pp.page.conflict': 'Someone else changed it first. Reload and try again.',
 	'pp.page.notFound': 'This profile was not found',
-	'pp.page.noAccess': "You may not see the platform's profiles",
+	'pp.page.noAccess': "You do not have permission to view the platform's profiles",
 	'pp.page.loadFailed': 'Could not load',
 	'pp.page.overriding':
 		'{count} tenants keep a copy of this profile. Saving does not change their copies (each sees "Platform updated").',
@@ -56,5 +56,5 @@ export const enPlatformProfiles: { [K in keyof typeof jaPlatformProfiles]: strin
 	'pp.default.session': "The platform's Default session rules",
 	'pp.switches': 'What tenants may do',
 	'pp.switches.desc':
-		"Whether tenants may change the platform's profiles, add their own, and change their Default. Turning one off applies to every tenant at once."
+		"Whether tenants may change the platform's profiles, add their own, and change their Default. Turning one off applies to every tenant immediately."
 };

@@ -48,7 +48,7 @@ const completion = {
 	emailCode_title: 'Verifique seu e-mail',
 	emailCode_subtitle: 'Enviamos um código de verificação para',
 	emailCode_instructions:
-		'Digite o código de 6 dígitos recebido por e-mail. O e-mail informa por quanto tempo ele é válido.',
+		'Digite o código de 6 dígitos recebido por e-mail. Veja no e-mail quando o código expira.',
 	emailCode_codeLabel: 'Código de verificação',
 	emailCode_resendSuccess: 'Código enviado com sucesso',
 	emailCode_success: 'Verificação concluída. Redirecionando...',
@@ -73,7 +73,7 @@ const completion = {
 	consent_trustedClient: 'Aplicativo confiável',
 	consent_items_optional_title: 'Consentimentos opcionais',
 	consent_item_view_document: 'Ver documento',
-	consent_item_version_updated: 'Versão atualizada: {oldVersion} → {newVersion}',
+	consent_item_version_updated: 'Atualizado de {oldVersion} para {newVersion}',
 	consent_item_required_badge: 'Obrigatório',
 	consent_item_optional_badge: 'Opcional',
 	consent_item_processing_purpose: 'Finalidade do processamento',
@@ -83,7 +83,7 @@ const completion = {
 	consent_release_saml_nameid_email:
 		'O seu endereço de e-mail (como identificador para este serviço)',
 	consent_release_hint:
-		'Os itens marcados como obrigatórios são sempre compartilhados se você permitir. Desmarque os itens opcionais que você não quer compartilhar.',
+		'Os itens marcados como Obrigatório são sempre compartilhados ao continuar. Desmarque os itens opcionais que você não quer compartilhar.',
 	consent_release_purpose: 'Finalidade',
 	consent_release_deferred: '(gerado após a sua permissão)',
 	consent_release_carried_hint:
@@ -111,7 +111,7 @@ const completion = {
 	consent_delete_account_link: 'Solicitar exclusão da conta',
 	consent_block_message:
 		'Você precisa aceitar todos os consentimentos obrigatórios para continuar. Caso não concorde, pode solicitar a exclusão da conta.',
-	error_title: 'Ops! Algo deu errado',
+	error_title: 'Algo deu errado',
 	error_subtitle: 'Ocorreu um erro ao processar sua solicitação',
 	error_contactSupport: 'Se o problema continuar, entre em contato com o suporte',
 	error_errorCode: 'Código do erro',

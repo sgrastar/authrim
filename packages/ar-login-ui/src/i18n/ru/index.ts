@@ -30,7 +30,7 @@ const ru = createTranslation({
 	account_guestCode: 'Код подтверждения',
 	account_guestConfirm: 'Завершить регистрацию',
 	account_guestPending:
-		'Регистрация выполняется. Повторите попытку, чтобы проверить её завершение.',
+		'Регистрация ещё выполняется. Повторите попытку, чтобы проверить, завершилась ли она.',
 	account_guestRetry: 'Повторить',
 	account_guestError:
 		'Не удалось завершить регистрацию. Проверьте код подтверждения или повторите попытку.',
@@ -83,7 +83,7 @@ const ru = createTranslation({
 	account_loadFailed: 'Не удалось загрузить данные учётной записи',
 	account_refresh: 'Обновить',
 	account_reauth: 'Пройти проверку снова',
-	account_reauthRequired: 'Требуется недавняя проверка. Пройдите её снова и повторите попытку.',
+	account_reauthRequired: 'Требуется недавний вход. Подтвердите личность и повторите попытку.',
 	account_reauthTitle: 'Повторная проверка',
 	account_reauthDescription: 'Подтвердите личность перед выполнением этой важной операции.',
 	account_reauthWithPasskey: 'Подтвердить с помощью Passkey',
@@ -169,7 +169,7 @@ const ru = createTranslation({
 	account_reauthTotpCodePlaceholder: '6- или 8-значный код',
 	account_actionFailed: 'Не удалось выполнить операцию',
 	account_remainingLoginMethodRequired: 'Добавьте другой способ входа перед удалением этого.',
-	account_activityIncomplete: 'Результаты активности неполные. Повторите попытку позже.',
+	account_activityIncomplete: 'Не удалось загрузить всю активность. Повторите попытку позже.',
 	account_activityLoadMore: 'Загрузить более раннюю активность',
 	account_activityTitle: 'Активность',
 	account_operationNameUpdated: 'Имя изменено',
@@ -244,7 +244,7 @@ const ru = createTranslation({
 	account_consentWithdrawConfirmStatement:
 		'Отозвать ваше согласие с «{name}»? Если оно обязательно, при следующем входе вас снова попросят согласиться.',
 	account_consentWithdrawn: 'Согласие отозвано.',
-	account_consentWithdrawGone: 'Этого согласия уже нет. Список обновлён.',
+	account_consentWithdrawGone: 'Это согласие больше не действует. Список обновлён.',
 	account_consentWithdrawFailed: 'Не удалось отозвать согласие. Повторите попытку.',
 	login_title: 'С возвращением',
 	login_subtitle: 'Войдите в свою учётную запись',
@@ -280,9 +280,9 @@ const ru = createTranslation({
 	login_continueWith: 'Продолжить через {provider}',
 	login_humanVerificationLoading: 'Загрузка проверки безопасности...',
 	login_humanVerificationLoadFailed:
-		'Не удалось загрузить проверку. Обновите страницу и повторите попытку.',
+		'Не удалось загрузить проверку безопасности. Обновите страницу и повторите попытку.',
 	login_humanVerificationUnavailable:
-		'Проверка на человека сейчас недоступна. Обратитесь к администратору.',
+		'Проверка безопасности сейчас недоступна. Обратитесь к администратору.',
 	login_noMethodsAvailable:
 		'Для этой организации не включён ни один способ аутентификации. Обратитесь к администратору.',
 	login_passkeyPreparing: 'Подготовка проверки с Passkey.',
@@ -315,13 +315,13 @@ const ru = createTranslation({
 	discover_error_manualRequired:
 		'Не удалось определить организацию автоматически. Введите код или идентификатор.',
 	discover_error_invitationUnresolved: 'Не удалось обработать приглашение.',
-	discover_error_resolveFailed: 'Не удалось определить организацию',
+	discover_error_resolveFailed: 'Не удалось определить организацию.',
 	header_signUp: 'Регистрация',
 	header_login: 'Войти',
 	header_logout: 'Выйти',
 	logout_completeTitle: 'Вы вышли из системы',
-	logout_completeDescription: 'Ваш сеанс был безопасно завершён.',
-	landing_metaDescription: 'Authrim — современный провайдер OpenID Connect на Cloudflare Workers.',
+	logout_completeDescription: 'Ваш сеанс завершён.',
+	landing_metaDescription: 'Authrim — провайдер OpenID Connect на Cloudflare Workers.',
 	landing_providerBadge: 'Провайдер OpenID Connect',
 	register_title: 'Создайте учётную запись',
 	register_subtitle: 'Начните работу с Authrim',
@@ -342,12 +342,16 @@ const ru = createTranslation({
 	register_passkeyVerifying: 'Проверка результата регистрации.',
 	consent_privacyPolicy: 'Политика конфиденциальности',
 	consent_termsOfService: 'Условия использования',
+	emailCode_instructions: 'Введите 6-значный код из письма. Срок действия кода указан в письме.',
 	emailCode_errorInvalid: 'Код недействителен или истёк',
 	emailCode_verifyButton: 'Проверить',
 	emailCode_resendButton: 'Отправить код снова',
 	emailCode_resendTimer: 'Повторная отправка через {seconds} с',
 	emailCode_digitLabel: 'Цифра {position} из 6',
 	consent_items_required_title: 'Обязательные согласия',
+	consent_item_version_updated: 'Обновлено с {oldVersion} до {newVersion}',
+	consent_release_hint:
+		'Пункты с отметкой «Обязательно» всегда передаются при продолжении. Снимите отметку с необязательных пунктов, которые вы не хотите передавать.',
 	error_invalid_request: 'Отсутствует обязательный параметр или запрос имеет неверный формат',
 	error_access_denied: 'Вы отклонили запрос авторизации',
 	error_server_error: 'На сервере авторизации произошла непредвиденная ошибка',
@@ -376,17 +380,17 @@ const ru = createTranslation({
 		'Во время аутентификации произошла ошибка. Повторите попытку.',
 	login_extError_reauthNotProven_title: 'Вход не подтверждён',
 	login_extError_reauthNotProven_message:
-		'Ваш поставщик входа не подтвердил, что вы вошли снова. Войдите снова или выберите другой способ.',
+		'Ваш поставщик удостоверений не подтвердил новый вход. Попробуйте войти снова или выберите другой способ.',
 	login_extError_default_title: 'Ошибка аутентификации',
 	login_extError_default_message: 'Во время внешней аутентификации произошла ошибка.',
 	lite_javascriptRequired:
 		'Эта страница выполняет проверку безопасности в вашем браузере. Включите JavaScript и перезагрузите страницу.',
 	lite_passkeyUnsupported:
-		'Этот браузер не может использовать ключ доступа здесь. Выберите другой способ входа.',
+		'Этот браузер не поддерживает Passkey на этой странице. Выберите другой способ входа.',
 	lite_socialStarted:
 		'Вход через внешнюю учётную запись начат с этой страницы. Чтобы войти другим способом, начните заново.',
 	lite_passkeyFailed:
-		'Вход с ключом доступа не завершён. Попробуйте ещё раз или выберите другой способ входа.',
+		'Вход с Passkey не завершён. Попробуйте ещё раз или выберите другой способ входа.',
 	lite_provisioningWait:
 		'Ваша учётная запись настраивается. Подождите немного и выберите «Продолжить».',
 	lite_provisioningFailed: 'Не удалось настроить учётную запись. Начните заново.',

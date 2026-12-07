@@ -12,7 +12,7 @@ const it = createTranslation({
 	account_guestPasskey: 'Registrati con una passkey',
 	account_guestCode: 'Codice di verifica',
 	account_guestConfirm: 'Conferma registrazione',
-	account_guestPending: 'Registrazione in corso. Puoi riprovare per verificarne il completamento.',
+	account_guestPending: 'Registrazione in corso. Riprova per verificare se è terminata.',
 	account_guestRetry: 'Riprova',
 	account_guestError:
 		'Impossibile completare la registrazione. Controlla il codice di verifica o riprova.',
@@ -82,7 +82,7 @@ const it = createTranslation({
 	account_loadFailed: 'Impossibile caricare i dati dell’account',
 	account_refresh: 'Aggiorna',
 	account_reauth: 'Autenticati di nuovo',
-	account_reauthRequired: 'È necessaria un’autenticazione recente. Autenticati di nuovo e riprova.',
+	account_reauthRequired: 'È richiesto un accesso recente. Verifica la tua identità e riprova.',
 	account_reauthTitle: 'Nuova autenticazione',
 	account_reauthDescription:
 		'Conferma la tua identità prima di proseguire con questa operazione sensibile.',
@@ -168,7 +168,7 @@ const it = createTranslation({
 	account_actionFailed: 'Operazione non riuscita',
 	account_remainingLoginMethodRequired:
 		'Aggiungi un altro metodo di accesso prima di eliminare questo.',
-	account_activityIncomplete: 'I risultati delle attività sono incompleti. Riprova più tardi.',
+	account_activityIncomplete: 'Impossibile caricare tutte le attività. Riprova più tardi.',
 	account_activityLoadMore: 'Carica attività precedenti',
 	account_activityTitle: 'Attività',
 	account_operationNameUpdated: 'Nome modificato',
@@ -243,7 +243,7 @@ const it = createTranslation({
 	account_consentWithdrawConfirmStatement:
 		'Revocare la tua accettazione di {name}? Se è obbligatoria, ti verrà chiesto di accettarla di nuovo al prossimo accesso.',
 	account_consentWithdrawn: 'Il consenso è stato revocato.',
-	account_consentWithdrawGone: "Questo consenso non esiste più. L'elenco è stato aggiornato.",
+	account_consentWithdrawGone: 'Questo consenso non è più attivo. L’elenco è stato aggiornato.',
 	account_consentWithdrawFailed: 'Impossibile revocare il consenso. Riprova.',
 	login_title: 'Bentornato',
 	login_subtitle: 'Accedi al tuo account',
@@ -281,7 +281,7 @@ const it = createTranslation({
 	login_humanVerificationLoadFailed:
 		'Impossibile caricare il controllo di sicurezza. Ricarica la pagina e riprova.',
 	login_humanVerificationUnavailable:
-		'La verifica umana non è al momento disponibile. Contatta il tuo amministratore.',
+		'Il controllo di sicurezza non è al momento disponibile. Contatta l’amministratore.',
 	login_noMethodsAvailable:
 		'Nessun metodo di autenticazione è attivo per questa organizzazione. Contatta l’amministratore.',
 	login_passkeyPreparing: 'Preparazione dell’autenticazione con passkey.',
@@ -327,14 +327,13 @@ const it = createTranslation({
 	discover_error_manualRequired:
 		'Impossibile identificare automaticamente la tua organizzazione. Inserisci il codice o l’identificativo.',
 	discover_error_invitationUnresolved: 'Impossibile elaborare l’invito.',
-	discover_error_resolveFailed: 'Impossibile identificare l’organizzazione',
+	discover_error_resolveFailed: 'Impossibile identificare l’organizzazione.',
 	header_signUp: 'Registrati',
 	header_login: 'Accedi',
 	header_logout: 'Esci',
 	logout_completeTitle: 'Hai effettuato la disconnessione',
-	logout_completeDescription: 'La sessione è terminata in modo sicuro.',
-	landing_metaDescription:
-		'Authrim - Un moderno provider OpenID Connect basato su Cloudflare Workers.',
+	logout_completeDescription: 'La sessione è terminata.',
+	landing_metaDescription: 'Authrim è un provider OpenID Connect basato su Cloudflare Workers.',
 	landing_providerBadge: 'Provider OpenID Connect',
 	landing_signedInAs: 'Accesso effettuato come',
 	register_title: 'Crea il tuo account',
@@ -362,7 +361,7 @@ const it = createTranslation({
 	emailCode_title: 'Controlla la tua email',
 	emailCode_subtitle: 'Abbiamo inviato un codice di verifica a',
 	emailCode_instructions:
-		"Inserisci il codice di 6 cifre ricevuto via email. L'email indica per quanto tempo è valido.",
+		'Inserisci il codice di 6 cifre ricevuto via email. Controlla nell’email quando scade.',
 	emailCode_codeLabel: 'Codice di verifica',
 	emailCode_verifyButton: 'Verifica',
 	emailCode_resendButton: 'Invia di nuovo il codice',
@@ -420,7 +419,7 @@ const it = createTranslation({
 	consent_release_saml_nameid_email:
 		'Il tuo indirizzo email (come identificativo per questo servizio)',
 	consent_release_hint:
-		'Le voci contrassegnate come obbligatorie vengono sempre condivise se consenti. Deseleziona le voci facoltative che non vuoi condividere.',
+		'Le voci contrassegnate come Obbligatorio vengono sempre condivise quando continui. Deseleziona le voci facoltative che non vuoi condividere.',
 	consent_release_purpose: 'Finalità',
 	consent_release_deferred: '(generato dopo il consenso)',
 	consent_release_carried_hint:
@@ -564,7 +563,7 @@ const it = createTranslation({
 		'Si è verificato un errore durante l’autenticazione. Riprova.',
 	login_extError_reauthNotProven_title: 'Accesso non confermato',
 	login_extError_reauthNotProven_message:
-		"Il tuo provider di accesso non ha confermato che hai effettuato di nuovo l'accesso. Accedi di nuovo o scegli un altro metodo.",
+		'Il tuo provider di identità non ha confermato un nuovo accesso. Prova ad accedere di nuovo o scegli un altro metodo.',
 	login_extError_default_title: 'Errore di autenticazione',
 	login_extError_default_message: 'Si è verificato un errore durante l’autenticazione esterna.',
 	login_signingInTo: 'Accesso a',

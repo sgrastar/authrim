@@ -40,7 +40,7 @@ export const enSettings: Record<keyof typeof jaSettings, string> = {
 	'set.section.tenantFinding.desc':
 		'How a visitor on the common entry finds their tenant, and what happens with one or several candidates. It applies to every tenant, and only platform administrators can change it.',
 	'set.section.tenantFinding.advanced':
-		'The shared sign-in address, skipping the search with one tenant, how e-mail is matched',
+		'The shared sign-in address, skipping the search with one tenant, how email is matched',
 	'set.section.discoveryScreen': 'The tenant-finding page',
 	'set.section.discoveryScreen.desc':
 		'What the common entry’s tenant-finding page says and looks like. Blank fields take the sign-in page’s values or the built-in wording.',
@@ -50,7 +50,7 @@ export const enSettings: Record<keyof typeof jaSettings, string> = {
 		'What the tenant-finding page offers. At least one is needed.',
 	'set.k.login-entry.selection_policy': 'When candidates are found',
 	'set.k.login-entry.selection_policy.desc':
-		'Once an e-mail address or the like yields tenant candidates, whether to go on at once or let the visitor choose.',
+		'Once an email address or the like yields tenant candidates, whether to proceed immediately or let the visitor choose.',
 	'set.k.login-entry.selection_policy.auto_if_single': 'Go on when there is one',
 	'set.k.login-entry.selection_policy.always_select': 'Always let them choose',
 	'set.k.login-entry.selection_policy.select_if_multiple': 'Let them choose only among several',
@@ -68,14 +68,14 @@ export const enSettings: Record<keyof typeof jaSettings, string> = {
 	'set.k.login-entry.skip_discovery_if_only_one_tenant': 'Skip the search with one tenant',
 	'set.k.login-entry.skip_discovery_if_only_one_tenant.desc':
 		'On, with exactly one active tenant the shared tenant-finding page is skipped and that tenant’s sign-in page opens.',
-	'set.k.login-entry.email_resolution_policy': 'How e-mail is matched',
+	'set.k.login-entry.email_resolution_policy': 'How email is matched',
 	'set.k.login-entry.email_resolution_policy.desc':
-		'How a tenant is found from an e-mail address. Applies only while the e-mail way is on.',
-	'set.k.login-entry.email_resolution_policy.exact_email_only': 'The exact e-mail address only',
+		'How a tenant is found from an email address. Applies only while the email method is on.',
+	'set.k.login-entry.email_resolution_policy.exact_email_only': 'The exact email address only',
 	'set.k.login-entry.email_resolution_policy.disabled': 'Not used',
 	'set.k.login-entry.override_enabled': 'Tenant override on',
 	'set.k.login-entry.override_enabled.desc':
-		'Set on a tenant, its own address uses the tenant’s values instead of the common entry’s behaviour. It means nothing at the platform.',
+		'Set on a tenant, its own address uses the tenant’s values instead of the common entry’s behavior. It means nothing at the platform.',
 	'set.k.tenant-discovery-ui.override_enabled': 'Tenant screen override on',
 	'set.k.tenant-discovery-ui.override_enabled.desc':
 		'Set on a tenant, the tenant-finding page shown for it uses the tenant’s own wording and look. It means nothing at the platform.',
@@ -84,7 +84,7 @@ export const enSettings: Record<keyof typeof jaSettings, string> = {
 		'On, the tenant-finding page opened on a tenant’s own address fills blank fields from that tenant’s sign-in page (theme, brand name, logo). The common entry has no sign-in page settings, so blank fields there get the built-in look.',
 	'set.k.tenant-discovery-ui.theme': 'Theme',
 	'set.k.tenant-discovery-ui.theme.desc':
-		'The colours of the tenant-finding page. Blank: inherited or the default.',
+		'The colors of the tenant-finding page. Blank: inherited or the default.',
 	'set.k.tenant-discovery-ui.theme.': 'Inherit / default',
 	'set.k.tenant-discovery-ui.theme.light': 'Light',
 	'set.k.tenant-discovery-ui.theme.dark': 'Dark',
@@ -104,7 +104,7 @@ export const enSettings: Record<keyof typeof jaSettings, string> = {
 	'set.k.tenant-discovery-ui.subtitle_text.desc': 'The explanation under the heading.',
 	'settings.notice.discoveryManualOnly.title': 'No way to type or pick a tenant',
 	'settings.notice.discoveryManualOnly.body':
-		'“Never decide automatically” does not choose a tenant from the e-mail address. Turn on the tenant code, the tenant slug or the list, or no one can reach their tenant.',
+		'“Never decide automatically” does not choose a tenant from the email address. Turn on the tenant code, the tenant slug or the list, or no one can reach their tenant.',
 	'set.section.adminSignIn': 'Admin sign-in',
 	'set.section.adminSignIn.desc':
 		'How long this tenant’s administrators stay signed in, and the checks asked before an operation.',
@@ -116,10 +116,10 @@ export const enSettings: Record<keyof typeof jaSettings, string> = {
 		'Applies to the administrators of every tenant. Only platform administrators can change it.',
 	'set.section.adminInvitationsPlatform': 'Admin invitation codes',
 	'set.section.adminInvitationsPlatform.desc':
-		'Whether an admin invitation’s code is handed to a machine instead of being e-mailed. Applies to every tenant. Only platform administrators can change it.',
+		'Whether an admin invitation’s code is handed to a machine instead of being emailed. Applies to every tenant. Only platform administrators can change it.',
 	'set.k.admin_invitations.code_handoff_enabled': 'Hand the invitation code to a trusted machine',
 	'set.k.admin_invitations.code_handoff_enabled.desc':
-		'On lets a machine credential that holds the dedicated permission create an admin invitation and receive its code in the API response instead of by e-mail. The invitee’s e-mail address is then not treated as verified. Invitations made from this console are still e-mailed. Turning it on asks for an extra identity check (step-up); turning it off does not.',
+		'On lets a machine credential that holds the dedicated permission create an admin invitation and receive its code in the API response instead of by email. The invitee’s email address is then not treated as verified. Invitations made from this console are still emailed. Turning it on asks for an extra identity check (step-up); turning it off does not.',
 	'set.section.machineAccessPlatform': 'Machine access to protected tenants',
 	'set.section.machineAccessPlatform.desc':
 		'Tenants that a machine credential with access to all tenants does not reach on its own. Applies to every tenant. Only platform administrators can change it.',
@@ -127,10 +127,10 @@ export const enSettings: Record<keyof typeof jaSettings, string> = {
 		'Tenants an all-tenants machine credential does not reach',
 	'set.k.machine_access.all_scope_excluded_tenants.desc':
 		'Tenant IDs separated by commas, for example the main tenant: default. A machine credential that reaches all tenants is refused for these tenants, unless the credential itself lists the tenant by name. Creating or deleting other tenants, the setup tool, this console and signed-in admins are not affected. Empty (the default) changes nothing. Taking a tenant off the list asks for an extra identity check (step-up); adding one does not. Machine access management gets stricter (platform principals are out of reach of such machines) from the moment a tenant is listed.',
-	'settings.notice.codeHandoff.title': 'Codes are handed over without e-mail',
+	'settings.notice.codeHandoff.title': 'Codes are handed over without email',
 	'settings.notice.codeHandoff.body':
 		'A machine with the permission receives the enrollment code directly. Turn this off when no automation needs it.',
-	'settings.stepUpCancelled': 'The identity check was cancelled. Some changes are still unsaved.',
+	'settings.stepUpCancelled': 'The identity check was canceled. Some changes are still unsaved.',
 	'set.k.session.ttl.admin_passkey': 'Sign-in length for administrators using a passkey',
 	'set.k.session.ttl.admin_passkey.desc':
 		'How long after signing in with a passkey an administrator is asked to sign in again.',
@@ -163,7 +163,7 @@ export const enSettings: Record<keyof typeof jaSettings, string> = {
 	'set.k.security.admin_keyring_dc_api.desc':
 		'Where the browser supports it, administrators present their Keyring credential through the Digital Credentials API instead of a QR code.',
 	'set.k.security.admin_last_resort_reenroll_window_seconds':
-		'Re-enrolment window after last-resort recovery',
+		'Re-enrollment window after last-resort recovery',
 	'set.k.security.admin_last_resort_reenroll_window_seconds.desc':
 		"After the last-resort recovery revoked an administrator's second factors, how long they may register a first one again with a passkey alone.",
 	'settings.json.object': 'Enter a JSON object (in braces { }).',
@@ -313,7 +313,7 @@ export const enSettings: Record<keyof typeof jaSettings, string> = {
 		'The period the number above is counted in (5 to 60 minutes). Once it passes, sending is allowed again.',
 	'set.section.failedSignIns': 'Failed sign-ins',
 	'set.section.failedSignIns.desc':
-		'Lock an account for a while after its password is entered wrongly too many times in a row, so it cannot be guessed.',
+		'Lock an account for a while after its password is entered incorrectly too many times in a row, so it cannot be guessed.',
 	'set.k.rate_limit.auth_max_failed_attempts': 'Failed attempts before locking',
 	'set.k.rate_limit.auth_max_failed_attempts.desc':
 		'Wrong passwords (directory sign-in) within 15 minutes after which the account is locked for the rest of those 15 minutes (3 to 20).',
@@ -326,12 +326,12 @@ export const enSettings: Record<keyof typeof jaSettings, string> = {
 	'set.k.rate_limit.totp_window': 'Period the attempts are counted in',
 	'set.k.rate_limit.totp_window.desc':
 		'The period the number above is counted in (1 to 60 minutes). Once it passes, attempts are allowed again.',
-	'set.k.rate_limit.email_tenant_hourly_max': 'E-mails per tenant per hour',
+	'set.k.rate_limit.email_tenant_hourly_max': 'Emails per tenant per hour',
 	'set.k.rate_limit.email_tenant_hourly_max.desc':
-		'How many e-mails one tenant can have sent in an hour, security notices and invitations included. Over the limit, the e-mails of that tenant are refused until the next hour. 0 turns the limit off. Platform setting; the default is 2000.',
-	'set.k.rate_limit.email_deployment_hourly_max': 'E-mails for the whole deployment per hour',
+		'How many emails one tenant can have sent in an hour, security notices and invitations included. Over the limit, the emails of that tenant are refused until the next hour. 0 turns the limit off. Platform setting; the default is 2000.',
+	'set.k.rate_limit.email_deployment_hourly_max': 'Emails for the whole deployment per hour',
 	'set.k.rate_limit.email_deployment_hourly_max.desc':
-		'How many e-mails the whole deployment can send in an hour, including those of the platform itself. Over the limit, e-mails are refused until the next hour. 0 turns the limit off. Platform setting; the default is 20000.',
+		'How many emails the whole deployment can send in an hour, including those of the platform itself. Over the limit, emails are refused until the next hour. 0 turns the limit off. Platform setting; the default is 20000.',
 	'set.section.introspection': 'Token introspection',
 	'set.section.introspection.desc':
 		'The answer a Resource Server gets when it asks whether a token is valid.',
@@ -349,7 +349,7 @@ export const enSettings: Record<keyof typeof jaSettings, string> = {
 		'A SCIM token cannot be created with a longer lifetime (one year at most). Tokens already issued are not changed.',
 	'set.k.assurance.scim_max_ial': 'Highest identity assurance level (IAL) SCIM may assert',
 	'set.k.assurance.scim_max_ial.desc':
-		'How high an identity assurance level an external system can state for a user over SCIM: 1 is IAL1 (no proofing), 2 is IAL2, 3 is IAL3. A request asserting a higher level is refused and changes nothing. It starts at 1, so SCIM cannot assert IAL2 or IAL3 until you raise it. Levels already recorded are not removed when you lower it. It does not limit what administrators record, the level given to accounts created by the organisation, or CSV imports.',
+		'How high an identity assurance level an external system can state for a user over SCIM: 1 is IAL1 (no proofing), 2 is IAL2, 3 is IAL3. A request asserting a higher level is refused and changes nothing. It starts at 1, so SCIM cannot assert IAL2 or IAL3 until you raise it. Levels already recorded are not removed when you lower it. It does not limit what administrators record, the level given to accounts created by the organization, or CSV imports.',
 	'set.page.enterprise': 'SAML',
 	'set.saml.tab.general': 'SAML in general',
 	'set.saml.tab.tenant': 'This tenant’s SAML',
@@ -476,23 +476,23 @@ export const enSettings: Record<keyof typeof jaSettings, string> = {
 
 	'set.k.tenant_capabilities.external_plugins': 'Tenants may use external plugins',
 	'set.k.tenant_capabilities.external_plugins.desc':
-		'Off: nothing executes from external plugins for tenants, and no one can enable one (platform administrators included). Tenants cannot change their credentials or plugin settings; platform administrators can still manage credentials and settings, but nothing runs for tenants. Built-in plugins (e-mail notifiers, CAPTCHA, TOTP) are not affected. Stopping execution is carried out tenant by tenant by a periodic job, so it can take several minutes or more with many tenants. A tenant backup restore does not restore external plugin installations. On by default.',
+		'Off: nothing executes from external plugins for tenants, and no one can enable one (platform administrators included). Tenants cannot change their credentials or plugin settings; platform administrators can still manage credentials and settings, but nothing runs for tenants. Built-in plugins (email notifiers, CAPTCHA, TOTP) are not affected. Stopping execution is carried out tenant by tenant by a periodic job, so it can take several minutes or more with many tenants. A tenant backup restore does not restore external plugin installations. On by default.',
 
 	'set.k.tenant_capabilities.bulk_jobs': 'Tenants may run bulk jobs',
 	'set.k.tenant_capabilities.bulk_jobs.desc':
 		'Off: neither tenants nor platform administrators can create bulk jobs (user import, bulk update, report generation, bulk organization members). Queued jobs do not start: they end as blocked and must be created again once it is back on. Existing jobs and their results stay readable. On by default.',
 
-	'set.k.tenant_capabilities.admin_sent_email': 'Tenant admins may have e-mail sent',
+	'set.k.tenant_capabilities.admin_sent_email': 'Tenant admins may have email sent',
 	'set.k.tenant_capabilities.admin_sent_email.desc':
-		'Off: an administrator of a tenant cannot make the deployment send e-mail on request: the send-email action for a user, sign-up invitations addressed to an e-mail address, admin invitations delivered by e-mail (create and resend) and the test e-mail of an e-mail provider plugin. Admin invitations whose code is handed back in the API response (code_delivery response) send no e-mail and are not affected, nor is e-mail of end-user flows (sign-in codes, verification). Platform administrators are exempt at the Admin API. On by default.',
+		'Off: an administrator of a tenant cannot make the deployment send email on request: the send-email action for a user, sign-up invitations addressed to an email address, admin invitations delivered by email (create and resend) and the test email of an email provider plugin. Admin invitations whose code is handed back in the API response (code_delivery response) send no email and are not affected, nor is email of end-user flows (sign-in codes, verification). Platform administrators are exempt at the Admin API. On by default.',
 
 	'set.k.tenant_capabilities.machine_credentials': 'Tenant admins may issue machine credentials',
 	'set.k.tenant_capabilities.machine_credentials.desc':
 		'Off: tenant administrators cannot issue new long-lived machine credentials: creating, rotating or re-enabling machine access principals and credentials (including changes of their permissions, tenants or validity), creating SCIM tokens, and creating or rotating Check API keys. Listing, revoking, disabling and deleting stay possible. Credentials already issued keep working until they are revoked or expire. Platform administrators are exempt at the Admin API. On by default.',
 
-	'set.k.tenant_capabilities.email_provider_config': 'Tenant admins may change the e-mail provider',
+	'set.k.tenant_capabilities.email_provider_config': 'Tenant admins may change the email provider',
 	'set.k.tenant_capabilities.email_provider_config.desc':
-		'Off: tenant administrators cannot change which provider or sender the tenant e-mail goes through: the tenant e-mail settings (provider order) and the configuration, reset and enabling of the built-in e-mail notifier plugins. Reading, and disabling a notifier plugin, stay possible. Platform administrators are exempt at the Admin API. On by default.',
+		'Off: tenant administrators cannot change which provider or sender the tenant email goes through: the tenant email settings (provider order) and the configuration, reset and enabling of the built-in email notifier plugins. Reading, and disabling a notifier plugin, stay possible. Platform administrators are exempt at the Admin API. On by default.',
 
 	'set.k.tenant_capabilities.directory_connectors':
 		'Tenant admins may configure directory connectors',

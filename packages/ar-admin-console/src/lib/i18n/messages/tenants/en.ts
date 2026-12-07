@@ -80,7 +80,7 @@ export const enTenants: Record<keyof typeof jaTenants, string> = {
 	'tn.toast.copied': '{name} created. It becomes active when the copy is done',
 	'tn.toast.deleted': 'Deletion of {name} started',
 
-	'tn.error.cancelled': 'Nothing was done: the identity check was cancelled',
+	'tn.error.cancelled': 'Nothing was done: the identity check was canceled',
 	'tn.error.defaultProtected': 'The deployment’s default tenant cannot be deleted',
 	'tn.error.invalid': 'Some values were not accepted.',
 	'tn.error.forbidden': 'You are not allowed to do this',
@@ -154,17 +154,17 @@ export const enTenants: Record<keyof typeof jaTenants, string> = {
 	'tn.prov.waiting_retry': 'Waiting to retry',
 	'tn.prov.blocked': 'Stopped (needs attention)',
 	'tn.prov.succeeded': 'Done',
-	'tn.prov.canceled': 'Cancelled',
+	'tn.prov.canceled': 'Canceled',
 	'tn.prov.kind.create': 'New tenant',
 	'tn.prov.kind.clone': 'Copy',
 
 	'tn.delete.title': 'Delete tenant',
 	'tn.delete.desc':
-		'Stops sign-in to the tenant at once and removes all its data: users, apps, settings and the rest. This cannot be undone.',
+		'Stops sign-in to the tenant immediately and removes all its data: users, apps, settings and the rest. This cannot be undone.',
 	'tn.delete.action': 'Delete tenant',
 	'tn.delete.confirmTitle': 'Delete {name}?',
 	'tn.delete.confirmBody':
-		'Sign-in to tenant “{id}” stops at once, and all its data is removed in the background. This cannot be undone. You will be asked to confirm your identity.',
+		'Sign-in to tenant “{id}” stops immediately, and all its data is removed in the background. This cannot be undone. You will be asked to confirm your identity.',
 	'tn.delete.defaultNote': 'The default tenant cannot be deleted.',
 
 	'tn.dom.title': 'Custom domains',

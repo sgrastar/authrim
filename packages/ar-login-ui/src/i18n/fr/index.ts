@@ -29,8 +29,7 @@ const fr = createTranslation({
 	account_guestPasskey: 'S’inscrire avec une Passkey',
 	account_guestCode: 'Code de vérification',
 	account_guestConfirm: 'Confirmer l’inscription',
-	account_guestPending:
-		'L’inscription est en cours. Vous pouvez réessayer pour vérifier qu’elle est terminée.',
+	account_guestPending: 'L’inscription est en cours. Réessayez pour vérifier si elle est terminée.',
 	account_guestRetry: 'Réessayer',
 	account_guestError:
 		'L’inscription n’a pas pu être finalisée. Contrôlez le code de vérification ou réessayez.',
@@ -85,7 +84,7 @@ const fr = createTranslation({
 	account_refresh: 'Actualiser',
 	account_reauth: 'Se réauthentifier',
 	account_reauthRequired:
-		'Une authentification récente est requise. Réauthentifiez-vous et réessayez.',
+		'Une connexion récente est requise. Vérifiez votre identité et réessayez.',
 	account_reauthTitle: 'Réauthentification',
 	account_reauthDescription:
 		'Confirmez votre identité avant de poursuivre cette opération sensible.',
@@ -172,7 +171,7 @@ const fr = createTranslation({
 	account_actionFailed: 'L’opération a échoué',
 	account_remainingLoginMethodRequired:
 		'Ajoutez une autre méthode de connexion avant de supprimer celle-ci.',
-	account_activityIncomplete: 'Les résultats de l’activité sont incomplets. Réessayez plus tard.',
+	account_activityIncomplete: 'Impossible de charger toute l’activité. Réessayez plus tard.',
 	account_activityLoadMore: 'Charger les activités plus anciennes',
 	account_activityTitle: 'Activité',
 	account_operationNameUpdated: 'Nom modifié',
@@ -251,7 +250,7 @@ const fr = createTranslation({
 	account_consentWithdrawConfirmStatement:
 		"Retirer votre accord pour {name} ? S'il est obligatoire, il vous sera redemandé à votre prochaine connexion.",
 	account_consentWithdrawn: 'Le consentement a été retiré.',
-	account_consentWithdrawGone: "Ce consentement n'existe plus. La liste a été actualisée.",
+	account_consentWithdrawGone: 'Ce consentement n’est plus actif. La liste a été actualisée.',
 	account_consentWithdrawFailed: 'Impossible de retirer le consentement. Réessayez.',
 	login_title: 'Ravi de vous revoir',
 	login_subtitle: 'Connectez-vous à votre compte',
@@ -289,7 +288,7 @@ const fr = createTranslation({
 	login_humanVerificationLoadFailed:
 		'Impossible de charger le contrôle. Rechargez la page et réessayez.',
 	login_humanVerificationUnavailable:
-		'La vérification humaine est actuellement indisponible. Contactez votre administrateur.',
+		'Le contrôle de sécurité est actuellement indisponible. Contactez votre administrateur.',
 	login_noMethodsAvailable:
 		'Aucune méthode d’authentification n’est activée pour cette organisation. Contactez votre administrateur.',
 	login_passkeyPreparing: 'Préparation de l’authentification par Passkey.',
@@ -323,14 +322,14 @@ const fr = createTranslation({
 	discover_error_manualRequired:
 		'Impossible d’identifier automatiquement l’organisation. Saisissez son code ou son identifiant.',
 	discover_error_invitationUnresolved: 'Impossible de traiter l’invitation.',
-	discover_error_resolveFailed: 'Impossible d’identifier l’organisation',
+	discover_error_resolveFailed: 'Impossible d’identifier l’organisation.',
 	header_signUp: 'Créer un compte',
 	header_login: 'Connexion',
 	header_logout: 'Déconnexion',
 	logout_completeTitle: 'Vous êtes déconnecté',
-	logout_completeDescription: 'Votre session a été fermée en toute sécurité.',
+	logout_completeDescription: 'Votre session est terminée.',
 	landing_metaDescription:
-		'Authrim — un fournisseur OpenID Connect moderne construit avec Cloudflare Workers.',
+		'Authrim est un fournisseur OpenID Connect développé sur Cloudflare Workers.',
 	landing_providerBadge: 'Fournisseur OpenID Connect',
 	register_title: 'Créez votre compte',
 	register_subtitle: 'Commencez avec Authrim',
@@ -388,17 +387,17 @@ const fr = createTranslation({
 		'Une erreur s’est produite pendant l’authentification. Réessayez.',
 	login_extError_reauthNotProven_title: 'Connexion non confirmée',
 	login_extError_reauthNotProven_message:
-		"Votre fournisseur de connexion n'a pas confirmé que vous vous êtes reconnecté. Reconnectez-vous ou choisissez une autre méthode.",
+		'Votre fournisseur d’identité n’a pas confirmé une connexion récente. Essayez de vous reconnecter ou choisissez une autre méthode.',
 	login_extError_default_title: 'Erreur d’authentification',
 	login_extError_default_message: 'Une erreur s’est produite pendant l’authentification externe.',
 	lite_javascriptRequired:
 		'Cette page effectue une vérification de sécurité dans votre navigateur. Activez JavaScript, puis rechargez la page.',
 	lite_passkeyUnsupported:
-		"Ce navigateur ne peut pas utiliser de clé d'accès ici. Choisissez un autre moyen de vous connecter.",
+		'Ce navigateur ne peut pas utiliser de Passkey ici. Choisissez un autre moyen de vous connecter.',
 	lite_socialStarted:
 		'Une connexion avec un compte externe a été lancée depuis cette page. Pour vous connecter autrement, recommencez.',
 	lite_passkeyFailed:
-		"La connexion par clé d'accès n'a pas abouti. Réessayez ou choisissez un autre moyen de vous connecter.",
+		'La connexion avec Passkey n’a pas abouti. Réessayez ou choisissez un autre moyen de vous connecter.',
 	lite_provisioningWait:
 		'Votre compte est en cours de configuration. Patientez un instant, puis sélectionnez Continuer.',
 	lite_provisioningFailed: 'Votre compte n’a pas pu être configuré. Recommencez.',

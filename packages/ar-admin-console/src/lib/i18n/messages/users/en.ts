@@ -160,7 +160,7 @@ export const enUsers: Record<keyof typeof jaUsers, string> = {
 	'usr.toast.activated': '“{name}” was reactivated.',
 	'usr.toast.signedOut': 'The sessions of “{name}” were ended.',
 	'usr.toast.deleted': '“{name}” was deleted.',
-	'usr.error.conflict': 'The account state changed meanwhile. The latest state was loaded.',
+	'usr.error.conflict': 'The account state changed in the meantime. The latest state was loaded.',
 	'usr.error.legalHold': 'The user cannot be deleted while a legal hold applies.',
 	'usr.error.forbidden': 'You do not have permission to do this.',
 	'usr.error.notFound': 'The user could not be found.',

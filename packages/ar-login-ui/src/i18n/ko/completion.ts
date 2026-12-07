@@ -46,7 +46,7 @@ const completion = {
 	emailCode_title: '이메일을 확인하세요',
 	emailCode_subtitle: '다음 주소로 인증 코드를 보냈습니다',
 	emailCode_instructions:
-		'이메일로 받은 6자리 코드를 입력하세요. 코드의 유효 기간은 이메일에 적혀 있습니다.',
+		'이메일로 받은 6자리 코드를 입력하세요. 코드 만료 시간은 이메일에서 확인하세요.',
 	emailCode_codeLabel: '인증 코드',
 	emailCode_resendSuccess: '코드를 보냈습니다',
 	emailCode_success: '인증되었습니다. 이동 중입니다...',
@@ -70,7 +70,7 @@ const completion = {
 	consent_trustedClient: '신뢰할 수 있는 애플리케이션',
 	consent_items_optional_title: '선택 동의',
 	consent_item_view_document: '문서 보기',
-	consent_item_version_updated: '버전 업데이트: {oldVersion} → {newVersion}',
+	consent_item_version_updated: '{oldVersion}에서 {newVersion}(으)로 업데이트됨',
 	consent_item_required_badge: '필수',
 	consent_item_optional_badge: '선택',
 	consent_item_processing_purpose: '처리 목적',
@@ -79,7 +79,7 @@ const completion = {
 	consent_release_saml_nameid: '이 서비스용 식별자',
 	consent_release_saml_nameid_email: '이메일 주소(이 서비스에서의 식별자)',
 	consent_release_hint:
-		'필수로 표시된 항목은 허용하면 항상 공유됩니다. 공유하고 싶지 않은 선택 항목은 체크를 해제하세요.',
+		'필수로 표시된 항목은 계속하면 항상 공유됩니다. 공유하지 않을 선택 항목은 선택을 해제하세요.',
 	consent_release_purpose: '목적',
 	consent_release_deferred: '(동의 후 생성)',
 	consent_release_carried_hint:

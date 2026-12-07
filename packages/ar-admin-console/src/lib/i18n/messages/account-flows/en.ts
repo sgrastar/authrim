@@ -13,7 +13,7 @@ export const enAccountFlows: Record<keyof typeof jaAccountFlows, string> = {
 	'af.flow.login.summary': 'The flow that authenticates a person and establishes their session.',
 	'af.flow.login.start': 'Sign-in starts',
 	'af.flow.login.end': 'Authentication complete',
-	'af.flow.login.endDetail': 'The caller carries on',
+	'af.flow.login.endDetail': 'The caller continues',
 	'af.flow.ui': 'Login UI or your own UI',
 	'af.scope': 'What Authrim does',
 
@@ -66,7 +66,7 @@ export const enAccountFlows: Record<keyof typeof jaAccountFlows, string> = {
 	'af.lead.login-methods': 'Choose the sign-in method profile this sign-in uses.',
 	'af.lead.login-validation':
 		'Decide what repeated failures do, what someone without an account is told, and what stopping the sign-in does.',
-	'af.field.login.unregistered': 'When someone without an account comes',
+	'af.field.login.unregistered': 'When someone without an account tries to sign in',
 	'af.hint.login.unregistered':
 		'“Tell them” says that the address has no account. That lets anyone find out which addresses are registered, so choose it only when you need it.',
 	'af.hint.login.unregisteredNoSignUp':
@@ -130,7 +130,7 @@ export const enAccountFlows: Record<keyof typeof jaAccountFlows, string> = {
 	'af.note.reg-result':
 		'A sign-up started by an app or by SAML goes back where it came from. This is where a sign-up made on the login screen itself goes.',
 	'af.after.account': 'Account page',
-	'af.after.home': 'Top page',
+	'af.after.home': 'Home page',
 	'af.after.custom_url': 'A URL',
 	'af.after.app_login': 'Sign in to another service (OpenID Connect)',
 	'af.after.service_site': 'Service Worker integration',
@@ -142,7 +142,7 @@ export const enAccountFlows: Record<keyof typeof jaAccountFlows, string> = {
 		'A path on the same domain that is passed to the service’s Worker (such as /app).',
 	'af.field.reg.appClient': 'Service to sign in to',
 	'af.hint.reg.appClient':
-		'Once sign-up is done, the person is signed in to the chosen service (client) straight away. The client needs First Party App and App Login turned on.',
+		'Once sign-up is done, the person is signed in to the chosen service (client) immediately. The client needs First Party App and App Login turned on.',
 	'af.field.reg.appRedirectUri': 'Where the service is returned to (redirect URI)',
 	'af.hint.reg.appRedirectUri': 'One of the redirect URIs registered for the chosen service.',
 	'af.client.denied': 'You do not have permission to see the services (clients).',
@@ -153,7 +153,7 @@ export const enAccountFlows: Record<keyof typeof jaAccountFlows, string> = {
 	'af.after.saml_login': 'Sign in to another service (SAML)',
 	'af.field.reg.samlSp': 'Service to sign in to (SP)',
 	'af.hint.reg.samlSp':
-		'Once sign-up is done, the person is signed in to the chosen SAML service (SP) straight away, by IdP-initiated SSO. The SP must accept IdP-initiated SAML responses.',
+		'Once sign-up is done, the person is signed in to the chosen SAML service (SP) immediately, by IdP-initiated SSO. The SP must accept IdP-initiated SAML responses.',
 	'af.field.reg.samlRelayState': 'RelayState',
 	'af.hint.reg.samlRelayState':
 		'A value passed to the SP (optional, up to 80 bytes). Some SPs use it as the page to open after sign-in.',
@@ -339,7 +339,7 @@ export const enAccountFlows: Record<keyof typeof jaAccountFlows, string> = {
 	'af.expiry.10m': '10 minutes',
 	'af.field.reg.domains': 'Email domains allowed',
 	'af.hint.reg.domains':
-		'Such as example.com, separated by commas or spaces. List a sub-domain on its own.',
+		'Such as example.com, separated by commas or spaces. List a subdomain on its own.',
 	'af.expiry.15m': '15 minutes',
 	'af.after.tenant': 'Follow the tenant’s setting',
 	'af.part.login-result': 'After sign-in',
@@ -347,9 +347,9 @@ export const enAccountFlows: Record<keyof typeof jaAccountFlows, string> = {
 	'af.note.login-result':
 		'A sign-in started by an app or by SAML returns to where it came from. This sets where a sign-in made directly on the sign-in screen goes.',
 	'af.hint.login.appClient':
-		'Once signed in, the person is signed in to the chosen service (client) straight away. The client must have First Party App and App Login turned on.',
+		'Once signed in, the person is signed in to the chosen service (client) immediately. The client must have First Party App and App Login turned on.',
 	'af.hint.login.samlSp':
-		'Once signed in, the person is signed in to the chosen SAML service (SP) straight away by IdP-initiated SSO. The SP must accept IdP-initiated SAML responses.',
+		'Once signed in, the person is signed in to the chosen SAML service (SP) immediately by IdP-initiated SSO. The SP must accept IdP-initiated SAML responses.',
 
 	'af.group.loginConsent': 'Consent at sign-in',
 	'af.part.login-statements': 'Consent statements {n}',
@@ -392,7 +392,7 @@ export const enAccountFlows: Record<keyof typeof jaAccountFlows, string> = {
 	'af.consent.new.open': 'Create a statement',
 	'af.consent.new.title': 'New statement',
 	'af.consent.new.lead':
-		'The statement is published at once and chosen for this flow. Other flows can use it too. Later versions are made on the statement page.',
+		'The statement is published immediately and chosen for this flow. Other flows can use it too. Later versions are made on the statement page.',
 	'af.consent.new.publish': 'Save, publish and choose',
 	'af.consent.new.created': 'The statement was created and published.',
 	'af.consent.new.noLanguage': 'Add at least one language.',

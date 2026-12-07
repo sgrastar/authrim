@@ -21,7 +21,7 @@ vi.mock('#lib/api/flow-runtime.js', async (importOriginal) => {
 
 import Harness from '#lib/testing/LoginPageHarness.svelte';
 
-const MESSAGE = /Human verification is currently unavailable/i;
+const MESSAGE = /Security check is currently unavailable/i;
 
 function methodsResponse(humanVerification: Record<string, unknown>) {
 	return {

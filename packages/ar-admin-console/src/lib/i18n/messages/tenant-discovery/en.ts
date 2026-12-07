@@ -103,11 +103,11 @@ export const enTenantDiscovery: Record<keyof typeof jaTenantDiscovery, string> =
 	'td.try.visitor.unknown': 'Depends on a deployment setting.',
 	'td.try.visitor.settings_unknown': 'Unknown: the saved settings could not be read.',
 	'td.try.visitorNote':
-		'Answered from the platform’s settings. A tenant with “Tenant override on” may behave otherwise on its own address.',
+		'Answered from the platform’s settings. A tenant with “Tenant override on” may behave differently on its own address.',
 	'td.try.behaviourUnsaved': 'Unsaved changes are not applied: the answer uses the saved settings.',
 
-	'td.method.email_exact': 'E-mail address',
-	'td.method.email_exact.desc': 'Find the tenant from the e-mail address.',
+	'td.method.email_exact': 'Email address',
+	'td.method.email_exact.desc': 'Find the tenant from the email address.',
 	'td.method.tenant_code': 'Tenant code',
 	'td.method.tenant_code.desc': 'Name the tenant by typing its code.',
 	'td.method.tenant_slug': 'Tenant slug',
@@ -117,7 +117,7 @@ export const enTenantDiscovery: Record<keyof typeof jaTenantDiscovery, string> =
 	'td.method.wayf.desc': 'List the active tenants by name and let the visitor choose.',
 	'td.method.none': 'Turn on at least one way: with none, no one could find their tenant.',
 	'td.method.emailOff':
-		'E-mail is the only way on, but “How e-mail is matched” is “Not used”, so there is no way at all. Turn on another way or change the e-mail matching.',
+		'Email is the only method enabled, but “How email is matched” is “Not used”, so there is no way to find a tenant. Enable another method or change the email matching.',
 	'td.method.manualOnly':
-		'“Never decide automatically” needs the tenant code, the slug or the list. With e-mail alone no one gets on.'
+		'“Never decide automatically” needs the tenant code, the slug, or the list. With email alone, no one can proceed.'
 };

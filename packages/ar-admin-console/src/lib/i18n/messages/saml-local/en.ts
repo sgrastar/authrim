@@ -68,7 +68,7 @@ export const enSamlLocal: Record<keyof typeof jaSamlLocal, string> = {
 	'sl.action.recreateActive': 'Recreate the {role} key in use now',
 	'sl.action.recreateActive.confirm.title': 'Recreate the {role} key in use?',
 	'sl.action.recreateActive.confirm.body':
-		'An emergency operation: signing switches to a new key at once, so SAML with each partner fails until they re-import the metadata. For a planned switch use “Issue the next certificate”.',
+		'An emergency operation: signing switches to a new key immediately, so SAML with each partner fails until they re-import the metadata. For a planned switch use “Issue the next certificate”.',
 	'sl.emergency.title': 'Emergency',
 	'sl.emergency.desc': 'When a switch cannot wait, such as a leaked key.',
 	'sl.action.done': 'The signing certificates were updated.',
@@ -112,7 +112,7 @@ export const enSamlLocal: Record<keyof typeof jaSamlLocal, string> = {
 	'sl.pub.login.tenantHost.desc': 'Opens the sign-in screen at this tenant’s address.',
 	'sl.pub.login.uiBaseUrl': 'The shared sign-in UI',
 	'sl.pub.login.uiBaseUrl.desc':
-		'Opens the environment’s shared sign-in UI, which works out the tenant.',
+		'Opens the environment’s shared sign-in UI, which determines the tenant.',
 	'sl.pub.metadata.title': 'Metadata publication',
 	'sl.pub.metadata.signing': 'Metadata signing',
 	'sl.pub.metadata.signing.on': 'Signed',
@@ -124,7 +124,7 @@ export const enSamlLocal: Record<keyof typeof jaSamlLocal, string> = {
 	'sl.pub.metadata.hint':
 		'Environment settings. validUntil and the cache duration assume partners fetch the metadata again regularly.',
 	'sl.pub.warning':
-		'Changing the entity ID or the sign-in address makes them differ from what partners have registered. Ask partners to fetch the metadata again afterwards.',
+		'Changing the entity ID or the sign-in address makes them differ from what partners have registered. Ask partners to fetch the metadata again afterward.',
 	'sl.pub.save': 'Save',
 	'sl.pub.saved': 'The publication settings were saved.',
 
@@ -157,5 +157,5 @@ export const enSamlLocal: Record<keyof typeof jaSamlLocal, string> = {
 	'sl.load.failed': 'The SAML settings could not be loaded.',
 	'sl.forbidden': 'You cannot see the SAML settings.',
 	'sl.readOnly': 'View only. Changes need the SAML provider update permission.',
-	'sl.cancelled': 'The operation was cancelled.'
+	'sl.cancelled': 'The operation was canceled.'
 };

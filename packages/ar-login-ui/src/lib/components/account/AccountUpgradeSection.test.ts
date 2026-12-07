@@ -50,7 +50,7 @@ describe('account guest registration widget', () => {
 		setLocale('ja');
 		const { body } = render(AccountUpgradeSection, { props: { initialStatus: guest } });
 		expect(body).toContain('アカウントを登録');
-		expect(body).toContain('パスキーで登録');
+		expect(body).toContain('Passkeyで登録');
 		expect(body).toContain('自動削除の対象になります');
 	});
 });

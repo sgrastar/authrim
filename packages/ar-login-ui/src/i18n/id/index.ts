@@ -30,7 +30,7 @@ const id = createTranslation({
 	account_guestCode: 'Kode verifikasi',
 	account_guestConfirm: 'Konfirmasi pendaftaran',
 	account_guestPending:
-		'Pendaftaran sedang diproses. Anda dapat mencoba lagi untuk memeriksa penyelesaiannya.',
+		'Pendaftaran sedang berlangsung. Coba lagi untuk memeriksa apakah sudah selesai.',
 	account_guestRetry: 'Coba lagi',
 	account_guestError:
 		'Pendaftaran tidak dapat diselesaikan. Periksa kode verifikasi atau coba lagi.',
@@ -84,7 +84,7 @@ const id = createTranslation({
 	account_refresh: 'Muat ulang',
 	account_reauth: 'Autentikasi ulang',
 	account_reauthRequired:
-		'Autentikasi terbaru diperlukan. Lakukan autentikasi ulang dan coba lagi.',
+		'Diperlukan proses masuk terbaru. Verifikasi identitas Anda, lalu coba lagi.',
 	account_reauthTitle: 'Autentikasi ulang',
 	account_reauthDescription:
 		'Konfirmasikan identitas Anda sebelum melanjutkan operasi sensitif ini.',
@@ -168,7 +168,7 @@ const id = createTranslation({
 	account_reauthTotpCodePlaceholder: 'Kode 6 atau 8 digit',
 	account_actionFailed: 'Operasi gagal',
 	account_remainingLoginMethodRequired: 'Tambahkan metode login lain sebelum menghapus metode ini.',
-	account_activityIncomplete: 'Hasil aktivitas belum lengkap. Coba lagi nanti.',
+	account_activityIncomplete: 'Tidak dapat memuat semua aktivitas. Coba lagi nanti.',
 	account_activityLoadMore: 'Muat aktivitas sebelumnya',
 	account_activityTitle: 'Aktivitas',
 	account_operationNameUpdated: 'Nama diubah',
@@ -243,7 +243,7 @@ const id = createTranslation({
 	account_consentWithdrawConfirmStatement:
 		'Cabut persetujuan Anda atas {name}? Jika wajib, Anda akan diminta menyetujuinya lagi saat masuk berikutnya.',
 	account_consentWithdrawn: 'Persetujuan telah dicabut.',
-	account_consentWithdrawGone: 'Persetujuan ini sudah tidak ada. Daftar telah diperbarui.',
+	account_consentWithdrawGone: 'Persetujuan ini sudah tidak aktif. Daftar telah diperbarui.',
 	account_consentWithdrawFailed: 'Persetujuan tidak dapat dicabut. Coba lagi.',
 	login_title: 'Selamat datang kembali',
 	login_subtitle: 'Masuk ke akun Anda',
@@ -281,7 +281,7 @@ const id = createTranslation({
 	login_humanVerificationLoadFailed:
 		'Pemeriksaan keamanan tidak dapat dimuat. Muat ulang halaman dan coba lagi.',
 	login_humanVerificationUnavailable:
-		'Verifikasi manusia saat ini tidak tersedia. Hubungi administrator Anda.',
+		'Pemeriksaan keamanan saat ini tidak tersedia. Hubungi administrator Anda.',
 	login_noMethodsAvailable:
 		'Tidak ada metode autentikasi yang aktif untuk organisasi ini. Hubungi administrator.',
 	login_passkeyPreparing: 'Menyiapkan autentikasi Passkey.',
@@ -314,14 +314,14 @@ const id = createTranslation({
 	discover_error_manualRequired:
 		'Organisasi tidak dapat ditentukan secara otomatis. Masukkan kode atau pengenal organisasi.',
 	discover_error_invitationUnresolved: 'Undangan tidak dapat diproses.',
-	discover_error_resolveFailed: 'Organisasi tidak dapat ditentukan',
+	discover_error_resolveFailed: 'Organisasi tidak dapat ditentukan.',
 	header_signUp: 'Daftar',
 	header_login: 'Masuk',
 	header_logout: 'Keluar',
 	logout_completeTitle: 'Anda telah keluar',
-	logout_completeDescription: 'Sesi Anda telah berakhir dengan aman.',
+	logout_completeDescription: 'Sesi Anda telah berakhir.',
 	landing_metaDescription:
-		'Authrim — penyedia OpenID Connect modern yang dibangun dengan Cloudflare Workers.',
+		'Authrim adalah penyedia OpenID Connect yang dibangun di atas Cloudflare Workers.',
 	landing_providerBadge: 'Penyedia OpenID Connect',
 	register_title: 'Buat akun Anda',
 	register_subtitle: 'Mulai menggunakan Authrim',
@@ -342,12 +342,18 @@ const id = createTranslation({
 	register_passkeyVerifying: 'Memverifikasi hasil pendaftaran.',
 	consent_privacyPolicy: 'Kebijakan Privasi',
 	consent_termsOfService: 'Ketentuan Layanan',
+	emailCode_instructions:
+		'Masukkan kode 6 digit dari email Anda. Periksa email untuk mengetahui kapan kode kedaluwarsa.',
 	emailCode_errorInvalid: 'Kode tidak valid atau kedaluwarsa',
 	emailCode_verifyButton: 'Verifikasi',
 	emailCode_resendButton: 'Kirim ulang kode',
 	emailCode_resendTimer: 'Kirim ulang dalam {seconds} dtk',
 	emailCode_digitLabel: 'Digit {position} dari 6',
 	consent_items_required_title: 'Persetujuan wajib',
+	consent_item_version_updated: 'Diperbarui dari {oldVersion} ke {newVersion}',
+	consent_release_hint:
+		'Item yang ditandai Wajib selalu dibagikan saat Anda melanjutkan. Hapus centang pada item opsional yang tidak ingin Anda bagikan.',
+	error_title: 'Terjadi kesalahan',
 	error_invalid_request: 'Parameter wajib tidak ada atau permintaan tidak valid',
 	error_access_denied: 'Anda menolak permintaan otorisasi',
 	error_server_error: 'Server otorisasi mengalami kesalahan tak terduga',
@@ -377,17 +383,17 @@ const id = createTranslation({
 	login_extError_callbackFailed_message: 'Terjadi kesalahan saat autentikasi. Coba lagi.',
 	login_extError_reauthNotProven_title: 'Masuk tidak terkonfirmasi',
 	login_extError_reauthNotProven_message:
-		'Penyedia masuk Anda tidak mengonfirmasi bahwa Anda masuk lagi. Masuk lagi atau pilih metode lain.',
+		'Penyedia identitas Anda tidak mengonfirmasi proses masuk terbaru. Coba masuk lagi atau pilih metode lain.',
 	login_extError_default_title: 'Kesalahan autentikasi',
 	login_extError_default_message: 'Terjadi kesalahan saat autentikasi eksternal.',
 	lite_javascriptRequired:
-		'Halaman ini menjalankan pemeriksaan keamanan di peramban Anda. Aktifkan JavaScript, lalu muat ulang halaman.',
+		'Halaman ini menjalankan pemeriksaan keamanan di browser Anda. Aktifkan JavaScript, lalu muat ulang halaman.',
 	lite_passkeyUnsupported:
-		'Peramban ini tidak dapat menggunakan passkey di sini. Pilih cara lain untuk masuk.',
+		'Browser ini tidak dapat menggunakan Passkey di sini. Pilih cara lain untuk masuk.',
 	lite_socialStarted:
 		'Masuk dengan akun eksternal telah dimulai dari halaman ini. Untuk masuk dengan cara lain, mulai lagi.',
 	lite_passkeyFailed:
-		'Masuk dengan passkey tidak selesai. Coba lagi, atau pilih cara lain untuk masuk.',
+		'Masuk dengan Passkey tidak selesai. Coba lagi, atau pilih cara lain untuk masuk.',
 	lite_provisioningWait: 'Akun Anda sedang disiapkan. Tunggu sebentar, lalu pilih Lanjutkan.',
 	lite_provisioningFailed: 'Akun Anda tidak dapat disiapkan. Mulai lagi.',
 	lite_reauthSessionEnded:
