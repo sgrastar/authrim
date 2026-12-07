@@ -55,24 +55,24 @@ describe('coldTransferSkipReason', () => {
     DB_ADMIN: {},
     DB: {},
   };
-  const check = (over: Record<string, unknown>) =>
+  const check = async (over: Record<string, unknown>) =>
     coldTransferSkipReason({ ...ready, ...over } as unknown as Env);
 
-  it('is off unless the deployment opts in, whatever else is configured', () => {
-    expect(check({ AUTHRIM_LOG_ARCHIVE_COLD_TRANSFER: undefined })).toBe('transfer_disabled');
-    expect(check({ AUTHRIM_LOG_ARCHIVE_COLD_TRANSFER: 'off' })).toBe('transfer_disabled');
+  it('is off unless the deployment opts in, whatever else is configured', async () => {
+    expect(await check({ AUTHRIM_LOG_ARCHIVE_COLD_TRANSFER: undefined })).toBe('transfer_disabled');
+    expect(await check({ AUTHRIM_LOG_ARCHIVE_COLD_TRANSFER: 'off' })).toBe('transfer_disabled');
   });
 
-  it('names what is missing', () => {
-    expect(check({ AUTHRIM_LOG_ARCHIVE_MODE: 'scheduled' })).toBe('not_pipeline_mode');
-    expect(check({ AUTHRIM_LOG_ARCHIVE_COLD_BUCKET: undefined })).toBe('cold_not_configured');
-    expect(check({ LOG_ARCHIVE: undefined })).toBe('hot_binding_missing');
-    expect(check({ LOG_ARCHIVE_CATALOG_READ_TOKEN: undefined })).toBe(
+  it('names what is missing', async () => {
+    expect(await check({ AUTHRIM_LOG_ARCHIVE_MODE: 'scheduled' })).toBe('not_pipeline_mode');
+    expect(await check({ AUTHRIM_LOG_ARCHIVE_COLD_BUCKET: undefined })).toBe('cold_not_configured');
+    expect(await check({ LOG_ARCHIVE: undefined })).toBe('hot_binding_missing');
+    expect(await check({ LOG_ARCHIVE_CATALOG_READ_TOKEN: undefined })).toBe(
       'hot_catalog_credentials_missing'
     );
-    expect(check({ DB_ADMIN: undefined })).toBe('admin_database_missing');
-    expect(check({ DB: undefined })).toBe('core_database_missing');
-    expect(check({})).toBeNull();
+    expect(await check({ DB_ADMIN: undefined })).toBe('admin_database_missing');
+    expect(await check({ DB: undefined })).toBe('core_database_missing');
+    expect(await check({})).toBeNull();
   });
 });
 
