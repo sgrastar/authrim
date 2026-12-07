@@ -2,6 +2,8 @@ import {
   LOG_ARCHIVE_READ_LIMITS,
   R2SqlClient,
   countSnapshotRecords,
+  inspectLogArchiveColdTable,
+  logArchiveTenantBucket,
   normalizeArchiveReadConcurrency,
   R2SqlOrderUnsupportedError,
   readR2SqlNewestFirst,
@@ -31,6 +33,12 @@ import {
   windowBounds,
   type ColdReadSource,
 } from './log-iceberg-cold-read';
+import {
+  assertPinned,
+  coldArchiveTouched,
+  defaultCatalog,
+  resolveColdArchiveConfig,
+} from './log-archive-cold-archive';
 import { createLogIcebergFileSummaryStore } from './log-iceberg-file-summaries';
 import { ensureDatabaseAdapter } from '../db';
 import {
@@ -248,6 +256,18 @@ interface ReadPorts {
   sql?: Pick<R2SqlClient, 'query'>;
   /** The cold table; days the cold transfer completed are read from it instead of the hot table. */
   cold?: ColdReadSource;
+  /**
+   * The cold table read through R2 SQL (its own bucket, so its own client): only with `sql`. Days
+   * the cold transfer completed are read from it instead of the hot table, one table per day.
+   */
+  coldSql?: {
+    client: Pick<R2SqlClient, 'query'>;
+    namespace: string;
+    table: string;
+    tableUuid: string;
+    /** Proves the table behind the name is the configured one; run before the first cold query. */
+    verify?: () => Promise<void>;
+  };
 }
 
 function validateScope(input: LogIcebergReadScope): number {
@@ -325,7 +345,7 @@ export function createLogIcebergReadPort(
     assertLogIcebergWatermarkLineage(table, watermark);
     return { table, watermark };
   }
-  function markerTables(cold: ColdReadSource) {
+  function markerTables(cold: { tableUuid: string }) {
     assertLogIcebergRemoteConfig(config);
     return { hotTableUuid: config.tableUuid, coldTableUuid: cold.tableUuid };
   }
@@ -388,6 +408,64 @@ export function createLogIcebergReadPort(
     }
     return { records };
   }
+  /**
+   * The window read on R2 SQL when the cold table is read too: completed days come from the cold
+   * table, the rest from the hot one, each day from one table only. As on the current engine, an
+   * event-id lookup tries the hot table over the whole window first, then the completed days.
+   */
+  async function readSqlSegments(
+    input: LogIcebergReadScope,
+    eventId: string | undefined,
+    tenantKey: string,
+    detailLookup: boolean,
+    now: number
+  ): Promise<{ records: LogArchiveRecord[] }> {
+    const coldSql = ports.coldSql as NonNullable<ReadPorts['coldSql']>;
+    const { lo, hi } = windowBounds(input.fromMs, input.toMs);
+    const tenantBucket = await logArchiveTenantBucket(tenantKey);
+    const readSide = async (
+      side: 'hot' | 'cold',
+      from: number | undefined,
+      to: number,
+      maxRows: number
+    ) => {
+      if (side === 'cold') await coldSql.verify?.();
+      return readR2SqlWindow({
+        client: side === 'hot' ? (ports.sql as NonNullable<ReadPorts['sql']>) : coldSql.client,
+        ...(side === 'hot' ? sqlTarget() : { namespace: coldSql.namespace, table: coldSql.table }),
+        ...(side === 'cold' ? { cold: { tenantBucket } } : {}),
+        tenantKey,
+        sourceDataset: input.sourceDataset,
+        eventAtFrom: from,
+        eventAtTo: to >= WINDOW_END ? undefined : to,
+        nowMs: now,
+        ...(eventId ? { eventIds: [eventId] } : {}),
+        ...(rowFilters(env, input) ? { equals: input.equals } : {}),
+        maxRows,
+      });
+    };
+    const runs = await loadCompleteRuns(ports.admin, markerTables(coldSql), lo, hi);
+    if (runs.length === 0)
+      return { records: await readSide('hot', input.fromMs, hi, LOG_ARCHIVE_READ_LIMITS.maxRows) };
+    if (eventId && detailLookup) {
+      const hot = await readSide('hot', input.fromMs, hi, LOG_ARCHIVE_READ_LIMITS.maxRows);
+      if (hot.length > 0) return { records: hot };
+    }
+    const records: LogArchiveRecord[] = [];
+    for (const segment of planSegments(lo, hi, runs)) {
+      if (segment.kind === 'hot' && eventId && detailLookup) continue;
+      const left = LOG_ARCHIVE_READ_LIMITS.maxRows - records.length;
+      records.push(
+        ...(await readSide(
+          segment.kind,
+          segment.from === lo ? input.fromMs : segment.from,
+          segment.to,
+          left
+        ))
+      );
+    }
+    return { records };
+  }
   async function records(input: LogIcebergReadScope, eventId?: string, detailLookup = false) {
     const now = validateScope(input);
     const tenantKey = await ports.tenantKey(input.tenantId);
@@ -422,23 +500,25 @@ export function createLogIcebergReadPort(
     }
     const { table, watermark } = await loadArchiveTable();
     const cold = ports.sql
-      ? {
-          records: await readR2SqlWindow({
-            client: ports.sql,
-            ...sqlTarget(),
-            tenantKey,
-            sourceDataset: input.sourceDataset,
-            eventAtFrom: input.fromMs,
-            eventAtTo:
-              input.toMs === undefined || input.toMs === Number.MAX_SAFE_INTEGER
-                ? undefined
-                : input.toMs + 1,
-            nowMs: now,
-            ...(eventId ? { eventIds: [eventId] } : {}),
-            ...(rowFilters(env, input) ? { equals: input.equals } : {}),
-            maxRows: LOG_ARCHIVE_READ_LIMITS.maxRows,
-          }),
-        }
+      ? ports.coldSql
+        ? await readSqlSegments(input, eventId, tenantKey, detailLookup, now)
+        : {
+            records: await readR2SqlWindow({
+              client: ports.sql,
+              ...sqlTarget(),
+              tenantKey,
+              sourceDataset: input.sourceDataset,
+              eventAtFrom: input.fromMs,
+              eventAtTo:
+                input.toMs === undefined || input.toMs === Number.MAX_SAFE_INTEGER
+                  ? undefined
+                  : input.toMs + 1,
+              nowMs: now,
+              ...(eventId ? { eventIds: [eventId] } : {}),
+              ...(rowFilters(env, input) ? { equals: input.equals } : {}),
+              maxRows: LOG_ARCHIVE_READ_LIMITS.maxRows,
+            }),
+          }
       : await readWindowSegments(input, eventId, tenantKey, detailLookup, async (fromMs, toMs) =>
           readSnapshotRecords({
             table,
@@ -721,8 +801,10 @@ export function createLogIcebergReadPort(
       // R2 SQL cannot read a named snapshot: it always reads the latest, and pages are cut by an
       // exact (event_at, event_id) position, so a cursor's snapshot never expires on that engine.
       // A cursor from the current engine names a real snapshot this engine cannot honour.
+      // With the cold table read too, the slot carries the completed-day digest instead (checked below).
       if (
         ports.sql &&
+        !ports.coldSql &&
         input.snapshotId !== undefined &&
         input.snapshotId !== R2_SQL_POSITION_MARKER
       )
@@ -906,26 +988,76 @@ export function createLogIcebergReadPort(
           ...total,
         };
       };
+      /**
+       * Hot and cold pages joined on R2 SQL: the window is cut by completed day exactly as on the
+       * current engine, and the newest part is read first. No snapshot can be pinned, so the cursor
+       * carries the digest of the completed days it was cut by, and only that: a day completed (or
+       * its marker changed) since the first page ends the listing with a 410.
+       */
+      const sqlCompositePage = async () => {
+        const coldSql = ports.coldSql as NonNullable<ReadPorts['coldSql']>;
+        const { lo, hi } = windowBounds(input.fromMs, input.toMs);
+        const runs = await loadCompleteRuns(ports.admin, markerTables(coldSql), lo, hi);
+        const slot = `${R2_SQL_COMPOSITE_PREFIX}${runsVersion(runs, lo, hi)}`;
+        if (input.snapshotId !== undefined && input.snapshotId !== slot)
+          throw new LogIcebergSnapshotExpiredError();
+        const tenantBucket = await logArchiveTenantBucket(tenantKey);
+        const records: LogArchiveRecord[] = [];
+        let hasMore = false;
+        const segments = planSegments(lo, hi, runs).filter(
+          (segment) => !input.after || segment.from <= input.after.at
+        );
+        for (let index = 0; index < segments.length; index++) {
+          const segment = segments[index];
+          const side = segment.kind;
+          if (side === 'cold') await coldSql.verify?.();
+          const part = await sqlNewestFirst({
+            client: side === 'hot' ? (ports.sql as NonNullable<ReadPorts['sql']>) : coldSql.client,
+            ...(side === 'hot'
+              ? sqlTarget()
+              : { namespace: coldSql.namespace, table: coldSql.table, cold: { tenantBucket } }),
+            tenantKey,
+            sourceDataset: input.sourceDataset,
+            eventAtFrom: segment.from === lo ? input.fromMs : segment.from,
+            eventAtTo: segment.to >= WINDOW_END ? undefined : segment.to,
+            ...(rowFilters(env, input) ? { equals: input.equals } : {}),
+            nowMs: now,
+            limit: input.limit - records.length,
+            ...(input.after ? { after: input.after } : {}),
+          });
+          records.push(...part.records);
+          if (part.hasMore || (records.length >= input.limit && index + 1 < segments.length)) {
+            hasMore = true;
+            break;
+          }
+        }
+        return { records, hasMore, snapshotId: slot };
+      };
       const page = ports.sql
         ? {
-            ...(await sqlNewestFirst({
-              client: ports.sql,
-              ...sqlTarget(),
-              tenantKey,
-              sourceDataset: input.sourceDataset,
-              eventAtFrom: input.fromMs,
-              eventAtTo:
-                input.toMs === undefined || input.toMs === Number.MAX_SAFE_INTEGER
-                  ? undefined
-                  : input.toMs + 1,
-              ...(rowFilters(env, input) ? { equals: input.equals } : {}),
-              nowMs: now,
-              limit: input.limit,
-              ...(input.after ? { after: input.after } : {}),
-            })),
-            // Not a snapshot: a fixed marker that makes the admin cursor position-only. The current
-            // engine finds no such snapshot, so a cursor outlives an engine switch only as a 410.
-            snapshotId: R2_SQL_POSITION_MARKER,
+            ...(ports.coldSql
+              ? await sqlCompositePage()
+              : {
+                  ...(await sqlNewestFirst({
+                    client: ports.sql,
+                    ...sqlTarget(),
+                    tenantKey,
+                    sourceDataset: input.sourceDataset,
+                    eventAtFrom: input.fromMs,
+                    eventAtTo:
+                      input.toMs === undefined || input.toMs === Number.MAX_SAFE_INTEGER
+                        ? undefined
+                        : input.toMs + 1,
+                    ...(rowFilters(env, input) ? { equals: input.equals } : {}),
+                    nowMs: now,
+                    limit: input.limit,
+                    ...(input.after ? { after: input.after } : {}),
+                  })),
+                  // Not a snapshot: a fixed marker that makes the admin cursor position-only. The
+                  // current engine finds no such snapshot, so a cursor outlives an engine switch
+                  // only as a 410.
+                  snapshotId: R2_SQL_POSITION_MARKER,
+                }),
             filesRead: 0,
             filesTotal: 0,
             // No files are opened, so no file-level work to report (SQL queries are not counted).
@@ -1025,6 +1157,8 @@ async function archiveReadConcurrency(env: LogIcebergReadEnv): Promise<number> {
 /** KV override, else the environment variable, else `current`; a failed read keeps `current`. */
 /** The cursor's snapshot slot on R2 SQL, where no snapshot can be pinned. */
 export const R2_SQL_POSITION_MARKER = '0';
+/** The cursor's snapshot slot when R2 SQL reads the hot and the cold table (then a day digest). */
+export const R2_SQL_COMPOSITE_PREFIX = 'r2sql.';
 
 export async function archiveQueryEngine(env: LogIcebergReadEnv): Promise<'current' | 'r2_sql'> {
   try {
@@ -1062,18 +1196,55 @@ export async function archiveSqlClient(
 }
 
 /**
- * The cold table joins the reads only on the current engine in the Pipelines mode, with cold
- * reading switched on and a cold table configured. r2_sql keeps reading the hot table alone.
+ * The cold table joins the reads in the Pipelines mode, with cold reading switched on and a cold
+ * table configured: through its data files on the current engine, through R2 SQL (the cold
+ * bucket's own client) on r2_sql.
  */
 async function coldReadPort(
   env: LogIcebergReadEnv,
   config: LogIcebergConfig
-): Promise<{ cold?: ColdReadSource }> {
+): Promise<{ cold?: ColdReadSource; coldSql?: NonNullable<ReadPorts['coldSql']> }> {
   if (config.localStagingOnly || config.mode !== 'pipeline') return {};
   if ((await archiveColdReadSetting(env)) !== 'on') return {};
-  if ((await archiveQueryEngine(env)) !== 'current') return {};
+  if ((await archiveQueryEngine(env)) === 'r2_sql') {
+    const coldSql = archiveColdSqlSource(env);
+    return coldSql ? { coldSql } : {};
+  }
   const cold = createColdReadSource(env as unknown as Env);
   return cold ? { cold } : {};
+}
+
+/**
+ * R2 SQL client for the cold bucket. Its own token is preferred; the hot bucket's token is the
+ * fallback (it reads the cold bucket only if it was created for it, and a refusal is an auth error).
+ */
+export function archiveColdSqlSource(env: LogIcebergReadEnv): ReadPorts['coldSql'] {
+  const typed = env as unknown as Env;
+  if (!coldArchiveTouched(typed)) return undefined;
+  const cold = resolveColdArchiveConfig(typed);
+  if (!cold) return undefined;
+  const token = env.LOG_ARCHIVE_COLD_R2_SQL_READ_TOKEN || env.LOG_ARCHIVE_R2_SQL_READ_TOKEN;
+  if (!token) throw new Error('log_iceberg_r2_sql_credentials_unavailable');
+  let verified: Promise<void> | undefined;
+  return {
+    // The SQL names the table; the catalog proves the name still is the table the markers describe.
+    verify: () =>
+      (verified ??= (async () => {
+        const loaded = await defaultCatalog(
+          cold,
+          typed.LOG_ARCHIVE_COLD_CATALOG_WRITE_TOKEN as string
+        ).loadTable();
+        await assertPinned(cold, inspectLogArchiveColdTable(loaded.metadata), undefined);
+      })()),
+    client: new R2SqlClient({
+      accountId: typed.AUTHRIM_LOG_ARCHIVE_COLD_ACCOUNT_ID as string,
+      bucket: cold.bucket,
+      token,
+    }),
+    namespace: cold.namespace,
+    table: cold.table,
+    tableUuid: cold.tableUuid,
+  };
 }
 
 async function productionPort(env: LogIcebergReadEnv): Promise<LogArchiveQueryPort> {

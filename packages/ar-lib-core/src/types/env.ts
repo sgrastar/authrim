@@ -443,6 +443,8 @@ export interface Env extends LogIcebergSettingsEnv {
   LOG_ARCHIVE_CATALOG_WRITE_TOKEN?: string;
   /** R2 SQL read token for the log screens (only when the archive query engine is r2_sql). */
   LOG_ARCHIVE_R2_SQL_READ_TOKEN?: string;
+  /** R2 SQL read token for the cold bucket; when absent the hot bucket's token is tried instead. */
+  LOG_ARCHIVE_COLD_R2_SQL_READ_TOKEN?: string;
   /** Separate cold archive (ar-management only); see log-archive-cold-compaction.ts. */
   LOG_ARCHIVE_COLD?: R2Bucket;
   LOG_ARCHIVE_COLD_CATALOG_WRITE_TOKEN?: string;
