@@ -2,7 +2,10 @@ import {
   readMigrationSource,
   readRenderedMigrationSql,
 } from '../../../../../../test/helpers/migration-source.mjs';
-import { startTenantBackupSnapshotBoundary } from '../snapshot-boundary';
+import {
+  startTenantBackupSnapshotBoundary,
+  TenantBackupBoundaryFailure,
+} from '../snapshot-boundary';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 
 import { beforeEach, afterEach, expect, it } from 'vitest';
@@ -601,6 +604,74 @@ it('coordinator cannot admit while a writer is unresolved and rejects starts tha
   expect(
     await receipts.readReleased({ ...receiptIdentity, boundaryId: 'late' }, participants, clock)
   ).toBeNull();
+});
+
+it('coordinator failure carries step timings and the stable codes of rejected starts', async () => {
+  const receipts = new TenantBackupBoundaryReceipts(adapter);
+  let clock = 101;
+  const input = {
+    identity: receiptIdentity,
+    admission,
+    receipts,
+    signal: new AbortController().signal,
+    now: () => clock,
+    async assertReady() {},
+    participants: [
+      {
+        ...participants[0],
+        async start() {
+          // Runs well past the 5 s deadline.
+          clock += 70_000;
+        },
+      },
+      {
+        ...participants[1],
+        async start() {
+          // Fits the code character set, yet is not a product code: it must not be logged.
+          throw new Error('private_source_error');
+        },
+      },
+    ],
+  };
+  const failure = await startTenantBackupSnapshotBoundary(input).catch((error: unknown) => error);
+  expect(failure).toBeInstanceOf(TenantBackupBoundaryFailure);
+  const { message, timings } = failure as TenantBackupBoundaryFailure;
+  expect(message).toBe('backup_snapshot_boundary_failed:backup_boundary_participant_failed');
+  expect(timings).toMatchObject({
+    stage: 'start',
+    verifySchemaMs: 0,
+    admitMs: 0,
+    drainMs: 0,
+    checkMs: 0,
+    startMs: [70_000, 0],
+    participantCodes: ['backup_boundary_not_held', 'other'],
+    sinceHoldMs: 70_000,
+  });
+  expect(timings.holdBudgetMs).toBeGreaterThan(0);
+  // Source text never reaches the timings.
+  expect(JSON.stringify(timings)).not.toContain('private');
+});
+it('coordinator failure before the hold reports its stage without hold timings', async () => {
+  const receipts = new TenantBackupBoundaryReceipts(adapter);
+  await admission.acquire('a', 'unresolved', 100);
+  const failure = await startTenantBackupSnapshotBoundary({
+    identity: receiptIdentity,
+    admission,
+    receipts,
+    signal: new AbortController().signal,
+    now: () => 101,
+    async assertReady() {},
+    participants: participants.map((participant) => ({ ...participant, async start() {} })),
+  }).catch((error: unknown) => error);
+  expect(failure).toBeInstanceOf(TenantBackupBoundaryFailure);
+  expect((failure as TenantBackupBoundaryFailure).message).toBe(
+    'backup_snapshot_boundary_failed:backup_boundary_writers_pending'
+  );
+  expect((failure as TenantBackupBoundaryFailure).timings).toEqual({
+    stage: 'admit',
+    verifySchemaMs: 0,
+    admitMs: 0,
+  });
 });
 
 it('recovers release persistence after an actual lost response and cannot abort another operation', async () => {

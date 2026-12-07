@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { DatabaseAdapter } from '../../../db/adapter';
 import { TenantBackupOperationStore, type TenantBackupLease } from '../operation-store';
 import { runTenantBackupScheduler } from '../operation-scheduler';
+import { TenantBackupBoundaryFailure } from '../snapshot-boundary';
 import { DatabaseTenantBundleReferenceIndex } from '../validation-index';
 import {
   executeTenantBackupSlice,
@@ -957,6 +958,53 @@ it('keeps retrying a boundary whose writers are still draining without parking i
   now = afterFirst!.next_attempt_at;
   await runTenantBackupScheduler(adapter, handlers, new AbortController().signal, () => now);
   expect((await store.get(create.tenantId, create.id))?.state).toBe('waiting');
+});
+it('reports the step timings of a failed boundary next to its code, and nothing for others', async () => {
+  await store.create(create);
+  const timings = {
+    stage: 'start' as const,
+    drainMs: 1867,
+    holdBudgetMs: 3133,
+    startMs: [3200, 900],
+    participantCodes: ['backup_boundary_not_held', 'ok'],
+    sinceHoldMs: 3300,
+  };
+  let failure: Error = new TenantBackupBoundaryFailure(
+    'backup_snapshot_boundary_failed:backup_boundary_participant_failed',
+    timings
+  );
+  const handlers: TenantBackupOperationHandlers = {
+    async run() {
+      throw failure;
+    },
+    async cleanup() {
+      throw new Error('private');
+    },
+  };
+  expect(
+    await runTenantBackupScheduler(adapter, handlers, new AbortController().signal, () => 101)
+  ).toEqual({
+    inspected: 1,
+    advanced: 0,
+    failures: 1,
+    failureCodes: ['backup_snapshot_boundary_failed:backup_boundary_participant_failed'],
+    boundaryTimings: [
+      { code: 'backup_snapshot_boundary_failed:backup_boundary_participant_failed', ...timings },
+    ],
+  });
+  // A plain failure carries no timings, so the log line keeps its usual shape.
+  failure = new Error('backup_snapshot_boundary_failed:backup_boundary_plan_rejected');
+  const now = (await store.get(create.tenantId, create.id))!.next_attempt_at;
+  const plain = await runTenantBackupScheduler(
+    adapter,
+    handlers,
+    new AbortController().signal,
+    () => now
+  );
+  expect(plain.failureCodes).toEqual([
+    'backup_snapshot_boundary_failed:backup_boundary_plan_rejected',
+  ]);
+  expect(plain).not.toHaveProperty('boundaryTimings');
 });
 it('stops normal retries after eight failures while cancellation remains recoverable', async () => {
   await store.create(create);
