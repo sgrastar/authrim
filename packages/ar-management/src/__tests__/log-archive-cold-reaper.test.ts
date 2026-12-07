@@ -150,7 +150,7 @@ describe('resolveColdSnapshotRetentionHours', () => {
 });
 
 describe('coldReaperSkipReason', () => {
-  it('applies only with a cold archive, its bucket and its credentials', () => {
+  it('applies only with a cold archive, its bucket and its credentials', async () => {
     const base = {
       AUTHRIM_LOG_ARCHIVE_COLD_ACCOUNT_ID: 'a',
       AUTHRIM_LOG_ARCHIVE_COLD_BUCKET: 'b',
@@ -165,9 +165,9 @@ describe('coldReaperSkipReason', () => {
       LOG_ARCHIVE_COLD: {},
       LOG_ARCHIVE_COLD_CATALOG_WRITE_TOKEN: 'x',
     };
-    const check = (over: Record<string, unknown>) =>
+    const check = async (over: Record<string, unknown>) =>
       coldReaperSkipReason({ ...base, ...over } as unknown as Env);
-    expect(check({})).toBeNull();
+    expect(await check({})).toBeNull();
     const none = Object.fromEntries(
       Object.keys(base)
         .filter(
@@ -178,12 +178,16 @@ describe('coldReaperSkipReason', () => {
         )
         .map((key) => [key, undefined])
     );
-    expect(check(none)).toBe('cold_not_configured');
-    expect(check({ AUTHRIM_LOG_ARCHIVE_COLD_TRANSFER: undefined })).toBe('cold_transfer_disabled');
-    expect(check({ AUTHRIM_LOG_ARCHIVE_COLD_TRANSFER: 'off' })).toBe('cold_transfer_disabled');
-    expect(check({ DB_ADMIN: undefined })).toBe('admin_database_missing');
-    expect(check({ LOG_ARCHIVE_COLD: undefined })).toBe('cold_bucket_binding_missing');
-    expect(check({ LOG_ARCHIVE_COLD_CATALOG_WRITE_TOKEN: undefined })).toBe(
+    expect(await check(none)).toBe('cold_not_configured');
+    expect(await check({ AUTHRIM_LOG_ARCHIVE_COLD_TRANSFER: undefined })).toBe(
+      'cold_transfer_disabled'
+    );
+    expect(await check({ AUTHRIM_LOG_ARCHIVE_COLD_TRANSFER: 'off' })).toBe(
+      'cold_transfer_disabled'
+    );
+    expect(await check({ DB_ADMIN: undefined })).toBe('admin_database_missing');
+    expect(await check({ LOG_ARCHIVE_COLD: undefined })).toBe('cold_bucket_binding_missing');
+    expect(await check({ LOG_ARCHIVE_COLD_CATALOG_WRITE_TOKEN: undefined })).toBe(
       'cold_catalog_credentials_missing'
     );
   });

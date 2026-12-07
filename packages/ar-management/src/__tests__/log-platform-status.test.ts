@@ -324,6 +324,8 @@ describe('buildLogPlatformStatus', () => {
     );
     expect(platform.archive.cold_transfer).toEqual({
       enabled: true,
+      selected: 'on',
+      source: 'env',
       complete_days: 3,
       rows: 120,
       newest_complete_day: NOW - 86_400_000 * 3,

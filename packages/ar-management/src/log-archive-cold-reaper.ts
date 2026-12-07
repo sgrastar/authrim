@@ -1,3 +1,4 @@
+import { archiveColdTransferSetting } from '@authrim/ar-lib-core/services/log-iceberg-cold-read';
 import { ensureDatabaseAdapter, type DatabaseAdapter, type Env } from '@authrim/ar-lib-core';
 import {
   ColdReaper,
@@ -22,10 +23,12 @@ export const COLD_SNAPSHOT_RETENTION_MAX_HOURS = 24 * 90;
 const RETENTION_KV_KEY = 'log_archive_cold_snapshot_retention_hours';
 
 /** Why the reaper has nothing to do, or null when it applies. */
-export function coldReaperSkipReason(env: Env): string | null {
+export async function coldReaperSkipReason(env: Env): Promise<string | null> {
   if (!coldArchiveTouched(env)) return 'cold_not_configured';
   // Deleting is irreversible: it stays off until the cold transfer is switched on (its own flag).
-  if (env.AUTHRIM_LOG_ARCHIVE_COLD_TRANSFER !== 'on') return 'cold_transfer_disabled';
+  // Fresh: a switch turned off in the console must stop this at the next run, not a cache TTL later.
+  if ((await archiveColdTransferSetting(env, { fresh: true })).selected !== 'on')
+    return 'cold_transfer_disabled';
   if (!env.DB_ADMIN) return 'admin_database_missing';
   if (!env.LOG_ARCHIVE_COLD) return 'cold_bucket_binding_missing';
   if (!env.LOG_ARCHIVE_COLD_CATALOG_WRITE_TOKEN) return 'cold_catalog_credentials_missing';
@@ -122,7 +125,7 @@ export async function runColdArchiveReaper(
   env: Env,
   options: { assertLease: () => Promise<void>; now?: () => number }
 ): Promise<Record<string, unknown>> {
-  const skipped = coldReaperSkipReason(env);
+  const skipped = await coldReaperSkipReason(env);
   if (skipped) return { skipped };
   const config = resolveColdArchiveConfig(env);
   if (!config) return { skipped: 'cold_not_configured' };

@@ -17,6 +17,8 @@ export interface LogStorageSettings {
   'log-storage.archive_query_engine': string;
   /** Whether the admin log screens also read the cold archive table (days the cold transfer completed) */
   'log-storage.archive_cold_read': string;
+  /** Whether the maintenance copies closed days of the hot archive table into the cold one */
+  'log-storage.archive_cold_transfer': string;
 }
 
 export const LOG_STORAGE_SETTINGS_META: Record<keyof LogStorageSettings, SettingMeta> = {
@@ -69,6 +71,17 @@ export const LOG_STORAGE_SETTINGS_META: Record<keyof LogStorageSettings, Setting
       'When on, a day the cold transfer has completed is read from the cold archive table instead of the hot one (a day is read from one table only). Both query engines honour it (r2_sql reads the cold bucket through its own R2 SQL client, with LOG_ARCHIVE_COLD_R2_SQL_READ_TOKEN or else the hot bucket token). Leave it off until the cold transfer is on and late-arriving rows are re-copied: a row that reaches the hot table after its day was copied is not shown while this is on.',
     visibility: 'admin',
   },
+  'log-storage.archive_cold_transfer': {
+    key: 'log-storage.archive_cold_transfer',
+    type: 'enum',
+    enum: ['off', 'on'],
+    default: 'off',
+    envKey: 'AUTHRIM_LOG_ARCHIVE_COLD_TRANSFER',
+    label: 'Copy closed days to the cold archive',
+    description:
+      'When on, the maintenance copies each closed UTC day of the hot log archive table into the cold archive table, and later copies rows that reach the hot table after their day was copied. It needs the Pipelines mode and a configured cold archive, and the cold archive reclamation (which deletes unreferenced cold files) only runs while it is on. It does not change what the log screens read: that is the setting to read the cold archive.',
+    visibility: 'admin',
+  },
 };
 
 export const LOG_STORAGE_CATEGORY_META: CategoryMeta = {
@@ -83,4 +96,5 @@ export const LOG_STORAGE_DEFAULTS: LogStorageSettings = {
   'log-storage.archive_read_concurrency': 4,
   'log-storage.archive_query_engine': 'current',
   'log-storage.archive_cold_read': 'off',
+  'log-storage.archive_cold_transfer': 'off',
 };

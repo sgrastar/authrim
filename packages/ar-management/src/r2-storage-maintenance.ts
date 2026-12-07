@@ -265,7 +265,10 @@ async function recordTaskStart(
   }
 }
 
-function taskAvailability(env: Env, id: TaskId): { enabled: boolean; reason: string | null } {
+async function taskAvailability(
+  env: Env,
+  id: TaskId
+): Promise<{ enabled: boolean; reason: string | null }> {
   if (!env.AUTHRIM_CONFIG) {
     return { enabled: false, reason: 'AUTHRIM_CONFIG is not configured' };
   }
@@ -312,7 +315,7 @@ function taskAvailability(env: Env, id: TaskId): { enabled: boolean; reason: str
     // One task (one lease) for the transfer and the cold clean-up, so a transfer can never be
     // committing while a sweep decides it is finished. The clean-up applies whenever a cold archive
     // exists, even with the transfer switched off.
-    const skipped = coldTransferSkipReason(env);
+    const skipped = await coldTransferSkipReason(env);
     const sweepSkipped = coldSweepSkipReason(env);
     return skipped && sweepSkipped
       ? {
@@ -322,7 +325,7 @@ function taskAvailability(env: Env, id: TaskId): { enabled: boolean; reason: str
       : { enabled: true, reason: null };
   }
   if (id === 'log_archive_cold_reaper') {
-    const skipped = coldReaperSkipReason(env);
+    const skipped = await coldReaperSkipReason(env);
     return skipped
       ? { enabled: false, reason: `Cold log archive reclamation does not apply (${skipped})` }
       : { enabled: true, reason: null };
@@ -417,7 +420,7 @@ export async function runTrackedMaintenanceTask(
   operation: (context: MaintenanceTaskContext) => Promise<Record<string, unknown>>,
   log: MaintenanceLogger
 ): Promise<void> {
-  const availability = taskAvailability(env, id);
+  const availability = await taskAvailability(env, id);
   if (!availability.enabled) {
     const previous = await readTaskState(env, id);
     await writeTaskState(
@@ -922,7 +925,7 @@ export async function processR2StorageMaintenance(env: Env, log: MaintenanceLogg
       log
     );
   // Off unless the deployment opts in; compaction above runs first so the cold table is tidy.
-  if (!coldTransferSkipReason(env) || !coldSweepSkipReason(env))
+  if (!(await coldTransferSkipReason(env)) || !coldSweepSkipReason(env))
     await runTrackedMaintenanceTask(
       env,
       'log_archive_cold_transfer',
@@ -944,7 +947,7 @@ export async function processR2StorageMaintenance(env: Env, log: MaintenanceLogg
       log
     );
   // Last: it deletes what the compaction, the rewrites and the sweeps above left unreferenced.
-  if (!coldReaperSkipReason(env))
+  if (!(await coldReaperSkipReason(env)))
     await runTrackedMaintenanceTask(
       env,
       'log_archive_cold_reaper',
@@ -980,7 +983,7 @@ export async function getScheduledMaintenanceTaskView(
   now = Date.now()
 ): Promise<R2MaintenanceScheduleView> {
   const task = TASKS.find((candidate) => candidate.id === id)!;
-  const availability = taskAvailability(env, task.id);
+  const availability = await taskAvailability(env, task.id);
   const state = await readTaskState(env, task.id);
   return {
     id: task.id,
