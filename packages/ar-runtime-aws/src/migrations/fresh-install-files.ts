@@ -18,7 +18,7 @@ function releaseVersion(name: string): [number, number, number] | null {
 
 function newer(a: readonly number[], b: readonly number[]): boolean {
   for (let index = 0; index < 3; index += 1) {
-    if (a[index] !== b[index]) return a[index]! > b[index]!;
+    if (a[index] !== b[index]) return a[index] > b[index];
   }
   return false;
 }
