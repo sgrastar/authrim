@@ -73,6 +73,7 @@ const LOCAL_UNSUPPORTED_SECRETS: ReadonlySet<string> = new Set([
   'LOG_ARCHIVE_CATALOG_READ_TOKEN',
   'LOG_ARCHIVE_CATALOG_WRITE_TOKEN',
   'LOG_ARCHIVE_R2_SQL_READ_TOKEN',
+  'LOG_ARCHIVE_COLD_R2_SQL_READ_TOKEN',
 ]);
 
 /** Read every secret the component needs from the local key bundle. */

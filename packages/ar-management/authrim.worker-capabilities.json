@@ -358,6 +358,11 @@
       "name": "LOG_ARCHIVE_R2_SQL_READ_TOKEN",
       "required": false,
       "capability": "logging.archive.sql.read"
+    },
+    {
+      "name": "LOG_ARCHIVE_COLD_R2_SQL_READ_TOKEN",
+      "required": false,
+      "capability": "logging.archive.cold.sql.read"
     }
   ]
 }

@@ -4,6 +4,7 @@ import { assertColdTokenShape } from './log-archive-secrets.js';
 const CHECKED_LOG_ARCHIVE_TOKENS: ReadonlySet<string> = new Set([
   'LOG_ARCHIVE_COLD_CATALOG_WRITE_TOKEN',
   'LOG_ARCHIVE_R2_SQL_READ_TOKEN',
+  'LOG_ARCHIVE_COLD_R2_SQL_READ_TOKEN',
 ]);
 import { assertLogArchiveColdLockMatches, logArchiveColdRuntimeVars } from './log-archive-cold.js';
 import {
