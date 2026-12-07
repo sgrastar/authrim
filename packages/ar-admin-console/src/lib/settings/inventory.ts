@@ -937,10 +937,20 @@ place(
 place(
 	'plat-infra/scale',
 	'Backups',
-	{ advanced: ['tenant_backup.boundary_deadline'] },
+	{
+		advanced: [
+			'tenant_backup.boundary_deadline',
+			'tenant_backup.export_notice_ttl',
+			'tenant_backup.export_notice_max_wait'
+		]
+	},
 	{
 		'tenant_backup.boundary_deadline':
-			'Platform setting only. Writes stop only until the snapshot is taken; the window is how long they may stay stopped if a backup stops partway.'
+			'Platform setting only. Writes stop only until the snapshot is taken; the window is how long they may stay stopped if a backup stops partway.',
+		'tenant_backup.export_notice_ttl':
+			'Platform setting only. Only scheduled background work pauses; requests from users are never paused.',
+		'tenant_backup.export_notice_max_wait':
+			'Platform setting only. After this wait the backup takes its snapshot as it would without a notice.'
 	}
 );
 
@@ -949,7 +959,11 @@ place(
 
 place('hidden', 'Deploy-time or internal', {
 	// Turned on through the Admin API once the cold transfer is on and late rows are re-copied.
-	hidden: ['tenant.user_id_format', 'log-storage.archive_cold_read']
+	hidden: [
+		'tenant.user_id_format',
+		'log-storage.archive_cold_read',
+		'log-storage.archive_cold_transfer'
+	]
 });
 place('hidden', 'Kept by the profile screens', {
 	hidden: [

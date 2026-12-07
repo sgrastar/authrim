@@ -4,7 +4,9 @@ import type { SamlDrWriterInventoryReceipt } from './saml-dr-writer-contract';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import {
   hasTenantBackupMutationCoverage,
+  isTenantBackupBackgroundMutation,
   runRequiredTenantBackupCoveredEffect,
+  withTenantBackupBackgroundMutation,
   withTenantBackupMutationCoverage,
   type TenantBackupMutationCoverage,
 } from './covered-mutation';
@@ -180,7 +182,11 @@ export async function runSamlDrCoveredOperation<
   // the permit would leave it open and block a later switch of the primary.
   return backupEnabled && !hasTenantBackupMutationCoverage(env, coverage)
     ? runRequiredTenantBackupCoveredEffect(
-        { CONTROL: env.SAML_DR_MUTATION_CONTROL },
+        // Cron work marks its CONTROL binding as background; this outer permit covers every
+        // writer inside, so it carries the same mark (a backup export notice can refuse it).
+        isTenantBackupBackgroundMutation((env as { CONTROL?: unknown }).CONTROL)
+          ? withTenantBackupBackgroundMutation({ CONTROL: env.SAML_DR_MUTATION_CONTROL })
+          : { CONTROL: env.SAML_DR_MUTATION_CONTROL },
         coverage,
         () => runReplicationWriterOperation(env, runOwned)
       )

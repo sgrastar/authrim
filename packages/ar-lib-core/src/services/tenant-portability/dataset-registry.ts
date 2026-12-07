@@ -282,7 +282,7 @@ const TABLE_GROUPS: Partial<
       control_worker_inventory_drift_findings control_worker_observed_bindings control_worker_required_data_roles
       control_service_site_bindings
     `,
-    ephemeral: `tenant_backup_boundary_plans tenant_backup_boundary_receipts tenant_backup_mutation_permits tenant_backup_mutation_boundaries tenant_backup_restore_targets tenant_backup_snapshots tenant_backup_preimages authrim_runtime_probes`,
+    ephemeral: `tenant_backup_boundary_plans tenant_backup_boundary_receipts tenant_backup_export_notices tenant_backup_mutation_permits tenant_backup_mutation_boundaries tenant_backup_restore_targets tenant_backup_snapshots tenant_backup_preimages authrim_runtime_probes`,
   },
   lookup: {
     rebuild: `

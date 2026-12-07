@@ -6,6 +6,7 @@ import {
 } from './operation-store';
 import { executeTenantBackupBatch, type TenantBackupOperationHandlers } from './operation-executor';
 import { TenantBackupBoundaryFailure, type TenantBackupBoundaryTimings } from './snapshot-boundary';
+import { TENANT_BACKUP_EXPORT_NOTICE_PENDING } from './export-notice-contract';
 
 /** At most one tick's worth of failed boundary attempts (the tick claims at most 5 operations). */
 const TENANT_BACKUP_BOUNDARY_TIMINGS_LIMIT = 5;
@@ -132,9 +133,12 @@ export async function runTenantBackupScheduler(
           continue;
         }
         // Writers still draining when the boundary is admitted is contention, not a fault: keep
-        // retrying with back-off instead of parking the operation in 'waiting'.
+        // retrying with back-off instead of parking the operation in 'waiting'. So is an export
+        // whose notice is still waiting for background writers to finish.
         await store.retryFailure(lease, current.revision, now(), permanent, {
-          transient: errorCode === TENANT_BACKUP_BOUNDARY_WRITERS_PENDING_FAILURE,
+          transient:
+            errorCode === TENANT_BACKUP_BOUNDARY_WRITERS_PENDING_FAILURE ||
+            errorCode === TENANT_BACKUP_EXPORT_NOTICE_PENDING,
         });
       }
       failures++;

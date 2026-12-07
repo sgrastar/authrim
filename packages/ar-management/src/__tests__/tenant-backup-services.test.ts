@@ -5,6 +5,7 @@ import {
   processTenantBackupMaintenance,
   getTenantBackupBoundaryClient,
   abortTenantBackupBoundary,
+  clearTenantBackupExportNotice,
 } from '../tenant-backup-services';
 const db = vi.hoisted(() => ({ execute: vi.fn(), query: vi.fn(), queryOne: vi.fn() }));
 const uploads = vi.hoisted(() => ({ claim: vi.fn(), complete: vi.fn() }));
@@ -206,4 +207,29 @@ it('aborts the deterministic sealed export boundary and treats a missing invento
   expect(request?.inventoryDigest).toBe('ab'.repeat(32));
   expect(request?.action).toBe('abort');
   expect(request?.boundaryId).toMatch(/^[a-f0-9]{64}$/);
+});
+
+it('removes the export notice of the operation, and leaves a failed removal to expiry', async () => {
+  const requests: unknown[] = [];
+  const context = { lease: { tenantId: 'tenant', operationId: 'operation' } } as never;
+  const env = {
+    CONTROL: {
+      async tenantBackupExportNotice(request: unknown) {
+        requests.push(request);
+        return { ready: true };
+      },
+    },
+  } as unknown as Env;
+  await clearTenantBackupExportNotice(env, context);
+  expect(requests).toEqual([{ action: 'clear', tenantId: 'tenant', operationId: 'operation' }]);
+  const failing = {
+    CONTROL: {
+      async tenantBackupExportNotice() {
+        throw new Error('control_internal_error');
+      },
+    },
+  } as unknown as Env;
+  await expect(clearTenantBackupExportNotice(failing, context)).resolves.toBeUndefined();
+  // A Control without notices: nothing to remove.
+  await expect(clearTenantBackupExportNotice({} as Env, context)).resolves.toBeUndefined();
 });

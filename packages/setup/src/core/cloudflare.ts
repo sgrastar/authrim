@@ -465,6 +465,8 @@ export interface ProvisionOptions {
   logArchiveColdBucketName?: string;
   /** Catalog Write + Storage Write token scoped to the cold bucket only (never the hot one). */
   logArchiveColdWriteToken?: string;
+  /** The cold token was issued by Setup (policy verified then): skip re-inspection under OAuth. */
+  logArchiveColdIssuedBySetup?: boolean;
   logArchiveCatalogSecrets?: { readToken: string; writeToken: string; sinkToken?: string };
   /** Account the staged tokens were issued for by Setup; tokens bound to it skip policy re-inspection. */
   logArchiveIssuedForAccountId?: string;
@@ -9354,6 +9356,9 @@ export async function provisionResources(options: ProvisionOptions): Promise<Pro
       {
         inspectPolicies: logArchivePolicyVerified ? false : undefined,
         extraWriteTokens: [coldToken],
+        ...(options.logArchiveColdIssuedBySetup && logArchivePolicyVerified
+          ? { inspectExtraPolicies: false }
+          : {}),
       }
     );
   }

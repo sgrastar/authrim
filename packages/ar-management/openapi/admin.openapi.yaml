@@ -93,7 +93,15 @@ info:
     `tenant_backup.boundary_deadline` (`5s`, `15s` or `60s`; default `5s`, environment variable
     `TENANT_BACKUP_BOUNDARY_DEADLINE`): the longest a tenant backup export may refuse the tenant's
     writes while it takes its snapshot. Writes are refused only until the snapshot is taken; the
-    window bounds the refusal when an export stops partway.
+    window bounds the refusal when an export stops partway. It also holds
+    `tenant_backup.export_notice_ttl` (`off`, `1m`, `2m`, `5m` or `10m`; default `2m`, environment
+    variable `TENANT_BACKUP_EXPORT_NOTICE_TTL`): before its snapshot an export asks scheduled
+    background work to pause its writes for the tenant (and environment-wide background writes),
+    and this bounds the pause if the export stops renewing the notice; user requests are never
+    paused, and `off` sends no notice. `tenant_backup.export_notice_max_wait` (`30s`, `1m`, `2m` or
+    `5m`; default `2m`, environment variable `TENANT_BACKUP_EXPORT_NOTICE_MAX_WAIT`) is how long
+    the export waits for background writes already running to finish before it takes the snapshot
+    anyway.
 
     The platform can turn a named capability off for tenants (platform setting category
     `tenant-capabilities`: `webhooks`, `dynamic_client_registration`, `external_plugins`,

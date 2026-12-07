@@ -9,7 +9,10 @@ import {
 import { type LogIcebergQueueReference, type LogIcebergRuntimeEnv } from './log-iceberg-runtime';
 import { LOG_ICEBERG_DB_NOW, LogIcebergTableLease } from './log-iceberg-lease';
 import { logIcebergMutationScope, logIcebergWriterForTenant } from './log-iceberg-runtime';
-import { runTenantBackupCoveredEffect } from './tenant-portability/covered-mutation';
+import {
+  isTenantBackupMutationDeferred,
+  runTenantBackupCoveredEffect,
+} from './tenant-portability/covered-mutation';
 
 interface DeliveryHead extends Omit<LogIcebergQueueReference, 'payload_type' | 'schema_version'> {
   tenant_id: string;
@@ -63,6 +66,8 @@ export async function dispatchLogIcebergOutboxPage(
           );
           if (result.rowsAffected === 1) queued++;
         } catch (error) {
+          // A backup export asked background work to wait: nothing was dispatched.
+          if (isTenantBackupMutationDeferred(error)) throw error;
           await lease.assert();
           const delay = Math.min(3600000, 30000 * 2 ** Math.min(attempts, 7));
           const code =
@@ -80,7 +85,10 @@ export async function dispatchLogIcebergOutboxPage(
       try {
         if (ports.coverTenant) await ports.coverTenant(head.tenant_id, run);
         else await run();
-      } catch {
+      } catch (error) {
+        // A backup export asked background work to wait: the row stays as it is and the
+        // next run picks it up. That is not a failure.
+        if (isTenantBackupMutationDeferred(error)) continue;
         // A frozen tenant must not prevent recovery of other tenants. A lost
         // scanner lease, however, stops all subsequent effects immediately.
         await lease.assert();

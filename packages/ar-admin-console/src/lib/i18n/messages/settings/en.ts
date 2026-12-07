@@ -449,6 +449,21 @@ export const enSettings: Record<keyof typeof jaSettings, string> = {
 	'set.k.tenant_backup.boundary_deadline.5s': '5 seconds',
 	'set.k.tenant_backup.boundary_deadline.15s': '15 seconds',
 	'set.k.tenant_backup.boundary_deadline.60s': '60 seconds',
+	'set.k.tenant_backup.export_notice_ttl': 'Backup notice to background work',
+	'set.k.tenant_backup.export_notice_ttl.desc':
+		'Before a tenant backup takes its snapshot, it asks background work (scheduled log maintenance and other scheduled jobs) to pause its writes, so the snapshot does not wait behind them. Requests from users are never paused. This is how long the notice lasts if the backup stops renewing it; background work for the tenant, and background work for the whole environment, waits at most this long. Off sends no notice. Platform setting; 2 minutes by default.',
+	'set.k.tenant_backup.export_notice_ttl.off': 'Off',
+	'set.k.tenant_backup.export_notice_ttl.1m': '1 minute',
+	'set.k.tenant_backup.export_notice_ttl.2m': '2 minutes',
+	'set.k.tenant_backup.export_notice_ttl.5m': '5 minutes',
+	'set.k.tenant_backup.export_notice_ttl.10m': '10 minutes',
+	'set.k.tenant_backup.export_notice_max_wait': 'Backup wait for background work',
+	'set.k.tenant_backup.export_notice_max_wait.desc':
+		'How long a tenant backup waits, after its notice, for background writes that had already started to finish. After that it takes its snapshot as it would without a notice. Platform setting; 2 minutes by default.',
+	'set.k.tenant_backup.export_notice_max_wait.30s': '30 seconds',
+	'set.k.tenant_backup.export_notice_max_wait.1m': '1 minute',
+	'set.k.tenant_backup.export_notice_max_wait.2m': '2 minutes',
+	'set.k.tenant_backup.export_notice_max_wait.5m': '5 minutes',
 
 	'set.k.tenant_capabilities.webhooks': 'Tenants may use webhooks',
 	'set.k.tenant_capabilities.webhooks.desc':

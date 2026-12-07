@@ -25,6 +25,7 @@ import {
 import {
   publishLogArchiveSecrets,
   logArchiveColdProvisionOptions,
+  isColdWriteTokenSupplied,
   logArchiveColdBucketNameOf,
   loadIssuedLogArchiveAccountId,
   stageLogArchiveSecrets,
@@ -2447,7 +2448,12 @@ export function createApiRoutes(): Hono {
     });
   });
 
-  function logArchiveFailure(c: Context, error: unknown, bootstrapCleanupRequired = false) {
+  function logArchiveFailure(
+    c: Context,
+    error: unknown,
+    bootstrapCleanupRequired = false,
+    coldIssuing = false
+  ) {
     if (error instanceof z.ZodError)
       return c.json(
         {
@@ -2475,6 +2481,8 @@ export function createApiRoutes(): Hono {
       {
         success: false,
         error: code,
+        // The cold token was part of this round: the UI adds the guidance text.
+        ...(coldIssuing ? { coldIssuance: true } : {}),
         // Which step Cloudflare refused and what it said (redacted), so the cause is visible.
         ...(error instanceof LogArchiveApiError && error.detail
           ? { detail: formatLogArchiveFailure(error.status, error.detail) }
@@ -2523,6 +2531,7 @@ export function createApiRoutes(): Hono {
         | undefined;
       let bootstrapSubmitted = false;
       let issuanceStarted = false;
+      let coldIssuing = false;
       try {
         const request = z
           .object({
@@ -2568,15 +2577,28 @@ export function createApiRoutes(): Hono {
           (config.cloudflare?.accountId && config.cloudflare.accountId !== accountId)
         )
           throw new LogArchiveApiError(409, 'log_archive_cloudflare_credentials_invalid');
+        const coldIssue =
+          request.mode === 'pipeline' &&
+          !(await isColdWriteTokenSupplied(
+            resolveWebDeploymentKeysDir(baseDir, request.environment, config)
+          ));
+        coldIssuing = coldIssue;
         issuanceStarted = true;
         const {
           warning,
           reused: _reused,
           ...issued
-        } = await ensureLogArchiveTokens({ baseDir, accountId, ...request });
+        } = await ensureLogArchiveTokens({
+          baseDir,
+          accountId,
+          ...request,
+          // Pipelines environments get the cold archive by default; an operator-supplied cold
+          // token (environment variable) takes precedence and no cold child is issued then.
+          ...(coldIssue ? { cold: true } : {}),
+        });
         return c.json({ success: true, issued, ...(warning ? { warning } : {}) });
       } catch (error) {
-        return logArchiveFailure(c, error, bootstrapSubmitted && !issuanceStarted);
+        return logArchiveFailure(c, error, bootstrapSubmitted && !issuanceStarted, coldIssuing);
       } finally {
         await operation?.release();
       }
@@ -2708,10 +2730,13 @@ export function createApiRoutes(): Hono {
           createLogArchiveConfig(request.environment, request.mode, {
             dbRetentionDays: request.dbRetentionDays,
           });
+        // A new Pipelines environment starts with the cold archive; an existing one is untouched.
+        const cold =
+          !current && request.mode === 'pipeline' ? { cold: { enabled: true as const } } : {};
         assertLogArchiveImplemented(archive);
         const committed = AuthrimConfigSchema.parse({
           ...source,
-          logging: { ...source.logging, archive },
+          logging: { ...source.logging, archive, ...cold },
           features: {
             ...source.features,
             r2: { enabled: true },
@@ -2771,6 +2796,18 @@ export function createApiRoutes(): Hono {
         }
         if (source.cloudflare?.accountId && source.cloudflare.accountId !== accountId)
           throw new Error('log_archive_cloudflare_credentials_invalid');
+        // A cold archive needs a cold write token: issued in the same round as the others, or
+        // supplied. Environments issued without one are not given it automatically. Checked
+        // before anything is restaged, so a refusal keeps the issued secrets and evidence.
+        if (committed.logging?.cold?.enabled) {
+          const keysDir = resolveWebDeploymentKeysDir(baseDir, request.environment, committed);
+          const issuedCold =
+            !('readToken' in request) &&
+            (await loadStagedLogArchiveEvidence(baseDir, request.environment))?.issuance
+              ?.coldWriteTokenId;
+          if (!issuedCold && !(await isColdWriteTokenSupplied(keysDir)))
+            throw new LogArchiveApiError(409, 'log_archive_cold_write_token_missing');
+        }
         await new LogArchiveApi(accountId, credential.token).verifyCatalogCredentials(
           secrets.readToken,
           secrets.writeToken,
@@ -2784,7 +2821,7 @@ export function createApiRoutes(): Hono {
           });
         await saveEnvironmentConfig(envPaths, committed);
         state.config = committed;
-        return c.json({ success: true, archive });
+        return c.json({ success: true, archive, logging: committed.logging });
       } catch (error) {
         return logArchiveFailure(c, error);
       } finally {
@@ -4392,7 +4429,10 @@ export function createApiRoutes(): Hono {
                 ),
               }
             : {}),
-          ...(await logArchiveColdProvisionOptions(config.logging, provisioningKeysDir)),
+          ...(await logArchiveColdProvisionOptions(config.logging, provisioningKeysDir, {
+            baseDir: rootDir,
+            environment: env,
+          })),
           provisioningIntentResources: provisioningAttempt.intent.resources,
           onProgress: addProgress,
           databaseConfig: config.database,

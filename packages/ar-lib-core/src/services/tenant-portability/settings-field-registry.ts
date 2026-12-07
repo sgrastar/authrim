@@ -535,6 +535,7 @@ const REVIEWED_FIELDS: readonly [string, TenantSettingValueType, TenantSettingHa
       `
     log-storage.archive_query_engine
     log-storage.archive_cold_read
+    log-storage.archive_cold_transfer
   `,
     ],
     [
@@ -1320,6 +1321,8 @@ const REVIEWED_FIELDS: readonly [string, TenantSettingValueType, TenantSettingHa
       'value',
       `
     tenant_backup.boundary_deadline
+    tenant_backup.export_notice_ttl
+    tenant_backup.export_notice_max_wait
   `,
     ],
     [
