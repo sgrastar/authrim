@@ -9,10 +9,13 @@
  * and Wrangler children inherit it.
  *
  * - A token the operator set in `CLOUDFLARE_API_TOKEN` always wins; no session is minted then.
- * - The session token expires after `SESSION_TTL_MS` and is deleted when the command ends. A run
- *   that died is cleaned up by the next one (by name), so a leftover lives at most until expiry.
+ * - The session token expires after `SESSION_TTL_MS` and is deleted when the command ends, also
+ *   when it ends with `process.exit` or an uncaught error (`registerCfSessionExitRelease`). A run
+ *   killed outright is cleaned up by the next one (by name), so a leftover lives at most until
+ *   expiry.
  * - The token value is read only from cf's JSON stdout and never logged or put on argv.
  */
+import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -20,7 +23,9 @@ import { join } from 'node:path';
 import {
   CF_VERSION,
   CfCliError,
+  cfChildEnv,
   cloudflareCli,
+  resolveCfEntry,
   runCf,
   runCfJson,
   type CfRunOptions,
@@ -102,6 +107,16 @@ export interface CfSessionDependencies {
   /** Runs `run` after `delayMs` without keeping the process alive; returns a cancel function. */
   schedule?: (run: () => void, delayMs: number) => () => void;
   /**
+   * Runs cf synchronously as the profile (the process `exit` handler cannot await). Returns its
+   * stdout when it exits with 0, else null.
+   */
+  runCfSync?: (
+    args: readonly string[],
+    options: { accountId: string; timeoutMs: number }
+  ) => string | null;
+  /** Blocks for `ms` (the `exit` handler's wait before listing again). */
+  sleepSync?: (ms: number) => void;
+  /**
    * Whether a new session token's permissions are in effect yet. Cloudflare verifies a new token
    * at once but applies its permissions a few seconds later (401 until then). Omitted: not checked.
    */
@@ -162,7 +177,11 @@ async function awaitSessionTokenEffective(
     if (delay === undefined) break;
     await sleep(delay);
   }
-  await deleteSessionToken(token.id, token.accountId, env, deps).catch(() => undefined);
+  // Deleted: nothing for the `exit` handler to look for. If the delete failed it keeps looking.
+  await deleteSessionToken(token.id, token.accountId, env, deps).then(
+    () => confirmMint(token),
+    () => undefined
+  );
   throw new CfSessionError(
     'cf_session_token_invalid',
     'Cloudflare did not put the new setup session token into effect. Try again in a minute.'
@@ -477,6 +496,24 @@ async function createAccountToken(
   };
 }
 
+interface UnconfirmedMint {
+  name: string;
+  accountId: string;
+}
+
+/**
+ * Session tokens whose create call started but whose result never reached `active`: still in
+ * flight, or failed in a way that does not prove nothing was created (a timeout, cleaning up the
+ * policy file, an unreadable reply). The process `exit` handler finds them by name.
+ */
+let unconfirmed: UnconfirmedMint[] = [];
+const mintMarks = new WeakMap<CfSessionToken, UnconfirmedMint>();
+
+function confirmMint(token: CfSessionToken): void {
+  const mark = mintMarks.get(token);
+  if (mark) unconfirmed = unconfirmed.filter((entry) => entry !== mark);
+}
+
 export async function mintSessionToken(
   accountId: string,
   env: NodeJS.ProcessEnv = process.env,
@@ -484,16 +521,21 @@ export async function mintSessionToken(
 ): Promise<CfSessionToken> {
   const policy = buildSessionPolicy(await listPermissionGroups(accountId, env, deps), accountId);
   const createdAt = deps.now();
-  return createAccountToken(
+  const name = `${sessionTokenNamePrefix(accountId)}${createdAt}-${deps.randomSuffix()}`;
+  const mark: UnconfirmedMint = { name, accountId };
+  unconfirmed.push(mark);
+  const token = await createAccountToken(
     {
       accountId,
-      name: `${sessionTokenNamePrefix(accountId)}${createdAt}-${deps.randomSuffix()}`,
+      name,
       expiresAt: createdAt + SESSION_TTL_MS,
       policy,
     },
     env,
     deps
   );
+  mintMarks.set(token, mark);
+  return token;
 }
 
 /**
@@ -685,6 +727,9 @@ interface ActiveSession {
 }
 
 let active: ActiveSession | null = null;
+/** A token `releaseCfSession` took out of `active` and is still deleting. */
+let releasing: CfSessionToken | null = null;
+let exitReleaseRegistered = false;
 let pending: Promise<CfSessionToken | null> | null = null;
 let retained = false;
 let cancelRefresh: (() => void) | null = null;
@@ -803,12 +848,15 @@ export async function ensureCfSession(
       await cleanupStaleSessionTokens(accountId, env, deps).catch(() => 0);
     }
     const token = await mintSessionToken(accountId, env, deps);
-    // Before anything uses it: the first REST call of a command may come right away.
+    // Before anything uses it: the first REST call of a command may come right away. Until it is in
+    // `active` it stays unconfirmed, so the `exit` handler still finds it by name.
     await awaitSessionTokenEffective(token, env, deps);
+    // Same step as the confirmation: the `exit` handler always sees the token one way or the other.
     active = {
       token,
       previousAccountId: previous ? previous.previousAccountId : env.CLOUDFLARE_ACCOUNT_ID,
     };
+    confirmMint(token);
     env.CLOUDFLARE_API_TOKEN = token.value;
     env.CLOUDFLARE_ACCOUNT_ID = accountId;
     startRefreshTimer(token, env, deps);
@@ -841,15 +889,183 @@ export async function releaseCfSession(
     if (session.previousAccountId === undefined) delete env.CLOUDFLARE_ACCOUNT_ID;
     else env.CLOUDFLARE_ACCOUNT_ID = session.previousAccountId;
   }
-  await deleteSessionToken(session.token.id, session.token.accountId, env, deps).catch(
-    () => undefined
-  );
+  releasing = session.token;
+  try {
+    await deleteSessionToken(session.token.id, session.token.accountId, env, deps).catch(
+      () => undefined
+    );
+  } finally {
+    if (releasing === session.token) releasing = null;
+  }
+}
+
+/** Upper bound for the delete run from the `exit` handler (it blocks the process's exit). */
+export const EXIT_RELEASE_TIMEOUT_MS = 15_000;
+
+/**
+ * `runOptions` for a synchronous run: the profile's environment without overriding credentials,
+ * telemetry off as `cfChildEnv` sets it, and a fresh empty working directory of its own (the
+ * shared one is removed by its own `exit` handler, which may run first).
+ */
+function runCfSyncDefault(
+  args: readonly string[],
+  options: { accountId: string; timeoutMs: number }
+): string | null {
+  const childEnv = cfChildEnv(process.env, { CLOUDFLARE_ACCOUNT_ID: options.accountId });
+  for (const name of PROFILE_OVERRIDING_ENV) delete childEnv[name];
+  const cleanEnv: Record<string, string> = {};
+  for (const [name, value] of Object.entries(childEnv)) {
+    if (value !== undefined) cleanEnv[name] = value;
+  }
+  const cwd = mkdtempSync(join(tmpdir(), 'authrim-cf-exit-'));
+  try {
+    const result = spawnSync(process.execPath, [resolveCfEntry(), ...args], {
+      cwd,
+      env: cleanEnv,
+      // stdout only for a token list (ids and names; cf never prints existing token values).
+      stdio: ['ignore', 'pipe', 'ignore'],
+      encoding: 'utf8',
+      timeout: options.timeoutMs,
+      windowsHide: true,
+    });
+    return result.status === 0 && typeof result.stdout === 'string' ? result.stdout : null;
+  } finally {
+    try {
+      rmSync(cwd, { recursive: true, force: true });
+    } catch {
+      // Best effort: an empty directory in the temp folder.
+    }
+  }
+}
+
+/** IDs of the tokens with the given names, read synchronously page by page. */
+function findTokenIdsSync(
+  names: ReadonlySet<string>,
+  accountId: string,
+  env: NodeJS.ProcessEnv,
+  run: NonNullable<CfSessionDependencies['runCfSync']>,
+  remainingMs: () => number
+): Map<string, string> {
+  const found = new Map<string, string>();
+  for (let page = 1; page <= TOKEN_LIST_MAX_PAGES && remainingMs() > 0; page++) {
+    const stdout = run(
+      [
+        'accounts',
+        'tokens',
+        'list',
+        '--page',
+        String(page),
+        '--per-page',
+        String(TOKEN_LIST_PAGE_SIZE),
+        // A mint that timed out long ago may have produced a token that has expired since.
+        '--include-expired',
+        ...profileArgs(env),
+      ],
+      { accountId, timeoutMs: remainingMs() }
+    );
+    if (stdout === null) break;
+    let raw: unknown;
+    try {
+      raw = JSON.parse(stdout);
+    } catch {
+      break;
+    }
+    const tokens = Array.isArray(raw) ? raw : [];
+    for (const entry of tokens) {
+      const token = asRecord(entry);
+      if (
+        typeof token?.name === 'string' &&
+        names.has(token.name) &&
+        typeof token.id === 'string'
+      ) {
+        found.set(token.name, token.id);
+      }
+    }
+    if (found.size === names.size || tokens.length < TOKEN_LIST_PAGE_SIZE) break;
+  }
+  return found;
+}
+
+/** Wait before listing again for a mint not found yet (its create may still be landing). */
+export const EXIT_RELEASE_RELIST_DELAY_MS = 2_000;
+
+function sleepSync(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+/**
+ * Deletes the session token synchronously, for the process `exit` event (it cannot await). Does
+ * nothing for a session the Web UI retained (its shutdown releases it) or one already released;
+ * finishes a release whose delete had not completed yet, and finds tokens whose mint was in
+ * flight or failed unconfirmed by their names (listing once more after a short wait for any not
+ * found: a create may still be landing). Takes at most about `EXIT_RELEASE_TIMEOUT_MS`. Best effort, never throws.
+ */
+export function releaseCfSessionSync(
+  env: NodeJS.ProcessEnv = process.env,
+  deps: CfSessionDependencies = defaultDependencies
+): void {
+  if (retained) return;
+  stopRefreshTimer();
+  const token = active?.token ?? releasing;
+  const mints = unconfirmed;
+  active = null;
+  releasing = null;
+  unconfirmed = [];
+  if (!token && mints.length === 0) return;
+  const run = deps.runCfSync ?? runCfSyncDefault;
+  const deadline = Date.now() + EXIT_RELEASE_TIMEOUT_MS;
+  const remainingMs = () => deadline - Date.now();
+  const remove = (id: string, accountId: string) =>
+    run(['accounts', 'tokens', 'delete', id, '--force', ...profileArgs(env)], {
+      accountId,
+      timeoutMs: remainingMs(),
+    });
+  try {
+    if (token) remove(token.id, token.accountId);
+    for (const accountId of new Set(mints.map((mint) => mint.accountId))) {
+      const names = new Set(
+        mints.filter((mint) => mint.accountId === accountId).map((mint) => mint.name)
+      );
+      const removed = new Set<string>();
+      for (let attempt = 0; attempt < 2 && remainingMs() > 0; attempt++) {
+        if (attempt > 0)
+          (deps.sleepSync ?? sleepSync)(Math.min(EXIT_RELEASE_RELIST_DELAY_MS, remainingMs()));
+        const pendingNames = new Set([...names].filter((name) => !removed.has(name)));
+        for (const [name, id] of findTokenIdsSync(pendingNames, accountId, env, run, remainingMs)) {
+          if (remainingMs() <= 0) break;
+          remove(id, accountId);
+          removed.add(name);
+        }
+        if (removed.size === names.size) break;
+      }
+    }
+  } catch {
+    // The token still expires on its own, and the next run's clean-up removes it.
+  }
+}
+
+/**
+ * Makes a CLI command's end delete its session token even when it skips commander's `postAction`
+ * (`process.exit`, an uncaught error). Registers one `exit` listener per process; later calls do
+ * nothing. `target` is for tests.
+ */
+export function registerCfSessionExitRelease(
+  env: NodeJS.ProcessEnv = process.env,
+  deps: CfSessionDependencies = defaultDependencies,
+  target: Pick<NodeJS.Process, 'once'> = process
+): void {
+  if (exitReleaseRegistered) return;
+  exitReleaseRegistered = true;
+  target.once('exit', () => releaseCfSessionSync(env, deps));
 }
 
 /** Tests only. */
 export function resetCfSessionForTesting(): void {
   active = null;
+  releasing = null;
+  unconfirmed = [];
   pending = null;
   retained = false;
+  exitReleaseRegistered = false;
   stopRefreshTimer();
 }
