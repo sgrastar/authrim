@@ -111,9 +111,17 @@ import {
   type ReadAvailableDiskBytes,
 } from './local-deployment-capacity.js';
 import {
+  bulkUpdateWorkerSecrets,
+  createWorkerDeployment,
+  getWorkerVersionDetail,
+  isWorkerApiRejection,
   hasExactR2BucketOwnership,
   listWorkerCronTriggers,
+  listWorkerDeployments,
+  listWorkerSecrets,
   readWorkerMigrationState,
+  type WorkerApiCallOptions,
+  WorkerApiOutcomeUnknownError,
   type WorkerMigrationState,
 } from './cloudflare.js';
 
@@ -543,15 +551,9 @@ export interface LegacyStaticSecretCleanupResult {
   activeVersionIds: Partial<Record<WorkerComponent, string>>;
 }
 
-function parseWranglerSecretNames(stdout: unknown): Set<string> {
-  const output = String(stdout).trim();
-  if (output.length === 0) {
-    throw new Error('Wrangler secret list returned empty JSON output');
-  }
-
-  const parsed = JSON.parse(output) as unknown;
+function parseWorkerSecretNames(parsed: unknown): Set<string> {
   if (!Array.isArray(parsed)) {
-    throw new Error('Wrangler secret list returned a non-array JSON response');
+    throw new Error('Cloudflare secret list returned a non-array response');
   }
 
   return new Set(
@@ -661,39 +663,20 @@ export interface MissingRequiredWorkerSecret {
   secret: string;
 }
 
-/** The secret names bound to a deployed Worker (`wrangler secret list`). */
+/** The secret names bound to a deployed Worker (Cloudflare `…/secrets`). */
 export async function listDeployedWorkerSecretNames(
   options: DeployOptions,
   component: WorkerComponent
 ): Promise<Set<string>> {
   const throttle = makeThrottle(options);
+  const workerName = getWorkerName(options.env, component);
   const listed = await runWithAdaptiveRetry(
-    `Listing secrets for ${getWorkerName(options.env, component)}`,
+    `Listing secrets for ${workerName}`,
     options,
     throttle,
-    () =>
-      execa(
-        'pnpm',
-        [
-          'exec',
-          'wrangler',
-          'secret',
-          'list',
-          '--format',
-          'json',
-          ...getConfigArgs(options),
-          '--env',
-          options.env,
-        ],
-        {
-          cwd: join(options.rootDir, 'packages', component),
-          reject: true,
-          cancelSignal: options.signal,
-          env: { WRANGLER_LOG: 'log' },
-        }
-      )
+    () => callWorkerApi(options, (call) => listWorkerSecrets(workerName, call))
   );
-  return parseWranglerSecretNames(listed.stdout);
+  return parseWorkerSecretNames(listed);
 }
 
 /**
@@ -979,36 +962,14 @@ async function cleanupLegacyStaticSecretsWithoutLease(
     }
 
     try {
+      const workerName = getWorkerName(options.env, component);
       const listed = await runWithAdaptiveRetry(
-        `Listing retired secrets for ${getWorkerName(options.env, component)}`,
+        `Listing retired secrets for ${workerName}`,
         options,
         throttle,
-        () =>
-          execa(
-            'pnpm',
-            [
-              'exec',
-              'wrangler',
-              'secret',
-              'list',
-              '--format',
-              'json',
-              ...getConfigArgs(options),
-              '--env',
-              options.env,
-            ],
-            {
-              cwd: packageDir,
-              reject: true,
-              cancelSignal: options.signal,
-              // Wrangler emits command results through its `log` channel. The deployment
-              // workflow uses WRANGLER_LOG=warn globally, so enable captured JSON output only
-              // for this subprocess without increasing the surrounding CI log verbosity.
-              env: { WRANGLER_LOG: 'log' },
-            }
-          )
+        () => callWorkerApi(options, (call) => listWorkerSecrets(workerName, call))
       );
-      const existingNames = parseWranglerSecretNames(listed.stdout);
+      const existingNames = parseWorkerSecretNames(listed);
       const namesToDelete = retiredNames.filter((name) => existingNames.has(name));
       const context = await getWorkerDeploymentContext(component, options);
       if (isDeployResult(context)) {
@@ -1029,41 +990,39 @@ async function cleanupLegacyStaticSecretsWithoutLease(
         return;
       }
 
+      // A delete whose outcome is unknown may have committed: list the secrets before the error
+      // reaches the deploy retry, and stop when none of these names remain.
       await runWithAdaptiveRetry(
-        `Deleting retired secrets from ${getWorkerName(options.env, component)}`,
+        `Deleting retired secrets from ${workerName}`,
         options,
         throttle,
         () =>
-          runAuthorizedWorkerMutation(context, options, throttle, () =>
-            execa(
-              'pnpm',
-              [
-                'exec',
-                'wrangler',
-                'secret',
-                'bulk',
-                ...getConfigArgs(options),
-                '--env',
-                options.env,
-              ],
-              {
-                cwd: packageDir,
-                reject: true,
-                cancelSignal: options.signal,
-                input: JSON.stringify(
-                  Object.fromEntries(namesToDelete.map((name) => [name, null]))
-                ),
-              }
-            )
-          )
+          runAuthorizedWorkerMutation(context, options, throttle, async () => {
+            try {
+              await callWorkerApi(options, (call) =>
+                bulkUpdateWorkerSecrets(
+                  workerName,
+                  Object.fromEntries(namesToDelete.map((name) => [name, null])),
+                  call
+                )
+              );
+            } catch (error) {
+              if (!(error instanceof WorkerApiOutcomeUnknownError)) throw error;
+              const deleted = await confirmWorkerMutationAfterUnknownOutcome(options, async () => {
+                const remaining = parseWorkerSecretNames(
+                  await callWorkerApi(options, (call) => listWorkerSecrets(workerName, call))
+                );
+                return !namesToDelete.some((name) => remaining.has(name));
+              });
+              if (!deleted) throw error;
+            }
+          })
       );
       for (const secretName of namesToDelete) {
-        options.onProgress?.(
-          `  ✓ Removed retired ${secretName} from ${getWorkerName(options.env, component)}`
-        );
+        options.onProgress?.(`  ✓ Removed retired ${secretName} from ${workerName}`);
       }
 
-      // `wrangler secret bulk` creates and immediately deploys a new Worker version.
+      // A bulk secret update creates and immediately deploys a new Worker version.
       // Report that final active version instead of the pre-cleanup code version.
       const snapshot = await readWorkerTrafficSnapshot(context, options, throttle);
       if (snapshot.specs.length !== 1 || !snapshot.specs[0].endsWith('@100%')) {
@@ -1656,6 +1615,11 @@ function classifyRetry(error: unknown): RetryKind {
   if (/\b429\b|rate[ -]?limit|too many requests/i.test(message)) {
     return 'rate-limit';
   }
+  // The caller has already read the remote state and could not confirm the change (an unreadable
+  // success body or a 408 carries no transient word of its own).
+  if (error instanceof WorkerApiOutcomeUnknownError) {
+    return 'transient';
+  }
   // Wrangler OAuth can briefly return Cloudflare code 10000 even though the same session is
   // accepted moments later. Direct deploys still reconcile remote traffic before replaying, so
   // classifying this exact authentication response as transient does not permit a blind retry.
@@ -1770,6 +1734,149 @@ async function runWithAdaptiveRetry<T>(
   }
 
   throw lastError;
+}
+
+/** A Cloudflare rejection that means the Worker or version does not exist (Wrangler's test). */
+function isWorkerNotFoundRejection(error: unknown): boolean {
+  return (
+    isWorkerApiRejection(error) &&
+    /does not exist|not found|\b10007\b|\b404\b/i.test(getErrorText(error))
+  );
+}
+
+/** A 2xx Cloudflare response whose result was not the expected shape. */
+function isInvalidWorkerApiResponse(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    /^Cloudflare Worker [a-z ]+ returned an invalid response$/u.test(error.message)
+  );
+}
+
+/** Transport options for a remote Worker REST call made on behalf of this deployment. */
+function workerApiCallOptions(options: DeployOptions): WorkerApiCallOptions {
+  const accountId = options.cloudflareAccountId ?? options.deploymentLease?.accountId;
+  return {
+    ...(accountId ? { accountId } : {}),
+    ...(options.signal ? { signal: options.signal } : {}),
+  };
+}
+
+/**
+ * Run one Worker REST call with the deployment's account and cancellation. The request is
+ * aborted with the deployment signal, and a cancelled deployment reports its own abort reason.
+ */
+async function callWorkerApi<T>(
+  options: DeployOptions,
+  request: (call: WorkerApiCallOptions) => Promise<T>
+): Promise<T> {
+  throwIfDeploymentAborted(options);
+  try {
+    return await request(workerApiCallOptions(options));
+  } catch (error) {
+    if (options.signal?.aborted) throw deploymentAbortError(options);
+    throw error;
+  }
+}
+
+/** Whether the Worker's newest deployment already routes exactly this traffic. */
+async function workerTrafficAlreadyActive(
+  workerName: string,
+  traffic: ReadonlyArray<{ versionId: string; percentage: number }>,
+  options: DeployOptions
+): Promise<boolean> {
+  const deployments = await callWorkerApi(options, (call) =>
+    listWorkerDeployments(workerName, call)
+  );
+  const active = deployments.at(-1) as
+    | { versions?: Array<{ version_id?: unknown; percentage?: unknown }> }
+    | undefined;
+  const versions = Array.isArray(active?.versions) ? active.versions : [];
+  return (
+    versions.length === traffic.length &&
+    traffic.every((wanted) =>
+      versions.some(
+        (version) =>
+          version.version_id === wanted.versionId &&
+          Number(version.percentage) === wanted.percentage
+      )
+    )
+  );
+}
+
+/** Reads after an unknown outcome: right away, then after a short wait for readback lag. */
+const WORKER_MUTATION_CONFIRM_DELAYS_MS = [0, 1_000, 3_000] as const;
+
+/**
+ * After a Worker mutation whose outcome is unknown (timeout, network failure, 5xx/408, unreadable
+ * success body), read the remote state a few times, whatever attempt of the deploy retry this was,
+ * and report whether the intended change is visible. A read that fails counts as not yet visible.
+ */
+async function confirmWorkerMutationAfterUnknownOutcome(
+  options: DeployOptions,
+  confirm: () => Promise<boolean>
+): Promise<boolean> {
+  const maxDelayMs = Math.max(0, options.maxRetryDelayMs ?? 300_000);
+  let rateLimited: Error | undefined;
+  let waitMs = 0;
+  for (const delayMs of WORKER_MUTATION_CONFIRM_DELAYS_MS) {
+    await sleepForDeployment(options, Math.max(delayMs, waitMs));
+    waitMs = 0;
+    try {
+      if (await confirm()) return true;
+      rateLimited = undefined;
+    } catch (error) {
+      // An unread state counts as not yet visible. A rate-limited read waits for its Retry-After
+      // before the next read; a cancelled deployment stops at the next sleep.
+      if (classifyRetry(error) === 'rate-limit') {
+        rateLimited = error instanceof Error ? error : new Error(getErrorText(error));
+        waitMs = Math.min(maxDelayMs, getRetryAfterMs(error) ?? maxDelayMs);
+      } else {
+        rateLimited = undefined;
+      }
+    }
+  }
+  throwIfDeploymentAborted(options);
+  // Hand a rate limit to the deploy retry, which then waits for it before any resend.
+  if (rateLimited) throw rateLimited;
+  return false;
+}
+
+/**
+ * Create a deployment for this traffic. A POST whose outcome is unknown may have committed, so the
+ * active deployment is read before the error reaches the deploy retry; when it already routes this
+ * traffic the promotion is done. When the change cannot be confirmed the error is rethrown and the
+ * deploy retry may send it again: that can only record another deployment of identical traffic,
+ * which leaves routing unchanged.
+ */
+async function createWorkerDeploymentReconciled(
+  workerName: string,
+  traffic: ReadonlyArray<{ versionId: string; percentage: number }>,
+  options: DeployOptions
+): Promise<void> {
+  try {
+    await callWorkerApi(options, (call) => createWorkerDeployment(workerName, traffic, call));
+  } catch (error) {
+    if (!(error instanceof WorkerApiOutcomeUnknownError)) throw error;
+    if (
+      await confirmWorkerMutationAfterUnknownOutcome(options, () =>
+        workerTrafficAlreadyActive(workerName, traffic, options)
+      )
+    ) {
+      return;
+    }
+    throw error;
+  }
+}
+
+/** `<version-id>@<percentage>%` traffic specs as Cloudflare deployment versions. */
+function parseTrafficSpecs(
+  specs: readonly string[]
+): Array<{ versionId: string; percentage: number }> {
+  return specs.map((spec) => {
+    const match = /^([^@\s]+)@(\d+(?:\.\d+)?)%$/u.exec(spec);
+    if (!match) throw new NonRetryableDeploymentError('Invalid Worker traffic specification');
+    return { versionId: match[1], percentage: Number(match[2]) };
+  });
 }
 
 function getConfigArgs(options: DeployOptions): string[] {
@@ -1946,16 +2053,14 @@ interface WranglerVersionBinding {
   id?: unknown;
 }
 
-function parseWranglerVersionD1Bindings(output: unknown): Record<string, string> {
-  if (typeof output !== 'string' || output.trim().length === 0) {
+function parseWorkerVersionD1Bindings(version: unknown): Record<string, string> {
+  if (version === null || version === undefined) {
     throw new Error('worker_version_binding_readback_empty');
   }
-  let parsed: { resources?: { bindings?: WranglerVersionBinding[] } };
-  try {
-    parsed = JSON.parse(output) as typeof parsed;
-  } catch {
-    throw new Error('worker_version_binding_readback_invalid_json');
+  if (typeof version !== 'object' || Array.isArray(version)) {
+    throw new Error('worker_version_binding_readback_invalid');
   }
+  const parsed = version as { resources?: { bindings?: WranglerVersionBinding[] } };
   if (!Array.isArray(parsed.resources?.bindings)) {
     throw new Error('worker_version_binding_readback_invalid');
   }
@@ -2003,32 +2108,13 @@ async function verifyUploadedWorkerD1Bindings(
     options,
     throttle,
     async () => {
-      const commandResult = await execa(
-        'pnpm',
-        [
-          'exec',
-          'wrangler',
-          'versions',
-          'view',
-          cloudflareVersionId,
-          '--json',
-          ...getConfigArgs(options),
-          '--env',
-          options.env,
-        ],
-        {
-          cwd: context.packageDir,
-          reject: true,
-          cancelSignal: options.signal,
-          // Wrangler emits `versions view --json` through its `logRaw` channel. `warn`
-          // suppresses that channel and makes a successful readback look like empty stdout.
-          env: { WRANGLER_LOG: 'log' },
-        }
+      const version = await callWorkerApi(options, (call) =>
+        getWorkerVersionDetail(context.workerName, cloudflareVersionId, call)
       );
-      // A successful Wrangler process can still yield a temporarily empty or incomplete JSON
-      // readback. Parse inside the bounded retry so only transport/readback failures retry;
-      // the actual binding contract mismatch below remains immediately fatal.
-      return parseWranglerVersionD1Bindings(commandResult.stdout);
+      // A successful read can still yield a temporarily empty or incomplete readback. Parse
+      // inside the bounded retry so only transport/readback failures retry; the actual binding
+      // contract mismatch below remains immediately fatal.
+      return parseWorkerVersionD1Bindings(version);
     }
   );
   const mismatch = describeD1BindingMismatch(expected, actual);
@@ -2573,23 +2659,10 @@ async function deployWorkerTrafficUntimed(
   let trafficCommitted = false;
   const promotedVersionId = trafficSpecs.length === 1 ? trafficSpecs[0].split('@')[0] : undefined;
   try {
+    const traffic = parseTrafficSpecs(trafficSpecs);
     await runWithAdaptiveRetry(label, options, throttle, () =>
       runAuthorizedWorkerMutation(context, options, throttle, () =>
-        execa(
-          'pnpm',
-          [
-            'exec',
-            'wrangler',
-            'versions',
-            'deploy',
-            ...trafficSpecs,
-            '--yes',
-            ...getConfigArgs(options),
-            '--env',
-            options.env,
-          ],
-          { cwd: context.packageDir, reject: true, cancelSignal: options.signal }
-        )
+        createWorkerDeploymentReconciled(context.workerName, traffic, options)
       )
     );
     trafficCommitted = true;
@@ -3228,34 +3301,12 @@ async function readWorkerTrafficSnapshotUntimed(
   options: DeployOptions,
   throttle: DeploymentThrottle
 ): Promise<WorkerTrafficSnapshot> {
-  const deploymentsResult = await runWithAdaptiveRetry(
+  const deployments = (await runWithAdaptiveRetry(
     `Reading current deployment for ${context.workerName}`,
     options,
     throttle,
-    () =>
-      execa(
-        'pnpm',
-        [
-          'exec',
-          'wrangler',
-          'deployments',
-          'list',
-          '--json',
-          ...getConfigArgs(options),
-          '--env',
-          options.env,
-        ],
-        {
-          cwd: context.packageDir,
-          reject: true,
-          cancelSignal: options.signal,
-          // Machine-readable Wrangler output is emitted at the `log` level. A process-wide
-          // WRANGLER_LOG=warn (used by CI) otherwise turns a successful response into empty stdout.
-          env: { WRANGLER_LOG: 'log' },
-        }
-      )
-  );
-  const deployments = JSON.parse(String(deploymentsResult.stdout)) as WranglerDeploymentListItem[];
+    () => callWorkerApi(options, (call) => listWorkerDeployments(context.workerName, call))
+  )) as WranglerDeploymentListItem[];
   const activeDeployment = deployments.at(-1);
   const activeVersions = (activeDeployment?.versions ?? []).filter(
     (version) =>
@@ -3329,8 +3380,8 @@ async function retryWhileFreshWorkerInvisible<T>(
 }
 
 /** The single active Version at 100% from `wrangler deployments list --json` output. */
-function parseActiveVersionFromDeploymentList(workerName: string, stdout: string): string {
-  const deployments = JSON.parse(stdout) as WranglerDeploymentListItem[];
+function parseActiveVersionFromDeploymentList(workerName: string, listed: unknown[]): string {
+  const deployments = listed as WranglerDeploymentListItem[];
   const activeDeployment = deployments.at(-1);
   const activeVersions = (activeDeployment?.versions ?? []).filter(
     (version) =>
@@ -4840,32 +4891,21 @@ async function uploadSecretsWithoutLease(
       return;
     }
 
-    let secretFile: TemporarySecretFile | undefined;
     try {
       const context = await getWorkerDeploymentContext(component, options);
       if (isDeployResult(context)) {
         throw new Error(context.error || 'Failed to resolve Worker deployment context');
       }
-      secretFile = await createTemporarySecretFile(workerSecrets);
       await runWithAdaptiveRetry(
         `Uploading ${Object.keys(workerSecrets).length} secret(s) to ${workerName}`,
         options,
         throttle,
         () =>
           runAuthorizedWorkerMutation(context, options, throttle, () =>
-            execa(
-              'pnpm',
-              [
-                'exec',
-                'wrangler',
-                'secret',
-                'bulk',
-                secretFile!.path,
-                ...getConfigArgs(options),
-                '--env',
-                env,
-              ],
-              { cwd: packageDir, reject: true, cancelSignal: options.signal }
+            // Secret values cannot be read back, so an unknown outcome is not reconciled. Replaying
+            // the same merge-patch leaves the same values bound; each replay adds one more version.
+            callWorkerApi(options, (call) =>
+              bulkUpdateWorkerSecrets(workerName, workerSecrets, call)
             )
           )
       );
@@ -4876,8 +4916,6 @@ async function uploadSecretsWithoutLease(
       )}`;
       errors.push(errorMsg);
       onProgress?.(`  ✗ ${errorMsg}`);
-    } finally {
-      await secretFile?.cleanup().catch(() => undefined);
     }
   });
 
@@ -4951,23 +4989,13 @@ async function recoverUiWorkerAfterReadbackNotFound(
       uiWorkerName,
       options,
       async () => {
-        const listed = await runWithAdaptiveRetry(
+        const deployments = await runWithAdaptiveRetry(
           `Reading current deployment for ${uiWorkerName}`,
           options,
           throttle,
-          () =>
-            execa(
-              'pnpm',
-              ['exec', 'wrangler', 'deployments', 'list', '--json', '--config', 'wrangler.toml'],
-              {
-                cwd: uiDir,
-                reject: true,
-                cancelSignal: options.signal,
-                env: { WRANGLER_LOG: 'log' },
-              }
-            )
+          () => callWorkerApi(options, (call) => listWorkerDeployments(uiWorkerName, call))
         );
-        return parseActiveVersionFromDeploymentList(uiWorkerName, String(listed.stdout));
+        return parseActiveVersionFromDeploymentList(uiWorkerName, deployments);
       }
     );
     onActiveVersion(activeVersionId);
@@ -5019,80 +5047,42 @@ async function cloudflareWorkerHasActiveDeployment(
     options,
     throttle,
     async () => {
+      // A dedicated Workers token, when configured, is the credential for this read (Wrangler got
+      // it as CLOUDFLARE_API_TOKEN); it is never refreshed and never enters an error.
       const workersToken = process.env.CLOUDFLARE_WORKERS_API_TOKEN?.trim();
-      const commandOptions = {
-        cwd,
-        reject: false as const,
-        cancelSignal: options.signal,
-        env: {
-          // Keep --json machine-readable even when the parent process reduces Wrangler logging.
-          WRANGLER_LOG: 'log',
-          ...(workersToken ? { CLOUDFLARE_API_TOKEN: workersToken } : {}),
-        },
-      };
-      const result = await execa(
-        'pnpm',
-        ['exec', 'wrangler', 'deployments', 'list', '--name', workerName, '--json'],
-        commandOptions
-      );
-      if (result.exitCode === 0) {
-        try {
-          const deployments = JSON.parse(String(result.stdout)) as unknown;
-          if (!Array.isArray(deployments)) {
-            throw new Error(`Wrangler returned invalid deployment JSON for ${workerName}`);
-          }
-          if (deployments.length > 0) return true;
-        } catch {
-          throw new Error(`Wrangler returned invalid deployment JSON for ${workerName}`);
+      const withWorkersToken = (call: WorkerApiCallOptions): WorkerApiCallOptions =>
+        workersToken ? { ...call, apiToken: workersToken } : call;
+      try {
+        const deployments = await callWorkerApi(options, (call) =>
+          listWorkerDeployments(workerName, withWorkersToken(call))
+        );
+        if (deployments.length > 0) return true;
+      } catch (error) {
+        if (isInvalidWorkerApiResponse(error)) {
+          throw new Error(`Cloudflare returned invalid deployment JSON for ${workerName}`);
         }
-      } else {
-        const errorText = getErrorText({
-          message: String(result.stderr || result.stdout || 'Unknown Wrangler error'),
-          stderr: result.stderr,
-          stdout: result.stdout,
-        });
-        if (!/does not exist|not found|\b10007\b|\b404\b/i.test(errorText)) {
-          const commandError = new Error(errorText) as Error & {
-            stderr?: unknown;
-            stdout?: unknown;
-          };
-          commandError.stderr = result.stderr;
-          commandError.stdout = result.stdout;
-          throw commandError;
-        }
+        if (!isWorkerNotFoundRejection(error)) throw error;
       }
 
       const expected = expectedVersionId?.trim();
       if (!expected) return false;
-      const versionResult = await execa(
-        'pnpm',
-        ['exec', 'wrangler', 'versions', 'view', expected, '--name', workerName, '--json'],
-        commandOptions
-      );
-      if (versionResult.exitCode === 0) {
-        try {
-          const version = JSON.parse(String(versionResult.stdout)) as { id?: unknown };
-          if (version.id !== expected) {
-            throw new Error(`Worker version identity mismatch for ${workerName}`);
-          }
-          return true;
-        } catch {
-          throw new Error(`Wrangler returned invalid or mismatched version JSON for ${workerName}`);
-        }
+      let version: unknown;
+      try {
+        version = await callWorkerApi(options, (call) =>
+          getWorkerVersionDetail(workerName, expected, withWorkersToken(call))
+        );
+      } catch (error) {
+        if (isWorkerNotFoundRejection(error)) return false;
+        throw error;
       }
-      const versionErrorText = getErrorText({
-        message: String(versionResult.stderr || versionResult.stdout || 'Unknown Wrangler error'),
-        stderr: versionResult.stderr,
-        stdout: versionResult.stdout,
-      });
-      if (/does not exist|not found|\b10007\b|\b404\b/i.test(versionErrorText)) return false;
-      const versionError = new Error(versionErrorText) as Error & {
-        stderr?: unknown;
-        stdout?: unknown;
-      };
-      versionError.stderr = versionResult.stderr;
-      versionError.stdout = versionResult.stdout;
-      throw versionError;
+      if (
+        version === null ||
+        typeof version !== 'object' ||
+        (version as { id?: unknown }).id !== expected
+      ) {
+        throw new Error(`Cloudflare returned invalid or mismatched version JSON for ${workerName}`);
+      }
+      return true;
     }
   );
 }
@@ -5679,24 +5669,14 @@ async function deployUiWorkerComponentUntimed(
           async () => {
             await assertDeployConfigLockProof(uiDeployOptions);
             await uiDeployOptions.workerScriptOwnership?.assertBeforeMutation(uiWorkerName);
-            const result = await execa(
-              'pnpm',
-              [
-                'exec',
-                'wrangler',
-                'versions',
-                'deploy',
-                `${versionId}@100%`,
-                '--yes',
-                '--config',
-                'wrangler.toml',
-              ],
-              { cwd: uiDir, reject: true, cancelSignal: options.signal }
+            await createWorkerDeploymentReconciled(
+              uiWorkerName,
+              parseTrafficSpecs([`${versionId}@100%`]),
+              uiDeployOptions
             );
             uiTrafficCommitted = true;
             uiCommittedVersionId = versionId;
             await assertDeployConfigLockProofAfterMutation(uiDeployOptions);
-            return result;
           }
         );
         try {

@@ -1,4 +1,13 @@
 import { writeDeploymentArchiveFixture } from './fixtures/log-archive.js';
+import {
+  createFakeWorkersApi,
+  TEST_ACCOUNT_ID,
+  workerNotFound,
+  workersApiError,
+  workersApiResult,
+  type FakeWorkersApi,
+} from './fixtures/cloudflare-workers-api.js';
+import { textResponse } from './fixtures/cloudflare-d1-api.js';
 import { LOG_ARCHIVE_PRODUCER_COMPONENTS } from '../core/log-archive-config.js';
 import { getSecretNamesForWorker } from '../core/secrets.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -28,6 +37,7 @@ import {
   findNodeEngineMismatches,
   hasBlockingDeploymentFailures,
   isLocalDiskExhaustionError,
+  listDeployedWorkerSecretNames,
   loadDeploySecretsFromKeys,
   nodeVersionSatisfiesEngine,
   reconcileWorkerCronTriggers,
@@ -302,6 +312,13 @@ function commandError(message: string): Error & { stderr: string; exitCode: numb
   });
 }
 
+/** The `<version-id>@<percentage>%` specs of a deployment-create request. */
+function trafficSpecsOf(call: { body?: unknown }): string[] {
+  const versions = (call.body as { versions?: Array<{ version_id: string; percentage: number }> })
+    .versions;
+  return (versions ?? []).map((version) => `${version.version_id}@${version.percentage}%`);
+}
+
 function expectOptimizedWorkerUpload(args: readonly string[]): void {
   expect(args.filter((argument) => argument === '--minify')).toHaveLength(1);
   expect(args.filter((argument) => argument === '--upload-source-maps')).toHaveLength(1);
@@ -345,13 +362,21 @@ function fakeDeploymentLeaseCoordinator(calls: string[]): WorkerDeploymentLeaseC
   };
 }
 
+let workersApi: FakeWorkersApi;
+
 beforeEach(() => {
   vi.mocked(execa).mockReset();
   vi.mocked(execa).mockResolvedValue(successfulCommandResult());
+  vi.stubEnv('CLOUDFLARE_ACCOUNT_ID', TEST_ACCOUNT_ID);
+  vi.stubEnv('CLOUDFLARE_API_TOKEN', 'test-token');
+  workersApi = createFakeWorkersApi();
+  vi.stubGlobal('fetch', workersApi.fetch);
 });
 
 afterEach(() => {
   vi.useRealTimers();
+  vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
     if (dir) {
@@ -924,19 +949,19 @@ describe('deployWorker', () => {
     let deployAttempts = 0;
     let triggerAttempts = 0;
 
+    workersApi.handle = (call) =>
+      call.op === 'deployments.list'
+        ? workersApiResult({
+            deployments: [
+              {
+                id: 'router-deployment-after-trigger-failure',
+                versions: [{ version_id: activeVersionId, percentage: 100 }],
+              },
+            ],
+          })
+        : undefined;
     vi.mocked(execa).mockImplementation(async (_command, args) => {
       const commandArgs = [...(args ?? [])];
-      if (commandArgs.includes('deployments') && commandArgs.includes('list')) {
-        return {
-          ...successfulCommandResult(),
-          stdout: JSON.stringify([
-            {
-              id: 'router-deployment-after-trigger-failure',
-              versions: [{ version_id: activeVersionId, percentage: 100 }],
-            },
-          ]),
-        } as Awaited<ReturnType<typeof execa>>;
-      }
       if (commandArgs.includes('triggers') && commandArgs.includes('deploy')) {
         triggerAttempts++;
         if (triggerAttempts === 1) {
@@ -991,24 +1016,22 @@ describe('deployWorker', () => {
       '\n' +
       '  This Worker does not exist on your account. [code: 10007]\n';
 
+    workersApi.handle = (call) => {
+      if (call.op !== 'deployments.list') return undefined;
+      listAttempts++;
+      // The same propagation lag can hit the deployments read right after the upload.
+      if (listAttempts === 1) return workerNotFound();
+      return workersApiResult({
+        deployments: [
+          {
+            id: 'discovery-deployment',
+            versions: [{ version_id: activeVersionId, percentage: 100 }],
+          },
+        ],
+      });
+    };
     vi.mocked(execa).mockImplementation(async (_command, args) => {
       const commandArgs = [...(args ?? [])];
-      if (commandArgs.includes('deployments') && commandArgs.includes('list')) {
-        listAttempts++;
-        if (listAttempts === 1) {
-          // The same propagation lag can hit the deployments read right after the upload.
-          throw commandError(notFound);
-        }
-        return {
-          ...successfulCommandResult(),
-          stdout: JSON.stringify([
-            {
-              id: 'discovery-deployment',
-              versions: [{ version_id: activeVersionId, percentage: 100 }],
-            },
-          ]),
-        } as Awaited<ReturnType<typeof execa>>;
-      }
       if (commandArgs.includes('triggers') && commandArgs.includes('deploy')) {
         triggerAttempts++;
         return successfulCommandResult();
@@ -1053,19 +1076,19 @@ describe('deployWorker', () => {
     let triggerAttempts = 0;
     const notFound = 'This Worker does not exist on your account. [code: 10007]';
 
+    workersApi.handle = (call) =>
+      call.op === 'deployments.list'
+        ? workersApiResult({
+            deployments: [
+              {
+                id: 'discovery-deployment',
+                versions: [{ version_id: activeVersionId, percentage: 100 }],
+              },
+            ],
+          })
+        : undefined;
     vi.mocked(execa).mockImplementation(async (_command, args) => {
       const commandArgs = [...(args ?? [])];
-      if (commandArgs.includes('deployments') && commandArgs.includes('list')) {
-        return {
-          ...successfulCommandResult(),
-          stdout: JSON.stringify([
-            {
-              id: 'discovery-deployment',
-              versions: [{ version_id: activeVersionId, percentage: 100 }],
-            },
-          ]),
-        } as Awaited<ReturnType<typeof execa>>;
-      }
       if (commandArgs.includes('triggers') && commandArgs.includes('deploy')) {
         if (commandArgs.includes('--dry-run')) return successfulCommandResult();
         triggerAttempts++;
@@ -1139,22 +1162,22 @@ describe('deployWorker', () => {
     let listAttempts = 0;
     const notFound = 'This Worker does not exist on your account. [code: 10007]';
 
+    workersApi.handle = (call) => {
+      if (call.op !== 'deployments.list') return undefined;
+      listAttempts++;
+      // The Worker is visible now, but its deployment list has not caught up yet.
+      if (listAttempts <= 2) return workersApiResult({ deployments: [] });
+      return workersApiResult({
+        deployments: [
+          {
+            id: 'discovery-deployment',
+            versions: [{ version_id: activeVersionId, percentage: 100 }],
+          },
+        ],
+      });
+    };
     vi.mocked(execa).mockImplementation(async (_command, args) => {
       const commandArgs = [...(args ?? [])];
-      if (commandArgs.includes('deployments') && commandArgs.includes('list')) {
-        listAttempts++;
-        // The Worker is visible now, but its deployment list has not caught up yet.
-        if (listAttempts <= 2) return { ...successfulCommandResult(), stdout: '[]' };
-        return {
-          ...successfulCommandResult(),
-          stdout: JSON.stringify([
-            {
-              id: 'discovery-deployment',
-              versions: [{ version_id: activeVersionId, percentage: 100 }],
-            },
-          ]),
-        } as Awaited<ReturnType<typeof execa>>;
-      }
       if (commandArgs.includes('triggers') && commandArgs.includes('deploy')) {
         return successfulCommandResult();
       }
@@ -1193,11 +1216,9 @@ describe('deployWorker', () => {
     let deployAttempts = 0;
     const notFound = 'This Worker does not exist on your account. [code: 10007]';
 
+    workersApi.handle = (call) => (call.op === 'deployments.list' ? workerNotFound() : undefined);
     vi.mocked(execa).mockImplementation(async (_command, args) => {
       const commandArgs = [...(args ?? [])];
-      if (commandArgs.includes('deployments') && commandArgs.includes('list')) {
-        throw commandError(notFound);
-      }
       if (commandArgs.includes('deploy')) {
         deployAttempts++;
         throw Object.assign(new Error(notFound), {
@@ -1238,13 +1259,15 @@ describe('deployWorker', () => {
     });
     const notFound = 'This Worker does not exist on your account. [code: 10007]';
 
+    workersApi.handle = (call) => {
+      if (call.op !== 'deployments.list') return undefined;
+      // Each read of the not-yet-visible Worker takes 20 s of wall-clock time. Move the clock
+      // without firing timers, so the request's own timeout does not end the read.
+      vi.setSystemTime(Date.now() + 20_000);
+      return workerNotFound();
+    };
     vi.mocked(execa).mockImplementation(async (_command, args) => {
       const commandArgs = [...(args ?? [])];
-      if (commandArgs.includes('deployments') && commandArgs.includes('list')) {
-        // Each read of the not-yet-visible Worker takes 20 s of wall-clock time.
-        vi.advanceTimersByTime(20_000);
-        throw commandError(notFound);
-      }
       if (commandArgs.includes('deploy')) {
         throw Object.assign(new Error(notFound), {
           exitCode: 1,
@@ -1328,19 +1351,19 @@ describe('deployWorker', () => {
           : { workerName, state: 'absent' },
     };
 
+    workersApi.handle = (call) =>
+      call.op === 'deployments.list'
+        ? workersApiResult({
+            deployments: [
+              {
+                id: 'router-deployment-after-trigger-failure',
+                versions: [{ version_id: activeVersionId, percentage: 100 }],
+              },
+            ],
+          })
+        : undefined;
     vi.mocked(execa).mockImplementation(async (_command, args) => {
       const commandArgs = [...(args ?? [])];
-      if (commandArgs.includes('deployments') && commandArgs.includes('list')) {
-        return {
-          ...successfulCommandResult(),
-          stdout: JSON.stringify([
-            {
-              id: 'router-deployment-after-trigger-failure',
-              versions: [{ version_id: activeVersionId, percentage: 100 }],
-            },
-          ]),
-        } as Awaited<ReturnType<typeof execa>>;
-      }
       if (commandArgs.includes('triggers') && commandArgs.includes('deploy')) {
         triggerAttempts++;
         return successfulCommandResult();
@@ -1388,15 +1411,8 @@ describe('deployWorker', () => {
     createWorkerPackage(rootDir, 'ar-auth', '1.0.0');
     const sleep = vi.fn(async () => undefined);
     let deployAttempts = 0;
-    vi.mocked(execa).mockImplementation(async (_command, args) => {
-      const commandArgs = [...(args ?? [])];
-      if (commandArgs.includes('deployments') && commandArgs.includes('list')) {
-        return {
-          ...successfulCommandResult(),
-          exitCode: 1,
-          stderr: 'Worker not found [code: 10007]',
-        };
-      }
+    workersApi.handle = (call) => (call.op === 'deployments.list' ? workerNotFound() : undefined);
+    vi.mocked(execa).mockImplementation(async () => {
       deployAttempts++;
       if (deployAttempts === 1) {
         throw commandError('Authentication error [code: 10000]');
@@ -1550,19 +1566,18 @@ describe('deployWorker', () => {
     const sleep = vi.fn(async () => undefined);
     let deployAttempts = 0;
 
-    vi.mocked(execa).mockImplementation(async (_command, args) => {
-      const commandArgs = [...(args ?? [])];
-      if (commandArgs.includes('deployments') && commandArgs.includes('list')) {
-        return {
-          ...successfulCommandResult(),
-          stdout: JSON.stringify([
-            {
-              id: 'deployment-after-response-loss',
-              versions: [{ version_id: 'version-after-response-loss', percentage: 100 }],
-            },
-          ]),
-        };
-      }
+    workersApi.handle = (call) =>
+      call.op === 'deployments.list'
+        ? workersApiResult({
+            deployments: [
+              {
+                id: 'deployment-after-response-loss',
+                versions: [{ version_id: 'version-after-response-loss', percentage: 100 }],
+              },
+            ],
+          })
+        : undefined;
+    vi.mocked(execa).mockImplementation(async () => {
       deployAttempts++;
       throw commandError('503 Service Unavailable');
     });
@@ -1631,20 +1646,19 @@ describe('deployWorker', () => {
     const leaseCalls: string[] = [];
     let deployAttempts = 0;
     let trafficReads = 0;
-    vi.mocked(execa).mockImplementation(async (_command, args) => {
-      const commandArgs = [...(args ?? [])];
-      if (commandArgs.includes('deployments') && commandArgs.includes('list')) {
-        trafficReads++;
-        return {
-          ...successfulCommandResult(),
-          stdout: JSON.stringify([
-            {
-              id: 'deployment-source',
-              versions: [{ version_id: 'version-source', percentage: 100 }],
-            },
-          ]),
-        };
-      }
+    workersApi.handle = (call) => {
+      if (call.op !== 'deployments.list') return undefined;
+      trafficReads++;
+      return workersApiResult({
+        deployments: [
+          {
+            id: 'deployment-source',
+            versions: [{ version_id: 'version-source', percentage: 100 }],
+          },
+        ],
+      });
+    };
+    vi.mocked(execa).mockImplementation(async () => {
       deployAttempts++;
       if (deployAttempts === 1) {
         throw commandError('503 Service Unavailable');
@@ -1691,6 +1705,17 @@ describe('deployWorker', () => {
     let uploadAttempts = 0;
     let promotionAttempts = 0;
 
+    workersApi.handle = (call) => {
+      if (call.op !== 'deployments.create') return undefined;
+      promotionAttempts++;
+      return promotionAttempts === 1
+        ? workersApiError(
+            404,
+            100146,
+            'The requested Worker version could not be found, please check the ID'
+          )
+        : undefined;
+    };
     vi.mocked(execa).mockImplementation(async (_command, args, options) => {
       const commandArgs = [...(args ?? [])];
       if (commandArgs.includes('versions') && commandArgs.includes('upload')) {
@@ -1699,13 +1724,6 @@ describe('deployWorker', () => {
           join(String(options?.env?.WRANGLER_OUTPUT_FILE_DIRECTORY), 'wrangler-output.ndjson'),
           `${JSON.stringify({ type: 'version-upload', version_id: versionId })}\n`
         );
-      } else if (commandArgs.includes('versions') && commandArgs.includes('deploy')) {
-        promotionAttempts++;
-        if (promotionAttempts === 1) {
-          throw commandError(
-            'The requested Worker version could not be found, please check the ID [code: 100146]'
-          );
-        }
       }
       return successfulCommandResult();
     });
@@ -1729,6 +1747,169 @@ describe('deployWorker', () => {
     expect(sleep).toHaveBeenCalledTimes(1);
   });
 
+  it.each([
+    {
+      name: 'committed, visible at once',
+      committed: true,
+      staleReads: 0,
+      maxRetries: 3,
+      failure: '503',
+      expectedPromotions: 1,
+    },
+    {
+      name: 'committed, readback lagging',
+      committed: true,
+      staleReads: 2,
+      maxRetries: 3,
+      failure: '503',
+      expectedPromotions: 1,
+    },
+    {
+      name: 'committed, unreadable 2xx on the only attempt',
+      committed: true,
+      staleReads: 0,
+      maxRetries: 1,
+      failure: 'unreadable',
+      expectedPromotions: 1,
+    },
+    {
+      name: 'not committed',
+      committed: false,
+      staleReads: 0,
+      maxRetries: 3,
+      failure: '503',
+      expectedPromotions: 2,
+    },
+    {
+      name: 'not committed, unreadable 2xx',
+      committed: false,
+      staleReads: 0,
+      maxRetries: 3,
+      failure: 'unreadable',
+      expectedPromotions: 2,
+    },
+  ])(
+    'reads the active traffic before a promotion whose outcome is unknown is resent ($name)',
+    async ({ committed, staleReads, maxRetries, failure, expectedPromotions }) => {
+      const rootDir = createTempRoot();
+      createWorkerPackage(rootDir, 'ar-auth', '1.0.0');
+      const versionId = '33333333-3333-4333-8333-333333333333';
+      let promotionAttempts = 0;
+      let readsAfterPromotion = 0;
+
+      workersApi.handle = (call) => {
+        if (call.op === 'deployments.create') {
+          promotionAttempts++;
+          if (promotionAttempts > 1) return undefined;
+          // The first POST commits on Cloudflare (when `committed`) but its response is lost.
+          return failure === '503'
+            ? workersApiError(503, 10013, 'Service unavailable')
+            : textResponse('{"success":tr', 200);
+        }
+        if (call.op === 'deployments.list') {
+          if (promotionAttempts >= 1) readsAfterPromotion++;
+          const visible = committed && promotionAttempts >= 1 && readsAfterPromotion > staleReads;
+          return workersApiResult({
+            deployments: [
+              {
+                id: 'active',
+                versions: [{ version_id: visible ? versionId : 'old-ar-auth', percentage: 100 }],
+              },
+            ],
+          });
+        }
+        return undefined;
+      };
+      vi.mocked(execa).mockImplementation(async (_command, args, options) => {
+        const commandArgs = [...(args ?? [])];
+        if (commandArgs.includes('versions') && commandArgs.includes('upload')) {
+          writeFileSync(
+            join(String(options?.env?.WRANGLER_OUTPUT_FILE_DIRECTORY), 'wrangler-output.ndjson'),
+            `${JSON.stringify({ type: 'version-upload', version_id: versionId })}\n`
+          );
+        }
+        return successfulCommandResult();
+      });
+
+      const result = await deployWorker('ar-auth', {
+        env: 'test',
+        rootDir,
+        deploymentStrategy: 'staged',
+        existingComponents: ['ar-auth'],
+        maxRetries,
+        retryDelayMs: 0,
+        sleep: async () => undefined,
+      });
+
+      expect(result).toEqual(
+        expect.objectContaining({ success: true, cloudflareVersionId: versionId })
+      );
+      expect(promotionAttempts).toBe(expectedPromotions);
+    }
+  );
+
+  it('waits for a rate-limited reconciliation read before confirming a promotion', async () => {
+    const rootDir = createTempRoot();
+    createWorkerPackage(rootDir, 'ar-auth', '1.0.0');
+    const versionId = '44444444-4444-4444-8444-444444444444';
+    const sleep = vi.fn(async () => undefined);
+    let promotionAttempts = 0;
+    let readsAfterPromotion = 0;
+
+    workersApi.handle = (call) => {
+      if (call.op === 'deployments.create') {
+        promotionAttempts++;
+        return workersApiError(503, 10013, 'Service unavailable');
+      }
+      if (call.op === 'deployments.list') {
+        if (promotionAttempts === 0) {
+          return workersApiResult({
+            deployments: [
+              { id: 'old', versions: [{ version_id: 'old-ar-auth', percentage: 100 }] },
+            ],
+          });
+        }
+        readsAfterPromotion++;
+        if (readsAfterPromotion === 1) {
+          return workersApiError(429, 971, 'Please wait and consider throttling', '7');
+        }
+        return workersApiResult({
+          deployments: [{ id: 'new', versions: [{ version_id: versionId, percentage: 100 }] }],
+        });
+      }
+      return undefined;
+    };
+    vi.mocked(execa).mockImplementation(async (_command, args, options) => {
+      const commandArgs = [...(args ?? [])];
+      if (commandArgs.includes('versions') && commandArgs.includes('upload')) {
+        writeFileSync(
+          join(String(options?.env?.WRANGLER_OUTPUT_FILE_DIRECTORY), 'wrangler-output.ndjson'),
+          `${JSON.stringify({ type: 'version-upload', version_id: versionId })}\n`
+        );
+      }
+      return successfulCommandResult();
+    });
+
+    const result = await deployWorker('ar-auth', {
+      env: 'test',
+      rootDir,
+      deploymentStrategy: 'staged',
+      existingComponents: ['ar-auth'],
+      maxRetries: 3,
+      retryDelayMs: 0,
+      maxRetryDelayMs: 60_000,
+      sleep,
+    });
+
+    expect(result).toEqual(
+      expect.objectContaining({ success: true, cloudflareVersionId: versionId })
+    );
+    expect(promotionAttempts).toBe(1);
+    expect(readsAfterPromotion).toBe(2);
+    const delays = (sleep.mock.calls as unknown as Array<[number]>).map(([delayMs]) => delayMs);
+    expect(delays.some((delayMs) => delayMs >= 7_000)).toBe(true);
+  });
+
   it('verifies an uploaded version D1 binding contract before staged promotion', async () => {
     const rootDir = createTempRoot();
     const databaseId = '11111111-1111-4111-8111-111111111111';
@@ -1737,6 +1918,19 @@ describe('deployWorker', () => {
     const commands: string[][] = [];
     const events: string[] = [];
 
+    workersApi.handle = (call) => {
+      commands.push([call.op]);
+      if (call.op === 'versions.view') {
+        events.push('binding-readback');
+        expect(call.versionId).toBe(versionId);
+        return workersApiResult({
+          id: versionId,
+          resources: { bindings: [{ name: 'DB', type: 'd1', id: databaseId }] },
+        });
+      }
+      if (call.op === 'deployments.create') events.push('promote');
+      return undefined;
+    };
     vi.mocked(execa).mockImplementation(async (_command, args, options) => {
       const commandArgs = [...(args ?? [])];
       commands.push(commandArgs);
@@ -1747,16 +1941,7 @@ describe('deployWorker', () => {
           join(String(options?.env?.WRANGLER_OUTPUT_FILE_DIRECTORY), 'wrangler-output.ndjson'),
           `${JSON.stringify({ type: 'version-upload', version_id: versionId })}\n`
         );
-      } else if (commandArgs.includes('view')) {
-        events.push('binding-readback');
-        return {
-          ...successfulCommandResult(),
-          stdout: JSON.stringify({
-            resources: { bindings: [{ name: 'DB', type: 'd1', id: databaseId }] },
-          }),
-        };
       }
-      if (commandArgs.includes('deploy')) events.push('promote');
       return successfulCommandResult();
     });
 
@@ -1780,16 +1965,15 @@ describe('deployWorker', () => {
     expect(result).toEqual(
       expect.objectContaining({ success: true, cloudflareVersionId: versionId })
     );
-    const viewIndex = commands.findIndex((args) => args.includes('view'));
-    const promoteIndex = commands.findIndex(
-      (args) => args.includes('versions') && args.includes('deploy')
-    );
+    const viewIndex = commands.findIndex((args) => args.includes('versions.view'));
+    const promoteIndex = commands.findIndex((args) => args.includes('deployments.create'));
     expect(viewIndex).toBeGreaterThan(-1);
     expect(promoteIndex).toBeGreaterThan(viewIndex);
     expect(events.indexOf('checkpoint-version')).toBeLessThan(events.indexOf('capture-tag'));
     expect(events.indexOf('capture-tag')).toBeLessThan(events.indexOf('binding-readback'));
-    const viewCall = vi.mocked(execa).mock.calls.find(([, args]) => (args ?? []).includes('view'));
-    expect(viewCall?.[2]?.env).toMatchObject({ WRANGLER_LOG: 'log' });
+    expect(workersApi.callsOf('versions.view')[0]?.url.pathname).toBe(
+      `/client/v4/accounts/${TEST_ACCOUNT_ID}/workers/scripts/test-ar-auth/versions/${versionId}`
+    );
   });
 
   it('retries an empty uploaded-version binding readback before staged promotion', async () => {
@@ -1799,6 +1983,15 @@ describe('deployWorker', () => {
     const versionId = '22222222-2222-4222-8222-222222222222';
     let viewAttempts = 0;
 
+    workersApi.handle = (call) => {
+      if (call.op !== 'versions.view') return undefined;
+      viewAttempts++;
+      return workersApiResult(
+        viewAttempts === 1
+          ? null
+          : { id: versionId, resources: { bindings: [{ name: 'DB', type: 'd1', id: databaseId }] } }
+      );
+    };
     vi.mocked(execa).mockImplementation(async (_command, args, options) => {
       const commandArgs = [...(args ?? [])];
       if (commandArgs.includes('upload')) {
@@ -1807,17 +2000,6 @@ describe('deployWorker', () => {
           join(String(options?.env?.WRANGLER_OUTPUT_FILE_DIRECTORY), 'wrangler-output.ndjson'),
           `${JSON.stringify({ type: 'version-upload', version_id: versionId })}\n`
         );
-      } else if (commandArgs.includes('view')) {
-        viewAttempts++;
-        return {
-          ...successfulCommandResult(),
-          stdout:
-            viewAttempts === 1
-              ? ''
-              : JSON.stringify({
-                  resources: { bindings: [{ name: 'DB', type: 'd1', id: databaseId }] },
-                }),
-        };
       }
       return successfulCommandResult();
     });
@@ -1857,6 +2039,10 @@ describe('deployWorker', () => {
     createManagedWorkerPackage(rootDir, 'ar-auth', '1.0.0');
     const versionId = '22222222-2222-4222-8222-222222222222';
 
+    workersApi.handle = (call) =>
+      call.op === 'versions.view'
+        ? workersApiResult({ id: versionId, resources: { bindings } })
+        : undefined;
     vi.mocked(execa).mockImplementation(async (_command, args, options) => {
       const commandArgs = [...(args ?? [])];
       if (commandArgs.includes('upload')) {
@@ -1865,11 +2051,6 @@ describe('deployWorker', () => {
           join(String(options?.env?.WRANGLER_OUTPUT_FILE_DIRECTORY), 'wrangler-output.ndjson'),
           `${JSON.stringify({ type: 'version-upload', version_id: versionId })}\n`
         );
-      } else if (commandArgs.includes('view')) {
-        return {
-          ...successfulCommandResult(),
-          stdout: JSON.stringify({ resources: { bindings } }),
-        };
       }
       return successfulCommandResult();
     });
@@ -1888,13 +2069,7 @@ describe('deployWorker', () => {
       })
     );
     expect(result.trafficCommitted).toBeUndefined();
-    expect(
-      vi
-        .mocked(execa)
-        .mock.calls.some(
-          ([, args]) => (args ?? []).includes('versions') && (args ?? []).includes('deploy')
-        )
-    ).toBe(false);
+    expect(workersApi.callsOf('deployments.create')).toHaveLength(0);
   });
 
   it('reports direct deployment binding mismatch as already traffic-committed', async () => {
@@ -1910,11 +2085,6 @@ describe('deployWorker', () => {
           join(String(options?.env?.WRANGLER_OUTPUT_FILE_DIRECTORY), 'wrangler-output.ndjson'),
           `${JSON.stringify({ type: 'deploy', version_id: versionId })}\n`
         );
-      } else if (commandArgs.includes('view')) {
-        return {
-          ...successfulCommandResult(),
-          stdout: JSON.stringify({ resources: { bindings: [] } }),
-        };
       }
       return successfulCommandResult();
     });
@@ -2018,53 +2188,47 @@ describe('cleanupLegacyStaticSecrets', () => {
   it('deletes only retired secret names that still exist on successfully deployed workers', async () => {
     const rootDir = createTempRoot();
     createWorkerPackage(rootDir, 'ar-auth', '1.0.0');
-    vi.mocked(execa).mockImplementation(async (_command, args) => {
-      if (args.includes('list')) {
-        if (args.includes('deployments')) {
-          return {
-            ...successfulCommandResult(),
-            stdout: JSON.stringify([
-              {
-                id: 'cleanup-deployment',
-                versions: [{ version_id: 'cleanup-v2', percentage: 100 }],
-              },
-            ]),
-          } as Awaited<ReturnType<typeof execa>>;
-        }
-        return {
-          ...successfulCommandResult(),
-          stdout: JSON.stringify([
-            { name: 'ADMIN_API_SECRET', type: 'secret_text' },
-            { name: 'KEY_MANAGER_SECRET', type: 'secret_text' },
-            { name: 'OTP_HMAC_SECRET', type: 'secret_text' },
-          ]),
-        } as Awaited<ReturnType<typeof execa>>;
+    workersApi.handle = (call) => {
+      if (call.op === 'deployments.list') {
+        return workersApiResult({
+          deployments: [
+            {
+              id: 'cleanup-deployment',
+              versions: [{ version_id: 'cleanup-v2', percentage: 100 }],
+            },
+          ],
+        });
       }
-      return successfulCommandResult();
-    });
+      if (call.op === 'secrets.list') {
+        return workersApiResult([
+          { name: 'ADMIN_API_SECRET', type: 'secret_text' },
+          { name: 'KEY_MANAGER_SECRET', type: 'secret_text' },
+          { name: 'OTP_HMAC_SECRET', type: 'secret_text' },
+        ]);
+      }
+      return undefined;
+    };
 
     await expect(
       cleanupLegacyStaticSecrets({ env: 'test', rootDir }, ['ar-auth'])
     ).resolves.toEqual({ failures: [], activeVersionIds: { 'ar-auth': 'cleanup-v2' } });
 
-    const bulkCalls = vi
-      .mocked(execa)
-      .mock.calls.filter(([, args]) => args.includes('delete'))
-      .map(([, args]) => args);
-    expect(bulkCalls).toHaveLength(0);
-    const bulkCall = vi.mocked(execa).mock.calls.find(([, args]) => args.includes('bulk'));
-    expect(bulkCall?.[1]).toEqual(expect.arrayContaining(['secret', 'bulk']));
-    expect(bulkCall?.[2]).toMatchObject({
-      input: JSON.stringify({ ADMIN_API_SECRET: null, KEY_MANAGER_SECRET: null }),
+    expect(execa).not.toHaveBeenCalled();
+    const [bulkCall, ...otherBulkCalls] = workersApi.callsOf('secrets.bulk');
+    expect(otherBulkCalls).toHaveLength(0);
+    expect(bulkCall?.method).toBe('PATCH');
+    expect(bulkCall?.url.pathname).toBe(
+      `/client/v4/accounts/${TEST_ACCOUNT_ID}/workers/scripts/test-ar-auth/secrets-bulk`
+    );
+    expect(bulkCall?.headers['content-type']).toBe('application/merge-patch+json');
+    expect(bulkCall?.body).toEqual({
+      secrets: { ADMIN_API_SECRET: null, KEY_MANAGER_SECRET: null },
     });
 
-    const listCall = vi
-      .mocked(execa)
-      .mock.calls.find(([, args]) => args.includes('secret') && args.includes('list'));
-    expect(listCall?.[1]).toEqual(expect.arrayContaining(['--format', 'json']));
-    expect(listCall?.[2]).toMatchObject({
-      env: { WRANGLER_LOG: 'log' },
-    });
+    const [listCall] = workersApi.callsOf('secrets.list');
+    expect(listCall?.url.pathname).toBe(
+      `/client/v4/accounts/${TEST_ACCOUNT_ID}/workers/scripts/test-ar-auth/secrets`
+    );
   });
 
   it('reconciles the active version when a previous secret-bulk response was lost', async () => {
@@ -2073,26 +2237,17 @@ describe('cleanupLegacyStaticSecrets', () => {
     const deployConfigLock = await acquireManagedDeployProof(rootDir);
     const activeVersionId = 'cleanup-response-lost-version';
 
-    vi.mocked(execa).mockImplementation(async (_command, args) => {
-      if (args.includes('secret') && args.includes('list')) {
-        return {
-          ...successfulCommandResult(),
-          stdout: '[]',
-        } as Awaited<ReturnType<typeof execa>>;
-      }
-      if (args.includes('deployments') && args.includes('list')) {
-        return {
-          ...successfulCommandResult(),
-          stdout: JSON.stringify([
-            {
-              id: 'cleanup-response-lost-deployment',
-              versions: [{ version_id: activeVersionId, percentage: 100 }],
-            },
-          ]),
-        } as Awaited<ReturnType<typeof execa>>;
-      }
-      return successfulCommandResult();
-    });
+    workersApi.handle = (call) =>
+      call.op === 'deployments.list'
+        ? workersApiResult({
+            deployments: [
+              {
+                id: 'cleanup-response-lost-deployment',
+                versions: [{ version_id: activeVersionId, percentage: 100 }],
+              },
+            ],
+          })
+        : undefined;
 
     try {
       await expect(
@@ -2104,19 +2259,17 @@ describe('cleanupLegacyStaticSecrets', () => {
         failures: [],
         activeVersionIds: { 'ar-auth': activeVersionId },
       });
-      expect(vi.mocked(execa).mock.calls.some(([, args]) => args.includes('bulk'))).toBe(false);
+      expect(workersApi.callsOf('secrets.bulk')).toHaveLength(0);
     } finally {
       await deployConfigLock.release();
     }
   });
 
-  it('reports a clear failure when Wrangler suppresses secret list JSON output', async () => {
+  it('reports a clear failure when the secret list response is not an array', async () => {
     const rootDir = createTempRoot();
     createWorkerPackage(rootDir, 'ar-auth', '1.0.0');
-    vi.mocked(execa).mockResolvedValue({
-      ...successfulCommandResult(),
-      stdout: '',
-    } as Awaited<ReturnType<typeof execa>>);
+    workersApi.handle = (call) =>
+      call.op === 'secrets.list' ? workersApiResult({ secrets: [] }) : undefined;
 
     await expect(
       cleanupLegacyStaticSecrets({ env: 'test', rootDir }, ['ar-auth'])
@@ -2124,7 +2277,7 @@ describe('cleanupLegacyStaticSecrets', () => {
       failures: [
         {
           component: 'ar-auth',
-          error: 'Wrangler secret list returned empty JSON output',
+          error: 'Cloudflare secret list returned a non-array response',
         },
       ],
       activeVersionIds: {},
@@ -2139,6 +2292,7 @@ describe('cleanupLegacyStaticSecrets', () => {
       cleanupLegacyStaticSecrets({ env: 'test', rootDir }, ['ar-lib-core'])
     ).resolves.toEqual({ failures: [], activeVersionIds: {} });
     expect(execa).not.toHaveBeenCalled();
+    expect(workersApi.calls).toHaveLength(0);
   });
 
   it('cleans shared provider secrets after the full former-caller cohort succeeds', async () => {
@@ -2147,48 +2301,37 @@ describe('cleanupLegacyStaticSecrets', () => {
     for (const component of components) {
       createWorkerPackage(rootDir, component, '1.0.0');
     }
-    vi.mocked(execa).mockImplementation(async (_command, args, options) => {
-      const component = components.find((candidate) => options?.cwd?.endsWith(candidate));
-      if (args.includes('deployments')) {
-        return {
-          ...successfulCommandResult(),
-          stdout: JSON.stringify([
+    workersApi.handle = (call) => {
+      const component = call.workerName.replace(/^test-/u, '');
+      if (call.op === 'deployments.list') {
+        return workersApiResult({
+          deployments: [
             {
               id: `${component}-cleanup-deployment`,
               versions: [{ version_id: `${component}-cleanup-v2`, percentage: 100 }],
             },
-          ]),
-        } as Awaited<ReturnType<typeof execa>>;
+          ],
+        });
       }
-      if (args.includes('list')) {
-        return {
-          ...successfulCommandResult(),
-          stdout: JSON.stringify(
-            component === 'ar-lib-core'
-              ? [
-                  { name: 'KEY_MANAGER_SECRET', type: 'secret_text' },
-                  { name: 'VERSION_MANAGER_SECRET', type: 'secret_text' },
-                ]
-              : [{ name: 'KEY_MANAGER_SECRET', type: 'secret_text' }]
-          ),
-        } as Awaited<ReturnType<typeof execa>>;
+      if (call.op === 'secrets.list') {
+        return workersApiResult(
+          component === 'ar-lib-core'
+            ? [
+                { name: 'KEY_MANAGER_SECRET', type: 'secret_text' },
+                { name: 'VERSION_MANAGER_SECRET', type: 'secret_text' },
+              ]
+            : [{ name: 'KEY_MANAGER_SECRET', type: 'secret_text' }]
+        );
       }
-      return successfulCommandResult();
-    });
+      return undefined;
+    };
 
     const result = await cleanupLegacyStaticSecrets({ env: 'test', rootDir }, components);
 
     expect(result.failures).toEqual([]);
     expect(result.activeVersionIds['ar-lib-core']).toBe('ar-lib-core-cleanup-v2');
     expect(
-      vi
-        .mocked(execa)
-        .mock.calls.some(
-          ([, args, options]) =>
-            options?.cwd?.endsWith('ar-lib-core') &&
-            args.includes('secret') &&
-            args.includes('bulk')
-        )
+      workersApi.callsOf('secrets.bulk').some((call) => call.workerName === 'test-ar-lib-core')
     ).toBe(true);
   });
 });
@@ -2196,16 +2339,12 @@ describe('cleanupLegacyStaticSecrets', () => {
 describe('resolveExistingWorkerComponents', () => {
   it('uses Cloudflare deployment state instead of trusting a local lock entry', async () => {
     const rootDir = createTempRoot();
-    vi.mocked(execa).mockImplementation(async (_command, args) => {
-      const workerName = args?.[args.indexOf('--name') + 1];
-      return {
-        ...successfulCommandResult(),
-        stdout:
-          workerName === 'test-ar-auth'
-            ? JSON.stringify([{ id: 'active-auth' }])
-            : JSON.stringify([]),
-      } as Awaited<ReturnType<typeof execa>>;
-    });
+    workersApi.handle = (call) =>
+      call.op === 'deployments.list'
+        ? workersApiResult({
+            deployments: call.workerName === 'test-ar-auth' ? [{ id: 'active-auth' }] : [],
+          })
+        : undefined;
 
     await expect(
       resolveExistingWorkerComponents({ env: 'test', rootDir, concurrency: 2 }, [
@@ -2213,81 +2352,71 @@ describe('resolveExistingWorkerComponents', () => {
         'ar-token',
       ])
     ).resolves.toEqual(['ar-auth']);
+    expect(vi.mocked(execa)).not.toHaveBeenCalled();
   });
 
   it('treats only a confirmed not-found response as absent and fails closed otherwise', async () => {
     const rootDir = createTempRoot();
-    vi.mocked(execa)
-      .mockResolvedValueOnce({
-        ...successfulCommandResult(),
-        exitCode: 1,
-        stderr: 'Worker does not exist [code: 10007]',
-      } as Awaited<ReturnType<typeof execa>>)
-      .mockResolvedValueOnce({
-        ...successfulCommandResult(),
-        exitCode: 1,
-        stderr: '401 authentication failed',
-      } as Awaited<ReturnType<typeof execa>>);
-
+    workersApi.handle = () => workerNotFound();
     await expect(
       resolveExistingWorkerComponents({ env: 'test', rootDir }, ['ar-auth'])
     ).resolves.toEqual([]);
+
+    workersApi.handle = () => workersApiError(403, 10000, 'Authentication error');
     await expect(
       resolveExistingWorkerComponents({ env: 'test', rootDir }, ['ar-auth'])
-    ).rejects.toThrow('401 authentication failed');
+    ).rejects.toThrow('Authentication error');
   });
 
-  it('does not treat successful but empty Wrangler inventory output as an absent Worker', async () => {
+  it('does not treat a successful but malformed deployment list as an absent Worker', async () => {
     const rootDir = createTempRoot();
-    vi.mocked(execa).mockResolvedValue({
-      ...successfulCommandResult(),
-      stdout: '',
-    } as Awaited<ReturnType<typeof execa>>);
+    workersApi.handle = (call) =>
+      call.op === 'deployments.list' ? workersApiResult({ deployments: null }) : undefined;
 
     await expect(
       resolveExistingWorkerComponents({ env: 'test', rootDir }, ['ar-auth'])
     ).rejects.toThrow('invalid deployment JSON');
   });
 
-  it('uses the dedicated Workers token for inventory without exposing it in arguments', async () => {
+  it('sends the dedicated Workers token as the Authorization header and keeps it out of errors', async () => {
     const rootDir = createTempRoot();
-    const previousWorkersToken = process.env.CLOUDFLARE_WORKERS_API_TOKEN;
-    const previousWranglerLog = process.env.WRANGLER_LOG;
-    process.env.CLOUDFLARE_WORKERS_API_TOKEN = 'dedicated-workers-token';
-    process.env.WRANGLER_LOG = 'warn';
-    vi.mocked(execa).mockResolvedValue({
-      ...successfulCommandResult(),
-      stdout: JSON.stringify([{ id: 'active-auth' }]),
-    } as Awaited<ReturnType<typeof execa>>);
+    vi.stubEnv('CLOUDFLARE_WORKERS_API_TOKEN', ' dedicated-workers-token ');
+    workersApi.handle = (call) =>
+      call.op === 'deployments.list'
+        ? workersApiResult({ deployments: [{ id: 'active-auth' }] })
+        : undefined;
 
-    try {
-      await expect(
-        resolveExistingWorkerComponents({ env: 'test', rootDir }, ['ar-auth'])
-      ).resolves.toEqual(['ar-auth']);
-      const [, args, commandOptions] = vi.mocked(execa).mock.calls[0]!;
-      expect(args).not.toContain('dedicated-workers-token');
-      expect(commandOptions?.env?.CLOUDFLARE_API_TOKEN).toBe('dedicated-workers-token');
-      expect(commandOptions?.env?.WRANGLER_LOG).toBe('log');
-    } finally {
-      if (previousWorkersToken === undefined) delete process.env.CLOUDFLARE_WORKERS_API_TOKEN;
-      else process.env.CLOUDFLARE_WORKERS_API_TOKEN = previousWorkersToken;
-      if (previousWranglerLog === undefined) delete process.env.WRANGLER_LOG;
-      else process.env.WRANGLER_LOG = previousWranglerLog;
-    }
+    await expect(
+      resolveExistingWorkerComponents({ env: 'test', rootDir }, ['ar-auth'])
+    ).resolves.toEqual(['ar-auth']);
+    const [listCall] = workersApi.callsOf('deployments.list');
+    expect(listCall?.headers.authorization).toBe('Bearer dedicated-workers-token');
+    expect(listCall?.url.pathname).toContain(`/accounts/${TEST_ACCOUNT_ID}/`);
+    expect(listCall?.url.href).not.toContain('dedicated-workers-token');
+
+    workersApi.handle = () => workersApiError(403, 10000, 'Authentication error');
+    const failure = await resolveExistingWorkerComponents({ env: 'test', rootDir }, [
+      'ar-auth',
+    ]).catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(Error);
+    expect(String((failure as Error).message)).not.toContain('dedicated-workers-token');
+    expect(JSON.stringify(failure)).not.toContain('dedicated-workers-token');
+  });
+
+  it('uses the operator credential when no dedicated Workers token is configured', async () => {
+    const rootDir = createTempRoot();
+    vi.stubEnv('CLOUDFLARE_WORKERS_API_TOKEN', '');
+
+    await resolveExistingWorkerComponents({ env: 'test', rootDir }, ['ar-auth']);
+    expect(workersApi.callsOf('deployments.list')[0]?.headers.authorization).toBe(
+      'Bearer test-token'
+    );
   });
 
   it('verifies an exact locked Worker version when deployment inventory is empty', async () => {
     const rootDir = createTempRoot();
     const expectedVersionId = '11111111-1111-4111-8111-111111111111';
-    vi.mocked(execa)
-      .mockResolvedValueOnce({
-        ...successfulCommandResult(),
-        stdout: JSON.stringify([]),
-      } as Awaited<ReturnType<typeof execa>>)
-      .mockResolvedValueOnce({
-        ...successfulCommandResult(),
-        stdout: JSON.stringify({ id: expectedVersionId }),
-      } as Awaited<ReturnType<typeof execa>>);
+    vi.stubEnv('CLOUDFLARE_WORKERS_API_TOKEN', 'dedicated-workers-token');
 
     await expect(
       resolveExistingWorkerComponents(
@@ -2299,88 +2428,55 @@ describe('resolveExistingWorkerComponents', () => {
         ['ar-auth']
       )
     ).resolves.toEqual(['ar-auth']);
-    expect(vi.mocked(execa).mock.calls[1]?.[1]).toEqual([
-      'exec',
-      'wrangler',
-      'versions',
-      'view',
-      expectedVersionId,
-      '--name',
-      'test-ar-auth',
-      '--json',
-    ]);
+    const [viewCall] = workersApi.callsOf('versions.view');
+    expect(viewCall).toMatchObject({ workerName: 'test-ar-auth', versionId: expectedVersionId });
+    expect(viewCall?.headers.authorization).toBe('Bearer dedicated-workers-token');
   });
 
   it('fails closed when exact locked Worker version verification is malformed or mismatched', async () => {
     const rootDir = createTempRoot();
-    vi.mocked(execa)
-      .mockResolvedValueOnce({
-        ...successfulCommandResult(),
-        stdout: JSON.stringify([]),
-      } as Awaited<ReturnType<typeof execa>>)
-      .mockResolvedValueOnce({
-        ...successfulCommandResult(),
-        stdout: JSON.stringify({ id: 'different-version' }),
-      } as Awaited<ReturnType<typeof execa>>);
+    const options = {
+      env: 'test',
+      rootDir,
+      expectedWorkerVersionIds: { 'ar-auth': '11111111-1111-4111-8111-111111111111' },
+    };
+    workersApi.handle = (call) =>
+      call.op === 'versions.view' ? workersApiResult({ id: 'different-version' }) : undefined;
+    await expect(resolveExistingWorkerComponents(options, ['ar-auth'])).rejects.toThrow(
+      'invalid or mismatched version JSON'
+    );
 
-    await expect(
-      resolveExistingWorkerComponents(
-        {
-          env: 'test',
-          rootDir,
-          expectedWorkerVersionIds: {
-            'ar-auth': '11111111-1111-4111-8111-111111111111',
-          },
-        },
-        ['ar-auth']
-      )
-    ).rejects.toThrow('invalid or mismatched version JSON');
+    workersApi.handle = (call) =>
+      call.op === 'versions.view' ? workersApiResult(null) : undefined;
+    await expect(resolveExistingWorkerComponents(options, ['ar-auth'])).rejects.toThrow(
+      'invalid or mismatched version JSON'
+    );
   });
 
   it('treats an exact locked Worker version as absent only after confirmed not-found readback', async () => {
     const rootDir = createTempRoot();
-    vi.mocked(execa)
-      .mockResolvedValueOnce({
-        ...successfulCommandResult(),
-        stdout: JSON.stringify([]),
-      } as Awaited<ReturnType<typeof execa>>)
-      .mockResolvedValueOnce({
-        ...successfulCommandResult(),
-        exitCode: 1,
-        stderr: 'Worker version not found [code: 10007]',
-      } as Awaited<ReturnType<typeof execa>>);
+    const options = {
+      env: 'test',
+      rootDir,
+      expectedWorkerVersionIds: { 'ar-auth': '11111111-1111-4111-8111-111111111111' },
+    };
+    workersApi.handle = (call) =>
+      call.op === 'versions.view'
+        ? workersApiError(404, 10007, 'Worker version not found')
+        : undefined;
+    await expect(resolveExistingWorkerComponents(options, ['ar-auth'])).resolves.toEqual([]);
 
-    await expect(
-      resolveExistingWorkerComponents(
-        {
-          env: 'test',
-          rootDir,
-          expectedWorkerVersionIds: {
-            'ar-auth': '11111111-1111-4111-8111-111111111111',
-          },
-        },
-        ['ar-auth']
-      )
-    ).resolves.toEqual([]);
+    workersApi.handle = (call) =>
+      call.op === 'versions.view' ? workersApiError(403, 10000, 'Authentication error') : undefined;
+    await expect(resolveExistingWorkerComponents(options, ['ar-auth'])).rejects.toThrow(
+      'Authentication error'
+    );
   });
 
   it('uses exact locked UI versions before deciding placeholder binding targets are missing', async () => {
     const rootDir = createTempRoot();
     const loginVersionId = '11111111-1111-4111-8111-111111111111';
     const adminVersionId = '22222222-2222-4222-8222-222222222222';
-    vi.mocked(execa).mockImplementation(async (_command, args) => {
-      if (args?.includes('deployments')) {
-        return {
-          ...successfulCommandResult(),
-          stdout: JSON.stringify([]),
-        } as Awaited<ReturnType<typeof execa>>;
-      }
-      const expected = args?.[args.indexOf('view') + 1];
-      return {
-        ...successfulCommandResult(),
-        stdout: JSON.stringify({ id: expected }),
-      } as Awaited<ReturnType<typeof execa>>;
-    });
 
     await expect(
       resolveMissingUiWorkerBindingTargets(
@@ -2395,6 +2491,12 @@ describe('resolveExistingWorkerComponents', () => {
         { loginUi: true, adminUi: true }
       )
     ).resolves.toEqual({ loginUi: false, adminUi: false });
+    expect(
+      workersApi
+        .callsOf('versions.view')
+        .map((call) => `${call.workerName}:${call.versionId}`)
+        .sort()
+    ).toEqual([`test-ar-admin-ui:${adminVersionId}`, `test-ar-login-ui:${loginVersionId}`]);
   });
 });
 
@@ -2409,21 +2511,22 @@ describe('deployWorkerGradually', () => {
     const healthCheck = vi.fn(async () => ({ success: true }));
     let secretFilePath: string | undefined;
 
-    vi.mocked(execa).mockImplementation(async (_command, args, options) => {
-      const commandArgs = [...(args ?? [])];
-      if (commandArgs.includes('deployments') && commandArgs.includes('list')) {
-        if (commandArgs.includes('--json')) {
-          expect(options?.env?.WRANGLER_LOG).toBe('log');
-        }
-        return {
-          ...successfulCommandResult(),
-          stdout: JSON.stringify([
+    workersApi.handle = async (call) => {
+      if (call.op === 'deployments.list')
+        return workersApiResult({
+          deployments: [
             {
               versions: [{ version_id: oldVersionId, percentage: 100 }],
             },
-          ]),
-        } as Awaited<ReturnType<typeof execa>>;
+          ],
+        });
+      if (call.op === 'deployments.create') {
+        trafficCommands.push(trafficSpecsOf(call));
       }
+      return undefined;
+    };
+    vi.mocked(execa).mockImplementation(async (_command, args, options) => {
+      const commandArgs = [...(args ?? [])];
       if (commandArgs.includes('versions') && commandArgs.includes('upload')) {
         expectOptimizedWorkerUpload(commandArgs);
         const outputDirectory = options?.env?.WRANGLER_OUTPUT_FILE_DIRECTORY;
@@ -2450,8 +2553,6 @@ describe('deployWorkerGradually', () => {
             version_id: newVersionId,
           })}\n`
         );
-      } else if (commandArgs.includes('versions') && commandArgs.includes('deploy')) {
-        trafficCommands.push(commandArgs);
       }
       return successfulCommandResult();
     });
@@ -2479,24 +2580,19 @@ describe('deployWorkerGradually', () => {
         cloudflareVersionId: newVersionId,
       })
     );
-    expect(trafficCommands).toHaveLength(2);
-    expect(trafficCommands[0]).toEqual(
-      expect.arrayContaining([
-        'versions',
-        'deploy',
-        `${oldVersionId}@90%`,
-        `${newVersionId}@10%`,
-        '--yes',
-      ])
-    );
-    expect(trafficCommands[1]).toEqual(
-      expect.arrayContaining(['versions', 'deploy', `${newVersionId}@100%`, '--yes'])
-    );
-    for (const command of trafficCommands) {
-      expect(command).not.toContain('--minify');
-      expect(command).not.toContain('--upload-source-maps');
-    }
-    expect(trafficCommands[1]).not.toContain(oldVersionId);
+    expect(trafficCommands).toEqual([
+      [`${oldVersionId}@90%`, `${newVersionId}@10%`],
+      [`${newVersionId}@100%`],
+    ]);
+    expect(workersApi.callsOf('deployments.create')[0]?.body).toEqual({
+      strategy: 'percentage',
+      versions: [
+        { version_id: oldVersionId, percentage: 90 },
+        { version_id: newVersionId, percentage: 10 },
+      ],
+      annotations: {},
+      code_update_strategy: { mode: 'deferred', max_delay: 300 },
+    });
     expect(healthCheck).toHaveBeenCalledTimes(2);
     expect(healthCheck).toHaveBeenNthCalledWith(1, 10);
     expect(healthCheck).toHaveBeenNthCalledWith(2, 100);
@@ -2513,18 +2609,22 @@ describe('deployWorkerGradually', () => {
     const trafficCommands: string[][] = [];
     const sleep = vi.fn(async () => undefined);
 
-    vi.mocked(execa).mockImplementation(async (_command, args, options) => {
-      const commandArgs = [...(args ?? [])];
-      if (commandArgs.includes('deployments') && commandArgs.includes('list')) {
-        return {
-          ...successfulCommandResult(),
-          stdout: JSON.stringify([
+    workersApi.handle = async (call) => {
+      if (call.op === 'deployments.list')
+        return workersApiResult({
+          deployments: [
             {
               versions: [{ version_id: oldVersionId, percentage: 100 }],
             },
-          ]),
-        } as Awaited<ReturnType<typeof execa>>;
+          ],
+        });
+      if (call.op === 'deployments.create') {
+        trafficCommands.push(trafficSpecsOf(call));
       }
+      return undefined;
+    };
+    vi.mocked(execa).mockImplementation(async (_command, args, options) => {
+      const commandArgs = [...(args ?? [])];
       if (commandArgs.includes('versions') && commandArgs.includes('upload')) {
         const outputDirectory = options?.env?.WRANGLER_OUTPUT_FILE_DIRECTORY;
         writeFileSync(
@@ -2536,8 +2636,6 @@ describe('deployWorkerGradually', () => {
             version_id: newVersionId,
           })}\n`
         );
-      } else if (commandArgs.includes('versions') && commandArgs.includes('deploy')) {
-        trafficCommands.push(commandArgs);
       }
       return successfulCommandResult();
     });
@@ -2563,9 +2661,7 @@ describe('deployWorkerGradually', () => {
     expect(trafficCommands[0]).toEqual(
       expect.arrayContaining([`${oldVersionId}@90%`, `${newVersionId}@10%`])
     );
-    expect(trafficCommands[1]).toEqual(
-      expect.arrayContaining(['versions', 'deploy', `${oldVersionId}@100%`, '--yes'])
-    );
+    expect(trafficCommands[1]).toEqual([`${oldVersionId}@100%`]);
     expect(trafficCommands[1]).not.toContain(`${newVersionId}@100%`);
     expect(sleep).toHaveBeenCalledOnce();
   });
@@ -2578,21 +2674,23 @@ describe('deployWorkerGradually', () => {
     const trafficCommands: string[][] = [];
     const triggerCommands: string[][] = [];
 
+    workersApi.handle = async (call) => {
+      if (call.op === 'deployments.list')
+        return workersApiResult({
+          deployments: [{ versions: [{ version_id: oldVersionId, percentage: 100 }] }],
+        });
+      if (call.op === 'deployments.create') {
+        trafficCommands.push(trafficSpecsOf(call));
+      }
+      return undefined;
+    };
     vi.mocked(execa).mockImplementation(async (_command, args, options) => {
       const commandArgs = [...(args ?? [])];
-      if (commandArgs.includes('deployments') && commandArgs.includes('list')) {
-        return {
-          ...successfulCommandResult(),
-          stdout: JSON.stringify([{ versions: [{ version_id: oldVersionId, percentage: 100 }] }]),
-        } as Awaited<ReturnType<typeof execa>>;
-      }
       if (commandArgs.includes('versions') && commandArgs.includes('upload')) {
         writeFileSync(
           join(String(options?.env?.WRANGLER_OUTPUT_FILE_DIRECTORY), 'wrangler-output.ndjson'),
           `${JSON.stringify({ type: 'version-upload', version_id: newVersionId })}\n`
         );
-      } else if (commandArgs.includes('versions') && commandArgs.includes('deploy')) {
-        trafficCommands.push(commandArgs);
       } else if (commandArgs.includes('triggers')) {
         triggerCommands.push(commandArgs);
       }
@@ -2627,21 +2725,23 @@ describe('deployWorkerGradually', () => {
     const newVersionId = '88888888-8888-4888-8888-888888888888';
     const trafficCommands: string[][] = [];
 
+    workersApi.handle = async (call) => {
+      if (call.op === 'deployments.list')
+        return workersApiResult({
+          deployments: [{ versions: [{ version_id: oldVersionId, percentage: 100 }] }],
+        });
+      if (call.op === 'deployments.create') {
+        trafficCommands.push(trafficSpecsOf(call));
+      }
+      return undefined;
+    };
     vi.mocked(execa).mockImplementation(async (_command, args, options) => {
       const commandArgs = [...(args ?? [])];
-      if (commandArgs.includes('deployments') && commandArgs.includes('list')) {
-        return {
-          ...successfulCommandResult(),
-          stdout: JSON.stringify([{ versions: [{ version_id: oldVersionId, percentage: 100 }] }]),
-        } as Awaited<ReturnType<typeof execa>>;
-      }
       if (commandArgs.includes('versions') && commandArgs.includes('upload')) {
         writeFileSync(
           join(String(options?.env?.WRANGLER_OUTPUT_FILE_DIRECTORY), 'wrangler-output.ndjson'),
           `${JSON.stringify({ type: 'version-upload', version_id: newVersionId })}\n`
         );
-      } else if (commandArgs.includes('versions') && commandArgs.includes('deploy')) {
-        trafficCommands.push(commandArgs);
       } else if (commandArgs.includes('triggers') && !commandArgs.includes('--dry-run')) {
         throw commandError('400 invalid route');
       }
@@ -2678,27 +2778,29 @@ describe('deployWorkerGradually', () => {
     const newVersionId = '92929292-9292-4292-8292-929292929292';
     const trafficCommands: string[][] = [];
 
-    vi.mocked(execa).mockImplementation(async (_command, args, options) => {
-      const commandArgs = [...args];
-      if (commandArgs.includes('deployments') && commandArgs.includes('list')) {
-        return {
-          ...successfulCommandResult(),
-          stdout: JSON.stringify([
+    workersApi.handle = async (call) => {
+      if (call.op === 'deployments.list')
+        return workersApiResult({
+          deployments: [
             {
               id: 'baseline-deployment',
               versions: [{ version_id: oldVersionId, percentage: 100 }],
             },
-          ]),
-        } as Awaited<ReturnType<typeof execa>>;
+          ],
+        });
+      if (call.op === 'deployments.create') {
+        trafficCommands.push(trafficSpecsOf(call));
+        await deployConfigLock.release();
       }
+      return undefined;
+    };
+    vi.mocked(execa).mockImplementation(async (_command, args, options) => {
+      const commandArgs = [...args];
       if (commandArgs.includes('versions') && commandArgs.includes('upload')) {
         writeFileSync(
           join(String(options?.env?.WRANGLER_OUTPUT_FILE_DIRECTORY), 'wrangler-output.ndjson'),
           `${JSON.stringify({ type: 'version-upload', version_id: newVersionId })}\n`
         );
-      } else if (commandArgs.includes('versions') && commandArgs.includes('deploy')) {
-        trafficCommands.push(commandArgs);
-        await deployConfigLock.release();
       }
       return successfulCommandResult();
     });
@@ -2829,12 +2931,6 @@ describe('deployUiWorkerComponent', () => {
     const deployConfigLock = await acquireManagedDeployProof(rootDir);
     let providerDeployCalls = 0;
     vi.mocked(execa).mockImplementation(async (_command, args) => {
-      if (args.includes('deployments') && args.includes('list')) {
-        return {
-          ...successfulCommandResult(),
-          stdout: '[]',
-        } as Awaited<ReturnType<typeof execa>>;
-      }
       if (args.includes('wrangler') && args.includes('deploy')) {
         providerDeployCalls++;
         await deployConfigLock.release();
@@ -2885,16 +2981,15 @@ describe('deployUiWorkerComponent', () => {
       getEvidence: (workerName) => ({ workerName, state: 'fresh' }),
     };
 
+    workersApi.handle = (call) => {
+      if (call.op !== 'deployments.list') return undefined;
+      deploymentListCalls++;
+      return workersApiResult({
+        deployments: deploymentListCalls === 1 ? [] : [{ id: 'existing-ui-deployment' }],
+      });
+    };
     vi.mocked(execa).mockImplementation(async (_command, args, options) => {
       const commandArgs = [...(args ?? [])];
-      if (commandArgs.includes('deployments') && commandArgs.includes('list')) {
-        deploymentListCalls++;
-        return {
-          ...successfulCommandResult(),
-          stdout:
-            deploymentListCalls === 1 ? '[]' : JSON.stringify([{ id: 'existing-ui-deployment' }]),
-        } as Awaited<ReturnType<typeof execa>>;
-      }
       if (
         commandArgs[0] === 'exec' &&
         commandArgs[1] === 'wrangler' &&
@@ -2980,29 +3075,32 @@ describe('deployUiWorkerComponent', () => {
     const notFound =
       '✘ [ERROR] A request to the Cloudflare API (/accounts/account/workers/workers/test-ar-login-ui) failed.\n' +
       '  This Worker does not exist on your account. [code: 10007]\n';
+    let deploymentReads = 0;
+    workersApi.handle = (call) => {
+      if (call.op !== 'deployments.list') return undefined;
+      deploymentReads++;
+      // Read 1 is the pre-deploy existence check: the Worker is genuinely absent before the
+      // upload. Reads 2+ are the recovery's deployment readback.
+      if (deploymentReads === 1) return workerNotFound();
+      listAttempts++;
+      if (listAttempts === 1) return workerNotFound();
+      return workersApiResult({
+        deployments: [
+          {
+            id: 'login-ui-deployment',
+            created_on: '2026-12-01T00:00:00Z',
+            versions: [{ version_id: activeVersionId, percentage: 100 }],
+          },
+          {
+            id: 'older-login-ui-deployment',
+            created_on: '2026-11-01T00:00:00Z',
+            versions: [{ version_id: 'older-login-ui-version', percentage: 100 }],
+          },
+        ],
+      });
+    };
     vi.mocked(execa).mockImplementation(async (_command, args) => {
       const commandArgs = [...(args ?? [])];
-      if (commandArgs.includes('deployments') && commandArgs.includes('list')) {
-        if (commandArgs.includes('--name')) {
-          // Pre-deploy existence check: the Worker is genuinely absent before the upload.
-          return {
-            exitCode: 1,
-            stdout: '',
-            stderr: notFound,
-          } as Awaited<ReturnType<typeof execa>>;
-        }
-        listAttempts++;
-        if (listAttempts === 1) throw commandError(notFound);
-        return {
-          ...successfulCommandResult(),
-          stdout: JSON.stringify([
-            {
-              id: 'login-ui-deployment',
-              versions: [{ version_id: activeVersionId, percentage: 100 }],
-            },
-          ]),
-        } as Awaited<ReturnType<typeof execa>>;
-      }
       if (commandArgs.includes('triggers') && commandArgs.includes('deploy')) {
         triggerCalls++;
         return successfulCommandResult();
@@ -3046,22 +3144,22 @@ describe('deployUiWorkerComponent', () => {
     const activeVersionId = 'login-ui-version-recovery-fails';
     let directDeployCalls = 0;
     const notFound = 'This Worker does not exist on your account. [code: 10007]';
+    let deploymentReads = 0;
+    workersApi.handle = (call) => {
+      if (call.op !== 'deployments.list') return undefined;
+      deploymentReads++;
+      if (deploymentReads === 1) return workerNotFound();
+      return workersApiResult({
+        deployments: [
+          {
+            id: 'login-ui-deployment',
+            versions: [{ version_id: activeVersionId, percentage: 100 }],
+          },
+        ],
+      });
+    };
     vi.mocked(execa).mockImplementation(async (_command, args) => {
       const commandArgs = [...(args ?? [])];
-      if (commandArgs.includes('deployments') && commandArgs.includes('list')) {
-        if (commandArgs.includes('--name')) {
-          return { exitCode: 1, stdout: '', stderr: notFound } as Awaited<ReturnType<typeof execa>>;
-        }
-        return {
-          ...successfulCommandResult(),
-          stdout: JSON.stringify([
-            {
-              id: 'login-ui-deployment',
-              versions: [{ version_id: activeVersionId, percentage: 100 }],
-            },
-          ]),
-        } as Awaited<ReturnType<typeof execa>>;
-      }
       if (commandArgs.includes('triggers') && commandArgs.includes('deploy')) {
         throw commandError('Route pattern conflicts with an existing route [code: 10020]');
       }
@@ -3106,12 +3204,6 @@ describe('deployUiWorkerComponent', () => {
     let directDeployCalls = 0;
     vi.mocked(execa).mockImplementation(async (_command, args) => {
       const commandArgs = [...(args ?? [])];
-      if (commandArgs.includes('deployments') && commandArgs.includes('list')) {
-        return {
-          ...successfulCommandResult(),
-          stdout: '[]',
-        } as Awaited<ReturnType<typeof execa>>;
-      }
       if (
         commandArgs[0] === 'exec' &&
         commandArgs[1] === 'wrangler' &&
@@ -3156,12 +3248,6 @@ describe('deployUiWorkerComponent', () => {
 
     vi.mocked(execa).mockImplementation(async (_command, args) => {
       const commandArgs = args ?? [];
-      if (commandArgs.includes('deployments') && commandArgs.includes('list')) {
-        return {
-          ...successfulCommandResult(),
-          stdout: '[]',
-        } as Awaited<ReturnType<typeof execa>>;
-      }
       if (commandArgs.includes('deploy')) {
         expectOptimizedWorkerUpload(commandArgs);
         const secretsFileIndex = commandArgs.indexOf('--secrets-file');
@@ -3216,15 +3302,13 @@ describe('deployUiWorkerComponent', () => {
     createUiPackage(rootDir, 'ar-login-ui');
     const versionId = '99999999-9999-4999-8999-999999999999';
     const wranglerCommands: string[][] = [];
+    workersApi.handle = (call) =>
+      call.op === 'deployments.list'
+        ? workersApiResult({ deployments: [{ id: 'existing-deployment' }] })
+        : undefined;
 
     vi.mocked(execa).mockImplementation(async (_command, args, options) => {
       const commandArgs = [...(args ?? [])];
-      if (commandArgs.includes('deployments') && commandArgs.includes('list')) {
-        return {
-          ...successfulCommandResult(),
-          stdout: JSON.stringify([{ id: 'existing-deployment' }]),
-        } as Awaited<ReturnType<typeof execa>>;
-      }
       if (commandArgs.includes('versions') && commandArgs.includes('upload')) {
         expectOptimizedWorkerUpload(commandArgs);
         writeFileSync(
@@ -3249,18 +3333,13 @@ describe('deployUiWorkerComponent', () => {
     expect(
       wranglerCommands.some((args) => args.includes('versions') && args.includes('upload'))
     ).toBe(true);
+    const promotions = workersApi.callsOf('deployments.create');
+    expect(promotions).toHaveLength(1);
+    expect(promotions[0]?.workerName).toBe('test-ar-login-ui');
+    expect(trafficSpecsOf(promotions[0]!)).toEqual([`${versionId}@100%`]);
     expect(
-      wranglerCommands.some(
-        (args) =>
-          args.includes('versions') && args.includes('deploy') && args.includes(`${versionId}@100%`)
-      )
-    ).toBe(true);
-    for (const command of wranglerCommands.filter(
-      (args) => args.includes('versions') && args.includes('deploy')
-    )) {
-      expect(command).not.toContain('--minify');
-      expect(command).not.toContain('--upload-source-maps');
-    }
+      wranglerCommands.some((args) => args.includes('versions') && args.includes('deploy'))
+    ).toBe(false);
     const triggerDeployCommands = wranglerCommands.filter(
       (args) => args.includes('triggers') && args.includes('deploy')
     );
@@ -3293,15 +3372,13 @@ describe('deployUiWorkerBindingTargets', () => {
     createUiPackage(rootDir, 'ar-admin-ui');
     const deployConfigLock = await acquireManagedDeployProof(rootDir);
     vi.mocked(execa).mockImplementation(
-      async (_command, args) =>
+      async () =>
         ({
           exitCode: 0,
-          stdout: args?.includes('deployments')
-            ? '[]'
-            : JSON.stringify({
-                type: 'deploy',
-                version_id: TEST_CLOUDFLARE_VERSION_ID,
-              }),
+          stdout: JSON.stringify({
+            type: 'deploy',
+            version_id: TEST_CLOUDFLARE_VERSION_ID,
+          }),
           stderr: '',
         }) as Awaited<ReturnType<typeof execa>>
     );
@@ -3634,27 +3711,30 @@ describe('deployAll', () => {
     const newVersionId = '94949494-9494-4494-8494-949494949494';
     const trafficCommands: string[][] = [];
 
-    vi.mocked(execa).mockImplementation(async (_command, args, options) => {
-      const commandArgs = [...args];
-      if (commandArgs.includes('deployments') && commandArgs.includes('list')) {
-        return {
-          ...successfulCommandResult(),
-          stdout: JSON.stringify([
+    workersApi.handle = async (call) => {
+      if (call.op === 'deployments.list') {
+        return workersApiResult({
+          deployments: [
             {
               id: 'staged-baseline',
               versions: [{ version_id: oldVersionId, percentage: 100 }],
             },
-          ]),
-        } as Awaited<ReturnType<typeof execa>>;
+          ],
+        });
       }
+      if (call.op === 'deployments.create') {
+        trafficCommands.push(trafficSpecsOf(call));
+        await deployConfigLock.release();
+      }
+      return undefined;
+    };
+    vi.mocked(execa).mockImplementation(async (_command, args, options) => {
+      const commandArgs = [...args];
       if (commandArgs.includes('versions') && commandArgs.includes('upload')) {
         writeFileSync(
           join(String(options?.env?.WRANGLER_OUTPUT_FILE_DIRECTORY), 'wrangler-output.ndjson'),
           `${JSON.stringify({ type: 'version-upload', version_id: newVersionId })}\n`
         );
-      } else if (commandArgs.includes('versions') && commandArgs.includes('deploy')) {
-        trafficCommands.push(commandArgs);
-        await deployConfigLock.release();
       }
       return successfulCommandResult();
     });
@@ -3688,19 +3768,21 @@ describe('deployAll', () => {
     createWorkerPackage(rootDir, 'ar-lib-core', '1.0.0');
     const leaseCalls: string[] = [];
     const commandCalls: string[] = [];
+    workersApi.handle = (call) => {
+      commandCalls.push(call.op);
+      return call.op === 'deployments.list'
+        ? workersApiResult({
+            deployments: [
+              {
+                id: 'deployment-source',
+                versions: [{ version_id: 'version-source', percentage: 100 }],
+              },
+            ],
+          })
+        : undefined;
+    };
     vi.mocked(execa).mockImplementation(async (_command, args) => {
       commandCalls.push(args.join(' '));
-      if (args.includes('deployments') && args.includes('list')) {
-        return {
-          ...successfulCommandResult(),
-          stdout: JSON.stringify([
-            {
-              id: 'deployment-source',
-              versions: [{ version_id: 'version-source', percentage: 100 }],
-            },
-          ]),
-        };
-      }
       return successfulCommandResult();
     });
 
@@ -3725,7 +3807,7 @@ describe('deployAll', () => {
     );
 
     expect(summary.failedCount).toBe(0);
-    expect(commandCalls.filter((command) => command.includes('deployments list'))).toHaveLength(2);
+    expect(commandCalls.filter((command) => command === 'deployments.list')).toHaveLength(2);
     expect(commandCalls.some((command) => command.includes('wrangler deploy'))).toBe(true);
     expect(leaseCalls).toEqual([
       'refresh-generated-bindings',
@@ -3742,19 +3824,21 @@ describe('deployAll', () => {
     const rootDir = createTempRoot();
     createWorkerPackage(rootDir, 'ar-lib-core', '1.0.0');
     const commandCalls: string[] = [];
+    workersApi.handle = (call) => {
+      commandCalls.push(call.op);
+      return call.op === 'deployments.list'
+        ? workersApiResult({
+            deployments: [
+              {
+                id: 'deployment-source',
+                versions: [{ version_id: 'version-source', percentage: 100 }],
+              },
+            ],
+          })
+        : undefined;
+    };
     vi.mocked(execa).mockImplementation(async (_command, args) => {
       commandCalls.push(args.join(' '));
-      if (args.includes('deployments') && args.includes('list')) {
-        return {
-          ...successfulCommandResult(),
-          stdout: JSON.stringify([
-            {
-              id: 'deployment-source',
-              versions: [{ version_id: 'version-source', percentage: 100 }],
-            },
-          ]),
-        };
-      }
       return successfulCommandResult();
     });
 
@@ -3826,16 +3910,8 @@ describe('deployAll', () => {
     const rootDir = createTempRoot();
     createWorkerPackage(rootDir, 'ar-lib-core', '1.0.0');
     const leaseCalls: string[] = [];
-    vi.mocked(execa).mockImplementation(async (_command, args) => {
-      if (args.includes('deployments') && args.includes('list')) {
-        return {
-          ...successfulCommandResult(),
-          exitCode: 1,
-          stderr: 'Worker not found',
-        };
-      }
-      return successfulCommandResult();
-    });
+    workersApi.handle = (call) =>
+      call.op === 'deployments.list' ? workersApiError(404, 10007, 'Worker not found') : undefined;
 
     const summary = await deployAll(
       {
@@ -4597,6 +4673,22 @@ describe('deployAll', () => {
       args: string[];
     }> = [];
 
+    workersApi.handle = (call) => {
+      const component = call.workerName.replace(/^test-/u, '');
+      if (call.op === 'deployments.create') {
+        commandEvents.push({ component, kind: 'promote', args: trafficSpecsOf(call) });
+      } else if (call.op === 'deployments.list') {
+        return workersApiResult({
+          deployments: [
+            {
+              id: `baseline-${component}`,
+              versions: [{ version_id: `old-${component}`, percentage: 100 }],
+            },
+          ],
+        });
+      }
+      return undefined;
+    };
     vi.mocked(execa).mockImplementation(async (_command, args, options) => {
       const commandArgs = [...(args ?? [])];
       const component = basename(String(options?.cwd));
@@ -4613,24 +4705,12 @@ describe('deployAll', () => {
             version_id: versionIds.get(component as (typeof selected)[number]),
           })}\n`
         );
-      } else if (commandArgs.includes('versions') && commandArgs.includes('deploy')) {
-        commandEvents.push({ component, kind: 'promote', args: commandArgs });
       } else if (commandArgs.includes('triggers')) {
         commandEvents.push({
           component,
           kind: commandArgs.includes('--dry-run') ? 'trigger-validation' : 'triggers',
           args: commandArgs,
         });
-      } else if (commandArgs.includes('deployments') && commandArgs.includes('list')) {
-        return {
-          ...successfulCommandResult(),
-          stdout: JSON.stringify([
-            {
-              id: `baseline-${component}`,
-              versions: [{ version_id: `old-${component}`, percentage: 100 }],
-            },
-          ]),
-        } as Awaited<ReturnType<typeof execa>>;
       }
       return successfulCommandResult();
     });
@@ -4672,16 +4752,9 @@ describe('deployAll', () => {
     ).toEqual([...selected]);
 
     for (const event of commandEvents.filter((candidate) => candidate.kind === 'promote')) {
-      expect(event.args).toEqual(
-        expect.arrayContaining([
-          `${versionIds.get(event.component as (typeof selected)[number])}@100%`,
-          '--yes',
-          '--env',
-          'test',
-        ])
-      );
-      expect(event.args).not.toContain('--minify');
-      expect(event.args).not.toContain('--upload-source-maps');
+      expect(event.args).toEqual([
+        `${versionIds.get(event.component as (typeof selected)[number])}@100%`,
+      ]);
     }
     for (const event of commandEvents.filter((candidate) => candidate.kind === 'triggers')) {
       expect(event.args).not.toContain('--minify');
@@ -4730,13 +4803,7 @@ describe('deployAll', () => {
 
     expect(summary.successCount).toBe(0);
     expect(summary.failedCount).toBe(selected.length);
-    expect(
-      vi
-        .mocked(execa)
-        .mock.calls.some(([, args]) =>
-          args?.some((argument, index) => argument === 'versions' && args[index + 1] === 'deploy')
-        )
-    ).toBe(false);
+    expect(workersApi.callsOf('deployments.create')).toHaveLength(0);
     expect(vi.mocked(execa).mock.calls.some(([, args]) => args?.includes('triggers'))).toBe(false);
   });
 
@@ -4749,6 +4816,22 @@ describe('deployAll', () => {
     const trafficCommands: Array<{ component: string; args: string[] }> = [];
     const realTriggers: string[] = [];
 
+    workersApi.handle = (call) => {
+      const component = call.workerName.replace(/^test-/u, '');
+      if (call.op === 'deployments.list') {
+        return workersApiResult({
+          deployments: [{ versions: [{ version_id: `old-${component}`, percentage: 100 }] }],
+        });
+      }
+      if (call.op === 'deployments.create') {
+        const specs = trafficSpecsOf(call);
+        trafficCommands.push({ component, args: specs });
+        if (component === 'ar-token' && specs.includes('new-ar-token@100%')) {
+          return workersApiError(400, 10021, 'invalid deployment');
+        }
+      }
+      return undefined;
+    };
     vi.mocked(execa).mockImplementation(async (_command, args, options) => {
       const commandArgs = [...(args ?? [])];
       const component = basename(String(options?.cwd));
@@ -4757,18 +4840,6 @@ describe('deployAll', () => {
           join(String(options?.env?.WRANGLER_OUTPUT_FILE_DIRECTORY), 'wrangler-output.ndjson'),
           `${JSON.stringify({ type: 'version-upload', version_id: `new-${component}` })}\n`
         );
-      } else if (commandArgs.includes('deployments') && commandArgs.includes('list')) {
-        return {
-          ...successfulCommandResult(),
-          stdout: JSON.stringify([
-            { versions: [{ version_id: `old-${component}`, percentage: 100 }] },
-          ]),
-        } as Awaited<ReturnType<typeof execa>>;
-      } else if (commandArgs.includes('versions') && commandArgs.includes('deploy')) {
-        trafficCommands.push({ component, args: commandArgs });
-        if (component === 'ar-token' && commandArgs.includes('new-ar-token@100%')) {
-          throw commandError('400 invalid deployment');
-        }
       } else if (commandArgs.includes('triggers') && !commandArgs.includes('--dry-run')) {
         realTriggers.push(component);
       }
@@ -4828,5 +4899,117 @@ describe('deployAll', () => {
       })
     );
     expect(vi.mocked(execa)).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('Worker REST calls in the deploy retry', () => {
+  it('waits for the Cloudflare Retry-After before retrying a rate-limited Worker read', async () => {
+    const rootDir = createTempRoot();
+    const sleep = vi.fn(async () => undefined);
+    let listCalls = 0;
+    workersApi.handle = (call) => {
+      if (call.op !== 'secrets.list') return undefined;
+      listCalls++;
+      return listCalls === 1
+        ? workersApiError(429, 971, 'Please wait and consider throttling', '7')
+        : workersApiResult([{ name: 'OTP_HMAC_SECRET', type: 'secret_text' }]);
+    };
+
+    await expect(
+      listDeployedWorkerSecretNames(
+        { env: 'test', rootDir, sleep, maxRetries: 2, maxRetryDelayMs: 60_000 },
+        'ar-auth'
+      )
+    ).resolves.toEqual(new Set(['OTP_HMAC_SECRET']));
+    expect(listCalls).toBe(2);
+    expect(sleep).toHaveBeenCalledTimes(1);
+    const [[delayMs]] = sleep.mock.calls as unknown as [[number]];
+    expect(delayMs).toBeGreaterThan(6_000);
+    expect(delayMs).toBeLessThanOrEqual(7_000);
+  });
+
+  it('resends a failed Worker mutation only through the deploy retry, never inside the REST layer', async () => {
+    const rootDir = createTempRoot();
+    createWorkerPackage(rootDir, 'ar-auth', '1.0.0');
+    let bulkCalls = 0;
+    workersApi.handle = (call) => {
+      if (call.op === 'secrets.list') {
+        return workersApiResult([{ name: 'ADMIN_API_SECRET', type: 'secret_text' }]);
+      }
+      if (call.op === 'secrets.bulk') {
+        bulkCalls++;
+        return bulkCalls === 1 ? workersApiError(503, 7010, 'Service unavailable') : undefined;
+      }
+      if (call.op === 'deployments.list') {
+        return workersApiResult({
+          deployments: [
+            { id: 'cleanup', versions: [{ version_id: 'cleanup-v2', percentage: 100 }] },
+          ],
+        });
+      }
+      return undefined;
+    };
+
+    await expect(
+      cleanupLegacyStaticSecrets(
+        { env: 'test', rootDir, maxRetries: 2, retryDelayMs: 0, sleep: async () => undefined },
+        ['ar-auth']
+      )
+    ).resolves.toEqual({ failures: [], activeVersionIds: { 'ar-auth': 'cleanup-v2' } });
+    // One send per deploy attempt: the 503 is retried by the deploy retry, not by the transport.
+    expect(bulkCalls).toBe(2);
+  });
+
+  it('does not resend a secret delete whose outcome is unknown once the names are gone', async () => {
+    const rootDir = createTempRoot();
+    createWorkerPackage(rootDir, 'ar-auth', '1.0.0');
+    let bulkCalls = 0;
+    workersApi.handle = (call) => {
+      if (call.op === 'secrets.list') {
+        // The first delete committed even though its response was lost.
+        return workersApiResult(
+          bulkCalls === 0 ? [{ name: 'ADMIN_API_SECRET', type: 'secret_text' }] : []
+        );
+      }
+      if (call.op === 'secrets.bulk') {
+        bulkCalls++;
+        return new Promise(() => undefined);
+      }
+      if (call.op === 'deployments.list') {
+        return workersApiResult({
+          deployments: [
+            { id: 'cleanup', versions: [{ version_id: 'cleanup-v2', percentage: 100 }] },
+          ],
+        });
+      }
+      return undefined;
+    };
+
+    await expect(
+      cleanupLegacyStaticSecrets(
+        { env: 'test', rootDir, maxRetries: 3, retryDelayMs: 0, sleep: async () => undefined },
+        ['ar-auth']
+      )
+    ).resolves.toEqual({ failures: [], activeVersionIds: { 'ar-auth': 'cleanup-v2' } });
+    expect(bulkCalls).toBe(1);
+  });
+
+  it('cancels an in-flight Worker REST call with the deployment signal', async () => {
+    const rootDir = createTempRoot();
+    const controller = new AbortController();
+    const reason = new Error('Deployment cancelled by the operator');
+    workersApi.handle = () => {
+      controller.abort(reason);
+      return new Promise(() => undefined);
+    };
+
+    await expect(
+      listDeployedWorkerSecretNames(
+        { env: 'test', rootDir, signal: controller.signal, maxRetries: 3 },
+        'ar-auth'
+      )
+    ).rejects.toBe(reason);
+    expect(workersApi.calls).toHaveLength(1);
+    expect(workersApi.calls[0]?.signal?.aborted).toBe(true);
   });
 });
