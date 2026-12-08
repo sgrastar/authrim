@@ -1,5 +1,14 @@
 import { createHash, scryptSync } from 'node:crypto';
-import { execa } from './timed-execa.js';
+import {
+  bulkUpdateWorkerSecrets,
+  createWorkerDeployment,
+  createWorkerVersionWithSecrets,
+  getLatestWorkerDeployment,
+  getWorkerVersionDetail,
+  listDeployableWorkerVersions,
+  listWorkerSecrets,
+  type WorkerApiCallOptions,
+} from './cloudflare.js';
 
 const API_BASE = 'https://api.cloudflare.com/client/v4';
 const ACCOUNT_ID = /^[0-9a-f]{32}$/u;
@@ -2065,43 +2074,6 @@ export async function preflightCloudflareBootstrapToken(input: {
   return ownership;
 }
 
-interface WranglerSecretCommandResult {
-  stdout: string;
-}
-
-type WranglerSecretCommandRunner = (
-  command: string,
-  args: readonly string[],
-  options: {
-    cwd: string;
-    input?: string;
-    env: Record<string, string>;
-    signal: AbortSignal;
-    timeoutMs: number;
-  }
-) => Promise<WranglerSecretCommandResult>;
-
-async function defaultWranglerSecretCommandRunner(
-  command: string,
-  args: readonly string[],
-  options: {
-    cwd: string;
-    input?: string;
-    env: Record<string, string>;
-    signal: AbortSignal;
-    timeoutMs: number;
-  }
-): Promise<WranglerSecretCommandResult> {
-  const result = await execa(command, [...args], {
-    cwd: options.cwd,
-    ...(options.input === undefined ? {} : { input: options.input }),
-    env: options.env,
-    cancelSignal: options.signal,
-    timeout: options.timeoutMs,
-  });
-  return { stdout: result.stdout };
-}
-
 function isWranglerSecretCommandTimeout(error: unknown): boolean {
   return (
     error instanceof CloudflareTokenBootstrapError &&
@@ -2109,13 +2081,15 @@ function isWranglerSecretCommandTimeout(error: unknown): boolean {
   );
 }
 
-/** Uploads generated values through stdin only; values never enter argv or a local file. */
+/**
+ * Manages the Control Worker's secret generations through the Cloudflare Workers REST API. Values
+ * travel only in request bodies; they never enter argv, a local file or an error.
+ */
 export class WranglerControlSecretSink implements ControlSecretSink {
   constructor(
     private readonly input: {
       workerName: string;
       cwd: string;
-      runner?: WranglerSecretCommandRunner;
       commandTimeoutMs?: number;
       operationTimeoutMs?: number;
     }
@@ -2138,23 +2112,23 @@ export class WranglerControlSecretSink implements ControlSecretSink {
     );
   }
 
-  private async run(
-    args: readonly string[],
-    input?: string,
-    logLevel: 'log' | 'warn' = 'warn',
+  /**
+   * One Workers REST call within the operation deadline: the request is aborted when the attempt
+   * times out, and nothing is sent once the deadline has passed.
+   */
+  private async run<T>(
+    request: (call: WorkerApiCallOptions) => Promise<T>,
     deadline: OperationDeadline = this.createDeadline()
-  ): Promise<WranglerSecretCommandResult> {
+  ): Promise<T> {
     try {
       return await runWithinDeadline({
         deadline,
         attemptTimeoutMs: this.commandTimeoutMs,
         timeoutCode: 'cloudflare_control_secret_command_timeout',
         operation: (signal) =>
-          (this.input.runner ?? defaultWranglerSecretCommandRunner)('pnpm', args, {
-            cwd: this.input.cwd,
-            ...(input === undefined ? {} : { input }),
-            env: { WRANGLER_LOG: logLevel },
+          request({
             signal,
+            deadlineAt: deadline.expiresAt,
             timeoutMs: Math.max(1, Math.min(this.commandTimeoutMs, remainingDeadlineMs(deadline))),
           }),
       });
@@ -2175,12 +2149,10 @@ export class WranglerControlSecretSink implements ControlSecretSink {
     generationTag: string,
     deadline: OperationDeadline
   ): Promise<readonly { id: string; tag: string }[]> {
-    let result: WranglerSecretCommandResult;
+    let parsed: unknown;
     try {
-      result = await this.run(
-        ['exec', 'wrangler', 'versions', 'list', '--name', this.input.workerName, '--json'],
-        undefined,
-        'log',
+      parsed = await this.run(
+        (call) => listDeployableWorkerVersions(this.input.workerName, call),
         deadline
       );
     } catch (error) {
@@ -2191,7 +2163,6 @@ export class WranglerControlSecretSink implements ControlSecretSink {
       );
     }
     try {
-      const parsed = JSON.parse(result.stdout) as unknown;
       if (!Array.isArray(parsed)) throw new Error();
       const versions = parsed.map((candidate) => {
         if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) {
@@ -2225,7 +2196,7 @@ export class WranglerControlSecretSink implements ControlSecretSink {
     generationTag: string,
     deadline: OperationDeadline
   ): Promise<string> {
-    // Wrangler exposes only the ten newest deployable versions. This reconciliation is deliberately
+    // The listing holds only the ten newest deployable versions. This reconciliation is deliberately
     // bounded to the upload command's immediate response-loss window in the same process; durable
     // resume uses the checkpointed immutable version ID instead of searching this rolling list.
     for (
@@ -2267,19 +2238,6 @@ export class WranglerControlSecretSink implements ControlSecretSink {
     );
   }
 
-  private deploymentArgs(versionId: string): readonly string[] {
-    return [
-      'exec',
-      'wrangler',
-      'versions',
-      'deploy',
-      `${versionId}@100%`,
-      '--name',
-      this.input.workerName,
-      '--yes',
-    ];
-  }
-
   private async reconcileActiveGeneration(
     versionId: string,
     deadline: OperationDeadline,
@@ -2312,9 +2270,13 @@ export class WranglerControlSecretSink implements ControlSecretSink {
     if (alreadyActive) return alreadyActive;
 
     try {
-      await this.run(this.deploymentArgs(versionId), undefined, 'log', deadline);
+      await this.run(
+        (call) =>
+          createWorkerDeployment(this.input.workerName, [{ versionId, percentage: 100 }], call),
+        deadline
+      );
     } catch {
-      // Wrangler/provider failures do not prove that the deployment mutation did not commit.
+      // Transport/provider failures do not prove that the deployment mutation did not commit.
       // Replaying here could create duplicate deployment records while active status is stale.
     }
 
@@ -2366,25 +2328,23 @@ export class WranglerControlSecretSink implements ControlSecretSink {
 
     let outputVersionId: string | undefined;
     try {
-      const result = await this.run(
-        [
-          'exec',
-          'wrangler',
-          'versions',
-          'secret',
-          'bulk',
-          '--name',
-          this.input.workerName,
-          '--tag',
-          generationTag,
-        ],
-        JSON.stringify(secrets),
-        'log',
+      const created = await this.run(
+        (call) =>
+          createWorkerVersionWithSecrets(
+            this.input.workerName,
+            { secrets: Object.fromEntries(entries) as Record<string, string>, tag: generationTag },
+            call
+          ),
         deadline
       );
-      outputVersionId = /\bCreated version ([A-Za-z0-9][A-Za-z0-9._:-]{0,127}) with\b/u.exec(
-        result.stdout
-      )?.[1];
+      const createdId =
+        created !== null && typeof created === 'object' && !Array.isArray(created)
+          ? (created as { id?: unknown }).id
+          : undefined;
+      outputVersionId =
+        typeof createdId === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u.test(createdId)
+          ? createdId
+          : undefined;
     } catch {
       // The immutable version tag below reconciles a response lost after provider mutation.
     }
@@ -2400,20 +2360,14 @@ export class WranglerControlSecretSink implements ControlSecretSink {
   }
 
   private async listNamesWithin(deadline: OperationDeadline): Promise<readonly string[]> {
-    let result: WranglerSecretCommandResult;
+    let parsed: unknown;
     try {
-      result = await this.run(
-        ['exec', 'wrangler', 'secret', 'list', '--name', this.input.workerName, '--format', 'json'],
-        undefined,
-        'log',
-        deadline
-      );
+      parsed = await this.run((call) => listWorkerSecrets(this.input.workerName, call), deadline);
     } catch (error) {
       if (isWranglerSecretCommandTimeout(error)) throw error;
       throw new CloudflareTokenBootstrapError('cloudflare_control_secret_list_failed');
     }
     try {
-      const parsed = JSON.parse(result.stdout) as unknown;
       if (!Array.isArray(parsed)) {
         throw new CloudflareTokenBootstrapError('cloudflare_control_secret_list_invalid');
       }
@@ -2438,12 +2392,10 @@ export class WranglerControlSecretSink implements ControlSecretSink {
   private async readActiveGenerationWithin(
     deadline: OperationDeadline
   ): Promise<ControlSecretGenerationReceipt> {
-    let result: WranglerSecretCommandResult;
+    let parsed: unknown;
     try {
-      result = await this.run(
-        ['exec', 'wrangler', 'deployments', 'status', '--name', this.input.workerName, '--json'],
-        undefined,
-        'log',
+      parsed = await this.run(
+        (call) => getLatestWorkerDeployment(this.input.workerName, call),
         deadline
       );
     } catch (error) {
@@ -2454,7 +2406,6 @@ export class WranglerControlSecretSink implements ControlSecretSink {
       );
     }
     try {
-      const parsed = JSON.parse(result.stdout) as unknown;
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error();
       const deployment = parsed as { id?: unknown; versions?: unknown };
       if (
@@ -2504,22 +2455,10 @@ export class WranglerControlSecretSink implements ControlSecretSink {
     }
     const deadline = this.createDeadline();
     try {
-      const result = await this.run(
-        [
-          'exec',
-          'wrangler',
-          'versions',
-          'view',
-          generation.versionId,
-          '--name',
-          this.input.workerName,
-          '--json',
-        ],
-        undefined,
-        'log',
+      const parsed = await this.run(
+        (call) => getWorkerVersionDetail(this.input.workerName, generation.versionId, call),
         deadline
       );
-      const parsed = JSON.parse(result.stdout) as unknown;
       return (
         parsed !== null &&
         typeof parsed === 'object' &&
@@ -2559,9 +2498,7 @@ export class WranglerControlSecretSink implements ControlSecretSink {
     const deadline = this.createDeadline();
     try {
       await this.run(
-        ['exec', 'wrangler', 'secret', 'bulk', '--name', this.input.workerName],
-        JSON.stringify({ [secretName]: null }),
-        'warn',
+        (call) => bulkUpdateWorkerSecrets(this.input.workerName, { [secretName]: null }, call),
         deadline
       );
     } catch {

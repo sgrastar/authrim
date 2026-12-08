@@ -3897,12 +3897,14 @@ function cloudflareApiErrorCodes(data: { errors?: CloudflareApiMessage[] }): num
 async function requestCloudflareAccountApiJson<T extends CloudflareApiEnvelope>(input: {
   credentials: CloudflareInventoryCredentials;
   path: string;
-  method?: 'GET' | 'POST' | 'PUT' | 'DELETE';
+  method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
   body?: Record<string, unknown>;
   /** A non-JSON request body (for example a KV value), sent as-is. */
   rawBody?: { content: string; contentType: string };
   query?: Record<string, string>;
   options: CloudflareApiJsonRequestOptions<T>;
+  /** The caller's cancellation; an abort interrupts the in-flight request. */
+  signal?: AbortSignal;
   /** Called with the refreshed credential so later requests of one operation reuse it. */
   onCredentialsRefreshed?: (credentials: CloudflareInventoryCredentials) => void;
   /**
@@ -3952,6 +3954,7 @@ async function requestCloudflareAccountApiJson<T extends CloudflareApiEnvelope>(
           ...(contentType ? { 'Content-Type': contentType } : {}),
         },
         ...(body !== undefined ? { body } : {}),
+        ...(input.signal ? { signal: input.signal } : {}),
       },
       options
     );
@@ -3963,7 +3966,11 @@ async function requestCloudflareAccountApiJson<T extends CloudflareApiEnvelope>(
         attempt: authAttempt,
       })
     ) {
-      const refreshed = await refreshPinnedCloudflareOAuthToken(credentials.accountId);
+      const refreshed = await abortable(
+        refreshPinnedCloudflareOAuthToken(credentials.accountId),
+        input.signal,
+        input.options.label
+      );
       if (refreshed) {
         credentials = refreshed;
         input.onCredentialsRefreshed?.(refreshed);
@@ -12002,6 +12009,445 @@ export async function getWorkerVersion(
       cause: error,
     });
   }
+}
+
+// =============================================================================
+// Worker secrets, versions and deployments (REST replacements for remote Wrangler commands)
+// =============================================================================
+
+/** Per-call transport options for the Worker secret/version/deployment helpers below. */
+export interface WorkerApiCallOptions {
+  /** Account pinned by the caller; otherwise the operator credential's account. */
+  accountId?: string;
+  /** Cancels the in-flight request. */
+  signal?: AbortSignal;
+  /** Absolute deadline (epoch ms): nothing is sent once it has passed. */
+  deadlineAt?: number;
+  /** Per-request timeout; defaults to the shared REST timeout. */
+  timeoutMs?: number;
+  /**
+   * A bearer token used instead of the operator credential, as Wrangler did when given
+   * CLOUDFLARE_API_TOKEN in its environment. It is never refreshed and never enters an error.
+   */
+  apiToken?: string;
+}
+
+/**
+ * A Worker mutation (a secret update, version or deployment create) whose request may have reached
+ * Cloudflare but whose result is unknown: a timeout, a network failure, a 5xx/408 or an unreadable
+ * success body. The message keeps "timed out" / "network error" / the status so deploy retry
+ * classification is unchanged; callers that can read the remote state reconcile before resending.
+ */
+export class WorkerApiOutcomeUnknownError extends Error {
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = 'WorkerApiOutcomeUnknownError';
+  }
+}
+
+/**
+ * Wait for `promise`, but give up as soon as `signal` aborts. Used for credential resolution and the
+ * OAuth refresh, which may wait on a Wrangler subprocess that does not take the caller's signal.
+ */
+async function abortable<T>(
+  promise: Promise<T>,
+  signal: AbortSignal | undefined,
+  label: string
+): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    promise.catch(() => undefined);
+    throw new CloudflareApiRequestInterruptedError('caller_abort', label);
+  }
+  let onAbort: (() => void) | undefined;
+  const aborted = new Promise<never>((_, reject) => {
+    onAbort = () => reject(new CloudflareApiRequestInterruptedError('caller_abort', label));
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([promise, aborted]);
+  } finally {
+    if (onAbort) signal.removeEventListener('abort', onAbort);
+    promise.catch(() => undefined);
+  }
+}
+
+/** A Cloudflare API response rejection (an HTTP status and codes), not a transport failure. */
+export function isWorkerApiRejection(error: unknown): error is Error {
+  return error instanceof CloudflareDataApiError;
+}
+
+/**
+ * Credentials for a call made with an explicit token: the pinned or configured account when one is
+ * known, otherwise the operator credential's account (the account the token belongs to).
+ */
+async function workerApiTokenCredentials(
+  operation: string,
+  apiToken: string,
+  accountId: string | undefined
+): Promise<CloudflareInventoryCredentials> {
+  const knownAccountId = accountId?.trim() || process.env.CLOUDFLARE_ACCOUNT_ID?.trim();
+  if (knownAccountId) {
+    if (!/^[a-f0-9]{32}$/u.test(knownAccountId)) throw new Error('cloudflare_account_id_invalid');
+    return { accountId: knownAccountId, token: apiToken, source: 'env' };
+  }
+  const operator = await requireCloudflareInventoryCredentials(operation);
+  return { accountId: operator.accountId, token: apiToken, source: 'env' };
+}
+
+const WORKER_API_SCRIPT_NAME = /^[a-z0-9][a-z0-9_-]{0,62}$/u;
+
+/** Matches the Durable Object code update strategy Wrangler 4 sends with `versions deploy`. */
+const WORKER_DEPLOYMENT_CODE_UPDATE_STRATEGY = { mode: 'deferred', max_delay: 300 } as const;
+
+/**
+ * A Worker mutation request may wait this long. Wrangler had no client deadline of its own (Node's
+ * fetch waits up to 300 s for headers), and giving up sooner only turns a slow commit into an
+ * unknown outcome.
+ */
+const WORKER_API_MUTATION_TIMEOUT_MS = process.env.NODE_ENV === 'test' ? 50 : 300_000;
+
+/** Wrangler's `versions list` shows the ten newest deployable versions. */
+const WORKER_VERSION_LIST_LIMIT = 10;
+
+function workerApiRetryAfterSeconds(response: Response): number | undefined {
+  const value = response.headers?.get?.('retry-after')?.trim();
+  if (!value) return undefined;
+  const seconds = Number(value);
+  if (Number.isFinite(seconds) && seconds >= 0) return Math.ceil(seconds);
+  const retryAt = Date.parse(value);
+  if (!Number.isFinite(retryAt)) return undefined;
+  return Math.max(0, Math.ceil((retryAt - Date.now()) / 1_000));
+}
+
+/**
+ * One account-scoped Workers REST request, sent once: retries belong to the callers (the deploy
+ * adaptive retry and the Control secret reconciliation), so a mutation that creates a Worker
+ * version or deployment is never resent here. Only the OAuth refresh on 401/10000, a rejection
+ * before any change, sends it again.
+ *
+ * Error text keeps the Worker name out (a name such as "…-500-…" must not read as a status) and
+ * carries what deploy retry classification reads: `HTTP status <n>`, `[code: <n>]`,
+ * `retry-after: <seconds>`, "timed out" and "network error". Request bodies, and so secret
+ * values, never enter it.
+ */
+async function requestWorkerApi(input: {
+  operation: string;
+  workerName: string;
+  path: string;
+  method?: 'GET' | 'POST' | 'PATCH';
+  body?: Record<string, unknown>;
+  mergePatchBody?: Record<string, unknown>;
+  query?: Record<string, string>;
+  retryMode: CloudflareApiRetryMode;
+  call: WorkerApiCallOptions;
+}): Promise<unknown> {
+  if (!WORKER_API_SCRIPT_NAME.test(input.workerName)) {
+    throw new Error('cloudflare_worker_name_invalid');
+  }
+  const label = `Cloudflare Worker ${input.operation}`;
+  const apiToken = input.call.apiToken?.trim();
+  const credentials = await abortable(
+    apiToken
+      ? workerApiTokenCredentials(`Worker ${input.operation}`, apiToken, input.call.accountId)
+      : requireCloudflareInventoryCredentials(`Worker ${input.operation}`, input.call.accountId),
+    input.call.signal,
+    label
+  );
+  const mutation = input.retryMode === 'non_idempotent_mutation';
+  let result: CloudflareApiJsonResult<CloudflareApiEnvelope>;
+  try {
+    result = await requestCloudflareAccountApiJson<CloudflareApiEnvelope>({
+      credentials,
+      path: input.path,
+      method: input.method ?? 'GET',
+      ...(input.query ? { query: input.query } : {}),
+      ...(input.body ? { body: input.body } : {}),
+      ...(input.mergePatchBody
+        ? {
+            rawBody: {
+              content: JSON.stringify(input.mergePatchBody),
+              contentType: 'application/merge-patch+json',
+            },
+          }
+        : {}),
+      options: {
+        label,
+        retryMode: input.retryMode,
+        maxAttempts: 1,
+        ...(input.call.timeoutMs !== undefined
+          ? { timeoutMs: input.call.timeoutMs }
+          : mutation
+            ? { timeoutMs: WORKER_API_MUTATION_TIMEOUT_MS }
+            : {}),
+      },
+      ...(input.call.signal ? { signal: input.call.signal } : {}),
+      ...(input.call.deadlineAt !== undefined ? { deadlineAt: input.call.deadlineAt } : {}),
+    });
+  } catch (error) {
+    if (error instanceof CloudflareApiDeadlineNotSentError) throw error;
+    if (error instanceof CloudflareApiRequestInterruptedError) {
+      if (error.reason === 'caller_abort') throw error;
+      throw new WorkerApiOutcomeUnknownError(`${label} request timed out; its outcome is unknown`, {
+        cause: error,
+      });
+    }
+    const message = error instanceof Error ? error.message : String(error);
+    if (error instanceof TypeError || /\((?:network failure|request timeout)\)$/u.test(message)) {
+      const kind = /\(request timeout\)$/u.test(message) ? 'timed out' : 'failed (network error)';
+      throw new WorkerApiOutcomeUnknownError(`${label} request ${kind}; its outcome is unknown`, {
+        cause: error,
+      });
+    }
+    throw error;
+  }
+  const { response, data } = result;
+  if (response.ok) {
+    // Require the envelope's explicit success, as Wrangler did: an unreadable or truncated 2xx
+    // body is read as `{}` and must not pass for a committed mutation or an empty listing.
+    if (data.success === true) return data.result;
+    const reason = `${label} returned an unreadable success response (HTTP status ${response.status})`;
+    if (mutation) throw new WorkerApiOutcomeUnknownError(`${reason}; its outcome is unknown`);
+    throw new Error(reason);
+  }
+  const retryAfter = workerApiRetryAfterSeconds(response);
+  const detail = cloudflareDataApiError(
+    response.status,
+    data,
+    'Cloudflare request failed',
+    retryAfter === undefined ? [] : [`retry-after: ${retryAfter}`]
+  );
+  if (mutation && (response.status >= 500 || response.status === 408)) {
+    throw new WorkerApiOutcomeUnknownError(`${label} failed: ${detail.message}`, {
+      cause: new CloudflareDataApiError(detail.message, detail.status, detail.codes),
+    });
+  }
+  throw new CloudflareDataApiError(
+    `${label} failed: ${detail.message}`,
+    detail.status,
+    detail.codes
+  );
+}
+
+function workerScriptPath(workerName: string, suffix: string): string {
+  return `workers/scripts/${encodeURIComponent(workerName)}/${suffix}`;
+}
+
+/** `GET …/secrets`: the Worker's secret bindings, as `wrangler secret list --format json` printed. */
+export async function listWorkerSecrets(
+  workerName: string,
+  call: WorkerApiCallOptions = {}
+): Promise<unknown> {
+  return requestWorkerApi({
+    operation: 'secret list',
+    workerName,
+    path: workerScriptPath(workerName, 'secrets'),
+    retryMode: 'read',
+    call,
+  });
+}
+
+/**
+ * `PATCH …/secrets-bulk` (`wrangler secret bulk`): set (string) or delete (null) secrets. This
+ * creates and deploys a new Worker version. Unlike Wrangler, a missing Worker is not created as a
+ * draft; the not-found rejection is returned to the caller.
+ */
+export async function bulkUpdateWorkerSecrets(
+  workerName: string,
+  secrets: Readonly<Record<string, string | null>>,
+  call: WorkerApiCallOptions = {}
+): Promise<void> {
+  await requestWorkerApi({
+    operation: 'secret bulk update',
+    workerName,
+    path: workerScriptPath(workerName, 'secrets-bulk'),
+    method: 'PATCH',
+    mergePatchBody: {
+      secrets: Object.fromEntries(
+        Object.entries(secrets).map(([name, value]) => [
+          name,
+          value === null ? null : { name, text: value, type: 'secret_text' },
+        ])
+      ),
+    },
+    retryMode: 'non_idempotent_mutation',
+    call,
+  });
+}
+
+/**
+ * `PATCH …/workers/workers/{name}/versions/latest` (`wrangler versions secret bulk`): a new,
+ * undeployed version of the latest one with these secrets set (string) or removed (null). Returns
+ * the new version object.
+ */
+export async function createWorkerVersionWithSecrets(
+  workerName: string,
+  input: {
+    secrets: Readonly<Record<string, string | null>>;
+    tag?: string;
+    message?: string;
+  },
+  call: WorkerApiCallOptions = {}
+): Promise<unknown> {
+  const entries = Object.entries(input.secrets);
+  return requestWorkerApi({
+    operation: 'secret version create',
+    workerName,
+    path: `workers/workers/${encodeURIComponent(workerName)}/versions/latest`,
+    method: 'PATCH',
+    mergePatchBody: {
+      env: Object.fromEntries(
+        entries.map(([name, value]) => [
+          name,
+          value === null ? null : { type: 'secret_text', text: value },
+        ])
+      ),
+      annotations: {
+        'workers/message': input.message ?? `Bulk updated ${entries.length} secrets`,
+        ...(input.tag !== undefined ? { 'workers/tag': input.tag } : {}),
+      },
+    },
+    retryMode: 'non_idempotent_mutation',
+    call,
+  });
+}
+
+/** `GET …/versions/{id}`: one version, as `wrangler versions view --json` printed. */
+export async function getWorkerVersionDetail(
+  workerName: string,
+  versionId: string,
+  call: WorkerApiCallOptions = {}
+): Promise<unknown> {
+  return requestWorkerApi({
+    operation: 'version read',
+    workerName,
+    path: workerScriptPath(workerName, `versions/${encodeURIComponent(versionId)}`),
+    retryMode: 'read',
+    call,
+  });
+}
+
+function invalidWorkerApiResponse(operation: string): Error {
+  return new Error(`Cloudflare Worker ${operation} returned an invalid response`);
+}
+
+function workerApiTimestamp(value: unknown): string {
+  return typeof value === 'string' ? value : '';
+}
+
+/**
+ * `GET …/versions?deployable=true`: the ten newest deployable versions, oldest first, as
+ * `wrangler versions list --json` printed.
+ */
+export async function listDeployableWorkerVersions(
+  workerName: string,
+  call: WorkerApiCallOptions = {}
+): Promise<unknown[]> {
+  const result = await requestWorkerApi({
+    operation: 'version list',
+    workerName,
+    path: workerScriptPath(workerName, 'versions'),
+    query: { deployable: 'true' },
+    retryMode: 'read',
+    call,
+  });
+  const items = (result as { items?: unknown } | null | undefined)?.items;
+  if (!Array.isArray(items)) throw invalidWorkerApiResponse('version list');
+  return [...items]
+    .sort((left, right) =>
+      workerApiTimestamp(
+        (left as { metadata?: { created_on?: unknown } } | null)?.metadata?.created_on
+      ).localeCompare(
+        workerApiTimestamp(
+          (right as { metadata?: { created_on?: unknown } } | null)?.metadata?.created_on
+        )
+      )
+    )
+    .slice(-WORKER_VERSION_LIST_LIMIT);
+}
+
+async function fetchWorkerDeployments(
+  workerName: string,
+  call: WorkerApiCallOptions
+): Promise<unknown[]> {
+  const result = await requestWorkerApi({
+    operation: 'deployment list',
+    workerName,
+    path: workerScriptPath(workerName, 'deployments'),
+    retryMode: 'read',
+    call,
+  });
+  const deployments = (result as { deployments?: unknown } | null | undefined)?.deployments;
+  if (!Array.isArray(deployments)) throw invalidWorkerApiResponse('deployment list');
+  return deployments;
+}
+
+/** `GET …/deployments`, oldest first, as `wrangler deployments list --json` printed. */
+export async function listWorkerDeployments(
+  workerName: string,
+  call: WorkerApiCallOptions = {}
+): Promise<unknown[]> {
+  return [...(await fetchWorkerDeployments(workerName, call))].sort((left, right) =>
+    workerApiTimestamp((left as { created_on?: unknown } | null)?.created_on).localeCompare(
+      workerApiTimestamp((right as { created_on?: unknown } | null)?.created_on)
+    )
+  );
+}
+
+/**
+ * The newest deployment (Cloudflare lists newest first), as `wrangler deployments status --json`
+ * printed; a Worker without deployments throws.
+ */
+export async function getLatestWorkerDeployment(
+  workerName: string,
+  call: WorkerApiCallOptions = {}
+): Promise<unknown> {
+  const latest = (await fetchWorkerDeployments(workerName, call)).at(0);
+  if (latest === undefined) throw new Error('Cloudflare Worker has no deployments');
+  return latest;
+}
+
+/**
+ * `POST …/deployments` (`wrangler versions deploy <id>@<pct>% --yes`): route traffic across the
+ * given versions. Percentages must total 100.
+ */
+export async function createWorkerDeployment(
+  workerName: string,
+  versions: ReadonlyArray<{ versionId: string; percentage: number }>,
+  call: WorkerApiCallOptions = {},
+  message?: string
+): Promise<unknown> {
+  const total = versions.reduce((sum, version) => sum + version.percentage, 0);
+  if (
+    versions.length === 0 ||
+    versions.some(
+      (version) =>
+        !version.versionId ||
+        !Number.isFinite(version.percentage) ||
+        version.percentage < 0 ||
+        version.percentage > 100
+    ) ||
+    Math.abs(total - 100) > 0.001
+  ) {
+    throw new Error('cloudflare_worker_deployment_traffic_invalid');
+  }
+  return requestWorkerApi({
+    operation: 'deployment create',
+    workerName,
+    path: workerScriptPath(workerName, 'deployments'),
+    method: 'POST',
+    body: {
+      strategy: 'percentage',
+      versions: versions.map((version) => ({
+        version_id: version.versionId,
+        percentage: version.percentage,
+      })),
+      annotations: message === undefined ? {} : { 'workers/message': message },
+      code_update_strategy: WORKER_DEPLOYMENT_CODE_UPDATE_STRATEGY,
+    },
+    retryMode: 'non_idempotent_mutation',
+    call,
+  });
 }
 
 /**

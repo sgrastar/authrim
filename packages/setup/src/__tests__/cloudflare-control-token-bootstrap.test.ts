@@ -1,4 +1,11 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  createFakeWorkersApi,
+  workersApiError,
+  workersApiResult,
+  type FakeWorkersApi,
+  type FakeWorkersApiHandler,
+} from './fixtures/cloudflare-workers-api.js';
 import {
   bootstrapControlWorkerTokens,
   buildCloudflareChildTokenName,
@@ -2320,460 +2327,546 @@ describe('Cloudflare Control token bootstrap', () => {
     );
   });
 
-  it('uploads generated secrets as one tagged immutable version through stdin and deploys it', async () => {
-    const calls: Array<{
-      args: readonly string[];
-      input?: string;
-      logLevel?: string;
-    }> = [];
-    let versionListCalls = 0;
-    let deployed = false;
-    const sink = new WranglerControlSecretSink({
-      workerName: 'test-ar-control',
-      cwd: '/workspace',
-      runner: async (_command, args, options) => {
-        calls.push({ args, input: options.input, logLevel: options.env.WRANGLER_LOG });
-        if (args.includes('deployments') && args.includes('status')) {
-          return {
-            stdout: JSON.stringify({
-              id: deployed ? 'deployment-1' : 'deployment-previous',
-              versions: [
-                { version_id: deployed ? 'version-1' : 'version-previous', percentage: 100 },
-              ],
-            }),
-          };
-        }
-        if (args.includes('versions') && args.includes('list')) {
-          versionListCalls += 1;
-          return {
-            stdout:
-              versionListCalls === 1
-                ? '[]'
-                : JSON.stringify([
-                    {
-                      id: 'version-1',
-                      annotations: { 'workers/tag': 'authrim-test-generation' },
-                    },
-                  ]),
-          };
-        }
-        if (args.includes('bulk') && args.includes('secret')) {
-          return { stdout: 'Success! Created version version-1 with 2 secrets.' };
-        }
-        if (args.includes('versions') && args.includes('deploy')) {
-          deployed = true;
-          return { stdout: 'Deployed version-1' };
-        }
-        if (args.includes('secret') && args.includes('list')) {
-          return { stdout: '[{"name":"CLOUDFLARE_D1_API_TOKEN","type":"secret_text"}]' };
-        }
-        return { stdout: '' };
-      },
-    });
-    await expect(
-      sink.putGeneration(
-        {
-          CLOUDFLARE_D1_API_TOKEN: 'generated-d1-secret-value',
-          CLOUDFLARE_WORKERS_API_TOKEN: 'generated-workers-secret-value',
-        },
-        'authrim-test-generation'
-      )
-    ).resolves.toEqual({ deploymentId: 'deployment-1', versionId: 'version-1' });
-    const bulkCall = calls.find((call) => call.args.includes('bulk'))!;
-    expect(JSON.parse(bulkCall.input!)).toEqual({
+  describe('WranglerControlSecretSink over the Workers REST API', () => {
+    const SECRET_VALUES = {
       CLOUDFLARE_D1_API_TOKEN: 'generated-d1-secret-value',
       CLOUDFLARE_WORKERS_API_TOKEN: 'generated-workers-secret-value',
-    });
-    expect(calls.map((call) => call.args.join(' ')).join('\n')).not.toContain(
-      'generated-d1-secret-value'
-    );
-    expect(bulkCall.args).toContain('authrim-test-generation');
-    expect(calls.some((call) => call.args.includes('deploy'))).toBe(true);
-  });
+    };
+    let workersApi: FakeWorkersApi;
 
-  it('reconciles lost bulk-upload and deploy responses by immutable tag and active version', async () => {
-    let versionListCalls = 0;
-    let deployCalls = 0;
-    const sink = new WranglerControlSecretSink({
-      workerName: 'test-ar-control',
-      cwd: '/workspace',
-      runner: async (_command, args) => {
-        if (args.includes('versions') && args.includes('list')) {
-          versionListCalls += 1;
-          return {
-            stdout:
-              versionListCalls === 1
-                ? '[]'
-                : JSON.stringify([
-                    {
-                      id: 'version-reconciled',
-                      annotations: { 'workers/tag': 'authrim-test-reconcile' },
-                    },
-                  ]),
-          };
-        }
-        if (args.includes('secret') && args.includes('bulk')) {
-          throw new Error('upload response lost');
-        }
-        if (args.includes('versions') && args.includes('deploy')) {
-          deployCalls += 1;
-          throw new Error('deployment response lost');
-        }
-        if (args.includes('deployments') && args.includes('status')) {
-          return {
-            stdout: JSON.stringify({
-              id: deployCalls === 0 ? 'deployment-previous' : 'deployment-reconciled',
-              versions: [
-                {
-                  version_id: deployCalls === 0 ? 'version-previous' : 'version-reconciled',
-                  percentage: 100,
-                },
-              ],
-            }),
-          };
-        }
-        return { stdout: '[]' };
-      },
-    });
+    function installWorkersApi(handler: FakeWorkersApiHandler): FakeWorkersApi {
+      workersApi = createFakeWorkersApi(handler);
+      vi.stubGlobal('fetch', workersApi.fetch);
+      return workersApi;
+    }
 
-    await expect(
-      sink.putGeneration(
-        {
-          CLOUDFLARE_D1_API_TOKEN: 'generated-d1-secret-value',
-          CLOUDFLARE_WORKERS_API_TOKEN: 'generated-workers-secret-value',
-        },
-        'authrim-test-reconcile'
-      )
-    ).resolves.toEqual({
-      deploymentId: 'deployment-reconciled',
-      versionId: 'version-reconciled',
-    });
-    expect(deployCalls).toBe(1);
-  });
-
-  it('treats code 10000 as commit-ambiguous and never replays while active status is stale', async () => {
-    let versionListCalls = 0;
-    let deployCalls = 0;
-    let statusCalls = 0;
-    const deployedVersions: string[] = [];
-    const sink = new WranglerControlSecretSink({
-      workerName: 'test-ar-control',
-      cwd: '/workspace',
-      runner: async (_command, args) => {
-        if (args.includes('versions') && args.includes('list')) {
-          versionListCalls += 1;
-          return {
-            stdout:
-              versionListCalls === 1
-                ? '[]'
-                : JSON.stringify([
-                    {
-                      id: 'version-retry',
-                      annotations: { 'workers/tag': 'authrim-test-retry' },
-                    },
-                  ]),
-          };
-        }
-        if (args.includes('secret') && args.includes('bulk')) {
-          return { stdout: 'Success! Created version version-retry with 2 secrets.' };
-        }
-        if (args.includes('deployments') && args.includes('status')) {
-          statusCalls += 1;
-          const visible = deployCalls > 0 && statusCalls >= 3;
-          return {
-            stdout: JSON.stringify({
-              id: visible ? 'deployment-retry' : 'deployment-previous',
-              versions: [
-                {
-                  version_id: visible ? 'version-retry' : 'version-previous',
-                  percentage: 100,
-                },
-              ],
-            }),
-          };
-        }
-        if (args.includes('versions') && args.includes('deploy')) {
-          deployCalls += 1;
-          deployedVersions.push(args[4]!);
-          // The provider committed the mutation, but Wrangler lost the successful outcome and
-          // active deployment visibility remains stale for the first readback.
-          throw new Error('Authentication error [code: 10000]');
-        }
-        return { stdout: '' };
-      },
-    });
-
-    await expect(
-      sink.putGeneration(
-        {
-          CLOUDFLARE_D1_API_TOKEN: 'generated-d1-secret-value',
-          CLOUDFLARE_WORKERS_API_TOKEN: 'generated-workers-secret-value',
-        },
-        'authrim-test-retry'
-      )
-    ).resolves.toEqual({ deploymentId: 'deployment-retry', versionId: 'version-retry' });
-    expect(deployCalls).toBe(1);
-    expect(deployedVersions).toEqual(['version-retry@100%']);
-    expect(statusCalls).toBeGreaterThanOrEqual(3);
-  });
-
-  it('returns a recoverable state without replay when an ambiguous deploy never becomes visible', async () => {
-    let versionListCalls = 0;
-    let deployCalls = 0;
-    const sink = new WranglerControlSecretSink({
-      workerName: 'test-ar-control',
-      cwd: '/workspace',
-      operationTimeoutMs: 100,
-      runner: async (_command, args) => {
-        if (args.includes('versions') && args.includes('list')) {
-          versionListCalls += 1;
-          return {
-            stdout:
-              versionListCalls === 1
-                ? '[]'
-                : JSON.stringify([
-                    {
-                      id: 'version-unconfirmed',
-                      annotations: { 'workers/tag': 'authrim-test-unconfirmed' },
-                    },
-                  ]),
-          };
-        }
-        if (args.includes('secret') && args.includes('bulk')) {
-          return { stdout: 'Success! Created version version-unconfirmed with 2 secrets.' };
-        }
-        if (args.includes('deployments') && args.includes('status')) {
-          return {
-            stdout: JSON.stringify({
-              id: 'deployment-previous',
-              versions: [{ version_id: 'version-previous', percentage: 100 }],
-            }),
-          };
-        }
-        if (args.includes('versions') && args.includes('deploy')) {
-          deployCalls += 1;
-          throw new Error('Authentication error [code: 10000]');
-        }
-        return { stdout: '' };
-      },
-    });
-
-    await expect(
-      sink.putGeneration(
-        {
-          CLOUDFLARE_D1_API_TOKEN: 'generated-d1-secret-value',
-          CLOUDFLARE_WORKERS_API_TOKEN: 'generated-workers-secret-value',
-        },
-        'authrim-test-unconfirmed'
-      )
-    ).rejects.toMatchObject({
-      code: 'cloudflare_control_secret_generation_deployment_unconfirmed',
-      cleanupRequired: true,
-      bootstrapRetainedForRetry: true,
-    });
-    expect(deployCalls).toBe(1);
-  });
-
-  it('returns an already-active immutable version from pre-readback without redeploying it', async () => {
-    let versionListCalls = 0;
-    let deployCalls = 0;
-    const sink = new WranglerControlSecretSink({
-      workerName: 'test-ar-control',
-      cwd: '/workspace',
-      runner: async (_command, args) => {
-        if (args.includes('versions') && args.includes('list')) {
-          versionListCalls += 1;
-          return {
-            stdout:
-              versionListCalls === 1
-                ? '[]'
-                : JSON.stringify([
-                    {
-                      id: 'version-pre-active',
-                      annotations: { 'workers/tag': 'authrim-test-pre-active' },
-                    },
-                  ]),
-          };
-        }
-        if (args.includes('secret') && args.includes('bulk')) {
-          return { stdout: 'Success! Created version version-pre-active with 2 secrets.' };
-        }
-        if (args.includes('deployments') && args.includes('status')) {
-          return {
-            stdout: JSON.stringify({
-              id: 'deployment-pre-active',
-              versions: [{ version_id: 'version-pre-active', percentage: 100 }],
-            }),
-          };
-        }
-        if (args.includes('versions') && args.includes('deploy')) deployCalls += 1;
-        return { stdout: '' };
-      },
-    });
-
-    await expect(
-      sink.putGeneration(
-        {
-          CLOUDFLARE_D1_API_TOKEN: 'generated-d1-secret-value',
-          CLOUDFLARE_WORKERS_API_TOKEN: 'generated-workers-secret-value',
-        },
-        'authrim-test-pre-active'
-      )
-    ).resolves.toEqual({
-      deploymentId: 'deployment-pre-active',
-      versionId: 'version-pre-active',
-    });
-    expect(deployCalls).toBe(0);
-  });
-
-  it.each([
-    { commandTimeoutMs: 20, operationTimeoutMs: 50 },
-    { commandTimeoutMs: 100, operationTimeoutMs: 20 },
-  ])(
-    'bounds a never-settling injected Wrangler runner at the command/operation deadline %#',
-    async ({ commandTimeoutMs, operationTimeoutMs }) => {
-      let aborted = false;
-      let receivedTimeoutMs: number | undefined;
-      const sink = new WranglerControlSecretSink({
+    function sink(
+      options: { commandTimeoutMs?: number; operationTimeoutMs?: number } = {}
+    ): WranglerControlSecretSink {
+      return new WranglerControlSecretSink({
         workerName: 'test-ar-control',
         cwd: '/workspace',
-        commandTimeoutMs,
-        operationTimeoutMs,
-        runner: async (_command, _args, options) => {
-          receivedTimeoutMs = options.timeoutMs;
-          options.signal.addEventListener('abort', () => {
-            aborted = true;
+        ...options,
+      });
+    }
+
+    function deployment(id: string, ...versions: Array<[string, number]>) {
+      return {
+        id,
+        created_on: '2026-12-01T00:00:00.000000Z',
+        versions: versions.map(([version_id, percentage]) => ({ version_id, percentage })),
+      };
+    }
+
+    function taggedVersion(id: string, tag: string) {
+      return {
+        id,
+        metadata: { created_on: '2026-12-01T00:00:00.000000Z' },
+        annotations: { 'workers/tag': tag },
+      };
+    }
+
+    function expectNoSecretValueSent(api: FakeWorkersApi): void {
+      for (const call of api.calls) {
+        expect(call.url.toString()).not.toContain('generated-');
+        expect(JSON.stringify(call.headers)).not.toContain('generated-');
+      }
+    }
+
+    beforeEach(() => {
+      vi.stubEnv('CLOUDFLARE_ACCOUNT_ID', ACCOUNT_ID);
+      vi.stubEnv('CLOUDFLARE_API_TOKEN', 'test-operator-token');
+    });
+
+    afterEach(() => {
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
+    });
+
+    it('creates one tagged immutable version from the generated secrets and deploys it', async () => {
+      let versionListCalls = 0;
+      let deployed = false;
+      const api = installWorkersApi((call) => {
+        if (call.op === 'deployments.list') {
+          return workersApiResult({
+            deployments: [
+              deployed
+                ? deployment('deployment-1', ['version-1', 100])
+                : deployment('deployment-previous', ['version-previous', 100]),
+            ],
           });
-          return new Promise(() => undefined);
-        },
+        }
+        if (call.op === 'versions.list') {
+          versionListCalls += 1;
+          return workersApiResult({
+            items:
+              versionListCalls === 1 ? [] : [taggedVersion('version-1', 'authrim-test-generation')],
+          });
+        }
+        if (call.op === 'versions.secrets') return workersApiResult({ id: 'version-1' });
+        if (call.op === 'deployments.create') {
+          deployed = true;
+          return workersApiResult({ id: 'deployment-1' });
+        }
+        return undefined;
       });
 
-      await expect(sink.readActiveGeneration()).rejects.toMatchObject({
-        code: 'cloudflare_control_secret_command_timeout',
+      await expect(sink().putGeneration(SECRET_VALUES, 'authrim-test-generation')).resolves.toEqual(
+        { deploymentId: 'deployment-1', versionId: 'version-1' }
+      );
+
+      const [secretCall, ...otherSecretCalls] = api.callsOf('versions.secrets');
+      expect(otherSecretCalls).toHaveLength(0);
+      expect(secretCall?.method).toBe('PATCH');
+      expect(secretCall?.url.pathname).toBe(
+        `/client/v4/accounts/${ACCOUNT_ID}/workers/workers/test-ar-control/versions/latest`
+      );
+      expect(secretCall?.headers['content-type']).toBe('application/merge-patch+json');
+      expect(secretCall?.body).toEqual({
+        env: {
+          CLOUDFLARE_D1_API_TOKEN: { type: 'secret_text', text: 'generated-d1-secret-value' },
+          CLOUDFLARE_WORKERS_API_TOKEN: {
+            type: 'secret_text',
+            text: 'generated-workers-secret-value',
+          },
+        },
+        annotations: {
+          'workers/message': 'Bulk updated 2 secrets',
+          'workers/tag': 'authrim-test-generation',
+        },
+      });
+      const [listCall] = api.callsOf('versions.list');
+      expect(listCall?.url.pathname).toBe(
+        `/client/v4/accounts/${ACCOUNT_ID}/workers/scripts/test-ar-control/versions`
+      );
+      expect(listCall?.url.searchParams.get('deployable')).toBe('true');
+      const [deployCall, ...otherDeployCalls] = api.callsOf('deployments.create');
+      expect(otherDeployCalls).toHaveLength(0);
+      expect(deployCall?.method).toBe('POST');
+      expect(deployCall?.body).toEqual({
+        strategy: 'percentage',
+        versions: [{ version_id: 'version-1', percentage: 100 }],
+        annotations: {},
+        code_update_strategy: { mode: 'deferred', max_delay: 300 },
+      });
+      expectNoSecretValueSent(api);
+    });
+
+    it('reconciles lost version-create and deploy responses by immutable tag and active version', async () => {
+      let versionListCalls = 0;
+      let deployCalls = 0;
+      installWorkersApi((call) => {
+        if (call.op === 'versions.list') {
+          versionListCalls += 1;
+          return workersApiResult({
+            items:
+              versionListCalls === 1
+                ? []
+                : [taggedVersion('version-reconciled', 'authrim-test-reconcile')],
+          });
+        }
+        if (call.op === 'versions.secrets') throw new TypeError('fetch failed');
+        if (call.op === 'deployments.create') {
+          deployCalls += 1;
+          throw new TypeError('fetch failed');
+        }
+        if (call.op === 'deployments.list') {
+          return workersApiResult({
+            deployments: [
+              deployCalls === 0
+                ? deployment('deployment-previous', ['version-previous', 100])
+                : deployment('deployment-reconciled', ['version-reconciled', 100]),
+            ],
+          });
+        }
+        return undefined;
+      });
+
+      await expect(sink().putGeneration(SECRET_VALUES, 'authrim-test-reconcile')).resolves.toEqual({
+        deploymentId: 'deployment-reconciled',
+        versionId: 'version-reconciled',
+      });
+      expect(deployCalls).toBe(1);
+    });
+
+    it.each([
+      {
+        label: 'a code 10000 rejection',
+        answer: () => workersApiError(401, 10000, 'Authentication error'),
+      },
+      { label: 'a 503 response', answer: () => workersApiError(503, 7010, 'Service unavailable') },
+      {
+        label: 'a lost response',
+        answer: () => {
+          throw new TypeError('fetch failed');
+        },
+      },
+    ])(
+      'treats $label as commit-ambiguous and never resends the deployment while status is stale',
+      async ({ answer }) => {
+        let versionListCalls = 0;
+        let statusCalls = 0;
+        const api = installWorkersApi((call) => {
+          if (call.op === 'versions.list') {
+            versionListCalls += 1;
+            return workersApiResult({
+              items:
+                versionListCalls === 1
+                  ? []
+                  : [taggedVersion('version-retry', 'authrim-test-retry')],
+            });
+          }
+          if (call.op === 'versions.secrets') return workersApiResult({ id: 'version-retry' });
+          if (call.op === 'deployments.list') {
+            statusCalls += 1;
+            const visible = api.callsOf('deployments.create').length > 0 && statusCalls >= 3;
+            return workersApiResult({
+              deployments: [
+                visible
+                  ? deployment('deployment-retry', ['version-retry', 100])
+                  : deployment('deployment-previous', ['version-previous', 100]),
+              ],
+            });
+          }
+          // The provider committed the deployment, but its successful outcome was lost and the
+          // active deployment stays stale for the first readback.
+          if (call.op === 'deployments.create') return answer();
+          return undefined;
+        });
+
+        await expect(sink().putGeneration(SECRET_VALUES, 'authrim-test-retry')).resolves.toEqual({
+          deploymentId: 'deployment-retry',
+          versionId: 'version-retry',
+        });
+        expect(api.callsOf('deployments.create').map((call) => call.body)).toEqual([
+          expect.objectContaining({ versions: [{ version_id: 'version-retry', percentage: 100 }] }),
+        ]);
+        expect(statusCalls).toBeGreaterThanOrEqual(3);
+      }
+    );
+
+    it('never resends the secret version create after a 503 and reconciles it by tag', async () => {
+      let versionListCalls = 0;
+      const api = installWorkersApi((call) => {
+        if (call.op === 'versions.list') {
+          versionListCalls += 1;
+          return workersApiResult({
+            items: versionListCalls === 1 ? [] : [taggedVersion('version-503', 'authrim-test-503')],
+          });
+        }
+        if (call.op === 'versions.secrets') {
+          return workersApiError(503, 7010, 'Service unavailable');
+        }
+        if (call.op === 'deployments.list') {
+          return workersApiResult({
+            deployments: [
+              api.callsOf('deployments.create').length > 0
+                ? deployment('deployment-503', ['version-503', 100])
+                : deployment('deployment-previous', ['version-previous', 100]),
+            ],
+          });
+        }
+        return undefined;
+      });
+
+      await expect(sink().putGeneration(SECRET_VALUES, 'authrim-test-503')).resolves.toEqual({
+        deploymentId: 'deployment-503',
+        versionId: 'version-503',
+      });
+      expect(api.callsOf('versions.secrets')).toHaveLength(1);
+    });
+
+    it('returns a recoverable state without replay when an ambiguous deploy never becomes visible', async () => {
+      let versionListCalls = 0;
+      let deployCalls = 0;
+      installWorkersApi((call) => {
+        if (call.op === 'versions.list') {
+          versionListCalls += 1;
+          return workersApiResult({
+            items:
+              versionListCalls === 1
+                ? []
+                : [taggedVersion('version-unconfirmed', 'authrim-test-unconfirmed')],
+          });
+        }
+        if (call.op === 'versions.secrets') return workersApiResult({ id: 'version-unconfirmed' });
+        if (call.op === 'deployments.list') {
+          return workersApiResult({
+            deployments: [deployment('deployment-previous', ['version-previous', 100])],
+          });
+        }
+        if (call.op === 'deployments.create') {
+          deployCalls += 1;
+          return workersApiError(401, 10000, 'Authentication error');
+        }
+        return undefined;
+      });
+
+      await expect(
+        sink({ operationTimeoutMs: 100 }).putGeneration(SECRET_VALUES, 'authrim-test-unconfirmed')
+      ).rejects.toMatchObject({
+        code: 'cloudflare_control_secret_generation_deployment_unconfirmed',
         cleanupRequired: true,
         bootstrapRetainedForRetry: true,
       });
-      expect(aborted).toBe(true);
-      expect(receivedTimeoutMs).toBeGreaterThan(0);
-      expect(receivedTimeoutMs).toBeLessThanOrEqual(Math.min(commandTimeoutMs, operationTimeoutMs));
-    }
-  );
-
-  it('fails before mutation when the supposedly unique generation tag already exists', async () => {
-    const calls: string[][] = [];
-    const sink = new WranglerControlSecretSink({
-      workerName: 'test-ar-control',
-      cwd: '/workspace',
-      runner: async (_command, args) => {
-        calls.push([...args]);
-        return {
-          stdout: JSON.stringify([
-            {
-              id: 'version-existing',
-              annotations: { 'workers/tag': 'authrim-test-collision' },
-            },
-          ]),
-        };
-      },
+      expect(deployCalls).toBe(1);
     });
 
-    await expect(
-      sink.putGeneration(
+    it('returns an already-active immutable version from pre-readback without redeploying it', async () => {
+      let versionListCalls = 0;
+      const api = installWorkersApi((call) => {
+        if (call.op === 'versions.list') {
+          versionListCalls += 1;
+          return workersApiResult({
+            items:
+              versionListCalls === 1
+                ? []
+                : [taggedVersion('version-pre-active', 'authrim-test-pre-active')],
+          });
+        }
+        if (call.op === 'versions.secrets') return workersApiResult({ id: 'version-pre-active' });
+        if (call.op === 'deployments.list') {
+          return workersApiResult({
+            deployments: [deployment('deployment-pre-active', ['version-pre-active', 100])],
+          });
+        }
+        return undefined;
+      });
+
+      await expect(sink().putGeneration(SECRET_VALUES, 'authrim-test-pre-active')).resolves.toEqual(
         {
-          CLOUDFLARE_D1_API_TOKEN: 'generated-d1-secret-value',
-          CLOUDFLARE_WORKERS_API_TOKEN: 'generated-workers-secret-value',
-        },
-        'authrim-test-collision'
-      )
-    ).rejects.toMatchObject({ code: 'cloudflare_control_secret_generation_tag_collision' });
-    expect(calls.some((args) => args.includes('bulk'))).toBe(false);
-  });
-
-  it('rejects a split or malformed active deployment as an exact generation receipt', async () => {
-    const sink = new WranglerControlSecretSink({
-      workerName: 'test-ar-control',
-      cwd: '/workspace',
-      runner: async () => ({
-        stdout: JSON.stringify({
-          id: 'deployment-split',
-          versions: [
-            { version_id: 'version-a', percentage: 50 },
-            { version_id: 'version-b', percentage: 50 },
-          ],
-        }),
-      }),
+          deploymentId: 'deployment-pre-active',
+          versionId: 'version-pre-active',
+        }
+      );
+      expect(api.callsOf('deployments.create')).toHaveLength(0);
     });
 
-    await expect(sink.readActiveGeneration()).rejects.toMatchObject({
-      code: 'cloudflare_control_secret_generation_receipt_invalid',
-    });
-  });
+    it('fails with the generation version mismatch when the created version is not the tagged one', async () => {
+      let versionListCalls = 0;
+      const api = installWorkersApi((call) => {
+        if (call.op === 'versions.list') {
+          versionListCalls += 1;
+          return workersApiResult({
+            items:
+              versionListCalls === 1
+                ? []
+                : [taggedVersion('version-tagged', 'authrim-test-mismatch')],
+          });
+        }
+        if (call.op === 'versions.secrets') return workersApiResult({ id: 'version-other' });
+        return undefined;
+      });
 
-  it('restores one exact immutable secret generation before a managed code redeploy', async () => {
-    const calls: string[][] = [];
-    let activeVersion = 'version-code';
-    const sink = new WranglerControlSecretSink({
-      workerName: 'test-ar-control',
-      cwd: '/workspace',
-      runner: async (_command, args) => {
-        calls.push([...args]);
-        if (args.includes('view')) {
-          return { stdout: JSON.stringify({ id: 'version-secret' }) };
-        }
-        if (args.includes('deploy') && args.includes('version-secret@100%')) {
-          activeVersion = 'version-secret';
-          return { stdout: 'Deployed version-secret' };
-        }
-        if (args.includes('deployments') && args.includes('status')) {
-          return {
-            stdout: JSON.stringify({
-              id: activeVersion === 'version-secret' ? 'deployment-restored' : 'deployment-code',
-              versions: [{ version_id: activeVersion, percentage: 100 }],
-            }),
-          };
-        }
-        return { stdout: '' };
-      },
+      await expect(
+        sink().putGeneration(SECRET_VALUES, 'authrim-test-mismatch')
+      ).rejects.toMatchObject({ code: 'cloudflare_control_secret_generation_version_mismatch' });
+      expect(api.callsOf('deployments.create')).toHaveLength(0);
     });
 
-    await expect(
-      sink.activateGeneration({ deploymentId: 'deployment-secret', versionId: 'version-secret' })
-    ).resolves.toEqual({ deploymentId: 'deployment-restored', versionId: 'version-secret' });
-    expect(calls.some((args) => args.includes('view') && args.includes('version-secret'))).toBe(
-      true
+    it.each([
+      { commandTimeoutMs: 20, operationTimeoutMs: 50 },
+      { commandTimeoutMs: 100, operationTimeoutMs: 20 },
+    ])(
+      'bounds a never-settling request at the command/operation deadline %#',
+      async ({ commandTimeoutMs, operationTimeoutMs }) => {
+        const signals: AbortSignal[] = [];
+        installWorkersApi((call) => {
+          if (call.signal) signals.push(call.signal);
+          return new Promise(() => undefined);
+        });
+        const startedAt = Date.now();
+
+        await expect(
+          sink({ commandTimeoutMs, operationTimeoutMs }).readActiveGeneration()
+        ).rejects.toMatchObject({
+          code: 'cloudflare_control_secret_command_timeout',
+          cleanupRequired: true,
+          bootstrapRetainedForRetry: true,
+        });
+        expect(Date.now() - startedAt).toBeLessThan(1_000);
+        expect(signals).toHaveLength(1);
+        expect(signals[0]?.aborted).toBe(true);
+      }
     );
-    expect(calls.some((args) => args.includes('version-secret@100%'))).toBe(true);
-  });
 
-  it('uses a visible Wrangler log level for JSON secret-list output', async () => {
-    const sink = new WranglerControlSecretSink({
-      workerName: 'test-ar-control',
-      cwd: '/workspace',
-      runner: async (_command, args, options) => ({
-        stdout:
-          args.includes('list') && options.env.WRANGLER_LOG === 'log'
-            ? '[{"name":"CLOUDFLARE_WORKERS_API_TOKEN","type":"secret_text"}]'
-            : '',
-      }),
+    it('sends nothing more once the operation deadline has passed', async () => {
+      const api = installWorkersApi(() => new Promise(() => undefined));
+
+      await expect(
+        sink({ commandTimeoutMs: 1_000, operationTimeoutMs: 30 }).putGeneration(
+          SECRET_VALUES,
+          'authrim-test-deadline'
+        )
+      ).rejects.toMatchObject({ code: 'cloudflare_control_secret_command_timeout' });
+      // The inventory read used the whole deadline; no version create or deployment followed.
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(api.calls.map((call) => call.op)).toEqual(['versions.list']);
     });
 
-    await expect(sink.has('CLOUDFLARE_WORKERS_API_TOKEN')).resolves.toBe(true);
-  });
+    it('fails before mutation when the supposedly unique generation tag already exists', async () => {
+      const api = installWorkersApi((call) =>
+        call.op === 'versions.list'
+          ? workersApiResult({
+              items: [taggedVersion('version-existing', 'authrim-test-collision')],
+            })
+          : undefined
+      );
 
-  it('deletes generated secrets through stdin without exposing values', async () => {
-    const calls: Array<{ args: readonly string[]; input?: string }> = [];
-    const sink = new WranglerControlSecretSink({
-      workerName: 'test-ar-control',
-      cwd: '/workspace',
-      runner: async (_command, args, options) => {
-        calls.push({ args, input: options.input });
-        return { stdout: '[]' };
-      },
+      await expect(
+        sink().putGeneration(SECRET_VALUES, 'authrim-test-collision')
+      ).rejects.toMatchObject({ code: 'cloudflare_control_secret_generation_tag_collision' });
+      expect(api.calls.map((call) => call.op)).toEqual(['versions.list']);
     });
-    await sink.delete('CLOUDFLARE_D1_API_TOKEN');
-    expect(calls[0]).toMatchObject({
-      input: JSON.stringify({ CLOUDFLARE_D1_API_TOKEN: null }),
+
+    it('rejects a split or malformed active deployment as an exact generation receipt', async () => {
+      installWorkersApi((call) =>
+        call.op === 'deployments.list'
+          ? workersApiResult({
+              deployments: [deployment('deployment-split', ['version-a', 50], ['version-b', 50])],
+            })
+          : undefined
+      );
+
+      await expect(sink().readActiveGeneration()).rejects.toMatchObject({
+        code: 'cloudflare_control_secret_generation_receipt_invalid',
+      });
     });
-    expect(calls[0]?.args).not.toContain('generated-secret-value');
+
+    it('reads the newest deployment as the active generation', async () => {
+      installWorkersApi((call) =>
+        call.op === 'deployments.list'
+          ? workersApiResult({
+              deployments: [
+                deployment('deployment-newest', ['version-newest', 100]),
+                deployment('deployment-older', ['version-older', 100]),
+              ],
+            })
+          : undefined
+      );
+
+      await expect(sink().readActiveGeneration()).resolves.toEqual({
+        deploymentId: 'deployment-newest',
+        versionId: 'version-newest',
+      });
+    });
+
+    it('reports an unavailable receipt for a Worker without deployments', async () => {
+      installWorkersApi(() => undefined);
+
+      await expect(sink().readActiveGeneration()).rejects.toMatchObject({
+        code: 'cloudflare_control_secret_generation_receipt_unavailable',
+      });
+    });
+
+    it('restores one exact immutable secret generation before a managed code redeploy', async () => {
+      let activeVersion = 'version-code';
+      const api = installWorkersApi((call) => {
+        if (call.op === 'versions.view') return workersApiResult({ id: call.versionId });
+        if (call.op === 'deployments.create') {
+          activeVersion = 'version-secret';
+          return workersApiResult({ id: 'deployment-restored' });
+        }
+        if (call.op === 'deployments.list') {
+          return workersApiResult({
+            deployments: [
+              deployment(
+                activeVersion === 'version-secret' ? 'deployment-restored' : 'deployment-code',
+                [activeVersion, 100]
+              ),
+            ],
+          });
+        }
+        return undefined;
+      });
+
+      await expect(
+        sink().activateGeneration({
+          deploymentId: 'deployment-secret',
+          versionId: 'version-secret',
+        })
+      ).resolves.toEqual({ deploymentId: 'deployment-restored', versionId: 'version-secret' });
+      expect(api.callsOf('versions.view').map((call) => call.versionId)).toEqual([
+        'version-secret',
+      ]);
+      expect(api.callsOf('deployments.create').map((call) => call.body)).toEqual([
+        expect.objectContaining({ versions: [{ version_id: 'version-secret', percentage: 100 }] }),
+      ]);
+    });
+
+    it('refuses to restore a generation whose version is not readable', async () => {
+      const api = installWorkersApi((call) =>
+        call.op === 'versions.view'
+          ? workersApiError(404, 10007, 'This Worker does not exist on your account.')
+          : undefined
+      );
+
+      await expect(
+        sink().activateGeneration({
+          deploymentId: 'deployment-secret',
+          versionId: 'version-secret',
+        })
+      ).rejects.toMatchObject({ code: 'cloudflare_control_secret_generation_restore_unavailable' });
+      expect(api.callsOf('deployments.create')).toHaveLength(0);
+    });
+
+    it('lists secret names through the secrets endpoint', async () => {
+      const api = installWorkersApi((call) =>
+        call.op === 'secrets.list'
+          ? workersApiResult([{ name: 'CLOUDFLARE_WORKERS_API_TOKEN', type: 'secret_text' }])
+          : undefined
+      );
+
+      await expect(sink().has('CLOUDFLARE_WORKERS_API_TOKEN')).resolves.toBe(true);
+      expect(api.callsOf('secrets.list')[0]?.url.pathname).toBe(
+        `/client/v4/accounts/${ACCOUNT_ID}/workers/scripts/test-ar-control/secrets`
+      );
+    });
+
+    it('reports a failed or malformed secret list with the established codes', async () => {
+      installWorkersApi((call) =>
+        call.op === 'secrets.list' ? workersApiError(500, 10013, 'Internal error') : undefined
+      );
+      await expect(sink().listNames()).rejects.toMatchObject({
+        code: 'cloudflare_control_secret_list_failed',
+      });
+
+      installWorkersApi((call) =>
+        call.op === 'secrets.list' ? workersApiResult([{ type: 'secret_text' }]) : undefined
+      );
+      await expect(sink().listNames()).rejects.toMatchObject({
+        code: 'cloudflare_control_secret_list_invalid',
+      });
+    });
+
+    it('deletes a generated secret through one bulk secrets request', async () => {
+      const api = installWorkersApi(() => undefined);
+
+      await sink().delete('CLOUDFLARE_D1_API_TOKEN');
+
+      expect(api.calls.map((call) => call.op)).toEqual(['secrets.bulk']);
+      const [deleteCall] = api.callsOf('secrets.bulk');
+      expect(deleteCall?.method).toBe('PATCH');
+      expect(deleteCall?.url.pathname).toBe(
+        `/client/v4/accounts/${ACCOUNT_ID}/workers/scripts/test-ar-control/secrets-bulk`
+      );
+      expect(deleteCall?.headers['content-type']).toBe('application/merge-patch+json');
+      expect(deleteCall?.body).toEqual({ secrets: { CLOUDFLARE_D1_API_TOKEN: null } });
+    });
+
+    it('confirms a delete whose response was lost by reading the secret names back', async () => {
+      const api = installWorkersApi((call) => {
+        if (call.op === 'secrets.bulk') return workersApiError(503, 7010, 'Service unavailable');
+        if (call.op === 'secrets.list') {
+          return workersApiResult([{ name: 'CLOUDFLARE_D1_API_TOKEN', type: 'secret_text' }]);
+        }
+        return undefined;
+      });
+
+      await expect(sink().delete('CLOUDFLARE_D1_API_TOKEN')).rejects.toMatchObject({
+        code: 'cloudflare_control_secret_delete_unconfirmed',
+      });
+      expect(api.callsOf('secrets.bulk')).toHaveLength(1);
+    });
   });
 });
