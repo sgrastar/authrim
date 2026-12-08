@@ -218,6 +218,7 @@ import {
   writeControlProvisioningAuthority,
 } from '../../core/control-provisioning-authority.js';
 import { loadPendingControlBootstrap } from '../../core/pending-control-bootstrap.js';
+import { cfBootstrapAvailable, issueCfBootstrapToken } from '../../core/cf-bootstrap-token.js';
 import {
   advanceReadyControlTokenGeneration,
   completeControlTokenBootstrap,
@@ -643,6 +644,8 @@ interface PendingControlTokenBootstrap {
 async function prepareControlTokenBootstrap(input: {
   accountId: string;
 }): Promise<PendingControlTokenBootstrap> {
+  // cf mode: setup issues an account-owned bootstrap token itself.
+  if (cfBootstrapAvailable(input.accountId)) return { ownership: 'account' };
   const wranglerCredential = await getCloudflareApiToken();
   const ownership =
     wranglerCredential?.source === 'oauth'
@@ -652,6 +655,42 @@ async function prepareControlTokenBootstrap(input: {
         })
       : 'user';
   return { ownership };
+}
+
+/**
+ * The one-time Control bootstrap token: from `--cloudflare-bootstrap-token-file`, issued through
+ * the cf session (account-owned only), or pasted from the Dashboard template.
+ */
+export async function acquireControlBootstrapToken(input: {
+  accountId: string;
+  environment: string;
+  ownership: CloudflareTokenOwnership;
+  tokenFile?: string;
+}): Promise<string> {
+  if (input.tokenFile) return consumeControlBootstrapTokenFile(input.tokenFile);
+  if (input.ownership === 'account' && cfBootstrapAvailable(input.accountId)) {
+    try {
+      const token = await issueCfBootstrapToken({
+        accountId: input.accountId,
+        environment: input.environment,
+        purpose: 'control',
+      });
+      console.log(chalk.gray('Issued the one-time Cloudflare bootstrap token through cf.'));
+      return token;
+    } catch (error) {
+      console.log(
+        chalk.yellow(
+          `Could not issue the bootstrap token through cf (${error instanceof Error ? error.message : String(error)}). Create it from the Dashboard instead.`
+        )
+      );
+    }
+  }
+  return promptForControlTokenBootstrap({
+    accountId: input.accountId,
+    environment: input.environment,
+    ownership: input.ownership,
+    openTemplate: true,
+  });
 }
 
 async function promptForControlTokenBootstrap(input: {
@@ -3243,14 +3282,12 @@ export async function deployCommand(options: DeployCommandOptions): Promise<void
                 'The Control Worker needs a one-time Cloudflare API token to create its scoped D1, Workers, KV, and R2 credentials.'
               )
             );
-            bootstrapToken = options.cloudflareBootstrapTokenFile
-              ? await consumeControlBootstrapTokenFile(options.cloudflareBootstrapTokenFile)
-              : await promptForControlTokenBootstrap({
-                  accountId,
-                  environment: env,
-                  ownership: expectedOwnership,
-                  openTemplate: true,
-                });
+            bootstrapToken = await acquireControlBootstrapToken({
+              accountId,
+              environment: env,
+              ownership: expectedOwnership,
+              tokenFile: options.cloudflareBootstrapTokenFile,
+            });
           }
           const detectedOwnership = recoveringBootstrap
             ? expectedOwnership
@@ -3288,14 +3325,12 @@ export async function deployCommand(options: DeployCommandOptions): Promise<void
                 'The previous token was revoked before its local confirmation was saved. Enter a new one-time token so setup can verify the old token ID and finish cleanup.'
               )
             );
-            bootstrapToken = options.cloudflareBootstrapTokenFile
-              ? await consumeControlBootstrapTokenFile(options.cloudflareBootstrapTokenFile)
-              : await promptForControlTokenBootstrap({
-                  accountId,
-                  environment: env,
-                  ownership: expectedOwnership,
-                  openTemplate: true,
-                });
+            bootstrapToken = await acquireControlBootstrapToken({
+              accountId,
+              environment: env,
+              ownership: expectedOwnership,
+              tokenFile: options.cloudflareBootstrapTokenFile,
+            });
             const recoveryOwnership = await detectCloudflareTokenOwnership({
               accountId,
               token: bootstrapToken,

@@ -909,6 +909,10 @@ const ru: Translations = {
     'Браузер заблокировал новую вкладку. Разрешите всплывающие окна и нажмите кнопку снова.',
   'web.deploy.bootstrapTokenRequired':
     'Перед развертыванием создайте и введите временный токен Cloudflare.',
+  'web.deploy.cfBootstrapNote':
+    'Setup выпускает этот одноразовый токен через ваш вход cf и отзывает его по завершении.',
+  'web.deploy.cfBootstrapFailed':
+    'Setup не удалось выпустить одноразовый токен через cf. Создайте его в панели Cloudflare и вставьте сюда.',
   'web.envDetail.automaticProvisioningTitle': 'Автоматическое провижининг',
   'web.envDetail.automaticProvisioningChecking': 'Проверка...',
   'web.envDetail.automaticProvisioningUnavailable': 'Недоступно',

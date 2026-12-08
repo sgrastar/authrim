@@ -931,6 +931,10 @@ const fr: Translations = {
     'Le navigateur a bloqué le nouvel onglet. Autorisez les fenêtres contextuelles et réessayez.',
   'web.deploy.bootstrapTokenRequired':
     'Créez et saisissez le token Cloudflare temporaire avant le déploiement.',
+  'web.deploy.cfBootstrapNote':
+    'Setup émet ce jeton à usage unique via votre connexion cf et le révoque une fois terminé.',
+  'web.deploy.cfBootstrapFailed':
+    "Setup n'a pas pu émettre le jeton à usage unique via cf. Créez-le depuis le tableau de bord Cloudflare et collez-le ici.",
   'web.envDetail.automaticProvisioningTitle': 'Provisionnement automatique',
   'web.envDetail.automaticProvisioningChecking': 'Vérification...',
   'web.envDetail.automaticProvisioningUnavailable': 'Indisponible',

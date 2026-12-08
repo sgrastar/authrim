@@ -923,6 +923,10 @@ const de: Translations = {
     'Der Browser hat den neuen Tab blockiert. Erlauben Sie Pop-ups und wählen Sie die Schaltfläche erneut.',
   'web.deploy.bootstrapTokenRequired':
     'Erstellen und geben Sie vor dem Deployment das temporäre Cloudflare-Token ein.',
+  'web.deploy.cfBootstrapNote':
+    'Setup stellt dieses einmalige Token über Ihre cf-Anmeldung aus und widerruft es nach Abschluss.',
+  'web.deploy.cfBootstrapFailed':
+    'Setup konnte das einmalige Token nicht über cf ausstellen. Erstellen Sie es im Cloudflare-Dashboard und fügen Sie es hier ein.',
   'web.envDetail.automaticProvisioningTitle': 'Automatische Bereitstellung',
   'web.envDetail.automaticProvisioningChecking': 'Wird geprüft...',
   'web.envDetail.automaticProvisioningUnavailable': 'Nicht verfügbar',

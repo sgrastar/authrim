@@ -9,6 +9,7 @@ import {
   type CloudflareTokenRecord,
 } from './cloudflare-control-token-bootstrap.js';
 import { getAccountId, getCloudflareApiToken, queryD1Rows } from './cloudflare.js';
+import { cfBootstrapAvailable, mintCfTokenManagementCredential } from './cf-bootstrap-token.js';
 import {
   readControlProvisioningAuthority,
   type ControlProvisioningAuthorityState,
@@ -838,7 +839,7 @@ async function wait(delayMs: number): Promise<void> {
   await new Promise<void>((resolve) => setTimeout(resolve, delayMs));
 }
 
-export async function cleanupSetupManagedControlTokens(input: {
+interface CleanupSetupManagedControlTokensInput {
   baseDir: string;
   environment: string;
   controlDatabaseIdentifier?: string | null;
@@ -846,7 +847,24 @@ export async function cleanupSetupManagedControlTokens(input: {
   controlDatabaseName?: string | null;
   accountId?: string | null;
   dependencies?: CleanupDependencies;
-}): Promise<CleanupSetupManagedControlTokensResult> {
+}
+
+export async function cleanupSetupManagedControlTokens(
+  input: CleanupSetupManagedControlTokensInput
+): Promise<CleanupSetupManagedControlTokensResult> {
+  // Temporary credentials minted during the run (cf mode) are deleted however it ends.
+  const disposers: Array<() => Promise<void>> = [];
+  try {
+    return await runControlTokenCleanup(input, disposers);
+  } finally {
+    for (const dispose of disposers) await dispose();
+  }
+}
+
+async function runControlTokenCleanup(
+  input: CleanupSetupManagedControlTokensInput,
+  disposers: Array<() => Promise<void>>
+): Promise<CleanupSetupManagedControlTokensResult> {
   if (!ENVIRONMENT.test(input.environment)) {
     throw new Error('control_token_cleanup_environment_invalid');
   }
@@ -1128,6 +1146,14 @@ export async function cleanupSetupManagedControlTokens(input: {
   const apiToken = await (
     input.dependencies?.resolveApiToken ??
     (async () => {
+      // In cf mode the session token cannot manage API tokens; mint a short-lived one that can.
+      // Account-owned only: it cannot revoke user-owned tokens, which keep the env-token path.
+      const accountId = checkpoint!.accountId;
+      if (checkpoint!.authority.tokenOwnership === 'account' && cfBootstrapAvailable(accountId)) {
+        const credential = await mintCfTokenManagementCredential(accountId);
+        disposers.push(credential.dispose);
+        return credential.token;
+      }
       return (await getCloudflareApiToken())?.token ?? null;
     })
   )();

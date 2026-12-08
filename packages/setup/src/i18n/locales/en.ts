@@ -906,6 +906,10 @@ const en: Translations = {
     'The browser blocked the new tab. Allow popups and select this button again.',
   'web.deploy.bootstrapTokenRequired':
     'The Control Worker needs a one-time Cloudflare API token to create its scoped D1, Workers, KV, and R2 credentials. Create and enter it before deployment.',
+  'web.deploy.cfBootstrapNote':
+    'Setup issues this one-time token through your cf sign-in and revokes it when done.',
+  'web.deploy.cfBootstrapFailed':
+    'Setup could not issue the one-time token through cf. Create it from the Cloudflare Dashboard and paste it here.',
   'web.envDetail.automaticProvisioningTitle': 'Automatic provisioning',
   'web.envDetail.automaticProvisioningChecking': 'Checking...',
   'web.envDetail.automaticProvisioningUnavailable': 'Unavailable',

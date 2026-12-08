@@ -892,6 +892,10 @@ const ko: Translations = {
   'web.deploy.bootstrapPopupBlocked':
     '브라우저가 새 탭을 차단했습니다. 팝업을 허용하고 버튼을 다시 선택하세요.',
   'web.deploy.bootstrapTokenRequired': '배포 전에 임시 Cloudflare 토큰을 생성하고 입력하세요.',
+  'web.deploy.cfBootstrapNote':
+    'Setup이 cf 로그인을 통해 이 일회용 토큰을 발급하고, 완료되면 폐기합니다.',
+  'web.deploy.cfBootstrapFailed':
+    'Setup이 cf를 통해 일회용 토큰을 발급하지 못했습니다. Cloudflare 대시보드에서 직접 만들어 여기에 붙여넣어 주세요.',
   'web.envDetail.automaticProvisioningTitle': '자동 프로비저닝',
   'web.envDetail.automaticProvisioningChecking': '확인 중...',
   'web.envDetail.automaticProvisioningUnavailable': '사용할 수 없음',

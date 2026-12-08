@@ -868,6 +868,9 @@ const zhTW: Translations = {
     '請在 Cloudflare Dashboard 將 End Date 設為 {{endDate}}（UTC），建立臨時 token，然後在下方輸入。',
   'web.deploy.bootstrapPopupBlocked': '瀏覽器封鎖了新分頁。請允許彈出視窗後再次選取此按鈕。',
   'web.deploy.bootstrapTokenRequired': '部署前請建立並輸入臨時 Cloudflare token。',
+  'web.deploy.cfBootstrapNote': 'Setup 會透過您的 cf 登入簽發此一次性權杖，並在完成後將其撤銷。',
+  'web.deploy.cfBootstrapFailed':
+    'Setup 無法透過 cf 簽發一次性權杖。請在 Cloudflare 控制台建立後貼到此處。',
   'web.envDetail.automaticProvisioningTitle': '自動佈建',
   'web.envDetail.automaticProvisioningChecking': '檢查中...',
   'web.envDetail.automaticProvisioningUnavailable': '無法使用',
