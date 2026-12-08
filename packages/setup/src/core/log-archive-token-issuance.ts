@@ -243,6 +243,38 @@ async function completeIssuedTokens(
   };
 }
 
+/**
+ * What to hand `ensureLogArchiveTokens` when setup issues the bootstrap itself (cf mode), decided
+ * before issuing so no token is minted only to be refused:
+ * - `reuse`: a round whose bootstrap is already revoked and only needs its local finish; it
+ *   accepts only the stored bootstrap (or recovery) token, so pass that.
+ * - `refuse`: staged tokens from an earlier round with no pending record; they are reused only
+ *   for the bootstrap that issued them, so a new one would be refused.
+ * - `issue`: issue a new one (a first round, or a recovery token for an interrupted round).
+ */
+export async function planSetupIssuedLogArchiveBootstrap(input: {
+  baseDir: string;
+  environment: string;
+  keysDir?: string;
+}): Promise<{ kind: 'issue' } | { kind: 'refuse' } | { kind: 'reuse'; token: string }> {
+  const pending = await loadPendingBootstrap({
+    baseDir: input.baseDir,
+    environment: input.environment,
+    purpose: 'log-archive',
+  });
+  const evidence = await loadStagedLogArchiveEvidence(
+    input.baseDir,
+    input.environment,
+    input.keysDir
+  );
+  if (pending) {
+    if (pending.phase === 'issued' && (pending.bootstrapRevoked || evidence?.bootstrapRevoked))
+      return { kind: 'reuse', token: pending.recoveryToken?.token ?? pending.bootstrapToken };
+    return { kind: 'issue' };
+  }
+  return evidence ? { kind: 'refuse' } : { kind: 'issue' };
+}
+
 /** Shared CLI/Web preparation. Verified, committed local evidence avoids replaying a revoked bootstrap. */
 export async function ensureLogArchiveTokens(
   input: LogArchiveTokenIssuanceInput

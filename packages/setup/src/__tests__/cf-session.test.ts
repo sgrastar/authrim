@@ -3,10 +3,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   activeCfSession,
   buildSessionPolicy,
+  buildTokenManagementPolicy,
+  cfProfileTokenAccount,
   CfSessionError,
   cleanupStaleSessionTokens,
   commandUsesCloudflare,
   ensureCfSession,
+  mintTokenManagementToken,
   PROFILE_OVERRIDING_ENV,
   readCfWorkersPlan,
   releaseCfSession,
@@ -16,6 +19,7 @@ import {
   SESSION_REFRESH_RETRY_MS,
   SESSION_TTL_MS,
   SESSION_ZONE_PERMISSIONS,
+  TOKEN_MANAGEMENT_PERMISSION,
   sessionTokenCreatedAt,
   type CfSessionDependencies,
 } from '../core/cf-session.js';
@@ -35,6 +39,7 @@ const groups = [
     name,
     scopes: ['com.cloudflare.api.account.zone'],
   })),
+  { id: 'tokens-write', name: 'Account API Tokens Write', scopes: ['com.cloudflare.api.account'] },
 ];
 
 interface Harness {
@@ -506,5 +511,67 @@ describe('readCfWorkersPlan', () => {
     await expect(readCfWorkersPlan(ACCOUNT, env, plan({ result: [] }).deps)).resolves.toBe(
       'unknown'
     );
+  });
+});
+
+describe('token-management tokens', () => {
+  it('keeps token management out of the session token', () => {
+    expect(SESSION_ACCOUNT_PERMISSIONS).not.toContain(TOKEN_MANAGEMENT_PERMISSION);
+    const policy = buildSessionPolicy(groups, ACCOUNT) as { permission_groups: { id: string }[] }[];
+    expect(policy.flatMap((entry) => entry.permission_groups)).not.toContainEqual({
+      id: 'tokens-write',
+    });
+  });
+
+  it('grants only Account API Tokens Write on the account', () => {
+    expect(buildTokenManagementPolicy(groups, ACCOUNT)).toEqual([
+      {
+        effect: 'allow',
+        permission_groups: [{ id: 'tokens-write' }],
+        resources: { [`com.cloudflare.api.account.${ACCOUNT}`]: '*' },
+      },
+    ]);
+    expect(() =>
+      buildTokenManagementPolicy(
+        groups.filter((group) => group.id !== 'tokens-write'),
+        ACCOUNT
+      )
+    ).toThrow('Cloudflare permission groups not found: Account API Tokens Write');
+  });
+
+  it('mints under the given name and lifetime, or under a session name', async () => {
+    const h = harness();
+    const named = await mintTokenManagementToken(
+      ACCOUNT,
+      { name: 'authrim-prod-01234567-bootstrap', ttlMs: 60_000 },
+      env,
+      h.deps
+    );
+    expect(named).toEqual({
+      id: 'token-1',
+      value: 'secret-value-1',
+      accountId: ACCOUNT,
+      expiresAt: START + 60_000,
+    });
+    const create = h.calls.find((call) => call.args[2] === 'create')!;
+    expect(create.args).toContain('authrim-prod-01234567-bootstrap');
+    expect(create.args).toContain(new Date(START + 60_000).toISOString().replace('.000Z', 'Z'));
+    expect(create.args.join(' ')).not.toContain('secret-value');
+    expect(JSON.parse(h.policies[0])).toEqual(buildTokenManagementPolicy(groups, ACCOUNT));
+
+    await mintTokenManagementToken(ACCOUNT, { ttlMs: 60_000 }, env, h.deps);
+    const second = h.calls.filter((call) => call.args[2] === 'create')[1];
+    const name = second.args[second.args.indexOf('--name') + 1];
+    expect(sessionTokenCreatedAt(name, ACCOUNT)).toBe(START);
+  });
+
+  it("reports the profile account only while setup's own session is in use", async () => {
+    expect(cfProfileTokenAccount(env)).toBeNull();
+    const h = harness();
+    await ensureCfSession(env, h.deps);
+    expect(cfProfileTokenAccount(env)).toBe(ACCOUNT);
+    env.CLOUDFLARE_API_TOKEN = 'operator-token';
+    expect(cfProfileTokenAccount(env)).toBeNull();
+    expect(cfProfileTokenAccount({ ...env, AUTHRIM_CLOUDFLARE_CLI: 'wrangler' })).toBeNull();
   });
 });

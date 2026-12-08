@@ -32,11 +32,14 @@ const TOKEN_LIST_MAX_PAGES = 40;
 /** The cf OAuth scope that lets the profile create account-owned API tokens. */
 export const TOKEN_CREATE_SCOPE = 'account_api_tokens:create';
 
-/** Account permissions of the session token (on the selected account). */
+/**
+ * Account permissions of the session token (on the selected account). It may read API tokens (the
+ * log-archive checks inspect token policies) but not create or revoke them: flows that do mint
+ * their own short-lived token (`mintTokenManagementToken`).
+ */
 export const SESSION_ACCOUNT_PERMISSIONS = [
   'Account Settings Read',
-  // The existing child-token clean-up runs with the env token as its token authority.
-  'Account API Tokens Write',
+  'Account API Tokens Read',
   'Workers Scripts Write',
   'Workers KV Storage Write',
   'Workers R2 Storage Write',
@@ -377,6 +380,42 @@ export interface CfSessionToken {
   expiresAt: number;
 }
 
+/** Creates an account-owned API token as the cf profile; the value is only read from stdout. */
+async function createAccountToken(
+  input: { accountId: string; name: string; expiresAt: number; policy: unknown[] },
+  env: NodeJS.ProcessEnv,
+  deps: CfSessionDependencies
+): Promise<CfSessionToken> {
+  const raw = await deps.withPolicyFile(JSON.stringify(input.policy), (policyPath) =>
+    deps.runCfJson(
+      [
+        'accounts',
+        'tokens',
+        'create',
+        '--name',
+        input.name,
+        // Whole seconds: the API rejects fractional timestamps.
+        '--expires-on',
+        new Date(Math.floor(input.expiresAt / 1000) * 1000).toISOString().replace('.000Z', 'Z'),
+        '--policies',
+        `@${policyPath}`,
+        ...profileArgs(env),
+      ],
+      runOptions(input.accountId)
+    )
+  );
+  const token = asRecord(raw);
+  if (typeof token?.id !== 'string' || typeof token.value !== 'string' || !token.value) {
+    throw new CfSessionError('cf_session_token_invalid', 'cf did not return the new API token.');
+  }
+  return {
+    id: token.id,
+    value: token.value,
+    accountId: input.accountId,
+    expiresAt: input.expiresAt,
+  };
+}
+
 export async function mintSessionToken(
   accountId: string,
   env: NodeJS.ProcessEnv = process.env,
@@ -384,31 +423,72 @@ export async function mintSessionToken(
 ): Promise<CfSessionToken> {
   const policy = buildSessionPolicy(await listPermissionGroups(accountId, env, deps), accountId);
   const createdAt = deps.now();
-  const expiresAt = createdAt + SESSION_TTL_MS;
-  const name = `${sessionTokenNamePrefix(accountId)}${createdAt}-${deps.randomSuffix()}`;
-  const raw = await deps.withPolicyFile(JSON.stringify(policy), (policyPath) =>
-    deps.runCfJson(
-      [
-        'accounts',
-        'tokens',
-        'create',
-        '--name',
-        name,
-        // Whole seconds: the API rejects fractional timestamps.
-        '--expires-on',
-        new Date(Math.floor(expiresAt / 1000) * 1000).toISOString().replace('.000Z', 'Z'),
-        '--policies',
-        `@${policyPath}`,
-        ...profileArgs(env),
-      ],
-      runOptions(accountId)
-    )
+  return createAccountToken(
+    {
+      accountId,
+      name: `${sessionTokenNamePrefix(accountId)}${createdAt}-${deps.randomSuffix()}`,
+      expiresAt: createdAt + SESSION_TTL_MS,
+      policy,
+    },
+    env,
+    deps
   );
-  const token = asRecord(raw);
-  if (typeof token?.id !== 'string' || typeof token.value !== 'string' || !token.value) {
-    throw new CfSessionError('cf_session_token_invalid', 'cf did not return the new API token.');
+}
+
+/** The only permission of a token-management token: create, read and delete account tokens. */
+export const TOKEN_MANAGEMENT_PERMISSION = 'Account API Tokens Write';
+
+/** A policy that grants only `TOKEN_MANAGEMENT_PERMISSION` on the account. */
+export function buildTokenManagementPolicy(
+  groups: readonly PermissionGroup[],
+  accountId: string
+): unknown[] {
+  const group = groups.find(
+    (entry) => entry.name === TOKEN_MANAGEMENT_PERMISSION && entry.scopes.includes(ACCOUNT_SCOPE)
+  );
+  if (!group) {
+    throw new CfSessionError(
+      'cf_permission_groups_missing',
+      `Cloudflare permission groups not found: ${TOKEN_MANAGEMENT_PERMISSION}`
+    );
   }
-  return { id: token.id, value: token.value, accountId, expiresAt };
+  return [
+    {
+      effect: 'allow',
+      permission_groups: [{ id: group.id }],
+      resources: { [`${ACCOUNT_SCOPE}.${accountId}`]: '*' },
+    },
+  ];
+}
+
+/**
+ * Mints an account-owned token that can only manage account API tokens, as the cf profile. The
+ * session token does not carry that permission; flows that create or revoke tokens get their own.
+ * Without `name`, it is named like a session token, so a run that dies leaves it to the next
+ * run's clean-up.
+ */
+export async function mintTokenManagementToken(
+  accountId: string,
+  options: { name?: string; ttlMs: number },
+  env: NodeJS.ProcessEnv = process.env,
+  deps: CfSessionDependencies = defaultDependencies
+): Promise<CfSessionToken> {
+  const policy = buildTokenManagementPolicy(
+    await listPermissionGroups(accountId, env, deps),
+    accountId
+  );
+  const createdAt = deps.now();
+  return createAccountToken(
+    {
+      accountId,
+      name:
+        options.name ?? `${sessionTokenNamePrefix(accountId)}${createdAt}-${deps.randomSuffix()}`,
+      expiresAt: createdAt + options.ttlMs,
+      policy,
+    },
+    env,
+    deps
+  );
 }
 
 export async function deleteSessionToken(
@@ -529,6 +609,16 @@ export function activeCfSession(): Omit<CfSessionToken, 'value'> | null {
   if (!active) return null;
   const { value: _value, ...rest } = active.token;
   return rest;
+}
+
+/**
+ * The account the cf profile can mint tokens for in this process: set only while setup's own
+ * session is in use (cf mode, no operator token). Null otherwise; callers then keep their manual
+ * path (a pasted token, a token file, or the operator's env token).
+ */
+export function cfProfileTokenAccount(env: NodeJS.ProcessEnv = process.env): string | null {
+  if (cloudflareCli(env) !== 'cf' || !active) return null;
+  return env.CLOUDFLARE_API_TOKEN === active.token.value ? active.token.accountId : null;
 }
 
 /**

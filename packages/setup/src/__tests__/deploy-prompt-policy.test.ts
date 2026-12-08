@@ -45,7 +45,7 @@ describe('deploy prompt policy', () => {
     const readinessIndex = source.indexOf(
       'const workerDeploymentResult = await waitForWorkerDeploymentsReady({'
     );
-    const promptIndex = source.indexOf('await promptForControlTokenBootstrap({');
+    const promptIndex = source.indexOf('bootstrapToken = await acquireControlBootstrapToken({');
 
     expect(readinessIndex).toBeGreaterThan(-1);
     expect(promptIndex).toBeGreaterThan(readinessIndex);
@@ -72,7 +72,7 @@ describe('deploy prompt policy', () => {
 
   it('detects bootstrap token ownership after receiving the secret', () => {
     const source = readFileSync(new URL('../cli/commands/deploy.ts', import.meta.url), 'utf8');
-    const tokenInputIndex = source.indexOf('bootstrapToken = options.cloudflareBootstrapTokenFile');
+    const tokenInputIndex = source.indexOf('bootstrapToken = await acquireControlBootstrapToken({');
     const ownershipDetectionIndex = source.indexOf(': await detectCloudflareTokenOwnership({');
     const bootstrapIndex = source.indexOf('completeControlTokenBootstrap({');
 
@@ -99,7 +99,7 @@ describe('deploy prompt policy', () => {
       artifactLoadIndex
     );
     const tokenPromptIndex = source.indexOf(
-      'bootstrapToken = options.cloudflareBootstrapTokenFile',
+      'bootstrapToken = await acquireControlBootstrapToken({',
       recoveryDecisionIndex
     );
 

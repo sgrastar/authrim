@@ -900,6 +900,10 @@ const ja: Translations = {
     '新しいタブがブラウザにブロックされました。ポップアップを許可して、もう一度このボタンを選択してください。',
   'web.deploy.bootstrapTokenRequired':
     'Control Workerを動かすための権限限定D1・Workers・KV・R2認証情報を作成する、一回限りのCloudflare API tokenが必要です。デプロイ前に作成して入力してください。',
+  'web.deploy.cfBootstrapNote':
+    'このワンタイムトークンは、cfのサインインを使ってSetupが発行し、完了後に失効させます。',
+  'web.deploy.cfBootstrapFailed':
+    'Setupはcf経由でワンタイムトークンを発行できませんでした。Cloudflareダッシュボードで作成し、ここに貼り付けてください。',
   'web.envDetail.automaticProvisioningTitle': '自動プロビジョニング',
   'web.envDetail.automaticProvisioningChecking': '確認中…',
   'web.envDetail.automaticProvisioningUnavailable': '利用できません',

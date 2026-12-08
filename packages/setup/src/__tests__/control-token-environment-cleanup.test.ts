@@ -39,6 +39,24 @@ import {
   type PendingControlBootstrapArtifact,
 } from '../core/pending-control-bootstrap.js';
 
+const cfBootstrap = vi.hoisted(() => ({
+  available: false,
+  dispose: vi.fn(async () => undefined),
+}));
+
+vi.mock('../core/cf-bootstrap-token.js', () => ({
+  cfBootstrapAvailable: () => cfBootstrap.available,
+  mintCfTokenManagementCredential: vi.fn(async () => ({
+    token: 'cf-minted-token-management-secret',
+    dispose: cfBootstrap.dispose,
+  })),
+}));
+
+vi.mock('../core/cloudflare.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../core/cloudflare.js')>()),
+  getCloudflareApiToken: vi.fn(async () => ({ token: 'env-session-token', source: 'env' })),
+}));
+
 const ACCOUNT_ID = 'a'.repeat(32);
 const CREDENTIAL_ID = 'f'.repeat(32);
 const EDIT_GROUP_ID = 'e'.repeat(32);
@@ -55,6 +73,8 @@ const execFile = promisify(execFileCallback);
 let roots: string[] = [];
 
 afterEach(async () => {
+  cfBootstrap.available = false;
+  cfBootstrap.dispose.mockClear();
   await Promise.all(roots.map((path) => rm(path, { recursive: true, force: true })));
   roots = [];
 });
@@ -813,6 +833,85 @@ describe('setup-managed Control token environment cleanup', () => {
       reason: 'not_setup_managed',
       accountId: ACCOUNT_ID,
     });
+  });
+
+  it('in cf mode, revokes with a minted token-management token and deletes it after', async () => {
+    cfBootstrap.available = true;
+    const baseDir = await root();
+    const fake = fakeAuthority({});
+    const authorityFactory = vi.fn();
+    const { resolveApiToken: _resolve, ...deps } = dependencies({
+      authority: fake.authority,
+      authorityFactory,
+    });
+
+    await expect(
+      cleanupSetupManagedControlTokens({
+        baseDir,
+        environment: ENVIRONMENT,
+        controlDatabaseName: 'test-authrim-control-db',
+        dependencies: deps,
+      })
+    ).resolves.toMatchObject({ status: 'completed' });
+    expect(authorityFactory).toHaveBeenCalledWith({
+      accountId: ACCOUNT_ID,
+      ownership: 'account',
+      apiToken: 'cf-minted-token-management-secret',
+    });
+    expect(cfBootstrap.dispose).toHaveBeenCalledTimes(1);
+    const raw = await readFile(
+      join(baseDir, '.authrim', ENVIRONMENT, 'control-token-cleanup.json'),
+      'utf8'
+    );
+    expect(raw).not.toContain('cf-minted-token-management-secret');
+  });
+
+  it('in cf mode, deletes the minted token even when the cleanup fails', async () => {
+    cfBootstrap.available = true;
+    const baseDir = await root();
+    const fake = fakeAuthority({
+      verifySelf: async () => {
+        throw new CloudflareTokenBootstrapError('cloudflare_token_api_http_403');
+      },
+    });
+    const { resolveApiToken: _resolve, ...deps } = dependencies({ authority: fake.authority });
+
+    await expect(
+      cleanupSetupManagedControlTokens({
+        baseDir,
+        environment: ENVIRONMENT,
+        controlDatabaseName: 'test-authrim-control-db',
+        dependencies: deps,
+      })
+    ).rejects.toBeInstanceOf(ControlTokenCleanupManualActionError);
+    expect(cfBootstrap.dispose).toHaveBeenCalledTimes(1);
+  });
+
+  it('in cf mode, keeps the env token for user-owned children (no account token can revoke them)', async () => {
+    cfBootstrap.available = true;
+    const baseDir = await root();
+    const fake = fakeAuthority({ ownership: 'user' });
+    const authorityFactory = vi.fn();
+    const { resolveApiToken: _resolve, ...deps } = dependencies({
+      authority: fake.authority,
+      readAuthority: async () => setupAuthority({ tokenOwnership: 'user' }),
+      authorityFactory,
+    });
+
+    await expect(
+      cleanupSetupManagedControlTokens({
+        baseDir,
+        environment: ENVIRONMENT,
+        controlDatabaseName: 'test-authrim-control-db',
+        dependencies: deps,
+      })
+    ).resolves.toMatchObject({ status: 'completed' });
+    expect(authorityFactory).toHaveBeenCalledWith({
+      accountId: ACCOUNT_ID,
+      ownership: 'user',
+      apiToken: 'env-session-token',
+    });
+    expect(cfBootstrap.dispose).not.toHaveBeenCalled();
   });
 
   it('uses the user token authority for setup-managed user-owned children', async () => {

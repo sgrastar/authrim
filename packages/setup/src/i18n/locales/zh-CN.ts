@@ -869,6 +869,9 @@ const zhCN: Translations = {
     '请在 Cloudflare Dashboard 中将 End Date 设为 {{endDate}}（UTC），创建临时 token，然后在下方输入。',
   'web.deploy.bootstrapPopupBlocked': '浏览器阻止了新标签页。请允许弹出窗口后再次选择此按钮。',
   'web.deploy.bootstrapTokenRequired': '部署前请创建并输入临时 Cloudflare token。',
+  'web.deploy.cfBootstrapNote': 'Setup 会通过您的 cf 登录签发此一次性令牌，并在完成后将其吊销。',
+  'web.deploy.cfBootstrapFailed':
+    'Setup 无法通过 cf 签发一次性令牌。请在 Cloudflare 控制台中创建后粘贴到此处。',
   'web.envDetail.automaticProvisioningTitle': '自动配置',
   'web.envDetail.automaticProvisioningChecking': '检查中...',
   'web.envDetail.automaticProvisioningUnavailable': '不可用',

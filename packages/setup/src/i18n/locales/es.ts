@@ -923,6 +923,10 @@ const es: Translations = {
     'El navegador bloqueó la nueva pestaña. Permite las ventanas emergentes y vuelve a seleccionar el botón.',
   'web.deploy.bootstrapTokenRequired':
     'Crea e introduce el token temporal de Cloudflare antes del despliegue.',
+  'web.deploy.cfBootstrapNote':
+    'Setup emite este token de un solo uso mediante su inicio de sesión de cf y lo revoca al terminar.',
+  'web.deploy.cfBootstrapFailed':
+    'Setup no pudo emitir el token de un solo uso mediante cf. Créelo desde el panel de Cloudflare y péguelo aquí.',
   'web.envDetail.automaticProvisioningTitle': 'Aprovisionamiento automático',
   'web.envDetail.automaticProvisioningChecking': 'Comprobando...',
   'web.envDetail.automaticProvisioningUnavailable': 'No disponible',

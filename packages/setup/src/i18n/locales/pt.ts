@@ -920,6 +920,10 @@ const pt: Translations = {
     'O navegador bloqueou a nova aba. Permita pop-ups e selecione o botão novamente.',
   'web.deploy.bootstrapTokenRequired':
     'Crie e digite o token temporário do Cloudflare antes do deploy.',
+  'web.deploy.cfBootstrapNote':
+    'O Setup emite este token de uso único por meio do seu login do cf e o revoga ao terminar.',
+  'web.deploy.cfBootstrapFailed':
+    'O Setup não conseguiu emitir o token de uso único por meio do cf. Crie-o no painel da Cloudflare e cole-o aqui.',
   'web.envDetail.automaticProvisioningTitle': 'Provisionamento automático',
   'web.envDetail.automaticProvisioningChecking': 'Verificando...',
   'web.envDetail.automaticProvisioningUnavailable': 'Indisponível',

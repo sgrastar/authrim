@@ -907,6 +907,10 @@ const id: Translations = {
     'Browser memblokir tab baru. Izinkan popup lalu pilih tombol ini lagi.',
   'web.deploy.bootstrapTokenRequired':
     'Buat dan masukkan token Cloudflare sementara sebelum deployment.',
+  'web.deploy.cfBootstrapNote':
+    'Setup menerbitkan token sekali pakai ini melalui login cf Anda dan mencabutnya setelah selesai.',
+  'web.deploy.cfBootstrapFailed':
+    'Setup tidak dapat menerbitkan token sekali pakai melalui cf. Buat token dari Dasbor Cloudflare lalu tempelkan di sini.',
   'web.envDetail.automaticProvisioningTitle': 'Provisi otomatis',
   'web.envDetail.automaticProvisioningChecking': 'Memeriksa...',
   'web.envDetail.automaticProvisioningUnavailable': 'Tidak tersedia',
