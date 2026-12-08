@@ -95,51 +95,6 @@ function validateSetupToken(token: string): void {
 // =============================================================================
 
 /**
- * Check if setup is already completed
- */
-export async function isSetupCompleted(env: string, configPath: string = '.'): Promise<boolean> {
-  validateEnv(env);
-
-  try {
-    // Check if setup:completed flag exists in KV
-    const workerDir = join(configPath, 'packages', 'ar-auth');
-    const wranglerConfigPath = join(workerDir, 'wrangler.toml');
-
-    if (!existsSync(wranglerConfigPath)) {
-      // Config doesn't exist, setup not completed
-      return false;
-    }
-
-    // Use --env to target the [env.{env}] section in wrangler.toml
-    // Use npx to ensure wrangler is found regardless of Volta/npm/pnpm environment
-    const result = await execa(
-      'npx',
-      [
-        'wrangler',
-        'kv',
-        'key',
-        'get',
-        'setup:completed',
-        '--env',
-        env,
-        '--binding',
-        'AUTHRIM_CONFIG',
-      ],
-      {
-        cwd: workerDir,
-        reject: false,
-      }
-    );
-
-    // If value is 'true', setup is completed
-    return result.stdout.trim() === 'true';
-  } catch {
-    // If we can't check, assume not completed
-    return false;
-  }
-}
-
-/**
  * Resolve setup token path based on options
  * Supports external (.authrim-keys/{env}/), new (.authrim/{env}/keys/), and legacy (.keys/{env}/) structures
  * Also searches in subdirectories (e.g., authrim/) for cases where setup is run from parent directory

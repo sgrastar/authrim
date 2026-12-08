@@ -10,7 +10,6 @@ import {
   completeInitialSetup,
   displaySetupInstructions,
   getFullSetupUrl,
-  isSetupCompleted,
   storeSetupToken,
 } from '../core/admin.js';
 
@@ -44,33 +43,10 @@ describe('initial admin setup', () => {
   });
 
   it('validates environment names before running commands', async () => {
-    await expect(isSetupCompleted('../prod', root)).rejects.toThrow('Invalid environment name');
     await expect(storeSetupToken({ env: 'Prod!', baseDir: root })).rejects.toThrow(
       'Invalid environment name'
     );
     expect(mocks.execa).not.toHaveBeenCalled();
-  });
-
-  it('returns false when wrangler config is absent or the completion check fails', async () => {
-    await expect(isSetupCompleted('prod', root)).resolves.toBe(false);
-    await writeWorker();
-    mocks.execa.mockRejectedValueOnce(new Error('wrangler failed'));
-    await expect(isSetupCompleted('prod', root)).resolves.toBe(false);
-  });
-
-  it.each([
-    ['true\n', true],
-    ['false\n', false],
-    ['', false],
-  ])('reads setup completion flag %j', async (stdout, completed) => {
-    const worker = await writeWorker();
-    mocks.execa.mockResolvedValueOnce({ stdout });
-    await expect(isSetupCompleted('prod', root)).resolves.toBe(completed);
-    expect(mocks.execa).toHaveBeenCalledWith(
-      'npx',
-      expect.arrayContaining(['--env', 'prod', '--binding', 'AUTHRIM_CONFIG']),
-      expect.objectContaining({ cwd: worker, reject: false })
-    );
   });
 
   it('reports all supported token locations when key generation has not run', async () => {

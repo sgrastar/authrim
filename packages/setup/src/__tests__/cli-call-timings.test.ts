@@ -183,6 +183,14 @@ describe('describeCliCall', () => {
       tool: 'cf',
       command: 'd1 list',
     });
+    expect(
+      describeCliCall(
+        '/usr/local/bin/node',
+        ['/repo/node_modules/cf/bin/cf', 'accounts', 'subscriptions', 'get', '--account-id', 'x'],
+        {}
+      )
+    ).toEqual({ tool: 'cf', command: 'accounts subscriptions get', flags: [], component: null });
+    expect(describeCliCall('/usr/local/bin/node', ['/repo/scripts/build.js'], {})).toBeNull();
   });
 
   it('leaves programs that are not a Cloudflare CLI alone', () => {

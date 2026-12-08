@@ -6350,7 +6350,10 @@ export function createApiRoutes(): Hono {
               env,
               bootstrapConfig,
               addProgress,
-              { databaseIdentifier: requireLockedCoreDatabaseIdentifier() }
+              {
+                databaseIdentifier: requireLockedCoreDatabaseIdentifier(),
+                configNamespaceId: existingDeploymentLock?.kv.AUTHRIM_CONFIG?.id,
+              }
             );
             if (runtimeProfileSeedResult.success) {
               addProgress(

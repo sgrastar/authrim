@@ -9,6 +9,7 @@
  */
 import { basename } from 'node:path';
 import { execa as baseExeca } from 'execa';
+import { cfCommandPath } from './cf-commands.js';
 import { WORKER_COMPONENTS } from './naming.js';
 import { beginCliCallTiming, type CliCallHandle, type CliCallStart } from './phase-timings.js';
 
@@ -89,10 +90,16 @@ function cliInvocation(
   if (program === 'pnpm' && args[0] === 'exec' && args[1] === 'wrangler') {
     return { tool: 'wrangler', args: args.slice(2) };
   }
+  // `cf-cli.ts` starts the pinned cf entry with the running Node: `node …/cf/bin/cf <args>`.
+  if (/^node(?:\.exe)?$/u.test(program) && /[\\/]cf[\\/]bin[\\/]cf$/u.test(args[0] ?? '')) {
+    return { tool: 'cf', args: args.slice(1) };
+  }
   return null;
 }
 
-function knownCommand(args: readonly string[]): string {
+function knownCommand(tool: CliTool, args: readonly string[]): string {
+  if (tool === 'cf')
+    return cfCommandPath(args) ?? (args[0] === '--version' ? '--version' : '(other)');
   let best: readonly string[] | null = null;
   for (const command of KNOWN_COMMANDS) {
     if (best && command.length <= best.length) continue;
@@ -146,7 +153,7 @@ export function describeCliCall(
     options && typeof options === 'object' ? (options as { cwd?: unknown }).cwd : undefined;
   return {
     tool: invocation.tool,
-    command: knownCommand(invocation.args),
+    command: knownCommand(invocation.tool, invocation.args),
     flags: recordedFlags(invocation.args),
     component: workerComponent(invocation.args, cwd),
   };
