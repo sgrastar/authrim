@@ -5,13 +5,11 @@ import {
   deriveSetupCapabilityStatuses,
   filterKnownD1NamesForEnvironment,
   filterKnownQueueNamesForEnvironment,
-  getObjectCatalogR2BucketName,
   getProvisioningResourceCount,
   getRequiredR2Buckets,
   getR2BucketName,
   isZoneReadPermissionError,
   normalizeWorkerCronTriggersResponse,
-  parseObjectCatalogR2RowsFromWranglerJson,
   toResourceIds,
 } from '../core/cloudflare.js';
 
@@ -239,24 +237,5 @@ describe('Cloudflare pure resource contracts', () => {
         'prod-unknown-queue',
       ])
     ).toEqual(['prod-audit-queue']);
-  });
-
-  it('maps valid object-catalog rows and ignores malformed records', () => {
-    expect(getObjectCatalogR2BucketName('prod', 'LOG_ARCHIVE')).toBe('prod-log-archive');
-    expect(getObjectCatalogR2BucketName('prod', 'UNKNOWN')).toBeNull();
-    expect(
-      parseObjectCatalogR2RowsFromWranglerJson(
-        JSON.stringify([
-          {
-            results: [
-              { bucket_binding: 'LOG_ARCHIVE', object_key: 'audit/1.json' },
-              { bucket_binding: 1, object_key: 'bad' },
-              { bucket_binding: 'LOG_ARCHIVE' },
-            ],
-          },
-        ])
-      )
-    ).toEqual([{ bucketBinding: 'LOG_ARCHIVE', objectKey: 'audit/1.json' }]);
-    expect(parseObjectCatalogR2RowsFromWranglerJson(JSON.stringify([]))).toEqual([]);
   });
 });

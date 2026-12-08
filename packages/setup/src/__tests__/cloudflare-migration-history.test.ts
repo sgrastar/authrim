@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -10,12 +10,6 @@ import {
 
 const execaMock = vi.hoisted(() => vi.fn());
 const fetchMock = vi.hoisted(() => vi.fn());
-const WRANGLER_WHOAMI_STDOUT =
-  'You are logged in with an OAuth Token.\n' + 'Account ID: 0123456789abcdef0123456789abcdef';
-const WRANGLER_AUTH_ERROR =
-  'Authentication error [code: 10000] while requesting ' +
-  'https://api.cloudflare.com/client/v4/accounts/' +
-  '0123456789abcdef0123456789abcdef/d1/database';
 
 vi.mock('execa', () => ({
   execa: execaMock,
@@ -37,6 +31,47 @@ import {
   DRAFT_RELEASE_MANIFEST_FILENAME,
   writeReleaseMigrationManifest,
 } from '../core/release-migrations.js';
+import {
+  apiError,
+  createFakeCloudflareApi,
+  d1QueryOk,
+  type FakeResponse,
+} from './fixtures/cloudflare-d1-api.js';
+
+const HISTORY_SELECT = 'SELECT filename, checksum, applied_at, execution_time_ms';
+const AUTH_ERROR = () => apiError(400, 10000, 'Authentication error');
+const TEST_DATABASES = [
+  { name: 'test-db', uuid: '11111111-1111-4111-8111-111111111111' },
+  { name: 'tenant-core', uuid: '22222222-2222-4222-8222-222222222222' },
+  { name: 'core-immutable-id-name', uuid: 'core-immutable-id' },
+  { name: 'pii-immutable-id-name', uuid: 'pii-immutable-id' },
+  { name: 'admin-immutable-id-name', uuid: 'admin-immutable-id' },
+];
+
+/**
+ * Serve the Cloudflare D1 REST API for one test. `handler` answers each `/query` SQL text
+ * (`kind: 'query'`) and each migration import, with the uploaded SQL (`kind: 'migration'`);
+ * returning undefined answers with an empty success.
+ */
+function mockD1(
+  handler: (
+    sql: string,
+    kind: 'query' | 'migration'
+  ) => FakeResponse | undefined | Promise<FakeResponse | undefined> = () => undefined
+) {
+  process.env.CLOUDFLARE_ACCOUNT_ID = '0123456789abcdef0123456789abcdef';
+  process.env.CLOUDFLARE_API_TOKEN = 'test-token';
+  const api = createFakeCloudflareApi({
+    databases: TEST_DATABASES,
+    onQuery: (sql) => handler(sql, 'query'),
+    onImport: (action, _body, context) =>
+      action === 'ingest' ? handler(context.uploadedSql ?? '', 'migration') : undefined,
+  });
+  fetchMock.mockImplementation(api.fetch);
+  return api;
+}
+
+const historyRows = (results: unknown[]) => d1QueryOk(results);
 
 describe('D1 migration history safety', () => {
   const tempDirs: string[] = [];
@@ -216,78 +251,47 @@ describe('D1 migration history safety', () => {
     expect(execaMock).not.toHaveBeenCalled();
   });
 
-  it('extracts noisy Wrangler JSON and skips an already applied migration', async () => {
+  it('reads the D1 API history and skips an already applied migration', async () => {
     const fixture = createMigrationFixture();
     const checksum = calculateD1MigrationChecksum(fixture.path);
-    execaMock.mockImplementation(async (_command: string, args: string[]) => {
-      if (args.join(' ').includes('SELECT filename, checksum, applied_at, execution_time_ms')) {
-        return {
-          exitCode: 0,
-          stdout:
-            '[wrangler:notice] update available\n' +
-            JSON.stringify([
-              {
-                success: true,
-                results: [
-                  {
-                    filename: fixture.filename,
-                    checksum,
-                    applied_at: 123,
-                    execution_time_ms: 10,
-                  },
-                ],
-              },
-            ]),
-          stderr: '',
-        };
-      }
-      return { exitCode: 0, stdout: '', stderr: '' };
-    });
+    const api = mockD1((sql) =>
+      sql.includes(HISTORY_SELECT)
+        ? historyRows([
+            {
+              filename: fixture.filename,
+              checksum,
+              applied_at: 123,
+              execution_time_ms: 10,
+            },
+          ])
+        : undefined
+    );
 
     await expect(runD1Migrations('test-db', fixture.directory)).resolves.toEqual({
       success: true,
       appliedCount: 0,
       skippedCount: 1,
     });
-    expect(execaMock.mock.calls.some(([, args]) => args.includes('--file'))).toBe(false);
+    expect(api.importActions()).toEqual([]);
+    expect(execaMock).not.toHaveBeenCalled();
   });
 
   it('retries transient authentication failures while preparing migration tracking', async () => {
     const fixture = createMigrationFixture();
     const progress: string[] = [];
     let createAttempts = 0;
-    execaMock.mockImplementation(async (_command: string, args: string[]) => {
-      if (args.slice(0, 2).join(' ') === 'wrangler whoami') {
-        return { exitCode: 0, stdout: WRANGLER_WHOAMI_STDOUT, stderr: '' };
-      }
-      const commandIndex = args.indexOf('--command');
-      const sql = commandIndex >= 0 ? args[commandIndex + 1] : undefined;
+    mockD1((sql, kind) => {
+      if (kind === 'migration') return undefined;
       if (sql === AUTHRIM_MIGRATIONS_TABLE_SQL) {
         createAttempts++;
-        if (createAttempts === 1) {
-          return {
-            exitCode: 1,
-            stdout: '',
-            stderr: WRANGLER_AUTH_ERROR,
-          };
-        }
+        if (createAttempts === 1) return AUTH_ERROR();
       }
-      if (sql && AUTHRIM_MIGRATIONS_COLUMN_ALTERS.some((candidate) => candidate === sql)) {
+      if (AUTHRIM_MIGRATIONS_COLUMN_ALTERS.some((candidate) => candidate === sql)) {
         const column = sql.match(/ADD COLUMN\s+(\w+)/u)?.[1] ?? 'checksum';
-        return {
-          exitCode: 1,
-          stdout: '',
-          stderr: `duplicate column name: ${column}: SQLITE_ERROR [code: 7500]`,
-        };
+        return apiError(400, 7500, `duplicate column name: ${column}: SQLITE_ERROR`);
       }
-      if (sql === AUTHRIM_MIGRATION_HISTORY_SQL) {
-        return {
-          exitCode: 0,
-          stdout: JSON.stringify([{ success: true, results: [] }]),
-          stderr: '',
-        };
-      }
-      return { exitCode: 0, stdout: '', stderr: '' };
+      if (sql === AUTHRIM_MIGRATION_HISTORY_SQL) return historyRows([]);
+      return undefined;
     });
 
     await expect(
@@ -307,21 +311,11 @@ describe('D1 migration history safety', () => {
   it('does not hide deterministic migration tracking preparation failures', async () => {
     const fixture = createMigrationFixture();
     const progress: string[] = [];
-    execaMock.mockImplementation(async (_command: string, args: string[]) => {
-      const commandIndex = args.indexOf('--command');
-      const sql = commandIndex >= 0 ? args[commandIndex + 1] : undefined;
-      if (sql === AUTHRIM_MIGRATIONS_TABLE_SQL) {
-        return { exitCode: 0, stdout: '', stderr: '' };
-      }
-      if (sql === AUTHRIM_MIGRATIONS_COLUMN_ALTERS[0]) {
-        return {
-          exitCode: 1,
-          stdout: '',
-          stderr: 'SQLITE_ERROR: authorization denied while altering migration history',
-        };
-      }
-      return { exitCode: 0, stdout: '', stderr: '' };
-    });
+    const api = mockD1((sql) =>
+      sql === AUTHRIM_MIGRATIONS_COLUMN_ALTERS[0]
+        ? apiError(400, 7500, 'SQLITE_ERROR: authorization denied while altering migration history')
+        : undefined
+    );
 
     const result = await runD1Migrations('test-db', fixture.directory, (message) =>
       progress.push(message)
@@ -331,121 +325,62 @@ describe('D1 migration history safety', () => {
     expect(result.error).toContain('Could not update migration tracking for test-db');
     expect(result.error).toContain('authorization denied');
     expect(progress.some((message) => message.includes('authorization denied'))).toBe(true);
-    expect(execaMock.mock.calls.some(([, args]) => args.includes('--file'))).toBe(false);
+    expect(api.importActions()).toEqual([]);
   });
 
-  it('prefers the Cloudflare D1 API for migration history in CI', async () => {
+  it('reads migration history through the Cloudflare D1 API', async () => {
     const fixture = createMigrationFixture();
     const checksum = calculateD1MigrationChecksum(fixture.path);
-    process.env.CLOUDFLARE_ACCOUNT_ID = '0123456789abcdef0123456789abcdef';
-    process.env.CLOUDFLARE_API_TOKEN = 'test-token';
-    fetchMock
-      .mockResolvedValueOnce({
-        ok: true,
-        status: 200,
-        json: async () => ({
-          success: true,
-          result: [{ name: 'test-db', uuid: 'database-id' }],
-          result_info: { total_count: 1 },
-        }),
-      })
-      .mockResolvedValueOnce({
-        ok: true,
-        status: 200,
-        json: async () => ({
-          success: true,
-          result: [
+    const api = mockD1((sql) =>
+      sql === AUTHRIM_MIGRATION_HISTORY_SQL
+        ? historyRows([
             {
-              success: true,
-              results: [
-                {
-                  filename: fixture.filename,
-                  checksum,
-                  applied_at: 123,
-                  execution_time_ms: 10,
-                },
-              ],
+              filename: fixture.filename,
+              checksum,
+              applied_at: 123,
+              execution_time_ms: 10,
             },
-          ],
-        }),
-      });
-    execaMock.mockResolvedValue({ exitCode: 0, stdout: '', stderr: '' });
-
-    await expect(runD1Migrations('test-db', fixture.directory)).resolves.toEqual({
-      success: true,
-      appliedCount: 0,
-      skippedCount: 1,
-    });
-    expect(fetchMock).toHaveBeenNthCalledWith(
-      2,
-      new URL(
-        'https://api.cloudflare.com/client/v4/accounts/0123456789abcdef0123456789abcdef/d1/database/database-id/query'
-      ),
-      expect.objectContaining({
-        method: 'POST',
-        headers: {
-          Authorization: 'Bearer test-token',
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          sql: AUTHRIM_MIGRATION_HISTORY_SQL,
-        }),
-        signal: expect.any(AbortSignal),
-      })
+          ])
+        : undefined
     );
-    expect(
-      execaMock.mock.calls.some(([, args]) =>
-        args.join(' ').includes('SELECT filename, checksum, applied_at, execution_time_ms')
-      )
-    ).toBe(false);
-    expect(execaMock.mock.calls.some(([, args]) => args.includes('--file'))).toBe(false);
-  });
-
-  it('falls back to migration history emitted on Wrangler stderr when the API fails', async () => {
-    const fixture = createMigrationFixture();
-    const checksum = calculateD1MigrationChecksum(fixture.path);
-    process.env.CLOUDFLARE_ACCOUNT_ID = '0123456789abcdef0123456789abcdef';
-    process.env.CLOUDFLARE_API_TOKEN = 'test-token';
-    fetchMock.mockResolvedValue({ ok: false, status: 503 });
-    execaMock.mockImplementation(async (_command: string, args: string[]) => {
-      if (args.join(' ').includes('SELECT filename, checksum, applied_at, execution_time_ms')) {
-        return {
-          exitCode: 0,
-          stdout: '[wrangler:notice] JSON result follows on stderr',
-          stderr: JSON.stringify([
-            {
-              success: true,
-              results: [
-                {
-                  filename: fixture.filename,
-                  checksum,
-                  applied_at: 123,
-                  execution_time_ms: 10,
-                },
-              ],
-            },
-          ]),
-        };
-      }
-      return { exitCode: 0, stdout: '', stderr: '' };
-    });
 
     await expect(runD1Migrations('test-db', fixture.directory)).resolves.toEqual({
       success: true,
       appliedCount: 0,
       skippedCount: 1,
     });
-    expect(execaMock.mock.calls.some(([, args]) => args.includes('--file'))).toBe(false);
+    const historyCall = api
+      .callsOf('d1-query')
+      .find((call) => (call.body as { sql?: string }).sql === AUTHRIM_MIGRATION_HISTORY_SQL);
+    expect(historyCall?.url.toString()).toBe(
+      'https://api.cloudflare.com/client/v4/accounts/0123456789abcdef0123456789abcdef/d1/database/11111111-1111-4111-8111-111111111111/query'
+    );
+    expect(historyCall?.method).toBe('POST');
+    expect(historyCall?.headers).toMatchObject({
+      authorization: 'Bearer test-token',
+      'content-type': 'application/json',
+    });
+    expect(execaMock).not.toHaveBeenCalled();
+    expect(api.importActions()).toEqual([]);
   });
 
-  it('falls back to the D1 API when Wrangler query output does not contain JSON', async () => {
+  it('does not fall back to Wrangler when the D1 API history read fails', async () => {
+    const fixture = createMigrationFixture();
+    const api = mockD1((sql) =>
+      sql === AUTHRIM_MIGRATION_HISTORY_SQL ? apiError(503, 7500, 'service unavailable') : undefined
+    );
+
+    const result = await runD1Migrations('test-db', fixture.directory);
+
+    expect(result.success).toBe(false);
+    expect(result.error).toContain('Could not read migration history');
+    expect(execaMock).not.toHaveBeenCalled();
+    expect(api.importActions()).toEqual([]);
+  });
+
+  it('queries D1 rows through the Cloudflare D1 API', async () => {
     process.env.CLOUDFLARE_ACCOUNT_ID = '0123456789abcdef0123456789abcdef';
     process.env.CLOUDFLARE_API_TOKEN = 'test-token';
-    execaMock.mockResolvedValue({
-      exitCode: 0,
-      stdout: '[wrangler:notice] query completed without structured output',
-      stderr: '[wrangler:notice] see the dashboard for details',
-    });
     fetchMock
       .mockResolvedValueOnce({
         ok: true,
@@ -470,24 +405,18 @@ describe('D1 migration history safety', () => {
     ).resolves.toEqual([{ state: 'ready' }]);
     expect(fetchMock).toHaveBeenNthCalledWith(
       2,
-      new URL(
-        'https://api.cloudflare.com/client/v4/accounts/0123456789abcdef0123456789abcdef/d1/database/database-id/query'
-      ),
+      'https://api.cloudflare.com/client/v4/accounts/0123456789abcdef0123456789abcdef/d1/database/database-id/query',
       expect.objectContaining({
         method: 'POST',
         body: JSON.stringify({ sql: 'SELECT state FROM rollout' }),
       })
     );
+    expect(execaMock).not.toHaveBeenCalled();
   });
 
   it('resolves an immutable D1 UUID before unrelated same-name inventory rows', async () => {
     process.env.CLOUDFLARE_ACCOUNT_ID = '0123456789abcdef0123456789abcdef';
     process.env.CLOUDFLARE_API_TOKEN = 'test-token';
-    execaMock.mockResolvedValue({
-      exitCode: 0,
-      stdout: '[wrangler:notice] query completed without structured output',
-      stderr: '',
-    });
     fetchMock
       .mockResolvedValueOnce({
         ok: true,
@@ -515,40 +444,49 @@ describe('D1 migration history safety', () => {
     ).resolves.toEqual([{ state: 'ready' }]);
     expect(fetchMock).toHaveBeenNthCalledWith(
       2,
-      new URL(
-        'https://api.cloudflare.com/client/v4/accounts/0123456789abcdef0123456789abcdef/d1/database/locked-database-id/query'
-      ),
+      'https://api.cloudflare.com/client/v4/accounts/0123456789abcdef0123456789abcdef/d1/database/locked-database-id/query',
       expect.objectContaining({ method: 'POST' })
     );
   });
 
-  it('reports both providers when Wrangler and the D1 API query fail', async () => {
+  it('refuses an ambiguous D1 database name', async () => {
     process.env.CLOUDFLARE_ACCOUNT_ID = '0123456789abcdef0123456789abcdef';
     process.env.CLOUDFLARE_API_TOKEN = 'test-token';
-    execaMock.mockResolvedValue({
-      exitCode: 0,
-      stdout: '[wrangler:notice] no JSON payload',
-      stderr: '',
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        success: true,
+        result: [
+          { name: 'fixed-name', uuid: 'first-id' },
+          { name: 'fixed-name', uuid: 'second-id' },
+        ],
+        result_info: { total_count: 2 },
+      }),
     });
+
+    await expect(queryD1Rows('fixed-name', 'SELECT 1')).rejects.toThrow(
+      'Cloudflare D1 database name fixed-name is ambiguous'
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('reports the D1 API failure without a Wrangler fallback', async () => {
+    process.env.CLOUDFLARE_ACCOUNT_ID = '0123456789abcdef0123456789abcdef';
+    process.env.CLOUDFLARE_API_TOKEN = 'test-token';
     fetchMock.mockResolvedValue({ ok: false, status: 503 });
 
     await expect(queryD1Rows('test-db', 'SELECT state FROM rollout')).rejects.toThrow(
-      'Could not query D1 via Wrangler (Wrangler stdout and stderr did not contain a valid D1 query result) or the Cloudflare API (Cloudflare D1 database list failed (503))'
+      'Cloudflare D1 database list failed (503)'
     );
+    expect(execaMock).not.toHaveBeenCalled();
   });
 
   it('refuses to execute migrations when applied history cannot be parsed', async () => {
     const fixture = createMigrationFixture();
-    execaMock.mockImplementation(async (_command: string, args: string[]) => {
-      if (args.join(' ').includes('SELECT filename, checksum, applied_at, execution_time_ms')) {
-        return {
-          exitCode: 0,
-          stdout: '[wrangler:notice] no JSON payload',
-          stderr: '[wrangler:error] no query result',
-        };
-      }
-      return { exitCode: 0, stdout: '', stderr: '' };
-    });
+    const api = mockD1((sql) =>
+      sql.includes(HISTORY_SELECT) ? historyRows([{ unexpected: 'shape' }]) : undefined
+    );
 
     const result = await runD1Migrations('test-db', fixture.directory);
 
@@ -556,23 +494,15 @@ describe('D1 migration history safety', () => {
     expect(result.appliedCount).toBe(0);
     expect(result.error).toContain('Could not read migration history');
     expect(result.error).toContain('Refusing to run migrations');
-    expect(execaMock.mock.calls.some(([, args]) => args.includes('--file'))).toBe(false);
+    expect(api.importActions()).toEqual([]);
   });
 
   it('records the migration in the same SQL transaction as its schema changes', async () => {
     const fixture = createMigrationFixture();
     let executedSql = '';
-    execaMock.mockImplementation(async (_command: string, args: string[]) => {
-      if (args.join(' ').includes('SELECT filename, checksum, applied_at, execution_time_ms')) {
-        return {
-          exitCode: 0,
-          stdout: JSON.stringify([{ success: true, results: [] }]),
-          stderr: '',
-        };
-      }
-      const fileIndex = args.indexOf('--file');
-      if (fileIndex >= 0) executedSql = readFileSync(args[fileIndex + 1], 'utf-8');
-      return { exitCode: 0, stdout: '', stderr: '' };
+    mockD1((sql, kind) => {
+      if (kind === 'migration') executedSql = sql;
+      return undefined;
     });
 
     await expect(runD1Migrations('test-db', fixture.directory)).resolves.toEqual({
@@ -612,25 +542,15 @@ describe('D1 migration history safety', () => {
       rows: Array<{ filename: string; checksum: string }>,
       executed: string[] = []
     ) {
-      execaMock.mockImplementation(async (_command: string, args: string[]) => {
-        if (args.join(' ').includes('SELECT filename, checksum, applied_at, execution_time_ms')) {
-          return {
-            exitCode: 0,
-            stdout: JSON.stringify([
-              {
-                success: true,
-                results: rows.map((row) => ({ ...row, applied_at: 1, execution_time_ms: 1 })),
-              },
-            ]),
-            stderr: '',
-          };
-        }
-        const fileIndex = args.indexOf('--file');
-        if (fileIndex >= 0) {
-          const sql = readFileSync(args[fileIndex + 1], 'utf-8');
+      return mockD1((sql, kind) => {
+        if (kind === 'migration') {
           executed.push(sql);
+          return undefined;
         }
-        return { exitCode: 0, stdout: '', stderr: '' };
+        if (sql.includes(HISTORY_SELECT)) {
+          return historyRows(rows.map((row) => ({ ...row, applied_at: 1, execution_time_ms: 1 })));
+        }
+        return undefined;
       });
     }
 
@@ -744,24 +664,18 @@ describe('D1 migration history safety', () => {
       it('reads history with SELECT only and never repairs a missing tracking table', async () => {
         const fixture = threeFileFixture();
         const commands: string[] = [];
-        execaMock.mockImplementation(async (_command: string, args: string[]) => {
-          const command = args.join(' ');
-          commands.push(command);
-          if (command.includes('SELECT filename, checksum')) {
-            return {
-              exitCode: 1,
-              stdout: '',
-              stderr: 'D1_ERROR: no such table: authrim_migrations',
-            };
-          }
-          return { exitCode: 0, stdout: '', stderr: '' };
+        const api = mockD1((sql) => {
+          commands.push(sql);
+          return sql.includes('SELECT filename, checksum')
+            ? apiError(400, 7500, 'D1_ERROR: no such table: authrim_migrations')
+            : undefined;
         });
         await expect(
           verifyD1AppliedMigrationFiles('test-db', fixture.required)
         ).resolves.toMatchObject({ success: false });
-        expect(commands.some((command) => /CREATE TABLE|ALTER TABLE|--file/u.test(command))).toBe(
-          false
-        );
+        expect(commands).toHaveLength(1);
+        expect(commands.some((command) => /CREATE TABLE|ALTER TABLE/u.test(command))).toBe(false);
+        expect(api.importActions()).toEqual([]);
       });
 
       it('verifies a database that needs no change without executing anything', async () => {
@@ -806,43 +720,24 @@ describe('D1 migration history safety', () => {
     let historyQueries = 0;
     let backfillSql = '';
     let backfillAttempts = 0;
-    execaMock.mockImplementation(async (_command: string, args: string[]) => {
-      if (args.slice(0, 2).join(' ') === 'wrangler whoami') {
-        return { exitCode: 0, stdout: WRANGLER_WHOAMI_STDOUT, stderr: '' };
-      }
-      const command = args.join(' ');
-      if (command.includes('SELECT filename, checksum, applied_at, execution_time_ms')) {
+    mockD1((command) => {
+      if (command.includes(HISTORY_SELECT)) {
         historyQueries += 1;
-        return {
-          exitCode: 0,
-          stdout: JSON.stringify([
-            {
-              success: true,
-              results: [
-                {
-                  filename: fixture.filename,
-                  checksum: historyQueries === 1 ? null : checksum,
-                  applied_at: 123,
-                  execution_time_ms: null,
-                },
-              ],
-            },
-          ]),
-          stderr: '',
-        };
+        return historyRows([
+          {
+            filename: fixture.filename,
+            checksum: historyQueries === 1 ? null : checksum,
+            applied_at: 123,
+            execution_time_ms: null,
+          },
+        ]);
       }
       if (command.includes('UPDATE authrim_migrations SET checksum')) {
         backfillSql = command;
         backfillAttempts += 1;
-        if (backfillAttempts === 1) {
-          return {
-            exitCode: 1,
-            stdout: '',
-            stderr: WRANGLER_AUTH_ERROR,
-          };
-        }
+        if (backfillAttempts === 1) return AUTH_ERROR();
       }
-      return { exitCode: 0, stdout: '', stderr: '' };
+      return undefined;
     });
 
     await expect(
@@ -870,27 +765,17 @@ describe('D1 migration history safety', () => {
     let historyQueries = 0;
     let backfillSql = '';
     let consolidatedRecordAttempts = 0;
-    execaMock.mockImplementation(async (_command: string, args: string[]) => {
-      const command = args.join(' ');
-      if (command.includes('SELECT filename, checksum, applied_at, execution_time_ms')) {
+    mockD1((command) => {
+      if (command.includes(HISTORY_SELECT)) {
         historyQueries += 1;
-        return {
-          exitCode: 0,
-          stdout: JSON.stringify([
-            {
-              success: true,
-              results: [
-                {
-                  filename: '001_draft.sql',
-                  checksum: historyQueries === 1 ? null : sourceChecksum,
-                  applied_at: 123,
-                  execution_time_ms: null,
-                },
-              ],
-            },
-          ]),
-          stderr: '',
-        };
+        return historyRows([
+          {
+            filename: '001_draft.sql',
+            checksum: historyQueries === 1 ? null : sourceChecksum,
+            applied_at: 123,
+            execution_time_ms: null,
+          },
+        ]);
       }
       if (command.includes('UPDATE authrim_migrations SET checksum')) backfillSql = command;
       if (
@@ -898,15 +783,9 @@ describe('D1 migration history safety', () => {
         command.includes('001_release.sql')
       ) {
         consolidatedRecordAttempts += 1;
-        if (consolidatedRecordAttempts === 1) {
-          return {
-            exitCode: 1,
-            stdout: '',
-            stderr: 'HTTP 429: rate limit exceeded [code: 971]',
-          };
-        }
+        if (consolidatedRecordAttempts === 1) return apiError(429, 971, 'rate limit exceeded');
       }
-      return { exitCode: 0, stdout: '', stderr: '' };
+      return undefined;
     });
 
     await expect(
@@ -942,16 +821,7 @@ describe('D1 migration history safety', () => {
 
   it('fails status when a release manifest checksum does not match the local SQL', async () => {
     const fixture = createMigrationFixture();
-    execaMock.mockImplementation(async (_command: string, args: string[]) => {
-      if (args.join(' ').includes('SELECT filename, checksum, applied_at, execution_time_ms')) {
-        return {
-          exitCode: 0,
-          stdout: JSON.stringify([{ success: true, results: [] }]),
-          stderr: '',
-        };
-      }
-      return { exitCode: 0, stdout: '', stderr: '' };
-    });
+    mockD1();
 
     const status = await getD1MigrationStatus('test-db', fixture.directory, 'core', {
       manifestFiles: [{ path: fixture.filename, checksum: 'f'.repeat(64) }],
@@ -997,11 +867,7 @@ describe('D1 migration history safety', () => {
         },
       ],
     });
-    execaMock.mockResolvedValue({
-      exitCode: 0,
-      stdout: JSON.stringify([{ success: true, results: [] }]),
-      stderr: '',
-    });
+    const api = mockD1();
 
     const status = await getD1MigrationStatusForEnvironment('test', rootDirectory, undefined, {
       productVersion: '0.4.0',
@@ -1019,12 +885,9 @@ describe('D1 migration history safety', () => {
       'test-authrim-admin-db',
     ]);
     const queriedIdentifiers = new Set(
-      execaMock.mock.calls
-        .map(([, args]) => {
-          const values = args as string[];
-          const executeIndex = values.indexOf('execute');
-          return executeIndex >= 0 ? values[executeIndex + 1] : undefined;
-        })
+      api
+        .callsOf('d1-query')
+        .map((call) => /\/d1\/database\/([^/]+)\/query$/u.exec(call.url.pathname)?.[1])
         .filter((value): value is string => typeof value === 'string')
     );
     expect(queriedIdentifiers).toEqual(
@@ -1078,6 +941,7 @@ describe('D1 migration history safety', () => {
       })
     ).rejects.toThrow('fixed_migration_database_id_required:pii');
     expect(execaMock).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it('refuses a selected migration file outside the exact release manifest', async () => {
@@ -1095,6 +959,7 @@ describe('D1 migration history safety', () => {
     expect(result.success).toBe(false);
     expect(result.error).toContain('not part of the selected release manifest');
     expect(execaMock).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it('reports only migration files selected by the exact release manifest', async () => {
@@ -1105,16 +970,7 @@ describe('D1 migration history safety', () => {
     );
     const checksum = calculateD1MigrationChecksum(fixture.path);
     const progress: string[] = [];
-    execaMock.mockImplementation(async (_command: string, args: string[]) => {
-      if (args.join(' ').includes('SELECT filename, checksum, applied_at, execution_time_ms')) {
-        return {
-          exitCode: 0,
-          stdout: JSON.stringify([{ success: true, results: [] }]),
-          stderr: '',
-        };
-      }
-      return { exitCode: 0, stdout: '', stderr: '' };
-    });
+    mockD1();
 
     await expect(
       runD1Migrations('test-db', fixture.directory, (message) => progress.push(message), {
@@ -1159,38 +1015,26 @@ describe('D1 migration history safety', () => {
         },
       ],
     });
-    execaMock.mockImplementation(async (_command: string, args: string[]) => {
-      if (args.join(' ').includes('SELECT filename, checksum, applied_at, execution_time_ms')) {
-        return {
-          exitCode: 0,
-          stdout: JSON.stringify([
+    const api = mockD1((sql) =>
+      sql.includes(HISTORY_SELECT)
+        ? historyRows([
             {
-              success: true,
-              results: [
-                {
-                  filename: '001_draft_schema.sql',
-                  checksum: sourceChecksum,
-                  applied_at: 123,
-                  execution_time_ms: 1,
-                },
-              ],
+              filename: '001_draft_schema.sql',
+              checksum: sourceChecksum,
+              applied_at: 123,
+              execution_time_ms: 1,
             },
-          ]),
-          stderr: '',
-        };
-      }
-      return { exitCode: 0, stdout: '', stderr: '' };
-    });
+          ])
+        : undefined
+    );
 
     await expect(runD1Migrations('test-db', directory)).resolves.toEqual({
       success: true,
       appliedCount: 0,
       skippedCount: 1,
     });
-    expect(execaMock.mock.calls.some(([, args]) => args.includes('--file'))).toBe(false);
-    expect(
-      execaMock.mock.calls.some(([, args]) => args.join(' ').includes('001_release_1_0_0.sql'))
-    ).toBe(true);
+    expect(api.importActions()).toEqual([]);
+    expect(api.queries().some((sql) => sql.includes('001_release_1_0_0.sql'))).toBe(true);
   });
 
   it('materializes a consolidated bundle in status when all draft sources were applied', async () => {
@@ -1226,28 +1070,18 @@ describe('D1 migration history safety', () => {
         },
       ],
     });
-    execaMock.mockImplementation(async (_command: string, args: string[]) => {
-      if (args.join(' ').includes('SELECT filename, checksum, applied_at, execution_time_ms')) {
-        return {
-          exitCode: 0,
-          stdout: JSON.stringify([
+    mockD1((sql) =>
+      sql.includes(HISTORY_SELECT)
+        ? historyRows([
             {
-              success: true,
-              results: [
-                {
-                  filename: '001_status_draft.sql',
-                  checksum: sourceChecksum,
-                  applied_at: 123,
-                  execution_time_ms: 7,
-                },
-              ],
+              filename: '001_status_draft.sql',
+              checksum: sourceChecksum,
+              applied_at: 123,
+              execution_time_ms: 7,
             },
-          ]),
-          stderr: '',
-        };
-      }
-      return { exitCode: 0, stdout: '', stderr: '' };
-    });
+          ])
+        : undefined
+    );
 
     const status = await getD1MigrationStatus('test-db', directory, 'core', {
       materializeSuperseded: true,
@@ -1270,38 +1104,26 @@ describe('D1 migration history safety', () => {
     const fixture = createMigrationFixture();
     const checksum = calculateD1MigrationChecksum(fixture.path);
     let historyQueries = 0;
-    execaMock.mockImplementation(async (_command: string, args: string[]) => {
-      if (args.join(' ').includes('SELECT filename, checksum, applied_at, execution_time_ms')) {
+    const api = mockD1((sql, kind) => {
+      if (kind === 'migration') {
+        return apiError(500, 7500, 'InternalError after commit; please retry');
+      }
+      if (sql.includes(HISTORY_SELECT)) {
         historyQueries += 1;
-        return {
-          exitCode: 0,
-          stdout: JSON.stringify([
-            {
-              success: true,
-              results:
-                historyQueries === 1
-                  ? []
-                  : [
-                      {
-                        filename: fixture.filename,
-                        checksum,
-                        applied_at: 123,
-                        execution_time_ms: null,
-                      },
-                    ],
-            },
-          ]),
-          stderr: '',
-        };
+        return historyRows(
+          historyQueries === 1
+            ? []
+            : [
+                {
+                  filename: fixture.filename,
+                  checksum,
+                  applied_at: 123,
+                  execution_time_ms: null,
+                },
+              ]
+        );
       }
-      if (args.includes('--file')) {
-        return {
-          exitCode: 1,
-          stdout: '',
-          stderr: 'InternalError after commit; please retry',
-        };
-      }
-      return { exitCode: 0, stdout: '', stderr: '' };
+      return undefined;
     });
 
     await expect(runD1Migrations('test-db', fixture.directory)).resolves.toEqual({
@@ -1309,7 +1131,7 @@ describe('D1 migration history safety', () => {
       appliedCount: 1,
       skippedCount: 0,
     });
-    expect(execaMock.mock.calls.filter(([, args]) => args.includes('--file'))).toHaveLength(1);
+    expect(api.importActions().filter((action) => action === 'ingest')).toHaveLength(1);
   });
 
   it('uses the discovered logical stream instead of recursively applying nested database roles', async () => {
@@ -1342,17 +1164,9 @@ describe('D1 migration history safety', () => {
       ],
     });
     const executedFiles: string[] = [];
-    execaMock.mockImplementation(async (_command: string, args: string[]) => {
-      if (args.join(' ').includes('SELECT filename, checksum, applied_at, execution_time_ms')) {
-        return {
-          exitCode: 0,
-          stdout: JSON.stringify([{ success: true, results: [] }]),
-          stderr: '',
-        };
-      }
-      const fileIndex = args.indexOf('--file');
-      if (fileIndex >= 0) executedFiles.push(readFileSync(args[fileIndex + 1], 'utf-8'));
-      return { exitCode: 0, stdout: '', stderr: '' };
+    mockD1((sql, kind) => {
+      if (kind === 'migration') executedFiles.push(sql);
+      return undefined;
     });
 
     await expect(runD1Migrations('tenant-core', directory)).resolves.toEqual({

@@ -24,6 +24,28 @@ import {
 import en from '../i18n/locales/en.js';
 import { SUPPORTED_LOCALES } from '../i18n/types.js';
 import { getHtmlTemplate } from '../web/ui.js';
+import {
+  createFakeCloudflareApi,
+  d1QueryOk,
+  jsonResponse,
+  TEST_ACCOUNT_ID,
+  textResponse,
+  type FakeResponse,
+} from './fixtures/cloudflare-d1-api.js';
+
+const fetchMock = vi.hoisted(() => vi.fn());
+
+/** Serve the D1 REST API for `mt-authrim-core-db`; `onQuery` answers each SQL text. */
+function useD1Api(onQuery: (sql: string) => FakeResponse | undefined = () => undefined) {
+  vi.stubEnv('CLOUDFLARE_ACCOUNT_ID', TEST_ACCOUNT_ID);
+  vi.stubEnv('CLOUDFLARE_API_TOKEN', 'test-token');
+  const api = createFakeCloudflareApi({
+    databases: [{ name: 'mt-authrim-core-db', uuid: 'core-db-id' }],
+    onQuery,
+  });
+  fetchMock.mockImplementation(api.fetch);
+  return api;
+}
 
 const RESERVED = ['platform', 'Platform', 'PLATFORM', ' platform', 'platform ', '\tplatform\n'];
 const NOT_RESERVED = ['platform-eu', 'my-platform', 'platform2', 'default', 'first', ''];
@@ -31,8 +53,9 @@ const NOT_RESERVED = ['platform-eu', 'my-platform', 'platform2', 'default', 'fir
 describe('reserved platform tenant ID in setup', () => {
   beforeEach(() => {
     execaMock.mockReset();
-    // The Cloudflare API fallback must never reach a real account from a test.
-    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('network disabled in test')));
+    // The Cloudflare API must never reach a real account from a test.
+    fetchMock.mockReset().mockRejectedValue(new Error('network disabled in test'));
+    vi.stubGlobal('fetch', fetchMock);
     vi.stubEnv('CLOUDFLARE_ACCOUNT_ID', '');
     vi.stubEnv('CLOUDFLARE_API_TOKEN', '');
     vi.stubEnv('CLOUDFLARE_D1_API_TOKEN', '');
@@ -104,102 +127,75 @@ describe('reserved platform tenant ID in setup', () => {
   });
 
   it('stops before writing when a tenant already holds the reserved ID or code', async () => {
-    execaMock.mockResolvedValue({
-      exitCode: 0,
-      stderr: '',
-      stdout: JSON.stringify([
-        { success: true, results: [{ id: 'acme', tenant_code: 'platform' }] },
-      ]),
-    });
+    const api = useD1Api(() => d1QueryOk([{ id: 'acme', tenant_code: 'platform' }]));
     const config = createDefaultConfig('mt');
     config.tenant.name = 'first';
 
     const result = await ensureInitialTenantInD1('mt', config);
 
     expect(result).toMatchObject({ success: false, error: expect.stringContaining('platform') });
-    expect(execaMock).toHaveBeenCalledTimes(1);
-    const sql = String(execaMock.mock.calls[0][1].at(-2));
-    expect(sql).toBe(RESERVED_TENANT_ROWS_QUERY_SQL);
+    expect(api.queries()).toEqual([RESERVED_TENANT_ROWS_QUERY_SQL]);
+    expect(execaMock).not.toHaveBeenCalled();
   });
 
-  it.each([
-    ['a failed result entry', JSON.stringify([{ success: false, results: [] }]), ''],
-    ['a lone empty list', '[]', ''],
-    ['an entry that does not report success', JSON.stringify([{ results: [] }]), ''],
-    ['a failure response', JSON.stringify({ success: false, result: [] }), ''],
-    ['empty output', '', ''],
-    ['output that cannot be parsed', 'wrangler: something went wrong', ''],
+  it.each<[string, FakeResponse]>([
     [
-      'a failed result among noise',
-      'banner\n' + JSON.stringify([{ success: false, results: [] }]),
-      '',
+      'a failed result entry',
+      jsonResponse({ success: true, result: [{ success: false, results: [] }] }),
     ],
-    ['a failed result on stderr', '', JSON.stringify([{ success: false, results: [] }])],
+    ['an empty result list', jsonResponse({ success: true, result: [] })],
     [
-      'a success on stdout and a failure on stderr',
-      JSON.stringify([{ success: true, results: [] }]),
-      JSON.stringify([{ success: false, results: [] }]),
+      'an entry that does not report success',
+      jsonResponse({ success: true, result: [{ results: [] }] }),
     ],
+    ['a failure response', jsonResponse({ success: false, result: [] })],
     [
-      'a long success and a short failure in one stream',
-      JSON.stringify([
-        { success: true, results: [], meta: { duration: 1, note: 'x'.repeat(80) } },
-      ]) +
-        '\n' +
-        JSON.stringify([{ success: false, results: [] }]),
-      '',
+      'a failure envelope around a successful entry',
+      jsonResponse({ success: false, result: [{ success: true, results: [] }] }),
+    ],
+    ['a result that is not a list', jsonResponse({ success: true, result: { results: [] } })],
+    ['an empty body', textResponse('')],
+    ['a body that cannot be parsed', textResponse('cloudflare: something went wrong')],
+    [
+      'an HTTP error',
+      jsonResponse({ success: false, errors: [{ code: 7500, message: 'boom' }] }, 400),
     ],
     [
-      'a failure before a long success in one stream',
-      JSON.stringify([{ success: false, results: [] }]) +
-        '\n' +
-        JSON.stringify([{ success: true, results: [], meta: { note: 'x'.repeat(80) } }]),
-      '',
+      'two successful results',
+      jsonResponse({
+        success: true,
+        result: [
+          { success: true, results: [] },
+          { success: true, results: [{ id: 'acme', tenant_code: 'platform' }] },
+        ],
+      }),
     ],
-    [
-      'two successful results in one stream',
-      JSON.stringify([{ success: true, results: [] }]) +
-        '\n' +
-        JSON.stringify([{ success: true, results: [{ id: 'acme', tenant_code: 'platform' }] }]),
-      '',
-    ],
-    [
-      'a successful result on each stream',
-      JSON.stringify([{ success: true, results: [] }]),
-      JSON.stringify([{ success: true, results: [] }]),
-    ],
-    // A lone `[]` next to a success is a diagnostic, not a second result (d1-query-output-parser
-    // .test.ts covers it): only values shaped like a D1 result count.
     [
       'one failed entry among successful ones',
-      JSON.stringify([
-        { success: true, results: [] },
-        { success: false, results: [] },
-      ]),
-      '',
+      jsonResponse({
+        success: true,
+        result: [
+          { success: true, results: [] },
+          { success: false, results: [] },
+        ],
+      }),
     ],
-  ])('does not write when the reserved-tenant check returns %s', async (_name, stdout, stderr) => {
-    execaMock.mockResolvedValue({ exitCode: 0, stdout, stderr });
+  ])('does not write when the reserved-tenant check returns %s', async (_name, response) => {
+    const api = useD1Api(() => response);
     const config = createDefaultConfig('mt');
     config.tenant.name = 'first';
 
     const result = await ensureInitialTenantInD1('mt', config);
 
     expect(result.success).toBe(false);
-    // Only the check ran (plus the fallback's own attempts, none of which is a write).
-    for (const [, args] of execaMock.mock.calls as Array<[string, string[]]>) {
-      expect(args).toContain('--json');
-    }
+    // Only the check ran: no bootstrap write reached D1.
+    expect(api.queries().length).toBeGreaterThan(0);
+    for (const sql of api.queries()) expect(sql).toBe(RESERVED_TENANT_ROWS_QUERY_SQL);
+    expect(execaMock).not.toHaveBeenCalled();
   });
 
-  it('takes a successful empty result, also from noisy output, as finding nothing', async () => {
-    execaMock.mockImplementation(async (_cmd: string, args: string[]) => ({
-      exitCode: 0,
-      stderr: '',
-      stdout: args.includes('--json')
-        ? 'banner\n' + JSON.stringify([{ success: true, results: [] }])
-        : 'ok',
-    }));
+  it('takes a successful empty result as finding nothing', async () => {
+    useD1Api();
     const config = createDefaultConfig('mt');
     config.tenant.name = 'first';
 
@@ -207,15 +203,13 @@ describe('reserved platform tenant ID in setup', () => {
   });
 
   it('goes on to the bootstrap when no tenant holds the reserved ID or code', async () => {
-    execaMock.mockImplementation(async (_cmd: string, args: string[]) => ({
-      exitCode: 0,
-      stderr: '',
-      stdout: args.includes('--json') ? JSON.stringify([{ success: true, results: [] }]) : 'ok',
-    }));
+    const api = useD1Api();
     const config = createDefaultConfig('mt');
     config.tenant.name = 'first';
 
     await expect(ensureInitialTenantInD1('mt', config)).resolves.toEqual({ success: true });
-    expect(execaMock).toHaveBeenCalledTimes(2);
+    expect(api.queries()).toHaveLength(2);
+    expect(api.queries()[0]).toBe(RESERVED_TENANT_ROWS_QUERY_SQL);
+    expect(execaMock).not.toHaveBeenCalled();
   });
 });

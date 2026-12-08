@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
@@ -14,6 +14,12 @@ import {
   queryD1Rows,
   type LocalWranglerTarget,
 } from '../core/cloudflare.js';
+import {
+  createFakeCloudflareApi,
+  setTestCloudflareCredentials,
+} from './fixtures/cloudflare-d1-api.js';
+
+const fetchMock = vi.fn();
 
 const target: LocalWranglerTarget = {
   configPath: '/repo/.authrim-local/local/seed/wrangler.toml',
@@ -30,6 +36,13 @@ describe('D1 and KV helpers with a local target', () => {
   beforeEach(() => {
     execaMock.mockReset();
     execaMock.mockResolvedValue({ exitCode: 0, stdout: '[]', stderr: '' });
+    fetchMock.mockReset();
+    vi.stubGlobal('fetch', fetchMock);
+  });
+
+  afterEach(() => {
+    // Local targets never reach the Cloudflare API.
+    vi.unstubAllGlobals();
   });
 
   it('runs D1 commands against the local state, never --remote', async () => {
@@ -51,10 +64,19 @@ describe('D1 and KV helpers with a local target', () => {
     expect(execaMock.mock.calls.at(-1)![2]).toMatchObject({ cwd: '/repo' });
   });
 
-  it('still targets the remote database when no target is given', async () => {
-    await executeD1Command('prod-authrim-core-db', 'SELECT 1');
-    expect(argsOfLastCall()).toContain('--remote');
-    expect(argsOfLastCall()).not.toContain('--local');
+  it('still targets the remote database (through the D1 API) when no target is given', async () => {
+    const restore = setTestCloudflareCredentials();
+    try {
+      const api = createFakeCloudflareApi({
+        databases: [{ name: 'prod-authrim-core-db', uuid: 'core-id' }],
+      });
+      fetchMock.mockImplementation(api.fetch);
+      await executeD1Command('prod-authrim-core-db', 'SELECT 1');
+      expect(api.queries()).toEqual(['SELECT 1']);
+      expect(execaMock).not.toHaveBeenCalled();
+    } finally {
+      restore();
+    }
   });
 
   it('queries local rows without the Cloudflare API fallback', async () => {
@@ -98,9 +120,17 @@ describe('D1 and KV helpers with a local target', () => {
     expect(argsOfLastCall()).toEqual(expect.arrayContaining(['kv', 'key', 'list', '--local']));
   });
 
-  it('keeps the remote KV default when no target is given', async () => {
-    await putKVKeyByNamespaceId('namespace-id', 'key', 'value');
-    expect(argsOfLastCall()).toContain('--remote');
+  it('keeps the remote KV default (through the KV API) when no target is given', async () => {
+    const restore = setTestCloudflareCredentials();
+    try {
+      const api = createFakeCloudflareApi();
+      fetchMock.mockImplementation(api.fetch);
+      await putKVKeyByNamespaceId('namespace-id', 'key', 'value');
+      expect(api.kv.get('namespace-id/key')).toBe('value');
+      expect(execaMock).not.toHaveBeenCalled();
+    } finally {
+      restore();
+    }
   });
 
   it('executes a migration file against the local database', async () => {

@@ -1,6 +1,6 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync } from 'node:fs';
+import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -9,6 +9,11 @@ vi.mock('execa', () => ({ execa: execaMock }));
 
 import { buildRuntimeProfileSeedSql, seedRuntimeProfiles } from '../core/cloudflare.js';
 import { createDefaultConfig } from '../core/config.js';
+import {
+  apiError,
+  createFakeCloudflareApi,
+  setTestCloudflareCredentials,
+} from './fixtures/cloudflare-d1-api.js';
 
 const ok = { exitCode: 0, stdout: '', stderr: '', timedOut: false };
 
@@ -27,55 +32,58 @@ function configWith(backend: 'kv' | 'database') {
   return config;
 }
 
-/** The wrangler arguments of each call, after `npx wrangler`. */
-function calls(): string[][] {
-  return execaMock.mock.calls.map((call) => (call[1] as string[]).slice(1));
-}
-
 describe('seedRuntimeProfiles writes D1 first, for every backend', () => {
+  const fetchMock = vi.fn();
+  let restoreCredentials: () => void = () => undefined;
+
+  function useApi(options: Parameters<typeof createFakeCloudflareApi>[0] = {}) {
+    const api = createFakeCloudflareApi({
+      databases: [{ name: 'core-db', uuid: 'core-db-id' }],
+      ...options,
+    });
+    fetchMock.mockImplementation(api.fetch);
+    return api;
+  }
+
   beforeEach(() => {
     execaMock.mockReset();
     execaMock.mockResolvedValue(ok);
+    fetchMock.mockReset();
+    vi.stubGlobal('fetch', fetchMock);
+    restoreCredentials = setTestCloudflareCredentials();
+  });
+
+  afterEach(() => {
+    restoreCredentials();
+    vi.unstubAllGlobals();
   });
 
   it('with the KV backend: the D1 row first (the source of truth), then the KV projection', async () => {
-    // The value goes through a private temporary file; read it while the call runs.
-    const kvValues: string[] = [];
-    execaMock.mockImplementation(async (_file: string, args: string[]) => {
-      const pathIndex = args.indexOf('--path');
-      if (args[1] === 'kv' && pathIndex >= 0) {
-        kvValues.push(readFileSync(args[pathIndex + 1], 'utf8'));
-      }
-      return ok;
-    });
+    const api = useApi();
     const result = await seedRuntimeProfiles('dev', configWith('kv'), undefined, {
       databaseIdentifier: 'core-db',
       configNamespaceId: 'config-namespace-id',
     });
     expect(result).toMatchObject({ success: true, backend: 'kv', seededCount: 1 });
-    const [first, ...rest] = calls();
-    expect(first.slice(0, 3)).toEqual(['d1', 'execute', 'core-db']);
-    expect(first.join(' ')).toContain('profile_registry');
-    expect(rest).toHaveLength(1);
-    // Remote and by the locked namespace ID: `--binding` needs a config and defaults to local.
-    expect(rest[0]).toEqual([
-      'kv',
-      'key',
-      'put',
-      'profile-registry:audit:custom:audit:http-export',
-      '--path',
-      expect.any(String),
-      '--namespace-id',
-      'config-namespace-id',
-      '--remote',
-    ]);
+    const writes = api.calls.filter((call) => call.kind === 'd1-query' || call.kind === 'kv-put');
+    expect(writes.map((call) => call.kind)).toEqual(['d1-query', 'kv-put']);
+    const sql = String((writes[0]?.body as { sql?: unknown }).sql);
+    expect(sql).toContain('profile_registry');
+    expect(writes[0]?.url.pathname).toContain('/d1/database/core-db-id/query');
+    // Remote and by the locked namespace ID.
+    expect(writes[1]?.url.pathname).toContain(
+      '/storage/kv/namespaces/config-namespace-id/values/' +
+        encodeURIComponent('profile-registry:audit:custom:audit:http-export')
+    );
     // The same payload goes to both.
-    const sql = first[first.indexOf('--command') + 1];
-    expect(kvValues).toHaveLength(1);
-    expect(sql).toContain(kvValues[0].replace(/'/g, "''"));
+    const kvValue = writes[1]?.rawBody ?? '';
+    expect(kvValue).not.toBe('');
+    expect(sql).toContain(kvValue.replace(/'/g, "''"));
+    expect(execaMock).not.toHaveBeenCalled();
   });
 
   it('with the KV backend: fails before KV without the AUTHRIM_CONFIG namespace ID', async () => {
+    const api = useApi();
     const result = await seedRuntimeProfiles('dev', configWith('kv'), undefined, {
       databaseIdentifier: 'core-db',
     });
@@ -83,24 +91,29 @@ describe('seedRuntimeProfiles writes D1 first, for every backend', () => {
       success: false,
       error: 'authrim_config_namespace_required_for_profile_seed',
     });
-    expect(calls().every((args) => args[0] === 'd1')).toBe(true);
+    expect(api.callsOf('d1-query')).toHaveLength(1);
+    expect(api.callsOf('kv-put')).toHaveLength(0);
   });
 
   it('with the KV backend: nothing is written to KV when the D1 seed fails', async () => {
-    execaMock.mockResolvedValueOnce({ ...ok, exitCode: 1, stderr: 'no such table' });
+    const api = useApi({ onQuery: () => apiError(400, 7500, 'no such table: profile_registry') });
     const result = await seedRuntimeProfiles('dev', configWith('kv'), undefined, {
       databaseIdentifier: 'core-db',
+      configNamespaceId: 'config-namespace-id',
     });
     expect(result.success).toBe(false);
-    expect(calls().every((args) => args[0] === 'd1')).toBe(true);
+    expect(api.callsOf('d1-query')).toHaveLength(1);
+    expect(api.callsOf('kv-put')).toHaveLength(0);
   });
 
   it('with the database backend: D1 only', async () => {
+    const api = useApi();
     const result = await seedRuntimeProfiles('dev', configWith('database'), undefined, {
       databaseIdentifier: 'core-db',
     });
     expect(result).toMatchObject({ success: true, backend: 'database' });
-    expect(calls().map((args) => args[0])).toEqual(['d1']);
+    expect(api.callsOf('d1-query')).toHaveLength(1);
+    expect(api.callsOf('kv-put')).toHaveLength(0);
   });
 });
 

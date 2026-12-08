@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createDefaultConfig } from '../core/config.js';
 import { runGeneratedApprovalsSmoke } from '../core/generated-approvals-smoke.js';
+import { stubFetchWithCloudflareApi } from './fixtures/cloudflare-d1-api.js';
 
 vi.mock('execa', () => ({
   execa: vi.fn(async () => ({ stdout: '', stderr: '', all: '', exitCode: 0 })),
@@ -44,7 +45,9 @@ describe('generated approvals smoke', () => {
     );
 
     const fetchMock = vi.fn<Parameters<typeof fetch>, ReturnType<typeof fetch>>();
-    vi.stubGlobal('fetch', fetchMock as typeof fetch);
+    const d1Api = stubFetchWithCloudflareApi(fetchMock, vi.stubGlobal, vi.stubEnv, {
+      databases: [{ name: 'single-authrim-admin-db', uuid: 'admin-immutable-id' }],
+    });
 
     fetchMock.mockImplementation(async (input, init) => {
       const url = typeof input === 'string' ? input : input.url;
@@ -259,6 +262,11 @@ describe('generated approvals smoke', () => {
       clientId: 'svc-client-1',
       clientSecret: 'svc-client-secret',
     });
+    // The validation machine SQL (bootstrap and cleanup) ran on the pinned admin D1 by its ID.
+    expect(d1Api.callsOf('d1-query').length).toBeGreaterThan(0);
+    for (const call of d1Api.callsOf('d1-query')) {
+      expect(call.url.pathname).toMatch(/\/d1\/database\/admin-immutable-id\/query$/u);
+    }
 
     expect(result.ok).toBe(true);
     expect(result.userId).toBe('user-1');
@@ -314,7 +322,9 @@ describe('generated approvals smoke', () => {
 
     let protectedReadCount = 0;
     const fetchMock = vi.fn<Parameters<typeof fetch>, ReturnType<typeof fetch>>();
-    vi.stubGlobal('fetch', fetchMock as typeof fetch);
+    const d1Api = stubFetchWithCloudflareApi(fetchMock, vi.stubGlobal, vi.stubEnv, {
+      databases: [{ name: 'single-authrim-admin-db', uuid: 'admin-immutable-id' }],
+    });
 
     fetchMock.mockImplementation(async (input, init) => {
       const url = typeof input === 'string' ? input : input.url;
@@ -529,6 +539,11 @@ describe('generated approvals smoke', () => {
       clientId: 'svc-client-1',
       clientSecret: 'svc-client-secret',
     });
+    // The validation machine SQL (bootstrap and cleanup) ran on the pinned admin D1 by its ID.
+    expect(d1Api.callsOf('d1-query').length).toBeGreaterThan(0);
+    for (const call of d1Api.callsOf('d1-query')) {
+      expect(call.url.pathname).toMatch(/\/d1\/database\/admin-immutable-id\/query$/u);
+    }
 
     expect(result.ok).toBe(true);
     const protectedRead = result.checks.find(

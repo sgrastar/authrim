@@ -1,8 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 type FetchInit = NonNullable<Parameters<typeof fetch>[1]>;
-import { existsSync } from 'node:fs';
-import { readFile, stat } from 'node:fs/promises';
 
 const execaMock = vi.hoisted(() => vi.fn());
 const fetchMock = vi.hoisted(() => vi.fn());
@@ -17,10 +15,6 @@ import {
   getProvisioningResourceAdoptionPolicy,
   listQueues,
 } from '../core/cloudflare.js';
-
-function commandResult(stdout = '', stderr = '', exitCode = 0) {
-  return { stdout, stderr, exitCode };
-}
 
 const ACCOUNT_ID = '0123456789abcdef0123456789abcdef';
 
@@ -718,28 +712,22 @@ describe('Cloudflare provisioning idempotency', () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
-  it('keeps generated setup tokens out of process arguments and removes the private file', async () => {
-    let observedPath = '';
-    let observedValue = '';
-    let observedMode = 0;
-    let observedArgs: string[] = [];
-    execaMock.mockImplementationOnce(async (_command, args: string[]) => {
-      observedArgs = [...args];
-      const pathIndex = args.indexOf('--path');
-      expect(pathIndex).toBeGreaterThanOrEqual(0);
-      observedPath = args[pathIndex + 1]!;
-      observedValue = await readFile(observedPath, 'utf-8');
-      observedMode = (await stat(observedPath)).mode & 0o777;
-      return commandResult();
-    });
+  it('keeps generated setup tokens out of process arguments and URLs', async () => {
+    fetchMock.mockResolvedValueOnce(apiResponse({ success: true, result: null }));
 
     const result = await generateAndStoreSetupToken('a'.repeat(32), 120);
 
     expect(result.success).toBe(true);
-    expect(observedValue).toBe(result.token);
-    expect(observedArgs).not.toContain(result.token);
-    expect(observedMode).toBe(0o600);
-    expect(existsSync(observedPath)).toBe(false);
+    expect(execaMock).not.toHaveBeenCalled();
+    expect(fetchMock).toHaveBeenCalledOnce();
+    const [url, init] = fetchMock.mock.calls[0] as [URL, { method?: string; body?: unknown }];
+    expect(String(url)).toBe(
+      `https://api.cloudflare.com/client/v4/accounts/${ACCOUNT_ID}/storage/kv/namespaces/` +
+        `${'a'.repeat(32)}/values/setup%3Atoken?expiration_ttl=120`
+    );
+    expect(String(url)).not.toContain(result.token);
+    expect(init.method).toBe('PUT');
+    expect(init.body).toBe(result.token);
   });
 
   it('adopts a KV namespace when the create response is lost after commit', async () => {
