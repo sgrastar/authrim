@@ -4772,7 +4772,7 @@ async function uploadD1ImportFile(
         {
           method: 'PUT',
           headers: { 'Content-Length': String(bytes.byteLength) },
-          body: bytes,
+          body: new Uint8Array(bytes),
         },
         {
           label: 'Cloudflare D1 import upload',

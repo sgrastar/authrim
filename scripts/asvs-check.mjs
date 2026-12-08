@@ -290,6 +290,7 @@ async function runIndependentCheck(repoRoot, id) {
     const setupToken = await readText(repoRoot, 'packages/ar-lib-core/src/utils/setup-token.ts');
     const setupKeys = await readText(repoRoot, 'scripts/setup-keys.sh');
     const setupCoreAdmin = await readText(repoRoot, 'packages/setup/src/core/admin.ts');
+    const setupCoreCloudflare = await readText(repoRoot, 'packages/setup/src/core/cloudflare.ts');
     requirePattern(
       setupToken,
       /generateSecureRandomString\(32\)/,
@@ -322,8 +323,13 @@ async function runIndependentCheck(repoRoot, id) {
     );
     requirePattern(
       setupCoreAdmin,
-      /'--ttl'[\s\S]{0,80}ttlSeconds\.toString\(\)/,
-      'Setup CLI must pass TTL to Wrangler.'
+      /putKVKeyByNamespaceId\([\s\S]{0,120}expirationTtl:\s*ttlSeconds/,
+      'Setup CLI must store the setup token with its TTL.'
+    );
+    requirePattern(
+      setupCoreCloudflare,
+      /expiration_ttl:\s*String\(options\.expirationTtl\)/,
+      'Setup CLI KV writes must send the TTL to the Cloudflare API.'
     );
 
     return {
@@ -332,7 +338,7 @@ async function runIndependentCheck(repoRoot, id) {
       description:
         'Setup token generation uses 32 random bytes and all storage paths enforce expiring setup tokens.',
       evidence:
-        'packages/ar-lib-core/src/utils/setup-token.ts; scripts/setup-keys.sh; packages/setup/src/core/admin.ts',
+        'packages/ar-lib-core/src/utils/setup-token.ts; scripts/setup-keys.sh; packages/setup/src/core/admin.ts; packages/setup/src/core/cloudflare.ts',
     };
   }
 
