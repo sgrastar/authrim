@@ -14,7 +14,6 @@ import {
   filterControlManagedKVForEnvironment,
   filterControlManagedR2ForEnvironment,
   getObjectCatalogR2BucketName,
-  parseR2BucketRows,
   parseD1RowsFromWranglerJson,
   parseObjectCatalogR2RowsFromWranglerJson,
   withSetupR2ObjectKeys,
@@ -70,16 +69,6 @@ describe('Cloudflare environment deletion helpers', () => {
     expect(rows).toEqual([
       { bucketBinding: 'SENSITIVE_DETAILS', objectKey: 'approval/a.json' },
       { bucketBinding: 'EXPORT_ARTIFACTS', objectKey: 'exports/b.zip' },
-    ]);
-  });
-
-  it('parses R2 bucket rows from JSON and legacy wrangler output', () => {
-    expect(parseR2BucketRows(JSON.stringify([{ name: 'prod-public-assets' }]))).toEqual([
-      { name: 'prod-public-assets' },
-    ]);
-    expect(parseR2BucketRows('name: prod-diagnostic-logs\nprod-import-artifacts\n')).toEqual([
-      { name: 'prod-diagnostic-logs' },
-      { name: 'prod-import-artifacts' },
     ]);
   });
 

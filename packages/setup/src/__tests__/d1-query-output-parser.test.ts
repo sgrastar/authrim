@@ -7,13 +7,7 @@ const execaMock = vi.hoisted(() => vi.fn());
 const fetchMock = vi.hoisted(() => vi.fn());
 vi.mock('execa', () => ({ execa: execaMock }));
 
-import {
-  parseD1DatabaseListOutput,
-  parseD1RowsFromWranglerJson,
-  parseKVNamespaceListOutput,
-  queryD1Rows,
-  runD1Migrations,
-} from '../core/cloudflare.js';
+import { parseD1RowsFromWranglerJson, queryD1Rows, runD1Migrations } from '../core/cloudflare.js';
 
 /**
  * queryD1Rows answers questions such as "was this migration applied?", "does this resource exist?"
@@ -354,54 +348,5 @@ describe('D1 query output is read strictly', () => {
       expect(result.success).toBe(true);
       expect(ranMigrationFile()).toBe(true);
     });
-  });
-});
-
-describe('inventory list output is not read out of a failure response', () => {
-  // `wrangler d1 list --json` prints a bare array, and an account with none prints `[]`. That is
-  // a real answer. An error object that merely holds an empty list somewhere inside it is not.
-  const FAILURE_WITH_EMPTY_LIST = JSON.stringify({
-    success: false,
-    errors: [{ code: 10000, message: 'Authentication error', error_chain: [] }],
-    result: null,
-  });
-
-  it.each([
-    ['d1 databases', parseD1DatabaseListOutput],
-    ['KV namespaces', parseKVNamespaceListOutput],
-  ] as const)('%s: a failure response holding an empty list is an error', (_name, parse) => {
-    expect(() => parse(FAILURE_WITH_EMPTY_LIST)).toThrow();
-    expect(() => parse(`banner\n${FAILURE_WITH_EMPTY_LIST}`)).toThrow();
-  });
-
-  it.each([
-    ['d1 databases', parseD1DatabaseListOutput],
-    ['KV namespaces', parseKVNamespaceListOutput],
-  ] as const)('%s: an empty list is still an empty inventory', (_name, parse) => {
-    expect(parse('[]')).toEqual([]);
-    expect(parse('[wrangler:notice] hello\n[]')).toEqual([]);
-  });
-
-  it.each([
-    ['d1 databases', parseD1DatabaseListOutput],
-    ['KV namespaces', parseKVNamespaceListOutput],
-  ] as const)('%s: indexes in a configuration warning are not a list', (_name, parse) => {
-    expect(() => parse(WARN_MULTI)).toThrow();
-    expect(parse(`${WARN_D1}[]`)).toEqual([]);
-    expect(parse(`${REAL_WARNING}[]`)).toEqual([]);
-  });
-
-  it('reads a list that follows a configuration warning', () => {
-    const list = JSON.stringify([{ name: 'db-a', uuid: 'id-a' }]);
-    expect(parseD1DatabaseListOutput(`${REAL_WARNING}${list}`)).toEqual([
-      { name: 'db-a', uuid: 'id-a' },
-    ]);
-  });
-
-  it('keeps reading a list from noisy output', () => {
-    const list = JSON.stringify([{ name: 'db-a', uuid: 'id-a' }]);
-    expect(parseD1DatabaseListOutput(`banner\n${list}\nfooter`)).toEqual([
-      { name: 'db-a', uuid: 'id-a' },
-    ]);
   });
 });

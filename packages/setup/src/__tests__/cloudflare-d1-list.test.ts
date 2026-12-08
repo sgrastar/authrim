@@ -7,7 +7,7 @@ vi.mock('execa', () => ({
   execa: execaMock,
 }));
 
-import { listD1Databases, parseD1DatabaseListOutput } from '../core/cloudflare.js';
+import { listD1Databases } from '../core/cloudflare.js';
 
 describe('Cloudflare D1 database listing', () => {
   const originalAccountId = process.env.CLOUDFLARE_ACCOUNT_ID;
@@ -33,46 +33,35 @@ describe('Cloudflare D1 database listing', () => {
     vi.unstubAllGlobals();
   });
 
-  it('extracts a validated D1 list from noisy Wrangler output', () => {
-    const escape = String.fromCharCode(27);
-    const output = [
-      `${escape}[33m[wrangler:notice] A newer version is available${escape}[0m`,
-      JSON.stringify([
-        { name: 'test-authrim-core-db', uuid: 'core-id' },
-        { name: 'test-authrim-admin-db', uuid: 'admin-id' },
-      ]),
-      'Wrangler command completed',
-    ].join('\n');
+  it('rejects API rows that do not have the D1 database shape', async () => {
+    process.env.CLOUDFLARE_ACCOUNT_ID = '0123456789abcdef0123456789abcdef';
+    process.env.CLOUDFLARE_API_TOKEN = 'test-token';
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => ({ success: true, result: [{ name: 'missing-uuid' }] }),
+    });
 
-    expect(parseD1DatabaseListOutput(output)).toEqual([
-      { name: 'test-authrim-core-db', uuid: 'core-id' },
-      { name: 'test-authrim-admin-db', uuid: 'admin-id' },
-    ]);
+    await expect(listD1Databases()).rejects.toThrow('did not contain a name and UUID');
+    expect(execaMock).not.toHaveBeenCalled();
   });
 
-  it('rejects JSON arrays that do not have the D1 database shape', () => {
-    expect(() => parseD1DatabaseListOutput('["notice"]\n[{"name":"missing-uuid"}]')).toThrow(
-      'valid D1 database list'
-    );
-  });
-
-  it('rejects duplicate Wrangler D1 names or immutable IDs', () => {
-    expect(() =>
-      parseD1DatabaseListOutput(
-        JSON.stringify([
+  it('rejects duplicate API D1 names', async () => {
+    process.env.CLOUDFLARE_ACCOUNT_ID = '0123456789abcdef0123456789abcdef';
+    process.env.CLOUDFLARE_API_TOKEN = 'test-token';
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        success: true,
+        result: [
           { name: 'same-name', uuid: 'first-id' },
           { name: 'same-name', uuid: 'second-id' },
-        ])
-      )
-    ).toThrow('duplicate resource name');
-    expect(() =>
-      parseD1DatabaseListOutput(
-        JSON.stringify([
-          { name: 'first-name', uuid: 'same-id' },
-          { name: 'second-name', uuid: 'same-id' },
-        ])
-      )
-    ).toThrow('duplicate immutable resource ID');
+        ],
+      }),
+    });
+
+    await expect(listD1Databases()).rejects.toThrow('duplicate resource name');
   });
 
   it('prefers the Cloudflare API when CI credentials are available', async () => {
@@ -103,26 +92,24 @@ describe('Cloudflare D1 database listing', () => {
     expect(execaMock).not.toHaveBeenCalled();
   });
 
-  it('falls back to noisy Wrangler JSON when the Cloudflare API is unavailable', async () => {
+  it('surfaces a Cloudflare API failure without falling back to Wrangler', async () => {
     process.env.CLOUDFLARE_ACCOUNT_ID = '0123456789abcdef0123456789abcdef';
     process.env.CLOUDFLARE_API_TOKEN = 'test-token';
-    fetchMock.mockResolvedValueOnce({ ok: false, status: 503 });
-    execaMock.mockResolvedValueOnce({
-      exitCode: 0,
-      stdout:
-        '[wrangler:notice] retrying with the CLI\n' +
-        JSON.stringify([{ name: 'test-authrim-admin-db', uuid: 'current-admin-id' }]),
-      stderr: '',
-    });
+    fetchMock.mockResolvedValue({ ok: false, status: 403, json: async () => ({}) });
 
-    await expect(listD1Databases()).resolves.toEqual([
-      { name: 'test-authrim-admin-db', uuid: 'current-admin-id' },
-    ]);
-    expect(execaMock).toHaveBeenCalledWith(
-      'npx',
-      ['wrangler', 'd1', 'list', '--json'],
-      expect.objectContaining({ reject: false, timeout: 30000 })
+    await expect(listD1Databases()).rejects.toThrow('Cloudflare D1 database list failed (403)');
+    expect(execaMock).not.toHaveBeenCalled();
+  });
+
+  it('requires Cloudflare API credentials instead of invoking Wrangler', async () => {
+    delete process.env.CLOUDFLARE_ACCOUNT_ID;
+    delete process.env.CLOUDFLARE_API_TOKEN;
+
+    await expect(listD1Databases()).rejects.toThrow(
+      /Cloudflare API credentials are unavailable for D1 database inventory.*Run: /u
     );
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(execaMock).not.toHaveBeenCalled();
   });
 
   it('rejects a repeated API page instead of satisfying total_count with duplicates', async () => {
@@ -146,8 +133,6 @@ describe('Cloudflare D1 database listing', () => {
         result_info: { count: 1, page: 1, per_page: 1, total_count: 2, total_pages: 2 },
       }),
     });
-    execaMock.mockRejectedValueOnce(new Error('Wrangler unavailable'));
-
     await expect(listD1Databases()).rejects.toThrow('duplicate resource identity');
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
