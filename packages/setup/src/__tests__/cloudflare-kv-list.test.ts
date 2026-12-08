@@ -12,7 +12,6 @@ import {
   getOptionalKVKeyByNamespaceId,
   listKVNamespaces,
   parseKVKeyListOutput,
-  parseKVNamespaceListOutput,
 } from '../core/cloudflare.js';
 
 describe('Cloudflare KV namespace listing', () => {
@@ -59,46 +58,35 @@ describe('Cloudflare KV namespace listing', () => {
     vi.unstubAllGlobals();
   });
 
-  it('extracts a validated KV list from noisy Wrangler output', () => {
-    const escape = String.fromCharCode(27);
-    const output = [
-      `${escape}[33m[wrangler:notice] A newer version is available${escape}[0m`,
-      JSON.stringify([
-        { title: 'TEST-AUTHRIM_CONFIG', id: 'config-id' },
-        { title: 'TEST-SETTINGS', id: 'settings-id' },
-      ]),
-      'Wrangler command completed',
-    ].join('\n');
+  it('rejects API rows that do not have the KV namespace shape', async () => {
+    process.env.CLOUDFLARE_ACCOUNT_ID = '0123456789abcdef0123456789abcdef';
+    process.env.CLOUDFLARE_API_TOKEN = 'test-token';
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => ({ success: true, result: [{ title: 'missing-id' }] }),
+    });
 
-    expect(parseKVNamespaceListOutput(output)).toEqual([
-      { title: 'TEST-AUTHRIM_CONFIG', id: 'config-id' },
-      { title: 'TEST-SETTINGS', id: 'settings-id' },
-    ]);
+    await expect(listKVNamespaces()).rejects.toThrow('did not contain a title and ID');
+    expect(execaMock).not.toHaveBeenCalled();
   });
 
-  it('rejects JSON arrays that do not have the KV namespace shape', () => {
-    expect(() => parseKVNamespaceListOutput('["notice"]\n[{"title":"missing-id"}]')).toThrow(
-      'valid KV namespace list'
-    );
-  });
+  it('rejects duplicate API KV titles', async () => {
+    process.env.CLOUDFLARE_ACCOUNT_ID = '0123456789abcdef0123456789abcdef';
+    process.env.CLOUDFLARE_API_TOKEN = 'test-token';
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        success: true,
+        result: [
+          { title: 'same-title', id: 'first-id' },
+          { title: 'same-title', id: 'second-id' },
+        ],
+      }),
+    });
 
-  it('rejects duplicate Wrangler KV names or immutable IDs', () => {
-    expect(() =>
-      parseKVNamespaceListOutput(
-        JSON.stringify([
-          { title: 'SAME', id: 'first-id' },
-          { title: 'SAME', id: 'second-id' },
-        ])
-      )
-    ).toThrow('duplicate resource name');
-    expect(() =>
-      parseKVNamespaceListOutput(
-        JSON.stringify([
-          { title: 'FIRST', id: 'same-id' },
-          { title: 'SECOND', id: 'same-id' },
-        ])
-      )
-    ).toThrow('duplicate immutable resource ID');
+    await expect(listKVNamespaces()).rejects.toThrow('duplicate resource name');
   });
 
   it('parses exact KV key inventory and reads only an exact match', async () => {
@@ -182,25 +170,22 @@ describe('Cloudflare KV namespace listing', () => {
     expect(execaMock).not.toHaveBeenCalled();
   });
 
-  it('falls back to noisy Wrangler JSON when the Cloudflare API is unavailable', async () => {
+  it('surfaces a Cloudflare API failure without falling back to Wrangler', async () => {
     process.env.CLOUDFLARE_ACCOUNT_ID = '0123456789abcdef0123456789abcdef';
     process.env.CLOUDFLARE_API_TOKEN = 'test-token';
-    fetchMock.mockResolvedValueOnce({ ok: false, status: 503 });
-    execaMock.mockResolvedValueOnce({
-      exitCode: 0,
-      stdout:
-        '[wrangler:notice] retrying with the CLI\n' +
-        JSON.stringify([{ title: 'TEST-SETTINGS', id: 'current-settings-id' }]),
-      stderr: '',
-    });
+    fetchMock.mockResolvedValue({ ok: false, status: 503 });
 
-    await expect(listKVNamespaces()).resolves.toEqual([
-      { title: 'TEST-SETTINGS', id: 'current-settings-id' },
-    ]);
-    expect(execaMock).toHaveBeenCalledWith(
-      'npx',
-      ['wrangler', 'kv', 'namespace', 'list'],
-      expect.objectContaining({ reject: false, timeout: 30000 })
+    await expect(listKVNamespaces()).rejects.toThrow('Cloudflare KV namespace list failed (503)');
+    expect(execaMock).not.toHaveBeenCalled();
+  });
+
+  it('requires Cloudflare API credentials instead of invoking Wrangler', async () => {
+    delete process.env.CLOUDFLARE_ACCOUNT_ID;
+    delete process.env.CLOUDFLARE_API_TOKEN;
+
+    await expect(listKVNamespaces()).rejects.toThrow(
+      'Cloudflare API credentials are unavailable for KV namespace inventory'
     );
+    expect(execaMock).not.toHaveBeenCalled();
   });
 });

@@ -5,6 +5,7 @@ import { existsSync } from 'node:fs';
 import { readFile, stat } from 'node:fs/promises';
 
 const execaMock = vi.hoisted(() => vi.fn());
+const fetchMock = vi.hoisted(() => vi.fn());
 
 vi.mock('execa', () => ({ execa: execaMock }));
 
@@ -21,13 +22,46 @@ function commandResult(stdout = '', stderr = '', exitCode = 0) {
   return { stdout, stderr, exitCode };
 }
 
-const WRANGLER_OAUTH_ACCOUNT_ID = '0123456789abcdef0123456789abcdef';
-const WRANGLER_AUTH_ERROR =
-  'Authentication error [code: 10000] while requesting ' +
-  `https://api.cloudflare.com/client/v4/accounts/${WRANGLER_OAUTH_ACCOUNT_ID}/d1/database`;
-const WRANGLER_WHOAMI_RESULT = commandResult(
-  `You are logged in with an OAuth Token.\nAccount ID: ${WRANGLER_OAUTH_ACCOUNT_ID}`
-);
+const ACCOUNT_ID = '0123456789abcdef0123456789abcdef';
+
+function apiResponse(body: unknown, status = 200) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: new Headers(),
+    json: async () => body,
+  };
+}
+
+function listResponse(rows: unknown[]) {
+  return apiResponse({
+    success: true,
+    result: rows,
+    result_info: {
+      count: rows.length,
+      page: 1,
+      per_page: 1000,
+      total_count: rows.length,
+      total_pages: 1,
+    },
+  });
+}
+
+function createdResponse(result: unknown) {
+  return apiResponse({ success: true, result });
+}
+
+function errorResponse(status: number, message: string, code = 1000) {
+  return apiResponse({ success: false, errors: [{ code, message }] }, status);
+}
+
+function postCalls(path: string) {
+  return fetchMock.mock.calls.filter(
+    ([url, init]) =>
+      (init as FetchInit | undefined)?.method === 'POST' &&
+      String(url) === `https://api.cloudflare.com/client/v4/accounts/${ACCOUNT_ID}/${path}`
+  );
+}
 
 describe('Cloudflare provisioning idempotency', () => {
   const originalAccountId = process.env.CLOUDFLARE_ACCOUNT_ID;
@@ -36,8 +70,10 @@ describe('Cloudflare provisioning idempotency', () => {
 
   beforeEach(() => {
     execaMock.mockReset();
-    delete process.env.CLOUDFLARE_ACCOUNT_ID;
-    delete process.env.CLOUDFLARE_API_TOKEN;
+    fetchMock.mockReset();
+    vi.stubGlobal('fetch', fetchMock);
+    process.env.CLOUDFLARE_ACCOUNT_ID = ACCOUNT_ID;
+    process.env.CLOUDFLARE_API_TOKEN = 'test-token';
     delete process.env.CLOUDFLARE_D1_API_TOKEN;
   });
 
@@ -54,13 +90,11 @@ describe('Cloudflare provisioning idempotency', () => {
   it('waits for a successful D1 create to become visible with the same provider ID', async () => {
     const createdId = '11111111-1111-4111-8111-111111111111';
     const onProviderIdentityIdentified = vi.fn(async () => undefined);
-    execaMock
-      .mockResolvedValueOnce(commandResult('[]'))
-      .mockResolvedValueOnce(commandResult(JSON.stringify({ uuid: createdId })))
-      .mockResolvedValueOnce(commandResult('[]'))
-      .mockResolvedValueOnce(
-        commandResult(JSON.stringify([{ name: 'test-authrim-core-db', uuid: createdId }]))
-      );
+    fetchMock
+      .mockResolvedValueOnce(listResponse([]))
+      .mockResolvedValueOnce(createdResponse({ uuid: createdId, name: 'test-authrim-core-db' }))
+      .mockResolvedValueOnce(listResponse([]))
+      .mockResolvedValueOnce(listResponse([{ name: 'test-authrim-core-db', uuid: createdId }]));
 
     await expect(
       createD1Database('test-authrim-core-db', undefined, { onProviderIdentityIdentified })
@@ -69,58 +103,112 @@ describe('Cloudflare provisioning idempotency', () => {
       name: 'test-authrim-core-db',
     });
     expect(onProviderIdentityIdentified).toHaveBeenCalledWith({ id: createdId });
-    expect(execaMock).toHaveBeenCalledTimes(4);
-    expect(
-      execaMock.mock.calls.filter(
-        (call) => (call[1] as string[]).slice(0, 3).join(' ') === 'wrangler d1 create'
-      )
-    ).toHaveLength(1);
-    expect(
-      execaMock.mock.calls.find(
-        (call) => (call[1] as string[]).slice(0, 3).join(' ') === 'wrangler d1 create'
-      )?.[2]
-    ).toEqual(expect.objectContaining({ timeout: 120_000 }));
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+    expect(postCalls('d1/database')).toHaveLength(1);
+    expect(JSON.parse(String((postCalls('d1/database')[0]?.[1] as FetchInit).body))).toEqual({
+      name: 'test-authrim-core-db',
+    });
+    expect(execaMock).not.toHaveBeenCalled();
   });
 
-  it('does not treat a timed-out create with a zero exit code as successful', async () => {
-    execaMock
-      .mockResolvedValueOnce(commandResult('[]'))
-      .mockResolvedValueOnce({ ...commandResult('partial Wrangler output'), timedOut: true });
+  it('sends the validated D1 jurisdiction or location hint in the create body', async () => {
+    const createdId = '12121212-1212-4121-8121-121212121212';
+    fetchMock.mockImplementation(async (_url: string | URL, init: FetchInit = {}) =>
+      init.method === 'POST'
+        ? createdResponse({ uuid: createdId })
+        : listResponse(
+            postCalls('d1/database').length > 0
+              ? [{ name: 'test-authrim-core-db', uuid: createdId }]
+              : []
+          )
+    );
+
+    await createD1Database('test-authrim-core-db', { location: 'apac', jurisdiction: 'eu' });
+    await createD1Database('test-authrim-core-db-2', { location: 'apac' }).catch(() => undefined);
+
+    const bodies = postCalls('d1/database').map((call) =>
+      JSON.parse(String((call[1] as FetchInit).body))
+    );
+    expect(bodies[0]).toEqual({ name: 'test-authrim-core-db', jurisdiction: 'eu' });
+    expect(bodies[1]).toEqual({ name: 'test-authrim-core-db-2', primary_location_hint: 'apac' });
+  });
+
+  it('does not treat a timed-out create as successful', async () => {
+    fetchMock
+      .mockResolvedValueOnce(listResponse([]))
+      .mockRejectedValueOnce(new Error('The operation was aborted due to timeout'));
 
     await expect(createD1Database('test-authrim-core-db')).rejects.toThrow(
       'creation outcome is ambiguous'
     );
-    expect(
-      execaMock.mock.calls.filter(
-        (call) => (call[1] as string[]).slice(0, 3).join(' ') === 'wrangler d1 create'
-      )
-    ).toHaveLength(1);
+    expect(postCalls('d1/database')).toHaveLength(1);
   });
 
   it('fails closed when an ambiguous D1 create returns no immutable ID', async () => {
-    execaMock
-      .mockResolvedValueOnce(commandResult('[]'))
+    fetchMock
+      .mockResolvedValueOnce(listResponse([]))
       .mockRejectedValueOnce(new Error('UND_ERR_SOCKET: response lost after commit'));
 
     await expect(createD1Database('test-authrim-core-db')).rejects.toThrow(
       'returned no immutable database ID'
     );
-    expect(
-      execaMock.mock.calls.filter(
-        (call) => (call[1] as string[]).slice(0, 3).join(' ') === 'wrangler d1 create'
-      )
-    ).toHaveLength(1);
-    expect(execaMock).toHaveBeenCalledTimes(2);
+    expect(postCalls('d1/database')).toHaveLength(1);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps a 5xx D1 create response ambiguous instead of replaying the POST', async () => {
+    const onCreateRejected = vi.fn();
+    fetchMock
+      .mockResolvedValueOnce(listResponse([]))
+      .mockResolvedValueOnce(errorResponse(503, 'Service unavailable'));
+
+    await expect(
+      createD1Database('test-authrim-core-db', undefined, { onCreateRejected })
+    ).rejects.toThrow('returned no immutable database ID');
+    expect(onCreateRejected).not.toHaveBeenCalled();
+    expect(postCalls('d1/database')).toHaveLength(1);
+  });
+
+  it('does not replay an ambiguous create because the resource name contains 429', async () => {
+    const onCreateRejected = vi.fn();
+    fetchMock.mockResolvedValueOnce(listResponse([])).mockResolvedValueOnce({
+      ok: false,
+      status: 503,
+      headers: new Headers(),
+      json: async () => {
+        throw new SyntaxError('Unexpected end of JSON input');
+      },
+    });
+
+    await expect(
+      createD1Database('test-429-authrim-core-db', undefined, { onCreateRejected })
+    ).rejects.toThrow();
+    expect(onCreateRejected).not.toHaveBeenCalled();
+    expect(postCalls('d1/database')).toHaveLength(1);
+  });
+
+  it('keeps a timed-out create ambiguous even when the resource name contains 429', async () => {
+    vi.useFakeTimers();
+    const onCreateRejected = vi.fn();
+    fetchMock
+      .mockResolvedValueOnce(listResponse([]))
+      .mockImplementationOnce(() => new Promise(() => {}));
+
+    const pending = createD1Database('test-429-authrim-core-db', undefined, { onCreateRejected });
+    const assertion = expect(pending).rejects.toThrow();
+    await vi.advanceTimersByTimeAsync(10 * 60 * 1000);
+    await assertion;
+    vi.useRealTimers();
+    expect(onCreateRejected).not.toHaveBeenCalled();
+    expect(postCalls('d1/database')).toHaveLength(1);
   });
 
   it('adopts an ambiguous D1 create only when the error carries the exact immutable ID', async () => {
     const createdId = '22222222-2222-4222-8222-222222222222';
-    execaMock
-      .mockResolvedValueOnce(commandResult('[]'))
+    fetchMock
+      .mockResolvedValueOnce(listResponse([]))
       .mockRejectedValueOnce(new Error(`UND_ERR_SOCKET after response {"uuid":"${createdId}"}`))
-      .mockResolvedValueOnce(
-        commandResult(JSON.stringify([{ name: 'test-authrim-core-db', uuid: createdId }]))
-      );
+      .mockResolvedValueOnce(listResponse([{ name: 'test-authrim-core-db', uuid: createdId }]));
 
     await expect(createD1Database('test-authrim-core-db')).resolves.toEqual({
       id: createdId,
@@ -131,50 +219,44 @@ describe('Cloudflare provisioning idempotency', () => {
   it('fails closed when D1 readback identity differs from a successful create response', async () => {
     const createdId = '33333333-3333-4333-8333-333333333333';
     const otherId = '44444444-4444-4444-8444-444444444444';
-    execaMock
-      .mockResolvedValueOnce(commandResult('[]'))
-      .mockResolvedValueOnce(commandResult(JSON.stringify({ uuid: createdId })))
-      .mockResolvedValueOnce(
-        commandResult(JSON.stringify([{ name: 'test-authrim-core-db', uuid: otherId }]))
-      );
+    fetchMock
+      .mockResolvedValueOnce(listResponse([]))
+      .mockResolvedValueOnce(createdResponse({ uuid: createdId }))
+      .mockResolvedValueOnce(listResponse([{ name: 'test-authrim-core-db', uuid: otherId }]));
 
     await expect(createD1Database('test-authrim-core-db')).rejects.toThrow(
       'does not match the provider create response'
     );
-    expect(execaMock).toHaveBeenCalledTimes(3);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 
-  it('does not name-adopt a D1 when successful create output omits its immutable ID', async () => {
-    execaMock
-      .mockResolvedValueOnce(commandResult('[]'))
-      .mockResolvedValueOnce(commandResult('Created database'));
+  it('does not name-adopt a D1 when a successful create response omits its immutable ID', async () => {
+    fetchMock
+      .mockResolvedValueOnce(listResponse([]))
+      .mockResolvedValueOnce(createdResponse({ name: 'test-authrim-core-db' }));
 
     await expect(createD1Database('test-authrim-core-db')).rejects.toThrow(
       'returned no immutable database ID'
     );
-    expect(execaMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
   it('does not return or recreate a successful D1 create that never becomes visible', async () => {
     const createdId = '55555555-5555-4555-8555-555555555555';
-    execaMock
-      .mockResolvedValueOnce(commandResult('[]'))
-      .mockResolvedValueOnce(commandResult(JSON.stringify({ uuid: createdId })))
-      .mockResolvedValue(commandResult('[]'));
+    fetchMock
+      .mockResolvedValueOnce(listResponse([]))
+      .mockResolvedValueOnce(createdResponse({ uuid: createdId }))
+      .mockResolvedValue(listResponse([]));
 
     await expect(createD1Database('test-authrim-core-db')).rejects.toThrow(
       'was not visible after creation (3 readback attempts)'
     );
-    expect(execaMock).toHaveBeenCalledTimes(5);
-    expect(
-      execaMock.mock.calls.filter(
-        (call) => (call[1] as string[]).slice(0, 3).join(' ') === 'wrangler d1 create'
-      )
-    ).toHaveLength(1);
+    expect(fetchMock).toHaveBeenCalledTimes(5);
+    expect(postCalls('d1/database')).toHaveLength(1);
   });
 
   it('never reissues an interrupted create_issued D1 mutation when inventory is absent', async () => {
-    execaMock.mockResolvedValue(commandResult('[]'));
+    fetchMock.mockResolvedValue(listResponse([]));
 
     await expect(
       createD1Database('test-authrim-core-db', undefined, {
@@ -182,95 +264,72 @@ describe('Cloudflare provisioning idempotency', () => {
         recordedState: 'create_issued',
       })
     ).rejects.toThrow('Setup will not reissue the create');
-    expect(execaMock).toHaveBeenCalledOnce();
-    expect(
-      execaMock.mock.calls.filter(
-        (call) => (call[1] as string[]).slice(0, 3).join(' ') === 'wrangler d1 create'
-      )
-    ).toHaveLength(0);
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(postCalls('d1/database')).toHaveLength(0);
   });
 
   it('checkpoints a definite D1 4xx rejection without readback retries', async () => {
     const onCreateRejected = vi.fn();
-    execaMock
-      .mockResolvedValueOnce(commandResult('[]'))
-      .mockResolvedValueOnce(commandResult('', 'HTTP status 403: forbidden', 1));
+    fetchMock
+      .mockResolvedValueOnce(listResponse([]))
+      .mockResolvedValueOnce(errorResponse(403, 'forbidden'));
 
     await expect(
       createD1Database('test-authrim-core-db', undefined, { onCreateRejected })
     ).rejects.toThrow('HTTP status 403: forbidden');
     expect(onCreateRejected).toHaveBeenCalledOnce();
-    expect(execaMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
   it('retries Cloudflare authentication code 10000 inside one D1 create attempt', async () => {
     const createdId = '66666666-6666-4666-8666-666666666666';
-    execaMock
-      .mockResolvedValueOnce(commandResult('[]'))
-      .mockResolvedValueOnce(commandResult('', WRANGLER_AUTH_ERROR, 1))
-      .mockResolvedValueOnce(WRANGLER_WHOAMI_RESULT)
-      .mockResolvedValueOnce(commandResult(JSON.stringify({ uuid: createdId })))
-      .mockResolvedValueOnce(
-        commandResult(JSON.stringify([{ name: 'test-authrim-core-db', uuid: createdId }]))
-      );
+    fetchMock
+      .mockResolvedValueOnce(listResponse([]))
+      .mockResolvedValueOnce(errorResponse(403, 'Authentication error', 10_000))
+      .mockResolvedValueOnce(createdResponse({ uuid: createdId }))
+      .mockResolvedValueOnce(listResponse([{ name: 'test-authrim-core-db', uuid: createdId }]));
 
     await expect(createD1Database('test-authrim-core-db')).resolves.toEqual({
       id: createdId,
       name: 'test-authrim-core-db',
     });
-    expect(
-      execaMock.mock.calls.filter(
-        (call) => (call[1] as string[]).slice(0, 3).join(' ') === 'wrangler d1 create'
-      )
-    ).toHaveLength(2);
-    expect(
-      execaMock.mock.calls.map((call) => (call[1] as string[]).slice(0, 3).join(' '))
-    ).toContain('wrangler whoami');
+    expect(postCalls('d1/database')).toHaveLength(2);
   });
 
   it('retries an explicit Cloudflare 429 as a definite non-commit create rejection', async () => {
     const createdId = '88888888-8888-4888-8888-888888888888';
-    execaMock
-      .mockResolvedValueOnce(commandResult('[]'))
-      .mockResolvedValueOnce(commandResult('', 'HTTP status 429: rate limit exceeded', 1))
-      .mockResolvedValueOnce(commandResult(JSON.stringify({ uuid: createdId })))
-      .mockResolvedValueOnce(
-        commandResult(JSON.stringify([{ name: 'test-authrim-core-db', uuid: createdId }]))
-      );
+    fetchMock
+      .mockResolvedValueOnce(listResponse([]))
+      .mockResolvedValueOnce(errorResponse(429, 'rate limit exceeded'))
+      .mockResolvedValueOnce(createdResponse({ uuid: createdId }))
+      .mockResolvedValueOnce(listResponse([{ name: 'test-authrim-core-db', uuid: createdId }]));
 
     await expect(createD1Database('test-authrim-core-db')).resolves.toEqual({
       id: createdId,
       name: 'test-authrim-core-db',
     });
-    expect(
-      execaMock.mock.calls.filter(
-        (call) => (call[1] as string[]).slice(0, 3).join(' ') === 'wrangler d1 create'
-      )
-    ).toHaveLength(2);
+    expect(postCalls('d1/database')).toHaveLength(2);
   });
 
   it('records exhausted authentication code 10000 as rejected and permits a later retry', async () => {
     const onCreateRejected = vi.fn();
-    const authFailure = commandResult('', WRANGLER_AUTH_ERROR, 1);
     const createdId = '77777777-7777-4777-8777-777777777777';
-    execaMock.mockResolvedValueOnce(commandResult('[]'));
+    fetchMock.mockResolvedValueOnce(listResponse([]));
     for (let attempt = 0; attempt < 8; attempt += 1) {
-      execaMock.mockResolvedValueOnce(authFailure);
-      if (attempt === 0) execaMock.mockResolvedValueOnce(WRANGLER_WHOAMI_RESULT);
+      fetchMock.mockResolvedValueOnce(errorResponse(403, 'Authentication error', 10_000));
     }
 
     await expect(
       createD1Database('test-authrim-core-db', undefined, { onCreateRejected })
     ).rejects.toThrow('Authentication error [code: 10000]');
     expect(onCreateRejected).toHaveBeenCalledOnce();
+    expect(postCalls('d1/database')).toHaveLength(8);
 
-    execaMock
+    fetchMock
       .mockReset()
-      .mockResolvedValueOnce(commandResult('[]'))
-      .mockResolvedValueOnce(commandResult(JSON.stringify({ uuid: createdId })))
-      .mockResolvedValueOnce(
-        commandResult(JSON.stringify([{ name: 'test-authrim-core-db', uuid: createdId }]))
-      );
+      .mockResolvedValueOnce(listResponse([]))
+      .mockResolvedValueOnce(createdResponse({ uuid: createdId }))
+      .mockResolvedValueOnce(listResponse([{ name: 'test-authrim-core-db', uuid: createdId }]));
 
     await expect(
       createD1Database('test-authrim-core-db', undefined, {
@@ -279,28 +338,38 @@ describe('Cloudflare provisioning idempotency', () => {
     ).resolves.toEqual({ id: createdId, name: 'test-authrim-core-db' });
   });
 
+  it('requires Cloudflare API credentials before any D1 create is issued', async () => {
+    delete process.env.CLOUDFLARE_API_TOKEN;
+    const onCreateRejected = vi.fn();
+
+    await expect(
+      createD1Database('test-authrim-core-db', undefined, { onCreateRejected })
+    ).rejects.toThrow('Cloudflare API credentials are unavailable for D1 database inventory');
+    expect(onCreateRejected).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(execaMock).not.toHaveBeenCalled();
+  });
+
   it('adopts an existing KV namespace without issuing another create', async () => {
-    execaMock.mockResolvedValueOnce(
-      commandResult(JSON.stringify([{ title: 'test-SETTINGS', id: 'a'.repeat(32) }]))
-    );
+    fetchMock.mockResolvedValueOnce(listResponse([{ title: 'test-SETTINGS', id: 'a'.repeat(32) }]));
 
     await expect(createKVNamespace('test-SETTINGS')).resolves.toEqual({
       id: 'a'.repeat(32),
       name: 'test-SETTINGS',
     });
-    expect(execaMock).toHaveBeenCalledOnce();
-    expect(execaMock.mock.calls[0]?.[1]).toEqual(['wrangler', 'kv', 'namespace', 'list']);
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(String(fetchMock.mock.calls[0]?.[0])).toContain(
+      `/accounts/${ACCOUNT_ID}/storage/kv/namespaces?`
+    );
   });
 
   it('rejects a pre-existing KV namespace during a fresh provisioning attempt', async () => {
-    execaMock.mockResolvedValueOnce(
-      commandResult(JSON.stringify([{ title: 'test-SETTINGS', id: 'a'.repeat(32) }]))
-    );
+    fetchMock.mockResolvedValueOnce(listResponse([{ title: 'test-SETTINGS', id: 'a'.repeat(32) }]));
 
     await expect(
       createKVNamespace('test-SETTINGS', false, { allowExisting: false })
     ).rejects.toThrow('already exists outside this provisioning attempt');
-    expect(execaMock).toHaveBeenCalledOnce();
+    expect(fetchMock).toHaveBeenCalledOnce();
   });
 
   it('authorizes adoption only for the exact resource checkpointed by this intent', () => {
@@ -447,34 +516,30 @@ describe('Cloudflare provisioning idempotency', () => {
       },
       resource
     );
-    execaMock.mockResolvedValueOnce(
-      commandResult(JSON.stringify([{ title: 'test-SETTINGS', id: 'foreign-id' }]))
-    );
+    fetchMock.mockResolvedValueOnce(listResponse([{ title: 'test-SETTINGS', id: 'foreign-id' }]));
 
     await expect(createKVNamespace(resource.name, false, policy)).rejects.toThrow(
       'already exists outside this provisioning attempt'
     );
-    expect(execaMock).toHaveBeenCalledOnce();
+    expect(fetchMock).toHaveBeenCalledOnce();
   });
 
   it('persists create-issued after absence verification and before the provider mutation', async () => {
     const events: string[] = [];
     let providerMutationCompleted = false;
-    execaMock.mockImplementation(async (_command, args: string[]) => {
-      if (args.slice(0, 4).join(' ') === 'wrangler kv namespace list') {
-        if (providerMutationCompleted) {
-          events.push('visibility_readback');
-          return commandResult(JSON.stringify([{ title: 'test-SETTINGS', id: 'c'.repeat(32) }]));
-        }
-        events.push('absence_verified');
-        return commandResult('[]');
-      }
-      if (args.slice(0, 4).join(' ') === 'wrangler kv namespace create') {
+    fetchMock.mockImplementation(async (_url: string | URL, init: FetchInit = {}) => {
+      if (init.method === 'POST') {
         events.push('provider_mutation');
+        expect(JSON.parse(String(init.body))).toEqual({ title: 'test-SETTINGS' });
         providerMutationCompleted = true;
-        return commandResult(JSON.stringify({ id: 'c'.repeat(32) }));
+        return createdResponse({ id: 'c'.repeat(32), title: 'test-SETTINGS' });
       }
-      throw new Error(`Unexpected command: ${args.join(' ')}`);
+      if (providerMutationCompleted) {
+        events.push('visibility_readback');
+        return listResponse([{ title: 'test-SETTINGS', id: 'c'.repeat(32) }]);
+      }
+      events.push('absence_verified');
+      return listResponse([]);
     });
 
     await expect(
@@ -496,10 +561,27 @@ describe('Cloudflare provisioning idempotency', () => {
       'provider_identified',
       'visibility_readback',
     ]);
+    expect(execaMock).not.toHaveBeenCalled();
+  });
+
+  it('creates a preview KV namespace with the Wrangler preview title', async () => {
+    const createdId = '9'.repeat(32);
+    fetchMock
+      .mockResolvedValueOnce(listResponse([]))
+      .mockResolvedValueOnce(createdResponse({ id: createdId, title: 'test-SETTINGS_preview' }))
+      .mockResolvedValueOnce(listResponse([{ title: 'test-SETTINGS_preview', id: createdId }]));
+
+    await expect(createKVNamespace('test-SETTINGS', true)).resolves.toEqual({
+      id: createdId,
+      name: 'test-SETTINGS_preview',
+    });
+    expect(
+      JSON.parse(String((postCalls('storage/kv/namespaces')[0]?.[1] as FetchInit).body))
+    ).toEqual({ title: 'test-SETTINGS_preview' });
   });
 
   it('never reissues an interrupted create_issued KV mutation when inventory is absent', async () => {
-    execaMock.mockResolvedValue(commandResult('[]'));
+    fetchMock.mockResolvedValue(listResponse([]));
 
     await expect(
       createKVNamespace('test-SETTINGS', false, {
@@ -507,22 +589,16 @@ describe('Cloudflare provisioning idempotency', () => {
         recordedState: 'create_issued',
       })
     ).rejects.toThrow('Setup will not reissue the create');
-    expect(execaMock).toHaveBeenCalledOnce();
-    expect(
-      execaMock.mock.calls.filter(
-        (call) => (call[1] as string[]).slice(0, 4).join(' ') === 'wrangler kv namespace create'
-      )
-    ).toHaveLength(0);
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(postCalls('storage/kv/namespaces')).toHaveLength(0);
   });
 
   it('resumes an identified KV only by its immutable ID and never issues create', async () => {
     const expectedId = 'e'.repeat(32);
-    execaMock
-      .mockResolvedValueOnce(commandResult('[]'))
-      .mockResolvedValueOnce(commandResult('[]'))
-      .mockResolvedValueOnce(
-        commandResult(JSON.stringify([{ title: 'test-SETTINGS', id: expectedId }]))
-      );
+    fetchMock
+      .mockResolvedValueOnce(listResponse([]))
+      .mockResolvedValueOnce(listResponse([]))
+      .mockResolvedValueOnce(listResponse([{ title: 'test-SETTINGS', id: expectedId }]));
 
     await expect(
       createKVNamespace('test-SETTINGS', false, {
@@ -531,15 +607,11 @@ describe('Cloudflare provisioning idempotency', () => {
         expectedExistingId: expectedId,
       })
     ).resolves.toEqual({ id: expectedId, name: 'test-SETTINGS' });
-    expect(
-      execaMock.mock.calls.filter(
-        (call) => (call[1] as string[]).slice(0, 4).join(' ') === 'wrangler kv namespace create'
-      )
-    ).toHaveLength(0);
+    expect(postCalls('storage/kv/namespaces')).toHaveLength(0);
   });
 
   it('does not recreate a resource checkpointed created when provider inventory is missing', async () => {
-    execaMock.mockResolvedValueOnce(commandResult('[]'));
+    fetchMock.mockResolvedValueOnce(listResponse([]));
 
     await expect(
       createKVNamespace('test-SETTINGS', false, {
@@ -548,20 +620,19 @@ describe('Cloudflare provisioning idempotency', () => {
         expectedExistingId: 'namespace-recorded',
       })
     ).rejects.toThrow('recorded by provisioning is missing');
-    expect(execaMock).toHaveBeenCalledOnce();
+    expect(fetchMock).toHaveBeenCalledOnce();
   });
 
   it.each([
     '409 already exists',
-    'HTTP status 409: already exists',
     'A resource with that name already exists',
     'Resource name already in use',
     'status code: 409 name conflict',
   ])('revokes adoption authority after a deterministic create race: %s', async (message) => {
     const events: string[] = [];
-    execaMock
-      .mockResolvedValueOnce(commandResult('[]'))
-      .mockResolvedValueOnce(commandResult('', message, 1));
+    fetchMock
+      .mockResolvedValueOnce(listResponse([]))
+      .mockResolvedValueOnce(errorResponse(409, message));
 
     await expect(
       createKVNamespace('test-SETTINGS', false, {
@@ -579,10 +650,10 @@ describe('Cloudflare provisioning idempotency', () => {
 
   it('keeps a generic provider 409 ambiguous when it has no explicit name-collision evidence', async () => {
     const onCreateRejected = vi.fn();
-    execaMock
-      .mockResolvedValueOnce(commandResult('[]'))
-      .mockResolvedValueOnce(commandResult('', 'status code: 409 resource conflict', 1))
-      .mockResolvedValue(commandResult('[]'));
+    fetchMock
+      .mockResolvedValueOnce(listResponse([]))
+      .mockResolvedValueOnce(errorResponse(409, 'resource conflict'))
+      .mockResolvedValue(listResponse([]));
 
     await expect(
       createKVNamespace('test-SETTINGS', false, {
@@ -592,18 +663,14 @@ describe('Cloudflare provisioning idempotency', () => {
     ).rejects.toThrow('returned no immutable namespace ID');
 
     expect(onCreateRejected).not.toHaveBeenCalled();
-    expect(
-      execaMock.mock.calls.filter(
-        (call) => (call[1] as string[]).slice(0, 4).join(' ') === 'wrangler kv namespace create'
-      )
-    ).toHaveLength(1);
+    expect(postCalls('storage/kv/namespaces')).toHaveLength(1);
   });
 
   it('does not adopt another actor resource after an explicit name collision', async () => {
     const events: string[] = [];
-    execaMock
-      .mockResolvedValueOnce(commandResult('[]'))
-      .mockResolvedValueOnce(commandResult('', 'A namespace with that name already exists', 1));
+    fetchMock
+      .mockResolvedValueOnce(listResponse([]))
+      .mockResolvedValueOnce(errorResponse(400, 'A namespace with that name already exists'));
 
     await expect(
       createKVNamespace('test-SETTINGS', false, {
@@ -617,9 +684,7 @@ describe('Cloudflare provisioning idempotency', () => {
       })
     ).rejects.toThrow('already exists');
 
-    execaMock.mockResolvedValueOnce(
-      commandResult(JSON.stringify([{ title: 'test-SETTINGS', id: 'a'.repeat(32) }]))
-    );
+    fetchMock.mockResolvedValueOnce(listResponse([{ title: 'test-SETTINGS', id: 'a'.repeat(32) }]));
     await expect(
       createKVNamespace('test-SETTINGS', false, {
         allowExisting: false,
@@ -628,21 +693,15 @@ describe('Cloudflare provisioning idempotency', () => {
     ).rejects.toThrow('already exists outside this provisioning attempt');
 
     expect(events).toEqual(['create_issued', 'create_rejected']);
-    expect(
-      execaMock.mock.calls.filter(
-        (call) => (call[1] as string[]).slice(0, 4).join(' ') === 'wrangler kv namespace create'
-      )
-    ).toHaveLength(1);
+    expect(postCalls('storage/kv/namespaces')).toHaveLength(1);
   });
 
   it('does not mistake a numeric resource name for an HTTP 5xx response', async () => {
     const events: string[] = [];
-    execaMock
-      .mockResolvedValueOnce(commandResult('[]'))
-      .mockResolvedValueOnce(commandResult('', 'permission denied for test-500-SETTINGS', 1))
-      .mockResolvedValueOnce(
-        commandResult(JSON.stringify([{ title: 'test-500-SETTINGS', id: 'f'.repeat(32) }]))
-      );
+    fetchMock
+      .mockResolvedValueOnce(listResponse([]))
+      .mockResolvedValueOnce(errorResponse(403, 'permission denied for test-500-SETTINGS'))
+      .mockResolvedValueOnce(listResponse([{ title: 'test-500-SETTINGS', id: 'f'.repeat(32) }]));
 
     await expect(
       createKVNamespace('test-500-SETTINGS', false, {
@@ -656,7 +715,7 @@ describe('Cloudflare provisioning idempotency', () => {
       })
     ).rejects.toThrow('permission denied for test-500-SETTINGS');
     expect(events).toEqual(['create_issued', 'create_rejected']);
-    expect(execaMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
   it('keeps generated setup tokens out of process arguments and removes the private file', async () => {
@@ -685,13 +744,11 @@ describe('Cloudflare provisioning idempotency', () => {
 
   it('adopts a KV namespace when the create response is lost after commit', async () => {
     const createdId = 'b'.repeat(32);
-    execaMock
-      .mockResolvedValueOnce(commandResult('[]'))
-      .mockResolvedValueOnce(commandResult('', `network response lost {"id":"${createdId}"}`, 1))
-      .mockResolvedValueOnce(commandResult('[]'))
-      .mockResolvedValueOnce(
-        commandResult(JSON.stringify([{ title: 'test-SETTINGS', id: createdId }]))
-      );
+    fetchMock
+      .mockResolvedValueOnce(listResponse([]))
+      .mockRejectedValueOnce(new Error(`network response lost {"id":"${createdId}"}`))
+      .mockResolvedValueOnce(listResponse([]))
+      .mockResolvedValueOnce(listResponse([{ title: 'test-SETTINGS', id: createdId }]));
 
     await expect(
       createKVNamespace('test-SETTINGS', false, { allowExisting: false })
@@ -699,76 +756,60 @@ describe('Cloudflare provisioning idempotency', () => {
       id: createdId,
       name: 'test-SETTINGS',
     });
-    expect(execaMock).toHaveBeenCalledTimes(4);
-    expect(
-      execaMock.mock.calls.filter(
-        (call) => (call[1] as string[]).slice(0, 4).join(' ') === 'wrangler kv namespace create'
-      )
-    ).toHaveLength(1);
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+    expect(postCalls('storage/kv/namespaces')).toHaveLength(1);
   });
 
   it('waits for a successful KV create to become visible with the same provider ID', async () => {
     const createdId = 'd'.repeat(32);
-    execaMock
-      .mockResolvedValueOnce(commandResult('[]'))
-      .mockResolvedValueOnce(commandResult(JSON.stringify({ id: createdId })))
-      .mockResolvedValueOnce(commandResult('[]'))
-      .mockResolvedValueOnce(
-        commandResult(JSON.stringify([{ title: 'test-SETTINGS', id: createdId }]))
-      );
+    fetchMock
+      .mockResolvedValueOnce(listResponse([]))
+      .mockResolvedValueOnce(createdResponse({ id: createdId, title: 'test-SETTINGS' }))
+      .mockResolvedValueOnce(listResponse([]))
+      .mockResolvedValueOnce(listResponse([{ title: 'test-SETTINGS', id: createdId }]));
 
     await expect(createKVNamespace('test-SETTINGS')).resolves.toEqual({
       id: createdId,
       name: 'test-SETTINGS',
     });
-    expect(execaMock).toHaveBeenCalledTimes(4);
-    expect(
-      execaMock.mock.calls.filter(
-        (call) => (call[1] as string[]).slice(0, 4).join(' ') === 'wrangler kv namespace create'
-      )
-    ).toHaveLength(1);
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+    expect(postCalls('storage/kv/namespaces')).toHaveLength(1);
   });
 
   it('fails closed when KV readback identity differs from a successful create response', async () => {
-    execaMock
-      .mockResolvedValueOnce(commandResult('[]'))
-      .mockResolvedValueOnce(commandResult(JSON.stringify({ id: 'd'.repeat(32) })))
-      .mockResolvedValueOnce(
-        commandResult(JSON.stringify([{ title: 'test-SETTINGS', id: 'e'.repeat(32) }]))
-      );
+    fetchMock
+      .mockResolvedValueOnce(listResponse([]))
+      .mockResolvedValueOnce(createdResponse({ id: 'd'.repeat(32) }))
+      .mockResolvedValueOnce(listResponse([{ title: 'test-SETTINGS', id: 'e'.repeat(32) }]));
 
     await expect(createKVNamespace('test-SETTINGS')).rejects.toThrow(
       'does not match the provider create response'
     );
-    expect(execaMock).toHaveBeenCalledTimes(3);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 
-  it('does not name-adopt a KV namespace when successful output omits its immutable ID', async () => {
-    execaMock
-      .mockResolvedValueOnce(commandResult('[]'))
-      .mockResolvedValueOnce(commandResult('Created namespace'));
+  it('does not name-adopt a KV namespace when a successful response omits its immutable ID', async () => {
+    fetchMock
+      .mockResolvedValueOnce(listResponse([]))
+      .mockResolvedValueOnce(createdResponse({ title: 'test-SETTINGS' }));
 
     await expect(createKVNamespace('test-SETTINGS')).rejects.toThrow(
       'returned no immutable namespace ID'
     );
-    expect(execaMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
   it('does not return or recreate a successful KV create that never becomes visible', async () => {
-    execaMock
-      .mockResolvedValueOnce(commandResult('[]'))
-      .mockResolvedValueOnce(commandResult(JSON.stringify({ id: 'f'.repeat(32) })))
-      .mockResolvedValue(commandResult('[]'));
+    fetchMock
+      .mockResolvedValueOnce(listResponse([]))
+      .mockResolvedValueOnce(createdResponse({ id: 'f'.repeat(32) }))
+      .mockResolvedValue(listResponse([]));
 
     await expect(createKVNamespace('test-SETTINGS')).rejects.toThrow(
       'was not visible after creation (3 readback attempts)'
     );
-    expect(execaMock).toHaveBeenCalledTimes(5);
-    expect(
-      execaMock.mock.calls.filter(
-        (call) => (call[1] as string[]).slice(0, 4).join(' ') === 'wrangler kv namespace create'
-      )
-    ).toHaveLength(1);
+    expect(fetchMock).toHaveBeenCalledTimes(5);
+    expect(postCalls('storage/kv/namespaces')).toHaveLength(1);
   });
 
   it.each([
@@ -778,20 +819,20 @@ describe('Cloudflare provisioning idempotency', () => {
     'ECONNABORTED',
     'write EPIPE',
   ])('fails closed when a KV transport failure has no immutable ID: %s', async (transportError) => {
-    execaMock
-      .mockResolvedValueOnce(commandResult('[]'))
+    fetchMock
+      .mockResolvedValueOnce(listResponse([]))
       .mockRejectedValueOnce(new Error(transportError));
 
     await expect(
       createKVNamespace('test-SETTINGS', false, { allowExisting: false })
     ).rejects.toThrow('returned no immutable namespace ID');
-    expect(execaMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
   it('leaves an ambiguous create_issued checkpoint for explicit recovery', async () => {
     const onCreateRejected = vi.fn();
-    execaMock
-      .mockResolvedValueOnce(commandResult('[]'))
+    fetchMock
+      .mockResolvedValueOnce(listResponse([]))
       .mockRejectedValueOnce(new Error('UND_ERR_SOCKET: other side closed'));
 
     await expect(
@@ -802,22 +843,22 @@ describe('Cloudflare provisioning idempotency', () => {
     ).rejects.toThrow('returned no immutable namespace ID');
 
     expect(onCreateRejected).not.toHaveBeenCalled();
-    expect(execaMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
   it('preserves a real KV create failure when inventory confirms absence', async () => {
-    execaMock
-      .mockResolvedValueOnce(commandResult('[]'))
-      .mockResolvedValueOnce(commandResult('', 'permission denied', 1))
-      .mockResolvedValueOnce(commandResult('[]'));
+    fetchMock
+      .mockResolvedValueOnce(listResponse([]))
+      .mockResolvedValueOnce(errorResponse(403, 'permission denied'))
+      .mockResolvedValueOnce(listResponse([]));
 
     await expect(createKVNamespace('test-SETTINGS')).rejects.toThrow('permission denied');
-    expect(execaMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
   it('adopts an existing Queue without issuing another create', async () => {
-    execaMock.mockResolvedValueOnce(
-      commandResult(JSON.stringify([{ queue_name: 'test-audit-queue', queue_id: 'queue-1' }]))
+    fetchMock.mockResolvedValueOnce(
+      listResponse([{ queue_name: 'test-audit-queue', queue_id: 'queue-1' }])
     );
 
     await expect(createQueue('test-audit-queue')).resolves.toEqual({
@@ -825,30 +866,40 @@ describe('Cloudflare provisioning idempotency', () => {
       name: 'test-audit-queue',
       providerId: 'queue-1',
     });
-    expect(execaMock).toHaveBeenCalledOnce();
+    expect(fetchMock).toHaveBeenCalledOnce();
   });
 
   it('rejects a pre-existing Queue during a fresh provisioning attempt', async () => {
-    execaMock.mockResolvedValueOnce(
-      commandResult(JSON.stringify([{ queue_name: 'test-audit-queue', queue_id: 'queue-1' }]))
+    fetchMock.mockResolvedValueOnce(
+      listResponse([{ queue_name: 'test-audit-queue', queue_id: 'queue-1' }])
     );
 
     await expect(createQueue('test-audit-queue', { allowExisting: false })).rejects.toThrow(
       'already exists outside this provisioning attempt'
     );
-    expect(execaMock).toHaveBeenCalledOnce();
+    expect(fetchMock).toHaveBeenCalledOnce();
   });
 
   it('never falls back to Wrangler when a Queue inventory is pinned to one account', async () => {
+    delete process.env.CLOUDFLARE_ACCOUNT_ID;
+    delete process.env.CLOUDFLARE_API_TOKEN;
     await expect(
       listQueues({ accountId: '0123456789abcdef0123456789abcdef', requireIds: true })
     ).rejects.toThrow('Pinned Cloudflare Queue inventory is unavailable');
     expect(execaMock).not.toHaveBeenCalled();
   });
 
+  it('requires Cloudflare API credentials for an unpinned Queue inventory', async () => {
+    delete process.env.CLOUDFLARE_ACCOUNT_ID;
+    delete process.env.CLOUDFLARE_API_TOKEN;
+    await expect(listQueues({ requireIds: true })).rejects.toThrow(
+      'Cloudflare API credentials are unavailable for Queue inventory'
+    );
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(execaMock).not.toHaveBeenCalled();
+  });
+
   it('creates a Queue through the REST API and pins the returned queue_id', async () => {
-    process.env.CLOUDFLARE_ACCOUNT_ID = '0123456789abcdef0123456789abcdef';
-    process.env.CLOUDFLARE_API_TOKEN = 'test-token';
     let queueExists = false;
     let createAttempts = 0;
     const fetch = vi.fn(async (_rawUrl: string | URL, init: FetchInit = {}) => {
@@ -914,8 +965,6 @@ describe('Cloudflare provisioning idempotency', () => {
   });
 
   it('allows a Queue create response to outlast the default 30-second API deadline', async () => {
-    process.env.CLOUDFLARE_ACCOUNT_ID = '0123456789abcdef0123456789abcdef';
-    process.env.CLOUDFLARE_API_TOKEN = 'test-token';
     let queueExists = false;
     const fetchMock = vi.fn(async (_rawUrl: string | URL, init: FetchInit = {}) => {
       if (init.method === 'POST') {
@@ -957,9 +1006,24 @@ describe('Cloudflare provisioning idempotency', () => {
     expect(fetchMock.mock.calls.filter((call) => call[1]?.method === 'POST')).toHaveLength(1);
   });
 
+  it('allows a KV create response to outlast the default 30-second API deadline', async () => {
+    let namespaceExists = false;
+    fetchMock.mockImplementation(async (_rawUrl: string | URL, init: FetchInit = {}) => {
+      if (init.method === 'POST') {
+        await new Promise((resolve) => setTimeout(resolve, 80));
+        namespaceExists = true;
+        return createdResponse({ id: 'a'.repeat(32), title: 'test-SETTINGS' });
+      }
+      return listResponse(namespaceExists ? [{ title: 'test-SETTINGS', id: 'a'.repeat(32) }] : []);
+    });
+
+    await expect(
+      createKVNamespace('test-SETTINGS', false, { allowExisting: false })
+    ).resolves.toEqual({ id: 'a'.repeat(32), name: 'test-SETTINGS' });
+    expect(postCalls('storage/kv/namespaces')).toHaveLength(1);
+  });
+
   it('reports the original Queue transport failure when its create response has no ID', async () => {
-    process.env.CLOUDFLARE_ACCOUNT_ID = '0123456789abcdef0123456789abcdef';
-    process.env.CLOUDFLARE_API_TOKEN = 'test-token';
     const fetchMock = vi.fn(async (_rawUrl: string | URL, init: FetchInit = {}) => {
       if (init.method === 'POST') throw new Error('fetch failed');
       return new Response(
@@ -979,21 +1043,10 @@ describe('Cloudflare provisioning idempotency', () => {
     expect(fetchMock.mock.calls.filter((call) => call[1]?.method === 'POST')).toHaveLength(1);
   });
 
-  it('fails closed when Wrangler stderr claims a Queue ID after a lost create response', async () => {
-    execaMock
-      .mockResolvedValueOnce(commandResult('[]'))
-      .mockResolvedValueOnce(commandResult('', '503 response lost {"queue_id":"queue-2"}', 1));
-
-    await expect(createQueue('test-audit-queue', { allowExisting: false })).rejects.toThrow(
-      'returned no immutable queue ID'
-    );
-    expect(execaMock).toHaveBeenCalledTimes(2);
-  });
-
   it('never checkpoints a generic request ID from an ambiguous Queue error', async () => {
-    execaMock
-      .mockResolvedValueOnce(commandResult('[]'))
-      .mockResolvedValueOnce(commandResult('', 'HTTP status 503: {"id":"request-or-ray-id"}', 1));
+    fetchMock
+      .mockResolvedValueOnce(listResponse([]))
+      .mockResolvedValueOnce(errorResponse(503, '{"id":"request-or-ray-id"}'));
     const onProviderIdentityIdentified = vi.fn(async () => undefined);
 
     await expect(
@@ -1006,26 +1059,22 @@ describe('Cloudflare provisioning idempotency', () => {
   });
 
   it('fails closed when a lost Queue create response has no immutable ID', async () => {
-    execaMock
-      .mockResolvedValueOnce(commandResult('[]'))
-      .mockResolvedValueOnce(commandResult('', 'HTTP status 503: response lost', 1));
+    fetchMock
+      .mockResolvedValueOnce(listResponse([]))
+      .mockResolvedValueOnce(errorResponse(503, 'response lost'));
 
     await expect(createQueue('test-audit-queue', { allowExisting: false })).rejects.toThrow(
       'returned no immutable queue ID'
     );
-    expect(
-      execaMock.mock.calls.filter(
-        (call) => (call[1] as string[]).slice(0, 3).join(' ') === 'wrangler queues create'
-      )
-    ).toHaveLength(1);
-    expect(execaMock).toHaveBeenCalledTimes(2);
+    expect(postCalls('queues')).toHaveLength(1);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
   it('does not adopt another actor Queue after an explicit create-name collision', async () => {
     const events: string[] = [];
-    execaMock
-      .mockResolvedValueOnce(commandResult('[]'))
-      .mockResolvedValueOnce(commandResult('', 'Queue name already in use', 1));
+    fetchMock
+      .mockResolvedValueOnce(listResponse([]))
+      .mockResolvedValueOnce(errorResponse(409, 'Queue name already in use'));
 
     await expect(
       createQueue('test-audit-queue', {
@@ -1039,8 +1088,8 @@ describe('Cloudflare provisioning idempotency', () => {
       })
     ).rejects.toThrow('already in use');
 
-    execaMock.mockResolvedValueOnce(
-      commandResult(JSON.stringify([{ queue_name: 'test-audit-queue', queue_id: 'queue-other' }]))
+    fetchMock.mockResolvedValueOnce(
+      listResponse([{ queue_name: 'test-audit-queue', queue_id: 'queue-other' }])
     );
     await expect(
       createQueue('test-audit-queue', {
@@ -1050,30 +1099,30 @@ describe('Cloudflare provisioning idempotency', () => {
     ).rejects.toThrow('already exists outside this provisioning attempt');
 
     expect(events).toEqual(['create_issued', 'create_rejected']);
-    expect(
-      execaMock.mock.calls.filter(
-        (call) => (call[1] as string[]).slice(0, 3).join(' ') === 'wrangler queues create'
-      )
-    ).toHaveLength(1);
+    expect(postCalls('queues')).toHaveLength(1);
   });
 
   it('fails Queue provisioning immediately on a deterministic provider error', async () => {
-    execaMock
-      .mockResolvedValueOnce(commandResult('[]'))
-      .mockResolvedValueOnce(commandResult('', '403 missing queue permission', 1))
-      .mockResolvedValueOnce(commandResult('[]'));
+    fetchMock
+      .mockResolvedValueOnce(listResponse([]))
+      .mockResolvedValueOnce(errorResponse(403, 'missing queue permission'))
+      .mockResolvedValueOnce(listResponse([]));
 
-    await expect(createQueue('test-audit-queue')).rejects.toThrow('403 missing queue permission');
-    expect(execaMock).toHaveBeenCalledTimes(2);
+    await expect(createQueue('test-audit-queue')).rejects.toThrow(
+      'HTTP status 403: missing queue permission'
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
   it('requires a newly created Queue to become visible before returning it', async () => {
-    execaMock
-      .mockResolvedValueOnce(commandResult('[]'))
-      .mockResolvedValueOnce(commandResult(JSON.stringify({ id: 'queue-3' })))
-      .mockResolvedValueOnce(commandResult('[]'))
+    fetchMock
+      .mockResolvedValueOnce(listResponse([]))
       .mockResolvedValueOnce(
-        commandResult(JSON.stringify([{ queue_name: 'test-audit-queue', queue_id: 'queue-3' }]))
+        createdResponse({ queue_name: 'test-audit-queue', queue_id: 'queue-3' })
+      )
+      .mockResolvedValueOnce(listResponse([]))
+      .mockResolvedValueOnce(
+        listResponse([{ queue_name: 'test-audit-queue', queue_id: 'queue-3' }])
       );
 
     await expect(createQueue('test-audit-queue')).resolves.toEqual({
@@ -1081,11 +1130,11 @@ describe('Cloudflare provisioning idempotency', () => {
       name: 'test-audit-queue',
       providerId: 'queue-3',
     });
-    expect(execaMock).toHaveBeenCalledTimes(4);
+    expect(fetchMock).toHaveBeenCalledTimes(4);
   });
 
   it('never reissues an interrupted create_issued Queue mutation when inventory is absent', async () => {
-    execaMock.mockResolvedValue(commandResult('[]'));
+    fetchMock.mockResolvedValue(listResponse([]));
 
     await expect(
       createQueue('test-audit-queue', {
@@ -1093,17 +1142,13 @@ describe('Cloudflare provisioning idempotency', () => {
         recordedState: 'create_issued',
       })
     ).rejects.toThrow('Setup will not reissue the create');
-    expect(execaMock).toHaveBeenCalledOnce();
-    expect(
-      execaMock.mock.calls.filter(
-        (call) => (call[1] as string[]).slice(0, 3).join(' ') === 'wrangler queues create'
-      )
-    ).toHaveLength(0);
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(postCalls('queues')).toHaveLength(0);
   });
 
   it('rejects a Queue whose known provider ID differs from the recorded checkpoint', async () => {
-    execaMock.mockResolvedValueOnce(
-      commandResult(JSON.stringify([{ queue_name: 'test-audit-queue', queue_id: 'queue-other' }]))
+    fetchMock.mockResolvedValueOnce(
+      listResponse([{ queue_name: 'test-audit-queue', queue_id: 'queue-other' }])
     );
 
     await expect(
@@ -1113,27 +1158,12 @@ describe('Cloudflare provisioning idempotency', () => {
         expectedExistingId: 'queue-recorded',
       })
     ).rejects.toThrow('does not match the recorded provisioning resource');
-    expect(execaMock).toHaveBeenCalledOnce();
+    expect(fetchMock).toHaveBeenCalledOnce();
   });
 
-  it('uses REST identity proof to resume Queue provisioning when Wrangler omits IDs', async () => {
-    process.env.CLOUDFLARE_ACCOUNT_ID = 'account-id';
-    process.env.CLOUDFLARE_API_TOKEN = 'api-token';
-    execaMock.mockResolvedValueOnce(
-      commandResult(JSON.stringify([{ queue_name: 'test-audit-queue' }]))
-    );
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue(
-        new Response(
-          JSON.stringify({
-            success: true,
-            result: [{ queue_name: 'test-audit-queue', queue_id: 'queue-recorded' }],
-            result_info: { page: 1, per_page: 1000, total_count: 1, total_pages: 1 },
-          }),
-          { status: 200, headers: { 'content-type': 'application/json' } }
-        )
-      )
+  it('uses REST identity proof to resume Queue provisioning', async () => {
+    fetchMock.mockResolvedValue(
+      listResponse([{ queue_name: 'test-audit-queue', queue_id: 'queue-recorded' }])
     );
 
     await expect(
@@ -1151,23 +1181,8 @@ describe('Cloudflare provisioning idempotency', () => {
   });
 
   it('rejects Queue provisioning resume when REST proves a replacement immutable ID', async () => {
-    process.env.CLOUDFLARE_ACCOUNT_ID = 'account-id';
-    process.env.CLOUDFLARE_API_TOKEN = 'api-token';
-    execaMock.mockResolvedValueOnce(
-      commandResult(JSON.stringify([{ queue_name: 'test-audit-queue' }]))
-    );
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue(
-        new Response(
-          JSON.stringify({
-            success: true,
-            result: [{ queue_name: 'test-audit-queue', queue_id: 'queue-replacement' }],
-            result_info: { page: 1, per_page: 1000, total_count: 1, total_pages: 1 },
-          }),
-          { status: 200, headers: { 'content-type': 'application/json' } }
-        )
-      )
+    fetchMock.mockResolvedValue(
+      listResponse([{ queue_name: 'test-audit-queue', queue_id: 'queue-replacement' }])
     );
 
     await expect(
@@ -1180,39 +1195,20 @@ describe('Cloudflare provisioning idempotency', () => {
     expect(execaMock).not.toHaveBeenCalled();
   });
 
-  it('uses the Cloudflare API when Wrangler Queue inventory omits immutable IDs', async () => {
-    process.env.CLOUDFLARE_ACCOUNT_ID = 'account-id';
-    process.env.CLOUDFLARE_API_TOKEN = 'api-token';
-    execaMock.mockResolvedValueOnce(
-      commandResult(JSON.stringify([{ queue_name: 'test-audit-queue' }]))
+  it('reads the Queue inventory from the Cloudflare API', async () => {
+    fetchMock.mockResolvedValue(
+      listResponse([{ queue_name: 'test-audit-queue', queue_id: 'queue-api-id' }])
     );
-    const fetchMock = vi.fn().mockResolvedValue(
-      new Response(
-        JSON.stringify({
-          success: true,
-          result: [{ queue_name: 'test-audit-queue', queue_id: 'queue-api-id' }],
-          result_info: { page: 1, per_page: 1000, total_count: 1, total_pages: 1 },
-        }),
-        { status: 200, headers: { 'content-type': 'application/json' } }
-      )
-    );
-    vi.stubGlobal('fetch', fetchMock);
 
     await expect(listQueues({ strictOutput: true, requireIds: true })).resolves.toEqual([
       { name: 'test-audit-queue', id: 'queue-api-id' },
     ]);
     expect(fetchMock).toHaveBeenCalledOnce();
+    expect(execaMock).not.toHaveBeenCalled();
   });
 
-  it('uses the complete paginated API inventory even when Wrangler page one has IDs', async () => {
-    process.env.CLOUDFLARE_ACCOUNT_ID = 'account-id';
-    process.env.CLOUDFLARE_API_TOKEN = 'api-token';
-    execaMock.mockResolvedValue(
-      commandResult(
-        JSON.stringify([{ queue_name: 'page-one-queue', queue_id: 'wrangler-page-one-id' }])
-      )
-    );
-    const fetchMock = vi.fn(async (input: string | URL | Request) => {
+  it('uses the complete paginated API inventory', async () => {
+    fetchMock.mockImplementation(async (input: string | URL | Request) => {
       const url = new URL(typeof input === 'string' || input instanceof URL ? input : input.url);
       const page = Number(url.searchParams.get('page'));
       return new Response(
@@ -1234,7 +1230,6 @@ describe('Cloudflare provisioning idempotency', () => {
         { status: 200, headers: { 'content-type': 'application/json' } }
       );
     });
-    vi.stubGlobal('fetch', fetchMock);
 
     await expect(listQueues({ strictOutput: true, requireIds: true })).resolves.toEqual([
       { name: 'page-one-queue', id: 'queue-api-1' },
@@ -1244,25 +1239,8 @@ describe('Cloudflare provisioning idempotency', () => {
     expect(execaMock).not.toHaveBeenCalled();
   });
 
-  it('fails an identity-required Queue inventory when every provider path omits IDs', async () => {
-    process.env.CLOUDFLARE_ACCOUNT_ID = 'account-id';
-    process.env.CLOUDFLARE_API_TOKEN = 'api-token';
-    execaMock.mockResolvedValueOnce(
-      commandResult(JSON.stringify([{ queue_name: 'test-audit-queue' }]))
-    );
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue(
-        new Response(
-          JSON.stringify({
-            success: true,
-            result: [{ queue_name: 'test-audit-queue' }],
-            result_info: { page: 1, per_page: 1000, total_count: 1, total_pages: 1 },
-          }),
-          { status: 200, headers: { 'content-type': 'application/json' } }
-        )
-      )
-    );
+  it('fails an identity-required Queue inventory when the provider omits IDs', async () => {
+    fetchMock.mockResolvedValue(listResponse([{ queue_name: 'test-audit-queue' }]));
 
     await expect(listQueues({ strictOutput: true, requireIds: true })).rejects.toThrow(
       'Cloudflare API Queue inventory omitted immutable Queue IDs'
@@ -1270,31 +1248,11 @@ describe('Cloudflare provisioning idempotency', () => {
   });
 
   it('fails an identity-required Queue inventory with duplicate names or IDs', async () => {
-    process.env.CLOUDFLARE_ACCOUNT_ID = 'account-id';
-    process.env.CLOUDFLARE_API_TOKEN = 'api-token';
-    execaMock.mockResolvedValueOnce(
-      commandResult(
-        JSON.stringify([
-          { queue_name: 'test-audit-queue', queue_id: 'queue-wrangler-a' },
-          { queue_name: 'test-audit-queue', queue_id: 'queue-wrangler-b' },
-        ])
-      )
-    );
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue(
-        new Response(
-          JSON.stringify({
-            success: true,
-            result: [
-              { queue_name: 'test-audit-queue', queue_id: 'queue-api-shared' },
-              { queue_name: 'test-other-queue', queue_id: 'queue-api-shared' },
-            ],
-            result_info: { page: 1, per_page: 1000, total_count: 2, total_pages: 1 },
-          }),
-          { status: 200, headers: { 'content-type': 'application/json' } }
-        )
-      )
+    fetchMock.mockResolvedValue(
+      listResponse([
+        { queue_name: 'test-audit-queue', queue_id: 'queue-api-shared' },
+        { queue_name: 'test-other-queue', queue_id: 'queue-api-shared' },
+      ])
     );
 
     await expect(listQueues({ strictOutput: true, requireIds: true })).rejects.toThrow(

@@ -94,6 +94,8 @@ const D1_MIGRATION_AUTH_MAX_ATTEMPTS = 8;
 // Queue creation can take longer than the default API read deadline. Aborting a POST after
 // Cloudflare commits it loses the queue_id needed to safely resume provisioning.
 const CLOUDFLARE_QUEUE_CREATE_TIMEOUT_MS = 120_000;
+// Same deadline for other REST creates (D1, KV, R2); it matches the former Wrangler create timeout.
+const CLOUDFLARE_RESOURCE_CREATE_TIMEOUT_MS = 120_000;
 const QUEUE_PROVISIONING_DEFINITIONS = [
   { binding: 'AUDIT_QUEUE', nameSuffix: 'audit-queue' },
   { binding: 'LOGGING_DELIVERY_CRITICAL_QUEUE', nameSuffix: 'logging-delivery-critical-queue' },
@@ -948,33 +950,6 @@ async function refreshWranglerOAuthSession(
     }
   }
   return true;
-}
-
-async function wranglerCreateWithDefiniteRejectionRetry(
-  args: string[]
-): Promise<{ stdout: string; stderr: string }> {
-  let lastError: unknown;
-  const oauthRefresh: WranglerOAuthRefreshState = { attempted: false };
-  for (let attempt = 1; attempt <= D1_MIGRATION_AUTH_MAX_ATTEMPTS; attempt++) {
-    try {
-      // Cloudflare can take longer than the default 30 seconds to commit a resource create.
-      // A killed Wrangler process can leave the create outcome unknown.
-      return await wrangler(args, { timeout: 120_000 });
-    } catch (error) {
-      lastError = error;
-      const message = error instanceof Error ? error.message : String(error);
-      if (
-        (!isD1AuthenticationError(message) && !isD1RateLimitError(message)) ||
-        attempt >= D1_MIGRATION_AUTH_MAX_ATTEMPTS
-      ) {
-        throw error;
-      }
-      await refreshWranglerOAuthAfterCode10000(message, oauthRefresh);
-      const delayMs = d1MigrationRetryDelayMs(attempt);
-      if (delayMs > 0) await sleep(delayMs);
-    }
-  }
-  throw lastError;
 }
 
 function isD1RateLimitError(message: string): boolean {
@@ -3864,6 +3839,152 @@ async function listCloudflarePaginatedResourcesViaApi<T>(input: {
   );
 }
 
+/**
+ * Error for a Cloudflare REST operation that has no usable API credential. The wording includes
+ * "not authorized" so create callers classify it as a definite (non-committed) rejection.
+ */
+function cloudflareApiCredentialsUnavailableError(operation: string): Error {
+  return new Error(
+    `Cloudflare API credentials are unavailable for ${operation}; Setup is not authorized to ` +
+      `call the Cloudflare API. Run: ${cloudflareLoginCommand()}`
+  );
+}
+
+async function requireCloudflareInventoryCredentials(
+  operation: string,
+  accountId?: string
+): Promise<CloudflareInventoryCredentials> {
+  const credentials = await resolveCloudflareInventoryCredentials(accountId);
+  if (!credentials) throw cloudflareApiCredentialsUnavailableError(operation);
+  return credentials;
+}
+
+type CloudflareApiEnvelope = {
+  success?: boolean;
+  result?: unknown;
+  errors?: CloudflareApiMessage[];
+  messages?: CloudflareApiMessage[];
+};
+
+function cloudflareApiErrorCodes(data: { errors?: CloudflareApiMessage[] }): number[] {
+  return (Array.isArray(data.errors) ? data.errors : []).flatMap((error) =>
+    typeof error?.code === 'number' ? [error.code] : []
+  );
+}
+
+/**
+ * One account-scoped REST request, refreshing a Wrangler OAuth credential once on 401/10000.
+ * Authentication rejections happen before any provider mutation, so the refresh retry is safe for
+ * non-idempotent creates too.
+ */
+async function requestCloudflareAccountApiJson<T extends CloudflareApiEnvelope>(input: {
+  credentials: CloudflareInventoryCredentials;
+  path: string;
+  method?: 'GET' | 'POST' | 'DELETE';
+  body?: Record<string, unknown>;
+  options: CloudflareApiJsonRequestOptions<T>;
+}): Promise<CloudflareApiJsonResult<T>> {
+  let credentials = input.credentials;
+  for (let authAttempt = 1; authAttempt <= 2; authAttempt++) {
+    const result = await requestCloudflareApiJson<T>(
+      `https://api.cloudflare.com/client/v4/accounts/${credentials.accountId}/${input.path}`,
+      {
+        method: input.method ?? 'GET',
+        headers: {
+          Authorization: `Bearer ${credentials.token}`,
+          ...(input.body ? { 'Content-Type': 'application/json' } : {}),
+        },
+        ...(input.body ? { body: JSON.stringify(input.body) } : {}),
+      },
+      input.options
+    );
+    if (
+      shouldRefreshCloudflareOAuthCredential({
+        status: result.response.status,
+        errorCodes: cloudflareApiErrorCodes(result.data),
+        source: credentials.source,
+        attempt: authAttempt,
+      })
+    ) {
+      const refreshed = await refreshPinnedCloudflareOAuthToken(credentials.accountId);
+      if (refreshed) {
+        credentials = refreshed;
+        continue;
+      }
+    }
+    return result;
+  }
+  throw new Error(`${input.options.label} OAuth refresh retry loop exited unexpectedly`);
+}
+
+/**
+ * Create one account-scoped resource through the REST API and return the response `result`.
+ *
+ * Mirrors the former Wrangler create semantics: the POST is never replayed on a lost response
+ * (non-idempotent), while explicit authentication (code 10000) and rate-limit rejections, which
+ * are known not to have committed, are retried boundedly. Failures are thrown as
+ * `HTTP status <n>: <message> [code: <n>]` so callers can classify them with
+ * isAmbiguousCloudflareMutationFailure / isAlreadyExistsError.
+ */
+async function createCloudflareAccountResourceViaApi(input: {
+  path: string;
+  body: Record<string, unknown>;
+  label: string;
+}): Promise<unknown> {
+  const credentials = await requireCloudflareInventoryCredentials(input.label);
+  for (let attempt = 1; attempt <= D1_MIGRATION_AUTH_MAX_ATTEMPTS; attempt++) {
+    let result: CloudflareApiJsonResult<CloudflareApiEnvelope>;
+    try {
+      result = await requestCloudflareAccountApiJson<CloudflareApiEnvelope>({
+        credentials,
+        path: input.path,
+        method: 'POST',
+        body: input.body,
+        options: {
+          label: `Cloudflare ${input.label}`,
+          retryMode: 'non_idempotent_mutation',
+          // Cloudflare can take longer than the default deadline to commit a resource create.
+          timeoutMs: CLOUDFLARE_RESOURCE_CREATE_TIMEOUT_MS,
+        },
+      });
+    } catch (error) {
+      // An interrupted request may still have committed. Its text carries the label (and so the
+      // resource name), which callers must not classify: a name such as "…-429-…" would read as
+      // a rate-limit rejection. Rethrow a label-free, always-ambiguous error. Other transport
+      // errors pass through unchanged, since callers read provider IDs out of their text.
+      if (error instanceof CloudflareApiRequestInterruptedError) {
+        const reason =
+          error.reason === 'timeout'
+            ? 'the request exceeded its deadline'
+            : 'the request was cancelled';
+        throw new Error(`Cloudflare resource create outcome is unknown: ${reason}`, {
+          cause: error,
+        });
+      }
+      throw error;
+    }
+    const { response, data } = result;
+    if (response.ok && data.success !== false) return data.result;
+
+    const detail = (Array.isArray(data.errors) ? data.errors : [])
+      .map((entry) => `${entry.message ?? 'Cloudflare error'} [code: ${entry.code ?? 'unknown'}]`)
+      .join('; ');
+    // The label carries the resource name; keep it out of the text callers classify, so a name
+    // such as "…-429-…" cannot look like a status or code.
+    const message = `HTTP status ${response.status}: ${detail || 'Cloudflare resource create failed'}`;
+    // Only structured signals count as a definite (non-committed) rejection worth retrying.
+    const codes = cloudflareApiErrorCodes(data);
+    const definitelyRejected = response.status === 429 || codes.includes(10000);
+    if (definitelyRejected && attempt < D1_MIGRATION_AUTH_MAX_ATTEMPTS) {
+      const delayMs = d1MigrationRetryDelayMs(attempt);
+      if (delayMs > 0) await sleep(delayMs);
+      continue;
+    }
+    throw new Error(message);
+  }
+  throw new Error(`${input.label} API create retry loop exited unexpectedly`);
+}
+
 function normalizeD1DatabaseRows(rows: unknown): D1DatabaseListRow[] {
   if (!Array.isArray(rows)) {
     throw new TypeError('D1 database list was not an array');
@@ -3907,19 +4028,6 @@ function assertUniqueNamedResourceInventory<T>(input: {
   return input.rows;
 }
 
-export function parseD1DatabaseListOutput(stdout: string): D1DatabaseListRow[] {
-  return assertUniqueNamedResourceInventory({
-    rows: parseValidatedJsonOutput(
-      stdout,
-      normalizeD1DatabaseRows,
-      'Wrangler output did not contain a valid D1 database list'
-    ),
-    label: 'Wrangler D1 database inventory',
-    name: (row) => row.name,
-    id: (row) => row.uuid,
-  });
-}
-
 async function listD1DatabasesViaApi(): Promise<D1DatabaseListRow[] | null> {
   return listCloudflarePaginatedResourcesViaApi({
     path: 'd1/database',
@@ -3931,46 +4039,17 @@ async function listD1DatabasesViaApi(): Promise<D1DatabaseListRow[] | null> {
 
 /**
  * List all D1 databases
- * @throws Error if wrangler command fails (caller should handle)
+ * @throws Error if the Cloudflare API request fails (caller should handle)
  */
 export async function listD1Databases(): Promise<Array<{ name: string; uuid: string }>> {
-  let apiError: unknown;
-  try {
-    const apiDatabases = await listD1DatabasesViaApi();
-    if (apiDatabases) {
-      return assertUniqueNamedResourceInventory({
-        rows: apiDatabases,
-        label: 'Cloudflare API D1 database inventory',
-        name: (row) => row.name,
-        id: (row) => row.uuid,
-      });
-    }
-  } catch (error) {
-    apiError = error;
-  }
-
-  try {
-    const { stdout, stderr } = await wrangler(['d1', 'list', '--json']);
-
-    // Check for auth errors
-    if (stderr && stderr.includes('not logged in')) {
-      throw new Error(`Not logged in to Cloudflare. Run: ${cloudflareLoginCommand()}`);
-    }
-
-    return parseD1DatabaseListOutput(stdout);
-  } catch (error) {
-    if (apiError) {
-      const apiMessage = describeInventoryError(apiError, 'unknown API error');
-      const wranglerMessage = describeInventoryError(error, 'unknown Wrangler error');
-      throw new Error(
-        `Failed to list D1 databases via the Cloudflare API (${apiMessage}) and Wrangler (${wranglerMessage})`
-      );
-    }
-    if (error instanceof SyntaxError) {
-      throw new Error('Failed to parse D1 database list - wrangler output was not valid JSON');
-    }
-    throw error;
-  }
+  const databases = await listD1DatabasesViaApi();
+  if (!databases) throw cloudflareApiCredentialsUnavailableError('D1 database inventory');
+  return assertUniqueNamedResourceInventory({
+    rows: databases,
+    label: 'Cloudflare API D1 database inventory',
+    name: (row) => row.name,
+    id: (row) => row.uuid,
+  });
 }
 
 /**
@@ -4049,32 +4128,36 @@ export async function createD1Database(
     );
   }
 
-  // Build command args with optional location/jurisdiction
-  const args = ['d1', 'create', name];
+  // Build the request body with optional location/jurisdiction
+  const body: Record<string, string> = { name };
 
   // Jurisdiction takes precedence over location (per Cloudflare docs)
-  // Security: Validate against whitelist before passing to wrangler
+  // Security: Validate against whitelist before sending to Cloudflare
   if (
     options?.jurisdiction &&
     isValidD1Jurisdiction(options.jurisdiction) &&
     options.jurisdiction !== 'none'
   ) {
-    args.push(`--jurisdiction=${options.jurisdiction}`);
+    body.jurisdiction = options.jurisdiction;
   } else if (
     options?.location &&
     isValidD1Location(options.location) &&
     options.location !== 'auto'
   ) {
-    args.push(`--location=${options.location}`);
+    body.primary_location_hint = options.location;
   }
 
   await behavior.onCreateIssued?.();
 
-  // Create new database. A provider commit can outlive a lost Wrangler response, so reconcile
+  // Create new database. A provider commit can outlive a lost API response, so reconcile
   // by exact deterministic name before deciding the operation failed.
-  let stdout: string;
+  let createdResult: unknown;
   try {
-    ({ stdout } = await wranglerCreateWithDefiniteRejectionRetry(args));
+    createdResult = await createCloudflareAccountResourceViaApi({
+      path: 'd1/database',
+      body,
+      label: `D1 database ${name} create`,
+    });
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     if (!isAmbiguousCloudflareMutationFailure(message)) {
@@ -4100,9 +4183,15 @@ export async function createD1Database(
     });
   }
 
-  // Wrangler output is useful evidence, but only provider inventory visibility makes the resource
-  // safe to journal and use in generated bindings. A delayed list must not trigger another create.
-  const createdId = extractD1CreateResponseId(stdout);
+  // The create response is useful evidence, but only provider inventory visibility makes the
+  // resource safe to journal and use in generated bindings. A delayed list must not trigger
+  // another create.
+  const createdUuid = (createdResult as { uuid?: unknown } | null | undefined)?.uuid;
+  const createdId =
+    typeof createdUuid === 'string' &&
+    /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/iu.test(createdUuid)
+      ? createdUuid
+      : undefined;
   if (!createdId) {
     throw new Error(
       `D1 database ${name} create succeeded but returned no immutable database ID. ` +
@@ -4363,22 +4452,53 @@ export interface D1Info {
   region: string | null;
 }
 
+/** Format a byte count the way `wrangler d1 info` displayed database_size (pretty-bytes). */
+function formatD1DatabaseSize(bytes: number): string {
+  const units = ['B', 'kB', 'MB', 'GB', 'TB', 'PB', 'EB', 'ZB', 'YB'];
+  if (bytes < 1) return `${bytes} ${units[0]}`;
+  const exponent = Math.min(Math.floor(Math.log10(bytes) / 3), units.length - 1);
+  return `${Number((bytes / 1_000 ** exponent).toPrecision(3))} ${units[exponent]}`;
+}
+
 export async function getD1Info(name: string): Promise<D1Info> {
   try {
-    const { stdout } = await wrangler(['d1', 'info', name]);
-
-    // Parse the table output
-    const createdAtMatch = stdout.match(/created_at\s*│\s*(\S+)/u);
-    const sizeMatch = stdout.match(/database_size\s*│\s*([^\n│]+)/u);
-    const tablesMatch = stdout.match(/num_tables\s*│\s*(\d+)/u);
-    const regionMatch = stdout.match(/running_in_region\s*│\s*(\S+)/u);
-
+    const database = (await listD1Databases()).find((candidate) => candidate.name === name);
+    if (!database) throw new Error(`D1 database ${name} does not exist`);
+    const credentials = await requireCloudflareInventoryCredentials(`D1 database ${name} info`);
+    const { response, data } = await requestCloudflareAccountApiJson<CloudflareApiEnvelope>({
+      credentials,
+      path: `d1/database/${encodeURIComponent(database.uuid)}`,
+      options: { label: `Cloudflare D1 database ${name} info`, retryMode: 'read' },
+    });
+    if (!response.ok || data.success === false) {
+      throw new Error(`Cloudflare D1 database ${name} info failed (${response.status})`);
+    }
+    const result = (data.result ?? {}) as {
+      created_at?: unknown;
+      file_size?: unknown;
+      num_tables?: unknown;
+      running_in_region?: unknown;
+    };
     return {
       name,
-      createdAt: createdAtMatch?.[1]?.trim() || null,
-      databaseSize: sizeMatch?.[1]?.trim() || null,
-      numTables: tablesMatch ? parseInt(tablesMatch[1], 10) : null,
-      region: regionMatch?.[1]?.trim() || null,
+      createdAt:
+        typeof result.created_at === 'string' && result.created_at.trim()
+          ? result.created_at.trim()
+          : null,
+      databaseSize:
+        typeof result.file_size === 'number' &&
+        Number.isFinite(result.file_size) &&
+        result.file_size
+          ? formatD1DatabaseSize(result.file_size)
+          : null,
+      numTables:
+        typeof result.num_tables === 'number' && Number.isInteger(result.num_tables)
+          ? result.num_tables
+          : null,
+      region:
+        typeof result.running_in_region === 'string' && result.running_in_region.trim()
+          ? result.running_in_region.trim()
+          : null,
     };
   } catch {
     return {
@@ -7529,19 +7649,6 @@ function normalizeKVNamespaceRows(rows: unknown): KVNamespaceListRow[] {
   });
 }
 
-export function parseKVNamespaceListOutput(stdout: string): KVNamespaceListRow[] {
-  return assertUniqueNamedResourceInventory({
-    rows: parseValidatedJsonOutput(
-      stdout,
-      normalizeKVNamespaceRows,
-      'Wrangler output did not contain a valid KV namespace list'
-    ),
-    label: 'Wrangler KV namespace inventory',
-    name: (row) => row.title,
-    id: (row) => row.id,
-  });
-}
-
 async function listKVNamespacesViaApi(): Promise<KVNamespaceListRow[] | null> {
   return listCloudflarePaginatedResourcesViaApi({
     path: 'storage/kv/namespaces',
@@ -7553,46 +7660,17 @@ async function listKVNamespacesViaApi(): Promise<KVNamespaceListRow[] | null> {
 
 /**
  * List all KV namespaces
- * @throws Error if wrangler command fails (caller should handle)
+ * @throws Error if the Cloudflare API request fails (caller should handle)
  */
 export async function listKVNamespaces(): Promise<Array<{ title: string; id: string }>> {
-  let apiError: unknown;
-  try {
-    const apiNamespaces = await listKVNamespacesViaApi();
-    if (apiNamespaces) {
-      return assertUniqueNamedResourceInventory({
-        rows: apiNamespaces,
-        label: 'Cloudflare API KV namespace inventory',
-        name: (row) => row.title,
-        id: (row) => row.id,
-      });
-    }
-  } catch (error) {
-    apiError = error;
-  }
-
-  try {
-    const { stdout, stderr } = await wrangler(['kv', 'namespace', 'list']);
-
-    // Check for auth errors
-    if (stderr && stderr.includes('not logged in')) {
-      throw new Error(`Not logged in to Cloudflare. Run: ${cloudflareLoginCommand()}`);
-    }
-
-    return parseKVNamespaceListOutput(stdout);
-  } catch (error) {
-    if (apiError) {
-      const apiMessage = describeInventoryError(apiError, 'unknown API error');
-      const wranglerMessage = describeInventoryError(error, 'unknown Wrangler error');
-      throw new Error(
-        `Failed to list KV namespaces via the Cloudflare API (${apiMessage}) and Wrangler (${wranglerMessage})`
-      );
-    }
-    if (error instanceof SyntaxError) {
-      throw new Error('Failed to parse KV namespace list - wrangler output was not valid JSON');
-    }
-    throw error;
-  }
+  const namespaces = await listKVNamespacesViaApi();
+  if (!namespaces) throw cloudflareApiCredentialsUnavailableError('KV namespace inventory');
+  return assertUniqueNamedResourceInventory({
+    rows: namespaces,
+    label: 'Cloudflare API KV namespace inventory',
+    name: (row) => row.title,
+    id: (row) => row.id,
+  });
 }
 
 /**
@@ -7707,16 +7785,18 @@ export async function createKVNamespace(
     );
   }
 
-  const args = ['kv', 'namespace', 'create', name];
-  if (preview) {
-    args.push('--preview');
-  }
+  // Same title Wrangler used for `kv namespace create <name> [--preview]` without a config env.
+  const title = preview ? `${name}_preview` : name;
 
   await behavior.onCreateIssued?.();
 
-  let stdout: string;
+  let createdResult: unknown;
   try {
-    ({ stdout } = await wranglerCreateWithDefiniteRejectionRetry(args));
+    createdResult = await createCloudflareAccountResourceViaApi({
+      path: 'storage/kv/namespaces',
+      body: { title },
+      label: `KV namespace ${name} create`,
+    });
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     if (!isAmbiguousCloudflareMutationFailure(message)) {
@@ -7741,10 +7821,11 @@ export async function createKVNamespace(
     });
   }
 
-  // Extract ID from output
-  // Format: "id": "abc123..." or "preview_id": "abc123..."
-  const idKey = preview ? 'preview_id' : 'id';
-  const createdId = stdout.match(new RegExp(`"${idKey}"\\s*:\\s*"([a-f0-9]{32})"`, 'i'))?.[1];
+  const createdRow = createdResult as { id?: unknown; title?: unknown } | null | undefined;
+  const createdId =
+    typeof createdRow?.id === 'string' && /^[a-f0-9]{32}$/iu.test(createdRow.id)
+      ? createdRow.id
+      : undefined;
   if (!createdId) {
     throw new Error(
       `KV namespace ${name} create succeeded but returned no immutable namespace ID. ` +
@@ -7790,12 +7871,9 @@ export async function deleteKVNamespace(namespaceId: string): Promise<boolean> {
 // Queue Operations
 // =============================================================================
 
-async function createQueueViaApi(name: string): Promise<{ id: string; name: string } | null> {
+async function createQueueViaApi(name: string): Promise<{ id: string; name: string }> {
   let credentials = await resolveCloudflareInventoryCredentials();
   if (!credentials) {
-    // Unit tests without a Cloudflare credential exercise the legacy Wrangler parser. A real
-    // provisioning run must use REST create so queue_id is part of the create response.
-    if (process.env.NODE_ENV === 'test') return null;
     throw new Error('Cloudflare Queue API credentials are unavailable');
   }
 
@@ -7931,27 +8009,16 @@ export async function createQueue(
   await behavior.onCreateIssued?.();
 
   let createdId: string | undefined;
-  let usedWranglerFallback = false;
   try {
-    const apiCreated = await createQueueViaApi(name);
-    if (apiCreated) {
-      createdId = apiCreated.id;
-    } else {
-      usedWranglerFallback = true;
-      const { stdout } = await wranglerCreateWithDefiniteRejectionRetry(['queues', 'create', name]);
-      createdId = stdout.match(/"id"\s*:\s*"([^"]+)"/)?.[1];
-    }
+    createdId = (await createQueueViaApi(name)).id;
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     if (!isAmbiguousCloudflareMutationFailure(message)) {
       return throwDefiniteProvisioningCreateFailure(behavior, error, `Queue ${name}`);
     }
-    // The production REST response identifies this resource specifically as queue_id. Never treat
-    // a generic request/ray `id` as provider identity, and never adopt identity text found in the
-    // credential-free Wrangler test fallback's stderr.
-    const responseId = usedWranglerFallback
-      ? undefined
-      : message.match(/"queue_id"\s*:\s*"([A-Za-z0-9_-]{1,128})"/u)?.[1];
+    // The REST response identifies this resource specifically as queue_id. Never treat a generic
+    // request/ray `id` as provider identity.
+    const responseId = message.match(/"queue_id"\s*:\s*"([A-Za-z0-9_-]{1,128})"/u)?.[1];
     if (!responseId) {
       throw new Error(
         `Queue ${name} creation outcome is ambiguous and Cloudflare returned no immutable queue ` +
@@ -7976,8 +8043,7 @@ export async function createQueue(
     await behavior.onProviderIdentityIdentified?.({ id: createdId });
   }
 
-  // The production REST path supplies queue_id. Wrangler 4.x does not; its path above exists only
-  // for credential-free unit tests and must never become a production name-adoption fallback.
+  // The REST create supplies queue_id; never fall back to same-name adoption.
   const visibilityAttempts = process.env.NODE_ENV === 'test' ? 2 : 5;
   for (let attempt = 1; attempt <= visibilityAttempts; attempt++) {
     const reconciled = await findExisting();
@@ -8028,13 +8094,107 @@ function isQueueConsumerAlreadyAbsentError(error: unknown): boolean {
   );
 }
 
+/**
+ * Setup's Workers are plain scripts (their production environment). A consumer bound to another
+ * service environment of the same name is not setup's and must never be matched or removed.
+ */
+function isDefaultWorkerEnvironmentConsumer(environment: unknown): boolean {
+  return environment === undefined || environment === null || environment === 'production';
+}
+
+async function readQueueWorkerConsumerIdFromQueue(input: {
+  credentials: CloudflareInventoryCredentials;
+  queueId: string;
+  queueName: string;
+  workerName: string;
+}): Promise<string | undefined> {
+  const { response, data } = await requestCloudflareAccountApiJson<CloudflareApiEnvelope>({
+    credentials: input.credentials,
+    path: `queues/${encodeURIComponent(input.queueId)}`,
+    options: { label: `Cloudflare Queue lookup for ${input.queueName}`, retryMode: 'read' },
+  });
+  if (!response.ok || data.success === false) {
+    const detail = formatCloudflareApiMessages(data);
+    throw new Error(
+      `Cloudflare Queue lookup failed for ${input.queueName} (${response.status})${detail ? `: ${detail}` : ''}`
+    );
+  }
+  const consumers = (data.result as { consumers?: unknown } | null | undefined)?.consumers;
+  if (!Array.isArray(consumers)) return undefined;
+  const matches = consumers.filter((candidate): candidate is Record<string, unknown> => {
+    if (!candidate || typeof candidate !== 'object') return false;
+    const value = candidate as Record<string, unknown>;
+    return (
+      value.type === 'worker' &&
+      isDefaultWorkerEnvironmentConsumer(value.environment) &&
+      [value.script_name, value.script, value.service].some((name) => name === input.workerName)
+    );
+  });
+  if (matches.length > 1) {
+    throw new Error(
+      `Cloudflare Queue consumer inventory was ambiguous for ${input.queueName} -> ${input.workerName}`
+    );
+  }
+  const consumerId = matches[0]?.consumer_id;
+  return typeof consumerId === 'string' && consumerId.trim() ? consumerId.trim() : undefined;
+}
+
 async function deleteQueueConsumerWithResult(
   queueName: string,
   workerName: string
 ): Promise<QueueConsumerDetachResult> {
   try {
-    await wrangler(['queues', 'consumer', 'worker', 'remove', queueName, workerName]);
-    return { status: 'detached' };
+    const queue = (await listQueues({ requireIds: true })).find(
+      (candidate) => candidate.name === queueName
+    );
+    // Resolved after the Queue list, so an OAuth refresh during that list is picked up here.
+    const credentials = await requireCloudflareInventoryCredentials(
+      `Queue consumer removal for ${queueName}`
+    );
+    if (!queue?.id) {
+      return { status: 'already_absent', error: `Queue ${queueName} does not exist` };
+    }
+    const [consumer] = await listExactQueueWorkerConsumers({
+      queues: [{ name: queueName, id: queue.id }],
+      workerNames: [workerName],
+      credentials,
+    });
+    if (!consumer) {
+      return {
+        status: 'already_absent',
+        error: `No worker consumer '${workerName}' exists for queue ${queueName}`,
+      };
+    }
+    // The consumers endpoint documents consumer_id as optional. Wrangler resolved the ID from the
+    // Queue object's embedded consumer list, so read that before giving up.
+    const consumerId =
+      consumer.consumerId ??
+      (await readQueueWorkerConsumerIdFromQueue({
+        credentials,
+        queueId: queue.id,
+        queueName,
+        workerName,
+      }));
+    if (consumerId === undefined) {
+      return {
+        status: 'failed',
+        error: `Cloudflare Queue inventory omitted consumer_id for ${queueName} -> ${workerName}`,
+      };
+    }
+    const result = await deleteCloudflareAccountResourceById({
+      credentials,
+      resourcePath: `queues/${encodeURIComponent(queue.id)}/consumers`,
+      resourceId: consumerId,
+      label: `Cloudflare Queue consumer delete for ${queueName}`,
+    });
+    if (result.status === 'deleted') return { status: 'detached' };
+    if (result.status === 'already_absent') {
+      return {
+        status: 'already_absent',
+        error: `No worker consumer '${workerName}' exists for queue ${queueName}`,
+      };
+    }
+    return result;
   } catch (error) {
     const detail = sanitizeError(error);
     return isQueueConsumerAlreadyAbsentError(error)
@@ -8081,6 +8241,7 @@ async function listExactQueueWorkerConsumers(input: {
       result?: Array<{
         consumer_id?: unknown;
         type?: unknown;
+        environment?: unknown;
         script_name?: unknown;
         script?: unknown;
         service?: unknown;
@@ -8114,6 +8275,7 @@ async function listExactQueueWorkerConsumers(input: {
     const workersSeen = new Set<string>();
     for (const [index, consumer] of data.result.entries()) {
       if (consumer.type !== 'worker') continue;
+      if (!isDefaultWorkerEnvironmentConsumer(consumer.environment)) continue;
       const consumerId =
         typeof consumer.consumer_id === 'string' ? consumer.consumer_id.trim() : undefined;
       const workerNameFields = [consumer.script_name, consumer.script, consumer.service];
@@ -8668,7 +8830,11 @@ export async function createR2Bucket(
   behavior: { allowExisting?: boolean } = {}
 ): Promise<{ name: string }> {
   try {
-    await wranglerCreateWithDefiniteRejectionRetry(['r2', 'bucket', 'create', name]);
+    await createCloudflareAccountResourceViaApi({
+      path: 'r2/buckets',
+      body: { name },
+      label: `R2 bucket ${name} create`,
+    });
     return { name };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
@@ -8701,69 +8867,6 @@ function normalizeCloudflareTimestamp(value: unknown, label: string): string | u
     throw new TypeError(`${label} was not a valid timestamp`);
   }
   return new Date(value).toISOString();
-}
-
-export function parseR2BucketRows(stdout: string): R2BucketProviderIdentity[] {
-  let parsedJson: unknown;
-  try {
-    parsedJson = JSON.parse(stripAnsiSequences(stdout));
-  } catch {
-    // Wrangler 4.x emits a sequence of name/creation_date blocks instead of JSON.
-  }
-
-  if (parsedJson !== undefined) {
-    const parsed = parsedJson as {
-      buckets?: Array<{ name?: unknown; creation_date?: unknown; creationDate?: unknown }>;
-      result?: Array<{ name?: unknown; creation_date?: unknown; creationDate?: unknown }>;
-    } | null;
-    const rows = Array.isArray(parsedJson)
-      ? (parsedJson as Array<{
-          name?: unknown;
-          creation_date?: unknown;
-          creationDate?: unknown;
-        }>)
-      : parsed && typeof parsed === 'object'
-        ? (parsed.buckets ?? parsed.result ?? [])
-        : [];
-    return rows
-      .map((row) => ({
-        name: typeof row.name === 'string' ? row.name.trim() : '',
-        creationDate: normalizeCloudflareTimestamp(
-          row.creation_date ?? row.creationDate,
-          'R2 bucket creation_date'
-        ),
-      }))
-      .filter((row) => row.name.length > 0);
-  }
-
-  const rows: R2BucketProviderIdentity[] = [];
-  let pendingName: string | undefined;
-  for (const rawLine of stripAnsiSequences(stdout).split('\n')) {
-    const line = rawLine.trim();
-    const nameMatch = line.match(/^name:\s+(.+)$/iu);
-    if (nameMatch?.[1]) {
-      if (pendingName) rows.push({ name: pendingName });
-      pendingName = nameMatch[1].trim();
-      continue;
-    }
-    const creationDateMatch = line.match(/^creation_date:\s+(.+)$/iu);
-    if (creationDateMatch?.[1] && pendingName) {
-      const creationDate = normalizeCloudflareTimestamp(
-        creationDateMatch[1].trim(),
-        `R2 bucket ${pendingName} creation_date`
-      );
-      rows.push({ name: pendingName, ...(creationDate ? { creationDate } : {}) });
-      pendingName = undefined;
-      continue;
-    }
-    if (/^[a-z0-9][a-z0-9-]*$/iu.test(line)) {
-      if (pendingName) rows.push({ name: pendingName });
-      rows.push({ name: line });
-      pendingName = undefined;
-    }
-  }
-  if (pendingName) rows.push({ name: pendingName });
-  return rows;
 }
 
 function normalizeR2BucketRows(rows: unknown): R2BucketProviderIdentity[] {
@@ -8836,24 +8939,6 @@ function extractR2BucketCursorFromApiPayload(payload: unknown): string | undefin
     throw new TypeError('Cloudflare R2 bucket list returned an invalid pagination cursor');
   }
   return cursor.trim();
-}
-
-function isRecognizedR2BucketListOutput(stdout: string): boolean {
-  const trimmed = stripAnsiSequences(stdout).trim();
-  if (trimmed.length === 0 || /no\s+(?:r2\s+)?buckets?\s+(?:found|exist)/iu.test(trimmed)) {
-    return true;
-  }
-  try {
-    const parsed = JSON.parse(trimmed) as unknown;
-    if (Array.isArray(parsed)) return true;
-    if (parsed && typeof parsed === 'object') {
-      const value = parsed as { buckets?: unknown; result?: unknown };
-      return Array.isArray(value.buckets) || Array.isArray(value.result);
-    }
-  } catch {
-    // Continue with the documented legacy plain-text forms.
-  }
-  return parseR2BucketRows(trimmed).length > 0;
 }
 
 async function listR2BucketsViaApi(
@@ -10561,70 +10646,13 @@ export async function listWorkers(
 export async function listR2Buckets(
   options: { throwOnError?: boolean; requireIdentity?: boolean } = {}
 ): Promise<R2BucketProviderIdentity[]> {
-  let apiError: unknown;
   try {
-    const apiBuckets = await listR2BucketsViaApi();
-    if (apiBuckets) {
-      if (options.requireIdentity) apiBuckets.forEach(assertR2BucketIdentityComplete);
-      return apiBuckets;
-    }
+    const buckets = await listR2BucketsViaApi();
+    if (!buckets) throw cloudflareApiCredentialsUnavailableError('R2 bucket inventory');
+    if (options.requireIdentity) buckets.forEach(assertR2BucketIdentityComplete);
+    return buckets;
   } catch (error) {
-    apiError = error;
-  }
-
-  try {
-    const { stdout } = await wrangler(['r2', 'bucket', 'list']);
-    if (options.throwOnError && !isRecognizedR2BucketListOutput(stdout)) {
-      throw new Error('Wrangler output did not contain a recognizable R2 bucket list');
-    }
-    const parsed = parseR2BucketRows(stdout);
-    if (!options.requireIdentity) return parsed;
-
-    const complete: Array<R2BucketProviderIdentity & { creationDate: string }> = [];
-    for (const bucket of parsed) {
-      if (bucket.creationDate) {
-        complete.push({ name: bucket.name, creationDate: bucket.creationDate });
-        continue;
-      }
-      const { stdout: infoOutput } = await wrangler([
-        'r2',
-        'bucket',
-        'info',
-        bucket.name,
-        '--json',
-      ]);
-      const info = parseR2BucketRows(infoOutput);
-      const exact = info.find((candidate) => candidate.name === bucket.name);
-      if (!exact) {
-        // Wrangler's info command returns a single object rather than the list shape.
-        const raw = JSON.parse(stripAnsiSequences(infoOutput)) as {
-          name?: unknown;
-          creation_date?: unknown;
-        };
-        const creationDate = normalizeCloudflareTimestamp(
-          raw.creation_date,
-          `R2 bucket ${bucket.name} creation_date`
-        );
-        if (raw.name !== bucket.name || !creationDate) {
-          throw new Error(`Wrangler omitted exact identity for R2 bucket ${bucket.name}`);
-        }
-        complete.push({ name: bucket.name, creationDate });
-        continue;
-      }
-      assertR2BucketIdentityComplete(exact);
-      complete.push(exact);
-    }
-    return complete;
-  } catch (error) {
-    if (options.throwOnError) {
-      if (apiError) {
-        throw new AggregateError(
-          [apiError, error],
-          'R2 bucket inventory failed through both the Cloudflare API and Wrangler'
-        );
-      }
-      throw error;
-    }
+    if (options.throwOnError) throw error;
     return [];
   }
 }
@@ -10691,54 +10719,12 @@ function assertQueueInventoryHasUniqueIds(
   }
 }
 
-export function parseQueueRows(stdout: string): QueueListRow[] {
-  try {
-    return parseValidatedJsonOutput(
-      stdout,
-      normalizeQueueRows,
-      'Wrangler output did not contain a valid Queue list'
-    );
-  } catch {
-    const lines = stripAnsiSequences(stdout).split('\n');
-    const tableLines = lines.filter((line) => line.includes('│'));
-    const headerLine = tableLines.find((line) =>
-      /(?:^|│)\s*(?:name|queue(?:[_ ]?name)?)\s*(?:│|$)/iu.test(line)
-    );
-    if (!headerLine) return [];
-
-    const headerCells = headerLine.split('│').map((cell) => cell.trim().toLowerCase());
-    const nameIndex = headerCells.findIndex((cell) => /^(?:name|queue(?:[_ ]?name)?)$/u.test(cell));
-    if (nameIndex < 0) return [];
-
-    return tableLines
-      .filter((line) => line !== headerLine && !/^[\s├┼┤┌┐└┘─]+$/u.test(line))
-      .map((line) => line.split('│').map((cell) => cell.trim())[nameIndex] ?? '')
-      .filter((name) => name.length > 0 && !/^name$/iu.test(name))
-      .map((name) => ({ name }));
-  }
-}
-
-function isRecognizedQueueListOutput(stdout: string): boolean {
-  const normalized = stripAnsiSequences(stdout);
-  if (normalized.trim().length === 0 || /no\s+queues?\s+(?:found|exist)/iu.test(normalized)) {
-    return true;
-  }
-  try {
-    parseValidatedJsonOutput(
-      normalized,
-      normalizeQueueRows,
-      'Wrangler output did not contain a valid Queue list'
-    );
-    return true;
-  } catch {
-    return /(?:^|│)\s*(?:name|queue(?:[_ ]?name)?)\s*(?:│|$)/imu.test(normalized);
-  }
-}
-
 async function listQueuesViaApi(accountId?: string): Promise<QueueListRow[] | null> {
   return listCloudflarePaginatedResourcesViaApi({
     path: 'queues',
     label: 'Queue list',
+    // The Queues list API accepts at most 500 per page (the shared default is 1000).
+    perPage: 100,
     normalizeRows: normalizeQueueRows,
     identityKey: (row) => `${row.name}\u0000${row.id ?? ''}`,
     accountId,
@@ -10748,67 +10734,14 @@ async function listQueuesViaApi(accountId?: string): Promise<QueueListRow[] | nu
 export async function listQueues(
   options: { strictOutput?: boolean; requireIds?: boolean; accountId?: string } = {}
 ): Promise<Array<{ name: string; id?: string }>> {
-  let apiError: unknown;
-  try {
-    // Wrangler's Queue command exposes one page at a time. Prefer the REST inventory because it
-    // carries stable pagination metadata and is therefore the authoritative complete snapshot.
-    const apiQueues = await listQueuesViaApi(options.accountId);
-    if (apiQueues) {
-      if (options.requireIds) assertQueueInventoryHasUniqueIds(apiQueues, 'Cloudflare API');
-      return apiQueues;
-    }
-  } catch (error) {
-    apiError = error;
+  const queues = await listQueuesViaApi(options.accountId);
+  if (!queues) {
+    // Recovery must inspect the exact account pinned by the provisioning journal.
+    if (options.accountId) throw new Error('Pinned Cloudflare Queue inventory is unavailable');
+    throw cloudflareApiCredentialsUnavailableError('Queue inventory');
   }
-
-  // Recovery must inspect the exact account pinned by the provisioning journal. Wrangler's
-  // ambient-account fallback cannot prove that a same-name Queue is absent from that account.
-  if (options.accountId) {
-    throw new Error('Pinned Cloudflare Queue inventory is unavailable', { cause: apiError });
-  }
-
-  let wranglerError: unknown;
-  try {
-    const queues: QueueListRow[] = [];
-    const seen = new Set<string>();
-    // The current Cloudflare Queues endpoint used by Wrangler defaults to 20 rows per page.
-    // Continue whenever a page is full; API-first operation above remains the preferred path.
-    const wranglerPageSize = 20;
-    for (let page = 1; page <= CLOUDFLARE_INVENTORY_MAX_PAGES; page++) {
-      const { stdout } = await wrangler(
-        page === 1 ? ['queues', 'list'] : ['queues', 'list', '--page', String(page)]
-      );
-      if (options.strictOutput && !isRecognizedQueueListOutput(stdout)) {
-        throw new Error('Wrangler output did not contain a recognizable Queue list');
-      }
-      const pageRows = parseQueueRows(stdout);
-      for (const queue of pageRows) {
-        const identity = `${queue.name}\u0000${queue.id ?? ''}`;
-        if (seen.has(identity)) {
-          throw new Error('Wrangler Queue inventory repeated a page or resource identity');
-        }
-        seen.add(identity);
-      }
-      queues.push(...pageRows);
-      if (queues.length > CLOUDFLARE_INVENTORY_MAX_RESOURCES) {
-        throw new Error('Wrangler Queue inventory exceeded the resource limit');
-      }
-      if (pageRows.length < wranglerPageSize) {
-        if (options.requireIds) assertQueueInventoryHasUniqueIds(queues, 'Wrangler');
-        return queues;
-      }
-    }
-    throw new Error('Wrangler Queue inventory exceeded the pagination limit');
-  } catch (error) {
-    wranglerError = error;
-  }
-
-  throw new Error(
-    `Failed to list Queues via the Cloudflare API (${describeInventoryError(
-      apiError,
-      'credentials unavailable'
-    )}) and Wrangler (${describeInventoryError(wranglerError, 'unknown Wrangler error')})`
-  );
+  if (options.requireIds) assertQueueInventoryHasUniqueIds(queues, 'Cloudflare API');
+  return queues;
 }
 
 /**
@@ -10858,79 +10791,6 @@ function normalizePagesProjectRows(rows: unknown): PagesProjectProviderIdentity[
   });
 }
 
-function parsePagesProjectListOutput(stdout: string): {
-  projects: PagesProjectProviderIdentity[];
-  recognized: boolean;
-} {
-  const normalized = stripAnsiSequences(stdout);
-  const trimmed = normalized.trim();
-  if (trimmed.length === 0 || /no\s+(?:pages\s+)?projects?\s+(?:found|exist)/iu.test(trimmed)) {
-    return { projects: [], recognized: true };
-  }
-
-  try {
-    const parsed = JSON.parse(trimmed) as unknown;
-    const rows = Array.isArray(parsed)
-      ? parsed
-      : parsed && typeof parsed === 'object' && 'result' in parsed
-        ? (parsed as { result?: unknown }).result
-        : undefined;
-    if (Array.isArray(rows)) {
-      const projects = rows.map((row, index) => {
-        const name =
-          row && typeof row === 'object' && 'name' in row
-            ? (row as { name?: unknown }).name
-            : undefined;
-        if (typeof name !== 'string' || !/^[a-z0-9][a-z0-9-]*$/iu.test(name.trim())) {
-          throw new TypeError(`Pages project list row ${index} did not contain a valid name`);
-        }
-        return { name: name.trim() };
-      });
-      return { projects, recognized: true };
-    }
-  } catch {
-    // Continue with the Wrangler table and legacy plain-text formats.
-  }
-
-  const lines = normalized.split('\n').filter((line) => line.trim());
-  const projects: Array<{ name: string }> = [];
-  let recognizedTable = false;
-
-  for (const rawLine of lines) {
-    const line = rawLine.trim();
-    // Skip header lines and empty lines
-    if (
-      line.startsWith('│') ||
-      line.startsWith('┌') ||
-      line.startsWith('└') ||
-      line.startsWith('├')
-    ) {
-      if (/\b(?:project\s+)?name\b/iu.test(line)) recognizedTable = true;
-      // Table format - extract project name from table row
-      const cells = line
-        .split('│')
-        .map((s) => s.trim())
-        .filter(Boolean);
-      if (
-        cells.length > 0 &&
-        cells[0] &&
-        !cells[0].includes('Name') &&
-        !cells[0].includes('─') &&
-        /^[a-z0-9][a-z0-9-]*$/iu.test(cells[0])
-      ) {
-        projects.push({ name: cells[0] });
-      }
-    } else if (/^[a-z0-9][a-z0-9-]*$/iu.test(line.trim())) {
-      // Plain text format
-      projects.push({ name: line.trim() });
-    }
-  }
-  return {
-    projects: Array.from(new Map(projects.map((project) => [project.name, project])).values()),
-    recognized: recognizedTable || projects.length > 0,
-  };
-}
-
 async function listPagesProjectsViaApi(): Promise<PagesProjectProviderIdentity[] | null> {
   return listCloudflarePaginatedResourcesViaApi({
     path: 'pages/projects',
@@ -10951,41 +10811,9 @@ export async function listPagesProjects(
   if (options.requireIdentityForEnvironment) {
     validateEnvName(options.requireIdentityForEnvironment);
   }
-  let apiError: unknown;
-  try {
-    const projects = await listPagesProjectsViaApi();
-    if (projects) return projects;
-  } catch (error) {
-    apiError = error;
-  }
-
-  try {
-    const { stdout } = await wrangler(['pages', 'project', 'list']);
-    const parsed = parsePagesProjectListOutput(stdout);
-    if (options.strictOutput && !parsed.recognized) {
-      throw new Error('Wrangler output did not contain a recognizable Pages project list');
-    }
-    const projectsRequiringIdentity = options.requireIdentityForEnvironment
-      ? parsed.projects.filter((project) =>
-          isPagesNameForEnvironment(options.requireIdentityForEnvironment!, project.name)
-        )
-      : parsed.projects;
-    if (options.requireIdentity && projectsRequiringIdentity.length > 0) {
-      throw new Error(
-        'Cloudflare Pages inventory omitted provider ID/created_on; name-only cleanup is blocked',
-        { cause: apiError }
-      );
-    }
-    return parsed.projects;
-  } catch (error) {
-    if (apiError) {
-      throw new AggregateError(
-        [apiError, error],
-        'Pages project inventory failed through both the Cloudflare API and Wrangler'
-      );
-    }
-    throw error;
-  }
+  const projects = await listPagesProjectsViaApi();
+  if (!projects) throw cloudflareApiCredentialsUnavailableError('Pages project inventory');
+  return projects;
 }
 
 /**
@@ -11415,10 +11243,6 @@ type WorkerDeleteResult =
   | { status: 'already_absent'; error: string }
   | { status: 'failed'; error: string };
 
-function isWorkerAlreadyAbsentError(error: string): boolean {
-  return /(not found|does not exist|could not find|no such script|10007)/iu.test(error);
-}
-
 async function assertWorkerDeletionIdentity(
   target: WorkerDeletionTarget,
   onRetry?: (message: string) => void
@@ -11451,11 +11275,47 @@ async function assertWorkerDeletionIdentity(
   return 'owned';
 }
 
+async function deleteWorkerScriptViaApi(
+  name: string,
+  credentials: CloudflareInventoryCredentials
+): Promise<'deleted' | 'already_absent'> {
+  // Matches `wrangler delete --force`: delete even when other Workers still bind to this one.
+  // One provider attempt per call; deleteWorkerWithResult re-checks ownership between attempts.
+  const { response, data } = await requestCloudflareAccountApiJson<CloudflareApiEnvelope>({
+    credentials,
+    path: `workers/scripts/${encodeURIComponent(name)}?force=true`,
+    method: 'DELETE',
+    options: {
+      label: `Cloudflare Worker delete for ${name}`,
+      retryMode: 'idempotent_mutation',
+      maxAttempts: 1,
+    },
+  });
+  const errorCodes = cloudflareApiErrorCodes(data);
+  if (
+    response.status === 404 ||
+    errorCodes.some((code) => WORKER_SCRIPT_NOT_FOUND_ERROR_CODES.has(code))
+  ) {
+    return 'already_absent';
+  }
+  if (response.ok && data.success !== false) return 'deleted';
+  const detail = formatCloudflareApiMessages(data);
+  throw new Error(
+    `Cloudflare Worker delete failed for ${name} (${response.status})${detail ? `: ${detail}` : ''}`
+  );
+}
+
 async function deleteWorkerWithResult(
   name: string,
   onProgress?: (message: string) => void,
   beforeAttempt?: () => Promise<'owned' | 'already_absent'>
 ): Promise<WorkerDeleteResult> {
+  let credentials: CloudflareInventoryCredentials;
+  try {
+    credentials = await requireCloudflareInventoryCredentials(`Worker ${name} deletion`);
+  } catch (error) {
+    return { status: 'failed', error: sanitizeError(error) };
+  }
   let lastError = 'unknown error';
 
   for (let attempt = 1; attempt <= WORKER_DELETE_MAX_ATTEMPTS; attempt++) {
@@ -11463,13 +11323,12 @@ async function deleteWorkerWithResult(
       if ((await beforeAttempt?.()) === 'already_absent') {
         return { status: 'already_absent', error: 'Worker is already absent' };
       }
-      await wrangler(['delete', '--name', name, '--force']);
+      if ((await deleteWorkerScriptViaApi(name, credentials)) === 'already_absent') {
+        return { status: 'already_absent', error: `Worker ${name} does not exist` };
+      }
       return { status: 'deleted' };
     } catch (error) {
       lastError = sanitizeError(error);
-      if (isWorkerAlreadyAbsentError(lastError)) {
-        return { status: 'already_absent', error: lastError };
-      }
       if (attempt < WORKER_DELETE_MAX_ATTEMPTS) {
         onProgress?.(
           `  ⏳ Retrying Worker deletion for ${name} (${attempt + 1}/${WORKER_DELETE_MAX_ATTEMPTS})...`
@@ -11516,131 +11375,144 @@ function isWorkerInventoryNotFoundError(message: string): boolean {
   );
 }
 
-function isRetryableWorkerInventoryError(message: string): boolean {
-  return (
-    isD1RateLimitError(message) ||
-    /authentication error\s*\[code:\s*10000\]/iu.test(message) ||
-    /\b5\d{2}\b|service unavailable|internal server error|fetch failed|network error|econnreset|etimedout|timed out/iu.test(
-      message
-    )
-  );
+/**
+ * Format a deployment source exactly as `wrangler deployments list` printed it, so callers that
+ * compare the label (for example `Secret Change`) keep their behaviour.
+ */
+function formatWorkerDeploymentSource(source: unknown, triggeredBy: unknown): string {
+  if (triggeredBy === undefined) {
+    switch (source) {
+      case 'api':
+        return 'API 📡';
+      case 'dash':
+        return 'Dashboard 🖥️';
+      case 'wrangler':
+        return 'Wrangler 🤠';
+      case 'terraform':
+        return 'Terraform 🏗️';
+      default:
+        return `Other (${typeof source === 'string' ? source : JSON.stringify(source)})`;
+    }
+  }
+  switch (triggeredBy) {
+    case 'upload':
+      return 'Upload';
+    case 'secret':
+      return 'Secret Change';
+    case 'rollback':
+      return 'Rollback';
+    case 'promotion':
+      return 'Promotion';
+    default:
+      return `Unknown (${typeof triggeredBy === 'string' ? triggeredBy : JSON.stringify(triggeredBy)})`;
+  }
 }
 
-function parseLatestWorkerDeployment(stdout: string): {
-  createdAt: string | null;
+/** Select the newest deployment; the provider does not guarantee newest-first ordering. */
+export function normalizeWorkerDeploymentsResponse(payload: unknown): {
+  createdAt: string;
   author: string | null;
   versionId: string | null;
-  source: string | null;
+  source: string;
 } {
-  const deploymentStarts = Array.from(
-    stdout.matchAll(/^Created:\s+(\d{4}-\d{2}-\d{2}T[\d:.]+Z)\s*$/gm)
-  );
-
-  let latest: {
-    createdAt: string;
-    index: number;
-    nextIndex: number;
-  } | null = null;
-
-  for (let index = 0; index < deploymentStarts.length; index++) {
-    const match = deploymentStarts[index];
-    const createdAt = match[1];
-    if (!createdAt || match.index === undefined) {
-      continue;
+  const result =
+    payload && typeof payload === 'object' && !Array.isArray(payload)
+      ? (payload as { result?: unknown }).result
+      : undefined;
+  const deployments =
+    result && typeof result === 'object' && !Array.isArray(result)
+      ? (result as { deployments?: unknown }).deployments
+      : undefined;
+  if (!Array.isArray(deployments)) {
+    throw new Error('cloudflare_worker_deployment_response_invalid');
+  }
+  let latest: { createdAtMs: number; createdAt: string; row: Record<string, unknown> } | null =
+    null;
+  for (const row of deployments) {
+    if (!row || typeof row !== 'object' || Array.isArray(row)) {
+      throw new Error('cloudflare_worker_deployment_response_invalid');
     }
-    const parsed = Date.parse(createdAt);
-    const latestParsed = latest ? Date.parse(latest.createdAt) : Number.NEGATIVE_INFINITY;
-    if (!latest || parsed > latestParsed) {
-      latest = {
-        createdAt,
-        index: match.index,
-        nextIndex: deploymentStarts[index + 1]?.index ?? stdout.length,
-      };
+    const value = row as Record<string, unknown>;
+    const createdAtMs =
+      typeof value.created_on === 'string' ? Date.parse(value.created_on) : Number.NaN;
+    if (!Number.isFinite(createdAtMs)) {
+      throw new Error('cloudflare_worker_deployment_response_invalid');
+    }
+    if (!latest || createdAtMs > latest.createdAtMs) {
+      latest = { createdAtMs, createdAt: new Date(createdAtMs).toISOString(), row: value };
     }
   }
-
   if (!latest) {
-    return {
-      createdAt: null,
-      author: null,
-      versionId: null,
-      source: null,
-    };
+    throw new Error('cloudflare_worker_deployment_response_empty');
   }
-
-  const block = stdout.slice(latest.index, latest.nextIndex);
-  const authorMatch = block.match(/^Author:\s+(\S+)/m);
-  const sourceMatch = block.match(/^Source:\s+(.+)$/m);
-  const versionMatch = block.match(/^Version\(s\):\s+\(\d+%\)\s+([a-f0-9-]+)/m);
+  const authorEmail = latest.row.author_email;
+  const versions = Array.isArray(latest.row.versions) ? latest.row.versions : [];
+  const firstVersion = versions[0] as { version_id?: unknown } | undefined;
+  const versionId =
+    typeof firstVersion?.version_id === 'string' && firstVersion.version_id.trim()
+      ? firstVersion.version_id.trim()
+      : null;
+  const annotations =
+    latest.row.annotations && typeof latest.row.annotations === 'object'
+      ? (latest.row.annotations as Record<string, unknown>)
+      : undefined;
   return {
     createdAt: latest.createdAt,
-    author: authorMatch?.[1] || null,
-    versionId: versionMatch?.[1] || null,
-    source: sourceMatch?.[1]?.trim() || null,
+    author: typeof authorEmail === 'string' && authorEmail.trim() ? authorEmail.trim() : null,
+    versionId,
+    source: formatWorkerDeploymentSource(latest.row.source, annotations?.['workers/triggered_by']),
   };
 }
 
+function isWorkerScriptNotFoundResponse(response: Response, data: CloudflareApiEnvelope): boolean {
+  return (
+    response.status === 404 ||
+    cloudflareApiErrorCodes(data).some((code) => WORKER_SCRIPT_NOT_FOUND_ERROR_CODES.has(code)) ||
+    isWorkerInventoryNotFoundError(formatCloudflareApiMessages(data))
+  );
+}
+
 export async function getWorkerDeployments(name: string): Promise<WorkerDeploymentInfo> {
-  const maxAttempts = process.env.NODE_ENV === 'test' ? 2 : 4;
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    try {
-      const { stdout, stderr } = await wrangler(['deployments', 'list', '--name', name], {
-        // This output is parsed below. A process-wide WRANGLER_LOG=warn suppresses successful
-        // Wrangler output entirely, so force the machine-consumer level for this subprocess.
-        env: { WRANGLER_LOG: 'log' },
-      });
-
-      // Check if worker doesn't exist
-      if (isWorkerInventoryNotFoundError(stderr)) {
-        return {
-          name,
-          exists: false,
-          lastDeployedAt: null,
-          author: null,
-          versionId: null,
-          source: null,
-        };
-      }
-
-      // Wrangler does not guarantee newest-first output here; secret changes can appear before
-      // the upload deployment. Use the max top-level Created timestamp instead of the first one.
-      const deployment = parseLatestWorkerDeployment(stdout);
-      if (!deployment.createdAt) {
-        throw new Error('wrangler_worker_deployment_output_unparseable');
-      }
-
+  try {
+    const credentials = await requireCloudflareInventoryCredentials(
+      `Worker deployment inventory for ${name}`
+    );
+    const { response, data } = await requestCloudflareAccountApiJson<CloudflareApiEnvelope>({
+      credentials,
+      path: `workers/scripts/${encodeURIComponent(name)}/deployments`,
+      options: { label: `Cloudflare Worker deployment inventory for ${name}`, retryMode: 'read' },
+    });
+    if (!response.ok && isWorkerScriptNotFoundResponse(response, data)) {
       return {
         name,
-        exists: true,
-        lastDeployedAt: deployment.createdAt,
-        author: deployment.author,
-        versionId: deployment.versionId,
-        source: deployment.source,
+        exists: false,
+        lastDeployedAt: null,
+        author: null,
+        versionId: null,
+        source: null,
       };
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      if (isWorkerInventoryNotFoundError(message)) {
-        return {
-          name,
-          exists: false,
-          lastDeployedAt: null,
-          author: null,
-          versionId: null,
-          source: null,
-        };
-      }
-      const retryable = isRetryableWorkerInventoryError(message);
-      if (!retryable || attempt === maxAttempts) {
-        throw new Error(`Worker deployment inventory unavailable for ${name}: ${message}`, {
-          cause: error,
-        });
-      }
-      if (process.env.NODE_ENV !== 'test') {
-        await sleep(Math.min(1_000 * 2 ** (attempt - 1), 5_000));
-      }
     }
+    if (!response.ok || data.success === false) {
+      const detail = formatCloudflareApiMessages(data);
+      throw new Error(
+        `Cloudflare Worker deployment inventory failed (${response.status})${detail ? `: ${detail}` : ''}`
+      );
+    }
+    const deployment = normalizeWorkerDeploymentsResponse(data);
+    return {
+      name,
+      exists: true,
+      lastDeployedAt: deployment.createdAt,
+      author: deployment.author,
+      versionId: deployment.versionId,
+      source: deployment.source,
+    };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    throw new Error(`Worker deployment inventory unavailable for ${name}: ${message}`, {
+      cause: error,
+    });
   }
-  throw new Error(`Worker deployment inventory retry loop exited unexpectedly for ${name}`);
 }
 
 /** Verify that a specific uploaded Worker Version still belongs to the named script. */
@@ -11648,36 +11520,38 @@ export async function getWorkerVersion(
   name: string,
   versionId: string
 ): Promise<WorkerVersionInfo> {
-  const maxAttempts = process.env.NODE_ENV === 'test' ? 2 : 4;
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    try {
-      const { stdout } = await wrangler(['versions', 'view', versionId, '--name', name, '--json'], {
-        env: { WRANGLER_LOG: 'log' },
-      });
-      const parsed = JSON.parse(stdout) as { id?: unknown };
-      if (!parsed || typeof parsed !== 'object' || typeof parsed.id !== 'string') {
-        throw new Error('wrangler_worker_version_output_unparseable');
-      }
-      if (parsed.id !== versionId) {
-        throw new Error(`wrangler_worker_version_id_mismatch:${versionId}:${parsed.id}`);
-      }
-      return { name, exists: true, versionId: parsed.id };
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      if (isWorkerInventoryNotFoundError(message)) {
-        return { name, exists: false, versionId: null };
-      }
-      if (!isRetryableWorkerInventoryError(message) || attempt === maxAttempts) {
-        throw new Error(`Worker version inventory unavailable for ${name}: ${message}`, {
-          cause: error,
-        });
-      }
-      if (process.env.NODE_ENV !== 'test') {
-        await sleep(Math.min(1_000 * 2 ** (attempt - 1), 5_000));
-      }
+  try {
+    const credentials = await requireCloudflareInventoryCredentials(
+      `Worker version inventory for ${name}`
+    );
+    const { response, data } = await requestCloudflareAccountApiJson<CloudflareApiEnvelope>({
+      credentials,
+      path: `workers/scripts/${encodeURIComponent(name)}/versions/${encodeURIComponent(versionId)}`,
+      options: { label: `Cloudflare Worker version inventory for ${name}`, retryMode: 'read' },
+    });
+    if (!response.ok && isWorkerScriptNotFoundResponse(response, data)) {
+      return { name, exists: false, versionId: null };
     }
+    if (!response.ok || data.success === false) {
+      const detail = formatCloudflareApiMessages(data);
+      throw new Error(
+        `Cloudflare Worker version inventory failed (${response.status})${detail ? `: ${detail}` : ''}`
+      );
+    }
+    const result = data.result as { id?: unknown } | null | undefined;
+    if (!result || typeof result !== 'object' || typeof result.id !== 'string') {
+      throw new Error('cloudflare_worker_version_response_invalid');
+    }
+    if (result.id !== versionId) {
+      throw new Error(`cloudflare_worker_version_id_mismatch:${versionId}:${result.id}`);
+    }
+    return { name, exists: true, versionId: result.id };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    throw new Error(`Worker version inventory unavailable for ${name}: ${message}`, {
+      cause: error,
+    });
   }
-  throw new Error(`Worker version inventory retry loop exited unexpectedly for ${name}`);
 }
 
 /**
@@ -11795,39 +11669,6 @@ async function collectKnownR2ObjectsByBucket(
   return new Map(
     [...objectsByBucket.entries()].map(([bucketName, keys]) => [bucketName, [...keys]])
   );
-}
-
-async function removeKnownR2Objects(
-  bucketName: string,
-  objectKeys: string[],
-  onProgress?: (message: string) => void,
-  verifyOwnership?: () => Promise<void>
-): Promise<void> {
-  if (objectKeys.length === 0) {
-    return;
-  }
-
-  onProgress?.(`  🧹 Emptying known R2 objects: ${bucketName} (${objectKeys.length})...`);
-  const concurrency = 5;
-  let removed = 0;
-  let completed = 0;
-  for (let offset = 0; offset < objectKeys.length; offset += concurrency) {
-    await verifyOwnership?.();
-    const batch = objectKeys.slice(offset, offset + concurrency);
-    await Promise.all(
-      batch.map(async (objectKey) => {
-        await wrangler(['r2', 'object', 'delete', `${bucketName}/${objectKey}`, '--remote']);
-        removed += 1;
-        completed += 1;
-        if (completed % 50 === 0 || completed === objectKeys.length) {
-          onProgress?.(
-            `  R2 object cleanup progress for ${bucketName}: ${completed}/${objectKeys.length}`
-          );
-        }
-      })
-    );
-  }
-  onProgress?.(`  R2 objects removed for ${bucketName}: ${removed}/${objectKeys.length}`);
 }
 
 export async function resolveR2ApiCredentials(input: {
@@ -12128,31 +11969,6 @@ async function requestR2Api<
   throw new Error(`${label} OAuth refresh retry loop exited unexpectedly`);
 }
 
-function parseR2BucketInfoOutput(
-  stdout: string,
-  expectedName: string
-): R2BucketProviderIdentity & { creationDate: string } {
-  const cleaned = stripAnsiSequences(stdout).trim();
-  let row: unknown;
-  try {
-    const parsed: unknown = JSON.parse(cleaned);
-    row =
-      parsed && typeof parsed === 'object' && !Array.isArray(parsed) && 'result' in parsed
-        ? (parsed as { result?: unknown }).result
-        : parsed;
-  } catch {
-    const exact = parseR2BucketRows(cleaned).find((candidate) => candidate.name === expectedName);
-    if (!exact) throw new Error(`Wrangler omitted exact identity for R2 bucket ${expectedName}`);
-    assertR2BucketIdentityComplete(exact);
-    return exact;
-  }
-
-  const exact = normalizeR2BucketRows([row]).find((candidate) => candidate.name === expectedName);
-  if (!exact) throw new Error(`Wrangler omitted exact identity for R2 bucket ${expectedName}`);
-  assertR2BucketIdentityComplete(exact);
-  return exact;
-}
-
 /**
  * Read one exact R2 provider generation. Ownership-sensitive paths must not repeatedly depend on
  * the account-wide list when Cloudflare exposes a bucket-scoped identity endpoint.
@@ -12163,42 +11979,20 @@ async function getR2BucketIdentityStrict(
 ): Promise<(R2BucketProviderIdentity & { creationDate: string }) | null> {
   if (!R2_BUCKET_NAME_PATTERN.test(name)) throw new Error('invalid_r2_bucket_name');
 
-  let apiError: unknown;
-  try {
-    const credentials = pinnedCredentials ?? (await resolveCloudflareInventoryCredentials());
-    if (credentials) {
-      const { data, notFound } = await requestR2Api<CloudflareR2BucketGetResponse>(
-        `https://api.cloudflare.com/client/v4/accounts/${credentials.accountId}/r2/buckets/${encodeURIComponent(name)}`,
-        { headers: { Authorization: `Bearer ${credentials.token}` } },
-        `Cloudflare R2 bucket ${name} identity`,
-        true,
-        credentials.source
-      );
-      if (notFound) return null;
-      const exact = normalizeR2BucketRows([data.result]).find(
-        (candidate) => candidate.name === name
-      );
-      if (!exact) throw new Error(`Cloudflare omitted exact identity for R2 bucket ${name}`);
-      assertR2BucketIdentityComplete(exact);
-      return exact;
-    }
-  } catch (error) {
-    apiError = error;
-  }
-
-  try {
-    const { stdout } = await wrangler(['r2', 'bucket', 'info', name, '--json']);
-    return parseR2BucketInfoOutput(stdout, name);
-  } catch (error) {
-    if (isCloudflareResourceAlreadyAbsent(error)) return null;
-    if (apiError) {
-      throw new AggregateError(
-        [apiError, error],
-        `R2 bucket ${name} identity failed through both the Cloudflare API and Wrangler`
-      );
-    }
-    throw error;
-  }
+  const credentials = pinnedCredentials ?? (await resolveCloudflareInventoryCredentials());
+  if (!credentials) throw cloudflareApiCredentialsUnavailableError(`R2 bucket ${name} identity`);
+  const { data, notFound } = await requestR2Api<CloudflareR2BucketGetResponse>(
+    `https://api.cloudflare.com/client/v4/accounts/${credentials.accountId}/r2/buckets/${encodeURIComponent(name)}`,
+    { headers: { Authorization: `Bearer ${credentials.token}` } },
+    `Cloudflare R2 bucket ${name} identity`,
+    true,
+    credentials.source
+  );
+  if (notFound) return null;
+  const exact = normalizeR2BucketRows([data.result]).find((candidate) => candidate.name === name);
+  if (!exact) throw new Error(`Cloudflare omitted exact identity for R2 bucket ${name}`);
+  assertR2BucketIdentityComplete(exact);
+  return exact;
 }
 
 async function getR2ObjectBytesViaApi(input: {
@@ -12556,75 +12350,40 @@ export async function deleteR2Bucket(
     }
     const credentials =
       options.apiCredentials === undefined ? await getR2ApiCredentials() : options.apiCredentials;
-    if (credentials) {
-      const manualCleanupTarget = await removeAllR2ObjectsViaApi(
-        name,
-        credentials,
-        ownership.ownershipMarkerKey,
-        options.onProgress,
-        async () => {
-          if (
-            (await assertLiveR2DeletionIdentity(ownership, { requireMarker: true })) === 'absent'
-          ) {
-            throw new Error(`R2 bucket ${name} disappeared during guarded object cleanup`);
-          }
+    if (!credentials) {
+      throw cloudflareApiCredentialsUnavailableError(`R2 bucket ${name} deletion`);
+    }
+    const manualCleanupTarget = await removeAllR2ObjectsViaApi(
+      name,
+      credentials,
+      ownership.ownershipMarkerKey,
+      options.onProgress,
+      async () => {
+        if ((await assertLiveR2DeletionIdentity(ownership, { requireMarker: true })) === 'absent') {
+          throw new Error(`R2 bucket ${name} disappeared during guarded object cleanup`);
         }
-      );
-      if (manualCleanupTarget) {
-        return { status: 'manual_cleanup_required', target: manualCleanupTarget };
       }
-      if ((await assertLiveR2DeletionIdentity(ownership, { requireMarker: true })) === 'absent') {
-        return { status: 'deleted' };
-      }
-      await deleteR2ObjectViaApi(name, ownership.ownershipMarkerKey, credentials);
-      // The provider exposes only a name-addressed DELETE, with no generation precondition. Keep
-      // the marker until the final stage, then minimize (but cannot eliminate) the last GET/DELETE
-      // TOCTOU window by re-reading creation_date immediately before the one-shot bucket DELETE.
-      if ((await assertLiveR2DeletionIdentity(ownership, { requireMarker: false })) === 'absent') {
-        return { status: 'deleted' };
-      }
-      try {
-        await deleteR2BucketViaApi(name, credentials);
-      } catch (error) {
-        const state = await assertLiveR2DeletionIdentity(ownership, { requireMarker: false });
-        if (state === 'absent') return { status: 'deleted' };
-        await restoreR2OwnershipMarkerAfterAmbiguousDelete(ownership);
-        throw error;
-      }
-    } else {
-      await removeKnownR2Objects(
-        name,
-        (options.objectKeys ?? []).filter((key) => key !== ownership.ownershipMarkerKey),
-        options.onProgress,
-        async () => {
-          if (
-            (await assertLiveR2DeletionIdentity(ownership, { requireMarker: true })) === 'absent'
-          ) {
-            throw new Error(`R2 bucket ${name} disappeared during guarded object cleanup`);
-          }
-        }
-      );
-      if ((await assertLiveR2DeletionIdentity(ownership, { requireMarker: true })) === 'absent') {
-        return { status: 'deleted' };
-      }
-      await wrangler([
-        'r2',
-        'object',
-        'delete',
-        `${name}/${ownership.ownershipMarkerKey}`,
-        '--remote',
-      ]);
-      if ((await assertLiveR2DeletionIdentity(ownership, { requireMarker: false })) === 'absent') {
-        return { status: 'deleted' };
-      }
-      try {
-        await wrangler(['r2', 'bucket', 'delete', name]);
-      } catch (error) {
-        const state = await assertLiveR2DeletionIdentity(ownership, { requireMarker: false });
-        if (state === 'absent') return { status: 'deleted' };
-        await restoreR2OwnershipMarkerAfterAmbiguousDelete(ownership);
-        throw error;
-      }
+    );
+    if (manualCleanupTarget) {
+      return { status: 'manual_cleanup_required', target: manualCleanupTarget };
+    }
+    if ((await assertLiveR2DeletionIdentity(ownership, { requireMarker: true })) === 'absent') {
+      return { status: 'deleted' };
+    }
+    await deleteR2ObjectViaApi(name, ownership.ownershipMarkerKey, credentials);
+    // The provider exposes only a name-addressed DELETE, with no generation precondition. Keep
+    // the marker until the final stage, then minimize (but cannot eliminate) the last GET/DELETE
+    // TOCTOU window by re-reading creation_date immediately before the one-shot bucket DELETE.
+    if ((await assertLiveR2DeletionIdentity(ownership, { requireMarker: false })) === 'absent') {
+      return { status: 'deleted' };
+    }
+    try {
+      await deleteR2BucketViaApi(name, credentials);
+    } catch (error) {
+      const state = await assertLiveR2DeletionIdentity(ownership, { requireMarker: false });
+      if (state === 'absent') return { status: 'deleted' };
+      await restoreR2OwnershipMarkerAfterAmbiguousDelete(ownership);
+      throw error;
     }
     return { status: 'deleted' };
   } catch (error) {
