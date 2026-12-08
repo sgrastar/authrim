@@ -1,10 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   CF_BOOTSTRAP_TOKEN_TTL_MS,
-  CF_TOKEN_MANAGEMENT_TTL_MS,
+  CF_CLEANUP_TICKET_TTL_MS,
   cfBootstrapAvailable,
   issueCfBootstrapToken,
-  mintCfTokenManagementCredential,
+  mintCfCleanupTicket,
   type CfBootstrapDependencies,
 } from '../core/cf-bootstrap-token.js';
 
@@ -105,12 +105,12 @@ describe('issueCfBootstrapToken', () => {
   });
 });
 
-describe('mintCfTokenManagementCredential', () => {
+describe('mintCfCleanupTicket', () => {
   it('mints a session-named short-lived token and deletes it on dispose', async () => {
     const d = deps();
-    const credential = await mintCfTokenManagementCredential(ACCOUNT, d);
+    const credential = await mintCfCleanupTicket(ACCOUNT, d);
     expect(credential.token).toBe('secret-1');
-    expect(d.mint).toHaveBeenCalledWith(ACCOUNT, { ttlMs: CF_TOKEN_MANAGEMENT_TTL_MS });
+    expect(d.mint).toHaveBeenCalledWith(ACCOUNT, { ttlMs: CF_CLEANUP_TICKET_TTL_MS });
     expect(d.remove).not.toHaveBeenCalled();
     await credential.dispose();
     expect(d.remove).toHaveBeenCalledWith('token-1', ACCOUNT);
@@ -118,7 +118,7 @@ describe('mintCfTokenManagementCredential', () => {
 
   it('dispose never throws (the token expires on its own)', async () => {
     const d = deps({ remove: vi.fn(async () => Promise.reject(new Error('gone'))) });
-    const credential = await mintCfTokenManagementCredential(ACCOUNT, d);
+    const credential = await mintCfCleanupTicket(ACCOUNT, d);
     await expect(credential.dispose()).resolves.toBeUndefined();
   });
 });

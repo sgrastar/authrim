@@ -7,6 +7,9 @@ export default defineConfig({
     environment: 'node',
     include: ['src/**/*.test.ts'],
     fileParallelism: false,
+    // The default sign-in mode depends on whether the pinned cf is installed on this Node.js. Pin the
+    // suite to one mode so results do not depend on the runner; cf-mode tests set it themselves.
+    env: { AUTHRIM_CLOUDFLARE_CLI: 'wrangler' },
     testTimeout: 15_000,
     coverage: {
       reporter: ['text', 'json-summary', 'json', 'html'],

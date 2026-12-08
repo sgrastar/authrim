@@ -1,25 +1,29 @@
+import { CF_VERSION } from '../core/cf-cli.js';
 import { readdirSync } from 'node:fs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   activeCfSession,
+  BOOTSTRAP_TICKET_PERMISSION,
+  buildBootstrapTicketPolicy,
   buildSessionPolicy,
-  buildTokenManagementPolicy,
   cfProfileTokenAccount,
+  cfProfileTokenOps,
   CfSessionError,
   cleanupStaleSessionTokens,
   commandUsesCloudflare,
   ensureCfSession,
-  mintTokenManagementToken,
+  mintBootstrapTicket,
   PROFILE_OVERRIDING_ENV,
   readCfWorkersPlan,
   releaseCfSession,
   resetCfSessionForTesting,
   retainCfSession,
   SESSION_ACCOUNT_PERMISSIONS,
+  SESSION_EFFECTIVE_DELAYS_MS,
+  sessionTokenEffective,
   SESSION_REFRESH_RETRY_MS,
   SESSION_TTL_MS,
   SESSION_ZONE_PERMISSIONS,
-  TOKEN_MANAGEMENT_PERMISSION,
   sessionTokenCreatedAt,
   type CfSessionDependencies,
 } from '../core/cf-session.js';
@@ -134,7 +138,9 @@ afterEach(() => {
 describe('ensureCfSession', () => {
   it('does nothing in Wrangler mode or when the operator set an API token', async () => {
     const h = harness();
-    await expect(ensureCfSession({}, h.deps)).resolves.toBeNull();
+    await expect(
+      ensureCfSession({ AUTHRIM_CLOUDFLARE_CLI: 'wrangler' }, h.deps)
+    ).resolves.toBeNull();
     await expect(
       ensureCfSession({ AUTHRIM_CLOUDFLARE_CLI: 'cf', CLOUDFLARE_API_TOKEN: 'operator' }, h.deps)
     ).resolves.toBeNull();
@@ -279,7 +285,7 @@ describe('ensureCfSession', () => {
     h.whoami = Object.assign(new Error('cf whoami failed'), { reason: 'error_result' });
     await expect(ensureCfSession(env, h.deps)).rejects.toMatchObject({
       code: 'cf_not_logged_in',
-      message: expect.stringContaining('cf auth create authrim-setup'),
+      message: expect.stringContaining(`npx cf@${CF_VERSION} auth create authrim-setup`),
     });
 
     h.whoami = { authenticated: false, accounts: [], scopes: [] };
@@ -502,7 +508,9 @@ describe('readCfWorkersPlan', () => {
 
   it('is unknown outside cf mode, without an account, or when the read fails', async () => {
     const h = plan([{ rate_plan: { id: 'workers_paid' } }]);
-    await expect(readCfWorkersPlan(ACCOUNT, {}, h.deps)).resolves.toBe('unknown');
+    await expect(
+      readCfWorkersPlan(ACCOUNT, { AUTHRIM_CLOUDFLARE_CLI: 'wrangler' }, h.deps)
+    ).resolves.toBe('unknown');
     await expect(readCfWorkersPlan(undefined, env, h.deps)).resolves.toBe('unknown');
     expect(h.calls).toEqual([]);
     await expect(readCfWorkersPlan(ACCOUNT, env, plan(new Error('403')).deps)).resolves.toBe(
@@ -514,34 +522,91 @@ describe('readCfWorkersPlan', () => {
   });
 });
 
-describe('token-management tokens', () => {
-  it('keeps token management out of the session token', () => {
-    expect(SESSION_ACCOUNT_PERMISSIONS).not.toContain(TOKEN_MANAGEMENT_PERMISSION);
+describe('session token activation', () => {
+  it('waits until the new token is in effect before putting it in the environment', async () => {
+    const h = harness();
+    const sleeps: number[] = [];
+    let checks = 0;
+    h.deps.sleep = async (delayMs) => {
+      sleeps.push(delayMs);
+      // Nothing may see the token while it is not in effect yet.
+      expect(env.CLOUDFLARE_API_TOKEN).toBeUndefined();
+    };
+    h.deps.tokenEffective = vi.fn(async (token: string, accountId: string) => {
+      expect(token).toBe('secret-value-1');
+      expect(accountId).toBe(ACCOUNT);
+      return ++checks >= 3;
+    });
+    await expect(ensureCfSession(env, h.deps)).resolves.toMatchObject({ id: 'token-1' });
+    expect(sleeps).toEqual(SESSION_EFFECTIVE_DELAYS_MS.slice(0, 2));
+    expect(env.CLOUDFLARE_API_TOKEN).toBe('secret-value-1');
+  });
+
+  it('checks a token with a D1 list read the session permissions allow', async () => {
+    const fetcher = vi.fn(async () => new Response('{}', { status: 401 }));
+    await expect(
+      sessionTokenEffective('secret', ACCOUNT, fetcher as unknown as typeof fetch)
+    ).resolves.toBe(false);
+    const [url, init] = fetcher.mock.calls[0] as unknown as [string, { headers: unknown }];
+    expect(url).toBe(
+      `https://api.cloudflare.com/client/v4/accounts/${ACCOUNT}/d1/database?per_page=10`
+    );
+    expect(init.headers).toEqual({ Authorization: 'Bearer secret' });
+    expect(SESSION_ACCOUNT_PERMISSIONS).toContain('D1 Write');
+    fetcher.mockResolvedValueOnce(new Response('{}', { status: 200 }));
+    await expect(
+      sessionTokenEffective('secret', ACCOUNT, fetcher as unknown as typeof fetch)
+    ).resolves.toBe(true);
+    fetcher.mockRejectedValueOnce(new Error('offline'));
+    await expect(
+      sessionTokenEffective('secret', ACCOUNT, fetcher as unknown as typeof fetch)
+    ).resolves.toBe(false);
+  });
+
+  it('deletes a token that never takes effect and reports it', async () => {
+    const h = harness();
+    h.deps.sleep = async () => undefined;
+    h.deps.tokenEffective = vi.fn(async () => false);
+    await expect(ensureCfSession(env, h.deps)).rejects.toMatchObject({
+      code: 'cf_session_token_invalid',
+    });
+    expect(h.deps.tokenEffective).toHaveBeenCalledTimes(SESSION_EFFECTIVE_DELAYS_MS.length + 1);
+    expect(commands(h)).toContain('accounts tokens delete token-1');
+    expect(env.CLOUDFLARE_API_TOKEN).toBeUndefined();
+    expect(activeCfSession()).toBeNull();
+  });
+});
+
+describe('bootstrap tickets and profile token operations', () => {
+  it('keeps every API token permission out of the session token', () => {
+    // An OAuth session cannot grant them, so asking for one fails the whole session mint.
+    expect(SESSION_ACCOUNT_PERMISSIONS.filter((name) => /API Tokens/u.test(name))).toEqual([]);
     const policy = buildSessionPolicy(groups, ACCOUNT) as { permission_groups: { id: string }[] }[];
     expect(policy.flatMap((entry) => entry.permission_groups)).not.toContainEqual({
       id: 'tokens-write',
     });
   });
 
-  it('grants only Account API Tokens Write on the account', () => {
-    expect(buildTokenManagementPolicy(groups, ACCOUNT)).toEqual([
+  it('grants a ticket only Account Settings Read on the account', () => {
+    const ticketGroup = groups.find((group) => group.name === BOOTSTRAP_TICKET_PERMISSION)!;
+    expect(buildBootstrapTicketPolicy(groups, ACCOUNT)).toEqual([
       {
         effect: 'allow',
-        permission_groups: [{ id: 'tokens-write' }],
+        permission_groups: [{ id: ticketGroup.id }],
         resources: { [`com.cloudflare.api.account.${ACCOUNT}`]: '*' },
       },
     ]);
     expect(() =>
-      buildTokenManagementPolicy(
-        groups.filter((group) => group.id !== 'tokens-write'),
+      buildBootstrapTicketPolicy(
+        groups.filter((group) => group.name !== BOOTSTRAP_TICKET_PERMISSION),
         ACCOUNT
       )
-    ).toThrow('Cloudflare permission groups not found: Account API Tokens Write');
+    ).toThrow('Cloudflare permission groups not found: Account Settings Read');
   });
 
-  it('mints under the given name and lifetime, or under a session name', async () => {
+  it('mints a ticket under the given name and lifetime, or under a session name', async () => {
     const h = harness();
-    const named = await mintTokenManagementToken(
+    const named = await mintBootstrapTicket(
       ACCOUNT,
       { name: 'authrim-prod-01234567-bootstrap', ttlMs: 60_000 },
       env,
@@ -557,12 +622,82 @@ describe('token-management tokens', () => {
     expect(create.args).toContain('authrim-prod-01234567-bootstrap');
     expect(create.args).toContain(new Date(START + 60_000).toISOString().replace('.000Z', 'Z'));
     expect(create.args.join(' ')).not.toContain('secret-value');
-    expect(JSON.parse(h.policies[0])).toEqual(buildTokenManagementPolicy(groups, ACCOUNT));
+    expect(JSON.parse(h.policies[0])).toEqual(buildBootstrapTicketPolicy(groups, ACCOUNT));
 
-    await mintTokenManagementToken(ACCOUNT, { ttlMs: 60_000 }, env, h.deps);
+    await mintBootstrapTicket(ACCOUNT, { ttlMs: 60_000 }, env, h.deps);
     const second = h.calls.filter((call) => call.args[2] === 'create')[1];
     const name = second.args[second.args.indexOf('--name') + 1];
     expect(sessionTokenCreatedAt(name, ACCOUNT)).toBe(START);
+  });
+
+  it('runs token operations as the profile, on the account, without an env credential', async () => {
+    const h = harness();
+    const ops = cfProfileTokenOps(ACCOUNT, { ...env, CLOUDFLARE_API_TOKEN: 'operator' }, h.deps);
+    const policies = [{ effect: 'allow', permission_groups: [{ id: 'g' }], resources: {} }];
+    await ops.create({ name: 'child', policies });
+    await ops.remove('0123456789abcdef0123456789abcdef');
+    const create = h.calls.find((call) => call.args[2] === 'create')!;
+    expect(create.args).toEqual([
+      'accounts',
+      'tokens',
+      'create',
+      '--name',
+      'child',
+      '--policies',
+      '@/tmp/private/policy.json',
+      '--profile',
+      'authrim-setup',
+    ]);
+    // Child tokens are created without an expiry, like the HTTP authority creates them.
+    expect(create.args).not.toContain('--expires-on');
+    expect(JSON.parse(h.policies[0])).toEqual(policies);
+    const remove = h.calls.find((call) => call.args[2] === 'delete')!;
+    expect(remove.args).toContain('--force');
+    for (const call of h.calls) {
+      expect(call.options.env).toEqual({ CLOUDFLARE_ACCOUNT_ID: ACCOUNT });
+      expect(call.options.unsetEnv).toEqual(PROFILE_OVERRIDING_ENV);
+    }
+  });
+
+  it("reads a list page with cf's result_info from stderr", async () => {
+    const h = harness();
+    h.deps.runCf = vi.fn(async (args: readonly string[]) => {
+      h.calls.push({ args: [...args], options: {} });
+      return {
+        stdout: JSON.stringify([{ id: 'a' }]),
+        stderr: 'notice\nresult_info: {"page":2,"per_page":50,"count":1,"total_count":51}\n',
+      };
+    }) as unknown as CfSessionDependencies['runCf'];
+    const ops = cfProfileTokenOps(ACCOUNT, env, h.deps);
+    await expect(ops.listPage(2, 50)).resolves.toEqual({
+      result: [{ id: 'a' }],
+      resultInfo: { page: 2, per_page: 50, count: 1, total_count: 51 },
+    });
+    expect(h.calls[0].args.slice(0, 7)).toEqual([
+      'accounts',
+      'tokens',
+      'list',
+      '--page',
+      '2',
+      '--per-page',
+      '50',
+    ]);
+
+    h.deps.runCf = vi.fn(async () => ({
+      stdout: '[]',
+      stderr: '',
+    })) as unknown as CfSessionDependencies['runCf'];
+    await expect(cfProfileTokenOps(ACCOUNT, env, h.deps).listPage(1, 50)).resolves.toEqual({
+      result: [],
+      resultInfo: null,
+    });
+    h.deps.runCf = vi.fn(async () => ({
+      stdout: 'not json',
+      stderr: '',
+    })) as unknown as CfSessionDependencies['runCf'];
+    await expect(cfProfileTokenOps(ACCOUNT, env, h.deps).listPage(1, 50)).rejects.toMatchObject({
+      reason: 'invalid_json',
+    });
   });
 
   it("reports the profile account only while setup's own session is in use", async () => {

@@ -24,6 +24,7 @@ import {
   validateDirectControlTokensWithEvidence,
   WranglerControlSecretSink,
   CloudflareTokenAuthorityHttpClient,
+  hasAccountBootstrapPolicy,
   type CloudflareTokenAuthority,
   type CloudflareTokenPermissionGroup,
   type CloudflareTokenPolicy,
@@ -208,6 +209,32 @@ class FakeAuthority implements CloudflareTokenAuthority {
     return permissionGroupId === expected || this.allowChildCrossResource
       ? ('allowed' as const)
       : ('denied' as const);
+  }
+}
+
+/** Token management as the cf profile: the bootstrap credential is a ticket. */
+class ProfileAuthority extends FakeAuthority {
+  readonly managesTokensAsProfile = true;
+  verifySelfCalls = 0;
+
+  constructor(
+    bootstrapPolicy = policy({ id: 'pg-ticket', name: 'Account Settings Read' }),
+    selfTokenId = BOOTSTRAP_ID
+  ) {
+    super(bootstrapPolicy, selfTokenId);
+  }
+
+  override async verifySelf() {
+    this.verifySelfCalls += 1;
+    return super.verifySelf();
+  }
+
+  async classifyBootstrap(tokenId: string) {
+    const record = await this.getToken(tokenId);
+    if (!record) return 'absent' as const;
+    return hasAccountBootstrapPolicy(record, ACCOUNT_ID)
+      ? ('bootstrap' as const)
+      : ('foreign' as const);
   }
 }
 
@@ -674,6 +701,151 @@ describe('Cloudflare Control token bootstrap', () => {
     }
     expect(JSON.stringify(result)).not.toContain('child-secret');
     expect(JSON.stringify(result)).not.toContain(authority.bootstrapValue);
+  });
+
+  it('as the cf profile, runs the bootstrap with a ticket and revokes the ticket', async () => {
+    const authority = new ProfileAuthority();
+    const sink = new FakeSecretSink();
+    const result = await bootstrapControlWorkerTokens({
+      accountId: ACCOUNT_ID,
+      environment: 'test',
+      ownership: 'account',
+      authority,
+      secretSink: sink,
+    });
+    expect(result.bootstrapRevoked).toBe(true);
+    expect(authority.deleted.at(-1)).toBe(BOOTSTRAP_ID);
+    expect(sink.values.get('CLOUDFLARE_D1_API_TOKEN')).toBe('child-secret-2');
+  });
+
+  it.each([
+    {
+      label: 'a ticket for an authority that manages with its credential',
+      authority: () =>
+        new FakeAuthority(policy({ id: 'pg-ticket', name: 'Account Settings Read' })),
+    },
+    {
+      label: 'a ticket that grants more than Account Settings Read',
+      authority: () =>
+        new ProfileAuthority({
+          ...policy({ id: 'pg-ticket', name: 'Account Settings Read' }),
+          permission_groups: [
+            { id: 'pg-ticket', name: 'Account Settings Read' },
+            { id: 'pg-d1', name: 'D1 Write' },
+          ],
+        }),
+    },
+    {
+      label: 'a ticket for another account',
+      authority: () =>
+        new ProfileAuthority({
+          effect: 'allow',
+          permission_groups: [{ id: 'pg-ticket', name: 'Account Settings Read' }],
+          resources: { [`com.cloudflare.api.account.${'f'.repeat(32)}`]: '*' },
+        }),
+    },
+  ])('refuses $label', async ({ authority: build }) => {
+    const authority = build();
+    await expect(
+      bootstrapControlWorkerTokens({
+        accountId: ACCOUNT_ID,
+        environment: 'test',
+        ownership: 'account',
+        authority,
+        secretSink: new FakeSecretSink(),
+      })
+    ).rejects.toMatchObject({ code: 'cloudflare_bootstrap_token_scope_invalid' });
+    expect(authority.createCalls).toBe(0);
+  });
+
+  it('as the cf profile, never deletes a token entered by mistake', async () => {
+    // A working D1 token fails the bootstrap checks; the profile could delete it, but must not.
+    const authority = new ProfileAuthority(policy({ id: 'pg-d1', name: 'D1 Write' }));
+    await expect(
+      bootstrapControlWorkerTokens({
+        accountId: ACCOUNT_ID,
+        environment: 'test',
+        ownership: 'account',
+        authority,
+        secretSink: new FakeSecretSink(),
+      })
+    ).rejects.toMatchObject({ code: 'cloudflare_bootstrap_token_scope_invalid' });
+    expect(authority.deleted).toEqual([]);
+    expect(authority.records.has(BOOTSTRAP_ID)).toBe(true);
+
+    // Kept, and never reported as revoked.
+    await expect(
+      cleanupCloudflareBootstrapToken({
+        accountId: ACCOUNT_ID,
+        environment: 'test',
+        ownership: 'account',
+        bootstrapToken: authority.bootstrapValue,
+        authority,
+      })
+    ).rejects.toMatchObject({ code: 'cloudflare_bootstrap_token_not_revocable' });
+    expect(authority.deleted).toEqual([]);
+  });
+
+  it('as the cf profile, recovers a disabled ticket of an interrupted run', async () => {
+    const recoveryId = '4'.repeat(32);
+    const authority = new ProfileAuthority(
+      policy({ id: 'pg-ticket', name: 'Account Settings Read' }),
+      recoveryId
+    );
+    authority.records.set(BOOTSTRAP_ID, {
+      id: BOOTSTRAP_ID,
+      name: 'authrim-test-bootstrap',
+      status: 'disabled',
+      policies: [policy({ id: 'pg-ticket', name: 'Account Settings Read' })],
+    });
+    await expect(
+      reconcileCloudflareBootstrapRevocationWithRecoveryToken({
+        accountId: ACCOUNT_ID,
+        ownership: 'account',
+        expectedRecoveryTokenId: recoveryId,
+        revocationTargetTokenIds: [BOOTSTRAP_ID],
+        authority,
+      })
+    ).resolves.toEqual({ revoked: true });
+    expect(authority.deleted).toEqual([BOOTSTRAP_ID, recoveryId]);
+
+    // A target that is someone else's token is refused before any deletion.
+    const foreign = new ProfileAuthority(
+      policy({ id: 'pg-ticket', name: 'Account Settings Read' }),
+      recoveryId
+    );
+    foreign.records.set(BOOTSTRAP_ID, {
+      id: BOOTSTRAP_ID,
+      name: 'unrelated',
+      status: 'active',
+      policies: [policy({ id: 'pg-d1', name: 'D1 Write' })],
+    });
+    await expect(
+      reconcileCloudflareBootstrapRevocationWithRecoveryToken({
+        accountId: ACCOUNT_ID,
+        ownership: 'account',
+        expectedRecoveryTokenId: recoveryId,
+        revocationTargetTokenIds: [BOOTSTRAP_ID],
+        authority: foreign,
+      })
+    ).rejects.toMatchObject({ code: 'cloudflare_bootstrap_token_scope_invalid' });
+    expect(foreign.deleted).toEqual([]);
+  });
+
+  it('as the cf profile, revokes an expired or disabled ticket too', async () => {
+    const authority = new ProfileAuthority();
+    authority.records.get(BOOTSTRAP_ID)!.status = 'disabled';
+    await expect(
+      cleanupCloudflareBootstrapToken({
+        accountId: ACCOUNT_ID,
+        environment: 'test',
+        ownership: 'account',
+        bootstrapToken: authority.bootstrapValue,
+        authority,
+      })
+    ).resolves.toEqual({ revoked: true });
+    // verifySelf reports it inactive, so the clean-up has nothing to revoke.
+    expect(authority.deleted).toEqual([]);
   });
 
   it.each([
@@ -2009,6 +2181,46 @@ describe('Cloudflare Control token bootstrap', () => {
       code: 'cloudflare_bootstrap_revocation_unconfirmed',
       bootstrapRetainedForRetry: true,
     });
+  });
+
+  it('as the cf profile, confirms a resumed revocation by reading the ticket', async () => {
+    const present = new ProfileAuthority();
+    await expect(
+      resumeCloudflareBootstrapTokenRevocation({
+        accountId: ACCOUNT_ID,
+        ownership: 'account',
+        expectedBootstrapTokenId: BOOTSTRAP_ID,
+        authority: present,
+      })
+    ).resolves.toEqual({ revoked: true });
+    expect(present.deleted).toEqual([BOOTSTRAP_ID]);
+
+    // Deleted earlier (its own verify call now fails): the profile still sees it is gone.
+    await expect(
+      resumeCloudflareBootstrapTokenRevocation({
+        accountId: ACCOUNT_ID,
+        ownership: 'account',
+        expectedBootstrapTokenId: BOOTSTRAP_ID,
+        authority: present,
+      })
+    ).resolves.toEqual({ revoked: true });
+    expect(present.deleted).toEqual([BOOTSTRAP_ID]);
+    expect(present.verifySelfCalls).toBe(0);
+
+    const unreadable = new ProfileAuthority();
+    unreadable.getTokenError = new CloudflareTokenBootstrapError('cloudflare_token_api_http_503');
+    await expect(
+      resumeCloudflareBootstrapTokenRevocation({
+        accountId: ACCOUNT_ID,
+        ownership: 'account',
+        expectedBootstrapTokenId: BOOTSTRAP_ID,
+        authority: unreadable,
+      })
+    ).rejects.toMatchObject({
+      code: 'cloudflare_token_api_http_503',
+      bootstrapRetainedForRetry: true,
+    });
+    expect(unreadable.deleted).toEqual([]);
   });
 
   it('uses an independently authenticated strict recovery token to prove and remove old IDs', async () => {

@@ -4,6 +4,7 @@ const timedExeca = vi.hoisted(() => vi.fn());
 vi.mock('../core/timed-execa.js', () => ({ execa: timedExeca }));
 
 import {
+  CF_VERSION,
   CfCliError,
   cfChildEnv,
   cfCommandPath,
@@ -14,6 +15,7 @@ import {
   setCfEntryForTesting,
   runCf,
   runCfJson,
+  cfInstalled,
 } from '../core/cf-cli.js';
 
 const ENTRY = '/repo/node_modules/cf/bin/cf';
@@ -28,14 +30,35 @@ afterEach(() => {
 });
 
 describe('cloudflareCli', () => {
-  it('defaults to Wrangler and accepts only wrangler or cf', () => {
-    expect(cloudflareCli({})).toBe('wrangler');
-    expect(cloudflareCli({ AUTHRIM_CLOUDFLARE_CLI: ' ' })).toBe('wrangler');
-    expect(cloudflareCli({ AUTHRIM_CLOUDFLARE_CLI: 'wrangler' })).toBe('wrangler');
-    expect(cloudflareCli({ AUTHRIM_CLOUDFLARE_CLI: 'CF' })).toBe('cf');
-    expect(() => cloudflareCli({ AUTHRIM_CLOUDFLARE_CLI: 'npx' })).toThrow(
+  it('defaults to cf where it is installed and to Wrangler where it is not', () => {
+    expect(cloudflareCli({}, () => true)).toBe('cf');
+    expect(cloudflareCli({ AUTHRIM_CLOUDFLARE_CLI: ' ' }, () => true)).toBe('cf');
+    expect(cloudflareCli({}, () => false)).toBe('wrangler');
+    expect(cloudflareCli({ AUTHRIM_CLOUDFLARE_CLI: ' ' }, () => false)).toBe('wrangler');
+  });
+
+  it('follows an explicit choice whether or not cf is installed, and accepts only wrangler or cf', () => {
+    expect(cloudflareCli({ AUTHRIM_CLOUDFLARE_CLI: 'wrangler' }, () => true)).toBe('wrangler');
+    expect(cloudflareCli({ AUTHRIM_CLOUDFLARE_CLI: 'CF' }, () => false)).toBe('cf');
+    expect(() => cloudflareCli({ AUTHRIM_CLOUDFLARE_CLI: 'npx' }, () => true)).toThrow(
       'AUTHRIM_CLOUDFLARE_CLI must be "wrangler" or "cf"'
     );
+  });
+
+  it('reports cf as not installed on a Node.js version it does not support', () => {
+    setCfEntryForTesting('/opt/cf/bin/cf.js');
+    expect(nodeSupportsCf('v22.12.0')).toBe(false);
+    expect(cfInstalled()).toBe(nodeSupportsCf());
+  });
+});
+
+describe('CF_VERSION', () => {
+  it('matches the cf version pinned in package.json', async () => {
+    const { readFile } = await import('node:fs/promises');
+    const manifest = JSON.parse(
+      await readFile(new URL('../../package.json', import.meta.url), 'utf8')
+    ) as { optionalDependencies?: Record<string, string> };
+    expect(manifest.optionalDependencies?.cf).toBe(CF_VERSION);
   });
 });
 
