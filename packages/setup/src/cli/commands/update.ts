@@ -2260,7 +2260,9 @@ export async function updateCommand(options: UpdateCommandOptions): Promise<void
             environment: env,
             binding: 'MIGRATION_RELEASES',
           });
-        await verifyMigrationBucketOwnership();
+        await timePhase('Migration artifact: bucket ownership check (before upload)', () =>
+          verifyMigrationBucketOwnership()
+        );
         const publication = await publishAndActivateMigrationRelease({
           migrationsRoot,
           manifest: migrationArtifactManifest,

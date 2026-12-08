@@ -26,6 +26,27 @@ export interface WorkerTiming {
   success: boolean | null;
 }
 
+export type CliCallOutcome = 'ok' | 'failed' | 'timeout' | 'unfinished';
+
+/**
+ * One run of a Cloudflare CLI (Wrangler, later cf). Only the subcommand, a fixed set of flag
+ * names and the Worker it worked on are kept: never argument values, which can hold SQL, names
+ * or secrets.
+ */
+export interface CliCallTiming {
+  tool: 'wrangler' | 'cf';
+  /** The subcommand, such as `versions deploy` or `d1 execute`; `(other)` when not known. */
+  command: string;
+  /** Flags from a fixed list that change what the call costs, such as `--remote` or `--file`. */
+  flags: string[];
+  /** The Worker component the call worked on, when it can be told (`ar-token`). */
+  component: string | null;
+  /** Milliseconds from the start of the command. */
+  startMs: number;
+  durationMs: number;
+  outcome: CliCallOutcome;
+}
+
 export interface PhaseTimingReport {
   command: string;
   env: string | null;
@@ -35,8 +56,26 @@ export interface PhaseTimingReport {
   untimedMs: number;
   phases: PhaseTiming[];
   workers: WorkerTiming[];
+  /** Every Cloudflare CLI run, in start order (at most `MAX_CLI_CALLS`). */
+  cliCalls: CliCallTiming[];
+  /** CLI runs left out of `cliCalls` because there were more than `MAX_CLI_CALLS`. */
+  cliCallsDropped: number;
   exitCode: number | null;
 }
+
+export interface CliCallStart {
+  tool: CliCallTiming['tool'];
+  command: string;
+  flags: string[];
+  component: string | null;
+}
+
+export interface CliCallHandle {
+  end(outcome: Exclude<CliCallOutcome, 'unfinished'>): void;
+}
+
+/** Enough for several full updates' worth of calls while keeping one JSON line small. */
+export const MAX_CLI_CALLS = 5_000;
 
 export interface PhaseHandle {
   end(outcome?: Exclude<PhaseOutcome, 'unfinished'>): void;
@@ -49,7 +88,14 @@ interface OpenPhase {
   outcome: PhaseOutcome;
 }
 
+interface OpenCliCall extends CliCallStart {
+  startMs: number;
+  durationMs: number | null;
+  outcome: CliCallOutcome;
+}
+
 const NO_PHASE: PhaseHandle = { end: () => undefined };
+const NO_CLI_CALL: CliCallHandle = { end: () => undefined };
 
 /** File the reports are appended to, under `.authrim/<env>/`. */
 export const PHASE_TIMINGS_FILE = 'deploy-timings.jsonl';
@@ -61,6 +107,8 @@ export class PhaseTimingRecorder {
   private readonly workers = new Map<string, WorkerTiming>();
   /** Workers with a step running now: how many, and since when (by this recorder's clock). */
   private readonly runningWorkers = new Map<string, { depth: number; since: number }>();
+  private readonly cliCalls: OpenCliCall[] = [];
+  private cliCallsDropped = 0;
 
   constructor(
     readonly command: string,
@@ -124,6 +172,31 @@ export class PhaseTimingRecorder {
     };
   }
 
+  /** A Cloudflare CLI run starts; it is reported as unfinished if the command stops first. */
+  beginCliCall(start: CliCallStart): CliCallHandle {
+    if (this.cliCalls.length >= MAX_CLI_CALLS) {
+      this.cliCallsDropped++;
+      return NO_CLI_CALL;
+    }
+    const call: OpenCliCall = {
+      tool: start.tool,
+      command: start.command,
+      flags: [...start.flags],
+      component: start.component,
+      startMs: this.now() - this.origin,
+      durationMs: null,
+      outcome: 'unfinished',
+    };
+    this.cliCalls.push(call);
+    return {
+      end: (outcome) => {
+        if (call.durationMs !== null) return;
+        call.durationMs = this.now() - this.origin - call.startMs;
+        call.outcome = outcome;
+      },
+    };
+  }
+
   /** Says how a Worker's deployment ended (its time stays as recorded). */
   setWorkerResult(component: string, success: boolean): void {
     const seen = this.workers.get(component);
@@ -163,6 +236,16 @@ export class PhaseTimingRecorder {
       untimedMs: Math.max(0, totalMs - unionMs(phases)),
       phases,
       workers: this.workerTimings(),
+      cliCalls: this.cliCalls.map((call) => ({
+        tool: call.tool,
+        command: call.command,
+        flags: [...call.flags],
+        component: call.component,
+        startMs: call.startMs,
+        durationMs: call.durationMs ?? totalMs - call.startMs,
+        outcome: call.outcome,
+      })),
+      cliCallsDropped: this.cliCallsDropped,
       exitCode,
     };
   }
@@ -236,6 +319,60 @@ export function formatPhaseTimingReport(report: PhaseTimingReport): string[] {
       );
     }
   }
+  lines.push(...formatCliCallSummary(report, width));
+  return lines;
+}
+
+/** How many CLI commands the summary lists; the rest are folded into one line. */
+const CLI_SUMMARY_ROWS = 12;
+
+/**
+ * The CLI runs grouped by tool and subcommand, largest total first: how many, their total and
+ * the longest one. The calls overlap when Workers deploy in parallel, so totals can exceed the
+ * wall-clock time of the step they ran in.
+ */
+function formatCliCallSummary(report: PhaseTimingReport, width: number): string[] {
+  const calls = report.cliCalls ?? [];
+  if (calls.length === 0) return [];
+  const groups = new Map<
+    string,
+    { count: number; totalMs: number; maxMs: number; notOk: number }
+  >();
+  for (const call of calls) {
+    const key = `${call.tool} ${call.command}`;
+    const group = groups.get(key) ?? { count: 0, totalMs: 0, maxMs: 0, notOk: 0 };
+    group.count++;
+    group.totalMs += call.durationMs;
+    group.maxMs = Math.max(group.maxMs, call.durationMs);
+    if (call.outcome !== 'ok') group.notOk++;
+    groups.set(key, group);
+  }
+  const sorted = [...groups].sort((a, b) => b[1].totalMs - a[1].totalMs);
+  // Command names are short and fixed; size their column on them, not on the step names.
+  const labelWidth = Math.min(
+    64,
+    Math.max(width, ...sorted.slice(0, CLI_SUMMARY_ROWS).map(([key]) => key.length + 2))
+  );
+  const totalMs = calls.reduce((sum, call) => sum + call.durationMs, 0);
+  const dropped = report.cliCallsDropped ?? 0;
+  const lines = [
+    `  CLI calls: ${calls.length}${dropped > 0 ? ` (+${dropped} not recorded)` : ''}, ${formatDuration(totalMs)} in all (parallel calls overlap)`,
+  ];
+  for (const [key, group] of sorted.slice(0, CLI_SUMMARY_ROWS)) {
+    lines.push(
+      `  ${`  ${key}`.slice(0, labelWidth).padEnd(labelWidth)} ${formatDuration(group.totalMs).padStart(8)}` +
+        `  ×${group.count}, max ${formatDuration(group.maxMs)}` +
+        (group.notOk > 0 ? `, ${group.notOk} not ok` : '')
+    );
+  }
+  const rest = sorted.slice(CLI_SUMMARY_ROWS);
+  if (rest.length > 0) {
+    const restMs = rest.reduce((sum, [, group]) => sum + group.totalMs, 0);
+    const restCount = rest.reduce((sum, [, group]) => sum + group.count, 0);
+    lines.push(
+      `  ${`  (${rest.length} more commands)`.padEnd(labelWidth)} ${formatDuration(restMs).padStart(8)}  ×${restCount}`
+    );
+  }
   return lines;
 }
 
@@ -285,6 +422,11 @@ export function recordWorkerTiming(
   success?: boolean
 ): void {
   current?.recordWorker(component, durationMs, success);
+}
+
+/** A Cloudflare CLI run of the running command (nothing when no command is being timed). */
+export function beginCliCallTiming(start: CliCallStart): CliCallHandle {
+  return current ? current.beginCliCall(start) : NO_CLI_CALL;
 }
 
 const NO_WORKER = { end: () => undefined };

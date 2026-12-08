@@ -1,5 +1,5 @@
 import { createHash, scryptSync } from 'node:crypto';
-import { execa } from 'execa';
+import { execa } from './timed-execa.js';
 
 const API_BASE = 'https://api.cloudflare.com/client/v4';
 const ACCOUNT_ID = /^[0-9a-f]{32}$/u;

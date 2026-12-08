@@ -22,7 +22,8 @@ import {
  * for Authrim Workers.
  */
 
-import { execa, type ExecaError } from 'execa';
+import { type ExecaError } from 'execa';
+import { execa } from './timed-execa.js';
 import { createHash } from 'node:crypto';
 import { join, resolve } from 'node:path';
 import { existsSync, lstatSync, readFileSync, readdirSync } from 'node:fs';
