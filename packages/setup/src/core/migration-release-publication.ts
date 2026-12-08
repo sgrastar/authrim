@@ -16,6 +16,7 @@ import {
   type ReleaseMigrationManifest,
 } from './release-migrations.js';
 import { renderPortableMigrationSql } from './sql-portability.js';
+import { timePhase } from './phase-timings.js';
 import { migrationRendererDialect } from '@authrim/ar-lib-core/control-plane';
 
 const MAX_MANIFEST_BYTES = 1024 * 1024;
@@ -481,7 +482,10 @@ export async function publishAndActivateMigrationRelease(input: {
   onProgress?: (message: string) => void;
 }): Promise<{ artifact: MigrationReleaseArtifactPlan; operationId: string }> {
   const artifact = buildMigrationReleaseArtifactPlan(input);
-  const upload = input.upload ?? (await createR2ObjectApiUploader()) ?? putR2Object;
+  const apiUpload = input.upload ? null : await createR2ObjectApiUploader();
+  const upload = input.upload ?? apiUpload ?? putR2Object;
+  // Which uploader ran tells the timing report whether the R2 API or one CLI run per object did.
+  const uploadPath = input.upload ? 'custom' : apiUpload ? 'R2 API' : 'Wrangler';
   const sleep =
     input.sleep ?? ((milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)));
   const manifest = artifact.objects.at(-1);
@@ -489,49 +493,65 @@ export async function publishAndActivateMigrationRelease(input: {
     throw new Error('migration_release_manifest_object_missing');
   }
   const sqlObjects = artifact.objects.slice(0, -1);
-  for (let offset = 0; offset < sqlObjects.length; offset += ARTIFACT_UPLOAD_CONCURRENCY) {
-    const batch = sqlObjects.slice(offset, offset + ARTIFACT_UPLOAD_CONCURRENCY);
-    await Promise.all(
-      batch.map(async (object) => {
-        input.onProgress?.(`Uploading ${object.objectKey}`);
-        await uploadArtifactWithRetry({
-          upload,
-          bucketName: input.bucketName,
-          object,
-          verifyBucketOwnership: input.verifyBucketOwnership,
-          onProgress: input.onProgress,
-          sleep,
-        });
-      })
-    );
-  }
+  // Each upload attempt re-checks bucket ownership first and may wait before a retry; both are
+  // inside these upload phases, so their names say so. Kept short: the Timings table cuts names
+  // at 64 characters.
+  const uploadIncludes = input.verifyBucketOwnership ? '+checks/waits' : '+waits';
+  await timePhase(
+    `Migration artifact: SQL uploads ×${sqlObjects.length}, ${uploadPath}, ${uploadIncludes}`,
+    async () => {
+      for (let offset = 0; offset < sqlObjects.length; offset += ARTIFACT_UPLOAD_CONCURRENCY) {
+        const batch = sqlObjects.slice(offset, offset + ARTIFACT_UPLOAD_CONCURRENCY);
+        await Promise.all(
+          batch.map(async (object) => {
+            input.onProgress?.(`Uploading ${object.objectKey}`);
+            await uploadArtifactWithRetry({
+              upload,
+              bucketName: input.bucketName,
+              object,
+              verifyBucketOwnership: input.verifyBucketOwnership,
+              onProgress: input.onProgress,
+              sleep,
+            });
+          })
+        );
+      }
+    }
+  );
   // Publish the manifest only after every SQL object is durable. The active catalog remains the
   // final visibility boundary, but keeping the manifest last also makes incomplete uploads clear.
   input.onProgress?.(`Uploading ${manifest.objectKey}`);
-  await uploadArtifactWithRetry({
-    upload,
-    bucketName: input.bucketName,
-    object: manifest,
-    verifyBucketOwnership: input.verifyBucketOwnership,
-    onProgress: input.onProgress,
-    sleep,
-  });
+  await timePhase(`Migration artifact: manifest upload, ${uploadPath}, ${uploadIncludes}`, () =>
+    uploadArtifactWithRetry({
+      upload,
+      bucketName: input.bucketName,
+      object: manifest,
+      verifyBucketOwnership: input.verifyBucketOwnership,
+      onProgress: input.onProgress,
+      sleep,
+    })
+  );
   // Do not activate a catalog entry that could resolve to a same-name replacement created
   // after the final upload. The provider has no generation-qualified R2 URL.
-  await input.verifyBucketOwnership?.();
+  if (input.verifyBucketOwnership) {
+    const verify = input.verifyBucketOwnership;
+    await timePhase('Migration artifact: bucket ownership check', () => verify());
+  }
   const catalog = buildMigrationReleaseCatalogPlan({
     environmentId: input.environmentId,
     artifact,
     actorId: input.actorId,
     now: input.now,
   });
-  const results = await executeCatalogWithRetry({
-    execute: input.executeBatch ?? executeD1Batch,
-    databaseId: input.controlDatabaseId,
-    statements: catalog.statements,
-    onProgress: input.onProgress,
-    sleep,
-  });
+  const results = await timePhase('Migration artifact: catalog activation', () =>
+    executeCatalogWithRetry({
+      execute: input.executeBatch ?? executeD1Batch,
+      databaseId: input.controlDatabaseId,
+      statements: catalog.statements,
+      onProgress: input.onProgress,
+      sleep,
+    })
+  );
   verifyActiveCatalogRows(results.at(-1), catalog, artifact, input.environmentId);
   return { artifact, operationId: catalog.operationId };
 }

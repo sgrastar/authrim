@@ -29,7 +29,8 @@ import {
  * Used for provisioning D1 databases, KV namespaces, and other resources.
  */
 
-import { execa, type ExecaError } from 'execa';
+import { type ExecaError } from 'execa';
+import { execa } from './timed-execa.js';
 import {
   AUTHRIM_MIGRATIONS_COLUMN_ALTERS,
   AUTHRIM_MIGRATIONS_TABLE_SQL,

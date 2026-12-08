@@ -16,7 +16,7 @@
  * 6. System creates initial admin and disables setup feature
  */
 
-import { execa } from 'execa';
+import { execa } from './timed-execa.js';
 import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
