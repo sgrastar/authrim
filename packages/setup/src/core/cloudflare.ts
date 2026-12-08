@@ -6966,7 +6966,12 @@ export async function seedRuntimeProfiles(
   env: string,
   config: AuthrimConfig,
   onProgress?: (message: string) => void,
-  options: { databaseIdentifier?: string; target?: LocalWranglerTarget } = {}
+  options: {
+    databaseIdentifier?: string;
+    target?: LocalWranglerTarget;
+    /** AUTHRIM_CONFIG namespace ID from the lock; required for the remote KV projection. */
+    configNamespaceId?: string;
+  } = {}
 ): Promise<RuntimeProfileSeedResult> {
   const seeded = collectSeededRuntimeProfiles(config);
   if (seeded.length === 0) {
@@ -7010,55 +7015,58 @@ export async function seedRuntimeProfiles(
     }
 
     onProgress?.(`🔧 Seeding ${seeded.length} runtime profile(s) into AUTHRIM_CONFIG KV...`);
-    const oauthRefresh: WranglerOAuthRefreshState = { attempted: false };
-    for (const profile of seeded) {
-      const key = `profile-registry:${profile.kind}:${profile.id}`;
-      let written = false;
-      for (let attempt = 1; attempt <= D1_MIGRATION_AUTH_MAX_ATTEMPTS; attempt++) {
-        try {
-          await wrangler(
-            options.target
-              ? [
-                  'kv',
-                  'key',
-                  'put',
-                  key,
-                  JSON.stringify(profile.payload),
-                  '--binding',
-                  'AUTHRIM_CONFIG',
-                  ...localTargetArgs(options.target),
-                ]
-              : [
-                  'kv',
-                  'key',
-                  'put',
-                  key,
-                  JSON.stringify(profile.payload),
-                  '--env',
-                  env,
-                  '--binding',
-                  'AUTHRIM_CONFIG',
-                ],
-            { cwd: options.target?.cwd }
-          );
-          written = true;
-          break;
-        } catch (error) {
-          const message = error instanceof Error ? error.message : String(error);
-          const maxAttempts = isD1AuthenticationError(message)
-            ? D1_MIGRATION_AUTH_MAX_ATTEMPTS
-            : D1_MIGRATION_MAX_ATTEMPTS;
-          if (attempt >= maxAttempts || !isTransientD1MigrationError(message)) throw error;
-          await refreshWranglerOAuthAfterCode10000(message, oauthRefresh);
-          const delayMs = d1MigrationRetryDelayMs(attempt);
-          onProgress?.(
-            `  ⚠️ Transient runtime-profile KV write failure for ${key} ` +
-              `(attempt ${attempt}/${maxAttempts}); retrying in ${Math.round(delayMs / 1000)}s`
-          );
-          if (delayMs > 0) await sleep(delayMs);
+    if (options.target) {
+      const oauthRefresh: WranglerOAuthRefreshState = { attempted: false };
+      for (const profile of seeded) {
+        const key = `profile-registry:${profile.kind}:${profile.id}`;
+        let written = false;
+        for (let attempt = 1; attempt <= D1_MIGRATION_AUTH_MAX_ATTEMPTS; attempt++) {
+          try {
+            await wrangler(
+              [
+                'kv',
+                'key',
+                'put',
+                key,
+                JSON.stringify(profile.payload),
+                '--binding',
+                'AUTHRIM_CONFIG',
+                ...localTargetArgs(options.target),
+              ],
+              { cwd: options.target.cwd }
+            );
+            written = true;
+            break;
+          } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            const maxAttempts = isD1AuthenticationError(message)
+              ? D1_MIGRATION_AUTH_MAX_ATTEMPTS
+              : D1_MIGRATION_MAX_ATTEMPTS;
+            if (attempt >= maxAttempts || !isTransientD1MigrationError(message)) throw error;
+            await refreshWranglerOAuthAfterCode10000(message, oauthRefresh);
+            const delayMs = d1MigrationRetryDelayMs(attempt);
+            onProgress?.(
+              `  ⚠️ Transient runtime-profile KV write failure for ${key} ` +
+                `(attempt ${attempt}/${maxAttempts}); retrying in ${Math.round(delayMs / 1000)}s`
+            );
+            if (delayMs > 0) await sleep(delayMs);
+          }
         }
+        if (!written) throw new Error(`runtime_profile_kv_write_retry_exhausted:${key}`);
       }
-      if (!written) throw new Error(`runtime_profile_kv_write_retry_exhausted:${key}`);
+    } else {
+      // Remote: write by the locked namespace ID with --remote. `--binding` would need a Wrangler
+      // config in the working directory and, without --remote, writes to local storage.
+      const namespaceId = options.configNamespaceId?.trim();
+      if (!namespaceId) throw new Error('authrim_config_namespace_required_for_profile_seed');
+      for (const profile of seeded) {
+        await putKVKeyByNamespaceId(
+          namespaceId,
+          `profile-registry:${profile.kind}:${profile.id}`,
+          JSON.stringify(profile.payload),
+          { onProgress }
+        );
+      }
     }
 
     onProgress?.(`  ✅ Seeded ${seeded.length} runtime profile(s)`);
@@ -7748,43 +7756,6 @@ async function deleteKVNamespaceWithResult(
 export async function deleteKVNamespace(namespaceId: string): Promise<boolean> {
   const result = await deleteKVNamespaceWithResult(namespaceId);
   return result.status !== 'failed';
-}
-
-/**
- * Put a value in KV
- *
- * NOTE: Values are written via a temporary file using --path instead of being
- * passed as a positional CLI argument. This avoids a wrangler parsing bug where
- * values starting with '-' (valid in base64url tokens) are misinterpreted as flags.
- */
-export async function kvPut(
-  namespaceId: string,
-  key: string,
-  value: string,
-  options: { expirationTtl?: number } = {}
-): Promise<boolean> {
-  try {
-    await withPrivateTemporaryTextFile(value, async (valuePath) => {
-      const args = [
-        'kv',
-        'key',
-        'put',
-        key,
-        '--path',
-        valuePath,
-        '--namespace-id',
-        namespaceId,
-        '--remote',
-      ];
-      if (options.expirationTtl) {
-        args.push('--expiration-ttl', options.expirationTtl.toString());
-      }
-      await wranglerCreateWithDefiniteRejectionRetry(args);
-    });
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 // =============================================================================
@@ -9246,32 +9217,6 @@ export async function provisionR2Buckets(
 // =============================================================================
 // Secrets Operations
 // =============================================================================
-
-/**
- * Upload a secret to Cloudflare
- */
-export async function uploadSecret(
-  workerName: string,
-  secretName: string,
-  secretValue: string,
-  env?: string
-): Promise<boolean> {
-  try {
-    const args = ['secret', 'put', secretName, '--name', workerName];
-    if (env) {
-      args.push('--env', env);
-    }
-
-    // Use stdin to pass the secret value
-    // Use npx to ensure wrangler is found regardless of Volta/npm/pnpm environment
-    await execa('npx', ['wrangler', ...args], {
-      input: secretValue,
-    });
-    return true;
-  } catch {
-    return false;
-  }
-}
 
 // =============================================================================
 // Validation Helpers

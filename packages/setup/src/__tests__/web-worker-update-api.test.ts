@@ -3581,7 +3581,7 @@ describe('setup web worker update API', () => {
       env,
       expect.any(Object),
       expect.any(Function),
-      { databaseIdentifier: 'core-id' }
+      { databaseIdentifier: 'core-id', configNamespaceId: expect.any(String) }
     );
     expect(recordInitialBootstrapWorkerEvidenceMock).toHaveBeenCalledWith(
       expect.objectContaining({

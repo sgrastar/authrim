@@ -3830,7 +3830,10 @@ export async function deployCommand(options: DeployCommandOptions): Promise<void
             (msg) => {
               updateOraSpinner(profileSeedSpinner, msg);
             },
-            { databaseIdentifier: requireLockedCoreDatabaseIdentifier() }
+            {
+              databaseIdentifier: requireLockedCoreDatabaseIdentifier(),
+              configNamespaceId: currentLock.kv.AUTHRIM_CONFIG?.id,
+            }
           );
 
           if (profileSeedResult.success) {

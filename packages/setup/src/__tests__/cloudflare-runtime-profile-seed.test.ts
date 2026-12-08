@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -39,19 +39,51 @@ describe('seedRuntimeProfiles writes D1 first, for every backend', () => {
   });
 
   it('with the KV backend: the D1 row first (the source of truth), then the KV projection', async () => {
+    // The value goes through a private temporary file; read it while the call runs.
+    const kvValues: string[] = [];
+    execaMock.mockImplementation(async (_file: string, args: string[]) => {
+      const pathIndex = args.indexOf('--path');
+      if (args[1] === 'kv' && pathIndex >= 0) {
+        kvValues.push(readFileSync(args[pathIndex + 1], 'utf8'));
+      }
+      return ok;
+    });
     const result = await seedRuntimeProfiles('dev', configWith('kv'), undefined, {
       databaseIdentifier: 'core-db',
+      configNamespaceId: 'config-namespace-id',
     });
     expect(result).toMatchObject({ success: true, backend: 'kv', seededCount: 1 });
     const [first, ...rest] = calls();
     expect(first.slice(0, 3)).toEqual(['d1', 'execute', 'core-db']);
     expect(first.join(' ')).toContain('profile_registry');
-    expect(rest.length).toBeGreaterThan(0);
-    for (const args of rest) expect(args.slice(0, 3)).toEqual(['kv', 'key', 'put']);
+    expect(rest).toHaveLength(1);
+    // Remote and by the locked namespace ID: `--binding` needs a config and defaults to local.
+    expect(rest[0]).toEqual([
+      'kv',
+      'key',
+      'put',
+      'profile-registry:audit:custom:audit:http-export',
+      '--path',
+      expect.any(String),
+      '--namespace-id',
+      'config-namespace-id',
+      '--remote',
+    ]);
     // The same payload goes to both.
     const sql = first[first.indexOf('--command') + 1];
-    expect(rest[0][3]).toBe('profile-registry:audit:custom:audit:http-export');
-    expect(sql).toContain(rest[0][4].replace(/'/g, "''"));
+    expect(kvValues).toHaveLength(1);
+    expect(sql).toContain(kvValues[0].replace(/'/g, "''"));
+  });
+
+  it('with the KV backend: fails before KV without the AUTHRIM_CONFIG namespace ID', async () => {
+    const result = await seedRuntimeProfiles('dev', configWith('kv'), undefined, {
+      databaseIdentifier: 'core-db',
+    });
+    expect(result).toMatchObject({
+      success: false,
+      error: 'authrim_config_namespace_required_for_profile_seed',
+    });
+    expect(calls().every((args) => args[0] === 'd1')).toBe(true);
   });
 
   it('with the KV backend: nothing is written to KV when the D1 seed fails', async () => {
