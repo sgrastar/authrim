@@ -13,6 +13,7 @@ const cloudflareMocks = vi.hoisted(() => ({
   deleteEnvironment: vi.fn(),
   getAccountId: vi.fn(),
   getCloudflareApiToken: vi.fn(),
+  callCloudflareApi: vi.fn(),
   listQueues: vi.fn(),
   checkAdminSetupStatus: vi.fn(),
 }));
@@ -34,6 +35,8 @@ vi.mock('../core/cloudflare.js', async (importOriginal) => {
     deleteEnvironment: cloudflareMocks.deleteEnvironment,
     getAccountId: cloudflareMocks.getAccountId,
     getCloudflareApiToken: cloudflareMocks.getCloudflareApiToken,
+    // The sending-domain check must not reach Cloudflare from a test.
+    callCloudflareApi: cloudflareMocks.callCloudflareApi,
     listQueues: cloudflareMocks.listQueues,
     checkAdminSetupStatus: cloudflareMocks.checkAdminSetupStatus,
   };
@@ -135,6 +138,7 @@ describe('setup web basic API contracts', () => {
     cloudflareMocks.getCloudflareApiToken
       .mockReset()
       .mockResolvedValue({ token: 'oauth-token', source: 'oauth' });
+    cloudflareMocks.callCloudflareApi.mockReset().mockResolvedValue({ kind: 'no_token' });
     cloudflareMocks.listQueues.mockReset().mockResolvedValue([]);
     cloudflareMocks.checkAdminSetupStatus.mockReset().mockResolvedValue({ completed: false });
     cloudflareMocks.deleteEnvironment.mockReset().mockResolvedValue({
@@ -2343,6 +2347,11 @@ describe('setup web basic API contracts', () => {
       )
     );
     expect(configured.status).toBe(200);
+    // The domain is only read here, and what Cloudflare could not answer never fails the save.
+    await expect(configured.json()).resolves.toMatchObject({
+      success: true,
+      sendingDomain: { domain: 'example.com', status: 'not_signed_in' },
+    });
     const loaded = await app.request('/config');
     expect(loaded.status).toBe(200);
     await expect(loaded.json()).resolves.toMatchObject({
