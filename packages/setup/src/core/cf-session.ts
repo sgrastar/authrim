@@ -17,7 +17,14 @@ import { randomBytes } from 'node:crypto';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { cloudflareCli, runCf, runCfJson, type CfRunOptions } from './cf-cli.js';
+import {
+  CF_VERSION,
+  CfCliError,
+  cloudflareCli,
+  runCf,
+  runCfJson,
+  type CfRunOptions,
+} from './cf-cli.js';
 import { withPrivateTemporaryTextFile } from './private-temporary-file.js';
 
 export const CF_PROFILE_ENV = 'AUTHRIM_CF_PROFILE';
@@ -33,13 +40,12 @@ const TOKEN_LIST_MAX_PAGES = 40;
 export const TOKEN_CREATE_SCOPE = 'account_api_tokens:create';
 
 /**
- * Account permissions of the session token (on the selected account). It may read API tokens (the
- * log-archive checks inspect token policies) but not create or revoke them: flows that do mint
- * their own short-lived token (`mintTokenManagementToken`).
+ * Account permissions of the session token (on the selected account). None of the API token
+ * groups: Cloudflare does not let an OAuth session grant them to a token it creates. Token reads
+ * and management go through the profile itself (`cfProfileTokenOps`).
  */
 export const SESSION_ACCOUNT_PERMISSIONS = [
   'Account Settings Read',
-  'Account API Tokens Read',
   'Workers Scripts Write',
   'Workers KV Storage Write',
   'Workers R2 Storage Write',
@@ -95,6 +101,33 @@ export interface CfSessionDependencies {
   withPolicyFile: <T>(policyJson: string, use: (path: string) => Promise<T>) => Promise<T>;
   /** Runs `run` after `delayMs` without keeping the process alive; returns a cancel function. */
   schedule?: (run: () => void, delayMs: number) => () => void;
+  /**
+   * Whether a new session token's permissions are in effect yet. Cloudflare verifies a new token
+   * at once but applies its permissions a few seconds later (401 until then). Omitted: not checked.
+   */
+  tokenEffective?: (token: string, accountId: string) => Promise<boolean>;
+  sleep?: (delayMs: number) => Promise<void>;
+}
+
+/** Waits between checks of a new session token (about 30 s in all). */
+export const SESSION_EFFECTIVE_DELAYS_MS = [500, 1_000, 2_000, 4_000, 8_000, 15_000] as const;
+
+/** A read the session token's `D1 Write` allows: 200 once its permissions are in effect. */
+export async function sessionTokenEffective(
+  token: string,
+  accountId: string,
+  fetcher: typeof fetch = fetch
+): Promise<boolean> {
+  try {
+    // 10 is the smallest page size the D1 list documents.
+    const response = await fetcher(
+      `https://api.cloudflare.com/client/v4/accounts/${accountId}/d1/database?per_page=10`,
+      { headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(10_000) }
+    );
+    return response.ok;
+  } catch {
+    return false;
+  }
 }
 
 function scheduleUnref(run: () => void, delayMs: number): () => void {
@@ -110,16 +143,44 @@ const defaultDependencies: CfSessionDependencies = {
   randomSuffix: () => randomBytes(4).toString('hex'),
   withPolicyFile: (policyJson, use) =>
     withPrivateTemporaryTextFile(policyJson, (path) => use(path)),
+  tokenEffective: (token, accountId) => sessionTokenEffective(token, accountId),
+  sleep: (delayMs) => new Promise((resolve) => setTimeout(resolve, delayMs)),
 };
+
+/** Waits until `token` can be used; deletes it and throws when it never becomes usable. */
+async function awaitSessionTokenEffective(
+  token: CfSessionToken,
+  env: NodeJS.ProcessEnv,
+  deps: CfSessionDependencies
+): Promise<void> {
+  const effective = deps.tokenEffective;
+  if (!effective) return;
+  const sleep = deps.sleep ?? ((delayMs) => new Promise((resolve) => setTimeout(resolve, delayMs)));
+  for (let attempt = 0; ; attempt++) {
+    if (await effective(token.value, token.accountId)) return;
+    const delay = SESSION_EFFECTIVE_DELAYS_MS[attempt];
+    if (delay === undefined) break;
+    await sleep(delay);
+  }
+  await deleteSessionToken(token.id, token.accountId, env, deps).catch(() => undefined);
+  throw new CfSessionError(
+    'cf_session_token_invalid',
+    'Cloudflare did not put the new setup session token into effect. Try again in a minute.'
+  );
+}
 
 export function cfProfileName(env: NodeJS.ProcessEnv = process.env): string {
   const name = env[CF_PROFILE_ENV]?.trim();
   return name || DEFAULT_CF_PROFILE;
 }
 
-/** The command an operator runs to sign in for setup (shown in guidance text). */
+/**
+ * The command an operator runs to sign in for setup (shown in guidance text). cf is Setup's
+ * optional dependency and is not on the operator's PATH, so the guidance runs the pinned version
+ * through npx; the profile it creates is the one Setup's own cf reads.
+ */
 export function cfLoginCommand(env: NodeJS.ProcessEnv = process.env): string {
-  return `cf auth create ${cfProfileName(env)}`;
+  return `npx cf@${CF_VERSION} auth create ${cfProfileName(env)}`;
 }
 
 function profileArgs(env: NodeJS.ProcessEnv): string[] {
@@ -435,21 +496,25 @@ export async function mintSessionToken(
   );
 }
 
-/** The only permission of a token-management token: create, read and delete account tokens. */
-export const TOKEN_MANAGEMENT_PERMISSION = 'Account API Tokens Write';
+/**
+ * The only permission of a bootstrap ticket. A ticket is an account-owned token that only names a
+ * bootstrap run (the flows verify it, record its ID and revoke it); the token management itself
+ * runs as the cf profile. It carries no power over Workers, data or tokens.
+ */
+export const BOOTSTRAP_TICKET_PERMISSION = 'Account Settings Read';
 
-/** A policy that grants only `TOKEN_MANAGEMENT_PERMISSION` on the account. */
-export function buildTokenManagementPolicy(
+/** A policy that grants only `BOOTSTRAP_TICKET_PERMISSION` on the account. */
+export function buildBootstrapTicketPolicy(
   groups: readonly PermissionGroup[],
   accountId: string
 ): unknown[] {
   const group = groups.find(
-    (entry) => entry.name === TOKEN_MANAGEMENT_PERMISSION && entry.scopes.includes(ACCOUNT_SCOPE)
+    (entry) => entry.name === BOOTSTRAP_TICKET_PERMISSION && entry.scopes.includes(ACCOUNT_SCOPE)
   );
   if (!group) {
     throw new CfSessionError(
       'cf_permission_groups_missing',
-      `Cloudflare permission groups not found: ${TOKEN_MANAGEMENT_PERMISSION}`
+      `Cloudflare permission groups not found: ${BOOTSTRAP_TICKET_PERMISSION}`
     );
   }
   return [
@@ -462,18 +527,16 @@ export function buildTokenManagementPolicy(
 }
 
 /**
- * Mints an account-owned token that can only manage account API tokens, as the cf profile. The
- * session token does not carry that permission; flows that create or revoke tokens get their own.
- * Without `name`, it is named like a session token, so a run that dies leaves it to the next
- * run's clean-up.
+ * Mints a bootstrap ticket as the cf profile. Without `name`, it is named like a session token, so
+ * a run that dies leaves it to the next run's clean-up.
  */
-export async function mintTokenManagementToken(
+export async function mintBootstrapTicket(
   accountId: string,
   options: { name?: string; ttlMs: number },
   env: NodeJS.ProcessEnv = process.env,
   deps: CfSessionDependencies = defaultDependencies
 ): Promise<CfSessionToken> {
-  const policy = buildTokenManagementPolicy(
+  const policy = buildBootstrapTicketPolicy(
     await listPermissionGroups(accountId, env, deps),
     accountId
   );
@@ -489,6 +552,89 @@ export async function mintTokenManagementToken(
     env,
     deps
   );
+}
+
+/**
+ * Account API token operations run as the cf profile (which holds `account_api_tokens:create`).
+ * Raw cf output: callers validate it. cf errors are thrown as `CfCliError`.
+ */
+export interface CfTokenOps {
+  get(id: string): Promise<unknown>;
+  /** One page of the inventory and cf's `result_info` for it (null when cf printed none). */
+  listPage(page: number, perPage: number): Promise<{ result: unknown; resultInfo: unknown }>;
+  permissionGroups(): Promise<unknown>;
+  /** Creates a token without an expiry; the response carries its value. */
+  create(input: { name: string; policies: readonly unknown[] }): Promise<unknown>;
+  remove(id: string): Promise<void>;
+}
+
+const RESULT_INFO_LINE = /^result_info: (\{.*\})\s*$/mu;
+
+export function cfProfileTokenOps(
+  accountId: string,
+  env: NodeJS.ProcessEnv = process.env,
+  deps: CfSessionDependencies = defaultDependencies
+): CfTokenOps {
+  return {
+    get: (id) =>
+      deps.runCfJson(['accounts', 'tokens', 'get', id, ...profileArgs(env)], runOptions(accountId)),
+    async listPage(page, perPage) {
+      const args = [
+        'accounts',
+        'tokens',
+        'list',
+        '--page',
+        String(page),
+        '--per-page',
+        String(perPage),
+        ...profileArgs(env),
+      ];
+      const { stdout, stderr } = await deps.runCf(args, runOptions(accountId));
+      let result: unknown;
+      try {
+        result = JSON.parse(stdout);
+      } catch {
+        throw new CfCliError({
+          command: 'accounts tokens list',
+          reason: 'invalid_json',
+          exitCode: 0,
+          detail: '',
+        });
+      }
+      const info = RESULT_INFO_LINE.exec(stderr)?.[1];
+      let resultInfo: unknown = null;
+      if (info) {
+        try {
+          resultInfo = JSON.parse(info);
+        } catch {
+          resultInfo = null;
+        }
+      }
+      return { result, resultInfo };
+    },
+    permissionGroups: () =>
+      deps.runCfJson(
+        ['accounts', 'tokens', 'permission-groups', 'list', ...profileArgs(env)],
+        runOptions(accountId)
+      ),
+    create: (input) =>
+      deps.withPolicyFile(JSON.stringify(input.policies), (policyPath) =>
+        deps.runCfJson(
+          [
+            'accounts',
+            'tokens',
+            'create',
+            '--name',
+            input.name,
+            '--policies',
+            `@${policyPath}`,
+            ...profileArgs(env),
+          ],
+          runOptions(accountId)
+        )
+      ),
+    remove: (id) => deleteSessionToken(id, accountId, env, deps),
+  };
 }
 
 export async function deleteSessionToken(
@@ -657,6 +803,8 @@ export async function ensureCfSession(
       await cleanupStaleSessionTokens(accountId, env, deps).catch(() => 0);
     }
     const token = await mintSessionToken(accountId, env, deps);
+    // Before anything uses it: the first REST call of a command may come right away.
+    await awaitSessionTokenEffective(token, env, deps);
     active = {
       token,
       previousAccountId: previous ? previous.previousAccountId : env.CLOUDFLARE_ACCOUNT_ID,

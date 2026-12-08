@@ -150,9 +150,33 @@ not publish packages or deploy resources.
 
 ## Requirements
 
-- Node.js `>=22.12.0`
+- Node.js `>=22.12.0`. Signing in with the `cf` CLI (the default) needs Node.js `^22.23.0`,
+  `^24.22.0` or `^26.12.0`; on other versions Setup uses the Wrangler sign-in.
 - `pnpm@9` for source preparation and repository development
-- Wrangler CLI installed and authenticated with `wrangler login`
+- A Cloudflare sign-in, one of:
+  - **cf (default):** run `npx cf@1.0.0-rc.9 auth create authrim-setup` once and turn on "Account API Token
+    Provisioning" under Sensitive scopes on the consent screen. Setup then mints a short-lived,
+    least-privilege session token for each run and deletes it when the run ends.
+  - **Wrangler:** `wrangler login`, selected with `AUTHRIM_CLOUDFLARE_CLI=wrangler` or automatically
+    when cf is not installed.
+  - **API token:** `CLOUDFLARE_API_TOKEN` (and `CLOUDFLARE_ACCOUNT_ID`) for non-interactive runs; an
+    operator-set token always wins over either sign-in.
+- Wrangler is still used for Worker deploys, version uploads, triggers and local development; it
+  runs with the same credential, so no separate `wrangler login` is needed in cf mode.
+
+### Signing in with cf
+
+Setup pins the `cf` CLI as an optional dependency and starts it with the running Node.js. The cf
+profile defaults to `authrim-setup`; set `AUTHRIM_CF_PROFILE` to use another one. Earlier versions
+of Setup signed in with `wrangler login` by default. To keep that, set
+`AUTHRIM_CLOUDFLARE_CLI=wrangler`.
+
+Signed in with cf, Setup also skips the one-time bootstrap tokens of the Control and log-archive
+flows below. Cloudflare does not let a cf sign-in give API-token permissions to a token it creates.
+So Setup creates, checks and revokes the child tokens as the cf profile itself (this is what
+"Account API Token Provisioning" allows). The flows still record a one-time token for each run.
+It is a ticket with only `Account Settings Read`, and Setup revokes it when the run ends. User-owned
+child tokens from earlier runs are outside the profile's reach and keep the manual path.
 
 ### Deployment readiness and DNS propagation
 
@@ -668,13 +692,15 @@ Exact names depend on the selected topology, enabled components, and resource pr
 
 ## Environment Variables
 
-| Variable                | Purpose                                          |
-| ----------------------- | ------------------------------------------------ |
-| `AUTHRIM_LANG`          | Default setup language.                          |
-| `CLOUDFLARE_API_TOKEN`  | Cloudflare API token for non-interactive flows.  |
-| `CLOUDFLARE_ACCOUNT_ID` | Cloudflare account ID for non-interactive flows. |
+| Variable                 | Purpose                                                                  |
+| ------------------------ | ------------------------------------------------------------------------ |
+| `AUTHRIM_LANG`           | Default setup language.                                                  |
+| `CLOUDFLARE_API_TOKEN`   | Cloudflare API token for non-interactive flows.                          |
+| `CLOUDFLARE_ACCOUNT_ID`  | Cloudflare account ID for non-interactive flows.                         |
+| `AUTHRIM_CLOUDFLARE_CLI` | Sign-in mode: `cf` or `wrangler`. Defaults to `cf` when it is installed. |
+| `AUTHRIM_CF_PROFILE`     | cf profile to sign in with. Defaults to `authrim-setup`.                 |
 
-Interactive Web UI flows normally use the locally authenticated Wrangler session.
+Interactive Web UI flows use the cf profile session (or the Wrangler session in Wrangler mode).
 
 ## Development
 
@@ -689,7 +715,17 @@ The package entry point is `src/index.ts`. The Web UI server and template live u
 
 ## Troubleshooting
 
-**Wrangler is missing or not authenticated**
+**Not signed in to Cloudflare**
+
+In cf mode (the default), create the cf profile once and enable "Account API Token Provisioning"
+under Sensitive scopes:
+
+```bash
+npx cf@1.0.0-rc.9 auth create authrim-setup
+```
+
+If cf is not installed (an unsupported Node.js version) or you chose `AUTHRIM_CLOUDFLARE_CLI=wrangler`,
+sign in with Wrangler instead:
 
 ```bash
 npm install -g wrangler

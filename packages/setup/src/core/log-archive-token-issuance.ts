@@ -1,6 +1,6 @@
 import { scryptSync } from 'node:crypto';
 import {
-  CloudflareTokenAuthorityHttpClient,
+  bootstrapPolicyOptions,
   CloudflareTokenBootstrapError,
   createRecoverably,
   deterministicTokenName,
@@ -12,6 +12,7 @@ import {
   type CloudflareTokenAuthority,
   type CloudflareTokenRecord,
 } from './cloudflare-control-token-bootstrap.js';
+import { createTokenAuthority } from './cf-token-authority.js';
 import {
   LogArchiveApi,
   LogArchiveApiError,
@@ -339,7 +340,7 @@ export async function issueLogArchiveTokens(
   const bootstrapToken = input.bootstrapToken.trim();
   const authority =
     input.authority ??
-    new CloudflareTokenAuthorityHttpClient({
+    createTokenAuthority({
       accountId: input.accountId,
       ownership: 'account',
       bootstrapToken,
@@ -390,7 +391,7 @@ export async function issueLogArchiveTokens(
     const candidateToken = recovery?.token ?? pending.bootstrapToken;
     let recoveryAuthority =
       input.authority ??
-      new CloudflareTokenAuthorityHttpClient({
+      createTokenAuthority({
         accountId: pending.accountId,
         ownership: pending.ownership,
         bootstrapToken: candidateToken,
@@ -401,7 +402,7 @@ export async function issueLogArchiveTokens(
     if (bootstrapToken !== candidateToken && bootstrapToken !== pending.bootstrapToken) {
       recoveryAuthority =
         input.authority ??
-        new CloudflareTokenAuthorityHttpClient({
+        createTokenAuthority({
           accountId: pending.accountId,
           ownership: 'account',
           bootstrapToken,
@@ -523,7 +524,12 @@ export async function issueLogArchiveTokens(
     const bootstrap = await authority.getToken(self.id);
     if (!bootstrap || bootstrap.id !== self.id)
       throw new LogArchiveTokenIssuanceError('log_archive_bootstrap_token_invalid');
-    validateBootstrapPolicy(bootstrap, 'account', input.accountId);
+    validateBootstrapPolicy(
+      bootstrap,
+      'account',
+      input.accountId,
+      bootstrapPolicyOptions(authority)
+    );
     const groups = await authority.listPermissionGroups('com.cloudflare.api.account');
     const specs = [
       { role: 'catalogRead', names: ['Workers R2 Data Catalog Read'] },

@@ -17,6 +17,7 @@ import {
   type LogArchiveLock,
   type LogArchiveMaintenanceCredential,
 } from './log-archive-config.js';
+import { cfProfileTokenAccount, cfProfileTokenOps } from './cf-session.js';
 import type {
   ProvisioningResourceCheckpoint,
   ProvisioningResourceIdentity,
@@ -403,9 +404,85 @@ export class LogArchiveApi {
   }
 
   /**
+   * Token policy reads: as setup's cf profile while its session is in use for this account (the
+   * session token cannot read API tokens: an OAuth session cannot grant that), else over HTTP with
+   * this API's own credential.
+   */
+  private async readTokenPolicies(): Promise<{
+    groups: () => Promise<Array<{ id: string; name: string }>>;
+    token: (id: string) => Promise<{
+      policies: Array<{
+        effect: string;
+        permission_groups: Array<{ id: string; name?: string }>;
+        resources: Record<string, string>;
+      }>;
+    }>;
+  }> {
+    if (cfProfileTokenAccount() !== this.accountId) {
+      return {
+        groups: () =>
+          this.request<Array<{ id: string; name: string }>>(
+            'tokens/permission_groups?scope=com.cloudflare.api.account'
+          ),
+        token: (id) => this.request(`tokens/${encodeURIComponent(id)}`),
+      };
+    }
+    const ops = cfProfileTokenOps(this.accountId);
+    const viaCf = async <T>(
+      step: string,
+      run: () => Promise<unknown>,
+      valid: (value: unknown) => value is T
+    ) => {
+      let value: unknown;
+      try {
+        value = await run();
+      } catch {
+        throw new LogArchiveApiError(0, 'log_archive_cloudflare_request_failed', {
+          step,
+          cloudflare: [],
+        });
+      }
+      if (!valid(value))
+        throw new LogArchiveApiError(0, 'log_archive_cloudflare_response_invalid', {
+          step,
+          cloudflare: [],
+        });
+      return value;
+    };
+    return {
+      groups: async () =>
+        (
+          await viaCf('token_permission_groups', () => ops.permissionGroups(), Array.isArray)
+        ).flatMap((entry: unknown) => {
+          const group = object(entry);
+          return typeof group.id === 'string' &&
+            typeof group.name === 'string' &&
+            Array.isArray(group.scopes) &&
+            group.scopes.includes('com.cloudflare.api.account')
+            ? [{ id: group.id, name: group.name }]
+            : [];
+        }),
+      token: (id) =>
+        viaCf(
+          'token_policy_read',
+          () => ops.get(id),
+          (
+            value
+          ): value is {
+            policies: Array<{
+              effect: string;
+              permission_groups: Array<{ id: string; name?: string }>;
+              resources: Record<string, string>;
+            }>;
+          } => Array.isArray(object(value).policies)
+        ),
+    };
+  }
+
+  /**
    * `inspectPolicies: false` only proves each token is active and distinct, using the token itself.
-   * Policy inspection reads `tokens/{id}` with this API's own credential, which an OAuth login
-   * does not have (it lacks API Tokens Read). Callers may skip it only for tokens whose exact
+   * Policy inspection reads `tokens/{id}` (see `readTokenPolicies`), which a Wrangler OAuth login
+   * cannot do (it lacks API Tokens Read). Callers may skip it only for tokens whose exact
    * policy was already verified when they were issued and whose values are still bound to that
    * issuance by fingerprint. If a token's policy is edited after issuance, this check will not
    * notice: re-verify with a credential that can read tokens, or reissue.
@@ -425,11 +502,8 @@ export class LogArchiveApi {
     const extra = options.extraWriteTokens ?? [];
     const inspectExtra = extra.length > 0 && options.inspectExtraPolicies !== false;
     const inspectPolicies = options.inspectPolicies !== false || inspectExtra;
-    const groups = inspectPolicies
-      ? await this.request<Array<{ id: string; name: string }>>(
-          'tokens/permission_groups?scope=com.cloudflare.api.account'
-        )
-      : [];
+    const policyReader = inspectPolicies ? await this.readTokenPolicies() : null;
+    const groups = policyReader ? await policyReader.groups() : [];
     const groupNames = new Map(groups.map((group) => [group.id, group.name]));
     const tokenIds = new Set<string>();
     for (const [role, token] of [
@@ -451,13 +525,8 @@ export class LogArchiveApi {
       tokenIds.add(verified.id);
       // Tokens Setup issued itself were inspected at issuance; only the extra ones always are.
       if (options.inspectPolicies === false && (!extra.includes(token) || !inspectExtra)) continue;
-      const record = await this.request<{
-        policies: Array<{
-          effect: string;
-          permission_groups: Array<{ id: string; name?: string }>;
-          resources: Record<string, string>;
-        }>;
-      }>(`tokens/${encodeURIComponent(verified.id)}`);
+      if (!policyReader) throw new Error('log_archive_catalog_token_policy_unread');
+      const record = await policyReader.token(verified.id);
       const allowed = record.policies.filter((policy) => policy.effect === 'allow');
       if (
         allowed.length === 0 ||
