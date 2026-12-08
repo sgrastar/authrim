@@ -2,14 +2,15 @@ import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { readPrivateFileSecurely, writePrivateFileAtomically } from './atomic-file.js';
 import {
-  CloudflareTokenAuthorityHttpClient,
+  hasAccountBootstrapPolicy,
   type CloudflareTokenAuthority,
   type CloudflareTokenOwnership,
   type CloudflareTokenPolicy,
   type CloudflareTokenRecord,
 } from './cloudflare-control-token-bootstrap.js';
 import { getAccountId, getCloudflareApiToken, queryD1Rows } from './cloudflare.js';
-import { cfBootstrapAvailable, mintCfTokenManagementCredential } from './cf-bootstrap-token.js';
+import { cfBootstrapAvailable, mintCfCleanupTicket } from './cf-bootstrap-token.js';
+import { createTokenAuthority } from './cf-token-authority.js';
 import {
   readControlProvisioningAuthority,
   type ControlProvisioningAuthorityState,
@@ -40,7 +41,12 @@ const DEFAULT_RETRY_DELAYS_MS = [250, 1_000, 2_000] as const;
 
 type CleanupAuthority = Pick<
   CloudflareTokenAuthority,
-  'verifySelf' | 'getToken' | 'listTokens' | 'listPermissionGroups' | 'deleteToken'
+  | 'managesTokensAsProfile'
+  | 'verifySelf'
+  | 'getToken'
+  | 'listTokens'
+  | 'listPermissionGroups'
+  | 'deleteToken'
 >;
 
 interface CleanupAuthoritySnapshot {
@@ -750,6 +756,17 @@ function hasExpectedEditPolicy(input: {
   );
 }
 
+function isBootstrapTicket(
+  token: CloudflareTokenRecord,
+  checkpoint: ControlTokenCleanupCheckpoint
+): boolean {
+  // Any status: a ticket that expired or was disabled is still a target to revoke.
+  return (
+    checkpoint.authority.tokenOwnership === 'account' &&
+    hasAccountBootstrapPolicy(token, checkpoint.accountId)
+  );
+}
+
 async function preflightCleanupAuthority(input: {
   authority: CleanupAuthority;
   checkpoint: ControlTokenCleanupCheckpoint;
@@ -772,12 +789,14 @@ async function preflightCleanupAuthority(input: {
     credential.id !== verified.id ||
     credential.status !== 'active' ||
     !listed.some((token) => token.id === verified.id) ||
-    !hasExpectedEditPolicy({
-      credential,
-      permissionGroups,
-      ownership: input.checkpoint.authority.tokenOwnership,
-      accountId: input.checkpoint.accountId,
-    })
+    // As the cf profile, the credential is only a ticket: the profile itself manages the tokens.
+    (input.authority.managesTokensAsProfile !== true &&
+      !hasExpectedEditPolicy({
+        credential,
+        permissionGroups,
+        ownership: input.checkpoint.authority.tokenOwnership,
+        accountId: input.checkpoint.accountId,
+      }))
   ) {
     throw new Error('control_token_cleanup_token_edit_permission_required');
   }
@@ -804,7 +823,12 @@ async function preflightCleanupAuthority(input: {
         permissionGroups,
         ownership: input.checkpoint.authority.tokenOwnership,
         accountId: input.checkpoint.accountId,
-      })
+      }) &&
+      // A run as the cf profile revokes its bootstrap ticket, which grants no token management.
+      !(
+        input.authority.managesTokensAsProfile === true &&
+        isBootstrapTicket(reflected, input.checkpoint)
+      )
     ) {
       throw new Error('control_token_cleanup_broad_target_policy_mismatch');
     }
@@ -1146,11 +1170,12 @@ async function runControlTokenCleanup(
   const apiToken = await (
     input.dependencies?.resolveApiToken ??
     (async () => {
-      // In cf mode the session token cannot manage API tokens; mint a short-lived one that can.
-      // Account-owned only: it cannot revoke user-owned tokens, which keep the env-token path.
+      // In cf mode no token can manage API tokens: the profile does, and a short-lived ticket
+      // names the run (see `createTokenAuthority`). Account-owned only: the profile cannot revoke
+      // user-owned tokens, which keep the env-token path.
       const accountId = checkpoint!.accountId;
       if (checkpoint!.authority.tokenOwnership === 'account' && cfBootstrapAvailable(accountId)) {
-        const credential = await mintCfTokenManagementCredential(accountId);
+        const credential = await mintCfCleanupTicket(accountId);
         disposers.push(credential.dispose);
         return credential.token;
       }
@@ -1161,7 +1186,7 @@ async function runControlTokenCleanup(
   const authority = (
     input.dependencies?.authorityFactory ??
     ((authorityInput) =>
-      new CloudflareTokenAuthorityHttpClient({
+      createTokenAuthority({
         accountId: authorityInput.accountId,
         ownership: authorityInput.ownership,
         bootstrapToken: authorityInput.apiToken,

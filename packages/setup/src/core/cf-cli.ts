@@ -1,9 +1,11 @@
 /**
  * Runs Cloudflare's `cf` CLI for setup.
  *
- * The move from Wrangler to cf happens one area at a time. Until it is finished, the internal
- * `AUTHRIM_CLOUDFLARE_CLI` flag picks which CLI an area uses (`wrangler`, the default, or `cf`);
- * the last migration step removes the flag.
+ * cf signs the operator in (a `cf auth` profile) and mints the short-lived session token Setup uses
+ * for the Cloudflare REST API and for the Wrangler commands that remain (deploy, versions upload,
+ * triggers, dev). It is the default wherever the pinned cf is installed. `AUTHRIM_CLOUDFLARE_CLI`
+ * picks the mode explicitly: `cf`, or `wrangler` for the older `wrangler login` OAuth sign-in, which
+ * is also used automatically on a Node.js version cf does not support (cf is then not installed).
  *
  * Rules every caller relies on:
  * - cf is the exact version pinned in this package's dependencies, started with the running Node
@@ -27,15 +29,40 @@ export type CloudflareCli = 'wrangler' | 'cf';
 
 export const CLOUDFLARE_CLI_FLAG = 'AUTHRIM_CLOUDFLARE_CLI';
 
-/** Which CLI the migrated areas use. An unknown value is an error rather than a silent default. */
-export function cloudflareCli(env: NodeJS.ProcessEnv = process.env): CloudflareCli {
+/**
+ * Which CLI signs Setup in: the explicit `AUTHRIM_CLOUDFLARE_CLI` value, otherwise cf when the
+ * pinned cf is installed and Wrangler when it is not. An unknown value is an error rather than a
+ * silent default.
+ */
+export function cloudflareCli(
+  env: NodeJS.ProcessEnv = process.env,
+  cfAvailable: () => boolean = cfInstalled
+): CloudflareCli {
   const value = env[CLOUDFLARE_CLI_FLAG]?.trim().toLowerCase();
-  if (!value || value === 'wrangler') return 'wrangler';
+  if (value === 'wrangler') return 'wrangler';
   if (value === 'cf') return 'cf';
-  throw new Error(`${CLOUDFLARE_CLI_FLAG} must be "wrangler" or "cf"`);
+  if (value) throw new Error(`${CLOUDFLARE_CLI_FLAG} must be "wrangler" or "cf"`);
+  return cfAvailable() ? 'cf' : 'wrangler';
+}
+
+/**
+ * Whether the pinned cf can run here: a supported Node.js and the optional dependency installed
+ * (package managers skip it on other Node.js versions).
+ */
+export function cfInstalled(): boolean {
+  if (!nodeSupportsCf()) return false;
+  try {
+    resolveCfEntry();
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export { CF_COMMANDS, cfCommandPath } from './cf-commands.js';
+
+/** The cf version Setup pins (its `optionalDependencies.cf`; a test keeps the two in step). */
+export const CF_VERSION = '1.0.0-rc.9';
 
 /** Node.js versions the pinned cf supports (its `engines.node`). */
 export const CF_NODE_RANGE = '^22.23.0 || ^24.22.0 || ^26.12.0';
@@ -65,7 +92,7 @@ export function resolveCfEntry(): string {
     packageJsonPath = require.resolve('cf/package.json');
   } catch {
     // cf is an optional dependency: package managers skip it on a Node.js version it does not
-    // support, and the default Wrangler path must keep working there.
+    // support, and the Wrangler sign-in must keep working there.
     throw new Error(
       `cf_cli_not_installed: the cf CLI needs Node.js ${CF_NODE_RANGE}; install it or set ${CLOUDFLARE_CLI_FLAG}=wrangler`
     );

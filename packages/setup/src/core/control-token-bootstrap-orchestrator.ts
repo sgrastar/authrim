@@ -3,7 +3,6 @@ import {
   bootstrapControlWorkerTokens,
   buildCloudflareChildTokenName,
   CloudflareTokenBootstrapError,
-  CloudflareTokenAuthorityHttpClient,
   inspectCloudflareBootstrapRecoveryToken,
   inspectCloudflarePendingBootstrapRecoveryState,
   reconcileCloudflareBootstrapRevocationWithRecoveryToken,
@@ -16,6 +15,7 @@ import {
   type ControlTokenBootstrapPreparedResult,
   type ControlTokenResourceClass,
 } from './cloudflare-control-token-bootstrap.js';
+import { createTokenAuthority } from './cf-token-authority.js';
 import {
   readControlProvisioningAuthority,
   writeControlProvisioningAuthority,
@@ -571,7 +571,7 @@ export async function completeControlTokenBootstrap(input: {
     });
   const authorityFor = (bootstrapToken: string): CloudflareTokenAuthority =>
     input.dependencies?.authority ??
-    new CloudflareTokenAuthorityHttpClient({
+    createTokenAuthority({
       accountId: input.accountId,
       ownership: input.ownership,
       bootstrapToken,

@@ -46,8 +46,8 @@ const cfBootstrap = vi.hoisted(() => ({
 
 vi.mock('../core/cf-bootstrap-token.js', () => ({
   cfBootstrapAvailable: () => cfBootstrap.available,
-  mintCfTokenManagementCredential: vi.fn(async () => ({
-    token: 'cf-minted-token-management-secret',
+  mintCfCleanupTicket: vi.fn(async () => ({
+    token: 'cf-minted-ticket-secret',
     dispose: cfBootstrap.dispose,
   })),
 }));
@@ -133,28 +133,56 @@ function editPolicy(ownership: 'account' | 'user' = 'account'): CloudflareTokenP
   };
 }
 
+function ticketPolicy(): CloudflareTokenPolicy {
+  return {
+    effect: 'allow',
+    permission_groups: [{ id: 'ticket-group', name: 'Account Settings Read' }],
+    resources: { [`com.cloudflare.api.account.${ACCOUNT_ID}`]: '*' },
+  };
+}
+
 function fakeAuthority(input: {
   ownership?: 'account' | 'user';
   tokenIds?: readonly string[];
   broadTokenIds?: readonly string[];
+  /** Token management as the cf profile: the credential and these targets are tickets. */
+  asProfile?: boolean;
+  ticketTokenIds?: readonly string[];
   deleteToken?: (tokenId: string) => Promise<void>;
   verifySelf?: () => Promise<{ id: string; status: 'active' | 'disabled' | 'expired' } | null>;
 }) {
   const ownership = input.ownership ?? 'account';
   const inventory = new Map<string, CloudflareTokenRecord>();
-  inventory.set(CREDENTIAL_ID, record(CREDENTIAL_ID, [editPolicy(ownership)]));
+  inventory.set(
+    CREDENTIAL_ID,
+    record(CREDENTIAL_ID, [input.asProfile ? ticketPolicy() : editPolicy(ownership)])
+  );
   const broadTokenIds = new Set(input.broadTokenIds ?? []);
+  const ticketTokenIds = new Set(input.ticketTokenIds ?? []);
   for (const tokenId of input.tokenIds ?? [D1_TOKEN_ID, WORKERS_TOKEN_ID]) {
     inventory.set(
       tokenId,
-      record(tokenId, broadTokenIds.has(tokenId) ? [editPolicy(ownership)] : [])
+      record(
+        tokenId,
+        ticketTokenIds.has(tokenId)
+          ? [ticketPolicy()]
+          : broadTokenIds.has(tokenId)
+            ? [editPolicy(ownership)]
+            : []
+      )
     );
   }
   const deleted: string[] = [];
   const authority: Pick<
     CloudflareTokenAuthority,
-    'verifySelf' | 'getToken' | 'listTokens' | 'listPermissionGroups' | 'deleteToken'
+    | 'managesTokensAsProfile'
+    | 'verifySelf'
+    | 'getToken'
+    | 'listTokens'
+    | 'listPermissionGroups'
+    | 'deleteToken'
   > = {
+    ...(input.asProfile ? { managesTokensAsProfile: true } : {}),
     verifySelf: vi.fn(
       input.verifySelf ?? (async () => ({ id: CREDENTIAL_ID, status: 'active' as const }))
     ),
@@ -766,6 +794,126 @@ describe('setup-managed Control token environment cleanup', () => {
     expectNoProviderAccess(fake);
   });
 
+  it('as the cf profile, accepts a ticket credential and revokes ticket targets', async () => {
+    const baseDir = await root();
+    await stagePending(baseDir);
+    const targetTokenIds = [
+      D1_TOKEN_ID,
+      WORKERS_TOKEN_ID,
+      BOOTSTRAP_TOKEN_ID,
+      RECOVERY_TOKEN_ID,
+      PRIOR_RECOVERY_TOKEN_ID,
+    ];
+    const fake = fakeAuthority({
+      tokenIds: targetTokenIds,
+      asProfile: true,
+      broadTokenIds: [RECOVERY_TOKEN_ID, PRIOR_RECOVERY_TOKEN_ID],
+      // The bootstrap of a cf run was a ticket.
+      ticketTokenIds: [BOOTSTRAP_TOKEN_ID],
+    });
+
+    await expect(
+      cleanupSetupManagedControlTokens({
+        baseDir,
+        environment: ENVIRONMENT,
+        controlDatabaseName: 'test-authrim-control-db',
+        dependencies: dependencies({
+          authority: fake.authority,
+          readAuthority: async () => null,
+        }),
+      })
+    ).resolves.toMatchObject({ status: 'completed', revokedTokenIds: targetTokenIds });
+    expect(fake.deleted).toEqual(targetTokenIds);
+  });
+
+  it('as the cf profile, revokes a disabled ticket target', async () => {
+    const baseDir = await root();
+    await stagePending(baseDir);
+    const targetTokenIds = [
+      D1_TOKEN_ID,
+      WORKERS_TOKEN_ID,
+      BOOTSTRAP_TOKEN_ID,
+      RECOVERY_TOKEN_ID,
+      PRIOR_RECOVERY_TOKEN_ID,
+    ];
+    const fake = fakeAuthority({
+      tokenIds: targetTokenIds,
+      asProfile: true,
+      broadTokenIds: [RECOVERY_TOKEN_ID, PRIOR_RECOVERY_TOKEN_ID],
+      ticketTokenIds: [BOOTSTRAP_TOKEN_ID],
+    });
+    fake.inventory.get(BOOTSTRAP_TOKEN_ID)!.status = 'disabled';
+    await expect(
+      cleanupSetupManagedControlTokens({
+        baseDir,
+        environment: ENVIRONMENT,
+        controlDatabaseName: 'test-authrim-control-db',
+        dependencies: dependencies({
+          authority: fake.authority,
+          readAuthority: async () => null,
+        }),
+      })
+    ).resolves.toMatchObject({ status: 'completed' });
+    expect(fake.deleted).toContain(BOOTSTRAP_TOKEN_ID);
+  });
+
+  it('without the cf profile, a ticket is neither a credential nor a broad target', async () => {
+    const baseDir = await root();
+    await stagePending(baseDir);
+    const targetTokenIds = [
+      D1_TOKEN_ID,
+      WORKERS_TOKEN_ID,
+      BOOTSTRAP_TOKEN_ID,
+      RECOVERY_TOKEN_ID,
+      PRIOR_RECOVERY_TOKEN_ID,
+    ];
+    const ticketTarget = fakeAuthority({
+      tokenIds: targetTokenIds,
+      broadTokenIds: [RECOVERY_TOKEN_ID, PRIOR_RECOVERY_TOKEN_ID],
+      ticketTokenIds: [BOOTSTRAP_TOKEN_ID],
+    });
+    await expect(
+      cleanupSetupManagedControlTokens({
+        baseDir,
+        environment: ENVIRONMENT,
+        controlDatabaseName: 'test-authrim-control-db',
+        dependencies: dependencies({
+          authority: ticketTarget.authority,
+          readAuthority: async () => null,
+        }),
+      })
+    ).rejects.toThrow('control_token_cleanup_broad_target_policy_mismatch');
+    expect(ticketTarget.authority.deleteToken).not.toHaveBeenCalled();
+  });
+
+  it('rejects a ticket credential for an authority that manages with it', async () => {
+    const baseDir = await root();
+    await stagePending(baseDir);
+    const fake = fakeAuthority({
+      tokenIds: [
+        D1_TOKEN_ID,
+        WORKERS_TOKEN_ID,
+        BOOTSTRAP_TOKEN_ID,
+        RECOVERY_TOKEN_ID,
+        PRIOR_RECOVERY_TOKEN_ID,
+      ],
+      broadTokenIds: [BOOTSTRAP_TOKEN_ID, RECOVERY_TOKEN_ID, PRIOR_RECOVERY_TOKEN_ID],
+    });
+    fake.inventory.set(CREDENTIAL_ID, record(CREDENTIAL_ID, [ticketPolicy()]));
+    await expect(
+      cleanupSetupManagedControlTokens({
+        baseDir,
+        environment: ENVIRONMENT,
+        controlDatabaseName: 'test-authrim-control-db',
+        dependencies: dependencies({
+          authority: fake.authority,
+          readAuthority: async () => null,
+        }),
+      })
+    ).rejects.toThrow();
+    expect(fake.authority.deleteToken).not.toHaveBeenCalled();
+  });
+
   it('rejects a forged revocation target that is not a broad token before any deletion', async () => {
     const baseDir = await root();
     await stagePending(baseDir);
@@ -835,7 +983,7 @@ describe('setup-managed Control token environment cleanup', () => {
     });
   });
 
-  it('in cf mode, revokes with a minted token-management token and deletes it after', async () => {
+  it('in cf mode, revokes with a minted ticket and deletes it after', async () => {
     cfBootstrap.available = true;
     const baseDir = await root();
     const fake = fakeAuthority({});
@@ -856,17 +1004,17 @@ describe('setup-managed Control token environment cleanup', () => {
     expect(authorityFactory).toHaveBeenCalledWith({
       accountId: ACCOUNT_ID,
       ownership: 'account',
-      apiToken: 'cf-minted-token-management-secret',
+      apiToken: 'cf-minted-ticket-secret',
     });
     expect(cfBootstrap.dispose).toHaveBeenCalledTimes(1);
     const raw = await readFile(
       join(baseDir, '.authrim', ENVIRONMENT, 'control-token-cleanup.json'),
       'utf8'
     );
-    expect(raw).not.toContain('cf-minted-token-management-secret');
+    expect(raw).not.toContain('cf-minted-ticket-secret');
   });
 
-  it('in cf mode, deletes the minted token even when the cleanup fails', async () => {
+  it('in cf mode, deletes the minted ticket even when the cleanup fails', async () => {
     cfBootstrap.available = true;
     const baseDir = await root();
     const fake = fakeAuthority({

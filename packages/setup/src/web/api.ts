@@ -203,6 +203,7 @@ import { withAdoptedR2Ownership } from '../core/r2-ownership-adoption.js';
 import { cleanupLocalEnvironmentArtifacts } from '../core/environment-cleanup.js';
 import { cleanupSetupManagedControlTokens } from '../core/control-token-environment-cleanup.js';
 import { cfBootstrapAvailable, issueCfBootstrapToken } from '../core/cf-bootstrap-token.js';
+import { createTokenAuthority } from '../core/cf-token-authority.js';
 import { cfProfileTokenAccount } from '../core/cf-session.js';
 import { buildControlTokenManualCleanupTarget } from '../core/control-token-manual-action.js';
 import { inspectLocalEnvironmentState } from '../core/local-environment-state.js';
@@ -2321,6 +2322,11 @@ export function createApiRoutes(): Hono {
           environment: parsed.data.env,
           ownership: detectedOwnership,
           bootstrapToken,
+          authority: createTokenAuthority({
+            accountId: wranglerAccountId,
+            ownership: detectedOwnership,
+            bootstrapToken,
+          }),
         });
         bootstrapToken = '';
         return c.json({ success: true, revoked: true });
@@ -5206,6 +5212,8 @@ export function createApiRoutes(): Hono {
             const detectedOwnership = await preflightCloudflareBootstrapToken({
               accountId,
               token: bootstrapToken,
+              authorityFor: (ownership) =>
+                createTokenAuthority({ accountId, ownership, bootstrapToken }),
             });
             if (bootstrapOwnership !== detectedOwnership) {
               addProgress(`Cloudflare bootstrap token ownership detected as ${detectedOwnership}`);

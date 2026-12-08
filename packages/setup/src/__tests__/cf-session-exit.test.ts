@@ -22,6 +22,7 @@ type ExitTarget = Parameters<typeof registerCfSessionExitRelease>[2];
 
 const ACCOUNT = '0123456789abcdef0123456789abcdef';
 const TOKEN_VALUE = 'secret-value-1';
+const SESSION_NAME = `authrim-setup-session-${ACCOUNT.slice(0, 8)}-${Date.UTC(2026, 11, 9)}-deadbeef`;
 
 const groups = [
   ...SESSION_ACCOUNT_PERMISSIONS.map((name, index) => ({
@@ -254,6 +255,55 @@ describe('exit release (unit)', () => {
     ]);
   });
 
+  it('finds a token still waiting to take effect by its name', async () => {
+    const h = harness();
+    let effectiveCalled!: () => void;
+    const checking = new Promise<void>((resolveChecking) => {
+      effectiveCalled = resolveChecking;
+    });
+    h.deps.tokenEffective = () => {
+      effectiveCalled();
+      return new Promise(() => undefined);
+    };
+    void ensureCfSession(env, h.deps);
+    await checking;
+    h.listed = [{ id: 'token-1', name: SESSION_NAME }];
+    releaseCfSessionSync(env, h.deps);
+    expect(h.syncRuns.map((run) => run.args.slice(2, 4).join(' '))).toEqual([
+      'list --page',
+      'delete token-1',
+    ]);
+  });
+
+  it('does not look for a token that never took effect and was deleted', async () => {
+    const h = harness();
+    h.deps.tokenEffective = async () => false;
+    h.deps.sleep = async () => undefined;
+    await expect(ensureCfSession(env, h.deps)).rejects.toThrow('did not put');
+    expect(h.asyncDeletes.map((args) => args[3])).toEqual(['token-1']);
+    const waits: number[] = [];
+    h.deps.sleepSync = (ms) => waits.push(ms);
+    releaseCfSessionSync(env, h.deps);
+    expect(h.syncRuns).toEqual([]);
+    expect(waits).toEqual([]);
+  });
+
+  it('keeps looking for a token that never took effect when its delete failed', async () => {
+    const h = harness();
+    h.deps.tokenEffective = async () => false;
+    h.deps.sleep = async () => undefined;
+    h.deps.runCf = vi.fn(async () => {
+      throw new Error('network');
+    }) as unknown as CfSessionDependencies['runCf'];
+    await expect(ensureCfSession(env, h.deps)).rejects.toThrow('did not put');
+    h.listed = [{ id: 'token-1', name: SESSION_NAME }];
+    releaseCfSessionSync(env, h.deps);
+    expect(h.syncRuns.map((run) => run.args.slice(2, 4).join(' '))).toEqual([
+      'list --page',
+      'delete token-1',
+    ]);
+  });
+
   it('does not look up a mint that reached the session', async () => {
     const h = harness();
     await ensureCfSession(env, h.deps);
@@ -330,6 +380,8 @@ else if (command.startsWith('accounts tokens create')) out({ id: 'token-1', valu
       `const cli = await import(${JSON.stringify(cliModule)});
 const session = await import(${JSON.stringify(sessionModule)});
 cli.setCfEntryForTesting(${JSON.stringify(join(dir, 'fake-cf.mjs'))});
+// The session token's effect probe (a D1 list): answered here, never sent to Cloudflare.
+globalThis.fetch = async () => new Response('{}', { status: 200 });
 session.registerCfSessionExitRelease();
 await session.ensureCfSession();
 const mode = process.env.DRIVER_MODE;
