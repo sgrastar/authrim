@@ -257,11 +257,9 @@ export async function startWebServer(options: WebServerOptions = {}): Promise<vo
         }
       : [`http://localhost:${port}`, `http://127.0.0.1:${port}`];
 
-  // cf mode: keep the setup session token fresh for long-lived Web sessions. The server owns the
-  // session from here on (the starting command's end must not delete it); shutdown releases it.
-  // Without a session only local reads are served, so no route falls back to another sign-in
-  // (such as Wrangler's own OAuth login).
-  retainCfSession();
+  // cf mode: keep the setup session token fresh for long-lived Web sessions. Without a session
+  // only local reads are served, so no route falls back to another sign-in (such as Wrangler's
+  // own OAuth login).
   let lastCfSessionError: string | null = null;
   app.use('/api/*', async (c, next) => {
     try {
@@ -440,6 +438,9 @@ export async function startWebServer(options: WebServerOptions = {}): Promise<vo
   });
   process.on('SIGINT', () => void shutdown.handleSignal('SIGINT'));
   process.on('SIGTERM', () => void shutdown.handleSignal('SIGTERM'));
+  // The server owns the cf session from here (its shutdown releases it), so the end of the command
+  // that started it must not. Taken only now: a start that failed above leaves it to that command.
+  retainCfSession();
 }
 
 /**
