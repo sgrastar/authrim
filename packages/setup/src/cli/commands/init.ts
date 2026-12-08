@@ -136,6 +136,10 @@ import { buildUrlsConfig, getUiWorkersDevUrl, getWorkersDevUrl } from '../../cor
 import { uiCustomDomainRequiresOwnRoute } from '../../core/ui-deployment.js';
 import { generateRandomTenantId, isValidTenantId } from '../../core/tenant-id.js';
 import { printCliCapabilitySummary } from '../capability-summary.js';
+import {
+  emailSendingDomainMessage,
+  inspectEmailSendingDomainSafely,
+} from '../../core/email-sending-domain.js';
 import { inspectLocalEnvironmentState } from '../../core/local-environment-state.js';
 import { writePrivateFileAtomically } from '../../core/atomic-file.js';
 import {
@@ -204,6 +208,13 @@ const PROVISIONING_COLLISION_INVENTORY: readonly EnvironmentInventoryResource[] 
   'Queues',
   'R2 buckets',
 ];
+
+/** Prints where the From address's sending domain stands. Read-only; never throws. */
+async function printEmailSendingDomainStatus(fromAddress: string): Promise<void> {
+  const message = emailSendingDomainMessage(await inspectEmailSendingDomainSafely(fromAddress));
+  const line = t(message.key, message.params);
+  console.log(message.level === 'ok' ? chalk.green(line) : chalk.yellow(line));
+}
 
 async function confirm(config: Parameters<typeof inquirerConfirm>[0]): Promise<boolean> {
   return inquirerConfirm({
@@ -2012,6 +2023,10 @@ async function runQuickSetup(options: InitOptions): Promise<void> {
       default: 'Authrim',
     });
 
+    if (provider === 'cloudflare') {
+      await printEmailSendingDomainStatus(fromAddress);
+    }
+
     emailConfig = {
       provider,
       fromAddress,
@@ -2446,6 +2461,10 @@ async function runNormalSetup(options: InitOptions): Promise<void> {
       message: t('email.fromNamePrompt'),
       default: 'Authrim',
     });
+
+    if (emailProviderChoice === 'cloudflare') {
+      await printEmailSendingDomainStatus(fromAddress);
+    }
 
     emailConfigNormal = {
       provider: emailProviderChoice,

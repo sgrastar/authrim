@@ -108,6 +108,14 @@ import {
   toResourceIds,
 } from '../core/cloudflare.js';
 import {
+  emailSendingDomainMessage,
+  ensureEmailSendingDomainForDeploy,
+  ensureEmailSendingDomainSafely,
+  inspectEmailSendingDomainSafely,
+  readEmailSendingLimits,
+  type EnsureEmailSendingDomainResult,
+} from '../core/email-sending-domain.js';
+import {
   getCloudflareDnsRecordsDashboardUrl,
   isWildcardDnsPermissionError,
 } from '../core/wildcard-dns-manual-action.js';
@@ -1673,6 +1681,28 @@ async function verifyWorkerUpdateReadiness(input: {
 // =============================================================================
 // API Routes
 // =============================================================================
+
+function describeSendingDomainForLog(result: EnsureEmailSendingDomainResult): string {
+  const detail = result.detail ? ` (${result.detail})` : '';
+  const codes = (result.dnsIssues ?? []).map((issue) => issue.code).join(', ');
+  const suffix = codes ? ` [${codes}]` : '';
+  return `Email Sending domain ${result.domain || '(unknown)'}: ${
+    result.action === 'created' ? 'registered by setup, ' : ''
+  }${result.status}${suffix}${detail}`;
+}
+
+/** Logs the deployment's sending-domain step. Never throws and never blocks the deployment. */
+async function ensureSendingDomainForDeploy(
+  input: Parameters<typeof ensureEmailSendingDomainForDeploy>[0],
+  log: (message: string) => void
+): Promise<void> {
+  const result = await ensureEmailSendingDomainForDeploy(input);
+  if (!result) return;
+  log(describeSendingDomainForLog(result));
+  if (result.status !== 'ready' || result.dnsChecked === false) {
+    log('  The sending domain is not ready yet; the Cloudflare dashboard step may be needed.');
+  }
+}
 
 export function createApiRoutes(): Hono {
   const api = new Hono();
@@ -3330,6 +3360,42 @@ export function createApiRoutes(): Hono {
     deployRouter: z.boolean().optional().default(true),
   });
 
+  const EmailDomainStatusSchema = z.object({ fromAddress: z.email() });
+
+  // Read-only: where the From address's domain stands for Cloudflare Email Sending.
+  api.post('/email/cloudflare/domain-status', async (c) => {
+    try {
+      const parseResult = EmailDomainStatusSchema.safeParse(await c.req.json());
+      if (!parseResult.success) {
+        return c.json(
+          {
+            success: false,
+            error: 'Invalid request: ' + parseResult.error.issues.map((i) => i.message).join(', '),
+          },
+          400
+        );
+      }
+      const sendingDomain = await inspectEmailSendingDomainSafely(
+        parseResult.data.fromAddress.trim()
+      );
+      let limits = null;
+      try {
+        const accountId = await getAccountId();
+        limits = accountId ? await readEmailSendingLimits(accountId) : null;
+      } catch {
+        limits = null;
+      }
+      return c.json({
+        success: true,
+        sendingDomain,
+        limits,
+        message: emailSendingDomainMessage(sendingDomain),
+      });
+    } catch (error) {
+      return c.json({ success: false, error: sanitizeError(error) }, 500);
+    }
+  });
+
   api.post('/email/configure', async (c) => {
     return withLock(async () => {
       let operationLock:
@@ -3495,11 +3561,20 @@ export function createApiRoutes(): Hono {
 
         addProgress('Email configuration saved successfully');
 
+        // Read-only here: nothing is registered before deployment.
+        const sendingDomain =
+          provider === 'cloudflare'
+            ? await inspectEmailSendingDomainSafely(fromAddress.trim())
+            : null;
+
         return c.json({
           success: true,
           provider,
           fromAddress,
           message: 'Email configuration saved. Secrets will be uploaded during deployment.',
+          ...(sendingDomain
+            ? { sendingDomain, sendingDomainMessage: emailSendingDomainMessage(sendingDomain) }
+            : {}),
         });
       } catch (error) {
         state.error = sanitizeError(error);
@@ -4028,6 +4103,10 @@ export function createApiRoutes(): Hono {
 
         addProgress('Email sender values will be deployed as Worker vars.');
 
+        // Register the sending domain before the Workers go out. It never blocks the deployment.
+        const sendingDomainResult = await ensureEmailSendingDomainSafely(fromAddress.trim());
+        addProgress(describeSendingDomainForLog(sendingDomainResult));
+
         addProgress('Building packages...');
         const buildResult = await buildApiPackages({
           rootDir: resolve(rootDir),
@@ -4145,6 +4224,8 @@ export function createApiRoutes(): Hono {
           env,
           config: updatedConfig,
           deployedComponents: deployResults.map((result) => result.component),
+          sendingDomain: sendingDomainResult,
+          message: emailSendingDomainMessage(sendingDomainResult),
           progress: state.progress,
           logPath: state.logPath,
         });
@@ -6026,6 +6107,10 @@ export function createApiRoutes(): Hono {
           },
         };
         const resumeSummary = initialHandoffResumeSummary;
+        await ensureSendingDomainForDeploy(
+          { email: cfg?.features?.email, dryRun: Boolean(dryRun), resume: Boolean(resumeSummary) },
+          addProgress
+        );
         const summary = resumeSummary ?? (await deployAll(workerDeployOptions, enabledComponents));
         if (resumeSummary) {
           addProgress(
@@ -9951,6 +10036,13 @@ export function createApiRoutes(): Hono {
           }
         }
 
+        // An update is also how an environment recovers a sending domain that could not be
+        // registered earlier (missing permission, provider changed since the first deployment).
+        await ensureSendingDomainForDeploy(
+          { email: config.features?.email, dryRun: false, resume: false },
+          addProgress
+        );
+
         // Deploy workers
         addProgress('Deploying workers...');
         const summary = await deployAll(workerDeployOptions, componentsToUpdate);
@@ -10881,6 +10973,13 @@ export function createApiRoutes(): Hono {
                 return c.json({ success: false, error }, 500);
               }
             }
+          }
+
+          if (['ar-plugin-runner', 'ar-auth', 'ar-management'].includes(componentName)) {
+            await ensureSendingDomainForDeploy(
+              { email: cfg?.features?.email, dryRun: Boolean(dryRun), resume: false },
+              addProgress
+            );
           }
 
           const summary = await deployAll(componentDeployOptions, [

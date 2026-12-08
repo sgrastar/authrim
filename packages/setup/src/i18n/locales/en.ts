@@ -1177,7 +1177,7 @@ const en: Translations = {
   'web.email.cloudflareRequirementPaid': 'Workers Paid Plan is required',
   'web.email.cloudflareRequirementDns': 'Cloudflare DNS/domain onboarding is required',
   'web.email.cloudflareRequirementManual':
-    'Domain setup in the Cloudflare dashboard is still manual',
+    'Setup registers the sending domain when its zone is in this Cloudflare account; otherwise it shows what to do',
   'web.email.resendSetup': 'Resend Configuration',
   'web.email.beforeBegin': 'Before you begin:',
   'web.email.step1': 'Create a Resend account at',
@@ -1273,7 +1273,35 @@ const en: Translations = {
   'web.envDetail.emailCloudflareRequirementPaid': 'Workers Paid Plan is required',
   'web.envDetail.emailCloudflareRequirementDns': 'Cloudflare DNS/domain onboarding is required',
   'web.envDetail.emailCloudflareRequirementManual':
-    'Domain setup in the Cloudflare dashboard is still manual',
+    'Setup registers the sending domain when its zone is in this Cloudflare account; otherwise it shows what to do',
+  'emailSendingDomain.ready': '{{domain}} is ready to send with Cloudflare Email Sending.',
+  'emailSendingDomain.dnsUnchecked':
+    "{{domain}} is registered for sending, but setup could not read Cloudflare's DNS check. Check the domain under Email Sending in the Cloudflare dashboard.",
+  'emailSendingDomain.created':
+    'Setup registered {{domain}} for sending with Cloudflare Email Sending. Cloudflare adds the DNS records.',
+  'emailSendingDomain.dnsIncomplete':
+    '{{domain}} is registered, but Cloudflare reports missing DNS records ({{codes}}). Check the DNS records of the zone.',
+  'emailSendingDomain.createdDnsIncomplete':
+    'Setup registered {{domain}} for sending, but DNS records are still missing ({{codes}}). Check the DNS records of the zone.',
+  'emailSendingDomain.disabled':
+    '{{domain}} is registered, but sending is turned off for it. Turn it on under Email Sending in the Cloudflare dashboard.',
+  'emailSendingDomain.notOnboarded':
+    '{{domain}} is not registered for sending yet. Setup registers it when you deploy.',
+  'emailSendingDomain.zoneNotFound':
+    '{{domain}} has no zone in this Cloudflare account, so setup cannot register it. Add the domain to Email Sending in the Cloudflare dashboard yourself.',
+  'emailSendingDomain.zoneNotActive':
+    'The zone {{zone}} is not active yet. Finish switching its name servers, then add {{domain}} to Email Sending.',
+  'emailSendingDomain.forbidden':
+    'The signed-in Cloudflare credential cannot read zones or Email Sending, so setup cannot check {{domain}}. Add the domain to Email Sending in the Cloudflare dashboard yourself.',
+  'emailSendingDomain.notSignedIn':
+    'Setup is not signed in to Cloudflare, so it cannot check {{domain}}. Sign in, or add the domain to Email Sending in the Cloudflare dashboard yourself.',
+  'emailSendingDomain.unavailable':
+    'Setup could not check {{domain}} with Cloudflare. If needed, add the domain to Email Sending in the Cloudflare dashboard.',
+  'emailSendingDomain.unavailableDetail':
+    'Setup could not check {{domain}} with Cloudflare ({{detail}}). If needed, add the domain to Email Sending in the Cloudflare dashboard.',
+  'emailSendingDomain.checking': 'Checking the sending domain...',
+  'emailSendingDomain.limits': 'Sending quota: {{quota}} per {{unit}}. Recipient mode: {{mode}}.',
+  'emailSendingDomain.limitsModeOnly': 'Recipient mode: {{mode}}.',
   'web.envDetail.emailCloudflareFromHint':
     'When using Cloudflare Email Service, the address must belong to a domain onboarded in Cloudflare.',
   'web.envDetail.emailCloudflareSettingsLink': 'Cloudflare Email Routing settings',

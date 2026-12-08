@@ -13,6 +13,11 @@ import { repairLogArchiveCatalogCredential } from '../../core/log-archive-catalo
  */
 
 import chalk from 'chalk';
+import { t } from '../../i18n/index.js';
+import {
+  emailSendingDomainMessage,
+  ensureEmailSendingDomainForDeploy,
+} from '../../core/email-sending-domain.js';
 import ora from '../timed-ora.js';
 import { setPhaseTimingTarget, timePhase } from '../../core/phase-timings.js';
 import { confirm } from '@inquirer/prompts';
@@ -2740,6 +2745,21 @@ export async function updateCommand(options: UpdateCommandOptions): Promise<void
       if (observation.ready) await recordControlManagedSchemaTargets();
       return observation.ready;
     };
+    // An update is also how an environment recovers a sending domain that could not be registered
+    // earlier. It never stops the update.
+    const sendingDomain = await ensureEmailSendingDomainForDeploy({
+      email: config.features?.email,
+      // Nothing is deployed on a dry run, a database-only update or an empty update.
+      dryRun:
+        Boolean(options.dryRun) || options.databaseOnly === true || componentsToUpdate.length === 0,
+      resume: false,
+    });
+    if (sendingDomain) {
+      const message = emailSendingDomainMessage(sendingDomain);
+      const line = t(message.key, message.params);
+      console.log(message.level === 'ok' ? chalk.green(line) : chalk.yellow(line));
+    }
+
     let summary: DeploymentSummary;
     if (!options.dryRun && deploymentGroups.coordinator.length > 0) {
       // No-op when ar-control was already deployed ahead of the migration handoff.

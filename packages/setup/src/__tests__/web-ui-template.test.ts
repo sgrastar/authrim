@@ -1527,6 +1527,23 @@ describe('getHtmlTemplate', () => {
     expect(html).toContain('createQueues: config.features?.queue?.enabled === true');
   });
 
+  it('renders the Cloudflare sending-domain notices and loads the domain status', () => {
+    const html = getHtmlTemplate(
+      'session-token',
+      false,
+      'en',
+      en as Record<string, string>,
+      SUPPORTED_LOCALES
+    );
+
+    expect(html).toContain('id="cloudflare-sending-domain-notice"');
+    expect(html).toContain('id="env-email-sending-domain"');
+    expect(html).toContain('id="env-email-sending-limits"');
+    expect(html).toContain("'/email/cloudflare/domain-status'");
+    expect(html).toContain('showSendingDomainNotice(');
+    expect(html).not.toContain('Domain setup in the Cloudflare dashboard is still manual');
+  });
+
   it('renders the keys saved panel with classic styles and a copy button', () => {
     const html = getHtmlTemplate(
       'session-token',

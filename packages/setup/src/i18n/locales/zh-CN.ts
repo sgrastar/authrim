@@ -1124,7 +1124,8 @@ const zhCN: Translations = {
   'web.email.cloudflareRequirements': '要求',
   'web.email.cloudflareRequirementPaid': '需要 Workers Paid 套餐',
   'web.email.cloudflareRequirementDns': '需要 Cloudflare DNS / 域名接入',
-  'web.email.cloudflareRequirementManual': 'Cloudflare 控制台中的域名设置仍需手动完成',
+  'web.email.cloudflareRequirementManual':
+    '如果域名的区域在此 Cloudflare 账户中，Setup 会注册发送域名；否则会显示需要执行的操作',
   'web.email.resendSetup': 'Resend 配置',
   'web.email.beforeBegin': '开始之前：',
   'web.email.step1': '在此创建 Resend 账户',
@@ -1215,7 +1216,34 @@ const zhCN: Translations = {
   'web.envDetail.emailCloudflareRequirementPaid': '需要 Workers Paid Plan',
   'web.envDetail.emailCloudflareRequirementDns': '需要完成 Cloudflare DNS / 域名接入',
   'web.envDetail.emailCloudflareRequirementManual':
-    '域名设置仍需在 Cloudflare Dashboard 中手动完成',
+    '如果域名的区域在此 Cloudflare 账户中，Setup 会注册发送域名；否则会显示需要执行的操作',
+  'emailSendingDomain.ready': '{{domain}} 已可通过 Cloudflare Email Sending 发送邮件。',
+  'emailSendingDomain.dnsUnchecked':
+    '{{domain}} 已注册为发送域名，但安装程序无法读取 Cloudflare 的 DNS 检查结果。请在 Cloudflare 控制台的 Email Sending 中检查该域名。',
+  'emailSendingDomain.created':
+    'Setup 已将 {{domain}} 注册为 Cloudflare Email Sending 的发送域名。DNS 记录由 Cloudflare 自动添加。',
+  'emailSendingDomain.dnsIncomplete':
+    '{{domain}} 已注册，但 Cloudflare 报告缺少 DNS 记录（{{codes}}）。请检查该区域的 DNS 记录。',
+  'emailSendingDomain.createdDnsIncomplete':
+    'Setup 已将 {{domain}} 注册为发送域名，但仍缺少 DNS 记录（{{codes}}）。请检查该区域的 DNS 记录。',
+  'emailSendingDomain.disabled':
+    '{{domain}} 已注册，但发送功能已关闭。请在 Cloudflare 控制台的 Email Sending 中开启。',
+  'emailSendingDomain.notOnboarded': '{{domain}} 尚未注册为发送域名。部署时 Setup 会进行注册。',
+  'emailSendingDomain.zoneNotFound':
+    '此 Cloudflare 账户中没有 {{domain}} 的区域，因此 Setup 无法注册。请自行在 Cloudflare 控制台中将该域名添加到 Email Sending。',
+  'emailSendingDomain.zoneNotActive':
+    '区域 {{zone}} 尚未生效。请先完成名称服务器的切换，然后将 {{domain}} 添加到 Email Sending。',
+  'emailSendingDomain.forbidden':
+    '当前登录的 Cloudflare 凭据无法读取区域或 Email Sending，因此 Setup 无法检查 {{domain}}。请自行在 Cloudflare 控制台中将该域名添加到 Email Sending。',
+  'emailSendingDomain.notSignedIn':
+    'Setup 尚未登录 Cloudflare，因此无法检查 {{domain}}。请先登录，或自行在 Cloudflare 控制台中将该域名添加到 Email Sending。',
+  'emailSendingDomain.unavailable':
+    'Setup 无法通过 Cloudflare 检查 {{domain}}。如有需要，请在 Cloudflare 控制台中将该域名添加到 Email Sending。',
+  'emailSendingDomain.unavailableDetail':
+    'Setup 无法通过 Cloudflare 检查 {{domain}}（{{detail}}）。如有需要，请在 Cloudflare 控制台中将该域名添加到 Email Sending。',
+  'emailSendingDomain.checking': '正在检查发送域名...',
+  'emailSendingDomain.limits': '发送配额：每{{unit}} {{quota}} 封。收件人模式：{{mode}}。',
+  'emailSendingDomain.limitsModeOnly': '收件人模式：{{mode}}。',
   'web.envDetail.emailCloudflareFromHint':
     '使用 Cloudflare Email Service 时，必须使用已接入 Cloudflare 的域名地址。',
   'web.envDetail.emailCloudflareSettingsLink': 'Cloudflare Email Routing 设置',
