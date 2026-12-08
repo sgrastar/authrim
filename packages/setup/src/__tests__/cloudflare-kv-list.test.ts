@@ -13,26 +13,44 @@ import {
   listKVNamespaces,
   parseKVKeyListOutput,
 } from '../core/cloudflare.js';
+import {
+  apiError,
+  createFakeCloudflareApi,
+  TEST_ACCOUNT_ID,
+  textResponse,
+} from './fixtures/cloudflare-d1-api.js';
+
+function useKvApi(options: Parameters<typeof createFakeCloudflareApi>[0] = {}) {
+  process.env.CLOUDFLARE_ACCOUNT_ID = TEST_ACCOUNT_ID;
+  process.env.CLOUDFLARE_API_TOKEN = 'test-token';
+  const api = createFakeCloudflareApi(options);
+  fetchMock.mockImplementation(api.fetch);
+  return api;
+}
 
 describe('Cloudflare KV namespace listing', () => {
-  it('recognizes an absent completion key without issuing a key GET that returns 404', async () => {
-    execaMock.mockResolvedValueOnce({ exitCode: 0, stdout: '[]', stderr: '' });
+  it('recognizes an absent completion key from the KV "key not found" response', async () => {
+    const api = useKvApi();
     await expect(checkAdminSetupStatus('config-id')).resolves.toEqual({ completed: false });
-    expect(execaMock).toHaveBeenCalledTimes(1);
+    expect(api.callsOf('kv-get')).toHaveLength(1);
+    expect(execaMock).not.toHaveBeenCalled();
   });
 
   it('recognizes a registered administrator from the exact completion key', async () => {
-    execaMock
-      .mockResolvedValueOnce({ exitCode: 0, stdout: '[{"name":"setup:completed"}]', stderr: '' })
-      .mockResolvedValueOnce({ exitCode: 0, stdout: 'true\n', stderr: '' });
+    useKvApi({ kv: new Map([['config-id/setup:completed', 'true\n']]) });
     await expect(checkAdminSetupStatus('config-id')).resolves.toEqual({ completed: true });
   });
 
   it('keeps namespace and authorization failures distinct from an absent completion key', async () => {
-    execaMock.mockRejectedValueOnce(new Error('namespace not found (404)'));
+    useKvApi({ onKvGet: () => apiError(404, 10013, 'namespace not found') });
     const status = await checkAdminSetupStatus('config-id');
     expect(status.completed).toBe(false);
     expect(status.error).toContain('404');
+
+    useKvApi({ onKvGet: () => apiError(403, 10000, 'Authentication error') });
+    const denied = await checkAdminSetupStatus('config-id');
+    expect(denied.completed).toBe(false);
+    expect(denied.error).toContain('code: 10000');
   });
 
   const originalAccountId = process.env.CLOUDFLARE_ACCOUNT_ID;
@@ -89,57 +107,44 @@ describe('Cloudflare KV namespace listing', () => {
     await expect(listKVNamespaces()).rejects.toThrow('duplicate resource name');
   });
 
-  it('parses exact KV key inventory and reads only an exact match', async () => {
+  it('parses exact KV key inventory output from a local Wrangler target', () => {
     expect(parseKVKeyListOutput('[{"name":"region_shard_config:tenant-a"}]')).toEqual([
       { name: 'region_shard_config:tenant-a' },
     ]);
-    execaMock
-      .mockResolvedValueOnce({
-        exitCode: 0,
-        stdout: JSON.stringify([
-          { name: 'region_shard_config:tenant-a' },
-          { name: 'region_shard_config:tenant-a:other' },
-        ]),
-        stderr: '',
-      })
-      .mockResolvedValueOnce({ exitCode: 0, stdout: '{"version":2}', stderr: '' });
+  });
+
+  it('reads an optional remote KV value with one GET of the exact encoded key', async () => {
+    const api = useKvApi({
+      kv: new Map([['namespace-a/region_shard_config:tenant-a', '{"version":2}']]),
+    });
 
     await expect(
       getOptionalKVKeyByNamespaceId('namespace-a', 'region_shard_config:tenant-a')
     ).resolves.toBe('{"version":2}');
-    expect(execaMock).toHaveBeenNthCalledWith(
-      1,
-      'npx',
-      [
-        'wrangler',
-        'kv',
-        'key',
-        'list',
-        '--namespace-id',
-        'namespace-a',
-        '--prefix',
-        'region_shard_config:tenant-a',
-        '--remote',
-      ],
-      expect.objectContaining({
-        reject: false,
-        timeout: 60000,
-        env: expect.objectContaining({ WRANGLER_LOG: 'log' }),
-      })
+    expect(api.calls).toHaveLength(1);
+    expect(api.calls[0]?.url.toString()).toBe(
+      `https://api.cloudflare.com/client/v4/accounts/${TEST_ACCOUNT_ID}/storage/kv/namespaces/namespace-a/values/region_shard_config%3Atenant-a`
     );
-    expect(execaMock.mock.calls[1]?.[2]?.env?.WRANGLER_LOG).toBe('log');
+    expect(api.calls[0]?.headers.authorization).toBe('Bearer test-token');
+    expect(execaMock).not.toHaveBeenCalled();
   });
 
-  it('returns null without issuing a value read when the exact KV key is absent', async () => {
-    execaMock.mockResolvedValueOnce({
-      exitCode: 0,
-      stdout: JSON.stringify([{ name: 'region_shard_config:tenant-a:other' }]),
-      stderr: '',
+  it('returns null for a remote KV key that is absent', async () => {
+    const api = useKvApi({
+      kv: new Map([['namespace-a/region_shard_config:tenant-a:other', 'other']]),
     });
     await expect(
       getOptionalKVKeyByNamespaceId('namespace-a', 'region_shard_config:tenant-a')
     ).resolves.toBeNull();
-    expect(execaMock).toHaveBeenCalledOnce();
+    expect(api.callsOf('kv-get')).toHaveLength(1);
+    expect(execaMock).not.toHaveBeenCalled();
+  });
+
+  it('does not read a raw 404 body as an absent KV key', async () => {
+    useKvApi({ onKvGet: () => textResponse('not json', 404) });
+    await expect(
+      getOptionalKVKeyByNamespaceId('namespace-a', 'region_shard_config:tenant-a')
+    ).rejects.toThrow('HTTP status 404');
   });
 
   it('prefers the Cloudflare API when CI credentials are available', async () => {

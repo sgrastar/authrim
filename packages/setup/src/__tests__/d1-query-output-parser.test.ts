@@ -8,12 +8,18 @@ const fetchMock = vi.hoisted(() => vi.fn());
 vi.mock('execa', () => ({ execa: execaMock }));
 
 import { parseD1RowsFromWranglerJson, queryD1Rows, runD1Migrations } from '../core/cloudflare.js';
+import {
+  createFakeCloudflareApi,
+  jsonResponse,
+  TEST_ACCOUNT_ID,
+} from './fixtures/cloudflare-d1-api.js';
 
 /**
  * queryD1Rows answers questions such as "was this migration applied?", "does this resource exist?"
  * and "has the handoff been accepted?". A failed query that reads as "no rows" makes every one of
  * those answers "no", so the only output accepted as an empty result is a result that says
- * `success: true`. Every case below is output Wrangler could plausibly emit with exit code 0.
+ * `success: true`. Every case below is output Wrangler could plausibly emit with exit code 0
+ * (local targets still read it); remote queries read the Cloudflare D1 REST response instead.
  */
 
 const OK_EMPTY = JSON.stringify([{ results: [], success: true, meta: { changes: 0 } }]);
@@ -166,7 +172,7 @@ const CASES: readonly Case[] = [
   ],
 ];
 
-const ACCOUNT_ID = '0123456789abcdef0123456789abcdef';
+const ACCOUNT_ID = TEST_ACCOUNT_ID;
 
 describe('D1 query output is read strictly', () => {
   const tempDirs: string[] = [];
@@ -198,15 +204,7 @@ describe('D1 query output is read strictly', () => {
     vi.unstubAllGlobals();
   });
 
-  describe('queryD1Rows through Wrangler', () => {
-    it.each(CASES)('%s', async (_name, stdout, stderr, expected) => {
-      execaMock.mockResolvedValue({ exitCode: 0, stdout, stderr });
-
-      const result = queryD1Rows('test-db', 'SELECT 1');
-      if (expected === 'error') await expect(result).rejects.toThrow();
-      else await expect(result).resolves.toEqual(expected);
-    });
-
+  describe('queryD1Rows through a local Wrangler target', () => {
     it.each(CASES)('%s (local target)', async (_name, stdout, stderr, expected) => {
       execaMock.mockResolvedValue({ exitCode: 0, stdout, stderr });
 
@@ -219,6 +217,7 @@ describe('D1 query output is read strictly', () => {
       });
       if (expected === 'error') await expect(result).rejects.toThrow();
       else await expect(result).resolves.toEqual(expected);
+      expect(fetchMock).not.toHaveBeenCalled();
     });
   });
 
@@ -232,7 +231,7 @@ describe('D1 query output is read strictly', () => {
     );
   });
 
-  describe('queryD1Rows through the Cloudflare API fallback', () => {
+  describe('queryD1Rows through the Cloudflare API', () => {
     const API_CASES: ReadonlyArray<readonly [string, unknown, unknown[] | 'error']> = [
       [
         'a successful empty result',
@@ -285,8 +284,6 @@ describe('D1 query output is read strictly', () => {
     it.each(API_CASES)('%s', async (_name, queryPayload, expected) => {
       process.env.CLOUDFLARE_ACCOUNT_ID = ACCOUNT_ID;
       process.env.CLOUDFLARE_API_TOKEN = 'test-token';
-      // Wrangler gives nothing usable, so the API is asked.
-      execaMock.mockResolvedValue({ exitCode: 0, stdout: 'no json here', stderr: '' });
       fetchMock
         .mockResolvedValueOnce({
           ok: true,
@@ -302,6 +299,15 @@ describe('D1 query output is read strictly', () => {
       const result = queryD1Rows('test-db', 'SELECT 1');
       if (expected === 'error') await expect(result).rejects.toThrow();
       else await expect(result).resolves.toEqual(expected);
+      expect(execaMock).not.toHaveBeenCalled();
+    });
+
+    it('fails explicitly when no Cloudflare API credential is available', async () => {
+      await expect(queryD1Rows('test-db', 'SELECT 1')).rejects.toThrow(
+        /Cloudflare API credentials are unavailable/u
+      );
+      expect(execaMock).not.toHaveBeenCalled();
+      expect(fetchMock).not.toHaveBeenCalled();
     });
   });
 
@@ -316,37 +322,42 @@ describe('D1 query output is read strictly', () => {
       return directory;
     }
 
-    function wranglerAnswering(historyStdout: string) {
-      return async (_command: string, args: string[]) => {
-        if (args.join(' ').includes('SELECT filename, checksum, applied_at, execution_time_ms')) {
-          return { exitCode: 0, stdout: historyStdout, stderr: '' };
-        }
-        // Tracking-table preparation and the migration itself succeed quietly.
-        return { exitCode: 0, stdout: '', stderr: '' };
-      };
+    function apiAnswering(historyPayload: unknown) {
+      const api = createFakeCloudflareApi({
+        databases: [{ name: 'test-db', uuid: 'database-id' }],
+        onQuery: (sql) =>
+          sql.includes('SELECT filename, checksum, applied_at, execution_time_ms')
+            ? jsonResponse(historyPayload)
+            : // Tracking-table preparation succeeds quietly.
+              undefined,
+      });
+      fetchMock.mockImplementation(api.fetch);
+      return api;
     }
 
-    function ranMigrationFile(): boolean {
-      return execaMock.mock.calls.some(([, args]) => (args as string[]).includes('--file'));
-    }
+    beforeEach(() => {
+      process.env.CLOUDFLARE_ACCOUNT_ID = ACCOUNT_ID;
+      process.env.CLOUDFLARE_API_TOKEN = 'test-token';
+    });
 
     it('applies no migration when the history query failed', async () => {
-      execaMock.mockImplementation(wranglerAnswering(FAILED));
+      const api = apiAnswering({ success: true, result: [{ results: [], success: false }] });
 
       // A failed read taken as an empty history would apply every migration again.
       const result = await runD1Migrations('test-db', createMigrationFixture());
 
       expect(result.success).toBe(false);
-      expect(ranMigrationFile()).toBe(false);
+      expect(api.importActions()).toEqual([]);
     });
 
     it('still applies pending migrations when the history query succeeded and was empty', async () => {
-      execaMock.mockImplementation(wranglerAnswering(OK_EMPTY));
+      const api = apiAnswering({ success: true, result: [{ results: [], success: true }] });
 
       const result = await runD1Migrations('test-db', createMigrationFixture());
 
       expect(result.success).toBe(true);
-      expect(ranMigrationFile()).toBe(true);
+      expect(api.importActions()).toContain('ingest');
+      expect(execaMock).not.toHaveBeenCalled();
     });
   });
 });

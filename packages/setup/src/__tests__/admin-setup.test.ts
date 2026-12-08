@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const mocks = vi.hoisted(() => ({ execa: vi.fn() }));
+const mocks = vi.hoisted(() => ({ execa: vi.fn(), fetch: vi.fn() }));
 vi.mock('execa', () => ({ execa: mocks.execa }));
 
 import {
@@ -12,6 +12,36 @@ import {
   getFullSetupUrl,
   storeSetupToken,
 } from '../core/admin.js';
+import {
+  apiError,
+  createFakeCloudflareApi,
+  setTestCloudflareCredentials,
+  TEST_ACCOUNT_ID,
+} from './fixtures/cloudflare-d1-api.js';
+
+const CONFIG_NAMESPACE_ID = 'prod-authrim-config-id';
+const WORKER_TOML = [
+  'name = "ar-auth"',
+  '',
+  '[[env.staging.kv_namespaces]]',
+  'binding = "AUTHRIM_CONFIG"',
+  'id = "staging-authrim-config-id"',
+  '',
+  '[[env.prod.kv_namespaces]]',
+  'binding = "SETTINGS"',
+  'id = "prod-settings-id"',
+  '',
+  '[[env.prod.kv_namespaces]]',
+  'binding = "AUTHRIM_CONFIG"',
+  `id = "${CONFIG_NAMESPACE_ID}"`,
+  '',
+].join('\n');
+
+function useKvApi(options: Parameters<typeof createFakeCloudflareApi>[0] = {}) {
+  const api = createFakeCloudflareApi(options);
+  mocks.fetch.mockImplementation(api.fetch);
+  return api;
+}
 
 const token = 'A'.repeat(43);
 const originalCwd = process.cwd();
@@ -22,12 +52,14 @@ async function writeToken(path: string, value = token): Promise<void> {
   await writeFile(join(path, 'setup_token.txt'), value);
 }
 
-async function writeWorker(base = root): Promise<string> {
+async function writeWorker(base = root, content = WORKER_TOML): Promise<string> {
   const worker = join(base, 'packages', 'ar-auth');
   await mkdir(worker, { recursive: true });
-  await writeFile(join(worker, 'wrangler.toml'), 'name = "test"');
+  await writeFile(join(worker, 'wrangler.toml'), content);
   return worker;
 }
+
+let restoreCredentials: () => void = () => undefined;
 
 describe('initial admin setup', () => {
   beforeEach(async () => {
@@ -35,9 +67,14 @@ describe('initial admin setup', () => {
     process.chdir(root);
     mocks.execa.mockReset();
     mocks.execa.mockResolvedValue({ stdout: '' });
+    mocks.fetch.mockReset();
+    vi.stubGlobal('fetch', mocks.fetch);
+    restoreCredentials = setTestCloudflareCredentials();
   });
 
   afterEach(async () => {
+    restoreCredentials();
+    vi.unstubAllGlobals();
     process.chdir(originalCwd);
     await rm(root, { recursive: true, force: true });
   });
@@ -84,20 +121,19 @@ describe('initial admin setup', () => {
   it('skips token storage when setup is already complete', async () => {
     await writeToken(join(root, '.authrim-keys', 'prod'));
     await writeWorker();
-    mocks.execa.mockResolvedValueOnce({ stdout: 'true' });
+    const api = useKvApi({ kv: new Map([[`${CONFIG_NAMESPACE_ID}/setup:completed`, 'true']]) });
     await expect(
       storeSetupToken({ env: 'prod', baseDir: root, keysBaseDir: root })
     ).resolves.toEqual({ success: true, alreadyCompleted: true });
-    expect(mocks.execa).toHaveBeenCalledTimes(1);
+    expect(api.callsOf('kv-get')).toHaveLength(1);
+    expect(api.callsOf('kv-put')).toHaveLength(0);
+    expect(mocks.execa).not.toHaveBeenCalled();
   });
 
-  it('continues after completion lookup failure and stores token using --path', async () => {
-    const tokenDir = join(root, '.authrim-keys', 'prod');
-    await writeToken(tokenDir);
-    const worker = await writeWorker();
-    mocks.execa
-      .mockRejectedValueOnce(new Error('read denied'))
-      .mockResolvedValueOnce({ stdout: '' });
+  it('continues after completion lookup failure and stores the token in the env AUTHRIM_CONFIG namespace', async () => {
+    await writeToken(join(root, '.authrim-keys', 'prod'));
+    await writeWorker();
+    const api = useKvApi({ onKvGet: () => apiError(403, 10000, 'read denied') });
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-01-01T00:00:00Z'));
     const result = await storeSetupToken({
@@ -112,28 +148,39 @@ describe('initial admin setup', () => {
       setupUrl: `/admin-init-setup?token=${token}`,
       expiresAt: '2026-01-01T00:02:00.000Z',
     });
-    expect(mocks.execa).toHaveBeenLastCalledWith(
-      'npx',
-      expect.arrayContaining([
-        'put',
-        'setup:token',
-        '--path',
-        join(tokenDir, 'setup_token.txt'),
-        '--ttl',
-        '120',
-        '--remote',
-      ]),
-      expect.objectContaining({ cwd: worker, reject: true })
+    const [put] = api.callsOf('kv-put');
+    expect(put?.url.toString()).toBe(
+      `https://api.cloudflare.com/client/v4/accounts/${TEST_ACCOUNT_ID}/storage/kv/namespaces/` +
+        `${CONFIG_NAMESPACE_ID}/values/setup%3Atoken?expiration_ttl=120`
     );
+    expect(put?.rawBody).toBe(token);
+    expect(put?.headers['content-type']).toBe('text/plain');
+    expect(mocks.execa).not.toHaveBeenCalled();
+  });
+
+  it('fails clearly when the env section has no AUTHRIM_CONFIG namespace', async () => {
+    await writeToken(join(root, '.authrim-keys', 'prod'));
+    await writeWorker(
+      root,
+      WORKER_TOML.replace('binding = "AUTHRIM_CONFIG"\nid = "prod', 'binding = "OTHER"\nid = "prod')
+    );
+    useKvApi();
+    const result = await storeSetupToken({ env: 'prod', baseDir: root, keysBaseDir: root });
+    expect(result.success).toBe(false);
+    expect(result.error).toContain('Cannot find the AUTHRIM_CONFIG KV namespace ID in [env.prod]');
+    expect(mocks.fetch).not.toHaveBeenCalled();
   });
 
   it('sanitizes command failures into a setup result', async () => {
     await writeToken(join(root, '.authrim-keys', 'prod'));
     await writeWorker();
-    mocks.execa.mockResolvedValueOnce({ stdout: '' }).mockRejectedValueOnce(new Error('KV denied'));
+    useKvApi({ onKvPut: () => apiError(403, 10001, 'KV denied') });
     await expect(
       storeSetupToken({ env: 'prod', baseDir: root, keysBaseDir: root })
-    ).resolves.toEqual({ success: false, error: 'Failed to store setup token: KV denied' });
+    ).resolves.toEqual({
+      success: false,
+      error: 'Failed to store setup token: HTTP status 403: KV denied [code: 10001]',
+    });
   });
 
   it('supports explicit, legacy, internal, and authrim-subdirectory token locations', async () => {
@@ -143,10 +190,10 @@ describe('initial admin setup', () => {
       { tokenDir: join(root, '.authrim', 'prod', 'keys'), options: {} },
       { tokenDir: join(root, 'authrim', '.authrim', 'prod', 'keys'), options: {} },
     ];
+    useKvApi({ kv: new Map([[`${CONFIG_NAMESPACE_ID}/setup:completed`, 'true']]) });
     for (const scenario of scenarios) {
       await writeToken(scenario.tokenDir);
       await writeWorker();
-      mocks.execa.mockResolvedValueOnce({ stdout: 'true' });
       await expect(
         storeSetupToken({ env: 'prod', baseDir: root, ...scenario.options })
       ).resolves.toMatchObject({ success: true, alreadyCompleted: true });
@@ -179,7 +226,7 @@ describe('initial admin setup', () => {
   it('completes setup with full URL or propagates already-complete state', async () => {
     await writeToken(join(root, '.authrim-keys', 'prod'));
     await writeWorker();
-    mocks.execa.mockResolvedValueOnce({ stdout: '' }).mockResolvedValueOnce({ stdout: '' });
+    const api = useKvApi();
     await expect(
       completeInitialSetup({
         env: 'prod',
@@ -192,7 +239,7 @@ describe('initial admin setup', () => {
       setupUrl: `https://admin.example.com/admin-init-setup?token=${token}`,
     });
 
-    mocks.execa.mockResolvedValueOnce({ stdout: 'true' });
+    api.kv.set(`${CONFIG_NAMESPACE_ID}/setup:completed`, 'true');
     await expect(
       completeInitialSetup({
         env: 'prod',
