@@ -74,7 +74,16 @@ export function resolveSameVersionDraftAppend(input: {
   return evaluation;
 }
 
-/** True when every target with a stream records that whole stream. */
+/**
+ * True when no target with a stream is behind it.
+ *
+ * A target is behind when its recorded files are missing, empty, or shorter than the stream: an
+ * adopted Control database holds a strictly shorter leading run, and a pending-only record (a
+ * database without evidence, recorded by a same-version append) is shorter and not a leading run.
+ * Neither proves the database holds the whole stream. A record at least as long as the stream is
+ * not behind, including history from before a migration consolidation (more files than the
+ * consolidated stream, not a leading run of it), recorded under the verified release.
+ */
 function everyTargetRecordsWholeStream(input: {
   manifest: ReleaseMigrationManifest;
   lock: AuthrimLock;
@@ -84,6 +93,6 @@ function everyTargetRecordsWholeStream(input: {
     if (!target.streamId) return true;
     const stream = input.manifest.streams.find((candidate) => candidate.id === target.streamId);
     const files = input.lock.schemaTargets?.[target.id]?.files;
-    return !stream || files?.length === stream.files.length;
+    return !stream || (files !== undefined && files.length >= stream.files.length);
   });
 }

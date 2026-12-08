@@ -253,6 +253,66 @@ describe('same-version draft append planning', () => {
     ).toThrow(`draft_append_rejected:${VERSION}:verified_release_target_behind`);
   });
 
+  describe('verified release with a consolidated draft', () => {
+    const OLD_THIRD = sqlFile('003_before_consolidation.sql');
+    const OLD_FOURTH = sqlFile('004_before_consolidation.sql');
+    const consolidated = draft([BASELINE, SECOND]);
+    const consolidatedChecksum = calculateReleaseManifestChecksum(consolidated);
+    const verified = (schemaTargets: NonNullable<AuthrimLock['schemaTargets']>) =>
+      lockAt(schemaTargets, { manifestChecksum: consolidatedChecksum });
+    const whole = (files: Array<{ path: string; checksum: string }>) => ({
+      [pii.id]: state('pii-d1', [PII_BASELINE], consolidatedChecksum),
+      [sharedCore.id]: state('core-d1', files, consolidatedChecksum),
+      [tenantCore.id]: state('core-d1', files, consolidatedChecksum),
+    });
+    const resolveConsolidated = (lock: AuthrimLock) =>
+      resolve({ manifest: consolidated, manifestChecksum: consolidatedChecksum, lock });
+
+    it('passes a target whose history is longer than the stream and not a leading run', () => {
+      expect(
+        resolveConsolidated(verified(whole([BASELINE, OLD_THIRD, OLD_FOURTH])))
+      ).toBeUndefined();
+      // Longer, but a leading run of the stream plus extra files.
+      expect(resolveConsolidated(verified(whole([BASELINE, SECOND, OLD_THIRD])))).toBeUndefined();
+    });
+
+    it('still rejects an adopted, strictly shorter leading run', () => {
+      expect(() => resolveConsolidated(verified(whole([BASELINE])))).toThrow(
+        `draft_append_rejected:${VERSION}:verified_release_target_behind`
+      );
+    });
+
+    it('still rejects a shorter pending-only record that is not a leading run', () => {
+      // The record a same-version append leaves for a database it had no evidence for.
+      expect(() => resolveConsolidated(verified(whole([SECOND])))).toThrow(
+        `draft_append_rejected:${VERSION}:verified_release_target_behind`
+      );
+    });
+
+    it('still rejects an empty or missing record', () => {
+      const behind = `draft_append_rejected:${VERSION}:verified_release_target_behind`;
+      expect(() => resolveConsolidated(verified(whole([])))).toThrow(behind);
+      const missing = whole([BASELINE, SECOND]);
+      missing[sharedCore.id] = { ...missing[sharedCore.id]!, files: undefined };
+      expect(() => resolveConsolidated(verified(missing))).toThrow(behind);
+      const absent = whole([BASELINE, SECOND]);
+      delete absent[sharedCore.id];
+      expect(() => resolveConsolidated(verified(absent))).toThrow(behind);
+    });
+
+    it('documents what happens when a third file is appended after a consolidation', () => {
+      const appended = draft([BASELINE, SECOND, APPENDED]);
+      // Pre-consolidation history: recorded 001, 003, 004 under the verified (consolidated) draft.
+      expect(() =>
+        resolve({
+          manifest: appended,
+          manifestChecksum: calculateReleaseManifestChecksum(appended),
+          lock: verified(whole([BASELINE, OLD_THIRD, OLD_FOURTH])),
+        })
+      ).toThrow(`draft_append_rejected:${VERSION}:migration_file_removed_or_reordered`);
+    });
+  });
+
   it('only builds a Control artifact for the same version from a draft append', () => {
     const append = resolve()!;
     expect(() =>
