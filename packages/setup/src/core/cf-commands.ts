@@ -12,6 +12,8 @@ export const CF_COMMANDS = [
   ['accounts', 'list'],
   ['accounts', 'subscriptions', 'get'],
   ['accounts', 'tokens', 'create'],
+  ['accounts', 'tokens', 'list'],
+  ['accounts', 'tokens', 'permission-groups', 'list'],
   ['accounts', 'tokens', 'delete'],
   ['user', 'tokens', 'verify'],
   ['d1', 'list'],

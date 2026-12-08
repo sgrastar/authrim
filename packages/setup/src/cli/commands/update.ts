@@ -1,3 +1,4 @@
+import { cloudflareLoginCommand } from '../../core/cloudflare-login.js';
 import {
   prepareLogArchiveReadinessAttempt,
   startLogArchiveReadiness,
@@ -1093,7 +1094,7 @@ export async function updateCommand(options: UpdateCommandOptions): Promise<void
   if (!auth.isLoggedIn) {
     spinner.fail('Not logged in to Cloudflare');
     console.log(chalk.yellow('\nLogin with:'));
-    console.log('  wrangler login');
+    console.log(`  ${cloudflareLoginCommand()}`);
     process.exit(1);
   }
 

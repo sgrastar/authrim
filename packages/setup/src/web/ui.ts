@@ -4829,6 +4829,10 @@ ${DOMAIN_FORM_BROWSER_SCRIPT}
       );
     }
 
+    function getLoginCommand() {
+      return (lastPrerequisitesResult && lastPrerequisitesResult.loginCommand) || 'wrangler login';
+    }
+
     function renderPrereqCapabilities(container, result) {
       if (!container) return;
 
@@ -4940,6 +4944,16 @@ ${DOMAIN_FORM_BROWSER_SCRIPT}
 
       wrapper.appendChild(list);
 
+      const workersPlan = diagnostics.workersPlan;
+      if (workersPlan === 'paid' || workersPlan === 'free') {
+        const planLine = document.createElement('div');
+        planLine.className = 'prereq-capabilities-hint';
+        planLine.textContent = t(
+          workersPlan === 'paid' ? 'web.prereq.workersPlanPaid' : 'web.prereq.workersPlanFree'
+        );
+        wrapper.appendChild(planLine);
+      }
+
       if (statuses.customDomain === 'review') {
         wrapper.appendChild(createPrereqCustomDomainReviewAlert());
       }
@@ -4979,7 +4993,8 @@ ${DOMAIN_FORM_BROWSER_SCRIPT}
       return null;
     }
 
-    function createZoneDiagnosticAlert(result, params) {
+    function createZoneDiagnosticAlert(result, rawParams) {
+      const params = Object.assign({ command: getLoginCommand() }, rawParams);
       const diagnostic = result?.diagnostic;
       if (!diagnostic) {
         return null;
@@ -9207,7 +9222,7 @@ ${DOMAIN_FORM_BROWSER_SCRIPT}
         createPrereqCheckLine(
           2,
           copy.authName,
-          copy.authDesc,
+          copy.authDesc.replace('wrangler login', getLoginCommand()),
           authOk
             ? result.auth.email
               ? t('web.prereq.loggedInAs', { email: result.auth.email })
@@ -9293,7 +9308,7 @@ ${DOMAIN_FORM_BROWSER_SCRIPT}
         }
 
         if (!result.auth.isLoggedIn) {
-          renderPrereqFailureMessage('web.error.notLoggedIn', 'wrangler login');
+          renderPrereqFailureMessage('web.error.notLoggedIn', getLoginCommand());
           return false;
         }
 

@@ -94,6 +94,17 @@ export function cfChildEnv(
   return { ...env, ...extra, CF_DELEGATION: '1' };
 }
 
+function withoutVariables(
+  env: Record<string, string | undefined>,
+  names: readonly string[] = []
+): Record<string, string | undefined> {
+  if (names.length === 0) return env;
+  const copy = { ...env };
+  // CF_DELEGATION stays: setup must run the pinned cf.
+  for (const name of names) if (name !== 'CF_DELEGATION') delete copy[name];
+  return copy;
+}
+
 export type CfFailureReason = 'timeout' | 'exit' | 'error_result' | 'invalid_json' | 'spawn';
 
 export class CfCliError extends Error {
@@ -228,6 +239,8 @@ export interface CfRunOptions {
   timeout?: number;
   /** Extra environment for this run (applied after setup's defaults). */
   env?: Record<string, string>;
+  /** Variables removed from the child's environment (for example an API token cf would prefer). */
+  unsetEnv?: readonly string[];
 }
 
 export interface CfRunResult {
@@ -252,7 +265,7 @@ export async function runCf(
   try {
     result = await execa(process.execPath, [entry, ...args], {
       cwd: options.cwd,
-      env: cfChildEnv(process.env, options.env),
+      env: withoutVariables(cfChildEnv(process.env, options.env), options.unsetEnv),
       extendEnv: false,
       ...(options.input === undefined ? { stdin: 'ignore' as const } : { input: options.input }),
       reject: false,

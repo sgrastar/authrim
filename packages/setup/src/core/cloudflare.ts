@@ -1,3 +1,6 @@
+import { cloudflareLoginCommand } from './cloudflare-login.js';
+import { ensureCfSession, readCfWorkersPlan, type WorkersPlan } from './cf-session.js';
+import { cloudflareCli } from './cf-cli.js';
 import { mappingGraphMigrationPlan } from './mapping-graph-migration.js';
 import {
   IcebergRestCatalog,
@@ -1125,6 +1128,11 @@ function extractWranglerAccountIds(output: string): string[] {
  * Check if user is authenticated with Cloudflare
  */
 export async function checkAuth(): Promise<CloudflareAuth> {
+  // cf mode: the session token (refreshed here when it runs low) is the only credential; never a
+  // cached Wrangler login, which may be another user or account.
+  if (cloudflareCli() === 'cf' && !(await cfSessionReady())) {
+    return { isLoggedIn: false };
+  }
   // An explicitly supplied API token is the operator-selected credential for this process.
   // Do not let an unrelated cached Wrangler OAuth session silently select a different account.
   if (process.env.CLOUDFLARE_API_TOKEN?.trim()) {
@@ -1324,8 +1332,24 @@ async function getWranglerAuthToken(): Promise<CloudflareApiToken | null> {
  * An operator-supplied environment token is authoritative and must not be shadowed by an
  * unrelated or expired local OAuth session.
  */
+/**
+ * cf mode: starts or refreshes the setup session. False when there is none and no operator token,
+ * so callers report "not signed in" instead of falling back to another credential.
+ */
+async function cfSessionReady(): Promise<boolean> {
+  try {
+    await ensureCfSession();
+  } catch {
+    return false;
+  }
+  return Boolean(process.env.CLOUDFLARE_API_TOKEN?.trim());
+}
+
 export async function getCloudflareApiToken(): Promise<CloudflareApiToken | null> {
   try {
+    if (cloudflareCli() === 'cf' && !(await cfSessionReady())) {
+      return null;
+    }
     const apiToken = process.env.CLOUDFLARE_API_TOKEN?.trim();
     if (apiToken) {
       return { token: apiToken, source: 'env' };
@@ -1424,6 +1448,8 @@ export interface SetupCapabilityDiagnostics {
   accessibleZoneCount: number;
   dnsReadAvailable: boolean;
   uiWorkersApiAvailable: boolean;
+  /** Workers plan, known only in cf mode (`AUTHRIM_CLOUDFLARE_CLI=cf`); a hint, never a gate. */
+  workersPlan: WorkersPlan;
 }
 
 export interface SetupCapabilityEstimate {
@@ -1527,6 +1553,7 @@ export async function getSetupCapabilityDiagnostics(
     accessibleZoneCount: 0,
     dnsReadAvailable: false,
     uiWorkersApiAvailable: false,
+    workersPlan: 'unknown',
   };
 
   if (!wranglerInstalled || !auth.isLoggedIn) {
@@ -1595,6 +1622,7 @@ export async function getSetupCapabilityDiagnostics(
     }
   }
 
+  baseDiagnostics.workersPlan = await readCfWorkersPlan(auth.accountId);
   return baseDiagnostics;
 }
 
@@ -2193,7 +2221,7 @@ export async function checkZoneExists(domain: string): Promise<ZoneCheckResult> 
       if (!auth.isLoggedIn) {
         return createZoneCheckResult('not_logged_in', {
           zoneName,
-          error: 'Not logged in to Cloudflare (run: wrangler login)',
+          error: `Not logged in to Cloudflare (run: ${cloudflareLoginCommand()})`,
         });
       }
       return createZoneCheckResult('token_unavailable', {
@@ -2571,7 +2599,7 @@ async function ensureProxiedCnameDnsRecord(options: {
 }): Promise<EnsureWildcardDnsResult> {
   const tokenInfo = await getCloudflareApiToken();
   if (!tokenInfo) {
-    throw new Error('Not logged in to Cloudflare (run: wrangler login)');
+    throw new Error(`Not logged in to Cloudflare (run: ${cloudflareLoginCommand()})`);
   }
 
   const { role, recordName, recordTarget, zoneLookupName, zoneId, permissionErrorName } = options;
@@ -3926,7 +3954,7 @@ export async function listD1Databases(): Promise<Array<{ name: string; uuid: str
 
     // Check for auth errors
     if (stderr && stderr.includes('not logged in')) {
-      throw new Error('Not logged in to Cloudflare. Run: wrangler login');
+      throw new Error(`Not logged in to Cloudflare. Run: ${cloudflareLoginCommand()}`);
     }
 
     return parseD1DatabaseListOutput(stdout);
@@ -7548,7 +7576,7 @@ export async function listKVNamespaces(): Promise<Array<{ title: string; id: str
 
     // Check for auth errors
     if (stderr && stderr.includes('not logged in')) {
-      throw new Error('Not logged in to Cloudflare. Run: wrangler login');
+      throw new Error(`Not logged in to Cloudflare. Run: ${cloudflareLoginCommand()}`);
     }
 
     return parseKVNamespaceListOutput(stdout);

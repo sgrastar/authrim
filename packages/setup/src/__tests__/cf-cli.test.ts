@@ -197,6 +197,21 @@ describe('runCf', () => {
     expect(options).not.toHaveProperty('input');
   });
 
+  it('removes the variables it is asked to, but never the delegation guard', async () => {
+    timedExeca.mockResolvedValueOnce({ exitCode: 0, stdout: '', stderr: '' });
+    const before = process.env.CLOUDFLARE_API_TOKEN;
+    process.env.CLOUDFLARE_API_TOKEN = 'operator-token';
+    try {
+      await runCf(['whoami'], { unsetEnv: ['CLOUDFLARE_API_TOKEN', 'CF_DELEGATION'] });
+    } finally {
+      if (before === undefined) delete process.env.CLOUDFLARE_API_TOKEN;
+      else process.env.CLOUDFLARE_API_TOKEN = before;
+    }
+    const childEnv = timedExeca.mock.calls[0][2].env;
+    expect(childEnv).not.toHaveProperty('CLOUDFLARE_API_TOKEN');
+    expect(childEnv.CF_DELEGATION).toBe('1');
+  });
+
   it('sends input on stdin when given', async () => {
     timedExeca.mockResolvedValueOnce({ exitCode: 0, stdout: '', stderr: '' });
     await runCf(['workers', 'secrets', 'bulk-edit'], { input: '{"A":"b"}', timeout: 5 });

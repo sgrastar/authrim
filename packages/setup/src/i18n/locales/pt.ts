@@ -206,17 +206,17 @@ const pt: Translations = {
   'domain.diagnostic.not_logged_in.body':
     'O Authrim não conseguiu confirmar um login no Cloudflare para esta verificação de zona.',
   'domain.diagnostic.not_logged_in.next':
-    '1. Execute `wrangler login` no terminal.\n2. Recarregue esta página.\n3. Verifique a zona novamente.',
+    '1. Execute `{{command}}` no terminal.\n2. Recarregue esta página.\n3. Verifique a zona novamente.',
   'domain.diagnostic.token_unavailable.title': 'Não foi possível carregar o token do Cloudflare',
   'domain.diagnostic.token_unavailable.body':
     'O login do Wrangler parece existir, mas o token da API necessário para acessar a zona ainda não está disponível.',
   'domain.diagnostic.token_unavailable.next':
-    '1. Recarregue esta página e verifique novamente.\n2. Se continuar falhando, execute `wrangler login` outra vez.\n3. Depois, repita a verificação da zona.',
+    '1. Recarregue esta página e verifique novamente.\n2. Se continuar falhando, execute `{{command}}` outra vez.\n3. Depois, repita a verificação da zona.',
   'domain.diagnostic.zone_read_forbidden.title': 'O acesso à lista de zonas está limitado',
   'domain.diagnostic.zone_read_forbidden.body':
     'O token atual do Cloudflare não consegue ler a lista de zonas. Zonas existentes ainda podem funcionar, mas a verificação automática e a ajuda de DNS ficarão limitadas.',
   'domain.diagnostic.zone_read_forbidden.next':
-    '1. Verifique novamente primeiro.\n2. Se continuar falhando, execute `wrangler login` outra vez.\n3. Confirme que o token possui permissão Zone:Read.\n4. Se a zona já existir, você pode continuar manualmente.',
+    '1. Verifique novamente primeiro.\n2. Se continuar falhando, execute `{{command}}` outra vez.\n3. Confirme que o token possui permissão Zone:Read.\n4. Se a zona já existir, você pode continuar manualmente.',
   'domain.diagnostic.zone_not_found.title': 'A zona não foi encontrada nesta conta',
   'domain.diagnostic.zone_not_found.body':
     'O Cloudflare respondeu, mas a zona "{{zone}}" não está visível na conta atual.',
@@ -808,6 +808,8 @@ const pt: Translations = {
   'web.prereq.checkingRequirements': 'Verificando requisitos do sistema...',
   'web.prereq.ready': 'Pronto',
   'web.prereq.wranglerInstalled': 'Wrangler instalado',
+  'web.prereq.workersPlanPaid': 'Plano pago do Workers: sim',
+  'web.prereq.workersPlanFree': 'Plano pago do Workers: não (plano gratuito)',
   'web.prereq.loggedInAs': 'Conectado como {{email}}',
 
   // Web UI Top Menu
