@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { cloudflareLoginCommand } from './core/cloudflare-login.js';
 /**
  * @authrim/setup - CLI tool for setting up Authrim OIDC Provider
  *
@@ -361,7 +362,7 @@ program
     const auth = await checkAuth();
     if (!auth.isLoggedIn) {
       spinner.fail('Not logged in to Cloudflare');
-      console.log(chalk.yellow('\nLogin with: wrangler login'));
+      console.log(chalk.yellow(`\nLogin with: ${cloudflareLoginCommand()}`));
       process.exit(1);
     }
 
@@ -992,7 +993,7 @@ program
       console.log('');
       console.log(chalk.yellow('  Run the following command to authenticate:'));
       console.log('');
-      console.log(chalk.cyan('    wrangler login'));
+      console.log(chalk.cyan(`    ${cloudflareLoginCommand()}`));
       console.log('');
       process.exitCode = 1;
       return;
@@ -1120,4 +1121,30 @@ function normalizePnpmScriptArgv(argv: string[]): string[] {
 // in a fresh process and previously reached `t()` before any translations were
 // loaded, causing raw keys such as `deploy.confirmStart` to be displayed.
 await initI18n(process.env.AUTHRIM_LANG ?? detectSystemLocale());
+// AUTHRIM_CLOUDFLARE_CLI=cf: mint the setup session token before a command and delete it after
+// (a run that dies or calls process.exit leaves it to expire; the next run cleans it up). The Web
+// UI keeps it until the server shuts down. Nothing happens outside cf mode.
+// Commands that never reach Cloudflare (local config, source download, local dev, AWS, the
+// --dry-run plan of init) get no session, so they also run without a cf sign-in.
+program.hook('preAction', async (_program, actionCommand) => {
+  const { ensureCfSession, CfSessionError, commandUsesCloudflare } =
+    await import('./core/cf-session.js');
+  const path: string[] = [];
+  for (let command = actionCommand; command.parent; command = command.parent) {
+    path.unshift(command.name());
+  }
+  if (!commandUsesCloudflare(path, actionCommand.opts())) return;
+  try {
+    await ensureCfSession();
+  } catch (error) {
+    const message = error instanceof CfSessionError ? error.message : String(error);
+    console.error(`Cloudflare sign-in (cf) failed: ${message}`);
+    process.exit(1);
+  }
+});
+program.hook('postAction', async () => {
+  const { releaseCfSession } = await import('./core/cf-session.js');
+  await releaseCfSession();
+});
+
 program.parse(normalizePnpmScriptArgv(process.argv));

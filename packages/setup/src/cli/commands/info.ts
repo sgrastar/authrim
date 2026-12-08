@@ -1,3 +1,4 @@
+import { cloudflareLoginCommand } from '../../core/cloudflare-login.js';
 /**
  * Info Command
  *
@@ -84,7 +85,7 @@ export async function infoCommand(options: InfoCommandOptions): Promise<void> {
     spinner.fail('Not logged in to Cloudflare');
     if (!options.json) {
       console.log(chalk.yellow('\nLogin with:'));
-      console.log('  wrangler login');
+      console.log(`  ${cloudflareLoginCommand()}`);
     }
     process.exit(1);
   }

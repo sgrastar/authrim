@@ -207,17 +207,17 @@ const es: Translations = {
   'domain.diagnostic.not_logged_in.body':
     'Authrim no pudo confirmar una sesión de Cloudflare para esta verificación de zona.',
   'domain.diagnostic.not_logged_in.next':
-    '1. Ejecute `wrangler login` en su terminal.\n2. Recargue esta página.\n3. Vuelva a comprobar la zona.',
+    '1. Ejecute `{{command}}` en su terminal.\n2. Recargue esta página.\n3. Vuelva a comprobar la zona.',
   'domain.diagnostic.token_unavailable.title': 'No se pudo cargar el token de Cloudflare',
   'domain.diagnostic.token_unavailable.body':
     'Parece que existe una sesión de Wrangler, pero el token de API necesario para acceder a la zona aún no está disponible.',
   'domain.diagnostic.token_unavailable.next':
-    '1. Recargue esta página y vuelva a comprobar.\n2. Si sigue fallando, ejecute `wrangler login` otra vez.\n3. Luego repita la verificación de zona.',
+    '1. Recargue esta página y vuelva a comprobar.\n2. Si sigue fallando, ejecute `{{command}}` otra vez.\n3. Luego repita la verificación de zona.',
   'domain.diagnostic.zone_read_forbidden.title': 'El acceso a la lista de zonas está limitado',
   'domain.diagnostic.zone_read_forbidden.body':
     'El token actual de Cloudflare no puede leer la lista de zonas. Las zonas existentes pueden seguir funcionando, pero la verificación automática y la ayuda de DNS estarán limitadas.',
   'domain.diagnostic.zone_read_forbidden.next':
-    '1. Vuelva a comprobar primero.\n2. Si sigue fallando, ejecute `wrangler login` otra vez.\n3. Verifique que el token tenga permiso Zone:Read.\n4. Si la zona ya existe, puede continuar manualmente.',
+    '1. Vuelva a comprobar primero.\n2. Si sigue fallando, ejecute `{{command}}` otra vez.\n3. Verifique que el token tenga permiso Zone:Read.\n4. Si la zona ya existe, puede continuar manualmente.',
   'domain.diagnostic.zone_not_found.title': 'No se encontró la zona en esta cuenta',
   'domain.diagnostic.zone_not_found.body':
     'Cloudflare respondió, pero la zona "{{zone}}" no es visible en la cuenta actual.',
@@ -811,6 +811,8 @@ const es: Translations = {
   'web.prereq.checkingRequirements': 'Verificando requisitos del sistema...',
   'web.prereq.ready': 'Listo',
   'web.prereq.wranglerInstalled': 'Wrangler instalado',
+  'web.prereq.workersPlanPaid': 'Plan de pago de Workers: sí',
+  'web.prereq.workersPlanFree': 'Plan de pago de Workers: no (plan gratuito)',
   'web.prereq.loggedInAs': 'Conectado como {{email}}',
 
   // Web UI Top Menu

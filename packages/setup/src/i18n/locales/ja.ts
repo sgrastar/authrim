@@ -203,17 +203,17 @@ const ja: Translations = {
   'domain.diagnostic.not_logged_in.body':
     'このゾーン確認では Cloudflare のログイン状態を確認できませんでした。',
   'domain.diagnostic.not_logged_in.next':
-    '1. ターミナルで `wrangler login` を実行します。\n2. このページを再読み込みします。\n3. ゾーンを再確認します。',
+    '1. ターミナルで `{{command}}` を実行します。\n2. このページを再読み込みします。\n3. ゾーンを再確認します。',
   'domain.diagnostic.token_unavailable.title': 'Cloudflare の token を読み込めませんでした',
   'domain.diagnostic.token_unavailable.body':
     'wrangler のログイン状態はありそうですが、ゾーン確認に必要な API token をまだ取得できていません。',
   'domain.diagnostic.token_unavailable.next':
-    '1. まずこのページを再読み込みして再確認します。\n2. 改善しなければ `wrangler login` をやり直します。\n3. その後でもう一度ゾーン確認を実行します。',
+    '1. まずこのページを再読み込みして再確認します。\n2. 改善しなければ `{{command}}` をやり直します。\n3. その後でもう一度ゾーン確認を実行します。',
   'domain.diagnostic.zone_read_forbidden.title': 'ゾーン一覧の参照権限が不足しています',
   'domain.diagnostic.zone_read_forbidden.body':
     '現在の Cloudflare token ではゾーン一覧を読めません。既存ゾーンは利用できる可能性がありますが、自動確認と DNS 補助は制限されます。',
   'domain.diagnostic.zone_read_forbidden.next':
-    '1. まず再確認します。\n2. 改善しなければ `wrangler login` をやり直します。\n3. token に Zone:Read 権限があるか確認します。\n4. 既存ゾーンなら手動で続行できます。',
+    '1. まず再確認します。\n2. 改善しなければ `{{command}}` をやり直します。\n3. token に Zone:Read 権限があるか確認します。\n4. 既存ゾーンなら手動で続行できます。',
   'domain.diagnostic.zone_not_found.title': 'このアカウントではゾーンが見つかりません',
   'domain.diagnostic.zone_not_found.body':
     'Cloudflare から応答はありましたが、ゾーン「{{zone}}」は現在のアカウント配下で確認できませんでした。',
@@ -788,6 +788,8 @@ const ja: Translations = {
   'web.prereq.checkingRequirements': 'システム要件を確認しています...',
   'web.prereq.ready': '準備完了',
   'web.prereq.wranglerInstalled': 'Wrangler インストール済み',
+  'web.prereq.workersPlanPaid': 'Workers 有料プラン: はい',
+  'web.prereq.workersPlanFree': 'Workers 有料プラン: いいえ（無料プラン）',
   'web.prereq.loggedInAs': '{{email}} でログイン中',
 
   // Web UI Top Menu

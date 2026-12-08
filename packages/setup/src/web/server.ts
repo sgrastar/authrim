@@ -12,6 +12,8 @@ import { readFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createApiRoutes, generateSessionToken, getSessionToken } from './api.js';
+import { cloudflareLoginCommand } from '../core/cloudflare-login.js';
+import { ensureCfSession, releaseCfSession, retainCfSession } from '../core/cf-session.js';
 import { getHtmlTemplate } from './ui.js';
 import {
   initI18n,
@@ -255,6 +257,37 @@ export async function startWebServer(options: WebServerOptions = {}): Promise<vo
         }
       : [`http://localhost:${port}`, `http://127.0.0.1:${port}`];
 
+  // cf mode: keep the setup session token fresh for long-lived Web sessions. The server owns the
+  // session from here on (the starting command's end must not delete it); shutdown releases it.
+  // Without a session only local reads are served, so no route falls back to another sign-in
+  // (such as Wrangler's own OAuth login).
+  retainCfSession();
+  let lastCfSessionError: string | null = null;
+  app.use('/api/*', async (c, next) => {
+    try {
+      await ensureCfSession();
+      lastCfSessionError = null;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (message !== lastCfSessionError) {
+        console.warn(chalk.yellow(`Cloudflare sign-in (cf) failed: ${message}`));
+        lastCfSessionError = message;
+      }
+      if (!isServedWithoutCloudflareSession(c.req.method, c.req.path)) {
+        return c.json(
+          {
+            success: false,
+            error: message,
+            errorCode: 'cf_session_unavailable',
+            loginCommand: cloudflareLoginCommand(),
+          },
+          401
+        );
+      }
+    }
+    await next();
+  });
+
   app.use(
     '/api/*',
     cors({
@@ -392,7 +425,9 @@ export async function startWebServer(options: WebServerOptions = {}): Promise<vo
       await requestDrain.waitForIdle();
       await serverClosed;
     },
-    exit: (code) => process.exit(code),
+    exit: (code) => {
+      void releaseCfSession({ force: true }).finally(() => process.exit(code));
+    },
     onStopping: (signal) => {
       console.log(
         chalk.gray(
@@ -493,6 +528,23 @@ function validateLocalhostUrl(url: string): boolean {
   } catch {
     return false;
   }
+}
+
+/**
+ * API routes that read only local state, served while the cf session is unavailable (the
+ * prerequisites check is how the UI learns about the sign-in problem). Everything else may reach
+ * Cloudflare and is refused.
+ */
+const LOCAL_ONLY_GET_ROUTES = new Set([
+  '/api/state',
+  '/api/prerequisites',
+  '/api/config',
+  '/api/components',
+  '/api/deploy/status',
+]);
+
+export function isServedWithoutCloudflareSession(method: string, path: string): boolean {
+  return (method === 'GET' || method === 'HEAD') && LOCAL_ONLY_GET_ROUTES.has(path);
 }
 
 /**

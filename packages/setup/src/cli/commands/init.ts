@@ -1,3 +1,4 @@
+import { cloudflareLoginCommand } from '../../core/cloudflare-login.js';
 import { loadPendingBootstrap } from '../../core/pending-control-bootstrap.js';
 import {
   ensureLogArchiveTokens,
@@ -735,6 +736,7 @@ function printCliZoneDiagnostic(
   const translatedParams = {
     domain: params.domain,
     zone: params.zoneName,
+    command: cloudflareLoginCommand(),
   };
   const title = t(`domain.diagnostic.${code}.title`, translatedParams);
   const body = t(`domain.diagnostic.${code}.body`, translatedParams);
@@ -2802,7 +2804,7 @@ async function executeSetup(
       console.log('');
       console.log(chalk.yellow(`  ${t('prereq.loginHint')}`));
       console.log('');
-      console.log(chalk.cyan('    wrangler login'));
+      console.log(chalk.cyan(`    ${cloudflareLoginCommand()}`));
       console.log('');
       throw new Error('cloudflare_authentication_required');
     }
@@ -3674,7 +3676,7 @@ async function handleRedeploy(config: AuthrimConfig, configPath: string): Promis
       console.log('');
       console.log(chalk.yellow('  Run the following command to authenticate:'));
       console.log('');
-      console.log(chalk.cyan('    wrangler login'));
+      console.log(chalk.cyan(`    ${cloudflareLoginCommand()}`));
       console.log('');
       return;
     }

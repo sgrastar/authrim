@@ -1,0 +1,617 @@
+/**
+ * The setup session for `AUTHRIM_CLOUDFLARE_CLI=cf`.
+ *
+ * cf never prints its OAuth token, but setup makes many REST calls with its own Bearer header and
+ * still runs Wrangler for deploys. So, in cf mode, setup mints a short-lived account API token
+ * from the operator's cf OAuth profile when a command starts and puts it in
+ * `CLOUDFLARE_API_TOKEN` / `CLOUDFLARE_ACCOUNT_ID`. From there the existing token mode (the one CI
+ * uses) runs unchanged: `getCloudflareApiToken` prefers the env token, `checkAuth` verifies it,
+ * and Wrangler children inherit it.
+ *
+ * - A token the operator set in `CLOUDFLARE_API_TOKEN` always wins; no session is minted then.
+ * - The session token expires after `SESSION_TTL_MS` and is deleted when the command ends. A run
+ *   that died is cleaned up by the next one (by name), so a leftover lives at most until expiry.
+ * - The token value is read only from cf's JSON stdout and never logged or put on argv.
+ */
+import { randomBytes } from 'node:crypto';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { cloudflareCli, runCf, runCfJson, type CfRunOptions } from './cf-cli.js';
+import { withPrivateTemporaryTextFile } from './private-temporary-file.js';
+
+export const CF_PROFILE_ENV = 'AUTHRIM_CF_PROFILE';
+export const DEFAULT_CF_PROFILE = 'authrim-setup';
+export const SESSION_TTL_MS = 6 * 60 * 60 * 1000;
+/** A session with less time left than this is replaced before long work starts. */
+export const SESSION_REFRESH_MARGIN_MS = 2 * 60 * 60 * 1000;
+const SESSION_NAME_PREFIX = 'authrim-setup-session';
+const TOKEN_LIST_PAGE_SIZE = 50;
+const TOKEN_LIST_MAX_PAGES = 40;
+
+/** The cf OAuth scope that lets the profile create account-owned API tokens. */
+export const TOKEN_CREATE_SCOPE = 'account_api_tokens:create';
+
+/** Account permissions of the session token (on the selected account). */
+export const SESSION_ACCOUNT_PERMISSIONS = [
+  'Account Settings Read',
+  // The existing child-token clean-up runs with the env token as its token authority.
+  'Account API Tokens Write',
+  'Workers Scripts Write',
+  'Workers KV Storage Write',
+  'Workers R2 Storage Write',
+  'Workers R2 Data Catalog Write',
+  'D1 Write',
+  'Queues Write',
+  'Pages Write',
+  'Pipelines Write',
+  'Workers Observability Write',
+  'Email Sending Write',
+] as const;
+
+/** Zone permissions of the session token (every zone of the selected account). */
+export const SESSION_ZONE_PERMISSIONS = [
+  'Zone Read',
+  'Zone Settings Read',
+  'DNS Write',
+  'Workers Routes Write',
+  'SSL and Certificates Write',
+] as const;
+
+const ACCOUNT_SCOPE = 'com.cloudflare.api.account';
+const ZONE_SCOPE = 'com.cloudflare.api.account.zone';
+
+export class CfSessionError extends Error {
+  readonly code:
+    | 'cf_not_logged_in'
+    | 'cf_account_ambiguous'
+    | 'cf_account_not_found'
+    | 'cf_token_scope_missing'
+    | 'cf_permission_groups_missing'
+    | 'cf_session_token_invalid';
+
+  constructor(code: CfSessionError['code'], message: string) {
+    super(message);
+    this.name = 'CfSessionError';
+    this.code = code;
+  }
+}
+
+export interface CfIdentity {
+  authenticated: boolean;
+  email?: string;
+  accounts: { id: string; name?: string }[];
+  scopes: string[];
+}
+
+export interface CfSessionDependencies {
+  runCfJson: typeof runCfJson;
+  runCf: typeof runCf;
+  now: () => number;
+  randomSuffix: () => string;
+  withPolicyFile: <T>(policyJson: string, use: (path: string) => Promise<T>) => Promise<T>;
+  /** Runs `run` after `delayMs` without keeping the process alive; returns a cancel function. */
+  schedule?: (run: () => void, delayMs: number) => () => void;
+}
+
+function scheduleUnref(run: () => void, delayMs: number): () => void {
+  const timer = setTimeout(run, delayMs);
+  timer.unref();
+  return () => clearTimeout(timer);
+}
+
+const defaultDependencies: CfSessionDependencies = {
+  runCfJson,
+  runCf,
+  now: () => Date.now(),
+  randomSuffix: () => randomBytes(4).toString('hex'),
+  withPolicyFile: (policyJson, use) =>
+    withPrivateTemporaryTextFile(policyJson, (path) => use(path)),
+};
+
+export function cfProfileName(env: NodeJS.ProcessEnv = process.env): string {
+  const name = env[CF_PROFILE_ENV]?.trim();
+  return name || DEFAULT_CF_PROFILE;
+}
+
+/** The command an operator runs to sign in for setup (shown in guidance text). */
+export function cfLoginCommand(env: NodeJS.ProcessEnv = process.env): string {
+  return `cf auth create ${cfProfileName(env)}`;
+}
+
+function profileArgs(env: NodeJS.ProcessEnv): string[] {
+  return ['--profile', cfProfileName(env)];
+}
+
+/**
+ * Credentials cf prefers over `--profile` (current and deprecated names, and the global API key).
+ * The operator's, or this session's own when it is being replaced.
+ */
+export const PROFILE_OVERRIDING_ENV = [
+  'CLOUDFLARE_API_TOKEN',
+  'CF_API_TOKEN',
+  'CLOUDFLARE_API_KEY',
+  'CF_API_KEY',
+  'CLOUDFLARE_EMAIL',
+  'CF_EMAIL',
+] as const;
+
+let profileCwd: string | null = null;
+
+/**
+ * An empty private directory to run profile calls in: cf reads `.env` / `.env.local` from its
+ * working directory, and a `CLOUDFLARE_API_TOKEN` there would win over `--profile`.
+ */
+function profileWorkingDirectory(): string {
+  if (profileCwd && existsSync(profileCwd)) return profileCwd;
+  const dir = mkdtempSync(join(tmpdir(), 'authrim-cf-'));
+  profileCwd = dir;
+  process.once('exit', () => {
+    try {
+      rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // Best effort: an empty directory in the temp folder.
+    }
+  });
+  return dir;
+}
+
+function runOptions(accountId?: string): CfRunOptions {
+  // These calls run as the OAuth profile: no credential from the environment or a `.env` file.
+  return {
+    cwd: profileWorkingDirectory(),
+    unsetEnv: PROFILE_OVERRIDING_ENV,
+    ...(accountId ? { env: { CLOUDFLARE_ACCOUNT_ID: accountId } } : {}),
+  };
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+/** Signed-in state, accounts and granted scopes of the setup profile (`cf whoami --json`). */
+export async function readCfIdentity(
+  env: NodeJS.ProcessEnv = process.env,
+  deps: CfSessionDependencies = defaultDependencies
+): Promise<CfIdentity> {
+  let raw: unknown;
+  try {
+    raw = await deps.runCfJson(['whoami', '--json', ...profileArgs(env)], runOptions());
+  } catch (error) {
+    // cf reports "Not logged in" (and an unknown profile) as an error result.
+    const reason = (error as { reason?: unknown }).reason;
+    if (reason === 'error_result' || reason === 'exit') {
+      throw new CfSessionError(
+        'cf_not_logged_in',
+        `Not signed in to Cloudflare with the cf profile "${cfProfileName(env)}". Run: ${cfLoginCommand(env)}`
+      );
+    }
+    throw error;
+  }
+  const record = asRecord(raw) ?? {};
+  const accounts = Array.isArray(record.accounts)
+    ? record.accounts.flatMap((entry) => {
+        const account = asRecord(entry);
+        return typeof account?.id === 'string'
+          ? [{ id: account.id, name: typeof account.name === 'string' ? account.name : undefined }]
+          : [];
+      })
+    : [];
+  const scopes = Array.isArray(record.scopes)
+    ? record.scopes.filter((scope): scope is string => typeof scope === 'string')
+    : [];
+  return {
+    authenticated: record.authenticated === true,
+    email: typeof record.email === 'string' ? record.email : undefined,
+    accounts,
+    scopes,
+  };
+}
+
+/** `CLOUDFLARE_ACCOUNT_ID` when set (it must be one of the profile's), else the only account. */
+export function selectCfAccount(
+  identity: CfIdentity,
+  env: NodeJS.ProcessEnv = process.env
+): string {
+  const wanted = env.CLOUDFLARE_ACCOUNT_ID?.trim();
+  if (wanted) {
+    if (!identity.accounts.some((account) => account.id === wanted)) {
+      throw new CfSessionError(
+        'cf_account_not_found',
+        `CLOUDFLARE_ACCOUNT_ID is not an account of the cf profile "${cfProfileName(env)}".`
+      );
+    }
+    return wanted;
+  }
+  if (identity.accounts.length === 1) return identity.accounts[0].id;
+  throw new CfSessionError(
+    'cf_account_ambiguous',
+    identity.accounts.length === 0
+      ? `The cf profile "${cfProfileName(env)}" has no Cloudflare account.`
+      : `The cf profile "${cfProfileName(env)}" has ${identity.accounts.length} accounts; set CLOUDFLARE_ACCOUNT_ID.`
+  );
+}
+
+export function assertTokenCreateScope(
+  identity: CfIdentity,
+  env: NodeJS.ProcessEnv = process.env
+): void {
+  if (identity.scopes.includes(TOKEN_CREATE_SCOPE)) return;
+  throw new CfSessionError(
+    'cf_token_scope_missing',
+    `The cf profile "${cfProfileName(env)}" cannot create API tokens. Run ${cfLoginCommand(env)} again ` +
+      'and turn on "Account API Token Provisioning" under Sensitive scopes on the consent screen.'
+  );
+}
+
+interface PermissionGroup {
+  id: string;
+  name: string;
+  scopes: string[];
+}
+
+async function listPermissionGroups(
+  accountId: string,
+  env: NodeJS.ProcessEnv,
+  deps: CfSessionDependencies
+): Promise<PermissionGroup[]> {
+  const raw = await deps.runCfJson(
+    ['accounts', 'tokens', 'permission-groups', 'list', ...profileArgs(env)],
+    runOptions(accountId)
+  );
+  if (!Array.isArray(raw)) return [];
+  return raw.flatMap((entry) => {
+    const group = asRecord(entry);
+    if (typeof group?.id !== 'string' || typeof group.name !== 'string') return [];
+    const scopes = Array.isArray(group.scopes)
+      ? group.scopes.filter((scope): scope is string => typeof scope === 'string')
+      : [];
+    return [{ id: group.id, name: group.name, scopes }];
+  });
+}
+
+/** The token policy for the session, from permission-group names. */
+export function buildSessionPolicy(
+  groups: readonly PermissionGroup[],
+  accountId: string
+): unknown[] {
+  const pick = (names: readonly string[], scope: string) => {
+    const missing: string[] = [];
+    const ids = names.flatMap((name) => {
+      const group = groups.find((entry) => entry.name === name && entry.scopes.includes(scope));
+      if (!group) missing.push(name);
+      return group ? [{ id: group.id }] : [];
+    });
+    return { ids, missing };
+  };
+  const account = pick(SESSION_ACCOUNT_PERMISSIONS, ACCOUNT_SCOPE);
+  const zone = pick(SESSION_ZONE_PERMISSIONS, ZONE_SCOPE);
+  const missing = [...account.missing, ...zone.missing];
+  if (missing.length > 0) {
+    throw new CfSessionError(
+      'cf_permission_groups_missing',
+      `Cloudflare permission groups not found: ${missing.join(', ')}`
+    );
+  }
+  const accountResource = `${ACCOUNT_SCOPE}.${accountId}`;
+  return [
+    { effect: 'allow', permission_groups: account.ids, resources: { [accountResource]: '*' } },
+    {
+      effect: 'allow',
+      permission_groups: zone.ids,
+      resources: { [accountResource]: { [`${ZONE_SCOPE}.*`]: '*' } },
+    },
+  ];
+}
+
+export function sessionTokenNamePrefix(accountId: string): string {
+  return `${SESSION_NAME_PREFIX}-${accountId.slice(0, 8)}-`;
+}
+
+/** When a session token was created, from its name, or null if it is not a session name. */
+export function sessionTokenCreatedAt(name: string, accountId: string): number | null {
+  const prefix = sessionTokenNamePrefix(accountId);
+  if (!name.startsWith(prefix)) return null;
+  const match = /^(\d{13})-[0-9a-f]{8}$/u.exec(name.slice(prefix.length));
+  return match ? Number(match[1]) : null;
+}
+
+/**
+ * Deletes session tokens of this account left by runs that died: expired, or older than the TTL.
+ * Younger ones may belong to a command still running elsewhere and are kept. Best effort.
+ */
+export async function cleanupStaleSessionTokens(
+  accountId: string,
+  env: NodeJS.ProcessEnv = process.env,
+  deps: CfSessionDependencies = defaultDependencies
+): Promise<number> {
+  const now = deps.now();
+  const stale: string[] = [];
+  for (let page = 1; page <= TOKEN_LIST_MAX_PAGES; page++) {
+    const raw = await deps.runCfJson(
+      [
+        'accounts',
+        'tokens',
+        'list',
+        '--page',
+        String(page),
+        '--per-page',
+        String(TOKEN_LIST_PAGE_SIZE),
+        // Expired tokens are left out by default; leftovers are usually expired by now.
+        '--include-expired',
+        ...profileArgs(env),
+      ],
+      runOptions(accountId)
+    );
+    const tokens = Array.isArray(raw) ? raw : [];
+    for (const entry of tokens) {
+      const token = asRecord(entry);
+      if (typeof token?.id !== 'string' || typeof token.name !== 'string') continue;
+      const createdAt = sessionTokenCreatedAt(token.name, accountId);
+      if (createdAt === null) continue;
+      const expiresAt =
+        typeof token.expires_on === 'string' ? Date.parse(token.expires_on) : Number.NaN;
+      const expired = Number.isFinite(expiresAt) && expiresAt <= now;
+      if (expired || now - createdAt >= SESSION_TTL_MS) stale.push(token.id);
+    }
+    if (tokens.length < TOKEN_LIST_PAGE_SIZE) break;
+  }
+  let deleted = 0;
+  for (const id of stale) {
+    try {
+      await deleteSessionToken(id, accountId, env, deps);
+      deleted++;
+    } catch {
+      // A token another run deleted first, or a transient failure: it expires on its own.
+    }
+  }
+  return deleted;
+}
+
+export interface CfSessionToken {
+  id: string;
+  value: string;
+  accountId: string;
+  expiresAt: number;
+}
+
+export async function mintSessionToken(
+  accountId: string,
+  env: NodeJS.ProcessEnv = process.env,
+  deps: CfSessionDependencies = defaultDependencies
+): Promise<CfSessionToken> {
+  const policy = buildSessionPolicy(await listPermissionGroups(accountId, env, deps), accountId);
+  const createdAt = deps.now();
+  const expiresAt = createdAt + SESSION_TTL_MS;
+  const name = `${sessionTokenNamePrefix(accountId)}${createdAt}-${deps.randomSuffix()}`;
+  const raw = await deps.withPolicyFile(JSON.stringify(policy), (policyPath) =>
+    deps.runCfJson(
+      [
+        'accounts',
+        'tokens',
+        'create',
+        '--name',
+        name,
+        // Whole seconds: the API rejects fractional timestamps.
+        '--expires-on',
+        new Date(Math.floor(expiresAt / 1000) * 1000).toISOString().replace('.000Z', 'Z'),
+        '--policies',
+        `@${policyPath}`,
+        ...profileArgs(env),
+      ],
+      runOptions(accountId)
+    )
+  );
+  const token = asRecord(raw);
+  if (typeof token?.id !== 'string' || typeof token.value !== 'string' || !token.value) {
+    throw new CfSessionError('cf_session_token_invalid', 'cf did not return the new API token.');
+  }
+  return { id: token.id, value: token.value, accountId, expiresAt };
+}
+
+export async function deleteSessionToken(
+  id: string,
+  accountId: string,
+  env: NodeJS.ProcessEnv = process.env,
+  deps: CfSessionDependencies = defaultDependencies
+): Promise<void> {
+  await deps.runCf(
+    ['accounts', 'tokens', 'delete', id, '--force', ...profileArgs(env)],
+    runOptions(accountId)
+  );
+}
+
+export type WorkersPlan = 'paid' | 'free' | 'unknown';
+
+/**
+ * The account's Workers plan from its subscriptions (`rate_plan.id === 'workers_paid'`), read as
+ * the OAuth profile (it has `billing:read`; the session token does not). `unknown` outside cf
+ * mode, before sign-in, or when the read fails: it is a hint, never a gate.
+ */
+export async function readCfWorkersPlan(
+  accountId: string | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+  deps: CfSessionDependencies = defaultDependencies
+): Promise<WorkersPlan> {
+  if (cloudflareCli(env) !== 'cf' || !accountId) return 'unknown';
+  try {
+    const raw = await deps.runCfJson(
+      ['accounts', 'subscriptions', 'get', ...profileArgs(env)],
+      runOptions(accountId)
+    );
+    if (!Array.isArray(raw)) return 'unknown';
+    const paid = raw.some((entry) => {
+      const plan = asRecord(asRecord(entry)?.rate_plan);
+      return plan?.id === 'workers_paid';
+    });
+    return paid ? 'paid' : 'free';
+  } catch {
+    return 'unknown';
+  }
+}
+
+interface ActiveSession {
+  token: CfSessionToken;
+  /** Account ID the operator had set before the session, restored on release. */
+  previousAccountId: string | undefined;
+}
+
+let active: ActiveSession | null = null;
+let pending: Promise<CfSessionToken | null> | null = null;
+let retained = false;
+let cancelRefresh: (() => void) | null = null;
+
+function stopRefreshTimer(): void {
+  cancelRefresh?.();
+  cancelRefresh = null;
+}
+
+/** Wait before retrying a refresh that failed (such as a network blip). */
+export const SESSION_REFRESH_RETRY_MS = 5 * 60 * 1000;
+
+/**
+ * Replaces the token before it runs low even when nothing calls `ensureCfSession` (a CLI menu left
+ * open, or code that reads `CLOUDFLARE_API_TOKEN` straight from the environment). A failed refresh
+ * is retried every `SESSION_REFRESH_RETRY_MS` while the session lasts.
+ */
+function scheduleRefresh(delayMs: number, env: NodeJS.ProcessEnv, deps: CfSessionDependencies) {
+  stopRefreshTimer();
+  cancelRefresh = (deps.schedule ?? scheduleUnref)(() => {
+    cancelRefresh = null;
+    const session = active;
+    void ensureCfSession(env, deps).catch(() => {
+      // Still the same session (not released or replaced meanwhile): try again later.
+      if (session && active === session && !cancelRefresh) {
+        scheduleRefresh(SESSION_REFRESH_RETRY_MS, env, deps);
+      }
+    });
+  }, delayMs);
+}
+
+function startRefreshTimer(
+  token: CfSessionToken,
+  env: NodeJS.ProcessEnv,
+  deps: CfSessionDependencies
+): void {
+  const delay = Math.max(token.expiresAt - SESSION_REFRESH_MARGIN_MS - deps.now(), 60_000);
+  scheduleRefresh(delay, env, deps);
+}
+
+/**
+ * The Web UI outlives the command that started it: from now on only `releaseCfSession({ force })`
+ * (its shutdown) ends the session, not the command's own end.
+ */
+export function retainCfSession(): void {
+  retained = true;
+}
+
+/** Top-level commands that never reach Cloudflare: local config, source download, local dev, AWS. */
+const NO_CLOUDFLARE_COMMANDS = new Set(['config', 'download', 'local', 'aws']);
+
+/**
+ * Whether a CLI command may call Cloudflare and so needs the session (the CLI's preAction).
+ * `path` is the command's names from the top level down, such as `['local', 'init']`.
+ */
+export function commandUsesCloudflare(
+  path: readonly string[],
+  options: Record<string, unknown>
+): boolean {
+  const [top] = path;
+  if (top === undefined || NO_CLOUDFLARE_COMMANDS.has(top)) return false;
+  if (path.length === 1 && top === 'init' && options.dryRun === true) return false;
+  return true;
+}
+
+/** The running session, if any (for tests and diagnostics; never log `value`). */
+export function activeCfSession(): Omit<CfSessionToken, 'value'> | null {
+  if (!active) return null;
+  const { value: _value, ...rest } = active.token;
+  return rest;
+}
+
+/**
+ * Starts the cf session when cf mode is on and the operator set no API token; replaces it when
+ * less than `SESSION_REFRESH_MARGIN_MS` is left. Returns null when no session applies. Concurrent
+ * callers share one mint.
+ */
+export async function ensureCfSession(
+  env: NodeJS.ProcessEnv = process.env,
+  deps: CfSessionDependencies = defaultDependencies
+): Promise<CfSessionToken | null> {
+  if (cloudflareCli(env) !== 'cf') return null;
+  if (active && env.CLOUDFLARE_API_TOKEN !== active.token.value) {
+    // Someone replaced the env token: the operator's choice wins; forget ours (it still expires).
+    active = null;
+    stopRefreshTimer();
+  }
+  if (!active && env.CLOUDFLARE_API_TOKEN?.trim()) return null;
+  if (active && active.token.expiresAt - deps.now() > SESSION_REFRESH_MARGIN_MS) {
+    return active.token;
+  }
+  if (pending) return pending;
+  pending = (async () => {
+    const previous = active;
+    let accountId = previous?.token.accountId;
+    if (!accountId) {
+      const identity = await readCfIdentity(env, deps);
+      if (!identity.authenticated) {
+        throw new CfSessionError(
+          'cf_not_logged_in',
+          `Not signed in to Cloudflare with the cf profile "${cfProfileName(env)}". Run: ${cfLoginCommand(env)}`
+        );
+      }
+      accountId = selectCfAccount(identity, env);
+      assertTokenCreateScope(identity, env);
+      await cleanupStaleSessionTokens(accountId, env, deps).catch(() => 0);
+    }
+    const token = await mintSessionToken(accountId, env, deps);
+    active = {
+      token,
+      previousAccountId: previous ? previous.previousAccountId : env.CLOUDFLARE_ACCOUNT_ID,
+    };
+    env.CLOUDFLARE_API_TOKEN = token.value;
+    env.CLOUDFLARE_ACCOUNT_ID = accountId;
+    startRefreshTimer(token, env, deps);
+    // The replaced token is not deleted: a Wrangler child started with it may still be running.
+    // It has under SESSION_REFRESH_MARGIN_MS left and a later run's clean-up removes it.
+    return token;
+  })();
+  try {
+    return await pending;
+  } finally {
+    pending = null;
+  }
+}
+
+/** Deletes the session token and restores the environment. Safe to call more than once. */
+export async function releaseCfSession(
+  options: { force?: boolean } = {},
+  env: NodeJS.ProcessEnv = process.env,
+  deps: CfSessionDependencies = defaultDependencies
+): Promise<void> {
+  if (retained && !options.force) return;
+  // A refresh in flight would otherwise put its new token in place after this release.
+  while (pending) await pending.catch(() => null);
+  stopRefreshTimer();
+  const session = active;
+  if (!session) return;
+  active = null;
+  if (env.CLOUDFLARE_API_TOKEN === session.token.value) delete env.CLOUDFLARE_API_TOKEN;
+  if (env.CLOUDFLARE_ACCOUNT_ID === session.token.accountId) {
+    if (session.previousAccountId === undefined) delete env.CLOUDFLARE_ACCOUNT_ID;
+    else env.CLOUDFLARE_ACCOUNT_ID = session.previousAccountId;
+  }
+  await deleteSessionToken(session.token.id, session.token.accountId, env, deps).catch(
+    () => undefined
+  );
+}
+
+/** Tests only. */
+export function resetCfSessionForTesting(): void {
+  active = null;
+  pending = null;
+  retained = false;
+  stopRefreshTimer();
+}

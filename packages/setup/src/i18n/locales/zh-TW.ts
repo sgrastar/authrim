@@ -198,17 +198,17 @@ const zhTW: Translations = {
   'domain.diagnostic.not_logged_in.title': '需要登入 Cloudflare',
   'domain.diagnostic.not_logged_in.body': 'Authrim 無法為這次區域檢查確認 Cloudflare 的登入狀態。',
   'domain.diagnostic.not_logged_in.next':
-    '1. 在終端機執行 `wrangler login`。\n2. 重新載入此頁面。\n3. 再次檢查區域。',
+    '1. 在終端機執行 `{{command}}`。\n2. 重新載入此頁面。\n3. 再次檢查區域。',
   'domain.diagnostic.token_unavailable.title': '無法載入 Cloudflare token',
   'domain.diagnostic.token_unavailable.body':
     '看起來 Wrangler 已登入，但目前仍無法取得存取區域所需的 API token。',
   'domain.diagnostic.token_unavailable.next':
-    '1. 先重新載入此頁面再檢查一次。\n2. 如果仍然失敗，請重新執行 `wrangler login`。\n3. 然後再次檢查區域。',
+    '1. 先重新載入此頁面再檢查一次。\n2. 如果仍然失敗，請重新執行 `{{command}}`。\n3. 然後再次檢查區域。',
   'domain.diagnostic.zone_read_forbidden.title': '缺少區域清單讀取權限',
   'domain.diagnostic.zone_read_forbidden.body':
     '目前的 Cloudflare token 無法讀取區域清單。既有區域可能仍可使用，但自動驗證與 DNS 輔助會受到限制。',
   'domain.diagnostic.zone_read_forbidden.next':
-    '1. 先重新檢查一次。\n2. 如果仍然失敗，請重新執行 `wrangler login`。\n3. 確認 token 具備 Zone:Read 權限。\n4. 如果區域已存在，可以手動繼續。',
+    '1. 先重新檢查一次。\n2. 如果仍然失敗，請重新執行 `{{command}}`。\n3. 確認 token 具備 Zone:Read 權限。\n4. 如果區域已存在，可以手動繼續。',
   'domain.diagnostic.zone_not_found.title': '目前帳戶中找不到該區域',
   'domain.diagnostic.zone_not_found.body': 'Cloudflare 已回應，但目前帳戶下看不到區域 "{{zone}}"。',
   'domain.diagnostic.zone_not_found.next':
@@ -767,6 +767,8 @@ const zhTW: Translations = {
   'web.prereq.checkingRequirements': '正在檢查系統需求...',
   'web.prereq.ready': '就緒',
   'web.prereq.wranglerInstalled': 'Wrangler 已安裝',
+  'web.prereq.workersPlanPaid': 'Workers 付費方案：是',
+  'web.prereq.workersPlanFree': 'Workers 付費方案：否（免費方案）',
   'web.prereq.loggedInAs': '已登入為 {{email}}',
 
   // Web UI Top Menu

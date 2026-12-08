@@ -1,3 +1,4 @@
+import { cloudflareLoginCommand } from '../core/cloudflare-login.js';
 import { loadPendingBootstrap } from '../core/pending-control-bootstrap.js';
 import type { Context } from 'hono';
 import type { ContentfulStatusCode } from 'hono/utils/http-status';
@@ -2343,6 +2344,7 @@ export function createApiRoutes(): Hono {
       capabilityDiagnostics,
       capabilities,
       capabilityStatuses,
+      loginCommand: cloudflareLoginCommand(),
       cwd: process.cwd(),
     });
   });
