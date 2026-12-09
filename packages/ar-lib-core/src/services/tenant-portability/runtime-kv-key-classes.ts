@@ -132,6 +132,28 @@ export function classifyRuntimeKvKey(binding: string, key: string): RuntimeKvCla
   return { kind: 'known', runtimeClass: best.runtimeClass, row: best };
 }
 
+/**
+ * The tenant id a key carries in its row's first `{t}` segment, or null when the row has none.
+ * Uses the same segment definitions as classification, so a key that matched the row always
+ * yields its tenant; a key that does not match the row is a caller error and throws.
+ */
+export function runtimeKvKeyTenantId(row: RuntimeKvKeyRow, key: string): string | null {
+  let captured = false;
+  const source = row.pattern
+    .split(/(\{[a-z]+\})/)
+    .map((part) => {
+      if (part === '{t}' && !captured) {
+        captured = true;
+        return `(${SEGMENT[part]})`;
+      }
+      return part in SEGMENT ? SEGMENT[part] : part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    })
+    .join('');
+  const match = new RegExp(`^${source}$`).exec(key);
+  if (!match) throw new Error('Runtime KV key does not match its row pattern');
+  return captured ? match[1] : null;
+}
+
 /** Rows whose patterns match the key, most specific first. Equal specificity is a table error. */
 export function matchingRuntimeKvRows(key: string): readonly RuntimeKvKeyRow[] {
   return COMPILED.filter(({ regex }) => regex.test(key))
