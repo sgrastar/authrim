@@ -1,0 +1,291 @@
+/**
+ * Worker configuration in the form the `cf` CLI deploys from.
+ *
+ * `cf deploy` does not read `wrangler.toml`; it evaluates a `cloudflare.config.ts`. Setup keeps one
+ * source for a Worker's settings (`WranglerConfig`) and writes it in both forms. The cf form is a
+ * JSON document per environment, read by a small fixed `cloudflare.config.ts` that selects the
+ * environment with `--mode`. The binding, trigger and export objects are the plain values cf's own
+ * `bindings.*`, `triggers.*` and `exports.*` helpers return (an object with a `type`), so the JSON
+ * is validated by cf's schema when it is loaded.
+ *
+ * Two things differ in kind from the Wrangler form:
+ * - Durable Objects are declared (`exports`), not described as a migration history. Every class a
+ *   Worker has ever created must stay declared; a Worker deployed this way cannot go back to a
+ *   `[[migrations]]` deploy.
+ * - A custom build command is not part of this document. cf takes it from `wrangler.config.ts`.
+ */
+
+import type { WranglerConfig } from './wrangler.js';
+
+export type CfBinding =
+  | { type: 'text'; value: string }
+  | { type: 'kv'; id: string }
+  | { type: 'd1'; id: string; name: string }
+  | { type: 'r2'; name: string }
+  | { type: 'hyperdrive'; id: string }
+  | { type: 'pipeline'; streamId: string }
+  | { type: 'queue'; name: string }
+  | { type: 'durable-object'; worker: string; exportName: string }
+  | {
+      type: 'worker';
+      worker: string;
+      exportName?: string;
+      props?: Record<string, string | number | boolean>;
+    }
+  | {
+      type: 'send-email';
+      destinationAddress?: string;
+      allowedDestinationAddresses?: string[];
+      allowedSenderAddresses?: string[];
+    }
+  | { type: 'version-metadata' }
+  | { type: 'worker-loader' };
+
+export type CfTrigger =
+  | { type: 'fetch'; pattern: string; zone?: string }
+  | { type: 'scheduled'; schedule: string }
+  | {
+      type: 'queue';
+      name: string;
+      maxBatchSize?: number;
+      maxBatchTimeout?: number;
+      maxRetries?: number;
+      deadLetterQueue?: string;
+    };
+
+export interface CfWorkerConfig {
+  name: string;
+  compatibilityDate: string;
+  compatibilityFlags: string[];
+  entrypoint: string;
+  workersDev: boolean;
+  placement?: { mode: 'off' | 'smart' };
+  limits?: { cpuMs?: number; subrequests?: number };
+  domains?: string[];
+  triggers?: CfTrigger[];
+  env: Record<string, CfBinding>;
+  exports?: Record<string, { type: 'durable-object'; storage: 'sqlite' }>;
+}
+
+/** The document `cloudflare.config.ts` returns for one environment. */
+export interface CfProjectConfig {
+  worker: CfWorkerConfig;
+}
+
+/** File a package's `cloudflare.config.ts` reads for the environment given as `--mode`. */
+export function cfEnvironmentConfigFileName(env: string): string {
+  if (!CF_MODE_PATTERN.test(env)) throw new Error(`cf_config_invalid_environment_name:${env}`);
+  return `cloudflare.${env}.json`;
+}
+
+const CF_MODE_PATTERN = /^[a-z0-9][a-z0-9-]*$/u;
+
+/**
+ * Convert the settings Setup generates for a Worker into cf's Worker configuration.
+ *
+ * Throws instead of writing a configuration cf would read differently from the `wrangler.toml`
+ * generated from the same settings.
+ */
+export function toCfWorkerConfig(config: WranglerConfig): CfWorkerConfig {
+  // A Map, turned into an object with `Object.fromEntries`: assigning to a plain object would
+  // lose a binding named `__proto__` instead of defining it.
+  const bindings = new Map<string, CfBinding>();
+  const bind = (name: string, binding: CfBinding): void => {
+    if (bindings.has(name)) throw new Error(`cf_config_duplicate_binding:${name}`);
+    bindings.set(name, binding);
+  };
+
+  for (const [name, value] of Object.entries(config.vars)) {
+    // `toToml` leaves out empty values; keep both forms identical.
+    if (!value) continue;
+    // `toToml` writes the name as a bare key, where a dot would nest it under another name.
+    if (!/^[A-Za-z0-9_-]+$/u.test(name)) throw new Error(`cf_config_unsupported_var_name:${name}`);
+    bind(name, { type: 'text', value });
+  }
+  for (const kv of config.kv_namespaces ?? []) bind(kv.binding, { type: 'kv', id: kv.id });
+  for (const db of config.d1_databases ?? []) {
+    bind(db.binding, { type: 'd1', id: db.database_id, name: db.database_name });
+  }
+  for (const bucket of config.r2_buckets ?? []) {
+    bind(bucket.binding, { type: 'r2', name: bucket.bucket_name });
+  }
+  for (const hyperdrive of config.hyperdrive ?? []) {
+    bind(hyperdrive.binding, { type: 'hyperdrive', id: hyperdrive.id });
+  }
+  for (const pipeline of config.pipelines ?? []) {
+    bind(pipeline.binding, { type: 'pipeline', streamId: pipeline.stream });
+  }
+  for (const producer of config.queues?.producers ?? []) {
+    bind(producer.binding, { type: 'queue', name: producer.queue });
+  }
+  for (const binding of config.durable_objects?.bindings ?? []) {
+    bind(binding.name, {
+      type: 'durable-object',
+      // `toToml` writes `script_name` only when it is not empty.
+      worker: binding.script_name || config.name,
+      exportName: binding.class_name,
+    });
+  }
+  for (const service of config.services ?? []) {
+    bind(service.binding, {
+      type: 'worker',
+      worker: service.service,
+      ...(service.entrypoint ? { exportName: service.entrypoint } : {}),
+      ...(service.props ? { props: { ...service.props } } : {}),
+    });
+  }
+  for (const email of config.send_email ?? []) {
+    const allowedDestinations = email.allowed_destination_addresses ?? [];
+    if (email.destination_address && allowedDestinations.length > 0) {
+      // cf accepts one or the other; Wrangler's form allows both.
+      throw new Error(`cf_config_send_email_destination_conflict:${email.name}`);
+    }
+    bind(email.name, {
+      type: 'send-email',
+      ...(email.destination_address ? { destinationAddress: email.destination_address } : {}),
+      ...(allowedDestinations.length > 0
+        ? { allowedDestinationAddresses: [...allowedDestinations] }
+        : {}),
+      ...(email.allowed_sender_addresses?.length
+        ? { allowedSenderAddresses: [...email.allowed_sender_addresses] }
+        : {}),
+    });
+  }
+  if (config.version_metadata) {
+    bind(config.version_metadata.binding, { type: 'version-metadata' });
+  }
+  for (const loader of config.worker_loaders ?? []) {
+    bind(loader.binding, { type: 'worker-loader' });
+  }
+
+  const domains: string[] = [];
+  const triggers: CfTrigger[] = [];
+  for (const route of config.routes ?? []) {
+    if (route.custom_domain) {
+      domains.push(route.pattern);
+    } else {
+      triggers.push({
+        type: 'fetch',
+        pattern: route.pattern,
+        ...(route.zone_name ? { zone: route.zone_name } : {}),
+      });
+    }
+  }
+  for (const schedule of config.triggers?.crons ?? []) {
+    triggers.push({ type: 'scheduled', schedule });
+  }
+  for (const consumer of config.queues?.consumers ?? []) {
+    triggers.push({
+      type: 'queue',
+      name: consumer.queue,
+      ...(consumer.max_batch_size !== undefined ? { maxBatchSize: consumer.max_batch_size } : {}),
+      ...(consumer.max_batch_timeout !== undefined
+        ? { maxBatchTimeout: consumer.max_batch_timeout }
+        : {}),
+      ...(consumer.max_retries !== undefined ? { maxRetries: consumer.max_retries } : {}),
+      ...(consumer.dead_letter_queue ? { deadLetterQueue: consumer.dead_letter_queue } : {}),
+    });
+  }
+
+  const exports = durableObjectExports(config);
+  const placement = config.placement ? cfPlacement(config.placement.mode) : undefined;
+
+  return {
+    name: config.name,
+    compatibilityDate: config.compatibility_date,
+    compatibilityFlags: [...config.compatibility_flags],
+    entrypoint: config.main,
+    workersDev: config.workers_dev,
+    ...(placement ? { placement } : {}),
+    ...(config.limits
+      ? {
+          limits: {
+            ...(config.limits.cpu_ms !== undefined ? { cpuMs: config.limits.cpu_ms } : {}),
+            ...(config.limits.subrequests !== undefined
+              ? { subrequests: config.limits.subrequests }
+              : {}),
+          },
+        }
+      : {}),
+    ...(domains.length > 0 ? { domains } : {}),
+    ...(triggers.length > 0 ? { triggers } : {}),
+    env: Object.fromEntries(bindings),
+    ...(exports ? { exports } : {}),
+  };
+}
+
+function cfPlacement(mode: string): { mode: 'off' | 'smart' } {
+  if (mode !== 'off' && mode !== 'smart')
+    throw new Error(`cf_config_unsupported_placement:${mode}`);
+  return { mode };
+}
+
+/**
+ * Declare the Durable Object classes of this Worker.
+ *
+ * The classes are the ones the migration history creates (Setup only ever generates
+ * `new_sqlite_classes`). A configuration generated without the history declares nothing; cf
+ * refuses to deploy that over a Worker that has classes, so it cannot remove any by omission.
+ */
+function durableObjectExports(config: WranglerConfig): CfWorkerConfig['exports'] | undefined {
+  if (!config.migrations) return undefined;
+  const classNames = new Set<string>();
+  for (const migration of config.migrations) {
+    for (const className of migration.new_sqlite_classes ?? []) classNames.add(className);
+  }
+  for (const binding of config.durable_objects?.bindings ?? []) {
+    if (!binding.script_name && !classNames.has(binding.class_name)) {
+      throw new Error(`cf_config_durable_object_class_not_declared:${binding.class_name}`);
+    }
+  }
+  if (classNames.size === 0) return undefined;
+  return Object.fromEntries(
+    [...classNames].map((className) => [
+      className,
+      { type: 'durable-object' as const, storage: 'sqlite' as const },
+    ])
+  );
+}
+
+/** Serialise one environment's configuration the way Setup stores it. */
+export function serializeCfProjectConfig(config: WranglerConfig): string {
+  const document: CfProjectConfig = { worker: toCfWorkerConfig(config) };
+  return `${JSON.stringify(document, null, 2)}\n`;
+}
+
+/**
+ * The `cloudflare.config.ts` of a Setup-managed Worker package. It holds no settings: it returns
+ * the document Setup wrote for the environment named by `--mode`.
+ */
+export const CF_CONFIG_LOADER_SOURCE = `// Generated by @authrim/setup. Do not edit: settings live in cloudflare.<environment>.json.
+import { readFileSync } from 'node:fs';
+import { defineConfig, type CloudflareConfig } from 'cf/config';
+
+export default defineConfig((ctx): CloudflareConfig => {
+  const mode = ctx.mode ?? '';
+  if (!/^[a-z0-9][a-z0-9-]*$/u.test(mode)) {
+    throw new Error('Select an Authrim environment with --mode <environment>.');
+  }
+  let document: string;
+  try {
+    document = readFileSync(new URL(\`./cloudflare.\${mode}.json\`, import.meta.url), 'utf8');
+  } catch {
+    throw new Error(\`No Authrim settings for environment "\${mode}" in this package.\`);
+  }
+  return JSON.parse(document) as CloudflareConfig;
+});
+`;
+
+/**
+ * The `wrangler.config.ts` that carries the custom build command (Setup's managed-deploy guard)
+ * into a cf build. cf has no setting for it; Wrangler, which cf builds with, reads this file.
+ */
+export function cfWranglerBuildConfigSource(buildCommand: string): string {
+  return `// Generated by @authrim/setup. Do not edit.
+import { defineWranglerConfig } from 'wrangler/experimental-config';
+
+export default defineWranglerConfig(() => ({
+  build: { command: ${JSON.stringify(buildCommand)} },
+}));
+`;
+}

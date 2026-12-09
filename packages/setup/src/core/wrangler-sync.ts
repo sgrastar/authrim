@@ -12,11 +12,12 @@
  */
 
 import { existsSync } from 'node:fs';
-import { mkdir, readFile, stat } from 'node:fs/promises';
+import { mkdir, readFile, rm, stat } from 'node:fs/promises';
 import { join, basename } from 'node:path';
 import { writePrivateFileAtomically } from './atomic-file.js';
 import { getEnvironmentPaths } from './paths.js';
 import { generateWranglerConfig, toToml, type ResourceIds } from './wrangler.js';
+import { serializeCfProjectConfig } from './cf-worker-config.js';
 import type { AuthrimConfig } from './config.js';
 import { getEnabledComponents, WORKER_COMPONENTS, type WorkerComponent } from './naming.js';
 import { getWorkersSubdomain } from './cloudflare.js';
@@ -250,6 +251,14 @@ export function getMasterWranglerPath(
   return join(envPaths.wrangler, `${component}.toml`);
 }
 
+/** Master copy of a component's cf configuration for this environment. */
+export function getMasterCfConfigPath(
+  envPaths: ReturnType<typeof getEnvironmentPaths>,
+  component: string
+): string {
+  return join(envPaths.wrangler, `${component}.cf.json`);
+}
+
 /**
  * Get the deploy wrangler.toml path for a component
  *
@@ -404,6 +413,22 @@ export async function saveMasterWranglerConfigs(
         onProgress?.(`  Would save ${component}.toml`);
       }
       files.push(masterPath);
+      // The same settings in the form the cf CLI deploys from. Kept beside the master TOML; no
+      // deployment reads it yet, so a setting cf cannot express must not fail the generation. A
+      // copy from an earlier run is removed instead of being left to disagree with the TOML.
+      if (!dryRun) {
+        const cfConfigPath = getMasterCfConfigPath(envPaths, component);
+        try {
+          await writeWranglerFileAtomically(cfConfigPath, serializeCfProjectConfig(wranglerConfig));
+        } catch (error) {
+          // Best effort: nothing reads this file yet, and failing to remove it is no reason to
+          // fail either.
+          await rm(cfConfigPath, { force: true }).catch(() => undefined);
+          onProgress?.(
+            `  ${component}: cf configuration not written (${error instanceof Error ? error.message : String(error)})`
+          );
+        }
+      }
     } catch (error) {
       errors.push(`${component}: ${error instanceof Error ? error.message : String(error)}`);
     }
