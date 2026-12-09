@@ -163,7 +163,7 @@ not publish packages or deploy resources.
   `^24.22.0` or `^26.12.0`; on other versions Setup uses the Wrangler sign-in.
 - `pnpm@9` for source preparation and repository development
 - A Cloudflare sign-in, one of:
-  - **cf (default):** run `npx cf@1.0.0-rc.9 auth create authrim-setup` once and turn on "Account API Token
+  - **cf (default):** run `npx cf@1.0.0 auth create authrim-setup` once and turn on "Account API Token
     Provisioning" under Sensitive scopes on the consent screen. Setup then mints a short-lived,
     least-privilege session token for each run and deletes it when the run ends.
   - **Wrangler:** `wrangler login`, selected with `AUTHRIM_CLOUDFLARE_CLI=wrangler` or automatically
@@ -730,7 +730,7 @@ In cf mode (the default), create the cf profile once and enable "Account API Tok
 under Sensitive scopes:
 
 ```bash
-npx cf@1.0.0-rc.9 auth create authrim-setup
+npx cf@1.0.0 auth create authrim-setup
 ```
 
 If cf is not installed (an unsupported Node.js version) or you chose `AUTHRIM_CLOUDFLARE_CLI=wrangler`,

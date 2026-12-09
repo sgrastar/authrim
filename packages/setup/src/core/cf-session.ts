@@ -30,7 +30,6 @@ import {
   runCfJson,
   type CfRunOptions,
 } from './cf-cli.js';
-import { withPrivateTemporaryTextFile } from './private-temporary-file.js';
 
 export const CF_PROFILE_ENV = 'AUTHRIM_CF_PROFILE';
 export const DEFAULT_CF_PROFILE = 'authrim-setup';
@@ -103,7 +102,6 @@ export interface CfSessionDependencies {
   runCf: typeof runCf;
   now: () => number;
   randomSuffix: () => string;
-  withPolicyFile: <T>(policyJson: string, use: (path: string) => Promise<T>) => Promise<T>;
   /** Runs `run` after `delayMs` without keeping the process alive; returns a cancel function. */
   schedule?: (run: () => void, delayMs: number) => () => void;
   /**
@@ -156,8 +154,6 @@ const defaultDependencies: CfSessionDependencies = {
   runCf,
   now: () => Date.now(),
   randomSuffix: () => randomBytes(4).toString('hex'),
-  withPolicyFile: (policyJson, use) =>
-    withPrivateTemporaryTextFile(policyJson, (path) => use(path)),
   tokenEffective: (token, accountId) => sessionTokenEffective(token, accountId),
   sleep: (delayMs) => new Promise((resolve) => setTimeout(resolve, delayMs)),
 };
@@ -460,29 +456,36 @@ export interface CfSessionToken {
   expiresAt: number;
 }
 
+/**
+ * The `--policies` value: the JSON itself. cf 1.0 no longer reads `@path` in an argument value, so
+ * a policy file cannot be passed. A policy holds permission group ids and resource names, no
+ * credential.
+ */
+function policiesArgument(policies: unknown): string {
+  return JSON.stringify(policies);
+}
+
 /** Creates an account-owned API token as the cf profile; the value is only read from stdout. */
 async function createAccountToken(
   input: { accountId: string; name: string; expiresAt: number; policy: unknown[] },
   env: NodeJS.ProcessEnv,
   deps: CfSessionDependencies
 ): Promise<CfSessionToken> {
-  const raw = await deps.withPolicyFile(JSON.stringify(input.policy), (policyPath) =>
-    deps.runCfJson(
-      [
-        'accounts',
-        'tokens',
-        'create',
-        '--name',
-        input.name,
-        // Whole seconds: the API rejects fractional timestamps.
-        '--expires-on',
-        new Date(Math.floor(input.expiresAt / 1000) * 1000).toISOString().replace('.000Z', 'Z'),
-        '--policies',
-        `@${policyPath}`,
-        ...profileArgs(env),
-      ],
-      runOptions(input.accountId)
-    )
+  const raw = await deps.runCfJson(
+    [
+      'accounts',
+      'tokens',
+      'create',
+      '--name',
+      input.name,
+      // Whole seconds: the API rejects fractional timestamps.
+      '--expires-on',
+      new Date(Math.floor(input.expiresAt / 1000) * 1000).toISOString().replace('.000Z', 'Z'),
+      '--policies',
+      policiesArgument(input.policy),
+      ...profileArgs(env),
+    ],
+    runOptions(input.accountId)
   );
   const token = asRecord(raw);
   if (typeof token?.id !== 'string' || typeof token.value !== 'string' || !token.value) {
@@ -660,20 +663,18 @@ export function cfProfileTokenOps(
         runOptions(accountId)
       ),
     create: (input) =>
-      deps.withPolicyFile(JSON.stringify(input.policies), (policyPath) =>
-        deps.runCfJson(
-          [
-            'accounts',
-            'tokens',
-            'create',
-            '--name',
-            input.name,
-            '--policies',
-            `@${policyPath}`,
-            ...profileArgs(env),
-          ],
-          runOptions(accountId)
-        )
+      deps.runCfJson(
+        [
+          'accounts',
+          'tokens',
+          'create',
+          '--name',
+          input.name,
+          '--policies',
+          policiesArgument(input.policies),
+          ...profileArgs(env),
+        ],
+        runOptions(accountId)
       ),
     remove: (id) => deleteSessionToken(id, accountId, env, deps),
   };
