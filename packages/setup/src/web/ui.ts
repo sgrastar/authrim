@@ -5913,7 +5913,7 @@ ${DOMAIN_FORM_BROWSER_SCRIPT}
               <ul class="classic-list">
                 <li data-i18n="web.email.cloudflareRequirementPaid">Workers Paid Plan is required</li>
                 <li data-i18n="web.email.cloudflareRequirementDns">Cloudflare DNS/domain onboarding is required</li>
-                <li data-i18n="web.email.cloudflareRequirementManual">Domain setup in the Cloudflare dashboard is still manual</li>
+                <li data-i18n="web.email.cloudflareRequirementManual">Setup registers the sending domain when its zone is in this Cloudflare account; otherwise it shows what to do</li>
               </ul>
             </div>
 
@@ -5922,6 +5922,8 @@ ${DOMAIN_FORM_BROWSER_SCRIPT}
               <input class="f-input sm" type="email" id="cloudflare-from-address" placeholder="noreply@yourdomain.com" autocomplete="off" spellcheck="false">
               <div class="f-help" data-i18n="web.email.cloudflareFromHint">Must be from a domain onboarded to Cloudflare Email Service</div>
             </div>
+
+            <div id="cloudflare-sending-domain-notice" class="alert hidden" role="status" aria-live="polite"></div>
 
             <div class="fieldset">
               <label class="f-label" for="cloudflare-from-name" data-i18n="web.email.fromDisplayName">From Display Name (optional)</label>
@@ -6596,7 +6598,9 @@ ${DOMAIN_FORM_BROWSER_SCRIPT}
             <div class="bigtable email-provider-card">
               <div class="cap"><span>Cloudflare</span><em>Email Service</em></div>
               <div class="email-provider-card-body">
-                <div class="alert"><div class="a-head" data-i18n="web.envDetail.emailCloudflareRequirements">Requirements</div><ul><li data-i18n="web.envDetail.emailCloudflareRequirementPaid">Workers Paid Plan is required</li><li data-i18n="web.envDetail.emailCloudflareRequirementDns">Cloudflare DNS/domain onboarding is required</li><li data-i18n="web.envDetail.emailCloudflareRequirementManual">Domain setup in the Cloudflare dashboard is still manual</li></ul></div>
+                <div class="alert"><div class="a-head" data-i18n="web.envDetail.emailCloudflareRequirements">Requirements</div><ul><li data-i18n="web.envDetail.emailCloudflareRequirementPaid">Workers Paid Plan is required</li><li data-i18n="web.envDetail.emailCloudflareRequirementDns">Cloudflare DNS/domain onboarding is required</li><li data-i18n="web.envDetail.emailCloudflareRequirementManual">Setup registers the sending domain when its zone is in this Cloudflare account; otherwise it shows what to do</li></ul></div>
+                <div id="env-email-sending-domain" class="alert hidden" role="status" aria-live="polite"></div>
+                <div id="env-email-sending-limits" class="f-help hidden"></div>
                 <div class="inline-actions"><button class="btn btn-next" id="btn-enable-cloudflare-email"><span data-i18n="web.envDetail.emailEnableCloudflare">Enable Cloudflare Email Service</span> <span class="arr">→</span></button></div>
               </div>
             </div>
@@ -11103,6 +11107,10 @@ ${DOMAIN_FORM_BROWSER_SCRIPT}
 	          if (!result.success) {
 	            throw new Error(result.error || t('web.email.saveConfigFailed'));
 	          }
+          showSendingDomainNotice(
+            document.getElementById('cloudflare-sending-domain-notice'),
+            isCloudflare ? result.sendingDomainMessage : null
+          );
 
           // Store email configuration (without apiKey for config file)
           config.email = {
@@ -13551,6 +13559,79 @@ ${DOMAIN_FORM_BROWSER_SCRIPT}
       }
     }
 
+    // Shows the sending-domain message (level ok or warning) in an alert element.
+    // Server values only reach the page through t() and textContent.
+    function showSendingDomainNotice(el, message) {
+      if (!el) return;
+      if (!message || !message.key) {
+        el.textContent = '';
+        el.className = 'alert hidden';
+        return;
+      }
+      el.textContent = t(message.key, message.params || {});
+      el.className = 'alert ' + (message.level === 'ok' ? 'ok' : 'warn');
+    }
+
+    function showSendingLimits(el, limits) {
+      if (!el) return;
+      const quota = limits && limits.quota;
+      const mode = limits && limits.recipientMode;
+      if (quota) {
+        el.textContent = t('emailSendingDomain.limits', {
+          quota: String(quota.value),
+          unit: String(quota.unit),
+          mode: mode ? String(mode) : '-',
+        });
+        el.className = 'f-help';
+      } else if (mode) {
+        el.textContent = t('emailSendingDomain.limitsModeOnly', { mode: String(mode) });
+        el.className = 'f-help';
+      } else {
+        el.textContent = '';
+        el.className = 'f-help hidden';
+      }
+    }
+
+    let envSendingDomainSeq = 0;
+    let envSendingDomainPreset = null;
+
+    async function loadEnvSendingDomainStatus(fromAddress) {
+      const noticeEl = document.getElementById('env-email-sending-domain');
+      const limitsEl = document.getElementById('env-email-sending-limits');
+      const seq = ++envSendingDomainSeq;
+      const preset = envSendingDomainPreset;
+      envSendingDomainPreset = null;
+      if (!fromAddress) {
+        showSendingDomainNotice(noticeEl, null);
+        showSendingLimits(limitsEl, null);
+        return;
+      }
+      if (preset) {
+        showSendingDomainNotice(noticeEl, preset);
+      } else {
+        showSendingDomainNotice(noticeEl, {
+          level: 'ok',
+          key: 'emailSendingDomain.checking',
+          params: {},
+        });
+      }
+      try {
+        const response = await api('/email/cloudflare/domain-status', {
+          method: 'POST',
+          body: { fromAddress },
+        });
+        if (seq !== envSendingDomainSeq) return;
+        if (!response.success) throw new Error(response.error || 'domain status failed');
+        // The current state wins over the note from the action that led here.
+        showSendingDomainNotice(noticeEl, response.message || preset);
+        showSendingLimits(limitsEl, response.limits);
+      } catch (error) {
+        if (seq !== envSendingDomainSeq) return;
+        showSendingDomainNotice(noticeEl, preset);
+        showSendingLimits(limitsEl, null);
+      }
+    }
+
     function renderEnvEmailStatus(configResponse) {
       const providerEl = document.getElementById('env-email-provider');
       const statusEl = document.getElementById('env-email-status');
@@ -13576,6 +13657,8 @@ ${DOMAIN_FORM_BROWSER_SCRIPT}
 
       fromAddressInput.value = fromAddress;
       fromNameInput.value = fromName;
+
+      loadEnvSendingDomainStatus(provider === 'cloudflare' ? fromAddress : '');
     }
 
     async function loadEnvEmailStatus(envName) {
@@ -14288,6 +14371,10 @@ ${DOMAIN_FORM_BROWSER_SCRIPT}
 
         addLog('');
         addLog(t('web.envDetail.emailUpdatedSuccess'));
+        if (response.message && response.message.key) {
+          addLog(t(response.message.key, response.message.params || {}));
+        }
+        envSendingDomainPreset = response.message || null;
         await loadEnvEmailStatus(selectedEnvForDetail.env);
         resetWorkerUpdateUI();
         await loadWorkerVersionComparison(selectedEnvForDetail.env);

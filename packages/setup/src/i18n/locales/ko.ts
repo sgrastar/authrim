@@ -1159,7 +1159,7 @@ const ko: Translations = {
   'web.email.cloudflareRequirementPaid': 'Workers Paid 플랜이 필요합니다',
   'web.email.cloudflareRequirementDns': 'Cloudflare DNS / 도메인 온보딩이 필요합니다',
   'web.email.cloudflareRequirementManual':
-    'Cloudflare 대시보드에서의 도메인 설정은 여전히 수동입니다',
+    '도메인의 영역이 이 Cloudflare 계정에 있으면 설정 도구가 발신 도메인을 등록합니다. 그렇지 않으면 필요한 작업을 안내합니다',
   'web.email.resendSetup': 'Resend 구성',
   'web.email.beforeBegin': '시작하기 전에:',
   'web.email.step1': '다음에서 Resend 계정 생성',
@@ -1252,7 +1252,36 @@ const ko: Translations = {
   'web.envDetail.emailCloudflareRequirementPaid': 'Workers Paid Plan이 필요합니다',
   'web.envDetail.emailCloudflareRequirementDns': 'Cloudflare DNS 및 도메인 온보딩이 필요합니다',
   'web.envDetail.emailCloudflareRequirementManual':
-    'Cloudflare Dashboard의 도메인 설정은 아직 수동으로 진행해야 합니다',
+    '도메인의 영역이 이 Cloudflare 계정에 있으면 설정 도구가 발신 도메인을 등록합니다. 그렇지 않으면 필요한 작업을 안내합니다',
+  'emailSendingDomain.ready':
+    '{{domain}}은(는) Cloudflare Email Sending으로 발송할 수 있는 상태입니다.',
+  'emailSendingDomain.dnsUnchecked':
+    '{{domain}}은(는) 발신 도메인으로 등록되어 있지만, 설정에서 Cloudflare의 DNS 확인 결과를 읽지 못했습니다. Cloudflare 대시보드의 Email Sending에서 도메인을 확인하세요.',
+  'emailSendingDomain.created':
+    '설정 도구가 {{domain}}을(를) Cloudflare Email Sending 발신 도메인으로 등록했습니다. DNS 레코드는 Cloudflare가 추가합니다.',
+  'emailSendingDomain.dnsIncomplete':
+    '{{domain}}은(는) 등록되어 있지만, Cloudflare가 DNS 레코드 누락을 보고했습니다({{codes}}). 영역의 DNS 레코드를 확인하세요.',
+  'emailSendingDomain.createdDnsIncomplete':
+    '설정 도구가 {{domain}}을(를) 발신 도메인으로 등록했지만, DNS 레코드가 아직 부족합니다({{codes}}). 영역의 DNS 레코드를 확인하세요.',
+  'emailSendingDomain.disabled':
+    '{{domain}}은(는) 등록되어 있지만 발송이 꺼져 있습니다. Cloudflare 대시보드의 Email Sending에서 켜 주세요.',
+  'emailSendingDomain.notOnboarded':
+    '{{domain}}은(는) 아직 발신 도메인으로 등록되지 않았습니다. 배포할 때 설정 도구가 등록합니다.',
+  'emailSendingDomain.zoneNotFound':
+    '{{domain}}의 영역이 이 Cloudflare 계정에 없어서 설정 도구가 등록할 수 없습니다. Cloudflare 대시보드에서 직접 도메인을 Email Sending에 추가하세요.',
+  'emailSendingDomain.zoneNotActive':
+    '영역 {{zone}}이(가) 아직 활성화되지 않았습니다. 네임서버 변경을 마친 뒤 {{domain}}을(를) Email Sending에 추가하세요.',
+  'emailSendingDomain.forbidden':
+    '로그인된 Cloudflare 자격 증명으로는 영역 또는 Email Sending을 읽을 수 없어서 {{domain}}을(를) 확인할 수 없습니다. Cloudflare 대시보드에서 직접 도메인을 Email Sending에 추가하세요.',
+  'emailSendingDomain.notSignedIn':
+    '설정 도구가 Cloudflare에 로그인하지 않아서 {{domain}}을(를) 확인할 수 없습니다. 로그인하거나 Cloudflare 대시보드에서 직접 도메인을 Email Sending에 추가하세요.',
+  'emailSendingDomain.unavailable':
+    '설정 도구가 Cloudflare에서 {{domain}}을(를) 확인하지 못했습니다. 필요하면 Cloudflare 대시보드에서 도메인을 Email Sending에 추가하세요.',
+  'emailSendingDomain.unavailableDetail':
+    '설정 도구가 Cloudflare에서 {{domain}}을(를) 확인하지 못했습니다({{detail}}). 필요하면 Cloudflare 대시보드에서 도메인을 Email Sending에 추가하세요.',
+  'emailSendingDomain.checking': '발신 도메인을 확인하는 중...',
+  'emailSendingDomain.limits': '발송 한도: {{unit}}당 {{quota}}. 수신자 모드: {{mode}}.',
+  'emailSendingDomain.limitsModeOnly': '수신자 모드: {{mode}}.',
   'web.envDetail.emailCloudflareFromHint':
     'Cloudflare Email Service를 사용하는 경우 Cloudflare에 온보딩된 도메인의 주소여야 합니다.',
   'web.envDetail.emailCloudflareSettingsLink': 'Cloudflare Email Routing 설정',
