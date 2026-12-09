@@ -1,4 +1,4 @@
-import type { PreparedStatement } from '../db/adapter';
+import type { DatabaseAdapter, PreparedStatement } from '../db/adapter';
 import type { LogIcebergConfig, LogIcebergRemoteConfig } from './log-iceberg-config';
 import { logIcebergDigest, logIcebergGuard, type LogIcebergSqlGuard } from './log-iceberg-store';
 import { LOG_ICEBERG_DB_NOW } from './log-iceberg-lease';
@@ -7,6 +7,31 @@ export interface LogIcebergRetentionScope {
   tenantKey: string;
   sourceDataset: string;
 }
+/**
+ * Cutoff of a purge run: every row of the scope is "expired" (rows with no expiry included, see
+ * the planner's matchAll). A real cutoff is a clock reading, which never reaches this value.
+ */
+export const LOG_ICEBERG_PURGE_CUTOFF = Number.MAX_SAFE_INTEGER;
+
+/**
+ * Asks every retention job of a deleted tenant to purge its scope once (migration 003). Returns the
+ * number of scopes newly requested; a scope already requested or purged is left alone, so the call
+ * is idempotent and a purge never repeats. The job applies the request at its next clean start.
+ */
+export async function requestLogIcebergTenantPurge(
+  admin: Pick<DatabaseAdapter, 'execute'>,
+  config: Pick<LogIcebergRemoteConfig, 'tableUuid' | 'generation'>,
+  tenantKey: string
+): Promise<number> {
+  if (!tenantKey || tenantKey.length > 256) throw new Error('log_iceberg_retention_scope_invalid');
+  const result = await admin.execute(
+    `UPDATE log_iceberg_retention_jobs SET purge_state='requested',updated_at=${LOG_ICEBERG_DB_NOW}
+     WHERE table_uuid=? AND storage_generation=? AND tenant_key=? AND source_dataset!='system.snapshot_gc' AND purge_state='none'`,
+    [config.tableUuid, config.generation, tenantKey]
+  );
+  return result.rowsAffected;
+}
+
 export function logIcebergRetentionScopeId(
   config: Pick<LogIcebergRemoteConfig, 'tableUuid' | 'generation'>,
   scope: Pick<LogIcebergRetentionScope, 'tenantKey' | 'sourceDataset'>
