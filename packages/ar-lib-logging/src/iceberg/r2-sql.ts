@@ -68,7 +68,9 @@ async function readBounded(response: Response, maxBytes: number): Promise<string
     if (done) break;
     total += value.byteLength;
     if (total > maxBytes) {
-      await reader.cancel().catch(() => undefined);
+      // Not awaited: a cancel that never settles would hang the request (see catalog.ts).
+      void reader.cancel().catch(() => undefined);
+      reader.releaseLock();
       throw new R2SqlError('response_invalid');
     }
     chunks.push(value);
