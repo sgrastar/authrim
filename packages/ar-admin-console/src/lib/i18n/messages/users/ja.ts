@@ -173,5 +173,22 @@ export const jaUsers = {
 	'usr.d.edit.removeValue': '{name}の{index}番目の値を削除',
 	'usr.d.edit.noFields': '編集可能な属性スキーマがありません。',
 	'usr.d.edit.emailNotice':
-		'メールアドレスを変更すると、新しいアドレスは未確認になります。既存のアドレスを置き換える場合は、ログインセッションも終了します。'
+		'メールアドレスを変更すると、新しいアドレスは未確認になります。既存のアドレスを置き換える場合は、ログインセッションも終了します。',
+	'sess.page.desc':
+		'このテナントでサインインしているエンドユーザーのセッションです。終了はユーザーのページで行います。',
+	'sess.list.title': 'セッション',
+	'sess.search': 'ユーザー ID',
+	'sess.search.exact': '検索はユーザー ID の完全一致です。入力して Enter を押してください。',
+	'sess.filter.status': '状態',
+	'sess.status.active': 'サインイン中',
+	'sess.status.expired': '期限切れ',
+	'sess.status.all': 'すべて',
+	'sess.col.user': 'ユーザー',
+	'sess.noAccess': 'セッションを見る権限がありません。',
+	'sess.loadFailed': 'セッションを読み込めませんでした。',
+	'sess.empty': 'サインイン中のセッションはありません',
+	'sess.noMatch': '条件に合うセッションはありません',
+	'sess.noMatch.body':
+		'状態を変えるか、ユーザー ID を確かめてください。ユーザー ID は完全一致で検索します。',
+	'sess.moreFailed': '続きのセッションを読み込めませんでした。もう一度お試しください。'
 } as const;
