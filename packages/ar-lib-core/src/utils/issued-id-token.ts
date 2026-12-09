@@ -22,6 +22,10 @@ export const ISSUED_ID_TOKEN_ALGORITHMS: readonly OIDCSigningAlgorithm[] = OIDC_
  * cached RS256 JWKS it used before.
  */
 export async function getIssuedIDTokenKeys(env: Env, tenantId: string): Promise<JWK[]> {
+  // The same source signing uses. A port failure propagates: no other source stands in for it.
+  if (env.KEY_RUNTIME_PORTS) {
+    return (await env.KEY_RUNTIME_PORTS.getPublicKeys({ tenantId, set: 'oidc' })).keys;
+  }
   if (env.KEY_MANAGER) {
     const keyManager = env.KEY_MANAGER.get(env.KEY_MANAGER.idFromName(`${tenantId}-v3`));
     return await keyManager.getAllOIDCPublicKeysRpc();

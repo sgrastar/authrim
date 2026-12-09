@@ -21,6 +21,7 @@ import { isTokenRevoked } from './kv';
 import { extractDPoPProof, validateDPoPProof, isDPoPBoundToken, extractDPoPToken } from './dpop';
 import { buildIssuerUrl } from './issuer';
 import { createLogger } from './logger';
+import { readKeyVersionSignal } from './tenant-keys';
 import { getTenantIdFromContext } from '../middleware/request-context';
 import { getPresentedClientCertificateThumbprint } from './mtls';
 import {
@@ -181,10 +182,6 @@ function invalidateKeyManagerCache(tenantId: string): void {
   cachedKeyManagerKeysMap.delete(tenantId);
 }
 
-async function getKeyVersion(env: Env, tenantId: string): Promise<string> {
-  return (await env.AUTHRIM_CONFIG?.get(`v1:key-version:${tenantId}`).catch(() => null)) ?? '';
-}
-
 /**
  * Get public keys from KeyManager DO with caching
  *
@@ -202,7 +199,7 @@ async function getKeysFromKeyManager(
   forceRefresh = false
 ): Promise<Array<JWK & { kid?: string }> | null> {
   const now = Date.now();
-  const currentVersion = await getKeyVersion(env, tenantId);
+  const currentVersion = await readKeyVersionSignal(env, tenantId);
 
   // Check cache first (unless force refresh)
   const cached = cachedKeyManagerKeysMap.get(tenantId);
@@ -423,9 +420,49 @@ export async function introspectToken(
 
   let publicKey: CryptoKey | null = null;
 
+  // KEY_RUNTIME_PORTS: the port is the only key source (the one signing uses). It owns any read
+  // caching; neither the KeyManager nor PUBLIC_JWK_JSON stands in for a key it does not hold.
+  const keyPorts = request.env.KEY_RUNTIME_PORTS;
+  if (keyPorts) {
+    let portKeys: Array<JWK & { kid?: string }>;
+    try {
+      portKeys = (await keyPorts.getPublicKeys({ tenantId, set: 'rsa-signing' })).keys;
+    } catch {
+      // PII Protection: Don't log full error object
+      log.error('Failed to load verification key');
+      return {
+        valid: false,
+        error: {
+          error: 'server_error',
+          error_description: 'Failed to load verification key',
+          wwwAuthenticate: isDPoP ? 'DPoP' : 'Bearer',
+          statusCode: 500,
+        },
+      };
+    }
+    const portJwk = kid ? portKeys.find((k) => k.kid === kid) : portKeys[0];
+    if (!portJwk) {
+      // The token's key is not (or no longer) one of this tenant's keys
+      return {
+        valid: false,
+        error: {
+          error: 'invalid_token',
+          error_description: 'Invalid or expired token',
+          wwwAuthenticate: isDPoP ? 'DPoP error="invalid_token"' : 'Bearer error="invalid_token"',
+          statusCode: 401,
+        },
+      };
+    }
+    try {
+      publicKey = (await importJWK(portJwk, 'RS256')) as CryptoKey;
+    } catch {
+      log.warn('Failed to import JWK from KEY_RUNTIME_PORTS');
+    }
+  }
+
   // Try to fetch JWKS from KeyManager DO with caching (30-minute TTL)
   // This dramatically reduces DO calls under high load while maintaining security
-  let keys = await getKeysFromKeyManager(request.env, tenantId);
+  let keys = keyPorts ? null : await getKeysFromKeyManager(request.env, tenantId);
   if (keys && keys.length > 0) {
     // Find key by kid (key ID from JWT header)
     let jwk = kid ? keys.find((k) => k.kid === kid) : keys[0];
@@ -451,7 +488,7 @@ export async function introspectToken(
   }
 
   // Fallback to PUBLIC_JWK_JSON if KeyManager unavailable or failed
-  if (!publicKey) {
+  if (!publicKey && !keyPorts) {
     const publicJWKJson = request.env.PUBLIC_JWK_JSON;
     const keyId = request.env.KEY_ID || 'default';
 
