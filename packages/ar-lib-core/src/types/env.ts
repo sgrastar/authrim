@@ -20,6 +20,7 @@ import type { RuntimeDataPorts } from './runtime-data-ports';
 import type { AuditRuntimePorts } from './audit-runtime-ports';
 import type { EventRuntimePorts } from './event-runtime-ports';
 import type { VcRuntimePorts } from './vc-runtime-ports';
+import type { KeyRuntimePorts } from './key-runtime-ports';
 import type {
   AdminCredentialEligibilityServiceBinding,
   VCIssuerServiceBinding,
@@ -476,6 +477,8 @@ export interface Env extends LogIcebergSettingsEnv {
   AUTH_RUNTIME_PORTS?: AuthRuntimePorts;
   /** Optional HAIP / administrator-credential ports for non-Worker runtimes (absent on Cloudflare). */
   VC_RUNTIME_PORTS?: VcRuntimePorts;
+  /** Optional tenant key and secret reads for non-Worker runtimes (absent on Cloudflare). */
+  KEY_RUNTIME_PORTS?: KeyRuntimePorts;
   /** Setup-generated binding identity metadata; not a user-configurable backup option. */
   AUTHRIM_FIXED_DATABASE_IDS?: string;
   // D1 Databases
