@@ -33,6 +33,7 @@ import {
   type LogIcebergCatalogEnv,
 } from './log-iceberg-catalog';
 import { LOG_ICEBERG_DB_NOW } from './log-iceberg-lease';
+import { LOG_ICEBERG_PURGE_CUTOFF } from './log-iceberg-retention-scope';
 import { logIcebergDigest } from './log-iceberg-store';
 import { listCapturingTenantBackupTenantKeys } from './tenant-portability/r2-generation-retention';
 
@@ -82,6 +83,8 @@ function scanScope(input: Input) {
     sourceDatasets: [input.retention?.sourceDataset ?? 'pii.pii_log'],
     ...(input.retention ? {} : { subjectIds: [input.subjectId] }),
     nowMs: input.retention?.cutoff ?? 0,
+    // A purge run (unbounded cutoff) takes every row of the scope, rows with no expiry included.
+    ...(input.retention?.cutoff === LOG_ICEBERG_PURGE_CUTOFF ? { matchAll: true } : {}),
   };
 }
 type Result = Awaited<ReturnType<LogIcebergPhysicalErasurePort['step']>>;

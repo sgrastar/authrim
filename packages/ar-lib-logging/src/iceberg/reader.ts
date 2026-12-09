@@ -279,6 +279,11 @@ export interface SnapshotScanCursor {
 export interface SnapshotPageOptions extends SnapshotReadOptions {
   pageSize?: number;
   cursor?: SnapshotScanCursor;
+  /**
+   * Tenant purge (expiry plans only): every row of the scope matches, including rows with no
+   * expiry. nowMs is then irrelevant to the match.
+   */
+  matchAll?: boolean;
 }
 export interface SnapshotPageResult extends SnapshotReadResult {
   complete: boolean;
@@ -1544,6 +1549,7 @@ export async function planSnapshotRowDeletePage(
   options: SnapshotPageOptions,
   kind: 'expired' | 'subject'
 ): Promise<SnapshotRowDeletePage> {
+  if (options.matchAll && kind !== 'expired') throw new Error('Invalid purge scope');
   if (
     kind === 'subject' &&
     (!options.subjectIds ||
@@ -1584,7 +1590,12 @@ async function planRowPositions(
     planRows: true,
     includeDeletedRows,
     visitRow: (row, path, position, entry) => {
-      if (kind === 'expired' && (row.expires_at === null || row.expires_at > options.nowMs)) return;
+      if (
+        kind === 'expired' &&
+        !options.matchAll &&
+        (row.expires_at === null || row.expires_at > options.nowMs)
+      )
+        return;
       deletes.push({
         filePath: path,
         pos: position.toString(),
