@@ -195,10 +195,29 @@ function upsertSentinelQuery(input: {
  * (so the fresh-install baseline can never be applied to an existing database).
  */
 function assertDraftAppendHistoryPrefix(
-  base: ReadonlyArray<{ path: string; checksum: string }>,
+  base: ReadonlyArray<{
+    path: string;
+    checksum: string;
+    supersedes?: ReadonlyArray<{ path: string; checksum: string }>;
+  }>,
   executable: ReadonlyArray<{ path: string }>,
-  history: ReadonlyMap<string, { checksum: string }>
+  recordedHistory: ReadonlyMap<string, { checksum: string }>
 ): void {
+  // A database that ran the drafts a base file later superseded holds those rows instead of (or
+  // beside) the base file. When every one of them is recorded with its checksum, they are read as
+  // the base file. A partial run is left as it is and refused below as an unexpected file.
+  const history = new Map(recordedHistory);
+  for (const file of base) {
+    const superseded = file.supersedes ?? [];
+    if (
+      superseded.length === 0 ||
+      !superseded.every((source) => history.get(source.path)?.checksum === source.checksum)
+    ) {
+      continue;
+    }
+    for (const source of superseded) history.delete(source.path);
+    if (!history.has(file.path)) history.set(file.path, { checksum: file.checksum });
+  }
   const indexByPath = new Map(base.map((file, index) => [file.path, index]));
   for (const [filename, applied] of history) {
     const index = indexByPath.get(filename);

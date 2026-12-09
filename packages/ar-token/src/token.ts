@@ -123,6 +123,9 @@ import {
   validateClientCertificateBinding,
   getPresentedClientCertificateThumbprint,
   setBoundedMapEntry,
+  createSigningKeyCache,
+  getRs256VerificationKeyFromPorts,
+  getTenantSigningKey,
   resolveAccountDataContextFromHono,
   recordDeviceSecretRouteHint,
   resolveDeviceSecretRouteHint,
@@ -1637,17 +1640,12 @@ type AccessTokenScopedPermission = {
 // - Private key remains in Worker memory (same security boundary as DO)
 // - TTL limits exposure window if key is rotated
 // - KV version check detects cross-worker emergency rotations
-const signingKeyCache = new Map<
-  string,
-  {
-    privateKey: CryptoKey;
-    kid: string;
-    timestamp: number;
-    version: string;
-  }
->();
 const KEY_CACHE_TTL = 30 * 60 * 1000; // 30 minutes - safe with 24h rotation overlap
 const MAX_TENANT_KEY_CACHE_ENTRIES = 128;
+const signingKeyCache = createSigningKeyCache({
+  ttlMs: KEY_CACHE_TTL,
+  maxEntries: MAX_TENANT_KEY_CACHE_ENTRIES,
+});
 
 // ===== JWKS (Public Key) Caching for Refresh Token Verification =====
 // Per-tenant Map cache for JWKS (avoids KeyManager DO hop on every refresh token request)
@@ -1721,6 +1719,14 @@ async function getVerificationKeyFromJWKS(
   tenantId: string,
   kid?: string
 ): Promise<CryptoKey> {
+  // The same source signing uses. Neither PUBLIC_JWK_JSON nor the KeyManager stands in for it.
+  if (env.KEY_RUNTIME_PORTS) {
+    return getRs256VerificationKeyFromPorts(env.KEY_RUNTIME_PORTS, tenantId, {
+      kid,
+      importPublicKey: async (jwk, algorithm) => (await importJWK(jwk, algorithm)) as CryptoKey,
+    });
+  }
+
   const now = Date.now();
   let cachedJWKS = cachedJWKSMap.get(tenantId) ?? null;
 
@@ -1907,92 +1913,34 @@ interface AuthCodeStoreResponse {
  * @param env - Environment bindings
  * @param expectedKid - Optional kid from incoming token. If provided and matches cache, skip TTL check.
  */
-async function getSigningKeyFromKeyManager(
+function getSigningKeyFromKeyManager(
   env: Env,
   tenantId: string,
   expectedKid?: string,
   algorithm: OIDCSigningAlgorithm = 'RS256'
 ): Promise<{ privateKey: CryptoKey; kid: string }> {
-  const now = Date.now();
-  const cacheKey = `${tenantId}:${algorithm}`;
-  const cached = signingKeyCache.get(cacheKey);
-
-  // Check cache with kid mismatch logic + KV version check
-  if (cached) {
-    const ttlValid = now - cached.timestamp < KEY_CACHE_TTL;
-
-    // Case 1: expectedKid provided and matches cache → verify KV version before returning
-    if (expectedKid && cached.kid === expectedKid) {
-      const currentVersion =
-        (await env.AUTHRIM_CONFIG?.get(`v1:key-version:${tenantId}`).catch(() => null)) ?? '';
-      if (currentVersion === cached.version) {
-        return { privateKey: cached.privateKey, kid: cached.kid };
-      }
-      // Version mismatch: fall through to refresh
-    }
-
-    // Case 2: No expectedKid but TTL valid → verify KV version before returning
-    if (!expectedKid && ttlValid) {
-      const currentVersion =
-        (await env.AUTHRIM_CONFIG?.get(`v1:key-version:${tenantId}`).catch(() => null)) ?? '';
-      if (currentVersion === cached.version) {
-        return { privateKey: cached.privateKey, kid: cached.kid };
-      }
-      // Version mismatch: fall through to refresh
-    }
-
-    // Case 3: expectedKid provided but doesn't match → need to fetch new key (key rotation)
-    // Case 4: TTL expired → need to refresh cache
-    // Both cases fall through to fetch from DO
-  }
-
-  // Cache miss: fetch from per-tenant KeyManager DO
-  if (!env.KEY_MANAGER) {
-    throw new Error('KEY_MANAGER binding not available');
-  }
-
-  const keyManagerId = env.KEY_MANAGER.idFromName(`${tenantId}-v3`);
-  const keyManager = env.KEY_MANAGER.get(keyManagerId);
-
-  // Try to get active key via RPC
-  let keyData =
-    algorithm === 'RS256'
-      ? await keyManager.getActiveKeyWithPrivateRpc()
-      : await keyManager.getActiveOIDCSigningKeyWithPrivateRpc(algorithm);
-
-  if (!keyData && algorithm === 'RS256') {
-    // No active key, generate and activate one
-    moduleLogger.info('No active signing key found, generating new key', {
-      action: 'KeyManager',
-      tenantId,
-    });
-    keyData = await keyManager.rotateKeysWithPrivateRpc();
-    moduleLogger.info('Generated new signing key', { kid: keyData.kid, action: 'KeyManager' });
-  }
-
-  // Import private key (expensive operation: 5-7ms)
-  if (!keyData) {
-    throw new Error('OIDC signing key is unavailable');
-  }
-  const privateKey = await importPKCS8(keyData.privatePEM, algorithm);
-
-  // Fetch current version for cache coherence
-  const version =
-    (await env.AUTHRIM_CONFIG?.get(`v1:key-version:${tenantId}`).catch(() => null)) ?? '';
-
-  setBoundedMapEntry(
-    signingKeyCache,
-    cacheKey,
-    { privateKey, kid: keyData.kid, timestamp: now, version },
-    MAX_TENANT_KEY_CACHE_ENTRIES
-  );
-  moduleLogger.debug('Signing key cached', {
-    kid: keyData.kid,
-    ttlMs: KEY_CACHE_TTL,
-    action: 'KeyManager',
+  return getTenantSigningKey(env, tenantId, {
+    cache: signingKeyCache,
+    keyManagerRead: 'active-or-rotate',
+    algorithm,
+    expectedKid,
+    importPrivateKey: importPKCS8,
+    hooks: {
+      beforeGenerate: () =>
+        moduleLogger.info('No active signing key found, generating new key', {
+          action: 'KeyManager',
+          tenantId,
+        }),
+      afterGenerate: (kid) =>
+        moduleLogger.info('Generated new signing key', { kid, action: 'KeyManager' }),
+      afterCache: (kid) =>
+        moduleLogger.debug('Signing key cached', {
+          kid,
+          ttlMs: KEY_CACHE_TTL,
+          action: 'KeyManager',
+        }),
+    },
   });
-
-  return { privateKey, kid: keyData.kid };
 }
 
 async function createClientIDToken(

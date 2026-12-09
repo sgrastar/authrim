@@ -16,6 +16,8 @@ export interface LogIcebergCatalogEnv extends LogIcebergRuntimeEnv {
   LOG_ARCHIVE_COLD_R2_SQL_READ_TOKEN?: string;
 }
 
+export const LOG_ICEBERG_CATALOG_MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
+
 /** Secrets stay in the server; a fresh REST load is required for each source-delete boundary. */
 export function createLogIcebergCatalog(
   env: LogIcebergCatalogEnv,
@@ -33,6 +35,9 @@ export function createLogIcebergCatalog(
     table: config.table,
     bucketName: config.bucket,
     token,
+    // Pipeline tables gain a snapshot per provider commit, so table metadata outgrows the 2 MiB
+    // default within weeks. Use the largest limit the catalog client accepts.
+    maxResponseBytes: LOG_ICEBERG_CATALOG_MAX_RESPONSE_BYTES,
   });
 }
 

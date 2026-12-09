@@ -25,6 +25,7 @@ import {
   queryD1Rows,
   runD1Migrations,
   shouldRefreshD1OAuthCredential,
+  findUnsatisfiedRequiredMigrationFiles,
   verifyD1AppliedMigrationFiles,
 } from '../core/cloudflare.js';
 import {
@@ -691,6 +692,97 @@ describe('D1 migration history safety', () => {
         ).resolves.toMatchObject({ success: false });
         expect(executed).toHaveLength(0);
       });
+    });
+
+    it('lets the runner go on when a required file is held as its superseded drafts', () => {
+      const required = [
+        {
+          path: '002_consolidated.sql',
+          checksum: 'c'.repeat(64),
+          supersedes: [
+            { path: '003_old_a.sql', checksum: 'a'.repeat(64) },
+            { path: '004_old_b.sql', checksum: 'b'.repeat(64) },
+          ],
+        },
+      ];
+      const pending = { filename: '002_consolidated.sql', status: 'pending' as const };
+      const orphaned = (filename: string, appliedChecksum: string) => ({
+        filename,
+        status: 'orphaned' as const,
+        appliedChecksum,
+      });
+      const both = [
+        orphaned('003_old_a.sql', 'a'.repeat(64)),
+        orphaned('004_old_b.sql', 'b'.repeat(64)),
+      ];
+      const unsatisfied = (migrations: unknown[], files = required) =>
+        findUnsatisfiedRequiredMigrationFiles(
+          migrations as Parameters<typeof findUnsatisfiedRequiredMigrationFiles>[0],
+          files
+        );
+      expect(unsatisfied([pending, ...both])).toEqual([]);
+      expect(unsatisfied([pending, both[0]])).toEqual(['002_consolidated.sql']);
+      expect(unsatisfied([pending, both[0], orphaned('004_old_b.sql', 'd'.repeat(64))])).toEqual([
+        '002_consolidated.sql',
+      ]);
+      // Without `supersedes` the file itself must be applied, as before.
+      expect(
+        unsatisfied(
+          [pending, ...both],
+          [{ path: required[0]!.path, checksum: required[0]!.checksum }]
+        )
+      ).toEqual(['002_consolidated.sql']);
+      // A row of the file itself with another checksum is never accepted through its drafts.
+      expect(
+        unsatisfied([
+          { filename: '002_consolidated.sql', status: 'changed', appliedChecksum: 'e'.repeat(64) },
+          ...both,
+        ])
+      ).toEqual(['002_consolidated.sql']);
+      expect(
+        unsatisfied([
+          { filename: '002_consolidated.sql', status: 'applied', appliedChecksum: 'c'.repeat(64) },
+        ])
+      ).toEqual([]);
+    });
+
+    it('accepts a consolidated file whose superseded drafts are all recorded', async () => {
+      const executed: string[] = [];
+      const draftA = { filename: '003_old_a.sql', checksum: 'a'.repeat(64) };
+      const draftB = { filename: '004_old_b.sql', checksum: 'b'.repeat(64) };
+      const required = [
+        {
+          path: '002_consolidated.sql',
+          checksum: 'c'.repeat(64),
+          supersedes: [
+            { path: draftA.filename, checksum: draftA.checksum },
+            { path: draftB.filename, checksum: draftB.checksum },
+          ],
+        },
+      ];
+      mockHistory([draftA, draftB], executed);
+      await expect(verifyD1AppliedMigrationFiles('test-db', required)).resolves.toEqual({
+        success: true,
+      });
+      // One draft missing, or recorded with another checksum: not evidence.
+      mockHistory([draftA], executed);
+      await expect(verifyD1AppliedMigrationFiles('test-db', required)).resolves.toMatchObject({
+        success: false,
+        error: expect.stringContaining('002_consolidated.sql'),
+      });
+      mockHistory([draftA, { ...draftB, checksum: 'd'.repeat(64) }], executed);
+      await expect(verifyD1AppliedMigrationFiles('test-db', required)).resolves.toMatchObject({
+        success: false,
+      });
+      // The consolidated file recorded with another checksum is a mismatch even with the drafts.
+      mockHistory(
+        [{ filename: '002_consolidated.sql', checksum: 'e'.repeat(64) }, draftA, draftB],
+        executed
+      );
+      await expect(verifyD1AppliedMigrationFiles('test-db', required)).resolves.toMatchObject({
+        success: false,
+      });
+      expect(executed).toHaveLength(0);
     });
 
     it('refuses a database whose recorded tail differs from the draft', async () => {

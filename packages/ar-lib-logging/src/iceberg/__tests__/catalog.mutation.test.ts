@@ -302,6 +302,36 @@ describe('reading responses', () => {
     expect(fine.releaseLock).toHaveBeenCalledTimes(1);
   });
 
+  it('refuses an over-limit response even when cancelling its body never settles', async () => {
+    const encode = (text: string) => new TextEncoder().encode(text);
+    const streamed = fake({ chunks: [encode('x'.repeat(60)), encode('y'.repeat(60))] });
+    streamed.cancel.mockImplementation(() => new Promise<undefined>(() => undefined));
+    const failure = await catalogWith(
+      (url) => (url.includes('/v1/config?') ? streamed.response : Response.json({})),
+      { maxResponseBytes: 100 }
+    )
+      .catalog.loadTable()
+      .catch((error: unknown) => error);
+    expect((failure as Error).cause).toMatchObject({ message: 'Catalog response exceeds limit' });
+    expect(streamed.cancel).toHaveBeenCalledTimes(1);
+    expect(streamed.releaseLock).toHaveBeenCalledTimes(1);
+  });
+
+  it('reports a failed status even when cancelling its body never settles or rejects', async () => {
+    for (const settle of [
+      () => new Promise<undefined>(() => undefined),
+      () => Promise.reject(new Error('cancel failed')),
+    ]) {
+      const failed = fake({ status: 500, ok: false, chunks: [] });
+      failed.cancel.mockImplementation(settle);
+      const { catalog } = catalogWith((url) =>
+        url.includes('/v1/config?') ? Response.json({}) : failed.response
+      );
+      await expect(catalog.loadTable()).rejects.toThrow('Iceberg catalog HTTP 500');
+      expect(failed.cancel).toHaveBeenCalledTimes(1);
+    }
+  });
+
   it('refuses text that is not strict UTF-8, and keeps a byte order mark that JSON cannot parse', async () => {
     const config = (bytes: Uint8Array) =>
       catalogWith((url) =>

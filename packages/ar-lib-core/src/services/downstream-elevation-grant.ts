@@ -16,6 +16,10 @@ import {
 } from '../repositories/admin/admin-approval-request';
 import { isElevationGrantBindingIntact } from './approval-scope-binding';
 import { createAccessToken, importPrivateKeyFromPEM } from '../utils/jwt';
+import {
+  createSigningKeyCache,
+  getTenantSigningKey as getSharedTenantSigningKey,
+} from '../utils/tenant-keys';
 import { parseToken } from '../utils/jwt';
 
 export const ELEVATION_GRANT_SUBJECT_TOKEN_TYPE = 'urn:authrim:token-type:elevation-grant';
@@ -24,15 +28,11 @@ export const ELEVATION_GRANT_SUBJECT_TOKEN_USE = 'elevation_grant_subject';
 
 const SIGNING_KEY_CACHE_TTL_MS = 30 * 60 * 1000;
 
-const signingKeyCache = new Map<
-  string,
-  {
-    privateKey: CryptoKey;
-    kid: string;
-    version: string;
-    cachedAt: number;
-  }
->();
+// Unbounded, as this cache has always been
+const signingKeyCache = createSigningKeyCache({
+  ttlMs: SIGNING_KEY_CACHE_TTL_MS,
+  maxEntries: Number.MAX_SAFE_INTEGER,
+});
 
 export interface DownstreamGrantAuthorizationDetail {
   type: typeof DOWNSTREAM_GRANT_AUTHORIZATION_DETAIL_TYPE;
@@ -331,51 +331,19 @@ function findDownstreamGrantAuthorizationDetail(value: unknown): Record<string, 
   );
 }
 
-async function getTenantSigningKey(
+function getTenantSigningKey(
   env: Env,
   tenantId: string,
   expectedKid?: string
 ): Promise<{ privateKey: CryptoKey; kid: string }> {
-  const now = Date.now();
-  const cached = signingKeyCache.get(tenantId);
-
-  if (cached) {
-    const ttlValid = now - cached.cachedAt < SIGNING_KEY_CACHE_TTL_MS;
-    const currentVersion =
-      (await env.AUTHRIM_CONFIG?.get(`v1:key-version:${tenantId}`).catch(() => null)) ?? '';
-
-    if (expectedKid && cached.kid === expectedKid && currentVersion === cached.version) {
-      return { privateKey: cached.privateKey, kid: cached.kid };
-    }
-
-    if (!expectedKid && ttlValid && currentVersion === cached.version) {
-      return { privateKey: cached.privateKey, kid: cached.kid };
-    }
-  }
-
-  if (!env.KEY_MANAGER) {
-    throw new Error('KEY_MANAGER binding not available');
-  }
-  const keyManagerId = env.KEY_MANAGER.idFromName(`${tenantId}-v3`);
-  const keyManager = env.KEY_MANAGER.get(keyManagerId);
-  let keyData = await keyManager.getActiveKeyWithPrivateRpc();
-
-  if (!keyData) {
-    keyData = await keyManager.rotateKeysWithPrivateRpc();
-  }
-
-  const privateKey = await importPrivateKeyFromPEM(keyData.privatePEM);
-  const version =
-    (await env.AUTHRIM_CONFIG?.get(`v1:key-version:${tenantId}`).catch(() => null)) ?? '';
-
-  signingKeyCache.set(tenantId, {
-    privateKey,
-    kid: keyData.kid,
-    version,
-    cachedAt: now,
+  return getSharedTenantSigningKey(env, tenantId, {
+    cache: signingKeyCache,
+    keyManagerRead: 'active-or-rotate',
+    algorithm: 'RS256',
+    expectedKid,
+    importPrivateKey: (pem) => importPrivateKeyFromPEM(pem),
+    readVersionSignalWheneverCached: true,
   });
-
-  return { privateKey, kid: keyData.kid };
 }
 
 export function buildDownstreamGrantAuthorizationDetail(
