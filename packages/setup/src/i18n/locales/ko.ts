@@ -1282,6 +1282,41 @@ const ko: Translations = {
   'emailSendingDomain.checking': '발신 도메인을 확인하는 중...',
   'emailSendingDomain.limits': '발송 한도: {{unit}}당 {{quota}}. 수신자 모드: {{mode}}.',
   'emailSendingDomain.limitsModeOnly': '수신자 모드: {{mode}}.',
+  'customDomainCheck.checking': '사용자 지정 도메인을 확인하는 중...',
+  'customDomainCheck.attached':
+    '{{hostname}}은(는) {{worker}}에 연결되어 있으며 인증서가 활성 상태입니다.',
+  'customDomainCheck.attachedCertificatePending':
+    '{{hostname}}은(는) {{worker}}에 연결되어 있지만 인증서가 아직 활성화되지 않았습니다. Cloudflare가 발급을 마칠 때까지 HTTPS 경고가 표시될 수 있습니다.',
+  'customDomainCheck.attachedCertificateMissing':
+    '{{hostname}}은(는) {{worker}}에 연결되어 있지만 이 호스트 이름을 포함하는 에지 인증서가 없습니다. Cloudflare 대시보드에서 영역의 SSL/TLS > 에지 인증서를 확인하세요.',
+  'customDomainCheck.attachedCertificateUnknown':
+    '{{hostname}}은(는) {{worker}}에 연결되어 있습니다. 인증서 상태는 읽을 수 없었습니다.',
+  'customDomainCheck.available':
+    '{{hostname}}은(는) {{worker}}에 연결할 수 있으며, 활성 인증서가 이미 이 호스트 이름을 포함합니다.',
+  'customDomainCheck.availableCertificatePending':
+    '{{hostname}}은(는) {{worker}}에 연결할 수 있습니다. 이 호스트 이름을 포함하는 인증서가 아직 활성화되지 않아 처음에는 HTTPS 경고가 표시될 수 있습니다.',
+  'customDomainCheck.availableCertificateOnAttach':
+    '{{hostname}}은(는) {{worker}}에 연결할 수 있습니다. 인증서는 연결할 때 Cloudflare가 발급하며 몇 분 정도 걸릴 수 있습니다.',
+  'customDomainCheck.availableCertificateUnknown':
+    '{{hostname}}은(는) {{worker}}에 연결할 수 있습니다. 인증서 상태는 읽을 수 없었습니다.',
+  'customDomainCheck.attachedElsewhere':
+    '{{hostname}}은(는) 다른 Worker({{other}})에 연결되어 있어 {{worker}}에 연결하는 작업이 실패할 가능성이 높습니다. 먼저 Cloudflare 대시보드에서 {{other}}와의 연결을 해제하거나 다른 호스트 이름을 사용하세요.',
+  'customDomainCheck.configConflict':
+    '설정에서 {{hostname}}이(가) {{worker}}와 {{other}} 모두에 지정되어 있습니다. 하나의 호스트 이름은 하나의 Worker의 사용자 지정 도메인만 될 수 있으므로 둘 중 하나의 배포가 실패할 가능성이 높습니다. 서로 다른 호스트 이름을 사용하세요.',
+  'customDomainCheck.dnsConflict':
+    '{{hostname}}에는 Worker 사용자 지정 도메인이 아닌 DNS 레코드({{types}})가 이미 있어 {{worker}}에 연결하는 작업이 실패할 가능성이 높습니다. 설정은 이 레코드를 교체하지 않습니다. 먼저 Cloudflare 대시보드에서 삭제하거나 다른 호스트 이름을 사용하세요.',
+  'customDomainCheck.zoneNotFound':
+    '이 Cloudflare 계정에 {{hostname}}의 영역이 없어 {{worker}}에 연결할 수 없습니다. 먼저 도메인을 이 계정에 추가하세요.',
+  'customDomainCheck.zoneNotActive':
+    '영역 {{zone}}이(가) 아직 활성 상태가 아니어서 {{hostname}}으로 {{worker}}를 제공할 수 없습니다. 먼저 네임서버 전환을 완료하세요.',
+  'customDomainCheck.forbidden':
+    '로그인한 Cloudflare 자격 증명으로는 영역, DNS 레코드 또는 Worker 도메인을 읽을 수 없어 {{hostname}}을(를) 확인하지 못했습니다.',
+  'customDomainCheck.notSignedIn':
+    '설정이 Cloudflare에 로그인되어 있지 않아 {{hostname}}을(를) 확인하지 못했습니다.',
+  'customDomainCheck.unavailable':
+    '설정이 Cloudflare에서 {{hostname}}을(를) 확인하지 못했습니다. 배포는 계속됩니다.',
+  'customDomainCheck.unavailableDetail':
+    '설정이 Cloudflare에서 {{hostname}}을(를) 확인하지 못했습니다({{detail}}). 배포는 계속됩니다.',
   'web.envDetail.emailCloudflareFromHint':
     'Cloudflare Email Service를 사용하는 경우 Cloudflare에 온보딩된 도메인의 주소여야 합니다.',
   'web.envDetail.emailCloudflareSettingsLink': 'Cloudflare Email Routing 설정',

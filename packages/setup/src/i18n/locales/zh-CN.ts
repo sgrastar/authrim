@@ -1244,6 +1244,38 @@ const zhCN: Translations = {
   'emailSendingDomain.checking': '正在检查发送域名...',
   'emailSendingDomain.limits': '发送配额：每{{unit}} {{quota}} 封。收件人模式：{{mode}}。',
   'emailSendingDomain.limitsModeOnly': '收件人模式：{{mode}}。',
+  'customDomainCheck.checking': '正在检查自定义域名...',
+  'customDomainCheck.attached': '{{hostname}} 已连接到 {{worker}}，证书处于有效状态。',
+  'customDomainCheck.attachedCertificatePending':
+    '{{hostname}} 已连接到 {{worker}}，但证书尚未生效。在 Cloudflare 完成签发之前，可能会出现 HTTPS 警告。',
+  'customDomainCheck.attachedCertificateMissing':
+    '{{hostname}} 已连接到 {{worker}}，但没有边缘证书覆盖该主机名。请在 Cloudflare 仪表板中检查该区域的 SSL/TLS > 边缘证书。',
+  'customDomainCheck.attachedCertificateUnknown':
+    '{{hostname}} 已连接到 {{worker}}。无法读取证书状态。',
+  'customDomainCheck.available':
+    '{{hostname}} 可以连接到 {{worker}}，并且已有有效证书覆盖该主机名。',
+  'customDomainCheck.availableCertificatePending':
+    '{{hostname}} 可以连接到 {{worker}}。覆盖该主机名的证书尚未生效，因此一开始可能会出现 HTTPS 警告。',
+  'customDomainCheck.availableCertificateOnAttach':
+    '{{hostname}} 可以连接到 {{worker}}。Cloudflare 会在连接域名时签发证书，可能需要几分钟。',
+  'customDomainCheck.availableCertificateUnknown':
+    '{{hostname}} 可以连接到 {{worker}}。无法读取证书状态。',
+  'customDomainCheck.attachedElsewhere':
+    '{{hostname}} 已连接到另一个 Worker（{{other}}），因此连接到 {{worker}} 很可能会失败。请先在 Cloudflare 仪表板中将其从 {{other}} 断开，或使用其他主机名。',
+  'customDomainCheck.configConflict':
+    '配置将 {{hostname}} 同时分配给了 {{worker}} 和 {{other}}。一个主机名只能作为一个 Worker 的自定义域名，因此其中一个部署很可能会失败。请为它们使用不同的主机名。',
+  'customDomainCheck.dnsConflict':
+    '{{hostname}} 已有不属于 Worker 自定义域名的 DNS 记录（{{types}}），因此连接到 {{worker}} 很可能会失败。安装程序不会替换这些记录：请先在 Cloudflare 仪表板中删除，或使用其他主机名。',
+  'customDomainCheck.zoneNotFound':
+    '此 Cloudflare 账户中没有 {{hostname}} 的区域，因此无法连接到 {{worker}}。请先将该域名添加到此账户。',
+  'customDomainCheck.zoneNotActive':
+    '区域 {{zone}} 尚未激活，因此 {{hostname}} 无法为 {{worker}} 提供服务。请先完成名称服务器的切换。',
+  'customDomainCheck.forbidden':
+    '当前登录的 Cloudflare 凭据无法读取区域、其 DNS 记录或 Worker 域名，因此无法检查 {{hostname}}。',
+  'customDomainCheck.notSignedIn': '安装程序尚未登录 Cloudflare，因此无法检查 {{hostname}}。',
+  'customDomainCheck.unavailable': '安装程序无法在 Cloudflare 中检查 {{hostname}}。部署将继续。',
+  'customDomainCheck.unavailableDetail':
+    '安装程序无法在 Cloudflare 中检查 {{hostname}}（{{detail}}）。部署将继续。',
   'web.envDetail.emailCloudflareFromHint':
     '使用 Cloudflare Email Service 时，必须使用已接入 Cloudflare 的域名地址。',
   'web.envDetail.emailCloudflareSettingsLink': 'Cloudflare Email Routing 设置',

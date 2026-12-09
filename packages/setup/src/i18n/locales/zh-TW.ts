@@ -1243,6 +1243,38 @@ const zhTW: Translations = {
   'emailSendingDomain.checking': '正在檢查寄送網域...',
   'emailSendingDomain.limits': '寄送配額：每{{unit}} {{quota}} 封。收件者模式：{{mode}}。',
   'emailSendingDomain.limitsModeOnly': '收件者模式：{{mode}}。',
+  'customDomainCheck.checking': '正在檢查自訂網域...',
+  'customDomainCheck.attached': '{{hostname}} 已連接到 {{worker}}，憑證為有效狀態。',
+  'customDomainCheck.attachedCertificatePending':
+    '{{hostname}} 已連接到 {{worker}}，但憑證尚未生效。在 Cloudflare 完成簽發之前，可能會出現 HTTPS 警告。',
+  'customDomainCheck.attachedCertificateMissing':
+    '{{hostname}} 已連接到 {{worker}}，但沒有邊緣憑證涵蓋此主機名稱。請在 Cloudflare 儀表板中檢查該區域的 SSL/TLS > 邊緣憑證。',
+  'customDomainCheck.attachedCertificateUnknown':
+    '{{hostname}} 已連接到 {{worker}}。無法讀取憑證狀態。',
+  'customDomainCheck.available':
+    '{{hostname}} 可以連接到 {{worker}}，且已有有效憑證涵蓋此主機名稱。',
+  'customDomainCheck.availableCertificatePending':
+    '{{hostname}} 可以連接到 {{worker}}。涵蓋此主機名稱的憑證尚未生效，因此一開始可能會出現 HTTPS 警告。',
+  'customDomainCheck.availableCertificateOnAttach':
+    '{{hostname}} 可以連接到 {{worker}}。Cloudflare 會在連接網域時簽發憑證，可能需要幾分鐘。',
+  'customDomainCheck.availableCertificateUnknown':
+    '{{hostname}} 可以連接到 {{worker}}。無法讀取憑證狀態。',
+  'customDomainCheck.attachedElsewhere':
+    '{{hostname}} 已連接到另一個 Worker（{{other}}），因此連接到 {{worker}} 很可能會失敗。請先在 Cloudflare 儀表板中將其從 {{other}} 中斷連接，或使用其他主機名稱。',
+  'customDomainCheck.configConflict':
+    '設定將 {{hostname}} 同時指派給了 {{worker}} 和 {{other}}。一個主機名稱只能作為一個 Worker 的自訂網域，因此其中一個部署很可能會失敗。請為它們使用不同的主機名稱。',
+  'customDomainCheck.dnsConflict':
+    '{{hostname}} 已有不屬於 Worker 自訂網域的 DNS 記錄（{{types}}），因此連接到 {{worker}} 很可能會失敗。安裝程式不會取代這些記錄：請先在 Cloudflare 儀表板中刪除，或使用其他主機名稱。',
+  'customDomainCheck.zoneNotFound':
+    '此 Cloudflare 帳戶中沒有 {{hostname}} 的區域，因此無法連接到 {{worker}}。請先將該網域新增到此帳戶。',
+  'customDomainCheck.zoneNotActive':
+    '區域 {{zone}} 尚未啟用，因此 {{hostname}} 無法為 {{worker}} 提供服務。請先完成名稱伺服器的切換。',
+  'customDomainCheck.forbidden':
+    '目前登入的 Cloudflare 憑證無法讀取區域、其 DNS 記錄或 Worker 網域，因此無法檢查 {{hostname}}。',
+  'customDomainCheck.notSignedIn': '安裝程式尚未登入 Cloudflare，因此無法檢查 {{hostname}}。',
+  'customDomainCheck.unavailable': '安裝程式無法在 Cloudflare 中檢查 {{hostname}}。部署將繼續。',
+  'customDomainCheck.unavailableDetail':
+    '安裝程式無法在 Cloudflare 中檢查 {{hostname}}（{{detail}}）。部署將繼續。',
   'web.envDetail.emailCloudflareFromHint':
     '使用 Cloudflare Email Service 時，必須使用已接入 Cloudflare 的網域地址。',
   'web.envDetail.emailCloudflareSettingsLink': 'Cloudflare Email Routing 設定',

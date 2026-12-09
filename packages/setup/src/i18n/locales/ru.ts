@@ -1309,6 +1309,40 @@ const ru: Translations = {
   'emailSendingDomain.limits':
     'Квота отправки: {{quota}} за {{unit}}. Режим получателей: {{mode}}.',
   'emailSendingDomain.limitsModeOnly': 'Режим получателей: {{mode}}.',
+  'customDomainCheck.checking': 'Проверка пользовательских доменов...',
+  'customDomainCheck.attached': '{{hostname}} подключён к {{worker}}, сертификат активен.',
+  'customDomainCheck.attachedCertificatePending':
+    '{{hostname}} подключён к {{worker}}, но сертификат ещё не активен. Пока Cloudflare не завершит выпуск, могут появляться предупреждения HTTPS.',
+  'customDomainCheck.attachedCertificateMissing':
+    '{{hostname}} подключён к {{worker}}, но ни один пограничный сертификат его не покрывает. Проверьте раздел SSL/TLS > Edge Certificates зоны в панели Cloudflare.',
+  'customDomainCheck.attachedCertificateUnknown':
+    '{{hostname}} подключён к {{worker}}. Не удалось прочитать состояние сертификата.',
+  'customDomainCheck.available':
+    '{{hostname}} можно подключить к {{worker}}, и активный сертификат уже покрывает это имя.',
+  'customDomainCheck.availableCertificatePending':
+    '{{hostname}} можно подключить к {{worker}}. Сертификат, покрывающий это имя, ещё не активен, поэтому сначала могут появляться предупреждения HTTPS.',
+  'customDomainCheck.availableCertificateOnAttach':
+    '{{hostname}} можно подключить к {{worker}}. Cloudflare выпускает сертификат при подключении домена; это может занять несколько минут.',
+  'customDomainCheck.availableCertificateUnknown':
+    '{{hostname}} можно подключить к {{worker}}. Не удалось прочитать состояние сертификата.',
+  'customDomainCheck.attachedElsewhere':
+    '{{hostname}} подключён к другому Worker ({{other}}), поэтому подключение к {{worker}}, скорее всего, завершится ошибкой. Сначала отключите его от {{other}} в панели Cloudflare или используйте другое имя хоста.',
+  'customDomainCheck.configConflict':
+    'В конфигурации {{hostname}} назначен и {{worker}}, и {{other}}. Имя хоста может быть пользовательским доменом только одного Worker, поэтому одно из двух развёртываний, скорее всего, завершится ошибкой. Используйте разные имена хостов.',
+  'customDomainCheck.dnsConflict':
+    'У {{hostname}} уже есть DNS-записи ({{types}}), не являющиеся пользовательским доменом Worker, поэтому подключение к {{worker}}, скорее всего, завершится ошибкой. Программа установки их не заменяет: сначала удалите их в панели Cloudflare или используйте другое имя хоста.',
+  'customDomainCheck.zoneNotFound':
+    'В этом аккаунте Cloudflare не найдена зона для {{hostname}}, поэтому его нельзя подключить к {{worker}}. Сначала добавьте домен в этот аккаунт.',
+  'customDomainCheck.zoneNotActive':
+    'Зона {{zone}} ещё не активна, поэтому {{hostname}} не может обслуживать {{worker}}. Сначала завершите смену серверов имён.',
+  'customDomainCheck.forbidden':
+    'Учётные данные Cloudflare, с которыми выполнен вход, не позволяют читать зону, её DNS-записи или домены Worker, поэтому не удалось проверить {{hostname}}.',
+  'customDomainCheck.notSignedIn':
+    'Программа установки не вошла в Cloudflare, поэтому не удалось проверить {{hostname}}.',
+  'customDomainCheck.unavailable':
+    'Не удалось проверить {{hostname}} в Cloudflare. Развёртывание продолжается.',
+  'customDomainCheck.unavailableDetail':
+    'Не удалось проверить {{hostname}} в Cloudflare ({{detail}}). Развёртывание продолжается.',
   'web.envDetail.emailCloudflareFromHint':
     'При использовании Cloudflare Email Service адрес должен принадлежать домену, подключенному в Cloudflare.',
   'web.envDetail.emailCloudflareSettingsLink': 'Настройки Cloudflare Email Routing',

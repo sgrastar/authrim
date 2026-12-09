@@ -12,7 +12,7 @@ import { repairLogArchiveCatalogCredential } from '../../core/log-archive-catalo
 
 import chalk from 'chalk';
 import ora from '../timed-ora.js';
-import { setPhaseTimingTarget } from '../../core/phase-timings.js';
+import { setPhaseTimingTarget, timePhase } from '../../core/phase-timings.js';
 import { confirm, password, select } from '@inquirer/prompts';
 import { t, getLocale } from '../../i18n/index.js';
 import { existsSync } from 'node:fs';
@@ -234,6 +234,10 @@ import {
   emailSendingDomainMessage,
   ensureEmailSendingDomainForDeploy,
 } from '../../core/email-sending-domain.js';
+import {
+  customDomainMessage,
+  precheckWorkerCustomDomainsForDeploy,
+} from '../../core/custom-domain-precheck.js';
 import {
   formatWildcardDnsManualAction,
   getCloudflareDnsRecordsDashboardUrl,
@@ -1355,6 +1359,17 @@ export async function deployCommand(options: DeployCommandOptions): Promise<void
         console.log(chalk.yellow(t('deploy.cancelled')));
         return;
       }
+    }
+
+    // Read-only: where this UI Worker's custom domain stands. It never stops the deploy.
+    for (const check of await precheckWorkerCustomDomainsForDeploy({
+      config,
+      components: [uiComponent],
+      resume: false,
+    })) {
+      const message = customDomainMessage(check);
+      const line = t(message.key, message.params);
+      console.log(message.level === 'ok' ? chalk.green(line) : chalk.yellow(line));
     }
 
     const operationLock = options.dryRun
@@ -2981,6 +2996,26 @@ export async function deployCommand(options: DeployCommandOptions): Promise<void
       console.log(message.level === 'ok' ? chalk.green(line) : chalk.yellow(line));
       console.log('');
     }
+
+    // Read-only: say where each Worker custom domain stands before anything is attached. It never
+    // stops the deploy.
+    const customDomainChecks = await timePhase('Checking custom domains', () =>
+      precheckWorkerCustomDomainsForDeploy({
+        config,
+        // Only the Workers this run deploys: a focused run and `--skip-ui` leave the UIs alone.
+        components: [
+          ...(componentsToDeply ?? ['ar-router']),
+          ...(!focusedDeployment && !options.skipUi ? UI_WORKER_COMPONENTS : []),
+        ],
+        resume: Boolean(resumeInitialHandoff),
+      })
+    );
+    for (const check of customDomainChecks) {
+      const message = customDomainMessage(check);
+      const line = t(message.key, message.params);
+      console.log(message.level === 'ok' ? chalk.green(line) : chalk.yellow(line));
+    }
+    if (customDomainChecks.length > 0) console.log('');
 
     const shouldEnsureWildcardDns =
       !resumeInitialHandoff && !options.dryRun && componentsToDeply.includes('ar-router');

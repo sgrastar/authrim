@@ -1339,6 +1339,41 @@ const fr: Translations = {
   'emailSendingDomain.limits':
     "Quota d'envoi : {{quota}} par {{unit}}. Mode des destinataires : {{mode}}.",
   'emailSendingDomain.limitsModeOnly': 'Mode des destinataires : {{mode}}.',
+  'customDomainCheck.checking': 'Vérification des domaines personnalisés...',
+  'customDomainCheck.attached':
+    '{{hostname}} est rattaché à {{worker}} et son certificat est actif.',
+  'customDomainCheck.attachedCertificatePending':
+    "{{hostname}} est rattaché à {{worker}}, mais son certificat n'est pas encore actif. Des avertissements HTTPS peuvent apparaître jusqu'à ce que Cloudflare ait fini de l'émettre.",
+  'customDomainCheck.attachedCertificateMissing':
+    '{{hostname}} est rattaché à {{worker}}, mais aucun certificat de périphérie ne le couvre. Vérifiez SSL/TLS > Certificats de périphérie de la zone dans le tableau de bord Cloudflare.',
+  'customDomainCheck.attachedCertificateUnknown':
+    "{{hostname}} est rattaché à {{worker}}. L'état de son certificat n'a pas pu être lu.",
+  'customDomainCheck.available':
+    '{{hostname}} peut être rattaché à {{worker}}, et un certificat actif le couvre déjà.',
+  'customDomainCheck.availableCertificatePending':
+    "{{hostname}} peut être rattaché à {{worker}}. Un certificat qui le couvre n'est pas encore actif ; des avertissements HTTPS peuvent donc apparaître au début.",
+  'customDomainCheck.availableCertificateOnAttach':
+    '{{hostname}} peut être rattaché à {{worker}}. Cloudflare émet son certificat au moment du rattachement, ce qui peut prendre quelques minutes.',
+  'customDomainCheck.availableCertificateUnknown':
+    "{{hostname}} peut être rattaché à {{worker}}. L'état du certificat n'a pas pu être lu.",
+  'customDomainCheck.attachedElsewhere':
+    "{{hostname}} est rattaché à un autre Worker ({{other}}) ; le rattachement à {{worker}} risque donc d'échouer. Détachez-le d'abord de {{other}} dans le tableau de bord Cloudflare, ou utilisez un autre nom d'hôte.",
+  'customDomainCheck.configConflict':
+    "La configuration attribue {{hostname}} à la fois à {{worker}} et à {{other}}. Un nom d'hôte ne peut être le domaine personnalisé que d'un seul Worker ; l'un des deux déploiements risque donc d'échouer. Utilisez des noms d'hôte différents.",
+  'customDomainCheck.dnsConflict':
+    "{{hostname}} possède déjà des enregistrements DNS ({{types}}) qui ne sont pas un domaine personnalisé de Worker ; le rattachement à {{worker}} risque donc d'échouer. La configuration ne les remplace pas : supprimez-les d'abord dans le tableau de bord Cloudflare, ou utilisez un autre nom d'hôte.",
+  'customDomainCheck.zoneNotFound':
+    "Aucune zone pour {{hostname}} n'a été trouvée dans ce compte Cloudflare ; il ne peut donc pas être rattaché à {{worker}}. Ajoutez d'abord le domaine à ce compte.",
+  'customDomainCheck.zoneNotActive':
+    "La zone {{zone}} n'est pas encore active ; {{hostname}} ne peut donc pas servir {{worker}}. Terminez d'abord le changement des serveurs de noms.",
+  'customDomainCheck.forbidden':
+    "L'identifiant Cloudflare connecté ne peut pas lire la zone, ses enregistrements DNS ou les domaines de Worker ; la configuration n'a donc pas pu vérifier {{hostname}}.",
+  'customDomainCheck.notSignedIn':
+    "La configuration n'est pas connectée à Cloudflare ; elle n'a donc pas pu vérifier {{hostname}}.",
+  'customDomainCheck.unavailable':
+    "La configuration n'a pas pu vérifier {{hostname}} auprès de Cloudflare. Le déploiement continue.",
+  'customDomainCheck.unavailableDetail':
+    "La configuration n'a pas pu vérifier {{hostname}} auprès de Cloudflare ({{detail}}). Le déploiement continue.",
   'web.envDetail.emailCloudflareFromHint':
     'Si vous utilisez Cloudflare Email Service, l’adresse doit appartenir à un domaine onboardé dans Cloudflare.',
   'web.envDetail.emailCloudflareSettingsLink': 'Paramètres Cloudflare Email Routing',

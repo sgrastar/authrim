@@ -1326,6 +1326,41 @@ const de: Translations = {
   'emailSendingDomain.checking': 'Sende-Domain wird geprüft...',
   'emailSendingDomain.limits': 'Sendekontingent: {{quota}} pro {{unit}}. Empfängermodus: {{mode}}.',
   'emailSendingDomain.limitsModeOnly': 'Empfängermodus: {{mode}}.',
+  'customDomainCheck.checking': 'Benutzerdefinierte Domains werden geprüft...',
+  'customDomainCheck.attached':
+    '{{hostname}} ist mit {{worker}} verbunden, und das Zertifikat ist aktiv.',
+  'customDomainCheck.attachedCertificatePending':
+    '{{hostname}} ist mit {{worker}} verbunden, aber das Zertifikat ist noch nicht aktiv. Bis Cloudflare es ausgestellt hat, können HTTPS-Warnungen erscheinen.',
+  'customDomainCheck.attachedCertificateMissing':
+    '{{hostname}} ist mit {{worker}} verbunden, aber kein Edge-Zertifikat deckt den Hostnamen ab. Prüfen Sie im Cloudflare-Dashboard unter SSL/TLS > Edge-Zertifikate die Zone.',
+  'customDomainCheck.attachedCertificateUnknown':
+    '{{hostname}} ist mit {{worker}} verbunden. Der Zertifikatsstatus konnte nicht gelesen werden.',
+  'customDomainCheck.available':
+    '{{hostname}} kann mit {{worker}} verbunden werden, und ein aktives Zertifikat deckt den Hostnamen bereits ab.',
+  'customDomainCheck.availableCertificatePending':
+    '{{hostname}} kann mit {{worker}} verbunden werden. Ein Zertifikat für den Hostnamen ist noch nicht aktiv, daher können anfangs HTTPS-Warnungen erscheinen.',
+  'customDomainCheck.availableCertificateOnAttach':
+    '{{hostname}} kann mit {{worker}} verbunden werden. Cloudflare stellt das Zertifikat beim Verbinden aus; das kann einige Minuten dauern.',
+  'customDomainCheck.availableCertificateUnknown':
+    '{{hostname}} kann mit {{worker}} verbunden werden. Der Zertifikatsstatus konnte nicht gelesen werden.',
+  'customDomainCheck.attachedElsewhere':
+    '{{hostname}} ist mit einem anderen Worker ({{other}}) verbunden, daher schlägt das Verbinden mit {{worker}} wahrscheinlich fehl. Trennen Sie die Domain zuerst im Cloudflare-Dashboard von {{other}} oder verwenden Sie einen anderen Hostnamen.',
+  'customDomainCheck.configConflict':
+    'Die Konfiguration weist {{hostname}} sowohl {{worker}} als auch {{other}} zu. Ein Hostname kann nur die benutzerdefinierte Domain eines Workers sein, daher schlägt eine der beiden Bereitstellungen wahrscheinlich fehl. Verwenden Sie unterschiedliche Hostnamen.',
+  'customDomainCheck.dnsConflict':
+    '{{hostname}} hat bereits DNS-Einträge ({{types}}), die keine benutzerdefinierte Worker-Domain sind, daher schlägt das Verbinden mit {{worker}} wahrscheinlich fehl. Das Setup ersetzt sie nicht: Entfernen Sie sie zuerst im Cloudflare-Dashboard oder verwenden Sie einen anderen Hostnamen.',
+  'customDomainCheck.zoneNotFound':
+    'In diesem Cloudflare-Konto wurde keine Zone für {{hostname}} gefunden, daher kann der Hostname nicht mit {{worker}} verbunden werden. Fügen Sie die Domain zuerst diesem Konto hinzu.',
+  'customDomainCheck.zoneNotActive':
+    'Die Zone {{zone}} ist noch nicht aktiv, daher kann {{hostname}} {{worker}} nicht ausliefern. Schließen Sie zuerst die Umstellung der Nameserver ab.',
+  'customDomainCheck.forbidden':
+    'Die angemeldeten Cloudflare-Zugangsdaten dürfen die Zone, ihre DNS-Einträge oder Worker-Domains nicht lesen, daher konnte das Setup {{hostname}} nicht prüfen.',
+  'customDomainCheck.notSignedIn':
+    'Das Setup ist nicht bei Cloudflare angemeldet und konnte {{hostname}} daher nicht prüfen.',
+  'customDomainCheck.unavailable':
+    'Das Setup konnte {{hostname}} nicht bei Cloudflare prüfen. Die Bereitstellung wird fortgesetzt.',
+  'customDomainCheck.unavailableDetail':
+    'Das Setup konnte {{hostname}} nicht bei Cloudflare prüfen ({{detail}}). Die Bereitstellung wird fortgesetzt.',
   'web.envDetail.emailCloudflareFromHint':
     'Bei Verwendung von Cloudflare Email Service muss die Adresse zu einer in Cloudflare eingebundenen Domain gehören.',
   'web.envDetail.emailCloudflareSettingsLink': 'Cloudflare Email Routing-Einstellungen',

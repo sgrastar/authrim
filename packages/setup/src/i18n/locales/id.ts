@@ -1304,6 +1304,40 @@ const id: Translations = {
   'emailSendingDomain.checking': 'Memeriksa domain pengirim...',
   'emailSendingDomain.limits': 'Kuota pengiriman: {{quota}} per {{unit}}. Mode penerima: {{mode}}.',
   'emailSendingDomain.limitsModeOnly': 'Mode penerima: {{mode}}.',
+  'customDomainCheck.checking': 'Memeriksa domain kustom...',
+  'customDomainCheck.attached': '{{hostname}} terpasang pada {{worker}} dan sertifikatnya aktif.',
+  'customDomainCheck.attachedCertificatePending':
+    '{{hostname}} terpasang pada {{worker}}, tetapi sertifikatnya belum aktif. Peringatan HTTPS dapat muncul sampai Cloudflare selesai menerbitkannya.',
+  'customDomainCheck.attachedCertificateMissing':
+    '{{hostname}} terpasang pada {{worker}}, tetapi tidak ada sertifikat edge yang mencakupnya. Periksa SSL/TLS > Edge Certificates untuk zona di dasbor Cloudflare.',
+  'customDomainCheck.attachedCertificateUnknown':
+    '{{hostname}} terpasang pada {{worker}}. Status sertifikatnya tidak dapat dibaca.',
+  'customDomainCheck.available':
+    '{{hostname}} dapat dipasang pada {{worker}}, dan sertifikat aktif sudah mencakupnya.',
+  'customDomainCheck.availableCertificatePending':
+    '{{hostname}} dapat dipasang pada {{worker}}. Sertifikat yang mencakupnya belum aktif, sehingga peringatan HTTPS dapat muncul pada awalnya.',
+  'customDomainCheck.availableCertificateOnAttach':
+    '{{hostname}} dapat dipasang pada {{worker}}. Cloudflare menerbitkan sertifikatnya saat domain dipasang, yang dapat memakan waktu beberapa menit.',
+  'customDomainCheck.availableCertificateUnknown':
+    '{{hostname}} dapat dipasang pada {{worker}}. Status sertifikat tidak dapat dibaca.',
+  'customDomainCheck.attachedElsewhere':
+    '{{hostname}} terpasang pada Worker lain ({{other}}), sehingga pemasangan ke {{worker}} kemungkinan gagal. Lepaskan dahulu dari {{other}} di dasbor Cloudflare, atau gunakan nama host lain.',
+  'customDomainCheck.configConflict':
+    'Konfigurasi memberikan {{hostname}} kepada {{worker}} dan {{other}} sekaligus. Satu nama host hanya dapat menjadi domain kustom satu Worker, sehingga salah satu deployment kemungkinan gagal. Gunakan nama host yang berbeda.',
+  'customDomainCheck.dnsConflict':
+    '{{hostname}} sudah memiliki catatan DNS ({{types}}) yang bukan domain kustom Worker, sehingga pemasangan ke {{worker}} kemungkinan gagal. Setup tidak menggantinya: hapus dahulu di dasbor Cloudflare, atau gunakan nama host lain.',
+  'customDomainCheck.zoneNotFound':
+    'Tidak ada zona untuk {{hostname}} di akun Cloudflare ini, sehingga tidak dapat dipasang pada {{worker}}. Tambahkan dahulu domain ke akun ini.',
+  'customDomainCheck.zoneNotActive':
+    'Zona {{zone}} belum aktif, sehingga {{hostname}} tidak dapat melayani {{worker}}. Selesaikan dahulu peralihan name server.',
+  'customDomainCheck.forbidden':
+    'Kredensial Cloudflare yang sedang masuk tidak boleh membaca zona, catatan DNS-nya, atau domain Worker, sehingga setup tidak dapat memeriksa {{hostname}}.',
+  'customDomainCheck.notSignedIn':
+    'Setup belum masuk ke Cloudflare, sehingga tidak dapat memeriksa {{hostname}}.',
+  'customDomainCheck.unavailable':
+    'Setup tidak dapat memeriksa {{hostname}} di Cloudflare. Deployment dilanjutkan.',
+  'customDomainCheck.unavailableDetail':
+    'Setup tidak dapat memeriksa {{hostname}} di Cloudflare ({{detail}}). Deployment dilanjutkan.',
   'web.envDetail.emailCloudflareFromHint':
     'Jika menggunakan Cloudflare Email Service, alamat harus berasal dari domain yang sudah di-onboard di Cloudflare.',
   'web.envDetail.emailCloudflareSettingsLink': 'Pengaturan Cloudflare Email Routing',

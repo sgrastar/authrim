@@ -223,6 +223,8 @@ vi.mock('../core/cloudflare.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../core/cloudflare.js')>();
   return {
     ...actual,
+    // The custom-domain check must not reach Cloudflare from a test.
+    callCloudflareApi: async () => ({ kind: 'no_token' as const }),
     getWorkersSubdomain: getWorkersSubdomainMock,
     getWorkerDeployments: getWorkerDeploymentsMock,
     listD1Databases: listD1DatabasesMock,
