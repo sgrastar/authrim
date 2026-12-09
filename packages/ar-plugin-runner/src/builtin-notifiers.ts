@@ -98,7 +98,7 @@ function resendHandler(env: PluginRunnerEnv): InProcessPluginHookHandler {
       }
       return providerMessageId ? { providerMessageId } : undefined;
     }
-    await response.body?.cancel();
+    void response.body?.cancel().catch(() => undefined);
     if (response.status === 429 || response.status >= 500) {
       throw new Error('plugin_in_process_transient_failure');
     }

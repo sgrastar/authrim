@@ -85,7 +85,7 @@ async function pipeThrough(
       if (!value) continue;
       total += value.length;
       if (maxBytes !== undefined && total > maxBytes) {
-        await reader.cancel().catch(() => undefined);
+        void reader.cancel().catch(() => undefined);
         throw new Error('Decoded status list exceeds maximum size');
       }
       chunks.push(value);

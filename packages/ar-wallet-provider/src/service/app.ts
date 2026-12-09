@@ -106,7 +106,7 @@ export function createWalletProviderApp(deps: WalletProviderDeps): Hono {
       if (done) break;
       total += value.length;
       if (total > config.maxBodyBytes) {
-        await reader.cancel();
+        void reader.cancel().catch(() => undefined);
         return null;
       }
       chunks.push(value);
