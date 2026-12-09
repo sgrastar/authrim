@@ -4,7 +4,10 @@ import {
   TenantBackupMutationUnavailableError,
   type Env,
 } from '@authrim/ar-lib-core';
-import { runLogIcebergScheduledMaintenance } from '../log-iceberg-maintenance';
+import {
+  runLogIcebergScheduledMaintenance,
+  snapshotMaintenanceSeconds,
+} from '../log-iceberg-maintenance';
 const mocks = vi.hoisted(() => ({
   delivery: vi.fn(),
   export: vi.fn(),
@@ -19,10 +22,12 @@ const mocks = vi.hoisted(() => ({
   query: vi.fn(),
   get: vi.fn(),
   put: vi.fn(),
+  settings: vi.fn(),
 }));
 vi.mock('@authrim/ar-lib-core', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@authrim/ar-lib-core')>()),
   ensureDatabaseAdapter: () => ({ query: mocks.query }),
+  resolvePlatformSettingsWithSources: mocks.settings,
 }));
 vi.mock('@authrim/ar-lib-core/services/log-iceberg-config', () => ({
   resolveLogIcebergConfig: mocks.parse,
@@ -53,6 +58,7 @@ Object.assign(env, {
   AUTHRIM_CONFIG: { get: mocks.get, put: mocks.put },
   LOG_ARCHIVE_WRITER: { reconcileCorePublications: mocks.reconcile },
 });
+const SECONDS = 'log-storage.archive_snapshot_maintenance_seconds';
 const tick = (minute = 0) =>
   runLogIcebergScheduledMaintenance({ cron: '* * * * *', scheduledTime: minute * 60000 }, env);
 describe('new-mode maintenance on the existing minute tick', () => {
@@ -75,6 +81,8 @@ describe('new-mode maintenance on the existing minute tick', () => {
     mocks.retention.mockResolvedValue({ complete: false, progressed: false });
     mocks.snapshots.mockResolvedValue({ complete: false, progressed: false });
     mocks.erasure.mockResolvedValue({ complete: false });
+    // No override stored: the resolver answers with the declared default.
+    mocks.settings.mockResolvedValue({ values: { [SECONDS]: 30 }, sources: {}, locked: [] });
   });
   it('recovers publications, delivery and retry objects without exporting DB bodies in pipeline mode', async () => {
     mocks.parse.mockReturnValue({
@@ -169,6 +177,103 @@ describe('new-mode maintenance on the existing minute tick', () => {
       tenantId: 'tenant-a',
       sourceDataset: 'pii.pii_log',
       subjectId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+    });
+  });
+  it('keeps stepping the snapshot clean-up past four steps while it progresses', async () => {
+    for (let i = 0; i < 9; i++)
+      mocks.snapshots.mockResolvedValueOnce({ complete: false, progressed: true });
+    await tick(1);
+    expect(mocks.snapshots).toHaveBeenCalledTimes(10);
+  });
+  describe('snapshot clean-up time', () => {
+    /** Each step takes `stepMs`; `before` is the time the earlier stages of the run took. */
+    async function stepsIn(stepMs: number, before = 0) {
+      let now = 1_000_000;
+      const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
+      mocks.reconcile.mockImplementation(async () => {
+        now += before;
+        return {};
+      });
+      mocks.snapshots.mockImplementation(async () => {
+        now += stepMs;
+        return { complete: false, progressed: true };
+      });
+      try {
+        await tick(1);
+      } finally {
+        clock.mockRestore();
+      }
+      return mocks.snapshots.mock.calls.length;
+    }
+    const stored = (value: unknown) =>
+      mocks.settings.mockResolvedValue({ values: { [SECONDS]: value }, sources: {}, locked: [] });
+
+    it('stops when the default 30 s are used up', async () => {
+      // Steps start at 0, 7, 14, 21 and 28 s.
+      expect(await stepsIn(7_000)).toBe(5);
+      expect(mocks.settings).toHaveBeenCalledWith(env, 'log-storage', {});
+    });
+    it('follows the stored setting', async () => {
+      stored(14);
+      expect(await stepsIn(7_000)).toBe(2);
+    });
+    it('starts no step later than 40 s after the run began, counting the earlier stages', async () => {
+      stored(40);
+      // Steps start at 0, 7, ... 35 s.
+      expect(await stepsIn(7_000)).toBe(6);
+      mocks.snapshots.mockClear();
+      // 20 s already spent: steps start at 0, 7 and 14 s.
+      expect(await stepsIn(7_000, 20_000)).toBe(3);
+    });
+    it('keeps the 10 s it always had when the earlier stages were slow', async () => {
+      // 60 s already spent: steps start at 0 and 7 s.
+      expect(await stepsIn(7_000, 60_000)).toBe(2);
+    });
+    it('honours a setting below 10 s, also after slow earlier stages', async () => {
+      stored(5);
+      expect(await stepsIn(1_000)).toBe(5);
+      mocks.snapshots.mockClear();
+      expect(await stepsIn(1_000, 60_000)).toBe(5);
+    });
+    it('never runs more than the step bound in one run', async () => {
+      mocks.snapshots.mockResolvedValue({ complete: false, progressed: true });
+      await tick(1);
+      expect(mocks.snapshots).toHaveBeenCalledTimes(128);
+    });
+    it('keeps the stored value inside its range', async () => {
+      for (const [value, seconds] of [
+        [35, 35],
+        [1, 5],
+        [500, 40],
+        ['20', 20],
+        [1.5, 30],
+        [undefined, 30],
+        [null, 30],
+      ] as const) {
+        stored(value);
+        expect(await snapshotMaintenanceSeconds(env)).toBe(seconds);
+      }
+    });
+    it('keeps the variable when the settings read fails, read the way the resolver reads it', async () => {
+      mocks.settings.mockRejectedValue(new Error('kv down'));
+      const withVariable = (value?: string) =>
+        snapshotMaintenanceSeconds({
+          ...env,
+          AUTHRIM_LOG_ARCHIVE_SNAPSHOT_MAINTENANCE_SECONDS: value,
+        });
+      for (const [value, seconds] of [
+        [undefined, 30],
+        ['35', 35],
+        [' 5 ', 5],
+        ['1', 5],
+        ['1000', 40],
+        ['-3', 5],
+        ['12.9', 12],
+        ['abc', 30],
+        ['', 30],
+      ] as const)
+        expect(await withVariable(value)).toBe(seconds);
+      expect(mocks.settings).toHaveBeenCalledTimes(9);
     });
   });
   it('does not starve lifecycle when publication reconciliation or export is unavailable', async () => {

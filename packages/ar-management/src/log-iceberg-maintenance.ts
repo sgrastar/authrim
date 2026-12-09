@@ -1,6 +1,7 @@
 import {
   ensureDatabaseAdapter,
   isTenantBackupMutationDeferred,
+  resolvePlatformSettingsWithSources,
   type Env,
 } from '@authrim/ar-lib-core';
 import {
@@ -21,6 +22,38 @@ import { createAuditService } from '@authrim/ar-lib-core/services/audit/index';
 
 const PAGE_SIZE = 8;
 const STEPS = 4;
+/** Upper bound on snapshot clean-up steps in one run, whatever the time budget allows. */
+const SNAPSHOT_STEPS = 128;
+const SNAPSHOT_SECONDS = { default: 30, min: 5, max: 40 } as const;
+/**
+ * No snapshot step starts later than this after the run began (except inside the minimum below).
+ * It is a limit on starting, not on finishing: a step that makes several slow catalog requests
+ * can still run past the minute, and the next run is then skipped under the task lease.
+ */
+const SNAPSHOT_RUN_LIMIT_MS = 40_000;
+/** What the clean-up had before the setting existed; kept however long the earlier stages took. */
+const SNAPSHOT_MINIMUM_MS = 10_000;
+
+/** Same reading as the settings resolver gives a number setting: leading integer, then the range. */
+function clampSnapshotSeconds(value: unknown): number {
+  const seconds = typeof value === 'string' ? Number.parseInt(value, 10) : value;
+  if (typeof seconds !== 'number' || !Number.isSafeInteger(seconds))
+    return SNAPSHOT_SECONDS.default;
+  return Math.min(SNAPSHOT_SECONDS.max, Math.max(SNAPSHOT_SECONDS.min, seconds));
+}
+
+/**
+ * Seconds of this run the snapshot clean-up may use: KV override, else the environment variable,
+ * else the default. A failed settings read keeps the variable.
+ */
+export async function snapshotMaintenanceSeconds(env: Env): Promise<number> {
+  try {
+    const { values } = await resolvePlatformSettingsWithSources(env, 'log-storage', {});
+    return clampSnapshotSeconds(values['log-storage.archive_snapshot_maintenance_seconds']);
+  } catch {
+    return clampSnapshotSeconds(env.AUTHRIM_LOG_ARCHIVE_SNAPSHOT_MAINTENANCE_SECONDS);
+  }
+}
 interface Scope {
   id: string;
   tenant_id: string;
@@ -34,6 +67,7 @@ export async function runLogIcebergScheduledMaintenance(
   env: Env
 ): Promise<{ ran: boolean; mode?: 'pipeline' | 'scheduled' }> {
   if (event.cron !== '* * * * *') return { ran: false };
+  const started = Date.now();
   const config = resolveLogIcebergConfig(env);
   assertLogIcebergActivated(config);
   if (!Number.isSafeInteger(event.scheduledTime) || event.scheduledTime < 0)
@@ -138,8 +172,15 @@ export async function runLogIcebergScheduledMaintenance(
   if (erasedVisited === erasures.length && erasures.length < PAGE_SIZE) nextErasureCursor = '';
   await env.AUTHRIM_CONFIG.put(erasureKey, nextErasureCursor);
   await attempt(async () => {
-    const snapshotDeadline = Date.now() + 10_000;
-    for (let step = 0; step < STEPS && Date.now() < snapshotDeadline; step++) {
+    // Bounded by time, not by the per-scope step count: one snapshot of a large table takes many
+    // steps to inventory, so a backlog of snapshots needs every step the minute can spare.
+    const allowed = (await snapshotMaintenanceSeconds(env)) * 1000;
+    const now = Date.now();
+    const snapshotDeadline = Math.max(
+      now + Math.min(allowed, SNAPSHOT_MINIMUM_MS),
+      Math.min(now + allowed, started + SNAPSHOT_RUN_LIMIT_MS)
+    );
+    for (let step = 0; step < SNAPSHOT_STEPS && Date.now() < snapshotDeadline; step++) {
       const result = await runLogIcebergSnapshotMaintenance(env);
       if (result.complete || !result.progressed) break;
     }
