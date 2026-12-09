@@ -40,7 +40,12 @@
           "logicalRoles": [
             "admin"
           ],
-          "files": []
+          "files": [
+            {
+              "path": "003_log_iceberg_retention_purge.sql",
+              "checksum": "4ed7b20e4cec8500cacd7a7b911934afa313b764a88fccd14e45e979da884fd6"
+            }
+          ]
         },
         {
           "id": "control-d1",
@@ -408,6 +413,10 @@
               "checksum": "0fa9decc48b03eb5b7ffd7288be2ddfda10cceae7f8c0e28a5833bbde6170c85"
             }
           ]
+        },
+        {
+          "path": "003_log_iceberg_retention_purge.sql",
+          "checksum": "4ed7b20e4cec8500cacd7a7b911934afa313b764a88fccd14e45e979da884fd6"
         }
       ]
     },
