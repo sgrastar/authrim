@@ -7,3 +7,6 @@ const receipt = await packageConsoleArtifact({
   outputDirectory: fileURLToPath(new URL('../dist/', import.meta.url)),
 });
 process.stdout.write(`${JSON.stringify(receipt)}\n`);
+process.stdout.write(
+  `static assets: dist/${receipt.static.directory} (${receipt.static.fileCount} files)\n`
+);
