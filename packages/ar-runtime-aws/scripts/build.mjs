@@ -18,6 +18,7 @@ const options = {
     'replication-cli': 'src/replication/cli.ts',
     'replication-scheduler': 'src/replication/scheduler-cli.ts',
     'replication-authority': 'src/replication/authority-lambda.ts',
+    'admin-console-start': 'src/console/start.ts',
   },
   outdir: 'dist',
   outExtension: { '.js': '.mjs' },

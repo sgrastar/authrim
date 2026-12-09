@@ -1,0 +1,171 @@
+import { build } from 'esbuild';
+import { createHash } from 'node:crypto';
+import { execFile } from 'node:child_process';
+import { builtinModules } from 'node:module';
+import {
+  chmod,
+  copyFile,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  stat,
+  utimes,
+  writeFile,
+} from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join, relative, resolve, sep } from 'node:path';
+
+const ZIP_TIME = new Date('2000-01-01T00:00:00Z');
+const MAX_UNCOMPRESSED_BYTES = 64 * 1024 * 1024;
+const RUN_SH = '#!/bin/sh\nexport AUTHRIM_AWS_CONSOLE_START=1\nexec node start.mjs\n';
+const PACKAGE_JSON = '{"type":"module"}\n';
+const RESERVED_NAMES = new Set(['start.mjs', 'run.sh', 'package.json', 'client']);
+const BANNER =
+  "import { createRequire as __authrimConsoleRequire } from 'node:module'; const require = __authrimConsoleRequire(import.meta.url);";
+
+/** `lstat`, so a symlinked input is never followed into another directory. */
+async function isKind(path, kind) {
+  try {
+    const info = await lstat(path);
+    return kind === 'directory' ? info.isDirectory() : info.isFile();
+  } catch {
+    return false;
+  }
+}
+
+function isNodeBuiltin(specifier) {
+  return specifier.startsWith('node:') || builtinModules.includes(specifier);
+}
+
+/** Lists client files as sorted POSIX-style relative paths; only regular files are allowed. */
+async function listClientFiles(root, directory = root) {
+  const files = [];
+  for (const entry of await readdir(directory, { withFileTypes: true })) {
+    const path = join(directory, entry.name);
+    const info = await lstat(path);
+    if (info.isSymbolicLink() || entry.name.endsWith('.map') || /[\r\n]/u.test(entry.name))
+      throw new Error('aws_console_client_file_rejected');
+    if (info.isDirectory()) files.push(...(await listClientFiles(root, path)));
+    else if (info.isFile()) files.push(relative(root, path).split(sep).join('/'));
+    else throw new Error('aws_console_client_file_rejected');
+  }
+  return files;
+}
+
+function zipFiles(cwd, zipPath, files) {
+  return new Promise((resolvePromise, reject) => {
+    // zip stores local time: pin the zone so the fixed mtime gives the same bytes everywhere.
+    const child = execFile(
+      'zip',
+      ['-X', '-q', zipPath, '-@'],
+      { cwd, env: { ...process.env, TZ: 'UTC' } },
+      (error) => (error ? reject(error) : resolvePromise())
+    );
+    child.stdin.on('error', () => {});
+    child.stdin.end(`${files.join('\n')}\n`);
+  });
+}
+
+/**
+ * Re-bundles the adapter-node output (which leaves dependencies external) into a self-contained
+ * Lambda ZIP that runs behind the Lambda Web Adapter. The explicit allow-list keeps source maps,
+ * symlinks and stray files out of the artifact.
+ */
+export async function packageConsoleArtifact({ buildDirectory, startEntryPath, outputDirectory }) {
+  const serverEntry = join(buildDirectory, 'index.js');
+  const clientDirectory = join(buildDirectory, 'client');
+  if (
+    !(await isKind(buildDirectory, 'directory')) ||
+    !(await isKind(serverEntry, 'file')) ||
+    !(await isKind(clientDirectory, 'directory'))
+  )
+    throw new Error('aws_console_build_missing');
+  if (!(await isKind(startEntryPath, 'file'))) throw new Error('aws_console_start_entry_missing');
+
+  const temporary = await mkdtemp(join(tmpdir(), 'authrim-console-package-'));
+  try {
+    const stage = join(temporary, 'stage');
+    const result = await build({
+      // Relative to the build, so the module-path comments esbuild writes do not depend on where
+      // the checkout or the temporary directory lives.
+      absWorkingDir: resolve(buildDirectory),
+      entryPoints: ['index.js'],
+      outdir: stage,
+      bundle: true,
+      platform: 'node',
+      format: 'esm',
+      target: 'node24',
+      splitting: true,
+      sourcemap: false,
+      metafile: true,
+      write: true,
+      logLevel: 'silent',
+      banner: { js: BANNER },
+    });
+    for (const output of Object.values(result.metafile.outputs)) {
+      for (const item of output.imports) {
+        if (item.external && !isNodeBuiltin(item.path))
+          throw new Error('aws_console_bundle_external_import');
+      }
+    }
+    const bundled = Object.keys(result.metafile.outputs).map((path) =>
+      relative(stage, resolve(buildDirectory, path)).split(sep).join('/')
+    );
+    for (const name of bundled) {
+      if (!name.endsWith('.js') || name.startsWith('../') || RESERVED_NAMES.has(name.split('/')[0]))
+        throw new Error('aws_console_bundle_unexpected_output');
+    }
+
+    const clientFiles = (await listClientFiles(clientDirectory)).map((name) => `client/${name}`);
+    for (const name of clientFiles) {
+      const destination = join(stage, name);
+      await mkdir(dirname(destination), { recursive: true });
+      await copyFile(join(buildDirectory, name), destination);
+    }
+    await copyFile(startEntryPath, join(stage, 'start.mjs'));
+    await writeFile(join(stage, 'package.json'), PACKAGE_JSON);
+    await writeFile(join(stage, 'run.sh'), RUN_SH);
+
+    const files = [...bundled, ...clientFiles, 'start.mjs', 'package.json', 'run.sh'].sort();
+    if (new Set(files).size !== files.length)
+      throw new Error('aws_console_bundle_unexpected_output');
+    let uncompressedSize = 0;
+    for (const file of files) {
+      const path = join(stage, file);
+      await chmod(path, file === 'run.sh' ? 0o755 : 0o644);
+      await utimes(path, ZIP_TIME, ZIP_TIME);
+      uncompressedSize += (await stat(path)).size;
+    }
+    if (uncompressedSize > MAX_UNCOMPRESSED_BYTES) throw new Error('aws_lambda_artifact_too_large');
+
+    const zip = join(temporary, 'admin-console.zip');
+    await zipFiles(stage, zip, files);
+    const archive = await readFile(zip);
+    const receipt = {
+      formatVersion: 1,
+      handler: 'run.sh',
+      runtime: 'nodejs24.x',
+      architecture: 'arm64',
+      file: 'admin-console.zip',
+      sha256: createHash('sha256').update(archive).digest('hex'),
+      size: archive.length,
+      uncompressedSize,
+      fileCount: files.length,
+      filesSha256: createHash('sha256')
+        .update(files.map((file) => `${file}\n`).join(''))
+        .digest('hex'),
+    };
+    await mkdir(outputDirectory, { recursive: true });
+    await copyFile(zip, join(outputDirectory, 'admin-console.zip'));
+    await writeFile(
+      join(outputDirectory, 'admin-console-artifact.json'),
+      `${JSON.stringify(receipt, null, 2)}\n`
+    );
+    return receipt;
+  } finally {
+    await rm(temporary, { recursive: true, force: true });
+  }
+}
