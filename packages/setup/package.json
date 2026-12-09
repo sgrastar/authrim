@@ -1,6 +1,6 @@
 {
   "name": "@authrim/setup",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "description": "CLI tool for setting up Authrim OIDC Provider on Cloudflare Workers",
   "type": "module",
   "bin": {
@@ -42,14 +42,14 @@
     "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@authrim/ar-control": "workspace:*",
+    "@authrim/ar-lib-core": "workspace:*",
+    "@authrim/ar-lib-logging": "workspace:*",
     "@types/node": "^22.10.4",
     "tsx": "^4.23.15",
     "typescript": "^6.0.3",
     "vitest": "^4.1.12",
-    "yaml": "2.9.1",
-    "@authrim/ar-control": "workspace:*",
-    "@authrim/ar-lib-core": "workspace:*",
-    "@authrim/ar-lib-logging": "workspace:*"
+    "yaml": "2.9.1"
   },
   "keywords": [
     "authrim",
@@ -68,5 +68,8 @@
   },
   "engines": {
     "node": ">=22.12.0"
+  },
+  "optionalDependencies": {
+    "cf": "1.0.0-rc.9"
   }
 }

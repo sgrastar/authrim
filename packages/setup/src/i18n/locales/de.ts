@@ -207,17 +207,17 @@ const de: Translations = {
   'domain.diagnostic.not_logged_in.body':
     'Authrim konnte für diese Zonenprüfung keine Cloudflare-Anmeldung bestätigen.',
   'domain.diagnostic.not_logged_in.next':
-    '1. Führen Sie `wrangler login` im Terminal aus.\n2. Laden Sie diese Seite neu.\n3. Prüfen Sie die Zone erneut.',
+    '1. Führen Sie `{{command}}` im Terminal aus.\n2. Laden Sie diese Seite neu.\n3. Prüfen Sie die Zone erneut.',
   'domain.diagnostic.token_unavailable.title': 'Das Cloudflare-Token konnte nicht geladen werden',
   'domain.diagnostic.token_unavailable.body':
     'Die Wrangler-Anmeldung scheint vorhanden zu sein, aber das für den Zonenzugriff benötigte API-Token ist noch nicht verfügbar.',
   'domain.diagnostic.token_unavailable.next':
-    '1. Laden Sie diese Seite neu und prüfen Sie erneut.\n2. Wenn es weiter fehlschlägt, führen Sie `wrangler login` erneut aus.\n3. Starten Sie danach die Zonenprüfung noch einmal.',
+    '1. Laden Sie diese Seite neu und prüfen Sie erneut.\n2. Wenn es weiter fehlschlägt, führen Sie `{{command}}` erneut aus.\n3. Starten Sie danach die Zonenprüfung noch einmal.',
   'domain.diagnostic.zone_read_forbidden.title': 'Der Zugriff auf die Zonenliste ist eingeschränkt',
   'domain.diagnostic.zone_read_forbidden.body':
     'Das aktuelle Cloudflare-Token kann die Zonenliste nicht lesen. Vorhandene Zonen können trotzdem funktionieren, aber automatische Verifizierung und DNS-Hilfe sind eingeschränkt.',
   'domain.diagnostic.zone_read_forbidden.next':
-    '1. Prüfen Sie zuerst erneut.\n2. Wenn es weiter fehlschlägt, führen Sie `wrangler login` erneut aus.\n3. Prüfen Sie, ob das Token die Berechtigung Zone:Read hat.\n4. Wenn die Zone bereits existiert, können Sie manuell fortfahren.',
+    '1. Prüfen Sie zuerst erneut.\n2. Wenn es weiter fehlschlägt, führen Sie `{{command}}` erneut aus.\n3. Prüfen Sie, ob das Token die Berechtigung Zone:Read hat.\n4. Wenn die Zone bereits existiert, können Sie manuell fortfahren.',
   'domain.diagnostic.zone_not_found.title': 'Die Zone wurde in diesem Konto nicht gefunden',
   'domain.diagnostic.zone_not_found.body':
     'Cloudflare hat geantwortet, aber die Zone "{{zone}}" ist im aktuellen Konto nicht sichtbar.',
@@ -811,6 +811,8 @@ const de: Translations = {
   'web.prereq.checkingRequirements': 'Überprüfe Systemanforderungen...',
   'web.prereq.ready': 'Bereit',
   'web.prereq.wranglerInstalled': 'Wrangler installiert',
+  'web.prereq.workersPlanPaid': 'Workers-Bezahlplan: ja',
+  'web.prereq.workersPlanFree': 'Workers-Bezahlplan: nein (Free-Plan)',
   'web.prereq.loggedInAs': 'Angemeldet als {{email}}',
 
   // Web UI Top Menu
@@ -921,6 +923,10 @@ const de: Translations = {
     'Der Browser hat den neuen Tab blockiert. Erlauben Sie Pop-ups und wählen Sie die Schaltfläche erneut.',
   'web.deploy.bootstrapTokenRequired':
     'Erstellen und geben Sie vor dem Deployment das temporäre Cloudflare-Token ein.',
+  'web.deploy.cfBootstrapNote':
+    'Setup stellt dieses einmalige Token über Ihre cf-Anmeldung aus und widerruft es nach Abschluss.',
+  'web.deploy.cfBootstrapFailed':
+    'Setup konnte das einmalige Token nicht über cf ausstellen. Erstellen Sie es im Cloudflare-Dashboard und fügen Sie es hier ein.',
   'web.envDetail.automaticProvisioningTitle': 'Automatische Bereitstellung',
   'web.envDetail.automaticProvisioningChecking': 'Wird geprüft...',
   'web.envDetail.automaticProvisioningUnavailable': 'Nicht verfügbar',

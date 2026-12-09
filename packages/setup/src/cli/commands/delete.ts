@@ -1,3 +1,4 @@
+import { cloudflareLoginCommand } from '../../core/cloudflare-login.js';
 /**
  * Delete Command
  *
@@ -91,7 +92,7 @@ export async function deleteCommand(options: DeleteCommandOptions): Promise<void
       spinner.fail(t('prereq.notLoggedIn'));
       prerequisiteSpinnerSettled = true;
       console.log(chalk.yellow('\n' + t('prereq.loginHint')));
-      console.log('  wrangler login');
+      console.log(`  ${cloudflareLoginCommand()}`);
       process.exit(1);
     }
 

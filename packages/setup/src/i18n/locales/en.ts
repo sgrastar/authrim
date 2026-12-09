@@ -204,17 +204,17 @@ const en: Translations = {
   'domain.diagnostic.not_logged_in.body':
     'Authrim could not confirm a Cloudflare login for this zone check.',
   'domain.diagnostic.not_logged_in.next':
-    '1. Run `wrangler login` in your terminal.\n2. Reload this page.\n3. Recheck the zone.',
+    '1. Run `{{command}}` in your terminal.\n2. Reload this page.\n3. Recheck the zone.',
   'domain.diagnostic.token_unavailable.title': 'Cloudflare token could not be loaded',
   'domain.diagnostic.token_unavailable.body':
     'Wrangler login looks present, but the API token needed for zone access is not available yet.',
   'domain.diagnostic.token_unavailable.next':
-    '1. Reload this page and recheck.\n2. If it still fails, run `wrangler login` again.\n3. Then retry the zone check.',
+    '1. Reload this page and recheck.\n2. If it still fails, run `{{command}}` again.\n3. Then retry the zone check.',
   'domain.diagnostic.zone_read_forbidden.title': 'Zone list access is limited',
   'domain.diagnostic.zone_read_forbidden.body':
     'The current Cloudflare token cannot read zone listings. Existing zones may still work, but automatic verification and DNS assistance are limited.',
   'domain.diagnostic.zone_read_forbidden.next':
-    '1. Recheck first.\n2. If it still fails, run `wrangler login` again.\n3. Verify that the token has Zone:Read permission.\n4. If the zone already exists, you can continue manually.',
+    '1. Recheck first.\n2. If it still fails, run `{{command}}` again.\n3. Verify that the token has Zone:Read permission.\n4. If the zone already exists, you can continue manually.',
   'domain.diagnostic.zone_not_found.title': 'Zone was not found in this account',
   'domain.diagnostic.zone_not_found.body':
     'Cloudflare responded, but the zone "{{zone}}" was not visible in the current account.',
@@ -793,6 +793,8 @@ const en: Translations = {
   'web.prereq.checkingRequirements': 'Checking system requirements...',
   'web.prereq.ready': 'Ready',
   'web.prereq.wranglerInstalled': 'Wrangler installed',
+  'web.prereq.workersPlanPaid': 'Workers Paid plan: yes',
+  'web.prereq.workersPlanFree': 'Workers Paid plan: no (Free plan)',
   'web.prereq.loggedInAs': 'Logged in as {{email}}',
 
   // Web UI Top Menu
@@ -904,6 +906,10 @@ const en: Translations = {
     'The browser blocked the new tab. Allow popups and select this button again.',
   'web.deploy.bootstrapTokenRequired':
     'The Control Worker needs a one-time Cloudflare API token to create its scoped D1, Workers, KV, and R2 credentials. Create and enter it before deployment.',
+  'web.deploy.cfBootstrapNote':
+    'Setup issues this one-time token through your cf sign-in and revokes it when done.',
+  'web.deploy.cfBootstrapFailed':
+    'Setup could not issue the one-time token through cf. Create it from the Cloudflare Dashboard and paste it here.',
   'web.envDetail.automaticProvisioningTitle': 'Automatic provisioning',
   'web.envDetail.automaticProvisioningChecking': 'Checking...',
   'web.envDetail.automaticProvisioningUnavailable': 'Unavailable',

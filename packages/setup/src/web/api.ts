@@ -1,9 +1,11 @@
+import { cloudflareLoginCommand } from '../core/cloudflare-login.js';
 import { loadPendingBootstrap } from '../core/pending-control-bootstrap.js';
 import type { Context } from 'hono';
 import type { ContentfulStatusCode } from 'hono/utils/http-status';
 import {
   ensureLogArchiveTokens,
   LogArchiveTokenIssuanceError,
+  planSetupIssuedLogArchiveBootstrap,
 } from '../core/log-archive-token-issuance.js';
 import {
   waitForLogArchiveReadiness,
@@ -200,6 +202,9 @@ import { refreshWorkerDeploymentArtifacts } from '../core/worker-deployment-arti
 import { withAdoptedR2Ownership } from '../core/r2-ownership-adoption.js';
 import { cleanupLocalEnvironmentArtifacts } from '../core/environment-cleanup.js';
 import { cleanupSetupManagedControlTokens } from '../core/control-token-environment-cleanup.js';
+import { cfBootstrapAvailable, issueCfBootstrapToken } from '../core/cf-bootstrap-token.js';
+import { createTokenAuthority } from '../core/cf-token-authority.js';
+import { cfProfileTokenAccount } from '../core/cf-session.js';
 import { buildControlTokenManualCleanupTarget } from '../core/control-token-manual-action.js';
 import { inspectLocalEnvironmentState } from '../core/local-environment-state.js';
 import {
@@ -2046,13 +2051,19 @@ export function createApiRoutes(): Hono {
       .object({
         env: EnvNameSchema,
         bootstrapToken: z.string().min(20).max(4096).regex(/^\S+$/u).optional(),
+        bootstrapSource: z.literal('cf').optional(),
         ownership: z.enum(['account', 'user']).optional(),
       })
       .strict()
       .safeParse(await c.req.json());
-    if (!parsed.success) {
+    if (
+      !parsed.success ||
+      (parsed.data.bootstrapSource === 'cf' &&
+        (parsed.data.bootstrapToken !== undefined || parsed.data.ownership === 'user'))
+    ) {
       return c.json({ success: false, error: 'Invalid bootstrap token input' }, 400);
     }
+    const cfBootstrapRequested = parsed.data.bootstrapSource === 'cf';
 
     let bootstrapToken = parsed.data.bootstrapToken ?? '';
     return withLock(async () => {
@@ -2141,6 +2152,20 @@ export function createApiRoutes(): Hono {
           pendingArtifact !== null &&
           isTokenlessPendingControlProvisioningAuthority(pendingAuthority);
         const recoveringBootstrap = recoveringCutover || recoveringBeforeAuthorityWrite;
+        if (!recoveringBootstrap && !bootstrapToken && cfBootstrapRequested) {
+          if (!cfBootstrapAvailable(wranglerAccountId)) {
+            return c.json({ success: false, error: 'cf_bootstrap_unavailable' }, 409);
+          }
+          try {
+            bootstrapToken = await issueCfBootstrapToken({
+              accountId: wranglerAccountId,
+              environment: parsed.data.env,
+              purpose: 'control',
+            });
+          } catch {
+            return c.json({ success: false, error: 'cf_bootstrap_issue_failed' }, 502);
+          }
+        }
         if (!recoveringBootstrap && !bootstrapToken) {
           return c.json({ success: false, error: 'Bootstrap token is required' }, 400);
         }
@@ -2297,6 +2322,11 @@ export function createApiRoutes(): Hono {
           environment: parsed.data.env,
           ownership: detectedOwnership,
           bootstrapToken,
+          authority: createTokenAuthority({
+            accountId: wranglerAccountId,
+            ownership: detectedOwnership,
+            bootstrapToken,
+          }),
         });
         bootstrapToken = '';
         return c.json({ success: true, revoked: true });
@@ -2343,6 +2373,8 @@ export function createApiRoutes(): Hono {
       capabilityDiagnostics,
       capabilities,
       capabilityStatuses,
+      cfBootstrapAvailable: cfProfileTokenAccount() !== null,
+      loginCommand: cloudflareLoginCommand(),
       cwd: process.cwd(),
     });
   });
@@ -2537,11 +2569,14 @@ export function createApiRoutes(): Hono {
           .object({
             environment: EnvNameSchema,
             mode: z.enum(['pipeline', 'scheduled']),
-            bootstrapToken: z.string().trim().min(20).max(4096).regex(/^\S+$/u),
+            bootstrapToken: z.string().trim().min(20).max(4096).regex(/^\S+$/u).optional(),
+            bootstrapSource: z.literal('cf').optional(),
           })
           .strict()
           .parse(await c.req.json());
-        bootstrapSubmitted = true;
+        if ((request.bootstrapSource === 'cf') === (request.bootstrapToken !== undefined))
+          throw new LogArchiveApiError(400, 'log_archive_request_invalid');
+        bootstrapSubmitted = request.bootstrapToken !== undefined;
         if (!implementedLogArchiveModes().includes(request.mode))
           throw new LogArchiveApiError(409, 'log_archive_mode_not_implemented');
         const baseDir = findAuthrimBaseDir(process.cwd());
@@ -2582,6 +2617,30 @@ export function createApiRoutes(): Hono {
           !(await isColdWriteTokenSupplied(
             resolveWebDeploymentKeysDir(baseDir, request.environment, config)
           ));
+        let bootstrapToken = request.bootstrapToken;
+        if (request.bootstrapSource === 'cf') {
+          if (!cfBootstrapAvailable(accountId))
+            throw new LogArchiveApiError(409, 'log_archive_cf_bootstrap_unavailable');
+          const plan = await planSetupIssuedLogArchiveBootstrap({
+            baseDir,
+            environment: request.environment,
+          });
+          if (plan.kind === 'refuse')
+            throw new LogArchiveApiError(409, 'log_archive_staged_credentials_exist');
+          if (plan.kind === 'reuse') bootstrapToken = plan.token;
+          else
+            try {
+              bootstrapToken = await issueCfBootstrapToken({
+                accountId,
+                environment: request.environment,
+                purpose: 'log-archive',
+              });
+            } catch {
+              throw new LogArchiveApiError(502, 'log_archive_cf_bootstrap_issue_failed');
+            }
+          bootstrapSubmitted = true;
+        }
+        if (!bootstrapToken) throw new LogArchiveApiError(400, 'log_archive_request_invalid');
         coldIssuing = coldIssue;
         issuanceStarted = true;
         const {
@@ -2591,7 +2650,9 @@ export function createApiRoutes(): Hono {
         } = await ensureLogArchiveTokens({
           baseDir,
           accountId,
-          ...request,
+          environment: request.environment,
+          mode: request.mode,
+          bootstrapToken,
           // Pipelines environments get the cold archive by default; an operator-supplied cold
           // token (environment variable) takes precedence and no cold child is issued then.
           ...(coldIssue ? { cold: true } : {}),
@@ -4749,6 +4810,7 @@ export function createApiRoutes(): Hono {
             externalSchemaReady: z.boolean().optional(),
             bootstrapToken: z.string().min(20).max(4096).regex(/^\S+$/u).optional(),
             tokenOwnership: z.enum(['account', 'user']).optional(),
+            bootstrapSource: z.literal('cf').optional(),
             recoverWorkerOwnership: z.boolean().optional(),
           })
           .strict()
@@ -4766,15 +4828,26 @@ export function createApiRoutes(): Hono {
           );
         }
         const body = bodyResult.data;
-        if (body.bootstrapToken !== undefined || body.tokenOwnership !== undefined) {
+        const cfBootstrapRequested = body.bootstrapSource === 'cf';
+        if (
+          body.bootstrapToken !== undefined ||
+          body.tokenOwnership !== undefined ||
+          cfBootstrapRequested
+        ) {
           if (!isSameLoopbackOrigin(c.req.url, c.req.header('Origin'))) {
             return c.json({ success: false, error: 'Invalid setup origin' }, 403);
           }
-          if (!body.bootstrapToken || !body.tokenOwnership) {
-            return c.json({ success: false, error: 'Invalid bootstrap token input' }, 400);
+          if (cfBootstrapRequested) {
+            if (body.bootstrapToken !== undefined || body.tokenOwnership !== undefined) {
+              return c.json({ success: false, error: 'Invalid bootstrap token input' }, 400);
+            }
+          } else {
+            if (!body.bootstrapToken || !body.tokenOwnership) {
+              return c.json({ success: false, error: 'Invalid bootstrap token input' }, 400);
+            }
+            bootstrapToken = body.bootstrapToken;
+            bootstrapOwnership = body.tokenOwnership;
           }
-          bootstrapToken = body.bootstrapToken;
-          bootstrapOwnership = body.tokenOwnership;
         }
         const {
           dryRun = false,
@@ -5093,7 +5166,14 @@ export function createApiRoutes(): Hono {
             }
           }
         }
-        const hasBootstrapInput = bootstrapToken.length > 0 && bootstrapOwnership !== null;
+        // A cf request asks setup to issue the token only if the Control bootstrap still needs one:
+        // a ready or recoverable bootstrap resumes without a new token.
+        const cfBootstrapNeeded =
+          cfBootstrapRequested &&
+          !existingControlTokenBootstrapReady &&
+          recoveringControlTokenBootstrapOwnership === null;
+        const hasBootstrapInput =
+          cfBootstrapNeeded || (bootstrapToken.length > 0 && bootstrapOwnership !== null);
         const hasRecoverableBootstrap = recoveringControlTokenBootstrapOwnership !== null;
         if (
           (!automaticProvisioning && hasBootstrapInput) ||
@@ -5118,15 +5198,29 @@ export function createApiRoutes(): Hono {
         if (!dryRun && automaticProvisioning && hasBootstrapInput) {
           const accountId = releaseConfig.cloudflare?.accountId ?? (await getAccountId());
           if (!accountId) throw new Error('cloudflare_config_account_id_missing');
-          const detectedOwnership = await preflightCloudflareBootstrapToken({
-            accountId,
-            token: bootstrapToken,
-          });
-          if (bootstrapOwnership !== detectedOwnership) {
-            addProgress(`Cloudflare bootstrap token ownership detected as ${detectedOwnership}`);
+          if (cfBootstrapNeeded) {
+            // Checked now so the deploy does not start without it; the token itself is issued
+            // only right before the Control bootstrap uses it, after the Workers are deployed.
+            if (!cfBootstrapAvailable(accountId)) {
+              markInitialDeploymentError('cf_bootstrap_unavailable');
+              await flushProgressLog();
+              return c.json({ success: false, error: 'cf_bootstrap_unavailable' }, 409);
+            }
+            bootstrapOwnership = 'account';
+            addProgress('Setup will issue the Cloudflare bootstrap token through cf');
+          } else {
+            const detectedOwnership = await preflightCloudflareBootstrapToken({
+              accountId,
+              token: bootstrapToken,
+              authorityFor: (ownership) =>
+                createTokenAuthority({ accountId, ownership, bootstrapToken }),
+            });
+            if (bootstrapOwnership !== detectedOwnership) {
+              addProgress(`Cloudflare bootstrap token ownership detected as ${detectedOwnership}`);
+            }
+            bootstrapOwnership = detectedOwnership;
+            addProgress('Cloudflare bootstrap token read preflight passed');
           }
-          bootstrapOwnership = detectedOwnership;
-          addProgress('Cloudflare bootstrap token read preflight passed');
         }
         state.config = releaseConfig;
         addProgress(`Loaded locked config from ${configPath}`);
@@ -5385,7 +5479,10 @@ export function createApiRoutes(): Hono {
               !remotelyVerifiedExistingComponents.includes('ar-control')
               ? ['ar-control']
               : [],
-            { automaticProvisioning: automaticProvisioning && !bootstrapToken }
+            {
+              // A bootstrap still to come (pasted, or issued through cf after deploy) creates them.
+              automaticProvisioning: automaticProvisioning && !bootstrapToken && !cfBootstrapNeeded,
+            }
           );
           if (missingControlSecrets.length > 0) {
             const missingSecretsError = `Missing required Control Worker secrets: ${missingControlSecrets.join(', ')}`;
@@ -5918,7 +6015,7 @@ export function createApiRoutes(): Hono {
           ...lookupHmacDeployOptions(
             (await loadLockFileAuto(rootDir, env)).lock?.controlKeyState?.lookupHmac
           ),
-          automaticProvisioning: automaticProvisioning && !bootstrapToken,
+          automaticProvisioning: automaticProvisioning && !bootstrapToken && !cfBootstrapNeeded,
           cleanupLegacyStaticSecrets: true,
           deployConfigLockProof: deployConfigLock?.proof,
           workerScriptOwnership: initialWorkerOwnership,
@@ -6037,6 +6134,20 @@ export function createApiRoutes(): Hono {
             }
           }
 
+          if (cfBootstrapNeeded && !bootstrapToken) {
+            const accountId = releaseConfig.cloudflare?.accountId ?? (await getAccountId());
+            if (!accountId) throw new Error('control_token_bootstrap_target_missing');
+            try {
+              bootstrapToken = await issueCfBootstrapToken({
+                accountId,
+                environment: env,
+                purpose: 'control',
+              });
+            } catch {
+              throw new Error('cf_bootstrap_issue_failed');
+            }
+            addProgress('Issued the Cloudflare bootstrap token through cf');
+          }
           if ((bootstrapToken && bootstrapOwnership) || recoveringControlTokenBootstrapOwnership) {
             const accountId = releaseConfig.cloudflare?.accountId ?? (await getAccountId());
             const controlDatabaseId = verifiedWorkerLock.d1.CONTROL_DB?.id;
@@ -6350,7 +6461,10 @@ export function createApiRoutes(): Hono {
               env,
               bootstrapConfig,
               addProgress,
-              { databaseIdentifier: requireLockedCoreDatabaseIdentifier() }
+              {
+                databaseIdentifier: requireLockedCoreDatabaseIdentifier(),
+                configNamespaceId: existingDeploymentLock?.kv.AUTHRIM_CONFIG?.id,
+              }
             );
             if (runtimeProfileSeedResult.success) {
               addProgress(

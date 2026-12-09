@@ -1,14 +1,13 @@
 {
   "formatVersion": 2,
-  "productVersion": "0.5.1",
-  "minimumProductVersion": "0.5.0",
+  "productVersion": "0.5.2",
   "databaseCompatibility": "fresh_and_forward",
   "freshInstallBaseline": {
     "productVersion": "0.5.0"
   },
   "upgradePaths": [
     {
-      "fromProductVersion": "0.5.0",
+      "fromProductVersion": "0.5.1",
       "kind": "delta",
       "streams": [
         {
@@ -20,107 +19,7 @@
             "core",
             "tenant_core"
           ],
-          "files": [
-            {
-              "path": "002_0_5_1_core_delta.sql",
-              "checksum": "bdd67e6fd99b18af2d25cc7cdf769290d8a9f632a4387cd2b439b98110e7b1d3",
-              "semanticEvidence": {
-                "schemaChecksum": "9eb2458c62cf545cf6b9865c62e5d7b0c97d22ee6207d7394d8dac20a17665cd",
-                "seedChecksum": "77214069869f77ff7358e6af167fe060df120ad756be6a32c564f525c600e0a9",
-                "objectCount": 762
-              },
-              "supersedes": [
-                {
-                  "path": "003_credential_status_list_formats.sql",
-                  "checksum": "153c234a21fc2ef4f4249b7715e1a71f8dc0c0a5e6d52fc97fc420ab8fe09a7a"
-                },
-                {
-                  "path": "004_screens_version.sql",
-                  "checksum": "a71542865d5aa467253b0e54822d4527aded649027e12f9c4f09aad59342e1f7"
-                },
-                {
-                  "path": "005_flow_interaction_submit_claim.sql",
-                  "checksum": "1d11e0cff4b6861ab94ec3d765bd641ad3f70e81992a75bc107e6eecaeacb960"
-                },
-                {
-                  "path": "006_external_idp_data_deletion_requests.sql",
-                  "checksum": "edf5b7a5fea4a2821140d30667bdd39bb58be092d5e96dbea2bf815d4f0644dc"
-                },
-                {
-                  "path": "007_account_registration_pending.sql",
-                  "checksum": "8603b8e6d123432eabf36bb1ca8f2bf668f08c74c84cef3341f77e10a11ff7e2"
-                },
-                {
-                  "path": "008_sign_in_flow_challenge_binding.sql",
-                  "checksum": "956b1c03834c84376fc3f5f960894a8d185a2b6e9f5ed77d41807fa925723fee"
-                },
-                {
-                  "path": "009_consent_policies_removed.sql",
-                  "checksum": "2345ea67a3577e00bf916891eeccd9acd9d684b14b7bff5776ce4e8550442c8f"
-                },
-                {
-                  "path": "010_information_release_consent.sql",
-                  "checksum": "c37b66fda7a0c512e072e49486ab184048419251b9ed41b2b869ced0c5b97fe2"
-                },
-                {
-                  "path": "011_saml_sp_release_consent.sql",
-                  "checksum": "ae4ccf262942c2f11e125a0740cd715d9c3a63d6e7fea8371113740037e7fec2"
-                },
-                {
-                  "path": "012_oauth_client_enabled.sql",
-                  "checksum": "add03dc182bd6d94e597740db74f7e54ca5b1e37b63435f1ebcbd3ac8ac380f1"
-                },
-                {
-                  "path": "013_default_consent_statements.sql",
-                  "checksum": "7a99c9709dbc3c5ec20528bf0c0dc44a7ecef8f2614f309403c26a543599936c"
-                },
-                {
-                  "path": "014_shared_launcher_states.sql",
-                  "checksum": "c10bb8d2523b6b3c4f3079a4d6111e77fe4e51f360adafc766a52a6a0ee4255f"
-                },
-                {
-                  "path": "015_end_user_groups.sql",
-                  "checksum": "2bc148b5e2717b73635d05905bae151b5f39952897bc77f6c819cdc44821fcad"
-                },
-                {
-                  "path": "016_invitation_group.sql",
-                  "checksum": "37782607f62cd33c49e4c2a17c51f3992351e1972a079cc3dd5758c77327e500"
-                },
-                {
-                  "path": "017_service_group_scim_membership_inputs.sql",
-                  "checksum": "6c5ed4504c2b296ad39bd321de4f95c83bfb46c75d53bc8d00989e04a0d8651e"
-                },
-                {
-                  "path": "018_remove_organizations.sql",
-                  "checksum": "e11a61fb2d72569f77b37aefeab652b61a3aedf4f8fbe01b1d81db8ca4d351d5"
-                },
-                {
-                  "path": "019_dynamic_publication_unknown_groups.sql",
-                  "checksum": "a7c92dbfac01e6ce49afd5501a7769f040156aaac266f6a8c10b415478012cdc"
-                },
-                {
-                  "path": "020_relationship_userset_relation.sql",
-                  "checksum": "ded5ab64b3def4fa4927cf72e53bf52b43dd67273fae13fb49b2f919ab7f494c"
-                },
-                {
-                  "path": "021_check_resource_registry.sql",
-                  "checksum": "67f7c5177ff12f49f9744f303570ee52fb3a2ecbc95a0b8827918c7d05f5bb0e"
-                },
-                {
-                  "path": "022_canonical_consent_history.sql",
-                  "checksum": "78d41f0ece1a3efdf452d5c7d935c4883c8c5195b9c72080812353c4a3aa0688"
-                },
-                {
-                  "path": "023_client_webauthn_related_origins.sql",
-                  "checksum": "72728135a4c8333c29c7e492800bb113c1478f5b4edd9638756cf2fc834957d8"
-                },
-                {
-                  "path": "024_saml_sp_release_consent_labels.sql",
-                  "checksum": "9d16377d816ef620bdbaced1ec8ce5a6b5d2f550c2c627d04704862ab2feb7cd"
-                }
-              ]
-            }
-          ]
+          "files": []
         },
         {
           "id": "pii-d1",
@@ -131,27 +30,7 @@
             "pii",
             "tenant_pii"
           ],
-          "files": [
-            {
-              "path": "002_0_5_1_pii_delta.sql",
-              "checksum": "9a4982eddde7b718284625391c310c5edb002cf6371c19d156d4026653523026",
-              "semanticEvidence": {
-                "schemaChecksum": "1a7352aa39a7e31adf51d5ac59c4b69566fb8769d9b4d937481435237817fbea",
-                "seedChecksum": "30879126a83d7df6e00a0aea1bb023877dd0c879788b79dc6b0a0bc0e1ae4f9a",
-                "objectCount": 163
-              },
-              "supersedes": [
-                {
-                  "path": "003_screen_responses.sql",
-                  "checksum": "3042f0a094d1888288992b9c67bd7badd33743443b4a54ea2f9789e83f79e024"
-                },
-                {
-                  "path": "004_account_pii_erasure_markers.sql",
-                  "checksum": "c1e9b68e1bd5165b51d87ba2af160926f1ae82049f15fb5c01f12f6f9b78fc78"
-                }
-              ]
-            }
-          ]
+          "files": []
         },
         {
           "id": "admin-d1",
@@ -161,151 +40,7 @@
           "logicalRoles": [
             "admin"
           ],
-          "files": [
-            {
-              "path": "002_0_5_1_admin_delta.sql",
-              "checksum": "753dc80eaa604b91bab4a0b16ef7dd909d61c2f9d07fa7b4487e7cc0e3255e73",
-              "semanticEvidence": {
-                "schemaChecksum": "2da5e921e6904fbecc67f2b4847a8913cfba3a130fcaaf16b1c02843b1ec7db9",
-                "seedChecksum": "535c613bb5af8b312dd59ebcd62d21f26a7a2bcd4832c63e881ebda9e1668735",
-                "objectCount": 688
-              },
-              "supersedes": [
-                {
-                  "path": "003_admin_session_passkey_evidence.sql",
-                  "checksum": "804e60a28fd0ebac4eae109c155d370382115e58c1bb452199fd28cca68f29d6"
-                },
-                {
-                  "path": "004_admin_second_factors.sql",
-                  "checksum": "380ec11a047ab1708cf5b43d046e4e4bfff0449f0ab70d612b0a2c23e3faaf57"
-                },
-                {
-                  "path": "005_admin_second_factor_recoveries.sql",
-                  "checksum": "487771dd483e03af0d98dc2b574ca080f35193edba9ea4d905477b1f7f909fa5"
-                },
-                {
-                  "path": "006_admin_notices.sql",
-                  "checksum": "c1aa29d96fc7a0e0ed7ac454d1adfa869174e1fa470dd46adcbae581e7ee3a0a"
-                },
-                {
-                  "path": "007_admin_notice_indexes.sql",
-                  "checksum": "88f99487b8e0becc6a2e713723a96097de821da17886524ac2583457f161ef42"
-                },
-                {
-                  "path": "008_admin_notice_delivery.sql",
-                  "checksum": "c385bfa6d360f6a0b3a39d6b59ec1f66d649df38228581b7bd206deb96ae28eb"
-                },
-                {
-                  "path": "009_login_ui_themes.sql",
-                  "checksum": "471446e9ada72235ddccc310959490ecb2c8cfb16733b581c9d15ddddf1f9b86"
-                },
-                {
-                  "path": "010_keyring_second_factor_recoveries.sql",
-                  "checksum": "3a266ffccf0d21d2c197638b717944edb4f268e37169ff8972eb7c228f6fc093"
-                },
-                {
-                  "path": "011_admin_second_factor_reenroll_window.sql",
-                  "checksum": "f5593e9e1d5884d26320391ca02bca66f56ce13b37e983ed7f43b13ca0625c44"
-                },
-                {
-                  "path": "012_admin_groups.sql",
-                  "checksum": "7ae1ed299a343913d59766635841c1fc87ed41c3c2188dc4891c41efadce5861"
-                },
-                {
-                  "path": "013_authentication_method_profiles.sql",
-                  "checksum": "b61f761ba41b4e50e052fa1074be890783098fb5229cfd525423f5159ff489e8"
-                },
-                {
-                  "path": "014_session_profiles.sql",
-                  "checksum": "b30b9d46d5c0023b37e04905e3cd3934c303ce123c1d59c95d563465f1e4f534"
-                },
-                {
-                  "path": "015_platform_profiles.sql",
-                  "checksum": "6db3e2e46b1a11c61a6007fba3af4119b682315d73e35a9a9db7ae583b5d5390"
-                },
-                {
-                  "path": "016_admin_invitation_code_delivery.sql",
-                  "checksum": "e9c464dfe4eeea88496a56844db53a0ec642e958c87151f8ad4db543a07164db"
-                },
-                {
-                  "path": "017_mapped_identifier_values.sql",
-                  "checksum": "b9531378e524a0d69b98a788e7cb1fd209f37fe05a3115631425491b73d5d88c"
-                },
-                {
-                  "path": "018_drop_persistent_identifier_profiles.sql",
-                  "checksum": "3d87949350184181d2199ebc8e1cb0045a8d6fc107b68a032df7af5a1981083b"
-                },
-                {
-                  "path": "019_mapped_identifier_values_account_binding.sql",
-                  "checksum": "59a1871fb6080e01108afcb966e5610a497c9e3125490ee9f748803b359b0e2d"
-                },
-                {
-                  "path": "020_identifier_source_values.sql",
-                  "checksum": "c380e35c9685f84ddf4e3f75c254f5ad7ea5c234431a61d2a50a204b2506c26c"
-                },
-                {
-                  "path": "021_mapping_transform_step_target.sql",
-                  "checksum": "1586c263c77a7d80646e4115992732f8b43aabe20396b00113e19fac27115234"
-                },
-                {
-                  "path": "022_mapped_identifier_exceptions.sql",
-                  "checksum": "cb74b772581fc4c69f693fb64678c7ef42c483be9efa8a57b61cc9e6170fcdff"
-                },
-                {
-                  "path": "023_mapping_rule_graph.sql",
-                  "checksum": "2deaf4914d48c774ee0a8d31373c0d25dbc2cb66099e0a41d0b2d370654d36e6"
-                },
-                {
-                  "path": "024_admin_onboarding_progress.sql",
-                  "checksum": "3c3add59e75d76d1be2b08ea481faf4f8c3ddb49a0a3cef12eb60401a0b206f1"
-                },
-                {
-                  "path": "025_tenant_admin_saml_dr_bundle.sql",
-                  "checksum": "6f4335fd407f35b136677833c2ebebb71f29fbca37819c26267388e26c915dcf"
-                },
-                {
-                  "path": "026_platform_launchers.sql",
-                  "checksum": "c157677036c1bc84590180f8b02c7aa745e8b27cb88729b2ae974ea6cb7e765f"
-                },
-                {
-                  "path": "027_admin_totp_second_factor.sql",
-                  "checksum": "9dd293d43496d792c306317a6d5dcd83268885f449ce7019a2c350da5697d44e"
-                },
-                {
-                  "path": "028_system_logs_permission.sql",
-                  "checksum": "233f130db139c9e50523a052c0927370d6e6591be1f3681c21172118fd39bebd"
-                },
-                {
-                  "path": "029_drop_logging_key_registry.sql",
-                  "checksum": "ab4995e501efcb2d58c06e07df76261b2f8aaf571a500d906d26eb652d4e7c2c"
-                },
-                {
-                  "path": "030_groups_permissions.sql",
-                  "checksum": "23c2732e9d06c424a41f5b895a0a38105dc852278c00a8a68fd87552b138fcdb"
-                },
-                {
-                  "path": "031_tenant_service_flow_presets.sql",
-                  "checksum": "6d2b9eb81b4f35a664936725c6f2f0997345c0d9d20d06ae4a3b1078ea428c01"
-                },
-                {
-                  "path": "032_log_archive_cold_transfer.sql",
-                  "checksum": "285e47dd5e1af337873307f80751c0a5e522480226d1bc0da62c4c5083de59dc"
-                },
-                {
-                  "path": "033_log_archive_cold_sweeps.sql",
-                  "checksum": "0d2243ae6dc21f6868e0ed44f0392e183e8db3edd26c2e21dc303386380eb39e"
-                },
-                {
-                  "path": "034_log_archive_cold_sweeps_reclaim.sql",
-                  "checksum": "d1e71d3e02c20873b10f4bcfeca9be48fc6ea459f6cd51ab231582fb5020e437"
-                },
-                {
-                  "path": "035_log_archive_cold_day_recopy.sql",
-                  "checksum": "0fa9decc48b03eb5b7ffd7288be2ddfda10cceae7f8c0e28a5833bbde6170c85"
-                }
-              ]
-            }
-          ]
+          "files": []
         },
         {
           "id": "control-d1",
@@ -315,31 +50,7 @@
           "logicalRoles": [
             "control"
           ],
-          "files": [
-            {
-              "path": "002_0_5_1_control_delta.sql",
-              "checksum": "36952c805895cf75decc3c6d72bd9e8c4bcdfd4ac32ad456b2abf3ad335ed734",
-              "semanticEvidence": {
-                "schemaChecksum": "e5a0eab5ded8f21ac9f88654912ad1127c5ef42d1923662eab7400a12e81056e",
-                "seedChecksum": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-                "objectCount": 265
-              },
-              "supersedes": [
-                {
-                  "path": "003_service_site_binding.sql",
-                  "checksum": "812a9b0bb20f3a7143d25f36ea569c4c5d104351bd8062d71fa3da371da88e1b"
-                },
-                {
-                  "path": "004_backup_boundary_rearm.sql",
-                  "checksum": "185988a6164467ba6e1e95046926da2a36df694f4cf2f5f60b4f2d8cbd395829"
-                },
-                {
-                  "path": "005_backup_export_notice.sql",
-                  "checksum": "d94572b5889f8798c3ec6f1a8c0d1bde5273b86750374af74fa3e9c3d490ebc4"
-                }
-              ]
-            }
-          ]
+          "files": []
         },
         {
           "id": "lookup-d1",
@@ -371,95 +82,7 @@
             "custom",
             "policy"
           ],
-          "files": [
-            {
-              "path": "002_0_5_1_core_delta.sql",
-              "checksum": "6237e5671a7601f83b4f008e9b0e72e577d15fdecff628b3f2b77fae171becc6",
-              "semanticEvidence": {
-                "schemaChecksum": "7e4938bc93c9e0ea47b717fecb3523030e88833e2759556d55d381aec8e78166",
-                "seedChecksum": "07712bcab29600981b23a07179b25e3e77a7783d478729e9d51b8b385f0f06c4",
-                "objectCount": 106
-              },
-              "supersedes": [
-                {
-                  "path": "004_screens_version.sql",
-                  "checksum": "2cc347a913f919408ff92c6e36df016061d50f2aacb1b2cadcc9afc163a7c51d"
-                },
-                {
-                  "path": "005_flow_interaction_submit_claim.sql",
-                  "checksum": "601c831bac4b2af2406ac88da40654a8ae0680efca879afb4191b4f0b36bc05f"
-                },
-                {
-                  "path": "007_account_registration_pending.sql",
-                  "checksum": "63d2e00eb3f4aefb1d3bfdbc74b6a6eb187c80df7458fd123d34d74403f4d2e2"
-                },
-                {
-                  "path": "009_consent_policies_removed.sql",
-                  "checksum": "c6b12b016ca9b12d243ea19374c7c456c240f59e0f48d55a7a702cb61df7c958"
-                },
-                {
-                  "path": "010_information_release_consent.sql",
-                  "checksum": "961ee6f0d3ba12255374a1230049f2ee70d636e4cb7150489122b571d5f4c553"
-                },
-                {
-                  "path": "011_saml_sp_release_consent.sql",
-                  "checksum": "b5ccc3d6c7350ef76298cf22f8ca2d94307fdce2f4306c151a7545fa3994f382"
-                },
-                {
-                  "path": "012_oauth_client_enabled.sql",
-                  "checksum": "add03dc182bd6d94e597740db74f7e54ca5b1e37b63435f1ebcbd3ac8ac380f1"
-                },
-                {
-                  "path": "013_default_consent_statements.sql",
-                  "checksum": "74af3c74eca9aa1174d16887a1bb3fe96399786ac11fd9b7e447f5c58179ed56"
-                },
-                {
-                  "path": "014_shared_launcher_states.sql",
-                  "checksum": "efc1392bf0381d0785f564b840608df003f6406aa76293889baea64da2b44e09"
-                },
-                {
-                  "path": "015_end_user_groups.sql",
-                  "checksum": "32eeb019531135e3085416c455b692e0c37445c9bbc180c7d16ebedafe3ae41e"
-                },
-                {
-                  "path": "016_invitation_group.sql",
-                  "checksum": "61335a1530d612bf7da6227cf7eabad700f1728e68927d96c0743d5faa24a739"
-                },
-                {
-                  "path": "017_service_group_scim_membership_inputs.sql",
-                  "checksum": "fb87ac29a4792935616706c2b5ec7ad3773ee3eb0cef29ff978b358f0fe8c636"
-                },
-                {
-                  "path": "018_remove_organizations.sql",
-                  "checksum": "d86c9d5ff7310dd405cace45f49efcc606205863425df1212125567580eb78de"
-                },
-                {
-                  "path": "019_dynamic_publication_unknown_groups.sql",
-                  "checksum": "a7c92dbfac01e6ce49afd5501a7769f040156aaac266f6a8c10b415478012cdc"
-                },
-                {
-                  "path": "020_relationship_userset_relation.sql",
-                  "checksum": "41e24409284c3b62245821a977e8b5e300e5e36fd4cf4a317b629dbbfe835c05"
-                },
-                {
-                  "path": "021_check_resource_registry.sql",
-                  "checksum": "95858bdad9bc35262915fa68f5b850e756b85e375065a1d089a16b14aeb362a8"
-                },
-                {
-                  "path": "022_canonical_consent_history.sql",
-                  "checksum": "2fff6dac779dcb6c93e7a4e2af865c738071ba046ba7b7ee27a66382e5a817d1"
-                },
-                {
-                  "path": "023_client_webauthn_related_origins.sql",
-                  "checksum": "72728135a4c8333c29c7e492800bb113c1478f5b4edd9638756cf2fc834957d8"
-                },
-                {
-                  "path": "024_saml_sp_release_consent_labels.sql",
-                  "checksum": "9d16377d816ef620bdbaced1ec8ce5a6b5d2f550c2c627d04704862ab2feb7cd"
-                }
-              ]
-            }
-          ]
+          "files": []
         },
         {
           "id": "pii-postgresql",
@@ -469,27 +92,7 @@
           "logicalRoles": [
             "pii"
           ],
-          "files": [
-            {
-              "path": "002_0_5_1_pii_delta.sql",
-              "checksum": "215eb36e6347354e21e1be7eece6c92ffd6565eeb2772bd4ea32ccb8010c57ef",
-              "semanticEvidence": {
-                "schemaChecksum": "e79298af58eae83e9da85b440c81efe2828b1c179064c98ad26feb8d8df5fc9d",
-                "seedChecksum": "9656369289cfee1eea9dafdb69b617bd564c7512bbb97514512849adcefcbc4c",
-                "objectCount": 21
-              },
-              "supersedes": [
-                {
-                  "path": "003_screen_responses.sql",
-                  "checksum": "07eae09b39f1c590833504629f80817367f79f59111799c03203d92b641f6bef"
-                },
-                {
-                  "path": "004_account_pii_erasure_markers.sql",
-                  "checksum": "d943b05bd074cd90bcd6ce1cb03c8081824d4f05b1f7bbca44aef1937eb358da"
-                }
-              ]
-            }
-          ]
+          "files": []
         }
       ]
     }

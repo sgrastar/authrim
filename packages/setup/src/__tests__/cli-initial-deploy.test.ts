@@ -1483,7 +1483,7 @@ describe('CLI initial deployment', () => {
       env,
       expect.any(Object),
       expect.any(Function),
-      { databaseIdentifier: 'core-id' }
+      { databaseIdentifier: 'core-id', configNamespaceId: expect.any(String) }
     );
 
     const lock = JSON.parse(await readFile(join(root, '.authrim', env, 'lock.json'), 'utf-8'));

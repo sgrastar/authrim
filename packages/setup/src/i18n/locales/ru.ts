@@ -205,17 +205,17 @@ const ru: Translations = {
   'domain.diagnostic.not_logged_in.body':
     'Authrim не смог подтвердить вход в Cloudflare для этой проверки зоны.',
   'domain.diagnostic.not_logged_in.next':
-    '1. Выполните `wrangler login` в терминале.\n2. Перезагрузите эту страницу.\n3. Повторно проверьте зону.',
+    '1. Выполните `{{command}}` в терминале.\n2. Перезагрузите эту страницу.\n3. Повторно проверьте зону.',
   'domain.diagnostic.token_unavailable.title': 'Не удалось загрузить токен Cloudflare',
   'domain.diagnostic.token_unavailable.body':
     'Похоже, вход Wrangler есть, но API-токен, нужный для доступа к зоне, пока недоступен.',
   'domain.diagnostic.token_unavailable.next':
-    '1. Перезагрузите эту страницу и проверьте снова.\n2. Если ошибка останется, заново выполните `wrangler login`.\n3. После этого повторите проверку зоны.',
+    '1. Перезагрузите эту страницу и проверьте снова.\n2. Если ошибка останется, заново выполните `{{command}}`.\n3. После этого повторите проверку зоны.',
   'domain.diagnostic.zone_read_forbidden.title': 'Доступ к списку зон ограничен',
   'domain.diagnostic.zone_read_forbidden.body':
     'Текущий токен Cloudflare не может читать список зон. Существующие зоны могут продолжить работать, но автоматическая проверка и помощь с DNS будут ограничены.',
   'domain.diagnostic.zone_read_forbidden.next':
-    '1. Сначала проверьте снова.\n2. Если ошибка останется, заново выполните `wrangler login`.\n3. Убедитесь, что у токена есть разрешение Zone:Read.\n4. Если зона уже существует, можно продолжить вручную.',
+    '1. Сначала проверьте снова.\n2. Если ошибка останется, заново выполните `{{command}}`.\n3. Убедитесь, что у токена есть разрешение Zone:Read.\n4. Если зона уже существует, можно продолжить вручную.',
   'domain.diagnostic.zone_not_found.title': 'Зона не найдена в этом аккаунте',
   'domain.diagnostic.zone_not_found.body':
     'Cloudflare ответил, но зона "{{zone}}" не видна в текущем аккаунте.',
@@ -798,6 +798,8 @@ const ru: Translations = {
   'web.prereq.checkingRequirements': 'Проверка системных требований...',
   'web.prereq.ready': 'Готово',
   'web.prereq.wranglerInstalled': 'Wrangler установлен',
+  'web.prereq.workersPlanPaid': 'Платный тариф Workers: да',
+  'web.prereq.workersPlanFree': 'Платный тариф Workers: нет (бесплатный тариф)',
   'web.prereq.loggedInAs': 'Вход выполнен как {{email}}',
 
   // Web UI Top Menu
@@ -907,6 +909,10 @@ const ru: Translations = {
     'Браузер заблокировал новую вкладку. Разрешите всплывающие окна и нажмите кнопку снова.',
   'web.deploy.bootstrapTokenRequired':
     'Перед развертыванием создайте и введите временный токен Cloudflare.',
+  'web.deploy.cfBootstrapNote':
+    'Setup выпускает этот одноразовый токен через ваш вход cf и отзывает его по завершении.',
+  'web.deploy.cfBootstrapFailed':
+    'Setup не удалось выпустить одноразовый токен через cf. Создайте его в панели Cloudflare и вставьте сюда.',
   'web.envDetail.automaticProvisioningTitle': 'Автоматическое провижининг',
   'web.envDetail.automaticProvisioningChecking': 'Проверка...',
   'web.envDetail.automaticProvisioningUnavailable': 'Недоступно',

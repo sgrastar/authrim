@@ -208,17 +208,17 @@ const fr: Translations = {
   'domain.diagnostic.not_logged_in.body':
     'Authrim n’a pas pu confirmer une connexion Cloudflare pour cette vérification de zone.',
   'domain.diagnostic.not_logged_in.next':
-    '1. Exécutez `wrangler login` dans votre terminal.\n2. Rechargez cette page.\n3. Vérifiez à nouveau la zone.',
+    '1. Exécutez `{{command}}` dans votre terminal.\n2. Rechargez cette page.\n3. Vérifiez à nouveau la zone.',
   'domain.diagnostic.token_unavailable.title': 'Le jeton Cloudflare n’a pas pu être chargé',
   'domain.diagnostic.token_unavailable.body':
     'La connexion Wrangler semble présente, mais le jeton API nécessaire pour lire la zone n’est pas encore disponible.',
   'domain.diagnostic.token_unavailable.next':
-    '1. Rechargez cette page puis vérifiez à nouveau.\n2. Si cela échoue encore, relancez `wrangler login`.\n3. Essayez ensuite de vérifier la zone de nouveau.',
+    '1. Rechargez cette page puis vérifiez à nouveau.\n2. Si cela échoue encore, relancez `{{command}}`.\n3. Essayez ensuite de vérifier la zone de nouveau.',
   'domain.diagnostic.zone_read_forbidden.title': 'L’accès à la liste des zones est limité',
   'domain.diagnostic.zone_read_forbidden.body':
     'Le jeton Cloudflare actuel ne peut pas lire la liste des zones. Les zones existantes peuvent encore fonctionner, mais la vérification automatique et l’assistance DNS seront limitées.',
   'domain.diagnostic.zone_read_forbidden.next':
-    '1. Vérifiez de nouveau une première fois.\n2. Si cela échoue encore, relancez `wrangler login`.\n3. Vérifiez que le jeton possède la permission Zone:Read.\n4. Si la zone existe déjà, vous pouvez continuer manuellement.',
+    '1. Vérifiez de nouveau une première fois.\n2. Si cela échoue encore, relancez `{{command}}`.\n3. Vérifiez que le jeton possède la permission Zone:Read.\n4. Si la zone existe déjà, vous pouvez continuer manuellement.',
   'domain.diagnostic.zone_not_found.title': 'La zone est introuvable dans ce compte',
   'domain.diagnostic.zone_not_found.body':
     'Cloudflare a répondu, mais la zone "{{zone}}" n’est pas visible dans le compte actuel.',
@@ -818,6 +818,8 @@ const fr: Translations = {
   'web.prereq.checkingRequirements': 'Vérification des exigences système...',
   'web.prereq.ready': 'Prêt',
   'web.prereq.wranglerInstalled': 'Wrangler installé',
+  'web.prereq.workersPlanPaid': 'Offre payante Workers : oui',
+  'web.prereq.workersPlanFree': 'Offre payante Workers : non (offre gratuite)',
   'web.prereq.loggedInAs': 'Connecté en tant que {{email}}',
 
   // Web UI Top Menu
@@ -929,6 +931,10 @@ const fr: Translations = {
     'Le navigateur a bloqué le nouvel onglet. Autorisez les fenêtres contextuelles et réessayez.',
   'web.deploy.bootstrapTokenRequired':
     'Créez et saisissez le token Cloudflare temporaire avant le déploiement.',
+  'web.deploy.cfBootstrapNote':
+    'Setup émet ce jeton à usage unique via votre connexion cf et le révoque une fois terminé.',
+  'web.deploy.cfBootstrapFailed':
+    "Setup n'a pas pu émettre le jeton à usage unique via cf. Créez-le depuis le tableau de bord Cloudflare et collez-le ici.",
   'web.envDetail.automaticProvisioningTitle': 'Provisionnement automatique',
   'web.envDetail.automaticProvisioningChecking': 'Vérification...',
   'web.envDetail.automaticProvisioningUnavailable': 'Indisponible',

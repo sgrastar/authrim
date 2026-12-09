@@ -1,4 +1,10 @@
 import { writeDeploymentArchiveFixture } from './fixtures/log-archive.js';
+import {
+  createFakeWorkersApi,
+  TEST_ACCOUNT_ID,
+  workersApiError,
+  workersApiResult,
+} from './fixtures/cloudflare-workers-api.js';
 import { acquireDeployConfigLock } from '../core/lock.js';
 import { getSecretNamesForWorker } from '../core/secrets.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -72,6 +78,33 @@ function installExecaMock(
     onTriggerValidation?: () => void;
   } = {}
 ): void {
+  // Worker deployments and traffic promotion go through the Cloudflare Workers REST API.
+  const workersApi = createFakeWorkersApi((call) => {
+    const component = call.workerName.replace(/^test-/u, '');
+    if (call.op === 'deployments.list') {
+      return workersApiResult({
+        deployments: [
+          {
+            id: `baseline-${component}`,
+            versions: [{ version_id: `old-${component}`, percentage: 100 }],
+          },
+        ],
+      });
+    }
+    if (call.op === 'deployments.create') {
+      events.push({ kind: 'promote', component });
+      const specs = (
+        call.body as { versions: Array<{ version_id: string; percentage: number }> }
+      ).versions.map((version) => `${version.version_id}@${version.percentage}%`);
+      if (behavior.failPromotionSpec && specs.includes(behavior.failPromotionSpec)) {
+        return workersApiError(400, 10021, 'invalid deployment');
+      }
+    }
+    return undefined;
+  });
+  vi.stubEnv('CLOUDFLARE_ACCOUNT_ID', TEST_ACCOUNT_ID);
+  vi.stubEnv('CLOUDFLARE_API_TOKEN', 'test-token');
+  vi.stubGlobal('fetch', workersApi.fetch);
   vi.mocked(execa).mockImplementation((async (
     _command: string,
     args: string[],
@@ -90,26 +123,8 @@ function installExecaMock(
         join(String(options?.env?.WRANGLER_OUTPUT_FILE_DIRECTORY), 'wrangler-output.ndjson'),
         `${JSON.stringify({ type: 'version-upload', version_id: `new-${component}` })}\n`
       );
-    } else if (commandArgs.includes('versions') && commandArgs.includes('deploy')) {
-      events.push({ kind: 'promote', component });
-      if (behavior.failPromotionSpec && commandArgs.includes(behavior.failPromotionSpec)) {
-        throw Object.assign(new Error('400 invalid deployment'), {
-          stderr: '400 invalid deployment',
-          exitCode: 1,
-        });
-      }
     } else if (commandArgs.includes('triggers')) {
       behavior.onTriggerValidation?.();
-    } else if (commandArgs.includes('deployments') && commandArgs.includes('list')) {
-      return {
-        ...ok,
-        stdout: JSON.stringify([
-          {
-            id: `baseline-${component}`,
-            versions: [{ version_id: `old-${component}`, percentage: 100 }],
-          },
-        ]),
-      };
     } else if (commandArgs[2] === 'deploy' || commandArgs.includes('deploy')) {
       if (!commandArgs.includes('versions') && !commandArgs.includes('triggers')) {
         events.push({ kind: 'direct-deploy', component });
@@ -165,6 +180,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
   while (tempDirs.length > 0) {
     rmSync(tempDirs.pop()!, { recursive: true, force: true });
   }

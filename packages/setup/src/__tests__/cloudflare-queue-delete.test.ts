@@ -20,7 +20,6 @@ import {
   getQueueConsumerWorkerNamesForDeletion,
   listD1Databases,
   listPagesProjects,
-  parseQueueRows,
 } from '../core/cloudflare.js';
 import {
   CONTROL_TOKEN_CLEANUP_CREDENTIAL_UNAUTHORIZED,
@@ -106,43 +105,33 @@ describe('Cloudflare Queue deletion helpers', () => {
     ).toEqual(['test-ar-auth', 'test-ar-management']);
   });
 
-  it('parses Queue names from Wrangler table output', () => {
-    expect(
-      parseQueueRows(`
-        ┌──────────────────────┬──────────────┐
-        │ Name                 │ Created      │
-        ├──────────────────────┼──────────────┤
-        │ test-audit-queue     │ 2026-08-05   │
-        └──────────────────────┴──────────────┘
-      `)
-    ).toEqual([{ name: 'test-audit-queue' }]);
-  });
-
-  it('removes a Queue Worker consumer using Wrangler before Worker deletion', async () => {
-    execaMock.mockResolvedValueOnce({ exitCode: 0, stdout: '', stderr: '' });
+  it('removes a Queue Worker consumer by its immutable REST consumer ID', async () => {
+    mockCloudflareInventory(
+      [{ queue_name: 'test-audit-queue', queue_id: 'queue-audit' }],
+      [{ id: 'test-ar-management' }]
+    );
 
     await expect(deleteQueueConsumer('test-audit-queue', 'test-ar-management')).resolves.toBe(true);
 
-    expect(execaMock).toHaveBeenCalledWith(
+    expect(fetchMock).toHaveBeenCalledWith(
+      'https://api.cloudflare.com/client/v4/accounts/0123456789abcdef0123456789abcdef/queues/queue-audit/consumers/consumer-queue-audit',
+      expect.objectContaining({ method: 'DELETE' })
+    );
+    expect(execaMock).not.toHaveBeenCalledWith(
       'npx',
-      [
-        'wrangler',
-        'queues',
-        'consumer',
-        'worker',
-        'remove',
-        'test-audit-queue',
-        'test-ar-management',
-      ],
-      expect.objectContaining({
-        reject: false,
-        timeout: 30000,
-      })
+      expect.arrayContaining(['queues', 'consumer']),
+      expect.anything()
     );
   });
 
   it('detaches every environment Queue from the target consumer Worker', async () => {
-    execaMock.mockResolvedValue({ exitCode: 0, stdout: '', stderr: '' });
+    mockCloudflareInventory(
+      [
+        { queue_name: 'test-audit-queue', queue_id: 'queue-audit' },
+        { queue_name: 'test-logging-delivery-queue', queue_id: 'queue-logging' },
+      ],
+      [{ id: 'test-ar-management' }]
+    );
 
     const removed = await deleteQueueConsumersForWorkers(
       [{ name: 'test-audit-queue' }, { name: 'test-logging-delivery-queue' }],
@@ -156,34 +145,29 @@ describe('Cloudflare Queue deletion helpers', () => {
       ],
       errors: [],
     });
-    expect(execaMock.mock.calls.map(([, args]) => args)).toEqual([
-      [
-        'wrangler',
-        'queues',
-        'consumer',
-        'worker',
-        'remove',
-        'test-audit-queue',
-        'test-ar-management',
-      ],
-      [
-        'wrangler',
-        'queues',
-        'consumer',
-        'worker',
-        'remove',
-        'test-logging-delivery-queue',
-        'test-ar-management',
-      ],
+    expect(
+      fetchMock.mock.calls
+        .filter(([, init]) => (init as { method?: string } | undefined)?.method === 'DELETE')
+        .map(([url]) => String(url).split('/accounts/0123456789abcdef0123456789abcdef/')[1])
+    ).toEqual([
+      'queues/queue-audit/consumers/consumer-queue-audit',
+      'queues/queue-logging/consumers/consumer-queue-logging',
     ]);
   });
 
   it('preserves the actual Queue consumer detach failure', async () => {
-    execaMock.mockResolvedValueOnce({
-      exitCode: 1,
-      stdout: '',
-      stderr: 'authentication expired',
-    });
+    mockCloudflareInventory(
+      [{ queue_name: 'test-audit-queue', queue_id: 'queue-audit' }],
+      [{ id: 'test-ar-management' }],
+      [],
+      undefined,
+      [],
+      0,
+      undefined,
+      [],
+      undefined,
+      { detach: { match: 'test-audit-queue', error: 'authentication expired' } }
+    );
     const progress: string[] = [];
 
     const summary = await deleteQueueConsumersForWorkers(
@@ -199,15 +183,42 @@ describe('Cloudflare Queue deletion helpers', () => {
   });
 
   it('treats an already-unattached Queue consumer as an idempotent no-op', async () => {
-    execaMock.mockResolvedValueOnce({
-      exitCode: 1,
-      stdout: '',
-      stderr: 'The queue does not have a consumer for this script',
-    });
+    // The management Worker is not in the consumer list for this Queue.
+    mockCloudflareInventory([{ queue_name: 'test-audit-queue', queue_id: 'queue-audit' }]);
 
     await expect(
       deleteQueueConsumersForWorkers([{ name: 'test-audit-queue' }], ['test-ar-management'])
     ).resolves.toEqual({ removed: [], errors: [] });
+    expect(
+      fetchMock.mock.calls.filter(
+        ([, init]) => (init as { method?: string } | undefined)?.method === 'DELETE'
+      )
+    ).toHaveLength(0);
+  });
+
+  it('treats an absent Queue as an already-detached consumer', async () => {
+    mockCloudflareInventory([]);
+
+    await expect(deleteQueueConsumer('test-audit-queue', 'test-ar-management')).resolves.toBe(true);
+    await expect(
+      deleteQueueConsumersForWorkers([{ name: 'test-audit-queue' }], ['test-ar-management'])
+    ).resolves.toEqual({ removed: [], errors: [] });
+  });
+
+  it('fails a Queue consumer detach without Cloudflare API credentials', async () => {
+    delete process.env.CLOUDFLARE_API_TOKEN;
+    delete process.env.CLOUDFLARE_ACCOUNT_ID;
+
+    const summary = await deleteQueueConsumersForWorkers(
+      [{ name: 'test-audit-queue' }],
+      ['test-ar-management']
+    );
+    expect(summary.removed).toEqual([]);
+    expect(summary.errors).toEqual([
+      expect.stringContaining('Cloudflare API credentials are unavailable'),
+    ]);
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(execaMock).not.toHaveBeenCalled();
   });
 
   it('reads every API page even when Cloudflare returns fewer rows than requested', async () => {
@@ -436,10 +447,10 @@ describe('Cloudflare Queue deletion helpers', () => {
   it('retries a transient Queue inventory outage before deleting by immutable ID', async () => {
     mockCloudflareInventory([{ queue_name: 'test-audit-queue', queue_id: 'queue-test' }]);
     const inventoryFetch = fetchMock.getMockImplementation();
-    const inventoryExeca = execaMock.getMockImplementation();
-    if (!inventoryFetch || !inventoryExeca) throw new Error('inventory mock was not initialized');
-    let queueApiFailures = 14;
-    let queueWranglerFailures = 2;
+    if (!inventoryFetch) throw new Error('inventory mock was not initialized');
+    // Two full bounded API reads (4 attempts each) fail: the advisory detection scan and the
+    // first preflight attempt. The preflight retry then succeeds.
+    let queueApiFailures = 8;
     fetchMock.mockImplementation(
       async (input: string | URL | Request, init?: Parameters<typeof fetch>[1]) => {
         if (String(input).includes('/queues?') && queueApiFailures > 0) {
@@ -449,13 +460,6 @@ describe('Cloudflare Queue deletion helpers', () => {
         return inventoryFetch(input, init);
       }
     );
-    execaMock.mockImplementation(async (command: string, args: string[], options: unknown) => {
-      if (args.slice(1).join(' ') === 'queues list' && queueWranglerFailures > 0) {
-        queueWranglerFailures -= 1;
-        throw new Error('temporary Wrangler Queue inventory failure');
-      }
-      return inventoryExeca(command, args, options);
-    });
     const progress: string[] = [];
 
     const result = await deleteEnvironment({
@@ -569,18 +573,10 @@ describe('Cloudflare Queue deletion helpers', () => {
     ).rejects.toBeInstanceOf(EnvironmentInventoryUnavailableError);
   });
 
-  it('accepts name-only Wrangler Pages inventory when the target environment has no project', async () => {
+  it('surfaces a Pages API failure without a name-only Wrangler fallback', async () => {
     process.env.CLOUDFLARE_API_TOKEN = 'test-token';
     process.env.CLOUDFLARE_ACCOUNT_ID = '0123456789abcdef0123456789abcdef';
     fetchMock.mockRejectedValue(new Error('temporary Pages API failure'));
-    execaMock.mockResolvedValue({
-      exitCode: 0,
-      stdout: `
-        │ Project Name    │ Project Domains             │ Git Provider │ Last Modified │
-        │ authrim-website │ authrim-website.pages.dev   │ Yes          │ 1 week ago    │
-      `,
-      stderr: '',
-    });
 
     await expect(
       listPagesProjects({
@@ -588,29 +584,8 @@ describe('Cloudflare Queue deletion helpers', () => {
         requireIdentity: true,
         requireIdentityForEnvironment: 'conformance',
       })
-    ).resolves.toEqual([{ name: 'authrim-website' }]);
-  });
-
-  it('still blocks name-only Wrangler Pages inventory for the target environment', async () => {
-    process.env.CLOUDFLARE_API_TOKEN = 'test-token';
-    process.env.CLOUDFLARE_ACCOUNT_ID = '0123456789abcdef0123456789abcdef';
-    fetchMock.mockRejectedValue(new Error('temporary Pages API failure'));
-    execaMock.mockResolvedValue({
-      exitCode: 0,
-      stdout: `
-        │ Project Name              │ Project Domains                         │ Git Provider │ Last Modified │
-        │ conformance-ar-admin-ui   │ conformance-ar-admin-ui.pages.dev       │ No           │ 1 week ago    │
-      `,
-      stderr: '',
-    });
-
-    await expect(
-      listPagesProjects({
-        strictOutput: true,
-        requireIdentity: true,
-        requireIdentityForEnvironment: 'conformance',
-      })
-    ).rejects.toThrow('Pages project inventory failed through both');
+    ).rejects.toThrow('Cloudflare Pages project list failed after 4 attempts');
+    expect(execaMock).not.toHaveBeenCalled();
   });
 
   it('does not adopt an R2-only bucket outside the Authrim inventory suffixes', async () => {
@@ -780,31 +755,21 @@ describe('Cloudflare Queue deletion helpers', () => {
     );
   });
 
-  it('finalizes an empty environment when only unrelated name-only Pages projects exist', async () => {
-    mockCloudflareInventory([]);
-    const inventoryFetch = fetchMock.getMockImplementation();
-    const inventoryExeca = execaMock.getMockImplementation();
-    if (!inventoryFetch || !inventoryExeca) throw new Error('inventory mock was not initialized');
-    fetchMock.mockImplementation(
-      async (input: string | URL | Request, init?: Parameters<typeof fetch>[1]) => {
-        if (String(input).includes('/pages/projects')) {
-          throw new Error('temporary Pages API failure');
-        }
-        return inventoryFetch(input, init);
-      }
+  it('finalizes an empty environment when only unrelated Pages projects exist', async () => {
+    mockCloudflareInventory(
+      [],
+      [],
+      [],
+      undefined,
+      [],
+      0,
+      undefined,
+      [],
+      undefined,
+      {},
+      [],
+      [{ name: 'authrim-website' }]
     );
-    execaMock.mockImplementation(async (command: string, args: string[], options: unknown) => {
-      if (args.slice(1).join(' ') === 'pages project list') {
-        return {
-          exitCode: 0,
-          stdout:
-            '│ Project Name    │ Project Domains           │ Git Provider │ Last Modified │\n' +
-            '│ authrim-website │ authrim-website.pages.dev │ Yes          │ 1 week ago    │',
-          stderr: '',
-        };
-      }
-      return inventoryExeca(command, args, options);
-    });
 
     const result = await deleteEnvironment({
       env: 'test',
@@ -1090,7 +1055,9 @@ describe('Cloudflare Queue deletion helpers', () => {
           (init as { method?: string } | undefined)?.method === 'DELETE'
       )
     ).toBe(false);
-    expect(wranglerCalls).not.toContain('wrangler delete --name test-ar-management --force');
+    expect(
+      fetchMock.mock.calls.some((call) => isWorkerDeleteCall(call, 'test-ar-management'))
+    ).toBe(false);
     expect(wranglerCalls.some((call) => call.includes('prod-ar-management'))).toBe(false);
   });
 
@@ -1449,13 +1416,21 @@ describe('Cloudflare Queue deletion helpers', () => {
 
     expect(result).toMatchObject({ success: true, deleted: { workers: ['test-ar-auth'] } });
     expect(
-      fetchMock.mock.calls.filter(([input]) => String(input).includes('/workers/scripts'))
-    ).toHaveLength(3);
-    expect(
-      execaMock.mock.calls.some(([, args]) =>
-        (args as string[]).join(' ').includes('delete --name test-ar-auth --force')
+      fetchMock.mock.calls.filter(
+        ([input, init]) =>
+          String(input).includes('/workers/scripts') &&
+          (init as { method?: string } | undefined)?.method !== 'DELETE'
       )
-    ).toBe(true);
+    ).toHaveLength(3);
+    expect(fetchMock).toHaveBeenCalledWith(
+      'https://api.cloudflare.com/client/v4/accounts/0123456789abcdef0123456789abcdef/workers/scripts/test-ar-auth?force=true',
+      expect.objectContaining({ method: 'DELETE' })
+    );
+    expect(execaMock).not.toHaveBeenCalledWith(
+      'npx',
+      expect.arrayContaining(['delete']),
+      expect.anything()
+    );
   });
 
   it('treats an exact lock-recorded Worker that is already absent as an idempotent retry', async () => {
@@ -1479,8 +1454,10 @@ describe('Cloudflare Queue deletion helpers', () => {
 
     expect(result).toMatchObject({ success: true, deleted: { workers: ['test-ar-auth'] } });
     expect(
-      execaMock.mock.calls.some(([, args]) =>
-        (args as string[]).join(' ').includes('delete --name test-ar-auth')
+      fetchMock.mock.calls.some(
+        ([input, init]) =>
+          String(input).includes('/workers/scripts/test-ar-auth') &&
+          (init as { method?: string } | undefined)?.method === 'DELETE'
       )
     ).toBe(false);
   });
@@ -1575,11 +1552,13 @@ describe('Cloudflare Queue deletion helpers', () => {
         cloudflareScriptTag: 'verified-worker-tag',
       },
     ]);
-    const wranglerCalls = execaMock.mock.calls.map(([, args]) => (args as string[]).join(' '));
-    expect(wranglerCalls).toContain(
-      `wrangler versions view ${versionId} --name test-ar-auth --json`
+    const apiCalls = fetchMock.mock.calls.map(([input]) => String(input));
+    expect(apiCalls).toContain(
+      `https://api.cloudflare.com/client/v4/accounts/0123456789abcdef0123456789abcdef/workers/scripts/test-ar-auth/versions/${versionId}`
     );
-    expect(wranglerCalls).not.toContain('wrangler deployments list --name test-ar-auth');
+    expect(apiCalls.some((url) => url.endsWith('/workers/scripts/test-ar-auth/deployments'))).toBe(
+      false
+    );
   });
 
   it('fails with zero mutations when a legacy Worker active Version ID no longer matches', async () => {
@@ -1619,11 +1598,9 @@ describe('Cloudflare Queue deletion helpers', () => {
       deleted: { workers: [] },
       errors: [expect.stringContaining('active Version ID does not match')],
     });
-    expect(
-      execaMock.mock.calls.some(([, args]) =>
-        (args as string[]).join(' ').includes('delete --name test-ar-auth')
-      )
-    ).toBe(false);
+    expect(fetchMock.mock.calls.some((call) => isWorkerDeleteCall(call, 'test-ar-auth'))).toBe(
+      false
+    );
   });
 
   it('restores exact Queue consumers and preserves storage on a pre-delete Worker tag race', async () => {
@@ -1709,7 +1686,7 @@ describe('Cloudflare Queue deletion helpers', () => {
     ).toBe(false);
   });
 
-  it('uses the verified Queue and Worker tuple when Cloudflare omits the optional consumer ID', async () => {
+  it('resolves the consumer ID from the Queue object when the consumer list omits it', async () => {
     mockCloudflareInventory(
       [{ queue_name: 'test-audit-queue', queue_id: 'queue-audit' }],
       [{ id: 'test-ar-management', tag: 'owned-worker-tag' }]
@@ -1740,6 +1717,23 @@ describe('Cloudflare Queue deletion helpers', () => {
           }),
         };
       }
+      if (url.endsWith('/queues/queue-audit') && (init?.method ?? 'GET') === 'GET') {
+        // Wrangler resolved the consumer from the Queue object's embedded consumer list.
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            success: true,
+            result: {
+              queue_id: 'queue-audit',
+              queue_name: 'test-audit-queue',
+              consumers: [
+                { type: 'worker', script: 'test-ar-management', consumer_id: 'embedded-consumer' },
+              ],
+            },
+          }),
+        };
+      }
       if (!defaultFetch) throw new Error('missing default Cloudflare fetch mock');
       return defaultFetch(input, init);
     });
@@ -1765,20 +1759,15 @@ describe('Cloudflare Queue deletion helpers', () => {
       success: true,
       deleted: { workers: ['test-ar-management'], queues: ['test-audit-queue'] },
     });
-    expect(
-      execaMock.mock.calls.some(([, args]) =>
-        (args as string[])
-          .join(' ')
-          .includes('queues consumer worker remove test-audit-queue test-ar-management')
-      )
-    ).toBe(true);
-    expect(
-      fetchMock.mock.calls.some(
-        ([input, init]) =>
-          String(input).includes('/queues/queue-audit/consumers/') &&
-          (init as { method?: string } | undefined)?.method === 'DELETE'
-      )
-    ).toBe(false);
+    expect(fetchMock).toHaveBeenCalledWith(
+      'https://api.cloudflare.com/client/v4/accounts/0123456789abcdef0123456789abcdef/queues/queue-audit/consumers/embedded-consumer',
+      expect.objectContaining({ method: 'DELETE' })
+    );
+    expect(execaMock).not.toHaveBeenCalledWith(
+      'npx',
+      expect.arrayContaining(['queues', 'consumer']),
+      expect.anything()
+    );
     expect(
       fetchMock.mock.calls.some(
         ([input, init]) =>
@@ -2064,7 +2053,6 @@ describe('Cloudflare Queue deletion helpers', () => {
   it('completes current-resource deletion when unobserved legacy Pages inventory is unavailable', async () => {
     mockCloudflareInventory([]);
     const defaultFetch = fetchMock.getMockImplementation();
-    const defaultExeca = execaMock.getMockImplementation();
     fetchMock.mockImplementation(async (input: string | URL | Request, init) => {
       if (String(input).includes('/pages/projects?')) {
         return {
@@ -2075,13 +2063,6 @@ describe('Cloudflare Queue deletion helpers', () => {
       }
       if (!defaultFetch) throw new Error('missing default Cloudflare fetch mock');
       return defaultFetch(input, init);
-    });
-    execaMock.mockImplementation(async (command: string, args: string[], options) => {
-      if (args.slice(1).join(' ') === 'pages project list') {
-        return { exitCode: 1, stdout: '', stderr: 'Pages command unavailable' };
-      }
-      if (!defaultExeca) throw new Error('missing default Wrangler mock');
-      return defaultExeca(command, args, options);
     });
     const progress: string[] = [];
 
@@ -2371,14 +2352,11 @@ describe('Cloudflare Queue deletion helpers', () => {
       { current: 3, total: 3 },
     ]);
 
-    const wranglerCalls = execaMock.mock.calls
-      .map(([, args]) => args as string[])
-      .filter((args) => args[0] === 'wrangler');
-    const deleteAuthIndex = wranglerCalls.findIndex((args) =>
-      args.join(' ').includes('delete --name test-ar-auth --force')
+    const deleteAuthIndex = fetchMock.mock.calls.findIndex((call) =>
+      isWorkerDeleteCall(call, 'test-ar-auth')
     );
-    const deleteManagementIndex = wranglerCalls.findIndex((args) =>
-      args.join(' ').includes('delete --name test-ar-management --force')
+    const deleteManagementIndex = fetchMock.mock.calls.findIndex((call) =>
+      isWorkerDeleteCall(call, 'test-ar-management')
     );
     const queueDeleteFetchIndex = fetchMock.mock.calls.findIndex(
       ([input, init]) =>
@@ -2392,15 +2370,8 @@ describe('Cloudflare Queue deletion helpers', () => {
         (init as { method?: string } | undefined)?.method === 'DELETE'
     );
     const detachInvocation = fetchMock.mock.invocationCallOrder[detachFetchIndex];
-    const authDeleteExecaIndex = execaMock.mock.calls.findIndex(([, args]) =>
-      (args as string[]).join(' ').includes('delete --name test-ar-auth --force')
-    );
-    const authDeleteInvocation = execaMock.mock.invocationCallOrder[authDeleteExecaIndex];
-    const managementDeleteExecaIndex = execaMock.mock.calls.findIndex(([, args]) =>
-      (args as string[]).join(' ').includes('delete --name test-ar-management --force')
-    );
-    const managementDeleteInvocation =
-      execaMock.mock.invocationCallOrder[managementDeleteExecaIndex];
+    const authDeleteInvocation = fetchMock.mock.invocationCallOrder[deleteAuthIndex];
+    const managementDeleteInvocation = fetchMock.mock.invocationCallOrder[deleteManagementIndex];
 
     expect(detachFetchIndex).toBeGreaterThanOrEqual(0);
     expect(deleteAuthIndex).toBeGreaterThanOrEqual(0);
@@ -2432,9 +2403,7 @@ describe('Cloudflare Queue deletion helpers', () => {
     ]);
     expect(progress).toContainEqual(expect.stringContaining('❌ test-ar-router'));
     expect(
-      execaMock.mock.calls.filter(([, args]) =>
-        (args as string[]).join(' ').includes('delete --name test-ar-router --force')
-      )
+      fetchMock.mock.calls.filter((call) => isWorkerDeleteCall(call, 'test-ar-router'))
     ).toHaveLength(3);
   });
 
@@ -2484,9 +2453,9 @@ describe('Cloudflare Queue deletion helpers', () => {
           (init as { method?: string } | undefined)?.method === 'POST'
       )
     ).toBe(true);
-    expect(wranglerCalls.some((call) => call.includes('delete --name test-ar-management'))).toBe(
-      false
-    );
+    expect(
+      fetchMock.mock.calls.some((call) => isWorkerDeleteCall(call, 'test-ar-management'))
+    ).toBe(false);
     expect(wranglerCalls.some((call) => call.startsWith('wrangler queues delete '))).toBe(false);
     expect(progress).toContain(
       '  ⚠️ Stopping before deleting Workers because Queue consumers could not be detached safely.'
@@ -2563,10 +2532,9 @@ describe('Cloudflare Queue deletion helpers', () => {
     });
 
     expect(result.success).toBe(false);
-    const wranglerCalls = execaMock.mock.calls.map(([, args]) => (args as string[]).join(' '));
-    expect(wranglerCalls.some((call) => call.includes('delete --name test-ar-management'))).toBe(
-      false
-    );
+    expect(
+      fetchMock.mock.calls.some((call) => isWorkerDeleteCall(call, 'test-ar-management'))
+    ).toBe(false);
     expect(
       fetchMock.mock.calls.some(
         ([input, init]) =>
@@ -2598,6 +2566,15 @@ describe('Cloudflare Queue deletion helpers', () => {
     );
   });
 });
+
+function isWorkerDeleteCall(call: unknown[], workerName: string): boolean {
+  const [input, init] = call;
+  return (
+    String(input) ===
+      `https://api.cloudflare.com/client/v4/accounts/0123456789abcdef0123456789abcdef/workers/scripts/${workerName}?force=true` &&
+    (init as { method?: string } | undefined)?.method === 'DELETE'
+  );
+}
 
 function mockCloudflareInventory(
   queues: Array<{ queue_name: string; queue_id: string }>,
@@ -2638,7 +2615,60 @@ function mockCloudflareInventory(
         ...worker,
         tag: worker.tag ?? `${worker.id}-immutable-tag`,
       }));
-      if (url.includes('/d1/database?')) {
+      const workerScriptPath =
+        /\/workers\/scripts\/([^/?]+)(?:\/(deployments|versions\/([^/?]+)))?(?:\?|$)/u.exec(url);
+      if (workerScriptPath && init?.method === 'DELETE' && !workerScriptPath[2]) {
+        const workerName = decodeURIComponent(workerScriptPath[1]!);
+        if (workerDeleteFailureName && workerName.includes(workerDeleteFailureName)) {
+          return {
+            ok: false,
+            status: 403,
+            json: async () => ({
+              success: false,
+              errors: [{ message: 'permission denied' }],
+            }),
+          };
+        }
+        result = null;
+      } else if (workerScriptPath?.[2] === 'deployments') {
+        const versionId = workerDeploymentVersionIds[decodeURIComponent(workerScriptPath[1]!)];
+        if (!versionId) {
+          return {
+            ok: false,
+            status: 404,
+            json: async () => ({
+              success: false,
+              errors: [{ code: 10_007, message: 'This Worker does not exist on your account.' }],
+            }),
+          };
+        }
+        result = {
+          deployments: [
+            {
+              id: 'deployment-1',
+              created_on: '2026-08-31T00:00:00.000000Z',
+              source: 'wrangler',
+              author_email: 'test@example.com',
+              annotations: { 'workers/triggered_by': 'upload' },
+              versions: [{ version_id: versionId, percentage: 100 }],
+            },
+          ],
+        };
+      } else if (workerScriptPath?.[3]) {
+        const workerName = decodeURIComponent(workerScriptPath[1]!);
+        const versionId = decodeURIComponent(workerScriptPath[3]);
+        if (workerDeploymentVersionIds[workerName] !== versionId) {
+          return {
+            ok: false,
+            status: 404,
+            json: async () => ({
+              success: false,
+              errors: [{ code: 10_230, message: `Worker version ${versionId} not found` }],
+            }),
+          };
+        }
+        result = { id: versionId };
+      } else if (url.includes('/d1/database?')) {
         result = d1Databases;
       } else if (url.includes('/storage/kv/namespaces') && init?.method !== 'DELETE') {
         result = kvNamespaces;
@@ -2840,59 +2870,9 @@ function mockCloudflareInventory(
         stderr: '',
       };
     }
-    if (key === 'd1 list --json') {
-      return { exitCode: 0, stdout: '[]', stderr: '' };
-    }
-    if (key === 'kv namespace list') {
-      return { exitCode: 0, stdout: JSON.stringify(kvNamespaces), stderr: '' };
-    }
-    if (key === 'queues list') {
-      return { exitCode: 0, stdout: JSON.stringify(queues), stderr: '' };
-    }
-    if (key.startsWith('deployments list --name ')) {
-      const workerName = key.slice('deployments list --name '.length);
-      const versionId = workerDeploymentVersionIds[workerName];
-      if (!versionId) {
-        return { exitCode: 1, stdout: '', stderr: 'Worker does not exist [code: 10007]' };
-      }
-      return {
-        exitCode: 0,
-        stdout:
-          `Created: 2026-08-31T00:00:00.000Z\n` +
-          `Author: test@example.com\n` +
-          `Source: Upload\n` +
-          `Version(s): (100%) ${versionId}\n`,
-        stderr: '',
-      };
-    }
-    if (key.startsWith('versions view ')) {
-      const match = key.match(/^versions view (\S+) --name (\S+) --json$/u);
-      const versionId = match?.[1];
-      const workerName = match?.[2];
-      if (!versionId || !workerName || workerDeploymentVersionIds[workerName] !== versionId) {
-        return {
-          exitCode: 1,
-          stdout: '',
-          stderr: `Worker version ${versionId ?? 'unknown'} not found`,
-        };
-      }
-      return { exitCode: 0, stdout: JSON.stringify({ id: versionId }), stderr: '' };
-    }
-    if (key.startsWith('queues consumer worker remove ')) {
-      if (queueConsumerFailures.detach && key.includes(queueConsumerFailures.detach.match)) {
-        return { exitCode: 1, stdout: '', stderr: queueConsumerFailures.detach.error };
-      }
-      return { exitCode: 0, stdout: '', stderr: '' };
-    }
     if (key.startsWith('queues consumer worker add ')) {
       if (queueConsumerFailures.restore && key.includes(queueConsumerFailures.restore.match)) {
         return { exitCode: 1, stdout: '', stderr: queueConsumerFailures.restore.error };
-      }
-      return { exitCode: 0, stdout: '', stderr: '' };
-    }
-    if (key.startsWith('delete --name ')) {
-      if (workerDeleteFailureName && key.includes(workerDeleteFailureName)) {
-        return { exitCode: 1, stdout: '', stderr: 'permission denied' };
       }
       return { exitCode: 0, stdout: '', stderr: '' };
     }
@@ -2905,16 +2885,6 @@ function mockCloudflareInventory(
         };
       }
       return { exitCode: 0, stdout: '', stderr: '' };
-    }
-    if (key === 'r2 bucket list') {
-      return { exitCode: 0, stdout: '', stderr: '' };
-    }
-    if (key === 'pages project list') {
-      return {
-        exitCode: 0,
-        stdout: pagesProjects.map((project) => project.name).join('\n'),
-        stderr: '',
-      };
     }
     if (key.startsWith('pages project delete ')) {
       return { exitCode: 0, stdout: '', stderr: '' };
@@ -2935,3 +2905,141 @@ function mockCloudflareInventory(
     throw new Error(`unexpected wrangler args: ${args.join(' ')}`);
   });
 }
+
+describe('Queue consumer REST matching', () => {
+  const ACCOUNT = '0123456789abcdef0123456789abcdef';
+  const originalApiToken = process.env.CLOUDFLARE_API_TOKEN;
+  const originalAccountId = process.env.CLOUDFLARE_ACCOUNT_ID;
+
+  beforeEach(() => {
+    execaMock.mockReset();
+    fetchMock.mockReset();
+    vi.stubGlobal('fetch', fetchMock);
+    process.env.CLOUDFLARE_API_TOKEN = 'test-token';
+    process.env.CLOUDFLARE_ACCOUNT_ID = ACCOUNT;
+  });
+
+  afterEach(() => {
+    if (originalApiToken === undefined) delete process.env.CLOUDFLARE_API_TOKEN;
+    else process.env.CLOUDFLARE_API_TOKEN = originalApiToken;
+    if (originalAccountId === undefined) delete process.env.CLOUDFLARE_ACCOUNT_ID;
+    else process.env.CLOUDFLARE_ACCOUNT_ID = originalAccountId;
+    vi.unstubAllGlobals();
+  });
+
+  function ok(result: unknown) {
+    return {
+      ok: true,
+      status: 200,
+      headers: new Headers(),
+      json: async () => ({
+        success: true,
+        result,
+        result_info: Array.isArray(result)
+          ? { page: 1, total_pages: 1, count: result.length, total_count: result.length }
+          : undefined,
+      }),
+    };
+  }
+
+  function mockQueueApi(input: {
+    consumers: unknown[];
+    embeddedConsumers?: unknown[];
+    onQueueList?: () => void;
+  }) {
+    fetchMock.mockImplementation(async (url: string | URL, init?: { method?: string }) => {
+      const parsed = new URL(String(url));
+      const method = init?.method ?? 'GET';
+      if (parsed.pathname.endsWith('/queues') && method === 'GET') {
+        input.onQueueList?.();
+        return ok([{ name: 'test-audit-queue', id: 'queue-audit' }]);
+      }
+      if (parsed.pathname.endsWith('/queues/queue-audit/consumers') && method === 'GET') {
+        return ok(input.consumers);
+      }
+      if (parsed.pathname.endsWith('/queues/queue-audit') && method === 'GET') {
+        return ok({ consumers: input.embeddedConsumers ?? [] });
+      }
+      if (method === 'DELETE') return ok(null);
+      throw new Error(`unexpected request ${method} ${parsed.pathname}`);
+    });
+  }
+
+  function deleteCalls() {
+    return fetchMock.mock.calls.filter(([, init]) => init?.method === 'DELETE');
+  }
+
+  it('requests at most 500 Queues per page', async () => {
+    mockQueueApi({ consumers: [] });
+
+    await deleteQueueConsumer('test-audit-queue', 'test-ar-management');
+
+    const listCall = fetchMock.mock.calls.find(([url]) =>
+      new URL(String(url)).pathname.endsWith('/queues')
+    );
+    const perPage = Number(new URL(String(listCall?.[0])).searchParams.get('per_page'));
+    expect(perPage).toBeGreaterThan(0);
+    expect(perPage).toBeLessThanOrEqual(500);
+  });
+
+  it('never removes a consumer bound to another environment of the same Worker', async () => {
+    mockQueueApi({
+      consumers: [
+        {
+          consumer_id: 'consumer-preview',
+          type: 'worker',
+          script_name: 'test-ar-management',
+          environment: 'preview',
+        },
+      ],
+    });
+
+    await expect(deleteQueueConsumer('test-audit-queue', 'test-ar-management')).resolves.toBe(true);
+    expect(deleteCalls()).toHaveLength(0);
+  });
+
+  it('does not take a consumer ID from another environment in the Queue object fallback', async () => {
+    mockQueueApi({
+      consumers: [{ type: 'worker', script_name: 'test-ar-management' }],
+      embeddedConsumers: [
+        {
+          consumer_id: 'consumer-preview',
+          type: 'worker',
+          script_name: 'test-ar-management',
+          environment: 'preview',
+        },
+      ],
+    });
+
+    await expect(deleteQueueConsumer('test-audit-queue', 'test-ar-management')).resolves.toBe(
+      false
+    );
+    expect(deleteCalls()).toHaveLength(0);
+  });
+
+  it('uses the token refreshed during the Queue list for the consumer requests', async () => {
+    mockQueueApi({
+      consumers: [
+        {
+          consumer_id: 'consumer-production',
+          type: 'worker',
+          script_name: 'test-ar-management',
+        },
+      ],
+      onQueueList: () => {
+        process.env.CLOUDFLARE_API_TOKEN = 'refreshed-token';
+      },
+    });
+
+    await expect(deleteQueueConsumer('test-audit-queue', 'test-ar-management')).resolves.toBe(true);
+
+    const consumerCalls = fetchMock.mock.calls.filter(([url]) =>
+      new URL(String(url)).pathname.includes('/consumers')
+    );
+    expect(consumerCalls.length).toBeGreaterThanOrEqual(2);
+    for (const [, init] of consumerCalls) {
+      expect(JSON.stringify(init?.headers)).toContain('refreshed-token');
+    }
+    expect(deleteCalls()).toHaveLength(1);
+  });
+});

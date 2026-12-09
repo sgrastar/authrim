@@ -3581,7 +3581,7 @@ describe('setup web worker update API', () => {
       env,
       expect.any(Object),
       expect.any(Function),
-      { databaseIdentifier: 'core-id' }
+      { databaseIdentifier: 'core-id', configNamespaceId: expect.any(String) }
     );
     expect(recordInitialBootstrapWorkerEvidenceMock).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -3854,6 +3854,7 @@ describe('setup web worker update API', () => {
     expect(preflightCloudflareBootstrapTokenMock).toHaveBeenCalledWith({
       accountId: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
       token: 'bootstrap-token-should-not-appear-in-logs',
+      authorityFor: expect.any(Function),
     });
     expect(completeControlTokenBootstrapMock).toHaveBeenCalledOnce();
     expect(completeControlTokenBootstrapMock.mock.calls[0]?.[0]).toMatchObject({

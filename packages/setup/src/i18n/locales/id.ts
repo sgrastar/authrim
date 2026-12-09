@@ -205,17 +205,17 @@ const id: Translations = {
   'domain.diagnostic.not_logged_in.body':
     'Authrim tidak dapat memastikan status login Cloudflare untuk pemeriksaan zona ini.',
   'domain.diagnostic.not_logged_in.next':
-    '1. Jalankan `wrangler login` di terminal.\n2. Muat ulang halaman ini.\n3. Periksa zona lagi.',
+    '1. Jalankan `{{command}}` di terminal.\n2. Muat ulang halaman ini.\n3. Periksa zona lagi.',
   'domain.diagnostic.token_unavailable.title': 'Token Cloudflare tidak dapat dimuat',
   'domain.diagnostic.token_unavailable.body':
     'Login Wrangler tampak ada, tetapi token API yang dibutuhkan untuk mengakses zona belum tersedia.',
   'domain.diagnostic.token_unavailable.next':
-    '1. Muat ulang halaman ini lalu periksa lagi.\n2. Jika masih gagal, jalankan `wrangler login` lagi.\n3. Setelah itu ulangi pemeriksaan zona.',
+    '1. Muat ulang halaman ini lalu periksa lagi.\n2. Jika masih gagal, jalankan `{{command}}` lagi.\n3. Setelah itu ulangi pemeriksaan zona.',
   'domain.diagnostic.zone_read_forbidden.title': 'Akses ke daftar zona dibatasi',
   'domain.diagnostic.zone_read_forbidden.body':
     'Token Cloudflare saat ini tidak dapat membaca daftar zona. Zona yang sudah ada mungkin tetap berfungsi, tetapi verifikasi otomatis dan bantuan DNS akan terbatas.',
   'domain.diagnostic.zone_read_forbidden.next':
-    '1. Periksa lagi terlebih dahulu.\n2. Jika masih gagal, jalankan `wrangler login` lagi.\n3. Pastikan token memiliki izin Zone:Read.\n4. Jika zona sudah ada, Anda dapat melanjutkan secara manual.',
+    '1. Periksa lagi terlebih dahulu.\n2. Jika masih gagal, jalankan `{{command}}` lagi.\n3. Pastikan token memiliki izin Zone:Read.\n4. Jika zona sudah ada, Anda dapat melanjutkan secara manual.',
   'domain.diagnostic.zone_not_found.title': 'Zona tidak ditemukan pada akun ini',
   'domain.diagnostic.zone_not_found.body':
     'Cloudflare merespons, tetapi zona "{{zone}}" tidak terlihat pada akun saat ini.',
@@ -796,6 +796,8 @@ const id: Translations = {
   'web.prereq.checkingRequirements': 'Memeriksa persyaratan sistem...',
   'web.prereq.ready': 'Siap',
   'web.prereq.wranglerInstalled': 'Wrangler terinstal',
+  'web.prereq.workersPlanPaid': 'Paket berbayar Workers: ya',
+  'web.prereq.workersPlanFree': 'Paket berbayar Workers: tidak (paket gratis)',
   'web.prereq.loggedInAs': 'Masuk sebagai {{email}}',
 
   // Web UI Top Menu
@@ -905,6 +907,10 @@ const id: Translations = {
     'Browser memblokir tab baru. Izinkan popup lalu pilih tombol ini lagi.',
   'web.deploy.bootstrapTokenRequired':
     'Buat dan masukkan token Cloudflare sementara sebelum deployment.',
+  'web.deploy.cfBootstrapNote':
+    'Setup menerbitkan token sekali pakai ini melalui login cf Anda dan mencabutnya setelah selesai.',
+  'web.deploy.cfBootstrapFailed':
+    'Setup tidak dapat menerbitkan token sekali pakai melalui cf. Buat token dari Dasbor Cloudflare lalu tempelkan di sini.',
   'web.envDetail.automaticProvisioningTitle': 'Provisi otomatis',
   'web.envDetail.automaticProvisioningChecking': 'Memeriksa...',
   'web.envDetail.automaticProvisioningUnavailable': 'Tidak tersedia',

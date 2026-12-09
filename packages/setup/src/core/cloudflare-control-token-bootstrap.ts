@@ -1,12 +1,22 @@
 import { createHash, scryptSync } from 'node:crypto';
-import { execa } from 'execa';
+import {
+  bulkUpdateWorkerSecrets,
+  createWorkerDeployment,
+  createWorkerVersionWithSecrets,
+  getLatestWorkerDeployment,
+  getWorkerVersionDetail,
+  listDeployableWorkerVersions,
+  listWorkerSecrets,
+  type WorkerApiCallOptions,
+} from './cloudflare.js';
+import { BOOTSTRAP_TICKET_PERMISSION } from './cf-session.js';
 
 const API_BASE = 'https://api.cloudflare.com/client/v4';
 const ACCOUNT_ID = /^[0-9a-f]{32}$/u;
-const TOKEN_ID = /^[0-9a-f]{32}$/u;
+export const TOKEN_ID = /^[0-9a-f]{32}$/u;
 const SAFE_ENV = /^[a-z][a-z0-9-]{0,31}$/u;
 const ACCOUNT_RESOURCE_PREFIX = 'com.cloudflare.api.account.';
-const CLOUDFLARE_TOKEN_API_RETRY_DELAYS_MS = [500, 1_000, 2_000] as const;
+export const CLOUDFLARE_TOKEN_API_RETRY_DELAYS_MS = [500, 1_000, 2_000] as const;
 const CHILD_TOKEN_CREATE_RECONCILIATION_DELAYS_MS = [250, 500, 1_000, 2_000, 4_000] as const;
 const CONTROL_SECRET_GENERATION_RECONCILIATION_DELAYS_MS = [100, 250, 500, 1_000] as const;
 const CONTROL_SECRET_INVENTORY_RETRY_DELAYS_MS = [100, 250, 500] as const;
@@ -15,9 +25,9 @@ const DEFAULT_TOKEN_API_ATTEMPT_TIMEOUT_MS = 30_000;
 const DEFAULT_TOKEN_API_OPERATION_TIMEOUT_MS = 150_000;
 const DEFAULT_WRANGLER_SECRET_COMMAND_TIMEOUT_MS = 120_000;
 const DEFAULT_WRANGLER_SECRET_OPERATION_TIMEOUT_MS = 300_000;
-const TOKEN_INVENTORY_PAGE_SIZE = 50;
-const MAX_TOKEN_INVENTORY_PAGES = 100;
-const MAX_TOKEN_INVENTORY_RECORDS = TOKEN_INVENTORY_PAGE_SIZE * MAX_TOKEN_INVENTORY_PAGES;
+export const TOKEN_INVENTORY_PAGE_SIZE = 50;
+export const MAX_TOKEN_INVENTORY_PAGES = 100;
+export const MAX_TOKEN_INVENTORY_RECORDS = TOKEN_INVENTORY_PAGE_SIZE * MAX_TOKEN_INVENTORY_PAGES;
 const CONTROL_CHILD_TOKEN_FINGERPRINT_SALT =
   'authrim/cloudflare-control-child-token-fingerprint/v1';
 
@@ -123,7 +133,7 @@ async function fetchWithinDeadline<T>(input: {
   });
 }
 
-function isRetryableTokenApiStatus(status: number): boolean {
+export function isRetryableTokenApiStatus(status: number): boolean {
   return (
     status === 408 ||
     status === 429 ||
@@ -159,7 +169,7 @@ function isIndeterminateTokenApiError(error: unknown): boolean {
 
 export type CloudflareTokenOwnership = 'account' | 'user';
 export type ControlTokenResourceClass = 'd1' | 'workers' | 'kv' | 'r2';
-type CloudflareTokenCapability = 'allowed' | 'denied';
+export type CloudflareTokenCapability = 'allowed' | 'denied';
 export type ControlTokenSecretName =
   | 'CLOUDFLARE_D1_API_TOKEN'
   | 'CLOUDFLARE_WORKERS_API_TOKEN'
@@ -202,6 +212,18 @@ export interface CloudflareTokenRecord {
 }
 
 export interface CloudflareTokenAuthority {
+  /**
+   * True when token management runs as setup's cf profile rather than with the bootstrap
+   * credential. The credential may then be a bootstrap ticket (`BOOTSTRAP_TICKET_PERMISSION` only):
+   * it still identifies the run and is still revoked, but grants nothing.
+   */
+  readonly managesTokensAsProfile?: boolean;
+  /**
+   * With `managesTokensAsProfile`: whether `tokenId` is absent, a bootstrap of this account (a
+   * ticket or a token-management token, whatever its status) or someone else's token. The profile
+   * can delete any account token, so a bootstrap is revoked only after this says it is one.
+   */
+  classifyBootstrap?(tokenId: string): Promise<'absent' | 'bootstrap' | 'foreign'>;
   verifySelf(): Promise<{ id: string; status: 'active' | 'disabled' | 'expired' } | null>;
   getToken(tokenId: string): Promise<CloudflareTokenRecord | null>;
   listTokens(): Promise<readonly CloudflareTokenRecord[]>;
@@ -901,11 +923,62 @@ function validateExactChildPolicy(
   }
 }
 
+/** Exactly one allow policy with only `BOOTSTRAP_TICKET_PERMISSION` on this account. */
+function isBootstrapTicketPolicy(token: CloudflareTokenRecord, accountId: string): boolean {
+  const policies = Array.isArray(token.policies) ? token.policies : [];
+  const policy = policies[0];
+  const groups = Array.isArray(policy?.permission_groups) ? policy.permission_groups : [];
+  const resources =
+    policy?.resources && typeof policy.resources === 'object' && !Array.isArray(policy.resources)
+      ? policy.resources
+      : null;
+  return (
+    policies.length === 1 &&
+    policy?.effect === 'allow' &&
+    groups.length === 1 &&
+    groups[0]?.name === BOOTSTRAP_TICKET_PERMISSION &&
+    resources !== null &&
+    Object.keys(resources).length === 1 &&
+    resources[`${ACCOUNT_RESOURCE_PREFIX}${requiredAccountId(accountId)}`] === '*'
+  );
+}
+
+/** Lets `validateBootstrapPolicy` accept a bootstrap ticket when `authority` manages as cf. */
+export function bootstrapPolicyOptions(authority: CloudflareTokenAuthority): {
+  allowTicket: boolean;
+} {
+  return { allowTicket: authority.managesTokensAsProfile === true };
+}
+
+/** A ticket or token-management policy on this account (`validateBootstrapPolicy`), any status. */
+export function hasAccountBootstrapPolicy(
+  token: CloudflareTokenRecord,
+  accountId: string
+): boolean {
+  try {
+    validateBootstrapPolicy({ ...token, status: 'active' }, 'account', accountId, {
+      allowTicket: true,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function validateBootstrapPolicy(
   token: CloudflareTokenRecord,
   ownership: CloudflareTokenOwnership,
-  accountId: string
+  accountId: string,
+  options: { allowTicket?: boolean } = {}
 ): void {
+  if (
+    options.allowTicket === true &&
+    ownership === 'account' &&
+    token.status === 'active' &&
+    isBootstrapTicketPolicy(token, accountId)
+  ) {
+    return;
+  }
   const allowedNames =
     ownership === 'account'
       ? ['Account API Tokens Write', 'Account API Tokens Edit']
@@ -940,9 +1013,10 @@ export function validateBootstrapPolicy(
 function validateNarrowRecoveryTokenPolicy(
   token: CloudflareTokenRecord,
   ownership: CloudflareTokenOwnership,
-  accountId: string
+  accountId: string,
+  options: { allowTicket?: boolean } = {}
 ): void {
-  validateBootstrapPolicy(token, ownership, accountId);
+  validateBootstrapPolicy(token, ownership, accountId, options);
   const policies = Array.isArray(token.policies) ? token.policies : [];
   const policy = policies[0];
   const groups = Array.isArray(policy?.permission_groups) ? policy.permission_groups : [];
@@ -1188,8 +1262,15 @@ export async function revokeBootstrap(
   authority: CloudflareTokenAuthority,
   bootstrapTokenId: string
 ): Promise<void> {
+  let kind: 'absent' | 'bootstrap' | 'foreign' = 'bootstrap';
   try {
-    await authority.deleteToken(bootstrapTokenId);
+    if (authority.managesTokensAsProfile === true) {
+      // The profile could delete any token, including one entered by mistake that failed the
+      // bootstrap checks: only an actual bootstrap is revoked; an absent one already is.
+      if (!authority.classifyBootstrap) throw new Error('bootstrap classification unavailable');
+      kind = await authority.classifyBootstrap(bootstrapTokenId);
+    }
+    if (kind === 'bootstrap') await authority.deleteToken(bootstrapTokenId);
   } catch (error) {
     throw new CloudflareTokenBootstrapError(
       'cloudflare_bootstrap_revocation_unconfirmed',
@@ -1198,6 +1279,29 @@ export async function revokeBootstrap(
       isIndeterminateTokenApiError(error)
     );
   }
+  if (kind === 'foreign') {
+    // Not ours to revoke, so never reported as revoked: the operator decides what to do with it.
+    throw new CloudflareTokenBootstrapError('cloudflare_bootstrap_token_not_revocable', true);
+  }
+}
+
+/**
+ * Checks a token about to be revoked as a bootstrap. As the cf profile, any status: a disabled or
+ * expired ticket of an interrupted run is still a target; the HTTP authority keeps the strict check.
+ */
+function validateBootstrapRevocationTarget(
+  record: CloudflareTokenRecord,
+  ownership: CloudflareTokenOwnership,
+  accountId: string,
+  authority: CloudflareTokenAuthority
+): void {
+  if (authority.managesTokensAsProfile === true && ownership === 'account') {
+    if (!hasAccountBootstrapPolicy(record, accountId)) {
+      throw new CloudflareTokenBootstrapError('cloudflare_bootstrap_token_scope_invalid');
+    }
+    return;
+  }
+  validateBootstrapPolicy(record, ownership, accountId, bootstrapPolicyOptions(authority));
 }
 
 /** Revokes a bootstrap credential that was entered before a later setup step failed. */
@@ -1207,13 +1311,17 @@ export async function cleanupCloudflareBootstrapToken(input: {
   ownership: CloudflareTokenOwnership;
   bootstrapToken: string;
   fetcher?: typeof fetch;
+  /** Defaults to the HTTP authority for `bootstrapToken` (see `createTokenAuthority`). */
+  authority?: CloudflareTokenAuthority;
 }): Promise<{ revoked: true }> {
-  const authority = new CloudflareTokenAuthorityHttpClient({
-    accountId: input.accountId,
-    ownership: input.ownership,
-    bootstrapToken: input.bootstrapToken,
-    fetcher: input.fetcher,
-  });
+  const authority =
+    input.authority ??
+    new CloudflareTokenAuthorityHttpClient({
+      accountId: input.accountId,
+      ownership: input.ownership,
+      bootstrapToken: input.bootstrapToken,
+      fetcher: input.fetcher,
+    });
   const self = await authority.verifySelf();
   if (!self || self.status !== 'active') return { revoked: true };
   if (!TOKEN_ID.test(self.id)) {
@@ -1249,6 +1357,31 @@ export async function resumeCloudflareBootstrapTokenRevocation(input: {
   if (!TOKEN_ID.test(input.expectedBootstrapTokenId)) {
     throw new CloudflareTokenBootstrapError('cloudflare_bootstrap_token_identity_invalid');
   }
+  if (input.authority.managesTokensAsProfile === true) {
+    // The profile reads every account token, so an absent or inactive record proves the revocation
+    // even when the deleted ticket can no longer verify itself.
+    let record: CloudflareTokenRecord | null;
+    try {
+      record = await input.authority.getToken(input.expectedBootstrapTokenId);
+    } catch (error) {
+      if (isIndeterminateTokenApiError(error) && error instanceof CloudflareTokenBootstrapError) {
+        throw new CloudflareTokenBootstrapError(error.code, false, undefined, true);
+      }
+      throw error;
+    }
+    if (!record || record.status !== 'active') return { revoked: true };
+    if (record.id !== input.expectedBootstrapTokenId) {
+      throw new CloudflareTokenBootstrapError('cloudflare_bootstrap_token_identity_mismatch');
+    }
+    validateBootstrapPolicy(
+      record,
+      input.ownership,
+      input.accountId,
+      bootstrapPolicyOptions(input.authority)
+    );
+    await revokeBootstrap(input.authority, record.id);
+    return { revoked: true };
+  }
   let self: Awaited<ReturnType<CloudflareTokenAuthority['verifySelf']>>;
   try {
     self = await input.authority.verifySelf();
@@ -1277,7 +1410,12 @@ export async function resumeCloudflareBootstrapTokenRevocation(input: {
   if (!bootstrapRecord || bootstrapRecord.id !== self.id) {
     throw new CloudflareTokenBootstrapError('cloudflare_bootstrap_token_identity_mismatch');
   }
-  validateBootstrapPolicy(bootstrapRecord, input.ownership, input.accountId);
+  validateBootstrapPolicy(
+    bootstrapRecord,
+    input.ownership,
+    input.accountId,
+    bootstrapPolicyOptions(input.authority)
+  );
   await revokeBootstrap(input.authority, self.id);
   return { revoked: true };
 }
@@ -1298,7 +1436,12 @@ export async function inspectCloudflareBootstrapRecoveryToken(input: {
       'cloudflare_bootstrap_recovery_token_identity_mismatch'
     );
   }
-  validateNarrowRecoveryTokenPolicy(record, input.ownership, input.accountId);
+  validateNarrowRecoveryTokenPolicy(
+    record,
+    input.ownership,
+    input.accountId,
+    bootstrapPolicyOptions(input.authority)
+  );
   return { tokenId: self.id };
 }
 
@@ -1367,7 +1510,7 @@ export async function inspectCloudflarePendingBootstrapRecoveryState(input: {
     if (bootstrap.id !== input.expectedBootstrapTokenId) {
       throw new CloudflareTokenBootstrapError('cloudflare_bootstrap_token_identity_mismatch');
     }
-    validateBootstrapPolicy(bootstrap, input.ownership, accountId);
+    validateBootstrapRevocationTarget(bootstrap, input.ownership, accountId, input.authority);
   }
 
   const permissionGroups = await input.authority.listPermissionGroups();
@@ -1420,7 +1563,7 @@ export async function reconcileCloudflareBootstrapRevocationWithRecoveryToken(in
   for (const tokenId of targetIds) {
     const record = await input.authority.getToken(tokenId);
     if (!record) continue;
-    validateBootstrapPolicy(record, input.ownership, input.accountId);
+    validateBootstrapRevocationTarget(record, input.ownership, input.accountId, input.authority);
     await input.authority.deleteToken(tokenId);
     let absent = false;
     for (let attempt = 0; attempt <= CLOUDFLARE_TOKEN_API_RETRY_DELAYS_MS.length; attempt += 1) {
@@ -1489,7 +1632,12 @@ export async function bootstrapControlWorkerTokens(input: {
     if (!bootstrapRecord || bootstrapRecord.id !== self.id) {
       throw new CloudflareTokenBootstrapError('cloudflare_bootstrap_token_identity_mismatch');
     }
-    validateBootstrapPolicy(bootstrapRecord, input.ownership, accountId);
+    validateBootstrapPolicy(
+      bootstrapRecord,
+      input.ownership,
+      accountId,
+      bootstrapPolicyOptions(input.authority)
+    );
     await deleteStaleBootstrapTokens(
       input.authority,
       buildCloudflareBootstrapTokenName({ accountId, environment: input.environment }),
@@ -1722,7 +1870,7 @@ function invalidTokenInventory(): never {
   throw new CloudflareTokenBootstrapError('cloudflare_token_inventory_invalid', true);
 }
 
-function validatedTokenInventoryRecord(candidate: unknown): CloudflareTokenRecord {
+export function validatedTokenInventoryRecord(candidate: unknown): CloudflareTokenRecord {
   if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) {
     return invalidTokenInventory();
   }
@@ -2032,6 +2180,8 @@ export async function preflightCloudflareBootstrapToken(input: {
   token: string;
   fetcher?: typeof fetch;
   tokenApiRetryDelaysMs?: readonly number[];
+  /** Builds the authority for the detected ownership; defaults to the HTTP authority. */
+  authorityFor?: (ownership: CloudflareTokenOwnership) => CloudflareTokenAuthority;
 }): Promise<CloudflareTokenOwnership> {
   const accountId = requiredAccountId(input.accountId);
   const token = input.token.trim();
@@ -2044,13 +2194,15 @@ export async function preflightCloudflareBootstrapToken(input: {
   if (!ownership) {
     throw new CloudflareTokenBootstrapError('cloudflare_bootstrap_token_inactive');
   }
-  const authority = new CloudflareTokenAuthorityHttpClient({
-    accountId,
-    ownership,
-    bootstrapToken: token,
-    fetcher: input.fetcher,
-    tokenApiRetryDelaysMs: input.tokenApiRetryDelaysMs,
-  });
+  const authority =
+    input.authorityFor?.(ownership) ??
+    new CloudflareTokenAuthorityHttpClient({
+      accountId,
+      ownership,
+      bootstrapToken: token,
+      fetcher: input.fetcher,
+      tokenApiRetryDelaysMs: input.tokenApiRetryDelaysMs,
+    });
   const self = await authority.verifySelf();
   if (!self || self.status !== 'active' || !TOKEN_ID.test(self.id)) {
     throw new CloudflareTokenBootstrapError('cloudflare_bootstrap_token_inactive');
@@ -2059,47 +2211,10 @@ export async function preflightCloudflareBootstrapToken(input: {
   if (!record || record.id !== self.id) {
     throw new CloudflareTokenBootstrapError('cloudflare_bootstrap_token_identity_mismatch');
   }
-  validateBootstrapPolicy(record, ownership, accountId);
+  validateBootstrapPolicy(record, ownership, accountId, bootstrapPolicyOptions(authority));
   await authority.listTokens();
   await authority.listPermissionGroups();
   return ownership;
-}
-
-interface WranglerSecretCommandResult {
-  stdout: string;
-}
-
-type WranglerSecretCommandRunner = (
-  command: string,
-  args: readonly string[],
-  options: {
-    cwd: string;
-    input?: string;
-    env: Record<string, string>;
-    signal: AbortSignal;
-    timeoutMs: number;
-  }
-) => Promise<WranglerSecretCommandResult>;
-
-async function defaultWranglerSecretCommandRunner(
-  command: string,
-  args: readonly string[],
-  options: {
-    cwd: string;
-    input?: string;
-    env: Record<string, string>;
-    signal: AbortSignal;
-    timeoutMs: number;
-  }
-): Promise<WranglerSecretCommandResult> {
-  const result = await execa(command, [...args], {
-    cwd: options.cwd,
-    ...(options.input === undefined ? {} : { input: options.input }),
-    env: options.env,
-    cancelSignal: options.signal,
-    timeout: options.timeoutMs,
-  });
-  return { stdout: result.stdout };
 }
 
 function isWranglerSecretCommandTimeout(error: unknown): boolean {
@@ -2109,13 +2224,15 @@ function isWranglerSecretCommandTimeout(error: unknown): boolean {
   );
 }
 
-/** Uploads generated values through stdin only; values never enter argv or a local file. */
+/**
+ * Manages the Control Worker's secret generations through the Cloudflare Workers REST API. Values
+ * travel only in request bodies; they never enter argv, a local file or an error.
+ */
 export class WranglerControlSecretSink implements ControlSecretSink {
   constructor(
     private readonly input: {
       workerName: string;
       cwd: string;
-      runner?: WranglerSecretCommandRunner;
       commandTimeoutMs?: number;
       operationTimeoutMs?: number;
     }
@@ -2138,23 +2255,23 @@ export class WranglerControlSecretSink implements ControlSecretSink {
     );
   }
 
-  private async run(
-    args: readonly string[],
-    input?: string,
-    logLevel: 'log' | 'warn' = 'warn',
+  /**
+   * One Workers REST call within the operation deadline: the request is aborted when the attempt
+   * times out, and nothing is sent once the deadline has passed.
+   */
+  private async run<T>(
+    request: (call: WorkerApiCallOptions) => Promise<T>,
     deadline: OperationDeadline = this.createDeadline()
-  ): Promise<WranglerSecretCommandResult> {
+  ): Promise<T> {
     try {
       return await runWithinDeadline({
         deadline,
         attemptTimeoutMs: this.commandTimeoutMs,
         timeoutCode: 'cloudflare_control_secret_command_timeout',
         operation: (signal) =>
-          (this.input.runner ?? defaultWranglerSecretCommandRunner)('pnpm', args, {
-            cwd: this.input.cwd,
-            ...(input === undefined ? {} : { input }),
-            env: { WRANGLER_LOG: logLevel },
+          request({
             signal,
+            deadlineAt: deadline.expiresAt,
             timeoutMs: Math.max(1, Math.min(this.commandTimeoutMs, remainingDeadlineMs(deadline))),
           }),
       });
@@ -2175,12 +2292,10 @@ export class WranglerControlSecretSink implements ControlSecretSink {
     generationTag: string,
     deadline: OperationDeadline
   ): Promise<readonly { id: string; tag: string }[]> {
-    let result: WranglerSecretCommandResult;
+    let parsed: unknown;
     try {
-      result = await this.run(
-        ['exec', 'wrangler', 'versions', 'list', '--name', this.input.workerName, '--json'],
-        undefined,
-        'log',
+      parsed = await this.run(
+        (call) => listDeployableWorkerVersions(this.input.workerName, call),
         deadline
       );
     } catch (error) {
@@ -2191,7 +2306,6 @@ export class WranglerControlSecretSink implements ControlSecretSink {
       );
     }
     try {
-      const parsed = JSON.parse(result.stdout) as unknown;
       if (!Array.isArray(parsed)) throw new Error();
       const versions = parsed.map((candidate) => {
         if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) {
@@ -2225,7 +2339,7 @@ export class WranglerControlSecretSink implements ControlSecretSink {
     generationTag: string,
     deadline: OperationDeadline
   ): Promise<string> {
-    // Wrangler exposes only the ten newest deployable versions. This reconciliation is deliberately
+    // The listing holds only the ten newest deployable versions. This reconciliation is deliberately
     // bounded to the upload command's immediate response-loss window in the same process; durable
     // resume uses the checkpointed immutable version ID instead of searching this rolling list.
     for (
@@ -2267,19 +2381,6 @@ export class WranglerControlSecretSink implements ControlSecretSink {
     );
   }
 
-  private deploymentArgs(versionId: string): readonly string[] {
-    return [
-      'exec',
-      'wrangler',
-      'versions',
-      'deploy',
-      `${versionId}@100%`,
-      '--name',
-      this.input.workerName,
-      '--yes',
-    ];
-  }
-
   private async reconcileActiveGeneration(
     versionId: string,
     deadline: OperationDeadline,
@@ -2312,9 +2413,13 @@ export class WranglerControlSecretSink implements ControlSecretSink {
     if (alreadyActive) return alreadyActive;
 
     try {
-      await this.run(this.deploymentArgs(versionId), undefined, 'log', deadline);
+      await this.run(
+        (call) =>
+          createWorkerDeployment(this.input.workerName, [{ versionId, percentage: 100 }], call),
+        deadline
+      );
     } catch {
-      // Wrangler/provider failures do not prove that the deployment mutation did not commit.
+      // Transport/provider failures do not prove that the deployment mutation did not commit.
       // Replaying here could create duplicate deployment records while active status is stale.
     }
 
@@ -2366,25 +2471,23 @@ export class WranglerControlSecretSink implements ControlSecretSink {
 
     let outputVersionId: string | undefined;
     try {
-      const result = await this.run(
-        [
-          'exec',
-          'wrangler',
-          'versions',
-          'secret',
-          'bulk',
-          '--name',
-          this.input.workerName,
-          '--tag',
-          generationTag,
-        ],
-        JSON.stringify(secrets),
-        'log',
+      const created = await this.run(
+        (call) =>
+          createWorkerVersionWithSecrets(
+            this.input.workerName,
+            { secrets: Object.fromEntries(entries) as Record<string, string>, tag: generationTag },
+            call
+          ),
         deadline
       );
-      outputVersionId = /\bCreated version ([A-Za-z0-9][A-Za-z0-9._:-]{0,127}) with\b/u.exec(
-        result.stdout
-      )?.[1];
+      const createdId =
+        created !== null && typeof created === 'object' && !Array.isArray(created)
+          ? (created as { id?: unknown }).id
+          : undefined;
+      outputVersionId =
+        typeof createdId === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u.test(createdId)
+          ? createdId
+          : undefined;
     } catch {
       // The immutable version tag below reconciles a response lost after provider mutation.
     }
@@ -2400,20 +2503,14 @@ export class WranglerControlSecretSink implements ControlSecretSink {
   }
 
   private async listNamesWithin(deadline: OperationDeadline): Promise<readonly string[]> {
-    let result: WranglerSecretCommandResult;
+    let parsed: unknown;
     try {
-      result = await this.run(
-        ['exec', 'wrangler', 'secret', 'list', '--name', this.input.workerName, '--format', 'json'],
-        undefined,
-        'log',
-        deadline
-      );
+      parsed = await this.run((call) => listWorkerSecrets(this.input.workerName, call), deadline);
     } catch (error) {
       if (isWranglerSecretCommandTimeout(error)) throw error;
       throw new CloudflareTokenBootstrapError('cloudflare_control_secret_list_failed');
     }
     try {
-      const parsed = JSON.parse(result.stdout) as unknown;
       if (!Array.isArray(parsed)) {
         throw new CloudflareTokenBootstrapError('cloudflare_control_secret_list_invalid');
       }
@@ -2438,12 +2535,10 @@ export class WranglerControlSecretSink implements ControlSecretSink {
   private async readActiveGenerationWithin(
     deadline: OperationDeadline
   ): Promise<ControlSecretGenerationReceipt> {
-    let result: WranglerSecretCommandResult;
+    let parsed: unknown;
     try {
-      result = await this.run(
-        ['exec', 'wrangler', 'deployments', 'status', '--name', this.input.workerName, '--json'],
-        undefined,
-        'log',
+      parsed = await this.run(
+        (call) => getLatestWorkerDeployment(this.input.workerName, call),
         deadline
       );
     } catch (error) {
@@ -2454,7 +2549,6 @@ export class WranglerControlSecretSink implements ControlSecretSink {
       );
     }
     try {
-      const parsed = JSON.parse(result.stdout) as unknown;
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error();
       const deployment = parsed as { id?: unknown; versions?: unknown };
       if (
@@ -2504,22 +2598,10 @@ export class WranglerControlSecretSink implements ControlSecretSink {
     }
     const deadline = this.createDeadline();
     try {
-      const result = await this.run(
-        [
-          'exec',
-          'wrangler',
-          'versions',
-          'view',
-          generation.versionId,
-          '--name',
-          this.input.workerName,
-          '--json',
-        ],
-        undefined,
-        'log',
+      const parsed = await this.run(
+        (call) => getWorkerVersionDetail(this.input.workerName, generation.versionId, call),
         deadline
       );
-      const parsed = JSON.parse(result.stdout) as unknown;
       return (
         parsed !== null &&
         typeof parsed === 'object' &&
@@ -2559,9 +2641,7 @@ export class WranglerControlSecretSink implements ControlSecretSink {
     const deadline = this.createDeadline();
     try {
       await this.run(
-        ['exec', 'wrangler', 'secret', 'bulk', '--name', this.input.workerName],
-        JSON.stringify({ [secretName]: null }),
-        'warn',
+        (call) => bulkUpdateWorkerSecrets(this.input.workerName, { [secretName]: null }, call),
         deadline
       );
     } catch {

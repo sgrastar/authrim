@@ -13,76 +13,10 @@ import {
   filterControlManagedD1ForEnvironment,
   filterControlManagedKVForEnvironment,
   filterControlManagedR2ForEnvironment,
-  getObjectCatalogR2BucketName,
-  parseR2BucketRows,
   parseD1RowsFromWranglerJson,
-  parseObjectCatalogR2RowsFromWranglerJson,
-  withSetupR2ObjectKeys,
 } from '../core/cloudflare.js';
 
 describe('Cloudflare environment deletion helpers', () => {
-  it('adds the objects the setup tool put itself to the buckets being deleted', () => {
-    const known = withSetupR2ObjectKeys(
-      new Map([['single-public-assets', ['public/t/login-ui/logo/a.png']]]),
-      [{ name: 'single-public-assets' }, { name: 'single-sensitive-details' }],
-      [
-        {
-          name: 'single-public-assets',
-          setupObjectKeys: [
-            'presets/login-ui/backgrounds/nature/old-name.webp',
-            'public/t/login-ui/logo/a.png',
-          ],
-        },
-        // Not being deleted: its keys are not touched.
-        { name: 'other-public-assets', setupObjectKeys: ['presets/x.webp'] },
-      ]
-    );
-    expect(known.get('single-public-assets')).toEqual([
-      'public/t/login-ui/logo/a.png',
-      'presets/login-ui/backgrounds/nature/old-name.webp',
-    ]);
-    expect(known.has('other-public-assets')).toBe(false);
-    expect(known.has('single-sensitive-details')).toBe(false);
-  });
-
-  it('maps object catalog R2 bindings to environment bucket names', () => {
-    expect(getObjectCatalogR2BucketName('single', 'SENSITIVE_DETAILS')).toBe(
-      'single-sensitive-details'
-    );
-    expect(getObjectCatalogR2BucketName('single', 'LOG_ARCHIVE')).toBe('single-log-archive');
-    expect(getObjectCatalogR2BucketName('single', 'UNKNOWN')).toBeNull();
-  });
-
-  it('parses object catalog rows from wrangler D1 JSON output', () => {
-    const rows = parseObjectCatalogR2RowsFromWranglerJson(
-      JSON.stringify([
-        {
-          results: [
-            { bucket_binding: 'SENSITIVE_DETAILS', object_key: 'approval/a.json' },
-            { bucket_binding: 'EXPORT_ARTIFACTS', object_key: 'exports/b.zip' },
-            { bucket_binding: null, object_key: 'ignored' },
-            { bucket_binding: 'IMPORT_ARTIFACTS', object_key: 123 },
-          ],
-        },
-      ])
-    );
-
-    expect(rows).toEqual([
-      { bucketBinding: 'SENSITIVE_DETAILS', objectKey: 'approval/a.json' },
-      { bucketBinding: 'EXPORT_ARTIFACTS', objectKey: 'exports/b.zip' },
-    ]);
-  });
-
-  it('parses R2 bucket rows from JSON and legacy wrangler output', () => {
-    expect(parseR2BucketRows(JSON.stringify([{ name: 'prod-public-assets' }]))).toEqual([
-      { name: 'prod-public-assets' },
-    ]);
-    expect(parseR2BucketRows('name: prod-diagnostic-logs\nprod-import-artifacts\n')).toEqual([
-      { name: 'prod-diagnostic-logs' },
-      { name: 'prod-import-artifacts' },
-    ]);
-  });
-
   it('parses generic D1 rows from wrangler JSON output', () => {
     // Wrangler reports one entry per statement, each with `success`. An entry without it is not
     // evidence that the query ran, so it is not read (see d1-query-output-parser.test.ts).

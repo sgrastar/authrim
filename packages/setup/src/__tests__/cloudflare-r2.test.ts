@@ -1,6 +1,5 @@
-import { existsSync, lstatSync, readFileSync } from 'node:fs';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -29,7 +28,6 @@ import {
   getR2ObjectBytes,
   listR2Objects,
   listR2Buckets,
-  parseR2BucketRows,
   putR2Object,
   provisionResources,
   provisionR2Buckets,
@@ -53,9 +51,6 @@ describe('Cloudflare R2 helpers', () => {
   const ownershipMarkerKey = `__authrim_setup__/ownership-v1-${ownershipId}.json`;
   const creationDate = '2026-08-31T00:00:00.000Z';
   const oauthAccountId = '0123456789abcdef0123456789abcdef';
-  const r2AuthError =
-    'Authentication error [code: 10000] while requesting ' +
-    `https://api.cloudflare.com/client/v4/accounts/${oauthAccountId}/r2/buckets`;
 
   function ownedR2(name: string) {
     return { name, creationDate, ownershipMarkerKey, ownershipId };
@@ -171,6 +166,46 @@ describe('Cloudflare R2 helpers', () => {
     vi.stubGlobal('fetch', fetchMock);
   });
 
+  type R2ObjectPut = { bucketName: string; objectKey: string; bytes: Uint8Array };
+
+  function parseR2ObjectPut(rawUrl: string | URL, init?: FetchInit): R2ObjectPut | null {
+    if ((init?.method ?? 'GET').toUpperCase() !== 'PUT') return null;
+    const match = new URL(String(rawUrl)).pathname.match(/\/r2\/buckets\/([^/]+)\/objects\/(.+)$/u);
+    if (!match) return null;
+    return {
+      bucketName: decodeURIComponent(match[1]!),
+      objectKey: match[2]!.split('/').map(decodeURIComponent).join('/'),
+      bytes: new Uint8Array(init!.body as Buffer),
+    };
+  }
+
+  /** Serve R2 object PUTs through `handler` and every other request through the current mock. */
+  function onR2ObjectPut(handler: (put: R2ObjectPut) => void) {
+    const base = fetchMock.getMockImplementation();
+    fetchMock.mockImplementation(async (rawUrl: string | URL, init?: FetchInit) => {
+      const put = parseR2ObjectPut(rawUrl, init);
+      if (!put) {
+        if (!base) throw new Error(`unexpected fetch: ${String(rawUrl)}`);
+        return base(rawUrl, init);
+      }
+      handler(put);
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        json: async () => ({
+          success: true,
+          result: { key: put.objectKey, size: String(put.bytes.byteLength) },
+        }),
+      };
+    });
+  }
+
+  function useR2ApiCredentials() {
+    process.env.CLOUDFLARE_API_TOKEN = 'test-r2-token';
+    process.env.CLOUDFLARE_ACCOUNT_ID = oauthAccountId;
+  }
+
   afterEach(() => {
     if (originalApiToken === undefined) {
       delete process.env.CLOUDFLARE_API_TOKEN;
@@ -261,78 +296,100 @@ describe('Cloudflare R2 helpers', () => {
     ).toThrow('cloudflare_oauth_account_id_mismatch_after_refresh');
   });
 
-  it('does not treat non-conflict R2 bucket creation failures as success', async () => {
-    execaMock.mockResolvedValueOnce({
-      exitCode: 1,
-      stdout: '',
-      stderr: 'Authentication error: missing permission',
-    });
+  function r2ApiResponse(body: unknown, status = 200) {
+    return {
+      ok: status >= 200 && status < 300,
+      status,
+      headers: new Headers(),
+      json: async () => body,
+    };
+  }
 
-    await expect(createR2Bucket('prod-public-assets')).rejects.toThrow(/missing permission/);
-  });
+  function r2CreateCalls() {
+    return fetchMock.mock.calls.filter(
+      ([url, init]) =>
+        String(url) ===
+          'https://api.cloudflare.com/client/v4/accounts/0123456789abcdef0123456789abcdef/r2/buckets' &&
+        (init as FetchInit | undefined)?.method === 'POST'
+    );
+  }
 
-  it('retries Cloudflare authentication code 10000 for R2 create but not other failures', async () => {
-    execaMock
-      .mockResolvedValueOnce({
-        exitCode: 1,
-        stdout: '',
-        stderr: r2AuthError,
-      })
-      .mockResolvedValueOnce({
-        exitCode: 0,
-        stdout:
-          'You are logged in with an OAuth Token.\n' +
-          'Account ID: 0123456789abcdef0123456789abcdef',
-        stderr: '',
-      })
-      .mockResolvedValueOnce({ exitCode: 0, stdout: '', stderr: '' });
+  it('creates an R2 bucket through the REST API with only its name', async () => {
+    process.env.CLOUDFLARE_API_TOKEN = 'test-token';
+    process.env.CLOUDFLARE_ACCOUNT_ID = '0123456789abcdef0123456789abcdef';
+    fetchMock.mockResolvedValueOnce(
+      r2ApiResponse({ success: true, result: { name: 'prod-public-assets' } })
+    );
 
     await expect(createR2Bucket('prod-public-assets')).resolves.toEqual({
       name: 'prod-public-assets',
     });
-    expect(execaMock).toHaveBeenCalledTimes(3);
-    expect(execaMock.mock.calls.map((call) => (call[1] as string[]).slice(0, 3).join(' '))).toEqual(
-      ['wrangler r2 bucket', 'wrangler whoami', 'wrangler r2 bucket']
-    );
+    expect(r2CreateCalls()).toHaveLength(1);
+    const init = r2CreateCalls()[0]?.[1] as FetchInit;
+    expect(JSON.parse(String(init.body))).toEqual({ name: 'prod-public-assets' });
+    expect(init.headers).toEqual({
+      Authorization: 'Bearer test-token',
+      'Content-Type': 'application/json',
+    });
+    expect(execaMock).not.toHaveBeenCalled();
   });
 
-  it('shares one Wrangler OAuth refresh across concurrent R2 creates', async () => {
-    delete process.env.CLOUDFLARE_API_TOKEN;
-    process.env.CLOUDFLARE_ACCOUNT_ID = oauthAccountId;
-    const attempts = new Map<string, number>();
-    let refreshes = 0;
-
-    execaMock.mockImplementation(async (_command: string, args: string[]) => {
-      if (args.slice(0, 2).join(' ') === 'wrangler whoami') {
-        refreshes += 1;
-        await new Promise((resolve) => setTimeout(resolve, 5));
-        return {
-          exitCode: 0,
-          stdout: `You are logged in with an OAuth Token.\nAccount ID: ${oauthAccountId}`,
-          stderr: '',
-        };
-      }
-      if (args.slice(0, 4).join(' ') === 'wrangler r2 bucket create') {
-        const bucketName = args[4]!;
-        const attempt = (attempts.get(bucketName) ?? 0) + 1;
-        attempts.set(bucketName, attempt);
-        return attempt === 1
-          ? { exitCode: 1, stdout: '', stderr: r2AuthError }
-          : { exitCode: 0, stdout: '', stderr: '' };
-      }
-      throw new Error(`unexpected wrangler args: ${args.join(' ')}`);
-    });
-
-    await expect(
-      Promise.all([createR2Bucket('prod-public-assets'), createR2Bucket('prod-audit-archive')])
-    ).resolves.toEqual([{ name: 'prod-public-assets' }, { name: 'prod-audit-archive' }]);
-    expect(refreshes).toBe(1);
-    expect(attempts).toEqual(
-      new Map([
-        ['prod-public-assets', 2],
-        ['prod-audit-archive', 2],
-      ])
+  it('does not treat non-conflict R2 bucket creation failures as success', async () => {
+    process.env.CLOUDFLARE_API_TOKEN = 'test-token';
+    process.env.CLOUDFLARE_ACCOUNT_ID = '0123456789abcdef0123456789abcdef';
+    fetchMock.mockResolvedValueOnce(
+      r2ApiResponse(
+        { success: false, errors: [{ code: 10_042, message: 'missing permission' }] },
+        403
+      )
     );
+
+    await expect(createR2Bucket('prod-public-assets')).rejects.toThrow(
+      'HTTP status 403: missing permission [code: 10042]'
+    );
+    expect(r2CreateCalls()).toHaveLength(1);
+  });
+
+  it('retries Cloudflare authentication code 10000 for R2 create but not other failures', async () => {
+    process.env.CLOUDFLARE_API_TOKEN = 'test-token';
+    process.env.CLOUDFLARE_ACCOUNT_ID = '0123456789abcdef0123456789abcdef';
+    fetchMock
+      .mockResolvedValueOnce(
+        r2ApiResponse(
+          { success: false, errors: [{ code: 10_000, message: 'Authentication error' }] },
+          403
+        )
+      )
+      .mockResolvedValueOnce(
+        r2ApiResponse({ success: true, result: { name: 'prod-public-assets' } })
+      );
+
+    await expect(createR2Bucket('prod-public-assets')).resolves.toEqual({
+      name: 'prod-public-assets',
+    });
+    expect(r2CreateCalls()).toHaveLength(2);
+  });
+
+  it('does not replay an R2 create POST after a lost response', async () => {
+    process.env.CLOUDFLARE_API_TOKEN = 'test-token';
+    process.env.CLOUDFLARE_ACCOUNT_ID = '0123456789abcdef0123456789abcdef';
+    fetchMock.mockRejectedValueOnce(new Error('UND_ERR_SOCKET: other side closed'));
+
+    await expect(createR2Bucket('prod-public-assets')).rejects.toThrow(
+      'UND_ERR_SOCKET: other side closed'
+    );
+    expect(r2CreateCalls()).toHaveLength(1);
+  });
+
+  it('requires Cloudflare API credentials for R2 create instead of invoking Wrangler', async () => {
+    delete process.env.CLOUDFLARE_API_TOKEN;
+    delete process.env.CLOUDFLARE_ACCOUNT_ID;
+
+    await expect(createR2Bucket('prod-public-assets')).rejects.toThrow(
+      'Cloudflare API credentials are unavailable for R2 bucket prod-public-assets create; Setup is not authorized'
+    );
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(execaMock).not.toHaveBeenCalled();
   });
 
   it('rejects missing log mode before baseline R2 provisioning can start', async () => {
@@ -521,60 +578,94 @@ describe('Cloudflare R2 helpers', () => {
   });
 
   it('accepts an already-existing R2 bucket conflict as idempotent success', async () => {
-    execaMock.mockResolvedValueOnce({
-      exitCode: 1,
-      stdout: '',
-      stderr: 'A bucket with this name already exists',
-    });
+    process.env.CLOUDFLARE_API_TOKEN = 'test-token';
+    process.env.CLOUDFLARE_ACCOUNT_ID = '0123456789abcdef0123456789abcdef';
+    fetchMock.mockResolvedValue(
+      r2ApiResponse(
+        {
+          success: false,
+          errors: [
+            {
+              code: 10_004,
+              message: 'The bucket you tried to create already exists, and you own it.',
+            },
+          ],
+        },
+        409
+      )
+    );
 
     await expect(createR2Bucket('prod-public-assets')).resolves.toEqual({
       name: 'prod-public-assets',
     });
+    await expect(createR2Bucket('prod-public-assets', { allowExisting: false })).rejects.toThrow(
+      'already exists'
+    );
   });
 
-  it('uploads R2 artifacts through a temporary file with explicit remote targeting', async () => {
-    let temporaryPath = '';
-    execaMock.mockImplementationOnce(async (_command: string, args: string[]) => {
-      const fileIndex = args.indexOf('--file');
-      temporaryPath = args[fileIndex + 1];
-      const metadata = lstatSync(temporaryPath);
-      expect(metadata.isFile()).toBe(true);
-      expect(metadata.isSymbolicLink()).toBe(false);
-      expect(metadata.nlink).toBe(1);
-      if (process.platform !== 'win32') {
-        expect(metadata.mode & 0o777).toBe(0o600);
-        expect(lstatSync(dirname(temporaryPath)).mode & 0o777).toBe(0o700);
-      }
-      expect(readFileSync(temporaryPath, 'utf8')).toBe('{"formatVersion":1}');
-      return { exitCode: 0, stdout: '', stderr: '' };
-    });
+  it('uploads R2 artifacts through the R2 API with their bytes and content type', async () => {
+    useR2ApiCredentials();
+    const objectKey = `releases/0.4.0/${'a'.repeat(64)}/manifest.json`;
+    const puts: R2ObjectPut[] = [];
+    onR2ObjectPut((put) => puts.push(put));
 
     await putR2Object({
       bucketName: 'test-migration-releases',
-      objectKey: `releases/0.4.0/${'a'.repeat(64)}/manifest.json`,
+      objectKey,
       bytes: new TextEncoder().encode('{"formatVersion":1}'),
       contentType: 'application/json',
     });
 
-    const [, args] = execaMock.mock.calls[0] as [string, string[]];
-    expect(args).toEqual(
-      expect.arrayContaining([
-        'wrangler',
-        'r2',
-        'object',
-        'put',
-        `test-migration-releases/releases/0.4.0/${'a'.repeat(64)}/manifest.json`,
-        '--remote',
-        '--file',
-        '--content-type',
-        'application/json',
-      ])
+    expect(puts).toEqual([
+      {
+        bucketName: 'test-migration-releases',
+        objectKey,
+        bytes: new TextEncoder().encode('{"formatVersion":1}'),
+      },
+    ]);
+    const [url, init] = fetchMock.mock.calls[0] as [string, FetchInit];
+    expect(url).toBe(
+      `https://api.cloudflare.com/client/v4/accounts/${oauthAccountId}/r2/buckets/test-migration-releases/objects/${objectKey}`
     );
-    const fileIndex = args.indexOf('--file');
-    expect(fileIndex).toBeGreaterThan(0);
-    expect(args[fileIndex + 1]).toBe(temporaryPath);
-    expect(existsSync(temporaryPath)).toBe(false);
-    expect(existsSync(dirname(temporaryPath))).toBe(false);
+    expect(new Headers(init.headers).get('Content-Type')).toBe('application/json');
+    expect(new Headers(init.headers).get('Authorization')).toBe('Bearer test-r2-token');
+    expect(execaMock).not.toHaveBeenCalled();
+  });
+
+  it('refuses an R2 upload without Cloudflare API credentials instead of falling back to Wrangler', async () => {
+    const home = await mkdtemp(join(tmpdir(), 'authrim-r2-no-credentials-'));
+    try {
+      delete process.env.CLOUDFLARE_API_TOKEN;
+      delete process.env.CLOUDFLARE_ACCOUNT_ID;
+      vi.stubEnv('HOME', home);
+      vi.stubEnv('APPDATA', '');
+      // No Wrangler OAuth session either.
+      execaMock.mockResolvedValue({ exitCode: 1, stdout: '', stderr: 'not logged in' });
+
+      await expect(
+        putR2Object({
+          bucketName: 'test-migration-releases',
+          objectKey: 'ownership/marker.json',
+          bytes: new TextEncoder().encode('{}'),
+          contentType: 'application/json',
+        })
+      ).rejects.toThrow(/Cloudflare API credentials are unavailable for R2 object upload/u);
+      await expect(
+        getR2ObjectBytes({
+          bucketName: 'test-migration-releases',
+          objectKey: 'ownership/marker.json',
+        })
+      ).rejects.toThrow(/Cloudflare API credentials are unavailable for R2 object read/u);
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(
+        execaMock.mock.calls.some(
+          ([, args]) => (args as string[]).slice(1, 3).join(' ') === 'r2 object'
+        )
+      ).toBe(false);
+    } finally {
+      vi.unstubAllEnvs();
+      await rm(home, { recursive: true, force: true });
+    }
   });
 
   it('uploads release objects directly with one account credential and preserves paths and content types', async () => {
@@ -683,122 +774,94 @@ describe('Cloudflare R2 helpers', () => {
     ).rejects.toThrow('cloudflare_r2_object_upload_response_invalid');
   });
 
-  it.each([
-    `Authentication error [code: 10000] at https://api.cloudflare.com/client/v4/accounts/${oauthAccountId}/r2/buckets`,
-    `HTTP 401 at https://api.cloudflare.com/client/v4/accounts/${oauthAccountId}/r2/buckets`,
-  ])('refreshes cached Wrangler OAuth once after an R2 object rejection: %s', async (stderr) => {
-    delete process.env.CLOUDFLARE_API_TOKEN;
-    delete process.env.CLOUDFLARE_ACCOUNT_ID;
-    execaMock
-      .mockResolvedValueOnce({
-        exitCode: 1,
-        stdout: '',
-        stderr,
-      })
-      .mockResolvedValueOnce({
-        exitCode: 0,
-        stdout:
-          'You are logged in with an OAuth Token.\nAccount ID: 0123456789abcdef0123456789abcdef',
-        stderr: '',
-      })
-      .mockResolvedValueOnce({ exitCode: 0, stdout: '', stderr: '' });
-
-    await expect(
-      putR2Object({
-        bucketName: 'test-migration-releases',
-        objectKey: 'ownership/marker.json',
-        bytes: new TextEncoder().encode('{}'),
-        contentType: 'application/json',
-      })
-    ).resolves.toBeUndefined();
-    expect(
-      execaMock.mock.calls.map(([, args]) => (args as string[]).slice(0, 4).join(' '))
-    ).toEqual(['wrangler r2 object put', 'wrangler whoami', 'wrangler r2 object put']);
-  });
-
-  it('does not retry an R2 object mutation after OAuth refresh selects another account', async () => {
-    delete process.env.CLOUDFLARE_API_TOKEN;
-    process.env.CLOUDFLARE_ACCOUNT_ID = '0123456789abcdef0123456789abcdef';
-    execaMock
-      .mockResolvedValueOnce({
-        exitCode: 1,
-        stdout: '',
-        stderr: 'Authentication error [code: 10000]',
-      })
-      .mockResolvedValueOnce({
-        exitCode: 0,
-        stdout:
-          'You are logged in with an OAuth Token.\n' +
-          'Account ID: fedcba9876543210fedcba9876543210',
-        stderr: '',
-      });
-
-    await expect(
-      putR2Object({
-        bucketName: 'test-migration-releases',
-        objectKey: 'ownership/marker.json',
-        bytes: new TextEncoder().encode('{}'),
-        contentType: 'application/json',
-      })
-    ).rejects.toThrow('cloudflare_oauth_account_id_mismatch_after_refresh');
-    expect(
-      execaMock.mock.calls.map(([, args]) => (args as string[]).slice(0, 4).join(' '))
-    ).toEqual(['wrangler r2 object put', 'wrangler whoami']);
-  });
-
-  it('downloads bounded R2 artifacts through a temporary file with explicit remote targeting', async () => {
-    let temporaryPath = '';
-    execaMock.mockImplementationOnce(async (_command: string, args: string[]) => {
-      const fileIndex = args.indexOf('--file');
-      temporaryPath = args[fileIndex + 1];
-      const before = lstatSync(temporaryPath);
-      expect(before.isFile()).toBe(true);
-      expect(before.isSymbolicLink()).toBe(false);
-      expect(before.nlink).toBe(1);
-      if (process.platform !== 'win32') {
-        expect(before.mode & 0o777).toBe(0o600);
-        expect(lstatSync(dirname(temporaryPath)).mode & 0o777).toBe(0o700);
-      }
-      await writeFile(temporaryPath, 'artifact');
-      const after = lstatSync(temporaryPath);
-      expect(after.dev).toBe(before.dev);
-      expect(after.ino).toBe(before.ino);
-      expect(after.isSymbolicLink()).toBe(false);
-      if (process.platform !== 'win32') expect(after.mode & 0o777).toBe(0o600);
-      return { exitCode: 0, stdout: '', stderr: '' };
+  it('does not replay an R2 object upload rejected by the API', async () => {
+    useR2ApiCredentials();
+    fetchMock.mockResolvedValue({
+      ok: false,
+      status: 403,
+      headers: new Headers(),
+      json: async () => ({
+        success: false,
+        errors: [{ code: 10000, message: 'Authentication error' }],
+      }),
     });
 
     await expect(
-      getR2ObjectBytes({
+      putR2Object({
         bucketName: 'test-migration-releases',
-        objectKey: `releases/0.4.0/${'a'.repeat(64)}/manifest.json`,
-        maxBytes: 1024,
+        objectKey: 'ownership/marker.json',
+        bytes: new TextEncoder().encode('{}'),
+        contentType: 'application/json',
       })
-    ).resolves.toEqual(new TextEncoder().encode('artifact'));
-
-    const [, args] = execaMock.mock.calls[0] as [string, string[]];
-    expect(args).toEqual(
-      expect.arrayContaining([
-        'wrangler',
-        'r2',
-        'object',
-        'get',
-        `test-migration-releases/releases/0.4.0/${'a'.repeat(64)}/manifest.json`,
-        '--remote',
-        '--file',
-      ])
-    );
-    expect(args[args.indexOf('--file') + 1]).toBe(temporaryPath);
-    expect(existsSync(temporaryPath)).toBe(false);
-    expect(existsSync(dirname(temporaryPath))).toBe(false);
+    ).rejects.toThrow('Cloudflare R2 object upload failed (403)');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(execaMock).not.toHaveBeenCalled();
   });
 
-  it('rejects oversized R2 output before reading it and still removes the private file', async () => {
-    let temporaryPath = '';
-    execaMock.mockImplementationOnce(async (_command: string, args: string[]) => {
-      temporaryPath = args[args.indexOf('--file') + 1];
-      await writeFile(temporaryPath, 'oversized');
-      return { exitCode: 0, stdout: '', stderr: '' };
+  it('downloads bounded R2 artifacts as raw bytes through the R2 API', async () => {
+    useR2ApiCredentials();
+    const objectKey = `releases/0.4.0/${'a'.repeat(64)}/manifest.json`;
+    const bytes = new TextEncoder().encode('artifact');
+    fetchMock.mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'content-length': String(bytes.byteLength) }),
+      arrayBuffer: async () => bytes.buffer,
+    });
+
+    await expect(
+      getR2ObjectBytes({ bucketName: 'test-migration-releases', objectKey, maxBytes: 1024 })
+    ).resolves.toEqual(bytes);
+
+    const [url, init] = fetchMock.mock.calls[0] as [string, FetchInit];
+    expect(url).toBe(
+      `https://api.cloudflare.com/client/v4/accounts/${oauthAccountId}/r2/buckets/test-migration-releases/objects/${objectKey}`
+    );
+    expect(init.method ?? 'GET').toBe('GET');
+    expect(execaMock).not.toHaveBeenCalled();
+  });
+
+  it('returns null only for a missing R2 object', async () => {
+    useR2ApiCredentials();
+    const read = () =>
+      getR2ObjectBytes({ bucketName: 'test-migration-releases', objectKey: 'missing.json' });
+
+    fetchMock.mockResolvedValueOnce({
+      ok: false,
+      status: 404,
+      headers: new Headers(),
+      text: async () =>
+        JSON.stringify({ success: false, errors: [{ code: 10007, message: 'NoSuchKey' }] }),
+    });
+    await expect(read()).resolves.toBeNull();
+
+    fetchMock.mockResolvedValueOnce({
+      ok: false,
+      status: 404,
+      headers: new Headers(),
+      text: async () =>
+        JSON.stringify({ success: false, errors: [{ code: 10006, message: 'NoSuchBucket' }] }),
+    });
+    await expect(read()).rejects.toThrow('Cloudflare R2 object read failed (404)');
+
+    fetchMock.mockResolvedValueOnce({
+      ok: false,
+      status: 403,
+      headers: new Headers(),
+      text: async () =>
+        JSON.stringify({ success: false, errors: [{ code: 10001, message: 'denied' }] }),
+    });
+    await expect(read()).rejects.toThrow('Cloudflare R2 object read failed (403)');
+  });
+
+  it('rejects an oversized R2 object by its declared length before reading the body', async () => {
+    useR2ApiCredentials();
+    const arrayBuffer = vi.fn(async () => new TextEncoder().encode('oversized').buffer);
+    fetchMock.mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'content-length': '9' }),
+      arrayBuffer,
     });
 
     await expect(
@@ -808,11 +871,54 @@ describe('Cloudflare R2 helpers', () => {
         maxBytes: 4,
       })
     ).rejects.toThrow('r2_object_size_limit_exceeded');
-    expect(existsSync(temporaryPath)).toBe(false);
-    expect(existsSync(dirname(temporaryPath))).toBe(false);
+    expect(arrayBuffer).not.toHaveBeenCalled();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
-  it('rejects unsafe R2 artifact locations before invoking Wrangler', async () => {
+  it('rejects an oversized R2 object body without a declared length', async () => {
+    useR2ApiCredentials();
+    fetchMock.mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: new Headers(),
+      arrayBuffer: async () => new TextEncoder().encode('oversized').buffer,
+    });
+
+    await expect(
+      getR2ObjectBytes({
+        bucketName: 'test-migration-releases',
+        objectKey: 'releases/manifest.json',
+        maxBytes: 4,
+      })
+    ).rejects.toThrow('r2_object_size_limit_exceeded');
+  });
+
+  it('stops reading an undeclared-length R2 object body once it passes the limit', async () => {
+    useR2ApiCredentials();
+    let pulls = 0;
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pulls += 1;
+        if (pulls > 100) {
+          controller.close();
+          return;
+        }
+        controller.enqueue(new Uint8Array(3));
+      },
+    });
+    fetchMock.mockResolvedValue({ ok: true, status: 200, headers: new Headers(), body });
+
+    await expect(
+      getR2ObjectBytes({
+        bucketName: 'test-migration-releases',
+        objectKey: 'releases/manifest.json',
+        maxBytes: 4,
+      })
+    ).rejects.toThrow('r2_object_size_limit_exceeded');
+    expect(pulls).toBeLessThanOrEqual(4);
+  });
+
+  it('rejects unsafe R2 artifact locations before any request', async () => {
     await expect(
       putR2Object({
         bucketName: 'test-migration-releases',
@@ -852,58 +958,30 @@ describe('Cloudflare R2 helpers', () => {
     expect(execaMock).not.toHaveBeenCalled();
   });
 
-  it('preserves creation dates from Wrangler 4.x plain-text bucket blocks', () => {
-    expect(
-      parseR2BucketRows(`
-        ⛅️ wrangler 4.110.0
-        Listing buckets...
-        name:           conformance-public-assets
-        creation_date:  2026-09-02T12:27:58.917Z
+  it('requires Cloudflare API credentials for R2 inventory instead of invoking Wrangler', async () => {
+    delete process.env.CLOUDFLARE_API_TOKEN;
+    delete process.env.CLOUDFLARE_ACCOUNT_ID;
 
-        name:           scaleout-public-assets
-        creation_date:  2026-08-30T03:20:18.341Z
-      `)
-    ).toEqual([
-      {
-        name: 'conformance-public-assets',
-        creationDate: '2026-09-02T12:27:58.917Z',
-      },
-      {
-        name: 'scaleout-public-assets',
-        creationDate: '2026-08-30T03:20:18.341Z',
-      },
-    ]);
+    await expect(listR2Buckets({ throwOnError: true })).rejects.toThrow(
+      'Cloudflare API credentials are unavailable for R2 bucket inventory'
+    );
+    await expect(listR2Buckets()).resolves.toEqual([]);
+    expect(execaMock).not.toHaveBeenCalled();
   });
 
-  it('uses Wrangler list identities without issuing one info request per bucket', async () => {
+  it('rejects an R2 bucket inventory without provider creation dates when identity is required', async () => {
     process.env.CLOUDFLARE_API_TOKEN = 'test-token';
     process.env.CLOUDFLARE_ACCOUNT_ID = '0123456789abcdef0123456789abcdef';
-    fetchMock.mockRejectedValueOnce(new Error('Cloudflare R2 list temporarily unavailable'));
-    execaMock.mockResolvedValueOnce({
-      exitCode: 0,
-      stdout: `
-        Listing buckets...
-        name:           conformance-public-assets
-        creation_date:  2026-09-02T12:27:58.917Z
-
-        name:           scaleout-public-assets
-        creation_date:  2026-08-30T03:20:18.341Z
-      `,
-      stderr: '',
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => ({ success: true, result: { buckets: [{ name: 'test-public-assets' }] } }),
     });
 
-    await expect(listR2Buckets({ throwOnError: true, requireIdentity: true })).resolves.toEqual([
-      {
-        name: 'conformance-public-assets',
-        creationDate: '2026-09-02T12:27:58.917Z',
-      },
-      {
-        name: 'scaleout-public-assets',
-        creationDate: '2026-08-30T03:20:18.341Z',
-      },
-    ]);
-    expect(execaMock).toHaveBeenCalledOnce();
-    expect((execaMock.mock.calls[0]?.[1] as string[]).join(' ')).toBe('wrangler r2 bucket list');
+    await expect(listR2Buckets({ throwOnError: true, requireIdentity: true })).rejects.toThrow(
+      'Cloudflare R2 bucket test-public-assets omitted provider creation_date'
+    );
+    expect(execaMock).not.toHaveBeenCalled();
   });
 
   it('lists every R2 bucket page using the returned cursor', async () => {
@@ -961,13 +1039,12 @@ describe('Cloudflare R2 helpers', () => {
           result_info: { cursor: 'repeated-cursor', per_page: 1_000 },
         }),
       });
-    execaMock.mockRejectedValueOnce(new Error('Wrangler R2 inventory unavailable'));
 
     await expect(listR2Buckets({ throwOnError: true })).rejects.toThrow(
-      'R2 bucket inventory failed through both the Cloudflare API and Wrangler'
+      'Cloudflare R2 bucket list returned a repeated pagination cursor'
     );
     expect(fetchMock).toHaveBeenCalledTimes(2);
-    expect(execaMock).toHaveBeenCalledOnce();
+    expect(execaMock).not.toHaveBeenCalled();
   });
 
   it('fails closed when R2 bucket pages contain a duplicate bucket name', async () => {
@@ -991,10 +1068,9 @@ describe('Cloudflare R2 helpers', () => {
           result: { buckets: [{ name: 'test-duplicate' }] },
         }),
       });
-    execaMock.mockRejectedValueOnce(new Error('Wrangler R2 inventory unavailable'));
 
     await expect(listR2Buckets({ throwOnError: true })).rejects.toThrow(
-      'R2 bucket inventory failed through both the Cloudflare API and Wrangler'
+      'Cloudflare R2 bucket list returned a duplicate bucket name'
     );
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
@@ -1054,15 +1130,12 @@ describe('Cloudflare R2 helpers', () => {
         }),
       };
     });
-    execaMock.mockRejectedValueOnce(new Error('Wrangler R2 inventory unavailable'));
 
-    const failure = await listR2Buckets({ throwOnError: true }).catch((error) => error);
-    expect(failure).toBeInstanceOf(AggregateError);
-    expect((failure as AggregateError).errors[0]).toMatchObject({
-      message: 'Cloudflare R2 bucket list exceeded the 1000-page safety limit',
-    });
+    await expect(listR2Buckets({ throwOnError: true })).rejects.toThrow(
+      'Cloudflare R2 bucket list exceeded the 1000-page safety limit'
+    );
     expect(fetchMock).toHaveBeenCalledTimes(1_000);
-    expect(execaMock).toHaveBeenCalledOnce();
+    expect(execaMock).not.toHaveBeenCalled();
   });
 
   it('fails closed on invalid R2 pagination metadata without exposing the API token', async () => {
@@ -1077,17 +1150,12 @@ describe('Cloudflare R2 helpers', () => {
         result_info: { cursor: 42 },
       }),
     });
-    execaMock.mockRejectedValueOnce(new Error('Wrangler R2 inventory unavailable'));
 
     const failure = await listR2Buckets({ throwOnError: true }).catch((error) => error);
-    expect(failure).toBeInstanceOf(AggregateError);
-    const errors = (failure as AggregateError).errors as Error[];
-    expect(errors[0]).toMatchObject({
+    expect(failure).toMatchObject({
       message: 'Cloudflare R2 bucket list returned an invalid pagination cursor',
     });
-    expect([String(failure), ...errors.map(String)].join('\n')).not.toContain(
-      'sensitive-r2-api-token'
-    );
+    expect(String(failure)).not.toContain('sensitive-r2-api-token');
     expect(fetchMock).toHaveBeenCalledOnce();
   });
 
@@ -1112,13 +1180,12 @@ describe('Cloudflare R2 helpers', () => {
           errors: [{ code: 10_000, message: 'Authentication error' }],
         }),
       });
-    execaMock.mockRejectedValueOnce(new Error('Wrangler R2 inventory unavailable'));
 
     await expect(listR2Buckets({ throwOnError: true })).rejects.toThrow(
-      'R2 bucket inventory failed through both the Cloudflare API and Wrangler'
+      'Cloudflare R2 bucket list failed (403)'
     );
     expect(fetchMock).toHaveBeenCalledTimes(2);
-    expect(execaMock).toHaveBeenCalledOnce();
+    expect(execaMock).not.toHaveBeenCalled();
   });
 
   it('builds a dashboard URL from the Cloudflare account ID and bucket name', () => {
@@ -1129,36 +1196,22 @@ describe('Cloudflare R2 helpers', () => {
   });
 
   it('refuses to record provisioned R2 buckets until Cloudflare lists them', async () => {
-    execaMock
-      .mockResolvedValueOnce({
-        exitCode: 0,
-        stdout: JSON.stringify([]),
-        stderr: '',
-      })
-      .mockResolvedValueOnce({
-        exitCode: 0,
-        stdout: '',
-        stderr: '',
-      })
-      .mockResolvedValueOnce({
-        exitCode: 0,
-        stdout: JSON.stringify([]),
-        stderr: '',
-      })
-      .mockResolvedValueOnce({
-        exitCode: 0,
-        stdout: JSON.stringify([]),
-        stderr: '',
-      })
-      .mockResolvedValueOnce({
-        exitCode: 0,
-        stdout: JSON.stringify([]),
-        stderr: '',
-      });
+    process.env.CLOUDFLARE_API_TOKEN = 'test-token';
+    process.env.CLOUDFLARE_ACCOUNT_ID = '0123456789abcdef0123456789abcdef';
+    fetchMock.mockImplementation(async (_rawUrl: string | URL, init?: FetchInit) => ({
+      ok: true,
+      status: 200,
+      headers: new Headers(),
+      json: async () =>
+        init?.method === 'POST'
+          ? { success: true, result: {} }
+          : { success: true, result: { buckets: [] } },
+    }));
 
     await expect(provisionR2Buckets('prod', { includeFeatureBuckets: false })).rejects.toThrow(
       /was not visible after creation/
     );
+    expect(execaMock).not.toHaveBeenCalled();
   });
 
   it('provisions R2 buckets with bounded concurrency and serialized durable checkpoints', async () => {
@@ -1178,8 +1231,24 @@ describe('Cloudflare R2 helpers', () => {
     let activeCheckpoints = 0;
     let maxActiveCheckpoints = 0;
 
-    fetchMock.mockImplementation(async (rawUrl: string | URL) => {
+    fetchMock.mockImplementation(async (rawUrl: string | URL, init?: FetchInit) => {
       const url = new URL(String(rawUrl));
+      if (url.pathname.endsWith('/r2/buckets') && init?.method === 'POST') {
+        const bucketName = (JSON.parse(String(init.body)) as { name: string }).name;
+        activeCreates += 1;
+        maxActiveCreates = Math.max(maxActiveCreates, activeCreates);
+        await new Promise((resolve) =>
+          setTimeout(resolve, bucketName.endsWith('releases') ? 8 : 2)
+        );
+        createdBuckets.add(bucketName);
+        activeCreates -= 1;
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers(),
+          json: async () => ({ success: true, result: { name: bucketName } }),
+        };
+      }
       if (url.pathname.endsWith('/r2/buckets')) {
         return {
           ok: true,
@@ -1232,28 +1301,7 @@ describe('Cloudflare R2 helpers', () => {
       throw new Error(`unexpected fetch: ${url}`);
     });
 
-    execaMock.mockImplementation(async (_command: string, args: string[]) => {
-      if (args.slice(0, 4).join(' ') === 'wrangler r2 bucket create') {
-        const bucketName = args[4]!;
-        activeCreates += 1;
-        maxActiveCreates = Math.max(maxActiveCreates, activeCreates);
-        await new Promise((resolve) =>
-          setTimeout(resolve, bucketName.endsWith('releases') ? 8 : 2)
-        );
-        createdBuckets.add(bucketName);
-        activeCreates -= 1;
-        return { exitCode: 0, stdout: '', stderr: '' };
-      }
-      if (args.slice(0, 4).join(' ') === 'wrangler r2 object put') {
-        const target = args[4]!;
-        const separator = target.indexOf('/');
-        const bucketName = target.slice(0, separator);
-        const filePath = args[args.indexOf('--file') + 1]!;
-        markerPayloads.set(bucketName, new Uint8Array(readFileSync(filePath)));
-        return { exitCode: 0, stdout: '', stderr: '' };
-      }
-      throw new Error(`unexpected wrangler args: ${args.join(' ')}`);
-    });
+    onR2ObjectPut((put) => markerPayloads.set(put.bucketName, put.bytes));
 
     const checkpoint = async () => {
       activeCheckpoints += 1;
@@ -1275,29 +1323,63 @@ describe('Cloudflare R2 helpers', () => {
     expect(markerPayloads).toHaveLength(requiredBuckets.length);
   });
 
+  function r2BucketEndpointResponse(body: unknown, status = 200) {
+    return {
+      ok: status >= 200 && status < 300,
+      status,
+      headers: new Headers(),
+      json: async () => body,
+    };
+  }
+
+  function r2BucketCalls(method: 'GET' | 'POST') {
+    return fetchMock.mock.calls.filter(([rawUrl, init]) => {
+      const url = new URL(String(rawUrl));
+      return (
+        url.pathname.endsWith('/r2/buckets') &&
+        ((init as FetchInit | undefined)?.method ?? 'GET') === method
+      );
+    });
+  }
+
   it('does not start more R2 bucket creates after a concurrent create failure is observed', async () => {
-    delete process.env.CLOUDFLARE_API_TOKEN;
-    delete process.env.CLOUDFLARE_ACCOUNT_ID;
+    process.env.CLOUDFLARE_API_TOKEN = 'test-token';
+    process.env.CLOUDFLARE_ACCOUNT_ID = '0123456789abcdef0123456789abcdef';
     const started: string[] = [];
     const rejected: string[] = [];
     let rejectFirst!: () => void;
     let rejectSecond!: () => void;
-    const firstFailure = new Promise<void>((_resolve, reject) => {
-      rejectFirst = () => reject(new Error('first R2 create permission denied'));
+    const firstFailure = new Promise<unknown>((resolve) => {
+      rejectFirst = () =>
+        resolve(
+          r2BucketEndpointResponse(
+            {
+              success: false,
+              errors: [{ code: 10_042, message: 'first R2 create permission denied' }],
+            },
+            403
+          )
+        );
     });
-    const secondFailure = new Promise<void>((_resolve, reject) => {
-      rejectSecond = () => reject(new Error('second R2 create permission denied'));
+    const secondFailure = new Promise<unknown>((resolve) => {
+      rejectSecond = () =>
+        resolve(
+          r2BucketEndpointResponse(
+            {
+              success: false,
+              errors: [{ code: 10_042, message: 'second R2 create permission denied' }],
+            },
+            403
+          )
+        );
     });
 
-    execaMock.mockImplementation(async (_command: string, args: string[]) => {
-      if (args.slice(0, 4).join(' ') === 'wrangler r2 bucket list') {
-        return { exitCode: 0, stdout: '[]', stderr: '' };
-      }
-      if (args.slice(0, 4).join(' ') === 'wrangler r2 bucket create') {
-        started.push(args[4]!);
+    fetchMock.mockImplementation(async (_rawUrl: string | URL, init?: FetchInit) => {
+      if (init?.method === 'POST') {
+        started.push((JSON.parse(String(init.body)) as { name: string }).name);
         return started.length === 1 ? firstFailure : secondFailure;
       }
-      throw new Error(`unexpected wrangler args: ${args.join(' ')}`);
+      return r2BucketEndpointResponse({ success: true, result: { buckets: [] } });
     });
 
     const provisioning = provisionR2Buckets('prod', {
@@ -1316,27 +1398,34 @@ describe('Cloudflare R2 helpers', () => {
 
     await expect(provisioning).rejects.toThrow('first R2 create permission denied');
     expect(started).toEqual(['prod-migration-releases', 'prod-plugin-bundles']);
+    expect(execaMock).not.toHaveBeenCalled();
   });
 
   it('does not claim a same-name R2 bucket after an ambiguous create response', async () => {
-    delete process.env.CLOUDFLARE_API_TOKEN;
-    delete process.env.CLOUDFLARE_ACCOUNT_ID;
+    process.env.CLOUDFLARE_API_TOKEN = 'test-token';
+    process.env.CLOUDFLARE_ACCOUNT_ID = '0123456789abcdef0123456789abcdef';
     const onResourceCreateIssued = vi.fn().mockResolvedValue(undefined);
     const onResourceCreateRejected = vi.fn().mockResolvedValue(undefined);
     const onResourceProvisioned = vi.fn().mockResolvedValue(undefined);
-    execaMock
-      .mockResolvedValueOnce({ exitCode: 0, stdout: '[]', stderr: '' })
-      .mockResolvedValueOnce({
-        exitCode: 1,
-        stdout: '',
-        stderr: 'HTTP status 503: response lost after commit',
-      })
-      .mockResolvedValueOnce({ exitCode: 0, stdout: '[]', stderr: '' })
-      .mockResolvedValueOnce({
-        exitCode: 0,
-        stdout: JSON.stringify([{ name: 'prod-migration-releases', creation_date: creationDate }]),
-        stderr: '',
+    let listCalls = 0;
+    fetchMock.mockImplementation(async (_rawUrl: string | URL, init?: FetchInit) => {
+      if (init?.method === 'POST') {
+        return r2BucketEndpointResponse(
+          { success: false, errors: [{ code: 10_001, message: 'response lost after commit' }] },
+          503
+        );
+      }
+      listCalls += 1;
+      return r2BucketEndpointResponse({
+        success: true,
+        result: {
+          buckets:
+            listCalls >= 3
+              ? [{ name: 'prod-migration-releases', creation_date: creationDate }]
+              : [],
+        },
       });
+    });
 
     await expect(
       provisionR2Buckets('prod', {
@@ -1350,16 +1439,9 @@ describe('Cloudflare R2 helpers', () => {
     expect(onResourceCreateIssued).toHaveBeenCalledOnce();
     expect(onResourceCreateRejected).not.toHaveBeenCalled();
     expect(onResourceProvisioned).not.toHaveBeenCalled();
-    expect(
-      execaMock.mock.calls.filter(
-        (call) => (call[1] as string[]).slice(0, 4).join(' ') === 'wrangler r2 bucket create'
-      )
-    ).toHaveLength(1);
-    expect(
-      execaMock.mock.calls.filter(
-        (call) => (call[1] as string[]).slice(0, 4).join(' ') === 'wrangler r2 bucket list'
-      )
-    ).toHaveLength(3);
+    expect(r2BucketCalls('POST')).toHaveLength(1);
+    expect(r2BucketCalls('GET')).toHaveLength(3);
+    expect(execaMock).not.toHaveBeenCalled();
   });
 
   it('persists fresh R2 provider identity and marker through the real intent and lock path', async () => {
@@ -1378,8 +1460,17 @@ describe('Cloudflare R2 helpers', () => {
         accountId: process.env.CLOUDFLARE_ACCOUNT_ID,
         resourceSpec: { r2: true },
       });
-      fetchMock.mockImplementation(async (rawUrl: string | URL) => {
+      fetchMock.mockImplementation(async (rawUrl: string | URL, init?: FetchInit) => {
         const url = String(rawUrl);
+        if (url.endsWith('/r2/buckets') && init?.method === 'POST') {
+          bucketExists = true;
+          return {
+            ok: true,
+            status: 200,
+            headers: new Headers(),
+            json: async () => ({ success: true, result: { name: 'prod-migration-releases' } }),
+          };
+        }
         if (url.includes('/r2/buckets?')) {
           return {
             ok: true,
@@ -1417,23 +1508,15 @@ describe('Cloudflare R2 helpers', () => {
         }
         throw new Error(`unexpected fetch: ${url}`);
       });
-      execaMock.mockImplementation(async (_command: string, args: string[]) => {
-        if (args.slice(0, 4).join(' ') === 'wrangler r2 bucket create') {
-          bucketExists = true;
-          return { exitCode: 0, stdout: '', stderr: '' };
-        }
-        if (args.slice(0, 4).join(' ') === 'wrangler r2 object put') {
-          const filePath = args[args.indexOf('--file') + 1]!;
-          markerPayload = new Uint8Array(readFileSync(filePath));
-          const marker = JSON.parse(new TextDecoder().decode(markerPayload)) as {
-            ownershipId: string;
-          };
-          expect(args[4]).toContain(`__authrim_setup__/ownership-v1-${marker.ownershipId}.json`);
-          liveMarkerKey = args[4]!.slice('prod-migration-releases/'.length);
-          markerExists = true;
-          return { exitCode: 0, stdout: '', stderr: '' };
-        }
-        throw new Error(`unexpected wrangler args: ${args.join(' ')}`);
+      onR2ObjectPut((put) => {
+        markerPayload = put.bytes;
+        const marker = JSON.parse(new TextDecoder().decode(markerPayload)) as {
+          ownershipId: string;
+        };
+        expect(put.bucketName).toBe('prod-migration-releases');
+        expect(put.objectKey).toBe(`__authrim_setup__/ownership-v1-${marker.ownershipId}.json`);
+        liveMarkerKey = put.objectKey;
+        markerExists = true;
       });
 
       const checkpointStates: string[] = [];
@@ -1628,14 +1711,10 @@ describe('Cloudflare R2 helpers', () => {
       }
       throw new Error(`unexpected fetch: ${url}`);
     });
-    execaMock.mockImplementation(async (_command: string, args: string[]) => {
-      if (args.slice(0, 4).join(' ') !== 'wrangler r2 object put') {
-        throw new Error(`unexpected wrangler args: ${args.join(' ')}`);
-      }
+    onR2ObjectPut((put) => {
       order.push('put');
-      markerKey = args[4]!.slice('prod-migration-releases/'.length);
-      markerPayload = new Uint8Array(readFileSync(args[args.indexOf('--file') + 1]!));
-      return { exitCode: 0, stdout: '', stderr: '' };
+      markerKey = put.objectKey;
+      markerPayload = put.bytes;
     });
 
     const adopted = await adoptR2BucketOwnership({
@@ -1665,8 +1744,17 @@ describe('Cloudflare R2 helpers', () => {
     let markerPayload = new Uint8Array();
     let markerKey = '';
     let bucketListCallsAfterCreate = 0;
-    fetchMock.mockImplementation(async (rawUrl: string | URL) => {
+    fetchMock.mockImplementation(async (rawUrl: string | URL, init?: FetchInit) => {
       const url = String(rawUrl);
+      if (url.endsWith('/r2/buckets') && init?.method === 'POST') {
+        bucketExists = true;
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers(),
+          json: async () => ({ success: true, result: { name: 'prod-migration-releases' } }),
+        };
+      }
       if (url.includes('/r2/buckets?')) {
         if (!bucketExists) {
           return {
@@ -1717,18 +1805,9 @@ describe('Cloudflare R2 helpers', () => {
       }
       throw new Error(`unexpected fetch: ${url}`);
     });
-    execaMock.mockImplementation(async (_command: string, args: string[]) => {
-      if (args.slice(0, 4).join(' ') === 'wrangler r2 bucket create') {
-        bucketExists = true;
-        return { exitCode: 0, stdout: '', stderr: '' };
-      }
-      if (args.slice(0, 4).join(' ') === 'wrangler r2 object put') {
-        const path = args[args.indexOf('--file') + 1]!;
-        markerPayload = new Uint8Array(readFileSync(path));
-        markerKey = args[4]!.slice('prod-migration-releases/'.length);
-        return { exitCode: 0, stdout: '', stderr: '' };
-      }
-      throw new Error(`unexpected wrangler args: ${args.join(' ')}`);
+    onR2ObjectPut((put) => {
+      markerPayload = put.bytes;
+      markerKey = put.objectKey;
     });
 
     await expect(provisionR2Buckets('prod', { includeFeatureBuckets: false })).rejects.toThrow(
@@ -1829,18 +1908,22 @@ describe('Cloudflare R2 helpers', () => {
   });
 
   it('rejects an explicit R2 name collision instead of adopting another actor bucket', async () => {
-    delete process.env.CLOUDFLARE_API_TOKEN;
-    delete process.env.CLOUDFLARE_ACCOUNT_ID;
+    process.env.CLOUDFLARE_API_TOKEN = 'test-token';
+    process.env.CLOUDFLARE_ACCOUNT_ID = '0123456789abcdef0123456789abcdef';
     const onResourceCreateIssued = vi.fn().mockResolvedValue(undefined);
     const onResourceCreateRejected = vi.fn().mockResolvedValue(undefined);
     const onResourceProvisioned = vi.fn().mockResolvedValue(undefined);
-    execaMock
-      .mockResolvedValueOnce({ exitCode: 0, stdout: '[]', stderr: '' })
-      .mockResolvedValueOnce({
-        exitCode: 1,
-        stdout: '',
-        stderr: 'A bucket with this name already exists',
-      });
+    fetchMock.mockImplementation(async (_rawUrl: string | URL, init?: FetchInit) =>
+      init?.method === 'POST'
+        ? r2BucketEndpointResponse(
+            {
+              success: false,
+              errors: [{ code: 10_004, message: 'A bucket with this name already exists' }],
+            },
+            409
+          )
+        : r2BucketEndpointResponse({ success: true, result: { buckets: [] } })
+    );
 
     await expect(
       provisionR2Buckets('prod', {
@@ -1854,11 +1937,8 @@ describe('Cloudflare R2 helpers', () => {
     expect(onResourceCreateIssued).toHaveBeenCalledOnce();
     expect(onResourceCreateRejected).toHaveBeenCalledOnce();
     expect(onResourceProvisioned).not.toHaveBeenCalled();
-    expect(
-      execaMock.mock.calls.filter(
-        (call) => (call[1] as string[]).slice(0, 4).join(' ') === 'wrangler r2 bucket create'
-      )
-    ).toHaveLength(1);
+    expect(r2BucketCalls('POST')).toHaveLength(1);
+    expect(execaMock).not.toHaveBeenCalled();
   });
 
   it('marks recorded R2 buckets as unconfigured when Cloudflare no longer lists them', () => {
@@ -1954,22 +2034,54 @@ describe('Cloudflare R2 helpers', () => {
     });
   });
 
-  it('uses the newest worker deployment when wrangler lists older secret changes first', async () => {
-    execaMock.mockResolvedValueOnce({
-      exitCode: 0,
-      stdout: `
-Created:     2026-05-18T07:34:18.333Z
-Author:      old@example.com
-Source:      Secret Change
-Version(s):  (100%) 11111111-1111-4111-8111-111111111111
+  function workerApiResponse(body: unknown, status = 200) {
+    return {
+      ok: status >= 200 && status < 300,
+      status,
+      headers: new Headers(),
+      json: async () => body,
+    };
+  }
 
-Created:     2026-05-18T07:36:06.414Z
-Author:      new@example.com
-Source:      Upload
-Version(s):  (100%) 22222222-2222-4222-8222-222222222222
-`.trim(),
-      stderr: '',
-    });
+  function useWorkerApiCredentials() {
+    process.env.CLOUDFLARE_API_TOKEN = 'test-token';
+    process.env.CLOUDFLARE_ACCOUNT_ID = '0123456789abcdef0123456789abcdef';
+  }
+
+  const newestDeploymentResponse = {
+    success: true,
+    result: {
+      deployments: [
+        {
+          created_on: '2026-05-18T07:36:06.414Z',
+          author_email: 'new@example.com',
+          source: 'wrangler',
+          annotations: { 'workers/triggered_by': 'upload' },
+          versions: [{ version_id: '22222222-2222-4222-8222-222222222222', percentage: 100 }],
+        },
+      ],
+    },
+  };
+
+  it('uses the newest worker deployment when the API lists older secret changes first', async () => {
+    useWorkerApiCredentials();
+    fetchMock.mockResolvedValueOnce(
+      workerApiResponse({
+        success: true,
+        result: {
+          deployments: [
+            {
+              created_on: '2026-05-18T07:34:18.333Z',
+              author_email: 'old@example.com',
+              source: 'wrangler',
+              annotations: { 'workers/triggered_by': 'secret' },
+              versions: [{ version_id: '11111111-1111-4111-8111-111111111111', percentage: 100 }],
+            },
+            ...newestDeploymentResponse.result.deployments,
+          ],
+        },
+      })
+    );
 
     await expect(getWorkerDeployments('test-ar-lib-core')).resolves.toEqual({
       name: 'test-ar-lib-core',
@@ -1979,65 +2091,38 @@ Version(s):  (100%) 22222222-2222-4222-8222-222222222222
       versionId: '22222222-2222-4222-8222-222222222222',
       source: 'Upload',
     });
-    expect(execaMock.mock.calls[0]?.[2]?.env?.WRANGLER_LOG).toBe('log');
+    expect(String(fetchMock.mock.calls[0]?.[0])).toBe(
+      'https://api.cloudflare.com/client/v4/accounts/0123456789abcdef0123456789abcdef/workers/scripts/test-ar-lib-core/deployments'
+    );
+    expect(execaMock).not.toHaveBeenCalled();
   });
 
   it('retries transient Worker deployment inventory failures', async () => {
-    execaMock
-      .mockResolvedValueOnce({
-        exitCode: 1,
-        stdout: '',
-        stderr: 'HTTP 429 Too Many Requests',
-      })
-      .mockResolvedValueOnce({
-        exitCode: 0,
-        stdout: `
-Created:     2026-05-18T07:36:06.414Z
-Author:      new@example.com
-Source:      Upload
-Version(s):  (100%) 22222222-2222-4222-8222-222222222222
-`.trim(),
-        stderr: '',
-      });
+    useWorkerApiCredentials();
+    fetchMock
+      .mockResolvedValueOnce(
+        workerApiResponse(
+          { success: false, errors: [{ code: 971, message: 'Too Many Requests' }] },
+          429
+        )
+      )
+      .mockResolvedValueOnce(workerApiResponse(newestDeploymentResponse));
 
     await expect(getWorkerDeployments('test-ar-lib-core')).resolves.toMatchObject({
       exists: true,
       versionId: '22222222-2222-4222-8222-222222222222',
     });
-    expect(execaMock).toHaveBeenCalledTimes(2);
-  });
-
-  it('retries the exact transient Wrangler authentication code 10000 inventory failure', async () => {
-    execaMock
-      .mockResolvedValueOnce({
-        exitCode: 1,
-        stdout: '',
-        stderr: 'Authentication error [code: 10000]',
-      })
-      .mockResolvedValueOnce({
-        exitCode: 0,
-        stdout: `
-Created:     2026-05-18T07:36:06.414Z
-Author:      new@example.com
-Source:      Upload
-Version(s):  (100%) 22222222-2222-4222-8222-222222222222
-`.trim(),
-        stderr: '',
-      });
-
-    await expect(getWorkerDeployments('test-ar-lib-core')).resolves.toMatchObject({
-      exists: true,
-      versionId: '22222222-2222-4222-8222-222222222222',
-    });
-    expect(execaMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
   it('reports only an exact Worker not-found response as absent', async () => {
-    execaMock.mockResolvedValueOnce({
-      exitCode: 1,
-      stdout: '',
-      stderr: 'Worker does not exist [code: 10007]',
-    });
+    useWorkerApiCredentials();
+    fetchMock.mockResolvedValueOnce(
+      workerApiResponse(
+        { success: false, errors: [{ code: 10_007, message: 'Worker does not exist' }] },
+        404
+      )
+    );
 
     await expect(getWorkerDeployments('test-ar-missing')).resolves.toMatchObject({
       name: 'test-ar-missing',
@@ -2046,32 +2131,32 @@ Version(s):  (100%) 22222222-2222-4222-8222-222222222222
   });
 
   it('verifies an uploaded Worker version without requiring it to be active', async () => {
+    useWorkerApiCredentials();
     const versionId = '22222222-2222-4222-8222-222222222222';
-    execaMock.mockResolvedValueOnce({
-      exitCode: 0,
-      stdout: JSON.stringify({ id: versionId, resources: { bindings: [] } }),
-      stderr: '',
-    });
+    fetchMock.mockResolvedValueOnce(
+      workerApiResponse({ success: true, result: { id: versionId, resources: { bindings: [] } } })
+    );
 
     await expect(getWorkerVersion('test-ar-lib-core', versionId)).resolves.toEqual({
       name: 'test-ar-lib-core',
       exists: true,
       versionId,
     });
-    expect(execaMock).toHaveBeenCalledWith(
-      'npx',
-      ['wrangler', 'versions', 'view', versionId, '--name', 'test-ar-lib-core', '--json'],
-      expect.objectContaining({ env: expect.objectContaining({ WRANGLER_LOG: 'log' }) })
+    expect(String(fetchMock.mock.calls[0]?.[0])).toBe(
+      `https://api.cloudflare.com/client/v4/accounts/0123456789abcdef0123456789abcdef/workers/scripts/test-ar-lib-core/versions/${versionId}`
     );
+    expect(execaMock).not.toHaveBeenCalled();
   });
 
   it('reports a definitely missing uploaded Worker version as absent', async () => {
+    useWorkerApiCredentials();
     const versionId = '22222222-2222-4222-8222-222222222222';
-    execaMock.mockResolvedValueOnce({
-      exitCode: 1,
-      stdout: '',
-      stderr: `Worker version ${versionId} not found`,
-    });
+    fetchMock.mockResolvedValueOnce(
+      workerApiResponse(
+        { success: false, errors: [{ code: 10_007, message: 'version not found' }] },
+        404
+      )
+    );
 
     await expect(getWorkerVersion('test-ar-lib-core', versionId)).resolves.toEqual({
       name: 'test-ar-lib-core',
@@ -2081,8 +2166,9 @@ Version(s):  (100%) 22222222-2222-4222-8222-222222222222
   });
 
   it('fails closed when uploaded Worker version output is malformed', async () => {
+    useWorkerApiCredentials();
     const versionId = '22222222-2222-4222-8222-222222222222';
-    execaMock.mockResolvedValueOnce({ exitCode: 0, stdout: '{}', stderr: '' });
+    fetchMock.mockResolvedValueOnce(workerApiResponse({ success: true, result: {} }));
 
     await expect(getWorkerVersion('test-ar-lib-core', versionId)).rejects.toThrow(
       'Worker version inventory unavailable'
@@ -2090,29 +2176,30 @@ Version(s):  (100%) 22222222-2222-4222-8222-222222222222
   });
 
   it('fails closed when Worker inventory is unavailable due to permissions', async () => {
-    execaMock.mockResolvedValueOnce({
-      exitCode: 1,
-      stdout: '',
-      stderr: 'HTTP 403 permission denied',
-    });
+    useWorkerApiCredentials();
+    fetchMock.mockResolvedValueOnce(
+      workerApiResponse(
+        { success: false, errors: [{ code: 10_042, message: 'permission denied' }] },
+        403
+      )
+    );
 
     await expect(getWorkerDeployments('test-ar-lib-core')).rejects.toThrow(
       'Worker deployment inventory unavailable'
     );
-    expect(execaMock).toHaveBeenCalledOnce();
+    expect(fetchMock).toHaveBeenCalledOnce();
   });
 
-  it('fails closed when successful Wrangler output has no parseable deployment evidence', async () => {
-    execaMock.mockResolvedValueOnce({
-      exitCode: 0,
-      stdout: 'Deployment inventory format changed',
-      stderr: '',
-    });
+  it('fails closed when the deployment response has no parseable deployment evidence', async () => {
+    useWorkerApiCredentials();
+    fetchMock.mockResolvedValueOnce(
+      workerApiResponse({ success: true, result: { format: 'changed' } })
+    );
 
     await expect(getWorkerDeployments('test-ar-lib-core')).rejects.toThrow(
       'Worker deployment inventory unavailable'
     );
-    expect(execaMock).toHaveBeenCalledOnce();
+    expect(fetchMock).toHaveBeenCalledOnce();
   });
 
   it('blocks name-only legacy R2 deletion before invoking Cloudflare', async () => {

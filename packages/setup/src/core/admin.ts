@@ -16,7 +16,6 @@
  * 6. System creates initial admin and disables setup feature
  */
 
-import { execa } from 'execa';
 import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -28,6 +27,8 @@ import {
   type EnvironmentPaths,
   type LegacyPaths,
 } from './paths.js';
+import { getOptionalKVKeyByNamespaceId, putKVKeyByNamespaceId } from './cloudflare.js';
+import { parseWranglerToml } from './wrangler.js';
 
 // =============================================================================
 // Types
@@ -93,51 +94,6 @@ function validateSetupToken(token: string): void {
 // =============================================================================
 // KV Operations for Setup Token
 // =============================================================================
-
-/**
- * Check if setup is already completed
- */
-export async function isSetupCompleted(env: string, configPath: string = '.'): Promise<boolean> {
-  validateEnv(env);
-
-  try {
-    // Check if setup:completed flag exists in KV
-    const workerDir = join(configPath, 'packages', 'ar-auth');
-    const wranglerConfigPath = join(workerDir, 'wrangler.toml');
-
-    if (!existsSync(wranglerConfigPath)) {
-      // Config doesn't exist, setup not completed
-      return false;
-    }
-
-    // Use --env to target the [env.{env}] section in wrangler.toml
-    // Use npx to ensure wrangler is found regardless of Volta/npm/pnpm environment
-    const result = await execa(
-      'npx',
-      [
-        'wrangler',
-        'kv',
-        'key',
-        'get',
-        'setup:completed',
-        '--env',
-        env,
-        '--binding',
-        'AUTHRIM_CONFIG',
-      ],
-      {
-        cwd: workerDir,
-        reject: false,
-      }
-    );
-
-    // If value is 'true', setup is completed
-    return result.stdout.trim() === 'true';
-  } catch {
-    // If we can't check, assume not completed
-    return false;
-  }
-}
 
 /**
  * Resolve setup token path based on options
@@ -278,31 +234,31 @@ export async function storeSetupToken(options: SetupTokenOptions): Promise<Setup
     };
   }
 
+  // Resolve the AUTHRIM_CONFIG namespace the way `wrangler --env <env> --binding AUTHRIM_CONFIG`
+  // did: the ar-auth worker's generated [env.<env>] kv_namespaces entry for that binding.
+  let namespaceId: string | undefined;
+  try {
+    const configContent = await readFile(join(workerDir, wranglerConfigFile), 'utf-8');
+    namespaceId = parseWranglerToml(configContent, env).kv.AUTHRIM_CONFIG?.trim() || undefined;
+  } catch (error) {
+    return {
+      success: false,
+      error: `Failed to read ${join(workerDir, wranglerConfigFile)}: ${error instanceof Error ? error.message : String(error)}`,
+    };
+  }
+  if (!namespaceId) {
+    return {
+      success: false,
+      error:
+        `Cannot find the AUTHRIM_CONFIG KV namespace ID in [env.${env}] of ` +
+        `${join(workerDir, wranglerConfigFile)}. Deploy workers first.`,
+    };
+  }
+
   // Check if setup is already completed
   try {
-    // Use --env to target the [env.{env}] section in wrangler.toml
-    // Use npx to ensure wrangler is found regardless of Volta/npm/pnpm environment
-    const checkResult = await execa(
-      'npx',
-      [
-        'wrangler',
-        'kv',
-        'key',
-        'get',
-        'setup:completed',
-        '--env',
-        env,
-        '--binding',
-        'AUTHRIM_CONFIG',
-        '--remote',
-      ],
-      {
-        cwd: workerDir,
-        reject: false,
-      }
-    );
-
-    if (checkResult.stdout.trim() === 'true') {
+    const completed = await getOptionalKVKeyByNamespaceId(namespaceId, 'setup:completed');
+    if (completed?.trim() === 'true') {
       onProgress?.('Setup is already completed. Skipping token storage.');
       return {
         success: true,
@@ -310,41 +266,16 @@ export async function storeSetupToken(options: SetupTokenOptions): Promise<Setup
       };
     }
   } catch {
-    // Key doesn't exist or can't be read, continue with setup
+    // Key can't be read, continue with setup
   }
 
   onProgress?.('Storing setup token in KV...');
 
   try {
-    // Store the setup token with TTL (--remote ensures it goes to Cloudflare KV, not local)
-    // Use --env to target the [env.{env}] section in wrangler.toml
-    // Use npx to ensure wrangler is found regardless of Volta/npm/pnpm environment
-    // NOTE: Pass the token via --path (file) instead of as a positional argument.
-    // Tokens are base64url-encoded and can start with '-', which wrangler's CLI parser
-    // misinterprets as flags (e.g. '-EuHd...' → unknown flags E, u, H, d, ...).
-    await execa(
-      'npx',
-      [
-        'wrangler',
-        'kv',
-        'key',
-        'put',
-        'setup:token',
-        '--path',
-        tokenPath,
-        '--env',
-        env,
-        '--binding',
-        'AUTHRIM_CONFIG',
-        '--ttl',
-        ttlSeconds.toString(),
-        '--remote',
-      ],
-      {
-        cwd: workerDir,
-        reject: true,
-      }
-    );
+    // Store the setup token with TTL in the remote AUTHRIM_CONFIG namespace.
+    await putKVKeyByNamespaceId(namespaceId, 'setup:token', setupToken, {
+      expirationTtl: ttlSeconds,
+    });
 
     onProgress?.('Setup token stored successfully');
 

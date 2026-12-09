@@ -198,17 +198,17 @@ const zhCN: Translations = {
   'domain.diagnostic.not_logged_in.title': '需要登录 Cloudflare',
   'domain.diagnostic.not_logged_in.body': 'Authrim 无法为这次区域检查确认 Cloudflare 登录状态。',
   'domain.diagnostic.not_logged_in.next':
-    '1. 在终端运行 `wrangler login`。\n2. 重新加载此页面。\n3. 再次检查区域。',
+    '1. 在终端运行 `{{command}}`。\n2. 重新加载此页面。\n3. 再次检查区域。',
   'domain.diagnostic.token_unavailable.title': '无法加载 Cloudflare token',
   'domain.diagnostic.token_unavailable.body':
     '看起来 Wrangler 已登录，但当前还拿不到访问区域所需的 API token。',
   'domain.diagnostic.token_unavailable.next':
-    '1. 先重新加载此页面再检查一次。\n2. 如果仍然失败，请重新执行 `wrangler login`。\n3. 然后再次检查区域。',
+    '1. 先重新加载此页面再检查一次。\n2. 如果仍然失败，请重新执行 `{{command}}`。\n3. 然后再次检查区域。',
   'domain.diagnostic.zone_read_forbidden.title': '缺少区域列表读取权限',
   'domain.diagnostic.zone_read_forbidden.body':
     '当前 Cloudflare token 无法读取区域列表。已有区域可能仍可使用，但自动验证和 DNS 辅助会受到限制。',
   'domain.diagnostic.zone_read_forbidden.next':
-    '1. 先重新检查一次。\n2. 如果仍然失败，请重新执行 `wrangler login`。\n3. 确认 token 具备 Zone:Read 权限。\n4. 如果区域已经存在，可以手动继续。',
+    '1. 先重新检查一次。\n2. 如果仍然失败，请重新执行 `{{command}}`。\n3. 确认 token 具备 Zone:Read 权限。\n4. 如果区域已经存在，可以手动继续。',
   'domain.diagnostic.zone_not_found.title': '当前账户中未找到该区域',
   'domain.diagnostic.zone_not_found.body':
     'Cloudflare 已返回响应，但当前账户下看不到区域 "{{zone}}"。',
@@ -768,6 +768,8 @@ const zhCN: Translations = {
   'web.prereq.checkingRequirements': '检查系统要求...',
   'web.prereq.ready': '就绪',
   'web.prereq.wranglerInstalled': 'Wrangler 已安装',
+  'web.prereq.workersPlanPaid': 'Workers 付费计划：是',
+  'web.prereq.workersPlanFree': 'Workers 付费计划：否（免费计划）',
   'web.prereq.loggedInAs': '已登录为 {{email}}',
 
   // Web UI Top Menu
@@ -867,6 +869,9 @@ const zhCN: Translations = {
     '请在 Cloudflare Dashboard 中将 End Date 设为 {{endDate}}（UTC），创建临时 token，然后在下方输入。',
   'web.deploy.bootstrapPopupBlocked': '浏览器阻止了新标签页。请允许弹出窗口后再次选择此按钮。',
   'web.deploy.bootstrapTokenRequired': '部署前请创建并输入临时 Cloudflare token。',
+  'web.deploy.cfBootstrapNote': 'Setup 会通过您的 cf 登录签发此一次性令牌，并在完成后将其吊销。',
+  'web.deploy.cfBootstrapFailed':
+    'Setup 无法通过 cf 签发一次性令牌。请在 Cloudflare 控制台中创建后粘贴到此处。',
   'web.envDetail.automaticProvisioningTitle': '自动配置',
   'web.envDetail.automaticProvisioningChecking': '检查中...',
   'web.envDetail.automaticProvisioningUnavailable': '不可用',

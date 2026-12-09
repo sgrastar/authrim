@@ -1,3 +1,4 @@
+import { cloudflareLoginCommand } from '../core/cloudflare-login.js';
 import { formatLogArchiveFailure, type LogArchiveFailureDetail } from '../core/log-archive.js';
 
 /** Pure helpers shared by browser markup and offline unit tests. No token values in messages. */
@@ -275,8 +276,8 @@ const messages = [
   ],
   [
     ['log_archive_cloudflare_authentication_failed'],
-    'Cloudflareが認証情報を受け付けませんでした（401）。括弧内の step で拒否された呼び出しを確認してください。トークンの検証（token_verify など）なら、入力したCatalogトークンが正しく有効か確認し、必要なら再発行してください。それ以外の呼び出しはログイン中の認証情報を使います。`wrangler login` でログインし直すか、CLOUDFLARE_API_TOKEN を確認して再試行してください。',
-    'Cloudflare did not accept the credential (401). The step in brackets shows which call was refused. For a token check (such as token_verify), make sure the Catalog token you entered is correct and active, and reissue it if needed. Other calls use the login credential: run `wrangler login` again or check CLOUDFLARE_API_TOKEN, then retry.',
+    `Cloudflareが認証情報を受け付けませんでした（401）。括弧内の step で拒否された呼び出しを確認してください。トークンの検証（token_verify など）なら、入力したCatalogトークンが正しく有効か確認し、必要なら再発行してください。それ以外の呼び出しはログイン中の認証情報を使います。\`${cloudflareLoginCommand()}\` でログインし直すか、CLOUDFLARE_API_TOKEN を確認して再試行してください。`,
+    `Cloudflare did not accept the credential (401). The step in brackets shows which call was refused. For a token check (such as token_verify), make sure the Catalog token you entered is correct and active, and reissue it if needed. Other calls use the login credential: run \`${cloudflareLoginCommand()}\` again or check CLOUDFLARE_API_TOKEN, then retry.`,
   ],
   [
     ['log_archive_permission_required'],

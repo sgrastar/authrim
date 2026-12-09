@@ -203,17 +203,17 @@ const ko: Translations = {
   'domain.diagnostic.not_logged_in.body':
     '이 영역 확인에서 Cloudflare 로그인 상태를 확인할 수 없었습니다.',
   'domain.diagnostic.not_logged_in.next':
-    '1. 터미널에서 `wrangler login`을 실행합니다.\n2. 이 페이지를 새로고침합니다.\n3. 영역을 다시 확인합니다.',
+    '1. 터미널에서 `{{command}}`을 실행합니다.\n2. 이 페이지를 새로고침합니다.\n3. 영역을 다시 확인합니다.',
   'domain.diagnostic.token_unavailable.title': 'Cloudflare 토큰을 불러올 수 없습니다',
   'domain.diagnostic.token_unavailable.body':
     'Wrangler 로그인 상태는 있는 것 같지만, 영역 확인에 필요한 API 토큰을 아직 사용할 수 없습니다.',
   'domain.diagnostic.token_unavailable.next':
-    '1. 먼저 이 페이지를 새로고침하고 다시 확인합니다.\n2. 계속 실패하면 `wrangler login`을 다시 실행합니다.\n3. 그다음 영역 확인을 다시 시도합니다.',
+    '1. 먼저 이 페이지를 새로고침하고 다시 확인합니다.\n2. 계속 실패하면 `{{command}}`을 다시 실행합니다.\n3. 그다음 영역 확인을 다시 시도합니다.',
   'domain.diagnostic.zone_read_forbidden.title': '영역 목록 조회 권한이 부족합니다',
   'domain.diagnostic.zone_read_forbidden.body':
     '현재 Cloudflare 토큰으로는 영역 목록을 읽을 수 없습니다. 기존 영역은 계속 사용할 수 있을 수 있지만 자동 확인과 DNS 보조는 제한됩니다.',
   'domain.diagnostic.zone_read_forbidden.next':
-    '1. 먼저 다시 확인합니다.\n2. 계속 실패하면 `wrangler login`을 다시 실행합니다.\n3. 토큰에 Zone:Read 권한이 있는지 확인합니다.\n4. 이미 있는 영역이라면 수동으로 계속할 수 있습니다.',
+    '1. 먼저 다시 확인합니다.\n2. 계속 실패하면 `{{command}}`을 다시 실행합니다.\n3. 토큰에 Zone:Read 권한이 있는지 확인합니다.\n4. 이미 있는 영역이라면 수동으로 계속할 수 있습니다.',
   'domain.diagnostic.zone_not_found.title': '현재 계정에서 영역을 찾지 못했습니다',
   'domain.diagnostic.zone_not_found.body':
     'Cloudflare 응답은 있었지만 "{{zone}}" 영역은 현재 계정에서 보이지 않았습니다.',
@@ -784,6 +784,8 @@ const ko: Translations = {
   'web.prereq.checkingRequirements': '시스템 요구사항 확인 중...',
   'web.prereq.ready': '준비됨',
   'web.prereq.wranglerInstalled': 'Wrangler 설치됨',
+  'web.prereq.workersPlanPaid': 'Workers 유료 요금제: 예',
+  'web.prereq.workersPlanFree': 'Workers 유료 요금제: 아니요 (무료 요금제)',
   'web.prereq.loggedInAs': '{{email}}로 로그인됨',
 
   // Web UI Top Menu
@@ -890,6 +892,10 @@ const ko: Translations = {
   'web.deploy.bootstrapPopupBlocked':
     '브라우저가 새 탭을 차단했습니다. 팝업을 허용하고 버튼을 다시 선택하세요.',
   'web.deploy.bootstrapTokenRequired': '배포 전에 임시 Cloudflare 토큰을 생성하고 입력하세요.',
+  'web.deploy.cfBootstrapNote':
+    'Setup이 cf 로그인을 통해 이 일회용 토큰을 발급하고, 완료되면 폐기합니다.',
+  'web.deploy.cfBootstrapFailed':
+    'Setup이 cf를 통해 일회용 토큰을 발급하지 못했습니다. Cloudflare 대시보드에서 직접 만들어 여기에 붙여넣어 주세요.',
   'web.envDetail.automaticProvisioningTitle': '자동 프로비저닝',
   'web.envDetail.automaticProvisioningChecking': '확인 중...',
   'web.envDetail.automaticProvisioningUnavailable': '사용할 수 없음',

@@ -1,12 +1,15 @@
+import { cloudflareLoginCommand } from '../../core/cloudflare-login.js';
 import { loadPendingBootstrap } from '../../core/pending-control-bootstrap.js';
 import {
   ensureLogArchiveTokens,
   resolveLogArchiveTokenInput,
+  planSetupIssuedLogArchiveBootstrap,
 } from '../../core/log-archive-token-issuance.js';
 import {
   buildCloudflareBootstrapTemplateUrl,
   buildCloudflareBootstrapTokenEndDate,
 } from '../../core/cloudflare-control-token-bootstrap.js';
+import { cfBootstrapAvailable, issueCfBootstrapToken } from '../../core/cf-bootstrap-token.js';
 import {
   logArchiveInputError,
   logArchiveErrorMessage,
@@ -179,8 +182,13 @@ let cliCapabilitySummaryShown = false;
 
 type PendingEmailSecretFiles = PendingEmailSecretsInput;
 
+/** Log-archive token input; `issueThroughCf` defers the bootstrap to cf right before use. */
+type InitLogArchiveTokenInput =
+  | ReturnType<typeof resolveLogArchiveTokenInput>
+  | { bootstrapToken: string; issueThroughCf: true };
+
 interface ExecuteSetupOptions {
-  logArchiveTokenInput?: ReturnType<typeof resolveLogArchiveTokenInput>;
+  logArchiveTokenInput?: InitLogArchiveTokenInput;
   /**
    * The caller entered through the canonical interrupted-provisioning recovery path. Re-read
    * that config only after both setup operation locks are held so a pre-lock snapshot can never
@@ -735,6 +743,7 @@ function printCliZoneDiagnostic(
   const translatedParams = {
     domain: params.domain,
     zone: params.zoneName,
+    command: cloudflareLoginCommand(),
   };
   const title = t(`domain.diagnostic.${code}.title`, translatedParams);
   const body = t(`domain.diagnostic.${code}.body`, translatedParams);
@@ -2802,7 +2811,7 @@ async function executeSetup(
       console.log('');
       console.log(chalk.yellow(`  ${t('prereq.loginHint')}`));
       console.log('');
-      console.log(chalk.cyan('    wrangler login'));
+      console.log(chalk.cyan(`    ${cloudflareLoginCommand()}`));
       console.log('');
       throw new Error('cloudflare_authentication_required');
     }
@@ -2901,6 +2910,15 @@ async function executeSetup(
         const coldSupplied =
           coldWanted && (await isColdWriteTokenSupplied(getExternalKeysDir(env, keysBaseDir)));
         const issueCold = coldWanted && !coldSupplied;
+        const bootstrapToken =
+          'issueThroughCf' in archiveTokenInput
+            ? await issueLogArchiveBootstrapThroughCf({
+                config,
+                accountId,
+                baseDir: outputDir,
+                keysDir: getExternalKeysDir(env, keysBaseDir),
+              })
+            : archiveTokenInput.bootstrapToken;
         const result = await withLogArchiveCliErrors(
           getLocale(),
           () =>
@@ -2909,7 +2927,7 @@ async function executeSetup(
               environment: env,
               accountId,
               mode: archive.mode,
-              bootstrapToken: archiveTokenInput.bootstrapToken,
+              bootstrapToken,
               keysDir: getExternalKeysDir(env, keysBaseDir),
               ...(issueCold ? { cold: true } : {}),
             }),
@@ -3674,7 +3692,7 @@ async function handleRedeploy(config: AuthrimConfig, configPath: string): Promis
       console.log('');
       console.log(chalk.yellow('  Run the following command to authenticate:'));
       console.log('');
-      console.log(chalk.cyan('    wrangler login'));
+      console.log(chalk.cyan(`    ${cloudflareLoginCommand()}`));
       console.log('');
       return;
     }
@@ -4526,10 +4544,88 @@ export function resolveInitialLogStorageFeatures(
   };
 }
 
+/** The Dashboard template route for the log-archive bootstrap: prints the link, reads the token. */
+async function promptLogArchiveBootstrapToken(
+  config: AuthrimConfig,
+  accountId: string
+): Promise<string> {
+  const ja = getLocale() === 'ja';
+  console.log(
+    buildCloudflareBootstrapTemplateUrl({
+      accountId,
+      environment: config.environment.prefix,
+      ownership: 'account',
+      purpose: 'log-archive',
+    })
+  );
+  console.log(
+    (ja ? '一時トークンの有効期限の目安: ' : 'Recommended one-time token end date: ') +
+      buildCloudflareBootstrapTokenEndDate() +
+      ' (UTC)'
+  );
+  console.log(
+    ja
+      ? 'Account API Tokens Write権限だけを指定してください。Setupがログ専用トークンを作成して保存した後、一時トークンを失効します。Control用には別の一時トークンが必要です。'
+      : 'Use only Account API Tokens Write. Setup creates and stages log tokens, then revokes this token. Control requires a separate one-time token.'
+  );
+  const bootstrapToken = await password({
+    message: ja ? '一時Cloudflareトークン' : 'One-time Cloudflare token',
+    mask: '*',
+    validate: (value) =>
+      (value.trim().length >= 20 && !/\s/u.test(value.trim())) ||
+      logArchiveErrorMessage('log_archive_bootstrap_token_required', getLocale()),
+  });
+  return bootstrapToken.trim();
+}
+
+/**
+ * The log-archive bootstrap issued through cf, right before use. Staged tokens from an earlier
+ * round are reused only for the bootstrap that issued them, so none is issued then. If cf cannot
+ * issue it, the Dashboard template route is used instead.
+ */
+async function issueLogArchiveBootstrapThroughCf(input: {
+  config: AuthrimConfig;
+  accountId: string;
+  baseDir: string;
+  keysDir: string;
+}): Promise<string> {
+  const environment = input.config.environment.prefix;
+  const plan = await planSetupIssuedLogArchiveBootstrap({
+    baseDir: input.baseDir,
+    environment,
+    keysDir: input.keysDir,
+  });
+  if (plan.kind === 'refuse')
+    throw new Error(logArchiveErrorMessage('log_archive_staged_credentials_exist', getLocale()));
+  if (plan.kind === 'reuse') return plan.token;
+  const ja = getLocale() === 'ja';
+  try {
+    const token = await issueCfBootstrapToken({
+      accountId: input.accountId,
+      environment,
+      purpose: 'log-archive',
+    });
+    console.log(
+      ja
+        ? '一時Cloudflareトークンをcfで発行しました。'
+        : 'Issued the one-time Cloudflare token through cf.'
+    );
+    return token;
+  } catch (error) {
+    console.log(
+      (ja
+        ? 'cfで一時トークンを発行できませんでした。Dashboardで作成してください: '
+        : 'Could not issue the one-time token through cf. Create it from the Dashboard: ') +
+        (error instanceof Error ? error.message : String(error))
+    );
+    return promptLogArchiveBootstrapToken(input.config, input.accountId);
+  }
+}
+
 async function promptLogArchive(
   config: AuthrimConfig,
   coldArchive = true
-): Promise<ReturnType<typeof resolveLogArchiveTokenInput>> {
+): Promise<InitLogArchiveTokenInput> {
   const modes = implementedLogArchiveModes();
   if (modes.length === 0 || config.logging?.archive) return undefined;
   const ja = getLocale() === 'ja';
@@ -4601,32 +4697,16 @@ async function promptLogArchive(
   if (source === 'automatic') {
     const accountId = config.cloudflare?.accountId ?? (await getAccountId());
     if (!accountId) throw new Error('log_archive_cloudflare_credentials_invalid');
-    console.log(
-      buildCloudflareBootstrapTemplateUrl({
-        accountId,
-        environment: config.environment.prefix,
-        ownership: 'account',
-        purpose: 'log-archive',
-      })
-    );
-    console.log(
-      (ja ? '一時トークンの有効期限の目安: ' : 'Recommended one-time token end date: ') +
-        buildCloudflareBootstrapTokenEndDate() +
-        ' (UTC)'
-    );
-    console.log(
-      ja
-        ? 'Account API Tokens Write権限だけを指定してください。Setupがログ専用トークンを作成して保存した後、一時トークンを失効します。Control用には別の一時トークンが必要です。'
-        : 'Use only Account API Tokens Write. Setup creates and stages log tokens, then revokes this token. Control requires a separate one-time token.'
-    );
-    const bootstrapToken = await password({
-      message: ja ? '一時Cloudflareトークン' : 'One-time Cloudflare token',
-      mask: '*',
-      validate: (value) =>
-        (value.trim().length >= 20 && !/\s/u.test(value.trim())) ||
-        logArchiveErrorMessage('log_archive_bootstrap_token_required', getLocale()),
-    });
-    return { bootstrapToken: bootstrapToken.trim() };
+    if (cfBootstrapAvailable(accountId)) {
+      // Issued right before the log tokens are created, so a cancelled run leaves no token.
+      console.log(
+        ja
+          ? '一時Cloudflareトークンは、ログ専用トークンの作成直前にSetupがcfで発行し、作成後に失効します。'
+          : 'Setup issues the one-time Cloudflare token through cf right before it creates the log tokens, and revokes it after.'
+      );
+      return { bootstrapToken: '', issueThroughCf: true };
+    }
+    return { bootstrapToken: await promptLogArchiveBootstrapToken(config, accountId) };
   }
   const readToken = await password({
     message: ja

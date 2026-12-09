@@ -1,6 +1,6 @@
 {
   "name": "@authrim/ar-async",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "type": "module",
   "private": true,
   "scripts": {
@@ -25,7 +25,7 @@
     "@vitest/ui": "^4.1.12",
     "typescript": "^6.0.3",
     "vitest": "^4.1.12",
-    "wrangler": "^4.152.0",
+    "wrangler": "^4.171.1",
     "yaml": "2.9.1"
   }
 }

@@ -1,7 +1,7 @@
 openapi: 3.2.0
 info:
   title: Authrim Authentication API
-  version: 0.5.1
+  version: 0.5.2
   summary: Browser and API authentication endpoints.
   description: >
     Authorization, pushed authorization, Direct Auth ceremonies, email-code sending, and token

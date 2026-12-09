@@ -4829,6 +4829,10 @@ ${DOMAIN_FORM_BROWSER_SCRIPT}
       );
     }
 
+    function getLoginCommand() {
+      return (lastPrerequisitesResult && lastPrerequisitesResult.loginCommand) || 'wrangler login';
+    }
+
     function renderPrereqCapabilities(container, result) {
       if (!container) return;
 
@@ -4940,6 +4944,16 @@ ${DOMAIN_FORM_BROWSER_SCRIPT}
 
       wrapper.appendChild(list);
 
+      const workersPlan = diagnostics.workersPlan;
+      if (workersPlan === 'paid' || workersPlan === 'free') {
+        const planLine = document.createElement('div');
+        planLine.className = 'prereq-capabilities-hint';
+        planLine.textContent = t(
+          workersPlan === 'paid' ? 'web.prereq.workersPlanPaid' : 'web.prereq.workersPlanFree'
+        );
+        wrapper.appendChild(planLine);
+      }
+
       if (statuses.customDomain === 'review') {
         wrapper.appendChild(createPrereqCustomDomainReviewAlert());
       }
@@ -4979,7 +4993,8 @@ ${DOMAIN_FORM_BROWSER_SCRIPT}
       return null;
     }
 
-    function createZoneDiagnosticAlert(result, params) {
+    function createZoneDiagnosticAlert(result, rawParams) {
+      const params = Object.assign({ command: getLoginCommand() }, rawParams);
       const diagnostic = result?.diagnostic;
       if (!diagnostic) {
         return null;
@@ -5839,9 +5854,12 @@ ${DOMAIN_FORM_BROWSER_SCRIPT}
           <label>${locale === 'ja' ? 'トークンの用意方法' : 'Token source'}<select id="log-archive-token-source"><option value="automatic">${locale === 'ja' ? '自動発行（おすすめ）' : 'Issue automatically (recommended)'}</option><option value="manual">${locale === 'ja' ? '手入力' : 'Enter tokens manually'}</option><option value="staged" id="log-archive-staged-choice" disabled hidden>${locale === 'ja' ? '発行済みのトークンを使用' : 'Use the already issued tokens'}</option></select></label>
           <p id="log-archive-staged-status" aria-live="polite"></p>
           <div id="log-archive-automatic-fields">
+            <p id="log-archive-bootstrap-cf-note" class="hidden" data-i18n="web.deploy.cfBootstrapNote">Setup issues this one-time token through your cf sign-in and revokes it when done.</p>
+            <div id="log-archive-bootstrap-manual">
             <p>${locale === 'ja' ? '一時トークンはAccount API Tokens Write権限だけで作成してください。Setupがログ専用トークンを作成して保存した後、一時トークンを失効します。Control用にはデプロイ時に別の一時トークンが必要です。' : 'Create a one-time token with only Account API Tokens Write. Setup creates and stages the log tokens, then revokes the one-time token. Control uses a separate one-time token at deployment.'}</p>
             <button type="button" class="btn btn-ghost sm" id="btn-create-log-archive-bootstrap-token">${locale === 'ja' ? 'Cloudflareで一時トークンを作成' : 'Create one-time Cloudflare token'}</button>
             <label>${locale === 'ja' ? '一時トークン' : 'One-time token'}<input id="log-archive-bootstrap-token" type="password" autocomplete="off" autocapitalize="none" spellcheck="false"></label>
+            </div>
             <p id="log-archive-bootstrap-status" aria-live="polite"></p>
           </div>
           <div id="log-archive-manual-fields" class="hidden">
@@ -6083,6 +6101,8 @@ ${DOMAIN_FORM_BROWSER_SCRIPT}
         <div class="rowbody">
           <div class="cred">
             <div class="c-head" data-i18n="web.deploy.bootstrapTokenTitle">Temporary Cloudflare token for automatic setup</div>
+            <div class="c-note hidden" id="control-bootstrap-cf-note" data-i18n="web.deploy.cfBootstrapNote">Setup issues this one-time token through your cf sign-in and revokes it when done.</div>
+            <div id="control-bootstrap-manual">
             <div class="c-note" data-i18n="web.deploy.cloudflareLoginNote">Cloudflare Dashboard login is separate from Wrangler OAuth and may ask you to sign in again.</div>
             <div class="c-note" data-i18n="web.deploy.bootstrapTokenDescription">This one-time token lets Authrim set up automatic tenant database provisioning. It needs account token management permission. Setup uses it to create narrowly scoped API tokens for D1, Workers, KV, and R2, registers them with the Control Worker, and then revokes the one-time token.</div>
             <button type="button" class="btn btn-ghost sm" id="btn-create-control-bootstrap-token" data-i18n="web.deploy.createBootstrapToken">Create one-time Cloudflare token</button>
@@ -6097,6 +6117,7 @@ ${DOMAIN_FORM_BROWSER_SCRIPT}
               aria-describedby="control-bootstrap-token-status"
               data-i18n-placeholder="web.deploy.bootstrapTokenPlaceholder"
             >
+            </div>
             <div class="f-help" id="control-bootstrap-token-status" aria-live="polite" data-i18n="web.deploy.bootstrapTokenHelp">The token is used once and revoked after split tokens are registered.</div>
           </div>
         </div>
@@ -6318,6 +6339,7 @@ ${DOMAIN_FORM_BROWSER_SCRIPT}
             >
             <button type="button" class="btn btn-next sm" id="btn-env-enable-control-automatic" data-i18n="web.envDetail.enableAutomaticProvisioning">Enable</button>
           </div>
+          <div class="f-help hidden" id="env-control-bootstrap-cf-note" data-i18n="web.deploy.cfBootstrapNote">Setup issues this one-time token through your cf sign-in and revokes it when done.</div>
           <div class="f-help" id="env-control-automatic-message" aria-live="polite"></div>
         </div>
 
@@ -6851,6 +6873,32 @@ ${DOMAIN_FORM_BROWSER_SCRIPT}
     let provisioningCompleted = false;
     let provisionPollInterval = null;
     let lastPrerequisitesResult = null;
+    // True while setup can issue the one-time bootstrap token itself through its cf session.
+    let cfBootstrapAvailable = false;
+    function isCfBootstrapFailure(code) {
+      return [
+        'cf_bootstrap_unavailable',
+        'cf_bootstrap_issue_failed',
+        'log_archive_cf_bootstrap_unavailable',
+        'log_archive_cf_bootstrap_issue_failed',
+      ].includes(code);
+    }
+    function applyCfBootstrapUi() {
+      const setHidden = (id, hidden) => document.getElementById(id)?.classList.toggle('hidden', hidden);
+      setHidden('control-bootstrap-manual', cfBootstrapAvailable);
+      setHidden('control-bootstrap-cf-note', !cfBootstrapAvailable);
+      setHidden('log-archive-bootstrap-manual', cfBootstrapAvailable);
+      setHidden('log-archive-bootstrap-cf-note', !cfBootstrapAvailable);
+      setHidden('env-control-bootstrap-token', cfBootstrapAvailable);
+      setHidden('env-control-bootstrap-cf-note', !cfBootstrapAvailable);
+      if (cfBootstrapAvailable) setHidden('btn-env-create-control-bootstrap-token', true);
+    }
+    // cf could not issue the token: go back to the manual paste flow.
+    function fallBackToManualBootstrap() {
+      cfBootstrapAvailable = false;
+      applyCfBootstrapUi();
+      document.getElementById('btn-env-create-control-bootstrap-token')?.classList.remove('hidden');
+    }
     let lastPrereqFailure = null;
 
     function buildProfilesConfig() {
@@ -6893,6 +6941,7 @@ ${DOMAIN_FORM_BROWSER_SCRIPT}
           'hidden',
           !automaticProvisioningEnabled() || resumeControlBootstrapReady
         );
+      applyCfBootstrapUi();
     }
     document.querySelectorAll('input[name="automatic-provisioning"]').forEach((input) => {
       input.addEventListener('change', syncAutomaticProvisioningUi);
@@ -9207,7 +9256,7 @@ ${DOMAIN_FORM_BROWSER_SCRIPT}
         createPrereqCheckLine(
           2,
           copy.authName,
-          copy.authDesc,
+          copy.authDesc.replace('wrangler login', getLoginCommand()),
           authOk
             ? result.auth.email
               ? t('web.prereq.loggedInAs', { email: result.auth.email })
@@ -9262,6 +9311,8 @@ ${DOMAIN_FORM_BROWSER_SCRIPT}
     async function loadRuntimeContext() {
       const result = await api('/prerequisites');
       lastPrerequisitesResult = result;
+      cfBootstrapAvailable = result.cfBootstrapAvailable === true;
+      applyCfBootstrapUi();
       workingDirectory = result.cwd || '';
       workersSubdomain = result.workersSubdomain || '';
       updateStartRecap();
@@ -9293,7 +9344,7 @@ ${DOMAIN_FORM_BROWSER_SCRIPT}
         }
 
         if (!result.auth.isLoggedIn) {
-          renderPrereqFailureMessage('web.error.notLoggedIn', 'wrangler login');
+          renderPrereqFailureMessage('web.error.notLoggedIn', getLoginCommand());
           return false;
         }
 
@@ -11089,14 +11140,15 @@ ${DOMAIN_FORM_BROWSER_SCRIPT}
         const source = document.getElementById('log-archive-token-source').value;
         const manual = source !== 'automatic' && source !== 'staged';
         const fields = { mode: archiveMode, readToken: document.getElementById('log-archive-read-token').value, writeToken: document.getElementById('log-archive-write-token').value, ...(archiveMode === 'pipeline' ? { sinkToken: document.getElementById('log-archive-sink-token').value } : {}) };
-        const error = !archiveMode ? 'log_archive_mode_required' : manual ? logArchiveInputError(fields) : (source !== 'staged' && !document.getElementById('log-archive-bootstrap-token').value.trim() && document.getElementById('log-archive-bootstrap-token').dataset?.stagedForMode !== archiveMode ? 'log_archive_bootstrap_token_required' : null);
+        const error = !archiveMode ? 'log_archive_mode_required' : manual ? logArchiveInputError(fields) : (source !== 'staged' && !cfBootstrapAvailable && !document.getElementById('log-archive-bootstrap-token').value.trim() && document.getElementById('log-archive-bootstrap-token').dataset?.stagedForMode !== archiveMode ? 'log_archive_bootstrap_token_required' : null);
         if (error) { alert(logArchiveErrorMessage(error, _currentLocale)); return; }
         let result;
         btn.disabled = true;
         try {
           if (!manual && source !== 'staged' && document.getElementById('log-archive-bootstrap-token').dataset?.stagedForMode !== archiveMode) {
-            const issued = await api('/log-archive/issue-tokens', { method: 'POST', body: JSON.stringify({ environment: config.env, mode: archiveMode, bootstrapToken: document.getElementById('log-archive-bootstrap-token').value.trim() }) });
+            const issued = await api('/log-archive/issue-tokens', { method: 'POST', body: JSON.stringify({ environment: config.env, mode: archiveMode, ...(cfBootstrapAvailable ? { bootstrapSource: 'cf' } : { bootstrapToken: document.getElementById('log-archive-bootstrap-token').value.trim() }) }) });
             document.getElementById('log-archive-bootstrap-token').value = '';
+            if (!issued.success && isCfBootstrapFailure(issued.error)) { fallBackToManualBootstrap(); alert(t('web.deploy.cfBootstrapFailed')); return; }
             if (!issued.success) { alert(logArchiveErrorMessage(issued.error || 'log_archive_configuration_invalid', _currentLocale, issued.cleanupRequired === true || issued.childCleanupRequired === true) + (issued.detail ? ' [' + issued.detail + ']' : '') + (issued.coldIssuance ? '\\n' + coldIssuanceGuidance(_currentLocale, false, ['log_archive_child_cleanup_unconfirmed', 'log_archive_bootstrap_revocation_unconfirmed'].includes(issued.error)) : '')); return; }
             if (issued.warning) document.getElementById('log-archive-bootstrap-status').textContent = logArchiveErrorMessage(issued.warning, _currentLocale);
             document.getElementById('log-archive-bootstrap-token').dataset.stagedForMode = archiveMode;
@@ -11400,13 +11452,16 @@ ${DOMAIN_FORM_BROWSER_SCRIPT}
         const input = document.getElementById('env-control-bootstrap-token');
         const button = document.getElementById('btn-env-enable-control-automatic');
         const status = document.getElementById('env-control-automatic-message');
-        let bootstrapToken = input.value.trim();
-        let bootstrapSubmitted = false;
         const recoveringCutover = envControlBootstrapPhase !== 'none';
+        const useCfBootstrap = cfBootstrapAvailable && !recoveringCutover;
+        let bootstrapToken = useCfBootstrap ? '' : input.value.trim();
+        let bootstrapSubmitted = false;
         if (!bootstrapToken && !recoveringCutover) {
-          status.textContent = t('web.envDetail.enterOneTimeTokenFirst');
-          input.focus();
-          return;
+          if (!useCfBootstrap) {
+            status.textContent = t('web.envDetail.enterOneTimeTokenFirst');
+            input.focus();
+            return;
+          }
         }
         button.disabled = true;
         status.textContent = t('web.envDetail.preparingControlAuthority');
@@ -11441,7 +11496,11 @@ ${DOMAIN_FORM_BROWSER_SCRIPT}
             method: 'POST',
             body: {
               env: envName,
-              ...(bootstrapToken ? { bootstrapToken } : {}),
+              ...(bootstrapToken
+                ? { bootstrapToken }
+                : useCfBootstrap
+                  ? { bootstrapSource: 'cf' }
+                  : {}),
               ...(envControlBootstrapOwnership
                 ? { ownership: envControlBootstrapOwnership }
                 : {}),
@@ -11451,6 +11510,7 @@ ${DOMAIN_FORM_BROWSER_SCRIPT}
             const completionError = new Error(
               completed.error || t('web.control.credentialBootstrapFailed')
             );
+            completionError.cfBootstrapFailed = isCfBootstrapFailure(completed.error);
             completionError.cleanupRequired = completed.cleanupRequired === true;
             completionError.bootstrapRetainedForRetry =
               completed.bootstrapRetainedForRetry === true;
@@ -11461,6 +11521,12 @@ ${DOMAIN_FORM_BROWSER_SCRIPT}
           envControlBootstrapOwnership = null;
           await loadEnvControlAutomaticProvisioning(envName);
         } catch (error) {
+          if (error.cfBootstrapFailed === true) {
+            fallBackToManualBootstrap();
+            status.textContent = t('web.deploy.cfBootstrapFailed');
+            input.focus();
+            return;
+          }
           if (!bootstrapSubmitted && bootstrapToken) {
             input.value = bootstrapToken;
             status.textContent =
@@ -11475,6 +11541,7 @@ ${DOMAIN_FORM_BROWSER_SCRIPT}
             document
               .getElementById('btn-env-create-control-bootstrap-token')
               .classList.remove('hidden');
+            fallBackToManualBootstrap();
             status.textContent = t('web.control.revocationRecoveryRequired', {
               error: error.message || t('web.control.revocationInterrupted'),
             });
@@ -11496,7 +11563,8 @@ ${DOMAIN_FORM_BROWSER_SCRIPT}
             return;
           }
           let cleanupConfirmed = error.cleanupRequired === false;
-          if (!cleanupConfirmed) {
+          // A cf-issued token never reached the browser: nothing to send for cleanup.
+          if (!cleanupConfirmed && bootstrapToken) {
             try {
               const cleanup = await api('/control/automatic-provisioning/cleanup-bootstrap', {
                 method: 'POST',
@@ -11557,6 +11625,7 @@ ${DOMAIN_FORM_BROWSER_SCRIPT}
       if (
         automaticProvisioningEnabled() &&
         !resumeControlBootstrapReady &&
+        !cfBootstrapAvailable &&
         (!bootstrapToken || !controlBootstrapOwnership)
       ) {
         document.getElementById('control-bootstrap-token-status').textContent =
@@ -11649,10 +11718,12 @@ ${DOMAIN_FORM_BROWSER_SCRIPT}
             dryRun: false,
             ...(resumeWorkerOwnershipRecovery ? { recoverWorkerOwnership: true } : {}),
             ...(automaticProvisioningEnabled() && !resumeControlBootstrapReady
-              ? {
-                  bootstrapToken,
-                  tokenOwnership: controlBootstrapOwnership,
-                }
+              ? cfBootstrapAvailable
+                ? { bootstrapSource: 'cf' }
+                : {
+                    bootstrapToken,
+                    tokenOwnership: controlBootstrapOwnership,
+                  }
               : {}),
           },
         });
@@ -11789,7 +11860,11 @@ ${DOMAIN_FORM_BROWSER_SCRIPT}
           if (result.logPath) {
             output.textContent += '\\nLog: ' + result.logPath + '\\n';
           }
-          const deploymentError = new Error(result.error || t('web.status.error'));
+          const cfBootstrapFailed = isCfBootstrapFailure(result.error);
+          const deploymentError = new Error(
+            cfBootstrapFailed ? t('web.deploy.cfBootstrapFailed') : result.error || t('web.status.error')
+          );
+          deploymentError.cfBootstrapFailed = cfBootstrapFailed;
           deploymentError.cleanupRequired = result.cleanupRequired === true;
           deploymentError.bootstrapRetainedForRetry =
             result.bootstrapRetainedForRetry === true;
@@ -11803,6 +11878,15 @@ ${DOMAIN_FORM_BROWSER_SCRIPT}
           pollInterval = null;
         }
         output.textContent += '\\n✗ Error: ' + error.message + '\\n';
+        if (error.cfBootstrapFailed === true) {
+          fallBackToManualBootstrap();
+          document.getElementById('control-bootstrap-token-status').textContent = error.message;
+          restoreSetupProgressPreludes([
+            'control-token-bootstrap-row',
+            'deploy-manual-wildcard-warning',
+          ]);
+          syncAutomaticProvisioningUi();
+        }
         if (error.bootstrapRetainedForRetry === true) {
           output.textContent +=
             t('web.envDetail.bootstrapRetainedForRetry') + '\\n';
@@ -11810,6 +11894,7 @@ ${DOMAIN_FORM_BROWSER_SCRIPT}
         if (error.recoveryTokenRequired === true) {
           resumeControlBootstrapReady = false;
           controlBootstrapOwnership = null;
+          fallBackToManualBootstrap();
           document.getElementById('control-bootstrap-token-status').textContent =
             'Create and enter a new one-time token to verify the interrupted revocation, then retry deployment.';
         }
@@ -13178,7 +13263,8 @@ ${DOMAIN_FORM_BROWSER_SCRIPT}
       inputs.classList.toggle('hidden', capabilityState === 'ready');
       document
         .getElementById('btn-env-create-control-bootstrap-token')
-        .classList.toggle('hidden', envControlBootstrapPhase !== 'none');
+        .classList.toggle('hidden', envControlBootstrapPhase !== 'none' || cfBootstrapAvailable);
+      applyCfBootstrapUi();
       const missingResourceClasses = Array.isArray(result.missingResourceClasses)
         ? result.missingResourceClasses.join(', ')
         : '';
