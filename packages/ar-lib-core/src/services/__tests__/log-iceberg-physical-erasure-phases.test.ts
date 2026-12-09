@@ -3,6 +3,7 @@ import { icebergFixture } from './log-iceberg-test-fixture';
 import { logIcebergDigest } from '../log-iceberg-store';
 import {
   runLogIcebergPhysicalErasureStep,
+  runLogIcebergPhysicalMetadataStep,
   type LogIcebergPhysicalErasurePorts,
 } from '../log-iceberg-physical-erasure';
 
@@ -790,6 +791,148 @@ describe('physical removal phases', () => {
       expect(done.state.fenceOperationId).toMatch(/^[a-f0-9]{64}$/);
       expect(done.state.refIndex).toBe(0);
       expect(done.state).not.toHaveProperty('refCursor');
+    });
+  });
+
+  describe('expire', () => {
+    const metadataId = '1'.repeat(64);
+    const cutoff = 700;
+    const backlog = (count: number) => {
+      setSnapshots(
+        Array.from({ length: count }, (_, i) => ({
+          id: i + 1,
+          timestamp: Date.now() - 100_000 + i,
+        }))
+      );
+      (f.catalog.metadata as Json)['current-snapshot-id'] = count;
+    };
+    const ids = (from: number, to: number) =>
+      Array.from({ length: to - from + 1 }, (_, i) => String(from + i));
+    const remaining = () =>
+      (f.catalog.metadata.snapshots ?? []).map((s) => String(s['snapshot-id']));
+
+    /** The environment-wide snapshot job, with one found artifact so the chunk is not empty. */
+    async function metadataStep(state: Json) {
+      const path = `${base()}/data/metadata-job.parquet`;
+      const digest = await logIcebergDigest(path);
+      f.db
+        .prepare(
+          `INSERT INTO log_iceberg_retention_jobs(id,table_uuid,storage_generation,tenant_id,tenant_key,source_dataset,cutoff,state,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING`
+        )
+        .run(
+          metadataId,
+          f.config.tableUuid,
+          'g',
+          '__environment__',
+          '__environment__',
+          'system.snapshot_gc',
+          cutoff,
+          'sweeping',
+          1,
+          1
+        );
+      f.db
+        .prepare(
+          `INSERT INTO log_iceberg_retention_artifacts(retention_id,table_uuid,path_digest,path,origin,witness_snapshot_id,state,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING`
+        )
+        .run(metadataId, f.config.tableUuid, digest, path, 'committed', '1', 'found', 1, 1);
+      const result = await runLogIcebergPhysicalMetadataStep(
+        f.config,
+        gc,
+        {
+          leaseToken: token,
+          retentionId: metadataId,
+          cutoff,
+          receiptJson: JSON.stringify({
+            version: 1,
+            tableUuid: f.config.tableUuid,
+            scope: await logIcebergDigest(
+              JSON.stringify([
+                metadataId,
+                f.config.tableUuid,
+                f.config.physicalFingerprint,
+                '__environment__',
+                '',
+                true,
+                { sourceDataset: 'system.snapshot_gc', cutoff, metadata: true },
+              ])
+            ),
+            phase: 'expire',
+            snapshots: [],
+            snapshotIndex: 0,
+            artifactDigests: [digest],
+            ...state,
+          }),
+        },
+        async () => undefined
+      );
+      return JSON.parse(result.proofJson as string) as Json & { phase: string };
+    }
+
+    it('drains the inventoried backlog of the metadata job before the reference scan', async () => {
+      backlog(300);
+      const discoveredSnapshots = ids(1, 300);
+      const first = await metadataStep({ discoveredSnapshots });
+      expect(first.phase).toBe('expire');
+      expect(remaining()).toHaveLength(172);
+      expect(first.catalogSignature).toMatch(/^[a-f0-9]{64}$/);
+      const second = await metadataStep(first);
+      expect(second.phase).toBe('expire');
+      expect(remaining()).toHaveLength(44);
+      expect(second.catalogSignature).not.toBe(first.catalogSignature);
+      const third = await metadataStep(second);
+      expect(third.phase).toBe('references');
+      expect(third.snapshots).toEqual(['300']);
+      expect(third.snapshotIndex).toBe(0);
+      expect(remaining()).toEqual(['300']);
+    });
+
+    it('needs one more step after an exactly full batch, which then expires nothing', async () => {
+      backlog(129);
+      const first = await metadataStep({ discoveredSnapshots: ids(1, 129) });
+      expect(first.phase).toBe('expire');
+      expect(remaining()).toEqual(['129']);
+      const second = await metadataStep(first);
+      expect(second.phase).toBe('references');
+      expect(second.snapshots).toEqual(['129']);
+    });
+
+    it('keeps snapshots the metadata job has not inventoried', async () => {
+      backlog(300);
+      // 1..140 were inventoried; 141..299 were appended after discovery.
+      const first = await metadataStep({ discoveredSnapshots: ids(1, 140) });
+      expect(first.phase).toBe('expire');
+      expect(remaining()).toEqual(ids(129, 300));
+      const second = await metadataStep(first);
+      expect(second.phase).toBe('references');
+      expect(remaining()).toEqual(ids(141, 300));
+      expect(second.snapshots).toEqual(ids(141, 300));
+    });
+
+    it('expires nothing for the metadata job when no snapshot was inventoried', async () => {
+      backlog(5);
+      const done = await metadataStep({});
+      expect(done.phase).toBe('references');
+      expect(remaining()).toEqual(ids(1, 5));
+    });
+
+    it('forgets inventoried snapshots that no longer exist, so the list cannot outgrow the receipt', async () => {
+      backlog(3);
+      // A long-running job: 4,096 recorded ids, of which only 1..3 are still in the table.
+      const done = await metadataStep({ discoveredSnapshots: ids(1, 4096) });
+      expect(done.phase).toBe('references');
+      // Pruned against the table as it was when the step began; 1 and 2 go on the next step.
+      expect(done.discoveredSnapshots).toEqual(['1', '2', '3']);
+      expect(remaining()).toEqual(['3']);
+    });
+
+    it('still expires one batch per chunk for a subject erasure job', async () => {
+      const { digest } = await artifact('subject.parquet');
+      backlog(300);
+      const done = await step('expire', { artifactDigests: [digest] });
+      expect(done.state.phase).toBe('references');
+      expect(remaining()).toEqual(ids(129, 300));
+      expect(done.state.snapshots).toEqual(ids(129, 300));
     });
   });
 
