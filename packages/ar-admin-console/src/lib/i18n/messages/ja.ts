@@ -174,7 +174,6 @@ export const ja = {
 	'nav.group.admins': '管理者',
 	'nav.access.roleRules': '割り当てルール',
 	'nav.apps.machine': 'マシン間アクセス',
-	'nav.auth.tokenRefresh': '外部トークン更新',
 	'nav.auth.discovery': 'テナント判定',
 	'nav.auth.sessionProfiles': 'セッションプロフィール',
 	'nav.auth.logout': 'ログアウト',

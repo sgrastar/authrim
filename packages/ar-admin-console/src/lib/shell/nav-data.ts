@@ -188,11 +188,6 @@ export const TENANT_AREAS: readonly NavArea[] = [
 				group: 'nav.group.signin'
 			},
 			{
-				id: 'token-refresh',
-				label: 'nav.auth.tokenRefresh',
-				group: 'nav.group.signin'
-			},
-			{
 				id: 'enterprise',
 				label: 'nav.auth.enterprise',
 				group: 'nav.group.signin',

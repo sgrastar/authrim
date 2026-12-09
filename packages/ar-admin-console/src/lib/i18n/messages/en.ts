@@ -172,7 +172,6 @@ export const en = {
 	'nav.group.admins': 'Administrators',
 	'nav.access.roleRules': 'Assignment rules',
 	'nav.apps.machine': 'Machine access',
-	'nav.auth.tokenRefresh': 'External token refresh',
 	'nav.auth.discovery': 'Tenant discovery',
 	'nav.auth.sessionProfiles': 'Session profiles',
 	'nav.auth.logout': 'Logout',
