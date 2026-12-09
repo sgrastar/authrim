@@ -1,0 +1,374 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description:
+  Authrim admin console (SvelteKit adapter-node) on AWS Lambda behind the Lambda Web Adapter and
+  one HTTP API. Standalone stack; it only calls the Authrim HTTPS API and Secrets Manager.
+Metadata:
+  AWSToolsMetrics:
+    AWSAgentToolkit: aws-cloudformation@3
+  com.aws.cloudformation.Context:
+    must:
+      - Pin the Lambda Web Adapter layer version and the code object version; never use latest.
+      - The BFF private key is read from a version-pinned secret at start-up; it is never a template
+        parameter, environment variable or dynamic reference.
+      - No VPC attachment, no wildcard resources and no actions beyond logging and the pinned secret.
+Parameters:
+  AssetsBucketName:
+    Type: String
+    AllowedPattern: ^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$
+  ConsoleArtifactKey:
+    Type: String
+    AllowedPattern: ^[A-Za-z0-9!_.()-]+(/[A-Za-z0-9!_.()-]+)*$
+  ConsoleArtifactObjectVersion:
+    Type: String
+    MinLength: 1
+    MaxLength: 1024
+    Description: S3 version IDs are opaque; only the length is checked.
+  WebAdapterLayerArn:
+    Type: String
+    AllowedPattern: ^arn:(aws|aws-cn|aws-us-gov):lambda:[a-z0-9-]+:753240598075:layer:LambdaAdapterLayerArm64:[0-9]+$
+    Description: Pinned Lambda Web Adapter arm64 layer version; there is no default on purpose.
+  ConsoleOrigin:
+    Type: String
+    Default: ''
+    AllowedPattern: ^$|^https://[a-z0-9.-]+$
+    Description: Public origin when a custom domain fronts the API; empty uses the API's own endpoint.
+  ApiBackendUrl:
+    Type: String
+    AllowedPattern: ^https://[A-Za-z0-9.-]+$
+  PublicApiBaseUrl:
+    Type: String
+    AllowedPattern: ^https://[A-Za-z0-9.-]+$
+  AuthrimIssuer:
+    Type: String
+    AllowedPattern: ^https://[A-Za-z0-9.-]+$
+  BffClientId:
+    Type: String
+    Default: ''
+    AllowedPattern: ^[A-Za-z0-9._:-]{0,256}$
+  BffKeyId:
+    Type: String
+    Default: ''
+    AllowedPattern: ^[A-Za-z0-9._:-]{0,256}$
+  BffScopes:
+    Type: String
+    Default: ''
+    AllowedPattern: ^[A-Za-z0-9._:/ -]{0,1024}$
+  ConsoleSecretArn:
+    Type: String
+    Default: ''
+    AllowedPattern: ^$|arn:(aws|aws-cn|aws-us-gov):secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[A-Za-z0-9/_+=.@!-]+$
+    Description: Secret holding {"adminUiBffPrivateKeyPem":"..."}; empty starts the console without BFF credentials.
+  ConsoleSecretVersionId:
+    Type: String
+    Default: ''
+    AllowedPattern: ^$|^[A-Za-z0-9-]{32,64}$
+  ReservedConcurrency:
+    Type: Number
+    Default: 5
+    MinValue: 1
+    MaxValue: 100
+  PermissionsBoundaryArn:
+    Type: String
+    Default: ''
+    AllowedPattern: ^$|^arn:(aws|aws-cn|aws-us-gov):iam::[0-9]{12}:policy/[A-Za-z0-9/+=,.@_-]+$
+Rules:
+  SecretPairMustBeComplete:
+    Assertions:
+      - Assert:
+          Fn::Or:
+            - Fn::And:
+                - Fn::Equals:
+                    - Ref: ConsoleSecretArn
+                    - ''
+                - Fn::Equals:
+                    - Ref: ConsoleSecretVersionId
+                    - ''
+            - Fn::And:
+                - Fn::Not:
+                    - Fn::Equals:
+                        - Ref: ConsoleSecretArn
+                        - ''
+                - Fn::Not:
+                    - Fn::Equals:
+                        - Ref: ConsoleSecretVersionId
+                        - ''
+        AssertDescription: ConsoleSecretArn and ConsoleSecretVersionId must be both empty or both set.
+  BffClientRequiresKeyAndSecret:
+    RuleCondition:
+      Fn::Not:
+        - Fn::Equals:
+            - Ref: BffClientId
+            - ''
+    Assertions:
+      - Assert:
+          Fn::Not:
+            - Fn::Equals:
+                - Ref: BffKeyId
+                - ''
+        AssertDescription: BffKeyId must be set when BffClientId is set.
+      - Assert:
+          Fn::Not:
+            - Fn::Equals:
+                - Ref: ConsoleSecretArn
+                - ''
+        AssertDescription: ConsoleSecretArn must be set when BffClientId is set.
+Conditions:
+  HasConsoleOrigin:
+    Fn::Not:
+      - Fn::Equals:
+          - Ref: ConsoleOrigin
+          - ''
+  HasSecret:
+    Fn::Not:
+      - Fn::Equals:
+          - Ref: ConsoleSecretArn
+          - ''
+  HasPermissionsBoundary:
+    Fn::Not:
+      - Fn::Equals:
+          - Ref: PermissionsBoundaryArn
+          - ''
+Resources:
+  ConsoleApi:
+    Type: AWS::ApiGatewayV2::Api
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: One HTTP API in front of the console Lambda.
+        must:
+          - Do not use Target or quick-create; the integration, routes and stage are explicit.
+    Properties:
+      Name:
+        Fn::Sub: ${AWS::StackName}
+      ProtocolType: HTTP
+      Tags:
+        authrim:stack:
+          Ref: AWS::StackName
+  ConsoleLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Stores console server and adapter diagnostics.
+        must:
+          - No cookies, tokens, secrets or request bodies in logs.
+    Properties:
+      LogGroupName:
+        Fn::Sub: /authrim/aws-console/${AWS::StackName}
+      RetentionInDays: 14
+  ConsoleRole:
+    Type: AWS::IAM::Role
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Runs the console with logging and, when configured, one version-pinned secret.
+        must:
+          - No VPC, no wildcard resources and no other actions.
+    Properties:
+      PermissionsBoundary:
+        Fn::If:
+          - HasPermissionsBoundary
+          - Ref: PermissionsBoundaryArn
+          - Ref: AWS::NoValue
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: console-serving
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource:
+                  Fn::Sub: arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/authrim/aws-console/${AWS::StackName}:*
+              - Fn::If:
+                  - HasSecret
+                  - Effect: Allow
+                    Action: secretsmanager:GetSecretValue
+                    Resource:
+                      Ref: ConsoleSecretArn
+                    Condition:
+                      StringEquals:
+                        secretsmanager:VersionId:
+                          Ref: ConsoleSecretVersionId
+                  - Ref: AWS::NoValue
+      Tags:
+        - Key: authrim:stack
+          Value:
+            Ref: AWS::StackName
+  ConsoleFunction:
+    Type: AWS::Lambda::Function
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Runs the adapter-node console server behind the Lambda Web Adapter layer.
+        must:
+          - ORIGIN is required, otherwise every POST fails the SvelteKit CSRF origin check.
+          - BODY_SIZE_LIMIT matches Lambda's 6 MB synchronous payload cap.
+          - The BFF private key is loaded from the pinned secret by the start script, not from here.
+    Properties:
+      FunctionName:
+        Fn::Sub: ${AWS::StackName}
+      Description: Authrim admin console
+      Runtime: nodejs24.x
+      Architectures:
+        - arm64
+      Handler: run.sh
+      Layers:
+        - Ref: WebAdapterLayerArn
+      Role:
+        Fn::GetAtt:
+          - ConsoleRole
+          - Arn
+      Code:
+        S3Bucket:
+          Ref: AssetsBucketName
+        S3Key:
+          Ref: ConsoleArtifactKey
+        S3ObjectVersion:
+          Ref: ConsoleArtifactObjectVersion
+      MemorySize: 1024
+      Timeout: 30
+      ReservedConcurrentExecutions:
+        Ref: ReservedConcurrency
+      Environment:
+        Variables:
+          AWS_LAMBDA_EXEC_WRAPPER: /opt/bootstrap
+          AWS_LWA_PORT: '8080'
+          AWS_LWA_READINESS_CHECK_PATH: /admin/login
+          PORT: '8080'
+          HOST: 127.0.0.1
+          NODE_ENV: production
+          ORIGIN:
+            Fn::If:
+              - HasConsoleOrigin
+              - Ref: ConsoleOrigin
+              - Fn::GetAtt:
+                  - ConsoleApi
+                  - ApiEndpoint
+          BODY_SIZE_LIMIT: 6M
+          API_BACKEND_URL:
+            Ref: ApiBackendUrl
+          PUBLIC_API_BASE_URL:
+            Ref: PublicApiBaseUrl
+          PUBLIC_AUTHRIM_ISSUER:
+            Ref: AuthrimIssuer
+          ADMIN_UI_BFF_CLIENT_ID:
+            Ref: BffClientId
+          ADMIN_UI_BFF_KEY_ID:
+            Ref: BffKeyId
+          ADMIN_UI_BFF_SCOPES:
+            Ref: BffScopes
+          AUTHRIM_AWS_CONSOLE_SECRET_ARN:
+            Ref: ConsoleSecretArn
+          AUTHRIM_AWS_CONSOLE_SECRET_VERSION_ID:
+            Ref: ConsoleSecretVersionId
+      LoggingConfig:
+        LogFormat: JSON
+        ApplicationLogLevel: WARN
+        SystemLogLevel: WARN
+        LogGroup:
+          Ref: ConsoleLogGroup
+      Tags:
+        - Key: authrim:stack
+          Value:
+            Ref: AWS::StackName
+  ConsoleIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Forwards every request to the console through Lambda payload v2.
+        must:
+          - Keep the original host and path; the adapter rebuilds the HTTP request from the event.
+    Properties:
+      ApiId:
+        Ref: ConsoleApi
+      IntegrationType: AWS_PROXY
+      IntegrationMethod: POST
+      IntegrationUri:
+        Fn::Sub: arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${ConsoleFunction.Arn}/invocations
+      PayloadFormatVersion: '2.0'
+      TimeoutInMillis: 30000
+  ConsoleInvokePermission:
+    Type: AWS::Lambda::Permission
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Allows only this account and this API to invoke the console.
+        must:
+          - No wildcard API ID and no function URL.
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName:
+        Ref: ConsoleFunction
+      Principal: apigateway.amazonaws.com
+      SourceAccount:
+        Ref: AWS::AccountId
+      SourceArn:
+        Fn::Sub: arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${ConsoleApi}/*/*
+  ConsoleRootRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Routes the root path to the console.
+        must:
+          - AuthorizationType NONE is intentional; the console performs its own session authentication.
+    Properties:
+      ApiId:
+        Ref: ConsoleApi
+      RouteKey: ANY /
+      AuthorizationType: NONE
+      Target:
+        Fn::Join:
+          - /
+          - - integrations
+            - Ref: ConsoleIntegration
+  ConsoleProxyRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Routes every other path to the console.
+        must:
+          - AuthorizationType NONE is intentional; the console performs its own session authentication.
+    Properties:
+      ApiId:
+        Ref: ConsoleApi
+      RouteKey: ANY /{proxy+}
+      AuthorizationType: NONE
+      Target:
+        Fn::Join:
+          - /
+          - - integrations
+            - Ref: ConsoleIntegration
+  ConsoleStage:
+    Type: AWS::ApiGatewayV2::Stage
+    DependsOn:
+      - ConsoleRootRoute
+      - ConsoleProxyRoute
+    Properties:
+      ApiId:
+        Ref: ConsoleApi
+      StageName: $default
+      AutoDeploy: true
+Outputs:
+  ApiId:
+    Value:
+      Ref: ConsoleApi
+  ConsoleOrigin:
+    Description: Effective console origin used for the CSRF origin check.
+    Value:
+      Fn::If:
+        - HasConsoleOrigin
+        - Ref: ConsoleOrigin
+        - Fn::GetAtt:
+            - ConsoleApi
+            - ApiEndpoint
+  ConsoleFunctionArn:
+    Value:
+      Fn::GetAtt:
+        - ConsoleFunction
+        - Arn
