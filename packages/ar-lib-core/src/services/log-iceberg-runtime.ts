@@ -390,7 +390,7 @@ export async function readLogIcebergRetryPayload(
   const object = await env.LOG_ARCHIVE.get(ref.payload_key);
   if (!object) throw new Error('log_iceberg_retry_payload_missing');
   if (isLogIcebergRetryErasureMarker(object, ref.id)) {
-    await object.body.cancel();
+    void object.body.cancel().catch(() => undefined);
     throw new Error('log_iceberg_retry_payload_erased');
   }
   if (
@@ -401,7 +401,7 @@ export async function readLogIcebergRetryPayload(
     object.customMetadata?.authrim_storage_generation !== ref.storage_generation ||
     object.customMetadata?.authrim_payload_hmac !== ref.payload_hmac
   ) {
-    await object.body.cancel();
+    void object.body.cancel().catch(() => undefined);
     throw new Error('log_iceberg_retry_payload_identity_mismatch');
   }
   const reader = object.body.getReader();
@@ -419,7 +419,7 @@ export async function readLogIcebergRetryPayload(
       if (!(value instanceof Uint8Array)) throw new Error('log_iceberg_retry_stream_invalid');
       bytes += value.byteLength;
       if (bytes > ref.payload_bytes) {
-        await reader.cancel();
+        void reader.cancel().catch(() => undefined);
         throw new Error('log_iceberg_retry_payload_too_large');
       }
       parts.push(decoder.decode(value, { stream: true }));

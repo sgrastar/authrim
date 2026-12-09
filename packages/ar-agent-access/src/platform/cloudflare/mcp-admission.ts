@@ -235,7 +235,7 @@ async function readBoundedJsonRpcRequest(
       if (result.done) break;
       total += result.value.byteLength;
       if (total > AGENT_ACCESS_MCP_MAX_REQUEST_BYTES) {
-        await reader.cancel('MCP request body exceeds the maximum size').catch(() => undefined);
+        void reader.cancel('MCP request body exceeds the maximum size').catch(() => undefined);
         return transportRequestError('MCP request body exceeds the maximum size');
       }
       chunks.push(result.value);

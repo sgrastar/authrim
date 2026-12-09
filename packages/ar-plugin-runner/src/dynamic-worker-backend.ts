@@ -163,7 +163,7 @@ export class DynamicWorkerPluginBackend implements PluginExecutionBackend {
       response.status !== 204 ||
       (Number.isFinite(contentLength) && contentLength > MAX_RESPONSE_BYTES)
     ) {
-      await response.body?.cancel();
+      void response.body?.cancel().catch(() => undefined);
       throw new Error(
         response.status >= 500 || response.status === 429
           ? 'plugin_hook_transient_failure'
@@ -172,6 +172,6 @@ export class DynamicWorkerPluginBackend implements PluginExecutionBackend {
             : 'plugin_hook_rejected'
       );
     }
-    await response.body?.cancel();
+    void response.body?.cancel().catch(() => undefined);
   }
 }

@@ -115,7 +115,7 @@ async function request(
           }
           length += value.byteLength;
           if (length > maxBodyBytes) {
-            await reader.cancel();
+            void reader.cancel().catch(() => undefined);
             throw new AdminApiError('invalid_response', response.status);
           }
           chunks.push(value);

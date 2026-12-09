@@ -131,7 +131,7 @@ export class PinnedTenantBackupInputObject {
         written += item.value.length;
       }
     } finally {
-      if (!ended) await reader.cancel().catch(() => undefined);
+      if (!ended) void reader.cancel().catch(() => undefined);
       reader.releaseLock();
     }
     if (written !== length) fail();

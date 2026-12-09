@@ -216,7 +216,7 @@ export class DynamicWorkerSyncHookBackend implements SyncHookBackend {
       throw new Error('plugin_sync_transient_failure');
     }
     if (response.status !== 200) {
-      await response.body?.cancel();
+      void response.body?.cancel().catch(() => undefined);
       throw new Error(
         response.status === 429 || response.status >= 500
           ? 'plugin_sync_transient_failure'

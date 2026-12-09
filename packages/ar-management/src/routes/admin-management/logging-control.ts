@@ -1231,7 +1231,7 @@ async function readR2BytesWithLimit(
         }
         totalBytes += value.byteLength;
         if (totalBytes > maxBytes) {
-          await reader.cancel().catch(() => undefined);
+          void reader.cancel().catch(() => undefined);
           return { ok: false, error: 'object_too_large' };
         }
         chunks.push(value);

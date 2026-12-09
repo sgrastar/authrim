@@ -123,7 +123,7 @@ async function* readArtifactParts(
         offset += item.value.length;
       }
     } finally {
-      if (!ended) await reader.cancel().catch(() => undefined);
+      if (!ended) void reader.cancel().catch(() => undefined);
       reader.releaseLock();
     }
     if (offset !== part.byte_count) fail();
