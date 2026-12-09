@@ -10,6 +10,7 @@ import {
   mkdtemp,
   readdir,
   readFile,
+  rename,
   rm,
   stat,
   utimes,
@@ -23,6 +24,9 @@ const MAX_UNCOMPRESSED_BYTES = 64 * 1024 * 1024;
 const RUN_SH = '#!/bin/sh\nexport AUTHRIM_AWS_CONSOLE_START=1\nexec node start.mjs\n';
 const PACKAGE_JSON = '{"type":"module"}\n';
 const RESERVED_NAMES = new Set(['start.mjs', 'run.sh', 'package.json', 'client']);
+const STATIC_DIRECTORY = 'admin-console-static';
+const STATIC_PREFIX = '_authrim_admin/immutable/';
+const STATIC_CACHE_CONTROL = 'public, max-age=31536000, immutable';
 const BANNER =
   "import { createRequire as __authrimConsoleRequire } from 'node:module'; const require = __authrimConsoleRequire(import.meta.url);";
 
@@ -125,6 +129,22 @@ export async function packageConsoleArtifact({ buildDirectory, startEntryPath, o
       await mkdir(dirname(destination), { recursive: true });
       await copyFile(join(buildDirectory, name), destination);
     }
+    // Hashed, immutable files are also published to S3/CloudFront; precompressed variants stay
+    // in the ZIP only because CloudFront compresses on the fly.
+    const staticFiles = clientFiles
+      .map((name) => name.slice('client/'.length))
+      .filter(
+        (name) => name.startsWith(STATIC_PREFIX) && !name.endsWith('.br') && !name.endsWith('.gz')
+      )
+      .sort();
+    if (staticFiles.length === 0) throw new Error('aws_console_static_missing');
+    const staticHash = createHash('sha256');
+    let staticSize = 0;
+    for (const name of staticFiles) {
+      const content = await readFile(join(clientDirectory, name));
+      staticSize += content.length;
+      staticHash.update(`${name}\n${createHash('sha256').update(content).digest('hex')}\n`);
+    }
     await copyFile(startEntryPath, join(stage, 'start.mjs'));
     await writeFile(join(stage, 'package.json'), PACKAGE_JSON);
     await writeFile(join(stage, 'run.sh'), RUN_SH);
@@ -145,7 +165,7 @@ export async function packageConsoleArtifact({ buildDirectory, startEntryPath, o
     await zipFiles(stage, zip, files);
     const archive = await readFile(zip);
     const receipt = {
-      formatVersion: 1,
+      formatVersion: 2,
       handler: 'run.sh',
       runtime: 'nodejs24.x',
       architecture: 'arm64',
@@ -157,13 +177,40 @@ export async function packageConsoleArtifact({ buildDirectory, startEntryPath, o
       filesSha256: createHash('sha256')
         .update(files.map((file) => `${file}\n`).join(''))
         .digest('hex'),
+      static: {
+        directory: STATIC_DIRECTORY,
+        prefix: STATIC_PREFIX,
+        cacheControl: STATIC_CACHE_CONTROL,
+        fileCount: staticFiles.length,
+        size: staticSize,
+        filesSha256: staticHash.digest('hex'),
+      },
     };
     await mkdir(outputDirectory, { recursive: true });
-    await copyFile(zip, join(outputDirectory, 'admin-console.zip'));
-    await writeFile(
-      join(outputDirectory, 'admin-console-artifact.json'),
-      `${JSON.stringify(receipt, null, 2)}\n`
-    );
+    // Finish every output in a sibling directory first, then swap. Three paths cannot be swapped
+    // atomically, so the receipt is the commit marker: it is removed before the swap and put
+    // back last. An interrupted swap therefore leaves no receipt, never a receipt that describes
+    // a different ZIP or static directory.
+    const pending = await mkdtemp(join(outputDirectory, '.admin-console-pending-'));
+    try {
+      for (const name of staticFiles) {
+        const destination = join(pending, STATIC_DIRECTORY, name);
+        await mkdir(dirname(destination), { recursive: true });
+        await copyFile(join(clientDirectory, name), destination);
+      }
+      await copyFile(zip, join(pending, 'admin-console.zip'));
+      await writeFile(
+        join(pending, 'admin-console-artifact.json'),
+        `${JSON.stringify(receipt, null, 2)}\n`
+      );
+      await rm(join(outputDirectory, 'admin-console-artifact.json'), { force: true });
+      // Never leave files from an earlier build next to the new ones.
+      await rm(join(outputDirectory, STATIC_DIRECTORY), { recursive: true, force: true });
+      for (const name of [STATIC_DIRECTORY, 'admin-console.zip', 'admin-console-artifact.json'])
+        await rename(join(pending, name), join(outputDirectory, name));
+    } finally {
+      await rm(pending, { recursive: true, force: true });
+    }
     return receipt;
   } finally {
     await rm(temporary, { recursive: true, force: true });

@@ -1,7 +1,10 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Description:
   Authrim admin console (SvelteKit adapter-node) on AWS Lambda behind the Lambda Web Adapter and
-  one HTTP API. Standalone stack; it only calls the Authrim HTTPS API and Secrets Manager.
+  one HTTP API, with hashed static files served from a private S3 bucket through CloudFront.
+  Standalone stack; it only calls the Authrim HTTPS API and Secrets Manager. Upload the static
+  directory of the console package to the static bucket under StaticAssetsPrefix before pointing
+  users at a new console ZIP.
 Metadata:
   AWSToolsMetrics:
     AWSAgentToolkit: aws-cloudformation@3
@@ -11,6 +14,12 @@ Metadata:
       - The BFF private key is read from a version-pinned secret at start-up; it is never a template
         parameter, environment variable or dynamic reference.
       - No VPC attachment, no wildcard resources and no actions beyond logging and the pinned secret.
+      - Upload the static directory (admin-console-static) to the static bucket under
+        StaticAssetsPrefix BEFORE pointing users at a new console ZIP, with the Cache-Control value the
+        package receipt gives (static.cacheControl) as object metadata. Hashed file names let old and
+        new versions coexist, so never delete the previous files until the old ZIP is retired.
+      - The HTTP API endpoint stays reachable directly; POSTs there fail the origin check. A
+        custom domain or WAF in front of the API is a later step.
 Parameters:
   AssetsBucketName:
     Type: String
@@ -64,9 +73,22 @@ Parameters:
     AllowedPattern: ^$|^[A-Za-z0-9-]{32,64}$
   ReservedConcurrency:
     Type: Number
-    Default: 5
+    Default: 20
     MinValue: 1
     MaxValue: 100
+    Description: Static files no longer reach Lambda; each execution environment serves one request at a time.
+  PriceClass:
+    Type: String
+    Default: PriceClass_200
+    AllowedValues:
+      - PriceClass_100
+      - PriceClass_200
+      - PriceClass_All
+  StaticAssetsPrefix:
+    Type: String
+    Default: ''
+    AllowedPattern: ^$|^/[A-Za-z0-9!_.()-]+(/[A-Za-z0-9!_.()-]+)*$
+    Description: Optional S3 key prefix (leading slash, no trailing slash) the static files are uploaded under.
   PermissionsBoundaryArn:
     Type: String
     Default: ''
@@ -128,6 +150,13 @@ Conditions:
       - Fn::Equals:
           - Ref: PermissionsBoundaryArn
           - ''
+Mappings:
+  # AWS managed CloudFront policy IDs.
+  ManagedPolicies:
+    Ids:
+      CachingOptimized: 658327ea-f89d-4fab-a63d-7e88639e58f6
+      CachingDisabled: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
+      AllViewerExceptHostHeader: b689b0a8-53d0-40ab-baf2-68738e2966ac
 Resources:
   ConsoleApi:
     Type: AWS::ApiGatewayV2::Api
@@ -202,6 +231,183 @@ Resources:
         - Key: authrim:stack
           Value:
             Ref: AWS::StackName
+  StaticBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Holds the hashed, immutable console files that CloudFront serves.
+        must:
+          - Private; only the CloudFront distribution reads it, through origin access control.
+          - Retained, so a stack delete never removes files an older console ZIP still references.
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      Tags:
+        - Key: authrim:stack
+          Value:
+            Ref: AWS::StackName
+  StaticOriginAccessControl:
+    Type: AWS::CloudFront::OriginAccessControl
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Lets CloudFront sign its requests to the private static bucket.
+        must:
+          - Always sign with SigV4.
+    Properties:
+      OriginAccessControlConfig:
+        Name:
+          Fn::Sub: ${AWS::StackName}-static
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+  StaticBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Allows only this distribution to read the static files and requires TLS.
+        must:
+          - The CloudFront condition uses this distribution's ARN, not a wildcard.
+    Properties:
+      Bucket:
+        Ref: StaticBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowConsoleDistributionRead
+            Effect: Allow
+            Principal:
+              Service: cloudfront.amazonaws.com
+            Action: s3:GetObject
+            Resource:
+              Fn::Sub: ${StaticBucket.Arn}/*
+            Condition:
+              StringEquals:
+                AWS:SourceArn:
+                  Fn::Sub: arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${ConsoleDistribution}
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: s3:*
+            Resource:
+              - Fn::GetAtt:
+                  - StaticBucket
+                  - Arn
+              - Fn::Sub: ${StaticBucket.Arn}/*
+            Condition:
+              Bool:
+                aws:SecureTransport: 'false'
+  StaticResponseHeadersPolicy:
+    Type: AWS::CloudFront::ResponseHeadersPolicy
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Adds nosniff to the static files.
+        must:
+          - Never set Cache-Control here. A response headers policy also applies to error responses,
+            so a missing file would be cached for a year. The one-year Cache-Control is object
+            metadata set at upload and therefore only on successful responses.
+    Properties:
+      ResponseHeadersPolicyConfig:
+        Name:
+          Fn::Sub: ${AWS::StackName}-static-headers
+        SecurityHeadersConfig:
+          ContentTypeOptions:
+            Override: true
+  ConsoleDistribution:
+    Type: AWS::CloudFront::Distribution
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Serves hashed static files from S3 and sends everything else to the console API.
+        must:
+          - Depends on ConsoleApi only, never on the function or integration, to avoid a cycle with ORIGIN.
+          - The default behavior never caches and never forwards the viewer Host header to API Gateway.
+    Properties:
+      Tags:
+        - Key: authrim:stack
+          Value:
+            Ref: AWS::StackName
+      DistributionConfig:
+        Enabled: true
+        HttpVersion: http2and3
+        IPV6Enabled: true
+        PriceClass:
+          Ref: PriceClass
+        ViewerCertificate:
+          CloudFrontDefaultCertificate: true
+          MinimumProtocolVersion: TLSv1
+        Origins:
+          - Id: static
+            DomainName:
+              Fn::GetAtt:
+                - StaticBucket
+                - RegionalDomainName
+            OriginPath:
+              Ref: StaticAssetsPrefix
+            OriginAccessControlId:
+              Fn::GetAtt:
+                - StaticOriginAccessControl
+                - Id
+            S3OriginConfig:
+              OriginAccessIdentity: ''
+          - Id: console
+            DomainName:
+              Fn::Sub: ${ConsoleApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}
+            CustomOriginConfig:
+              OriginProtocolPolicy: https-only
+              OriginSSLProtocols:
+                - TLSv1.2
+              OriginReadTimeout: 30
+        CacheBehaviors:
+          - PathPattern: /_authrim_admin/immutable/*
+            TargetOriginId: static
+            ViewerProtocolPolicy: redirect-to-https
+            AllowedMethods:
+              - GET
+              - HEAD
+            CachedMethods:
+              - GET
+              - HEAD
+            Compress: true
+            CachePolicyId:
+              Fn::FindInMap:
+                - ManagedPolicies
+                - Ids
+                - CachingOptimized
+            ResponseHeadersPolicyId:
+              Ref: StaticResponseHeadersPolicy
+        DefaultCacheBehavior:
+          TargetOriginId: console
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods:
+            - GET
+            - HEAD
+            - OPTIONS
+            - PUT
+            - POST
+            - PATCH
+            - DELETE
+          Compress: true
+          CachePolicyId:
+            Fn::FindInMap:
+              - ManagedPolicies
+              - Ids
+              - CachingDisabled
+          OriginRequestPolicyId:
+            Fn::FindInMap:
+              - ManagedPolicies
+              - Ids
+              - AllViewerExceptHostHeader
   ConsoleFunction:
     Type: AWS::Lambda::Function
     Metadata:
@@ -209,7 +415,9 @@ Resources:
         why: Runs the adapter-node console server behind the Lambda Web Adapter layer.
         must:
           - ORIGIN is required, otherwise every POST fails the SvelteKit CSRF origin check.
-          - BODY_SIZE_LIMIT matches Lambda's 6 MB synchronous payload cap.
+          - BODY_SIZE_LIMIT stays 6M, Lambda's synchronous payload cap. Measured through API Gateway,
+            text bodies pass up to about 6 MB but binary bodies only up to about 4.5 MiB, because
+            they are base64-encoded before reaching that cap.
           - The BFF private key is loaded from the pinned secret by the start script, not from here.
     Properties:
       FunctionName:
@@ -243,14 +451,13 @@ Resources:
           AWS_LWA_READINESS_CHECK_PATH: /admin/login
           PORT: '8080'
           HOST: 127.0.0.1
+          AWS_LWA_HOST: 127.0.0.1
           NODE_ENV: production
           ORIGIN:
             Fn::If:
               - HasConsoleOrigin
               - Ref: ConsoleOrigin
-              - Fn::GetAtt:
-                  - ConsoleApi
-                  - ApiEndpoint
+              - Fn::Sub: https://${ConsoleDistribution.DomainName}
           BODY_SIZE_LIMIT: 6M
           API_BACKEND_URL:
             Ref: ApiBackendUrl
@@ -359,14 +566,27 @@ Outputs:
     Value:
       Ref: ConsoleApi
   ConsoleOrigin:
-    Description: Effective console origin used for the CSRF origin check.
+    Description: Effective console origin (custom origin or the CloudFront HTTPS domain) used for the CSRF origin check.
     Value:
       Fn::If:
         - HasConsoleOrigin
         - Ref: ConsoleOrigin
-        - Fn::GetAtt:
-            - ConsoleApi
-            - ApiEndpoint
+        - Fn::Sub: https://${ConsoleDistribution.DomainName}
+  DistributionId:
+    Value:
+      Ref: ConsoleDistribution
+  DistributionDomainName:
+    Value:
+      Fn::GetAtt:
+        - ConsoleDistribution
+        - DomainName
+  StaticBucketName:
+    Value:
+      Ref: StaticBucket
+  StaticAssetsPrefix:
+    Description: Key prefix to upload the static files under (empty means the bucket root).
+    Value:
+      Ref: StaticAssetsPrefix
   ConsoleFunctionArn:
     Value:
       Fn::GetAtt:
