@@ -9,6 +9,10 @@
       "types": "./src/services/__tests__/stored-vc-graph-fixture.ts",
       "default": "./src/services/__tests__/stored-vc-graph-fixture.ts"
     },
+    "./test-support/release-rollout-status": {
+      "types": "./src/services/control-plane/__tests__/release-rollout-status-scenarios.ts",
+      "default": "./src/services/control-plane/__tests__/release-rollout-status-scenarios.ts"
+    },
     ".": {
       "import": "./dist/index.js",
       "types": "./dist/index.d.ts",

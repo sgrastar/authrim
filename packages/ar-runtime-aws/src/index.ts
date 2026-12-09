@@ -48,3 +48,5 @@ export {
   restoreEvidenceDigest,
   readVerifiedAwsSamlSupplement,
 } from './import/restore-evidence';
+export { createLocalControlReadPort } from './control/local-control-port';
+export type { LocalControlReadPort } from './control/local-control-port';
