@@ -43,7 +43,21 @@ describe('migration stream contract', () => {
         targetKind: 'postgresql-connection',
         directory: 'pii/postgresql',
       }),
+      expect.objectContaining({
+        id: 'control-postgresql',
+        schemaFamily: 'control',
+        dialect: 'postgresql',
+        targetKind: 'postgresql-connection',
+        logicalRoles: ['control'],
+        directory: 'control/postgresql',
+        introducedInProductVersion: '0.5.2',
+      }),
     ]);
+    expect(
+      MIGRATION_STREAM_CONTRACTS.filter((contract) => contract.introducedInProductVersion).map(
+        (contract) => contract.id
+      )
+    ).toEqual(['control-postgresql']);
   });
 
   it('resolves a logical role only within the requested target kind', () => {
@@ -53,6 +67,12 @@ describe('migration stream contract', () => {
     expect(
       resolveMigrationStreamId({ logicalRole: 'core', targetKind: 'postgresql-connection' })
     ).toBe('core-postgresql');
+    expect(
+      resolveMigrationStreamId({ logicalRole: 'control', targetKind: 'postgresql-connection' })
+    ).toBe('control-postgresql');
+    expect(resolveMigrationStreamId({ logicalRole: 'control', targetKind: 'cloudflare-d1' })).toBe(
+      'control-d1'
+    );
     expect(
       resolveMigrationStreamId({ logicalRole: 'lookup', targetKind: 'postgresql-connection' })
     ).toBeNull();

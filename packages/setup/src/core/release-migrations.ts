@@ -227,15 +227,27 @@ export const ReleaseMigrationManifestSchema = z
   .refine(
     (manifest) =>
       !manifest.freshInstallBaseline ||
-      manifest.streams.every(
-        (stream) =>
-          stream.files.length === 0 ||
+      manifest.streams.every((stream) => {
+        if (stream.files.length === 0) return true;
+        const introducedIn = migrationStreamContract(stream.id).introducedInProductVersion;
+        // A stream introduced inside a series has no baseline until the next x.y.0 boundary.
+        if (
+          introducedIn &&
+          compareProductVersions(manifest.freshInstallBaseline!.productVersion, introducedIn) < 0
+        ) {
+          return stream.files.every((file) => baselineVersionFromPath(file.path) === null);
+        }
+        return (
           stream.files.filter(
             (file) =>
               baselineVersionFromPath(file.path) === manifest.freshInstallBaseline!.productVersion
           ).length === 1
-      ),
-    { error: 'Fresh-install streams must contain exactly one selected series baseline' }
+        );
+      }),
+    {
+      error:
+        'Fresh-install streams must contain exactly one selected series baseline (none for a stream introduced after it)',
+    }
   )
   .refine(
     (manifest) =>
