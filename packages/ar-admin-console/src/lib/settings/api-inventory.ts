@@ -417,8 +417,9 @@ export const API_GROUPS: readonly ApiGroup[] = [
 		id: 'external-token-refresh',
 		name: 'External token refresh',
 		kind: 'settings',
-		page: 'authentication/token-refresh',
-		paths: [`${A}/external-token-refresh`]
+		page: 'outside',
+		paths: [`${A}/external-token-refresh`],
+		note: 'No console page: nothing reads the refreshed upstream tokens yet, and the setting is one platform-wide KV key. Build a per-tenant page when a feature needs these tokens.'
 	},
 	{
 		id: 'saml-providers',

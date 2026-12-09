@@ -172,7 +172,6 @@ export const de = {
 	'nav.group.admins': 'Administratoren',
 	'nav.access.roleRules': 'Zuweisungsregeln',
 	'nav.apps.machine': 'Maschinenzugriff',
-	'nav.auth.tokenRefresh': 'Externe Tokenerneuerung',
 	'nav.auth.discovery': 'Mandantenerkennung',
 	'nav.auth.sessionProfiles': 'Sitzungsprofile',
 	'nav.auth.logout': 'Abmeldung',

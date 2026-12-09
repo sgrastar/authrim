@@ -172,7 +172,6 @@ export const ar = {
 	'nav.group.admins': 'المسؤولون',
 	'nav.access.roleRules': 'قواعد الإسناد',
 	'nav.apps.machine': 'وصول الأنظمة',
-	'nav.auth.tokenRefresh': 'تجديد الرموز الخارجية',
 	'nav.auth.discovery': 'اكتشاف المستأجر',
 	'nav.auth.sessionProfiles': 'ملفات تعريف الجلسة',
 	'nav.auth.logout': 'تسجيل الخروج',
