@@ -154,6 +154,7 @@ describe('tenant backup executable schema inventory', () => {
     expect(inventory.uninspectedStreams).toEqual([
       { id: 'core-postgresql', reason: 'requires_native_backend_schema_inspection' },
       { id: 'pii-postgresql', reason: 'requires_native_backend_schema_inspection' },
+      { id: 'control-postgresql', reason: 'requires_native_backend_schema_inspection' },
     ]);
     const core = inventory.inspectedStreams.find((stream) => stream.id === 'core-d1')!;
     expect(core.tables.some((table) => table.name === 'identity_accounts')).toBe(true);
