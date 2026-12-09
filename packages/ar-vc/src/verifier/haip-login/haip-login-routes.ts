@@ -26,7 +26,7 @@ async function readBounded(body: ReadableStream<Uint8Array> | null, limit: numbe
     if (done) break;
     total += value.byteLength;
     if (total > limit) {
-      await reader.cancel().catch(() => undefined);
+      void reader.cancel().catch(() => undefined);
       return null;
     }
     chunks.push(value);

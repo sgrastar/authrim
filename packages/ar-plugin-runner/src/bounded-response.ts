@@ -10,7 +10,7 @@ async function readBoundedBody(
   if (declaredLength !== null) {
     const parsedLength = Number(declaredLength);
     if (!Number.isSafeInteger(parsedLength) || parsedLength < 0 || parsedLength > maximumBytes) {
-      await body?.cancel();
+      void body?.cancel().catch(() => undefined);
       throw new Error(errorCode);
     }
   }
@@ -25,7 +25,7 @@ async function readBoundedBody(
       if (done) break;
       totalBytes += value.byteLength;
       if (totalBytes > maximumBytes) {
-        await reader.cancel(errorCode);
+        void reader.cancel(errorCode).catch(() => undefined);
         throw new Error(errorCode);
       }
       chunks.push(value);

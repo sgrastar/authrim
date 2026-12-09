@@ -397,7 +397,7 @@ async function readRequestTextWithLimit(
       if (done) break;
       bytes += value.byteLength;
       if (bytes > maxBytes) {
-        await reader.cancel().catch(() => undefined);
+        void reader.cancel().catch(() => undefined);
         return 'too_large';
       }
       text += decoder.decode(value, { stream: true });

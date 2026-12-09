@@ -141,7 +141,7 @@ export function createReplicationRpcClient(input: {
         signal: AbortSignal.timeout(10_000),
       });
       if (!response.ok || !response.body) {
-        await response.body?.cancel().catch(() => undefined);
+        void response.body?.cancel().catch(() => undefined);
         invalid();
       }
       const reader = response.body.getReader();
@@ -157,7 +157,7 @@ export function createReplicationRpcClient(input: {
           pieces.push(part.value);
         }
       } finally {
-        await reader.cancel().catch(() => undefined);
+        void reader.cancel().catch(() => undefined);
         reader.releaseLock();
       }
       const result = new Uint8Array(bytes);
