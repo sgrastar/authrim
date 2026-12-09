@@ -1,0 +1,80 @@
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { getEnvironmentPaths } from '../core/paths.js';
+import {
+  archiveResourceIds,
+  createArchiveTestConfig,
+  selectScheduledArchive,
+} from './fixtures/log-archive.js';
+
+vi.mock('../core/cloudflare.js', () => ({ getWorkersSubdomain: async () => null }));
+vi.mock('../core/cf-worker-config.js', () => ({
+  serializeCfProjectConfig: () => {
+    throw new Error('cf_config_duplicate_binding:DB');
+  },
+}));
+
+describe('saveMasterWranglerConfigs when a setting has no cf form', () => {
+  let dir: string | undefined;
+  afterEach(async () => {
+    if (dir) await rm(dir, { recursive: true, force: true });
+    dir = undefined;
+  });
+
+  it('still saves the TOML when the older cf copy cannot be removed', async () => {
+    const { saveMasterWranglerConfigs, getMasterCfConfigPath, getMasterWranglerPath } =
+      await import('../core/wrangler-sync.js');
+    dir = await mkdtemp(join(tmpdir(), 'authrim-cf-config-'));
+    const config = createArchiveTestConfig('test');
+    config.components.adminUi = false;
+    selectScheduledArchive(config);
+    const envPaths = getEnvironmentPaths({ baseDir: dir, env: 'test' });
+    // A directory where the file belongs: `rm` without `recursive` fails on it.
+    await mkdir(getMasterCfConfigPath(envPaths, 'ar-discovery'), { recursive: true });
+
+    const result = await saveMasterWranglerConfigs(
+      config,
+      archiveResourceIds(config, { d1: {}, kv: {} }),
+      { baseDir: dir, env: 'test', validateCapabilities: false, components: ['ar-discovery'] }
+    );
+
+    expect(result).toMatchObject({ success: true, errors: [] });
+    expect(result.files).toEqual([getMasterWranglerPath(envPaths, 'ar-discovery')]);
+  });
+
+  it('still saves the TOML, removes an older cf copy and says why', async () => {
+    const { saveMasterWranglerConfigs, getMasterCfConfigPath, getMasterWranglerPath } =
+      await import('../core/wrangler-sync.js');
+    dir = await mkdtemp(join(tmpdir(), 'authrim-cf-config-'));
+    const config = createArchiveTestConfig('test');
+    config.components.adminUi = false;
+    selectScheduledArchive(config);
+    const envPaths = getEnvironmentPaths({ baseDir: dir, env: 'test' });
+    await mkdir(envPaths.wrangler, { recursive: true });
+    const cfPath = getMasterCfConfigPath(envPaths, 'ar-discovery');
+    await writeFile(cfPath, '{"stale":true}\n');
+    const progress: string[] = [];
+
+    const result = await saveMasterWranglerConfigs(
+      config,
+      archiveResourceIds(config, { d1: {}, kv: {} }),
+      {
+        baseDir: dir,
+        env: 'test',
+        validateCapabilities: false,
+        components: ['ar-discovery'],
+        onProgress: (message) => progress.push(message),
+      }
+    );
+
+    expect(result).toMatchObject({ success: true, errors: [] });
+    expect(existsSync(getMasterWranglerPath(envPaths, 'ar-discovery'))).toBe(true);
+    expect(existsSync(cfPath)).toBe(false);
+    expect(progress).toContain(
+      '  ar-discovery: cf configuration not written (cf_config_duplicate_binding:DB)'
+    );
+  });
+});
