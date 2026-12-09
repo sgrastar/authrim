@@ -1197,7 +1197,7 @@ const pt: Translations = {
   'web.email.cloudflareRequirementPaid': 'É necessário um plano Workers Paid',
   'web.email.cloudflareRequirementDns': 'Cloudflare DNS / onboarding de domínio é necessário',
   'web.email.cloudflareRequirementManual':
-    'A configuração do domínio no painel da Cloudflare ainda é manual',
+    'O Setup registra o domínio de envio quando a zona dele está nesta conta da Cloudflare; caso contrário, mostra o que fazer',
   'web.email.resendSetup': 'Configuração do Resend',
   'web.email.beforeBegin': 'Antes de começar:',
   'web.email.step1': 'Crie uma conta no Resend em',
@@ -1293,7 +1293,36 @@ const pt: Translations = {
   'web.envDetail.emailCloudflareRequirementDns':
     'DNS da Cloudflare e onboarding do domínio são necessários',
   'web.envDetail.emailCloudflareRequirementManual':
-    'A configuração do domínio no Cloudflare Dashboard ainda é manual',
+    'O Setup registra o domínio de envio quando a zona dele está nesta conta da Cloudflare; caso contrário, mostra o que fazer',
+  'emailSendingDomain.ready': '{{domain}} está pronto para enviar com o Cloudflare Email Sending.',
+  'emailSendingDomain.dnsUnchecked':
+    '{{domain}} está registrado para envio, mas a configuração não conseguiu ler a verificação de DNS da Cloudflare. Verifique o domínio em Email Sending no painel da Cloudflare.',
+  'emailSendingDomain.created':
+    'O Setup registrou {{domain}} para envio com o Cloudflare Email Sending. A Cloudflare adiciona os registros DNS.',
+  'emailSendingDomain.dnsIncomplete':
+    '{{domain}} está registrado, mas a Cloudflare informa registros DNS ausentes ({{codes}}). Verifique os registros DNS da zona.',
+  'emailSendingDomain.createdDnsIncomplete':
+    'O Setup registrou {{domain}} para envio, mas ainda faltam registros DNS ({{codes}}). Verifique os registros DNS da zona.',
+  'emailSendingDomain.disabled':
+    '{{domain}} está registrado, mas o envio está desativado. Ative em Email Sending no painel da Cloudflare.',
+  'emailSendingDomain.notOnboarded':
+    '{{domain}} ainda não está registrado para envio. O Setup o registra na implantação.',
+  'emailSendingDomain.zoneNotFound':
+    '{{domain}} não tem zona nesta conta da Cloudflare, então o Setup não pode registrá-lo. Adicione você mesmo o domínio ao Email Sending no painel da Cloudflare.',
+  'emailSendingDomain.zoneNotActive':
+    'A zona {{zone}} ainda não está ativa. Conclua a troca dos servidores de nomes e depois adicione {{domain}} ao Email Sending.',
+  'emailSendingDomain.forbidden':
+    'A credencial da Cloudflare conectada não pode ler zonas nem o Email Sending, então o Setup não consegue verificar {{domain}}. Adicione você mesmo o domínio ao Email Sending no painel da Cloudflare.',
+  'emailSendingDomain.notSignedIn':
+    'O Setup não está conectado à Cloudflare e não consegue verificar {{domain}}. Entre na conta ou adicione você mesmo o domínio ao Email Sending no painel da Cloudflare.',
+  'emailSendingDomain.unavailable':
+    'O Setup não conseguiu verificar {{domain}} na Cloudflare. Se necessário, adicione o domínio ao Email Sending no painel da Cloudflare.',
+  'emailSendingDomain.unavailableDetail':
+    'O Setup não conseguiu verificar {{domain}} na Cloudflare ({{detail}}). Se necessário, adicione o domínio ao Email Sending no painel da Cloudflare.',
+  'emailSendingDomain.checking': 'Verificando o domínio de envio...',
+  'emailSendingDomain.limits':
+    'Cota de envio: {{quota}} por {{unit}}. Modo de destinatários: {{mode}}.',
+  'emailSendingDomain.limitsModeOnly': 'Modo de destinatários: {{mode}}.',
   'web.envDetail.emailCloudflareFromHint':
     'Ao usar o Cloudflare Email Service, o endereço deve pertencer a um domínio integrado à Cloudflare.',
   'web.envDetail.emailCloudflareSettingsLink': 'Configurações do Cloudflare Email Routing',

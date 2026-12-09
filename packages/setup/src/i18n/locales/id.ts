@@ -1180,7 +1180,7 @@ const id: Translations = {
   'web.email.cloudflareRequirementPaid': 'Paket Workers Paid wajib',
   'web.email.cloudflareRequirementDns': 'Cloudflare DNS / onboarding domain wajib',
   'web.email.cloudflareRequirementManual':
-    'Penyiapan domain di dashboard Cloudflare masih harus dilakukan secara manual',
+    'Setup mendaftarkan domain pengirim jika zonanya ada di akun Cloudflare ini; jika tidak, Setup menampilkan langkah yang perlu dilakukan',
   'web.email.resendSetup': 'Konfigurasi Resend',
   'web.email.beforeBegin': 'Sebelum Anda mulai:',
   'web.email.step1': 'Buat akun Resend di',
@@ -1275,7 +1275,35 @@ const id: Translations = {
   'web.envDetail.emailCloudflareRequirementPaid': 'Workers Paid Plan diperlukan',
   'web.envDetail.emailCloudflareRequirementDns': 'Cloudflare DNS dan onboarding domain diperlukan',
   'web.envDetail.emailCloudflareRequirementManual':
-    'Pengaturan domain di Cloudflare Dashboard masih manual',
+    'Setup mendaftarkan domain pengirim jika zonanya ada di akun Cloudflare ini; jika tidak, Setup menampilkan langkah yang perlu dilakukan',
+  'emailSendingDomain.ready': '{{domain}} siap mengirim dengan Cloudflare Email Sending.',
+  'emailSendingDomain.dnsUnchecked':
+    '{{domain}} sudah terdaftar untuk pengiriman, tetapi setup tidak dapat membaca pemeriksaan DNS Cloudflare. Periksa domain di Email Sending pada dasbor Cloudflare.',
+  'emailSendingDomain.created':
+    'Setup telah mendaftarkan {{domain}} untuk pengiriman dengan Cloudflare Email Sending. Cloudflare menambahkan record DNS.',
+  'emailSendingDomain.dnsIncomplete':
+    '{{domain}} sudah terdaftar, tetapi Cloudflare melaporkan record DNS yang kurang ({{codes}}). Periksa record DNS pada zona.',
+  'emailSendingDomain.createdDnsIncomplete':
+    'Setup telah mendaftarkan {{domain}} untuk pengiriman, tetapi record DNS masih kurang ({{codes}}). Periksa record DNS pada zona.',
+  'emailSendingDomain.disabled':
+    '{{domain}} sudah terdaftar, tetapi pengiriman dinonaktifkan. Aktifkan di Email Sending pada dasbor Cloudflare.',
+  'emailSendingDomain.notOnboarded':
+    '{{domain}} belum didaftarkan untuk pengiriman. Setup mendaftarkannya saat deployment.',
+  'emailSendingDomain.zoneNotFound':
+    '{{domain}} tidak memiliki zona di akun Cloudflare ini, sehingga Setup tidak dapat mendaftarkannya. Tambahkan sendiri domain ke Email Sending di dasbor Cloudflare.',
+  'emailSendingDomain.zoneNotActive':
+    'Zona {{zone}} belum aktif. Selesaikan pergantian name server, lalu tambahkan {{domain}} ke Email Sending.',
+  'emailSendingDomain.forbidden':
+    'Kredensial Cloudflare yang sedang masuk tidak dapat membaca zona atau Email Sending, sehingga Setup tidak dapat memeriksa {{domain}}. Tambahkan sendiri domain ke Email Sending di dasbor Cloudflare.',
+  'emailSendingDomain.notSignedIn':
+    'Setup belum masuk ke Cloudflare, sehingga tidak dapat memeriksa {{domain}}. Masuk terlebih dahulu, atau tambahkan sendiri domain ke Email Sending di dasbor Cloudflare.',
+  'emailSendingDomain.unavailable':
+    'Setup tidak dapat memeriksa {{domain}} di Cloudflare. Jika perlu, tambahkan domain ke Email Sending di dasbor Cloudflare.',
+  'emailSendingDomain.unavailableDetail':
+    'Setup tidak dapat memeriksa {{domain}} di Cloudflare ({{detail}}). Jika perlu, tambahkan domain ke Email Sending di dasbor Cloudflare.',
+  'emailSendingDomain.checking': 'Memeriksa domain pengirim...',
+  'emailSendingDomain.limits': 'Kuota pengiriman: {{quota}} per {{unit}}. Mode penerima: {{mode}}.',
+  'emailSendingDomain.limitsModeOnly': 'Mode penerima: {{mode}}.',
   'web.envDetail.emailCloudflareFromHint':
     'Jika menggunakan Cloudflare Email Service, alamat harus berasal dari domain yang sudah di-onboard di Cloudflare.',
   'web.envDetail.emailCloudflareSettingsLink': 'Pengaturan Cloudflare Email Routing',

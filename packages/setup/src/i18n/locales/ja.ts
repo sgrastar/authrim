@@ -1170,7 +1170,7 @@ const ja: Translations = {
   'web.email.cloudflareRequirementPaid': 'Workers Paid Plan が必要です',
   'web.email.cloudflareRequirementDns': 'Cloudflare DNS / ドメインのオンボーディングが必要です',
   'web.email.cloudflareRequirementManual':
-    'Cloudflare ダッシュボードでのドメイン設定は引き続き手動です',
+    'ドメインのゾーンがこの Cloudflare アカウントにある場合は、セットアップが送信ドメインを登録します。そうでない場合は、必要な手順を表示します',
   'web.email.resendSetup': 'Resend設定',
   'web.email.beforeBegin': '開始前に:',
   'web.email.step1': 'Resendアカウントを作成:',
@@ -1267,7 +1267,35 @@ const ja: Translations = {
   'web.envDetail.emailCloudflareRequirementDns':
     'Cloudflare DNS / ドメインのオンボーディングが必要です',
   'web.envDetail.emailCloudflareRequirementManual':
-    'Cloudflare ダッシュボードでのドメイン設定は引き続き手動です',
+    'ドメインのゾーンがこの Cloudflare アカウントにある場合は、セットアップが送信ドメインを登録します。そうでない場合は、必要な手順を表示します',
+  'emailSendingDomain.ready': '{{domain}} は Cloudflare Email Sending で送信できる状態です。',
+  'emailSendingDomain.dnsUnchecked':
+    '{{domain}} は送信ドメインとして登録済みですが、Cloudflare の DNS チェックの結果を読み取れませんでした。Cloudflare ダッシュボードの Email Sending でドメインを確認してください。',
+  'emailSendingDomain.created':
+    'セットアップが {{domain}} を Cloudflare Email Sending の送信ドメインとして登録しました。DNS レコードは Cloudflare が追加します。',
+  'emailSendingDomain.dnsIncomplete':
+    '{{domain}} は登録済みですが、Cloudflare が DNS レコードの不足を報告しています（{{codes}}）。ゾーンの DNS レコードを確認してください。',
+  'emailSendingDomain.createdDnsIncomplete':
+    'セットアップが {{domain}} を送信ドメインとして登録しましたが、DNS レコードがまだ不足しています（{{codes}}）。ゾーンの DNS レコードを確認してください。',
+  'emailSendingDomain.disabled':
+    '{{domain}} は登録済みですが、送信が無効です。Cloudflare ダッシュボードの Email Sending で有効にしてください。',
+  'emailSendingDomain.notOnboarded':
+    '{{domain}} はまだ送信ドメインとして登録されていません。デプロイ時にセットアップが登録します。',
+  'emailSendingDomain.zoneNotFound':
+    '{{domain}} のゾーンがこの Cloudflare アカウントにないため、セットアップでは登録できません。Cloudflare ダッシュボードで、ご自身でドメインを Email Sending に追加してください。',
+  'emailSendingDomain.zoneNotActive':
+    'ゾーン {{zone}} はまだ有効ではありません。ネームサーバーの切り替えを完了してから、{{domain}} を Email Sending に追加してください。',
+  'emailSendingDomain.forbidden':
+    'サインイン中の Cloudflare の認証情報では、ゾーンまたは Email Sending を読み取れないため、{{domain}} を確認できません。Cloudflare ダッシュボードで、ご自身でドメインを Email Sending に追加してください。',
+  'emailSendingDomain.notSignedIn':
+    'セットアップが Cloudflare にサインインしていないため、{{domain}} を確認できません。サインインするか、Cloudflare ダッシュボードで、ご自身でドメインを Email Sending に追加してください。',
+  'emailSendingDomain.unavailable':
+    'セットアップは Cloudflare で {{domain}} を確認できませんでした。必要に応じて、Cloudflare ダッシュボードでドメインを Email Sending に追加してください。',
+  'emailSendingDomain.unavailableDetail':
+    'セットアップは Cloudflare で {{domain}} を確認できませんでした（{{detail}}）。必要に応じて、Cloudflare ダッシュボードでドメインを Email Sending に追加してください。',
+  'emailSendingDomain.checking': '送信ドメインを確認しています...',
+  'emailSendingDomain.limits': '送信上限: {{unit}}あたり {{quota}} 通。受信者モード: {{mode}}。',
+  'emailSendingDomain.limitsModeOnly': '受信者モード: {{mode}}。',
   'web.envDetail.emailCloudflareFromHint':
     'Cloudflare Email Service を使用する場合、オンボード済みのドメインのアドレスである必要があります。',
   'web.envDetail.emailCloudflareSettingsLink': 'Cloudflare Email Routing 設定',

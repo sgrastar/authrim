@@ -231,6 +231,10 @@ import type { SyncAction } from '../../core/wrangler-sync.js';
 import { saveMasterWranglerConfigs } from '../../core/wrangler-sync.js';
 import { printCliCapabilitySummary } from '../capability-summary.js';
 import {
+  emailSendingDomainMessage,
+  ensureEmailSendingDomainForDeploy,
+} from '../../core/email-sending-domain.js';
+import {
   formatWildcardDnsManualAction,
   getCloudflareDnsRecordsDashboardUrl,
   getWildcardDnsManualAction,
@@ -2964,6 +2968,19 @@ export async function deployCommand(options: DeployCommandOptions): Promise<void
         resumeInitialHandoff ? 'Resuming initial deployment...\n' : '🔨 Deploying workers...\n'
       )
     );
+
+    // Register the From address's domain with Cloudflare Email Sending. It never stops the deploy.
+    const sendingDomain = await ensureEmailSendingDomainForDeploy({
+      email: config.features?.email,
+      dryRun: Boolean(options.dryRun),
+      resume: Boolean(resumeInitialHandoff),
+    });
+    if (sendingDomain) {
+      const message = emailSendingDomainMessage(sendingDomain);
+      const line = t(message.key, message.params);
+      console.log(message.level === 'ok' ? chalk.green(line) : chalk.yellow(line));
+      console.log('');
+    }
 
     const shouldEnsureWildcardDns =
       !resumeInitialHandoff && !options.dryRun && componentsToDeply.includes('ar-router');

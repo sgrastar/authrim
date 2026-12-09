@@ -1213,7 +1213,7 @@ const fr: Translations = {
   'web.email.cloudflareRequirementPaid': 'Un plan Workers Paid est requis',
   'web.email.cloudflareRequirementDns': "Cloudflare DNS / l'intégration du domaine est requis",
   'web.email.cloudflareRequirementManual':
-    'La configuration du domaine dans le tableau de bord Cloudflare reste manuelle',
+    "Setup enregistre le domaine d'envoi lorsque sa zone se trouve dans ce compte Cloudflare ; sinon, il indique la marche à suivre",
   'web.email.resendSetup': 'Configuration Resend',
   'web.email.beforeBegin': 'Avant de commencer :',
   'web.email.step1': 'Créez un compte Resend sur',
@@ -1309,7 +1309,36 @@ const fr: Translations = {
   'web.envDetail.emailCloudflareRequirementDns':
     'Le DNS Cloudflare et l’onboarding du domaine sont requis',
   'web.envDetail.emailCloudflareRequirementManual':
-    'La configuration du domaine dans Cloudflare Dashboard reste manuelle',
+    "Setup enregistre le domaine d'envoi lorsque sa zone se trouve dans ce compte Cloudflare ; sinon, il indique la marche à suivre",
+  'emailSendingDomain.ready': '{{domain}} est prêt à envoyer avec Cloudflare Email Sending.',
+  'emailSendingDomain.dnsUnchecked':
+    "{{domain}} est enregistré pour l'envoi, mais la configuration n'a pas pu lire la vérification DNS de Cloudflare. Vérifiez le domaine dans Email Sending sur le tableau de bord Cloudflare.",
+  'emailSendingDomain.created':
+    "Setup a enregistré {{domain}} pour l'envoi avec Cloudflare Email Sending. Cloudflare ajoute les enregistrements DNS.",
+  'emailSendingDomain.dnsIncomplete':
+    '{{domain}} est enregistré, mais Cloudflare signale des enregistrements DNS manquants ({{codes}}). Vérifiez les enregistrements DNS de la zone.',
+  'emailSendingDomain.createdDnsIncomplete':
+    "Setup a enregistré {{domain}} pour l'envoi, mais il manque encore des enregistrements DNS ({{codes}}). Vérifiez les enregistrements DNS de la zone.",
+  'emailSendingDomain.disabled':
+    "{{domain}} est enregistré, mais l'envoi est désactivé. Activez-le dans Email Sending, dans le tableau de bord Cloudflare.",
+  'emailSendingDomain.notOnboarded':
+    "{{domain}} n'est pas encore enregistré pour l'envoi. Setup l'enregistre lors du déploiement.",
+  'emailSendingDomain.zoneNotFound':
+    "{{domain}} n'a pas de zone dans ce compte Cloudflare, donc Setup ne peut pas l'enregistrer. Ajoutez vous-même le domaine à Email Sending dans le tableau de bord Cloudflare.",
+  'emailSendingDomain.zoneNotActive':
+    "La zone {{zone}} n'est pas encore active. Terminez le changement de serveurs de noms, puis ajoutez {{domain}} à Email Sending.",
+  'emailSendingDomain.forbidden':
+    'Les identifiants Cloudflare connectés ne peuvent pas lire les zones ni Email Sending, donc Setup ne peut pas vérifier {{domain}}. Ajoutez vous-même le domaine à Email Sending dans le tableau de bord Cloudflare.',
+  'emailSendingDomain.notSignedIn':
+    "Setup n'est pas connecté à Cloudflare et ne peut pas vérifier {{domain}}. Connectez-vous, ou ajoutez vous-même le domaine à Email Sending dans le tableau de bord Cloudflare.",
+  'emailSendingDomain.unavailable':
+    "Setup n'a pas pu vérifier {{domain}} auprès de Cloudflare. Si besoin, ajoutez le domaine à Email Sending dans le tableau de bord Cloudflare.",
+  'emailSendingDomain.unavailableDetail':
+    "Setup n'a pas pu vérifier {{domain}} auprès de Cloudflare ({{detail}}). Si besoin, ajoutez le domaine à Email Sending dans le tableau de bord Cloudflare.",
+  'emailSendingDomain.checking': "Vérification du domaine d'envoi...",
+  'emailSendingDomain.limits':
+    "Quota d'envoi : {{quota}} par {{unit}}. Mode des destinataires : {{mode}}.",
+  'emailSendingDomain.limitsModeOnly': 'Mode des destinataires : {{mode}}.',
   'web.envDetail.emailCloudflareFromHint':
     'Si vous utilisez Cloudflare Email Service, l’adresse doit appartenir à un domaine onboardé dans Cloudflare.',
   'web.envDetail.emailCloudflareSettingsLink': 'Paramètres Cloudflare Email Routing',

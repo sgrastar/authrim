@@ -165,7 +165,7 @@ const CLOUDFLARE_API_MAX_RETRY_DELAY_MS = 30_000;
 const CLOUDFLARE_INVENTORY_MAX_PAGES = 1_000;
 const CLOUDFLARE_INVENTORY_MAX_RESOURCES = 100_000;
 
-type CloudflareApiRetryMode = 'read' | 'idempotent_mutation' | 'non_idempotent_mutation';
+export type CloudflareApiRetryMode = 'read' | 'idempotent_mutation' | 'non_idempotent_mutation';
 
 interface CloudflareApiJsonRequestOptions<T> {
   label: string;
@@ -334,6 +334,43 @@ async function requestCloudflareApiJson<T>(
   }
 
   throw new Error(`${options.label} retry loop exited unexpectedly (${lastFailureReason})`);
+}
+
+/** The outcome of one Cloudflare REST call made with setup's own credential. */
+export type CloudflareApiCallResult<T> =
+  | { kind: 'no_token' }
+  | {
+      kind: 'response';
+      status: number;
+      ok: boolean;
+      /** The parsed JSON envelope; `{}` when the body could not be read as JSON. */
+      data: T;
+    };
+
+/**
+ * Calls the Cloudflare REST API (`path` is relative to `/client/v4/`) with the credential setup
+ * is using, for modules outside this file. `non_idempotent_mutation` is sent once; a transport
+ * failure then throws and its outcome is unknown.
+ */
+export async function callCloudflareApi<T>(
+  path: string,
+  request: { method?: 'GET' | 'POST' | 'DELETE'; body?: unknown },
+  options: { label: string; retryMode: CloudflareApiRetryMode }
+): Promise<CloudflareApiCallResult<T>> {
+  const tokenInfo = await getCloudflareApiToken();
+  if (!tokenInfo) return { kind: 'no_token' };
+  const headers: Record<string, string> = { Authorization: `Bearer ${tokenInfo.token}` };
+  if (request.body !== undefined) headers['Content-Type'] = 'application/json';
+  const { response, data } = await requestCloudflareApiJson<T>(
+    `https://api.cloudflare.com/client/v4/${path.replace(/^\/+/, '')}`,
+    {
+      method: request.method ?? 'GET',
+      headers,
+      ...(request.body !== undefined ? { body: JSON.stringify(request.body) } : {}),
+    },
+    options
+  );
+  return { kind: 'response', status: response.status, ok: response.ok, data };
 }
 
 // =============================================================================

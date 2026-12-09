@@ -121,6 +121,15 @@ pre-1.0 resource layout is intentionally not backward compatible: if an environm
 contains the removed `AVATARS` bucket, recreate that environment instead of attempting an in-place
 R2 topology conversion.
 
+### Email sending domain (Cloudflare Email Sending)
+
+When the email provider is Cloudflare, setup registers the domain of the From address with
+Cloudflare Email Sending if that domain's zone is in the signed-in Cloudflare account. Cloudflare
+adds the MX, SPF, DKIM and DMARC records itself, and an existing DMARC record is kept. When the zone
+is in another account or at another DNS provider, or the credential lacks the permission, setup shows
+the status and the dashboard step stays manual. Setup never removes a sending domain, because
+several environments often share one From domain.
+
 ## npm launcher and source handoff
 
 The npm package is a standalone launcher. It does not install Authrim Worker or shared-library
