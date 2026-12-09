@@ -142,6 +142,8 @@ export async function recordControlMigratedEvidence(input: {
   productVersion: string;
   manifestChecksum: string;
   manifest: ReleaseMigrationManifest;
+  /** The complete target manifest; see `withSchemaTargetStates`. */
+  canonicalManifest?: ReleaseMigrationManifest;
   strict: boolean;
   listTargets?: typeof listReleaseRolloutTargets;
 }): Promise<{ lock: AuthrimLock; recordedTargetIds: string[]; warnings: string[] }> {
@@ -186,6 +188,7 @@ export async function recordControlMigratedEvidence(input: {
     targetStreamIds: new Map(input.targets.map((target) => [target.id, target.streamId])),
     manifest: input.manifest,
     preserveExistingFiles: true,
+    ...(input.canonicalManifest ? { canonicalManifest: input.canonicalManifest } : {}),
   });
   return { lock, recordedTargetIds: expected.map((target) => target.id), warnings };
 }

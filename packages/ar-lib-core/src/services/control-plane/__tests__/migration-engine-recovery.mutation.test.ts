@@ -353,6 +353,51 @@ describe('apply: draft append history prefix', () => {
     expect(await applyTo(d1, [f4, f3])).toMatchObject({ appliedFiles: 2 });
   });
 
+  describe('history from before a consolidation', () => {
+    // 002 replaced the drafts 010 and 011; a database that ran the drafts still records them.
+    const oldA = { path: '010_old_a.sql', checksum: checksum(10) };
+    const oldB = { path: '011_old_b.sql', checksum: checksum(11) };
+    const consolidatedBase = [
+      { path: baseline.path, checksum: checksum(1) },
+      { path: f2.path, checksum: checksum(2), supersedes: [oldA, oldB] },
+      { path: f3.path, checksum: checksum(3) },
+    ];
+    const applyConsolidated = (d1: FakeD1) =>
+      makeEngine(
+        release([f3], {
+          draftAppendBase: consolidatedBase,
+          knownHistory: [...consolidatedBase, oldA, oldB],
+        }),
+        d1
+      ).apply({ databaseId: DB, pin: PIN });
+
+    it('reads a complete run of superseded drafts as the consolidated file', async () => {
+      const d1 = new FakeD1();
+      d1.addHistory(baseline.path, 1);
+      d1.addHistory(oldA.path, 10);
+      d1.addHistory(oldB.path, 11);
+      expect(await applyConsolidated(d1)).toMatchObject({ appliedFiles: 1, skippedFiles: 0 });
+      expect(d1.batches[0]?.batch.at(-1)?.params?.[0]).toBe('003_b.sql');
+    });
+
+    it('accepts the consolidated file recorded beside its drafts', async () => {
+      const d1 = new FakeD1();
+      d1.addHistory(baseline.path, 1);
+      d1.addHistory(f2.path, 2);
+      d1.addHistory(oldA.path, 10);
+      d1.addHistory(oldB.path, 11);
+      expect(await applyConsolidated(d1)).toMatchObject({ appliedFiles: 1 });
+    });
+
+    it('refuses a partial run of superseded drafts', async () => {
+      const d1 = new FakeD1();
+      d1.addHistory(baseline.path, 1);
+      d1.addHistory(oldA.path, 10);
+      expect(await errorOf(applyConsolidated(d1))).toBe('migration_history_unexpected_file');
+      expect(d1.batches).toEqual([]);
+    });
+  });
+
   it('refuses an empty history', async () => {
     const d1 = new FakeD1();
     expect(await errorOf(applyTo(d1, [f3]))).toBe('migration_history_prefix_missing');
