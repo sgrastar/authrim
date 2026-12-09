@@ -17,7 +17,9 @@
 
 import { importJWK, type JWK } from 'jose';
 import type { Env } from '../types/env';
+import type { KeyRuntimePorts } from '../types/key-runtime-ports';
 import { createLogger } from './logger';
+import { readKeyVersionSignal } from './tenant-keys';
 
 const log = createLogger().module('JWKS');
 
@@ -47,7 +49,7 @@ export interface JWKSCacheResult {
   /** Array of JWK keys */
   keys: JWK[];
   /** Source of the keys for debugging/monitoring */
-  source: 'memory' | 'kv' | 'do' | 'env';
+  source: 'memory' | 'kv' | 'do' | 'env' | 'port';
   /**
    * True when the KeyManager could not be read, so `keys` come from a fallback (or are empty)
    * and a key missing from them may only be missing because the authoritative source failed.
@@ -94,8 +96,23 @@ type CachedJwksRecord = {
   version?: string;
 };
 
-async function getKeyVersion(env: Env, tenantId: string): Promise<string> {
-  return (await env.AUTHRIM_CONFIG?.get(`v1:key-version:${tenantId}`).catch(() => null)) ?? '';
+/**
+ * `KEY_RUNTIME_PORTS` path: the port returns the keys with their revision in one read and owns
+ * any read caching, so the memory and KV caches here (keyed by the KV key-version signal) are not
+ * used. The port is the only key source: PUBLIC_JWK_JSON does not stand in for it, so a key the
+ * port no longer holds cannot verify a token. A port failure is reported as `unavailable`.
+ */
+async function getJwksFromPorts(
+  ports: KeyRuntimePorts,
+  tenantId: string
+): Promise<JWKSCacheResult> {
+  try {
+    const { keys } = await ports.getPublicKeys({ tenantId, set: 'rsa-signing' });
+    return { keys, source: 'port' };
+  } catch (error) {
+    log.error('Failed to get JWKS from KEY_RUNTIME_PORTS', { tenantId }, error as Error);
+    return { keys: [], source: 'port', unavailable: true };
+  }
 }
 
 /**
@@ -126,8 +143,12 @@ export async function getJwksWithCache(
   // Effective KV key: use explicit override, or default per-tenant key
   const kvCacheKey = config.kvCacheKey ?? `${DEFAULT_KV_CACHE_KEY}:${tenantId}`;
 
+  if (env.KEY_RUNTIME_PORTS) {
+    return getJwksFromPorts(env.KEY_RUNTIME_PORTS, tenantId);
+  }
+
   const now = Date.now();
-  const currentVersion = await getKeyVersion(env, tenantId);
+  const currentVersion = await readKeyVersionSignal(env, tenantId);
 
   // 1. Check in-memory cache (fastest path)
   const cached = jwksCacheMap.get(tenantId);
@@ -336,11 +357,20 @@ export async function getPublicKeyByKid(
   tenantId: string,
   kid: string
 ): Promise<CryptoKey | null> {
-  if (!env.KEY_MANAGER) return null;
+  const ports = env.KEY_RUNTIME_PORTS;
+  if (!ports && !env.KEY_MANAGER) return null;
 
   try {
-    const km = env.KEY_MANAGER.get(env.KEY_MANAGER.idFromName(`${tenantId}-v3`));
-    const keys = await km.getAllPublicKeysRpc().catch(() => [] as JWK[]);
+    let keys: JWK[];
+    if (ports) {
+      keys = await ports
+        .getPublicKeys({ tenantId, set: 'rsa-signing' })
+        .then((result) => result.keys)
+        .catch(() => [] as JWK[]);
+    } else {
+      const km = env.KEY_MANAGER.get(env.KEY_MANAGER.idFromName(`${tenantId}-v3`));
+      keys = await km.getAllPublicKeysRpc().catch(() => [] as JWK[]);
+    }
     const jwk = keys.find((k) => k.kid === kid);
     if (!jwk) return null;
     return (await importJWK(jwk, (jwk.alg as string) || 'RS256')) as CryptoKey;

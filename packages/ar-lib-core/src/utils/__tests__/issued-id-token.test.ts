@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { SignJWT, exportJWK, generateKeyPair, type JWK } from 'jose';
 import { getIssuedIDTokenKeys, importIssuedTokenKey } from '../issued-id-token';
 import type { Env } from '../../types/env';
@@ -57,6 +57,25 @@ describe('keys of ID tokens this tenant issued', () => {
     const getAllPublicKeys = async (tenantId: string) => (tenantId === 't' ? oidcKeys : []);
     const viaPublicFacade = { KEY_MANAGER_PUBLIC: { getAllPublicKeys } } as unknown as Env;
     await expect(getIssuedIDTokenKeys(viaPublicFacade, 't')).resolves.toEqual(oidcKeys);
+  });
+
+  it('reads the OIDC set from KEY_RUNTIME_PORTS first and never falls back when it fails', async () => {
+    const oidcKeys = [{ kid: 'ps', alg: 'PS256' }];
+    const keyManagerGet = vi.fn();
+    const getAllPublicKeys = vi.fn();
+    const getPublicKeys = vi.fn(async () => ({ keys: oidcKeys, revision: '1', digest: 'd' }));
+    const env = {
+      KEY_RUNTIME_PORTS: { getPublicKeys, getSigningKey: vi.fn(), getSecret: vi.fn() },
+      KEY_MANAGER: { idFromName: vi.fn(), get: keyManagerGet },
+      KEY_MANAGER_PUBLIC: { getAllPublicKeys },
+    } as unknown as Env;
+    await expect(getIssuedIDTokenKeys(env, 't')).resolves.toEqual(oidcKeys);
+    expect(getPublicKeys).toHaveBeenCalledWith({ tenantId: 't', set: 'oidc' });
+
+    getPublicKeys.mockRejectedValueOnce(new Error('port down'));
+    await expect(getIssuedIDTokenKeys(env, 't')).rejects.toThrow('port down');
+    expect(keyManagerGet).not.toHaveBeenCalled();
+    expect(getAllPublicKeys).not.toHaveBeenCalled();
   });
 
   it('refuses an id_token_hint that is not a string (a request object may carry any JSON)', async () => {
