@@ -62,7 +62,7 @@ export function cfInstalled(): boolean {
 export { CF_COMMANDS, cfCommandPath } from './cf-commands.js';
 
 /** The cf version Setup pins (its `optionalDependencies.cf`; a test keeps the two in step). */
-export const CF_VERSION = '1.0.0-rc.9';
+export const CF_VERSION = '1.0.0';
 
 /** Node.js versions the pinned cf supports (its `engines.node`). */
 export const CF_NODE_RANGE = '^22.23.0 || ^24.22.0 || ^26.12.0';

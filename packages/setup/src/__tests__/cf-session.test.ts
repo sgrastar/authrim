@@ -85,10 +85,6 @@ function harness(): Harness {
     },
     now: () => now,
     randomSuffix: () => 'deadbeef',
-    withPolicyFile: async (policyJson, use) => {
-      h.policies.push(policyJson);
-      return use('/tmp/private/policy.json');
-    },
     runCf: vi.fn(async (args: readonly string[], options?: unknown) => {
       h.calls.push({ args: [...args], options });
       return { stdout: '', stderr: '' };
@@ -96,6 +92,8 @@ function harness(): Harness {
     runCfJson: vi.fn(async (args: readonly string[], options?: unknown) => {
       h.calls.push({ args: [...args], options });
       const command = args.slice(0, 4).join(' ');
+      const policiesAt = args.indexOf('--policies');
+      if (policiesAt >= 0) h.policies.push(args[policiesAt + 1]);
       if (args[0] === 'whoami') {
         if (h.whoami instanceof Error) throw h.whoami;
         return h.whoami;
@@ -173,10 +171,12 @@ describe('ensureCfSession', () => {
       '--expires-on',
       '2026-12-08T09:00:00Z',
       '--policies',
-      '@/tmp/private/policy.json',
+      // The JSON itself: cf 1.0 does not read `@path` in an argument value.
+      h.policies[0],
       '--profile',
       'authrim-setup',
     ]);
+    expect(Array.isArray(JSON.parse(h.policies[0]))).toBe(true);
     // Every call runs as the OAuth profile: no credential from the environment or a `.env` file.
     for (const call of h.calls) {
       expect(call.options.unsetEnv).toEqual(PROFILE_OVERRIDING_ENV);
@@ -644,7 +644,7 @@ describe('bootstrap tickets and profile token operations', () => {
       '--name',
       'child',
       '--policies',
-      '@/tmp/private/policy.json',
+      JSON.stringify(policies),
       '--profile',
       'authrim-setup',
     ]);

@@ -64,7 +64,6 @@ function harness(): Harness {
     schedule: () => () => undefined,
     now: () => Date.UTC(2026, 11, 9),
     randomSuffix: () => 'deadbeef',
-    withPolicyFile: async (_policy, use) => use('/tmp/private/policy.json'),
     runCf: vi.fn(async (args: readonly string[]) => {
       h.asyncDeletes.push([...args]);
       return { stdout: '', stderr: '' };
@@ -236,11 +235,13 @@ describe('exit release (unit)', () => {
     const h = harness();
     const target = new EventEmitter();
     registerCfSessionExitRelease(env, h.deps, target as unknown as ExitTarget);
-    h.deps.withPolicyFile = async (_policy, use) => {
-      await use('/tmp/private/policy.json');
-      throw new Error('policy file clean-up failed');
-    };
-    await expect(ensureCfSession(env, h.deps)).rejects.toThrow('clean-up failed');
+    // Cloudflare created the token, but cf's reply never arrived.
+    const runCfJson = h.deps.runCfJson;
+    h.deps.runCfJson = (async (args: readonly string[], options?: never) => {
+      if (args[2] === 'create') throw new Error('the reply was lost');
+      return runCfJson(args, options);
+    }) as unknown as CfSessionDependencies['runCfJson'];
+    await expect(ensureCfSession(env, h.deps)).rejects.toThrow('the reply was lost');
     expect(activeCfSession()).toBeNull();
     h.listed = [
       {

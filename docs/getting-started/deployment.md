@@ -37,7 +37,7 @@ Before deploying, ensure you have:
 - **pnpm** ≥9.0.0
 - **Cloudflare Account** ([Sign up](https://dash.cloudflare.com/sign-up))
 - **Cloudflare sign-in** for `@authrim/setup`: by default a `cf` CLI profile
-  (`npx cf@1.0.0-rc.9 auth create authrim-setup`, with "Account API Token Provisioning" enabled under Sensitive
+  (`npx cf@1.0.0 auth create authrim-setup`, with "Account API Token Provisioning" enabled under Sensitive
   scopes). Setup falls back to `wrangler login` when cf is not installed, or when you set
   `AUTHRIM_CLOUDFLARE_CLI=wrangler`. See the setup package README for details.
 

@@ -70,6 +70,6 @@
     "node": ">=22.12.0"
   },
   "optionalDependencies": {
-    "cf": "1.0.0-rc.9"
+    "cf": "1.0.0"
   }
 }
