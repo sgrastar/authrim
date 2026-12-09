@@ -338,7 +338,7 @@ describe('readReleaseMigrationRolloutStatus', () => {
       const { port } = fakePort({
         ...blockedRows,
         targets: [{ ...blockedRows.targets?.[0], attempt_count: value }],
-      } as FakeRows);
+      });
       const status = await readReleaseMigrationRolloutStatus(port, 'env-test');
       expect(status.blockedTargets[0]?.attemptCount).toBe(value);
     }

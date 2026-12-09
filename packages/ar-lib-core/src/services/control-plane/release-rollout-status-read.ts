@@ -28,7 +28,7 @@ function controlReadInteger(value: unknown): number {
 }
 
 function controlReadNullableInteger(value: unknown): number | null {
-  return controlReadInteger(value) as number | null;
+  return controlReadInteger(value);
 }
 
 /** Reads the newest release migration rollout of one environment and derives its status. */
