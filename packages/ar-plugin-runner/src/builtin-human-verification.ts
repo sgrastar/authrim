@@ -162,12 +162,12 @@ function handler(env: PluginRunnerEnv, providerId: ProviderId): InProcessSyncHoo
       },
     }).fetch(requestFor(providerId, config, input, signal));
     if (response.status === 429 || response.status >= 500) {
-      await response.body?.cancel();
+      void response.body?.cancel().catch(() => undefined);
       throw new Error('plugin_sync_transient_failure');
     }
     if (response.status < 200 || response.status > 299) {
       // A verdict is only trusted from a successful HTTP answer.
-      await response.body?.cancel();
+      void response.body?.cancel().catch(() => undefined);
       return { decision: 'deny', reasonCode: 'verification_failed' };
     }
     let result: SiteverifyResponse;

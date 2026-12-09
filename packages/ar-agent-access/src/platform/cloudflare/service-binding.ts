@@ -32,7 +32,7 @@ async function readBoundedResponseText(response: Response): Promise<string> {
       if (done) break;
       received += value.byteLength;
       if (received > MAX_MANAGEMENT_RESPONSE_BYTES) {
-        await reader.cancel('Management response is too large').catch(() => undefined);
+        void reader.cancel('Management response is too large').catch(() => undefined);
         throw new RangeError('Management response is too large');
       }
       text += decoder.decode(value, { stream: true });

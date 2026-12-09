@@ -87,6 +87,35 @@ describe('bounded bodies', () => {
       /^plugin_response_read_failed$/u
     );
   });
+  it('does not wait for a cancel that never settles', async () => {
+    const never = () => new Promise<void>(() => undefined);
+    const outcome = (promise: Promise<unknown>) =>
+      Promise.race([
+        promise.then(
+          () => 'resolved',
+          (error: unknown) => (error instanceof Error ? error.message : 'rejected')
+        ),
+        new Promise<string>((resolve) => setTimeout(() => resolve('hung'), 1000)),
+      ]);
+    const big = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array(6));
+        controller.enqueue(new Uint8Array(6));
+      },
+      cancel: never,
+    });
+    await expect(outcome(readBoundedResponseBody(new Response(big), 10, CODE))).resolves.toBe(CODE);
+    const declared = new ReadableStream<Uint8Array>({ cancel: never });
+    await expect(
+      outcome(
+        readBoundedResponseBody(
+          new Response(declared, { headers: { 'Content-Length': '11' } }),
+          10,
+          CODE
+        )
+      )
+    ).resolves.toBe(CODE);
+  });
   it('joins chunks in order', async () => {
     const stream = new ReadableStream<Uint8Array>({
       start(controller) {

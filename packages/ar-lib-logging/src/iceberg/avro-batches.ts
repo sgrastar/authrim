@@ -246,14 +246,14 @@ async function boundedDeflate(input: Uint8Array, check: () => void): Promise<Uin
       const item = await reader.read();
       if (item.done) break;
       if (!(item.value instanceof Uint8Array) || item.value.length > maximum - length) {
-        await reader.cancel();
+        void reader.cancel().catch(() => undefined);
         throw new IcebergBudgetError('Avro inflated block budget exceeded');
       }
       chunks.push(item.value);
       length += item.value.length;
     }
   } catch (error) {
-    await reader.cancel(error);
+    void reader.cancel(error).catch(() => undefined);
     throw error;
   } finally {
     reader.releaseLock();
