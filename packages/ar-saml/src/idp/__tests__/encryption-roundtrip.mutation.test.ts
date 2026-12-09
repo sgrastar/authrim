@@ -205,8 +205,9 @@ describe('encrypting the assertion', () => {
     expect(xml).toContain(
       `<xenc:EncryptionMethod Algorithm="${XML_ENCRYPTION_ALGORITHMS.RSA_OAEP_MGF1P}"/>`
     );
-    expect(xml).not.toContain('DigestMethod');
-    expect(xml).not.toContain('MGF');
+    // Look inside tags only: the base64 ciphertext is random and can spell a short name such as MGF.
+    expect(xml).not.toMatch(/<[^>]*DigestMethod/u);
+    expect(xml).not.toMatch(/<[^>]*MGF/u);
     const doc = parseXml(xml);
     const wrapper = findElement(doc, SAML_NAMESPACES.SAML2, 'EncryptedAssertion') as Element;
     expect(await decrypt(wrapper, 'SHA-1', 'AES-CBC')).toContain('<saml:Assertion ID="_a"');
