@@ -1302,6 +1302,41 @@ const en: Translations = {
   'emailSendingDomain.checking': 'Checking the sending domain...',
   'emailSendingDomain.limits': 'Sending quota: {{quota}} per {{unit}}. Recipient mode: {{mode}}.',
   'emailSendingDomain.limitsModeOnly': 'Recipient mode: {{mode}}.',
+  'customDomainCheck.checking': 'Checking custom domains...',
+  'customDomainCheck.attached':
+    '{{hostname}} is attached to {{worker}} and its certificate is active.',
+  'customDomainCheck.attachedCertificatePending':
+    '{{hostname}} is attached to {{worker}}, but its certificate is not active yet. HTTPS warnings can appear until Cloudflare finishes issuing it.',
+  'customDomainCheck.attachedCertificateMissing':
+    '{{hostname}} is attached to {{worker}}, but no edge certificate covers it. Check SSL/TLS > Edge Certificates for the zone in the Cloudflare dashboard.',
+  'customDomainCheck.attachedCertificateUnknown':
+    '{{hostname}} is attached to {{worker}}. Setup could not read its certificate status.',
+  'customDomainCheck.available':
+    '{{hostname}} is free to attach to {{worker}}, and an active certificate already covers it.',
+  'customDomainCheck.availableCertificatePending':
+    '{{hostname}} is free to attach to {{worker}}. A certificate that covers it is not active yet, so HTTPS warnings can appear at first.',
+  'customDomainCheck.availableCertificateOnAttach':
+    '{{hostname}} is free to attach to {{worker}}. Cloudflare issues its certificate when the domain is attached, which can take a few minutes.',
+  'customDomainCheck.availableCertificateUnknown':
+    '{{hostname}} is free to attach to {{worker}}. Setup could not read the certificate status.',
+  'customDomainCheck.attachedElsewhere':
+    '{{hostname}} is attached to another Worker ({{other}}), so attaching it to {{worker}} is likely to fail. Detach it from {{other}} in the Cloudflare dashboard first, or use another hostname.',
+  'customDomainCheck.configConflict':
+    'The configuration gives {{hostname}} to both {{worker}} and {{other}}. A hostname can be the custom domain of one Worker only, so one of the two deployments is likely to fail. Give them different hostnames.',
+  'customDomainCheck.dnsConflict':
+    '{{hostname}} already has DNS records ({{types}}) that are not a Worker custom domain, so attaching it to {{worker}} is likely to fail. Setup does not replace them: remove them in the Cloudflare dashboard first, or use another hostname.',
+  'customDomainCheck.zoneNotFound':
+    'No zone for {{hostname}} was found in this Cloudflare account, so it cannot be attached to {{worker}}. Add the domain to this account first.',
+  'customDomainCheck.zoneNotActive':
+    'The zone {{zone}} is not active yet, so {{hostname}} cannot serve {{worker}}. Finish switching the name servers first.',
+  'customDomainCheck.forbidden':
+    'The signed-in Cloudflare credential may not read the zone, its DNS records or Worker domains, so setup could not check {{hostname}}.',
+  'customDomainCheck.notSignedIn':
+    'Setup is not signed in to Cloudflare, so it could not check {{hostname}}.',
+  'customDomainCheck.unavailable':
+    'Setup could not check {{hostname}} with Cloudflare. The deployment continues.',
+  'customDomainCheck.unavailableDetail':
+    'Setup could not check {{hostname}} with Cloudflare ({{detail}}). The deployment continues.',
   'web.envDetail.emailCloudflareFromHint':
     'When using Cloudflare Email Service, the address must belong to a domain onboarded in Cloudflare.',
   'web.envDetail.emailCloudflareSettingsLink': 'Cloudflare Email Routing settings',

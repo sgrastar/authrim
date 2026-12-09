@@ -130,6 +130,15 @@ is in another account or at another DNS provider, or the credential lacks the pe
 the status and the dashboard step stays manual. Setup never removes a sending domain, because
 several environments often share one From domain.
 
+### Custom domain check
+
+Before a deployment or an update, setup checks every hostname it is about to attach to a Worker as
+a custom domain (the Router's API host, and the Login UI and Admin UI hosts). It reports whether the
+zone is in the signed-in account and active, whether the hostname already belongs to another Worker
+or has DNS records of its own, and whether an edge certificate covers it. The check only reads: it
+never creates a zone and never replaces a DNS record, and it never stops a deployment. `update
+--dry-run` shows it too.
+
 ## npm launcher and source handoff
 
 The npm package is a standalone launcher. It does not install Authrim Worker or shared-library

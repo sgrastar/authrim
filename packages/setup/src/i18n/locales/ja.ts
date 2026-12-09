@@ -1296,6 +1296,40 @@ const ja: Translations = {
   'emailSendingDomain.checking': '送信ドメインを確認しています...',
   'emailSendingDomain.limits': '送信上限: {{unit}}あたり {{quota}} 通。受信者モード: {{mode}}。',
   'emailSendingDomain.limitsModeOnly': '受信者モード: {{mode}}。',
+  'customDomainCheck.checking': 'カスタムドメインを確認しています...',
+  'customDomainCheck.attached': '{{hostname}} は {{worker}} に接続済みで、証明書も有効です。',
+  'customDomainCheck.attachedCertificatePending':
+    '{{hostname}} は {{worker}} に接続済みですが、証明書がまだ有効になっていません。Cloudflare の発行が終わるまで、HTTPS の警告が出ることがあります。',
+  'customDomainCheck.attachedCertificateMissing':
+    '{{hostname}} は {{worker}} に接続済みですが、このホスト名を含むエッジ証明書がありません。Cloudflare ダッシュボードで、ゾーンの SSL/TLS > エッジ証明書を確認してください。',
+  'customDomainCheck.attachedCertificateUnknown':
+    '{{hostname}} は {{worker}} に接続済みです。証明書の状態は読み取れませんでした。',
+  'customDomainCheck.available':
+    '{{hostname}} は {{worker}} に接続できます。有効な証明書がすでにこのホスト名を含んでいます。',
+  'customDomainCheck.availableCertificatePending':
+    '{{hostname}} は {{worker}} に接続できます。このホスト名を含む証明書がまだ有効になっていないため、最初は HTTPS の警告が出ることがあります。',
+  'customDomainCheck.availableCertificateOnAttach':
+    '{{hostname}} は {{worker}} に接続できます。証明書は接続時に Cloudflare が発行します。数分かかることがあります。',
+  'customDomainCheck.availableCertificateUnknown':
+    '{{hostname}} は {{worker}} に接続できます。証明書の状態は読み取れませんでした。',
+  'customDomainCheck.attachedElsewhere':
+    '{{hostname}} は別の Worker（{{other}}）に接続されているため、{{worker}} への接続は失敗する可能性が高いです。先に Cloudflare ダッシュボードで {{other}} から外すか、別のホスト名を使ってください。',
+  'customDomainCheck.configConflict':
+    '設定では、{{hostname}} が {{worker}} と {{other}} の両方に割り当てられています。1 つのホスト名をカスタムドメインにできる Worker は 1 つだけなので、どちらかのデプロイは失敗する可能性が高いです。別々のホスト名にしてください。',
+  'customDomainCheck.dnsConflict':
+    '{{hostname}} には、Worker のカスタムドメインではない DNS レコード（{{types}}）がすでにあるため、{{worker}} への接続は失敗する可能性が高いです。セットアップはこれらを置き換えません。先に Cloudflare ダッシュボードで削除するか、別のホスト名を使ってください。',
+  'customDomainCheck.zoneNotFound':
+    '{{hostname}} のゾーンがこの Cloudflare アカウントにないため、{{worker}} に接続できません。先にドメインをこのアカウントに追加してください。',
+  'customDomainCheck.zoneNotActive':
+    'ゾーン {{zone}} はまだ有効ではないため、{{hostname}} で {{worker}} を公開できません。先にネームサーバーの切り替えを完了してください。',
+  'customDomainCheck.forbidden':
+    'サインイン中の Cloudflare の認証情報では、ゾーン、DNS レコード、または Worker のドメインを読み取れないため、{{hostname}} を確認できませんでした。',
+  'customDomainCheck.notSignedIn':
+    'セットアップが Cloudflare にサインインしていないため、{{hostname}} を確認できませんでした。',
+  'customDomainCheck.unavailable':
+    'セットアップは Cloudflare で {{hostname}} を確認できませんでした。デプロイは続行します。',
+  'customDomainCheck.unavailableDetail':
+    'セットアップは Cloudflare で {{hostname}} を確認できませんでした（{{detail}}）。デプロイは続行します。',
   'web.envDetail.emailCloudflareFromHint':
     'Cloudflare Email Service を使用する場合、オンボード済みのドメインのアドレスである必要があります。',
   'web.envDetail.emailCloudflareSettingsLink': 'Cloudflare Email Routing 設定',
