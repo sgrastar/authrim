@@ -102,6 +102,6 @@ export default ts.config(
 		}
 	},
 	{
-		ignores: ['build/', '.svelte-kit/', 'dist/', 'storybook-static/', '!.storybook']
+		ignores: ['build/', 'build-node/', '.svelte-kit/', 'dist/', 'storybook-static/', '!.storybook']
 	}
 );
