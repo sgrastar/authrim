@@ -91,6 +91,7 @@
     "@modelcontextprotocol/conformance": "0.1.16",
     "@types/node": "^20.19.25",
     "typescript": "^6.0.3",
-    "vitest": "^4.1.12"
+    "vitest": "^4.1.12",
+    "wrangler": "^4.171.1"
   }
 }

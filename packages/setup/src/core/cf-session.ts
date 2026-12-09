@@ -780,7 +780,14 @@ export function retainCfSession(): void {
 }
 
 /** Top-level commands that never reach Cloudflare: local config, source download, local dev, AWS. */
-const NO_CLOUDFLARE_COMMANDS = new Set(['config', 'download', 'local', 'aws']);
+const NO_CLOUDFLARE_COMMANDS = new Set([
+  'config',
+  'download',
+  'local',
+  'aws',
+  // Reads and writes the environment's lock only.
+  'worker-deploy-tool',
+]);
 
 /**
  * Whether a CLI command may call Cloudflare and so needs the session (the CLI's preAction).

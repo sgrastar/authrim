@@ -77,4 +77,39 @@ describe('saveMasterWranglerConfigs when a setting has no cf form', () => {
       '  ar-discovery: cf configuration not written (cf_config_duplicate_binding:DB)'
     );
   });
+
+  it('fails the generation for an environment that deploys with cf', async () => {
+    const { saveMasterWranglerConfigs, getMasterCfConfigPath } =
+      await import('../core/wrangler-sync.js');
+    dir = await mkdtemp(join(tmpdir(), 'authrim-cf-config-'));
+    const config = createArchiveTestConfig('test');
+    config.components.adminUi = false;
+    selectScheduledArchive(config);
+    const envPaths = getEnvironmentPaths({ baseDir: dir, env: 'test' });
+    await mkdir(envPaths.wrangler, { recursive: true });
+    await writeFile(
+      envPaths.lock,
+      JSON.stringify({
+        version: '1.0.0',
+        env: 'test',
+        createdAt: '2026-12-10T00:00:00.000Z',
+        d1: {},
+        kv: {},
+        workerDeploy: { tool: 'cf', switchedAt: '2026-12-10T00:00:00.000Z' },
+      })
+    );
+    const cfPath = getMasterCfConfigPath(envPaths, 'ar-discovery');
+    await writeFile(cfPath, '{"stale":true}\n');
+
+    const result = await saveMasterWranglerConfigs(
+      config,
+      archiveResourceIds(config, { d1: {}, kv: {} }),
+      { baseDir: dir, env: 'test', validateCapabilities: false, components: ['ar-discovery'] }
+    );
+
+    expect(result.success).toBe(false);
+    expect(result.errors).toEqual(['ar-discovery: cf_config_duplicate_binding:DB']);
+    // The earlier copy is gone either way: it would name another TOML than the one just written.
+    expect(existsSync(cfPath)).toBe(false);
+  });
 });

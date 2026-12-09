@@ -392,6 +392,7 @@ describe('commandUsesCloudflare', () => {
   it('skips local-only commands and the init plan', () => {
     expect(commandUsesCloudflare(['config'], {})).toBe(false);
     expect(commandUsesCloudflare(['download'], {})).toBe(false);
+    expect(commandUsesCloudflare(['worker-deploy-tool'], { use: 'cf' })).toBe(false);
     expect(commandUsesCloudflare(['init'], { dryRun: true })).toBe(false);
     expect(commandUsesCloudflare(['local', 'init'], {})).toBe(false);
     expect(commandUsesCloudflare(['local', 'up'], {})).toBe(false);

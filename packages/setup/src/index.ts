@@ -40,6 +40,7 @@ import { registerAwsCommands } from './cli/commands/aws.js';
 import { registerReplicationCommands } from './cli/commands/replication.js';
 import { recoverInitialD1Command } from './cli/commands/recover-initial-d1.js';
 import { recoverAbsentQueueCommand } from './cli/commands/recover-absent-queue.js';
+import { workerDeployToolCommand } from './cli/commands/worker-deploy-tool.js';
 import {
   resolveApiBaseUrlCandidates,
   resolveAdminUiEntryUrl,
@@ -156,6 +157,15 @@ program
   .requiredOption('--env <name>', 'Environment name')
   .requiredOption('--binding <name>', 'Queue binding recorded by the provisioning attempt')
   .action(recoverAbsentQueueCommand);
+
+program
+  .command('worker-deploy-tool')
+  .description(
+    'Show or choose the CLI (wrangler or cf) that deploys the core Workers of a deployed environment'
+  )
+  .requiredOption('--env <name>', 'Environment name')
+  .option('--use <tool>', 'Record "cf" or "wrangler"; nothing is deployed')
+  .action(workerDeployToolCommand);
 
 program
   .command('update')

@@ -21,6 +21,7 @@ import { serializeCfProjectConfig } from './cf-worker-config.js';
 import type { AuthrimConfig } from './config.js';
 import { getEnabledComponents, WORKER_COMPONENTS, type WorkerComponent } from './naming.js';
 import { getWorkersSubdomain } from './cloudflare.js';
+import { loadLockFileAuto, workerDeployToolOfLock } from './lock.js';
 import {
   loadWorkerCapabilityManifests,
   validateGeneratedWorkerCapabilities,
@@ -352,6 +353,10 @@ export async function saveMasterWranglerConfigs(
   if (!dryRun) {
     await mkdir(envPaths.wrangler, { recursive: true });
   }
+  // An environment switched to cf deploys from the cf form, so failing to write it is an error
+  // there, reported before anything is deployed.
+  const cfRequired =
+    !dryRun && workerDeployToolOfLock((await loadLockFileAuto(baseDir, env)).lock) === 'cf';
 
   // Get workers.dev subdomain for CORS configuration
   // Workers.dev URLs must be in format: {name}.{subdomain}.workers.dev
@@ -413,17 +418,21 @@ export async function saveMasterWranglerConfigs(
         onProgress?.(`  Would save ${component}.toml`);
       }
       files.push(masterPath);
-      // The same settings in the form the cf CLI deploys from. Kept beside the master TOML; no
-      // deployment reads it yet, so a setting cf cannot express must not fail the generation. A
-      // copy from an earlier run is removed instead of being left to disagree with the TOML.
+      // The same settings in the form the cf CLI deploys from, kept beside the master TOML. Only an
+      // environment switched to cf reads it, so a setting cf cannot express must not fail the
+      // generation for the others. A copy from an earlier run is removed; one that cannot be
+      // removed names another TOML than this one, and a cf deployment refuses it.
       if (!dryRun) {
         const cfConfigPath = getMasterCfConfigPath(envPaths, component);
         try {
-          await writeWranglerFileAtomically(cfConfigPath, serializeCfProjectConfig(wranglerConfig));
+          await writeWranglerFileAtomically(
+            cfConfigPath,
+            serializeCfProjectConfig(wranglerConfig, tomlContent)
+          );
         } catch (error) {
-          // Best effort: nothing reads this file yet, and failing to remove it is no reason to
-          // fail either.
+          // Best effort: failing to remove it is no reason to fail either.
           await rm(cfConfigPath, { force: true }).catch(() => undefined);
+          if (cfRequired) throw error;
           onProgress?.(
             `  ${component}: cf configuration not written (${error instanceof Error ? error.message : String(error)})`
           );

@@ -55,9 +55,17 @@ export async function createManagedWorkerDeployTicket(input: {
   workerName: string;
   packageDir: string;
   configFile?: string;
+  /**
+   * The guard is known to run: Setup wrote the build settings itself (a cf deployment, whose
+   * guard command lives in `wrangler.config.ts`, not in `configFile`). A ticket is always issued.
+   */
+  guardAlwaysRuns?: boolean;
   now?: number;
 }): Promise<ManagedWorkerDeployTicket | undefined> {
-  if (!(await hasManagedWorkerDeployGuard(input.packageDir, input.configFile))) {
+  if (
+    !input.guardAlwaysRuns &&
+    !(await hasManagedWorkerDeployGuard(input.packageDir, input.configFile))
+  ) {
     return undefined;
   }
 

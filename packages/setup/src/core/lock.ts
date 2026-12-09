@@ -281,6 +281,11 @@ const TopologyUpdateStateSchema = z.object({
   updatedAt: legacyDatetimeString(),
 });
 
+const WorkerDeploySchema = z.object({
+  tool: z.enum(['wrangler', 'cf']),
+  switchedAt: legacyDatetimeString(),
+});
+
 export const AuthrimLockSchema = z.object({
   version: z.string().default('1.0.0'),
   productVersion: z.string().optional(),
@@ -302,11 +307,25 @@ export const AuthrimLockSchema = z.object({
   pages: z.record(z.string(), PagesResourceEntrySchema).optional(),
   dns: z.partialRecord(DnsOwnershipRoleSchema, DnsOwnershipEntrySchema).optional(),
   workers: z.record(z.string(), WorkerEntrySchema).optional(),
+  /**
+   * The CLI that deploys this environment's core Workers. Absent means Wrangler. Recorded before
+   * the first cf deployment: once cf has deployed a Worker with Durable Objects, Cloudflare
+   * refuses a later `wrangler.toml` deployment of it.
+   */
+  workerDeploy: WorkerDeploySchema.optional(),
   /** Crash-safe ownership evidence for scripts created before deployment health is verified. */
   workerScriptOwnership: z.record(z.string(), WorkerScriptOwnershipCheckpointSchema).optional(),
 });
 
 export type AuthrimLock = z.infer<typeof AuthrimLockSchema>;
+export type WorkerDeployTool = z.infer<typeof WorkerDeploySchema>['tool'];
+
+/** The CLI an environment's lock selects for its core Workers (Wrangler when nothing is recorded). */
+export function workerDeployToolOfLock(
+  lock: Pick<AuthrimLock, 'workerDeploy'> | null | undefined
+): WorkerDeployTool {
+  return lock?.workerDeploy?.tool === 'cf' ? 'cf' : 'wrangler';
+}
 export type ResourceEntry = z.infer<typeof ResourceEntrySchema>;
 export type KVResourceEntry = z.infer<typeof KVResourceEntrySchema>;
 export type WorkerEntry = z.infer<typeof WorkerEntrySchema>;

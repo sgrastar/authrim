@@ -90,6 +90,15 @@ import {
   hasManagedWorkerDeployGuard,
 } from './managed-worker-deploy.js';
 import { checkWranglerStatus } from './wrangler-sync.js';
+import { resolveCfEntry } from './cf-cli.js';
+import {
+  cfWorkerCommandInvocation,
+  readCfWorkerDeployDocument,
+  resolveWorkerDeployTool,
+  stageCfWorkerDeployFiles,
+  type CfWorkerCommand,
+  type WorkerDeployTool,
+} from './cf-worker-deploy.js';
 import { readPrivateFileSecurely, writePrivateFileAtomically } from './atomic-file.js';
 import { assertVcCaFilesConsistent } from './vc-issuing-ca.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
@@ -1885,15 +1894,26 @@ function getConfigArgs(options: DeployOptions): string[] {
   return ['--config', options.configFile ?? 'wrangler.toml'];
 }
 
-function getVarArgs(component: WorkerComponent, options: DeployOptions): string[] {
+/** Variables this deployment replaces: `--var` for Wrangler, written into the document for cf. */
+function getVarOverrides(
+  component: WorkerComponent,
+  options: DeployOptions
+): Readonly<Record<string, string>> | undefined {
   const vars = options.varsByComponent?.[component];
   if (!vars) {
-    return [];
+    return undefined;
   }
   // The cold place was verified against the lock; a CLI override would replace it afterwards.
   if (Object.keys(vars).some((name) => name.startsWith('AUTHRIM_LOG_ARCHIVE_COLD_')))
     throw new Error('log_archive_cold_identity_var_override_refused');
-  return Object.entries(vars).flatMap(([name, value]) => ['--var', `${name}:${value}`]);
+  return vars;
+}
+
+function getVarArgs(component: WorkerComponent, options: DeployOptions): string[] {
+  return Object.entries(getVarOverrides(component, options) ?? {}).flatMap(([name, value]) => [
+    '--var',
+    `${name}:${value}`,
+  ]);
 }
 
 function generatedWorkerLogArchiveCold(
@@ -2000,13 +2020,127 @@ async function createTemporarySecretFile(
   }
 }
 
+/**
+ * For an environment switched to cf: every Worker of this run must have a cf document generated
+ * with its current wrangler.toml, and the pinned cf must be installed. Checked for all of them
+ * before the first one is deployed, so a Worker cf cannot express stops the run while nothing has
+ * changed, instead of leaving the environment half deployed.
+ */
+async function assertCfWorkerDeployInputs(
+  options: DeployOptions,
+  components: readonly WorkerComponent[]
+): Promise<void> {
+  if (components.length === 0 || (await resolveWorkerDeployTool(options)) !== 'cf') return;
+  resolveCfEntry();
+  const failures: string[] = [];
+  for (const component of components) {
+    try {
+      await readCfWorkerDeployDocument({ rootDir: options.rootDir, env: options.env, component });
+    } catch (error) {
+      failures.push(error instanceof Error ? error.message : String(error));
+    }
+  }
+  if (failures.length > 0) throw new Error(`cf_worker_deploy_not_ready:${failures.join(',')}`);
+}
+
+/** Start cf for a Worker command, with the pinned version and Setup's defaults for a cf child. */
+function runCfWorkerCommand(
+  context: WorkerDeploymentContext,
+  options: DeployOptions,
+  command: CfWorkerCommand,
+  env: Readonly<Record<string, string>>
+) {
+  const cf = cfWorkerCommandInvocation(options.env, command, env);
+  return execa(cf.file, cf.args, {
+    cwd: context.packageDir,
+    reject: true,
+    cancelSignal: options.signal,
+    env: cf.env,
+    extendEnv: false,
+    // A confirmation prompt stops at once instead of waiting for an answer nobody gives.
+    stdin: 'ignore',
+  });
+}
+
+/** Upload the Worker and activate it (`deploy`) or keep it inactive (`versions upload`). */
+function runWorkerUploadCommand(
+  wranglerCommand: 'deploy' | 'versions upload',
+  tool: WorkerDeployTool,
+  context: WorkerDeploymentContext,
+  options: DeployOptions,
+  secretFile: TemporarySecretFile | undefined,
+  env: Readonly<Record<string, string>>
+) {
+  if (tool === 'cf') {
+    // The environment, the variables and the bundling flags are in the files Setup staged.
+    return runCfWorkerCommand(
+      context,
+      options,
+      {
+        kind: wranglerCommand === 'deploy' ? 'deploy' : 'versions create',
+        secretsFile: secretFile?.path,
+      },
+      env
+    );
+  }
+  return execa(
+    'pnpm',
+    [
+      'exec',
+      'wrangler',
+      ...wranglerCommand.split(' '),
+      ...WORKER_BUNDLE_UPLOAD_ARGS,
+      ...getConfigArgs(options),
+      '--env',
+      options.env,
+      ...getVarArgs(context.component, options),
+      ...(secretFile ? ['--secrets-file', secretFile.path] : []),
+    ],
+    { cwd: context.packageDir, reject: true, cancelSignal: options.signal, env }
+  );
+}
+
+/** Apply (or, as a dry run, only check) the Worker's routes, custom domains and cron triggers. */
+async function runWorkerTriggersCommand(
+  context: WorkerDeploymentContext,
+  options: DeployOptions,
+  dryRun: boolean
+): Promise<unknown> {
+  if ((await resolveWorkerDeployTool(options)) === 'cf') {
+    // cf builds the Worker to read its triggers, so the build guard needs a ticket here as well.
+    return runManagedWranglerBuild(context, options, 'deploy', (managedEnv) =>
+      runCfWorkerCommand(context, options, { kind: 'triggers deploy', dryRun }, managedEnv)
+    );
+  }
+  return execa(
+    'pnpm',
+    [
+      'exec',
+      'wrangler',
+      'triggers',
+      'deploy',
+      ...(dryRun ? ['--dry-run'] : []),
+      ...getConfigArgs(options),
+      '--env',
+      options.env,
+    ],
+    { cwd: context.packageDir, reject: true, cancelSignal: options.signal }
+  );
+}
+
 async function runManagedWranglerBuild<T>(
   context: WorkerDeploymentContext,
   options: DeployOptions,
   wranglerCommand: 'deploy' | 'versions upload',
-  operation: (managedEnv: Readonly<Record<string, string>>) => Promise<T>
+  operation: (managedEnv: Readonly<Record<string, string>>, tool: WorkerDeployTool) => Promise<T>
 ): Promise<T> {
   await assertDeployConfigLockProof(options);
+  const tool = await resolveWorkerDeployTool(options);
+  // cf has no `--config`: it always reads the package's own configuration. The bootstrap
+  // configurations of a first deployment are not converted yet.
+  if (tool === 'cf' && options.configFile) {
+    throw new Error(`cf_worker_deploy_config_file_unsupported:${context.component}`);
+  }
   const managedEnvironmentExists = existsSync(
     join(options.rootDir, '.authrim', options.env, 'config.json')
   );
@@ -2021,24 +2155,39 @@ async function runManagedWranglerBuild<T>(
       throw new Error(`managed_worker_deploy_config_mismatch:${context.component}`);
     }
   }
+  // Written right before use, under the same workspace lock as the package's wrangler.toml.
+  const cfConfigFile =
+    tool === 'cf'
+      ? (
+          await stageCfWorkerDeployFiles({
+            rootDir: options.rootDir,
+            env: options.env,
+            component: context.component,
+            packageDir: context.packageDir,
+            vars: getVarOverrides(context.component, options),
+          })
+        ).configFile
+      : undefined;
   const ticket = await createManagedWorkerDeployTicket({
-    wranglerCommand,
+    // A cf build always runs as Wrangler's `deploy`, whichever cf command started it.
+    wranglerCommand: tool === 'cf' ? 'deploy' : wranglerCommand,
     component: context.component,
     environment: options.env,
     workerName: context.workerName,
     packageDir: context.packageDir,
-    configFile: options.configFile,
+    configFile: cfConfigFile ?? options.configFile,
+    guardAlwaysRuns: tool === 'cf',
   });
   if (!ticket) {
     await assertDeployConfigLockProof(options);
-    const result = await operation({});
+    const result = await operation({}, tool);
     await assertDeployConfigLockProofAfterMutation(options);
     return result;
   }
 
   try {
     await assertDeployConfigLockProof(options);
-    const result = await operation(ticket.env);
+    const result = await operation(ticket.env, tool);
     await assertDeployConfigLockProofAfterMutation(options);
     await ticket.assertConsumed();
     return result;
@@ -2227,32 +2376,20 @@ async function deployWorkerDirectUntimed(
         let commandError: unknown;
         try {
           const result = await runAuthorizedWorkerMutation(context, options, throttle, () =>
-            runManagedWranglerBuild(context, options, 'deploy', async (managedEnv) => {
+            runManagedWranglerBuild(context, options, 'deploy', async (managedEnv, tool) => {
               try {
-                const deployed = await execa(
-                  'pnpm',
-                  [
-                    'exec',
-                    'wrangler',
-                    'deploy',
-                    ...WORKER_BUNDLE_UPLOAD_ARGS,
-                    ...getConfigArgs(options),
-                    '--env',
-                    options.env,
-                    ...getVarArgs(context.component, options),
-                    ...(secretFile ? ['--secrets-file', secretFile.path] : []),
-                  ],
+                const deployed = await runWorkerUploadCommand(
+                  'deploy',
+                  tool,
+                  context,
+                  options,
+                  secretFile,
                   {
-                    cwd: context.packageDir,
-                    reject: true,
-                    cancelSignal: options.signal,
-                    env: {
-                      ...managedEnv,
-                      WRANGLER_OUTPUT_FILE_DIRECTORY: outputDirectory,
-                      // Post-upload recovery reads Wrangler's `Uploaded <worker>` line, which a
-                      // parent WRANGLER_LOG=warn would suppress.
-                      WRANGLER_LOG: 'log',
-                    },
+                    ...managedEnv,
+                    WRANGLER_OUTPUT_FILE_DIRECTORY: outputDirectory!,
+                    // Post-upload recovery reads Wrangler's `Uploaded <worker>` line, which a
+                    // parent WRANGLER_LOG=warn would suppress.
+                    WRANGLER_LOG: 'log',
                   }
                 );
                 // Wrangler deploy is atomic: once the command returns, its version may already
@@ -2452,31 +2589,11 @@ async function uploadWorkerVersionUntimed(
       throttle,
       () =>
         runAuthorizedWorkerMutation(context, options, throttle, () =>
-          runManagedWranglerBuild(context, options, 'versions upload', (managedEnv) =>
-            execa(
-              'pnpm',
-              [
-                'exec',
-                'wrangler',
-                'versions',
-                'upload',
-                ...WORKER_BUNDLE_UPLOAD_ARGS,
-                ...getConfigArgs(options),
-                '--env',
-                options.env,
-                ...getVarArgs(context.component, options),
-                ...(secretFile ? ['--secrets-file', secretFile.path] : []),
-              ],
-              {
-                cwd: context.packageDir,
-                reject: true,
-                cancelSignal: options.signal,
-                env: {
-                  ...managedEnv,
-                  WRANGLER_OUTPUT_FILE_DIRECTORY: outputDirectory,
-                },
-              }
-            )
+          runManagedWranglerBuild(context, options, 'versions upload', (managedEnv, tool) =>
+            runWorkerUploadCommand('versions upload', tool, context, options, secretFile, {
+              ...managedEnv,
+              WRANGLER_OUTPUT_FILE_DIRECTORY: outputDirectory!,
+            })
           )
         )
     );
@@ -2524,20 +2641,7 @@ async function validateWorkerTriggersUntimed(
     options,
     throttle,
     async () => {
-      await execa(
-        'pnpm',
-        [
-          'exec',
-          'wrangler',
-          'triggers',
-          'deploy',
-          '--dry-run',
-          ...getConfigArgs(options),
-          '--env',
-          options.env,
-        ],
-        { cwd: context.packageDir, reject: true, cancelSignal: options.signal }
-      );
+      await runWorkerTriggersCommand(context, options, true);
     }
   );
 }
@@ -2551,11 +2655,7 @@ async function applyWorkerTriggersUntimed(
 ): Promise<void> {
   await runWithAdaptiveRetry(`Applying triggers for ${context.workerName}`, options, throttle, () =>
     runAuthorizedWorkerMutation(context, options, throttle, () =>
-      execa(
-        'pnpm',
-        ['exec', 'wrangler', 'triggers', 'deploy', ...getConfigArgs(options), '--env', options.env],
-        { cwd: context.packageDir, reject: true, cancelSignal: options.signal }
-      )
+      runWorkerTriggersCommand(context, options, false)
     )
   );
 }
@@ -2824,6 +2924,7 @@ async function findComponentsWithPendingMigrations(
         workerName,
         ...(hintedAccountId ? { accountId: hintedAccountId } : {}),
       }));
+  const tool = candidates.length > 0 ? await resolveWorkerDeployTool(options) : 'wrangler';
   const statuses = await runBoundedPool(
     candidates,
     throttle,
@@ -2834,10 +2935,14 @@ async function findComponentsWithPendingMigrations(
           await readFile(resolve(context.packageDir, options.configFile ?? 'wrangler.toml'), 'utf8')
         );
         if (configTags.length === 0) return 'none';
-        return classifyDurableObjectMigrations(
+        const status = classifyDurableObjectMigrations(
           configTags,
           await readState(context.workerName, accountId)
         );
+        // cf declares the classes instead of replaying tagged migrations, and a script it
+        // deployed keeps no tag. The tag cannot tell whether a class is new, so the Worker that
+        // owns the classes goes first.
+        return tool === 'cf' && status === 'current' ? 'pending' : status;
       } catch (error) {
         options.onProgress?.(
           `Could not read the deployed Durable Object migration tag of ${context.workerName} ` +
@@ -3962,6 +4067,7 @@ async function deployAllUntimed(
     if (options.dryRun) await assertLogArchiveDeploymentState(options, components);
     else await assertRequiredWorkerSecrets(options, components);
   }
+  await assertCfWorkerDeployInputs(options, components);
   const strategy = resolveDeploymentStrategy(options, components);
   const controlBootstrapConfig = initialControlBootstrapConfig(options, components, strategy);
   if (
