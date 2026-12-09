@@ -183,6 +183,9 @@ function snapshotIds(table: IcebergLoadedTable): string[] {
     throw new Error('log_iceberg_gc_snapshot_inventory_invalid');
   return ids;
 }
+/** Snapshots removed by one expiry commit. The metadata job repeats the expire phase while a
+ * commit is full. */
+const SNAPSHOT_EXPIRY_BATCH = 128;
 function output(state: GcState, complete = false, retiredOperationIds?: string[]): Result {
   const proofJson = JSON.stringify(state);
   if (new TextEncoder().encode(proofJson).byteLength > 128 * 1024)
@@ -622,6 +625,12 @@ async function runPhysicalArchiveRemovalStep(
     return output(state);
   }
   delete state.reason;
+  if (state.discoveredSnapshots) {
+    // An expired snapshot needs no record: it can neither be expired again nor be unseen. Without
+    // this the list only grows (every barrier adds one) until the receipt can no longer be parsed.
+    const present = new Set(snapshotIds(table));
+    state.discoveredSnapshots = state.discoveredSnapshots.filter((id) => present.has(id));
+  }
   if (state.phase === 'complete') {
     if (state.catalogSignature === (await signature(table)))
       return output(state, input.logicalVerified);
@@ -1056,15 +1065,29 @@ async function runPhysicalArchiveRemovalStep(
   if (state.phase === 'expire') {
     const anchors = await advanceAnchor(ports, input, table);
     await assertFence();
-    await lifecycle().expireSnapshots(
+    const holds = await otherSnapshotHolds(ports, input, table);
+    // The metadata job owns the inventory of committed paths, so it may only expire snapshots it
+    // has inventoried: a snapshot appended since discovery waits for the next discovery pass.
+    const metadataJob = input.retention?.metadata === true;
+    const uninventoried = metadataJob
+      ? snapshotIds(table).filter((id) => !(state.discoveredSnapshots ?? []).includes(id))
+      : [];
+    const expired = await lifecycle().expireSnapshots(
       Date.now() + 1,
       anchors,
-      128,
-      await otherSnapshotHolds(ports, input, table)
+      SNAPSHOT_EXPIRY_BATCH,
+      [...new Set([...holds, ...uninventoried])]
     );
     await assertFence();
     table = await ports.catalog.loadTable();
     await validateLogIcebergTable(config, table);
+    if (metadataJob && expired >= SNAPSHOT_EXPIRY_BATCH) {
+      // A full batch means more inventoried snapshots may be eligible. Drain them before the
+      // reference scan: that scan walks every remaining snapshot, so leaving a backlog in place
+      // makes each artifact chunk pay for the whole backlog and the table never catches up.
+      state.catalogSignature = await signature(table);
+      return output(state);
+    }
     state.phase = 'references';
     state.snapshots = snapshotIds(table);
     state.snapshotIndex = 0;
