@@ -21,6 +21,7 @@ test('the function runs the adapter-node server behind the pinned Web Adapter la
   assert.equal(variables.AWS_LAMBDA_EXEC_WRAPPER, '/opt/bootstrap');
   assert.equal(variables.AWS_LWA_PORT, variables.PORT);
   assert.equal(variables.HOST, '127.0.0.1');
+  assert.equal(variables.AWS_LWA_HOST, '127.0.0.1');
   assert.equal(variables.BODY_SIZE_LIMIT, '6M');
   assert.equal(variables.AWS_LWA_READINESS_CHECK_PATH, '/admin/login');
   assert.equal(fn.Code.S3ObjectVersion.Ref, 'ConsoleArtifactObjectVersion');
@@ -43,13 +44,110 @@ test('required environment keys are present and the private key is never a varia
   assert.ok(!body.includes('{{resolve:'));
 });
 
-test('ORIGIN falls back to the API endpoint without a circular dependency', () => {
+test('ORIGIN falls back to the distribution domain without a circular dependency', () => {
   assert.deepEqual(variables.ORIGIN['Fn::If'], [
     'HasConsoleOrigin',
     { Ref: 'ConsoleOrigin' },
-    { 'Fn::GetAtt': ['ConsoleApi', 'ApiEndpoint'] },
+    { 'Fn::Sub': 'https://${ConsoleDistribution.DomainName}' },
   ]);
   assert.ok(!JSON.stringify(resources.ConsoleApi).includes('ConsoleFunction'));
+  const distribution = JSON.stringify(resources.ConsoleDistribution);
+  assert.ok(!distribution.includes('ConsoleFunction'));
+  assert.ok(!distribution.includes('ConsoleIntegration'));
+  assert.ok(distribution.includes('ConsoleApi'));
+});
+
+const distributionConfig = resources.ConsoleDistribution.Properties.DistributionConfig;
+const managed = template.Mappings.ManagedPolicies.Ids;
+
+test('the static bucket is private, encrypted and retained', () => {
+  const bucket = resources.StaticBucket;
+  assert.equal(bucket.DeletionPolicy, 'Retain');
+  assert.equal(bucket.UpdateReplacePolicy, 'Retain');
+  assert.equal(bucket.Properties.BucketName, undefined);
+  assert.deepEqual(bucket.Properties.PublicAccessBlockConfiguration, {
+    BlockPublicAcls: true,
+    BlockPublicPolicy: true,
+    IgnorePublicAcls: true,
+    RestrictPublicBuckets: true,
+  });
+  assert.equal(
+    bucket.Properties.BucketEncryption.ServerSideEncryptionConfiguration[0]
+      .ServerSideEncryptionByDefault.SSEAlgorithm,
+    'AES256'
+  );
+  assert.equal(bucket.Properties.OwnershipControls.Rules[0].ObjectOwnership, 'BucketOwnerEnforced');
+  const control = resources.StaticOriginAccessControl.Properties.OriginAccessControlConfig;
+  assert.equal(control.OriginAccessControlOriginType, 's3');
+  assert.equal(control.SigningProtocol, 'sigv4');
+  assert.equal(control.SigningBehavior, 'always');
+});
+
+test('the bucket policy admits only this distribution and requires TLS', () => {
+  const [allow, deny] = resources.StaticBucketPolicy.Properties.PolicyDocument.Statement;
+  assert.equal(allow.Effect, 'Allow');
+  assert.deepEqual(allow.Principal, { Service: 'cloudfront.amazonaws.com' });
+  assert.equal(allow.Action, 's3:GetObject');
+  assert.deepEqual(allow.Resource, { 'Fn::Sub': '${StaticBucket.Arn}/*' });
+  assert.equal(
+    allow.Condition.StringEquals['AWS:SourceArn']['Fn::Sub'],
+    'arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${ConsoleDistribution}'
+  );
+  assert.equal(deny.Effect, 'Deny');
+  assert.deepEqual(deny.Condition, { Bool: { 'aws:SecureTransport': 'false' } });
+  assert.equal(resources.StaticBucketPolicy.Properties.PolicyDocument.Statement.length, 2);
+});
+
+test('hashed files go to S3 as GET/HEAD only and everything else to the console', () => {
+  assert.equal(distributionConfig.Enabled, true);
+  assert.equal(distributionConfig.HttpVersion, 'http2and3');
+  assert.equal(distributionConfig.IPV6Enabled, true);
+  assert.equal(distributionConfig.Aliases, undefined);
+  assert.equal(template.Parameters.PriceClass.Default, 'PriceClass_200');
+  assert.deepEqual(template.Parameters.PriceClass.AllowedValues, [
+    'PriceClass_100',
+    'PriceClass_200',
+    'PriceClass_All',
+  ]);
+  const origins = Object.fromEntries(distributionConfig.Origins.map((o) => [o.Id, o]));
+  assert.deepEqual(origins.static.S3OriginConfig, { OriginAccessIdentity: '' });
+  assert.deepEqual(origins.static.OriginPath, { Ref: 'StaticAssetsPrefix' });
+  assert.deepEqual(origins.static.DomainName, {
+    'Fn::GetAtt': ['StaticBucket', 'RegionalDomainName'],
+  });
+  assert.equal(origins.console.CustomOriginConfig.OriginProtocolPolicy, 'https-only');
+  assert.deepEqual(origins.console.CustomOriginConfig.OriginSSLProtocols, ['TLSv1.2']);
+  assert.equal(origins.console.CustomOriginConfig.OriginReadTimeout, 30);
+
+  assert.equal(distributionConfig.CacheBehaviors.length, 1);
+  const [immutable] = distributionConfig.CacheBehaviors;
+  assert.equal(immutable.PathPattern, '/_authrim_admin/immutable/*');
+  assert.equal(immutable.TargetOriginId, 'static');
+  assert.deepEqual(immutable.AllowedMethods, ['GET', 'HEAD']);
+  assert.equal(immutable.Compress, true);
+  assert.equal(immutable.ViewerProtocolPolicy, 'redirect-to-https');
+  assert.equal(immutable.CachePolicyId['Fn::FindInMap'][2], 'CachingOptimized');
+  assert.equal(managed.CachingOptimized, '658327ea-f89d-4fab-a63d-7e88639e58f6');
+  const headers = resources.StaticResponseHeadersPolicy.Properties.ResponseHeadersPolicyConfig;
+  assert.equal(headers.CustomHeadersConfig, undefined);
+  assert.equal(headers.SecurityHeadersConfig.ContentTypeOptions.Override, true);
+});
+
+test('the default behavior never caches and never forwards Host to API Gateway', () => {
+  const behavior = distributionConfig.DefaultCacheBehavior;
+  assert.equal(behavior.TargetOriginId, 'console');
+  assert.equal(behavior.AllowedMethods.length, 7);
+  assert.equal(behavior.Compress, true);
+  assert.equal(behavior.ViewerProtocolPolicy, 'redirect-to-https');
+  assert.equal(behavior.CachePolicyId['Fn::FindInMap'][2], 'CachingDisabled');
+  assert.equal(behavior.OriginRequestPolicyId['Fn::FindInMap'][2], 'AllViewerExceptHostHeader');
+  assert.equal(managed.CachingDisabled, '4135ea2d-6df8-44a3-9df3-4b5a84be39ad');
+  assert.equal(managed.AllViewerExceptHostHeader, 'b689b0a8-53d0-40ab-baf2-68738e2966ac');
+});
+
+test('reserved concurrency defaults to 20', () => {
+  assert.equal(template.Parameters.ReservedConcurrency.Default, 20);
+  assert.equal(fn.ReservedConcurrentExecutions.Ref, 'ReservedConcurrency');
 });
 
 test('the role only logs and reads the version-pinned secret', () => {
@@ -127,6 +225,10 @@ test('outputs expose the API, the effective origin and the function', () => {
     'ApiId',
     'ConsoleFunctionArn',
     'ConsoleOrigin',
+    'DistributionDomainName',
+    'DistributionId',
+    'StaticAssetsPrefix',
+    'StaticBucketName',
   ]);
 });
 
@@ -136,4 +238,80 @@ test('the code object version is pinned without restricting the opaque S3 versio
   assert.equal(version.Default, undefined);
   assert.equal(version.MinLength, 1);
   assert.equal(version.MaxLength, 1024);
+});
+
+test('the static origin and behavior are wired to the access control and the headers policy', () => {
+  const origin = distributionConfig.Origins.find((entry) => entry.Id === 'static');
+  assert.deepEqual(origin.OriginAccessControlId, {
+    'Fn::GetAtt': ['StaticOriginAccessControl', 'Id'],
+  });
+  assert.equal(origin.S3OriginConfig.OriginAccessIdentity, '');
+  const behavior = distributionConfig.CacheBehaviors.find(
+    (entry) => entry.TargetOriginId === 'static'
+  );
+  assert.deepEqual(behavior.ResponseHeadersPolicyId, { Ref: 'StaticResponseHeadersPolicy' });
+  const policy = resources.StaticResponseHeadersPolicy.Properties.ResponseHeadersPolicyConfig;
+  // Error responses get the policy too, so a long Cache-Control must never be set here.
+  assert.equal(policy.CustomHeadersConfig, undefined);
+  assert.equal(policy.SecurityHeadersConfig.ContentTypeOptions.Override, true);
+});
+
+function dependenciesOf(resource) {
+  const names = new Set();
+  const visit = (value, key) => {
+    if (typeof value === 'string') {
+      if (key === 'Ref' || key === 'DependsOn') names.add(value);
+      if (key === 'Fn::Sub')
+        for (const match of value.matchAll(/\$\{([A-Za-z0-9]+)(?:\.[A-Za-z0-9.]+)?\}/gu))
+          names.add(match[1]);
+      return;
+    }
+    if (Array.isArray(value)) {
+      if (key === 'Fn::GetAtt' && typeof value[0] === 'string') names.add(value[0]);
+      if (key === 'DependsOn') for (const entry of value) names.add(entry);
+      if (key === 'Fn::Sub' && typeof value[0] === 'string') visit(value[0], 'Fn::Sub');
+      for (const entry of value) if (typeof entry !== 'string') visit(entry, undefined);
+      return;
+    }
+    if (value && typeof value === 'object')
+      for (const [childKey, child] of Object.entries(value)) visit(child, childKey);
+  };
+  visit(resource, undefined);
+  return [...names].filter((name) => name in resources);
+}
+
+function findCycle(graph) {
+  const state = new Map();
+  const walk = (name, path) => {
+    if (state.get(name) === 'done') return undefined;
+    if (state.get(name) === 'open') return [...path.slice(path.indexOf(name)), name];
+    state.set(name, 'open');
+    for (const next of graph[name] ?? []) {
+      const cycle = walk(next, [...path, name]);
+      if (cycle) return cycle;
+    }
+    state.set(name, 'done');
+    return undefined;
+  };
+  for (const name of Object.keys(graph)) {
+    const cycle = walk(name, []);
+    if (cycle) return cycle;
+  }
+  return undefined;
+}
+
+test('the resource dependency graph has no cycle', () => {
+  const graph = Object.fromEntries(
+    Object.entries(resources).map(([name, resource]) => [name, dependenciesOf(resource)])
+  );
+  assert.equal(findCycle(graph), undefined);
+  assert.ok(graph.ConsoleFunction.includes('ConsoleDistribution'));
+  assert.ok(graph.ConsoleDistribution.includes('StaticOriginAccessControl'));
+  // The checker itself must see indirect cycles through DependsOn.
+  assert.deepEqual(
+    findCycle({ ...graph, StaticBucket: [...graph.StaticBucket, 'ConsoleFunction'] })?.includes(
+      'StaticBucket'
+    ),
+    true
+  );
 });

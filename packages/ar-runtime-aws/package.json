@@ -13,7 +13,7 @@
     "package:replication-authority": "node scripts/build.mjs && node scripts/package-replication-authority.mjs",
     "package:lambda": "node scripts/build.mjs && node scripts/package-lambda.mjs",
     "package:browser-sp": "node scripts/build.mjs && node scripts/package-browser-sp.mjs",
-    "package:admin-console": "pnpm --filter @authrim/ar-admin-console run build:node && node scripts/build.mjs && node scripts/package-admin-console.mjs",
+    "package:admin-console": "pnpm -w exec turbo run build --filter=@authrim/ar-runtime-aws^... && pnpm --filter @authrim/ar-admin-console run build:node && node scripts/build.mjs && node scripts/package-admin-console.mjs",
     "package:db-bootstrap": "node scripts/build.mjs && node scripts/package-db-bootstrap.mjs",
     "rehearsal:fixture": "node dist/synthetic-backup-cli.mjs",
     "setup:plan": "node scripts/setup-plan.mjs",
