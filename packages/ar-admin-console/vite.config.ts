@@ -1,4 +1,5 @@
-import adapter from '@sveltejs/adapter-cloudflare';
+import adapterCloudflare from '@sveltejs/adapter-cloudflare';
+import adapterNode from '@sveltejs/adapter-node';
 import { vitePreprocess } from '@sveltejs/vite-plugin-svelte';
 import { sveltekit } from '@sveltejs/kit/vite';
 import { storybookTest } from '@storybook/addon-vitest/vitest-plugin';
@@ -8,6 +9,21 @@ import { defineConfig } from 'vite';
 
 const dirname = fileURLToPath(new URL('.', import.meta.url));
 
+// Build target: Cloudflare Workers (default) or a plain Node.js server. Anything else is a typo
+// that would silently ship the wrong artifact, so it fails the build.
+const target = process.env.AUTHRIM_CONSOLE_TARGET || 'cloudflare';
+if (target !== 'cloudflare' && target !== 'node') {
+	throw new Error(
+		`AUTHRIM_CONSOLE_TARGET must be "cloudflare" or "node", got "${process.env.AUTHRIM_CONSOLE_TARGET}"`
+	);
+}
+
+const adapter =
+	target === 'node'
+		? // Separate output directory so the Node build never overwrites the Cloudflare one.
+			adapterNode({ out: 'build-node' })
+		: adapterCloudflare({ routes: { include: ['/*'], exclude: ['<all>'] } });
+
 export default defineConfig({
 	resolve: {
 		alias: process.env.VITEST
@@ -16,7 +32,14 @@ export default defineConfig({
 						new URL('./src/test/cloudflare-workers-stub.ts', import.meta.url)
 					)
 				}
-			: {}
+			: target === 'node'
+				? {
+						// No Worker runtime on Node: serve `env` from process.env instead.
+						'cloudflare:workers': fileURLToPath(
+							new URL('./src/lib/server/node-workers-env.ts', import.meta.url)
+						)
+					}
+				: {}
 	},
 	plugins: [
 		sveltekit({
@@ -26,9 +49,7 @@ export default defineConfig({
 			// asset directory must stay identical.
 			appDir: '_authrim_admin',
 			// Unit and story tests use the existing cloudflare:workers stub, without a local Worker.
-			adapter: process.env.VITEST
-				? undefined
-				: adapter({ routes: { include: ['/*'], exclude: ['<all>'] } })
+			adapter: process.env.VITEST ? undefined : adapter
 		})
 	],
 	logLevel: process.env.CI ? 'warn' : 'info',
