@@ -1,0 +1,358 @@
+import { writeDeploymentArchiveFixture } from './fixtures/log-archive.js';
+import {
+  createFakeWorkersApi,
+  TEST_ACCOUNT_ID,
+  workersApiResult,
+} from './fixtures/cloudflare-workers-api.js';
+import { acquireDeployConfigLock } from '../core/lock.js';
+import { getSecretNamesForWorker } from '../core/secrets.js';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { execa } from 'execa';
+import { setCfEntryForTesting } from '../core/cf-cli.js';
+import { cfConfigSourceDigest } from '../core/cf-worker-config.js';
+import { deployAll as deployAllCore, type DeployOptions } from '../core/deploy.js';
+import type { WorkerScriptOwnershipGuard } from '../core/worker-script-ownership.js';
+
+vi.mock('execa', () => ({ execa: vi.fn() }));
+
+const CF_ENTRY = '/opt/authrim-test/cf/bin/cf';
+const ownership: WorkerScriptOwnershipGuard = {
+  assertBeforeMutation: async () => undefined,
+  checkpointCommittedVersion: async () => undefined,
+  captureAfterMutation: async () => 'test-script-tag',
+  getEvidence: (workerName) => ({ workerName, state: 'owned', tag: 'test-script-tag' }),
+};
+const MIGRATIONS_TOML =
+  '[[migrations]]\ntag = "v1"\nnew_sqlite_classes = [\n  "SessionStore",\n]\n';
+const COMPONENTS = ['ar-lib-core', 'ar-token'] as const;
+const tempDirs: string[] = [];
+
+/** One Worker that owns Durable Objects (always deployed directly) and one that is staged. */
+function createRoot(): string {
+  const dir = mkdtempSync(join(tmpdir(), 'authrim-cf-deploy-test-'));
+  tempDirs.push(dir);
+  for (const component of COMPONENTS) {
+    const packageDir = join(dir, 'packages', component);
+    mkdirSync(packageDir, { recursive: true });
+    writeFileSync(
+      join(packageDir, 'wrangler.toml'),
+      `name = "test-${component}"\n\n${component === 'ar-lib-core' ? MIGRATIONS_TOML : ''}`
+    );
+    writeFileSync(
+      join(packageDir, 'package.json'),
+      JSON.stringify({ name: `@authrim/${component}`, version: '1.0.0' })
+    );
+  }
+  // The workspace install hoists Wrangler to the root; cf wants it in the package.
+  mkdirSync(join(dir, 'node_modules', 'wrangler'), { recursive: true });
+  writeFileSync(
+    join(dir, 'node_modules', 'wrangler', 'package.json'),
+    JSON.stringify({ name: 'wrangler' })
+  );
+  return dir;
+}
+
+/** The cf documents a generation with the current wrangler.toml files leaves in `.authrim`. */
+function writeCfMasters(rootDir: string, components: readonly string[] = COMPONENTS): void {
+  for (const component of components) {
+    const master = join(rootDir, '.authrim', 'test', 'wrangler');
+    writeFileSync(
+      join(master, `${component}.cf.json`),
+      JSON.stringify({
+        worker: { name: `test-${component}`, env: { GENERATED: { type: 'text', value: 'g' } } },
+        generatedFrom: {
+          wranglerTomlSha256: cfConfigSourceDigest(
+            readFileSync(join(master, `${component}.toml`), 'utf8')
+          ),
+        },
+      })
+    );
+  }
+}
+
+function recordWorkerDeployTool(rootDir: string, tool: 'cf' | 'wrangler'): void {
+  const path = join(rootDir, '.authrim', 'test', 'lock.json');
+  const lock = JSON.parse(readFileSync(path, 'utf8'));
+  lock.workerDeploy = { tool, switchedAt: '2026-12-10T00:00:00.000Z' };
+  writeFileSync(path, JSON.stringify(lock));
+}
+
+interface Call {
+  component: string;
+  program: string;
+  command: string;
+  env: Record<string, string | undefined>;
+  options: Record<string, unknown>;
+  /** The package's cf document when the command ran. */
+  document?: { worker: { env: Record<string, unknown> } };
+  stagedFiles: string[];
+}
+
+function installExecaMock(calls: Call[], behavior: { skipGuard?: boolean } = {}): void {
+  const workersApi = createFakeWorkersApi((call) => {
+    if (call.op === 'deployments.list') {
+      const component = call.workerName.replace(/^test-/u, '');
+      return workersApiResult({
+        deployments: [
+          {
+            id: `baseline-${component}`,
+            versions: [{ version_id: `old-${component}`, percentage: 100 }],
+          },
+        ],
+      });
+    }
+    return undefined;
+  });
+  vi.stubEnv('CLOUDFLARE_ACCOUNT_ID', TEST_ACCOUNT_ID);
+  vi.stubEnv('CLOUDFLARE_API_TOKEN', 'test-token');
+  vi.stubGlobal('fetch', workersApi.fetch);
+  vi.mocked(execa).mockImplementation((async (
+    program: string,
+    args: string[],
+    options: { cwd?: unknown; env?: Record<string, string | undefined> } = {}
+  ) => {
+    const cwd = String(options.cwd);
+    const component = basename(cwd);
+    const isCf = args[0] === CF_ENTRY;
+    const words = isCf ? args.slice(1) : args.slice(2);
+    const documentPath = join(cwd, 'cloudflare.test.json');
+    calls.push({
+      component,
+      program: isCf ? 'cf' : `${program} ${args.slice(0, 2).join(' ')}`,
+      command: words.join(' '),
+      env: { ...options.env },
+      options: { ...options },
+      document: existsSync(documentPath)
+        ? JSON.parse(readFileSync(documentPath, 'utf8'))
+        : undefined,
+      stagedFiles: ['cloudflare.config.ts', 'wrangler.config.ts', 'node_modules/wrangler'].filter(
+        (file) => existsSync(join(cwd, file))
+      ),
+    });
+    // The build guard of a real cf build consumes the ticket exactly once.
+    const ticket = options.env?.AUTHRIM_MANAGED_DEPLOY_TICKET;
+    if (ticket && !behavior.skipGuard) {
+      writeFileSync(join(dirname(ticket), 'consumed'), 'x', { flag: 'wx' });
+    }
+    const output = options.env?.WRANGLER_OUTPUT_FILE_DIRECTORY;
+    if (output) {
+      const versionUpload = words.includes('versions');
+      writeFileSync(
+        join(output, 'wrangler-output.ndjson'),
+        `${JSON.stringify({
+          type: versionUpload ? 'version-upload' : 'deploy',
+          version_id: `${versionUpload ? 'new' : 'direct'}-${component}`,
+        })}\n`
+      );
+    }
+    return { exitCode: 0, stdout: '', stderr: '' };
+  }) as never);
+}
+
+async function deployAll(
+  rootDir: string,
+  overrides: Partial<DeployOptions> = {},
+  prepare: (rootDir: string) => void = (dir) => {
+    writeCfMasters(dir);
+    recordWorkerDeployTool(dir, 'cf');
+  }
+) {
+  await writeDeploymentArchiveFixture(rootDir, 'test');
+  prepare(rootDir);
+  const ownershipLock = await acquireDeployConfigLock({
+    baseDir: rootDir,
+    env: 'test',
+    operation: 'test-cf-deploy',
+  });
+  try {
+    return await deployAllCore(
+      {
+        env: 'test',
+        rootDir,
+        deploymentStrategy: 'staged',
+        existingComponents: ['ar-control', 'ar-lib-core', 'ar-token'],
+        lookupHmacSlots: ['A'],
+        listWorkerSecretNames: async (component) =>
+          new Set(getSecretNamesForWorker(component, { logArchive: true })),
+        deployConfigLockProof: ownershipLock.proof,
+        readAvailableDiskBytes: async () => 2 * 1024 * 1024 * 1024,
+        workerScriptOwnership: ownership,
+        readWorkerMigrationState: async () => ({ exists: true, migrationTag: 'v1' }),
+        maxRetries: 1,
+        retryDelayMs: 1,
+        ...overrides,
+      },
+      [...COMPONENTS]
+    );
+  } finally {
+    await ownershipLock.release();
+  }
+}
+
+beforeEach(() => {
+  vi.mocked(execa).mockReset();
+  setCfEntryForTesting(CF_ENTRY);
+});
+
+afterEach(() => {
+  setCfEntryForTesting(null);
+  vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
+  while (tempDirs.length > 0) rmSync(tempDirs.pop()!, { recursive: true, force: true });
+});
+
+describe('deploying the core Workers of an environment switched to cf', () => {
+  it('runs every upload and trigger command through cf, each with its own build ticket', async () => {
+    const rootDir = createRoot();
+    const calls: Call[] = [];
+    installExecaMock(calls);
+
+    const summary = await deployAll(rootDir);
+
+    expect(summary.results.map((result) => [result.component, result.error])).toEqual([
+      ['ar-lib-core', undefined],
+      ['ar-token', undefined],
+    ]);
+    expect(calls.map((call) => `${call.program} | ${call.component} | ${call.command}`)).toEqual([
+      // The Worker that owns the Durable Object classes goes first: a script cf deployed keeps
+      // no migration tag that could show its classes are already there.
+      'cf | ar-lib-core | deploy --mode test --provision=false',
+      'cf | ar-token | workers versions create --mode test',
+      'cf | ar-token | workers triggers deploy --mode test --dry-run',
+      'cf | ar-token | workers triggers deploy --mode test',
+    ]);
+    const tickets = new Set<string | undefined>();
+    for (const call of calls) {
+      expect(call.env).toMatchObject({
+        CF_DELEGATION: '1',
+        AUTHRIM_MANAGED_DEPLOY_COMPONENT: call.component,
+        AUTHRIM_MANAGED_DEPLOY_ENVIRONMENT: 'test',
+        AUTHRIM_MANAGED_DEPLOY_WORKER_NAME: `test-${call.component}`,
+        // What Wrangler reports to the guard for any cf build.
+        AUTHRIM_MANAGED_DEPLOY_WRANGLER_COMMAND: 'deploy',
+      });
+      expect(call.options).toMatchObject({ extendEnv: false, stdin: 'ignore', reject: true });
+      expect(call.stagedFiles).toEqual([
+        'cloudflare.config.ts',
+        'wrangler.config.ts',
+        'node_modules/wrangler',
+      ]);
+      expect(call.document?.worker.env).toEqual({ GENERATED: { type: 'text', value: 'g' } });
+      tickets.add(call.env.AUTHRIM_MANAGED_DEPLOY_TICKET);
+    }
+    expect(tickets.size).toBe(calls.length);
+    expect(tickets.has(undefined)).toBe(false);
+    expect(summary.results.map((result) => result.cloudflareVersionId)).toEqual([
+      'direct-ar-lib-core',
+      'new-ar-token',
+    ]);
+  });
+
+  it('keeps deploying with Wrangler when the lock records nothing', async () => {
+    const rootDir = createRoot();
+    const calls: Call[] = [];
+    installExecaMock(calls);
+
+    const summary = await deployAll(rootDir, {}, () => undefined);
+
+    expect(summary.failedCount).toBe(0);
+    expect(new Set(calls.map((call) => call.program))).toEqual(new Set(['pnpm exec wrangler']));
+    expect(calls.some((call) => call.command.startsWith('versions upload --minify'))).toBe(true);
+    for (const component of COMPONENTS) {
+      expect(existsSync(join(rootDir, 'packages', component, 'cloudflare.config.ts'))).toBe(false);
+    }
+  });
+
+  it('writes the variables this deployment overrides into the document cf reads', async () => {
+    const rootDir = createRoot();
+    const calls: Call[] = [];
+    installExecaMock(calls);
+
+    const summary = await deployAll(rootDir, {
+      varsByComponent: { 'ar-token': { GENERATED: 'replaced', EXTRA: 'x' } },
+    });
+
+    expect(summary.failedCount).toBe(0);
+    const upload = calls.find((call) => call.command.startsWith('workers versions create'));
+    expect(upload?.document?.worker.env).toEqual({
+      GENERATED: { type: 'text', value: 'replaced' },
+      EXTRA: { type: 'text', value: 'x' },
+    });
+    expect(upload?.command).not.toContain('--var');
+    const direct = calls.find((call) => call.command.startsWith('deploy'));
+    expect(direct?.document?.worker.env).toEqual({ GENERATED: { type: 'text', value: 'g' } });
+  });
+
+  it('stops before the first Worker when one of them has no usable cf document', async () => {
+    const rootDir = createRoot();
+    const calls: Call[] = [];
+    installExecaMock(calls);
+
+    await expect(
+      deployAll(rootDir, {}, (dir) => {
+        writeCfMasters(dir, ['ar-lib-core']);
+        recordWorkerDeployTool(dir, 'cf');
+      })
+    ).rejects.toThrow('cf_worker_deploy_not_ready:cf_worker_config_missing:ar-token');
+    expect(calls).toEqual([]);
+  });
+
+  it('refuses a document converted with an older wrangler.toml', async () => {
+    const rootDir = createRoot();
+    const calls: Call[] = [];
+    installExecaMock(calls);
+
+    await expect(
+      deployAll(rootDir, {}, (dir) => {
+        writeCfMasters(dir);
+        recordWorkerDeployTool(dir, 'cf');
+        const master = join(dir, '.authrim', 'test', 'wrangler', 'ar-token.toml');
+        const changed = `${readFileSync(master, 'utf8')}\n# regenerated\n`;
+        writeFileSync(master, changed);
+        writeFileSync(join(dir, 'packages', 'ar-token', 'wrangler.toml'), changed);
+      })
+    ).rejects.toThrow('cf_worker_deploy_not_ready:cf_worker_config_stale:ar-token');
+    expect(calls).toEqual([]);
+  });
+
+  it('fails a Worker whose build did not pass the managed-deploy guard', async () => {
+    const rootDir = createRoot();
+    const calls: Call[] = [];
+    installExecaMock(calls, { skipGuard: true });
+
+    const summary = await deployAll(rootDir);
+
+    // The command returned, so the Worker may be live, but nothing shows the guard checked the
+    // build: the deployment is reported as unverifiable and the run stops there.
+    expect(summary.results[0]).toMatchObject({
+      component: 'ar-lib-core',
+      success: false,
+      error: 'Direct deployment state became unverifiable for test-ar-lib-core',
+    });
+    expect(calls.map((call) => call.command)).toEqual(['deploy --mode test --provision=false']);
+  });
+
+  it('refuses another configuration file, which cf cannot be given', async () => {
+    const rootDir = createRoot();
+    const calls: Call[] = [];
+    installExecaMock(calls);
+    for (const component of COMPONENTS) {
+      writeFileSync(
+        join(rootDir, 'packages', component, 'wrangler.bootstrap.toml'),
+        readFileSync(join(rootDir, 'packages', component, 'wrangler.toml'), 'utf8')
+      );
+    }
+
+    const summary = await deployAll(rootDir, {
+      configFile: 'wrangler.bootstrap.toml',
+      deploymentStrategy: 'direct',
+    });
+
+    expect(summary.successCount).toBe(0);
+    expect(summary.results[0]?.error).toContain('cf_worker_deploy_config_file_unsupported');
+    expect(calls).toEqual([]);
+  });
+});

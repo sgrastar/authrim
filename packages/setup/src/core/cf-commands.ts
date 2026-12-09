@@ -34,7 +34,10 @@ export const CF_COMMANDS = [
   ['workers', 'delete'],
   ['workers', 'secrets', 'bulk-edit'],
   ['workers', 'versions', 'list'],
+  ['workers', 'versions', 'create'],
+  ['workers', 'triggers', 'deploy'],
   ['workers', 'deployments', 'list'],
+  ['deploy'],
   ['zones', 'list'],
   ['dns', 'records', 'list'],
 ] as const satisfies readonly (readonly string[])[];

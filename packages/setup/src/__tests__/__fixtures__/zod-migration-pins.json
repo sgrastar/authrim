@@ -1532,7 +1532,7 @@
         },
         {
           "code": "invalid_enum_value",
-          "message": "Invalid enum value. Expected 'core-d1' | 'pii-d1' | 'admin-d1' | 'control-d1' | 'lookup-d1' | 'plugin-runner-d1' | 'core-postgresql' | 'pii-postgresql', received ''",
+          "message": "Invalid enum value. Expected 'core-d1' | 'pii-d1' | 'admin-d1' | 'control-d1' | 'lookup-d1' | 'plugin-runner-d1' | 'core-postgresql' | 'pii-postgresql' | 'control-postgresql', received ''",
           "options": [
             "core-d1",
             "pii-d1",
@@ -1541,7 +1541,8 @@
             "lookup-d1",
             "plugin-runner-d1",
             "core-postgresql",
-            "pii-postgresql"
+            "pii-postgresql",
+            "control-postgresql"
           ],
           "path": ["streams", 0, "id"],
           "received": ""
@@ -1583,7 +1584,7 @@
         },
         {
           "code": "invalid_enum_value",
-          "message": "Invalid enum value. Expected 'core-d1' | 'pii-d1' | 'admin-d1' | 'control-d1' | 'lookup-d1' | 'plugin-runner-d1' | 'core-postgresql' | 'pii-postgresql', received ''",
+          "message": "Invalid enum value. Expected 'core-d1' | 'pii-d1' | 'admin-d1' | 'control-d1' | 'lookup-d1' | 'plugin-runner-d1' | 'core-postgresql' | 'pii-postgresql' | 'control-postgresql', received ''",
           "options": [
             "core-d1",
             "pii-d1",
@@ -1592,7 +1593,8 @@
             "lookup-d1",
             "plugin-runner-d1",
             "core-postgresql",
-            "pii-postgresql"
+            "pii-postgresql",
+            "control-postgresql"
           ],
           "path": ["streams", 1, "id"],
           "received": ""

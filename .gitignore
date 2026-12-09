@@ -61,6 +61,11 @@ wrangler.toml.bak
 **/wrangler.toml
 packages/*/wrangler.toml
 packages/*/wrangler.*.toml
+# Written by @authrim/setup for a cf deployment (the settings stay in .authrim/)
+packages/*/cloudflare.config.ts
+packages/*/cloudflare.*.json
+packages/*/wrangler.config.ts
+packages/*/.cloudflare/
 worker/
 
 # Authrim environment config and lock files (contain KV/D1 resource IDs)

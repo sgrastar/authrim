@@ -45,6 +45,7 @@ export const MIGRATION_STREAM_IDS = [
   'plugin-runner-d1',
   'core-postgresql',
   'pii-postgresql',
+  'control-postgresql',
 ] as const;
 
 export type MigrationStreamId = (typeof MIGRATION_STREAM_IDS)[number];
@@ -62,6 +63,12 @@ export interface MigrationStreamContract {
   targetKind: MigrationTargetKind;
   logicalRoles: readonly MigrationLogicalRole[];
   directory: string;
+  /**
+   * The first product version that carries the stream. A manifest whose fresh-install baseline is
+   * older than this has no baseline for the stream until the next `x.y.0` boundary. Absent for
+   * streams that have existed since the first baseline.
+   */
+  introducedInProductVersion?: string;
 }
 
 export const MIGRATION_STREAM_CONTRACTS: readonly MigrationStreamContract[] = [
@@ -128,6 +135,15 @@ export const MIGRATION_STREAM_CONTRACTS: readonly MigrationStreamContract[] = [
     targetKind: 'postgresql-connection',
     logicalRoles: ['pii'],
     directory: 'pii/postgresql',
+  },
+  {
+    id: 'control-postgresql',
+    schemaFamily: 'control',
+    dialect: 'postgresql',
+    targetKind: 'postgresql-connection',
+    logicalRoles: ['control'],
+    directory: 'control/postgresql',
+    introducedInProductVersion: '0.5.2',
   },
 ] as const;
 
