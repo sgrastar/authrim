@@ -91,6 +91,7 @@ export * from './types/openid4vp';
 export * from './types/openid4vci';
 export * from './types/vc-service';
 export * from './types/vc-runtime-ports';
+export * from './types/key-runtime-ports';
 export * from './types/wallet-provider-ports';
 export * from './types/credential-profile';
 
@@ -203,6 +204,7 @@ export * from './utils/body-limits';
 export * from './utils/basic-auth';
 export * from './utils/web-origin-registry';
 export * from './utils/jwks-cache';
+export * from './utils/tenant-keys';
 export * from './utils/tenant-settings';
 export * from './utils/logout-settings';
 export * from './utils/policy-flags';
