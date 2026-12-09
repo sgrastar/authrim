@@ -34,7 +34,8 @@ import {
   isAccessTokenConsentWithdrawn,
   findOAuthClientConsentRevocation,
   createAccountAuthContextFromHono,
-  setBoundedMapEntry,
+  createSigningKeyCache,
+  getTenantSigningKey,
   resolveAccountDataContextFromHono,
   resolveIDTokenSigningPolicy,
   resolveAssuranceClaims,
@@ -54,69 +55,33 @@ import {
 
 // ===== Key Caching for Performance Optimization =====
 // Per-tenant Map cache for signing keys (avoids expensive RSA key import on every request)
-const signingKeyCache = new Map<
-  string,
-  {
-    privateKey: CryptoKey;
-    kid: string;
-    timestamp: number;
-    version: string;
-  }
->();
 const KEY_CACHE_TTL = 60000; // 60 seconds
 const MAX_SIGNING_KEY_CACHE_ENTRIES = 128;
+const signingKeyCache = createSigningKeyCache({
+  ttlMs: KEY_CACHE_TTL,
+  maxEntries: MAX_SIGNING_KEY_CACHE_ENTRIES,
+});
 
 /**
  * Get signing key from KeyManager with per-tenant caching.
  * Checks KV version signal to detect cross-worker emergency rotations.
  */
-async function getSigningKeyFromKeyManager(
+function getSigningKeyFromKeyManager(
   env: Env,
   tenantId: string,
   algorithm: OIDCSigningAlgorithm
 ): Promise<{ privateKey: CryptoKey; kid: string }> {
-  const now = Date.now();
-  const cacheKey = `${tenantId}:${algorithm}`;
-  const cached = signingKeyCache.get(cacheKey);
-
-  // Check cache — if within TTL, verify KV version to detect emergency rotation
-  if (cached && now - cached.timestamp < KEY_CACHE_TTL) {
-    const currentVersion =
-      (await env.AUTHRIM_CONFIG?.get(`v1:key-version:${tenantId}`).catch(() => null)) ?? '';
-    if (currentVersion === cached.version) {
-      return { privateKey: cached.privateKey, kid: cached.kid };
-    }
-    // Version mismatch: emergency rotation detected — fall through to refresh
-  }
-
-  // Cache miss or version mismatch: fetch from per-tenant KeyManager DO
-  const keyManagerId = env.KEY_MANAGER.idFromName(`${tenantId}-v3`);
-  const keyManager = env.KEY_MANAGER.get(keyManagerId);
-
-  const keyData =
-    algorithm === 'RS256'
-      ? await keyManager.getActiveKeyWithPrivateRpc()
-      : await keyManager.getActiveOIDCSigningKeyWithPrivateRpc(algorithm);
-
-  if (!keyData || !keyData.privatePEM) {
-    throw new Error('Private key not available from KeyManager');
-  }
-
-  // Import private key (expensive operation: 5-7ms)
-  const { importPKCS8 } = await import('jose');
-  const privateKey = await importPKCS8(keyData.privatePEM, algorithm);
-
-  // Fetch current version for cache coherence
-  const version =
-    (await env.AUTHRIM_CONFIG?.get(`v1:key-version:${tenantId}`).catch(() => null)) ?? '';
-
-  setBoundedMapEntry(
-    signingKeyCache,
-    cacheKey,
-    { privateKey, kid: keyData.kid, timestamp: now, version },
-    MAX_SIGNING_KEY_CACHE_ENTRIES
-  );
-  return { privateKey, kid: keyData.kid };
+  // Without a KEY_MANAGER binding this throws 'KEY_MANAGER binding not available' (previously a
+  // TypeError from the missing binding).
+  return getTenantSigningKey(env, tenantId, {
+    cache: signingKeyCache,
+    keyManagerRead: 'active-only',
+    algorithm,
+    importPrivateKey: async (pem, alg) => {
+      const { importPKCS8 } = await import('jose');
+      return importPKCS8(pem, alg);
+    },
+  });
 }
 
 /**

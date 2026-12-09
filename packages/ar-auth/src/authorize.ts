@@ -125,7 +125,8 @@ import {
   importIssuedTokenKey,
   deriveOIDCSubject,
   selectJWEEncryptionKey,
-  setBoundedMapEntry,
+  createSigningKeyCache,
+  getTenantSigningKey,
   timingSafeEqual,
   type OIDCSigningAlgorithm,
 } from '@authrim/ar-lib-core';
@@ -367,17 +368,12 @@ function isRedirectStatus(status: number): boolean {
 
 // ===== Key Caching for Performance Optimization =====
 // Per-tenant Map cache for signing keys (avoids expensive RSA key import on every request)
-const signingKeyCache = new Map<
-  string,
-  {
-    privateKey: CryptoKey;
-    kid: string;
-    timestamp: number;
-    version: string;
-  }
->();
 const KEY_CACHE_TTL = 60000; // 60 seconds
 const MAX_SIGNING_KEY_CACHE_ENTRIES = 128;
+const signingKeyCache = createSigningKeyCache({
+  ttlMs: KEY_CACHE_TTL,
+  maxEntries: MAX_SIGNING_KEY_CACHE_ENTRIES,
+});
 
 // ===== SettingsManager Caching for Performance Optimization =====
 // Cache SettingsManager instance to avoid recreating it on every request
@@ -5531,84 +5527,32 @@ async function idTokenHintNamesUser(
  * Get signing key from per-tenant KeyManager with caching.
  * Checks KV version signal to detect cross-worker emergency rotations.
  */
-async function getSigningKeyFromKeyManager(
+function getSigningKeyFromKeyManager(
   env: Env,
   tenantId: string,
   algorithm: OIDCSigningAlgorithm = 'RS256'
 ): Promise<{ privateKey: CryptoKey; kid: string }> {
-  const now = Date.now();
-  const cacheKey = `${tenantId}:${algorithm}`;
-  const cached = signingKeyCache.get(cacheKey);
-
-  // Check cache — if within TTL, verify KV version to detect emergency rotation
-  if (cached && now - cached.timestamp < KEY_CACHE_TTL) {
-    const currentVersion =
-      (await env.AUTHRIM_CONFIG?.get(`v1:key-version:${tenantId}`).catch(() => null)) ?? '';
-    if (currentVersion === cached.version) {
-      return { privateKey: cached.privateKey, kid: cached.kid };
-    }
-    // Version mismatch: emergency rotation detected — fall through to refresh
-  }
-
-  // Cache miss or version mismatch: fetch from per-tenant KeyManager DO
-  if (!env.KEY_MANAGER) {
-    throw new Error('KEY_MANAGER binding not available');
-  }
-
-  const keyManagerId = env.KEY_MANAGER.idFromName(`${tenantId}-v3`);
-  const keyManager = env.KEY_MANAGER.get(keyManagerId);
-
-  // Try to get active key via RPC
-  const keyData = await keyManager.getActiveOIDCSigningKeyWithPrivateRpc(algorithm);
-
-  if (keyData) {
-    moduleLogger.debug('Active key response', {
-      action: 'key_manager_active',
-      hasKid: !!keyData.kid,
-      hasPrivatePEM: !!keyData.privatePEM,
-      pemLength: keyData.privatePEM?.length,
-    });
-  }
-
-  // Validate keyData before using it
-  if (!keyData) {
-    throw new Error('Failed to retrieve signing key: keyData is undefined');
-  }
-
-  if (!keyData.kid) {
-    throw new Error('Failed to retrieve signing key: kid is missing');
-  }
-
-  if (!keyData.privatePEM) {
-    throw new Error('Failed to retrieve signing key: privatePEM is missing');
-  }
-
-  if (typeof keyData.privatePEM !== 'string' || keyData.privatePEM.length === 0) {
-    throw new Error(
-      `Failed to retrieve signing key: privatePEM is invalid (type: ${typeof keyData.privatePEM}, length: ${keyData.privatePEM?.length})`
-    );
-  }
-
-  moduleLogger.debug('About to import PKCS8', {
-    action: 'key_import',
-    kid: keyData.kid,
-    pemLength: keyData.privatePEM.length,
+  return getTenantSigningKey(env, tenantId, {
+    cache: signingKeyCache,
+    keyManagerRead: 'oidc-active-or-create',
+    algorithm,
+    importPrivateKey: importPKCS8,
+    hooks: {
+      onKeyManagerKey: (keyData) =>
+        moduleLogger.debug('Active key response', {
+          action: 'key_manager_active',
+          hasKid: !!keyData.kid,
+          hasPrivatePEM: !!keyData.privatePEM,
+          pemLength: keyData.privatePEM?.length,
+        }),
+      beforeImport: (key) =>
+        moduleLogger.debug('About to import PKCS8', {
+          action: 'key_import',
+          kid: key.kid,
+          pemLength: key.privatePEM.length,
+        }),
+    },
   });
-
-  // Import private key (expensive operation: 5-7ms)
-  const privateKey = await importPKCS8(keyData.privatePEM, algorithm);
-
-  // Fetch current version for cache coherence
-  const version =
-    (await env.AUTHRIM_CONFIG?.get(`v1:key-version:${tenantId}`).catch(() => null)) ?? '';
-
-  setBoundedMapEntry(
-    signingKeyCache,
-    cacheKey,
-    { privateKey, kid: keyData.kid, timestamp: now, version },
-    MAX_SIGNING_KEY_CACHE_ENTRIES
-  );
-  return { privateKey, kid: keyData.kid };
 }
 
 /**

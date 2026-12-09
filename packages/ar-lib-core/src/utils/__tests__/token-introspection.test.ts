@@ -498,6 +498,63 @@ describe('Token Introspection Utility', () => {
       expect(result.error?.statusCode).toBe(500);
     });
 
+    describe('with KEY_RUNTIME_PORTS', () => {
+      async function introspectWithPort(getPublicKeys: () => Promise<{ keys: unknown[] }>) {
+        const tokenResult = await createAccessToken(
+          {
+            iss: mockEnv.ISSUER_URL,
+            sub: 'user123',
+            aud: mockEnv.ISSUER_URL,
+            scope: 'openid',
+            client_id: 'test-client',
+          },
+          privateKey,
+          mockEnv.KEY_ID!,
+          3600
+        );
+        // PUBLIC_JWK_JSON still holds the key that signed the token
+        const env = {
+          ...mockEnv,
+          KEY_RUNTIME_PORTS: {
+            getPublicKeys: async () => ({ ...(await getPublicKeys()), revision: '1', digest: 'd' }),
+            getSigningKey: async () => null,
+            getSecret: async () => null,
+          },
+        } as unknown as Env;
+        return introspectToken({
+          method: 'GET',
+          url: 'https://test.example.com/userinfo',
+          headers: new Headers({ Authorization: `Bearer ${tokenResult.token}` }),
+          env,
+          tenantId: TEST_TENANT_ID,
+        });
+      }
+
+      it('verifies with the key the port holds', async () => {
+        const jwk = { ...(await exportJWK(publicKey)), kid: mockEnv.KEY_ID, alg: 'RS256' };
+        const result = await introspectWithPort(async () => ({ keys: [jwk] }));
+        expect(result.valid).toBe(true);
+      });
+
+      it('refuses a token whose key the port no longer holds, although PUBLIC_JWK_JSON has it', async () => {
+        const other = await generateKeyPair('RS256', { extractable: true });
+        const otherJwk = { ...(await exportJWK(other.publicKey)), kid: 'other', alg: 'RS256' };
+        for (const keys of [[otherJwk], []]) {
+          const result = await introspectWithPort(async () => ({ keys }));
+          expect(result.valid).toBe(false);
+          expect(result.error?.error).toBe('invalid_token');
+          expect(result.error?.statusCode).toBe(401);
+        }
+      });
+
+      it('answers a server error when the port fails, without using PUBLIC_JWK_JSON', async () => {
+        const result = await introspectWithPort(async () => Promise.reject(new Error('down')));
+        expect(result.valid).toBe(false);
+        expect(result.error?.error).toBe('server_error');
+        expect(result.error?.statusCode).toBe(500);
+      });
+    });
+
     it('should return server error when ISSUER_URL is missing', async () => {
       const invalidEnv = { ...mockEnv, ISSUER_URL: undefined };
 
