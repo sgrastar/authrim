@@ -12,6 +12,7 @@ import { readTenantRouteStateReading } from './tenant-deletion-chain';
 import { publishTenantRuntimeRegistryRouteState } from './tenant-runtime-registry-route-state';
 import { deleteTenantPublicAssets } from './r2-storage-maintenance';
 import { registerColdTenantPurge } from './log-archive-cold-tenant-purge';
+import { registerHotTenantPurge } from './log-archive-hot-tenant-purge';
 import {
   createTenantAdminPurgeAuditWriter,
   purgeTenantHomedAdmins,
@@ -852,6 +853,8 @@ async function processPendingTenantDeletionJobsInStore(
       // The tenant is deleted now (both paths above): ask the cold log archive to drop its rows. The
       // job does not wait for it; the cold maintenance task does the work and reports it.
       const coldPurge = await registerColdTenantPurge(env, deletionTargetTenantId);
+      // Same for the hot archive: its retention jobs purge the tenant's rows once.
+      const hotPurge = await registerHotTenantPurge(env, deletionTargetTenantId);
       const deletedPublicAssets = await deleteTenantPublicAssets(env, deletionTargetTenantId);
       const completedTs = Math.floor(Date.now() / 1000);
       await coreAdapter.execute(
@@ -864,6 +867,7 @@ async function processPendingTenantDeletionJobsInStore(
         tenant_id: deletionTargetTenantId,
         deleted_public_assets: deletedPublicAssets,
         cold_log_purge: coldPurge.status === 'registered' ? 'registered' : coldPurge.reason,
+        hot_log_purge: hotPurge.status === 'registered' ? 'registered' : hotPurge.reason,
       });
     } catch (jobError) {
       const failedTs = Math.floor(Date.now() / 1000);
