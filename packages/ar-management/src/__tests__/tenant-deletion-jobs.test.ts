@@ -14,6 +14,7 @@ const {
   mockPurgeTenantAuthoritativeShards,
   mockPurgeTenantHomedAdmins,
   mockRegisterColdTenantPurge,
+  mockRegisterHotTenantPurge,
   mockCreateAdminPurgeAuditWriter,
 } = vi.hoisted(() => {
   const tx = {
@@ -51,6 +52,7 @@ const {
     mockPurgeTenantAuthoritativeShards: vi.fn(),
     mockPurgeTenantHomedAdmins: vi.fn(),
     mockRegisterColdTenantPurge: vi.fn(),
+    mockRegisterHotTenantPurge: vi.fn(),
     mockCreateAdminPurgeAuditWriter: vi.fn(),
   };
 });
@@ -83,6 +85,10 @@ vi.mock('../tenant-deletion-admin-accounts', () => ({
 
 vi.mock('../log-archive-cold-tenant-purge', () => ({
   registerColdTenantPurge: mockRegisterColdTenantPurge,
+}));
+
+vi.mock('../log-archive-hot-tenant-purge', () => ({
+  registerHotTenantPurge: mockRegisterHotTenantPurge,
 }));
 
 import { processPendingTenantDeletionJobs } from '../tenant-deletion-jobs';
@@ -201,6 +207,11 @@ describe('tenant deletion jobs', () => {
     mockRegisterColdTenantPurge.mockResolvedValue({
       status: 'skipped',
       reason: 'cold_not_configured',
+    });
+    mockRegisterHotTenantPurge.mockReset();
+    mockRegisterHotTenantPurge.mockResolvedValue({
+      status: 'skipped',
+      reason: 'hot_not_configured',
     });
     mockCreateAdminPurgeAuditWriter.mockReset();
     mockCreateAdminPurgeAuditWriter.mockReturnValue(vi.fn());
@@ -957,6 +968,34 @@ describe('tenant deletion jobs', () => {
 
     await processPendingTenantDeletionJobs(controlEnvironment(), logger);
 
+    expect(logger.info).not.toHaveBeenCalledWith(
+      'Tenant deletion job completed',
+      expect.anything()
+    );
+  });
+
+  it('asks the hot log archive to purge the tenant after it is marked deleted, and retries if that fails', async () => {
+    const job = {
+      id: 'job-hot',
+      tenant_id: 'operator-tenant',
+      created_at: 1_700_000_000,
+      config: JSON.stringify({ tenant_id: 'target-tenant', skip_backup: true }),
+    };
+    mockAdapter.query.mockResolvedValue([job]);
+    mockRegisterHotTenantPurge.mockResolvedValue({ status: 'registered', scopes: 2 });
+    await processPendingTenantDeletionJobs(controlEnvironment(), logger);
+    expect(mockRegisterHotTenantPurge).toHaveBeenCalledWith(expect.anything(), 'target-tenant');
+    expect(mockRegisterHotTenantPurge.mock.invocationCallOrder[0]).toBeGreaterThan(
+      mockRegisterColdTenantPurge.mock.invocationCallOrder[0]
+    );
+    expect(logger.info).toHaveBeenCalledWith(
+      'Tenant deletion job completed',
+      expect.objectContaining({ hot_log_purge: 'registered' })
+    );
+
+    logger.info.mockClear();
+    mockRegisterHotTenantPurge.mockRejectedValue(new Error('hot_registration_failed'));
+    await processPendingTenantDeletionJobs(controlEnvironment(), logger);
     expect(logger.info).not.toHaveBeenCalledWith(
       'Tenant deletion job completed',
       expect.anything()
