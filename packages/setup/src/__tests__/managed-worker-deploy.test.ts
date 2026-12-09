@@ -94,6 +94,57 @@ describe('managed Worker deployment guard', () => {
     }
   });
 
+  it('binds a cf build to the document cf reads, with no guard line in that file', async () => {
+    const { packageDir } = await createManagedPackage();
+    // A cf deployment: the guard command is in wrangler.config.ts, the settings in a JSON document.
+    const document = join(packageDir, 'cloudflare.test.json');
+    await writeFile(document, '{"worker":{"name":"test-ar-auth","env":{}}}\n', 'utf8');
+    await expect(
+      createManagedWorkerDeployTicket({
+        wranglerCommand: 'deploy',
+        component: 'ar-auth',
+        environment: 'test',
+        workerName: 'test-ar-auth',
+        packageDir,
+        configFile: 'cloudflare.test.json',
+      })
+    ).resolves.toBeUndefined();
+    const issue = () =>
+      createManagedWorkerDeployTicket({
+        wranglerCommand: 'deploy',
+        component: 'ar-auth',
+        environment: 'test',
+        workerName: 'test-ar-auth',
+        packageDir,
+        configFile: 'cloudflare.test.json',
+        guardAlwaysRuns: true,
+      });
+    // Wrangler reports every cf build (deploy, versions create, triggers deploy) as `deploy`.
+    const run = (ticket: NonNullable<Awaited<ReturnType<typeof issue>>>) =>
+      execFileAsync(process.execPath, [guardScript], {
+        cwd: packageDir,
+        env: { ...process.env, ...ticket.env, WRANGLER_COMMAND: 'deploy' },
+      });
+
+    const ticket = (await issue())!;
+    try {
+      await expect(run(ticket)).resolves.toMatchObject({ stderr: '' });
+      await expect(ticket.assertConsumed()).resolves.toBeUndefined();
+    } finally {
+      await ticket.cleanup();
+    }
+
+    const edited = (await issue())!;
+    try {
+      await writeFile(document, '{"worker":{"name":"other","env":{}}}\n', 'utf8');
+      await expect(run(edited)).rejects.toMatchObject({
+        stderr: expect.stringContaining('managed deployment config changed after authorization'),
+      });
+    } finally {
+      await edited.cleanup();
+    }
+  });
+
   it('rejects expired and cross-component capabilities', async () => {
     const { packageDir } = await createManagedPackage();
     const expired = await createManagedWorkerDeployTicket({
