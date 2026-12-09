@@ -18,6 +18,10 @@ import {
   emailSendingDomainMessage,
   ensureEmailSendingDomainForDeploy,
 } from '../../core/email-sending-domain.js';
+import {
+  customDomainMessage,
+  precheckWorkerCustomDomainsForDeploy,
+} from '../../core/custom-domain-precheck.js';
 import ora from '../timed-ora.js';
 import { setPhaseTimingTarget, timePhase } from '../../core/phase-timings.js';
 import { confirm } from '@inquirer/prompts';
@@ -594,6 +598,21 @@ async function waitForControlCoordinatorSettlement(): Promise<void> {
 /**
  * Display version comparison table
  */
+/** Prints where each Worker custom domain of `components` stands. Read-only; never throws. */
+async function printCustomDomainPrecheck(
+  config: ReturnType<typeof AuthrimConfigSchema.parse>,
+  components: readonly string[]
+): Promise<void> {
+  const checks = await timePhase('Checking custom domains', () =>
+    precheckWorkerCustomDomainsForDeploy({ config, components, resume: false })
+  );
+  for (const check of checks) {
+    const message = customDomainMessage(check);
+    const line = t(message.key, message.params);
+    console.log(message.level === 'ok' ? chalk.green(line) : chalk.yellow(line));
+  }
+}
+
 function displayVersionTable(comparisons: VersionComparison[]): void {
   console.log(chalk.bold('\nVersion Comparison:'));
   console.log('─'.repeat(70));
@@ -1661,6 +1680,11 @@ export async function updateCommand(options: UpdateCommandOptions): Promise<void
         )
       );
     }
+    // The custom-domain check only reads, so a dry run shows it too.
+    if (options.databaseOnly !== true) {
+      console.log('');
+      await printCustomDomainPrecheck(config, [...componentsToUpdate, ...uiComponentsToUpdate]);
+    }
     console.log(chalk.gray('\nNo changes made.'));
     return;
   }
@@ -2388,6 +2412,12 @@ export async function updateCommand(options: UpdateCommandOptions): Promise<void
             : 'No Login UI background presets to publish'
         );
       }
+    }
+
+    // Where each Worker custom domain of the Workers in this update stands, before either the
+    // UI-only or the full path deploys anything. It never stops the update.
+    if (options.databaseOnly !== true) {
+      await printCustomDomainPrecheck(config, [...componentsToUpdate, ...uiComponentsToUpdate]);
     }
 
     if (componentsToUpdate.length === 0) {

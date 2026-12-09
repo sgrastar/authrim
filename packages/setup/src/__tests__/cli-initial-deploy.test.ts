@@ -191,6 +191,12 @@ vi.mock('../core/local-deployment-capacity.js', async (importOriginal) => {
   };
 });
 
+// The custom-domain check reads Cloudflare; it has its own tests and must not run from here.
+vi.mock('../core/custom-domain-precheck.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../core/custom-domain-precheck.js')>()),
+  precheckWorkerCustomDomainsForDeploy: async () => [],
+}));
+
 vi.mock('../core/cloudflare.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../core/cloudflare.js')>();
   return {

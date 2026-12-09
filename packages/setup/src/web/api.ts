@@ -115,6 +115,7 @@ import {
   readEmailSendingLimits,
   type EnsureEmailSendingDomainResult,
 } from '../core/email-sending-domain.js';
+import { precheckWorkerCustomDomainsForDeploy } from '../core/custom-domain-precheck.js';
 import {
   getCloudflareDnsRecordsDashboardUrl,
   isWildcardDnsPermissionError,
@@ -1701,6 +1702,35 @@ async function ensureSendingDomainForDeploy(
   log(describeSendingDomainForLog(result));
   if (result.status !== 'ready' || result.dnsChecked === false) {
     log('  The sending domain is not ready yet; the Cloudflare dashboard step may be needed.');
+  }
+}
+
+/**
+ * Logs where each Worker custom domain stands before a deployment. Read-only; never throws and
+ * never blocks the deployment.
+ */
+async function logCustomDomainPrecheck(
+  input: Parameters<typeof precheckWorkerCustomDomainsForDeploy>[0],
+  log: (message: string) => void
+): Promise<void> {
+  for (const check of await precheckWorkerCustomDomainsForDeploy(input)) {
+    const extras = [
+      check.otherWorker ? `other Worker: ${check.otherWorker}` : '',
+      check.recordTypes?.length ? `existing DNS records: ${check.recordTypes.join(', ')}` : '',
+      check.certificate ? `certificate ${check.certificate}` : '',
+      check.detail ?? '',
+    ].filter(Boolean);
+    log(
+      `Custom domain ${check.hostname} -> ${check.workerName}: ${check.status}` +
+        (extras.length > 0 ? ` (${extras.join('; ')})` : '')
+    );
+    if (
+      check.status === 'attached_elsewhere' ||
+      check.status === 'dns_conflict' ||
+      check.status === 'config_conflict'
+    ) {
+      log('  Attaching this hostname is likely to fail; setup does not replace what is there.');
+    }
   }
 }
 
@@ -6111,6 +6141,16 @@ export function createApiRoutes(): Hono {
           { email: cfg?.features?.email, dryRun: Boolean(dryRun), resume: Boolean(resumeSummary) },
           addProgress
         );
+        if (cfg) {
+          await logCustomDomainPrecheck(
+            {
+              config: cfg,
+              components: [...enabledComponents, ...UI_WORKER_COMPONENTS],
+              resume: Boolean(resumeSummary),
+            },
+            addProgress
+          );
+        }
         const summary = resumeSummary ?? (await deployAll(workerDeployOptions, enabledComponents));
         if (resumeSummary) {
           addProgress(
@@ -10042,6 +10082,15 @@ export function createApiRoutes(): Hono {
           { email: config.features?.email, dryRun: false, resume: false },
           addProgress
         );
+        await logCustomDomainPrecheck(
+          {
+            config,
+            // This endpoint deploys API Workers only; the UI targets it creates carry no route.
+            components: componentsToUpdate,
+            resume: false,
+          },
+          addProgress
+        );
 
         // Deploy workers
         addProgress('Deploying workers...');
@@ -10391,6 +10440,14 @@ export function createApiRoutes(): Hono {
                 lock: componentDeploymentLock,
               })
             : null;
+
+        // Before either kind of Worker is deployed: where this Worker's custom domain stands.
+        if (cfg) {
+          await logCustomDomainPrecheck(
+            { config: cfg, components: [componentName], resume: false },
+            addProgress
+          );
+        }
 
         if (isUiWorkerComponent) {
           // Deploy UI Worker component (ar-admin-ui or ar-login-ui).

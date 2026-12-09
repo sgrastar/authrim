@@ -40,6 +40,8 @@ vi.mock('../core/cf-session.js', async (original) => ({
 vi.mock('../core/cloudflare.js', async (original) => ({
   ...(await original<typeof import('../core/cloudflare.js')>()),
   getAccountId: vi.fn(async () => ACCOUNT),
+  // The custom-domain check must not reach Cloudflare from a test.
+  callCloudflareApi: async () => ({ kind: 'no_token' as const }),
   isWranglerInstalled: vi.fn(async () => true),
   checkAuth: vi.fn(async () => ({ isLoggedIn: false })),
   getSetupCapabilityDiagnostics: vi.fn(async () => ({})),
