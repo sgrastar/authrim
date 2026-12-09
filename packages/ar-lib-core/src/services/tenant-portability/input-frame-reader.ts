@@ -107,7 +107,7 @@ export async function readTenantBackupInputFrame(input: {
       await authorized();
       return bytes;
     } finally {
-      if (!ended) await reader.cancel().catch(() => undefined);
+      if (!ended) void reader.cancel().catch(() => undefined);
       reader.releaseLock();
     }
   }

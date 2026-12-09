@@ -450,7 +450,7 @@ export class PluginR2ResourceAccess extends WorkerEntrypoint<
     const object = await asR2(this.env[props.hostBindingRef]).get(key(input));
     if (!object) return null;
     if (object.size > MAX_VALUE_BYTES) {
-      await object.body.cancel();
+      void object.body.cancel().catch(() => undefined);
       throw new Error('plugin_dynamic_resource_result_too_large');
     }
     return new Uint8Array(await object.arrayBuffer());

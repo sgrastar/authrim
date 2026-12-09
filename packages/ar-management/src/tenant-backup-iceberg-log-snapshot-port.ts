@@ -479,7 +479,7 @@ export function createTenantBackupIcebergLogSnapshotPorts(input: IcebergLogSnaps
     const object = await bucket.get(key);
     if (!object) return null;
     if (object.size > 1024 * 1024) {
-      await object.body.cancel();
+      void object.body.cancel().catch(() => undefined);
       return invalid();
     }
     const raw: unknown = JSON.parse(await object.text());

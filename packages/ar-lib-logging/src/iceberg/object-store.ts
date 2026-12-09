@@ -46,7 +46,7 @@ export class R2IcebergObjectStore implements IcebergObjectStore {
     const object = await this.bucket.get(this.objectKey(path));
     if (!object) throw new Error('Iceberg object missing');
     if (object.size > maximumBytes) {
-      await object.body.cancel();
+      void object.body.cancel().catch(() => undefined);
       throw new IcebergBudgetError('Iceberg object exceeds read limit');
     }
     const bytes = new Uint8Array(await object.arrayBuffer());
@@ -65,7 +65,7 @@ export class R2IcebergObjectStore implements IcebergObjectStore {
     const object = await this.bucket.get(this.objectKey(path), { range: { offset, length } });
     if (!object) throw new Error('Iceberg object missing');
     if (object.size < offset + length) {
-      await object.body.cancel();
+      void object.body.cancel().catch(() => undefined);
       throw new Error('Iceberg range outside object');
     }
     const bytes = new Uint8Array(await object.arrayBuffer());

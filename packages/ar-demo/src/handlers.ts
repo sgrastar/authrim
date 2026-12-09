@@ -53,7 +53,7 @@ async function readBoundedText(request: Request, maxBytes: number): Promise<stri
     if (done) break;
     total += value.byteLength;
     if (total > maxBytes) {
-      await reader.cancel().catch(() => undefined);
+      void reader.cancel().catch(() => undefined);
       return null;
     }
     chunks.push(value);

@@ -104,7 +104,7 @@ export async function openTenantBackupDownload(input: {
           offset += item.value.length;
         }
       } finally {
-        if (!ended) await reader.cancel().catch(() => undefined);
+        if (!ended) void reader.cancel().catch(() => undefined);
         reader.releaseLock();
       }
       if (offset !== bytes.length) fail();

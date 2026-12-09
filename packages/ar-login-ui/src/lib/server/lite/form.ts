@@ -44,7 +44,7 @@ async function readLimited(request: Request, limit: number): Promise<Uint8Array 
 		if (done) break;
 		total += value.byteLength;
 		if (total > limit) {
-			await reader.cancel().catch(() => undefined);
+			void reader.cancel().catch(() => undefined);
 			return null;
 		}
 		chunks.push(value);
