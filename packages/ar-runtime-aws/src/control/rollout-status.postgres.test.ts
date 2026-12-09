@@ -2,7 +2,8 @@
 // packages/ar-control/src/__tests__/release-rollout-status-parity.test.ts; both read the scenario
 // table from @authrim/ar-lib-core/test-support/release-rollout-status.
 import { randomUUID } from 'node:crypto';
-import { Pool } from 'pg';
+import { readFile, readdir } from 'node:fs/promises';
+import { Client, Pool } from 'pg';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { PostgresAdapter } from '@authrim/ar-lib-core';
 import {
@@ -10,27 +11,47 @@ import {
   RELEASE_ROLLOUT_STATUS_SCENARIO_TABLES,
   type ReleaseRolloutStatusScenario,
 } from '@authrim/ar-lib-core/test-support/release-rollout-status';
+import { renderPortableMigrationSql } from '../../../ar-lib-core/src/migrations/sql-portability';
+import { freshInstallMigrationFiles } from '../migrations/fresh-install-files';
 import { createLocalControlReadPort } from './local-control-port';
-import { CONTROL_ROLLOUT_STATUS_SCHEMA } from './rollout-status-schema';
+
+const controlMigrations = new URL('../../../../migrations/control/postgresql/', import.meta.url);
 
 const databaseUrl = process.env.AUTHRIM_AWS_TEST_DATABASE_URL;
 
 (databaseUrl ? describe : describe.skip)('release rollout status on PostgreSQL', () => {
-  // A schema of its own, so the files sharing the CI database cannot collide with these tables.
-  const schema = `authrim_control_c1_${randomUUID().replaceAll('-', '')}`;
+  // A database of its own: the files sharing the CI server cannot collide with these tables, and a
+  // future pg_dump-shaped baseline (public-qualified names, emptied search_path) still lands here.
+  const databaseName = `authrim_control_c1_${randomUUID().replaceAll('-', '')}`;
+  let admin: Pool;
+  let databaseCreated = false;
   let pool: Pool;
   let adapter: PostgresAdapter;
 
   beforeAll(async () => {
-    pool = new Pool({
-      connectionString: databaseUrl,
-      max: 2,
-      options: `-c search_path=${schema}`,
-    });
-    await pool.query(`CREATE SCHEMA "${schema}"`);
-    for (const statement of CONTROL_ROLLOUT_STATUS_SCHEMA) await pool.query(statement);
+    const url = new URL(databaseUrl ?? '');
+    url.pathname = `/${databaseName}`;
+    const targetUrl = url.toString();
+    admin = new Pool({ connectionString: databaseUrl, max: 1 });
+    await admin.query(`CREATE DATABASE "${databaseName}"`);
+    databaseCreated = true;
+    // The control-postgresql stream, applied as the fresh-install plan renders it. One connection,
+    // closed afterwards, so a search_path a baseline leaves behind never reaches the reads below.
+    const migrator = new Client({ connectionString: targetUrl });
+    await migrator.connect();
+    try {
+      for (const filename of freshInstallMigrationFiles(await readdir(controlMigrations))) {
+        const sql = await readFile(new URL(filename, controlMigrations), 'utf8');
+        await migrator.query(
+          `SET search_path TO public;\n${renderPortableMigrationSql(sql, 'postgres')}`
+        );
+      }
+    } finally {
+      await migrator.end();
+    }
+    pool = new Pool({ connectionString: targetUrl, max: 2 });
     adapter = new PostgresAdapter({
-      connectionString: databaseUrl,
+      connectionString: targetUrl,
       clientFactory: async () => {
         const client = await pool.connect();
         return {
@@ -48,9 +69,11 @@ const databaseUrl = process.env.AUTHRIM_AWS_TEST_DATABASE_URL;
 
   afterAll(async () => {
     await adapter?.close();
-    if (pool) {
-      await pool.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
-      await pool.end();
+    await pool?.end();
+    if (admin) {
+      if (databaseCreated)
+        await admin.query(`DROP DATABASE IF EXISTS "${databaseName}" WITH (FORCE)`);
+      await admin.end();
     }
   });
 
