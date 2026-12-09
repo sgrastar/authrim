@@ -5768,19 +5768,34 @@ export interface RunD1MigrationOptions extends ListD1MigrationOptions {
    * before any migration is applied. This is how an appended tail is applied without ever
    * re-running (or silently skipping) the prefix it extends.
    */
-  requiredAppliedFiles?: ReadonlyArray<{ path: string; checksum: string }>;
+  requiredAppliedFiles?: ReadonlyArray<{
+    path: string;
+    checksum: string;
+    supersedes?: ReadonlyArray<{ path: string; checksum: string }>;
+  }>;
 }
 
 /** Return the required files that are missing from, or differ in, the recorded history. */
 export function findUnsatisfiedRequiredMigrationFiles(
   migrations: ReadonlyArray<D1MigrationFileState>,
-  required: ReadonlyArray<{ path: string; checksum: string }>
+  required: ReadonlyArray<{
+    path: string;
+    checksum: string;
+    /** Drafts this file replaced: all of them applied counts as this file applied. */
+    supersedes?: ReadonlyArray<{ path: string; checksum: string }>;
+  }>
 ): string[] {
   const byFilename = new Map(migrations.map((migration) => [migration.filename, migration]));
   return required
     .filter((file) => {
       const state = byFilename.get(file.path);
-      return state?.status !== 'applied' || state.appliedChecksum !== file.checksum;
+      if (state?.status === 'applied') return state.appliedChecksum !== file.checksum;
+      // Not recorded itself (a row with another checksum is `changed`, never accepted here): the
+      // database may still hold only the drafts it superseded. The runner records the file next.
+      if (state?.status !== 'pending' || !file.supersedes?.length) return true;
+      return (
+        evaluateSupersededMigrationState(file.supersedes, migrations).state !== 'fully_applied'
+      );
     })
     .map((file) => file.path);
 }
@@ -5800,7 +5815,12 @@ export async function readD1AppliedMigrationHistory(
  */
 export async function verifyD1AppliedMigrationFiles(
   dbName: string,
-  files: ReadonlyArray<{ path: string; checksum: string }>
+  files: ReadonlyArray<{
+    path: string;
+    checksum: string;
+    /** Drafts this file replaced: all of them recorded counts as this file recorded. */
+    supersedes?: ReadonlyArray<{ path: string; checksum: string }>;
+  }>
 ): Promise<{ success: boolean; error?: string }> {
   let rows: AppliedMigrationRow[];
   try {
@@ -5815,8 +5835,15 @@ export async function verifyD1AppliedMigrationFiles(
     };
   }
   const checksumByFilename = new Map(rows.map((row) => [row.filename, row.checksum ?? null]));
+  const recorded = (file: { path: string; checksum: string }): boolean =>
+    checksumByFilename.get(file.path) === file.checksum;
   const unsatisfied = files
-    .filter((file) => checksumByFilename.get(file.path) !== file.checksum)
+    .filter((file) => {
+      if (recorded(file)) return false;
+      // A row for this file with another checksum is a mismatch, whatever else is recorded.
+      if (checksumByFilename.has(file.path)) return true;
+      return !(file.supersedes?.length && file.supersedes.every(recorded));
+    })
     .map((file) => file.path);
   return unsatisfied.length === 0
     ? { success: true }

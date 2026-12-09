@@ -287,8 +287,11 @@ export type SameVersionDraftAppendResult =
        * shortest recorded prefix. Streams without pending files are present with an empty list.
        */
       pendingFilesByStream: ReadonlyMap<string, ReleaseMigrationFile[]>;
-      /** Files the lock records as applied to each target; every one must also be in its database. */
-      recordedFilesByTarget: ReadonlyMap<string, Array<{ path: string; checksum: string }>>;
+      /**
+       * Files the lock records as applied to each target, in the stream's current form; every one
+       * must also be in its database, as itself or as all of the drafts it supersedes.
+       */
+      recordedFilesByTarget: ReadonlyMap<string, RecordedMigrationEvidence[]>;
     }
   | { allowed: false; reason: SameVersionDraftAppendRejection };
 
@@ -301,6 +304,49 @@ export type SameVersionDraftAppendRejection =
   | 'migration_file_removed_or_reordered'
   | 'migration_file_changed'
   | 'checkpoint_contradicts_manifest';
+
+export type RecordedMigrationFile = { path: string; checksum: string };
+export type RecordedMigrationEvidence = RecordedMigrationFile & {
+  supersedes?: RecordedMigrationFile[];
+};
+
+/**
+ * Read a target's recorded files in the form the stream has now.
+ *
+ * When an unpublished release is consolidated, one stream file replaces a run of earlier draft
+ * files and lists them, in the order they were applied, as `supersedes`. An environment that
+ * applied those drafts still records them. Where the record holds that whole run — every file,
+ * same checksum, same order, nothing in between — the run is replaced by the stream file. The
+ * stream file itself may already be recorded, but only directly before the run (the form a merged
+ * record takes); it is then kept once. The database runner treats the same condition as "the
+ * consolidated file is applied".
+ *
+ * Anything else (a partial, edited, reordered or interrupted run) is left as it is, so the
+ * caller's exact-prefix check still rejects it.
+ */
+export function canonicalizeRecordedMigrationFiles(
+  recorded: ReadonlyArray<RecordedMigrationFile>,
+  stream: Pick<ReleaseMigrationStream, 'files'>
+): RecordedMigrationFile[] {
+  let files = recorded.map((file) => ({ path: file.path, checksum: file.checksum }));
+  const same = (left: RecordedMigrationFile | undefined, right: RecordedMigrationFile): boolean =>
+    left !== undefined && left.path === right.path && left.checksum === right.checksum;
+  for (const streamFile of stream.files) {
+    const superseded = streamFile.supersedes ?? [];
+    if (superseded.length === 0) continue;
+    const start = files.findIndex((file) => same(file, superseded[0]!));
+    if (start < 0) continue;
+    if (!superseded.every((expected, offset) => same(files[start + offset], expected))) continue;
+    const ownIndex = files.findIndex((file) => file.path === streamFile.path);
+    if (ownIndex >= 0 && (ownIndex !== start - 1 || !same(files[ownIndex], streamFile))) continue;
+    files = [
+      ...files.slice(0, start),
+      ...(ownIndex >= 0 ? [] : [{ path: streamFile.path, checksum: streamFile.checksum }]),
+      ...files.slice(start + superseded.length),
+    ];
+  }
+  return files;
+}
 
 /**
  * Decide whether an unpublished development draft may grow at the product version an environment
@@ -338,7 +384,7 @@ export function evaluateSameVersionDraftAppend(input: {
   let hasForwardProgress = false;
   let appendedFileCount = 0;
   const shortestPrefixByStream = new Map<string, number>();
-  const recordedFilesByTarget = new Map<string, Array<{ path: string; checksum: string }>>();
+  const recordedFilesByTarget = new Map<string, RecordedMigrationEvidence[]>();
   for (const target of currentTargets) {
     const state = schemaTargets?.[target.id];
     if (
@@ -353,11 +399,14 @@ export function evaluateSameVersionDraftAppend(input: {
       return { allowed: false, reason: 'target_stream_changed' };
     }
     const stream = input.manifest.streams.find((candidate) => candidate.id === target.streamId);
-    if (!stream || state.files.length > stream.files.length) {
+    if (!stream) return { allowed: false, reason: 'migration_file_removed_or_reordered' };
+    // History from before a consolidation is read in the consolidated form.
+    const recordedFiles = canonicalizeRecordedMigrationFiles(state.files, stream);
+    if (recordedFiles.length > stream.files.length) {
       return { allowed: false, reason: 'migration_file_removed_or_reordered' };
     }
-    for (let index = 0; index < state.files.length; index += 1) {
-      const installedFile = state.files[index]!;
+    for (let index = 0; index < recordedFiles.length; index += 1) {
+      const installedFile = recordedFiles[index]!;
       const targetFile = stream.files[index]!;
       if (installedFile.path !== targetFile.path) {
         return { allowed: false, reason: 'migration_file_removed_or_reordered' };
@@ -370,7 +419,7 @@ export function evaluateSameVersionDraftAppend(input: {
     // stream must lie inside the recorded prefix, which is identical to the stream's leading files
     // (checked above), so the same names and checksums are recorded. Counting baselines would let a
     // later, different-version baseline appended to the draft slip into the executable tail.
-    const recordedCount = state.files.length;
+    const recordedCount = recordedFiles.length;
     if (
       recordedCount < (stream.files.length > 0 ? 1 : 0) ||
       stream.files.some(
@@ -382,21 +431,30 @@ export function evaluateSameVersionDraftAppend(input: {
     if (state.manifestChecksum === input.manifestChecksum) {
       // A target checkpointed against this exact manifest must already contain its full stream; a
       // shorter list would be contradictory evidence.
-      if (state.files.length !== stream.files.length) {
+      if (recordedFiles.length !== stream.files.length) {
         return { allowed: false, reason: 'checkpoint_contradicts_manifest' };
       }
       hasForwardProgress = true;
-    } else if (state.files.length < stream.files.length) {
+    } else if (recordedFiles.length < stream.files.length) {
       hasForwardProgress = true;
     }
-    appendedFileCount += stream.files.length - state.files.length;
+    appendedFileCount += stream.files.length - recordedFiles.length;
     recordedFilesByTarget.set(
       target.id,
-      state.files.map((file) => ({ path: file.path, checksum: file.checksum }))
+      // Identical to the stream's leading files (checked above): carry `supersedes`, so the
+      // database check accepts a database that still holds only the superseded drafts.
+      recordedFiles.map((file, index) => {
+        const supersedes = stream.files[index]?.supersedes;
+        return {
+          path: file.path,
+          checksum: file.checksum,
+          ...(supersedes?.length ? { supersedes: supersedes.map((item) => ({ ...item })) } : {}),
+        };
+      })
     );
     shortestPrefixByStream.set(
       stream.id,
-      Math.min(shortestPrefixByStream.get(stream.id) ?? stream.files.length, state.files.length)
+      Math.min(shortestPrefixByStream.get(stream.id) ?? stream.files.length, recordedFiles.length)
     );
   }
 

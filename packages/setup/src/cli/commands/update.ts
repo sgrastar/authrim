@@ -1950,6 +1950,7 @@ export async function updateCommand(options: UpdateCommandOptions): Promise<void
         productVersion,
         manifestChecksum,
         manifest: migrationExecutionManifest,
+        canonicalManifest: targetManifestResult.manifest,
         strict: sameVersionDraftAppend !== undefined,
       });
       for (const warning of recorded.warnings) {
@@ -1998,6 +1999,7 @@ export async function updateCommand(options: UpdateCommandOptions): Promise<void
       targetStreamIds: new Map(physicalTargets.map((target) => [target.id, target.streamId])),
       manifest: migrationExecutionManifest,
       preserveExistingFiles: true,
+      canonicalManifest: targetManifestResult.manifest,
     });
     workingLock = withReleaseUpdateState(workingLock, {
       targetVersion: productVersion,
@@ -2374,6 +2376,7 @@ export async function updateCommand(options: UpdateCommandOptions): Promise<void
       targetStreamIds: new Map(physicalTargets.map((target) => [target.id, target.streamId])),
       manifest: migrationExecutionManifest,
       preserveExistingFiles: true,
+      canonicalManifest: targetManifestResult.manifest,
     });
     workingLock = withReleaseUpdateState(workingLock, {
       targetVersion: productVersion,

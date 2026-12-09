@@ -18,6 +18,7 @@ import {
   gitSupportsNoLazyFetch,
   PARTIAL_CLONE_CONFIG_PATTERN,
   calculateReleaseManifestChecksum,
+  canonicalizeRecordedMigrationFiles,
   loadTargetReleaseMigrationManifest,
   readReleaseMigrationManifest,
   RELEASE_MIGRATION_STREAM_DEFINITIONS,
@@ -256,7 +257,9 @@ describe('same-version draft append planning', () => {
   describe('verified release with a consolidated draft', () => {
     const OLD_THIRD = sqlFile('003_before_consolidation.sql');
     const OLD_FOURTH = sqlFile('004_before_consolidation.sql');
-    const consolidated = draft([BASELINE, SECOND]);
+    // SECOND is the consolidated file: it replaced the two drafts the environment had applied.
+    const CONSOLIDATED_SECOND = { ...SECOND, supersedes: [OLD_THIRD, OLD_FOURTH] };
+    const consolidated = draft([BASELINE, CONSOLIDATED_SECOND]);
     const consolidatedChecksum = calculateReleaseManifestChecksum(consolidated);
     const verified = (schemaTargets: NonNullable<AuthrimLock['schemaTargets']>) =>
       lockAt(schemaTargets, { manifestChecksum: consolidatedChecksum });
@@ -268,12 +271,25 @@ describe('same-version draft append planning', () => {
     const resolveConsolidated = (lock: AuthrimLock) =>
       resolve({ manifest: consolidated, manifestChecksum: consolidatedChecksum, lock });
 
-    it('passes a target whose history is longer than the stream and not a leading run', () => {
+    it('passes a target that still records the drafts the consolidated file superseded', () => {
       expect(
         resolveConsolidated(verified(whole([BASELINE, OLD_THIRD, OLD_FOURTH])))
       ).toBeUndefined();
-      // Longer, but a leading run of the stream plus extra files.
-      expect(resolveConsolidated(verified(whole([BASELINE, SECOND, OLD_THIRD])))).toBeUndefined();
+      // The merged form: the consolidated file recorded beside its drafts.
+      expect(
+        resolveConsolidated(verified(whole([BASELINE, SECOND, OLD_THIRD, OLD_FOURTH])))
+      ).toBeUndefined();
+    });
+
+    it('rejects a longer record that is not the stream in any form', () => {
+      const behind = `draft_append_rejected:${VERSION}:verified_release_target_behind`;
+      // Only part of the superseded run beside the consolidated file.
+      expect(() => resolveConsolidated(verified(whole([BASELINE, SECOND, OLD_THIRD])))).toThrow(
+        behind
+      );
+      expect(() =>
+        resolveConsolidated(verified(whole([BASELINE, OLD_THIRD, sqlFile('009_unknown.sql')])))
+      ).toThrow(behind);
     });
 
     it('still rejects an adopted, strictly shorter leading run', () => {
@@ -300,16 +316,16 @@ describe('same-version draft append planning', () => {
       expect(() => resolveConsolidated(verified(absent))).toThrow(behind);
     });
 
-    it('documents what happens when a third file is appended after a consolidation', () => {
-      const appended = draft([BASELINE, SECOND, APPENDED]);
+    it('plans only the new file when a third file is appended after a consolidation', () => {
+      unpublished.mockReset();
+      const appended = draft([BASELINE, CONSOLIDATED_SECOND, APPENDED]);
       // Pre-consolidation history: recorded 001, 003, 004 under the verified (consolidated) draft.
-      expect(() =>
-        resolve({
-          manifest: appended,
-          manifestChecksum: calculateReleaseManifestChecksum(appended),
-          lock: verified(whole([BASELINE, OLD_THIRD, OLD_FOURTH])),
-        })
-      ).toThrow(`draft_append_rejected:${VERSION}:migration_file_removed_or_reordered`);
+      const append = resolve({
+        manifest: appended,
+        manifestChecksum: calculateReleaseManifestChecksum(appended),
+        lock: verified(whole([BASELINE, OLD_THIRD, OLD_FOURTH])),
+      });
+      expect(append!.pendingFilesByStream.get('core-d1')).toEqual([APPENDED]);
     });
   });
 
@@ -1022,5 +1038,183 @@ describe('same-version draft append publication check', () => {
         productVersion: VERSION,
       })
     ).toThrow(`draft_append_publication_unverifiable:${VERSION}`);
+  });
+});
+
+describe('history from before a migration consolidation', () => {
+  // The environment applied two drafts; the release then replaced them with one file.
+  const DRAFT_A = sqlFile('003_first_old_draft.sql');
+  const DRAFT_B = sqlFile('004_second_old_draft.sql');
+  const CONSOLIDATED = {
+    ...sqlFile('002_0_9_1_core_delta.sql'),
+    supersedes: [DRAFT_A, DRAFT_B],
+  };
+  const NEXT = sqlFile('003_after_consolidation.sql');
+  const reason = (code: string) => `draft_append_rejected:${VERSION}:${code}`;
+  const consolidated = draft([BASELINE, CONSOLIDATED, NEXT]);
+  const consolidatedChecksum = calculateReleaseManifestChecksum(consolidated);
+  const coreStream = consolidated.streams.find((item) => item.id === 'core-d1')!;
+  const plain = (file: { path: string; checksum: string }) => ({
+    path: file.path,
+    checksum: file.checksum,
+  });
+
+  function resolveWith(core: Array<{ path: string; checksum: string }>, tenant = core) {
+    return resolve({
+      manifest: consolidated,
+      manifestChecksum: consolidatedChecksum,
+      lock: lockAt({
+        [pii.id]: state('pii-d1', [PII_BASELINE]),
+        [sharedCore.id]: state('core-d1', core),
+        [tenantCore.id]: state('core-d1', tenant),
+      }),
+    });
+  }
+
+  it('reads the superseded drafts as the consolidated file and plans only the new file', () => {
+    unpublished.mockReset();
+    // The tenant database was recorded with both forms merged, as Control evidence is.
+    const append = resolveWith(
+      [BASELINE, DRAFT_A, DRAFT_B],
+      [BASELINE, plain(CONSOLIDATED), DRAFT_A, DRAFT_B]
+    );
+    expect(append).toBeDefined();
+    expect(append!.pendingFilesByStream.get('core-d1')).toEqual([NEXT]);
+    expect(append!.appendedFileCount).toBe(2);
+    for (const id of [sharedCore.id, tenantCore.id]) {
+      expect(append!.recordedFilesByTarget.get(id)).toEqual([
+        BASELINE,
+        { ...plain(CONSOLIDATED), supersedes: [DRAFT_A, DRAFT_B] },
+      ]);
+    }
+  });
+
+  it('still rejects a partial, edited or extra run of old drafts', () => {
+    expect(() => resolveWith([BASELINE, DRAFT_A])).toThrow(
+      reason('migration_file_removed_or_reordered')
+    );
+    expect(() => resolveWith([BASELINE, DRAFT_A, { ...DRAFT_B, checksum: sha('edited') }])).toThrow(
+      reason('migration_file_removed_or_reordered')
+    );
+    expect(() =>
+      resolveWith([BASELINE, DRAFT_A, DRAFT_B, sqlFile('005_unknown_draft.sql')])
+    ).toThrow(reason('migration_file_removed_or_reordered'));
+    expect(() => resolveWith([BASELINE, DRAFT_B, DRAFT_A])).toThrow(
+      reason('migration_file_removed_or_reordered')
+    );
+    // The consolidated file itself recorded with another checksum: nothing is read differently.
+    expect(() =>
+      resolveWith([BASELINE, { ...plain(CONSOLIDATED), checksum: sha('other') }, DRAFT_A, DRAFT_B])
+    ).toThrow(reason('migration_file_removed_or_reordered'));
+    expect(() =>
+      resolveWith([BASELINE, { ...plain(CONSOLIDATED), checksum: sha('other') }])
+    ).toThrow(reason('migration_file_changed'));
+  });
+
+  it('canonicalizes only a complete run and leaves everything else as recorded', () => {
+    expect(canonicalizeRecordedMigrationFiles([BASELINE, DRAFT_A, DRAFT_B], coreStream)).toEqual([
+      BASELINE,
+      plain(CONSOLIDATED),
+    ]);
+    expect(
+      canonicalizeRecordedMigrationFiles(
+        [BASELINE, plain(CONSOLIDATED), DRAFT_A, DRAFT_B, NEXT],
+        coreStream
+      )
+    ).toEqual([BASELINE, plain(CONSOLIDATED), NEXT]);
+    // The run must be whole, in order and uninterrupted.
+    for (const refused of [
+      [BASELINE, DRAFT_B, DRAFT_A],
+      [BASELINE, DRAFT_A, NEXT, DRAFT_B],
+      [BASELINE, DRAFT_A, DRAFT_B, plain(CONSOLIDATED)],
+      [plain(CONSOLIDATED), BASELINE, DRAFT_A, DRAFT_B],
+      [BASELINE, { ...plain(CONSOLIDATED), checksum: sha('other') }, DRAFT_A, DRAFT_B],
+    ]) {
+      expect(canonicalizeRecordedMigrationFiles(refused, coreStream)).toEqual(refused);
+    }
+    const partial = [BASELINE, DRAFT_B];
+    expect(canonicalizeRecordedMigrationFiles(partial, coreStream)).toEqual(partial);
+    const current = [BASELINE, plain(CONSOLIDATED), NEXT];
+    expect(canonicalizeRecordedMigrationFiles(current, coreStream)).toEqual(current);
+    expect(canonicalizeRecordedMigrationFiles([], coreStream)).toEqual([]);
+  });
+
+  it('rewrites the record when only the appended file is passed as the executed manifest', () => {
+    const lock = lockAt({
+      [pii.id]: state('pii-d1', [PII_BASELINE]),
+      [sharedCore.id]: state('core-d1', [BASELINE, DRAFT_A, DRAFT_B]),
+      [tenantCore.id]: state('core-d1', [BASELINE, DRAFT_A, DRAFT_B]),
+    });
+    // What the update passes after an append: a manifest that holds the executed tail only.
+    const executed = resolveReleaseMigrationExecutionManifest({
+      targetManifest: consolidated,
+      installedProductVersion: VERSION,
+      sameVersionDraftAppend: resolveWith([BASELINE, DRAFT_A, DRAFT_B]),
+    });
+    expect(executed.streams.find((item) => item.id === 'core-d1')!.files).toEqual([NEXT]);
+    const input = {
+      targetIds: [sharedCore.id],
+      manualTargetIds: new Set<string>(),
+      productVersion: VERSION,
+      manifestChecksum: consolidatedChecksum,
+      targetStreamIds: new Map(targets.map((item) => [item.id, item.streamId])),
+      manifest: executed,
+      preserveExistingFiles: true,
+    };
+    expect(
+      withSchemaTargetStates(lock, { ...input, canonicalManifest: consolidated }).schemaTargets![
+        sharedCore.id
+      ]!.files
+    ).toEqual([BASELINE, plain(CONSOLIDATED), NEXT]);
+    // Without the complete manifest the old drafts cannot be recognised and stay as recorded.
+    expect(withSchemaTargetStates(lock, input).schemaTargets![sharedCore.id]!.files).toEqual(
+      [BASELINE, NEXT, DRAFT_A, DRAFT_B].sort((left, right) => left.path.localeCompare(right.path))
+    );
+  });
+
+  it('treats a verified release as current only when the record is the whole stream', () => {
+    const verified = (core: Array<{ path: string; checksum: string }>) =>
+      resolve({
+        manifest: consolidated,
+        manifestChecksum: consolidatedChecksum,
+        lock: lockAt(
+          {
+            [pii.id]: state('pii-d1', [PII_BASELINE]),
+            [sharedCore.id]: state('core-d1', core),
+            [tenantCore.id]: state('core-d1', [BASELINE, plain(CONSOLIDATED), NEXT]),
+          },
+          { manifestChecksum: consolidatedChecksum }
+        ),
+      });
+    const behind = `draft_append_rejected:${VERSION}:verified_release_target_behind`;
+    expect(verified([BASELINE, plain(CONSOLIDATED), NEXT])).toBeUndefined();
+    expect(verified([BASELINE, DRAFT_A, DRAFT_B, NEXT])).toBeUndefined();
+    // Same number of files as the stream, but the newest one is missing.
+    expect(() => verified([BASELINE, DRAFT_A, DRAFT_B])).toThrow(behind);
+    expect(() => verified([BASELINE, plain(CONSOLIDATED)])).toThrow(behind);
+  });
+
+  it('records preserved Control evidence in the consolidated form', () => {
+    const lock = lockAt({
+      [pii.id]: state('pii-d1', [PII_BASELINE]),
+      [sharedCore.id]: state('core-d1', [BASELINE, DRAFT_A, DRAFT_B]),
+      [tenantCore.id]: state('core-d1', [BASELINE, DRAFT_A, DRAFT_B]),
+    });
+    const next = withSchemaTargetStates(lock, {
+      targetIds: [tenantCore.id],
+      manualTargetIds: new Set<string>(),
+      productVersion: VERSION,
+      manifestChecksum: consolidatedChecksum,
+      targetStreamIds: new Map(targets.map((item) => [item.id, item.streamId])),
+      manifest: consolidated,
+      preserveExistingFiles: true,
+    });
+    expect(next.schemaTargets![tenantCore.id]!.files).toEqual([
+      BASELINE,
+      plain(CONSOLIDATED),
+      NEXT,
+    ]);
+    // A target that was not part of the call keeps what it recorded.
+    expect(next.schemaTargets![sharedCore.id]!.files).toEqual([BASELINE, DRAFT_A, DRAFT_B]);
   });
 });
