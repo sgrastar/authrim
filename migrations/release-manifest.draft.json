@@ -98,6 +98,21 @@
             "pii"
           ],
           "files": []
+        },
+        {
+          "id": "control-postgresql",
+          "schemaFamily": "control",
+          "dialect": "postgresql",
+          "targetKind": "postgresql-connection",
+          "logicalRoles": [
+            "control"
+          ],
+          "files": [
+            {
+              "path": "001_control_rollout_status.sql",
+              "checksum": "b800aa2cb9ef8a6f93dd677c9f517adb059c310b2ed783a6e262f3f7c4df6257"
+            }
+          ]
         }
       ]
     }
@@ -623,6 +638,21 @@
               "checksum": "d943b05bd074cd90bcd6ce1cb03c8081824d4f05b1f7bbca44aef1937eb358da"
             }
           ]
+        }
+      ]
+    },
+    {
+      "id": "control-postgresql",
+      "schemaFamily": "control",
+      "dialect": "postgresql",
+      "targetKind": "postgresql-connection",
+      "logicalRoles": [
+        "control"
+      ],
+      "files": [
+        {
+          "path": "001_control_rollout_status.sql",
+          "checksum": "b800aa2cb9ef8a6f93dd677c9f517adb059c310b2ed783a6e262f3f7c4df6257"
         }
       ]
     }
