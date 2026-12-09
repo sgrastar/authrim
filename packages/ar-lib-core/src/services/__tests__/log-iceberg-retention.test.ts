@@ -18,6 +18,7 @@ import {
 import {
   prepareLogIcebergRetentionScope,
   logIcebergRetentionScopeId,
+  requestLogIcebergTenantPurge,
 } from '../log-iceberg-retention-scope';
 import {
   retainLogIcebergScopePage,
@@ -195,6 +196,82 @@ describe('original log TTL and committed snapshot maintenance', () => {
       );
     }
   );
+  async function pipelineMode() {
+    f.catalog.metadata = pipelineMetadata();
+    f.config = {
+      ...f.config,
+      mode: 'pipeline',
+      dbRetentionDays: null,
+      exportIntervalMinutes: null,
+      physicalFingerprint: await logArchivePhysicalFingerprint(f.catalog.metadata),
+    };
+  }
+  async function eventIds(tenantKey: string) {
+    const result = await readSnapshotRecords({
+      table: await f.catalog.loadTable(),
+      store: f.store,
+      tenantKey,
+      sourceDatasets: ['core.audit_log'],
+      nowMs: Date.now(),
+    });
+    return result.records.map((r) => r.event_id).sort();
+  }
+  const purgeState = () =>
+    f.db.prepare('SELECT purge_state,cutoff,state FROM log_iceberg_retention_jobs').get();
+
+  it.each(['scheduled', 'pipeline'] as const)(
+    'purges every row of a requested tenant scope once in %s, and only that tenant',
+    async (mode) => {
+      if (mode === 'pipeline') await pipelineMode();
+      const keep = await f.record('keep'),
+        forever = await f.record('forever', { expiresAt: null }),
+        foreign = await f.record('foreign', { tenantId: 'tenant-b', tenantKey: 'key-b' });
+      await append([keep, forever, foreign]);
+      // A normal run registers the job (and removes nothing here); nothing is purged yet.
+      await finish();
+      expect(await eventIds('key-a')).toEqual(['forever', 'keep']);
+      expect(await requestLogIcebergTenantPurge(f.adapter, f.config, 'key-a')).toBe(1);
+      // Asking again changes nothing, and another tenant is never touched.
+      expect(await requestLogIcebergTenantPurge(f.adapter, f.config, 'key-a')).toBe(0);
+      expect(await requestLogIcebergTenantPurge(f.adapter, f.config, 'key-none')).toBe(0);
+      await finish();
+      expect(await eventIds('key-a')).toEqual([]);
+      expect(await eventIds('key-b')).toEqual(['foreign']);
+      expect(purgeState()).toMatchObject({ purge_state: 'completed' });
+      // One time: a row that arrives afterwards leaves through normal retention only.
+      const late = await f.record('late'),
+        lateExpired = await f.record('late-expired', { expiresAt: 0 });
+      await append([late, lateExpired]);
+      await finish();
+      expect(await eventIds('key-a')).toEqual(['late']);
+      expect(purgeState()).toMatchObject({ purge_state: 'completed' });
+      expect(await requestLogIcebergTenantPurge(f.adapter, f.config, 'key-a')).toBe(0);
+    }
+  );
+  it('purges the DB bodies of a requested tenant scope, rows without an expiry included', async () => {
+    const keep = await f.record('keep'),
+      forever = await f.record('forever', { expiresAt: null });
+    await f.staging.put('tenant-a', keep);
+    await f.staging.put('tenant-a', forever);
+    await finish();
+    expect(
+      f.db.prepare('SELECT event_id FROM log_iceberg_records ORDER BY event_id').all()
+    ).toEqual([{ event_id: 'forever' }, { event_id: 'keep' }]);
+    await requestLogIcebergTenantPurge(f.adapter, f.config, 'key-a');
+    await finish();
+    expect(f.db.prepare('SELECT COUNT(*) AS n FROM log_iceberg_records').get()?.n).toBe(0);
+  });
+  it('does not touch the snapshot maintenance scope when a tenant purge is requested', async () => {
+    await maintenance();
+    await requestLogIcebergTenantPurge(f.adapter, f.config, '__environment__');
+    expect(
+      f.db
+        .prepare(
+          "SELECT purge_state FROM log_iceberg_retention_jobs WHERE source_dataset='system.snapshot_gc'"
+        )
+        .get()
+    ).toEqual({ purge_state: 'none' });
+  });
   it('registers exactly one maintenance scope under the same source business guard', async () => {
     await f.adapter.batch(
       await prepareLogIcebergRetentionScope(f.config, scope, { where: '0', params: [] })

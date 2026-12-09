@@ -2,6 +2,7 @@ import type { AuthrimLock } from './lock.js';
 import type { ReleaseRolloutHandoffStatus } from './release-rollout-handoff.js';
 import {
   calculateReleaseManifestChecksum,
+  canonicalizeRecordedMigrationFiles,
   type ReleaseMigrationManifest,
   type ReleaseMigrationPhysicalTarget,
 } from './release-migrations.js';
@@ -272,6 +273,12 @@ export function withSchemaTargetStates(
     targetStreamIds: ReadonlyMap<string, string | null>;
     manifest: ReleaseMigrationManifest;
     preserveExistingFiles?: boolean;
+    /**
+     * With `preserveExistingFiles`: the complete target manifest. `manifest` may hold only the
+     * files this run executed; the existing record is read against the complete stream, so drafts
+     * a consolidated file superseded are recorded as that file.
+     */
+    canonicalManifest?: ReleaseMigrationManifest;
   }
 ): AuthrimLock {
   const updatedAt = new Date().toISOString();
@@ -289,7 +296,13 @@ export function withSchemaTargetStates(
       ? [
           ...new Map(
             [
-              ...(schemaTargets[targetId]?.files ?? []),
+              // Drafts a consolidated stream file superseded are recorded as that file, so the
+              // record stays a leading run of the stream.
+              ...canonicalizeRecordedMigrationFiles(
+                schemaTargets[targetId]?.files ?? [],
+                input.canonicalManifest?.streams.find((candidate) => candidate.id === streamId) ??
+                  stream
+              ),
               ...stream.files.map((file) => ({ path: file.path, checksum: file.checksum })),
             ].map((file) => [file.path, file] as const)
           ).values(),

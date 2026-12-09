@@ -20,6 +20,13 @@ export async function icebergFixture() {
       '053_log_iceberg_storage.sql'
     )
   );
+  // The retention job's purge column (0.5.2).
+  fixture.db.exec(
+    readMigrationSource(
+      new URL('../../../../../migrations/admin/d1/', import.meta.url),
+      '003_log_iceberg_retention_purge.sql'
+    )
+  );
   fixture.db.exec(
     `CREATE TABLE scheduled_task_leases(task_id TEXT NOT NULL PRIMARY KEY,lease_token TEXT NOT NULL,lease_until INTEGER NOT NULL,updated_at INTEGER NOT NULL)`
   );

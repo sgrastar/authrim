@@ -1,6 +1,7 @@
 import type { AuthrimLock } from './lock.js';
 import {
   assertSameVersionDraftAppendUnpublished,
+  canonicalizeRecordedMigrationFiles,
   evaluateSameVersionDraftAppend,
   type ReleaseMigrationManifest,
   type ReleaseMigrationPhysicalTarget,
@@ -75,14 +76,14 @@ export function resolveSameVersionDraftAppend(input: {
 }
 
 /**
- * True when no target with a stream is behind it.
+ * True when every target with a stream records exactly that stream.
  *
- * A target is behind when its recorded files are missing, empty, or shorter than the stream: an
- * adopted Control database holds a strictly shorter leading run, and a pending-only record (a
- * database without evidence, recorded by a same-version append) is shorter and not a leading run.
- * Neither proves the database holds the whole stream. A record at least as long as the stream is
- * not behind, including history from before a migration consolidation (more files than the
- * consolidated stream, not a leading run of it), recorded under the verified release.
+ * The record is read in the stream's current form first: history from before a migration
+ * consolidation (the superseded drafts instead of the consolidated file) counts as the consolidated
+ * file. After that the files must be the stream's files, by name and checksum. An adopted Control
+ * database (a shorter leading run), a pending-only record (a database without evidence, recorded
+ * by a same-version append) and a record that misses the newest file are all behind; none of them
+ * proves the database holds the whole stream.
  */
 function everyTargetRecordsWholeStream(input: {
   manifest: ReleaseMigrationManifest;
@@ -92,7 +93,16 @@ function everyTargetRecordsWholeStream(input: {
   return input.targets.every((target) => {
     if (!target.streamId) return true;
     const stream = input.manifest.streams.find((candidate) => candidate.id === target.streamId);
+    if (!stream) return true;
     const files = input.lock.schemaTargets?.[target.id]?.files;
-    return !stream || (files !== undefined && files.length >= stream.files.length);
+    if (files === undefined) return false;
+    const recorded = canonicalizeRecordedMigrationFiles(files, stream);
+    return (
+      recorded.length === stream.files.length &&
+      stream.files.every(
+        (file, index) =>
+          recorded[index]!.path === file.path && recorded[index]!.checksum === file.checksum
+      )
+    );
   });
 }

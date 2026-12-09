@@ -23,7 +23,10 @@ import {
 import { validateLogIcebergTable, type LogIcebergCatalogEnv } from './log-iceberg-catalog';
 import { createLogIcebergWritePort, logIcebergMutationScope } from './log-iceberg-runtime';
 import { logIcebergDigest } from './log-iceberg-store';
-import { logIcebergRetentionScopeId } from './log-iceberg-retention-scope';
+import {
+  logIcebergRetentionScopeId,
+  LOG_ICEBERG_PURGE_CUTOFF,
+} from './log-iceberg-retention-scope';
 import { prepareLogIcebergStreamObservations } from './log-iceberg-subject-erasure';
 import { LOG_ICEBERG_DB_NOW, LogIcebergTableLease } from './log-iceberg-lease';
 import {
@@ -46,6 +49,7 @@ interface Job {
   tenant_key: string;
   source_dataset: string;
   cutoff: number;
+  purge_state: 'none' | 'requested' | 'completed';
   state: 'pending' | 'sweeping' | 'completed';
   snapshot_id: string | null;
   scan_cursor_json: string | null;
@@ -83,6 +87,10 @@ function history(job: Job): string[] {
     throw new Error('log_iceberg_retention_history_invalid');
   return v as string[];
 }
+/** A purge run is a job started by a purge request: its cutoff is the unbounded one. */
+function purging(job: Pick<Job, 'cutoff' | 'purge_state'>): boolean {
+  return job.purge_state === 'requested' && job.cutoff === LOG_ICEBERG_PURGE_CUTOFF;
+}
 async function load(admin: DatabaseAdapter, id: string): Promise<Job> {
   const row = await admin.queryOne<Job>(
     'SELECT * FROM log_iceberg_retention_jobs WHERE id=?',
@@ -118,8 +126,8 @@ async function localExpired(
     expires_at: number;
     batch_id: string | null;
   }>(
-    `SELECT id,payload_hmac,expires_at,batch_id FROM log_iceberg_records WHERE tenant_id=? AND source_dataset=? AND expires_at IS NOT NULL AND expires_at<=? ORDER BY id LIMIT 32`,
-    [job.tenant_id, job.source_dataset, job.cutoff],
+    `SELECT id,payload_hmac,expires_at,batch_id FROM log_iceberg_records WHERE tenant_id=? AND source_dataset=? AND (?=1 OR (expires_at IS NOT NULL AND expires_at<=?)) ORDER BY id LIMIT 32`,
+    [job.tenant_id, job.source_dataset, purging(job) ? 1 : 0, job.cutoff],
     { consistencyClass: 'primary_required' }
   );
   if (!rows.length) return 0;
@@ -149,8 +157,15 @@ async function localExpired(
       params: [ids, job.tenant_id, ...lease.params],
     },
     {
-      sql: `DELETE FROM log_iceberg_records WHERE id IN(SELECT value FROM json_each(?)) AND tenant_id=? AND source_dataset=? AND expires_at IS NOT NULL AND expires_at<=? AND ${lease.predicate}`,
-      params: [ids, job.tenant_id, job.source_dataset, job.cutoff, ...lease.params],
+      sql: `DELETE FROM log_iceberg_records WHERE id IN(SELECT value FROM json_each(?)) AND tenant_id=? AND source_dataset=? AND (?=1 OR (expires_at IS NOT NULL AND expires_at<=?)) AND ${lease.predicate}`,
+      params: [
+        ids,
+        job.tenant_id,
+        job.source_dataset,
+        purging(job) ? 1 : 0,
+        job.cutoff,
+        ...lease.params,
+      ],
     },
   ]);
   await lease.assert();
@@ -204,8 +219,13 @@ export async function retainLogIcebergScopePage(
     if (capturing.has(input.tenantKey)) return { complete: false, processed };
     if (job.state === 'completed') {
       await ports.admin.execute(
-        `UPDATE log_iceberg_retention_jobs SET state='pending',cutoff=${LOG_ICEBERG_DB_NOW},snapshot_id=NULL,scan_cursor_json=NULL,mutation_receipt_json=NULL,mutation_history_json='[]',updated_at=${LOG_ICEBERG_DB_NOW} WHERE id=? AND ${lease.predicate}`,
-        [id, ...lease.params]
+        // A requested purge starts here, at a clean boundary: nothing of an earlier run is in flight.
+        `UPDATE log_iceberg_retention_jobs SET state='pending',cutoff=${job.purge_state === 'requested' ? '?' : LOG_ICEBERG_DB_NOW},snapshot_id=NULL,scan_cursor_json=NULL,mutation_receipt_json=NULL,mutation_history_json='[]',updated_at=${LOG_ICEBERG_DB_NOW} WHERE id=? AND ${lease.predicate}`,
+        [
+          ...(job.purge_state === 'requested' ? [LOG_ICEBERG_PURGE_CUTOFF] : []),
+          id,
+          ...lease.params,
+        ]
       );
       job = await load(ports.admin, id);
     }
@@ -343,6 +363,7 @@ export async function retainLogIcebergScopePage(
           tenantKey: input.tenantKey,
           sourceDatasets: [input.sourceDataset],
           nowMs: job.cutoff,
+          ...(purging(job) ? { matchAll: true } : {}),
           pageSize: 32,
           cursor,
         },
@@ -426,8 +447,13 @@ export async function retainLogIcebergScopePage(
     await validateLogIcebergTable(config, table);
     await lease.assert();
     await ports.admin.execute(
-      `UPDATE log_iceberg_retention_jobs SET state='completed',snapshot_id=?,scan_cursor_json=NULL,updated_at=${LOG_ICEBERG_DB_NOW} WHERE id=? AND ${lease.predicate}`,
-      [String(table.metadata['current-snapshot-id'] ?? ''), id, ...lease.params]
+      `UPDATE log_iceberg_retention_jobs SET state='completed',purge_state=CASE WHEN cutoff=? AND purge_state='requested' THEN 'completed' ELSE purge_state END,snapshot_id=?,scan_cursor_json=NULL,updated_at=${LOG_ICEBERG_DB_NOW} WHERE id=? AND ${lease.predicate}`,
+      [
+        LOG_ICEBERG_PURGE_CUTOFF,
+        String(table.metadata['current-snapshot-id'] ?? ''),
+        id,
+        ...lease.params,
+      ]
     );
     await lease.assert();
     return { complete: true, processed };

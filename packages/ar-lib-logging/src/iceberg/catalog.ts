@@ -47,7 +47,9 @@ async function boundedText(response: Response, limit: number): Promise<string> {
       if (!(chunk instanceof Uint8Array)) throw new Error('Invalid catalog response chunk');
       total += chunk.byteLength;
       if (total > limit) {
-        await reader.cancel();
+        // Not awaited: cancelling a partly read fetch body can stay pending in Workers, which the
+        // runtime then reports as a hung request instead of this error.
+        void reader.cancel().catch(() => undefined);
         throw new Error('Catalog response exceeds limit');
       }
       parts.push(chunk);
@@ -135,11 +137,11 @@ export class IcebergRestCatalog implements IcebergCatalogPort {
         signal: controller.signal,
       });
       if (commit && response.status === 409) {
-        await response.body?.cancel();
+        void response.body?.cancel().catch(() => undefined);
         throw new IcebergCatalogConflictError('Iceberg catalog CAS conflict');
       }
       if (!response.ok) {
-        await response.body?.cancel();
+        void response.body?.cancel().catch(() => undefined);
         throw new IcebergCatalogHttpError(response.status);
       }
       const parsed: unknown = parseIcebergJson(await boundedText(response, this.maximumBytes));
