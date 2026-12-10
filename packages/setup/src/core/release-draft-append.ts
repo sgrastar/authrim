@@ -62,7 +62,7 @@ export function resolveSameVersionDraftAppend(input: {
   if (!evaluation.allowed) {
     throw new Error(`draft_append_rejected:${productVersion}:${evaluation.reason}`);
   }
-  if (!evaluation.hasForwardProgress) {
+  if (!evaluation.hasForwardProgress && !carriesMigrationsForNoTargetHere(input)) {
     // The files are unchanged and nothing is behind: only the manifest metadata differs. Running
     // an empty plan would record the new checksum as verified without any database evidence.
     throw new Error(`draft_append_rejected:${productVersion}:no_forward_progress`);
@@ -73,6 +73,31 @@ export function resolveSameVersionDraftAppend(input: {
     ...(input.allowFetch === false ? { allowFetch: false } : {}),
   });
   return evaluation;
+}
+
+/**
+ * True when the draft carries migration files of a stream that none of this environment's
+ * databases belongs to (a PostgreSQL stream in a Cloudflare install, for example).
+ *
+ * Such a draft has a new checksum and nothing to apply here: every database of the environment
+ * already records its whole stream, or the evaluation would have found forward progress. The
+ * update then runs with an empty plan, after each database was read back against its recorded
+ * files like in any other append. Without this, a migration added for another kind of install
+ * would stop every environment that runs the same unpublished version.
+ *
+ * The lock keeps no record of the other streams, so this cannot tell that the files were added
+ * by this draft: once such a stream exists, a later draft that differs in metadata only is
+ * accepted too. That is the same empty plan after the same read-back of every database, so the
+ * metadata-only refusal is kept only where it costs nothing (no such stream in the draft).
+ */
+function carriesMigrationsForNoTargetHere(input: {
+  manifest: ReleaseMigrationManifest;
+  targets: readonly ReleaseMigrationPhysicalTarget[];
+}): boolean {
+  const streamsHere = new Set(input.targets.map((target) => target.streamId));
+  return input.manifest.streams.some(
+    (stream) => stream.files.length > 0 && !streamsHere.has(stream.id)
+  );
 }
 
 /**
