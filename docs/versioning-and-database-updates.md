@@ -658,6 +658,7 @@ see "Adding SQL to the product version the test environment already runs" in sec
 | `migrations/core/postgresql/*.sql`       | Core PostgreSQL SQL               |
 | `migrations/pii/postgresql/*.sql`        | PII PostgreSQL SQL                |
 | `migrations/control/postgresql/*.sql`    | Control PostgreSQL SQL            |
+| `migrations/admin/postgresql/*.sql`      | Admin PostgreSQL SQL              |
 | `migrations/release-manifest.draft.json` | Development SQL file list         |
 | `migrations/releases/<version>.json`     | Fixed SQL file list for a release |
 

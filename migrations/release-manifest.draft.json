@@ -113,6 +113,21 @@
               "checksum": "b800aa2cb9ef8a6f93dd677c9f517adb059c310b2ed783a6e262f3f7c4df6257"
             }
           ]
+        },
+        {
+          "id": "admin-postgresql",
+          "schemaFamily": "admin",
+          "dialect": "postgresql",
+          "targetKind": "postgresql-connection",
+          "logicalRoles": [
+            "admin"
+          ],
+          "files": [
+            {
+              "path": "001_admin_identity.sql",
+              "checksum": "9e779da34f389b61d95231b2a7ef573b7da45a6483fa135b3fad5be578565b8c"
+            }
+          ]
         }
       ]
     }
@@ -653,6 +668,21 @@
         {
           "path": "001_control_rollout_status.sql",
           "checksum": "b800aa2cb9ef8a6f93dd677c9f517adb059c310b2ed783a6e262f3f7c4df6257"
+        }
+      ]
+    },
+    {
+      "id": "admin-postgresql",
+      "schemaFamily": "admin",
+      "dialect": "postgresql",
+      "targetKind": "postgresql-connection",
+      "logicalRoles": [
+        "admin"
+      ],
+      "files": [
+        {
+          "path": "001_admin_identity.sql",
+          "checksum": "9e779da34f389b61d95231b2a7ef573b7da45a6483fa135b3fad5be578565b8c"
         }
       ]
     }
