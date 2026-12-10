@@ -61,8 +61,19 @@ export interface RuntimeAccountDirectoryEntry {
 }
 
 /**
- * The account directory reads the Admin users list needs. Both methods have fixed semantics (the
- * same as the Cloudflare cross-shard listing for the admin users list), so a caller cannot widen
+ * One account store pair of a tenant: the Core store accounts are routed to (`tenant_core/users`)
+ * and its PII store, resolved by the runtime as RuntimeAccountDirectoryEntry's stores are.
+ */
+export interface RuntimeAccountStore {
+  coreBindingRef: string;
+  piiBindingRef: string;
+  coreDb: DatabaseSource;
+  piiDb: DatabaseSource;
+}
+
+/**
+ * The account directory reads the Admin console needs. The account methods have fixed semantics
+ * (the same as the Cloudflare cross-shard reads they stand in for), so a caller cannot widen
  * them: account type `user` only; directory publication `active` only.
  */
 export interface RuntimeAccountDirectoryReadPort {
@@ -84,4 +95,20 @@ export interface RuntimeAccountDirectoryReadPort {
     tenantId: string;
     identifier: string;
   }): Promise<RuntimeAccountDirectoryEntry[]>;
+  /**
+   * The accounts of up to 500 user ids (legacy user ids, exact), for the contacts of a page of an
+   * admin list: the cross-shard `findAdminContacts`. Each account is in any state but
+   * `deleting`/`deleted` (`admin_view`) and has a PII owner row; an id without such an account is
+   * simply absent from the result, never an error. At most one entry per id.
+   */
+  findAdminContacts(input: {
+    tenantId: string;
+    userIds: readonly string[];
+  }): Promise<RuntimeAccountDirectoryEntry[]>;
+  /**
+   * Every account store of the tenant (and of no other tenant), for the tenant-wide RBAC read
+   * views that tally role assignments and group memberships across them, as tenantCoreStores
+   * does for `tenant_core/users`. Never empty for a tenant the runtime holds.
+   */
+  listAccountStores(input: { tenantId: string }): Promise<RuntimeAccountStore[]>;
 }

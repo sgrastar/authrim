@@ -116,6 +116,19 @@ function fakeCore(rows: Row[]) {
         )
         .slice(0, limit);
     }
+    if (sql.includes('id IN (')) {
+      // The contacts read: account ids, then the same number of legacy user ids.
+      const [tenantId, ...ids] = params as string[];
+      const accountIds = ids.slice(0, ids.length / 2);
+      const legacyUserIds = ids.slice(ids.length / 2);
+      return rows.filter(
+        (row) =>
+          row.tenant_id === tenantId &&
+          (accountIds.includes(row.id) || legacyUserIds.includes(row.legacy_user_id)) &&
+          !['deleting', 'deleted'].includes(row.lifecycle_state) &&
+          row.directory_publication_state === 'active'
+      );
+    }
     const [tenantId, accountId, legacyUserId] = params as [string, string, string];
     return rows.filter(
       (row) =>
@@ -151,7 +164,17 @@ function fakePii(owners: Array<{ tenantId: string; userId: string }>) {
       ? { owner_id: userId }
       : null;
   });
-  return { db: { getType: () => 'postgres', queryOne } as unknown as DatabaseAdapter, queryOne };
+  const query = vi.fn(async (_sql: string, params: unknown[]) => {
+    const [tenantId, ...userIds] = params as string[];
+    return owners
+      .filter((owner) => owner.tenantId === tenantId && userIds.includes(owner.userId))
+      .map((owner) => ({ owner_id: owner.userId }));
+  });
+  return {
+    db: { getType: () => 'postgres', query, queryOne } as unknown as DatabaseAdapter,
+    query,
+    queryOne,
+  };
 }
 
 async function setup(
@@ -361,6 +384,111 @@ describe('AWS account directory read port', () => {
     ).rejects.toThrow('aws_data_account_directory_pii_owner_invalid');
     await expect(directory.findAdminUser({ tenantId: 'alpha', identifier: '  ' })).rejects.toThrow(
       'aws_data_account_directory_search_invalid'
+    );
+  });
+
+  it('finds the contacts of a page of user ids in the admin view, leaving out the rest', async () => {
+    const { directory, core, pii } = await setup();
+    const found = await directory.findAdminContacts({
+      tenantId: 'alpha',
+      userIds: ['user-1', 'user-2', 'user-5', 'user-6', 'beta-user', 'nobody', 'user-1'],
+    });
+    // user-5 is being deleted, user-6 unpublished, beta-user of another tenant: absent, no error.
+    expect(
+      found.map((entry) => [entry.legacyUserId, entry.lifecycleState, entry.createdAt])
+    ).toEqual([
+      ['user-1', 'active', 1_000],
+      ['user-2', 'suspended', 3_000],
+    ]);
+    expect(found[0]).toMatchObject({
+      id: 'account:user-1',
+      tenantId: 'alpha',
+      accountType: 'user',
+      coreBindingRef: 'TEST_TDB_CORE',
+      piiBindingRef: 'TEST_TDB_PII',
+    });
+    expect(found[0].coreDb).toBe(core.db);
+    expect(found[0].piiDb).toBe(pii.db);
+    const [sql, params] = core.query.mock.calls[0];
+    expect(sql).toContain('WHERE tenant_id = ?');
+    expect(sql).toContain("lifecycle_state NOT IN ('deleting', 'deleted')");
+    expect(sql).toContain("directory_publication_state = 'active'");
+    expect(params[0]).toBe('alpha');
+    expect(pii.query).toHaveBeenCalledWith(expect.stringContaining('identity_sensitive_values'), [
+      'alpha',
+      'user-1',
+      'user-2',
+    ]);
+    await expect(directory.findAdminContacts({ tenantId: 'alpha', userIds: [] })).resolves.toEqual(
+      []
+    );
+  });
+
+  it('leaves out a contact without a PII owner row and a non-user account', async () => {
+    const service = account('svc', 6_000, { account_type: 'service' });
+    const { directory, pii } = await setup({ rows: [account('user-1', 1_000), service] });
+    pii.query.mockResolvedValueOnce([]);
+    await expect(
+      directory.findAdminContacts({ tenantId: 'alpha', userIds: ['user-1', 'svc'] })
+    ).resolves.toEqual([]);
+  });
+
+  it('fails closed for a contact the Lookup snapshot does not route, an ambiguity or bad input', async () => {
+    const rows = [account('user-1', 1_000), account('user-2', 2_000)];
+    const unrouted = await setup({ rows, lookupFor: [rows[0]] });
+    await expect(
+      unrouted.directory.findAdminContacts({ tenantId: 'alpha', userIds: ['user-2'] })
+    ).rejects.toThrow('aws_data_account_directory_route_invalid');
+
+    // A row whose account id names one user and whose legacy user id names another.
+    const crossed = await setup({
+      rows: [account('user-1', 1_000), account('user-2', 2_000, { legacy_user_id: 'user-1' })],
+    });
+    await expect(
+      crossed.directory.findAdminContacts({ tenantId: 'alpha', userIds: ['user-1'] })
+    ).rejects.toThrow('aws_data_account_directory_search_ambiguous');
+
+    const { directory, core } = await setup();
+    core.query.mockResolvedValueOnce([account('user-1', 1_000, { tenant_id: 'beta' })]);
+    await expect(
+      directory.findAdminContacts({ tenantId: 'alpha', userIds: ['user-1'] })
+    ).rejects.toThrow('aws_data_account_directory_row_invalid');
+    await expect(
+      directory.findAdminContacts({ tenantId: 'beta', userIds: ['user-1'] })
+    ).rejects.toThrow('aws_data_tenant_not_found');
+    await expect(
+      directory.findAdminContacts({ tenantId: 'alpha', userIds: ['bad id'] })
+    ).rejects.toThrow('aws_data_account_directory_search_invalid');
+    await expect(
+      directory.findAdminContacts({
+        tenantId: 'alpha',
+        userIds: Array.from({ length: 501 }, (_, index) => `user-${index}`),
+      })
+    ).rejects.toThrow('aws_data_account_directory_search_invalid');
+  });
+
+  it('names the one Core and PII store of the tenant, and no other tenant', async () => {
+    const { directory, core, pii, value } = await setup();
+    await expect(directory.listAccountStores({ tenantId: 'alpha' })).resolves.toEqual([
+      {
+        coreBindingRef: 'TEST_TDB_CORE',
+        piiBindingRef: 'TEST_TDB_PII',
+        coreDb: core.db,
+        piiDb: pii.db,
+      },
+    ]);
+    await expect(directory.listAccountStores({ tenantId: 'beta' })).rejects.toThrow(
+      'aws_data_tenant_not_found'
+    );
+    const two = createAwsRuntimeDataPorts([
+      {
+        ...value,
+        accountPiiByBindingRef: { ...value.accountPiiByBindingRef, OTHER_PII: pii.db },
+      },
+    ]).accountDirectory;
+    if (!two) throw new Error('directory port missing');
+    await expect(two.listAccountStores({ tenantId: 'alpha' })).rejects.toThrow(
+      'aws_data_account_directory_store_unsupported'
     );
   });
 });

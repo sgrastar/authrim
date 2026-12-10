@@ -1,12 +1,14 @@
 // The account directory read port (RuntimeDataPorts.accountDirectory) on a real PostgreSQL with the
 // core and pii migration streams: keyset pages, tenant scoping on one shared store, BIGINT values
-// read back as numbers, and exact search. Runs only with AUTHRIM_AWS_TEST_DATABASE_URL.
+// read back as numbers, exact search, the contacts of a page of user ids, and the tenant's account
+// stores as the RBAC tallies read them. Runs only with AUTHRIM_AWS_TEST_DATABASE_URL.
 import { randomUUID } from 'node:crypto';
 import { readFile, readdir } from 'node:fs/promises';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { Client, Pool } from 'pg';
 import { PostgresAdapter } from '../../../ar-lib-core/src/db/adapters/postgres-adapter';
 import { renderPortableMigrationSql } from '../../../ar-lib-core/src/migrations/sql-portability';
+import { countGroupMembers } from '../../../ar-lib-core/src/services/tenant-rbac-directory';
 import {
   createLookupBlindIndex,
   type LookupIdentifierRow,
@@ -153,6 +155,20 @@ async function lookupRow(
           ]
         );
       }
+      // Group memberships of both tenants in the one shared store (the table has no foreign key).
+      for (const [id, tenantId, groupId, subjectId] of [
+        ['gm-1', 'tenant-a', 'grp-1', 'a-1'],
+        ['gm-2', 'tenant-a', 'grp-1', 'a-3'],
+        ['gm-3', 'tenant-a', 'grp-2', 'a-3'],
+        ['gm-4', 'tenant-b', 'grp-1', 'b-1'],
+      ]) {
+        await core.query(
+          `INSERT INTO group_memberships
+             (id,tenant_id,group_id,subject_id,assignment_source,created_at,updated_at)
+           VALUES ($1,$2,$3,$4,'manual',$5,$5)`,
+          [id, tenantId, groupId, subjectId, 1_700_000_000]
+        );
+      }
     } finally {
       await core.end();
       await pii.end();
@@ -257,5 +273,42 @@ async function lookupRow(
     await expect(
       b.listAdminUsers({ tenantId: 'tenant-b', limit: 10, after: null })
     ).resolves.toMatchObject({ entries: [{ id: 'account:b-1' }], hasMore: false });
+  });
+
+  it('finds the contacts of a page of user ids in the admin view of the tenant only', async () => {
+    const a = directoryFor('tenant-a');
+    const found = await a.findAdminContacts({
+      tenantId: 'tenant-a',
+      userIds: ['a-1', 'a-2', 'a-5', 'a-6', 'b-1', 'nobody'],
+    });
+    expect(
+      found
+        .map((entry) => [entry.id, entry.tenantId, entry.lifecycleState, entry.createdAt])
+        .sort(([left], [right]) => String(left).localeCompare(String(right)))
+    ).toEqual([
+      ['account:a-1', 'tenant-a', 'active', 1_700_000_001_000],
+      ['account:a-2', 'tenant-a', 'locked', 1_700_000_003_000],
+    ]);
+    await expect(a.findAdminContacts({ tenantId: 'tenant-b', userIds: ['b-1'] })).rejects.toThrow(
+      'aws_data_tenant_not_found'
+    );
+    await expect(
+      directoryFor('tenant-b').findAdminContacts({ tenantId: 'tenant-b', userIds: ['b-1', 'a-1'] })
+    ).resolves.toMatchObject([{ id: 'account:b-1', tenantId: 'tenant-b' }]);
+  });
+
+  it("names the tenant's account store, whose group member counts are the tenant's own", async () => {
+    const stores = await directoryFor('tenant-a').listAccountStores({ tenantId: 'tenant-a' });
+    expect(
+      stores.map(({ coreBindingRef, piiBindingRef }) => [coreBindingRef, piiBindingRef])
+    ).toEqual([['TEST_CORE', 'TEST_PII']]);
+    // COUNT(DISTINCT ...) arrives as a string from node-pg; the tally reads it as a number.
+    const counts = await countGroupMembers(
+      stores.map(({ coreDb }) => coreDb as PostgresAdapter),
+      'tenant-a',
+      ['grp-1', 'grp-2'],
+      1_700_000_100
+    );
+    expect(Object.fromEntries(counts)).toEqual({ 'grp-1': 2, 'grp-2': 1 });
   });
 });

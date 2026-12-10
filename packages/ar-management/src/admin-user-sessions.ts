@@ -31,6 +31,7 @@ import {
   adminAccountCoreAdapter,
 } from './admin-account-storage';
 import { recordAdminOperationAudit } from './admin-operation-audit';
+import { dbInteger } from '@authrim/ar-lib-core/utils/db-row-values';
 
 const AVATAR_CONTENT_TYPES: Record<string, string> = {
   gif: 'image/gif',
@@ -418,12 +419,19 @@ export async function adminSessionsListHandler(c: Context<{ Bindings: Env }>) {
       user_agent: string | null;
     }
 
-    const [totalResult, sessions] = await Promise.all([
+    const [totalResult, rows] = await Promise.all([
       authCtx.coreAdapter.queryOne<{ count: number }>(countQuery, countBindings),
       authCtx.coreAdapter.query<SessionRow>(query, bindings),
     ]);
+    // PostgreSQL returns COUNT(*) and BIGINT as strings; D1's numbers pass through unchanged.
+    const sessions = rows.map((row) => ({
+      ...row,
+      created_at: dbInteger(row.created_at),
+      last_accessed_at: dbInteger(row.last_accessed_at),
+      expires_at: dbInteger(row.expires_at),
+    }));
 
-    const total = totalResult?.count || 0;
+    const total = dbInteger(totalResult?.count) || 0;
     const totalPages = Math.ceil(total / limit);
 
     const userContactMap = await adminAccountContacts(
