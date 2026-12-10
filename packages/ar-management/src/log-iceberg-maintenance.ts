@@ -1,4 +1,5 @@
 import {
+  createLogger,
   ensureDatabaseAdapter,
   isTenantBackupMutationDeferred,
   resolvePlatformSettingsWithSources,
@@ -33,6 +34,14 @@ const SNAPSHOT_SECONDS = { default: 30, min: 5, max: 40 } as const;
 const SNAPSHOT_RUN_LIMIT_MS = 40_000;
 /** What the clean-up had before the setting existed; kept however long the earlier stages took. */
 const SNAPSHOT_MINIMUM_MS = 10_000;
+
+const MAX_LOGGED_FAILURES = 8;
+
+/** The error's code when its message is one, never free text (which could carry data). */
+function failureCode(error: unknown): string {
+  const message = error instanceof Error ? error.message : '';
+  return /^[a-z0-9][a-z0-9_:-]{0,127}$/u.test(message) ? message : 'error';
+}
 
 /** Same reading as the settings resolver gives a number setting: leading integer, then the range. */
 function clampSnapshotSeconds(value: unknown): number {
@@ -78,7 +87,16 @@ export async function runLogIcebergScheduledMaintenance(
     throw new Error('log_iceberg_maintenance_metadata_unavailable');
   const admin = ensureDatabaseAdapter(env.DB_ADMIN, 'log-iceberg-maintenance');
   let failed = false;
-  const attempt = async (run: () => Promise<unknown>) => {
+  // One line per run says where the minute went and which stage failed: a failed stage is
+  // otherwise only visible as `log_iceberg_maintenance_deferred`, with no cause.
+  const stageMs: Record<string, number> = {};
+  const failures: { stage: string; code: string }[] = [];
+  const fail = (stage: string, code: string) => {
+    failed = true;
+    if (failures.length < MAX_LOGGED_FAILURES) failures.push({ stage, code });
+  };
+  const attempt = async (stage: string, run: () => Promise<unknown>) => {
+    const from = Date.now();
     try {
       const result = await run();
       if (
@@ -88,30 +106,39 @@ export async function runLogIcebergScheduledMaintenance(
         typeof result.failed === 'number' &&
         result.failed > 0
       )
-        failed = true;
+        fail(stage, 'reported_failed');
     } catch (error) {
       // A tenant backup export asked background work to wait: this scope skips the run, which
       // is not a failure of the maintenance.
-      if (!isTenantBackupMutationDeferred(error)) failed = true;
+      if (!isTenantBackupMutationDeferred(error)) fail(stage, failureCode(error));
+    } finally {
+      stageMs[stage] = (stageMs[stage] ?? 0) + (Date.now() - from);
     }
   };
+  const finish = () => {
+    const details = { totalMs: Date.now() - started, stageMs, failures };
+    const log = createLogger().module('LOG-ARCHIVE-MAINTENANCE');
+    if (!failed) return log.info('Log archive maintenance run completed', details);
+    log.warn('Log archive maintenance run had failed stages', details);
+    throw new Error('log_iceberg_maintenance_deferred');
+  };
   // Prepared publications must be reconciled even when this is not an export tick.
-  await attempt(() => writer.reconcileCorePublications({ limit: 16 }));
+  await attempt('reconcile', () => writer.reconcileCorePublications({ limit: 16 }));
   if (config.localStagingOnly) {
     // Local dev deliberately has no remote Catalog or proof. Keep its encrypted
     // hot source; never report a successful cold export or delete on hot age.
-    if (failed) throw new Error('log_iceberg_maintenance_deferred');
+    finish();
     return { ran: true, mode: config.mode };
   }
   if (config.mode === 'pipeline') {
-    await attempt(() => runLogIcebergDelivery(env));
-    await attempt(() => runLogIcebergRetryCleanup(env));
+    await attempt('delivery', () => runLogIcebergDelivery(env));
+    await attempt('retry_cleanup', () => runLogIcebergRetryCleanup(env));
     // Intents a dead writer left `preparing` with no publication: resumed or abandoned.
-    await attempt(() => runLogIcebergIntentReclaim(env));
+    await attempt('intent_reclaim', () => runLogIcebergIntentReclaim(env));
   } else {
     if (config.exportIntervalMinutes === null) throw new Error('log_iceberg_schedule_invalid');
     if (Math.floor(event.scheduledTime / 60000) % config.exportIntervalMinutes === 0)
-      await attempt(() => runLogIcebergExport(env));
+      await attempt('export', () => runLogIcebergExport(env));
   }
   const key = `jobs:log-iceberg:retention-cursor:${config.generation}`;
   const after = (await env.AUTHRIM_CONFIG.get(key)) ?? '';
@@ -127,7 +154,7 @@ export async function runLogIcebergScheduledMaintenance(
   let nextCursor = after;
   for (const scope of scopes) {
     if (Date.now() >= deadline) break;
-    await attempt(async () => {
+    await attempt('retention', async () => {
       for (let step = 0; step < STEPS && Date.now() < deadline; step++) {
         const result = await runLogIcebergRetention(env, {
           tenantId: scope.tenant_id,
@@ -159,7 +186,7 @@ export async function runLogIcebergScheduledMaintenance(
   let nextErasureCursor = erasureAfter;
   for (const row of erasures) {
     if (Date.now() >= erasureDeadline) break;
-    await attempt(() =>
+    await attempt('erasure', () =>
       eraseLogIcebergSubject(env, {
         tenantId: row.tenant_id,
         sourceDataset: 'pii.pii_log',
@@ -171,7 +198,7 @@ export async function runLogIcebergScheduledMaintenance(
   }
   if (erasedVisited === erasures.length && erasures.length < PAGE_SIZE) nextErasureCursor = '';
   await env.AUTHRIM_CONFIG.put(erasureKey, nextErasureCursor);
-  await attempt(async () => {
+  await attempt('snapshot', async () => {
     // Bounded by time, not by the per-scope step count: one snapshot of a large table takes many
     // steps to inventory, so a backlog of snapshots needs every step the minute can spare.
     const allowed = (await snapshotMaintenanceSeconds(env)) * 1000;
@@ -201,7 +228,7 @@ export async function runLogIcebergScheduledMaintenance(
     nextPurge = purgeAfter;
   for (const scope of purgeScopes) {
     if (Date.now() >= purgeDeadline) break;
-    await attempt(() =>
+    await attempt('pii_purge', () =>
       resumePendingPiiPurges(env, config.generation, scope.tenant_id, purgeDeadline)
     );
     nextPurge = scope.id;
@@ -209,7 +236,7 @@ export async function runLogIcebergScheduledMaintenance(
   }
   if (purgeVisited === purgeScopes.length && purgeScopes.length < PAGE_SIZE) nextPurge = '';
   await env.AUTHRIM_CONFIG.put(purgeKey, nextPurge);
-  if (failed) throw new Error('log_iceberg_maintenance_deferred');
+  finish();
   return { ran: true, mode: config.mode };
 }
 

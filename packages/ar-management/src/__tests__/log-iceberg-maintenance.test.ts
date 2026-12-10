@@ -300,3 +300,72 @@ describe('new-mode maintenance on the existing minute tick', () => {
     expect(mocks.query).not.toHaveBeenCalled();
   });
 });
+
+describe('the run log', () => {
+  const pipeline = {
+    mode: 'pipeline',
+    exportIntervalMinutes: null,
+    generation: 'generation',
+    tableUuid: 'uuid',
+  };
+  const lines = (spy: { mock: { calls: unknown[][] } }) =>
+    spy.mock.calls
+      .map((call) => {
+        try {
+          return JSON.parse(String(call[0])) as Record<string, unknown>;
+        } catch {
+          return {};
+        }
+      })
+      .filter((line) => line.module === 'LOG-ARCHIVE-MAINTENANCE');
+  beforeEach(() => {
+    vi.resetAllMocks();
+    mocks.parse.mockReturnValue(pipeline);
+    mocks.query.mockResolvedValue([]);
+    mocks.get.mockResolvedValue(null);
+    mocks.put.mockResolvedValue(undefined);
+    mocks.reconcile.mockResolvedValue({});
+    mocks.delivery.mockResolvedValue({ queued: 0 });
+    mocks.retry.mockResolvedValue({});
+    mocks.reclaim.mockResolvedValue({});
+    mocks.snapshots.mockResolvedValue({ complete: false, progressed: false });
+    mocks.settings.mockResolvedValue({ values: { [SECONDS]: 30 }, sources: {}, locked: [] });
+  });
+  it('names the time each stage took when the run succeeds', async () => {
+    const info = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    await tick(1);
+    const [line] = lines(info);
+    expect(line?.message).toBe('Log archive maintenance run completed');
+    expect(Object.keys(line?.stageMs as object)).toEqual([
+      'reconcile',
+      'delivery',
+      'retry_cleanup',
+      'intent_reclaim',
+      'snapshot',
+    ]);
+    expect(line?.failures).toEqual([]);
+    info.mockRestore();
+  });
+  it('names the stage that failed and its error code, and never free error text', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    mocks.delivery.mockRejectedValue(new Error('log_iceberg_catalog_timeout'));
+    mocks.snapshots.mockRejectedValue(new Error('Request to https://example.test/a?b failed'));
+    mocks.retry.mockResolvedValue({ failed: 2 });
+    await expect(tick(1)).rejects.toThrow('log_iceberg_maintenance_deferred');
+    const [line] = lines(warn);
+    expect(line?.message).toBe('Log archive maintenance run had failed stages');
+    expect(line?.failures).toEqual([
+      { stage: 'delivery', code: 'log_iceberg_catalog_timeout' },
+      { stage: 'retry_cleanup', code: 'reported_failed' },
+      { stage: 'snapshot', code: 'error' },
+    ]);
+    warn.mockRestore();
+  });
+  it('does not count a run a tenant backup asked to wait as a failed stage', async () => {
+    const info = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    mocks.delivery.mockRejectedValue(new TenantBackupMutationDeferredError());
+    await tick(1);
+    expect(lines(info)[0]?.failures).toEqual([]);
+    info.mockRestore();
+  });
+});
