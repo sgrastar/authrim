@@ -1,4 +1,4 @@
-import { manifestMightMatch } from 'icebird/src/prune.js';
+import { fileMightMatch, manifestMightMatch, partitionMightMatch } from 'icebird/src/prune.js';
 import type { fetchManifestEntries } from 'icebird/src/manifest.js';
 import type { IcebergTableMetadata } from './types.js';
 import { IcebergBudgetError } from './types.js';
@@ -21,6 +21,12 @@ export async function findSnapshotFile(options: {
   resolver: ReturnType<typeof safeReadResolver>;
   position: ManifestScanPosition;
   filter?: ArchiveParquetFilter;
+  /**
+   * Also skip a data file whose column bounds for the filter's column rule it out. Off by
+   * default: a data file is otherwise skipped only by its partition value, which is exact, while
+   * bounds are trusted only by a caller that looks again without them when it finds nothing.
+   */
+  filterByBounds?: boolean;
   /** Skip data manifests added by a snapshot committed before this time (ms). Manifests whose
    * snapshot is no longer in the metadata are still read, since their age is unknown. */
   dataManifestsAddedFrom?: number;
@@ -145,6 +151,11 @@ export async function findSnapshotFile(options: {
               result ||
               (manifestIndex === options.position.manifest &&
                 entryIndex < options.position.entry) ||
+              // A manifest that holds files of many partitions passes the summary test above
+              // as a whole: each file's own partition value says whether it can hold a row.
+              (options.filter &&
+                (!partitionMightMatch(options.filter, entry, schema, options.metadata) ||
+                  (options.filterByBounds && !fileMightMatch(options.filter, entry, schema)))) ||
               !options.mayMatch(entry)
             )
               continue;

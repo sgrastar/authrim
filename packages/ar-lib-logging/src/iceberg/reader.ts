@@ -77,6 +77,12 @@ export interface SnapshotReadOptions {
   eventAtFrom?: number;
   providerIngestedAtFrom?: number;
   providerIngestedAtTo?: number;
+  /**
+   * Also skip data files whose column bounds for the provider ingest time are outside the
+   * window above. Results can differ from a read without it if a file's bounds are wrong, so it
+   * is only for a caller that reads again without it when a row is not found (a proof read).
+   */
+  providerIngestedBoundsPruning?: boolean;
   /** Lower bound (ms) on the commit time of the snapshot that added a data manifest. */
   dataManifestsAddedFrom?: number;
   eventAtTo?: number;
@@ -398,6 +404,7 @@ async function scopeDigest(
     includeDeleted,
     // Appended only when set so cursors issued without the bound keep their digest.
     ...(options.dataManifestsAddedFrom === undefined ? [] : [options.dataManifestsAddedFrom]),
+    ...(options.providerIngestedBoundsPruning ? ['provider-bounds'] : []),
     ...(options.equals && Object.keys(options.equals).length
       ? [LOG_ARCHIVE_EQUALS_FIELDS.map((key) => [key, [...(options.equals?.[key] ?? [])].sort()])]
       : []),
@@ -488,6 +495,7 @@ async function readPage(
     resolver,
     position: cursor?.position ?? options.startPosition ?? { manifest: 0, entry: 0, row: 0 },
     filter: providerFilter,
+    filterByBounds: options.providerIngestedBoundsPruning === true,
     dataManifestsAddedFrom: options.dataManifestsAddedFrom,
     // Live Pipeline manifests can advertise logical bounds that omit rows present in their
     // Parquet file (including long event IDs). They cannot prove that a scoped row is absent.
@@ -604,7 +612,14 @@ async function readPage(
     rowStart: position.row,
     rowEnd: Math.min(count, position.row + 100_000),
     filter: queryFilter,
-    columns: cursor?.columns,
+    // Column offsets belong to the file the cursor stopped in. A cursor issued before data files
+    // were skipped by partition can point into a file this scan no longer selects.
+    columns:
+      cursor &&
+      cursor.position.manifest === position.manifest &&
+      cursor.position.entry === position.entry
+        ? cursor.columns
+        : undefined,
     select: {
       field: options.eventIds ? 'event_id' : options.subjectIds ? 'subject_id' : 'tenant_key',
       maxMatches: size,
