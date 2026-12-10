@@ -65,17 +65,18 @@ version whose tag is reachable from remote `main`.
 
 ## Layout
 
-| Path                                  | Stream / target      | Notes                                                                                                          |
-| ------------------------------------- | -------------------- | -------------------------------------------------------------------------------------------------------------- |
-| `migrations/core/d1/*.sql`            | `core-d1`            | Runtime protocol, identity, consent, flow, directory auth, and end-user auth state.                            |
-| `migrations/pii/d1/*.sql`             | `pii-d1`             | Personal data, linked identities, sensitive values, and PII audit rows.                                        |
-| `migrations/admin/d1/*.sql`           | `admin-d1`           | Admin users, RBAC, approvals, jobs, logging, storage, identity mapping, and admin object catalog.              |
-| `migrations/control/d1/*.sql`         | `control-d1`         | Durable fleet inventory, rollout coordination, provisioning, and recovery state.                               |
-| `migrations/lookup/d1/*.sql`          | `lookup-d1`          | Identifier lookup, routing, bucket state, and retention controls.                                              |
-| `migrations/plugin-runner/d1/*.sql`   | `plugin-runner-d1`   | Plugin registry, activation, runtime resources, and delivery controls.                                         |
-| `migrations/core/postgresql/*.sql`    | `core-postgresql`    | PostgreSQL core, custom-claim, and policy schema.                                                              |
-| `migrations/pii/postgresql/*.sql`     | `pii-postgresql`     | PostgreSQL PII schema.                                                                                         |
-| `migrations/control/postgresql/*.sql` | `control-postgresql` | PostgreSQL Control schema (rollout status tables only so far; no fresh-install baseline until the next x.y.0). |
+| Path                                  | Stream / target      | Notes                                                                                                                                 |
+| ------------------------------------- | -------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
+| `migrations/core/d1/*.sql`            | `core-d1`            | Runtime protocol, identity, consent, flow, directory auth, and end-user auth state.                                                   |
+| `migrations/pii/d1/*.sql`             | `pii-d1`             | Personal data, linked identities, sensitive values, and PII audit rows.                                                               |
+| `migrations/admin/d1/*.sql`           | `admin-d1`           | Admin users, RBAC, approvals, jobs, logging, storage, identity mapping, and admin object catalog.                                     |
+| `migrations/control/d1/*.sql`         | `control-d1`         | Durable fleet inventory, rollout coordination, provisioning, and recovery state.                                                      |
+| `migrations/lookup/d1/*.sql`          | `lookup-d1`          | Identifier lookup, routing, bucket state, and retention controls.                                                                     |
+| `migrations/plugin-runner/d1/*.sql`   | `plugin-runner-d1`   | Plugin registry, activation, runtime resources, and delivery controls.                                                                |
+| `migrations/core/postgresql/*.sql`    | `core-postgresql`    | PostgreSQL core, custom-claim, and policy schema.                                                                                     |
+| `migrations/pii/postgresql/*.sql`     | `pii-postgresql`     | PostgreSQL PII schema.                                                                                                                |
+| `migrations/control/postgresql/*.sql` | `control-postgresql` | PostgreSQL Control schema (rollout status tables only so far; no fresh-install baseline until the next x.y.0).                        |
+| `migrations/admin/postgresql/*.sql`   | `admin-postgresql`   | PostgreSQL Admin schema (admin sign-in, session and console-boot tables only so far; no fresh-install baseline until the next x.y.0). |
 
 The schema family is always the first path component. `external` is an execution/profile property,
 not a schema identity. Release manifest format 2 records `schemaFamily`, `dialect`, `targetKind`, and

@@ -113,6 +113,7 @@ const BASELINE_FILENAME_PARTS: Readonly<Record<string, readonly [string, string]
   'core-postgresql': ['001', 'core_baseline.sql'],
   'pii-postgresql': ['001', 'pii_baseline.sql'],
   'control-postgresql': ['001', 'control_baseline.sql'],
+  'admin-postgresql': ['001', 'admin_baseline.sql'],
 };
 
 const LEGACY_STREAM_IDS: Readonly<Record<string, MigrationStreamId>> = {
