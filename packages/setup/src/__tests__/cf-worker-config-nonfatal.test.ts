@@ -112,4 +112,34 @@ describe('saveMasterWranglerConfigs when a setting has no cf form', () => {
     // The earlier copy is gone either way: it would name another TOML than the one just written.
     expect(existsSync(cfPath)).toBe(false);
   });
+
+  it('fails the generation for a new environment that will deploy with cf', async () => {
+    const { saveMasterWranglerConfigs } = await import('../core/wrangler-sync.js');
+    dir = await mkdtemp(join(tmpdir(), 'authrim-cf-config-'));
+    const config = createArchiveTestConfig('test');
+    config.components.adminUi = false;
+    selectScheduledArchive(config);
+    const input = {
+      baseDir: dir,
+      env: 'test',
+      validateCapabilities: false,
+      components: ['ar-discovery' as const],
+    };
+    const resources = archiveResourceIds(config, { d1: {}, kv: {} });
+
+    // No lock yet: a new environment's lock is saved after its settings, so the caller says
+    // which tool it is about to record.
+    const result = await saveMasterWranglerConfigs(config, resources, {
+      ...input,
+      workerDeployTool: 'cf',
+    });
+    expect(result.success).toBe(false);
+    expect(result.errors).toEqual(['ar-discovery: cf_config_duplicate_binding:DB']);
+
+    const wrangler = await saveMasterWranglerConfigs(config, resources, {
+      ...input,
+      workerDeployTool: 'wrangler',
+    });
+    expect(wrangler).toMatchObject({ success: true, errors: [] });
+  });
 });
