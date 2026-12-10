@@ -1,5 +1,7 @@
 import { logIcebergRestorePendingSql } from './log-iceberg-restore-hold';
 import {
+  IcebergBudgetError,
+  LOG_ARCHIVE_READ_LIMITS,
   verifySnapshotBatch,
   type IcebergCatalogPort,
   type IcebergObjectStore,
@@ -52,7 +54,55 @@ interface RetryHead {
   expires_at: number | null;
   state: 'preparing' | 'pending' | 'queued' | 'ingested' | 'erased';
   publication_id: string | null;
+  stream_acknowledged_at: number | null;
+  last_error_code: string | null;
+  created_at: number;
   cutoff: number;
+}
+/** Clock difference allowed between this database and the pipeline provider. */
+const PROOF_CLOCK_SKEW_MS = 10 * 60 * 1000;
+/** How long after the stream accepted a record the provider may still stamp it as ingested. */
+const PROOF_INGEST_AFTER_MS = 60 * 60 * 1000;
+/** A record the stream accepted this recently may simply not be committed yet. */
+const PROOF_COMMIT_WAIT_MS = 15 * 60 * 1000;
+const RECORD_MISSING = 'Archive verification record missing';
+/** A proof this page had no time or no wide look left for: tried again first, and soon. */
+const PROOF_DEFERRED = 'log_iceberg_retry_cleanup_proof_deferred';
+/**
+ * The bounded proof did not find the record and the page had no wide look left for it. The code
+ * stays on the row, so its next page starts with the wide look instead of repeating a bounded
+ * read that may leave too little of the page for it.
+ */
+const WIDE_LOOK_WAITING = 'log_iceberg_retry_cleanup_wide_look_waiting';
+const PROOF_DEFERRED_RETRY_MS = 60_000;
+const RETRY_MS = 300_000;
+/** The least of the page's time a bounded proof, and a wide look, is started with. */
+const PROOF_MIN_MS = 500;
+const WIDE_LOOK_MIN_MS = 5000;
+
+/**
+ * Where in a Pipeline table the record can be, from what its outbox row says: the provider
+ * ingested it after the row was created and around the time the stream accepted it, and no
+ * manifest committed before the row existed holds it. Without these bounds the proof reads every
+ * data file of the table (Pipeline manifests cannot be pruned by tenant or event), which stops at
+ * the read budget once the table has more files than one read may open. The bounds only narrow
+ * where to look: a record not found inside them is looked for again without them.
+ */
+function proofWindow(row: RetryHead): {
+  providerIngestedAtFrom: number;
+  dataManifestsAddedFrom: number;
+  providerIngestedAtTo?: number;
+} | null {
+  if (!Number.isSafeInteger(row.created_at) || row.created_at <= PROOF_CLOCK_SKEW_MS) return null;
+  const from = row.created_at - PROOF_CLOCK_SKEW_MS;
+  const accepted = row.stream_acknowledged_at;
+  return {
+    providerIngestedAtFrom: from,
+    dataManifestsAddedFrom: from,
+    ...(accepted !== null && Number.isSafeInteger(accepted) && accepted >= row.created_at
+      ? { providerIngestedAtTo: accepted + PROOF_INGEST_AFTER_MS }
+      : {}),
+  };
 }
 export interface LogIcebergRetryCleanupPorts {
   admin: DatabaseAdapter;
@@ -93,6 +143,64 @@ export async function cleanupLogIcebergRetryPage(
   if (!(await lease.acquire())) return { leased: false, retired: 0, retained: 0, failed: 0 };
   const result = { leased: true, retired: 0, retained: 0, failed: 0 };
   const deadline = Date.now() + 10000;
+  // One table load serves the page: a record proven present in a snapshot that was current
+  // seconds ago is proven ingested, and the metadata of a large table is megabytes per load.
+  let loaded: IcebergLoadedTable | undefined;
+  const currentTable = async (): Promise<IcebergLoadedTable> => {
+    if (!loaded) {
+      const table = await ports.catalog.loadTable();
+      await validateLogIcebergTable(config, table);
+      loaded = table;
+    }
+    return loaded;
+  };
+  // The wide look (no bounds) reads until the page's time is gone: one row of a page takes it.
+  // The rows it was refused are tried again first and soon, so the same row does not take it
+  // on every page while a record outside its bounds waits behind it.
+  let wideLookUsed = false;
+  const prove = async (row: RetryHead, record: LogArchiveRecord, tenantKey: string) => {
+    const table = await currentTable();
+    // Every proof read ends with the page: a read never gets a fresh ten seconds of its own.
+    const verify = (window: ReturnType<typeof proofWindow>, leastMs: number) => {
+      const left = deadline - Date.now();
+      if (left < leastMs) throw new Error(PROOF_DEFERRED);
+      return verifySnapshotBatch({
+        table,
+        store: ports.store(table),
+        tenantKey,
+        sourceDatasets: [row.source_dataset],
+        snapshotId: String(table.metadata['current-snapshot-id'] ?? ''),
+        nowMs: row.cutoff,
+        expectedRecords: [record],
+        limits: { deadlineMs: Math.min(LOG_ARCHIVE_READ_LIMITS.deadlineMs, left) },
+        ...(window ?? {}),
+      });
+    };
+    const window = row.last_error_code === WIDE_LOOK_WAITING ? null : proofWindow(row);
+    try {
+      if (window) {
+        try {
+          await verify(window, PROOF_MIN_MS);
+          return;
+        } catch (error) {
+          if (!(error instanceof Error) || error.message !== RECORD_MISSING) throw error;
+        }
+        const accepted = row.stream_acknowledged_at ?? row.created_at;
+        if (row.cutoff - accepted < PROOF_COMMIT_WAIT_MS)
+          throw new Error('log_iceberg_retry_cleanup_not_committed_yet');
+      }
+      if (wideLookUsed || deadline - Date.now() < WIDE_LOOK_MIN_MS)
+        throw new Error(WIDE_LOOK_WAITING);
+      wideLookUsed = true;
+      await verify(null, WIDE_LOOK_MIN_MS);
+    } catch (error) {
+      if (error instanceof IcebergBudgetError)
+        throw new Error('log_iceberg_retry_cleanup_read_budget');
+      if (error instanceof Error && error.message === RECORD_MISSING)
+        throw new Error('log_iceberg_retry_cleanup_record_missing');
+      throw error;
+    }
+  };
   try {
     const rows = await ports.admin.query<RetryHead>(
       `SELECT o.*,${LOG_ICEBERG_DB_NOW} AS cutoff FROM log_iceberg_outbox o
@@ -142,19 +250,8 @@ export async function cleanupLogIcebergRetryPage(
             await ports.authenticate(record, tenantKey);
             // Consumer deliberately skips expired arrivals. Their authenticated
             // original TTL is sufficient even if a Stream row never existed.
-            if (record.expires_at === null || record.expires_at > row.cutoff) {
-              const table = await ports.catalog.loadTable();
-              await validateLogIcebergTable(config, table);
-              await verifySnapshotBatch({
-                table,
-                store: ports.store(table),
-                tenantKey,
-                sourceDatasets: [row.source_dataset],
-                snapshotId: String(table.metadata['current-snapshot-id'] ?? ''),
-                nowMs: row.cutoff,
-                expectedRecords: [record],
-              });
-            }
+            if (record.expires_at === null || record.expires_at > row.cutoff)
+              await prove(row, record, tenantKey);
           }
           await lease.assert();
           const changed = await ports.admin.execute(
@@ -221,7 +318,7 @@ export async function cleanupLogIcebergRetryPage(
             ? error.message
             : 'log_iceberg_retry_cleanup_pending';
         await ports.admin.execute(
-          `UPDATE log_iceberg_outbox SET next_attempt_at=${LOG_ICEBERG_DB_NOW}+300000,last_error_code=? WHERE id=? AND payload_erased_at IS NULL AND ${lease.predicate}`,
+          `UPDATE log_iceberg_outbox SET next_attempt_at=${LOG_ICEBERG_DB_NOW}+${code === PROOF_DEFERRED || code === WIDE_LOOK_WAITING ? PROOF_DEFERRED_RETRY_MS : RETRY_MS},last_error_code=? WHERE id=? AND payload_erased_at IS NULL AND ${lease.predicate}`,
           [code, row.id, ...lease.params]
         );
         result.failed++;
