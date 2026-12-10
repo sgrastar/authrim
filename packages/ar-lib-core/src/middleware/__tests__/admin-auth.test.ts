@@ -1695,6 +1695,81 @@ describe('adminAuthMiddleware', () => {
       );
     });
 
+    describe('a session row as a PostgreSQL driver returns it (BIGINT as decimal strings)', () => {
+      const userId = 'admin-user-string-row';
+      const stringSession = (overrides: Record<string, unknown>) => ({
+        ...createValidSession(userId),
+        expires_at: String(Date.now() + 3_600_000),
+        created_at: '1000',
+        ...overrides,
+      });
+      const fetchWith = async (
+        session: Record<string, unknown>,
+        options: Parameters<typeof createTestApp>[1] = {}
+      ) => {
+        const db = createMockDB({
+          session: session as never,
+          adminUser: createValidAdminUser(userId),
+          roles: createAdminRoles(['ar_tenant_admin']),
+        });
+        return createTestApp(createMockEnv({ DB: db }), options).fetch(
+          new Request('http://localhost/api/admin/test', {
+            headers: { Cookie: `authrim_admin_session=${VALID_SESSION_ID}` },
+          })
+        );
+      };
+
+      it('does not read the flag "0" as MFA verified', async () => {
+        const response = await fetchWith(stringSession({ mfa_verified: '0' }));
+        expect(response.status).toBe(200);
+        const body = await response.json<{ adminAuth: { mfaVerified: boolean } }>();
+        expect(body.adminAuth.mfaVerified).toBe(false);
+      });
+
+      it('refuses a route that requires MFA when the flag is "0"', async () => {
+        const response = await fetchWith(stringSession({ mfa_verified: '0' }), {
+          requireMfa: true,
+        });
+        expect(response.status).toBe(403);
+        await expect(response.json()).resolves.toMatchObject({ error: 'mfa_required' });
+      });
+
+      it('reads the flag "1" as MFA verified and the times as numbers', async () => {
+        const response = await fetchWith(
+          stringSession({
+            mfa_verified: '1',
+            mfa_verified_at: '999',
+            passkey_verified_at: '5000',
+            passkey_credential_id: 'credential-1',
+            second_factor_id: 'sf-1',
+            second_factor_verified_at: '7000',
+          })
+        );
+        expect(response.status).toBe(200);
+        const body = await response.json<{
+          adminAuth: {
+            mfaVerified: boolean;
+            authenticationTimeMs: number;
+            secondFactorVerifiedAtMs?: number;
+            sessionExpiresAt: number;
+          };
+        }>();
+        expect(body.adminAuth.mfaVerified).toBe(true);
+        expect(body.adminAuth.authenticationTimeMs).toBe(5000);
+        expect(body.adminAuth.secondFactorVerifiedAtMs).toBe(7000);
+        expect(typeof body.adminAuth.sessionExpiresAt).toBe('number');
+      });
+
+      it('compares a later MFA time with the sign-in time as numbers', async () => {
+        // As text "999" > "1000", which would wrongly pick the MFA time.
+        const response = await fetchWith(
+          stringSession({ mfa_verified: '1', created_at: '1000', mfa_verified_at: '999' })
+        );
+        const body = await response.json<{ adminAuth: { authenticationTimeMs: number } }>();
+        expect(body.adminAuth.authenticationTimeMs).toBe(1000);
+      });
+    });
+
     it.each([
       [
         'the last verified passkey',

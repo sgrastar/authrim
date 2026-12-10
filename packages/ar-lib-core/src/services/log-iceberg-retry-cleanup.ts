@@ -79,6 +79,17 @@ const RETRY_MS = 300_000;
 /** The least of the page's time a bounded proof, and a wide look, is started with. */
 const PROOF_MIN_MS = 500;
 const WIDE_LOOK_MIN_MS = 5000;
+const RECORD_MISSING_CODE = 'log_iceberg_retry_cleanup_record_missing';
+const READ_BUDGET_CODE = 'log_iceberg_retry_cleanup_read_budget';
+/** Rows of one tenant and dataset proven by one read, and how far apart their bounds may lie. */
+const PROOF_BATCH_ROWS = 16;
+const PROOF_BATCH_SPAN_MS = 2 * 60 * 60 * 1000;
+/** Batch proofs start only while this much of the page is left for retiring what they prove. */
+const PROOF_BATCH_MIN_MS = 4000;
+/** Left of the page after a batch read, for retiring what it proved and recording what failed. */
+const PROOF_BATCH_RESERVE_MS = 3000;
+/** A batch with this row failed: the row is proven on its own from then on. */
+const PROVE_ALONE = 'log_iceberg_retry_cleanup_prove_alone';
 
 /**
  * Where in a Pipeline table the record can be, from what its outbox row says: the provider
@@ -159,11 +170,118 @@ export async function cleanupLogIcebergRetryPage(
     }
     return loaded;
   };
+  const loadRecord = async (row: RetryHead, tenantKey: string): Promise<LogArchiveRecord> => {
+    const record = await ports.readPayload(reference(row));
+    assertLogArchiveRecord(record);
+    if (
+      record.storage_generation !== row.storage_generation ||
+      record.tenant_key !== tenantKey ||
+      record.source_dataset !== row.source_dataset ||
+      record.payload_hmac !== row.payload_hmac ||
+      record.expires_at !== row.expires_at ||
+      (record.source_dataset === 'pii.pii_log' && record.subject_id !== row.subject_id) ||
+      (await logIcebergRecordId(record)) !== row.id
+    )
+      throw new Error('log_iceberg_retry_cleanup_identity_changed');
+    await ports.authenticate(record, tenantKey);
+    return record;
+  };
+  // Proven by a batch read earlier in this page, or part of a batch that failed in this page.
+  const proven = new Set<string>();
+  // Records a batch read and checked against their rows: not read a second time for retiring.
+  const checked = new Map<string, LogArchiveRecord>();
+  const alone = new Set<string>();
+  /**
+   * One proof read for several rows of a tenant and dataset whose bounds lie close together.
+   * A proof read opens every manifest it cannot skip, whatever it looks for, so proving rows one
+   * at a time pays that once per row. A batch proves all of its rows or none: when a record is
+   * not found, or anything else goes wrong, its rows are proven one at a time as before, in this
+   * page and in later ones. A failed batch says nothing about one row: the union of the bounds
+   * can cost more than any single proof.
+   */
+  const proveBatches = async (rows: RetryHead[]) => {
+    const groups = new Map<string, { row: RetryHead; from: number; to: number }[]>();
+    for (const row of rows) {
+      const window = proofWindow(row);
+      if (
+        row.state !== 'ingested' ||
+        !Number.isSafeInteger(row.cutoff) ||
+        row.cutoff < 0 ||
+        // Rows whose own proof failed, or whose batch did, would fail the next batch too.
+        row.last_error_code === WIDE_LOOK_WAITING ||
+        row.last_error_code === RECORD_MISSING_CODE ||
+        row.last_error_code === READ_BUDGET_CODE ||
+        row.last_error_code === PROVE_ALONE ||
+        window?.providerIngestedAtTo === undefined ||
+        row.cutoff - (row.stream_acknowledged_at ?? row.created_at) < PROOF_COMMIT_WAIT_MS ||
+        (row.expires_at !== null && row.expires_at <= row.cutoff)
+      )
+        continue;
+      const key = JSON.stringify([row.tenant_id, row.source_dataset]);
+      const group = groups.get(key) ?? [];
+      group.push({ row, from: window.providerIngestedAtFrom, to: window.providerIngestedAtTo });
+      groups.set(key, group);
+    }
+    for (const group of groups.values()) {
+      if (deadline - Date.now() < PROOF_BATCH_MIN_MS) return;
+      group.sort((a, b) => a.from - b.from);
+      const batch = group
+        .filter((item) => item.to - group[0].from <= PROOF_BATCH_SPAN_MS)
+        .slice(0, PROOF_BATCH_ROWS);
+      if (batch.length < 2) continue;
+      const ids = batch.map((item) => item.row.id);
+      await lease.assert();
+      try {
+        const tenantKey = await ports.resolveTenantKey(batch[0].row.tenant_id);
+        if ((await ports.capturingTenantKeys()).has(tenantKey)) continue;
+        const records: LogArchiveRecord[] = [];
+        for (const item of batch) {
+          // Out of time after work was spent on this batch: it fails, so it is not tried again.
+          if (deadline - Date.now() < PROOF_BATCH_MIN_MS) throw new Error(PROOF_DEFERRED);
+          const record = await loadRecord(item.row, tenantKey);
+          checked.set(item.row.id, record);
+          records.push(record);
+        }
+        const table = await currentTable();
+        // Measured after the table is loaded: the read gets what is left less the reserve.
+        const left = deadline - Date.now() - PROOF_BATCH_RESERVE_MS;
+        if (left < PROOF_BATCH_MIN_MS - PROOF_BATCH_RESERVE_MS) throw new Error(PROOF_DEFERRED);
+        await verifySnapshotBatch({
+          table,
+          store: ports.store(table),
+          tenantKey,
+          sourceDatasets: [batch[0].row.source_dataset],
+          snapshotId: String(table.metadata['current-snapshot-id'] ?? ''),
+          nowMs: batch[0].row.cutoff,
+          expectedRecords: records,
+          limits: { deadlineMs: Math.min(LOG_ARCHIVE_READ_LIMITS.deadlineMs, left) },
+          providerIngestedAtFrom: batch[0].from,
+          dataManifestsAddedFrom: batch[0].from,
+          providerIngestedAtTo: Math.max(...batch.map((item) => item.to)),
+          providerIngestedBoundsPruning: true,
+        });
+        for (const id of ids) proven.add(id);
+      } catch {
+        // Recorded at once: the page may end before the loop below reaches these rows, and the
+        // next page must not try the same batch again.
+        await lease.assert();
+        for (const id of ids) {
+          alone.add(id);
+          checked.delete(id);
+          await ports.admin.execute(
+            `UPDATE log_iceberg_outbox SET last_error_code=? WHERE id=? AND payload_erased_at IS NULL AND ${lease.predicate}`,
+            [PROVE_ALONE, id, ...lease.params]
+          );
+        }
+      }
+    }
+  };
   // The wide look (no bounds) reads until the page's time is gone: one row of a page takes it.
   // The rows it was refused are tried again first and soon, so the same row does not take it
   // on every page while a record outside its bounds waits behind it.
   let wideLookUsed = false;
   const prove = async (row: RetryHead, record: LogArchiveRecord, tenantKey: string) => {
+    if (proven.has(row.id)) return;
     const table = await currentTable();
     // Every proof read ends with the page: a read never gets a fresh ten seconds of its own.
     const verify = (window: ReturnType<typeof proofWindow>, leastMs: number) => {
@@ -199,10 +317,9 @@ export async function cleanupLogIcebergRetryPage(
       wideLookUsed = true;
       await verify(null, WIDE_LOOK_MIN_MS);
     } catch (error) {
-      if (error instanceof IcebergBudgetError)
-        throw new Error('log_iceberg_retry_cleanup_read_budget');
+      if (error instanceof IcebergBudgetError) throw new Error(READ_BUDGET_CODE);
       if (error instanceof Error && error.message === RECORD_MISSING)
-        throw new Error('log_iceberg_retry_cleanup_record_missing');
+        throw new Error(RECORD_MISSING_CODE);
       throw error;
     }
   };
@@ -215,6 +332,7 @@ export async function cleanupLogIcebergRetryPage(
       [config.generation],
       { consistencyClass: 'primary_required' }
     );
+    await proveBatches(rows);
     for (const row of rows) {
       if (Date.now() >= deadline) break;
       await lease.assert();
@@ -240,19 +358,7 @@ export async function cleanupLogIcebergRetryPage(
             ]
           );
           if (row.state === 'ingested') {
-            const record = await ports.readPayload(reference(row));
-            assertLogArchiveRecord(record);
-            if (
-              record.storage_generation !== row.storage_generation ||
-              record.tenant_key !== tenantKey ||
-              record.source_dataset !== row.source_dataset ||
-              record.payload_hmac !== row.payload_hmac ||
-              record.expires_at !== row.expires_at ||
-              (record.source_dataset === 'pii.pii_log' && record.subject_id !== row.subject_id) ||
-              (await logIcebergRecordId(record)) !== row.id
-            )
-              throw new Error('log_iceberg_retry_cleanup_identity_changed');
-            await ports.authenticate(record, tenantKey);
+            const record = checked.get(row.id) ?? (await loadRecord(row, tenantKey));
             // Consumer deliberately skips expired arrivals. Their authenticated
             // original TTL is sufficient even if a Stream row never existed.
             if (record.expires_at === null || record.expires_at > row.cutoff)
@@ -318,12 +424,25 @@ export async function cleanupLogIcebergRetryPage(
         // A backup export asked background work to wait: no error, no later retry time.
         if (isTenantBackupMutationDeferred(error)) continue;
         await lease.assert();
-        const code =
+        const raw =
           error instanceof Error && /^[a-z][a-z0-9_]{0,95}$/.test(error.message)
             ? error.message
             : 'log_iceberg_retry_cleanup_pending';
+        // "No time left" says nothing new about a row: what was known about it is kept, so a row
+        // that waits for the wide look still starts with it, and one kept out of batches stays out.
+        const code =
+          raw !== PROOF_DEFERRED
+            ? raw
+            : row.last_error_code === WIDE_LOOK_WAITING
+              ? WIDE_LOOK_WAITING
+              : alone.has(row.id) ||
+                  row.last_error_code === PROVE_ALONE ||
+                  row.last_error_code === READ_BUDGET_CODE ||
+                  row.last_error_code === RECORD_MISSING_CODE
+                ? PROVE_ALONE
+                : raw;
         await ports.admin.execute(
-          `UPDATE log_iceberg_outbox SET next_attempt_at=${LOG_ICEBERG_DB_NOW}+${code === PROOF_DEFERRED || code === WIDE_LOOK_WAITING ? PROOF_DEFERRED_RETRY_MS : RETRY_MS},last_error_code=? WHERE id=? AND payload_erased_at IS NULL AND ${lease.predicate}`,
+          `UPDATE log_iceberg_outbox SET next_attempt_at=${LOG_ICEBERG_DB_NOW}+${code === PROOF_DEFERRED || code === WIDE_LOOK_WAITING || code === PROVE_ALONE ? PROOF_DEFERRED_RETRY_MS : RETRY_MS},last_error_code=? WHERE id=? AND payload_erased_at IS NULL AND ${lease.predicate}`,
           [code, row.id, ...lease.params]
         );
         result.failed++;
