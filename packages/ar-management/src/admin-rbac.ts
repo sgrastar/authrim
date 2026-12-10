@@ -59,10 +59,12 @@ import {
 import {
   accountStoreHolding,
   routedSubjectContacts,
+  runtimeDirectoryRBACReadStores,
   tenantRBACStores,
   type SubjectContacts,
   type TenantRBACStores,
 } from './rbac-account-stores';
+import { dbInteger } from '@authrim/ar-lib-core/utils/db-row-values';
 import { isInactiveAccountRouteError } from './account-route-errors';
 import { recordAdminOperationAudit } from './admin-operation-audit';
 
@@ -365,7 +367,8 @@ export async function runtimeUserExists(
 export async function adminRolesListHandler(c: Context<{ Bindings: Env }>) {
   try {
     const tenantId = getTenantIdFromContext(c);
-    const stores = await tenantRBACStores(c, tenantId);
+    const stores =
+      (await runtimeDirectoryRBACReadStores(c, tenantId)) ?? (await tenantRBACStores(c, tenantId));
     // The roles are in the metadata database, their holders in every account database.
     const [roles, countMap] = await Promise.all([
       stores.metadata.query<Record<string, unknown>>(
@@ -382,8 +385,9 @@ export async function adminRolesListHandler(c: Context<{ Bindings: Env }>) {
     const formattedRoles = roles.map((role: Record<string, unknown>) => ({
       ...role,
       is_system: Boolean(role.is_system),
-      created_at: toMilliseconds(role.created_at as number),
-      updated_at: toMilliseconds(role.updated_at as number),
+      // PostgreSQL returns BIGINT as a string; D1's numbers pass through unchanged.
+      created_at: toMilliseconds(dbInteger(role.created_at) as number),
+      updated_at: toMilliseconds(dbInteger(role.updated_at) as number),
       assignment_count: countMap.get(role.id as string) || 0,
     }));
 

@@ -12,6 +12,7 @@ import {
   isValidPersistedUserId,
   validateCrossShardAccountCursor,
   type CrossShardAccountCursor,
+  type DatabaseSource,
 } from '@authrim/ar-lib-core';
 import type {
   RuntimeAccountDirectoryEntry,
@@ -28,6 +29,10 @@ const CURSOR_SHARD_ID = 'runtime-directory';
 const CURSOR_SHARD_SET_GENERATION = 1;
 const SAFE_ID = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/u;
 const MAX_SEARCH_LENGTH = 320;
+/** The most ids of one contacts read (cross-shard `findAdminContacts`). */
+const MAX_CONTACT_IDS = 500;
+/** The most account stores of a tenant (tenantCoreStores' bound). */
+const MAX_ACCOUNT_STORES = 64;
 /** The lifecycle states the admin users list shows (cross-shard `includeRestricted`). */
 const LIST_LIFECYCLE_STATES: readonly string[] = ['active', 'deprovisioned', 'suspended', 'locked'];
 /** Exact search shows any state but being deleted or deleted (cross-shard `admin_view`). */
@@ -161,7 +166,11 @@ async function decodeCursor(
 function checkEntry(
   entry: RuntimeAccountDirectoryEntry,
   tenantId: string,
-  visibleState: (state: string) => boolean
+  visibleState: (state: string) => boolean,
+  // The keyset list carries ids in its cursor and keeps the cross-shard list's id limit. An exact
+  // match has no cursor: like the cross-shard exact search, any valid user id is accepted, and
+  // the account id must be that user's canonical one.
+  idRule: 'cursor' | 'canonical' = 'cursor'
 ): void {
   if (
     !entry ||
@@ -169,8 +178,10 @@ function checkEntry(
     entry.tenantId !== tenantId ||
     entry.accountType !== 'user' ||
     typeof entry.id !== 'string' ||
-    !SAFE_ID.test(entry.id) ||
     !isValidPersistedUserId(entry.legacyUserId) ||
+    (idRule === 'cursor'
+      ? !SAFE_ID.test(entry.id)
+      : entry.id !== `account:${entry.legacyUserId}`) ||
     typeof entry.lifecycleState !== 'string' ||
     !visibleState(entry.lifecycleState) ||
     !Number.isSafeInteger(entry.createdAt) ||
@@ -269,7 +280,82 @@ export async function findRuntimeDirectoryAdminUser(
     throw new Error('runtime_account_directory_page_invalid');
   }
   for (const entry of entries) {
-    checkEntry(entry, input.tenantId, (state) => !HIDDEN_LIFECYCLE_STATES.has(state));
+    checkEntry(entry, input.tenantId, (state) => !HIDDEN_LIFECYCLE_STATES.has(state), 'canonical');
   }
   return entries;
+}
+
+/**
+ * The accounts of a page's user ids, for their contacts, as the cross-shard `findAdminContacts`:
+ * keyed by user id; an id without an account the admin view shows (or without personal data) is
+ * absent.
+ */
+export async function findRuntimeDirectoryAdminContacts(
+  directory: RuntimeAccountDirectoryReadPort,
+  input: { tenantId: string; userIds: readonly string[] }
+): Promise<Map<string, RuntimeAccountDirectoryEntry>> {
+  const userIds = [...new Set(input.userIds)];
+  if (
+    !SAFE_ID.test(input.tenantId) ||
+    userIds.length > MAX_CONTACT_IDS ||
+    userIds.some((id) => !isValidPersistedUserId(id))
+  ) {
+    throw new Error('invalid_cross_shard_account_search');
+  }
+  const found = new Map<string, RuntimeAccountDirectoryEntry>();
+  if (!userIds.length) return found;
+  const entries = await directory.findAdminContacts({ tenantId: input.tenantId, userIds });
+  if (!Array.isArray(entries) || entries.length > userIds.length) {
+    throw new Error('runtime_account_directory_page_invalid');
+  }
+  const requested = new Set(userIds);
+  for (const entry of entries) {
+    checkEntry(entry, input.tenantId, (state) => !HIDDEN_LIFECYCLE_STATES.has(state), 'canonical');
+    if (
+      !requested.has(entry.legacyUserId) ||
+      found.has(entry.legacyUserId) ||
+      entry.id !== `account:${entry.legacyUserId}`
+    ) {
+      throw new Error('runtime_account_directory_page_invalid');
+    }
+    found.set(entry.legacyUserId, entry);
+  }
+  return found;
+}
+
+/**
+ * The tenant's account Core stores, each once, as tenantCoreStores gives them for
+ * `tenant_core/users`. Anything a port returns that could not be such a set fails closed.
+ */
+export async function listRuntimeDirectoryAccountStores(
+  directory: RuntimeAccountDirectoryReadPort,
+  input: { tenantId: string }
+): Promise<Array<{ bindingRef: string; db: DatabaseSource }>> {
+  if (!SAFE_ID.test(input.tenantId)) throw new Error('invalid_cross_shard_account_tenant');
+  const stores = await directory.listAccountStores({ tenantId: input.tenantId });
+  if (!Array.isArray(stores) || stores.length < 1 || stores.length > MAX_ACCOUNT_STORES) {
+    throw new Error('runtime_account_directory_stores_invalid');
+  }
+  const cores = new Map<string, DatabaseSource>();
+  for (const store of stores) {
+    if (
+      !store ||
+      typeof store !== 'object' ||
+      typeof store.coreBindingRef !== 'string' ||
+      store.coreBindingRef.length === 0 ||
+      typeof store.piiBindingRef !== 'string' ||
+      store.piiBindingRef.length === 0 ||
+      !isDatabaseSource(store.coreDb) ||
+      !isDatabaseSource(store.piiDb)
+    ) {
+      throw new Error('runtime_account_directory_stores_invalid');
+    }
+    const known = cores.get(store.coreBindingRef);
+    // One binding is one database: the same name for two databases is not a set of stores.
+    if (known !== undefined && known !== store.coreDb) {
+      throw new Error('runtime_account_directory_stores_invalid');
+    }
+    cores.set(store.coreBindingRef, store.coreDb);
+  }
+  return [...cores].map(([bindingRef, db]) => ({ bindingRef, db }));
 }

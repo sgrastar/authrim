@@ -64,7 +64,11 @@ import {
   canManageGroupMembership,
   isRoleAssignable,
 } from './group-role-management';
-import { tenantRBACStores, type TenantRBACStores } from './rbac-account-stores';
+import {
+  runtimeDirectoryRBACReadStores,
+  tenantRBACStores,
+  type TenantRBACStores,
+} from './rbac-account-stores';
 
 type GroupContext = Context<{ Bindings: Env }>;
 
@@ -516,7 +520,8 @@ export async function adminGroupGetHandler(c: GroupContext) {
   try {
     const tenantId = getTenantIdFromContext(c);
     const groupId = c.req.param('id')!;
-    const stores = await tenantRBACStores(c, tenantId);
+    const stores =
+      (await runtimeDirectoryRBACReadStores(c, tenantId)) ?? (await tenantRBACStores(c, tenantId));
     const group = await findGroup(stores.metadata, tenantId, groupId);
     if (!group) return notFound(c);
     const [chain, counts, roles, canManage] = await Promise.all([

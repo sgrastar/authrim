@@ -1,6 +1,6 @@
 /**
- * The account directory reads of the Admin users list (RuntimeDataPorts.accountDirectory) over
- * the restored PostgreSQL stores. One Core store and one PII store per tenant: the listing is a
+ * The account directory reads of the Admin console (RuntimeDataPorts.accountDirectory) over the
+ * restored PostgreSQL stores. One Core store and one PII store per tenant: the listing is a
  * single keyset scan, with the semantics the Cloudflare cross-shard listing has for one shard.
  * An account is listed only when its directory publication is active and the restored Lookup
  * snapshot routes it to these stores at the account's route generation; that snapshot stands in
@@ -20,6 +20,10 @@ import { dbInteger } from '@authrim/ar-lib-core/utils/db-row-values';
 
 const MAX_LIMIT = 100;
 const MAX_SEARCH_LENGTH = 320;
+/** The most ids of one contacts read (cross-shard `findAdminContacts`). */
+const MAX_CONTACT_IDS = 500;
+/** Ids per statement of a contacts read. */
+const CONTACT_ID_BATCH = 100;
 const ACCOUNT_ID = /^account:[a-zA-Z0-9][a-zA-Z0-9._:-]{0,247}$/u;
 const POSITION_ID = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/u;
 
@@ -72,6 +76,11 @@ function singleStores(tenant: AwsAccountDirectoryTenant): Stores {
     throw new Error('aws_data_account_directory_store_unsupported');
   }
   return { coreBindingRef: core[0][0], core: core[0][1], piiBindingRef: pii[0][0], pii: pii[0][1] };
+}
+
+/** The account id an id names, as the cross-shard search reads it. */
+function accountIdOf(id: string): string {
+  return id.startsWith('account:') ? id : `account:${id}`;
 }
 
 function safeInteger(value: unknown, minimum: number): number | null {
@@ -235,7 +244,86 @@ export function createAwsAccountDirectoryReadPort(
     return [entry(checked, stores)];
   }
 
+  /**
+   * The cross-shard `findAdminContacts` on the one store: per id, the account whose id or legacy
+   * user id is that id in the admin view (two such rows are ambiguous and fail), kept only when it
+   * is a user whose legacy user id is exactly the id, its route verifies, and its PII owner row
+   * exists. Anything else is absent.
+   */
+  async function findContacts(tenantId: string, userIds: readonly string[], stores: Stores) {
+    const candidates = new Map<string, DirectoryAccountRow[]>();
+    for (let offset = 0; offset < userIds.length; offset += CONTACT_ID_BATCH) {
+      const ids = userIds.slice(offset, offset + CONTACT_ID_BATCH);
+      const placeholders = ids.map(() => '?').join(', ');
+      const rows = await stores.core.query<DirectoryAccountRow>(
+        `SELECT ${ACCOUNT_COLUMNS}
+           FROM identity_accounts
+          WHERE tenant_id = ?
+            AND (id IN (${placeholders}) OR legacy_user_id IN (${placeholders}))
+            AND ${ADMIN_VIEW_STATE_CLAUSE}
+            AND directory_publication_state = 'active'`,
+        [tenantId, ...ids.map(accountIdOf), ...ids]
+      );
+      for (const row of rows) {
+        for (const id of ids) {
+          if (row.id !== accountIdOf(id) && row.legacy_user_id !== id) continue;
+          const matches = candidates.get(id) ?? [];
+          matches.push(row);
+          candidates.set(id, matches);
+        }
+      }
+    }
+    const found = new Map<string, ReturnType<typeof checkedRow>>();
+    for (const [id, matches] of candidates) {
+      if (matches.length !== 1) throw new Error('aws_data_account_directory_search_ambiguous');
+      const row = matches[0];
+      if (row.tenant_id !== tenantId) throw new Error('aws_data_account_directory_row_invalid');
+      if (row.account_type !== 'user' || row.legacy_user_id !== id) continue;
+      const checked = checkedRow(row, tenantId);
+      await verifiedRoute({
+        tenantId,
+        accountId: checked.row.id,
+        routeGeneration: checked.routeGeneration,
+        stores,
+      });
+      found.set(id, checked);
+    }
+    const ids = [...found.keys()];
+    const owners = new Set<string>();
+    for (let offset = 0; offset < ids.length; offset += CONTACT_ID_BATCH) {
+      const chunk = ids.slice(offset, offset + CONTACT_ID_BATCH);
+      const rows = await stores.pii.query<{ owner_id: string }>(
+        `SELECT DISTINCT owner_id FROM identity_sensitive_values
+          WHERE tenant_id = ? AND owner_type = 'runtime_user'
+            AND owner_id IN (${chunk.map(() => '?').join(', ')})`,
+        [tenantId, ...chunk]
+      );
+      for (const row of rows) owners.add(row.owner_id);
+    }
+    // No PII owner row: the account has no contact to show, so it is absent, as cross-shard.
+    return [...found].filter(([id]) => owners.has(id)).map(([, checked]) => entry(checked, stores));
+  }
+
   return {
+    async findAdminContacts(input) {
+      const stores = singleStores(deps.requireTenant(input.tenantId));
+      const userIds = [...new Set(input.userIds)];
+      if (userIds.length > MAX_CONTACT_IDS || userIds.some((id) => !isValidPersistedUserId(id))) {
+        throw new Error('aws_data_account_directory_search_invalid');
+      }
+      return userIds.length ? findContacts(input.tenantId, userIds, stores) : [];
+    },
+    async listAccountStores(input) {
+      const stores = singleStores(deps.requireTenant(input.tenantId));
+      return [
+        {
+          coreBindingRef: stores.coreBindingRef,
+          piiBindingRef: stores.piiBindingRef,
+          coreDb: stores.core,
+          piiDb: stores.pii,
+        },
+      ];
+    },
     async listAdminUsers(input) {
       const stores = singleStores(deps.requireTenant(input.tenantId));
       if (!Number.isSafeInteger(input.limit) || input.limit < 1 || input.limit > MAX_LIMIT) {

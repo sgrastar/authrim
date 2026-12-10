@@ -19,6 +19,7 @@ import { isInactiveAccountRouteError } from './account-route-errors';
 import { tenantCoreStores } from './compliance/tenant-stores';
 import { CrossShardAccountExactSearchService } from './cross-shard-account-list';
 import { usesRoutedAccountStorage } from './tenant-routed-storage';
+import { listRuntimeDirectoryAccountStores } from './runtime-account-directory-list';
 
 export interface TenantRBACStores {
   /** The tenant metadata database: role and organisation definitions. */
@@ -55,6 +56,29 @@ export async function tenantRBACStores(
     accounts: stores.map((store) =>
       store.bindingRef === metadataBinding ? metadata : store.adapter
     ),
+    routed: true,
+  };
+}
+
+/**
+ * The stores of the read-only views that tally across the tenant's account stores (GET
+ * /api/admin/roles, GET /api/admin/groups/:id), from a runtime-supplied account directory
+ * (RuntimeDataPorts.accountDirectory) instead of the registry. Null when the runtime supplies none
+ * or the tenant's accounts are not routed: the caller then takes tenantRBACStores, unchanged. Not
+ * for writes: only those two views call it.
+ */
+export async function runtimeDirectoryRBACReadStores(
+  c: Context<{ Bindings: Env }>,
+  tenantId: string
+): Promise<TenantRBACStores | null> {
+  const directory = c.env.RUNTIME_DATA_PORTS?.accountDirectory;
+  if (!directory) return null;
+  const metadata = createAuthContextFromHono(c, tenantId).coreAdapter;
+  if (!usesRoutedAccountStorage(getTenantMetadataContextFromHono(c))) return null;
+  const stores = await listRuntimeDirectoryAccountStores(directory, { tenantId });
+  return {
+    metadata,
+    accounts: stores.map(({ bindingRef, db }) => ensureDatabaseAdapter(db, `rbac:${bindingRef}`)),
     routed: true,
   };
 }
