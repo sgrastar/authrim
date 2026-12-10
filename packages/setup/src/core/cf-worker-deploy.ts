@@ -19,7 +19,7 @@ import { existsSync } from 'node:fs';
 import { mkdir, readFile, rm, symlink } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
-import { cfChildEnv, resolveCfEntry } from './cf-cli.js';
+import { cfChildEnv, cloudflareCli, resolveCfEntry, type CloudflareCli } from './cf-cli.js';
 import {
   CF_CONFIG_LOADER_SOURCE,
   cfConfigSourceDigest,
@@ -388,6 +388,32 @@ export interface WorkerDeployToolSwitch {
   changed: boolean;
   /** Deployed core Workers whose cf settings are not ready yet, with the reason. */
   notReady: Array<{ component: WorkerComponent; reason: string }>;
+}
+
+/**
+ * A new environment's lock, recording the CLI that deploys its Workers.
+ *
+ * A new environment deploys with cf from its first deployment, when cf can run here. It keeps
+ * Wrangler where cf is not installed (cf is an optional dependency that package managers skip on
+ * a Node.js version it does not support), where the operator chose Wrangler with
+ * `AUTHRIM_CLOUDFLARE_CLI=wrangler`, and for an environment name cf cannot take as a mode.
+ * A lock that already exists is never changed here: an environment keeps the CLI it has.
+ */
+export function withNewEnvironmentWorkerDeploy<T extends { env: string; workerDeploy?: unknown }>(
+  lock: T,
+  options: { now?: Date; cli?: CloudflareCli } = {}
+): T {
+  if (lock.workerDeploy !== undefined) return lock;
+  if ((options.cli ?? cloudflareCli()) !== 'cf') return lock;
+  try {
+    cfEnvironmentConfigFileName(lock.env);
+  } catch {
+    return lock;
+  }
+  return {
+    ...lock,
+    workerDeploy: { tool: 'cf', switchedAt: (options.now ?? new Date()).toISOString() },
+  };
 }
 
 /**

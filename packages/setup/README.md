@@ -196,10 +196,11 @@ So Setup creates, checks and revokes the child tokens as the cf profile itself (
 It is a ticket with only `Account Settings Read`, and Setup revokes it when the run ends. User-owned
 child tokens from earlier runs are outside the profile's reach and keep the manual path.
 
-### Deploying the Workers with cf (opt-in)
+### Deploying the Workers with cf
 
-Setup deploys Workers with Wrangler. An environment can be switched so that its Workers (the core
-Workers and the UI Workers) are deployed with cf instead:
+A new environment deploys its Workers (the core Workers and the UI Workers) with cf from its first
+deployment, whether it is created with the CLI or the Web UI. An environment created earlier keeps
+deploying with Wrangler until it is switched:
 
 ```bash
 pnpm run setup worker-deploy-tool --env test            # show the current tool
@@ -216,8 +217,11 @@ git; the settings stay in `.authrim/<env>/wrangler/`).
   it does not change that.
 - A UI Worker is still built by Setup. Setup then bundles that build once and cf deploys the
   bundle (`--prebuilt`); cf never builds the UI itself.
-- An environment that is not deployed yet can be recorded as well (after `init`, before the first
-  `deploy`): its first deployment then uses cf from the start.
+- A new environment keeps Wrangler when cf cannot run where it is created (cf is an optional
+  dependency, installed only on a Node.js version it supports), when `AUTHRIM_CLOUDFLARE_CLI=wrangler`
+  is set, or when its name cannot be a cf mode. Setup prints the tool it recorded.
+- To create a new environment that deploys with Wrangler, run `worker-deploy-tool --use wrangler`
+  after `init` and before the first `deploy`.
 - A setting that cf cannot express stops the run before the Worker is deployed.
 
 ### Deployment readiness and DNS propagation

@@ -10,6 +10,7 @@ import {
   buildCloudflareBootstrapTokenEndDate,
 } from '../../core/cloudflare-control-token-bootstrap.js';
 import { cfBootstrapAvailable, issueCfBootstrapToken } from '../../core/cf-bootstrap-token.js';
+import { withNewEnvironmentWorkerDeploy } from '../../core/cf-worker-deploy.js';
 import {
   logArchiveInputError,
   logArchiveErrorMessage,
@@ -103,6 +104,7 @@ import {
   mergeProvisionedResourcesIntoLock,
   saveLockFile,
   loadLockFile,
+  workerDeployToolOfLock,
   type AuthrimLock,
 } from '../../core/lock.js';
 import {
@@ -3269,7 +3271,7 @@ async function executeSetup(
     const provisionedLock = createLockFile(env, provisionedResources);
     const lockFile = environmentOperation.lock
       ? mergeProvisionedResourcesIntoLock(environmentOperation.lock, provisionedLock)
-      : provisionedLock;
+      : withNewEnvironmentWorkerDeploy(provisionedLock);
 
     // Step 4: Save configuration (save to new structure: .authrim/{env}/config.json)
     const configSpinner = ora(t('config.saving')).start();
@@ -3322,6 +3324,8 @@ async function executeSetup(
         baseDir,
         env,
         dryRun: false,
+        // The lock that records the tool is saved last, after these settings.
+        workerDeployTool: workerDeployToolOfLock(lockFile),
         onProgress: (msg) => {
           wranglerSpinner.text = msg;
         },
@@ -3388,6 +3392,7 @@ async function executeSetup(
         expectedIntentId: provisioningAttempt.intent.id,
       });
       lockSpinner.succeed(t('resource.provisioned', { resource: `lock.json (${envPaths.lock})` }));
+      console.log(chalk.gray(`  Workers deploy with ${workerDeployToolOfLock(lockFile)}.`));
     } catch (error) {
       lockSpinner.fail(t('resource.failed', { resource: 'lock.json' }));
       console.error(error);
