@@ -19,6 +19,8 @@ export interface LogStorageSettings {
   'log-storage.archive_cold_read': string;
   /** Whether the maintenance copies closed days of the hot archive table into the cold one */
   'log-storage.archive_cold_transfer': string;
+  /** Seconds of each minute the maintenance may spend on the archive table's snapshot clean-up */
+  'log-storage.archive_snapshot_maintenance_seconds': number;
 }
 
 export const LOG_STORAGE_SETTINGS_META: Record<keyof LogStorageSettings, SettingMeta> = {
@@ -82,6 +84,19 @@ export const LOG_STORAGE_SETTINGS_META: Record<keyof LogStorageSettings, Setting
       'When on, the maintenance copies each closed UTC day of the hot log archive table into the cold archive table, and later copies rows that reach the hot table after their day was copied. It needs the Pipelines mode and a configured cold archive, and the cold archive reclamation (which deletes unreferenced cold files) only runs while it is on. It does not change what the log screens read: that is the setting to read the cold archive.',
     visibility: 'admin',
   },
+  'log-storage.archive_snapshot_maintenance_seconds': {
+    key: 'log-storage.archive_snapshot_maintenance_seconds',
+    type: 'number',
+    default: 30,
+    envKey: 'AUTHRIM_LOG_ARCHIVE_SNAPSHOT_MAINTENANCE_SECONDS',
+    label: 'Snapshot clean-up time per minute',
+    description:
+      'How many seconds of each minute the maintenance may spend recording and expiring old snapshots of the log archive table. The clean-up stops earlier when nothing is left to do. A higher value clears a backlog of snapshots faster and delays the other work of the same minute by as much. No step of the clean-up starts later than 40 seconds after the run began, except that the clean-up always gets its first 10 seconds (or this value, when lower).',
+    visibility: 'admin',
+    min: 5,
+    max: 40,
+    integer: true,
+  },
 };
 
 export const LOG_STORAGE_CATEGORY_META: CategoryMeta = {
@@ -97,4 +112,5 @@ export const LOG_STORAGE_DEFAULTS: LogStorageSettings = {
   'log-storage.archive_query_engine': 'current',
   'log-storage.archive_cold_read': 'off',
   'log-storage.archive_cold_transfer': 'off',
+  'log-storage.archive_snapshot_maintenance_seconds': 30,
 };
