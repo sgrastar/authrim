@@ -834,6 +834,12 @@ export interface Env extends LogIcebergSettingsEnv {
   // ============================================================
   DEFAULT_REDIRECT_URL?: string; // Default redirect URL for magic link verification
   UI_URL?: string; // URL of the Login UI deployment (e.g., https://login.example.com)
+  /**
+   * `read_only`: this deployment's Admin API answers reads and refuses changes (a copy kept for
+   * disaster recovery). Unset or `read_write`: changes are allowed. Any other value is taken as
+   * `read_only`. Read from the deployment's environment only, never from the settings store.
+   */
+  ADMIN_API_MODE?: string;
   ADMIN_UI_URL?: string; // URL of the Admin UI deployment (e.g., https://admin.example.com)
   ADMIN_WEBAUTHN_ALLOWED_ORIGINS?: string; // Optional extra Admin WebAuthn origins
   LOGIN_UI_ENABLED?: string; // "true" when Login UI is deployed/enabled for this environment

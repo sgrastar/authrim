@@ -51,6 +51,7 @@ import {
   resolveOptionalCoreAdapterFromHono,
   adminAuthMiddleware,
   adminWriteRateLimitMiddleware,
+  adminApiReadOnlyMiddleware,
   ADMIN_PERMISSIONS,
   type ReBACService,
   type CheckRequest,
@@ -979,6 +980,8 @@ rebacRoutes.post('/list-users', async (c) => {
  */
 rebacRoutes.post(
   '/write',
+  // Refused on a read-only deployment (ADMIN_API_MODE=read_only), before authentication.
+  adminApiReadOnlyMiddleware(),
   adminAuthMiddleware({
     requirePermissions: [ADMIN_PERMISSIONS.POLICY_REBAC_WRITE],
   }),
@@ -1254,6 +1257,8 @@ rebacRoutes.post(
  */
 rebacRoutes.delete(
   '/tuples',
+  // Refused on a read-only deployment (ADMIN_API_MODE=read_only), before authentication.
+  adminApiReadOnlyMiddleware(),
   adminAuthMiddleware({
     requirePermissions: [ADMIN_PERMISSIONS.POLICY_REBAC_WRITE],
   }),
@@ -1418,6 +1423,8 @@ rebacRoutes.delete(
  */
 rebacRoutes.post(
   '/invalidate',
+  // Refused on a read-only deployment (ADMIN_API_MODE=read_only), before authentication.
+  adminApiReadOnlyMiddleware(),
   adminAuthMiddleware({
     requirePermissions: [ADMIN_PERMISSIONS.POLICY_REBAC_WRITE],
   }),
