@@ -49,6 +49,7 @@ import {
   createErrorResponse,
   AR_ERROR_CODES,
   adminAuthMiddleware,
+  adminApiReadOnlyMiddleware,
   // Health Check
   createHealthCheckHandlers,
   // Logger
@@ -289,6 +290,9 @@ app.delete('/auth/external/links/:id', handleUnlinkIdentity);
 // Admin API
 // =============================================================================
 
+// A read-only deployment (ADMIN_API_MODE=read_only) refuses every change before any credential is
+// read. Ordinary deployments pass straight through.
+app.use('/api/admin/*', adminApiReadOnlyMiddleware());
 app.use('/api/admin/*', adminAuthMiddleware({ plane: 'tenant' }));
 
 // List all providers (admin)

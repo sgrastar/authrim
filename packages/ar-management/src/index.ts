@@ -45,6 +45,7 @@ import type { Env } from '@authrim/ar-lib-core';
 import {
   rateLimitMiddleware,
   adminWriteRateLimitMiddleware,
+  adminApiReadOnlyMiddleware,
   RateLimitProfiles,
   getRateLimitProfileAsync,
   initialAccessTokenMiddleware,
@@ -1608,6 +1609,10 @@ app.delete('/api/account/totp/:id', deleteAccountTotpCredentialHandler);
 app.get('/api/account/devices', listMyDevicesHandler);
 app.patch('/api/account/devices/:id', updateMyDeviceHandler);
 app.delete('/api/account/devices/:id', deleteMyDeviceHandler);
+
+// A read-only deployment (ADMIN_API_MODE=read_only) refuses every change before any credential is
+// read. Ordinary deployments pass straight through.
+app.use('/api/admin/*', adminApiReadOnlyMiddleware());
 
 // Removed Admin API endpoint compatibility surface
 app.get('/api/admin/sessions/me', () =>

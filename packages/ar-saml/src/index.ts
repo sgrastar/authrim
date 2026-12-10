@@ -51,6 +51,7 @@ import type { Env } from '@authrim/ar-lib-core';
 import {
   adminAuthMiddleware,
   adminWriteRateLimitMiddleware,
+  adminApiReadOnlyMiddleware,
   rateLimitMiddleware,
   getRateLimitProfileAsync,
   requestContextMiddleware,
@@ -253,6 +254,9 @@ app.get('/saml/sp/slo', handleSPSLO);
 // Admin Endpoints
 // ============================================================================
 
+// A read-only deployment (ADMIN_API_MODE=read_only) refuses every change before any credential is
+// read. Ordinary deployments pass straight through.
+app.use('/api/admin/*', adminApiReadOnlyMiddleware());
 app.use('/api/admin/*', adminAuthMiddleware({ plane: 'tenant' }));
 // The same Admin API write limit (rate_limit.admin_write, per authenticated principal and tenant)
 // ar-management applies: ar-router sends these routes here directly. Same class, same counter.

@@ -39,6 +39,7 @@ import {
   getTenantIdFromContext,
   getTenantSettingsDocument,
   adminAuthMiddleware,
+  adminApiReadOnlyMiddleware,
   isRegisteredClientOrigin,
   isRpBrowserEndpoint,
   isWebOrigin,
@@ -652,6 +653,10 @@ app.use('/api/auth/directory-relay/connect/*', async (c, next) => {
     endpoints: ['/api/auth/directory-relay/connect'],
   })(c, next);
 });
+// A read-only deployment (ADMIN_API_MODE=read_only) refuses every change before any credential is
+// read: the first-administrator setup, setup tokens and invitations. Signing in stays open.
+app.use('/api/admin/*', adminApiReadOnlyMiddleware());
+app.use('/api/admin-init-setup/*', adminApiReadOnlyMiddleware());
 app.use('/api/admin/invitations/*', async (c, next) => {
   const profile = await getRateLimitProfileAsync(c.env, 'strict');
   return rateLimitMiddleware({
