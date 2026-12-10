@@ -14,6 +14,7 @@ import {
   type ResolvedLookupMembership,
 } from '@authrim/ar-lib-core/services/lookup-directory/index';
 import { isValidPersistedUserId } from '@authrim/ar-lib-core/utils/id';
+import { createAwsAccountDirectoryReadPort } from './account-directory-runtime';
 
 const TENANT_ID = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/u;
 const ACCOUNT_ID = /^account:[a-zA-Z0-9][a-zA-Z0-9._:-]{0,247}$/u;
@@ -212,6 +213,7 @@ export function createAwsRuntimeDataPorts(
   }
 
   return {
+    accountDirectory: createAwsAccountDirectoryReadPort({ requireTenant, resolveMembership }),
     async resolveTenant(tenantId) {
       const tenant = requireTenant(tenantId);
       return {

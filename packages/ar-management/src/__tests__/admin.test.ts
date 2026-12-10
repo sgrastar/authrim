@@ -2551,6 +2551,298 @@ describe('Admin API Handlers', () => {
       await expect(response.json()).resolves.toMatchObject({ error: 'invalid_cursor' });
     });
 
+    describe('through a runtime account directory port', () => {
+      const CURSOR_SECRET = 'c'.repeat(32);
+      const portMetadata = (core: unknown) => ({
+        runtimeKind: 'portable',
+        tenantId: 'default',
+        coreDb: core,
+        route: { allocationScope: 'shared_pool' },
+      });
+
+      function seedUser(userId: string, createdAt: number, patch: Record<string, unknown> = {}) {
+        canonicalRuntimeUsers.set(userId, {
+          id: userId,
+          account_type: 'user',
+          tenant_id: 'default',
+          lifecycle_state: 'active',
+          active: 1,
+          email: `${userId}@example.com`,
+          name: `Name ${userId}`,
+          email_verified: 1,
+          phone_number_verified: 0,
+          created_at: new Date(createdAt).toISOString(),
+          updated_at: new Date(createdAt).toISOString(),
+          ...patch,
+        });
+      }
+
+      function portEntry(
+        userId: string,
+        createdAt: number,
+        stores: { core: unknown; pii: unknown }
+      ) {
+        return {
+          id: `account:${userId}`,
+          legacyUserId: userId,
+          tenantId: 'default',
+          accountType: 'user',
+          lifecycleState: 'active',
+          displayLabel: null,
+          createdAt,
+          coreBindingRef: 'AWS_CORE',
+          piiBindingRef: 'AWS_PII',
+          coreDb: stores.core,
+          piiDb: stores.pii,
+        };
+      }
+
+      function portContext(options: {
+        directory: Record<string, unknown>;
+        query?: Record<string, string>;
+        core: unknown;
+        pii: unknown;
+      }) {
+        type PortTestContext = Parameters<typeof adminUsersListHandler>[0] & {
+          set(key: string, value: unknown): void;
+          executionCtx: { waitUntil: { mock: { calls: Array<[Promise<unknown>]> } } };
+        };
+        const c = createMockContext({
+          query: options.query,
+          db: options.core as D1Database,
+          dbPII: options.pii as D1Database,
+          tenantMetadataContext: portMetadata(options.core),
+          envOverrides: {
+            LOGGING_CURSOR_HMAC_SECRET: CURSOR_SECRET,
+            RUNTIME_DATA_PORTS: {
+              accountDirectory: options.directory,
+            } as unknown as Env['RUNTIME_DATA_PORTS'],
+          },
+        }) as PortTestContext;
+        c.set('adminAuth', { userId: 'admin-7', authMethod: 'session', actorType: 'human' });
+        c.set('requestId', 'req-port-1');
+        return c;
+      }
+
+      it('reads the page from the port, never the registry, with the cross-shard response body', async () => {
+        const createdAt = Date.UTC(2026, 6, 10, 10, 35, 4);
+        seedUser('user-port', createdAt);
+        const core = createMockDB({ allResults: [] });
+        const pii = createMockDB({ allResults: [] });
+        const directory = {
+          listAdminUsers: vi.fn(async () => ({
+            entries: [portEntry('user-port', createdAt, { core, pii })],
+            hasMore: false,
+          })),
+          findAdminUser: vi.fn(),
+        };
+
+        const viaPort = await adminUsersListHandler(portContext({ directory, core, pii }));
+        expect(viaPort.status).toBe(200);
+        expect(directory.listAdminUsers).toHaveBeenCalledWith({
+          tenantId: 'default',
+          limit: 20,
+          after: null,
+        });
+        expect(listCrossShardAccounts).not.toHaveBeenCalled();
+        expect(findExactCrossShardAccounts).not.toHaveBeenCalled();
+        const portBody = await viaPort.json();
+
+        // The same account through the cross-shard listing gives the same body.
+        listCrossShardAccounts.mockResolvedValue({
+          items: [
+            {
+              id: 'account:user-port',
+              legacyUserId: 'user-port',
+              tenantId: 'default',
+              accountType: 'user',
+              lifecycleState: 'active',
+              displayLabel: null,
+              createdAt,
+              coreBindingRef: 'DB',
+              piiBindingRef: 'DB_PII',
+            },
+          ],
+          nextCursor: null,
+        });
+        const viaRegistry = await adminUsersListHandler(
+          createMockContext({
+            db: core,
+            dbPII: pii,
+            tenantMetadataContext: {
+              tenantId: 'default',
+              route: { allocationScope: 'shared_pool' },
+              coreDb: core,
+            },
+          }) as Parameters<typeof adminUsersListHandler>[0]
+        );
+        expect(viaRegistry.status).toBe(200);
+        expect(portBody).toEqual(await viaRegistry.json());
+        expect(JSON.stringify(portBody)).not.toContain('AWS_PII');
+      });
+
+      it('records the PII shown, keyed by the port store, after the response', async () => {
+        seedUser('user-port-log', Date.now(), { name: 'Logged Name' });
+        const core = createMockDB({ allResults: [] });
+        const pii = createMockDB({ allResults: [] });
+        const directory = {
+          listAdminUsers: vi.fn(async () => ({
+            entries: [portEntry('user-port-log', Date.now(), { core, pii })],
+            hasMore: false,
+          })),
+          findAdminUser: vi.fn(),
+        };
+        const c = portContext({ directory, core, pii });
+
+        const response = await adminUsersListHandler(c);
+        expect(response.status).toBe(200);
+        const records = await piiAccessRecords(c, pii);
+        expect(records).toHaveLength(1);
+        expect(records[0].row).toMatchObject({
+          tenant_id: 'default',
+          user_id: 'admin-7',
+          action: 'pii_accessed',
+          target_user_id: 'user-port-log',
+        });
+        expect(records[0].details).toEqual({
+          fields: ['email', 'name'],
+          operation: 'admin.users.list',
+          request_id: 'req-port-1',
+          actor_type: 'human',
+        });
+        expect(JSON.stringify(records[0].row)).not.toContain('Logged Name');
+      });
+
+      it('signs the next cursor and hands only a verified position back to the port', async () => {
+        const createdAt = Date.UTC(2026, 6, 10, 11, 0, 0);
+        seedUser('user-page-1', createdAt);
+        const core = createMockDB({ allResults: [] });
+        const pii = createMockDB({ allResults: [] });
+        const directory = {
+          listAdminUsers: vi.fn(async () => ({
+            entries: [portEntry('user-page-1', createdAt, { core, pii })],
+            hasMore: true,
+          })),
+          findAdminUser: vi.fn(),
+        };
+
+        const first = await adminUsersListHandler(
+          portContext({ directory, core, pii, query: { limit: '1' } })
+        );
+        const firstBody = await first.json<{
+          pagination: { nextCursor: string; hasNext: boolean; mode: string };
+        }>();
+        expect(firstBody.pagination).toMatchObject({ mode: 'cursor', hasNext: true });
+        const cursor = firstBody.pagination.nextCursor;
+        expect(cursor.split('.')).toHaveLength(3);
+        expect(cursor).not.toContain('user-page-1');
+
+        directory.listAdminUsers.mockResolvedValueOnce({ entries: [], hasMore: false });
+        const second = await adminUsersListHandler(
+          portContext({ directory, core, pii, query: { limit: '1', cursor } })
+        );
+        expect(second.status).toBe(200);
+        expect(directory.listAdminUsers).toHaveBeenLastCalledWith({
+          tenantId: 'default',
+          limit: 1,
+          after: { createdAt, id: 'account:user-page-1' },
+        });
+
+        const calls = directory.listAdminUsers.mock.calls.length;
+        const [header, payload, signature] = cursor.split('.');
+        const tampered = `${header}.${payload}.${signature.slice(0, -2)}${signature.endsWith('AA') ? 'BB' : 'AA'}`;
+        for (const bad of [tampered, 'not-a-cursor']) {
+          const response = await adminUsersListHandler(
+            portContext({ directory, core, pii, query: { limit: '1', cursor: bad } })
+          );
+          expect(response.status).toBe(400);
+          await expect(response.json()).resolves.toMatchObject({ error: 'invalid_cursor' });
+        }
+        // Another tenant's cursor is refused before the port is asked.
+        const other = portContext({ directory, core, pii, query: { limit: '1', cursor } });
+        other.set('tenantId', 'other');
+        other.set('tenantMetadataContext', { ...portMetadata(core), tenantId: 'other' });
+        const otherResponse = await adminUsersListHandler(other);
+        expect(otherResponse.status).toBe(400);
+        expect(directory.listAdminUsers).toHaveBeenCalledTimes(calls);
+      });
+
+      it('searches exactly through the port and still applies the filters', async () => {
+        const createdAt = Date.UTC(2026, 6, 10, 12, 0, 0);
+        seedUser('user-port-search', createdAt, { lifecycle_state: 'suspended', active: 0 });
+        const core = createMockDB({ allResults: [] });
+        const pii = createMockDB({ allResults: [] });
+        const directory = {
+          listAdminUsers: vi.fn(),
+          findAdminUser: vi.fn(async () => [
+            {
+              ...portEntry('user-port-search', createdAt, { core, pii }),
+              lifecycleState: 'suspended',
+            },
+          ]),
+        };
+
+        const found = await adminUsersListHandler(
+          portContext({
+            directory,
+            core,
+            pii,
+            query: { search: ' user-port-search@example.com ', lifecycle_state: 'suspended' },
+          })
+        );
+        expect(found.status).toBe(200);
+        await expect(found.json()).resolves.toMatchObject({
+          users: [
+            expect.objectContaining({ id: 'user-port-search', lifecycle_state: 'suspended' }),
+          ],
+          pagination: { mode: 'exact', hasNext: false, nextCursor: null },
+        });
+        expect(directory.findAdminUser).toHaveBeenCalledWith({
+          tenantId: 'default',
+          identifier: 'user-port-search@example.com',
+        });
+        expect(findExactCrossShardAccounts).not.toHaveBeenCalled();
+
+        const filtered = await adminUsersListHandler(
+          portContext({
+            directory,
+            core,
+            pii,
+            query: { search: 'user-port-search@example.com', verified: 'false' },
+          })
+        );
+        await expect(filtered.json()).resolves.toMatchObject({ users: [] });
+
+        const unsupported = await adminUsersListHandler(
+          portContext({ directory, core, pii, query: { verified: 'true' } })
+        );
+        expect(unsupported.status).toBe(400);
+        expect(directory.listAdminUsers).not.toHaveBeenCalled();
+      });
+
+      it('refuses a port entry of another tenant without showing or recording it', async () => {
+        // The projection itself would pass: only the port entry names another tenant.
+        seedUser('user-port-foreign', Date.now());
+        const core = createMockDB({ allResults: [] });
+        const pii = createMockDB({ allResults: [] });
+        const directory = {
+          listAdminUsers: vi.fn(async () => ({
+            entries: [
+              { ...portEntry('user-port-foreign', Date.now(), { core, pii }), tenantId: 'other' },
+            ],
+            hasMore: false,
+          })),
+          findAdminUser: vi.fn(),
+        };
+        const c = portContext({ directory, core, pii });
+
+        const response = await adminUsersListHandler(c);
+        expect(response.status).toBe(500);
+        expect(JSON.stringify(await response.json())).not.toContain('user-port-foreign');
+        await expect(piiAccessRecords(c, pii)).resolves.toHaveLength(0);
+      });
+    });
+
     it('should return paginated users list', async () => {
       const mockDB = createMockDB({
         firstResult: { count: 50 },
