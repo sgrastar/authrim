@@ -17,6 +17,7 @@ import {
   resolveWorkerDeployTool,
   stageCfWorkerDeployFiles,
   switchWorkerDeployTool,
+  withNewEnvironmentWorkerDeploy,
 } from '../core/cf-worker-deploy.js';
 import { AuthrimLockSchema, loadLockFile, workerDeployToolOfLock } from '../core/lock.js';
 import { MANAGED_WORKER_DEPLOY_BUILD_COMMAND } from '../core/managed-worker-deploy.js';
@@ -504,5 +505,52 @@ describe('switching the deploy tool', () => {
       tool: 'cf',
       switchedAt: '2026-12-10T05:00:00.000Z',
     });
+  });
+});
+
+describe('the deploy tool of a new environment', () => {
+  const lock = () => ({ version: '1.0.0', env: 'test', d1: {}, kv: {} });
+  const now = new Date('2026-12-10T08:00:00.000Z');
+
+  it('records cf when cf can run here', () => {
+    expect(withNewEnvironmentWorkerDeploy(lock(), { now, cli: 'cf' })).toEqual({
+      ...lock(),
+      workerDeploy: { tool: 'cf', switchedAt: '2026-12-10T08:00:00.000Z' },
+    });
+  });
+
+  it('keeps Wrangler where cf is not installed or the operator chose Wrangler', () => {
+    const result = withNewEnvironmentWorkerDeploy(lock(), { now, cli: 'wrangler' });
+    expect(result).toEqual(lock());
+    expect(workerDeployToolOfLock(result)).toBe('wrangler');
+  });
+
+  it('keeps Wrangler for an environment name cf cannot take as a mode', () => {
+    expect(withNewEnvironmentWorkerDeploy({ ...lock(), env: 'local' }, { now, cli: 'cf' })).toEqual(
+      { ...lock(), env: 'local' }
+    );
+  });
+
+  it('never changes a record that is already there', () => {
+    const recorded = {
+      ...lock(),
+      workerDeploy: { tool: 'wrangler' as const, switchedAt: '2026-12-01T00:00:00.000Z' },
+    };
+    expect(withNewEnvironmentWorkerDeploy(recorded, { now, cli: 'cf' })).toBe(recorded);
+  });
+
+  it('follows the CLI Setup signs in with when none is given', () => {
+    setCfEntryForTesting('/opt/authrim-test/cf/bin/cf');
+    const previous = process.env.AUTHRIM_CLOUDFLARE_CLI;
+    try {
+      process.env.AUTHRIM_CLOUDFLARE_CLI = 'wrangler';
+      expect(withNewEnvironmentWorkerDeploy(lock(), { now })).toEqual(lock());
+      process.env.AUTHRIM_CLOUDFLARE_CLI = 'cf';
+      expect(workerDeployToolOfLock(withNewEnvironmentWorkerDeploy(lock(), { now }))).toBe('cf');
+    } finally {
+      if (previous === undefined) delete process.env.AUTHRIM_CLOUDFLARE_CLI;
+      else process.env.AUTHRIM_CLOUDFLARE_CLI = previous;
+      setCfEntryForTesting(null);
+    }
   });
 });

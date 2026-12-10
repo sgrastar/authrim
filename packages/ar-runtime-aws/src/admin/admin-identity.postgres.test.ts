@@ -454,8 +454,15 @@ const NOW = 1_700_000_000_000;
       { id: 's2', mfa_verified: 1, expires_at: expiresAt, passkey_credential_id: null },
     ]);
 
+    // The driver returns BIGINT as a decimal string ("0" is truthy); the repository must still
+    // read the stored flag and times by value.
+    const unverified = await sessions.getSession('s1');
+    expect(unverified?.mfa_verified).toBe(false);
+    expect(unverified?.expires_at).toBe(expiresAt);
+    expect((await sessions.getSession('s2'))?.mfa_verified).toBe(true);
+
     // The session check finds a live session of the tenant only.
-    expect((await sessions.getSession('s1'))?.id).toBe('s1');
+    expect(unverified?.id).toBe('s1');
     expect(await new AdminSessionRepository(adapter, 't2').getSession('s1')).toBeNull();
     await expect(sessions.recordPasskeyVerification('s1', 'cred-1')).resolves.toBe(true);
   });

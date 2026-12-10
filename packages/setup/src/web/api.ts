@@ -154,7 +154,9 @@ import {
   type AuthrimLock,
   type DeployConfigLockProof,
   withR2SetupObjectKeys,
+  workerDeployToolOfLock,
 } from '../core/lock.js';
+import { withNewEnvironmentWorkerDeploy } from '../core/cf-worker-deploy.js';
 import {
   getEnvironmentPaths,
   getExternalKeysDir,
@@ -4642,7 +4644,7 @@ export function createApiRoutes(): Hono {
         const provisionedLock = createLockFile(env, resources);
         const lock = operationLock.lock
           ? mergeProvisionedResourcesIntoLock(operationLock.lock, provisionedLock)
-          : provisionedLock;
+          : withNewEnvironmentWorkerDeploy(provisionedLock);
         // Generate wrangler.toml files
         addProgress('Generating wrangler.toml files...');
         const resourceIds = await buildWorkerDeploymentResourceIds({
@@ -4656,6 +4658,8 @@ export function createApiRoutes(): Hono {
           baseDir: rootDir,
           env,
           dryRun: false,
+          // The lock that records the tool is saved last, after these settings.
+          workerDeployTool: workerDeployToolOfLock(lock),
           onProgress: addProgress,
         });
 
@@ -4682,6 +4686,7 @@ export function createApiRoutes(): Hono {
         // last so a process restart sees a resumable intent instead of a false-complete environment.
         addProgress(`Saving final lock.json to ${envPaths.lock} ...`);
         await saveLockFile(lock, { env, baseDir: rootDir });
+        addProgress(`Workers deploy with ${workerDeployToolOfLock(lock)}.`);
         await completeProvisioningIntent({
           baseDir: rootDir,
           environment: env,
