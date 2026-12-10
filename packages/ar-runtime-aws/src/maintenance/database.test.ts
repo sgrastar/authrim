@@ -3,6 +3,7 @@ import {
   assertMaintenanceTls,
   DATABASE_FAMILIES,
   initializeMaintenanceDatabases,
+  loadMaintenanceMigrations,
   maintenanceDatabaseUrl,
   withMaintenanceLock,
   type MaintenanceSqlClient,
@@ -313,5 +314,182 @@ describe('manual maintenance entry', () => {
     await expect(handler({ action: 'secret-value-should-not-appear' })).rejects.toThrow(
       /^aws_database_maintenance_failed:validate$/u
     );
+  });
+});
+
+describe('optional admin database family', () => {
+  const FOUR = [...DATABASE_FAMILIES, 'admin'] as const;
+  const adminDb = {
+    name: 'test_admin',
+    user: 'test_admin',
+    password: 'a'.repeat(43),
+    connectionString: 'postgresql://test_admin:password@db.example/admin?sslmode=verify-full',
+  };
+  const adminMigration = {
+    files: ['001_admin_identity.sql'],
+    digest: 'admin-digest',
+    sql: 'CREATE TABLE admin_users(id text)',
+  };
+  const withAdmin = { ...dbs, admin: adminDb };
+  const migrationsWithAdmin = { ...migrations, admin: adminMigration };
+  function masterOf(options: { existing?: boolean } = {}) {
+    return fakeClient((sql) => {
+      if (sql.includes('FROM pg_database'))
+        return options.existing
+          ? FOUR.map((family) => ({ name: `test_${family}`, owner: `test_${family}`, marker }))
+          : [];
+      if (sql.includes('FROM pg_roles'))
+        return options.existing
+          ? FOUR.map((family) => ({ name: `test_${family}`, marker, safe: true }))
+          : [];
+      if (sql.includes('SELECT current_user')) return [{ name: 'bootstrap_admin' }];
+      return [];
+    });
+  }
+  const pick = (clients: MaintenanceSqlClient[]) => (url: string) =>
+    clients[FOUR.findIndex((family) => url.includes(`/${family}?`))];
+
+  it('loads the admin schema from the admin-postgresql stream through the shared path', async () => {
+    const schema = await loadMaintenanceMigrations(
+      'admin',
+      new URL('../../../../', import.meta.url)
+    );
+    expect(schema.files).toEqual(['001_admin_identity.sql']);
+    expect(schema.digest).toMatch(/^[a-f0-9]{64}$/u);
+    expect(schema.sql).toContain('CREATE TABLE admin_users');
+    expect(schema.sql).not.toMatch(/CREATE\s+(?:OR\s+REPLACE\s+)?(?:TRIGGER|FUNCTION)|plpgsql/iu);
+  });
+  it('creates and initializes a fourth database with the admin migration digest', async () => {
+    const schema = await loadMaintenanceMigrations(
+      'admin',
+      new URL('../../../../', import.meta.url)
+    );
+    const master = masterOf();
+    const clients = FOUR.map((family) => targetFor(family));
+    const receipt = await initializeMaintenanceDatabases({
+      master,
+      initializationId,
+      databases: withAdmin,
+      migrations: { ...migrations, admin: schema },
+      clientFactory: pick(clients),
+    });
+    expect(receipt).toEqual([
+      ...DATABASE_FAMILIES.map((family) => ({
+        family,
+        database: `test_${family}`,
+        schemaSha256: `${family}-digest`,
+      })),
+      { family: 'admin', database: 'test_admin', schemaSha256: schema.digest },
+    ]);
+    const queries = vi.mocked(master.query).mock.calls.map(([sql]) => sql);
+    expect(vi.mocked(master.query).mock.calls[0][1]).toEqual([
+      ['test_core', 'test_pii', 'test_state', 'test_admin'],
+    ]);
+    expect(queries).toContain(
+      'GRANT "test_admin" TO "bootstrap_admin" WITH SET TRUE, INHERIT FALSE'
+    );
+    expect(queries).toContain(
+      `CREATE DATABASE "test_admin" OWNER "test_admin" TEMPLATE template0 ENCODING 'UTF8'`
+    );
+    expect(queries).toContain('REVOKE ALL ON DATABASE "test_admin" FROM PUBLIC');
+    expect(queries.filter((sql) => sql.startsWith('RESET ROLE'))).toHaveLength(4);
+    const admin = vi.mocked(clients[3].query).mock.calls;
+    expect(admin.map(([sql]) => sql)).toContain(
+      'SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()'
+    );
+    expect(admin.map(([sql]) => sql)).toContain(schema.sql);
+    expect(
+      admin.find(([sql]) => sql.startsWith('INSERT INTO authrim_aws_schema_initialization'))?.[1]
+    ).toEqual([initializationId, 'admin', schema.digest]);
+    for (const client of clients) expect(client.end).toHaveBeenCalledOnce();
+  });
+  it('re-runs an opted-in initialization without creating or migrating anything again', async () => {
+    const master = masterOf({ existing: true });
+    const clients = FOUR.map((family) => targetFor(family, { initialized: true }));
+    const receipt = await initializeMaintenanceDatabases({
+      master,
+      initializationId,
+      databases: withAdmin,
+      migrations: migrationsWithAdmin,
+      clientFactory: pick(clients),
+    });
+    expect(receipt.map((row) => row.family)).toEqual([...FOUR]);
+    expect(vi.mocked(master.query).mock.calls.some(([sql]) => sql.startsWith('CREATE'))).toBe(
+      false
+    );
+    for (const client of clients)
+      expect(vi.mocked(client.query).mock.calls.some(([sql]) => sql.startsWith('CREATE'))).toBe(
+        false
+      );
+  });
+  it('refuses an admin database that holds another family initialization row', async () => {
+    const clients = FOUR.map((family) =>
+      targetFor(family === 'admin' ? 'core' : family, { initialized: true })
+    );
+    await expect(
+      initializeMaintenanceDatabases({
+        master: masterOf({ existing: true }),
+        initializationId,
+        databases: withAdmin,
+        migrations: migrationsWithAdmin,
+        clientFactory: pick(clients),
+      })
+    ).rejects.toThrow('aws_database_initialization_invalid');
+    expect(vi.mocked(clients[3].query).mock.calls.map(([sql]) => sql)).not.toContain('BEGIN');
+  });
+  it.each(['test_core', 'test_pii', 'test_state'])(
+    'refuses an admin database named %s before any query',
+    async (name) => {
+      const master = masterOf();
+      await expect(
+        initializeMaintenanceDatabases({
+          master,
+          initializationId,
+          databases: { ...dbs, admin: { ...adminDb, name, user: name } },
+          migrations: migrationsWithAdmin,
+        })
+      ).rejects.toThrow('aws_database_initialization_invalid');
+      expect(master.query).not.toHaveBeenCalled();
+    }
+  );
+  it('refuses an admin role whose name differs from its database before any change', async () => {
+    const master = masterOf();
+    await expect(
+      initializeMaintenanceDatabases({
+        master,
+        initializationId,
+        databases: { ...dbs, admin: { ...adminDb, user: 'test_other' } },
+        migrations: migrationsWithAdmin,
+      })
+    ).rejects.toThrow('aws_database_initialization_invalid');
+    expect(
+      vi.mocked(master.query).mock.calls.some(([sql]) => /CREATE|REVOKE|GRANT/.test(sql))
+    ).toBe(false);
+  });
+  it.each([
+    ['a database without its migrations', { databases: withAdmin, migrations }],
+    ['migrations without the database', { databases: dbs, migrations: migrationsWithAdmin }],
+  ])('refuses %s before any query', async (_label, input) => {
+    const master = masterOf();
+    await expect(
+      initializeMaintenanceDatabases({ master, initializationId, ...input })
+    ).rejects.toThrow('aws_database_initialization_invalid');
+    expect(master.query).not.toHaveBeenCalled();
+  });
+  it('keeps an opted-out initialization to the three families', async () => {
+    const master = masterOf();
+    const clients = FOUR.map((family) => targetFor(family));
+    const receipt = await initializeMaintenanceDatabases({
+      master,
+      initializationId,
+      databases: dbs,
+      migrations,
+      clientFactory: pick(clients),
+    });
+    expect(receipt.map((row) => row.family)).toEqual([...DATABASE_FAMILIES]);
+    expect(vi.mocked(master.query).mock.calls.some(([sql]) => sql.includes('test_admin'))).toBe(
+      false
+    );
+    expect(clients[3].connect).not.toHaveBeenCalled();
   });
 });

@@ -7,6 +7,22 @@ import { freshInstallMigrationFiles } from '../migrations/fresh-install-files';
 
 export const DATABASE_FAMILIES = ['core', 'pii', 'state'] as const;
 export type DatabaseFamily = (typeof DATABASE_FAMILIES)[number];
+/**
+ * Families an environment adds only by opting in. The Admin DB lives in its own database and role,
+ * never beside another family; an environment that does not opt in initializes exactly as before.
+ */
+export const OPTIONAL_DATABASE_FAMILIES = ['admin'] as const;
+export type OptionalDatabaseFamily = (typeof OPTIONAL_DATABASE_FAMILIES)[number];
+export type MaintenanceDatabaseFamily = DatabaseFamily | OptionalDatabaseFamily;
+export type MaintenanceDatabases = Record<DatabaseFamily, MaintenanceDatabase> &
+  Partial<Record<OptionalDatabaseFamily, MaintenanceDatabase>>;
+export type MaintenanceMigrations = Record<DatabaseFamily, MaintenanceMigration> &
+  Partial<Record<OptionalDatabaseFamily, MaintenanceMigration>>;
+export interface MaintenanceMigration {
+  digest: string;
+  sql: string;
+  files: string[];
+}
 export interface MaintenanceDatabase {
   name: string;
   user: string;
@@ -131,9 +147,9 @@ export async function inspectMaintenanceTargets(
 }
 
 export async function loadMaintenanceMigrations(
-  family: DatabaseFamily,
+  family: MaintenanceDatabaseFamily,
   root: URL = new URL('./', import.meta.url)
-): Promise<{ digest: string; sql: string; files: string[] }> {
+): Promise<MaintenanceMigration> {
   // In the built artifact import.meta.url is /var/task/maintenance.mjs.
   const directory =
     family === 'state'
@@ -163,7 +179,7 @@ export async function loadMaintenanceMigrations(
 async function assertSchemaState(
   client: MaintenanceSqlClient,
   initializationId: string,
-  family: DatabaseFamily,
+  family: MaintenanceDatabaseFamily,
   digest: string
 ): Promise<'empty' | 'initialized'> {
   const namespaces = await client.query<{ count: string }>(
@@ -203,19 +219,28 @@ async function assertSchemaState(
 export async function initializeMaintenanceDatabases(input: {
   master: MaintenanceSqlClient;
   initializationId: string;
-  databases: Record<DatabaseFamily, MaintenanceDatabase>;
-  migrations: Record<DatabaseFamily, Awaited<ReturnType<typeof loadMaintenanceMigrations>>>;
+  databases: MaintenanceDatabases;
+  migrations: MaintenanceMigrations;
   clientFactory?: MaintenanceSqlFactory;
-}): Promise<Array<{ family: DatabaseFamily; database: string; schemaSha256: string }>> {
+}): Promise<Array<{ family: MaintenanceDatabaseFamily; database: string; schemaSha256: string }>> {
   if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u.test(input.initializationId)) invalid();
   const factory = input.clientFactory ?? createMaintenanceSqlClient;
-  const names = DATABASE_FAMILIES.map((family) => input.databases[family].name);
-  if (new Set(names).size !== 3) invalid();
+  // An optional family takes part only when both its database and its migrations are given.
+  const optional = OPTIONAL_DATABASE_FAMILIES.filter((family) => {
+    if ((input.databases[family] === undefined) !== (input.migrations[family] === undefined))
+      invalid();
+    return input.databases[family] !== undefined;
+  });
+  const families: MaintenanceDatabaseFamily[] = [...DATABASE_FAMILIES, ...optional];
+  const target = (family: MaintenanceDatabaseFamily) => input.databases[family] ?? invalid();
+  const schemaFor = (family: MaintenanceDatabaseFamily) => input.migrations[family] ?? invalid();
+  const names = families.map((family) => target(family).name);
+  if (new Set(names).size !== families.length) invalid();
   const marker = `authrim-initialization:${input.initializationId}`;
   const before = await inspectMaintenanceTargets(input.master, names);
   // Preflight all destinations before changing any one of them.
-  for (const family of DATABASE_FAMILIES) {
-    const db = input.databases[family];
+  for (const family of families) {
+    const db = target(family);
     identifier(db.name);
     identifier(db.user);
     if (db.name !== db.user || !/^[A-Za-z0-9_-]{43}$/u.test(db.password)) invalid();
@@ -230,19 +255,14 @@ export async function initializeMaintenanceDatabases(input: {
     )
       invalid();
   }
-  for (const family of DATABASE_FAMILIES) {
-    const db = input.databases[family];
+  for (const family of families) {
+    const db = target(family);
     if (!before.databases.some((row) => row.name === db.name)) continue;
     const client = factory(db.connectionString);
     await client.connect();
     try {
       await assertMaintenanceTls(client);
-      await assertSchemaState(
-        client,
-        input.initializationId,
-        family,
-        input.migrations[family].digest
-      );
+      await assertSchemaState(client, input.initializationId, family, schemaFor(family).digest);
     } finally {
       await client.end();
     }
@@ -250,9 +270,13 @@ export async function initializeMaintenanceDatabases(input: {
   const masterIdentity = await input.master.query<{ name: string }>('SELECT current_user AS name');
   const masterName = masterIdentity.rows[0]?.name;
   if (!masterName) invalid();
-  const receipt: Array<{ family: DatabaseFamily; database: string; schemaSha256: string }> = [];
-  for (const family of DATABASE_FAMILIES) {
-    const db = input.databases[family];
+  const receipt: Array<{
+    family: MaintenanceDatabaseFamily;
+    database: string;
+    schemaSha256: string;
+  }> = [];
+  for (const family of families) {
+    const db = target(family);
     if (!before.roles.some((role) => role.name === db.user)) {
       await input.master.query('BEGIN');
       try {
@@ -286,7 +310,7 @@ export async function initializeMaintenanceDatabases(input: {
     await client.connect();
     try {
       await assertMaintenanceTls(client);
-      const schema = input.migrations[family];
+      const schema = schemaFor(family);
       await client.query('BEGIN');
       try {
         const priorState = await assertSchemaState(
