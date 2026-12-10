@@ -27,6 +27,8 @@ import {
   ADMIN_UI_BFF_MODE_HEADER,
   ADMIN_UI_FORWARDED_ORIGIN_HEADER,
   adminWebAuthnOriginMatchesRpId,
+  requireAdminWebAuthnChallengeStore,
+  resolveAdminWebAuthnChallengeStore,
   getAdminWebAuthnRpIdForOrigin,
   normalizeWebAuthnOrigin,
   resolveAdminWebAuthnBrowserOrigin,
@@ -175,7 +177,7 @@ myPasskeysRouter.post('/options', async (c) => {
     if (!body.rp_id) {
       return createErrorResponse(c, AR_ERROR_CODES.ADMIN_INVALID_REQUEST);
     }
-    if (!c.env.AUTHRIM_CONFIG) {
+    if (!resolveAdminWebAuthnChallengeStore(c.env)) {
       return createErrorResponse(c, AR_ERROR_CODES.INTERNAL_ERROR);
     }
 
@@ -233,8 +235,9 @@ myPasskeysRouter.post('/options', async (c) => {
 
     // Store challenge for verification
     const challengeId = generateId();
-    await c.env.AUTHRIM_CONFIG.put(
-      `admin_passkey:challenge:${challengeId}`,
+    await requireAdminWebAuthnChallengeStore(c.env).put(
+      'admin_passkey',
+      challengeId,
       JSON.stringify({
         challenge: options.challenge,
         rpID,
@@ -243,7 +246,7 @@ myPasskeysRouter.post('/options', async (c) => {
         sessionId: authContext.sessionId ?? null,
         deviceName: body.device_name || null,
       }),
-      { expirationTtl: 300 } // 5 minutes
+      300 // seconds (5 minutes)
     );
 
     return c.json({
@@ -275,8 +278,9 @@ myPasskeysRouter.post('/complete', async (c) => {
     }
 
     // Retrieve stored challenge
-    const storedChallengeJson = await c.env.AUTHRIM_CONFIG?.get(
-      `admin_passkey:challenge:${body.challenge_id}`
+    const storedChallengeJson = await resolveAdminWebAuthnChallengeStore(c.env)?.get(
+      'admin_passkey',
+      body.challenge_id
     );
 
     if (!storedChallengeJson) {
@@ -301,7 +305,7 @@ myPasskeysRouter.post('/complete', async (c) => {
       storedChallenge.userId !== authContext.userId ||
       (storedChallenge.sessionId ?? null) !== (authContext.sessionId ?? null)
     ) {
-      await c.env.AUTHRIM_CONFIG?.delete(`admin_passkey:challenge:${body.challenge_id}`);
+      await resolveAdminWebAuthnChallengeStore(c.env)?.delete('admin_passkey', body.challenge_id);
       return c.json({ error: 'invalid_challenge', error_description: 'User mismatch' }, 401);
     }
     const normalizedOrigin = normalizeWebAuthnOrigin(body.origin);
@@ -310,7 +314,7 @@ myPasskeysRouter.post('/complete', async (c) => {
       !normalizedOrigin ||
       normalizedOrigin !== storedChallenge.origin
     ) {
-      await c.env.AUTHRIM_CONFIG?.delete(`admin_passkey:challenge:${body.challenge_id}`);
+      await resolveAdminWebAuthnChallengeStore(c.env)?.delete('admin_passkey', body.challenge_id);
       return createErrorResponse(c, AR_ERROR_CODES.ADMIN_INVALID_REQUEST);
     }
 
@@ -325,7 +329,7 @@ myPasskeysRouter.post('/complete', async (c) => {
         requireUserVerification: true,
       });
     } catch (error) {
-      await c.env.AUTHRIM_CONFIG?.delete(`admin_passkey:challenge:${body.challenge_id}`);
+      await resolveAdminWebAuthnChallengeStore(c.env)?.delete('admin_passkey', body.challenge_id);
       return c.json(
         { error: 'verification_failed', error_description: 'Passkey verification failed' },
         400
@@ -333,7 +337,7 @@ myPasskeysRouter.post('/complete', async (c) => {
     }
 
     if (!verification.verified || !verification.registrationInfo) {
-      await c.env.AUTHRIM_CONFIG?.delete(`admin_passkey:challenge:${body.challenge_id}`);
+      await resolveAdminWebAuthnChallengeStore(c.env)?.delete('admin_passkey', body.challenge_id);
       return c.json(
         { error: 'verification_failed', error_description: 'Passkey was not verified' },
         400
@@ -349,7 +353,7 @@ myPasskeysRouter.post('/complete', async (c) => {
     const counter = registrationInfoAny.counter || registrationInfoAny.credential?.counter || 0;
 
     if (!credentialID || !credentialPublicKey) {
-      await c.env.AUTHRIM_CONFIG?.delete(`admin_passkey:challenge:${body.challenge_id}`);
+      await resolveAdminWebAuthnChallengeStore(c.env)?.delete('admin_passkey', body.challenge_id);
       return c.json(
         { error: 'verification_failed', error_description: 'Invalid credential data' },
         400
@@ -366,7 +370,7 @@ myPasskeysRouter.post('/complete', async (c) => {
     // Check if credential already exists
     const existingCredential = await passkeyRepo.credentialExists(credentialIdB64);
     if (existingCredential) {
-      await c.env.AUTHRIM_CONFIG?.delete(`admin_passkey:challenge:${body.challenge_id}`);
+      await resolveAdminWebAuthnChallengeStore(c.env)?.delete('admin_passkey', body.challenge_id);
       return c.json(
         { error: 'credential_exists', error_description: 'This passkey is already registered' },
         409
@@ -426,7 +430,7 @@ myPasskeysRouter.post('/complete', async (c) => {
     }
 
     // Clean up challenge
-    await c.env.AUTHRIM_CONFIG?.delete(`admin_passkey:challenge:${body.challenge_id}`);
+    await resolveAdminWebAuthnChallengeStore(c.env)?.delete('admin_passkey', body.challenge_id);
 
     // Create audit log
     await createAuditLog(c, 'passkey.created', passkey.id, 'success', {
