@@ -47,7 +47,7 @@ try {
   for (const name of (await readdir(join(root, 'src/storage'))).sort()) {
     if (name.endsWith('.sql')) await add(join(root, 'src/storage', name), `storage/${name}`);
   }
-  for (const family of ['core', 'pii']) {
+  for (const family of ['core', 'pii', 'admin']) {
     const folder = resolve(root, '../../migrations', family, 'postgresql');
     const names = (await readdir(folder))
       .filter((name) => /^\d+_[a-z0-9_]+\.sql$/u.test(name))

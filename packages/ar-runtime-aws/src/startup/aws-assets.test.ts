@@ -239,6 +239,22 @@ it('rejects an invalid writer key without changing legacy secret parsing', () =>
   ).toThrow('aws_deployment_config_invalid');
 });
 
+it('accepts an optional TLS admin database URL and rejects a downgraded one', () => {
+  const adminDatabaseUrl = secret.coreDatabaseUrl.replace('/core', '/admin');
+  expect(
+    parseAwsSamlDeploymentSecrets(JSON.stringify({ ...secret, adminDatabaseUrl }), TENANT)
+  ).toEqual({ ...secret, adminDatabaseUrl });
+  expect(() =>
+    parseAwsSamlDeploymentSecrets(
+      JSON.stringify({
+        ...secret,
+        adminDatabaseUrl: adminDatabaseUrl.replace('verify-full', 'require'),
+      }),
+      TENANT
+    )
+  ).toThrow('aws_deployment_config_invalid');
+});
+
 it('preserves independent UI omission through the pinned cold-start manifest', async () => {
   const destinationUi: NonNullable<AwsSamlDeploymentManifest['destinationUi']> = {
     components: { loginUi: false, adminUi: false },
