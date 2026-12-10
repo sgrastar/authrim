@@ -12,6 +12,7 @@ import { createAwsRuntimeDataPorts, type AwsDataTenantInventory } from '../data-
 import type { AwsAdminApiConfig } from './admin-api-config';
 import { normalizeAwsAdminApiConfig, sharesAwsAdminHost } from './admin-api-config';
 import { createAwsAdminDatabaseAdapter } from './admin-database';
+import type { RateLimitStore } from '../storage/state-ports';
 import {
   createAwsAdminWebAuthnChallengeStore,
   type AwsAdminChallengeKeyStore,
@@ -24,6 +25,7 @@ const ADMIN_API_MODES = {
 
 /** The bindings the admin Env adds or replaces; nothing else differs from the tenant Env. */
 export const AWS_ADMIN_ENV_KEYS = [
+  'DB',
   'DB_ADMIN',
   'ADMIN_API_MODE',
   'ADMIN_WEBAUTHN_CHALLENGE_STORE',
@@ -35,14 +37,13 @@ export const AWS_ADMIN_ENV_KEYS = [
 ] as const;
 
 /**
- * Left out of the admin Env even if the tenant Env ever carried them: D1-shaped account databases
- * (admin reads go through RUNTIME_DATA_PORTS), Bearer/machine-token verification keys, extra
+ * Left out of the admin Env even if the tenant Env ever carried them: the PII database binding
+ * (admin reads of account PII go through RUNTIME_DATA_PORTS), Bearer/machine-token verification keys, extra
  * WebAuthn origins, the admin cookie SameSite override, and the secrets of features outside M0
  * (admin-managed credentials, Agent elevation, test endpoints), and the replication writer's
  * binding and secret (admin requests do not run as DR-covered operations and never ship changes).
  */
 export const AWS_ADMIN_ENV_UNSET = [
-  'DB',
   'DB_PII',
   'PUBLIC_JWK_JSON',
   'KEY_MANAGER',
@@ -54,6 +55,8 @@ export const AWS_ADMIN_ENV_UNSET = [
   'ENABLE_TEST_ENDPOINTS',
   'AUTHRIM_REPLICATION_WRITER',
   'AUTHRIM_REPLICATION_WRITER_SECRET',
+  // The shared app wraps requests as DR-covered operations when this is set.
+  'ENABLE_SAML_DR_EXPORT',
 ] as const;
 
 export interface AwsAdminDatabases {
@@ -111,6 +114,9 @@ export function createAwsAdminEnv(input: CreateAwsAdminEnvInput): Env {
   const env: Record<string, unknown> = { ...input.tenantEnv };
   for (const name of AWS_ADMIN_ENV_UNSET) delete env[name];
   Object.assign(env, {
+    // The tenant directory the tenant list and tenant info read (ar-management admin-tenants.ts,
+    // admin-info.ts accept a runtime adapter in place of D1): the admin-only Core connection.
+    DB: input.databases.core,
     DB_ADMIN: input.databases.admin,
     ADMIN_API_MODE: mode,
     ADMIN_WEBAUTHN_CHALLENGE_STORE: createAwsAdminWebAuthnChallengeStore({
@@ -136,6 +142,14 @@ export function createAwsAdminEnv(input: CreateAwsAdminEnvInput): Env {
 
 export interface AwsAdminRuntime {
   readonly config: AwsAdminApiConfig;
+  /**
+   * The admin side's own readiness: the imported snapshot, the runtime schema and the transient
+   * state store (admin challenges and the sign-in limiter live there). Not the tenant's SAML
+   * login readiness: a broken SAML flow must not take the console down.
+   */
+  assertReady(this: void): Promise<void>;
+  /** The runtime's rate-limit store (the same one the tenant's auth routes use). */
+  readonly rateLimit: RateLimitStore;
   /** The admin Env, built on first use and reused for the life of the Lambda instance. */
   env(): Env;
   /** Closes the admin connections; called with the tenant runtime's own close. */
@@ -148,6 +162,8 @@ export interface CreateAwsAdminRuntimeInput {
   config: AwsAdminApiConfig;
   inventory: AwsDataTenantInventory;
   state: AwsAdminChallengeKeyStore;
+  assertReady(this: void): Promise<void>;
+  rateLimit: RateLimitStore;
   /** The restricted Admin runtime role's URL (deployment secret adminDatabaseUrl). */
   adminDatabaseUrl: string;
   coreDatabaseUrl: string;
@@ -166,6 +182,8 @@ export function createAwsAdminRuntime(input: CreateAwsAdminRuntimeInput): AwsAdm
   let closed = false;
   return {
     config,
+    assertReady: input.assertReady,
+    rateLimit: input.rateLimit,
     env() {
       if (closed) throw new Error('aws_admin_runtime_closed');
       if (built) return built;

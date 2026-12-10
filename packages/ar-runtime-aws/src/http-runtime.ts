@@ -7,6 +7,7 @@ import { createSAMLIdPApp } from '@authrim/ar-saml/idp-app';
 import { fetchAwsPasskeyIdpAuth, isAwsPasskeyIdpAuthRoute } from '@authrim/ar-auth/aws-passkey-idp';
 import { normalizeAwsRuntimeUiConfig, type AwsRuntimeUiConfig } from './ui/runtime-ui-config';
 import type { AwsAdminRuntime } from './admin/admin-env';
+import { fetchAwsAdminRequest, indexAwsAdminHosts } from './admin/admin-http';
 import { runSamlDrCoveredOperation } from '@authrim/ar-lib-core/services/tenant-portability/saml-dr-writer';
 
 declare const AUTHRIM_AWS_EMBEDDED_UI: boolean;
@@ -18,7 +19,7 @@ export interface AwsTenantRuntime {
   env: Env;
   /** Undefined retains compatibility with the original embedded rehearsal profile. */
   ui?: AwsRuntimeUiConfig;
-  /** Present only when the deployment set `adminApi`; no request is routed to it yet. */
+  /** Present only when the deployment set `adminApi`; serves its console host (admin-http.ts). */
   admin?: AwsAdminRuntime;
   /** Verify imported data/key generations and database availability before serving traffic. */
   assertReady(this: void): Promise<void>;
@@ -75,6 +76,7 @@ export function createAwsSamlRuntime(options: AwsSamlRuntimeOptions) {
     }
     tenants.set(url.host, tenant);
   }
+  const adminHosts = indexAwsAdminHosts(tenants);
 
   const idp = createSAMLIdPApp({
     tenantMiddleware: async (c, next) => {
@@ -97,6 +99,10 @@ export function createAwsSamlRuntime(options: AwsSamlRuntimeOptions) {
   const app = new Hono<{ Bindings: { requestContext?: { http?: { sourceIp?: string } } } }>();
   app.all('*', async (c) => {
     const url = new URL(c.req.url);
+    const adminTenant = adminHosts.get(url.host);
+    if (adminTenant) {
+      return fetchAwsAdminRequest(c.req.raw, adminTenant, c.env?.requestContext?.http?.sourceIp);
+    }
     const tenant = tenants.get(url.host);
     const host = c.req.header('host');
     const requestedTenant = c.req.header('x-tenant-id');

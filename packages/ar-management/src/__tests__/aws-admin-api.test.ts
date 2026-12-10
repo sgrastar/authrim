@@ -2,8 +2,15 @@ import { readFileSync } from 'node:fs';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 vi.mock('../index', () => ({ default: { fetch: vi.fn() } }));
 import { fetchAwsAdminApi, isAwsAdminApiRoute } from '../aws-admin-api';
+import * as implementation from '../aws-admin-api';
+import type * as PublicTypes from '../aws-admin-api.public';
 import worker from '../index';
 import type { Env } from '@authrim/ar-lib-core';
+
+// Compile-time: the package's `types` export must describe the implementation. A consumer
+// type-checks against the declarations only.
+const declared: typeof PublicTypes = implementation;
+void declared;
 
 const env = {} as Env;
 const execution = {} as ExecutionContext;

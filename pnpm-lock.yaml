@@ -1069,6 +1069,9 @@ importers:
       '@authrim/ar-lib-core':
         specifier: workspace:*
         version: link:../ar-lib-core
+      '@authrim/ar-management':
+        specifier: workspace:*
+        version: link:../ar-management
       '@authrim/ar-saml':
         specifier: workspace:*
         version: link:../ar-saml

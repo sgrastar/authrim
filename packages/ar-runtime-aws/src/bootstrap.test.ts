@@ -326,4 +326,41 @@ describe('AWS SAML tenant bootstrap', () => {
     expect(Number.isSafeInteger(stored.expiresAtMs)).toBe(true);
     await admin.close();
   });
+
+  it('gives the admin runtime its own readiness, without the SAML login checks', async () => {
+    const options = await input();
+    options.inventory = {
+      ...options.inventory,
+      accountCoreByBindingRef: { 'core-a': options.inventory.metadataCoreDb },
+      accountPiiByBindingRef: {
+        'pii-a': { getType: () => 'postgres' } as unknown as DatabaseAdapter,
+      },
+    };
+    options.adminApi = {
+      config: { profile: 'm0', mode: 'read_only', origin: 'https://admin.example.test' },
+      adminDatabaseUrl: 'postgres://user:test@admin.example.test/admin',
+      coreDatabaseUrl: 'postgres://user:test@core.example.test/core',
+      piiDatabaseUrl: 'postgres://user:test@pii.example.test/pii',
+      loggingCursorHmacSecret: 'C'.repeat(43),
+    };
+    // A login-flow setting the SAML readiness refuses.
+    options.configuration.get = async (key) =>
+      key === 'flag:ENABLE_LOGIN_RUNTIME_FLOW' ? 'false' : null;
+    const tenant = createAwsSamlTenant(options);
+    const admin = tenant.admin;
+    if (!admin) throw new Error('admin runtime missing');
+    await expect(tenant.assertReady()).rejects.toThrow('aws_login_flow_feature_disabled');
+    vi.mocked(assertAwsRuntimeSchemaReady).mockClear();
+    await expect(admin.assertReady()).resolves.toBeUndefined();
+    expect(assertAwsRuntimeSchemaReady).toHaveBeenCalledWith(options.stateDb);
+    expect(admin.rateLimit).toBeDefined();
+
+    vi.mocked(assertAwsRuntimeSchemaReady).mockRejectedValueOnce(new Error('schema'));
+    await expect(admin.assertReady()).rejects.toThrow('schema');
+    // The snapshot check is read when called, from the same input.
+    options.assertSnapshotReady = vi.fn(async () => {
+      throw new Error('aws_snapshot_not_ready');
+    });
+    await expect(admin.assertReady()).rejects.toThrow('aws_snapshot_not_ready');
+  });
 });

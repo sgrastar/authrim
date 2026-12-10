@@ -46,8 +46,9 @@ function tenantEnv(): Env {
     RUNTIME_DATA_PORTS: { marker: 'tenant-data' },
     AUTH_RUNTIME_PORTS: { marker: 'auth' },
     SETTINGS: { marker: 'settings' },
-    // Never on the AWS tenant Env today; present here to prove the admin Env drops them.
+    // Never on the AWS tenant Env today; present here to prove the admin Env replaces or drops them.
     DB: { marker: 'd1' },
+    DB_PII: { marker: 'd1-pii' },
     PUBLIC_JWK_JSON: '{}',
     ADMIN_WEBAUTHN_ALLOWED_ORIGINS: 'https://other.example.test',
   }) as unknown as Env;
@@ -100,6 +101,9 @@ describe('createAwsAdminEnv', () => {
     const dbs = databases();
     const env = derive({ databases: dbs });
     expect(env.DB_ADMIN).toBe(dbs.admin);
+    // The tenant directory read by the tenant list and info routes: the admin Core connection.
+    expect(env.DB).toBe(dbs.core);
+    expect(env).not.toHaveProperty('DB_PII');
     expect(env.ADMIN_API_MODE).toBe('read_only');
     expect(env.ADMIN_UI_URL).toBe(config.origin);
     expect(env.ALLOWED_ORIGINS).toBe(config.origin);
@@ -184,6 +188,8 @@ describe('createAwsAdminRuntime', () => {
       config,
       inventory: tenantInventory(),
       state,
+      assertReady: async () => {},
+      rateLimit: { check: vi.fn() },
       adminDatabaseUrl: 'admin-url',
       coreDatabaseUrl: 'core-url',
       piiDatabaseUrl: 'pii-url',
@@ -230,6 +236,8 @@ describe('createAwsAdminRuntime', () => {
         config: { ...config, mode: 'read_write' as unknown as 'read_only' },
         inventory: tenantInventory(),
         state,
+        assertReady: async () => {},
+        rateLimit: { check: vi.fn() },
         adminDatabaseUrl: 'a',
         coreDatabaseUrl: 'c',
         piiDatabaseUrl: 'p',

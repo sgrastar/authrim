@@ -14,6 +14,13 @@ info:
     imported public browser client and active registered HTTPS origin, with the existing
     authentication origin, PKCE, and WebAuthn checks. An external Admin UI URL is metadata
     only and does not deploy an Admin UI or Management API.
+    When the deployment sets adminApi, the console origin's own host serves only the
+    Admin API routes of the configured AWS profile and Admin passkey sign-in, whose
+    contracts are owned by the Management and Auth packages; no route above is served
+    there and every other path returns 404. On that host an Origin header other than the
+    console origin, or a missing Origin on a request other than GET, is rejected with 403,
+    and any Authorization header with 401. Admin passkey sign-in POSTs are limited per
+    client IP and answered with 429 and Retry-After over the limit.
 servers:
   - url: /
 security: []
