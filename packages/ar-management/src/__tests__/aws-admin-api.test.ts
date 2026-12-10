@@ -1,0 +1,223 @@
+import { readFileSync } from 'node:fs';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+vi.mock('../index', () => ({ default: { fetch: vi.fn() } }));
+import { fetchAwsAdminApi, isAwsAdminApiRoute } from '../aws-admin-api';
+import worker from '../index';
+import type { Env } from '@authrim/ar-lib-core';
+
+const env = {} as Env;
+const execution = {} as ExecutionContext;
+
+function request(method: string, path: string): Request {
+  return new Request(`https://admin.example.test${path}`, { method });
+}
+
+async function expectRefused(method: string, path: string): Promise<void> {
+  const response = await fetchAwsAdminApi(request(method, path), env, execution);
+  expect(response.status).toBe(404);
+  expect(await response.json()).toEqual({ error: 'not_found' });
+  expect(worker.fetch).not.toHaveBeenCalled();
+}
+
+const M0_ROUTES: ReadonlyArray<[string, string]> = [
+  ['GET', '/api/admin/me/session'],
+  ['POST', '/api/admin/logout'],
+  ['GET', '/api/admin/tenants'],
+  ['GET', '/api/admin/notices'],
+  ['GET', '/api/admin/users'],
+  ['GET', '/api/admin/users/0f8a2c6e-1b2d-4e5f-8a9b-0c1d2e3f4a5b'],
+  ['GET', '/api/admin/users/user-1/profile'],
+  ['GET', '/api/admin/users/user-1/activity-log'],
+  ['GET', '/api/admin/users/user-1/groups'],
+  ['GET', '/api/admin/users/user-1/roles'],
+  ['GET', '/api/admin/users/user-1/effective-permissions'],
+  ['GET', '/api/admin/sessions'],
+  ['GET', '/api/admin/roles'],
+  ['GET', '/api/admin/groups/group_1'],
+  ['GET', '/api/admin/tenants/default/info'],
+  ['GET', '/api/admin/platform/settings/environment-banner'],
+  ['GET', '/api/admin/admins'],
+];
+
+describe('AWS Admin API M0 surface', () => {
+  beforeEach(() => vi.mocked(worker.fetch).mockReset());
+
+  it.each(M0_ROUTES)('delegates %s %s to the existing worker', async (method, path) => {
+    expect(isAwsAdminApiRoute(method, path)).toBe(true);
+    const sent = request(method, path);
+    await fetchAwsAdminApi(sent, env, execution);
+    expect(worker.fetch).toHaveBeenCalledWith(sent, env, execution);
+  });
+
+  it('keeps the query string out of the match', async () => {
+    const sent = request('GET', '/api/admin/sessions?user_id=user-1&status=active');
+    await fetchAwsAdminApi(sent, env, execution);
+    expect(worker.fetch).toHaveBeenCalledWith(sent, env, execution);
+  });
+
+  it.each([
+    // Writes on M0 paths
+    ['POST', '/api/admin/users'],
+    ['PUT', '/api/admin/users/user-1'],
+    ['DELETE', '/api/admin/users/user-1'],
+    ['DELETE', '/api/admin/users/user-1/sessions'],
+    ['POST', '/api/admin/users/user-1/roles'],
+    ['POST', '/api/admin/users/user-1/suspend'],
+    ['POST', '/api/admin/notices/n-1/dismiss'],
+    ['PATCH', '/api/admin/platform/settings/environment-banner'],
+    ['PATCH', '/api/admin/admins/admin-1'],
+    ['POST', '/api/admin/tenants'],
+    ['GET', '/api/admin/logout'],
+    // Other writes
+    ['POST', '/api/admin/ip-allowlist'],
+    ['DELETE', '/api/admin/ip-allowlist/entry-1'],
+    ['POST', '/api/admin/clients'],
+    ['POST', '/api/admin/signing-keys/rotate'],
+    ['PUT', '/api/admin/me/onboarding/item-1'],
+    // Passkey sign-in belongs to ar-auth, not this app
+    ['POST', '/api/admin/auth/passkey/options'],
+    ['POST', '/api/admin/auth/passkey/verify'],
+    ['GET', '/api/admin/auth/methods'],
+    // Reads outside M0
+    ['GET', '/api/admin/clients'],
+    ['GET', '/api/admin/admin-audit-log'],
+    ['GET', '/api/admin/audit-log'],
+    ['GET', '/api/admin/signing-keys/status'],
+    ['GET', '/api/admin/ip-allowlist'],
+    ['GET', '/api/admin/admins/admin-1'],
+    ['GET', '/api/admin/admin-invitations'],
+    ['GET', '/api/admin/admin-roles'],
+    ['GET', '/api/admin/notices/n-1'],
+    ['GET', '/api/admin/sessions/s-1'],
+    ['GET', '/api/admin/groups'],
+    ['GET', '/api/admin/groups/g-1/members'],
+    ['GET', '/api/admin/roles/r-1'],
+    ['GET', '/api/admin/users/user-1/legal-holds'],
+    ['GET', '/api/admin/users/user-1/assurance'],
+    ['GET', '/api/admin/tenants/default/settings/oauth'],
+    ['GET', '/api/admin/platform/settings/infrastructure'],
+    ['GET', '/api/admin/screens'],
+    ['GET', '/api/admin/me/onboarding'],
+    ['GET', '/api/account/devices'],
+    ['GET', '/api/replication-backups'],
+    ['GET', '/'],
+    ['HEAD', '/api/admin/users'],
+  ])('answers %s %s with 404 before the worker runs', async (method, path) => {
+    expect(isAwsAdminApiRoute(method, path)).toBe(false);
+    await expectRefused(method, path);
+  });
+
+  it.each([
+    // Percent-encoding (the app decodes before routing; the entry does not)
+    '/api/admin/%75sers',
+    '/api/admin%2Fusers',
+    '/api/admin/users/user-1%2Fprofile',
+    '/api/admin/users/%2e%2e',
+    '/api/admin/users/a%2Fb',
+    '/api/admin/users/user%201',
+    '/api/admin/users/..%2Fclients',
+    // Double slashes
+    '//api/admin/users',
+    '/api//admin/users',
+    '/api/admin//users',
+    '/api/admin/users//user-1',
+    '/api/admin/users/user-1//profile',
+    // Trailing slashes
+    '/api/admin/users/',
+    '/api/admin/me/session/',
+    '/api/admin/users/user-1/',
+    '/api/admin/users/user-1/profile/',
+    // Case
+    '/API/admin/users',
+    '/api/Admin/users',
+    '/api/admin/Users',
+    '/api/admin/users/user-1/Profile',
+    '/api/admin/platform/settings/Environment-Banner',
+    // Extra segments
+    '/api/admin/users/user-1/profile/extra',
+    '/api/admin/tenants/default/info/extra',
+    '/api/admin/users/user-1/sessions',
+  ])('does not widen the allowlist with the variant %s', async (path) => {
+    expect(isAwsAdminApiRoute('GET', path)).toBe(false);
+    await expectRefused('GET', path);
+  });
+
+  it('takes the pathname as the URL parser serialises it', async () => {
+    // Dot segments are resolved by the URL itself, before either the entry or the app sees it.
+    const sent = request('GET', '/api/admin/clients/../users');
+    expect(new URL(sent.url).pathname).toBe('/api/admin/users');
+    await fetchAwsAdminApi(sent, env, execution);
+    expect(worker.fetch).toHaveBeenCalledWith(sent, env, execution);
+  });
+
+  it('refuses a POST to the logout path in another case', async () => {
+    await expectRefused('POST', '/api/admin/Logout');
+  });
+
+  it('matches the method case-insensitively, as the precedent does', () => {
+    expect(isAwsAdminApiRoute('get', '/api/admin/users')).toBe(true);
+    expect(isAwsAdminApiRoute('post', '/api/admin/users')).toBe(false);
+  });
+});
+
+describe('AWS Admin API M0 preflight', () => {
+  beforeEach(() => vi.mocked(worker.fetch).mockReset());
+
+  it.each([
+    '/api/admin/me/session',
+    '/api/admin/logout',
+    '/api/admin/users',
+    '/api/admin/users/user-1',
+    '/api/admin/users/user-1/effective-permissions',
+    '/api/admin/tenants/default/info',
+  ])('delegates OPTIONS %s to the existing CORS policy', async (path) => {
+    const sent = new Request(`https://admin.example.test${path}`, {
+      method: 'OPTIONS',
+      headers: {
+        Origin: 'https://console.example.test',
+        'Access-Control-Request-Method': 'GET',
+      },
+    });
+    expect(isAwsAdminApiRoute('OPTIONS', path)).toBe(true);
+    await fetchAwsAdminApi(sent, env, execution);
+    expect(worker.fetch).toHaveBeenCalledWith(sent, env, execution);
+  });
+
+  it.each([
+    '/api/admin/clients',
+    '/api/admin/ip-allowlist',
+    '/api/admin/auth/passkey/options',
+    '/api/admin/users/',
+    '/api/admin/users/user-1/sessions',
+    '/api/admin/%75sers',
+  ])('keeps OPTIONS %s unavailable', async (path) => {
+    expect(isAwsAdminApiRoute('OPTIONS', path)).toBe(false);
+    await expectRefused('OPTIONS', path);
+  });
+});
+
+describe('AWS Admin API M0 and the static routes beside its parameters', () => {
+  it.each(['profile', 'activity-log', 'groups', 'roles', 'effective-permissions'])(
+    'refuses /api/admin/users/operations/%s, which the app routes to the operation handler',
+    (tail) => {
+      expect(isAwsAdminApiRoute('GET', `/api/admin/users/operations/${tail}`)).toBe(false);
+      expect(isAwsAdminApiRoute('OPTIONS', `/api/admin/users/operations/${tail}`)).toBe(false);
+      expect(isAwsAdminApiRoute('GET', `/api/admin/users/operations-1/${tail}`)).toBe(true);
+    }
+  );
+
+  it('refuses every two-segment path the app registers with a static segment under users', () => {
+    // Read from the route table itself, so a static route added later fails here until the
+    // profile's reserved list names it.
+    const source = readFileSync(new URL('../index.ts', import.meta.url), 'utf8');
+    const statics = new Set(
+      [...source.matchAll(/'\/api\/admin\/users\/([a-z][a-z0-9-]*)\/[^']+'/gu)].map(
+        (match) => match[1]
+      )
+    );
+    expect(statics.has('operations')).toBe(true);
+    for (const segment of statics)
+      for (const tail of ['profile', 'activity-log', 'groups', 'roles', 'effective-permissions'])
+        expect(isAwsAdminApiRoute('GET', `/api/admin/users/${segment}/${tail}`)).toBe(false);
+  });
+});
