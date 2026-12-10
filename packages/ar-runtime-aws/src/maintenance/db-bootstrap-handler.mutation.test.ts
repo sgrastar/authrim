@@ -1769,6 +1769,7 @@ describe('handler prepare-browser-sp action', () => {
 // ---------------------------------------------------------------------------------------------
 describe('optional admin database family', () => {
   const ADMIN_PASSWORD = 'D'.repeat(43);
+  const RUNTIME_PASSWORD = 'E'.repeat(43);
   const adminUrl = (prefix = 'authrim_dr_rehearsal') =>
     maintenanceDatabaseUrl({
       host: HOST,
@@ -1777,13 +1778,31 @@ describe('optional admin database family', () => {
       username: `${prefix}_admin`,
       password: ADMIN_PASSWORD,
     });
+  const runtimeUrl = (username = 'authrim_dr_rehearsal_admin_runtime') =>
+    maintenanceDatabaseUrl({
+      host: HOST,
+      port: 5432,
+      database: 'authrim_dr_rehearsal_admin',
+      username,
+      password: RUNTIME_PASSWORD,
+    });
   const adminTarget = {
     name: 'authrim_dr_rehearsal_admin',
     user: 'authrim_dr_rehearsal_admin',
     password: ADMIN_PASSWORD,
     connectionString: adminUrl(),
   };
+  const runtimeRole = (profile = 'read_only') => ({
+    user: 'authrim_dr_rehearsal_admin_runtime',
+    password: RUNTIME_PASSWORD,
+    connectionString: runtimeUrl(),
+    profile,
+  });
   const optIn = { AUTHRIM_AWS_ADMIN_DATABASE: 'enabled' };
+  const storeAdmin = () => {
+    ctx.runtime.adminDatabaseUrl = runtimeUrl();
+    ctx.runtime.adminDatabaseOwnerUrl = adminUrl();
+  };
 
   it('parses the opt-in and leaves the configuration unchanged without it', async () => {
     await setup();
@@ -1797,9 +1816,27 @@ describe('optional admin database family', () => {
         mod.parseMaintenanceConfiguration(makeEnv({ AUTHRIM_AWS_ADMIN_DATABASE: value }))
       ).toThrow(INVALID_CONFIG);
   });
+  it('parses the runtime profile next to the opt-in, defaulting to read_only', async () => {
+    await setup();
+    const profileOf = (value?: string) =>
+      mod.parseMaintenanceConfiguration(
+        makeEnv({ ...optIn, AUTHRIM_AWS_ADMIN_DATABASE_PROFILE: value })
+      ).adminDatabaseProfile;
+    expect(profileOf()).toBe('read_only');
+    expect(profileOf('')).toBe('read_only');
+    expect(profileOf('read_only')).toBe('read_only');
+    expect(profileOf('read_write')).toBe('read_write');
+    expect(mod.parseMaintenanceConfiguration(makeEnv())).not.toHaveProperty('adminDatabaseProfile');
+    for (const value of ['READ_ONLY', 'read-write', 'write', 'owner'])
+      expect(() => profileOf(value)).toThrow(INVALID_CONFIG);
+    for (const value of ['read_only', 'read_write'])
+      expect(() =>
+        mod.parseMaintenanceConfiguration(makeEnv({ AUTHRIM_AWS_ADMIN_DATABASE_PROFILE: value }))
+      ).toThrow(INVALID_CONFIG);
+  });
   it('initializes the admin database beside the three families when opted in', async () => {
     await setup(optIn);
-    ctx.runtime.adminDatabaseUrl = adminUrl();
+    storeAdmin();
     await run({ action: 'initialize' });
     expect(h.loadMigrations.mock.calls).toEqual([['core'], ['pii'], ['state'], ['admin']]);
     expect(h.initDatabases).toHaveBeenCalledWith({
@@ -1812,11 +1849,20 @@ describe('optional admin database family', () => {
         state: { digest: 'state-digest', sql: '-- state', files: ['state.sql'] },
         admin: { digest: 'admin-digest', sql: '-- admin', files: ['admin.sql'] },
       },
+      adminRuntime: runtimeRole(),
     });
+  });
+  it('passes the read_write profile through to the runtime role', async () => {
+    await setup({ ...optIn, AUTHRIM_AWS_ADMIN_DATABASE_PROFILE: 'read_write' });
+    storeAdmin();
+    await run({ action: 'initialize' });
+    expect(h.initDatabases).toHaveBeenCalledWith(
+      expect.objectContaining({ adminRuntime: runtimeRole('read_write') })
+    );
   });
   it('does not pass admin targets to the three-family row counts', async () => {
     await setup(optIn);
-    ctx.runtime.adminDatabaseUrl = adminUrl();
+    storeAdmin();
     await run({ action: 'verify', evidence: ctx.evidence });
     expect(h.countRows).toHaveBeenCalledWith(
       expect.objectContaining({ admin: adminTarget }),
@@ -1828,12 +1874,27 @@ describe('optional admin database family', () => {
     await fails({ action: 'initialize' }, 'read_runtime_secret');
     expect(h.initDatabases).not.toHaveBeenCalled();
   });
-  it('refuses a stored admin credential without the opt-in', async () => {
+  it.each([
+    ['both admin credentials', { adminDatabaseUrl: true, adminDatabaseOwnerUrl: true }],
+    ['the runtime credential', { adminDatabaseUrl: true }],
+    ['the owner credential', { adminDatabaseOwnerUrl: true }],
+  ])('refuses %s stored without the opt-in', async (_label, keys) => {
     await setup();
-    ctx.runtime.adminDatabaseUrl = adminUrl();
+    if ('adminDatabaseUrl' in keys) ctx.runtime.adminDatabaseUrl = runtimeUrl();
+    if ('adminDatabaseOwnerUrl' in keys) ctx.runtime.adminDatabaseOwnerUrl = adminUrl();
     await fails({ action: 'initialize' }, 'read_runtime_secret');
     expect(h.initDatabases).not.toHaveBeenCalled();
   });
+  it.each(['adminDatabaseUrl', 'adminDatabaseOwnerUrl'])(
+    'refuses an opt-in whose stored secret lacks %s',
+    async (key) => {
+      await setup(optIn);
+      storeAdmin();
+      delete ctx.runtime[key];
+      await fails({ action: 'initialize' }, 'read_runtime_secret');
+      expect(h.initDatabases).not.toHaveBeenCalled();
+    }
+  );
   it.each([
     ['another host', (url: string) => url.replace(HOST, 'other.rds.amazonaws.com')],
     ['another port', (url: string) => url.replace(':5432', ':5433')],
@@ -1850,9 +1911,28 @@ describe('optional admin database family', () => {
       'a password with another alphabet',
       (url: string) => url.replace('D'.repeat(43), `${'D'.repeat(42)}!`),
     ],
-  ])('refuses a stored admin credential with %s', async (_label, change) => {
+  ])('refuses a stored admin owner credential with %s', async (_label, change) => {
     await setup(optIn);
-    ctx.runtime.adminDatabaseUrl = change(adminUrl());
+    storeAdmin();
+    ctx.runtime.adminDatabaseOwnerUrl = change(adminUrl());
+    await fails({ action: 'initialize' }, 'read_runtime_secret');
+    expect(h.initDatabases).not.toHaveBeenCalled();
+  });
+  it.each([
+    ['the owner user', () => runtimeUrl('authrim_dr_rehearsal_admin')],
+    ['another family user', () => runtimeUrl('authrim_dr_rehearsal_core')],
+    ['another runtime-like user', () => runtimeUrl('authrim_dr_rehearsal_admin_reader')],
+    ['another host', () => runtimeUrl().replace(HOST, 'other.rds.amazonaws.com')],
+    ['another port', () => runtimeUrl().replace(':5432', ':5433')],
+    [
+      'another database name',
+      () => runtimeUrl().replace('/authrim_dr_rehearsal_admin?', '/authrim_dr_rehearsal_core?'),
+    ],
+    ['a short password', () => runtimeUrl().replace('E'.repeat(43), 'E'.repeat(42))],
+  ])('refuses a stored admin runtime credential with %s', async (_label, url) => {
+    await setup(optIn);
+    storeAdmin();
+    ctx.runtime.adminDatabaseUrl = url();
     await fails({ action: 'initialize' }, 'read_runtime_secret');
     expect(h.initDatabases).not.toHaveBeenCalled();
   });
@@ -1881,15 +1961,16 @@ describe('optional admin database family', () => {
       'authrim_dr_rehearsal_pii',
       'authrim_dr_rehearsal_state',
       'authrim_dr_rehearsal_admin',
+      'authrim_dr_rehearsal_admin_runtime',
     ]);
-    expect(h.randomBytes).toHaveBeenCalledTimes(4);
+    expect(h.randomBytes).toHaveBeenCalledTimes(5);
     const password = `${'-'.repeat(40)}__8`;
-    const url = (family: string) =>
+    const url = (family: string, username = `authrim_dr_rehearsal_${family}`) =>
       maintenanceDatabaseUrl({
         host: HOST,
         port: 5432,
         database: `authrim_dr_rehearsal_${family}`,
-        username: `authrim_dr_rehearsal_${family}`,
+        username,
         password,
       });
     const expected = {
@@ -1899,7 +1980,8 @@ describe('optional admin database family', () => {
       coreDatabaseUrl: url('core'),
       piiDatabaseUrl: url('pii'),
       stateDatabaseUrl: url('state'),
-      adminDatabaseUrl: url('admin'),
+      adminDatabaseUrl: url('admin', 'authrim_dr_rehearsal_admin_runtime'),
+      adminDatabaseOwnerUrl: url('admin'),
       flowHmacSecret: 'seed-flow-hmac',
       lookupReadKeys: { current: 'seed-lookup' },
     };
@@ -1912,35 +1994,45 @@ describe('optional admin database family', () => {
     expect(h.initDatabases).toHaveBeenCalledWith(
       expect.objectContaining({
         databases: expect.objectContaining({
-          admin: expect.objectContaining({ name: 'authrim_dr_rehearsal_admin', password }),
+          admin: expect.objectContaining({
+            name: 'authrim_dr_rehearsal_admin',
+            connectionString: url('admin'),
+          }),
         }),
+        adminRuntime: {
+          user: 'authrim_dr_rehearsal_admin_runtime',
+          password,
+          connectionString: url('admin', 'authrim_dr_rehearsal_admin_runtime'),
+          profile: 'read_only',
+        },
       })
     );
   });
-  it('refuses to adopt a pre-existing admin role for a new opted-in environment', async () => {
-    await setup(optIn);
-    ctx.runtimeExists = false;
-    h.getSecret.mockImplementation(async (input: any) => {
-      const arn = input.SecretId as string;
-      if (arn === secretArn('master'))
-        return { ARN: arn, SecretString: JSON.stringify(ctx.master) };
-      if (arn === secretArn('runtime')) {
-        if (input.VersionId) throw new h.ResourceNotFoundException();
-        return {
-          ARN: arn,
-          VersionId: 'current',
-          SecretString: JSON.stringify({ formatVersion: 1, uninitialized: true }),
-        };
-      }
-      throw new Error('unexpected');
-    });
-    h.inspectTargets.mockImplementation(async (_admin: unknown, names: string[]) => ({
-      databases: [],
-      roles: names.includes('authrim_dr_rehearsal_admin')
-        ? [{ name: 'authrim_dr_rehearsal_admin', marker: null, safe: true }]
-        : [],
-    }));
-    await fails({ action: 'initialize' }, 'read_runtime_secret');
-    expect(h.putSecret).not.toHaveBeenCalled();
-  });
+  it.each(['authrim_dr_rehearsal_admin', 'authrim_dr_rehearsal_admin_runtime'])(
+    'refuses to adopt a pre-existing %s role for a new opted-in environment',
+    async (role) => {
+      await setup(optIn);
+      ctx.runtimeExists = false;
+      h.getSecret.mockImplementation(async (input: any) => {
+        const arn = input.SecretId as string;
+        if (arn === secretArn('master'))
+          return { ARN: arn, SecretString: JSON.stringify(ctx.master) };
+        if (arn === secretArn('runtime')) {
+          if (input.VersionId) throw new h.ResourceNotFoundException();
+          return {
+            ARN: arn,
+            VersionId: 'current',
+            SecretString: JSON.stringify({ formatVersion: 1, uninitialized: true }),
+          };
+        }
+        throw new Error('unexpected');
+      });
+      h.inspectTargets.mockImplementation(async (_admin: unknown, names: string[]) => ({
+        databases: [],
+        roles: names.includes(role) ? [{ name: role, marker: null, safe: true }] : [],
+      }));
+      await fails({ action: 'initialize' }, 'read_runtime_secret');
+      expect(h.putSecret).not.toHaveBeenCalled();
+    }
+  );
 });

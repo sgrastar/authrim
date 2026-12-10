@@ -7,8 +7,10 @@ import {
   initializeMaintenanceDatabases,
   loadMaintenanceMigrations,
   withMaintenanceLock,
+  type AdminDatabaseProfile,
   type DatabaseFamily,
   type MaintenanceDatabase,
+  type MaintenanceSqlClient,
 } from './database';
 
 const databaseUrl = process.env.AUTHRIM_AWS_MAINTENANCE_TEST_DATABASE_URL;
@@ -178,6 +180,15 @@ postgresIt(
         return [family, { name, user: name, password, connectionString: url.toString() }];
       })
     ) as Record<(typeof families)[number], MaintenanceDatabase>;
+    const runtimeUrl = new URL(targets.admin.connectionString);
+    runtimeUrl.username = `${targets.admin.name}_runtime`;
+    runtimeUrl.password = 'r'.repeat(43);
+    const runtimeRole = (profile: AdminDatabaseProfile) => ({
+      user: `${targets.admin.name}_runtime`,
+      password: 'r'.repeat(43),
+      connectionString: runtimeUrl.toString(),
+      profile,
+    });
     const superuser = new Client({ connectionString: source.toString() });
     await superuser.connect();
     let administratorCreated = false;
@@ -199,13 +210,14 @@ postgresIt(
           ])
         )
       ) as Parameters<typeof initializeMaintenanceDatabases>[0]['migrations'];
-      const initialize = () =>
+      const initialize = (profile: AdminDatabaseProfile = 'read_only') =>
         withMaintenanceLock(adminUrl.toString(), initializationId, (master) =>
           initializeMaintenanceDatabases({
             master,
             initializationId,
             databases: targets,
             migrations,
+            adminRuntime: runtimeRole(profile),
           })
         );
       const first = await initialize();
@@ -232,9 +244,82 @@ postgresIt(
         expect(
           (await admin.query('SELECT family FROM authrim_aws_schema_initialization')).rows
         ).toEqual([{ family: 'admin' }]);
+        // Seed one admin and passkey as the owner, as the data carry step would.
+        await admin.query(
+          `INSERT INTO admin_users (id, email, created_at, updated_at) VALUES ('u1', 'a@example.test', 1, 1)`
+        );
+        await admin.query(
+          `INSERT INTO admin_passkeys (id, admin_user_id, credential_id, public_key, created_at)
+           VALUES ('p1', 'u1', 'cred-1', 'key', 1)`
+        );
       } finally {
         await admin.end();
       }
+      const asRuntime = async (run: (client: MaintenanceSqlClient) => Promise<void>) => {
+        const client = createMaintenanceSqlClient(runtimeUrl.toString());
+        await client.connect();
+        try {
+          await run(client);
+        } finally {
+          await client.end();
+        }
+      };
+      const refused = /permission denied/u;
+      await asRuntime(async (runtime) => {
+        expect((await runtime.query('SELECT id FROM admin_users')).rows).toEqual([{ id: 'u1' }]);
+        expect(
+          (await runtime.query('SELECT count(*)::int AS n FROM admin_effective_role_assignments'))
+            .rows
+        ).toEqual([{ n: 0 }]);
+        await runtime.query(
+          `INSERT INTO admin_sessions (id, tenant_id, admin_user_id, created_at, expires_at,
+             last_activity_at, mfa_verified, mfa_verified_at, passkey_verified_at, passkey_credential_id)
+           VALUES ('s1', 'default', 'u1', 1, 9999999999999, 1, 1, 1, 1, 'cred-1')`
+        );
+        await runtime.query(`UPDATE admin_sessions SET last_activity_at = 2 WHERE id = 's1'`);
+        await runtime.query(
+          `UPDATE admin_passkeys SET counter = 5, last_used_at = 2 WHERE id = 'p1' AND counter < 5`
+        );
+        await expect(
+          runtime.query(`UPDATE admin_sessions SET expires_at = 1 WHERE id = 's1'`)
+        ).rejects.toThrow(refused);
+        await runtime.query(`DELETE FROM admin_sessions WHERE id = 's1'`);
+        await expect(
+          runtime.query(
+            `INSERT INTO admin_users (id, email, created_at, updated_at) VALUES ('u2', 'b@example.test', 1, 1)`
+          )
+        ).rejects.toThrow(refused);
+        await expect(runtime.query(`DELETE FROM admin_passkeys WHERE id = 'p1'`)).rejects.toThrow(
+          refused
+        );
+        await expect(runtime.query('CREATE TABLE runtime_probe (id text)')).rejects.toThrow(
+          refused
+        );
+        await expect(runtime.query('TRUNCATE admin_sessions')).rejects.toThrow(refused);
+        await expect(
+          runtime.query('SELECT * FROM authrim_aws_schema_initialization')
+        ).rejects.toThrow(refused);
+      });
+      expect(await initialize('read_write')).toEqual(first);
+      await asRuntime(async (runtime) => {
+        await runtime.query(
+          `INSERT INTO admin_users (id, email, created_at, updated_at) VALUES ('u2', 'b@example.test', 1, 1)`
+        );
+        await expect(runtime.query('CREATE TABLE runtime_probe (id text)')).rejects.toThrow(
+          refused
+        );
+        await expect(runtime.query('TRUNCATE admin_sessions')).rejects.toThrow(refused);
+      });
+      // Switching back converges: the wider rights are gone again.
+      expect(await initialize('read_only')).toEqual(first);
+      await asRuntime(async (runtime) => {
+        await expect(
+          runtime.query(
+            `INSERT INTO admin_users (id, email, created_at, updated_at) VALUES ('u3', 'c@example.test', 1, 1)`
+          )
+        ).rejects.toThrow(refused);
+        await expect(runtime.query(`UPDATE admin_users SET name = 'x'`)).rejects.toThrow(refused);
+      });
       for (const [from, to] of [
         ['core', 'admin'],
         ['admin', 'core'],
@@ -254,6 +339,7 @@ postgresIt(
         await superuser.query(`DROP DATABASE IF EXISTS "${target.name}"`);
         await superuser.query(`DROP ROLE IF EXISTS "${target.user}"`);
       }
+      await superuser.query(`DROP ROLE IF EXISTS "${targets.admin.name}_runtime"`);
       if (administratorCreated) await superuser.query(`DROP ROLE "${administrator}"`);
       await superuser.end();
     }

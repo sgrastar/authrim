@@ -29,6 +29,70 @@ export interface MaintenanceDatabase {
   password: string;
   connectionString: string;
 }
+/**
+ * What the Admin database's restricted runtime role may do. `read_only` allows only the writes
+ * Admin sign-in, the session check and logout make; `read_write` is for an AWS side that later
+ * becomes the writable primary. Neither profile allows DDL, TRUNCATE or ownership.
+ */
+export const ADMIN_DATABASE_PROFILES = ['read_only', 'read_write'] as const;
+export type AdminDatabaseProfile = (typeof ADMIN_DATABASE_PROFILES)[number];
+/** The login role the Admin runtime connects as; its database owner stays a separate role. */
+export interface MaintenanceRuntimeRole {
+  user: string;
+  password: string;
+  connectionString: string;
+  profile: AdminDatabaseProfile;
+}
+/**
+ * Every table of the admin-postgresql stream, listed explicitly so that a table a later migration
+ * adds is only readable by the runtime role once it is added here on purpose.
+ */
+export const ADMIN_RUNTIME_TABLES = [
+  'admin_users',
+  'admin_roles',
+  'admin_role_assignments',
+  'admin_passkeys',
+  'admin_sessions',
+  'admin_ip_allowlist',
+  'admin_groups',
+  'admin_group_members',
+  'admin_group_role_grants',
+  'admin_notices',
+  'admin_notice_dismissals',
+  'admin_onboarding_progress',
+] as const;
+export const ADMIN_RUNTIME_VIEWS = ['admin_effective_role_assignments'] as const;
+/**
+ * The statements that set the runtime role's table rights. Everything is revoked first in the same
+ * transaction, so a profile switch converges and a column or table dropped from a profile loses
+ * its right on the next run.
+ */
+export function adminRuntimeGrantStatements(role: string, profile: AdminDatabaseProfile): string[] {
+  const grantee = identifier(role);
+  const tables = ADMIN_RUNTIME_TABLES.map(identifier).join(', ');
+  const views = ADMIN_RUNTIME_VIEWS.map(identifier).join(', ');
+  const common = [
+    `GRANT USAGE ON SCHEMA public TO ${grantee}`,
+    `REVOKE ALL ON ALL TABLES IN SCHEMA public FROM ${grantee}`,
+  ];
+  if (profile === 'read_write')
+    return [
+      ...common,
+      `GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE ${tables} TO ${grantee}`,
+      `GRANT SELECT ON TABLE ${views} TO ${grantee}`,
+    ];
+  if (profile !== 'read_only') invalid();
+  return [
+    ...common,
+    `GRANT SELECT ON TABLE ${tables}, ${views} TO ${grantee}`,
+    // Sign-in creates the session; logout deletes it.
+    `GRANT INSERT, DELETE ON TABLE "admin_sessions" TO ${grantee}`,
+    // The session check records activity.
+    `GRANT UPDATE ("last_activity_at") ON TABLE "admin_sessions" TO ${grantee}`,
+    // Sign-in advances the passkey signature counter.
+    `GRANT UPDATE ("counter", "last_used_at") ON TABLE "admin_passkeys" TO ${grantee}`,
+  ];
+}
 export interface MaintenanceSqlClient {
   connect(this: void): Promise<void>;
   query<T extends QueryResultRow = QueryResultRow>(
@@ -221,6 +285,8 @@ export async function initializeMaintenanceDatabases(input: {
   initializationId: string;
   databases: MaintenanceDatabases;
   migrations: MaintenanceMigrations;
+  /** Required exactly when the admin family takes part. */
+  adminRuntime?: MaintenanceRuntimeRole;
   clientFactory?: MaintenanceSqlFactory;
 }): Promise<Array<{ family: MaintenanceDatabaseFamily; database: string; schemaSha256: string }>> {
   if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u.test(input.initializationId)) invalid();
@@ -236,8 +302,21 @@ export async function initializeMaintenanceDatabases(input: {
   const schemaFor = (family: MaintenanceDatabaseFamily) => input.migrations[family] ?? invalid();
   const names = families.map((family) => target(family).name);
   if (new Set(names).size !== families.length) invalid();
+  const runtime = input.adminRuntime;
+  if ((runtime === undefined) !== (input.databases.admin === undefined)) invalid();
+  if (
+    runtime &&
+    (runtime.user !== `${target('admin').name}_runtime` ||
+      names.includes(runtime.user) ||
+      !/^[A-Za-z0-9_-]{43}$/u.test(runtime.password) ||
+      !(ADMIN_DATABASE_PROFILES as readonly string[]).includes(runtime.profile))
+  )
+    invalid();
   const marker = `authrim-initialization:${input.initializationId}`;
-  const before = await inspectMaintenanceTargets(input.master, names);
+  const before = await inspectMaintenanceTargets(
+    input.master,
+    runtime ? [...names, runtime.user] : names
+  );
   // Preflight all destinations before changing any one of them.
   for (const family of families) {
     const db = target(family);
@@ -252,6 +331,14 @@ export async function initializeMaintenanceDatabases(input: {
       (!role ||
         existing.owner !== db.user ||
         (existing.marker !== null && existing.marker !== marker))
+    )
+      invalid();
+  }
+  if (runtime) {
+    const role = before.roles.find((row) => row.name === runtime.user);
+    if (
+      (role && (role.marker !== marker || !role.safe)) ||
+      before.databases.some((row) => row.name === runtime.user)
     )
       invalid();
   }
@@ -340,7 +427,71 @@ export async function initializeMaintenanceDatabases(input: {
       await client.end();
     }
   }
+  if (runtime)
+    await applyAdminRuntimeRole({
+      master: input.master,
+      owner: target('admin'),
+      runtime,
+      marker,
+      exists: before.roles.some((role) => role.name === runtime.user),
+      factory,
+    });
   return receipt;
+}
+
+/** Creates the Admin runtime role once and re-applies its rights on every run. */
+async function applyAdminRuntimeRole({
+  master,
+  owner,
+  runtime,
+  marker,
+  exists,
+  factory,
+}: {
+  master: MaintenanceSqlClient;
+  owner: MaintenanceDatabase;
+  runtime: MaintenanceRuntimeRole;
+  marker: string;
+  exists: boolean;
+  factory: MaintenanceSqlFactory;
+}): Promise<void> {
+  if (!exists) {
+    await master.query('BEGIN');
+    try {
+      await master.query(
+        `CREATE ROLE ${identifier(runtime.user)} LOGIN PASSWORD ${literal(runtime.password)} NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS`
+      );
+      await master.query(`COMMENT ON ROLE ${identifier(runtime.user)} IS ${literal(marker)}`);
+      await master.query('COMMIT');
+    } catch (error) {
+      await master.query('ROLLBACK');
+      throw error;
+    }
+  }
+  await master.query(`SET ROLE ${identifier(owner.user)}`);
+  try {
+    await master.query(
+      `GRANT CONNECT ON DATABASE ${identifier(owner.name)} TO ${identifier(runtime.user)}`
+    );
+  } finally {
+    await master.query('RESET ROLE');
+  }
+  const client = factory(owner.connectionString);
+  await client.connect();
+  try {
+    await assertMaintenanceTls(client);
+    await client.query('BEGIN');
+    try {
+      for (const sql of adminRuntimeGrantStatements(runtime.user, runtime.profile))
+        await client.query(sql);
+      await client.query('COMMIT');
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    }
+  } finally {
+    await client.end();
+  }
 }
 
 /** Nonsecret reconciliation counts for the restored tenant, not database-wide row values. */

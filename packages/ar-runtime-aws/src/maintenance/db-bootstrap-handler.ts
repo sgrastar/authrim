@@ -42,9 +42,12 @@ import {
   loadMaintenanceMigrations,
   maintenanceDatabaseUrl,
   withMaintenanceLock,
+  ADMIN_DATABASE_PROFILES,
+  type AdminDatabaseProfile,
   type MaintenanceDatabaseFamily,
   type MaintenanceDatabases,
   type MaintenanceMigrations,
+  type MaintenanceRuntimeRole,
 } from './database';
 
 const HASH = /^[a-f0-9]{64}$/u;
@@ -61,6 +64,8 @@ export interface MaintenanceConfiguration {
   browserSpSecretArn?: string;
   /** Opt-in for the separate Admin database; absent keeps the three-database bootstrap. */
   adminDatabase?: true;
+  /** Rights of the Admin runtime role; set exactly when adminDatabase is, default read_only. */
+  adminDatabaseProfile?: AdminDatabaseProfile;
   initializationId: string;
   databasePrefix: string;
   bucket: string;
@@ -113,7 +118,13 @@ export function parseMaintenanceConfiguration(
     ...(environment.AUTHRIM_AWS_BROWSER_SP_SECRET_ARN
       ? { browserSpSecretArn: environment.AUTHRIM_AWS_BROWSER_SP_SECRET_ARN }
       : {}),
-    ...(environment.AUTHRIM_AWS_ADMIN_DATABASE ? { adminDatabase: true as const } : {}),
+    ...(environment.AUTHRIM_AWS_ADMIN_DATABASE
+      ? {
+          adminDatabase: true as const,
+          adminDatabaseProfile: (environment.AUTHRIM_AWS_ADMIN_DATABASE_PROFILE ||
+            'read_only') as AdminDatabaseProfile,
+        }
+      : {}),
     initializationId: read('INITIALIZATION_ID'),
     databasePrefix: read('DATABASE_PREFIX'),
     bucket: read('ASSETS_BUCKET'),
@@ -140,7 +151,12 @@ export function parseMaintenanceConfiguration(
     value.fixtureVersionId === 'null' ||
     !/^[A-Za-z0-9-]{32,64}$/u.test(value.configSecretVersionId) ||
     environment.NODE_EXTRA_CA_CERTS !== '/var/task/certs/rds-ca.pem' ||
-    ![undefined, '', 'enabled'].includes(environment.AUTHRIM_AWS_ADMIN_DATABASE)
+    ![undefined, '', 'enabled'].includes(environment.AUTHRIM_AWS_ADMIN_DATABASE) ||
+    ![undefined, '', ...ADMIN_DATABASE_PROFILES].includes(
+      environment.AUTHRIM_AWS_ADMIN_DATABASE_PROFILE
+    ) ||
+    // A profile without the opt-in would be silently ignored.
+    (!value.adminDatabase && Boolean(environment.AUTHRIM_AWS_ADMIN_DATABASE_PROFILE))
   )
     invalid();
   const prefix = `arn:aws:secretsmanager:${value.region}:${value.bucketOwner}:secret:`;
@@ -300,13 +316,18 @@ function databases(
   config: MaintenanceConfiguration,
   secret: AwsSamlDeploymentSecrets
 ): MaintenanceDatabases {
-  // The opt-in and the stored admin credential must agree: never adopt or drop one silently.
-  if (Boolean(config.adminDatabase) !== Object.hasOwn(secret, 'adminDatabaseUrl')) invalid();
+  // The opt-in and the stored admin credentials must agree: never adopt or drop one silently.
+  if (
+    Boolean(config.adminDatabase) !== Object.hasOwn(secret, 'adminDatabaseUrl') ||
+    Boolean(config.adminDatabase) !== Object.hasOwn(secret, 'adminDatabaseOwnerUrl')
+  )
+    invalid();
   const urls: Partial<Record<MaintenanceDatabaseFamily, string>> = {
     core: secret.coreDatabaseUrl,
     pii: secret.piiDatabaseUrl,
     state: secret.stateDatabaseUrl,
-    ...(config.adminDatabase ? { admin: secret.adminDatabaseUrl } : {}),
+    // The bootstrap migrates as the owner; adminDatabaseUrl is the restricted runtime role's.
+    ...(config.adminDatabase ? { admin: secret.adminDatabaseOwnerUrl } : {}),
   };
   return Object.fromEntries(
     maintenanceFamilies(config).map((family) => {
@@ -333,6 +354,31 @@ function databases(
       ];
     })
   ) as MaintenanceDatabases;
+}
+/** The Admin runtime role stored as adminDatabaseUrl: same database, `<database>_runtime` user. */
+function adminRuntimeRole(
+  config: MaintenanceConfiguration,
+  secret: AwsSamlDeploymentSecrets
+): MaintenanceRuntimeRole | undefined {
+  if (!config.adminDatabase) return undefined;
+  const name = `${config.databasePrefix}_admin`;
+  const connectionString = secret.adminDatabaseUrl;
+  if (typeof connectionString !== 'string' || !config.adminDatabaseProfile) invalid();
+  const url = new URL(connectionString);
+  if (
+    url.hostname !== config.host ||
+    Number(url.port) !== config.port ||
+    url.pathname !== `/${name}` ||
+    decodeURIComponent(url.username) !== `${name}_runtime` ||
+    !/^[A-Za-z0-9_-]{43}$/u.test(decodeURIComponent(url.password))
+  )
+    invalid();
+  return {
+    user: `${name}_runtime`,
+    password: decodeURIComponent(url.password),
+    connectionString,
+    profile: config.adminDatabaseProfile,
+  };
 }
 const sdkConfiguration = () => ({
   region: process.env.AWS_REGION,
@@ -424,10 +470,10 @@ export async function handler(event: unknown) {
           (current as { uninitialized: unknown }).uninitialized !== true
         )
           invalid();
-        const targets = await inspectMaintenanceTargets(
-          admin,
-          maintenanceFamilies(config).map((family) => `${config.databasePrefix}_${family}`)
-        );
+        const targets = await inspectMaintenanceTargets(admin, [
+          ...maintenanceFamilies(config).map((family) => `${config.databasePrefix}_${family}`),
+          ...(config.adminDatabase ? [`${config.databasePrefix}_admin_runtime`] : []),
+        ]);
         if (targets.databases.length || targets.roles.length) invalid();
         const seed = JSON.parse(
           await getSecret(config.configSecretArn, config.configSecretVersionId)
@@ -436,6 +482,11 @@ export async function handler(event: unknown) {
           awsFlowRuntimeHmacSecret: string;
           awsLookupReadKeys: AwsSamlDeploymentSecrets['lookupReadKeys'];
         };
+        const password = () =>
+          btoa(String.fromCharCode(...randomBytes(32)))
+            .replaceAll('+', '-')
+            .replaceAll('/', '_')
+            .replaceAll('=', '');
         const urls = Object.fromEntries(
           maintenanceFamilies(config).map((family) => [
             family,
@@ -444,10 +495,7 @@ export async function handler(event: unknown) {
               port: config.port,
               database: `${config.databasePrefix}_${family}`,
               username: `${config.databasePrefix}_${family}`,
-              password: btoa(String.fromCharCode(...randomBytes(32)))
-                .replaceAll('+', '-')
-                .replaceAll('/', '_')
-                .replaceAll('=', ''),
+              password: password(),
             }),
           ])
         );
@@ -459,7 +507,18 @@ export async function handler(event: unknown) {
             coreDatabaseUrl: urls.core,
             piiDatabaseUrl: urls.pii,
             stateDatabaseUrl: urls.state,
-            ...(config.adminDatabase ? { adminDatabaseUrl: urls.admin } : {}),
+            ...(config.adminDatabase
+              ? {
+                  adminDatabaseUrl: maintenanceDatabaseUrl({
+                    host: config.host,
+                    port: config.port,
+                    database: `${config.databasePrefix}_admin`,
+                    username: `${config.databasePrefix}_admin_runtime`,
+                    password: password(),
+                  }),
+                  adminDatabaseOwnerUrl: urls.admin,
+                }
+              : {}),
             flowHmacSecret: seed.awsFlowRuntimeHmacSecret,
             lookupReadKeys: seed.awsLookupReadKeys,
           }),
@@ -477,6 +536,7 @@ export async function handler(event: unknown) {
           invalid();
       }
       const targets = databases(config, runtime);
+      const adminRuntime = adminRuntimeRole(config, runtime);
       if (
         action.action === 'inspect-audit-session-ids' ||
         action.action === 'repair-audit-session-ids'
@@ -512,6 +572,7 @@ export async function handler(event: unknown) {
           initializationId: config.initializationId,
           databases: targets,
           migrations,
+          ...(adminRuntime ? { adminRuntime } : {}),
         });
         return {
           status: 'initialized',
