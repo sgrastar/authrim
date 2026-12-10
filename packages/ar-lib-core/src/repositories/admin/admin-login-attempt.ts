@@ -12,6 +12,7 @@
  */
 
 import type { DatabaseAdapter } from '../../db/adapter';
+import { dbFlag } from '../../utils/db-row-values';
 import { requireTenantId } from '../tenant';
 import { BaseRepository, type BaseEntity, generateId, getCurrentTimestamp } from '../base';
 import type { AdminLoginAttempt } from '../../types/admin-user';
@@ -442,7 +443,7 @@ export class AdminLoginAttemptRepository extends BaseRepository<AdminLoginAttemp
       email: row.email as string,
       ip_address: row.ip_address as string,
       user_agent: row.user_agent as string | null,
-      success: Boolean(row.success),
+      success: dbFlag(row.success),
       failure_reason: row.failure_reason as string | null,
       created_at: row.created_at as number,
     };

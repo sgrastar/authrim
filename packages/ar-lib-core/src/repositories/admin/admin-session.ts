@@ -9,6 +9,7 @@
  */
 
 import type { DatabaseAdapter } from '../../db/adapter';
+import { dbFlag, dbInteger } from '../../utils/db-row-values';
 import { requireTenantId } from '../tenant';
 import { BaseRepository, type BaseEntity, generateId, getCurrentTimestamp } from '../base';
 import type { AdminSession, AdminSessionCreateInput } from '../../types/admin-user';
@@ -335,12 +336,12 @@ export class AdminSessionRepository extends BaseRepository<AdminSessionEntity> {
       admin_user_id: row.admin_user_id as string,
       ip_address: row.ip_address as string | null,
       user_agent: row.user_agent as string | null,
-      created_at: row.created_at as number,
-      expires_at: row.expires_at as number,
-      last_activity_at: row.last_activity_at as number | null,
-      mfa_verified: Boolean(row.mfa_verified),
-      mfa_verified_at: row.mfa_verified_at as number | null,
-      passkey_verified_at: (row.passkey_verified_at as number | null | undefined) ?? null,
+      created_at: dbInteger(row.created_at as number),
+      expires_at: dbInteger(row.expires_at as number),
+      last_activity_at: dbInteger(row.last_activity_at as number | null),
+      mfa_verified: dbFlag(row.mfa_verified),
+      mfa_verified_at: dbInteger(row.mfa_verified_at as number | null),
+      passkey_verified_at: dbInteger(row.passkey_verified_at as number | null | undefined) ?? null,
       passkey_credential_id: (row.passkey_credential_id as string | null | undefined) ?? null,
     };
   }
