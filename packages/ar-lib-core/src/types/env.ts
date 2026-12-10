@@ -1,5 +1,6 @@
 // Import DO classes for type-safe RPC bindings
 import type { KeyManager } from '../durable-objects/KeyManager';
+import type { AdminWebAuthnChallengeStore } from '../utils/admin-webauthn-challenge-store';
 import type { VersionManager } from '../durable-objects/VersionManager';
 import type { SessionStore } from '../durable-objects/SessionStore';
 import type { SessionRevocationStore } from '../durable-objects/SessionRevocationStore';
@@ -839,6 +840,11 @@ export interface Env extends LogIcebergSettingsEnv {
    * disaster recovery). Unset or `read_write`: changes are allowed. Any other value is taken as
    * `read_only`. Read from the deployment's environment only, never from the settings store.
    */
+  /**
+   * A runtime's own short-lived store for Admin WebAuthn challenges. Unset on Cloudflare, where
+   * they are kept in AUTHRIM_CONFIG.
+   */
+  ADMIN_WEBAUTHN_CHALLENGE_STORE?: AdminWebAuthnChallengeStore;
   ADMIN_API_MODE?: string;
   ADMIN_UI_URL?: string; // URL of the Admin UI deployment (e.g., https://admin.example.com)
   ADMIN_WEBAUTHN_ALLOWED_ORIGINS?: string; // Optional extra Admin WebAuthn origins

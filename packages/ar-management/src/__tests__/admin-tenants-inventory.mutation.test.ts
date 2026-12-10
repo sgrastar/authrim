@@ -145,14 +145,91 @@ describe('tenant list', () => {
     });
   });
 
-  it('limits a scoped administrator to the tenants of the token with one JSON parameter', async () => {
+  it('limits a scoped administrator to the tenants of the token with plain parameters', async () => {
     adapters.defaultAdapter = createAdapter(() => []);
     const result = await run(adminTenantsListHandler, {}, {}, {}, TENANT_ADMIN);
     expect(result.status).toBe(200);
-    expect(adapters.defaultAdapter.calls[0].sql).toBe(
-      `${TENANT_COLUMNS} WHERE id IN (SELECT value FROM json_each(?)) ORDER BY is_default DESC, name ASC`
+    expect(adapters.defaultAdapter.calls[0].sql).toBe(`${TENANT_COLUMNS} WHERE id IN (?, ?)`);
+    expect(adapters.defaultAdapter.calls[0].params).toEqual(['tenant-a', 'tenant-b']);
+  });
+
+  it('orders a scoped list itself: default tenant first, then names in code point order', async () => {
+    const row = (id: string, name: string, isDefault = 0) => ({
+      id,
+      tenant_code: id,
+      name,
+      description: null,
+      isolation_policy: 'shared',
+      lifecycle_state: 'active',
+      is_default: isDefault,
+      created_at: 1,
+      updated_at: 1,
+    });
+    adapters.defaultAdapter = createAdapter(() => [
+      row('t3', 'beta'),
+      row('t2', 'Zeta'),
+      row('t4', 'alpha', 1),
+      row('t1', 'Alpha'),
+    ]);
+    const result = await run(adminTenantsListHandler, {}, {}, {}, TENANT_ADMIN);
+    const listed = (result.body as { tenants: { id: string }[] }).tenants;
+    expect(listed.map((tenant) => tenant.id)).toEqual(['t4', 't1', 't2', 't3']);
+  });
+
+  it('binds a large scope in groups of 90 and never repeats a tenant id', async () => {
+    const tenantScope = Array.from({ length: 200 }, (_, index) => `tenant-${index}`);
+    adapters.defaultAdapter = createAdapter(() => []);
+    await run(
+      adminTenantsListHandler,
+      {},
+      {},
+      {},
+      { ...TENANT_ADMIN, tenantScope: [...tenantScope, 'tenant-0'] }
     );
-    expect(adapters.defaultAdapter.calls[0].params).toEqual(['["tenant-a","tenant-b"]']);
+    const reads = adapters.defaultAdapter.calls.filter((call) => call.op === 'query');
+    expect(reads.map((call) => call.params.length)).toEqual([90, 90, 20]);
+    expect(reads.flatMap((call) => call.params)).toEqual(tenantScope);
+  });
+
+  it('uses the directory adapter a runtime passes as the Core binding', async () => {
+    const calls: string[] = [];
+    // The shapes a PostgreSQL driver returns: a boolean flag and BIGINT times as strings.
+    const nativeRow = (id: string, name: string, isDefault: boolean) => ({
+      id,
+      tenant_code: id,
+      name,
+      description: null,
+      isolation_policy: 'shared',
+      lifecycle_state: 'active',
+      is_default: isDefault,
+      created_at: '1700000000000',
+      updated_at: '1700000000001',
+    });
+    const runtimeAdapter = {
+      query: async (sql: string) => {
+        calls.push(sql);
+        return [nativeRow('tenant-b', 'Beta', false), nativeRow('tenant-a', 'Alpha', true)];
+      },
+      queryOne: async () => null,
+      execute: async () => ({ success: true }),
+      transaction: async () => undefined,
+      batch: async () => [],
+      isHealthy: async () => true,
+      getType: () => 'postgres',
+      close: async () => undefined,
+    };
+    const result = await run(adminTenantsListHandler, {}, { DB: runtimeAdapter }, {}, TENANT_ADMIN);
+    expect(result.status).toBe(200);
+    expect(calls).toEqual([`${TENANT_COLUMNS} WHERE id IN (?, ?)`]);
+    const listed = (
+      result.body as {
+        tenants: { id: string; is_default: boolean; created_at: number; updated_at: number }[];
+      }
+    ).tenants;
+    expect(listed).toMatchObject([
+      { id: 'tenant-a', is_default: true, created_at: 1700000000000, updated_at: 1700000000001 },
+      { id: 'tenant-b', is_default: false, created_at: 1700000000000, updated_at: 1700000000001 },
+    ]);
   });
 
   it('adds the tenant of the administrator itself to the scope', async () => {
@@ -164,7 +241,7 @@ describe('tenant list', () => {
       {},
       { ...TENANT_ADMIN, tenantScope: ['*x'], tenantId: 'home' }
     );
-    expect(adapters.defaultAdapter.calls[0].params).toEqual(['["*x","home"]']);
+    expect(adapters.defaultAdapter.calls[0].params).toEqual(['*x', 'home']);
   });
 
   it('refuses an administrator with no tenant scope at all', async () => {
