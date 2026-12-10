@@ -192,5 +192,22 @@ export const deUsers: Record<keyof typeof jaUsers, string> = {
 	'usr.d.edit.removeValue': 'Wert {index} von {name} entfernen',
 	'usr.d.edit.noFields': 'Es ist kein bearbeitbares Attributschema eingerichtet.',
 	'usr.d.edit.emailNotice':
-		'Eine geänderte E-Mail-Adresse ist zunächst unbestätigt. Beim Ersetzen einer bestehenden Adresse werden auch die Anmeldesitzungen beendet.'
+		'Eine geänderte E-Mail-Adresse ist zunächst unbestätigt. Beim Ersetzen einer bestehenden Adresse werden auch die Anmeldesitzungen beendet.',
+	'sess.page.desc':
+		'Die Sitzungen der Endnutzer, die in diesem Mandanten angemeldet sind. Beenden lassen sie sich auf der Seite des Nutzers.',
+	'sess.list.title': 'Sitzungen',
+	'sess.search': 'Nutzer-ID',
+	'sess.search.exact': 'Die Suche findet nur die genaue Nutzer-ID. Eingeben und Enter drücken.',
+	'sess.filter.status': 'Status',
+	'sess.status.active': 'Angemeldet',
+	'sess.status.expired': 'Abgelaufen',
+	'sess.status.all': 'Alle',
+	'sess.col.user': 'Nutzer',
+	'sess.noAccess': 'Sie haben keinen Zugriff auf Sitzungen.',
+	'sess.loadFailed': 'Die Sitzungen konnten nicht geladen werden.',
+	'sess.empty': 'Niemand ist angemeldet',
+	'sess.noMatch': 'Keine Sitzung passt',
+	'sess.noMatch.body':
+		'Ändern Sie den Status oder prüfen Sie die Nutzer-ID. Sie muss genau übereinstimmen.',
+	'sess.moreFailed': 'Die nächsten Sitzungen konnten nicht geladen werden. Bitte erneut versuchen.'
 };

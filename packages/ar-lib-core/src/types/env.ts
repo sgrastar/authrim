@@ -459,6 +459,8 @@ export interface Env extends LogIcebergSettingsEnv {
   AUTHRIM_LOG_ARCHIVE_COLD_PHYSICAL_FINGERPRINT?: string;
   /** `on` lets the maintenance copy closed days from the hot to the cold log archive (default off). */
   AUTHRIM_LOG_ARCHIVE_COLD_TRANSFER?: string;
+  /** Seconds per minute for the archive snapshot clean-up (5-40; the setting overrides it). */
+  AUTHRIM_LOG_ARCHIVE_SNAPSHOT_MAINTENANCE_SECONDS?: string;
   /** `on` makes the admin log screens read days the cold transfer completed from the cold archive (default off). */
   AUTHRIM_LOG_ARCHIVE_COLD_READ?: string;
   /** Hours a replaced cold snapshot is kept before the reaper expires it (default 24, 1 to 2160). */

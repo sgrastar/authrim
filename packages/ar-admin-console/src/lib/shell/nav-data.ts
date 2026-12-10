@@ -60,7 +60,8 @@ export const TENANT_AREAS: readonly NavArea[] = [
 				id: 'sessions',
 				label: 'nav.users.sessions',
 				group: 'nav.group.handling',
-				platform: 'lookup'
+				platform: 'lookup',
+				requires: { permission: 'admin:sessions:read' }
 			},
 			{
 				id: 'support',

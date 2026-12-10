@@ -962,7 +962,9 @@ place('hidden', 'Deploy-time or internal', {
 	hidden: [
 		'tenant.user_id_format',
 		'log-storage.archive_cold_read',
-		'log-storage.archive_cold_transfer'
+		'log-storage.archive_cold_transfer',
+		// An operations knob for a snapshot backlog; changed through the Admin API.
+		'log-storage.archive_snapshot_maintenance_seconds'
 	]
 });
 place('hidden', 'Kept by the profile screens', {
