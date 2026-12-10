@@ -26,6 +26,8 @@ import {
   cfConfigSourceDigest,
   cfEnvironmentConfigFileName,
   cfWranglerBuildConfigSource,
+  toCfUiWorkerConfig,
+  UI_WORKER_ASSETS_DIRECTORY,
   type CfProjectConfig,
 } from './cf-worker-config.js';
 import {
@@ -38,6 +40,7 @@ import {
 import { MANAGED_WORKER_DEPLOY_BUILD_COMMAND } from './managed-worker-deploy.js';
 import { CORE_WORKER_COMPONENTS, getWorkerName, type WorkerComponent } from './naming.js';
 import { getEnvironmentPaths } from './paths.js';
+import type { UiWorkersWranglerOptions } from './wrangler.js';
 import {
   getMasterCfConfigPath,
   getMasterWranglerPath,
@@ -53,7 +56,7 @@ export const CF_WRANGLER_BUILD_CONFIG_FILE = 'wrangler.config.ts';
 const BARE_VAR_NAME = /^[A-Za-z0-9_-]+$/u;
 
 /**
- * The CLI that deploys this environment's core Workers: what the environment's lock records, and
+ * The CLI that deploys this environment's Workers (core and UI): what the environment's lock records, and
  * nothing else. A caller cannot choose cf for one run, because a cf deployment that the lock does
  * not record would leave the next run deploying with Wrangler, which Cloudflare then refuses. An
  * environment without a lock deploys with Wrangler.
@@ -200,18 +203,100 @@ export async function stageCfWorkerDeployFiles(
   return { configFile };
 }
 
-export type CfWorkerCommand =
+/**
+ * Write what the cf commands of a UI Worker read into its package: the loader, this
+ * environment's document and the build settings (where the adapter wrote the static assets).
+ *
+ * Unlike a core Worker's, the document has no master copy: a UI Worker's settings are made for
+ * each deployment from the same options as its `wrangler.toml`.
+ */
+export async function stageCfUiWorkerDeployFiles(input: {
+  packageDir: string;
+  /** The package's name, for an error that names it. */
+  sourcePackage: string;
+  settings: UiWorkersWranglerOptions;
+}): Promise<{ configFile: string }> {
+  const configFile = cfEnvironmentConfigFileName(input.settings.env);
+  const document: CfProjectConfig = { worker: toCfUiWorkerConfig(input.settings) };
+  await ensurePackageLocalWrangler(input.packageDir, input.sourcePackage);
+  await writeWranglerFileAtomically(
+    join(input.packageDir, CF_CONFIG_LOADER_FILE),
+    CF_CONFIG_LOADER_SOURCE
+  );
+  await writeWranglerFileAtomically(
+    join(input.packageDir, CF_WRANGLER_BUILD_CONFIG_FILE),
+    cfWranglerBuildConfigSource({
+      assetsDirectory: UI_WORKER_ASSETS_DIRECTORY,
+      minify: true,
+      uploadSourceMaps: true,
+    })
+  );
+  await writeWranglerFileAtomically(
+    join(input.packageDir, configFile),
+    `${JSON.stringify(document, null, 2)}\n`
+  );
+  return { configFile };
+}
+
+/** Where Wrangler writes the Build Output that a `--prebuilt` cf command deploys. */
+export const CF_BUILD_OUTPUT_DIRECTORY = '.cloudflare/output';
+
+/**
+ * Remove the Build Output a cf deployment left in a package.
+ *
+ * Wrangler refuses to deploy a package that holds one, even with `--config wrangler.toml`: it
+ * takes the package for a cf project. One checkout deploys several environments, so a Wrangler
+ * deployment has to clear what a cf deployment of another environment (or of this one, before it
+ * was switched back) built there. The directory is only ever a build product.
+ */
+export async function removeCfBuildOutput(packageDir: string): Promise<void> {
+  await rm(join(packageDir, CF_BUILD_OUTPUT_DIRECTORY), { recursive: true, force: true });
+}
+
+/**
+ * How to bundle a package into the Build Output that `--prebuilt` cf commands deploy.
+ *
+ * This is the program cf itself starts for a build (Wrangler's `cf-wrangler.js build`). Setup
+ * starts it directly for a UI Worker because `cf build`, and every cf command that builds, first
+ * looks for a framework in the package: it finds SvelteKit and runs `vite build` again, without
+ * the environment Setup built the UI with, and then finds no Build Output. Building once here and
+ * passing `--prebuilt` deploys exactly the UI that Setup built and checked.
+ */
+export function cfPrebuildInvocation(
+  packageDir: string,
+  env: string
+): { file: string; args: string[]; env: Record<string, string | undefined> } {
+  cfEnvironmentConfigFileName(env);
+  return {
+    file: process.execPath,
+    args: [
+      join(packageDir, 'node_modules', 'wrangler', 'bin', 'cf-wrangler.js'),
+      'build',
+      '--mode',
+      env,
+    ],
+    env: cfChildEnv(process.env, {}),
+  };
+}
+
+export type CfWorkerCommand = (
   | { kind: 'deploy' | 'versions create'; secretsFile?: string }
-  | { kind: 'triggers deploy'; dryRun?: boolean };
+  | { kind: 'triggers deploy'; dryRun?: boolean }
+) & {
+  /** Deploy the Build Output already in the package instead of building (`cfPrebuildInvocation`). */
+  prebuilt?: boolean;
+};
 
 /** Arguments of the cf command that stands in for a Wrangler deployment command. */
 export function cfWorkerCommandArgs(env: string, command: CfWorkerCommand): string[] {
   // Validates the name as well: it becomes the mode the loader selects the document with.
   cfEnvironmentConfigFileName(env);
+  const prebuilt = command.prebuilt ? ['--prebuilt'] : [];
   switch (command.kind) {
     case 'deploy':
       return [
         'deploy',
+        ...prebuilt,
         '--mode',
         env,
         // Setup provisions every resource itself; cf must never create one for a binding.
@@ -223,6 +308,7 @@ export function cfWorkerCommandArgs(env: string, command: CfWorkerCommand): stri
         'workers',
         'versions',
         'create',
+        ...prebuilt,
         '--mode',
         env,
         ...(command.secretsFile ? ['--secrets-file', command.secretsFile] : []),
@@ -232,6 +318,7 @@ export function cfWorkerCommandArgs(env: string, command: CfWorkerCommand): stri
         'workers',
         'triggers',
         'deploy',
+        ...prebuilt,
         '--mode',
         env,
         ...(command.dryRun ? ['--dry-run'] : []),
@@ -268,7 +355,7 @@ export interface WorkerDeployToolSwitch {
 }
 
 /**
- * Record which CLI deploys an environment's core Workers. Deploys nothing: the next deployment
+ * Record which CLI deploys an environment's Workers. Deploys nothing: the next deployment
  * uses the recorded CLI.
  *
  * Only an environment that is already deployed can switch to cf (a first deployment uses

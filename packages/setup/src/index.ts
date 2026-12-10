@@ -161,7 +161,7 @@ program
 program
   .command('worker-deploy-tool')
   .description(
-    'Show or choose the CLI (wrangler or cf) that deploys the core Workers of a deployed environment'
+    'Show or choose the CLI (wrangler or cf) that deploys the Workers of a deployed environment'
   )
   .requiredOption('--env <name>', 'Environment name')
   .option('--use <tool>', 'Record "cf" or "wrangler"; nothing is deployed')

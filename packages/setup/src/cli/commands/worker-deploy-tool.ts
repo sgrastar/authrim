@@ -3,7 +3,7 @@ import { switchWorkerDeployTool, workerDeployToolOfLock } from '../../core/cf-wo
 import { loadLockFileAuto } from '../../core/lock.js';
 import { findAuthrimBaseDir } from '../../core/paths.js';
 
-/** Show, or with `--use` record, the CLI that deploys an environment's core Workers. */
+/** Show, or with `--use` record, the CLI that deploys an environment's Workers. */
 export async function workerDeployToolCommand(options: {
   env: string;
   use?: string;
@@ -12,7 +12,7 @@ export async function workerDeployToolCommand(options: {
   if (options.use === undefined) {
     const { lock } = await loadLockFileAuto(baseDir, options.env);
     if (!lock) throw new Error(`environment_not_found:${options.env}`);
-    console.log(`${options.env}: core Workers deploy with ${workerDeployToolOfLock(lock)}.`);
+    console.log(`${options.env}: Workers deploy with ${workerDeployToolOfLock(lock)}.`);
     return;
   }
   if (options.use !== 'cf' && options.use !== 'wrangler') {
@@ -21,11 +21,13 @@ export async function workerDeployToolCommand(options: {
   const result = await switchWorkerDeployTool({ baseDir, env: options.env, tool: options.use });
   console.log(
     result.changed
-      ? `${options.env}: core Workers now deploy with ${result.current} (was ${result.previous}).`
-      : `${options.env}: core Workers already deploy with ${result.current}.`
+      ? `${options.env}: Workers now deploy with ${result.current} (was ${result.previous}).`
+      : `${options.env}: Workers already deploy with ${result.current}.`
   );
   if (result.current === 'cf') {
-    console.log('Nothing was deployed. The next deploy or update uses cf for the core Workers.');
+    console.log(
+      'Nothing was deployed. The next deploy or update uses cf for the core and UI Workers.'
+    );
     console.log(
       chalk.yellow(
         'After cf has deployed a Worker with Durable Objects, Cloudflare refuses a Wrangler deployment of it: this cannot be undone for that Worker.'

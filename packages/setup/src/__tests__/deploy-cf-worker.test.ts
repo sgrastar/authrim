@@ -253,13 +253,28 @@ describe('deploying the core Workers of an environment switched to cf', () => {
 
   it('keeps deploying with Wrangler when the lock records nothing', async () => {
     const rootDir = createRoot();
+    // Left by a cf deployment of another environment from the same checkout: Wrangler refuses
+    // a package that holds a Build Output.
+    const leftOutputs = COMPONENTS.map((component) =>
+      join(rootDir, 'packages', component, '.cloudflare', 'output')
+    );
+    for (const output of leftOutputs) mkdirSync(join(output, 'v1'), { recursive: true });
     const calls: Call[] = [];
+    const outputsSeen: boolean[] = [];
     installExecaMock(calls);
+    const record = vi.mocked(execa).getMockImplementation()!;
+    vi.mocked(execa).mockImplementation(((...args: Parameters<typeof record>) => {
+      const cwd = String((args[2] as { cwd?: unknown } | undefined)?.cwd);
+      outputsSeen.push(existsSync(join(cwd, '.cloudflare', 'output')));
+      return record(...args);
+    }) as never);
 
     const summary = await deployAll(rootDir, {}, () => undefined);
 
     expect(summary.failedCount).toBe(0);
     expect(new Set(calls.map((call) => call.program))).toEqual(new Set(['pnpm exec wrangler']));
+    expect(outputsSeen.length).toBeGreaterThan(0);
+    expect(outputsSeen.every((seen) => !seen)).toBe(true);
     expect(calls.some((call) => call.command.startsWith('versions upload --minify'))).toBe(true);
     for (const component of COMPONENTS) {
       expect(existsSync(join(rootDir, 'packages', component, 'cloudflare.config.ts'))).toBe(false);
