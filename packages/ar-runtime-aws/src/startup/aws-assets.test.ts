@@ -255,6 +255,22 @@ it('accepts an optional TLS admin database URL and rejects a downgraded one', ()
   ).toThrow('aws_deployment_config_invalid');
 });
 
+it('accepts an optional TLS admin owner URL beside the runtime URL', () => {
+  const adminDatabaseUrl = secret.coreDatabaseUrl.replace('/core', '/admin');
+  const adminDatabaseOwnerUrl = secret.piiDatabaseUrl.replace('/pii', '/admin');
+  const value = { ...secret, adminDatabaseUrl, adminDatabaseOwnerUrl };
+  expect(parseAwsSamlDeploymentSecrets(JSON.stringify(value), TENANT)).toEqual(value);
+  expect(() =>
+    parseAwsSamlDeploymentSecrets(
+      JSON.stringify({
+        ...value,
+        adminDatabaseOwnerUrl: adminDatabaseOwnerUrl.replace('verify-full', 'require'),
+      }),
+      TENANT
+    )
+  ).toThrow('aws_deployment_config_invalid');
+});
+
 it('preserves independent UI omission through the pinned cold-start manifest', async () => {
   const destinationUi: NonNullable<AwsSamlDeploymentManifest['destinationUi']> = {
     components: { loginUi: false, adminUi: false },

@@ -1,5 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
+import { readdir, readFile } from 'node:fs/promises';
 import {
+  ADMIN_RUNTIME_TABLES,
+  ADMIN_RUNTIME_VIEWS,
+  adminRuntimeGrantStatements,
   assertMaintenanceTls,
   DATABASE_FAMILIES,
   initializeMaintenanceDatabases,
@@ -332,16 +336,43 @@ describe('optional admin database family', () => {
   };
   const withAdmin = { ...dbs, admin: adminDb };
   const migrationsWithAdmin = { ...migrations, admin: adminMigration };
-  function masterOf(options: { existing?: boolean } = {}) {
+  const adminRuntime = {
+    user: 'test_admin_runtime',
+    password: 'b'.repeat(43),
+    connectionString:
+      'postgresql://test_admin_runtime:password@db.example/admin?sslmode=verify-full',
+    profile: 'read_only' as const,
+  };
+  function masterOf(
+    options: {
+      existing?: boolean;
+      runtimeRole?: { marker: string; safe: boolean } | null;
+      runtimeDatabase?: boolean;
+    } = {}
+  ) {
+    const runtimeRole =
+      options.runtimeRole !== undefined
+        ? options.runtimeRole
+        : options.existing
+          ? { marker, safe: true }
+          : null;
     return fakeClient((sql) => {
       if (sql.includes('FROM pg_database'))
-        return options.existing
-          ? FOUR.map((family) => ({ name: `test_${family}`, owner: `test_${family}`, marker }))
-          : [];
+        return [
+          ...(options.existing
+            ? FOUR.map((family) => ({ name: `test_${family}`, owner: `test_${family}`, marker }))
+            : []),
+          ...(options.runtimeDatabase
+            ? [{ name: 'test_admin_runtime', owner: 'test_admin_runtime', marker: null }]
+            : []),
+        ];
       if (sql.includes('FROM pg_roles'))
-        return options.existing
-          ? FOUR.map((family) => ({ name: `test_${family}`, marker, safe: true }))
-          : [];
+        return [
+          ...(options.existing
+            ? FOUR.map((family) => ({ name: `test_${family}`, marker, safe: true }))
+            : []),
+          ...(runtimeRole ? [{ name: 'test_admin_runtime', ...runtimeRole }] : []),
+        ];
       if (sql.includes('SELECT current_user')) return [{ name: 'bootstrap_admin' }];
       return [];
     });
@@ -371,6 +402,7 @@ describe('optional admin database family', () => {
       initializationId,
       databases: withAdmin,
       migrations: { ...migrations, admin: schema },
+      adminRuntime,
       clientFactory: pick(clients),
     });
     expect(receipt).toEqual([
@@ -383,7 +415,7 @@ describe('optional admin database family', () => {
     ]);
     const queries = vi.mocked(master.query).mock.calls.map(([sql]) => sql);
     expect(vi.mocked(master.query).mock.calls[0][1]).toEqual([
-      ['test_core', 'test_pii', 'test_state', 'test_admin'],
+      ['test_core', 'test_pii', 'test_state', 'test_admin', 'test_admin_runtime'],
     ]);
     expect(queries).toContain(
       'GRANT "test_admin" TO "bootstrap_admin" WITH SET TRUE, INHERIT FALSE'
@@ -392,7 +424,8 @@ describe('optional admin database family', () => {
       `CREATE DATABASE "test_admin" OWNER "test_admin" TEMPLATE template0 ENCODING 'UTF8'`
     );
     expect(queries).toContain('REVOKE ALL ON DATABASE "test_admin" FROM PUBLIC');
-    expect(queries.filter((sql) => sql.startsWith('RESET ROLE'))).toHaveLength(4);
+    // One per family, plus one around the runtime role's GRANT CONNECT.
+    expect(queries.filter((sql) => sql.startsWith('RESET ROLE'))).toHaveLength(5);
     const admin = vi.mocked(clients[3].query).mock.calls;
     expect(admin.map(([sql]) => sql)).toContain(
       'SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()'
@@ -401,7 +434,9 @@ describe('optional admin database family', () => {
     expect(
       admin.find(([sql]) => sql.startsWith('INSERT INTO authrim_aws_schema_initialization'))?.[1]
     ).toEqual([initializationId, 'admin', schema.digest]);
-    for (const client of clients) expect(client.end).toHaveBeenCalledOnce();
+    for (const client of clients.slice(0, 3)) expect(client.end).toHaveBeenCalledOnce();
+    // The admin database is opened once to migrate and once to set the runtime role's rights.
+    expect(clients[3].end).toHaveBeenCalledTimes(2);
   });
   it('re-runs an opted-in initialization without creating or migrating anything again', async () => {
     const master = masterOf({ existing: true });
@@ -411,6 +446,7 @@ describe('optional admin database family', () => {
       initializationId,
       databases: withAdmin,
       migrations: migrationsWithAdmin,
+      adminRuntime,
       clientFactory: pick(clients),
     });
     expect(receipt.map((row) => row.family)).toEqual([...FOUR]);
@@ -432,6 +468,7 @@ describe('optional admin database family', () => {
         initializationId,
         databases: withAdmin,
         migrations: migrationsWithAdmin,
+        adminRuntime,
         clientFactory: pick(clients),
       })
     ).rejects.toThrow('aws_database_initialization_invalid');
@@ -447,6 +484,7 @@ describe('optional admin database family', () => {
           initializationId,
           databases: { ...dbs, admin: { ...adminDb, name, user: name } },
           migrations: migrationsWithAdmin,
+          adminRuntime: { ...adminRuntime, user: `${name}_runtime` },
         })
       ).rejects.toThrow('aws_database_initialization_invalid');
       expect(master.query).not.toHaveBeenCalled();
@@ -460,6 +498,7 @@ describe('optional admin database family', () => {
         initializationId,
         databases: { ...dbs, admin: { ...adminDb, user: 'test_other' } },
         migrations: migrationsWithAdmin,
+        adminRuntime,
       })
     ).rejects.toThrow('aws_database_initialization_invalid');
     expect(
@@ -467,8 +506,16 @@ describe('optional admin database family', () => {
     ).toBe(false);
   });
   it.each([
-    ['a database without its migrations', { databases: withAdmin, migrations }],
-    ['migrations without the database', { databases: dbs, migrations: migrationsWithAdmin }],
+    ['a database without its migrations', { databases: withAdmin, migrations, adminRuntime }],
+    [
+      'migrations without the database',
+      { databases: dbs, migrations: migrationsWithAdmin, adminRuntime },
+    ],
+    [
+      'an admin database without its runtime role',
+      { databases: withAdmin, migrations: migrationsWithAdmin },
+    ],
+    ['a runtime role without the admin database', { databases: dbs, migrations, adminRuntime }],
   ])('refuses %s before any query', async (_label, input) => {
     const master = masterOf();
     await expect(
@@ -491,5 +538,143 @@ describe('optional admin database family', () => {
       false
     );
     expect(clients[3].connect).not.toHaveBeenCalled();
+  });
+
+  describe('admin runtime role', () => {
+    const SELECT_ALL =
+      'GRANT SELECT ON TABLE "admin_users", "admin_roles", "admin_role_assignments", "admin_passkeys", "admin_sessions", "admin_ip_allowlist", "admin_groups", "admin_group_members", "admin_group_role_grants", "admin_notices", "admin_notice_dismissals", "admin_onboarding_progress", "admin_effective_role_assignments" TO "test_admin_runtime"';
+    const READ_ONLY = [
+      'GRANT USAGE ON SCHEMA public TO "test_admin_runtime"',
+      'REVOKE ALL ON ALL TABLES IN SCHEMA public FROM "test_admin_runtime"',
+      SELECT_ALL,
+      'GRANT INSERT, DELETE ON TABLE "admin_sessions" TO "test_admin_runtime"',
+      'GRANT UPDATE ("last_activity_at") ON TABLE "admin_sessions" TO "test_admin_runtime"',
+      'GRANT UPDATE ("counter", "last_used_at") ON TABLE "admin_passkeys" TO "test_admin_runtime"',
+    ];
+    const READ_WRITE = [
+      'GRANT USAGE ON SCHEMA public TO "test_admin_runtime"',
+      'REVOKE ALL ON ALL TABLES IN SCHEMA public FROM "test_admin_runtime"',
+      'GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE "admin_users", "admin_roles", "admin_role_assignments", "admin_passkeys", "admin_sessions", "admin_ip_allowlist", "admin_groups", "admin_group_members", "admin_group_role_grants", "admin_notices", "admin_notice_dismissals", "admin_onboarding_progress" TO "test_admin_runtime"',
+      'GRANT SELECT ON TABLE "admin_effective_role_assignments" TO "test_admin_runtime"',
+    ];
+    const run = async (
+      options: Parameters<typeof masterOf>[0] = {},
+      runtime: typeof adminRuntime | { profile: string } = adminRuntime
+    ) => {
+      const master = masterOf(options);
+      const clients = FOUR.map((family) => targetFor(family, { initialized: options.existing }));
+      await initializeMaintenanceDatabases({
+        master,
+        initializationId,
+        databases: withAdmin,
+        migrations: migrationsWithAdmin,
+        adminRuntime: { ...adminRuntime, ...runtime } as typeof adminRuntime,
+        clientFactory: pick(clients),
+      });
+      return {
+        master: vi.mocked(master.query).mock.calls.map(([sql]) => sql),
+        admin: vi.mocked(clients[3].query).mock.calls.map(([sql]) => sql),
+      };
+    };
+    const grantsOf = (admin: string[]) => admin.slice(admin.lastIndexOf('BEGIN') + 1, -1);
+
+    it('emits the exact statements of each profile', () => {
+      expect(adminRuntimeGrantStatements('test_admin_runtime', 'read_only')).toEqual(READ_ONLY);
+      expect(adminRuntimeGrantStatements('test_admin_runtime', 'read_write')).toEqual(READ_WRITE);
+      for (const sql of [...READ_ONLY, ...READ_WRITE])
+        expect(sql).not.toMatch(/TRUNCATE|CREATE|REFERENCES|TRIGGER|MAINTAIN|ALL PRIVILEGES/u);
+    });
+    it('creates the runtime role and grants the read_only profile after the schema', async () => {
+      const { master, admin } = await run();
+      const create = master.indexOf(
+        `CREATE ROLE "test_admin_runtime" LOGIN PASSWORD '${'b'.repeat(43)}' NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS`
+      );
+      expect(create).toBeGreaterThan(
+        master.indexOf('REVOKE ALL ON DATABASE "test_admin" FROM PUBLIC')
+      );
+      expect(master.slice(create - 1, create + 6)).toEqual([
+        'BEGIN',
+        master[create],
+        `COMMENT ON ROLE "test_admin_runtime" IS '${marker}'`,
+        'COMMIT',
+        'SET ROLE "test_admin"',
+        'GRANT CONNECT ON DATABASE "test_admin" TO "test_admin_runtime"',
+        'RESET ROLE',
+      ]);
+      // The runtime role is not made a member of, or granted to, any other role.
+      expect(master.some((sql) => /GRANT "test_admin_runtime" TO/u.test(sql))).toBe(false);
+      expect(admin.indexOf(adminMigration.sql)).toBeLessThan(admin.lastIndexOf('BEGIN'));
+      expect(grantsOf(admin)).toEqual(READ_ONLY);
+      expect(admin.at(-1)).toBe('COMMIT');
+    });
+    it('re-applies the same rights on a re-run without creating the role again', async () => {
+      const { master, admin } = await run({ existing: true });
+      expect(master.some((sql) => sql.startsWith('CREATE'))).toBe(false);
+      expect(master).toContain('GRANT CONNECT ON DATABASE "test_admin" TO "test_admin_runtime"');
+      expect(grantsOf(admin)).toEqual(READ_ONLY);
+    });
+    it('converges when the profile switches in either direction', async () => {
+      const toWrite = await run({ existing: true }, { profile: 'read_write' });
+      expect(grantsOf(toWrite.admin)).toEqual(READ_WRITE);
+      const back = await run({ existing: true }, { profile: 'read_only' });
+      const grants = grantsOf(back.admin);
+      // Everything is revoked before the narrower rights are granted, in one transaction.
+      expect(grants.indexOf(READ_ONLY[1])).toBeLessThan(grants.indexOf(SELECT_ALL));
+      expect(grants.some((sql) => sql.includes('INSERT, UPDATE'))).toBe(false);
+    });
+    it.each([
+      ['an unknown profile', { profile: 'admin' }],
+      ['a runtime user that is not <database>_runtime', { user: 'test_admin_reader' }],
+      ['a runtime user equal to the owner', { user: 'test_admin' }],
+      ['a short runtime password', { password: 'b'.repeat(42) }],
+    ])('refuses %s before any query', async (_label, change) => {
+      const master = masterOf();
+      await expect(
+        initializeMaintenanceDatabases({
+          master,
+          initializationId,
+          databases: withAdmin,
+          migrations: migrationsWithAdmin,
+          adminRuntime: { ...adminRuntime, ...change } as typeof adminRuntime,
+        })
+      ).rejects.toThrow('aws_database_initialization_invalid');
+      expect(master.query).not.toHaveBeenCalled();
+    });
+    it.each([
+      ['a foreign role', { runtimeRole: { marker: 'somebody-else', safe: true } }],
+      ['an unsafe role', { runtimeRole: { marker, safe: false } }],
+      ['a database', { runtimeDatabase: true }],
+    ])('refuses a runtime role name already used by %s before any change', async (_l, options) => {
+      const master = masterOf(options);
+      await expect(
+        initializeMaintenanceDatabases({
+          master,
+          initializationId,
+          databases: withAdmin,
+          migrations: migrationsWithAdmin,
+          adminRuntime,
+        })
+      ).rejects.toThrow('aws_database_initialization_invalid');
+      expect(
+        vi.mocked(master.query).mock.calls.some(([sql]) => /CREATE|REVOKE|GRANT/u.test(sql))
+      ).toBe(false);
+    });
+    it('covers every table and view the admin migrations create', async () => {
+      const directory = new URL('../../../../migrations/admin/postgresql/', import.meta.url);
+      const created = new Set<string>();
+      for (const file of (await readdir(directory)).filter((name) => name.endsWith('.sql'))) {
+        const sql = await readFile(new URL(file, directory), 'utf8');
+        for (const match of sql.matchAll(
+          /CREATE\s+(?:OR\s+REPLACE\s+)?(?:MATERIALIZED\s+)?(TABLE|VIEW)\s+(?:IF\s+NOT\s+EXISTS\s+)?"?([a-z_][a-z0-9_]*)"?/giu
+        ))
+          created.add(`${match[1].toUpperCase()} ${match[2]}`);
+      }
+      expect([...created].sort()).toEqual(
+        [
+          ...ADMIN_RUNTIME_TABLES.map((name) => `TABLE ${name}`),
+          ...ADMIN_RUNTIME_VIEWS.map((name) => `VIEW ${name}`),
+        ].sort()
+      );
+    });
   });
 });

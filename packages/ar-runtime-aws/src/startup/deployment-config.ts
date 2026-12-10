@@ -45,8 +45,12 @@ export interface AwsSamlDeploymentSecrets {
   coreDatabaseUrl: string;
   piiDatabaseUrl: string;
   stateDatabaseUrl: string;
-  /** Present only where the environment opted in to the separate Admin database. */
+  /**
+   * Present only where the environment opted in to the separate Admin database: the restricted
+   * runtime role's URL. The bootstrap keeps the database owner's URL in adminDatabaseOwnerUrl.
+   */
   adminDatabaseUrl?: string;
+  adminDatabaseOwnerUrl?: string;
   flowHmacSecret: string;
   lookupReadKeys: LoadActivatedAwsSamlTenantInput['awsLookupReadKeys'];
   replicationWriterSecret?: string;
@@ -187,6 +191,7 @@ export function parseAwsSamlDeploymentSecrets(
       'flowHmacSecret',
       'lookupReadKeys',
       ...(Object.hasOwn(value, 'adminDatabaseUrl') ? ['adminDatabaseUrl'] : []),
+      ...(Object.hasOwn(value, 'adminDatabaseOwnerUrl') ? ['adminDatabaseOwnerUrl'] : []),
       ...(Object.hasOwn(value, 'replicationWriterSecret') ? ['replicationWriterSecret'] : []),
     ]);
     if (Object.hasOwn(value, 'replicationWriterSecret'))
@@ -209,6 +214,7 @@ export function parseAwsSamlDeploymentSecrets(
       value.piiDatabaseUrl,
       value.stateDatabaseUrl,
       ...(Object.hasOwn(value, 'adminDatabaseUrl') ? [value.adminDatabaseUrl] : []),
+      ...(Object.hasOwn(value, 'adminDatabaseOwnerUrl') ? [value.adminDatabaseOwnerUrl] : []),
     ])
       assertAwsDatabaseTlsUrl(url);
     const generations = new Set<number>();
