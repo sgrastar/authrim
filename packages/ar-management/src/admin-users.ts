@@ -56,6 +56,7 @@ import {
   forgetCachedAnonymizedUserId,
 } from '@authrim/ar-lib-core';
 import { resolveAaguidAuthenticator } from '@authrim/ar-lib-core/webauthn/aaguid-metadata';
+import type { RuntimeAccountDirectoryReadPort } from '@authrim/ar-lib-core/types/runtime-data-ports';
 import {
   ADMIN_USER_CREATE_RESERVED_FIELDS,
   ADMIN_USER_UPDATE_RESERVED_FIELDS,
@@ -115,6 +116,10 @@ import {
   type PreparedAccountTombstone,
 } from './account-tombstone-write';
 import { usesRoutedAccountStorage } from './tenant-routed-storage';
+import {
+  findRuntimeDirectoryAdminUser,
+  listRuntimeDirectoryAdminUsers,
+} from './runtime-account-directory-list';
 import { adminActorIdFromContext, withAdminSessionEndLogout } from './admin-session-end';
 import { transitionEndingSessions } from './session-end-logout';
 import { recordAdminOperationAudit } from './admin-operation-audit';
@@ -453,8 +458,21 @@ async function projectCrossShardAdminUser(
   tenantId: string,
   item: CrossShardAccountListItem
 ) {
-  const core = accountRouteAdapter(env, item.coreBindingRef, 'core');
-  const pii = accountRouteAdapter(env, item.piiBindingRef, 'pii');
+  return projectRoutedAdminUser(
+    accountRouteAdapter(env, item.coreBindingRef, 'core'),
+    accountRouteAdapter(env, item.piiBindingRef, 'pii'),
+    tenantId,
+    item
+  );
+}
+
+/** A routed account's admin user object, read from the account's own Core and PII stores. */
+async function projectRoutedAdminUser(
+  core: DatabaseAdapter,
+  pii: DatabaseAdapter,
+  tenantId: string,
+  item: Pick<CrossShardAccountListItem, 'id' | 'legacyUserId'>
+) {
   const projection = await new CanonicalRuntimeUserProjectionRepository(
     core,
     tenantId,
@@ -540,6 +558,84 @@ async function crossShardAdminUsersList(
   const users = returned.map(({ user }) => user);
   return {
     users,
+    pagination: {
+      mode: exactSearch ? ('exact' as const) : ('cursor' as const),
+      limit: input.limit,
+      nextCursor: page.nextCursor,
+      hasNext: page.nextCursor !== null,
+    },
+  };
+}
+
+/**
+ * The routed users list through the runtime's account directory port (a runtime without the
+ * Cloudflare registry). The same response, filters and PII read records as the cross-shard list;
+ * the stores come from the port instead of request-visible bindings.
+ */
+async function runtimeDirectoryAdminUsersList(
+  c: Context<{ Bindings: Env }>,
+  directory: RuntimeAccountDirectoryReadPort,
+  input: {
+    tenantId: string;
+    limit: number;
+    cursor?: string;
+    search?: string;
+    verified?: string;
+    piiStatus?: string;
+    lifecycleState?: string;
+  },
+  accessLog: PiiAccessLog
+) {
+  const search = input.search ?? '';
+  const exactSearch = search !== '';
+  const page = exactSearch
+    ? {
+        entries: await findRuntimeDirectoryAdminUser(directory, {
+          tenantId: input.tenantId,
+          identifier: search,
+        }),
+        nextCursor: null,
+      }
+    : await listRuntimeDirectoryAdminUsers(directory, {
+        tenantId: input.tenantId,
+        limit: input.limit,
+        cursor: input.cursor,
+        secret: c.env.LOGGING_CURSOR_HMAC_SECRET,
+        now: Math.floor(Date.now() / 1000),
+      });
+  const projected = await mapAdminUsersConcurrent(page.entries, 4, async (entry) => {
+    const pii = ensureDatabaseAdapter(entry.piiDb, 'admin-user-pii');
+    return {
+      entry,
+      pii,
+      user: await projectRoutedAdminUser(
+        ensureDatabaseAdapter(entry.coreDb, 'admin-user-core'),
+        pii,
+        input.tenantId,
+        entry
+      ),
+    };
+  });
+  const returned = exactSearch
+    ? projected.filter(
+        ({ user }) =>
+          (input.verified === undefined ||
+            Boolean(user.email_verified) === (input.verified === 'true')) &&
+          (input.piiStatus === undefined || input.piiStatus === user.pii_status) &&
+          (input.lifecycleState === undefined || user.lifecycle_state === input.lifecycleState)
+      )
+    : projected;
+  for (const { entry, pii, user } of returned) {
+    noteAdminPiiRead(
+      accessLog,
+      { key: entry.piiBindingRef, adapter: pii },
+      user.id,
+      user,
+      ADMIN_USER_PII_FIELDS
+    );
+  }
+  return {
+    users: returned.map(({ user }) => user),
     pagination: {
       mode: exactSearch ? ('exact' as const) : ('cursor' as const),
       limit: input.limit,
@@ -884,19 +980,21 @@ export async function adminUsersListHandler(c: Context<{ Bindings: Env }>) {
           400
         );
       }
-      const body = await crossShardAdminUsersList(
-        c,
-        {
-          tenantId,
-          limit,
-          cursor,
-          search,
-          verified,
-          piiStatus,
-          lifecycleState,
-        },
-        accessLog
-      );
+      const listInput = {
+        tenantId,
+        limit,
+        cursor,
+        search,
+        verified,
+        piiStatus,
+        lifecycleState,
+      };
+      // A runtime that supplies its own account directory is read through it; otherwise the
+      // registry-backed cross-shard listing, unchanged.
+      const directory = c.env.RUNTIME_DATA_PORTS?.accountDirectory;
+      const body = directory
+        ? await runtimeDirectoryAdminUsersList(c, directory, listInput, accessLog)
+        : await crossShardAdminUsersList(c, listInput, accessLog);
       scheduleAdminPiiAccessLog(c, accessLog, tenantId);
       return c.json(body);
     }
