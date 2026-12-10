@@ -196,6 +196,28 @@ So Setup creates, checks and revokes the child tokens as the cf profile itself (
 It is a ticket with only `Account Settings Read`, and Setup revokes it when the run ends. User-owned
 child tokens from earlier runs are outside the profile's reach and keep the manual path.
 
+### Deploying the core Workers with cf (opt-in)
+
+Setup deploys Workers with Wrangler. An environment that is already deployed can be switched so
+that its core Workers are deployed with cf instead:
+
+```bash
+pnpm run setup worker-deploy-tool --env test            # show the current tool
+pnpm run setup worker-deploy-tool --env test --use cf   # record cf; nothing is deployed
+```
+
+The choice is recorded in the environment's lock, and the next `deploy` or `update` uses it. Other
+environments are not affected. Before each cf command Setup writes `cloudflare.config.ts`,
+`cloudflare.<env>.json` and `wrangler.config.ts` into the Worker's package (they are ignored by
+git; the settings stay in `.authrim/<env>/wrangler/`).
+
+- **This cannot be undone for a Worker with Durable Objects.** Once cf has deployed it, Cloudflare
+  refuses a `wrangler.toml` deployment of that Worker. `--use wrangler` records Wrangler again, but
+  it does not change that.
+- The UI Workers still deploy with Wrangler.
+- A first deployment still needs Wrangler, so only a deployed environment can be switched.
+- A setting that cf cannot express stops the run before the Worker is deployed.
+
 ### Deployment readiness and DNS propagation
 
 CLI and Web deployments perform readiness checks from the setup Node.js process; they do not depend
@@ -666,14 +688,15 @@ environment (Control runs without Cloudflare credentials, no backups, no queues 
 
 ### Other Maintenance Commands
 
-| Command             | Purpose                                                  |
-| ------------------- | -------------------------------------------------------- |
-| `download`          | Download Authrim source code.                            |
-| `status`            | Show deployment status.                                  |
-| `secrets`           | Upload secrets to Cloudflare.                            |
-| `r2-provision`      | Create R2 buckets and immediately deploy their bindings. |
-| `upgrade`           | Upgrade a single Worker or UI component.                 |
-| `control-provision` | Execute a pending canonical Control operation.           |
+| Command              | Purpose                                                  |
+| -------------------- | -------------------------------------------------------- |
+| `download`           | Download Authrim source code.                            |
+| `status`             | Show deployment status.                                  |
+| `secrets`            | Upload secrets to Cloudflare.                            |
+| `r2-provision`       | Create R2 buckets and immediately deploy their bindings. |
+| `upgrade`            | Upgrade a single Worker or UI component.                 |
+| `control-provision`  | Execute a pending canonical Control operation.           |
+| `worker-deploy-tool` | Show or choose the CLI that deploys the core Workers.    |
 
 ## Supported Languages
 

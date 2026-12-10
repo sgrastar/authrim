@@ -22,7 +22,6 @@ describe('bounded committed artifact ownership inventory', () => {
     await store.putImmutable(listPath, list.getBytes(), 'list');
     const expected = [listPath];
     for (let m = 0; m < 2; m++) {
-      expected.push(manifests[m]);
       const writer = new ByteWriter();
       const records = Array.from({ length: m === 0 ? 40 : 35 }, (_, i) => ({
         status: i % 3,
@@ -49,6 +48,8 @@ describe('bounded committed artifact ownership inventory', () => {
         records,
       });
       await store.putImmutable(manifests[m], writer.getBytes(), 'manifest');
+      // A manifest follows its entries, so a caller recording in order holds them all first.
+      expected.push(manifests[m]);
     }
     catalog.metadata['last-sequence-number'] = 1;
     catalog.metadata['current-snapshot-id'] = 1;

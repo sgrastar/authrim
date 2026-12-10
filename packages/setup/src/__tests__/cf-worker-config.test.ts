@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   CF_CONFIG_LOADER_SOURCE,
+  cfConfigSourceDigest,
   cfEnvironmentConfigFileName,
   cfWranglerBuildConfigSource,
   serializeCfProjectConfig,
@@ -311,14 +312,41 @@ describe('cf configuration files', () => {
     );
     // The same rule as `cfEnvironmentConfigFileName`.
     expect(CF_CONFIG_LOADER_SOURCE).toContain('/^[a-z0-9][a-z0-9-]*$/u');
+    // What the document records about its origin is not handed to cf.
+    expect(CF_CONFIG_LOADER_SOURCE).toContain('return { worker };');
+  });
+
+  it('records which wrangler.toml a document was converted with', () => {
+    const stored = JSON.parse(serializeCfProjectConfig(base(), 'name = "x"\n'));
+    expect(stored.generatedFrom).toEqual({
+      wranglerTomlSha256: cfConfigSourceDigest('name = "x"\n'),
+    });
+    expect(cfConfigSourceDigest('name = "x"\n')).toMatch(/^[0-9a-f]{64}$/u);
+    expect(cfConfigSourceDigest('name = "y"\n')).not.toBe(cfConfigSourceDigest('name = "x"\n'));
+    expect(JSON.parse(serializeCfProjectConfig(base()))).not.toHaveProperty('generatedFrom');
   });
 
   it('quotes the build command in the Wrangler build file', () => {
-    const source = cfWranglerBuildConfigSource('node "../../scripts/guard.mjs" `x` ${y}');
+    const source = cfWranglerBuildConfigSource({
+      command: 'node "../../scripts/guard.mjs" `x` ${y}',
+    });
     expect(source).toContain("from 'wrangler/experimental-config'");
     expect(source).toContain(
       `build: { command: ${JSON.stringify('node "../../scripts/guard.mjs" `x` ${y}')} }`
     );
+    expect(source).toContain('minify: false,');
+    expect(source).toContain('uploadSourceMaps: false,');
+  });
+
+  it('carries the bundling flags of a Wrangler deployment in the build file', () => {
+    const source = cfWranglerBuildConfigSource({
+      command: 'node guard.mjs',
+      minify: true,
+      uploadSourceMaps: true,
+    });
+    expect(source).toContain('minify: true,');
+    expect(source).toContain('uploadSourceMaps: true,');
+    expect(source).toContain('types: { generate: false },');
   });
 });
 
@@ -356,6 +384,12 @@ describe('saveMasterWranglerConfigs', () => {
       worker: toCfWorkerConfig(
         generateArchiveTestWrangler('ar-discovery', config, { d1: {}, kv: {} })
       ),
+      // The TOML written in the same run: a cf deployment refuses any other.
+      generatedFrom: {
+        wranglerTomlSha256: cfConfigSourceDigest(
+          await readFile(getMasterWranglerPath(envPaths, 'ar-discovery'), 'utf8')
+        ),
+      },
     });
   });
 

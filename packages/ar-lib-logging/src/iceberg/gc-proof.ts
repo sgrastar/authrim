@@ -212,6 +212,15 @@ export interface IcebergSnapshotInventoryCursor {
   entry: number;
   listed: boolean;
 }
+/** Manifests asked about in one call of `inventoried`. */
+const INVENTORIED_LOOKUP = 64;
+/** Manifests one page may pass over without opening them. */
+const INVENTORIED_SKIPS = 1024;
+/**
+ * A page that has got past at least one manifest hands back a cursor after this long, well before
+ * the reader's own deadline: slow `inventoried` answers must cost a page, not the progress.
+ */
+const INVENTORY_PAGE_MS = 5000;
 /** Exact committed ownership inventory. Includes deleted entries: their bytes
  * must not become provider-unknown orphans when the last snapshot expires. */
 export async function inventorySnapshotArtifactsPage(input: {
@@ -219,6 +228,12 @@ export async function inventorySnapshotArtifactsPage(input: {
   store: IcebergObjectStore;
   snapshotId: string;
   cursor?: IcebergSnapshotInventoryCursor;
+  /**
+   * Which of these manifests the caller already holds a complete inventory of. Such a manifest
+   * is not opened and nothing is returned for it. A manifest is returned after its last entry,
+   * so a caller that records the artifacts in order holds every entry before the manifest.
+   */
+  inventoried?: (manifestPaths: string[]) => Promise<ReadonlySet<string>>;
 }): Promise<{
   artifacts: string[];
   complete: boolean;
@@ -250,13 +265,14 @@ export async function inventorySnapshotArtifactsPage(input: {
     artifacts.push(path);
   };
   if (!cursor?.listed) add(snapshot['manifest-list']);
+  const started = Date.now();
   const resolver = safeReadResolver({
     store: input.store,
     maxFiles: 32,
     maxBytes: 16 * 1024 * 1024,
     maxFileBytes: 8 * 1024 * 1024,
     maxRows: 128,
-    deadline: Date.now() + 10000,
+    deadline: started + 10000,
     filters: new Map(),
   });
   const next = (manifest: number, entry: number) => ({
@@ -272,26 +288,47 @@ export async function inventorySnapshotArtifactsPage(input: {
       listed: true,
     },
   });
+  const manifestPath = (raw: unknown): string => {
+    const path = (raw as { manifest_path?: unknown } | null)?.manifest_path;
+    if (typeof path !== 'string') throw new Error('Invalid inventory manifest');
+    return path;
+  };
   let manifestIndex = -1,
-    examined = 0;
-  for await (const batch of resolver.avroBatches(snapshot['manifest-list']))
-    for (const raw of batch.records) {
+    examined = 0,
+    skipped = 0,
+    passed = 0;
+  const late = () => passed > 0 && Date.now() - started >= INVENTORY_PAGE_MS;
+  for await (const batch of resolver.avroBatches(snapshot['manifest-list'])) {
+    const held = new Map<string, boolean>();
+    for (let at = 0; at < batch.records.length; at++) {
       manifestIndex++;
       if (manifestIndex < (cursor?.manifest ?? 0)) continue;
-      if (++examined > 24) return next(manifestIndex, -1);
-      const manifest = raw as { manifest_path?: unknown };
-      if (typeof manifest?.manifest_path !== 'string')
-        throw new Error('Invalid inventory manifest');
-      if (manifestIndex !== (cursor?.manifest ?? -1) || (cursor?.entry ?? -1) < 0) {
-        if (artifacts.length === 32) return next(manifestIndex, -1);
-        add(manifest.manifest_path);
+      const path = manifestPath(batch.records[at]);
+      // A manifest the cursor stopped inside is finished from the cursor, never skipped.
+      const resumed = manifestIndex === cursor?.manifest && cursor.entry >= 0;
+      if (input.inventoried && !resumed) {
+        if (!held.has(path)) {
+          if (late()) return next(manifestIndex, -1);
+          const asked = batch.records.slice(at, at + INVENTORIED_LOOKUP).map(manifestPath);
+          // The reader's deadline is for reading: the wait for an answer does not count against it.
+          const before = Date.now();
+          const answer = await input.inventoried(asked);
+          resolver.extendDeadline(Date.now() - before);
+          for (const value of asked) held.set(value, answer.has(value));
+        }
+        if (held.get(path)) {
+          if (++skipped > INVENTORIED_SKIPS) return next(manifestIndex, -1);
+          passed++;
+          continue;
+        }
       }
+      if (++examined > 24 || artifacts.length >= 32 || late()) return next(manifestIndex, -1);
       let entryIndex = -1;
-      for await (const records of resolver.avroBatches(manifest.manifest_path))
+      for await (const records of resolver.avroBatches(path))
         for (const value of records.records) {
           entryIndex++;
-          if (manifestIndex === cursor?.manifest && entryIndex < cursor.entry) continue;
-          if (artifacts.length === 32) return next(manifestIndex, entryIndex);
+          if (resumed && entryIndex < cursor.entry) continue;
+          if (artifacts.length >= 32) return next(manifestIndex, entryIndex);
           const entry = value as { status?: unknown; data_file?: { file_path?: unknown } };
           if (
             ![0, 1, 2].includes(Number(entry?.status)) ||
@@ -300,6 +337,13 @@ export async function inventorySnapshotArtifactsPage(input: {
             throw new Error('Invalid inventory entry');
           add(entry.data_file.file_path);
         }
+      // Past the last entry: the next page skips them all and returns the manifest alone.
+      if (artifacts.length >= 32) return next(manifestIndex, entryIndex + 1);
+      add(path);
+      passed++;
     }
+    // Checked before the reader is asked for the next batch, which is where its deadline applies.
+    if (late()) return next(manifestIndex + 1, -1);
+  }
   return { artifacts, complete: true };
 }

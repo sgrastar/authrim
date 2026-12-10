@@ -118,6 +118,11 @@ interface GcState {
   snapshotIndex: number;
   scanCursor?: SnapshotScanCursor;
   inventoryCursor?: IcebergSnapshotInventoryCursor;
+  /**
+   * Database time (ms) at which this discovery began recording. A manifest row written after it
+   * was written by this discovery, after all of that manifest's entries: see `inventoriedManifests`.
+   */
+  inventorySince?: number;
   batchAfter?: string;
   batchId?: string;
   prefixIndex?: number;
@@ -331,6 +336,7 @@ function parseState(text: string | undefined, scope: string, table: IcebergLoade
   if (v.refCursor !== undefined) row.refCursor = referenceCursorState(v.refCursor, tableUuid);
   if (v.inventoryCursor !== undefined)
     row.inventoryCursor = inventoryCursorState(v.inventoryCursor, tableUuid);
+  if (v.inventorySince !== undefined) row.inventorySince = stateNumber(v.inventorySince);
   if (v.prefixIndex !== undefined) row.prefixIndex = stateNumber(v.prefixIndex, 2);
   if (v.refIndex !== undefined) row.refIndex = stateNumber(v.refIndex, 4096);
   if (v.pathIndex !== undefined) row.pathIndex = stateNumber(v.pathIndex, 32);
@@ -385,6 +391,33 @@ async function recordArtifact(
       ...guard.params,
       value.reopen ? 1 : 0,
     ]
+  );
+}
+/**
+ * The manifests among `paths` this discovery has already inventoried in full. The inventory
+ * returns a manifest after its entries and `recordArtifact` runs in that order, so a manifest row
+ * exists only once every entry row does. Requiring the row to be newer than the start of this
+ * discovery keeps out rows of an earlier cycle, whose entries may since have left `found`. The
+ * database clock counts whole seconds, hence the strict comparison: rows of the starting second
+ * are simply walked again.
+ */
+async function inventoriedManifests(
+  ports: LogIcebergPhysicalErasurePorts,
+  input: Input,
+  since: number,
+  paths: string[]
+): Promise<Set<string>> {
+  if (!paths.length) return new Set();
+  if (paths.length > 64) throw new Error('log_iceberg_gc_snapshot_inventory_invalid');
+  const digests = await Promise.all(paths.map((path) => logIcebergDigest(path)));
+  const rows = await ports.admin.query<{ path: string | null }>(
+    `SELECT path FROM ${ledger(input).artifacts} WHERE ${ledger(input).ownerColumn}=? AND table_uuid=? AND state='found' AND origin='committed' AND updated_at>? AND path_digest IN(${digests.map(() => '?').join(',')})`,
+    [input.erasureId, input.config.tableUuid, since, ...digests],
+    { consistencyClass: 'primary_required' }
+  );
+  const wanted = new Set(paths);
+  return new Set(
+    rows.flatMap((row) => (row.path !== null && wanted.has(row.path) ? [row.path] : []))
   );
 }
 async function artifacts(
@@ -645,11 +678,24 @@ async function runPhysicalArchiveRemovalStep(
       if (!table.metadata.snapshots?.some((s) => String(s['snapshot-id']) === id))
         throw new Error('log_iceberg_gc_discovery_snapshot_expired');
       if (input.retention?.metadata) {
+        if (state.inventorySince === undefined) {
+          const clock = await ports.admin.queryOne<{ now: number }>(
+            `SELECT ${LOG_ICEBERG_DB_NOW} AS now`,
+            [],
+            { consistencyClass: 'primary_required' }
+          );
+          if (!clock || !Number.isSafeInteger(clock.now) || clock.now < 0)
+            throw new Error('log_iceberg_gc_snapshot_inventory_invalid');
+          state.inventorySince = clock.now;
+        }
+        const since = state.inventorySince;
         const page = await inventorySnapshotArtifactsPage({
           table,
           store: ports.store(table),
           snapshotId: id,
           cursor: state.inventoryCursor,
+          // Snapshots of one table share almost all manifests: open each of them once.
+          inventoried: (paths) => inventoriedManifests(ports, input, since, paths),
         });
         for (const path of page.artifacts)
           await recordArtifact(ports, input, table, {
@@ -714,6 +760,8 @@ async function runPhysicalArchiveRemovalStep(
           operation: intent.operationId,
         });
     }
+    // Later phases move rows out of `found`; the next discovery starts its own record.
+    delete state.inventorySince;
     if (!input.logicalVerified) {
       state.phase = 'pins';
       state.artifactAfter = '';
