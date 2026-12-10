@@ -10,7 +10,7 @@
  */
 
 import type { Context } from 'hono';
-import type { AuditProfile, Env, ResidencyProfile } from '@authrim/ar-lib-core';
+import type { AuditProfile, DatabaseAdapter, Env, ResidencyProfile } from '@authrim/ar-lib-core';
 import {
   createD1Adapter,
   createErrorResponse,
@@ -23,6 +23,7 @@ import {
   loadTenantProfileOverridesFromEnv,
   usesNakedDomainIssuer as usesNakedDomainIssuerCore,
 } from '@authrim/ar-lib-core';
+import { isDirectoryAdapter } from './directory-adapter';
 import { ensureSupportedTenantId } from './single-tenant-guard';
 import { getCanonicalTenantBaseUrl } from './request-issuer';
 import { requireTenantResourceAccess } from './admin-tenant-access';
@@ -74,7 +75,11 @@ export async function adminTenantInfoHandler(c: Context<{ Bindings: Env }>) {
     // /api/admin/tenants/:id/info is a tenant-inventory route and therefore
     // deliberately has no request-scoped tenant metadata context. Read the
     // platform tenant directory through the deployment Core binding.
-    const adapter = createD1Adapter(c.env.DB, 'tenant-info');
+    // A runtime without D1 passes its own adapter for that directory as the same binding.
+    const source: unknown = c.env.DB;
+    const adapter: DatabaseAdapter = isDirectoryAdapter(source)
+      ? source
+      : createD1Adapter(c.env.DB, 'tenant-info');
 
     // Verify tenant exists
     const tenant = await adapter.queryOne<{ id: string; name: string }>(

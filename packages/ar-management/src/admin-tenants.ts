@@ -61,6 +61,7 @@ import {
   readTenantDatabaseAppliedSchemaVersion,
 } from '@authrim/ar-lib-core';
 import { DatabaseSettingsCanonicalStore } from '@authrim/ar-lib-core/services/settings-canonical-store';
+import { isDirectoryAdapter } from './directory-adapter';
 import { requireAdminStepUp } from './admin-step-up-gate';
 import {
   activeTenantDeleteJobGuard,
@@ -315,17 +316,6 @@ export interface TenantControlPlaneProvisioningInput {
 
 function getDefaultTenantGuard(isDefault: boolean): string | null {
   return isDefault ? 'default' : null;
-}
-
-/** A D1 binding prepares statements; an adapter a runtime passes in its place runs queries. */
-function isDirectoryAdapter(source: unknown): source is DatabaseAdapter {
-  if (!source || typeof source !== 'object') return false;
-  const candidate = source as { prepare?: unknown; query?: unknown; queryOne?: unknown };
-  return (
-    typeof candidate.prepare !== 'function' &&
-    typeof candidate.query === 'function' &&
-    typeof candidate.queryOne === 'function'
-  );
 }
 
 function createAdapter(c: Context<{ Bindings: Env }>): DatabaseAdapter {
