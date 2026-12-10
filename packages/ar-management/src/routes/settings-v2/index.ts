@@ -113,6 +113,7 @@ import {
   parsePatchRequest,
   recordSettingsAuditFailure,
   settingsKVKey,
+  settingsViewOptions,
 } from './settings-support';
 import {
   findDeprecatedClientConsentSetting,
@@ -337,7 +338,8 @@ async function getClientTenantId(
     const adapter = await resolveAuthCorePersistenceAdapterFromEnv(
       env,
       'settings-v2-client-tenant',
-      { tenantId }
+      // On a read-only deployment a routing failure is still thrown but leaves no notice or job.
+      { tenantId, ...(settingsViewOptions(env).readOnly ? { sideEffects: 'none' as const } : {}) }
     );
     const result = await adapter.queryOne<{ tenant_id: string }>(
       'SELECT tenant_id FROM oauth_clients WHERE tenant_id = ? AND client_id = ?',
@@ -463,7 +465,7 @@ settingsV2.get('/tenants/:tenantId/settings/:category', async (c) => {
     return errorResponse(c, 'forbidden', 'Cannot access settings for this tenant', 403);
   }
 
-  const manager = getSettingsManager(c.env, c, true, true);
+  const manager = getSettingsManager(c.env, c, true, true, undefined, settingsViewOptions(c.env));
   const scope: SettingScope = { type: 'tenant', id: tenantId };
 
   try {
@@ -556,7 +558,7 @@ settingsV2.get('/clients/:clientId/settings', async (c) => {
     );
   }
 
-  const manager = getSettingsManager(c.env, c, true, true);
+  const manager = getSettingsManager(c.env, c, true, true, undefined, settingsViewOptions(c.env));
   const scope = { type: 'client', id: clientId, tenantId: clientTenantId } as SettingScope;
 
   try {
@@ -619,7 +621,7 @@ settingsV2.get('/clients/:clientId/settings/:category', async (c) => {
     );
   }
 
-  const manager = getSettingsManager(c.env, c, true, true);
+  const manager = getSettingsManager(c.env, c, true, true, undefined, settingsViewOptions(c.env));
   const scope = { type: 'client', id: clientId, tenantId: clientTenantId } as SettingScope;
 
   try {
@@ -1042,7 +1044,7 @@ settingsV2.get('/platform/settings/:category', async (c) => {
     return errorResponse(c, 'forbidden', 'Insufficient permissions to view platform settings', 403);
   }
 
-  const manager = getSettingsManager(c.env, c, true, true);
+  const manager = getSettingsManager(c.env, c, true, true, undefined, settingsViewOptions(c.env));
   const scope: SettingScope = { type: 'platform' };
 
   try {
