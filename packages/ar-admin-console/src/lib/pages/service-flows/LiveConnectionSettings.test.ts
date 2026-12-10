@@ -90,7 +90,10 @@ function fixture(redirectUris: string[], overrides: Partial<ClientDetail> = {}, 
 	return { ...view, updateBasics };
 }
 
-describe('live connection completeness', () => {
+// Each case mounts the whole settings form (about 630 elements) and finds its controls by role,
+// which walks every element. That is 0.1-0.4 s here but about eleven times slower on a busy CI
+// runner, so the longer cases crossed the default 5 s there.
+describe('live connection completeness', { timeout: 15_000 }, () => {
 	it('saves an existing RP opt-in and cancels an opt-out without changing the saved domains', async () => {
 		const view = fixture(['https://portal.example/callback']);
 		const checkbox = () =>
