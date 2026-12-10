@@ -329,6 +329,13 @@ export function createAwsSamlTenant(input: CreateAwsSamlTenantInput): AwsTenantR
           tenantId: input.tenantId,
           inventory: input.inventory,
           state,
+          rateLimit: stores.rateLimit,
+          // Only what admin requests rely on; the SAML login readiness below is not.
+          async assertReady() {
+            await input.assertSnapshotReady();
+            await assertAwsRuntimeSchemaReady(input.stateDb);
+            await input.authenticationState?.assertReady();
+          },
         });
 
   return {

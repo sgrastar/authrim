@@ -1,8 +1,33 @@
-import { describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Env } from '@authrim/ar-lib-core';
 import type { LambdaEvent } from 'hono/aws-lambda';
 import { fetchAwsPasskeyIdpAuth } from '@authrim/ar-auth/aws-passkey-idp';
+import { fetchAwsAdminApi } from '@authrim/ar-management/aws-admin-api';
+import { fetchAwsAdminSignIn } from '@authrim/ar-auth/aws-admin-sign-in';
+import { runSamlDrCoveredOperation } from '@authrim/ar-lib-core/services/tenant-portability/saml-dr-writer';
 import { createAwsSamlRuntime, type AwsTenantRuntime } from './http-runtime';
+import type { AwsAdminRuntime } from './admin/admin-env';
+
+vi.mock('@authrim/ar-management/aws-admin-api', () => ({
+  isAwsAdminApiRoute: (method: string, path: string) =>
+    method === 'GET' && path === '/api/admin/users',
+  fetchAwsAdminApi: vi.fn(() => new Response('admin-api')),
+}));
+vi.mock('@authrim/ar-auth/aws-admin-sign-in', () => ({
+  isAwsAdminSignInRoute: (method: string, path: string) =>
+    method === 'GET' && path === '/api/admin/auth/methods',
+  fetchAwsAdminSignIn: vi.fn(() => new Response('admin-sign-in')),
+}));
+vi.mock(
+  '@authrim/ar-lib-core/services/tenant-portability/saml-dr-writer',
+  async (importOriginal) => {
+    const original =
+      await importOriginal<
+        typeof import('@authrim/ar-lib-core/services/tenant-portability/saml-dr-writer')
+      >();
+    return { ...original, runSamlDrCoveredOperation: vi.fn(original.runSamlDrCoveredOperation) };
+  }
+);
 
 vi.mock('@authrim/ar-auth/aws-passkey-idp', () => ({
   isAwsPasskeyIdpAuthRoute: (method: string, path: string) =>
@@ -229,5 +254,119 @@ describe('AWS trusted runtime ingress', () => {
     const response = await handler(gatewayEvent());
     expect(response.statusCode).toBe(503);
     expect(response.body).not.toContain('private database');
+  });
+});
+
+describe('AWS admin host routing', () => {
+  const adminEnv = { ADMIN_API_MODE: 'read_only' } as unknown as Env;
+  const gateway = { requestContext: { http: { sourceIp: '203.0.113.8' } } };
+
+  function withAdmin(): AwsTenantRuntime {
+    const admin: AwsAdminRuntime = {
+      config: { profile: 'm0', mode: 'read_only', origin: 'https://admin.example.test' },
+      assertReady: vi.fn(async () => {}),
+      rateLimit: { check: vi.fn() },
+      env: vi.fn(() => adminEnv),
+      close: vi.fn(async () => {}),
+    };
+    return { ...tenant(), admin };
+  }
+
+  function delegated(): number {
+    return (
+      vi.mocked(fetchAwsAdminApi).mock.calls.length +
+      vi.mocked(fetchAwsAdminSignIn).mock.calls.length
+    );
+  }
+
+  beforeEach(() => {
+    vi.mocked(fetchAwsAdminApi).mockClear();
+    vi.mocked(fetchAwsAdminSignIn).mockClear();
+    vi.mocked(runSamlDrCoveredOperation).mockClear();
+  });
+
+  it('serves no admin host without adminApi', async () => {
+    const { app } = createAwsSamlRuntime({ tenants: [tenant()] });
+    for (const url of [
+      'https://admin.example.test/api/admin/users',
+      'https://a.example.test/api/admin/users',
+      'https://a.example.test/api/admin/auth/methods',
+    ]) {
+      expect((await app.request(url, {}, gateway)).status).toBe(404);
+    }
+    expect(delegated()).toBe(0);
+  });
+
+  it('delegates admin routes on the console host with the admin Env, outside the DR wrapper', async () => {
+    const configured = withAdmin();
+    const { app } = createAwsSamlRuntime({ tenants: [configured] });
+    const api = await app.request('https://admin.example.test/api/admin/users', {}, gateway);
+    expect(await api.text()).toBe('admin-api');
+    const signIn = await app.request(
+      'https://admin.example.test/api/admin/auth/methods',
+      {},
+      gateway
+    );
+    expect(await signIn.text()).toBe('admin-sign-in');
+    expect(vi.mocked(fetchAwsAdminApi).mock.calls[0][1]).toBe(adminEnv);
+    expect(vi.mocked(fetchAwsAdminApi).mock.calls[0][3]).toBe('m0');
+    expect(vi.mocked(fetchAwsAdminSignIn).mock.calls[0][1]).toBe(adminEnv);
+    expect(runSamlDrCoveredOperation).not.toHaveBeenCalled();
+    // Tenant requests still run inside it.
+    const tenantRoute = await app.request('https://a.example.test/api/auth/health', {}, gateway);
+    expect(tenantRoute.status).toBe(200);
+    expect(runSamlDrCoveredOperation).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(runSamlDrCoveredOperation).mock.calls[0][0]).toBe(configured.env);
+  });
+
+  it('serves no tenant route on the console host and no admin route on the tenant host', async () => {
+    const { app } = createAwsSamlRuntime({ tenants: [withAdmin()] });
+    for (const path of ['/health/ready', '/api/auth/health', '/saml/idp/metadata', '/login']) {
+      expect((await app.request(`https://admin.example.test${path}`, {}, gateway)).status).toBe(
+        404
+      );
+    }
+    for (const path of ['/api/admin/users', '/api/admin/auth/methods']) {
+      expect((await app.request(`https://a.example.test${path}`, {}, gateway)).status).toBe(404);
+    }
+    expect(delegated()).toBe(0);
+  });
+
+  it('matches the console host as the URL parser normalises it, and nothing looser', async () => {
+    const { app } = createAwsSamlRuntime({ tenants: [withAdmin()] });
+    // Host names are case-insensitive; the parser lower-cases them before the lookup.
+    expect(
+      (await app.request('https://ADMIN.Example.test/api/admin/users', {}, gateway)).status
+    ).toBe(200);
+    for (const url of [
+      'https://admin.example.test:8443/api/admin/users',
+      'https://admin.example.test./api/admin/users',
+      'http://admin.example.test/api/admin/users',
+      'https://x.admin.example.test/api/admin/users',
+    ]) {
+      expect((await app.request(url, {}, gateway)).status).toBe(404);
+    }
+    expect(
+      (
+        await app.request(
+          'https://a.example.test/api/admin/users',
+          { headers: { 'x-forwarded-host': 'admin.example.test' } },
+          gateway
+        )
+      ).status
+    ).toBe(404);
+    expect(delegated()).toBe(1);
+  });
+
+  it('refuses a console origin on a tenant host', () => {
+    const configured = withAdmin();
+    const admin = configured.admin as AwsAdminRuntime;
+    configured.admin = {
+      ...admin,
+      config: { ...admin.config, origin: 'https://a.example.test' },
+    };
+    expect(() => createAwsSamlRuntime({ tenants: [configured] })).toThrow(
+      'aws_tenant_inventory_invalid'
+    );
   });
 });

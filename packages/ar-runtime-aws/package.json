@@ -35,6 +35,7 @@
   "dependencies": {
     "@authrim/ar-auth": "workspace:*",
     "@authrim/ar-lib-core": "workspace:*",
+    "@authrim/ar-management": "workspace:*",
     "@authrim/ar-saml": "workspace:*",
     "@aws-sdk/client-dynamodb": "3.1152.0",
     "@aws-sdk/client-s3": "3.1152.0",

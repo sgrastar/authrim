@@ -5,7 +5,10 @@
   "private": true,
   "exports": {
     ".": "./src/index.ts",
-    "./aws-admin-api": "./src/aws-admin-api.ts"
+    "./aws-admin-api": {
+      "types": "./src/aws-admin-api.public.d.ts",
+      "default": "./src/aws-admin-api.ts"
+    }
   },
   "scripts": {
     "dev": "wrangler dev --config wrangler.dev.toml 2>/dev/null || wrangler dev",
