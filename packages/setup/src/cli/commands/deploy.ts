@@ -105,7 +105,7 @@ import {
   assertLocalDeploymentCapacity,
   MINIMUM_BUILD_FREE_BYTES,
 } from '../../core/local-deployment-capacity.js';
-import { generateWranglerConfig, toToml, buildResourceIdsFromLock } from '../../core/wrangler.js';
+import { buildResourceIdsFromLock } from '../../core/wrangler.js';
 import { buildWorkerDeploymentResourceIds } from '../../core/deployment-resource-ids.js';
 import {
   compileControlWorkerInventoryFromArtifacts,
@@ -228,7 +228,11 @@ import {
 } from '../../core/control-token-bootstrap-orchestrator.js';
 import { validateSetupDomainInputs } from '../../web/domain-form-state.js';
 import type { SyncAction } from '../../core/wrangler-sync.js';
-import { saveMasterWranglerConfigs } from '../../core/wrangler-sync.js';
+import {
+  BOOTSTRAP_WORKER_COMPONENTS,
+  saveMasterWranglerConfigs,
+  writeBootstrapWorkerConfigs,
+} from '../../core/wrangler-sync.js';
 import { printCliCapabilitySummary } from '../capability-summary.js';
 import {
   emailSendingDomainMessage,
@@ -2882,70 +2886,15 @@ export async function deployCommand(options: DeployCommandOptions): Promise<void
     // the full configs are absent. Recreate it from the same lock projection on every deploy so an
     // interrupted first deployment can resume without accepting a stale binding set.
     if (lock && !options.dryRun && !resumeInitialHandoff) {
-      const controlDir = join(rootDir, 'packages', 'ar-control');
-      if (existsSync(controlDir)) {
-        const resourceIds = buildResourceIdsFromLock(currentLock, config);
-        const bootstrapConfig = generateWranglerConfig(
-          'ar-control',
-          config,
-          resourceIds,
-          workersSubdomain ?? undefined,
-          { includeControlSmokeBindings: false, includeControlCronTriggers: false }
-        );
-        await writePrivateFileAtomically(
-          join(controlDir, 'wrangler.bootstrap.toml'),
-          toToml(bootstrapConfig, env),
-          0o644
-        );
-      }
-      const authDir = join(rootDir, 'packages', 'ar-auth');
-      if (existsSync(authDir)) {
-        const resourceIds = buildResourceIdsFromLock(currentLock, config);
-        const bootstrapConfig = generateWranglerConfig(
-          'ar-auth',
-          config,
-          resourceIds,
-          workersSubdomain ?? undefined,
-          { includeAuthAccountProvisioner: false }
-        );
-        await writePrivateFileAtomically(
-          join(authDir, 'wrangler.bootstrap.toml'),
-          toToml(bootstrapConfig, env),
-          0o644
-        );
-      }
-      const bridgeDir = join(rootDir, 'packages', 'ar-bridge');
-      if (existsSync(bridgeDir)) {
-        const resourceIds = buildResourceIdsFromLock(currentLock, config);
-        const bootstrapConfig = generateWranglerConfig(
-          'ar-bridge',
-          config,
-          resourceIds,
-          workersSubdomain ?? undefined,
-          { includeExternalIdpAccountProvisioner: false }
-        );
-        await writePrivateFileAtomically(
-          join(bridgeDir, 'wrangler.bootstrap.toml'),
-          toToml(bootstrapConfig, env),
-          0o644
-        );
-      }
-      const vcDir = join(rootDir, 'packages', 'ar-vc');
-      if (existsSync(vcDir)) {
-        const resourceIds = buildResourceIdsFromLock(currentLock, config);
-        const bootstrapConfig = generateWranglerConfig(
-          'ar-vc',
-          config,
-          resourceIds,
-          workersSubdomain ?? undefined,
-          { includeAdminCredentialEligibility: false }
-        );
-        await writePrivateFileAtomically(
-          join(vcDir, 'wrangler.bootstrap.toml'),
-          toToml(bootstrapConfig, env),
-          0o644
-        );
-      }
+      await writeBootstrapWorkerConfigs({
+        baseDir,
+        env,
+        packagesDir: join(rootDir, 'packages'),
+        config,
+        resourceIds: buildResourceIdsFromLock(currentLock, config),
+        workersSubdomain: workersSubdomain ?? undefined,
+        components: BOOTSTRAP_WORKER_COMPONENTS,
+      });
     }
 
     // Build packages first (unless skipped or dry-run)

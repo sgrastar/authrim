@@ -89,11 +89,12 @@ import {
   createManagedWorkerDeployTicket,
   hasManagedWorkerDeployGuard,
 } from './managed-worker-deploy.js';
-import { checkWranglerStatus } from './wrangler-sync.js';
+import { BOOTSTRAP_WRANGLER_CONFIG_FILE, checkWranglerStatus } from './wrangler-sync.js';
 import { resolveCfEntry } from './cf-cli.js';
 import {
   CF_BUILD_OUTPUT_DIRECTORY,
   cfPrebuildInvocation,
+  cfBootstrapConfigFile,
   cfWorkerCommandInvocation,
   readCfWorkerDeployDocument,
   removeCfBuildOutput,
@@ -1366,7 +1367,7 @@ const DEPLOYMENT_PRIORITY: readonly WorkerComponent[] = [
   'ar-router',
 ];
 
-const AUTH_BOOTSTRAP_CONFIG_FILE = 'wrangler.bootstrap.toml';
+const AUTH_BOOTSTRAP_CONFIG_FILE = BOOTSTRAP_WRANGLER_CONFIG_FILE;
 const CONTROL_SMOKE_TARGET_COMPONENTS = [
   'ar-lib-core',
   'ar-auth',
@@ -2047,6 +2048,40 @@ async function assertCfWorkerDeployInputs(
   if (failures.length > 0) throw new Error(`cf_worker_deploy_not_ready:${failures.join(',')}`);
 }
 
+/**
+ * The same check for the bootstrap configurations a first deployment uploads before the full
+ * ones: each must have a current cf form, or the deployment stops before its first upload.
+ */
+async function assertCfBootstrapDeployInputs(
+  options: DeployOptions,
+  bootstrapConfigFiles: Readonly<Partial<Record<WorkerComponent, string | undefined>>>
+): Promise<void> {
+  const selected = (Object.entries(bootstrapConfigFiles) as Array<[WorkerComponent, string?]>)
+    .filter((entry): entry is [WorkerComponent, string] => entry[1] !== undefined)
+    .sort(([left], [right]) => left.localeCompare(right));
+  // A dry run writes no bootstrap configuration, so there is nothing to compare.
+  if (selected.length === 0 || options.dryRun) return;
+  if ((await resolveWorkerDeployTool(options)) !== 'cf') return;
+  const failures: string[] = [];
+  for (const [component, configFile] of selected) {
+    try {
+      await readCfWorkerDeployDocument({
+        rootDir: options.rootDir,
+        env: options.env,
+        component,
+        bootstrapConfigFile: cfBootstrapConfigFile(
+          join(options.rootDir, 'packages', component),
+          component,
+          configFile
+        ),
+      });
+    } catch (error) {
+      failures.push(`${error instanceof Error ? error.message : String(error)}:bootstrap`);
+    }
+  }
+  if (failures.length > 0) throw new Error(`cf_worker_deploy_not_ready:${failures.join(',')}`);
+}
+
 /** Start cf for a Worker command, with the pinned version and Setup's defaults for a cf child. */
 function runCfWorkerCommand(
   context: WorkerDeploymentContext,
@@ -2141,11 +2176,13 @@ async function runManagedWranglerBuild<T>(
 ): Promise<T> {
   await assertDeployConfigLockProof(options);
   const tool = await resolveWorkerDeployTool(options);
-  // cf has no `--config`: it always reads the package's own configuration. The bootstrap
-  // configurations of a first deployment are not converted yet.
-  if (tool === 'cf' && options.configFile) {
-    throw new Error(`cf_worker_deploy_config_file_unsupported:${context.component}`);
-  }
+  // cf has no `--config`: it always reads the package's own configuration. The only other file
+  // a deployment selects is the bootstrap configuration, whose cf form Setup staged beside the
+  // master files; anything else is refused here.
+  const cfBootstrap =
+    tool === 'cf'
+      ? cfBootstrapConfigFile(context.packageDir, context.component, options.configFile)
+      : undefined;
   // Wrangler refuses a package that still holds what a cf deployment built there.
   if (tool === 'wrangler') await removeCfBuildOutput(context.packageDir);
   const managedEnvironmentExists = existsSync(
@@ -2171,6 +2208,7 @@ async function runManagedWranglerBuild<T>(
             env: options.env,
             component: context.component,
             packageDir: context.packageDir,
+            ...(cfBootstrap === undefined ? {} : { bootstrapConfigFile: cfBootstrap }),
             vars: getVarOverrides(context.component, options),
           })
         ).configFile
@@ -4091,6 +4129,12 @@ async function deployAllUntimed(
   const authBootstrapConfig = initialAuthBootstrapConfig(options, components, strategy);
   const bridgeBootstrapConfig = initialBridgeBootstrapConfig(options, components, strategy);
   const vcBootstrapConfig = initialVcBootstrapConfig(options, components, strategy);
+  await assertCfBootstrapDeployInputs(options, {
+    'ar-control': controlBootstrapConfig,
+    'ar-auth': authBootstrapConfig,
+    'ar-bridge': bridgeBootstrapConfig,
+    'ar-vc': vcBootstrapConfig,
+  });
   const throttle = makeThrottle(options);
 
   options.onProgress?.('Starting Authrim deployment...\n');

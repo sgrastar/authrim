@@ -12,14 +12,13 @@
  * command, from the master copy generated with the master `wrangler.toml`; the caller holds the
  * workspace deploy-config lock, as it does for the package's `wrangler.toml`.
  *
- * Not covered yet: the UI Workers, and a deployment from another configuration file (the
- * bootstrap configurations of a first deployment). Both keep using Wrangler, so only an
- * environment that is already deployed can be switched.
+ * A first deployment uploads some Workers from a bootstrap configuration first. Setup keeps the
+ * cf form of that one beside the master files too; no other configuration file can be selected.
  */
 import { existsSync } from 'node:fs';
 import { mkdir, readFile, rm, symlink } from 'node:fs/promises';
 import { createRequire } from 'node:module';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { cfChildEnv, resolveCfEntry } from './cf-cli.js';
 import {
   CF_CONFIG_LOADER_SOURCE,
@@ -42,6 +41,9 @@ import { CORE_WORKER_COMPONENTS, getWorkerName, type WorkerComponent } from './n
 import { getEnvironmentPaths } from './paths.js';
 import type { UiWorkersWranglerOptions } from './wrangler.js';
 import {
+  BOOTSTRAP_WORKER_COMPONENTS,
+  BOOTSTRAP_WRANGLER_CONFIG_FILE,
+  getMasterCfBootstrapConfigPath,
   getMasterCfConfigPath,
   getMasterWranglerPath,
   writeWranglerFileAtomically,
@@ -73,6 +75,32 @@ export interface CfWorkerDeployInput {
   rootDir: string;
   env: string;
   component: WorkerComponent;
+  /**
+   * Deploy the Worker's bootstrap configuration (a first deployment, before the targets of some
+   * bindings exist) instead of its full one: the `wrangler.bootstrap.toml` of its package.
+   */
+  bootstrapConfigFile?: string;
+}
+
+/**
+ * The bootstrap configuration a deployment selected with `configFile`, for cf. cf has no
+ * `--config`, so only the file Setup itself writes for a first deployment can be honoured: its cf
+ * form is kept beside the master files. Any other file is refused.
+ */
+export function cfBootstrapConfigFile(
+  packageDir: string,
+  component: WorkerComponent,
+  configFile: string | undefined
+): string | undefined {
+  if (configFile === undefined) return undefined;
+  const selected = resolve(packageDir, configFile);
+  if (
+    selected !== resolve(packageDir, BOOTSTRAP_WRANGLER_CONFIG_FILE) ||
+    !(BOOTSTRAP_WORKER_COMPONENTS as readonly WorkerComponent[]).includes(component)
+  ) {
+    throw new Error(`cf_worker_deploy_config_file_unsupported:${component}`);
+  }
+  return selected;
 }
 
 async function readMasterFile(path: string): Promise<string | undefined> {
@@ -86,16 +114,24 @@ async function readMasterFile(path: string): Promise<string | undefined> {
 
 /**
  * The master cf document of a Worker, checked against the master `wrangler.toml` it must have been
- * generated with. Reads only; throws before anything is written or deployed.
+ * generated with (for a bootstrap deployment: the bootstrap document, against the package's
+ * `wrangler.bootstrap.toml`). Reads only; throws before anything is written or deployed.
  */
 export async function readCfWorkerDeployDocument(
   input: CfWorkerDeployInput
 ): Promise<CfProjectConfig> {
   const envPaths = getEnvironmentPaths({ baseDir: input.rootDir, env: input.env });
-  const [wranglerToml, document] = await Promise.all([
-    readMasterFile(getMasterWranglerPath(envPaths, input.component)),
-    readMasterFile(getMasterCfConfigPath(envPaths, input.component)),
-  ]);
+  const [wranglerToml, document] = await Promise.all(
+    input.bootstrapConfigFile === undefined
+      ? [
+          readMasterFile(getMasterWranglerPath(envPaths, input.component)),
+          readMasterFile(getMasterCfConfigPath(envPaths, input.component)),
+        ]
+      : [
+          readMasterFile(input.bootstrapConfigFile),
+          readMasterFile(getMasterCfBootstrapConfigPath(envPaths, input.component)),
+        ]
+  );
   // Missing: the settings hold something cf cannot express, or an older Setup generated them.
   if (wranglerToml === undefined || document === undefined) {
     throw new Error(`cf_worker_config_missing:${input.component}`);
@@ -358,9 +394,9 @@ export interface WorkerDeployToolSwitch {
  * Record which CLI deploys an environment's Workers. Deploys nothing: the next deployment
  * uses the recorded CLI.
  *
- * Only an environment that is already deployed can switch to cf (a first deployment uses
- * configurations cf cannot be given yet). Switching back is recorded as asked, but Cloudflare
- * refuses a `wrangler.toml` deployment of a Worker with Durable Objects that cf has deployed.
+ * An environment that is not deployed yet can be recorded too: its first deployment then uses
+ * cf from the start. Switching back is recorded as asked, but Cloudflare refuses a
+ * `wrangler.toml` deployment of a Worker with Durable Objects that cf has deployed.
  */
 export async function switchWorkerDeployTool(input: {
   baseDir: string;
@@ -384,8 +420,6 @@ export async function switchWorkerDeployTool(input: {
       if (input.tool === 'cf') {
         // The environment name becomes the mode cf selects the settings with.
         cfEnvironmentConfigFileName(input.env);
-        if (deployed.length === 0)
-          throw new Error(`cf_worker_deploy_requires_deployed_environment:${input.env}`);
         resolveCfEntry();
       }
       const notReady: WorkerDeployToolSwitch['notReady'] = [];

@@ -28,13 +28,14 @@ const ownership: WorkerScriptOwnershipGuard = {
 const MIGRATIONS_TOML =
   '[[migrations]]\ntag = "v1"\nnew_sqlite_classes = [\n  "SessionStore",\n]\n';
 const COMPONENTS = ['ar-lib-core', 'ar-token'] as const;
+type DeployComponent = Parameters<typeof deployAllCore>[1][number];
 const tempDirs: string[] = [];
 
 /** One Worker that owns Durable Objects (always deployed directly) and one that is staged. */
-function createRoot(): string {
+function createRoot(components: readonly string[] = COMPONENTS): string {
   const dir = mkdtempSync(join(tmpdir(), 'authrim-cf-deploy-test-'));
   tempDirs.push(dir);
-  for (const component of COMPONENTS) {
+  for (const component of components) {
     const packageDir = join(dir, 'packages', component);
     mkdirSync(packageDir, { recursive: true });
     writeFileSync(
@@ -158,7 +159,8 @@ async function deployAll(
   prepare: (rootDir: string) => void = (dir) => {
     writeCfMasters(dir);
     recordWorkerDeployTool(dir, 'cf');
-  }
+  },
+  components: readonly DeployComponent[] = COMPONENTS
 ) {
   await writeDeploymentArchiveFixture(rootDir, 'test');
   prepare(rootDir);
@@ -185,7 +187,7 @@ async function deployAll(
         retryDelayMs: 1,
         ...overrides,
       },
-      [...COMPONENTS]
+      [...components]
     );
   } finally {
     await ownershipLock.release();
@@ -369,5 +371,174 @@ describe('deploying the core Workers of an environment switched to cf', () => {
     expect(summary.successCount).toBe(0);
     expect(summary.results[0]?.error).toContain('cf_worker_deploy_config_file_unsupported');
     expect(calls).toEqual([]);
+  });
+
+  describe('a first deployment', () => {
+    const FULL =
+      'name = "test-ar-control"\n\n[[services]]\nbinding = "SMOKE_AR_AUTH"\nservice = "test-ar-auth"\n';
+    const BOOTSTRAP = 'name = "test-ar-control"\n';
+    const SECRETS = {
+      RUNTIME_REGISTRY_SIGNING_JWK_SLOT_A: '{"kty":"OKP"}',
+      TENANT_RUNTIME_REGISTRY_SIGNING_KEY_ID: 'registry-key',
+      SMOKE_RPC_SIGNING_JWK_SLOT_A: '{"kty":"OKP"}',
+    };
+
+    function createControlRoot(): string {
+      const rootDir = createRoot(['ar-control']);
+      const packageDir = join(rootDir, 'packages', 'ar-control');
+      writeFileSync(join(packageDir, 'wrangler.toml'), FULL);
+      writeFileSync(join(packageDir, 'wrangler.bootstrap.toml'), BOOTSTRAP);
+      return rootDir;
+    }
+
+    /** What generating the bootstrap configuration leaves beside the master files. */
+    function writeBootstrapMaster(rootDir: string, digestOf = BOOTSTRAP): void {
+      writeFileSync(
+        join(rootDir, '.authrim', 'test', 'wrangler', 'ar-control.bootstrap.cf.json'),
+        JSON.stringify({
+          worker: {
+            name: 'test-ar-control',
+            env: { BOOTSTRAP: { type: 'text', value: 'b' } },
+          },
+          generatedFrom: { wranglerTomlSha256: cfConfigSourceDigest(digestOf) },
+        })
+      );
+    }
+
+    const deployControl = (rootDir: string, prepare: (dir: string) => void) =>
+      deployAll(
+        rootDir,
+        {
+          deploymentStrategy: 'direct',
+          existingComponents: [],
+          automaticProvisioning: false,
+          deferInitialControlSmokeBindingRestore: true,
+          secrets: SECRETS,
+        },
+        (dir) => {
+          writeCfMasters(dir, ['ar-control']);
+          recordWorkerDeployTool(dir, 'cf');
+          prepare(dir);
+        },
+        ['ar-control']
+      );
+
+    it('uploads the bootstrap configuration with cf', async () => {
+      const rootDir = createControlRoot();
+      const calls: Call[] = [];
+      installExecaMock(calls);
+
+      const summary = await deployControl(rootDir, writeBootstrapMaster);
+
+      expect(summary.results.map((result) => [result.component, result.error])).toEqual([
+        ['ar-control', undefined],
+      ]);
+      // The Worker does not exist yet, so its secrets go in with the upload.
+      expect(calls.map((call) => `${call.program} | ${call.command}`)).toEqual([
+        expect.stringMatching(
+          /^cf \| deploy --mode test --provision=false --secrets-file \S+secrets\.json$/u
+        ),
+      ]);
+      // The bootstrap document, not the full one whose bindings have no target yet.
+      expect(calls[0]?.document?.worker.env).toEqual({ BOOTSTRAP: { type: 'text', value: 'b' } });
+    });
+
+    it('uploads a Worker from its bootstrap settings, then again from its full ones', async () => {
+      // Deploying Management brings the Workers that call it along.
+      const selected = [
+        'ar-auth',
+        'ar-management',
+        'ar-plugin-runner',
+        'ar-bridge',
+        'ar-vc',
+      ] as const;
+      const rootDir = createRoot(selected);
+      const authDir = join(rootDir, 'packages', 'ar-auth');
+      writeFileSync(
+        join(authDir, 'wrangler.toml'),
+        'name = "test-ar-auth"\n\n[[services]]\nbinding = "ACCOUNT_PROVISIONER"\nservice = "test-ar-management"\n'
+      );
+      writeFileSync(join(authDir, 'wrangler.bootstrap.toml'), 'name = "test-ar-auth"\n');
+      const calls: Call[] = [];
+      installExecaMock(calls);
+
+      const summary = await deployAll(
+        rootDir,
+        {
+          deploymentStrategy: 'direct',
+          existingComponents: ['ar-control', 'ar-lib-core'],
+          // Neither Worker exists yet, so the secrets they require go in with their upload.
+          secrets: {
+            OBJECT_ENCRYPTION_ROOT_KEY: 'c'.repeat(64),
+            LOG_ARCHIVE_CONTENT_HMAC_KEY: 'd'.repeat(64),
+            LOG_ARCHIVE_ROOT_KEYRING: JSON.stringify({
+              schema_version: 1,
+              current_version: 1,
+              roots: { '1': 'c'.repeat(64) },
+            }),
+            LOG_ARCHIVE_CATALOG_READ_TOKEN: 'fixture-read-token',
+            LOG_ARCHIVE_CATALOG_WRITE_TOKEN: 'fixture-write-token',
+          },
+        },
+        (dir) => {
+          writeCfMasters(dir, selected);
+          recordWorkerDeployTool(dir, 'cf');
+          writeFileSync(
+            join(dir, '.authrim', 'test', 'wrangler', 'ar-auth.bootstrap.cf.json'),
+            JSON.stringify({
+              worker: { name: 'test-ar-auth', env: { BOOTSTRAP: { type: 'text', value: 'b' } } },
+              generatedFrom: {
+                // The archive fixture adds its variables to the file, as a generation would.
+                wranglerTomlSha256: cfConfigSourceDigest(
+                  readFileSync(join(authDir, 'wrangler.bootstrap.toml'), 'utf8')
+                ),
+              },
+            })
+          );
+        },
+        selected
+      );
+
+      expect(summary.results.filter((result) => result.error !== undefined)).toEqual([]);
+      // Every cf command of a Worker reads the one `cloudflare.test.json` of its package, so
+      // which settings it holds when the command runs is what decides the upload.
+      const uploads = calls
+        .filter(
+          (call) =>
+            call.command.startsWith('deploy ') &&
+            (call.component === 'ar-auth' || call.component === 'ar-management')
+        )
+        .map(
+          (call) => `${call.component}: ${Object.keys(call.document?.worker.env ?? {}).join(',')}`
+        );
+      expect(uploads).toEqual([
+        'ar-auth: BOOTSTRAP',
+        'ar-management: GENERATED',
+        'ar-auth: GENERATED',
+      ]);
+      expect(calls.every((call) => call.program === 'cf')).toBe(true);
+    });
+
+    it('stops before the first upload when the bootstrap configuration has no cf form', async () => {
+      const rootDir = createControlRoot();
+      const calls: Call[] = [];
+      installExecaMock(calls);
+
+      await expect(deployControl(rootDir, () => undefined)).rejects.toThrow(
+        'cf_worker_deploy_not_ready:cf_worker_config_missing:ar-control:bootstrap'
+      );
+      expect(calls).toEqual([]);
+    });
+
+    it('stops when the cf form was made from another bootstrap configuration', async () => {
+      const rootDir = createControlRoot();
+      const calls: Call[] = [];
+      installExecaMock(calls);
+
+      await expect(
+        deployControl(rootDir, (dir) => writeBootstrapMaster(dir, `${BOOTSTRAP}# older\n`))
+      ).rejects.toThrow('cf_worker_deploy_not_ready:cf_worker_config_stale:ar-control:bootstrap');
+      expect(calls).toEqual([]);
+    });
   });
 });

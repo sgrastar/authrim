@@ -200,11 +200,11 @@ import {
   recoverLegacyPreBundleEmailSecrets,
   stagePendingEmailSecrets,
 } from '../core/pending-email-secrets.js';
-import { bootstrapWranglerOptions, generateWranglerConfig, toToml } from '../core/wrangler.js';
 import {
   checkWranglerStatus,
   saveMasterWranglerConfigs,
   syncWranglerConfigs,
+  writeBootstrapWorkerConfigs,
 } from '../core/wrangler-sync.js';
 import { buildWorkerDeploymentResourceIds } from '../core/deployment-resource-ids.js';
 import { refreshWorkerDeploymentArtifacts } from '../core/worker-deployment-artifacts.js';
@@ -4841,31 +4841,15 @@ export function createApiRoutes(): Hono {
 
         // Bootstrap configs are bounded deploy artifacts and are regenerated for the target
         // environment on every deploy while the workspace lock is held.
-        for (const component of enabledComponents) {
-          const componentDir = join(rootDir, 'packages', component);
-          if (!existsSync(componentDir)) {
-            continue;
-          }
-          if (
-            component === 'ar-control' ||
-            component === 'ar-auth' ||
-            component === 'ar-bridge' ||
-            component === 'ar-vc'
-          ) {
-            const bootstrapConfig = generateWranglerConfig(
-              component,
-              config,
-              resourceIds,
-              workersSubdomain ?? undefined,
-              bootstrapWranglerOptions(component)
-            );
-            await writePrivateFileAtomically(
-              join(componentDir, 'wrangler.bootstrap.toml'),
-              toToml(bootstrapConfig, env),
-              0o644
-            );
-          }
-        }
+        await writeBootstrapWorkerConfigs({
+          baseDir: rootDir,
+          env,
+          packagesDir: join(rootDir, 'packages'),
+          config,
+          resourceIds,
+          workersSubdomain: workersSubdomain ?? undefined,
+          components: [...enabledComponents],
+        });
 
         addProgress('Wrangler configs generated!');
 
@@ -5850,31 +5834,15 @@ export function createApiRoutes(): Hono {
               throw new Error(`wrangler_config_sync_failed:${syncResult.errors.join(',')}`);
             }
 
-            for (const component of enabledForValidation) {
-              const componentDir = join(resolve(rootDir), 'packages', component);
-              if (!existsSync(componentDir)) {
-                continue;
-              }
-              if (
-                component === 'ar-control' ||
-                component === 'ar-auth' ||
-                component === 'ar-bridge' ||
-                component === 'ar-vc'
-              ) {
-                const bootstrapConfig = generateWranglerConfig(
-                  component,
-                  config,
-                  lockResourceIds,
-                  workersSubdomain ?? undefined,
-                  bootstrapWranglerOptions(component)
-                );
-                await writePrivateFileAtomically(
-                  join(componentDir, 'wrangler.bootstrap.toml'),
-                  toToml(bootstrapConfig, env),
-                  0o644
-                );
-              }
-            }
+            await writeBootstrapWorkerConfigs({
+              baseDir,
+              env,
+              packagesDir: join(resolve(rootDir), 'packages'),
+              config,
+              resourceIds: lockResourceIds,
+              workersSubdomain: workersSubdomain ?? undefined,
+              components: enabledForValidation,
+            });
 
             const inventory = await compileControlWorkerInventoryFromArtifacts({
               baseDir: resolvedRootDir,
