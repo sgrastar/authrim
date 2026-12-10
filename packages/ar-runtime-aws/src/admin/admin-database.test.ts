@@ -1,0 +1,99 @@
+import { types as pgTypes } from 'pg';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+const created = vi.hoisted(() => [] as Array<Record<string, unknown>>);
+
+vi.mock('pg', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('pg')>();
+  class FakeClient {
+    constructor(readonly config: Record<string, unknown>) {
+      created.push(config);
+    }
+    async connect() {}
+    async query() {
+      return { rows: [{ n: 1 }], rowCount: 1 };
+    }
+    async end() {}
+  }
+  return { ...actual, Client: FakeClient, Pool: actual.Pool };
+});
+
+import { boundedClient } from '../startup/load-activated-tenant';
+import { createAwsAdminDatabaseAdapter, createAwsAdminTypeParsers } from './admin-database';
+
+describe('createAwsAdminTypeParsers', () => {
+  const parsers = createAwsAdminTypeParsers();
+
+  it('parses int8 text to a number', () => {
+    expect(parsers.getTypeParser(20, 'text')('42')).toBe(42);
+    expect(parsers.getTypeParser(20)('-9007199254740991')).toBe(-9007199254740991);
+  });
+
+  it('refuses an int8 that is not a safe integer', () => {
+    expect(() => parsers.getTypeParser(20, 'text')('9007199254740993')).toThrow(
+      'admin_database_unsafe_integer'
+    );
+  });
+
+  it('parses int8 arrays element by element, keeping NULL', () => {
+    expect(parsers.getTypeParser(1016, 'text')('{1,NULL,3}')).toEqual([1, null, 3]);
+    expect(() => parsers.getTypeParser(1016, 'text')('{9007199254740993}')).toThrow(
+      'admin_database_unsafe_integer'
+    );
+  });
+
+  it('keeps the nesting and the NULLs of a multi-dimensional int8 array', () => {
+    const parse = parsers.getTypeParser(1016, 'text');
+    expect(parse('{{NULL}}')).toEqual([[null]]);
+    expect(parse('{{1},{2}}')).toEqual([[1], [2]]);
+    expect(parse('{{1,2},{3,-4}}')).toEqual([
+      [1, 2],
+      [3, -4],
+    ]);
+    expect(parse('{}')).toEqual([]);
+    expect(() => parse('{{1},{9007199254740993}}')).toThrow('admin_database_unsafe_integer');
+  });
+
+  it('parses negative values and both safe-integer bounds', () => {
+    const parse = parsers.getTypeParser(20, 'text');
+    expect(parse('-5')).toBe(-5);
+    expect(parse('9007199254740991')).toBe(Number.MAX_SAFE_INTEGER);
+    expect(parse('-9007199254740991')).toBe(Number.MIN_SAFE_INTEGER);
+    expect(() => parse('-9007199254740992')).toThrow('admin_database_unsafe_integer');
+  });
+
+  it('leaves every other type to the default parser', () => {
+    for (const oid of [16, 23, 25, 1114, 1184, 1700]) {
+      expect(parsers.getTypeParser(oid, 'text')).toBe(pgTypes.getTypeParser(oid, 'text'));
+    }
+    expect(parsers.getTypeParser(20, 'binary')).toBe(pgTypes.getTypeParser(20, 'binary'));
+  });
+});
+
+describe('connections', () => {
+  beforeEach(() => {
+    created.length = 0;
+  });
+
+  it('only the admin factory gets its own type parsers; the existing path keeps strings', async () => {
+    await boundedClient('postgres://u:p@h/db?sslmode=verify-full').connect();
+    expect(created[0]).not.toHaveProperty('types');
+    expect(created[0]).toMatchObject({ connectionTimeoutMillis: 5_000 });
+
+    const adapter = createAwsAdminDatabaseAdapter('postgres://u:p@h/db?sslmode=verify-full');
+    await adapter.queryOne('SELECT 1');
+    const config = created[1];
+    expect(config).toMatchObject({
+      connectionString: 'postgres://u:p@h/db?sslmode=verify-full',
+      connectionTimeoutMillis: 5_000,
+    });
+    const types = config.types as { getTypeParser(oid: number): (v: string) => unknown };
+    expect(types.getTypeParser(20)('7')).toBe(7);
+    // No process-wide change: the default pg parser still yields strings.
+    const defaultParser: (value: string) => unknown = pgTypes.getTypeParser(20, 'text') as (
+      value: string
+    ) => unknown;
+    expect(defaultParser('7')).toBe('7');
+    await adapter.close();
+  });
+});
