@@ -32,6 +32,7 @@ import {
   type AwsSelectedAuthStateEvidence,
 } from '../import/selected-auth-state';
 import type { AwsTenantRuntime } from '../http-runtime';
+import type { AwsAdminApiConfig } from '../admin/admin-api-config';
 import { verifyActivatedDatabaseRows } from './live-database-verification';
 
 export interface LoadActivatedAwsSamlTenantInput {
@@ -50,6 +51,15 @@ export interface LoadActivatedAwsSamlTenantInput {
   allocationScope: 'shared_pool' | 'tenant_exclusive';
   awsFlowRuntimeHmacSecret: string;
   awsLookupReadKeys: readonly LookupBlindIndexKey[];
+  /**
+   * The deployment's Admin API opt-in with its secrets. Deployment configuration like
+   * replicationWriter, so not part of the activation evidence. Absent means no Admin API.
+   */
+  adminApi?: {
+    config: AwsAdminApiConfig;
+    adminDatabaseUrl: string;
+    loggingCursorHmacSecret: string;
+  };
 }
 
 function invalid(): never {
@@ -289,7 +299,19 @@ async function load(
       ...awsRuntimeUiConfigurationEvidence(plan.destinationUi),
       awsLookupReadKeys: plan.awsLookupReadKeys,
       assertSnapshotReady,
+      ...(plan.adminApi === undefined
+        ? {}
+        : {
+            adminApi: {
+              ...plan.adminApi,
+              coreDatabaseUrl: plan.core.connectionString,
+              piiDatabaseUrl: plan.pii.connectionString,
+            },
+          }),
     });
+    // The admin connections (opened on first admin use) close with the tenant's own.
+    const admin = runtime.admin;
+    if (admin) cleanup.push(() => admin.close());
     await runtime.assertReady();
     await backup.close();
     return { runtime, authState: authenticationState.evidence, close };

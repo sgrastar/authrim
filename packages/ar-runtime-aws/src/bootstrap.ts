@@ -30,10 +30,21 @@ import type { PersistentNameIDStore } from './storage/state-ports';
 import { assertPasskeyOnlySamlFlowReady } from './ui/passkey-flow-profile';
 import { assertAwsEventPolicyReady, createAwsEventRuntimePorts } from './event-runtime';
 import { normalizeAwsRuntimeUiConfig, type AwsRuntimeUiConfig } from './ui/runtime-ui-config';
+import { createAwsAdminRuntime } from './admin/admin-env';
+import type { AwsAdminApiConfig } from './admin/admin-api-config';
 
 /** Read-only copies of the operator-verified Settings and legacy configuration KV keys. */
 export interface AwsSnapshotKeyReader {
   get(key: string): Promise<string | null>;
+}
+
+/** The deployment's `adminApi` opt-in with the secrets it needs; see admin/admin-env.ts. */
+export interface AwsTenantAdminApiInput {
+  config: AwsAdminApiConfig;
+  adminDatabaseUrl: string;
+  coreDatabaseUrl: string;
+  piiDatabaseUrl: string;
+  loggingCursorHmacSecret: string;
 }
 
 export interface CreateAwsSamlTenantInput {
@@ -64,6 +75,8 @@ export interface CreateAwsSamlTenantInput {
   flowRuntimeHmacSecret: string;
   /** Verifies provenance, consistency boundary, freshness, and route/key generation of the import. */
   assertSnapshotReady(this: void): Promise<void>;
+  /** Absent: no admin composition at all. */
+  adminApi?: AwsTenantAdminApiInput;
 }
 
 const FLOW_FLAGS = [
@@ -306,11 +319,24 @@ export function createAwsSamlTenant(input: CreateAwsSamlTenantInput): AwsTenantR
     KV: createPersistentRuntimeKV(input, stores.persistentNameIDs),
   } as unknown as Env;
 
+  // A separate, lazily built Env for Admin API requests; the tenant Env above is not touched.
+  const admin =
+    input.adminApi === undefined
+      ? undefined
+      : createAwsAdminRuntime({
+          ...input.adminApi,
+          tenantEnv: env,
+          tenantId: input.tenantId,
+          inventory: input.inventory,
+          state,
+        });
+
   return {
     tenantId: input.tenantId,
     origin: input.origin,
     ui: uiConfig,
     env,
+    ...(admin === undefined ? {} : { admin }),
     async assertReady() {
       await input.assertSnapshotReady();
       await assertAwsRuntimeSchemaReady(input.stateDb);

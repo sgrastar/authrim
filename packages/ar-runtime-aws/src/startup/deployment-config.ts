@@ -1,5 +1,6 @@
 import { normalizeAwsRuntimeUiConfig, type AwsRuntimeUiConfig } from '../ui/runtime-ui-config';
 import { normalizeAwsAuthStateConfig, type AwsAuthStateConfig } from '../storage/auth-state-config';
+import { normalizeAwsAdminApiConfig, type AwsAdminApiConfig } from '../admin/admin-api-config';
 import type { OpenVerifiedTenantBackupV2Input } from '../import/backup-reader';
 import type { AwsRestoreActivationEvidence } from '../import/restore-coordinator';
 import type { LoadActivatedAwsSamlTenantInput } from './load-activated-tenant';
@@ -33,6 +34,8 @@ export interface AwsSamlDeploymentManifest {
   destinationUi?: AwsRuntimeUiConfig;
   authState?: AwsAuthStateConfig;
   replicationWriter?: ReplicationWriterConfiguration;
+  /** Absent: no Admin API. Present: also needs adminDatabaseUrl and loggingCursorHmacSecret. */
+  adminApi?: AwsAdminApiConfig;
   spEntityIds: readonly string[];
   allocationScope: LoadActivatedAwsSamlTenantInput['allocationScope'];
 }
@@ -51,6 +54,11 @@ export interface AwsSamlDeploymentSecrets {
    */
   adminDatabaseUrl?: string;
   adminDatabaseOwnerUrl?: string;
+  /**
+   * The Admin API's opaque cursor HMAC secret (Cloudflare: LOGGING_CURSOR_HMAC_SECRET from setup's
+   * generated keys). Required when the manifest sets adminApi; never derived from another secret.
+   */
+  loggingCursorHmacSecret?: string;
   flowHmacSecret: string;
   lookupReadKeys: LoadActivatedAwsSamlTenantInput['awsLookupReadKeys'];
   replicationWriterSecret?: string;
@@ -192,8 +200,18 @@ export function parseAwsSamlDeploymentSecrets(
       'lookupReadKeys',
       ...(Object.hasOwn(value, 'adminDatabaseUrl') ? ['adminDatabaseUrl'] : []),
       ...(Object.hasOwn(value, 'adminDatabaseOwnerUrl') ? ['adminDatabaseOwnerUrl'] : []),
+      ...(Object.hasOwn(value, 'loggingCursorHmacSecret') ? ['loggingCursorHmacSecret'] : []),
       ...(Object.hasOwn(value, 'replicationWriterSecret') ? ['replicationWriterSecret'] : []),
     ]);
+    // The same shape setup generates for LOGGING_CURSOR_HMAC_SECRET (base64url, 32+ characters).
+    if (
+      Object.hasOwn(value, 'loggingCursorHmacSecret') &&
+      (typeof value.loggingCursorHmacSecret !== 'string' ||
+        value.loggingCursorHmacSecret.length < 32 ||
+        value.loggingCursorHmacSecret.length > 4096 ||
+        !/^[A-Za-z0-9_-]+$/u.test(value.loggingCursorHmacSecret))
+    )
+      invalid();
     if (Object.hasOwn(value, 'replicationWriterSecret'))
       assertReplicationSecret(value.replicationWriterSecret);
     if (
@@ -253,7 +271,10 @@ export function parseAwsSamlDeploymentManifest(raw: string): AwsSamlDeploymentMa
       ...(Object.hasOwn(value, 'destinationUi') ? ['destinationUi'] : []),
       ...(Object.hasOwn(value, 'authState') ? ['authState'] : []),
       ...(Object.hasOwn(value, 'replicationWriter') ? ['replicationWriter'] : []),
+      ...(Object.hasOwn(value, 'adminApi') ? ['adminApi'] : []),
     ]);
+    if (Object.hasOwn(value, 'adminApi'))
+      value.adminApi = normalizeAwsAdminApiConfig(value.adminApi);
     if (Object.hasOwn(value, 'replicationWriter')) {
       value.replicationWriter = parseReplicationWriterConfiguration(
         JSON.stringify(value.replicationWriter)

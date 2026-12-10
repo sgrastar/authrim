@@ -582,5 +582,6 @@ export async function assembleAwsSamlTenantFromBackup(
     consentIpSalt: input.supplement.consentIpSalt,
     flowRuntimeHmacSecret: input.awsFlowRuntimeHmacSecret,
     assertSnapshotReady: () => input.assertSnapshotReady(),
+    ...(input.adminApi === undefined ? {} : { adminApi: input.adminApi }),
   });
 }

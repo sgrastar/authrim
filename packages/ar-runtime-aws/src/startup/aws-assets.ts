@@ -7,6 +7,7 @@ import { GetObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import { GetSecretValueCommand, SecretsManagerClient } from '@aws-sdk/client-secrets-manager';
 import { canonicalRestoreJson } from '../import/restore-evidence';
 import { normalizeAwsAuthStateConfig } from '../storage/auth-state-config';
+import { assertAwsAdminApiDeployment } from '../admin/admin-api-config';
 import {
   loadActivatedAwsSamlTenant,
   type LoadActivatedAwsSamlTenantInput,
@@ -231,6 +232,7 @@ export async function loadAwsSamlDeployment(input: {
       (config.replicationWriterSecret === undefined)
     )
       invalid();
+    assertAwsAdminApiDeployment(manifest.adminApi, config, location.issuerOrigin);
     directory = await mkdtemp(join(await realpath(tmpdir()), 'authrim-aws-startup-'));
     const partPaths: string[] = [];
     for (let index = 0; index < manifest.backup.parts.length; index++) {
@@ -263,6 +265,16 @@ export async function loadAwsSamlDeployment(input: {
       ...(manifest.authState === undefined ? {} : { authState: manifest.authState }),
       awsFlowRuntimeHmacSecret: config.flowHmacSecret,
       awsLookupReadKeys: config.lookupReadKeys,
+      ...(manifest.adminApi === undefined
+        ? {}
+        : {
+            adminApi: {
+              config: manifest.adminApi,
+              // Present: assertAwsAdminApiDeployment above refused the deployment otherwise.
+              adminDatabaseUrl: config.adminDatabaseUrl as string,
+              loggingCursorHmacSecret: config.loggingCursorHmacSecret as string,
+            },
+          }),
     };
     loaded = await (input.loadTenant ?? loadActivatedAwsSamlTenant)(tenantInput);
     if (manifest.replicationWriter !== undefined) {
