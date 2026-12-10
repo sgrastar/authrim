@@ -61,6 +61,11 @@ Parameters:
     Default: disabled
     AllowedValues: [disabled, enabled]
     Description: Opt-in separate Admin database and role (admin suffix); set only on a new InitializationId.
+  AdminDatabaseProfile:
+    Type: String
+    Default: read_only
+    AllowedValues: [read_only, read_write]
+    Description: Rights of the Admin runtime role (admin_runtime suffix); read_only allows only sign-in writes. Used only with AdminDatabase enabled.
   JobPermissionsBoundaryArn:
     Type: String
     AllowedPattern: '^arn:(aws|aws-cn|aws-us-gov):iam::[0-9]{12}:policy/authrim-dr/boundary/[A-Za-z0-9+=,.@_-]+$'
@@ -111,6 +116,9 @@ Conditions:
           - ''
   HasBrowserSpSecret: !Not [!Equals [!Ref BrowserSpSecretArn, '']]
   HasAdminDatabase: !Equals [!Ref AdminDatabase, enabled]
+  HasAdminReadWrite: !And
+    - !Condition HasAdminDatabase
+    - !Equals [!Ref AdminDatabaseProfile, read_write]
 Resources:
   RuntimeSecret:
     Type: AWS::SecretsManager::Secret
@@ -281,6 +289,8 @@ Resources:
             - !Ref BrowserSpSecretArn
             - !Ref 'AWS::NoValue'
           AUTHRIM_AWS_ADMIN_DATABASE: !If [HasAdminDatabase, enabled, !Ref 'AWS::NoValue']
+          AUTHRIM_AWS_ADMIN_DATABASE_PROFILE:
+            !If [HasAdminReadWrite, read_write, !Ref 'AWS::NoValue']
           AUTHRIM_AWS_RUNTIME_SECRET_ARN: !Ref RuntimeSecret
           AUTHRIM_AWS_INITIALIZATION_ID: !Ref InitializationId
           AUTHRIM_AWS_DATABASE_PREFIX: !Ref DatabasePrefix
