@@ -1,8 +1,10 @@
 import {
   assertControlPlaneRecordIsSecretFree,
   readReleaseMigrationRolloutStatus,
+  resolveAdminApiMode,
   type ControlReadPort,
   type ControlReleaseRolloutStatus,
+  type Env,
 } from '@authrim/ar-lib-core';
 
 /** The environment id pattern Control's RPC entry accepts from its callers. */
@@ -30,5 +32,33 @@ export function createLocalControlReadPort(options: {
       assertControlPlaneRecordIsSecretFree(result);
       return result;
     },
+  };
+}
+
+/** A Control database with no rollout recorded: every read finds nothing. */
+const EMPTY_CONTROL_DATABASE: ControlReadPort = {
+  queryOne: () => Promise.resolve(null),
+  query: () => Promise.resolve([]),
+};
+
+/**
+ * The Control read surface for a deployment that has no Control database yet. It answers what the
+ * shared read answers for empty rollout tables: no release is being rolled out.
+ *
+ * That answer lets administrative writes through the release rollout fence, so it is only safe
+ * where the Admin API takes no writes at all. It can therefore only be built for a read-only
+ * deployment (`ADMIN_API_MODE=read_only`); anywhere else it throws, and the composition must use
+ * `createLocalControlReadPort` over a real Control database.
+ */
+export function createNoRolloutControlReadPort(options: {
+  env: Pick<Env, 'ADMIN_API_MODE'>;
+}): LocalControlReadPort {
+  if (resolveAdminApiMode(options.env) !== 'read_only') {
+    throw new Error('local_control_no_rollout_requires_read_only_admin_api');
+  }
+  return {
+    // The environment id only selects rows, and there are none to select.
+    getReleaseMigrationRolloutStatus: () =>
+      readReleaseMigrationRolloutStatus(EMPTY_CONTROL_DATABASE, 'no-control-database'),
   };
 }

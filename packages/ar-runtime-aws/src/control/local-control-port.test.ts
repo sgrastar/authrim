@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { ControlReadPort } from '@authrim/ar-lib-core';
-import { createLocalControlReadPort } from './local-control-port';
+import { createLocalControlReadPort, createNoRolloutControlReadPort } from './local-control-port';
 
 function port(operation: Record<string, unknown> | null): ControlReadPort {
   return {
@@ -48,5 +48,47 @@ describe('createLocalControlReadPort', () => {
     await expect(control.getReleaseMigrationRolloutStatus()).rejects.toThrow(
       'control_plane_sensitive_value_forbidden'
     );
+  });
+});
+
+describe('createNoRolloutControlReadPort', () => {
+  it.each([undefined, '', 'read_write', ' read_write '])(
+    'cannot be built where the Admin API takes writes (ADMIN_API_MODE=%j)',
+    (mode) => {
+      expect(() => createNoRolloutControlReadPort({ env: { ADMIN_API_MODE: mode } })).toThrow(
+        'local_control_no_rollout_requires_read_only_admin_api'
+      );
+    }
+  );
+
+  it.each(['read_only', 'readonly'])(
+    'answers that nothing is being rolled out on a read-only deployment (%j)',
+    async (mode) => {
+      const control = createNoRolloutControlReadPort({ env: { ADMIN_API_MODE: mode } });
+      await expect(control.getReleaseMigrationRolloutStatus()).resolves.toEqual({
+        operationId: null,
+        sourceVersion: null,
+        targetVersion: null,
+        phase: 'idle',
+        completedTargets: 0,
+        totalTargets: 0,
+        adminMutationMode: 'available',
+        lastErrorCode: null,
+        updatedAt: null,
+        blockedTargetCount: 0,
+        blockedTargets: [],
+      });
+    }
+  );
+
+  it('answers exactly what a Control database with empty rollout tables answers', async () => {
+    const fromDatabase = await createLocalControlReadPort({
+      database: port(null),
+      environmentId: 'env-test',
+    }).getReleaseMigrationRolloutStatus();
+    const fixed = await createNoRolloutControlReadPort({
+      env: { ADMIN_API_MODE: 'read_only' },
+    }).getReleaseMigrationRolloutStatus();
+    expect(fixed).toEqual(fromDatabase);
   });
 });
