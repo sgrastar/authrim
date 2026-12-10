@@ -26,7 +26,7 @@ import { serializeCfProjectConfig } from './cf-worker-config.js';
 import type { AuthrimConfig } from './config.js';
 import { getEnabledComponents, WORKER_COMPONENTS, type WorkerComponent } from './naming.js';
 import { getWorkersSubdomain } from './cloudflare.js';
-import { loadLockFileAuto, workerDeployToolOfLock } from './lock.js';
+import { loadLockFileAuto, workerDeployToolOfLock, type WorkerDeployTool } from './lock.js';
 import {
   loadWorkerCapabilityManifests,
   validateGeneratedWorkerCapabilities,
@@ -347,6 +347,11 @@ export async function saveMasterWranglerConfigs(
     validateCapabilities?: boolean;
     capabilityManifestBaseDir?: string;
     placementModeByComponent?: Partial<Record<WorkerComponent, 'off' | 'smart'>>;
+    /**
+     * The CLI that will deploy these settings, when the environment's lock cannot say yet: a new
+     * environment's lock is saved only after its settings are written.
+     */
+    workerDeployTool?: WorkerDeployTool;
   }
 ): Promise<{ success: boolean; files: string[]; errors: string[] }> {
   const { baseDir, env, dryRun, onProgress, includeDurableObjectMigrations } = options;
@@ -361,7 +366,9 @@ export async function saveMasterWranglerConfigs(
   // An environment switched to cf deploys from the cf form, so failing to write it is an error
   // there, reported before anything is deployed.
   const cfRequired =
-    !dryRun && workerDeployToolOfLock((await loadLockFileAuto(baseDir, env)).lock) === 'cf';
+    !dryRun &&
+    (options.workerDeployTool ??
+      workerDeployToolOfLock((await loadLockFileAuto(baseDir, env)).lock)) === 'cf';
 
   // Get workers.dev subdomain for CORS configuration
   // Workers.dev URLs must be in format: {name}.{subdomain}.workers.dev
