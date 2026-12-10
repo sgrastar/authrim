@@ -3,7 +3,7 @@ import {
   type AwsRuntimeUiConfig,
 } from '../ui/runtime-ui-config';
 /** Reconstruct a published SAML IdP after a Lambda cold start without importing rows again. */
-import { Client, Pool } from 'pg';
+import { Client, Pool, type ClientConfig } from 'pg';
 import { PostgresAdapter } from '@authrim/ar-lib-core';
 import { withReplicationSqlQueries } from '@authrim/ar-lib-core/services/deployment-replication/write-effects';
 import type { LookupBlindIndexKey } from '@authrim/ar-lib-core/services/lookup-directory/blind-index';
@@ -56,9 +56,14 @@ function invalid(): never {
   throw new Error('aws_activated_runtime_load_invalid');
 }
 
-function boundedClient(connectionString: string): Client {
+/** `types` is for connections that need their own type parsers; the default leaves pg untouched. */
+export function boundedClient(connectionString: string, types?: ClientConfig['types']): Client {
   return withReplicationSqlQueries(
-    new Client({ connectionString, connectionTimeoutMillis: 5_000 })
+    new Client({
+      connectionString,
+      connectionTimeoutMillis: 5_000,
+      ...(types ? { types } : {}),
+    })
   );
 }
 
