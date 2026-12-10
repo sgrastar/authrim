@@ -306,6 +306,77 @@ describe('admin-info tenant base URL resolution', () => {
     expect(body.runtime_profiles_error).toBeNull();
   });
 
+  describe('runtime-supplied database adapter', () => {
+    const invoke = async (db: unknown) => {
+      const response = await adminTenantInfoHandler({
+        req: { param: () => 'default' },
+        env: {
+          UI_URL: 'https://nodomain-ar-login-ui.pages.dev',
+          BASE_DOMAIN: 'auth.example.com',
+          DB: db,
+        } as unknown as Env,
+        json: (body: unknown, status = 200) =>
+          new Response(JSON.stringify(body), {
+            status,
+            headers: { 'Content-Type': 'application/json' },
+          }),
+        get: vi.fn((key: string) => {
+          if (key === 'adminAuth') return { roles: ['ar_super_admin'], tenantScope: ['*'] };
+          return undefined;
+        }),
+      } as unknown as Parameters<typeof adminTenantInfoHandler>[0]);
+      return { status: response.status, body: await response.json() };
+    };
+
+    it('uses the adapter directly (no prepare) and does not wrap it', async () => {
+      const queryOne = vi.fn().mockResolvedValue({ id: 'default', name: 'Default Tenant' });
+      const adapter = { query: vi.fn(), queryOne, execute: vi.fn() };
+
+      const { status, body } = await invoke(adapter);
+
+      expect(status).toBe(200);
+      expect(queryOne).toHaveBeenCalledWith('SELECT id, name FROM tenants WHERE id = ?', [
+        'default',
+      ]);
+      expect((body as { tenant_name: string }).tenant_name).toBe('Default Tenant');
+    });
+
+    it('answers 404 when the adapter finds no tenant', async () => {
+      const adapter = {
+        query: vi.fn(),
+        queryOne: vi.fn().mockResolvedValue(null),
+        execute: vi.fn(),
+      };
+      const { status } = await invoke(adapter);
+      expect(status).toBe(404);
+    });
+
+    it('gives the same body for a PostgreSQL-shaped row as for a D1 row', async () => {
+      const d1 = {
+        prepare: vi.fn().mockReturnValue({
+          bind: vi.fn().mockReturnValue({
+            first: vi.fn().mockResolvedValue({ id: 'default', name: 'Default Tenant' }),
+          }),
+        }),
+      };
+      // Columns the handler does not select may come back as BIGINT strings / booleans.
+      const pgRow = {
+        id: 'default',
+        name: 'Default Tenant',
+        is_default: true,
+        created_at: '1700000000000',
+      };
+      const pg = { query: vi.fn(), queryOne: vi.fn().mockResolvedValue(pgRow), execute: vi.fn() };
+
+      const fromD1 = await invoke(d1);
+      const fromPg = await invoke(pg);
+
+      expect(fromPg.status).toBe(200);
+      expect(fromPg.body).toEqual(fromD1.body);
+      expect(d1.prepare).toHaveBeenCalledTimes(1);
+    });
+  });
+
   it('uses naked-domain issuer login URL for the primary tenant', async () => {
     const env = {
       UI_URL: 'https://login.example.pages.dev',
