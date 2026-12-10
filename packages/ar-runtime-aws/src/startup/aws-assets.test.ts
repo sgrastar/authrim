@@ -101,7 +101,8 @@ function manifest(): AwsSamlDeploymentManifest {
 function fixture(
   destinationUi?: AwsSamlDeploymentManifest['destinationUi'],
   authState?: AwsSamlDeploymentManifest['authState'],
-  replicationWriter?: AwsSamlDeploymentManifest['replicationWriter']
+  replicationWriter?: AwsSamlDeploymentManifest['replicationWriter'],
+  adminApi?: AwsSamlDeploymentManifest['adminApi']
 ) {
   const manifestBytes = new TextEncoder().encode(
     canonicalRestoreJson({
@@ -109,6 +110,7 @@ function fixture(
       ...(destinationUi === undefined ? {} : { destinationUi }),
       ...(authState === undefined ? {} : { authState }),
       ...(replicationWriter === undefined ? {} : { replicationWriter }),
+      ...(adminApi === undefined ? {} : { adminApi }),
     })
   );
   const location: AwsSamlDeploymentLocation = {
@@ -517,4 +519,119 @@ it('pins environment writer child restore independently from the aggregate gener
   expect(() =>
     parseAwsSamlDeploymentManifest(JSON.stringify({ ...value, replicationWriter: broad }))
   ).toThrow();
+});
+
+const adminApi = {
+  profile: 'm0' as const,
+  mode: 'read_only' as const,
+  origin: 'https://admin.example.test',
+};
+const adminSecrets = {
+  adminDatabaseUrl: 'postgres://user:test@admin.example.test/admin?sslmode=verify-full',
+  loggingCursorHmacSecret: 'A'.repeat(43),
+};
+
+function adminLoader() {
+  return vi.fn(async (input: LoadActivatedAwsSamlTenantInput) => ({
+    authState: { config: { backend: 'postgresql' as const } },
+    runtime: {
+      tenantId: TENANT,
+      origin: input.evidence.issuer,
+      env: {} as Env,
+      assertReady: async () => undefined,
+    },
+    close: async () => undefined,
+  }));
+}
+
+it('keeps the tenant load input unchanged when the manifest has no adminApi', async () => {
+  const value = fixture();
+  value.getSecret.mockResolvedValue({
+    arn: value.location.secretArn,
+    versionId: value.location.secretVersionId,
+    value: JSON.stringify({ ...secret, ...adminSecrets }),
+  });
+  const loadTenant = adminLoader();
+  const loaded = await loadAwsSamlDeployment({ ...value, loadTenant });
+  expect(loadTenant.mock.calls[0][0]).not.toHaveProperty('adminApi');
+  await loaded.close();
+});
+
+it('passes adminApi with its two secrets to the tenant load, and nothing else of them', async () => {
+  const value = fixture(undefined, undefined, undefined, adminApi);
+  value.getSecret.mockResolvedValue({
+    arn: value.location.secretArn,
+    versionId: value.location.secretVersionId,
+    value: JSON.stringify({ ...secret, ...adminSecrets }),
+  });
+  const loadTenant = adminLoader();
+  const loaded = await loadAwsSamlDeployment({ ...value, loadTenant });
+  expect(loadTenant.mock.calls[0][0].adminApi).toEqual({ config: adminApi, ...adminSecrets });
+  await loaded.close();
+});
+
+it.each([
+  ['the admin database URL', { loggingCursorHmacSecret: adminSecrets.loggingCursorHmacSecret }],
+  ['the cursor secret', { adminDatabaseUrl: adminSecrets.adminDatabaseUrl }],
+  ['both', {}],
+])('refuses adminApi without %s before downloading backup contents', async (_name, extra) => {
+  const value = fixture(undefined, undefined, undefined, adminApi);
+  value.getSecret.mockResolvedValue({
+    arn: value.location.secretArn,
+    versionId: value.location.secretVersionId,
+    value: JSON.stringify({ ...secret, ...extra }),
+  });
+  const loadTenant = vi.fn();
+  await expect(loadAwsSamlDeployment({ ...value, loadTenant })).rejects.toThrow(
+    'aws_deployment_load_failed'
+  );
+  expect(loadTenant).not.toHaveBeenCalled();
+  expect(value.getObject).toHaveBeenCalledTimes(1);
+});
+
+it('refuses an admin console on the tenant issuer origin', async () => {
+  const value = fixture(undefined, undefined, undefined, {
+    ...adminApi,
+    origin: 'https://tenant-a.example.test',
+  });
+  value.getSecret.mockResolvedValue({
+    arn: value.location.secretArn,
+    versionId: value.location.secretVersionId,
+    value: JSON.stringify({ ...secret, ...adminSecrets }),
+  });
+  const loadTenant = vi.fn();
+  await expect(loadAwsSamlDeployment({ ...value, loadTenant })).rejects.toThrow(
+    'aws_deployment_load_failed'
+  );
+  expect(loadTenant).not.toHaveBeenCalled();
+});
+
+it('parses adminApi in the manifest and rejects invalid ones', () => {
+  expect(
+    parseAwsSamlDeploymentManifest(JSON.stringify({ ...manifest(), adminApi })).adminApi
+  ).toEqual(adminApi);
+  expect(parseAwsSamlDeploymentManifest(JSON.stringify(manifest()))).not.toHaveProperty('adminApi');
+  for (const invalid of [
+    { ...adminApi, mode: 'read_write' },
+    { ...adminApi, profile: 'm1' },
+    { ...adminApi, origin: 'http://admin.example.test' },
+    { ...adminApi, origin: 'https://admin.example.test/console' },
+    { ...adminApi, extra: true },
+    null,
+  ])
+    expect(() =>
+      parseAwsSamlDeploymentManifest(JSON.stringify({ ...manifest(), adminApi: invalid }))
+    ).toThrow('aws_deployment_config_invalid');
+});
+
+it('accepts an optional base64url cursor secret and rejects a short or malformed one', () => {
+  const value = { ...secret, loggingCursorHmacSecret: adminSecrets.loggingCursorHmacSecret };
+  expect(parseAwsSamlDeploymentSecrets(JSON.stringify(value), TENANT)).toEqual(value);
+  for (const bad of ['A'.repeat(31), `${'A'.repeat(40)}+/=`, 42])
+    expect(() =>
+      parseAwsSamlDeploymentSecrets(
+        JSON.stringify({ ...secret, loggingCursorHmacSecret: bad }),
+        TENANT
+      )
+    ).toThrow('aws_deployment_config_invalid');
 });

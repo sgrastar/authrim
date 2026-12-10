@@ -1,0 +1,202 @@
+/**
+ * The Env for Admin API requests on the AWS runtime, derived from a tenant's Env.
+ *
+ * A separate object: the tenant Env is never mutated and tenant requests never see an admin
+ * binding. What the admin side may do is decided here by composition (the configured profile and
+ * mode), not by runtime checks in shared code.
+ */
+import type { Env } from '@authrim/ar-lib-core';
+import type { DatabaseAdapter } from '@authrim/ar-lib-core/db/adapter';
+import { createNoRolloutControlReadPort } from '../control/local-control-port';
+import { createAwsRuntimeDataPorts, type AwsDataTenantInventory } from '../data-runtime';
+import type { AwsAdminApiConfig } from './admin-api-config';
+import { normalizeAwsAdminApiConfig, sharesAwsAdminHost } from './admin-api-config';
+import { createAwsAdminDatabaseAdapter } from './admin-database';
+import {
+  createAwsAdminWebAuthnChallengeStore,
+  type AwsAdminChallengeKeyStore,
+} from './admin-webauthn-challenge-store';
+
+/** The Admin API mode each configured mode composes (by value, never by default). */
+const ADMIN_API_MODES = {
+  read_only: 'read_only',
+} as const satisfies Record<AwsAdminApiConfig['mode'], string>;
+
+/** The bindings the admin Env adds or replaces; nothing else differs from the tenant Env. */
+export const AWS_ADMIN_ENV_KEYS = [
+  'DB_ADMIN',
+  'ADMIN_API_MODE',
+  'ADMIN_WEBAUTHN_CHALLENGE_STORE',
+  'ADMIN_UI_URL',
+  'ALLOWED_ORIGINS',
+  'LOGGING_CURSOR_HMAC_SECRET',
+  'RUNTIME_DATA_PORTS',
+  'CONTROL',
+] as const;
+
+/**
+ * Left out of the admin Env even if the tenant Env ever carried them: D1-shaped account databases
+ * (admin reads go through RUNTIME_DATA_PORTS), Bearer/machine-token verification keys, extra
+ * WebAuthn origins, the admin cookie SameSite override, and the secrets of features outside M0
+ * (admin-managed credentials, Agent elevation, test endpoints), and the replication writer's
+ * binding and secret (admin requests do not run as DR-covered operations and never ship changes).
+ */
+export const AWS_ADMIN_ENV_UNSET = [
+  'DB',
+  'DB_PII',
+  'PUBLIC_JWK_JSON',
+  'KEY_MANAGER',
+  'ADMIN_WEBAUTHN_ALLOWED_ORIGINS',
+  'ADMIN_COOKIE_SAME_SITE',
+  'ADMIN_CREDENTIAL_ENCRYPTION_KEY',
+  'AGENT_ELEVATION_ENCRYPTION_KEY',
+  'AGENT_ELEVATION_KEY_VERSION',
+  'ENABLE_TEST_ENDPOINTS',
+  'AUTHRIM_REPLICATION_WRITER',
+  'AUTHRIM_REPLICATION_WRITER_SECRET',
+] as const;
+
+export interface AwsAdminDatabases {
+  admin: DatabaseAdapter;
+  /** Admin-only connection to the tenant's Core database (int8 as numbers). */
+  core: DatabaseAdapter;
+  /** Admin-only connection to the tenant's PII database (int8 as numbers). */
+  pii: DatabaseAdapter;
+}
+
+export interface CreateAwsAdminEnvInput {
+  tenantEnv: Env;
+  tenantId: string;
+  config: AwsAdminApiConfig;
+  databases: AwsAdminDatabases;
+  /** The tenant runtime's inventory; its database adapters are replaced by the admin ones. */
+  inventory: AwsDataTenantInventory;
+  /** The tenant runtime's transient state store (raw key operations only). */
+  state: AwsAdminChallengeKeyStore;
+  loggingCursorHmacSecret: string;
+}
+
+/**
+ * The tenant's inventory with the admin connections in place of the tenant's. Only the shape the
+ * AWS loader builds is accepted (one Core store, also the metadata store, and one PII store), so
+ * no route of the tenant inventory is collapsed onto a different database.
+ */
+function adminInventory(
+  inventory: AwsDataTenantInventory,
+  databases: AwsAdminDatabases
+): AwsDataTenantInventory {
+  const core = new Set(Object.values(inventory.accountCoreByBindingRef));
+  const pii = new Set(Object.values(inventory.accountPiiByBindingRef));
+  if (core.size !== 1 || !core.has(inventory.metadataCoreDb) || pii.size !== 1)
+    throw new Error('aws_admin_data_inventory_unsupported');
+  const remap = (refs: Readonly<Record<string, DatabaseAdapter>>, db: DatabaseAdapter) =>
+    Object.fromEntries(Object.keys(refs).map((ref) => [ref, db]));
+  return {
+    ...inventory,
+    metadataCoreDb: databases.core,
+    accountCoreByBindingRef: remap(inventory.accountCoreByBindingRef, databases.core),
+    accountPiiByBindingRef: remap(inventory.accountPiiByBindingRef, databases.pii),
+  };
+}
+
+/** Derive the admin Env. Pure: it opens nothing (the adapters connect on their first query). */
+export function createAwsAdminEnv(input: CreateAwsAdminEnvInput): Env {
+  const config = normalizeAwsAdminApiConfig(input.config);
+  if (input.tenantEnv.DEFAULT_TENANT_ID !== input.tenantId)
+    throw new Error('aws_admin_env_tenant_conflict');
+  // A separate host keeps admin passkeys (rpID) and the admin session cookie off the tenant host.
+  if (sharesAwsAdminHost(config.origin, String(input.tenantEnv.ISSUER_URL)))
+    throw new Error('aws_admin_api_origin_conflict');
+  const mode = ADMIN_API_MODES[config.mode];
+  const env: Record<string, unknown> = { ...input.tenantEnv };
+  for (const name of AWS_ADMIN_ENV_UNSET) delete env[name];
+  Object.assign(env, {
+    DB_ADMIN: input.databases.admin,
+    ADMIN_API_MODE: mode,
+    ADMIN_WEBAUTHN_CHALLENGE_STORE: createAwsAdminWebAuthnChallengeStore({
+      state: input.state,
+      tenantId: input.tenantId,
+    }),
+    // Read by the WebAuthn origin check (with ISSUER_URL) and the reserved-UI-host check.
+    ADMIN_UI_URL: config.origin,
+    // Read by CORS (ar-management, ar-auth) and CSRF. The shared middleware also merges the
+    // tenant's own `tenant.allowed_origins` setting and the issuer, as it does on Cloudflare, so
+    // this alone is not an admin-only boundary: the router that hands requests to this Env must
+    // refuse an Origin other than the console's before delegating.
+    ALLOWED_ORIGINS: config.origin,
+    LOGGING_CURSOR_HMAC_SECRET: input.loggingCursorHmacSecret,
+    RUNTIME_DATA_PORTS: createAwsRuntimeDataPorts([
+      adminInventory(input.inventory, input.databases),
+    ]),
+    // No Control database: answers "no rollout", which it only builds for a read-only Admin API.
+    CONTROL: createNoRolloutControlReadPort({ env: { ADMIN_API_MODE: mode } }),
+  } satisfies Record<(typeof AWS_ADMIN_ENV_KEYS)[number], unknown>);
+  return env as unknown as Env;
+}
+
+export interface AwsAdminRuntime {
+  readonly config: AwsAdminApiConfig;
+  /** The admin Env, built on first use and reused for the life of the Lambda instance. */
+  env(): Env;
+  /** Closes the admin connections; called with the tenant runtime's own close. */
+  close(): Promise<void>;
+}
+
+export interface CreateAwsAdminRuntimeInput {
+  tenantEnv: Env;
+  tenantId: string;
+  config: AwsAdminApiConfig;
+  inventory: AwsDataTenantInventory;
+  state: AwsAdminChallengeKeyStore;
+  /** The restricted Admin runtime role's URL (deployment secret adminDatabaseUrl). */
+  adminDatabaseUrl: string;
+  coreDatabaseUrl: string;
+  piiDatabaseUrl: string;
+  loggingCursorHmacSecret: string;
+  /** Test seam; production uses the bounded int8-as-number adapter. */
+  createDatabase?: (connectionString: string) => DatabaseAdapter & { close(): Promise<void> };
+}
+
+/** Lazy, once-per-instance admin composition; nothing is opened until `env()` is first called. */
+export function createAwsAdminRuntime(input: CreateAwsAdminRuntimeInput): AwsAdminRuntime {
+  const config = normalizeAwsAdminApiConfig(input.config);
+  const createDatabase = input.createDatabase ?? createAwsAdminDatabaseAdapter;
+  const opened: Array<{ close(): Promise<void> }> = [];
+  let built: Env | undefined;
+  let closed = false;
+  return {
+    config,
+    env() {
+      if (closed) throw new Error('aws_admin_runtime_closed');
+      if (built) return built;
+      const databases = {
+        admin: createDatabase(input.adminDatabaseUrl),
+        core: createDatabase(input.coreDatabaseUrl),
+        pii: createDatabase(input.piiDatabaseUrl),
+      };
+      opened.push(databases.admin, databases.core, databases.pii);
+      try {
+        built = createAwsAdminEnv({
+          tenantEnv: input.tenantEnv,
+          tenantId: input.tenantId,
+          config,
+          databases,
+          inventory: input.inventory,
+          state: input.state,
+          loggingCursorHmacSecret: input.loggingCursorHmacSecret,
+        });
+      } catch (error) {
+        const failed = opened.splice(0);
+        void Promise.allSettled(failed.map((db) => db.close()));
+        throw error;
+      }
+      return built;
+    },
+    async close() {
+      if (closed) return;
+      closed = true;
+      built = undefined;
+      await Promise.allSettled(opened.splice(0).map((db) => db.close()));
+    },
+  };
+}

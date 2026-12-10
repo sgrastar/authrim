@@ -1,0 +1,240 @@
+import { describe, expect, it, vi } from 'vitest';
+import type { Env } from '@authrim/ar-lib-core';
+import type { DatabaseAdapter } from '@authrim/ar-lib-core/db/adapter';
+import type { AwsDataTenantInventory } from '../data-runtime';
+import {
+  AWS_ADMIN_ENV_KEYS,
+  AWS_ADMIN_ENV_UNSET,
+  createAwsAdminEnv,
+  createAwsAdminRuntime,
+  type AwsAdminDatabases,
+} from './admin-env';
+import { AWS_ADMIN_WEBAUTHN_CHALLENGE_PREFIX } from './admin-webauthn-challenge-store';
+
+const TENANT = 'tenant-a';
+const ISSUER = 'https://tenant-a.example.test';
+const config = { profile: 'm0', mode: 'read_only', origin: 'https://admin.example.test' } as const;
+const CURSOR_SECRET = 'C'.repeat(43);
+
+function fakeDb(name: string) {
+  return {
+    name,
+    getType: () => 'postgres',
+    close: vi.fn(async () => undefined),
+  } as unknown as DatabaseAdapter & { name: string; close: ReturnType<typeof vi.fn> };
+}
+
+function tenantInventory(core = fakeDb('tenant-core'), pii = fakeDb('tenant-pii')) {
+  return {
+    tenantId: TENANT,
+    allocationScope: 'tenant_exclusive',
+    metadataCoreDb: core,
+    accountCoreByBindingRef: { 'core-a': core, 'core-b': core },
+    accountPiiByBindingRef: { 'pii-a': pii },
+    lookupRows: [],
+    coreAccountRouteGenerations: {},
+    lookupReadKeys: [{ generation: 1, secret: 'synthetic-lookup-key-with-at-least-32-bytes' }],
+  } satisfies AwsDataTenantInventory;
+}
+
+function tenantEnv(): Env {
+  return Object.freeze({
+    DEFAULT_TENANT_ID: TENANT,
+    ISSUER_URL: ISSUER,
+    ALLOWED_ORIGINS: ISSUER,
+    ENVIRONMENT: 'production',
+    RUNTIME_DATA_PORTS: { marker: 'tenant-data' },
+    AUTH_RUNTIME_PORTS: { marker: 'auth' },
+    SETTINGS: { marker: 'settings' },
+    // Never on the AWS tenant Env today; present here to prove the admin Env drops them.
+    DB: { marker: 'd1' },
+    PUBLIC_JWK_JSON: '{}',
+    ADMIN_WEBAUTHN_ALLOWED_ORIGINS: 'https://other.example.test',
+  }) as unknown as Env;
+}
+
+const state = { putKey: vi.fn(), getKey: vi.fn(), deleteKey: vi.fn() };
+
+function databases(): AwsAdminDatabases & Record<string, ReturnType<typeof fakeDb>> {
+  return { admin: fakeDb('admin'), core: fakeDb('admin-core'), pii: fakeDb('admin-pii') };
+}
+
+function derive(overrides: Partial<Parameters<typeof createAwsAdminEnv>[0]> = {}) {
+  return createAwsAdminEnv({
+    tenantEnv: tenantEnv(),
+    tenantId: TENANT,
+    config,
+    databases: databases(),
+    inventory: tenantInventory(),
+    state,
+    loggingCursorHmacSecret: CURSOR_SECRET,
+    ...overrides,
+  });
+}
+
+describe('createAwsAdminEnv', () => {
+  it('leaves the tenant Env untouched and differs from it only in the admin keys', () => {
+    const tenant = tenantEnv();
+    const before = { ...tenant };
+    const admin = createAwsAdminEnv({
+      tenantEnv: tenant,
+      tenantId: TENANT,
+      config,
+      databases: databases(),
+      inventory: tenantInventory(),
+      state,
+      loggingCursorHmacSecret: CURSOR_SECRET,
+    }) as unknown as Record<string, unknown>;
+    expect(admin).not.toBe(tenant);
+    expect({ ...tenant }).toEqual(before);
+    expect(tenant).not.toHaveProperty('DB_ADMIN');
+    const record = tenant as unknown as Record<string, unknown>;
+    const changed = [...new Set([...Object.keys(admin), ...Object.keys(record)])].filter(
+      (key) => admin[key] !== record[key]
+    );
+    const removed = AWS_ADMIN_ENV_UNSET.filter((key) => Object.hasOwn(record, key));
+    expect(changed.sort()).toEqual([...AWS_ADMIN_ENV_KEYS, ...removed].sort());
+  });
+
+  it('sets the admin bindings from the configuration', async () => {
+    const dbs = databases();
+    const env = derive({ databases: dbs });
+    expect(env.DB_ADMIN).toBe(dbs.admin);
+    expect(env.ADMIN_API_MODE).toBe('read_only');
+    expect(env.ADMIN_UI_URL).toBe(config.origin);
+    expect(env.ALLOWED_ORIGINS).toBe(config.origin);
+    expect(env.LOGGING_CURSOR_HMAC_SECRET).toBe(CURSOR_SECRET);
+    expect(env.ISSUER_URL).toBe(ISSUER);
+    expect(env.DEFAULT_TENANT_ID).toBe(TENANT);
+    expect(typeof env.CONTROL?.getReleaseMigrationRolloutStatus).toBe('function');
+    await expect(env.CONTROL?.getReleaseMigrationRolloutStatus?.()).resolves.toBeTruthy();
+  });
+
+  it('leaves everything outside M0 unset', () => {
+    const env = derive() as unknown as Record<string, unknown>;
+    for (const key of AWS_ADMIN_ENV_UNSET) expect(env).not.toHaveProperty(key);
+  });
+
+  it('reads tenant metadata and accounts through the admin connections only', async () => {
+    const dbs = databases();
+    const env = derive({ databases: dbs });
+    const tenant = await env.RUNTIME_DATA_PORTS?.resolveTenant(TENANT);
+    expect(tenant?.coreDb).toBe(dbs.core);
+    expect(env.RUNTIME_DATA_PORTS).not.toBe(tenantEnv().RUNTIME_DATA_PORTS);
+  });
+
+  it('wires the challenge store to the tenant transient store under the admin prefix', async () => {
+    const putKey = vi.fn(async () => undefined);
+    const env = derive({ state: { putKey, getKey: vi.fn(), deleteKey: vi.fn() } });
+    await env.ADMIN_WEBAUTHN_CHALLENGE_STORE?.put('admin_auth', 'challenge-1', 'v', 300);
+    const call = (putKey.mock.calls as unknown as Array<[Record<string, unknown>]>)[0][0];
+    expect(call).toMatchObject({
+      tenantId: TENANT,
+      key: `${AWS_ADMIN_WEBAUTHN_CHALLENGE_PREFIX}admin_auth:challenge-1`,
+      ttlMs: 300_000,
+    });
+    expect(String(call.value)).toContain('"value":"v"');
+  });
+
+  it('refuses an inventory whose routes use more than one store of a kind', () => {
+    const inventory = tenantInventory();
+    expect(() =>
+      derive({
+        inventory: {
+          ...inventory,
+          accountCoreByBindingRef: { 'core-a': inventory.metadataCoreDb, 'core-b': fakeDb('x') },
+        },
+      })
+    ).toThrow('aws_admin_data_inventory_unsupported');
+    expect(() =>
+      derive({
+        inventory: {
+          ...inventory,
+          accountPiiByBindingRef: { 'pii-a': fakeDb('p1'), 'pii-b': fakeDb('p2') },
+        },
+      })
+    ).toThrow('aws_admin_data_inventory_unsupported');
+    expect(() => derive({ inventory: { ...inventory, metadataCoreDb: fakeDb('other') } })).toThrow(
+      'aws_admin_data_inventory_unsupported'
+    );
+  });
+
+  it('refuses another tenant, the issuer origin, and a configuration outside M0 read-only', () => {
+    expect(() => derive({ tenantId: 'tenant-b' })).toThrow('aws_admin_env_tenant_conflict');
+    expect(() => derive({ config: { ...config, origin: ISSUER } })).toThrow(
+      'aws_admin_api_origin_conflict'
+    );
+    expect(() =>
+      derive({ config: { ...config, mode: 'read_write' as unknown as 'read_only' } })
+    ).toThrow('aws_admin_api_config_invalid');
+  });
+});
+
+describe('createAwsAdminRuntime', () => {
+  function runtime() {
+    const created: Array<ReturnType<typeof fakeDb>> = [];
+    const createDatabase = vi.fn((url: string) => {
+      const db = fakeDb(url);
+      created.push(db);
+      return db;
+    });
+    const admin = createAwsAdminRuntime({
+      tenantEnv: tenantEnv(),
+      tenantId: TENANT,
+      config,
+      inventory: tenantInventory(),
+      state,
+      adminDatabaseUrl: 'admin-url',
+      coreDatabaseUrl: 'core-url',
+      piiDatabaseUrl: 'pii-url',
+      loggingCursorHmacSecret: CURSOR_SECRET,
+      createDatabase,
+    });
+    return { admin, created, createDatabase };
+  }
+
+  it('opens nothing until the admin Env is first used, then builds it once', () => {
+    const { admin, createDatabase } = runtime();
+    expect(createDatabase).not.toHaveBeenCalled();
+    const first = admin.env();
+    expect(admin.env()).toBe(first);
+    expect(createDatabase.mock.calls.map(([url]) => url)).toEqual([
+      'admin-url',
+      'core-url',
+      'pii-url',
+    ]);
+    expect(admin.config).toEqual(config);
+  });
+
+  it('closes the three admin connections once, and serves no Env afterwards', async () => {
+    const { admin, created } = runtime();
+    admin.env();
+    await admin.close();
+    await admin.close();
+    expect(created).toHaveLength(3);
+    for (const db of created) expect(db.close).toHaveBeenCalledTimes(1);
+    expect(() => admin.env()).toThrow('aws_admin_runtime_closed');
+  });
+
+  it('closes nothing when the admin Env was never used', async () => {
+    const { admin, createDatabase } = runtime();
+    await admin.close();
+    expect(createDatabase).not.toHaveBeenCalled();
+  });
+
+  it('refuses a configuration outside M0 read-only at composition', () => {
+    expect(() =>
+      createAwsAdminRuntime({
+        tenantEnv: tenantEnv(),
+        tenantId: TENANT,
+        config: { ...config, mode: 'read_write' as unknown as 'read_only' },
+        inventory: tenantInventory(),
+        state,
+        adminDatabaseUrl: 'a',
+        coreDatabaseUrl: 'c',
+        piiDatabaseUrl: 'p',
+        loggingCursorHmacSecret: CURSOR_SECRET,
+      })
+    ).toThrow('aws_admin_api_config_invalid');
+  });
+});

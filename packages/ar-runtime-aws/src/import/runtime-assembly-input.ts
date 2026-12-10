@@ -1,4 +1,5 @@
 import type { AwsRuntimeUiConfig } from '../ui/runtime-ui-config';
+import type { AwsTenantAdminApiInput } from '../bootstrap';
 import type { AwsBoundAuthState } from './selected-auth-state';
 import type { DatabaseAdapter } from '@authrim/ar-lib-core/db/adapter';
 import type { LookupBlindIndexKey } from '@authrim/ar-lib-core/services/lookup-directory/blind-index';
@@ -59,4 +60,6 @@ export interface AssembleAwsSamlTenantInput {
   awsLookupReadKeys: readonly LookupBlindIndexKey[];
   /** Rechecks source/supplement provenance, freshness and staged state on each readiness probe. */
   assertSnapshotReady(): Promise<void>;
+  /** The deployment's Admin API opt-in; absent means none. */
+  adminApi?: AwsTenantAdminApiInput;
 }

@@ -272,4 +272,58 @@ describe('AWS SAML tenant bootstrap', () => {
       'aws_login_methods_unsupported'
     );
   });
+
+  it('composes no admin runtime without adminApi and a separate, lazy one with it', async () => {
+    const plain = createAwsSamlTenant(await input());
+    expect(plain).not.toHaveProperty('admin');
+
+    const options = await input();
+    const pii = { getType: () => 'postgres' } as unknown as DatabaseAdapter;
+    options.inventory = {
+      ...options.inventory,
+      accountCoreByBindingRef: { 'core-a': options.inventory.metadataCoreDb },
+      accountPiiByBindingRef: { 'pii-a': pii },
+    };
+    const url = (name: string) =>
+      `postgres://user:test@${name}.example.test/${name}?sslmode=verify-full`;
+    options.adminApi = {
+      config: { profile: 'm0', mode: 'read_only', origin: 'https://admin.example.test' },
+      adminDatabaseUrl: url('admin'),
+      coreDatabaseUrl: url('core'),
+      piiDatabaseUrl: url('pii'),
+      loggingCursorHmacSecret: 'C'.repeat(43),
+    };
+    const tenant = createAwsSamlTenant(options);
+    const tenantKeys = Object.keys(tenant.env);
+    expect(tenant.env).not.toHaveProperty('DB_ADMIN');
+    expect(tenant.env).not.toHaveProperty('ADMIN_API_MODE');
+    const admin = tenant.admin;
+    if (!admin) throw new Error('admin runtime missing');
+    const adminEnv = admin.env();
+    expect(adminEnv).not.toBe(tenant.env);
+    expect(Object.keys(tenant.env)).toEqual(tenantKeys);
+    expect(adminEnv.ADMIN_API_MODE).toBe('read_only');
+    expect(adminEnv.DB_ADMIN).toBeDefined();
+
+    // The challenge store writes through the tenant's own transient state store.
+    const query = vi.mocked(options.stateDb.query);
+    query.mockClear();
+    await adminEnv.ADMIN_WEBAUTHN_CHALLENGE_STORE?.put('admin_auth', 'challenge-1', 'v', 300);
+    expect(query).toHaveBeenCalledTimes(1);
+    expect(String(query.mock.calls[0][0])).toContain('aws-transient:put-key');
+    const params = query.mock.calls[0][1] as [string, string, string, number];
+    expect([params[0], params[1], params[3]]).toEqual([
+      TENANT_ID,
+      'aws-admin-webauthn-challenge:admin_auth:challenge-1',
+      300000,
+    ]);
+    // The transient store wraps the value; inside it the challenge carries its own expiry.
+    const stored = JSON.parse((JSON.parse(params[2]) as { value: string }).value) as {
+      expiresAtMs: number;
+      value: string;
+    };
+    expect(stored.value).toBe('v');
+    expect(Number.isSafeInteger(stored.expiresAtMs)).toBe(true);
+    await admin.close();
+  });
 });
