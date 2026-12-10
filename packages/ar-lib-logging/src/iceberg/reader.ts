@@ -960,6 +960,9 @@ async function scanSnapshotRecords(
   for (let page = 0; page < 128; page++) {
     const result = await readPage({
       ...options,
+      // This scan reads every manifest it is not allowed to skip, so the next ones are fetched
+      // while one is read: same order, results and budgets as reading them one at a time.
+      manifestLookahead: normalizeArchiveReadConcurrency(options.concurrency),
       pageSize: Math.min(128, limits.maxRows),
       cursor,
       resolver,
