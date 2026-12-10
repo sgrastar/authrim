@@ -16,6 +16,8 @@ import type { Context } from 'hono';
 import { setCookie } from 'hono/cookie';
 import type { Env } from '@authrim/ar-lib-core';
 import {
+  requireAdminWebAuthnChallengeStore,
+  resolveAdminWebAuthnChallengeStore,
   generateId,
   createLogger,
   AdminUserRepository,
@@ -191,7 +193,7 @@ adminSetupApiApp.post('/api/admin/setup-token/passkey/options', async (c) => {
         500
       );
     }
-    if (!c.env.AUTHRIM_CONFIG) {
+    if (!resolveAdminWebAuthnChallengeStore(c.env)) {
       return c.json(
         { error: 'server_error', error_description: 'Challenge storage not configured' },
         500
@@ -251,8 +253,9 @@ adminSetupApiApp.post('/api/admin/setup-token/passkey/options', async (c) => {
 
     // Store challenge for verification
     const challengeId = generateId();
-    await c.env.AUTHRIM_CONFIG.put(
-      `admin_setup:challenge:${challengeId}`,
+    await requireAdminWebAuthnChallengeStore(c.env).put(
+      'admin_setup',
+      challengeId,
       JSON.stringify({
         challenge: options.challenge,
         rpID,
@@ -260,7 +263,7 @@ adminSetupApiApp.post('/api/admin/setup-token/passkey/options', async (c) => {
         userId: adminUser.id,
         token,
       }),
-      { expirationTtl: 300 } // 5 minutes
+      300 // seconds (5 minutes)
     );
 
     return c.json({
@@ -313,7 +316,7 @@ adminSetupApiApp.post('/api/admin/setup-token/passkey/complete', async (c) => {
       );
     }
 
-    if (!c.env.DB_ADMIN || !c.env.AUTHRIM_CONFIG) {
+    if (!c.env.DB_ADMIN || !resolveAdminWebAuthnChallengeStore(c.env)) {
       return c.json(
         { error: 'server_error', error_description: 'Configuration not available' },
         500
@@ -321,7 +324,10 @@ adminSetupApiApp.post('/api/admin/setup-token/passkey/complete', async (c) => {
     }
 
     // Get stored challenge
-    const challengeData = await c.env.AUTHRIM_CONFIG.get(`admin_setup:challenge:${challenge_id}`);
+    const challengeData = await requireAdminWebAuthnChallengeStore(c.env).get(
+      'admin_setup',
+      challenge_id
+    );
     if (!challengeData) {
       return c.json(
         { error: 'invalid_request', error_description: 'Challenge expired or not found' },
@@ -380,7 +386,7 @@ adminSetupApiApp.post('/api/admin/setup-token/passkey/complete', async (c) => {
       });
     } catch (error) {
       logger.error('Passkey verification failed', { action: 'verify_passkey' }, error as Error);
-      await c.env.AUTHRIM_CONFIG.delete(`admin_setup:challenge:${challenge_id}`);
+      await requireAdminWebAuthnChallengeStore(c.env).delete('admin_setup', challenge_id);
       return c.json(
         { error: 'verification_failed', error_description: 'Passkey verification failed' },
         400
@@ -388,7 +394,7 @@ adminSetupApiApp.post('/api/admin/setup-token/passkey/complete', async (c) => {
     }
 
     if (!verification.verified || !verification.registrationInfo) {
-      await c.env.AUTHRIM_CONFIG.delete(`admin_setup:challenge:${challenge_id}`);
+      await requireAdminWebAuthnChallengeStore(c.env).delete('admin_setup', challenge_id);
       return c.json(
         { error: 'verification_failed', error_description: 'Passkey was not verified' },
         400
@@ -445,7 +451,7 @@ adminSetupApiApp.post('/api/admin/setup-token/passkey/complete', async (c) => {
     );
 
     // Clean up challenge
-    await c.env.AUTHRIM_CONFIG.delete(`admin_setup:challenge:${challenge_id}`);
+    await requireAdminWebAuthnChallengeStore(c.env).delete('admin_setup', challenge_id);
 
     // Get updated user info
     const adminUserRepo = new AdminUserRepository(adminAdapter);
@@ -612,15 +618,17 @@ adminSetupApiApp.post('/api/admin/auth/passkey/options', async (c) => {
 
     // Store challenge for verification
     const challengeId = generateId();
-    if (c.env.AUTHRIM_CONFIG) {
-      await c.env.AUTHRIM_CONFIG.put(
-        `admin_auth:challenge:${challengeId}`,
+    const challengeStore = resolveAdminWebAuthnChallengeStore(c.env);
+    if (challengeStore) {
+      await challengeStore.put(
+        'admin_auth',
+        challengeId,
         JSON.stringify({
           challenge: options.challenge,
           rpID,
           origin: browserOrigin,
         }),
-        { expirationTtl: 300 } // 5 minutes
+        300 // seconds (5 minutes)
       );
     }
 
@@ -660,7 +668,7 @@ adminSetupApiApp.post('/api/admin/auth/passkey/verify', async (c) => {
       );
     }
 
-    if (!c.env.DB_ADMIN || !c.env.AUTHRIM_CONFIG) {
+    if (!c.env.DB_ADMIN || !resolveAdminWebAuthnChallengeStore(c.env)) {
       return c.json(
         { error: 'server_error', error_description: 'Configuration not available' },
         500
@@ -668,7 +676,10 @@ adminSetupApiApp.post('/api/admin/auth/passkey/verify', async (c) => {
     }
 
     // Get stored challenge
-    const challengeData = await c.env.AUTHRIM_CONFIG.get(`admin_auth:challenge:${challengeId}`);
+    const challengeData = await requireAdminWebAuthnChallengeStore(c.env).get(
+      'admin_auth',
+      challengeId
+    );
     if (!challengeData) {
       return c.json({ error: 'invalid_request', error_description: 'Challenge expired' }, 400);
     }
@@ -687,7 +698,7 @@ adminSetupApiApp.post('/api/admin/auth/passkey/verify', async (c) => {
     const passkey = await adminPasskeyRepo.findByCredentialId(credentialIdB64);
 
     if (!passkey) {
-      await c.env.AUTHRIM_CONFIG.delete(`admin_auth:challenge:${challengeId}`);
+      await requireAdminWebAuthnChallengeStore(c.env).delete('admin_auth', challengeId);
       return c.json({ error: 'auth_failed', error_description: 'Passkey not found' }, 401);
     }
 
@@ -696,7 +707,7 @@ adminSetupApiApp.post('/api/admin/auth/passkey/verify', async (c) => {
     const adminUser = await adminUserRepo.findById(passkey.admin_user_id);
 
     if (!adminUser) {
-      await c.env.AUTHRIM_CONFIG.delete(`admin_auth:challenge:${challengeId}`);
+      await requireAdminWebAuthnChallengeStore(c.env).delete('admin_auth', challengeId);
       return c.json({ error: 'auth_failed', error_description: 'Admin user not found' }, 401);
     }
 
@@ -725,7 +736,7 @@ adminSetupApiApp.post('/api/admin/auth/passkey/verify', async (c) => {
       });
     } catch (error) {
       logger.error('Admin passkey verification failed', { action: 'admin_verify' }, error as Error);
-      await c.env.AUTHRIM_CONFIG.delete(`admin_auth:challenge:${challengeId}`);
+      await requireAdminWebAuthnChallengeStore(c.env).delete('admin_auth', challengeId);
       scheduleAdminAuthenticationAudit(c, {
         tenantId,
         action: 'admin.login_failed',
@@ -740,7 +751,7 @@ adminSetupApiApp.post('/api/admin/auth/passkey/verify', async (c) => {
     }
 
     if (!verification.verified) {
-      await c.env.AUTHRIM_CONFIG.delete(`admin_auth:challenge:${challengeId}`);
+      await requireAdminWebAuthnChallengeStore(c.env).delete('admin_auth', challengeId);
       scheduleAdminAuthenticationAudit(c, {
         tenantId,
         action: 'admin.login_failed',
@@ -778,12 +789,12 @@ adminSetupApiApp.post('/api/admin/auth/passkey/verify', async (c) => {
       });
     } catch (error) {
       logger.error('Failed to create admin session', { action: 'session_create' }, error as Error);
-      await c.env.AUTHRIM_CONFIG.delete(`admin_auth:challenge:${challengeId}`);
+      await requireAdminWebAuthnChallengeStore(c.env).delete('admin_auth', challengeId);
       return c.json({ error: 'server_error', error_description: 'Failed to create session' }, 500);
     }
 
     // Clean up challenge
-    await c.env.AUTHRIM_CONFIG.delete(`admin_auth:challenge:${challengeId}`);
+    await requireAdminWebAuthnChallengeStore(c.env).delete('admin_auth', challengeId);
 
     // Set session cookie using Hono's setCookie helper
     // Cookie name must match admin-auth middleware expectation: authrim_admin_session
