@@ -4,6 +4,7 @@ import { prepareAppend, stageSnapshotForAppend } from 'icebird/src/write/stage.j
 import { logArchivePhysicalFingerprint } from '@authrim/ar-lib-logging/iceberg';
 import type { LogArchiveRecord } from '@authrim/ar-lib-logging/iceberg/schema';
 import { pipelineMetadata } from '../../../../ar-lib-logging/src/iceberg/__tests__/fixtures';
+import { IcebergBudgetError } from '@authrim/ar-lib-logging/iceberg';
 import { icebergFixture } from './log-iceberg-test-fixture';
 import {
   cleanupLogIcebergRetryPage,
@@ -239,6 +240,208 @@ describe('bounded retry body cleanup', () => {
       const load = vi.spyOn(ports.catalog, 'loadTable');
       expect((await run()).retired).toBe(2);
       expect(load).toHaveBeenCalledTimes(1);
+    });
+    describe('several rows in one read', () => {
+      const HOUR = 3_600_000;
+      // Rows the stream accepted: only those carry the upper bound a batch needs.
+      const accept = (id: string, at: number) =>
+        f.db
+          .prepare(
+            'UPDATE log_iceberg_outbox SET created_at=?,updated_at=?,stream_acknowledged_at=?,stream_attempt_count=1,stream_obligation_at=? WHERE id=?'
+          )
+          .run(at, at, at + 1000, at, id);
+      const proofReads = () => {
+        const lists: string[] = [];
+        const store = ports.store;
+        ports.store = (table) => {
+          const inner = store(table);
+          return new Proxy(inner, {
+            get(target, property, receiver) {
+              const value = Reflect.get(target, property, receiver) as unknown;
+              if (typeof value !== 'function') return value;
+              return (...args: unknown[]) => {
+                // Every proof read starts by reading the snapshot's manifest list.
+                if (typeof args[0] === 'string' && /snap-.*\.avro$/.test(args[0]))
+                  lists.push(args[0]);
+                return (value as (...a: unknown[]) => unknown).apply(target, args);
+              };
+            },
+          });
+        };
+        return lists;
+      };
+      const several = async (ids: string[], at = f.now - 8 * DAY) => {
+        const staged = [];
+        for (const [index, id] of ids.entries()) {
+          const record = await f.record(id, { ingestedAt: at + index * 1000 });
+          const row = await stage(record);
+          accept(row.id, at + index * 1000);
+          staged.push({ ...row, record });
+        }
+        return staged;
+      };
+      it('proves rows of one tenant and dataset with one read', async () => {
+        const rows = await several(['a', 'b', 'c']);
+        for (const row of rows) await append(row.record);
+        const lists = proofReads();
+        const payload = vi.spyOn(ports, 'readPayload');
+        expect(await run()).toEqual({ leased: true, retired: 3, retained: 0, failed: 0 });
+        expect(lists).toHaveLength(1);
+        // Each payload is read once, by the batch, and not again for retiring.
+        expect(payload).toHaveBeenCalledTimes(3);
+      });
+      it('proves the rows one at a time when one record of the batch is not in the table', async () => {
+        const rows = await several(['a', 'b', 'c']);
+        await append(rows[0].record);
+        await append(rows[2].record);
+        const result = await run();
+        expect(result.retired).toBe(2);
+        expect(result.failed).toBe(1);
+        expect(objects.get(rows[1].key)?.bytes.length).toBeGreaterThan(0);
+        expect(code(rows[1].id)).toMatch(/record_missing|wide_look_waiting/);
+        // Known to be missing: it no longer joins a batch, so the others' batch is not spoiled.
+        const more = await several(['d', 'e']);
+        for (const row of more) await append(row.record);
+        f.db.exec('UPDATE log_iceberg_outbox SET next_attempt_at=0');
+        const lists = proofReads();
+        expect((await run()).retired).toBe(2);
+        expect(objects.get(rows[1].key)?.bytes.length).toBeGreaterThan(0);
+        // One batch read for d and e, and the missing row's own reads.
+        expect(lists.length).toBeGreaterThanOrEqual(2);
+      });
+      it('does not batch rows whose bounds lie far apart', async () => {
+        const [near] = await several(['near']);
+        const [far] = await several(['far'], f.now - 8 * DAY + 5 * HOUR);
+        await append(near.record);
+        await append(far.record);
+        const lists = proofReads();
+        expect((await run()).retired).toBe(2);
+        expect(lists).toHaveLength(2);
+      });
+      it('retires nothing a batch did not prove: a record that differs from the committed one stays', async () => {
+        const rows = await several(['a', 'b']);
+        // The table holds a valid record of the same event that is not the retry payload.
+        await append({ ...rows[0].record, event_at: rows[0].record.event_at + 1 });
+        await append(rows[1].record);
+        const result = await run();
+        expect(result.retired).toBe(1);
+        expect(result.failed).toBe(1);
+        expect(objects.get(rows[0].key)?.bytes.length).toBeGreaterThan(0);
+      });
+      // The next `count` proof reads run out of budget as they start.
+      const failProofReads = (count: number) => {
+        const state = { left: count };
+        const store = ports.store;
+        ports.store = (table) => {
+          const inner = store(table);
+          return new Proxy(inner, {
+            get(target, property, receiver) {
+              const value = Reflect.get(target, property, receiver) as unknown;
+              if (typeof value !== 'function') return value;
+              return (...args: unknown[]) => {
+                if (
+                  typeof args[0] === 'string' &&
+                  /snap-.*\.avro$/.test(args[0]) &&
+                  state.left-- > 0
+                )
+                  throw new IcebergBudgetError('read budget');
+                return (value as (...a: unknown[]) => unknown).apply(target, args);
+              };
+            },
+          });
+        };
+        return state;
+      };
+      it('proves each row on its own when the batch read runs out of budget', async () => {
+        const rows = await several(['a', 'b', 'c']);
+        for (const row of rows) await append(row.record);
+        failProofReads(1);
+        const lists = proofReads();
+        // The union of the bounds can cost more than one proof: the batch says nothing about a row.
+        expect(await run()).toEqual({ leased: true, retired: 3, retained: 0, failed: 0 });
+        expect(lists).toHaveLength(4);
+      });
+      it('does not try a batch again with rows whose batch failed', async () => {
+        const rows = await several(['a', 'b', 'c']);
+        for (const row of rows) await append(row.record);
+        const failing = failProofReads(Number.MAX_SAFE_INTEGER);
+        const lists = proofReads();
+        expect(await run()).toEqual({ leased: true, retired: 0, retained: 0, failed: 3 });
+        for (const row of rows) expect(code(row.id)).toBe('log_iceberg_retry_cleanup_read_budget');
+        failing.left = 0;
+        lists.length = 0;
+        f.db.exec('UPDATE log_iceberg_outbox SET next_attempt_at=0');
+        expect((await run()).retired).toBe(3);
+        expect(lists).toHaveLength(3);
+      });
+      it('records at once that a failed batch must not be tried again', async () => {
+        const rows = await several(['a', 'b']);
+        for (const row of rows) await append(row.record);
+        failProofReads(1);
+        const verify = ports.store;
+        let calls = 0;
+        let marked: (string | null)[] = [];
+        ports.store = (table) => {
+          // The first call is the batch's read, the second the first read after it.
+          if (++calls === 2) marked = rows.map((row) => code(row.id));
+          return verify(table);
+        };
+        await run();
+        // By the first read after the batch, both rows already carried the mark.
+        expect(marked).toEqual([
+          'log_iceberg_retry_cleanup_prove_alone',
+          'log_iceberg_retry_cleanup_prove_alone',
+        ]);
+      });
+      it('gives up a batch whose payloads take the page, and does not prepare it again', async () => {
+        vi.useFakeTimers({ toFake: ['Date'] });
+        try {
+          const rows = await several(['a', 'b', 'c']);
+          for (const row of rows) await append(row.record);
+          const read = ports.readPayload;
+          const payload = vi.fn(async (ref: Parameters<typeof read>[0]) => {
+            vi.setSystemTime(Date.now() + 7000);
+            return read(ref);
+          });
+          ports.readPayload = payload;
+          await run();
+          for (const row of rows)
+            expect(code(row.id)).toBe('log_iceberg_retry_cleanup_prove_alone');
+          const first = payload.mock.calls.length;
+          ports.readPayload = read;
+          const lists = proofReads();
+          f.db.exec('UPDATE log_iceberg_outbox SET next_attempt_at=0');
+          expect((await run()).retired).toBe(3);
+          // One read a row: no batch was prepared for rows that carry the mark.
+          expect(lists).toHaveLength(3);
+          expect(first).toBeLessThan(3);
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+      it('keeps a row out of batches when its own proof is put off for lack of time', async () => {
+        const rows = await several(['a', 'b']);
+        for (const row of rows) await append(row.record);
+        f.db
+          .prepare('UPDATE log_iceberg_outbox SET last_error_code=? WHERE id=?')
+          .run('log_iceberg_retry_cleanup_read_budget', rows[0].id);
+        f.db
+          .prepare('UPDATE log_iceberg_outbox SET last_error_code=? WHERE id=?')
+          .run('log_iceberg_retry_cleanup_wide_look_waiting', rows[1].id);
+        vi.useFakeTimers({ toFake: ['Date'] });
+        try {
+          const read = ports.readPayload;
+          ports.readPayload = async (ref) => {
+            // The page has half a second left when the proof would start.
+            vi.setSystemTime(Date.now() + 9800);
+            return read(ref);
+          };
+          await run();
+        } finally {
+          vi.useRealTimers();
+        }
+        expect(code(rows[0].id)).toBe('log_iceberg_retry_cleanup_prove_alone');
+      });
     });
     it('looks without the bounds when a record is not where its outbox row says', async () => {
       // Ingested by the provider long before this outbox row was created (a restored record).
