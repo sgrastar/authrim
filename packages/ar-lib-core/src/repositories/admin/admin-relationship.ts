@@ -6,6 +6,7 @@
  */
 
 import type { DatabaseAdapter } from '../../db/adapter';
+import { dbFlag } from '../../utils/db-row-values';
 import { requireTenantId } from '../tenant';
 import { BaseRepository, type BaseEntity, generateId, getCurrentTimestamp } from '../base';
 
@@ -339,9 +340,9 @@ export class AdminRelationshipRepository extends BaseRepository<AdminRelationshi
       to_type: row.to_type as string,
       to_id: row.to_id as string,
       permission_level: row.permission_level as AdminRelationship['permission_level'],
-      is_transitive: Boolean(row.is_transitive),
+      is_transitive: dbFlag(row.is_transitive),
       expires_at: row.expires_at as number | null,
-      is_bidirectional: Boolean(row.is_bidirectional),
+      is_bidirectional: dbFlag(row.is_bidirectional),
       metadata,
       created_by: row.created_by as string | null,
       created_at: row.created_at as number,

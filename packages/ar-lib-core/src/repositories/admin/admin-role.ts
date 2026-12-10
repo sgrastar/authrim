@@ -6,6 +6,7 @@
  */
 
 import type { DatabaseAdapter } from '../../db/adapter';
+import { dbFlag } from '../../utils/db-row-values';
 import { requireTenantId } from '../tenant';
 import { BaseRepository, type BaseEntity, generateId, getCurrentTimestamp } from '../base';
 import { guardClause, type AdminWriteGuard } from './write-guard';
@@ -317,7 +318,7 @@ export class AdminRoleRepository extends BaseRepository<AdminRoleEntity> {
       permissions_json: row.permissions_json as string,
       hierarchy_level: (row.hierarchy_level as number) ?? 0,
       role_type: row.role_type as AdminRoleType,
-      is_system: Boolean(row.is_system),
+      is_system: dbFlag(row.is_system),
       inherits_from: row.inherits_from as string | null,
       created_at: row.created_at as number,
       updated_at: row.updated_at as number,
@@ -352,7 +353,7 @@ export class AdminRoleRepository extends BaseRepository<AdminRoleEntity> {
       hierarchy_level: entity.hierarchy_level,
       role_type: entity.role_type,
       // findById returns the raw row, where SQLite hands back 0/1 instead of a boolean.
-      is_system: Boolean(entity.is_system),
+      is_system: dbFlag(entity.is_system),
       inherits_from: entity.inherits_from,
       created_at: entity.created_at,
       updated_at: entity.updated_at,
@@ -734,7 +735,7 @@ export class AdminRoleAssignmentRepository extends BaseRepository<AdminRoleAssig
           permissions,
           hierarchy_level: (row.hierarchy_level as number) ?? 0,
           role_type: row.role_type as AdminRoleType,
-          is_system: Boolean(row.is_system),
+          is_system: dbFlag(row.is_system),
           inherits_from: row.inherits_from as string | null,
           created_at: row.role_created_at as number,
           updated_at: row.role_updated_at as number,
@@ -789,7 +790,7 @@ export class AdminRoleAssignmentRepository extends BaseRepository<AdminRoleAssig
             email: row.user_email as string,
             name: row.user_name as string | null,
             status: row.user_status as string,
-            is_active: Boolean(row.user_is_active),
+            is_active: dbFlag(row.user_is_active),
           }
         : null,
     }));

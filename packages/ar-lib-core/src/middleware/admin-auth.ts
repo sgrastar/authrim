@@ -57,6 +57,7 @@ export {
   resolveMachineTenantScope,
 };
 import { adminIpMatchesRange, getAdminRequestClientIp } from '../utils/admin-ip-match';
+import { dbFlag, dbInteger } from '../utils/db-row-values';
 import { importJWK, type CryptoKey, type JWK, type JWTPayload } from 'jose';
 
 const log = createLogger().module('ADMIN-AUTH');
@@ -510,7 +511,7 @@ export async function authenticateAdminSessionForTenant(
     const now = Date.now();
 
     // Fetch session from admin_sessions
-    const session = await adminAdapter.queryOne<{
+    const sessionRow = await adminAdapter.queryOne<{
       id: string;
       tenant_id: string;
       admin_user_id: string;
@@ -525,6 +526,17 @@ export async function authenticateAdminSessionForTenant(
       parent_session_id?: string | null;
       derived_target_tenant_id?: string | null;
     }>('SELECT * FROM admin_sessions WHERE id = ? AND expires_at > ?', [sessionId, now]);
+    // One place reads the integer columns, so every use below sees what D1 returns whatever the
+    // database: numbers for the times and 0/1 for the flag (a PostgreSQL driver returns strings).
+    const session = sessionRow && {
+      ...sessionRow,
+      expires_at: dbInteger(sessionRow.expires_at),
+      mfa_verified: dbFlag(sessionRow.mfa_verified) ? 1 : 0,
+      mfa_verified_at: dbInteger(sessionRow.mfa_verified_at),
+      passkey_verified_at: dbInteger(sessionRow.passkey_verified_at),
+      second_factor_verified_at: dbInteger(sessionRow.second_factor_verified_at),
+      created_at: dbInteger(sessionRow.created_at),
+    };
 
     if (!session) {
       log.debug('Admin session not found or expired', { sessionId: sessionId.substring(0, 8) });
@@ -556,7 +568,7 @@ export async function authenticateAdminSessionForTenant(
         parent.parent_session_id ||
         parent.tenant_id !== session.tenant_id ||
         parent.admin_user_id !== session.admin_user_id ||
-        parent.expires_at < session.expires_at
+        dbInteger(parent.expires_at) < session.expires_at
       ) {
         log.warn('Derived Admin session parent is invalid', {
           sessionId: session.id.substring(0, 8),

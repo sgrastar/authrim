@@ -6,6 +6,7 @@
  */
 
 import type { DatabaseAdapter } from '../../db/adapter';
+import { dbFlag } from '../../utils/db-row-values';
 import { requireTenantId } from '../tenant';
 import { BaseRepository, type BaseEntity, generateId, getCurrentTimestamp } from '../base';
 
@@ -386,8 +387,8 @@ export class AdminPolicyRepository extends BaseRepository<AdminPolicyEntity> {
       resource_pattern: row.resource_pattern as string,
       actions,
       conditions,
-      is_active: Boolean(row.is_active),
-      is_system: Boolean(row.is_system),
+      is_active: dbFlag(row.is_active),
+      is_system: dbFlag(row.is_system),
       created_at: row.created_at as number,
       updated_at: row.updated_at as number,
     };

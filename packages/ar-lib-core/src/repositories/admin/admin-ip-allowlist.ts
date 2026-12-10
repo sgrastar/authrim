@@ -7,6 +7,7 @@
  */
 
 import type { DatabaseAdapter } from '../../db/adapter';
+import { dbFlag } from '../../utils/db-row-values';
 import { requireTenantId } from '../tenant';
 import { adminIpMatchesRange } from '../../utils/admin-ip-match';
 import { BaseRepository, type BaseEntity, generateId, getCurrentTimestamp } from '../base';
@@ -333,7 +334,7 @@ export class AdminIpAllowlistRepository extends BaseRepository<AdminIpAllowlistE
       ip_range: row.ip_range as string,
       ip_version: row.ip_version as 4 | 6,
       description: row.description as string | null,
-      enabled: Boolean(row.enabled),
+      enabled: dbFlag(row.enabled),
       created_by: row.created_by as string | null,
       created_at: row.created_at as number,
       updated_at: row.updated_at as number,

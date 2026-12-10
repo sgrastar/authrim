@@ -6,6 +6,7 @@
  */
 
 import type { DatabaseAdapter } from '../../db/adapter';
+import { dbInteger } from '../../utils/db-row-values';
 import { BaseRepository, type BaseEntity, generateId, getCurrentTimestamp } from '../base';
 import type { AdminPasskey, AdminPasskeyCreateInput } from '../../types/admin-user';
 
@@ -294,13 +295,13 @@ export class AdminPasskeyRepository extends BaseRepository<AdminPasskeyEntity> {
       admin_user_id: row.admin_user_id as string,
       credential_id: row.credential_id as string,
       public_key: row.public_key as string,
-      counter: (row.counter as number) ?? 0,
+      counter: dbInteger(row.counter as number) ?? 0,
       device_name: row.device_name as string | null,
       transports,
       attestation_type: row.attestation_type as string | null,
       aaguid: row.aaguid as string | null,
-      created_at: row.created_at as number,
-      last_used_at: row.last_used_at as number | null,
+      created_at: dbInteger(row.created_at as number),
+      last_used_at: dbInteger(row.last_used_at as number | null),
     };
   }
 
