@@ -6,6 +6,7 @@
  */
 
 import type { DatabaseAdapter } from '../../db/adapter';
+import { dbFlag } from '../../utils/db-row-values';
 import { requireTenantId } from '../tenant';
 import { BaseRepository, type BaseEntity, generateId, getCurrentTimestamp } from '../base';
 
@@ -252,7 +253,7 @@ export class AdminRebacDefinitionRepository extends BaseRepository<AdminRebacDef
       display_name: row.display_name as string | null,
       description: row.description as string | null,
       priority: (row.priority as number) ?? 0,
-      is_system: Boolean(row.is_system),
+      is_system: dbFlag(row.is_system),
       created_at: row.created_at as number,
       updated_at: row.updated_at as number,
     };
