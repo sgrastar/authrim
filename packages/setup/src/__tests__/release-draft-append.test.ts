@@ -614,6 +614,76 @@ describe('same-version draft append identity, evidence and Control coverage', ()
     );
   });
 
+  it('accepts a draft that only gained migrations of a stream with no database here', async () => {
+    unpublished.mockReset();
+    const definition = RELEASE_MIGRATION_STREAM_DEFINITIONS.find(
+      (candidate) => candidate.id === 'control-postgresql'
+    )!;
+    const elsewhere = {
+      id: definition.id,
+      schemaFamily: definition.schemaFamily,
+      dialect: definition.dialect,
+      targetKind: definition.targetKind,
+      logicalRoles: [...definition.logicalRoles],
+      files: [sqlFile('001_control_rollout_status.sql')],
+    };
+    const withOtherInstallKind = ReleaseMigrationManifestSchema.parse({
+      ...installed,
+      upgradePaths: installed.upgradePaths!.map((path) => ({
+        ...path,
+        streams: [...path.streams, elsewhere],
+      })),
+      streams: [...installed.streams, elsewhere],
+    });
+    const checksum = calculateReleaseManifestChecksum(withOtherInstallKind);
+    expect(checksum).not.toBe(installedChecksum);
+
+    const append = resolve({ manifest: withOtherInstallKind, manifestChecksum: checksum })!;
+    expect(append.appendedFileCount).toBe(0);
+    expect(unpublished).toHaveBeenCalledOnce();
+    // Nothing is planned for this environment's databases, and none of them is handed to Control.
+    const execution = resolveReleaseMigrationExecutionManifest({
+      targetManifest: withOtherInstallKind,
+      installedProductVersion: VERSION,
+      sameVersionDraftAppend: append,
+    });
+    for (const id of ['core-d1', 'pii-d1']) {
+      expect(execution.streams.find((item) => item.id === id)!.files).toEqual([]);
+    }
+    // Each database is still read back against the files the lock records for it.
+    const verify = vi.fn(async () => ({ success: true }));
+    await verifyDraftAppendDatabaseEvidence({ append, targets, verify });
+    expect(verify).toHaveBeenCalledTimes(targets.length);
+
+    // Known limit: with such a stream present, a metadata-only change is accepted as well (the
+    // lock holds no record of the other streams to compare with).
+    const metadataToo = ReleaseMigrationManifestSchema.parse({
+      ...withOtherInstallKind,
+      rollout: {
+        databaseExecution: 'setup_then_control',
+        workerActivation: 'after_required_databases',
+        adminMutationMode: 'available',
+      },
+    });
+    expect(
+      resolve({
+        manifest: metadataToo,
+        manifestChecksum: calculateReleaseManifestChecksum(metadataToo),
+      })!.appendedFileCount
+    ).toBe(0);
+
+    // A database that is behind in its own stream is not excused by the other stream.
+    const behind = installedTargets();
+    behind[pii.id] = state('pii-d1', []);
+    expect(() =>
+      resolve({
+        manifest: withOtherInstallKind,
+        manifestChecksum: checksum,
+        lock: lockAt(behind),
+      })
+    ).toThrow(`draft_append_rejected:${VERSION}:target_evidence_missing`);
+  });
+
   it('verifies every automatic D1 target against its recorded files, changed or not', async () => {
     const append = resolve()!;
     const verify = vi.fn(async (_database: string, files: readonly unknown[]) =>
