@@ -436,6 +436,15 @@ export function disableTenantAliasDirectory(
   return writeTenantAliases(env, input, 'disabled');
 }
 
+/**
+ * Reads what a discovery alias write reads (the lookup registry snapshot and its generation) and
+ * writes nothing. A caller runs it before a step it cannot take back, so a registry that has not
+ * propagated yet stops the request while the request can still be sent again unchanged.
+ */
+export async function assertTenantDiscoveryAliasDirectoryWritable(env: Env): Promise<void> {
+  await createLookupBucketWriteResolver(env);
+}
+
 export function prepareTenantDiscoveryAliasDirectory(
   env: Env,
   input: TenantDiscoveryAliasDirectoryInput

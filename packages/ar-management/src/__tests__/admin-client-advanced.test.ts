@@ -51,6 +51,8 @@ vi.mock('../admin-shared', async (original) => ({
 vi.mock('../tenant-alias-directory', async (original) => ({
   ...(await original<typeof import('../tenant-alias-directory')>()),
   resolveTenantDiscoveryAliasDirectoryInput: async (_env: unknown, input: unknown) => input,
+  assertTenantDiscoveryAliasDirectoryWritable: async () => undefined,
+  prepareTenantDiscoveryAliasDirectory: async () => undefined,
   ensureActiveTenantDiscoveryAliasDirectory: async () => undefined,
 }));
 

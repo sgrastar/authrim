@@ -161,6 +161,8 @@ function isRetryableDownstreamIntrospectionError(error?: string | null): boolean
     normalized.includes('tenant not found') ||
     normalized.includes('tenant_not_found') ||
     normalized.includes('lookup_registry_snapshot_unavailable') ||
+    normalized.includes('lookup_registry_generation_mismatch') ||
+    normalized.includes('snapshot_generation_propagating') ||
     normalized.includes('missing_snapshot') ||
     normalized.includes('missing_generation') ||
     normalized.includes('connection reset') ||
@@ -197,6 +199,12 @@ export function toSafeDownstreamIntrospectionDiagnostic(error: string): string {
     if (normalized.includes('lookup_registry_snapshot_unavailable')) {
       return `http_${httpStatus}:lookup_registry_snapshot_unavailable`;
     }
+    if (
+      normalized.includes('snapshot_generation_propagating') ||
+      normalized.includes('lookup_registry_generation_mismatch')
+    ) {
+      return `http_${httpStatus}:snapshot_generation_propagating`;
+    }
     if (normalized.includes('workers_dev_script_not_found')) {
       return `http_${httpStatus}:workers_dev_script_not_found`;
     }
@@ -232,6 +240,8 @@ function describeReadinessWait(error: string): string {
   }
   if (
     normalized.includes('lookup_registry_snapshot_unavailable') ||
+    normalized.includes('lookup_registry_generation_mismatch') ||
+    normalized.includes('snapshot_generation_propagating') ||
     normalized.includes('missing_snapshot') ||
     normalized.includes('missing_generation')
   ) {

@@ -62,6 +62,7 @@ import {
   IAL_LEVELS,
   type IAL,
   type AdminAuthContext,
+  markIdempotentResponseRetryable,
 } from '@authrim/ar-lib-core';
 import {
   parseClientStringArray,
@@ -73,9 +74,12 @@ import {
 } from './admin-shared';
 import {
   disableTenantDiscoveryAliasDirectoryIfPublished,
+  assertTenantDiscoveryAliasDirectoryWritable,
   ensureActiveTenantDiscoveryAliasDirectory,
+  prepareTenantDiscoveryAliasDirectory,
   resolveTenantDiscoveryAliasDirectoryInput,
 } from './tenant-alias-directory';
+import { lookupRegistryPropagationError } from './account-directory-errors';
 import { refuseIDTokenSigningAlgorithm } from './id-token-signing-policy';
 import { OIDC_SIGNING_ALGORITHMS } from '@authrim/ar-lib-core/utils/oidc-signing';
 import { REDIRECT_URI_POLICY_DESCRIPTION, redirectUriRefusedByPolicy } from './redirect-uri-policy';
@@ -929,6 +933,9 @@ async function tokenExchangeCeilingWarnings(
 }
 
 export async function adminClientCreateHandler(c: Context<{ Bindings: Env }>) {
+  // Until the client row is written, a failure leaves nothing behind and the request can be sent
+  // again as it is.
+  let clientStored = false;
   try {
     const body = await c.req.json<{
       jwks?: Record<string, unknown> | null;
@@ -1632,6 +1639,16 @@ export async function adminClientCreateHandler(c: Context<{ Bindings: Env }>) {
       '',
       0
     );
+    // Both registries the discovery alias needs are read before the step-up receipt is spent: one
+    // that has not propagated yet (right after an environment's first publication) then stops the
+    // request while it can still be sent again unchanged.
+    const newClientId = crypto.randomUUID();
+    const discoveryAlias = await resolveTenantDiscoveryAliasDirectoryInput(c.env, {
+      tenantId,
+      aliasKind: 'client_id',
+      aliasValue: newClientId,
+    });
+    await assertTenantDiscoveryAliasDirectoryWritable(c.env);
     const refused = await requireClientTrustStepUp(c, {
       tenantId,
       level: createInput.enabled ? 'L2' : 'L0',
@@ -1650,7 +1667,12 @@ export async function adminClientCreateHandler(c: Context<{ Bindings: Env }>) {
       },
     });
     if (refused) return refused;
+    // Reserve the discovery alias before the client row, as dynamic registration does, so a
+    // failure here leaves no client behind.
+    createInput.client_id = newClientId;
+    await prepareTenantDiscoveryAliasDirectory(c.env, discoveryAlias);
     const client = await authCtx.repositories.client.create(createInput);
+    clientStored = true;
 
     let webOriginRegistry: WebOriginRegistryDocument = { origins: [] };
     if (webOriginRegistryPayload) {
@@ -1674,11 +1696,6 @@ export async function adminClientCreateHandler(c: Context<{ Bindings: Env }>) {
       }
     }
 
-    const discoveryAlias = await resolveTenantDiscoveryAliasDirectoryInput(c.env, {
-      tenantId,
-      aliasKind: 'client_id',
-      aliasValue: client.client_id,
-    });
     await ensureActiveTenantDiscoveryAliasDirectory(c.env, discoveryAlias);
 
     await putClient(c.env, {
@@ -1902,6 +1919,16 @@ export async function adminClientCreateHandler(c: Context<{ Bindings: Env }>) {
       201
     );
   } catch (error) {
+    const propagating = clientStored ? null : lookupRegistryPropagationError(error);
+    if (propagating) {
+      // No client was written, so the same Idempotency-Key must reach the handler again instead
+      // of replaying this answer for the rest of its lifetime. The registries are checked before
+      // the step-up receipt is spent; if one changes between that check and the alias write, the
+      // next attempt is asked for a fresh approval.
+      markIdempotentResponseRetryable(c);
+      c.header('Retry-After', '1');
+      return c.json(propagating, 503);
+    }
     logSanitizedError('Admin client create error', error);
     return c.json(
       {
