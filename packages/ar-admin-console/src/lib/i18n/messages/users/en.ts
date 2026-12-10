@@ -174,5 +174,21 @@ export const enUsers: Record<keyof typeof jaUsers, string> = {
 	'usr.d.edit.removeValue': 'Remove value {index} of {name}',
 	'usr.d.edit.noFields': 'No editable attribute schema is configured.',
 	'usr.d.edit.emailNotice':
-		'A changed email address starts unverified. Replacing an existing address also ends its sign-in sessions.'
+		'A changed email address starts unverified. Replacing an existing address also ends its sign-in sessions.',
+	'sess.page.desc':
+		'The sessions of end users who are signed in to this tenant. End one from the user’s page.',
+	'sess.list.title': 'Sessions',
+	'sess.search': 'User ID',
+	'sess.search.exact': 'Search matches the whole user ID exactly. Type it and press Enter.',
+	'sess.filter.status': 'Status',
+	'sess.status.active': 'Signed in',
+	'sess.status.expired': 'Expired',
+	'sess.status.all': 'All',
+	'sess.col.user': 'User',
+	'sess.noAccess': 'You do not have access to sessions.',
+	'sess.loadFailed': 'The sessions could not be loaded.',
+	'sess.empty': 'No one is signed in',
+	'sess.noMatch': 'No session matches',
+	'sess.noMatch.body': 'Change the status, or check the user ID. The user ID must match exactly.',
+	'sess.moreFailed': 'The next sessions could not be loaded. Please try again.'
 };
