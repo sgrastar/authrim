@@ -198,8 +198,8 @@ child tokens from earlier runs are outside the profile's reach and keep the manu
 
 ### Deploying the Workers with cf (opt-in)
 
-Setup deploys Workers with Wrangler. An environment that is already deployed can be switched so
-that its Workers (the core Workers and the UI Workers) are deployed with cf instead:
+Setup deploys Workers with Wrangler. An environment can be switched so that its Workers (the core
+Workers and the UI Workers) are deployed with cf instead:
 
 ```bash
 pnpm run setup worker-deploy-tool --env test            # show the current tool
@@ -216,7 +216,8 @@ git; the settings stay in `.authrim/<env>/wrangler/`).
   it does not change that.
 - A UI Worker is still built by Setup. Setup then bundles that build once and cf deploys the
   bundle (`--prebuilt`); cf never builds the UI itself.
-- A first deployment still needs Wrangler, so only a deployed environment can be switched.
+- An environment that is not deployed yet can be recorded as well (after `init`, before the first
+  `deploy`): its first deployment then uses cf from the start.
 - A setting that cf cannot express stops the run before the Worker is deployed.
 
 ### Deployment readiness and DNS propagation

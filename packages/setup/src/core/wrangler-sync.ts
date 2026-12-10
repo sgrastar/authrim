@@ -16,7 +16,12 @@ import { mkdir, readFile, rm, stat } from 'node:fs/promises';
 import { join, basename } from 'node:path';
 import { writePrivateFileAtomically } from './atomic-file.js';
 import { getEnvironmentPaths } from './paths.js';
-import { generateWranglerConfig, toToml, type ResourceIds } from './wrangler.js';
+import {
+  bootstrapWranglerOptions,
+  generateWranglerConfig,
+  toToml,
+  type ResourceIds,
+} from './wrangler.js';
 import { serializeCfProjectConfig } from './cf-worker-config.js';
 import type { AuthrimConfig } from './config.js';
 import { getEnabledComponents, WORKER_COMPONENTS, type WorkerComponent } from './naming.js';
@@ -444,6 +449,85 @@ export async function saveMasterWranglerConfigs(
   }
 
   return { success: errors.length === 0, files, errors };
+}
+
+// =============================================================================
+// First-deployment (bootstrap) configurations
+// =============================================================================
+
+/** The file a first deployment gives Wrangler for a Worker deployed before its targets exist. */
+export const BOOTSTRAP_WRANGLER_CONFIG_FILE = 'wrangler.bootstrap.toml';
+
+/** Workers that a first deployment uploads once without the bindings whose targets come later. */
+export const BOOTSTRAP_WORKER_COMPONENTS = [
+  'ar-control',
+  'ar-auth',
+  'ar-bridge',
+  'ar-vc',
+] as const satisfies readonly WorkerComponent[];
+
+type BootstrapWorkerComponent = (typeof BOOTSTRAP_WORKER_COMPONENTS)[number];
+
+/** Where the cf form of a Worker's bootstrap configuration is kept, beside the master files. */
+export function getMasterCfBootstrapConfigPath(
+  envPaths: ReturnType<typeof getEnvironmentPaths>,
+  component: string
+): string {
+  return join(envPaths.wrangler, `${component}.bootstrap.cf.json`);
+}
+
+/**
+ * Write the bootstrap configuration of each listed Worker that has one: `wrangler.bootstrap.toml`
+ * in its package, and the same settings in the form the cf CLI deploys from beside the master
+ * files.
+ *
+ * They are deploy artifacts, written again from the current settings on every deployment so that
+ * an interrupted first deployment never resumes with an older set of bindings. As with the full
+ * configuration, only an environment switched to cf needs the cf form: elsewhere a setting cf
+ * cannot express leaves it out instead of failing the deployment.
+ */
+export async function writeBootstrapWorkerConfigs(input: {
+  baseDir: string;
+  env: string;
+  packagesDir: string;
+  config: AuthrimConfig;
+  resourceIds: ResourceIds;
+  workersSubdomain?: string;
+  components: readonly WorkerComponent[];
+}): Promise<void> {
+  const envPaths = getEnvironmentPaths({ baseDir: input.baseDir, env: input.env });
+  const cfRequired =
+    workerDeployToolOfLock((await loadLockFileAuto(input.baseDir, input.env)).lock) === 'cf';
+  for (const component of BOOTSTRAP_WORKER_COMPONENTS) {
+    if (!input.components.includes(component)) continue;
+    const componentDir = join(input.packagesDir, component);
+    if (!existsSync(componentDir)) continue;
+    const bootstrapConfig = generateWranglerConfig(
+      component,
+      input.config,
+      input.resourceIds,
+      input.workersSubdomain,
+      bootstrapWranglerOptions(component satisfies BootstrapWorkerComponent)
+    );
+    const tomlContent = toToml(bootstrapConfig, input.env);
+    await writePrivateFileAtomically(
+      join(componentDir, BOOTSTRAP_WRANGLER_CONFIG_FILE),
+      tomlContent,
+      0o644
+    );
+    const cfConfigPath = getMasterCfBootstrapConfigPath(envPaths, component);
+    try {
+      await mkdir(envPaths.wrangler, { recursive: true });
+      await writeWranglerFileAtomically(
+        cfConfigPath,
+        serializeCfProjectConfig(bootstrapConfig, tomlContent)
+      );
+    } catch (error) {
+      // A copy from an earlier run names another TOML than this one; a cf deployment refuses it.
+      await rm(cfConfigPath, { force: true }).catch(() => undefined);
+      if (cfRequired) throw error;
+    }
+  }
 }
 
 // =============================================================================

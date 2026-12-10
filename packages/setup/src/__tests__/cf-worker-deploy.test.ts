@@ -489,11 +489,20 @@ describe('switching the deploy tool', () => {
     expect((await loadLockFile({ path }))?.workerDeploy).toBeUndefined();
   });
 
-  it('refuses an environment with no deployed core Worker', async () => {
-    const lockPath = await writeLock({ workers: { 'ar-login-ui': { name: 'test-ar-login-ui' } } });
-    await expect(
-      switchWorkerDeployTool({ baseDir: rootDir, env: 'test', tool: 'cf' })
-    ).rejects.toThrow('cf_worker_deploy_requires_deployed_environment:test');
-    expect((await loadLockFile({ path: lockPath }))?.workerDeploy).toBeUndefined();
+  it('records cf for an environment that is not deployed yet', async () => {
+    const lockPath = await writeLock();
+    const result = await switchWorkerDeployTool({
+      baseDir: rootDir,
+      env: 'test',
+      tool: 'cf',
+      now: new Date('2026-12-10T05:00:00.000Z'),
+    });
+    // Nothing is deployed, so no Worker's settings can be behind: its first deployment
+    // generates them and uses cf from the start.
+    expect(result).toEqual({ previous: 'wrangler', current: 'cf', changed: true, notReady: [] });
+    expect((await loadLockFile({ path: lockPath }))?.workerDeploy).toEqual({
+      tool: 'cf',
+      switchedAt: '2026-12-10T05:00:00.000Z',
+    });
   });
 });
