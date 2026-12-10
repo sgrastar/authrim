@@ -114,6 +114,11 @@ describe('reads that write', () => {
       '/api/admin/tenant-policy/presets',
       '/api/admin/settings/meta',
       '/api/admin/tenants/t1/settings',
+      // The settings views read without writing on a read-only deployment.
+      '/api/admin/tenants/t1/settings/oauth',
+      '/api/admin/clients/c1/settings',
+      '/api/admin/clients/c1/settings/client',
+      '/api/admin/platform/settings/oauth',
       '/api/admin/tenants/t1/directory-auth/compliance/evidence-exports',
       '/api/admin/me/keyring',
       '/api/admin/pluginsx',
@@ -124,7 +129,7 @@ describe('reads that write', () => {
   });
 
   it('every entry is a plain route under /api/admin with a reason', () => {
-    expect(ADMIN_API_READ_ONLY_REFUSED_READS).toHaveLength(20);
+    expect(ADMIN_API_READ_ONLY_REFUSED_READS).toHaveLength(16);
     for (const { route, why } of ADMIN_API_READ_ONLY_REFUSED_READS) {
       expect(route).toMatch(/^\/api\/admin(\/(:[A-Za-z]+|[a-z-]+))+$/u);
       expect(why.length).toBeGreaterThan(5);
@@ -133,7 +138,7 @@ describe('reads that write', () => {
 
   it('the middleware refuses one on a read-only deployment only', async () => {
     const { instance, reached } = app();
-    const path = '/api/admin/tenants/t1/settings/oauth';
+    const path = '/api/admin/screens';
     expect((await instance.request(path, {}, READ_ONLY)).status).toBe(403);
     expect(reached).not.toHaveBeenCalled();
     expect((await instance.request(path, {}, {})).status).toBe(200);
