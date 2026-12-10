@@ -12,6 +12,7 @@ import {
 } from '@authrim/ar-lib-core';
 import { renderPortableMigrationSql } from '../../../ar-lib-core/src/migrations/sql-portability';
 import { freshInstallMigrationFiles } from '../migrations/fresh-install-files';
+import { createAwsAdminDatabaseAdapter } from './admin-database';
 
 const adminMigrations = new URL('../../../../migrations/admin/postgresql/', import.meta.url);
 
@@ -58,11 +59,13 @@ const NOW = 1_700_000_000_000;
   let databaseCreated = false;
   let pool: Pool;
   let adapter: PostgresAdapter;
+  let targetUrlForAdmin = '';
 
   beforeAll(async () => {
     const url = new URL(databaseUrl ?? '');
     url.pathname = `/${databaseName}`;
     const targetUrl = url.toString();
+    targetUrlForAdmin = targetUrl;
     admin = new Pool({ connectionString: databaseUrl, max: 1 });
     await admin.query(`CREATE DATABASE "${databaseName}"`);
     databaseCreated = true;
@@ -150,6 +153,24 @@ const NOW = 1_700_000_000_000;
     }
     return undefined;
   }
+
+  it('returns BIGINT and COUNT(*) as numbers through the Admin factory only', async () => {
+    await insert('admin_users', adminUser('u-int8', 't-int8'));
+    const sql =
+      'SELECT created_at, (SELECT COUNT(*) FROM admin_users) AS n FROM admin_users WHERE id = ?';
+    const viaFactory = createAwsAdminDatabaseAdapter(targetUrlForAdmin);
+    try {
+      const row = await viaFactory.queryOne<{ created_at: unknown; n: unknown }>(sql, ['u-int8']);
+      expect(row).toEqual({ created_at: NOW, n: 1 });
+      expect(typeof row?.created_at).toBe('number');
+      expect(typeof row?.n).toBe('number');
+    } finally {
+      await viaFactory.close();
+    }
+    // The file's own adapter is a different connection and keeps node-pg's strings.
+    const raw = await adapter.queryOne<{ created_at: unknown; n: unknown }>(sql, ['u-int8']);
+    expect(raw).toEqual({ created_at: String(NOW), n: '1' });
+  });
 
   it('creates the twelve tables and the view', async () => {
     const { rows } = await pool.query<{ table_name: string; table_type: string }>(
