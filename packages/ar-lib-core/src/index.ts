@@ -157,6 +157,7 @@ export * from './utils/logger';
 export * from './utils/origin-validator';
 export * from './utils/registered-client-origin';
 export * from './utils/admin-webauthn-origin';
+export * from './utils/admin-webauthn-challenge-store';
 export * from './utils/pairwise';
 export * from './utils/sd-jwt';
 export * from './utils/ec-keys';
