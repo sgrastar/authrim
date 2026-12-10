@@ -23,6 +23,7 @@ import {
 } from '../replication/generation-catalog';
 import { createAwsSamlRuntime } from '../http-runtime';
 import { loadAwsSamlDeployment, type AwsAssetReader } from './aws-assets';
+import { assertAwsServingStartupReady } from './serving-startup-readiness';
 
 interface DiscoveryCommon {
   endpoint: string;
@@ -196,6 +197,7 @@ export function createReplicatedAwsSamlLambdaHandler(input: ReplicatedHandlerInp
         const loaded = await (input.loadDeployment ?? loadAwsSamlDeployment)({
           location: child.location,
           reader: input.reader,
+          startupReadiness: 'serving',
         });
         children.push(loaded);
         const writer = parseReplicationWriterConfiguration(
@@ -224,7 +226,7 @@ export function createReplicatedAwsSamlLambdaHandler(input: ReplicatedHandlerInp
           loaded.runtime.env.AUTHRIM_REPLICATION_WRITER_SECRET !== config.writerSecret
         )
           throw new Error();
-        await loaded.runtime.assertReady();
+        await assertAwsServingStartupReady(loaded.runtime);
       }
       const runtime = (input.createRuntime ?? createAwsSamlRuntime)({
         tenants: children.map((child) => child.runtime),

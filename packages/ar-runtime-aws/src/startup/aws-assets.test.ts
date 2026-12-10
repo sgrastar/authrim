@@ -570,6 +570,38 @@ it('passes adminApi with its two secrets to the tenant load, and nothing else of
   await loaded.close();
 });
 
+it('loads with the full tenant readiness unless the serving entry asks otherwise', async () => {
+  for (const startupReadiness of [undefined, 'full'] as const) {
+    const value = fixture(undefined, undefined, undefined, adminApi);
+    value.getSecret.mockResolvedValue({
+      arn: value.location.secretArn,
+      versionId: value.location.secretVersionId,
+      value: JSON.stringify({ ...secret, ...adminSecrets }),
+    });
+    const loadTenant = adminLoader();
+    const loaded = await loadAwsSamlDeployment({ ...value, loadTenant, startupReadiness });
+    // No options: the loader's default is the full readiness.
+    expect(loadTenant.mock.calls[0]).toHaveLength(1);
+    await loaded.close();
+  }
+  const value = fixture(undefined, undefined, undefined, adminApi);
+  value.getSecret.mockResolvedValue({
+    arn: value.location.secretArn,
+    versionId: value.location.secretVersionId,
+    value: JSON.stringify({ ...secret, ...adminSecrets }),
+  });
+  const loadTenant = adminLoader();
+  const loaded = await loadAwsSamlDeployment({
+    ...value,
+    loadTenant,
+    startupReadiness: 'serving',
+  });
+  const [tenantInput, ...rest] = loadTenant.mock.calls[0] as unknown[];
+  expect(tenantInput).toHaveProperty('adminApi');
+  expect(rest).toEqual([{}, { startupReadiness: 'serving' }]);
+  await loaded.close();
+});
+
 it.each([
   ['the admin database URL', { loggingCursorHmacSecret: adminSecrets.loggingCursorHmacSecret }],
   ['the cursor secret', { adminDatabaseUrl: adminSecrets.adminDatabaseUrl }],
