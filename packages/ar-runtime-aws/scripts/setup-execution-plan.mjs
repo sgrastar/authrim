@@ -237,7 +237,11 @@ export async function executionSourceDigest(root) {
       if (version.startsWith('workspace:')) await workspace(dependency);
   }
   await workspace('@authrim/ar-runtime-aws');
-  for (const directory of ['migrations/core/postgresql', 'migrations/pii/postgresql'])
+  for (const directory of [
+    'migrations/core/postgresql',
+    'migrations/pii/postgresql',
+    'migrations/admin/postgresql',
+  ])
     await visit(directory);
   for (const file of (await readdir(root)).filter(
     (name) =>

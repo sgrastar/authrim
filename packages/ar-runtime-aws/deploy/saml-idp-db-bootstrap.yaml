@@ -56,6 +56,11 @@ Parameters:
     Default: ''
     AllowedPattern: '^$|^arn:(aws|aws-cn|aws-us-gov):secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[A-Za-z0-9/_+=.@!-]+$'
     Description: Optional synthetic browser SP secret container; only the isolated browser job may populate it.
+  AdminDatabase:
+    Type: String
+    Default: disabled
+    AllowedValues: [disabled, enabled]
+    Description: Opt-in separate Admin database and role (admin suffix); set only on a new InitializationId.
   JobPermissionsBoundaryArn:
     Type: String
     AllowedPattern: '^arn:(aws|aws-cn|aws-us-gov):iam::[0-9]{12}:policy/authrim-dr/boundary/[A-Za-z0-9+=,.@_-]+$'
@@ -105,6 +110,7 @@ Conditions:
           - Ref: AuthStateTableArn
           - ''
   HasBrowserSpSecret: !Not [!Equals [!Ref BrowserSpSecretArn, '']]
+  HasAdminDatabase: !Equals [!Ref AdminDatabase, enabled]
 Resources:
   RuntimeSecret:
     Type: AWS::SecretsManager::Secret
@@ -274,6 +280,7 @@ Resources:
             - HasBrowserSpSecret
             - !Ref BrowserSpSecretArn
             - !Ref 'AWS::NoValue'
+          AUTHRIM_AWS_ADMIN_DATABASE: !If [HasAdminDatabase, enabled, !Ref 'AWS::NoValue']
           AUTHRIM_AWS_RUNTIME_SECRET_ARN: !Ref RuntimeSecret
           AUTHRIM_AWS_INITIALIZATION_ID: !Ref InitializationId
           AUTHRIM_AWS_DATABASE_PREFIX: !Ref DatabasePrefix

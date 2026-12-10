@@ -45,6 +45,8 @@ export interface AwsSamlDeploymentSecrets {
   coreDatabaseUrl: string;
   piiDatabaseUrl: string;
   stateDatabaseUrl: string;
+  /** Present only where the environment opted in to the separate Admin database. */
+  adminDatabaseUrl?: string;
   flowHmacSecret: string;
   lookupReadKeys: LoadActivatedAwsSamlTenantInput['awsLookupReadKeys'];
   replicationWriterSecret?: string;
@@ -184,6 +186,7 @@ export function parseAwsSamlDeploymentSecrets(
       'stateDatabaseUrl',
       'flowHmacSecret',
       'lookupReadKeys',
+      ...(Object.hasOwn(value, 'adminDatabaseUrl') ? ['adminDatabaseUrl'] : []),
       ...(Object.hasOwn(value, 'replicationWriterSecret') ? ['replicationWriterSecret'] : []),
     ]);
     if (Object.hasOwn(value, 'replicationWriterSecret'))
@@ -201,7 +204,12 @@ export function parseAwsSamlDeploymentSecrets(
       value.lookupReadKeys.length > 2
     )
       invalid();
-    for (const url of [value.coreDatabaseUrl, value.piiDatabaseUrl, value.stateDatabaseUrl])
+    for (const url of [
+      value.coreDatabaseUrl,
+      value.piiDatabaseUrl,
+      value.stateDatabaseUrl,
+      ...(Object.hasOwn(value, 'adminDatabaseUrl') ? [value.adminDatabaseUrl] : []),
+    ])
       assertAwsDatabaseTlsUrl(url);
     const generations = new Set<number>();
     for (const key of value.lookupReadKeys) {

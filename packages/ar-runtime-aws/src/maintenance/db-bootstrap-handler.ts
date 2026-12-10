@@ -42,8 +42,9 @@ import {
   loadMaintenanceMigrations,
   maintenanceDatabaseUrl,
   withMaintenanceLock,
-  type DatabaseFamily,
-  type MaintenanceDatabase,
+  type MaintenanceDatabaseFamily,
+  type MaintenanceDatabases,
+  type MaintenanceMigrations,
 } from './database';
 
 const HASH = /^[a-f0-9]{64}$/u;
@@ -58,6 +59,8 @@ export interface MaintenanceConfiguration {
   configSecretVersionId: string;
   runtimeSecretArn: string;
   browserSpSecretArn?: string;
+  /** Opt-in for the separate Admin database; absent keeps the three-database bootstrap. */
+  adminDatabase?: true;
   initializationId: string;
   databasePrefix: string;
   bucket: string;
@@ -110,6 +113,7 @@ export function parseMaintenanceConfiguration(
     ...(environment.AUTHRIM_AWS_BROWSER_SP_SECRET_ARN
       ? { browserSpSecretArn: environment.AUTHRIM_AWS_BROWSER_SP_SECRET_ARN }
       : {}),
+    ...(environment.AUTHRIM_AWS_ADMIN_DATABASE ? { adminDatabase: true as const } : {}),
     initializationId: read('INITIALIZATION_ID'),
     databasePrefix: read('DATABASE_PREFIX'),
     bucket: read('ASSETS_BUCKET'),
@@ -135,7 +139,8 @@ export function parseMaintenanceConfiguration(
     !value.fixtureVersionId ||
     value.fixtureVersionId === 'null' ||
     !/^[A-Za-z0-9-]{32,64}$/u.test(value.configSecretVersionId) ||
-    environment.NODE_EXTRA_CA_CERTS !== '/var/task/certs/rds-ca.pem'
+    environment.NODE_EXTRA_CA_CERTS !== '/var/task/certs/rds-ca.pem' ||
+    ![undefined, '', 'enabled'].includes(environment.AUTHRIM_AWS_ADMIN_DATABASE)
   )
     invalid();
   const prefix = `arn:aws:secretsmanager:${value.region}:${value.bucketOwner}:secret:`;
@@ -287,19 +292,28 @@ function parseFixture(raw: Uint8Array): MaintenanceFixture {
     });
   return fixture;
 }
+/** The families this environment initializes: the three required ones, plus admin on opt-in. */
+function maintenanceFamilies(config: MaintenanceConfiguration): MaintenanceDatabaseFamily[] {
+  return [...DATABASE_FAMILIES, ...(config.adminDatabase ? (['admin'] as const) : [])];
+}
 function databases(
   config: MaintenanceConfiguration,
   secret: AwsSamlDeploymentSecrets
-): Record<DatabaseFamily, MaintenanceDatabase> {
-  const urls = {
+): MaintenanceDatabases {
+  // The opt-in and the stored admin credential must agree: never adopt or drop one silently.
+  if (Boolean(config.adminDatabase) !== Object.hasOwn(secret, 'adminDatabaseUrl')) invalid();
+  const urls: Partial<Record<MaintenanceDatabaseFamily, string>> = {
     core: secret.coreDatabaseUrl,
     pii: secret.piiDatabaseUrl,
     state: secret.stateDatabaseUrl,
+    ...(config.adminDatabase ? { admin: secret.adminDatabaseUrl } : {}),
   };
   return Object.fromEntries(
-    DATABASE_FAMILIES.map((family) => {
+    maintenanceFamilies(config).map((family) => {
       const name = `${config.databasePrefix}_${family}`;
-      const url = new URL(urls[family]);
+      const connectionString = urls[family];
+      if (typeof connectionString !== 'string') invalid();
+      const url = new URL(connectionString);
       if (
         url.hostname !== config.host ||
         Number(url.port) !== config.port ||
@@ -314,11 +328,11 @@ function databases(
           name,
           user: name,
           password: decodeURIComponent(url.password),
-          connectionString: urls[family],
+          connectionString,
         },
       ];
     })
-  ) as Record<DatabaseFamily, MaintenanceDatabase>;
+  ) as MaintenanceDatabases;
 }
 const sdkConfiguration = () => ({
   region: process.env.AWS_REGION,
@@ -412,7 +426,7 @@ export async function handler(event: unknown) {
           invalid();
         const targets = await inspectMaintenanceTargets(
           admin,
-          DATABASE_FAMILIES.map((family) => `${config.databasePrefix}_${family}`)
+          maintenanceFamilies(config).map((family) => `${config.databasePrefix}_${family}`)
         );
         if (targets.databases.length || targets.roles.length) invalid();
         const seed = JSON.parse(
@@ -423,7 +437,7 @@ export async function handler(event: unknown) {
           awsLookupReadKeys: AwsSamlDeploymentSecrets['lookupReadKeys'];
         };
         const urls = Object.fromEntries(
-          DATABASE_FAMILIES.map((family) => [
+          maintenanceFamilies(config).map((family) => [
             family,
             maintenanceDatabaseUrl({
               host: config.host,
@@ -445,6 +459,7 @@ export async function handler(event: unknown) {
             coreDatabaseUrl: urls.core,
             piiDatabaseUrl: urls.pii,
             stateDatabaseUrl: urls.state,
+            ...(config.adminDatabase ? { adminDatabaseUrl: urls.admin } : {}),
             flowHmacSecret: seed.awsFlowRuntimeHmacSecret,
             lookupReadKeys: seed.awsLookupReadKeys,
           }),
@@ -486,12 +501,12 @@ export async function handler(event: unknown) {
         stage = 'initialize_databases';
         const migrations = Object.fromEntries(
           await Promise.all(
-            DATABASE_FAMILIES.map(async (family) => [
+            maintenanceFamilies(config).map(async (family) => [
               family,
               await loadMaintenanceMigrations(family),
             ])
           )
-        ) as Record<DatabaseFamily, Awaited<ReturnType<typeof loadMaintenanceMigrations>>>;
+        ) as MaintenanceMigrations;
         const schema = await initializeMaintenanceDatabases({
           master: admin,
           initializationId: config.initializationId,
