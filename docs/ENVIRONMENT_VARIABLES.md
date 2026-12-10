@@ -147,10 +147,7 @@ stays possible: `POST /api/admin/auth/passkey/options`, `POST /api/admin/auth/pa
 too.
 
 A few reads are refused as well, because today they change stored configuration (they create a
-default on first read, or finish an action): the settings reads
-(`/api/admin/tenants/:tenantId/settings/:category`, `/api/admin/clients/:clientId/settings`,
-`/api/admin/clients/:clientId/settings/:category`, `/api/admin/platform/settings/:category`),
-`/api/admin/screens`, `/api/admin/screens/:id`, `/api/admin/identity-mapping/oidc-scopes`,
+default on first read, or finish an action): `/api/admin/screens`, `/api/admin/screens/:id`, `/api/admin/identity-mapping/oidc-scopes`,
 `/api/admin/tenant-policy`, `/api/admin/signing-keys/status`, `/api/admin/test/signing-key`, `/api/admin/plugins`, `/api/admin/platform/plugins`,
 `/api/admin/tenants/:tenantId/email-settings`, the directory-auth `overview`,
 `migration/campaigns`, `policy`, `compliance/retention` and

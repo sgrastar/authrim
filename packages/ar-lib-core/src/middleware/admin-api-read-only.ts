@@ -53,14 +53,6 @@ const TENANT = '/api/admin/tenants/:tenantId';
  * handler no longer writes.
  */
 export const ADMIN_API_READ_ONLY_REFUSED_READS: ReadonlyArray<{ route: string; why: string }> = [
-  // First read creates the stored settings document.
-  { route: `${TENANT}/settings/:category`, why: 'creates the settings document' },
-  { route: '/api/admin/clients/:clientId/settings', why: 'creates the settings document' },
-  {
-    route: '/api/admin/clients/:clientId/settings/:category',
-    why: 'creates the settings document',
-  },
-  { route: '/api/admin/platform/settings/:category', why: 'creates the settings document' },
   // First read creates defaults.
   { route: '/api/admin/screens', why: 'creates or rewrites the default screens' },
   { route: '/api/admin/screens/:id', why: 'creates or rewrites the default screens' },

@@ -38,7 +38,10 @@ vi.mock('../admin-step-up-gate', () => ({
   refuseAdminFreshAuth: vi.fn(),
 }));
 
-import { createAuditLogFromContext } from '@authrim/ar-lib-core';
+import {
+  createAuditLogFromContext,
+  resolveAuthCorePersistenceAdapterFromEnv,
+} from '@authrim/ar-lib-core';
 import { sweepExternalPluginGates } from '../external-plugin-gate-sweep';
 import settingsV2 from '../routes/settings-v2';
 import {
@@ -342,6 +345,129 @@ describe('Settings API v2', () => {
   afterEach(() => {
     for (const database of adminDatabases) database.close();
     adminDatabases.clear();
+  });
+
+  describe('views on a read-only deployment (ADMIN_API_MODE=read_only)', () => {
+    const READ_ONLY = { ADMIN_API_MODE: 'read_only' };
+    const TENANT_OAUTH = '/api/admin/tenants/tenant_123/settings/oauth';
+
+    async function storedDocuments(env: Env): Promise<number> {
+      let total = 0;
+      for (const table of ['tenant_settings_documents', 'platform_settings_documents']) {
+        const row = await env.DB_ADMIN.prepare(`SELECT COUNT(*) AS n FROM ${table}`).first<{
+          n: number;
+        }>();
+        total += row?.n ?? 0;
+      }
+      return total;
+    }
+
+    const seed = () =>
+      createMockKV({
+        'settings:tenant:tenant_123:oauth': JSON.stringify({ 'oauth.access_token_expiry': 900 }),
+        'client:test-tenant:client_abc:metadata': JSON.stringify({ tenant_id: 'test-tenant' }),
+      });
+
+    it('an ordinary deployment stores the document on the first view (the behaviour kept)', async () => {
+      const { app, mockEnv } = createTestApp({ kv: seed() });
+      expect((await app.request(TENANT_OAUTH, {}, mockEnv)).status).toBe(200);
+      expect(await storedDocuments(mockEnv)).toBeGreaterThan(0);
+    });
+
+    it.each([
+      ['tenant', TENANT_OAUTH, {}],
+      ['platform', '/api/admin/platform/settings/oauth', {}],
+      ['client', '/api/admin/clients/client_abc/settings', { 'X-Tenant-Id': 'test-tenant' }],
+      [
+        'client category',
+        '/api/admin/clients/client_abc/settings/client',
+        { 'X-Tenant-Id': 'test-tenant' },
+      ],
+    ])('the %s view stores nothing and writes no KV key', async (_name, url, headers) => {
+      const kv = seed();
+      const { app, mockEnv } = createTestApp({ kv, env: READ_ONLY });
+
+      const res = await app.request(url, { headers }, mockEnv);
+
+      expect(res.status).toBe(200);
+      expect(await storedDocuments(mockEnv)).toBe(0);
+      expect(kv.put).not.toHaveBeenCalled();
+      expect(kv.delete).not.toHaveBeenCalled();
+    });
+
+    it('answers the values and version an ordinary deployment answers', async () => {
+      const ordinary = createTestApp({ kv: seed() });
+      const readOnly = createTestApp({ kv: seed(), env: READ_ONLY });
+
+      const expected = await (
+        await ordinary.app.request(TENANT_OAUTH, {}, ordinary.mockEnv)
+      ).json<SettingsGetResult>();
+      const actual = await (
+        await readOnly.app.request(TENANT_OAUTH, {}, readOnly.mockEnv)
+      ).json<SettingsGetResult>();
+
+      expect(actual).toEqual(expected);
+      expect(actual.values['oauth.access_token_expiry']).toBe(900);
+    });
+
+    it('the version a read-only view answers is accepted by a change where changes are allowed', async () => {
+      const kv = seed();
+      const readOnly = createTestApp({ kv, env: READ_ONLY });
+      const viewed = await (
+        await readOnly.app.request(TENANT_OAUTH, {}, readOnly.mockEnv)
+      ).json<SettingsGetResult>();
+
+      const ordinary = createTestApp({ kv });
+      const res = await ordinary.app.request(
+        TENANT_OAUTH,
+        {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            ifMatch: viewed.version,
+            set: { 'oauth.access_token_expiry': 1800 },
+          }),
+        },
+        ordinary.mockEnv
+      );
+      expect(res.status).toBe(200);
+    });
+
+    it('still answers 503 for a document that cannot be read', async () => {
+      const kv = createMockKV({ 'settings:tenant:tenant_123:oauth': '[]' });
+      const { app, mockEnv } = createTestApp({ kv, env: READ_ONLY });
+      expect((await app.request(TENANT_OAUTH, {}, mockEnv)).status).toBe(503);
+    });
+
+    it.each([
+      ['a read-only', READ_ONLY, { tenantId: 'test-tenant', sideEffects: 'none' }],
+      ['an ordinary', {}, { tenantId: 'test-tenant' }],
+    ])(
+      'on %s deployment the client lookup in the database is asked for the matching side effects',
+      async (_name, env, expected) => {
+        // No client metadata in KV: the view looks the client up in the tenant's database.
+        const { app, mockEnv } = createTestApp({ env });
+        const resolve = vi.mocked(resolveAuthCorePersistenceAdapterFromEnv);
+        resolve.mockClear();
+
+        await app.request(
+          '/api/admin/clients/client_abc/settings',
+          { headers: { 'X-Tenant-Id': 'test-tenant' } },
+          mockEnv
+        );
+
+        expect(resolve).toHaveBeenCalledTimes(1);
+        expect(resolve.mock.calls[0]?.[2]).toEqual(expected);
+        expect(await storedDocuments(mockEnv)).toBe(0);
+      }
+    );
+
+    it('a mistyped mode is read-only here too', async () => {
+      const kv = seed();
+      const { app, mockEnv } = createTestApp({ kv, env: { ADMIN_API_MODE: 'readonly' } });
+      expect((await app.request(TENANT_OAUTH, {}, mockEnv)).status).toBe(200);
+      expect(await storedDocuments(mockEnv)).toBe(0);
+    });
   });
 
   describe('Tenant Settings', () => {

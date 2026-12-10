@@ -10,6 +10,7 @@ import {
   createSettingsManager,
   humanVerificationSelectionFromSettings,
   requireDedicatedAdminDatabaseAdapter,
+  resolveAdminApiMode,
   sanitizeObject,
   type AdminAuthContext,
   type CategoryName,
@@ -69,6 +70,18 @@ export function parsePatchRequest(rawBody: unknown): SettingsPatchRequest {
       ? body.unlock.filter((k): k is string => typeof k === 'string')
       : undefined,
   };
+}
+
+/**
+ * Manager options for a handler that only shows settings.
+ *
+ * On an ordinary deployment the first view of a scope still creates its stored document (from the
+ * runtime copy, or from a tenant's creation-time copy, which is then projected). On a read-only
+ * deployment (`ADMIN_API_MODE=read_only`) the view reads that same source and stores nothing; the
+ * values and the version it answers are the ones the document would have been created with.
+ */
+export function settingsViewOptions(env: Pick<Env, 'ADMIN_API_MODE'>): { readOnly: boolean } {
+  return { readOnly: resolveAdminApiMode(env) === 'read_only' };
 }
 
 /**
