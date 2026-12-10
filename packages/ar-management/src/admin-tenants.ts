@@ -317,12 +317,69 @@ function getDefaultTenantGuard(isDefault: boolean): string | null {
   return isDefault ? 'default' : null;
 }
 
+/** A D1 binding prepares statements; an adapter a runtime passes in its place runs queries. */
+function isDirectoryAdapter(source: unknown): source is DatabaseAdapter {
+  if (!source || typeof source !== 'object') return false;
+  const candidate = source as { prepare?: unknown; query?: unknown; queryOne?: unknown };
+  return (
+    typeof candidate.prepare !== 'function' &&
+    typeof candidate.query === 'function' &&
+    typeof candidate.queryOne === 'function'
+  );
+}
+
 function createAdapter(c: Context<{ Bindings: Env }>): DatabaseAdapter {
   // Tenant inventory routes intentionally run without a request-scoped tenant
   // metadata context. The deployment Core binding is the platform directory
-  // that contains the tenant inventory and provisioning drafts.
-  return createD1Adapter(c.env.DB, 'tenant-inventory');
+  // that contains the tenant inventory and provisioning drafts. A runtime without D1 passes its
+  // own adapter for that directory as the same binding.
+  const source: unknown = c.env.DB;
+  return isDirectoryAdapter(source) ? source : createD1Adapter(c.env.DB, 'tenant-inventory');
 }
+
+/** A tenant-scoped inventory read binds its ids in groups this size (D1 binds at most 100). */
+const TENANT_INVENTORY_SCOPE_CHUNK = 90;
+
+/** Code point order, which is what SQLite's default (BINARY) ordering of UTF-8 text gives. */
+function compareByCodePoint(left: string, right: string): number {
+  const a = Array.from(left);
+  const b = Array.from(right);
+  const shared = Math.min(a.length, b.length);
+  for (let index = 0; index < shared; index += 1) {
+    const difference = a[index].codePointAt(0)! - b[index].codePointAt(0)!;
+    if (difference !== 0) return difference;
+  }
+  return a.length - b.length;
+}
+
+/**
+ * The inventory rows of the given tenants, default tenant first and then by name. The ids are
+ * bound as plain parameters, a group at a time, so the read is the same SQL on every database.
+ */
+async function listScopedTenantRows(
+  adapter: DatabaseAdapter,
+  tenantIds: readonly string[]
+): Promise<TenantRow[]> {
+  const ids = [...new Set(tenantIds)];
+  const rows: TenantRow[] = [];
+  for (let offset = 0; offset < ids.length; offset += TENANT_INVENTORY_SCOPE_CHUNK) {
+    const chunk = ids.slice(offset, offset + TENANT_INVENTORY_SCOPE_CHUNK);
+    rows.push(
+      ...(await adapter.query<TenantRow>(
+        `${TENANT_INVENTORY_SELECT} WHERE id IN (${chunk.map(() => '?').join(', ')})`,
+        chunk
+      ))
+    );
+  }
+  return rows.sort(
+    (left, right) =>
+      Number(right.is_default) - Number(left.is_default) ||
+      compareByCodePoint(left.name, right.name)
+  );
+}
+
+const TENANT_INVENTORY_SELECT =
+  'SELECT id, tenant_code, name, description, isolation_policy, lifecycle_state, is_default, created_at, updated_at FROM tenants';
 
 /**
  * DB_ADMIN, where tenant lifecycle validation jobs are kept: the scheduled admin job run claims
@@ -361,9 +418,11 @@ function formatTenant(row: TenantRow) {
     description: row.description,
     isolation_policy: row.isolation_policy,
     lifecycle_state: row.lifecycle_state,
-    is_default: row.is_default === 1,
-    created_at: row.created_at,
-    updated_at: row.updated_at,
+    // D1 stores the flag as 0/1 and the times as numbers; PostgreSQL returns a boolean, and its
+    // driver returns BIGINT as a decimal string.
+    is_default: Number(row.is_default) === 1,
+    created_at: Number(row.created_at),
+    updated_at: Number(row.updated_at),
   };
 }
 
@@ -1564,25 +1623,20 @@ export async function adminTenantsListHandler(c: Context<{ Bindings: Env }>) {
 
     const adapter = createAdapter(c);
     const singleTenantMode = isSingleTenantMode(c.env);
-    const tenantFilters: string[] = [];
-    const tenantParams: string[] = [];
+    let rows: TenantRow[];
     if (singleTenantMode) {
-      tenantFilters.push('id = ?');
-      tenantParams.push(getSingleTenantId(c.env));
+      rows = await adapter.query<TenantRow>(
+        `${TENANT_INVENTORY_SELECT} WHERE id = ? ORDER BY is_default DESC, name ASC`,
+        [getSingleTenantId(c.env)]
+      );
     } else if (!hasPlatformAuthority) {
-      // One JSON parameter, however many tenants the token is scoped to (D1 binds at most 100).
-      tenantFilters.push('id IN (SELECT value FROM json_each(?))');
-      tenantParams.push(JSON.stringify(scopedTenantIds));
+      rows = await listScopedTenantRows(adapter, scopedTenantIds);
+    } else {
+      rows = await adapter.query<TenantRow>(
+        `${TENANT_INVENTORY_SELECT} ORDER BY is_default DESC, name ASC`,
+        []
+      );
     }
-
-    const query = [
-      'SELECT id, tenant_code, name, description, isolation_policy, lifecycle_state, is_default, created_at, updated_at FROM tenants',
-      tenantFilters.length > 0 ? `WHERE ${tenantFilters.join(' AND ')}` : '',
-      'ORDER BY is_default DESC, name ASC',
-    ]
-      .filter(Boolean)
-      .join(' ');
-    const rows = await adapter.query<TenantRow>(query, tenantParams);
     return c.json({
       tenants: rows.map(formatTenant),
       total: rows.length,
