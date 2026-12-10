@@ -92,6 +92,7 @@ function proofWindow(row: RetryHead): {
   providerIngestedAtFrom: number;
   dataManifestsAddedFrom: number;
   providerIngestedAtTo?: number;
+  providerIngestedBoundsPruning: true;
 } | null {
   if (!Number.isSafeInteger(row.created_at) || row.created_at <= PROOF_CLOCK_SKEW_MS) return null;
   const from = row.created_at - PROOF_CLOCK_SKEW_MS;
@@ -99,6 +100,10 @@ function proofWindow(row: RetryHead): {
   return {
     providerIngestedAtFrom: from,
     dataManifestsAddedFrom: from,
+    // A merged manifest lists the files of many days and commits. Inside the bounds only the
+    // files whose own ingest-time range overlaps them are opened; a record missed because a
+    // file's range is wrong is found by the look without the bounds.
+    providerIngestedBoundsPruning: true,
     ...(accepted !== null && Number.isSafeInteger(accepted) && accepted >= row.created_at
       ? { providerIngestedAtTo: accepted + PROOF_INGEST_AFTER_MS }
       : {}),
