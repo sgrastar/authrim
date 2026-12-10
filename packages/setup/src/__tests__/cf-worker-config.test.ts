@@ -9,9 +9,10 @@ import {
   cfEnvironmentConfigFileName,
   cfWranglerBuildConfigSource,
   serializeCfProjectConfig,
+  toCfUiWorkerConfig,
   toCfWorkerConfig,
 } from '../core/cf-worker-config.js';
-import type { WranglerConfig } from '../core/wrangler.js';
+import { generateUiWorkersWranglerConfig, type WranglerConfig } from '../core/wrangler.js';
 import { WORKER_COMPONENTS } from '../core/naming.js';
 import { getEnvironmentPaths } from '../core/paths.js';
 import {
@@ -347,6 +348,120 @@ describe('cf configuration files', () => {
     expect(source).toContain('minify: true,');
     expect(source).toContain('uploadSourceMaps: true,');
     expect(source).toContain('types: { generate: false },');
+  });
+});
+
+describe('UI Worker settings in the cf form', () => {
+  const loginUi = {
+    component: 'ar-login-ui' as const,
+    env: 'test',
+    needsProxy: true,
+    workersDev: false,
+    routes: [{ pattern: 'login.example.com', custom_domain: true }],
+    vars: { PUBLIC_API_BASE_URL: 'https://example.com', API_BACKEND_URL: '__DISABLED__' },
+  };
+
+  it('describes the Login UI as `cf migrate` converts its generated wrangler.toml', () => {
+    // The expectation is what cf 1.0.0's own converter wrote for the TOML of these options.
+    expect(toCfUiWorkerConfig(loginUi)).toEqual({
+      name: 'test-ar-login-ui',
+      compatibilityDate: '2024-01-01',
+      compatibilityFlags: ['nodejs_compat', 'global_fetch_strictly_public', 'rpc'],
+      entrypoint: '.svelte-kit/cloudflare/_worker.js',
+      workersDev: false,
+      assets: { runWorkerFirst: ['/account', '/account/*'] },
+      domains: ['login.example.com'],
+      env: {
+        PUBLIC_API_BASE_URL: { type: 'text', value: 'https://example.com' },
+        API_BACKEND_URL: { type: 'text', value: '__DISABLED__' },
+        AR_ROUTER: {
+          type: 'worker',
+          worker: 'test-ar-router',
+          exportName: 'LoginUiBackendEntrypoint',
+        },
+        LITE_TXN: {
+          type: 'worker',
+          worker: 'test-ar-auth',
+          exportName: 'LiteTxnEntrypoint',
+          props: { caller: 'ar-login-ui', environmentId: 'test', audience: 'authrim-lite-txn-v1' },
+        },
+        ASSETS: { type: 'assets' },
+      },
+    });
+  });
+
+  it('binds nothing but the assets for an Admin UI that reaches its API directly', () => {
+    expect(
+      toCfUiWorkerConfig({
+        component: 'ar-admin-ui',
+        env: 'test',
+        needsProxy: false,
+        vars: { API_BACKEND_URL: 'https://api.example.com', UNSET: undefined, EMPTY: '' },
+        routes: [{ pattern: 'example.com/admin/*', zone_name: 'example.com' }],
+      })
+    ).toEqual({
+      name: 'test-ar-admin-ui',
+      compatibilityDate: '2024-01-01',
+      compatibilityFlags: ['nodejs_compat', 'global_fetch_strictly_public', 'rpc'],
+      entrypoint: '.svelte-kit/cloudflare/_worker.js',
+      workersDev: true,
+      triggers: [{ type: 'fetch', pattern: 'example.com/admin/*', zone: 'example.com' }],
+      env: {
+        API_BACKEND_URL: { type: 'text', value: 'https://api.example.com' },
+        ASSETS: { type: 'assets' },
+      },
+    });
+  });
+
+  it('says the same as the Wrangler form about every value both carry', () => {
+    for (const options of [
+      loginUi,
+      { ...loginUi, component: 'ar-admin-ui' as const },
+      { ...loginUi, needsProxy: false },
+    ]) {
+      const toml = generateUiWorkersWranglerConfig(options);
+      const cf = toCfUiWorkerConfig(options);
+      expect(toml).toContain(`name = "${cf.name}"`);
+      expect(toml).toContain(`compatibility_date = "${cf.compatibilityDate}"`);
+      expect(toml).toContain(
+        `compatibility_flags = [${cf.compatibilityFlags.map((flag) => `"${flag}"`).join(', ')}]`
+      );
+      expect(toml).toContain(`main = "${cf.entrypoint}"`);
+      expect(toml).toContain(`workers_dev = ${cf.workersDev}`);
+      expect(toml.includes('run_worker_first')).toBe(cf.assets !== undefined);
+      for (const [name, binding] of Object.entries(cf.env)) {
+        if (binding.type === 'text') {
+          expect(toml).toContain(`${name} = ${JSON.stringify(binding.value)}`);
+        } else if (binding.type === 'worker') {
+          expect(toml).toContain(`binding = "${name}"\nservice = "${binding.worker}"`);
+          if (binding.exportName) expect(toml).toContain(`entrypoint = "${binding.exportName}"`);
+        }
+      }
+      // No service binding of the TOML is missing from the cf form.
+      expect(toml.match(/\[\[services\]\]/gu)?.length ?? 0).toBe(
+        Object.values(cf.env).filter((binding) => binding.type === 'worker').length
+      );
+    }
+  });
+
+  it('refuses a variable that would replace a binding', () => {
+    expect(() => toCfUiWorkerConfig({ ...loginUi, vars: { ASSETS: 'x' } })).toThrow(
+      'cf_config_duplicate_binding:ASSETS'
+    );
+    expect(() => toCfUiWorkerConfig({ ...loginUi, vars: { 'A B': 'x' } })).toThrow(
+      'cf_config_unsupported_var_name:A B'
+    );
+  });
+
+  it('names the assets directory in the build file, without a build command', () => {
+    const source = cfWranglerBuildConfigSource({
+      assetsDirectory: '.svelte-kit/cloudflare',
+      minify: true,
+      uploadSourceMaps: true,
+    });
+    expect(source).toContain('assetsDirectory: ".svelte-kit/cloudflare"');
+    expect(source).not.toContain('build:');
+    expect(source).toContain('minify: true');
   });
 });
 

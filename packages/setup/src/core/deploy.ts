@@ -92,8 +92,12 @@ import {
 import { checkWranglerStatus } from './wrangler-sync.js';
 import { resolveCfEntry } from './cf-cli.js';
 import {
+  CF_BUILD_OUTPUT_DIRECTORY,
+  cfPrebuildInvocation,
   cfWorkerCommandInvocation,
   readCfWorkerDeployDocument,
+  removeCfBuildOutput,
+  stageCfUiWorkerDeployFiles,
   resolveWorkerDeployTool,
   stageCfWorkerDeployFiles,
   type CfWorkerCommand,
@@ -2112,6 +2116,7 @@ async function runWorkerTriggersCommand(
       runCfWorkerCommand(context, options, { kind: 'triggers deploy', dryRun }, managedEnv)
     );
   }
+  await removeCfBuildOutput(context.packageDir);
   return execa(
     'pnpm',
     [
@@ -2141,6 +2146,8 @@ async function runManagedWranglerBuild<T>(
   if (tool === 'cf' && options.configFile) {
     throw new Error(`cf_worker_deploy_config_file_unsupported:${context.component}`);
   }
+  // Wrangler refuses a package that still holds what a cf deployment built there.
+  if (tool === 'wrangler') await removeCfBuildOutput(context.packageDir);
   const managedEnvironmentExists = existsSync(
     join(options.rootDir, '.authrim', options.env, 'config.json')
   );
@@ -5077,6 +5084,110 @@ export interface UiWorkerBindingTargets {
   adminUi: boolean;
 }
 
+type UiWorkerCliCommand =
+  | { kind: 'deploy' | 'versions upload'; secretsFile?: string }
+  | { kind: 'triggers deploy'; dryRun?: boolean };
+
+/**
+ * Run one deployment command of a UI Worker with the CLI its environment deploys with.
+ *
+ * Under cf every command deploys the Build Output made right after the UI build
+ * (`prebuildUiWorkerForCf`), so cf never builds the package itself.
+ */
+async function runUiWorkerCli(input: {
+  tool: WorkerDeployTool;
+  env: string;
+  uiDir: string;
+  command: UiWorkerCliCommand;
+  reject: boolean;
+  signal?: AbortSignal;
+  commandEnv?: Readonly<Record<string, string>>;
+}): Promise<{ stdout: string; stderr: string; exitCode: number | undefined }> {
+  const { command } = input;
+  const read = (result: { stdout?: unknown; stderr?: unknown; exitCode?: number }) => ({
+    stdout: typeof result.stdout === 'string' ? result.stdout : '',
+    stderr: typeof result.stderr === 'string' ? result.stderr : '',
+    exitCode: result.exitCode,
+  });
+  if (input.tool === 'cf') {
+    const cf = cfWorkerCommandInvocation(
+      input.env,
+      command.kind === 'triggers deploy'
+        ? { kind: 'triggers deploy', dryRun: command.dryRun, prebuilt: true }
+        : {
+            kind: command.kind === 'deploy' ? 'deploy' : 'versions create',
+            secretsFile: command.secretsFile,
+            prebuilt: true,
+          },
+      input.commandEnv
+    );
+    return read(
+      await execa(cf.file, cf.args, {
+        cwd: input.uiDir,
+        reject: input.reject,
+        cancelSignal: input.signal,
+        env: cf.env,
+        extendEnv: false,
+        stdin: 'ignore',
+      })
+    );
+  }
+  const args =
+    command.kind === 'triggers deploy'
+      ? [
+          'triggers',
+          'deploy',
+          ...(command.dryRun ? ['--dry-run'] : []),
+          '--config',
+          'wrangler.toml',
+        ]
+      : [
+          ...(command.kind === 'deploy' ? ['deploy'] : ['versions', 'upload']),
+          ...WORKER_BUNDLE_UPLOAD_ARGS,
+          '--config',
+          'wrangler.toml',
+          ...(command.secretsFile ? ['--secrets-file', command.secretsFile] : []),
+        ];
+  return read(
+    await execa('pnpm', ['exec', 'wrangler', ...args], {
+      cwd: input.uiDir,
+      reject: input.reject,
+      cancelSignal: input.signal,
+      ...(input.commandEnv ? { env: { ...input.commandEnv } } : {}),
+    })
+  );
+}
+
+/**
+ * Stage the cf files of a UI Worker and bundle the UI that was just built into the Build Output
+ * its cf commands deploy.
+ */
+async function prebuildUiWorkerForCf(input: {
+  uiDir: string;
+  sourcePackage: string;
+  settings: Parameters<typeof generateUiWorkersWranglerConfig>[0];
+  signal?: AbortSignal;
+}): Promise<void> {
+  await stageCfUiWorkerDeployFiles({
+    packageDir: input.uiDir,
+    sourcePackage: input.sourcePackage,
+    settings: input.settings,
+  });
+  // Never deploy what an earlier build left behind if this one writes nothing.
+  await removeCfBuildOutput(input.uiDir);
+  const build = cfPrebuildInvocation(input.uiDir, input.settings.env);
+  await execa(build.file, build.args, {
+    cwd: input.uiDir,
+    cancelSignal: input.signal,
+    env: build.env,
+    extendEnv: false,
+    stdin: 'ignore',
+  });
+  if (!existsSync(join(input.uiDir, CF_BUILD_OUTPUT_DIRECTORY, 'v1', 'config.json'))) {
+    throw new Error(`cf_ui_worker_build_output_missing:${input.sourcePackage}`);
+  }
+}
+
 /**
  * A UI Worker's `wrangler deploy` committed its upload but the post-upload readback said the
  * Worker does not exist (fresh-Worker propagation lag). Wrangler stopped before applying routes
@@ -5088,7 +5199,8 @@ async function recoverUiWorkerAfterReadbackNotFound(
   uiDir: string,
   options: DeployOptions,
   throttle: DeploymentThrottle,
-  onActiveVersion: (versionId: string) => void
+  onActiveVersion: (versionId: string) => void,
+  tool: WorkerDeployTool
 ): Promise<string> {
   try {
     const activeVersionId = await retryWhileFreshWorkerInvisible(
@@ -5118,11 +5230,14 @@ async function recoverUiWorkerAfterReadbackNotFound(
         async () => {
           await assertDeployConfigLockProof(options);
           await options.workerScriptOwnership?.assertBeforeMutation(uiWorkerName);
-          const result = await execa(
-            'pnpm',
-            ['exec', 'wrangler', 'triggers', 'deploy', '--config', 'wrangler.toml'],
-            { cwd: uiDir, reject: true, cancelSignal: options.signal }
-          );
+          const result = await runUiWorkerCli({
+            tool,
+            env: options.env,
+            uiDir,
+            command: { kind: 'triggers deploy' },
+            reject: true,
+            signal: options.signal,
+          });
           await assertDeployConfigLockProofAfterMutation(options);
           return result;
         }
@@ -5433,9 +5548,13 @@ async function deployUiWorkerComponentUntimed(
   let uiTrafficCommitted = false;
   let uiCommittedVersionId: string | undefined;
 
+  let uiTool: WorkerDeployTool = 'wrangler';
   try {
     await assertDeployConfigLockProof(options);
+    uiTool = await resolveWorkerDeployTool({ rootDir, env });
     if (!dryRun) {
+      // Wrangler refuses a package that still holds what a cf deployment built there.
+      if (uiTool === 'wrangler') await removeCfBuildOutput(uiDir);
       onProgress?.('Checking local disk space before UI Worker deployment...');
       await assertLocalDeploymentCapacity({
         rootDir,
@@ -5460,7 +5579,7 @@ async function deployUiWorkerComponentUntimed(
       // Generate wrangler.toml for this environment before building.
       // This ensures the correct Worker name, runtime vars, and Service Binding
       // are applied when wrangler reads the file during `wrangler deploy`.
-      const wranglerContent = generateUiWorkersWranglerConfig({
+      const uiWorkerSettings: Parameters<typeof generateUiWorkersWranglerConfig>[0] = {
         component,
         env,
         needsProxy: !!serviceBindingName,
@@ -5470,7 +5589,10 @@ async function deployUiWorkerComponentUntimed(
           ...generatedUiEnv,
           API_BACKEND_URL: runtimeSecretValue,
         },
-      });
+      };
+      // Written under cf as well: the SvelteKit adapter reads it during the UI build to lay the
+      // output out for Workers static assets.
+      const wranglerContent = generateUiWorkersWranglerConfig(uiWorkerSettings);
       await assertDeployConfigLockProof(options);
       await writePrivateFileAtomically(join(uiDir, 'wrangler.toml'), wranglerContent, 0o644);
       if (serviceBindingName) {
@@ -5541,12 +5663,22 @@ async function deployUiWorkerComponentUntimed(
       if (component === 'ar-login-ui' && expectedLoginUiClientId) {
         assertLoginUiBuildClientId(uiDir, expectedLoginUiClientId);
       }
+      if (uiTool === 'cf') {
+        await assertDeployConfigLockProof(options);
+        onProgress?.(`  Bundling ${component} for cf...`);
+        await prebuildUiWorkerForCf({
+          uiDir,
+          sourcePackage,
+          settings: uiWorkerSettings,
+          signal: options.signal,
+        });
+      }
     }
 
     onProgress?.('Deploying UI Worker...');
 
     if (dryRun) {
-      onProgress?.(`[DRY RUN] Would deploy ${component} with wrangler deploy`);
+      onProgress?.(`[DRY RUN] Would deploy ${component} with ${uiTool} deploy`);
       return {
         component,
         projectName: projectName || `${env}-${component}`,
@@ -5588,26 +5720,20 @@ async function deployUiWorkerComponentUntimed(
           async () => {
             await assertDeployConfigLockProof(uiDeployOptions);
             await uiDeployOptions.workerScriptOwnership?.assertBeforeMutation(uiWorkerName);
-            let result: Awaited<ReturnType<typeof execa>>;
+            let result: Awaited<ReturnType<typeof runUiWorkerCli>>;
             try {
-              result = await execa(
-                'pnpm',
-                [
-                  'exec',
-                  'wrangler',
-                  'deploy',
-                  ...WORKER_BUNDLE_UPLOAD_ARGS,
-                  '--config',
-                  'wrangler.toml',
-                  ...(uiSecretFile ? ['--secrets-file', uiSecretFile.path] : []),
-                ],
-                {
-                  cwd: uiDir,
-                  reject: false,
-                  cancelSignal: options.signal,
-                  env: { WRANGLER_OUTPUT_FILE_DIRECTORY: outputDirectory, WRANGLER_LOG: 'log' },
-                }
-              );
+              result = await runUiWorkerCli({
+                tool: uiTool,
+                env,
+                uiDir,
+                command: { kind: 'deploy', secretsFile: uiSecretFile?.path },
+                reject: false,
+                signal: options.signal,
+                commandEnv: {
+                  WRANGLER_OUTPUT_FILE_DIRECTORY: outputDirectory!,
+                  WRANGLER_LOG: 'log',
+                },
+              });
             } catch (error) {
               const structuredVersionId = await readVersionIdFromStructuredOutput(
                 outputDirectory!,
@@ -5636,7 +5762,8 @@ async function deployUiWorkerComponentUntimed(
                   throttle,
                   (versionId) => {
                     uiCommittedVersionId = versionId;
-                  }
+                  },
+                  uiTool
                 );
                 return { stdout: '', adoptedVersionId };
               }
@@ -5678,7 +5805,8 @@ async function deployUiWorkerComponentUntimed(
                   throttle,
                   (versionId) => {
                     uiCommittedVersionId = versionId;
-                  }
+                  },
+                  uiTool
                 );
                 return { stdout: '', adoptedVersionId };
               }
@@ -5719,25 +5847,15 @@ async function deployUiWorkerComponentUntimed(
           async () => {
             await assertDeployConfigLockProof(uiDeployOptions);
             await uiDeployOptions.workerScriptOwnership?.assertBeforeMutation(uiWorkerName);
-            const result = await execa(
-              'pnpm',
-              [
-                'exec',
-                'wrangler',
-                'versions',
-                'upload',
-                ...WORKER_BUNDLE_UPLOAD_ARGS,
-                '--config',
-                'wrangler.toml',
-                ...(uiSecretFile ? ['--secrets-file', uiSecretFile.path] : []),
-              ],
-              {
-                cwd: uiDir,
-                reject: true,
-                cancelSignal: options.signal,
-                env: { WRANGLER_OUTPUT_FILE_DIRECTORY: outputDirectory },
-              }
-            );
+            const result = await runUiWorkerCli({
+              tool: uiTool,
+              env,
+              uiDir,
+              command: { kind: 'versions upload', secretsFile: uiSecretFile?.path },
+              reject: true,
+              signal: options.signal,
+              commandEnv: { WRANGLER_OUTPUT_FILE_DIRECTORY: outputDirectory! },
+            });
             await assertDeployConfigLockProofAfterMutation(uiDeployOptions);
             return result;
           }
@@ -5761,11 +5879,14 @@ async function deployUiWorkerComponentUntimed(
           throttle,
           async () => {
             await assertDeployConfigLockProof(uiDeployOptions);
-            return execa(
-              'pnpm',
-              ['exec', 'wrangler', 'triggers', 'deploy', '--dry-run', '--config', 'wrangler.toml'],
-              { cwd: uiDir, reject: true, cancelSignal: options.signal }
-            );
+            return runUiWorkerCli({
+              tool: uiTool,
+              env,
+              uiDir,
+              command: { kind: 'triggers deploy', dryRun: true },
+              reject: true,
+              signal: options.signal,
+            });
           }
         );
         await runWithAdaptiveRetry(
@@ -5793,11 +5914,14 @@ async function deployUiWorkerComponentUntimed(
             async () => {
               await assertDeployConfigLockProof(uiDeployOptions);
               await uiDeployOptions.workerScriptOwnership?.assertBeforeMutation(uiWorkerName);
-              const result = await execa(
-                'pnpm',
-                ['exec', 'wrangler', 'triggers', 'deploy', '--config', 'wrangler.toml'],
-                { cwd: uiDir, reject: true, cancelSignal: options.signal }
-              );
+              const result = await runUiWorkerCli({
+                tool: uiTool,
+                env,
+                uiDir,
+                command: { kind: 'triggers deploy' },
+                reject: true,
+                signal: options.signal,
+              });
               await assertDeployConfigLockProofAfterMutation(uiDeployOptions);
               return result;
             }

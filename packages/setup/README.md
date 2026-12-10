@@ -196,10 +196,10 @@ So Setup creates, checks and revokes the child tokens as the cf profile itself (
 It is a ticket with only `Account Settings Read`, and Setup revokes it when the run ends. User-owned
 child tokens from earlier runs are outside the profile's reach and keep the manual path.
 
-### Deploying the core Workers with cf (opt-in)
+### Deploying the Workers with cf (opt-in)
 
 Setup deploys Workers with Wrangler. An environment that is already deployed can be switched so
-that its core Workers are deployed with cf instead:
+that its Workers (the core Workers and the UI Workers) are deployed with cf instead:
 
 ```bash
 pnpm run setup worker-deploy-tool --env test            # show the current tool
@@ -214,7 +214,8 @@ git; the settings stay in `.authrim/<env>/wrangler/`).
 - **This cannot be undone for a Worker with Durable Objects.** Once cf has deployed it, Cloudflare
   refuses a `wrangler.toml` deployment of that Worker. `--use wrangler` records Wrangler again, but
   it does not change that.
-- The UI Workers still deploy with Wrangler.
+- A UI Worker is still built by Setup. Setup then bundles that build once and cf deploys the
+  bundle (`--prebuilt`); cf never builds the UI itself.
 - A first deployment still needs Wrangler, so only a deployed environment can be switched.
 - A setting that cf cannot express stops the run before the Worker is deployed.
 

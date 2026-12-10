@@ -10,6 +10,7 @@ import {
   cfWranglerBuildConfigSource,
 } from '../core/cf-worker-config.js';
 import {
+  cfPrebuildInvocation,
   cfWorkerCommandArgs,
   cfWorkerCommandInvocation,
   readCfWorkerDeployDocument,
@@ -270,6 +271,42 @@ describe('staging a cf deployment', () => {
 });
 
 describe('cf Worker commands', () => {
+  it('deploy an existing Build Output when asked to', () => {
+    expect(cfWorkerCommandArgs('test', { kind: 'deploy', prebuilt: true })).toEqual([
+      'deploy',
+      '--prebuilt',
+      '--mode',
+      'test',
+      '--provision=false',
+    ]);
+    expect(cfWorkerCommandArgs('test', { kind: 'versions create', prebuilt: true })).toEqual([
+      'workers',
+      'versions',
+      'create',
+      '--prebuilt',
+      '--mode',
+      'test',
+    ]);
+    expect(
+      cfWorkerCommandArgs('test', { kind: 'triggers deploy', prebuilt: true, dryRun: true })
+    ).toEqual(['workers', 'triggers', 'deploy', '--prebuilt', '--mode', 'test', '--dry-run']);
+  });
+
+  it('bundle a package with the program cf builds with, in the same mode', () => {
+    const build = cfPrebuildInvocation('/repo/packages/ar-login-ui', 'test');
+    expect(build.file).toBe(process.execPath);
+    expect(build.args).toEqual([
+      join('/repo/packages/ar-login-ui', 'node_modules', 'wrangler', 'bin', 'cf-wrangler.js'),
+      'build',
+      '--mode',
+      'test',
+    ]);
+    expect(build.env).toMatchObject({ CF_DELEGATION: '1', NO_COLOR: '1' });
+    expect(() => cfPrebuildInvocation('/repo/packages/ar-login-ui', 'local')).toThrow(
+      'cf_config_reserved_environment_name:local'
+    );
+  });
+
   it('stand in for the Wrangler deployment commands', () => {
     expect(cfWorkerCommandArgs('test', { kind: 'deploy', secretsFile: '/tmp/s.json' })).toEqual([
       'deploy',

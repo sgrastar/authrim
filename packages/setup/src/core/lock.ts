@@ -308,7 +308,7 @@ export const AuthrimLockSchema = z.object({
   dns: z.partialRecord(DnsOwnershipRoleSchema, DnsOwnershipEntrySchema).optional(),
   workers: z.record(z.string(), WorkerEntrySchema).optional(),
   /**
-   * The CLI that deploys this environment's core Workers. Absent means Wrangler. Recorded before
+   * The CLI that deploys this environment's Workers (core and UI). Absent means Wrangler. Recorded before
    * the first cf deployment: once cf has deployed a Worker with Durable Objects, Cloudflare
    * refuses a later `wrangler.toml` deployment of it.
    */
@@ -320,7 +320,7 @@ export const AuthrimLockSchema = z.object({
 export type AuthrimLock = z.infer<typeof AuthrimLockSchema>;
 export type WorkerDeployTool = z.infer<typeof WorkerDeploySchema>['tool'];
 
-/** The CLI an environment's lock selects for its core Workers (Wrangler when nothing is recorded). */
+/** The CLI an environment's lock selects for its Workers (Wrangler when nothing is recorded). */
 export function workerDeployToolOfLock(
   lock: Pick<AuthrimLock, 'workerDeploy'> | null | undefined
 ): WorkerDeployTool {
