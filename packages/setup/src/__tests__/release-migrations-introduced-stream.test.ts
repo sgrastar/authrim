@@ -54,11 +54,14 @@ function issues(result: ReturnType<typeof manifest>): string[] {
 }
 
 describe('fresh-install baseline rule for a stream introduced inside a series', () => {
-  it('accepts the repository draft, which carries control-postgresql without a baseline', () => {
+  it('accepts the repository draft, which carries the 0.5.2 PostgreSQL streams without a baseline', () => {
     const draft = readReleaseMigrationManifest(DRAFT_MANIFEST);
     expect(draft.freshInstallBaseline).toEqual({ productVersion: '0.5.0' });
     expect(draft.streams.find((stream) => stream.id === 'control-postgresql')?.files).toEqual([
       expect.objectContaining({ path: '001_control_rollout_status.sql' }),
+    ]);
+    expect(draft.streams.find((stream) => stream.id === 'admin-postgresql')?.files).toEqual([
+      expect.objectContaining({ path: '001_admin_identity.sql' }),
     ]);
     // The contract-only field never reaches manifest JSON.
     expect(serializeReleaseMigrationManifest(draft)).not.toContain('introducedInProductVersion');

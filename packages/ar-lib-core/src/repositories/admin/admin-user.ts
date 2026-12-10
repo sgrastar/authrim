@@ -12,6 +12,7 @@
  */
 
 import type { DatabaseAdapter } from '../../db/adapter';
+import { dbFlag, dbInteger } from '../../utils/db-row-values';
 import { requireTenantId } from '../tenant';
 import { guardClause, type AdminWriteGuard } from './write-guard';
 import {
@@ -571,21 +572,21 @@ export class AdminUserRepository extends BaseRepository<AdminUserEntity> {
       id: row.id as string,
       tenant_id: row.tenant_id as string,
       email: row.email as string,
-      email_verified: Boolean(row.email_verified),
+      email_verified: dbFlag(row.email_verified),
       name: row.name as string | null,
       password_hash: row.password_hash as string | null,
-      is_active: Boolean(row.is_active),
+      is_active: dbFlag(row.is_active),
       status: row.status as AdminUserStatus,
-      mfa_enabled: Boolean(row.mfa_enabled),
+      mfa_enabled: dbFlag(row.mfa_enabled),
       mfa_method: row.mfa_method as AdminMfaMethod | null,
       totp_secret_encrypted: row.totp_secret_encrypted as string | null,
-      last_login_at: row.last_login_at as number | null,
+      last_login_at: dbInteger(row.last_login_at as number | null),
       last_login_ip: row.last_login_ip as string | null,
-      failed_login_count: (row.failed_login_count as number) ?? 0,
-      locked_until: row.locked_until as number | null,
+      failed_login_count: dbInteger(row.failed_login_count as number) ?? 0,
+      locked_until: dbInteger(row.locked_until as number | null),
       created_by: row.created_by as string | null,
-      created_at: row.created_at as number,
-      updated_at: row.updated_at as number,
+      created_at: dbInteger(row.created_at as number),
+      updated_at: dbInteger(row.updated_at as number),
     };
   }
 

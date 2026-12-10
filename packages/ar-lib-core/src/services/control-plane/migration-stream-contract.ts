@@ -46,6 +46,7 @@ export const MIGRATION_STREAM_IDS = [
   'core-postgresql',
   'pii-postgresql',
   'control-postgresql',
+  'admin-postgresql',
 ] as const;
 
 export type MigrationStreamId = (typeof MIGRATION_STREAM_IDS)[number];
@@ -143,6 +144,15 @@ export const MIGRATION_STREAM_CONTRACTS: readonly MigrationStreamContract[] = [
     targetKind: 'postgresql-connection',
     logicalRoles: ['control'],
     directory: 'control/postgresql',
+    introducedInProductVersion: '0.5.2',
+  },
+  {
+    id: 'admin-postgresql',
+    schemaFamily: 'admin',
+    dialect: 'postgresql',
+    targetKind: 'postgresql-connection',
+    logicalRoles: ['admin'],
+    directory: 'admin/postgresql',
     introducedInProductVersion: '0.5.2',
   },
 ] as const;
