@@ -6,6 +6,7 @@
  */
 
 import type { DatabaseAdapter } from '../../db/adapter';
+import { dbFlag } from '../../utils/db-row-values';
 import { requireTenantId } from '../tenant';
 import { BaseRepository, type BaseEntity, generateId, getCurrentTimestamp } from '../base';
 
@@ -295,9 +296,9 @@ export class AdminAttributeRepository extends BaseRepository<AdminAttributeEntit
       min_value: row.min_value as number | null,
       max_value: row.max_value as number | null,
       regex_pattern: row.regex_pattern as string | null,
-      is_required: Boolean(row.is_required),
-      is_multi_valued: Boolean(row.is_multi_valued),
-      is_system: Boolean(row.is_system),
+      is_required: dbFlag(row.is_required),
+      is_multi_valued: dbFlag(row.is_multi_valued),
+      is_system: dbFlag(row.is_system),
       created_at: row.created_at as number,
       updated_at: row.updated_at as number,
     };
