@@ -103,6 +103,20 @@ info:
     the export waits for background writes already running to finish before it takes the snapshot
     anyway.
 
+    A deployment can serve the Admin API read-only (`ADMIN_API_MODE=read_only` in its environment,
+    for example a copy kept for disaster recovery). There, GET, HEAD and OPTIONS are answered as
+    usual and every other request under `/api/admin` answers HTTP 403 `ADMIN_API_READ_ONLY`
+    (`{ "error": "ADMIN_API_READ_ONLY", "message": "..." }`) before authentication, whatever the
+    caller's role, with no `Retry-After`: the same request never succeeds on that deployment. Only
+    signing in and out stays possible (`POST /api/admin/auth/passkey/options`,
+    `POST /api/admin/auth/passkey/verify`, `POST /api/admin/logout`; wallet sign-in is refused). POST operations that
+    only read (previews, simulations, checks) are refused too, and so are the few GET operations
+    that change stored configuration today (the settings reads, `/api/admin/screens`,
+    `/api/admin/identity-mapping/oidc-scopes`, `/api/admin/tenant-policy`, the plugin lists, tenant
+    e-mail settings, some directory-auth reads and the keyring enrol and step-up completions; see
+    `ADMIN_API_READ_ONLY` in docs/ENVIRONMENT_VARIABLES.md). This is separate from the pause
+    during a release update (HTTP 409 `ADMIN_MUTATION_PAUSED_FOR_RELEASE`), which ends by itself.
+
     The platform can turn a named capability off for tenants (platform setting category
     `tenant-capabilities`: `webhooks`, `dynamic_client_registration`, `external_plugins`,
     `bulk_jobs`, `admin_sent_email`, `machine_credentials`, `email_provider_config`,

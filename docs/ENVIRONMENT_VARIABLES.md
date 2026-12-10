@@ -131,6 +131,45 @@ Admin API automation uses short-lived Admin Machine Access tokens. KeyManager an
 calls use Cloudflare bindings; generated deployments do not provision static bearer secrets for
 these paths.
 
+### Read-only Admin API
+
+| Variable         | Type   | Default      | Description                                                  |
+| ---------------- | ------ | ------------ | ------------------------------------------------------------ |
+| `ADMIN_API_MODE` | string | `read_write` | `read_only`: the Admin API answers reads and refuses changes |
+
+Set `ADMIN_API_MODE=read_only` on a deployment where administrators must not change anything, such
+as a copy kept for disaster recovery. Reads (GET, HEAD, OPTIONS) are answered as usual. Every other
+request under `/api/admin` and `/api/admin-init-setup`, and the administrator writes of the Policy
+service (`/api/rebac/write`, `/api/rebac/tuples`, `/api/rebac/invalidate`), is refused with HTTP 403
+`ADMIN_API_READ_ONLY` before any credential is read, whatever the caller's role. Signing in and out
+stays possible: `POST /api/admin/auth/passkey/options`, `POST /api/admin/auth/passkey/verify`,
+`POST /api/admin/logout`. Wallet sign-in is refused (starting it can create a signing key). POST requests that only read (previews, simulations, checks) are refused
+too.
+
+A few reads are refused as well, because today they change stored configuration (they create a
+default on first read, or finish an action): the settings reads
+(`/api/admin/tenants/:tenantId/settings/:category`, `/api/admin/clients/:clientId/settings`,
+`/api/admin/clients/:clientId/settings/:category`, `/api/admin/platform/settings/:category`),
+`/api/admin/screens`, `/api/admin/screens/:id`, `/api/admin/identity-mapping/oidc-scopes`,
+`/api/admin/tenant-policy`, `/api/admin/signing-keys/status`, `/api/admin/test/signing-key`, `/api/admin/plugins`, `/api/admin/platform/plugins`,
+`/api/admin/tenants/:tenantId/email-settings`, the directory-auth `overview`,
+`migration/campaigns`, `policy`, `compliance/retention` and
+`compliance/evidence-exports/:exportId/download` reads, and `/api/admin/me/keyring/enroll/:id` and
+`/api/admin/me/keyring/step-up/:id`. The list is `ADMIN_API_READ_ONLY_REFUSED_READS` in
+`ar-lib-core`; an entry leaves it when its handler reads without writing.
+
+- Unset, empty or `read_write` allows changes. Any other value is taken as `read_only`, so a
+  mistyped value never opens the deployment to changes.
+- The value is read from the deployment's environment only. There is no setting for it in the
+  settings store and no Admin API to change it: a copy holds the primary's settings, and a stored
+  value would carry the primary's choice over.
+- This is not the pause during a release update (`ADMIN_MUTATION_PAUSED_FOR_RELEASE`), which ends by
+  itself. A read-only deployment sends no `Retry-After`: the same request never succeeds there.
+- It covers what an administrator changes. Operational records made while serving reads (audit
+  records, sessions, rate-limit counters) are still written. Routes outside the paths above
+  (dynamic client registration at `/register`, `/oauth/admin-agent/register`, SCIM, the account
+  pages) are not covered; a read-only deployment must not serve them.
+
 ### Identity Stitching
 
 | Variable                                           | Type    | Default | Description                                   |

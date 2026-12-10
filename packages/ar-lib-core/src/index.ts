@@ -637,6 +637,7 @@ export * from './utils/event-dispatcher-factory';
 export * from './middleware/admin-auth';
 export * from './middleware/rbac';
 export * from './middleware/rate-limit';
+export * from './middleware/admin-api-read-only';
 export * from './middleware/initial-access-token';
 export * from './middleware/request-context';
 export * from './middleware/api-version';
