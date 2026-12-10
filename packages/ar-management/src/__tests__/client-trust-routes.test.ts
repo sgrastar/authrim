@@ -31,6 +31,8 @@ vi.mock('../admin-shared', async (original) => ({
 }));
 vi.mock('../tenant-alias-directory', () => ({
   resolveTenantDiscoveryAliasDirectoryInput: vi.fn(async () => ({})),
+  assertTenantDiscoveryAliasDirectoryWritable: vi.fn(),
+  prepareTenantDiscoveryAliasDirectory: vi.fn(),
   ensureActiveTenantDiscoveryAliasDirectory: vi.fn(),
   disableTenantDiscoveryAliasDirectoryIfPublished: vi.fn(),
 }));
@@ -42,6 +44,7 @@ import {
   adminClientRegenerateSecretHandler,
 } from '../admin-clients';
 import { adminClientTrustPolicyUpsertHandler } from '../admin-consent-policies';
+import { assertTenantDiscoveryAliasDirectoryWritable } from '../tenant-alias-directory';
 
 // Admin operations are recorded through the forwarding shim (see the helper).
 vi.mock('../admin-operation-audit', () => import('./helpers/legacy-admin-audit-shim'));
@@ -287,6 +290,30 @@ describe('client trust route decisions', () => {
       expect((await repository.listByTenant('tenant-a')).items).toHaveLength(1);
     }
   );
+  it('checks the lookup registry before it asks for step-up, so the approval is not spent', async () => {
+    vi.mocked(assertTenantDiscoveryAliasDirectoryWritable).mockRejectedValueOnce(
+      new Error('lookup_registry_snapshot_unavailable')
+    );
+    const body = {
+      client_name: 'Enabled',
+      enabled: true,
+      redirect_uris: ['https://enabled.example/cb'],
+      require_pkce: true,
+    };
+
+    const waiting = await request('/clients', 'POST', body);
+
+    expect(waiting.status).toBe(503);
+    expect(waiting.headers.get('Retry-After')).toBe('1');
+    expect(await waiting.json()).toMatchObject({ error: 'lookup_registry_snapshot_unavailable' });
+    expect(seams.gate).not.toHaveBeenCalled();
+    expect((await repository.listByTenant('tenant-a')).items).toHaveLength(1);
+
+    // The registry has propagated: the same request is gated and creates the client.
+    expect((await request('/clients', 'POST', body)).status).toBe(201);
+    expect(seams.gate).toHaveBeenCalledTimes(1);
+    expect((await repository.listByTenant('tenant-a')).items).toHaveLength(2);
+  });
   it('gates deletion once and leaves data untouched when refused', async () => {
     seams.gate.mockResolvedValue(
       Response.json({ error: 'admin_fresh_auth_required' }, { status: 403 })

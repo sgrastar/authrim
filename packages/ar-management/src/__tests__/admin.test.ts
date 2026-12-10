@@ -176,6 +176,13 @@ async function expectedTombstoneEmailIndex(email: string): Promise<string> {
 }
 
 const disableAliasIfPublished = vi.hoisted(() => vi.fn());
+const assertDiscoveryAliasWritable = vi.hoisted(() => vi.fn<(env: unknown) => Promise<void>>());
+const prepareDiscoveryAlias = vi.hoisted(() =>
+  vi.fn<(env: unknown, input: unknown) => Promise<void>>()
+);
+const ensureActiveDiscoveryAlias = vi.hoisted(() =>
+  vi.fn<(env: unknown, input: unknown) => Promise<void>>()
+);
 vi.mock('../tenant-alias-directory', () => ({
   resolveTenantDiscoveryAliasDirectoryInput: vi.fn(async (_env, input) => ({
     ...input,
@@ -192,7 +199,9 @@ vi.mock('../tenant-alias-directory', () => ({
       },
     },
   })),
-  ensureActiveTenantDiscoveryAliasDirectory: vi.fn().mockResolvedValue(undefined),
+  assertTenantDiscoveryAliasDirectoryWritable: assertDiscoveryAliasWritable,
+  prepareTenantDiscoveryAliasDirectory: prepareDiscoveryAlias,
+  ensureActiveTenantDiscoveryAliasDirectory: ensureActiveDiscoveryAlias,
   disableTenantDiscoveryAliasDirectory: vi.fn().mockResolvedValue(undefined),
   disableTenantDiscoveryAliasDirectoryIfPublished: disableAliasIfPublished,
 }));
@@ -6807,6 +6816,105 @@ describe('Admin API Handlers', () => {
       const response = await adminClientCreateHandler(c);
 
       expect(await response.text()).not.toContain('caller-chosen-id');
+    });
+
+    describe('discovery alias and the lookup registry', () => {
+      const body = {
+        client_name: 'Alias Client',
+        redirect_uris: ['https://example.com/callback'],
+      };
+      type AliasTestContext = Parameters<typeof adminClientCreateHandler>[0] & {
+        set: ReturnType<typeof vi.fn>;
+        _responseHeaders: Map<string, string>;
+      };
+      const postContext = (mockDB: ReturnType<typeof createMockDB>) =>
+        createMockContext({ method: 'POST', body, db: mockDB }) as AliasTestContext;
+      const insertedClients = (mockDB: ReturnType<typeof createMockDB>) =>
+        vi
+          .mocked(mockDB.prepare)
+          .mock.calls.filter(([sql]) => /INSERT INTO oauth_clients/u.test(sql)).length;
+
+      beforeEach(() => {
+        assertDiscoveryAliasWritable.mockReset().mockResolvedValue(undefined);
+        prepareDiscoveryAlias.mockReset().mockResolvedValue(undefined);
+        ensureActiveDiscoveryAlias.mockReset().mockResolvedValue(undefined);
+      });
+      afterEach(() => {
+        assertDiscoveryAliasWritable.mockReset().mockResolvedValue(undefined);
+        prepareDiscoveryAlias.mockReset().mockResolvedValue(undefined);
+        ensureActiveDiscoveryAlias.mockReset().mockResolvedValue(undefined);
+      });
+
+      it('reserves the alias of the new client id before it writes the client row', async () => {
+        const mockDB = createMockDB({ firstResult: null, runResult: { success: true } });
+        let rowsWhenReserved = -1;
+        prepareDiscoveryAlias.mockImplementation(async () => {
+          rowsWhenReserved = insertedClients(mockDB);
+        });
+        const c = postContext(mockDB);
+
+        const response = await adminClientCreateHandler(c);
+
+        expect(response.status).toBe(201);
+        expect(rowsWhenReserved).toBe(0);
+        expect(insertedClients(mockDB)).toBe(1);
+        const created = await response.json<{ client: { client_id: string } }>();
+        const reserved = prepareDiscoveryAlias.mock.calls[0]?.[1];
+        expect(reserved).toMatchObject({
+          aliasKind: 'client_id',
+          aliasValue: created.client.client_id,
+        });
+        expect(ensureActiveDiscoveryAlias.mock.calls[0]?.[1]).toBe(reserved);
+      });
+
+      it.each([
+        ['lookup_registry_snapshot_unavailable', 'lookup_registry_snapshot_unavailable'],
+        ['lookup_registry_generation_mismatch', 'snapshot_generation_propagating'],
+      ])(
+        'answers 503 and writes no client row while the registry propagates (%s)',
+        async (thrown, reported) => {
+          const mockDB = createMockDB({ firstResult: null, runResult: { success: true } });
+          prepareDiscoveryAlias.mockRejectedValue(new Error(thrown));
+          const c = postContext(mockDB);
+
+          const response = await adminClientCreateHandler(c);
+
+          expect(response.status).toBe(503);
+          expect(await response.json()).toMatchObject({ error: reported });
+          expect(c._responseHeaders.get('Retry-After')).toBe('1');
+          // The same Idempotency-Key has to reach the handler again.
+          expect(c.set).toHaveBeenCalledWith('idempotencyResponseRetryable', true);
+          expect(insertedClients(mockDB)).toBe(0);
+          expect(ensureActiveDiscoveryAlias).not.toHaveBeenCalled();
+        }
+      );
+
+      it('keeps another alias failure a server error', async () => {
+        const mockDB = createMockDB({ firstResult: null, runResult: { success: true } });
+        prepareDiscoveryAlias.mockRejectedValue(new Error('tenant_alias_bucket_unavailable'));
+        const c = postContext(mockDB);
+
+        const response = await adminClientCreateHandler(c);
+
+        expect(response.status).toBe(500);
+        expect(c.set).not.toHaveBeenCalledWith('idempotencyResponseRetryable', true);
+        expect(insertedClients(mockDB)).toBe(0);
+      });
+
+      it('does not invite a retry once the client row exists', async () => {
+        const mockDB = createMockDB({ firstResult: null, runResult: { success: true } });
+        ensureActiveDiscoveryAlias.mockRejectedValue(
+          new Error('lookup_registry_snapshot_unavailable')
+        );
+        const c = postContext(mockDB);
+
+        const response = await adminClientCreateHandler(c);
+
+        expect(insertedClients(mockDB)).toBe(1);
+        expect(response.status).toBe(500);
+        expect(c.set).not.toHaveBeenCalledWith('idempotencyResponseRetryable', true);
+        expect(c._responseHeaders.get('Retry-After')).toBeUndefined();
+      });
     });
 
     it('validates and persists the selected OIDC Mapping Set on create', async () => {

@@ -136,6 +136,49 @@ describe('ensureDownstreamIntrospectionClient', () => {
     expect(details.join('\n')).toContain('lookup_registry_snapshot_unavailable');
   });
 
+  it.each(['snapshot_generation_propagating', 'lookup_registry_snapshot_unavailable'])(
+    'creates the client again after the Admin API answers 503 %s to the create',
+    async (code) => {
+      const progress: string[] = [];
+      const details: string[] = [];
+      fetchMock
+        .mockResolvedValueOnce(jsonResponse({ clients: [], pagination: { total: 0 } }))
+        .mockResolvedValueOnce(textResponse(JSON.stringify({ error: code }), 503))
+        .mockResolvedValueOnce(jsonResponse({ clients: [], pagination: { total: 0 } }))
+        .mockResolvedValueOnce(
+          jsonResponse(
+            {
+              client: {
+                client_id: 'downstream-client-after-503',
+                client_name: 'Downstream Grant Introspection',
+                client_secret: 'downstream-secret-after-503',
+              },
+            },
+            201
+          )
+        );
+
+      const result = await ensureDownstreamIntrospectionClient({
+        apiBaseUrl: 'https://first.example.com',
+        adminBearerToken,
+        keysDir: tempDir,
+        tenantId: 'first',
+        onProgress: (message) => progress.push(message),
+        onDetail: (message) => details.push(message),
+        retryDelayMs: 1,
+        maxRetries: 2,
+      });
+
+      expect(result.success).toBe(true);
+      expect(fetchMock).toHaveBeenCalledTimes(4);
+      expect(progress.join('\n')).toContain('Waiting for the runtime directory snapshot');
+      expect(details.join('\n')).toContain(`http_503:${code}`);
+      await expect(
+        readFile(join(tempDir, 'downstream_grant_introspection_client_id.txt'), 'utf-8')
+      ).resolves.toContain('downstream-client-after-503');
+    }
+  );
+
   it('sends X-Tenant-Id for tenant-scoped admin APIs', async () => {
     fetchMock
       .mockResolvedValueOnce(jsonResponse({ clients: [], pagination: { total: 0 } }))
