@@ -111,7 +111,7 @@ info:
     signing in and out stays possible (`POST /api/admin/auth/passkey/options`,
     `POST /api/admin/auth/passkey/verify`, `POST /api/admin/logout`; wallet sign-in is refused). POST operations that
     only read (previews, simulations, checks) are refused too, and so are the few GET operations
-    that change stored configuration today (the settings reads, `/api/admin/screens`,
+    that change stored configuration today (`/api/admin/screens`,
     `/api/admin/identity-mapping/oidc-scopes`, `/api/admin/tenant-policy`, the plugin lists, tenant
     e-mail settings, some directory-auth reads and the keyring enrol and step-up completions; see
     `ADMIN_API_READ_ONLY` in docs/ENVIRONMENT_VARIABLES.md). This is separate from the pause
