@@ -459,6 +459,39 @@ describe('generation initialization', () => {
     const arg = f.loadDeployment.mock.calls[0][0] as any;
     expect(arg.location).toEqual(selection().location);
     expect(arg.reader).toBe(f.reader);
+    // The serving entry: only here may a tenant with an Admin API start despite its own readiness.
+    expect(arg.startupReadiness).toBe('serving');
+  });
+  it('serves a generation whose tenant with an Admin API fails only its own readiness, logging once', async () => {
+    const f = v1fixture();
+    const write = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    f.patch.runtime = (r) => {
+      r.assertReady.mockRejectedValue(new Error('saml_idp_not_ready'));
+      r.admin = { assertReady: vi.fn(async () => undefined) };
+    };
+    const h = make(f);
+    expect((await h.handler(event)).statusCode).toBe(200);
+    expect((await h.handler(event)).statusCode).toBe(200);
+    expect(f.createRuntime).toHaveBeenCalledOnce();
+    const lines = write.mock.calls
+      .map(([chunk]) => String(chunk))
+      .filter((line) => line.includes('authrim.aws_startup_tenant_readiness_failure'));
+    write.mockRestore();
+    expect(lines).toHaveLength(1);
+    expect(JSON.parse(lines[0])).toMatchObject({
+      tenantId: 'tenant-a',
+      errorCode: 'saml_idp_not_ready',
+    });
+    await h.close();
+  });
+  it('requires the admin readiness of a tenant with an Admin API', async () => {
+    const f = v1fixture();
+    f.patch.runtime = (r) => {
+      r.admin = { assertReady: vi.fn(async () => Promise.reject(new Error('not ready'))) };
+    };
+    expect((await make(f).handler(event)).statusCode).toBe(503);
+    expect(f.createRuntime).not.toHaveBeenCalled();
+    expect(f.closes[0]).toHaveBeenCalledTimes(1);
   });
   it('retries a failed initialization on a later request', async () => {
     const f = v1fixture();

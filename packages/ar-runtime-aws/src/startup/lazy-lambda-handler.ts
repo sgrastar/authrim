@@ -1,6 +1,7 @@
 /** Lazy Lambda entrypoint. Deployment code supplies verified local inputs and secrets. */
 import type { LambdaContext, LambdaEvent } from 'hono/aws-lambda';
 import { createAwsSamlRuntime, type AwsTenantRuntime } from '../http-runtime';
+import { assertAwsServingStartupReady } from './serving-startup-readiness';
 
 export interface LoadedAwsSamlTenants {
   tenants: readonly AwsTenantRuntime[];
@@ -35,7 +36,7 @@ export function createLazyAwsSamlLambdaHandler(input: LazyAwsSamlLambdaHandlerIn
     const loaded = await input.loadTenants();
     try {
       const runtime = createAwsSamlRuntime({ tenants: loaded.tenants });
-      await Promise.all(loaded.tenants.map((tenant) => tenant.assertReady()));
+      await Promise.all(loaded.tenants.map(assertAwsServingStartupReady));
       return { loaded, handler: runtime.handler };
     } catch {
       await loaded.close().catch(() => undefined);

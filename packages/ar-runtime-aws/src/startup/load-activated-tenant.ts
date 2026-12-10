@@ -62,6 +62,17 @@ export interface LoadActivatedAwsSamlTenantInput {
   };
 }
 
+export interface LoadActivatedAwsSamlTenantOptions {
+  /**
+   * 'full' (default): the tenant's full readiness, SAML login included, must pass. Every
+   * verification, rehearsal and evidence caller relies on that and must keep the default.
+   * 'serving': set only by the Lambda serving entries. For a tenant with an Admin API the load
+   * requires the admin readiness only, and the serving entry then checks the tenant's own
+   * readiness (serving-startup-readiness.ts). Without an Admin API it is the same as 'full'.
+   */
+  startupReadiness?: 'full' | 'serving';
+}
+
 function invalid(): never {
   throw new Error('aws_activated_runtime_load_invalid');
 }
@@ -152,7 +163,8 @@ function assertReceipt(
 
 async function load(
   input: LoadActivatedAwsSamlTenantInput,
-  dependencies: AwsAuthStateDependencies
+  dependencies: AwsAuthStateDependencies,
+  options: LoadActivatedAwsSamlTenantOptions
 ): Promise<{
   runtime: AwsTenantRuntime;
   authState: AwsSelectedAuthStateEvidence;
@@ -312,7 +324,8 @@ async function load(
     // The admin connections (opened on first admin use) close with the tenant's own.
     const admin = runtime.admin;
     if (admin) cleanup.push(() => admin.close());
-    await runtime.assertReady();
+    if (admin && options.startupReadiness === 'serving') await admin.assertReady();
+    else await runtime.assertReady();
     await backup.close();
     return { runtime, authState: authenticationState.evidence, close };
   } catch {
@@ -326,10 +339,11 @@ async function load(
 /** No source import, bootstrap, or activation marker mutation occurs on this path. */
 export async function loadActivatedAwsSamlTenant(
   input: LoadActivatedAwsSamlTenantInput,
-  dependencies: AwsAuthStateDependencies = {}
+  dependencies: AwsAuthStateDependencies = {},
+  options: LoadActivatedAwsSamlTenantOptions = {}
 ) {
   try {
-    return await load(input, dependencies);
+    return await load(input, dependencies, options);
   } catch {
     throw new Error('aws_activated_runtime_load_failed');
   }

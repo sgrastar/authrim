@@ -14,6 +14,7 @@ const lambda = hasReplicationDiscoveryConfiguration(process.env)
         const loaded = await loadAwsSamlDeployment({
           location: parseAwsSamlDeploymentLocation(process.env),
           reader,
+          startupReadiness: 'serving',
         });
         return { tenants: [loaded.runtime], close: () => loaded.close() };
       },

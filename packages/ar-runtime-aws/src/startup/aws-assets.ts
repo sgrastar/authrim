@@ -178,6 +178,8 @@ export async function loadAwsSamlDeployment(input: {
   reader: AwsAssetReader;
   /** Test seam; production always uses the verified published-state loader. */
   loadTenant?: typeof loadActivatedAwsSamlTenant;
+  /** See LoadActivatedAwsSamlTenantOptions; only the Lambda serving entries pass 'serving'. */
+  startupReadiness?: 'full' | 'serving';
 }): Promise<Awaited<ReturnType<typeof loadActivatedAwsSamlTenant>>> {
   const location = structuredClone(input.location);
   const signal = AbortSignal.timeout(25_000);
@@ -276,7 +278,10 @@ export async function loadAwsSamlDeployment(input: {
             },
           }),
     };
-    loaded = await (input.loadTenant ?? loadActivatedAwsSamlTenant)(tenantInput);
+    const loadTenant = input.loadTenant ?? loadActivatedAwsSamlTenant;
+    loaded = await (input.startupReadiness === 'serving'
+      ? loadTenant(tenantInput, {}, { startupReadiness: 'serving' })
+      : loadTenant(tenantInput));
     if (manifest.replicationWriter !== undefined) {
       loaded.runtime.env.AUTHRIM_REPLICATION_WRITER = canonicalRestoreJson(
         manifest.replicationWriter
